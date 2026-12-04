@@ -184,6 +184,10 @@ documents (`getLinearRailData`, `getLinearDocument`; an older brain shows
 - **Hidden groups** use Linear's ids for the grouping (priority `"0"`–`"4"`;
   "No X" groups use keys such as `assignee:none`), the same on desktop and
   iPhone.
+- **First paint.** A pointer that rests on the Linear button reads the first
+  page (`prefetchLinearPane`; never for DAEX Cloud). A list not read before shows
+  the matching issues other lists hold until Linear answers. A created issue
+  joins the open list, and other lists read again when they next show.
 - **Completed issues** are off by default and left out on the server (query
   and counts); the list pages until it fills.
 - **DAEX status column**: each issue's lanes, chats and PRs on any machine. A

@@ -8,6 +8,7 @@ import {
 } from "../../../shared/githubIssueTemplates";
 import { normalizeGitHubIssue, type GitHubIssueDetail, type GitHubRepo } from "./githubIssueStore";
 import type { GitHubFields, JiraFields, LinearFields } from "./issueCreateDraft";
+import { peekLinearIssue } from "./linearIssueStore";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -23,26 +24,28 @@ import { BRAND } from "../../../shared/brand";
 const NO_MACHINE_MESSAGE = "No computer that has this project is online.";
 
 export async function submitLinearIssue(input: {
-  teamKey: string | null;
+  /** The team's Linear id, which saves a lookup by key before the create. */
+  teamId: string | null;
+  projectRoot: string | null;
   title: string;
   description: string;
   fields: LinearFields;
   pin: OpenProjectBinding | null;
 }): Promise<NormalizedLinearIssue> {
   const { fields, pin } = input;
-  if (!input.teamKey) throw new Error("Pick a team.");
+  if (!input.teamId) throw new Error("Pick a team.");
   const create = window.ade?.cto?.createLinearIssue;
   if (!create) throw new Error("Creating Linear issues is not available here.");
   if (!pin) throw new Error(NO_MACHINE_MESSAGE);
   let parentId: string | null = null;
   const parent = fields.parent.trim();
   if (parent) {
-    const parentIssue = await window.ade?.cto?.getLinearIssue?.({ issueId: parent }, pin);
+    const parentIssue = peekLinearIssue(input.projectRoot, parent) ?? await window.ade?.cto?.getLinearIssue?.({ issueId: parent }, pin);
     if (!parentIssue) throw new Error(`Linear didn't return the parent ${parent}.`);
     parentId = parentIssue.id;
   }
   return await create({
-    teamKey: input.teamKey,
+    teamKey: input.teamId,
     title: input.title,
     description: input.description,
     stateId: fields.stateId,

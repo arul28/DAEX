@@ -31,8 +31,10 @@ import type { BatchProgress } from "./LinearIssueBrowser";
 import { linearBrowserIssueToLaneIssue } from "./linearIssueBrowserModel";
 import { buildLinearLaunchIssue, findIssueConflicts } from "../../lib/linearBatchLaunch";
 
-const LinearPaneModal = React.lazy(() => import("./LinearPaneModal").then((m) => ({ default: m.LinearPaneModal })));
-const LinearIssueBrowser = React.lazy(() => import("./LinearIssueBrowser").then((m) => ({ default: m.LinearIssueBrowser })));
+const importPaneModal = () => import("./LinearPaneModal");
+const importIssueBrowser = () => import("./LinearIssueBrowser");
+const LinearPaneModal = React.lazy(() => importPaneModal().then((m) => ({ default: m.LinearPaneModal })));
+const LinearIssueBrowser = React.lazy(() => importIssueBrowser().then((m) => ({ default: m.LinearIssueBrowser })));
 import {
   getIssueLaunchProgress,
   requestIssueLaunch,
@@ -42,10 +44,13 @@ import {
 } from "../../lib/issueLaunchRequests";
 import { settingsRouteFor } from "../settings/settingsManifest";
 import { LINEAR_CONNECTION_CHANGED_EVENT } from "../../lib/linearConnectionEvents";
+import { intentTargetProps, useIntentTarget } from "../../hooks/useIntentTarget";
 import { createBackoffPoller } from "../../lib/backoffPoller";
 import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import { deleteAccountOwnedKeys, registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 
+/** A pointer crossing the top bar stays on the button for less than this. */
+const OPEN_INTENT_DWELL_MS = 80;
 const INITIAL_VISIBILITY_CHECK_DELAY_MS = 2_000;
 // A backstop for a connection made outside this window (the CLI, another
 // device). Settings in this window announces its changes, and window focus
@@ -243,7 +248,8 @@ export function LinearQuickViewButton({
   // issue sheet). Disconnected: the pane would only say so, so go straight to
   // the place that fixes it.
   const handlePaneOpenRequest = useCallback(() => {
-    void loadVisibility({ force: true })
+    // A connection confirmed in the last minute opens the pane at once.
+    void loadVisibility()
       .then((nextVisible) => {
         setVisible(nextVisible);
         if (nextVisible) {
@@ -388,6 +394,18 @@ export function LinearQuickViewButton({
     setOpen(true);
   }, []);
 
+  // The pointer rests on the button: load the pane's code and its first page,
+  // so the click opens on them. A DAEX Cloud copy reads Linear inside a shared
+  // per-account limit, so there only a click asks.
+  const setOpenIntent = useIntentTarget(() => {
+    if (open) return;
+    void Promise.all([importPaneModal(), importIssueBrowser(), import("./linear/prefetchLinearPane")])
+      .then(([, , { prefetchLinearPane }]) => {
+        if (linearReaderPin && !isAdeCloudBinding(linearReaderPin)) prefetchLinearPane(project?.rootPath, linearReaderPin);
+      })
+      .catch((error: unknown) => console.debug("[linear] pane preload failed", error));
+  }, OPEN_INTENT_DWELL_MS);
+
   const close = useCallback(() => {
     void import("./LinearIssueBrowser").then((m) => m.clearLinearQuickViewSelection(activeProjectRoot)).catch(() => undefined);
     setOpen(false);
@@ -466,6 +484,7 @@ export function LinearQuickViewButton({
       className={HEADER_STATUS_MENU_ROW_CLASS}
       data-state={open ? "open" : undefined}
       onClick={handleToggle}
+      {...intentTargetProps(setOpenIntent, true)}
       style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
     >
       <LinearMark size={12} />
@@ -485,6 +504,7 @@ export function LinearQuickViewButton({
       )}
       data-state={open ? "open" : undefined}
       onClick={handleToggle}
+      {...intentTargetProps(setOpenIntent, true)}
       style={{
         WebkitAppRegion: "no-drag",
         color: open ? LINEAR_BRAND.primaryBright : undefined,

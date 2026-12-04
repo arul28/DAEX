@@ -8,19 +8,29 @@ import type {
   NormalizedLinearIssue,
   OpenProjectBinding,
 } from "../../../../shared/types";
+import { subscribeIssueCreated } from "../../../lib/issueCreateRequests";
+import { isReadStillOwned } from "../../../state/accountOwnedCaches";
+import { accountReadStamp } from "../../../state/accountScopedStorage";
+import { useActiveProjectRoot } from "../../../state/appStore";
+import { noteLinearPickerCatalog } from "../../issues/linearIssueStore";
 import {
   buildIssueSearchArgs,
   cacheIsFresh,
   emptyCatalog,
   emptyPageInfo,
   getBrowserCacheEntry,
+  issueMatchesSearch,
+  knownIssuesForSearch,
   mergeIssuePages,
   readCachedSearch,
-  rememberSearchResult,
+  readSearchPage,
   searchCacheKey,
   type LinearIssueBrowserFilters,
   type ServerOrder,
 } from "./linearIssueBrowserData";
+
+/** How long typing in the search field must pause before Linear is asked. */
+const QUERY_DELAY_MS = 220;
 
 type PageInfo = CtoSearchLinearIssuesResult["pageInfo"];
 
@@ -76,6 +86,8 @@ export function useLinearBrowserData({
   initialFilters: () => LinearIssueBrowserFilters;
   onConnectionVisibilityChange?: (visible: boolean) => void;
 }): LinearBrowserData {
+  const activeProjectRootRef = useRef<string | null>(null);
+  activeProjectRootRef.current = useActiveProjectRoot();
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const [quickView, setQuickView] = useState<CtoLinearQuickView | null>(() => getBrowserCacheEntry(cacheKey).quickView);
@@ -101,6 +113,12 @@ export function useLinearBrowserData({
   const quickViewRequestIdRef = useRef(0);
   const catalogRequestIdRef = useRef(0);
   const searchRequestIdRef = useRef(0);
+  /** The search (without its cursor) that `pageInfo` pages. */
+  const listedKeyRef = useRef<string | null>(
+    initialSearch ? searchCacheKey(buildIssueSearchArgs(initialFilters(), null, searchOptionsRef.current)) : null,
+  );
+  /** The query text last sent: only typing waits for a pause. */
+  const searchedQueryRef = useRef(filters.query);
 
   useEffect(() => {
     pageInfoRef.current = pageInfo;
@@ -165,6 +183,8 @@ export function useLinearBrowserData({
     catalogRequestIdRef.current = requestId;
     setLoadingCatalog(force || !entry.catalog);
     setError(null);
+    const projectRoot = activeProjectRootRef.current;
+    const stamp = accountReadStamp();
     const promise = entry.catalogPromise ?? cto.getLinearIssuePickerData(readPin);
     entry.catalogPromise = promise;
     void promise
@@ -172,6 +192,7 @@ export function useLinearBrowserData({
         entry.catalog = data;
         entry.catalogFetchedAt = Date.now();
         entry.catalogPromise = null;
+        if (isReadStillOwned(readPin.key, stamp)) noteLinearPickerCatalog(projectRoot, readPin, data);
         if (catalogRequestIdRef.current !== requestId) return;
         setCatalog(data);
         setCatalogLoaded(true);
@@ -220,6 +241,10 @@ export function useLinearBrowserData({
       return;
     }
     if (!readPin) return;
+    const listKey = searchCacheKey(buildIssueSearchArgs(filters, null, { order: serverOrder, showCompletedIssues }));
+    // The cursor pages the list it came from. After a filter change the new
+    // list's first page is on its way.
+    if (append && listedKeyRef.current !== listKey) return;
     const requestId = searchRequestIdRef.current + 1;
     searchRequestIdRef.current = requestId;
     const entry = getBrowserCacheEntry(cacheKey);
@@ -231,34 +256,37 @@ export function useLinearBrowserData({
     const applyResult = (result: CtoSearchLinearIssuesResult) => {
       setIssues((current) => append ? mergeIssuePages(current, result.issues) : result.issues);
       setPageInfo(result.pageInfo);
+      listedKeyRef.current = listKey;
       setFailedAppendCursor(null);
       if (!append) setSearchTotalCount(result.totalCount ?? null);
     };
     if (cachedResult && !force && cacheIsFresh(cached?.fetchedAt ?? 0)) {
       applyResult(cachedResult);
+      // A read this one replaced no longer clears its own spinner.
+      setLoadingIssues(false);
+      setAppendingMore(false);
       return;
     }
     if (cachedResult && !append) applyResult(cachedResult);
+    if (!cachedResult && !append) {
+      // Never read: show what other lists already hold of it meanwhile.
+      const known = knownIssuesForSearch(entry, args, issuesRef.current);
+      if (known) setIssues(known);
+    }
     setLoadingIssues(force || append || !cachedResult);
     setAppendingMore(append);
     setError(null);
-    const promise = cached?.promise ?? cto.searchLinearIssues(args, readPin);
-    entry.searches.set(key, {
-      result: cachedResult,
-      fetchedAt: cached?.fetchedAt ?? 0,
-      promise,
-    });
-    void promise
+    void readSearchPage(entry, args, readPin)
       .then((result) => {
-        rememberSearchResult(entry, key, result);
         // A newer request (another filter, another machine) owns the list now.
         if (searchRequestIdRef.current !== requestId) return;
         applyResult(result);
       })
       .catch((err) => {
-        entry.searches.set(key, { result: cachedResult, fetchedAt: cached?.fetchedAt ?? 0, promise: null });
         if (searchRequestIdRef.current !== requestId) return;
         if (append) setFailedAppendCursor(cursor);
+        // The cursor on hand pages another list; it must not page this one.
+        else if (listedKeyRef.current !== listKey) setPageInfo(emptyPageInfo());
         if (!cachedResult || force) {
           setError(err instanceof Error ? err.message : "Unable to search Linear issues.");
         }
@@ -270,6 +298,15 @@ export function useLinearBrowserData({
         }
       });
   }, [cacheKey, filters, serverOrder, showCompletedIssues]);
+
+  // An issue made while the list shows joins it at once, where it belongs.
+  useEffect(() => subscribeIssueCreated((event) => {
+    if (event.provider !== "linear") return;
+    const args = buildIssueSearchArgs(filters, null, { order: serverOrder, showCompletedIssues });
+    const viewerId = getBrowserCacheEntry(cacheKey).quickView?.viewer?.id ?? null;
+    if (!issueMatchesSearch(event.issue, args, viewerId)) return;
+    setIssues((current) => mergeIssuePages([event.issue], current));
+  }), [cacheKey, filters, serverOrder, showCompletedIssues]);
 
   // Only a new refresh press forces a reload; a project or machine switch
   // after one reads through the cache like any other load.
@@ -283,13 +320,17 @@ export function useLinearBrowserData({
   }, [loadCatalog, loadCustomViews, loadQuickView, refreshKey]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => searchIssues(false, false), 220);
+    const timer = window.setTimeout(() => {
+      searchedQueryRef.current = filters.query;
+      searchIssues(false, false);
+    }, filters.query === searchedQueryRef.current ? 0 : QUERY_DELAY_MS);
     return () => window.clearTimeout(timer);
   }, [filters, searchIssues]);
 
   const resetToCache = useCallback((nextFilters: LinearIssueBrowserFilters) => {
     const entry = getBrowserCacheEntry(cacheKey);
     const cachedSearch = readCachedSearch(cacheKey, nextFilters, searchOptionsRef.current);
+    listedKeyRef.current = cachedSearch ? searchCacheKey(buildIssueSearchArgs(nextFilters, null, searchOptionsRef.current)) : null;
     // A read still in flight for the old project or machine must not land here.
     searchRequestIdRef.current += 1;
     setLoadingIssues(false);
