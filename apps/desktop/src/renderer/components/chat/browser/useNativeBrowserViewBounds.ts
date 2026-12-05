@@ -687,8 +687,11 @@ export function useNativeBrowserViewBounds({
       subtree: true,
     });
     const stopUnparkObserver = observeSurfaceUnparked(element, () => {
-      reportBounds(undefined, { force: true });
-      scheduleCheck();
+      cancelFrame();
+      checkForOverlay();
+      if (!browserOverlayOccludedRef.current) {
+        reportBounds(undefined, { force: true });
+      }
     });
     scheduleCheck();
     window.addEventListener("resize", scheduleCheck);

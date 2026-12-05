@@ -408,6 +408,9 @@ async function main(): Promise<void> {
             floodDoneResolve = () => settle(resolve);
             floodDoneReject = (error) => settle(() => reject(error));
           });
+          // Observe early rejections (e.g. premature pty_exit while pty.write is in flight)
+          // while preserving the real throw at `await floodPromise`.
+          void floodPromise.catch(() => {});
           const floodT0 = performance.now();
           await callAction(client, projectId, "pty", "write", {
             ptyId: activePtyId,
