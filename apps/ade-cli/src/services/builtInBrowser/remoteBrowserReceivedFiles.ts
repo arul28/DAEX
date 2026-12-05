@@ -56,16 +56,16 @@ function filesFromReply(value: unknown): BuiltInBrowserRemoteCallFile[] {
  * names a file on the other machine is cleared, never left for the agent.
  */
 export function receiveRemoteCallFiles(args: {
-requestId: string;
-result: unknown;
-/** The reply's `files`, unchecked. */
-files: unknown;
-/** Where to write them; without one every foreign path is cleared. */
-dir: string | null;
-logger: Logger;
+  requestId: string;
+  result: unknown;
+  /** The reply's `files`, unchecked. */
+  files: unknown;
+  /** Where to write them; without one every foreign path is cleared. */
+  dir: string | null;
+  logger: Logger;
 }): unknown {
-const { requestId, result } = args;
-const files = filesFromReply(args.files);
+  const { requestId, result } = args;
+  const files = filesFromReply(args.files);
   if (!isRecord(result)) return result;
   const next = structuredClone(result) as Record<string, unknown>;
   let wroteAny = false;
@@ -102,25 +102,75 @@ const files = filesFromReply(args.files);
     if ("relativePath" in holder) holder.relativePath = null;
   }
   clearForeignFilePaths(next, writtenPaths);
-  if (wroteAny && args.dir) pruneReceivedFiles(args.dir);
+  if (wroteAny && args.dir) void pruneReceivedFilesAsync(args.dir, args.logger);
   return next;
 }
 
-function pruneReceivedFiles(root: string): void {
-  let dirs: Array<{ name: string; at: number }>;
-  try {
-    dirs = fs.readdirSync(root, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => ({ name: entry.name, at: fs.statSync(path.join(root, entry.name)).mtimeMs }))
-      .sort((left, right) => right.at - left.at);
-  } catch {
+const pruningRoots = new Set<string>();
+const dirtyPruningRoots = new Set<string>();
+
+function isExpectedPruneError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOENT" || code === "EBUSY" || code === "EPERM" || code === "EACCES";
+}
+
+async function pruneReceivedFilesAsync(root: string, logger: Logger): Promise<void> {
+  if (pruningRoots.has(root)) {
+    dirtyPruningRoots.add(root);
     return;
   }
-  for (const stale of dirs.slice(RECEIVED_FILE_DIR_CAP)) {
-    try {
-      fs.rmSync(path.join(root, stale.name), { recursive: true, force: true, maxRetries: 2 });
-    } catch {
-      // A directory Windows still holds open is removed by a later prune.
-    }
+  pruningRoots.add(root);
+  try {
+    do {
+      dirtyPruningRoots.delete(root);
+      let dirs: Array<{ name: string; at: number }>;
+      try {
+        const entries = await fs.promises.readdir(root, { withFileTypes: true });
+        const dirEntries = entries.filter((entry) => entry.isDirectory());
+        const stats = await Promise.all(
+          dirEntries.map(async (entry) => {
+            try {
+              const stat = await fs.promises.stat(path.join(root, entry.name));
+              return { name: entry.name, at: stat.mtimeMs };
+            } catch (error) {
+              if (!isExpectedPruneError(error)) {
+                logger.warn("built_in_browser.remote_call_file_prune_failed", {
+                  op: "stat",
+                  reason: error instanceof Error ? error.message : String(error),
+                });
+              }
+              return null;
+            }
+          }),
+        );
+        dirs = stats
+          .filter((entry): entry is { name: string; at: number } => entry !== null)
+          .sort((left, right) => right.at - left.at);
+      } catch (error) {
+        if (!isExpectedPruneError(error)) {
+          logger.warn("built_in_browser.remote_call_file_prune_failed", {
+            op: "readdir",
+            reason: error instanceof Error ? error.message : String(error),
+          });
+        }
+        return;
+      }
+      for (const stale of dirs.slice(RECEIVED_FILE_DIR_CAP)) {
+        try {
+          await fs.promises.rm(path.join(root, stale.name), { recursive: true, force: true, maxRetries: 2 });
+        } catch (error) {
+          // A directory Windows still holds open is removed by a later prune.
+          if (!isExpectedPruneError(error)) {
+            logger.warn("built_in_browser.remote_call_file_prune_failed", {
+              op: "rm",
+              reason: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+      }
+    } while (dirtyPruningRoots.has(root));
+  } finally {
+    dirtyPruningRoots.delete(root);
+    pruningRoots.delete(root);
   }
 }
