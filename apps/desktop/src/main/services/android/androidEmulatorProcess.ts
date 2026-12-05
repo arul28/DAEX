@@ -227,18 +227,9 @@ export class AdeStartedEmulators {
       const temp = `${this.statePath}.${process.pid}.tmp`;
       fs.writeFileSync(temp, JSON.stringify(records, null, 2));
       fs.renameSync(temp, this.statePath);
-      try {
-        const stat = fs.statSync(this.statePath);
-        this.loadCache = {
-          ino: stat.ino,
-          mtimeMs: stat.mtimeMs,
-          ctimeMs: stat.ctimeMs,
-          size: stat.size,
-          records: records.map((entry) => ({ ...entry })),
-        };
-      } catch {
-        this.loadCache = null;
-      }
+      // Invalidate rather than stat-after-rename so a concurrent replace from
+      // another ADE service can never pair stale records with the new file's stat.
+      this.loadCache = null;
     } catch (error) {
       this.loadCache = null;
       this.onFileError?.("save", error);

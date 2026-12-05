@@ -939,6 +939,8 @@ function requestPtyResize(runtime: CachedRuntime, dims: TerminalDims, force = fa
   if (runtime.ptyResizeInFlight) {
     if (force || !sameDims(runtime.inFlightPtyResizeDims, dims)) {
       runtime.queuedPtyResizeDims = dims;
+    } else {
+      runtime.queuedPtyResizeDims = null;
     }
     return;
   }

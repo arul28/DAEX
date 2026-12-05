@@ -186,7 +186,10 @@ async function benchSupervisedPtyHost(): Promise<{
       });
       pty.onExit((ev) => {
         clearTimeout(timeout);
-        if (floodIpcChunks === 0) console.error("[flood exit]", ev);
+        if (ev.exitCode !== 0 || floodBytes === 0) {
+          reject(new Error(`flood pty failed (exitCode=${ev.exitCode}, bytes=${floodBytes})`));
+          return;
+        }
         resolve();
       });
     });
@@ -257,7 +260,10 @@ async function benchSupervisedPtyHost(): Promise<{
       });
       pty.onExit((ev) => {
         clearTimers();
-        if (echoLatencies.length === 0) console.error("[echo exit]", ev);
+        if (ev.exitCode !== 0 || echoLatencies.length < totalSamples) {
+          reject(new Error(`echo pty incomplete (exitCode=${ev.exitCode}, samples=${echoLatencies.length}/${totalSamples})`));
+          return;
+        }
         resolve();
       });
     });

@@ -507,7 +507,7 @@ export function execFileAuto(
       [...args],
       {
         cwd: options.cwd,
-        env: options.env ?? (options.envPatch ? { ...process.env, ...options.envPatch } : undefined),
+        env: options.envPatch ? { ...(options.env ?? process.env), ...options.envPatch } : options.env,
         encoding: "utf8",
         timeout: options.timeoutMs,
         maxBuffer: options.maxBuffer,

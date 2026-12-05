@@ -424,7 +424,13 @@ export function RemoteBrowserTabViewer({
                 && current.frame?.capturedAt === next.frame?.capturedAt
                 && current.url === next.url
                 && current.title === next.title
+                && current.isLoading === next.isLoading
+                && (current.viewportApplied ?? null) === (next.viewportApplied ?? null)
+                && (current.viewportNote ?? null) === (next.viewportNote ?? null)
+                && (current.supportsDesktopViewport ?? null) === (next.supportsDesktopViewport ?? null)
                 && (current.pendingHttpAuth?.id ?? null) === (next.pendingHttpAuth?.id ?? null)
+                && (current.loadError?.code ?? null) === (next.loadError?.code ?? null)
+                && (current.loadError?.description ?? null) === (next.loadError?.description ?? null)
                 ? current
                 : next
             ));

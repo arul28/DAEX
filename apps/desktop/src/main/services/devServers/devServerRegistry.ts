@@ -86,6 +86,7 @@ export function detectDevServersInChunk(
   const hasSchemeSignal =
     chunk.includes("://")
     || carry.includes("://")
+    || carry.includes("\u001B")
     || hasAnsiSplitScheme
     || (carry.length > 0 && ((carry.endsWith(":") && chunk.startsWith("//")) || (carry.endsWith(":/") && chunk.startsWith("/"))));
   if (!hasSchemeSignal) {

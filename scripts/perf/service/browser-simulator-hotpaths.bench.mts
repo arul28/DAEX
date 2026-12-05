@@ -64,10 +64,12 @@ async function benchPreviewStreamStatic(): Promise<{
   for (let i = 0; i < totalTicks; i += 1) {
     fakeNow += 84;
     scheduledFn?.();
-    await Promise.resolve();
-    await Promise.resolve();
+    await new Promise<void>((resolve) => setImmediate(resolve));
   }
   streams.dispose();
+  if (captures !== totalTicks) {
+    throw new Error(`Expected ${totalTicks} preview captures, got ${captures}`);
+  }
   return { ticks: totalTicks, captures, emittedFrames, emittedBytes };
 }
 
@@ -230,7 +232,7 @@ function benchEmulatorOwnsReads(): { owns500Ms: number } {
     }
     return { owns500Ms: performance.now() - t0 };
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 

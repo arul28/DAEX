@@ -635,9 +635,13 @@ export function useNativeBrowserViewBounds({
         for (const overlay of observedOverlays) resizeObserver.unobserve(overlay);
         observedOverlays.clear();
       }
-      // Reset occlusion flag without forcing a bounds report while parked so
-      // a hidden surface never re-exposes the native browser view.
-      browserOverlayOccludedRef.current = false;
+      // Reset occlusion flag and tear down any frozen overlay underlay without
+      // forcing a bounds report while parked so a hidden surface never
+      // re-exposes the native view or leaves a stale underlay on unpark.
+      if (browserOverlayOccludedRef.current) {
+        browserOverlayOccludedRef.current = false;
+        if (!browserInputSuppressedRef.current) hideUnderlay();
+      }
     };
     const checkForOverlay = () => {
       animationFrame = null;
@@ -682,7 +686,10 @@ export function useNativeBrowserViewBounds({
       childList: true,
       subtree: true,
     });
-    const stopUnparkObserver = observeSurfaceUnparked(element, scheduleCheck);
+    const stopUnparkObserver = observeSurfaceUnparked(element, () => {
+      reportBounds(undefined, { force: true });
+      scheduleCheck();
+    });
     scheduleCheck();
     window.addEventListener("resize", scheduleCheck);
     window.addEventListener("scroll", scheduleCheck, true);

@@ -102,44 +102,75 @@ export function receiveRemoteCallFiles(args: {
     if ("relativePath" in holder) holder.relativePath = null;
   }
   clearForeignFilePaths(next, writtenPaths);
-  if (wroteAny && args.dir) void pruneReceivedFilesAsync(args.dir);
+  if (wroteAny && args.dir) void pruneReceivedFilesAsync(args.dir, args.logger);
   return next;
 }
 
 const pruningRoots = new Set<string>();
+const dirtyPruningRoots = new Set<string>();
 
-async function pruneReceivedFilesAsync(root: string): Promise<void> {
-  if (pruningRoots.has(root)) return;
+function isExpectedPruneError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOENT" || code === "EBUSY" || code === "EPERM" || code === "EACCES";
+}
+
+async function pruneReceivedFilesAsync(root: string, logger: Logger): Promise<void> {
+  if (pruningRoots.has(root)) {
+    dirtyPruningRoots.add(root);
+    return;
+  }
   pruningRoots.add(root);
   try {
-    let dirs: Array<{ name: string; at: number }>;
-    try {
-      const entries = await fs.promises.readdir(root, { withFileTypes: true });
-      const dirEntries = entries.filter((entry) => entry.isDirectory());
-      const stats = await Promise.all(
-        dirEntries.map(async (entry) => {
-          try {
-            const stat = await fs.promises.stat(path.join(root, entry.name));
-            return { name: entry.name, at: stat.mtimeMs };
-          } catch {
-            return null;
-          }
-        }),
-      );
-      dirs = stats
-        .filter((entry): entry is { name: string; at: number } => entry !== null)
-        .sort((left, right) => right.at - left.at);
-    } catch {
-      return;
-    }
-    for (const stale of dirs.slice(RECEIVED_FILE_DIR_CAP)) {
+    do {
+      dirtyPruningRoots.delete(root);
+      let dirs: Array<{ name: string; at: number }>;
       try {
-        await fs.promises.rm(path.join(root, stale.name), { recursive: true, force: true, maxRetries: 2 });
-      } catch {
-        // A directory Windows still holds open is removed by a later prune.
+        const entries = await fs.promises.readdir(root, { withFileTypes: true });
+        const dirEntries = entries.filter((entry) => entry.isDirectory());
+        const stats = await Promise.all(
+          dirEntries.map(async (entry) => {
+            try {
+              const stat = await fs.promises.stat(path.join(root, entry.name));
+              return { name: entry.name, at: stat.mtimeMs };
+            } catch (error) {
+              if (!isExpectedPruneError(error)) {
+                logger.warn("built_in_browser.remote_call_file_prune_failed", {
+                  op: "stat",
+                  reason: error instanceof Error ? error.message : String(error),
+                });
+              }
+              return null;
+            }
+          }),
+        );
+        dirs = stats
+          .filter((entry): entry is { name: string; at: number } => entry !== null)
+          .sort((left, right) => right.at - left.at);
+      } catch (error) {
+        if (!isExpectedPruneError(error)) {
+          logger.warn("built_in_browser.remote_call_file_prune_failed", {
+            op: "readdir",
+            reason: error instanceof Error ? error.message : String(error),
+          });
+        }
+        return;
       }
-    }
+      for (const stale of dirs.slice(RECEIVED_FILE_DIR_CAP)) {
+        try {
+          await fs.promises.rm(path.join(root, stale.name), { recursive: true, force: true, maxRetries: 2 });
+        } catch (error) {
+          // A directory Windows still holds open is removed by a later prune.
+          if (!isExpectedPruneError(error)) {
+            logger.warn("built_in_browser.remote_call_file_prune_failed", {
+              op: "rm",
+              reason: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+      }
+    } while (dirtyPruningRoots.has(root));
   } finally {
+    dirtyPruningRoots.delete(root);
     pruningRoots.delete(root);
   }
 }

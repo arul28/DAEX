@@ -286,7 +286,8 @@ async function main(): Promise<void> {
       const psQuote = (value: string) => `'${value.replace(/'/g, "''")}'`;
       return `& ${psQuote(process.execPath)} ${psQuote(scriptPath)}\r`;
     }
-    return `${JSON.stringify(process.execPath)} ${JSON.stringify(scriptPath)}\r`;
+    const posixQuote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+    return `${posixQuote(process.execPath)} ${posixQuote(scriptPath)}\r`;
   };
   const { laneId } = ensureProject(projectDir);
   const measureBrainScript = path.join(repoRoot, "scripts/perf/net/measure-brain.mjs");
@@ -344,6 +345,7 @@ async function main(): Promise<void> {
           let floodTail = "";
           let activePtyId = "";
           let floodDoneResolve: (() => void) | null = null;
+          let floodDoneReject: ((error: Error) => void) | null = null;
           let echoResolve: ((data: string) => void) | null = null;
 
           client.onNotification("runtime/event", (rawParams: unknown) => {
@@ -356,11 +358,12 @@ async function main(): Promise<void> {
               const d = String(inner.data ?? "");
               ptyEvents += 1;
               ptyChars += d.length;
-              floodTail = (floodTail + d).slice(-64);
-              if (ptyChars >= FLOOD_TARGET_BYTES && floodTail.includes("__FLOOD_DONE__")) floodDoneResolve?.();
+              const combined = floodTail + d;
+              floodTail = combined.slice(-64);
+              if (ptyChars >= FLOOD_TARGET_BYTES && combined.includes("__FLOOD_DONE__")) floodDoneResolve?.();
               echoResolve?.(d);
             } else if (payload.type === "pty_exit" && inner?.ptyId === activePtyId) {
-              floodDoneResolve?.();
+              floodDoneReject?.(new Error(`flood pty exited prematurely on ${profile} (events=${ptyEvents}, chars=${ptyChars})`));
             }
           });
 
@@ -391,15 +394,19 @@ async function main(): Promise<void> {
           const rpcRtts: number[] = [];
           let flooding = true;
           const floodPromise = new Promise<void>((resolve, reject) => {
+            const settle = (fn: () => void) => {
+              clearTimeout(timer);
+              floodDoneResolve = null;
+              floodDoneReject = null;
+              fn();
+            };
             const timer = setTimeout(
-              () => reject(new Error(`flood timeout on ${profile} (events=${ptyEvents}, chars=${ptyChars})`)),
+              () => settle(() => reject(new Error(`flood timeout on ${profile} (events=${ptyEvents}, chars=${ptyChars})`))),
               60_000,
             );
             timer.unref();
-            floodDoneResolve = () => {
-              clearTimeout(timer);
-              resolve();
-            };
+            floodDoneResolve = () => settle(resolve);
+            floodDoneReject = (error) => settle(() => reject(error));
           });
           const floodT0 = performance.now();
           await callAction(client, projectId, "pty", "write", {
@@ -407,6 +414,7 @@ async function main(): Promise<void> {
             data: buildShellNodeCommand(floodScriptPath),
           });
 
+          let probeError: unknown = null;
           const probeLoop = (async () => {
             while (flooding) {
               const t = performance.now();
@@ -414,16 +422,26 @@ async function main(): Promise<void> {
               rpcRtts.push(performance.now() - t);
               if (flooding) await new Promise((r) => setTimeout(r, 80));
             }
-          })();
+          })().catch((error: unknown) => {
+            probeError = error;
+            floodDoneReject?.(error instanceof Error ? error : new Error(String(error)));
+          });
 
+          let floodWallMs = 0;
+          let floodStats = proxy.stats();
+          let floodPtyEvents = 0;
+          let floodChars = 0;
           try {
             await floodPromise;
+            floodWallMs = Math.round(performance.now() - floodT0);
+            floodStats = proxy.stats();
+            floodPtyEvents = ptyEvents;
+            floodChars = ptyChars;
           } finally {
             flooding = false;
-            await probeLoop.catch(() => {});
+            await probeLoop;
           }
-          const floodWallMs = Math.round(performance.now() - floodT0);
-          const floodStats = proxy.stats();
+          if (probeError) throw probeError;
           await callAction(client, projectId, "pty", "dispose", { ptyId: activePtyId, sessionId: created.sessionId });
 
           // 2. Remote interactive keystroke echo latency (12 single-char pings)
@@ -460,6 +478,10 @@ async function main(): Promise<void> {
             void callAction(client!, projectId, "pty", "write", {
               ptyId: activePtyId,
               data: buildShellNodeCommand(echoScriptPath),
+            }).catch((error: unknown) => {
+              clearTimeout(timer);
+              echoResolve = null;
+              reject(error);
             });
           });
 
@@ -468,7 +490,10 @@ async function main(): Promise<void> {
             const ch = String.fromCharCode(97 + (k % 20));
             const t0 = performance.now();
             await new Promise<void>((resolve, reject) => {
-              const timer = setTimeout(() => reject(new Error(`echo key timeout ${profile}`)), 10_000);
+              const timer = setTimeout(() => {
+                echoResolve = null;
+                reject(new Error(`echo key timeout ${profile}`));
+              }, 10_000);
               echoResolve = (d) => {
                 if (d.includes(ch)) {
                   clearTimeout(timer);
@@ -476,7 +501,11 @@ async function main(): Promise<void> {
                   resolve();
                 }
               };
-              void callAction(client!, projectId, "pty", "write", { ptyId: activePtyId, data: ch });
+              void callAction(client!, projectId, "pty", "write", { ptyId: activePtyId, data: ch }).catch((error: unknown) => {
+                clearTimeout(timer);
+                echoResolve = null;
+                reject(error);
+              });
             });
             echoMs.push(performance.now() - t0);
             await new Promise((r) => setTimeout(r, 30));
@@ -488,8 +517,8 @@ async function main(): Promise<void> {
             profile,
             run,
             floodWallMs,
-            floodPtyEvents: ptyEvents,
-            floodChars: ptyChars,
+            floodPtyEvents,
+            floodChars,
             floodDownKB: +(floodStats.downBytes / 1024).toFixed(1),
             floodRpcP50Ms: +pct(rpcRtts, 0.5).toFixed(1),
             floodRpcP95Ms: +pct(rpcRtts, 0.95).toFixed(1),

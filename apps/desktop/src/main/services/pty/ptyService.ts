@@ -4138,7 +4138,10 @@ export function createPtyService({
           await fs.promises.unlink(tmpPath).catch(() => {});
           return;
         }
-        await fs.promises.rename(tmpPath, finalPath);
+        // Keep payload writes async off the event loop, but execute the atomic
+        // metadata rename synchronously right after the generation check so a
+        // queued libuv rename can never overtake a synchronous final flush.
+        fs.renameSync(tmpPath, finalPath);
       })
       .catch(async (err) => {
         try {

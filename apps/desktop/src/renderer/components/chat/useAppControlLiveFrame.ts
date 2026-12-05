@@ -156,6 +156,7 @@ export function useAppControlLiveFrame(
   }, [imageRef]);
 
   const reset = useCallback(() => {
+    frameSeqRef.current += 1;
     // Keep the last painted frame so a dropped session can show it dimmed
     // behind Reconnect instead of blanking to an empty pane.
     setStaleSrc(srcRef.current);
@@ -193,6 +194,7 @@ export function useAppControlLiveFrame(
   }, [onFrame, parked, seedLaneId, seedPinRef, seedTargetId]);
 
   const clear = useCallback(() => {
+    frameSeqRef.current += 1;
     setStaleSrc(null);
     setActive(false);
     setInitialSrc(null);

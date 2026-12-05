@@ -209,7 +209,7 @@ function disposePty(ptyId: string, signal?: string, { sync = false }: { sync?: b
   const pty = ptys.get(ptyId);
   if (!pty) return;
   const existingState = flow.get(ptyId);
-  if (existingState) clearPendingFlush(existingState);
+  if (existingState) flushBufferedOutput(ptyId, existingState);
   resumeForExit(ptyId, pty);
   ptys.delete(ptyId);
   flow.delete(ptyId);
