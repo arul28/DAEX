@@ -46,10 +46,10 @@ export type ProcessRegistryServiceOptions = {
 };
 
 // Each beat is a SQLite write in the desktop main process and in the brain,
-// so it runs all day at idle. 15 s keeps the liveness window (3 beats) at 45 s,
-// below the 2-minute fresh-activity grace that the stale-session rescan waits
-// for anyway (`STALE_RUNNING_SESSION_RESCAN_DELAY_MS`).
-const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
+// so it runs all day at idle. 30 s keeps the liveness window (3 beats) at 90 s,
+// still below the 2-minute fresh-activity grace that the stale-session rescan
+// waits for (`STALE_RUNNING_SESSION_RESCAN_DELAY_MS`), while halving idle writes.
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 export const DEFAULT_PROCESS_REGISTRY_LIVENESS_WINDOW_MS = DEFAULT_HEARTBEAT_INTERVAL_MS * 3;
 /** How long a dead owner of `detached` session rows stays in the registry (`pruneStale`). */
 const DETACHED_OWNER_KEEP_MS = 6 * 60 * 60_000;

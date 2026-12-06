@@ -115,6 +115,12 @@ export function createAgentShellCleanup({
    * between the relaunch's check and its new process taking the row.
    */
   const held = new Map<string, number>();
+  /**
+   * Starts true so the first sweep checks any rows persisted by a prior brain.
+   * Once a sweep confirms the ledger is empty, skip repeated idle SQL reads and
+   * deletes until a new agent shell is recorded.
+   */
+  let tableMayHaveRows = true;
 
   const sweepQuietly = (): void => {
     try {
@@ -127,6 +133,7 @@ export function createAgentShellCleanup({
   const cleanup = {
     markAgentLaunched(sessionId: string): void {
       if (!sessionId) return;
+      tableMayHaveRows = true;
       // A new row: any ledger entry under the same id (a row recreated under a
       // requested id) describes an earlier shell and is reset.
       db.run(
@@ -144,6 +151,7 @@ export function createAgentShellCleanup({
      */
     markAgentRelaunched(sessionId: string): void {
       if (!sessionId) return;
+      tableMayHaveRows = true;
       db.run(
         `insert into agent_shell_cleanup (session_id, launched_at) values (?, ?)
            on conflict(session_id) do update set launched_at = excluded.launched_at, retired_reason = null`,
@@ -241,6 +249,7 @@ export function createAgentShellCleanup({
 
     /** Deletes every due shell; returns the deleted session ids. */
     sweep(nowMs: number = Date.now()): string[] {
+      if (!tableMayHaveRows) return [];
       const rows = db.all<CandidateRow>(
         `
           select
@@ -272,12 +281,21 @@ export function createAgentShellCleanup({
         const transcriptPath = row.transcriptPath?.trim();
         if (transcriptPath) removeTranscript(transcriptPath, row.sessionId);
       }
-      // The ledger only needs rows that may still be deleted.
+      // Only run the pruning write when the table actually holds rows; once
+      // confirmed empty, pause idle sweeps until the next launch writes a row.
+      const hasAny = Boolean(db.get<{ found: number }>("select 1 as found from agent_shell_cleanup limit 1"));
+      if (!hasAny) {
+        tableMayHaveRows = false;
+        return deleted;
+      }
       db.run(
         `delete from agent_shell_cleanup
           where user_input_at is not null
              or session_id not in (select id from terminal_sessions where archived_at is null)`,
       );
+      if (!db.get<{ found: number }>("select 1 as found from agent_shell_cleanup limit 1")) {
+        tableMayHaveRows = false;
+      }
       return deleted;
     },
   };

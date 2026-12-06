@@ -2,10 +2,10 @@ import { ModernRow, ModernRows, ModernSection, SettingsToggle } from "./primitiv
 import { useChatConfigToggle } from "./useChatConfigToggle";
 
 /**
- * Whether ADE suggests the next prompt for providers that do not suggest one
- * themselves. Claude Code always shows its own. Codex has its own switch, on
- * by default; every other provider shares one, off by default. The same in every project
- * on every computer.
+ * Whether ADE suggests the next prompt in the empty composer. Codex has its own
+ * switch, on by default; Claude Code (native SDK suggestions) and every other
+ * provider share `promptSuggestionsEnabled`, off by default. The same in every
+ * project on every computer.
  */
 export function PromptSuggestionsSection() {
   const codex = useChatConfigToggle("codexPromptSuggestionsEnabled", { defaultOn: true });
@@ -22,7 +22,7 @@ export function PromptSuggestionsSection() {
     <ModernSection
       group="Composer"
       title="Next prompt"
-      hint="A one-line guess at your next message in the empty prompt box. Tab fills it in. Claude Code suggests its own."
+      hint="A one-line guess at your next message in the empty prompt box. Tab fills it in."
     >
       <ModernRows>
         <ModernRow
@@ -40,11 +40,11 @@ export function PromptSuggestionsSection() {
         />
         <ModernRow
           anchor="prompt-suggestions"
-          title="Suggest the next prompt for other providers"
-          hint={hintFor(others.status, "One short call on each provider's small model per finished turn.")}
+          title="Suggest the next prompt in Claude and other chats"
+          hint={hintFor(others.status, "Uses Claude Code's native suggestion or a short small-model call per finished turn.")}
           control={(
             <SettingsToggle
-              label="Suggest the next prompt for other providers"
+              label="Suggest the next prompt in Claude and other chats"
               checked={others.enabled}
               disabled={others.status !== "loaded" || others.saving}
               onChange={(value) => void others.save(value)}

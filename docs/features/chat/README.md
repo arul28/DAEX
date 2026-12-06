@@ -2310,7 +2310,7 @@ Chat config keys (project config service; read `AiConfig` in
 | `ai.customProviders`, `ai.customModelSlugs` | Custom OpenAI/Anthropic-compatible providers and extra model slugs (both in `coerceAiConfig` and `mergeAiConfig`). |
 | `ai.chat.piExtensionsEnabled` | Load Pi extensions in chat (default true). |
 | `ai.chat.claudePluginUiEnabled` | Draw Claude mod UI (default false). |
-| `ai.chat.codexPromptSuggestionsEnabled` / `ai.chat.promptSuggestionsEnabled` | Next-prompt suggestions (Codex default true; others default false). |
+| `ai.chat.codexPromptSuggestionsEnabled` / `ai.chat.promptSuggestionsEnabled` | Next-prompt suggestions (Codex default true; Claude and other providers default false). |
 | `ai.chat.smartDecisionsEnabled` | Jev master switch (default true); groups `smartChatStatusEnabled`, `smartSettleNudgeEnabled`, `modelHintMode`, `smartPaletteEnabled`, `smartLaneEmojiEnabled` (`jevEnabled` in `shared/jevSettings.ts`). |
 | `ai.chat.jevZenCreditEnabled` | Pay Jev from the user's OpenCode Zen balance after the free allowance (default false). |
 | `ai.chat.scheduledWorkPaused` | Pause all scheduled work. |

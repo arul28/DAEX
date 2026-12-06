@@ -9,8 +9,8 @@ import { buildCodexSamplePrompt, type CodexSampleOutcome } from "./codexThreadSa
  * ADE's own "next prompt" suggestion, for providers that do not send one.
  *
  * Claude Code suggests the next prompt natively (`promptSuggestions` on the
- * SDK query). Every other provider gets one from ADE when the project turns
- * it on for this machine (`ai.chat.promptSuggestionsEnabled`): one helper
+ * SDK query) when `ai.chat.promptSuggestionsEnabled` is enabled. Every other
+ * non-Codex provider gets one from ADE under the same switch: one helper
  * call after a completed turn, whose answer goes out as the same live-only
  * `prompt_suggestion` event, so every client shows both the same way. Which
  * model runs it is the chat service's choice (`runPrompt`).

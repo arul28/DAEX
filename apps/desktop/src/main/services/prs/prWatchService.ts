@@ -453,14 +453,36 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     }
   };
 
+  let started = false;
+  const ensureTimerRunning = (): void => {
+    if (!started || timer || disposed) return;
+    timer = setInterval(() => {
+      evaluateInBackground();
+    }, deps.tickMs ?? PR_WATCH_TICK_MS);
+    timer.unref?.();
+  };
+  const pauseTimerWhenIdle = (): void => {
+    if (!timer) return;
+    clearInterval(timer);
+    timer = null;
+  };
+
   const evaluate = async (options: { prIds?: readonly string[]; force?: boolean } = {}): Promise<void> => {
     if (disposed) return;
     // GitHub rate-limited ADE's background reads: wait it out like the poller.
     const pauseUntil = (await deps.getGithubBackgroundPauseUntilMs?.()) ?? 0;
     // A dispose during that await closes the store this pass reads next.
     if (disposed || pauseUntil > now()) return;
-    const records = store.list({ activeOnly: true })
-      .filter((record) => !options.prIds || options.prIds.includes(record.prId));
+    const allActive = store.list({ activeOnly: true });
+    if (allActive.length === 0) {
+      // No active watches: stop the periodic timer until a watch is armed.
+      pauseTimerWhenIdle();
+      return;
+    }
+    ensureTimerRunning();
+    const records = options.prIds
+      ? allActive.filter((record) => options.prIds!.includes(record.prId))
+      : allActive;
     if (records.length === 0) return;
     const prs = new Map(prService.listAll().map((pr) => [pr.id, pr] as const));
     await Promise.all(records.map(async (record) => {
@@ -494,16 +516,15 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
 
   return {
     start(): void {
-      if (timer || disposed) return;
-      timer = setInterval(() => {
-        evaluateInBackground();
-      }, deps.tickMs ?? PR_WATCH_TICK_MS);
-      timer.unref?.();
+      if (started || disposed) return;
+      started = true;
+      // Evaluate once; the periodic timer arms only when an active watch exists.
       evaluateInBackground();
     },
     /** A watch just armed takes its first look now, not on the next tick. */
     onPrEvent(event: PrEventPayload): void {
       if (event.type === "pr-chat-watch-changed" && event.watch?.status === "active") {
+        ensureTimerRunning();
         evaluateInBackground({ prIds: [event.prId], force: true });
       }
     },

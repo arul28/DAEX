@@ -224,6 +224,10 @@ export function createSyncListenerPortController(
   // Per port, the last answer from a program that is not ADE and when to ask
   // again (SYNC_LOOPBACK_FOREIGN_RECHECK_MS). Any other outcome clears it.
   const foreignAnswers = new Map<number, { error: LoopbackShadowedError; step: number; recheckAtMs: number }>();
+  // When another live ADE brain (or process) holds the canonical port, back off
+  // return-to-canonical retries so a secondary/dev brain does not spawn lsof or
+  // PowerShell every 30 s indefinitely.
+  let canonicalBusyBackoff: { port: number; step: number; recheckAtMs: number } | null = null;
 
   /** Call every subscriber, from a snapshot; one that throws is logged, not fatal. */
   const emit = <T>(handlers: Iterable<(value: T) => void>, value: T, failureEvent: string): void => {
@@ -527,9 +531,29 @@ export function createSyncListenerPortController(
    * project also does this from its sync service; doing it here covers a brain
    * with no project. Called under the move lock.
    */
-  const returnToCanonicalPort = async (port: number): Promise<void> => {
+  const returnToCanonicalPort = async (port: number, periodic: boolean): Promise<void> => {
     if (canonicalPort == null || port === canonicalPort || hasConnectionHandler() || closed) return;
-    await migrateToPortLocked(canonicalPort).catch(() => null);
+    if (
+      periodic
+      && canonicalBusyBackoff
+      && canonicalBusyBackoff.port === canonicalPort
+      && Date.now() < canonicalBusyBackoff.recheckAtMs
+    ) {
+      return;
+    }
+    const migrated = await migrateToPortLocked(canonicalPort).catch(() => null);
+    if (migrated === canonicalPort) {
+      canonicalBusyBackoff = null;
+    } else if (!closed) {
+      const nextStep = canonicalBusyBackoff && canonicalBusyBackoff.port === canonicalPort
+        ? Math.min(canonicalBusyBackoff.step + 1, SYNC_LOOPBACK_FOREIGN_RECHECK_MS.length - 1)
+        : 0;
+      canonicalBusyBackoff = {
+        port: canonicalPort,
+        step: nextStep,
+        recheckAtMs: Date.now() + SYNC_LOOPBACK_FOREIGN_RECHECK_MS[nextStep]!,
+      };
+    }
   };
 
   const closeSideDoor = (): void => {
@@ -706,7 +730,7 @@ export function createSyncListenerPortController(
   };
 
   /** One self-check. Call under the move lock. */
-  const runSelfHeal = async (): Promise<void> => {
+  const runSelfHeal = async (periodic: boolean): Promise<void> => {
     if (closed || !server) return;
     const port = currentPort();
     if (port == null) return;
@@ -718,7 +742,7 @@ export function createSyncListenerPortController(
       if (closed || currentPort() !== port) return;
       const lanShadow = await findShadowedLocalAddress(port);
       if (lanShadow == null) {
-        await returnToCanonicalPort(port);
+        await returnToCanonicalPort(port, periodic);
         return;
       }
       shadowedAddress = lanShadow;
@@ -745,9 +769,9 @@ export function createSyncListenerPortController(
     notifyPortChanged({ from: port, to: nextPort, reason: "loopback-shadowed" });
   };
 
-  const healNow = (): Promise<void> => {
+  const triggerHeal = (periodic: boolean): Promise<void> => {
     if (healInFlight) return healInFlight;
-    const current = withMoveLock(runSelfHeal)
+    const current = withMoveLock(() => runSelfHeal(periodic))
       .catch((error) => {
         logger.warn?.("sync_listener.self_heal_failed", {
           error: error instanceof Error ? error.message : String(error),
@@ -760,10 +784,12 @@ export function createSyncListenerPortController(
     return current;
   };
 
+  const healNow = (): Promise<void> => triggerHeal(false);
+
   const startSelfHealMonitor = (): void => {
     if (selfHealTimer || closed) return;
     selfHealTimer = setInterval(() => {
-      void healNow();
+      void triggerHeal(true);
     }, SYNC_LISTENER_SELF_HEAL_INTERVAL_MS);
     selfHealTimer.unref?.();
   };

@@ -185,7 +185,7 @@ export type DefaultBranchAutoPullService = {
 };
 
 const DEFAULT_INTERVAL_MS = 5 * 60_000;
-const DEFAULT_START_DELAY_MS = 20_000;
+const DEFAULT_START_DELAY_MS = 2 * 60_000;
 
 export function createDefaultBranchAutoPullService(
   deps: DefaultBranchAutoPullDeps,

@@ -10,7 +10,7 @@ import type { Logger } from "../logging/logger";
 
 export const SETTLE_NUDGE_IDLE_THRESHOLD_MS = 3 * 60 * 60 * 1000;
 const SETTLE_NUDGE_SWEEP_INTERVAL_MS = 30 * 60 * 1000;
-const SETTLE_NUDGE_START_DELAY_MS = 15 * 1000;
+const SETTLE_NUDGE_START_DELAY_MS = 2 * 60 * 1000;
 /** How often the setting is re-read: switching it runs a sweep then, not at the next half hour. */
 const SETTLE_NUDGE_SETTING_CHECK_MS = 60 * 1000;
 const SETTLE_NUDGE_MAX_CALLS_PER_SWEEP = 10;
@@ -19,7 +19,8 @@ const SETTLE_NUDGE_TEXT_LIMIT = 1_500;
 
 export type SettleNudgeSweepDeps = {
   sessionService: Pick<ReturnType<typeof createSessionService>, "list" | "get" | "setSettleNudgeVerdict">;
-  agentChatService: Pick<AgentChatService, "getSessionSummary" | "readTranscript">;
+  agentChatService: Pick<AgentChatService, "getSessionSummary" | "readTranscript">
+    & Partial<Pick<AgentChatService, "listSessions">>;
   jevService: Pick<JevService, "decide" | "status">;
   /** Settings › Smart decisions: the master switch and "Settle finished chats". Read per sweep. */
   isEnabled: () => boolean;
@@ -133,12 +134,16 @@ export function createSettleNudgeSweep(deps: SettleNudgeSweepDeps) {
    * turn is still the chat's latest and nothing moved meanwhile. `countCall`
    * runs just before the Jev call, which counts against the sweep's cap.
    */
-  const judgeCandidate = async (candidate: TerminalSessionSummary, countCall: () => void): Promise<void> => {
-    const [chat, transcript] = await Promise.all([
-      deps.agentChatService.getSessionSummary(candidate.id),
-      deps.agentChatService.readTranscript(candidate.id, SETTLE_NUDGE_TRANSCRIPT_LIMIT),
-    ]);
+  const judgeCandidate = async (
+    candidate: TerminalSessionSummary,
+    prefetchedChat: AgentChatSessionSummary | null | undefined,
+    countCall: () => void,
+  ): Promise<void> => {
+    const chat = prefetchedChat !== undefined
+      ? prefetchedChat
+      : await deps.agentChatService.getSessionSummary(candidate.id);
     if (!chat || !chatCanBeJudged(chat)) return;
+    const transcript = await deps.agentChatService.readTranscript(candidate.id, SETTLE_NUDGE_TRANSCRIPT_LIMIT);
     const turn = completedTurn(transcript);
     if (!turn || !idleLongEnough(turn.endedAt, Date.now())) return;
     // Exactly 0 is a verdict hidden while the setting was off, never one of
@@ -234,12 +239,33 @@ export function createSettleNudgeSweep(deps: SettleNudgeSweepDeps) {
       const candidates = deps.sessionService.list({ limit: null })
         .filter((session) => rowCanBeJudged(session, nowMs))
         .sort((a, b) => Date.parse(rowIdleSince(a) ?? "") - Date.parse(rowIdleSince(b) ?? ""));
+      if (candidates.length === 0) return;
+
+      // Batch candidate summaries under one shared SummaryCallScope when
+      // available so a 100-chat sweep runs 1 PR-watch / kv read instead of 100x.
+      let summariesById: Map<string, AgentChatSessionSummary> | null = null;
+      if (candidates.length > 1 && typeof deps.agentChatService.listSessions === "function") {
+        try {
+          const summaries = await deps.agentChatService.listSessions(undefined, {
+            sessionIds: candidates.map((candidate) => candidate.id),
+            includeArchived: false,
+            includeIdentity: false,
+            includeAutomation: false,
+            includeSideChats: false,
+          });
+          summariesById = new Map(summaries.map((summary) => [summary.sessionId, summary]));
+        } catch {
+          summariesById = null;
+        }
+      }
+
       let attempted = 0;
 
       for (const candidate of candidates) {
         if (disposed || attempted >= SETTLE_NUDGE_MAX_CALLS_PER_SWEEP) break;
         try {
-          await judgeCandidate(candidate, () => { attempted += 1; });
+          const prefetched = summariesById ? (summariesById.get(candidate.id) ?? null) : undefined;
+          await judgeCandidate(candidate, prefetched, () => { attempted += 1; });
         } catch {
           // This is a best-effort hint. A failed read or Jev call leaves the
           // normal session row and its existing settle controls alone.
@@ -259,7 +285,9 @@ export function createSettleNudgeSweep(deps: SettleNudgeSweepDeps) {
         startupTimer = null;
         void sweep();
       }, SETTLE_NUDGE_START_DELAY_MS);
+      startupTimer.unref?.();
       interval = setInterval(() => void sweep(), SETTLE_NUDGE_SWEEP_INTERVAL_MS);
+      interval.unref?.();
       settingWatch = setInterval(() => {
         let enabled: boolean;
         try {
@@ -285,6 +313,7 @@ export function createSettleNudgeSweep(deps: SettleNudgeSweepDeps) {
         }
         lastEnabled = enabled;
       }, SETTLE_NUDGE_SETTING_CHECK_MS);
+      settingWatch.unref?.();
     },
     dispose(): void {
       disposed = true;
