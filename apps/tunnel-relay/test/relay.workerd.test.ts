@@ -774,4 +774,53 @@ describe("TunnelDurableObject in workerd", () => {
       });
     }
   });
+
+  it("re-pairs a hibernated waitMs client across zombie control replacement and close in workerd", async () => {
+    const key = "9c".repeat(24);
+    const stub = stubFor(key);
+    await claim(stub, key);
+    const epoch1 = "1".repeat(32);
+    const epoch2 = "2".repeat(32);
+
+    try {
+      // Zombie control socket from before sleep is still open.
+      const zombieControl = await openControl({ stub, key, epoch: epoch1 });
+
+      // Both a waitMs client and a non-waiting client connect while zombieControl is open.
+      const zombieOpen1 = nextMessage(zombieControl);
+      const waitingClient = await upgrade(stub, `https://relay.test/connect/${key}?ready=${RELAY_READY_VERSION}&waitMs=15000`);
+      expect(await nextMessage(waitingClient)).toBe(JSON.stringify({ t: "accepted", v: RELAY_READY_VERSION }));
+      await zombieOpen1;
+
+      const zombieOpen2 = nextMessage(zombieControl);
+      const plainClient = await upgrade(stub, `https://relay.test/connect/${key}?ready=${RELAY_READY_VERSION}`);
+      expect(await nextMessage(plainClient)).toBe(JSON.stringify({ t: "accepted", v: RELAY_READY_VERSION }));
+      await zombieOpen2;
+
+      // Force DO eviction to prove zombie re-pair survives hibernation in workerd.
+      await evictDurableObject(stub);
+
+      // Waking host connects a fresh control socket replacing zombieControl.
+      const plainClosed = nextClose(plainClient);
+      const liveControl = await openControl({ stub, key, epoch: epoch2 });
+
+      // Non-waiting client gets 4505; waitingClient is re-paired directly onto epoch2.
+      expect((await plainClosed).code).toBe(4505);
+      const open = JSON.parse(String(await nextMessage(liveControl))) as { t: string; id: string; epoch: string; readyVersion: number };
+      expect(open).toMatchObject({ t: "open", epoch: epoch2, readyVersion: RELAY_READY_VERSION });
+
+      const pipe = await openPipe({ stub, key, id: open.id, epoch: epoch2 });
+      const readyPromise = nextMessage(waitingClient);
+      liveControl.send(JSON.stringify({ t: "ready", id: open.id, epoch: epoch2 }));
+      expect(await readyPromise).toBe(JSON.stringify({ t: "ready", v: RELAY_READY_VERSION }));
+
+      const fromClient = nextMessage(pipe);
+      waitingClient.send("survived-zombie-control");
+      expect(await fromClient).toBe("survived-zombie-control");
+    } finally {
+      await runInDurableObject<TunnelDurableObject, void>(stub, (_instance, state) => {
+        for (const socket of state.getWebSockets()) socket.close(1000, "test complete");
+      });
+    }
+  });
 });

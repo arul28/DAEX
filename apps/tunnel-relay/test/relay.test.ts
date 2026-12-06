@@ -1286,11 +1286,196 @@ describe("durable socket lifecycle", () => {
     const open = JSON.parse(control.sent[0] as string) as { t: string; id: string; epoch: string; readyVersion: number };
     expect(open).toMatchObject({ t: "open", epoch: CONTROL_EPOCH, readyVersion: RELAY_READY_VERSION });
 
-    // Waiting client's attachment is now bound to the host's epoch and cleared of waitingHostUntil.
+    // Waiting client's attachment is now bound to the host's epoch; waitingHostUntil clears on ready.
     const clientAtt = client.deserializeAttachment() as Record<string, unknown>;
     expect(clientAtt.epoch).toBe(CONTROL_EPOCH);
-    expect(clientAtt.waitingHostUntil).toBeUndefined();
     expect(clientAtt.id).toBe(open.id);
+
+    const pipeSig = await hmacSha256Hex(SECRET, buildPipeSignatureBase(MACHINE_KEY, open.id, CONTROL_EPOCH, ts));
+    await durable.fetch(
+      new Request(`https://relay.test/host/${MACHINE_KEY}/pipe/${open.id}?epoch=${CONTROL_EPOCH}&ts=${ts}&sig=${pipeSig}`, {
+        headers: { Upgrade: "websocket" },
+      }),
+    );
+    await durable.webSocketMessage(control as unknown as WebSocket, JSON.stringify({ t: "ready", id: open.id, epoch: CONTROL_EPOCH }));
+    expect((client.deserializeAttachment() as Record<string, unknown>).waitingHostUntil).toBeUndefined();
+  });
+
+  it("keeps a waitMs client alive across a zombie control close while still closing non-waiting clients with 4501", async () => {
+    const { durable, state, storage } = makeDoHarness();
+    await storage.put("secret", SECRET);
+    installAcceptSocketStub(durable, state);
+
+    const epoch1 = "1".repeat(32);
+    const epoch2 = "2".repeat(32);
+    const ts = String(Math.floor(Date.now() / 1_000));
+    const sig1 = await hmacSha256Hex(SECRET, buildHostSignatureBase(MACHINE_KEY, epoch1, ts));
+    await durable.fetch(
+      new Request(`https://relay.test/host/${MACHINE_KEY}?epoch=${epoch1}&ts=${ts}&sig=${sig1}`, {
+        headers: { Upgrade: "websocket" },
+      }),
+    );
+    const zombieControl = state.sockets.find((socket) => socket.tags.includes("control"))!;
+
+    // Both a waitMs client and a non-waiting client connect while the zombie control socket is still open.
+    await durable.fetch(
+      new Request(`https://relay.test/connect/${MACHINE_KEY}?ready=2&waitMs=15000`, {
+        headers: { Upgrade: "websocket" },
+      }),
+    );
+    await durable.fetch(
+      new Request(`https://relay.test/connect/${MACHINE_KEY}?ready=2`, {
+        headers: { Upgrade: "websocket" },
+      }),
+    );
+    const [waitingClient, plainClient] = state.sockets.filter((socket) => socket.tags.includes("client"));
+    expect(waitingClient?.closes).toEqual([]);
+    expect(plainClient?.closes).toEqual([]);
+
+    // The half-open zombie control socket finally drops without a Close frame.
+    zombieControl.readyState = 3;
+    await durable.webSocketClose(
+      zombieControl as unknown as WebSocket,
+      1006,
+      "WebSocket disconnected without sending Close frame.",
+      false,
+    );
+    expect(plainClient?.closes).toEqual([
+      { code: CLOSE_HOST_OFFLINE, reason: "WebSocket disconnected without sending Close frame." },
+    ]);
+    expect(waitingClient?.closes).toEqual([]);
+
+    // Waking host registers a fresh control epoch: waitingClient is paired immediately on the same WebSocket.
+    const sig2 = await hmacSha256Hex(SECRET, buildHostSignatureBase(MACHINE_KEY, epoch2, ts));
+    await durable.fetch(
+      new Request(`https://relay.test/host/${MACHINE_KEY}?epoch=${epoch2}&ts=${ts}&sig=${sig2}`, {
+        headers: { Upgrade: "websocket" },
+      }),
+    );
+    const liveControl = state.sockets.filter((socket) => socket.tags.includes("control")).at(-1)!;
+    expect(liveControl.sent).toHaveLength(1);
+    const open = JSON.parse(liveControl.sent[0] as string) as { t: string; id: string; epoch: string; readyVersion: number };
+    expect(open).toMatchObject({ t: "open", epoch: epoch2, readyVersion: RELAY_READY_VERSION });
+
+    const pipeSig = await hmacSha256Hex(SECRET, buildPipeSignatureBase(MACHINE_KEY, open.id, epoch2, ts));
+    await durable.fetch(
+      new Request(`https://relay.test/host/${MACHINE_KEY}/pipe/${open.id}?epoch=${epoch2}&ts=${ts}&sig=${pipeSig}`, {
+        headers: { Upgrade: "websocket" },
+      }),
+    );
+    await durable.webSocketMessage(
+      liveControl as unknown as WebSocket,
+      JSON.stringify({ t: "ready", id: open.id, epoch: epoch2 }),
+    );
+    expect(waitingClient?.sent).toEqual([
+      JSON.stringify({ t: "accepted", v: RELAY_READY_VERSION }),
+      JSON.stringify({ t: "ready", v: RELAY_READY_VERSION }),
+    ]);
+    const finalAtt = waitingClient!.deserializeAttachment() as Record<string, unknown>;
+    expect(finalAtt.established).toBe(true);
+    expect(finalAtt.waitingHostUntil).toBeUndefined();
+  });
+
+  it("re-pairs a waitMs client onto a replacement control epoch while still closing non-waiting clients with 4505", async () => {
+    const { durable, state, storage } = makeDoHarness();
+    await storage.put("secret", SECRET);
+    installAcceptSocketStub(durable, state);
+
+    const epoch1 = "a".repeat(32);
+    const epoch2 = "b".repeat(32);
+    const ts = String(Math.floor(Date.now() / 1_000));
+    const sig1 = await hmacSha256Hex(SECRET, buildHostSignatureBase(MACHINE_KEY, epoch1, ts));
+    await durable.fetch(
+      new Request(`https://relay.test/host/${MACHINE_KEY}?epoch=${epoch1}&ts=${ts}&sig=${sig1}`, {
+        headers: { Upgrade: "websocket" },
+      }),
+    );
+    const zombieControl = state.sockets.find((socket) => socket.tags.includes("control"))!;
+
+    await durable.fetch(
+      new Request(`https://relay.test/connect/${MACHINE_KEY}?ready=2&waitMs=15000`, {
+        headers: { Upgrade: "websocket" },
+      }),
+    );
+    await durable.fetch(
+      new Request(`https://relay.test/connect/${MACHINE_KEY}?ready=2`, {
+        headers: { Upgrade: "websocket" },
+      }),
+    );
+    const [waitingClient, plainClient] = state.sockets.filter((socket) => socket.tags.includes("client"));
+
+    // Waking host connects a new control socket BEFORE the zombie control socket drops.
+    const sig2 = await hmacSha256Hex(SECRET, buildHostSignatureBase(MACHINE_KEY, epoch2, ts));
+    await durable.fetch(
+      new Request(`https://relay.test/host/${MACHINE_KEY}?epoch=${epoch2}&ts=${ts}&sig=${sig2}`, {
+        headers: { Upgrade: "websocket" },
+      }),
+    );
+    expect(zombieControl.closes).toEqual([{ code: 4505, reason: "replaced by newer host" }]);
+    expect(plainClient?.closes).toEqual([{ code: 4505, reason: "control replaced" }]);
+    expect(waitingClient?.closes).toEqual([]);
+
+    const liveControl = state.sockets.filter((socket) => socket.tags.includes("control")).at(-1)!;
+    expect(liveControl.sent).toHaveLength(1);
+    const open = JSON.parse(liveControl.sent[0] as string) as { t: string; id: string; epoch: string; readyVersion: number };
+    expect(open).toMatchObject({ t: "open", epoch: epoch2, readyVersion: RELAY_READY_VERSION });
+
+    // Late close callback from the superseded zombie control socket must not disturb the re-paired client.
+    await durable.webSocketClose(zombieControl as unknown as WebSocket, 4505, "replaced by newer host", true);
+    expect(waitingClient?.closes).toEqual([]);
+
+    const pipeSig = await hmacSha256Hex(SECRET, buildPipeSignatureBase(MACHINE_KEY, open.id, epoch2, ts));
+    await durable.fetch(
+      new Request(`https://relay.test/host/${MACHINE_KEY}/pipe/${open.id}?epoch=${epoch2}&ts=${ts}&sig=${pipeSig}`, {
+        headers: { Upgrade: "websocket" },
+      }),
+    );
+    await durable.webSocketMessage(
+      liveControl as unknown as WebSocket,
+      JSON.stringify({ t: "ready", id: open.id, epoch: epoch2 }),
+    );
+    expect(waitingClient?.sent).toEqual([
+      JSON.stringify({ t: "accepted", v: RELAY_READY_VERSION }),
+      JSON.stringify({ t: "ready", v: RELAY_READY_VERSION }),
+    ]);
+  });
+
+  it("expires a waitMs client at waitMs even when a silent zombie control socket never drops", async () => {
+    const { durable, state, storage } = makeDoHarness();
+    await storage.put("secret", SECRET);
+    installAcceptSocketStub(durable, state);
+
+    const epoch1 = "c".repeat(32);
+    const ts = String(Math.floor(Date.now() / 1_000));
+    const sig1 = await hmacSha256Hex(SECRET, buildHostSignatureBase(MACHINE_KEY, epoch1, ts));
+    await durable.fetch(
+      new Request(`https://relay.test/host/${MACHINE_KEY}?epoch=${epoch1}&ts=${ts}&sig=${sig1}`, {
+        headers: { Upgrade: "websocket" },
+      }),
+    );
+
+    const before = Date.now();
+    await durable.fetch(
+      new Request(`https://relay.test/connect/${MACHINE_KEY}?ready=2&waitMs=5000`, {
+        headers: { Upgrade: "websocket" },
+      }),
+    );
+    const waitingClient = state.sockets.find((socket) => socket.tags.includes("client"))!;
+    const scheduledAlarm = await storage.getAlarm();
+    expect(scheduledAlarm).not.toBeNull();
+    expect(scheduledAlarm!).toBeLessThanOrEqual(before + 6_000);
+
+    // Expire waitMs (as after hibernation) while zombie control socket is still open.
+    waitingClient.serializeAttachment({
+      ...(waitingClient.deserializeAttachment() as Record<string, unknown>),
+      waitingHostUntil: Date.now() - 1,
+    });
+    const afterWake = new TunnelDurableObject(
+      state as unknown as DurableObjectState,
+      {} as TunnelRelayEnv,
+    );
+    await afterWake.alarm();
+    expect(waitingClient.closes).toEqual([{ code: CLOSE_HOST_OFFLINE, reason: "host offline" }]);
   });
 
   it("closes an expired waitMs client with 4501 on alarm and enforces maxTunnels while waiting", async () => {
