@@ -724,6 +724,7 @@ const noDirectEnvPath = {
 const CHILD_PROCESS_SPAWN_FNS = new Set(["spawn", "spawnSync", "execFile", "execFileSync"]);
 const ASYNC_CALLBACK_FNS = new Set(["execFile"]);
 const OPTIONS_IDENT_NAME = /opt/i;
+const CALLBACK_IDENT_NAME = /^(?:cb|callback|done|onDone|handler|listener)$|Callback$/;
 
 function isCallbackNode(node) {
   if (!node) return false;
@@ -789,7 +790,7 @@ const noMissingWindowsHide = {
             args.length === 3 &&
             args[1]?.type === "ArrayExpression" &&
             last?.type === "Identifier" &&
-            !OPTIONS_IDENT_NAME.test(last.name)
+            CALLBACK_IDENT_NAME.test(last.name)
           ) {
             // execFile(cmd, [...], callback)
             args.pop();

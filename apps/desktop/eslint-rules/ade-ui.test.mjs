@@ -280,6 +280,7 @@ tester.run("no-missing-windows-hide", rule("no-missing-windows-hide"), {
     "import { execFileSync } from 'child_process';\nexecFileSync('git', ['status'], { cwd, windowsHide: true });",
     "import { spawn } from 'node:child_process';\nspawn('git', ['status'], { ...opts });",
     "import { spawn } from 'node:child_process';\nspawn('git', ['status'], spawnOptions);",
+    "import { execFile } from 'node:child_process';\nexecFile('git', ['status'], settings);",
     "import { execFile } from 'node:child_process';\nexecFile('git', ['status'], { windowsHide: true }, cb);",
     "spawn('not-imported', ['a'], { cwd });",
   ],
