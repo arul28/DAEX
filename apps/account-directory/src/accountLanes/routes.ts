@@ -12,7 +12,7 @@ import { UNREADABLE_REQUEST_MESSAGE, fail, json, tooManyRequests } from "../clou
 import { inList, projectKeysOf } from "../cloud/repositoryAddresses";
 import { logCloud, takeRequest } from "../cloud/store";
 import { readBoundedBody } from "../sinkUtils";
-import { trustedHttpsOrigin } from "../trustedOrigin";
+import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "../trustedOrigin";
 
 /**
  * The account lane index (README, "ADE without a computer"): every machine's
@@ -29,9 +29,8 @@ import { trustedHttpsOrigin } from "../trustedOrigin";
  * and no browser origin for the publish (brains only).
  */
 
-export type AccountLaneEnv = CallerTokenEnv & {
+export type AccountLaneEnv = CallerTokenEnv & WebClientOriginEnv & {
   DB: D1Database;
-  WEB_CLIENT_ORIGIN?: string;
   ONLINE_WINDOW_MS?: string;
 };
 
@@ -85,9 +84,8 @@ function readEntry(value: unknown): AccountLaneIndexEntry | null {
 export async function handleAccountLanesRequest(request: Request, env: AccountLaneEnv): Promise<Response> {
   const url = new URL(request.url);
   const requestOrigin = request.headers.get("origin");
-  const allowedOrigin = trustedHttpsOrigin(env.WEB_CLIENT_ORIGIN, { requireExactOrigin: true });
   // The read only: a browser never publishes a machine's lanes.
-  const corsOrigin = requestOrigin && allowedOrigin && requestOrigin === allowedOrigin ? allowedOrigin : null;
+  const corsOrigin = matchTrustedWebClientOrigin(requestOrigin, env);
   if (request.method === "OPTIONS") {
     if (!corsOrigin) return fail("origin_not_allowed", "This origin can't call the DAEX lane list.", 403);
     if ((request.headers.get("access-control-request-method") ?? "").toUpperCase() !== "GET") return fail("bad_request", "That method isn't allowed here.", 405);

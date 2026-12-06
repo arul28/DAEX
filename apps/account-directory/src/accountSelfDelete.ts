@@ -4,7 +4,7 @@ import { fail, json } from "./cloud/http";
 import { reportCloudFailure } from "./cloud/store";
 import { ACCOUNT_DELETE_PATH, type AccountDeleteResponse } from "./clientMinimumContract";
 import { readBoundedBody } from "./sinkUtils";
-import { trustedHttpsOrigin } from "./trustedOrigin";
+import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "./trustedOrigin";
 
 /**
  * `POST /account/delete` (`clientMinimumContract.ts`): the signed-in person
@@ -20,10 +20,9 @@ import { trustedHttpsOrigin } from "./trustedOrigin";
  * unless Clerk confirmed, so a refused delete never erases a live account.
  */
 
-export type AccountSelfDeleteEnv = CallerTokenEnv & {
+export type AccountSelfDeleteEnv = CallerTokenEnv & WebClientOriginEnv & {
   DB: D1Database;
   CLERK_SECRET_KEY?: string;
-  WEB_CLIENT_ORIGIN?: string;
 };
 
 const CLERK_BACKEND_API_URL = "https://api.clerk.com/v1";
@@ -40,8 +39,7 @@ export async function handleAccountSelfDeleteRequest(
   fetchImpl: typeof fetch = fetch,
 ): Promise<Response> {
   const requestOrigin = request.headers.get("origin");
-  const allowedOrigin = trustedHttpsOrigin(env.WEB_CLIENT_ORIGIN, { requireExactOrigin: true });
-  const corsOrigin = requestOrigin && allowedOrigin && requestOrigin === allowedOrigin ? allowedOrigin : null;
+  const corsOrigin = matchTrustedWebClientOrigin(requestOrigin, env);
   const withCors = (response: Response): Response => {
     if (!corsOrigin) return response;
     const headers = new Headers(response.headers);

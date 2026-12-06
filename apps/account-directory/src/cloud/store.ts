@@ -119,8 +119,10 @@ export type CloudEnv = CallerTokenEnv & CloudEmailEnv & {
   CLOUD_CHAT_MASTER_KEY?: string;
   /** `production` only in the deployed config (`sentry.ts`). */
   SENTRY_ENVIRONMENT?: string;
-  /** The hosted web client's exact origin: the only browser origin `/cloud/*` answers (CORS). */
+  /** The hosted web client's exact origin: the canonical browser origin for `/cloud/*` CORS and redirects. */
   WEB_CLIENT_ORIGIN?: string;
+  /** Optional comma-separated extra exact https web-client origins allowed by CORS and web billing returns. */
+  WEB_CLIENT_EXTRA_ORIGINS?: string;
   /** The server launcher's join mints the device sign-in link with Clerk's backend key (`deviceAppApproval.ts`). */
   CLERK_SECRET_KEY?: string;
   DEVICE_PAGE_ORIGIN?: string;

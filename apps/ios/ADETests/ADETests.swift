@@ -1632,6 +1632,19 @@ final class ADETests: XCTestCase {
       .githubNumber(42, repoOwner: "arul", repoName: "ADE")
     )
     XCTAssertEqual(service.requestedPrNavigation?.detailTab, .overview)
+
+    for host in ["daex.dev", "app.daex.dev"] {
+      service.requestedPrNavigation = nil
+      DeepLinkRouter.shared.handle(try XCTUnwrap(URL(string:
+        "https://\(host)/open?type=pr&repo=arul/ADE&number=42&tab=activity"
+      )))
+      XCTAssertEqual(
+        service.requestedPrNavigation?.target,
+        .githubNumber(42, repoOwner: "arul", repoName: "ADE")
+      )
+      XCTAssertEqual(service.requestedPrNavigation?.detailTab, .overview)
+    }
+    XCTAssertFalse(ADEDeepLinkURLParsing.isADEWebHost("evil.daex.dev"))
   }
 
   func testDeepLinkRepoParserRejectsMalformedRepoValues() throws {

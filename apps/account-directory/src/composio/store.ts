@@ -62,6 +62,7 @@ export type ComposioEnv = ComposioClientEnv & {
   CLERK_ISSUER: string;
   CLERK_OAUTH_CLIENT_ID: string;
   WEB_CLIENT_ORIGIN?: string;
+  WEB_CLIENT_EXTRA_ORIGINS?: string;
 };
 
 type ConnectionDbRow = {

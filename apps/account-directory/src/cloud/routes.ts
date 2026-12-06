@@ -22,7 +22,7 @@ import { ADE_FREE_MODELS } from "../../../desktop/src/shared/adeFreeModels";
 import { freeRuleCharges, noteComputerNetwork, rateMilliFor, smallUsesNoHours, smallUsesNoHoursToday } from "./sponsoredSmall";
 import { pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
 import { readConsent, requestNetwork, sponsoredRequester } from "./sponsoredConsent";
-import { trustedHttpsOrigin } from "../trustedOrigin";
+import { matchTrustedWebClientOrigin, trustedHttpsOrigin } from "../trustedOrigin";
 import { cancelServerLaunch, freeModelGateOf, handleLaunchJoin, isLaunchJoinRequest, launchAutoSizeCheck, rememberLaunchSetupDisk, routeLaunches, scheduleAfterDeleteRetry, startServerLaunch, type LaunchRouteDeps } from "./launches";
 import { noteLaunchComputerUse } from "./launchComputerUse";
 import { createAnswerOf, createInProgress, type CreateComputerExtras, type CreateComputerOutcome, type ReplayOutcome } from "./createOutcome";
@@ -2461,10 +2461,11 @@ const BILLING_PATHS = new Set<string>([CLOUD_PATHS.billingCheckout, CLOUD_PATHS.
  * names, so no request can make Stripe send anyone anywhere else. Null for a
  * `returnTo` this server can't honour (an unknown value, or no web client).
  */
-function billingReturnOf(env: CloudEnv, url: URL, returnTo: unknown): BillingReturnUrlFor | null {
+function billingReturnOf(env: CloudEnv, url: URL, returnTo: unknown, requestOrigin: string | null): BillingReturnUrlFor | null {
   if (returnTo === undefined) return accountReturnUrl(env, url.origin);
   if (returnTo !== "web") return null;
-  const webOrigin = trustedHttpsOrigin(env.WEB_CLIENT_ORIGIN, { requireExactOrigin: true });
+  const webOrigin = matchTrustedWebClientOrigin(requestOrigin, env)
+    ?? trustedHttpsOrigin(env.WEB_CLIENT_ORIGIN, { requireExactOrigin: true });
   return webOrigin ? webReturnUrl(webOrigin) : null;
 }
 
@@ -2506,7 +2507,7 @@ async function routeBilling(request: Request, url: URL, path: string, env: Cloud
     const body = await readJson(request);
     if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
     if (path === CLOUD_PATHS.billingPortal || path === CLOUD_PATHS.billingFreeUnlock || path === CLOUD_PATHS.billingCheckout) {
-      const back = billingReturnOf(env, url, body.returnTo);
+      const back = billingReturnOf(env, url, body.returnTo, request.headers.get("origin"));
       if (!back) return badRequest("DAEX Cloud can't send you back there after billing.");
       if (path === CLOUD_PATHS.billingPortal) return json(await createPortalUrl(env, userId, back, now));
       // A card saved with no charge starts the free hours of a GitHub account younger than 30 days.
@@ -2768,8 +2769,7 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
  */
 export async function handleCloudRequest(request: Request, env: CloudEnv, waitUntil?: CloudWaitUntil): Promise<Response> {
   const requestOrigin = request.headers.get("origin");
-  const allowedOrigin = trustedHttpsOrigin(env.WEB_CLIENT_ORIGIN, { requireExactOrigin: true });
-  const corsOrigin = requestOrigin && allowedOrigin && requestOrigin === allowedOrigin ? allowedOrigin : null;
+  const corsOrigin = matchTrustedWebClientOrigin(requestOrigin, env);
   if (request.method === "OPTIONS") {
     if (!corsOrigin) return fail("origin_not_allowed", "This origin can't call DAEX Cloud.", 403);
     const wanted = request.headers.get("access-control-request-method")?.toUpperCase() ?? "";

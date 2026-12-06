@@ -4,7 +4,7 @@ import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
 import { parseMachineKey, parseRepoKey } from "../laneShares/shareRows";
 import { logAccountProject } from "../logging";
 import { readBoundedBody } from "../sinkUtils";
-import { trustedHttpsOrigin } from "../trustedOrigin";
+import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "../trustedOrigin";
 import {
   ACCOUNT_PROJECT_ID_PATTERN,
   ACCOUNT_PROJECT_MAX_BODY_BYTES,
@@ -44,9 +44,8 @@ import {
  * machine directory routes.
  */
 
-export type AccountProjectEnv = CallerTokenEnv & {
+export type AccountProjectEnv = CallerTokenEnv & WebClientOriginEnv & {
   DB: D1Database;
-  WEB_CLIENT_ORIGIN?: string;
 };
 
 const PREFIX = ACCOUNT_PROJECT_PATHS.root;
@@ -102,10 +101,9 @@ export async function handleAccountProjectRequest(request: Request, env: Account
   const path = url.pathname.replace(/\/+$/, "") || "/";
   const route = matchRoute(path);
   const requestOrigin = request.headers.get("origin");
-  const allowedOrigin = trustedHttpsOrigin(env.WEB_CLIENT_ORIGIN, { requireExactOrigin: true });
   const machineOnly = route?.kind === "copies";
-  const corsOrigin = route && !machineOnly && requestOrigin && allowedOrigin && requestOrigin === allowedOrigin
-    ? allowedOrigin
+  const corsOrigin = route && !machineOnly
+    ? matchTrustedWebClientOrigin(requestOrigin, env)
     : null;
 
   if (request.method === "OPTIONS") {

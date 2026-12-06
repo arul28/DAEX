@@ -10,7 +10,7 @@ const PAGE_CSP = `default-src 'none'; style-src 'unsafe-inline'; ${BRAND_IMG_SRC
 
 export function safeComposioReturnUrl(
   raw: string | null | undefined,
-  allowedHttpsOrigin: string | null,
+  allowedHttpsOrigin: string | readonly string[] | null,
 ): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
@@ -18,10 +18,13 @@ export function safeComposioReturnUrl(
   if (trimmed.startsWith("daex://") || trimmed.startsWith("ade://")) {
     return trimmed;
   }
-  if (!allowedHttpsOrigin) return null;
+  const allowedOrigins = typeof allowedHttpsOrigin === "string"
+    ? [allowedHttpsOrigin]
+    : (allowedHttpsOrigin ?? []);
+  if (allowedOrigins.length === 0) return null;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol === "https:" && parsed.origin === allowedHttpsOrigin) {
+    if (parsed.protocol === "https:" && allowedOrigins.includes(parsed.origin)) {
       return parsed.toString();
     }
   } catch {
@@ -34,7 +37,7 @@ export function composioCallbackPage(input: {
   appName: string;
   ok: boolean;
   returnUrl?: string | null;
-  allowedHttpsOrigin?: string | null;
+  allowedHttpsOrigin?: string | readonly string[] | null;
 }): Response {
   const app = escapeHtml(input.appName || "Your app");
   const openHref = safeComposioReturnUrl(input.returnUrl, input.allowedHttpsOrigin ?? null)

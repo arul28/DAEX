@@ -73,6 +73,12 @@ export const ADE_DEEPLINK_HTTPS_HOST = BRAND.LEGACY_DOMAIN;
  * {@link ADE_DEEPLINK_HTTPS_HOST}; its page hands off to the web client.
  */
 export const ADE_DEEPLINK_LEGACY_HTTPS_HOSTS = ["ade.app", "app.ade-app.dev"] as const;
+/**
+ * Next-domain hosts accepted ahead of flipping {@link ADE_DEEPLINK_HTTPS_HOST},
+ * so builds shipped before the cutover already open `daex.dev` and `app.daex.dev`
+ * links seamlessly.
+ */
+export const ADE_DEEPLINK_FUTURE_HTTPS_HOSTS = ["daex.dev", "app.daex.dev"] as const;
 export const ADE_DEEPLINK_HTTPS_PATH = "/open";
 export const ADE_DEEPLINK_HTTPS_BASE_URL = `https://${ADE_DEEPLINK_HTTPS_HOST}${ADE_DEEPLINK_HTTPS_PATH}`;
 
@@ -514,7 +520,8 @@ function readEnvelopeParams(searchParams: URLSearchParams): DeeplinkEnvelope | u
 export function isAdeDeeplinkHttpsHost(host: string): boolean {
   const normalized = host.trim().toLowerCase();
   return normalized === ADE_DEEPLINK_HTTPS_HOST
-    || ADE_DEEPLINK_LEGACY_HTTPS_HOSTS.some((legacyHost) => legacyHost === normalized);
+    || ADE_DEEPLINK_LEGACY_HTTPS_HOSTS.some((legacyHost) => legacyHost === normalized)
+    || ADE_DEEPLINK_FUTURE_HTTPS_HOSTS.some((futureHost) => futureHost === normalized);
 }
 
 function encodeBranchSegment(branch: string): string {

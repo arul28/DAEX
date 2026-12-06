@@ -789,10 +789,11 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
 - Each plan and add-on is its own product, so Checkout names each line. The
   customer gets the account's email from Clerk.
 - Checkout, the portal and free-unlock answer a URL; Stripe returns to
-  `/billing/return`. With `returnTo: "web"`, it returns to this server's own
-  `WEB_CLIENT_ORIGIN` at `/?cloudReturn=<outcome>`, never an address from the
-  request. Any other `returnTo` is 400. `extra-hours` takes `{ enabled }`,
-  paid plans only.
+  `/billing/return`. With `returnTo: "web"`, it returns to the matching
+  trusted hosted web-client origin (`WEB_CLIENT_ORIGIN` or
+  `WEB_CLIENT_EXTRA_ORIGINS`, falling back to `WEB_CLIENT_ORIGIN`) at
+  `/?cloudReturn=<outcome>`, never an arbitrary address from the request. Any
+  other `returnTo` is 400. `extra-hours` takes `{ enabled }`, paid plans only.
 - `POST /webhooks/stripe` checks the signature, not a bearer. Production
   (`SENTRY_ENVIRONMENT=production`) drops `livemode: false` events with a 200.
   `cloud_stripe_events` runs each event once, and a handler re-reads the
@@ -1484,9 +1485,10 @@ To set up either one:
    `CLERK_OAUTH_CLIENT_ID` and the secret `CLERK_SECRET_KEY` (approvals, emails,
    lane share invites). Register `https://<worker-host>/device/callback` as a
    redirect URI of the Clerk OAuth application.
-3. Set `WEB_CLIENT_ORIGIN` (the only cross-origin caller that may send an
-   account bearer), `PUSH_RELAY_URL`, and the secret `DIRECTORY_AUTH_SECRET`
-   (the same value as on the push relay).
+3. Set `WEB_CLIENT_ORIGIN` (and optionally comma-separated
+   `WEB_CLIENT_EXTRA_ORIGINS`, the cross-origin web-client callers that may
+   send an account bearer), `PUSH_RELAY_URL`, and the secret
+   `DIRECTORY_AUTH_SECRET` (the same value as on the push relay).
 4. Create the R2 buckets before the first deploy that binds them
    (`wrangler deploy` does not create buckets): `ade-diagnostics`,
    `ade-cloud-chats` and their `-production` copies. A missing diagnostics

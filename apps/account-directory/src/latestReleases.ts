@@ -3,7 +3,7 @@ import { createLatestByTrackReader } from "../../desktop/src/shared/latestByTrac
 import { authenticate, type CallerTokenEnv } from "./callerToken";
 import { fail, json } from "./cloud/http";
 import { LATEST_RELEASES_PATH, type LatestReleasesResponse } from "./latestReleasesContract";
-import { trustedHttpsOrigin } from "./trustedOrigin";
+import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "./trustedOrigin";
 
 /**
  * `GET /releases/latest` (`latestReleasesContract.ts`).
@@ -20,7 +20,7 @@ import { trustedHttpsOrigin } from "./trustedOrigin";
  * the last value that track had.
  */
 
-export type LatestReleasesEnv = CallerTokenEnv & { WEB_CLIENT_ORIGIN?: string };
+export type LatestReleasesEnv = CallerTokenEnv & WebClientOriginEnv;
 
 const READ_INTERVAL_MS = 10 * 60_000;
 const FETCH_TIMEOUT_MS = 8_000;
@@ -54,8 +54,7 @@ export function isLatestReleasesRequest(url: URL): boolean {
 
 export async function handleLatestReleasesRequest(request: Request, env: LatestReleasesEnv): Promise<Response> {
   const requestOrigin = request.headers.get("origin");
-  const allowedOrigin = trustedHttpsOrigin(env.WEB_CLIENT_ORIGIN, { requireExactOrigin: true });
-  const corsOrigin = requestOrigin && allowedOrigin && requestOrigin === allowedOrigin ? allowedOrigin : null;
+  const corsOrigin = matchTrustedWebClientOrigin(requestOrigin, env);
 
   if (request.method === "OPTIONS") {
     if (!corsOrigin) return fail("origin_not_allowed", "This origin can't read DAEX releases.", 403);

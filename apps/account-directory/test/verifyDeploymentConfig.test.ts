@@ -224,6 +224,18 @@ describe("account directory deployment preflight", () => {
     // The default environment does not set it, so it is not affected.
     expect(verify({ environments: ["default"], config }).devicePageOrigins).toEqual([]);
   });
+
+  it.each([
+    ["a path", "https://app.daex.dev/open"],
+    ["a trailing slash", "https://app.daex.dev/"],
+    ["plain http", "http://app.daex.dev"],
+    ["an empty comma entry", "https://app.daex.dev, "],
+  ])("fails when WEB_CLIENT_EXTRA_ORIGINS has an invalid entry (%s)", (_label, value) => {
+    const vars = { ...completeVars, WEB_CLIENT_EXTRA_ORIGINS: value };
+    const config = { vars: completeVars, services: relayBinding, env: { production: { vars, services: relayBinding } } };
+    expect(() => verify({ environments: ["production"], config })).toThrow(DeploymentConfigError);
+    expect(() => verify({ environments: ["production"], config })).toThrow(/WEB_CLIENT_EXTRA_ORIGINS for the production environment/);
+  });
 });
 
 describe("sign-in page check", () => {

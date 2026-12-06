@@ -13,7 +13,7 @@ import {
 } from "../cloud/contract";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson, tooManyRequests } from "../cloud/http";
 import { logCloud, takeRequest } from "../cloud/store";
-import { trustedHttpsOrigin } from "../trustedOrigin";
+import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "../trustedOrigin";
 
 /**
  * The spend cap's counted dollars (ADE-233). The cap's rules live in the
@@ -38,9 +38,8 @@ import { trustedHttpsOrigin } from "../trustedOrigin";
  * web client's exact origin may read; only machines (no Origin) report.
  */
 
-export type AccountSpendEnv = CallerTokenEnv & {
+export type AccountSpendEnv = CallerTokenEnv & WebClientOriginEnv & {
   DB: D1Database;
-  WEB_CLIENT_ORIGIN?: string;
 };
 
 const PATH = CLOUD_PATHS.accountSpend;
@@ -333,8 +332,7 @@ async function handleTotals(url: URL, env: AccountSpendEnv, userId: string, now:
 
 export async function handleAccountSpendRequest(request: Request, env: AccountSpendEnv, now = Date.now()): Promise<Response> {
   const requestOrigin = request.headers.get("origin");
-  const allowedOrigin = trustedHttpsOrigin(env.WEB_CLIENT_ORIGIN, { requireExactOrigin: true });
-  const corsOrigin = requestOrigin && allowedOrigin && requestOrigin === allowedOrigin ? allowedOrigin : null;
+  const corsOrigin = matchTrustedWebClientOrigin(requestOrigin, env);
   if (request.method === "OPTIONS") {
     if (!corsOrigin) return fail("origin_not_allowed", "This origin can't call DAEX's spend totals.", 403);
     const method = (request.headers.get("access-control-request-method") ?? "").toUpperCase();

@@ -247,6 +247,7 @@
     // Exact hosted web-client origin allowed to read /account/machines.
     // Set to the production HTTPS origin before deployment.
     "WEB_CLIENT_ORIGIN": "https://app.ade-app.dev",
+    "WEB_CLIENT_EXTRA_ORIGINS": "https://app.daex.dev",
     // Push relay origin. Removing a machine forwards the removal here so its
     // Activity is purged and it cannot publish again; a machine removal fails
     // loudly (502) when this is unset or unreachable. A Clerk `user.deleted`
@@ -385,6 +386,7 @@
         // The only environment Sentry hears from (src/sentry.ts drops the rest).
         "SENTRY_ENVIRONMENT": "production",
         "WEB_CLIENT_ORIGIN": "https://app.ade-app.dev",
+        "WEB_CLIENT_EXTRA_ORIGINS": "https://app.daex.dev",
         "PUSH_RELAY_URL": "https://ade-push-relay.arulsharma1028.workers.dev",
         // Same ceiling as the default environment, and set explicitly: wrangler
         // environments do not inherit `vars`, so an omission here would silently

@@ -217,6 +217,17 @@ export function verifyDirectoryDeploymentConfig(args) {
       }
       devicePageOrigins.push({ environment, origin });
     }
+    if (isConfiguredVar(vars.WEB_CLIENT_EXTRA_ORIGINS)) {
+      const entries = String(vars.WEB_CLIENT_EXTRA_ORIGINS).split(",");
+      for (const rawEntry of entries) {
+        const entry = rawEntry.trim();
+        if (!entry || !exactHttpsOrigin(entry)) {
+          throw new DeploymentConfigError(
+            `WEB_CLIENT_EXTRA_ORIGINS for the ${environment} environment must be comma-separated https origins with no path or query, and "${vars.WEB_CLIENT_EXTRA_ORIGINS}" is not`,
+          );
+        }
+      }
+    }
     for (const { name, codeDefault } of DEFAULTED_VARS) {
       if (!isConfiguredVar(vars[name])) {
         warnings.push(
