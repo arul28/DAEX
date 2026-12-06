@@ -1447,7 +1447,17 @@ export function createAccountAuthService(args: {
     inspected: EnvCredential;
   } | null => {
     const credential = readRawEnvCredential();
-    if (!credential) return null;
+    if (!credential) {
+      if (envSessionCredential !== null) {
+        envCredentialEpoch += 1;
+        envSessionCredential = null;
+        envSession = null;
+        envRefreshInFlight = null;
+        envRefreshToken = null;
+        clearAccountConditionalEtagCaches();
+      }
+      return null;
+    }
     const inspected = inspectEnvCredential(credential);
     resetEnvSessionIfCredentialChanged(credential, inspected);
     return rejectDevelopmentEnvCredential(inspected)

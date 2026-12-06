@@ -241,10 +241,10 @@ export function onCloudAccessAnswerChanged(listener: () => void): () => void {
 }
 
 function setAccessCache(next: { key: string; enabled: boolean; at: number } | null): void {
-  const keyChanged = next?.key !== accessCache?.key;
-  const changed = keyChanged || next?.enabled !== accessCache?.enabled;
+  const switchedOrSignedOut = accessCache !== null && next?.key !== accessCache.key;
+  const changed = next?.key !== accessCache?.key || next?.enabled !== accessCache?.enabled;
   accessCache = next;
-  if (keyChanged) clearCloudApiEtagCache();
+  if (switchedOrSignedOut) clearCloudApiEtagCache();
   if (!changed) return;
   for (const listener of [...accessAnswerListeners]) {
     try {
