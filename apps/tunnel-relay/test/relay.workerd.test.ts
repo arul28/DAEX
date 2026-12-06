@@ -38,62 +38,124 @@ type Attachment = {
   ts: number;
 };
 
+const TEARDOWN_DEADLINE_MS = 2_000;
+
 function waitForClientClose(socket: WebSocket): Promise<void> {
-  if (socket.readyState === WebSocket.CLOSED) return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    const done = () => {
+  // In workerd's WebSocketPair harness, a client-initiated socket.close()
+  // transitions readyState to CLOSING (2) without emitting a client "close"
+  // event. Only await handshake completion on sockets still open/connecting.
+  if (socket.readyState !== WebSocket.OPEN && socket.readyState !== WebSocket.CONNECTING) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
       clearTimeout(timer);
-      socket.removeEventListener("close", done);
-      socket.removeEventListener("error", done);
+      socket.removeEventListener("close", onClosed);
+      socket.removeEventListener("error", onClosed);
+    };
+    const onClosed = () => {
+      cleanup();
       resolve();
     };
-    const timer = setTimeout(done, 200);
-    socket.addEventListener("close", done, { once: true });
-    socket.addEventListener("error", done, { once: true });
+    const timer = setTimeout(() => {
+      cleanup();
+      if (socket.readyState === WebSocket.CLOSED) {
+        resolve();
+        return;
+      }
+      reject(new Error(`Client WebSocket did not close within ${TEARDOWN_DEADLINE_MS}ms (readyState=${socket.readyState})`));
+    }, TEARDOWN_DEADLINE_MS);
+    socket.addEventListener("close", onClosed, { once: true });
+    socket.addEventListener("error", onClosed, { once: true });
   });
 }
 
-async function drainDurableObjectSockets(stub: DurableObjectStub): Promise<void> {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
-    const remaining = await runInDurableObject<TunnelDurableObject, number>(
-      stub,
-      (_instance, state) => state.getWebSockets().length,
+/**
+ * Closes all hibernatable WebSockets on a machine DO and waits on a real
+ * completion signal from `webSocketClose` (rather than wall-clock sleeps) so
+ * every async `logTunnel("socket_closed", ...)` finishes before Vitest tears
+ * down the worker RPC channel. Fails loudly if the bounded deadline expires.
+ */
+async function closeAndDrainDurableObject(key: string, stub: DurableObjectStub): Promise<void> {
+  const { openCount, remaining } = await runInDurableObject<
+    TunnelDurableObject,
+    { openCount: number; remaining: number }
+  >(stub, async (instance, state) => {
+    const toClose = state.getWebSockets();
+    if (toClose.length === 0) return { openCount: 0, remaining: 0 };
+
+    const pending = new Set<WebSocket>(toClose);
+    const hadOwnClose = Object.prototype.hasOwnProperty.call(instance, "webSocketClose");
+    const previousClose = instance.webSocketClose;
+    let resolveDrained!: () => void;
+    const drained = new Promise<void>((resolve) => {
+      resolveDrained = resolve;
+    });
+    const finishIfDrained = () => {
+      if (pending.size === 0) resolveDrained();
+    };
+    const wrappedClose: TunnelDurableObject["webSocketClose"] = async (ws, code, reason, wasClean) => {
+      try {
+        await previousClose.call(instance, ws, code, reason, wasClean);
+      } finally {
+        pending.delete(ws);
+        finishIfDrained();
+      }
+    };
+    instance.webSocketClose = wrappedClose;
+
+    for (const socket of toClose) {
+      try {
+        socket.close(1000, "test complete");
+      } catch {
+        // Already closed; no webSocketClose callback will fire for it.
+        pending.delete(socket);
+      }
+    }
+    finishIfDrained();
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        drained,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, TEARDOWN_DEADLINE_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      if (instance.webSocketClose === wrappedClose) {
+        if (hadOwnClose) {
+          instance.webSocketClose = previousClose;
+        } else {
+          delete (instance as Partial<TunnelDurableObject>).webSocketClose;
+        }
+      }
+    }
+    return { openCount: toClose.length, remaining: pending.size + state.getWebSockets().length };
+  });
+
+  if (remaining > 0) {
+    throw new Error(
+      `Durable Object ${key.slice(0, 8)} failed to drain WebSockets within ${TEARDOWN_DEADLINE_MS}ms `
+      + `(started=${openCount}, remaining=${remaining})`,
     );
-    if (remaining === 0) break;
-    await new Promise((resolve) => setTimeout(resolve, 5));
   }
-  // One extra turn inside the DO ensures any already-dispatched async
-  // webSocketClose callback (and its logTunnel console output) finishes before
-  // Vitest begins tearing down the worker RPC channel.
-  await new Promise((resolve) => setTimeout(resolve, 10));
-  await runInDurableObject<TunnelDurableObject, void>(stub, () => {});
 }
 
 afterEach(async () => {
   const sockets = [...openSockets];
   openSockets.clear();
-  const stubs = [...usedMachineKeys].map((key) => env.TUNNEL.get(env.TUNNEL.idFromName(key)));
+  const entries = [...usedMachineKeys].map((key) => ({
+    key,
+    stub: env.TUNNEL.get(env.TUNNEL.idFromName(key)),
+  }));
   usedMachineKeys.clear();
 
-  // Attach close listeners before server-side close so we know each client peer
-  // finished the close handshake.
+  // Attach client close listeners before DO-side close so we observe every open
+  // client peer finishing its close handshake.
   const pendingClientCloses = sockets.map(waitForClientClose);
-
-  try {
-    // Close DO-side hibernatable sockets first so workerd drives the full
-    // close handshake and delivers webSocketClose cleanly on every socket.
-    for (const stub of stubs) {
-      await runInDurableObject<TunnelDurableObject, void>(stub, (_instance, state) => {
-        for (const socket of state.getWebSockets()) {
-          try {
-            socket.close(1000, "test complete");
-          } catch {
-            // Already closing.
-          }
-        }
-      });
-    }
-  } finally {
+  const closeClientSockets = () => {
     for (const socket of sockets) {
       try {
         socket.close(1000, "test complete");
@@ -101,12 +163,15 @@ afterEach(async () => {
         // The runtime already closed this side of the pair.
       }
     }
-  }
+  };
 
-  await Promise.all(pendingClientCloses);
-  for (const stub of stubs) {
-    await drainDurableObjectSockets(stub);
-  }
+  const [doResult, clientResult] = await Promise.allSettled([
+    Promise.all(entries.map(({ key, stub }) => closeAndDrainDurableObject(key, stub)))
+      .finally(closeClientSockets),
+    Promise.all(pendingClientCloses),
+  ]);
+  if (doResult.status === "rejected") throw doResult.reason;
+  if (clientResult.status === "rejected") throw clientResult.reason;
 });
 
 function machineKey(digit: string): string {
