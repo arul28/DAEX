@@ -165,13 +165,16 @@ afterEach(async () => {
     }
   };
 
-  const [doResult, clientResult] = await Promise.allSettled([
-    Promise.all(entries.map(({ key, stub }) => closeAndDrainDurableObject(key, stub)))
+  const [doResults, clientResults] = await Promise.all([
+    Promise.allSettled(entries.map(({ key, stub }) => closeAndDrainDurableObject(key, stub)))
       .finally(closeClientSockets),
-    Promise.all(pendingClientCloses),
+    Promise.allSettled(pendingClientCloses),
   ]);
-  if (doResult.status === "rejected") throw doResult.reason;
-  if (clientResult.status === "rejected") throw clientResult.reason;
+  const failures = [...doResults, ...clientResults]
+    .filter((result): result is PromiseRejectedResult => result.status === "rejected")
+    .map((result) => result.reason);
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, "Workerd WebSocket teardown failed");
 });
 
 function machineKey(digit: string): string {
