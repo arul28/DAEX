@@ -38,70 +38,74 @@ type Attachment = {
   ts: number;
 };
 
+function waitForClientClose(socket: WebSocket): Promise<void> {
+  if (socket.readyState === WebSocket.CLOSED) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      socket.removeEventListener("close", done);
+      socket.removeEventListener("error", done);
+      resolve();
+    };
+    const timer = setTimeout(done, 200);
+    socket.addEventListener("close", done, { once: true });
+    socket.addEventListener("error", done, { once: true });
+  });
+}
+
+async function drainDurableObjectSockets(stub: DurableObjectStub): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const remaining = await runInDurableObject<TunnelDurableObject, number>(
+      stub,
+      (_instance, state) => state.getWebSockets().length,
+    );
+    if (remaining === 0) break;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  // One extra turn inside the DO ensures any already-dispatched async
+  // webSocketClose callback (and its logTunnel console output) finishes before
+  // Vitest begins tearing down the worker RPC channel.
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await runInDurableObject<TunnelDurableObject, void>(stub, () => {});
+}
+
 afterEach(async () => {
   const sockets = [...openSockets];
   openSockets.clear();
-  const keys = [...usedMachineKeys];
+  const stubs = [...usedMachineKeys].map((key) => env.TUNNEL.get(env.TUNNEL.idFromName(key)));
   usedMachineKeys.clear();
 
   // Attach close listeners before server-side close so we know each client peer
   // finished the close handshake.
-  const pendingClientCloses: Promise<void>[] = [];
-  for (const socket of sockets) {
-    if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
-      pendingClientCloses.push(new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 200);
-        const done = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        socket.addEventListener("close", done, { once: true });
-        socket.addEventListener("error", done, { once: true });
-      }));
-    }
-  }
+  const pendingClientCloses = sockets.map(waitForClientClose);
 
-  // Close all DO-side hibernatable sockets first so workerd drives the full
-  // close handshake and delivers webSocketClose on every socket cleanly.
-  for (const key of keys) {
-    const stub = env.TUNNEL.get(env.TUNNEL.idFromName(key));
-    await runInDurableObject<TunnelDurableObject, void>(stub, (_instance, state) => {
-      for (const socket of state.getWebSockets()) {
-        try {
-          socket.close(1000, "test complete");
-        } catch {
-          // Already closing.
+  try {
+    // Close DO-side hibernatable sockets first so workerd drives the full
+    // close handshake and delivers webSocketClose cleanly on every socket.
+    for (const stub of stubs) {
+      await runInDurableObject<TunnelDurableObject, void>(stub, (_instance, state) => {
+        for (const socket of state.getWebSockets()) {
+          try {
+            socket.close(1000, "test complete");
+          } catch {
+            // Already closing.
+          }
         }
+      });
+    }
+  } finally {
+    for (const socket of sockets) {
+      try {
+        socket.close(1000, "test complete");
+      } catch {
+        // The runtime already closed this side of the pair.
       }
-    });
-  }
-
-  for (const socket of sockets) {
-    try {
-      socket.close(1000, "test complete");
-    } catch {
-      // The runtime already closed this side of the pair.
     }
   }
+
   await Promise.all(pendingClientCloses);
-
-  // Wait for every DO's hibernatable socket table and queued webSocketClose
-  // handlers (which emit logTunnel console output) to drain before returning,
-  // so no console.log races Vitest worker RPC teardown.
-  for (const key of keys) {
-    const stub = env.TUNNEL.get(env.TUNNEL.idFromName(key));
-    for (let attempt = 0; attempt < 200; attempt += 1) {
-      const remaining = await runInDurableObject<TunnelDurableObject, number>(
-        stub,
-        (_instance, state) => state.getWebSockets().length,
-      );
-      if (remaining === 0) break;
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    // One extra turn inside the DO ensures any already-dispatched async
-    // webSocketClose callback has completed before afterEach returns.
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    await runInDurableObject<TunnelDurableObject, void>(stub, () => {});
+  for (const stub of stubs) {
+    await drainDurableObjectSockets(stub);
   }
 });
 
