@@ -2115,7 +2115,7 @@ describe("createAgentChatService", () => {
         expect.objectContaining({ path: repositorySkillRoot }),
       ]));
       expect(opts?.includeHookEvents).toBe(true);
-      expect(opts?.promptSuggestions).toBe(true);
+      expect(opts?.promptSuggestions).toBe(false);
       expect(opts?.perTaskStopAffordance).toBe(true);
       // Never passed: it is a Claude Settings key, not a query Option. Sending
       // it made the SDK reject the turn with a 429 instead of honouring it.
@@ -2136,6 +2136,62 @@ describe("createAgentChatService", () => {
           "explanatory-output-style@claude-plugins-official": false,
         }),
       }));
+    });
+
+    it("enables native Claude promptSuggestions only when ai.chat.promptSuggestionsEnabled is turned on", async () => {
+      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue(claudeSdkSession("sdk-session-prompt-suggestions-on") as any);
+      const { service, projectConfigService } = createService();
+      vi.mocked(projectConfigService.get).mockReturnValue({
+        effective: {
+          ai: {
+            permissions: { cli: { mode: "edit" }, inProcess: { mode: "edit" } },
+            chat: { promptSuggestionsEnabled: true },
+            sessionIntelligence: {},
+          },
+        },
+      } as any);
+
+      await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+
+      await vi.waitFor(() => {
+        expect(claudeSdkCreateSessionCompat).toHaveBeenCalled();
+      });
+      const opts = vi.mocked(claudeSdkCreateSessionCompat).mock.calls[0]?.[0] as {
+        promptSuggestions?: boolean;
+      } | undefined;
+      expect(opts?.promptSuggestions).toBe(true);
+    });
+
+    it("does not leave a stale draft warmup behind when createSession claims the reserved id while prewarmDraft is in flight", async () => {
+      const liveSession = claudeSdkSession("sdk-live-race");
+      vi.mocked(claudeSdkCreateSessionCompat)
+        .mockReturnValueOnce(claudeSdkSession("sdk-warm-race") as any)
+        .mockReturnValueOnce(liveSession as any);
+
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (envelope: AgentChatEventEnvelope) => events.push(envelope) });
+      const reservedSessionId = "11111111-2222-4333-8444-555555555555";
+
+      const warmupPromise = service.prewarmDraft({
+        sessionId: reservedSessionId,
+        laneId: "lane-1",
+        provider: "claude",
+        model: "sonnet",
+      });
+      const created = await service.createSession({
+        sessionId: reservedSessionId,
+        laneId: "lane-1",
+        provider: "claude",
+        model: "sonnet",
+      });
+      await warmupPromise;
+
+      expect(created.id).toBe(reservedSessionId);
+      await service.sendMessage({ sessionId: created.id, text: "Hello after race" });
+      await vi.waitFor(() => {
+        expect(events.some((entry) => entry.sessionId === created.id && entry.event.type === "user_message")).toBe(true);
+      });
+      await service.dispose({ sessionId: created.id });
     });
 
     it("passes the user's global output style through instead of pinning Default", async () => {

@@ -4,6 +4,7 @@ import type { AdeRuntime } from "../../bootstrap";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import { brainLogPath } from "../projects/machineLayout";
 import { createBrainLogger } from "./brainLogger";
+import { setBrainLoopWatchdogDormant } from "./brainLoopWatchdog";
 import { summarizeRuntimeActivity } from "./runtimeWorkSummary";
 
 /**
@@ -82,6 +83,7 @@ let desktopLeftSinceIdleRelease = false;
 export type UserClientKind = "desktop" | "remote";
 
 export function noteUserClientOpened(kind: UserClientKind): void {
+  setBrainLoopWatchdogDormant(false);
   if (kind === "desktop") {
     desktopClients += 1;
     if (historyTimer) clearTimeout(historyTimer);
@@ -103,6 +105,7 @@ export function noteUserClientClosed(kind: UserClientKind, sources: IdleMemorySo
   if (kind === "desktop") desktopClients = Math.max(0, desktopClients - 1);
   else remoteClients = Math.max(0, remoteClients - 1);
   if (!sources) return;
+  if (desktopClients === 0 && remoteClients === 0) setBrainLoopWatchdogDormant(true);
   latestSources = sources;
   if (kind === "desktop" && desktopClients === 0) desktopLeftSinceIdleRelease = true;
   if (kind === "desktop" && desktopClients === 0 && !historyTimer) {

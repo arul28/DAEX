@@ -858,7 +858,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "chat.prompt-suggestions",
     label: "Next prompt suggestions",
-    keywords: ["suggest", "suggestion", "next prompt", "autocomplete", "tab", "follow up", "placeholder", "composer", "codex"],
+    keywords: ["suggest", "suggestion", "next prompt", "autocomplete", "tab", "follow up", "placeholder", "composer", "codex", "claude"],
     tab: "chat",
     anchor: "prompt-suggestions-codex",
     // The same in every project on every computer (an `ai.chat.*` row).

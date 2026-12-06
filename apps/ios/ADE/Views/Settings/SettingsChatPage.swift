@@ -167,8 +167,8 @@ struct SettingsChatPage: View {
           key: .codexPromptSuggestionsEnabled
         )
         toggleRow(
-          "Suggest the next prompt for other providers",
-          hint: "One short call on each provider's small model per finished turn. Claude Code suggests its own.",
+          "Suggest the next prompt in Claude and other chats",
+          hint: "Uses Claude Code's native suggestion or a short small-model call per finished turn.",
           key: .promptSuggestionsEnabled
         )
       }

@@ -95,9 +95,10 @@ const COMPRESSIBLE_AGE_MS = COMPRESSION_MIN_AGE_MS;
 const RECOVERY_BACKUP_PATTERN = /(?:\.pre-crsqlite-w1\.bak|\.recovery-.*\.bak)$/;
 const HISTORY_SWEEP_START_DELAY_MS = 10 * 60_000;
 const HISTORY_SWEEP_INTERVAL_MS = 24 * 60 * 60_000;
-// Lane folders never measured in full are measured this soon after boot; the
+// Lane folders never measured in full are measured after the brain has been up
+// a few minutes (opening Disk Space triggers a measurement immediately); the
 // daily doctor run re-measures those older than the max age.
-const LANE_SIZES_FIRST_PASS_DELAY_MS = 60_000;
+const LANE_SIZES_FIRST_PASS_DELAY_MS = 5 * 60_000;
 const LANE_SIZES_MAX_AGE_MS = 12 * 60 * 60_000;
 // "Check again" re-measures lanes measured longer ago than this.
 const LANE_SIZES_RECHECK_AGE_MS = 10 * 60_000;
@@ -706,7 +707,20 @@ export function createStorageInsightsService(options: StorageInsightsServiceOpti
    */
   const getSnapshot = async (args: { forceRefresh?: boolean; measureLanes?: boolean } = {}): Promise<StorageSnapshot> => {
     const measureLanes = () => {
-      if (args.measureLanes) void laneSizes.run({ maxAgeMs: LANE_SIZES_RECHECK_AGE_MS, reason: "check_again" });
+      if (args.measureLanes) {
+        if (laneSizesTimer) {
+          clearTimeout(laneSizesTimer);
+          laneSizesTimer = null;
+        }
+        void laneSizes.run({ maxAgeMs: LANE_SIZES_RECHECK_AGE_MS, reason: "check_again" });
+      } else if (laneSizesTimer) {
+        // Disk Space opened before the deferred post-boot timer fired: kick off
+        // the initial measurement now so the page sees live progress instead of
+        // waiting out the remaining startup delay.
+        clearTimeout(laneSizesTimer);
+        laneSizesTimer = null;
+        void laneSizes.run({ maxAgeMs: Number.POSITIVE_INFINITY, reason: "post_boot" });
+      }
     };
     if (!args.forceRefresh && cachedSnapshot && Date.now() - cachedSnapshot.createdAt < cacheTtlMs) {
       measureLanes();
@@ -1925,8 +1939,9 @@ export function createStorageInsightsService(options: StorageInsightsServiceOpti
   // supplies both signals, arms the doctor's post-boot + daily timers.
   if (options.isPathActive && options.diskPressure) {
     if (options.laneService && options.projectConfigService && options.projectId) {
-      // First tick a minute after boot, not at boot: the scan reads what runs
-      // in each lane, and the chats are still loading then.
+      // Pending removals retry at most every 10 minutes and lane cleanup scans
+      // hourly, so a 5-minute tick catches everything promptly without waking
+      // SQLite and git every 60 seconds at idle.
       lifecycleTimer = setInterval(() => {
         void finishPendingRemovals()
           .then((finished) => runLifecycleScan(finished))
@@ -1936,7 +1951,7 @@ export function createStorageInsightsService(options: StorageInsightsServiceOpti
               error: error instanceof Error ? error.message : String(error),
             });
           });
-      }, 60_000);
+      }, 5 * 60_000);
       lifecycleTimer.unref?.();
     }
     // Lanes never measured in full get measured soon after boot, not at the

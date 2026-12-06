@@ -2310,7 +2310,7 @@ Chat config keys (project config service; read `AiConfig` in
 | `ai.customProviders`, `ai.customModelSlugs` | Custom OpenAI/Anthropic-compatible providers and extra model slugs (both in `coerceAiConfig` and `mergeAiConfig`). |
 | `ai.chat.piExtensionsEnabled` | Load Pi extensions in chat (default true). |
 | `ai.chat.claudePluginUiEnabled` | Draw Claude mod UI (default false). |
-| `ai.chat.codexPromptSuggestionsEnabled` / `ai.chat.promptSuggestionsEnabled` | Next-prompt suggestions (Codex default true; others default false). |
+| `ai.chat.codexPromptSuggestionsEnabled` / `ai.chat.promptSuggestionsEnabled` | Next-prompt suggestions (Codex default true; Claude and other providers default false). |
 | `ai.chat.smartDecisionsEnabled` | Jev master switch (default true); groups `smartChatStatusEnabled`, `smartSettleNudgeEnabled`, `modelHintMode`, `smartPaletteEnabled`, `smartLaneEmojiEnabled` (`jevEnabled` in `shared/jevSettings.ts`). |
 | `ai.chat.jevZenCreditEnabled` | Pay Jev from the user's OpenCode Zen balance after the free allowance (default false). |
 | `ai.chat.scheduledWorkPaused` | Pause all scheduled work. |
@@ -2335,7 +2335,8 @@ throws or shows an error.
 ### Next prompt suggestions
 
 After a turn the empty prompt box shows a one-line guess (Tab fills, Esc hides).
-Claude Code sends its own (`promptSuggestions`); DAEX never adds one for Claude.
+Claude Code sends its own (`promptSuggestions`) when `ai.chat.promptSuggestionsEnabled`
+is turned on (off by default); DAEX never adds a second call for Claude.
 Others get one from `chat/nextPromptSuggestion.ts` (one cheap call after a
 clean turn, ≤ 120 chars). Codex falls back to `thread/sample`
 (`codexThreadSample.ts`, 0.164+). Both are live-only `prompt_suggestion` events.

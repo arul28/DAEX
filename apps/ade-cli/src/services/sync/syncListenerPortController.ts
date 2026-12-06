@@ -224,6 +224,18 @@ export function createSyncListenerPortController(
   // Per port, the last answer from a program that is not ADE and when to ask
   // again (SYNC_LOOPBACK_FOREIGN_RECHECK_MS). Any other outcome clears it.
   const foreignAnswers = new Map<number, { error: LoopbackShadowedError; step: number; recheckAtMs: number }>();
+  // When another live ADE brain (or process) holds the canonical port, back off
+  // return-to-canonical retries so a secondary/dev brain does not spawn lsof or
+  // PowerShell every 30 s indefinitely.
+  let canonicalBusyBackoff: { step: number; recheckAtMs: number } | null = null;
+  let explicitHealPending = false;
+
+  const nextRecheckBackoff = (previousStep: number | null): { step: number; recheckAtMs: number } => {
+    const maxStep = Math.max(0, SYNC_LOOPBACK_FOREIGN_RECHECK_MS.length - 1);
+    const step = previousStep === null ? 0 : Math.min(previousStep + 1, maxStep);
+    const delayMs = SYNC_LOOPBACK_FOREIGN_RECHECK_MS[step] ?? SYNC_LOOPBACK_FOREIGN_RECHECK_MS[0] ?? 60_000;
+    return { step, recheckAtMs: Date.now() + delayMs };
+  };
 
   /** Call every subscriber, from a snapshot; one that throws is logged, not fatal. */
   const emit = <T>(handlers: Iterable<(value: T) => void>, value: T, failureEvent: string): void => {
@@ -261,8 +273,7 @@ export function createSyncListenerPortController(
       return;
     }
     const previous = foreignAnswers.get(port);
-    const step = previous ? Math.min(previous.step + 1, SYNC_LOOPBACK_FOREIGN_RECHECK_MS.length - 1) : 0;
-    foreignAnswers.set(port, { error, step, recheckAtMs: Date.now() + SYNC_LOOPBACK_FOREIGN_RECHECK_MS[step]! });
+    foreignAnswers.set(port, { error, ...nextRecheckBackoff(previous?.step ?? null) });
   };
 
   /** The held answer of a program that is not ADE on `port`, while its wait runs. */
@@ -450,6 +461,7 @@ export function createSyncListenerPortController(
       return null;
     }
     listeningPromise = Promise.resolve(nextPort);
+    if (nextPort === canonicalPort) canonicalBusyBackoff = null;
     retireServer(previousServer, previousHttp);
     closeSideDoor();
     return nextPort;
@@ -482,6 +494,7 @@ export function createSyncListenerPortController(
       return null;
     }
     listeningPromise = Promise.resolve(nextPort);
+    if (nextPort === canonicalPort) canonicalBusyBackoff = null;
     // Connected phones keep their sockets; only new ones use the new port.
     retireServer(previousServer, previousHttp);
     closeSideDoor();
@@ -529,7 +542,15 @@ export function createSyncListenerPortController(
    */
   const returnToCanonicalPort = async (port: number): Promise<void> => {
     if (canonicalPort == null || port === canonicalPort || hasConnectionHandler() || closed) return;
-    await migrateToPortLocked(canonicalPort).catch(() => null);
+    if (canonicalBusyBackoff && Date.now() < canonicalBusyBackoff.recheckAtMs) {
+      return;
+    }
+    const migrated = await migrateToPortLocked(canonicalPort).catch(() => null);
+    if (migrated === canonicalPort) {
+      canonicalBusyBackoff = null;
+    } else if (!closed) {
+      canonicalBusyBackoff = nextRecheckBackoff(canonicalBusyBackoff?.step ?? null);
+    }
   };
 
   const closeSideDoor = (): void => {
@@ -739,15 +760,25 @@ export function createSyncListenerPortController(
     });
     const nextPort = await moveOffShadowedPort(port);
     if (nextPort == null || nextPort === port || closed) return;
+    canonicalBusyBackoff = null;
     logger.warn?.("sync_listener.moved_off_shadowed_port", { from: port, to: nextPort, holder });
     // The new port validated during the bind; tell the bridge and hosts.
     notifyLoopbackValidated();
     notifyPortChanged({ from: port, to: nextPort, reason: "loopback-shadowed" });
   };
 
-  const healNow = (): Promise<void> => {
+  const triggerHeal = (): Promise<void> => {
     if (healInFlight) return healInFlight;
-    const current = withMoveLock(runSelfHeal)
+    const current = withMoveLock(async () => {
+      await runSelfHeal();
+      // An explicit `healNow()` that arrived while a periodic tick was already
+      // in flight cleared the backoff; run one follow-up pass so it does not
+      // coalesce onto a skipped canonical-port retry.
+      if (explicitHealPending && !closed) {
+        explicitHealPending = false;
+        await runSelfHeal();
+      }
+    })
       .catch((error) => {
         logger.warn?.("sync_listener.self_heal_failed", {
           error: error instanceof Error ? error.message : String(error),
@@ -760,10 +791,16 @@ export function createSyncListenerPortController(
     return current;
   };
 
+  const healNow = (): Promise<void> => {
+    if (canonicalBusyBackoff) canonicalBusyBackoff.recheckAtMs = 0;
+    if (healInFlight) explicitHealPending = true;
+    return triggerHeal();
+  };
+
   const startSelfHealMonitor = (): void => {
     if (selfHealTimer || closed) return;
     selfHealTimer = setInterval(() => {
-      void healNow();
+      void triggerHeal();
     }, SYNC_LISTENER_SELF_HEAL_INTERVAL_MS);
     selfHealTimer.unref?.();
   };

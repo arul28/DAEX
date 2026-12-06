@@ -453,14 +453,50 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     }
   };
 
+  let started = false;
+  const ensureTimerRunning = (): void => {
+    if (!started || timer || disposed) return;
+    timer = setInterval(() => {
+      evaluateInBackground();
+    }, deps.tickMs ?? PR_WATCH_TICK_MS);
+    timer.unref?.();
+  };
+  const pauseTimerWhenIdle = (): void => {
+    if (!timer) return;
+    clearInterval(timer);
+    timer = null;
+  };
+
   const evaluate = async (options: { prIds?: readonly string[]; force?: boolean } = {}): Promise<void> => {
     if (disposed) return;
+    // Check active watches and arm/pause the timer BEFORE checking the GitHub
+    // rate-limit pause, so a boot during a rate-limit window still keeps the
+    // timer armed for pre-existing watches and an idle project skips the lookup.
+    let allActive: PrChatWatchRecord[];
+    try {
+      allActive = store.list({ activeOnly: true });
+    } catch (error) {
+      // If the initial store read throws transiently, keep the timer armed so
+      // pre-existing watches retry on the next tick instead of staying dormant.
+      ensureTimerRunning();
+      throw error;
+    }
+    if (allActive.length === 0) {
+      // `prChatWatchStore.safeAll()` returns `[]` on transient DB errors; only
+      // pause polling after a confirmed successful empty read.
+      if (store.lastReadFailed?.() === true) ensureTimerRunning();
+      else pauseTimerWhenIdle();
+      return;
+    }
+    ensureTimerRunning();
     // GitHub rate-limited ADE's background reads: wait it out like the poller.
     const pauseUntil = (await deps.getGithubBackgroundPauseUntilMs?.()) ?? 0;
     // A dispose during that await closes the store this pass reads next.
     if (disposed || pauseUntil > now()) return;
-    const records = store.list({ activeOnly: true })
-      .filter((record) => !options.prIds || options.prIds.includes(record.prId));
+    const { prIds } = options;
+    const records = prIds
+      ? allActive.filter((record) => prIds.includes(record.prId))
+      : allActive;
     if (records.length === 0) return;
     const prs = new Map(prService.listAll().map((pr) => [pr.id, pr] as const));
     await Promise.all(records.map(async (record) => {
@@ -494,16 +530,15 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
 
   return {
     start(): void {
-      if (timer || disposed) return;
-      timer = setInterval(() => {
-        evaluateInBackground();
-      }, deps.tickMs ?? PR_WATCH_TICK_MS);
-      timer.unref?.();
+      if (started || disposed) return;
+      started = true;
+      // Evaluate once; the periodic timer arms only when an active watch exists.
       evaluateInBackground();
     },
     /** A watch just armed takes its first look now, not on the next tick. */
     onPrEvent(event: PrEventPayload): void {
       if (event.type === "pr-chat-watch-changed" && event.watch?.status === "active") {
+        ensureTimerRunning();
         evaluateInBackground({ prIds: [event.prId], force: true });
       }
     },
@@ -582,8 +617,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     },
     dispose(): void {
       disposed = true;
-      if (timer) clearInterval(timer);
-      timer = null;
+      pauseTimerWhenIdle();
     },
   };
 }

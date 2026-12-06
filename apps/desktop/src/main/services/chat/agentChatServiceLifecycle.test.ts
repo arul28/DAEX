@@ -224,6 +224,36 @@ describe("createAgentChatService", () => {
         await cleanup();
       }
     });
+
+    it("hibernates older background idle runtimes after 15 s while keeping the hottest idle runtime warm until 45 s", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(SCHEDULE_TEST_START);
+      try {
+        installClaudeResponseFixture({ sdkSessionId: "sdk-tiered-idle", responseText: "Done." });
+        const { service } = createService();
+        const first = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+        await vi.advanceTimersByTimeAsync(2_000);
+        const second = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+        // Ensure both Claude runtimes are materialized.
+        await vi.advanceTimersByTimeAsync(500);
+        expect(service.releaseUnattendedRuntimes(60_000).kept).toBe(2);
+
+        // After 16 s (20 s total from first, 18 s from second): older background
+        // runtime hibernates (>15 s), hottest idle runtime stays warm (<=45 s).
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(service.releaseUnattendedRuntimes(60_000).kept).toBe(1);
+
+        // After another 40 s (tick at t=60 s, >45 s idle for both): hottest idle runtime also hibernates.
+        await vi.advanceTimersByTimeAsync(40_000);
+        expect(service.releaseUnattendedRuntimes(60_000).kept).toBe(0);
+
+        await service.dispose({ sessionId: first.id });
+        await service.dispose({ sessionId: second.id });
+        service.forceDisposeAll();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   describe("dispose", () => {

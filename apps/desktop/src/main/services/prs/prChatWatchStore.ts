@@ -126,10 +126,15 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
       from pull_request_chat_watches
   `;
 
+  let lastListReadFailed = false;
+
   const safeAll = (sql: string, params: SqlValue[]): WatchRow[] => {
     try {
-      return db.all<WatchRow>(sql, params);
+      const rows = db.all<WatchRow>(sql, params);
+      lastListReadFailed = false;
+      return rows;
     } catch (error) {
+      lastListReadFailed = true;
       logger.warn("prs.chat_watch_read_failed", { error: getErrorMessage(error) });
       return [];
     }
@@ -316,5 +321,8 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
     }
   };
 
-  return { get, getForPair, list, activeBySession, arm, stop, commitPass, recordAdeComment, adeCommentIds };
+  /** True when the most recent `list()` / `get()` read hit a database error and fell back to empty. */
+  const lastReadFailed = (): boolean => lastListReadFailed;
+
+  return { get, getForPair, list, lastReadFailed, activeBySession, arm, stop, commitPass, recordAdeComment, adeCommentIds };
 }

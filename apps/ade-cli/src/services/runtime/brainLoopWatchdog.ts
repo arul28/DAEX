@@ -24,7 +24,7 @@ export const DEFAULT_BRAIN_LOOP_WATCHDOG_MS = 30_000;
 export const DEFAULT_WINDOWS_BRAIN_LOOP_WATCHDOG_MS = 60_000;
 export const BRAIN_LOOP_WATCHDOG_NEAR_MISS_MS = 2_000;
 /** The event loop delay monitor's timer period (see where it starts). */
-const BRAIN_LOOP_DELAY_RESOLUTION_MS = 100;
+const BRAIN_LOOP_DELAY_RESOLUTION_MS = 250;
 /** A heartbeat whose largest delay sample is within this of the resolution had no delay worth a mean or a p99. */
 const BRAIN_LOOP_DELAY_QUIET_MARGIN_MS = 50;
 export const BRAIN_LOOP_WATCHDOG_BREADCRUMB_FILE = "event-loop-wedge.json";
@@ -660,6 +660,21 @@ let nextProjectOpenToken = 0;
 const activeProjectOpens = new Map<number, TrackedProjectOpen>();
 /** Tells a running watchdog worker which project scopes are opening; null when none runs. */
 let announceProjectOpensToWatchdog: ((opens: TrackedProjectOpen[]) => void) | null = null;
+/** Pauses or resumes the sub-second event-loop delay monitor when no client is connected. */
+let setWatchdogEventLoopDelayDormant: ((dormant: boolean) => void) | null = null;
+// Start dormant until a desktop or remote client connects (`noteUserClientOpened`),
+// so a zero-client background brain does not wake every 250 ms at rest.
+let watchdogDormantRequested = true;
+
+/**
+ * Pause the sub-second `monitorEventLoopDelay` timer while the brain has no
+ * connected desktop or remote clients (`brainIdleMemory.ts`). The 1 s heartbeat
+ * and worker thread stay live so real stalls and wedges are still detected.
+ */
+export function setBrainLoopWatchdogDormant(dormant: boolean): void {
+  watchdogDormantRequested = dormant;
+  setWatchdogEventLoopDelayDormant?.(dormant);
+}
 
 /** The project scopes opening right now, with the step each one is in. */
 function currentProjectOpens(nowMs = Date.now()): BrainLoopProjectOpen[] {
@@ -855,11 +870,27 @@ export function startBrainLoopWatchdog(args: {
   // The monitor is a timer of its own: at 20 ms it woke the main thread 50
   // times a second and cost about 55 ms of CPU a minute in an idle brain, the
   // largest part of the watchdog's cost. Its max is all the watchdog judges,
-  // and a block reads within one resolution of its length, so 100 ms is
-  // exact enough next to the 2 s near miss and the 30 s threshold. At rest
-  // the max reads about one resolution (100 ms), well under both.
+  // and a block reads within one resolution of its length, so 250 ms is still
+  // 8x finer than the 2 s near miss and the 30 s threshold, and can be paused
+  // entirely while no clients are attached (`setBrainLoopWatchdogDormant`).
   const eventLoopDelay = monitorEventLoopDelay({ resolution: BRAIN_LOOP_DELAY_RESOLUTION_MS });
-  eventLoopDelay.enable();
+  let eventLoopDelayActive = false;
+  const applyDormantState = (dormant: boolean): void => {
+    if (disposed) return;
+    if (dormant) {
+      if (!eventLoopDelayActive) return;
+      eventLoopDelay.disable();
+      eventLoopDelay.reset();
+      eventLoopDelayActive = false;
+      return;
+    }
+    if (eventLoopDelayActive) return;
+    eventLoopDelay.reset();
+    eventLoopDelay.enable();
+    eventLoopDelayActive = true;
+  };
+  setWatchdogEventLoopDelayDormant = applyDormantState;
+  applyDormantState(watchdogDormantRequested);
   const monotonicMs = (): number => Number(process.hrtime.bigint() / 1_000_000n);
   let lastHeartbeatMonotonicMs = monotonicMs();
   let lastFreeze: { lagMs: number; endedAtMonotonicMs: number } | null = null;
@@ -1236,6 +1267,11 @@ export function startBrainLoopWatchdog(args: {
     // reading that gets investigated.
     emitHeldLag();
     eventLoopDelay.disable();
+    eventLoopDelayActive = false;
+    if (setWatchdogEventLoopDelayDormant === applyDormantState) {
+      setWatchdogEventLoopDelayDormant = null;
+      watchdogDormantRequested = true;
+    }
     if (announceCommandToWatchdog === announceCommand) announceCommandToWatchdog = null;
     if (announceProjectOpensToWatchdog === announceProjectOpens) announceProjectOpensToWatchdog = null;
     if (readFreezeForReply === freezeForReply) readFreezeForReply = null;

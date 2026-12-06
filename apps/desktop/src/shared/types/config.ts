@@ -2341,10 +2341,11 @@ export type AiChatConfig = {
    */
   continueAfterRestart?: boolean;
   /**
-   * Suggest the next prompt in the empty composer for providers that do not
-   * suggest one themselves (Claude Code always does). Off unless set to true:
-   * each finished turn costs one small call on the chat's helper model. Lives
-   * in `.ade/local.yaml`, so it is per project and per machine.
+   * Suggest the next prompt in the empty composer for Claude (native SDK
+   * `promptSuggestions`) and other non-Codex providers (helper model). Off
+   * unless set to true: each finished turn adds a side model call. Lives in
+   * `.ade/local.yaml`, synced from the ADE account so one value applies across
+   * projects and computers.
    */
   promptSuggestionsEnabled?: boolean;
   /**

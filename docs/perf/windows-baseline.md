@@ -1380,3 +1380,18 @@ Isolated `sync: on` host brain on Windows (`measure-brain.mjs`, `no-github.cjs`,
 | `lan40` (40 ms RTT) | **43.6 ms** | **51.3 ms** |
 | `relay120` (120 ms RTT) | **123.4 ms** | **131.3 ms** |
 | `cloud220` (220 ms RTT) | **223.1 ms** | **231.7 ms** |
+
+## ADEMark v2 speed, weight, token & idle-brain pass (2026-12-06)
+
+Measured on the Windows 11 Pro PC (`windows`, AMD Ryzen 9 7950X3D, 63 GB RAM, Node v24.13.1, Electron 44.10.1), comparing branch base `main` (`e6d15f7ca6`) against `perf/perf-ademark-v2` on an isolated 100-chat synthetic project (`bigChat` 22,000 events / 7,000 rows, sync loopback, `no-github.cjs` / `no-agents.cjs`). Ceilings are unchanged.
+
+| Metric | How | Before (`e6d15f7ca6`) | After (`perf/perf-ademark-v2`) |
+| --- | --- | ---: | ---: |
+| Brain idle post-boot (1 min, `settle 10s`): SQL statements / writes | `brain-idle.bench.mts --minutes 1 --settle-s 10` | 496 stmts (485 reads, 11 writes) | **21 stmts (-95.8%, 23.6× fewer; 17 reads, 4 writes)** |
+| Brain idle post-boot (1 min, `settle 10s`): process starts / CPU | same | 14 starts (`git: 11`, `powershell: 3`) / 0.53 s | **7 starts (-50.0%; `git: 5`, `powershell: 2`) / 0.36 s (-32.1%)** |
+| Brain idle steady-state (1 min, `settle 75s`): process starts / writes / CPU | `brain-idle.bench.mts --minutes 1 --settle-s 75` | — | **3 starts (`git: 2`, `powershell: 1`) / 2 writes / 0.20 s / 0 db versions** |
+| Brain startup (`compile-cache` / `no-cache`, median of 5) | `brain-start.bench.mts 5` | 220.0 / 425.7 ms | **226.5 / 427.6 ms** (within noise, 0 non-graceful) |
+| Desktop main warm start (`bundle` / `ready` / `window` / `wall`, median of 5) | `desktop-main-start.mjs --mode warm --runs 5` | 120 / 142 / 290 / 749 ms | **118 / 142 / 291 / 740 ms** |
+| Chat transcript `below-cap` open / `at-byte-cap` fullRebuild / `msPerEvent` | `chat-transcript.bench.mts` | 41.2 / 67.3 ms / 0.476 ms | **32.1 (-22%) / 55.5 (-17.5%) / 0.405 ms (-15%)** |
+
+Shared cross-platform wins (see `docs/perf/macos-baseline.md`): eliminates forced full-context Claude `promptSuggestions` side calls unless opted in, skips redundant post-tool auto-title refine calls when initial model titling succeeded, hibernates extra background idle agent runtimes at 15 s (hottest at 45 s) while preserving active turns/pending inputs/native schedules, pauses `brainLoopWatchdog` event-loop sampling when 0 clients are connected, backs off PowerShell canonical-port probes exponentially when another brain holds the port, and eliminates post-boot SQLite/git storms.

@@ -185,4 +185,86 @@ describe("prWatchService", () => {
     service.dispose();
     expect(service.nextDeadlineAt()).toBeNull();
   });
+
+  it("pauses its polling interval when no active watches exist and rearms when a watch is armed", async () => {
+    vi.useFakeTimers();
+    try {
+      let records: PrChatWatchRecord[] = [];
+      const store = { list: vi.fn(() => records) } as unknown as PrChatWatchStore;
+      const service = createPrWatchService({
+        logger,
+        prService: {
+          listAll: () => [],
+          refresh: async () => [],
+          getChecks: async () => [],
+          getComments: async () => [],
+          getReviews: async () => [],
+          chatWatchStore: store,
+        },
+        sessionService: { get: () => null },
+        messageSession: async () => undefined,
+        isChatMovedAway: () => false,
+        emitPrEvent: () => {},
+      });
+
+      service.start();
+      await Promise.resolve();
+      const callsAfterStart = vi.mocked(store.list).mock.calls.length;
+      expect(callsAfterStart).toBe(1);
+      await vi.advanceTimersByTimeAsync(3 * 60_000);
+      expect(vi.mocked(store.list).mock.calls.length).toBe(callsAfterStart);
+
+      records = [watch("w-1", "pr-1", "chat-a")];
+      service.onPrEvent({
+        type: "pr-chat-watch-changed",
+        prId: "pr-1",
+        watch: { status: "active" } as any,
+      } as any);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(vi.mocked(store.list).mock.calls.length).toBeGreaterThan(callsAfterStart + 1);
+
+      service.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the periodic timer armed when start() runs during a GitHub rate-limit pause", async () => {
+    vi.useFakeTimers();
+    try {
+      const nowMs = Date.parse("2026-12-01T12:00:00.000Z");
+      vi.setSystemTime(nowMs);
+      let pauseUntil = nowMs + 90_000;
+      const store = { list: vi.fn(() => [watch("w-1", "pr-1", "chat-a")]) } as unknown as PrChatWatchStore;
+      const listAll = vi.fn(() => [pr("pr-1")]);
+      const service = createPrWatchService({
+        logger,
+        prService: {
+          listAll,
+          refresh: async () => [],
+          getChecks: async () => [],
+          getComments: async () => [],
+          getReviews: async () => [],
+          chatWatchStore: store,
+        },
+        sessionService: { get: () => ({ toolType: "claude-chat" }) },
+        messageSession: async () => undefined,
+        emitPrEvent: () => {},
+        getGithubBackgroundPauseUntilMs: () => pauseUntil,
+      });
+
+      service.start();
+      await Promise.resolve();
+      // Paused during startup: active watches were noticed, PR evaluation waited.
+      expect(listAll).not.toHaveBeenCalled();
+
+      pauseUntil = 0;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(listAll).toHaveBeenCalled();
+
+      service.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

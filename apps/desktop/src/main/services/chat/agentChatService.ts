@@ -4239,6 +4239,8 @@ type ClaudeRuntime = {
   spareBackgroundOnInterrupt?: boolean;
   /** Set when a reasoning effort change is requested mid-turn; flushed when idle. */
   pendingSessionReset?: boolean;
+  /** The `ai.chat.promptSuggestionsEnabled` value the active query was built with. */
+  promptSuggestionsEnabled?: boolean;
   /**
    * The settings behind a deferred `pendingSessionReset` (see
    * `claudeQueryResetMustWait`). Surfaced on the session summary as
@@ -6723,6 +6725,8 @@ type ManagedChatSession = {
    * the agent's reply describes what the images actually showed.
    */
   autoTitleInitialBlindToImages?: boolean;
+  /** The initial title fell back to a deterministic slug because helper models failed. */
+  autoTitleInitialDeterministicFallback?: boolean;
   /** True once a turn finished while the initial title had not yet landed. */
   autoTitleInitialTurnDone?: boolean;
   /** The current run called a tool (reset when a run completes); a text-only run does not refine the title. */
@@ -7380,6 +7384,7 @@ type ResolvedChatConfig = {
   opencodePermissionMode: AgentChatOpenCodePermissionMode;
   piPermissionMode: AgentChatPermissionMode;
   sessionBudgetUsd: number | null;
+  promptSuggestionsEnabled: boolean;
 };
 
 const MAX_PENDING_STEERS = 10;
@@ -7564,20 +7569,24 @@ export const TURN_ACCEPTED_START_TIMEOUT_MS = 60_000;
 // positives during long-running tool calls (Agent, Bash, etc.) where no
 // stream events are emitted while the SDK waits for tool results. The user
 // can always interrupt manually if something is genuinely stuck.
-// One idle window for every harness. OpenCode once had a 1-minute one; it
-// released the chat's hold on the shared server while OpenCode background
-// work was still due to wake the agent, so that wake-up reached nobody (that
-// work is now exempt, see `hasRuntimeActiveWorkload`). Three minutes, not
-// five: a resumed Claude thread reads its whole prefix back from the prompt
-// cache and a resumed Codex thread adds ~200 tokens, while each idle chat
-// holds 200-500 MB of provider and MCP processes.
-const SESSION_INACTIVITY_TIMEOUT_MS = 3 * 60 * 1000; // 3 minutes
+// Tiered idle teardown across every harness. Actively running turns, pending
+// approvals, and non-stale background work are never evicted. Keeping the
+// single most-recently-active idle chat warm for 45 s gives instant re-send
+// during active back-and-forth while staying well inside Anthropic's 5-minute
+// prompt cache TTL (resumed Claude threads hit the prompt cache with 0 write
+// tokens, and resumed Codex threads add ~200 tokens). Additional background
+// idle chats beyond that warm slot release their 150-500 MB provider process
+// after 15 s of quiet.
+const SESSION_INACTIVITY_TIMEOUT_MS = 45 * 1000; // 45 seconds for the hottest idle slot
+const BACKGROUND_IDLE_RUNTIME_TIMEOUT_MS = 15 * 1000; // 15 seconds for extra background idle slots
+const MAX_WARM_IDLE_RUNTIMES = 1;
 /**
- * Draft warmups (`prewarmDraft`). A draft that is never sent gives its process
- * back after the same quiet time as an idle chat. At most two at once: one
- * draft per window is the normal case.
+ * Draft warmups (`prewarmDraft`). Kept separate from idle-chat hibernation so
+ * someone spending more than 45 s composing a prompt does not lose their warm
+ * runtime mid-draft; `MAX_DRAFT_WARMUPS` and `releaseUnattendedRuntimes` bound
+ * draft RAM.
  */
-const DRAFT_WARMUP_IDLE_MS = SESSION_INACTIVITY_TIMEOUT_MS;
+const DRAFT_WARMUP_IDLE_MS = 2 * 60 * 1000;
 const MAX_DRAFT_WARMUPS = 2;
 /** How long `create` waits for a draft's provider start before it starts cold. */
 const DRAFT_WARMUP_ADOPT_WAIT_MS = 20_000;
@@ -15720,7 +15729,7 @@ export function createAgentChatService(args: {
   const CHAT_EVENT_HISTORY_BUFFER_MAX_PER_SESSION = 4_000;
   const CHAT_EVENT_HISTORY_RESPONSE_MAX_PER_SESSION = 20_000;
   const CHAT_EVENT_HISTORY_TRANSCRIPT_MAX_BYTES = 2_000_000;
-  const CHAT_EVENT_HISTORY_TRANSCRIPT_CACHE_MAX_SESSIONS = 32;
+  const CHAT_EVENT_HISTORY_TRANSCRIPT_CACHE_MAX_SESSIONS = 12;
   // Path selection has at most three candidates; the selected path can also
   // be parsed at a smaller client hydration window. Retain that working set
   // without allowing arbitrary caller budgets to grow the cache indefinitely.
@@ -15739,9 +15748,14 @@ export function createAgentChatService(args: {
   // The count caps above bound these caches per project, not over time: a brain
   // kept every recent chat's ring and parsed transcript windows until restart.
   // Rebuilt from the real transcripts of one day's 51 chats, that was 98 MB of
-  // rings and 47 MB of windows in one project. A chat quiet this long gives
-  // both back; its transcript on disk already holds every event.
-  const CHAT_EVENT_HISTORY_IDLE_RELEASE_MS = 10 * 60 * 1000;
+  // rings and 47 MB of windows in one project. Once a chat is idle and every
+  // event is flushed to disk, release its ring and parsed windows after 60 s
+  // (and keep at most 8 settled idle rings hot so multi-thread RAM stays flat).
+  const CHAT_EVENT_HISTORY_IDLE_RELEASE_MS = 60 * 1000;
+  // CTO stall judge inspects the CTO ring up to 3 min after a turn ends
+  // (`CTO_STALL_IDLE_MS`); keep CTO rings warm across that window.
+  const CTO_EVENT_HISTORY_IDLE_RELEASE_MS = 10 * 60 * 1000;
+  const MAX_IDLE_EVENT_HISTORY_SESSIONS = 8;
   const eventHistoryTouchedAt = new Map<string, number>();
   const transcriptHistoryCacheUsedAt = new Map<string, number>();
 
@@ -16393,6 +16407,12 @@ export function createAgentChatService(args: {
    * of `managedSessions`, so no list, sweep or sync reads them as chats.
    */
   const draftWarmups = new Map<string, DraftWarmup>();
+  /**
+   * In-flight `prewarmDraft` resolutions before they enter `draftWarmups`, so a
+   * fast `create` / `createAndSend` on the same reserved id awaits them instead
+   * of racing past and letting a late warmup overwrite `draftWarmups`.
+   */
+  const draftWarmupResolving = new Map<string, Promise<unknown>>();
   /** When this service (this brain) started: rows created since belong to this process. */
   const serviceStartedAtMs = Date.now();
   const copilotMcpAuthNotices = new Set<string>();
@@ -22276,6 +22296,7 @@ export function createAgentChatService(args: {
     managed.autoTitleRefine = undefined;
     managed.autoTitleShortSeed = false;
     managed.autoTitleInitialBlindToImages = false;
+    managed.autoTitleInitialDeterministicFallback = false;
     managed.autoTitleInitialTurnDone = false;
   };
 
@@ -22302,14 +22323,36 @@ export function createAgentChatService(args: {
     if (stage === "initial" && managed.autoTitleStage !== "none") return;
     if (stage === "final" && managed.autoTitleStage === "final") return;
 
-    const finishAutoTitleStage = (options: { blindToImages?: boolean; shortSeed?: boolean } = {}): void => {
-      managed.autoTitleStage = stage;
+    const finishAutoTitleStage = (options: {
+      blindToImages?: boolean;
+      shortSeed?: boolean;
+      deterministicFallback?: boolean;
+    } = {}): void => {
       if (stage === "initial") {
         if (options.shortSeed) managed.autoTitleShortSeed = true;
-        if (options.blindToImages) managed.autoTitleInitialBlindToImages = true;
-        armAutoTitleRefine(managed);
+        if (options.blindToImages !== undefined) managed.autoTitleInitialBlindToImages = options.blindToImages;
+        if (options.deterministicFallback) managed.autoTitleInitialDeterministicFallback = true;
+        // Only refine after turn 1 when the initial title was a short-prompt
+        // shortcut, image-blind, or deterministic fallback. A model-generated
+        // title from a detailed text prompt already names the chat and needs
+        // no redundant second helper call.
+        const needsRefine = Boolean(
+          managed.autoTitleShortSeed
+          || managed.autoTitleInitialBlindToImages
+          || managed.autoTitleInitialDeterministicFallback,
+        );
+        if (needsRefine) {
+          managed.autoTitleStage = "initial";
+          armAutoTitleRefine(managed);
+        } else {
+          managed.autoTitleStage = "final";
+          managed.autoTitleRefine = undefined;
+          managed.autoTitleInitialTurnDone = false;
+        }
       } else {
+        managed.autoTitleStage = stage;
         managed.autoTitleInitialBlindToImages = false;
+        managed.autoTitleInitialDeterministicFallback = false;
         managed.autoTitleInitialTurnDone = false;
       }
     };
@@ -22404,6 +22447,7 @@ export function createAgentChatService(args: {
       && !adeBackgroundUtilityProvider(managed.session.provider)
       && !managed.autoTitleShortSeed
       && !managed.autoTitleInitialBlindToImages
+      && !managed.autoTitleInitialDeterministicFallback
     ) return;
 
     const currentTitle = sessionService.get(managed.session.id)?.title ?? null;
@@ -22541,7 +22585,7 @@ export function createAgentChatService(args: {
       }
       const fallbackTitle = setManagedSessionTitle(managed, deterministic);
       if (!fallbackTitle) return;
-      finishAutoTitleStage({ blindToImages: initialImages.length > 0 });
+      finishAutoTitleStage({ blindToImages: initialImages.length > 0, deterministicFallback: true });
       logger.info("agent_chat.auto_title_deterministic_fallback", {
         sessionId: managed.session.id,
         stage,
@@ -23687,6 +23731,7 @@ export function createAgentChatService(args: {
       opencodePermissionMode,
       piPermissionMode,
       sessionBudgetUsd,
+      promptSuggestionsEnabled: chat.promptSuggestionsEnabled === true,
     };
   };
 
@@ -55519,7 +55564,9 @@ export function createAgentChatService(args: {
       includePartialMessages: true,
       includeHookEvents: true,
       agentProgressSummaries: true,
-      promptSuggestions: true,
+      // Native Claude prompt suggestions fork the full conversation prefix on
+      // every turn, so honor the shared opt-in setting rather than forcing them on.
+      promptSuggestions: (runtime.promptSuggestionsEnabled = chatConfig.promptSuggestionsEnabled === true),
       // ADE renders native subagents from getSubagentMessages() in their own
       // drill-in transcript. Do not ask the parent query to replay full child
       // text; default tool heartbeat frames are still filtered defensively.
@@ -59666,7 +59713,11 @@ export function createAgentChatService(args: {
    */
   const draftWarmupFingerprint = (managed: ManagedChatSession): string => {
     const { createdAt: _createdAt, lastActivityAt: _lastActivityAt, ...session } = managed.session;
-    return JSON.stringify({ session, cwd: managed.laneWorktreePath });
+    return JSON.stringify({
+      session,
+      cwd: managed.laneWorktreePath,
+      promptSuggestionsEnabled: resolveChatConfig().promptSuggestionsEnabled,
+    });
   };
 
   /** Stop a draft warmup's provider and forget it. Safe to call twice. */
@@ -59695,16 +59746,29 @@ export function createAgentChatService(args: {
    * fails or runs too long releases the warmup, and the chat starts cold.
    */
   const settleDraftWarmupStart = async (sessionId: string): Promise<void> => {
+    const deadlineMs = Date.now() + DRAFT_WARMUP_ADOPT_WAIT_MS;
+    const raceWithDeadline = async <T>(promise: Promise<T>, onTimeout: T): Promise<T> => {
+      const remainingMs = Math.max(0, deadlineMs - Date.now());
+      if (remainingMs === 0) return onTimeout;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          promise,
+          new Promise<T>((resolve) => {
+            timer = setTimeout(() => resolve(onTimeout), remainingMs);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+    const resolving = draftWarmupResolving.get(sessionId);
+    if (resolving) {
+      await raceWithDeadline(resolving.then(() => undefined, () => undefined), undefined);
+    }
     const entry = draftWarmups.get(sessionId);
     if (!entry) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const waited = await Promise.race([
-      entry.warming.then(() => "ready" as const),
-      new Promise<"timeout">((resolve) => {
-        timer = setTimeout(() => resolve("timeout"), DRAFT_WARMUP_ADOPT_WAIT_MS);
-      }),
-    ]);
-    if (timer) clearTimeout(timer);
+    const waited = await raceWithDeadline(entry.warming.then(() => "ready" as const), "timeout" as const);
     if (draftWarmups.get(sessionId) !== entry) return;
     if (waited === "timeout" || !entry.managed.runtime) {
       releaseDraftWarmup(sessionId, waited === "timeout" ? "adopt_timeout" : "not_started");
@@ -75064,13 +75128,24 @@ export function createAgentChatService(args: {
       chatSendTiming.mark(managed.session.id, "effortApplied");
     }
     const claudeEffortMoved = claudeQueryTakesEffort && (managed.session.reasoningEffort ?? null) !== prevClaudeEffort;
-    if (!claudeEffortMoved && managed.runtime?.kind === "claude" && managed.runtime.pendingSessionReset) {
-      // A reset that waited (on background work, or a turn that has ended):
-      // this turn is the first one that can carry it. Checked before the call
-      // so a send with nothing deferred adds no await (a warmup may be racing).
+    if (!claudeEffortMoved && managed.runtime?.kind === "claude") {
       const runtime = managed.runtime;
-      await flushClaudePendingSessionReset(runtime, (options) =>
-        resetClaudeQuerySession(managed, runtime, "session_reset", options));
+      if (runtime.pendingSessionReset) {
+        // A reset that waited (on background work, or a turn that has ended):
+        // this turn is the first one that can carry it. Checked before the call
+        // so a send with nothing deferred adds no await (a warmup may be racing).
+        await flushClaudePendingSessionReset(runtime, (options) =>
+          resetClaudeQuerySession(managed, runtime, "session_reset", options));
+      } else if (
+        runtime.promptSuggestionsEnabled !== undefined
+        && runtime.promptSuggestionsEnabled !== resolveChatConfig().promptSuggestionsEnabled
+        && !claudeQueryResetMustWait(runtime)
+      ) {
+        // Rebuild the idle query when `ai.chat.promptSuggestionsEnabled` was
+        // toggled mid-conversation so the change takes effect on this turn
+        // while keeping `sdkSessionId` and the conversation cache intact.
+        await resetClaudeQuerySession(managed, runtime, "session_reset", { clearSdkSessionId: false });
+      }
     }
 
     ensureClaudeSessionRuntime(managed);
@@ -90325,18 +90400,33 @@ export function createAgentChatService(args: {
    * read has used lately. Both rebuild from the transcript on the next read.
    */
   const releaseIdleChatHistory = (now: number, idleMs: number = CHAT_EVENT_HISTORY_IDLE_RELEASE_MS): void => {
+    const settledIdleSessions: Array<{ sessionId: string; touchedAt: number }> = [];
     for (const [sessionId, touchedAt] of eventHistoryTouchedAt) {
       if (!eventHistoryBySession.has(sessionId)) {
         eventHistoryTouchedAt.delete(sessionId);
         continue;
       }
-      if (now - touchedAt < idleMs) continue;
       const managed = managedSessions.get(sessionId);
       if (managed?.session.status === "active") continue;
       // After a failed append, the ring is the only copy of those events.
       if (!transcriptWritesSettled(path.join(chatTranscriptsDir, `${sessionId}.jsonl`))) continue;
-      eventHistoryBySession.delete(sessionId);
-      eventHistoryTouchedAt.delete(sessionId);
+      const isCtoSession = managed?.session.identityKey === "cto";
+      const effectiveIdleMs = isCtoSession && idleMs > 0
+        ? Math.max(idleMs, CTO_EVENT_HISTORY_IDLE_RELEASE_MS)
+        : idleMs;
+      if (now - touchedAt >= effectiveIdleMs) {
+        eventHistoryBySession.delete(sessionId);
+        eventHistoryTouchedAt.delete(sessionId);
+        continue;
+      }
+      if (!isCtoSession) settledIdleSessions.push({ sessionId, touchedAt });
+    }
+    if (settledIdleSessions.length > MAX_IDLE_EVENT_HISTORY_SESSIONS) {
+      settledIdleSessions.sort((a, b) => a.touchedAt - b.touchedAt);
+      for (const { sessionId } of settledIdleSessions.slice(0, settledIdleSessions.length - MAX_IDLE_EVENT_HISTORY_SESSIONS)) {
+        eventHistoryBySession.delete(sessionId);
+        eventHistoryTouchedAt.delete(sessionId);
+      }
     }
     // Picking a transcript path parses a window too, and the stale-run sweep
     // does that for every chat every ten minutes. Only a history read counts
@@ -90377,6 +90467,42 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * Provider-hosted timers (Claude `ScheduleWakeup`/`CronCreate`/`/loop` and
+   * Droid `/loop`) run inside the live provider process while armed. Reaping an
+   * idle runtime before the tick fires forces the native scheduler to miss it;
+   * ADE-owned durable schedules (including mirrored Copilot schedules, whose
+   * in-process timer is stopped on mirror) stay safe to hibernate because the
+   * scheduler wakes the chat on demand when due.
+   */
+  const hasLiveProviderHostedSchedule = (managed: ManagedChatSession, now: number): boolean => {
+    const runtime = managed.runtime;
+    if (!scheduledWorkScheduler || !runtime) return false;
+    if (scheduledWorkScheduler.isSessionPaused(managed.session.id)) return false;
+    return scheduledWorkScheduler.list(managed.session.id).some((schedule) => {
+      if (schedule.status !== "scheduled" || schedule.pausedFlag) return false;
+      if (schedule.expiresAt != null && schedule.expiresAt <= now) return false;
+      if (runtime.kind === "claude" && schedule.provider === "claude") {
+        const scheduleSdkId = schedule.providerSessionId?.trim();
+        return !scheduleSdkId || scheduleSdkId === runtime.sdkSessionId;
+      }
+      return runtime.kind === "droid" && schedule.id.startsWith(DROID_LOOP_SCHEDULE_PREFIX);
+    });
+  };
+
+  /**
+   * Shared idle-reap protection across unattended release, inactivity cleanup,
+   * and runtime-budget eviction. A send accepted here (`turnAcceptedAt`) has not
+   * started its turn yet, so the chat can still read idle; releasing now would
+   * end the turn that send is starting (`releaseChatRuntime` refuses on the same
+   * marker).
+   */
+  const isRuntimeProtectedFromIdleReap = (managed: ManagedChatSession, now: number): boolean =>
+    managed.session.status !== "idle"
+    || Boolean(managed.turnAcceptedAt)
+    || hasLivePendingInput(managed)
+    || hasLiveProviderHostedSchedule(managed, now);
+
+  /**
    * The brain calls this while no desktop window and no other machine is
    * connected (`brainIdleMemory.ts`). Nobody can read a reply then, so a
    * finished chat does not need its provider process for the full idle window:
@@ -90396,13 +90522,7 @@ export function createAgentChatService(args: {
     for (const [, managed] of managedSessions) {
       if (!managed.runtime || managed.closed) continue;
       if (
-        managed.session.status !== "idle"
-        // A send accepted here has not started its turn yet, so the chat can
-        // still read idle: releasing now would end the turn that send is
-        // starting (a scheduled or automated send can arrive with no window
-        // open). `releaseChatRuntime` refuses on the same marker.
-        || Boolean(managed.turnAcceptedAt)
-        || hasLivePendingInput(managed)
+        isRuntimeProtectedFromIdleReap(managed, now)
         || hasRuntimeActiveWorkload(managed.runtime)
         || now - managed.lastActivityTimestamp < idleMs
       ) {
@@ -90441,18 +90561,32 @@ export function createAgentChatService(args: {
   const sessionCleanupTimer = setInterval(() => {
     const now = Date.now();
     releaseIdleChatHistory(now);
+    const idleCandidates: Array<{
+      managed: ManagedChatSession;
+      silentForMs: number;
+      exemptionStale: boolean;
+    }> = [];
     for (const [, managed] of managedSessions) {
       if (!managed.runtime || managed.closed) continue;
-      if (managed.session.status !== "idle") continue;
-      if (hasLivePendingInput(managed)) continue;
+      if (isRuntimeProtectedFromIdleReap(managed, now)) continue;
       const silentForMs = now - managed.lastActivityTimestamp;
-      if (silentForMs <= SESSION_INACTIVITY_TIMEOUT_MS) continue;
       // Only meaningful when the runtime is actually claiming work — otherwise
       // this is the ordinary idle path and there is nothing to override.
       const claimsWorkload = hasRuntimeActiveWorkload(managed.runtime);
       const exemptionStale = claimsWorkload
         && isRuntimeWorkloadExemptionStale(managed.runtime, silentForMs);
       if (claimsWorkload && !exemptionStale) continue;
+      idleCandidates.push({ managed, silentForMs, exemptionStale });
+    }
+    if (idleCandidates.length === 0) return;
+    // Most recently active idle chats keep the full warm slot; older background
+    // idle chats hibernate sooner to return 150-500 MB per idle agent process.
+    idleCandidates.sort((a, b) => b.managed.lastActivityTimestamp - a.managed.lastActivityTimestamp);
+    for (const [index, { managed, silentForMs, exemptionStale }] of idleCandidates.entries()) {
+      const timeoutMs = index < MAX_WARM_IDLE_RUNTIMES
+        ? SESSION_INACTIVITY_TIMEOUT_MS
+        : BACKGROUND_IDLE_RUNTIME_TIMEOUT_MS;
+      if (silentForMs < timeoutMs) continue;
       try {
         if (exemptionStale) announceExpiredWorkloadExemption(managed, silentForMs);
         teardownRuntime(managed, "idle_ttl");
@@ -90841,8 +90975,7 @@ export function createAgentChatService(args: {
     for (const [id, managed] of managedSessions) {
       if (id === excludeSessionId) continue;
       if (!managed.runtime) continue;
-      if (managed.session.status !== "idle") continue;
-      if (hasLivePendingInput(managed)) continue;
+      if (isRuntimeProtectedFromIdleReap(managed, now)) continue;
       // A stale background-work exemption must not shield a runtime from the
       // budget either — that is the same self-sealing flag, and letting it veto
       // eviction is how the cap silently stopped applying at all.
@@ -92759,64 +92892,80 @@ export function createAgentChatService(args: {
     if (!chatAutoAdoptable(sessionId, null, { quiet: true })) {
       return { warming: false, reason: "unavailable" };
     }
-    let draft: ManagedChatSession | null = null;
-    try {
-      await createSessionInternal({
-        ...createArgs,
-        sessionId,
-        launchedBySessionId: null,
-        draftWarmSink: (managed) => { draft = managed; },
+    const resolveAndArm = async (): Promise<AgentChatPrewarmDraftResult> => {
+      let draft: ManagedChatSession | null = null;
+      try {
+        await createSessionInternal({
+          ...createArgs,
+          sessionId,
+          launchedBySessionId: null,
+          draftWarmSink: (managed) => { draft = managed; },
+        });
+      } catch (error) {
+        // The real create reports the same problem, in the chat.
+        logger.info("agent_chat.draft_warmup_unresolved", { sessionId, error: getErrorMessage(error) });
+        return { warming: false, reason: "invalid_settings" };
+      }
+      // Re-check after awaiting: a fast `create` / `createAndSend` on this
+      // reserved id may have already created the live chat while we resolved.
+      if (serviceDisposed || managedSessions.has(sessionId) || sessionService.get(sessionId)) {
+        return { warming: false, reason: "chat_exists" };
+      }
+      const resolved = draft as ManagedChatSession | null;
+      if (!resolved) return { warming: false, reason: "invalid_settings" };
+      const fingerprint = draftWarmupFingerprint(resolved);
+      const existing = draftWarmups.get(sessionId);
+      if (existing && existing.fingerprint === fingerprint) {
+        clearTimeout(existing.timer);
+        existing.timer = setTimeout(() => releaseDraftWarmup(sessionId, "idle"), DRAFT_WARMUP_IDLE_MS);
+        existing.timer.unref?.();
+        return { warming: true };
+      }
+      // The draft changed model, mode or lane: the old warm runtime is wrong now.
+      if (existing) releaseDraftWarmup(sessionId, "settings_changed");
+      if (!draftWarmupSupported(resolved, cursorRuntime)) {
+        return { warming: false, reason: "provider_not_supported" };
+      }
+      while (draftWarmups.size >= MAX_DRAFT_WARMUPS) {
+        const oldest = draftWarmups.keys().next().value;
+        if (oldest === undefined) break;
+        releaseDraftWarmup(oldest, "budget");
+      }
+      const timer = setTimeout(() => releaseDraftWarmup(sessionId, "idle"), DRAFT_WARMUP_IDLE_MS);
+      timer.unref?.();
+      const startedAt = Date.now();
+      // In the map before the start runs, so the runtime budget counts it and
+      // the event guards see it from the first synchronous step.
+      const entry: DraftWarmup = { managed: resolved, fingerprint, warming: Promise.resolve(), timer };
+      draftWarmups.set(sessionId, entry);
+      entry.warming = startDraftWarmup(resolved).then(() => {
+        // Released while the start ran: the runtime it made belongs to nobody.
+        if (resolved.deleted && resolved.runtime) teardownRuntime(resolved, "handle_close");
+        logger.info("agent_chat.draft_warmup_started", {
+          sessionId,
+          provider: resolved.session.provider,
+          durationMs: Date.now() - startedAt,
+        });
+      }, (error: unknown) => {
+        logger.warn("agent_chat.draft_warmup_failed", {
+          sessionId,
+          provider: resolved.session.provider,
+          error: getErrorMessage(error),
+        });
+        if (draftWarmups.get(sessionId) === entry) releaseDraftWarmup(sessionId, "failed");
+        else if (resolved.deleted && resolved.runtime) teardownRuntime(resolved, "handle_close");
       });
-    } catch (error) {
-      // The real create reports the same problem, in the chat.
-      logger.info("agent_chat.draft_warmup_unresolved", { sessionId, error: getErrorMessage(error) });
-      return { warming: false, reason: "invalid_settings" };
-    }
-    const resolved = draft as ManagedChatSession | null;
-    if (!resolved) return { warming: false, reason: "invalid_settings" };
-    const fingerprint = draftWarmupFingerprint(resolved);
-    const existing = draftWarmups.get(sessionId);
-    if (existing && existing.fingerprint === fingerprint) {
-      clearTimeout(existing.timer);
-      existing.timer = setTimeout(() => releaseDraftWarmup(sessionId, "idle"), DRAFT_WARMUP_IDLE_MS);
-      existing.timer.unref?.();
       return { warming: true };
+    };
+    const resolvingPromise = resolveAndArm();
+    draftWarmupResolving.set(sessionId, resolvingPromise);
+    try {
+      return await resolvingPromise;
+    } finally {
+      if (draftWarmupResolving.get(sessionId) === resolvingPromise) {
+        draftWarmupResolving.delete(sessionId);
+      }
     }
-    // The draft changed model, mode or lane: the old warm runtime is wrong now.
-    if (existing) releaseDraftWarmup(sessionId, "settings_changed");
-    if (!draftWarmupSupported(resolved, cursorRuntime)) {
-      return { warming: false, reason: "provider_not_supported" };
-    }
-    while (draftWarmups.size >= MAX_DRAFT_WARMUPS) {
-      const oldest = draftWarmups.keys().next().value;
-      if (oldest === undefined) break;
-      releaseDraftWarmup(oldest, "budget");
-    }
-    const timer = setTimeout(() => releaseDraftWarmup(sessionId, "idle"), DRAFT_WARMUP_IDLE_MS);
-    timer.unref?.();
-    const startedAt = Date.now();
-    // In the map before the start runs, so the runtime budget counts it and
-    // the event guards see it from the first synchronous step.
-    const entry: DraftWarmup = { managed: resolved, fingerprint, warming: Promise.resolve(), timer };
-    draftWarmups.set(sessionId, entry);
-    entry.warming = startDraftWarmup(resolved).then(() => {
-      // Released while the start ran: the runtime it made belongs to nobody.
-      if (resolved.deleted && resolved.runtime) teardownRuntime(resolved, "handle_close");
-      logger.info("agent_chat.draft_warmup_started", {
-        sessionId,
-        provider: resolved.session.provider,
-        durationMs: Date.now() - startedAt,
-      });
-    }, (error: unknown) => {
-      logger.warn("agent_chat.draft_warmup_failed", {
-        sessionId,
-        provider: resolved.session.provider,
-        error: getErrorMessage(error),
-      });
-      if (draftWarmups.get(sessionId) === entry) releaseDraftWarmup(sessionId, "failed");
-      else if (resolved.deleted && resolved.runtime) teardownRuntime(resolved, "handle_close");
-    });
-    return { warming: true };
   };
 
   const releaseAllDraftWarmups = (reason: string): void => {
