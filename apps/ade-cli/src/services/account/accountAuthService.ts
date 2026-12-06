@@ -13,6 +13,7 @@ import {
   shouldIgnoreDevelopmentClerkConfiguration,
   warnDevelopmentClerkIgnored,
 } from "../../../../desktop/src/shared/accountDirectory";
+import { clearCloudApiEtagCache } from "../../../../desktop/src/shared/cloudApiClient";
 import { buildWebClientSignInUrl } from "../../../../desktop/src/shared/webClientUrl";
 import {
   CREDENTIAL_STORE_LOCK_TIMEOUT_MS,
@@ -1406,6 +1407,11 @@ export function createAccountAuthService(args: {
   const resolveOAuthConfig = async (): Promise<AccountOAuthConfig> =>
     normalizeRuntimeOAuthConfig(await args.getOAuthConfig(), env);
 
+  const clearAccountConditionalEtagCaches = (): void => {
+    clearAccountDirectoryEtagCache();
+    clearCloudApiEtagCache();
+  };
+
   const resetEnvSessionIfCredentialChanged = (
     credential: string,
     inspected: EnvCredential,
@@ -1416,6 +1422,7 @@ export function createAccountAuthService(args: {
     envSession = null;
     envRefreshInFlight = null;
     envRefreshToken = inspected.kind === "refresh_token" ? inspected.token : null;
+    clearAccountConditionalEtagCaches();
   };
 
   const rejectDevelopmentEnvCredential = (inspected: EnvCredential): boolean => {
@@ -1440,7 +1447,17 @@ export function createAccountAuthService(args: {
     inspected: EnvCredential;
   } | null => {
     const credential = readRawEnvCredential();
-    if (!credential) return null;
+    if (!credential) {
+      if (envSessionCredential !== null) {
+        envCredentialEpoch += 1;
+        envSessionCredential = null;
+        envSession = null;
+        envRefreshInFlight = null;
+        envRefreshToken = null;
+        clearAccountConditionalEtagCaches();
+      }
+      return null;
+    }
     const inspected = inspectEnvCredential(credential);
     resetEnvSessionIfCredentialChanged(credential, inspected);
     return rejectDevelopmentEnvCredential(inspected)
@@ -1824,6 +1841,7 @@ export function createAccountAuthService(args: {
   };
 
   const notifySignedIn = (): void => {
+    clearAccountConditionalEtagCaches();
     for (const listener of signedInListeners) {
       try {
         listener();
@@ -1845,6 +1863,7 @@ export function createAccountAuthService(args: {
    * data loss dressed up as hygiene.
    */
   const notifySignedOut = (event?: AccountSignOutOptions): void => {
+    clearAccountConditionalEtagCaches();
     for (const listener of signedOutListeners) {
       try {
         listener(event);
@@ -2903,6 +2922,7 @@ export function createAccountAuthService(args: {
     // perfectly serviceable through the brain.
     const refreshBroker = resolveRefreshBroker();
     if (refreshBroker) {
+      const epochAtBrokerJoin = authEpoch;
       let brokered: string | null;
       try {
         brokered = await refreshBroker.getAccessToken({
@@ -2918,6 +2938,9 @@ export function createAccountAuthService(args: {
           `${BRAND.NAME} could not reach this machine's brain to refresh the account token.`,
           { cause: error },
         );
+      }
+      if (authEpoch !== epochAtBrokerJoin) {
+        return getAccessTokenWithSignal({}, signal);
       }
       if (brokered !== null) {
         const token = brokered.trim();
@@ -3422,7 +3445,7 @@ export function createAccountAuthService(args: {
     // session, so anything still holding one is holding a stale claim about a
     // user who is no longer here.
     pairingGrant = null;
-    clearAccountDirectoryEtagCache();
+    clearAccountConditionalEtagCaches();
     persistSession(null, "user_signed_out", "sign_out");
     for (const session of pendingSessions.values()) {
       finishPendingSession(session, "error", `${BRAND.NAME} account sign-in was cancelled.`);

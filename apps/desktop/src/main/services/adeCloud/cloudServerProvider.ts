@@ -8,7 +8,9 @@
  * already one plain sentence; that sentence is the error the person sees.
  */
 
+import { getSharedCloudApiEtagCache } from "../../../shared/cloudApiClient";
 import { cloudClientHeaders } from "../../../shared/cloudClientHeaders";
+import { jwtSubjectScope, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
 import { CLOUD_COMPUTER_LIMIT_CODE, readCloudComputerLimitDetail, readCloudPlanCleanup, readCloudReferralSummary, type CloudAccountState, type CloudComputerLimitDetail, type CloudComputerStatus, type CloudFreeUnlockResult } from "../../../shared/adeCloud";
 import {
   CLOUD_COMPUTER_FEATURES,
@@ -173,6 +175,12 @@ function statusOf(body: unknown, fallback: string): string {
 export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudProvider {
   const fetcher: FetchLike = deps.fetch ?? ((input, init) => fetch(input, init));
 
+  const assertSameAccount = (): void => {
+    if (deps.signedInAccount && deps.signedInAccount() !== deps.account) {
+      throw markExpected(new CloudProviderError(`The ${BRAND.NAME} account changed. Try again.`, "no_account", 409), "user");
+    }
+  };
+
   /**
    * The signed-in token, only while it is still this client's account: after a switch (even one while the
    * token was read) a call never goes out with another account's token, so it can't start, spend or drive there.
@@ -181,20 +189,31 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     const token = await deps.accessToken();
     // Signed out is a state the person fixes, not a defect.
     if (!token) throw markExpected(new CloudProviderError(`Sign in to ${BRAND.NAME} to use ${BRAND.CLOUD_NAME}.`, CLOUD_ACCESS_REFUSED, 401), "user");
-    if (deps.signedInAccount && deps.signedInAccount() !== deps.account) {
-      throw markExpected(new CloudProviderError(`The ${BRAND.NAME} account changed. Try again.`, "no_account", 409), "user");
-    }
+    assertSameAccount();
     return token;
   }
 
   async function request(
     method: string,
     path: string,
-    init: { body?: unknown; timeoutMs?: number; signal?: AbortSignal } = {},
+    init: {
+      body?: unknown;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      conditional?: boolean;
+      validate?: (body: unknown) => boolean;
+    } = {},
   ): Promise<unknown> {
     const base = deps.baseUrl()?.replace(/\/+$/, "");
     if (!base) throw new CloudProviderError(`${BRAND.NAME}'s account service isn't set up on this computer.`, "network", 0);
+    const url = `${base}${path}`;
+    const etagCache = init.conditional && method === "GET" ? getSharedCloudApiEtagCache() : null;
+    const conditionalStartEpoch = etagCache ? etagCache.currentEpoch() : 0;
     const token = await accountToken();
+    const conditionalSubject = etagCache ? jwtSubjectScope(token) : null;
+    const conditionalLookup: ConditionalEtagLookup<unknown> | null = etagCache && conditionalSubject
+      ? etagCache.lookup(conditionalSubject, url)
+      : null;
     // Cached after the first read: one OS probe per process. Not on the access
     // check, which every signed-in account polls: the id goes only to an
     // account ADE Cloud lets in.
@@ -214,7 +233,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     let body: unknown;
     try {
       try {
-        response = await fetcher(`${base}${path}`, {
+        response = await fetcher(url, {
           method,
           headers: {
             accept: "application/json",
@@ -222,6 +241,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
             // This build knows Pricing v3: without it the server answers as to an older build.
             ...cloudClientHeaders(),
             ...(computer ? { [CLOUD_COMPUTER_HEADER]: computer.id, [CLOUD_COMPUTER_PLATFORM_HEADER]: computer.platform } : {}),
+            ...(conditionalLookup ? { "if-none-match": conditionalLookup.etag } : {}),
             ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
           },
           ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
@@ -236,12 +256,20 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
           "network",
         );
       }
+      // Recheck account identity after response headers and body on all GET
+      // reads so an account switch mid-flight never returns or caches the old
+      // account's data, while never discarding a committed POST/DELETE reply.
+      if (method === "GET") assertSameAccount();
+      if (response.status === 304 && conditionalLookup && etagCache) {
+        return etagCache.touch(conditionalLookup);
+      }
       body = response.status === 204
         ? null
         : await response.json().catch(() => {
           if (controller.signal.aborted) throw timedOut();
           return null;
         });
+      if (method === "GET") assertSameAccount();
     } finally {
       clearTimeout(timer);
       init.signal?.removeEventListener("abort", onCallerAbort);
@@ -269,6 +297,9 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       if (response.status < 500 && isCloudRefusalCode(code)) throw markExpected(failure, "user");
       throw failure;
     }
+    if (etagCache && conditionalSubject && body !== null && (!init.validate || init.validate(body))) {
+      etagCache.store(conditionalSubject, url, response.headers?.get?.("etag"), body, conditionalStartEpoch);
+    }
     return body;
   }
 
@@ -288,7 +319,10 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     },
 
     async getAccount(): Promise<CloudAccountState> {
-      const account = await request("GET", "/cloud/account");
+      const account = await request("GET", "/cloud/account", {
+        conditional: true,
+        validate: (candidate) => Boolean(record(record(candidate)?.billing)),
+      });
       // Every surface reads the plan's period; an answer without it is a failed read, not a crash.
       if (!record(record(account)?.billing)) throw new Error(`${BRAND.CLOUD_NAME} sent account details without billing.`);
       return account as CloudAccountState;

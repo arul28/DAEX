@@ -6,6 +6,7 @@
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { cloudStatusAwake, type CloudStatus } from "../../../shared/adeCloud";
+import { clearCloudApiEtagCache } from "../../../shared/cloudApiClient";
 import { setAdeCloudIphoneSkillVisible, setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../../shared/agentSkillRoots";
 import type { AccountVaultResult } from "../../../shared/types/accountVault";
 import {
@@ -240,8 +241,10 @@ export function onCloudAccessAnswerChanged(listener: () => void): () => void {
 }
 
 function setAccessCache(next: { key: string; enabled: boolean; at: number } | null): void {
+  const switchedOrSignedOut = accessCache !== null && next?.key !== accessCache.key;
   const changed = next?.key !== accessCache?.key || next?.enabled !== accessCache?.enabled;
   accessCache = next;
+  if (switchedOrSignedOut) clearCloudApiEtagCache();
   if (!changed) return;
   for (const listener of [...accessAnswerListeners]) {
     try {

@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
-import { createCloudApiClient } from "./cloudApiClient";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { clearCloudApiEtagCache, createCloudApiClient } from "./cloudApiClient";
+import { createCloudServerProvider } from "../main/services/adeCloud/cloudServerProvider";
 
 function jwtWithSub(sub: string | null): string {
   const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
@@ -8,6 +9,9 @@ function jwtWithSub(sub: string | null): string {
 }
 
 describe("createCloudApiClient bootstrap & conditional ETag caching", () => {
+  beforeEach(() => {
+    clearCloudApiEtagCache();
+  });
   it("calls GET /cloud/bootstrap (and ?instances=0), handles 304 Not Modified, and clears cache", async () => {
     const seen: Array<{ url: string; ifNoneMatch: string | null }> = [];
     const fetchImpl = vi.fn(async (input: string, init?: RequestInit) => {
@@ -85,5 +89,148 @@ describe("createCloudApiClient bootstrap & conditional ETag caching", () => {
     const b = await client.account();
     expect(a).toEqual(b);
     expect(seenIfNoneMatch).toEqual([null, "\"acct-1\""]);
+  });
+
+  it("shares the conditional ETag cache across per-call clients while isolating by baseUrl and JWT sub", async () => {
+    const seen: Array<{ url: string; ifNoneMatch: string | null }> = [];
+    const fetchImpl = vi.fn(async (input: string, init?: RequestInit) => {
+      const tag = new Headers(init?.headers).get("if-none-match");
+      seen.push({ url: input, ifNoneMatch: tag });
+      if (tag === "\"acct-a-v1\"") return new Response(null, { status: 304 });
+      return new Response(JSON.stringify({ plan: { id: input.includes("other") ? "other" : "pro" } }), {
+        status: 200,
+        headers: { etag: "\"acct-a-v1\"" },
+      });
+    });
+
+    const firstClient = createCloudApiClient({
+      baseUrl: "https://directory.example",
+      accessToken: () => jwtWithSub("user_a"),
+      fetch: fetchImpl,
+    });
+    const secondClient = createCloudApiClient({
+      baseUrl: "https://directory.example",
+      accessToken: () => jwtWithSub("user_a"),
+      fetch: fetchImpl,
+    });
+    const otherBaseClient = createCloudApiClient({
+      baseUrl: "https://other.example",
+      accessToken: () => jwtWithSub("user_a"),
+      fetch: fetchImpl,
+    });
+    const otherUserClient = createCloudApiClient({
+      baseUrl: "https://directory.example",
+      accessToken: () => jwtWithSub("user_b"),
+      fetch: fetchImpl,
+    });
+
+    await firstClient.account();
+    await secondClient.account();
+    await otherBaseClient.account();
+    await otherUserClient.account();
+
+    clearCloudApiEtagCache();
+    await secondClient.account();
+
+    expect(seen).toEqual([
+      { url: "https://directory.example/cloud/account", ifNoneMatch: null },
+      { url: "https://directory.example/cloud/account", ifNoneMatch: "\"acct-a-v1\"" },
+      { url: "https://other.example/cloud/account", ifNoneMatch: null },
+      { url: "https://directory.example/cloud/account", ifNoneMatch: null },
+      { url: "https://directory.example/cloud/account", ifNoneMatch: null },
+    ]);
+  });
+
+  it("shares conditional ETag caching across cloudServerProvider instances, refreshes on ETag change, and rejects mid-flight account switches", async () => {
+    let serverVersion = 1;
+    let activeAccount = "https://directory.example|user_a";
+    let releaseMidFlight: (() => void) | null = null;
+    const seenIfNoneMatch: Array<string | null> = [];
+
+    const fetchImpl = vi.fn(async (_input: string, init?: RequestInit) => {
+      const tag = new Headers(init?.headers).get("if-none-match");
+      seenIfNoneMatch.push(tag);
+      if (releaseMidFlight) {
+        await new Promise<void>((resolve) => {
+          const prev = releaseMidFlight!;
+          releaseMidFlight = () => {
+            prev();
+            resolve();
+          };
+        });
+      }
+      const etag = `"server-acct-v${serverVersion}"`;
+      if (tag === etag) return new Response(null, { status: 304, headers: { etag } });
+      return new Response(JSON.stringify({
+        billing: { periodEnd: `2026-12-0${serverVersion}` },
+        plan: { id: serverVersion === 1 ? "pro" : "max" },
+      }), { status: 200, headers: { etag } });
+    });
+
+    const makeProvider = (account = "https://directory.example|user_a", sub = "user_a") =>
+      createCloudServerProvider({
+        accessToken: async () => jwtWithSub(sub),
+        baseUrl: () => "https://directory.example",
+        account,
+        signedInAccount: () => activeAccount,
+        fetch: fetchImpl,
+      });
+
+    // Separate provider instances (matching desktop window.ade.cloud.listMachines())
+    const v1First = await makeProvider().getAccount();
+    const v1Second = await makeProvider().getAccount();
+    expect((v1First as unknown as { plan: { id: string } }).plan.id).toBe("pro");
+    expect(v1Second).toEqual(v1First);
+
+    // Server changes payload + ETag -> refreshes cleanly
+    serverVersion = 2;
+    const v2Refreshed = await makeProvider().getAccount();
+    expect((v2Refreshed as unknown as { plan: { id: string } }).plan.id).toBe("max");
+
+    // Mid-flight account switch must reject with 409 and never return or resurrect stale cached data
+    releaseMidFlight = () => {};
+    const pendingSwitchRead = makeProvider().getAccount();
+    await vi.waitFor(() => expect(seenIfNoneMatch).toHaveLength(4));
+    activeAccount = "https://directory.example|user_b";
+    clearCloudApiEtagCache();
+    releaseMidFlight!();
+    releaseMidFlight = null;
+    await expect(pendingSwitchRead).rejects.toThrow(/account changed/i);
+
+    // New account starts cold without inheriting user_a's ETag
+    await makeProvider("https://directory.example|user_b", "user_b").getAccount();
+
+    // Switching accounts while the 200 response body is still being read must also reject with 409
+    let releaseBodyRead!: () => void;
+    const bodyGate = new Promise<void>((resolve) => { releaseBodyRead = resolve; });
+    const bodySwitchProvider = createCloudServerProvider({
+      accessToken: async () => jwtWithSub("user_b"),
+      baseUrl: () => "https://directory.example",
+      account: "https://directory.example|user_b",
+      signedInAccount: () => activeAccount,
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ etag: "\"server-acct-body-switch\"" }),
+        json: async () => {
+          await bodyGate;
+          return { billing: { periodEnd: "2026-12-09" }, plan: { id: "stale-b" } };
+        },
+      }) as unknown as Response,
+    });
+    const pendingBodyRead = bodySwitchProvider.getAccount();
+    await Promise.resolve();
+    await Promise.resolve();
+    activeAccount = "https://directory.example|user_c";
+    releaseBodyRead();
+    await expect(pendingBodyRead).rejects.toThrow(/account changed/i);
+
+    expect(seenIfNoneMatch).toEqual([
+      null,
+      "\"server-acct-v1\"",
+      "\"server-acct-v1\"",
+      "\"server-acct-v2\"",
+      null,
+    ]);
   });
 });
