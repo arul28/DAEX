@@ -350,7 +350,7 @@ names each field and its units.
 - **Sources.** Artificial Analysis has no API. A refresh reads
   `/leaderboards/models`, one model page, `/agents/coding-agents` and the three
   speech leaderboards (six fetches), with the user agent
-  `ADE model registry (+https://ade-app.dev)`. A leaderboard row's effort
+  `DAEX model registry (+https://daex.dev)`. A leaderboard row's effort
   comes from the previous snapshot's slug, else the name, else none. Prices
   come from `https://models.dev/api.json`. Anything that shows the data
   carries `MODEL_REGISTRY_AA_ATTRIBUTION`.

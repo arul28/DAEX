@@ -88,7 +88,7 @@ function fakeNetwork() {
     [OTHER, { addresses: [{ email: "other@example.com", verified: true }] }],
     [UNVERIFIED, { addresses: [{ email: "guest@example.com", verified: false }] }],
   ]);
-  const emails: Array<{ to: string[]; subject: string; text: string; html: string }> = [];
+  const emails: Array<{ from: string; to: string[]; subject: string; text: string; html: string }> = [];
   let resendStatus = 200;
   /** When set, Clerk answers no lookup until this many have arrived: every caller reads before any writes. */
   let barrier: { expected: number; arrived: number; release: () => void; promise: Promise<void> } | null = null;
@@ -381,7 +381,10 @@ describe("invite email", () => {
     const body = (await response.json()) as { grant: LaneShareGiverView; emailSent: boolean };
     expect(body.emailSent).toBe(true);
     expect(net.emails).toHaveLength(1);
+    expect(net.emails[0]!.from).toBe("DAEX <notifications@daex.dev>");
     expect(net.emails[0]!.to).toEqual(["guest@example.com"]);
+    expect(net.emails[0]!.html).toContain("https://daex.dev/logo.png");
+    expect(net.emails[0]!.html).toContain(">daex.dev</a>");
     expect(net.emails[0]!.html).toContain(`https://ade-app.dev/open?type=lane-share&amp;id=${body.grant.id}`);
     expect(net.emails[0]!.html).not.toContain("<img src=x");
     // The giver's labels are never in the email.

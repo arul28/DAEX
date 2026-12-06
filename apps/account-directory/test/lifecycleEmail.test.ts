@@ -44,14 +44,14 @@ async function pickIds(prefix: string, heldOut: boolean, count: number): Promise
 }
 
 describe("lifecycle email guards", () => {
-  let resendTo: string[];
+  let resendCalls: Array<{ to: string; from: string; html: string }>;
   let events: Array<{ event: string; variant: string }>;
   let clerk: Record<string, { status?: number; internal?: boolean }>;
 
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
-    resendTo = [];
+    resendCalls = [];
     events = [];
     clerk = {};
     vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit = {}) => {
@@ -65,7 +65,12 @@ describe("lifecycle email guards", () => {
         });
       }
       if (String(url) === "https://api.resend.com/emails") {
-        resendTo.push(String(JSON.parse(String(init.body)).to[0]).split("@")[0]!);
+        const body = JSON.parse(String(init.body));
+        resendCalls.push({
+          to: String(body.to[0]).split("@")[0]!,
+          from: String(body.from),
+          html: String(body.html),
+        });
         return new Response("{}", { status: 200 });
       }
       if (String(url).includes("/i/v0/e/")) {
@@ -119,18 +124,21 @@ describe("lifecycle email guards", () => {
       [welcoming!]: "skipped:frequency_cap",
       [held!]: "would_hold_out",
     });
-    expect(resendTo).toEqual([]);
+    expect(resendCalls).toEqual([]);
     expect(events).toEqual([]);
     expect(data.rows("select * from lifecycle_email_log order by user_id, campaign_id")).toEqual(logBefore);
 
     // confirm with the campaign off: refused, nothing sent.
     expect((await ownerCall(env, { action: "send", campaign: "winback", userIds: all, confirm: true })).status).toBe(409);
-    expect(resendTo).toEqual([]);
+    expect(resendCalls).toEqual([]);
 
     expect((await ownerCall(env, { action: "set", campaign: "winback", enabled: true })).status).toBe(200);
     const sent = await (await ownerCall(env, { action: "send", campaign: "winback", userIds: all, confirm: true })).json() as typeof dry;
     expect(outcome(sent.recipients)).toMatchObject({ [ok!]: "sent", [held!]: "held_out", [welcomed!]: "skipped:frequency_cap", [busy!]: "skipped:frequency_cap" });
-    expect(resendTo).toEqual([ok]);
+    expect(resendCalls.map((call) => call.to)).toEqual([ok]);
+    expect(resendCalls[0]!.from).toBe("DAEX Support <support@daex.dev>");
+    expect(resendCalls[0]!.html).toContain("https://daex.dev/logo.png");
+    expect(resendCalls[0]!.html).toContain("https://daex.dev/?utm_source=email");
     expect(events.sort((a, b) => a.variant.localeCompare(b.variant))).toEqual([
       { event: "ade_lifecycle_email_sent", variant: "held_out" },
       { event: "ade_lifecycle_email_sent", variant: "sent" },
@@ -141,7 +149,7 @@ describe("lifecycle email guards", () => {
     // The same list again: nobody gets it twice, the held-out account included.
     const again = await (await ownerCall(env, { action: "send", campaign: "winback", userIds: all, confirm: true })).json() as typeof dry;
     expect(outcome(again.recipients)).toMatchObject({ [ok!]: "skipped:already_sent", [held!]: "skipped:already_held_out" });
-    expect(resendTo).toEqual([ok]);
+    expect(resendCalls.map((call) => call.to)).toEqual([ok]);
   });
 
   it("the unsubscribe page stops one category or all tips, and the next send honours it", async () => {
@@ -155,7 +163,7 @@ describe("lifecycle email guards", () => {
     }
     // The link of the email `third` gets carries its category.
     await ownerCall(env, { action: "send", campaign: "winback", userIds: [third], confirm: true });
-    expect(resendTo).toEqual([third]);
+    expect(resendCalls.map((call) => call.to)).toEqual([third]);
     const { unsubscribeUrl } = await import("../src/welcomeEmail");
     const link = async (id: string) => unsubscribeUrl(env, "https://account.ade-app.dev", id, "winback");
 
@@ -169,6 +177,6 @@ describe("lifecycle email guards", () => {
 
     const answer = await (await ownerCall(env, { action: "send", campaign: "winback", userIds: [first, second], confirm: true })).json() as { recipients: Array<{ result: string; reason?: string }> };
     expect(answer.recipients.map((entry) => entry.reason)).toEqual(["category_opted_out", "opted_out"]);
-    expect(resendTo).toEqual([third]);
+    expect(resendCalls.map((call) => call.to)).toEqual([third]);
   });
 });

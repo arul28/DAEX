@@ -31,7 +31,7 @@
  */
 
 import { sendAnalyticsEvent } from "../cloud/analytics";
-import { lookupClerkUser, REQUEST_TIMEOUT_MS, RESEND_URL } from "../cloud/email";
+import { lookupClerkUser, REQUEST_TIMEOUT_MS, RESEND_URL, SITE_URL } from "../cloud/email";
 import { logCloud, reportCloudFailure, warnCloud } from "../cloud/store";
 import { constantTimeEqual } from "../githubApp/seal";
 import { accountDistinctId, sha256Hex, uuidFromSeed } from "../sinkUtils";
@@ -263,7 +263,7 @@ export async function processRecipient(
   const email = renderLifecycleEmail({
     ...prepared.content,
     unsubscribeUrl: unsubscribe,
-    homeUrl: campaignUrl("https://ade-app.dev/", campaign.utmCampaign),
+    homeUrl: campaignUrl(`${SITE_URL}/`, campaign.utmCampaign),
   });
   const failed = async (code: string): Promise<RecipientResult> => {
     reportCloudFailure("lifecycle_email.failed", { campaign: campaign.id, code }, "lifecycle_email");

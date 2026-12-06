@@ -6,10 +6,10 @@
 
 export const RESEND_URL = "https://api.resend.com/emails";
 const CLERK_USERS_URL = "https://api.clerk.com/v1/users";
-export const FROM_ADDRESS = "DAEX <notifications@ade-app.dev>";
+export const FROM_ADDRESS = "DAEX <notifications@daex.dev>";
 export const REQUEST_TIMEOUT_MS = 10_000;
-export const LOGO_URL = "https://ade-app.dev/logo.png";
-export const SITE_URL = "https://ade-app.dev";
+export const LOGO_URL = "https://daex.dev/logo.png";
+export const SITE_URL = "https://daex.dev";
 export const FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
 
 export type CloudEmailEnv = {
@@ -79,7 +79,7 @@ function renderCloudEmail(email: RenderedEmail): string {
 ${meter}${paragraphs}
 ${button}
 </td></tr>
-<tr><td style="padding:20px 4px 0;font:12px/18px ${FONT};color:#6b6b7a;">${escapeHtml(email.footer ?? CLOUD_FOOTER)}<br><a href="${SITE_URL}" style="color:#8b8b9a;text-decoration:underline;">ade-app.dev</a></td></tr>
+<tr><td style="padding:20px 4px 0;font:12px/18px ${FONT};color:#6b6b7a;">${escapeHtml(email.footer ?? CLOUD_FOOTER)}<br><a href="${SITE_URL}" style="color:#8b8b9a;text-decoration:underline;">daex.dev</a></td></tr>
 </table></td></tr></table>
 </body></html>`;
 }

@@ -49,7 +49,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # DAEX-OLD-RELEASES: drop the old-release branch once templates are never
 # built from a release older than 1.2.138.
 ARG ADE_VERSION=latest
-RUN curl -fsSL https://ade-app.dev/install.sh -o /tmp/install.sh \
+RUN curl -fsSL https://daex.dev/install.sh -o /tmp/install.sh \
  && HOME=/opt ADE_HOME=/opt/ade ADE_VERSION="$ADE_VERSION" \
       ADE_INSTALL_NO_PROMPT=1 ADE_INSTALL_NO_PATH=1 sh /tmp/install.sh \
  && chmod -R a+rX /opt/ade && rm /tmp/install.sh \
