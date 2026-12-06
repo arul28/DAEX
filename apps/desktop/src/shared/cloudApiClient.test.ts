@@ -200,6 +200,31 @@ describe("createCloudApiClient bootstrap & conditional ETag caching", () => {
     // New account starts cold without inheriting user_a's ETag
     await makeProvider("https://directory.example|user_b", "user_b").getAccount();
 
+    // Switching accounts while the 200 response body is still being read must also reject with 409
+    let releaseBodyRead!: () => void;
+    const bodyGate = new Promise<void>((resolve) => { releaseBodyRead = resolve; });
+    const bodySwitchProvider = createCloudServerProvider({
+      accessToken: async () => jwtWithSub("user_b"),
+      baseUrl: () => "https://directory.example",
+      account: "https://directory.example|user_b",
+      signedInAccount: () => activeAccount,
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ etag: "\"server-acct-body-switch\"" }),
+        json: async () => {
+          await bodyGate;
+          return { billing: { periodEnd: "2026-12-09" }, plan: { id: "stale-b" } };
+        },
+      }) as unknown as Response,
+    });
+    const pendingBodyRead = bodySwitchProvider.getAccount();
+    await Promise.resolve();
+    await Promise.resolve();
+    activeAccount = "https://directory.example|user_c";
+    releaseBodyRead();
+    await expect(pendingBodyRead).rejects.toThrow(/account changed/i);
+
     expect(seenIfNoneMatch).toEqual([
       null,
       "\"server-acct-v1\"",

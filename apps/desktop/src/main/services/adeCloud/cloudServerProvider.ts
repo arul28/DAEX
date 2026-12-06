@@ -175,6 +175,12 @@ function statusOf(body: unknown, fallback: string): string {
 export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudProvider {
   const fetcher: FetchLike = deps.fetch ?? ((input, init) => fetch(input, init));
 
+  const assertSameAccount = (): void => {
+    if (deps.signedInAccount && deps.signedInAccount() !== deps.account) {
+      throw markExpected(new CloudProviderError(`The ${BRAND.NAME} account changed. Try again.`, "no_account", 409), "user");
+    }
+  };
+
   /**
    * The signed-in token, only while it is still this client's account: after a switch (even one while the
    * token was read) a call never goes out with another account's token, so it can't start, spend or drive there.
@@ -183,9 +189,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     const token = await deps.accessToken();
     // Signed out is a state the person fixes, not a defect.
     if (!token) throw markExpected(new CloudProviderError(`Sign in to ${BRAND.NAME} to use ${BRAND.CLOUD_NAME}.`, CLOUD_ACCESS_REFUSED, 401), "user");
-    if (deps.signedInAccount && deps.signedInAccount() !== deps.account) {
-      throw markExpected(new CloudProviderError(`The ${BRAND.NAME} account changed. Try again.`, "no_account", 409), "user");
-    }
+    assertSameAccount();
     return token;
   }
 
@@ -252,9 +256,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
           "network",
         );
       }
-      if (deps.signedInAccount && deps.signedInAccount() !== deps.account) {
-        throw markExpected(new CloudProviderError(`The ${BRAND.NAME} account changed. Try again.`, "no_account", 409), "user");
-      }
+      assertSameAccount();
       if (response.status === 304 && conditionalLookup && etagCache) {
         return etagCache.touch(conditionalLookup);
       }
@@ -264,6 +266,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
           if (controller.signal.aborted) throw timedOut();
           return null;
         });
+      assertSameAccount();
     } finally {
       clearTimeout(timer);
       init.signal?.removeEventListener("abort", onCallerAbort);
