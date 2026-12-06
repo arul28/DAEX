@@ -241,11 +241,28 @@ type RequestOptions = {
   conditional?: boolean;
 };
 
+const sharedCloudApiEtagCache = new ConditionalEtagCache<unknown>({ maxEntries: 32 });
+
+/**
+ * Shared conditional `ETag` / `If-None-Match` cache for `/cloud/*` GET reads
+ * across desktop, brain, and web callers (including per-IPC client instances).
+ * Keyed by `(jwtSubjectScope(token), fullUrl)` so different accounts and base
+ * URLs never collide; cleared on sign-out and account switches.
+ */
+export function getSharedCloudApiEtagCache(): ConditionalEtagCache<unknown> {
+  return sharedCloudApiEtagCache;
+}
+
+/** Drop cached conditional `/cloud/*` responses across all clients (call on sign-out or account switch). */
+export function clearCloudApiEtagCache(): void {
+  sharedCloudApiEtagCache.clear();
+}
+
 export function createCloudApiClient(options: CloudApiClientOptions) {
   const fetcher: CloudApiFetch = options.fetch ?? ((input, init) => fetch(input, init));
   const base = options.baseUrl.replace(/\/+$/, "");
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const etagCache = new ConditionalEtagCache<unknown>({ maxEntries: 32 });
+  const etagCache = sharedCloudApiEtagCache;
 
   async function request<T>(method: string, path: string, init: RequestOptions = {}): Promise<T> {
     // One limit for the whole call: the sign-in token's wait counts against it, and the fetch gets what is left.
@@ -256,6 +273,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     // Every call says this build knows Pricing v3 (`cloudClientHeaders`): the server
     // treats a call without it as an older build (no `pricing`, the old ad rules).
     const headers: Record<string, string> = { accept: "application/json", ...cloudClientHeaders(), ...init.headers };
+    const requestUrl = `${base}${path}`;
     let conditionalSubject: string | null = null;
     let conditionalStartEpoch = 0;
     let conditionalLookup: ConditionalEtagLookup<unknown> | null = null;
@@ -275,7 +293,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
         conditionalSubject = jwtSubjectScope(token);
         conditionalStartEpoch = etagCache.currentEpoch();
         if (conditionalSubject && !headers["if-none-match"]) {
-          conditionalLookup = etagCache.lookup(conditionalSubject, path);
+          conditionalLookup = etagCache.lookup(conditionalSubject, requestUrl);
           if (conditionalLookup) headers["if-none-match"] = conditionalLookup.etag;
         }
       }
@@ -303,7 +321,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     };
     let response: Response;
     try {
-      response = await fetcher(`${base}${path}`, { method, headers, body, signal: AbortSignal.timeout(leftMs) });
+      response = await fetcher(requestUrl, { method, headers, body, signal: AbortSignal.timeout(leftMs) });
     } catch (error) {
       throw noAnswer(error);
     }
@@ -357,7 +375,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       );
     }
     if (conditionalSubject && parsed !== null) {
-      etagCache.store(conditionalSubject, path, response.headers.get("etag"), parsed, conditionalStartEpoch);
+      etagCache.store(conditionalSubject, requestUrl, response.headers.get("etag"), parsed, conditionalStartEpoch);
     }
     return parsed as T;
   }

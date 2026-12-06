@@ -13,6 +13,7 @@ import {
   shouldIgnoreDevelopmentClerkConfiguration,
   warnDevelopmentClerkIgnored,
 } from "../../../../desktop/src/shared/accountDirectory";
+import { clearCloudApiEtagCache } from "../../../../desktop/src/shared/cloudApiClient";
 import { buildWebClientSignInUrl } from "../../../../desktop/src/shared/webClientUrl";
 import {
   CREDENTIAL_STORE_LOCK_TIMEOUT_MS,
@@ -1406,6 +1407,11 @@ export function createAccountAuthService(args: {
   const resolveOAuthConfig = async (): Promise<AccountOAuthConfig> =>
     normalizeRuntimeOAuthConfig(await args.getOAuthConfig(), env);
 
+  const clearAccountConditionalEtagCaches = (): void => {
+    clearAccountDirectoryEtagCache();
+    clearCloudApiEtagCache();
+  };
+
   const resetEnvSessionIfCredentialChanged = (
     credential: string,
     inspected: EnvCredential,
@@ -1416,6 +1422,7 @@ export function createAccountAuthService(args: {
     envSession = null;
     envRefreshInFlight = null;
     envRefreshToken = inspected.kind === "refresh_token" ? inspected.token : null;
+    clearAccountConditionalEtagCaches();
   };
 
   const rejectDevelopmentEnvCredential = (inspected: EnvCredential): boolean => {
@@ -1824,6 +1831,7 @@ export function createAccountAuthService(args: {
   };
 
   const notifySignedIn = (): void => {
+    clearAccountConditionalEtagCaches();
     for (const listener of signedInListeners) {
       try {
         listener();
@@ -1845,6 +1853,7 @@ export function createAccountAuthService(args: {
    * data loss dressed up as hygiene.
    */
   const notifySignedOut = (event?: AccountSignOutOptions): void => {
+    clearAccountConditionalEtagCaches();
     for (const listener of signedOutListeners) {
       try {
         listener(event);
@@ -3422,7 +3431,7 @@ export function createAccountAuthService(args: {
     // session, so anything still holding one is holding a stale claim about a
     // user who is no longer here.
     pairingGrant = null;
-    clearAccountDirectoryEtagCache();
+    clearAccountConditionalEtagCaches();
     persistSession(null, "user_signed_out", "sign_out");
     for (const session of pendingSessions.values()) {
       finishPendingSession(session, "error", `${BRAND.NAME} account sign-in was cancelled.`);
