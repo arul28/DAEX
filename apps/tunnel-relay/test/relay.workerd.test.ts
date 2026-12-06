@@ -27,6 +27,7 @@ import {
 const SECRET = "s".repeat(48);
 const CONTROL_EPOCH = "e".repeat(32);
 const openSockets = new Set<WebSocket>();
+const usedMachineKeys = new Set<string>();
 
 type Attachment = {
   role: "control" | "client" | "pipe";
@@ -37,15 +38,143 @@ type Attachment = {
   ts: number;
 };
 
-afterEach(() => {
-  for (const socket of openSockets) {
-    try {
-      socket.close(1000, "test complete");
-    } catch {
-      // The runtime already closed this side of the pair.
-    }
+const TEARDOWN_DEADLINE_MS = 2_000;
+
+function waitForClientClose(socket: WebSocket): Promise<void> {
+  // In workerd's WebSocketPair harness, a client-initiated socket.close()
+  // transitions readyState to CLOSING (2) without emitting a client "close"
+  // event. Only await handshake completion on sockets still open/connecting.
+  if (socket.readyState !== WebSocket.OPEN && socket.readyState !== WebSocket.CONNECTING) {
+    return Promise.resolve();
   }
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      socket.removeEventListener("close", onClosed);
+      socket.removeEventListener("error", onClosed);
+    };
+    const onClosed = () => {
+      cleanup();
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      if (socket.readyState === WebSocket.CLOSED) {
+        resolve();
+        return;
+      }
+      reject(new Error(`Client WebSocket did not close within ${TEARDOWN_DEADLINE_MS}ms (readyState=${socket.readyState})`));
+    }, TEARDOWN_DEADLINE_MS);
+    socket.addEventListener("close", onClosed, { once: true });
+    socket.addEventListener("error", onClosed, { once: true });
+  });
+}
+
+/**
+ * Closes all hibernatable WebSockets on a machine DO and waits on a real
+ * completion signal from `webSocketClose` (rather than wall-clock sleeps) so
+ * every async `logTunnel("socket_closed", ...)` finishes before Vitest tears
+ * down the worker RPC channel. Fails loudly if the bounded deadline expires.
+ */
+async function closeAndDrainDurableObject(key: string, stub: DurableObjectStub): Promise<void> {
+  const { openCount, remaining } = await runInDurableObject<
+    TunnelDurableObject,
+    { openCount: number; remaining: number }
+  >(stub, async (instance, state) => {
+    const toClose = state.getWebSockets();
+    if (toClose.length === 0) return { openCount: 0, remaining: 0 };
+
+    const pending = new Set<WebSocket>(toClose);
+    const hadOwnClose = Object.prototype.hasOwnProperty.call(instance, "webSocketClose");
+    const previousClose = instance.webSocketClose;
+    let resolveDrained!: () => void;
+    const drained = new Promise<void>((resolve) => {
+      resolveDrained = resolve;
+    });
+    const finishIfDrained = () => {
+      if (pending.size === 0) resolveDrained();
+    };
+    const wrappedClose: TunnelDurableObject["webSocketClose"] = async (ws, code, reason, wasClean) => {
+      try {
+        await previousClose.call(instance, ws, code, reason, wasClean);
+      } finally {
+        pending.delete(ws);
+        finishIfDrained();
+      }
+    };
+    instance.webSocketClose = wrappedClose;
+
+    for (const socket of toClose) {
+      try {
+        socket.close(1000, "test complete");
+      } catch {
+        // Already closed; no webSocketClose callback will fire for it.
+        pending.delete(socket);
+      }
+    }
+    finishIfDrained();
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        drained,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, TEARDOWN_DEADLINE_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      if (instance.webSocketClose === wrappedClose) {
+        if (hadOwnClose) {
+          instance.webSocketClose = previousClose;
+        } else {
+          delete (instance as Partial<TunnelDurableObject>).webSocketClose;
+        }
+      }
+    }
+    return { openCount: toClose.length, remaining: pending.size + state.getWebSockets().length };
+  });
+
+  if (remaining > 0) {
+    throw new Error(
+      `Durable Object ${key.slice(0, 8)} failed to drain WebSockets within ${TEARDOWN_DEADLINE_MS}ms `
+      + `(started=${openCount}, remaining=${remaining})`,
+    );
+  }
+}
+
+afterEach(async () => {
+  const sockets = [...openSockets];
   openSockets.clear();
+  const entries = [...usedMachineKeys].map((key) => ({
+    key,
+    stub: env.TUNNEL.get(env.TUNNEL.idFromName(key)),
+  }));
+  usedMachineKeys.clear();
+
+  // Attach client close listeners before DO-side close so we observe every open
+  // client peer finishing its close handshake.
+  const pendingClientCloses = sockets.map(waitForClientClose);
+  const closeClientSockets = () => {
+    for (const socket of sockets) {
+      try {
+        socket.close(1000, "test complete");
+      } catch {
+        // The runtime already closed this side of the pair.
+      }
+    }
+  };
+
+  const [doResults, clientResults] = await Promise.all([
+    Promise.allSettled(entries.map(({ key, stub }) => closeAndDrainDurableObject(key, stub)))
+      .finally(closeClientSockets),
+    Promise.allSettled(pendingClientCloses),
+  ]);
+  const failures = [...doResults, ...clientResults]
+    .filter((result): result is PromiseRejectedResult => result.status === "rejected")
+    .map((result) => result.reason);
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, "Workerd WebSocket teardown failed");
 });
 
 function machineKey(digit: string): string {
@@ -53,6 +182,7 @@ function machineKey(digit: string): string {
 }
 
 function stubFor(key: string): DurableObjectStub {
+  if (!key.startsWith("mcp-account:")) usedMachineKeys.add(key);
   return env.TUNNEL.get(env.TUNNEL.idFromName(key));
 }
 
@@ -581,160 +711,151 @@ describe("TunnelDurableObject in workerd", () => {
       return parsed;
     };
 
-    try {
-      const controlF = await online(keyF);
-      mcpState(controlF, { enabled: true, endpointKey: "5".repeat(40), account: { secret: secretOne } });
-      await accountReaches(accountOne, [keyF]);
-      const controlG = await online(keyG);
-      mcpState(controlG, { enabled: true, endpointKey: "6".repeat(40), account: { secret: secretOne } });
-      await accountReaches(accountOne, [keyF, keyG]);
+    const controlF = await online(keyF);
+    mcpState(controlF, { enabled: true, endpointKey: "5".repeat(40), account: { secret: secretOne } });
+    await accountReaches(accountOne, [keyF]);
+    const controlG = await online(keyG);
+    mcpState(controlG, { enabled: true, endpointKey: "6".repeat(40), account: { secret: secretOne } });
+    await accountReaches(accountOne, [keyF, keyG]);
 
-      // No front yet: the newest computer answers, with the account as its mount
-      // and no internal header, whatever the client sent.
-      const first = await accountCall(accountOne, { "x-ade-mcp-mount": `a/${accountTwo}` });
-      const toG = await answer(controlG, nextMessage(controlG), "from G");
-      expect(toG).toMatchObject({ t: "http", path: "/mcp", mount: { kind: "account", key: accountOne } });
-      expect(Object.keys(toG.headers)).not.toContain("x-ade-mcp-mount");
-      expect(await (await first.response).text()).toBe("from G");
-      await first.settled();
-      expect(await accountState(accountOne)).toEqual({ members: [keyF, keyG], front: keyG });
+    // No front yet: the newest computer answers, with the account as its mount
+    // and no internal header, whatever the client sent.
+    const first = await accountCall(accountOne, { "x-ade-mcp-mount": `a/${accountTwo}` });
+    const toG = await answer(controlG, nextMessage(controlG), "from G");
+    expect(toG).toMatchObject({ t: "http", path: "/mcp", mount: { kind: "account", key: accountOne } });
+    expect(Object.keys(toG.headers)).not.toContain("x-ade-mcp-mount");
+    expect(await (await first.response).text()).toBe("from G");
+    await first.settled();
+    expect(await accountState(accountOne)).toEqual({ members: [keyF, keyG], front: keyG });
 
-      // A brain's redirect (the OAuth authorize form sending the browser to
-      // sign-in) reaches the client unchanged, on both addresses.
-      const signIn = "https://sign-in.example.test/oauth/authorize?client_id=ade";
-      for (const url of [`https://relay.test/a/${accountOne}/oauth/authorize`, `https://relay.test/m/${"6".repeat(40)}/oauth/authorize`]) {
-        const redirected = handleRequest(new Request(url, {
-          method: "POST",
-          headers: { "content-type": "application/x-www-form-urlencoded" },
-          body: "approve=1",
-        }), env, createExecutionContext());
-        const frame = JSON.parse(String(await nextMessage(controlG))) as HttpFrame;
-        controlG.send(JSON.stringify({ t: "http_res", rid: frame.rid, status: 302, headers: { location: signIn }, body: "" }));
-        const answered = await redirected;
-        expect(answered.status).toBe(302);
-        expect(answered.headers.get("location")).toBe(signIn);
-      }
-
-      // The per-machine address never carries a mount, even when a client asks.
-      const direct = worker.fetch(new Request(`https://relay.test/m/${"5".repeat(40)}/mcp`, {
+    // A brain's redirect (the OAuth authorize form sending the browser to
+    // sign-in) reaches the client unchanged, on both addresses.
+    const signIn = "https://sign-in.example.test/oauth/authorize?client_id=ade";
+    for (const url of [`https://relay.test/a/${accountOne}/oauth/authorize`, `https://relay.test/m/${"6".repeat(40)}/oauth/authorize`]) {
+      const redirected = handleRequest(new Request(url, {
         method: "POST",
-        headers: { "x-ade-mcp-mount": `a/${accountOne}` },
-        body: "{}",
-      }), env);
-      const toFDirect = await answer(controlF, nextMessage(controlF), "direct");
-      expect(toFDirect).not.toHaveProperty("mount");
-      expect((await direct).status).toBe(200);
-
-      // The front goes offline: the request goes to the next computer instead,
-      // and that one becomes the front.
-      controlG.close(1000, "brain stopped");
-      for (let attempt = 0; attempt < 200; attempt += 1) {
-        if (!((await prewarm(stubFor(keyG), keyG)) as { control: boolean }).control) break;
-      }
-      expect(await prewarm(stubFor(keyG), keyG)).toEqual({ ok: true, control: false });
-      const second = await accountCall(accountOne);
-      await answer(controlF, nextMessage(controlF), "from F");
-      expect(await (await second.response).text()).toBe("from F");
-      await second.settled();
-      expect(await accountState(accountOne)).toEqual({ members: [keyF, keyG], front: keyF });
-
-      // F moves to another account: it leaves the first and joins the second.
-      mcpState(controlF, { enabled: true, endpointKey: "5".repeat(40), account: { secret: secretTwo } });
-      await accountReaches(accountTwo, [keyF]);
-      expect(await accountState(accountOne)).toEqual({ members: [keyG], front: null });
-      const viaTwo = await accountCall(accountTwo);
-      expect(await answer(controlF, nextMessage(controlF), "two")).toMatchObject({ mount: { kind: "account", key: accountTwo } });
-      expect((await viaTwo.response).status).toBe(200);
-      await viaTwo.settled();
-
-      // Even listed on the first account again, F does not answer for it.
-      await stubFor(`mcp-account:${accountOne}`).fetch("https://relay.internal/__mcp-account", {
-        method: "PUT",
-        body: JSON.stringify({ machineKey: keyF, op: "add" }),
-      });
-      const stale = await accountCall(accountOne);
-      const staleResponse = await stale.response;
-      expect(staleResponse.status).toBe(503);
-      expect(staleResponse.headers.get("retry-after")).toBe("30");
-      expect(await staleResponse.json()).toMatchObject({ error: "offline" });
-      await stale.settled();
-      const pong = nextMessage(controlF);
-      controlF.send(JSON.stringify({ t: "ping" }));
-      expect(await pong).toBe(JSON.stringify({ t: "pong" }));
-      // Being sent a request for an account it is not on, F leaves that account.
-      await accountReaches(accountOne, [keyG]);
-
-      // Turning ADE MCP off leaves the account, even with the secret still sent;
-      // nobody is left to answer.
-      mcpState(controlF, { enabled: false, endpointKey: "5".repeat(40), account: { secret: secretTwo } });
-      await accountReaches(accountTwo, []);
-      const offCall = await accountCall(accountTwo);
-      const off = await offCall.response;
-      await offCall.settled();
-      expect(off.status).toBe(404);
-      expect(await off.json()).toMatchObject({ error: "ade_mcp_off" });
-
-      // A join or leave the account object fails is retried while F's control
-      // socket stays open, without the brain sending mcp_state again.
-      const accountStorage = (accountKey: string, run: (storage: DurableObjectStorage) => Promise<void>) => (
-        runInDurableObject(stubFor(`mcp-account:${accountKey}`), (_instance, state) => run(state.storage))
-      );
-      const breakAccount = (accountKey: string) => accountStorage(accountKey, (storage) => storage.put("members", 1));
-      const retryPending = async (): Promise<void> => {
-        const alarmOfF = () => runInDurableObject(stubFor(keyF), (_instance, state) => state.storage.getAlarm());
-        for (let attempt = 0; attempt < 200; attempt += 1) if ((await alarmOfF()) !== null) return;
-        expect(await alarmOfF()).not.toBeNull();
-      };
-      await breakAccount(accountOne);
-      mcpState(controlF, { enabled: true, endpointKey: "5".repeat(40), account: { secret: secretOne } });
-      await retryPending();
-      await accountStorage(accountOne, (storage) => storage.put("members", [keyG]));
-      expect(await runDurableObjectAlarm(stubFor(keyF))).toBe(true);
-      expect((await accountState(accountOne)).members).toEqual([keyG, keyF]);
-
-      await breakAccount(accountOne);
-      mcpState(controlF, { enabled: true, endpointKey: "5".repeat(40), account: { secret: secretTwo } });
-      await accountReaches(accountTwo, [keyF]);
-      await retryPending();
-      await accountStorage(accountOne, (storage) => storage.put("members", [keyG, keyF]));
-      expect(await runDurableObjectAlarm(stubFor(keyF))).toBe(true);
-      expect((await accountState(accountOne)).members).toEqual([keyG]);
-      expect((await accountState(accountTwo)).members).toEqual([keyF]);
-
-      // An address no computer ever served says it may be an old one.
-      const neverServed = await accountCall("c".repeat(40));
-      const neverServedResponse = await neverServed.response;
-      await neverServed.settled();
-      expect(neverServedResponse.status).toBe(404);
-      expect(await neverServedResponse.json()).toMatchObject({ error: "ade_mcp_off", reason: "unknown_address" });
-
-      // Off on its only computer: the address says ADE MCP is off.
-      mcpState(controlF, { enabled: false, endpointKey: "5".repeat(40), account: { secret: secretTwo } });
-      await accountReaches(accountTwo, []);
-      const offAgain = await accountCall(accountTwo);
-      const offAgainResponse = await offAgain.response;
-      await offAgain.settled();
-      expect(await offAgainResponse.json()).toMatchObject({ error: "ade_mcp_off", reason: "off" });
-
-      // Turned back on with another account's secret: nothing serves the
-      // address it was off on any more, so it reads as an old address.
-      mcpState(controlF, { enabled: true, endpointKey: "5".repeat(40), account: { secret: secretOne } });
-      await accountReaches(accountOne, [keyG, keyF]);
-      for (let attempt = 0; attempt < 200; attempt += 1) {
-        if (!(await accountState(accountTwo)).off) break;
-      }
-      const moved = await accountCall(accountTwo);
-      const movedResponse = await moved.response;
-      await moved.settled();
-      expect(await movedResponse.json()).toMatchObject({ error: "ade_mcp_off", reason: "unknown_address" });
-    } finally {
-      // A control socket left idle at the end keeps workerd from shutting down.
-      for (const key of [keyF, keyG]) {
-        await runInDurableObject<TunnelDurableObject, void>(stubFor(key), (_instance, state) => {
-          for (const socket of state.getWebSockets()) socket.close(1000, "test complete");
-        });
-      }
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: "approve=1",
+      }), env, createExecutionContext());
+      const frame = JSON.parse(String(await nextMessage(controlG))) as HttpFrame;
+      controlG.send(JSON.stringify({ t: "http_res", rid: frame.rid, status: 302, headers: { location: signIn }, body: "" }));
+      const answered = await redirected;
+      expect(answered.status).toBe(302);
+      expect(answered.headers.get("location")).toBe(signIn);
     }
+
+    // The per-machine address never carries a mount, even when a client asks.
+    const direct = worker.fetch(new Request(`https://relay.test/m/${"5".repeat(40)}/mcp`, {
+      method: "POST",
+      headers: { "x-ade-mcp-mount": `a/${accountOne}` },
+      body: "{}",
+    }), env);
+    const toFDirect = await answer(controlF, nextMessage(controlF), "direct");
+    expect(toFDirect).not.toHaveProperty("mount");
+    expect((await direct).status).toBe(200);
+
+    // The front goes offline: the request goes to the next computer instead,
+    // and that one becomes the front.
+    controlG.close(1000, "brain stopped");
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      if (!((await prewarm(stubFor(keyG), keyG)) as { control: boolean }).control) break;
+    }
+    expect(await prewarm(stubFor(keyG), keyG)).toEqual({ ok: true, control: false });
+    const second = await accountCall(accountOne);
+    await answer(controlF, nextMessage(controlF), "from F");
+    expect(await (await second.response).text()).toBe("from F");
+    await second.settled();
+    expect(await accountState(accountOne)).toEqual({ members: [keyF, keyG], front: keyF });
+
+    // F moves to another account: it leaves the first and joins the second.
+    mcpState(controlF, { enabled: true, endpointKey: "5".repeat(40), account: { secret: secretTwo } });
+    await accountReaches(accountTwo, [keyF]);
+    expect(await accountState(accountOne)).toEqual({ members: [keyG], front: null });
+    const viaTwo = await accountCall(accountTwo);
+    expect(await answer(controlF, nextMessage(controlF), "two")).toMatchObject({ mount: { kind: "account", key: accountTwo } });
+    expect((await viaTwo.response).status).toBe(200);
+    await viaTwo.settled();
+
+    // Even listed on the first account again, F does not answer for it.
+    await stubFor(`mcp-account:${accountOne}`).fetch("https://relay.internal/__mcp-account", {
+      method: "PUT",
+      body: JSON.stringify({ machineKey: keyF, op: "add" }),
+    });
+    const stale = await accountCall(accountOne);
+    const staleResponse = await stale.response;
+    expect(staleResponse.status).toBe(503);
+    expect(staleResponse.headers.get("retry-after")).toBe("30");
+    expect(await staleResponse.json()).toMatchObject({ error: "offline" });
+    await stale.settled();
+    const pong = nextMessage(controlF);
+    controlF.send(JSON.stringify({ t: "ping" }));
+    expect(await pong).toBe(JSON.stringify({ t: "pong" }));
+    // Being sent a request for an account it is not on, F leaves that account.
+    await accountReaches(accountOne, [keyG]);
+
+    // Turning ADE MCP off leaves the account, even with the secret still sent;
+    // nobody is left to answer.
+    mcpState(controlF, { enabled: false, endpointKey: "5".repeat(40), account: { secret: secretTwo } });
+    await accountReaches(accountTwo, []);
+    const offCall = await accountCall(accountTwo);
+    const off = await offCall.response;
+    await offCall.settled();
+    expect(off.status).toBe(404);
+    expect(await off.json()).toMatchObject({ error: "ade_mcp_off" });
+
+    // A join or leave the account object fails is retried while F's control
+    // socket stays open, without the brain sending mcp_state again.
+    const accountStorage = (accountKey: string, run: (storage: DurableObjectStorage) => Promise<void>) => (
+      runInDurableObject(stubFor(`mcp-account:${accountKey}`), (_instance, state) => run(state.storage))
+    );
+    const breakAccount = (accountKey: string) => accountStorage(accountKey, (storage) => storage.put("members", 1));
+    const retryPending = async (): Promise<void> => {
+      const alarmOfF = () => runInDurableObject(stubFor(keyF), (_instance, state) => state.storage.getAlarm());
+      for (let attempt = 0; attempt < 200; attempt += 1) if ((await alarmOfF()) !== null) return;
+      expect(await alarmOfF()).not.toBeNull();
+    };
+    await breakAccount(accountOne);
+    mcpState(controlF, { enabled: true, endpointKey: "5".repeat(40), account: { secret: secretOne } });
+    await retryPending();
+    await accountStorage(accountOne, (storage) => storage.put("members", [keyG]));
+    expect(await runDurableObjectAlarm(stubFor(keyF))).toBe(true);
+    expect((await accountState(accountOne)).members).toEqual([keyG, keyF]);
+
+    await breakAccount(accountOne);
+    mcpState(controlF, { enabled: true, endpointKey: "5".repeat(40), account: { secret: secretTwo } });
+    await accountReaches(accountTwo, [keyF]);
+    await retryPending();
+    await accountStorage(accountOne, (storage) => storage.put("members", [keyG, keyF]));
+    expect(await runDurableObjectAlarm(stubFor(keyF))).toBe(true);
+    expect((await accountState(accountOne)).members).toEqual([keyG]);
+    expect((await accountState(accountTwo)).members).toEqual([keyF]);
+
+    // An address no computer ever served says it may be an old one.
+    const neverServed = await accountCall("c".repeat(40));
+    const neverServedResponse = await neverServed.response;
+    await neverServed.settled();
+    expect(neverServedResponse.status).toBe(404);
+    expect(await neverServedResponse.json()).toMatchObject({ error: "ade_mcp_off", reason: "unknown_address" });
+
+    // Off on its only computer: the address says ADE MCP is off.
+    mcpState(controlF, { enabled: false, endpointKey: "5".repeat(40), account: { secret: secretTwo } });
+    await accountReaches(accountTwo, []);
+    const offAgain = await accountCall(accountTwo);
+    const offAgainResponse = await offAgain.response;
+    await offAgain.settled();
+    expect(await offAgainResponse.json()).toMatchObject({ error: "ade_mcp_off", reason: "off" });
+
+    // Turned back on with another account's secret: nothing serves the
+    // address it was off on any more, so it reads as an old address.
+    mcpState(controlF, { enabled: true, endpointKey: "5".repeat(40), account: { secret: secretOne } });
+    await accountReaches(accountOne, [keyG, keyF]);
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      if (!(await accountState(accountTwo)).off) break;
+    }
+    const moved = await accountCall(accountTwo);
+    const movedResponse = await moved.response;
+    await moved.settled();
+    expect(await movedResponse.json()).toMatchObject({ error: "ade_mcp_off", reason: "unknown_address" });
   });
 
   it("pairs a hibernated ready-v2 waitMs client immediately when the waking host registers", async () => {
@@ -742,37 +863,31 @@ describe("TunnelDurableObject in workerd", () => {
     const stub = stubFor(key);
     await claim(stub, key);
 
-    try {
-      // Client connects BEFORE host is registered, asking to wait up to 10s.
-      const client = await upgrade(stub, `https://relay.test/connect/${key}?ready=${RELAY_READY_VERSION}&waitMs=10000`);
-      expect(await nextMessage(client)).toBe(JSON.stringify({ t: "accepted", v: RELAY_READY_VERSION }));
+    // Client connects BEFORE host is registered, asking to wait up to 10s.
+    const client = await upgrade(stub, `https://relay.test/connect/${key}?ready=${RELAY_READY_VERSION}&waitMs=10000`);
+    expect(await nextMessage(client)).toBe(JSON.stringify({ t: "accepted", v: RELAY_READY_VERSION }));
 
-      // Force DO eviction to prove waiting state survives hibernation cleanly.
-      await evictDurableObject(stub);
+    // Force DO eviction to prove waiting state survives hibernation cleanly.
+    await evictDurableObject(stub);
 
-      // Waking host connects its control socket: DO wakes and sends `open` immediately.
-      const control = await openControl({ stub, key, epoch: CONTROL_EPOCH });
-      const open = JSON.parse(String(await nextMessage(control))) as { t: string; id: string; epoch: string; readyVersion: number };
-      expect(open).toMatchObject({ t: "open", epoch: CONTROL_EPOCH, readyVersion: RELAY_READY_VERSION });
+    // Waking host connects its control socket: DO wakes and sends `open` immediately.
+    const control = await openControl({ stub, key, epoch: CONTROL_EPOCH });
+    const open = JSON.parse(String(await nextMessage(control))) as { t: string; id: string; epoch: string; readyVersion: number };
+    expect(open).toMatchObject({ t: "open", epoch: CONTROL_EPOCH, readyVersion: RELAY_READY_VERSION });
 
-      const pipe = await openPipe({ stub, key, id: open.id, epoch: CONTROL_EPOCH });
-      const readyPromise = nextMessage(client);
-      control.send(JSON.stringify({ t: "ready", id: open.id, epoch: CONTROL_EPOCH }));
-      expect(await readyPromise).toBe(JSON.stringify({ t: "ready", v: RELAY_READY_VERSION }));
+    const pipe = await openPipe({ stub, key, id: open.id, epoch: CONTROL_EPOCH });
+    const readyPromise = nextMessage(client);
+    control.send(JSON.stringify({ t: "ready", id: open.id, epoch: CONTROL_EPOCH }));
+    expect(await readyPromise).toBe(JSON.stringify({ t: "ready", v: RELAY_READY_VERSION }));
 
-      // Full bidirectional data forwarding works right away.
-      const fromClient = nextMessage(pipe);
-      client.send("hello-after-wake");
-      expect(await fromClient).toBe("hello-after-wake");
+    // Full bidirectional data forwarding works right away.
+    const fromClient = nextMessage(pipe);
+    client.send("hello-after-wake");
+    expect(await fromClient).toBe("hello-after-wake");
 
-      const fromHost = nextMessage(client);
-      pipe.send("welcome-back");
-      expect(await fromHost).toBe("welcome-back");
-    } finally {
-      await runInDurableObject<TunnelDurableObject, void>(stub, (_instance, state) => {
-        for (const socket of state.getWebSockets()) socket.close(1000, "test complete");
-      });
-    }
+    const fromHost = nextMessage(client);
+    pipe.send("welcome-back");
+    expect(await fromHost).toBe("welcome-back");
   });
 
   it("re-pairs a hibernated waitMs client across zombie control replacement and close in workerd", async () => {
@@ -782,45 +897,39 @@ describe("TunnelDurableObject in workerd", () => {
     const epoch1 = "1".repeat(32);
     const epoch2 = "2".repeat(32);
 
-    try {
-      // Zombie control socket from before sleep is still open.
-      const zombieControl = await openControl({ stub, key, epoch: epoch1 });
+    // Zombie control socket from before sleep is still open.
+    const zombieControl = await openControl({ stub, key, epoch: epoch1 });
 
-      // Both a waitMs client and a non-waiting client connect while zombieControl is open.
-      const zombieOpen1 = nextMessage(zombieControl);
-      const waitingClient = await upgrade(stub, `https://relay.test/connect/${key}?ready=${RELAY_READY_VERSION}&waitMs=15000`);
-      expect(await nextMessage(waitingClient)).toBe(JSON.stringify({ t: "accepted", v: RELAY_READY_VERSION }));
-      await zombieOpen1;
+    // Both a waitMs client and a non-waiting client connect while zombieControl is open.
+    const zombieOpen1 = nextMessage(zombieControl);
+    const waitingClient = await upgrade(stub, `https://relay.test/connect/${key}?ready=${RELAY_READY_VERSION}&waitMs=15000`);
+    expect(await nextMessage(waitingClient)).toBe(JSON.stringify({ t: "accepted", v: RELAY_READY_VERSION }));
+    await zombieOpen1;
 
-      const zombieOpen2 = nextMessage(zombieControl);
-      const plainClient = await upgrade(stub, `https://relay.test/connect/${key}?ready=${RELAY_READY_VERSION}`);
-      expect(await nextMessage(plainClient)).toBe(JSON.stringify({ t: "accepted", v: RELAY_READY_VERSION }));
-      await zombieOpen2;
+    const zombieOpen2 = nextMessage(zombieControl);
+    const plainClient = await upgrade(stub, `https://relay.test/connect/${key}?ready=${RELAY_READY_VERSION}`);
+    expect(await nextMessage(plainClient)).toBe(JSON.stringify({ t: "accepted", v: RELAY_READY_VERSION }));
+    await zombieOpen2;
 
-      // Force DO eviction to prove zombie re-pair survives hibernation in workerd.
-      await evictDurableObject(stub);
+    // Force DO eviction to prove zombie re-pair survives hibernation in workerd.
+    await evictDurableObject(stub);
 
-      // Waking host connects a fresh control socket replacing zombieControl.
-      const plainClosed = nextClose(plainClient);
-      const liveControl = await openControl({ stub, key, epoch: epoch2 });
+    // Waking host connects a fresh control socket replacing zombieControl.
+    const plainClosed = nextClose(plainClient);
+    const liveControl = await openControl({ stub, key, epoch: epoch2 });
 
-      // Non-waiting client gets 4505; waitingClient is re-paired directly onto epoch2.
-      expect((await plainClosed).code).toBe(4505);
-      const open = JSON.parse(String(await nextMessage(liveControl))) as { t: string; id: string; epoch: string; readyVersion: number };
-      expect(open).toMatchObject({ t: "open", epoch: epoch2, readyVersion: RELAY_READY_VERSION });
+    // Non-waiting client gets 4505; waitingClient is re-paired directly onto epoch2.
+    expect((await plainClosed).code).toBe(4505);
+    const open = JSON.parse(String(await nextMessage(liveControl))) as { t: string; id: string; epoch: string; readyVersion: number };
+    expect(open).toMatchObject({ t: "open", epoch: epoch2, readyVersion: RELAY_READY_VERSION });
 
-      const pipe = await openPipe({ stub, key, id: open.id, epoch: epoch2 });
-      const readyPromise = nextMessage(waitingClient);
-      liveControl.send(JSON.stringify({ t: "ready", id: open.id, epoch: epoch2 }));
-      expect(await readyPromise).toBe(JSON.stringify({ t: "ready", v: RELAY_READY_VERSION }));
+    const pipe = await openPipe({ stub, key, id: open.id, epoch: epoch2 });
+    const readyPromise = nextMessage(waitingClient);
+    liveControl.send(JSON.stringify({ t: "ready", id: open.id, epoch: epoch2 }));
+    expect(await readyPromise).toBe(JSON.stringify({ t: "ready", v: RELAY_READY_VERSION }));
 
-      const fromClient = nextMessage(pipe);
-      waitingClient.send("survived-zombie-control");
-      expect(await fromClient).toBe("survived-zombie-control");
-    } finally {
-      await runInDurableObject<TunnelDurableObject, void>(stub, (_instance, state) => {
-        for (const socket of state.getWebSockets()) socket.close(1000, "test complete");
-      });
-    }
+    const fromClient = nextMessage(pipe);
+    waitingClient.send("survived-zombie-control");
+    expect(await fromClient).toBe("survived-zombie-control");
   });
 });
