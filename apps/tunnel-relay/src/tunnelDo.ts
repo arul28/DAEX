@@ -189,10 +189,10 @@ export class TunnelDurableObject implements DurableObject {
     string,
     { frames: (string | ArrayBuffer)[]; bytes: number }
   >();
-  // Host bytes that reached a pipe before its pair was ready, by connection id.
+  // Host bytes that reached a pipe before its pair was ready, scoped by owning pipe socket.
   private readonly pendingPipeFrames = new Map<
     string,
-    { frames: (string | ArrayBuffer)[]; bytes: number }
+    { owner: WebSocket; frames: (string | ArrayBuffer)[]; bytes: number }
   >();
   /** Sum of every `pendingPipeFrames` entry's bytes. */
   private pendingPipeBytes = 0;
@@ -517,11 +517,13 @@ export class TunnelDurableObject implements DurableObject {
       }
     }
     logTunnel("host_registered", { machineKey: machineKey.slice(0, 8) });
-    let pairedWaiting = 0;
+    let earliestWaitUntil = Number.POSITIVE_INFINITY;
     const response = await this.acceptSocket({ role: "control", epoch, machineKey }, (server) => {
-      pairedWaiting = this.pairWaitingClients(server, epoch);
+      earliestWaitUntil = this.pairWaitingClients(server, epoch);
     });
-    if (pairedWaiting > 0) await this.ensureSweepScheduled();
+    if (Number.isFinite(earliestWaitUntil)) {
+      await this.scheduleAlarmBy(earliestWaitUntil);
+    }
     return response;
   }
 
@@ -589,35 +591,52 @@ export class TunnelDurableObject implements DurableObject {
   /**
    * Pairs any ready-v2 clients waiting hibernated for this waking host as soon
    * as its control socket registers, eliminating polling backoff on wake.
+   * Keeps `waitingHostUntil` (and pipe routing fields) until `markPairReady`
+   * confirms the tunnel is established, so a second control drop or replacement
+   * within the wait window still re-pairs on the same client WebSocket.
    */
   private pairWaitingClients(control: WebSocket, epoch: string): number {
     const waiting = this.state.getWebSockets(WAITING_HOST_TAG);
-    if (waiting.length === 0) return 0;
+    if (waiting.length === 0) return Number.POSITIVE_INFINITY;
     const now = Date.now();
-    let paired = 0;
+    let earliestWaitUntil = Number.POSITIVE_INFINITY;
     for (const client of waiting) {
       if (!this.isOpen(client)) continue;
       const att = this.normalizedAttachment(client);
-      if (!att || att.role !== "client" || !att.id || att.waitingHostUntil == null) continue;
+      if (
+        !att
+        || att.role !== "client"
+        || att.established
+        || att.epoch !== WAITING_HOST_EPOCH
+        || !att.id
+        || att.waitingHostUntil == null
+      ) {
+        continue;
+      }
       if (att.waitingHostUntil <= now) {
         this.safeClose(client, CLOSE_HOST_OFFLINE, HOST_OFFLINE_REASON);
         continue;
       }
-      const { waitingHostUntil: _until, pipeKind, pipePath, ...rest } = att;
-      this.writeAttachment(client, { ...rest, epoch, openedAt: now, ts: now } satisfies SocketAttachment);
+      this.writeAttachment(client, { ...att, epoch, openedAt: now, ts: now } satisfies SocketAttachment);
       try {
         this.sendControlOpen(control, epoch, {
           id: att.id,
           readyVersion: att.readyVersion,
-          pipeKind,
-          pipePath,
+          pipeKind: att.pipeKind,
+          pipePath: att.pipePath,
         });
-        paired += 1;
+        earliestWaitUntil = Math.min(earliestWaitUntil, att.waitingHostUntil);
       } catch {
-        this.safeClose(client, CLOSE_HOST_OFFLINE, HOST_OFFLINE_REASON);
+        this.writeAttachment(client, { ...att, epoch: WAITING_HOST_EPOCH, ts: now } satisfies SocketAttachment);
+        logTunnel("connect_waiting_host", {
+          connectionId: att.id,
+          waitMs: att.waitingHostUntil - now,
+          correlationId: att.correlationId ?? null,
+        });
+        earliestWaitUntil = Math.min(earliestWaitUntil, att.waitingHostUntil);
       }
     }
-    return paired;
+    return earliestWaitUntil;
   }
 
   private async handlePipe(request: Request, url: URL, machineKey: string, id: string): Promise<Response> {
@@ -700,8 +719,9 @@ export class TunnelDurableObject implements DurableObject {
     const waitForHostMs = readyVersion === RELAY_READY_VERSION
       ? parseWaitForHostMs(url.searchParams.get("waitMs"))
       : 0;
+    const waitingHostUntil = waitForHostMs > 0 ? Date.now() + waitForHostMs : undefined;
     const control = this.currentControl();
-    const waitingForHost = !control && waitForHostMs > 0 && readyVersion === RELAY_READY_VERSION;
+    const waitingForHost = !control && waitingHostUntil != null;
     if (!control && !waitingForHost) {
       // No host is registered — accept then close so the phone gets a clean,
       // distinguishable code rather than a bare handshake failure.
@@ -733,7 +753,6 @@ export class TunnelDurableObject implements DurableObject {
 
     const id = generateConnectionId();
     if (waitingForHost) {
-      const waitingHostUntil = Date.now() + waitForHostMs;
       const { response, negotiated } = await this.acceptReadyClient({
         role: "client",
         id,
@@ -756,18 +775,35 @@ export class TunnelDurableObject implements DurableObject {
       epoch: targetEpoch,
       correlationId,
       ...(readyVersion ? { readyVersion } : {}),
+      // Preserve waitMs even when a control socket appears open: suspended cloud
+      // VMs leave half-open control sockets at the edge until wake or TCP timeout.
+      ...(waitingHostUntil != null ? { waitingHostUntil } : {}),
+      ...(waitingHostUntil != null && pipeKind ? { pipeKind, pipePath } : {}),
     });
     if (!negotiated) return response;
     try {
       this.sendControlOpen(control!, targetEpoch, { id, readyVersion, pipeKind, pipePath });
     } catch {
+      const client = this.clientForId(id, targetEpoch);
+      const clientAtt = client ? this.normalizedAttachment(client) : null;
+      const now = Date.now();
+      if (client && clientAtt && waitingHostUntil != null && waitingHostUntil > now) {
+        this.parkClientForHost(client, clientAtt, targetEpoch, CLOSE_HOST_OFFLINE, HOST_OFFLINE_REASON, now);
+        logTunnel("connect_waiting_host", { connectionId: id, waitMs: waitingHostUntil - now, correlationId });
+        await this.scheduleAlarmBy(waitingHostUntil);
+        return response;
+      }
       // The control socket died between lookup and signaling. Do not leave the
       // phone occupying a tunnel slot while it waits for a pipe that cannot come.
       logTunnel("connect_rejected", { reason: "host_offline", correlationId });
-      this.safeClose(this.clientForId(id, targetEpoch), CLOSE_HOST_OFFLINE, "host offline");
+      this.safeClose(client, CLOSE_HOST_OFFLINE, "host offline");
       return response;
     }
-    await this.ensureSweepScheduled();
+    if (waitingHostUntil != null) {
+      await this.scheduleAlarmBy(waitingHostUntil);
+    } else {
+      await this.ensureSweepScheduled();
+    }
     return response;
   }
 
@@ -940,6 +976,7 @@ export class TunnelDurableObject implements DurableObject {
             && typeof parsed.id === "string"
             && CONNECTION_ID_PATTERN.test(parsed.id)
             && this.controlMessageMatchesEpoch(parsed.epoch, att)
+            && this.currentControl() === ws
           ) {
             const epoch = this.epochOf(att) ?? LEGACY_CONTROL_EPOCH;
             const client = this.clientForId(parsed.id, epoch);
@@ -960,6 +997,7 @@ export class TunnelDurableObject implements DurableObject {
             && typeof parsed.id === "string"
             && CONNECTION_ID_PATTERN.test(parsed.id)
             && this.controlMessageMatchesEpoch(parsed.epoch, att)
+            && this.currentControl() === ws
           ) {
             this.markPairReady(parsed.id, this.epochOf(att) ?? LEGACY_CONTROL_EPOCH);
           }
@@ -1073,14 +1111,19 @@ export class TunnelDurableObject implements DurableObject {
       this.closePair(ws, att, CLOSE_CLIENT_GONE, "relay client gone");
       return null;
     }
-    const buffered = this.pendingPipeFrames.get(id);
+    const existing = this.pendingPipeFrames.get(id);
+    if (existing && existing.owner !== ws) {
+      this.pendingPipeBytes = Math.max(0, this.pendingPipeBytes - existing.bytes);
+      this.pendingPipeFrames.delete(id);
+    }
+    const buffered = existing?.owner === ws ? existing : undefined;
     if (att.pipeBuffered && !buffered) {
       // A reconstructed instance lost the earlier bytes; forwarding this frame
       // would hand the client a stream with a hole in it.
       this.closePair(ws, att, CLOSE_FORWARD_FAILED, "pre-ready pipe buffer unavailable");
       return null;
     }
-    const pending = buffered ?? { frames: [], bytes: 0 };
+    const pending = buffered ?? { owner: ws, frames: [], bytes: 0 };
     const frameBytes = bufferedFrameBytes(message);
     const nextBytes = pending.bytes + frameBytes;
     if (
@@ -1121,14 +1164,16 @@ export class TunnelDurableObject implements DurableObject {
 
   async webSocketClose(ws: WebSocket, code: number, reason: string, _wasClean: boolean): Promise<void> {
     this.logSocketTerminal(ws, "socket_closed", code);
-    this.teardownPartner(ws, code, reason);
+    const earliestWaitUntil = this.teardownPartner(ws, code, reason);
     this.forgetSocket(ws);
+    if (Number.isFinite(earliestWaitUntil)) await this.scheduleAlarmBy(earliestWaitUntil);
   }
 
   async webSocketError(ws: WebSocket, _error: unknown): Promise<void> {
     this.logSocketTerminal(ws, "socket_error", CLOSE_PARTNER_CLOSED);
-    this.teardownPartner(ws, CLOSE_PARTNER_CLOSED, "partner error");
+    const earliestWaitUntil = this.teardownPartner(ws, CLOSE_PARTNER_CLOSED, "partner error");
     this.forgetSocket(ws);
+    if (Number.isFinite(earliestWaitUntil)) await this.scheduleAlarmBy(earliestWaitUntil);
   }
 
   private logSocketTerminal(ws: WebSocket, kind: "socket_closed" | "socket_error", code: number): void {
@@ -1162,22 +1207,30 @@ export class TunnelDurableObject implements DurableObject {
     });
   }
 
-  private teardownPartner(ws: WebSocket, sourceCode: number, sourceReason: string): void {
+  private teardownPartner(ws: WebSocket, sourceCode: number, sourceReason: string): number {
     const att = this.normalizedAttachment(ws);
-    if (!att) return;
+    if (!att) return Number.POSITIVE_INFINITY;
     if (att.role === "control") {
       failMcpForControl(this.mcp, ws);
-      this.closePendingForControlEpoch(
-        this.epochOf(att) ?? LEGACY_CONTROL_EPOCH,
+      const epoch = this.epochOf(att) ?? LEGACY_CONTROL_EPOCH;
+      // If another open control socket already owns this epoch (legacy-v1),
+      // do not disturb clients already paired onto the live replacement.
+      const liveControl = this.currentControl();
+      if (liveControl && liveControl !== ws && this.epochOf(this.normalizedAttachment(liveControl)) === epoch) {
+        return Number.POSITIVE_INFINITY;
+      }
+      return this.closePendingForControlEpoch(
+        epoch,
         sourceCode === CLOSE_CONTROL_REPLACED ? CLOSE_CONTROL_REPLACED : CLOSE_HOST_OFFLINE,
         // Written as an explicit branch: the terser `sourceReason || <literal>`
         // spelling trips a SQL-injection signature in the WAF fronting
         // api.cloudflare.com and gets every upload of this Worker 403-blocked.
         sourceReason === "" ? HOST_OFFLINE_REASON : sourceReason,
       );
-      return;
     }
-    if (att.id) this.forgetPending(att.id);
+    if (att.id) {
+      this.forgetPending(att.id, att.role === "pipe" ? ws : undefined);
+    }
     const partner = this.partnerOf(ws, att);
     if (partner) {
       const code = applicationCloseCode(sourceCode, CLOSE_PARTNER_CLOSED);
@@ -1188,6 +1241,7 @@ export class TunnelDurableObject implements DurableObject {
         // already closing
       }
     }
+    return Number.POSITIVE_INFINITY;
   }
 
   private markPairReady(id: string, epoch: string): void {
@@ -1206,6 +1260,10 @@ export class TunnelDurableObject implements DurableObject {
     const clientAttachment = this.normalizedAttachment(client);
     const pipeAttachment = this.normalizedAttachment(pipe);
     if (!clientAttachment || !pipeAttachment || clientAttachment.established || pipeAttachment.established) return;
+    if (clientAttachment.waitingHostUntil != null && Date.now() >= clientAttachment.waitingHostUntil) {
+      this.closePair(client, clientAttachment, CLOSE_HOST_OFFLINE, HOST_OFFLINE_REASON);
+      return;
+    }
     if (clientAttachment.legacyStateUnknown || pipeAttachment.legacyStateUnknown) {
       this.closePair(client, clientAttachment, CLOSE_FORWARD_FAILED, "legacy relay state unavailable after deploy");
       return;
@@ -1215,7 +1273,8 @@ export class TunnelDurableObject implements DurableObject {
       this.closePair(client, clientAttachment, CLOSE_FORWARD_FAILED, "legacy pre-ready buffer unavailable");
       return;
     }
-    const bufferedPipe = this.pendingPipeFrames.get(id);
+    const rawBufferedPipe = this.pendingPipeFrames.get(id);
+    const bufferedPipe = rawBufferedPipe?.owner === pipe ? rawBufferedPipe : undefined;
     if (pipeAttachment.pipeBuffered && !bufferedPipe) {
       this.closePair(client, clientAttachment, CLOSE_FORWARD_FAILED, "pre-ready pipe buffer unavailable");
       return;
@@ -1237,6 +1296,9 @@ export class TunnelDurableObject implements DurableObject {
     const {
       legacyBuffered: _legacyBuffered,
       legacyStateUnknown: _legacyStateUnknown,
+      waitingHostUntil: _waitingHostUntil,
+      pipeKind: _pipeKind,
+      pipePath: _pipePath,
       ...cleanClientAttachment
     } = clientAttachment;
     this.writeAttachment(client, { ...cleanClientAttachment, established: true, ts: now } satisfies SocketAttachment);
@@ -1244,10 +1306,10 @@ export class TunnelDurableObject implements DurableObject {
     this.writeAttachment(pipe, { ...cleanPipeAttachment, established: true, ts: now } satisfies SocketAttachment);
   }
 
-  private forgetPending(id: string): void {
-    this.pendingClientFrames.delete(id);
+  private forgetPending(id: string, pipeOwner?: WebSocket): void {
+    if (!pipeOwner) this.pendingClientFrames.delete(id);
     const pipe = this.pendingPipeFrames.get(id);
-    if (!pipe) return;
+    if (!pipe || (pipeOwner && pipe.owner !== pipeOwner)) return;
     this.pendingPipeBytes = Math.max(0, this.pendingPipeBytes - pipe.bytes);
     this.pendingPipeFrames.delete(id);
   }
@@ -1268,7 +1330,7 @@ export class TunnelDurableObject implements DurableObject {
         correlationId: attachment?.correlationId ?? null,
       });
     }
-    if (attachment?.id) this.forgetPending(attachment.id);
+    if (attachment?.id) this.forgetPending(attachment.id, attachment.role === "pipe" ? socket : undefined);
     const partner = attachment ? this.partnerOf(socket, attachment) : null;
     for (const candidate of [socket, partner]) {
       if (!candidate) continue;
@@ -1280,7 +1342,33 @@ export class TunnelDurableObject implements DurableObject {
     }
   }
 
-  private closePendingForControlEpoch(epoch: string, code: number, reason: string): void {
+  /**
+   * Moves an unestablished waitMs client off a dead or replaced control epoch
+   * back into WAITING_HOST_EPOCH so the waking host pairs it on arrival.
+   */
+  private parkClientForHost(
+    client: WebSocket,
+    attachment: SocketAttachment,
+    oldEpoch: string,
+    code: number,
+    reason: string,
+    now: number,
+  ): void {
+    const orphanPipe = attachment.id ? this.pipeForId(attachment.id, oldEpoch) : null;
+    if (attachment.id && orphanPipe) this.forgetPending(attachment.id, orphanPipe);
+    this.cachedPartners.delete(client);
+    // Detach the client from oldEpoch before closing any orphan pipe so a
+    // synchronous close callback on the pipe can never match this client.
+    this.writeAttachment(client, { ...attachment, epoch: WAITING_HOST_EPOCH, ts: now } satisfies SocketAttachment);
+    if (orphanPipe) {
+      this.cachedPartners.delete(orphanPipe);
+      this.safeClose(orphanPipe, applicationCloseCode(code, CLOSE_HOST_OFFLINE), sanitizedCloseReason(reason, HOST_OFFLINE_REASON));
+    }
+  }
+
+  private closePendingForControlEpoch(epoch: string, code: number, reason: string): number {
+    const now = Date.now();
+    let earliestWaitUntil = Number.POSITIVE_INFINITY;
     for (const client of this.openSocketsForRole("client")) {
       let attachment = this.normalizedAttachment(client);
       if (
@@ -1293,8 +1381,14 @@ export class TunnelDurableObject implements DurableObject {
         attachment = this.normalizedAttachment(client);
       }
       if (!attachment || this.epochOf(attachment) !== epoch || attachment.established) continue;
+      if (attachment.waitingHostUntil != null && attachment.waitingHostUntil > now) {
+        this.parkClientForHost(client, attachment, epoch, code, reason, now);
+        earliestWaitUntil = Math.min(earliestWaitUntil, attachment.waitingHostUntil);
+        continue;
+      }
       this.closePair(client, attachment, code, reason);
     }
+    return earliestWaitUntil;
   }
 
   private async ensureSweepScheduled(): Promise<void> {
@@ -1320,9 +1414,9 @@ export class TunnelDurableObject implements DurableObject {
       if (!this.isOpen(ws)) continue;
       const att = this.normalizedAttachment(ws);
       if (att?.role !== "client" && att?.role !== "pipe") continue;
-      if (att.waitingHostUntil != null) {
+      if (att.role === "client" && !att.established && att.waitingHostUntil != null) {
         if (now >= att.waitingHostUntil) {
-          this.safeClose(ws, CLOSE_HOST_OFFLINE, HOST_OFFLINE_REASON);
+          this.closePair(ws, att, CLOSE_HOST_OFFLINE, HOST_OFFLINE_REASON);
           continue;
         }
         remainingNonControl += 1;
