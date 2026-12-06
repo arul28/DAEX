@@ -189,10 +189,10 @@ export class TunnelDurableObject implements DurableObject {
     string,
     { frames: (string | ArrayBuffer)[]; bytes: number }
   >();
-  // Host bytes that reached a pipe before its pair was ready, by connection id.
+  // Host bytes that reached a pipe before its pair was ready, scoped by owning pipe socket.
   private readonly pendingPipeFrames = new Map<
     string,
-    { frames: (string | ArrayBuffer)[]; bytes: number }
+    { owner: WebSocket; frames: (string | ArrayBuffer)[]; bytes: number }
   >();
   /** Sum of every `pendingPipeFrames` entry's bytes. */
   private pendingPipeBytes = 0;
@@ -976,6 +976,7 @@ export class TunnelDurableObject implements DurableObject {
             && typeof parsed.id === "string"
             && CONNECTION_ID_PATTERN.test(parsed.id)
             && this.controlMessageMatchesEpoch(parsed.epoch, att)
+            && this.currentControl() === ws
           ) {
             const epoch = this.epochOf(att) ?? LEGACY_CONTROL_EPOCH;
             const client = this.clientForId(parsed.id, epoch);
@@ -996,6 +997,7 @@ export class TunnelDurableObject implements DurableObject {
             && typeof parsed.id === "string"
             && CONNECTION_ID_PATTERN.test(parsed.id)
             && this.controlMessageMatchesEpoch(parsed.epoch, att)
+            && this.currentControl() === ws
           ) {
             this.markPairReady(parsed.id, this.epochOf(att) ?? LEGACY_CONTROL_EPOCH);
           }
@@ -1109,14 +1111,19 @@ export class TunnelDurableObject implements DurableObject {
       this.closePair(ws, att, CLOSE_CLIENT_GONE, "relay client gone");
       return null;
     }
-    const buffered = this.pendingPipeFrames.get(id);
+    const existing = this.pendingPipeFrames.get(id);
+    if (existing && existing.owner !== ws) {
+      this.pendingPipeBytes = Math.max(0, this.pendingPipeBytes - existing.bytes);
+      this.pendingPipeFrames.delete(id);
+    }
+    const buffered = existing?.owner === ws ? existing : undefined;
     if (att.pipeBuffered && !buffered) {
       // A reconstructed instance lost the earlier bytes; forwarding this frame
       // would hand the client a stream with a hole in it.
       this.closePair(ws, att, CLOSE_FORWARD_FAILED, "pre-ready pipe buffer unavailable");
       return null;
     }
-    const pending = buffered ?? { frames: [], bytes: 0 };
+    const pending = buffered ?? { owner: ws, frames: [], bytes: 0 };
     const frameBytes = bufferedFrameBytes(message);
     const nextBytes = pending.bytes + frameBytes;
     if (
@@ -1221,7 +1228,9 @@ export class TunnelDurableObject implements DurableObject {
         sourceReason === "" ? HOST_OFFLINE_REASON : sourceReason,
       );
     }
-    if (att.id) this.forgetPending(att.id);
+    if (att.id) {
+      this.forgetPending(att.id, att.role === "pipe" ? ws : undefined);
+    }
     const partner = this.partnerOf(ws, att);
     if (partner) {
       const code = applicationCloseCode(sourceCode, CLOSE_PARTNER_CLOSED);
@@ -1251,6 +1260,10 @@ export class TunnelDurableObject implements DurableObject {
     const clientAttachment = this.normalizedAttachment(client);
     const pipeAttachment = this.normalizedAttachment(pipe);
     if (!clientAttachment || !pipeAttachment || clientAttachment.established || pipeAttachment.established) return;
+    if (clientAttachment.waitingHostUntil != null && Date.now() >= clientAttachment.waitingHostUntil) {
+      this.closePair(client, clientAttachment, CLOSE_HOST_OFFLINE, HOST_OFFLINE_REASON);
+      return;
+    }
     if (clientAttachment.legacyStateUnknown || pipeAttachment.legacyStateUnknown) {
       this.closePair(client, clientAttachment, CLOSE_FORWARD_FAILED, "legacy relay state unavailable after deploy");
       return;
@@ -1260,7 +1273,8 @@ export class TunnelDurableObject implements DurableObject {
       this.closePair(client, clientAttachment, CLOSE_FORWARD_FAILED, "legacy pre-ready buffer unavailable");
       return;
     }
-    const bufferedPipe = this.pendingPipeFrames.get(id);
+    const rawBufferedPipe = this.pendingPipeFrames.get(id);
+    const bufferedPipe = rawBufferedPipe?.owner === pipe ? rawBufferedPipe : undefined;
     if (pipeAttachment.pipeBuffered && !bufferedPipe) {
       this.closePair(client, clientAttachment, CLOSE_FORWARD_FAILED, "pre-ready pipe buffer unavailable");
       return;
@@ -1292,10 +1306,10 @@ export class TunnelDurableObject implements DurableObject {
     this.writeAttachment(pipe, { ...cleanPipeAttachment, established: true, ts: now } satisfies SocketAttachment);
   }
 
-  private forgetPending(id: string): void {
-    this.pendingClientFrames.delete(id);
+  private forgetPending(id: string, pipeOwner?: WebSocket): void {
+    if (!pipeOwner) this.pendingClientFrames.delete(id);
     const pipe = this.pendingPipeFrames.get(id);
-    if (!pipe) return;
+    if (!pipe || (pipeOwner && pipe.owner !== pipeOwner)) return;
     this.pendingPipeBytes = Math.max(0, this.pendingPipeBytes - pipe.bytes);
     this.pendingPipeFrames.delete(id);
   }
@@ -1316,7 +1330,7 @@ export class TunnelDurableObject implements DurableObject {
         correlationId: attachment?.correlationId ?? null,
       });
     }
-    if (attachment?.id) this.forgetPending(attachment.id);
+    if (attachment?.id) this.forgetPending(attachment.id, attachment.role === "pipe" ? socket : undefined);
     const partner = attachment ? this.partnerOf(socket, attachment) : null;
     for (const candidate of [socket, partner]) {
       if (!candidate) continue;
@@ -1341,7 +1355,7 @@ export class TunnelDurableObject implements DurableObject {
     now: number,
   ): void {
     const orphanPipe = attachment.id ? this.pipeForId(attachment.id, oldEpoch) : null;
-    if (attachment.id) this.forgetPending(attachment.id);
+    if (attachment.id && orphanPipe) this.forgetPending(attachment.id, orphanPipe);
     this.cachedPartners.delete(client);
     // Detach the client from oldEpoch before closing any orphan pipe so a
     // synchronous close callback on the pipe can never match this client.

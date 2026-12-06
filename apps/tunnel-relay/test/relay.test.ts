@@ -1268,6 +1268,8 @@ describe("durable socket lifecycle", () => {
     );
     expect(connectRes.status).toBe(200);
     const client = state.sockets.find((socket) => socket.tags.includes("client"))!;
+    const originalDeadline = (client.deserializeAttachment() as Record<string, unknown>).waitingHostUntil;
+    expect(typeof originalDeadline).toBe("number");
     expect(client.closes).toEqual([]);
     expect(client.sent).toEqual([JSON.stringify({ t: "accepted", v: RELAY_READY_VERSION })]);
     expect(storage.setAlarmCalls).toBe(1);
@@ -1286,9 +1288,10 @@ describe("durable socket lifecycle", () => {
     const open = JSON.parse(control.sent[0] as string) as { t: string; id: string; epoch: string; readyVersion: number };
     expect(open).toMatchObject({ t: "open", epoch: CONTROL_EPOCH, readyVersion: RELAY_READY_VERSION });
 
-    // Waiting client's attachment is now bound to the host's epoch; waitingHostUntil clears on ready.
+    // Waiting client's attachment is now bound to the host's epoch; waitingHostUntil stays until ready.
     const clientAtt = client.deserializeAttachment() as Record<string, unknown>;
     expect(clientAtt.epoch).toBe(CONTROL_EPOCH);
+    expect(clientAtt.waitingHostUntil).toBe(originalDeadline);
     expect(clientAtt.id).toBe(open.id);
 
     const pipeSig = await hmacSha256Hex(SECRET, buildPipeSignatureBase(MACHINE_KEY, open.id, CONTROL_EPOCH, ts));
@@ -1297,6 +1300,7 @@ describe("durable socket lifecycle", () => {
         headers: { Upgrade: "websocket" },
       }),
     );
+    expect((client.deserializeAttachment() as Record<string, unknown>).waitingHostUntil).toBe(originalDeadline);
     await durable.webSocketMessage(control as unknown as WebSocket, JSON.stringify({ t: "ready", id: open.id, epoch: CONTROL_EPOCH }));
     expect((client.deserializeAttachment() as Record<string, unknown>).waitingHostUntil).toBeUndefined();
   });
