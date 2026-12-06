@@ -311,7 +311,7 @@ export async function fetchLatestRelease(): Promise<unknown> {
     const response = await fetch(RELEASES_LATEST_API, {
       headers: {
         accept: "application/vnd.github+json",
-        "user-agent": "ade-app.dev-download-redirect",
+        "user-agent": "daex.dev-download-redirect",
       },
       signal: controller.signal,
     });

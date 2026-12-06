@@ -23,7 +23,7 @@ import {
 import { createRemarkCachedParse } from "../../chat/remarkCachedParse";
 import { HighlightedCode } from "../../chat/CodeHighlighter";
 import { COLORS, fgTint } from "../../lanes/laneDesignTokens";
-import { ADE_DEEPLINK_FOOTER_LEGACY_LOGO_URL, ADE_DEEPLINK_FOOTER_LOGO_URL } from "../../../../shared/adeDeeplinkFooter";
+import { ADE_DEEPLINK_FOOTER_RECOGNIZED_LOGO_URLS } from "../../../../shared/adeDeeplinkFooter";
 import { linearIssueLinkTarget } from "../../../../shared/issueRefs";
 import { useCachedLinearWorkspace } from "../../issues/linearIssueStore";
 import { normalizeEscapedMarkdownNewlines } from "../../../../shared/prMarkdownText";
@@ -316,8 +316,7 @@ function PrImage({
   // Keep ADE's footer logo small + inline, and translate legacy footer bodies
   // that still point at the removed blue mark to the bundled app logo.
   if (
-    src === ADE_DEEPLINK_FOOTER_LOGO_URL
-    || src === ADE_DEEPLINK_FOOTER_LEGACY_LOGO_URL
+    ADE_DEEPLINK_FOOTER_RECOGNIZED_LOGO_URLS.has(src)
     || (src.includes("ade-app.dev") && src.includes("ade-mark"))
   ) {
     return (

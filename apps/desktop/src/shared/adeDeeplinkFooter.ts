@@ -12,6 +12,13 @@ import { BRAND } from "./brand";
 export const ADE_DEEPLINK_FOOTER_LOGO_URL = "https://ade-app.dev/icon-flat.png";
 /** The logo footers written before the square icon; still in older PR bodies. */
 export const ADE_DEEPLINK_FOOTER_LEGACY_LOGO_URL = "https://ade-app.dev/logo.png";
+/** Every footer logo URL `PrMarkdown` swaps for the bundled wordmark (including daex.dev ahead of flipping the writer). */
+export const ADE_DEEPLINK_FOOTER_RECOGNIZED_LOGO_URLS: ReadonlySet<string> = new Set([
+  ADE_DEEPLINK_FOOTER_LOGO_URL,
+  ADE_DEEPLINK_FOOTER_LEGACY_LOGO_URL,
+  "https://daex.dev/icon-flat.png",
+  "https://daex.dev/logo.png",
+]);
 
 const MARKER_OPEN_RE = /<!--\s*ade:link\s+v=\d+[^>]*-->/i;
 const MARKER_CLOSE = "<!-- /ade:link -->";

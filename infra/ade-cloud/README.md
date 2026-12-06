@@ -18,7 +18,7 @@ Debian 12, and its main process is the ADE brain.
   fonts-noto-color-emoji 10.5, librsvg2-common 0.1 (Debian 12 sizes, computed
   from the package index with `--no-install-recommends`). Then the **released**
   ADE installed under `/opt/ade` with
-  `ade-app.dev/install.sh`. `ADE_HOME` is `/home/node/.ade`, on the box's
+  `daex.dev/install.sh`. `ADE_HOME` is `/home/node/.ade`, on the box's
   persistent disk (ADE Cloud masks `/home/node` with it, so nothing of ADE's own
   is baked there).
 - `template/ade-entrypoint.sh`: keeps `ade --role cto serve` running, with

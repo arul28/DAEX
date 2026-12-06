@@ -41,7 +41,7 @@ function environment(DB: D1Database) {
 
 describe("day-2 welcome email", () => {
   /** Each Resend call that went out (the answer may still be an error), by account. */
-  let resendCalls: Array<{ account: string; status: number; unsubscribe: string }>;
+  let resendCalls: Array<{ account: string; from: string; html: string; status: number; unsubscribe: string }>;
   /** Clerk's answer status per account (default: found). */
   let clerkStatus: Record<string, number>;
   /** Resend's answers per account, in order (default: 200). */
@@ -67,7 +67,13 @@ describe("day-2 welcome email", () => {
         const body = JSON.parse(String(init.body));
         const account = String(body.to[0]).split("@")[0]!;
         const status = resendAnswers[account]?.shift() ?? 200;
-        resendCalls.push({ account, status, unsubscribe: String(body.headers["List-Unsubscribe"]).slice(1, -1) });
+        resendCalls.push({
+          account,
+          from: String(body.from),
+          html: String(body.html),
+          status,
+          unsubscribe: String(body.headers["List-Unsubscribe"]).slice(1, -1),
+        });
         return new Response("{}", { status });
       }
       return Response.json({});
@@ -136,7 +142,11 @@ describe("day-2 welcome email", () => {
     ]);
     const accepted = resendCalls.filter((call) => call.status === 200 || call.status === 409).map((call) => call.account).sort();
     expect(accepted).toEqual(["lost_answer", "ok", "resend_key"]);
+    const okCall = resendCalls.find((call) => call.account === "ok")!;
     expect(resendCalls.filter((call) => call.account === "ok")).toHaveLength(1);
+    expect(okCall.from).toBe("DAEX <notifications@daex.dev>");
+    expect(okCall.html).toContain("https://daex.dev/logo.png");
+    expect(okCall.html).toContain("https://daex.dev/?utm_source=email");
     expect(resendCalls.filter((call) => call.account === "resend_down")).toHaveLength(3);
   });
 

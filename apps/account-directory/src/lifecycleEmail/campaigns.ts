@@ -32,7 +32,7 @@ export const LIFECYCLE_CAMPAIGN_IDS = ["winback", "no_computer_day3", "weekly_di
 export type LifecycleCampaignId = (typeof LIFECYCLE_CAMPAIGN_IDS)[number];
 
 const DAY_MS = 24 * 60 * 60_000;
-const SUPPORT_FROM = "DAEX Support <support@ade-app.dev>";
+const SUPPORT_FROM = "DAEX Support <support@daex.dev>";
 const WEB_APP = "https://app.ade-app.dev/";
 
 /** Links carry `utm_source=email&utm_medium=lifecycle&utm_campaign=<campaign>`. */

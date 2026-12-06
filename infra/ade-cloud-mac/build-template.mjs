@@ -156,7 +156,7 @@ case "$(uname -m)" in arm64|aarch64) target=darwin-arm64 ;; *) target=darwin-x64
 stage="$(mktemp -d /tmp/daex-template.XXXXXX)"
 # The release, installed in a throwaway home: install.sh also starts a brain
 # under launchd there, which is stopped below and never touches ~/drive.
-curl -fsSL https://ade-app.dev/install.sh -o "$stage/install.sh"
+curl -fsSL https://daex.dev/install.sh -o "$stage/install.sh"
 HOME="$stage/home" ADE_HOME="$stage/home/.ade" ADE_VERSION="${tag}" ADE_INSTALL_NO_PROMPT=1 ADE_INSTALL_NO_PATH=1 \
   DO_NOT_TRACK=1 ADE_SENTRY_DISABLED=1 sh "$stage/install.sh" < /dev/null
 HOME="$stage/home" ADE_HOME="$stage/home/.ade" "$stage/home/.ade/bin/ade" brain stop >/dev/null 2>&1 || true
