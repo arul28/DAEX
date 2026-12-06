@@ -274,8 +274,9 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     // treats a call without it as an older build (no `pricing`, the old ad rules).
     const headers: Record<string, string> = { accept: "application/json", ...cloudClientHeaders(), ...init.headers };
     const requestUrl = `${base}${path}`;
+    const conditionalRead = Boolean(init.conditional && method === "GET" && !init.rawResponse);
     let conditionalSubject: string | null = null;
-    let conditionalStartEpoch = 0;
+    const conditionalStartEpoch = conditionalRead ? etagCache.currentEpoch() : 0;
     let conditionalLookup: ConditionalEtagLookup<unknown> | null = null;
     if (!init.anonymous) {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -289,9 +290,8 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       const token = await Promise.race([tokenWait, late]).finally(() => clearTimeout(timer));
       if (!token) throw new CloudApiError(`Sign in to ${BRAND.NAME} to use ${BRAND.CLOUD_NAME}.`, "unauthorized", 401);
       headers.authorization = `Bearer ${token}`;
-      if (init.conditional && method === "GET" && !init.rawResponse) {
+      if (conditionalRead) {
         conditionalSubject = jwtSubjectScope(token);
-        conditionalStartEpoch = etagCache.currentEpoch();
         if (conditionalSubject && !headers["if-none-match"]) {
           conditionalLookup = etagCache.lookup(conditionalSubject, requestUrl);
           if (conditionalLookup) headers["if-none-match"] = conditionalLookup.etag;

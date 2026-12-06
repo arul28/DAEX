@@ -207,10 +207,10 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     const base = deps.baseUrl()?.replace(/\/+$/, "");
     if (!base) throw new CloudProviderError(`${BRAND.NAME}'s account service isn't set up on this computer.`, "network", 0);
     const url = `${base}${path}`;
-    const token = await accountToken();
     const etagCache = init.conditional && method === "GET" ? getSharedCloudApiEtagCache() : null;
-    const conditionalSubject = etagCache ? jwtSubjectScope(token) : null;
     const conditionalStartEpoch = etagCache ? etagCache.currentEpoch() : 0;
+    const token = await accountToken();
+    const conditionalSubject = etagCache ? jwtSubjectScope(token) : null;
     const conditionalLookup: ConditionalEtagLookup<unknown> | null = etagCache && conditionalSubject
       ? etagCache.lookup(conditionalSubject, url)
       : null;
@@ -256,7 +256,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
           "network",
         );
       }
-      assertSameAccount();
+      if (etagCache) assertSameAccount();
       if (response.status === 304 && conditionalLookup && etagCache) {
         return etagCache.touch(conditionalLookup);
       }
@@ -266,7 +266,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
           if (controller.signal.aborted) throw timedOut();
           return null;
         });
-      assertSameAccount();
+      if (etagCache) assertSameAccount();
     } finally {
       clearTimeout(timer);
       init.signal?.removeEventListener("abort", onCallerAbort);

@@ -2922,6 +2922,7 @@ export function createAccountAuthService(args: {
     // perfectly serviceable through the brain.
     const refreshBroker = resolveRefreshBroker();
     if (refreshBroker) {
+      const epochAtBrokerJoin = authEpoch;
       let brokered: string | null;
       try {
         brokered = await refreshBroker.getAccessToken({
@@ -2937,6 +2938,9 @@ export function createAccountAuthService(args: {
           `${BRAND.NAME} could not reach this machine's brain to refresh the account token.`,
           { cause: error },
         );
+      }
+      if (authEpoch !== epochAtBrokerJoin) {
+        return getAccessTokenWithSignal({}, signal);
       }
       if (brokered !== null) {
         const token = brokered.trim();
