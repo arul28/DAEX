@@ -23,9 +23,10 @@ const DEFAULT_BASELINE = path.join(DEFAULT_ROOT, "scripts", "test-hygiene-baseli
 const TEST_ROOTS = ["apps/desktop/src", "apps/ade-cli/src"];
 const TEST_FILE_RE = /\.test\.tsx?$/;
 
-// Matches readFileSync/readFile targeting a source/style/workflow file extension.
+// Matches readFileSync/readFile targeting repository source/style/workflow files
+// (avoids flagging temp test YAML data like `local.yaml` by restricting YAML to `.github/`).
 const SOURCE_READ_RE =
-  /\b(?:readFileSync|readFile)\s*\([^)\n;]{0,240}?\.(?:ts|tsx|swift|css|ya?ml)\b/g;
+  /\b(?:readFileSync|readFile)\s*\([^)\n;]{0,240}?(?:\.(?:ts|tsx|swift|css)\b|\.github[^)\n;]{0,120}?\.ya?ml\b)/g;
 
 export function analyzeTestSource(source) {
   const counts = {};
@@ -37,7 +38,7 @@ export function analyzeTestSource(source) {
   const mockCount = (source.match(/\bvi\.mock\s*\(/g) ?? []).length;
   const expectCount = (source.match(/\bexpect\s*\(/g) ?? []).length;
   if (mockCount > 0 && mockCount > expectCount) {
-    counts["no-over-mocked-test"] = 1;
+    counts["no-over-mocked-test"] = mockCount - expectCount;
   }
 
   return counts;

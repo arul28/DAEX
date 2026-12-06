@@ -678,31 +678,38 @@ function isEnvObject(node) {
   if (
     node.type === "MemberExpression" &&
     !node.computed &&
-    node.object.type === "Identifier" &&
-    node.object.name === "process" &&
     node.property.type === "Identifier" &&
-    node.property.name === "env"
+    ENV_IDENT_NAME.test(node.property.name)
   ) {
     return true;
   }
   return false;
 }
 
+function directPathPropertyName(node) {
+  if (!node.computed && node.property.type === "Identifier") {
+    return node.property.name.toLowerCase() === "path" ? node.property.name : null;
+  }
+  if (node.computed && node.property.type === "Literal" && typeof node.property.value === "string") {
+    return node.property.value.toLowerCase() === "path" ? node.property.value : null;
+  }
+  return null;
+}
+
 const noDirectEnvPath = {
   meta: {
     type: "suggestion",
-    docs: { description: "Disallow direct env.PATH reads/writes in main process; Windows may expose Path." },
+    docs: { description: "Disallow direct env.PATH / env.Path reads/writes in main process; Windows may expose Path." },
     schema: [],
     messages: {
       direct:
-        "Never read or write `env.PATH` directly (Windows may expose `Path` and create duplicate keys). Use `getPathEnvKey` / `getPathEnvValue` / `setPathEnvValue` from `services/ai/cliExecutableResolver.ts`.",
+        "Never read or write `env.PATH` / `env.Path` directly (Windows may expose `Path` and create duplicate keys). Use `getPathEnvKey` / `getPathEnvValue` / `setPathEnvValue` from `services/ai/cliExecutableResolver.ts`.",
     },
   },
   create(context) {
     return {
       MemberExpression(node) {
-        if (node.computed) return;
-        if (node.property.type !== "Identifier" || node.property.name !== "PATH") return;
+        if (!directPathPropertyName(node)) return;
         if (!isEnvObject(node.object)) return;
         context.report({ node, messageId: "direct" });
       },
@@ -715,6 +722,13 @@ const noDirectEnvPath = {
 // ---------------------------------------------------------------------------
 
 const CHILD_PROCESS_SPAWN_FNS = new Set(["spawn", "spawnSync", "execFile", "execFileSync"]);
+const ASYNC_CALLBACK_FNS = new Set(["execFile"]);
+const OPTIONS_IDENT_NAME = /opt/i;
+
+function isCallbackNode(node) {
+  if (!node) return false;
+  return node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression";
+}
 
 function hasProperty(objExpr, propName) {
   for (const prop of objExpr.properties) {
@@ -764,18 +778,43 @@ const noMissingWindowsHide = {
           fn = node.callee.property.name;
         }
         if (!fn) return;
-        // Options object is arg 2 (after cmd, args) or arg 1 (if args omitted).
-        const optsArg =
-          node.arguments[2]?.type === "ObjectExpression"
-            ? node.arguments[2]
-            : node.arguments[1]?.type === "ObjectExpression"
-              ? node.arguments[1]
-              : null;
-        if (optsArg && !hasProperty(optsArg, "windowsHide")) {
-          context.report({ node: optsArg, messageId: "missing", data: { fn } });
-        } else if (!optsArg && node.arguments.length <= 2 && node.arguments[1]?.type !== "Identifier") {
-          context.report({ node, messageId: "missing", data: { fn } });
+
+        // Strip trailing callback for async execFile(cmd, [args], [opts], cb)
+        const args = [...node.arguments];
+        if (ASYNC_CALLBACK_FNS.has(fn) && args.length >= 2) {
+          const last = args[args.length - 1];
+          if (isCallbackNode(last) || (args.length === 4 && last?.type === "Identifier")) {
+            args.pop();
+          } else if (
+            args.length === 3 &&
+            args[1]?.type === "ArrayExpression" &&
+            last?.type === "Identifier" &&
+            !OPTIONS_IDENT_NAME.test(last.name)
+          ) {
+            // execFile(cmd, [...], callback)
+            args.pop();
+          }
         }
+
+        const optsLiteral =
+          args[2]?.type === "ObjectExpression"
+            ? args[2]
+            : args[1]?.type === "ObjectExpression"
+              ? args[1]
+              : null;
+        if (optsLiteral) {
+          if (!hasProperty(optsLiteral, "windowsHide")) {
+            context.report({ node: optsLiteral, messageId: "missing", data: { fn } });
+          }
+          return;
+        }
+        // If arg 2 exists (e.g. spawn(cmd, args, optsVar)), assume the variable may carry windowsHide.
+        if (args.length >= 3) return;
+        // 2-arg call: spawn(cmd, optsVar) vs spawn(cmd, argsVar) — only exempt if arg 1 looks like an options variable.
+        if (args.length === 2 && args[1]?.type === "Identifier" && OPTIONS_IDENT_NAME.test(args[1].name)) {
+          return;
+        }
+        context.report({ node, messageId: "missing", data: { fn } });
       },
     };
   },

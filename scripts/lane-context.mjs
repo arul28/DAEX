@@ -61,23 +61,98 @@ export function parseDocMap(markdown) {
   return rules;
 }
 
-function globTokenMatches(token, filePath) {
-  const clean = token.replace(/^\*\*\//, "").replace(/\/\*\*$/, "/").replace(/\*+$/, "");
-  if (!clean || clean.includes("<")) return false;
-  if (token.startsWith("**/")) {
-    return filePath.includes(clean);
+function globSegmentToRegex(segment) {
+  let out = "";
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i];
+    if (ch === "*") {
+      out += "[^/]*";
+    } else if (ch === "?") {
+      out += "[^/]";
+    } else if (ch === "[") {
+      const close = segment.indexOf("]", i + 1);
+      if (close > i + 1) {
+        out += segment.slice(i, close + 1);
+        i = close;
+      } else {
+        out += "\\[";
+      }
+    } else if (".+^${}()|\\".includes(ch)) {
+      out += `\\${ch}`;
+    } else {
+      out += ch;
+    }
   }
-  if (clean.endsWith("/")) {
-    return filePath.startsWith(clean) || filePath.includes(`/${clean}`);
+  return new RegExp(`^${out}$`);
+}
+
+function matchGlobSegments(patSegs, pathSegs) {
+  const memo = new Map();
+  const walk = (pi, si) => {
+    const key = `${pi}:${si}`;
+    if (memo.has(key)) return memo.get(key);
+    let ok = false;
+    if (pi === patSegs.length) {
+      ok = si === pathSegs.length;
+    } else if (patSegs[pi] === "**") {
+      if (pi === patSegs.length - 1) {
+        ok = true;
+      } else {
+        for (let skip = si; skip <= pathSegs.length; skip += 1) {
+          if (walk(pi + 1, skip)) {
+            ok = true;
+            break;
+          }
+        }
+      }
+    } else if (si < pathSegs.length) {
+      ok = globSegmentToRegex(patSegs[pi]).test(pathSegs[si]) && walk(pi + 1, si + 1);
+    }
+    memo.set(key, ok);
+    return ok;
+  };
+  return walk(0, 0);
+}
+
+export function globTokenMatches(token, filePath) {
+  if (!token || token.includes("<")) return false;
+  const normalizedFile = filePath.replace(/\\/g, "/").replace(/^\/+/, "");
+  const normalizedToken = token.replace(/\\/g, "/").replace(/^\/+/, "");
+  const fileSegs = normalizedFile.split("/").filter(Boolean);
+
+  // Directory prefix pattern like `apps/desktop/src/main/services/lanes/` or `services/pty/`
+  if (normalizedToken.endsWith("/")) {
+    const patSegs = normalizedToken.slice(0, -1).split("/").filter(Boolean);
+    if (matchGlobSegments([...patSegs, "**"], fileSegs)) return true;
+    // Allow shorthand sub-paths like `services/pty/` to match anywhere under a repo path
+    if (!normalizedToken.startsWith("apps/") && !normalizedToken.startsWith("packages/") && !normalizedToken.startsWith(".")) {
+      return matchGlobSegments(["**", ...patSegs, "**"], fileSegs);
+    }
+    return false;
   }
-  if (clean.includes("*")) {
-    const escaped = clean
-      .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-      .replace(/\*\*/g, ".*")
-      .replace(/\*/g, "[^/]*");
-    return new RegExp(`^${escaped}$`).test(filePath);
+
+  // Bare filename / basename glob like `cloudSaved*.ts` or `appStore.ts`
+  if (!normalizedToken.includes("/")) {
+    const base = fileSegs[fileSegs.length - 1] ?? "";
+    return globSegmentToRegex(normalizedToken).test(base);
   }
-  return filePath === clean || filePath.startsWith(`${clean}/`) || filePath.endsWith(`/${clean}`);
+
+  const patSegs = normalizedToken.split("/").filter(Boolean);
+  if (matchGlobSegments(patSegs, fileSegs)) return true;
+  // Patterns ending in a wildcard segment (e.g. `**/*[Ww]indows*`, `**/win32*`) also match ancestor directory segments.
+  if (patSegs[patSegs.length - 1]?.includes("*") && !patSegs[patSegs.length - 1]?.includes(".")) {
+    if (matchGlobSegments([...patSegs, "**"], fileSegs)) return true;
+  }
+  // Support shorthand sub-paths like `services/shared/utils.ts` or `components/ui/notice/**`
+  if (
+    !normalizedToken.startsWith("apps/") &&
+    !normalizedToken.startsWith("packages/") &&
+    !normalizedToken.startsWith(".") &&
+    !normalizedToken.startsWith("**/")
+  ) {
+    return matchGlobSegments(["**", ...patSegs], fileSegs);
+  }
+  return false;
 }
 
 export function matchContext({ rules, changedFiles = [], queryKeywords = [] }) {
@@ -137,27 +212,47 @@ export function validateDocMapPaths(root = DEFAULT_ROOT) {
   return errors;
 }
 
-function gitLines(root, args) {
+function gitRun(root, args) {
   try {
-    return execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-  } catch {
-    return [];
+    const stdout = execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    return {
+      ok: true,
+      lines: stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean),
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      lines: [],
+      error: error?.stderr ? String(error.stderr).trim() : String(error?.message ?? "git failed"),
+    };
   }
 }
 
-function detectLaneState(root) {
-  const branch = gitLines(root, ["branch", "--show-current"])[0] ?? "(detached)";
-  const diffMain = gitLines(root, ["diff", "main", "--name-only"]);
-  const statusLines = gitLines(root, ["status", "--porcelain"]);
-  const statusFiles = statusLines
+export function resolveBaseRef(root) {
+  for (const candidate of ["main", "origin/main"]) {
+    if (gitRun(root, ["rev-parse", "--verify", "--quiet", candidate]).ok) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+export function detectLaneState(root) {
+  const branchRes = gitRun(root, ["branch", "--show-current"]);
+  const branch = branchRes.ok ? branchRes.lines[0] ?? "(detached)" : "(unknown)";
+  const baseRef = resolveBaseRef(root);
+  const diffRes = baseRef ? gitRun(root, ["diff", baseRef, "--name-only"]) : { ok: false, lines: [], error: "no main/origin/main ref found" };
+  const statusRes = gitRun(root, ["status", "--porcelain"]);
+  const statusFiles = statusRes.lines
     .map((line) => line.slice(3).replace(/^.* -> /, "").trim())
     .filter(Boolean);
-  const changedFiles = [...new Set([...diffMain, ...statusFiles])].sort();
-  const commits = gitLines(root, ["log", "main..HEAD", "--oneline"]).slice(0, 8);
-  return { branch, changedFiles, commits };
+  const changedFiles = [...new Set([...diffRes.lines, ...statusFiles])].sort();
+  const commitsRes = baseRef ? gitRun(root, ["log", `${baseRef}..HEAD`, "--oneline"]) : { ok: false, lines: [] };
+  const diffError = !diffRes.ok ? diffRes.error ?? "git diff failed" : !statusRes.ok ? statusRes.error ?? "git status failed" : null;
+  return { branch, baseRef, changedFiles, commits: commitsRes.lines.slice(0, 8), diffError };
 }
 
 const isDirectRun = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
@@ -189,11 +284,13 @@ if (isDirectRun) {
     process.exit(0);
   }
 
-  console.log(`Branch: ${lane.branch} | Changed files: ${lane.changedFiles.length}`);
-  if (lane.commits.length > 0) {
-    console.log(`Commits vs main: ${lane.commits.join(" ; ")}`);
+  console.log(`Branch: ${lane.branch} (base: ${lane.baseRef ?? "unavailable"}) | Changed files: ${lane.changedFiles.length}`);
+  if (lane.diffError && queryKeywords.length === 0) {
+    console.log(`Warning: git diff unavailable (${lane.diffError}); pass explicit keywords, e.g. \`node scripts/lane-context.mjs prs\`.`);
+  } else if (lane.commits.length > 0) {
+    console.log(`Commits vs ${lane.baseRef}: ${lane.commits.join(" ; ")}`);
   } else if (lane.changedFiles.length === 0) {
-    console.log("In-flight: Fresh lane (no diff vs main). Pass keywords, e.g. `node scripts/lane-context.mjs prs`.");
+    console.log(`In-flight: Fresh lane (no diff vs ${lane.baseRef}). Pass keywords, e.g. \`node scripts/lane-context.mjs prs\`.`);
   }
   console.log(`Relevant docs (${matched.docs.length}): ${matched.docs.length ? matched.docs.join(", ") : "none matched"}`);
   console.log(`Perf skills: ${matched.perfSkills.length ? matched.perfSkills.join(", ") : "none"}`);

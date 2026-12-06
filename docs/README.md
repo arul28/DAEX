@@ -211,6 +211,8 @@ The folders `ade-cloud` and `ade-mcp` keep the old name on purpose.
 - [windows-baseline.md](./perf/windows-baseline.md): the same for Windows.
 - [cloudflare-costs.md](./perf/cloudflare-costs.md): Worker and Durable Object
   cost notes.
+- [work-tab-action-inventory.md](./perf/work-tab-action-inventory.md): the
+  Work tab perf audit matrix.
 
 ### Design
 

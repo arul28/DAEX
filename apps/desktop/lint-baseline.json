@@ -169,7 +169,7 @@
       "ade-ui/no-cross-app-relative-import": 1
     },
     "apps/desktop/src/main/services/android/androidCli.ts": {
-      "ade-ui/no-direct-env-path": 1
+      "ade-ui/no-direct-env-path": 2
     },
     "apps/desktop/src/main/services/android/androidEmulatorOwners.ts": {
       "ade-ui/no-cross-app-relative-import": 1
@@ -246,7 +246,7 @@
       "ade-ui/no-cross-app-relative-import": 1
     },
     "apps/desktop/src/main/services/chat/cursorSdkPool.ts": {
-      "ade-ui/no-direct-env-path": 1
+      "ade-ui/no-direct-env-path": 2
     },
     "apps/desktop/src/main/services/chat/cursorSdkWorker.ts": {
       "ade-ui/no-cross-app-relative-import": 1
@@ -444,6 +444,9 @@
     },
     "apps/desktop/src/main/services/mcp/trackedCliUserMcp.ts": {
       "ade-ui/no-cross-app-relative-import": 2
+    },
+    "apps/desktop/src/main/services/native/appImageDesktopEntry.ts": {
+      "ade-ui/no-missing-windows-hide": 1
     },
     "apps/desktop/src/main/services/native/nativeHelperPaths.ts": {
       "ade-ui/no-cross-app-relative-import": 2,

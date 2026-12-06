@@ -267,6 +267,9 @@ tester.run("no-direct-env-path", rule("no-direct-env-path"), {
   invalid: [
     { code: "const p = process.env.PATH;", errors: [{ messageId: "direct" }] },
     { code: "env.PATH = '/usr/bin';", errors: [{ messageId: "direct" }] },
+    { code: "env.Path = 'C:\\\\Windows';", errors: [{ messageId: "direct" }] },
+    { code: "const p = env['PATH'];", errors: [{ messageId: "direct" }] },
+    { code: "const p = options.env.PATH;", errors: [{ messageId: "direct" }] },
     { code: "const p = childEnv.PATH;", errors: [{ messageId: "direct" }] },
   ],
 });
@@ -276,6 +279,8 @@ tester.run("no-missing-windows-hide", rule("no-missing-windows-hide"), {
     "import { spawn } from 'node:child_process';\nspawn('git', ['status'], { windowsHide: true });",
     "import { execFileSync } from 'child_process';\nexecFileSync('git', ['status'], { cwd, windowsHide: true });",
     "import { spawn } from 'node:child_process';\nspawn('git', ['status'], { ...opts });",
+    "import { spawn } from 'node:child_process';\nspawn('git', ['status'], spawnOptions);",
+    "import { execFile } from 'node:child_process';\nexecFile('git', ['status'], { windowsHide: true }, cb);",
     "spawn('not-imported', ['a'], { cwd });",
   ],
   invalid: [
@@ -284,7 +289,19 @@ tester.run("no-missing-windows-hide", rule("no-missing-windows-hide"), {
       errors: [{ messageId: "missing", data: { fn: "spawn" } }],
     },
     {
+      code: "import { spawn } from 'node:child_process';\nspawn('git', args);",
+      errors: [{ messageId: "missing", data: { fn: "spawn" } }],
+    },
+    {
       code: "import { execFile } from 'child_process';\nexecFile('git', ['status']);",
+      errors: [{ messageId: "missing", data: { fn: "execFile" } }],
+    },
+    {
+      code: "import { execFile } from 'child_process';\nexecFile('git', ['status'], (err) => {});",
+      errors: [{ messageId: "missing", data: { fn: "execFile" } }],
+    },
+    {
+      code: "import { execFile } from 'child_process';\nexecFile('git', ['status'], callback);",
       errors: [{ messageId: "missing", data: { fn: "execFile" } }],
     },
     {

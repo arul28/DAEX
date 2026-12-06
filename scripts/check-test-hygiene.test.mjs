@@ -12,22 +12,32 @@ describe("check-test-hygiene", () => {
     assert.deepEqual(analyzeTestSource(src), { "no-source-file-read": 1 });
   });
 
-  it("allows reading fixture JSON or plain data files", () => {
+  it("allows reading fixture JSON or generated temp YAML config files", () => {
     const src = `
       const data = fs.readFileSync(path.join(tmpDir, "fixture.json"), "utf8");
+      const cfg = fs.readFileSync(path.join(tmpDir, "local.yaml"), "utf8");
       expect(JSON.parse(data).ok).toBe(true);
+      expect(cfg).toContain("mode:");
     `;
     assert.deepEqual(analyzeTestSource(src), {});
   });
 
-  it("flags tests with more vi.mock calls than expect calls", () => {
+  it("flags reading .github workflow YAML files", () => {
+    const src = `
+      const wf = fs.readFileSync(path.join(repoRoot, ".github/workflows/ci.yml"), "utf8");
+      expect(wf).toContain("lint");
+    `;
+    assert.deepEqual(analyzeTestSource(src), { "no-source-file-read": 1 });
+  });
+
+  it("records excess vi.mock count when mocks outnumber expects", () => {
     const src = `
       vi.mock("./a");
       vi.mock("./b");
       vi.mock("./c");
       expect(1).toBe(1);
     `;
-    assert.deepEqual(analyzeTestSource(src), { "no-over-mocked-test": 1 });
+    assert.deepEqual(analyzeTestSource(src), { "no-over-mocked-test": 2 });
   });
 
   it("ratchets growth while allowing drops", () => {
