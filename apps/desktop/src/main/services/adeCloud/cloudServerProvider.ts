@@ -256,7 +256,10 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
           "network",
         );
       }
-      if (etagCache) assertSameAccount();
+      // Recheck account identity after response headers and body on all GET
+      // reads so an account switch mid-flight never returns or caches the old
+      // account's data, while never discarding a committed POST/DELETE reply.
+      if (method === "GET") assertSameAccount();
       if (response.status === 304 && conditionalLookup && etagCache) {
         return etagCache.touch(conditionalLookup);
       }
@@ -266,7 +269,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
           if (controller.signal.aborted) throw timedOut();
           return null;
         });
-      if (etagCache) assertSameAccount();
+      if (method === "GET") assertSameAccount();
     } finally {
       clearTimeout(timer);
       init.signal?.removeEventListener("abort", onCallerAbort);
