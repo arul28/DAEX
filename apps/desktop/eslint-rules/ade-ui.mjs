@@ -521,6 +521,382 @@ const noLegacyBrandName = {
 };
 
 // ---------------------------------------------------------------------------
+// no-locale-compare-with-options
+// ---------------------------------------------------------------------------
+
+const noLocaleCompareWithOptions = {
+  meta: {
+    type: "suggestion",
+    docs: {
+      description:
+        "Disallow localeCompare with an options object (rebuilds Intl.Collator per call); use shared/formatting helpers.",
+    },
+    schema: [],
+    messages: {
+      options:
+        "`localeCompare` with an options object constructs a new `Intl.Collator` on every call (~60x slower in sorts). Use `compareTextInsensitive` or `compareTextNatural` from `shared/formatting.ts`.",
+    },
+  },
+  create(context) {
+    return {
+      CallExpression(node) {
+        const callee = node.callee;
+        if (
+          callee.type === "MemberExpression" &&
+          !callee.computed &&
+          callee.property.type === "Identifier" &&
+          callee.property.name === "localeCompare" &&
+          node.arguments.length >= 3
+        ) {
+          context.report({ node, messageId: "options" });
+        }
+      },
+    };
+  },
+};
+
+// ---------------------------------------------------------------------------
+// no-primary-lane-copy
+// ---------------------------------------------------------------------------
+
+const PRIMARY_LANE_COPY = /\bprimary\s+lane\b/i;
+
+const noPrimaryLaneCopy = {
+  meta: {
+    type: "suggestion",
+    docs: { description: 'Disallow "Primary lane" in user-facing copy; use "Main checkout" / laneDisplayName(lane).' },
+    schema: [],
+    messages: {
+      copy: 'Use "Main checkout" (or `laneDisplayName(lane)` from `shared/laneDisplayName.ts`) instead of "Primary lane" in user-facing copy.',
+    },
+  },
+  create(context) {
+    const check = (node, text) => {
+      if (typeof text === "string" && PRIMARY_LANE_COPY.test(text) && isUserFacingString(node)) {
+        context.report({ node, messageId: "copy" });
+      }
+    };
+    return {
+      JSXText(node) {
+        if (PRIMARY_LANE_COPY.test(node.value)) context.report({ node, messageId: "copy" });
+      },
+      Literal(node) {
+        check(node, node.value);
+      },
+      TemplateElement(node) {
+        check(node, node.value.cooked ?? node.value.raw);
+      },
+    };
+  },
+};
+
+// ---------------------------------------------------------------------------
+// no-raw-lane-name
+// ---------------------------------------------------------------------------
+
+const LANE_OBJECT_NAME = /^(?:lane|[a-z][A-Za-z0-9]*Lane)$/;
+
+function isDirectLaneNameMember(node) {
+  if (!node || node.type !== "MemberExpression" || node.computed) return false;
+  if (node.property.type !== "Identifier" || node.property.name !== "name") return false;
+  if (node.object.type === "Identifier") return LANE_OBJECT_NAME.test(node.object.name);
+  if (
+    node.object.type === "MemberExpression" &&
+    !node.object.computed &&
+    node.object.property.type === "Identifier"
+  ) {
+    return LANE_OBJECT_NAME.test(node.object.property.name);
+  }
+  return false;
+}
+
+const noRawLaneName = {
+  meta: {
+    type: "suggestion",
+    docs: { description: "Render lane names through laneDisplayName(lane), not lane.name directly." },
+    schema: [],
+    messages: {
+      raw: "Show lane names through `laneDisplayName(lane)` (`shared/laneDisplayName.ts`), not `lane.name`, so the primary lane displays as Main checkout.",
+    },
+  },
+  create(context) {
+    return {
+      JSXExpressionContainer(node) {
+        if (node.parent?.type !== "JSXElement" && node.parent?.type !== "JSXFragment") return;
+        const expr = node.expression?.type === "ChainExpression" ? node.expression.expression : node.expression;
+        if (isDirectLaneNameMember(expr)) {
+          context.report({ node: expr, messageId: "raw" });
+        }
+      },
+    };
+  },
+};
+
+// ---------------------------------------------------------------------------
+// no-pin-object-effect-dep
+// ---------------------------------------------------------------------------
+
+const REACT_DEP_HOOKS = new Set(["useEffect", "useLayoutEffect", "useMemo", "useCallback"]);
+const PIN_DEP_IDENT = /^(?:pin|runtimePin)$/;
+
+const noPinObjectEffectDep = {
+  meta: {
+    type: "suggestion",
+    docs: { description: "Key React hook dependencies on pin?.key, not the pin object reference." },
+    schema: [],
+    messages: {
+      pinObj:
+        "Key `{{hook}}` dependencies on `{{name}}?.key` instead of the `{{name}}` object; pins can be rebuilt with the same key and trigger redundant restarts.",
+    },
+  },
+  create(context) {
+    return {
+      CallExpression(node) {
+        const hook = calleeName(node.callee);
+        if (!hook || !REACT_DEP_HOOKS.has(hook)) return;
+        const deps = node.arguments[1];
+        if (!deps || deps.type !== "ArrayExpression") return;
+        for (const elem of deps.elements) {
+          if (elem && elem.type === "Identifier" && PIN_DEP_IDENT.test(elem.name)) {
+            context.report({ node: elem, messageId: "pinObj", data: { hook, name: elem.name } });
+          }
+        }
+      },
+    };
+  },
+};
+
+// ---------------------------------------------------------------------------
+// no-direct-env-path
+// ---------------------------------------------------------------------------
+
+const ENV_IDENT_NAME = /^(?:env|[a-z][A-Za-z0-9]*Env)$/;
+
+function isEnvObject(node) {
+  if (!node) return false;
+  if (node.type === "Identifier") return ENV_IDENT_NAME.test(node.name);
+  if (
+    node.type === "MemberExpression" &&
+    !node.computed &&
+    node.property.type === "Identifier" &&
+    ENV_IDENT_NAME.test(node.property.name)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function directPathPropertyName(node) {
+  if (!node.computed && node.property.type === "Identifier") {
+    return node.property.name.toLowerCase() === "path" ? node.property.name : null;
+  }
+  if (node.computed && node.property.type === "Literal" && typeof node.property.value === "string") {
+    return node.property.value.toLowerCase() === "path" ? node.property.value : null;
+  }
+  return null;
+}
+
+const noDirectEnvPath = {
+  meta: {
+    type: "suggestion",
+    docs: { description: "Disallow direct env.PATH / env.Path reads/writes in main process; Windows may expose Path." },
+    schema: [],
+    messages: {
+      direct:
+        "Never read or write `env.PATH` / `env.Path` directly (Windows may expose `Path` and create duplicate keys). Use `getPathEnvKey` / `getPathEnvValue` / `setPathEnvValue` from `services/ai/cliExecutableResolver.ts`.",
+    },
+  },
+  create(context) {
+    return {
+      MemberExpression(node) {
+        if (!directPathPropertyName(node)) return;
+        if (!isEnvObject(node.object)) return;
+        context.report({ node, messageId: "direct" });
+      },
+    };
+  },
+};
+
+// ---------------------------------------------------------------------------
+// no-missing-windows-hide
+// ---------------------------------------------------------------------------
+
+const CHILD_PROCESS_SPAWN_FNS = new Set(["spawn", "spawnSync", "execFile", "execFileSync"]);
+const ASYNC_CALLBACK_FNS = new Set(["execFile"]);
+const OPTIONS_IDENT_NAME = /opt/i;
+const CALLBACK_IDENT_NAME = /^(?:cb|callback|done|onDone|handler|listener)$|Callback$/;
+
+function isCallbackNode(node) {
+  if (!node) return false;
+  return node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression";
+}
+
+function hasProperty(objExpr, propName) {
+  for (const prop of objExpr.properties) {
+    if (prop.type === "SpreadElement") return true; // conservative: spread may include windowsHide
+    if (propertyKeyName(prop) === propName) return true;
+  }
+  return false;
+}
+
+const noMissingWindowsHide = {
+  meta: {
+    type: "suggestion",
+    docs: { description: "Require windowsHide on child_process spawn/execFile options objects." },
+    schema: [],
+    messages: {
+      missing:
+        "Pass `windowsHide: true` on `{{fn}}` calls so Windows does not flash visible console windows.",
+    },
+  },
+  create(context) {
+    const importedFns = new Set();
+    const childProcessNamespaces = new Set();
+    return {
+      ImportDeclaration(node) {
+        const src = node.source?.value;
+        if (src !== "node:child_process" && src !== "child_process") return;
+        for (const spec of node.specifiers) {
+          if (spec.type === "ImportSpecifier" && CHILD_PROCESS_SPAWN_FNS.has(spec.imported.name)) {
+            importedFns.add(spec.local.name);
+          } else if (spec.type === "ImportNamespaceSpecifier" || spec.type === "ImportDefaultSpecifier") {
+            childProcessNamespaces.add(spec.local.name);
+          }
+        }
+      },
+      CallExpression(node) {
+        let fn = null;
+        if (node.callee.type === "Identifier" && importedFns.has(node.callee.name)) {
+          fn = node.callee.name;
+        } else if (
+          node.callee.type === "MemberExpression" &&
+          !node.callee.computed &&
+          node.callee.object.type === "Identifier" &&
+          childProcessNamespaces.has(node.callee.object.name) &&
+          node.callee.property.type === "Identifier" &&
+          CHILD_PROCESS_SPAWN_FNS.has(node.callee.property.name)
+        ) {
+          fn = node.callee.property.name;
+        }
+        if (!fn) return;
+
+        // Strip trailing callback for async execFile(cmd, [args], [opts], cb)
+        const args = [...node.arguments];
+        if (ASYNC_CALLBACK_FNS.has(fn) && args.length >= 2) {
+          const last = args[args.length - 1];
+          if (isCallbackNode(last) || (args.length === 4 && last?.type === "Identifier")) {
+            args.pop();
+          } else if (
+            args.length === 3 &&
+            args[1]?.type === "ArrayExpression" &&
+            last?.type === "Identifier" &&
+            CALLBACK_IDENT_NAME.test(last.name)
+          ) {
+            // execFile(cmd, [...], callback)
+            args.pop();
+          }
+        }
+
+        const optsLiteral =
+          args[2]?.type === "ObjectExpression"
+            ? args[2]
+            : args[1]?.type === "ObjectExpression"
+              ? args[1]
+              : null;
+        if (optsLiteral) {
+          if (!hasProperty(optsLiteral, "windowsHide")) {
+            context.report({ node: optsLiteral, messageId: "missing", data: { fn } });
+          }
+          return;
+        }
+        // If arg 2 exists (e.g. spawn(cmd, args, optsVar)), assume the variable may carry windowsHide.
+        if (args.length >= 3) return;
+        // 2-arg call: spawn(cmd, optsVar) vs spawn(cmd, argsVar) — only exempt if arg 1 looks like an options variable.
+        if (args.length === 2 && args[1]?.type === "Identifier" && OPTIONS_IDENT_NAME.test(args[1].name)) {
+          return;
+        }
+        context.report({ node, messageId: "missing", data: { fn } });
+      },
+    };
+  },
+};
+
+// ---------------------------------------------------------------------------
+// no-cross-app-relative-import
+// ---------------------------------------------------------------------------
+
+const CROSS_APP_ADE_CLI_IMPORT = /(?:^|\/)ade-cli\/src\//;
+
+const noCrossAppRelativeImport = {
+  meta: {
+    type: "problem",
+    docs: {
+      description:
+        "Disallow relative imports from apps/desktop/src into apps/ade-cli/src; share code via apps/desktop/src/shared or main/services/shared.",
+    },
+    schema: [],
+    messages: {
+      crossApp:
+        "Do not import `{{source}}` across the app boundary into `apps/ade-cli/src`. Use or move shared helpers into `apps/desktop/src/shared` or `apps/desktop/src/main/services/shared`.",
+    },
+  },
+  create(context) {
+    const check = (source) => {
+      if (source && typeof source.value === "string" && CROSS_APP_ADE_CLI_IMPORT.test(source.value)) {
+        context.report({ node: source, messageId: "crossApp", data: { source: source.value } });
+      }
+    };
+    return {
+      ImportDeclaration: (node) => check(node.source),
+      ExportNamedDeclaration: (node) => check(node.source),
+      ExportAllDeclaration: (node) => check(node.source),
+      ImportExpression: (node) => check(node.source),
+    };
+  },
+};
+
+// ---------------------------------------------------------------------------
+// no-handrolled-path-env-key
+// ---------------------------------------------------------------------------
+
+const noHandrolledPathEnvKey = {
+  meta: {
+    type: "suggestion",
+    docs: {
+      description:
+        "Disallow hand-rolled case-insensitive PATH env key matching; use getPathEnvKey/getPathEnvValue/setPathEnvValue from cliExecutableResolver.ts.",
+    },
+    schema: [],
+    messages: {
+      handrolled:
+        "Do not hand-roll case-insensitive `PATH`/`Path` env key lookups. Use `getPathEnvKey` / `getPathEnvValue` / `setPathEnvValue` (which accept an optional `platform` parameter) from `services/ai/cliExecutableResolver.ts`.",
+    },
+  },
+  create(context) {
+    const isCaseTransformCall = (node) =>
+      node?.type === "CallExpression" &&
+      node.callee.type === "MemberExpression" &&
+      !node.callee.computed &&
+      node.callee.property.type === "Identifier" &&
+      (node.callee.property.name === "toLowerCase" || node.callee.property.name === "toUpperCase") &&
+      node.arguments.length === 0;
+    const isPathLiteral = (node) =>
+      node?.type === "Literal" && typeof node.value === "string" && node.value.toLowerCase() === "path";
+    return {
+      BinaryExpression(node) {
+        if (node.operator !== "===" && node.operator !== "==") return;
+        if (
+          (isCaseTransformCall(node.left) && isPathLiteral(node.right)) ||
+          (isCaseTransformCall(node.right) && isPathLiteral(node.left))
+        ) {
+          context.report({ node, messageId: "handrolled" });
+        }
+      },
+    };
+  },
+};
+
+// ---------------------------------------------------------------------------
 
 const UI_PRIMITIVE_RULES = {
   "no-native-dialogs": noNativeDialogs,
@@ -530,11 +906,31 @@ const UI_PRIMITIVE_RULES = {
   "no-legacy-banner-import": noLegacyBannerImport,
 };
 
+const RENDERER_INVARIANT_RULES = {
+  "no-primary-lane-copy": noPrimaryLaneCopy,
+  "no-raw-lane-name": noRawLaneName,
+  "no-pin-object-effect-dep": noPinObjectEffectDep,
+};
+
+const MAIN_WINDOWS_RULES = {
+  "no-direct-env-path": noDirectEnvPath,
+  "no-missing-windows-hide": noMissingWindowsHide,
+  "no-cross-app-relative-import": noCrossAppRelativeImport,
+  "no-handrolled-path-env-key": noHandrolledPathEnvKey,
+};
+
+const SHARED_PERF_RULES = {
+  "no-locale-compare-with-options": noLocaleCompareWithOptions,
+};
+
 const plugin = {
   meta: { name: "ade-ui" },
   rules: {
     ...UI_PRIMITIVE_RULES,
     "no-legacy-brand-name": noLegacyBrandName,
+    ...RENDERER_INVARIANT_RULES,
+    ...MAIN_WINDOWS_RULES,
+    ...SHARED_PERF_RULES,
   },
 };
 
@@ -551,5 +947,17 @@ export const adeUiRecommendedRules = Object.fromEntries(
  * rules because it covers every renderer .tsx file, the primitives included.
  */
 export const adeUiBrandRules = { "ade-ui/no-legacy-brand-name": "warn" };
+
+export const adeUiRendererInvariantRules = Object.fromEntries(
+  Object.keys(RENDERER_INVARIANT_RULES).map((name) => [`ade-ui/${name}`, "warn"]),
+);
+
+export const adeUiMainWindowsRules = Object.fromEntries(
+  Object.keys(MAIN_WINDOWS_RULES).map((name) => [`ade-ui/${name}`, "warn"]),
+);
+
+export const adeUiSharedPerfRules = Object.fromEntries(
+  Object.keys(SHARED_PERF_RULES).map((name) => [`ade-ui/${name}`, "warn"]),
+);
 
 export default plugin;

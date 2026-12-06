@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "files": {
+    "apps/desktop/src/main/services/chat/claudeSubagentResultGate.test.ts": {
+      "no-over-mocked-test": 3
+    },
+    "apps/desktop/src/main/services/files/fileService.test.ts": {
+      "no-source-file-read": 1
+    },
+    "apps/desktop/src/preload/preload.test.ts": {
+      "no-source-file-read": 3
+    },
+    "apps/desktop/src/renderer/tailwindTokens.test.ts": {
+      "no-source-file-read": 1
+    },
+    "apps/desktop/src/renderer/webclient/adapter/__tests__/adapter.test.ts": {
+      "no-source-file-read": 1
+    }
+  }
+}
