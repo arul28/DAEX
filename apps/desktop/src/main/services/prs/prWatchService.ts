@@ -482,7 +482,10 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
       throw error;
     }
     if (allActive.length === 0) {
-      pauseTimerWhenIdle();
+      // `prChatWatchStore.safeAll()` returns `[]` on transient DB errors; only
+      // pause polling after a confirmed successful empty read.
+      if (store.lastReadFailed?.() === true) ensureTimerRunning();
+      else pauseTimerWhenIdle();
       return;
     }
     ensureTimerRunning();

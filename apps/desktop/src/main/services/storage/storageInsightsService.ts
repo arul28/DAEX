@@ -707,7 +707,20 @@ export function createStorageInsightsService(options: StorageInsightsServiceOpti
    */
   const getSnapshot = async (args: { forceRefresh?: boolean; measureLanes?: boolean } = {}): Promise<StorageSnapshot> => {
     const measureLanes = () => {
-      if (args.measureLanes) void laneSizes.run({ maxAgeMs: LANE_SIZES_RECHECK_AGE_MS, reason: "check_again" });
+      if (args.measureLanes) {
+        if (laneSizesTimer) {
+          clearTimeout(laneSizesTimer);
+          laneSizesTimer = null;
+        }
+        void laneSizes.run({ maxAgeMs: LANE_SIZES_RECHECK_AGE_MS, reason: "check_again" });
+      } else if (laneSizesTimer) {
+        // Disk Space opened before the deferred post-boot timer fired: kick off
+        // the initial measurement now so the page sees live progress instead of
+        // waiting out the remaining startup delay.
+        clearTimeout(laneSizesTimer);
+        laneSizesTimer = null;
+        void laneSizes.run({ maxAgeMs: Number.POSITIVE_INFINITY, reason: "post_boot" });
+      }
     };
     if (!args.forceRefresh && cachedSnapshot && Date.now() - cachedSnapshot.createdAt < cacheTtlMs) {
       measureLanes();

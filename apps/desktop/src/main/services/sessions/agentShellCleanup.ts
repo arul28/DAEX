@@ -117,10 +117,12 @@ export function createAgentShellCleanup({
   const held = new Map<string, number>();
   /**
    * Starts true so the first sweep checks any rows persisted by a prior brain.
-   * Once a sweep confirms the ledger is empty, skip repeated idle SQL reads and
-   * deletes until a new agent shell is recorded.
+   * Once a sweep confirms the ledger is empty, skip 60 s idle SQL reads/deletes
+   * until a new shell is launched or the 10-minute cross-process recheck elapses.
    */
+  const EMPTY_LEDGER_RECHECK_MS = 10 * 60_000;
   let tableMayHaveRows = true;
+  let emptyConfirmedAtMs: number | null = null;
 
   const sweepQuietly = (): void => {
     try {
@@ -134,6 +136,7 @@ export function createAgentShellCleanup({
     markAgentLaunched(sessionId: string): void {
       if (!sessionId) return;
       tableMayHaveRows = true;
+      emptyConfirmedAtMs = null;
       // A new row: any ledger entry under the same id (a row recreated under a
       // requested id) describes an earlier shell and is reset.
       db.run(
@@ -152,6 +155,7 @@ export function createAgentShellCleanup({
     markAgentRelaunched(sessionId: string): void {
       if (!sessionId) return;
       tableMayHaveRows = true;
+      emptyConfirmedAtMs = null;
       db.run(
         `insert into agent_shell_cleanup (session_id, launched_at) values (?, ?)
            on conflict(session_id) do update set launched_at = excluded.launched_at, retired_reason = null`,
@@ -249,13 +253,20 @@ export function createAgentShellCleanup({
 
     /** Deletes every due shell; returns the deleted session ids. */
     sweep(nowMs: number = Date.now()): string[] {
-      if (!tableMayHaveRows) return [];
+      // Skip 60 s idle queries once confirmed empty, but re-probe every 10 min
+      // so rows written by another process sharing the project DB still get swept.
+      if (!tableMayHaveRows && emptyConfirmedAtMs !== null && nowMs - emptyConfirmedAtMs < EMPTY_LEDGER_RECHECK_MS) {
+        return [];
+      }
       const hasLedgerRows = (): boolean =>
         Boolean(db.get<{ found: number }>("select 1 as found from agent_shell_cleanup limit 1"));
       if (!hasLedgerRows()) {
         tableMayHaveRows = false;
+        emptyConfirmedAtMs = nowMs;
         return [];
       }
+      tableMayHaveRows = true;
+      emptyConfirmedAtMs = null;
       const rows = db.all<CandidateRow>(
         `
           select
@@ -294,6 +305,7 @@ export function createAgentShellCleanup({
       );
       if (!hasLedgerRows()) {
         tableMayHaveRows = false;
+        emptyConfirmedAtMs = nowMs;
       }
       return deleted;
     },
