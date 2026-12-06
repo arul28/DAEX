@@ -2335,7 +2335,8 @@ throws or shows an error.
 ### Next prompt suggestions
 
 After a turn the empty prompt box shows a one-line guess (Tab fills, Esc hides).
-Claude Code sends its own (`promptSuggestions`); DAEX never adds one for Claude.
+Claude Code sends its own (`promptSuggestions`) when `ai.chat.promptSuggestionsEnabled`
+is turned on (off by default); DAEX never adds a second call for Claude.
 Others get one from `chat/nextPromptSuggestion.ts` (one cheap call after a
 clean turn, ≤ 120 chars). Codex falls back to `thread/sample`
 (`codexThreadSample.ts`, 0.164+). Both are live-only `prompt_suggestion` events.

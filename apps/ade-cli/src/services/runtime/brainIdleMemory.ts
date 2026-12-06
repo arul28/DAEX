@@ -104,8 +104,8 @@ export function noteUserClientOpened(kind: UserClientKind): void {
 export function noteUserClientClosed(kind: UserClientKind, sources: IdleMemorySources | null): void {
   if (kind === "desktop") desktopClients = Math.max(0, desktopClients - 1);
   else remoteClients = Math.max(0, remoteClients - 1);
-  if (desktopClients === 0 && remoteClients === 0) setBrainLoopWatchdogDormant(true);
   if (!sources) return;
+  if (desktopClients === 0 && remoteClients === 0) setBrainLoopWatchdogDormant(true);
   latestSources = sources;
   if (kind === "desktop" && desktopClients === 0) desktopLeftSinceIdleRelease = true;
   if (kind === "desktop" && desktopClients === 0 && !historyTimer) {

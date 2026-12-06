@@ -136,13 +136,10 @@ export function createSettleNudgeSweep(deps: SettleNudgeSweepDeps) {
    */
   const judgeCandidate = async (
     candidate: TerminalSessionSummary,
-    prefetchedChat: AgentChatSessionSummary | null | undefined,
+    chat: AgentChatSessionSummary,
     countCall: () => void,
   ): Promise<void> => {
-    const chat = prefetchedChat !== undefined
-      ? prefetchedChat
-      : await deps.agentChatService.getSessionSummary(candidate.id);
-    if (!chat || !chatCanBeJudged(chat)) return;
+    if (!chatCanBeJudged(chat)) return;
     const transcript = await deps.agentChatService.readTranscript(candidate.id, SETTLE_NUDGE_TRANSCRIPT_LIMIT);
     const turn = completedTurn(transcript);
     if (!turn || !idleLongEnough(turn.endedAt, Date.now())) return;
@@ -236,13 +233,19 @@ export function createSettleNudgeSweep(deps: SettleNudgeSweepDeps) {
       const jev = deps.jevService.status();
       if (!jev.available || !jev.answerable) return;
       const nowMs = Date.now();
-      const candidates = deps.sessionService.list({ limit: null })
+      const allRows = deps.sessionService.list({ limit: null });
+      const candidates = allRows
         .filter((session) => rowCanBeJudged(session, nowMs))
         .sort((a, b) => Date.parse(rowIdleSince(a) ?? "") - Date.parse(rowIdleSince(b) ?? ""));
       if (candidates.length === 0) return;
 
       // Batch candidate summaries under one shared SummaryCallScope when
       // available so a 100-chat sweep runs 1 PR-watch / kv read instead of 100x.
+      // `listSessions` caps its internal session scan at 500 rows; when a mature
+      // project has > 500 rows, an older candidate absent from the batch falls
+      // back to `getSessionSummary` instead of being skipped.
+      const LIST_SESSIONS_ROW_CAP = 500;
+      const batchCoversAll = allRows.length <= LIST_SESSIONS_ROW_CAP;
       let summariesById: Map<string, AgentChatSessionSummary> | null = null;
       if (candidates.length > 1 && typeof deps.agentChatService.listSessions === "function") {
         try {
@@ -251,10 +254,13 @@ export function createSettleNudgeSweep(deps: SettleNudgeSweepDeps) {
             includeArchived: false,
             includeIdentity: false,
             includeAutomation: false,
-            includeSideChats: false,
+            includeSideChats: true,
           });
           summariesById = new Map(summaries.map((summary) => [summary.sessionId, summary]));
-        } catch {
+        } catch (error) {
+          deps.logger?.warn("settle_nudge.batch_summary_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
           summariesById = null;
         }
       }
@@ -264,8 +270,14 @@ export function createSettleNudgeSweep(deps: SettleNudgeSweepDeps) {
       for (const candidate of candidates) {
         if (disposed || attempted >= SETTLE_NUDGE_MAX_CALLS_PER_SWEEP) break;
         try {
-          const prefetched = summariesById ? (summariesById.get(candidate.id) ?? null) : undefined;
-          await judgeCandidate(candidate, prefetched, () => { attempted += 1; });
+          const prefetched = summariesById?.get(candidate.id);
+          const chat = prefetched !== undefined
+            ? prefetched
+            : (summariesById && batchCoversAll
+                ? null
+                : await deps.agentChatService.getSessionSummary(candidate.id));
+          if (!chat || !chatCanBeJudged(chat)) continue;
+          await judgeCandidate(candidate, chat, () => { attempted += 1; });
         } catch {
           // This is a best-effort hint. A failed read or Jev call leaves the
           // normal session row and its existing settle controls alone.

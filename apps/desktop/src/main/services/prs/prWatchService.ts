@@ -469,19 +469,30 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
 
   const evaluate = async (options: { prIds?: readonly string[]; force?: boolean } = {}): Promise<void> => {
     if (disposed) return;
-    // GitHub rate-limited ADE's background reads: wait it out like the poller.
-    const pauseUntil = (await deps.getGithubBackgroundPauseUntilMs?.()) ?? 0;
-    // A dispose during that await closes the store this pass reads next.
-    if (disposed || pauseUntil > now()) return;
-    const allActive = store.list({ activeOnly: true });
+    // Check active watches and arm/pause the timer BEFORE checking the GitHub
+    // rate-limit pause, so a boot during a rate-limit window still keeps the
+    // timer armed for pre-existing watches and an idle project skips the lookup.
+    let allActive: PrChatWatchRecord[];
+    try {
+      allActive = store.list({ activeOnly: true });
+    } catch (error) {
+      // If the initial store read throws transiently, keep the timer armed so
+      // pre-existing watches retry on the next tick instead of staying dormant.
+      ensureTimerRunning();
+      throw error;
+    }
     if (allActive.length === 0) {
-      // No active watches: stop the periodic timer until a watch is armed.
       pauseTimerWhenIdle();
       return;
     }
     ensureTimerRunning();
-    const records = options.prIds
-      ? allActive.filter((record) => options.prIds!.includes(record.prId))
+    // GitHub rate-limited ADE's background reads: wait it out like the poller.
+    const pauseUntil = (await deps.getGithubBackgroundPauseUntilMs?.()) ?? 0;
+    // A dispose during that await closes the store this pass reads next.
+    if (disposed || pauseUntil > now()) return;
+    const { prIds } = options;
+    const records = prIds
+      ? allActive.filter((record) => prIds.includes(record.prId))
       : allActive;
     if (records.length === 0) return;
     const prs = new Map(prService.listAll().map((pr) => [pr.id, pr] as const));
@@ -603,8 +614,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     },
     dispose(): void {
       disposed = true;
-      if (timer) clearInterval(timer);
-      timer = null;
+      pauseTimerWhenIdle();
     },
   };
 }

@@ -27,7 +27,7 @@ export type ProcessRegistryServiceOptions = {
   role: RuntimeProcessRole;
   projectRoot?: string | null;
   /**
-   * How often we refresh our own row's `last_seen`. Defaults to 15 s. Reconcile
+   * How often we refresh our own row's `last_seen`. Defaults to 30 s. Reconcile
    * callers wait for at least one stale interval before treating a peer as
    * dead, so heartbeat cadence sets the floor on "how fast does a hung
    * sibling get cleaned up." A crashed sibling does not wait for it: its pid
@@ -111,7 +111,7 @@ export function createProcessRegistryService(options: ProcessRegistryServiceOpti
       heartbeatFailures.clear();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      // The tick runs every 15 s; a database that stays paused (its folder
+      // The tick runs every 30 s; a database that stays paused (its folder
       // moved) would log the same line forever. Log each new failure once.
       if (heartbeatFailures.repeated(message)) return;
       logger.warn("process_registry.heartbeat_failed", { pid, role, error: message });

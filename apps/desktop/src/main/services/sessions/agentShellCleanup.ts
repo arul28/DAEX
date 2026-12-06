@@ -250,6 +250,12 @@ export function createAgentShellCleanup({
     /** Deletes every due shell; returns the deleted session ids. */
     sweep(nowMs: number = Date.now()): string[] {
       if (!tableMayHaveRows) return [];
+      const hasLedgerRows = (): boolean =>
+        Boolean(db.get<{ found: number }>("select 1 as found from agent_shell_cleanup limit 1"));
+      if (!hasLedgerRows()) {
+        tableMayHaveRows = false;
+        return [];
+      }
       const rows = db.all<CandidateRow>(
         `
           select
@@ -281,19 +287,12 @@ export function createAgentShellCleanup({
         const transcriptPath = row.transcriptPath?.trim();
         if (transcriptPath) removeTranscript(transcriptPath, row.sessionId);
       }
-      // Only run the pruning write when the table actually holds rows; once
-      // confirmed empty, pause idle sweeps until the next launch writes a row.
-      const hasAny = Boolean(db.get<{ found: number }>("select 1 as found from agent_shell_cleanup limit 1"));
-      if (!hasAny) {
-        tableMayHaveRows = false;
-        return deleted;
-      }
       db.run(
         `delete from agent_shell_cleanup
           where user_input_at is not null
              or session_id not in (select id from terminal_sessions where archived_at is null)`,
       );
-      if (!db.get<{ found: number }>("select 1 as found from agent_shell_cleanup limit 1")) {
+      if (!hasLedgerRows()) {
         tableMayHaveRows = false;
       }
       return deleted;

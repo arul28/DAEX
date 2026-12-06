@@ -662,7 +662,9 @@ const activeProjectOpens = new Map<number, TrackedProjectOpen>();
 let announceProjectOpensToWatchdog: ((opens: TrackedProjectOpen[]) => void) | null = null;
 /** Pauses or resumes the sub-second event-loop delay monitor when no client is connected. */
 let setWatchdogEventLoopDelayDormant: ((dormant: boolean) => void) | null = null;
-let watchdogDormantRequested = false;
+// Start dormant until a desktop or remote client connects (`noteUserClientOpened`),
+// so a zero-client background brain does not wake every 250 ms at rest.
+let watchdogDormantRequested = true;
 
 /**
  * Pause the sub-second `monitorEventLoopDelay` timer while the brain has no
@@ -1266,7 +1268,10 @@ export function startBrainLoopWatchdog(args: {
     emitHeldLag();
     eventLoopDelay.disable();
     eventLoopDelayActive = false;
-    if (setWatchdogEventLoopDelayDormant === applyDormantState) setWatchdogEventLoopDelayDormant = null;
+    if (setWatchdogEventLoopDelayDormant === applyDormantState) {
+      setWatchdogEventLoopDelayDormant = null;
+      watchdogDormantRequested = true;
+    }
     if (announceCommandToWatchdog === announceCommand) announceCommandToWatchdog = null;
     if (announceProjectOpensToWatchdog === announceProjectOpens) announceProjectOpensToWatchdog = null;
     if (readFreezeForReply === freezeForReply) readFreezeForReply = null;

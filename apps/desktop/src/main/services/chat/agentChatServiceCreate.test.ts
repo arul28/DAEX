@@ -2163,10 +2163,9 @@ describe("createAgentChatService", () => {
     });
 
     it("does not leave a stale draft warmup behind when createSession claims the reserved id while prewarmDraft is in flight", async () => {
-      const firstClose = vi.fn();
       const liveSession = claudeSdkSession("sdk-live-race");
       vi.mocked(claudeSdkCreateSessionCompat)
-        .mockReturnValueOnce({ ...claudeSdkSession("sdk-warm-race"), close: firstClose } as any)
+        .mockReturnValueOnce(claudeSdkSession("sdk-warm-race") as any)
         .mockReturnValueOnce(liveSession as any);
 
       const events: AgentChatEventEnvelope[] = [];
