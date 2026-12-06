@@ -114,13 +114,25 @@ function KindIcon({ kind }: { kind: SearchDocKind }) {
   return <PaletteIconTile color={color}>{icon}</PaletteIconTile>;
 }
 
+// Cache the last parsed query terms so rendering a full list of result rows
+// does not re-parse the same query string on every row.
+let lastHighlightQuery = "";
+let lastHighlightTerms: readonly string[] = [];
+function cachedHighlightTerms(query: string): readonly string[] {
+  if (query !== lastHighlightQuery) {
+    lastHighlightQuery = query;
+    lastHighlightTerms = parseWorkSearchQuery(query).terms;
+  }
+  return lastHighlightTerms;
+}
+
 // Bold every bare word/phrase hit in a title. A full multi-word query is not a
 // contiguous substring when the user types the words in a different order.
 export function highlightTitle(
   title: string,
   query: string,
 ): React.ReactNode {
-  const terms = parseWorkSearchQuery(query).terms;
+  const terms = cachedHighlightTerms(query);
   if (terms.length === 0) return title;
   const lowerTitle = title.toLowerCase();
   const ranges: Array<{ start: number; end: number }> = [];
@@ -337,11 +349,11 @@ export type UseUniversalSearchResult = {
  */
 function withIndexedLaneName(
   item: SearchResultItem,
-  mentions: readonly LaneMention[],
+  byLaneId: ReadonlyMap<string, LaneMention>,
   byPr: ReadonlyMap<number, readonly LaneMention[]>,
 ): SearchResultItem {
-  if (item.laneName || mentions.length === 0) return item;
-  const own = item.laneId ? mentions.find((mention) => mention.laneId === item.laneId) : undefined;
+  if (item.laneName || (byLaneId.size === 0 && byPr.size === 0)) return item;
+  const own = item.laneId ? byLaneId.get(item.laneId) : undefined;
   if (own) return { ...item, laneName: own.laneName };
   if (item.kind !== "pr") return item;
   const parsed = parseDeeplink(item.deepLink);
@@ -483,9 +495,13 @@ export function useUniversalSearch(
   // fixed section order, carrying the pre-limit total for the "show more" copy.
   const sections = useMemo<EntitySection[]>(() => {
     if (!results || results.length === 0) return [];
+    const byLaneId = new Map<string, LaneMention>();
+    for (const mention of laneMentions.mentions) {
+      if (!byLaneId.has(mention.laneId)) byLaneId.set(mention.laneId, mention);
+    }
     const byKind = new Map<SearchDocKind, SearchResultItem[]>();
     for (const found of results) {
-      const item = withIndexedLaneName(found, laneMentions.mentions, laneMentions.byPr);
+      const item = withIndexedLaneName(found, byLaneId, laneMentions.byPr);
       // Work owns chat/terminal result presentation. Keeping these rows in the
       // generic entity sections made content hits appear below commands and
       // created a second copy of a cached Work row.

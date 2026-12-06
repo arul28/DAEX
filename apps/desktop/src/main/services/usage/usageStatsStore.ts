@@ -530,8 +530,10 @@ export function collectAdeDatabaseUsageStats(
     chat_session_id: string | null;
     started_at: string;
     ended_at: string | null;
+    active_date: string | null;
   }>(db, `
-    select id, lane_id, tool_type, resume_metadata_json, chat_session_id, started_at, ended_at
+    select id, lane_id, tool_type, resume_metadata_json, chat_session_id, started_at, ended_at,
+           date(started_at, 'localtime') active_date
       from terminal_sessions
      where ${sessionRange.sql}
   `, sessionRange.params);
@@ -540,32 +542,18 @@ export function collectAdeDatabaseUsageStats(
     lane_id: string;
     lane_name: string | null;
     started_at: string;
+    active_date: string | null;
     files_changed: number;
     insertions: number;
     deletions: number;
   }>(db, `
     select d.lane_id, l.name lane_name, d.started_at,
+           date(d.started_at, 'localtime') active_date,
            d.files_changed, d.insertions, d.deletions
       from session_deltas d
       left join lanes l on l.id = d.lane_id
      where ${deltaRange.sql}
   `, deltaRange.params);
-
-  const clientRows = safeAll<{
-    client_surface: AdeUsageClientSurface;
-    interactions: number;
-    active_days: number;
-    sessions: number;
-    last_active_at: string | null;
-  }>(db, `
-    select client_surface, count(*) interactions,
-           count(distinct date(occurred_at, 'localtime')) active_days,
-           count(distinct session_id) sessions,
-           max(occurred_at) last_active_at
-      from usage_events
-     where ${eventRange.sql}
-     group by client_surface
-  `, eventRange.params);
 
   const clientDailyRows = safeAll<{
     active_date: string | null;
@@ -584,46 +572,201 @@ export function collectAdeDatabaseUsageStats(
       )
      group by active_date, client_surface
   `, [...eventRange.params, DAILY_BUCKET_SCAN_MAX_ROWS]);
+  const clientDailyScanCount = clientDailyRows.reduce(
+    (sum, row) => sum + int(row.interactions),
+    0,
+  );
+  const clientDailyCapped = clientDailyScanCount >= DAILY_BUCKET_SCAN_MAX_ROWS;
 
-  // Summary day counts and streaks must not depend on the capped chart scans
-  // below. This query returns at most one row per local calendar day even when
-  // the underlying event tables contain millions of rows.
-  const activeDateRows = safeAll<{ active_date: string }>(db, `
-    select active_date
-      from (
-        select date(timestamp, 'localtime') active_date
-          from ai_usage_log
-         where ${aiRange.sql}
-           and (coalesce(input_tokens, 0) > 0 or coalesce(output_tokens, 0) > 0)
-        union
-        select date(started_at, 'localtime') active_date
-          from terminal_sessions
-         where ${sessionRange.sql}
-        union
-        select date(d.started_at, 'localtime') active_date
-          from session_deltas d
-         where ${deltaRange.sql}
-           and (coalesce(d.insertions, 0) > 0 or coalesce(d.deletions, 0) > 0 or coalesce(d.files_changed, 0) > 0)
-        union
-        select date(occurred_at, 'localtime') active_date
+  // When `clientDailyRows` scanned every row in range (not capped), per-client
+  // active days is already the number of distinct non-null days per surface in
+  // `clientDailyRows`, avoiding a redundant `date(occurred_at, 'localtime')` +
+  // temp-B-tree `count(distinct ...)` pass across `usage_events`.
+  const clientRows = clientDailyScanCount === 0
+    ? []
+    : safeAll<{
+        client_surface: AdeUsageClientSurface;
+        interactions: number;
+        active_days?: number;
+        sessions: number;
+        last_active_at: string | null;
+      }>(db, clientDailyCapped ? `
+        select client_surface, count(*) interactions,
+               count(distinct date(occurred_at, 'localtime')) active_days,
+               count(distinct session_id) sessions,
+               max(occurred_at) last_active_at
           from usage_events
          where ${eventRange.sql}
-        union
-        select date(started_at, 'localtime') active_date
+         group by client_surface
+      ` : `
+        select client_surface, count(*) interactions,
+               count(distinct session_id) sessions,
+               max(occurred_at) last_active_at
+          from usage_events
+         where ${eventRange.sql}
+         group by client_surface
+      `, eventRange.params);
+
+  const clientActiveDaysBySurface = new Map<string, Set<string>>();
+  if (!clientDailyCapped) {
+    for (const row of clientDailyRows) {
+      if (!row.active_date) continue;
+      let days = clientActiveDaysBySurface.get(row.client_surface);
+      if (!days) {
+        days = new Set<string>();
+        clientActiveDaysBySurface.set(row.client_surface, days);
+      }
+      days.add(row.active_date);
+    }
+  }
+
+  const interactionRows = clientDailyScanCount === 0
+    ? []
+    : safeAll<{ action: string; count: number }>(db, `
+        select action, count(*) count
+          from usage_events
+         where ${eventRange.sql}
+         group by action
+      `, eventRange.params);
+
+  const operationRows = safeAll<{ kind: string; count: number }>(db, `
+    select kind, count(*) count
+      from operations
+     where ${operationRange.sql}
+       and status = 'succeeded'
+       and kind in ('git_commit', 'git_push', 'pr_land', 'git_pull', 'git_sync_merge', 'git_sync_rebase', 'lane_delete')
+     group by kind
+  `, operationRange.params);
+  const operationCounts = new Map(operationRows.map((row) => [row.kind, int(row.count)]));
+  const operationDailyRows = safeAll<{
+    active_date: string | null;
+    kind: string;
+    operations: number;
+  }>(db, `
+    select date(started_at, 'localtime') active_date,
+           kind,
+           count(*) operations
+      from (
+        select started_at, kind
           from operations
          where ${operationRange.sql}
            and status = 'succeeded'
            and kind in ('git_commit', 'pr_land')
+         order by started_at desc
+         limit ?
       )
-     where active_date is not null
-     order by active_date
-  `, [
-    ...aiRange.params,
-    ...sessionRange.params,
-    ...deltaRange.params,
-    ...eventRange.params,
-    ...operationRange.params,
-  ]);
+     group by active_date, kind
+  `, [...operationRange.params, DAILY_BUCKET_SCAN_MAX_ROWS]);
+  const operationDailyScanCount = operationDailyRows.reduce(
+    (sum, row) => sum + int(row.operations),
+    0,
+  );
+  const operationDailyCapped = operationDailyScanCount >= DAILY_BUCKET_SCAN_MAX_ROWS;
+
+  // Grouped by provider as well as day. The daily chart plots one series per
+  // provider, and these rows are what fills a day the provider ledgers could
+  // not see; without the provider column that fill would raise the day's total
+  // while contributing to no series, so the bars would not add up to the line.
+  const aiDailyRows = safeAll<{
+    active_date: string | null;
+    provider: string | null;
+    input_tokens: number;
+    output_tokens: number;
+    duration_ms: number;
+    calls: number;
+    has_tokens?: number;
+  }>(db, `
+    select date(timestamp, 'localtime') active_date,
+           provider,
+           sum(max(0, cast(coalesce(input_tokens, 0) as integer))) input_tokens,
+           sum(max(0, cast(coalesce(output_tokens, 0) as integer))) output_tokens,
+           sum(max(0, cast(coalesce(duration_ms, 0) as integer))) duration_ms,
+           count(*) calls,
+           max(case when coalesce(input_tokens, 0) > 0 or coalesce(output_tokens, 0) > 0 then 1 else 0 end) has_tokens
+      from (
+        select timestamp, provider, input_tokens, output_tokens, duration_ms
+          from ai_usage_log
+         where ${aiRange.sql}
+         order by timestamp desc
+         limit ?
+      )
+     group by active_date, provider
+  `, [...aiRange.params, DAILY_BUCKET_SCAN_MAX_ROWS]);
+  const aiDailyScanCount = aiDailyRows.reduce(
+    (sum, row) => sum + int(row.calls),
+    0,
+  );
+  const aiDailyCapped = aiDailyScanCount >= DAILY_BUCKET_SCAN_MAX_ROWS;
+
+  // Summary day counts and streaks must not depend on the capped chart scans.
+  // When none of the three daily scans hit the cap, every active day across all
+  // five tables is already present in the rows fetched above (using SQLite's
+  // exact `date(..., 'localtime')`), so we can avoid a redundant 5-table UNION.
+  let activeDateRows: Array<{ active_date: string }>;
+  if (!clientDailyCapped && !operationDailyCapped && !aiDailyCapped) {
+    const activeSet = new Set<string>();
+    for (const row of aiDailyRows) {
+      const hasTokens = row.has_tokens !== undefined
+        ? int(row.has_tokens) > 0
+        : (int(row.input_tokens) > 0 || int(row.output_tokens) > 0);
+      if (row.active_date && hasTokens) activeSet.add(row.active_date);
+    }
+    for (const row of sessionRows) {
+      if (row.active_date) activeSet.add(row.active_date);
+    }
+    for (const row of deltaRows) {
+      if (
+        row.active_date
+        && (int(row.insertions) > 0 || int(row.deletions) > 0 || int(row.files_changed) > 0)
+      ) {
+        activeSet.add(row.active_date);
+      }
+    }
+    for (const row of clientDailyRows) {
+      if (row.active_date) activeSet.add(row.active_date);
+    }
+    for (const row of operationDailyRows) {
+      if (row.active_date) activeSet.add(row.active_date);
+    }
+    activeDateRows = [...activeSet].sort().map((active_date) => ({ active_date }));
+  } else {
+    activeDateRows = safeAll<{ active_date: string }>(db, `
+      select active_date
+        from (
+          select date(timestamp, 'localtime') active_date
+            from ai_usage_log
+           where ${aiRange.sql}
+             and (coalesce(input_tokens, 0) > 0 or coalesce(output_tokens, 0) > 0)
+          union
+          select date(started_at, 'localtime') active_date
+            from terminal_sessions
+           where ${sessionRange.sql}
+          union
+          select date(d.started_at, 'localtime') active_date
+            from session_deltas d
+           where ${deltaRange.sql}
+             and (coalesce(d.insertions, 0) > 0 or coalesce(d.deletions, 0) > 0 or coalesce(d.files_changed, 0) > 0)
+          union
+          select date(occurred_at, 'localtime') active_date
+            from usage_events
+           where ${eventRange.sql}
+          union
+          select date(started_at, 'localtime') active_date
+            from operations
+           where ${operationRange.sql}
+             and status = 'succeeded'
+             and kind in ('git_commit', 'pr_land')
+        )
+       where active_date is not null
+       order by active_date
+    `, [
+      ...aiRange.params,
+      ...sessionRange.params,
+      ...deltaRange.params,
+      ...eventRange.params,
+      ...operationRange.params,
+    ]);
+  }
 
   // Streaks are a lifetime property of the account, not of the selected
   // window. Deriving them from the range-filtered rows above capped them at
@@ -671,41 +814,6 @@ export function collectAdeDatabaseUsageStats(
     streakCaches.set(db, { key: streakCacheKey, expiresAtMs: nowMs + STREAK_CACHE_TTL_MS, dates: streakDates });
   }
 
-  const interactionRows = safeAll<{ action: string; count: number }>(db, `
-    select action, count(*) count
-      from usage_events
-     where ${eventRange.sql}
-     group by action
-  `, eventRange.params);
-
-  const operationRows = safeAll<{ kind: string; count: number }>(db, `
-    select kind, count(*) count
-      from operations
-     where ${operationRange.sql}
-       and status = 'succeeded'
-       and kind in ('git_commit', 'git_push', 'pr_land', 'git_pull', 'git_sync_merge', 'git_sync_rebase', 'lane_delete')
-     group by kind
-  `, operationRange.params);
-  const operationDailyRows = safeAll<{
-    active_date: string | null;
-    kind: string;
-    operations: number;
-  }>(db, `
-    select date(started_at, 'localtime') active_date,
-           kind,
-           count(*) operations
-      from (
-        select started_at, kind
-          from operations
-         where ${operationRange.sql}
-           and status = 'succeeded'
-           and kind in ('git_commit', 'pr_land')
-         order by started_at desc
-         limit ?
-      )
-     group by active_date, kind
-  `, [...operationRange.params, DAILY_BUCKET_SCAN_MAX_ROWS]);
-  const operationCounts = new Map(operationRows.map((row) => [row.kind, int(row.count)]));
   const activityCounts = new Map(interactionRows.map((row) => [row.action, int(row.count)]));
   const operationActivityNames: Record<string, string> = {
     git_commit: "git.commit",
@@ -873,45 +981,6 @@ export function collectAdeDatabaseUsageStats(
     daily.set(date, existing);
     return existing;
   };
-  // Grouped by provider as well as day. The daily chart plots one series per
-  // provider, and these rows are what fills a day the provider ledgers could
-  // not see; without the provider column that fill would raise the day's total
-  // while contributing to no series, so the bars would not add up to the line.
-  const aiDailyRows = safeAll<{
-    active_date: string | null;
-    provider: string | null;
-    input_tokens: number;
-    output_tokens: number;
-    duration_ms: number;
-    calls: number;
-  }>(db, `
-    select date(timestamp, 'localtime') active_date,
-           provider,
-           sum(max(0, cast(coalesce(input_tokens, 0) as integer))) input_tokens,
-           sum(max(0, cast(coalesce(output_tokens, 0) as integer))) output_tokens,
-           sum(max(0, cast(coalesce(duration_ms, 0) as integer))) duration_ms,
-           count(*) calls
-      from (
-        select timestamp, provider, input_tokens, output_tokens, duration_ms
-          from ai_usage_log
-         where ${aiRange.sql}
-         order by timestamp desc
-         limit ?
-      )
-     group by active_date, provider
-  `, [...aiRange.params, DAILY_BUCKET_SCAN_MAX_ROWS]);
-  const clientDailyScanCount = clientDailyRows.reduce(
-    (sum, row) => sum + int(row.interactions),
-    0,
-  );
-  const operationDailyScanCount = operationDailyRows.reduce(
-    (sum, row) => sum + int(row.operations),
-    0,
-  );
-  const aiDailyScanCount = aiDailyRows.reduce(
-    (sum, row) => sum + int(row.calls),
-    0,
-  );
   const cappedDailySources = [
     clientDailyScanCount === DAILY_BUCKET_SCAN_MAX_ROWS ? "usage_events" : null,
     operationDailyScanCount === DAILY_BUCKET_SCAN_MAX_ROWS ? "operations" : null,
@@ -1022,7 +1091,9 @@ export function collectAdeDatabaseUsageStats(
     .map((row) => ({
       client: row.client_surface,
       interactions: int(row.interactions),
-      activeDays: int(row.active_days),
+      activeDays: clientDailyCapped
+        ? int(row.active_days)
+        : (clientActiveDaysBySurface.get(row.client_surface)?.size ?? 0),
       sessions: int(row.sessions),
       lastActiveAt: row.last_active_at,
     }))

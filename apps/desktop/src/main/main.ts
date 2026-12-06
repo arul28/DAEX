@@ -177,7 +177,7 @@ import {
   windowsTitleBarOverlay,
   type WindowsTitleBarOverlayTheme,
 } from "./windowAppearance";
-import { openKvDb } from "./services/state/kvDb";
+import type { openKvDb } from "./services/state/kvDb";
 import { createRegisteredSyncPeerGate } from "./services/state/syncPeerCompactionGate";
 import { ensureAdeDirs } from "./services/state/projectState";
 import {
@@ -196,29 +196,10 @@ import {
   trackMainWindowState,
   type MainWindowState,
 } from "./services/state/mainWindowState";
-import { createLaneService, type LaneDeleteTeardownDeps } from "./services/lanes/laneService";
-import { createLaneEnvironmentService } from "./services/lanes/laneEnvironmentService";
-import { createLaneTemplateService } from "./services/lanes/laneTemplateService";
-import { createProjectNewLaneSettings } from "./services/lanes/newLaneSettingsStore";
-import { runDefaultLaneEnvironmentSetup } from "./services/lanes/laneEnvironmentSetup";
-import { createLaneWorktreeLockService } from "./services/lanes/laneWorktreeLockService";
-import { createPortAllocationService } from "./services/lanes/portAllocationService";
-import { createLaneProxyService } from "./services/lanes/laneProxyService";
+import type { createLaneService, LaneDeleteTeardownDeps } from "./services/lanes/laneService";
 import { createProxyService, type ProxyService } from "../../../ade-cli/src/services/proxy/proxyService";
 import { setHarnessProxyStarter } from "./services/chat/harnessLaunchPrepare";
-import {
-  releaseLaneRuntimeResources,
-  teardownArchivedLaneEnvironment,
-} from "./services/lanes/laneRuntimeLifecycle";
-import { createOAuthRedirectService } from "./services/lanes/oauthRedirectService";
-import { createRuntimeDiagnosticsService } from "./services/lanes/runtimeDiagnosticsService";
-import {
-  createSessionService,
-  STALE_RUNNING_SESSION_RESCAN_DELAY_MS,
-} from "./services/sessions/sessionService";
-import { createLateBoundSettle, createSettleWiring } from "./services/sessions/settleWiring";
 import { configureAppChromeUserAgentFallback } from "./services/builtInBrowser/builtInBrowserChromeIdentity";
-import { createSessionDeltaService } from "./services/sessions/sessionDeltaService";
 import { terminalShellPreferenceStoreFor } from "./services/pty/terminalShells";
 import { createSupervisedPtyLoader } from "./services/pty/supervisedPtyHost";
 import {
@@ -237,24 +218,13 @@ import {
 } from "./services/appControl/appControlFrameSubscriptions";
 import { appControlFrameEventLaneId } from "../shared/appControlFrameDemand";
 import { createProcessRegistryService } from "./services/runtime/processRegistryService";
-import { createDiffService } from "./services/diffs/diffService";
 import { createExternalFilesWorkspaceRegistry, createFileService, type FileServiceLaneAdapter } from "./services/files/fileService";
-import { createConflictService } from "./services/conflicts/conflictService";
-import { createDiskPressureMonitor } from "./services/storage/diskPressure";
-import { createStorageInsightsService } from "./services/storage/storageInsightsService";
-import {
-  createProjectHealthService,
-  createProjectHealthTurnStateReader,
-} from "../../../ade-cli/src/services/projects/projectHealth/projectHealthService";
+import type { createConflictService } from "./services/conflicts/conflictService";
 import { recoverOrphanedAdeAgentProcesses } from "./services/processes/orphanedAgentProcessReaper";
-import { createTestService } from "./services/tests/testService";
-import { createOperationService } from "./services/history/operationService";
-import { createGitOperationsService } from "./services/git/gitOperationsService";
+import type { createTestService } from "./services/tests/testService";
+import type { createGitOperationsService } from "./services/git/gitOperationsService";
 import { readHeadShaViaFs } from "./services/git/gitHeadFs";
-import { createProjectSearchService } from "./services/search/searchServiceWiring";
 import type { SearchService } from "./services/search/searchService";
-import { createExternalSessionsService } from "./services/externalSessions/externalSessionsService";
-import { chatImportedRefsProvider } from "./services/externalSessions/liveChatProviderRefs";
 import {
   GitUntrustedFolderError,
   gitOwnershipReason,
@@ -268,7 +238,6 @@ import { createJobEngine } from "./services/jobs/jobEngine";
 import { createTranscriptionService } from "./services/transcription/transcriptionService";
 import { installEditableContextMenu } from "./editorContextMenu";
 import { createAppCommandSender } from "./appCommandDispatch";
-import { createAiIntegrationService } from "./services/ai/aiIntegrationService";
 import {
   augmentProcessPathWithShellAndKnownCliDirs,
   getPathEnvValue,
@@ -291,16 +260,10 @@ import { createGithubService } from "./services/github/githubService";
 import { createProjectScaffoldService } from "./services/projects/projectScaffoldService";
 import { createProjectTabDragService } from "./services/projects/projectTabDragService";
 import { consumeFirstOpenStabilityMarker } from "./services/projects/projectLocalDatabase";
-import { createPrService } from "./services/prs/prService";
+import type { createPrService } from "./services/prs/prService";
 import { uploadHostedPrProofFile } from "./services/prs/prBodyProofStaging";
-import { createPrPollingService } from "./services/prs/prPollingService";
-import { createPrWatchService } from "./services/prs/prWatchService";
+import type { createPrPollingService } from "./services/prs/prPollingService";
 import { createTerminalWatchService } from "./services/pty/terminalWatchService";
-import { createPrShellLinkWatcher, shellPrBodyRepairVia } from "./services/prs/prShellLinkWatcher";
-import { chatLivenessReader, createPrMergeAutoSettlementService } from "./services/prs/prMergeAutoSettlementService";
-import {
-  emitPrCardsForChange,
-} from "./services/prs/prChatCards";
 import { openExternalUrl } from "./services/shared/externalLinks";
 import { armLaunchQuiet } from "./services/shared/launchQuiet";
 import {
@@ -490,28 +453,12 @@ import { createAdeCliService } from "./services/cli/adeCliService";
 import { runAdeCliAutoInstall } from "./services/cli/adeCliAutoInstall";
 import { createDevToolsService } from "./services/devTools/devToolsService";
 import { createOnboardingService } from "./services/onboarding/onboardingService";
-import { createAutomationService, dispatchLaneAutomation } from "./services/automations/automationService";
-import { createAutomationPlannerService } from "./services/automations/automationPlannerService";
-import { createAutomationSecretService } from "./services/automations/automationSecretService";
+import type { createAutomationService } from "./services/automations/automationService";
 import { createProjectSecretService } from "./services/secrets/projectSecretService";
 import { sameRepository } from "../shared/repositoryAliases";
 import { initApiKeyStore, saveOfferedApiKey } from "./services/ai/apiKeyStore";
-import { createAutomationIngressService, createKvIngressCursorStore } from "./services/automations/automationIngressService";
-import { createLinearAccessTokenGetter, createLinearIngressService } from "./services/automations/linearIngressService";
-import { buildLinearAutomationDispatches } from "./services/automations/linearAutomationDispatch";
-import { createCursorCloudIngressService } from "./services/automations/cursorCloudIngressService";
-import { createCursorCloudFleetService } from "./services/chat/cursorCloudFleetService";
-import { createCloudAgentsServiceFromHost } from "./services/chat/cloudAgentsService";
-import { resolveDevinCloudBinary } from "./services/chat/devinCloudBinary";
-import { buildCursorCloudAutomationDispatches } from "./services/automations/cursorCloudAutomationDispatch";
-import { openCursorCloudCredentialStore } from "./services/chat/cursorCloudCreateOptions";
-import { createGithubPollingService } from "./services/automations/githubPollingService";
-import {
-  createAutomationAdeActionLookup,
-  flushStagedBoardMoves,
-  getAdeActionDomainServices,
-  requestSessionAttentionForRuntime,
-} from "./services/adeActions/registry";
+import type { createAutomationIngressService } from "./services/automations/automationIngressService";
+import { flushStagedBoardMoves } from "./services/adeActions/sessionBoardMove";
 import {
   createUsageTrackingService,
   isUsageSnapshot,
@@ -529,8 +476,6 @@ import {
   markMachineTrustResetComplete,
   runMachineTrustResetMigration,
 } from "./services/runtime/machineTrustResetMigration";
-import { createCtoStateService } from "./services/cto/ctoStateService";
-import { createCtoMemoryService } from "./services/cto/ctoMemoryService";
 import { isTerminalSessionDone, sessionRestedAt } from "../shared/types/sessions";
 import { getSessionWithChatProjection } from "./services/sessions/chatSessionProjection";
 import { createLinearCredentialService } from "./services/cto/linearCredentialService";
@@ -595,7 +540,7 @@ import { createDesktopAppSettings } from "./services/settings/desktopAppSettings
 import { renderScenePreview } from "./services/scenes/scenePreviewRenderer";
 import { configureBuiltInBrowserWebAuthn, openBuiltInBrowserSession } from "./services/builtInBrowser/builtInBrowserWebAuthn";
 import { LocalRuntimeConnectionPool } from "./services/localRuntime/localRuntimeConnectionPool";
-import { createSyncService } from "./services/sync/syncService";
+import type { createSyncService } from "./services/sync/syncService";
 import {
   blockPackagedLaunchForCrossChannelSyncConflict,
   startCrossChannelSyncHostConflictCheck,
@@ -649,7 +594,6 @@ import { DEFAULT_RELEASE_REPOSITORY } from "./services/updates/autoUpdateVersion
 import { cleanupStaleTempArtifacts } from "./services/runtime/tempCleanupService";
 import type { Logger } from "./services/logging/logger";
 import { resolveDesktopUserDataPath, resolveElectronAppDataPath } from "./desktopUserDataPath";
-import { createWebhookRemoteSource } from "./services/automations/webhookAutomationFactory";
 import { currentProjectAdeDir, resolveDefaultAdeHome, resolveProjectAdeDir } from "../shared/adeDirNames";
 
 /**
@@ -881,17 +825,20 @@ function resolveAutoUpdaterCacheDir(): string {
  */
 function fixElectronShellPath(): void {
   // The shells' answers from the last launch are used at once, and refreshed
-  // in the background: a login and an interactive shell no longer run before
-  // the first window (only the first launch, with nothing saved, waits).
+  // in the background; on a first launch with nothing saved yet, apply the
+  // inherited PATH + known CLI dirs immediately and run the login/interactive
+  // shell probes asynchronously so Electron startup never blocks on `.zshrc`
+  // before creating the first window.
   const cacheFile = path.join(app.getPath("userData"), SHELL_PATH_CACHE_FILE);
   primeShellPathCache(readSavedShellPaths(cacheFile));
   const launchEnv = { ...process.env };
   const appliedShellConfigEnv: ShellConfigEnv = {};
-  const apply = (): void => {
+  const apply = (nonBlocking: boolean): void => {
     const nextPath = augmentProcessPathWithShellAndKnownCliDirs({
       env: launchEnv,
       includeInteractiveShell: true,
       timeoutMs: 1_500,
+      nonBlocking,
     });
     if (nextPath) {
       // Use setPathEnvValue so Windows processes inheriting a `Path` key collapse
@@ -908,13 +855,12 @@ function fixElectronShellPath(): void {
       applied: appliedShellConfigEnv,
     });
   };
-  apply();
-  saveShellPaths(cacheFile);
+  apply(true);
   onShellPathRefreshed(() => {
     // Directories added to PATH since launch (an ADE CLI bin dir, say) stay:
     // the refreshed shell answer goes first, the current entries after it.
     const current = getPathEnvValue(process.env);
-    apply();
+    apply(true);
     setPathEnvValue(process.env, mergePathEntries(getPathEnvValue(process.env), current));
     saveShellPaths(cacheFile);
   });
@@ -1277,6 +1223,31 @@ function adeWindowWebPreferences(): WebPreferences {
   };
 }
 
+let cachedNonMacWindowIcon: Electron.NativeImage | null = null;
+function resolveWindowIcon(isDev: boolean): Electron.NativeImage | undefined {
+  // macOS ignores BrowserWindow's `icon` option (the app bundle / dock owns
+  // the icon), so skip synchronous disk stats and 1024x1024 PNG decoding there.
+  if (process.platform === "darwin") return undefined;
+  if (cachedNonMacWindowIcon) return cachedNonMacWindowIcon;
+  const iconDir = path.join(__dirname, "../../build");
+  const icoPath = path.join(iconDir, "icon.ico");
+  const pngPath = path.join(iconDir, "icon.png");
+  const devPngPath = path.join(iconDir, "icon.dev.png");
+  const icnsPath = path.join(iconDir, "icon.icns");
+  if (isDev && fs.existsSync(devPngPath)) {
+    cachedNonMacWindowIcon = nativeImage.createFromPath(devPngPath);
+  } else if (process.platform === "win32" && fs.existsSync(icoPath)) {
+    cachedNonMacWindowIcon = nativeImage.createFromPath(icoPath);
+  } else if (fs.existsSync(pngPath)) {
+    cachedNonMacWindowIcon = nativeImage.createFromPath(pngPath);
+  } else if (fs.existsSync(icnsPath)) {
+    cachedNonMacWindowIcon = nativeImage.createFromPath(icnsPath);
+  } else {
+    cachedNonMacWindowIcon = nativeImage.createEmpty();
+  }
+  return cachedNonMacWindowIcon;
+}
+
 async function createWindow(args: {
   logger?: Logger;
   /**
@@ -1310,27 +1281,11 @@ async function createWindow(args: {
    */
   hidden?: boolean;
 } = {}): Promise<BrowserWindow> {
-  // Load the app icon from the build directory. In dev (`npm run dev` sets
-  // VITE_DEV_SERVER_URL) prefer the inverted icon so the dock/window icon makes
-  // it obvious at a glance that this is a dev build, not the installed app.
-  const iconDir = path.join(__dirname, "../../build");
-  const icoPath = path.join(iconDir, "icon.ico");
-  const pngPath = path.join(iconDir, "icon.png");
-  const devPngPath = path.join(iconDir, "icon.dev.png");
-  const icnsPath = path.join(iconDir, "icon.icns");
+  // Load the app icon from the build directory on Windows/Linux (macOS ignores
+  // BrowserWindow's icon option). Cached across windows so multi-window opens
+  // do not re-stat or re-decode the image.
   const isDev = !!process.env.VITE_DEV_SERVER_URL;
-  let icon: Electron.NativeImage;
-  if (isDev && fs.existsSync(devPngPath)) {
-    icon = nativeImage.createFromPath(devPngPath);
-  } else if (process.platform === "win32" && fs.existsSync(icoPath)) {
-    icon = nativeImage.createFromPath(icoPath);
-  } else if (fs.existsSync(pngPath)) {
-    icon = nativeImage.createFromPath(pngPath);
-  } else if (fs.existsSync(icnsPath)) {
-    icon = nativeImage.createFromPath(icnsPath);
-  } else {
-    icon = nativeImage.createEmpty();
-  }
+  const icon = resolveWindowIcon(isDev);
 
   const defaultWindowBounds = isDev
     ? { width: 1460, height: 880 }
@@ -1365,7 +1320,7 @@ async function createWindow(args: {
     ...(args.bounds || args.hidden ? { show: false } : {}),
     ...(restoredBounds && restoreState?.fullScreen && !args.hidden ? { fullscreen: true } : {}),
     minWidth: MIN_WINDOW_WIDTH,
-    icon,
+    ...(icon ? { icon } : {}),
     ...windowChromeOptions(process.platform),
     // Match renderer dark theme to avoid a flash on load.
     backgroundColor: ADE_WINDOW_BACKGROUND_COLOR,
@@ -4840,12 +4795,124 @@ app.whenReady().then(async () => {
       listMachineProviderAccountChatLoad,
       writeSessionLinearIssueContextFile,
     } = await import("./services/chat/agentChatService");
-    // The same for these: each module starts work at load (headless xterm,
-    // zod's locales, the RPC server's tables) that only this runtime uses.
-    const [{ createPtyService }, { createProjectConfigService }, { createAdeRpcRequestHandler }] = await Promise.all([
+    // The same for these: each module starts work at load or pulls in heavy
+    // brain-only service graphs (headless xterm, zod's locales, RPC/sync/action
+    // registries, external session discovery, automation ingress, SQLite/PRs/lanes)
+    // that only the in-process project runtime uses.
+    const [
+      { createPtyService },
+      { createProjectConfigService },
+      { createAdeRpcRequestHandler },
+      {
+        createAutomationAdeActionLookup,
+        getAdeActionDomainServices,
+        requestSessionAttentionForRuntime,
+      },
+      { createSyncService },
+      { openKvDb },
+      { createLaneService },
+      { createLaneEnvironmentService },
+      { createLaneTemplateService },
+      { createProjectNewLaneSettings },
+      { runDefaultLaneEnvironmentSetup },
+      { createLaneWorktreeLockService },
+      { createPortAllocationService },
+      { createLaneProxyService },
+      { releaseLaneRuntimeResources, teardownArchivedLaneEnvironment },
+      { createOAuthRedirectService },
+      { createRuntimeDiagnosticsService },
+      { createSessionService, STALE_RUNNING_SESSION_RESCAN_DELAY_MS },
+      { createLateBoundSettle, createSettleWiring },
+      { createSessionDeltaService },
+      { createDiffService },
+      { createConflictService },
+      { createDiskPressureMonitor },
+      { createStorageInsightsService },
+      { createProjectHealthService, createProjectHealthTurnStateReader },
+      { createTestService },
+      { createOperationService },
+      { createGitOperationsService },
+      { createProjectSearchService },
+      { createExternalSessionsService },
+      { chatImportedRefsProvider },
+      { createAiIntegrationService },
+      { createPrService },
+      { createPrPollingService },
+      { createPrWatchService },
+      { createPrShellLinkWatcher, shellPrBodyRepairVia },
+      { chatLivenessReader, createPrMergeAutoSettlementService },
+      { emitPrCardsForChange },
+      { createAutomationService, dispatchLaneAutomation },
+      { createAutomationPlannerService },
+      { createAutomationSecretService },
+      { createAutomationIngressService, createKvIngressCursorStore },
+      { createLinearAccessTokenGetter, createLinearIngressService },
+      { buildLinearAutomationDispatches },
+      { createCursorCloudIngressService },
+      { createCursorCloudFleetService },
+      { createCloudAgentsServiceFromHost },
+      { resolveDevinCloudBinary },
+      { buildCursorCloudAutomationDispatches },
+      { openCursorCloudCredentialStore },
+      { createGithubPollingService },
+      { createWebhookRemoteSource },
+      { createCtoStateService },
+      { createCtoMemoryService },
+    ] = await Promise.all([
       import("./services/pty/ptyService"),
       import("./services/config/projectConfigService"),
       import("../../../ade-cli/src/adeRpcServer"),
+      import("./services/adeActions/registry"),
+      import("./services/sync/syncService"),
+      import("./services/state/kvDb"),
+      import("./services/lanes/laneService"),
+      import("./services/lanes/laneEnvironmentService"),
+      import("./services/lanes/laneTemplateService"),
+      import("./services/lanes/newLaneSettingsStore"),
+      import("./services/lanes/laneEnvironmentSetup"),
+      import("./services/lanes/laneWorktreeLockService"),
+      import("./services/lanes/portAllocationService"),
+      import("./services/lanes/laneProxyService"),
+      import("./services/lanes/laneRuntimeLifecycle"),
+      import("./services/lanes/oauthRedirectService"),
+      import("./services/lanes/runtimeDiagnosticsService"),
+      import("./services/sessions/sessionService"),
+      import("./services/sessions/settleWiring"),
+      import("./services/sessions/sessionDeltaService"),
+      import("./services/diffs/diffService"),
+      import("./services/conflicts/conflictService"),
+      import("./services/storage/diskPressure"),
+      import("./services/storage/storageInsightsService"),
+      import("../../../ade-cli/src/services/projects/projectHealth/projectHealthService"),
+      import("./services/tests/testService"),
+      import("./services/history/operationService"),
+      import("./services/git/gitOperationsService"),
+      import("./services/search/searchServiceWiring"),
+      import("./services/externalSessions/externalSessionsService"),
+      import("./services/externalSessions/liveChatProviderRefs"),
+      import("./services/ai/aiIntegrationService"),
+      import("./services/prs/prService"),
+      import("./services/prs/prPollingService"),
+      import("./services/prs/prWatchService"),
+      import("./services/prs/prShellLinkWatcher"),
+      import("./services/prs/prMergeAutoSettlementService"),
+      import("./services/prs/prChatCards"),
+      import("./services/automations/automationService"),
+      import("./services/automations/automationPlannerService"),
+      import("./services/automations/automationSecretService"),
+      import("./services/automations/automationIngressService"),
+      import("./services/automations/linearIngressService"),
+      import("./services/automations/linearAutomationDispatch"),
+      import("./services/automations/cursorCloudIngressService"),
+      import("./services/chat/cursorCloudFleetService"),
+      import("./services/chat/cloudAgentsService"),
+      import("./services/chat/devinCloudBinary"),
+      import("./services/automations/cursorCloudAutomationDispatch"),
+      import("./services/chat/cursorCloudCreateOptions"),
+      import("./services/automations/githubPollingService"),
+      import("./services/automations/webhookAutomationFactory"),
+      import("./services/cto/ctoStateService"),
+      import("./services/cto/ctoMemoryService"),
     ]);
     // The .ade directory may exist from git (shared scaffold files like ade.yaml),
     // but the db is gitignored and machine-local. A missing db, or a scaffold

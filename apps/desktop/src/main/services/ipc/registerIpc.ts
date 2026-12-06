@@ -1154,7 +1154,12 @@ import type { CursorCloudIngressService } from "../automations/cursorCloudIngres
 import type { CursorCloudFleetService } from "../chat/cursorCloudFleetService";
 import type { CloudAgentsService } from "../chat/cloudAgentsService";
 import type { createGithubPollingService } from "../automations/githubPollingService";
-import { ADE_ACTION_ALLOWLIST, getAdeActionDomainServices, listAllowedAdeActionNames } from "../adeActions/registry";
+// Matches main.ts: in packaged/non-in-process builds, project action registries
+// live in the brain (`localRuntimeListActionRegistry` / `remoteRuntimeListActionRegistry`),
+// so loading `adeActions/registry` dynamically inside the in-process fallback
+// lets esbuild drop `adeActions/registry.ts` and its transitive brain service
+// graph from `dist/main/main.cjs`.
+declare const __ADE_IN_PROCESS_PROJECT_RUNTIME__: boolean | undefined;
 import { createSessionBoardMoveActions } from "../adeActions/sessionBoardMove";
 import type { AdeRuntime } from "../../../../../ade-cli/src/bootstrap";
 import type { ProxyService } from "../../../../../ade-cli/src/services/proxy/proxyService";
@@ -7782,21 +7787,29 @@ export function registerIpc({
     requireWebhookIngress().sendTest(arg));
 
   handle(IPC.adeActionsListRegistry, async (): Promise<AdeActionRegistryEntry[]> => {
-    const ctx = getCtx();
-    const services = getAdeActionDomainServices(ctx as unknown as AdeRuntime);
-    const entries: AdeActionRegistryEntry[] = [];
-    for (const domain of Object.keys(ADE_ACTION_ALLOWLIST) as Array<keyof typeof ADE_ACTION_ALLOWLIST>) {
-      const service = services[domain];
-      if (!service) continue;
-      const actionNames = listAllowedAdeActionNames(domain, service as Record<string, unknown>);
-      if (actionNames.length === 0) continue;
-      entries.push({
-        domain,
-        actions: actionNames.map((name) => ({ name })),
-      });
+    if (typeof __ADE_IN_PROCESS_PROJECT_RUNTIME__ !== "boolean" || __ADE_IN_PROCESS_PROJECT_RUNTIME__) {
+      const {
+        ADE_ACTION_ALLOWLIST,
+        getAdeActionDomainServices,
+        listAllowedAdeActionNames,
+      } = await import("../adeActions/registry");
+      const ctx = getCtx();
+      const services = getAdeActionDomainServices(ctx as unknown as AdeRuntime);
+      const entries: AdeActionRegistryEntry[] = [];
+      for (const domain of Object.keys(ADE_ACTION_ALLOWLIST) as Array<keyof typeof ADE_ACTION_ALLOWLIST>) {
+        const service = services[domain];
+        if (!service) continue;
+        const actionNames = listAllowedAdeActionNames(domain, service as Record<string, unknown>);
+        if (actionNames.length === 0) continue;
+        entries.push({
+          domain,
+          actions: actionNames.map((name) => ({ name })),
+        });
+      }
+      entries.sort((a, b) => a.domain.localeCompare(b.domain));
+      return entries;
     }
-    entries.sort((a, b) => a.domain.localeCompare(b.domain));
-    return entries;
+    return [];
   });
 
   const normalizeExternalSessionListArgs = (arg: unknown): ExternalSessionListArgs => {

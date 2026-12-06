@@ -41,6 +41,7 @@ import {
 } from "./searchRanking";
 import {
   effectiveSearchKinds,
+  hydrateFtsSnippets,
   queryFtsCandidates,
   type SearchCandidate as Candidate
 } from "./searchIndexQuery";
@@ -1448,7 +1449,7 @@ export function createSearchService(deps: SearchServiceDeps) {
       sessionId: parsed.sessionId,
       scopeChatSessionId,
       excludeSessionContent,
-    });
+    }, { deferSnippets: true });
 
     const delegated: Candidate[] = [];
     // `session:<id>` is also an exact lookup contract, not merely an FTS
@@ -1483,18 +1484,13 @@ export function createSearchService(deps: SearchServiceDeps) {
       }
     }
     if (!parsed.sessionId) {
-      if (kinds.includes("lane") && !laneId) {
-        delegated.push(...(await delegatedLaneCandidates(parsed, matchAll)));
-      }
-      if (kinds.includes("file")) {
-        delegated.push(...(await delegatedFileCandidates(parsed, matchAll, laneId)));
-      }
-      if (kinds.includes("artifact") && !laneId) {
-        delegated.push(...delegatedArtifactCandidates(parsed, matchAll));
-      }
-      if (kinds.includes("linear") && !matchAll) {
-        delegated.push(...(await delegatedLinearCandidates(parsed)));
-      }
+      const delegatedBatches = await Promise.all([
+        kinds.includes("lane") && !laneId ? delegatedLaneCandidates(parsed, matchAll) : Promise.resolve([]),
+        kinds.includes("file") ? delegatedFileCandidates(parsed, matchAll, laneId) : Promise.resolve([]),
+        kinds.includes("artifact") && !laneId ? Promise.resolve(delegatedArtifactCandidates(parsed, matchAll)) : Promise.resolve([]),
+        kinds.includes("linear") && !matchAll ? delegatedLinearCandidates(parsed) : Promise.resolve([]),
+      ]);
+      for (const batch of delegatedBatches) delegated.push(...batch);
     }
 
     const candidatesById = new Map<string, Candidate>();
@@ -1512,6 +1508,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     const tiered = rankCandidates(candidates, parsed);
 
     const page = tiered.slice(offset, offset + limit);
+    hydrateFtsSnippets(all, page, parsed);
     const results: SearchResultItem[] = page.map((candidate) => ({
       kind: candidate.kind,
       id: candidate.docId,

@@ -1198,6 +1198,11 @@ function retrofitForeignKeyCascadeActions(
   crsqliteEnabled: boolean,
   ambiguousTables: ReadonlySet<string> = new Set(),
 ): boolean {
+  // CRR tables must not carry checked FK constraints — cr-sqlite strips them
+  // during crsql_as_crr() and they must stay stripped. When cr-sqlite is
+  // loaded every candidate table in the loop below is skipped, so return
+  // before scanning sqlite_master or toggling PRAGMA foreign_keys.
+  if (crsqliteEnabled) return false;
   const tables = allRows<{ name: string; sql: string }>(
     db,
     USER_TABLES_SQL
@@ -1589,14 +1594,19 @@ export type RemoteSettleTupleChange = {
   column: "settled_at" | "settle_override" | "settle_source";
 };
 
-function listEligibleCrrTables(db: DatabaseSyncType): string[] {
+function listEligibleCrrTables(db: DatabaseSyncType, knownCrrSchema?: CrrSchemaSnapshot): string[] {
   const tables = allRows<{ name: string; sql: string | null }>(
     db,
     USER_TABLES_SQL
   );
   return tables
     .filter((table) => !LOCAL_ONLY_CRR_EXCLUDED_TABLES.has(table.name))
-    .filter((table) => Boolean(getRow(db, "select 1 as present from pragma_table_info(?) where pk > 0 limit 1", [table.name])))
+    .filter((table) => {
+      // A table that already has a live `__crsql_clock` was already accepted by
+      // `crsql_as_crr` (so it has a primary key); skip `pragma_table_info` for it.
+      if (knownCrrSchema && knownCrrSchema.tableNames.has(`${table.name}__crsql_clock`)) return true;
+      return Boolean(getRow(db, "select 1 as present from pragma_table_info(?) where pk > 0 limit 1", [table.name]));
+    })
     .map((table) => table.name);
 }
 
@@ -1775,7 +1785,11 @@ function deleteAllRowsWithoutCrrReplication(
  * rows are dropped. Runs on every open; a cleared database matches nothing.
  */
 function retireLaneStacking(db: DatabaseSyncType): void {
-  if (rawHasTable(db, "lanes") && rawHasColumn(db, "lanes", "parent_lane_id")) {
+  if (
+    rawHasTable(db, "lanes")
+    && rawHasColumn(db, "lanes", "parent_lane_id")
+    && getRow(db, "select 1 as present from lanes where parent_lane_id is not null limit 1")
+  ) {
     runStatement(
       db,
       `
@@ -1804,10 +1818,17 @@ function retireLaneStacking(db: DatabaseSyncType): void {
     );
     runStatement(db, "update lanes set parent_lane_id = null where parent_lane_id is not null");
   }
-  if (rawHasTable(db, "lane_branch_profiles") && rawHasColumn(db, "lane_branch_profiles", "parent_lane_id")) {
+  if (
+    rawHasTable(db, "lane_branch_profiles")
+    && rawHasColumn(db, "lane_branch_profiles", "parent_lane_id")
+    && getRow(db, "select 1 as present from lane_branch_profiles where parent_lane_id is not null limit 1")
+  ) {
     runStatement(db, "update lane_branch_profiles set parent_lane_id = null where parent_lane_id is not null");
   }
-  if (rawHasTable(db, "kv")) {
+  if (
+    rawHasTable(db, "kv")
+    && getRow(db, "select 1 as present from kv where key like 'auto_rebase:%' or key like 'rebase:suggestion:%' limit 1")
+  ) {
     runStatement(db, "delete from kv where key like 'auto_rebase:%' or key like 'rebase:suggestion:%'");
   }
 }
@@ -1817,7 +1838,10 @@ function removeLegacyQueueStorage(db: DatabaseSyncType, logger?: Logger): void {
     deleteAllRowsWithoutCrrReplication(db, "queue_landing_state", logger);
     runStatement(db, "drop table if exists queue_landing_state");
   }
-  if (rawHasTable(db, "kv")) {
+  if (
+    rawHasTable(db, "kv")
+    && getRow(db, "select 1 as present from kv where key = 'queue_landing_state.wiped_for_stacked_overhaul.v1' limit 1")
+  ) {
     runStatement(db, "delete from kv where key = 'queue_landing_state.wiped_for_stacked_overhaul.v1'");
   }
 }
@@ -1851,13 +1875,28 @@ function removeExcludedCrrMetadata(db: DatabaseSyncType, logger?: Logger): void 
   // own shadow tables, triggers and metadata rows, never another's.
   const crrSchema = readCrrSchemaSnapshot(db);
   const masterHasTableNames = rawHasTable(db, "crsql_master") && rawHasColumn(db, "crsql_master", "tbl_name");
-  const changesHasTableNames = rawHasTable(db, "crsql_changes") && rawHasColumn(db, "crsql_changes", "table");
+  const masterTableNames = masterHasTableNames
+    ? new Set(
+        allRows<{ tbl_name: string | null }>(db, "select distinct tbl_name from crsql_master")
+          .map((row) => row.tbl_name)
+          .filter((name): name is string => typeof name === "string" && name.length > 0),
+      )
+    : null;
+  let changesHasTableNames: boolean | null = null;
   for (const tableName of LOCAL_ONLY_CRR_EXCLUDED_TABLES) {
     const { hasClock: hasClockTable, hasPks: hasPksTable, triggerCount } = crrTableState(crrSchema, tableName);
-    const hasMasterRows = masterHasTableNames
-      && Boolean(getRow(db, "select 1 as present from crsql_master where tbl_name = ? limit 1", [tableName]));
-    const hasChangesRows = changesHasTableNames
-      && Boolean(getRow(db, "select 1 as present from crsql_changes where [table] = ? limit 1", [tableName]));
+    const hasMasterRows = masterTableNames?.has(tableName) ?? false;
+    // In cr-sqlite, `crsql_changes` projects rows exclusively from tables that
+    // have a `__crsql_clock` table; avoid scanning the virtual table when the
+    // table has no clock, pks, triggers, or crsql_master entry.
+    let hasChangesRows = false;
+    if (hasClockTable || hasPksTable || hasMasterRows) {
+      if (changesHasTableNames === null) {
+        changesHasTableNames = rawHasTable(db, "crsql_changes") && rawHasColumn(db, "crsql_changes", "table");
+      }
+      hasChangesRows = changesHasTableNames
+        && Boolean(getRow(db, "select 1 as present from crsql_changes where [table] = ? limit 1", [tableName]));
+    }
 
     if (!hasClockTable && !hasPksTable && triggerCount === 0 && !hasMasterRows && !hasChangesRows) {
       continue;
@@ -1993,7 +2032,19 @@ const RETIRED_TABLE_DROPS = [
   { tables: ["session_settle_residue"], tag: "retired-settle-residue-schema", event: "db.retired_settle_residue_schema_cleaned" },
 ] as const;
 
-function dropRetiredSchema(db: DatabaseSyncType, drop: (typeof RETIRED_TABLE_DROPS)[number], logger?: Logger): void {
+function dropRetiredSchema(
+  db: DatabaseSyncType,
+  drop: (typeof RETIRED_TABLE_DROPS)[number],
+  logger?: Logger,
+  knownTableNames?: ReadonlySet<string>,
+): void {
+  if (knownTableNames && !drop.tables.some((name) =>
+    knownTableNames.has(name)
+    || knownTableNames.has(`${name}__crsql_clock`)
+    || knownTableNames.has(`${name}__crsql_pks`)
+  )) {
+    return;
+  }
   const presentTables = dropRetiredTables(db, drop.tables, drop.tag, logger);
   if (presentTables.length === 0) return;
   logger?.info(drop.event, { tables: presentTables });
@@ -2428,7 +2479,7 @@ function ensureCrrTables(db: DatabaseSyncType, logger?: Logger): void {
   // triggers, and each table is looked up once, before its own conversion, so
   // the answers match reading the schema live.
   const crrSchema = readCrrSchemaSnapshot(db);
-  for (const tableName of listEligibleCrrTables(db)) {
+  for (const tableName of listEligibleCrrTables(db, crrSchema)) {
     const state = crrTableState(crrSchema, tableName);
     if (state.hasClock) {
       if (state.triggerCount < 3) {
@@ -2490,6 +2541,11 @@ function ensureLocalSiteIdFile(dbPath: string): string {
 
 function forceSiteId(db: DatabaseSyncType, siteId: string): void {
   if (!rawHasTable(db, "crsql_site_id")) return;
+  const current = getRow<{ site_id: string }>(
+    db,
+    "select lower(hex(site_id)) as site_id from crsql_site_id where ordinal = 0",
+  );
+  if (current?.site_id === siteId) return;
   runStatement(
     db,
     "insert into crsql_site_id(site_id, ordinal) values (?, 0) on conflict(ordinal) do update set site_id = excluded.site_id",
@@ -2758,17 +2814,46 @@ type MigrationDb = {
   runChanged: (sql: string, params?: SqlValue[]) => number;
   get: <T extends Record<string, unknown> = Record<string, unknown>>(sql: string, params?: SqlValue[]) => T | null;
   all: <T extends Record<string, unknown> = Record<string, unknown>>(sql: string, params?: SqlValue[]) => T[];
+  hasColumn?: (tableName: string, columnName: string) => boolean;
 };
 
+const SQL_IDENT = String.raw`(?:"[^"]+"|'[^']+'|` + "`[^`]+`" + String.raw`|\[[^\]]+\]|[A-Za-z0-9_]+)`;
+const ALTER_TABLE_TARGET_RE = /^\s*alter\s+table\s+([`"'[\]A-Za-z0-9_]+)\s+add\s+column\s+/i;
+const ALTER_TABLE_ADD_COLUMN_RE = new RegExp(
+  String.raw`^\s*alter\s+table\s+(${SQL_IDENT})\s+add\s+column\s+(${SQL_IDENT})\b`,
+  "i",
+);
+const CREATE_TABLE_IF_NOT_EXISTS_RE = new RegExp(
+  String.raw`^\s*create\s+table\s+if\s+not\s+exists\s+(${SQL_IDENT})\b`,
+  "i",
+);
+const CREATE_INDEX_IF_NOT_EXISTS_RE = new RegExp(
+  String.raw`^\s*create\s+(?:unique\s+)?index\s+if\s+not\s+exists\s+(${SQL_IDENT})\b`,
+  "i",
+);
+const DROP_INDEX_IF_EXISTS_RE = new RegExp(
+  String.raw`^\s*drop\s+index\s+if\s+exists\s+(${SQL_IDENT})\s*;?\s*$`,
+  "i",
+);
+const DROP_TABLE_IF_EXISTS_RE = new RegExp(
+  String.raw`^\s*drop\s+table\s+if\s+exists\s+(${SQL_IDENT})\s*;?\s*$`,
+  "i",
+);
+const MUTATING_DDL_RE = /^\s*(?:drop\s+|alter\s+|create\s+(?:virtual\s+)?table\s+|create\s+(?:unique\s+)?index\s+)/i;
+
+function isSingleSqlStatement(sql: string): boolean {
+  const semi = sql.indexOf(";");
+  return semi === -1 || sql.slice(semi + 1).trim().length === 0;
+}
+
 function parseAlterTableTarget(sql: string): string | null {
-  const match = sql.match(/^\s*alter\s+table\s+([`"'[\]A-Za-z0-9_]+)\s+add\s+column\s+/i);
+  const match = sql.match(ALTER_TABLE_TARGET_RE);
   if (!match?.[1]) return null;
   return unquoteSqlIdentifier(match[1]);
 }
 
 function parseAlterTableAddColumn(sql: string): { tableName: string; columnName: string } | null {
-  const identifier = String.raw`(?:"[^"]+"|'[^']+'|` + "`[^`]+`" + String.raw`|\[[^\]]+\]|[A-Za-z0-9_]+)`;
-  const match = sql.match(new RegExp(String.raw`^\s*alter\s+table\s+(${identifier})\s+add\s+column\s+(${identifier})\b`, "i"));
+  const match = sql.match(ALTER_TABLE_ADD_COLUMN_RE);
   if (!match?.[1] || !match[2]) return null;
   return {
     tableName: unquoteSqlIdentifier(match[1]),
@@ -2777,7 +2862,106 @@ function parseAlterTableAddColumn(sql: string): { tableName: string; columnName:
 }
 
 function migrationHasColumn(db: MigrationDb, tableName: string, columnName: string): boolean {
+  if (db.hasColumn) return db.hasColumn(tableName, columnName);
   return Boolean(db.get(HAS_COLUMN_SQL, [tableName, columnName]));
+}
+
+/**
+ * Snapshot existing tables and indexes once at the start of `migrate()`, and
+ * lazily cache `pragma_table_info` per table. Avoids re-parsing ~200 no-op
+ * `CREATE TABLE/INDEX IF NOT EXISTS` statements and scanning `sqlite_master`
+ * / `pragma_table_info` per column on every database open.
+ */
+function withMigrationSchemaCache(base: MigrationDb, rawDb: DatabaseSyncType): MigrationDb {
+  const existingTables = new Set<string>();
+  const existingIndexes = new Set<string>();
+  const columnsByTable = new Map<string, Set<string>>();
+
+  const loadSnapshot = (): void => {
+    existingTables.clear();
+    existingIndexes.clear();
+    columnsByTable.clear();
+    for (const row of allRows<{ type: string; name: string }>(
+      rawDb,
+      "select type, name from sqlite_master where type in ('table', 'index')",
+    )) {
+      const lower = row.name.toLowerCase();
+      if (row.type === "table") existingTables.add(lower);
+      else if (row.type === "index") existingIndexes.add(lower);
+    }
+  };
+  loadSnapshot();
+
+  const hasColumn = (tableName: string, columnName: string): boolean => {
+    const tableKey = tableName.toLowerCase();
+    let cols = columnsByTable.get(tableKey);
+    if (!cols) {
+      cols = new Set(
+        allRows<{ name: string }>(rawDb, "select name from pragma_table_info(?)", [tableName])
+          .map((row) => row.name.toLowerCase()),
+      );
+      columnsByTable.set(tableKey, cols);
+    }
+    return cols.has(columnName.toLowerCase());
+  };
+
+  return {
+    run: (sql: string, params: SqlValue[] = []) => {
+      if (params.length === 0 && isSingleSqlStatement(sql)) {
+        const createTable = sql.match(CREATE_TABLE_IF_NOT_EXISTS_RE);
+        if (createTable?.[1]) {
+          const key = unquoteSqlIdentifier(createTable[1]).toLowerCase();
+          if (existingTables.has(key)) return;
+          base.run(sql, params);
+          existingTables.add(key);
+          columnsByTable.delete(key);
+          return;
+        }
+        const createIndex = sql.match(CREATE_INDEX_IF_NOT_EXISTS_RE);
+        if (createIndex?.[1]) {
+          const key = unquoteSqlIdentifier(createIndex[1]).toLowerCase();
+          if (existingIndexes.has(key)) return;
+          base.run(sql, params);
+          existingIndexes.add(key);
+          return;
+        }
+        const dropIndex = sql.match(DROP_INDEX_IF_EXISTS_RE);
+        if (dropIndex?.[1]) {
+          const key = unquoteSqlIdentifier(dropIndex[1]).toLowerCase();
+          if (!existingIndexes.has(key)) return;
+          base.run(sql, params);
+          existingIndexes.delete(key);
+          return;
+        }
+        const dropTable = sql.match(DROP_TABLE_IF_EXISTS_RE);
+        if (dropTable?.[1]) {
+          const key = unquoteSqlIdentifier(dropTable[1]).toLowerCase();
+          if (!existingTables.has(key)) return;
+          base.run(sql, params);
+          existingTables.delete(key);
+          columnsByTable.delete(key);
+          return;
+        }
+        const alterAdd = parseAlterTableAddColumn(sql);
+        if (alterAdd) {
+          base.run(sql, params);
+          const tableKey = alterAdd.tableName.toLowerCase();
+          columnsByTable.get(tableKey)?.add(alterAdd.columnName.toLowerCase());
+          return;
+        }
+      }
+      base.run(sql, params);
+      if (MUTATING_DDL_RE.test(sql)) {
+        loadSnapshot();
+      }
+    },
+    runChanged: (sql: string, params: SqlValue[] = []) => base.runChanged(sql, params),
+    get: <T extends Record<string, unknown> = Record<string, unknown>>(sql: string, params: SqlValue[] = []) =>
+      base.get<T>(sql, params),
+    all: <T extends Record<string, unknown> = Record<string, unknown>>(sql: string, params: SqlValue[] = []) =>
+      base.all<T>(sql, params),
+    hasColumn,
+  };
 }
 
 function isDuplicateColumnError(error: unknown): boolean {
@@ -2903,7 +3087,8 @@ function makeCrrAwareDb({
   };
 }
 
-function migrate(db: MigrationDb, rawDb: DatabaseSyncType) {
+function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
+  const db = withMigrationSchemaCache(baseDb, rawDb);
   // Keep KV for UI layout persistence.
   db.run("create table if not exists kv (key text primary key, value text not null)");
 
@@ -5391,22 +5576,31 @@ async function openKvDbOnce(
 
     migrate(crrAwareDb, db);
     removeExcludedCrrMetadata(db, logger);
+    const retiredCheckTables = readTableNames(db);
     // Tear down the legacy `unified_memories` schema (removed in #329) before
     // any retrofit pass runs — the FTS4 shadow tables cannot be dropped
     // individually and would crash the schema-rewrite loop further down.
-    try {
-      dropLegacyUnifiedMemoriesSchema(db, logger);
-    } catch (error) {
-      if (!isReadonlyDatabaseError(error)) throw error;
+    if (retiredCheckTables.has("unified_memories_fts") || retiredCheckTables.has("unified_memories")) {
+      try {
+        dropLegacyUnifiedMemoriesSchema(db, logger);
+      } catch (error) {
+        if (!isReadonlyDatabaseError(error)) throw error;
+      }
     }
-    try {
-      dropRetiredExecutionSchema(db, logger);
-    } catch (error) {
-      if (!isReadonlyDatabaseError(error)) throw error;
+    if (RETIRED_EXECUTION_TABLES.some((name) =>
+      retiredCheckTables.has(name)
+      || retiredCheckTables.has(`${name}__crsql_clock`)
+      || retiredCheckTables.has(`${name}__crsql_pks`)
+    )) {
+      try {
+        dropRetiredExecutionSchema(db, logger);
+      } catch (error) {
+        if (!isReadonlyDatabaseError(error)) throw error;
+      }
     }
     for (const drop of RETIRED_TABLE_DROPS) {
       try {
-        dropRetiredSchema(db, drop, logger);
+        dropRetiredSchema(db, drop, logger, retiredCheckTables);
       } catch (error) {
         if (!isReadonlyDatabaseError(error)) throw error;
       }

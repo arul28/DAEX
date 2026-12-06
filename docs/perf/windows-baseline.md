@@ -1395,3 +1395,21 @@ Measured on the Windows 11 Pro PC (`windows`, AMD Ryzen 9 7950X3D, 63 GB RAM, No
 | Chat transcript `below-cap` open / `at-byte-cap` fullRebuild / `msPerEvent` | `chat-transcript.bench.mts` | 41.2 / 67.3 ms / 0.476 ms | **32.1 (-22%) / 55.5 (-17.5%) / 0.405 ms (-15%)** |
 
 Shared cross-platform wins (see `docs/perf/macos-baseline.md`): eliminates forced full-context Claude `promptSuggestions` side calls unless opted in, skips redundant post-tool auto-title refine calls when initial model titling succeeded, hibernates extra background idle agent runtimes at 15 s (hottest at 45 s) while preserving active turns/pending inputs/native schedules, pauses `brainLoopWatchdog` event-loop sampling when 0 clients are connected, backs off PowerShell canonical-port probes exponentially when another brain holds the port, and eliminates post-boot SQLite/git storms.
+
+## Desktop cold start, global search, SQLite first-open & large-repo diffs pass (2026-12-06)
+
+Measured on the Windows 11 Pro PC (`windows`, AMD Ryzen 9 7950X3D, 63 GB RAM, Node v24.13.1, Electron 44.10.1), comparing branch base `main` (`624941b7f9`, `v1.2.139-beta.11`) against `perf/perf-coldstart-search` under identical isolated conditions (24 MB real-load DB copy via `make-real-load-copy.mts --no-worktrees`, 37-project FTS5 fanout, and synthetic 250-file / 120-modified-file diff repo; zero live GitHub or agent calls). Ceilings are unchanged.
+
+| Metric | How | Before (`624941b7f9`) | After (`perf/perf-coldstart-search`) |
+| --- | --- | ---: | ---: |
+| Desktop main bundle (`dist/main/main.cjs`) | `tsup` production build | 7.71 MB | **6.52 MB (-1.19 MB, -15.5%)** |
+| Desktop main warm start (`bundle` / `ready` / `window` / `wall`, median of 5) | `desktop-main-start.mjs --mode warm --runs 5` | 118 / 146 / 291 / 754 ms | **91 (-22.9%) / 118 (-19.2%) / 238 (-18.2%, -53 ms) / 696 ms (-7.7%)** |
+| Desktop main cold start (`bundle` / `ready` / `window` / `wall`, median of 5) | `desktop-main-start.mjs --mode cold --runs 5` | 226 / 252 / 402 / 857 ms | **184 (-18.6%) / 211 (-16.3%) / 343 (-14.7%, -59 ms) / 799 ms (-6.8%)** |
+| Global search fanout (37 projects × 2k docs: `cold` / `warm` median / `longestBlock`) | `search-fanout.bench.mts` | 424.4 / 400.1 / 11.1 ms | **244.7 (-42.3%) / 199.5 (-50.1%, 2.01×) / 5.9 ms (-46.8%)** |
+| SQLite DB first-open (24 MB real copy, median of 3×5 / worst open) | `db-first-open.bench.mts --runs 3 --per-run 5` | 33.0 / 35.5 ms | **23.1 (-30.0%) / 26.5 ms** |
+| `db-reads`: `usage stats, all time` | `db-reads.bench.mts --runs 3 --seed-sessions 5500 --seed-running 500` | 28.68 ms | **27.85 ms (-2.9%)** |
+| Branch diff file view (120-file repo, 20 clicks: `git/click` / `median` / `total`) | `branch-file-diff.bench.mts <repo> main 20 file` | 2 / 37 / 769 ms | **1 (-50%) / 30 (-18.9%) / 619 ms (-19.5%)** |
+| Branch diff patch view (120-file repo, 20 clicks: `git/click` / `median` / `total`) | `branch-file-diff.bench.mts <repo> main 20 patch` | 1 / 33 / 668 ms | **1 / 32 / 674 ms** |
+| Changed-file tree (1,000 files: lane change list / diff tree) | `changed-file-tree.bench.mts` | 0.73 / 0.85 ms | **0.74 / 0.85 ms** |
+
+Windows-specific verification: 6/6 touched unit test files (383 tests) passed on Windows 11 (`searchService`, `searchIndexFts5`, `searchQueryParser`, `diffService`, `usageTrackingService`, `kvDb`), including stateless `git cat-file --batch` via `runGit` (`spawnOffThread`, `windowsHide: true`, zero persistent worktree handles) and read-only pre-checks eliminating NTFS WAL write-lock churn on DB open (`-30.0%`).

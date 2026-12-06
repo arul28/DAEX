@@ -248,12 +248,16 @@ export type GitRunOptions = {
    * this run's answer.
    */
   onStart?: () => void;
+  /** Collect stdout as raw bytes (`stdoutBuffer`) without UTF-8 decoding. */
+  rawStdout?: boolean;
 };
 
 export type GitRunResult = {
   exitCode: number;
   stdout: string;
   stderr: string;
+  /** Populated when `rawStdout: true` is passed in options. */
+  stdoutBuffer?: Buffer;
   timedOut?: boolean;
   /** Set with `timedOut` when `idleTimeoutMs` stopped git. */
   stalled?: boolean;
@@ -544,18 +548,35 @@ async function runGitOnce(args: string[], opts: GitRunOptions): Promise<GitRunRe
     };
     armIdleTimer();
 
-    const stdoutDecoder = new StringDecoder("utf8");
+    const stdoutDecoder = opts.rawStdout ? null : new StringDecoder("utf8");
+    const stdoutChunks: Buffer[] = [];
     const stderrDecoder = new StringDecoder("utf8");
     child.stdout.on("data", (d: Buffer | string) => {
       armIdleTimer();
       if (stdoutTruncated) return;
       const chunk = Buffer.isBuffer(d) ? d : Buffer.from(String(d), "utf8");
+      if (opts.rawStdout) {
+        const remaining = maxOutputBytes - stdoutBytes;
+        if (remaining <= 0) {
+          stdoutTruncated = true;
+          return;
+        }
+        if (chunk.length > remaining) {
+          stdoutChunks.push(chunk.subarray(0, remaining));
+          stdoutBytes += remaining;
+          stdoutTruncated = true;
+          return;
+        }
+        stdoutChunks.push(chunk);
+        stdoutBytes += chunk.length;
+        return;
+      }
       const next = appendChunkWithCap({
         current: stdout,
         chunk,
         currentBytes: stdoutBytes,
         maxBytes: maxOutputBytes,
-        decoder: stdoutDecoder,
+        decoder: stdoutDecoder!,
       });
       stdout = next.text;
       stdoutBytes = next.bytes;
@@ -625,6 +646,7 @@ async function runGitOnce(args: string[], opts: GitRunOptions): Promise<GitRunRe
       finish({
         exitCode: code ?? 1,
         stdout,
+        ...(opts.rawStdout ? { stdoutBuffer: Buffer.concat(stdoutChunks, stdoutBytes) } : {}),
         stderr,
         stdoutTruncated,
         stderrTruncated
