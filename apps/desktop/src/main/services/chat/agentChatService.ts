@@ -43253,6 +43253,10 @@ export function createAgentChatService(args: {
       // composer over a working agent).
       if (!refusedBehindActiveTurn) markSessionIdleWithFreshCache(managed);
       const message = error instanceof Error ? error.message : String(error);
+      // Refused behind another turn, with no row of its own (an answer card
+      // is open, say): the send fails back to its sender. A failed status or
+      // `done` here would read as the running turn ending, and drop its Stop.
+      if (refusedBehindActiveTurn && !shownEarly) throw turnInFlightError(message);
       // A crash before the runtime existed (during the handshake) never fires
       // onProcessExit, so the pool's rethrow is the only carrier of stderr.
       const stderrTail = managed.acpLastExitStderrTail ?? readAgentStderrTail(error);

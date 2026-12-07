@@ -60,6 +60,12 @@ const UNRESOLVED_START_LABEL: Record<LaneStartFrom, string> = {
   branch: "a branch",
 };
 
+/** The trigger's words when the start names no branch: the list's "detached" once the defaults say so. */
+function unresolvedStartLabel(start: LaneStart, snapshot: NewLaneDefaultsSnapshot | null): string {
+  if (start.from === "primary" && snapshot) return "the main checkout (detached)";
+  return UNRESOLVED_START_LABEL[start.from];
+}
+
 export type DraftLaneStartPopoverProps = {
   /** The machine new lanes start on: its branches fill the list. Read only while open. */
   pin: OpenProjectBinding | null;
@@ -92,7 +98,7 @@ export function DraftLaneStartPopover(props: DraftLaneStartPopoverProps) {
   const { start, snapshot, overridden, disabled } = props;
   const [open, setOpen] = React.useState(false);
   const portalContainer = usePortalContainer();
-  const label = draftLaneStartLabel(start, snapshot) || UNRESOLVED_START_LABEL[start.from];
+  const label = draftLaneStartLabel(start, snapshot) || unresolvedStartLabel(start, snapshot);
   return (
     <Popover.Root open={open} onOpenChange={(next) => setOpen(next && !disabled)}>
       <Popover.Trigger asChild>
