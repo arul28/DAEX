@@ -234,7 +234,7 @@ const CLI_SIGN_IN: Readonly<Record<ProviderId, Support>> = {
   codex: cliSignIn("`auth.json` in the launch's `CODEX_HOME`", "its sign-in onboarding, or \"access token could not be refreshed\""),
   cursor: {
     level: "daex",
-    via: "`cursor-agent status --format json` before launch (one spawn of DAEX's pinned copy, a sign-in kept ten minutes; `CURSOR_API_KEY` counts), then its signed-out screen (\"Press any key to log in\")",
+    via: "`cursor-agent status --format json` before launch (one spawn of DAEX's pinned copy, a sign-in kept ten minutes; `CURSOR_API_KEY` or `GROK_BUILD_API_KEY` counts), then its signed-out screen (\"Press any key to log in\")",
   },
   droid: cliSignIn("Factory's `auth.v2.*` files or `FACTORY_API_KEY`", "\"Authentication failed. Please log in using /login\""),
   opencode: none("Opens on OpenCode's free models when signed out, so there is nothing to hold; `/connect` adds a provider in the TUI."),

@@ -2786,7 +2786,7 @@ export function permissionModeToAntigravityFlags(
 /**
  * Full access is `--force` (run every command), `--sandbox disabled` (overrides
  * Cursor's config) and `--approve-mcps` (start the workspace's MCP servers
- * without asking); all three from `cursor-agent --help` 2026.11.22.
+ * without asking); all three from `cursor-agent --help` 2026.11.22 and 2026.12.04.
  */
 function permissionModeToCursorFlags(permissionMode: AgentChatPermissionMode | null | undefined): string[] {
   if (permissionMode === "full-auto") return ["--force", "--sandbox", "disabled", "--approve-mcps"];

@@ -2596,8 +2596,8 @@ function hasProviderStorageBackfillEvidence(provider: TerminalResumeProvider, te
     return /\bMuse Code \d+\.\d+/u.test(visible);
   }
   if (provider === "cursor") {
-    // Cursor draws "ctrl+c to stop" only while a turn runs (2026.10.16 and
-    // 2026.11.22). A terminal that never sent a message has no chat to resume.
+    // Cursor draws "ctrl+c to stop" only while a turn runs (2026.10.16 through
+    // 2026.12.04). A terminal that never sent a message has no chat to resume.
     return normalized.includes("ctrl+c to stop");
   }
   if (provider === "opencode") {

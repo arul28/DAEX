@@ -180,7 +180,7 @@ export async function readCliLaunchSignIn(
 }
 
 /**
- * The sign-in `cursor-agent status --format json` reports (2026.11.22
+ * The sign-in `cursor-agent status --format json` reports (2026.11.22 and 2026.12.04
  * `status.ts`): `authenticated` with both tokens, `unauthenticated` with none.
  * A lone access token ("partially-authenticated"), an error or anything else
  * is "unknown", so only a plain "not logged in" holds a launch.
@@ -211,10 +211,11 @@ const cursorStatusInFlight = new Map<string, Promise<CliLaunchSignInState>>();
  * account, and a failure there still reads as signed in. A sign-in is kept
  * for ten minutes per config home; a signed-out answer is never kept, so a
  * sign-in made outside DAEX is seen at the next launch. A key in the env
- * (`CURSOR_API_KEY`) needs no check.
+ * needs no check (`status` reports "unauthenticated" even with one): the CLI
+ * reads `GROK_BUILD_API_KEY` (2026.12.04+), then `CURSOR_API_KEY`.
  */
 async function readCursorCliSignIn(env: NodeJS.ProcessEnv): Promise<CliLaunchSignInState> {
-  if (envSet(env, "CURSOR_API_KEY")) return "signed-in";
+  if (envSet(env, "GROK_BUILD_API_KEY", "CURSOR_API_KEY")) return "signed-in";
   const { resolvePinnedCursorAgentCli } = await import("../ai/pinnedProviderTools");
   const cli = resolvePinnedCursorAgentCli();
   if (!cli) return "unknown";
