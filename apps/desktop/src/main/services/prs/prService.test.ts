@@ -9627,6 +9627,66 @@ describe("reconcile sweep delta pagination", () => {
  * two guards that stand between that and deleting the wrong branch, plus the
  * opt-in that was silently dropped for exactly these PRs.
  */
+describe("prService.setChatWatch on a PR whose lane is on another machine", () => {
+  it("watches it by its gh: id, refuses another repository, and hands the watch to the row once the PR gets a lane here", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-pr-gh-watch-"));
+    const db = await openFreshKvDb(path.join(tmpDir, "ade.db"), makeLogger() as never);
+    try {
+      const now = "2026-12-06T00:00:00Z";
+      db.run(
+        "insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at) values (?, ?, ?, 'main', ?, ?)",
+        ["proj-1", tmpDir, "widgets", now, now],
+      );
+      db.run(
+        "insert into lanes(id, project_id, name, base_ref, branch_ref, worktree_path, status, created_at) values ('lane-1', 'proj-1', 'lane-1', 'main', 'feat/77', ?, 'active', ?)",
+        [path.join(tmpDir, "lane-1"), now],
+      );
+      db.run(
+        "insert into terminal_sessions(id, lane_id, title, started_at, transcript_path, status, tool_type) values ('chat-1', 'lane-1', 'watcher', ?, '', 'running', 'claude-chat')",
+        [now],
+      );
+      const githubService = makeGithubService({
+        apiRequest: vi.fn(async (args: { method: string; path: string }) => {
+          if (args.method === "GET" && args.path === `/repos/${REPO.owner}/${REPO.name}/pulls/77`) {
+            return { data: makeGitHubPull({ number: 77, state: "open", head: { ref: "feat/77", sha: "head-77", repo: { owner: { login: REPO.owner }, name: REPO.name } } }) };
+          }
+          if (args.method === "POST" && args.path.endsWith("/issues/77/comments")) {
+            return { data: { id: 5501, body: "On it.", user: { login: "daex" }, created_at: "2026-12-06T00:01:00Z" } };
+          }
+          return { data: {} };
+        }),
+      });
+      const { service } = buildService({ db: db as never, githubService, laneService: makeLaneService([]) });
+      const ghId = `gh:${REPO.owner}/${REPO.name}#77`;
+
+      const armed = await service.setChatWatch({ prId: "77", sessionId: "chat-1", mode: "watch" });
+      expect(armed).toMatchObject({ prId: ghId, githubPrNumber: 77, status: "active" });
+      await expect(service.setChatWatch({ prId: "https://github.com/someone-else/other-repo/pull/77", sessionId: "chat-1", mode: "watch" }))
+        .rejects.toThrow(/not on this project's repository/);
+      // DAEX's own comment on it never wakes the watch.
+      await service.addComment({ prId: ghId, body: "On it." });
+      expect(service.chatWatchStore.adeCommentIds(ghId).has("5501")).toBe(true);
+
+      // The PR gets a lane here: re-arming by number moves the watch to the row, never a second one.
+      db.run(
+        "insert into pull_requests(id, project_id, lane_id, repo_owner, repo_name, github_pr_number, github_url, state, base_branch, head_branch, created_at, updated_at) values ('pr-77', 'proj-1', 'lane-1', ?, ?, 77, ?, 'open', 'main', 'feat/77', ?, ?)",
+        [REPO.owner, REPO.name, `https://github.com/${REPO.owner}/${REPO.name}/pull/77`, now, now],
+      );
+      const moved = await service.setChatWatch({ prId: "77", sessionId: "chat-1", mode: "watch" });
+      expect(moved).toMatchObject({ prId: "pr-77", status: "active" });
+      expect((await service.getChatWatches({ sessionId: "chat-1" })).map((watch) => watch.prId)).toEqual(["pr-77"]);
+
+      // The gh: id the first answer returned still stops it.
+      const stopped = await service.setChatWatch({ prId: ghId, sessionId: "chat-1", mode: null });
+      expect(stopped).toMatchObject({ prId: "pr-77", status: "stopped" });
+      expect(await service.getChatWatches({ sessionId: "chat-1" })).toEqual([]);
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("prService destructive paths on a PR with no local row", () => {
   const SYNTHETIC = `gh:${REPO.owner}/${REPO.name}#404`;
 

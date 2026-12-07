@@ -14,7 +14,7 @@ import {
 } from "../../../shared/prWatch";
 import type { AgentChatMessageSessionArgs } from "../../../shared/types/chat";
 import { isMovedAwayChatError } from "../../../shared/crossMachineMoveLock";
-import type { PrActionRun, PrCheck, PrComment, PrEventPayload, PrReview, PrSummary } from "../../../shared/types/prs";
+import { parseSyntheticGithubPrId, type PrActionRun, type PrCheck, type PrComment, type PrEventPayload, type PrReview, type PrSummary } from "../../../shared/types/prs";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { githubAuthFailureKindOf } from "../github/githubRateLimit";
 import type { Logger } from "../logging/logger";
@@ -53,6 +53,12 @@ export type PrWatchServiceDeps = {
     getActionRuns?: (prId: string) => Promise<PrActionRun[]>;
     /** Absent on an older PR service: the watch then never reports a merge-queue drop. */
     getMergeQueueRemoval?: (prId: string) => Promise<PrMergeQueueRemoval | null>;
+    /**
+     * A watched PR with no row on this machine (`gh:` id: its lane is on
+     * another machine), read from GitHub. Absent on an older PR service: such
+     * a watch then stops as if the PR were gone.
+     */
+    getUnmappedPrSummary?: (prId: string) => Promise<PrSummary | null>;
     chatWatchStore: PrChatWatchStore;
   };
   /** The chat's row; a missing or non-chat row ends its watch. */
@@ -237,6 +243,94 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
   const rerun = new Set<string>();
   let timer: ReturnType<typeof setInterval> | null = null;
   let disposed = false;
+  /** The last read of each watched `gh:` PR, for the synchronous rest snapshot and deadline reads. */
+  const unmappedPrs = new Map<string, PrSummary>();
+  const isUnmappedPrId = (prId: string): boolean => prId.startsWith("gh:");
+
+  /**
+   * A watched `gh:` PR no read has answered for yet, from its id and what the
+   * watch recorded: open, at the head the watch last saw, checks unknown.
+   */
+  const unmappedPrStub = (record: PrChatWatchRecord): PrSummary | null => {
+    const coords = parseSyntheticGithubPrId(record.prId);
+    if (!coords) return null;
+    const { repoOwner, repoName, githubPrNumber } = coords;
+    return {
+      id: record.prId,
+      unmapped: true,
+      laneId: "",
+      projectId: "",
+      repoOwner,
+      repoName,
+      githubPrNumber,
+      githubUrl: `https://github.com/${repoOwner}/${repoName}/pull/${githubPrNumber}`,
+      githubNodeId: null,
+      title: `PR #${githubPrNumber}`,
+      state: "open",
+      baseBranch: "",
+      headBranch: "",
+      checksStatus: "pending",
+      checksReason: null,
+      reviewStatus: "none",
+      additions: 0,
+      deletions: 0,
+      mergeConflicts: null,
+      headSha: record.state.headSha ?? null,
+      lastSyncedAt: null,
+      createdAt: record.startedAt,
+      updatedAt: record.startedAt,
+    };
+  };
+
+  /**
+   * Every PR row here, plus each watched `gh:` PR: its last read, or a stub
+   * when no read has answered yet, so a rest snapshot or deadline never
+   * skips a live watch.
+   */
+  const knownPrs = (records: readonly PrChatWatchRecord[]): Map<string, PrSummary> => {
+    const prs = new Map(prService.listAll().map((pr) => [pr.id, pr] as const));
+    for (const record of records) {
+      if (!isUnmappedPrId(record.prId) || prs.has(record.prId)) continue;
+      const pr = unmappedPrs.get(record.prId) ?? unmappedPrStub(record);
+      if (pr) prs.set(record.prId, pr);
+    }
+    return prs;
+  };
+
+  /**
+   * Reads the watched `gh:` PRs into `prs`. One GitHub refuses for good (gone,
+   * no access) keeps its last read or a stub, so the pass runs and the
+   * unreadable-PR policy (a grace, then a last wake) decides. One GitHub could
+   * not answer for now is returned, so this pass leaves its watch alone.
+   */
+  const readUnmappedPrs = async (records: readonly PrChatWatchRecord[], prs: Map<string, PrSummary>): Promise<Set<string>> => {
+    const unreadable = new Set<string>();
+    const byPrId = new Map<string, PrChatWatchRecord>();
+    for (const record of records) {
+      if (isUnmappedPrId(record.prId) && !prs.has(record.prId) && !byPrId.has(record.prId)) byPrId.set(record.prId, record);
+    }
+    await Promise.all([...byPrId].map(async ([prId, record]) => {
+      if (!prService.getUnmappedPrSummary) return;
+      try {
+        const pr = await prService.getUnmappedPrSummary(prId);
+        if (pr) {
+          unmappedPrs.set(prId, pr);
+          prs.set(prId, pr);
+        } else {
+          unmappedPrs.delete(prId);
+        }
+      } catch (error) {
+        if (isPermanentPrReadFailure(error)) {
+          const kept = unmappedPrs.get(prId) ?? unmappedPrStub(record);
+          if (kept) prs.set(prId, kept);
+          return;
+        }
+        unreadable.add(prId);
+        logger.debug("prs.watch_unmapped_read_failed", { prId, error: getErrorMessage(error) });
+      }
+    }));
+    return unreadable;
+  };
 
   const chatStateFor = (sessionId: string): PrWatchChatState | null => {
     const row = deps.sessionService.get(sessionId);
@@ -256,6 +350,9 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
   const stopWatch = (record: PrChatWatchRecord, reason: Parameters<PrChatWatchStore["stop"]>[1], pr: PrSummary | null) => {
     const stopped = store.stop(record.id, reason);
     memory.delete(record.id);
+    if (isUnmappedPrId(record.prId) && !store.list({ prId: record.prId, activeOnly: true }).length) {
+      unmappedPrs.delete(record.prId);
+    }
     emitWatchChanged(record, stopped, pr);
   };
 
@@ -499,7 +596,9 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
       : allActive;
     if (records.length === 0) return;
     const prs = new Map(prService.listAll().map((pr) => [pr.id, pr] as const));
+    const unreadable = await readUnmappedPrs(records, prs);
     await Promise.all(records.map(async (record) => {
+      if (unreadable.has(record.prId)) return;
       if (inFlight.has(record.id)) {
         if (options.force) rerun.add(record.id);
         return;
@@ -558,7 +657,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
       if (disposed) return [];
       const records = store.list({ activeOnly: true });
       if (records.length === 0) return [];
-      const prs = new Map(prService.listAll().map((pr) => [pr.id, pr] as const));
+      const prs = knownPrs(records);
       const snapshots: PrWatchRestSnapshot[] = [];
       for (const record of records) {
         const chat = chatStateFor(record.sessionId);
@@ -590,7 +689,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
       if (disposed) return null;
       const records = store.list({ activeOnly: true });
       if (records.length === 0) return null;
-      const prs = new Map(prService.listAll().map((pr) => [pr.id, pr] as const));
+      const prs = knownPrs(records);
       const nowMs = now();
       const retryAt = nowMs + (deps.tickMs ?? PR_WATCH_TICK_MS);
       let soonest: number | null = null;
@@ -600,6 +699,11 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
         if (deps.isChatMovedAway?.(record.sessionId)) continue;
         const pr = prs.get(record.prId);
         if (!pr) continue;
+        // A `gh:` PR no read has answered for yet: try again next tick.
+        if (isUnmappedPrId(record.prId) && !unmappedPrs.has(record.prId)) {
+          if (minAt == null || retryAt >= minAt) soonest = soonest === null ? retryAt : Math.min(soonest, retryAt);
+          continue;
+        }
         const mem = memory.get(record.id);
         if ((mem?.deliveryFailures ?? 0) >= PR_WATCH_REST_DEADLINE_FAILURE_LIMIT) continue;
         let at: number | null;

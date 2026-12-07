@@ -1,6 +1,7 @@
 import type { ChatLaunchArgs, ChatLaunchChatArgs, ChatLaunchLaneConfig } from "../../../../shared/types";
 import type { DraftLaunchKind, DraftLaunchMode, PreparedDraftLaunch } from "../../../lib/draftLaunchJobs";
 import { CLOUD_LAUNCH_TOO_BIG_MESSAGE, cloudLaunchAppArgs, cloudLaunchLaneFields } from "../../../../shared/cloudLaneLaunch";
+import { launchPermissionWord } from "../../../../shared/permissionLadder";
 import { isCloudTierId } from "../../../../shared/cloudTiers";
 import { newCloudLaunchId } from "../../../../shared/accountCloudLaunches";
 import type { StartAccountCloudChat } from "../../../state/accountCloudLaunches";
@@ -98,7 +99,7 @@ export function buildAccountCloudDraftStart(input: {
     modelId: create.modelId ?? create.model,
     effort: create.reasoningEffort ?? null,
     fast: create.fastMode === true,
-    permissions: create.permissionMode ?? null,
+    permissions: launchPermissionWord(create),
     prompt: message.text ?? "",
     ...(isCloudTierId(input.sizeId) ? { sizeId: input.sizeId } : {}),
     sizeChoice: input.sizeChoice,

@@ -363,9 +363,14 @@ with full merge controls, a "From chat … · lane" line and **Go to chat** (or
 
 | Scope | When | Files |
 |---|---|---|
-| `linked` | The PR has `chatSessionIds` | Exactly those sessions, once each has no other open/draft linked PR. |
+| `linked` | The PR has `chatSessionIds` | Those sessions on the PR's own lane, once each has no other open/draft linked PR. |
 | `sweep` | No declared chats, every other lane PR closed or merged | Eligible non-chat sessions in the lane minus those another PR claims. |
 | `ambiguous` | No declared chats, another lane PR open or draft | Nothing. |
+
+Only the PR's own lane owns it. A link also reaches chats on other lanes (the
+parent of the subagent that opened it, a chat that armed PR Watch on it, a
+GitHub stack member); their own lane's PR files them, and its merge waits while
+this one is open. Filing them here settled a coordinator waiting on the person.
 
 Each PR is handled once. A first-sight merge (backfill, first snapshot after
 restart) files silently with no toast. Chats reach `linked` for PRs opened
@@ -569,7 +574,7 @@ changes. Sources: `shared/prWatch.ts`, `prChatWatchStore.ts`,
 `prWatchService.ts`, `PrWatchPill.tsx`, `PrWatchWakeLine.tsx` (iOS
 `WorkPrWatchWakeLine`).
 
-- Armed from the header pill menu, `daex prs watch|ship|unwatch <pr>` (default `$ADE_CHAT_SESSION_ID`), or the CTO tool `watchPullRequest`. Actions `pr.setChatWatch` (`mode: null` stops) and `pr.getChatWatches` on IPC, preload, web and sync. Only a DAEX chat, only a PR attached to a lane. Watching links the chat; unlinking stops the watch.
+- Armed from the header pill menu, `daex prs watch|ship|unwatch <pr>` (default `$ADE_CHAT_SESSION_ID`), or the CTO tool `watchPullRequest`. Actions `pr.setChatWatch` (`mode: null` stops) and `pr.getChatWatches` on IPC, preload, web and sync. Only a DAEX chat. A PR attached to a lane here is watched by its row, and watching links the chat; unlinking stops the watch. An open PR of this project's repository with no row here (its lane is on another machine, or outside DAEX) is watched by its `gh:` id (owner and repository in lower case, so every form names one watch): each pass reads it from GitHub (`getUnmappedPrSummary`, checks only for the head it reports) and links nothing; DAEX's own comments on it are recorded under that id. Before the first read answers, rest snapshots and deadlines use a stub from the id and the watch's recorded head. A PR GitHub refuses for good (404, 410, no access) goes through the unreadable-PR policy (a grace, then a last wake), not a silent stop. Once the PR gets a row here, stopping or arming by either id ends the `gh:` watch, so one PR never wakes a chat twice; arming by the row carries what the `gh:` watch had already told. Any form that names another repository is refused.
 - **Wakes on**: each failing check; required checks passing; new comments and reviews from people and agent reviewers (not deploy/CI/dependency bots); a review bot editing its comment; a new conflict; merge or close; no CI on a head for 10 minutes (`PR_WATCH_NO_CHECKS_GRACE_MS`); removal from the merge queue. Comments DAEX posted (`pull_request_ade_comments`) never wake it.
 - **Ship** holds news until every check on the head is terminal and an agent reviewer has spoken or 12 minutes passed (`PR_SHIP_REVIEW_BOT_GRACE_MS`); a conflict releases at once. Its wake text carries standing orders (fix CI and review in one push, answer threads, merge when green).
 - **Delivery**: the reactor ticks every minute and on poller changes; checks and comments are re-read when the row changed, at least every 3 minutes. The wake is a normal message with `kind: "wake"`, shown as one `pr_watch_wake` divider, never a user bubble.

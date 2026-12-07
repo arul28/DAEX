@@ -6200,6 +6200,7 @@ async function runCtoOperatorBridgeTool(
     listChats: agentChatService.listSessions,
     getChatStatus: agentChatService.getSessionSummary,
     getChatTranscript: agentChatService.getChatTranscript,
+    getChatTranscriptPage: agentChatService.getChatTranscriptPage,
     createChat: async (args) => agentChatService.createSession({ ...args, runtimeActor: await bridgeActor() }),
     updateChatSession: async (args) => agentChatService.updateSession({ ...args, runtimeActor: await bridgeActor() }),
     sendChatMessage: agentChatService.sendMessage,

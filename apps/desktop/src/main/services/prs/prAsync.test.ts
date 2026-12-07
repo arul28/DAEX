@@ -1251,6 +1251,7 @@ describe("prMergeAutoSettlementService", () => {
       db: db as any,
       sessionService: withSessionLookup({
         list: vi.fn(() => [{
+          laneId: "lane-1",
           id: "chat-ready",
           toolType: "claude-chat",
           archivedAt: null,
@@ -1771,6 +1772,7 @@ describe("prMergeAutoSettlementService", () => {
       db: db as any,
       sessionService: withSessionLookup({
         list: vi.fn(() => [{
+          laneId: "lane-1",
           id: "chat-ready",
           toolType: "claude-chat",
           archivedAt: null,
@@ -2034,6 +2036,27 @@ describe("prMergeAutoSettlementService", () => {
     ]);
   });
 
+  it("files only the linked chats on the PR's own lane, never a coordinator on another lane", async () => {
+    // Seen live: a chat on its own lane was linked to another lane's PR (it
+    // armed a watch on it); that PR's merge settled it while it waited on the
+    // person.
+    const { service, settleSessionsReportingAborts } = createLaneSweepService({
+      sessions: [
+        { laneId: "lane-1", id: "chat-owner", toolType: "codex-chat" },
+        { laneId: "lane-3", id: "chat-coordinator", toolType: "claude-chat" },
+      ],
+    });
+    const linkedPr = createSummary({ state: "open", chatSessionIds: ["chat-owner", "chat-coordinator"] });
+
+    await service.processSnapshot({ prs: [linkedPr], polledAt: "2026-03-24T12:00:00.000Z" });
+    await service.processSnapshot({
+      prs: [{ ...linkedPr, state: "merged", mergedAt: "2026-03-24T12:01:00.000Z" }],
+      polledAt: "2026-03-24T12:01:05.000Z",
+    });
+
+    expect(settleSessionsReportingAborts.mock.calls.flatMap(([ids]) => ids)).toEqual(["chat-owner"]);
+  });
+
   /**
    * The adapter both PR-polling hosts build their gate from — desktop `main.ts`
    * and the brain's `bootstrap.ts`. In a normal install it is the BRAIN that
@@ -2171,7 +2194,7 @@ describe("PR-origin merge lifecycle", () => {
     expect(f.sessions.get("chat-0")?.settledAt).toBeNull();
   });
 
-  it("clears a stale origin whose chat moved lanes so the merged PR is still handled", async () => {
+  it("clears a stale origin whose chat moved lanes so the merged PR is still handled, and leaves the moved chat alone", async () => {
     const f = await fixture(1, false); f.complete();
     // The claimed chat is moved to another lane (updateMeta({ laneId })) while
     // the origin row keeps the original lane. The commit guard would reject the
@@ -2184,7 +2207,7 @@ describe("PR-origin merge lifecycle", () => {
     f.db.run("update terminal_sessions set lane_id = 'lane-elsewhere' where id = 'chat-0'");
     await f.poll();
     expect(f.pending()).toBe(0);
-    // Settled through the normal path (chatSessionIds declares chat-0) without the origin guard.
-    expect(f.sessions.get("chat-0")?.settledAt).not.toBeNull();
+    // The chat now lives on another lane, so this lane's merge no longer owns it.
+    expect(f.sessions.get("chat-0")?.settledAt).toBeNull();
   });
 });

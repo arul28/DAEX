@@ -79,6 +79,7 @@ import { BRAND } from "../../../../desktop/src/shared/brand";
 import { applyPickedChatSettings, type ApplyChatSettings } from "../cloudChats/queuedChatSettings";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 import { isAdeCloudMac } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { providerFieldsNameAccess, type SessionPermissionFields } from "../../../../desktop/src/shared/permissionLadder";
 
 type Logger = {
   info: (event: string, meta?: Record<string, unknown>) => void;
@@ -518,16 +519,26 @@ function launchPayloadOf(
         ...(facts.color ? { color: facts.color } : {}),
       }
     : facts;
+  const baseCreate = baseChat?.create && typeof baseChat.create === "object" ? baseChat.create as Record<string, unknown> : null;
+  // An older app built the server's word from `permissionMode` alone, so a
+  // pick made in the provider's own fields (Claude's full access) arrived as
+  // the fallback "default" and the chat started asking. That fallback never
+  // replaces the app's own access fields; any other word is the pick (the
+  // phone sends its word only there, e.g. "plan" beside Muse's mode).
+  const baseNamesAccess = Boolean(baseCreate && chat)
+    && (baseCreate!.provider == null || baseCreate!.provider === chat!.provider)
+    && providerFieldsNameAccess({ ...baseCreate, provider: chat!.provider } as SessionPermissionFields);
+  const keepBaseAccess = chat?.permissions === "default" && baseNamesAccess;
   const chatPayload = chat
     ? {
         chat: {
           create: {
-            ...(baseChat?.create && typeof baseChat.create === "object" ? baseChat.create as Record<string, unknown> : {}),
+            ...(baseCreate ?? {}),
             provider: chat.provider,
             model: chat.modelId,
             modelId: chat.modelId,
             ...(chat.effort ? { reasoningEffort: chat.effort } : {}),
-            permissionMode: chat.permissions,
+            ...(keepBaseAccess ? {} : { permissionMode: chat.permissions }),
             ...(chat.fast ? { fastMode: true } : {}),
           },
           message: {

@@ -18061,6 +18061,7 @@ export function createAgentChatService(args: {
         getChatStatus: getSessionSummary,
         armChatWait: (args) => chatWaitRegistry.arm(args),
         getChatTranscript,
+        getChatTranscriptPage,
         // In-process CTO tools: the CTO is trusted with permissions but, like
         // any non-person caller, never moves the machine's launch defaults.
         createChat: (createArgs) => createSession({ ...createArgs, runtimeActor: { kind: "cto" } }),
@@ -18750,6 +18751,15 @@ export function createAgentChatService(args: {
       if (oldestSourceOffset != null) {
         nextCursor = oldestSourceOffset > 0 ? oldestSourceOffset : null;
       }
+      // The read reached the file's start and every message it found is in
+      // this page: only non-message lines (session start) are older, so a
+      // further page would come back empty. A row too large to page could
+      // hide a message, so its page keeps the cursor.
+      if (
+        cursor === 0
+        && entries.length === converted.length
+        && !collected.some((row) => omittedHistoryRowMayHoldMessage(row.envelope))
+      ) nextCursor = null;
     }
     // A message too large to page, inside the returned entries, is missing
     // from this page.

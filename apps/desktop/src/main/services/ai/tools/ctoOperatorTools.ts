@@ -22,7 +22,7 @@ import {
 } from "./ctoCrossMachineTools";
 import { createFollowChatTool, type CtoFollowChatsDeps } from "./ctoFollowTools";
 import { linearLifecycleToolBuilders } from "./ctoLinearLifecycleTools";
-import { spawnedChatAccess } from "../../../../shared/permissionLadder";
+import { GENERIC_BY_LEVEL, permissionFieldsForLevel, spawnedChatAccess, type PermissionLevel } from "../../../../shared/permissionLadder";
 import type { CtoRemoteChildNote } from "../../cto/ctoRemoteChildren";
 import type { CtoNamedMachine } from "../../cto/ctoStallJudgeHost";
 import { DEFAULT_ADE_TOOL_BUDGET_MS, REMOTE_CALL_ALLOWANCE_MS } from "./toolDeadline";
@@ -274,6 +274,18 @@ export interface CtoOperatorToolDeps {
     }>;
     truncated: boolean;
     totalEntries: number;
+  }>;
+  /** Byte-cursor pages of a chat's transcript, back to its first message (`getChatTranscript` with `before`). */
+  getChatTranscriptPage?: (args: {
+    sessionId: string;
+    beforeOffset?: number;
+    limit?: number;
+    maxChars?: number;
+  }) => Promise<{
+    sessionId: string;
+    entries: Array<{ role: "user" | "assistant"; text: string; timestamp: string; turnId?: string }>;
+    truncated: boolean;
+    nextCursor: number | null;
   }>;
   createChat: (args: AgentChatCreateArgs) => Promise<AgentChatSession>;
   updateChatSession: (args: {
@@ -854,6 +866,29 @@ function defineLazyTool(tools: CtoOperatorToolMap, name: string, build: () => Ct
   });
 }
 
+/**
+ * A chat on a new DAEX Cloud computer at the access the CTO named, in the
+ * generic word and the provider's own fields alike. `default` keeps the
+ * provider's own default there (Codex on a cloud computer runs with full
+ * access), and `config-toml` (Codex reading its own file) has no level: both
+ * go as the word alone.
+ */
+function cloudChatAccessFields(provider: string, permissionMode: string): Record<string, unknown> {
+  const level = permissionMode === "default"
+    ? undefined
+    : (Object.keys(GENERIC_BY_LEVEL) as PermissionLevel[]).find((candidate) => GENERIC_BY_LEVEL[candidate] === permissionMode);
+  return level ? { permissionMode, ...permissionFieldsForLevel(provider, level) } : { permissionMode };
+}
+
+/**
+ * A first transcript page with no entries and nothing older: the chat has no
+ * paged transcript yet, and the plain read answers from what it keeps in
+ * memory. An empty page with a cursor is a run of tool calls; it pages on.
+ */
+function isEmptyLastTranscriptPage(page: { entries?: unknown; nextCursor?: unknown } | null): boolean {
+  return (!Array.isArray(page?.entries) || page.entries.length === 0) && typeof page?.nextCursor !== "number";
+}
+
 export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorToolMap {
   const tools: CtoOperatorToolMap = {};
 
@@ -1306,7 +1341,10 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
                 model: resolved.model ?? "",
                 ...(selectedModelId ? { modelId: selectedModelId } : {}),
                 reasoningEffort: reasoningEffort ?? deps.defaultReasoningEffort ?? null,
-                ...(permissionMode !== undefined ? { permissionMode } : {}),
+                // The provider's own fields too: the new computer has no parent
+                // chat to read a level from, and the word alone reads differently
+                // per provider.
+                ...(permissionMode !== undefined ? cloudChatAccessFields(resolved.provider, permissionMode) : {}),
                 ...(droidPermissionMode !== undefined ? { droidPermissionMode } : {}),
                 ...(title?.trim() ? { title: title.trim() } : {}),
                 surface: "work",
@@ -1746,40 +1784,78 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
   }));
 
   defineLazyTool(tools, "getChatTranscript", () => core({
-    description: "Read recent user and assistant turns for a DAEX chat session without focusing the UI. Pass machine for a chat on another machine.",
+    description:
+      "Read a DAEX chat's user and assistant turns without focusing the UI, newest first in pages: pass the "
+      + "`nextBefore` it returns as `before` for the older turns, back to the chat's first message (nextBefore null). "
+      + "For a child's whole final turn use limit 10 and a large maxChars. Pass machine for a chat on another machine.",
     inputSchema: z.object({
       sessionId: z.string(),
       limit: z.number().int().positive().max(100).optional().default(20),
-      maxChars: z.number().int().positive().max(40000).optional().default(8000),
+      maxChars: z.number().int().positive().max(120_000).optional().default(8000),
+      before: z.number().int().min(0).optional().describe("The nextBefore of the previous page."),
       machine: machineArgSchema,
       project: projectArgSchema,
     }),
-    execute: async ({ sessionId, limit, maxChars, machine, project }) => {
+    execute: async ({ sessionId, limit, maxChars, before, machine, project }) => {
       try {
         const target = await remoteMachineForChat(sessionId, machine, project);
         if (target) {
-          const raw = await runRemote(target, {
-            domain: "chat",
-            action: "readTranscript",
-            args: { sessionId, limit, maxChars },
-          });
-          const record = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
+          const asRecord = (raw: unknown) => raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
+          let raw: unknown = null;
+          let paged = false;
+          try {
+            raw = await runRemote(target, {
+              domain: "chat",
+              action: "readTranscriptPage",
+              args: { sessionId, limit, maxChars, ...(before !== undefined ? { beforeOffset: before } : {}) },
+            });
+            paged = before !== undefined || !isEmptyLastTranscriptPage(asRecord(raw));
+          } catch (error) {
+            // A CLI terminal or an older runtime has no paged read: the newest turns still answer the first page.
+            if (before !== undefined) throw error;
+          }
+          if (!paged) {
+            raw = await runRemote(target, { domain: "chat", action: "readTranscript", args: { sessionId, limit, maxChars } });
+          }
+          const record = asRecord(raw);
           const entries = Array.isArray(raw) ? raw : Array.isArray(record?.entries) ? record.entries as unknown[] : [];
+          const nextBefore = paged && typeof record?.nextCursor === "number" ? record.nextCursor : null;
           return {
             success: true,
             ...onMachine(target),
             sessionId,
             entries,
             truncated: record?.truncated === true,
-            totalEntries: typeof record?.totalEntries === "number" ? record.totalEntries : entries.length,
+            ...(paged ? {} : { totalEntries: typeof record?.totalEntries === "number" ? record.totalEntries : entries.length }),
             count: entries.length,
+            nextBefore,
           };
         }
+        if (deps.getChatTranscriptPage) {
+          try {
+            const page = await deps.getChatTranscriptPage({
+              sessionId,
+              limit,
+              maxChars,
+              ...(before !== undefined ? { beforeOffset: before } : {}),
+            });
+            if (before !== undefined || !isEmptyLastTranscriptPage(page)) {
+              const { nextCursor, ...rest } = page;
+              return { success: true, ...rest, count: page.entries.length, nextBefore: nextCursor };
+            }
+          } catch (error) {
+            // A CLI terminal has no paged transcript: its report reads below.
+            if (before !== undefined) throw error;
+          }
+        }
+        // The plain read has no cursor: answering `before` with the newest turns would pass them off as older ones.
+        if (before !== undefined) return { success: false, error: "This runtime cannot page a chat's transcript; read it without before." };
         const transcript = await deps.getChatTranscript({ sessionId, limit, maxChars });
         return {
           success: true,
           ...transcript,
           count: transcript.entries.length,
+          nextBefore: null,
         };
       } catch (error) {
         return { success: false, error: getErrorMessage(error) };
@@ -1929,6 +2005,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       + "or reviews, the branch starts conflicting, or the PR merges or closes. 'ship' adds standing instructions to "
       + "take the PR all the way to merged (fix CI and review findings in one push, rebase only on a real conflict, "
       + "merge when green) and waits until CI and the review bots have finished before waking. 'off' stops it. "
+      + "Any open PR of this repo works by number or URL, including one whose lane is on another machine. "
       + "Defaults to your own thread; pass sessionId to watch for a worker chat.",
     inputSchema: z.object({
       pr: z.string().trim().min(1).describe("DAEX PR id, PR number, or PR URL."),
@@ -1938,7 +2015,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
     execute: async ({ pr, mode, sessionId }) => {
       if (!deps.prService) return { success: false, error: "PR service is not available." };
       try {
-        const watch = deps.prService.setChatWatch({
+        const watch = await deps.prService.setChatWatch({
           prId: pr,
           sessionId: sessionId ?? deps.currentSessionId,
           mode: mode === "off" ? null : mode,
@@ -4243,16 +4320,19 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       "Read your whole conversation with the person, including everything before a fresh context. "
       + "Without `query`: the newest messages first, a page at a time (pass `nextBefore` as `before` for older ones). "
       + "With `query`: the messages containing all its words, newest first, each with the message before and after it. "
+      + "Page entries are cut to about 600 characters; one marked `truncated` reads in full with `id` set to its `id`. "
       + "Use it before asking the person to repeat anything.",
     inputSchema: z.object({
       query: z.string().trim().min(1).optional(),
       before: z.string().trim().min(1).optional().describe("The nextBefore of the previous page."),
       limit: z.number().int().min(1).max(50).optional().describe("Default 20."),
+      id: z.string().trim().min(1).optional().describe("An entry's id: returns that one message in full."),
     }),
-    execute: async ({ query, before, limit }) => {
+    execute: async ({ query, before, limit, id }) => {
       if (!deps.readHistory) return { success: false, error: "Conversation history is not available on this runtime." };
       try {
         const page = await deps.readHistory({
+          ...(id ? { id } : {}),
           ...(query ? { query } : {}),
           ...(before ? { before } : {}),
           ...(limit ? { limit } : {}),

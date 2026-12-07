@@ -241,7 +241,11 @@ CTO's own model when none), in the person's time zone: every 6 turns when at
 least 12,000 uncovered characters exist, and forced on every fresh thread. One
 update per chat at a time; at most 4 helper calls of 40,000 chars per run; the
 story only moves forward (`coveredThrough`). An answer must look like a story
-(`acceptCtoStoryAnswer`) or it is dropped and that chat waits 10 minutes. An
+(`acceptCtoStoryAnswer`): it starts at a story heading (a short neutral lead-in
+is dropped), carries no refusal or apology, no echoed prompt tag or
+`<system-reminder>`, and keeps at least 35% of the previous story's length. A
+rejected answer is asked for once more; a second one keeps the old story and
+that chat waits 10 minutes. An
 unreadable `story.json` stops updates (`cto.story_unreadable`) rather than being
 overwritten.
 
@@ -268,9 +272,22 @@ and Settings › Memory › Archive. Every UI call carries the home's pin.
 
 ### `readHistory`
 
-`readHistory({ query?, before?, limit? })` reads every CTO session of the project:
-paged newest first, or every-word search with neighbouring messages. Limit 20
-(max 50).
+`readHistory({ query?, before?, limit?, id? })` reads every CTO session of the
+project: paged newest first, or every-word search with neighbouring messages.
+Limit 20 (max 50). Page entries are cut to about 600 characters; each carries an
+`id` (`<session>@<byte offset>`) and `truncated: true` when cut, and
+`readHistory({ id })` returns that one message in full (up to 200,000 chars),
+read where it lies when it is older than the call's 8 MB budget reaches.
+
+`getChatTranscript` pages a chat back to its first message: each answer carries
+`nextBefore` (a byte cursor; null at the start), passed back as `before`. A
+child's report cut at 3,500 characters names the read that returns its whole
+final turn (`daex chat read <id> --limit 10 --max-chars 120000`, or
+`getChatTranscript` with limit 10 and maxChars 120000).
+
+`watchPullRequest` takes any open PR of this project's repository by number or
+URL, including one whose lane is on another machine; that watch reads GitHub by
+the PR's `gh:` id ([PR Watch](../pull-requests/README.md#pr-watch--ship-waking-the-chat)).
 
 ### Where the identity is stored
 
