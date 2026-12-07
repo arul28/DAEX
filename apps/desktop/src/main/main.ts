@@ -2170,8 +2170,8 @@ app.whenReady().then(async () => {
    * Nothing in the window or in a project open waits on any of them.
    */
   const afterFirstLoadStarts: Array<{ name: string; run: () => void }> = [];
-  /** After the first page load; the renderer shows its prompt box well inside this. */
-  const DEFERRED_LAUNCH_JOBS_DELAY_MS = 2_000;
+  /** After the first page load; keeps background orphan sweeps clear of cold-boot composer focus. */
+  const DEFERRED_LAUNCH_JOBS_DELAY_MS = 5_000;
   const runAfterFirstLoadStarts = (): void => {
     for (const job of afterFirstLoadStarts.splice(0)) {
       try {
@@ -10167,25 +10167,32 @@ app.whenReady().then(async () => {
         (event, meta) => logMachineEvent("warn", event, meta),
       );
 
-      // Deliver any staged board move before teardown starts. This is the only
-      // awaited drain: `staged.dispatch()` sends a chat message, so it needs a
-      // live `agentChatService` and an unflushed db — both gone by the time
-      // `closeAllProjectContexts` / `runImmediateProcessCleanup` have run. It
-      // sits first so a slow browser-storage flush cannot eat its budget; the
-      // force timer still bounds the whole sequence.
-      try {
-        enterShutdownStep("staged_board_moves");
-        await flushStagedBoardMoves();
-      } catch (error) {
-        shutdownLogger.error("app.staged_board_move_flush_failed", {
-          reason: args.reason,
-          // The Error itself, so `logBridge` lifts it into the Sentry event and
-          // the issue groups by the real failure; `errorText` keeps the
-          // sentence on disk, which `JSON.stringify` writes an Error without.
-          error,
-          errorText: error instanceof Error ? error.message : String(error),
-        });
-      }
+      // Deliver any staged board move before teardown starts, overlapping with
+      // the independent built-in browser storage flush so both complete before
+      // `builtInBrowserService.dispose()` runs (the force timer still bounds
+      // the whole sequence). `staged.dispatch()` sends a chat message, so it
+      // needs a live `agentChatService` and an unflushed db — both gone by the
+      // time `closeAllProjectContexts` / `runImmediateProcessCleanup` have run.
+      enterShutdownStep("staged_board_moves_and_browser_flush");
+      await Promise.all([
+        flushStagedBoardMoves().catch((error: unknown) => {
+          shutdownLogger.error("app.staged_board_move_flush_failed", {
+            reason: args.reason,
+            // The Error itself, so `logBridge` lifts it into the Sentry event and
+            // the issue groups by the real failure; `errorText` keeps the
+            // sentence on disk, which `JSON.stringify` writes an Error without.
+            error,
+            errorText: error instanceof Error ? error.message : String(error),
+          });
+        }),
+        builtInBrowserService.flushStorage().catch((error: unknown) => {
+          shutdownLogger.error("app.browser_storage_flush_failed", {
+            reason: args.reason,
+            error,
+            errorText: error instanceof Error ? error.message : String(error),
+          });
+        }),
+      ]);
 
       try {
         autoUpdateService?.dispose();
@@ -10196,19 +10203,6 @@ app.whenReady().then(async () => {
         keepAwakeService?.dispose();
       } catch {
         // ignore
-      }
-      try {
-        enterShutdownStep("browser_storage_flush");
-        await builtInBrowserService.flushStorage();
-      } catch (error) {
-        shutdownLogger.error("app.browser_storage_flush_failed", {
-          reason: args.reason,
-          // The Error itself, so `logBridge` lifts it into the Sentry event and
-          // the issue groups by the real failure; `errorText` keeps the
-          // sentence on disk, which `JSON.stringify` writes an Error without.
-          error,
-          errorText: error instanceof Error ? error.message : String(error),
-        });
       }
       try {
         builtInBrowserService.dispose();
@@ -10254,22 +10248,23 @@ app.whenReady().then(async () => {
         // quit past the force timer.
         enterShutdownStep("destroy_windows");
         destroyWindowsForExit();
-        enterShutdownStep("runtime_drain");
-        await localRuntimePool.drain({ timeoutMs: 2_000 });
-        // Sentry flushes alongside analytics: a crash that triggered this
-        // shutdown is the report that must not be lost to the exit. On Windows the
-        // brain this desktop spawned is asked to shut down in the same window, and
-        // force-killed if it is still up after 3 s.
+        // Overlap independent analytics shutdown with runtime pool drain ->
+        // cooperative owned-brain stop, then flush Sentry immediately after so
+        // any error/warning emitted during drain or shutdown is not dropped
+        // (and resolves in ~1 ms when no Sentry events are queued).
         enterShutdownStep("final_flush");
         const finalPart = <T,>(name: string, run: () => Promise<T>): Promise<T> => {
           pendingFinalParts.add(name);
           return run().finally(() => pendingFinalParts.delete(name));
         };
         await Promise.all([
-          finalPart("analytics", () => productAnalyticsService.shutdown()),
-          finalPart("sentry", () => flushSentry(2_000)),
-          finalPart("owned_runtime_stop", () => localRuntimePool.stopOwnedRuntimeCooperatively()),
+          finalPart("analytics", () => settledWithin(productAnalyticsService.shutdown(), 1_000, undefined)),
+          finalPart("runtime_drain_and_stop", async () => {
+            await localRuntimePool.drain({ timeoutMs: 1_000 });
+            await localRuntimePool.stopOwnedRuntimeCooperatively();
+          }),
         ]);
+        await finalPart("sentry", () => flushSentry(1_000));
         enterShutdownStep("process_cleanup");
         runImmediateProcessCleanup(`complete:${args.reason}`);
       }

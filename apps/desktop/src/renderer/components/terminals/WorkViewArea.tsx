@@ -4,7 +4,7 @@ import { lazy, Suspense, useMemo, useCallback, useEffect, useLayoutEffect, useRe
 import { notifyDesktopWindowReady } from "../../lib/windowReady";
 import { RemoteMachineUpdateGate } from "../remoteTargets/RemoteMachineUpdateGate";
 import { useNavigate } from "react-router-dom";
-import { AnimatePresence, motion, useIsPresent } from "motion/react";
+import { AnimatePresence, motion, useIsPresent, usePresenceData } from "motion/react";
 import { STANDARD_EASE } from "../../lib/motion";
 import { previewRowsFromTranscript, transcriptUsesAlternateScreen } from "./terminalPreviewRows";
 import {
@@ -1207,12 +1207,23 @@ const WORK_AREA_MODE_VARIANTS = {
  * `single <-> empty` switch. Focus helpers (`workShortcuts.ts`) skip exiting
  * layers by that attribute.
  */
+const EXITING_LAYER_STYLE = { pointerEvents: "none" } as const;
+const EXITING_DOCK_LAYER_STYLE = { pointerEvents: "none", display: "none" } as const;
+const EXITING_FOCUSABLE_SELECTOR =
+  'a[href], button, input, select, textarea, [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"])';
+
 function WorkAreaModeLayer({ dock, children }: { dock: boolean; children: React.ReactNode }) {
   const isPresent = useIsPresent();
+  const presenceDock = usePresenceData();
+  // AnimatePresence preserves the exiting child's props while updating `custom`
+  // via PresenceContext, so read the current transition mode for exit paths.
+  const exitDock = typeof presenceDock === "boolean" ? presenceDock : dock;
   const ref = useRef<HTMLDivElement>(null);
   // While exiting, release focus and remove outgoing controls from sequential
   // tab order so neither Tab navigation nor delayed timers can focus an
-  // outgoing surface without toggling HTML `inert`.
+  // outgoing surface without toggling HTML `inert`. For instant `dock` swaps
+  // (`single <-> empty`), `display: none` already hides the outgoing subtree in
+  // O(1) without walking thousands of transcript elements.
   useLayoutEffect(() => {
     if (isPresent) return;
     const layer = ref.current;
@@ -1221,12 +1232,19 @@ function WorkAreaModeLayer({ dock, children }: { dock: boolean; children: React.
     if (active instanceof HTMLElement && layer.contains(active)) {
       active.blur();
     }
-    for (const el of layer.querySelectorAll<HTMLElement>(
-      'a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])',
-    )) {
+    if (exitDock) return;
+    const savedTabIndexes: Array<[HTMLElement, string | null]> = [];
+    for (const el of layer.querySelectorAll<HTMLElement>(EXITING_FOCUSABLE_SELECTOR)) {
+      savedTabIndexes.push([el, el.getAttribute("tabindex")]);
       el.tabIndex = -1;
     }
-  }, [isPresent]);
+    return () => {
+      for (const [el, prev] of savedTabIndexes) {
+        if (prev === null) el.removeAttribute("tabindex");
+        else el.setAttribute("tabindex", prev);
+      }
+    };
+  }, [exitDock, isPresent]);
   // A reply that answers before any dissolve ends shows at once.
   useEffect(() => onSendHandoffSettle((tookOverAtMs) => {
     for (const animation of ref.current?.getAnimations() ?? []) {
@@ -1244,12 +1262,13 @@ function WorkAreaModeLayer({ dock, children }: { dock: boolean; children: React.
         if (event.target instanceof HTMLElement) event.target.blur();
       }
     : undefined;
+  const exitingStyle = exitDock ? EXITING_DOCK_LAYER_STYLE : EXITING_LAYER_STYLE;
   return (
     <motion.div
       ref={ref}
       className="absolute inset-0"
       data-work-layer-exiting={isPresent ? undefined : "1"}
-      style={isPresent ? undefined : { pointerEvents: "none" }}
+      style={isPresent ? undefined : exitingStyle}
       onFocusCapture={blockExitingFocus}
       onKeyDownCapture={blockExitingInput}
       onBeforeInputCapture={blockExitingInput}

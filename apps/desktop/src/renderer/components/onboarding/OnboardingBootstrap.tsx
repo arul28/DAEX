@@ -51,7 +51,13 @@ function escapeBelongsToInnerLayer(event: KeyboardEvent, gate: HTMLElement | nul
  * (`useFirstRunSteps`' `skipAgents`): its status and sign-ins would go to
  * that machine.
  */
-export function OnboardingBootstrap() {
+export function OnboardingBootstrap({
+  autoReplay = false,
+  onReplayListenerReady,
+}: {
+  autoReplay?: boolean;
+  onReplayListenerReady?: () => void;
+} = {}) {
   const remoteTab = useAppStore((state) => state.projectBinding?.kind === "remote");
   const web = isWebClientMode();
   const steps = useFirstRunSteps({
@@ -63,6 +69,9 @@ export function OnboardingBootstrap() {
   // Someone opening a lane shared with them came for that lane: the welcome waits until they leave its page.
   const onSharedLanePage = useLocation().pathname.startsWith(LANE_SHARE_GUEST_ROUTE);
   const gateRef = useRef<HTMLDivElement | null>(null);
+  const autoReplayedRef = useRef(false);
+  const onReplayListenerReadyRef = useRef(onReplayListenerReady);
+  onReplayListenerReadyRef.current = onReplayListenerReady;
 
   useEffect(() => {
     const replay = () => {
@@ -71,8 +80,13 @@ export function OnboardingBootstrap() {
       restart();
     };
     window.addEventListener(ADE_WELCOME_VIDEO_REPLAY_EVENT, replay);
+    onReplayListenerReadyRef.current?.();
+    if (autoReplay && !autoReplayedRef.current) {
+      autoReplayedRef.current = true;
+      replay();
+    }
     return () => window.removeEventListener(ADE_WELCOME_VIDEO_REPLAY_EVENT, replay);
-  }, [restart, web]);
+  }, [autoReplay, restart, web]);
 
   const open = !onSharedLanePage && (phase === "welcome" || phase === "agents" || phase === "projects");
 

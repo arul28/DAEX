@@ -7,6 +7,73 @@ import { useActiveScene } from "../../scene/useScene";
 import { backdropThemeFromScene, type ScenePalette } from "../../scene/scenePalette";
 import { SceneImageLayer } from "../../scene/SceneImageLayer";
 import type { ScenePreferences } from "../../scene/scenePreferences";
+import { scheduleAfterIdleAndTyping } from "../../lib/composerTypingActivity";
+
+/**
+ * Serializes WebGL backdrop initialization across concurrent mounts (e.g. TopBar
+ * + WorkViewArea on cold launch) so two shader compilations never run back-to-back
+ * in the same frame and stall cold-boot or Cmd+Shift+N composer responsiveness.
+ * Static CSS gradients cover the box immediately on frame 0 with zero flash.
+ */
+const BACKDROP_WEBGL_INIT_DELAY_MS = 350;
+const BACKDROP_WEBGL_STAGGER_MS = 140;
+
+type QueuedBackdropInit = {
+  run: () => void;
+  enqueuedAt: number;
+};
+
+const backdropInitQueue: QueuedBackdropInit[] = [];
+let activeBackdropInit: QueuedBackdropInit | null = null;
+let cancelActiveBackdropInit: (() => void) | null = null;
+let lastBackdropInitCompletedAt = -Infinity;
+
+function pumpBackdropInitQueue(): void {
+  if (activeBackdropInit) return;
+  const next = backdropInitQueue.shift();
+  if (!next) return;
+  activeBackdropInit = next;
+  const now = performance.now();
+  const sinceEnqueued = Math.max(0, now - next.enqueuedAt);
+  const initialRemaining = Math.max(0, BACKDROP_WEBGL_INIT_DELAY_MS - sinceEnqueued);
+  const sinceLast = now - lastBackdropInitCompletedAt;
+  const staggerRemaining = sinceLast >= 0 && sinceLast < BACKDROP_WEBGL_STAGGER_MS
+    ? BACKDROP_WEBGL_STAGGER_MS - sinceLast
+    : 0;
+  cancelActiveBackdropInit = scheduleAfterIdleAndTyping(() => {
+    cancelActiveBackdropInit = null;
+    activeBackdropInit = null;
+    try {
+      next.run();
+    } finally {
+      lastBackdropInitCompletedAt = performance.now();
+      pumpBackdropInitQueue();
+    }
+  }, {
+    minDelayMs: Math.ceil(Math.max(initialRemaining, staggerRemaining)),
+    typingQuietMs: 180,
+  });
+}
+
+function scheduleStaggeredBackdropInit(run: () => void): () => void {
+  const entry: QueuedBackdropInit = { run, enqueuedAt: performance.now() };
+  backdropInitQueue.push(entry);
+  pumpBackdropInitQueue();
+  return () => {
+    const idx = backdropInitQueue.indexOf(entry);
+    if (idx !== -1) {
+      backdropInitQueue.splice(idx, 1);
+      return;
+    }
+    if (activeBackdropInit === entry) {
+      activeBackdropInit = null;
+      const cancel = cancelActiveBackdropInit;
+      cancelActiveBackdropInit = null;
+      cancel?.();
+      pumpBackdropInitQueue();
+    }
+  };
+}
 
 export {
   BACKDROP_FRAME_MS,
@@ -136,9 +203,10 @@ export function WorkToolPickerBackdrop({
     let cancelled = false;
     let canvas: HTMLCanvasElement | null = null;
     let renderer: BackdropRenderer | null = null;
-    // Let the first frame paint the static CSS gradient + focused composer
-    // before compiling/binding WebGL so ⌘⇧N and cold launch stay instant.
-    const rafId = window.requestAnimationFrame(() => {
+    // Let initial paint, composer focus, and opening keystrokes complete on the
+    // static CSS gradient before compiling/linking WebGL shaders; concurrent
+    // backdrops stagger so TopBar + WorkViewArea never compile in the same frame.
+    const cancelScheduled = scheduleStaggeredBackdropInit(() => {
       if (cancelled) return;
       const acquired = acquireBackdropCanvas();
       host.appendChild(acquired);
@@ -165,7 +233,7 @@ export function WorkToolPickerBackdrop({
     });
     return () => {
       cancelled = true;
-      window.cancelAnimationFrame(rafId);
+      cancelScheduled();
       if (renderer) {
         renderer.dispose({ keepContext: true });
         if (rendererRef.current === renderer) rendererRef.current = null;

@@ -121,19 +121,3 @@ export function createComposerDraftStore(initial: string): ComposerDraftStore {
     },
   };
 }
-
-/**
- * Timestamp (document `performance.now()`) of the latest live keystroke in any
- * chat composer. Used by `AgentChatPane` to briefly yield non-urgent transcript
- * flushes during active typing so keystrokes and accessibility readbacks never
- * collide with heavy tool/stream commits.
- */
-let lastTypingActivityAtMs = -Infinity;
-
-export function noteComposerTypingActivity(): void {
-  lastTypingActivityAtMs = performance.now();
-}
-
-export function lastComposerTypingAtMs(): number {
-  return lastTypingActivityAtMs;
-}
