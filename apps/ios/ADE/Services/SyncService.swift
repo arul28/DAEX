@@ -4838,8 +4838,12 @@ final class SyncService: ObservableObject {
   /// Every side chat id this phone has seen. A side chat is never a Work row,
   /// even after its main chat's pointer is gone from every cache.
   var knownSideChatSessionIds: Set<String> = []
-  /// Bumped whenever `sideChatPointerOverrides` changes, so the Work list and
-  /// an open chat re-read their side-chat marks.
+  /// What this phone heard live of each main chat's side chat while it runs
+  /// (`session_meta_updated`): answering or not, and how far behind. Newer than
+  /// summaries and roster rows, which catch up at the next refresh.
+  var sideChatLiveStatus: [String: SyncSideChatLiveStatus] = [:]
+  /// Bumped whenever `sideChatPointerOverrides` or `sideChatLiveStatus`
+  /// changes, so the Work list and an open chat re-read their side-chat marks.
   @Published var sideChatRevision = 0
   /// Set when the connected host advertised `chat.startLaunch` but then
   /// rejected it as an unknown command; new chats fall back to the chained
@@ -29119,6 +29123,14 @@ extension SyncService {
         sideSessionId: eventDict["sideChatSessionId"] as? String
       )
     }
+    // It started or stopped answering, or the main chat finished a turn it missed.
+    if let eventDict {
+      let answering = eventDict["sideChatAnswering"] as? Bool
+      let turnsBehind = (eventDict["sideChatTurnsBehind"] as? NSNumber)?.intValue
+      if answering != nil || turnsBehind != nil {
+        noteSideChatLiveStatus(mainSessionId: envelope.sessionId, answering: answering, turnsBehind: turnsBehind)
+      }
+    }
     if adoptedTitle != nil || adoptedManuallyNamed != nil {
       try? database.updateSessionMeta(
         sessionId: envelope.sessionId,
@@ -32856,10 +32868,32 @@ struct SyncSideChatPointer: Equatable {
   }
 }
 
+/// What the phone heard live of a main chat's side chat. Nil fields were not heard.
+struct SyncSideChatLiveStatus: Equatable {
+  var answering: Bool?
+  var turnsBehind: Int?
+}
+
+/// `chat.startSideChat` reuse (desktop `AgentChatSideChatReuse`): `continue`
+/// uses the side chat as it is, `fresh` ends it and forks again from the
+/// latest turn, `ask` sends nothing to one that is behind (`needsChoice`).
+enum WorkSideChatReuse: String {
+  case ask
+  case `continue`
+  case fresh
+}
+
 /// `chat.startSideChat` answer: the side chat, and whether this call made it.
+/// An older host omits the rest.
 struct AgentChatStartSideChatResult: Decodable, Equatable {
   var session: AgentChatSession
   var created: Bool
+  /// How many of the main chat's turns finished after this side chat's fork.
+  var turnsBehind: Int? = nil
+  /// `reuse: ask` found a side chat that is behind: nothing was sent.
+  var needsChoice: Bool? = nil
+  /// The side chat a `fresh` start ended.
+  var endedSessionId: String? = nil
 }
 
 /// `chat.endSideChat` answer: the side chat that was ended, or nil.
@@ -32878,13 +32912,21 @@ extension SyncService {
   /// chat (or returns the one it has) and sends `text` to it. Empty text only
   /// opens it. The side chat lives on the main chat's machine, so its routing
   /// is copied from the main chat before anything reads or sends for it.
-  func startSideChat(mainSessionId: String, text: String) async throws -> AgentChatStartSideChatResult {
+  func startSideChat(
+    mainSessionId: String,
+    text: String,
+    reuse: WorkSideChatReuse? = nil,
+    expectedSideSessionId: String? = nil
+  ) async throws -> AgentChatStartSideChatResult {
     let mainId = mainSessionId.trimmingCharacters(in: .whitespacesAndNewlines)
     try requireInvokableChatAction("chat.startSideChat", sessionId: mainId)
     let scope = chatCommandScope(for: mainId)
+    var args: [String: Any] = ["sessionId": mainId, "text": text]
+    if let reuse { args["reuse"] = reuse.rawValue }
+    if let expected = syncNonEmpty(expectedSideSessionId) { args["expectedSideSessionId"] = expected }
     let result = try await sendDecodableCommand(
       action: chatActionName("chat.startSideChat", sessionId: mainId),
-      args: ["sessionId": mainId, "text": text],
+      args: args,
       disconnectOnTimeout: false,
       // Matches the brain's own budget: a fork can run a provider process.
       timeoutNanoseconds: 120_000_000_000,
@@ -32894,7 +32936,38 @@ extension SyncService {
     )
     adoptSideChatScope(sideSessionId: result.session.sessionId, mainSessionId: mainId)
     noteSideChatPointer(mainSessionId: mainId, sideSessionId: result.session.sessionId)
+    if let turnsBehind = result.turnsBehind {
+      noteSideChatLiveStatus(mainSessionId: mainId, answering: nil, turnsBehind: turnsBehind)
+    }
     return result
+  }
+
+  /// Record what was heard live of a main chat's side chat.
+  func noteSideChatLiveStatus(mainSessionId: String, answering: Bool?, turnsBehind: Int?) {
+    let mainId = mainSessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !mainId.isEmpty else { return }
+    var status = sideChatLiveStatus[mainId] ?? SyncSideChatLiveStatus()
+    if let answering { status.answering = answering }
+    if let turnsBehind { status.turnsBehind = max(0, turnsBehind) }
+    guard sideChatLiveStatus[mainId] != status else { return }
+    sideChatLiveStatus[mainId] = status
+    sideChatRevision &+= 1
+  }
+
+  /// Whether the main chat's side chat is answering, and how far behind it is:
+  /// what was heard live first, then the chat's summary, then its roster row.
+  func sideChatStatus(
+    forMainSession mainSessionId: String,
+    summary: AgentChatSessionSummary? = nil,
+    session: TerminalSessionSummary? = nil
+  ) -> (answering: Bool, turnsBehind: Int) {
+    let mainId = mainSessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    let heard = sideChatLiveStatus[mainId]
+    let known = summary ?? chatSummaryCache[mainId]
+    let row = session ?? (known == nil ? activeProjectRosterSession(sessionId: mainId) : nil)
+    let answering = heard?.answering ?? known?.sideChatAnswering ?? row?.sideChatAnswering ?? false
+    let turnsBehind = heard?.turnsBehind ?? known?.sideChatTurnsBehind ?? row?.sideChatTurnsBehind ?? 0
+    return (answering, max(0, turnsBehind))
   }
 
   /// `chat.endSideChat`, sent with the MAIN chat's id (the brain takes either)
@@ -32971,6 +33044,8 @@ extension SyncService {
     let sideId = syncNonEmpty(sideSessionId?.trimmingCharacters(in: .whitespacesAndNewlines))
     if let sideId { knownSideChatSessionIds.insert(sideId) }
     let previous = sideChatPointerOverrides[mainId]
+    // Another side chat (or none): what was heard of the last one is moot.
+    if let previous, previous.sideSessionId != sideId { sideChatLiveStatus.removeValue(forKey: mainId) }
     sideChatPointerOverrides[mainId] = SyncSideChatPointer(sideSessionId: sideId, learnedAt: Date())
     if var cached = chatSummaryCache[mainId], cached.sideChatSessionId != sideId {
       cached.sideChatSessionId = sideId

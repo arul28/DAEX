@@ -76,8 +76,9 @@ const providerModelRefs = (fields: Fields): PickedModel[] => [{ ref: fields.mode
  * The actions whose input picks a model, by action. Only these are checked:
  * other inputs carry a chat's stored model (a move between machines), name a
  * model as stats do (`usage.*`), or hold arbitrary JSON (a webhook sample
- * event), and old names there must keep working. A move, handoff or side chat
- * keeps a chat's own model, so only fresh launches carry `launch`.
+ * event), and old names there must keep working. A move or handoff keeps a
+ * chat's own model, and a side chat stays on its main chat's provider, so only
+ * fresh launches carry `launch`.
  */
 const ACTION_MODEL_RULES: ReadonlyMap<string, ActionModelRule> = new Map<string, ActionModelRule>([
   // The CLI launcher runs `model` and reads no `modelId`.

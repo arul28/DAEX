@@ -2668,6 +2668,64 @@ describe("createAgentChatService", () => {
       expect(readPersistedChatState(main.id).sideChatSessionId).toBe(side.id);
     });
 
+    it("counts main turns a side chat missed, asks before reusing it, and replaces only the side chat the caller saw", async () => {
+      const makeWarmHandle = (sdkSessionId: string) => ({
+        send: vi.fn().mockResolvedValue(undefined),
+        stream: vi.fn(() => (async function* () {
+          yield { type: "result", subtype: "success", is_error: false, session_id: sdkSessionId, usage: { input_tokens: 1, output_tokens: 1 } };
+        })()),
+        close: vi.fn(),
+        sessionId: sdkSessionId,
+        setPermissionMode: vi.fn().mockResolvedValue(undefined),
+      });
+      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValueOnce(makeWarmHandle("main-sdk") as any);
+      vi.mocked(claudeSdkResumeSessionCompat).mockReturnValue(makeWarmHandle("side-fork-sdk") as any);
+
+      const { service } = createService();
+      const main = await service.createSession({
+        laneId: "lane-1",
+        provider: "claude",
+        model: "sonnet",
+        modelId: "anthropic/claude-sonnet-5",
+        interactionMode: "default",
+        claudePermissionMode: "default",
+        permissionMode: "default",
+      });
+      await startClaudeThread(service, main.id);
+      await vi.waitFor(() => {
+        expect(readPersistedChatState(main.id).sdkSessionId).toBeTruthy();
+      });
+      const { session: side } = await service.startSideChat({ sessionId: main.id, text: "" });
+      expect(readPersistedChatState(main.id).sideChatTurnsBehind).toBeUndefined();
+
+      // The main chat moves on without its side chat.
+      await service.runSessionTurn({ sessionId: main.id, text: "Next." });
+      await vi.waitFor(() => {
+        expect(readPersistedChatState(main.id).sideChatTurnsBehind).toBe(1);
+      });
+
+      // `ask` sends nothing to a side chat that is behind.
+      const asked = await service.startSideChat({ sessionId: main.id, text: "Why?", reuse: "ask" });
+      expect(asked).toMatchObject({ created: false, needsChoice: true, turnsBehind: 1 });
+      expect(asked.session.id).toBe(side.id);
+
+      // A fresh start never ends a side chat the caller did not see.
+      await expect(service.startSideChat({
+        sessionId: main.id,
+        text: "",
+        reuse: "fresh",
+        expectedSideSessionId: "some-other-side-chat",
+      })).rejects.toThrow("different side chat");
+      expect(readPersistedChatState(main.id).sideChatSessionId).toBe(side.id);
+
+      const fresh = await service.startSideChat({ sessionId: main.id, text: "", reuse: "fresh", expectedSideSessionId: side.id });
+      expect(fresh).toMatchObject({ created: true, turnsBehind: 0, endedSessionId: side.id });
+      expect(fresh.session.id).not.toBe(side.id);
+      const mainAfter = readPersistedChatState(main.id);
+      expect(mainAfter.sideChatSessionId).toBe(fresh.session.id);
+      expect(mainAfter.sideChatTurnsBehind).toBeUndefined();
+    });
+
     it("does not carry a source interaction mode into non-Claude handoff targets", async () => {
       vi.mocked(streamText).mockReturnValue({
         fullStream: (async function* () {

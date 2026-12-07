@@ -1919,9 +1919,14 @@ Codex moderation metadata is kept but not drawn; it folds into the turn's
 ## Side chats (`/side`)
 
 A side chat is a read-only native fork of a Work chat for a side question.
-`/side <question>` (desktop, web, iOS) or `daex chat side <session> "<question>"`
-opens it (`startSideChat`, `sideChatService.ts`) on the main chat's machine, in
-the same lane, provider, model and account.
+`/side <question>` (desktop, web, iOS), the **Side chat** row pinned above the
+chat actions drawer's footer (desktop, web; iOS: ⋯ → Side chat), or
+`daex chat side <session> "<question>"` opens it (`startSideChat`,
+`sideChatService.ts`) on the main chat's machine, in the same lane, provider
+and account. It starts on the main chat's model; its own composer's picker
+offers any model of that provider (`modelId`; `updateSession` refuses another
+provider). Copilot's mid-turn quick-question side chat answers through the main
+chat's session, so its picker is locked (`sideChatAsksMain`).
 
 - Linked by `sideChatParentSessionId` / `sideChatSessionId`; not a spawned
   child (never reports or nests). One per chat.
@@ -1940,10 +1945,30 @@ the same lane, provider, model and account.
 - Hidden from lists unless `includeSideChats`.
 - **Sending to the main chat** only when the user asks: `<send_to_main>…</send_to_main>`
   blocks are delivered at turn end (`forwardSideChatSendsToMain`).
+- **Behind the main chat.** The main chat counts its turns that finish (not
+  failed) after the fork: `sideChatTurnsBehind` on its state, summary, session
+  row and roster row, reset by a new fork. A side chat that reads the main
+  chat's live session (Copilot mid-turn) never lags.
+- **Reuse** (`reuse` on `chat.startSideChat`): `continue` (default; older
+  clients) uses it as it is; `fresh` ends it and forks again from the latest
+  turn, refusing when `expectedSideSessionId` names another side chat; `ask`
+  (`/side`, the drawer row and the header mark) sends nothing to one that is
+  behind and returns `needsChoice`, and the client holds the question in the
+  side chat panel with **Start fresh from latest** / **Continue**. Starts for
+  one main chat run one at a time (`serializeSideChatStart`). The CLI
+  continues by default and notes "N turns behind; pass --fresh"; it takes
+  `--fresh`, `--continue` and `--model`.
+- **Answering**: the side chat's turn start and end push
+  `session_meta_updated { sideChatAnswering }` to its main chat
+  (`pushSideChatAnswering`); summaries carry it live-only. The side-chat mark
+  (header, Work row, drawer row; iOS header and row) swaps to a same-size
+  spinner meanwhile.
 - `endSideChat` deletes it; deleting or archiving the main chat deletes it.
-- Desktop shows a **Side chat** Work tool (`side-chat`); iOS a slide-up panel.
-  Every call carries the main chat's pin (`chat.startSideChat` /
-  `chat.endSideChat`).
+  Closing the Side chat tab (iOS: the X or a swipe) only hides it; **End** in
+  the side chat panel's header ends it, after a confirm.
+- Desktop shows a **Side chat** Work tool (`side-chat`, in Tools only while one
+  exists); iOS a slide-up panel. Every call carries the main chat's pin
+  (`chat.startSideChat` / `chat.endSideChat`).
 
 ## Spawn types and completion reporting
 

@@ -227,6 +227,8 @@ export function projectChatOntoSession(
     ...(chat.orchestrationParentSessionId && parentBotId ? { parentBotId } : {}),
     ...(chat.spawnKind ? { spawnKind: chat.spawnKind } : {}),
     ...(chat.sideChatSessionId ? { sideChatSessionId: chat.sideChatSessionId } : {}),
+    ...(chat.sideChatSessionId && chat.sideChatTurnsBehind ? { sideChatTurnsBehind: chat.sideChatTurnsBehind } : {}),
+    ...(chat.sideChatSessionId && chat.sideChatAnswering ? { sideChatAnswering: true } : {}),
     // Recent commands on other machines (their shells). Which of them the
     // chat uses now is a `toolUse` mark (`sessionToolUseRecord.ts`).
     ...(chat.remoteWork?.length ? { remoteWork: chat.remoteWork } : {}),

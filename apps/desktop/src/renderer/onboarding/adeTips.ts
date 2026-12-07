@@ -387,7 +387,7 @@ const TIP_LIST = [
   {
     id: "side-chats", group: "agents", icon: ChatsCircle, title: "Side chats",
     size: "screen", shot: { src: sideChatShot, alt: "A question in a side chat, and the note it sent to the main chat" },
-    sentence: "Type /side to ask a quick question in a read-only side chat that already knows the conversation.",
+    sentence: "Type /side, or pick Side chat in the chat's actions, to ask a quick question in a read-only side chat that already knows the conversation.",
     action: inOpenChat(
       inChatComposer("Type /side and your question. The side chat knows this conversation and changes nothing."),
       "Once this chat has a conversation, type /side and your question here.",

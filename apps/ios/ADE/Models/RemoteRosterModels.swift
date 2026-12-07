@@ -133,6 +133,10 @@ struct RemoteRosterChat: Codable, Equatable, Identifiable {
   /// roster rows of their own; this drives the row's side-chat mark and the
   /// chat's Side chat chip. Older hosts omit it.
   var sideChatSessionId: String? = nil
+  /// How far that side chat is behind the chat. Omitted when current.
+  var sideChatTurnsBehind: Int? = nil
+  /// That side chat is answering now. Omitted otherwise.
+  var sideChatAnswering: Bool? = nil
   /// `chatLogV2` hosts: newest durable envelope `sequence` in this chat's log,
   /// so the phone can tell which cached threads are current without asking.
   var maxSequence: Int? = nil
@@ -228,6 +232,8 @@ extension RemoteRosterChat {
     // it once the side chat ends, and a host too old to send it has none. A
     // local fallback would bring an ended side chat back.
     merged.sideChatSessionId = nonEmptyRosterValue(sideChatSessionId)
+    merged.sideChatTurnsBehind = merged.sideChatSessionId == nil ? nil : sideChatTurnsBehind
+    merged.sideChatAnswering = merged.sideChatSessionId == nil ? nil : sideChatAnswering
     merged.applyLocalSnoozeOverlay(local)
     return merged
   }
@@ -990,6 +996,10 @@ extension RemoteRosterChat {
     )
     session.spawnKind = spawnKind
     session.orchestrationParentSessionId = orchestrationParentSessionId
+    if session.sideChatSessionId != nil {
+      session.sideChatTurnsBehind = sideChatTurnsBehind
+      session.sideChatAnswering = sideChatAnswering
+    }
     // The row's tool marks and their VoiceOver names: another computer's rows
     // are built only from here.
     session.toolUse = toolUse?.uses
@@ -1036,7 +1046,11 @@ extension RemoteRosterChat {
     if let title = nonEmptyTrimmed(title) { payload["title"] = title }
     if let preview = nonEmptyTrimmed(preview) { payload["lastOutputPreview"] = preview }
     if let identityKey { payload["identityKey"] = identityKey }
-    if let sideChatSessionId = nonEmptyRosterValue(sideChatSessionId) { payload["sideChatSessionId"] = sideChatSessionId }
+    if let sideChatSessionId = nonEmptyRosterValue(sideChatSessionId) {
+      payload["sideChatSessionId"] = sideChatSessionId
+      if let sideChatTurnsBehind, sideChatTurnsBehind > 0 { payload["sideChatTurnsBehind"] = sideChatTurnsBehind }
+      if sideChatAnswering == true { payload["sideChatAnswering"] = true }
+    }
     if let spawnKind = spawnKind?.wireValue { payload["spawnKind"] = spawnKind }
     if let parentId = nonEmptyTrimmed(orchestrationParentSessionId) {
       payload["orchestrationParentSessionId"] = parentId

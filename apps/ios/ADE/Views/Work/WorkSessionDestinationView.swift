@@ -1040,7 +1040,7 @@ struct WorkSessionDestinationView: View {
       }
       if let session, isChatSession(session) {
         if currentSideChatSessionId != nil {
-          WorkSideChatHeaderButton { openSideChatPanel() }
+          WorkSideChatHeaderButton(answering: currentSideChatStatus.answering) { openSideChatFromActions() }
         }
         sessionHeaderMenu(session, toolbarLabel: false)
       }
@@ -1069,7 +1069,8 @@ struct WorkSessionDestinationView: View {
         onCopySessionId: { copyCurrentSessionId() },
         onCopySessionDeepLink: { copyCurrentSessionDeepLink() },
         onTogglePinned: { Task { await toggleCurrentSessionPinned() } },
-        onRestartAgent: { Task { await restartAgentSession(stopFirst: false) } }
+        onRestartAgent: { Task { await restartAgentSession(stopFirst: false) } },
+        onOpenSideChat: { openSideChatFromActions() }
       )
     }
   }
@@ -1089,7 +1090,8 @@ struct WorkSessionDestinationView: View {
       onCopySessionId: { copyCurrentSessionId() },
       onCopySessionDeepLink: { copyCurrentSessionDeepLink() },
       onTogglePinned: { Task { await toggleCurrentSessionPinned() } },
-      onRestartAgent: { Task { await restartAgentSession(stopFirst: false) } }
+      onRestartAgent: { Task { await restartAgentSession(stopFirst: false) } },
+      onOpenSideChat: { openSideChatFromActions() }
     )
     .equatable()
   }
@@ -1794,7 +1796,14 @@ struct WorkSessionDestinationView: View {
       hasPullRequest: showsLaneActions && !personalChat && duoHasPullRequest,
       canCreatePullRequest: showsLaneActions && !personalChat && !duoHasPullRequest
         && canCreatePullRequestForHeaderLane,
-      actionsKey: chatActionsKey(session)
+      actionsKey: chatActionsKey(session),
+      sideChatStatus: offersSideChat
+        ? workSideChatMenuStatus(
+          exists: currentSideChatSessionId != nil,
+          answering: currentSideChatStatus.answering,
+          turnsBehind: currentSideChatStatus.turnsBehind
+        )
+        : nil
     )
   }
 

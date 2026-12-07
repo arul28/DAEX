@@ -1644,9 +1644,15 @@ function parseAgentChatHandoffArgs(value: Record<string, unknown>): AgentChatHan
 }
 
 function parseStartSideChatArgs(value: Record<string, unknown>): AgentChatStartSideChatArgs {
+  const reuse = value.reuse === "ask" || value.reuse === "fresh" || value.reuse === "continue" ? value.reuse : null;
+  const modelId = typeof value.modelId === "string" ? value.modelId.trim() : "";
+  const expected = typeof value.expectedSideSessionId === "string" ? value.expectedSideSessionId.trim() : "";
   return {
     sessionId: requireString(value.sessionId, "chat.startSideChat requires sessionId."),
     text: typeof value.text === "string" ? value.text : "",
+    ...(reuse ? { reuse } : {}),
+    ...(modelId ? { modelId } : {}),
+    ...(expected ? { expectedSideSessionId: expected } : {}),
   };
 }
 

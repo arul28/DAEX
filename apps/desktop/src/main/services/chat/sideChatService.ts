@@ -55,7 +55,7 @@ type SideChatManaged = {
   claudeRetainedMedia?: ClaudeRetainedMedia;
 };
 
-type SideChatLineage = { sideChatParentSessionId?: string; sideChatSessionId?: string };
+type SideChatLineage = { sideChatParentSessionId?: string; sideChatSessionId?: string; sideChatTurnsBehind?: number };
 
 type SideChatClaudeRuntime = {
   activeTurnId: string | null;
@@ -118,6 +118,18 @@ export type SideChatServiceDeps<
   hasLivePendingInput: (managed: TManaged) => boolean;
   /** The provider account the chat runs as, which its side chat keeps. */
   instanceIdOf: (managed: TManaged) => string | undefined;
+  /**
+   * The model a side chat of `parent` may use for `modelId`: one of the main
+   * chat's provider's models. Throws for an unknown model or another provider.
+   */
+  resolveSideChatModel: (parent: TManaged, modelId: string) => Promise<{ model: string; modelId: string }>;
+  /** Switch an existing side chat's model (`updateSession`, which holds the provider). */
+  switchSideChatModel: (side: TManaged, modelId: string) => Promise<void>;
+  /**
+   * The side chat answers from the main chat's live session (Copilot's
+   * quick-question side chat), so it is never behind.
+   */
+  sideReadsLiveMain: (side: TManaged) => boolean;
   createSession: (args: AgentChatCreateArgs) => Promise<AgentChatSession>;
   deleteSession: (args: { sessionId: string }) => Promise<unknown>;
   sendMessage: (args: AgentChatSendArgs, options: { routeActiveToSteer: true }) => Promise<unknown>;
@@ -151,8 +163,8 @@ export function createSideChatService<
 >(deps: SideChatServiceDeps<TManaged, TClaudeRuntime, TPersisted>) {
   const { logger } = deps;
 
-  /** One start per main chat at a time: a phone and a desktop racing `/side` get one side chat. */
-  const sideChatStartsInFlight = new Map<string, Promise<TManaged>>();
+  /** The last side-chat start per main chat (`serializeSideChatStart`). */
+  const sideChatStartsInFlight = new Map<string, Promise<unknown>>();
   /** `<side>:<turn>` already delivered to the main chat. */
   const sideChatForwardedTurns = new Set<string>();
 
@@ -187,10 +199,11 @@ export function createSideChatService<
   const writeSideChatPointer = (parent: TManaged, sideSessionId: string | null): void => {
     if (parent.deleted) return;
     const current = deps.readPersistedState(parent.session.id);
-    if (current && (current.sideChatSessionId ?? null) !== sideSessionId) {
+    if (current && ((current.sideChatSessionId ?? null) !== sideSessionId || current.sideChatTurnsBehind)) {
       const next: TPersisted = { ...current, updatedAt: nowIso() };
       if (sideSessionId) next.sideChatSessionId = sideSessionId;
       else delete next.sideChatSessionId;
+      delete next.sideChatTurnsBehind;
       try {
         deps.writePersistedState(parent.session.id, next);
       } catch (error) {
@@ -202,9 +215,35 @@ export function createSideChatService<
     }
     if (sideSessionId) parent.session.sideChatSessionId = sideSessionId;
     else delete parent.session.sideChatSessionId;
+    // A new side chat forks from the latest finished turn; none has no lag.
+    delete parent.session.sideChatTurnsBehind;
     deps.persistChatState(parent);
-    deps.emitTransientChatEnvelope(parent.session.id, { type: "session_meta_updated", sideChatSessionId: sideSessionId });
+    deps.emitTransientChatEnvelope(parent.session.id, {
+      type: "session_meta_updated",
+      sideChatSessionId: sideSessionId,
+      sideChatTurnsBehind: 0,
+    });
   };
+
+  /**
+   * The main chat finished a turn its side chat did not see: one more turn
+   * behind. A side chat that reads the main chat's live session never lags.
+   */
+  const noteMainTurnFinished = (parent: TManaged): void => {
+    const sideSessionId = parent.session.sideChatSessionId?.trim();
+    if (!sideSessionId || parent.deleted) return;
+    const side = deps.sessionRowExists(sideSessionId)
+      ? deps.loadedSession(sideSessionId) ?? deps.ensureManagedSession(sideSessionId)
+      : null;
+    if (!side || side.deleted || deps.sideReadsLiveMain(side)) return;
+    const turnsBehind = (parent.session.sideChatTurnsBehind ?? 0) + 1;
+    parent.session.sideChatTurnsBehind = turnsBehind;
+    deps.persistChatState(parent);
+    deps.emitTransientChatEnvelope(parent.session.id, { type: "session_meta_updated", sideChatTurnsBehind: turnsBehind });
+  };
+
+  const turnsBehindOf = (parent: TManaged, side: TManaged): number =>
+    deps.sideReadsLiveMain(side) ? 0 : Math.max(0, parent.session.sideChatTurnsBehind ?? 0);
 
   /** The main chat's live side chat, or null. A pointer to a chat that is gone is cleared. */
   const liveSideChatOf = (parent: TManaged): TManaged | null => {
@@ -316,6 +355,7 @@ export function createSideChatService<
   const createSideChat = async (
     parent: TManaged,
     runtimeActor: AgentChatStartSideChatArgs["runtimeActor"],
+    pickedModel: { model: string; modelId: string } | null,
   ): Promise<TManaged> => {
     // A main chat that was already closed (ended, or loaded idle) can still
     // take a side chat; only one that closes while the fork runs cannot.
@@ -327,8 +367,9 @@ export function createSideChatService<
       laneId: parentSession.laneId,
       ...(runtimeActor ? { runtimeActor } : {}),
       provider: parentSession.provider,
-      model: parentSession.model,
-      ...(parentSession.modelId ? { modelId: parentSession.modelId } : {}),
+      ...(pickedModel
+        ? { model: pickedModel.model, modelId: pickedModel.modelId }
+        : { model: parentSession.model, ...(parentSession.modelId ? { modelId: parentSession.modelId } : {}) }),
       ...(instanceId ? { instanceId } : {}),
       ...(parentSession.presetId ? { presetId: parentSession.presetId } : {}),
       ...(parentSession.credentialId ? { credentialId: parentSession.credentialId } : {}),
@@ -374,31 +415,70 @@ export function createSideChatService<
     return side;
   };
 
+  /**
+   * Runs one main chat's side-chat starts one at a time: a phone and a desktop
+   * racing `/side` get one side chat, and a fresh start never ends the side
+   * chat another start just made.
+   */
+  const serializeSideChatStart = <T>(parentId: string, run: () => Promise<T>): Promise<T> => {
+    const previous = sideChatStartsInFlight.get(parentId) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(run);
+    sideChatStartsInFlight.set(parentId, next);
+    void next.catch(() => undefined).finally(() => {
+      if (sideChatStartsInFlight.get(parentId) === next) sideChatStartsInFlight.delete(parentId);
+    });
+    return next;
+  };
+
   const startSideChat = async (args: AgentChatStartSideChatArgs): Promise<AgentChatStartSideChatResult> => {
     const parentId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
     if (!parentId) throw new Error("A chat is required to open a side chat.");
     const text = typeof args.text === "string" ? args.text.trim() : "";
+    const reuse = args.reuse === "ask" || args.reuse === "fresh" ? args.reuse : "continue";
+    const requestedModelId = typeof args.modelId === "string" ? args.modelId.trim() : "";
+    const expected = typeof args.expectedSideSessionId === "string" ? args.expectedSideSessionId.trim() : "";
     deps.assertChatRuntimeOwnedHere(parentId, "open a side chat for");
     const parent = deps.ensureManagedSession(parentId);
     const unavailable = sideChatUnavailableReason(parent.session);
     if (unavailable) throw deps.unsupportedError(unavailable);
+    const pickedModel = requestedModelId ? await deps.resolveSideChatModel(parent, requestedModelId) : null;
 
-    let side = liveSideChatOf(parent);
-    let created = false;
-    if (!side) {
-      let start = sideChatStartsInFlight.get(parentId);
-      if (!start) {
-        start = createSideChat(parent, args.runtimeActor);
-        sideChatStartsInFlight.set(parentId, start);
-        created = true;
-        void start.finally(() => sideChatStartsInFlight.delete(parentId)).catch(() => undefined);
+    const opened = await serializeSideChatStart(parentId, async () => {
+      let existing = liveSideChatOf(parent);
+      let endedSessionId: string | null = null;
+      if (existing && reuse === "fresh") {
+        if (expected && expected !== existing.session.id) {
+          throw new Error("This chat has a different side chat now. Open it before starting a fresh one.");
+        }
+        endedSessionId = existing.session.id;
+        await deps.deleteSession({ sessionId: existing.session.id });
+        // The delete clears the pointer; make sure, so the fork below is the only one.
+        if (parent.session.sideChatSessionId === endedSessionId) writeSideChatPointer(parent, null);
+        existing = null;
       }
-      side = await start;
+      if (existing) {
+        const turnsBehind = turnsBehindOf(parent, existing);
+        return { side: existing, created: false, turnsBehind, needsChoice: reuse === "ask" && turnsBehind > 0, endedSessionId };
+      }
+      const side = await createSideChat(parent, args.runtimeActor, pickedModel);
+      return { side, created: true, turnsBehind: 0, needsChoice: false, endedSessionId };
+    });
+    const { side } = opened;
+    if (opened.needsChoice) {
+      return { session: side.session, created: false, turnsBehind: opened.turnsBehind, needsChoice: true };
+    }
+    if (!opened.created && pickedModel && pickedModel.modelId !== side.session.modelId) {
+      await deps.switchSideChatModel(side, pickedModel.modelId);
     }
     if (text) {
       await deps.sendMessage({ sessionId: side.session.id, text }, { routeActiveToSteer: true });
     }
-    return { session: side.session, created };
+    return {
+      session: side.session,
+      created: opened.created,
+      turnsBehind: opened.turnsBehind,
+      ...(opened.endedSessionId ? { endedSessionId: opened.endedSessionId } : {}),
+    };
   };
 
   /** Delete a main chat's side chat, if it has one; a failure is logged, not thrown. */
@@ -432,7 +512,7 @@ export function createSideChatService<
     if (!sideId) return { endedSessionId: null };
     const expected = typeof args.expectedSideSessionId === "string" ? args.expectedSideSessionId.trim() : "";
     if (expected && expected !== sideId) {
-      throw new Error("This chat has a different side chat now. Reopen it from Tools, then end it there.");
+      throw new Error("This chat has a different side chat now. Open it, then end it there.");
     }
     await deps.deleteSession({ sessionId: sideId });
     return { endedSessionId: sideId };
@@ -526,5 +606,6 @@ export function createSideChatService<
     deleteSideChatOf,
     forgetForwardedTurnsOf,
     forwardSideChatSendsToMain,
+    noteMainTurnFinished,
   };
 }

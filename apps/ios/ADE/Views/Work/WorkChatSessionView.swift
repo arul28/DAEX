@@ -536,9 +536,13 @@ struct WorkChatSummaryRenderContext: Equatable {
   let crossMachineHandoff: AgentChatCrossMachineHandoffRecord?
   /// Batch move waiting for approval in this chat, projected by the host.
   let crossMachineBatchApproval: AgentChatCrossMachineBatchMoveApproval?
-  /// This chat is a side chat (`/side`): read-only on its main chat's model,
-  /// so the composer shows no model or access controls.
+  /// This chat is a side chat (`/side`): read-only, on its main chat's
+  /// provider, so the composer shows no access controls and its model picker
+  /// offers only that provider's models.
   var isSideChat = false
+  /// A side chat that answers through the main chat's own session (Copilot
+  /// opened mid-turn): it cannot pick another model.
+  var sideChatAsksMain = false
   /// The composer offers `/side` (a Work chat on a provider that can fork).
   var offersSideChat = false
   /// The chat's work copies on other machines whose simulator, emulator or
@@ -638,6 +642,7 @@ struct WorkChatSummaryRenderContext: Equatable {
     self.crossMachineBatchApproval = summary.crossMachineBatchApproval
     self.isSideChat = summary.sideChatParentSessionId?
       .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    self.sideChatAsksMain = summary.sideChatAsksMain == true
     self.remoteDevices = workRemoteWorkDevices(summary.remoteWork)
   }
 
@@ -3043,7 +3048,7 @@ struct WorkChatSessionView: View {
               }
             },
             onOpenModelPicker: !chatSummaryContext.isAvailable
-              || chatSummaryContext.isSideChat
+              || chatSummaryContext.sideChatAsksMain
               || (isPersonalChat && (
                 !personalModelCatalogAvailable || !personalSessionUpdatesAvailable
               ))
@@ -3892,6 +3897,11 @@ struct WorkChatSessionView: View {
             commandScope: isPersonalChat ? .personal : .project,
             personalMachineKey: personalMachineKey,
             isBusy: modelUpdateInFlight,
+            // A side chat stays on its main chat's provider (the brain refuses
+            // any other): offer only that provider's models.
+            modelFilter: chatSummaryContext.isSideChat
+              ? { [provider = chatSummaryContext.provider] option in option.provider == provider }
+              : nil,
             currentCopilotContextTier: chatSummaryContext.copilotContextTier,
             currentCopilotAutoTier: chatSummaryContext.copilotAutoTier,
             copilotAutoTierPending: chatSummaryContext.copilotAutoTierPending,
