@@ -3112,6 +3112,9 @@ struct WorkSessionDestinationView: View {
       onOpenSideChat: openSideChatAction
     )
     chatView.ctoLive = ctoLiveModel
+    if let cardAnswerError, errorMessage == cardAnswerError.message {
+      chatView.errorNoticeTitle = workCardAnswerErrorTitle
+    }
     chatView.onReactToAssistantMessage = assistantReactionAction
     chatView.cloudHeld = cloudHeldThread(frame: thread.frame)
     chatView.sponsoredInstanceId = sponsoredInstanceId

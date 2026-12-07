@@ -529,6 +529,7 @@ func workPreviewChatSessionView(
   artifactContent: [String: WorkLoadedArtifactContent] = [:],
   hasOlderHistory: Bool = false,
   isLive: Bool = true,
+  errorMessage: String? = nil,
   onBackgroundCommand: (@MainActor (String) async -> Void)? = nil
 ) -> WorkChatSessionView {
   var summary = WorkPreviewData.chatSummary
@@ -574,7 +575,7 @@ func workPreviewChatSessionView(
     artifactContentRenderSignature: workLoadedArtifactContentRenderSignature(artifactContent),
     artifactDrawerPresentedSnapshot: false,
     sendingSnapshot: false,
-    errorMessageSnapshot: nil,
+    errorMessageSnapshot: errorMessage,
     cardExpansion: .constant(WorkCardExpansionState(expandedIds: ["cmd-1"])),
     artifactContent: .constant(artifactContent),
     fullscreenImage: Binding<WorkFullscreenImage?>.constant(nil),
@@ -582,7 +583,7 @@ func workPreviewChatSessionView(
     artifactRefreshInFlight: false,
     artifactRefreshError: nil,
     sending: .constant(false),
-    errorMessage: .constant(nil),
+    errorMessage: .constant(errorMessage),
     isLive: isLive,
     hostUnreachable: false,
     canComposeMessages: true,
@@ -1933,6 +1934,10 @@ enum ADEPreviewScreen: String, CaseIterable {
   case updateGateMachineOld = "update-gate-machine-old"
   case updateGateCloud = "update-gate-cloud"
   case activityIndicators = "activity-indicators"
+  /// A refused answer on an MCP app's tool card: open with the error, then
+  /// closed, where the destination's rule (`workCardIsOpen`) drops the error.
+  case cardAnswerErrorOpen = "card-answer-error-open"
+  case cardAnswerErrorClosed = "card-answer-error-closed"
 
   /// `-adePreviewScreen <value>`. Matches the shape `simctl launch` and the
   /// Xcode scheme editor both use for launch arguments.
@@ -2161,6 +2166,10 @@ struct ADEPreviewScreenHost: View {
       NavigationStack {
         workPreviewChatSessionView(compactFirst: true)
       }
+    case .cardAnswerErrorOpen:
+      WorkCardAnswerErrorPreview(closed: false)
+    case .cardAnswerErrorClosed:
+      WorkCardAnswerErrorPreview(closed: true)
     case .pendingSettings:
       NavigationStack {
         workPreviewChatSessionView(
@@ -4775,6 +4784,50 @@ struct HubComposerPreviewHost: View {
         HubInlineComposer(expanded: $expanded, onCreated: { _ in })
       }
     }
+  }
+}
+#endif
+
+#if DEBUG
+/// `card-answer-error-*`: the real chat with an MCP app's tool card and the
+/// error a refused answer raised. The error shown is the one the destination
+/// keeps (`workCardIsOpen`), so the closed card shows no error.
+struct WorkCardAnswerErrorPreview: View {
+  let closed: Bool
+
+  private static let itemId = "mcp-app-tool-1"
+
+  private var transcript: [WorkChatEnvelope] {
+    var rows = [
+      WorkPreviewData.envelope(sequence: 1, event: .userMessage(text: "Put the new tagline on the launch.", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true)),
+      WorkPreviewData.envelope(sequence: 2, event: .assistantText(text: "Here is the preview. Press Apply change in it to put it on the launch.", turnId: "turn-1", itemId: "a1")),
+      WorkPreviewData.envelope(sequence: 3, event: .structuredQuestion(
+        question: "The producthunt app wants to run update_launch. The server does not mark this tool as read-only, so it may change something.",
+        options: [
+          WorkPendingQuestionOption(label: "Allow once", value: "allow", description: nil),
+          WorkPendingQuestionOption(label: "Always allow", value: "always", description: nil),
+          WorkPendingQuestionOption(label: "Don't allow", value: "deny", description: nil),
+        ],
+        itemId: Self.itemId,
+        turnId: nil
+      )),
+    ]
+    if closed {
+      rows.append(WorkPreviewData.envelope(sequence: 4, event: .pendingInputResolved(itemId: Self.itemId, resolution: "cancelled", turnId: nil)))
+    }
+    return rows
+  }
+
+  var body: some View {
+    let transcript = transcript
+    let error = WorkCardAnswerError(
+      itemId: Self.itemId,
+      message: "\(Brand.name) on that computer is too old to take your answer to this card. Update it, then answer again."
+    )
+    let shown = workCardIsOpen(error.itemId, transcript: transcript, hostPendingInputItemId: nil) ? error.message : nil
+    var chatView = workPreviewChatSessionView(transcript: transcript, artifacts: [], errorMessage: shown)
+    if shown != nil { chatView.errorNoticeTitle = workCardAnswerErrorTitle }
+    return NavigationStack { chatView }
   }
 }
 #endif

@@ -6,10 +6,21 @@ import AVKit
 ///
 /// Presenting that as success would answer the card and leave the person with
 /// no chat to look at, so it is refused like any other failed action.
+/// The error card's title for a failed card answer (not "Couldn't load this chat").
+let workCardAnswerErrorTitle = "Couldn't send your answer"
+
 /// A failed card answer's error and the card it is about (desktop `approvalErrorRef`).
 struct WorkCardAnswerError: Equatable {
   let itemId: String
   let message: String
+}
+
+/// Whether the host still holds this card open: the transcript's live cards,
+/// reconciled with the card the host names (desktop `cardIsOpen`).
+func workCardIsOpen(_ itemId: String, transcript: [WorkChatEnvelope], hostPendingInputItemId: String?) -> Bool {
+  deriveWorkPendingInputQueue(from: transcript)
+    .resolved(hostPendingInputItemId: hostPendingInputItemId)
+    .contains { $0.itemId == itemId }
 }
 
 enum WorkPlanHandoffError: LocalizedError {
@@ -37,11 +48,8 @@ func workFilteredQuestionAnswersForSubmit(
 }
 
 extension WorkSessionDestinationView {
-  /// Whether the host still holds this card open (desktop `cardIsOpen`).
   func cardIsOpen(_ itemId: String) -> Bool {
-    deriveWorkPendingInputQueue(from: transcript)
-      .resolved(hostPendingInputItemId: hostPendingInputItemId)
-      .contains { $0.itemId == itemId }
+    workCardIsOpen(itemId, transcript: transcript, hostPendingInputItemId: hostPendingInputItemId)
   }
 
   /// A card answer that failed. A card that closed meanwhile (timed out, or

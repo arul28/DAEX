@@ -960,6 +960,8 @@ struct WorkChatSessionView: View {
   let hostUnreachable: Bool
   /// `SyncService.shouldSuppressDomainHydrationNotices`, read by the caller.
   var suppressDomainHydrationNotices = false
+  /// The error card's title when the error is not a load failure (a card answer's).
+  var errorNoticeTitle: String?
   let canComposeMessages: Bool
   let canSendMessages: Bool
   let sendWillQueue: Bool
@@ -2043,7 +2045,7 @@ struct WorkChatSessionView: View {
     // cached/offline chat actions still need their own visible errors.
     if let errorMessageSnapshot, !hostUnreachable, !suppressDomainHydrationNotices {
       ADEInstructionErrorCard(
-        title: "Couldn't load this chat",
+        title: errorNoticeTitle ?? "Couldn't load this chat",
         message: errorMessageSnapshot,
         retryTitle: "Retry",
         retry: { Task { await onRetryLoad() } }
@@ -2125,6 +2127,7 @@ struct WorkChatSessionView: View {
     if sessionOverviewHasContent {
       var hasher = Hasher()
       hasher.combine(errorMessageSnapshot)
+      hasher.combine(errorNoticeTitle)
       hasher.combine(chatSummaryContext.parentTitle)
       hasher.combine(hostUnreachable)
       hasher.combine(suppressDomainHydrationNotices)
