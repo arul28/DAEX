@@ -3,8 +3,10 @@ import type { AgentChatApprovalDecision, OpenProjectBinding, PendingInputRequest
 import { AGENT_CARD_LABELS, type AgentCardV1 } from "../../../shared/agentCard";
 import { mcpCatalogueEntry } from "../../../shared/mcpCatalogue";
 import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
+import { redactCommandLine } from "../../../shared/secretRedaction";
 import { openUrlInAdeBrowser } from "../../lib/openExternal";
 import { mcpCatalogueBrand } from "../settings/mcp/mcpCatalogueBrand";
+import { ApprovalText } from "./ApprovalText";
 import {
   AgentCardFrame,
   CardActionRow,
@@ -131,7 +133,11 @@ export function AgentCardComposer({
     body = (
       <>
         {approve.subject?.verbatim ? (
-          <pre className="ade-acf-subject" data-testid="agent-card-subject">{approve.subject.verbatim}</pre>
+          // Masked, with each character a screen would not draw named, as
+          // every approval shows what it runs.
+          <div data-testid="agent-card-subject">
+            <ApprovalText text={redactCommandLine(approve.subject.verbatim)} className="ade-acf-subject" />
+          </div>
         ) : null}
         <CardActionRow actions={actions} busyId={busyId} />
         {request.subagent && approve.allowForChat ? (
@@ -155,7 +161,11 @@ export function AgentCardComposer({
       onKeyDown={onKeyDown}
       testId={`agent-card-${card.body.kind}`}
     >
-      {card.detail ? <p className="ade-acf-detail" data-testid="agent-card-detail">{card.detail}</p> : null}
+      {card.detail ? (
+        <div className="ade-acf-detail" data-testid="agent-card-detail">
+          <ApprovalText as="div" text={redactCommandLine(card.detail)} />
+        </div>
+      ) : null}
       {body}
       {error ? <CardError id="agent-card-error" message={error} /> : null}
     </AgentCardFrame>

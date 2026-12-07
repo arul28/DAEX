@@ -11,9 +11,11 @@ import React, { useCallback, useState, type CSSProperties, type KeyboardEvent, t
 import { flushSync } from "react-dom";
 import { ArrowSquareOut, CheckCircle, Eye, EyeSlash, GearSix, Plugs, Prohibit, SpinnerGap, X } from "@phosphor-icons/react";
 import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
+import { redactCommandLine } from "../../../shared/secretRedaction";
 import { isImeComposing } from "../../lib/imeComposition";
 import { ProviderLogo } from "../shared/ProviderLogos";
 import { Banner } from "../ui/notice";
+import { ApprovalText } from "./ApprovalText";
 import { ChatCard, ChatCardRow, ChatCardSub, ChatCardTitle } from "./chatCardPrimitives";
 import "./integrationConnectCard.css";
 import "./mcpServerCard.css";
@@ -431,12 +433,20 @@ export function CardLinkAction({
   }, [url]);
   const copyAction: CardAction = { id: "copy", label: labels.copy, tone: "quiet", onClick: copy, title: url, testId: "agent-card-link-copy" };
   const notNow: CardAction = { id: "decline", label: labels.notNow, tone: "quiet", onClick: onDecline, testId: "agent-card-link-decline" };
+  const continueAction = (tone: CardAction["tone"], autoFocus: boolean): CardAction => ({
+    id: "accept", label: labels.continue, busyLabel: labels.sending, tone, onClick: onContinue, testId: "agent-card-link-continue", autoFocus, icon: <CheckCircle size={12} weight="bold" />,
+  });
   if (!openable) {
+    // Opened by hand somewhere else: the person still tells the agent when
+    // they are done.
     return (
       <>
         <p className="ade-icc-reason">{labels.notOpenable}</p>
-        <code className="ade-acf-url" data-testid="agent-card-link-url">{url}</code>
-        <CardActionRow actions={[copyAction, notNow]} busyId={busyId} lead={<CardStatus text={status} />} />
+        <div data-testid="agent-card-link-url">
+          {/* Shown masked and with hidden characters named; Copy link copies it exactly. */}
+          <ApprovalText as="div" text={redactCommandLine(url)} className="ade-acf-url" />
+        </div>
+        <CardActionRow actions={[copyAction, notNow, continueAction("secondary", false)]} busyId={busyId} lead={<CardStatus text={status} />} />
       </>
     );
   }
@@ -445,7 +455,7 @@ export function CardLinkAction({
         copyAction,
         { id: "open", label: labels.openAgain, tone: "quiet", onClick: onOpen, title: url, testId: "agent-card-link-open-again" },
         notNow,
-        { id: "accept", label: labels.continue, busyLabel: labels.sending, tone: "primary", onClick: onContinue, testId: "agent-card-link-continue", autoFocus: true, icon: <CheckCircle size={12} weight="bold" /> },
+        continueAction("primary", true),
       ]
     : [
         copyAction,

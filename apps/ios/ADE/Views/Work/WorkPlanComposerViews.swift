@@ -687,12 +687,14 @@ struct WorkAgentCardStrip: View {
     VStack(alignment: .leading, spacing: 9) {
       header
       if let detail = card.detail, !detail.isEmpty {
+        // Masked, with each character a screen would not draw named, as every
+        // approval shows its text.
         ScrollView {
-          Text(detail)
-            .font(.footnote)
-            .foregroundStyle(ADEColor.textSecondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .textSelection(.enabled)
+          WorkApprovalTextView(
+            text: workRedactCommandLine(detail),
+            font: .footnote,
+            foreground: ADEColor.textSecondary
+          )
         }
         .frame(maxHeight: 96)
         .fixedSize(horizontal: false, vertical: true)
@@ -783,15 +785,22 @@ struct WorkAgentCardStrip: View {
       Text(WorkAgentCardLabels.linkNotOpenable)
         .font(.footnote)
         .foregroundStyle(ADEColor.textSecondary)
-      Text(url)
-        .font(.caption.monospaced())
-        .foregroundStyle(ADEColor.textSecondary)
-        .textSelection(.enabled)
-        .lineLimit(3)
+      ScrollView {
+        WorkApprovalTextView(
+          text: workRedactCommandLine(url),
+          font: .caption.monospaced(),
+          foreground: ADEColor.textSecondary
+        )
+      }
+      .frame(maxHeight: 60)
+      .fixedSize(horizontal: false, vertical: true)
+      // Opened by hand somewhere else: the person still tells the agent when
+      // they are done.
       HStack(spacing: 8) {
         quietButton(WorkAgentCardLabels.linkCopy) { copy(url) }
-        Spacer(minLength: 0)
         quietButton(WorkAgentCardLabels.notNow) { answer("decline", .decline) }
+        Spacer(minLength: 0)
+        secondaryButton(WorkAgentCardLabels.linkContinue, id: "accept") { answer("accept", .accept) }
       }
     } else {
       if opened && card.retriesOnAccept {
@@ -831,11 +840,7 @@ struct WorkAgentCardStrip: View {
   private var approveBody: some View {
     if let subject = card.subjectVerbatim, !subject.isEmpty {
       ScrollView {
-        Text(workRedactCommandLine(subject))
-          .font(.caption.monospaced())
-          .foregroundStyle(ADEColor.textPrimary)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .textSelection(.enabled)
+        WorkApprovalTextView(text: workRedactCommandLine(subject), font: .caption.monospaced())
       }
       .frame(maxHeight: 84)
       .fixedSize(horizontal: false, vertical: true)

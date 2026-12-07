@@ -183,6 +183,12 @@ export type CardAnswerEntry = {
   closedAtMs: number | null;
   hostAcceptedAtMs: number | null;
   firstEventAtMs: number | null;
+  /** The first provider event after the click, for the breadcrumb. */
+  firstEventType: string | null;
+  /** The agent's turn ended; it can land before the host's reply does. */
+  turnEnded: boolean;
+  /** The breadcrumb was written. */
+  logged: boolean;
 };
 
 export type CardAnswerPhase = "sending" | "sent" | "continuing" | "failed";
@@ -215,6 +221,9 @@ export function beginCardAnswer(sessionId: string, itemId: string, decision: Age
     closedAtMs: null,
     hostAcceptedAtMs: null,
     firstEventAtMs: null,
+    firstEventType: null,
+    turnEnded: false,
+    logged: false,
   };
   putAnswer(key, entry);
   const markClosed = () => {
@@ -231,7 +240,33 @@ export function markCardAnswerAccepted(sessionId: string, itemId: string): void 
   const key = inputKey(sessionId, itemId);
   const current = snapshot.answers.get(key);
   if (!current || current.hostAcceptedAtMs != null) return;
-  putAnswer(key, { ...current, hostAcceptedAtMs: nowMs() });
+  const answers = new Map(snapshot.answers);
+  reconcileAnswer(answers, key, { ...current, hostAcceptedAtMs: nowMs() });
+  publish({ ...snapshot, answers });
+}
+
+/**
+ * Writes the breadcrumb once both halves are known (the host took the answer,
+ * and the agent moved), and ends the live phase once the turn ended. The two
+ * halves arrive in either order: provider events and the answer's reply travel
+ * separately, over a remote connection especially.
+ */
+function reconcileAnswer(answers: Map<string, CardAnswerEntry>, key: string, entry: CardAnswerEntry): void {
+  let next = entry;
+  if (next.hostAcceptedAtMs != null && next.firstEventAtMs != null && !next.logged) {
+    logCardAnswerTiming("agent_chat.card_answer_timing", {
+      sessionId: next.sessionId,
+      itemId: next.itemId,
+      decision: next.decision,
+      firstEvent: next.firstEventType,
+      clickToClosedMs: next.closedAtMs == null ? null : Math.round(next.closedAtMs - next.clickedAtMs),
+      clickToHostAcceptedMs: Math.round(next.hostAcceptedAtMs - next.clickedAtMs),
+      clickToFirstEventMs: Math.round(next.firstEventAtMs - next.clickedAtMs),
+    });
+    next = { ...next, logged: true };
+  }
+  if (next.hostAcceptedAtMs != null && next.turnEnded) answers.delete(key);
+  else answers.set(key, next);
 }
 
 /** The answer did not go through: the card reopens with its draft (`restored`), which says why. */
@@ -244,10 +279,11 @@ export function dropCardAnswer(sessionId: string, itemId: string): void {
 }
 
 /**
- * An event for the chat arrived. The first provider event after an accepted
- * answer moves its receipt to "continuing" and logs the timing breadcrumb;
- * the turn's end (`done`) ends the live phase, and the receipt shows the
- * card's final outcome.
+ * An event for the chat arrived. The first provider event after the click
+ * moves the receipt to "continuing" once the host took the answer, and the
+ * turn's end (`done`) ends the live phase so the receipt shows the card's
+ * final outcome. Either can come before the host's reply; `reconcileAnswer`
+ * settles them when it lands.
  */
 export function noteCardAnswerChatEvent(sessionId: string, eventType: string): void {
   if (!snapshot.answers.size) return;
@@ -256,25 +292,15 @@ export function noteCardAnswerChatEvent(sessionId: string, eventType: string): v
   if (!providerEvent && !turnEnded) return;
   let answers: Map<string, CardAnswerEntry> | null = null;
   for (const [key, entry] of snapshot.answers) {
-    if (entry.sessionId !== sessionId || entry.hostAcceptedAtMs == null) continue;
-    if (entry.firstEventAtMs == null) {
-      const firstEventAtMs = nowMs();
-      logCardAnswerTiming("agent_chat.card_answer_timing", {
-        sessionId,
-        itemId: entry.itemId,
-        decision: entry.decision,
-        firstEvent: eventType,
-        clickToClosedMs: entry.closedAtMs == null ? null : Math.round(entry.closedAtMs - entry.clickedAtMs),
-        clickToHostAcceptedMs: Math.round(entry.hostAcceptedAtMs - entry.clickedAtMs),
-        clickToFirstEventMs: Math.round(firstEventAtMs - entry.clickedAtMs),
-      });
-      answers ??= new Map(snapshot.answers);
-      answers.set(key, { ...entry, firstEventAtMs });
-    }
-    if (turnEnded) {
-      answers ??= new Map(snapshot.answers);
-      answers.delete(key);
-    }
+    if (entry.sessionId !== sessionId) continue;
+    const firstEvent = entry.firstEventAtMs == null;
+    if (!firstEvent && !turnEnded) continue;
+    answers ??= new Map(snapshot.answers);
+    reconcileAnswer(answers, key, {
+      ...entry,
+      ...(firstEvent ? { firstEventAtMs: nowMs(), firstEventType: eventType } : {}),
+      turnEnded: entry.turnEnded || turnEnded,
+    });
   }
   if (answers) publish({ ...snapshot, answers });
 }
@@ -309,8 +335,7 @@ export function cardAnswerPhase(
   if (!sessionId || !itemId) return null;
   const key = inputKey(sessionId, itemId);
   const entry = inputs.answers.get(key);
-  if (entry?.firstEventAtMs != null) return "continuing";
-  if (entry?.hostAcceptedAtMs != null) return "sent";
+  if (entry?.hostAcceptedAtMs != null) return entry.firstEventAtMs != null ? "continuing" : "sent";
   if (inputs.closing.has(key) || entry) return "sending";
   if (inputs.restored.get(key)?.errorMessage) return "failed";
   return null;
