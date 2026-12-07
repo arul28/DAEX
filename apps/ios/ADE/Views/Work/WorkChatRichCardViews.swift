@@ -660,9 +660,15 @@ private func workWebSearchSourceLabel(for url: URL, title: String?) -> String {
 /// A running Claude Bash/PowerShell call that Claude did not already start in
 /// the background: the calls `chat.backgroundCommand` can move.
 func workCanRunInBackground(_ card: WorkToolCardModel) -> Bool {
-  guard card.status == .running, card.toolName == "Bash" || card.toolName == "PowerShell" else { return false }
-  let compactArgs = (card.argsText ?? "").replacingOccurrences(of: " ", with: "")
-  return !compactArgs.contains("\"run_in_background\":true")
+  guard card.status == .running, card.parentItemId == nil,
+        card.toolName == "Bash" || card.toolName == "PowerShell" else { return false }
+  // Read the arguments as JSON, so spacing or line breaks cannot hide the flag.
+  if let data = card.argsText?.data(using: .utf8),
+     let args = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+     args["run_in_background"] as? Bool == true {
+    return false
+  }
+  return true
 }
 
 /// Desktop's "Run in background" (`ChatCommandBackgroundAction`): shown after

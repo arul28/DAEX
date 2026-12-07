@@ -333,8 +333,9 @@ export function mcpElicitationAnswer(
   },
 ): McpElicitationAnswer {
   if (response.timedOut) return { action: "cancel" };
-  if (response.decision === "decline") return { action: "decline" };
   if (response.decision === "cancel") return { action: "cancel" };
+  // Only a yes is a yes: a decline, or anything unrecognized, fails closed.
+  if (response.decision !== "accept" && response.decision !== "accept_for_session") return { action: "decline" };
   const persist = response.decision === "accept_for_session" && card.persistScope ? card.persistScope : undefined;
   if (!isMcpElicitationFormMode(card.mode)) return { action: "accept", ...(persist ? { persist } : {}) };
   return {

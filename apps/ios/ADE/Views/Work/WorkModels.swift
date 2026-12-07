@@ -120,6 +120,8 @@ struct WorkToolCardModel: Identifiable, Hashable {
   /// bounded scan that may not reach back this far.
   let resultSourceOffset: Int?
   let turnId: String?
+  /// The tool call that ran this one (a subagent's call), when there is one.
+  let parentItemId: String?
 
   init(
     id: String,
@@ -135,7 +137,8 @@ struct WorkToolCardModel: Identifiable, Hashable {
     sessionId: String? = nil,
     resultSequence: Int? = nil,
     resultSourceOffset: Int? = nil,
-    turnId: String? = nil
+    turnId: String? = nil,
+    parentItemId: String? = nil
   ) {
     self.id = id
     self.toolName = toolName
@@ -151,6 +154,7 @@ struct WorkToolCardModel: Identifiable, Hashable {
     self.resultSequence = resultSequence
     self.resultSourceOffset = resultSourceOffset
     self.turnId = turnId
+    self.parentItemId = parentItemId
   }
 }
 
