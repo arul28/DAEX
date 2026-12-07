@@ -7779,9 +7779,11 @@ function AgentChatComposerImpl({
     const shouldSend = sendOnEnter ? !commandEnter : commandEnter;
     if (!shouldSend) return;
     event.preventDefault();
-    // Still transcribing: the send waits for the transcript to land.
+    // Still transcribing: the send waits for the transcript to land. A held
+    // Enter that just finished the recording repeats into this phase; only a
+    // fresh press is a send.
     if (dictationPhase === "transcribing") {
-      sendAfterDictationRef.current = true;
+      if (!event.repeat) sendAfterDictationRef.current = true;
       return;
     }
     sendFromEnter();
@@ -8661,7 +8663,8 @@ function AgentChatComposerImpl({
   // An Enter pressed while voice input was still transcribing sends once the
   // transcript is in the box: the recorder inserts it and goes idle in the same
   // tick, so the render that sees `idle` already holds the new draft. A failed
-  // or empty transcription sends nothing; the person sees why and decides.
+  // transcription (an error, including no audio) sends nothing; the person
+  // sees why and decides.
   const sendAfterDictationRef = useRef(false);
   const dictationPhaseNow = useRootAppStore((state) => state.dictationPhase);
   const sendFromEnterLatest = useLatestCallback(sendFromEnter);

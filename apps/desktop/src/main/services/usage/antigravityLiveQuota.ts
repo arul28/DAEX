@@ -95,6 +95,8 @@ export function parseAntigravityUsage(stdout: string): AntigravityUsageGroup[] |
     const name = typeof rawGroup.name === "string" && rawGroup.name.trim() ? rawGroup.name.trim().slice(0, 80) : "Models";
     const buckets: AntigravityUsageBucket[] = [];
     const disabledBuckets: AntigravityUsageBucket[] = [];
+    // When a disabled bucket opens again: the group's spent limit resets.
+    let spentReset: number | null = null;
     for (const rawBucket of rawGroup.buckets.slice(0, 16)) {
       if (!isRecord(rawBucket) || typeof rawBucket.window !== "string") continue;
       const reset = typeof rawBucket.reset_time === "string" ? Date.parse(rawBucket.reset_time) : Number.NaN;
@@ -111,12 +113,10 @@ export function parseAntigravityUsage(stdout: string): AntigravityUsageGroup[] |
       }
       const remaining = rawBucket.remaining_fraction;
       if (typeof remaining !== "number" || !Number.isFinite(remaining)) continue;
-      buckets.push({ window: rawBucket.window, remainingFraction: Math.max(0, Math.min(1, remaining)), resetsAtMs });
+      const remainingFraction = Math.max(0, Math.min(1, remaining));
+      if (remainingFraction === 0 && resetsAtMs !== null) spentReset = Math.max(spentReset ?? 0, resetsAtMs);
+      buckets.push({ window: rawBucket.window, remainingFraction, resetsAtMs });
     }
-    // A disabled bucket opens again when the group's spent limit resets.
-    const spentReset = buckets
-      .filter((bucket) => !disabledBuckets.includes(bucket) && bucket.remainingFraction <= 0 && bucket.resetsAtMs !== null)
-      .reduce<number | null>((latest, bucket) => Math.max(latest ?? 0, bucket.resetsAtMs!), null);
     for (const bucket of disabledBuckets) bucket.resetsAtMs ??= spentReset;
     if (buckets.length) groups.push({ name, buckets });
   }

@@ -336,6 +336,7 @@ const MarkdownBody = React.memo(function MarkdownBody({
  * user's bubble) keeps its own: a reply with the same text would otherwise
  * hand it a tree with the math already in it.
  */
+// Smaller than the replies' cache: only user bubbles that read as markdown parse here.
 const remarkCachedParseNoMath = createRemarkCachedParse({ maxTrees: 200 });
 
 /** Windows paths keep their backslashes; `math` also rewrites the `$` that are math to `$$`. */
@@ -485,19 +486,20 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
   // Lanes, chats, models and the rest that this reply names. The lookup only
   // changes identity when an id or name changes, so settled bodies stay memoized.
   const entityLookup = useThreadEntityLookup();
+  const parseCache = math ? remarkCachedParse : remarkCachedParseNoMath;
   const remarkPlugins = useMemo(
     // Single-dollar math stays off: `normalizeMathDelimiters` decides which `$`
     // are math (money is not) and rewrites those to `$$`.
-    () => [math ? remarkCachedParse : remarkCachedParseNoMath, remarkGfm, remarkBareLinkSuffix, remarkBareAdeLinks, ...(math ? [[remarkMath, { singleDollarTextMath: false }]] : []), [remarkThreadEntities, { lookup: entityLookup, filePathOf: workspaceFilePathOf }]] as React.ComponentProps<typeof ReactMarkdown>["remarkPlugins"],
-    [entityLookup, math],
+    () => [parseCache, remarkGfm, remarkBareLinkSuffix, remarkBareAdeLinks, ...(math ? [[remarkMath, { singleDollarTextMath: false }]] : []), [remarkThreadEntities, { lookup: entityLookup, filePathOf: workspaceFilePathOf }]] as React.ComponentProps<typeof ReactMarkdown>["remarkPlugins"],
+    [entityLookup, math, parseCache],
   );
   // The growing tail is new text on every reveal frame and is never read
   // again, so it stays out of the parse cache: stored, it cost a tree clone
   // per frame, and a few seconds of streaming pushed every other chat's
   // settled trees out.
   const tailRemarkPlugins = useMemo(
-    () => remarkPlugins?.filter((plugin) => plugin !== remarkCachedParse && plugin !== remarkCachedParseNoMath),
-    [remarkPlugins],
+    () => remarkPlugins?.filter((plugin) => plugin !== parseCache),
+    [remarkPlugins, parseCache],
   );
 
   // A reference definition (`[docs]: https://…`) serves the whole document, but

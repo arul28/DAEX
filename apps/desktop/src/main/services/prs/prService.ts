@@ -953,9 +953,20 @@ function withoutSupersededCancelledChecks(
  * called `test` never share a group, while a job re-run inside one workflow run
  * (same suite) does.
  */
-function checkRunGroup(run: any, workflowBySuite: ReadonlyMap<number, string>): string {
+/** The check run's suite id, or null when GitHub sent none. */
+function checkSuiteIdOf(run: any): number | null {
   const suiteId = Number(run?.check_suite?.id);
-  if (!Number.isFinite(suiteId) || suiteId <= 0) return "";
+  return Number.isFinite(suiteId) && suiteId > 0 ? suiteId : null;
+}
+
+/** One app's check name, the part of the dedupe key every grouping shares. */
+function appCheckName(run: any): string {
+  return `${asString(run?.app?.slug).toLowerCase()}\u0000${(asString(run?.name) || "check").trim()}`;
+}
+
+function checkRunGroup(run: any, workflowBySuite: ReadonlyMap<number, string>): string {
+  const suiteId = checkSuiteIdOf(run);
+  if (suiteId === null) return "";
   const workflow = workflowBySuite.get(suiteId);
   return workflow ? `workflow:${workflow}` : `suite:${suiteId}`;
 }
@@ -980,9 +991,9 @@ function hasCrossSuiteSameNameChecks(raw: any[]): boolean {
   if (!Array.isArray(raw) || raw.length <= 1) return false;
   const suiteByName = new Map<string, number>();
   for (const run of raw) {
-    const suiteId = Number(run?.check_suite?.id);
-    if (!Number.isFinite(suiteId) || suiteId <= 0) continue;
-    const key = `${asString(run?.app?.slug).toLowerCase()}\u0000${(asString(run?.name) || "check").trim()}`;
+    const suiteId = checkSuiteIdOf(run);
+    if (suiteId === null) continue;
+    const key = appCheckName(run);
     const seen = suiteByName.get(key);
     if (seen === undefined) suiteByName.set(key, suiteId);
     else if (seen !== suiteId) return true;
@@ -1008,9 +1019,7 @@ function newestCheckRunPerName(raw: any[], runs: readonly HeadWorkflowRun[] | nu
   const workflowBySuite = workflowsBySuite(runs);
   const newest = new Map<string, any>();
   for (const run of raw) {
-    const name = asString(run?.name) || "check";
-    const appSlug = asString(run?.app?.slug).toLowerCase();
-    const key = `${appSlug}\u0000${checkRunGroup(run, workflowBySuite)}\u0000${name.trim()}`;
+    const key = `${appCheckName(run)}\u0000${checkRunGroup(run, workflowBySuite)}`;
     const current = newest.get(key);
     if (!current || checkRunRecency(run, current) > 0) newest.set(key, run);
   }

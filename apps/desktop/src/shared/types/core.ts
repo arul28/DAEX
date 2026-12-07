@@ -1124,7 +1124,7 @@ export type KeybindingDefinition = {
    * Where the shortcut is listened for. `chat` acts on the prompt box you last
    * worked in, wherever it is; `terminal` is answered by the terminal tool
    * while focus is inside it, before the shell sees the key. `find` is
-   * answered by an open find bar while its field has the caret.
+   * answered while a find bar is open.
    */
   scope: "global" | "lanes" | "work" | "chat" | "terminal" | "find" | "files" | "conflicts" | "history" | "home";
 };

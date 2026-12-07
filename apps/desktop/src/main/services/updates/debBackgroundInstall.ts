@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
  * failure, and so the reason ("Request dismissed", "pkexec must be setuid
  * root") reaches the log instead of a bare exit code.
  */
-export class DebInstallCommandError extends Error {
+class DebInstallCommandError extends Error {
   constructor(
     readonly command: string,
     readonly exitCode: number | null,
@@ -80,9 +80,9 @@ export function attachBackgroundDebInstallIfDebUpdater(updater: object): void {
  * Asks electron-updater for the exact command it would run (package manager,
  * pkexec/sudo choice, quoting, environment) and runs it with an async `spawn`
  * instead, keeping its `apt-get install -f -y` fallback when
- * dpkg fails. A dismissed or refused password prompt is not a dpkg failure: it
- * stops the install, so the person is not asked twice and the app is not
- * relaunched on the old version. After a successful install, `doInstall` only relaunches, so the
+ * dpkg fails. A dismissed or refused pkexec prompt (exit 126) is not a dpkg
+ * failure: it stops the install, so the person is not asked twice and the app
+ * is not relaunched on the old version. After a successful install, `doInstall` only relaunches, so the
  * normal `quitAndInstall` quits as usual (`before-quit-for-update` included).
  * Ported from T3 Code (pingdotgg/t3code#46949).
  */

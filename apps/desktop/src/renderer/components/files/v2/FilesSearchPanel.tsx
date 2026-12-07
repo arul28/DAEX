@@ -174,6 +174,11 @@ export function FilesSearchPanel({
   // and scrolling then would slide a half-visible row out from under the
   // pointer, so only these scroll the active row into view.
   const scrollToActiveRef = useRef(false);
+  // A hover makes a row active without scrolling to it.
+  const hoverRow = useCallback((index: number) => {
+    scrollToActiveRef.current = false;
+    setActive(index);
+  }, []);
   // `pin` is an object prop; reading it through a ref keeps the request effects
   // from re-firing when the caller hands us a new-but-equivalent binding.
   const pinRef = useRef(pin);
@@ -434,7 +439,7 @@ export function FilesSearchPanel({
             role="option"
             aria-selected={isActive}
             type="button"
-            onMouseEnter={() => { scrollToActiveRef.current = false; setActive(index); }}
+            onMouseEnter={() => hoverRow(index)}
             onClick={() => openItem({ kind: "file", path: item.path })}
             className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
             style={{ background: isActive ? COLORS.accentSubtle : "transparent" }}
@@ -488,7 +493,7 @@ export function FilesSearchPanel({
                     role="option"
                     aria-selected={isActive}
                     type="button"
-                    onMouseEnter={() => { scrollToActiveRef.current = false; setActive(index); }}
+                    onMouseEnter={() => hoverRow(index)}
                     onClick={() => openItem({ kind: "line", path: group.path, line: match.line })}
                     className="flex w-full items-center gap-2 py-1 pl-8 pr-3 text-left text-[11px]"
                     style={{ background: isActive ? COLORS.accentSubtle : "transparent" }}

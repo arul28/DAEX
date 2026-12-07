@@ -188,9 +188,10 @@ export const KEYBINDING_DEFINITIONS: KeybindingDefinition[] = [
     defaultBinding: "Mod+Shift+ArrowLeft",
     scope: "terminal"
   },
-  // Scope "find": answered by an open find bar (a chat transcript, a diff, a
-  // browser page) while its field has the caret, beside Enter / Shift+Enter.
-  // The editor and browser chord for stepping matches; no other binding uses G.
+  // Scope "find": answered while a find bar is open — the chat and diff bars
+  // from anywhere in their surface (`useFindSession`), the browser page's from
+  // its field. The editor and browser chord for stepping matches; no other
+  // binding uses G.
   {
     id: "find.next",
     description: "Next match in the find bar",
