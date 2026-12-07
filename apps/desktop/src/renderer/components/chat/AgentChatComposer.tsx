@@ -7764,6 +7764,16 @@ function AgentChatComposerImpl({
     if (event.key !== "Enter" || event.shiftKey) return;
     // Enter that confirms an IME candidate is part of typing, not a send.
     if (imeComposingRef.current) return;
+    // The Enter that finished a recording, still held: its repeats are neither
+    // a send nor a queued send, whatever phase the recorder has reached. The
+    // next fresh press is.
+    if (enterFinishedDictationRef.current) {
+      if (event.repeat) {
+        event.preventDefault();
+        return;
+      }
+      enterFinishedDictationRef.current = false;
+    }
     // Voice input is transcribed only when it finishes, so a send while it
     // records would go out without the words just spoken. Enter there finishes
     // the recording into this box and sends nothing, whatever the send key; a
@@ -7771,6 +7781,7 @@ function AgentChatComposerImpl({
     const dictationPhase = rootAppStoreApi.getState().dictationPhase;
     if (dictationPhase === "recording" && !event.altKey && !event.repeat) {
       event.preventDefault();
+      enterFinishedDictationRef.current = true;
       registerAsDictationTarget();
       void globalVoiceRecorder.finish();
       return;
@@ -7779,9 +7790,7 @@ function AgentChatComposerImpl({
     const shouldSend = sendOnEnter ? !commandEnter : commandEnter;
     if (!shouldSend) return;
     event.preventDefault();
-    // Still transcribing: the send waits for the transcript to land. A held
-    // Enter that just finished the recording repeats into this phase; only a
-    // fresh press is a send.
+    // Still transcribing: the send waits for the transcript to land.
     if (dictationPhase === "transcribing") {
       if (event.repeat) return;
       // The transcript lands where the person pressed Enter.
@@ -8670,6 +8679,7 @@ function AgentChatComposerImpl({
   // transcript that cleaned to nothing, another composer took it) or the box
   // now shows another chat; the person sees the box and decides.
   const sendAfterDictationRef = useRef<{ sessionId: string | null; inserted: boolean } | null>(null);
+  const enterFinishedDictationRef = useRef(false);
   const dictationPhaseNow = useRootAppStore((state) => state.dictationPhase);
   const sendFromEnterLatest = useLatestCallback(sendFromEnter);
   useEffect(() => globalVoiceRecorder.onTranscriptInserted((targetId) => {

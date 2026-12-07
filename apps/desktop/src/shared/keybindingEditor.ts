@@ -357,6 +357,9 @@ export function reservedChord(
  */
 export function scopesOverlap(a: KeybindingDefinition["scope"], b: KeybindingDefinition["scope"]): boolean {
   if (a === b || a === "global" || b === "global") return true;
+  // A find bar opens over a chat, a diff on any page, or a browser page, so its
+  // keys can meet any page's shortcuts.
+  if (a === "find" || b === "find") return true;
   const work = new Set<KeybindingDefinition["scope"]>(["work", "chat", "terminal"]);
   return work.has(a) && work.has(b);
 }
