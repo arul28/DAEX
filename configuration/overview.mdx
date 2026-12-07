@@ -20,10 +20,14 @@ DAEX keeps project state local. Everything DAEX creates for a project lives unde
 
 | Place | Scope | In Git? | Holds |
 |-------|-------|---------|-------|
-| Your DAEX account | Every computer of yours that opens the same repository | No | AI settings, pull request and issue tracker settings, test suites, lane setup, lane templates, and automations. A few of these settings are saved for one computer only. |
-| `.ade/local.yaml` | This computer | Gitignored | Processes, stacks, and any value that must stay here: a folder on this computer, a value that looks like a credential, or a value over the size limit. |
+| Your DAEX account | Every computer of yours that opens the same repository | No | AI settings, pull request and issue tracker settings, test suites, lane setup, lane templates, and automations. A few settings are saved for your whole account or for one computer, not for the repository. |
+| `.ade/local.yaml` | This computer | Gitignored | Processes and stacks. For AI, pull request, issue tracker, test suite and lane setup settings, also a value that must stay here: a folder on this computer, a value that looks like a credential, or a value over the size limit. |
 
-The account holds a setting only when you are signed in and the project has a Git remote. If not, the setting stays in `.ade/local.yaml`. The file also keeps a copy of your account settings for older DAEX versions, so a setting in the file can still follow your account.
+A repository setting follows your account only when you are signed in and the project has a Git remote. If not, it stays in `.ade/local.yaml`. A setting for your whole account or for one computer needs no remote. The file also keeps a copy of your account settings for older DAEX versions, so a setting in the file can still follow your account.
+
+<Warning>
+Do not put keys or tokens in an automation. DAEX saves the whole automation to your account and does not check it for credentials. Keep secrets in DAEX's encrypted store.
+</Warning>
 
 Change these settings in **Settings**. Your teammates do not get them from the repository.
 
