@@ -22,8 +22,8 @@ import { BrowserAccountSessionStore, usablePersistedAccessToken } from "../accou
 
 /** The origins the answer may go to. A message to any other is dropped by the browser. */
 const LINK_PAGE_ORIGINS: readonly string[] = import.meta.env.DEV
-  ? ["https://ade-app.dev", "https://www.ade-app.dev", "http://localhost:4180", "http://127.0.0.1:4180"]
-  : ["https://ade-app.dev", "https://www.ade-app.dev"];
+  ? ["https://ade-app.dev", "https://www.ade-app.dev", "https://daex.dev", "https://www.daex.dev", "http://localhost:4180", "http://127.0.0.1:4180"]
+  : ["https://ade-app.dev", "https://www.ade-app.dev", "https://daex.dev", "https://www.daex.dev"];
 
 /** The message the link page reads (apps/web OpenPage.tsx, `readLinkStatus`). */
 export type AdeLinkStatusMessage = {

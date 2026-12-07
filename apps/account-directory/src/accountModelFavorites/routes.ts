@@ -8,7 +8,7 @@ import {
 } from "../cloud/contract";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson, tooManyRequests } from "../cloud/http";
 import { logCloud, takeRequest } from "../cloud/store";
-import { trustedHttpsOrigin } from "../trustedOrigin";
+import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "../trustedOrigin";
 
 /**
  * The model picker's favorites, one list per account: the desktop on every
@@ -27,9 +27,8 @@ import { trustedHttpsOrigin } from "../trustedOrigin";
  * is the web client's exact origin, for the read and the change.
  */
 
-export type AccountModelFavoritesEnv = CallerTokenEnv & {
+export type AccountModelFavoritesEnv = CallerTokenEnv & WebClientOriginEnv & {
   DB: D1Database;
-  WEB_CLIENT_ORIGIN?: string;
 };
 
 const PATH = CLOUD_PATHS.accountModelFavorites;
@@ -81,8 +80,7 @@ async function readRow(db: D1Database, userId: string): Promise<AccountModelFavo
 
 export async function handleAccountModelFavoritesRequest(request: Request, env: AccountModelFavoritesEnv): Promise<Response> {
   const requestOrigin = request.headers.get("origin");
-  const allowedOrigin = trustedHttpsOrigin(env.WEB_CLIENT_ORIGIN, { requireExactOrigin: true });
-  const corsOrigin = requestOrigin && allowedOrigin && requestOrigin === allowedOrigin ? allowedOrigin : null;
+  const corsOrigin = matchTrustedWebClientOrigin(requestOrigin, env);
   if (request.method === "OPTIONS") {
     if (!corsOrigin) return fail("origin_not_allowed", "This origin can't call DAEX's model favorites.", 403);
     const method = (request.headers.get("access-control-request-method") ?? "").toUpperCase();

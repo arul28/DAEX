@@ -59,3 +59,41 @@ export function trustedHttpsOrigin(
     return null;
   }
 }
+
+export type WebClientOriginEnv = {
+  /** Canonical hosted web-client origin (used for CORS and default web redirects). */
+  WEB_CLIENT_ORIGIN?: string;
+  /** Optional comma-separated extra exact https web-client origins accepted for CORS and returnTo. */
+  WEB_CLIENT_EXTRA_ORIGINS?: string;
+};
+
+/**
+ * Every trusted hosted web-client origin: canonical `WEB_CLIENT_ORIGIN` first,
+ * followed by any valid exact origins in `WEB_CLIENT_EXTRA_ORIGINS`. Malformed
+ * entries are dropped rather than truncated.
+ */
+export function trustedWebClientOrigins(env: WebClientOriginEnv): string[] {
+  const origins: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string | undefined) => {
+    const parsed = trustedHttpsOrigin(raw, { requireExactOrigin: true });
+    if (parsed && !seen.has(parsed)) {
+      seen.add(parsed);
+      origins.push(parsed);
+    }
+  };
+  add(env.WEB_CLIENT_ORIGIN);
+  for (const entry of (env.WEB_CLIENT_EXTRA_ORIGINS ?? "").split(",")) {
+    add(entry);
+  }
+  return origins;
+}
+
+/** Matches a browser `Origin` header against the configured web-client allowlist. */
+export function matchTrustedWebClientOrigin(
+  requestOrigin: string | null | undefined,
+  env: WebClientOriginEnv,
+): string | null {
+  if (!requestOrigin) return null;
+  return trustedWebClientOrigins(env).includes(requestOrigin) ? requestOrigin : null;
+}

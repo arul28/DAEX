@@ -4,7 +4,7 @@ import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
 import { clerkAccount } from "../laneShares/clerkAccount";
 import { logGithubApp } from "../logging";
 import { readBoundedBody, readBoundedFormData } from "../sinkUtils";
-import { trustedHttpsOrigin } from "../trustedOrigin";
+import { matchTrustedWebClientOrigin, trustedWebClientOrigins } from "../trustedOrigin";
 import {
   GITHUB_APP_ADOPT_LIMIT_PER_HOUR,
   GITHUB_APP_MAX_BODY_BYTES,
@@ -145,9 +145,8 @@ export async function handleGithubAppRequest(request: Request, env: GithubAppEnv
   }
 
   const requestOrigin = request.headers.get("origin");
-  const allowedOrigin = trustedHttpsOrigin(env.WEB_CLIENT_ORIGIN, { requireExactOrigin: true });
-  const corsOrigin = route && !isMachineOnly(route) && requestOrigin && allowedOrigin && requestOrigin === allowedOrigin
-    ? allowedOrigin
+  const corsOrigin = route && !isMachineOnly(route)
+    ? matchTrustedWebClientOrigin(requestOrigin, env)
     : null;
 
   if (request.method === "OPTIONS") {
@@ -243,13 +242,14 @@ function parseTime(value: unknown): number | null {
   return null;
 }
 
-/** `returnTo` for the web: same origin as the web client, an absolute https path, nothing else. */
-function parseReturnTo(raw: unknown, allowedOrigin: string | null): string | null | false {
+/** `returnTo` for the web: same origin as a trusted web client, an absolute https path, nothing else. */
+function parseReturnTo(raw: unknown, allowedOrigins: readonly string[]): string | null | false {
   if (raw === undefined || raw === null || raw === "") return null;
-  if (typeof raw !== "string" || raw.length > MAX_RETURN_TO || !allowedOrigin || !raw.startsWith(`${allowedOrigin}/`)) return false;
+  if (typeof raw !== "string" || raw.length > MAX_RETURN_TO || allowedOrigins.length === 0) return false;
+  if (!allowedOrigins.some((origin) => raw.startsWith(`${origin}/`))) return false;
   try {
     const url = new URL(raw);
-    if (url.origin !== allowedOrigin || url.username || url.password) return false;
+    if (!allowedOrigins.includes(url.origin) || url.username || url.password) return false;
     url.hash = "";
     url.searchParams.delete("githubSignIn");
     url.searchParams.delete("status");
@@ -274,7 +274,7 @@ async function handleSignInStart(request: Request, env: GithubAppEnv, rt: Github
   if (!client) return badRequest("Say which DAEX app is signing in: desktop, web, ios or cli.");
   let returnTo: string | null = null;
   if (client === "web") {
-    const parsed = parseReturnTo(body.returnTo, trustedHttpsOrigin(env.WEB_CLIENT_ORIGIN, { requireExactOrigin: true }));
+    const parsed = parseReturnTo(body.returnTo, trustedWebClientOrigins(env));
     if (parsed === false) return badRequest("The return address must be a page of the DAEX web app.");
     returnTo = parsed;
   }

@@ -1894,18 +1894,20 @@ describe("ADE Cloud account", () => {
   });
 
   // Where Stripe sends the person back comes only from this server's own settings, never from the request.
-  it.each<[string, Row, Record<string, unknown>, { success: string; cancel: string } | null]>([
+  it.each<[string, Row, Record<string, unknown>, { success: string; cancel: string } | null, Record<string, string>?]>([
     ["no returnTo: this server's page, on the request's origin", {}, {}, { success: "https://directory.test/billing/return?to=done&plan=plus", cancel: "https://directory.test/billing/return?to=cancelled" }],
     ["no returnTo with BILLING_RETURN_ORIGIN: the clean domain", { BILLING_RETURN_ORIGIN: "https://account.ade.test" }, {}, { success: "https://account.ade.test/billing/return?to=done&plan=plus", cancel: "https://account.ade.test/billing/return?to=cancelled" }],
-    ["returnTo web: the web client's own origin", { WEB_CLIENT_ORIGIN: "https://app.ade.test" }, { returnTo: "web" }, { success: "https://app.ade.test/?cloudReturn=done", cancel: "https://app.ade.test/?cloudReturn=cancelled" }],
+    ["returnTo web: the web client's own origin (no Origin header)", { WEB_CLIENT_ORIGIN: "https://app.ade.test", WEB_CLIENT_EXTRA_ORIGINS: "https://app.daex.dev" }, { returnTo: "web" }, { success: "https://app.ade.test/?cloudReturn=done", cancel: "https://app.ade.test/?cloudReturn=cancelled" }],
+    ["returnTo web: matching canonical Origin stays on canonical web client", { WEB_CLIENT_ORIGIN: "https://app.ade.test", WEB_CLIENT_EXTRA_ORIGINS: "https://app.daex.dev" }, { returnTo: "web" }, { success: "https://app.ade.test/?cloudReturn=done", cancel: "https://app.ade.test/?cloudReturn=cancelled" }, { origin: "https://app.ade.test" }],
+    ["returnTo web: matching extra Origin returns to that web client", { WEB_CLIENT_ORIGIN: "https://app.ade.test", WEB_CLIENT_EXTRA_ORIGINS: "https://app.daex.dev" }, { returnTo: "web" }, { success: "https://app.daex.dev/?cloudReturn=done", cancel: "https://app.daex.dev/?cloudReturn=cancelled" }, { origin: "https://app.daex.dev" }],
     ["returnTo web with no web client set up is refused", {}, { returnTo: "web" }, null],
     ["a returnTo naming an address is refused", { WEB_CLIENT_ORIGIN: "https://app.ade.test" }, { returnTo: "https://evil.test" }, null],
-  ])("checkout's way back: %s", async (_label, env, extra, expected) => {
+  ])("checkout's way back: %s", async (_label, env, extra, expected, headers = {}) => {
     Object.assign(harness.env, MONEY_ENV, env);
     seedAccount(harness, OWNER, { stripe_customer_id: "cus_1" });
     harness.net.once.push({ match: /POST .*\/checkout\/sessions$/, reply: harness.net.reply({ url: "https://checkout.stripe.test/s" }) });
 
-    const response = await harness.send(OWNER, "POST", "/cloud/billing/checkout", { plan: "plus", ...extra });
+    const response = await harness.send(OWNER, "POST", "/cloud/billing/checkout", { plan: "plus", ...extra }, headers);
 
     const sessions = providerCalls(harness, /POST .*\/checkout\/sessions$/);
     if (!expected) {

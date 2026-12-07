@@ -41,8 +41,9 @@ ingress). It uses one D1 database, one service binding
 
 ## Browser access
 
-The hosted web client (`WEB_CLIENT_ORIGIN`, `https://app.ade-app.dev`) may
-call only the account routes in `BROWSER_ACCOUNT_ROUTES` (`src/relay.ts`):
+The hosted web client (`WEB_CLIENT_ORIGIN`, `https://app.ade-app.dev`, plus
+any comma-separated `WEB_CLIENT_EXTRA_ORIGINS` such as `https://app.daex.dev`)
+may call only the account routes in `BROWSER_ACCOUNT_ROUTES` (`src/relay.ts`):
 
 | Route | Methods |
 |---|---|

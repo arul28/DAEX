@@ -67,6 +67,9 @@ enum ADEDeepLinkURLParsing {
   /// builds minted `/open` links on. Same list as
   /// `ADE_DEEPLINK_LEGACY_HTTPS_HOSTS` on desktop.
   static let legacyWebHosts: Set<String> = ["ade.app", "app.ade-app.dev"]
+  /// Next-domain hosts accepted ahead of flipping `canonicalWebHost`, mirroring
+  /// `ADE_DEEPLINK_FUTURE_HTTPS_HOSTS` on desktop.
+  static let futureWebHosts: Set<String> = ["daex.dev", "app.daex.dev"]
   private static let pathValueAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
 
   /// Is this one of our deep link schemes: `ade`, `daex`, or the Beta app's
@@ -99,7 +102,7 @@ enum ADEDeepLinkURLParsing {
   static func isADEWebHost(_ value: String?) -> Bool {
     guard let value else { return false }
     let host = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    return host == canonicalWebHost || legacyWebHosts.contains(host)
+    return host == canonicalWebHost || legacyWebHosts.contains(host) || futureWebHosts.contains(host)
   }
 
   static func splitRepo(_ value: String?) -> (owner: String, repo: String)? {

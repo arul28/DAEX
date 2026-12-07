@@ -478,6 +478,7 @@ describe("push relay", () => {
     const env: PushRelayEnv = {
       ...makeEnv(db, undefined),
       WEB_CLIENT_ORIGIN: "https://app.ade-app.dev",
+      WEB_CLIENT_EXTRA_ORIGINS: "https://app.daex.dev",
     };
     const allowed = await handleRequest(
       new Request("https://push.example/attention/account/snapshot", {
@@ -493,6 +494,21 @@ describe("push relay", () => {
     expect(allowed.status).toBe(204);
     expect(allowed.headers.get("access-control-allow-origin"))
       .toBe("https://app.ade-app.dev");
+
+    const allowedExtra = await handleRequest(
+      new Request("https://push.example/attention/account/snapshot", {
+        method: "OPTIONS",
+        headers: {
+          origin: "https://app.daex.dev",
+          "access-control-request-method": "GET",
+          "access-control-request-headers": "authorization",
+        },
+      }),
+      env,
+    );
+    expect(allowedExtra.status).toBe(204);
+    expect(allowedExtra.headers.get("access-control-allow-origin"))
+      .toBe("https://app.daex.dev");
 
     const hostile = await handleRequest(
       new Request("https://push.example/attention/account/snapshot", {

@@ -38,6 +38,7 @@ import { grantAad, randomHex, seal, sha256Hex, signInTokensAad, tokenKey, unseal
 export type GithubAppEnv = CallerTokenEnv & ClerkAccountEnv & {
   DB: D1Database;
   WEB_CLIENT_ORIGIN?: string;
+  WEB_CLIENT_EXTRA_ORIGINS?: string;
   GITHUB_APP_CLIENT_ID?: string;
   GITHUB_APP_CLIENT_SECRET?: string;
   GITHUB_APP_TOKEN_KEY?: string;

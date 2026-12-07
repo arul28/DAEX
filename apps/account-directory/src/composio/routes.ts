@@ -17,7 +17,7 @@ import { authenticate, isAuthenticationUnavailableError } from "../callerToken";
 import { badRequest, fail, json, readJson, shortString } from "../cloud/http";
 import { reportCloudFailure } from "../cloud/store";
 import { refuseSignedOutMachine } from "../machineGrants";
-import { trustedHttpsOrigin } from "../trustedOrigin";
+import { matchTrustedWebClientOrigin, trustedWebClientOrigins } from "../trustedOrigin";
 import {
   callComposioMcp,
   composioApiKey,
@@ -157,7 +157,7 @@ export async function handleComposioRequest(request: Request, env: ComposioEnv):
   const route = matchRoute(path);
   if (!route) return fail("not_found", "Not found.", 404);
 
-  const allowedOrigin = trustedHttpsOrigin(env.WEB_CLIENT_ORIGIN, { requireExactOrigin: true });
+  const allowedOrigins = trustedWebClientOrigins(env);
 
   // Public browser return page after OAuth consent (no bearer, no CORS).
   if (route.kind === "callback") {
@@ -168,12 +168,12 @@ export async function handleComposioRequest(request: Request, env: ComposioEnv):
     const statusParam = (url.searchParams.get("status") ?? "success").toLowerCase();
     const ok = statusParam !== "failed" && statusParam !== "error" && statusParam !== "cancelled";
     const returnUrl = url.searchParams.get("return");
-    return composioCallbackPage({ appName, ok, returnUrl, allowedHttpsOrigin: allowedOrigin });
+    return composioCallbackPage({ appName, ok, returnUrl, allowedHttpsOrigin: allowedOrigins });
   }
 
   const requestOrigin = request.headers.get("origin");
-  const corsOrigin = !isMachineOnly(route) && requestOrigin && allowedOrigin && requestOrigin === allowedOrigin
-    ? allowedOrigin
+  const corsOrigin = !isMachineOnly(route)
+    ? matchTrustedWebClientOrigin(requestOrigin, env)
     : null;
 
   if (request.method === "OPTIONS") {
@@ -280,8 +280,7 @@ async function dispatchRoute(
       const where = parseWherePatch(body.where);
       const projects = parseProjectsPatch(body.projects);
       const permissions = parseTierPolicyPatch(body.permissions);
-      const allowedOrigin = trustedHttpsOrigin(env.WEB_CLIENT_ORIGIN, { requireExactOrigin: true });
-      const returnUrl = safeComposioReturnUrl(shortString(body.returnUrl, 240), allowedOrigin);
+      const returnUrl = safeComposioReturnUrl(shortString(body.returnUrl, 240), trustedWebClientOrigins(env));
       const callback = new URL(COMPOSIO_PATHS.callback, url.origin);
       callback.searchParams.set("app", appName);
       if (returnUrl) {

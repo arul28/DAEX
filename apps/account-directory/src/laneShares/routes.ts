@@ -3,7 +3,7 @@ import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
 import { boundedDisplayText } from "../displayText";
 import { logLaneShare } from "../logging";
 import { utcDayKey } from "../sinkUtils";
-import { trustedHttpsOrigin } from "../trustedOrigin";
+import { matchTrustedWebClientOrigin } from "../trustedOrigin";
 import { clerkAccount, type ClerkAccount } from "./clerkAccount";
 import {
   LANE_SHARE_CLOSED_VISIBLE_MS,
@@ -135,10 +135,9 @@ export async function handleLaneShareRequest(request: Request, env: LaneShareEnv
   const path = url.pathname.replace(/\/+$/, "") || "/";
   const route = matchRoute(path);
   const requestOrigin = request.headers.get("origin");
-  const allowedOrigin = trustedHttpsOrigin(env.WEB_CLIENT_ORIGIN, { requireExactOrigin: true });
   const machineOnly = route?.kind === "host" || route?.kind === "redeem";
-  const corsOrigin = route && !machineOnly && requestOrigin && allowedOrigin && requestOrigin === allowedOrigin
-    ? allowedOrigin
+  const corsOrigin = route && !machineOnly
+    ? matchTrustedWebClientOrigin(requestOrigin, env)
     : null;
 
   if (request.method === "OPTIONS") {

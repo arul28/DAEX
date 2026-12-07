@@ -21,7 +21,7 @@ import { readBoundedBody } from "./sinkUtils";
 import { cloudflareTransientKind, logCloudflareTransient, transientUnavailableResponse } from "./cloudflareTransient";
 import { logDirectoryLifecycle, logDirectoryRefusal } from "./logging";
 import { scrubString } from "./sentryScrub";
-import { trustedHttpsOrigin } from "./trustedOrigin";
+import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "./trustedOrigin";
 import { ACCOUNT_PROJECTS_CURSOR_FIELD } from "./accountProjects/contract";
 import { deleteMachineCopies, readAccountProjectsCursor } from "./accountProjects/store";
 import { dropAccountLanes } from "./accountLanes/routes";
@@ -50,9 +50,8 @@ import {
 
 export type { ActivityRelayOptions } from "./activityRelay";
 
-export type Env = CallerTokenEnv & ActivityRelayEnv & Omit<MachineGrantEnv, keyof CallerTokenEnv> & {
+export type Env = CallerTokenEnv & ActivityRelayEnv & WebClientOriginEnv & Omit<MachineGrantEnv, keyof CallerTokenEnv> & {
   DB: D1Database;
-  WEB_CLIENT_ORIGIN?: string;
   ONLINE_WINDOW_MS?: string;
 };
 
@@ -2070,15 +2069,6 @@ function withCloudTruth<T extends MachineRecord & { online: boolean }>(machine: 
   };
 }
 
-/**
- * This value is compared against an `Origin` header, which is always bare, so
- * anything more than an origin means the setting is not what its author thought
- * it was and is refused rather than truncated.
- */
-function trustedWebClientOrigin(env: Env): string | null {
-  return trustedHttpsOrigin(env.WEB_CLIENT_ORIGIN, { requireExactOrigin: true });
-}
-
 function withCors(response: Response, origin: string): Response {
   const headers = new Headers(response.headers);
   headers.set("access-control-allow-origin", origin);
@@ -2289,10 +2279,7 @@ export async function handleRequest(
   const url = new URL(request.url);
   const route = routeAccount(url.pathname, request.method);
   const requestOrigin = request.headers.get("origin");
-  const allowedOrigin = trustedWebClientOrigin(env);
-  const corsOrigin = requestOrigin && allowedOrigin && requestOrigin === allowedOrigin
-    ? allowedOrigin
-    : null;
+  const corsOrigin = matchTrustedWebClientOrigin(requestOrigin, env);
   const finish = (response: Response, applyCors = false): Response => {
     const correlatedResponse = withCorrelationId(response, correlationId);
     logDirectoryLifecycle({

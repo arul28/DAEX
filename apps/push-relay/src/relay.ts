@@ -80,6 +80,8 @@ export type PushRelayEnv = {
   CLERK_SECONDARY_OAUTH_CLIENT_ID?: string;
   /** Exact hosted web-client origin allowed to call account Attention routes. */
   WEB_CLIENT_ORIGIN?: string;
+  /** Optional comma-separated extra exact https web-client origins accepted by CORS. */
+  WEB_CLIENT_EXTRA_ORIGINS?: string;
 };
 
 type MachineRow = {
@@ -1222,20 +1224,29 @@ function routeMachine(pathname: string): { machineKey: string; rest: string[] } 
   return null;
 }
 
-function trustedWebClientOrigin(env: PushRelayEnv): string | null {
-  const raw = env.WEB_CLIENT_ORIGIN?.trim();
-  if (!raw) return null;
+function parseExactWebClientOrigin(raw: string | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
   try {
-    const url = new URL(raw);
+    const url = new URL(trimmed);
     const loopback = url.hostname === "localhost"
       || url.hostname === "127.0.0.1"
       || url.hostname === "[::1]";
     if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) return null;
-    if (url.origin !== raw || url.username || url.password || url.search || url.hash) return null;
+    if (url.origin !== trimmed || url.username || url.password || url.search || url.hash) return null;
     return url.origin;
   } catch {
     return null;
   }
+}
+
+function matchTrustedWebClientOrigin(requestOrigin: string | null, env: PushRelayEnv): string | null {
+  if (!requestOrigin) return null;
+  const origins = [
+    parseExactWebClientOrigin(env.WEB_CLIENT_ORIGIN),
+    ...(env.WEB_CLIENT_EXTRA_ORIGINS ?? "").split(",").map((entry) => parseExactWebClientOrigin(entry)),
+  ];
+  return origins.includes(requestOrigin) ? requestOrigin : null;
 }
 
 /**
@@ -1294,7 +1305,7 @@ export async function handleRequest(request: Request, env: PushRelayEnv): Promis
     if (!browserAccountRouteMethods(url.pathname).includes(request.method.toUpperCase())) {
       return text("origin not allowed", 403);
     }
-    return trustedWebClientOrigin(env) === origin ? withAccountCors(response, origin) : response;
+    return matchTrustedWebClientOrigin(origin, env) ? withAccountCors(response, origin) : response;
   }
 }
 
@@ -1313,10 +1324,10 @@ async function routeRequest(request: Request, env: PushRelayEnv): Promise<Respon
   }
   const accountAttentionRoute = url.pathname.startsWith("/attention/account/");
   const requestOrigin = request.headers.get("origin");
-  const configuredWebOrigin = trustedWebClientOrigin(env);
+  const matchedWebOrigin = matchTrustedWebClientOrigin(requestOrigin, env);
   const browserMethods = accountAttentionRoute ? browserAccountRouteMethods(url.pathname) : [];
-  const corsOrigin = requestOrigin && configuredWebOrigin === requestOrigin && browserMethods.length > 0
-    ? requestOrigin
+  const corsOrigin = matchedWebOrigin && browserMethods.length > 0
+    ? matchedWebOrigin
     : null;
   const withAllowedAccountCors = (response: Response): Response =>
     accountAttentionRoute && corsOrigin

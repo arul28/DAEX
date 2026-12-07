@@ -35,6 +35,7 @@ import {
 export type LaneShareEnv = CallerTokenEnv & ClerkAccountEnv & CloudEmailEnv & {
   DB: D1Database;
   WEB_CLIENT_ORIGIN?: string;
+  WEB_CLIENT_EXTRA_ORIGINS?: string;
 };
 
 export const PREFIX = LANE_SHARE_PATHS.root;

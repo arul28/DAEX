@@ -31,9 +31,9 @@
 /link-status.html
   ! Content-Security-Policy
   ! X-Frame-Options
-  Content-Security-Policy: default-src 'none'; script-src 'self'; connect-src https:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'; frame-ancestors https://ade-app.dev https://www.ade-app.dev
+  Content-Security-Policy: default-src 'none'; script-src 'self'; connect-src https:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'; frame-ancestors https://ade-app.dev https://www.ade-app.dev https://daex.dev https://www.daex.dev
 
 /link-status
   ! Content-Security-Policy
   ! X-Frame-Options
-  Content-Security-Policy: default-src 'none'; script-src 'self'; connect-src https:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'; frame-ancestors https://ade-app.dev https://www.ade-app.dev
+  Content-Security-Policy: default-src 'none'; script-src 'self'; connect-src https:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'; frame-ancestors https://ade-app.dev https://www.ade-app.dev https://daex.dev https://www.daex.dev

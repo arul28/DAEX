@@ -575,8 +575,17 @@ describe("looksLikeAdeDeeplink", () => {
     expect(looksLikeAdeDeeplink("ade://lane/abc")).toBe(true);
   });
 
-  it("matches https://ade-app.dev/open urls", () => {
+  it("matches https://ade-app.dev/open and https://daex.dev/open urls", () => {
     expect(looksLikeAdeDeeplink("https://ade-app.dev/open?type=lane&id=" + UUID)).toBe(true);
+    expect(looksLikeAdeDeeplink("https://daex.dev/open?type=lane&id=" + UUID)).toBe(true);
+    expect(looksLikeAdeDeeplink("https://app.daex.dev/open?type=lane&id=" + UUID)).toBe(true);
+    expect(expectOk(parseDeeplink(`https://daex.dev/open?type=lane&id=${UUID}`))).toEqual({ kind: "lane", laneId: UUID });
+    expect(expectOk(parseDeeplink("https://app.daex.dev/open?type=pr&repo=a/b&number=42"))).toEqual({
+      kind: "pr",
+      repoOwner: "a",
+      repoName: "b",
+      prNumber: 42,
+    });
   });
 
   it("matches legacy https://ade.app/open urls", () => {

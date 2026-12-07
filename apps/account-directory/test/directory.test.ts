@@ -94,7 +94,10 @@ describe("machine directory", () => {
   });
 
   it("allows only the configured hosted origin to preflight and read the directory", async () => {
-    const env = makeEnv({ WEB_CLIENT_ORIGIN: "https://app.ade.dev" });
+    const env = makeEnv({
+      WEB_CLIENT_ORIGIN: "https://app.ade.dev",
+      WEB_CLIENT_EXTRA_ORIGINS: "https://app.daex.dev",
+    });
     const token = await mintToken();
     const preflight = await handleRequest(new Request("https://directory.test/account/machines", {
       method: "OPTIONS",
@@ -137,6 +140,12 @@ describe("machine directory", () => {
     expect(allowed.headers.get("access-control-expose-headers")).toBe(
       "Server-Timing, X-ADE-Correlation-ID, ETag",
     );
+
+    const allowedExtra = await handleRequest(new Request("https://directory.test/account/machines", {
+      headers: { origin: "https://app.daex.dev", authorization: `Bearer ${token}` },
+    }), env);
+    expect(allowedExtra.status).toBe(200);
+    expect(allowedExtra.headers.get("access-control-allow-origin")).toBe("https://app.daex.dev");
 
     const hostilePreflight = await handleRequest(new Request("https://directory.test/account/machines", {
       method: "OPTIONS",
