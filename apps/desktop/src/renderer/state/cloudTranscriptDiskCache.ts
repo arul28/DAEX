@@ -119,6 +119,14 @@ let diskDisabled = false;
 let hydratedGeneration: number | null = null;
 let hydrationInFlight: Promise<void> | null = null;
 const hydrationListeners = new Set<() => void>();
+const warnedIssueKinds = new Set<string>();
+
+function warnDiskCacheIssue(kind: string, error?: unknown): void {
+  if (warnedIssueKinds.has(kind)) return;
+  warnedIssueKinds.add(kind);
+  const detail = error instanceof Error ? error.message : error != null ? String(error) : undefined;
+  console.warn(`[cloudTranscriptDiskCache] ${kind}`, detail ? { detail } : undefined);
+}
 
 function notifyHydrated(): void {
   for (const listener of hydrationListeners) {
@@ -181,8 +189,9 @@ function openDatabase(): Promise<IDBDatabase | null> {
       let request: IDBOpenDBRequest;
       try {
         request = indexedDB.open(DB_NAME, DB_VERSION);
-      } catch {
+      } catch (error) {
         diskDisabled = true;
+        warnDiskCacheIssue("indexeddb_open_threw", error);
         resolve(null);
         return;
       }
@@ -202,15 +211,61 @@ function openDatabase(): Promise<IDBDatabase | null> {
       };
       request.onerror = () => {
         dbPromise = null;
+        warnDiskCacheIssue("indexeddb_open_error", request.error);
         resolve(null);
       };
       request.onblocked = () => {
         dbPromise = null;
+        warnDiskCacheIssue("indexeddb_open_blocked");
         resolve(null);
       };
     });
   }
   return dbPromise;
+}
+
+const SENSITIVE_DISK_CACHE_KEYS = new Set([
+  "secretValue",
+  "authToken",
+  "accessToken",
+  "refreshToken",
+  "apiKey",
+  "password",
+]);
+
+function scrubSensitiveValue(value: unknown, depth: number): unknown {
+  if (depth <= 0 || value == null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    let changed = false;
+    const next = value.map((item) => {
+      const scrubbed = scrubSensitiveValue(item, depth - 1);
+      if (scrubbed !== item) changed = true;
+      return scrubbed;
+    });
+    return changed ? next : value;
+  }
+  const record = value as Record<string, unknown>;
+  let changed = false;
+  for (const key of Object.keys(record)) {
+    if (SENSITIVE_DISK_CACHE_KEYS.has(key)) {
+      changed = true;
+      break;
+    }
+    const child = record[key];
+    if (child != null && typeof child === "object") {
+      if (scrubSensitiveValue(child, depth - 1) !== child) {
+        changed = true;
+        break;
+      }
+    }
+  }
+  if (!changed) return value;
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(record)) {
+    if (SENSITIVE_DISK_CACHE_KEYS.has(key)) continue;
+    cleaned[key] = scrubSensitiveValue(entry, depth - 1);
+  }
+  return cleaned;
 }
 
 /**
@@ -220,19 +275,10 @@ function openDatabase(): Promise<IDBDatabase | null> {
  */
 function sanitizeEventsForDisk(events: readonly AgentChatEventEnvelope[]): AgentChatEventEnvelope[] {
   return events.map((envelope) => {
-    const raw = envelope.event as Record<string, unknown>;
+    const raw = envelope.event;
     if (!raw || typeof raw !== "object") return envelope;
-    if (raw.type === "user_input_request" || raw.type === "input_request") {
-      return envelope;
-    }
-    if ("secretValue" in raw || "authToken" in raw || "accessToken" in raw) {
-      const cleaned = { ...raw };
-      delete cleaned.secretValue;
-      delete cleaned.authToken;
-      delete cleaned.accessToken;
-      return { ...envelope, event: cleaned as AgentChatEventEnvelope["event"] };
-    }
-    return envelope;
+    const cleaned = scrubSensitiveValue(raw, 5);
+    return cleaned === raw ? envelope : { ...envelope, event: cleaned as AgentChatEventEnvelope["event"] };
   });
 }
 
@@ -428,13 +474,16 @@ export async function flushCloudTranscriptDiskWrites(): Promise<void> {
           } else {
             // Even a single entry couldn't fit in storage quota: degrade cleanly to hot mirror only.
             diskDisabled = true;
+            warnDiskCacheIssue("quota_exceeded_disk_disabled", error);
           }
-        } catch {
+        } catch (retryError) {
           // Still over quota: fall back gracefully to in-memory hot mirror only.
           diskDisabled = true;
+          warnDiskCacheIssue("quota_retry_failed_disk_disabled", retryError);
         }
       } else {
         // Transient/unavailable IDB error: degrade gracefully without throwing.
+        warnDiskCacheIssue("indexeddb_write_failed", error);
       }
     }
   })();
@@ -474,7 +523,7 @@ function adoptHydratedEntries(entries: readonly CloudTranscriptDiskCacheEntry[],
   const matching: CloudTranscriptDiskCacheEntry[] = [];
   for (const entry of entries) {
     const expired = now - entry.updatedAtMs > CLOUD_TRANSCRIPT_DISK_MAX_AGE_MS;
-    const ownerMismatch = entry.accountId !== null && entry.accountId !== owner.userId;
+    const ownerMismatch = entry.accountId !== owner.userId;
     if (expired || ownerMismatch) {
       staleOrForeignIds.push(entry.sessionId);
       continue;
@@ -519,8 +568,9 @@ export function hydrateCloudTranscriptDiskCache(): Promise<void> {
       const valid = Array.isArray(raw) ? raw.filter(isValidStoredEntry) : [];
       hydratedGeneration = generation;
       adoptHydratedEntries(valid, currentAccountOwner());
-    } catch {
+    } catch (error) {
       // Best-effort hydration: ignore corrupted/unavailable IndexedDB.
+      warnDiskCacheIssue("indexeddb_hydrate_failed", error);
     }
   })();
   hydrationInFlight = run;
@@ -651,8 +701,9 @@ async function clearIndexedDbStore(generation: number): Promise<void> {
     const tx = db.transaction(ENTRIES_STORE, "readwrite");
     tx.objectStore(ENTRIES_STORE).clear();
     await transactionDone(tx);
-  } catch {
+  } catch (error) {
     // Best effort: account-switch clear never throws.
+    warnDiskCacheIssue("indexeddb_clear_failed", error);
   }
   if (generation === cacheGeneration) hydratedGeneration = generation;
 }
@@ -727,6 +778,7 @@ export function resetCloudTranscriptDiskCacheForTests(): void {
   limits = { ...DEFAULT_LIMITS };
   diskDisabled = false;
   dbPromise = null;
+  warnedIssueKinds.clear();
   clearCloudTranscriptDiskCache();
 }
 

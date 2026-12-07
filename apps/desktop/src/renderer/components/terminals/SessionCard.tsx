@@ -770,7 +770,10 @@ function SessionCardInner({
       void prefetchCloudChatTranscript(session.id, statusPinRef.current);
     }, CLOUD_TRANSCRIPT_HOVER_PREFETCH_MS);
   }, [canPrefetchCloudTranscript, session.id]);
-  React.useEffect(() => cancelCloudPrefetch, [cancelCloudPrefetch, session.id]);
+  React.useEffect(() => {
+    if (!canPrefetchCloudTranscript) cancelCloudPrefetch();
+    return cancelCloudPrefetch;
+  }, [cancelCloudPrefetch, canPrefetchCloudTranscript, session.id]);
   const hasCursorCloudAgent = Boolean(session.cursorCloudAgentId?.trim());
   const [cursorCloudConnected, setCursorCloudConnected] = React.useState(() => {
     if (!hasCursorCloudAgent) return false;

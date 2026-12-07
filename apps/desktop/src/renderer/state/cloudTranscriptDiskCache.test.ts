@@ -294,7 +294,13 @@ describe("cloudTranscriptDiskCache", () => {
       sessionId: "secret-chat",
       timestamp: "2026-12-07T12:00:00.000Z",
       sequence: 1,
-      event: { type: "text", text: "ok", secretValue: "sk-live-secret", authToken: "tok-123" } as unknown as AgentChatEventEnvelope["event"],
+      event: {
+        type: "text",
+        text: "ok",
+        secretValue: "sk-live-secret",
+        authToken: "tok-123",
+        meta: { apiKey: "nested-key", safe: true },
+      } as unknown as AgentChatEventEnvelope["event"],
     };
     sessionA.cache.writeCloudTranscriptDiskCache("secret-chat", { events: [dirtyEvent] });
     await sessionA.cache.flushCloudTranscriptDiskWrites();
@@ -302,13 +308,14 @@ describe("cloudTranscriptDiskCache", () => {
     const storedEvent = (fake.store.get("secret-chat") as { events: Array<{ event: Record<string, unknown> }> }).events[0]!.event;
     expect("secretValue" in storedEvent).toBe(false);
     expect("authToken" in storedEvent).toBe(false);
+    expect(storedEvent.meta).toEqual({ safe: true });
 
     // Account switch while mounted wipes memory AND IndexedDB immediately.
     sessionA.publishAccountStatus(accountStatus("user-b"));
     expect(sessionA.cache.peekCloudTranscriptDiskCache("secret-chat")).toBeNull();
     await vi.waitFor(() => expect(fake.store.size).toBe(0));
 
-    // Even if an earlier launch left user-a's record on disk, user-b never sees it.
+    // Even if an earlier launch left user-a's or an untagged (null) record on disk, user-b never sees it.
     fake.store.set("stale-a", {
       sessionId: "stale-a",
       accountId: "user-a",
@@ -321,11 +328,25 @@ describe("cloudTranscriptDiskCache", () => {
       lastAccessedAtMs: Date.now(),
       estimatedBytes: 256,
     });
+    fake.store.set("untagged-null", {
+      sessionId: "untagged-null",
+      accountId: null,
+      events: [makeEvent("untagged-null", "untagged record", 1)],
+      turnActive: false,
+      historyCursor: 0,
+      headTrimmed: false,
+      model: null,
+      updatedAtMs: Date.now(),
+      lastAccessedAtMs: Date.now(),
+      estimatedBytes: 256,
+    });
     const sessionB = await freshWindow("user-b");
     await sessionB.cache.hydrateCloudTranscriptDiskCache();
     expect(sessionB.cache.peekCloudTranscriptDiskCache("stale-a")).toBeNull();
+    expect(sessionB.cache.peekCloudTranscriptDiskCache("untagged-null")).toBeNull();
     await sessionB.cache.flushCloudTranscriptDiskWrites();
     expect(fake.store.has("stale-a")).toBe(false);
+    expect(fake.store.has("untagged-null")).toBe(false);
   });
 
   it("degrades gracefully when IndexedDB is unavailable or throws QuotaExceededError", async () => {

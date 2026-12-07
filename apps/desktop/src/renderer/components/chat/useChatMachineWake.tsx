@@ -4,7 +4,6 @@ import { WOKEN_MACHINE_STILL_STARTING, wokenMachineConnectWaitMs } from "../../.
 import { cloudConnectionMachineKey, isCloudConnectionTarget, isSavedChatsMachineId, savedChatComputerGone } from "../../state/cloudSavedChats";
 import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
 import { useCloudViewOnScreen } from "../../state/crossMachineLanes";
-import { useCloudLaneComputer } from "../../state/adeCloudLaneIndex";
 import { cloudComputerResting, useCloudComputer } from "../remoteTargets/useCloudComputer";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { clearCloudMachineWakeFailure, useCloudMachineWakeFailure, useCloudMachineWakeInFlight } from "../../lib/cloudMachineWake";
@@ -263,14 +262,12 @@ export function useChatMachineWake(): ChatMachineWake {
  * transcript, so cloud chats feel active at all times unless a wake actually
  * fails.
  */
-export function ChatMachineWakeBanner({ style, headerLaneId }: {
+export function ChatMachineWakeBanner({ style }: {
   style?: CSSProperties;
-  /** The lane the chat header's cloud button is for, or null when the chat shows no header. */
-  headerLaneId: string | null;
+  /** Retained for caller compatibility; asleep/waking status lives in the top-right cloud button. */
+  headerLaneId?: string | null;
 }) {
   const machine = useChatMachineWake();
-  // Keep hook call for subscription consistency with header cloud state.
-  useCloudLaneComputer(headerLaneId);
   if (machine.gone || !machine.resting || !machine.error) return null;
   return (
     <Banner

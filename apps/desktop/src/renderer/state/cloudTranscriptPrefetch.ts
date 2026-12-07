@@ -75,7 +75,8 @@ export function prefetchCloudChatTranscript(
       if (peekCloudTranscriptDiskCache(sessionId)) return;
       const snapshot = savedChatSnapshot(page, sessionId);
       if (snapshot.events.length === 0) return;
-      const summary = savedChatSummary(location);
+      const resolvedLocation = page.chat ? { ...location, row: { ...location.row, ...page.chat } } : location;
+      const summary = savedChatSummary(resolvedLocation);
       writeCloudTranscriptDiskCache(sessionId, {
         events: snapshot.events,
         turnActive: false,
