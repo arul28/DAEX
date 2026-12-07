@@ -334,7 +334,12 @@ end it. A screen nobody opened answers a sentence; watching never starts one.
 On a home with no desktop app attached, `daex browser open` answers a `next:`
 line: open the page on the scout's (or lane's) own screen with `daex screen
 start`, then `daex screen open <url>` (open needs a running screen). With the
-desktop app attached, a scout browses in DAEX's browser.
+desktop app attached, a scout browses in DAEX's browser. The doctrine
+(`IMMUTABLE_CTO_DOCTRINE_LINES`, "Your browser") tells every scout it has
+`daex browser`, to read the daex-browser skill first, that it shares the
+person's one signed-in profile (no profile per scout), and never to post, buy,
+send, sign up, accept or change settings for the person unless asked. No scope
+gate blocks it: `browser` is not in `PROJECT_ONLY_DOMAINS`.
 
 In the Computer tab, a stopped scout screen reads as stopped: a Stop in the
 live pane reads the screen again (the window list goes), and the pane offers

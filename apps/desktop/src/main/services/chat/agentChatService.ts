@@ -6591,12 +6591,13 @@ type ManagedChatSession = {
   ctoTurnSections?: Map<CtoTurnSectionId, StagedSection>;
   /**
    * The fallback-chain line staged now is the one-time "no chain" notice.
-   * `delivered` once a send carried it: the turn that settles next records
-   * `CTO_FALLBACK_NOTICE_ONBOARDING_STEP` when it completes, and re-arms the
-   * line when it fails (a usage limit, an error), so the scout still gets to
-   * say it.
+   * `delivered` once a send carried it, and it stays so across quiet turns
+   * (a wake the person wrote nothing to) until the scout writes words in a
+   * turn the person wrote in: then `told`, and the turn's end records
+   * `CTO_FALLBACK_NOTICE_ONBOARDING_STEP`. A failed turn before that (a usage
+   * limit, an error) re-arms the line, so the scout still gets to say it.
    */
-  ctoFallbackNotice?: "staged" | "delivered" | null;
+  ctoFallbackNotice?: "staged" | "delivered" | "told" | null;
   pendingTranscriptReplay: string | null;
   /** See PersistedChatState.parkedProviderThreads. */
   parkedProviderThreads?: ParkedProviderThreads;
@@ -20667,18 +20668,21 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * The turn that carried the one-time "no fallback chain" notice settled.
-   * Completed: the scout had its chance to say it, so it is recorded and never
-   * staged again. Anything else (a usage limit, an error, an interrupt): the
-   * line is armed again for the next send.
+   * A turn settled while the one-time "no fallback chain" notice was out.
+   * The scout replied to the person (`told`): recorded, never staged again.
+   * A completed turn with no reply to the person (a quiet wake) leaves it
+   * pending in the thread for their next message. Anything else (a usage
+   * limit, an error, an interrupt): the line is armed again for the next send.
    */
   const settleCtoFallbackNotice = (managed: ManagedChatSession, completed: boolean): void => {
-    if (managed.ctoFallbackNotice !== "delivered") return;
-    managed.ctoFallbackNotice = null;
-    if (!completed) {
+    if (managed.ctoFallbackNotice === "delivered") {
+      if (completed) return;
+      managed.ctoFallbackNotice = null;
       resetStagedSection(ctoTurnSection(managed, "fallback"));
       return;
     }
+    if (managed.ctoFallbackNotice !== "told") return;
+    managed.ctoFallbackNotice = null;
     try {
       scoutServicesForManaged(managed).state?.completeOnboardingStep(CTO_FALLBACK_NOTICE_ONBOARDING_STEP);
     } catch (error) {
@@ -20749,7 +20753,7 @@ export function createAgentChatService(args: {
       }
       // The chat's fallback chain, which the scout cannot see otherwise. With
       // none, the scout is told once to raise it; the marker is recorded when
-      // the turn that carried the notice completes (`settleCtoFallbackNotice`).
+      // the scout next replies to the person (`settleCtoFallbackNotice`).
       // Every no-chain variant shares one key, so recording the marker does
       // not re-send the line to the thread that just got the notice. Staged
       // before the running-model line: a tight budget cuts from the front.
@@ -20767,8 +20771,10 @@ export function createAgentChatService(args: {
         text: fallbackText,
         ...(fallbackChain?.steps.length ? {} : { key: "no-chain" }),
       });
-      if (managed.ctoFallbackNotice !== "delivered") {
-        managed.ctoFallbackNotice = noticeDue && ctoTurnSection(managed, "fallback").pending ? "staged" : null;
+      if (!noticeDue) {
+        managed.ctoFallbackNotice = null;
+      } else if (managed.ctoFallbackNotice !== "delivered") {
+        managed.ctoFallbackNotice = ctoTurnSection(managed, "fallback").pending ? "staged" : null;
       }
       // What runs this turn, which the preference above is not while on a
       // backup. Without it a model asked "which model are you" guesses from
@@ -29247,6 +29253,8 @@ export function createAgentChatService(args: {
       const fallback = ctoSilentPersonTurnFallback(managed.ctoTurn, decoratedEvent);
       if (fallback) {
         if (managed.ctoTurn) managed.ctoTurn.quiet = null;
+        // DAEX's stand-in reply is not the scout raising the fallback notice.
+        const fallbackNotice = managed.ctoFallbackNotice;
         if (fallback.kind === "reaction") {
           commitChatEvent(managed, {
             type: "user_message_reaction",
@@ -29262,6 +29270,7 @@ export function createAgentChatService(args: {
             ...(decoratedEvent.turnId ? { turnId: decoratedEvent.turnId } : {}),
           }, options);
         }
+        managed.ctoFallbackNotice = fallbackNotice;
       }
     }
     if (decoratedEvent.type === "done") {
@@ -29291,6 +29300,16 @@ export function createAgentChatService(args: {
         decoratedEvent = { ...decoratedEvent, silentTurn: true };
       }
       if (stepCtoQuietTurn(managed.ctoTurn, decoratedEvent, managed.session.provider)) return;
+      // Words to the person while the fallback notice is out: the reply that
+      // carries it, so the turn's end records it (`settleCtoFallbackNotice`).
+      if (
+        managed.ctoFallbackNotice === "delivered"
+        && decoratedEvent.type === "text"
+        && decoratedEvent.text.trim().length > 0
+        && managed.ctoTurn.personWroteInTurn
+      ) {
+        managed.ctoFallbackNotice = "told";
+      }
       if (wasSilentWake && !managed.ctoTurn.silentWake && decoratedEvent.type !== "done") {
         // Silent reaction wake just promoted to visible (replied, ran a real
         // tool, or asked the person): notify clients so the working indicator

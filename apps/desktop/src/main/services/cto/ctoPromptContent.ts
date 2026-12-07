@@ -31,8 +31,9 @@ export const CTO_INTRO_PROMPT = [
 /**
  * Onboarding step id that records that a scout with no fallback chain was
  * told to say so once. Like `CTO_INTRO_ONBOARDING_STEP` it rides the
- * per-scout onboarding list as a write-once marker: set when the turn that
- * carried the notice completes, so the scout raises it once, not every thread.
+ * per-scout onboarding list as a write-once marker: set at the end of the
+ * turn in which the scout replied to the person with the notice out, so it
+ * raises it once, not every thread.
  */
 export const CTO_FALLBACK_NOTICE_ONBOARDING_STEP = "fallback_notice";
 

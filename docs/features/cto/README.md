@@ -322,6 +322,19 @@ when it can't, the chain moves down (`runPendingUsageLimitMove`, and the pill's
 Continue on <account>). The CTO is never handed off as a new chat
 (`handOffUsageLimitChat` refuses `cto`); with no chain it waits for the reset.
 
+- **What the scout knows:** each provider thread carries a fallback line
+  (`buildScoutFallbackChainLine`, staged as the `fallback` turn section
+  before the running-model line): the chain when there is one, else a
+  one-time notice telling the scout to say once that a usage limit stops it
+  and to suggest one to three backups built only from signed-in providers
+  (`daex providers status`, `daex chat models`, limited to the allowed
+  providers). `daex chat fallback show --text` reads the chain fresh. The
+  notice is write-once per scout: the onboarding marker `fallback_notice`
+  (`CTO_FALLBACK_NOTICE_ONBOARDING_STEP`) is set at the end of the turn in
+  which the scout wrote words to the person with the notice out; a quiet wake
+  leaves it pending in the thread, and a failed or usage-limited turn first
+  re-arms it. After that the line is a plain fact the scout raises only when
+  asked.
 - **Steps** must be on `CTO_LIVE_REDIRECT_PROVIDERS`: refused on save
   (`fallbackStepProviderRefusal`), skipped at run time, filtered in the editor
   (`allowedStepProviders` on the chain view).
