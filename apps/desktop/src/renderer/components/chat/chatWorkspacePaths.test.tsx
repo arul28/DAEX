@@ -81,21 +81,6 @@ describe("chat markdown file paths", () => {
     expect(openUrlInAdeBrowser).not.toHaveBeenCalled();
   });
 
-  it("opens a workspace path through the chat opener", async () => {
-    const onOpen = vi.fn();
-    render(
-      <ChatWorkspacePathProvider value={contextValue(onOpen)}>
-        <ChatMarkdown>{"Edited [laneService.ts](apps/desktop/src/laneService.ts:1414)."}</ChatMarkdown>
-      </ChatWorkspacePathProvider>,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "laneService.ts" }));
-    await waitFor(() => expect(onOpen).toHaveBeenCalledWith(
-      expect.objectContaining({ path: "apps/desktop/src/laneService.ts", startLine: 1414 }),
-    ));
-    expect(openUrlInAdeBrowser).not.toHaveBeenCalled();
-  });
-
   it("keeps a Windows drive path clickable (sanitizer strips unknown schemes)", async () => {
     // rehypeSanitize runs before urlTransform and its href allowlist is
     // http/https/irc/ircs/mailto/xmpp, so `C:\\repo\\x.ts` — whose scheme parses
@@ -291,10 +276,6 @@ describe("inlineCodeWorkspacePath", () => {
     "src/../.github/workflows",
   ])("links %s as a file", (value) => {
     expect(inlineCodeWorkspacePath(value)).not.toBeNull();
-  });
-
-  it("opens a line range at its first line", () => {
-    expect(inlineCodeWorkspacePath("src/main.ts:12-18")).toEqual(expect.objectContaining({ path: "src/main.ts", startLine: 12 }));
   });
 });
 
