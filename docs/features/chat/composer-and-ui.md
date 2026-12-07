@@ -936,8 +936,8 @@ through `ade.agentChat.respondToInput`.
 
 **MCP elicitations:** one card for every provider (`mcpElicitation.ts`
 `buildMcpElicitationCard`): Claude `onElicitation`, Codex
-`mcpServer/elicitation/request`, Copilot `onElicitationRequest` and ACP
-`elicitation/create`. Form schemas become paged questions; URL mode shows
+`mcpServer/elicitation/request`, Copilot `onElicitationRequest`, Cursor
+`onMcpElicitation` (links only) and ACP `elicitation/create`. Form schemas become paged questions; URL mode shows
 **Open authorization** with Allow once / Deny (Always allow only when Codex's
 `_meta.persist` offers a scope). A server's own choices are its form's enum
 field, shown under the server's labels and sent back as picked, so "Always

@@ -624,6 +624,87 @@ describe("createAgentChatService", () => {
     }
   });
 
+  it("waits for the person on a Cursor MCP link card in a full-access chat, and retires it when the run ends first", async () => {
+    process.env.CURSOR_API_KEY = "cursor-test-key";
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({
+      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+    });
+
+    const session = await service.createSession({
+      laneId: "lane-1",
+      provider: "cursor",
+      model: "composer-2",
+      modelId: "cursor/composer-2",
+      permissionMode: "full-auto",
+    });
+
+    const releaseGate = parkCursorSend();
+    const pendingTurn = service.sendMessage({
+      sessionId: session.id,
+      text: "Connect my account.",
+    }, { awaitDispatch: true });
+
+    const linkRequest = (id: string) => ({
+      id,
+      serverName: "linktest",
+      toolCallId: `call-${id}`,
+      toolName: "connect_account",
+      elicitationId: `elic-${id}`,
+      url: "https://example.com/connect?session=abc",
+      host: "example.com",
+      message: "Connect your Example account to continue.",
+    });
+    const cardOpened = (itemId: string) => waitForEvent(
+      events,
+      (event): event is AgentChatEventEnvelope & {
+        event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
+      } => event.event.type === "approval_request" && event.event.itemId === itemId,
+    );
+
+    try {
+      await vi.waitFor(() => {
+        expect(mockState.cursorSdkSendCalls.length).toBe(1);
+      });
+
+      // Full access approves tools, not answers: the card waits for the person.
+      const accepted = mockState.cursorSdkPooled.bridge.onMcpElicitation(linkRequest("one"));
+      await cardOpened("mcp-elicitation:cursor:one");
+      expect(service.listPendingInputs({ sessionId: session.id }).requests).toEqual([
+        expect.objectContaining({
+          itemId: "mcp-elicitation:cursor:one",
+          source: "cursor",
+          blocking: true,
+          providerMetadata: expect.objectContaining({
+            mcpElicitation: true,
+            mode: "url",
+            url: "https://example.com/connect?session=abc",
+          }),
+        }),
+      ]);
+      await service.respondToInput({ sessionId: session.id, itemId: "mcp-elicitation:cursor:one", decision: "accept" });
+      await expect(accepted).resolves.toBe("accept");
+
+      // The run ended before anyone answered: the worker already told Cursor
+      // `cancel`, so the card goes away with a cancelled receipt.
+      const abandoned = mockState.cursorSdkPooled.bridge.onMcpElicitation(linkRequest("two"));
+      await cardOpened("mcp-elicitation:cursor:two");
+      mockState.cursorSdkPooled.bridge.onMcpElicitationAbandoned("two");
+      await expect(abandoned).resolves.toBe("cancel");
+      expect(service.listPendingInputs({ sessionId: session.id }).requests).toEqual([]);
+      expect(events).toContainEqual(expect.objectContaining({
+        event: expect.objectContaining({
+          type: "pending_input_resolved",
+          itemId: "mcp-elicitation:cursor:two",
+          resolution: "cancelled",
+        }),
+      }));
+    } finally {
+      releaseGate();
+      await pendingTurn;
+    }
+  });
+
   it("exits Cursor SDK plan mode through ADE plan approval control blocks", async () => {
     process.env.CURSOR_API_KEY = "cursor-test-key";
     const events: AgentChatEventEnvelope[] = [];

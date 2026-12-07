@@ -69734,6 +69734,38 @@ export function createAgentChatService(args: {
         questions: [],
       });
     };
+    // An MCP server needs the person to open a link (@cursor/sdk 1.5.5+
+    // `onMcpElicitation`, link-only). The shared MCP card, which waits for the
+    // person even in a full-access chat. Cursor retries the tool call the
+    // moment it gets `accept`, so the card says to finish on the page first.
+    const mcpElicitationAborts = new Map<string, AbortController>();
+    runtime.sdk.bridge.onMcpElicitation = async (req) => {
+      noteCursorSdkStreamActivity(runtime, runtime.activeTurnId, null);
+      if (!managed.runtime || managed.runtime !== runtime) return "cancel";
+      const abort = new AbortController();
+      mcpElicitationAborts.set(req.id, abort);
+      try {
+        const serverName = req.serverName.trim() || "MCP server";
+        const asked = req.message.trim() || `${serverName} asks you to open a link.`;
+        const host = req.host.trim();
+        const { answer } = await askMcpElicitation(managed, buildMcpElicitationCard({
+          source: "cursor",
+          itemId: `mcp-elicitation:cursor:${req.id}`,
+          serverName,
+          mode: "url",
+          message: `${asked}\n\n${host ? `Opens ${host}. ` : ""}Cursor retries the tool when you allow it, so finish on that page first.`,
+          url: req.url,
+          turnId: runtime.activeTurnId ?? null,
+        }), { signal: abort.signal });
+        return answer.action;
+      } finally {
+        mcpElicitationAborts.delete(req.id);
+      }
+    };
+    // The run ended or was cancelled first: the SDK already got `cancel`.
+    runtime.sdk.bridge.onMcpElicitationAbandoned = (requestId) => {
+      mcpElicitationAborts.get(requestId)?.abort();
+    };
   };
 
   const ensureCursorSdkRuntime = async (managed: ManagedChatSession): Promise<CursorRuntime> => {

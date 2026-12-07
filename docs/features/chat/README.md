@@ -975,7 +975,7 @@ For `status: "sent"` providers the `/goal ...` message is the record
 (`noteSentGoalCommand`): typed in the composer or sent by the card, it is the
 same message.
 
-Cursor (@cursor/sdk 1.5.2) has no client goal call, and its stream drops the
+Cursor (@cursor/sdk 1.5.5) has no client goal call, and its stream drops the
 goal tool calls, so the worker reads `checkpointStore.loadLatest(agentId)`
 after each local run (`cursorSdkGoalFromCheckpoint`, one local store read per
 turn end, 2 s cap) and puts the reading on `run_result.goal`;
@@ -2250,7 +2250,7 @@ provider's request into the card (form → `structured_question`, URL →
 **Open authorization**, the link also in the text) and `mcpElicitationAnswer`
 turns the answer into the MCP result (decline is the person's no; a cancel,
 timeout or turn end is `cancel`). Claude (`buildClaudeElicitationHandler`),
-Copilot and ACP agents (`answerAcpElicitation`) wait on the shared card path
+Copilot, Cursor and ACP agents (`answerAcpElicitation`) wait on the shared card path
 (`askMcpElicitation` → `parkLocalPendingInput`); Codex keeps its JSON-RPC
 request in `runtime.approvals` for restart recovery and uses the same card and
 translation. A deny-by-fallback host policy declines with a receipt. Forms are
@@ -2260,8 +2260,15 @@ through `refuseCardNobodyCanAnswer`. Claude's card gives up after 5 min
 choice list, so a persistent option (`ALLOW_RESOURCE_ALWAYS`) is reachable and
 sent as picked; only Codex adds a session scope (`_meta.persist`).
 
-Providers without host elicitation (checked 2026-12-06): Cursor 1.5.2 has
-none (1.5.5 adds a URL-only `onMcpElicitation`); Droid 0.11.0 exposes only
+Cursor (SDK 1.5.5 `local.onMcpElicitation`, local runs only) is link-only:
+the worker forwards `mcp_elicitation_request` and the chat service shows the
+URL card. Cursor retries the tool call the moment it gets `accept`, so the card
+adds the SDK's normalized host and says to finish on the page first; **Open
+authorization** opens the link without answering. A run that is cancelled or
+ends first answers `cancel` in the worker and retires the card
+(`mcp_elicitation_abandoned`). Cursor Cloud agents have no hook.
+
+Providers without host elicitation (checked 2026-12-07): Droid 0.11.0 exposes only
 its own permission and AskUser elicitations; Pi's MCP client (`pi-mcp` 1.8.0)
 has no `elicitation/create` handler; Muse 1.4.25 has no elicitation API;
 OpenCode 2.4.x forms carry its `question` tool, not MCP elicitation.

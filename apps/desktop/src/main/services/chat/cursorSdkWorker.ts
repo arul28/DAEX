@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type * as CursorSdkModuleTypes from "@cursor/sdk";
-import type { AgentOptions, ModelSelection, SDKConnectionState, SDKModel, SendOptions } from "@cursor/sdk";
+import type { AgentOptions, McpElicitationRequest, McpElicitationResponse, ModelSelection, SDKConnectionState, SDKModel, SendOptions } from "@cursor/sdk";
 import type {
   CursorSdkAgentMode,
   CursorSdkCloudArtifactDescriptor,
@@ -15,6 +15,7 @@ import type {
   CursorSdkCloudSendStreamPayload,
   CursorSdkHookDecision,
   CursorSdkHookRequest,
+  CursorSdkMcpElicitationAction,
   CursorSdkModelParameterValue,
   CursorSdkPermissionPolicy,
   CursorSdkSendPrompt,
@@ -117,6 +118,8 @@ let localAgentPlatform: CursorSdkLocalPlatform | null = null;
 let localAgentStore: CursorSdkRunStoreLike | null = null;
 let hookServer: net.Server | null = null;
 const hookWaiters = new Map<string, (decision: CursorSdkHookDecision) => void>();
+/** MCP link requests waiting on DAEX's card, by the id sent with `mcp_elicitation_request`. */
+const mcpElicitationWaiters = new Map<string, (action: CursorSdkMcpElicitationAction) => void>();
 const cloudRuns = new Map<string, { run: SdkRun; agentId: string }>();
 let cloudModelsCache: { at: number; keyHash: string; models: SDKModel[] } | null = null;
 const CLOUD_MODEL_VALIDATION_TTL_MS = 120_000;
@@ -473,6 +476,11 @@ function buildLocalAgentOptions(init: CursorSdkWorkerInit): AgentOptionsWithAdeM
       // `includeProjectExtensibility` off and these roots would load nothing.
       ...(init.agentSkillDirs?.length ? { dirs: [...init.agentSkillDirs] } : {}),
       settingSources: cursorSdkSettingSources(init.policy),
+      // @cursor/sdk 1.5.4+ defaults this on: with extra `dirs` it would also
+      // load the AGENTS.md above each one, and `~/AGENTS.md` when the home
+      // folder is a git repository. The only extra dir is DAEX's skill shim
+      // under ~/.daex, so that would hand the chat the person's home rules.
+      loadParentRules: false,
       // ADE never requests Cursor-native sandbox, including agent inherit of
       // ~/.cursor/sandbox.json. ADE hook denials remain the permission guard.
       sandboxOptions: { enabled: false },
@@ -480,6 +488,7 @@ function buildLocalAgentOptions(init: CursorSdkWorkerInit): AgentOptionsWithAdeM
       enableAgentRetries: true,
       // Not saved by the SDK; this builder serves create and resume alike.
       onConnectionStateChange: postConnectionState,
+      onMcpElicitation: requestMcpElicitation,
     },
     // No `mcpServers` here: they go with each send (`sendWithInlineMcpServers`).
     // Cursor checks an agent's own servers against the team MCP policy on every
@@ -696,6 +705,47 @@ function requestHookDecision(request: CursorSdkHookRequest, socket: net.Socket):
     socket.once("close", onClose);
     post({ type: "hook_request", requestId: request.id, request });
   });
+}
+
+/**
+ * `local.onMcpElicitation` (@cursor/sdk 1.5.5+): an MCP tool call needs the
+ * person to open a link. DAEX shows its shared MCP card and waits for the
+ * person; nothing answers for them. The SDK retries the tool on `accept` and
+ * ends the call on `decline` or `cancel`.
+ */
+function requestMcpElicitation(request: McpElicitationRequest): Promise<McpElicitationResponse> {
+  const id = randomUUID();
+  return new Promise((resolve) => {
+    mcpElicitationWaiters.set(id, (action) => {
+      mcpElicitationWaiters.delete(id);
+      resolve({ action });
+    });
+    post({
+      type: "mcp_elicitation_request",
+      requestId: id,
+      request: {
+        id,
+        serverName: request.serverName,
+        toolCallId: request.toolCallId,
+        ...(request.toolName ? { toolName: request.toolName } : {}),
+        elicitationId: request.elicitationId,
+        url: request.url,
+        host: request.host,
+        message: request.message,
+      },
+    });
+  });
+}
+
+/**
+ * Cancel every open MCP link request: the run was cancelled or ended, or the
+ * worker is going away. The SDK gets `cancel`, and DAEX retires each card.
+ */
+function abandonMcpElicitations(): void {
+  for (const [id, resolve] of [...mcpElicitationWaiters]) {
+    resolve("cancel");
+    post({ type: "mcp_elicitation_abandoned", requestId: id });
+  }
 }
 
 function normalizeCursorModelParams(params: CursorSdkModelParameterValue[] | undefined): CursorSdkModelParameterValue[] | undefined {
@@ -981,6 +1031,8 @@ async function sendPrompt(payload: CursorSdkSendPrompt): Promise<unknown> {
   }
   shellOutput.flush();
   const settled: SdkRunResult = cursorSdkResultWithStreamFailure(await run.wait(), streamErrorDetail, "local");
+  // The run is over: a link request it left open has no tool call to retry.
+  abandonMcpElicitations();
   // `wait()` can settle after a last delta the stream no longer carried.
   shellOutput.flush();
   const settledStatus = settled && typeof settled === "object" ? (settled as { status?: unknown }).status : undefined;
@@ -1103,6 +1155,7 @@ async function cancelRun(): Promise<void> {
     resolve(denyCursorHook("Run cancelled."));
   }
   hookWaiters.clear();
+  abandonMcpElicitations();
   await currentRun?.cancel();
 }
 
@@ -1216,6 +1269,7 @@ async function dispose(): Promise<void> {
     resolve(denyCursorHook("Cursor SDK worker disposed before tool approval completed."));
   }
   hookWaiters.clear();
+  abandonMcpElicitations();
   await closeSdkAgent(agent);
   agent = null;
   localAgentPlatform = null;
@@ -1667,6 +1721,13 @@ async function dispatch(req: CursorSdkWorkerRequest): Promise<unknown> {
       resolve?.(req.payload);
       return {};
     }
+    case "mcp_elicitation_response": {
+      const action = req.payload?.action;
+      mcpElicitationWaiters.get(req.requestId)?.(
+        action === "accept" || action === "cancel" ? action : "decline",
+      );
+      return {};
+    }
     default: {
       const _exhaustive: never = req;
       throw new Error(`Unsupported Cursor SDK worker request ${(_exhaustive as { type: string }).type}`);
@@ -1726,7 +1787,7 @@ function handleUnhandledWorkerError(error: unknown, origin: "unhandledRejection"
     });
     const activeRequest = Array.from(activeRequests.entries())
       .reverse()
-      .find(([, type]) => type !== "hook_response" && type !== "dispose");
+      .find(([, type]) => type !== "hook_response" && type !== "mcp_elicitation_response" && type !== "dispose");
     if (activeRequest) {
       reportRequestFailure(activeRequest[0], error);
     }
@@ -1739,7 +1800,7 @@ process.on("message", (raw: unknown) => {
   const req = raw as CursorSdkWorkerRequest;
   if (!req || typeof req !== "object" || !("type" in req)) return;
   void (async () => {
-    if (req.type === "hook_response") {
+    if (req.type === "hook_response" || req.type === "mcp_elicitation_response") {
       await dispatch(req);
       return;
     }

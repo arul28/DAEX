@@ -22,6 +22,8 @@ import type {
   CursorSdkGoalReading,
   CursorSdkHookDecision,
   CursorSdkHookRequest,
+  CursorSdkMcpElicitationAction,
+  CursorSdkMcpElicitationRequest,
   CursorSdkModelParameterValue,
   CursorSdkPermissionPolicy,
   CursorSdkRuntime,
@@ -89,6 +91,10 @@ export type CursorSdkBridge = {
   onHookRequest: ((request: CursorSdkHookRequest) => Promise<CursorSdkHookDecision>) | null;
   /** The hook behind an `onHookRequest` stopped waiting; its answer can no longer be delivered. */
   onHookAbandoned: ((requestId: string) => void) | null;
+  /** An MCP server's link request on a local run. Unset declines it (a one-shot task has nobody to ask). */
+  onMcpElicitation?: ((request: CursorSdkMcpElicitationRequest) => Promise<CursorSdkMcpElicitationAction>) | null;
+  /** The run behind an `onMcpElicitation` ended first; the SDK already has its answer. */
+  onMcpElicitationAbandoned?: ((requestId: string) => void) | null;
 };
 
 export type CursorSdkPooled = {
@@ -952,6 +958,33 @@ async function createCursorSdkConnection(args: Parameters<typeof acquireCursorSd
     }
     if (message.type === "hook_abandoned") {
       bridge.onHookAbandoned?.(message.requestId);
+      return;
+    }
+    if (message.type === "mcp_elicitation_abandoned") {
+      bridge.onMcpElicitationAbandoned?.(message.requestId);
+      return;
+    }
+    if (message.type === "mcp_elicitation_request") {
+      void (async () => {
+        let action: CursorSdkMcpElicitationAction = "decline";
+        try {
+          if (bridge.onMcpElicitation) action = await bridge.onMcpElicitation(message.request);
+        } catch (err) {
+          args.logger?.warn?.("agent_chat.cursor_sdk_mcp_elicitation_error", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+          action = "cancel";
+        }
+        sendWorkerMessage({
+          type: "mcp_elicitation_response",
+          requestId: message.requestId,
+          payload: { action },
+        }, (error) => {
+          args.logger?.warn?.("agent_chat.cursor_sdk_mcp_elicitation_response_failed", {
+            error: error.message,
+          });
+        });
+      })();
       return;
     }
     if (message.type === "connection_state") {
