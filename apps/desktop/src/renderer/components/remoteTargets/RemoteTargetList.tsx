@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import {
   ArrowClockwise,
   ArrowSquareOut,
+  CaretDown,
   CaretLeft,
   CaretRight,
   CircleNotch,
@@ -82,7 +83,7 @@ import {
 } from "./remoteTargetListStyles";
 import { useCloudMachineGroup, type RowExtras } from "./useCloudMachineGroup";
 import type { MachineRow } from "./remoteMachineModel";
-import { machineSectionFold, type MachineFoldContext } from "./machineSectionFold";
+import { machineSectionFold, orderNotConnectedRows, type MachineFoldContext } from "./machineSectionFold";
 import { BRAND } from "../../../shared/brand";
 
 type RemoteTargetListProps = {
@@ -327,6 +328,8 @@ export function RemoteTargetList({
   const [ownSectionOpenOverride, setOwnSectionOpenOverride] = useState<Partial<Record<MachineSection, boolean>>>({});
   const sectionOpenOverride = sectionOverrides?.value ?? ownSectionOpenOverride;
   const setSectionOpenOverride = sectionOverrides?.set ?? setOwnSectionOpenOverride;
+  // Not-connected computers not seen for a week, folded under "Older" until opened.
+  const [olderOpen, setOlderOpen] = useState(false);
   // Account rows with a rename form open; their section stays open meanwhile.
   const [renamingMachineKeys, setRenamingMachineKeys] = useState<ReadonlySet<string>>(() => new Set());
   const renamingChangeHandlers = useRef(new Map<string, (renaming: boolean) => void>());
@@ -1543,6 +1546,10 @@ export function RemoteTargetList({
     const updateAllBusy = behindMachines.some((machine) =>
       isMachineUpdateBusy(machineUpdates, machine, machineUpdates.nowMs));
     const behindTargets = new Set(behindMachines.map((machine) => machine.targetVersion));
+    // Not connected: awake first, then by last seen; a week unseen folds under "Older".
+    const { recent, older } = section === "available"
+      ? orderNotConnectedRows(rows, foldContext)
+      : { recent: rows, older: [] as MachineRow[] };
     return (
       <div className="ade-cx-section">
         {behindMachines.length > 1 ? (
@@ -1582,7 +1589,21 @@ export function RemoteTargetList({
         ) : null}
         {open ? (
           <div id={listId} className="ade-cx-list">
-          {rows.map((row) => renderRow(row, section))}
+            {recent.map((row) => renderRow(row, section))}
+            {older.length > 0 ? (
+              <button
+                type="button"
+                className="ade-cx-older-toggle"
+                aria-expanded={olderOpen}
+                aria-label={`${olderOpen ? "Hide" : "Show"} ${older.length} ${older.length === 1 ? "computer" : "computers"} not seen for over a week`}
+                onClick={() => setOlderOpen((current) => !current)}
+              >
+                {olderOpen ? <CaretDown size={11} weight="bold" aria-hidden /> : <CaretRight size={11} weight="bold" aria-hidden />}
+                Older
+                <span className="ade-cx-count">{older.length}</span>
+              </button>
+            ) : null}
+            {olderOpen ? older.map((row) => renderRow(row, section)) : null}
           </div>
         ) : null}
       </div>

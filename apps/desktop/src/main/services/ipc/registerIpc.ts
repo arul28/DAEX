@@ -11503,7 +11503,7 @@ export function registerIpc({
   handle(IPC.macDesktopRequestPermission, async (_event, arg) =>
     ensureMacDesktop().requestPermission(arg));
   handle(IPC.macDesktopSetupWindows, async (_event, arg) =>
-    ensureMacDesktop().setupWindowsDesktop(arg ?? { allowPrompt: false }));
+    ensureMacDesktop().setupDesktop(arg ?? { allowPrompt: false }));
   handle(IPC.macDesktopTakeoverWindows, async (_event, arg) =>
     ensureMacDesktop().takeoverWindowsDesktop(arg));
   handle(IPC.macDesktopUseSharedDesktop, async (_event, arg) =>

@@ -223,6 +223,13 @@ export function createRemoteBrowserForwarder(args: {
   describeOwners?: DescribeOwners | null;
   /** What to do here when no desktop takes an open (the machine's own screen). */
   noDesktopNextStep?: ((url: string) => string | null) | null;
+  /**
+   * When no desktop takes an agent's open, open the page on the lane's own
+   * screen instead (starting it), so a machine driven from the web or the
+   * phone still gets a browser. Null when this machine has no lane screen;
+   * the answer names the screen's windows.
+   */
+  openOnOwnScreen?: ((args: { url: string; laneId: string; chatSessionId: string | null }) => Promise<Record<string, unknown> | null>) | null;
 }): RemoteBrowserForwarder {
   const thisMachineName = (): string => stringOrNull(args.machineName?.()) ?? hostMachineName();
   const pending = new Map<string, PendingRequest>();
@@ -421,6 +428,30 @@ export function createRemoteBrowserForwarder(args: {
       reason: ack?.reason ?? null,
       ...(ack?.accepted === true ? {} : { nextStep: args.noDesktopNextStep?.(request.url) ?? null }),
     };
+  }
+
+  /**
+   * No desktop took the page: put it on the lane's own screen. A failure there
+   * keeps the original answer (with its next step) and says why.
+   */
+  async function openOnOwnScreenInstead(
+    notTaken: BuiltInBrowserForwardedToDesktop,
+    record: Record<string, unknown>,
+    chatSessionId: string | null,
+  ): Promise<unknown> {
+    const laneId = stringOrNull(record.laneId);
+    const url = stringOrNull(record.url);
+    if (!args.openOnOwnScreen || !laneId || !url) return notTaken;
+    try {
+      const screen = await args.openOnOwnScreen({ url, laneId, chatSessionId });
+      if (!screen) return notTaken;
+      rememberHost(chatSessionId, "here");
+      return { ...screen, status: "opened_on_lane_screen", url, requestId: notTaken.requestId };
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      args.logger.warn("built_in_browser.open_on_own_screen_failed", { laneId, reason });
+      return { ...notTaken, screenError: reason };
+    }
   }
 
   /** To the desktop the user is at; if it does not answer, to any desktop. */
@@ -719,7 +750,8 @@ export function createRemoteBrowserForwarder(args: {
           `--here asks for the browser on this machine, but ${BRAND.NAME} Desktop is not open here. Run the command without --here to use the browser on the user's computer, or open ${BRAND.NAME} Desktop on this machine.`,
         );
       }
-      return forwarded ?? await forwardToUser(requestInput, remoteTargetId);
+      const notTaken = forwarded ?? await forwardToUser(requestInput, remoteTargetId);
+      return notTaken.acknowledged ? notTaken : await openOnOwnScreenInstead(notTaken, record, ctx.chatSessionId);
     }
     if (showToUser && !forwarded && !isolated && !here && (remoteTargetId || !ctx.userKnown)) {
       // Also put it on the other screen: the one the user is talking from,

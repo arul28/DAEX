@@ -145,6 +145,7 @@ import {
 import { isBotId } from "../../../shared/types/bots";
 import {
   installLinuxDesktopPackages,
+  linuxBrowserMissing,
   linuxDesktopInstallCommand,
   LINUX_DESKTOP_ENCODER_MESSAGE,
 } from "../linuxDesktop/linuxDesktopSetup";
@@ -1096,7 +1097,8 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
     const report = driverLifecycle.linuxHostReport();
     if (!report) return null;
     logLinuxHostReport(report);
-    return { ...report, installCommand: linuxDesktopInstallCommand(report.missing) };
+    const browserMissing = linuxBrowserMissing();
+    return { ...report, installCommand: linuxDesktopInstallCommand(report.missing, { browser: true }), browserMissing };
   };
 
   const supportsLaneDisplaySync = (): boolean => {
@@ -1690,7 +1692,10 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       }
       const missing = facts.missing;
       const encoderProblem = missing.includes(LINUX_DESKTOP_ENCODER_REQUIREMENT);
-      if (!missing.length) {
+      // A screen with no browser cannot open a page, the first thing a person
+      // or an agent asks of it; setup installs Chromium with the packages.
+      const browserMissing = linuxBrowserMissing();
+      if (!missing.length && !browserMissing) {
         return {
           installed: true,
           alreadyInstalled: true,
@@ -1701,7 +1706,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       }
       if (!args.allowPrompt) {
         const installable = missing.filter((name) => name !== LINUX_DESKTOP_ENCODER_REQUIREMENT);
-        if (!installable.length) {
+        if (!installable.length && !browserMissing) {
           // Only the encoder is missing. No package install adds it, so there
           // is no command to offer and no install to run.
           return {
@@ -1712,16 +1717,17 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
             message: LINUX_DESKTOP_ENCODER_MESSAGE,
           };
         }
-        const command = linuxDesktopInstallCommand(installable);
+        const command = linuxDesktopInstallCommand(installable, { browser: true });
+        const names = [...installable, ...(browserMissing ? ["a browser"] : [])];
         return {
           installed: false,
           alreadyInstalled: false,
           command,
           needsUser: false,
-          message: `Missing: ${installable.join(", ")}. Run ade screen setup --allow-prompt to install, or on this machine: ${command}${encoderProblem ? ` ${LINUX_DESKTOP_ENCODER_MESSAGE}` : ""}`,
+          message: `Missing: ${names.join(", ")}. Run ${BRAND.CLI} screen setup --allow-prompt to install, or on this machine: ${command}${encoderProblem ? ` ${LINUX_DESKTOP_ENCODER_MESSAGE}` : ""}`,
         };
       }
-      const result = await installLinuxDesktopPackages(missing);
+      const result = await installLinuxDesktopPackages(missing, { browser: true });
       // The helper re-checks what is on the machine on every ping.
       await driverLifecycle.refreshDriverHealth();
       reportLinuxSetupOutcome(missing, result, driverLifecycle.linuxHostReport()?.missing ?? null);

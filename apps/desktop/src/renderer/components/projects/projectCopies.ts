@@ -3,9 +3,12 @@ import { sameRepositoryNow } from "../../state/accountProjectListStore";
 import { parseGithubRemoteUrl } from "../../../shared/githubRemote";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import type {
+  AdeAccountMachine,
   RecentProjectSummary,
   RemoteRuntimeConnectionSnapshot,
 } from "../../../shared/types";
+import { accountMachinePresence } from "../../../shared/machinePresence";
+import { accountMachineForTarget } from "../remoteTargets/remoteMachineModel";
 import { cachedGitRemoteIdentity } from "../lanes/laneMachines";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { BRAND } from "../../../shared/brand";
@@ -39,7 +42,27 @@ export type CopyMachine = {
   userDisconnected?: boolean;
   /** ADE Web: not connected only because the tab holds its limit of connections. */
   waitingForSlot?: boolean;
+  /** The machine's account key, when the account directory lists it. */
+  machineKey?: string | null;
+  /**
+   * The account directory sees it awake now (`accountMachinePresence`). A
+   * machine that is not connected but is awake connects when it is chosen.
+   */
+  accountOnline?: boolean;
 };
+
+/** What the account directory says, for `copyMachines` to list awake machines that are not connected. */
+export type CopyMachineAccountSource = {
+  machines: readonly AdeAccountMachine[];
+  /** This computer's account key: never listed as another machine. */
+  thisMachineKey: string | null;
+  /** A machine that never lists as one of the person's own (an ADE Cloud computer). */
+  skip?: (machine: AdeAccountMachine) => boolean;
+};
+
+function accountMachineAwake(machine: AdeAccountMachine | null | undefined): boolean {
+  return machine != null && accountMachinePresence(machine) === "online";
+}
 
 /** A copy of the repository that a machine already has. */
 export type ExistingCopy = {
@@ -143,10 +166,14 @@ export function repoNameForUrl(url: string): string {
  * Every machine that can hold a copy, from the connection snapshot the app
  * already holds: this computer first (not in the hosted web client, which has
  * no computer of its own), then every saved machine, connected or not.
+ *
+ * With `opts.account`, each saved machine says whether the account sees it
+ * awake, and every awake account machine this app has no saved connection to
+ * follows as its own row (`targetId` null, `machineId` `account:<key>`).
  */
 export function copyMachines(
   snapshot: RemoteRuntimeConnectionSnapshot | null | undefined,
-  opts: { includeLocal: boolean },
+  opts: { includeLocal: boolean; account?: CopyMachineAccountSource | null },
 ): CopyMachine[] {
   const machines: CopyMachine[] = [];
   if (opts.includeLocal) {
@@ -158,7 +185,12 @@ export function copyMachines(
       online: true,
     });
   }
+  const account = opts.account ?? null;
+  const accountMachines = account?.machines ?? [];
+  const claimed = new Set<AdeAccountMachine>();
   for (const connection of snapshot?.connections ?? []) {
+    const accountMachine = account ? accountMachineForTarget(accountMachines, connection.target) : null;
+    if (accountMachine) claimed.add(accountMachine);
     machines.push({
       machineId: connection.target.id,
       name: connection.target.name?.trim() || connection.target.hostname,
@@ -167,6 +199,24 @@ export function copyMachines(
       online: connection.state === "connected",
       userDisconnected: connection.reconnectBlocked === "disconnected",
       ...(connection.waitingForSlot === true ? { waitingForSlot: true } : {}),
+      ...(accountMachine
+        ? { machineKey: accountMachine.machineKey, accountOnline: accountMachineAwake(accountMachine) }
+        : {}),
+    });
+  }
+  const thisMachineKey = account?.thisMachineKey?.trim().toLowerCase() || null;
+  for (const machine of accountMachines) {
+    if (claimed.has(machine) || !accountMachineAwake(machine)) continue;
+    if (thisMachineKey && machine.machineKey.trim().toLowerCase() === thisMachineKey) continue;
+    if (account?.skip?.(machine)) continue;
+    machines.push({
+      machineId: `account:${machine.machineKey}`,
+      name: machine.customName?.trim() || machine.name?.trim() || machine.machineKey,
+      targetId: null,
+      isLocal: false,
+      online: false,
+      machineKey: machine.machineKey,
+      accountOnline: true,
     });
   }
   return machines;

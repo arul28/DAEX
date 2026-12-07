@@ -31310,6 +31310,30 @@ async function runSetupCli(
         return { ok: true, detail: names.join(", ") };
       },
       getAccountStatus: () => readSetupAccountStatus(options),
+      setupLaneScreen: async ({ interactive, onProgress, line }) => {
+        const setup = await import("../../desktop/src/main/services/linuxDesktop/linuxDesktopSetup");
+        const missing = setup.linuxDesktopMissingRequirements();
+        const browserMissing = setup.linuxBrowserMissing();
+        if (!missing.length && !browserMissing) return { ok: true, detail: "ready" };
+        // A terminal can answer one sudo password prompt; the install itself
+        // then runs with `sudo -n` on the cached credential. With no terminal
+        // (CI, automation) only passwordless sudo or root can install.
+        if (interactive && typeof process.getuid === "function" && process.getuid() !== 0) {
+          const { spawnSync } = await import("node:child_process");
+          if (spawnSync("sudo", ["-n", "true"], { stdio: "ignore" }).status !== 0) {
+            line(`  ${BRAND.NAME} installs the lane screen (a virtual display and a browser) with sudo, once:`);
+            spawnSync("sudo", ["-v"], { stdio: "inherit" });
+          }
+        }
+        onProgress({ fraction: null, item: [...missing, ...(browserMissing ? ["chromium"] : [])].join(", ") });
+        const result = await setup.installLinuxDesktopPackages(missing, { browser: true });
+        if (result.installed) return { ok: true, detail: result.alreadyInstalled ? "ready" : "installed" };
+        return {
+          ok: false,
+          detail: result.needsUser ? "needs sudo to install" : "install failed",
+          nextAction: result.command ?? `${BRAND.CLI} screen setup --allow-prompt`,
+        };
+      },
       // The installer has just registered the brain service. A brain that is
       // registered and alive but not answering yet is *starting*, not broken,
       // so this waits for its endpoint instead of letting the account step run
@@ -42454,7 +42478,20 @@ function formatBrowserStatus(value: unknown): string {
       ],
       ["request", status.requestId],
       ["note", reason],
+      ["screen", asString(status.screenError) ? `could not open it on this lane's screen: ${asString(status.screenError)}` : null],
       ...(status.acknowledged === true ? [] : [["next", nextStep] as [string, unknown]]),
+    ], ["next"]);
+  }
+  // No desktop took the page, so the brain opened it on the lane's own screen
+  // (a virtual display on this machine, which the person watches from the web
+  // app, the phone or the desktop app). Page work continues with `screen`.
+  if (status.status === "opened_on_lane_screen") {
+    const windows = Array.isArray(status.windows) ? status.windows.filter(isRecord) : [];
+    return renderKeyValues(`${BRAND.NAME} browser`, [
+      ["url", status.url],
+      ["opened", `on this lane's own screen (${asString(status.appName) ?? "browser"}); no ${BRAND.NAME} Desktop took the page`],
+      ["windows", windows.map((window) => asString(window.title) ?? `#${String(window.id)}`).join(", ") || null],
+      ["next", `${BRAND.CLI} screen observe --text, then ${BRAND.CLI} screen click / type / press on what it lists`],
     ], ["next"]);
   }
   const ownTabs = Array.isArray(status.tabs) ? status.tabs.filter(isRecord) : [];

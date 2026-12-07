@@ -4517,7 +4517,7 @@ const CLAUDE_BUILT_IN_SLASH_COMMAND_NAMES = new Set(CLAUDE_BUILT_IN_SLASH_COMMAN
 const CLAUDE_LOGIN_NOT_SDK_COMMAND = `${BRAND.NAME} Claude chat is hosted through the Claude Agent SDK, and /login is not an SDK-dispatchable command. Run \`claude auth login\` in a terminal or configure ANTHROPIC_API_KEY, then refresh AI settings.`;
 // Terse one-liner shown when a turn fast-fails on a logout — paired with the
 // fuller CLAUDE_RUNTIME_AUTH_ERROR card body emitted by the catch path.
-const CLAUDE_AUTH_STOPPED_NOTICE = "Claude couldn't sign in — stopped retrying.";
+const CLAUDE_AUTH_STOPPED_NOTICE = "Claude needs a sign-in on this computer. Sign in to continue.";
 const CLAUDE_KEYCHAIN_UNREADABLE_ERROR =
   "Claude couldn't read its sign-in because this Mac's keychain isn't answering or is locked. You're still signed in — unlock your login keychain and try again.";
 const CLAUDE_KEYCHAIN_RETRY_NOTICE = "Claude's sign-in was busy — retrying once";

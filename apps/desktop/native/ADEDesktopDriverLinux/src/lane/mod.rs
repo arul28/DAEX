@@ -46,6 +46,8 @@ pub struct Lane {
     pub a11y: Option<A11y>,
     pub a11y_error: Option<String>,
     pub has_wm: bool,
+    /// The copy of the Xauthority file that snap apps read (see `snap_env`).
+    snap_xauth: Mutex<Option<PathBuf>>,
     infra: Mutex<Vec<Spawned>>,
     pub apps: Mutex<Vec<App>>,
     pub x: Mutex<XConn>,
@@ -108,6 +110,18 @@ fn write_xauth(path: &Path, num: u32, cookie: &[u8]) -> DResult<()> {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     Ok(())
+}
+
+/// The user's own session bus: the one the driver inherited (systemd sets it
+/// for a user service), else the standard socket in `$XDG_RUNTIME_DIR`.
+fn user_session_bus() -> Option<String> {
+    if let Some(addr) = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().filter(|a| !a.is_empty()) {
+        return Some(addr);
+    }
+    let bus = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join("bus");
+    use std::os::unix::fs::FileTypeExt;
+    let is_socket = std::fs::metadata(&bus).map(|m| m.file_type().is_socket()).unwrap_or(false);
+    is_socket.then(|| format!("unix:path={}", bus.display()))
 }
 
 fn display_free(n: u32) -> bool {
@@ -225,7 +239,7 @@ impl Lane {
         let Some(xvfb) = xvfb_path() else {
             fail!(
                 code::DISPLAY_UNAVAILABLE,
-                "Xvfb is not installed on this Linux machine, so ADE cannot start a lane screen. Run: ade screen setup"
+                "Xvfb is not installed on this Linux machine, so DAEX cannot start a lane screen. Set up the screen from the Screen pane, or run: daex screen setup --allow-prompt"
             );
         };
         // Even sizes: the H.264 encoder works in 2x2 blocks.
@@ -324,7 +338,12 @@ impl Lane {
             }
             let a11y = match dbus_addr.as_ref() {
                 Some(addr) if atspi_launcher().is_some() => match A11y::bus_address(addr) {
-                    Ok(_) => Some(A11y::new(addr.clone())),
+                    Ok(a11y_addr) => {
+                        if let Err(e) = A11y::start_registry(&a11y_addr) {
+                            log(&format!("lane {lane_id}: the accessibility registry did not start early: {}", e.message));
+                        }
+                        Some(A11y::new(addr.clone()))
+                    }
                     Err(e) => {
                         a11y_error = Some(e.message);
                         None
@@ -379,6 +398,7 @@ impl Lane {
                 a11y,
                 a11y_error,
                 has_wm,
+                snap_xauth: Mutex::new(None),
                 infra: Mutex::new(std::mem::take(infra)),
                 apps: Mutex::new(Vec::new()),
                 x: Mutex::new(x),
@@ -475,6 +495,49 @@ impl Lane {
         }
     }
 
+    /// What a snap app needs on top of `app_env`. `snap run` asks the user's
+    /// systemd, over the user's own session bus, to track the app, and on the
+    /// lane's private bus it stops with "cannot track application process".
+    /// The snap's sandbox also cannot read the lane's Xauthority under the
+    /// hidden DAEX folder; snap copies an Xauthority file from /tmp into the
+    /// sandbox, so the app gets a private copy there. The accessibility bus
+    /// stays the lane's, so `observe` still sees the app.
+    fn snap_env(&self, cmd: &mut Command) {
+        if let Some(addr) = user_session_bus() {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
+        }
+        match self.snap_xauth() {
+            Ok(path) => {
+                cmd.env("XAUTHORITY", path);
+            }
+            Err(e) => log(&format!("lane {}: no Xauthority copy for a snap app: {}", self.lane_id, e.message)),
+        }
+    }
+
+    /// The lane's Xauthority, copied once to a new file in /tmp that only
+    /// this user can read. `create_new` refuses a file or link that another
+    /// user planted there first.
+    fn snap_xauth(&self) -> DResult<PathBuf> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut slot = self.snap_xauth.lock().unwrap();
+        if let Some(path) = slot.as_ref().filter(|p| p.is_file()) {
+            return Ok(path.clone());
+        }
+        let data = std::fs::read(&self.xauth).map_err(internal("xauthority"))?;
+        let uid = unsafe { libc::getuid() };
+        let path = PathBuf::from(format!("/tmp/daex-xauth-{uid}-{}-{}", self.display_num, hex(&random_bytes(8))));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(internal("snap xauthority"))?;
+        file.write_all(&data).map_err(internal("snap xauthority"))?;
+        *slot = Some(path.clone());
+        Ok(path)
+    }
+
     // -----------------------------------------------------------------------
     // Apps
     // -----------------------------------------------------------------------
@@ -491,6 +554,9 @@ impl Lane {
         let mut cmd = Command::new(&plan.program);
         cmd.args(&plan.args);
         self.app_env(&mut cmd);
+        if plan.snap.is_some() {
+            self.snap_env(&mut cmd);
+        }
         for (k, v) in &plan.env {
             cmd.env(k, v);
         }
@@ -551,7 +617,7 @@ impl Lane {
             "windows": fresh.iter().map(|w| self.window_json(w)).collect::<Vec<_>>(),
             "watching": fresh.is_empty(),
             "handedOff": false,
-            "message": if fresh.is_empty() { json!("The app started but has not opened a window yet. Run ade screen windows in a moment.") } else { Value::Null },
+            "message": if fresh.is_empty() { json!("The app started but has not opened a window yet. Run daex screen windows in a moment.") } else { Value::Null },
             "profileDir": plan.profile_dir.map(|p| p.display().to_string()),
             "resolvedPath": plan.program.display().to_string(),
         }))
@@ -596,6 +662,9 @@ impl Lane {
         stop_infra(&mut infra);
         let _ = std::fs::remove_dir_all(&self.runtime_dir);
         let _ = std::fs::remove_file(&self.xauth);
+        if let Some(copy) = self.snap_xauth.lock().unwrap().take() {
+            let _ = std::fs::remove_file(copy);
+        }
         json!({"destroyed": true, "releasedWindows": 0, "quitApps": quit, "appsLeftOpen": []})
     }
 

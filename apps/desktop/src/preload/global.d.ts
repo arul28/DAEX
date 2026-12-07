@@ -224,7 +224,7 @@ import type {
   MacDesktopWaitResult,
   MacDesktopWindow,
   WindowsDesktopSetupArgs,
-  WindowsDesktopSetupResult,
+  DesktopSetupResult,
   WindowsDesktopTakeoverArgs,
 } from "../shared/types/macDesktop";
 import type {
@@ -4121,7 +4121,7 @@ declare global {
         setupWindows: (
           args: WindowsDesktopSetupArgs,
           pin?: OpenProjectBinding | null,
-        ) => Promise<WindowsDesktopSetupResult>;
+        ) => Promise<DesktopSetupResult>;
         takeoverWindows: (
           args: WindowsDesktopTakeoverArgs,
           pin?: OpenProjectBinding | null,

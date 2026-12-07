@@ -133,7 +133,11 @@ Renderer components are under `renderer/components/`.
   `main/services/home/` behind `ade.home.*`.
 - `projects/AddProjectForm.tsx`, `AddProjectMoreActions.tsx`,
   `projectCopyJobs.ts`: **Add project** puts the project on the account and
-  opens its tab at once; each ticked computer clones in the background.
+  opens its tab at once; each ticked computer clones in the background. The
+  list holds connected computers and every computer the account directory
+  sees awake (`copyMachines` with `fetchAccountMachines`); ticking one that is
+  not connected connects it (`window.ade.machines.connect`), and Add waits for
+  that connect. Desktop and web share this form.
 - `projects/ProjectCopiesMenu.tsx`, `useProjectCopiesMenu.ts`,
   `projectCopies.ts`: a project's copies, one row per machine.
 - `projects/RemoveProjectDialog.tsx`, `shared/projectRemoval.ts`,

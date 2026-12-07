@@ -125,8 +125,19 @@ daex screen status --text
 ```
 
 `daex screen setup --allow-prompt` (trusted clients only: the desktop pane, the
-phone, `--role cto`; never an agent) runs the install with `sudo -n` when DAEX
-is root or sudo needs no password; otherwise it prints the interactive command.
+web app's **Set up** button through the controller-only `macDesktop.setup`
+command, the phone, `--role cto`; never an agent) runs the install with
+`sudo -n` when DAEX is root or sudo needs no password; otherwise it prints the
+interactive command, and the pane shows it with a Copy button
+(`LinuxDesktopSetupCard.tsx`). The same install also adds Chromium when the
+machine has no browser (`linuxBrowserMissing`; Ubuntu gets the snap, every other
+distribution its `chromium` package), and status reports `browserMissing`.
+
+`daex setup` (the end of `install.sh`) runs this install as its **Lane screen**
+step on Linux, so a new machine's first "Open app" works. With a terminal it
+asks for the sudo password once (`sudo -v`) when sudo needs one; with no
+terminal only root or passwordless sudo installs, and the step leaves the
+command under "What's left".
 
 | Manager | Packages |
 |---|---|
@@ -138,7 +149,20 @@ is root or sudo needs no password; otherwise it prints the interactive command.
 
 Only Xvfb is required. Without openbox windows are unmanaged; without D-Bus or
 AT-SPI observations have no elements (reason in `stalledApps`); without ffmpeg
-there is no live view or recording. A browser is not a dependency.
+there is no live view or recording. A browser is not required to start the
+screen, but setup installs one.
+
+**Snap apps** (Ubuntu ships Chromium and Firefox only as snaps) need two
+things the lane's own environment does not give them (`snap_env` in
+`lane/mod.rs`): the user's own session bus, because `snap run` asks the user's
+systemd to track the app and fails with "cannot track application process" on
+the lane's private bus; and an Xauthority file the snap can read, because the
+sandbox cannot read hidden folders in the home folder. The driver copies the
+lane's Xauthority once to a new `/tmp/daex-xauth-<uid>-<display>-<random>` file
+(mode 0600, removed with the screen), which snap copies into the sandbox. A
+snap's lane profile lives in `~/snap/<name>/common/daex-lanes/<lane>`. The
+accessibility bus stays the lane's, and the driver starts its registry when
+the screen starts, so the first app registers too.
 
 Verified end to end on Ubuntu 24.04, Fedora 44, Debian 13 and Arch (x64) and on
 Ubuntu, Fedora and Arch Linux ARM (arm64). `daex connect` also turns on systemd

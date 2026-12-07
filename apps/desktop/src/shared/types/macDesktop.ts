@@ -1578,6 +1578,11 @@ export type LinuxDesktopHostReport = {
 export type LinuxDesktopHostFacts = LinuxDesktopHostReport & {
   /** The shell command that installs what is missing, or null. */
   installCommand: string | null;
+  /**
+   * No browser is installed, so the screen cannot open a page. Setup installs
+   * Chromium with the packages. Absent from an older host.
+   */
+  browserMissing?: boolean;
 };
 
 /** `ade screen setup` on a Linux host. */

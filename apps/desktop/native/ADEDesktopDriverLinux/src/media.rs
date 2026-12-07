@@ -96,7 +96,7 @@ fn require_ffmpeg() -> DResult<(&'static std::path::Path, Codec)> {
     let Some(path) = info.path.as_deref() else {
         return Err(DriverError::new(
             code::DISPLAY_UNAVAILABLE,
-            "ffmpeg is not installed on this Linux machine, so the lane screen cannot stream or record. Run: ade screen setup",
+            "ffmpeg is not installed on this Linux machine, so the lane screen cannot stream or record. Set up the screen from the Screen pane, or run: daex screen setup --allow-prompt",
         ));
     };
     let Some(codec) = info.codec else {

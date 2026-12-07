@@ -154,6 +154,18 @@ export type SetupDeps = {
   fetchImpl?: typeof fetch;
   installDesktop?: typeof installDesktopArtifact;
   launchDesktop?: typeof launchDesktopApp;
+  /**
+   * Linux only: installs what a lane screen needs (Xvfb, a window manager, the
+   * accessibility bus, ffmpeg and a browser), so the web app, the phone and
+   * agents can open apps on this machine with no further setup. Optional and
+   * never fatal: a machine where it cannot run gets the command to run later.
+   */
+  setupLaneScreen?: (args: {
+    interactive: boolean;
+    onProgress: (progress: SetupProgress) => void;
+    /** Prints a whole line (a sudo password prompt must start on its own). */
+    line: (text: string) => void;
+  }) => Promise<SetupStepResult>;
   /** Final end-to-end check; its failure downgrades the summary heading. */
   verify: () => Promise<SetupStepResult>;
 };
@@ -272,6 +284,7 @@ const STEP_LABELS: Record<string, string> = {
   native: "Native dependencies",
   tools: "Agent CLIs",
   account: "Account",
+  screen: "Lane screen",
   desktop: "Desktop app",
 };
 
@@ -317,8 +330,9 @@ export async function runSetupCommand(
 
   const toolsStep = makeStep("tools");
   const accountStep = makeStep("account");
+  const screenStep = platform === "linux" && deps.setupLaneScreen ? makeStep("screen") : null;
   const desktopStep = makeStep("desktop");
-  const steps = [runtimeStep, nativeStep, toolsStep, accountStep, desktopStep];
+  const steps = [runtimeStep, nativeStep, toolsStep, accountStep, ...(screenStep ? [screenStep] : []), desktopStep];
   let downloadedBytes = options.downloadedBytes;
 
   // --- step: agent CLIs ------------------------------------------------------
@@ -381,6 +395,30 @@ export async function runSetupCommand(
     accountStep.nextAction = "daex connect";
   }
   reporter.completeStep(accountStep);
+
+  // --- step: lane screen (Linux) ----------------------------------------------
+  // A headless Linux box is driven from another computer's browser or desktop
+  // app, and its lane screen is where apps and pages open. Installing it here
+  // means the first "Open app" works instead of asking for a terminal.
+  if (screenStep && deps.setupLaneScreen) {
+    screenStep.state = "active";
+    reporter.beginStep(screenStep);
+    try {
+      const result = await deps.setupLaneScreen({
+        interactive,
+        onProgress: (progress) => reporter.updateStep(screenStep, progress),
+        line: (text) => reporter.line(text),
+      });
+      screenStep.state = result.ok ? "ok" : "skipped";
+      screenStep.detail = result.detail;
+      screenStep.nextAction = result.ok ? undefined : (result.nextAction ?? `${BRAND.CLI} screen setup --allow-prompt`);
+    } catch (error) {
+      screenStep.state = "skipped";
+      screenStep.detail = describeError(error);
+      screenStep.nextAction = `${BRAND.CLI} screen setup --allow-prompt`;
+    }
+    reporter.completeStep(screenStep);
+  }
 
   // --- step: desktop app -----------------------------------------------------
   if (!options.desktop) {

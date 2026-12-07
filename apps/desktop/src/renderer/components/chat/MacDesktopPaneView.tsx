@@ -66,6 +66,7 @@ import { CloudMacEmbedView } from "./CloudMacEmbedView";
 import { ScreenStopQuestion } from "./ScreenStopQuestion";
 import { ScreenControlButton, ScreenTakeOverLayer } from "./ScreenTakeOver";
 import { WindowsDesktopStateCard } from "./WindowsDesktopStateCard";
+import { LinuxDesktopSetupCard, linuxScreenSetupNeeded } from "./LinuxDesktopSetupCard";
 import { BRAND } from "../../../shared/brand";
 
 const MAC_DESKTOP_FULLSCREEN_MARGIN = 16;
@@ -341,6 +342,21 @@ export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanel
           onCheckAgain={() => void checkAgain()}
           onStartAnyway={scoutScreen || missingPermissions.includes("screenRecording") ? null : () => void start()}
         />
+      );
+    }
+    // A Linux computer with no virtual display installed: set it up here, one
+    // click, instead of a Start that fails with a terminal command.
+    const linuxFacts = platform === "linux" ? status.linuxDesktop ?? null : null;
+    if (linuxFacts && !scoutScreen && linuxScreenSetupNeeded(linuxFacts)) {
+      return idle(
+        <LinuxDesktopSetupCard
+          facts={linuxFacts}
+          runtimePin={runtimePin}
+          onReady={() => {
+            setStatusError(null);
+            void readAgain().then(() => start());
+          }}
+        />,
       );
     }
     if (statusError) {

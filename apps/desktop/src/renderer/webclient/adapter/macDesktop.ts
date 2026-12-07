@@ -25,6 +25,8 @@
  */
 
 import type {
+  DesktopSetupArgs,
+  DesktopSetupResult,
   MacDesktopClaimArgs,
   MacDesktopGetStatusArgs,
   MacDesktopInputResult,
@@ -119,6 +121,14 @@ export type MacDesktopWebApi = {
   stopSeat: (args: { laneId: string }, pin?: RuntimePinArg) => Promise<MacDesktopStopResult | null>;
   /** The host advertises `macDesktop.stopSeat`; an older one only has `stopPrivate`. */
   supportsStopSeat: (pin?: RuntimePinArg) => boolean;
+  /**
+   * A Linux lane screen's one-time setup (its packages and a browser), through
+   * the controller-only `macDesktop.setup`. The desktop's member of the same
+   * name also runs a Windows host's wizard; the web client sets up Linux only.
+   */
+  setupWindows: (args: DesktopSetupArgs, pin?: RuntimePinArg) => Promise<DesktopSetupResult>;
+  /** The host advertises `macDesktop.setup`; an older one has no web setup. */
+  supportsSetup: (pin?: RuntimePinArg) => boolean;
   /**
    * Both halves of the host contract — the `macDesktopStream` feature bit and
    * the `macDesktop.streamSubscribe` command — because either one missing
@@ -288,6 +298,12 @@ export function createMacDesktopNamespace(infra: AdapterInfra): MacDesktopWebApi
         mutation,
       ),
     supportsStopSeat: () => commands.hasAction(botScope() ? BOT_SCREEN_STOP : "macDesktop.stopSeat"),
+    setupWindows: (_args, pin) => {
+      routable("macDesktop.setup", pin);
+      if (botScope()) return refuse("macDesktop.setup");
+      return commands.call<DesktopSetupResult>("macDesktop.setup", {}, mutation);
+    },
+    supportsSetup: () => !botScope() && commands.hasAction("macDesktop.setup"),
     // A scout's screen: the home serves `bots.screenSubscribe`. Its records are the
     // same pushes, but the `macDesktopStream` bit describes a project host's lane
     // screens, which a home with no project open does not advertise.

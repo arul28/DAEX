@@ -93,6 +93,81 @@ export function linuxPackageManagerId(): PackageManager["id"] | null {
 
 const isRoot = (): boolean => typeof process.getuid === "function" && process.getuid() === 0;
 
+function isExecutable(candidate: string): boolean {
+  try {
+    fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The browsers the lane screen's "browser" opens, as the helper looks for them
+ * (`BROWSERS` in the Linux driver's launch.rs). `/snap/bin` is checked by
+ * itself: a brain started by systemd often has no `/snap/bin` on its PATH.
+ */
+const LINUX_BROWSER_BINARIES = [
+  "google-chrome",
+  "google-chrome-stable",
+  "chromium",
+  "chromium-browser",
+  "microsoft-edge",
+  "microsoft-edge-stable",
+  "brave-browser",
+  "firefox",
+] as const;
+
+/** True when no browser the lane screen can open is installed. */
+export function linuxBrowserMissing(): boolean {
+  return !LINUX_BROWSER_BINARIES.some((name) => onPath(name) || isExecutable(path.join("/snap/bin", name)));
+}
+
+/**
+ * The requirements this machine is missing, read from the machine itself. The
+ * helper's `ping` is the source of truth once it runs; this is for callers
+ * with no helper yet (`daex setup` right after the install).
+ */
+export function linuxDesktopMissingRequirements(): LinuxDesktopRequirement[] {
+  const atspiLaunchers = [
+    "/usr/libexec/at-spi-bus-launcher",
+    "/usr/lib/at-spi2-core/at-spi-bus-launcher",
+    "/usr/lib/at-spi2/at-spi-bus-launcher",
+    "/usr/lib/x86_64-linux-gnu/at-spi2-core/at-spi-bus-launcher",
+    "/usr/lib/aarch64-linux-gnu/at-spi2-core/at-spi-bus-launcher",
+    "/usr/lib64/at-spi2-core/at-spi-bus-launcher",
+    "/usr/libexec/at-spi2/at-spi-bus-launcher",
+    "/usr/lib/at-spi-bus-launcher",
+  ];
+  const present: Record<LinuxDesktopRequirement, boolean> = {
+    xvfb: onPath("Xvfb") !== null,
+    openbox: onPath("openbox") !== null,
+    dbus: onPath("dbus-daemon") !== null,
+    "at-spi2-core": atspiLaunchers.some(isExecutable),
+    ffmpeg: onPath("ffmpeg") !== null,
+  };
+  return LINUX_DESKTOP_REQUIREMENTS.filter((req) => !present[req]);
+}
+
+function isUbuntu(): boolean {
+  try {
+    const release = fs.readFileSync("/etc/os-release", "utf8");
+    return /^ID(_LIKE)?=.*\bubuntu\b/m.test(release);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The command that installs Chromium. Ubuntu ships it only as a snap (its
+ * `chromium-browser` package is a stub that installs the snap), so Ubuntu asks
+ * snap directly; every other supported distribution has a `chromium` package.
+ */
+function browserInstall(manager: PackageManager): [string, ...string[]] {
+  if (manager.id === "apt" && isUbuntu() && onPath("snap")) return ["snap", "install", "chromium"];
+  return [manager.binary, ...manager.install, "chromium"];
+}
+
 /**
  * The one description of an install: the argv, whether this process may run
  * it, and the sentence that names it.
@@ -107,7 +182,11 @@ const isRoot = (): boolean => typeof process.getuid === "function" && process.ge
 type LinuxDesktopInstallPlan = {
   /** The missing requirements a package manager can install. */
   wanted: LinuxDesktopRequirement[];
-  /** The exact command ADE runs, or the one the user must run as root. */
+  /** True when the plan also installs a browser. */
+  browser: boolean;
+  /** The exact commands ADE runs, in order (packages, then the browser). */
+  argvs: Array<[string, ...string[]]>;
+  /** The first of `argvs`, or the one the user must run as root. */
   argv: [string, ...string[]] | null;
   /** The manager that would run the install, or null when none was found. */
   manager: PackageManager | null;
@@ -117,30 +196,36 @@ type LinuxDesktopInstallPlan = {
   command: string | null;
 };
 
-function linuxDesktopInstallPlan(missing: readonly string[]): LinuxDesktopInstallPlan {
+function linuxDesktopInstallPlan(missing: readonly string[], options: { browser?: boolean } = {}): LinuxDesktopInstallPlan {
   const wanted = LINUX_DESKTOP_REQUIREMENTS.filter((req) => missing.includes(req));
-  if (!wanted.length) {
-    return { wanted, argv: null, manager: null, needsUser: false, command: null };
+  const browser = options.browser === true && linuxBrowserMissing();
+  if (!wanted.length && !browser) {
+    return { wanted, browser, argvs: [], argv: null, manager: null, needsUser: false, command: null };
   }
   const manager = packageManager();
   if (!manager) {
+    const names = [...wanted, ...(browser ? ["chromium"] : [])];
     return {
       wanted,
+      browser,
+      argvs: [],
       argv: null,
       manager: null,
       needsUser: true,
-      command: `Install these packages with your distribution's package manager: ${wanted.join(", ")}`,
+      command: `Install these packages with your distribution's package manager: ${names.join(", ")}`,
     };
   }
-  const install: [string, ...string[]] = [manager.binary, ...manager.install, ...wanted.map((req) => manager.packages[req])];
+  const installs: Array<[string, ...string[]]> = [];
+  if (wanted.length) installs.push([manager.binary, ...manager.install, ...wanted.map((req) => manager.packages[req])]);
+  if (browser) installs.push(browserInstall(manager));
   // The display form names `sudo` whenever this is not root, even when ADE's
   // own PATH has none: the brain's PATH is not the user's shell, and it is
   // their shell that will run this. Never `-n` here.
-  const userCommand = isRoot() ? install.join(" ") : ["sudo", ...install].join(" ");
-  if (isRoot()) return { wanted, argv: install, manager, needsUser: false, command: userCommand };
-  if (!onPath("sudo")) return { wanted, argv: install, manager, needsUser: true, command: userCommand };
-  const argv: [string, ...string[]] = ["sudo", "-n", ...install];
-  return { wanted, argv, manager, needsUser: false, command: userCommand };
+  const userCommand = installs.map((install) => (isRoot() ? install : ["sudo", ...install]).join(" ")).join(" && ");
+  if (isRoot()) return { wanted, browser, argvs: installs, argv: installs[0] ?? null, manager, needsUser: false, command: userCommand };
+  if (!onPath("sudo")) return { wanted, browser, argvs: installs, argv: installs[0] ?? null, manager, needsUser: true, command: userCommand };
+  const argvs = installs.map((install): [string, ...string[]] => ["sudo", "-n", ...install]);
+  return { wanted, browser, argvs, argv: argvs[0] ?? null, manager, needsUser: false, command: userCommand };
 }
 
 /**
@@ -149,28 +234,33 @@ function linuxDesktopInstallPlan(missing: readonly string[]): LinuxDesktopInstal
  *
  * This is the copyable form (`sudo`, no `-n`), never the argv ADE executes.
  */
-export function linuxDesktopInstallCommand(missing: readonly string[]): string | null {
-  return linuxDesktopInstallPlan(missing).command;
+export function linuxDesktopInstallCommand(missing: readonly string[], options: { browser?: boolean } = {}): string | null {
+  return linuxDesktopInstallPlan(missing, options).command;
 }
 
 const INSTALL_TIMEOUT_MS = 10 * 60_000;
 
 /**
- * Installs the missing packages. Never prompts: with no root and no
- * passwordless sudo it answers with the command for the user to run.
+ * Installs the missing packages, and with `browser` also Chromium when the
+ * machine has no browser (a lane screen with no browser cannot open a page).
+ * Never prompts: with no root and no passwordless sudo it answers with the
+ * command for the user to run.
  */
-export async function installLinuxDesktopPackages(missing: readonly string[]): Promise<LinuxDesktopSetupResult> {
-  const plan = linuxDesktopInstallPlan(missing);
+export async function installLinuxDesktopPackages(
+  missing: readonly string[],
+  options: { browser?: boolean } = {},
+): Promise<LinuxDesktopSetupResult> {
+  const plan = linuxDesktopInstallPlan(missing, options);
   const encoderProblem = missing.includes(LINUX_DESKTOP_ENCODER_REQUIREMENT);
-  if (!plan.wanted.length) {
+  if (!plan.wanted.length && !plan.browser) {
     if (encoderProblem) {
       return { installed: false, alreadyInstalled: false, command: null, needsUser: true, message: LINUX_DESKTOP_ENCODER_MESSAGE };
     }
     return { installed: true, alreadyInstalled: true, command: null, needsUser: false, message: "Everything a Linux lane screen needs is installed." };
   }
   const manager = plan.manager;
-  const argv = plan.argv;
-  if (!manager || !argv) {
+  const argvs = plan.argvs;
+  if (!manager || !argvs.length) {
     return { installed: false, alreadyInstalled: false, command: plan.command, needsUser: true, message: `No supported package manager was found. ${plan.command ?? ""}` };
   }
   if (plan.needsUser) {
@@ -179,7 +269,7 @@ export async function installLinuxDesktopPackages(missing: readonly string[]): P
       alreadyInstalled: false,
       command: plan.command,
       needsUser: true,
-      message: `${BRAND.NAME} cannot run the install itself here (not root, and sudo is not on ${BRAND.NAME}'s own PATH). Run as root: ${argv.join(" ")}, or in your shell: ${plan.command}`,
+      message: `${BRAND.NAME} cannot run the install itself here (not root, and sudo is not on ${BRAND.NAME}'s own PATH). Run as root, or in your shell: ${plan.command}`,
     };
   }
   const env = { ...process.env, DEBIAN_FRONTEND: "noninteractive" };
@@ -206,14 +296,19 @@ export async function installLinuxDesktopPackages(missing: readonly string[]): P
     });
   });
   for (const cmd of refreshFirst) await run(cmd);
-  const code = await run(argv);
+  let code = 0;
+  for (const argv of argvs) {
+    code = await run(argv);
+    if (code !== 0) break;
+  }
   if (code === 0) {
+    const names = [...plan.wanted, ...(plan.browser ? ["Chromium"] : [])];
     return {
       installed: true,
       alreadyInstalled: false,
       command: plan.command,
       needsUser: false,
-      message: `Installed ${plan.wanted.join(", ")}.${encoderProblem ? ` ${LINUX_DESKTOP_ENCODER_MESSAGE}` : ""}`,
+      message: `Installed ${names.join(", ")}.${encoderProblem ? ` ${LINUX_DESKTOP_ENCODER_MESSAGE}` : ""}`,
     };
   }
   const needsPassword = /a password is required|a terminal is required/i.test(output);

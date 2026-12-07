@@ -40,7 +40,7 @@ import type {
   MacDesktopWaitResult,
   MacDesktopWindow,
   WindowsDesktopSetupArgs,
-  WindowsDesktopSetupResult,
+  DesktopSetupResult,
   WindowsDesktopTakeoverArgs,
 } from "../shared/types/macDesktop";
 
@@ -114,8 +114,8 @@ export function createMacDesktopBridge(deps: MacDesktopBridgeDeps) {
       "requestPermission",
       IPC.macDesktopRequestPermission,
     ),
-    /** Windows only: the wizard's one admin step. */
-    setupWindows: call<WindowsDesktopSetupArgs, WindowsDesktopSetupResult>(
+    /** The host's one setup step: the Windows wizard's admin step, or a Linux screen's packages and browser. */
+    setupWindows: call<WindowsDesktopSetupArgs, DesktopSetupResult>(
       "setupWindows",
       IPC.macDesktopSetupWindows,
     ),

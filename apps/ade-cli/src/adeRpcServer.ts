@@ -5303,7 +5303,11 @@ async function resolveUnboundCallerLane(
       },
     );
   }
-  const laneId = standingLaneId ?? requestedLaneId;
+  // In the project root (the primary lane's worktree) with no --lane, the
+  // primary lane is the default: `daex screen start` there means this
+  // checkout's screen. It does not bind, so --lane still reaches any lane.
+  const primaryDefault = standing?.primary ? standing.laneId : null;
+  const laneId = standingLaneId ?? requestedLaneId ?? primaryDefault;
   if (!laneId && options.missingLaneMessage !== null) {
     throw new JsonRpcError(JsonRpcErrorCode.invalidParams, options.missingLaneMessage);
   }
@@ -5335,7 +5339,7 @@ async function resolveUnboundCallerLane(
  *   path uses), the call is bound to that lane: `laneId` defaults to it, and a
  *   different `--lane` is refused naming both lanes. The primary lane does not
  *   bind, because its worktree is the project root, where a person runs `ade`
- *   to reach any lane.
+ *   to reach any lane; with no `--lane` there, it is the default.
  * - Outside every lane worktree it names the lane itself.
  *
  * `callerRoot` is a claim too — a process can run from any directory — so this
