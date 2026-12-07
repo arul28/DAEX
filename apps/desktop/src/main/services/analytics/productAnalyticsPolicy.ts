@@ -180,6 +180,7 @@ const STRING_PROPERTIES = new Set([
   "action_domain", "error_code", "refusal_code", "failure_kind", "brain_action", "expected_kind", "cause", "brain_frame",
   "kind", "severity", "emulator_count", "top_table", "ram_gb_bucket",
   "heap_mb_bucket", "heap_pct_bucket", "transcript_bucket", "chat_pane_bucket",
+  "hot_spare", "background_setup", "cloud_snapshot",
 ]);
 const NUMBER_PROPERTIES = new Set([
   "sent_count", "dropped_count", "interaction_count", "session_count", "chat_session_count",
@@ -641,6 +642,8 @@ const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>
     "refusal_code",
     // Why a clone failed (action "project_clone"): a closed five-value set.
     "failure_kind",
+    // Closed fast-path launch telemetry on `new_lane_launch` / `cloud_lane_launch`.
+    "hot_spare", "background_setup", "cloud_snapshot",
   ]),
   ade_work_session_started: new Set(["feature", "action", "outcome", "source", "mode", "provider"]),
   // `trigger`: what started a chat's first settled turn (`TURN_TRIGGERS`).
@@ -758,6 +761,16 @@ const BRAIN_FRAME_VALUE = /^(?:<anonymous>|[A-Za-z_$][A-Za-z0-9_$.<>]{0,79}):\d{
 /** Installed RAM as closed buckets (`ram_gb_bucket`): the event never carries the exact size. */
 export const RAM_GB_BUCKETS = ["le_8", "9_16", "17_32", "33_64", "gt_64"] as const;
 export type RamGbBucket = (typeof RAM_GB_BUCKETS)[number];
+
+/** Closed fast-path hit-rate dimensions on `new_lane_launch` / `cloud_lane_launch`. */
+export const HOT_SPARE_ANALYTICS_VALUES = ["hit", "miss", "fallback", "off"] as const;
+export type HotSpareAnalyticsValue = (typeof HOT_SPARE_ANALYTICS_VALUES)[number];
+
+export const BACKGROUND_SETUP_ANALYTICS_VALUES = ["steps", "start_now", "none"] as const;
+export type BackgroundSetupAnalyticsValue = (typeof BACKGROUND_SETUP_ANALYTICS_VALUES)[number];
+
+export const CLOUD_SNAPSHOT_ANALYTICS_VALUES = ["warm", "cold_queued", "cold", "none"] as const;
+export type CloudSnapshotAnalyticsValue = (typeof CLOUD_SNAPSHOT_ANALYTICS_VALUES)[number];
 
 /** The closed provider family list every event's `provider` is checked against. */
 export const PROVIDER_VALUES: ReadonlySet<string> = new Set([
@@ -1036,6 +1049,9 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   severity: new Set<string>(["warn", "critical"]),
   emulator_count: new Set<string>(["0", "1", "2", "3_4", "5_plus"]),
   ram_gb_bucket: new Set<string>(RAM_GB_BUCKETS),
+  hot_spare: new Set<string>(HOT_SPARE_ANALYTICS_VALUES),
+  background_setup: new Set<string>(BACKGROUND_SETUP_ANALYTICS_VALUES),
+  cloud_snapshot: new Set<string>(CLOUD_SNAPSHOT_ANALYTICS_VALUES),
 };
 
 export function safeProductAnalyticsString(value: ProductAnalyticsPropertyValue): string | null {

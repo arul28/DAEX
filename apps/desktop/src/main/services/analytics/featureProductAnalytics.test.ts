@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { sanitizeProductAnalyticsProperties } from "./productAnalyticsPolicy";
+import { cloudLaneLaunchOutcomes } from "../adeCloud/cloudLaneAnalytics";
 import {
   captureMcpServerSignInAnalytics,
   capturePasswordsAnalytics,
@@ -125,6 +126,75 @@ describe("captureNewLaneLaunchAnalytics", () => {
     // The daily-usage summary carries the same family through its own allowlist.
     expect(sanitizeProductAnalyticsProperties("ade_daily_usage_summary", { summary_kind: "model", model_family: "muse" } as never))
       .toEqual({ summary_kind: "model", model_family: "muse" });
+  });
+
+  it("carries closed fast-path launch dimensions (hot_spare, background_setup, cloud_snapshot) and rejects free-text/PII values", () => {
+    const { analytics, captured } = recorder();
+    captureNewLaneLaunchAnalytics({
+      analytics,
+      surface: "api",
+      outcome: "completed",
+      provider: "claude",
+      hotSpare: "miss",
+      backgroundSetup: "none",
+      cloudSnapshot: "none",
+    });
+    captureNewLaneLaunchAnalytics({
+      analytics,
+      surface: "api",
+      outcome: "completed",
+      provider: "claude",
+      hotSpare: "hit",
+      backgroundSetup: "steps",
+      cloudSnapshot: "none",
+    });
+    expect(captured).toHaveLength(2);
+    expect((captured[0] as { dedupeKey: string }).dedupeKey)
+      .toBe("feature:chat:new_lane_launch:completed:claude:miss:none:none");
+    expect((captured[1] as { dedupeKey: string }).dedupeKey)
+      .toBe("feature:chat:new_lane_launch:completed:claude:hit:steps:none");
+    const props = (captured[1] as { properties: Record<string, unknown> }).properties;
+    expect(props).toEqual({
+      feature: "chat",
+      action: "new_lane_launch",
+      outcome: "completed",
+      provider: "claude",
+      hot_spare: "hit",
+      background_setup: "steps",
+      cloud_snapshot: "none",
+    });
+    expect(sanitizeProductAnalyticsProperties("ade_feature_used", props as never)).toEqual(props);
+
+    // Every closed value survives; arbitrary paths, repo names, and free text are dropped at the boundary.
+    expect(sanitizeProductAnalyticsProperties("ade_feature_used", {
+      feature: "chat",
+      action: "new_lane_launch",
+      outcome: "completed",
+      hot_spare: "/Users/alice/secret-repo",
+      background_setup: "npm install && echo secret",
+      cloud_snapshot: "github.com/acme/private",
+    } as never)).toEqual({
+      feature: "chat",
+      action: "new_lane_launch",
+      outcome: "completed",
+    });
+
+    // Cloud lane launches also emit closed cloud_snapshot states through the same allowlist.
+    const cloudCaptured: Array<Record<string, unknown>> = [];
+    const onCloudEvent = cloudLaneLaunchOutcomes(
+      { capture: (input) => { cloudCaptured.push(input as Record<string, unknown>); } },
+      "desktop",
+    );
+    onCloudEvent({ type: "launch-updated", launch: { launchId: "l-warm", phase: "running", cloud: { snapshot: { used: true, eligible: true, buildQueued: false } } } as never });
+    onCloudEvent({ type: "launch-updated", launch: { launchId: "l-warm", phase: "completed", cloud: { snapshot: { used: true, eligible: true, buildQueued: false } } } as never });
+    onCloudEvent({ type: "launch-updated", launch: { launchId: "l-cold", phase: "running", cloud: { snapshot: { used: false, eligible: true, buildQueued: true } } } as never });
+    onCloudEvent({ type: "launch-updated", launch: { launchId: "l-cold", phase: "completed", cloud: { snapshot: { used: false, eligible: true, buildQueued: true } } } as never });
+    expect(cloudCaptured).toHaveLength(2);
+    for (const [idx, expectedSnap] of (["warm", "cold_queued"] as const).entries()) {
+      const p = (cloudCaptured[idx] as { properties: Record<string, unknown> }).properties;
+      expect(p).toEqual({ feature: "connections", action: "cloud_lane_launch", outcome: "completed", cloud_snapshot: expectedSnap });
+      expect(sanitizeProductAnalyticsProperties("ade_feature_used", p as never)).toEqual(p);
+    }
   });
 });
 

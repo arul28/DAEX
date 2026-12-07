@@ -8,6 +8,8 @@ import { nonAsarFs } from "../shared/nonAsarFs";
 import { execFileOffThread } from "../shared/offThreadSpawn";
 import { pathsEqual } from "../shared/pathCompare";
 import { writeFileAtomic } from "../state/durableFile";
+import { expectedErrorKind } from "../../../shared/expectedError";
+import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import type { EffectiveProjectConfig, LaneHotSparesConfig } from "../../../shared/types/config";
 import {
   buildDepTreeManifest,
@@ -76,6 +78,42 @@ const DEFAULT_INITIAL_WARM_DELAY_MS = 5_000;
 const FRESH_CLAIM_HANDOFF_TTL_MS = 60_000;
 const SPARE_LOCK_REASON = "DAEX hot spare pool\n";
 const SPARE_RECYCLE_LOCK_REASON = "DAEX hot spare pool (recycling)\n";
+const EXPECTED_HOT_SPARE_OS_CODES = new Set(["EPERM", "EBUSY", "EACCES", "ENOSPC"]);
+const SILENT_RECYCLE_SKIP_REASONS = new Set(["stopped", "disabled", "pool-full"]);
+const NO_SPACE_ERROR_RE = /\b(?:no space left on device|disk full|not enough space|enospc)\b/i;
+const PERMISSION_OR_BUSY_ERROR_RE = /\b(?:permission denied|access is denied|operation not permitted|device or resource busy|resource temporarily unavailable|being used by another process|eperm|ebusy|eacces)\b/i;
+const BRANCH_NOT_FOUND_ERROR_RE = /\bbranch\s+['"`]?[^'"`\n]+['"`]?\s+not found\b/i;
+
+function errnoCodeOf(error: unknown): string | null {
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+  return typeof code === "string" && /^[A-Z0-9_]{1,32}$/.test(code) ? code : null;
+}
+
+function errorMessageOf(error: unknown): string {
+  if (typeof error === "string") return error;
+  return error instanceof Error ? error.message : String(error ?? "");
+}
+
+function isExpectedHotSpareOsError(error: unknown): boolean {
+  if (expectedErrorKind(error)) return true;
+  const code = errnoCodeOf(error);
+  if (code !== null && EXPECTED_HOT_SPARE_OS_CODES.has(code)) return true;
+  const msg = errorMessageOf(error);
+  return NO_SPACE_ERROR_RE.test(msg) || PERMISSION_OR_BUSY_ERROR_RE.test(msg);
+}
+
+function claimRollbackSignalReason(error: unknown): string {
+  const code = errnoCodeOf(error);
+  const msg = errorMessageOf(error);
+  if (code === "ENOSPC" || NO_SPACE_ERROR_RE.test(msg)) return "low-disk";
+  if (code === "EPERM" || code === "EBUSY" || code === "EACCES" || PERMISSION_OR_BUSY_ERROR_RE.test(msg)) {
+    return "rename-in-use";
+  }
+  if (error instanceof Error && error.message.startsWith("Target worktree path already exists:")) {
+    return "target-exists";
+  }
+  return "claim-rollback";
+}
 
 export type HotSpareClaimStep =
   | "validate_target"
@@ -456,6 +494,12 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           spare_fallback_reason: eligibility.reason,
           detail: eligibility.detail,
         });
+        forwardSignalToSentry(
+          "lane.hot_spare.warm_skipped_ineligible",
+          { reason: eligibility.reason, platform },
+          eligibility.reason,
+          "info",
+        );
         return { warmed: false, reason: eligibility.reason };
       }
 
@@ -544,12 +588,24 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
                   detail: patchResult.detail,
                   entryPath: patchResult.entryPath,
                 });
+                forwardSignalToSentry(
+                  "lane.hot_spare.cow_clone_rejected_strict",
+                  { reason: patchResult.reason, platform },
+                  patchResult.reason,
+                );
               }
             }
           } catch (cloneErr) {
+            const reason = errnoCodeOf(cloneErr) ?? "clone_failed";
             logger.info("lane.hot_spare.cow_clone_failed_fallback", {
+              reason,
               error: cloneErr instanceof Error ? cloneErr.message : String(cloneErr),
             });
+            forwardSignalToSentry(
+              "lane.hot_spare.cow_clone_failed_fallback",
+              { reason, platform },
+              reason,
+            );
           }
 
           if (!clonedOk) {
@@ -686,6 +742,11 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         spare_fallback_reason: eligibility.reason,
         detail: eligibility.detail,
       });
+      forwardSignalToSentry(
+        "lane.hot_spare.claim_fallback",
+        { reason: eligibility.reason, platform },
+        eligibility.reason,
+      );
       return { hit: false, fallbackReason: eligibility.reason };
     }
 
@@ -695,6 +756,11 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         spare_pool_hit: false,
         spare_fallback_reason: "unresolved-start-point",
       });
+      forwardSignalToSentry(
+        "lane.hot_spare.claim_fallback",
+        { reason: "unresolved-start-point", platform },
+        "unresolved-start-point",
+      );
       return { hit: false, fallbackReason: "unresolved-start-point" };
     }
 
@@ -706,6 +772,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     });
 
     let lastFailureReason = "all-slots-contended";
+    let lastSignalReason = "all-slots-contended";
 
     for (const candidate of readyMetas) {
       const { slotId } = candidate;
@@ -731,6 +798,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         fs.rmSync(metaFile, { force: true });
         fs.rmSync(lockPath, { force: true });
         lastFailureReason = "slot-corrupted";
+        lastSignalReason = "slot-corrupted";
         continue;
       }
 
@@ -937,12 +1005,33 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           await runGit(["branch", "-D", args.branchRef], {
             cwd: projectRoot,
             timeoutMs: 10_000,
-          }).catch((branchErr) => {
-            logger.warn("lane.hot_spare.rollback_branch_delete_failed", {
-              branchRef: args.branchRef,
-              error: branchErr instanceof Error ? branchErr.message : String(branchErr),
+          })
+            .then((res) => {
+              if (res.exitCode !== 0) {
+                const detail = (res.stderr || res.stdout).trim().slice(0, 200);
+                const meta = {
+                  branchRef: args.branchRef,
+                  exitCode: res.exitCode,
+                  error: detail,
+                };
+                if (BRANCH_NOT_FOUND_ERROR_RE.test(detail) || isExpectedHotSpareOsError(detail)) {
+                  logger.warn("lane.hot_spare.rollback_branch_delete_failed", meta);
+                } else {
+                  logger.error("lane.hot_spare.rollback_branch_delete_failed", meta);
+                }
+              }
+            })
+            .catch((branchErr) => {
+              const meta = {
+                branchRef: args.branchRef,
+                error: branchErr instanceof Error ? branchErr.message : String(branchErr),
+              };
+              if (isExpectedHotSpareOsError(branchErr)) {
+                logger.warn("lane.hot_spare.rollback_branch_delete_failed", meta);
+              } else {
+                logger.error("lane.hot_spare.rollback_branch_delete_failed", meta);
+              }
             });
-          });
         }
 
         fs.rmSync(metaFile, { force: true });
@@ -953,13 +1042,19 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         if (isAlreadyExistsBranchError(error)) throw error;
 
         lastFailureReason = error instanceof Error ? error.message : String(error);
-        logger.warn("lane.hot_spare.claim_rollback", {
+        lastSignalReason = claimRollbackSignalReason(error);
+        const rollbackMeta = {
           laneId: args.laneId,
           slotId,
           spare_pool_hit: false,
-          spare_fallback_reason: "claim-rollback",
+          spare_fallback_reason: lastSignalReason,
           error: lastFailureReason,
-        });
+        };
+        if (isExpectedHotSpareOsError(error)) {
+          logger.warn("lane.hot_spare.claim_rollback", rollbackMeta);
+        } else {
+          logger.error("lane.hot_spare.claim_rollback", rollbackMeta);
+        }
       }
     }
 
@@ -968,6 +1063,11 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       spare_pool_hit: false,
       spare_fallback_reason: lastFailureReason,
     });
+    forwardSignalToSentry(
+      "lane.hot_spare.claim_fallback",
+      { reason: lastSignalReason, platform },
+      lastSignalReason,
+    );
     return { hit: false, fallbackReason: lastFailureReason };
   };
 
@@ -1141,6 +1241,13 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         spare_recycle_reject_reason: reason,
         ...extra,
       });
+      if (!SILENT_RECYCLE_SKIP_REASONS.has(reason)) {
+        forwardSignalToSentry(
+          "lane.hot_spare.recycle_rejected",
+          { reason, platform },
+          reason,
+        );
+      }
       return { recycled: false, reason };
     };
 
@@ -1337,6 +1444,11 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         spare_recycle_reject_reason: "recycle-error",
         error: reason,
       });
+      forwardSignalToSentry(
+        "lane.hot_spare.recycle_rejected",
+        { reason: "recycle-error", platform },
+        "recycle-error",
+      );
       return { recycled: false, reason };
     } finally {
       if (acquiredSlotLock) fs.rmSync(newSlotLockPath, { force: true });
@@ -1409,9 +1521,14 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         initialWarmTimer.unref?.();
       })
       .catch((error) => {
-        logger.warn("lane.hot_spare.startup_recovery_failed", {
+        const meta = {
           error: error instanceof Error ? error.message : String(error),
-        });
+        };
+        if (isExpectedHotSpareOsError(error)) {
+          logger.warn("lane.hot_spare.startup_recovery_failed", meta);
+        } else {
+          logger.error("lane.hot_spare.startup_recovery_failed", meta);
+        }
       });
     if (!maintenanceTimer) {
       maintenanceTimer = setInterval(() => {

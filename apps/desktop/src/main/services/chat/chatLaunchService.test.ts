@@ -15,6 +15,7 @@ import type { AdeCardPayload } from "../../../shared/adeCard";
 import type { LaneCreateRuntimeOptions } from "../lanes/laneService";
 import { createChatLaunchService, type ChatLaunchServiceDeps } from "./chatLaunchService";
 import { buildLaneSetupCard, chatLaunchAlreadyStartedMessage } from "../../../shared/chatLaunch";
+import { CLOUD_LAUNCH_ENV, CLOUD_SNAPSHOT_ENV } from "../../../../../account-directory/src/cloud/contract";
 
 const LAUNCH_ID = "6f1c2a4e-1b2c-4d5e-8f90-123456789abc";
 const LANE_ID = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
@@ -63,6 +64,7 @@ function createHarness(options: {
   hasEnvironment?: boolean;
   templateName?: string | null;
   localBase?: boolean;
+  cloudBootLaunchId?: () => string | null;
 } = {}) {
   const launchesDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-chat-launch-"));
   const events: ChatLaunchEvent[] = [];
@@ -160,6 +162,7 @@ function createHarness(options: {
       return () => envListeners.delete(listener);
     },
     abortEnvironment: vi.fn(),
+    ...(options.cloudBootLaunchId ? { cloudBootLaunchId: options.cloudBootLaunchId } : {}),
     onOutcome: vi.fn(),
     emit: (event) => events.push(event),
   };
@@ -911,14 +914,48 @@ describe("chatLaunchService", () => {
     await vi.waitFor(() => expect(h.laneCreateOptions).toBeDefined());
     h.laneCreate.reject(new Error("fatal: invalid reference"));
     await h.waitFor((snapshot) => snapshot.phase === "failed");
-    (h.deps.laneService.create as ReturnType<typeof vi.fn>).mockResolvedValueOnce(laneSummary());
+    (h.deps.laneService.create as ReturnType<typeof vi.fn>).mockImplementationOnce(async (_args, options) => {
+      options?.onHotSpareOutcome?.("hit");
+      return laneSummary();
+    });
     await h.service.retry({ launchId: LAUNCH_ID });
     await h.waitFor((snapshot) => snapshot.phase === "completed");
     const outcomes = (h.deps.onOutcome as ReturnType<typeof vi.fn>).mock.calls.map(([args]) => args);
     expect(outcomes).toEqual([
-      { outcome: "failed", provider: "codex" },
-      { outcome: "completed", provider: "codex" },
+      { outcome: "failed", provider: "codex", hotSpare: "off", backgroundSetup: "none", cloudSnapshot: "none" },
+      { outcome: "completed", provider: "codex", hotSpare: "hit", backgroundSetup: "none", cloudSnapshot: "none" },
     ]);
+
+    // Saved boot launch ID (after takeCloudLaunch removes ADE_LAUNCH_ID from process.env)
+    // scopes warm/cold cloud_snapshot strictly to that boot launch, never later local lanes.
+    const prevLaunchId = process.env[CLOUD_LAUNCH_ENV.launchId];
+    const prevSnapshotUsed = process.env[CLOUD_SNAPSHOT_ENV.used];
+    delete process.env[CLOUD_LAUNCH_ENV.launchId];
+    try {
+      process.env[CLOUD_SNAPSHOT_ENV.used] = "1";
+      const cloudWarm = harness({ cloudBootLaunchId: () => LAUNCH_ID.toUpperCase() });
+      (cloudWarm.deps.laneService.create as ReturnType<typeof vi.fn>).mockImplementation(async () => laneSummary());
+      await cloudWarm.service.start(chatArgs());
+      await cloudWarm.waitFor((snapshot) => snapshot.launchId === LAUNCH_ID && snapshot.phase === "completed");
+      const laterLaunchId = "77777777-1b2c-4d5e-8f90-123456789abc";
+      await cloudWarm.service.start(chatArgs({ launchId: laterLaunchId, laneId: "88888888-4e5f-4a6b-8c7d-9e0f1a2b3c4d" }));
+      await cloudWarm.waitFor((snapshot) => snapshot.launchId === laterLaunchId && snapshot.phase === "completed");
+      expect((cloudWarm.deps.onOutcome as ReturnType<typeof vi.fn>).mock.calls.map(([args]) => args.cloudSnapshot))
+        .toEqual(["warm", "none"]);
+
+      delete process.env[CLOUD_SNAPSHOT_ENV.used];
+      const cloudCold = harness({ cloudBootLaunchId: () => LAUNCH_ID });
+      (cloudCold.deps.laneService.create as ReturnType<typeof vi.fn>).mockImplementation(async () => laneSummary());
+      await cloudCold.service.start(chatArgs());
+      await cloudCold.waitFor((snapshot) => snapshot.launchId === LAUNCH_ID && snapshot.phase === "completed");
+      expect((cloudCold.deps.onOutcome as ReturnType<typeof vi.fn>).mock.calls.map(([args]) => args.cloudSnapshot))
+        .toEqual(["cold"]);
+    } finally {
+      if (prevLaunchId === undefined) delete process.env[CLOUD_LAUNCH_ENV.launchId];
+      else process.env[CLOUD_LAUNCH_ENV.launchId] = prevLaunchId;
+      if (prevSnapshotUsed === undefined) delete process.env[CLOUD_SNAPSHOT_ENV.used];
+      else process.env[CLOUD_SNAPSHOT_ENV.used] = prevSnapshotUsed;
+    }
   });
 
   it("drops queued messages with a clear error once the chat itself is gone, so the launch can expire", async () => {

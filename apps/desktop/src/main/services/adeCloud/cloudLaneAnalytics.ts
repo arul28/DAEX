@@ -5,7 +5,9 @@
  * branch, prompt or an error (productAnalyticsPolicy.ts allows only these).
  */
 import type { ChatLaunchEvent } from "../../../shared/types";
+import type { CloudLaunchSnapshotInfo } from "../../../../../account-directory/src/cloud/contract";
 import type { ProductAnalyticsCapture } from "../../../shared/types/productAnalytics";
+import type { CloudSnapshotAnalyticsValue } from "../analytics/productAnalyticsPolicy";
 import { markFeatureFound } from "../onboarding/featureFound";
 
 /** The analytics service, or nothing when this process has none. */
@@ -15,17 +17,32 @@ type Surface = ProductAnalyticsCapture["surface"];
 /** Sent from main. The renderer sends `cloud_default_size` itself (`cloudDefaultTier.ts`). */
 export type CloudLaneAnalyticsAction = "cloud_lane_launch" | "cloud_lane_freed" | "cloud_lane_deleted" | "cloud_clear_caches" | "cloud_disk_grow";
 
+export function cloudSnapshotAnalyticsOf(
+  snapshot: CloudLaunchSnapshotInfo | null | undefined,
+): CloudSnapshotAnalyticsValue {
+  if (!snapshot) return "none";
+  if (snapshot.used) return "warm";
+  if (snapshot.buildQueued) return "cold_queued";
+  return "cold";
+}
+
 export function captureCloudLaneAnalytics(
   analytics: CloudLaneAnalyticsCapture,
   surface: Surface,
   action: CloudLaneAnalyticsAction,
   outcome: string,
+  cloudSnapshot?: CloudSnapshotAnalyticsValue,
 ): void {
   try {
     void Promise.resolve(analytics?.capture({
       event: "ade_feature_used",
       surface,
-      properties: { feature: "connections", action, outcome },
+      properties: {
+        feature: "connections",
+        action,
+        outcome,
+        ...(cloudSnapshot ? { cloud_snapshot: cloudSnapshot } : {}),
+      },
       projectId: null,
     })).catch(() => undefined);
   } catch {
@@ -51,7 +68,13 @@ export function cloudLaneLaunchOutcomes(analytics: CloudLaneAnalyticsCapture, su
     lastPhase.set(launchId, phase);
     if (before === undefined || before === phase) return;
     if (phase === "completed" || phase === "failed" || phase === "cancelled") {
-      captureCloudLaneAnalytics(analytics, surface, "cloud_lane_launch", phase);
+      captureCloudLaneAnalytics(
+        analytics,
+        surface,
+        "cloud_lane_launch",
+        phase,
+        cloudSnapshotAnalyticsOf(event.launch.cloud?.snapshot),
+      );
       // A lane on DAEX Cloud's own computer came up and is ready to use. A
       // launch the desktop's main process runs is filed by the window
       // (`useChatLaunchSync`); this covers the ones a brain runs.

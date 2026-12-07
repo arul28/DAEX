@@ -1099,6 +1099,8 @@ export async function createAdeRuntime(args: {
   keepAwakeService?: BrainKeepAwakeService | null;
   /** An ADE Cloud computer's way to grow its disk when a lane launch's setup fills it (`cloudDiskGrow.ts`). */
   laneSetupDisk?: ChatLaunchServiceDeps["environmentDisk"];
+  /** Saved cloud boot launch ID (`takeCloudLaunch` removes `ADE_LAUNCH_ID` from `process.env` before launch). */
+  cloudBootLaunchId?: () => string | null;
   /**
    * The clock that times this open, when a caller times a larger open around
    * it (the brain's scope registry, which also tells the freeze guard each
@@ -4417,12 +4419,16 @@ export async function createAdeRuntime(args: {
           laneEnvironmentService.abortLaneEnvironment(laneId, worktreePath);
         },
         ...(typeof args !== "string" && args.laneSetupDisk ? { environmentDisk: args.laneSetupDisk } : {}),
+        ...(typeof args !== "string" && args.cloudBootLaunchId ? { cloudBootLaunchId: args.cloudBootLaunchId } : {}),
         emit: (event) => pushEvent("runtime", { type: "chat_launch_event", event }),
-        onOutcome: ({ outcome, provider }) => captureNewLaneLaunchAnalytics({
+        onOutcome: ({ outcome, provider, hotSpare, backgroundSetup, cloudSnapshot }) => captureNewLaneLaunchAnalytics({
           analytics: productAnalyticsService,
           surface: "api",
           outcome,
           provider,
+          hotSpare,
+          backgroundSetup,
+          cloudSnapshot,
         }),
       })
       : null;

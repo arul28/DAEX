@@ -295,6 +295,8 @@ export class ProjectScopeRegistry {
       scouts?: () => import("../bots/botHostRouter").ScoutsLink | null;
       /** An ADE Cloud computer grows its disk when a lane launch's setup fills it (the brain owns the grower). */
       laneSetupDisk?: ChatLaunchServiceDeps["environmentDisk"];
+      /** Saved cloud boot launch ID (late-bound: read by `takeCloudLaunch`, which removes `ADE_LAUNCH_ID` from env). */
+      cloudBootLaunchId?: () => string | null;
       /** The brain's phone input ledger, shared with each project's sync host. */
       terminalInputDedupeLedger?: TerminalInputDedupeLedger;
       onDisposeProject?: (projectId: ProjectId) => void;
@@ -684,6 +686,9 @@ export class ProjectScopeRegistry {
           : {}),
         ...(this.options.laneSetupDisk
           ? { laneSetupDisk: this.options.laneSetupDisk }
+          : {}),
+        ...(this.options.cloudBootLaunchId
+          ? { cloudBootLaunchId: this.options.cloudBootLaunchId }
           : {}),
         ...(this.options.scouts ? { scouts: { link: this.options.scouts, registryProjectId: projectId } } : {}),
         openClock,

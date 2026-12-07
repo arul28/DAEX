@@ -55,6 +55,8 @@ export type CreateComputerExtras = {
     diskGb: number;
     region: string | null;
   };
+  /** Whether this launch is eligible to build/use a per-repo warm snapshot (for `cloud_snapshot` analytics). */
+  snapshotEligible?: boolean;
 };
 
 export const createInProgress = () => fail("create_in_progress", "DAEX Cloud is still making this computer. Try again in a moment.", 409);

@@ -34582,6 +34582,7 @@ async function runServe(
   botsScopeForTimers = scouts?.botsScope ?? null;
   botsSyncHost = scouts?.syncHost ?? null;
   botsChatRoot = scouts ? { projectId: scouts.projectId, rootPath: scouts.botsStateRoot } : null;
+  let cloudBootLaunchId: string | null = null;
   scopeRegistry = new ProjectScopeRegistry(projectRegistry, {
     runtimeSocketPath: socketPath,
     ...(scouts ? { scouts: scouts.link } : {}),
@@ -34591,6 +34592,7 @@ async function runServe(
     terminalInputDedupeLedger: brainTerminalInputDedupeLedger,
     ...(keepAwakeService ? { keepAwakeService } : {}),
     ...(laneSetupDisk ? { laneSetupDisk } : {}),
+    cloudBootLaunchId: () => cloudBootLaunchId,
     // Older clones saved the GitHub sign-in header in .git/config: take it out
     // once per project, off the open path (one file read when there is none).
     onProjectOpened: createSavedGithubHeaderSweep({ logger: headlessProjectLogger }),
@@ -35434,6 +35436,7 @@ async function runServe(
   // process's env now, so nothing the brain starts inherits it. A server
   // copy's fork gets it in a one-time file instead, deleted as it is read.
   const bootLaunchEnv = !embedded && cloudInstanceId ? takeCloudLaunch(layout.adeDir, headlessProjectLogger, process.env) : null;
+  cloudBootLaunchId = bootLaunchEnv?.launchId ?? null;
   // A chat whose provider isn't signed in here waits for the person's sign-in
   // (a launch, and a message queued for an existing chat).
   const cloudProviderReady = createProviderReady(

@@ -19,7 +19,7 @@ import {
   type CloudJobDeps,
 } from "./jobs";
 import { isMacRow } from "./macProvider";
-import type { CloudProvider } from "./provider";
+import { CloudProviderError, type CloudProvider } from "./provider";
 import {
   REPO_SNAPSHOT_JOB_KIND,
   SNAPSHOT_SAVING_MAX_MS,
@@ -32,6 +32,7 @@ import {
   logCloud,
   ownedComputer,
   readSetting,
+  reportCloudFailure,
   type CloudEnv,
 } from "./store";
 import { LAUNCH_BOOT_MIN_BUILD, channelTemplate, readUpdateTargets } from "./updates";
@@ -472,7 +473,12 @@ export async function enqueueRepoSnapshotBuild(
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       if (!/unique|constraint/i.test(msg)) {
-        logCloud("cloud.repo_snapshot_insert_failed", { userId, repoKey, error: msg.slice(0, 160) });
+        reportCloudFailure("cloud.repo_snapshot_insert_failed", {
+          userId,
+          repoKey,
+          code: "insert_failed",
+          message: msg.slice(0, 160),
+        });
       }
       return { queued: false, reason: "concurrent_insert" };
     }
@@ -593,7 +599,7 @@ export async function sweepRepoSnapshots(
     where s.fork_instance_id is not null and s.updated_at < ?
       and not exists (
         select 1 from cloud_jobs j
-        where j.job_id = s.build_job_id and j.state not in ('done', 'failed', 'cancelled')
+        where j.job_id = s.build_job_id and (j.state not in ('done', 'failed', 'cancelled') or j.step = 'undo')
       )
     limit ?
   `).bind(now - ORPHAN_FORK_MAX_AGE_MS, SWEEP_BATCH_LIMIT).all<{ id: string; user_id: string; fork_instance_id: string }>()).results ?? [];
@@ -628,19 +634,20 @@ export async function sweepRepoSnapshots(
       }
     }
   } catch (error) {
-    logCloud("cloud.repo_snapshot_provider_orphan_scan_failed", {
-      error: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
+    reportCloudFailure("cloud.repo_snapshot_provider_orphan_scan_failed", {
+      code: error instanceof CloudProviderError ? error.code : "scan_failed",
+      message: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
     });
   }
 
-  // 2. Stuck `building` rows (or stale `build_job_id` on `ready` rows) whose job ended/expired.
+  // 2. Stuck `building` rows (or stale `build_job_id` on `ready`/`failed` rows) whose job ended/expired.
   // Never touch `saving` rows here — step 3 reconciles them against Agent 37's template status.
   const stuckBuilding = (await env.DB.prepare(`
     select id, user_id, revision, status from cloud_repo_snapshots s
-    where (s.status = 'building' or (s.status = 'ready' and s.build_job_id is not null)) and s.updated_at < ?
+    where (s.status = 'building' or (s.status in ('ready', 'failed') and s.build_job_id is not null)) and s.updated_at < ?
       and not exists (
         select 1 from cloud_jobs j
-        where j.job_id = s.build_job_id and j.state not in ('done', 'failed', 'cancelled')
+        where j.job_id = s.build_job_id and (j.state not in ('done', 'failed', 'cancelled') or j.step = 'undo')
       )
     limit ?
   `).bind(now - STUCK_BUILDING_MAX_AGE_MS, SWEEP_BATCH_LIMIT).all<{ id: string; user_id: string; revision: number; status: string }>()).results ?? [];
@@ -648,9 +655,9 @@ export async function sweepRepoSnapshots(
     const nextStatus = row.status === "ready" ? "ready" : "failed";
     await env.DB.prepare(`
       update cloud_repo_snapshots
-      set status = ?, build_job_id = null, error = case when ? = 'failed' then 'Snapshot build timed out.' else error end, updated_at = ?
+      set status = ?, build_job_id = null, error = case when ? = 'building' then 'Snapshot build timed out.' else error end, updated_at = ?
       where id = ? and user_id = ? and status <> 'deleting'
-    `).bind(nextStatus, nextStatus, now, row.id, row.user_id).run();
+    `).bind(nextStatus, row.status, now, row.id, row.user_id).run();
     reconciled += 1;
   }
 
@@ -660,7 +667,7 @@ export async function sweepRepoSnapshots(
     where s.status = 'saving' and s.updated_at < ?
       and not exists (
         select 1 from cloud_jobs j
-        where j.job_id = s.build_job_id and j.state not in ('done', 'failed', 'cancelled')
+        where j.job_id = s.build_job_id and (j.state not in ('done', 'failed', 'cancelled') or j.step = 'undo')
       )
     limit ?
   `).bind(now - 60_000, SWEEP_BATCH_LIMIT).all<{ id: string; user_id: string; snapshot_name: string; updated_at: number }>()).results ?? [];
@@ -681,9 +688,10 @@ export async function sweepRepoSnapshots(
         reconciled += 1;
       }
     } catch (error) {
-      logCloud("cloud.repo_snapshot_reconcile_failed", {
+      reportCloudFailure("cloud.repo_snapshot_reconcile_failed", {
         snapshotId: row.id,
-        error: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
+        code: error instanceof CloudProviderError ? error.code : "reconcile_failed",
+        message: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
       });
     }
   }

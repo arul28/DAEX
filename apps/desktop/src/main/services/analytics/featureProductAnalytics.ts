@@ -4,6 +4,11 @@ import type {
   ProductAnalyticsPropertyValue,
   ProductAnalyticsSurface,
 } from "../../../shared/types/productAnalytics";
+import type {
+  BackgroundSetupAnalyticsValue,
+  CloudSnapshotAnalyticsValue,
+  HotSpareAnalyticsValue,
+} from "./productAnalyticsPolicy";
 export type FeatureAnalytics = {
   captureInternal(input: ProductAnalyticsCapture): unknown;
 };
@@ -145,11 +150,16 @@ export function captureFeatureUsedAnalytics(args: {
   sessionId?: string | null;
   /** Background work nobody asked for at that moment: not counted as activity. */
   automatic?: boolean;
+  /** Additional closed-enum properties allowlisted on `ade_feature_used`. */
+  extraProperties?: Record<string, ProductAnalyticsPropertyValue>;
+  /** Optional closed suffix appended to `dedupeKey` so distinct fast-path modes do not mask each other within an hour. */
+  dedupeSuffix?: string;
 }): void {
   if (!args.analytics) return;
   const provider = args.provider === undefined ? undefined : coarseProviderFamily(args.provider);
   const sessionId = args.sessionId?.trim() || undefined;
   const properties: Record<string, ProductAnalyticsPropertyValue> = {
+    ...(args.extraProperties ?? {}),
     feature: args.feature,
     action: args.action,
     outcome: args.outcome,
@@ -157,11 +167,12 @@ export function captureFeatureUsedAnalytics(args: {
     ...(args.automatic ? { mode: "automatic" } : {}),
   };
   const dedupeProvider = provider ? `:${provider}` : "";
+  const dedupeSuffix = args.dedupeSuffix ? `:${args.dedupeSuffix}` : "";
   args.analytics.captureInternal({
     event: FEATURE_EVENT,
     surface: args.surface,
     ...(sessionId ? { sessionId } : {}),
-    dedupeKey: `feature:${args.feature}:${args.action}:${args.outcome}${dedupeProvider}${sessionId ? `:${sessionId}` : ""}`,
+    dedupeKey: `feature:${args.feature}:${args.action}:${args.outcome}${dedupeProvider}${dedupeSuffix}${sessionId ? `:${sessionId}` : ""}`,
     minimumIntervalMs: FEATURE_DEDUPE_INTERVAL_MS,
     properties,
   } satisfies ProductAnalyticsCapture);
@@ -473,11 +484,26 @@ export function captureNewLaneLaunchAnalytics(args: {
   surface: ProductAnalyticsSurface;
   outcome: Extract<FeatureAnalyticsOutcome, "completed" | "cancelled" | "failed">;
   provider: unknown;
+  hotSpare?: HotSpareAnalyticsValue;
+  backgroundSetup?: BackgroundSetupAnalyticsValue;
+  cloudSnapshot?: CloudSnapshotAnalyticsValue;
 }): void {
+  const extraProperties: Record<string, ProductAnalyticsPropertyValue> = {};
+  if (args.hotSpare) extraProperties.hot_spare = args.hotSpare;
+  if (args.backgroundSetup) extraProperties.background_setup = args.backgroundSetup;
+  if (args.cloudSnapshot) extraProperties.cloud_snapshot = args.cloudSnapshot;
+  const hasDimensions = Object.keys(extraProperties).length > 0;
+  const dedupeSuffix = hasDimensions
+    ? [args.hotSpare ?? "none", args.backgroundSetup ?? "none", args.cloudSnapshot ?? "none"].join(":")
+    : undefined;
   captureFeatureUsedAnalytics({
-    ...args,
+    analytics: args.analytics,
+    surface: args.surface,
     feature: "chat",
     action: "new_lane_launch",
+    outcome: args.outcome,
+    provider: args.provider,
+    ...(hasDimensions ? { extraProperties, dedupeSuffix } : {}),
   });
 }
 

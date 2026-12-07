@@ -1318,6 +1318,7 @@ export async function startServerLaunch(
         },
       }
       : {}),
+    snapshotEligible: snapshotsEligible,
     body: {
       name: computerNameOf(parsed.lane.name),
       type: size.type,
