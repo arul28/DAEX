@@ -34876,6 +34876,22 @@ async function runServe(
     });
     externalChats.setExternalParentRouter(crossScopeChats.router);
     crossScopeChats.start();
+    // Register the cross-scope cloud card locator before starting scouts so
+    // any cloud approval card asked during boot or from `cloud.call` finds its
+    // asking chat immediately.
+    const scopedChats = crossScopeChats;
+    const { setCloudCardChatLocator } = await import("../../desktop/src/main/services/adeActions/registry");
+    setCloudCardChatLocator(async (chatSessionId) => {
+      const located = await scopedChats.locateChat(chatSessionId, { boot: false });
+      const chat = located?.runtime.agentChatService;
+      if (!chat) return null;
+      return {
+        chat,
+        projectRoot: located.runtime.projectRoot ?? null,
+        projectScoutId: located.runtime.projectScoutId ?? null,
+        projectId: located.runtime.projectId ?? null,
+      };
+    });
     scoutsLate.crossScopeChats = crossScopeChats;
     // DAEX Scouts: the bots scope follows the registry from now on, and boots
     // only when this machine hosts a scout outside a project.
@@ -34897,12 +34913,6 @@ async function runServe(
         logger: headlessProjectLogger,
       });
     }
-    // A cloud card asked from a chat in another project (`--project-root`)
-    // is shown in that chat, in the project that holds it.
-    const scopedChats = crossScopeChats;
-    const { setCloudCardChatLocator } = await import("../../desktop/src/main/services/adeActions/registry");
-    setCloudCardChatLocator(async (chatSessionId) =>
-      (await scopedChats.locateChat(chatSessionId, { boot: false }))?.runtime.agentChatService ?? null);
     // Work copies here for chats on other machines: a sweep a minute after
     // start and then hourly deletes copies unused for a week and copies whose
     // chat its own machine says is deleted or archived.

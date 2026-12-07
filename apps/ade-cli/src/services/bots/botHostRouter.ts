@@ -75,6 +75,7 @@ import { pickCtoCheckout, pickLiveCheckout, type RegisteredCheckoutRank } from "
 import { stripHostOnlyChatMetadata } from "../../../../desktop/src/shared/chatAutoResume";
 import { stripHostAuthoredMessageProvenance } from "../../../../desktop/src/main/services/chat/spawnMissionOwnership";
 import { USER_ONLY_CONSENT_CARD_REFUSAL } from "../../../../desktop/src/shared/types/macDesktop";
+import { nonUserConsentCardBlockReason, withRespondToInputAttribution } from "../personalChats/chatIngressGuards";
 import { createSyncArtifactReads } from "../sync/syncFileRequests";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { getModelById, resolveChatProviderForDescriptor } from "../../../../desktop/src/shared/modelRegistry";
@@ -290,9 +291,9 @@ function untrustedArgs(args: Record<string, unknown>): Record<string, unknown> {
  * answered over `bots.call` only by the person's own client, never an agent.
  */
 function refuseUserOnlyConsentCard(chat: AgentChatService, sessionId: string, args: Record<string, unknown>, caller: LocalCaller): void {
-  if (caller.userClient) return;
-  const itemId = typeof args.itemId === "string" ? args.itemId.trim() : "";
-  if (itemId && chat.isUserOnlyPendingInput?.({ sessionId, itemId })) throw new BotCallError(USER_ONLY_CONSENT_CARD_REFUSAL, "user_only", "policy");
+  const blocked = nonUserConsentCardBlockReason(chat, sessionId, args, caller.userClient);
+  if (blocked === "missing_item_id") throw new BotCallError("bots.chat card answer needs itemId.", "invalid_params", "params");
+  if (blocked === "user_only") throw new BotCallError(USER_ONLY_CONSENT_CARD_REFUSAL, "user_only", "policy");
 }
 
 export type BotHostRouter = ReturnType<typeof createBotHostRouter>;
@@ -729,13 +730,9 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         return await chat.approveToolUse({ ...args, sessionId } as never);
       case "respondToInput": {
         refuseUserOnlyConsentCard(chat, sessionId, args, caller);
-        // Strip any caller-sent `unattributed`: only the person's own client
-        // counts as a person's click (`byPerson: true` for always-allow rules).
-        const { unattributed: _callerSent, ...answerArgs } = args;
         return await chat.respondToInput({
-          ...answerArgs,
+          ...withRespondToInputAttribution(args, caller.userClient),
           sessionId,
-          ...(!caller.userClient ? { unattributed: true } : {}),
         } as never);
       }
       case "updateSession":

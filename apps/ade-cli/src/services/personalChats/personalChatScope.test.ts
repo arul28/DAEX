@@ -91,6 +91,7 @@ describe("PersonalChatScope", () => {
       })),
       respondToInput: vi.fn(async () => undefined),
       approveToolUse: vi.fn(async () => undefined),
+      isUserOnlyPendingInput: vi.fn(() => false),
       listPendingInputs: vi.fn(({ sessionId }: { sessionId: string }) => ({
         requests: [{
           requestId: "req-1",
@@ -930,14 +931,23 @@ describe("PersonalChatScope", () => {
     expect(service.approveToolUse).toHaveBeenCalledTimes(1);
 
     // Verified user client can answer user-only consent cards with person attribution.
-    await scope.call("respondToInput", { sessionId: "chat-1", itemId: "consent-card", decision: "accept", unattributed: true }, undefined, { userClient: true });
-    await scope.call("approve", { sessionId: "chat-1", itemId: "consent-card", decision: "accept" }, undefined, { userClient: true });
+    await scope.call("respondToInput", { sessionId: "chat-1", itemId: "consent-card", decision: "accept", unattributed: true }, { userClient: true });
+    await scope.call("approve", { sessionId: "chat-1", itemId: "consent-card", decision: "accept" }, { userClient: true });
     expect(service.respondToInput).toHaveBeenNthCalledWith(2, {
       sessionId: "chat-1",
       itemId: "consent-card",
       decision: "accept",
     });
     expect(service.approveToolUse).toHaveBeenCalledTimes(2);
+
+    // Embedded runtimes never grant userClient privilege on consent cards, and
+    // missing itemId fails closed for untrusted callers.
+    const embeddedScope = new PersonalChatScope({ createRuntime, runtimeProfile: "embedded" });
+    await expect(embeddedScope.call("respondToInput", { sessionId: "chat-1", itemId: "consent-card", decision: "accept" }, { userClient: true }))
+      .rejects.toThrow(/user/i);
+    await expect(scope.call("respondToInput", { sessionId: "chat-1", decision: "accept" }))
+      .rejects.toThrow(/itemId/i);
+    await embeddedScope.dispose();
     await scope.dispose();
   });
 

@@ -385,7 +385,7 @@ import { buildCloudSignInActions } from "../adeCloud/cloudSignInActions";
 import { claudePassVaultFromStore } from "../adeCloud/claudePassStore";
 import { MCP_SERVERS_SETTING_KEY } from "../../../shared/mcpRegistry";
 import { desktopMachineVaultService } from "../adeCloud/cloudVaultItems";
-import { buildCloudAgentActionsBundle, CloudDeclined, type CloudApproval } from "../adeCloud/cloudAgentActions";
+import { buildCloudAgentActionsBundle, CloudDeclined, type CloudApproval, type CloudChatApprovals } from "../adeCloud/cloudAgentActions";
 import { isCloudPhoneDevice, type CloudPhoneDevice } from "../../../shared/cloudPhone";
 import { createCloudLaneAccount } from "../adeCloud/cloudLaneAccount";
 import { cloudDiskGrowHost } from "../adeCloud/cloudDiskGrowHost";
@@ -2847,7 +2847,7 @@ async function ensureLanePreviewInfo(runtime: AdeRuntime, laneId: string): Promi
 function settingCardChatInput(runtime: AdeRuntime): SettingValuesDeps["requestChatInput"] {
   const here = runtime.agentChatService ?? null;
   return here || cloudCardChatLocator
-    ? async (input) => (await requireChatHolding(input.chatSessionId, here)).requestChatInput(input)
+    ? async (input) => (await requireChatHolding(input.chatSessionId, localChatHolding(runtime), runtime.logger)).chat.requestChatInput(input)
     : null;
 }
 
@@ -5430,39 +5430,184 @@ function cloudBrainMakerBase(runtime: AccountDomainRuntime, machines: ReturnType
  * this brain.
  */
 type CloudCardChatService = NonNullable<AdeRuntime["agentChatService"]>;
+export type CloudCardChatTarget = {
+  chat: CloudCardChatService;
+  projectRoot?: string | null;
+  projectScoutId?: string | null;
+  projectId?: string | null;
+};
 
 /**
- * The brain's way to find the project runtime that holds a chat
+ * The brain's way to find the runtime that holds a chat
  * (`crossScopeChats.locateChat`), set once it runs; null in the desktop and
  * the CLI's in-process fallback, which hold one project. A cloud card an agent
- * asks with `--project-root` for another project runs in that project, whose
- * chat service does not hold the asking chat ("Chat session … was not found").
+ * asks with `--project-root` for another project or over machine-scoped
+ * `cloud.call` runs without the asking chat's own service.
  */
-let cloudCardChatLocator: ((chatSessionId: string) => Promise<CloudCardChatService | null>) | null = null;
+let cloudCardChatLocator: ((chatSessionId: string) => Promise<CloudCardChatTarget | CloudCardChatService | null>) | null = null;
 
-export function setCloudCardChatLocator(locator: (chatSessionId: string) => Promise<CloudCardChatService | null>): () => void {
+export function setCloudCardChatLocator(
+  locator: (chatSessionId: string) => Promise<CloudCardChatTarget | CloudCardChatService | null>,
+): () => void {
   cloudCardChatLocator = locator;
   return () => {
     if (cloudCardChatLocator === locator) cloudCardChatLocator = null;
   };
 }
 
-/** The chat service that holds `chatSessionId`: this project's when it knows the chat, else the project's that does. */
+function normalizeChatTarget(
+  value: CloudCardChatTarget | CloudCardChatService | null | undefined,
+): CloudCardChatTarget | null {
+  if (!value) return null;
+  return "chat" in value && value.chat ? value : { chat: value as CloudCardChatService };
+}
+
+function localChatHolding(runtime: Pick<AccountDomainRuntime, "agentChatService" | "projectRoot" | "projectScoutId" | "projectId">): CloudCardChatTarget | null {
+  return runtime.agentChatService
+    ? {
+        chat: runtime.agentChatService,
+        projectRoot: runtime.projectRoot ?? null,
+        projectScoutId: runtime.projectScoutId ?? null,
+        projectId: runtime.projectId ?? null,
+      }
+    : null;
+}
+
+/** The chat service + runtime metadata that holds `chatSessionId`: this project's when it knows the chat, else the scope's that does. */
 async function resolveChatHolding(
   chatSessionId: string,
-  here: CloudCardChatService | null,
-): Promise<CloudCardChatService | null> {
-  if (here && here.permissionLevelOf?.(chatSessionId) != null) return here;
-  return (await cloudCardChatLocator?.(chatSessionId).catch(() => null)) ?? here;
+  here: CloudCardChatTarget | null,
+  logger?: AccountDomainRuntime["logger"],
+): Promise<CloudCardChatTarget | null> {
+  if (here && here.chat.permissionLevelOf?.(chatSessionId) != null) return here;
+  if (!cloudCardChatLocator) return here;
+  try {
+    return normalizeChatTarget(await cloudCardChatLocator(chatSessionId)) ?? here;
+  } catch (error) {
+    logger?.warn("cloud.card_chat_locator_failed", { chatSessionId, error: getErrorMessage(error) });
+    return here;
+  }
 }
 
 async function requireChatHolding(
   chatSessionId: string,
-  here: CloudCardChatService | null,
-): Promise<CloudCardChatService> {
-  const holder = await resolveChatHolding(chatSessionId, here);
+  here: CloudCardChatTarget | null,
+  logger?: AccountDomainRuntime["logger"],
+): Promise<CloudCardChatTarget> {
+  const holder = await resolveChatHolding(chatSessionId, here, logger);
   if (!holder) throw new Error(`Chat session ${chatSessionId} was not found.`);
   return holder;
+}
+
+function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprovals | null {
+  const local = localChatHolding(runtime);
+  const localHasCards = Boolean(local && typeof local.chat.requestChatInput === "function");
+  if (!localHasCards && !cloudCardChatLocator) return null;
+  const chatHolding = (chatSessionId: string) => resolveChatHolding(chatSessionId, local, runtime.logger);
+  return {
+    requestChatInput: async (input) => (await requireChatHolding(input.chatSessionId, local, runtime.logger)).chat.requestChatInput(input),
+    permissionLevel: async (chatSessionId) => (await chatHolding(chatSessionId))?.chat.getPermissionCeiling?.({ actor: { kind: "agent", chatSessionId } }) ?? null,
+    callerIdentity: async (chatSessionId) => {
+      const holder = await chatHolding(chatSessionId);
+      if (!holder) return { kind: "chat", id: chatSessionId, label: null };
+      const summary = await holder.chat.getSessionSummary(chatSessionId).catch((error: unknown) => {
+        runtime.logger.warn("cloud.caller_identity_summary_failed", { error: getErrorMessage(error) });
+        return null;
+      });
+      const explicitBotId = summary?.identityKey === "cto" && typeof summary.botId === "string"
+        ? summary.botId.trim()
+        : "";
+      const holderProjectRoot = holder.projectRoot ?? null;
+      const holderScoutId = holder.projectScoutId ?? null;
+      const holderProjectId = holder.projectId ?? null;
+      const resolvedBotId = summary?.identityKey === "cto"
+        ? (
+            (explicitBotId && isBotId(explicitBotId) ? explicitBotId : null)
+            ?? holder.chat.scoutIdOfThread?.(chatSessionId)
+            ?? (holderScoutId && isBotId(holderScoutId) ? holderScoutId : null)
+            ?? (holderProjectRoot
+              ? (() => {
+                  const origin = readGitOriginUrl(holderProjectRoot);
+                  const deviceId = origin ? null : readLocalDeviceId(resolveMachineAdeLayout().adeDir);
+                  const scope = ctoBotScopeFor({ origin, deviceId, projectId: holderProjectId });
+                  return scope ? ctoBotIdFor(scope) : null;
+                })()
+              : null)
+          )
+        : null;
+      if (resolvedBotId && isBotId(resolvedBotId)) {
+        const store = runtime.accountSettingsStore;
+        const parsed = store ? parseBotRows(botRegistryRowsOf(store.list(BOT_SETTING_SCOPE))) : null;
+        const canonicalId = parsed?.merged?.[resolvedBotId] ?? resolvedBotId;
+        const bot = parsed?.bots.find((entry) => entry.id === canonicalId) ?? null;
+        const projectDirName = holderProjectRoot ? path.basename(holderProjectRoot).trim() : "";
+        const fallbackName = !explicitBotId && projectDirName ? `${projectDirName} CTO` : null;
+        return { kind: "scout", id: canonicalId, label: bot?.name?.trim() || fallbackName };
+      }
+      return { kind: "chat", id: chatSessionId, label: summary?.title?.trim() || null };
+    },
+    isAutomationRun: async (chatSessionId) => {
+      const holder = await chatHolding(chatSessionId);
+      if (!holder) return false;
+      return Boolean((await holder.chat.getSessionSummary(chatSessionId))?.automationRunId);
+    },
+    isSubagentChat: async (chatSessionId) => {
+      const holder = await chatHolding(chatSessionId);
+      if (!holder) return false;
+      return Boolean((await holder.chat.getSessionSummary(chatSessionId))?.orchestrationParentSessionId);
+    },
+    ...(typeof local?.chat.emitAdeCard === "function" || cloudCardChatLocator
+      ? {
+          postCard: async (chatSessionId: string, card: AdeCardPayload) => {
+            const holder = await chatHolding(chatSessionId);
+            if (holder && typeof holder.chat.emitAdeCard === "function") {
+              await holder.chat.emitAdeCard({ sessionId: chatSessionId, card });
+            }
+          },
+        }
+      : {}),
+    ...(typeof local?.chat.readAdeCard === "function" || cloudCardChatLocator
+      ? {
+          readCard: async (chatSessionId: string, cardId: string) => {
+            const holder = await chatHolding(chatSessionId);
+            return holder && typeof holder.chat.readAdeCard === "function"
+              ? await holder.chat.readAdeCard({ sessionId: chatSessionId, cardId })
+              : null;
+          },
+        }
+      : {}),
+    // ADE's words to the agent (the answer to its size request): a wake
+    // marked as ADE's own, which waits for a running turn to end.
+    ...(typeof local?.chat.messageSession === "function" || cloudCardChatLocator
+      ? {
+          tellAgent: async (chatSessionId: string, text: string) => {
+            const holder = await chatHolding(chatSessionId);
+            if (holder && typeof holder.chat.messageSession === "function") {
+              await holder.chat.messageSession({
+                sessionId: chatSessionId,
+                kind: "wake",
+                text,
+                metadata: { hostContinuation: { reason: "card_answer" } },
+              });
+            }
+          },
+        }
+      : {}),
+    ...(typeof local?.chat.queueAgentNote === "function" || cloudCardChatLocator
+      ? {
+          noteForNextTurn: (chatSessionId: string, note: string) => {
+            void chatHolding(chatSessionId)
+              .then((holder) => holder?.chat.queueAgentNote?.({ sessionId: chatSessionId, note }))
+              .catch((error: unknown) => runtime.logger.warn("cloud.approval_note_failed", { error: getErrorMessage(error) }));
+          },
+        }
+      : {}),
+    notice: (chatSessionId, message) => {
+      void chatHolding(chatSessionId)
+        .then((holder) => holder?.chat.recordSystemNotice?.({ sessionId: chatSessionId, message }))
+        .catch((error: unknown) => runtime.logger.warn("cloud.approval_notice_failed", { error: getErrorMessage(error) }));
+    },
+  };
 }
 
 function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: OpaqueService; approvePhoneStart: CloudPhoneStartApprover } {
@@ -5503,7 +5648,6 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: Opaqu
     },
     logger: runtime.logger,
   }));
-  const agentChatService = runtime.agentChatService ?? null;
   const maker = observeCloudComputerMakes(cloudBrainMakerFor(runtime, machines));
   // The account side of a lane's life, shared with the desktop (`cloudLaneAccount.ts`).
   // A brain holds no connections to the computers, and the desktop reads the list again on its own.
@@ -5532,111 +5676,12 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: Opaqu
     savedDefaultTier: runtime.accountSettingsStore
       ? () => runtime.accountSettingsStore!.get(ACCOUNT_SCOPE_ALL, CLOUD_DEFAULT_TIER_SETTING_KEY)
       : null,
-    // A runtime with no chat service of its own AND no brain-wide chat locator
-    // (the CLI's in-process fallback) has no chat to ask in; costly actions are
-    // then refused. Machine-scoped `cloud.call` inside the running brain has no
-    // `agentChatService`, so it resolves the asking chat via `cloudCardChatLocator`.
-    approvals: (agentChatService && typeof agentChatService.requestChatInput === "function") || cloudCardChatLocator
-      ? {
-          // The card, the chat's details and ADE's words go to the scope that
-          // holds the chat (project, bots, or personal).
-          requestChatInput: async (input) => (await requireChatHolding(input.chatSessionId, agentChatService)).requestChatInput(input),
-          permissionLevel: async (chatSessionId) => (await resolveChatHolding(chatSessionId, agentChatService))?.getPermissionCeiling?.({ actor: { kind: "agent", chatSessionId } }) ?? null,
-          callerIdentity: async (chatSessionId) => {
-            const holder = await resolveChatHolding(chatSessionId, agentChatService);
-            if (!holder) return { kind: "chat", id: chatSessionId, label: null };
-            const summary = await holder.getSessionSummary(chatSessionId).catch((error: unknown) => {
-              runtime.logger.warn("cloud.caller_identity_summary_failed", { error: getErrorMessage(error) });
-              return null;
-            });
-            const explicitBotId = summary?.identityKey === "cto" && typeof summary.botId === "string"
-              ? summary.botId.trim()
-              : "";
-            const resolvedBotId = summary?.identityKey === "cto"
-              ? (
-                  (explicitBotId && isBotId(explicitBotId) ? explicitBotId : null)
-                  ?? holder.scoutIdOfThread?.(chatSessionId)
-                  ?? (agentChatService && holder === agentChatService && runtime.projectScoutId && isBotId(runtime.projectScoutId)
-                    ? runtime.projectScoutId
-                    : null)
-                  ?? (agentChatService && holder === agentChatService && runtime.projectRoot
-                    ? (() => {
-                        const origin = readGitOriginUrl(runtime.projectRoot);
-                        const deviceId = origin ? null : readLocalDeviceId(resolveMachineAdeLayout().adeDir);
-                        const scope = ctoBotScopeFor({ origin, deviceId, projectId: runtime.projectId ?? null });
-                        return scope ? ctoBotIdFor(scope) : null;
-                      })()
-                    : null)
-                )
-              : null;
-            if (resolvedBotId && isBotId(resolvedBotId)) {
-              const store = runtime.accountSettingsStore;
-              const parsed = store ? parseBotRows(botRegistryRowsOf(store.list(BOT_SETTING_SCOPE))) : null;
-              const canonicalId = parsed?.merged?.[resolvedBotId] ?? resolvedBotId;
-              const bot = parsed?.bots.find((entry) => entry.id === canonicalId) ?? null;
-              const projectDirName = runtime.projectRoot ? path.basename(runtime.projectRoot).trim() : "";
-              const fallbackName = !explicitBotId && agentChatService && holder === agentChatService && projectDirName
-                ? `${projectDirName} CTO`
-                : null;
-              return { kind: "scout", id: canonicalId, label: bot?.name?.trim() || fallbackName };
-            }
-            return { kind: "chat", id: chatSessionId, label: summary?.title?.trim() || null };
-          },
-          isAutomationRun: async (chatSessionId) => Boolean((await (await resolveChatHolding(chatSessionId, agentChatService))?.getSessionSummary(chatSessionId).catch(() => null))?.automationRunId),
-          isSubagentChat: async (chatSessionId) => Boolean((await (await resolveChatHolding(chatSessionId, agentChatService))?.getSessionSummary(chatSessionId))?.orchestrationParentSessionId),
-          ...(typeof agentChatService?.emitAdeCard === "function" || cloudCardChatLocator
-            ? {
-                postCard: async (chatSessionId: string, card: AdeCardPayload) => {
-                  const holder = await resolveChatHolding(chatSessionId, agentChatService);
-                  if (holder && typeof holder.emitAdeCard === "function") {
-                    await holder.emitAdeCard({ sessionId: chatSessionId, card });
-                  }
-                },
-              }
-            : {}),
-          ...(typeof agentChatService?.readAdeCard === "function" || cloudCardChatLocator
-            ? {
-                readCard: async (chatSessionId: string, cardId: string) => {
-                  const holder = await resolveChatHolding(chatSessionId, agentChatService);
-                  return holder && typeof holder.readAdeCard === "function"
-                    ? await holder.readAdeCard({ sessionId: chatSessionId, cardId })
-                    : null;
-                },
-              }
-            : {}),
-          // ADE's words to the agent (the answer to its size request): a wake
-          // marked as ADE's own, which waits for a running turn to end.
-          ...(typeof agentChatService?.messageSession === "function" || cloudCardChatLocator
-            ? {
-                tellAgent: async (chatSessionId: string, text: string) => {
-                  const holder = await resolveChatHolding(chatSessionId, agentChatService);
-                  if (holder && typeof holder.messageSession === "function") {
-                    await holder.messageSession({
-                      sessionId: chatSessionId,
-                      kind: "wake",
-                      text,
-                      metadata: { hostContinuation: { reason: "card_answer" } },
-                    });
-                  }
-                },
-              }
-            : {}),
-          ...(typeof agentChatService?.queueAgentNote === "function" || cloudCardChatLocator
-            ? {
-                noteForNextTurn: (chatSessionId: string, note: string) => {
-                  void resolveChatHolding(chatSessionId, agentChatService)
-                    .then((holder) => holder?.queueAgentNote?.({ sessionId: chatSessionId, note }))
-                    .catch((error: unknown) => runtime.logger.warn("cloud.approval_note_failed", { error: error instanceof Error ? error.message : String(error) }));
-                },
-              }
-            : {}),
-          notice: (chatSessionId, message) => {
-            void resolveChatHolding(chatSessionId, agentChatService)
-              .then((holder) => holder?.recordSystemNotice?.({ sessionId: chatSessionId, message }))
-              .catch((error: unknown) => runtime.logger.warn("cloud.approval_notice_failed", { error: error instanceof Error ? error.message : String(error) }));
-          },
-        }
-      : null,
+    // Live getter so `setCloudCardChatLocator` registered after bundle
+    // construction is observed immediately (and stays null when neither a local
+    // chat service nor a brain locator exists).
+    get approvals() {
+      return buildCloudChatApprovals(runtime);
+    },
     // On an ADE Cloud computer: its own disk grower, registered by the brain.
     diskGrow: cloudDiskGrowHost,
     projectRoot: runtime.projectRoot ?? null,

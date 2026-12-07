@@ -4771,8 +4771,12 @@ export function createMultiProjectRpcRequestHandler(
     }
 
     if (method === "personalChats.call") {
-      return botsCallCaller().userClient
-        ? await personalChatScope.call(params.action, params.args, undefined, { userClient: true })
+      const caller = botsCallCaller();
+      const verifiedUserClient = options.runtimeProfile !== "embedded"
+        && caller.userClient
+        && callerHasRoleAtLeast(caller.role, "cto");
+      return verifiedUserClient
+        ? await personalChatScope.call(params.action, params.args, { userClient: true })
         : await personalChatScope.call(params.action, params.args);
     }
 

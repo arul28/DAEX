@@ -6305,13 +6305,14 @@ function registerPersonalChatRemoteCommands({ args, register }: RemoteCommandReg
       },
       async (payload, context) => {
         const ownDevice = context.controller === true && context.readOnly !== true && !context.author;
+        const callOptions = ownDevice
+          ? { ...(context.signal ? { signal: context.signal } : {}), userClient: true }
+          : context.signal;
         return (
           await (
-            ownDevice
-              ? scope.call(action, payload, context.signal, { userClient: true })
-              : context.signal
-                ? scope.call(action, payload, context.signal)
-                : scope.call(action, payload)
+            callOptions
+              ? scope.call(action, payload, callOptions)
+              : scope.call(action, payload)
           )
         ).result;
       },

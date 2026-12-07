@@ -305,14 +305,15 @@ export type PersonalChatSubscribeEventsResult = {
 export type PersonalChatStreamEventsResult = RemoteRuntimeStreamEventsResult;
 
 /** Backend contract shared by machine RPC and both sync-host ingress paths. */
-export type PersonalChatCallCaller = {
+export type PersonalChatCallOptions = {
+  signal?: AbortSignal;
   /** True only when the person's own desktop, web or phone client made the call. */
   userClient?: boolean;
 };
 
 export type PersonalChatScopeContract = {
   capabilities(): PersonalChatCapabilities;
-  call(action: unknown, args: unknown, signal?: AbortSignal, caller?: PersonalChatCallCaller): Promise<PersonalChatCallResponse>;
+  call(action: unknown, args: unknown, options?: AbortSignal | PersonalChatCallOptions): Promise<PersonalChatCallResponse>;
   streamEvents(args: unknown): Promise<PersonalChatStreamEventsResult>;
   transcriptPath(sessionId: unknown): Promise<string | null>;
   isTurnActive(sessionId: unknown): Promise<boolean>;
