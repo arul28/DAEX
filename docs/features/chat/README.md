@@ -68,7 +68,7 @@ files are listed in the provider docs; renderer chat files in
 | `main/services/runtime/brainUnplannedRestart.ts`, `liveTurnProjects.ts`, `renderer/components/app/BrainRestartNotice.tsx` | Continuing chats after an unplanned brain restart. |
 | `main/services/chat/providerThreadMove.ts`, `providerResumeClassifier.ts`, `continuityConversation.ts` | Moving a thread between accounts; resume failure classes; continuity summaries. |
 | `main/services/chat/claudeInputPump.ts`, `buildClaudeV2Message.ts`, `claudeSdkCompat.ts`, `claudeSubprocessReaper.ts`, `claudeMcpConfigFile.ts`, `claudeOutputStyles.ts`, `claudeMachineLaunch.ts` | Claude runtime pieces; this machine's Claude settings applied at each launch. |
-| `main/services/chat/codexAppServerPool.ts`, `codexPlanHandoff.ts`, `codexErrorPresentation.ts`, `codexThreadSample.ts`, `shared/codexAutoReview.ts` | Codex runtime pieces; Codex's auto-review cards and "Approve anyway". |
+| `main/services/chat/codexAppServerPool.ts`, `codexPlanHandoff.ts`, `codexErrorPresentation.ts`, `codexThreadSample.ts`, `shared/codexAutoReview.ts`, `main/services/net/hostLookupDiagnosis.ts` | Codex runtime pieces; Codex's auto-review cards and "Approve anyway"; the "can't look up chatgpt.com" diagnosis. |
 | `main/services/chat/droidLoopScheduledWork.ts`, `shared/copilotAutoTier.ts`, `shared/copilotShellAuth.ts`, `renderer/components/chat/CopilotShellAuthCard.tsx` | Droid's loops mirrored into DAEX's scheduler; Copilot Auto profiles; Copilot shell password prompts. |
 | `main/services/chat/cursorSdk*.ts`, `cursorCloud*.ts`, `cloudAgentsService.ts` | Cursor adapter, Cursor Cloud, cloud agents. |
 | `main/services/chat/droidSdk*.ts`, `piSdk*.ts`, `piSession*.ts`, `copilotSdk*.ts`, `acpHost/`, `main/services/opencode/*` | Other provider adapters (see provider docs). |
@@ -153,6 +153,15 @@ files are listed in the provider docs; renderer chat files in
   question.
 - **`normalizePendingInputAnswers` keys answers by question id**; a shared
   `responseText` goes to the last answered question.
+- **Codex says only "Reconnecting…" when it can't look its host up**; the
+  cause is in the notification's `additionalDetails`. DAEX then asks the OS
+  resolver and the DNS servers itself (`hostLookupDiagnosis.ts`, one probe
+  per host, cached a minute). The OS failing while the servers answer is a
+  stuck system cache (macOS mDNSResponder), shown once per turn as a
+  `provider_health` notice with the flush command, or as the failed turn's
+  card. Only Codex's own sign-ins have a known host (`codexLookupHost`); a
+  preset, route, stored key, Bedrock, Google Cloud or proxied launch gets no
+  diagnosis unless the error names the URL.
 - **Every path that ends a Codex turn settles its cards**
   (`settleCodexPendingInputs`): interrupt, `turn/aborted`, teardown,
   `thread/deleted`, process error/exit. Runtime death passes
