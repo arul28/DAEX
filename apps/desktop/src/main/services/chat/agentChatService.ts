@@ -37481,12 +37481,11 @@ export function createAgentChatService(args: {
     const control = getClaudeQueryControl(runtime.query);
     if (typeof control.backgroundTasks !== "function") return;
     // A call another steer is moving, or already moved, is not asked twice,
-    // and one the person is moving ("Run in background") stays theirs.
-    const personMoving = claudeCommandsMovingToBackground.get(runtime);
+    // and one the person sent to the background ("Run in background") stays theirs.
     const toolUseIds = [...runtime.foregroundBashToolUseIds].filter((toolUseId) => (
       !runtime.backgroundingBashToolUseIds.has(toolUseId)
       && !runtime.steerBackgroundedBashToolUseIds.has(toolUseId)
-      && !personMoving?.has(toolUseId)
+      && !claudeCommandsPersonBackgrounded.get(runtime)?.has(toolUseId)
     ));
     await Promise.all(toolUseIds.map(async (toolUseId) => {
       runtime.backgroundingBashToolUseIds.add(toolUseId);
@@ -37496,8 +37495,14 @@ export function createAgentChatService(args: {
           CLAUDE_BACKGROUND_TASKS_TIMEOUT_MS,
           () => control.backgroundTasks!(toolUseId),
         );
-        // Not in the set any more means a Stop already took the call over.
-        if (runtime.backgroundingBashToolUseIds.delete(toolUseId) && moved) {
+        // Not in the set any more means a Stop already took the call over (or
+        // the person claimed it meanwhile); a call the person sent to the
+        // background is theirs, so a plain Stop leaves it running.
+        if (
+          runtime.backgroundingBashToolUseIds.delete(toolUseId)
+          && moved
+          && !claudeCommandsPersonBackgrounded.get(runtime)?.has(toolUseId)
+        ) {
           runtime.steerBackgroundedBashToolUseIds.add(toolUseId);
         }
         logger.info("agent_chat.claude_steer_backgrounded_bash", {
@@ -49461,6 +49466,12 @@ export function createAgentChatService(args: {
 
   /** Claude calls a `backgroundCommand` is moving right now, so a second click is refused, not sent twice. */
   const claudeCommandsMovingToBackground = new WeakMap<ClaudeRuntime, Set<string>>();
+  /**
+   * Claude calls the person sent to the background, for the runtime's life: a
+   * steer's move of the same call, before or after, never makes it a call a
+   * plain Stop ends (`steerBackgroundedBashToolUseIds`).
+   */
+  const claudeCommandsPersonBackgrounded = new WeakMap<ClaudeRuntime, Set<string>>();
 
   /**
    * Move one running Claude Bash/PowerShell call to background work
@@ -49496,6 +49507,12 @@ export function createAgentChatService(args: {
     if (!moving) claudeCommandsMovingToBackground.set(runtime, moving = new Set());
     if (moving.has(id)) return refuse("That command is already moving to the background.");
     moving.add(id);
+    let claimed = claudeCommandsPersonBackgrounded.get(runtime);
+    if (!claimed) claudeCommandsPersonBackgrounded.set(runtime, claimed = new Set());
+    claimed.add(id);
+    // A steer may be moving it right now, or have moved it already: either way it is the person's now.
+    runtime.backgroundingBashToolUseIds.delete(id);
+    runtime.steerBackgroundedBashToolUseIds.delete(id);
     try {
       const moved = await awaitClaudeControlCall(
         `Moving Claude command '${id}' to the background`,
@@ -49507,8 +49524,6 @@ export function createAgentChatService(args: {
         toolUseId: id,
         moved,
       });
-      // The person chose it: a plain Stop leaves it running, even if a steer's move raced this one.
-      if (moved) runtime.steerBackgroundedBashToolUseIds.delete(id);
       // False: the call returned or was moved meanwhile, so nothing is left to move.
       return moved ? { sessionId, itemId: id, moved: true } : refuse("That command is not running in the foreground.");
     } catch (error) {
