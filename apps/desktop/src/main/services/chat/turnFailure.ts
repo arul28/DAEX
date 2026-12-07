@@ -8,6 +8,7 @@
 import type { AgentChatTurnErrorCategory } from "./agentChatService";
 import { classifyProviderAccountRefusal } from "../../../shared/providerAccountRefusal";
 import { codexErrorKind } from "../ai/providerVersionRejection";
+import { HOST_LOOKUP_FAILURE } from "../net/hostLookupDiagnosis";
 
 /** A failed turn's `error_kind`: its error's category, in the policy's buckets. */
 const TURN_ERROR_KIND: Readonly<Record<AgentChatTurnErrorCategory, TurnFailureKind>> = {
@@ -99,7 +100,9 @@ const TEXT_KINDS: ReadonlyArray<readonly [RegExp, TurnFailureKind]> = [
   // "Codex app-server exited (code=1, signal=null)", an ACP agent whose pipe closed, a dead SDK worker.
   [/exited with (?:code|signal)|process exited|exited unexpectedly|terminated unexpectedly|was killed|\bSIG(?:KILL|TERM|SEGV|ABRT)\b|crashed|\bexited \((?:code|signal)=|worker exited|ACP connection closed|stdin is not writable|\bEPIPE\b/i, "process_exited"],
   // Cut connections the classifier did not name.
-  [/ECONNRESET|ENOTFOUND|EAI_AGAIN|socket hang up|fetch failed|network (?:error|request failed)|getaddrinfo/i, "network"],
+  [/ECONNRESET|socket hang up|fetch failed|network (?:error|request failed)/i, "network"],
+  // A host name that could not be looked up, in any OS's or client's words.
+  [HOST_LOOKUP_FAILURE, "network"],
   // Last: many of the errors above also say that something timed out. ADE's
   // own waits say "did not answer within".
   // Claude's "Subprocess initialization did not complete within 60000ms".

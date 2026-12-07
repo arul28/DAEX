@@ -1,6 +1,7 @@
 import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentation";
 import { codexErrorKind } from "../ai/providerVersionRejection";
 import { BRAND } from "../../../shared/brand";
+import type { HostLookupDiagnosis } from "../net/hostLookupDiagnosis";
 
 /**
  * Card copy for the Codex refusals a person can act on, read from what the
@@ -146,4 +147,96 @@ export function presentCodexTurnError(args: {
     default:
       return null;
   }
+}
+
+/**
+ * The host Codex's own sign-ins send turns to, for an error that names no URL.
+ * Bedrock and Google Cloud reach other hosts, and a DAEX preset, route or
+ * stored key has its own base URL, so those get no host from this table.
+ */
+const CODEX_SIGN_IN_HOSTS: Readonly<Record<string, string>> = {
+  apikey: "api.openai.com",
+  chatgpt: "chatgpt.com",
+  chatgptauthtokens: "chatgpt.com",
+};
+const PROXY_ENV_KEYS = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] as const;
+
+/** The host of the URL in reqwest's "error sending request for url (…)", or null. */
+function requestUrlHost(text: string): string | null {
+  const url = /error sending request for url \(([^)\s]+)\)/i.exec(text)?.[1];
+  if (!url) return null;
+  try {
+    // An IP literal (`[::1]`) never needs a lookup; the name check also keeps
+    // the host safe to show in the card.
+    const host = new URL(url).hostname.toLowerCase().replace(/\.$/, "");
+    return /^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/.test(host) && !/^[\d.]+$/.test(host) ? host : null;
+  } catch {
+    // Not a URL after all: fall back to the sign-in's host.
+    return null;
+  }
+}
+
+/**
+ * The host a Codex chat looks up, or null when DAEX can't tell which one it
+ * is. A URL in the error ("error sending request for url (…)") names it
+ * outright, whatever the setup; otherwise only Codex's own sign-ins say.
+ */
+export function codexLookupHost(args: {
+  text: string;
+  authMode: string | null | undefined;
+  presetId: string | null;
+  credentialId: string | null;
+  env: NodeJS.ProcessEnv;
+}): string | null {
+  // Through a proxy, Codex looks up the proxy, not the host it names.
+  if (PROXY_ENV_KEYS.some((key) => args.env[key]?.trim())) return null;
+  const urlHost = requestUrlHost(args.text);
+  if (urlHost) return urlHost;
+  if (args.presetId?.trim() || args.credentialId?.trim()) return null;
+  return CODEX_SIGN_IN_HOSTS[(args.authMode ?? "").replace(/[_\s-]/g, "").toLowerCase()] ?? null;
+}
+
+/**
+ * The command that clears the OS resolver's cache. None on Linux: a stuck
+ * entry there is nscd, `/etc/hosts` or nsswitch as often as systemd-resolved,
+ * and not every distribution has `resolvectl`.
+ */
+function flushDnsCacheCommand(): string | null {
+  switch (process.platform) {
+    case "darwin":
+      return "sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder";
+    case "win32":
+      return "ipconfig /flushdns";
+    default:
+      return null;
+  }
+}
+
+/** The card for a Codex host this computer can't look up, or null when the lookup works. */
+export function presentCodexHostLookup(
+  host: string,
+  diagnosis: HostLookupDiagnosis,
+  failure?: { message: string; detail?: string },
+): ChatErrorPresentation | null {
+  if (diagnosis === "ok") return null;
+  const computer = process.platform === "darwin" ? "Mac" : "computer";
+  const technicalDetail = failure ? [failure.message.trim(), failure.detail?.trim()].filter(Boolean).join("\n") : "";
+  const detail = technicalDetail ? { technicalDetail } : {};
+  if (diagnosis === "unresolvable") {
+    return {
+      title: `Can't look up ${host}`,
+      body: `This ${computer} can't find ${host} right now, so Codex can't connect.`,
+      nextAction: "Check your internet connection, VPN or DNS settings, then retry.",
+      ...detail,
+    };
+  }
+  const command = flushDnsCacheCommand();
+  return {
+    title: `This ${computer} can't look up ${host}`,
+    body: `Codex can't connect because this ${computer}'s DNS lookup for ${host} is failing, while DNS servers answer it fine. That is usually a stuck entry in the system's DNS cache, often after a VPN or Tailscale reconnect.`,
+    nextAction: command
+      ? `Run \`${command}\` in a terminal, then retry. If it comes back, check your VPN, Tailscale or DNS filter app.`
+      : "Restart your network connection or computer, then retry.",
+    ...detail,
+  };
 }
