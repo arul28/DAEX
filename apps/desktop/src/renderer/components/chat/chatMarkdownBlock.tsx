@@ -19,9 +19,8 @@ import { cn } from "../ui/cn";
 import { useChatChromeTint } from "./chatAppearance";
 import { RTL_FOLLOWS_FIRST_BLOCK_CLASS, RTL_TABLE_FOLLOWS_FIRST_CELL_CLASS, chatMarkdownUrlTransform } from "./chatMarkdown";
 import {
-  inlineCodeNamesWorkspacePath,
+  inlineCodeWorkspacePath,
   isExternalHref,
-  parseWorkspacePathLocation,
   resolveWorkspacePathFromHref,
   type WorkspacePathLocation,
 } from "./chatWorkspacePaths";
@@ -69,8 +68,7 @@ function paragraphHasProofCitation(node: MarkdownNode | undefined): boolean {
 
 /** The workspace file a code span names, or null. One rule for file chips and line follow-ups. */
 function workspaceFilePathOf(code: string): string | null {
-  if (!inlineCodeNamesWorkspacePath(code)) return null;
-  return parseWorkspacePathLocation(code)?.path ?? null;
+  return inlineCodeWorkspacePath(code)?.path ?? null;
 }
 
 /**
@@ -564,7 +562,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
         return <MathFormula tex={text} display={classes.includes("math-display")} />;
       }
       const isBlock = /\n/.test(text) || (typeof className === "string" && className.length > 0);
-      const workspacePath = !isBlock && inlineCodeNamesWorkspacePath(text) ? parseWorkspacePathLocation(text) : null;
+      const workspacePath = isBlock ? null : inlineCodeWorkspacePath(text);
       const language = typeof className === "string"
         ? (className.match(/language-([^\s]+)/)?.[1] ?? "text")
         : "text";

@@ -232,7 +232,7 @@ private let workExtensionlessFileNames: Set<String> = [
   "justfile", "vagrantfile", "jenkinsfile", "license", "readme", "codeowners", "changelog",
 ]
 
-/// Desktop `inlineCodeNamesWorkspacePath` (`chatWorkspacePaths.tsx`): inline
+/// Desktop `inlineCodeWorkspacePath` (`chatWorkspacePaths.tsx`): inline
 /// code desktop draws as a file link rather than a `code` element. Commands,
 /// URLs, globs, options and branch names (`origin/main`) stay code. Keep the
 /// two in step.
@@ -242,7 +242,7 @@ func workInlineCodeNamesWorkspacePath(_ value: String) -> Bool {
         text.rangeOfCharacter(from: workInlineCodeNonPathCharacters) == nil,
         !text.contains("://"),
         !text.hasPrefix("-"), !text.hasPrefix("@") else { return false }
-  let leadingHost = #"^(?:localhost(?::\d+)?|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:com|org|net|io|ai|dev|gov|edu|app|co|sh|me|so|xyz)(?::\d+)?)/"#
+  let leadingHost = #"^(?:localhost(?::\d+)?|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:com|org|net|io|ai|dev|gov|edu|co|me|so|xyz)(?::\d+)?)/"#
   if text.range(of: leadingHost, options: [.regularExpression, .caseInsensitive]) != nil { return false }
   guard workLooksLikeWorkspacePath(text) else { return false }
   // The path without its `#…`, `?…` and `:12` line suffix, slashes forward.

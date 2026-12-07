@@ -10,7 +10,7 @@ import { keepWindowsPathBackslashes } from "./chatMath";
 import { openLinkFromUi } from "../../lib/openExternal";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { useChatLinkContextMenu } from "./useChatLinkContextMenu";
-import { useSelectionSafeOpen } from "./WorkspacePathLink";
+import { useSelectionSafeOpen } from "./useSelectionSafeOpen";
 import { parseProofCitationUrl } from "../../../shared/proofCitation";
 import { hasAdeDeeplinkScheme, parseDeeplink } from "../../../shared/deeplinks";
 import { cn } from "../ui/cn";

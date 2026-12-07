@@ -1,11 +1,11 @@
 /* @vitest-environment jsdom */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ChatMarkdown } from "./chatMarkdown";
 import {
   ChatWorkspacePathProvider,
-  inlineCodeNamesWorkspacePath,
+  inlineCodeWorkspacePath,
   looksLikeWorkspacePath,
   probeWorkspacePath,
   resetFilesWorkspaceCacheForTests,
@@ -81,7 +81,7 @@ describe("chat markdown file paths", () => {
     expect(openUrlInAdeBrowser).not.toHaveBeenCalled();
   });
 
-  it("opens a workspace path through the chat opener", () => {
+  it("opens a workspace path through the chat opener", async () => {
     const onOpen = vi.fn();
     render(
       <ChatWorkspacePathProvider value={contextValue(onOpen)}>
@@ -90,13 +90,13 @@ describe("chat markdown file paths", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "laneService.ts" }));
-    expect(onOpen).toHaveBeenCalledWith(
+    await waitFor(() => expect(onOpen).toHaveBeenCalledWith(
       expect.objectContaining({ path: "apps/desktop/src/laneService.ts", startLine: 1414 }),
-    );
+    ));
     expect(openUrlInAdeBrowser).not.toHaveBeenCalled();
   });
 
-  it("keeps a Windows drive path clickable (sanitizer strips unknown schemes)", () => {
+  it("keeps a Windows drive path clickable (sanitizer strips unknown schemes)", async () => {
     // rehypeSanitize runs before urlTransform and its href allowlist is
     // http/https/irc/ircs/mailto/xmpp, so `C:\\repo\\x.ts` — whose scheme parses
     // as `c:` — lost its href entirely and dead-clicked on Windows while the
@@ -109,12 +109,12 @@ describe("chat markdown file paths", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "main.ts" }));
-    expect(onOpen).toHaveBeenCalledWith(
+    await waitFor(() => expect(onOpen).toHaveBeenCalledWith(
       expect.objectContaining({ path: "C:/repo/apps/main.ts" }),
-    );
+    ));
   });
 
-  it("keeps a file: URL clickable", () => {
+  it("keeps a file: URL clickable", async () => {
     const onOpen = vi.fn();
     render(
       <ChatWorkspacePathProvider value={contextValue(onOpen)}>
@@ -123,9 +123,9 @@ describe("chat markdown file paths", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "main.ts" }));
-    expect(onOpen).toHaveBeenCalledWith(
+    await waitFor(() => expect(onOpen).toHaveBeenCalledWith(
       expect.objectContaining({ path: "/repo/apps/main.ts" }),
-    );
+    ));
   });
 
   it("still strips a javascript: href", () => {
@@ -249,7 +249,7 @@ describe("looksLikeWorkspacePath", () => {
   });
 });
 
-describe("inlineCodeNamesWorkspacePath", () => {
+describe("inlineCodeWorkspacePath", () => {
   // Inline code is also where agents put commands, URLs and branch names; a
   // file chip there opened Files on a click meant to select the command.
   it.each([
@@ -268,7 +268,7 @@ describe("inlineCodeNamesWorkspacePath", () => {
     "npm:react",
     "a && b/c.ts",
   ])("keeps %s as code", (value) => {
-    expect(inlineCodeNamesWorkspacePath(value)).toBe(false);
+    expect(inlineCodeWorkspacePath(value)).toBeNull();
   });
 
   it.each([
@@ -281,8 +281,9 @@ describe("inlineCodeNamesWorkspacePath", () => {
     "apps/web/Dockerfile",
     "/Users/me/project/notes",
     "C:\\Users\\me\\app.ts",
+    "release/DAEX.app/Contents/Info.plist",
   ])("links %s as a file", (value) => {
-    expect(inlineCodeNamesWorkspacePath(value)).toBe(true);
+    expect(inlineCodeWorkspacePath(value)).not.toBeNull();
   });
 });
 
