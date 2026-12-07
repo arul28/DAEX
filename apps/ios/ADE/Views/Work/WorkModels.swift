@@ -1554,7 +1554,7 @@ struct WorkAssistantMarkdownBlockRenderModel: Identifiable, Equatable {
   /// are kept out of the shared inline-markdown cache.
   var isStreamingTail = false
   /// The block's message is still streaming. A Markdown fence offers its
-  /// Preview only once the reply is done (T3 Code #43101).
+  /// Preview only once the reply is done.
   var isMessageStreaming = false
   /// The person's reaction on the source message (`WorkAssistantReactionInfo`).
   var reaction = WorkAssistantReactionInfo()

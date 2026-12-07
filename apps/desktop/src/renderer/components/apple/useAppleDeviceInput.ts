@@ -1,5 +1,4 @@
-// Portions adapted from T3 Code (https://github.com/pingdotgg/t3code),
-// MIT License, Copyright (c) 2026 T3 Tools Inc. See NOTICE.
+// Portions adapted from MIT-licensed code; see NOTICE.
 // Adapted: the pointer-capture gesture shape and the
 // normalise-against-the-drawn-frame rule.
 import { useCallback, useMemo, useRef, type MutableRefObject } from "react";

@@ -215,7 +215,7 @@ const KIMI_WIRE_TAIL_BYTES = 65_536;
  * line while it flushes (`TurnProjection.endTurn` awaits
  * `dispatcher.flush()` after dispatching; the wire writer persists
  * asynchronously), so the line can land just after the answer. One late
- * read covers that; T3 Code polls for the same reason.
+ * read covers that.
  */
 const KIMI_WIRE_LATE_READ_MS = 250;
 const KIMI_FAILURE_MESSAGE_LIMIT = 600;

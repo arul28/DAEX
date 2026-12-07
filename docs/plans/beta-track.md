@@ -231,9 +231,10 @@ Code comments cite these numbers. All are built except item 11.
 
 ## Known failures of a Stable/Nightly split and their guards
 
-The numbers are T3 Code issues that showed each failure.
+The numbers are public issues in another open-source agent app that showed
+each failure.
 
-| T3 | What broke | Guard here |
+| Issue | What broke | Guard here |
 |---|---|---|
 | #2186 | Nightly tags not semver, no versions found | `vX.Y.Z-beta.N`; feed check in the beta workflow |
 | #2049 | Updates from the other channel offered | Offer filter by selected track |

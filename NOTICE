@@ -235,11 +235,23 @@ Ported as:  parts of the iOS device viewer in
             apps/desktop/src/renderer/components/apple/:
             AppleDevice3DView.tsx and useAppleDeviceInput.ts; the shared
             device scene and flat view in
-            apps/desktop/src/renderer/components/device/: deviceScene.ts
-            and DeviceFlatView.tsx;
+            apps/desktop/src/renderer/components/device/: deviceScene.ts,
+            DeviceFlatView.tsx and Device3DView.tsx;
             apps/desktop/src/renderer/components/shared/floatingPlayerLayout.ts;
-            and the background .deb install in
-            apps/desktop/src/main/services/updates/debBackgroundInstall.ts
+            the background .deb install in
+            apps/desktop/src/main/services/updates/debBackgroundInstall.ts;
+            the table image painter in
+            apps/desktop/src/renderer/components/chat/tablePng.ts; and the
+            approval text rules in apps/desktop/src/shared/approvalText.ts,
+            with their Swift copy in
+            apps/ios/ADE/Views/Work/WorkApprovalText.swift.
+Also from:  the bundled device body models in
+            apps/desktop/src/renderer/assets/apple-device-models/ were copied
+            from branch playful-device-panel (commit
+            59f845883163e896c16a890ea5d1e665b59cfe1c),
+            apps/web/src/components/device/models/. They derive from Apple AR
+            (USDZ) files and are not covered by the MIT license below; see
+            that folder's README.
 
 MIT License
 

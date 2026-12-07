@@ -1,5 +1,4 @@
-// Portions adapted from T3 Code (https://github.com/pingdotgg/t3code),
-// MIT License, Copyright (c) 2026 T3 Tools Inc. See NOTICE.
+// Portions adapted from MIT-licensed code; see NOTICE.
 /**
  * Where a floating player sits, and how big it is.
  *

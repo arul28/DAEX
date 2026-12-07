@@ -15,7 +15,7 @@
  * Before each prompt ADE notes the last step index; after it, it reads only
  * the newest step the prompt added, read-only, a bounded prefix of its
  * payload. A file that is missing, unreadable or not a plain file leaves the
- * turn to the typed signal. Same reading as t3code's AntigravityTurnOutcome.
+ * turn to the typed signal.
  */
 
 import fs from "node:fs";

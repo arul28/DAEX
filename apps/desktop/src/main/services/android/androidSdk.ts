@@ -16,7 +16,7 @@ import { BRAND } from "../../../shared/brand";
  * Where this machine's Android SDK is and what it holds: the tools, the
  * installed system images, hardware acceleration and the AVD folder.
  *
- * Read at the time of use, never once at start (t3code's repeated bug: an SDK
+ * Read at the time of use, never once at start (a known failure: an SDK
  * installed while the app ran stayed "missing"). Everything here is a few
  * `stat`s and small file reads; the one process, `emulator -accel-check`, is
  * cached per emulator binary.

@@ -6,8 +6,8 @@ gets (claude.ai, Claude Code, ChatGPT…), for example "what's waiting on me?" o
 MCP's **real** instructions and tool list, built from source, and grades the
 tool calls the model makes. Change a tool's text, run the eval, and compare.
 
-It follows T3 Code's eval (pingdotgg/t3code#24635): cases are data, they come
-from real requests and real mistakes, and CI never calls a model.
+Cases are data, they come from real requests and real mistakes, and CI never
+calls a model.
 
 ## How it works
 

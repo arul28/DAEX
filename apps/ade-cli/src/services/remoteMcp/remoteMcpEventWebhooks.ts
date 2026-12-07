@@ -32,8 +32,8 @@ import { REMOTE_MCP_VAULT_KIND, REMOTE_MCP_VAULT_SCOPE, type RemoteMcpVault } fr
  *
  * Also accepted for clients built on the draft before the SEP (ChatGPT, the
  * AI SDK): `webhook-id` equal to the body's `eventId`, which is made per
- * subscription (a digest of the subscription and the event), as t3code's
- * bridge does.
+ * subscription (a digest of the subscription and the event), as other MCP
+ * bridges do.
  */
 
 const DEFAULT_TTL_MS = 60 * 60_000;

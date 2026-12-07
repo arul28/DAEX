@@ -1,5 +1,4 @@
-// Portions adapted from T3 Code (https://github.com/pingdotgg/t3code),
-// MIT License, Copyright (c) 2026 T3 Tools Inc. See NOTICE.
+// Portions adapted from MIT-licensed code; see NOTICE.
 // Adapted: the fit rule, the normalise-against-the-drawn-frame pointer
 // mapping, keyboard forwarding from a focused `role="application"` surface,
 // and (round 5 §V1) the `rotation`/`sideways` handling that draws the raw
