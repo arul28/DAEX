@@ -61,6 +61,8 @@ export type AgentCliLoginPty = {
   onExit: (listener: (event: { exitCode: number }) => void) => unknown;
   write: (data: string) => void;
   kill: () => void;
+  /** Settles once the CLI runs (see `LoginPty.started`); absent means it already does. */
+  started?: Promise<void>;
 };
 
 /** ADE's pinned copy of the CLI: an absolute entry, the arguments before the CLI's own, its env. */
@@ -221,6 +223,8 @@ const SPECS: Readonly<Record<AgentCliLoginProvider, ProviderLoginSpec>> = {
 
 type LoginRecord = {
   status: AgentCliLoginStatus;
+  /** Start order: a sign-in replaces only those started before it. */
+  seq: number;
   kimiRegion: KimiLoginRegion;
   env: NodeJS.ProcessEnv;
   /** The saved login when the sign-in started (after a dead one moved aside); a verified one must differ. */
@@ -268,6 +272,7 @@ const MAX_START_TIMEOUT_MS = 30 * 60_000;
 
 export function createAgentCliLoginRunner(deps: AgentCliLoginRunnerDeps) {
   const logins = new Map<string, LoginRecord>();
+  let lastSeq = 0;
   const pollMs = deps.pollMs ?? VERIFY_POLL_MS;
   const timeoutMs = deps.timeoutMs ?? LOGIN_TIMEOUT_MS;
   const now = () => new Date();
@@ -510,18 +515,28 @@ export function createAgentCliLoginRunner(deps: AgentCliLoginRunnerDeps) {
     record.pty = pty;
     record.status.downloading = null;
     // One sign-in per CLI on a machine: a second start replaces the first,
-    // now that this one is really running.
-    for (const live of logins.values()) {
-      if (live !== record && live.status.provider === provider && isLive(live)) {
-        // The login it moved aside stays aside for this one: put back now, it
-        // would read as this sign-in's new login.
-        if (live.setAside && !record.setAside) {
-          record.setAside = live.setAside;
-          live.setAside = null;
+    // once this one is really running. The PTY host starts it after spawn
+    // returns, so a start that fails there ends only this attempt.
+    void (pty.started ?? Promise.resolve()).then(
+      () => {
+        if (!isLive(record)) return;
+        for (const live of logins.values()) {
+          if (live.seq < record.seq && live.status.provider === provider && isLive(live)) {
+            // The login it moved aside stays aside for this one: put back now,
+            // it would read as this sign-in's new login.
+            if (live.setAside && !record.setAside) {
+              record.setAside = live.setAside;
+              live.setAside = null;
+            }
+            finish(live, { state: "cancelled", message: "Replaced by a new sign-in." });
+          }
         }
-        finish(live, { state: "cancelled", message: "Replaced by a new sign-in." });
-      }
-    }
+      },
+      (error: unknown) => {
+        if (!isLive(record)) return;
+        finish(record, { state: "failed", message: `Could not run the ${spec.label} sign-in (${cli.command}): ${errorMessage(error)}` });
+      },
+    );
     pty.onData((data) => onData(record, spec, data));
     pty.onExit(({ exitCode }) => {
       void onExit(record, exitCode);
@@ -550,6 +565,7 @@ export function createAgentCliLoginRunner(deps: AgentCliLoginRunnerDeps) {
       return null;
     });
     const record: LoginRecord = {
+      seq: ++lastSeq,
       status: {
         loginId: randomUUID(),
         provider,

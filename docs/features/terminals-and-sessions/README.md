@@ -38,7 +38,7 @@ changing it.
 |---|---|
 | `pty/ptyService.ts` | PTY lifecycle: create/reattach, transcripts (16 MiB ceiling, logical offsets, rollover, `.gz` reinflate), screen snapshots, agent CLI input protocol, `sendToSession` / `resumeSession`, sizing ownership, AI titles, process-tree kill, `canAcceptScheduledTurn`, the optional Jev idle classifier. |
 | `pty/supervisedPtyHost.ts`, `pty/ptyHostWorker.ts` | node-pty worker hosts outside the brain process, ≤ 8 terminals each. |
-| `pty/backgroundPty.ts` | The brain's own background PTYs (the Claude `/usage` probe) in a machine-wide supervised host, ended tree-first on Windows. |
+| `pty/backgroundPty.ts` | The brain's own background PTYs (the Claude `/usage` probe, CLI sign-ins) in a machine-wide supervised host, ended tree-first on Windows. |
 | `pty/ptyOutputFlowControl.ts` | Pauses PTYs when a brain connection falls behind. |
 | `pty/terminalWatchService.ts`, `pty/terminalWatchOutput.ts` | `daex terminal watch`. |
 | `pty/terminalShells.ts` | Default shell discovery and setting. |

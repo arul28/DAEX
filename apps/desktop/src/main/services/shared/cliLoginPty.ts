@@ -1,9 +1,9 @@
 /**
  * The private PTY a terminal-free CLI sign-in runs in, shared by the provider
  * account runner (Claude Code, Codex) and the agent CLI runner (Grok, Devin,
- * Muse, Copilot, Droid, Kimi): loading node-pty, spawning the CLI wide enough
- * that its link never wraps, stopping it (the whole tree on Windows), and
- * reading its output for the sign-in link and a device code.
+ * Muse, Copilot, Droid, Kimi): spawning the CLI in the machine's PTY host,
+ * wide enough that its link never wraps, stopping it (the whole tree on
+ * Windows), and reading its output for the sign-in link and a device code.
  */
 import os from "node:os";
 import { createRequire } from "node:module";
@@ -13,11 +13,8 @@ import type * as NodePty from "node-pty";
 import { stripAnsi } from "../../../shared/ansiStrip";
 import { captureProblem } from "../../../shared/sentry/capture";
 import { ensureNodePtySpawnHelperExecutable } from "../pty/nodePtySpawnHelper";
-import {
-  killWindowsProcessTree,
-  killWindowsProcessTreeAsync,
-  resolveCliSpawnInvocation,
-} from "./processExecution";
+import { backgroundPtyReady, hostedPtySpawner, stopBackgroundPty } from "../pty/backgroundPty";
+import { resolveCliSpawnInvocation } from "./processExecution";
 import { BRAND } from "../../../shared/brand";
 
 /** A sign-in nobody finishes in this long is abandoned; the CLI is stopped. */
@@ -66,18 +63,66 @@ const requireFromRuntime = createRequire(
   typeof __filename === "string" ? __filename : fileURLToPath(import.meta.url),
 );
 
-function loadPty(): typeof NodePty {
-  // node-pty is native and external to both bundles; load it at first use.
-  // Not the supervised PTY host: that loader belongs to one project's window,
-  // and a sign-in serves the whole machine, the headless runtime included.
-  return requireFromRuntime("node-pty") as typeof NodePty;
+function loadPty(): Pick<typeof NodePty, "spawn"> {
+  // Off the brain's thread: on Windows node-pty's spawn builds the ConPTY and
+  // starts the CLI synchronously, seconds on a busy machine. The fallback
+  // (ADE_DISABLE_SUPERVISED_PTY_HOST=1) loads node-pty here, at first use:
+  // it is native and external to both bundles.
+  return hostedPtySpawner() ?? (requireFromRuntime("node-pty") as typeof NodePty);
+}
+
+/** What a sign-in runner uses of its PTY. */
+export type LoginPty = Pick<IPty, "pid" | "write" | "onData" | "onExit" | "kill"> & {
+  /**
+   * Settles once the CLI runs; rejects with why it could not start. A hosted
+   * PTY starts after `spawnLoginPty` returns, so a failed start lands here,
+   * not as a throw. Its exit is delivered after this settles.
+   */
+  started: Promise<void>;
+};
+
+/** The PTY behind each `LoginPty`, for `stopLoginPty`. */
+const ptyOfLogin = new WeakMap<LoginPty, IPty>();
+
+function loginPtyOf(pty: IPty): LoginPty {
+  const started = backgroundPtyReady(pty).catch((error: unknown) => {
+    // It no longer throws to the caller, so report it here (no path or text).
+    captureProblem("A sign-in CLI could not be started in the PTY host", {
+      tags: { area: "cli_login_pty" },
+      extra: { code: (error as NodeJS.ErrnoException | null)?.code ?? null },
+      fingerprint: ["cli-login-pty", "host-spawn-failed"],
+    });
+    // The host's own prefix names DAEX's plumbing, not the problem.
+    const reason = (error instanceof Error ? error.message : String(error)).replace(/^PTY host spawn failed:\s*/, "");
+    throw new Error(reason);
+  });
+  // A caller that never asks must not leave an unhandled rejection.
+  started.catch(() => {});
+  const login: LoginPty = {
+    get pid() {
+      return pty.pid;
+    },
+    started,
+    write: (data) => pty.write(data),
+    kill: (signal) => pty.kill(signal),
+    onData: (listener) => pty.onData(listener),
+    // After `started` settles, so a runner hears why a start failed before it
+    // reads the exit as the CLI's own.
+    onExit: (listener) =>
+      pty.onExit((event) => {
+        void started.then(() => listener(event), () => listener(event));
+      }),
+  };
+  ptyOfLogin.set(login, pty);
+  return login;
 }
 
 /**
- * Spawns a sign-in CLI in a private PTY in the home folder. Throws the
- * spawn's own error; the caller words it.
+ * Spawns a sign-in CLI in a private PTY in the home folder, in the machine's
+ * PTY host. Throws when it cannot even ask (the spawn helper is broken, or an
+ * in-process spawn fails); a start the host then fails rejects `started`.
  */
-export function spawnLoginPty(command: string, args: string[], env: NodeJS.ProcessEnv): IPty {
+export function spawnLoginPty(command: string, args: string[], env: NodeJS.ProcessEnv): LoginPty {
   // The same repair a terminal makes first: a helper that lost its execute
   // bit fails every sign-in with "posix_spawnp failed".
   const spawnHelperRepair = ensureNodePtySpawnHelperExecutable();
@@ -96,37 +141,25 @@ export function spawnLoginPty(command: string, args: string[], env: NodeJS.Proce
   // A cmd.exe wrapper carries one pre-quoted command line; node-pty must not
   // quote it again.
   const ptyArgs = invocation.windowsVerbatimArguments ? invocation.args.join(" ") : invocation.args;
-  return loadPty().spawn(invocation.command, ptyArgs, {
+  const pty = loadPty().spawn(invocation.command, ptyArgs, {
     name: "xterm-256color",
     cols: PTY_COLS,
     rows: PTY_ROWS,
     cwd: os.homedir(),
     env: env as Record<string, string>,
   });
+  return loginPtyOf(pty);
 }
 
 /**
- * Stops a sign-in's CLI. On Windows, taskkill must list the tree while the
- * ConPTY leader still exists, so the PTY closes only after taskkill ends.
- * `sync` is for process exit, which cannot wait for a promise.
+ * Stops a sign-in's CLI and what it started: through its PTY host (which on
+ * Windows lists the tree with taskkill while the ConPTY leader still exists),
+ * or, in-process, the same order here. `sync` is for process exit, which
+ * cannot wait for a promise.
  */
 export function stopLoginPty(pty: Pick<IPty, "pid" | "kill"> | null, options: { sync?: boolean } = {}): void {
   if (!pty) return;
-  const kill = () => {
-    try {
-      pty.kill();
-    } catch {
-      // Already gone.
-    }
-  };
-  if (process.platform !== "win32" || pty.pid <= 0) {
-    kill();
-  } else if (options.sync) {
-    killWindowsProcessTree(pty.pid);
-    kill();
-  } else {
-    void killWindowsProcessTreeAsync(pty.pid).finally(kill);
-  }
+  stopBackgroundPty(ptyOfLogin.get(pty as LoginPty) ?? pty, options);
 }
 
 /**

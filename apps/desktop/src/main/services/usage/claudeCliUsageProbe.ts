@@ -8,7 +8,8 @@ import { PROVIDER_INSTANCE_ENV_KEY } from "../../../shared/types/providerInstanc
 import { resolveClaudeCodeExecutable } from "../ai/claudeCodeExecutable";
 import { requireInstalledPinnedProviderExecutable } from "../ai/pinnedProviderTools";
 import type { Logger } from "../logging/logger";
-import { backgroundPtyReady, loadBackgroundPty, stopBackgroundPty } from "../pty/backgroundPty";
+import { backgroundPtyReady, hostedPtySpawner, stopBackgroundPty } from "../pty/backgroundPty";
+import { loadNodePty } from "../shared/lazyPackages";
 import { ensureNodePtySpawnHelperExecutable } from "../pty/nodePtySpawnHelper";
 import { resolveCliSpawnInvocation } from "../shared/processExecution";
 import { computeResetsInMs } from "./providerQuotaParsers";
@@ -170,7 +171,7 @@ export async function captureClaudeCliUsage(logger: Logger, configHome?: string)
 
 /**
  * Starts the Claude CLI in a PTY, sends `/usage`, and returns what it printed.
- * The PTY runs in the supervised PTY host process (`loadBackgroundPty`), so a
+ * The PTY runs in the supervised PTY host process (`hostedPtySpawner`), so a
  * slow ConPTY or a hung CLI costs this process only IPC; the timeout kills it.
  */
 async function runClaudeCliUsageProbe(logger: Logger, configHome?: string): Promise<string> {
@@ -180,7 +181,7 @@ async function runClaudeCliUsageProbe(logger: Logger, configHome?: string): Prom
       `node-pty spawn-helper (${spawnHelperRepair.path ?? "spawn-helper"}) is not executable: ${spawnHelperRepair.error}`,
     );
   }
-  const nodePty = await loadBackgroundPty(logger);
+  const nodePty = hostedPtySpawner(logger) ?? await loadNodePty();
   const resolved = requireInstalledPinnedProviderExecutable("claude", () => resolveClaudeCodeExecutable());
   const env = {
     ...process.env,
@@ -215,7 +216,7 @@ async function runClaudeCliUsageProbe(logger: Logger, configHome?: string): Prom
       if (keyTimer) clearInterval(keyTimer);
       if (settleTimer) clearTimeout(settleTimer);
       // A CLI that already exited has no tree left to end.
-      if (!exited) stopBackgroundPty(terminal, logger);
+      if (!exited) stopBackgroundPty(terminal, { logger });
       if (error) reject(error);
       else resolve(output);
     };
