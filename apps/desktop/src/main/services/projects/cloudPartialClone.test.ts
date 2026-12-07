@@ -39,7 +39,7 @@ describe.skipIf(process.platform === "win32")("a DAEX Cloud lane's clone", () =>
     git(src, "config", "commit.gpgsign", "false");
     fs.writeFileSync(path.join(src, "package.json"), "{}\n");
     fs.writeFileSync(path.join(src, ".daex/notes.md"), "notes\n");
-    fs.writeFileSync(path.join(src, "apps/web/index.ts"), "export {};\n");
+    fs.writeFileSync(path.join(src, "apps/web/index.js"), "export {};\n");
     fs.writeFileSync(path.join(src, "apps/web/.env.example"), "PORT=1\n");
     fs.writeFileSync(path.join(src, "scripts/setup.sh"), "#!/bin/sh\n", { mode: 0o755 });
     git(src, "add", "-A");
@@ -74,7 +74,7 @@ describe.skipIf(process.platform === "win32")("a DAEX Cloud lane's clone", () =>
     // The lane, as the lane service adds it: from the main folder, every file, no skip-worktree bits.
     const lane = path.join(root, "lane");
     git(rootPath, "worktree", "add", "-q", "-b", "ade/lane", lane, "origin/main");
-    expect(fs.existsSync(path.join(lane, "apps/web/index.ts"))).toBe(true);
+    expect(fs.existsSync(path.join(lane, "apps/web/index.js"))).toBe(true);
     expect(git(lane, "status", "--porcelain")).toBe("");
     expect(git(lane, "ls-files", "-v").split("\n").every((line) => line.startsWith("H "))).toBe(true);
 
@@ -82,19 +82,19 @@ describe.skipIf(process.platform === "win32")("a DAEX Cloud lane's clone", () =>
     expect(await materializePrimaryPaths(rootPath, ["apps/web/.env.example", "scripts/setup.sh", "../outside"], logger)).toBe(2);
     expect(fs.existsSync(path.join(rootPath, "apps/web/.env.example"))).toBe(true);
     expect(fs.statSync(path.join(rootPath, "scripts/setup.sh")).mode & 0o111).not.toBe(0);
-    expect(fs.existsSync(path.join(rootPath, "apps/web/index.ts"))).toBe(false);
+    expect(fs.existsSync(path.join(rootPath, "apps/web/index.js"))).toBe(false);
     expect(git(rootPath, "status", "--porcelain", "--untracked-files=no")).toBe("");
 
     // Work written by hand on a path the folder keeps off disk is hidden from git until DAEX reads unsaved work.
-    fs.writeFileSync(path.join(rootPath, "apps/web/index.ts"), "export const changed = 1;\n");
+    fs.writeFileSync(path.join(rootPath, "apps/web/index.js"), "export const changed = 1;\n");
     expect(git(rootPath, "status", "--porcelain", "--untracked-files=no")).toBe("");
     expect(await revealLeanPrimaryWork(rootPath, logger)).toBe(1);
-    expect(git(rootPath, "status", "--porcelain", "--untracked-files=no")).toBe("M apps/web/index.ts");
+    expect(git(rootPath, "status", "--porcelain", "--untracked-files=no")).toBe("M apps/web/index.js");
 
     // Putting the whole repository back (a compose template) never overwrites a file someone wrote.
-    git(rootPath, "update-index", "--skip-worktree", "apps/web/index.ts");
+    git(rootPath, "update-index", "--skip-worktree", "apps/web/index.js");
     await materializePrimaryPaths(rootPath, ["."], logger);
-    expect(fs.readFileSync(path.join(rootPath, "apps/web/index.ts"), "utf8")).toBe("export const changed = 1;\n");
-    expect(git(rootPath, "status", "--porcelain", "--untracked-files=no")).toBe("M apps/web/index.ts");
+    expect(fs.readFileSync(path.join(rootPath, "apps/web/index.js"), "utf8")).toBe("export const changed = 1;\n");
+    expect(git(rootPath, "status", "--porcelain", "--untracked-files=no")).toBe("M apps/web/index.js");
   }, 60_000);
 });
