@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.139] - 2026-12-07
+
+Steadier scouts and DAEX Cloud, faster lanes and startup, less idle memory, and no Windows freeze in the Claude usage check.
+
+### Desktop and web
+
+- Windows: the Claude usage check no longer freezes the brain (#3053).
+- Main scout beside Chat and CLI on the new-chat page; always-allow on DAEX Cloud approval cards; per-computer GitHub sharing opt-out (#2997, #2999, #3004, #3005).
+- Chat: run a slow Claude command in the background, MCP forms in every provider, inline code stays code, sends during a start no longer drop (#3048, #3051, #3037, #3040, #3011).
+- Lane templates with background and parallel steps; faster local and cloud lane starts (#3050, #3044, #3049).
+- Performance: cold start, search, branch diffs, chat list, idle RAM, brain wakeups, terminals, browser, simulator streaming, cloud wake and sync (#3028, #3010, #3026, #3009, #3020, #3019, #3015, #3023, #2993, #3041).
+- Scouts and CTO: quiet check-ins fold, full history on moves, stuck-scout recovery, approval cards in scout chats, quiet MCP run rows (#3039, #2996, #3007, #3030, #3043, #3033, #3008).
+- Removed computers disappear everywhere, old GitHub events stop flooding notifications, GitHub on cloud computers, ACP permission fix, Codex DNS hint, Claude Keychain logins (#3002, #2995, #3001, #3045, #3058, #3006).
+- daex.dev: new home page; ade-app.dev pages redirect to daex.dev (#3017, #3042, #3029, #3025).
+
+### iOS
+
+- Full PR details, dictation language, Take Photo, Save to Photos (#3003, #3047).
+
 ## [1.2.138] - 2026-12-04
 
 ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
@@ -2994,7 +3013,8 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.138...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.139...HEAD
+[1.2.139]: https://github.com/arul28/DAEX/compare/v1.2.138...v1.2.139
 [1.2.138]: https://github.com/arul28/DAEX/compare/v1.2.137...v1.2.138
 [1.2.137]: https://github.com/arul28/ADE/compare/v1.2.136...v1.2.137
 [1.2.136]: https://github.com/arul28/ADE/compare/v1.2.135...v1.2.136

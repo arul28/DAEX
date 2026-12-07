@@ -1,0 +1,58 @@
+---
+title: "v1.2.139"
+description: "Release notes for DAEX v1.2.139, December 7, 2026"
+---
+
+DAEX 1.2.139 makes scouts and DAEX Cloud steadier, starts lanes and the app faster, uses less memory while idle, and fixes a freeze on Windows when DAEX checked your Claude usage.
+
+## New
+
+- The new-chat page has a third start option beside Chat and CLI: your project's main scout, and your words, files and issues move with you (#2997).
+- DAEX Cloud approval cards can always allow a kind of action, so agents stop asking about it, and the DAEX Cloud iPhone has the same choice (#2999, #3004).
+- Turn off GitHub sharing for one computer, and see which repositories the DAEX GitHub App can reach (#3005).
+- Move a slow command in a Claude chat to the background, and Claude keeps working while it runs (#3048).
+- Forms that MCP servers ask you to fill now work in every provider's chats (#3048).
+- Lane templates can run setup steps in the background or side by side, so the agent starts before slow steps finish (#3050).
+- Scouts know they can use DAEX's built-in browser, and a scout with no backup models tells you once (#3033).
+
+## Improved
+
+- DAEX starts faster, global search and branch diffs are quicker, and the chat list stays smooth with many chats (#3028, #3010).
+- The brain uses less memory while idle, wakes less often, and Claude's helper calls use fewer tokens (#3026, #3009).
+- Creating, deleting and starting lanes is faster on your computer, and DAEX Cloud lanes start faster with no long stall at the start (#3044, #3049).
+- DAEX Cloud computers, backups, the DAEX Cloud iPhone and remote chats open and wake faster (#3019, #3015, #3023, #2993).
+- Terminals, the built-in browser and simulator screens are faster, also from another computer (#3020).
+- The Linear pane opens and creates issues faster (#3041).
+- Bots that use DAEX over MCP show one quiet row per run instead of a card for every tool call (#3043).
+- Quiet CTO check-ins fold into one line, and the CTO can message a busy chat and move the chats it started (#3039).
+- Scouts keep the whole conversation when they move, start faster on DAEX Cloud, and have a new setup and settings page (#2996, #3008).
+- DAEX Cloud computers get your GitHub sign-in, and cloud sign-ins show GitHub (#3001).
+- You can pick any usable Claude reset, and the resets page is easier to read (#2994).
+- Links to ade-app.dev pages now open the same page on daex.dev (#3042, #3029, #3025).
+- daex.dev has a new home page with a live demo and clearer prices (#3017).
+
+## Fixed
+
+- On Windows, checking your Claude usage no longer freezes DAEX for seconds at a time (#3053).
+- Inline commands, URLs and branch names in chat stay code instead of turning into file links, and file links can be selected and copied (#3051).
+- A click on a file link in the CTO tab opens the file (#3056).
+- When Codex cannot reach its server because this computer cannot look it up, DAEX says why and how to fix it (#3058).
+- A computer you remove disappears from every device, and its account data is cleared if it connects again (#3002).
+- Old GitHub events no longer flood you with notifications, and toasts have Clear all (#2995).
+- A scout that leaves DAEX Cloud keeps its saved chats and lane backups (#2992).
+- You can answer approval cards in scout and personal chats, and DAEX Cloud approvals no longer time out early (#3030).
+- Stuck scouts recover, and Antigravity can run scouts (#3007).
+- Permissions in Antigravity, Qwen, Kimi, Grok and Devin chats no longer all come back denied (#3045).
+- A message sent while a chat is starting no longer gets lost or refused, in every provider (#3037, #3040, #3011).
+- Claude keeps your full macOS Keychain sign-in and shows accounts that are signed out (#3006).
+- Codex config warnings no longer show up in chat (#3012).
+- The CTO switch and the chat list stay up to date in the Work tab (#3018).
+- Pull request watches keep track of DAEX's own comments after they move to the PR's lane (#3034).
+- Nine smaller fixes in chat, pull requests, updates, usage and the app (#3046).
+
+## iOS
+
+- Pull request pages on iPhone show the full details (#3003).
+- Dictation listens in your phone's language, and you can pick another in Settings › Chat (#3047).
+- Take a photo from the attach menu, and save images from chats to Photos (#3047).
+- Settings › Integrations opens at GitHub from a cloud sign-in (#3001).

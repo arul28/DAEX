@@ -61,6 +61,8 @@ For lanes that need more than a running server, DAEX can run an **env-init** seq
 
     The setup script runs last, after every other init step, in the lane's worktree. Commands run as shell commands, so pipes, `&&`, and variables work. Your commands see the lane's runtime variables (`PORT`, `PORT_RANGE_START`, `PORT_RANGE_END`, `HOSTNAME`, `PROXY_HOSTNAME`, `LANE_NAME`, `LANE_SLUG`, `LANE_BRANCH`, `LANE_WORKTREE`), plus `$PRIMARY_WORKTREE_PATH` when **Pass the main folder path** is on. Commands run in order and stop at the first one that fails; a script file that is configured but missing counts as a failure.
 
+    The template editor can also split the setup into steps. Turn on **Run in background (let agent start)** for slow steps, and steps in the same group run side by side. The steps that are not in the background run first; then a chat or CLI started with the new lane begins while the background steps keep running, and the lane shows a setup badge until they finish. `daex lanes setup status` and `daex lanes setup wait` report or wait for them.
+
     A script *file* is run directly rather than through a shell, so on macOS and Linux it has to be executable (`chmod +x`) and start with a shebang line such as `#!/bin/sh`. On Windows, `.ps1` files run under PowerShell.
 
     Setup scripts run shell commands, so they need the project's shared configuration to be trusted. If it isn't, the setup step fails and asks you to trust it in Settings first.
