@@ -8,6 +8,7 @@ import {
   type PrWatchStopReason,
   type SessionActivePrWatch,
 } from "../../../shared/prWatch";
+import { parseSyntheticGithubPrId } from "../../../shared/types/prs";
 import type { Logger } from "../logging/logger";
 import type { AdeDb, SqlValue } from "../state/kvDb";
 import { getErrorMessage, nowIso } from "../shared/utils";
@@ -102,7 +103,9 @@ export function prChatWatchSummary(
     watchId: record.id,
     prId: record.prId,
     sessionId: record.sessionId,
-    githubPrNumber: extras.githubPrNumber,
+    // A watch on a PR with no row here (its lane is on another machine) names
+    // the PR by its `gh:` id, which carries the number.
+    githubPrNumber: extras.githubPrNumber ?? parseSyntheticGithubPrId(record.prId)?.githubPrNumber ?? null,
     mode: record.mode,
     armedBy: record.armedBy,
     status: record.stoppedAt ? "stopped" : "active",
@@ -192,7 +195,7 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
     for (const row of rows) {
       const existing = bySession.get(row.session_id);
       // A watch on a PR with no row here (`gh:owner/repo#n`) carries its number in the id.
-      const githubPrNumber = row.github_pr_number ?? (Number(/^gh:.+#(\d+)$/.exec(row.pr_id)?.[1]) || null);
+      const githubPrNumber = row.github_pr_number ?? parseSyntheticGithubPrId(row.pr_id)?.githubPrNumber ?? null;
       if (existing) existing.count += 1;
       else bySession.set(row.session_id, { startedAt: row.started_at, githubPrNumber, count: 1 });
     }
