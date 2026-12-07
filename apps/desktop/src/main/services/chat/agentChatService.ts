@@ -43452,7 +43452,13 @@ export function createAgentChatService(args: {
               // runtime holds (`AcpSession.close`).
               stray.backgroundWork?.dispose();
               stray.backgroundWork = null;
-              void stray.session.close("replaced by a newer runtime").catch(() => undefined);
+              void stray.session.close("replaced by a newer runtime").catch((error) => {
+                logger.warn("agent_chat.acp_close_failed", {
+                  sessionId: managed.session.id,
+                  provider,
+                  error: getErrorMessage(error),
+                });
+              });
             }
           }
           managed.runtime = runtime;
