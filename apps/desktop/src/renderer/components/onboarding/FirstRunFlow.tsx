@@ -19,7 +19,7 @@ import {
 } from "../../../shared/types";
 import { ONBOARDING_CHAT_WINDOW_DAYS, ONBOARDING_CHAT_WINDOW_MS } from "../../../shared/onboardingChatWindow";
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
-import { ADE_MOBILE_TESTFLIGHT_URL } from "../../../shared/productLinks";
+import { DAEX_IPHONE_APP_URL } from "../../../shared/productLinks";
 import { extractError, relativeWhen } from "../../lib/format";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { RECENT_PROJECTS_CHANGED_EVENT } from "../../lib/recentProjectsEvents";
@@ -760,7 +760,7 @@ function DevicesStrip({ onExpandQr }: { onExpandQr: () => void }) {
           title="Show larger"
           onClick={onExpandQr}
         >
-          <AdeQrCode value={ADE_MOBILE_TESTFLIGHT_URL} title={PHONE_QR_TITLE} size={58} />
+          <AdeQrCode value={DAEX_IPHONE_APP_URL} title={PHONE_QR_TITLE} size={58} />
           <span className="ade-fr-qr-zoom" aria-hidden="true">
             <ArrowsOut size={11} weight="bold" />
           </span>
@@ -825,7 +825,7 @@ function PhoneQrLightbox({
           <X size={13} weight="bold" />
         </button>
         <span className="ade-fr-qr-big">
-          <AdeQrCode value={ADE_MOBILE_TESTFLIGHT_URL} title={PHONE_QR_TITLE} size={196} />
+          <AdeQrCode value={DAEX_IPHONE_APP_URL} title={PHONE_QR_TITLE} size={196} />
         </span>
         <span className="ade-fr-qr-caption">
           <span className="ade-fr-device-title">{BRAND.NAME} for iPhone</span>

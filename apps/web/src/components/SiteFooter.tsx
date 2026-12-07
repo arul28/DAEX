@@ -51,9 +51,9 @@ export function SiteFooter() {
                 <button type="button" className="focus-ring w-fit rounded-md text-left text-muted-fg hover:text-fg" onClick={() => openInstall("windows")} data-ade-analytics-cta={MARKETING_CTA_LABELS.DOWNLOAD_WINDOWS} data-ade-analytics-position={MARKETING_CTA_POSITIONS.FOOTER}>
                   Download for Windows
                 </button>
-                <a className="focus-ring w-fit rounded-md text-muted-fg hover:text-fg" href={LINKS.testflight} data-ade-analytics-feature={MARKETING_FEATURES.DOWNLOAD_IOS} data-ade-analytics-cta={MARKETING_CTA_LABELS.DOWNLOAD_IOS} data-ade-analytics-position={MARKETING_CTA_POSITIONS.FOOTER} target="_blank" rel="noreferrer">
-                  Download for iOS
-                </a>
+                <Link className="focus-ring w-fit rounded-md text-muted-fg hover:text-fg" to={LINKS.ios} data-ade-analytics-feature={MARKETING_FEATURES.DOWNLOAD_IOS} data-ade-analytics-cta={MARKETING_CTA_LABELS.DOWNLOAD_IOS} data-ade-analytics-position={MARKETING_CTA_POSITIONS.FOOTER}>
+                  Download for iPhone
+                </Link>
                 <Link className="focus-ring w-fit rounded-md text-muted-fg hover:text-fg" to="/pricing" data-ade-analytics-feature={MARKETING_FEATURES.VIEW_PRICING}>
                   Pricing
                 </Link>

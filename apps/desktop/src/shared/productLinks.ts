@@ -4,4 +4,6 @@
 export const ADE_GITHUB_URL = "https://github.com/arul28/DAEX";
 export const ADE_WINDOWS_SUPPORT_DOC_URL =
   `${ADE_GITHUB_URL}/blob/main/docs/development/windows-support.md`;
-export const ADE_MOBILE_TESTFLIGHT_URL = "https://testflight.apple.com/join/ZSdJGKPy";
+// The iPhone app's page: the App Store app first, then DAEX Beta on TestFlight
+// (apps/web/src/app/pages/IosPage.tsx). Link here, never to a store directly.
+export const DAEX_IPHONE_APP_URL = "https://daex.dev/ios";

@@ -12,7 +12,7 @@
   <a href="https://daex.dev/download/mac-arm64">macOS</a> ·
   <a href="https://daex.dev/download/windows">Windows</a> ·
   <a href="https://daex.dev/docs/getting-started/linux">Linux</a> ·
-  <a href="https://testflight.apple.com/join/ZSdJGKPy">iOS</a> ·
+  <a href="https://daex.dev/ios">iOS</a> ·
   <a href="#daex-beta">Beta</a> ·
   <a href="https://app.ade-app.dev">Web</a> ·
   <a href="https://daex.dev/docs">Docs</a> ·
@@ -63,7 +63,7 @@ It's also a full dev environment: git worktrees, a code editor, pull requests, a
 
 ## Get started
 
-**No computer?** Go to [app.ade-app.dev](https://app.ade-app.dev) or get the [iOS app](https://testflight.apple.com/join/ZSdJGKPy), sign in, and pick **DAEX Cloud** under **Run on**. You can skip the rest of this section.
+**No computer?** Go to [app.ade-app.dev](https://app.ade-app.dev) or get the [iPhone app](https://daex.dev/ios), sign in, and pick **DAEX Cloud** under **Run on**. You can skip the rest of this section.
 
 **1. Install it.** This installs DAEX's background service (the "Brain") and the `daex` command. It also asks whether you want the desktop app.
 
@@ -89,7 +89,7 @@ Your account is what links your machines. Run `daex connect` on each one you wan
 
 You can skip the account. DAEX still works on that one machine, but you can't reach it from anywhere else.
 
-**3. Open a client.** Open the desktop app, go to [app.ade-app.dev](https://app.ade-app.dev), or get the [iOS app](https://testflight.apple.com/join/ZSdJGKPy). Your machines and DAEX Cloud are already there.
+**3. Open a client.** Open the desktop app, go to [app.ade-app.dev](https://app.ade-app.dev), or get the [iPhone app](https://daex.dev/ios). Your machines and DAEX Cloud are already there.
 
 **4. Open a repo and go.** Open a git repository, make a lane (a git worktree for one task), and ask for a small change. The [quickstart](https://daex.dev/docs/quickstart) walks through it.
 
@@ -113,7 +113,7 @@ More: [AI providers](https://daex.dev/docs/configuration/ai-providers).
 | Desktop app | macOS 13+, Windows 10/11 x64, Linux x64 and arm64 (AppImage or `.deb`) |
 | `daex` CLI | macOS, Linux, Windows |
 | Web | Any browser, at [app.ade-app.dev](https://app.ade-app.dev) |
-| Phone | iOS on [TestFlight](https://testflight.apple.com/join/ZSdJGKPy). App Store and Android coming soon. |
+| Phone | iPhone, on the [App Store](https://daex.dev/ios). Android coming soon. |
 | Brain only | Linux (x64, arm64), plus everything above |
 | DAEX Cloud | Every account. One Linux computer per cloud lane, run by DAEX |
 
@@ -126,7 +126,7 @@ Want the newest work first? DAEX Beta is built automatically from `main`, so fix
 | | |
 | --- | --- |
 | Desktop | **Settings › General › Update track › Beta**. Same install and data, orange icon. Switch back to Stable any time. |
-| iPhone | Join [DAEX Beta on TestFlight](https://testflight.apple.com/join/SsxDjqbF). A separate app with an orange icon, installed beside the normal one. |
+| iPhone | Pick **DAEX Beta** on [daex.dev/ios](https://daex.dev/ios). A separate TestFlight app with an orange icon, installed beside the normal one. |
 | Web | No separate beta: [app.ade-app.dev](https://app.ade-app.dev) updates minutes after a change merges. |
 
 More: [DAEX Beta docs](https://daex.dev/docs/getting-started/daex-beta).
