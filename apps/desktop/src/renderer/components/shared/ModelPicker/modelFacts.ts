@@ -159,7 +159,9 @@ export function reasoningEffortLabel(effort: string | null, model?: ModelDescrip
  * The line can then be empty; the row keeps its height either way.
  */
 export function modelDetailLine(model: ModelDescriptor, options?: { omitProvider?: boolean; omitContext?: boolean }): string {
-  const parts: string[] = [];
+  // A Copilot custom model leads with who supplies it, so it never reads as
+  // Copilot's own model of the same name and a narrow row still shows it.
+  const parts: string[] = model.family === "github-copilot" && model.copilotCustomSource ? [model.copilotCustomSource] : [];
   const family = providerLabel(model.family);
   const sub = subProviderLabel(model);
   const distinctSub = sub && sub.toLowerCase() !== family.toLowerCase() ? sub : null;
@@ -171,9 +173,6 @@ export function modelDetailLine(model: ModelDescriptor, options?: { omitProvider
   } else {
     parts.push(distinctSub ? `${family} · ${distinctSub}` : family);
   }
-  // A Copilot custom model names who supplies it, so it never reads as
-  // Copilot's own model of the same name.
-  if (model.family === "github-copilot" && model.copilotCustomSource) parts.push(model.copilotCustomSource);
   const context = options?.omitContext ? null : formatContextWindow(model.contextWindow);
   if (context) parts.push(context);
   // Copilot's own picker group and price band, in its words.

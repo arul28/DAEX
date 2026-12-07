@@ -1896,6 +1896,59 @@ function browserMockFlag(name: string): boolean {
   }
 }
 
+/**
+ * `?mockCopilotModels`: a Copilot model list with Copilot's own GPT-5.5 and
+ * an organization's custom model of the same name, so the picker's
+ * custom-model source can be seen in the preview.
+ */
+function browserMockCopilotModelCatalog() {
+  const row = (runtimeModelId: string, displayName: string, extra: Record<string, unknown> = {}) => ({
+    id: `github-copilot/${runtimeModelId}`,
+    runtimeModelId,
+    modelId: `github-copilot/${runtimeModelId}`,
+    provider: "copilot",
+    providerKey: "github-copilot",
+    providerId: "github-copilot",
+    providerName: "GitHub Copilot",
+    groupKey: "copilot",
+    displayName,
+    description: null,
+    isDefault: runtimeModelId === "auto",
+    family: "github-copilot",
+    supportsReasoning: false,
+    supportsTools: true,
+    contextWindow: 128_000,
+    color: "#8250df",
+    isAvailable: true,
+    connected: true,
+    requiresConfiguration: false,
+    sourceRuntime: "copilot",
+    ...extra,
+  });
+  return {
+    fetchedAt: new Date().toISOString(),
+    groups: [{
+      key: "copilot",
+      displayName: "GitHub Copilot",
+      providers: [{
+        key: "github-copilot",
+        displayName: "GitHub Copilot",
+        badgeColor: "#8250df",
+        modelCount: 3,
+        subsections: [{
+          key: "default",
+          label: "GitHub Copilot",
+          models: [
+            row("auto", "Auto"),
+            row("gpt-5.5", "GPT-5.5", { copilotCategory: "versatile", costTier: "high" }),
+            row("contoso-gpt-5.5", "GPT-5.5", { copilotCategory: "versatile", copilotCustomSource: "Contoso · Azure OpenAI" }),
+          ],
+        }],
+      }],
+    }],
+  };
+}
+
 function browserMockParam(name: string): string | null {
   try {
     return new URLSearchParams(window.location.search).get(name);
@@ -10899,7 +10952,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       dismissPendingInput: resolvedArg(undefined),
       launchDefaults: resolvedArg(null),
       models: resolvedArg([]),
-      modelCatalog: resolvedArg({ groups: [], fetchedAt: new Date(0).toISOString() }),
+      modelCatalog: async () => (browserMockFlag("mockCopilotModels")
+        ? browserMockCopilotModelCatalog()
+        : { groups: [], fetchedAt: new Date(0).toISOString() }),
       archive: resolvedArg(undefined),
       unarchive: resolvedArg(undefined),
       delete: resolvedArg(undefined),

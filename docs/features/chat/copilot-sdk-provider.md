@@ -227,9 +227,9 @@ renderer or iOS.
   notice last). Each row's line names its group and `modelPickerPriceCategory`
   band ("Low cost" … "Very high cost"), and a retiring model carries a
   "Retiring" pill with GitHub's notice. An enterprise or organization custom
-  model (runtime 1.0.121+ `customModel`) also names who supplies it, its owner
-  and upstream provider ("Contoso · Azure OpenAI"), so it never reads as
-  Copilot's own model of the same name (`copilotModelsDiscovery.ts`,
+  model (runtime 1.0.121+ `customModel`) starts its line with who supplies it,
+  its owner and upstream provider ("Contoso · Azure OpenAI"), so it never reads
+  as Copilot's own model of the same name, even where the line is cut (`copilotModelsDiscovery.ts`,
   `withCopilotCatalogOrder`). The phone keeps the same order and says the same
   facts under the name (`workCopilotModelFacts`). The saved list is served
   only for the Copilot login it was read under (cache v5 `login`).
