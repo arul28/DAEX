@@ -16,6 +16,8 @@
 	<array>
 		<string>applinks:ade-app.dev</string>
 		<string>applinks:daex.dev</string>
+		<string>appclips:ade-app.dev</string>
+		<string>appclips:daex.dev</string>
 		<string>webcredentials:clerk.ade-app.dev</string>
 	</array>
 	<key>com.apple.security.application-groups</key>
