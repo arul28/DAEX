@@ -6,6 +6,7 @@ import {
   normalizeChatContextAttachments,
   removeChatContextAttachment,
 } from "./chatContextAttachments";
+import { formatBrowserPaneContextForPrompt } from "./browserTabMention";
 import type { AgentChatContextAttachment, AgentChatGitHubIssueContextAttachment, AgentChatLinearIssueContextAttachment, LaneGitHubIssue, LaneLinearIssue } from "./types";
 
 const SAMPLE_ISSUE: LaneLinearIssue = {
@@ -129,5 +130,18 @@ describe("chatContextAttachments", () => {
     expect(prompt).toContain("ade/app#42");
     expect(prompt).toContain("&lt;script&gt;");
     expect(prompt).not.toContain("<script>");
+  });
+
+  it("redacts credentials, sensitive query params, and fragments in browser pane context URLs", () => {
+    const context = formatBrowserPaneContextForPrompt({
+      tabId: "tab-1",
+      title: "Flight search",
+      url: "https://user:password-proof@flights.example.test/?token=secret-proof&reset_token=reset-proof&X-Amz-Signature=signed-proof&code=oauth-proof&sid=session-proof&search=Paris#access_token=fragment-proof",
+    });
+
+    expect(context).toContain(
+      "https://flights.example.test/?token=%5Bredacted+by+DAEX%5D&reset_token=%5Bredacted+by+DAEX%5D&X-Amz-Signature=%5Bredacted+by+DAEX%5D&code=%5Bredacted+by+DAEX%5D&sid=%5Bredacted+by+DAEX%5D&search=Paris",
+    );
+    expect(context).not.toMatch(/password-proof|secret-proof|reset-proof|signed-proof|oauth-proof|session-proof|fragment-proof/);
   });
 });

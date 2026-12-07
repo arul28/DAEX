@@ -5,11 +5,13 @@ import type {
   AgentChatPersonalProfile,
   AgentChatSessionSummary,
   PersonalChatAction,
+  PersonalChatCallOptions,
   PersonalChatCallResponse,
   PersonalChatCapabilities,
   RuntimeActivityCounts,
   RuntimeUpdateImpact,
 } from "../../../../desktop/src/shared/types";
+import { nonUserConsentCardBlockReason, withRespondToInputAttribution } from "./chatIngressGuards";
 import { PERSONAL_CHAT_ACTIONS } from "../../../../desktop/src/shared/types";
 import { readRuntimeBusyFacts, summarizeRuntimeActivity, summarizeRuntimeUpdateImpact } from "../runtime/runtimeWorkSummary";
 import type { CloudBusyFacts } from "../power/cloudKeepAwake";
@@ -98,18 +100,21 @@ function requiredBoolean(value: unknown, label: string): boolean {
 }
 
 /**
- * `personalChats.call` is an untrusted edge, so it never answers a card only
- * the user may answer (the Mac Desktop input lease, the Windows shared seat).
- * A personal chat has no lane and so never raises one; this keeps it that way.
+ * `personalChats.call` is an untrusted edge unless the transport verified the
+ * caller as the person's own client (`caller.userClient === true`). Anyone else
+ * (embedders, agents, terminals, viewers) is refused on cards only the user may
+ * answer (Mac Desktop lease, shared seat, DAEX Cloud approvals, secrets,
+ * integrations, MCP servers, settings).
  */
 function refuseUserOnlyConsentCard(
   service: { isUserOnlyPendingInput?: (args: { sessionId: string; itemId: string }) => boolean },
+  sessionId: string,
   args: ObjectArgs,
+  userClient: boolean,
 ): void {
-  const itemId = typeof args.itemId === "string" ? args.itemId.trim() : "";
-  if (itemId && service.isUserOnlyPendingInput?.({ sessionId: readSessionId(args), itemId })) {
-    throw new Error(USER_ONLY_CONSENT_CARD_REFUSAL);
-  }
+  const blocked = nonUserConsentCardBlockReason(service, sessionId, args, userClient);
+  if (blocked === "missing_item_id") throw new Error("itemId is required.");
+  if (blocked === "user_only") throw new Error(USER_ONLY_CONSENT_CARD_REFUSAL);
 }
 
 /**
@@ -310,11 +315,16 @@ export class PersonalChatScope {
   async call(
     actionValue: unknown,
     argsValue: unknown,
-    signal?: AbortSignal,
+    signalOrOptions?: AbortSignal | PersonalChatCallOptions,
   ): Promise<PersonalChatCallResponse> {
     if (!isPersonalChatAction(actionValue)) {
       throw new Error(`Unsupported personal chat action: ${String(actionValue ?? "")}.`);
     }
+    const signal = signalOrOptions && "aborted" in signalOrOptions ? signalOrOptions : signalOrOptions?.signal;
+    // An embedded runtime never serves the DAEX desktop app, so it never grants
+    // user-client privilege on consent cards regardless of caller flags.
+    const verifiedUserClient = this.options.runtimeProfile !== "embedded"
+      && Boolean(signalOrOptions && !("aborted" in signalOrOptions) && signalOrOptions.userClient === true);
     const action = actionValue;
     const args = asObject(argsValue);
     const runtime = await this.getRuntime();
@@ -606,17 +616,21 @@ export class PersonalChatScope {
         await this.requirePersonalSession(service, readSessionId(args));
         result = await service.resolveUnprocessedMessage(args as never);
         break;
-      case "respondToInput":
+      case "respondToInput": {
         if (args.planAction != null) throw new Error("Plan handoff is available for project chats only.");
-        await this.requirePersonalSession(service, readSessionId(args));
-        refuseUserOnlyConsentCard(service, args);
-        result = await service.respondToInput(args as never);
+        const sessionId = readSessionId(args);
+        await this.requirePersonalSession(service, sessionId);
+        refuseUserOnlyConsentCard(service, sessionId, args, verifiedUserClient);
+        result = await service.respondToInput(withRespondToInputAttribution(args, verifiedUserClient) as never);
         break;
-      case "approve":
-        await this.requirePersonalSession(service, readSessionId(args));
-        refuseUserOnlyConsentCard(service, args);
+      }
+      case "approve": {
+        const sessionId = readSessionId(args);
+        await this.requirePersonalSession(service, sessionId);
+        refuseUserOnlyConsentCard(service, sessionId, args, verifiedUserClient);
         result = await service.approveToolUse(args as never);
         break;
+      }
       case "pendingInputs": {
         // Read-only, and the answer path's mirror: a host that reloads its UI
         // asks what is still waiting rather than inferring it from events it no

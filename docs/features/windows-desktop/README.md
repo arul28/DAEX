@@ -126,7 +126,9 @@ Don't allow card in the calling chat; the answer is the consent.
 - Only a trusted user client (desktop, phone, web) can answer it. Agent callers
   (session-bound, an unbound shell, the CTO's approve tool) are refused by
   `chat.respondToInput` and `chat.approveToolUse` (`policyDenied`,
-  `isUserOnlyConsentCard`); `personalChats.call` never answers one either.
+  `isUserOnlyConsentCard`), and non-user, embedded, or read-only callers are
+  refused on scout (`bots.call`) and personal chat (`personalChats.call`)
+  ingress too.
 - The card is withdrawn after about 170 s, before the caller's 180 s wait ends,
   so a late Allow cannot start an orphan seat
   (`WINDOWS_DESKTOP_CONSENT_REQUIRED`). Same code if a private screen started

@@ -241,7 +241,11 @@ CTO's own model when none), in the person's time zone: every 6 turns when at
 least 12,000 uncovered characters exist, and forced on every fresh thread. One
 update per chat at a time; at most 4 helper calls of 40,000 chars per run; the
 story only moves forward (`coveredThrough`). An answer must look like a story
-(`acceptCtoStoryAnswer`) or it is dropped and that chat waits 10 minutes. An
+(`acceptCtoStoryAnswer`): it starts at a story heading (a short neutral lead-in
+is dropped), carries no refusal or apology, no echoed prompt tag or
+`<system-reminder>`, and keeps at least 35% of the previous story's length. A
+rejected answer is asked for once more; a second one keeps the old story and
+that chat waits 10 minutes. An
 unreadable `story.json` stops updates (`cto.story_unreadable`) rather than being
 overwritten.
 
@@ -268,9 +272,26 @@ and Settings › Memory › Archive. Every UI call carries the home's pin.
 
 ### `readHistory`
 
-`readHistory({ query?, before?, limit? })` reads every CTO session of the project:
-paged newest first, or every-word search with neighbouring messages. Limit 20
-(max 50).
+`readHistory({ query?, before?, limit?, id? })` reads every CTO session of the
+project: paged newest first, or every-word search with neighbouring messages.
+Limit 20 (max 50). Page entries are cut to about 600 characters; each carries an
+`id` (`<session>@<byte offset>`) and `truncated: true` when cut, and
+`readHistory({ id })` returns that one message in full (up to 200,000 chars).
+It is always rebuilt from the transcript where it lies, so a streamed message
+split at a budget edge comes back whole, and an id naming one of its fragments
+finds the message by its identity. A message whose turn runs on for more than
+64 MB after it comes back as the cached copy with `truncated: true`; an id past
+the transcript's end returns nothing.
+
+`getChatTranscript` pages a chat back to its first message: each answer carries
+`nextBefore` (a byte cursor; null at the start), passed back as `before`. A
+child's report cut at 3,500 characters names the read that returns its whole
+final turn (`daex chat read <id> --limit 10 --max-chars 120000`, or
+`getChatTranscript` with limit 10 and maxChars 120000).
+
+`watchPullRequest` takes any open PR of this project's repository by number or
+URL, including one whose lane is on another machine; that watch reads GitHub by
+the PR's `gh:` id ([PR Watch](../pull-requests/README.md#pr-watch--ship-waking-the-chat)).
 
 ### Where the identity is stored
 
@@ -322,6 +343,19 @@ when it can't, the chain moves down (`runPendingUsageLimitMove`, and the pill's
 Continue on <account>). The CTO is never handed off as a new chat
 (`handOffUsageLimitChat` refuses `cto`); with no chain it waits for the reset.
 
+- **What the scout knows:** each provider thread carries a fallback line
+  (`buildScoutFallbackChainLine`, staged as the `fallback` turn section
+  before the running-model line): the chain when there is one, else a
+  one-time notice telling the scout to say once that a usage limit stops it
+  and to suggest one to three backups built only from signed-in providers
+  (`daex providers status`, `daex chat models`, limited to the allowed
+  providers). `daex chat fallback show --text` reads the chain fresh. The
+  notice is write-once per scout: the onboarding marker `fallback_notice`
+  (`CTO_FALLBACK_NOTICE_ONBOARDING_STEP`) is set when a turn in which the
+  scout wrote words to the person with the notice out completes; a quiet wake
+  leaves it pending in the thread, and a failed, interrupted or usage-limited
+  turn re-arms it. After that the line is a plain fact the scout raises only when
+  asked.
 - **Steps** must be on `CTO_LIVE_REDIRECT_PROVIDERS`: refused on save
   (`fallbackStepProviderRefusal`), skipped at run time, filtered in the editor
   (`allowedStepProviders` on the chain view).
@@ -460,6 +494,12 @@ the account (`accountLabel`, from the cached usage snapshot).
 check-in tells the person only a result they have not heard or what they must
 do, and otherwise ends with `noReply`. Nothing cancels it when the chat finishes
 early. A finished child reports as one line (title, provider, outcome, PR).
+
+`sendChatMessage` delivers like `chat.messageSession` with kind `auto`: an idle
+chat starts a turn, and a chat mid-turn takes the message as a steer (or queues
+it where the provider cannot steer) instead of refusing it, so a busy child no
+longer reads as a failed turn. The result's `delivery` says which (`sent`,
+`delivered`, `queued`).
 
 A message the CTO sends to a chat (`sendChatMessage`, `steerChat`, the first
 message of `spawnChat`, on any machine) carries `metadata.sentBy = { kind:

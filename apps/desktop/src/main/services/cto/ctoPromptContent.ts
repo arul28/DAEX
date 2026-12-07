@@ -1,4 +1,10 @@
 import { CTO_TOOL_PACK_NAMES, CTO_TOOL_PACK_SCOPES } from "../ai/tools/ctoToolPacks";
+import {
+  describeFallbackChain,
+  fallbackProviderListText,
+  type AgentChatFallbackChain,
+  type AgentChatFallbackChainState,
+} from "../../../shared/chatFallbackChain";
 
 /**
  * Onboarding step id that records the CTO's opening turn. Not a user-facing
@@ -21,6 +27,46 @@ export const CTO_INTRO_PROMPT = [
   "Then look at the project and give me at most three bullets on what you actually see (lanes, open PRs, anything blocked) and what you would look at first.",
   "No headings, no ids, no closing offer.",
 ].join(" ");
+
+/**
+ * Onboarding step id that records that a scout with no fallback chain was
+ * told to say so once. Like `CTO_INTRO_ONBOARDING_STEP` it rides the
+ * per-scout onboarding list as a write-once marker: set at the end of the
+ * turn in which the scout replied to the person with the notice out, so it
+ * raises it once, not every thread.
+ */
+export const CTO_FALLBACK_NOTICE_ONBOARDING_STEP = "fallback_notice";
+
+/**
+ * The scout's fallback-chain line, staged once per provider thread beside the
+ * running-model line. With a chain it says what the chain is. With none it is
+ * the one-time notice (`noticeDue`) or, once told, a plain fact the scout can
+ * answer from without raising it again.
+ */
+export function buildScoutFallbackChainLine(args: {
+  chain: AgentChatFallbackChain | null | undefined;
+  state: AgentChatFallbackChainState | null | undefined;
+  noticeDue: boolean;
+  /** The only providers a step may run on (`fallbackAllowedStepProviders`); null for any. */
+  allowedProviders: readonly string[] | null;
+}): string {
+  const read = "`daex chat fallback show --text` reads it fresh.";
+  if (args.chain?.steps.length) {
+    return `- Your fallback chain: ${describeFallbackChain(args.chain, args.state).join(" ")} ${read}`;
+  }
+  if (!args.noticeDue) {
+    return `- You have no fallback chain; you already raised it once, so mention it again only if the person asks. ${read}`;
+  }
+  return [
+    "- You have no fallback chain, so a usage limit or a failed turn stops you until the person steps in.",
+    "Tell them once, in your next reply to them (if DAEX woke you and they wrote nothing, in your reply to their next message): one sentence on that, then suggest a chain of one to three backups.",
+    "Build it only from models they are signed in to: `daex providers status --text` lists the signed-in providers, `daex chat models --provider <p> --text` each one's models.",
+    ...(args.allowedProviders?.length ? [`Steps may run only on ${fallbackProviderListText(args.allowedProviders)}.`] : []),
+    "Leave out the model you run on now, and make the first backup another provider when one is signed in, so one provider's limit does not stop the whole chain.",
+    "They set it in your settings under Fallback chain, or you set it when they say yes (`daex chat fallback set --step <modelId> --text`).",
+    "Raise it this once; DAEX will not remind you again.",
+  ].join(" ");
+}
 
 export function buildCtoCapabilityManifest(): string {
   return [

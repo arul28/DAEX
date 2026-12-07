@@ -7,6 +7,18 @@
  */
 export const CHILD_REPORT_MAX_CHARS = 3_500;
 
+/**
+ * The line in front of a cut report. The report joins every assistant message
+ * of the child's last turn (text before and after its tool calls), which the
+ * transcript keeps as separate entries, so the read it names takes the newest
+ * entries with a cap high enough for all of them: a plain `chat read` stops at
+ * 8,000 characters and would cut the same reply again.
+ */
+export function childReportCutNote(childSessionId: string): string {
+  return `[The start of this reply was cut. Read all of it (its turn's newest messages) with: daex chat read ${childSessionId} --limit 10 --max-chars 120000`
+    + ` (or getChatTranscript with sessionId ${childSessionId}, limit 10, maxChars 120000)]`;
+}
+
 const FENCE_LINE = /^\s{0,3}(`{3,}|~{3,})(.*)$/;
 /** The longest info string kept on a reopened fence ("ts", "python title=x"). */
 const MAX_FENCE_INFO = 40;
@@ -98,7 +110,7 @@ export function boundChildReport(
   if (kept.length === 1 && kept[0]!.length > maxChars) kept[0] = `…${kept[0]!.slice(-(maxChars - 1))}`;
   if (opener) kept.unshift(opener);
   return [
-    `[The start of this reply was cut. Read all of it with: ade chat read ${options.childSessionId}]`,
+    childReportCutNote(options.childSessionId),
     ...kept,
   ].join("\n");
 }

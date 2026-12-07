@@ -680,6 +680,44 @@ describe("acp chat runtime", () => {
       .toContain("second");
   });
 
+  // A second send while the first turn's agent starts: during the process
+  // start (`session/new`), or after the runtime is registered while its setup
+  // (`set_config_option`) runs. It once opened a second session or took the
+  // turn first, and the first message failed as "Turn already active".
+  it.each([
+    ["the agent's session opens", "session/new", { result: { sessionId: "acp-session-1" } }],
+    ["the registered runtime's setup runs", "session/set_config_option", { result: {} }],
+  ] as const)("runs a message sent while %s after the first turn, losing neither", async (_label, method, answer) => {
+    const harness = await openAcpHarness({ provider: "qwen", model: "qwen3.7-plus", modelId: "qwen/qwen3.7-plus" });
+    let releaseStart: (() => void) | null = null;
+    harness.agent.on(method, async () => {
+      if (!releaseStart) await new Promise<void>((resolve) => { releaseStart = resolve; });
+      return answer;
+    });
+    scriptPrompt(harness.agent, []);
+
+    void harness.service.sendMessage({ sessionId: harness.session.id, text: "first" });
+    await vi.waitFor(() => { expect(releaseStart).not.toBeNull(); });
+    void harness.service.sendMessage({ sessionId: harness.session.id, text: "second" });
+    // The send waits for the shown turn's start; one that slipped past it
+    // joins the start instead (`agent_chat.acp_runtime_start_joined`).
+    await vi.waitFor(() => {
+      expect(harness.logger.info).toHaveBeenCalledWith("agent_chat.send_waits_for_turn_start", expect.anything());
+    });
+
+    releaseStart!();
+    await vi.waitFor(() => { expect(eventsOfType(harness, "done")).toHaveLength(2); });
+    expect(eventsOfType(harness, "done").map((event) => event.status)).toEqual(["completed", "completed"]);
+    expect(eventsOfType(harness, "error")).toEqual([]);
+    expect(harness.agent.received.filter((entry) => entry.method === "session/new")).toHaveLength(1);
+    const prompts = harness.agent.received
+      .filter((entry) => entry.method === "session/prompt")
+      .map((entry) => JSON.stringify(entry.params));
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]).toContain("first");
+    expect(prompts[1]).toContain("second");
+  });
+
   it("reopens an ACP runtime when permission mode changes during a turn", async () => {
     const harness = await openAcpHarness({
       provider: "grok",

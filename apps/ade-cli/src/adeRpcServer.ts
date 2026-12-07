@@ -10,7 +10,13 @@ import { BUILT_IN_BROWSER_MESSAGES_METHODS } from "../../desktop/src/shared/type
 import { CHAT_HAS_NO_PROOF_YET } from "../../desktop/src/shared/proofProvenance";
 import { resolveCurrentCliEntry } from "./lib/cliDelegation";
 import { DEMO_STEP_MAX_CHARS, RECORDING_MAX_MS, parseDemoStepFocus } from "../../desktop/src/shared/demoVideo/demoContract";
-import { CLOUD_SELF_APPROVED_ACTIONS, cloudDomainEnabled } from "../../desktop/src/shared/adeCloud";
+import {
+  CLOUD_APPROVED_ACTIONS,
+  cloudDomainEnabled,
+  isMachineLocalCloudSelfApprovedAction,
+} from "../../desktop/src/shared/adeCloud";
+import { isVerifiedAdeMcpWriteRunCaller, stampCloudApprovalArgs } from "./services/account/cloudApprovalStamp";
+import { withRespondToInputAttribution } from "./services/personalChats/chatIngressGuards";
 import { CLOUD_PHONE_SPEND_ACTIONS as CLOUD_PHONE_SPEND_ACTION_NAMES } from "../../desktop/src/shared/cloudPhone";
 import { createDemoEngineSet } from "../../desktop/src/main/services/demoVideo/demoEngines";
 import { localLinkOwnership } from "./services/projects/localLinkOwnership";
@@ -442,15 +448,12 @@ const ADE_MCP_PERSON_SECRET_ACTIONS: ReadonlySet<string> = new Set([
  * connection (`isRunningRemoteRun`).
  */
 function isVerifiedAdeMcpWriteRun(session: SessionState, callerCtx: { chatSessionId?: string | null }): boolean {
-  const stampedChatSessionId = stampedChatSessionIdOf(session, callerCtx);
-  const callerPid = Number(/:(\d+)$/.exec(session.identity.callerId ?? "")?.[1] ?? Number.NaN);
-  const claimedConnection = asOptionalTrimmedString(session.identity.remoteMcpConnectionId);
-  return !stampedChatSessionId
-    && Boolean(claimedConnection)
-    && callerHasRoleAtLeast(session.identity.role, "cto")
-    && isSyntheticCallerId(session.identity.callerId)
-    && Number.isInteger(callerPid)
-    && isRunningRemoteRun(callerPid, claimedConnection);
+  return isVerifiedAdeMcpWriteRunCaller({
+    chatSessionId: stampedChatSessionIdOf(session, callerCtx),
+    role: session.identity.role,
+    callerId: session.identity.callerId,
+    remoteMcpConnectionId: session.identity.remoteMcpConnectionId,
+  });
 }
 
 /** The chat a caller runs in, from its resolved context or its session stamp; null for none. */
@@ -4440,23 +4443,7 @@ const CLOUD_PHONE_CHAT_ACTIONS: ReadonlySet<string> = new Set(["getStatus", "sto
  */
 const SESSION_TOOL_HOLD_DOMAINS: ReadonlySet<string> = new Set(["ios_simulator", "android_emulator", "mac_desktop"]);
 
-/**
- * The `cloud` actions that spend money or delete something. The RPC server
- * stamps who is asking on them (see runTool), and each asks for approval
- * unless a person's own client is asking.
- */
-const CLOUD_APPROVED_ACTIONS = new Set([
-  ...CLOUD_SELF_APPROVED_ACTIONS,
-  "lane_launch_cancel",
-  // Grows this computer's disk, up to its size's maximum (Pricing v2: no plan disk).
-  "grow_disk",
-  // The card goes to the stamped chat, never one the caller names.
-  "tier_request",
-  // A Sponsored pick goes to the stamped chat too; an unwatched caller gets none.
-  "recommend",
-  // A launch's approval link and starting chat go only to who started it.
-  "lane_launch_status",
-]);
+// `CLOUD_APPROVED_ACTIONS` is shared with `machineAccountActions.ts` (`shared/adeCloud.ts`).
 
 /**
  * In-process only: maps a `createCtoActionCaller` request object to the
@@ -4555,6 +4542,16 @@ const CHAT_ACTION_SCOPE = new Map<string, "mesh" | "self">([
 const SCOPED_CHAT_ACTIONS: ReadonlySet<string> = new Set(CHAT_ACTION_SCOPE.keys());
 
 /**
+ * `self` actions the CTO thread (and a scout) may also aim at a chat it
+ * started: continuing a child's usage-limited turn is supervising it, and the
+ * CTO's own `runMachineAction` already reaches the same actions.
+ */
+const CTO_CHILD_USAGE_LIMIT_ACTIONS: ReadonlySet<string> = new Set([
+  "resumeUsageLimitNow",
+  "continueUsageLimitOnAlternate",
+]);
+
+/**
  * Chat actions whose caller the runtime stamps as `runtimeActor`: everything
  * an agent can use to create a chat, change its permissions, or start a CLI
  * agent. `startLaunch` carries its create fields under `chat.create`.
@@ -4639,6 +4636,7 @@ function scopeChatAdeActionArgs(
   action: string,
   chatArgs: Record<string, unknown>,
   domain: "chat" | "session" = "chat",
+  options: { callerIsCtoThread?: boolean } = {},
 ): Record<string, unknown> {
   const method = `run_ade_action:${domain}.${action}`;
   if (action === "armWait") {
@@ -4721,15 +4719,26 @@ function scopeChatAdeActionArgs(
   // agent may take the subagent's hand back down; otherwise it stays raised
   // (and holds the lane out of Focus) until the person opens the subagent.
   // The service only lowers a hand an agent raised, never a person's.
-  const requestedDescendantAsk = action === "clearAsk"
-    && requestedSessionId != null
+  const requestedDescendant = (): boolean => requestedSessionId != null
     && crossMachineMoveRelation(callerChatSessionId, requestedSessionId, (sessionId) =>
       runtime.agentChatService?.getChatParentSessionId?.(sessionId)
         ?? runtime.sessionService.get(sessionId)?.orchestrationParentSessionId
         ?? null) === "descendant";
+  const requestedDescendantAsk = action === "clearAsk" && requestedDescendant();
+  // The CTO (or a scout) continues a usage-limited chat it started, from its
+  // shell, as its own `runMachineAction` already can: only its descendants.
+  const requestedCtoChildUsageLimit = options.callerIsCtoThread === true
+    && CTO_CHILD_USAGE_LIMIT_ACTIONS.has(action)
+    && requestedDescendant();
   if (
     !callerChatSessionId
-    || (requestedSessionId && requestedSessionId !== callerChatSessionId && !requestedOwnedTerminal && !requestedDescendantAsk)
+    || (
+      requestedSessionId
+      && requestedSessionId !== callerChatSessionId
+      && !requestedOwnedTerminal
+      && !requestedDescendantAsk
+      && !requestedCtoChildUsageLimit
+    )
   ) {
     chatAccessDenied(method, { callerChatSessionId, requestedSessionId });
   }
@@ -6200,9 +6209,10 @@ async function runCtoOperatorBridgeTool(
     listChats: agentChatService.listSessions,
     getChatStatus: agentChatService.getSessionSummary,
     getChatTranscript: agentChatService.getChatTranscript,
+    getChatTranscriptPage: agentChatService.getChatTranscriptPage,
     createChat: async (args) => agentChatService.createSession({ ...args, runtimeActor: await bridgeActor() }),
     updateChatSession: async (args) => agentChatService.updateSession({ ...args, runtimeActor: await bridgeActor() }),
-    sendChatMessage: agentChatService.sendMessage,
+    sendChatMessage: (args) => agentChatService.messageSession({ ...args, kind: "auto" }),
     interruptChat: async (args) => {
       await agentChatService.interrupt(args);
     },
@@ -6296,6 +6306,11 @@ async function callerIsTrustedCto(runtime: AdeRuntime, session: SessionState): P
   if (!callerHasRoleAtLeast(session.identity.role, "cto")) return false;
   const chatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
   if (!chatSessionId) return !session.identity.runId && !session.identity.stepId && !session.identity.attemptId;
+  return chatIsTrustedCtoThread(runtime, chatSessionId);
+}
+
+/** The chat is the CTO thread, or a scout's (a CTO identity chat with a scout id). */
+async function chatIsTrustedCtoThread(runtime: AdeRuntime, chatSessionId: string): Promise<boolean> {
   try {
     const summary = await runtime.agentChatService?.getSessionSummary?.(chatSessionId);
     if (summary?.identityKey !== "cto") return false;
@@ -7453,9 +7468,7 @@ async function runTool(args: {
       // cross-machine scout asks once via `confirmDestructive` on its home
       // brain before calling over `CTO_REMOTE_CLIENT_NAME` (with no in-process
       // `trustedChatSessionId`).
-      const isRemoteApprovedLocalCloudAction =
-        (domain === "cloud" && action === "clear_caches")
-        || (domain === "cloud_phone" && (action === "installApp" || action === "launch" || action === "runTests"));
+      const isRemoteApprovedLocalCloudAction = isMachineLocalCloudSelfApprovedAction(domain, action);
       const remoteApprovedByScout = isRemoteApprovedLocalCloudAction
         && !trustedChatSessionId
         && isCtoRemoteClientName(session.clientName)
@@ -7475,17 +7488,11 @@ async function runTool(args: {
         ?? asOptionalTrimmedString(trustedChatSessionId)
         ?? null;
       const viaAdeMcp = isVerifiedAdeMcpWriteRun(session, callerCtx);
-      const { approval: _ignoredApproval, ...cloudArgs } = rawObjectArgs;
-      scopedObjectArgs = {
-        ...cloudArgs,
-        approval: callerIsPerson
-          ? { by: "person" }
-          : {
-              by: "agent",
-              chatSessionId: stampedChatSessionId,
-              ...(viaAdeMcp ? { viaAdeMcp: true } : {}),
-            },
-      };
+      scopedObjectArgs = stampCloudApprovalArgs(rawObjectArgs, {
+        callerIsPerson,
+        chatSessionId: stampedChatSessionId,
+        viaAdeMcp,
+      });
     }
     if ((domain === "settings" && (action === "set" || action === "reset")) || (domain === "lane" && action === "deleteTemplate")) {
       // Who asks is stamped here, never taken from the arguments. Only the
@@ -7760,11 +7767,16 @@ async function runTool(args: {
           kind: "auto",
         };
       } else {
+        const callerIsCtoThread = CTO_CHILD_USAGE_LIMIT_ACTIONS.has(action)
+          && callerSessionId != null
+          && await chatIsTrustedCtoThread(runtime, callerSessionId);
         scopedObjectArgs = scopeChatAdeActionArgs(
           runtime,
           session,
           action,
           chatArgs,
+          "chat",
+          { callerIsCtoThread },
         );
       }
     } else if (
@@ -8147,8 +8159,7 @@ async function runTool(args: {
       const actor = await callerRuntimeActor(runtime, session, isUserClient);
       scopedObjectArgs = stampChatRuntimeActor(action, scopedObjectArgs, actor);
       if (action === "respondToInput") {
-        const { unattributed: _callerSent, ...answerArgs } = scopedObjectArgs;
-        scopedObjectArgs = unattributedAnswer ? { ...answerArgs, unattributed: true } : answerArgs;
+        scopedObjectArgs = withRespondToInputAttribution(scopedObjectArgs, !unattributedAnswer);
       }
       if (action === "launchCli" && actor?.kind === "agent") {
         // A terminal agent has no chat record to clamp later, so its

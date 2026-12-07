@@ -450,22 +450,62 @@ export function cleanCtoStoryAnswer(text: string | null | undefined): string | n
 const STORY_HEADINGS = ["where things stand", "decisions and preferences", "open threads", "earlier"];
 
 /**
+ * A heading is a line of its own (`## Open threads`, `**Earlier**`,
+ * `Earlier:`), not the word inside a sentence ("can't summarize the earlier
+ * conversation").
+ */
+const STORY_HEADING_LINE = new RegExp(`^\\s*(?:#{1,6}\\s*|\\*\\*)?(?:${STORY_HEADINGS.join("|")})(?:\\*\\*)?:?\\s*$`, "im");
+/**
+ * Our own prompt's tags or a system note, copied back instead of summarized.
+ * The prompt escapes our tags in history (`escapeHistoryTags`), so a real tag
+ * here came from the prompt itself, not from a quoted message.
+ */
+const PROMPT_ECHO = /<\/?(?:previous_story|new_messages|story_so_far|conversation_history|system-reminder)\b|\(replaced by the condensed story/i;
+/** How a refusal or an apology opens: "I can't", "I'm sorry", "As an AI". */
+const REFUSAL_OPENING = /^\s*(?:i(?:'|’)?m sorry|i am sorry|sorry\b|i (?:can(?:'|’)?t|cannot|won(?:'|’)?t|will not|am unable|am not able|must decline)|i(?:'|’)?m (?:unable|not able)|unfortunately\b|as an ai\b)/i;
+/** A lead-in that talks about a blocked or withheld answer. */
+const REFUSAL_NOTE = /\bsafety (?:classifier|filter|system|policy)\b|\b(?:can(?:'|’)?t|cannot|won(?:'|’)?t) (?:reproduce|help|comply|provide|summari[sz]e)\b/i;
+/** What a refusal says it will not do: the task itself (after at most one adverb, "safely"), not something in the story. */
+const REFUSED_TASK = String.raw`(?:[a-z]+ly )?(?:help|assist|comply|summari[sz]e|provide|write|produce|reproduce|create|complete|continue|update|share|answer|respond|fulfil+|do (?:that|this))\b`;
+/**
+ * A story line that is a refusal, not news: an apology, "as an AI", or a
+ * first-person "can't / won't / unable to" aimed at the task. News that opens
+ * the same way stays: "Unfortunately CI is still red", "I can't wait for the
+ * release", "I will not merge until CI passes", "I will notify the team".
+ */
+const REFUSAL_LINE = new RegExp(
+  String.raw`^\s*(?:i(?:'|’)?m sorry\b|i am sorry\b|i must decline\b|as an ai\b|`
+  + String.raw`(?:i (?:can(?:'|’)?t|cannot|won(?:'|’)?t|will not)(?: be able to)?|i am (?:unable|not able) to|i(?:'|’)?m (?:unable|not able) to) ${REFUSED_TASK})`,
+  "i",
+);
+/** The longest lead-in ("Here is the updated story:") dropped in front of the first heading. */
+const STORY_PREAMBLE_MAX_CHARS = 160;
+
+/**
  * Whether a cleaned answer may replace the story. The story is the only
  * record of what it covers (the cursor never goes back), so an answer that
- * is not one (a refusal, "here are the new messages", a fragment) keeps the
- * old story: it must use the story's headings, and it may condense the
- * previous story but not lose most of it.
+ * is not one keeps the old story: a refusal or apology, our prompt's tags or
+ * a system note echoed back, a long lead-in before the story, no story
+ * headings, or a fragment that loses most of the previous story. A short
+ * neutral lead-in ("Here is the updated story:") is dropped.
  */
 export function acceptCtoStoryAnswer(answer: string | null, previousSummary: string | null): string | null {
   if (!answer) return null;
-  // A heading is a line of its own (`## Open threads`, `**Earlier**`,
-  // `Earlier:`), not the word inside a sentence ("can't summarize the
-  // earlier conversation").
-  const headingLine = new RegExp(`^\\s*(?:#{1,6}\\s*|\\*\\*)?(?:${STORY_HEADINGS.join("|")})(?:\\*\\*)?:?\\s*$`, "im");
-  if (!headingLine.test(answer)) return null;
+  const heading = STORY_HEADING_LINE.exec(answer);
+  if (!heading) return null;
+  const preamble = answer.slice(0, heading.index).trim();
+  if (preamble && (preamble.length > STORY_PREAMBLE_MAX_CHARS || REFUSAL_OPENING.test(preamble) || REFUSAL_NOTE.test(preamble) || PROMPT_ECHO.test(preamble))) {
+    return null;
+  }
+  const story = answer.slice(heading.index).trim();
+  if (PROMPT_ECHO.test(story)) return null;
+  // A refusal tucked under a heading ("## Where things stand\nI can't help with that.").
+  const firstBodyLine = story.split("\n").slice(1).find((line) => line.trim().length > 0) ?? "";
+  if (REFUSAL_LINE.test(firstBodyLine)) return null;
+  if (story.length < 40) return null;
   const previous = previousSummary?.trim().length ?? 0;
-  if (previous > 0 && answer.length < previous * 0.35) return null;
-  return answer;
+  if (previous > 0 && story.length < previous * 0.35) return null;
+  return story;
 }
 
 /**

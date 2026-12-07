@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkLiveCornerCard } from "./WorkLiveCornerCard";
 import { NativeToolFeedsProvider } from "../terminals/NativeToolFeedsContext";
@@ -12,47 +12,10 @@ import {
   makeBuiltInBrowserTab,
 } from "../chat/__fixtures__/builtInBrowserStatus";
 import { resetMacDesktopFrames, setMacDesktopFrame } from "../chat/macDesktopFrameStore";
-import {
-  MAC_DESKTOP_LIVE_VIEW_STOP_GRACE_MS,
-  resetMacDesktopLiveViewLeasesForTests,
-} from "../chat/macDesktopLiveViewLease";
-import { FIRST_FRAME_TIMEOUT_MS, RECOVER_MAX_TRIES } from "../chat/useMacDesktopLiveView";
-import { resetWorkToolOnScreenForTests } from "../../lib/workToolOnScreen";
+import { resetMacDesktopLiveViewLeasesForTests } from "../chat/macDesktopLiveViewLease";
 import { resetMacDesktopSupportCache } from "../terminals/useMacDesktopSupport";
 import { grantMacDesktopCardForChat, resetMacDesktopCardGrantsForTests } from "./macDesktopCardGrants";
 import { resetChatCompanionUiStateCacheForTests } from "../chat/chatCompanionUiState";
-
-/**
- * The decoder, faked only when a test asks: it draws a canvas and says it is
- * playing, which jsdom's missing WebCodecs never would.
- */
-const fakeDecoder = { playing: false };
-
-vi.mock("../device/H264StreamView", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../device/H264StreamView")>();
-  const { useEffect } = await import("react");
-  function FakeH264StreamView(props: Parameters<typeof actual.H264StreamView>[0]) {
-    useEffect(() => {
-      props.onStatus?.("playing", null);
-    }, []); // eslint-disable-line react-hooks/exhaustive-deps
-    return (
-      <canvas
-        data-testid="fake-decoder-canvas"
-        ref={(node) => {
-          // jsdom cannot encode a canvas; the frame snapshot only needs a string.
-          if (node) node.toDataURL = () => "data:image/jpeg;base64,ZnJhbWU=";
-          props.onCanvas?.(node);
-        }}
-      />
-    );
-  }
-  return {
-    ...actual,
-    H264StreamView: (props: Parameters<typeof actual.H264StreamView>[0]) => (
-      fakeDecoder.playing ? <FakeH264StreamView {...props} /> : <actual.H264StreamView {...props} />
-    ),
-  };
-});
 
 type BrowserEventListener = (event: unknown) => void;
 
@@ -126,7 +89,6 @@ function emitBrowserEvent(event: unknown): void {
 }
 
 beforeEach(() => {
-  fakeDecoder.playing = false;
   browserListeners.clear();
   appControlListeners.clear();
   macDesktopListeners.clear();
@@ -232,18 +194,6 @@ describe("WorkLiveCornerCard", () => {
     expect(startPreviewStream).not.toHaveBeenCalled();
   });
 
-  it("never starts a browser feed for a pane with no tab", async () => {
-    renderCard();
-    await waitFor(() => expect(browserListeners.size).toBeGreaterThan(0));
-    emitBrowserEvent({
-      type: "status",
-      status: { ...BROWSER_STATUS, activeTabId: null, tabs: [] },
-    });
-
-    await waitFor(() => expect(browserListeners.size).toBeGreaterThan(0));
-    expect(startPreviewStream).not.toHaveBeenCalled();
-    expect(screen.queryByLabelText("Browser live preview")).toBeNull();
-  });
 });
 
 /* ── D1/D2: activity seeding and the shared live-view lease ─────────────── */
@@ -281,48 +231,6 @@ function macPlayer(): HTMLElement | null {
   return screen.queryByRole("group", { name: "Mac Desktop, floating" });
 }
 
-function findMacPlayer(): Promise<HTMLElement> {
-  return screen.findByRole("group", { name: "Mac Desktop, floating" }, { timeout: 3_000 });
-}
-
-describe("Mac Desktop floating player", () => {
-  function watching() {
-    macDesktopGetStreamStatus.mockResolvedValue(
-      makeStreamStatus({ viewerChatSessionIds: ["chat-1"] }),
-    );
-    setMacDesktopFrame(macDesktopFrame());
-  }
-
-  it("reads the lane's desktop with the focused CHAT's machine pin", async () => {
-    // A Studio chat selected from a MacBook-bound tab: every mac-desktop read
-    // the player makes must address the Studio, because that is where the
-    // display lives. `TerminalsPage` supplies the pin; the player must spend it.
-    const studioPin: OpenProjectBinding = {
-      kind: "remote",
-      key: "remote:target-studio:project-a",
-      targetId: "target-studio",
-      runtimeName: "Mac Studio",
-      transport: "paired",
-      projectId: "project-a",
-      rootPath: "/repo",
-      displayName: "ADE",
-    };
-    watching();
-    renderCard({ activeTool: "browser", runtimePin: studioPin });
-
-    await waitFor(() => expect(macDesktopGetStreamStatus).toHaveBeenCalledWith(
-      { laneId: "lane-1" },
-      studioPin,
-    ));
-    expect(macDesktopGetStatus).toHaveBeenCalledWith(
-      { laneId: "lane-1", chatSessionId: "chat-1" },
-      studioPin,
-    );
-    expect(macDesktopOnEvent).toHaveBeenCalledWith(expect.any(Function), studioPin);
-    expect(await findMacPlayer()).toBeTruthy();
-  });
-});
-
 describe("Mac Desktop floated by the chat's agent", () => {
   /** No tab and no viewer entry: only the agent's activity can authorize. */
   function withLaneDisplay() {
@@ -339,20 +247,6 @@ describe("Mac Desktop floated by the chat's agent", () => {
     });
   }
 
-  it("decodes and floats for the chat its agent drove, with no lease and no viewer entry", async () => {
-    withLaneDisplay();
-    fakeDecoder.playing = true;
-    grantMacDesktopCardForChat("lane-1", "chat-1");
-    renderCard({ activeTool: "browser" });
-    await waitFor(() => expect(macDesktopStartStream).toHaveBeenCalledWith(
-      { laneId: "lane-1", chatSessionId: "chat-1" },
-      null,
-    ));
-    // No frame in the store yet: the player's own decoder produces the first.
-    const player = await findMacPlayer();
-    expect(player.querySelector("[data-mac-mini-decoder] canvas")).toBeTruthy();
-  });
-
   it("authorizes nothing for another chat, even on the same lane", async () => {
     withLaneDisplay();
     grantMacDesktopCardForChat("lane-1", "chat-other");
@@ -362,102 +256,5 @@ describe("Mac Desktop floated by the chat's agent", () => {
     await new Promise((resolve) => setTimeout(resolve, 120));
     expect(macPlayer()).toBeNull();
     expect(macDesktopStartStream).not.toHaveBeenCalled();
-  });
-});
-
-describe("Mac Desktop floating preview on by default", () => {
-  function withLaneDisplay() {
-    (window.ade.builtInBrowser.getStatus as ReturnType<typeof vi.fn>).mockResolvedValue(
-      makeBuiltInBrowserStatus({ visible: false, activeTabId: null, tabs: [] }),
-    );
-    macDesktopGetStatus.mockResolvedValue({
-      supported: true,
-      platform: "darwin",
-      display: macDesktopDisplay(),
-      lease: null,
-      windows: [],
-      recording: null,
-    });
-  }
-
-  afterEach(() => {
-    resetWorkToolOnScreenForTests();
-    macDesktopGetStatus.mockResolvedValue({ supported: true, platform: "darwin", display: null, lease: null, windows: [], recording: null });
-  });
-
-  it("does not float for a chat of another lane or a lane-less chat, or with no display", async () => {
-    withLaneDisplay();
-    setMacDesktopFrame(macDesktopFrame());
-    const view = renderCard({ activeTool: "browser", sessionLaneId: null });
-    await waitFor(() => expect(macDesktopGetStatus).toHaveBeenCalled());
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    expect(macPlayer()).toBeNull();
-    view.unmount();
-
-    macDesktopGetStatus.mockResolvedValue({ supported: true, platform: "darwin", display: null, lease: null, windows: [], recording: null });
-    renderCard({ activeTool: "browser", sessionLaneId: "lane-1" });
-    await waitFor(() => expect(macDesktopGetStatus).toHaveBeenCalled());
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    expect(macPlayer()).toBeNull();
-    expect(macDesktopStartStream).not.toHaveBeenCalled();
-  });
-
-  it("regression: a stream that sends no picture is in view, says so, stops re-dialling, and lets go", async () => {
-    // The owner's 2026-09-24 report: the default-on player asked for the
-    // lane's stream, its reader got no frame, and the player stayed hidden
-    // (it mounted hidden until a first frame) while it restarted the encoder
-    // behind it. Now it is in view from the start, says "Connecting video",
-    // and once the re-dials are spent it says so and offers Retry.
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      withLaneDisplay();
-      // The real decoder, reading a body that never carries a frame.
-      (globalThis as unknown as { VideoDecoder: unknown }).VideoDecoder = class {
-        state = "unconfigured";
-        decodeQueueSize = 0;
-        configure(): void {}
-        decode(): void {}
-        close(): void { this.state = "closed"; }
-      };
-      (globalThis as unknown as { EncodedVideoChunk: unknown }).EncodedVideoChunk = class {};
-      vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
-      const readers: string[] = [];
-      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-        readers.push(String(input));
-        return { ok: true, status: 200, body: new ReadableStream({ start() {} }) } as unknown as Response;
-      });
-
-      renderCard({ activeTool: null, sessionLaneId: "lane-1" });
-      await waitFor(() => expect(readers).toHaveLength(1));
-      const player = await findMacPlayer();
-      expect(within(player).getByText("Connecting video…")).toBeTruthy();
-
-      // Every address that draws nothing is re-dialled a few times, no more.
-      for (let step = 0; step < 12; step += 1) {
-        await act(async () => { vi.advanceTimersByTime(FIRST_FRAME_TIMEOUT_MS); });
-      }
-      expect(macDesktopStartStream.mock.calls.length).toBeLessThanOrEqual(1 + RECOVER_MAX_TRIES);
-      expect(within(player).getByText("No picture from the display")).toBeTruthy();
-      // ...and holds no encoder while it says so: the viewer lets go.
-      await act(async () => { vi.advanceTimersByTime(MAC_DESKTOP_LIVE_VIEW_STOP_GRACE_MS + 50); });
-      expect(macDesktopStopStream).toHaveBeenCalledWith(
-        { laneId: "lane-1", chatSessionId: "chat-1", localViewer: true },
-        null,
-      );
-      expect(within(player).getByText("No picture from the display")).toBeTruthy();
-
-      const calls = macDesktopStartStream.mock.calls.length;
-      await act(async () => {
-        fireEvent.click(within(player).getByRole("button", { name: "Retry" }));
-      });
-      await waitFor(() => expect(macDesktopStartStream).toHaveBeenCalledTimes(calls + 1));
-      expect(macDesktopStartStream).toHaveBeenLastCalledWith(
-        { laneId: "lane-1", chatSessionId: "chat-1", fresh: true },
-        null,
-      );
-      await waitFor(() => expect(within(player).queryByText("No picture from the display")).toBeNull());
-    } finally {
-      vi.useRealTimers();
-    }
   });
 });

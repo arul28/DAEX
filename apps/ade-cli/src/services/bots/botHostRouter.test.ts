@@ -297,4 +297,62 @@ describe("asks kept for a resting cloud home", () => {
     expect(startedIds).toEqual(["launch-1", "launch-2"]);
     expect(second).toMatchObject({ started: true, launchId: "launch-2" });
   });
+
+  it("lets the user's own client answer user-only consent cards on a scout chat, while refusing non-user callers", async () => {
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+    const agent = { role: "cto" as const, userClient: false, remoteBrain: false };
+    const respondToInput = vi.fn(async () => ({ ok: true }));
+    const approveToolUse = vi.fn(async () => ({ ok: true }));
+    const dismissPendingInput = vi.fn(async () => undefined);
+    const isUserOnlyPendingInput = vi.fn(({ itemId }: { sessionId: string; itemId: string }) => itemId === "cloud-delete-card");
+    const chat: ChatFake = {
+      listBotSessions: vi.fn(async () => [{ sessionId: "scout-chat-1" }]),
+      respondToInput,
+      approveToolUse,
+      dismissPendingInput,
+      isUserOnlyPendingInput,
+    };
+    const { router } = setup([{ id: SCOUT, home: machineHome(HERE) }], chat);
+
+    // User's own client (desktop/web/phone) can answer, approve and dismiss
+    // user-only consent cards (DAEX Cloud delete/wake, secrets, etc.), and any
+    // caller-sent `unattributed` flag is stripped so `byPerson` stays true.
+    await router.call(
+      { botId: SCOUT, method: "chat.respondToInput", args: { itemId: "cloud-delete-card", decision: "accept", answers: { decision: ["yes"] }, unattributed: true } },
+      person,
+    );
+    expect(respondToInput).toHaveBeenCalledWith({
+      sessionId: "scout-chat-1",
+      itemId: "cloud-delete-card",
+      decision: "accept",
+      answers: { decision: ["yes"] },
+    });
+    await router.call(
+      { botId: SCOUT, method: "chat.approve", args: { itemId: "cloud-delete-card", decision: "accept" } },
+      person,
+    );
+    expect(approveToolUse).toHaveBeenCalledWith({
+      sessionId: "scout-chat-1",
+      itemId: "cloud-delete-card",
+      decision: "accept",
+    });
+    await router.call(
+      { botId: SCOUT, method: "chat.dismissPendingInput", args: { itemId: "cloud-delete-card" } },
+      person,
+    );
+    expect(dismissPendingInput).toHaveBeenCalledWith({
+      sessionId: "scout-chat-1",
+      itemId: "cloud-delete-card",
+    });
+
+    // Non-user callers are refused before touching the chat service.
+    for (const method of ["chat.respondToInput", "chat.approve", "chat.dismissPendingInput"] as const) {
+      await expect(
+        router.call({ botId: SCOUT, method, args: { itemId: "cloud-delete-card", decision: "accept" } }, agent),
+      ).rejects.toThrow(/Only the user/);
+    }
+    expect(respondToInput).toHaveBeenCalledTimes(1);
+    expect(approveToolUse).toHaveBeenCalledTimes(1);
+    expect(dismissPendingInput).toHaveBeenCalledTimes(1);
+  });
 });

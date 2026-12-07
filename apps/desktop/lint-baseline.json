@@ -796,9 +796,6 @@
     "apps/desktop/src/renderer/components/chat/sceneStillStore.ts": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
-    "apps/desktop/src/renderer/components/chat/threadCommentsStore.ts": {
-      "ade-ui/no-pin-object-effect-dep": 1
-    },
     "apps/desktop/src/renderer/components/chat/useChatLinkContextMenu.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
     },

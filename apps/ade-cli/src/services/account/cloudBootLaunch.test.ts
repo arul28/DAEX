@@ -184,7 +184,15 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
     { name: "Copilot Assisted with its tiers", provider: "copilot", modelId: "github-copilot/auto", permissions: "default", create: { copilotPermissionMode: "assisted", copilotContextTier: "long_context", copilotAutoTier: "high" } },
     { name: "Qwen edit", provider: "qwen", modelId: "qwen/qwen3-coder", permissions: "edit", create: { opencodePermissionMode: "edit" } },
     { name: "Devin Ask", provider: "devin", modelId: "devin/devin", permissions: "plan", create: { devinPermissionMode: "ask", opencodePermissionMode: "plan" } },
-  ])("$name reaches the chat's create", async ({ provider, modelId, permissions, create }) => {
+    // An older app built the word from `permissionMode` alone and sent "default"
+    // for a pick made in the provider's own fields: that word must not turn the
+    // chat's full access into asking.
+    { name: "Claude full access with an older app's word", provider: "claude", modelId: "anthropic/claude-sonnet-5", permissions: "default", create: { interactionMode: "default", claudePermissionMode: "bypassPermissions" } },
+    // An interaction mode alone names no access: the server's "default" stays, so Copilot still asks.
+    { name: "Copilot with only an interaction mode", provider: "copilot", modelId: "github-copilot/auto", permissions: "default", create: { interactionMode: "default" }, keepsWord: true },
+    // Another provider's access field names nothing for this one: Claude keeps the server's ask.
+    { name: "Claude with only Codex's sandbox", provider: "claude", modelId: "anthropic/claude-sonnet-5", permissions: "default", create: { codexSandbox: "danger-full-access" }, keepsWord: true },
+  ])("$name reaches the chat's create", async ({ provider, modelId, permissions, create, keepsWord }) => {
     const request = {
       launchId: LAUNCH,
       kind: "chat",
@@ -227,7 +235,52 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
     } satisfies CloudBootLaunchDeps);
 
     expect(started).toHaveLength(1);
-    expect(started[0]!.chat.create).toEqual({ provider, model: modelId, modelId, permissionMode: permissions, ...create });
+    // The word is the pick, except the fallback "default" beside the provider's own fields.
+    const word = permissions === "default" && !keepsWord ? {} : { permissionMode: permissions };
+    expect(started[0]!.chat.create).toEqual({ provider, model: modelId, modelId, ...word, ...create });
+  });
+
+  it("a launch with no app args takes the server's word", async () => {
+    const request = {
+      launchId: LAUNCH,
+      kind: "chat",
+      sizeId: "small",
+      project: { origin: "github.com/acme/app" },
+      lane: { id: "lane-cloud-1", name: "Fix it", autoName: true },
+      chat: { provider: "claude", modelId: "anthropic/claude-sonnet-5", permissions: "full-auto", prompt: "Fix it", messageId: "msg_0123456789abcdef01234567" },
+    };
+    const started: Array<Record<string, any>> = [];
+    const api = {
+      launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request, stages: [] }),
+      reportLaunchStages: async () => ({}),
+    } as unknown as CloudApiClient;
+
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: null,
+      instanceId: "chatnew12345",
+      stateFile: path.join(dir, "cloud-launch.json"),
+      logger,
+      api: () => api,
+      account: {
+        isSignedIn: () => true,
+        startDeviceLogin: async () => { throw new Error("already signed in"); },
+        pollDeviceLogin: async () => { throw new Error("already signed in"); },
+      },
+      approveHeadless: null,
+      setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
+      launches: async () => ({
+        start: async (args) => {
+          started.push(args as Record<string, any>);
+          return {} as never;
+        },
+        get: async () => null,
+        subscribe: () => () => {},
+      }),
+      sleep: async () => {},
+    } satisfies CloudBootLaunchDeps);
+
+    expect(started[0]!.chat.create).toMatchObject({ provider: "claude", permissionMode: "full-auto" });
   });
 });
 

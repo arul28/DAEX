@@ -323,7 +323,8 @@ account (so retries dedupe):
 - `ade_lifecycle_email_sent` for a lifecycle email campaign
   (`src/lifecycleEmail/engine.ts`), at most one per account, campaign and
   occurrence: `campaign_id`, `category` and `variant` (`sent`, or `held_out`
-  for the campaign's ~10% holdout that gets no email). Never the address.
+  for the campaign's ~10% holdout that gets no email; the one-time
+  `launch_live` letter has no holdout). Never the address.
 - DAEX Cloud product facts (creates, grows, refusals, plan changes) from
   `src/cloud/analytics.ts`, because the server decides them for every client.
 
@@ -348,8 +349,9 @@ privacy surface.
 
 `apps/web/src/lib/marketingAnalytics.ts` and `marketingAnalyticsBrowser.ts`,
 mounted by `MarketingAnalyticsBridge.tsx`. Default-on with a browser-local
-opt-out on `/privacy` (one saved on ade-app.dev moves to daex.dev at the next
-visit there), separate `ade_marketing_*` namespace, 40 events per
+opt-out on `/privacy`. One saved on ade-app.dev moves to daex.dev only when a
+page still loads there (a signed-in `/`); ade-app.dev pages otherwise 301 to
+daex.dev, which cannot read it. Separate `ade_marketing_*` namespace, 40 events per
 browser per UTC day. It sends straight from the browser to PostHog (no Vercel
 function, no Vercel analytics, no log drain). Production gets the public
 `VITE_POSTHOG_*` values; Preview and Development stay inert.

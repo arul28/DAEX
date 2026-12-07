@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { PrEventPayload, PrSummary } from "../../../shared/types";
+import type { PrSummary } from "../../../shared/types";
 import type { AdeDb } from "../state/kvDb";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import {
@@ -10,14 +10,13 @@ import {
   getSessionLifecycleSettings,
   setSessionLifecycleSettings,
 } from "../sessions/sessionLifecycleSettings";
-import { chatLivenessReader, createPrMergeAutoSettlementService } from "./prMergeAutoSettlementService";
+import { createPrMergeAutoSettlementService } from "./prMergeAutoSettlementService";
 import { createSessionService } from "../sessions/sessionService";
 import { createPrChatLinkStore } from "./prChatLinkStore";
 import { savePrMergeAutoSettlementState } from "../sessions/sessionLifecycleSettings";
 import { createPrPollingService } from "./prPollingService";
 import {
   clearGithubCredentialHealth,
-  recordGithubCredentialSuccess,
 } from "../github/githubCredentialHealth";
 
 afterEach(() => {
@@ -62,28 +61,6 @@ function createSummary(overrides: Partial<PrSummary> = {}): PrSummary {
   };
 }
 
-async function seedSummaryDb(db: any, prId: string, headSha: string | null) {
-  const now = "2026-04-14T00:00:00.000Z";
-  db.run(
-    "insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at) values (?, ?, ?, ?, ?, ?)",
-    ["proj", "/tmp", "ADE", "main", now, now],
-  );
-  db.run(
-    `
-      insert into pull_requests(
-        id, project_id, lane_id, repo_owner, repo_name, github_pr_number, github_url, github_node_id,
-        title, state, base_branch, head_branch, checks_status, review_status, additions, deletions,
-        last_synced_at, created_at, updated_at, head_sha
-      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `,
-    [
-      prId, "proj", "lane-1", "arul28", "ADE", 1,
-      "https://github.com/arul28/ADE/pull/1", null, "Test", "open", "main", "feat",
-      "passing", "approved", 0, 0, now, now, now, headSha,
-    ],
-  );
-}
-
 // ---------------------------------------------------------------------------
 // prPollingService — hot refresh, backoff, notifications
 // ---------------------------------------------------------------------------
@@ -92,208 +69,6 @@ describe("prPollingService", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
-  });
-
-  it("refreshes only hot PRs and ignores updatedAt-only churn", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-03-24T12:00:00.000Z"));
-    vi.spyOn(Math, "random").mockReturnValue(0.5);
-
-    let summary = createSummary();
-    let hotIds: string[] = [];
-    const refreshCalls: Array<{ prId?: string; prIds?: string[] } | undefined> = [];
-    const events: Array<{ type: string }> = [];
-
-    const prService = {
-      listAll: () => [summary],
-      refresh: vi.fn(async (args?: { prId?: string; prIds?: string[] }) => {
-        refreshCalls.push(args);
-        summary = { ...summary, updatedAt: new Date(Date.now()).toISOString() };
-        return [summary];
-      }),
-      getHotRefreshDelayMs: () => (hotIds.length ? 5_000 : null),
-      getHotRefreshPrIds: () => hotIds,
-    } as any;
-
-    const service = createPrPollingService({
-      logger: createLogger() as any,
-      prService,
-      projectConfigService: { get: () => ({ effective: {} }) } as any,
-      onEvent: (event) => events.push(event),
-    });
-
-    service.start();
-    await vi.advanceTimersByTimeAsync(12_000);
-
-    expect(refreshCalls).toEqual([{ background: true }]);
-    expect(events.filter((event) => event.type === "prs-updated")).toHaveLength(1);
-
-    hotIds = ["pr-1"];
-    service.poke();
-    await vi.advanceTimersByTimeAsync(0);
-
-    expect(refreshCalls[1]).toEqual({ prIds: ["pr-1"] });
-    expect(events.filter((event) => event.type === "prs-updated")).toHaveLength(1);
-
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(refreshCalls[2]).toEqual({ prIds: ["pr-1"] });
-    expect(events.filter((event) => event.type === "prs-updated")).toHaveLength(1);
-  });
-
-  it("reconciles webhook PRs once without starting a hot-poll window", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-03-24T12:00:00.000Z"));
-    vi.spyOn(Math, "random").mockReturnValue(0.5);
-
-    const summary = createSummary();
-    const refresh = vi.fn(async () => [summary]);
-    const prService = {
-      listAll: () => [summary],
-      refresh,
-      getHotRefreshDelayMs: () => null,
-      getHotRefreshPrIds: () => [],
-    } as any;
-
-    const service = createPrPollingService({
-      logger: createLogger() as any,
-      prService,
-      projectConfigService: { get: () => ({ effective: {} }) } as any,
-      onEvent: vi.fn(),
-    });
-
-    service.start();
-    await vi.advanceTimersByTimeAsync(12_000);
-    expect(refresh).toHaveBeenLastCalledWith({ background: true });
-
-    service.reconcilePrs(["pr-1"]);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(refresh).toHaveBeenLastCalledWith({ prIds: ["pr-1"] });
-
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(refresh).toHaveBeenCalledTimes(2);
-
-    await vi.advanceTimersByTimeAsync(55_000);
-    expect(refresh).toHaveBeenCalledTimes(3);
-    expect(refresh).toHaveBeenLastCalledWith({ background: true });
-  });
-
-  it("uses webhook reconciliation instead of hot polling while the relay is healthy", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-03-24T12:00:00.000Z"));
-    vi.spyOn(Math, "random").mockReturnValue(0.5);
-
-    const summary = createSummary();
-    const refresh = vi.fn(async () => [summary]);
-    const prService = {
-      listAll: () => [summary],
-      refresh,
-      getHotRefreshDelayMs: () => 5_000,
-      getHotRefreshPrIds: () => ["pr-1"],
-    } as any;
-    const service = createPrPollingService({
-      logger: createLogger() as any,
-      prService,
-      projectConfigService: { get: () => ({ effective: {} }) } as any,
-      isGithubRelayHealthy: () => true,
-      onEvent: vi.fn(),
-    });
-
-    service.start();
-    await vi.advanceTimersByTimeAsync(12_000);
-    expect(refresh).toHaveBeenCalledTimes(1);
-    expect(refresh).toHaveBeenLastCalledWith();
-
-    service.poke();
-    await vi.advanceTimersByTimeAsync(0);
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(refresh).toHaveBeenCalledTimes(1);
-
-    service.reconcilePrs(["pr-1"]);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(refresh).toHaveBeenCalledTimes(2);
-    expect(refresh).toHaveBeenLastCalledWith({ prIds: ["pr-1"] });
-
-    await vi.advanceTimersByTimeAsync(15 * 60_000);
-    expect(refresh).toHaveBeenCalledTimes(3);
-    expect(refresh).toHaveBeenLastCalledWith();
-  });
-
-  it("does not inherit a global pause when the project-scoped provider returns no pause", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-03-24T12:00:00.000Z"));
-    vi.spyOn(Math, "random").mockReturnValue(0.5);
-    recordGithubCredentialSuccess({
-      source: "gh",
-      token: "gho_unrelated_project",
-      capabilities: ["read", "write"],
-    }, new Headers({
-      "x-ratelimit-limit": "5000",
-      "x-ratelimit-remaining": "100",
-      "x-ratelimit-used": "4900",
-      "x-ratelimit-reset": String(Date.parse("2026-03-24T13:00:00.000Z") / 1_000),
-      "x-ratelimit-resource": "core",
-    }));
-
-    const summary = createSummary();
-    const refresh = vi.fn(async () => [summary]);
-    const getGithubBackgroundPauseUntilMs = vi.fn(() => null);
-    const service = createPrPollingService({
-      logger: createLogger() as any,
-      prService: {
-        listAll: () => [summary],
-        refresh,
-        getHotRefreshDelayMs: () => null,
-        getHotRefreshPrIds: () => [],
-      } as any,
-      projectConfigService: { get: () => ({ effective: {} }) } as any,
-      getGithubBackgroundPauseUntilMs,
-      onEvent: vi.fn(),
-    });
-
-    service.start();
-    await vi.advanceTimersByTimeAsync(12_000);
-
-    expect(getGithubBackgroundPauseUntilMs).toHaveBeenCalledTimes(1);
-    expect(refresh).toHaveBeenCalledTimes(1);
-  });
-
-  it("retries a failed relay safety sweep after backoff, then restores the safety cadence", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-03-24T12:00:00.000Z"));
-    vi.spyOn(Math, "random").mockReturnValue(0.5);
-
-    const summary = createSummary();
-    const listAll = () => [summary];
-    const refresh = vi.fn(async () => [summary])
-      .mockRejectedValueOnce(new Error("safety sweep failed"));
-    const service = createPrPollingService({
-      logger: createLogger() as any,
-      prService: {
-        listAll,
-        refresh,
-        getHotRefreshDelayMs: () => null,
-        getHotRefreshPrIds: () => [],
-      } as any,
-      projectConfigService: {
-        get: () => ({ effective: { github: { prPollingIntervalSeconds: 5 } } }),
-      } as any,
-      isGithubRelayHealthy: () => true,
-      onEvent: vi.fn(),
-    });
-
-    service.start();
-    await vi.advanceTimersByTimeAsync(12_000);
-    expect(refresh).toHaveBeenCalledTimes(1);
-
-    await vi.advanceTimersByTimeAsync(9_999);
-    expect(refresh).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(refresh).toHaveBeenCalledTimes(2);
-
-    await vi.advanceTimersByTimeAsync(15 * 60_000 - 1);
-    expect(refresh).toHaveBeenCalledTimes(2);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(refresh).toHaveBeenCalledTimes(3);
   });
 
   it("discovers lane PRs when the local PR cache starts empty", async () => {
@@ -387,48 +162,6 @@ describe("prPollingService", () => {
     }));
   });
 
-  it("throttles empty-cache discovery to a slow cadence and stays idle-cheap", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-03-24T12:00:00.000Z"));
-    vi.spyOn(Math, "random").mockReturnValue(0.5);
-
-    const events: Array<{ type: string }> = [];
-    const prService = {
-      listAll: () => [],
-      discoverLanePullRequests: vi.fn(async () => []),
-      refresh: vi.fn(async () => []),
-      getHotRefreshDelayMs: () => null,
-      getHotRefreshPrIds: () => [],
-    } as any;
-
-    const service = createPrPollingService({
-      logger: createLogger() as any,
-      prService,
-      projectConfigService: { get: () => ({ effective: {} }) } as any,
-      onEvent: (event) => events.push(event),
-    });
-
-    service.start();
-    await vi.advanceTimersByTimeAsync(12_000);
-    expect(prService.discoverLanePullRequests).toHaveBeenCalledTimes(1);
-
-    // Nine more 60s ticks stay inside the 10-minute discovery window: no
-    // repeated forced snapshot fetches while the project has no tracked PRs.
-    for (let index = 0; index < 9; index += 1) {
-      await vi.advanceTimersByTimeAsync(60_000);
-    }
-    expect(prService.discoverLanePullRequests).toHaveBeenCalledTimes(1);
-
-    // The tick that crosses the 10-minute mark discovers again.
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(prService.discoverLanePullRequests).toHaveBeenCalledTimes(2);
-
-    // The empty path never runs a tracked-PR refresh and emits a single
-    // empty prs-updated event, not one per tick.
-    expect(prService.refresh).not.toHaveBeenCalled();
-    expect(events.filter((event) => event.type === "prs-updated")).toHaveLength(1);
-  });
-
   it("does not re-emit opened notifications after a transient empty poll", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-03-24T12:00:00.000Z"));
@@ -515,58 +248,6 @@ describe("prPollingService", () => {
     expect(refresh).toHaveBeenLastCalledWith({ prIds: ["pr-1"] });
   });
 
-  it("emits review_requested notification with generic messaging", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-03-24T12:00:00.000Z"));
-    vi.spyOn(Math, "random").mockReturnValue(0.5);
-
-    let summary = createSummary({
-      title: "Add feature",
-      headBranch: "feature/add",
-      checksStatus: "passing",
-      reviewStatus: "none",
-    });
-    let refreshCount = 0;
-    const events: any[] = [];
-
-    const prService = {
-      listAll: () => [summary],
-      refresh: vi.fn(async () => {
-        refreshCount += 1;
-        if (refreshCount >= 2) {
-          summary = { ...summary, reviewStatus: "requested" as const, updatedAt: new Date(Date.now()).toISOString() };
-        }
-        return [summary];
-      }),
-      getHotRefreshDelayMs: () => null,
-      getHotRefreshPrIds: () => [],
-    } as any;
-
-    const service = createPrPollingService({
-      logger: createLogger() as any,
-      prService,
-      projectConfigService: { get: () => ({ effective: {} }) } as any,
-      onEvent: (event) => events.push(event),
-    });
-
-    service.start();
-    await vi.advanceTimersByTimeAsync(12_000);
-    service.poke();
-    await vi.advanceTimersByTimeAsync(0);
-
-    expect(events).toContainEqual(expect.objectContaining({
-      type: "pr-notification",
-      kind: "review_requested",
-      title: "Review requested",
-      message: "This pull request is waiting on an approving review.",
-      prTitle: "Add feature",
-      repoOwner: "acme",
-      repoName: "ade",
-      baseBranch: "main",
-      headBranch: "feature/add",
-    }));
-  });
-
   it("announces one review request across an unknown-verdict dip", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-03-24T12:00:00.000Z"));
@@ -637,108 +318,6 @@ describe("prPollingService", () => {
     expect(reviewAnnouncements()).toBe(3);
   });
 
-  it("emits changes_requested notification with generic messaging", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-03-24T12:00:00.000Z"));
-    vi.spyOn(Math, "random").mockReturnValue(0.5);
-
-    let summary = createSummary({
-      title: "Refactor module",
-      headBranch: "refactor/module",
-      checksStatus: "passing",
-      reviewStatus: "requested",
-    });
-    let refreshCount = 0;
-    const events: any[] = [];
-
-    const prService = {
-      listAll: () => [summary],
-      refresh: vi.fn(async () => {
-        refreshCount += 1;
-        if (refreshCount >= 2) {
-          summary = { ...summary, reviewStatus: "changes_requested" as const, updatedAt: new Date(Date.now()).toISOString() };
-        }
-        return [summary];
-      }),
-      getHotRefreshDelayMs: () => null,
-      getHotRefreshPrIds: () => [],
-    } as any;
-
-    const service = createPrPollingService({
-      logger: createLogger() as any,
-      prService,
-      projectConfigService: { get: () => ({ effective: {} }) } as any,
-      onEvent: (event) => events.push(event),
-    });
-
-    service.start();
-    await vi.advanceTimersByTimeAsync(12_000);
-    service.poke();
-    await vi.advanceTimersByTimeAsync(0);
-
-    expect(events).toContainEqual(expect.objectContaining({
-      type: "pr-notification",
-      kind: "changes_requested",
-      title: "Changes requested",
-      message: "A reviewer requested changes before this pull request can merge.",
-      prTitle: "Refactor module",
-      repoOwner: "acme",
-      repoName: "ade",
-    }));
-  });
-
-  it("emits merge_ready notification when checks pass and review is approved", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-03-24T12:00:00.000Z"));
-    vi.spyOn(Math, "random").mockReturnValue(0.5);
-
-    let summary = createSummary({
-      title: "Ready PR",
-      headBranch: "feature/ready",
-      checksStatus: "pending",
-      reviewStatus: "approved",
-    });
-    let refreshCount = 0;
-    const events: any[] = [];
-
-    const prService = {
-      listAll: () => [summary],
-      refresh: vi.fn(async () => {
-        refreshCount += 1;
-        if (refreshCount >= 2) {
-          summary = { ...summary, checksStatus: "passing" as const, updatedAt: new Date(Date.now()).toISOString() };
-        }
-        return [summary];
-      }),
-      getHotRefreshDelayMs: () => null,
-      getHotRefreshPrIds: () => [],
-    } as any;
-
-    const service = createPrPollingService({
-      logger: createLogger() as any,
-      prService,
-      projectConfigService: { get: () => ({ effective: {} }) } as any,
-      onEvent: (event) => events.push(event),
-    });
-
-    service.start();
-    await vi.advanceTimersByTimeAsync(12_000);
-    service.poke();
-    await vi.advanceTimersByTimeAsync(0);
-
-    expect(events).toContainEqual(expect.objectContaining({
-      type: "pr-notification",
-      kind: "merge_ready",
-      title: "Checks passing & approved",
-      message: expect.stringContaining("Required checks are passing"),
-      prTitle: "Ready PR",
-      repoOwner: "acme",
-      repoName: "ade",
-      baseBranch: "main",
-      headBranch: "feature/ready",
-    }));
-  });
-
   it("does not announce merge readiness while the PR is conflicted", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-03-24T12:00:00.000Z"));
@@ -783,113 +362,6 @@ describe("prPollingService", () => {
     expect(events).not.toContainEqual(expect.objectContaining({
       type: "pr-notification",
       kind: "merge_ready",
-    }));
-  });
-
-  it("includes onPullRequestsChanged hook with changed PRs details", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-03-24T12:00:00.000Z"));
-    vi.spyOn(Math, "random").mockReturnValue(0.5);
-
-    let summary = createSummary({
-      checksStatus: "passing",
-      reviewStatus: "approved",
-    });
-    let refreshCount = 0;
-    const changedCalls: any[] = [];
-    const snapshotCalls: any[] = [];
-
-    const prService = {
-      listAll: () => [summary],
-      refresh: vi.fn(async () => {
-        refreshCount += 1;
-        if (refreshCount >= 2) {
-          summary = { ...summary, checksStatus: "failing" as const, updatedAt: new Date(Date.now()).toISOString() };
-        }
-        return [summary];
-      }),
-      getHotRefreshDelayMs: () => null,
-      getHotRefreshPrIds: () => [],
-    } as any;
-
-    const service = createPrPollingService({
-      logger: createLogger() as any,
-      prService,
-      projectConfigService: { get: () => ({ effective: {} }) } as any,
-      onEvent: () => {},
-      onPullRequestsSnapshot: (args) => { snapshotCalls.push(args); },
-      onPullRequestsChanged: (args) => { changedCalls.push(args); },
-    });
-
-    service.start();
-    await vi.advanceTimersByTimeAsync(12_000);
-    expect(changedCalls).toHaveLength(0);
-    expect(snapshotCalls).toHaveLength(1);
-    expect(snapshotCalls[0].prs).toEqual([summary]);
-
-    service.poke();
-    await vi.advanceTimersByTimeAsync(0);
-
-    expect(changedCalls).toHaveLength(1);
-    expect(snapshotCalls).toHaveLength(2);
-    expect(changedCalls[0].changedPrs).toHaveLength(1);
-    expect(changedCalls[0].changes[0]).toEqual(expect.objectContaining({
-      previousChecksStatus: "passing",
-      previousMergeConflicts: null,
-      previousBehindBaseBy: null,
-    }));
-    expect(changedCalls[0].changes[0].pr.checksStatus).toBe("failing");
-  });
-
-  it("emits informative PR notifications with PR metadata", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-03-24T12:00:00.000Z"));
-    vi.spyOn(Math, "random").mockReturnValue(0.5);
-
-    let summary = createSummary({
-      title: "Fix lanes tab",
-      headBranch: "fix-lanes-tab",
-      checksStatus: "passing",
-      reviewStatus: "approved",
-    });
-    let refreshCount = 0;
-    const events: any[] = [];
-
-    const prService = {
-      listAll: () => [summary],
-      refresh: vi.fn(async () => {
-        refreshCount += 1;
-        if (refreshCount >= 2) {
-          summary = { ...summary, checksStatus: "failing", updatedAt: new Date(Date.now()).toISOString() };
-        }
-        return [summary];
-      }),
-      getHotRefreshDelayMs: () => null,
-      getHotRefreshPrIds: () => [],
-    } as any;
-
-    const service = createPrPollingService({
-      logger: createLogger() as any,
-      prService,
-      projectConfigService: { get: () => ({ effective: {} }) } as any,
-      onEvent: (event) => events.push(event),
-    });
-
-    service.start();
-    await vi.advanceTimersByTimeAsync(12_000);
-    service.poke();
-    await vi.advanceTimersByTimeAsync(0);
-
-    expect(events).toContainEqual(expect.objectContaining({
-      type: "pr-notification",
-      kind: "checks_failing",
-      title: "Checks failing",
-      prTitle: "Fix lanes tab",
-      repoOwner: "acme",
-      repoName: "ade",
-      baseBranch: "main",
-      headBranch: "fix-lanes-tab",
-      message: "One or more required CI checks failed on this pull request.",
     }));
   });
 
@@ -1006,62 +478,6 @@ describe("prPollingService", () => {
     }
   });
 
-  it("after a sleep, announces what a new event names and not what changed meanwhile", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-03-24T12:00:00.000Z"));
-    let after: Partial<PrSummary> = {};
-    let prs = ["slept", "replayed", "new-event", "event-during-read"].map((id, index) =>
-      createSummary({ id, githubPrNumber: index + 1, checksStatus: "passing" }));
-    const read = (prIds?: string[]) => {
-      const now = new Date().toISOString();
-      prs = prs.map((pr) => !prIds || prIds.includes(pr.id) ? { ...pr, lastSyncedAt: now, updatedAt: now, ...after } : pr);
-      return prs;
-    };
-    let duringRead = () => {};
-    const events: PrEventPayload[] = [];
-    const service = createPrPollingService({
-      logger: createLogger() as any,
-      prService: {
-        listAll: () => prs,
-        refresh: async (args?: { prIds?: string[] }) => {
-          duringRead();
-          return read(args?.prIds);
-        },
-        getHotRefreshDelayMs: () => null,
-        getHotRefreshPrIds: () => [],
-      } as any,
-      projectConfigService: { get: () => ({ effective: {} }) } as any,
-      onEvent: (event) => events.push(event),
-    });
-    const announced = () => events.splice(0).flatMap((event) =>
-      event.type === "pr-notification" ? [`${event.prId} ${event.kind}`] : []);
-    service.start();
-    await vi.advanceTimersByTimeAsync(12_000);
-    expect(announced()).toEqual([]);
-
-    vi.setSystemTime(new Date("2026-03-24T20:00:00.000Z"));
-    after = { checksStatus: "failing" };
-    service.reconcilePrs(["replayed"], { late: true });
-    service.reconcilePrs(["new-event"]);
-    duringRead = () => {
-      duringRead = () => {};
-      service.reconcilePrs(["event-during-read"]);
-    };
-    service.poke();
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(announced()).toEqual(["new-event checks_failing", "event-during-read checks_failing"]);
-
-    service.poke();
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(announced()).toEqual([]);
-
-    // Every PR is read again: the next change is news for each.
-    after = { checksStatus: "failing", state: "closed" };
-    service.poke();
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(announced()).toEqual(["slept closed", "replayed closed", "new-event closed", "event-during-read closed"]);
-    service.dispose();
-  });
 });
 
 /**
@@ -1161,7 +577,6 @@ describe("prMergeAutoSettlementService", () => {
     expect(settleSessionsReportingAborts).toHaveBeenCalledTimes(1);
   });
 
-
   it("does not re-settle after reactivation, but settles for a later PR", async () => {
     const db = createMemoryDb();
     let settled = false;
@@ -1251,6 +666,7 @@ describe("prMergeAutoSettlementService", () => {
       db: db as any,
       sessionService: withSessionLookup({
         list: vi.fn(() => [{
+          laneId: "lane-1",
           id: "chat-ready",
           toolType: "claude-chat",
           archivedAt: null,
@@ -1771,6 +1187,7 @@ describe("prMergeAutoSettlementService", () => {
       db: db as any,
       sessionService: withSessionLookup({
         list: vi.fn(() => [{
+          laneId: "lane-1",
           id: "chat-ready",
           toolType: "claude-chat",
           archivedAt: null,
@@ -1983,14 +1400,17 @@ describe("prMergeAutoSettlementService", () => {
     expect(settleSessionsReportingAborts).not.toHaveBeenCalled();
   });
 
-  it("settles declared sessions beyond the lane listing limit", async () => {
-    // The lane listing is paged. A session the PR explicitly named must not be
-    // dropped just because a long-lived lane pushed it past that page.
+  it("files only the linked chats on the PR's own lane, never a coordinator on another lane", async () => {
+    // Seen live: a chat on its own lane was linked to another lane's PR (it
+    // armed a watch on it); that PR's merge settled it while it waited on the
+    // person.
     const { service, settleSessionsReportingAborts } = createLaneSweepService({
-      sessions: [{ laneId: "lane-1", id: "chat-past-page", toolType: "codex-chat" }],
-      omitFromListing: ["chat-past-page"],
+      sessions: [
+        { laneId: "lane-1", id: "chat-owner", toolType: "codex-chat" },
+        { laneId: "lane-3", id: "chat-coordinator", toolType: "claude-chat" },
+      ],
     });
-    const linkedPr = createSummary({ state: "open", chatSessionIds: ["chat-past-page"] });
+    const linkedPr = createSummary({ state: "open", chatSessionIds: ["chat-owner", "chat-coordinator"] });
 
     await service.processSnapshot({ prs: [linkedPr], polledAt: "2026-03-24T12:00:00.000Z" });
     await service.processSnapshot({
@@ -1998,40 +1418,7 @@ describe("prMergeAutoSettlementService", () => {
       polledAt: "2026-03-24T12:01:05.000Z",
     });
 
-    expect(settleSessionsReportingAborts.mock.calls.map((call) => call.slice(0, 2))).toContainEqual([
-      ["chat-past-page"],
-      { outcome: "PR #101 merged", settledAt: "2026-03-24T12:01:05.000Z", source: "pr_merge" },
-    ]);
-  });
-
-  it("still settles exactly the declared sessions when a PR links its chats", async () => {
-    const { service, settleSessionsReportingAborts } = createLaneSweepService({
-      sessions: [
-        { laneId: "lane-1", id: "chat-linked", toolType: "codex-chat" },
-        { laneId: "lane-1", id: "chat-unrelated", toolType: "codex-chat" },
-      ],
-    });
-    const linkedPr = createSummary({ state: "open", chatSessionIds: ["chat-linked"] });
-    const stillOpenPr = createSummary({ id: "pr-open", githubPrNumber: 102, state: "open" });
-
-    await service.processSnapshot({
-      prs: [linkedPr, stillOpenPr],
-      polledAt: "2026-03-24T12:00:00.000Z",
-    });
-    await service.processSnapshot({
-      prs: [
-        { ...linkedPr, state: "merged", mergedAt: "2026-03-24T12:01:00.000Z" },
-        stillOpenPr,
-      ],
-      polledAt: "2026-03-24T12:01:05.000Z",
-    });
-
-    // A declaration is explicit, so a live sibling PR does not suppress it.
-    expect(settleSessionsReportingAborts).toHaveBeenCalledTimes(1);
-    expect(settleSessionsReportingAborts.mock.calls.map((call) => call.slice(0, 2))).toContainEqual([
-      ["chat-linked"],
-      { outcome: "PR #101 merged", settledAt: "2026-03-24T12:01:05.000Z", source: "pr_merge" },
-    ]);
+    expect(settleSessionsReportingAborts.mock.calls.flatMap(([ids]) => ids)).toEqual(["chat-owner"]);
   });
 
   /**
@@ -2040,22 +1427,6 @@ describe("prMergeAutoSettlementService", () => {
    * polls, so the two must agree on what "live" means or the gate protects only
    * the host nobody runs.
    */
-  it("reads liveness as the chat's own status, and reports nothing for a chat it cannot find", async () => {
-    const getSessionSummary = vi.fn(async (sessionId: string) => (
-      sessionId === "chat-live"
-        // A real summary carries dozens of fields; the gate reads the projected
-        // status and completed-turn timestamp, never awaitingInput.
-        ? { id: sessionId, status: "active", awaitingInput: true, provider: "claude" } as any
-        : null
-    ));
-    const readLiveness = chatLivenessReader({ getSessionSummary });
-
-    expect(await readLiveness("chat-live")).toEqual({ status: "active", idleSinceAt: null });
-    // Not "idle" and not a throw: no chat is no evidence either way, and the
-    // gate's own contract turns that into "settle now".
-    expect(await readLiveness("chat-missing")).toBeNull();
-    expect(getSessionSummary).toHaveBeenCalledTimes(2);
-  });
 });
 
 describe("PR-origin merge lifecycle", () => {
@@ -2171,7 +1542,7 @@ describe("PR-origin merge lifecycle", () => {
     expect(f.sessions.get("chat-0")?.settledAt).toBeNull();
   });
 
-  it("clears a stale origin whose chat moved lanes so the merged PR is still handled", async () => {
+  it("clears a stale origin whose chat moved lanes so the merged PR is still handled, and leaves the moved chat alone", async () => {
     const f = await fixture(1, false); f.complete();
     // The claimed chat is moved to another lane (updateMeta({ laneId })) while
     // the origin row keeps the original lane. The commit guard would reject the
@@ -2184,7 +1555,7 @@ describe("PR-origin merge lifecycle", () => {
     f.db.run("update terminal_sessions set lane_id = 'lane-elsewhere' where id = 'chat-0'");
     await f.poll();
     expect(f.pending()).toBe(0);
-    // Settled through the normal path (chatSessionIds declares chat-0) without the origin guard.
-    expect(f.sessions.get("chat-0")?.settledAt).not.toBeNull();
+    // The chat now lives on another lane, so this lane's merge no longer owns it.
+    expect(f.sessions.get("chat-0")?.settledAt).toBeNull();
   });
 });

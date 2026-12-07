@@ -382,11 +382,15 @@ export type CtoRefreshContextResult = {
 
 /** One message of the CTO's conversation, as `readHistory` hands it back. */
 export type CtoHistoryEntry = {
+  /** Pass as `id` to read this message in full. */
+  id?: string;
   role: "user" | "assistant";
-  /** Clipped to about 600 characters. */
+  /** Clipped to about 600 characters on a page; the whole message when read by `id`. */
   text: string;
   at: string;
   sessionId: string;
+  /** True when `text` is an excerpt; read the message by `id` for all of it. */
+  truncated?: boolean;
   /** In a search: true on the entries that matched, false on their neighbours. */
   match?: boolean;
 };
@@ -398,6 +402,8 @@ export type CtoReadHistoryArgs = {
   before?: string | null;
   /** Default 20, at most 50. */
   limit?: number;
+  /** An entry's `id`: returns that one message in full instead of a page. */
+  id?: string | null;
 };
 
 export type CtoHistoryPage = {

@@ -192,6 +192,9 @@ struct WorkChatMessage: Identifiable, Equatable {
   var adeReason: String? = nil
   /// The host's line for `adeReason`; nil from an older host.
   var adeReasonLabel: String? = nil
+  /// A scheduled wake's line ("Scheduled task · Watch main"): it draws as an
+  /// "ADE" row with that line, not as the reader's bubble.
+  var scheduledWakeLine: String? = nil
   /// Concise outcome derived for a completed quiet `cto_stall_nudge` turn
   /// (e.g. "Checked · still working", "Checked · sent it a fix"). Nil while
   /// running, on failed/interrupted turns, or when the scout replied in words.
@@ -1438,6 +1441,9 @@ indirect enum WorkTimelinePayload: Equatable {
   case scheduledWork(WorkScheduledWorkSnapshot)
   /// A scout's bookkeeping between two messages, as one line (`ctoThreadEntries`).
   case ctoNotes(CtoNotesModel)
+  /// A run of the CTO's quiet turns (checks and child reports it closed with
+  /// nothing to say) as one `N quiet checks, nothing new` line (`ctoThreadEntries`).
+  case ctoQuietRun(CtoQuietRunModel)
   case pendingQuestion(WorkPendingQuestionModel)
   case pendingPermission(WorkPendingPermissionModel)
   /// Plan-approval gate: agent has finished planning and is waiting for the
@@ -1518,6 +1524,9 @@ extension WorkTimelinePayload: Hashable {
       hasher.combine(model)
     case .ctoNotes(let model):
       hasher.combine(23)
+      hasher.combine(model)
+    case .ctoQuietRun(let model):
+      hasher.combine(24)
       hasher.combine(model)
     case .pendingQuestion(let model):
       hasher.combine(14)
@@ -1729,6 +1738,9 @@ struct WorkTurnEndMarker: Hashable {
   /// one quiet line instead of a red FAILED divider — a limit is a wait, not a
   /// fault of the turn.
   var usageLimitPaused: Bool = false
+  /// The brain stamped this turn's `done` `quiet` (the CTO closed it with
+  /// `noReply`, or answered with a reaction only).
+  var quiet: Bool = false
   var sourceCount: Int = 0
   /// Stable transcript row keys that were still live when `done` arrived.
   /// Later completion updates never change this snapshot, so a fold cannot
@@ -2627,6 +2639,8 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   var userMessageAdeReasonLabel: String? = nil
   /// True on a `status` event while a silent background wake has not produced visible work yet.
   var statusSilentTurn: Bool? = nil
+  /// True on a `done` the brain stamped `quiet`: the turn told the person nothing.
+  var doneQuiet = false
   /// The other person on a shared lane who wrote this user message (`metadata.author`).
   var userMessageGuestAuthorName: String? = nil
   var userMessageBotAuthor: WorkBotAuthor? = nil
@@ -2634,6 +2648,8 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   /// True for the message that continues a chat after ADE restarted
   /// (`workIsRestartResumeScheduleId`). Never a bubble.
   var userMessageIsRestartResume = false
+  /// A scheduled wake's row line (`AgentChatEventEnvelope.userMessageScheduledWakeLine`).
+  var userMessageScheduledWakeLine: String? = nil
   /// The send id of the send that wrote this user message
   /// (`AgentChatEventEnvelope.userMessageClientSendId`).
   var userMessageClientSendId: String? = nil

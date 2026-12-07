@@ -547,6 +547,10 @@ struct WorkChatMessageBubble: View, Equatable {
         outcome: message.adeOutcome,
         text: message.markdown
       )
+    } else if let wakeLine = message.scheduledWakeLine {
+      // A schedule's prompt is the agent's to read (often a raw command): the
+      // row names the schedule, and the prompt opens below it.
+      WorkAdeMessageRow(reason: "scheduled_wake", hostLabel: wakeLine, text: message.markdown)
     } else {
       userRow
     }
@@ -2465,7 +2469,7 @@ private struct WorkChatGoalSheet: View {
   }
 }
 
-private func workTurnSeparatorTimeLabel(_ iso: String) -> String {
+func workTurnSeparatorTimeLabel(_ iso: String) -> String {
   // Matches desktop's "01:34 AM" turn separator format. Falls back to the raw
   // string when the input isn't an ISO date so we never crash on host quirks.
   if let date = turnSeparatorIsoFormatter.date(from: iso) {

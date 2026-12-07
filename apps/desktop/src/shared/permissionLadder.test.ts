@@ -9,6 +9,7 @@ import {
   permissionLevelForFamily,
   permissionLevelForOpenCode,
   clampGenericPermissionMode,
+  launchPermissionWord,
   permissionCeilingClamp,
   permissionLevelRank,
   resolvePermissionLevel,
@@ -110,6 +111,19 @@ describe("codex axes are independent", () => {
 describe("droid agi", () => {
   it("reads as full autonomy so a switch away keeps the top level", () => {
     expect(permissionLevelForDroid("agi")).toBe("full-auto");
+  });
+});
+
+describe("launchPermissionWord: the word a cloud launch sends for a create", () => {
+  it.each<[string, SessionPermissionFields, string]>([
+    ["Droid plan with a write level stays read-only", { provider: "droid", permissionMode: "plan", droidPermissionMode: "auto-medium" }, "plan"],
+    ["Droid plan with AGI keeps AGI", { provider: "droid", permissionMode: "plan", droidPermissionMode: "agi" }, "full-auto"],
+    ["Copilot with only an interaction mode names no access", { provider: "copilot", interactionMode: "default" }, "default"],
+    ["Claude bypass is full access", { provider: "claude", interactionMode: "default", claudePermissionMode: "bypassPermissions" }, "full-auto"],
+    ["Codex flags for full access", { provider: "codex", codexConfigSource: "flags", codexSandbox: "danger-full-access", codexApprovalPolicy: "never" }, "full-auto"],
+    ["Codex config.toml", { provider: "codex", codexConfigSource: "config-toml" }, "config-toml"],
+  ])("%s", (_name, fields, word) => {
+    expect(launchPermissionWord(fields)).toBe(word);
   });
 });
 

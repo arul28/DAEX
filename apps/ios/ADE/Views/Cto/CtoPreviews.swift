@@ -330,6 +330,50 @@ enum CtoPreviewData {
     return out
   }
 
+  /// A watch the CTO keeps overnight: checks and child reports it closed with
+  /// `noReply` fold into one line per run; the person's message and the one
+  /// check with news stay.
+  static var quietTranscript: [WorkChatEnvelope] {
+    var out: [WorkChatEnvelope] = []
+    var sequence = 0
+    func add(_ event: WorkChatEvent, minutesAgo: Double, configure: (inout WorkChatEnvelope) -> Void = { _ in }) {
+      sequence += 1
+      var item = envelope(sequence, event, minutesAgo: minutesAgo)
+      configure(&item)
+      out.append(item)
+    }
+    func quietTurn(_ turnId: String, minutesAgo: Double, childReport: Bool = false) {
+      let text = childReport
+        ? "\"Fix login\" · Codex · finished\n\nYour subagent \"Fix login\" finished a turn."
+        : "(Check `gh run list --repo acme/app --workflow release.yml --limit 1`.) Nothing new: end with noReply."
+      add(.userMessage(text: text, attachments: nil, turnId: turnId, steerId: nil, deliveryState: "delivered", processed: true), minutesAgo: minutesAgo) {
+        $0.userMessageWrittenByAde = true
+        if childReport {
+          $0.userMessageAdeReason = "cto_child_report"
+          $0.userMessageAdeReasonLabel = "A chat it started reported back"
+        } else {
+          $0.userMessageScheduledWakeLine = "Scheduled task · Watch the release build"
+        }
+      }
+      add(.toolCall(tool: "mcp__ade__noReply", argsText: "{}", itemId: "nr-\(turnId)", parentItemId: nil, turnId: turnId), minutesAgo: minutesAgo - 0.05)
+      add(.done(status: "completed", summary: "", usage: nil, turnId: turnId, model: "claude-opus-5-5", modelId: "anthropic/claude-opus-5-5"), minutesAgo: minutesAgo - 0.1) {
+        $0.doneQuiet = true
+      }
+    }
+    add(.userMessage(text: "Watch the release build tonight and tell me when it ships.", attachments: nil, turnId: "t1", steerId: nil, deliveryState: "delivered", processed: true), minutesAgo: 240)
+    add(.assistantText(text: "On it. I'll check every 20 minutes and only speak up when something changes.", turnId: "t1", itemId: "m-1"), minutesAgo: 239.8)
+    add(.done(status: "completed", summary: "", usage: nil, turnId: "t1", model: "claude-opus-5-5", modelId: "anthropic/claude-opus-5-5"), minutesAgo: 239.7)
+    for index in 0..<8 { quietTurn("q-\(index)", minutesAgo: 220 - Double(index) * 20, childReport: index == 3) }
+    add(.userMessage(text: "(Check `gh run list --repo acme/app --workflow release.yml --limit 1`.)", attachments: nil, turnId: "t-news", steerId: nil, deliveryState: "delivered", processed: true), minutesAgo: 60) {
+      $0.userMessageWrittenByAde = true
+      $0.userMessageScheduledWakeLine = "Scheduled task · Watch the release build"
+    }
+    add(.assistantText(text: "The release build finished: **v1.4.2** is out.", turnId: "t-news", itemId: "m-news"), minutesAgo: 59.8)
+    add(.done(status: "completed", summary: "", usage: nil, turnId: "t-news", model: "claude-opus-5-5", modelId: "anthropic/claude-opus-5-5"), minutesAgo: 59.7)
+    for index in 0..<3 { quietTurn("q2-\(index)", minutesAgo: 40 - Double(index) * 15) }
+    return out
+  }
+
   static var transcript: [WorkChatEnvelope] {
     // The CTO's 👀 on the first question, and the person's 🎉 + part reaction on its answer.
     var firstQuestion = envelope(1, .userMessage(text: "Morning. Where are we on the login flake?", attachments: nil, turnId: "t1", steerId: nil, deliveryState: "delivered", processed: true), minutesAgo: 30)
@@ -425,6 +469,8 @@ struct CtoPreviewHost: View {
       CtoThreadFixture(live: workingLive, store: store)
     case .ctoSpawns:
       CtoThreadFixture(live: live, store: store, transcript: CtoPreviewData.spawnTranscript, isStreaming: false)
+    case .ctoQuietChecks:
+      CtoThreadFixture(live: live, store: store, transcript: CtoPreviewData.quietTranscript, isStreaming: false)
     case .ctoProfile:
       CtoThreadFixture(live: workingLive, store: store, presentsProfile: .activity)
     case .ctoProfileLibrary:

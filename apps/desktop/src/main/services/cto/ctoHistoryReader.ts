@@ -17,10 +17,23 @@ const CTO_HISTORY_CACHE_MAX_SESSIONS = 12;
  * history never stalls one call.
  */
 const CTO_HISTORY_CALL_BYTE_BUDGET = 8 * 1024 * 1024;
-/** `searchText`: the whole message, lower case, so a search finds words past the excerpt. */
-type CtoHistoryRow = CtoHistoryEntry & { offset: number; searchText: string };
+/**
+ * `fullText`: the message as written (up to `CTO_HISTORY_FULL_MAX_CHARS`), so
+ * `readHistory({ id })` hands back a whole reply; `searchText` is built from it
+ * the first time a search reads the row.
+ */
+type CtoHistoryRow = {
+  role: CtoHistoryEntry["role"];
+  at: string;
+  sessionId: string;
+  offset: number;
+  fullText: string;
+  searchText?: string;
+};
 /** How much of one message a search reads; a pasted log past this is not searched. */
 const CTO_HISTORY_SEARCH_MAX_CHARS = 20_000;
+/** The most one full read returns; a longer message ends with a note saying so. */
+const CTO_HISTORY_FULL_MAX_CHARS = 200_000;
 /**
  * One CTO session's messages parsed so far: transcript bytes [start, end),
  * oldest first, each keyed by the byte offset of its first row. `start` is
@@ -67,32 +80,95 @@ const readCtoTranscriptBack = async (
   return { rows, startOffset: cursor };
 };
 
+/** What a search reads of a message: its first `CTO_HISTORY_SEARCH_MAX_CHARS`, whitespace collapsed, lower case. */
+const searchTextOf = (text: string): string =>
+  text.replace(/\s+/g, " ").trim().slice(0, CTO_HISTORY_SEARCH_MAX_CHARS).toLowerCase();
+
+/**
+ * The transcript rows as history rows, oldest first. `mergedOut`, when given,
+ * gets each row's offset mapped to the offsets of the later fragments merged
+ * into it, so an id naming a fragment finds its message.
+ */
 const ctoHistoryRowsFrom = (
   sessionId: string,
   rows: Array<{ envelope: AgentChatEventEnvelope; offset: number }>,
+  mergedOut?: Map<number, readonly number[]>,
 ): CtoHistoryRow[] => {
   const offsetByEnvelope = new WeakMap<AgentChatEventEnvelope, number>();
   for (const row of rows) offsetByEnvelope.set(row.envelope, row.offset);
   const offsets: Array<number | null> = [];
   const entries = transcriptEntriesFromEnvelopes(sessionId, rows.map((row) => row.envelope), {
     sourceOffsetForEnvelope: (envelope) => offsetByEnvelope.get(envelope) ?? null,
-    onEntrySourceOffset: (offset) => offsets.push(offset),
+    onEntrySourceOffset: (offset, merged) => {
+      offsets.push(offset);
+      if (mergedOut && offset != null && merged.length > 0) mergedOut.set(offset, merged);
+    },
   });
   const fallbackOffset = rows[0]?.offset ?? 0;
   return entries
     .map((entry, index): CtoHistoryRow => {
-      const text = (entry.role === "user" ? entry.displayText?.trim() || entry.text : entry.text).replace(/\s+/g, " ").trim();
+      const raw = (entry.role === "user" ? entry.displayText?.trim() || entry.text : entry.text).trim();
       return {
         role: entry.role,
-        text: text.length > CTO_HISTORY_TEXT_MAX_CHARS ? `${text.slice(0, CTO_HISTORY_TEXT_MAX_CHARS - 1)}…` : text,
         at: entry.timestamp,
         sessionId,
         offset: offsets[index] ?? fallbackOffset,
-        searchText: text.slice(0, CTO_HISTORY_SEARCH_MAX_CHARS).toLowerCase(),
+        ...(raw.length > CTO_HISTORY_FULL_MAX_CHARS
+          ? {
+            fullText: `${raw.slice(0, CTO_HISTORY_FULL_MAX_CHARS)}\n… (the rest of this ${raw.length.toLocaleString("en-US")}-character message is not shown)`,
+            // Built from the whole message: the cut above must not hide a word a search reaches.
+            searchText: searchTextOf(raw),
+          }
+          : { fullText: raw }),
       };
     })
-    .filter((entry) => entry.text.length > 0)
+    .filter((entry) => entry.fullText.length > 0)
     .sort((a, b) => a.offset - b.offset);
+};
+
+/** The first window `readCtoHistoryRowAt` reads past a message, and the most it grows to. */
+const CTO_HISTORY_ROW_WINDOW_BYTES = 1024 * 1024;
+const CTO_HISTORY_ROW_WINDOW_MAX_BYTES = 64 * 1024 * 1024;
+
+/**
+ * The whole message at `offset`, read where it lies, so a by-id read is never
+ * a fragment the cache split at a budget edge. A person's message is one row
+ * and comes back as it is. Any other parses from the person message at or
+ * before `offset`, as a cached chunk does, through windows that grow past it
+ * until the next person message closes it or the file ends. An `offset` inside
+ * a message (a cached fragment's id) names the message that holds it. Leaves
+ * the cache alone.
+ */
+const readCtoHistoryRowAt = async (
+  sessionId: string,
+  transcriptPath: string,
+  offset: number,
+  fileEnd: number,
+): Promise<CtoHistoryRow | null> => {
+  // An offset past the file's end names nothing (a live transcript can shrink).
+  if (offset < 0 || offset >= fileEnd) return null;
+  for (let window = CTO_HISTORY_ROW_WINDOW_BYTES; ; window *= 4) {
+    const before = Math.min(fileEnd, offset + window);
+    const read = await readCtoTranscriptBack(sessionId, transcriptPath, before, (rows, startOffset) =>
+      startOffset === 0 || rows.some((row) => row.offset <= offset && isFreshTranscriptStart(row.envelope)));
+    const at = read.rows.find((row) => row.offset === offset);
+    if (at && isFreshTranscriptStart(at.envelope)) {
+      return ctoHistoryRowsFrom(sessionId, [at]).find((row) => row.offset === offset) ?? null;
+    }
+    const opener = [...read.rows].reverse().find((row) => row.offset <= offset && isFreshTranscriptStart(row.envelope));
+    const closer = read.rows.find((row) => row.offset > offset && isFreshTranscriptStart(row.envelope));
+    if (closer || before >= fileEnd) {
+      const chunk = read.rows.filter((row) => row.offset >= (opener?.offset ?? 0) && (!closer || row.offset < closer.offset));
+      const merged = new Map<number, readonly number[]>();
+      const rows = ctoHistoryRowsFrom(sessionId, chunk, merged);
+      // The message that holds the envelope at `offset`, by identity: streamed
+      // messages can interleave, so the nearest earlier row may be another one.
+      return rows.find((row) => row.offset === offset || merged.get(row.offset)?.includes(offset))
+        ?? [...rows].reverse().find((row) => row.offset <= offset)
+        ?? null;
+    }
+    if (window >= CTO_HISTORY_ROW_WINDOW_MAX_BYTES) return null;
+  }
 };
 
 /**
@@ -129,6 +205,31 @@ const extendCtoHistoryBack = async (
 };
 
 const ctoHistoryCursor = (sessionId: string, offset: number): string => `${sessionId}@${offset}`;
+
+const parseCtoHistoryCursor = (cursor: string): { sessionId: string; offset: number } | null => {
+  const at = cursor.lastIndexOf("@");
+  if (at <= 0) return null;
+  const offset = Number(cursor.slice(at + 1));
+  return Number.isFinite(offset) ? { sessionId: cursor.slice(0, at), offset } : null;
+};
+
+const collapsedText = (row: CtoHistoryRow): string => row.fullText.replace(/\s+/g, " ").trim();
+
+const ctoHistorySearchText = (row: CtoHistoryRow): string => (row.searchText ??= searchTextOf(row.fullText));
+
+/** A page entry: the excerpt, plus the id that reads the whole message when it was cut. */
+const ctoHistoryEntryOf = (row: CtoHistoryRow): CtoHistoryEntry => {
+  const text = collapsedText(row);
+  const truncated = text.length > CTO_HISTORY_TEXT_MAX_CHARS;
+  return {
+    id: ctoHistoryCursor(row.sessionId, row.offset),
+    role: row.role,
+    text: truncated ? `${text.slice(0, CTO_HISTORY_TEXT_MAX_CHARS - 1)}…` : text,
+    at: row.at,
+    sessionId: row.sessionId,
+    ...(truncated ? { truncated: true } : {}),
+  };
+};
 
 /**
  * The CTO's history reader. It keeps the parsed state of the most recent CTO
@@ -189,19 +290,33 @@ export function createCtoHistoryReader({ listCtoSessions, resolveTranscriptPath 
   const readCtoHistoryNow = async (args: CtoReadHistoryArgs): Promise<CtoHistoryPage> => {
     const limit = Math.max(1, Math.min(50, Math.floor(args.limit ?? 20)));
     const sessions = await listCtoSessions();
+    const budget = { bytes: CTO_HISTORY_CALL_BYTE_BUDGET };
+    const id = args.id?.trim() || null;
+    if (id) {
+      // One message in full, by the `id` a page entry carries.
+      const target = parseCtoHistoryCursor(id);
+      const session = target ? sessions.find((candidate) => candidate.sessionId === target.sessionId) : undefined;
+      if (!target || !session) return { entries: [], nextBefore: null };
+      const state = await loadCtoHistoryState(session.sessionId, session.status !== "ended");
+      if (!state) return { entries: [], nextBefore: null };
+      const row = await readCtoHistoryRowAt(session.sessionId, state.path, target.offset, state.end);
+      if (row) return { entries: [{ ...ctoHistoryEntryOf(row), text: row.fullText, truncated: false }], nextBefore: null };
+      // Too far from its turn's end to rebuild: the cached row, which may be
+      // only part of the message, says so.
+      const cached = target.offset < state.end ? state.rows.find((candidate) => candidate.offset === target.offset) : undefined;
+      return cached
+        ? { entries: [{ ...ctoHistoryEntryOf(cached), text: cached.fullText, truncated: true }], nextBefore: null }
+        : { entries: [], nextBefore: null };
+    }
     const before = args.before?.trim() || null;
     let startIndex = 0;
     let bound = Number.POSITIVE_INFINITY;
     if (before) {
-      const at = before.lastIndexOf("@");
-      const cursorSessionId = at > 0 ? before.slice(0, at) : "";
-      const offset = at > 0 ? Number(before.slice(at + 1)) : Number.NaN;
-      startIndex = sessions.findIndex((session) => session.sessionId === cursorSessionId);
-      if (startIndex < 0 || !Number.isFinite(offset)) return { entries: [], nextBefore: null };
-      bound = offset;
+      const cursor = parseCtoHistoryCursor(before);
+      startIndex = cursor ? sessions.findIndex((session) => session.sessionId === cursor.sessionId) : -1;
+      if (!cursor || startIndex < 0) return { entries: [], nextBefore: null };
+      bound = cursor.offset;
     }
-    const budget = { bytes: CTO_HISTORY_CALL_BYTE_BUDGET };
-    const strip = ({ offset: _offset, searchText: _searchText, ...entry }: CtoHistoryRow): CtoHistoryEntry => entry;
     const countBefore = (rows: CtoHistoryRow[], limitOffset: number): number => {
       let count = 0;
       while (count < rows.length && rows[count]!.offset < limitOffset) count += 1;
@@ -224,20 +339,20 @@ export function createCtoHistoryReader({ listCtoSessions, resolveTranscriptPath 
         out.push(...state.rows.slice(available - take, available).reverse());
         if (out.length >= limit) {
           const more = available > take || state.start > 0 || index < sessions.length - 1;
-          return { entries: out.map(strip), nextBefore: more ? ctoHistoryCursor(session.sessionId, out[out.length - 1]!.offset) : null };
+          return { entries: out.map(ctoHistoryEntryOf), nextBefore: more ? ctoHistoryCursor(session.sessionId, out[out.length - 1]!.offset) : null };
         }
         if (state.start > 0) {
           // Out of budget before this session's head: go on from here next call.
           const oldest = out[out.length - 1];
           return {
-            entries: out.map(strip),
+            entries: out.map(ctoHistoryEntryOf),
             nextBefore: oldest && oldest.sessionId === session.sessionId
               ? ctoHistoryCursor(session.sessionId, oldest.offset)
               : ctoHistoryCursor(session.sessionId, state.start),
           };
         }
       }
-      return { entries: out.map(strip), nextBefore: null };
+      return { entries: out.map(ctoHistoryEntryOf), nextBefore: null };
     }
 
     const out: CtoHistoryEntry[] = [];
@@ -258,7 +373,7 @@ export function createCtoHistoryReader({ listCtoSessions, resolveTranscriptPath 
         }
         if (at < 0) break;
         const entry = state.rows[at]!;
-        const haystack = entry.searchText;
+        const haystack = ctoHistorySearchText(entry);
         if (words.every((word) => haystack.includes(word))) {
           if (hits >= limit) return { entries: out, nextBefore: lastHit };
           hits += 1;
@@ -269,7 +384,7 @@ export function createCtoHistoryReader({ listCtoSessions, resolveTranscriptPath 
             const key = ctoHistoryCursor(session.sessionId, neighbour.offset);
             if (shown.has(key)) continue;
             shown.add(key);
-            out.push({ ...strip(neighbour), match: near === at });
+            out.push({ ...ctoHistoryEntryOf(neighbour), match: near === at });
           }
         }
         at -= 1;
