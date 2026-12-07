@@ -315,13 +315,15 @@ export function useLinearBrowserData({
   }, [cacheKey, filters, serverOrder, setListedKey, showCompletedIssues]);
 
   // An issue made while the list shows joins it at once, where it belongs.
+  // When only Linear can say (a text query, a view, a label), it is asked again.
   useEffect(() => subscribeIssueCreated((event) => {
     if (event.provider !== "linear") return;
     const args = buildIssueSearchArgs(filters, null, { order: serverOrder, showCompletedIssues });
     const viewerId = getBrowserCacheEntry(cacheKey).quickView?.viewer?.id ?? null;
-    if (!issueMatchesSearch(event.issue, args, viewerId)) return;
-    setIssues((current) => mergeIssuePages([event.issue], current));
-  }), [cacheKey, filters, serverOrder, showCompletedIssues]);
+    const matches = issueMatchesSearch(event.issue, args, viewerId);
+    if (matches === null) searchIssues(false, true);
+    else if (matches) setIssues((current) => mergeIssuePages([event.issue], current));
+  }), [cacheKey, filters, searchIssues, serverOrder, showCompletedIssues]);
 
   // Only a new refresh press forces a reload; a project or machine switch
   // after one reads through the cache like any other load.

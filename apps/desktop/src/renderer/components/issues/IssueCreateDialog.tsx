@@ -435,7 +435,7 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
     setError(null);
     try {
       if (provider === "linear") {
-        const issue = await submitLinearIssue({ teamId, projectRoot, title: trimmed, description: `${body}${contextFooter}`, fields: linear, pin });
+        const issue = await submitLinearIssue({ teamId, title: trimmed, description: `${body}${contextFooter}`, fields: linear, pin });
         showToast({
           tone: "success",
           title: `Created ${issue.identifier}`,

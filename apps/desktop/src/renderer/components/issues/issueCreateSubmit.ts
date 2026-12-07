@@ -8,7 +8,6 @@ import {
 } from "../../../shared/githubIssueTemplates";
 import { normalizeGitHubIssue, type GitHubIssueDetail, type GitHubRepo } from "./githubIssueStore";
 import type { GitHubFields, JiraFields, LinearFields } from "./issueCreateDraft";
-import { peekLinearIssue } from "./linearIssueStore";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -26,7 +25,6 @@ const NO_MACHINE_MESSAGE = "No computer that has this project is online.";
 export async function submitLinearIssue(input: {
   /** The team's Linear id, which saves a lookup by key before the create. */
   teamId: string | null;
-  projectRoot: string | null;
   title: string;
   description: string;
   fields: LinearFields;
@@ -40,7 +38,7 @@ export async function submitLinearIssue(input: {
   let parentId: string | null = null;
   const parent = fields.parent.trim();
   if (parent) {
-    const parentIssue = peekLinearIssue(input.projectRoot, parent) ?? await window.ade?.cto?.getLinearIssue?.({ issueId: parent }, pin);
+    const parentIssue = await window.ade?.cto?.getLinearIssue?.({ issueId: parent }, pin);
     if (!parentIssue) throw new Error(`Linear didn't return the parent ${parent}.`);
     parentId = parentIssue.id;
   }

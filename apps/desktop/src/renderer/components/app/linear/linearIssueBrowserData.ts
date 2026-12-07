@@ -104,26 +104,44 @@ export function cachedLinearBrowserIssues(): NormalizedLinearIssue[] {
   return [...byId.values()];
 }
 
+/** Issues made in this window, newest last, so a read that began before one still shows it. */
+const createdIssues: Array<{ seq: number; issue: NormalizedLinearIssue }> = [];
+let createdSeq = 0;
+const MAX_CREATED_KEPT = 20;
+
+/** `result` with `issues` added where they surely belong (a first page, a sure match). */
+function withCreatedIssues(
+  result: CtoSearchLinearIssuesResult,
+  args: CtoSearchLinearIssuesArgs,
+  viewerId: string | null,
+  issues: NormalizedLinearIssue[],
+): CtoSearchLinearIssuesResult {
+  if (args.after) return result;
+  const added = issues.filter((issue) => !result.issues.some((listed) => listed.id === issue.id)
+    && issueMatchesSearch(issue, args, viewerId) === true);
+  if (added.length === 0) return result;
+  return {
+    ...result,
+    issues: [...added.reverse(), ...result.issues],
+    totalCount: result.totalCount == null ? result.totalCount : result.totalCount + added.length,
+  };
+}
+
 // A new issue may belong in any list read before it: a first page it surely
 // belongs in holds it at once, so a list painted from the cache never drops it
 // until Linear answers. Every list is read again the next time it shows.
 subscribeIssueCreated((event) => {
   if (event.provider !== "linear") return;
   const { issue } = event;
+  createdSeq += 1;
+  createdIssues.push({ seq: createdSeq, issue });
+  if (createdIssues.length > MAX_CREATED_KEPT) createdIssues.shift();
   for (const entry of linearIssueBrowserCache.values()) {
     const viewerId = entry.quickView?.viewer?.id ?? null;
     for (const [key, search] of entry.searches) {
       search.fetchedAt = 0;
-      const result = search.result;
-      if (!result || result.issues.some((listed) => listed.id === issue.id)) continue;
       // The cache key is the search's own args (`searchCacheKey`).
-      const args = JSON.parse(key) as CtoSearchLinearIssuesArgs;
-      if (args.after || issueMatchesSearch(issue, args, viewerId) !== true) continue;
-      search.result = {
-        ...result,
-        issues: [issue, ...result.issues],
-        totalCount: result.totalCount == null ? result.totalCount : result.totalCount + 1,
-      };
+      if (search.result) search.result = withCreatedIssues(search.result, JSON.parse(key) as CtoSearchLinearIssuesArgs, viewerId, [issue]);
     }
     entry.counts.clear();
   }
@@ -300,9 +318,20 @@ export function readSearchPage(
   const key = searchCacheKey(args);
   const cached = entry.searches.get(key);
   if (cached?.promise) return cached.promise;
+  const seqAtStart = createdSeq;
   const promise = window.ade.cto!.searchLinearIssues(args, pin).then(
-    (result) => {
+    (answer) => {
+      if (createdSeq === seqAtStart) {
+        rememberSearchResult(entry, key, answer);
+        return answer;
+      }
+      // Linear answered from before an issue made meanwhile: show the issue,
+      // and read the list again the next time it shows.
+      const created = createdIssues.filter((item) => item.seq > seqAtStart).map((item) => item.issue);
+      const result = withCreatedIssues(answer, args, entry.quickView?.viewer?.id ?? null, created);
       rememberSearchResult(entry, key, result);
+      const stored = entry.searches.get(key);
+      if (stored) stored.fetchedAt = 0;
       return result;
     },
     (error: unknown) => {
