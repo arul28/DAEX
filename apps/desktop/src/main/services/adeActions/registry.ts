@@ -3161,6 +3161,7 @@ function buildLaneDomainService(runtime: AdeRuntime): OpaqueService {
     },
     getDependencyStatus: (args?: GetLaneDependencyStatusArgs): Promise<LaneDependencyStatus> =>
       readLaneDependencyStatus(laneDependencyStatusDeps(runtime), { refresh: args?.refresh === true }),
+    getHotSparePoolStatus: () => runtime.laneService.getHotSparePoolStatus(),
     acknowledgeDependencyStatus: (args?: AcknowledgeLaneDependencyStatusArgs): Promise<LaneDependencyStatus> => {
       const lockfiles = Array.isArray(args?.lockfiles)
         ? args.lockfiles.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)

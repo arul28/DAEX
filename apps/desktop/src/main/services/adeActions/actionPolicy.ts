@@ -861,6 +861,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "getDefaultTemplate",
     "getNewLaneDefaults",
     "getDependencyStatus",
+    "getHotSparePoolStatus",
     "getDeleteRisk",
     "getLeftoverWorktree",
     "getReclaimRisk",

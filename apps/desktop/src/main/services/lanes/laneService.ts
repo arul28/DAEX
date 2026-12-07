@@ -70,6 +70,12 @@ import {
   LaneUnsavedWorkError,
   worktreeRemovalRefusal,
 } from "./laneFolderRemoval";
+import {
+  HOT_SPARE_POOL_DIR_NAME,
+  isPathInsideHotSparePool,
+  type HotSparePoolStatus,
+  type LaneHotSparePool,
+} from "./hotSparePool";
 // Imported from here by the Windows lock-retry regression test.
 export { removeWorktreeDirectoryWithRecovery };
 import { gitLongPathArgs } from "../git/gitLongPaths";
@@ -1764,6 +1770,7 @@ export function createLaneService({
   onLinearIssueLinked,
   onLinearIssueSessionLinked,
   teardownDeps,
+  hotSparePool,
   noRepository = false,
   logger: injectedLogger
 }: {
@@ -1792,6 +1799,8 @@ export function createLaneService({
     linkedAt: string;
   }) => void | Promise<void>;
   teardownDeps?: LaneDeleteTeardownDeps;
+  /** Optional local hot-spare worktree pool for instant lane creation and safe recycling. */
+  hotSparePool?: LaneHotSparePool | null;
   /**
    * The root is no git repository and never holds a worktree (the DAEX Scouts
    * bots scope): the lane list skips the worktree reconcile, which would run
@@ -3092,29 +3101,12 @@ export function createLaneService({
     canonicalProjectRoot,
     canonicalWorktreesDir,
     canonicalPrimaryWorktreePath,
+    path.join(normalizedWorktreesDir, HOT_SPARE_POOL_DIR_NAME),
+    path.join(canonicalWorktreesDir, HOT_SPARE_POOL_DIR_NAME),
   ]);
 
-  /**
-   * Whether a lane folder sits directly inside ADE's managed worktrees folder,
-   * under either spelling of that folder.
-   *
-   * `worktreesDir` reaches this service through `path.resolve` only, while a
-   * lane adopted from git holds `fs.realpathSync.native` output — and on Windows
-   * those two disagree in ways that have nothing to do with symlinks. Measured
-   * on this machine: `path.resolve` preserves an 8.3 short name
-   * (`C:\Users\me\DOCUME~1\...`) that `realpathSync.native` expands, and it
-   * preserves a lowercase drive letter that `realpathSync.native` normalizes to
-   * `C:`. OneDrive Known Folder Move makes it certain rather than incidental,
-   * because Documents becomes a junction.
-   *
-   * Both spellings name the same directory, so accepting either only ever
-   * re-admits ADE's own worktrees. `pathsEqual` on top of that covers the drive
-   * letter and any other case difference. This is the same "either spelling"
-   * rule the restore path and the residual-cleanup rails already apply; reclaim
-   * comparing against one spelling alone is what made "Archive & Reclaim"
-   * unreachable for lanes ADE itself created.
-   */
   const isDirectlyInsideManagedWorktreesDir = (normalizedWorktreePath: string): boolean => {
+    if (path.basename(normalizedWorktreePath) === HOT_SPARE_POOL_DIR_NAME) return false;
     const parent = path.dirname(normalizedWorktreePath);
     return pathsEqual(parent, normalizedWorktreesDir) || pathsEqual(parent, canonicalWorktreesDir);
   };
@@ -3421,6 +3413,7 @@ export function createLaneService({
           !wt.isBare &&
           !wt.isPrunable &&
           !protectedRootPaths.has(wt.path) &&
+          !isPathInsideHotSparePool(wt.path, normalizedWorktreesDir, canonicalWorktreesDir) &&
           (ownershipScope === "repository" || isPathUnderManagedWorktreesDir(wt.path)) &&
           !registeredPaths.has(wt.path) &&
           !isPendingWorktreeCreation(wt.path, wt.branch)
@@ -4618,11 +4611,26 @@ export function createLaneService({
         // nothing was created, so there is nothing to clean up, and the
         // cleanup below must not delete a branch this call never made.
         const createSignal = runtimeOptions.signal;
-        await runGitWorktreeMutation(() => {
+        let claimedFromHotSpare = false;
+        await runGitWorktreeMutation(async () => {
           // Also checked here: a call nested in another mutation skips the queue.
           if (createSignal?.aborted) throw new AdeExpectedError(LANE_CREATE_CANCEL_MESSAGE, "user");
           gitStarted = true;
-          return runGitOrThrow(["worktree", "add", "-b", branchRef, worktreePath, args.startPoint], {
+          if (hotSparePool && !branchPreexisted) {
+            const claim = await hotSparePool.claimSpare({
+              laneId,
+              branchRef,
+              startPoint: args.startPoint,
+              targetWorktreePath: worktreePath,
+              branchPreexisted,
+              ...(createSignal ? { signal: createSignal } : {}),
+            });
+            if (claim.hit) {
+              claimedFromHotSpare = true;
+              return;
+            }
+          }
+          await runGitOrThrow(["worktree", "add", "-b", branchRef, worktreePath, args.startPoint], {
             cwd: projectRoot,
             ...TREE_WRITE_GIT_LIMITS,
             // English output: the progress parser reads it, and the failure
@@ -4642,7 +4650,7 @@ export function createLaneService({
           });
         }, createSignal ? { signal: createSignal, message: LANE_CREATE_CANCEL_MESSAGE } : undefined);
         endLaneGitWriteStopWindow(createSignal);
-        refreshNewWorktreeIndexSoon(worktreePath);
+        if (!claimedFromHotSpare) refreshNewWorktreeIndexSoon(worktreePath);
       } catch (addError) {
         // A cancelled or stopped checkout leaves a half-written worktree
         // registered (and still locked "initializing" by the killed git) plus
@@ -4824,6 +4832,8 @@ export function createLaneService({
       lane: summary,
       ...(runtimeOptions.origin ? { origin: runtimeOptions.origin } : {}),
     });
+
+    hotSparePool?.ensureWarmSpareInBackground();
 
     return summary;
   };
@@ -6689,6 +6699,11 @@ export function createLaneService({
               // and stops at the first held file.)
               const ownRecord = isWindows ? null : findOwnWorktreeRecord(target, projectRoot);
               if (!isWindows && !ownRecord && await hasOtherPrunableWorktree(target)) return null;
+              // Snapshot the lane's `.git/index` (~1 ms) before removing its worktree record
+              // so background recycling can fast-reset only changed files.
+              if (hotSparePool) {
+                hotSparePool.captureIndexForRecycle(laneId, ownRecord ?? findOwnWorktreeRecord(target, projectRoot));
+              }
               // Git kept the worktree (it is locked, or prune failed): the
               // folder is back and `git worktree remove` decides.
               const { trashPath } = await moveWorktreeAsideAndPrune(target, {
@@ -6718,8 +6733,28 @@ export function createLaneService({
               });
               if (!trashPath) return null;
               residualWorktreeCleanup.deleteRow(target);
-              removeLaneTrashInBackground(trashPath, logger);
-              void sweepLaneDeletingTrash(path.dirname(target), logger);
+              if (hotSparePool) {
+                const parentDir = path.dirname(target);
+                void hotSparePool
+                  .recycleOrRemoveTrash({
+                    laneId,
+                    trashPath,
+                    fallbackRemove: (p) => removeLaneTrashInBackground(p, logger),
+                  })
+                  .catch((error) => {
+                    logger.warn("lane.hot_spare.recycle_unexpected_error", {
+                      laneId,
+                      error: error instanceof Error ? error.message : String(error),
+                    });
+                    removeLaneTrashInBackground(trashPath, logger);
+                  })
+                  .finally(() => {
+                    void sweepLaneDeletingTrash(parentDir, logger);
+                  });
+              } else {
+                removeLaneTrashInBackground(trashPath, logger);
+                void sweepLaneDeletingTrash(path.dirname(target), logger);
+              }
               return { detail: `${target} (removing files in the background)` };
             };
             const renamedAside = await renameAsideWorktree();
@@ -10619,6 +10654,10 @@ export function createLaneService({
 
     invalidateCache(): void {
       invalidateLaneListCache();
+    },
+
+    getHotSparePoolStatus(): Promise<HotSparePoolStatus | null> {
+      return hotSparePool ? hotSparePool.getStatus() : Promise.resolve(null);
     },
 
     getFilesWorkspaces(): Array<{

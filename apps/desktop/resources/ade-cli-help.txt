@@ -323,6 +323,7 @@ Lanes
                                                     --lane defaults to DAEX_LANE_ID / ADE_LANE_ID
     $ daex lanes deps [--refresh] --text             Check lockfiles and installed dependencies in the main
                                                     checkout (not a lane's worktree)
+    $ daex lanes pool status --text                 Show the local hot-spare worktree pool status and eligibility
     $ daex lanes templates list --machine "<name>" --text
                                                     Templates follow your account per repository; --machine reads them via that computer
     $ daex lanes link-linear-issue <lane> --linear-issue-json '{...}'

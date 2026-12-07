@@ -4898,6 +4898,9 @@ app.whenReady().then(async () => {
         createSyncService,
         openKvDb,
         createLaneService,
+        createLaneHotSparePool,
+        hotSpareConfigFromProjectConfig,
+        configuredDepRootsFromProjectConfig,
         createLaneEnvironmentService,
         createLaneTemplateService,
         createProjectNewLaneSettings,
@@ -5176,6 +5179,19 @@ app.whenReady().then(async () => {
     };
 
     const laneTeardownDeps: LaneDeleteTeardownDeps = {};
+    let projectConfigServiceRef: ReturnType<typeof createProjectConfigService> | null = null;
+    const hotSparePool = createLaneHotSparePool({
+      projectRoot,
+      worktreesDir: adePaths.worktreesDir,
+      defaultBaseRef: baseRef,
+      logger,
+      getConfig: () => hotSpareConfigFromProjectConfig(projectConfigServiceRef?.getEffective().laneHotSpares),
+      getConfiguredDepRoots: () => configuredDepRootsFromProjectConfig(projectConfigServiceRef?.getEffective()),
+      listActiveLaneIds: () => new Set(
+        db.all<{ id: string }>("select id from lanes where project_id = ?", [projectId]).map((r) => r.id),
+      ),
+    });
+    hotSparePool.start();
     const laneService = createLaneService({
       db,
       projectRoot,
@@ -5183,6 +5199,7 @@ app.whenReady().then(async () => {
       defaultBaseRef: baseRef,
       worktreesDir: adePaths.worktreesDir,
       operationService,
+      hotSparePool,
       onHeadChanged: handleHeadChanged,
       onRebaseEvent: (event) => {
         emitProjectEvent(projectRoot, IPC.lanesRebaseEvent, event);
@@ -5322,6 +5339,7 @@ app.whenReady().then(async () => {
       // A key a config write offers goes to the key store, never the file.
       storeOfferedApiKey: saveOfferedApiKey,
     });
+    projectConfigServiceRef = projectConfigService;
     const projectSecretService = createProjectSecretService(projectRoot, {
       getAccountVault: () => accountVaultBridge,
       logger,
@@ -5333,6 +5351,7 @@ app.whenReady().then(async () => {
       logger,
       broadcastEvent: (ev) =>
         emitProjectEvent(projectRoot, IPC.lanesEnvEvent, ev),
+      hotSparePool,
       // Setup scripts run unrestricted shell and can come from repo-committed
       // shared config, so the executor gets the same trust gate test suites use.
     });
@@ -7946,6 +7965,7 @@ app.whenReady().then(async () => {
       configReloadService,
       rpcSocketServer,
       rpcSocketPath,
+      hotSparePool,
       disposeTimers: [staleSessionReconcileTimer],
     };
   };
@@ -8574,6 +8594,11 @@ app.whenReady().then(async () => {
       ctx.storageInsightsService?.dispose();
     } catch {
       // Scheduled maintenance teardown is best effort.
+    }
+    try {
+      ctx.hotSparePool?.stop();
+    } catch {
+      // Best effort.
     }
     // The CTO archive's SQLite handle: on Windows an open archive.db keeps the
     // project folder from being moved or deleted. `close` never throws.

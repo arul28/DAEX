@@ -354,6 +354,18 @@ export type LaneCleanupConfig = {
 
 export type LaneFreeUpSpaceMode = "ask" | "auto";
 
+/** Machine-local hot-spare worktree pool configuration (`local.yaml`). */
+export type LaneHotSparesConfig = {
+  /** Enable or disable the local hot-spare pool for this project (default: true). */
+  enabled?: boolean;
+  /** Number of ready hot spares to keep warm (0..4, default: 1). */
+  targetCount?: number;
+  /** Auto-evict spares idle longer than this many days (default: 7). */
+  maxIdleDays?: number;
+  /** Pause warming and evict spares when free disk drops below this many GB (default: 10). */
+  minFreeDiskGb?: number;
+};
+
 // --- Lane Template types (Phase 5 W2) ---
 
 /** A reusable lane initialization recipe stored in project config (local.yaml / ade.yaml). */
@@ -2634,6 +2646,8 @@ export type ProjectConfigFile = {
   defaultLaneTemplate?: string;
   /** Lane lifecycle & cleanup configuration */
   laneCleanup?: LaneCleanupConfig;
+  /** Local hot-spare worktree pool configuration (read from `local.yaml`). */
+  laneHotSpares?: LaneHotSparesConfig;
   providers?: Record<string, unknown>;
   linearSync?: LinearSyncConfig;
   ui?: ProjectUiConfig;
@@ -2692,6 +2706,8 @@ export type EffectiveProjectConfig = {
   defaultLaneTemplate?: string;
   /** Lane lifecycle & cleanup configuration */
   laneCleanup?: LaneCleanupConfig;
+  /** Local hot-spare worktree pool configuration (read from `local.yaml`). */
+  laneHotSpares?: LaneHotSparesConfig;
   providerMode?: ProviderMode;
   providers?: Record<string, unknown>;
   linearSync?: LinearSyncConfig;

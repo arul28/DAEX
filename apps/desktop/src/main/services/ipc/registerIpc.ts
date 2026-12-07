@@ -1500,6 +1500,7 @@ export type AppContext = {
   devToolsService: ReturnType<typeof createDevToolsService> | null;
   onboardingService: ReturnType<typeof createOnboardingService> | null;
   laneService: ReturnType<typeof createLaneService> | null;
+  hotSparePool?: { stop: () => void } | null;
   laneWorktreeLockService?: LaneWorktreeLockService | null;
   laneEnvironmentService: ReturnType<typeof createLaneEnvironmentService> | null;
   laneTemplateService: ReturnType<typeof createLaneTemplateService> | null;

@@ -687,6 +687,12 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       input: "object { refresh?: boolean } (refresh skips the 20 s cache)",
       example: "daex lanes deps --text",
     },
+    getHotSparePoolStatus: {
+      description:
+        "Read the status of this project's local hot-spare worktree pool: enabled state, repo eligibility, ready spares, disk headroom, and slot metadata.",
+      input: "none",
+      example: "daex lanes pool status --text",
+    },
     acknowledgeDependencyStatus: {
       description:
         "Mark the current lockfiles as installed for tools DAEX cannot watch (tracksInstall: false: bun, Bundler, Python tools). "

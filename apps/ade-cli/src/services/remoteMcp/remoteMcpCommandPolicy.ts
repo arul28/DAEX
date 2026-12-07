@@ -107,6 +107,9 @@ const READ_ONLY_COMMANDS: ReadonlyMap<string, ReadonlySet<string> | true> = new 
   // A lane's template setup: both only read it (`wait` polls `getEnvStatus`).
   ["lanes setup", new Set(["status", "wait"])],
   ["lane setup", new Set(["status", "wait"])],
+  // Local hot-spare worktree pool inspection (read-only).
+  ["lanes pool", new Set(["status"])],
+  ["lane pool", new Set(["status"])],
   ["git", new Set(["status", "branches", "is-reachable"])],
   ["diff", new Set(["changes", "file", "patch", "actions"])],
   ["files", new Set(["tree", "read", "search", "workspaces", "quick-open"])],
@@ -170,7 +173,7 @@ const CHAT_FALLBACK_WRITE_VERBS: ReadonlySet<string> = new Set(["set", "clear", 
 /** Commands whose `<command> <word>` names a nested group, not a subcommand. */
 const NESTED_GROUPS: ReadonlySet<string> = new Set([
   "prs stacks", "github issue", "github app-auth", "automations webhook", "usage budget", "usage prices", "providers accounts",
-  "chat deleted", "chat fallback", "lanes deleted", "lane deleted", "lanes setup", "lane setup",
+  "chat deleted", "chat fallback", "lanes deleted", "lane deleted", "lanes setup", "lane setup", "lanes pool", "lane pool",
 ]);
 
 /**

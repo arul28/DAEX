@@ -3,6 +3,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AdeDb } from "../state/kvDb";
 import type { Logger } from "../logging/logger";
+import { HOT_SPARE_POOL_DIR_NAME } from "./hotSparePool";
 
 type ResidualCleanupGitWorktreeInfo = {
   path: string;
@@ -92,7 +93,8 @@ export function createWorktreeResidualCleanup({
   const isDirectManagedWorktreePath = (worktreePath: string): boolean => {
     const normalized = normAbs(worktreePath);
     if (protectedDirs.has(normalized)) return false;
-    if (!path.basename(normalized).trim().length) return false;
+    const base = path.basename(normalized).trim();
+    if (!base.length || base === HOT_SPARE_POOL_DIR_NAME) return false;
     // Direct child only, and only of this project's own worktrees folder. The
     // candidate is compared as written rather than resolved: a symlink pointing
     // into the folder is not a worktree ADE created, and the delete rails refuse
@@ -297,6 +299,7 @@ export function createWorktreeResidualCleanup({
       const sweepStartedAt = Date.now();
       for (const entry of dirEntries) {
         if (!entry.isDirectory()) continue;
+        if (entry.name === HOT_SPARE_POOL_DIR_NAME) continue;
         const childPath = normAbs(path.join(normalizedWorktreesDir, entry.name));
         if (rowsByPath.has(childPath)) continue;
         if (gitWorktreePaths.has(childPath) || laneWorktreePaths.has(childPath)) continue;

@@ -11,7 +11,11 @@ covers placement, saved work and the per-lane state on disk.
 ## Worktree placement
 
 Worktrees DAEX makes live at `.ade/worktrees/<slug>-<laneId[0:8]>/` under the
-repo root (`laneWorktreeFolderName` in `laneWorktreeNaming.ts`). The slug is
+repo root (`laneWorktreeFolderName` in `laneWorktreeNaming.ts`). Parked hot-spare
+worktrees live strictly under `.ade/worktrees/.spare-pool/slots/<slotId>/` with
+a detached HEAD and a `locked` marker in `<commonGitDir>/worktrees/<id>/locked`
+so `git worktree prune` never drops them, `listLanes` never adopts them, and
+`worktreeResidualCleanup` never removes `.spare-pool`. The slug is
 `slugify(laneName)` (lower case, `[^a-z0-9]+` → `-`, trimmed, empty → `lane`),
 cut to 40 characters at a word boundary because Windows stops at 260
 characters. The lane id suffix keeps names unique. Lane and branch names are

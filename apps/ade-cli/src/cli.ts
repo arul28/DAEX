@@ -2919,6 +2919,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
                                                     --lane defaults to DAEX_LANE_ID / ADE_LANE_ID
     $ daex lanes deps [--refresh] --text             Check lockfiles and installed dependencies in the main
                                                     checkout (not a lane's worktree)
+    $ daex lanes pool status --text                 Show the local hot-spare worktree pool status and eligibility
     $ daex lanes templates list --machine "<name>" --text
                                                     Templates follow your account per repository; --machine reads them via that computer
     $ daex lanes link-linear-issue <lane> --linear-issue-json '{...}'
@@ -8008,6 +8009,37 @@ function formatLaneTemplatesText(value: unknown): string {
   );
 }
 
+function formatHotSparePoolStatusText(value: unknown): string {
+  const status = unwrapActionEnvelope(value);
+  if (!isRecord(status)) return "Hot-spare pool: unavailable";
+  const enabled = Boolean(status.enabled);
+  const eligible = Boolean(status.eligible);
+  const readyCount = typeof status.readyCount === "number" ? status.readyCount : 0;
+  const targetCount = typeof status.targetCount === "number" ? status.targetCount : 0;
+  const lines = [
+    `Hot-spare pool: ${enabled ? "enabled" : "disabled"} (${readyCount}/${targetCount} ready)`,
+    `Eligible: ${eligible ? "yes" : `no (${String(status.ineligibleReason ?? "unknown")})`}`,
+  ];
+  if (typeof status.freeDiskBytes === "number") {
+    const gb = (status.freeDiskBytes / (1024 ** 3)).toFixed(1);
+    const minGb = typeof status.minFreeDiskBytes === "number"
+      ? (status.minFreeDiskBytes / (1024 ** 3)).toFixed(1)
+      : "10.0";
+    lines.push(`Free disk: ${gb} GB (floor ${minGb} GB)`);
+  }
+  if (Array.isArray(status.slots) && status.slots.length > 0) {
+    lines.push("Slots:");
+    for (const slot of status.slots) {
+      if (!isRecord(slot)) continue;
+      const deps = Array.isArray(slot.depRoots) && slot.depRoots.length > 0
+        ? ` · deps: ${(slot.depRoots as unknown[]).join(", ")}`
+        : "";
+      lines.push(`  - ${String(slot.slotId ?? "?")} [${String(slot.state ?? "?")}] @ ${String(slot.baseSha ?? "").slice(0, 10)}${deps}`);
+    }
+  }
+  return lines.join("\n");
+}
+
 function formatLaneDependencyStatusText(value: unknown): string {
   const result = isRecord(value) ? value : {};
   const folders = Array.isArray(result.folders)
@@ -8775,6 +8807,18 @@ function buildLanePlan(args: string[]): CliPlan {
       label: "lane dependencies",
       formatText: formatLaneDependencyStatusText,
       steps: [actionStep("result", "lane", "getDependencyStatus", refresh ? { refresh: true } : {})],
+    };
+  }
+  if (sub === "pool") {
+    const operation = firstPositional(args) ?? "status";
+    if (operation !== "status") {
+      throw new CliUsageError(`Unknown lanes pool command '${operation}'. Use status.`);
+    }
+    return {
+      kind: "execute",
+      label: "lane hot-spare pool status",
+      formatText: formatHotSparePoolStatusText,
+      steps: [actionStep("result", "lane", "getHotSparePoolStatus", {})],
     };
   }
   if (sub === "list" || sub === "ls") {
