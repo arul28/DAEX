@@ -51,7 +51,13 @@ function escapeBelongsToInnerLayer(event: KeyboardEvent, gate: HTMLElement | nul
  * (`useFirstRunSteps`' `skipAgents`): its status and sign-ins would go to
  * that machine.
  */
-export function OnboardingBootstrap({ autoReplay = false }: { autoReplay?: boolean } = {}) {
+export function OnboardingBootstrap({
+  autoReplay = false,
+  onReplayListenerReady,
+}: {
+  autoReplay?: boolean;
+  onReplayListenerReady?: () => void;
+} = {}) {
   const remoteTab = useAppStore((state) => state.projectBinding?.kind === "remote");
   const web = isWebClientMode();
   const steps = useFirstRunSteps({
@@ -64,6 +70,8 @@ export function OnboardingBootstrap({ autoReplay = false }: { autoReplay?: boole
   const onSharedLanePage = useLocation().pathname.startsWith(LANE_SHARE_GUEST_ROUTE);
   const gateRef = useRef<HTMLDivElement | null>(null);
   const autoReplayedRef = useRef(false);
+  const onReplayListenerReadyRef = useRef(onReplayListenerReady);
+  onReplayListenerReadyRef.current = onReplayListenerReady;
 
   useEffect(() => {
     const replay = () => {
@@ -71,11 +79,12 @@ export function OnboardingBootstrap({ autoReplay = false }: { autoReplay?: boole
       if (!web) void prefetchOnboardingDiscovery({ fresh: true }).catch(() => undefined);
       restart();
     };
+    window.addEventListener(ADE_WELCOME_VIDEO_REPLAY_EVENT, replay);
+    onReplayListenerReadyRef.current?.();
     if (autoReplay && !autoReplayedRef.current) {
       autoReplayedRef.current = true;
       replay();
     }
-    window.addEventListener(ADE_WELCOME_VIDEO_REPLAY_EVENT, replay);
     return () => window.removeEventListener(ADE_WELCOME_VIDEO_REPLAY_EVENT, replay);
   }, [autoReplay, restart, web]);
 

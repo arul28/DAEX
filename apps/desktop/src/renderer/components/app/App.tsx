@@ -2344,18 +2344,33 @@ function OnboardingGuidedHelpHosts() {
  * chunks during the first interactive frame. Immediately flushes if a user
  * triggers an early onboarding replay before the idle window completes.
  */
-function PostBootIdleOverlays({ children }: { children: (autoReplayOnboarding: boolean) => React.ReactNode }) {
+function PostBootIdleOverlays({
+  children,
+}: {
+  children: (autoReplayOnboarding: boolean, onOnboardingMounted: () => void) => React.ReactNode;
+}) {
   const idleReady = useAfterIdleAndTyping(POST_BOOT_IDLE_OPTIONS);
   const [replayRequested, setReplayRequested] = React.useState(false);
+  const [onboardingMounted, setOnboardingMounted] = React.useState(false);
+  const onboardingMountedRef = React.useRef(false);
+  const handleOnboardingMounted = React.useCallback(() => {
+    onboardingMountedRef.current = true;
+    setOnboardingMounted(true);
+  }, []);
   const ready = idleReady || replayRequested;
   React.useEffect(() => {
-    if (ready) return undefined;
-    const onReplay = () => setReplayRequested(true);
+    // Stay subscribed through the lazy chunk's Suspense load until
+    // OnboardingBootstrap installs its own replay listener.
+    if (onboardingMounted) return undefined;
+    const onReplay = () => {
+      if (onboardingMountedRef.current) return;
+      setReplayRequested(true);
+    };
     window.addEventListener(ADE_WELCOME_VIDEO_REPLAY_EVENT, onReplay);
     return () => window.removeEventListener(ADE_WELCOME_VIDEO_REPLAY_EVENT, onReplay);
-  }, [ready]);
+  }, [onboardingMounted]);
   if (!ready) return null;
-  return <>{children(replayRequested)}</>;
+  return <>{children(replayRequested, handleOnboardingMounted)}</>;
 }
 
 export function App() {
@@ -2448,9 +2463,12 @@ export function App() {
           </React.Suspense>
           {/* Secondary background overlays & onboarding hosts: mount after first paint settles. */}
           <PostBootIdleOverlays>
-            {(autoReplayOnboarding) => (
+            {(autoReplayOnboarding, onOnboardingMounted) => (
               <React.Suspense fallback={null}>
-                <OnboardingBootstrap autoReplay={autoReplayOnboarding} />
+                <OnboardingBootstrap
+                  autoReplay={autoReplayOnboarding}
+                  onReplayListenerReady={onOnboardingMounted}
+                />
                 {!isWebClientMode() && import.meta.env.MODE !== "demo" ? <ClipboardDeeplinkBanner /> : null}
                 {import.meta.env.MODE !== "demo" ? <FoundFeatureToastHost /> : null}
                 {import.meta.env.MODE !== "demo" ? <OnboardingGuidedHelpHosts /> : null}
