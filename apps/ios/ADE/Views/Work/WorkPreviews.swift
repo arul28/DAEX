@@ -2686,7 +2686,8 @@ private struct WorkCrossMachineHandoffCardsPreviewHost: View {
 /// `model-picker-copilot`: a Copilot chat on Auto, with the machine's
 /// account tiers on the Auto row (`copilotAutoTiers`): Standard, High (the
 /// pick, several passes), Max refused for the plan, and Intelligence. The
-/// model rows carry Copilot's group, price band and a retiring model.
+/// model rows carry Copilot's group, price band, an organization's custom
+/// model and a retiring model.
 private struct WorkCopilotAutoPickerPreviewHost: View {
   init() {
     let tiers: [[String: Any]] = [
