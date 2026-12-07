@@ -7093,6 +7093,7 @@ function AgentChatMessageListMain({
   surfaceProfile = "standard",
   assistantLabel,
   sessionTurnActive = false,
+  fallbackTurnStartedAtMs = null,
   wakingSinceMs = null,
   wakingLabel = null,
   usageLimitResumeActive = false,
@@ -7189,6 +7190,12 @@ function AgentChatMessageListMain({
   surfaceProfile?: ChatSurfaceProfile;
   assistantLabel?: string;
   sessionTurnActive?: boolean;
+  /**
+   * Fallback turn-start timestamp (epoch ms) when `showStreamingIndicator` is
+   * active before the transcript has received its own `status: started` event
+   * (for example right after a launch's agent starts).
+   */
+  fallbackTurnStartedAtMs?: number | null;
   /**
    * Set while a send wakes the chat's sleeping cloud computer: when the wake
    * started. Until a live turn takes over, the working indicator shows
@@ -10751,7 +10758,7 @@ function AgentChatMessageListMain({
       {ctoSurface ? (
         <CtoWorkingLine
           activity={workingActivity}
-          startedAt={wakingIndicator ? wakingSinceMs : activeTurnStartedAt}
+          startedAt={wakingIndicator ? wakingSinceMs : (activeTurnStartedAt ?? fallbackTurnStartedAtMs)}
           toolEntries={wakingIndicator ? EMPTY_WORK_LOG_ENTRIES : transcriptToolActivity.activeEntries}
           onNavigateSuggestion={handleNavigateSuggestion}
           onInsertDraft={onInsertDraft}
@@ -10762,7 +10769,7 @@ function AgentChatMessageListMain({
         <WorkingIndicator
           activity={workingActivity}
           activityKind={workingActivityKind}
-          startedAt={wakingIndicator ? wakingSinceMs : activeTurnStartedAt}
+          startedAt={wakingIndicator ? wakingSinceMs : (activeTurnStartedAt ?? fallbackTurnStartedAtMs)}
           toolEntries={wakingIndicator ? EMPTY_WORK_LOG_ENTRIES : transcriptToolActivity.activeEntries}
           replyWritesScene={activeTurnReplyWritesScene}
           onNavigateSuggestion={handleNavigateSuggestion}

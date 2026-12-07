@@ -707,7 +707,13 @@ import {
   type ComposerHandoff,
 } from "./launch/chatLaunchDock";
 import { noteSentDraftKeepsKeyboard } from "../work/workShortcuts";
-import { buildChatLaunchThreadEvents } from "./launch/chatLaunchSynthetic";
+import {
+  buildChatLaunchThreadEvents,
+  chatLaunchFirstTurnStartedAtMs,
+  hasVisibleChatThreadEvents,
+  isChatLaunchStartingFirstTurn,
+  shouldSynthesizeChatLaunchThread,
+} from "./launch/chatLaunchSynthetic";
 import { buildAccountCloudDraftStart, buildNewLaneLaunchArgs } from "./launch/newLaneLaunchArgs";
 import { adeCloudStartBranchReady, startAdeCloudLaunch } from "./launch/adeCloudLaunch";
 import { cloudLaunchScope, laneOnLaunchMachine } from "./launch/cloudLaunchScope";
@@ -6654,6 +6660,8 @@ export function AgentChatPane({
   // the read-only effects below key off `readableSessionId`, which is null
   // for exactly that window.
   const { chatLaunch, launchAwaitingSession, launchQueuesComposer, launchRoutesSends } = useChatLaunchPaneState(lockSessionId, renderedSessionId);
+  const chatLaunchRef = useRef(chatLaunch);
+  chatLaunchRef.current = chatLaunch;
   // A subagent drill-in shows that subagent's events, not the main thread's setup.
   useWatchChatLaunch(chatLaunch, isTileVisible && !subagentView);
   const readableSessionId = launchAwaitingSession ? null : selectedSessionId;
@@ -7309,8 +7317,8 @@ export function AgentChatPane({
     const fromTranscript = renderedSessionId === selectedSessionId
       ? resolveTranscriptComposerModelId(selectedEvents)
       : null;
-    return fromTranscript ?? rawSessionComposerModelId(selectedSession);
-  }, [harnessPresets, renderedSessionId, selectedEvents, selectedSession, selectedSessionId]);
+    return fromTranscript ?? rawSessionComposerModelId(selectedSession) ?? chatLaunch?.modelId ?? null;
+  }, [chatLaunch?.modelId, harnessPresets, renderedSessionId, selectedEvents, selectedSession, selectedSessionId]);
   /** The model above and the chat it belongs to, for callbacks that read it later. */
   const selectedSessionModelRef = useRef<SessionModelRef>({ sessionId: selectedSessionId, modelId: selectedSessionModelId });
   selectedSessionModelRef.current = { sessionId: selectedSessionId, modelId: selectedSessionModelId };
@@ -7405,7 +7413,18 @@ export function AgentChatPane({
   const compactFirst = useCompactFirst(selectedEvents, renderedSessionId, selectedSession?.promptCache, selectedSession?.provider, selectedSession?.model, selectedSession?.compactFirstIdleMs);
   const latestCompactionKey = useMemo(() => latestCompactionKeyOf(selectedEvents), [selectedEvents]);
 
-  const selectedSyncPending = renderedSessionId ? syncPendingBySession[renderedSessionId] === true : false;
+  const selectedSyncPending = Boolean(
+    renderedSessionId
+    && (
+      syncPendingBySession[renderedSessionId] === true
+      || (
+        chatLaunch?.cloud != null
+        && chatLaunch.sessionCreated
+        && !selectedSession
+        && !hasVisibleChatThreadEvents(selectedEvents)
+      )
+    ),
+  );
   /**
    * Genuinely cold: a real session with neither a committed event list nor a
    * cached view, i.e. its first transcript read is still in flight. A session
@@ -7418,6 +7437,10 @@ export function AgentChatPane({
     && selectedEvents.length === 0
     && !eventsBySession[renderedSessionId]
     && !peekAgentChatSessionViewCache(renderedSessionId),
+  );
+  const renderedHeadTrimmedOrPaged = Boolean(
+    renderedSessionId
+    && (trimmedHeadSessionIds.has(renderedSessionId) || (olderHistoryCursorBySession[renderedSessionId] ?? 0) > 0),
   );
   // Shared with the live transcript list, which applies it to streamed text the
   // pane has not committed yet.
@@ -7437,21 +7460,20 @@ export function AgentChatPane({
       : withQueued;
     const displayEvents = chatDisplayEvents(baseEvents);
     // A launching chat shows its prompt, setup card and queued messages until
-    // the real transcript carries them (each stand-in yields to its real row).
-    // Queued messages the host has not delivered yet outlive the launch.
+    // the real transcript carries them (each stand-in yields to its real row),
+    // and stays visible if only non-visual control events landed while a
+    // remote/cloud session is reconnecting.
     if (
       chatLaunch
-      && (
-        launchQueuesComposer
-        || !chatLaunch.sessionCreated
-        || displayEvents.length === 0
-        || chatLaunch.queuedMessages.length > 0
-      )
+      && shouldSynthesizeChatLaunchThread(chatLaunch, displayEvents, {
+        launchQueuesComposer,
+        headTrimmedOrPaged: renderedHeadTrimmedOrPaged,
+      })
     ) {
       return buildChatLaunchThreadEvents(chatLaunch, displayEvents);
     }
     return displayEvents;
-  }, [chatLaunch, cloudQueuedBubbles.envelopes, launchQueuesComposer, optimisticOutgoingMessage, renderedSessionId]);
+  }, [chatLaunch, cloudQueuedBubbles.envelopes, launchQueuesComposer, optimisticOutgoingMessage, renderedHeadTrimmedOrPaged, renderedSessionId]);
   const selectedEventsForDisplay = useMemo(
     () => buildEventsForDisplay(selectedEvents),
     [buildEventsForDisplay, selectedEvents],
@@ -8209,6 +8231,19 @@ export function AgentChatPane({
     // A resting scope's queued messages wait calmly ("On its way"): the composer stays free.
     queuedOpen: scopeComputerResting ? NO_QUEUED_OPEN : cloudQueuedBubbles.open,
   });
+  const launchStartingFirstTurn = useMemo(() => isChatLaunchStartingFirstTurn({
+    chatLaunch,
+    events: selectedEvents,
+    selectedSession,
+    turnActive,
+    awaitingInput: selectedSessionAwaitingInput,
+    computerResting: chatComputerResting,
+    computerGone: chatComputerGone,
+  }), [chatComputerGone, chatComputerResting, chatLaunch, selectedEvents, selectedSession, selectedSessionAwaitingInput, turnActive]);
+  const launchFirstTurnStartedAtMs = useMemo(
+    () => (launchStartingFirstTurn ? chatLaunchFirstTurnStartedAtMs(chatLaunch) : null),
+    [chatLaunch, launchStartingFirstTurn],
+  );
   const composerTurnStateRef = useRef({ real: turnActive, starting: sendStarting });
   composerTurnStateRef.current = { real: turnActive, starting: sendStarting };
   const cloudQueueRef = useRef(cloudQueue);
@@ -8858,9 +8893,9 @@ export function AgentChatPane({
 
   const sessionProvider = useMemo(() => {
     if (selectedSession && !modelSelectionDiffersFromSession) return selectedSession.provider;
-    if (!selectedSession && draftLaunchTarget) return draftLaunchTarget.harness;
+    if (!selectedSessionId && !selectedSession && draftLaunchTarget) return draftLaunchTarget.harness;
     return resolveChatRuntimeProvider(resolveScopedModelDescriptor(modelId, modelCatalogScopeKey));
-  }, [selectedSession, modelSelectionDiffersFromSession, modelId, modelCatalogScopeKey, draftLaunchTarget]);
+  }, [selectedSessionId, selectedSession, modelSelectionDiffersFromSession, modelId, modelCatalogScopeKey, draftLaunchTarget]);
   // The provider the transcript reads. `selectedSession` trails a prop-driven
   // switch by one render, so for that render the list was handed the outgoing
   // chat's provider, and every row it had just mounted rendered again once the
@@ -9121,14 +9156,34 @@ export function AgentChatPane({
 
   /** The chat whose summary last set the composer's effort; null for a draft. */
   const composerEffortSessionIdRef = useRef<string | null>(null);
+  const seedComposerFromLaunchRef = useRef<((launch: ChatLaunchSnapshot) => boolean) | null>(null);
   const syncComposerToSession = useCallback((session: AgentChatSessionSummary | null) => {
     if (!session) {
       // A chat whose summary is still loading (or failing). Locked Work chats
       // keep this pane mounted across switches, so never seed last-launch
-      // into one. Its transcript may already name its model; show that
-      // rather than an empty picker, the model of the chat shown before the
-      // switch, or the last launch, any of which a send would then apply.
+      // into one. Its transcript or active launch may already name its model;
+      // show that rather than an empty picker, the model of the chat shown
+      // before the switch, or the last launch, any of which a send would then
+      // apply.
       const loadingSessionId = lockSessionId ?? selectedSessionModelRef.current.sessionId;
+      const activeLaunch = loadingSessionId && chatLaunchRef.current
+        && (chatLaunchRef.current.sessionId === loadingSessionId || chatLaunchRef.current.launchId === loadingSessionId)
+        ? chatLaunchRef.current
+        : null;
+      if (
+        loadingSessionId
+        && activeLaunch?.modelId
+        && deferredComposerSessionIdRef.current !== loadingSessionId
+      ) {
+        // Pin composer model, effort, and permissions to the launch before
+        // paint so switching away and back (or crossing `sessionCreated`)
+        // never flashes another chat's model or "Loading model…".
+        if (!seedComposerFromLaunchRef.current?.(activeLaunch)) {
+          setModelId(activeLaunch.modelId);
+        }
+        composerEffortSessionIdRef.current = loadingSessionId;
+        return;
+      }
       const transcriptModelId = loadingSessionId
         ? knownSessionModelId(selectedSessionModelRef.current, loadingSessionId)
         : null;
@@ -9147,6 +9202,7 @@ export function AgentChatPane({
         lockSessionId
         && !transcriptModelId
         && !launchAwaitingSessionRef.current
+        && !activeLaunch?.modelId
         && deferredComposerSessionIdRef.current !== lockSessionId
       ) {
         // Nothing names this chat's model yet: show "Loading model…", not
@@ -10982,6 +11038,11 @@ export function AgentChatPane({
       // events. Without this clearSessionView, a failed initial load
       // permanently blocked re-entry until the chat received a new event.
       loadedHistoryRef.current.delete(sessionId);
+      const hasKnownContent = (eventsBySessionRef.current[sessionId]?.length ?? 0) > 0
+        || (chatLaunchRef.current?.sessionId === sessionId || chatLaunchRef.current?.launchId === sessionId);
+      if (hasKnownContent) {
+        setSyncPendingBySession((prev) => (prev[sessionId] ? prev : { ...prev, [sessionId]: true }));
+      }
     }
   }, [isBoundScopePane, applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, clearSessionView, commitSessionViewState, initialSessionSummary, keepsSelectedResidentWindow, lockSessionId]);
 
@@ -11779,9 +11840,10 @@ export function AgentChatPane({
     // custom Codex `config.toml` model, a model newer than this build. A
     // fallback here would switch the chat to another model on the next send.
     if (selectedSessionId && modelId === selectedSessionModelId) return;
-    // So does a launch whose chat does not exist yet (or never will: it
-    // failed): it shows the model it launches with, which Retry runs again.
-    if (launchAwaitingSession) return;
+    // So does a launch whose chat has not hydrated its summary yet (or failed):
+    // it keeps the model it launched with instead of falling back to the local
+    // draft/default model during cloud handoff.
+    if (launchAwaitingSession || (chatLaunch && !selectedSession)) return;
     // A model the person picked in this chat (a Custom preset's model this
     // catalog does not list) is kept until Send applies it.
     if (selectedSessionId && deferredComposerSessionIdRef.current === selectedSessionId) return;
@@ -11793,7 +11855,7 @@ export function AgentChatPane({
       return;
     }
     setModelId(pickFallbackChatModelId(selectableModelIds));
-  }, [loading, availableModelIds, effectiveAvailableModelIds, launchAwaitingSession, modelId, modelSelectionConstrained, modelCatalogScopeKey, selectedEvents.length, selectedSessionId, selectedSessionModelId]);
+  }, [loading, availableModelIds, chatLaunch, effectiveAvailableModelIds, launchAwaitingSession, modelId, modelSelectionConstrained, modelCatalogScopeKey, selectedEvents.length, selectedSession, selectedSessionId, selectedSessionModelId]);
 
   useEffect(() => {
     selectedSessionIdRef.current = selectedSessionId;
@@ -12485,9 +12547,11 @@ export function AgentChatPane({
     }, { preserveFast: true });
     return true;
   }, [applyLaunchConfigToComposer, initialNativeControls]);
+  seedComposerFromLaunchRef.current = seedComposerFromLaunch;
   useChatLaunchPaneLifecycle({
     chatLaunch,
     launchAwaitingSession,
+    hasSelectedSession: selectedSession != null,
     refreshSessions,
     setModelId,
     seedComposer: seedComposerFromLaunch,
@@ -22592,7 +22656,7 @@ export function AgentChatPane({
    */
   // An ADE Cloud launch still being set up runs on its new computer, not here:
   // no local sign-in to ask for, as for the draft that started it.
-  const launchRunsOnAdeCloud = launchAwaitingSession && chatLaunch?.cloud != null;
+  const launchRunsOnAdeCloud = Boolean(chatLaunch?.cloud != null && (launchAwaitingSession || !selectedSession));
   const draftSkipsLocalSignIn = launchRunsOnAdeCloud
     || (!selectedSessionId && (adeCloudMode || cursorCloudMode || devinCloudMode || isWorkCliLaunchDraft));
   // An open Cursor Cloud or Devin chat runs in its cloud too: this computer's
@@ -25079,7 +25143,7 @@ export function AgentChatPane({
             isActive={isTileActive}
             shouldAutofocus={layoutVariant === "grid-tile" ? shouldAutofocusComposer : false}
             sdkSlashCommands={sdkSlashCommands}
-            modelId={subagentComposerModel?.modelId ?? modelId}
+            modelId={subagentComposerModel?.modelId ?? (modelId || (!selectedSession && chatLaunch?.modelId ? chatLaunch.modelId : ""))}
             // Only a new draft asks for a pick; an existing chat's model is still being read.
             modelEmptyLabel={renderedSessionId ? "Loading model…" : undefined}
             fastModeAllowed={fastModeAllowedForComposer}
@@ -26200,11 +26264,13 @@ export function AgentChatPane({
                         chatSources={subagentView ? null : selectedChatSources}
                         showStreamingIndicator={subagentView
                           ? subagentTranscriptLoading || subagentViewSnapshot?.status === "running"
-                          // A send still starting shows "Thinking" unless the
+                          // A send still starting (or a launch whose agent just
+                          // started) shows the live working indicator unless the
                           // waking line below already says what it waits for.
-                          : (turnActive || (sendStarting && !cloudWakingSince && !cloudQueueWait))
+                          : (turnActive || launchStartingFirstTurn || (sendStarting && !cloudWakingSince && !cloudQueueWait))
                             && selectedSession?.status !== "ended"}
                         sessionTurnActive={composerTurnActive}
+                        fallbackTurnStartedAtMs={subagentView ? null : launchFirstTurnStartedAtMs}
                         trailing={sponsoredSlot}
                         // A send waking the computer, or messages the account's
                         // queue holds for it (their bubbles sit just above).
@@ -26240,11 +26306,17 @@ export function AgentChatPane({
                           && (
                             (olderHistoryCursorBySession[renderedSessionId] ?? 0) > 0
                             // Position lost but older events exist: scrolling up recovers it.
+                            // Never claim "earlier messages" above a thread that has no visible
+                            // real events yet (e.g. only late control/meta events arrived while
+                            // a remote/cloud initial history read is still hydrating).
                             || (
                               olderHistoryCursorBySession[renderedSessionId] == null
                               && (
                                 trimmedHeadSessionIds.has(renderedSessionId)
-                                || residentHeadHasOlderEvents(eventsBySession[renderedSessionId])
+                                || (
+                                  hasVisibleChatThreadEvents(eventsBySession[renderedSessionId] ?? [])
+                                  && residentHeadHasOlderEvents(eventsBySession[renderedSessionId])
+                                )
                               )
                             )
                           ),

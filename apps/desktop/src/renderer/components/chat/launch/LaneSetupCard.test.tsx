@@ -78,7 +78,7 @@ describe("laneSetupActions", () => {
     expect(laneSetupActions(snapshot())).toEqual({ cancel: true, startNow: false, retry: false, startAnyway: false, delete: false });
     const envRunning = snapshot({ stages: [stage("checkout", "done"), stage("environment", "running"), stage("agent", "pending")] });
     expect(laneSetupActions(envRunning).startNow).toBe(true);
-    expect(laneSetupActions({ ...envRunning, agentStarted: true }).startNow).toBe(false);
+    expect(laneSetupActions({ ...envRunning, agentStarted: true })).toMatchObject({ startNow: false, cancel: false });
   });
 
   it("offers Retry and Delete on failure, and Start anyway only for an environment failure with a lane", () => {
@@ -206,6 +206,36 @@ describe("LaneSetupTranscriptCard", () => {
     applyChatLaunchSnapshot(BINDING, snapshot());
     render(<LaneSetupTranscriptCard card={buildLaneSetupCardPayload(snapshot())} />);
     expect(screen.getByTestId("lane-setup-card").getAttribute("data-launch-phase")).toBe("running");
+  });
+
+  it("collapses immediately after Start now / background handoff and hides Cancel", () => {
+    const runningInBackground = snapshot({
+      phase: "running",
+      agentStarted: true,
+      sessionCreated: true,
+      stages: [
+        stage("fetch", "done"),
+        stage("checkout", "done"),
+        stage("environment", "running", {
+          steps: [
+            { id: "deps", kind: "dependencies", label: "Install dependencies", status: "running", startedAt: "2026-09-22T10:00:02.000Z" },
+          ],
+        }),
+        stage("agent", "done"),
+      ],
+    });
+    applyChatLaunchSnapshot(BINDING, runningInBackground);
+    render(<LaneSetupTranscriptCard card={buildLaneSetupCardPayload(runningInBackground)} />);
+    const summary = screen.getByTestId("lane-setup-summary");
+    expect(summary.getAttribute("data-launch-state")).toBe("background");
+    expect(screen.queryByTestId("lane-setup-card")).toBeNull();
+    expect(screen.queryByTestId("lane-setup-cancel")).toBeNull();
+    expect(within(summary).getByText("Lane ready")).toBeTruthy();
+    expect(within(summary).getByText(/Install dependencies/)).toBeTruthy();
+    // Expanding shows the live stages without offering a destructive Cancel action.
+    fireEvent.click(within(summary).getByRole("button"));
+    expect(screen.getAllByTestId("lane-setup-stage")).toHaveLength(4);
+    expect(screen.queryByTestId("lane-setup-cancel")).toBeNull();
   });
 
   it("collapses a finished launch to one line that expands to the stages", () => {

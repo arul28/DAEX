@@ -15,6 +15,7 @@ import {
   hydrateChatLaunches,
   hydrateChatLaunchFromHost,
   insertOptimisticChatLaunch,
+  launchBackgroundSetup,
   markChatLaunchStartFailed,
   noteChatLaunchSourceRead,
   resetChatLaunchStartFailure,
@@ -30,6 +31,7 @@ import {
   mergeChatLaunchRows,
   selectRosterChatLaunches,
 } from "../components/chat/launch/chatLaunchSynthetic";
+import { useChatLaunchPaneLifecycle } from "../components/chat/launch/useChatLaunchPaneState";
 import {
   resetChatLaunchDraftRestoreForTests,
   subscribeChatLaunchClosed,
@@ -442,5 +444,89 @@ describe("hydrateChatLaunchFromHost", () => {
 
     expect(get).not.toHaveBeenCalled();
     expect(getChatLaunchEntry("launch-known")?.binding).toEqual(BINDING_A);
+  });
+});
+
+describe("launchBackgroundSetup", () => {
+  it("reports running background setup after Start now even when template steps lack phase=background", () => {
+    const startedEarly = optimistic("launch-start-now", {
+      phase: "running",
+      agentStarted: true,
+      sessionCreated: true,
+      templateName: "Web app",
+      stages: [
+        { id: "checkout", status: "done", startedAt: null, endedAt: null, percent: null, detail: null, error: null },
+        {
+          id: "environment",
+          status: "running",
+          startedAt: "2026-09-22T10:00:00.000Z",
+          endedAt: null,
+          percent: null,
+          detail: "Web app",
+          error: null,
+          steps: [
+            { id: "deps", kind: "dependencies", label: "Install dependencies", status: "running", startedAt: "2026-09-22T10:00:01.000Z" },
+            { id: "build", kind: "setup-script", label: "Warm cache", status: "pending" },
+          ],
+        },
+        { id: "agent", status: "done", startedAt: "2026-09-22T10:00:02.000Z", endedAt: "2026-09-22T10:00:03.000Z", percent: null, detail: null, error: null },
+      ],
+    });
+    expect(launchBackgroundSetup(startedEarly)).toEqual({
+      launchId: "launch-start-now",
+      laneId: "lane-launch-start-now",
+      state: "running",
+      done: 0,
+      total: 2,
+      currentLabel: "Install dependencies",
+      since: "2026-09-22T10:00:01.000Z",
+      failedLabel: null,
+      error: null,
+    });
+  });
+});
+
+describe("useChatLaunchPaneLifecycle", () => {
+  it("re-seeds composer model and settings when switching away and back to an active launch, even after sessionCreated", () => {
+    const launch = optimistic("launch-reseed", {
+      modelId: "anthropic/claude-opus-5-5",
+      sessionCreated: false,
+      agentStarted: false,
+    });
+    const seedComposer = vi.fn(() => true);
+    const setModelId = vi.fn();
+    const refreshSessions = vi.fn(async () => undefined);
+    const optimisticSessionIdsRef = { current: new Set<string>() };
+    const knownSessionIdsRef = { current: new Set<string>() };
+
+    const initialProps: { chatLaunch: ChatLaunchSnapshot | null; launchAwaitingSession: boolean; hasSelectedSession: boolean } = {
+      chatLaunch: launch,
+      launchAwaitingSession: true,
+      hasSelectedSession: false,
+    };
+    const { rerender } = renderHook(
+      (props: { chatLaunch: ChatLaunchSnapshot | null; launchAwaitingSession: boolean; hasSelectedSession: boolean }) =>
+        useChatLaunchPaneLifecycle({
+          ...props,
+          refreshSessions,
+          setModelId,
+          seedComposer,
+          optimisticSessionIdsRef,
+          knownSessionIdsRef,
+        }),
+      { initialProps },
+    );
+    expect(seedComposer).toHaveBeenCalledTimes(1);
+
+    // User switches away to another chat (no chatLaunch) and then switches back
+    // after `sessionCreated` flipped true while the remote summary is still hydrating.
+    rerender({ chatLaunch: null, launchAwaitingSession: false, hasSelectedSession: true });
+    rerender({
+      chatLaunch: { ...launch, sessionCreated: true, agentStarted: true },
+      launchAwaitingSession: false,
+      hasSelectedSession: false,
+    });
+    expect(seedComposer).toHaveBeenCalledTimes(2);
+    expect(setModelId).not.toHaveBeenCalled();
   });
 });

@@ -58,6 +58,7 @@ export function useChatLaunchPaneState(
 export function useChatLaunchPaneLifecycle({
   chatLaunch,
   launchAwaitingSession,
+  hasSelectedSession = false,
   refreshSessions,
   setModelId,
   seedComposer,
@@ -66,6 +67,8 @@ export function useChatLaunchPaneLifecycle({
 }: {
   chatLaunch: ChatLaunchSnapshot | null;
   launchAwaitingSession: boolean;
+  /** Whether the real hydrated session summary is already loaded in the pane. */
+  hasSelectedSession?: boolean;
   refreshSessions: (options?: { force?: boolean }) => Promise<unknown>;
   setModelId: (modelId: string) => void;
   /**
@@ -88,21 +91,27 @@ export function useChatLaunchPaneLifecycle({
     }
   }, [launchAwaitingSession, refreshSessions]);
 
-  // Until the chat exists there is no session to read its settings from; show
-  // what the launch runs with (once per launch — the user can still change
-  // it). A failed launch keeps showing it, so Retry reads as the same run.
+  // Until the hydrated session summary arrives, keep showing what the launch
+  // runs with (once per visit to the launch — the user can still change it).
+  // Resetting the mark when leaving the launch ensures navigating away to
+  // another chat and back re-seeds the launch's model and permissions instead
+  // of inheriting the previous chat's composer state.
   const seededLaunchModelRef = useRef<string | null>(null);
   const seedComposerRef = useRef(seedComposer);
   seedComposerRef.current = seedComposer;
   useEffect(() => {
-    if (!chatLaunch || !launchAwaitingSession || !chatLaunch.modelId) return;
+    if (!chatLaunch || hasSelectedSession) {
+      seededLaunchModelRef.current = null;
+      return;
+    }
+    if (!chatLaunch.modelId) return;
     // Again when the launch's model changes (a move to a free model in its sign-in step).
     const seedKey = `${chatLaunch.launchId}\n${chatLaunch.modelId}`;
     if (seededLaunchModelRef.current === seedKey) return;
     seededLaunchModelRef.current = seedKey;
     if (seedComposerRef.current?.(chatLaunch)) return;
     setModelId(chatLaunch.modelId);
-  }, [chatLaunch, launchAwaitingSession, setModelId]);
+  }, [chatLaunch, hasSelectedSession, setModelId]);
 
   // Accept live events for the reserved id before the summary lists it.
   const reservedSessionId = chatLaunch?.sessionId ?? null;
