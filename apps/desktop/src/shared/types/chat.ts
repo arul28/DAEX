@@ -2957,6 +2957,8 @@ export type AgentChatEvent =
        * (the renderer folds both into one card). Absent: Codex.
        */
       provider?: string;
+      /** "Still waiting on you": the open card it is about; the row goes when that card closes. */
+      pendingItemId?: string;
     }
   | {
       /**

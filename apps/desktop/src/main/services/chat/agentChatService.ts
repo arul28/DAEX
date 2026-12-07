@@ -4258,6 +4258,11 @@ type ClaudeRuntime = {
    * user is explicitly dispatching it with Claude's priority queue. */
   dispatchingSteerIds: Set<string>;
   pendingSteers: QueuedSteer[];
+  /**
+   * Cards Claude is parked on (`parkClaudeCard`): bounded work with a person
+   * owing the answer, so the inactivity backstop never reclaims the runtime.
+   */
+  parkedCards?: number;
   knownQueuedMessages: Map<string, ClaudeKnownQueuedMessage>;
   commandLifecycleByUuid: Map<string, "queued" | "started" | "completed" | "cancelled" | "discarded">;
   contextGuardrail: ClaudeContextGuardrailState;
@@ -5691,6 +5696,7 @@ function claudeHasBoundedWorkload(runtime: ClaudeRuntime): boolean {
     runtime.busy
     || runtime.activeTurnId
     || runtime.pendingSteers.length > 0
+    || (runtime.parkedCards ?? 0) > 0
   );
 }
 
@@ -56011,6 +56017,7 @@ export function createAgentChatService(args: {
           : decision
       : undefined;
     runtime.pauseIdleWatchdog?.();
+    runtime.parkedCards = (runtime.parkedCards ?? 0) + 1;
     try {
       const response = await parkLocalPendingInput(managed, pendingRequest, ui, { signal, ...(decide ? { decide } : {}) });
       const abandoned = signal?.aborted === true && response.decision === "cancel";
@@ -56023,6 +56030,7 @@ export function createAgentChatService(args: {
         },
       };
     } finally {
+      runtime.parkedCards = Math.max(0, (runtime.parkedCards ?? 1) - 1);
       runtime.resumeIdleWatchdog?.();
     }
   };
@@ -70036,19 +70044,13 @@ export function createAgentChatService(args: {
             outerResolve(decision);
           },
         });
-        emitChatEvent(managed, {
-          type: "approval_request",
-          itemId,
+        // The shared emit attaches the card's descriptor (agentCard) and
+        // refuses the card when nobody can answer it.
+        emitPendingInputRequest(managed, request, {
           kind: "tool_call",
           description: req.summary || req.title || "Droid SDK permission required",
-          turnId: runtime.activeTurnId ?? undefined,
-          detail: {
-            droidSdk: true,
-            request,
-            hook: req,
-          },
+          detail: { droidSdk: true, hook: req },
         });
-        refuseCardNobodyCanAnswer(managed, request);
       });
     };
     runtime.sdk.bridge.onAskUserRequest = async (req: DroidSdkAskUserRequest): Promise<DroidSdkAskUserResponse> => {
@@ -70327,20 +70329,13 @@ export function createAgentChatService(args: {
             outerResolve(decision);
           },
         });
-        emitChatEvent(managed, {
-          type: "approval_request",
-          itemId,
+        // The shared emit attaches the card's descriptor (agentCard) and
+        // refuses the card when nobody can answer it.
+        emitPendingInputRequest(managed, request, {
           kind: "tool_call",
           description: req.summary || req.title || "Cursor SDK permission required",
-          turnId: runtime.activeTurnId ?? undefined,
-          detail: {
-            cursorSdk: true,
-            request,
-            hook: req,
-            policy,
-          },
+          detail: { cursorSdk: true, hook: req, policy },
         });
-        refuseCardNobodyCanAnswer(managed, request);
       });
     };
     // The gate hook stopped waiting (its deadline passed, or Cursor killed it),

@@ -3689,6 +3689,16 @@ export function appendCollapsedChatTranscriptEvent(
 
   if (event.type === "pending_input_resolved") {
     context?.resolvedInputItemIds.add(event.itemId);
+    // "Still waiting on you" is about one open card: it goes when that card closes.
+    if (context) {
+      for (const stalledIndex of [...context.stalledRowIndexByTurn.values()]) {
+        const stalled = rows[stalledIndex]?.event;
+        if (stalled?.type === "codex_turn_stalled" && stalled.pendingItemId === event.itemId) {
+          removeCollapsedTranscriptRow(rows, context, stalledIndex);
+          break;
+        }
+      }
+    }
     return;
   }
 
@@ -3791,6 +3801,7 @@ export function appendCollapsedChatTranscriptEvent(
       automaticRecoveryAttempted: event.automaticRecoveryAttempted,
       sourceSessionId: event.sourceSessionId,
       provider: event.provider,
+      ...(event.pendingItemId ? { pendingItemId: event.pendingItemId } : {}),
     };
     appendCollapsedChatTranscriptEvent(
       rows,

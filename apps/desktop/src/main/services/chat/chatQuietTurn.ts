@@ -95,14 +95,15 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     onActivityAfterQuiet: (sessionId, turnId) => dropCard(sessionId, turnId),
   });
 
-  /** The key a turn's "Still waiting on you" state is posted under, apart from its quiet card. */
-  const waitingKey = (turnId: string): string => `${turnId}#waiting_on_you`;
+  /** The key a card's "Still waiting on you" is posted under, apart from its turn's quiet card; once per card. */
+  const waitingKey = (turnId: string, pendingItemId: string): string => `${turnId}#waiting_on_you#${pendingItemId}`;
 
   const dropCard = (sessionId: string, turnId: string): void => {
     const posted = cardTurnIds.get(sessionId);
     if (!posted) return;
-    posted.delete(turnId);
-    posted.delete(waitingKey(turnId));
+    for (const key of [...posted]) {
+      if (key === turnId || key.startsWith(`${turnId}#waiting_on_you#`)) posted.delete(key);
+    }
     if (posted.size === 0) cardTurnIds.delete(sessionId);
   };
 
@@ -132,7 +133,7 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     args: { turnId: string; pendingItemId: string; turnStartedAt: number; lastProgressAt: number; silentMs: number },
   ): void => {
     const sessionId = managed.session.id;
-    if (!markPosted(sessionId, waitingKey(args.turnId))) return;
+    if (!markPosted(sessionId, waitingKey(args.turnId, args.pendingItemId))) return;
     const provider = managed.session.provider;
     const name = providerDisplayLabel(provider, "The agent");
     const message = `Still waiting on you. ${name} is paused until you answer the open card.`;
@@ -160,7 +161,15 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       pendingItemId: args.pendingItemId,
     });
     deps.persistChatState(managed);
-    deps.raiseWaitingAttention?.(managed, message);
+    try {
+      deps.raiseWaitingAttention?.(managed, message);
+    } catch (error) {
+      // The reminder is posted; a failed Needs-you flag must not stop the watch.
+      logger.warn("agent_chat.turn_waiting_attention_failed", {
+        sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   };
 
   /** Post the quiet card (once per silence), mirrored into an orchestration parent. */
@@ -254,14 +263,18 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       watchdog.clear(info.sessionId);
       return;
     }
-    if (deps.handleProviderQuiet?.(managed, info)) return;
+    // An open card explains the silence for every provider, so it is read
+    // before a provider's own quiet handling (Codex's claims every live
+    // runtime and would swallow the reminder). A dropped compaction end is
+    // still the provider's to repair.
+    const pendingItemId = info.phase !== "compaction" && deps.turnRunning(managed) ? deps.pendingInputItemId(managed) : null;
+    if (!pendingItemId && deps.handleProviderQuiet?.(managed, info)) return;
     // The watch is this turn's (a terminal event clears it), so a chat that
     // is still mid-turn is still in the turn that went quiet.
     if (!deps.turnRunning(managed)) {
       watchdog.clear(info.sessionId, info.turnId);
       return;
     }
-    const pendingItemId = deps.pendingInputItemId(managed);
     if (pendingItemId) {
       // Not a stall: say so, once, and keep watching. The card waits for the
       // person with no cutoff.
