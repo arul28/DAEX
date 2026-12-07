@@ -162,19 +162,7 @@ export async function notifyLinearTopic(env: RelayEnv, topic: string, frame: Rec
   }
 }
 
-export async function runAfterResponse(ctx: ExecutionContext | undefined, task: () => Promise<unknown>): Promise<void> {
-  const guarded = task().catch((error: unknown) => {
-    console.warn(JSON.stringify({
-      kind: "linear_background_task_failed",
-      error: error instanceof Error ? error.message : String(error),
-    }));
-  });
-  if (ctx) {
-    ctx.waitUntil(guarded);
-    return;
-  }
-  await guarded;
-}
+export { runAfterResponse } from "./shared";
 
 export async function readLinearAgentJsonBody(
   request: Request,

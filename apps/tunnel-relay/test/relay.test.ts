@@ -1,7 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildHostSignatureBase,
   buildPipeSignatureBase,
+  clearMcpAccountCacheForTests,
   CONNECTION_ID_PATTERN,
   generateConnectionId,
   handleRequest,
@@ -430,6 +431,9 @@ describe("mcpAccountKeyForSecret", () => {
 // The account address tries each computer on the account in turn, and only
 // while the machine object proves the brain never saw the request.
 describe("ADE MCP account failover", () => {
+  afterEach(() => {
+    clearMcpAccountCacheForTests();
+  });
   const ACCOUNT_KEY = "c".repeat(40);
   const M1 = "1".repeat(48);
   const M2 = "2".repeat(48);
@@ -519,6 +523,64 @@ describe("ADE MCP account failover", () => {
     }
     if (status === 404) expect(await response.json()).toMatchObject({ error: "ade_mcp_off" });
     expect(harness.fronts).toEqual(expectedFronts);
+  });
+
+  it("caches account membership for a bounded 30s TTL and drops stale offline flags on empty refresh", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-06-01T00:00:00Z"));
+      let accountReads = 0;
+      let members: string[] = [M1];
+      let m1Answer: MachineAnswer = "ok";
+      const env = {
+        TUNNEL: {
+          idFromName: (name: string) => name as unknown as DurableObjectId,
+          get: (id: DurableObjectId) => ({
+            fetch: async (request: Request) => {
+              const name = id as unknown as string;
+              const url = new URL(request.url);
+              if (name === `mcp-account:${ACCOUNT_KEY}`) {
+                if (url.pathname === "/__mcp-account") {
+                  accountReads += 1;
+                  return Response.json({ members, front: members[0] ?? null });
+                }
+                return new Response(null, { status: 204 });
+              }
+              return answerFor(name === M1 ? m1Answer : "offline", name);
+            },
+          }),
+        } as unknown as DurableObjectNamespace,
+      } as TunnelRelayEnv;
+      const call = () => handleRequest(
+        new Request(`https://relay.test/a/${ACCOUNT_KEY}/mcp`, { method: "POST", body: "{\"jsonrpc\":\"2.0\"}" }),
+        env,
+      );
+
+      expect((await call()).status).toBe(200);
+      expect(accountReads).toBe(1);
+
+      // Requests inside 30s reuse the cache without extending its deadline.
+      vi.advanceTimersByTime(20_000);
+      expect((await call()).status).toBe(200);
+      expect(accountReads).toBe(1);
+
+      // 11s later (31s since the original read), the bounded 30s TTL expires.
+      vi.advanceTimersByTime(11_000);
+      expect((await call()).status).toBe(200);
+      expect(accountReads).toBe(2);
+
+      // M1 goes offline AND leaves the account: cached pass sees M1 offline,
+      // refreshes authoritative empty membership, and must report unknown_address
+      // (not a stale 503 offline from the removed member).
+      m1Answer = "offline";
+      members = [];
+      const afterLeave = await call();
+      expect(accountReads).toBe(3);
+      expect(afterLeave.status).toBe(404);
+      expect(await afterLeave.json()).toMatchObject({ error: "ade_mcp_off", reason: "unknown_address" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("resends the same body to each computer under the Worker's own mount", async () => {

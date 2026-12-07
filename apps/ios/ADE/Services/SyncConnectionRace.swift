@@ -171,6 +171,22 @@ enum SyncRelayTransportControl: Equatable {
   case ready
 }
 
+/// Zero-allocation fast prefilter before calling `JSONSerialization` on an
+/// incoming text WebSocket frame. Relay control frames are tiny JSON objects
+/// (`{"t":"accepted","v":2}` or `{"t":"ready","v":2}`), so any frame outside
+/// that size window or lacking those keys can never be a relay control frame.
+private func syncMightBeRelayTransportControl(_ text: String) -> Bool {
+  let byteCount = text.utf8.count
+  guard byteCount >= 16 && byteCount <= 256 else { return false }
+  return text.contains("\"t\"") && (text.contains("\"accepted\"") || text.contains("\"ready\""))
+}
+
+func syncRelayTransportControl(fromText text: String) -> SyncRelayTransportControl? {
+  guard syncMightBeRelayTransportControl(text),
+        let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) else { return nil }
+  return syncRelayTransportControl(from: object)
+}
+
 func syncRelayTransportControl(from object: Any) -> SyncRelayTransportControl? {
   guard let payload = object as? [String: Any],
         (payload["v"] as? NSNumber)?.intValue == 2,

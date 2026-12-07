@@ -114,6 +114,68 @@ export function locationHintForGeo(
 
 const MAX_CACHED_ENDPOINTS = 1_000;
 const endpointCache = new Map<string, string>();
+const MAX_CACHED_ACCOUNTS = 1_000;
+const MCP_ACCOUNT_CACHE_TTL_MS = 30_000;
+type CachedMcpAccountEntry = {
+  state: McpAccountState;
+  expiresAt: number;
+};
+
+const mcpAccountCache = new Map<string, CachedMcpAccountEntry>();
+
+/** Keeps isolate-scoped MCP account cache state from leaking between unit tests. */
+export function clearMcpAccountCacheForTests(): void {
+  mcpAccountCache.clear();
+}
+
+function readCachedMcpAccount(accountKey: string): CachedMcpAccountEntry | null {
+  const cached = mcpAccountCache.get(accountKey);
+  if (!cached) return null;
+  if (cached.expiresAt <= Date.now()) {
+    mcpAccountCache.delete(accountKey);
+    return null;
+  }
+  // Refresh LRU order without extending `expiresAt`.
+  mcpAccountCache.delete(accountKey);
+  mcpAccountCache.set(accountKey, cached);
+  return cached;
+}
+
+function writeCachedMcpAccount(
+  accountKey: string,
+  state: McpAccountState,
+  expiresAt = Date.now() + MCP_ACCOUNT_CACHE_TTL_MS,
+): void {
+  if (state.members.length === 0 || expiresAt <= Date.now()) {
+    mcpAccountCache.delete(accountKey);
+    return;
+  }
+  mcpAccountCache.delete(accountKey);
+  if (mcpAccountCache.size >= MAX_CACHED_ACCOUNTS) {
+    const now = Date.now();
+    for (const [key, entry] of mcpAccountCache) {
+      if (entry.expiresAt <= now) mcpAccountCache.delete(key);
+    }
+    while (mcpAccountCache.size >= MAX_CACHED_ACCOUNTS) {
+      const oldest = mcpAccountCache.keys().next().value as string | undefined;
+      if (!oldest) break;
+      mcpAccountCache.delete(oldest);
+    }
+  }
+  mcpAccountCache.set(accountKey, { state, expiresAt });
+}
+
+async function fetchMcpAccountState(
+  env: TunnelRelayEnv,
+  accountId: DurableObjectId,
+): Promise<McpAccountState | null> {
+  const stateResponse = await fetchDurableObject(
+    () => env.TUNNEL.get(accountId),
+    new Request(`https://relay.internal${MCP_ACCOUNT_PATH}`),
+  );
+  if (!stateResponse.ok) return null;
+  return (await stateResponse.json()) as McpAccountState;
+}
 
 async function resolveMcpEndpoint(env: TunnelRelayEnv, endpointKey: string): Promise<string | null> {
   const cached = endpointCache.get(endpointKey);
@@ -182,73 +244,134 @@ async function handleAccountMcp(
   }
 
   const accountId = env.TUNNEL.idFromName(mcpAccountObjectName(accountKey));
-  const stateResponse = await fetchDurableObject(
-    () => env.TUNNEL.get(accountId),
-    new Request(`https://relay.internal${MCP_ACCOUNT_PATH}`),
-  );
-  if (!stateResponse.ok) return transientUnavailableResponse(MCP_CORS_HEADERS);
-  const state = (await stateResponse.json()) as McpAccountState;
-  const candidates = mcpAccountCandidates(state);
+  const cachedEntry = readCachedMcpAccount(accountKey);
+  let state: McpAccountState | null = cachedEntry?.state ?? null;
+  let stateFromCache = cachedEntry !== null;
+  let cachedExpiresAt: number | null = cachedEntry?.expiresAt ?? null;
+  if (!state) {
+    state = await fetchMcpAccountState(env, accountId);
+    if (!state) return transientUnavailableResponse(MCP_CORS_HEADERS);
+  }
 
   const headers = new Headers(request.headers);
   headers.delete("content-length");
   headers.delete("transfer-encoding");
   headers.set(MCP_MOUNT_HEADER, `a/${accountKey}`);
-  let sawOffline = false;
-  let sawOff = false;
   // A read-only message (initialize, tools/list…) that a computer's link took
   // with it as it went down may go to the next one; anything else may have
   // run there, so its answer stays final.
   const replaySafe = isReplaySafeMcpBody(body);
-  for (const machineKey of candidates) {
-    if (!validKey(machineKey)) continue;
-    const id = env.TUNNEL.idFromName(machineKey);
-    // `manual`: a brain's 302 (the OAuth authorize form's redirect to sign-in)
-    // goes back to the client as is. The default, `follow`, made the Worker
-    // follow it itself and answer the client with whatever that page said.
-    const forwarded = new Request(request.url, { method: request.method, headers, body, redirect: "manual" });
-    // May reach a brain: never sent twice, whatever its method.
-    const response = await fetchDurableObject(() => env.TUNNEL.get(id), forwarded, { retry: "never" });
-    const undelivered = response.headers.get(MCP_UNDELIVERED_HEADER);
-    const lostReadOnly = response.status === 503 && replaySafe && response.headers.get(MCP_LOST_HEADER) === "1";
-    if (
-      (response.status === 503 && undelivered === "offline")
-      || lostReadOnly
-      || (response.status === 404 && (undelivered === "ade_mcp_off" || undelivered === "not_member"))
-    ) {
-      if (lostReadOnly) sawOffline = true;
-      if (undelivered === "offline") sawOffline = true;
-      if (undelivered === "ade_mcp_off") sawOff = true;
-      await response.body?.cancel().catch(() => undefined);
-      continue;
+  const triedMachines = new Set<string>();
+  const machineOutcomes = new Map<string, "offline" | "ade_mcp_off" | "not_member">();
+
+  for (let pass = 0; pass < 2; pass += 1) {
+    const currentState = state;
+    let sawUndeliveredOnCurrentState = false;
+    const candidates = mcpAccountCandidates(currentState);
+    for (const machineKey of candidates) {
+      if (!validKey(machineKey) || triedMachines.has(machineKey)) continue;
+      triedMachines.add(machineKey);
+      const id = env.TUNNEL.idFromName(machineKey);
+      // `manual`: a brain's 302 (the OAuth authorize form's redirect to sign-in)
+      // goes back to the client as is. The default, `follow`, made the Worker
+      // follow it itself and answer the client with whatever that page said.
+      const forwarded = new Request(request.url, { method: request.method, headers, body, redirect: "manual" });
+      // May reach a brain: never sent twice, whatever its method.
+      const response = await fetchDurableObject(() => env.TUNNEL.get(id), forwarded, { retry: "never" });
+      const undelivered = response.headers.get(MCP_UNDELIVERED_HEADER);
+      const lostReadOnly = response.status === 503 && replaySafe && response.headers.get(MCP_LOST_HEADER) === "1";
+      if (
+        (response.status === 503 && undelivered === "offline")
+        || lostReadOnly
+        || (response.status === 404 && (undelivered === "ade_mcp_off" || undelivered === "not_member"))
+      ) {
+        sawUndeliveredOnCurrentState = true;
+        mcpAccountCache.delete(accountKey);
+        if (lostReadOnly || undelivered === "offline") {
+          machineOutcomes.set(machineKey, "offline");
+        } else if (undelivered === "ade_mcp_off") {
+          machineOutcomes.set(machineKey, "ade_mcp_off");
+        } else {
+          machineOutcomes.set(machineKey, "not_member");
+        }
+        await response.body?.cancel().catch(() => undefined);
+        continue;
+      }
+      // A computer that lost the request (its link went down) is not the one to
+      // try first next time.
+      const lost = response.headers.get(MCP_LOST_HEADER) === "1";
+      if (lost) {
+        mcpAccountCache.delete(accountKey);
+      } else if (!stateFromCache) {
+        // Freshly read from the account DO: cache with a bounded 30s TTL only
+        // when no member reported `not_member`/`ade_mcp_off` (offline alone is
+        // transient, while membership mismatch signals stale list).
+        writeCachedMcpAccount(accountKey, {
+          members: currentState.members,
+          front: machineKey,
+          ...(currentState.off?.length ? { off: currentState.off } : {}),
+        });
+      } else if (!sawUndeliveredOnCurrentState && machineKey !== currentState.front && cachedExpiresAt !== null) {
+        // Preserve the original account-read deadline so busy accounts still
+        // refresh membership within 30s.
+        writeCachedMcpAccount(
+          accountKey,
+          {
+            members: currentState.members,
+            front: machineKey,
+            ...(currentState.off?.length ? { off: currentState.off } : {}),
+          },
+          cachedExpiresAt,
+        );
+      }
+      if (machineKey !== currentState.front && !lost) {
+        const recordFront = fetchDurableObject(
+          () => env.TUNNEL.get(accountId),
+          new Request(`https://relay.internal${MCP_ACCOUNT_FRONT_PATH}`, {
+            method: "POST",
+            body: JSON.stringify({ machineKey }),
+          }),
+          { retry: "replayable" },
+        ).then(
+          async (answer) => {
+            // 409: the machine left the account since it was read.
+            if (!answer.ok) {
+              mcpAccountCache.delete(accountKey);
+              logTunnel("mcp_account_front_failed", { account: accountKey.slice(0, 8), status: answer.status });
+            }
+            await answer.body?.cancel();
+          },
+          (error: unknown) => {
+            mcpAccountCache.delete(accountKey);
+            logTunnel("mcp_account_front_failed", {
+              account: accountKey.slice(0, 8),
+              error: error instanceof Error ? error.name : "unknown",
+            });
+          },
+        );
+        if (ctx) ctx.waitUntil(recordFront);
+      }
+      return withoutLostHeader(response);
     }
-    // A computer that lost the request (its link went down) is not the one to
-    // try first next time.
-    const lost = response.headers.get(MCP_LOST_HEADER) === "1";
-    if (machineKey !== state.front && !lost) {
-      const recordFront = fetchDurableObject(
-        () => env.TUNNEL.get(accountId),
-        new Request(`https://relay.internal${MCP_ACCOUNT_FRONT_PATH}`, {
-          method: "POST",
-          body: JSON.stringify({ machineKey }),
-        }),
-        { retry: "replayable" },
-      ).then(
-        async (answer) => {
-          // 409: the machine left the account since it was read.
-          if (!answer.ok) logTunnel("mcp_account_front_failed", { account: accountKey.slice(0, 8), status: answer.status });
-          await answer.body?.cancel();
-        },
-        (error: unknown) => {
-          logTunnel("mcp_account_front_failed", {
-            account: accountKey.slice(0, 8),
-            error: error instanceof Error ? error.name : "unknown",
-          });
-        },
-      );
-      if (ctx) ctx.waitUntil(recordFront);
-    }
-    return withoutLostHeader(response);
+    if (!stateFromCache) break;
+    // Cached membership had no deliverable machine: refresh from the account DO
+    // immediately so newly joined machines or updated `front` take effect now.
+    mcpAccountCache.delete(accountKey);
+    stateFromCache = false;
+    cachedExpiresAt = null;
+    const fresh = await fetchMcpAccountState(env, accountId);
+    if (!fresh) return transientUnavailableResponse(MCP_CORS_HEADERS);
+    state = fresh;
+  }
+  // Classify failure strictly against the authoritative `state.members` so
+  // machines removed/moved between a cached pass and the fresh DO read cannot
+  // report a stale `offline` or `ade_mcp_off` status.
+  let sawOffline = false;
+  let sawOff = false;
+  for (const machineKey of state.members) {
+    const outcome = machineOutcomes.get(machineKey);
+    if (outcome === "offline") sawOffline = true;
+    else if (outcome === "ade_mcp_off") sawOff = true;
   }
   if (sawOffline) return mcpErrorResponse(503, "offline", MCP_ACCOUNT_OFFLINE_DESCRIPTION, { "retry-after": "30" });
   // Both stay `404 ade_mcp_off` for clients that read the code; `reason` says

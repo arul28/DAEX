@@ -34,7 +34,7 @@ export function withRelayCorrelationId(endpoint: string, correlationId: string):
 }
 
 export function relayTransportFrame(data: unknown): SyncRelayClientAccepted | SyncRelayClientReady | null {
-  if (typeof data !== "string") return null;
+  if (typeof data !== "string" || data.length === 0 || data.length > 256 || !data.includes('"t"')) return null;
   try {
     const parsed = JSON.parse(data) as Record<string, unknown>;
     if (parsed.v !== SYNC_RELAY_READY_VERSION) return null;

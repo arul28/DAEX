@@ -3,6 +3,7 @@
 
 import {
   type AccountMappingRow,
+  awaitAllBackgroundTasks,
   claimPeriodicRun,
   constantTimeEqual,
   contentLengthExceedsLimit,
@@ -17,12 +18,13 @@ import {
   readString,
   type RelayEnv,
   requireWebSocketUpgrade,
+  runAfterResponse,
   sha256Hex,
   text,
   toHex,
 } from "./shared";
 import { authenticateAccount, linearGraphqlUrl, readAuthorizationHeader, verifyLinearViewerOrganization } from "./auth";
-import { notifyLinearTopic, postLinearAgentAcknowledgement, runAfterResponse } from "./linearAgentCore";
+import { notifyLinearTopic, postLinearAgentAcknowledgement } from "./linearAgentCore";
 import { linearAgentMemberAccountMatches, routeLinearAgentSessionEvent, subscribeLinearTopic } from "./linearAgent";
 import { linearEventFacts, wakeCloudComputersForTopics } from "./cloudEventWakes";
 
@@ -38,6 +40,7 @@ type LinearEventRow = {
 
 type LinearOrganizationRow = {
   webhook_secret: string;
+  account_id?: string | null;
 };
 
 const MAX_LINEAR_WEBHOOK_BODY_BYTES = 1024 * 1024;
@@ -259,7 +262,7 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
   const organizationId = readString(payload, "organizationId");
   if (!organizationId) return json({ ok: false, error: "organizationId is required" }, { status: 400 });
   const organization = await env.DB
-    .prepare("select webhook_secret from linear_organizations where org_id = ? limit 1")
+    .prepare("select webhook_secret, account_id from linear_organizations where org_id = ? limit 1")
     .bind(organizationId)
     .first<LinearOrganizationRow>();
 
@@ -324,26 +327,21 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
     .first<{ event_id: string }>();
   if (existing) return json({ ok: true, duplicate: true, eventId });
 
-  const accountMapping = organization
-    ? await env.DB
-      .prepare("select account_id from linear_organizations where org_id = ? limit 1")
-      .bind(organizationId)
-      .first<AccountMappingRow>()
-    : null;
   const receivedAt = new Date().toISOString();
 
   // Agent sessions belong to the person who started them, not to whichever
   // account owns the org mapping: route first, then store under that account.
+  // Resolve the org's current account mapping inside the INSERT so a concurrent
+  // registration during signature verification cannot leave the row unowned.
   const agentRoute = eventType === "AgentSessionEvent"
     ? await routeLinearAgentSessionEvent(env, organizationId, action, payload, receivedAt)
     : null;
-  const storedAccountId = agentRoute
-    ? (agentRoute.routed ? agentRoute.accountId : null)
-    : accountMapping?.account_id ?? null;
   await env.DB
     .prepare(`
       insert or ignore into linear_events(org_id, event_id, event_type, action, received_at, body, account_id, routed_account_id)
-      values (?, ?, ?, ?, ?, ?, ?, ?)
+      values (?, ?, ?, ?, ?, ?,
+        case when ? = 1 then ? else (select account_id from linear_organizations where org_id = ? limit 1) end,
+        ?)
     `)
     .bind(
       organizationId,
@@ -352,18 +350,20 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
       action,
       receivedAt,
       rawBody,
-      storedAccountId,
+      agentRoute ? 1 : 0,
+      agentRoute?.routed ? agentRoute.accountId : null,
+      organizationId,
       agentRoute?.routed ? agentRoute.accountId : null,
     )
     .run();
-  await pruneOldLinearEvents(env);
-
   // Linear retries unless it sees a 2xx within 5 s, and the first agent
-  // activity must land within 10 s of `created`: acknowledgements and wake-ups
-  // run after the response when the runtime offers waitUntil.
+  // activity must land within 10 s of `created`: acknowledgements, wake-ups,
+  // and periodic retention pruning run after the response when the runtime
+  // offers waitUntil.
   await runAfterResponse(ctx, async () => {
     const tasks: Promise<unknown>[] = [
       notifyLinearTopic(env, `linear-org:${organizationId}`, { t: "linear_delivery", orgId: organizationId }),
+      pruneOldLinearEvents(env),
     ];
     if (agentRoute?.routed) {
       tasks.push(notifyLinearTopic(env, `linear-account:${agentRoute.accountId}`, { t: "linear_delivery" }));
@@ -378,8 +378,8 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
     if (agentRoute?.acknowledgement) {
       tasks.push(postLinearAgentAcknowledgement(env, organizationId, agentRoute.acknowledgement));
     }
-    await Promise.all(tasks);
-  });
+    await awaitAllBackgroundTasks(tasks, "linear_background_task_failed");
+  }, "linear_background_task_failed");
 
   return json({ ok: true, duplicate: false, eventId });
 }
@@ -418,8 +418,29 @@ async function authorizeLinearEventsRead(
   organizationId: string,
   allowAgentMembers: boolean,
 ): Promise<LinearEventsReadAuthorization> {
-  const auth = await verifyLinearViewerOrganization(request, env);
+  // Signed-in ADE clients already have a verified account identity mapped to
+  // the organization. Check org-owner account ownership first (mirroring
+  // `authorizeRepoEventRead`) to avoid redundant RS256 verification and 2
+  // external Linear GraphQL calls on every poll/subscribe.
+  // When no Linear Authorization header is present, also short-circuit for
+  // registered Linear agent members (`routedOnly: true`). When a Linear
+  // Authorization header IS present, verify org-wide Linear webhook authority
+  // first so a workspace admin who is also an agent member keeps org-wide
+  // access, falling back to `routedOnly: true` only if the Linear token lacks
+  // org-wide authority.
+  const accountId = await authenticateAccount(request, env);
+  const hasLinearAuthorization = Boolean(readAuthorizationHeader(request));
+  if (accountId) {
+    if (await linearOrganizationAccountMatches(env, organizationId, accountId)) {
+      return { authorized: true, accountId, routedOnly: false };
+    }
+    if (!hasLinearAuthorization && allowAgentMembers && await linearAgentMemberAccountMatches(env, organizationId, accountId)) {
+      return { authorized: true, accountId, routedOnly: true };
+    }
+  }
+
   let legacyError: Response | null = null;
+  const auth = await verifyLinearViewerOrganization(request, env);
   if (!auth.authorized) {
     legacyError = auth.response;
   } else if (auth.organizationId !== organizationId) {
@@ -433,11 +454,7 @@ async function authorizeLinearEventsRead(
   }
   if (!legacyError) return { authorized: true, accountId: null, routedOnly: false };
 
-  const accountId = await authenticateAccount(request, env);
-  if (accountId && await linearOrganizationAccountMatches(env, organizationId, accountId)) {
-    return { authorized: true, accountId, routedOnly: false };
-  }
-  if (accountId && allowAgentMembers && await linearAgentMemberAccountMatches(env, organizationId, accountId)) {
+  if (accountId && hasLinearAuthorization && allowAgentMembers && await linearAgentMemberAccountMatches(env, organizationId, accountId)) {
     return { authorized: true, accountId, routedOnly: true };
   }
   return { authorized: false, response: legacyError };

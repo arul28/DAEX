@@ -16,6 +16,9 @@ export const DEFAULT_SYNC_MAX_FRAME_BYTES = 720 * 1024;
 export const ENVELOPE_CHUNK_REASSEMBLY_TIMEOUT_MS = 30_000;
 export const MAX_ENVELOPE_CHUNK_ID_BYTES = 128;
 
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
 export type EncodeEnvelopeInput = {
   type: SyncEnvelope["type"];
   projectId?: string | null;
@@ -190,6 +193,56 @@ export function encodeEnvelopeText(envelope: EncodeEnvelopeInput): string {
   } as SyncEnvelope);
 }
 
+export type EncodeEnvelopeFramesOptions = {
+  compression: {
+    codec: SyncApplicationCompressionCodec;
+    thresholdBytes: number;
+  } | null;
+  maxFrameBytes: number | null;
+  /** Caller already ran `tryEncodeEnvelopeSync` and got `null`. */
+  skipSyncFastPath?: boolean;
+};
+
+/**
+ * Synchronous single-frame fast path for small uncompressed envelopes.
+ * Returns the wire JSON string when the serialized envelope is guaranteed to
+ * stay below both the compression threshold and the negotiated frame budget
+ * (1 `JSON.stringify`, 0 `TextEncoder` calls when `length * 3` fits, 0 async
+ * hops). Returns `null` when compression or chunking may apply.
+ */
+export function tryEncodeEnvelopeSync(
+  envelope: EncodeEnvelopeInput,
+  options: EncodeEnvelopeFramesOptions,
+): string | null {
+  const compression = options.compression;
+  const maxFrameBytes = options.maxFrameBytes;
+  if (!compression && !maxFrameBytes) {
+    return encodeEnvelopeText(envelope);
+  }
+  const text = encodeEnvelopeText(envelope);
+  // Worst-case UTF-8 expansion for BMP/surrogate code units is 3 bytes per JS code unit.
+  const maxPossibleBytes = text.length * 3;
+  const fitsCompression = !compression || maxPossibleBytes < compression.thresholdBytes;
+  const fitsFrame = !maxFrameBytes || maxPossibleBytes <= maxFrameBytes;
+  if (fitsCompression && fitsFrame) {
+    return text;
+  }
+  // If UTF-16 length itself is already under both limits, check exact UTF-8 byte length
+  // once so ASCII payloads near the threshold still stay synchronous without double-stringify.
+  const couldFitCompression = !compression || text.length < compression.thresholdBytes;
+  const couldFitFrame = !maxFrameBytes || text.length <= maxFrameBytes;
+  if (couldFitCompression && couldFitFrame) {
+    const exactBytes = textEncoder.encode(text).byteLength;
+    if (
+      (!compression || exactBytes < compression.thresholdBytes)
+      && (!maxFrameBytes || exactBytes <= maxFrameBytes)
+    ) {
+      return text;
+    }
+  }
+  return null;
+}
+
 export async function encodeEnvelopeTextWithCompression(
   envelope: EncodeEnvelopeInput,
   negotiation: {
@@ -199,7 +252,7 @@ export async function encodeEnvelopeTextWithCompression(
 ): Promise<string> {
   if (!negotiation) return encodeEnvelopeText(envelope);
   const payloadJson = JSON.stringify(envelope.payload ?? null);
-  const payloadBytes = new TextEncoder().encode(payloadJson);
+  const payloadBytes = textEncoder.encode(payloadJson);
   if (payloadBytes.byteLength < negotiation.thresholdBytes) {
     return encodeEnvelopeText(envelope);
   }
@@ -220,18 +273,17 @@ export async function encodeEnvelopeTextWithCompression(
 
 export async function encodeEnvelopeFrames(
   envelope: EncodeEnvelopeInput,
-  options: {
-    compression: {
-      codec: SyncApplicationCompressionCodec;
-      thresholdBytes: number;
-    } | null;
-    maxFrameBytes: number | null;
-  },
+  options: EncodeEnvelopeFramesOptions,
 ): Promise<string[]> {
+  if (!options.skipSyncFastPath) {
+    const fast = tryEncodeEnvelopeSync(envelope, options);
+    if (fast !== null) return [fast];
+  }
   const text = await encodeEnvelopeTextWithCompression(envelope, options.compression);
   const maxFrameBytes = options.maxFrameBytes;
-  const raw = new TextEncoder().encode(text);
-  if (!maxFrameBytes || raw.byteLength <= maxFrameBytes) return [text];
+  if (!maxFrameBytes) return [text];
+  const raw = textEncoder.encode(text);
+  if (raw.byteLength <= maxFrameBytes) return [text];
   if (maxFrameBytes <= 1_024) throw new Error("Invalid sync frame budget.");
 
   const partBytes = Math.max(16 * 1024, Math.floor(((maxFrameBytes - 1_024) * 3) / 4));
@@ -250,7 +302,7 @@ export async function encodeEnvelopeFrames(
         part: bytesToBase64(raw.subarray(index * partBytes, Math.min(raw.byteLength, (index + 1) * partBytes))),
       } satisfies SyncEnvelopeChunkPayload,
     });
-    if (new TextEncoder().encode(frame).byteLength > maxFrameBytes) {
+    if (textEncoder.encode(frame).byteLength > maxFrameBytes) {
       throw new Error("Could not fit a sync chunk inside the negotiated frame budget.");
     }
     frames.push(frame);
@@ -258,7 +310,34 @@ export async function encodeEnvelopeFrames(
   return frames;
 }
 
-export async function decodeEnvelopeText(text: string): Promise<SyncEnvelope> {
+async function decompressDecodedEnvelope(
+  envelope: Extract<SyncEnvelope, { compression: "gzip" | "deflate" }>,
+  codec: SyncApplicationCompressionCodec | "gzip",
+): Promise<SyncEnvelope> {
+  const uncompressed = await decompressWithCap(
+    base64ToBytes(envelope.payload),
+    codec,
+  );
+  if (
+    typeof envelope.uncompressedBytes === "number"
+    && envelope.uncompressedBytes !== uncompressed.byteLength
+  ) {
+    throw new Error("Decoded sync envelope size does not match declared uncompressedBytes.");
+  }
+  const payloadText = textDecoder.decode(uncompressed);
+  return {
+    ...envelope,
+    compression: "none",
+    payloadEncoding: "json",
+    payload: JSON.parse(payloadText),
+  } as SyncEnvelope;
+}
+
+/**
+ * Decodes an envelope JSON frame, returning the envelope synchronously when
+ * uncompressed and a Promise only when async decompression is required.
+ */
+export function decodeEnvelopeTextSyncOrAsync(text: string): SyncEnvelope | Promise<SyncEnvelope> {
   let decoded: unknown;
   try {
     decoded = JSON.parse(text);
@@ -290,23 +369,7 @@ export async function decodeEnvelopeText(text: string): Promise<SyncEnvelope> {
     ) {
       throw new Error(`Decoded sync envelope exceeds ${MAX_UNCOMPRESSED_SYNC_ENVELOPE_BYTES} bytes.`);
     }
-    const uncompressed = await decompressWithCap(
-      base64ToBytes(envelope.payload),
-      envelope.compression,
-    );
-    if (
-      typeof envelope.uncompressedBytes === "number"
-      && envelope.uncompressedBytes !== uncompressed.byteLength
-    ) {
-      throw new Error("Decoded sync envelope size does not match declared uncompressedBytes.");
-    }
-    const payloadText = new TextDecoder().decode(uncompressed);
-    return {
-      ...envelope,
-      compression: "none",
-      payloadEncoding: "json",
-      payload: JSON.parse(payloadText),
-    } as SyncEnvelope;
+    return decompressDecodedEnvelope(envelope, envelope.compression);
   }
   if (envelope.compression !== "none") {
     throw new Error(`Unsupported sync envelope compression: ${String((envelope as { compression?: unknown }).compression)}`);
@@ -317,12 +380,16 @@ export async function decodeEnvelopeText(text: string): Promise<SyncEnvelope> {
   return envelope;
 }
 
+export async function decodeEnvelopeText(text: string): Promise<SyncEnvelope> {
+  return decodeEnvelopeTextSyncOrAsync(text);
+}
+
 export function parseEnvelopeChunkPayload(payload: unknown): SyncEnvelopeChunkPayload | null {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
   const value = payload as Partial<SyncEnvelopeChunkPayload>;
   const chunkId = typeof value.chunkId === "string"
     && value.chunkId.trim()
-    && new TextEncoder().encode(value.chunkId).byteLength <= MAX_ENVELOPE_CHUNK_ID_BYTES
+    && textEncoder.encode(value.chunkId).byteLength <= MAX_ENVELOPE_CHUNK_ID_BYTES
     ? value.chunkId
     : null;
   const index = typeof value.index === "number" && Number.isInteger(value.index) && value.index >= 0 ? value.index : null;
@@ -409,7 +476,7 @@ export function createEnvelopeChunkAssembler(options: {
         bytes.push(part);
         totalBytes += part.byteLength;
       }
-      return new TextDecoder().decode(concatBytes(bytes, totalBytes));
+      return textDecoder.decode(concatBytes(bytes, totalBytes));
     },
     reset(): void {
       for (const chunkId of chunks.keys()) remove(chunkId);

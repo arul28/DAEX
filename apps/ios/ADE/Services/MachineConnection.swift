@@ -220,6 +220,7 @@ final class MachineConnection {
     generation &+= 1
     runTask?.cancel()
     runTask = nil
+    discardPendingRosterSave()
     waitingToRetry = false
     closeSocket(reason: reason)
     if clearAttention {
@@ -531,9 +532,12 @@ final class MachineConnection {
         text = ""
       }
       lastInboundUptime = ProcessInfo.processInfo.systemUptime
+      // `receiveLoop` only runs after `hello_ok` has already completed in
+      // `dialFleetConnection`. Keep a zero-allocation prefilter for any stray
+      // relay control frame so normal traffic never calls `JSONSerialization`
+      // on `@MainActor` before `Task.detached` decodes it.
       if binaryFrame == nil,
-         let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)),
-         syncRelayTransportControl(from: object) != nil {
+         syncRelayTransportControl(fromText: text) != nil {
         continue
       }
       do {
@@ -1158,7 +1162,12 @@ final class MachineConnection {
     let snapshot = rosterProjects
     rosterPersistTask = Task { @MainActor in
       try? await Task.sleep(nanoseconds: 600_000_000)
-      guard !Task.isCancelled, let data = try? JSONEncoder().encode(snapshot) else { return }
+      guard !Task.isCancelled else { return }
+      // Encode off `@MainActor` so fleet roster updates never hitch UI scrolling.
+      let encoded = await Task.detached(priority: .utility) {
+        try? JSONEncoder().encode(snapshot)
+      }.value
+      guard !Task.isCancelled, let data = encoded else { return }
       ADESharedContainer.defaults.set(data, forKey: key)
     }
   }

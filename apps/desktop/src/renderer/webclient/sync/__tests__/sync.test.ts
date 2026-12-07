@@ -1068,6 +1068,54 @@ describe("browser sync connection and client", () => {
     connection.dispose();
   });
 
+  it("falls back when a candidate socketFactory throws synchronously and updates lastSeenAt lazily without statusChanged storms", async () => {
+    const environment = await makeEnvironment(new MemoryStorage(), { dpopPublicKeyX963: null });
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-01T00:00:00.000Z"));
+    const script = createSocketFactory((socket, envelope) => {
+      if (envelope.type === "hello") {
+        socket.serverSend({
+          type: "hello_ok",
+          requestId: envelope.requestId,
+          payload: {
+            brain: hostPeer,
+            sessionId: "sess-1",
+            features,
+            heartbeatIntervalMs: 30_000,
+          },
+        });
+      }
+    });
+    const factory: typeof script.factory = (url) => {
+      if (url.includes("#bad-fragment")) throw new Error("SyntaxError: WebSocket URL contains a fragment");
+      return script.factory(url);
+    };
+    const connection = new SyncConnection({ socketFactory: factory, document: null });
+
+    const connectPromise = connection.connect(environment, [
+      { url: "wss://direct.example:8787#bad-fragment", kind: "explicitWss", dialable: true },
+      { url: "ws://127.0.0.1:8788", kind: "loopback", dialable: true },
+    ]);
+    await vi.advanceTimersByTimeAsync(0);
+    await connectPromise;
+
+    expect(connection.isConnected()).toBe(true);
+    expect(script.sockets).toHaveLength(1);
+    const initialLastSeen = connection.getStatus().lastSeenAt;
+
+    let statusChanges = 0;
+    connection.on("statusChanged", () => { statusChanges += 1; });
+    vi.advanceTimersByTime(5_000);
+    script.sockets[0]!.serverSend({
+      type: "invalidation_batch",
+      payload: { fullRefresh: false, fromDbVersion: 1, toDbVersion: 2, tables: ["lanes"] },
+    });
+    expect(statusChanges).toBe(0);
+    expect(connection.getStatus().lastSeenAt).toBe("2026-06-01T00:00:05.000Z");
+    expect(connection.getStatus().lastSeenAt).not.toBe(initialLastSeen);
+    connection.dispose();
+  });
+
   it("rejects a saved browser pairing when the host only supports legacy changeset hints", async () => {
     const environment = await makeEnvironment(new MemoryStorage(), { dpopPublicKeyX963: null });
     vi.useFakeTimers();

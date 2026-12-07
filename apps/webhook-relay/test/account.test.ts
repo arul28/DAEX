@@ -93,11 +93,11 @@ class FakeAccountD1 {
       const repositoryKey = String(values[0]);
       const row = this.repositories.find((entry) => entry.repository_key === repositoryKey);
       if (!row || (sql.includes("installed = 1") && row.installed !== 1)) return null;
-      return (sql.includes("select account_id") ? { account_id: row.account_id } : row) as T;
+      return (sql.includes("select account_id from") ? { account_id: row.account_id } : row) as T;
     }
-    if (sql.includes("select webhook_secret from linear_organizations")) {
+    if (sql.includes("select webhook_secret") && sql.includes("from linear_organizations")) {
       const row = this.linearOrganizations.find((entry) => entry.org_id === values[0]);
-      return row ? ({ webhook_secret: row.webhook_secret } as T) : null;
+      return row ? ({ webhook_secret: row.webhook_secret, account_id: row.account_id } as T) : null;
     }
     if (sql.includes("select account_id from linear_organizations")) {
       const row = this.linearOrganizations.find((entry) => entry.org_id === values[0]);
