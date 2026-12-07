@@ -1067,6 +1067,77 @@ describe("createAgentChatService", () => {
       }
     });
 
+    it("keeps a deleted subagent chat in Recently deleted while still hiding side chats and internal cleanups", async () => {
+      const db = await openFreshKvDb(path.join(tmpRoot, "subagent-deleted.db"), { debug() {}, info() {}, warn() {}, error() {} } as never);
+      try {
+        const { service } = createService({ db });
+        const parent = await service.createSession({
+          laneId: "lane-1",
+          provider: "opencode",
+          model: "",
+          modelId: "opencode/anthropic/claude-sonnet-5",
+        });
+        const subagent = await service.createSession({
+          laneId: "lane-1",
+          provider: "opencode",
+          model: "",
+          modelId: "opencode/anthropic/claude-sonnet-5",
+          orchestrationParentSessionId: parent.id,
+          spawnKind: "subagent",
+        });
+        const sideChat = await service.createSession({
+          laneId: "lane-1",
+          provider: "opencode",
+          model: "",
+          modelId: "opencode/anthropic/claude-sonnet-5",
+        });
+        const botId = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const botChat = await service.createSession({
+          laneId: "lane-1",
+          provider: "opencode",
+          model: "",
+          modelId: "opencode/anthropic/claude-sonnet-5",
+        });
+
+        await service.dispose({ sessionId: subagent.id });
+        await service.dispose({ sessionId: sideChat.id });
+        await service.dispose({ sessionId: botChat.id });
+
+        const metadataPathFor = (id: string) => path.join(tmpRoot, ".ade", "cache", "chat-sessions", `${id}.json`);
+        const patchPersisted = (id: string, patch: Record<string, unknown>) => {
+          const existing = JSON.parse(fs.readFileSync(metadataPathFor(id), "utf8")) as Record<string, unknown>;
+          fs.writeFileSync(metadataPathFor(id), JSON.stringify({ ...existing, ...patch }), "utf8");
+        };
+        patchPersisted(subagent.id, { providerSessionId: "ses_subagent1" });
+        patchPersisted(sideChat.id, { providerSessionId: "ses_sidechat1", sideChatParentSessionId: parent.id });
+        patchPersisted(botChat.id, { providerSessionId: "ses_botchat1", identityKey: "cto", botId });
+
+        const subagentResult = await service.deleteSession({ sessionId: subagent.id });
+        const sideChatResult = await service.deleteSession({ sessionId: sideChat.id });
+        const deletedBotCount = await service.deleteBotChats(botId);
+        expect(deletedBotCount).toBe(1);
+
+        expect(subagentResult.recoverable).toBe(true);
+        expect(db.get<{ hiddenAt: string | null; hiddenReason: string | null; externalId: string }>(
+          "select hidden_at as hiddenAt, hidden_reason as hiddenReason, external_id as externalId from deleted_chats where id = ?",
+          [subagent.id],
+        )).toEqual({ hiddenAt: null, hiddenReason: null, externalId: "ses_subagent1" });
+
+        expect(sideChatResult.recoverable).toBe(false);
+        expect(db.get<{ hiddenAt: string | null; hiddenReason: string | null }>(
+          "select hidden_at as hiddenAt, hidden_reason as hiddenReason from deleted_chats where id = ?",
+          [sideChat.id],
+        )).toMatchObject({ hiddenAt: expect.any(String), hiddenReason: "internal" });
+
+        expect(db.get<{ hiddenAt: string | null; hiddenReason: string | null }>(
+          "select hidden_at as hiddenAt, hidden_reason as hiddenReason from deleted_chats where id = ?",
+          [botChat.id],
+        )).toMatchObject({ hiddenAt: expect.any(String), hiddenReason: "internal" });
+      } finally {
+        db.close();
+      }
+    });
+
     it("disposes running chats before purging them", async () => {
       const { service, sessionService } = createService();
       const session = await service.createSession({

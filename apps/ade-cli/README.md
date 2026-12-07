@@ -370,7 +370,7 @@ ade lanes action initEnv --arg laneId=lane-id              # re-run the full env
 ade lanes setup status --lane lane-id --text               # the lane's template setup, background steps included (--lane defaults to the shell's lane)
 ade lanes setup wait --timeout 15m [--step id] [--blocking-only]   # wait for setup: exit 0 done or no setup, 1 failed (step + error), 124 timed out, 3 unknown
 ade lanes pool status --text                               # local hot-spare worktree pool status, repo eligibility, ready slots, and disk headroom
-ade lanes delete lane-id --force --delete-branch
+ade lanes delete lane-id [--delete-branch] [--delete-remote-branch] [--force]
 ade lanes deleted list --text                              # lanes whose unsaved work a delete kept, for 30 days
 ade lanes deleted restore <id>                             # bring one back with its uncommitted files; never pushes
 ade lanes share --lane lane-id --text                      # the lane's shares: person, state, preset, risk, end, made by

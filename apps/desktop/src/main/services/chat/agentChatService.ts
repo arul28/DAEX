@@ -91102,8 +91102,8 @@ export function createAgentChatService(args: {
       "select name, worktree_path as worktreePath from lanes where id = ? limit 1",
       [row.laneId],
     ) ?? null;
-    // A hidden row (ADE's own cleanup, a subagent, a side chat) is not listed, so Undo cannot reopen it.
-    const hidden = !remember || record.spawnKind === "subagent" || Boolean(record.sideChatParentSessionId);
+    // A hidden row (ADE's own cleanup or an ephemeral side chat) is not listed, so Undo cannot reopen it.
+    const hidden = !remember || Boolean(typeof record.sideChatParentSessionId === "string" && record.sideChatParentSessionId.trim());
     const recorded = deletedChats.remember({
       id: row.id,
       laneId: row.laneId,
