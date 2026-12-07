@@ -1,5 +1,5 @@
 import { BRAND } from "../../../../shared/brand";
-import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import type {
   CtoGetLinearIssuePickerDataResult,
   CtoLinearCustomView,
@@ -46,6 +46,12 @@ export type LinearBrowserData = {
   /** The cursor of a next-page read that failed; auto-paging leaves it for "Load more". */
   failedAppendCursor: string | null;
   searchTotalCount: number | null;
+  /**
+   * The list on screen is not Linear's answer for the current filters yet (the
+   * previous list, or the issues other lists hold), so `pageInfo` and
+   * `searchTotalCount` describe another list and no count is exact.
+   */
+  listIsProvisional: boolean;
   loadingQuickView: boolean;
   loadingCatalog: boolean;
   loadingIssues: boolean;
@@ -114,8 +120,17 @@ export function useLinearBrowserData({
   const catalogRequestIdRef = useRef(0);
   const searchRequestIdRef = useRef(0);
   /** The search (without its cursor) that `pageInfo` pages. */
-  const listedKeyRef = useRef<string | null>(
-    initialSearch ? searchCacheKey(buildIssueSearchArgs(initialFilters(), null, searchOptionsRef.current)) : null,
+  const [listedKey, setListedKeyState] = useState<string | null>(
+    () => (initialSearch ? searchCacheKey(buildIssueSearchArgs(initialFilters(), null, searchOptionsRef.current)) : null),
+  );
+  const listedKeyRef = useRef(listedKey);
+  const setListedKey = useCallback((key: string | null) => {
+    listedKeyRef.current = key;
+    setListedKeyState(key);
+  }, []);
+  const currentListKey = useMemo(
+    () => searchCacheKey(buildIssueSearchArgs(filters, null, { order: serverOrder, showCompletedIssues })),
+    [filters, serverOrder, showCompletedIssues],
   );
   /** The query text last sent: only typing waits for a pause. */
   const searchedQueryRef = useRef(filters.query);
@@ -256,7 +271,7 @@ export function useLinearBrowserData({
     const applyResult = (result: CtoSearchLinearIssuesResult) => {
       setIssues((current) => append ? mergeIssuePages(current, result.issues) : result.issues);
       setPageInfo(result.pageInfo);
-      listedKeyRef.current = listKey;
+      setListedKey(listKey);
       setFailedAppendCursor(null);
       if (!append) setSearchTotalCount(result.totalCount ?? null);
     };
@@ -297,7 +312,7 @@ export function useLinearBrowserData({
           if (append) setAppendingMore(false);
         }
       });
-  }, [cacheKey, filters, serverOrder, showCompletedIssues]);
+  }, [cacheKey, filters, serverOrder, setListedKey, showCompletedIssues]);
 
   // An issue made while the list shows joins it at once, where it belongs.
   useEffect(() => subscribeIssueCreated((event) => {
@@ -330,7 +345,7 @@ export function useLinearBrowserData({
   const resetToCache = useCallback((nextFilters: LinearIssueBrowserFilters) => {
     const entry = getBrowserCacheEntry(cacheKey);
     const cachedSearch = readCachedSearch(cacheKey, nextFilters, searchOptionsRef.current);
-    listedKeyRef.current = cachedSearch ? searchCacheKey(buildIssueSearchArgs(nextFilters, null, searchOptionsRef.current)) : null;
+    setListedKey(cachedSearch ? searchCacheKey(buildIssueSearchArgs(nextFilters, null, searchOptionsRef.current)) : null);
     // A read still in flight for the old project or machine must not land here.
     searchRequestIdRef.current += 1;
     setLoadingIssues(false);
@@ -343,14 +358,15 @@ export function useLinearBrowserData({
     setPageInfo(cachedSearch?.pageInfo ?? emptyPageInfo());
     setSearchTotalCount(cachedSearch?.totalCount ?? null);
     setFailedAppendCursor(null);
-  }, [cacheKey]);
+  }, [cacheKey, setListedKey]);
 
   const clearIssues = useCallback(() => {
     setIssues([]);
     setPageInfo(emptyPageInfo());
     setSearchTotalCount(null);
+    setListedKey(null);
     setFailedAppendCursor(null);
-  }, []);
+  }, [setListedKey]);
 
   const patchIssue = useCallback((issueId: string, apply: (current: NormalizedLinearIssue) => NormalizedLinearIssue) => {
     const previous = issuesRef.current.find((entry) => entry.id === issueId) ?? null;
@@ -368,6 +384,7 @@ export function useLinearBrowserData({
     pageInfo,
     failedAppendCursor,
     searchTotalCount,
+    listIsProvisional: listedKey !== currentListKey,
     loadingQuickView,
     loadingCatalog,
     loadingIssues,

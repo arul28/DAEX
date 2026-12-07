@@ -309,6 +309,8 @@ export function issueMatchesSearch(
   viewerId: string | null,
 ): boolean | null {
   if (args.query || args.customViewId || args.labelId || args.initiativeId || args.activeCycle) return null;
+  // Filters the browser never sends today; only Linear can match them.
+  if (args.teamKey || args.projectSlug || args.stateIds?.length) return null;
   if (args.assignedToViewer && !viewerId) return null;
   const assigneeId = args.assigneeId || (args.assignedToViewer ? viewerId : null);
   return !issue.archivedAt

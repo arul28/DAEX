@@ -21,7 +21,7 @@ import {
 const LinearBatchActionView = React.lazy(() => import("./LinearIssueDetailPane").then((module) => ({ default: module.LinearBatchActionView })));
 const LinearIssueDetails = React.lazy(() => import("./LinearIssueDetailPane").then((module) => ({ default: module.LinearIssueDetails })));
 import { LinearInboxList } from "./LinearInboxList";
-import { requestIssueCreate } from "../../lib/issueCreateRequests";
+import { requestIssueCreate, subscribeIssueCreated } from "../../lib/issueCreateRequests";
 import { formatLinearCount, isNormalizedIssue, type BrowserIssue } from "./linearIssueBrowserModel";
 import { useActiveRepositoryReader } from "../../state/repositoryScope";
 import {
@@ -211,6 +211,7 @@ export function LinearIssueBrowser({
     pageInfo,
     failedAppendCursor,
     searchTotalCount,
+    listIsProvisional,
     loadingQuickView,
     loadingCatalog,
     loadingIssues,
@@ -311,6 +312,11 @@ export function LinearIssueBrowser({
     setOpenDocumentId(null);
   }, []);
   const bumpCounts = useCallback(() => setCountsNonce((value) => value + 1), []);
+  // A new issue joins the list on screen; the counts beside it are read again
+  // (the shared cache already dropped them).
+  useEffect(() => subscribeIssueCreated((event) => {
+    if (event.provider === "linear") bumpCounts();
+  }), [bumpCounts]);
   const details = useLinearIssueDetails({
     cacheKey,
     pin: linearPin,
@@ -426,12 +432,14 @@ export function LinearIssueBrowser({
   // is no end to near, so keep paging (up to the cap) until something shows.
   // A page that failed is not retried on its own; "Load more" retries it.
   const appendFailed = failedAppendCursor != null && failedAppendCursor === pageInfo.endCursor;
+  // The cursor on hand pages another list while the list is provisional.
+  const listHasMore = !listIsProvisional && pageInfo.hasNextPage;
   useEffect(() => {
     if (!canAutoLoadIssues || loadingIssues || appendFailed) return;
-    if (!pageInfo.hasNextPage || issues.length >= AUTO_LOAD_MAX_ISSUES) return;
+    if (!listHasMore || issues.length >= AUTO_LOAD_MAX_ISSUES) return;
     if (listRows.length > 0 && (lastRenderedIndex < 0 || lastRenderedIndex < listRows.length - 15)) return;
     searchIssues(true);
-  }, [appendFailed, canAutoLoadIssues, issues.length, lastRenderedIndex, listRows.length, loadingIssues, pageInfo.hasNextPage, searchIssues]);
+  }, [appendFailed, canAutoLoadIssues, issues.length, lastRenderedIndex, listHasMore, listRows.length, loadingIssues, searchIssues]);
 
   useEffect(() => {
     if (selectedIssueId && displayIssues.some((issue) => issue.id === selectedIssueId)) return;
@@ -503,7 +511,9 @@ export function LinearIssueBrowser({
   const cyclesAvailable = (quickView?.teams ?? []).some((team) => team.cyclesEnabled === true);
   const connected = quickView?.connection.connected === true;
 
-  const listIsComplete = !pageInfo.hasNextPage;
+  // A provisional list (the last tab's, or the issues other lists hold) is
+  // never complete, and its page info and total belong to another list.
+  const listIsComplete = !listIsProvisional && !pageInfo.hasNextPage;
   // Linear counts by status; other groupings show the loaded rows with a "+".
   const statusGroups = useMemo(
     () => (prefs.grouping === "workflowState"
@@ -520,7 +530,8 @@ export function LinearIssueBrowser({
     cyclesAvailable,
     customViewIds: customViews.map((view) => view.id),
     projectIds: projectFilters.map((projectEntry) => projectEntry.id),
-    listIsComplete,
+    // Count the list once Linear's own page is here; it may need no count.
+    listIsComplete: listIsComplete || listIsProvisional,
     statusGroups,
     refreshNonce: countsNonce,
   });
@@ -534,7 +545,7 @@ export function LinearIssueBrowser({
   const totalLabel = listIsComplete
     ? String(listModel.issueCount)
     : formatLinearCount(listCounts?.total)
-      ?? (searchTotalCount != null ? searchTotalCount.toLocaleString() : null)
+      ?? (searchTotalCount != null && !listIsProvisional ? searchTotalCount.toLocaleString() : null)
       ?? (listCounts ? loadedAtLeast(listModel.issueCount) : null);
   const groupCountLabel = (row: LinearListGroupRow): string | null => {
     if (listIsComplete) return row.count.toLocaleString();
@@ -795,7 +806,7 @@ export function LinearIssueBrowser({
       <CircleNotch size={13} className="animate-spin" />
       Loading more…
     </div>
-  ) : pageInfo.hasNextPage && (!canAutoLoadIssues || appendFailed || issues.length >= AUTO_LOAD_MAX_ISSUES || listRows.length === 0) ? (
+  ) : listHasMore && (!canAutoLoadIssues || appendFailed || issues.length >= AUTO_LOAD_MAX_ISSUES || listRows.length === 0) ? (
     <button
       type="button"
       disabled={loadingIssues}
@@ -930,7 +941,7 @@ export function LinearIssueBrowser({
                 <LinearVirtualRows list={virtualList} rows={listRows} renderRow={renderRow} />
                 {loadMoreFooter}
               </>
-            ) : loadingIssues || pageInfo.hasNextPage ? (
+            ) : loadingIssues || listHasMore ? (
               // Nothing shows yet but Linear has more: the next page may hold rows.
               <div className="flex flex-col items-center gap-1 px-4 py-16 text-center">
                 {loadingIssues && !appendingMore ? <CircleNotch size={16} className="animate-spin text-muted-fg/55" /> : loadMoreFooter}
