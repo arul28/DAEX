@@ -6,39 +6,28 @@ param(
   # The release to update from. Default: the latest public stable on GitHub.
   [string]$FromTag = "",
   [string]$Repository = $(if ($env:GITHUB_REPOSITORY) { $env:GITHUB_REPOSITORY } else { "arul28/DAEX" }),
-  # Where the downloaded installer and the test project go. Default: a new temp folder.
+  # A folder that does not exist yet, for the download and the test project.
+  # It is deleted at the end. Default: a new folder in the temp folder.
   [string]$WorkDir = ""
 )
 
 # Updates the last public stable to this build the way a person's machine does,
-# and fails when the update is refused or loses anything.
+# twice (the stable to this build, then this build to itself, which is the next
+# release's update), and fails when an update is refused or loses data. See
+# the step in release-core.yml for what each run checks.
 #
-# A person updates in place: the running app stops its background service with
-# `uninstallRuntimeService` (installWindows.ts), then electron-updater starts
-# the new installer with `--updated /S --force-run` and quits. The installer
-# runs the OLD uninstaller with `--updated` (customUnInstall: only the service
-# stops), installs, and reopens DAEX, which starts the brain again. The fresh
-# install smoke never ran that path, and a pre-update check that refused every
-# update on slow PCs reached a beta.
-#
-# 1. Installs the last stable from its GitHub release (sha512 from its
-#    latest.yml, the check the updater makes, and a valid Authenticode
-#    signature), opens it, and adds a project and a chat with its CLI.
-# 2. Update 1, stable to this build: closes the app, runs the stable's own
-#    pre-update check (`daex runtime uninstall-service`, the same
-#    `uninstallRuntimeService` the app runs before the installer), then this
-#    installer with the updater's arguments.
-# 3. Update 2, this build to this build: the same with this build's own check
-#    and uninstaller, which the next release's update runs.
-# After each update: the check did not refuse, the old brain and its
-# supervisor stopped, the installer exited 0 and reopened DAEX, a new brain
-# answers with this version, the installed version is this version, and the
-# project and the chat are still there.
+# The app updates in two halves. First it stops its background service with
+# `uninstallRuntimeService` (installWindows.ts). Then electron-updater starts
+# the new installer with `--updated /S --force-run` and quits. This runs the
+# first half through the CLI (`daex runtime uninstall-service`, the same
+# function) with the app closed, because an open app starts the service again.
+# The CLI records the stop as `stop_for_good`, not the app's `accepted_update`,
+# so a chat resume after an update is not tested here.
 #
 # Only the Stable product: a beta tag builds the same app (apply-build-track.mjs
 # never changes productName), so it updates the same install. It refuses to run
-# where DAEX is installed, and it moves existing DAEX data aside and puts it
-# back at the end, so the last stable starts the way it does for a new user.
+# where DAEX is installed. On a GitHub runner it deletes DAEX data left by the
+# smoke before it; anywhere else it refuses to run when DAEX data exists.
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -76,13 +65,27 @@ $appExe = Join-Path $installDir "ADE.exe"
 $normalizedAppExe = [IO.Path]::GetFullPath($appExe)
 $uninstaller = Join-Path $installDir "Uninstall ADE.exe"
 $cliWrapper = Join-Path $installDir "resources\ade-cli\bin\ade.cmd"
-$runKey = "Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run"
-$uninstallRoot = "Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall"
-$installerTimeoutSeconds = 600
 $brainTimeoutSeconds = 180
+# The app gives its whole update preparation, this check included, this long
+# before it gives up on the update: WINDOWS_PREPARE_WATCHDOG_MS in
+# autoUpdateService.ts (2 x RUNTIME_SERVICE_INSTALL_LOCK_WAIT_MS). A slower
+# check passes here but refuses every real update.
+$prepareBudgetSeconds = 90
 
 if ((Test-Path -LiteralPath $appExe) -or (Test-Path -LiteralPath $uninstaller)) {
   Fail "DAEX is already installed in $installDir. This smoke installs an older DAEX and removes it at the end; run it only where DAEX is not installed."
+}
+
+# The last stable must start on data it made itself. Each data folder of the
+# Stable app: its homes and its Electron profile (%APPDATA%\ADE).
+$dataFolders = @(@(Get-ChannelHomeSpellings "stable") + @(Join-Path $env:APPDATA "ADE") | Select-Object -Unique)
+$existingData = @($dataFolders | Where-Object { Test-Path -LiteralPath $_ })
+if ($existingData.Count -gt 0) {
+  if ($env:GITHUB_ACTIONS -ne "true") {
+    Fail "DAEX data exists in $($existingData -join ', '). This smoke deletes DAEX data; run it only on a machine without it, or on a GitHub runner."
+  }
+  # The fresh-install smoke before this one left this build's data behind.
+  foreach ($folder in $existingData) { Remove-Item -LiteralPath $folder -Recurse -Force }
 }
 
 if ([string]::IsNullOrWhiteSpace($WorkDir)) {
@@ -90,24 +93,25 @@ if ([string]::IsNullOrWhiteSpace($WorkDir)) {
   $WorkDir = Join-Path $tempRoot ("daex-update-smoke-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 }
 $WorkDir = [IO.Path]::GetFullPath($WorkDir)
+# The folder goes through cmd.exe as a CLI argument, where % and " are not data.
+if ($WorkDir -match '[%"]') { Fail "the work folder may not contain % or a quote: $WorkDir" }
+if (Test-Path -LiteralPath $WorkDir) { Fail "the work folder already exists: $WorkDir. Give a new one; it is deleted at the end." }
 $downloadDir = Join-Path $WorkDir "stable"
 $project = Join-Path $WorkDir "project"
 New-Item -ItemType Directory -Force -Path $downloadDir, $project | Out-Null
 
 # ---------------------------------------------------------------- processes
 
-function ConvertTo-ProcessArgument([string]$Value) {
-  if ($Value -notmatch '[\s"]') { return $Value }
-  return '"' + ($Value -replace '"', '\"') + '"'
-}
-
 # Runs the installed CLI (resources\ade-cli\bin\ade.cmd, what the terminal
-# shim runs) and returns its exit code and output. It never throws on a
-# nonzero exit: each caller says what a failure means.
+# shim runs) through cmd.exe with each argument quoted, and returns its exit
+# code and output. A nonzero exit never throws: each caller says what a failure
+# means. A run past the time limit is stopped and returns TimedOut.
 function Invoke-Cli([string[]]$Arguments, [int]$TimeoutSeconds = 120) {
+  $command = "daex $($Arguments -join ' ')"
   $info = New-Object Diagnostics.ProcessStartInfo
-  $info.FileName = $cliWrapper
-  $info.Arguments = (@($Arguments | ForEach-Object { ConvertTo-ProcessArgument $_ })) -join " "
+  $info.FileName = $env:ComSpec
+  $quoted = @($Arguments | ForEach-Object { '"' + $_ + '"' }) -join " "
+  $info.Arguments = '/d /s /c ""' + $cliWrapper + '" ' + $quoted + '"'
   $info.UseShellExecute = $false
   $info.RedirectStandardOutput = $true
   $info.RedirectStandardError = $true
@@ -115,12 +119,12 @@ function Invoke-Cli([string[]]$Arguments, [int]$TimeoutSeconds = 120) {
   $process = [Diagnostics.Process]::Start($info)
   $stdout = $process.StandardOutput.ReadToEndAsync()
   $stderr = $process.StandardError.ReadToEndAsync()
-  $command = "daex $($Arguments -join ' ')"
-  if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+  $timedOut = -not $process.WaitForExit($TimeoutSeconds * 1000)
+  if ($timedOut) {
     [void](Invoke-TaskKill ([string]$process.Id))
-    Fail "$command did not finish within $TimeoutSeconds s."
+  } else {
+    $process.WaitForExit()
   }
-  $process.WaitForExit()
   # A child that kept the pipes open must not hang the smoke.
   [void][Threading.Tasks.Task]::WaitAll(@($stdout, $stderr), 10000)
   $outText = if ($stdout.IsCompleted) { $stdout.Result } else { "" }
@@ -130,41 +134,19 @@ function Invoke-Cli([string[]]$Arguments, [int]$TimeoutSeconds = 120) {
   if ($start -ge 0) {
     try { $json = $outText.Substring($start) | ConvertFrom-Json } catch { $json = $null }
   }
-  return [pscustomobject]@{ Command = $command; ExitCode = $process.ExitCode; Stdout = $outText; Stderr = $errText; Json = $json }
+  $exitCode = if ($timedOut) { $null } else { $process.ExitCode }
+  return [pscustomobject]@{ Command = $command; TimedOut = $timedOut; ExitCode = $exitCode; Stdout = $outText; Stderr = $errText; Json = $json }
 }
 
 function Format-CliResult($Result) {
-  return "$($Result.Command) exited $($Result.ExitCode).`nstdout: $($Result.Stdout.Trim())`nstderr: $($Result.Stderr.Trim())"
+  $outcome = if ($Result.TimedOut) { "did not finish in time" } else { "exited $($Result.ExitCode)" }
+  return "$($Result.Command) $outcome.`nstdout: $($Result.Stdout.Trim())`nstderr: $($Result.Stderr.Trim())"
 }
 
 function Invoke-CliOk([string[]]$Arguments, [int]$TimeoutSeconds = 120) {
   $result = Invoke-Cli $Arguments $TimeoutSeconds
-  if ($result.ExitCode -ne 0) { Fail (Format-CliResult $result) }
+  if ($result.TimedOut -or $result.ExitCode -ne 0) { Fail (Format-CliResult $result) }
   return $result
-}
-
-# Starts an installer with the given arguments and waits for that process
-# only: with --force-run it starts DAEX, which keeps running. Retries the one
-# known first-install crash once, as the fresh install smoke does.
-function Invoke-SilentInstaller([string]$Path, [string[]]$Arguments, [string]$Label) {
-  for ($attempt = 1; ; $attempt++) {
-    $startedAt = Get-Date
-    $process = Start-Process -FilePath $Path -ArgumentList $Arguments -PassThru -WindowStyle Hidden
-    # Reading the handle now keeps ExitCode readable after the process exits.
-    $null = $process.Handle
-    if (-not $process.WaitForExit($installerTimeoutSeconds * 1000)) {
-      [void](Invoke-TaskKill ([string]$process.Id))
-      Fail "$Label did not finish within $installerTimeoutSeconds s."
-    }
-    $code = $process.ExitCode
-    if ($code -eq 0) { return }
-    if ($code -eq $installerAccessViolation) { Write-InstallerCrashReport $startedAt }
-    if ($code -ne $installerAccessViolation -or $attempt -ge 2) {
-      Fail "$Label ($([IO.Path]::GetFileName($Path)) $($Arguments -join ' ')) exited with code $code. The installer exits nonzero when it refuses the update: the old uninstaller could not stop the background service, or the setup step failed."
-    }
-    Write-Warning "$Label crashed with an access violation; retrying once."
-    Start-Sleep -Seconds 5
-  }
 }
 
 # The app's own processes: the installed exe, not the brain (`ADE.exe
@@ -180,15 +162,16 @@ function Get-AppMainProcesses {
 
 # Stands in for the app quitting after it started the installer. The brain
 # lives under a supervisor that WMI created, outside the app's process tree,
-# so /T on the app stops only the app and its own children.
-function Stop-App {
-  $mains = @(Get-AppMainProcesses)
-  foreach ($main in $mains) { [void](Invoke-TaskKill ([string]$main.ProcessId)) }
+# so /T on the app stops only the app and its own children. -BestEffort is for
+# cleanup: it throws without an annotation on a run that may have passed.
+function Stop-App([switch]$BestEffort) {
+  foreach ($main in @(Get-AppMainProcesses)) { [void](Invoke-TaskKill ([string]$main.ProcessId)) }
   $deadline = [DateTime]::UtcNow.AddSeconds(20)
   while ([DateTime]::UtcNow -lt $deadline) {
     if (@(Get-AppMainProcesses).Count -eq 0) { return }
     Start-Sleep -Milliseconds 500
   }
+  if ($BestEffort) { throw "DAEX did not close within 20 s." }
   Fail "DAEX did not close within 20 s."
 }
 
@@ -202,39 +185,29 @@ function Wait-AppRunning([string]$Phase) {
 }
 
 function Get-ChannelSupervisors {
-  $prefixes = @(Get-ChannelHomeSpellings "stable" | ForEach-Object { Join-Path $_ "runtime\brain-service-" })
+  $prefixes = @(Get-ChannelLauncherPrefixes "stable")
   return @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { Test-IsChannelSupervisorProcess $_ $prefixes })
 }
 
-function Get-ChannelStartupEntries {
-  if (-not (Test-Path -LiteralPath $runKey)) { return @() }
-  $key = Get-Item -LiteralPath $runKey
-  $globs = @(Get-ChannelHomeSpellings "stable" | ForEach-Object {
-    "$([Management.Automation.WildcardPattern]::Escape((Join-Path $_ 'runtime\brain-service-')))*.ps1"
-  })
-  return @($key.GetValueNames() | Where-Object {
-    $value = [string]$key.GetValue($_)
-    [bool]($globs | Where-Object { $value -like "*$_*" })
-  })
-}
-
 function Get-InstalledDisplayVersion {
-  $entries = @(Get-ChildItem -LiteralPath $uninstallRoot -ErrorAction SilentlyContinue | ForEach-Object {
-    Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue
-  } | Where-Object { $_.DisplayName -eq "DAEX" })
+  $entries = @(Get-InstalledProductEntries "DAEX")
   if ($entries.Count -ne 1) { Fail "expected one installed DAEX in Apps, found $($entries.Count)." }
   return [string]$entries[0].DisplayVersion
 }
 
-# ---------------------------------------------------------------- the brain
-
-function Get-BrainStatus {
-  return (Invoke-Cli @("runtime", "status", "--json") 60).Json
+function Invoke-Installer([string]$Path, [string[]]$Arguments, [string]$Label) {
+  try {
+    Invoke-SilentInstaller $Path $Arguments -InstallerOnly
+  } catch {
+    Fail "$Label ($([IO.Path]::GetFileName($Path)) $($Arguments -join ' ')): $($_.Exception.Message) An installer that refuses an update exits nonzero: the old uninstaller could not stop the background service, or the setup step failed."
+  }
 }
+
+# ---------------------------------------------------------------- the brain
 
 # Waits for a brain of $Version that is not $PreviousPid. `runtime status`
 # only asks; it never starts or repairs the service, so the brain it finds is
-# the one the app started.
+# the one the app started. A status call that hangs counts as "not up yet".
 function Wait-Brain([string]$Version, [int]$PreviousPid, [string]$Phase) {
   $deadline = [DateTime]::UtcNow.AddSeconds($brainTimeoutSeconds)
   $last = $null
@@ -254,19 +227,23 @@ function Test-ProcessIsBrain([int]$ProcessId) {
   return [bool]($process -and (Test-IsInstalledAppProcess $process $normalizedAppExe) -and ([string]$process.CommandLine -match 'cli\.cjs'))
 }
 
-# The check the app runs before it starts the installer. A refusal here is a
-# refused update: the app keeps the old version and says it could not update.
+# The check the app runs before it starts the installer. A refusal, or a check
+# slower than the app's budget, is a refused update: the app keeps the old
+# version and says it could not update.
 function Invoke-PreUpdateCheck([string]$Phase) {
-  $before = Get-BrainStatus
+  $before = (Invoke-Cli @("runtime", "status", "--json") 60).Json
   if (-not $before -or $before.running -ne $true) { Fail "${Phase}: no brain was running before the update." }
   $brainPid = [int]$before.pid
   $supervisorPids = @(Get-ChannelSupervisors | ForEach-Object { [int]$_.ProcessId })
-  if ($supervisorPids.Count -eq 0 -or @(Get-ChannelStartupEntries).Count -eq 0) {
+  if ($supervisorPids.Count -eq 0 -or @(Get-ChannelStartupEntryNames "stable").Count -eq 0) {
     Fail "${Phase}: the brain was not running as the background service (no supervisor or startup entry), so the update path cannot be tested."
   }
   $timer = [Diagnostics.Stopwatch]::StartNew()
-  $result = Invoke-Cli @("runtime", "uninstall-service", "--json") 300
+  $result = Invoke-Cli @("runtime", "uninstall-service", "--json") $prepareBudgetSeconds
   $elapsed = "{0:N1}" -f $timer.Elapsed.TotalSeconds
+  if ($result.TimedOut) {
+    Fail "${Phase}: the pre-update brain check (uninstallRuntimeService) took longer than the app's $prepareBudgetSeconds s update budget, so the app would refuse the update."
+  }
   if ($result.ExitCode -ne 0 -or -not $result.Json -or $result.Json.ok -ne $true) {
     $message = if ($result.Json -and $result.Json.message) { [string]$result.Json.message } else { Format-CliResult $result }
     Fail "${Phase}: the pre-update brain check refused the update after $elapsed s (uninstallRuntimeService, which the app runs before it starts the installer): $message"
@@ -275,7 +252,7 @@ function Invoke-PreUpdateCheck([string]$Phase) {
   while ($true) {
     $brainLeft = Test-ProcessIsBrain $brainPid
     $supervisorsLeft = @(Get-ChannelSupervisors | Where-Object { $supervisorPids -contains [int]$_.ProcessId })
-    $entriesLeft = @(Get-ChannelStartupEntries)
+    $entriesLeft = @(Get-ChannelStartupEntryNames "stable")
     if (-not $brainLeft -and $supervisorsLeft.Count -eq 0 -and $entriesLeft.Count -eq 0) { break }
     if ([DateTime]::UtcNow -gt $deadline) {
       Fail "${Phase}: the pre-update check answered ok, but 30 s later brain $brainPid running=$brainLeft, supervisors left=$($supervisorsLeft.Count), startup entries left=$($entriesLeft.Count)."
@@ -330,36 +307,6 @@ function Add-SeedData {
   if ([string]::IsNullOrWhiteSpace($script:chatId)) { Fail "the stable made no chat:`n$($chat.Stdout.Trim())" }
 }
 
-# ---------------------------------------------------------------- old data
-
-# The fresh install smoke that runs before this one leaves this build's data
-# behind. The last stable must start on the data it made itself, so every DAEX
-# data folder is moved aside and put back at the end.
-$dataFolders = @(@(Get-ChannelHomeSpellings "stable") + @(Join-Path $env:APPDATA "ADE") | Select-Object -Unique)
-$movedAside = [System.Collections.Generic.List[object]]::new()
-$stamp = Get-Date -Format "yyyyMMddHHmmss"
-
-function Restore-DataFolders {
-  foreach ($moved in $movedAside) {
-    if (Test-Path -LiteralPath $moved.Original) {
-      $removed = $false
-      for ($try = 1; $try -le 5 -and -not $removed; $try++) {
-        try {
-          Remove-Item -LiteralPath $moved.Original -Recurse -Force -ErrorAction Stop
-          $removed = $true
-        } catch {
-          Start-Sleep -Seconds 2
-        }
-      }
-      if (-not $removed) {
-        Write-Warning "Could not remove the smoke's $($moved.Original); the earlier one is kept at $($moved.Backup)."
-        continue
-      }
-    }
-    Move-Item -LiteralPath $moved.Backup -Destination $moved.Original
-  }
-}
-
 function Write-FailureDiagnostics {
   foreach ($dataHome in @(Get-ChannelHomeSpellings "stable")) {
     if (-not (Test-Path -LiteralPath $dataHome)) { continue }
@@ -373,14 +320,6 @@ function Write-FailureDiagnostics {
 }
 
 try {
-  foreach ($folder in $dataFolders) {
-    if (Test-Path -LiteralPath $folder) {
-      $backup = "$folder.update-smoke-$stamp"
-      Move-Item -LiteralPath $folder -Destination $backup
-      $movedAside.Add([pscustomobject]@{ Original = $folder; Backup = $backup })
-    }
-  }
-
   # ------------------------------------------------------------ the stable
   $releaseUrl = if ($FromTag) { "https://api.github.com/repos/$Repository/releases/tags/$FromTag" } else { "https://api.github.com/repos/$Repository/releases/latest" }
   $headers = @{ "User-Agent" = "daex-release-smoke"; Accept = "application/vnd.github+json" }
@@ -411,10 +350,10 @@ try {
   if ($signature.Status -ne "Valid") { Fail "$($installerAsset[0].name) is not validly signed: $($signature.Status) $($signature.StatusMessage)" }
   Write-Step "Updating $($release.tag_name) ($stableVersion) to $newVersion; downloaded and verified $($installerAsset[0].name)."
 
-  Invoke-SilentInstaller $stableInstaller @("/S") "The $stableVersion installer"
+  Invoke-Installer $stableInstaller @("/S") "The $stableVersion installer"
   $installedVersion = Get-InstalledDisplayVersion
   if ($installedVersion -ne $stableVersion) { Fail "the $stableVersion installer registered version $installedVersion." }
-  [void](Start-Process -FilePath $appExe -PassThru)
+  Start-Process -FilePath $appExe
   Wait-AppRunning "Opening $stableVersion"
   $status = Wait-Brain $stableVersion 0 "Opening $stableVersion"
   Write-Step "Installed and opened $stableVersion; its brain $($status.pid) is running."
@@ -424,32 +363,29 @@ try {
   Write-Step "Added project $script:projectId and chat $script:chatId with the $stableVersion CLI."
 
   # ------------------------------------------------------------ the updates
-  $updates = @(
-    [pscustomobject]@{ Name = "Update 1 ($stableVersion to $newVersion)"; From = $stableVersion },
-    [pscustomobject]@{ Name = "Update 2 ($newVersion to $newVersion)"; From = $newVersion }
-  )
-  foreach ($update in $updates) {
+  foreach ($updateName in @("Update 1 ($stableVersion to $newVersion)", "Update 2 ($newVersion to $newVersion)")) {
     $phaseTimer = [Diagnostics.Stopwatch]::StartNew()
     Stop-App
-    $oldBrainPid = Invoke-PreUpdateCheck $update.Name
-    Invoke-SilentInstaller $newInstaller @("--updated", "/S", "--force-run") "$($update.Name): the update installer"
-    Write-Step "$($update.Name): the installer finished."
-    Wait-AppRunning $update.Name
-    $status = Wait-Brain $newVersion $oldBrainPid $update.Name
+    $oldBrainPid = Invoke-PreUpdateCheck $updateName
+    Invoke-Installer $newInstaller @("--updated", "/S", "--force-run") "${updateName}: the update installer"
+    Write-Step "${updateName}: the installer finished."
+    Wait-AppRunning $updateName
+    $status = Wait-Brain $newVersion $oldBrainPid $updateName
     $installedVersion = Get-InstalledDisplayVersion
-    if ($installedVersion -ne $newVersion) { Fail "$($update.Name): Apps lists DAEX $installedVersion, not $newVersion." }
+    if ($installedVersion -ne $newVersion) { Fail "${updateName}: Apps lists DAEX $installedVersion, not $newVersion." }
     if ($status.desktopAppVersion -and [string]$status.desktopAppVersion -ne $newVersion) {
-      Fail "$($update.Name): the brain reports the installed app as $($status.desktopAppVersion), not $newVersion."
+      Fail "${updateName}: the brain reports the installed app as $($status.desktopAppVersion), not $newVersion."
     }
-    if (@(Get-ChannelStartupEntries).Count -ne 1) { Fail "$($update.Name): expected one background service startup entry after the update, found $(@(Get-ChannelStartupEntries).Count)." }
-    Assert-SeededData $update.Name
-    Write-Step ("{0}: passed in {1:N1} s; brain {2} runs {3}, the project and the chat are there." -f $update.Name, $phaseTimer.Elapsed.TotalSeconds, $status.pid, $newVersion)
+    $startupEntries = @(Get-ChannelStartupEntryNames "stable")
+    if ($startupEntries.Count -ne 1) { Fail "${updateName}: expected one background service startup entry after the update, found $($startupEntries.Count)." }
+    Assert-SeededData $updateName
+    Write-Step ("{0}: passed in {1:N1} s; brain {2} runs {3}, the project and the chat are there." -f $updateName, $phaseTimer.Elapsed.TotalSeconds, $status.pid, $newVersion)
   }
 } catch {
   Write-FailureDiagnostics
   throw
 } finally {
-  try { Stop-App } catch { Write-Warning "Could not close DAEX for cleanup: $($_.Exception.Message)" }
+  try { Stop-App -BestEffort } catch { Write-Warning "Could not close DAEX for cleanup: $($_.Exception.Message)" }
   if (Test-Path -LiteralPath $uninstaller -PathType Leaf) {
     try {
       $process = Start-Process -FilePath $uninstaller -ArgumentList @("/S") -Wait -PassThru -WindowStyle Hidden
@@ -458,7 +394,12 @@ try {
       Write-Warning "Cleanup uninstall failed: $($_.Exception.Message)"
     }
   }
-  try { Restore-DataFolders } catch { Write-Warning "Could not put the earlier DAEX data back: $($_.Exception.Message)" }
+  # Every data folder now holds only this smoke's data.
+  foreach ($folder in $dataFolders) {
+    if (Test-Path -LiteralPath $folder) {
+      try { Remove-Item -LiteralPath $folder -Recurse -Force } catch { Write-Warning "Could not remove the smoke's DAEX data in ${folder}: $($_.Exception.Message)" }
+    }
+  }
   Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 

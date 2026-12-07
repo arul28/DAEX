@@ -34,21 +34,9 @@ $uninstaller = Join-Path $installDir "Uninstall $ProductName.exe"
 $cliName = if ($PackageChannel -eq "stable") { "ade.cmd" } else { "ade-$PackageChannel.cmd" }
 $cliShim = Join-Path $env:LOCALAPPDATA "ADE\bin\$cliName"
 $cliPathDir = Split-Path $cliShim -Parent
-$runKey = "Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run"
-$uninstallRoot = "Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall"
 
 function Invoke-Installer {
-  for ($attempt = 1; ; $attempt++) {
-    $startedAt = Get-Date
-    $process = Start-Process -FilePath $installer -ArgumentList @("/S") -Wait -PassThru -WindowStyle Hidden
-    if ($process.ExitCode -eq 0) { return }
-    if ($process.ExitCode -eq $installerAccessViolation) { Write-InstallerCrashReport $startedAt }
-    if ($process.ExitCode -ne $installerAccessViolation -or $attempt -ge 2) {
-      throw "Installer exited with code $($process.ExitCode)."
-    }
-    Write-Warning "Installer crashed with an access violation; retrying once."
-    Start-Sleep -Seconds 5
-  }
+  Invoke-SilentInstaller $installer @("/S")
 }
 
 function Invoke-Uninstaller([bool]$BestEffort = $false) {
@@ -74,9 +62,27 @@ function Stop-LaunchedApp {
   $script:launchedApp = $null
 }
 
+# Re-reads one PID after a `taskkill` that reported failure.
+#
+# `Readable` is the part that matters: an empty answer and an unreadable process
+# table are the same value out of `Get-CimInstance`, and treating "we could not
+# look" as "it is gone" would let a kill this script never verified pass as a
+# success. So the two are reported apart, and the caller fails closed on the
+# second. The process itself comes back rather than a verdict because Windows
+# hands a freed PID to whoever asks next: only the caller's own ownership test
+# can say whether the thing wearing the number is the thing it tried to kill.
+function Get-ProcessAfterKill([string]$TargetProcessId) {
+  try {
+    $found = @(Get-CimInstance Win32_Process -Filter "ProcessId = $TargetProcessId" -ErrorAction Stop)
+  } catch {
+    return @{ Readable = $false; Process = $null }
+  }
+  return @{ Readable = $true; Process = $(if ($found.Count -gt 0) { $found[0] } else { $null }) }
+}
+
 function Stop-InstalledProductProcesses {
   $normalizedAppExe = [IO.Path]::GetFullPath($appExe)
-  $launcherPrefixes = @(Get-ChannelHomeSpellings $PackageChannel | ForEach-Object { Join-Path $_ "runtime\brain-service-" })
+  $launcherPrefixes = @(Get-ChannelLauncherPrefixes $PackageChannel)
   $allProcesses = @(Get-CimInstance Win32_Process -ErrorAction Stop)
   $supervisors = @($allProcesses | Where-Object { Test-IsChannelSupervisorProcess $_ $launcherPrefixes })
   foreach ($supervisor in $supervisors) {
@@ -134,25 +140,14 @@ function Assert-InstalledProduct([string]$Phase) {
   }
   $expectedHome = Resolve-ChannelAdeHome $PackageChannel
   $expectedLauncherGlob = "$([Management.Automation.WildcardPattern]::Escape((Join-Path $expectedHome 'runtime\brain-service-')))*.ps1"
-  $channelLauncherGlobs = @(Get-ChannelHomeSpellings $PackageChannel | ForEach-Object {
-    "$([Management.Automation.WildcardPattern]::Escape((Join-Path $_ 'runtime\brain-service-')))*.ps1"
-  })
-  $startupValues = if (Test-Path -LiteralPath $runKey) {
-    (Get-Item -LiteralPath $runKey).GetValueNames() | Where-Object { $_ -like "ADE Runtime (*" }
-  } else { @() }
-  $ownedStartup = @($startupValues | Where-Object {
-    [string](Get-Item -LiteralPath $runKey).GetValue($_) -like "*$expectedLauncherGlob*"
-  })
-  $channelStartup = @($startupValues | Where-Object {
-    $value = [string](Get-Item -LiteralPath $runKey).GetValue($_)
-    [bool]($channelLauncherGlobs | Where-Object { $value -like "*$_*" })
+  $channelStartup = @(Get-ChannelStartupEntryNames $PackageChannel | Where-Object { $_ -like "ADE Runtime (*" })
+  $ownedStartup = @($channelStartup | Where-Object {
+    [string](Get-Item -LiteralPath $windowsRunKey).GetValue($_) -like "*$expectedLauncherGlob*"
   })
   if ($ownedStartup.Count -ne 1 -or $channelStartup.Count -ne 1) {
     throw "$Phase expected one channel-owned ADE startup entry under $expectedHome, found $($ownedStartup.Count) matching and $($channelStartup.Count) total for channel."
   }
-  $displayEntries = @(Get-ChildItem -LiteralPath $uninstallRoot -ErrorAction SilentlyContinue | ForEach-Object {
-    Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue
-  } | Where-Object { $_.DisplayName -eq $DisplayName })
+  $displayEntries = @(Get-InstalledProductEntries $DisplayName)
   if ($displayEntries.Count -ne 1 -or $displayEntries[0].DisplayVersion -notmatch '^\d+\.\d+\.\d+') {
     throw "$Phase did not register exactly one installed $DisplayName product with a version."
   }
@@ -183,15 +178,7 @@ function Assert-UninstalledProduct {
     throw "Uninstall left an unowned ADE terminal PATH entry behind."
   }
 
-  $channelLauncherGlobs = @(Get-ChannelHomeSpellings $PackageChannel | ForEach-Object {
-    "$([Management.Automation.WildcardPattern]::Escape((Join-Path $_ 'runtime\brain-service-')))*.ps1"
-  })
-  $remainingStartup = if (Test-Path -LiteralPath $runKey) {
-    @((Get-Item -LiteralPath $runKey).GetValueNames() | Where-Object {
-      $value = [string](Get-Item -LiteralPath $runKey).GetValue($_)
-      [bool]($channelLauncherGlobs | Where-Object { $value -like "*$_*" })
-    })
-  } else { @() }
+  $remainingStartup = @(Get-ChannelStartupEntryNames $PackageChannel)
   if ($remainingStartup.Count -ne 0) { throw "Uninstall left its ADE brain startup entry behind." }
   if ($PackageChannel -eq "stable" -and (Test-Path -LiteralPath "Registry::HKEY_CURRENT_USER\Software\Classes\ade")) {
     throw "Uninstall left its owned ade:// protocol registration behind."

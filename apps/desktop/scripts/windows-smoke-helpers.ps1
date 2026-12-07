@@ -1,6 +1,9 @@
 # Helpers shared by the Windows release smokes (windows-installed-product-smoke.ps1
-# and windows-update-over-stable-smoke.ps1). Dot-source this file; it only
-# defines functions and one constant, and runs nothing.
+# and windows-update-over-stable-smoke.ps1). Dot-source this file. It only
+# defines functions and constants, and runs nothing.
+
+$windowsRunKey = "Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run"
+$windowsUninstallRoot = "Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall"
 
 # 0xC0000005 (access violation). On GitHub's Windows runners the very first
 # silent install crashes with it within seconds in roughly a third of releases,
@@ -25,14 +28,43 @@ function Write-InstallerCrashReport([datetime]$Since) {
   }
 }
 
+# Runs a silent installer until it exits 0, and throws otherwise. It retries
+# the access violation above once. -InstallerOnly waits for the installer
+# process alone, with a time limit: with --force-run the installer starts DAEX,
+# which keeps running, and Start-Process -Wait would wait for it too.
+function Invoke-SilentInstaller([string]$Path, [string[]]$Arguments, [switch]$InstallerOnly, [int]$TimeoutSeconds = 600) {
+  for ($attempt = 1; ; $attempt++) {
+    $startedAt = Get-Date
+    if ($InstallerOnly) {
+      $process = Start-Process -FilePath $Path -ArgumentList $Arguments -PassThru -WindowStyle Hidden
+      # Reading the handle now keeps ExitCode readable after the process exits.
+      $null = $process.Handle
+      if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+        [void](Invoke-TaskKill ([string]$process.Id))
+        throw "Installer did not finish within $TimeoutSeconds s."
+      }
+    } else {
+      $process = Start-Process -FilePath $Path -ArgumentList $Arguments -Wait -PassThru -WindowStyle Hidden
+    }
+    if ($process.ExitCode -eq 0) { return }
+    if ($process.ExitCode -eq $installerAccessViolation) { Write-InstallerCrashReport $startedAt }
+    if ($process.ExitCode -ne $installerAccessViolation -or $attempt -ge 2) {
+      throw "Installer exited with code $($process.ExitCode)."
+    }
+    Write-Warning "Installer crashed with an access violation; retrying once."
+    Start-Sleep -Seconds 5
+  }
+}
+
 # Native executables set `$LASTEXITCODE`, and a `pwsh` GitHub Actions step ends
-# with `exit $LASTEXITCODE` - so whichever native command this script happened to
-# run last decides the step result, no matter what the script itself concluded.
-# `taskkill.exe` is the only native command here, and it exits nonzero for the
-# benign "there is no running instance of the task" case, which is exactly the
-# state a cleanup kill wants. Every call therefore goes through this helper: it
-# hands the exit code to the caller that cares and always leaves `$LASTEXITCODE`
-# at 0, so a passing smoke cannot be failed by its own teardown.
+# with `exit $LASTEXITCODE` - so whichever native command a smoke happened to
+# run last decides the step result, no matter what the smoke itself concluded.
+# `taskkill.exe` exits nonzero for the benign "there is no running instance of
+# the task" case, which is exactly the state a cleanup kill wants. Every call
+# therefore goes through this helper: it hands the exit code to the caller that
+# cares and always leaves `$LASTEXITCODE` at 0, so a passing smoke cannot be
+# failed by its own teardown. A smoke that runs another native command resets
+# `$LASTEXITCODE` itself.
 function Invoke-TaskKill([string]$TargetProcessId) {
   & taskkill.exe /PID $TargetProcessId /T /F | Out-Null
   $exitCode = $LASTEXITCODE
@@ -42,10 +74,10 @@ function Invoke-TaskKill([string]$TargetProcessId) {
 
 # Is this process the installed product's own executable?
 #
-# A function rather than an inline filter because the question is asked TWICE
-# about the same PID - once to decide what to kill, and again to decide whether
-# a failed kill actually left something behind - and two spellings of "is this
-# ours" is how the second one drifts into accepting anything.
+# One function for every caller: the installed-product smoke asks it twice
+# about the same PID (to choose what to kill, then to check what a failed kill
+# left), and two spellings of "is this ours" is how the second one drifts into
+# accepting anything.
 function Test-IsInstalledAppProcess($Process, [string]$NormalizedAppExe) {
   $executablePath = [string]$Process.ExecutablePath
   if ([string]::IsNullOrWhiteSpace($executablePath)) { return $false }
@@ -72,24 +104,6 @@ function Test-IsChannelSupervisorProcess($Process, [string[]]$LauncherPrefixes) 
     }
   }
   return $false
-}
-
-# Re-reads one PID after a `taskkill` that reported failure.
-#
-# `Readable` is the part that matters: an empty answer and an unreadable process
-# table are the same value out of `Get-CimInstance`, and treating "we could not
-# look" as "it is gone" would let a kill this script never verified pass as a
-# success. So the two are reported apart, and the caller fails closed on the
-# second. The process itself comes back rather than a verdict because Windows
-# hands a freed PID to whoever asks next: only the caller's own ownership test
-# can say whether the thing wearing the number is the thing it tried to kill.
-function Get-ProcessAfterKill([string]$TargetProcessId) {
-  try {
-    $found = @(Get-CimInstance Win32_Process -Filter "ProcessId = $TargetProcessId" -ErrorAction Stop)
-  } catch {
-    return @{ Readable = $false; Process = $null }
-  }
-  return @{ Readable = $true; Process = $(if ($found.Count -gt 0) { $found[0] } else { $null }) }
 }
 
 function Resolve-ChannelAdeHome([string]$Channel) {
@@ -149,4 +163,31 @@ function Get-ChannelHomeSpellings([string]$Channel) {
     }
   }
   return @($homes)
+}
+
+# The path prefix of each brain launcher script this channel may own, one per
+# home spelling. The launcher is what identifies a channel's supervisor.
+function Get-ChannelLauncherPrefixes([string]$Channel) {
+  return @(Get-ChannelHomeSpellings $Channel | ForEach-Object { Join-Path $_ "runtime\brain-service-" })
+}
+
+# The names of the per-user Run values that start one of this channel's brain
+# launchers.
+function Get-ChannelStartupEntryNames([string]$Channel) {
+  if (-not (Test-Path -LiteralPath $windowsRunKey)) { return @() }
+  $key = Get-Item -LiteralPath $windowsRunKey
+  $globs = @(Get-ChannelLauncherPrefixes $Channel | ForEach-Object {
+    "$([Management.Automation.WildcardPattern]::Escape($_))*.ps1"
+  })
+  return @($key.GetValueNames() | Where-Object {
+    $value = [string]$key.GetValue($_)
+    [bool]($globs | Where-Object { $value -like "*$_*" })
+  })
+}
+
+# The Apps entries (per-user uninstall keys) with this display name.
+function Get-InstalledProductEntries([string]$DisplayName) {
+  return @(Get-ChildItem -LiteralPath $windowsUninstallRoot -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue
+  } | Where-Object { $_.DisplayName -eq $DisplayName })
 }
