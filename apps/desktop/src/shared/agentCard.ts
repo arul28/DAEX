@@ -378,6 +378,8 @@ export type ToolApprovalAgentCardInput = {
    * description is not carried twice on every synced event.
    */
   detail?: string | null;
+  /** The provider's own words for its chat-wide option, when it names one. */
+  allowForChatLabel?: string | null;
 };
 
 /** The verbatim subject is for Copy and a scrolling body; cap what rides every event. */
@@ -409,7 +411,7 @@ export function buildToolApprovalAgentCard(input: ToolApprovalAgentCardInput): A
         : null;
   // The grant code's own words for what it remembers (`sessionAllowButtonLabel`),
   // so the card never claims less than "Allow for this chat" allows.
-  const grantLabel = sessionAllowButtonLabel(input.request);
+  const grantLabel = input.allowForChatLabel ?? sessionAllowButtonLabel(input.request);
   const allowForChat = !input.offersAllowForChat
     ? null
     : command
@@ -449,12 +451,19 @@ export function deriveAgentCard(request: PendingInputRequest): AgentCardV1 | nul
     case "approval":
     case "permissions": {
       // Parity with the controls every client drew before the descriptor:
-      // Claude offers the chat-wide answer only when its ask does; an MCP
-      // approval only when the provider honours a scope; the rest always.
+      // Claude offers the chat-wide answer only when its ask does; Copilot
+      // only when it can remember the answer (its `approve-for-session`
+      // option); an MCP approval only when the provider honours a scope; the
+      // rest always.
+      const copilotSessionOption = request.source === "copilot"
+        ? request.questions[0]?.options?.find((option) => option.value === "approve-for-session") ?? null
+        : null;
       const offersAllowForChat = meta?.mcpElicitation === true
         ? meta.persistenceSupported === true
-        : request.source !== "claude" || claudeApprovalOptionsOfferSession(request.questions[0]?.options);
-      return buildToolApprovalAgentCard({ request, offersAllowForChat });
+        : request.source === "copilot"
+          ? copilotSessionOption !== null
+          : request.source !== "claude" || claudeApprovalOptionsOfferSession(request.questions[0]?.options);
+      return buildToolApprovalAgentCard({ request, offersAllowForChat, allowForChatLabel: copilotSessionOption?.label ?? null });
     }
     default:
       return {
