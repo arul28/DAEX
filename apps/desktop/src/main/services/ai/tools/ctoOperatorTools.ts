@@ -4901,27 +4901,34 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
 
   defineLazyTool(tools, "cancelScheduledWork", () => scheduling({
     description:
-      "Cancel one scheduled job permanently. Asks the user to confirm first. "
+      "Cancel one scheduled job permanently. A job in this CTO chat (one you scheduled) cancels at once; "
+      + "a job in another chat asks the user to confirm first. "
       + "Use setScheduledWorkPaused when the user only wants it held.",
     inputSchema: z.object({ sessionId: z.string().min(1), scheduleId: z.string().min(1) }),
     execute: async ({ sessionId, scheduleId }) => {
       const scheduledWork = deps.scheduledWorkService;
       if (!scheduledWork) return unavailable("Scheduled work");
-      // The person confirms what they recognise: the routine's own name and
-      // when it runs, never the job and chat ids.
-      // A failed lookup only costs the name, never the cancel.
-      const item = await Promise.resolve()
-        .then(() => scheduledWork.list({ sessionId }))
-        .then((items) => (Array.isArray(items) ? items.find((entry) => entry.id === scheduleId) ?? null : null))
-        .catch(() => null);
-      const name = item?.title?.trim() || item?.reason?.trim() || "this scheduled job";
-      const declined = await confirmDestructive({
-        title: "Cancel scheduled work?",
-        // The approval card shows this line as its question.
-        description: `Cancel “${name}”? You can schedule it again later.`,
-        detail: { tool: "cancelScheduledWork", sessionId, scheduleId },
-      });
-      if (declined) return declined;
+      // This chat's own schedules are the CTO's own wake-ups and watches, as
+      // `daex chat scheduled-work cancel` lets any agent cancel its own: no
+      // card. Another chat's schedule (the person's, or another agent's) is
+      // not the CTO's to drop without a yes.
+      if (sessionId.trim() !== deps.currentSessionId.trim()) {
+        // The person confirms what they recognise: the routine's own name and
+        // when it runs, never the job and chat ids.
+        // A failed lookup only costs the name, never the cancel.
+        const item = await Promise.resolve()
+          .then(() => scheduledWork.list({ sessionId }))
+          .then((items) => (Array.isArray(items) ? items.find((entry) => entry.id === scheduleId) ?? null : null))
+          .catch(() => null);
+        const name = item?.title?.trim() || item?.reason?.trim() || "this scheduled job";
+        const declined = await confirmDestructive({
+          title: "Cancel scheduled work?",
+          // The approval card shows this line as its question.
+          description: `Cancel “${name}”? You can schedule it again later.`,
+          detail: { tool: "cancelScheduledWork", sessionId, scheduleId },
+        });
+        if (declined) return declined;
+      }
       return attempt(() => scheduledWork.cancel({ sessionId, scheduleId }));
     },
   }));

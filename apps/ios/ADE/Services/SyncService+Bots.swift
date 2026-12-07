@@ -1143,7 +1143,7 @@ extension SyncService {
   private func sendBotsCall(_ payload: [String: Any], fleetKey: String, timeoutNanoseconds: UInt64?) async throws -> Any {
     do {
       return try await sendBotsCallUnmapped(payload, fleetKey: fleetKey, timeoutNanoseconds: timeoutNanoseconds)
-    } catch where error.localizedDescription.contains(Self.userOnlyCardRefusal) {
+    } catch let error where error.localizedDescription.contains(Self.userOnlyCardRefusal) {
       throw BotRegistryRefusal(message: "\(Brand.name) on that computer is too old to take your answer to this card. Update it, then answer again.")
     }
   }

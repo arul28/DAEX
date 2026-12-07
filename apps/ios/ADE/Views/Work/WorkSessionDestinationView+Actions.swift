@@ -6,6 +6,12 @@ import AVKit
 ///
 /// Presenting that as success would answer the card and leave the person with
 /// no chat to look at, so it is refused like any other failed action.
+/// A failed card answer's error and the card it is about (desktop `approvalErrorRef`).
+struct WorkCardAnswerError: Equatable {
+  let itemId: String
+  let message: String
+}
+
 enum WorkPlanHandoffError: LocalizedError {
   case noChatStarted
 
@@ -31,6 +37,25 @@ func workFilteredQuestionAnswersForSubmit(
 }
 
 extension WorkSessionDestinationView {
+  /// Whether the host still holds this card open (desktop `cardIsOpen`).
+  func cardIsOpen(_ itemId: String) -> Bool {
+    deriveWorkPendingInputQueue(from: transcript)
+      .resolved(hostPendingInputItemId: hostPendingInputItemId)
+      .contains { $0.itemId == itemId }
+  }
+
+  /// A card answer that failed. A card that closed meanwhile (timed out, or
+  /// answered elsewhere) has nothing waiting on the answer, so it shows as
+  /// closed and nothing is reported; otherwise the error shows until the card closes.
+  @MainActor
+  func reportCardAnswerError(_ error: Error, itemId: String) {
+    guard cardIsOpen(itemId) else { return }
+    ADEHaptics.error()
+    let message = error.localizedDescription
+    errorMessage = message
+    cardAnswerError = WorkCardAnswerError(itemId: itemId, message: message)
+  }
+
   @MainActor
   func sendMessage(
     _ text: String,
@@ -813,9 +838,11 @@ extension WorkSessionDestinationView {
         sessionId: implementationSessionId,
         laneId: (session ?? initialSession)?.laneId
       )
-    } catch {
+    } catch WorkPlanHandoffError.noChatStarted {
       ADEHaptics.error()
-      errorMessage = error.localizedDescription
+      errorMessage = WorkPlanHandoffError.noChatStarted.localizedDescription
+    } catch {
+      reportCardAnswerError(error, itemId: itemId)
     }
   }
 
@@ -1179,8 +1206,7 @@ extension WorkSessionDestinationView {
       await refreshChatStateAfterAction(forceRemote: true)
       errorMessage = nil
     } catch {
-      ADEHaptics.error()
-      errorMessage = error.localizedDescription
+      reportCardAnswerError(error, itemId: itemId)
     }
   }
 
@@ -1208,8 +1234,7 @@ extension WorkSessionDestinationView {
       await refreshChatStateAfterAction(forceRemote: true)
       errorMessage = nil
     } catch {
-      ADEHaptics.error()
-      errorMessage = error.localizedDescription
+      reportCardAnswerError(error, itemId: itemId)
     }
   }
 
@@ -1226,8 +1251,7 @@ extension WorkSessionDestinationView {
       await refreshChatStateAfterAction(forceRemote: true)
       errorMessage = nil
     } catch {
-      ADEHaptics.error()
-      errorMessage = error.localizedDescription
+      reportCardAnswerError(error, itemId: itemId)
     }
   }
 
@@ -1241,8 +1265,7 @@ extension WorkSessionDestinationView {
       await refreshChatStateAfterAction(forceRemote: true)
       errorMessage = nil
     } catch {
-      ADEHaptics.error()
-      errorMessage = error.localizedDescription
+      reportCardAnswerError(error, itemId: itemId)
     }
   }
 
@@ -1259,8 +1282,7 @@ extension WorkSessionDestinationView {
       await refreshChatStateAfterAction(forceRemote: true)
       errorMessage = nil
     } catch {
-      ADEHaptics.error()
-      errorMessage = error.localizedDescription
+      reportCardAnswerError(error, itemId: itemId)
     }
   }
 

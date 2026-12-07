@@ -556,6 +556,8 @@ struct WorkSessionDestinationView: View {
   @State var artifactDrawerPresented = false
   @State var sending = false
   @State var errorMessage: String?
+  /// The error a failed card answer raised, and its card: it goes when the card closes.
+  @State var cardAnswerError: WorkCardAnswerError?
   @State var openingDeliveryWarning: String?
   @State var announcedLaneId: String?
   /// Lane→PR resolved asynchronously for the header overflow menu's "Open PR"
@@ -4435,6 +4437,10 @@ extension WorkSessionDestinationView {
   func handleThreadFrameApplied() {
     reconcileChatSummaryModeFromCacheIfNeeded()
     let transcript = self.transcript
+    if let stale = cardAnswerError, !cardIsOpen(stale.itemId) {
+      cardAnswerError = nil
+      if errorMessage == stale.message { errorMessage = nil }
+    }
     if !optimisticPendingSteers.isEmpty {
       reconcileOptimisticPendingSteers(with: transcript)
     }
