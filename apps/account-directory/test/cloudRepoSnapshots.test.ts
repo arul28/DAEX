@@ -622,6 +622,9 @@ describe("Agent37 per-repo cloud snapshots", () => {
       git("config", "user.name", "Canary");
       git("config", "commit.gpgsign", "false");
       fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+      fs.mkdirSync(path.join(repo, ".ade", "templates"), { recursive: true });
+      fs.writeFileSync(path.join(repo, ".ade", ".gitignore"), "worktrees/\nlocal.yaml\n");
+      fs.writeFileSync(path.join(repo, ".ade", "templates", ".gitkeep"), "");
       fs.writeFileSync(path.join(repo, "package.json"), '{"name":"webapp"}\n');
       fs.writeFileSync(path.join(repo, "package-lock.json"), '{"lockfileVersion":3}\n');
       fs.writeFileSync(path.join(repo, "src", "index.ts"), "export const x = 1;\n");
@@ -635,6 +638,7 @@ describe("Agent37 per-repo cloud snapshots", () => {
       git("checkout", "-q", "-b", "feat/secret-branch");
       git("checkout", "-q", "main");
       fs.writeFileSync(path.join(repo, ".env"), "DATABASE_URL=postgres://secret\n");
+      fs.writeFileSync(path.join(repo, ".ade", "local.yaml"), "secretToken: runtime-only\n");
       fs.writeFileSync(path.join(repo, ".git", "hooks", "post-checkout"), "#!/bin/sh\necho leaked\n", { mode: 0o755 });
       fs.mkdirSync(path.join(repo, ".ade", "worktrees", "lane1", "node_modules", "left-pad"), { recursive: true });
       fs.writeFileSync(path.join(repo, ".ade", "worktrees", "lane1", "package-lock.json"), '{"lockfileVersion":3}\n');
@@ -681,11 +685,14 @@ describe("Agent37 per-repo cloud snapshots", () => {
         path.join(home, ".config"),
         path.join(home, ".claude"),
         path.join(repo, ".env"),
-        path.join(repo, ".ade"),
+        path.join(repo, ".ade", "local.yaml"),
+        path.join(repo, ".ade", "worktrees"),
         path.join(repo, ".git", "hooks", "post-checkout"),
       ]) {
         expect(fs.existsSync(secretPath)).toBe(false);
       }
+      // Git-tracked repo files under .ade/ (such as shared templates) survive cleanly.
+      expect(fs.existsSync(path.join(repo, ".ade", "templates", ".gitkeep"))).toBe(true);
 
       expect(git("remote", "get-url", "origin").trim()).toBe("https://github.com/acme/webapp.git");
       expect(git("branch", "--list").trim()).toBe("* main");
