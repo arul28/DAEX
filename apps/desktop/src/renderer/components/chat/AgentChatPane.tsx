@@ -18324,8 +18324,20 @@ export function AgentChatPane({
     });
   }, [isBoundScopePane, preferencesReady, laneId, modelId, selectedSessionId, lockSessionId, initialSessionId, forceDraft, createSession]);
 
-  /** The banner text a failed card answer raised, so its successful retry can clear it. */
-  const approvalErrorRef = useRef<string | null>(null);
+  /**
+   * The banner a failed card answer raised, and the card it is about: a
+   * successful retry clears it, and so does that card closing (answered in
+   * another window, timed out, or cancelled), since nothing waits on it then.
+   */
+  const approvalErrorRef = useRef<{ message: string; sessionId: string; itemId: string } | null>(null);
+  const pendingInputsBySessionRef = useRef(pendingInputsBySession);
+  pendingInputsBySessionRef.current = pendingInputsBySession;
+  useEffect(() => {
+    const stale = approvalErrorRef.current;
+    if (!stale || (pendingInputsBySession[stale.sessionId] ?? []).some((entry) => entry.itemId === stale.itemId)) return;
+    approvalErrorRef.current = null;
+    setError((current) => (current === stale.message ? null : current));
+  }, [pendingInputsBySession]);
   const [inlineApprovalError, setInlineApprovalError] = useState<{ sessionId: string; itemId: string; message: string } | null>(null);
   const approvalActionsInFlightRef = useRef(new Map<string, "new_chat" | null>());
   /** The card whose "Implement in a new chat" is still starting; drives its spinner. */
@@ -18425,7 +18437,7 @@ export function AgentChatPane({
       // A retry that went through clears the banner its own failure raised.
       const staleApprovalError = approvalErrorRef.current;
       approvalErrorRef.current = null;
-      if (staleApprovalError) setError((current) => (current === staleApprovalError ? null : current));
+      if (staleApprovalError) setError((current) => (current === staleApprovalError.message ? null : current));
       if (planAction && implementationSessionId && sourcePin) {
         void completePlanHandoff(
           implementationSessionId,
@@ -18436,13 +18448,17 @@ export function AgentChatPane({
         ).catch((error: unknown) => console.warn("Could not open the implementation chat", error));
       }
     } catch (approvalError) {
+      // The card closed while the answer was on its way (it timed out, or was
+      // answered elsewhere): nothing waits on this answer any more, so the
+      // card shows as closed and there is nothing to report.
+      if (!(pendingInputsBySessionRef.current[selectedSessionId] ?? []).some((entry) => entry.itemId === itemId)) return false;
       const message = plainErrorText(approvalError, `${BRAND.NAME} couldn't send your answer.`);
       if (options?.inlineError) {
         // The card shows it itself, beside the fields the person retries.
         setInlineApprovalError({ sessionId: selectedSessionId, itemId, message });
         return false;
       }
-      approvalErrorRef.current = message;
+      approvalErrorRef.current = { message, sessionId: selectedSessionId, itemId };
       setError(message);
       return false;
     } finally {
@@ -18483,6 +18499,8 @@ export function AgentChatPane({
       return true;
     } catch (dismissError) {
       setRespondingApprovalIds((prev) => { const next = new Set(prev); next.delete(itemId); return next; });
+      // Already closed: the dismiss had nothing left to do.
+      if (!(pendingInputsBySessionRef.current[selectedSessionId] ?? []).some((entry) => entry.itemId === itemId)) return false;
       setError(plainErrorText(dismissError, `${BRAND.NAME} couldn't dismiss that request.`));
       return false;
     }

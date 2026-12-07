@@ -26,6 +26,7 @@ import { AdeExpectedError } from "../../../shared/expectedError";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { isPeerMissingMethodMessage } from "../../../shared/sentry/expectedFailure";
+import { USER_ONLY_CONSENT_CARD_REFUSAL } from "../../../shared/types/macDesktop";
 import { isBotId, type BotId, type BotLook, type BotMachineTarget, type BotQueuedSend, type BotsCallRequest } from "../../../shared/types/bots";
 
 /** The brain's machine method (W2, `multiProjectRpcServer.ts`). */
@@ -144,12 +145,29 @@ function olderBrainError(where: string): AdeExpectedError {
   );
 }
 
+/**
+ * Every call through this router is the person's own (the desktop window or
+ * the hosted web client), and a home on this build lets the person answer a
+ * card only they may answer. A home that still refuses one predates that
+ * (`bots.call` refused every caller there), so the agent-facing "only the
+ * user can answer it" would be wrong here: say to update it instead.
+ */
+function olderBrainCardError(where: string, cause: unknown): AdeExpectedError {
+  return new AdeExpectedError(
+    `${BRAND.NAME} on ${where} is too old to take your answer to this card. Update it, then answer again.`,
+    "environment",
+    { cause },
+  );
+}
+
 export function createBotCallRouter(deps: BotCallRouterDeps) {
   const callOn = async (where: string, run: () => Promise<unknown>): Promise<unknown> => {
     try {
       return await run();
     } catch (error) {
-      if (isPeerMissingMethodMessage(getErrorMessage(error))) throw olderBrainError(where);
+      const message = getErrorMessage(error);
+      if (isPeerMissingMethodMessage(message)) throw olderBrainError(where);
+      if (message.includes(USER_ONLY_CONSENT_CARD_REFUSAL)) throw olderBrainCardError(where, error);
       throw error;
     }
   };
