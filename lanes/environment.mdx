@@ -65,7 +65,7 @@ For lanes that need more than a running server, DAEX can run an **env-init** seq
 
     A script *file* is run directly rather than through a shell, so on macOS and Linux it has to be executable (`chmod +x`) and start with a shebang line such as `#!/bin/sh`. On Windows, `.ps1` files run under PowerShell.
 
-    Setup scripts run shell commands on your computer. DAEX takes them only from your own templates, never from the repository, so read a script before you add it to a template.
+    Setup scripts run shell commands on your computer. DAEX takes template definitions from your own settings, not from repository config. A template can still run a script file in the repository, so that file changes when the repository changes. Read that file before a new lane runs it, also after you pull changes.
   </Accordion>
   <Accordion title="Where to find these settings" icon="sliders">
     - **Settings → Proxy & Preview**: start/stop the proxy and configure OAuth redirect.

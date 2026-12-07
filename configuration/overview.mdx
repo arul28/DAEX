@@ -20,8 +20,10 @@ DAEX keeps project state local. Everything DAEX creates for a project lives unde
 
 | Place | Scope | In Git? | Holds |
 |-------|-------|---------|-------|
-| Your DAEX account | You, on every computer | No | Project settings that follow you, such as lane templates and new-lane defaults, when you are signed in. |
-| `.ade/local.yaml` | This computer | Gitignored | Processes, stacks, tests, automations, AI mode, ports, env vars, and paths for this computer. |
+| Your DAEX account | Every computer of yours that opens the same repository | No | AI settings, pull request and issue tracker settings, test suites, lane setup, lane templates, and automations. A few of these settings are saved for one computer only. |
+| `.ade/local.yaml` | This computer | Gitignored | Processes, stacks, and any value that must stay here: a folder on this computer, a value that looks like a credential, or a value over the size limit. |
+
+The account holds a setting only when you are signed in and the project has a Git remote. If not, the setting stays in `.ade/local.yaml`. The file also keeps a copy of your account settings for older DAEX versions, so a setting in the file can still follow your account.
 
 Change these settings in **Settings**. Your teammates do not get them from the repository.
 
@@ -37,7 +39,7 @@ Change these settings in **Settings**. Your teammates do not get them from the r
 
 ## Commands in project config
 
-DAEX does not take commands, such as test suites, lane setup scripts and automations, from a repository. Your project config is for your account and your computer. If DAEX finds an older shared `.ade/ade.yaml`, it moves the settings that cannot run anything into your own `.ade/local.yaml`, drops the rest, and deletes the file.
+DAEX does not take commands, such as test suites, lane setup scripts and automations, from a repository. Your project config is for your account and your computer. A command that you save can still run a file from the repository, such as a setup script or a test script. That file changes when the repository changes, so read it after you pull changes. If DAEX finds an older shared `.ade/ade.yaml`, it moves the settings that cannot run anything into your own `.ade/local.yaml`, drops the rest, and deletes the file.
 
 ## What's committed, and what isn't
 

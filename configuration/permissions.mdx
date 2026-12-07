@@ -82,7 +82,7 @@ The card is a guard for agents that use DAEX's own commands. It is not a securit
 
 ## Project config
 
-DAEX keeps your project settings for your account and your computer, not in the repository. DAEX does not take commands, such as test suites, lane setup scripts and automations, from a repository's config.
+DAEX keeps your project settings for your account and your computer, not in the repository. DAEX does not take commands, such as test suites, lane setup scripts and automations, from a repository's config. A command that you save can still run a file from the repository, such as a setup script or a test script. That file changes when the repository changes, so read it after you pull changes.
 
 Older versions of DAEX read a shared `.ade/ade.yaml` from the repository. If DAEX finds that file, it moves the settings that cannot run anything into your own `.ade/local.yaml`, drops the rest, and deletes the file.
 
