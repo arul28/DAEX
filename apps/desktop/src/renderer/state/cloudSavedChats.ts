@@ -40,7 +40,9 @@ import {
   cachedModelFromSessionSummary,
   fallbackSessionSummaryFromDiskCache,
   peekCloudTranscriptDiskCache,
+  updateCloudTranscriptDiskCacheModel,
   writeCloudTranscriptDiskCache,
+  type CloudTranscriptDiskCacheEntry,
 } from "./cloudTranscriptDiskCache";
 
 /** Whether a store machine id is a saved chat's computer this window has no connection to. */
@@ -1031,13 +1033,20 @@ export function withSavedChatReads(
         noteSavedCopyAnswered(resolvedLocation);
         const snapshot = savedChatSnapshot(page, args.sessionId);
         if (snapshot.events.length > 0) {
-          writeCloudTranscriptDiskCache(args.sessionId, {
-            events: snapshot.events,
-            turnActive: false,
-            historyCursor: snapshot.hasOlderHistory ? (snapshot.tailStartOffset ?? null) : 0,
-            headTrimmed: snapshot.hasOlderHistory === true,
-            model: cachedModelFromSessionSummary(savedChatSummary(resolvedLocation)),
-          });
+          const model = cachedModelFromSessionSummary(savedChatSummary(resolvedLocation));
+          const existingDisk = peekCloudTranscriptDiskCache(args.sessionId);
+          if (shouldSeedDiskCacheFromSaved(existingDisk, snapshot, resolvedLocation)) {
+            writeCloudTranscriptDiskCache(args.sessionId, {
+              events: snapshot.events,
+              turnActive: false,
+              historyCursor: snapshot.hasOlderHistory ? (snapshot.tailStartOffset ?? null) : 0,
+              headTrimmed: snapshot.hasOlderHistory === true,
+              model,
+              updatedAtMs: savedCopyFreshnessMs(snapshot, resolvedLocation) ?? undefined,
+            });
+          } else if (existingDisk && model && !existingDisk.model) {
+            updateCloudTranscriptDiskCacheModel(args.sessionId, model);
+          }
         }
         return snapshot;
       };
@@ -1219,4 +1228,41 @@ const sendReaches = new WeakMap<object, ChatSendReach>();
 /** The send reach of a pane's chat API (`withSavedChatReads`), or null for an API without one. */
 export function chatSendReach(api: AgentChatApi | null | undefined): ChatSendReach | null {
   return api ? sendReaches.get(api) ?? null : null;
+}
+
+function latestEventTimeMs(events: readonly AgentChatEventEnvelope[]): number | null {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const parsed = Date.parse(events[index]?.timestamp ?? "");
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function savedCopyFreshnessMs(
+  snapshot: AgentChatEventHistorySnapshot,
+  location: SavedChatLocation,
+): number | null {
+  const rowMs = typeof location.row.updatedAt === "number" && Number.isFinite(location.row.updatedAt)
+    ? location.row.updatedAt
+    : null;
+  const eventMs = latestEventTimeMs(snapshot.events);
+  if (rowMs != null && eventMs != null) return Math.max(rowMs, eventMs);
+  return rowMs ?? eventMs;
+}
+
+/**
+ * Only seed or replace the local disk cache with an account saved copy when
+ * nothing is cached yet or the saved copy is demonstrably fresher than what
+ * this window already captured live.
+ */
+function shouldSeedDiskCacheFromSaved(
+  existing: CloudTranscriptDiskCacheEntry | null,
+  snapshot: AgentChatEventHistorySnapshot,
+  location: SavedChatLocation,
+): boolean {
+  if (!existing || existing.events.length === 0) return true;
+  const savedMs = savedCopyFreshnessMs(snapshot, location);
+  const existingEventMs = latestEventTimeMs(existing.events);
+  const existingMs = existingEventMs != null ? Math.max(existing.updatedAtMs, existingEventMs) : existing.updatedAtMs;
+  return savedMs != null && savedMs > existingMs;
 }

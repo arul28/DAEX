@@ -10,6 +10,7 @@ import { installAnimationPhaseAlignment } from "../lib/animationPhaseAlignment";
 import { isAdeUnavailableError } from "../lib/adeAvailability";
 import { installStaleChunkReload, reloadForStaleChunk } from "../lib/staleChunkReload";
 import { rememberSignupSourceFromUrl } from "./preConnectAnalytics";
+import { hydrateCloudTranscriptDiskCache } from "../state/cloudTranscriptDiskCache";
 
 // Mark web-client mode before any renderer module loads, so desktop-only chrome
 // (extra tabs, onboarding tour, native window controls, updater) hides cleanly.
@@ -74,6 +75,7 @@ window.addEventListener("unhandledrejection", (event) => {
   else if (reloadForStaleChunk(event.reason)) event.preventDefault();
 });
 installStaleChunkReload();
+void hydrateCloudTranscriptDiskCache();
 
 createRoot(document.getElementById("root") as HTMLElement).render(
   <WebClientBoot />,

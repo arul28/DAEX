@@ -118,6 +118,9 @@ let dbPromise: Promise<IDBDatabase | null> | null = null;
 let diskDisabled = false;
 let hydratedGeneration: number | null = null;
 let hydrationInFlight: Promise<void> | null = null;
+let hydrationRevision = 0;
+let consecutiveFlushFailures = 0;
+const MAX_CONSECUTIVE_FLUSH_RETRIES = 2;
 const hydrationListeners = new Set<() => void>();
 const warnedIssueKinds = new Set<string>();
 
@@ -129,6 +132,7 @@ function warnDiskCacheIssue(kind: string, error?: unknown): void {
 }
 
 function notifyHydrated(): void {
+  hydrationRevision += 1;
   for (const listener of hydrationListeners) {
     try {
       listener();
@@ -136,6 +140,11 @@ function notifyHydrated(): void {
       // listener errors never break cache hydration
     }
   }
+}
+
+/** Monotonic counter bumped on hydration or account-clear for `useSyncExternalStore`. */
+export function cloudTranscriptDiskCacheRevision(): number {
+  return hydrationRevision;
 }
 
 /** Subscribe to disk-cache hydration or account clear updates. */
@@ -393,7 +402,7 @@ function enforceHotCacheLru(): string[] {
   return evicted;
 }
 
-function scheduleFlush(): void {
+function scheduleFlush(delayMs = limits.writeCoalesceMs): void {
   if (!canUseIndexedDb()) return;
   if (flushTimer != null) return;
   const scheduledGen = cacheGeneration;
@@ -401,7 +410,27 @@ function scheduleFlush(): void {
     flushTimer = null;
     if (scheduledGen !== cacheGeneration) return;
     void flushCloudTranscriptDiskWrites();
-  }, limits.writeCoalesceMs);
+  }, delayMs);
+}
+
+function requeueFailedBatch(
+  writes: readonly CloudTranscriptDiskCacheEntry[],
+  deletes: readonly string[],
+): boolean {
+  let requeued = false;
+  for (const entry of writes) {
+    if (!pendingWrites.has(entry.sessionId) && !pendingDeletes.has(entry.sessionId) && hotCache.has(entry.sessionId)) {
+      pendingWrites.set(entry.sessionId, entry);
+      requeued = true;
+    }
+  }
+  for (const sessionId of deletes) {
+    if (!pendingWrites.has(sessionId) && !pendingDeletes.has(sessionId)) {
+      pendingDeletes.add(sessionId);
+      requeued = true;
+    }
+  }
+  return requeued;
 }
 
 async function applyDiskBatch(
@@ -459,9 +488,19 @@ export async function flushCloudTranscriptDiskWrites(): Promise<void> {
 
   const run = (async () => {
     const db = await openDatabase();
-    if (!db || generation !== cacheGeneration) return;
+    if (generation !== cacheGeneration) return;
+    if (!db) {
+      if (!diskDisabled && consecutiveFlushFailures < MAX_CONSECUTIVE_FLUSH_RETRIES) {
+        consecutiveFlushFailures += 1;
+        if (requeueFailedBatch(writes, deletes)) {
+          scheduleFlush(limits.writeCoalesceMs * (consecutiveFlushFailures + 1));
+        }
+      }
+      return;
+    }
     try {
       await applyDiskBatch(db, writes, deletes);
+      consecutiveFlushFailures = 0;
     } catch (error) {
       if (generation !== cacheGeneration) return;
       if (isQuotaExceededError(error)) {
@@ -471,6 +510,7 @@ export async function flushCloudTranscriptDiskWrites(): Promise<void> {
           const surviving = writes.filter((entry) => hotCache.has(entry.sessionId));
           if (surviving.length > 0) {
             await applyDiskBatch(db, surviving, deletes);
+            consecutiveFlushFailures = 0;
           } else {
             // Even a single entry couldn't fit in storage quota: degrade cleanly to hot mirror only.
             diskDisabled = true;
@@ -482,8 +522,14 @@ export async function flushCloudTranscriptDiskWrites(): Promise<void> {
           warnDiskCacheIssue("quota_retry_failed_disk_disabled", retryError);
         }
       } else {
-        // Transient/unavailable IDB error: degrade gracefully without throwing.
+        // Transient IDB error: re-queue for a bounded retry so the latest transcript survives reload.
         warnDiskCacheIssue("indexeddb_write_failed", error);
+        if (consecutiveFlushFailures < MAX_CONSECUTIVE_FLUSH_RETRIES) {
+          consecutiveFlushFailures += 1;
+          if (requeueFailedBatch(writes, deletes)) {
+            scheduleFlush(limits.writeCoalesceMs * (consecutiveFlushFailures + 1));
+          }
+        }
       }
     }
   })();
@@ -711,6 +757,7 @@ async function clearIndexedDbStore(generation: number): Promise<void> {
 /** Wipe all cached cloud transcripts from memory and IndexedDB (sign-out / account switch). */
 export function clearCloudTranscriptDiskCache(): void {
   cacheGeneration += 1;
+  consecutiveFlushFailures = 0;
   if (flushTimer != null) {
     clearTimeout(flushTimer);
     flushTimer = null;

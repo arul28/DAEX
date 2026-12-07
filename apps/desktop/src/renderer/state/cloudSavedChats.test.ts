@@ -526,6 +526,21 @@ describe("a model change for a chat whose ADE Cloud computer is asleep", () => {
     });
     await expect(offlineApi.openBundle!({ sessionId: "chat-just-slept" }, PIN)).resolves.toBeNull();
     expect(live.openBundle).not.toHaveBeenCalled();
+
+    // A lagging saved-copy read must never clobber a newer local disk-cache transcript.
+    const { writeCloudTranscriptDiskCache } = await import("./cloudTranscriptDiskCache");
+    writeCloudTranscriptDiskCache("chat-just-slept", {
+      events: [
+        { sessionId: "chat-just-slept", timestamp: "2026-12-07T18:00:00.000Z", sequence: 1, event: { type: "user_message", text: "Fix GitHub issue 2998 workflow", turnId: "t1" } },
+        { sessionId: "chat-just-slept", timestamp: "2026-12-07T18:00:01.000Z", sequence: 2, event: { type: "text", text: "Updated the workflow.", turnId: "t1", itemId: "i1" } },
+        { sessionId: "chat-just-slept", timestamp: "2026-12-07T18:05:00.000Z", sequence: 3, event: { type: "text", text: "Newer live turn not yet uploaded.", turnId: "t2", itemId: "i2" } },
+      ],
+      updatedAtMs: Date.parse("2026-12-07T18:05:00.000Z"),
+    });
+    await offlineApi.getEventHistory({ sessionId: "chat-just-slept" }, PIN);
+    const preserved = peekCloudTranscriptDiskCache("chat-just-slept");
+    expect(preserved?.events).toHaveLength(3);
+    expect((preserved?.events[2]?.event as { text: string }).text).toBe("Newer live turn not yet uploaded.");
     resetCloudTranscriptDiskCacheForTests();
   });
 

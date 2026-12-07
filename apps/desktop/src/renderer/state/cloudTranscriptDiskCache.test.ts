@@ -31,12 +31,14 @@ function makeEvent(sessionId: string, text: string, sequence = 1): AgentChatEven
  */
 function createFakeIndexedDb(options?: {
   failWriteOnceWithQuota?: boolean;
+  failWriteOnceTransient?: boolean;
   alwaysFailQuota?: boolean;
   failOpen?: boolean;
 }) {
   const store = new Map<string, unknown>();
   let writeTransactions = 0;
   let quotaFailuresRemaining = options?.failWriteOnceWithQuota ? 1 : 0;
+  let transientFailuresRemaining = options?.failWriteOnceTransient ? 1 : 0;
 
   const scheduleMicrotask = (fn: () => void) => {
     void Promise.resolve().then(fn);
@@ -87,6 +89,12 @@ function createFakeIndexedDb(options?: {
         if (mode === "readwrite" && hasPut && (options?.alwaysFailQuota || quotaFailuresRemaining > 0)) {
           if (quotaFailuresRemaining > 0) quotaFailuresRemaining -= 1;
           tx.error = Object.assign(new Error("Storage quota exceeded"), { name: "QuotaExceededError", code: 22 });
+          tx.onerror?.();
+          return;
+        }
+        if (mode === "readwrite" && hasPut && transientFailuresRemaining > 0) {
+          transientFailuresRemaining -= 1;
+          tx.error = Object.assign(new Error("Transaction aborted"), { name: "AbortError" });
           tx.onerror?.();
           return;
         }
@@ -376,5 +384,15 @@ describe("cloudTranscriptDiskCache", () => {
     degraded.cache.writeCloudTranscriptDiskCache("c1", { events: [makeEvent("c1", "hello", 1)] });
     await expect(degraded.cache.flushCloudTranscriptDiskWrites()).resolves.toBeUndefined();
     expect(degraded.cache.cloudTranscriptDiskCacheStatsForTests().diskDisabled).toBe(true);
+
+    // 4. Transient non-quota write failure re-queues the batch and persists on retry.
+    const transient = createFakeIndexedDb({ failWriteOnceTransient: true });
+    vi.stubGlobal("indexedDB", transient.indexedDB);
+    const retrying = await freshWindow("user-a");
+    retrying.cache.writeCloudTranscriptDiskCache("retry-1", { events: [makeEvent("retry-1", "keep me", 1)] });
+    await retrying.cache.flushCloudTranscriptDiskWrites();
+    expect(transient.store.has("retry-1")).toBe(false);
+    await retrying.cache.flushCloudTranscriptDiskWrites();
+    expect(transient.store.has("retry-1")).toBe(true);
   });
 });

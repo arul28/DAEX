@@ -325,9 +325,11 @@ import {
 } from "../../state/cloudSavedChatsSync";
 import {
   cachedModelFromSessionSummary,
+  cloudTranscriptDiskCacheRevision,
   deleteCloudTranscriptDiskCache,
   fallbackSessionSummaryFromDiskCache,
   peekCloudTranscriptDiskCache,
+  subscribeCloudTranscriptDiskCache,
   touchCloudTranscriptDiskCache,
   writeCloudTranscriptDiskCache,
   type CloudTranscriptDiskCacheEntry,
@@ -2326,6 +2328,38 @@ function removeAgentChatSessionViewCache(sessionId: string): void {
 }
 
 /**
+ * Keep the persistent cloud disk mirror aligned with `writeAgentChatSessionViewCache`:
+ * empty or uncacheable updates clear any older disk snapshot so a stale copy
+ * never replaces a newer live view, while oversized remote/cloud transcripts
+ * still write their bounded latest tail (trimmed with `headTrimmed: true`).
+ */
+function syncCloudTranscriptDiskCacheForView(
+  sessionId: string,
+  events: AgentChatEventEnvelope[],
+  turnActive: boolean,
+  historyCursor: number | null,
+  headTrimmed: boolean,
+): void {
+  if (events.length === 0) {
+    deleteCloudTranscriptDiskCache(sessionId);
+    return;
+  }
+  if (!isRemoteOrCloudChatSession(sessionId)) {
+    return;
+  }
+  const wrote = writeCloudTranscriptDiskCache(sessionId, {
+    events,
+    turnActive,
+    historyCursor,
+    headTrimmed: historyCursor == null && headTrimmed,
+    model: cachedModelFromSessionSummary(lastLockedSessionSummaryById.get(sessionId)),
+  });
+  if (!wrote) {
+    deleteCloudTranscriptDiskCache(sessionId);
+  }
+}
+
+/**
  * The list's resident size as the trim keeps it, carried across live appends.
  * This runs on every flush of the chat on screen and of each retained chat; a
  * walk over the whole transcript here cost 0.15 ms per flush at 19,000 events,
@@ -2418,11 +2452,13 @@ function writeAgentChatSessionViewCache(
   // Cheap count check first so an oversized list never pays for the byte walk.
   if (events.length > maxEvents) {
     removeAgentChatSessionViewCache(sessionId);
+    syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed);
     return;
   }
   const estimatedBytes = estimateAgentChatSessionViewBytes(events);
   if (!shouldCacheAgentChatSessionView(events.length, maxEvents, estimatedBytes)) {
     removeAgentChatSessionViewCache(sessionId);
+    syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed);
     return;
   }
   removeAgentChatSessionViewCache(sessionId);
@@ -2438,15 +2474,7 @@ function writeAgentChatSessionViewCache(
   });
   // Persist remote/cloud chats to the bounded IndexedDB mirror (coalesced async)
   // so reopening after reload, project switch, or cloud sleep paints in 0 ms.
-  if (events.length > 0 && isRemoteOrCloudChatSession(sessionId)) {
-    writeCloudTranscriptDiskCache(sessionId, {
-      events,
-      turnActive: derived.turnActive,
-      historyCursor,
-      headTrimmed: historyCursor == null && headTrimmed,
-      model: cachedModelFromSessionSummary(lastLockedSessionSummaryById.get(sessionId)),
-    });
-  }
+  syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed);
   // Total bytes are recomputed from the live entries on each write (one number
   // per cached chat), so no running counter can drift. The list of entries is
   // built only when the cache is over its limit: this runs on every flush of a
@@ -7349,6 +7377,14 @@ export function AgentChatPane({
   // at a different chat. Render against the incoming (prop-derived) id instead:
   // the live event map when it already holds that chat, else its cached view,
   // else nothing — never the previous chat's events.
+  // Subscribe to async IndexedDB boot hydration so a cloud chat opened before
+  // hydration completes adopts the cached transcript immediately when ready
+  // (never replacing live `eventsBySession[renderedSessionId]`).
+  useSyncExternalStore(
+    subscribeCloudTranscriptDiskCache,
+    cloudTranscriptDiskCacheRevision,
+    cloudTranscriptDiskCacheRevision,
+  );
   const selectedEvents = renderedSessionId
     ? eventsBySession[renderedSessionId]
       ?? peekAgentChatSessionViewCache(renderedSessionId)?.events

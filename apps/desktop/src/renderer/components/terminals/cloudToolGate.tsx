@@ -18,7 +18,6 @@ import {
 } from "../settings/cloudDashboard/CloudFreeGithubNotice";
 import { effectiveRuntimeBinding } from "../../lib/chatMachineRouting";
 import { useAppStore } from "../../state/appStore";
-import { wakeAdeCloudLane } from "../../state/adeCloudLaneWake";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { CLOUD_COMPUTER_UNAVAILABLE_LABEL, CLOUD_MAC_PHASE_LABEL, cloudMacPhaseOf, cloudMacSentence } from "../../../shared/cloudMac";
 
@@ -41,12 +40,6 @@ import { CLOUD_COMPUTER_UNAVAILABLE_LABEL, CLOUD_MAC_PHASE_LABEL, cloudMacPhaseO
 const TOOLS_NEEDING_COMPUTER = new Set<string>([
   "terminal", "git", "files", "android", "app-control", "mac-desktop", "windows-desktop", "side-chat", "browser",
 ]);
-
-/**
- * Tools that already render a saved/account-answered resting view while their
- * DAEX Cloud computer wakes in the background (`adeCloudRestingReads.ts`).
- */
-const RESTING_VIEW_TOOLS = new Set<string>(["files", "git"]);
 
 /** How long after a click a tool's mount still counts as that person opening it. */
 const OPENED_BY_PERSON_WINDOW_MS = 4_000;
@@ -152,9 +145,6 @@ export function CloudToolGate({
   const [waking, setWaking] = useState(false);
   const [wakeError, setWakeError] = useState<string | null>(null);
   const wakeTriedFor = useRef<string | null>(null);
-  const pinRef = useRef(pin);
-  pinRef.current = pin;
-  const pinKey = pin?.key ?? null;
 
   // `pressed`: the gate's own Start or Wake button, which Pricing v3 counts as
   // use. A wake on opening the tool is not a press.
@@ -163,8 +153,6 @@ export function CloudToolGate({
     if (!instanceId || !machineAction) return;
     setWaking(true);
     setWakeError(null);
-    // Keep the top-right cloud status indicator and live reconnect in sync.
-    wakeAdeCloudLane(pinRef.current);
     void (pressed ? noteCloudPersonStart(instanceId) : Promise.resolve()).then(() => machineAction({ instanceId, action: "wake" })).then(
       (result) => {
         setWaking(false);
@@ -176,7 +164,7 @@ export function CloudToolGate({
         setWakeError(error instanceof Error ? error.message : `${BRAND.NAME} couldn't connect to this environment. Try again.`);
       },
     );
-  }, [instanceId, pinKey, refresh]);
+  }, [instanceId, refresh]);
 
   // A click that opened the tool while its device choice (or the computer)
   // was still being read: that click, kept until both are known, so a slow
@@ -246,31 +234,6 @@ export function CloudToolGate({
     });
   }
   const comingUp = waking || box.state === "starting";
-  // Files and Git render their resting/saved view immediately while the
-  // computer wakes silently in the background; only surface a banner if the
-  // wake itself actually failed.
-  if (RESTING_VIEW_TOOLS.has(tool) && !pressWakes) {
-    return (
-      <div className="flex h-full min-h-0 flex-col">
-        {wakeError ? (
-          <div className="shrink-0 px-3 pt-2">
-            <Banner
-              layout="inline"
-              model={{
-                id: "cloud-tool-wake-failed",
-                tone: "error",
-                title: `Couldn't connect to this lane's environment`,
-                detail: wakeError,
-                report: { surface: "cloud_tool_wake" },
-                actions: [{ label: "Try again", onClick: () => wake(true) }],
-              }}
-            />
-          </div>
-        ) : null}
-        <div className="min-h-0 flex-1">{children}</div>
-      </div>
-    );
-  }
   return (
     <div className="flex h-full min-h-0 flex-col justify-center gap-3 px-4">
       {wakeError ? (

@@ -384,8 +384,8 @@ function WorkTerminalTool({
     }
     return <WorkToolEmptyState title="Start a shell in this lane" />;
   }
-  if (pinnedMachineOffline && !isCloudChatPin(runtimePin)) {
-    return <WorkToolEmptyState title={`${pinnedMachineName} is offline`} />;
+  if (pinnedMachineOffline) {
+    return <WorkToolEmptyState title={isCloudChatPin(runtimePin) ? "Connecting…" : `${pinnedMachineName} is offline`} />;
   }
   return (
     <ChatTerminalDrawer
@@ -462,8 +462,8 @@ function WorkGitTool({
 }: WorkToolPanelProps) {
   const mountScope = useWorkToolMountScope(runtimePin);
   if (!laneId) return <NoLaneEmptyLine />;
-  if (pinnedMachineOffline && !isCloudChatPin(runtimePin)) {
-    return <WorkToolEmptyState title={`${pinnedMachineName} is offline`} />;
+  if (pinnedMachineOffline) {
+    return <WorkToolEmptyState title={isCloudChatPin(runtimePin) ? "Connecting…" : `${pinnedMachineName} is offline`} />;
   }
   // The pane shows the selected file or commit's diff itself, in place of the
   // file list, so it gets the full height. Wrapping it in an auto-height box

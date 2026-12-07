@@ -30,16 +30,22 @@ const isMachineOnline = (machineId: string): boolean =>
  * slot in the 60-session cloud transcript disk cache rather than letting local
  * SQLite chats evict cloud chats).
  */
-export function isRemoteOrCloudChatSession(sessionId: string): boolean {
+export function isRemoteOrCloudChatSession(
+  sessionId: string,
+  pin?: OpenProjectBinding | null,
+): boolean {
   if (!sessionId) return false;
+  if (pin?.kind === "remote") return true;
+  if (pin?.kind === "local") return false;
   if (savedChatLocationForSession(sessionId) != null) return true;
   const state = rootAppStoreApi.getState();
-  if (state.projectBinding?.kind === "remote") return true;
+  const localEntry = state.crossMachineLanesByMachineId[THIS_MACHINE_ID];
+  if (localEntry?.sessions.some((session) => session.id === sessionId)) return false;
   for (const [machineId, entry] of Object.entries(state.crossMachineLanesByMachineId)) {
     if (machineId === THIS_MACHINE_ID) continue;
     if (entry.sessions.some((session) => session.id === sessionId)) return true;
   }
-  return false;
+  return state.projectBinding?.kind === "remote";
 }
 
 /**
