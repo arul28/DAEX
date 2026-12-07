@@ -1695,6 +1695,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   case composerCloudRestingMentions = "composer-cloud-resting-mentions"
   /// An answer that cites proof inline and as a before/after pair.
   case proofAnswer = "proof-answer"
+  /// MCP agent cards (`providerMetadata.agentCard`): a sign-in link before and
+  /// after Open, a link that can't be opened, and an approval with its subject.
+  case agentCards = "agent-cards"
   /// The real Work tab list seeded with lanes, subagents, CLI rows and PR
   /// badges. See `WorkListPreviewHost`.
   case workList = "work-list"
@@ -1983,6 +1986,8 @@ struct ADEPreviewScreenHost: View {
         onRefresh: {},
         onLoadArtifact: { _, _ in }
       )
+    case .agentCards:
+      WorkAgentCardPreviewGallery()
     case .proofAnswer:
       // Hosted the way the transcript hosts a row, so anything a
       // `UIHostingConfiguration` cell cannot draw shows up here too.
@@ -4841,6 +4846,56 @@ struct WorkCardAnswerErrorPreview: View {
     var chatView = workPreviewChatSessionView(transcript: transcript, artifacts: [], errorMessage: shown)
     if shown != nil { chatView.errorNoticeTitle = workCardAnswerErrorTitle }
     return NavigationStack { chatView }
+  }
+}
+#endif
+
+
+#if DEBUG
+/// `-adePreviewScreen agent-cards`: the MCP agent cards over fixtures.
+private struct WorkAgentCardPreviewGallery: View {
+  private static func approval(_ id: String) -> WorkPendingApprovalModel {
+    WorkPendingApprovalModel(id: id, description: "", detail: nil)
+  }
+
+  private let link = WorkAgentCardModel(
+    kind: .link,
+    headline: "linear wants you to sign in",
+    detail: "Sign in to Linear so the agent can read your issues.",
+    serverName: "linear",
+    linkURL: "https://linear.app/oauth/authorize?client_id=abc&state=xyz",
+    linkHost: "linear.app",
+    linkOpenable: true,
+    retriesOnAccept: true
+  )
+  private let blocked = WorkAgentCardModel(
+    kind: .link,
+    headline: "files wants you to sign in",
+    detail: nil,
+    serverName: "files",
+    linkURL: "file:///etc/passwd",
+    linkHost: "file",
+    linkOpenable: false
+  )
+  private let approve = WorkAgentCardModel(
+    kind: .approve,
+    headline: "Allow create_issue?",
+    detail: "The agent wants to file an issue in Linear.",
+    serverName: "linear",
+    subjectVerbatim: "create_issue {\"title\": \"Fix login\", \"team\": \"ENG\"}",
+    allowForChatLabel: "Allow for this chat"
+  )
+
+  var body: some View {
+    ScrollView {
+      VStack(spacing: 14) {
+        WorkAgentCardStrip(approval: Self.approval("link"), card: link, busy: false, fallbackProvider: "claude") { _ in }
+        WorkAgentCardStrip(approval: Self.approval("blocked"), card: blocked, busy: false, fallbackProvider: "codex") { _ in }
+        WorkAgentCardStrip(approval: Self.approval("approve"), card: approve, busy: false, fallbackProvider: "codex") { _ in }
+      }
+      .padding(16)
+    }
+    .background(ADEColor.pageBackground.ignoresSafeArea())
   }
 }
 #endif

@@ -1985,6 +1985,46 @@ func workBoolValue(_ value: Any?) -> Bool? {
   return nil
 }
 
+/// The agent card descriptor on an MCP card (`providerMetadata.agentCard`,
+/// v1). Nil for any other card, a missing or malformed descriptor, or a newer
+/// version: the caller keeps the card it drew before. Like the desktop reader,
+/// a link is openable only when it is http or https, whatever the host says.
+func workReadMcpAgentCard(detail: String?) -> WorkAgentCardModel? {
+  guard let detailObject = workJSONObject(from: detail),
+        let request = detailObject["request"] as? [String: Any],
+        let metadata = request["providerMetadata"] as? [String: Any],
+        workBoolValue(metadata["mcpElicitation"]) == true,
+        let card = metadata["agentCard"] as? [String: Any],
+        (card["v"] as? NSNumber)?.intValue == 1,
+        let body = card["body"] as? [String: Any],
+        let kind = WorkAgentCardModel.Kind(rawValue: optionalString(body["kind"]) ?? ""),
+        let headline = optionalString(card["headline"])
+  else { return nil }
+  let asker = card["asker"] as? [String: Any]
+  var model = WorkAgentCardModel(
+    kind: kind,
+    headline: headline,
+    detail: optionalString(card["detail"]),
+    serverName: optionalString(asker?["serverName"])
+  )
+  switch kind {
+  case .link:
+    guard let url = optionalString(body["url"]) else { return nil }
+    let scheme = URL(string: url)?.scheme?.lowercased()
+    model.linkURL = url
+    model.linkHost = optionalString(body["host"]) ?? URL(string: url)?.host ?? url
+    model.linkOpenable = workBoolValue(body["openable"]) == true && (scheme == "https" || scheme == "http")
+    model.retriesOnAccept = workBoolValue(body["retriesOnAccept"]) == true
+  case .approve:
+    let subject = body["subject"] as? [String: Any]
+    model.subjectVerbatim = optionalString(subject?["verbatim"])
+    model.allowForChatLabel = optionalString((body["allowForChat"] as? [String: Any])?["label"])
+  case .answer, .plan:
+    break
+  }
+  return model
+}
+
 /// `providerMetadata.dismissible` on the first object that carries a request.
 /// Absent means "not dismissible", which is what every older host means too.
 func workReadIsDismissible(_ objects: [[String: Any]?]) -> Bool {
@@ -2168,7 +2208,9 @@ func pendingWorkQuestionFromApproval(
     return WorkPendingQuestionModel(
       id: itemId,
       questions: questions,
-      title: optionalString(request["title"]),
+      // An MCP server's form names the server that asks (agentCard's headline).
+      title: workReadMcpAgentCard(detail: detail).flatMap { $0.kind == .answer ? $0.headline : nil }
+        ?? optionalString(request["title"]),
       body: optionalString(request["body"]) ?? optionalString(request["description"]),
       source: optionalString(request["source"]) ?? optionalString(detailObject["source"]),
       blocking: workReadIsBlocking([request]),
@@ -2508,7 +2550,8 @@ func deriveWorkPendingInputQueue(from transcript: [WorkChatEnvelope]) -> WorkPen
           id: itemId,
           description: description,
           detail: detail,
-          title: workPendingApprovalTitle(detail: detail)
+          title: workPendingApprovalTitle(detail: detail),
+          agentCard: workReadMcpAgentCard(detail: detail).flatMap { $0.kind == .link || $0.kind == .approve ? $0 : nil }
         )))
       }
     case .structuredQuestion(let question, let options, let itemId, _):
