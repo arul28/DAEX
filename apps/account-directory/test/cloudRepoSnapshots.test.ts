@@ -3,6 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+const sentryCaptureMessageMock = vi.hoisted(() => vi.fn());
+vi.mock("@sentry/cloudflare", () => ({
+  captureMessage: sentryCaptureMessageMock,
+  captureException: vi.fn(),
+}));
 import { deleteCloudAccount } from "../src/cloud/accountDeletion";
 import {
   CLOUD_PATHS,
@@ -40,6 +46,8 @@ const REAL_FETCH = globalThis.fetch;
 const tempDirs: string[] = [];
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  sentryCaptureMessageMock.mockClear();
   for (const dir of tempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -56,7 +64,11 @@ type FakeA37State = {
   instances: Map<string, CloudInstance>;
   nextId: number;
   failTemplateCreateOnce?: string;
+  failDeleteInstanceId?: string;
+  timeoutForkOnceAndCreateStatus?: "provisioning" | "running";
+  failAllForks?: boolean;
   execResult?: { exit_code: number; stdout: string; stderr: string };
+  posthogEvents?: Array<Record<string, unknown>>;
 };
 
 function installFakeAgent37Fetch(state: FakeA37State): void {
@@ -80,6 +92,12 @@ function installFakeAgent37Fetch(state: FakeA37State): void {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     // Pass local JWKS server through to real fetch.
     if (url.startsWith("http://127.0.0.1:")) return await REAL_FETCH(input, init);
+    if (url.includes("/i/v0/e/")) {
+      if (typeof init?.body === "string" && init.body) {
+        state.posthogEvents?.push(JSON.parse(init.body) as Record<string, unknown>);
+      }
+      return jsonRes({ status: 1 });
+    }
     if (!url.startsWith("https://api.agent37.com/v1/") && !url.startsWith("https://sandbox.agent37.app/v1/")) {
       return jsonRes({ ok: true });
     }
@@ -125,6 +143,9 @@ function installFakeAgent37Fetch(state: FakeA37State): void {
         return inst ? jsonRes(inst) : jsonRes({ error: { code: "not_found", message: "Not found" } }, 404);
       }
       if (method === "DELETE" && !sub) {
+        if (state.failDeleteInstanceId && state.failDeleteInstanceId === id) {
+          return jsonRes({ error: { code: "internal_error", message: "provider delete failed" } }, 500);
+        }
         state.deletedInstances.push(id);
         state.instances.delete(id);
         return new Response(null, { status: 204 });
@@ -132,9 +153,14 @@ function installFakeAgent37Fetch(state: FakeA37State): void {
       if (method === "POST" && sub === "fork") {
         const src = state.instances.get(id);
         if (!src) return jsonRes({ error: { code: "not_found", message: "Not found" } }, 404);
+        if (state.failAllForks) {
+          return jsonRes({ error: { code: "timeout", message: "Gateway timeout creating fork" } }, 504);
+        }
         const forkId = `fork_${++state.nextId}`;
+        const createdStatus = state.timeoutForkOnceAndCreateStatus ?? "running";
         const fork = mkInstance(forkId, {
           name: String(body.name ?? forkId),
+          status: createdStatus,
           type: src.type,
           region: src.region,
           resources: src.resources,
@@ -143,6 +169,10 @@ function installFakeAgent37Fetch(state: FakeA37State): void {
         });
         state.instances.set(forkId, fork);
         state.forks.push({ sourceId: id, id: forkId });
+        if (state.timeoutForkOnceAndCreateStatus) {
+          state.timeoutForkOnceAndCreateStatus = undefined;
+          return jsonRes({ error: { code: "timeout", message: "Upstream timed out after creating fork" } }, 504);
+        }
         return jsonRes(fork, 201);
       }
       if (method === "POST" && sub === "exec") {
@@ -668,4 +698,250 @@ describe("Agent37 per-repo cloud snapshots", () => {
       expect(fs.readFileSync(path.join(home, ".npm", "_cacache", "content-v2", "cached-pkg"), "utf8")).toBe("ok-cache\n");
     },
   );
+
+  it("alerts Sentry via reportCloudFailure on scrub gate & fork delete failures, stays quiet on user-deleted cancel, and tags ade_cloud_action with cloud_snapshot", async () => {
+    const h = await setupHarness();
+    h.state.posthogEvents = [];
+    h.env.POSTHOG_PROJECT_TOKEN = "phc_test_token";
+    const pendingAnalytics: Promise<unknown>[] = [];
+    const waitUntil = (promise: Promise<unknown>) => { pendingAnalytics.push(promise); };
+    const reqWithWait = async (userId: string, method: string, urlPath: string, body?: unknown) => {
+      const token = await mintToken({ sub: userId });
+      const request = new Request(`https://api.daex.test${urlPath}`, {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      return await handleCloudRequest(request, h.env, waitUntil);
+    };
+
+    // 1. Cold eligible launch -> ade_cloud_action carries cloud_snapshot: "cold_queued".
+    const coldRes = await reqWithWait(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222211"));
+    expect(coldRes.status).toBe(201);
+    const srcId = (await coldRes.json() as CloudLaunchRecord).instanceId!;
+    await Promise.all(pendingAnalytics.splice(0));
+    expect(h.state.posthogEvents.some((e) =>
+      e.event === "ade_cloud_action" && (e.properties as Record<string, unknown>)?.cloud_snapshot === "cold_queued",
+    )).toBe(true);
+
+    // 2. Scrub gate failure exit 4 (missing brain.snapshot-hold) alerts Sentry with closed failure_code tag.
+    // Advance Date.now() past the 1-hour reportCloudFailure throttle window from earlier tests,
+    // restoring real wall-clock time before any JWT-authenticated HTTP call.
+    let jobClock = NOW;
+    let sentryClock = Date.now() + 2 * 60 * 60_000;
+    const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => sentryClock);
+    sentryCaptureMessageMock.mockClear();
+    h.state.execResult = { exit_code: 4, stdout: "scrub: ABORT: image entrypoint lacks brain.snapshot-hold support", stderr: "" };
+    const q4 = await enqueueRepoSnapshotBuild(h.env, {
+      userId: OWNER_A,
+      sourceInstanceId: srcId,
+      repoOrigin: "github.com/acme/webapp",
+      instanceType: "default",
+      region: "us-west",
+      channel: "stable",
+      baseTemplateVersion: "ade@170",
+      diskGb: 8,
+      now: jobClock,
+    });
+    expect(q4.queued).toBe(true);
+    for (let i = 0; i < 4; i += 1) {
+      await runCloudJobs(h.env, { ...h.jobDeps, clock: () => jobClock });
+      jobClock += 60_000;
+    }
+    expect(sentryCaptureMessageMock).toHaveBeenCalledWith(
+      "cloud.repo_snapshot_scrub_gate_failed",
+      expect.objectContaining({
+        fingerprint: ["cloud.repo_snapshot_scrub_gate_failed"],
+        tags: expect.objectContaining({ area: "cloud", failure_code: "missing_snapshot_hold" }),
+      }),
+    );
+
+    // 3. Scrub gate failure exit 3 + fork delete failure alert Sentry with closed tags (after 1h throttle window).
+    jobClock += 2 * 60 * 60_000;
+    sentryClock += 2 * 60 * 60_000;
+    sentryCaptureMessageMock.mockClear();
+    h.state.execResult = { exit_code: 3, stdout: "scrub: GATE FAILED: ade=[secrets] brain=[] leak=[]", stderr: "" };
+    const q3 = await enqueueRepoSnapshotBuild(h.env, {
+      userId: OWNER_A,
+      sourceInstanceId: srcId,
+      repoOrigin: "github.com/acme/webapp",
+      instanceType: "default",
+      region: "us-west",
+      channel: "stable",
+      baseTemplateVersion: "ade@170",
+      diskGb: 8,
+      now: jobClock,
+    });
+    expect(q3.queued).toBe(true);
+    // Run fork step, then make fork deletion fail on undo so fork_delete_failed fires too.
+    await runCloudJobs(h.env, { ...h.jobDeps, clock: () => jobClock });
+    const forkId3 = h.state.forks.at(-1)!.id;
+    h.state.failDeleteInstanceId = forkId3;
+    for (let i = 0; i < 3; i += 1) {
+      jobClock += 60_000;
+      await runCloudJobs(h.env, { ...h.jobDeps, clock: () => jobClock });
+    }
+    expect(sentryCaptureMessageMock).toHaveBeenCalledWith(
+      "cloud.repo_snapshot_scrub_gate_failed",
+      expect.objectContaining({
+        tags: expect.objectContaining({ area: "cloud", failure_code: "gate_failed" }),
+      }),
+    );
+    expect(sentryCaptureMessageMock).toHaveBeenCalledWith(
+      "cloud.repo_snapshot_fork_delete_failed",
+      expect.objectContaining({
+        tags: expect.objectContaining({ area: "cloud", failure_reason: "undo_failed" }),
+      }),
+    );
+    h.state.failDeleteInstanceId = undefined;
+    dateNowSpy.mockRestore();
+
+    // 4. Normal user-deleted snapshot cancellation MUST NOT alert Sentry!
+    jobClock += 2 * 60 * 60_000;
+    sentryCaptureMessageMock.mockClear();
+    h.state.execResult = undefined;
+    const qCancel = await enqueueRepoSnapshotBuild(h.env, {
+      userId: OWNER_A,
+      sourceInstanceId: srcId,
+      repoOrigin: "github.com/acme/other-repo",
+      instanceType: "default",
+      region: "us-west",
+      channel: "stable",
+      baseTemplateVersion: "ade@170",
+      diskGb: 8,
+      now: jobClock,
+    });
+    expect(qCancel.queued).toBe(true);
+    const delRes = await reqWithWait(OWNER_A, "DELETE", `${CLOUD_PATHS.snapshots}/${qCancel.snapshotId}`);
+    expect(delRes.status).toBe(200);
+    await runCloudJobs(h.env, { ...h.jobDeps, clock: () => jobClock + 60_000 });
+    expect(sentryCaptureMessageMock).not.toHaveBeenCalled();
+
+    // 5. Warm snapshot launch -> ade_cloud_action carries cloud_snapshot: "warm".
+    h.exec(
+      `insert into cloud_repo_snapshots (
+        id, user_id, repo_key, setup_fingerprint, instance_type, region, channel,
+        snapshot_name, revision, base_template_version, commit_sha, lockfile_fingerprint,
+        disk_gb, size_bytes, status, last_used_at, created_at, updated_at
+      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      "snap_warm_ph",
+      OWNER_B,
+      "github.com/acme/webapp",
+      "",
+      "default",
+      "us-west",
+      "stable",
+      "ade-rs-cccccccccccccccccccccccc",
+      1,
+      "ade@170",
+      "1111111111111111111111111111111111111111",
+      "2222222222222222222222222222222222222222222222222222222222222222",
+      8,
+      1_500_000_000,
+      "ready",
+      jobClock,
+      jobClock,
+      jobClock,
+    );
+    h.state.posthogEvents.length = 0;
+    const warmRes = await reqWithWait(OWNER_B, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222212"));
+    expect(warmRes.status).toBe(201);
+    await Promise.all(pendingAnalytics.splice(0));
+    expect(h.state.posthogEvents.some((e) =>
+      e.event === "ade_cloud_action" && (e.properties as Record<string, unknown>)?.cloud_snapshot === "warm",
+    )).toBe(true);
+  });
+
+  it("adopts an existing ade_snapshot_fork on wait retry with attempts===0 and cleans up tagged forks + alerts Sentry on fork_timeout", async () => {
+    const h = await setupHarness();
+    const launchRes = await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222221"));
+    expect(launchRes.status).toBe(201);
+    const srcId = (await launchRes.json() as CloudLaunchRecord).instanceId!;
+
+    let jobClock = NOW;
+    let sentryClock = Date.now() + 8 * 60 * 60_000;
+    vi.spyOn(Date, "now").mockImplementation(() => sentryClock);
+
+    // 1. First stepFork times out (504) AFTER Agent 37 actually created the fork in `provisioning` state.
+    // `wait` keeps `attempts === 0`. Next tick MUST adopt that fork instead of calling forkInstance again!
+    h.state.timeoutForkOnceAndCreateStatus = "provisioning";
+    const queued = await enqueueRepoSnapshotBuild(h.env, {
+      userId: OWNER_A,
+      sourceInstanceId: srcId,
+      repoOrigin: "github.com/acme/webapp",
+      instanceType: "default",
+      region: "us-west",
+      channel: "stable",
+      baseTemplateVersion: "ade@170",
+      diskGb: 12,
+      now: jobClock,
+    });
+    expect(queued.queued).toBe(true);
+
+    // Tick 1: forkInstance creates fork (provisioning) then returns 504 -> stepFork waits with attempts === 0.
+    await runCloudJobs(h.env, { ...h.jobDeps, clock: () => jobClock });
+    expect(h.state.forks).toHaveLength(1);
+    const createdForkId = h.state.forks[0]!.id;
+    const jobAfterWait = h.rows("select step, attempts from cloud_jobs where job_id = ?", queued.jobId)[0];
+    expect(jobAfterWait).toEqual({ step: "fork", attempts: 0 });
+
+    // Tick 2 (after 15s wait, still attempts===0): adopts provisioning fork, persists fork_instance_id, transitions to wait_fork.
+    jobClock += 20_000;
+    await runCloudJobs(h.env, { ...h.jobDeps, clock: () => jobClock });
+    expect(h.state.forks).toHaveLength(1);
+    const snapRowAfterAdopt = h.rows("select fork_instance_id from cloud_repo_snapshots where id = ?", queued.snapshotId)[0];
+    expect(snapRowAfterAdopt?.fork_instance_id).toBe(createdForkId);
+    const jobAfterAdopt = h.rows("select step from cloud_jobs where job_id = ?", queued.jobId)[0];
+    expect(jobAfterAdopt?.step).toBe("wait_fork");
+
+    // Mark adopted fork running and drive remaining steps to ready -> zero duplicate forks created!
+    h.state.instances.get(createdForkId)!.status = "running";
+    for (let i = 0; i < 6; i += 1) {
+      jobClock += 60_000;
+      if (i === 3) {
+        for (const tpl of h.state.templates.values()) tpl.status = "ready";
+      }
+      await runCloudJobs(h.env, { ...h.jobDeps, clock: () => jobClock });
+    }
+    expect(h.state.forks).toHaveLength(1);
+    expect(h.state.deletedInstances).toContain(createdForkId);
+    expect(h.rows("select status from cloud_repo_snapshots where id = ?", queued.snapshotId)[0]?.status).toBe("ready");
+
+    // 2. When stepFork hits fork_timeout past FORK_READY_MAX_MS, it alerts Sentry AND sweeps any tagged orphan forks.
+    jobClock += 2 * 60 * 60_000;
+    sentryClock += 2 * 60 * 60_000;
+    sentryCaptureMessageMock.mockClear();
+    h.state.failAllForks = true;
+    const timedOut = await enqueueRepoSnapshotBuild(h.env, {
+      userId: OWNER_A,
+      sourceInstanceId: srcId,
+      repoOrigin: "github.com/acme/timeout-repo",
+      instanceType: "default",
+      region: "us-west",
+      channel: "stable",
+      baseTemplateVersion: "ade@170",
+      diskGb: 12,
+      now: jobClock,
+    });
+    expect(timedOut.queued).toBe(true);
+
+    // Tick 1 fails with 504 -> waits. Then forkInstance creates a fork and times out past FORK_READY_MAX_MS.
+    await runCloudJobs(h.env, { ...h.jobDeps, clock: () => jobClock });
+    h.state.failAllForks = false;
+    h.state.timeoutForkOnceAndCreateStatus = "running";
+    jobClock += 6 * 60_000;
+    await runCloudJobs(h.env, { ...h.jobDeps, clock: () => jobClock });
+    const leakedForkId = h.state.forks.at(-1)!.id;
+    expect(h.state.deletedInstances).toContain(leakedForkId);
+    expect(h.state.instances.has(leakedForkId)).toBe(false);
+    expect(sentryCaptureMessageMock).toHaveBeenCalledWith(
+      "cloud.repo_snapshot_step_failed",
+      expect.objectContaining({
+        tags: expect.objectContaining({ area: "cloud", failure_step: "fork", failure_code: "fork_timeout" }),
+      }),
+    );
+  });
 });

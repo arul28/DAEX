@@ -153,7 +153,10 @@
         "files_compressed",
         "count_bucket",
         "refusal_code",
-        "failure_kind"
+        "failure_kind",
+        "hot_spare",
+        "background_setup",
+        "cloud_snapshot"
       ]
     },
     {
@@ -859,7 +862,8 @@
         "origin",
         "tier",
         "refusal",
-        "refused_action"
+        "refused_action",
+        "cloud_snapshot"
       ]
     },
     {

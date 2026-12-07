@@ -59,7 +59,12 @@ import { createQueuedMessageDelivery, type QueuedDeliveryState } from "./chatLau
 import { cloudLaneRestoreInstalled, prepareCloudLaneBranch, restoreCloudLaneWork } from "../lanes/cloudLaneRestoreHook";
 import { createLaneSetupTranscriptCard, type LaneSetupCardState } from "./chatLaunchTranscriptCard";
 import { isDiskFullText, isLaneSetupOutOfMemoryText, LANE_SETUP_NO_ROOM_TO_SAVE_ERROR } from "../../../shared/types/storage";
-import { cloudAutoSizeSentence } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_SNAPSHOT_ENV, cloudAutoSizeSentence } from "../../../../../account-directory/src/cloud/contract";
+import type {
+  BackgroundSetupAnalyticsValue,
+  CloudSnapshotAnalyticsValue,
+  HotSpareAnalyticsValue,
+} from "../analytics/productAnalyticsPolicy";
 import { buildBranchNamingDirective, planBranchVars, type BranchVarsPlan } from "../lanes/laneBranchVarResolver";
 import { BRAND } from "../../../shared/brand";
 
@@ -251,7 +256,15 @@ export type ChatLaunchServiceDeps = {
    * A launch reached an outcome (once per outcome per launch in this process).
    * Product analytics hangs off this; the service itself stays analytics-free.
    */
-  onOutcome?: (args: { outcome: "completed" | "cancelled" | "failed"; provider: string | null }) => void;
+  onOutcome?: (args: {
+    outcome: "completed" | "cancelled" | "failed";
+    provider: string | null;
+    hotSpare: HotSpareAnalyticsValue;
+    backgroundSetup: BackgroundSetupAnalyticsValue;
+    cloudSnapshot: CloudSnapshotAnalyticsValue;
+  }) => void;
+  /** Override cloud snapshot state for unit tests; defaults from `ADE_CLOUD_INSTANCE_ID` / `ADE_CLOUD_SNAPSHOT_USED`. */
+  cloudSnapshotState?: () => CloudSnapshotAnalyticsValue;
   emit: (event: ChatLaunchEvent) => void;
   now?: () => Date;
   /** How long a finished launch stays readable before it is dropped. */
@@ -486,7 +499,12 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     runtime.expiryTimer.unref?.();
   };
 
-  /** Outcomes already handed to analytics, per launch (seeded from reloaded records). */
+function defaultCloudSnapshotState(): CloudSnapshotAnalyticsValue {
+  if (!process.env.ADE_CLOUD_INSTANCE_ID?.trim()) return "none";
+  return process.env[CLOUD_SNAPSHOT_ENV.used] === "1" ? "warm" : "cold";
+}
+
+/** Outcomes already handed to analytics, per launch (seeded from reloaded records). */
   const reportedOutcomes = new Map<string, ChatLaunchPhase>();
   const reportOutcome = (record: LaunchRecord): void => {
     const phase = record.snapshot.phase;
@@ -495,7 +513,13 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     if (reportedOutcomes.get(launchId) === phase) return;
     reportedOutcomes.set(launchId, phase);
     try {
-      deps.onOutcome?.({ outcome: phase, provider: record.provider });
+      deps.onOutcome?.({
+        outcome: phase,
+        provider: record.provider,
+        hotSpare: record.hotSpare ?? "off",
+        backgroundSetup: record.backgroundSetup ?? "none",
+        cloudSnapshot: deps.cloudSnapshotState?.() ?? defaultCloudSnapshotState(),
+      });
     } catch (error) {
       logger.warn("chat_launch.outcome_hook_failed", { launchId, error: getErrorMessage(error) });
     }
@@ -814,12 +838,16 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       laneId: record.snapshot.laneId,
       signal: runtime.abort.signal,
       onCheckoutProgress,
+      onHotSpareOutcome: (outcome) => {
+        record.hotSpare = outcome;
+      },
     };
     const config = record.laneConfig;
     let lane: LaneSummary;
     let branchNote: string | null = null;
     let mainNotes: Promise<string[]> = Promise.resolve([]);
     if (config?.mode === "existing") {
+      record.hotSpare = "off";
       if (!config.branchRef) throw new Error("Importing a branch needs a branch ref.");
       if (!deps.laneService.importBranch) throw new Error("This runtime cannot import an existing branch.");
       // ADE Cloud: a branch never pushed comes from the lane's backup, and is then not published.
@@ -1053,6 +1081,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     logger.info("chat_launch.environment_background", { launchId, backgroundSteps: background });
     // Start now's path: the agent starts, failures read as warnings, and no
     // disk grow restarts the computer under the running agent.
+    if (!record.startNowRequested) record.backgroundSetup = "steps";
     record.startNowRequested = true;
     publish(record);
     runtime.startNow?.();
@@ -1761,7 +1790,10 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     // A new attempt: no mark from the last one (a grow during it starts its own count at 0).
     record.roomMark = null;
     for (const stage of record.snapshot.stages) {
-      if (stage.status === "failed") setStage(record, stage.id, "pending");
+      if (stage.status === "failed") {
+        setStage(record, stage.id, "pending");
+        if (stage.id === "environment") record.backgroundSetup = undefined;
+      }
     }
     if (record.snapshot.kind === "cli" && record.snapshot.laneCreated) {
       // The lane is fine; hand the CLI start back to the launching client.
@@ -1794,6 +1826,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     const environment = stageOf(record, "environment");
     if (!record.snapshot.laneCreated || !environment) return cloneSnapshot(record.snapshot);
     record.startNowRequested = true;
+    if (record.backgroundSetup !== "steps") record.backgroundSetup = "start_now";
     const runtime = runtimeFor(record.snapshot.launchId);
     if (runtime.growInFlight && record.snapshot.phase === "running") {
       // The disk is growing, and the grow restarts the computer: an agent

@@ -30,6 +30,8 @@ export type CloudRefusal =
   | "owner_limit"
   | "over_plan_limits";
 
+export type CloudSnapshotMode = "warm" | "cold_queued" | "cold" | "none";
+
 export type CloudActionEvent = {
   action: CloudAction;
   plan: CloudPlanId;
@@ -39,6 +41,8 @@ export type CloudActionEvent = {
   refusal?: CloudRefusal;
   /** What was refused. */
   refusedAction?: CloudRefusedAction;
+  /** Closed per-repo warm snapshot mode on computer creates (`warm` | `cold_queued` | `cold` | `none`). */
+  cloudSnapshot?: CloudSnapshotMode;
 };
 
 export type CloudRefusedAction = "create" | "move" | "copy" | "tier_change" | "grow" | "wake";
@@ -99,6 +103,7 @@ export function captureCloudAction(env: CloudEnv, waitUntil: CloudWaitUntil, use
         ...(event.tier ? { tier: event.tier } : {}),
         ...(event.refusal ? { refusal: event.refusal } : {}),
         ...(event.refusedAction ? { refused_action: event.refusedAction } : {}),
+        ...(event.cloudSnapshot ? { cloud_snapshot: event.cloudSnapshot } : {}),
         $geoip_disable: true,
       },
     });
@@ -108,7 +113,7 @@ export function captureCloudAction(env: CloudEnv, waitUntil: CloudWaitUntil, use
 /** One request's analytics: who, which plan, from where, about what. */
 export type CloudActionTracker = {
   /** Records an action that happened. */
-  track: (event: Pick<CloudActionEvent, "action" | "tier">) => void;
+  track: (event: Pick<CloudActionEvent, "action" | "tier" | "cloudSnapshot">) => void;
   /** Records a refusal of `refusedAction` and hands its response back to return. */
   refuse: <T>(refused: { response: T; refusal: CloudRefusal }) => T;
 };

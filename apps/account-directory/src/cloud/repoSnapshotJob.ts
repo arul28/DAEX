@@ -112,6 +112,29 @@ function withFacts(job: JobRow, patch: Partial<SnapshotJobFacts>): string {
   return JSON.stringify({ ...factsOf(job), ...patch });
 }
 
+function scrubFailureCode(exitCode: number): string {
+  if (exitCode === 4) return "missing_snapshot_hold";
+  if (exitCode === 3) return "gate_failed";
+  if (exitCode === 5) return "no_repo_found";
+  if (exitCode === 6) return "git_scrub_failed";
+  if (exitCode === 7) return "restore_failed";
+  return "scrub_error";
+}
+
+function providerErrorCode(error: unknown, fallback: string): string {
+  return error instanceof CloudProviderError ? error.code : fallback;
+}
+
+function failSnapshotStep(snapshotId: string, step: string, code: string, error: string): StepResult {
+  reportCloudFailure("cloud.repo_snapshot_step_failed", {
+    snapshotId,
+    step,
+    code,
+    message: error.slice(0, 200),
+  });
+  return { kind: "fail", error, code };
+}
+
 /** Deletes a temporary snapshot fork on Agent 37. Treats `not_found` as already deleted. */
 export async function deleteTemporaryFork(
   provider: Pick<CloudProvider, "deleteInstance">,
@@ -123,14 +146,66 @@ export async function deleteTemporaryFork(
     return true;
   } catch (error) {
     if (error instanceof CloudProviderError && error.code === "not_found") return true;
-    logCloud("cloud.repo_snapshot_fork_delete_failed", {
+    reportCloudFailure("cloud.repo_snapshot_fork_delete_failed", {
       snapshotId: meta.snapshotId,
       forkId,
       reason: meta.reason,
-      error: error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200),
+      code: providerErrorCode(error, "delete_failed"),
+      message: error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200),
     });
     return false;
   }
+}
+
+/** Finds all non-deleted temporary forks tagged for `snapshotId` in this deployment environment. */
+async function findTaggedSnapshotForks(
+  env: CloudEnv,
+  provider: Pick<CloudProvider, "listInstances">,
+  snapshotId: string,
+): Promise<Awaited<ReturnType<CloudProvider["listInstances"]>>> {
+  const deployEnv = cloudEnvironmentOf(env);
+  const existing = await provider.listInstances();
+  return existing.filter((inst) =>
+    inst.metadata.ade_snapshot_fork === "1"
+    && inst.metadata.ade_snapshot_id === snapshotId
+    && (inst.metadata[CLOUD_ENV_METADATA] ?? "production") === deployEnv
+    && inst.status !== "deleting" && inst.status !== "deleted",
+  );
+}
+
+/**
+ * Deletes every temporary fork associated with `snapshotId` (both an explicit
+ * `knownForkId` and any provider-side fork tagged `ade_snapshot_id === snapshotId`).
+ * Returns false if scanning or any deletion fails so callers can retry cleanup.
+ */
+async function deleteAllSnapshotForks(
+  env: CloudEnv,
+  provider: Pick<CloudProvider, "listInstances" | "deleteInstance">,
+  snapshotId: string,
+  reason: string,
+  knownForkId?: string | null,
+): Promise<boolean> {
+  const forkIds = new Set<string>();
+  if (knownForkId) forkIds.add(knownForkId);
+  let scanOk = true;
+  try {
+    const tagged = await findTaggedSnapshotForks(env, provider, snapshotId);
+    for (const inst of tagged) forkIds.add(inst.id);
+  } catch (error) {
+    scanOk = false;
+    reportCloudFailure("cloud.repo_snapshot_fork_cleanup_scan_failed", {
+      snapshotId,
+      reason,
+      code: providerErrorCode(error, "scan_failed"),
+      message: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
+    });
+  }
+  let allDeleted = scanOk;
+  for (const forkId of forkIds) {
+    const deleted = await deleteTemporaryFork(provider, forkId, { snapshotId, reason });
+    if (!deleted) allDeleted = false;
+  }
+  return allDeleted;
 }
 
 async function stepFork(env: CloudEnv, job: JobRow, ctx: JobContext, params: SnapshotJobParams): Promise<StepResult> {
@@ -142,30 +217,49 @@ async function stepFork(env: CloudEnv, job: JobRow, ctx: JobContext, params: Sna
   const row = await env.DB.prepare("select status, build_job_id from cloud_repo_snapshots where id = ? and user_id = ?")
     .bind(params.snapshotId, job.user_id).first<{ status: string; build_job_id: string | null }>();
   if (!row || row.status === "deleting" || (row.build_job_id && row.build_job_id !== job.job_id)) {
+    if (!row || row.status === "deleting") {
+      await deleteAllSnapshotForks(env, ctx.provider, params.snapshotId, "aborted_deleted_before_fork");
+    }
     return { kind: "end", patch: { state: "done", message: "Snapshot build superseded or deleted." } };
   }
 
-  // On retry (e.g. if a previous Worker died mid-forkInstance), adopt an existing fork tagged for this snapshot instead of leaking a second one.
+  // Always check for an existing fork tagged for this snapshot before calling forkInstance.
+  // A previous wait retry (which does NOT increment job.attempts) or Worker isolate death
+  // mid-forkInstance can leave a live fork on Agent 37; adopting it makes stepFork idempotent.
   const deployEnv = cloudEnvironmentOf(env);
   let fork = null as Awaited<ReturnType<CloudProvider["forkInstance"]>> | null;
-  if (job.attempts > 0) {
-    try {
-      const existing = await ctx.provider.listInstances();
-      fork = existing.find((inst) =>
-        inst.metadata.ade_snapshot_fork === "1"
-        && inst.metadata.ade_snapshot_id === params.snapshotId
-        && (inst.metadata[CLOUD_ENV_METADATA] ?? "production") === deployEnv
-        && inst.status !== "deleting" && inst.status !== "deleted",
-      ) ?? null;
-      if (fork) {
-        logCloud("cloud.repo_snapshot_fork_adopted", { snapshotId: params.snapshotId, forkId: fork.id });
-      }
-    } catch (error) {
-      logCloud("cloud.repo_snapshot_fork_adopt_scan_failed", {
+  try {
+    const matches = await findTaggedSnapshotForks(env, ctx.provider, params.snapshotId);
+    fork = matches.find((inst) => inst.status === "running")
+      ?? matches.find((inst) => inst.status !== "error" && inst.status !== "failed")
+      ?? matches[0]
+      ?? null;
+    if (fork) {
+      logCloud("cloud.repo_snapshot_fork_adopted", {
         snapshotId: params.snapshotId,
-        error: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
+        forkId: fork.id,
+        status: fork.status,
+        duplicates: Math.max(0, matches.length - 1),
       });
+      for (const extra of matches) {
+        if (extra.id !== fork.id) {
+          await deleteTemporaryFork(ctx.provider, extra.id, {
+            snapshotId: params.snapshotId,
+            reason: "duplicate_fork_cleanup",
+          });
+        }
+      }
     }
+  } catch (error) {
+    logCloud("cloud.repo_snapshot_fork_adopt_scan_failed", {
+      snapshotId: params.snapshotId,
+      error: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
+    });
+    if (ctx.now - (job.step_started_at ?? job.created_at) > FORK_READY_MAX_MS) {
+      await deleteAllSnapshotForks(env, ctx.provider, params.snapshotId, "fork_timeout");
+      return failSnapshotStep(params.snapshotId, "fork", "fork_timeout", "Timed out creating temporary fork for snapshot.");
+    }
+    return { kind: "wait", delayMs: 15_000 };
   }
 
   if (!fork) {
@@ -181,10 +275,19 @@ async function stepFork(env: CloudEnv, job: JobRow, ctx: JobContext, params: Sna
       });
     } catch (error) {
       if (error instanceof CloudProviderError && (error.code === "not_found" || error.code === "invalid_request")) {
-        return { kind: "fail", error: `Source computer unavailable for snapshot fork (${error.code}).`, code: error.code };
+        if (error.code === "not_found") {
+          const sourceRow = await env.DB.prepare("select deleted_at from cloud_computers where instance_id = ? and user_id = ?")
+            .bind(params.sourceInstanceId, job.user_id).first<{ deleted_at: number | null }>();
+          if (!sourceRow || sourceRow.deleted_at != null) {
+            return { kind: "fail", error: "Source computer was deleted before snapshot fork.", code: "source_deleted", refused: true };
+          }
+        }
+        await deleteAllSnapshotForks(env, ctx.provider, params.snapshotId, "fork_failed");
+        return failSnapshotStep(params.snapshotId, "fork", error.code, `Source computer unavailable for snapshot fork (${error.code}).`);
       }
       if (ctx.now - (job.step_started_at ?? job.created_at) > FORK_READY_MAX_MS) {
-        return { kind: "fail", error: "Timed out creating temporary fork for snapshot.", code: "fork_timeout" };
+        await deleteAllSnapshotForks(env, ctx.provider, params.snapshotId, "fork_timeout");
+        return failSnapshotStep(params.snapshotId, "fork", "fork_timeout", "Timed out creating temporary fork for snapshot.");
       }
       return { kind: "wait", delayMs: 15_000 };
     }
@@ -211,9 +314,9 @@ async function stepFork(env: CloudEnv, job: JobRow, ctx: JobContext, params: Sna
 
 async function stepWaitFork(job: JobRow, ctx: JobContext, params: SnapshotJobParams): Promise<StepResult> {
   const forkId = factsOf(job).forkId;
-  if (!forkId) return { kind: "fail", error: "Temporary fork ID missing.", code: "missing_fork" };
+  if (!forkId) return failSnapshotStep(params.snapshotId, "wait_fork", "missing_fork", "Temporary fork ID missing.");
   if (ctx.now - (job.step_started_at ?? job.created_at) > FORK_READY_MAX_MS) {
-    return { kind: "fail", error: "Temporary snapshot fork did not become running in time.", code: "fork_timeout" };
+    return failSnapshotStep(params.snapshotId, "wait_fork", "fork_timeout", "Temporary snapshot fork did not become running in time.");
   }
   try {
     const inst = await ctx.provider.getInstance(forkId);
@@ -230,12 +333,12 @@ async function stepWaitFork(job: JobRow, ctx: JobContext, params: SnapshotJobPar
       };
     }
     if (inst.status === "error" || inst.status === "failed" || inst.status === "deleted") {
-      return { kind: "fail", error: `Temporary fork entered ${inst.status}.`, code: "fork_failed" };
+      return failSnapshotStep(params.snapshotId, "wait_fork", "fork_failed", `Temporary fork entered ${inst.status}.`);
     }
     return { kind: "wait", delayMs: FORK_READY_POLL_MS };
   } catch (error) {
     if (error instanceof CloudProviderError && error.code === "not_found") {
-      return { kind: "fail", error: "Temporary snapshot fork disappeared.", code: "fork_missing" };
+      return failSnapshotStep(params.snapshotId, "wait_fork", "fork_missing", "Temporary snapshot fork disappeared.");
     }
     return { kind: "wait", delayMs: FORK_READY_POLL_MS };
   }
@@ -243,7 +346,7 @@ async function stepWaitFork(job: JobRow, ctx: JobContext, params: SnapshotJobPar
 
 async function stepScrub(job: JobRow, ctx: JobContext, params: SnapshotJobParams): Promise<StepResult> {
   const forkId = factsOf(job).forkId;
-  if (!forkId) return { kind: "fail", error: "Temporary fork ID missing before scrub.", code: "missing_fork" };
+  if (!forkId) return failSnapshotStep(params.snapshotId, "scrub", "missing_fork", "Temporary fork ID missing before scrub.");
 
   const script = buildSnapshotScrubScript();
   let execResult;
@@ -251,24 +354,27 @@ async function stepScrub(job: JobRow, ctx: JobContext, params: SnapshotJobParams
     execResult = await ctx.provider.exec(forkId, script, SCRUB_EXEC_TIMEOUT_MS);
   } catch (error) {
     if (error instanceof CloudProviderError && error.code === "not_found") {
-      return { kind: "fail", error: "Temporary snapshot fork vanished during scrub.", code: "fork_missing" };
+      return failSnapshotStep(params.snapshotId, "scrub", "fork_missing", "Temporary snapshot fork vanished during scrub.");
     }
-    return {
-      kind: "fail",
-      error: `Scrub execution failed: ${error instanceof Error ? error.message.slice(0, 180) : "unknown"}`,
-      code: "scrub_exec_failed",
-    };
+    return failSnapshotStep(
+      params.snapshotId,
+      "scrub",
+      "scrub_exec_failed",
+      `Scrub execution failed: ${error instanceof Error ? error.message.slice(0, 180) : "unknown"}`,
+    );
   }
 
   const parsed = parseSnapshotScrubResult(execResult);
   if (!parsed.gateOk) {
-    logCloud("cloud.repo_snapshot_scrub_gate_failed", {
+    const code = scrubFailureCode(execResult.exitCode);
+    reportCloudFailure("cloud.repo_snapshot_scrub_gate_failed", {
       snapshotId: params.snapshotId,
       forkId,
+      code,
       exitCode: execResult.exitCode,
-      reason: parsed.reason,
+      detail: parsed.reason,
     });
-    return { kind: "fail", error: parsed.reason ?? "Clean-room verification gate failed.", code: "scrub_gate_failed" };
+    return { kind: "fail", error: parsed.reason ?? "Clean-room verification gate failed.", code };
   }
 
   logCloud("cloud.repo_snapshot_scrub_ok", {
@@ -296,7 +402,7 @@ async function stepScrub(job: JobRow, ctx: JobContext, params: SnapshotJobParams
 async function stepSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, params: SnapshotJobParams): Promise<StepResult> {
   const facts = factsOf(job);
   const forkId = facts.forkId;
-  if (!forkId) return { kind: "fail", error: "Temporary fork ID missing before snapshot.", code: "missing_fork" };
+  if (!forkId) return failSnapshotStep(params.snapshotId, "snapshot", "missing_fork", "Temporary fork ID missing before snapshot.");
 
   const current = await env.DB.prepare("select status, revision, build_job_id from cloud_repo_snapshots where id = ? and user_id = ?")
     .bind(params.snapshotId, job.user_id).first<{ status: string; revision: number; build_job_id: string | null }>();
@@ -342,7 +448,11 @@ async function stepSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, params:
   } catch (error) {
     await cleanupFork("snapshot_failed");
     const message = error instanceof Error ? error.message.slice(0, 200) : "Snapshot API call failed.";
-    reportCloudFailure("cloud.repo_snapshot_create_failed", { snapshotId: params.snapshotId, error: message });
+    reportCloudFailure("cloud.repo_snapshot_create_failed", {
+      snapshotId: params.snapshotId,
+      code: providerErrorCode(error, "snapshot_create_failed"),
+      message,
+    });
     return { kind: "fail", error: message, code: "snapshot_create_failed" };
   }
 
@@ -352,9 +462,10 @@ async function stepSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, params:
     .bind(params.snapshotId, job.user_id).first<{ status: string; build_job_id: string | null }>();
   if (!afterPublish || afterPublish.status === "deleting" || afterPublish.build_job_id !== job.job_id) {
     await ctx.provider.deleteTemplate(params.snapshotName).catch((error) => {
-      logCloud("cloud.repo_snapshot_raced_delete_failed", {
+      reportCloudFailure("cloud.repo_snapshot_raced_delete_failed", {
         snapshotId: params.snapshotId,
-        error: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
+        code: providerErrorCode(error, "delete_failed"),
+        message: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
       });
     });
     await cleanupFork("aborted_deleted_after_publish");
@@ -442,7 +553,7 @@ async function stepPoll(env: CloudEnv, job: JobRow, ctx: JobContext, params: Sna
   const facts = factsOf(job);
   const started = facts.snapshotCreatedAt ?? job.step_started_at ?? job.created_at;
   if (ctx.now - started > SNAPSHOT_SAVING_MAX_MS) {
-    return { kind: "fail", error: "Timed out waiting for snapshot template to finish saving.", code: "snapshot_timeout" };
+    return failSnapshotStep(params.snapshotId, "poll", "snapshot_timeout", "Timed out waiting for snapshot template to finish saving.");
   }
 
   let tpl;
@@ -452,7 +563,7 @@ async function stepPoll(env: CloudEnv, job: JobRow, ctx: JobContext, params: Sna
     return { kind: "wait", delayMs: SNAPSHOT_POLL_RETRY_MS };
   }
   if (!tpl) {
-    return { kind: "fail", error: "Snapshot template disappeared while saving.", code: "snapshot_missing" };
+    return failSnapshotStep(params.snapshotId, "poll", "snapshot_missing", "Snapshot template disappeared while saving.");
   }
   if (tpl.status === "ready") {
     await env.DB.prepare(`
@@ -474,7 +585,7 @@ async function stepPoll(env: CloudEnv, job: JobRow, ctx: JobContext, params: Sna
     return { kind: "end", patch: { state: "done", message: "Warm repo snapshot ready." } };
   }
   if (tpl.status === "failed" || tpl.status === "error") {
-    return { kind: "fail", error: "Agent 37 reported snapshot build failed.", code: "snapshot_provider_failed" };
+    return failSnapshotStep(params.snapshotId, "poll", "snapshot_provider_failed", "Agent 37 reported snapshot build failed.");
   }
   return { kind: "wait", delayMs: SNAPSHOT_POLL_DELAY_MS };
 }
@@ -482,7 +593,7 @@ async function stepPoll(env: CloudEnv, job: JobRow, ctx: JobContext, params: Sna
 async function runRepoSnapshotStep(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<StepResult> {
   const params = paramsOf(job);
   if (!params) {
-    return { kind: "fail", error: "Snapshot job parameters are unreadable.", code: "bad_params" };
+    return failSnapshotStep(job.job_id, job.step, "bad_params", "Snapshot job parameters are unreadable.");
   }
   switch (job.step) {
     case "fork": return await stepFork(env, job, ctx, params);
@@ -490,7 +601,7 @@ async function runRepoSnapshotStep(env: CloudEnv, job: JobRow, ctx: JobContext):
     case "scrub": return await stepScrub(job, ctx, params);
     case "snapshot": return await stepSnapshot(env, job, ctx, params);
     case "poll": return await stepPoll(env, job, ctx, params);
-    default: return { kind: "fail", error: `Unknown snapshot job step "${job.step}".`, code: "unknown_step" };
+    default: return failSnapshotStep(params.snapshotId, job.step, "unknown_step", `Unknown snapshot job step "${job.step}".`);
   }
 }
 
@@ -502,13 +613,8 @@ async function undoRepoSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, why
     .bind(params.snapshotId, job.user_id).first<{ fork_instance_id: string | null; status: string }>();
 
   const forkId = facts.forkId ?? row?.fork_instance_id ?? null;
-  if (forkId) {
-    const deleted = await deleteTemporaryFork(ctx.provider, forkId, {
-      snapshotId: params.snapshotId,
-      reason: `undo_${why}`,
-    });
-    if (!deleted) return false;
-  }
+  const allDeleted = await deleteAllSnapshotForks(env, ctx.provider, params.snapshotId, `undo_${why}`, forkId);
+  if (!allDeleted) return false;
 
   if (row && row.status !== "deleting") {
     // Only preserve `ready` when the failure happened BEFORE stepSnapshot published a new revision.

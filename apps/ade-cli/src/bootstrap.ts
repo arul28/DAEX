@@ -4418,11 +4418,14 @@ export async function createAdeRuntime(args: {
         },
         ...(typeof args !== "string" && args.laneSetupDisk ? { environmentDisk: args.laneSetupDisk } : {}),
         emit: (event) => pushEvent("runtime", { type: "chat_launch_event", event }),
-        onOutcome: ({ outcome, provider }) => captureNewLaneLaunchAnalytics({
+        onOutcome: ({ outcome, provider, hotSpare, backgroundSetup, cloudSnapshot }) => captureNewLaneLaunchAnalytics({
           analytics: productAnalyticsService,
           surface: "api",
           outcome,
           provider,
+          hotSpare,
+          backgroundSetup,
+          cloudSnapshot,
         }),
       })
       : null;

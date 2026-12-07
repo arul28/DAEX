@@ -911,13 +911,16 @@ describe("chatLaunchService", () => {
     await vi.waitFor(() => expect(h.laneCreateOptions).toBeDefined());
     h.laneCreate.reject(new Error("fatal: invalid reference"));
     await h.waitFor((snapshot) => snapshot.phase === "failed");
-    (h.deps.laneService.create as ReturnType<typeof vi.fn>).mockResolvedValueOnce(laneSummary());
+    (h.deps.laneService.create as ReturnType<typeof vi.fn>).mockImplementationOnce(async (_args, options) => {
+      options?.onHotSpareOutcome?.("hit");
+      return laneSummary();
+    });
     await h.service.retry({ launchId: LAUNCH_ID });
     await h.waitFor((snapshot) => snapshot.phase === "completed");
     const outcomes = (h.deps.onOutcome as ReturnType<typeof vi.fn>).mock.calls.map(([args]) => args);
     expect(outcomes).toEqual([
-      { outcome: "failed", provider: "codex" },
-      { outcome: "completed", provider: "codex" },
+      { outcome: "failed", provider: "codex", hotSpare: "off", backgroundSetup: "none", cloudSnapshot: "none" },
+      { outcome: "completed", provider: "codex", hotSpare: "hit", backgroundSetup: "none", cloudSnapshot: "none" },
     ]);
   });
 

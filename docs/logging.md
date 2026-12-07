@@ -152,7 +152,11 @@ output, file contents and diffs, terminal output, clipboard, secrets.
 - Connection failures to another machine (`remote.connect_failed`,
   `remoteRuntime/remoteDialTelemetry.ts`), a provider going `auth-failed`, a
   resource-pressure episode (`machine.resource_pressure`,
-  `resourcePressureMonitor.ts`), a slow project open (`project.open_slow`).
+  `resourcePressureMonitor.ts`), a slow project open (`project.open_slow`), and
+  local hot-spare pool fallbacks/rejections (`lane.hot_spare.claim_fallback`,
+  `cow_clone_rejected_strict`, `cow_clone_failed_fallback`, `recycle_rejected`,
+  `warm_skipped_ineligible` via `forwardSignalToSentry`, carrying closed
+  `reason` and `platform` only).
 - Expected outcomes of an IPC call or brain action (`EXPECTED_OUTCOME_PATTERNS`,
   `EXPECTED_OUTCOME_CODES`), a failed agent `daex` call that is not a defect
   (`runtime_action.agent.<action>`), an IPC timeout that spanned a sleep, and
@@ -297,6 +301,15 @@ installation, under the existing `ade_feature_used` budget.
 provider family only, never the models, accounts, steps or chat. A one-hour
 dedupe key per action, outcome and provider allows at most one of each an
 hour, under the existing `ade_feature_used` daily budget.
+
+**Fast-path launch dimensions.** `ade_feature_used` for `chat` /
+`new_lane_launch` carries three closed-enum dimensions (zero extra events):
+`hot_spare` (`hit` | `miss` | `fallback` | `off`), `background_setup` (`steps` |
+`start_now` | `none`), and `cloud_snapshot` (`warm` | `cold_queued` | `cold` |
+`none`). `connections` / `cloud_lane_launch` and server-side `ade_cloud_action`
+(`action: "create"`) also carry `cloud_snapshot` (`warm` | `cold_queued` |
+`cold` | `none`) to measure warm per-repo snapshot hit rates without paths,
+repo names, or IDs.
 
 **Budgets.** Capture is lazy and batched, with a hard installation-wide budget
 of 200 events per UTC day (`DEFAULT_DAILY_BUDGET`), tighter per-event budgets

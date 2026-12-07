@@ -1269,7 +1269,14 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     ]);
     // A block that landed while the provider made it (a launch mid-create), an outside agent's work, its first message.
     await finishMadeComputer(env, provider, userId, instance, Date.now(), { hadAdFirstProof: Boolean(adPrice && !reservation.adPriceTaken) });
-    track({ action, tier: tierOf(size) });
+    const cloudSnapshot = usedSnapshot
+      ? "warm"
+      : extras.snapshotEligible
+        ? "cold_queued"
+        : size.type !== "mac" && !isMove
+          ? "cold"
+          : "none";
+    track({ action, tier: tierOf(size), ...(action === "create" ? { cloudSnapshot } : {}) });
     return { kind: "made", instance, answer: withUpdateFacts(instance, { channel, template_version: recordedTemplateVersion, update_state: null, updated_at: null, update_error: null, provider: size.type === "mac" ? "nomac" : null }, targets) };
   } catch (error) {
     if (providerMadeNothing(error)) await releasePending(env, reservation.pendingId);

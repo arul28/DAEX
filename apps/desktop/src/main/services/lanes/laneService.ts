@@ -1686,6 +1686,8 @@ export type LaneCreateRuntimeOptions = {
    * moved lane is not a new one.
    */
   origin?: LaneCreatedOrigin;
+  /** Closed hot-spare pool outcome for launch telemetry (`hit` | `miss` | `fallback` | `off`). */
+  onHotSpareOutcome?: (outcome: "hit" | "miss" | "fallback" | "off") => void;
 };
 
 export type LaneDeleteTeardownDeps = {
@@ -4623,6 +4625,7 @@ export function createLaneService({
         // cleanup below must not delete a branch this call never made.
         const createSignal = runtimeOptions.signal;
         let claimedFromHotSpare = false;
+        let hotSpareOutcome: "hit" | "miss" | "fallback" | "off" = "off";
         await runGitWorktreeMutation(async () => {
           // Also checked here: a call nested in another mutation skips the queue.
           if (createSignal?.aborted) throw new AdeExpectedError(LANE_CREATE_CANCEL_MESSAGE, "user");
@@ -4638,9 +4641,17 @@ export function createLaneService({
             });
             if (claim.hit) {
               claimedFromHotSpare = true;
+              hotSpareOutcome = "hit";
+              runtimeOptions.onHotSpareOutcome?.(hotSpareOutcome);
               return;
             }
+            hotSpareOutcome = claim.fallbackReason === "disabled"
+              ? "off"
+              : claim.fallbackReason === "pool-empty"
+                ? "miss"
+                : "fallback";
           }
+          runtimeOptions.onHotSpareOutcome?.(hotSpareOutcome);
           await runGitOrThrow(["worktree", "add", "-b", branchRef, worktreePath, args.startPoint], {
             cwd: projectRoot,
             ...TREE_WRITE_GIT_LIMITS,

@@ -19,7 +19,7 @@ import {
   type CloudJobDeps,
 } from "./jobs";
 import { isMacRow } from "./macProvider";
-import type { CloudProvider } from "./provider";
+import { CloudProviderError, type CloudProvider } from "./provider";
 import {
   REPO_SNAPSHOT_JOB_KIND,
   SNAPSHOT_SAVING_MAX_MS,
@@ -32,6 +32,7 @@ import {
   logCloud,
   ownedComputer,
   readSetting,
+  reportCloudFailure,
   type CloudEnv,
 } from "./store";
 import { LAUNCH_BOOT_MIN_BUILD, channelTemplate, readUpdateTargets } from "./updates";
@@ -472,7 +473,12 @@ export async function enqueueRepoSnapshotBuild(
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       if (!/unique|constraint/i.test(msg)) {
-        logCloud("cloud.repo_snapshot_insert_failed", { userId, repoKey, error: msg.slice(0, 160) });
+        reportCloudFailure("cloud.repo_snapshot_insert_failed", {
+          userId,
+          repoKey,
+          code: "insert_failed",
+          message: msg.slice(0, 160),
+        });
       }
       return { queued: false, reason: "concurrent_insert" };
     }
@@ -628,8 +634,9 @@ export async function sweepRepoSnapshots(
       }
     }
   } catch (error) {
-    logCloud("cloud.repo_snapshot_provider_orphan_scan_failed", {
-      error: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
+    reportCloudFailure("cloud.repo_snapshot_provider_orphan_scan_failed", {
+      code: error instanceof CloudProviderError ? error.code : "scan_failed",
+      message: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
     });
   }
 
@@ -681,9 +688,10 @@ export async function sweepRepoSnapshots(
         reconciled += 1;
       }
     } catch (error) {
-      logCloud("cloud.repo_snapshot_reconcile_failed", {
+      reportCloudFailure("cloud.repo_snapshot_reconcile_failed", {
         snapshotId: row.id,
-        error: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
+        code: error instanceof CloudProviderError ? error.code : "reconcile_failed",
+        message: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
       });
     }
   }

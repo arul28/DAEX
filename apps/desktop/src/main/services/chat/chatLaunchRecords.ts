@@ -33,6 +33,10 @@ export type ChatLaunchRecord = {
   startFetched?: boolean;
   messageSent: boolean;
   startNowRequested: boolean;
+  /** Closed hot-spare pool outcome for launch analytics (`hit` | `miss` | `fallback` | `off`). */
+  hotSpare?: "hit" | "miss" | "fallback" | "off";
+  /** Closed background-setup mode for launch analytics (`steps` | `start_now` | `none`). */
+  backgroundSetup?: "steps" | "start_now" | "none";
   /** A checkout already ran once, so a retry must first clear its leftovers. */
   checkoutAttempted: boolean;
   /**

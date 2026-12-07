@@ -3,7 +3,12 @@ import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const forwardSignalToSentryMock = vi.hoisted(() => vi.fn());
+vi.mock("../../../shared/sentry/logBridge", () => ({
+  forwardSignalToSentry: forwardSignalToSentryMock,
+}));
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import {
   buildDepTreeManifest,
@@ -1143,6 +1148,120 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
       fs.writeFileSync(metaPath, JSON.stringify(meta));
       const evictedIdle = await pool.recoverAndMaintain();
       expect(evictedIdle.evictedSpares).toBe(1);
+    }
+  });
+
+  it("alerts Sentry errors on unexpected rollback/recovery failures, keeps Windows EPERM at warn, and emits path-free fallback signals", async () => {
+    forwardSignalToSentryMock.mockClear();
+    const { repoRoot, worktreesDir, headSha } = initTestRepo("daex-sentry-obs-");
+    const logger = createLogger();
+
+    // 1. Unexpected mid-flight rollback -> logger.error + path-free claim_fallback signal.
+    const pool = createLaneHotSparePool({
+      projectRoot: repoRoot,
+      worktreesDir,
+      defaultBaseRef: "main",
+      logger,
+      defaultRacyWaitMs: 0,
+    });
+    const warmed = await pool.warmSpare({ baseSha: headSha, racyWaitMs: 0 });
+    expect(warmed.warmed).toBe(true);
+
+    const targetPath = path.join(worktreesDir, "secret-project-lane-001");
+    const unexpectedRollback = await pool.claimSpare({
+      laneId: "11111111-1111-4111-8111-111111111101",
+      branchRef: "daex/unexpected-rollback",
+      startPoint: headSha,
+      targetWorktreePath: targetPath,
+      branchPreexisted: false,
+      onClaimStep: (step) => {
+        if (step === "rewire_git_admin") {
+          throw new Error(`Corrupt admin at ${targetPath}`);
+        }
+      },
+    });
+    expect(unexpectedRollback.hit).toBe(false);
+    expect(logger.events.some((e: { level: string; event: string }) => e.level === "error" && e.event === "lane.hot_spare.claim_rollback")).toBe(true);
+    expect(forwardSignalToSentryMock).toHaveBeenCalledWith(
+      "lane.hot_spare.claim_fallback",
+      { reason: "claim-rollback", platform: process.platform },
+      "claim-rollback",
+    );
+
+    // 2. Expected Windows EPERM rename failure -> logger.warn (NEVER logger.error) + closed rename-in-use signal.
+    logger.events.length = 0;
+    forwardSignalToSentryMock.mockClear();
+    const winPool = createLaneHotSparePool({
+      projectRoot: repoRoot,
+      worktreesDir,
+      defaultBaseRef: "main",
+      logger,
+      platform: "win32",
+      renameSyncFn: () => {
+        const err = new Error(`EPERM on ${targetPath}`) as NodeJS.ErrnoException;
+        err.code = "EPERM";
+        throw err;
+      },
+      sleepFn: async () => {},
+      defaultRacyWaitMs: 0,
+    });
+    const warmedWin = await winPool.warmSpare({ baseSha: headSha, racyWaitMs: 0 });
+    expect(warmedWin.warmed).toBe(true);
+    const epermRollback = await winPool.claimSpare({
+      laneId: "11111111-1111-4111-8111-111111111102",
+      branchRef: "daex/win-eperm",
+      startPoint: headSha,
+      targetWorktreePath: path.join(worktreesDir, "secret-win-lane"),
+      branchPreexisted: false,
+    });
+    expect(epermRollback.hit).toBe(false);
+    expect(logger.events.some((e: { level: string; event: string }) => e.level === "warn" && e.event === "lane.hot_spare.claim_rollback")).toBe(true);
+    expect(logger.events.some((e: { level: string; event: string }) => e.level === "error" && e.event === "lane.hot_spare.claim_rollback")).toBe(false);
+    expect(forwardSignalToSentryMock).toHaveBeenCalledWith(
+      "lane.hot_spare.claim_fallback",
+      { reason: "rename-in-use", platform: "win32" },
+      "rename-in-use",
+    );
+
+    // 3. Unexpected startup recovery failure -> logger.error.
+    logger.events.length = 0;
+    fs.mkdirSync(pool.poolRoot, { recursive: true });
+    const failingRecoveryPool = createLaneHotSparePool({
+      projectRoot: repoRoot,
+      worktreesDir,
+      defaultBaseRef: "main",
+      logger,
+      getFreeDiskBytesFn: async () => {
+        throw new Error("statvfs unexpected failure");
+      },
+      initialWarmDelayMs: 60_000,
+    });
+    failingRecoveryPool.start();
+    await vi.waitFor(() => {
+      expect(logger.events.some((e: { level: string; event: string }) => e.level === "error" && e.event === "lane.hot_spare.startup_recovery_failed")).toBe(true);
+    });
+    failingRecoveryPool.stop();
+
+    // 4. Warm skipped ineligible emits path-free info signal.
+    forwardSignalToSentryMock.mockClear();
+    const hookDir = path.join(repoRoot, ".git", "hooks");
+    fs.mkdirSync(hookDir, { recursive: true });
+    fs.writeFileSync(path.join(hookDir, "post-checkout"), "#!/bin/sh\necho hi\n", { mode: 0o755 });
+    const ineligRes = await pool.warmSpare({ baseSha: headSha, racyWaitMs: 0 });
+    expect(ineligRes).toEqual({ warmed: false, reason: "post-checkout-hook" });
+    expect(forwardSignalToSentryMock).toHaveBeenCalledWith(
+      "lane.hot_spare.warm_skipped_ineligible",
+      { reason: "post-checkout-hook", platform: process.platform },
+      "post-checkout-hook",
+      "info",
+    );
+
+    // 5. Verify zero path/repo-name leakage across every emitted Sentry signal payload.
+    for (const call of forwardSignalToSentryMock.mock.calls) {
+      const serialized = JSON.stringify(call);
+      expect(serialized).not.toContain(repoRoot);
+      expect(serialized).not.toContain(worktreesDir);
+      expect(serialized).not.toContain("secret-project-lane");
     }
   });
 });
