@@ -14,11 +14,17 @@ function entryKey(e: AgentChatTranscriptEntry): string {
   return `${e.role}|${str(e.timestamp) ?? ""}|${(str(e.displayText) ?? str(e.text) ?? "").slice(0, 120)}`;
 }
 
-function entryNode(e: AgentChatTranscriptEntry): HTMLElement {
+/** A transcript entry's node; null for a reply that is only a workflow's own progress lines, which is left out. */
+function entryNode(e: AgentChatTranscriptEntry): HTMLElement | null {
   const text = str(e.displayText) ?? str(e.text) ?? "(empty)";
   if (e.role === "user") return h("div", { cls: "u" }, text);
-  // A workflow's own progress lines (`ship · iter 0/5 · POLL → DECIDE …`) are for the agent, not the person.
-  return mdBlocks(withoutInternalLines(text) || text, h("div", { cls: "a" }));
+  // `ship · iter 0/5 · POLL → DECIDE …` lines are for the agent, not the person.
+  const shown = withoutInternalLines(text);
+  return shown ? mdBlocks(shown, h("div", { cls: "a" })) : null;
+}
+function appendEntry(parent: Node, e: AgentChatTranscriptEntry): void {
+  const node = entryNode(e);
+  if (node) parent.appendChild(node);
 }
 
 function syncScrollFades(el: HTMLElement): void {
@@ -97,7 +103,7 @@ export function viewChatRead(r: unknown, scope: Scope): HTMLElement {
   else if (hasEarlier) tx.appendChild(h("div", { cls: "eyebrow tx-note" }, "Earlier messages not shown"));
 
   const msgBox = h("div", { cls: "tx-msgs" });
-  for (const e of entries) msgBox.appendChild(entryNode(e));
+  for (const e of entries) appendEntry(msgBox, e);
   tx.appendChild(msgBox);
 
   const updateFades = () => syncScrollFades(tx);
@@ -165,7 +171,7 @@ export function viewChatRead(r: unknown, scope: Scope): HTMLElement {
         const frag = document.createDocumentFragment();
         for (const e of fresh) {
           seen.add(entryKey(e));
-          frag.appendChild(entryNode(e));
+          appendEntry(frag, e);
         }
         if (fresh.length) {
           msgBox.insertBefore(frag, msgBox.firstChild);
@@ -215,7 +221,7 @@ export function viewChatRead(r: unknown, scope: Scope): HTMLElement {
           msgBox.textContent = "";
           for (const e of freshEntries) {
             seen.add(entryKey(e));
-            msgBox.appendChild(entryNode(e));
+            appendEntry(msgBox, e);
           }
           shownCount = freshEntries.length;
           total = num(fresh.totalEntries) ?? shownCount;

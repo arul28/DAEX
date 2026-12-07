@@ -17,7 +17,7 @@
 import { phaseMeta, refreshChatMeta, type PhaseKind } from "./chatMeta";
 import { h, isObj, modelName, num, safeLink, str } from "./dom";
 import { drill, goBack, scoped, state } from "./frame";
-import { canCallTools, openLink, reportSize } from "./host";
+import { callResult, callTool, canCallTools, openLink, reportSize, resultText } from "./host";
 import type { ChatStatusResult, ChatWaitResult, Scope, SendResult, StartResult } from "./types";
 
 /** A duration as a person says it: "45 sec", "9 min", "1 hr 12 min". */
@@ -43,6 +43,10 @@ type Run = {
   ask: string | null;
   /** Says why, in place of the usual sentence (a launch that failed). */
   note?: string | null;
+  /** The launch to follow while its lane is being made (phase `setting_up`). */
+  launchId?: string | null;
+  /** Idle but not finished: a message waits in its queue, or it paused at a usage limit. */
+  waiting?: boolean;
 };
 
 function modelOf(src: { modelLabel?: unknown; model?: unknown; modelId?: unknown }): string | null {
@@ -58,7 +62,42 @@ function fromStatus(st: Partial<ChatStatusResult>, prev: Run): Run {
     link: safeLink(st.link) ?? prev.link,
     model: modelOf(st) ?? prev.model,
     ask: isObj(st.ask) ? str(st.ask.title) ?? str(st.ask.description) : null,
+    note: prev.note,
+    launchId: prev.launchId,
+    waiting: (num(st.queuedMessageCount) ?? 0) > 0 || (isObj(st.usageLimitResume) && !!str(st.usageLimitResume.status)),
   };
+}
+
+/**
+ * The newest turn outcome in `chat_events` (turn_completed / turn_failed /
+ * turn_interrupted) at or after `since`, or null. `since` keeps an earlier
+ * turn's failure from being read as this one's.
+ */
+function lastTurnOutcome(result: unknown, since: number | null): "completed" | "failed" | "interrupted" | null {
+  const events = isObj(result) && Array.isArray(result.events) ? result.events.filter(isObj) : [];
+  let best: { seq: number; kind: string } | null = null;
+  for (const e of events) {
+    const kind = str(e.kind);
+    if (kind !== "turn_completed" && kind !== "turn_failed" && kind !== "turn_interrupted") continue;
+    const at = typeof e.at === "string" ? Date.parse(e.at) : NaN;
+    if (since !== null && Number.isFinite(at) && at < since) continue;
+    const seq = num(e.sequence) ?? 0;
+    if (!best || seq >= best.seq) best = { seq, kind };
+  }
+  if (!best) return null;
+  return best.kind === "turn_failed" ? "failed" : best.kind === "turn_interrupted" ? "interrupted" : "completed";
+}
+
+/** `daex chat launch-status <id> --json` through the run tool: the launch record, or null when unknown. */
+function launchRecord(text: string): Record<string, unknown> | null {
+  const start = text.indexOf("{");
+  if (start < 0) return null;
+  try {
+    const parsed: unknown = JSON.parse(text.slice(start, text.lastIndexOf("}") + 1));
+    if (!isObj(parsed)) return null;
+    const rec = isObj(parsed.result) ? parsed.result : parsed;
+    return str(rec.launchId) ? rec : null;
+  } catch { return null; }
 }
 
 /** How long to wait before the next check: often at first, then less often as the run gets older. */
@@ -101,7 +140,8 @@ function renderRow(scope: Scope, initial: Run, opts: RowOpts): HTMLElement {
     const info = phaseMeta(run.phase);
     const settling = info.kind === "done" && !sawActive && opts.justSent && Date.now() - watchStart < START_GRACE_MS;
     if (gaveUp && info.kind !== "done" && info.kind !== "needs" && info.kind !== "failed") return { kind: "other", tone: "" };
-    if (info.active || settling || run.phase === "setting_up") return opts.quietWhileWorking ? null : { kind: "active", tone: "info" };
+    const stillGoing = info.active || settling || run.phase === "setting_up" || (info.kind === "done" && run.waiting === true);
+    if (stillGoing) return opts.quietWhileWorking ? null : { kind: "active", tone: "info" };
     return { kind: info.kind, tone: info.tone };
   };
   /** Done or failed: nothing more will change, so the row stops checking. A row that needs the person keeps checking, so it moves on once they answer. */
@@ -158,22 +198,52 @@ function renderRow(scope: Scope, initial: Run, opts: RowOpts): HTMLElement {
     if (timer) clearTimeout(timer);
     timer = live && !gaveUp ? setTimeout(check, ms) : null;
   };
+  /** While the lane is being made: the launch says whether it failed, and which chat starts once it is done. */
+  const followLaunch = async () => {
+    const res = await callTool("daex", scoped(scope, { args: ["chat", "launch-status", run.launchId!, "--json"] }));
+    const rec = res && !res.isError ? launchRecord(resultText(res)) : null;
+    // Unknown or expired: the chat exists by now or never will; ask the chat itself.
+    if (!rec) { run = { ...run, phase: "running", launchId: null }; return; }
+    const phase = str(rec.phase);
+    const err = str(rec.error);
+    if (phase === "failed") run = { ...run, phase: "failed", note: "Could not start" + (err ? ": " + err : "") };
+    else if (phase === "cancelled") run = { ...run, phase: "cancelled", note: "Cancelled before it started" };
+    else if (phase === "completed") run = { ...run, phase: "running", launchId: null, sessionId: str(rec.sessionId) ?? run.sessionId };
+  };
+  /** The chat's own status; when it reads finished, the turn's real outcome (a failed or stopped turn also ends idle). */
+  let outcomeChecked = false;
+  const followChat = async () => {
+    const st = await refreshChatMeta(run.sessionId!, scope);
+    run = fromStatus(st, run);
+    if (phaseMeta(run.phase).active) {
+      sawActive = true;
+      outcomeChecked = false;
+      if (run.elapsedMs !== null) { ranMs = run.elapsedMs; ranAt = Date.now(); }
+      return;
+    }
+    if (ranMs !== null && ranAt) {
+      // It ended between two checks: count the gap up to this one.
+      ranMs += Date.now() - ranAt;
+      ranAt = 0;
+    }
+    const finished = phaseMeta(run.phase).kind === "done" && !run.waiting;
+    const settled = sawActive || !opts.justSent || Date.now() - watchStart >= START_GRACE_MS;
+    if (!finished || !settled || outcomeChecked) return;
+    outcomeChecked = true;
+    const events = await callResult<unknown>("chat_events", scoped(scope, { session: run.sessionId, limit: 20 }), "").catch(() => null);
+    // A row made for a job it saw start reads only that job's outcome; a drilled row reads the newest.
+    const outcome = lastTurnOutcome(events, opts.justSent ? watchStart - 5_000 : null);
+    if (outcome === "failed" || outcome === "interrupted") run = { ...run, phase: outcome };
+  };
+
   const check = () => {
     timer = null;
     if (!wrap.isConnected) { teardown(); return; }
     if (document.visibilityState === "hidden" || inFlight) return; // resumed on visibilitychange
     inFlight = true;
-    refreshChatMeta(run.sessionId!, scope).then((st) => {
+    const step = run.phase === "setting_up" && run.launchId ? followLaunch() : followChat();
+    step.then(() => {
       failures = 0;
-      run = fromStatus(st, run);
-      if (phaseMeta(run.phase).active) {
-        sawActive = true;
-        if (run.elapsedMs !== null) { ranMs = run.elapsedMs; ranAt = Date.now(); }
-      } else if (ranMs !== null && ranAt) {
-        // It ended between two checks: count the gap up to this one.
-        ranMs += Date.now() - ranAt;
-        ranAt = 0;
-      }
     }).catch(() => { failures += 1; }).finally(() => {
       inFlight = false;
       if (!wrap.isConnected) { teardown(); return; }
@@ -263,6 +333,7 @@ export function viewChatStart(r: unknown, scope: Scope, failed: (r: Partial<Star
     phase: str(s.phase) ?? "running",
     link: safeLink(s.link),
     model: modelOf(s),
+    launchId: str(s.launchId),
   }, { justSent: true, quietWhileWorking: true });
 }
 

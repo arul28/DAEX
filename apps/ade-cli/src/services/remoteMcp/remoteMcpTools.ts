@@ -1265,7 +1265,7 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       return { argv: [...argv, "--json"] };
     },
   },
-  // result: { sessionId, laneId, lane, branch?, startedFrom?: { ref, sha, notes? }, title,
+  // result: { sessionId, launchId? (while setting_up), laneId, lane, branch?, startedFrom?: { ref, sha, notes? }, title,
   //           phase: "running"|"setting_up"|"failed"|"cancelled", error?, link,
   //           model?, modelId?, reasoningEffort?, permissionMode?, claudePermissionMode?, fastMode?, instanceId?,
   //           instanceLabel? (the account), access? (with `provider`: plan|ask|auto-edit|full-auto|unknown), notify? }
@@ -1361,8 +1361,11 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       const access = chatAccess(session, text(input, "provider"));
       const modelLabel = chatModelLabel(session.model ?? session.modelId ?? text(input, "model"));
       const attached = attachedSummary(input);
+      // While the lane is still being made, the launch is what to follow (`chat launch-status`): its chat starts after.
+      const launchId = nonEmptyString(record.launchId) ?? nonEmptyString(launch.launchId);
       return {
         sessionId,
+        ...(launchId && phase === "setting_up" ? { launchId } : {}),
         laneId,
         lane: nonEmptyString(launch.laneName),
         ...(branch ? { branch } : {}),

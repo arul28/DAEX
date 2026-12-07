@@ -87,19 +87,20 @@ function inlineMd(el: HTMLElement, t: string): HTMLElement {
 
 /**
  * A workflow's own progress line, written for the agent running it, not for a
- * person: `ship · iter 0/5 · PR #3032 · POLL → DECIDE → FIX → MERGE · …`.
+ * person: `ship · iter 0/5 · PR #3032 · POLL → DECIDE → FIX → MERGE · …`. Only
+ * that shape (a skill name, then "iter N/M"), so ordinary prose with arrows or
+ * capitals stays.
  */
-const INTERNAL_LINE = [
-  /^[a-z][\w-]*\s+·\s+iter(ation)?\s+\d+\s*\/\s*\d+\b/i,
-  /\b[A-Z]{3,}(\s*(→|->)\s*[A-Z]{3,}){2,}\b/,
-];
-/** A reply as a person should read it: internal workflow lines removed, blank runs collapsed. */
+const INTERNAL_LINE = /^[a-z][\w-]*\s+·\s+iter(ation)?\s+\d+\s*\/\s*\d+\s*(·|$)/i;
+/** A reply as a person should read it: workflow progress lines removed (never inside code blocks), blank runs collapsed. */
 export function withoutInternalLines(text: string): string {
+  let inCode = false;
   return text
     .split("\n")
     .filter((line) => {
-      const bare = line.trim().replace(/^`+|`+$/g, "").trim();
-      return !INTERNAL_LINE.some((re) => re.test(bare));
+      if (/^\s*```/.test(line)) { inCode = !inCode; return true; }
+      if (inCode) return true;
+      return !INTERNAL_LINE.test(line.trim().replace(/^`+|`+$/g, "").trim());
     })
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")

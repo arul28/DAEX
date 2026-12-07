@@ -98,6 +98,8 @@ export type InboxItem = Omit<ChatInboxItem, "respond"> & { project?: { id: strin
 export type SendResult = { sessionId: string | null; delivery: string | null; routedAction: string | null; link: string | null };
 export type StartResult = {
   sessionId: string | null;
+  /** Present while the lane is still being made: follow it with `chat launch-status`. */
+  launchId?: string | null;
   laneId: string | null;
   lane: string | null;
   title: string | null;
