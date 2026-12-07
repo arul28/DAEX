@@ -59,7 +59,7 @@ import { createQueuedMessageDelivery, type QueuedDeliveryState } from "./chatLau
 import { cloudLaneRestoreInstalled, prepareCloudLaneBranch, restoreCloudLaneWork } from "../lanes/cloudLaneRestoreHook";
 import { createLaneSetupTranscriptCard, type LaneSetupCardState } from "./chatLaunchTranscriptCard";
 import { isDiskFullText, isLaneSetupOutOfMemoryText, LANE_SETUP_NO_ROOM_TO_SAVE_ERROR } from "../../../shared/types/storage";
-import { CLOUD_SNAPSHOT_ENV, cloudAutoSizeSentence } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_LAUNCH_ENV, CLOUD_SNAPSHOT_ENV, cloudAutoSizeSentence } from "../../../../../account-directory/src/cloud/contract";
 import type {
   BackgroundSetupAnalyticsValue,
   CloudSnapshotAnalyticsValue,
@@ -263,8 +263,8 @@ export type ChatLaunchServiceDeps = {
     backgroundSetup: BackgroundSetupAnalyticsValue;
     cloudSnapshot: CloudSnapshotAnalyticsValue;
   }) => void;
-  /** Override cloud snapshot state for unit tests; defaults from `ADE_CLOUD_INSTANCE_ID` / `ADE_CLOUD_SNAPSHOT_USED`. */
-  cloudSnapshotState?: () => CloudSnapshotAnalyticsValue;
+  /** Override cloud snapshot state for unit tests; defaults from `ADE_CLOUD_LAUNCH_ID` / `ADE_REPO_SNAPSHOT` for the matching cloud boot launch. */
+  cloudSnapshotState?: (launchId: string) => CloudSnapshotAnalyticsValue;
   emit: (event: ChatLaunchEvent) => void;
   now?: () => Date;
   /** How long a finished launch stays readable before it is dropped. */
@@ -499,12 +499,13 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     runtime.expiryTimer.unref?.();
   };
 
-function defaultCloudSnapshotState(): CloudSnapshotAnalyticsValue {
-  if (!process.env.ADE_CLOUD_INSTANCE_ID?.trim()) return "none";
-  return process.env[CLOUD_SNAPSHOT_ENV.used] === "1" ? "warm" : "cold";
-}
+  const defaultCloudSnapshotState = (launchId: string): CloudSnapshotAnalyticsValue => {
+    const bootLaunchId = process.env[CLOUD_LAUNCH_ENV.launchId]?.trim();
+    if (!bootLaunchId || bootLaunchId !== launchId) return "none";
+    return process.env[CLOUD_SNAPSHOT_ENV.used] === "1" ? "warm" : "cold";
+  };
 
-/** Outcomes already handed to analytics, per launch (seeded from reloaded records). */
+  /** Outcomes already handed to analytics, per launch (seeded from reloaded records). */
   const reportedOutcomes = new Map<string, ChatLaunchPhase>();
   const reportOutcome = (record: LaunchRecord): void => {
     const phase = record.snapshot.phase;
@@ -518,7 +519,7 @@ function defaultCloudSnapshotState(): CloudSnapshotAnalyticsValue {
         provider: record.provider,
         hotSpare: record.hotSpare ?? "off",
         backgroundSetup: record.backgroundSetup ?? "none",
-        cloudSnapshot: deps.cloudSnapshotState?.() ?? defaultCloudSnapshotState(),
+        cloudSnapshot: deps.cloudSnapshotState?.(launchId) ?? defaultCloudSnapshotState(launchId),
       });
     } catch (error) {
       logger.warn("chat_launch.outcome_hook_failed", { launchId, error: getErrorMessage(error) });

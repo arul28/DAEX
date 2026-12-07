@@ -218,7 +218,13 @@ async function stepFork(env: CloudEnv, job: JobRow, ctx: JobContext, params: Sna
     .bind(params.snapshotId, job.user_id).first<{ status: string; build_job_id: string | null }>();
   if (!row || row.status === "deleting" || (row.build_job_id && row.build_job_id !== job.job_id)) {
     if (!row || row.status === "deleting") {
-      await deleteAllSnapshotForks(env, ctx.provider, params.snapshotId, "aborted_deleted_before_fork");
+      const cleaned = await deleteAllSnapshotForks(env, ctx.provider, params.snapshotId, "aborted_deleted_before_fork");
+      if (!cleaned) {
+        if (ctx.now - (job.step_started_at ?? job.created_at) > FORK_READY_MAX_MS) {
+          return failSnapshotStep(params.snapshotId, "fork", "fork_cleanup_failed", "Failed to delete temporary fork for deleted snapshot.");
+        }
+        return { kind: "wait", delayMs: 15_000 };
+      }
     }
     return { kind: "end", patch: { state: "done", message: "Snapshot build superseded or deleted." } };
   }
@@ -241,13 +247,21 @@ async function stepFork(env: CloudEnv, job: JobRow, ctx: JobContext, params: Sna
         status: fork.status,
         duplicates: Math.max(0, matches.length - 1),
       });
+      let allExtrasDeleted = true;
       for (const extra of matches) {
         if (extra.id !== fork.id) {
-          await deleteTemporaryFork(ctx.provider, extra.id, {
+          const deleted = await deleteTemporaryFork(ctx.provider, extra.id, {
             snapshotId: params.snapshotId,
             reason: "duplicate_fork_cleanup",
           });
+          if (!deleted) allExtrasDeleted = false;
         }
+      }
+      if (!allExtrasDeleted) {
+        if (ctx.now - (job.step_started_at ?? job.created_at) > FORK_READY_MAX_MS) {
+          return failSnapshotStep(params.snapshotId, "fork", "duplicate_fork_delete_failed", "Failed to delete duplicate temporary snapshot forks.");
+        }
+        return { kind: "wait", delayMs: 15_000 };
       }
     }
   } catch (error) {
@@ -417,7 +431,19 @@ async function stepSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, params:
   };
 
   if (!current || current.status === "deleting" || current.build_job_id !== job.job_id) {
-    await cleanupFork("aborted_deleted");
+    const cleaned = !current || current.status === "deleting"
+      ? await deleteAllSnapshotForks(env, ctx.provider, params.snapshotId, "aborted_deleted", forkId)
+      : await cleanupFork("aborted_deleted");
+    if (!cleaned) {
+      if (ctx.now - (job.step_started_at ?? job.created_at) > FORK_READY_MAX_MS) {
+        return failSnapshotStep(params.snapshotId, "snapshot", "fork_cleanup_failed", "Failed to delete temporary fork for deleted snapshot.");
+      }
+      return { kind: "wait", delayMs: 15_000 };
+    }
+    if (!current || current.status === "deleting") {
+      await env.DB.prepare("update cloud_repo_snapshots set fork_instance_id = null, updated_at = ? where id = ? and user_id = ?")
+        .bind(ctx.now, params.snapshotId, job.user_id).run();
+    }
     return { kind: "end", patch: { state: "done", message: "Snapshot was deleted before publish; temporary fork cleaned up." } };
   }
 

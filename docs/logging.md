@@ -305,11 +305,15 @@ hour, under the existing `ade_feature_used` daily budget.
 **Fast-path launch dimensions.** `ade_feature_used` for `chat` /
 `new_lane_launch` carries three closed-enum dimensions (zero extra events):
 `hot_spare` (`hit` | `miss` | `fallback` | `off`), `background_setup` (`steps` |
-`start_now` | `none`), and `cloud_snapshot` (`warm` | `cold_queued` | `cold` |
-`none`). `connections` / `cloud_lane_launch` and server-side `ade_cloud_action`
-(`action: "create"`) also carry `cloud_snapshot` (`warm` | `cold_queued` |
-`cold` | `none`) to measure warm per-repo snapshot hit rates without paths,
-repo names, or IDs.
+`start_now` | `none`), and `cloud_snapshot` (`warm` | `cold` | `none`, scoped to
+the cloud boot launch matching `ADE_CLOUD_LAUNCH_ID` so later local lanes on the
+same computer emit `none`). When fast-path dimensions are supplied, the 1-hour
+dedupe key includes them so a later `hit` in the same hour is not dropped behind
+an earlier `miss`, while still remaining under the existing `ade_feature_used`
+daily budget. `connections` / `cloud_lane_launch` and server-side
+`ade_cloud_action` (`action: "create"`) carry `cloud_snapshot` (`warm` |
+`cold_queued` | `cold` | `none`) to measure warm per-repo snapshot hit rates and
+snapshot queue rates without paths, repo names, or IDs.
 
 **Budgets.** Capture is lazy and batched, with a hard installation-wide budget
 of 200 events per UTC day (`DEFAULT_DAILY_BUDGET`), tighter per-event budgets

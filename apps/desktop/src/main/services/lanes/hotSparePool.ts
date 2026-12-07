@@ -80,22 +80,35 @@ const SPARE_LOCK_REASON = "DAEX hot spare pool\n";
 const SPARE_RECYCLE_LOCK_REASON = "DAEX hot spare pool (recycling)\n";
 const EXPECTED_HOT_SPARE_OS_CODES = new Set(["EPERM", "EBUSY", "EACCES", "ENOSPC"]);
 const SILENT_RECYCLE_SKIP_REASONS = new Set(["stopped", "disabled", "pool-full"]);
+const NO_SPACE_ERROR_RE = /\b(?:no space left on device|disk full|not enough space|enospc)\b/i;
+const PERMISSION_OR_BUSY_ERROR_RE = /\b(?:permission denied|access is denied|operation not permitted|device or resource busy|resource temporarily unavailable|being used by another process|eperm|ebusy|eacces)\b/i;
+const BRANCH_NOT_FOUND_ERROR_RE = /\bbranch\s+['"`]?[^'"`\n]+['"`]?\s+not found\b/i;
 
 function errnoCodeOf(error: unknown): string | null {
   const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
   return typeof code === "string" && /^[A-Z0-9_]{1,32}$/.test(code) ? code : null;
 }
 
+function errorMessageOf(error: unknown): string {
+  if (typeof error === "string") return error;
+  return error instanceof Error ? error.message : String(error ?? "");
+}
+
 function isExpectedHotSpareOsError(error: unknown): boolean {
   if (expectedErrorKind(error)) return true;
   const code = errnoCodeOf(error);
-  return code !== null && EXPECTED_HOT_SPARE_OS_CODES.has(code);
+  if (code !== null && EXPECTED_HOT_SPARE_OS_CODES.has(code)) return true;
+  const msg = errorMessageOf(error);
+  return NO_SPACE_ERROR_RE.test(msg) || PERMISSION_OR_BUSY_ERROR_RE.test(msg);
 }
 
 function claimRollbackSignalReason(error: unknown): string {
   const code = errnoCodeOf(error);
-  if (code === "ENOSPC") return "low-disk";
-  if (code === "EPERM" || code === "EBUSY" || code === "EACCES") return "rename-in-use";
+  const msg = errorMessageOf(error);
+  if (code === "ENOSPC" || NO_SPACE_ERROR_RE.test(msg)) return "low-disk";
+  if (code === "EPERM" || code === "EBUSY" || code === "EACCES" || PERMISSION_OR_BUSY_ERROR_RE.test(msg)) {
+    return "rename-in-use";
+  }
   if (error instanceof Error && error.message.startsWith("Target worktree path already exists:")) {
     return "target-exists";
   }
@@ -995,18 +1008,29 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           })
             .then((res) => {
               if (res.exitCode !== 0) {
-                logger.error("lane.hot_spare.rollback_branch_delete_failed", {
+                const detail = (res.stderr || res.stdout).trim().slice(0, 200);
+                const meta = {
                   branchRef: args.branchRef,
                   exitCode: res.exitCode,
-                  error: (res.stderr || res.stdout).trim().slice(0, 200),
-                });
+                  error: detail,
+                };
+                if (BRANCH_NOT_FOUND_ERROR_RE.test(detail) || isExpectedHotSpareOsError(detail)) {
+                  logger.warn("lane.hot_spare.rollback_branch_delete_failed", meta);
+                } else {
+                  logger.error("lane.hot_spare.rollback_branch_delete_failed", meta);
+                }
               }
             })
             .catch((branchErr) => {
-              logger.error("lane.hot_spare.rollback_branch_delete_failed", {
+              const meta = {
                 branchRef: args.branchRef,
                 error: branchErr instanceof Error ? branchErr.message : String(branchErr),
-              });
+              };
+              if (isExpectedHotSpareOsError(branchErr)) {
+                logger.warn("lane.hot_spare.rollback_branch_delete_failed", meta);
+              } else {
+                logger.error("lane.hot_spare.rollback_branch_delete_failed", meta);
+              }
             });
         }
 

@@ -135,12 +135,25 @@ describe("captureNewLaneLaunchAnalytics", () => {
       surface: "api",
       outcome: "completed",
       provider: "claude",
+      hotSpare: "miss",
+      backgroundSetup: "none",
+      cloudSnapshot: "none",
+    });
+    captureNewLaneLaunchAnalytics({
+      analytics,
+      surface: "api",
+      outcome: "completed",
+      provider: "claude",
       hotSpare: "hit",
       backgroundSetup: "steps",
       cloudSnapshot: "none",
     });
-    expect(captured).toHaveLength(1);
-    const props = (captured[0] as { properties: Record<string, unknown> }).properties;
+    expect(captured).toHaveLength(2);
+    expect((captured[0] as { dedupeKey: string }).dedupeKey)
+      .toBe("feature:chat:new_lane_launch:completed:claude:miss:none:none");
+    expect((captured[1] as { dedupeKey: string }).dedupeKey)
+      .toBe("feature:chat:new_lane_launch:completed:claude:hit:steps:none");
+    const props = (captured[1] as { properties: Record<string, unknown> }).properties;
     expect(props).toEqual({
       feature: "chat",
       action: "new_lane_launch",
