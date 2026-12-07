@@ -17,6 +17,12 @@ export type HeadShaFsResult =
   | { status: "fallback"; reason: string };
 
 const OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/** A full SHA-1 or SHA-256 object id, as git prints it (lower-case hex). */
+export function isGitObjectId(value: string): boolean {
+  return OID_RE.test(value);
+}
+
 const MAX_SYMREF_HOPS = 5;
 /** A bigger `packed-refs` goes to git instead of into memory on every poll. */
 const MAX_PACKED_REFS_BYTES = 16 * 1024 * 1024;

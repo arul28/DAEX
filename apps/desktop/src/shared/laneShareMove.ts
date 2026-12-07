@@ -2,6 +2,7 @@ import { parseCodedErrorMessage } from "./codedError";
 import { LANE_SHARE_GRANT_ID_PATTERN as GRANT_ID } from "./laneShareDirectory";
 import type { LaneShareRights } from "./laneShareRights";
 import { BRAND } from "./brand";
+import { cleanGitBranchName } from "./laneBranchName";
 
 /**
  * Moving a chat, with its lane's work, to a machine of the OTHER person of a
@@ -191,26 +192,6 @@ export function cleanLaneShareMoveLaneName(value: unknown): string | null {
   return cleanLaneShareMoveText(value, 80);
 }
 
-/**
- * A branch name git would accept (a subset of `git check-ref-format
- * --branch`): ASCII letters, digits, `._/-`; no `..`, `//`, `@{`, leading
- * `-`, `.` or `/`, no component that starts with `.` or ends with `.lock`.
- * The receiving machine also runs git's own check.
- */
-export function cleanLaneShareMoveBranchName(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const name = value.trim().replace(/^refs\/heads\//, "");
-  if (!name || name.length > 200) return null;
-  if (!/^[A-Za-z0-9._/-]+$/.test(name)) return null;
-  if (name.includes("..") || name.includes("//") || name.includes("@{")) return null;
-  if (/^[-./]/.test(name) || /[./]$/.test(name)) return null;
-  if (name === "HEAD" || name === "@") return null;
-  for (const part of name.split("/")) {
-    if (!part || part.startsWith(".") || part.endsWith(".lock")) return null;
-  }
-  return name;
-}
-
 // ---------------------------------------------------------------------------
 // The payload
 
@@ -282,7 +263,7 @@ export function parseLaneShareMovePayload(value: unknown, expectedMoveId?: strin
   }
   const laneName = cleanLaneShareMoveLaneName(record.laneName);
   if (!laneName) throw new Error("The moved chat has no lane name.");
-  const branchName = cleanLaneShareMoveBranchName(record.branchName);
+  const branchName = cleanGitBranchName(record.branchName);
   if (!branchName) throw new Error("The moved chat names a branch that git does not accept.");
   if (typeof record.headSha !== "string" || !SHA.test(record.headSha)) throw new Error("The moved chat names an invalid commit.");
   if (typeof record.repoKey !== "string" || !REPO_KEY.test(record.repoKey)) throw new Error("The moved chat names an invalid repository.");

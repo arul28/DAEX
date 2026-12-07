@@ -9,6 +9,7 @@ import {
   runGit,
   type GitRunResult,
 } from "../git/git";
+import { isGitObjectId } from "../git/gitHeadFs";
 import { fetchRemoteTrackingBranch } from "../shared/remoteTrackingBranch";
 import {
   laneStartRefLabel,
@@ -37,8 +38,6 @@ export type ResolvedLaneStart = {
   /** Plain-language notes about fallbacks, for the caller to show. */
   notes: string[];
 };
-
-const COMMIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 async function verifyCommit(ref: string, cwd: string): Promise<string | null> {
   const result = await runGit(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { cwd, timeoutMs: 10_000 });
@@ -129,7 +128,7 @@ export async function resolveLaneStart(args: {
       const fetched = await fetchRemoteTrackingBranch({ projectRoot, targetBranch: sourceBranch }).catch(() => false);
       if (!fetched) notes.push(`Couldn't fetch ${remoteRef}; used the last fetched copy.`);
     }
-    const known = args.skipFetch && args.fetchedRemote?.ref === remoteRef && COMMIT_SHA.test(args.fetchedRemote.sha)
+    const known = args.skipFetch && args.fetchedRemote?.ref === remoteRef && isGitObjectId(args.fetchedRemote.sha)
       ? args.fetchedRemote.sha
       : null;
     const remoteSha = known ?? await verifyCommit(`refs/remotes/${remoteRef}`, projectRoot);

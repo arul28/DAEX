@@ -100,7 +100,7 @@ import {
 import { createChatLaunchService, type ChatLaunchService, type ChatLaunchServiceDeps } from "../../desktop/src/main/services/chat/chatLaunchService";
 import { resolveChatCreateModel } from "../../desktop/src/main/services/chat/chatCreateModelResolution";
 import { fetchLaneStartBranch } from "../../desktop/src/main/services/chat/chatLaunchStartFetch";
-import { resolveGitCommit, runGit } from "../../desktop/src/main/services/git/git";
+import { runGit } from "../../desktop/src/main/services/git/git";
 import { createLaneTemplateService } from "../../desktop/src/main/services/lanes/laneTemplateService";
 import { createCachedProjectOriginReader, createProjectNewLaneSettings } from "../../desktop/src/main/services/lanes/newLaneSettingsStore";
 import { createAutomationRuleAccountStore } from "../../desktop/src/main/services/automations/automationRuleAccountStore";
@@ -1585,6 +1585,11 @@ export async function createAdeRuntime(args: {
       logger,
     });
     laneServiceRef = laneService;
+    // A new lane's upstream push runs after the lane is returned; an exiting
+    // runtime (a headless `daex lanes create`) waits for it only as long as
+    // the teardown step cap allows (a few seconds); a slower push is cut off,
+    // and the lane works without its upstream as before when a push failed.
+    teardown.push(() => laneService.settleUpstreamPushes());
     await laneService.ensurePrimaryLane();
 
     // Late-bound because the publisher is constructed after the session/PTY
@@ -4351,7 +4356,6 @@ export async function createAdeRuntime(args: {
           return await prServiceRef.linkToLane({ laneId, prUrlOrNumber });
         },
         fetchStartBranch: (fetchArgs) => fetchLaneStartBranch({ ...fetchArgs, laneService, gitService }),
-        resolveCommit: (ref) => resolveGitCommit(ref, projectRoot),
         resolveChatCreate: (create) => resolveChatCreateModel(agentChatService, create),
         planEnvironment: (requestedTemplateId) => {
           const effective = projectConfigService.getEffective();

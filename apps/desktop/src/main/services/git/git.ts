@@ -443,8 +443,14 @@ function describeStall(args: string[], stderr: string, idleTimeoutMs: number): s
  */
 const PARALLEL_CHECKOUT_ARGS = ["-c", "checkout.workers=0"] as const;
 
-function treeWriteConfigArgs(args: string[]): readonly string[] {
-  return gitSubcommandLabel(args) === "worktree add" ? PARALLEL_CHECKOUT_ARGS : [];
+/** A user who set `checkout.workers` themselves (1 on a network drive, say) keeps it. */
+async function treeWriteConfigArgs(args: string[], opts: GitRunOptions): Promise<readonly string[]> {
+  if (gitSubcommandLabel(args) !== "worktree add") return [];
+  const configured = await runGitOnce(
+    ["config", "--get", "checkout.workers"],
+    { cwd: opts.cwd, timeoutMs: 5_000, ...(opts.signal ? { signal: opts.signal } : {}) },
+  ).catch(() => null);
+  return configured?.exitCode === 0 && configured.stdout.trim() ? [] : PARALLEL_CHECKOUT_ARGS;
 }
 
 async function runGitOnce(args: string[], opts: GitRunOptions): Promise<GitRunResult> {
@@ -459,11 +465,16 @@ async function runGitOnce(args: string[], opts: GitRunOptions): Promise<GitRunRe
     return { exitCode: 130, stdout: "", stderr: "git was cancelled", cancelled: true };
   }
   const executable = await resolveGitExecutable();
+  const configArgs = await treeWriteConfigArgs(args, opts);
+  // Cancelled while that config was read: still nothing written.
+  if (opts.signal?.aborted) {
+    return { exitCode: 130, stdout: "", stderr: "git was cancelled", cancelled: true };
+  }
   opts.onStart?.();
   return await new Promise<GitRunResult>((resolve) => {
     // A caller's env wins over GIT_READ_ENV and GIT_NO_PROMPT_ENV.
     const envPatch = { ...GIT_READ_ENV, ...GIT_NO_PROMPT_ENV, ...(opts.env ?? {}) };
-    const spawnArgs = [...GIT_CONFIG_OVERRIDE_ARGS, ...treeWriteConfigArgs(args), ...args];
+    const spawnArgs = [...GIT_CONFIG_OVERRIDE_ARGS, ...configArgs, ...args];
     // On Windows, CreateProcess runs on the calling thread, so a git spawned
     // here blocks the event loop for 5-1,000 ms. See offThreadSpawn.ts.
     const child: GitChild = offThreadSpawnEnabled()
@@ -729,19 +740,9 @@ export function parseNameStatusRecords(stdout: string): Array<{ letter: string; 
   return records;
 }
 
-/**
- * Refresh a just-created worktree's index once, in the background.
- *
- * `git worktree add` writes the files and then the index in the same second,
- * so git cannot trust any entry's timestamp ("racily clean") and re-reads
- * every file on each status and diff. ADE's reads never write the index back
- * (`GIT_OPTIONAL_LOCKS=0`), so a new lane kept paying that until its first
- * `git add`: measured on this repository (7,800 files), every
- * `status --porcelain` on a new lane took 660 ms, 20-30 ms after the refresh.
- * The refresh waits until just past the second the checkout ended, or its own
- * index would be racy too. A failure (another git holds `index.lock`, the
- * lane was removed meanwhile) changes nothing; the next index write fixes it.
- */
+/** Whether a worktrees folder's volume passed `update-index --test-untracked-cache`. */
+const untrackedCacheSupportByParent = new Map<string, Promise<boolean>>();
+
 /**
  * Windows: keep the new worktree's untracked-file cache in its own index.
  * Listing every folder for untracked files is most of a `git status` there;
@@ -753,9 +754,41 @@ export function parseNameStatusRecords(stdout: string): Array<{ letter: string; 
  * that may save the index fills it in. Best effort: any failure leaves the
  * index as git made it.
  */
+/**
+ * Git's own check (`update-index --test-untracked-cache`) that the volume
+ * under `parentDir` updates a folder's time when a file in it changes. Some
+ * network and FAT drives do not, and a cache there would hide new files from
+ * every status, lane delete's unsaved-work check included. The check writes
+ * test folders into its repository's work tree for a few seconds, so it runs
+ * in a scratch repository beside the lanes (same volume), never in a lane.
+ * The scratch is a dot folder, which no lane or reconcile treats as a lane.
+ */
+async function volumeKeepsFolderTimes(parentDir: string): Promise<boolean> {
+  let scratch: string | null = null;
+  try {
+    scratch = await fs.promises.mkdtemp(path.join(parentDir, ".ade-untracked-cache-probe-"));
+    const init = await runGit(["init", "-q", scratch], { cwd: parentDir, timeoutMs: 15_000 });
+    if (init.exitCode !== 0) return false;
+    const probe = await runGit(["update-index", "--test-untracked-cache"], { cwd: scratch, timeoutMs: 60_000 });
+    return probe.exitCode === 0;
+  } catch {
+    return false;
+  } finally {
+    if (scratch) await fs.promises.rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 async function enableNewWorktreeUntrackedCache(worktreePath: string): Promise<void> {
-  const configured = await runGit(["config", "--get", "core.untrackedCache"], { cwd: worktreePath, timeoutMs: 10_000 });
-  if (configured.exitCode === 0 && /^(false|no|off|0)$/i.test(configured.stdout.trim())) return;
+  // `keep` (git's default) is not a boolean, so this fails for it and the cache goes on.
+  const configured = await runGit(["config", "--type=bool", "--get", "core.untrackedCache"], { cwd: worktreePath, timeoutMs: 10_000 });
+  if (configured.exitCode === 0 && configured.stdout.trim() === "false") return;
+  const parent = path.dirname(worktreePath);
+  let supported = untrackedCacheSupportByParent.get(parent);
+  if (!supported) {
+    supported = volumeKeepsFolderTimes(parent);
+    untrackedCacheSupportByParent.set(parent, supported);
+  }
+  if (!(await supported)) return;
   const enabled = await runGit(["update-index", "--untracked-cache"], { cwd: worktreePath, timeoutMs: 30_000 });
   if (enabled.exitCode !== 0) return;
   await runGit(
@@ -764,12 +797,23 @@ async function enableNewWorktreeUntrackedCache(worktreePath: string): Promise<vo
   );
 }
 
+/**
+ * Refresh a just-created worktree's index once, in the background.
+ *
+ * `git worktree add` writes the files and then the index in the same second,
+ * so git cannot trust any entry's timestamp ("racily clean") and re-reads
+ * every file on each status and diff. DAEX's reads never write the index back
+ * (`GIT_OPTIONAL_LOCKS=0`), so a new lane kept paying that until its first
+ * `git add`: on this repository a `status --porcelain` on a new lane took
+ * 550-1,200 ms (600-1,400 ms on Windows), 70-100 ms after the refresh.
+ * The refresh waits until just past the second the checkout ended, or its own
+ * index would be racy too. `--really-refresh` also re-checks entries a
+ * personal `core.ignoreStat` marked valid; a fresh index has no marks of the
+ * user's own to lose. Another git holding `index.lock` gets one retry; any
+ * other failure (the lane was removed meanwhile) changes nothing, and the
+ * next index write fixes it.
+ */
 export function refreshNewWorktreeIndexSoon(worktreePath: string): void {
-  // `--really-refresh` also re-checks entries a personal `core.ignoreStat` or
-  // an assume-unchanged default marked valid; on Windows a plain `--refresh`
-  // could leave the new index racy, and every later read there paid
-  // 600-1,400 ms instead of 64-78 ms. A fresh index has no such marks of the
-  // user's own to lose. One retry covers an `index.lock` another git held.
   const refresh = (attempt: number) => {
     if (!fs.existsSync(worktreePath)) return;
     void runGit(["update-index", "-q", "--really-refresh"], { cwd: worktreePath, timeoutMs: 60_000 })

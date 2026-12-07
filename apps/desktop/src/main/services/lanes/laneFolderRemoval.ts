@@ -14,9 +14,9 @@ import { BRAND } from "../../../shared/brand";
 
 /**
  * Removing lane folders: the delete-with-recovery every lane removal uses,
- * and the Windows steps lane delete and Archive & Reclaim share (wait for the
- * folder to be let go, move it aside, have git drop its record, remove the
- * trash in the background).
+ * and the rename-aside steps lane delete (every platform) and Archive &
+ * Reclaim (Windows) share: wait for the folder to be let go, move it aside,
+ * have git drop its record, remove the trash in the background.
  */
 
 function isPermissionError(error: unknown): boolean {
@@ -151,18 +151,20 @@ const FOLDER_RELEASE_WAIT_MS = 20_000;
 const FOLDER_RELEASE_POLL_MS = 500;
 
 /**
- * Windows: move a lane folder out of its place once nothing holds it.
+ * Move a lane folder out of its place once nothing holds it.
  *
- * Windows refuses to rename a folder while any process has a file open in it
- * or works inside it, and the refusal changes nothing. So the rename is both
+ * On Windows this waits: Windows refuses to rename a folder while any
+ * process has a file open in it or works inside it, and the refusal changes
+ * nothing. So the rename is both
  * the wait for the lane's chats, terminals and agent CLIs (`claude.exe`,
  * `codex.exe` and their MCP children) to finish exiting after archive stopped
  * them, and the check that nothing outside ADE is using the folder. Deleting
  * in place instead stops partway at the first held file and leaves half a
  * checkout, which git may then stop listing.
  *
- * Returns the new path, a `.ade-deleting-` name beside the original that the
- * trash sweeps finish if this process stops first. Throws
+ * Elsewhere a rename succeeds while files are open, so callers pass
+ * `waitMs: 0`. Returns the new path, a `.ade-deleting-` name beside the
+ * original that the trash sweeps finish if this process stops first. Throws
  * {@link LaneFolderBusyError} when the folder is still held at the deadline.
  */
 export async function moveLaneFolderAsideWhenReleased(
@@ -184,7 +186,7 @@ export async function moveLaneFolderAsideWhenReleased(
 }
 
 /**
- * Windows: turn a rename aside into a removal. Moves the worktree folder
+ * Turn a rename aside into a removal. Moves the worktree folder
  * aside (`moveAside`; null when it could not, with nothing changed), has git
  * prune its now-missing record, and confirms git no longer lists it. When git
  * kept the record (a locked worktree, a failed prune, or no way to tell), the

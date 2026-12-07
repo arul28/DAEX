@@ -719,3 +719,24 @@ export function branchNameClashMessage(branchName: string, clash: string): strin
   }
   return `Branch "${branchName}" can't sit next to the existing branch "${clash}": git can't make one a folder of the other. Choose a different branch name.`;
 }
+
+/**
+ * A branch name git would accept (a subset of `git check-ref-format
+ * --branch`): ASCII letters, digits, `._/-`; no `..`, `//`, `@{`, leading
+ * `-`, `.` or `/`, no component that starts with `.` or ends with `.lock`.
+ * Safe to name in a refspec or a command line; the receiving git still runs
+ * its own check.
+ */
+export function cleanGitBranchName(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const name = value.trim().replace(/^refs\/heads\//, "");
+  if (!name || name.length > 200) return null;
+  if (!/^[A-Za-z0-9._/-]+$/.test(name)) return null;
+  if (name.includes("..") || name.includes("//") || name.includes("@{")) return null;
+  if (/^[-./]/.test(name) || /[./]$/.test(name)) return null;
+  if (name === "HEAD" || name === "@") return null;
+  for (const part of name.split("/")) {
+    if (!part || part.startsWith(".") || part.endsWith(".lock")) return null;
+  }
+  return name;
+}

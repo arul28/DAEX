@@ -743,10 +743,10 @@ describe("lane storage lifecycle", () => {
     let pushSignal: AbortSignal | undefined;
     let pushStarted!: () => void;
     const started = new Promise<void>((resolve) => { pushStarted = resolve; });
-    vi.mocked(runGit).mockImplementation(async (gitArgs: string[], options?: any) => {
+    vi.mocked(runGit).mockImplementation(async (gitArgs: string[], options: Parameters<typeof runGit>[1]) => {
       const command = withoutConfigFlags(gitArgs);
       if (command[0] === "push" && command[1] === "-u") {
-        pushSignal = options?.signal;
+        pushSignal = options.signal;
         pushStarted();
         await new Promise<void>((resolve) => pushSignal?.addEventListener("abort", () => resolve(), { once: true }));
         order.push("push stopped");

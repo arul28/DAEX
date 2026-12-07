@@ -1,7 +1,7 @@
 import { LaneShareError } from "./laneShareError";
 import { LANE_SHARE_GRANT_ID_PATTERN as GRANT_ID } from "../../../../desktop/src/shared/laneShareDirectory";
+import { cleanGitBranchName } from "../../../../desktop/src/shared/laneBranchName";
 import {
-  cleanLaneShareMoveBranchName,
   cleanLaneShareMoveLaneName,
   cleanLaneShareMoveText,
   createLaneShareMoveConsents,
@@ -785,7 +785,7 @@ export function createLaneShareMoveService(options: {
         }
         const moveId = cleanMoveId(args.moveId);
         const laneName = cleanLaneShareMoveLaneName(args.laneName);
-        const branchName = cleanLaneShareMoveBranchName(args.branchName);
+        const branchName = cleanGitBranchName(args.branchName);
         if (!laneName || !branchName) throw new LaneShareMoveError("invalid_args", "That lane or branch name is not valid.");
         if (!ownsRepoKey(args.repoKey)) {
           throw new LaneShareMoveError("lane_share_move_wrong_repo", "That work belongs to a different repository than this shared lane.");

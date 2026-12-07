@@ -128,8 +128,8 @@ type AgentChatServiceLike = {
 export type ChatLaunchBaseResolution = {
   /** `origin/<branch>` once it resolves, or null when the remote has no such branch. */
   baseRef: string | null;
-  /** The commit `baseRef` named when the fetch stage read it; the lane starts there. */
-  baseSha?: string | null;
+  /** The commit `baseRef` named when the fetch stage read it (null with no `baseRef`); the lane starts there. */
+  baseSha: string | null;
   /**
    * Remote fetch outcome: "ok"; "timeout" (still running when the launch
    * stopped waiting) or "failed" (git reported an error) — both branch from
@@ -147,6 +147,9 @@ export type ChatLaunchBaseResolution = {
   /** The base still looks stale after the fetch attempt. */
   stale?: boolean;
 };
+
+/** What the fetch stage hands the checkout stage. */
+type StartFetchResult = { fetched: boolean; start: LaneCreateRuntimeOptions["fetchedStart"] };
 
 /** Progress the start-branch fetch reports while the fetch stage runs. */
 export type ChatLaunchBaseProgress = {
@@ -220,8 +223,6 @@ export type ChatLaunchServiceDeps = {
    * report `origin/<branch>` and how fresh it is (`fetchLaneStartBranch`).
    */
   fetchStartBranch: (args: ChatLaunchBaseProgress & { branch: string }) => Promise<ChatLaunchBaseResolution>;
-  /** Resolve a ref to its commit sha in the project checkout (for the stage detail). */
-  resolveCommit: (ref: string) => Promise<string | null>;
   planEnvironment: (templateId?: string | null) => ChatLaunchEnvironmentPlan;
   /**
    * Fill an empty chat `model` with the host's first available one — the same
@@ -586,16 +587,12 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       : record.start ?? laneDefaults()?.defaults.start ?? DEFAULT_LANE_START;
 
   /**
-   * Fetch the branch the lane starts from. Returns true when the fetch ran,
-   * so the lane create skips its own fetch.
+   * The fetch stage: fetch the branch the lane starts from. `fetched` once it
+   * ran, so the lane create does not fetch again; `start` is the ref and the
+   * commit it read, so the create does not read them again.
    */
-  /**
-   * The fetch stage. `fetched` once it fetched the start branch, so the lane
-   * create does not fetch again; `startSha` is the commit it read for the
-   * branch, so the create does not read it again.
-   */
-  const runFetchStage = async (record: LaunchRecord): Promise<{ fetched: boolean; start: LaneCreateRuntimeOptions["fetchedStart"] }> => {
-    const notFetched = { fetched: false, start: null };
+  const runFetchStage = async (record: LaunchRecord): Promise<StartFetchResult> => {
+    const notFetched: StartFetchResult = { fetched: false, start: null };
     const stage = stageOf(record, "fetch");
     if (!stage) return notFetched;
     const start = launchStart(record);
@@ -628,9 +625,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       publish(record);
       return notFetched;
     }
-    const sha = resolution.baseRef
-      ? resolution.baseSha?.trim() || await deps.resolveCommit(resolution.baseRef).catch(() => null)
-      : null;
+    const sha = resolution.baseSha;
     // A remote ref that does not resolve must not fail the checkout: the lane
     // create falls back to the local branch and says so.
     const baseRef = sha ? resolution.baseRef : null;
@@ -751,10 +746,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     });
   };
 
-  const runCheckoutStage = async (
-    record: LaunchRecord,
-    startFetch: { fetched: boolean; start: LaneCreateRuntimeOptions["fetchedStart"] },
-  ): Promise<void> => {
+  const runCheckoutStage = async (record: LaunchRecord, startFetch: StartFetchResult): Promise<void> => {
     const runtime = runtimeFor(record.snapshot.launchId);
     const interrupted = findInterruptedLane(record);
     if (interrupted) {
