@@ -20773,7 +20773,7 @@ export function createAgentChatService(args: {
       });
       if (!noticeDue) {
         managed.ctoFallbackNotice = null;
-      } else if (managed.ctoFallbackNotice !== "delivered") {
+      } else if (managed.ctoFallbackNotice !== "delivered" && managed.ctoFallbackNotice !== "told") {
         managed.ctoFallbackNotice = ctoTurnSection(managed, "fallback").pending ? "staged" : null;
       }
       // What runs this turn, which the preference above is not while on a
