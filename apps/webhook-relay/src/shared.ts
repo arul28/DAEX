@@ -317,3 +317,40 @@ export async function verifyGitHubSignature(secret: string, body: BufferSource, 
   return constantTimeEqual(expected, signature);
 }
 
+export async function runAfterResponse(
+  ctx: ExecutionContext | undefined,
+  task: () => Promise<unknown>,
+  failureKind = "background_task_failed",
+): Promise<void> {
+  const guarded = task().catch((error: unknown) => {
+    console.warn(JSON.stringify({
+      kind: failureKind,
+      error: error instanceof Error ? error.message : String(error),
+    }));
+  });
+  if (ctx) {
+    ctx.waitUntil(guarded);
+    return;
+  }
+  await guarded;
+}
+
+/**
+ * Awaits every post-response task independently so one transient failure never
+ * aborts sibling `ctx.waitUntil` work (wake-ups, status updates, pruning).
+ */
+export async function awaitAllBackgroundTasks(
+  tasks: Promise<unknown>[],
+  failureKind: string,
+): Promise<void> {
+  const results = await Promise.allSettled(tasks);
+  for (const result of results) {
+    if (result.status === "rejected") {
+      console.warn(JSON.stringify({
+        kind: failureKind,
+        error: result.reason instanceof Error ? result.reason.message : String(result.reason),
+      }));
+    }
+  }
+}
+

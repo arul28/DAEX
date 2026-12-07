@@ -33,14 +33,6 @@ func cloudInstancesAfterList(
   let named = Set(listed.map(\.id))
   let missing = previous.filter { !named.contains($0.id) }
   guard !missing.isEmpty else { return kept }
-  if missing.count == 1, let only = missing.first {
-    switch await ownRead(only.id) {
-    case .found(let fresh): if !fresh.isGone { kept.append(fresh) }
-    case .gone: break
-    case .unknown: kept.append(only)
-    }
-    return kept
-  }
   let outcomes = await withTaskGroup(of: (Int, CloudInstanceOwnRead).self) { group in
     for (index, old) in missing.enumerated() {
       group.addTask { (index, await ownRead(old.id)) }

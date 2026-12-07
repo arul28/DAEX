@@ -199,6 +199,8 @@ export type EncodeEnvelopeFramesOptions = {
     thresholdBytes: number;
   } | null;
   maxFrameBytes: number | null;
+  /** Caller already ran `tryEncodeEnvelopeSync` and got `null`. */
+  skipSyncFastPath?: boolean;
 };
 
 /**
@@ -273,8 +275,10 @@ export async function encodeEnvelopeFrames(
   envelope: EncodeEnvelopeInput,
   options: EncodeEnvelopeFramesOptions,
 ): Promise<string[]> {
-  const fast = tryEncodeEnvelopeSync(envelope, options);
-  if (fast !== null) return [fast];
+  if (!options.skipSyncFastPath) {
+    const fast = tryEncodeEnvelopeSync(envelope, options);
+    if (fast !== null) return [fast];
+  }
   const text = await encodeEnvelopeTextWithCompression(envelope, options.compression);
   const maxFrameBytes = options.maxFrameBytes;
   if (!maxFrameBytes) return [text];

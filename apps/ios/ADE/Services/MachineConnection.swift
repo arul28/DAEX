@@ -536,9 +536,7 @@ final class MachineConnection {
       // relay control frame so normal traffic never calls `JSONSerialization`
       // on `@MainActor` before `Task.detached` decodes it.
       if binaryFrame == nil,
-         syncMightBeRelayTransportControl(text),
-         let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)),
-         syncRelayTransportControl(from: object) != nil {
+         syncRelayTransportControl(fromText: text) != nil {
         continue
       }
       do {

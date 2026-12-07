@@ -2,6 +2,7 @@
 // stream ADE polls.
 
 import {
+  awaitAllBackgroundTasks,
   claimPeriodicRun,
   constantTimeEqual,
   contentLengthExceedsLimit,
@@ -16,6 +17,7 @@ import {
   readBodyWithinLimit,
   readString,
   type RelayEnv,
+  runAfterResponse,
   sha256Hex,
   signGitHubWebhookBody,
   text,
@@ -23,7 +25,6 @@ import {
 } from "./shared";
 import { authenticateAccount, readBearerToken } from "./auth";
 import { logCloudflareTransient } from "./cloudflareTransient";
-import { runAfterResponse } from "./linearAgentCore";
 
 type CursorCloudEventRow = {
   event_seq: number;
@@ -489,21 +490,23 @@ export async function handleCursorWebhook(request: Request, env: RelayEnv, ctx?:
   // Once the event is durably inserted, trim per-secret cap and run periodic
   // retention pruning after the response when the runtime offers waitUntil.
   await runAfterResponse(ctx, async () => {
-    await env.DB
-      .prepare(`
-        delete from cursor_events
-         where secret_id = ?
-           and event_id not in (
-             select event_id from cursor_events
-              where secret_id = ?
-              order by received_at desc, rowid desc
-              limit ?
-           )
-      `)
-      .bind(matchedSecret.id, matchedSecret.id, MAX_CURSOR_STORED_EVENTS_PER_SECRET)
-      .run();
-    await pruneOldCursorEvents(env);
-  });
+    await awaitAllBackgroundTasks([
+      env.DB
+        .prepare(`
+          delete from cursor_events
+           where secret_id = ?
+             and event_id not in (
+               select event_id from cursor_events
+                where secret_id = ?
+                order by received_at desc, rowid desc
+                limit ?
+             )
+        `)
+        .bind(matchedSecret.id, matchedSecret.id, MAX_CURSOR_STORED_EVENTS_PER_SECRET)
+        .run(),
+      pruneOldCursorEvents(env),
+    ], "cursor_background_task_failed");
+  }, "cursor_background_task_failed");
   return json({ ok: true, duplicate: false, eventId });
 }
 

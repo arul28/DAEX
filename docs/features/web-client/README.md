@@ -69,7 +69,8 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   streams recover by byte offset; terminal input frames are acked and never
   change on retry. The project in front belongs to the browser
   (`ensureHostOnOwnProject`).
-- `sync/connection.ts`: WebSocket lifecycle, DPoP, heartbeat, backoff. Transport
+- `sync/connection.ts`: WebSocket lifecycle, staggered Happy Eyeballs dialing
+  (300 ms stagger across direct and Relay candidates), DPoP, heartbeat, backoff. Transport
   open 8 s (3 s for a speculative direct route), authenticated hello 12 s, a
   75 s inbound watchdog. Relay negotiates ready-v2 (`sync/relayReady.ts`).
   `hello_error.code` decides auth failures

@@ -57,12 +57,11 @@ import { BRAND } from "../../../shared/brand";
 const SOCKET_OPEN = 1;
 const DEFAULT_TRANSPORT_OPEN_TIMEOUT_MS = 8_000;
 /**
- * How long a route gets to open when the route that worked last time comes
- * after it in the dial order. Direct routes are tried before ADE Relay so a
- * browser that gains one starts to use it; a direct route that is there opens
- * in well under a second, and one that is not (a Tailscale name from a
- * network this browser is not on) would otherwise hold the dial for the full
- * timeout before the working route gets its turn.
+ * How long a speculative direct route gets to open when the route that worked
+ * last time comes after it in the dial order. Direct routes are tried before
+ * ADE Relay so a browser that gains one starts to use it; capping speculative
+ * direct open lifetimes bounds background dial sockets during Happy Eyeballs
+ * (and single-candidate dials) when a direct host is unreachable.
  */
 const SPECULATIVE_TRANSPORT_OPEN_TIMEOUT_MS = 3_000;
 /**
@@ -275,6 +274,119 @@ function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
   return typeof value === "object" && value !== null && "then" in value && typeof (value as Promise<T>).then === "function";
 }
 
+function dialUrlForCandidate(
+  candidate: BrowserDialCandidate,
+  throughRelay: boolean,
+  correlationId: string,
+  useRelayReadyV2: boolean,
+): string {
+  const relayEndpoint = throughRelay
+    ? withRelayCorrelationId(candidate.url, correlationId)
+    : candidate.url;
+  return useRelayReadyV2 ? withRelayReadyNegotiation(relayEndpoint) : relayEndpoint;
+}
+
+function reassembleEnvelopeChunk(
+  envelope: SyncEnvelope,
+  assembler: ReturnType<typeof createEnvelopeChunkAssembler>,
+  onNested: (inner: SyncEnvelope) => void | Promise<void>,
+): void | Promise<void> {
+  const chunk = parseEnvelopeChunkPayload(envelope.payload);
+  if (!chunk) throw new Error("Invalid envelope_chunk payload.");
+  const reassembled = assembler.add(chunk);
+  if (!reassembled) return;
+  const nested = decodeEnvelopeTextSyncOrAsync(reassembled);
+  if (isPromiseLike(nested)) {
+    return nested.then((inner) => {
+      if (inner.type === "envelope_chunk") {
+        throw new Error("Nested envelope_chunk frames are not allowed.");
+      }
+      return onNested(inner);
+    });
+  }
+  if (nested.type === "envelope_chunk") {
+    throw new Error("Nested envelope_chunk frames are not allowed.");
+  }
+  return onNested(nested);
+}
+
+/**
+ * Synchronous fast-path / FIFO-ordered async queue for inbound WebSocket frames.
+ * Plain uncompressed JSON frames decode and dispatch synchronously when idle;
+ * compressed or chunked async frames attach rejection handlers immediately so
+ * an early rejection never surfaces as an unhandled promise rejection.
+ */
+function createInboundFrameQueue(options: {
+  isActive: () => boolean;
+  onEnvelope: (envelope: SyncEnvelope) => void | Promise<void>;
+  onError: (error: Error) => void;
+}): (rawData: unknown) => void {
+  let queue: Promise<void> = Promise.resolve();
+  let pending = 0;
+
+  const trackAsync = (work: Promise<unknown>): void => {
+    pending += 1;
+    // Attach error handling synchronously to `work` (and keep `queue` chained)
+    // so an immediately-rejected Promise never triggers `unhandledRejection`.
+    const handled = work
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        if (!options.isActive()) return;
+        options.onError(error instanceof Error ? error : new Error(String(error)));
+      })
+      .finally(() => {
+        pending -= 1;
+      });
+    queue = handled;
+  };
+
+  return (rawData: unknown) => {
+    if (!options.isActive()) return;
+    if (pending > 0) {
+      pending += 1;
+      queue = queue
+        .then(() => {
+          if (!options.isActive()) return;
+          const decoded = decodeEnvelopeTextSyncOrAsync(dataToText(rawData));
+          if (isPromiseLike(decoded)) {
+            return decoded.then((env) => {
+              if (!options.isActive()) return;
+              return options.onEnvelope(env);
+            });
+          }
+          return options.onEnvelope(decoded);
+        })
+        .catch((error: unknown) => {
+          if (!options.isActive()) return;
+          options.onError(error instanceof Error ? error : new Error(String(error)));
+        })
+        .finally(() => {
+          pending -= 1;
+        });
+      return;
+    }
+    try {
+      const decoded = decodeEnvelopeTextSyncOrAsync(dataToText(rawData));
+      if (isPromiseLike(decoded)) {
+        trackAsync(
+          decoded.then((env) => {
+            if (!options.isActive()) return;
+            return options.onEnvelope(env);
+          }),
+        );
+        return;
+      }
+      const result = options.onEnvelope(decoded);
+      if (result && isPromiseLike(result)) {
+        trackAsync(result);
+      }
+    } catch (error) {
+      if (!options.isActive()) return;
+      options.onError(error instanceof Error ? error : new Error(String(error)));
+    }
+  };
+}
+
 export class SyncConnection {
   private ws: WebSocketLike | null = null;
   private environment: WebClientEnvironmentRecord | null = null;
@@ -466,13 +578,21 @@ export class SyncConnection {
     const maxFrameBytes = this.latestHello?.features.chunkedEnvelopes?.enabled === true
       ? Math.max(1_025, Math.floor(this.latestHello.features.chunkedEnvelopes.maxFrameBytes))
       : null;
+    let triedSyncFastPath = false;
     if (this.outboundSendPending === 0) {
-      const syncFrame = tryEncodeEnvelopeSync(input, {
-        compression: negotiated,
-        maxFrameBytes,
-      });
-      if (syncFrame !== null) {
-        socket.send(syncFrame);
+      triedSyncFastPath = true;
+      try {
+        const syncFrame = tryEncodeEnvelopeSync(input, {
+          compression: negotiated,
+          maxFrameBytes,
+        });
+        if (syncFrame !== null) {
+          socket.send(syncFrame);
+          return;
+        }
+      } catch (error) {
+        if (!this.isCurrentSocket(socket, generation)) return;
+        this.emit("error", error instanceof Error ? error : new Error(String(error)));
         return;
       }
     }
@@ -482,6 +602,7 @@ export class SyncConnection {
         const frames = await encodeEnvelopeFrames(input, {
           compression: negotiated,
           maxFrameBytes,
+          skipSyncFastPath: triedSyncFastPath,
         });
         if (!this.isCurrentSocket(socket, generation) || socket.readyState !== SOCKET_OPEN) return;
         for (const frame of frames) socket.send(frame);
@@ -574,16 +695,6 @@ export class SyncConnection {
 
     let lastError: Error | null = null;
     try {
-      if (dialable.length === 1) {
-        await this.connectEndpoint(
-          environment,
-          dialable[0]!,
-          correlationId,
-          openTimeoutFor(dialable[0]!, 0),
-          connectionAttempt,
-        );
-        return;
-      }
       await this.raceConnectCandidates(
         environment,
         dialable,
@@ -680,7 +791,7 @@ export class SyncConnection {
             return;
           }
         }
-        const handle = this.startRaceCandidate(
+        const handle = this.createRaceCandidate(
           environment,
           candidate,
           correlationId,
@@ -688,6 +799,7 @@ export class SyncConnection {
           connectionAttempt,
           operationGeneration,
           {
+            hasOtherCandidates: () => inFlight.size > 1 || nextIndex < dialable.length,
             onWin: (socket, payload, bindLiveHandlers) => {
               if (settled || operationGeneration !== this.operationGeneration) {
                 return false;
@@ -699,6 +811,7 @@ export class SyncConnection {
               const generation = ++this.connectionGeneration;
               this.outboundSendPending = 0;
               this.ws = socket;
+              this.lastInboundAtMs = Date.now();
               this.envelopeChunks.reset();
               bindLiveHandlers(generation);
               if (!this.finishConnected(socket, environment, candidate.url, payload, generation)) {
@@ -741,13 +854,14 @@ export class SyncConnection {
         );
         inFlight.add(handle);
         scheduleNextStagger();
+        handle.start();
       };
 
       launchNext();
     });
   }
 
-  private startRaceCandidate(
+  private createRaceCandidate(
     environment: WebClientEnvironmentRecord,
     candidate: BrowserDialCandidate,
     correlationId: string,
@@ -755,6 +869,7 @@ export class SyncConnection {
     connectionAttempt: NonNullable<SyncPeerMetadata["connectionAttempt"]>,
     operationGeneration: number,
     callbacks: {
+      hasOtherCandidates: () => boolean;
       onWin: (
         socket: WebSocketLike,
         payload: SyncHelloOkPayload,
@@ -762,7 +877,7 @@ export class SyncConnection {
       ) => boolean;
       onFail: (error: Error) => void;
     },
-  ): { cancel: (reason: string) => void } {
+  ): { cancel: (reason: string) => void; start: () => void } {
     const throughRelay = browserEndpointRequiresRelayAccess(candidate);
     let cancelled = false;
     let currentCancel: ((reason: string) => void) | null = null;
@@ -770,14 +885,23 @@ export class SyncConnection {
     const runAttempt = (useRelayReadyV2: boolean) => {
       if (cancelled || operationGeneration !== this.operationGeneration) return;
       const endpoint = candidate.url;
-      const preparedAuth = this.preparePairedHelloAuth(environment, throughRelay);
-      void preparedAuth.catch(() => undefined);
-      const relayEndpoint = throughRelay
-        ? withRelayCorrelationId(endpoint, correlationId)
-        : endpoint;
-      const socket = this.socketFactory(
-        useRelayReadyV2 ? withRelayReadyNegotiation(relayEndpoint) : relayEndpoint,
-      );
+      let socket: WebSocketLike;
+      let preparedAuth: PreparedPairedHelloAuth | null;
+      try {
+        preparedAuth = this.preparePairedHelloAuth(environment, throughRelay);
+        // Authentication preparation starts with the dial. Observe an early
+        // rejection until onopen awaits the same promise so it cannot be reported
+        // as unhandled while the transport is still opening.
+        void preparedAuth.catch(() => undefined);
+        const dialUrl = dialUrlForCandidate(candidate, throughRelay, correlationId, useRelayReadyV2);
+        socket = this.socketFactory(dialUrl);
+      } catch (error) {
+        if (!cancelled) {
+          callbacks.onFail(error instanceof Error ? error : new Error(String(error)));
+        }
+        return;
+      }
+
       let attemptSettled = false;
       let won = false;
       let liveGeneration = -1;
@@ -785,40 +909,44 @@ export class SyncConnection {
       let relayNegotiationTimeout: ReturnType<typeof setTimeout> | null = null;
       let helloStarted = false;
       let relayAccepted = false;
-      let inboundMessages = Promise.resolve();
-      let inboundPending = 0;
       const localChunks = createEnvelopeChunkAssembler();
 
       const clearDeadlines = () => {
         clearTimeout(openTimeout);
         if (helloTimeout) clearTimeout(helloTimeout);
         if (relayNegotiationTimeout) clearTimeout(relayNegotiationTimeout);
+        helloTimeout = null;
+        relayNegotiationTimeout = null;
       };
 
-      const closeSocketQuietly = (reason: string) => {
+      const detachHandlers = () => {
         socket.onopen = null;
         socket.onmessage = null;
         socket.onclose = null;
         socket.onerror = null;
         localChunks.reset();
+        preparedAuth = null;
+      };
+
+      const closeSocketQuietly = (reason: string) => {
+        detachHandlers();
         try {
           socket.close(4000, reason);
         } catch {
-          // Ignore close failures while abandoning a losing candidate.
+          // Ignore close failures while abandoning a failed or losing candidate.
         }
       };
 
-      const failAttempt = (error: Error, closeReason?: string) => {
+      const failAttempt = (error: Error, closeReason?: string, alreadyClosed = false) => {
         if (attemptSettled) return;
         attemptSettled = true;
         clearDeadlines();
-        if (closeReason) closeSocketQuietly(closeReason);
-        else {
-          socket.onopen = null;
-          socket.onmessage = null;
-          socket.onclose = null;
-          socket.onerror = null;
-          localChunks.reset();
+        if (alreadyClosed) {
+          detachHandlers();
+        } else {
+          // Always close non-closed failed candidates so an abandoned handshake
+          // socket cannot stay open and occupy the host's connectionAttempt slot.
+          closeSocketQuietly(closeReason ?? "Connection attempt failed");
         }
         if (throughRelay && useRelayReadyV2 && error instanceof RelayReadyNegotiationTimeoutError && !cancelled) {
           runAttempt(false);
@@ -839,15 +967,16 @@ export class SyncConnection {
       }, openTimeoutMs);
 
       const startHello = () => {
-        if (attemptSettled || cancelled || helloStarted || operationGeneration !== this.operationGeneration) return;
+        if (attemptSettled || cancelled || helloStarted || !preparedAuth || operationGeneration !== this.operationGeneration) return;
         helloStarted = true;
         if (relayNegotiationTimeout) clearTimeout(relayNegotiationTimeout);
         relayNegotiationTimeout = null;
+        const authPromise = preparedAuth;
         void this.sendHelloForSocket(
           socket,
           () => !attemptSettled && !cancelled && operationGeneration === this.operationGeneration,
           environment,
-          preparedAuth,
+          authPromise,
           connectionAttempt,
         ).catch((error) => {
           if (attemptSettled || cancelled) return;
@@ -861,23 +990,7 @@ export class SyncConnection {
         }
         if (attemptSettled || cancelled || operationGeneration !== this.operationGeneration) return;
         if (envelope.type === "envelope_chunk") {
-          const chunk = parseEnvelopeChunkPayload(envelope.payload);
-          if (!chunk) throw new Error("Invalid envelope_chunk payload.");
-          const reassembled = localChunks.add(chunk);
-          if (!reassembled) return;
-          const nested = decodeEnvelopeTextSyncOrAsync(reassembled);
-          if (isPromiseLike(nested)) {
-            return nested.then((inner) => {
-              if (inner.type === "envelope_chunk") {
-                throw new Error("Nested envelope_chunk frames are not allowed.");
-              }
-              return handleDecoded(inner);
-            });
-          }
-          if (nested.type === "envelope_chunk") {
-            throw new Error("Nested envelope_chunk frames are not allowed.");
-          }
-          return handleDecoded(nested);
+          return reassembleEnvelopeChunk(envelope, localChunks, (inner) => handleDecoded(inner));
         }
         if (envelope.type === "hello_ok") {
           const payload = envelope.payload as SyncHelloOkPayload;
@@ -892,7 +1005,7 @@ export class SyncConnection {
           }
           clearDeadlines();
           localChunks.reset();
-          this.lastInboundAtMs = Date.now();
+          preparedAuth = null;
           const accepted = callbacks.onWin(socket, payload, (generation) => {
             won = true;
             attemptSettled = true;
@@ -912,12 +1025,10 @@ export class SyncConnection {
         }
         if (envelope.type === "hello_error") {
           const payload = envelope.payload as SyncHelloErrorPayload;
-          if (payload.code === "connection_attempt_superseded") {
-            failAttempt(new Error(payload.message || "Connection attempt superseded."));
-            return;
-          }
-          const error = this.handleAuthFailure(environment, payload);
-          failAttempt(error);
+          const error = this.handleAuthFailure(environment, payload, {
+            suppressNonTerminalErrorStatus: callbacks.hasOtherCandidates(),
+          });
+          failAttempt(error, "Authentication rejected");
           if (error.code === "attributed_auth_failed") {
             this.emit("pairingRejected", {
               envId: environment.envId,
@@ -927,32 +1038,22 @@ export class SyncConnection {
         }
       };
 
-      const enqueueAsyncDecode = (rawData: unknown) => {
-        inboundPending += 1;
-        inboundMessages = inboundMessages
-          .then(() => {
-            if (won ? !this.isCurrentSocket(socket, liveGeneration) : (attemptSettled || cancelled)) return;
-            const decoded = decodeEnvelopeTextSyncOrAsync(dataToText(rawData));
-            if (isPromiseLike(decoded)) {
-              return decoded.then((env) => handleDecoded(env));
-            }
-            return handleDecoded(decoded);
-          })
-          .catch((error) => {
-            if (won) return;
-            if (!attemptSettled && !cancelled) {
-              failAttempt(error instanceof Error ? error : new Error(String(error)));
-            }
-          })
-          .finally(() => {
-            inboundPending -= 1;
-          });
-      };
+      const processInboundFrame = createInboundFrameQueue({
+        isActive: () => (won
+          ? this.isCurrentSocket(socket, liveGeneration)
+          : (!attemptSettled && !cancelled && operationGeneration === this.operationGeneration)),
+        onEnvelope: handleDecoded,
+        onError: (error) => {
+          if (!won) failAttempt(error, "Invalid sync frame");
+        },
+      });
 
       socket.onopen = () => {
         if (attemptSettled || cancelled || operationGeneration !== this.operationGeneration) return;
         clearTimeout(openTimeout);
         helloTimeout = setTimeout(() => {
+          // The machine behind the relay did not answer (asleep, offline, or
+          // on a slow link); the client retries. ADE-WEB-C.
           failAttempt(markExpected(new Error(`Timed out authenticating with ${endpoint}.`), "network"), "Authenticated hello timeout");
         }, this.authenticatedHelloTimeoutMs);
         if (!useRelayReadyV2) {
@@ -961,15 +1062,15 @@ export class SyncConnection {
         }
         relayNegotiationTimeout = setTimeout(() => {
           relayNegotiationTimeout = null;
+          // Never send ADE data on a socket that requested ready-v2: a delayed
+          // accepted frame would make the Worker reject that data as pre-ready.
+          // Retry the same route on a fresh, explicitly legacy socket instead.
           failAttempt(new RelayReadyNegotiationTimeoutError(), "Relay readiness negotiation timeout");
         }, RELAY_READY_NEGOTIATION_WINDOW_MS);
       };
 
       socket.onmessage = (event) => {
-        if (won) {
-          if (!this.isCurrentSocket(socket, liveGeneration)) return;
-        } else {
-          if (attemptSettled || cancelled || operationGeneration !== this.operationGeneration) return;
+        if (!won && !attemptSettled && !cancelled && operationGeneration === this.operationGeneration) {
           if (throughRelay && !helloStarted) {
             const transport = relayTransportFrame(event.data);
             if (transport) {
@@ -984,53 +1085,12 @@ export class SyncConnection {
             }
           }
         }
-        if (inboundPending > 0) {
-          enqueueAsyncDecode(event.data);
-          return;
-        }
-        try {
-          const decoded = decodeEnvelopeTextSyncOrAsync(dataToText(event.data));
-          if (isPromiseLike(decoded)) {
-            inboundPending += 1;
-            inboundMessages = inboundMessages
-              .then(() => decoded.then((env) => handleDecoded(env)))
-              .catch((error) => {
-                if (won) return;
-                if (!attemptSettled && !cancelled) {
-                  failAttempt(error instanceof Error ? error : new Error(String(error)));
-                }
-              })
-              .finally(() => {
-                inboundPending -= 1;
-              });
-            return;
-          }
-          const result = handleDecoded(decoded);
-          if (result && isPromiseLike(result)) {
-            inboundPending += 1;
-            inboundMessages = inboundMessages
-              .then(() => result)
-              .catch((error) => {
-                if (won) return;
-                if (!attemptSettled && !cancelled) {
-                  failAttempt(error instanceof Error ? error : new Error(String(error)));
-                }
-              })
-              .finally(() => {
-                inboundPending -= 1;
-              });
-          }
-        } catch (error) {
-          if (!won && !attemptSettled && !cancelled) {
-            failAttempt(error instanceof Error ? error : new Error(String(error)));
-          }
-        }
+        processInboundFrame(event.data);
       };
 
       socket.onerror = () => {
-        if (won) return;
-        if (attemptSettled || cancelled) return;
-        failAttempt(new Error(`WebSocket failed for ${endpoint}.`));
+        if (won || attemptSettled || cancelled) return;
+        failAttempt(new Error(`WebSocket failed for ${endpoint}.`), "WebSocket error");
       };
 
       socket.onclose = (event) => {
@@ -1040,251 +1100,17 @@ export class SyncConnection {
           return;
         }
         if (attemptSettled || cancelled) return;
-        failAttempt(this.errorForClose(event));
+        failAttempt(this.errorForClose(event), undefined, true);
       };
     };
 
-    runAttempt(throughRelay);
     return {
       cancel: (reason: string) => {
         cancelled = true;
         currentCancel?.(reason);
       },
+      start: () => runAttempt(throughRelay),
     };
-  }
-
-  private async connectEndpoint(
-    environment: WebClientEnvironmentRecord,
-    candidate: BrowserDialCandidate,
-    correlationId: string,
-    openTimeoutMs: number,
-    connectionAttempt: NonNullable<SyncPeerMetadata["connectionAttempt"]>,
-  ): Promise<void> {
-    const throughRelay = browserEndpointRequiresRelayAccess(candidate);
-    try {
-      await this.connectEndpointAttempt(environment, candidate, throughRelay, correlationId, openTimeoutMs, connectionAttempt);
-    } catch (error) {
-      if (!throughRelay || !(error instanceof RelayReadyNegotiationTimeoutError)) throw error;
-      await this.connectEndpointAttempt(environment, candidate, false, correlationId, openTimeoutMs, connectionAttempt);
-    }
-  }
-
-  private async connectEndpointAttempt(
-    environment: WebClientEnvironmentRecord,
-    candidate: BrowserDialCandidate,
-    useRelayReadyV2: boolean,
-    correlationId: string,
-    openTimeoutMs: number,
-    connectionAttempt: NonNullable<SyncPeerMetadata["connectionAttempt"]>,
-  ): Promise<void> {
-    const generation = ++this.connectionGeneration;
-    this.outboundSendPending = 0;
-    const endpoint = candidate.url;
-    const throughRelay = browserEndpointRequiresRelayAccess(candidate);
-    const preparedAuth = this.preparePairedHelloAuth(
-      environment,
-      throughRelay,
-    );
-    // Authentication preparation starts with the dial. Observe an early
-    // rejection until onopen awaits the same promise so it cannot be reported
-    // as unhandled while the transport is still opening.
-    void preparedAuth.catch(() => undefined);
-    const relayEndpoint = throughRelay
-      ? withRelayCorrelationId(endpoint, correlationId)
-      : endpoint;
-    const socket = this.socketFactory(
-      useRelayReadyV2 ? withRelayReadyNegotiation(relayEndpoint) : relayEndpoint,
-    );
-    this.ws = socket;
-    this.status.endpoint = endpoint;
-    this.emit("statusChanged", this.getStatus());
-    if (!this.isCurrentSocket(socket, generation)) throw new StaleSocketAttemptError();
-    let settled = false;
-    await new Promise<void>((resolve, reject) => {
-      let helloTimeout: ReturnType<typeof setTimeout> | null = null;
-      let relayNegotiationTimeout: ReturnType<typeof setTimeout> | null = null;
-      let helloStarted = false;
-      let relayAccepted = false;
-      let inboundMessages = Promise.resolve();
-      let inboundPending = 0;
-      let cancelAttempt: () => void = () => {};
-      const clearDeadlines = () => {
-        clearTimeout(openTimeout);
-        if (helloTimeout) clearTimeout(helloTimeout);
-        if (relayNegotiationTimeout) clearTimeout(relayNegotiationTimeout);
-      };
-      const startHello = () => {
-        if (settled || helloStarted || !this.isCurrentSocket(socket, generation)) return;
-        helloStarted = true;
-        if (relayNegotiationTimeout) clearTimeout(relayNegotiationTimeout);
-        relayNegotiationTimeout = null;
-        void this.sendHello(socket, generation, environment, preparedAuth, connectionAttempt).catch((error) => {
-          if (!this.isCurrentSocket(socket, generation)) return;
-          fail(error instanceof Error ? error : new Error(String(error)), "Hello preparation failed");
-        });
-      };
-      const fail = (error: Error, closeReason?: string) => {
-        if (settled) return;
-        settled = true;
-        clearDeadlines();
-        if (this.pendingAttemptCancel === cancelAttempt) this.pendingAttemptCancel = null;
-        if (closeReason) {
-          socket.onclose = null;
-          try {
-            socket.close(4000, closeReason);
-          } catch {
-            // Ignore close failures while abandoning this candidate.
-          }
-        }
-        reject(error);
-      };
-      cancelAttempt = () => fail(new StaleSocketAttemptError(), "Connection attempt superseded");
-      this.pendingAttemptCancel = cancelAttempt;
-      const openTimeout = setTimeout(() => {
-        fail(markExpected(new Error(`Timed out opening ${endpoint}.`), "network"), "Transport open timeout");
-      }, openTimeoutMs);
-
-      const callbacks = {
-        onHelloOk: (payload: SyncHelloOkPayload) => {
-          if (settled || !this.isCurrentSocket(socket, generation)) return;
-          if (payload.brain?.deviceId?.trim() !== environment.hostDeviceId) {
-            fail(new Error("Connected machine identity did not match the stored pairing."));
-            return;
-          }
-          const compatibilityError = this.requireInvalidationOnlyV1(payload);
-          if (compatibilityError) {
-            fail(compatibilityError, `Incompatible ${BRAND.NAME} host`);
-            return;
-          }
-          if (!this.finishConnected(socket, environment, endpoint, payload, generation)) {
-            fail(new StaleSocketAttemptError(), "Connection attempt superseded");
-            return;
-          }
-          settled = true;
-          clearDeadlines();
-          if (this.pendingAttemptCancel === cancelAttempt) this.pendingAttemptCancel = null;
-          resolve();
-        },
-        onHelloError: (payload: SyncHelloErrorPayload) => {
-          if (settled || !this.isCurrentSocket(socket, generation)) return;
-          const error = this.handleAuthFailure(environment, payload);
-          fail(error);
-          if (error.code === "attributed_auth_failed") {
-            this.emit("pairingRejected", {
-              envId: environment.envId,
-              hostDeviceId: environment.hostDeviceId,
-            });
-          }
-        },
-      };
-
-      const enqueueAsyncInbound = (rawData: unknown) => {
-        inboundPending += 1;
-        inboundMessages = inboundMessages
-          .then(() => {
-            if (!this.isCurrentSocket(socket, generation)) return;
-            const decoded = decodeEnvelopeTextSyncOrAsync(dataToText(rawData));
-            if (isPromiseLike(decoded)) {
-              return decoded.then((env) => this.handleDecodedEnvelope(env, socket, generation, callbacks));
-            }
-            return this.handleDecodedEnvelope(decoded, socket, generation, callbacks);
-          })
-          .catch((error) => {
-            if (!this.isCurrentSocket(socket, generation)) return;
-            fail(error instanceof Error ? error : new Error(String(error)));
-          })
-          .finally(() => {
-            inboundPending -= 1;
-          });
-      };
-
-      socket.onopen = () => {
-        if (settled || !this.isCurrentSocket(socket, generation)) return;
-        clearTimeout(openTimeout);
-        helloTimeout = setTimeout(() => {
-          // The machine behind the relay did not answer (asleep, offline, or
-          // on a slow link); the client retries. ADE-WEB-C.
-          fail(markExpected(new Error(`Timed out authenticating with ${endpoint}.`), "network"), "Authenticated hello timeout");
-        }, this.authenticatedHelloTimeoutMs);
-        if (!useRelayReadyV2) {
-          startHello();
-          return;
-        }
-        relayNegotiationTimeout = setTimeout(() => {
-          relayNegotiationTimeout = null;
-          // Never send ADE data on a socket that requested ready-v2: a delayed
-          // accepted frame would make the Worker reject that data as pre-ready.
-          // Retry the same route on a fresh, explicitly legacy socket instead.
-          fail(new RelayReadyNegotiationTimeoutError(), "Relay readiness negotiation timeout");
-        }, RELAY_READY_NEGOTIATION_WINDOW_MS);
-      };
-      socket.onmessage = (event) => {
-        if (!this.isCurrentSocket(socket, generation)) return;
-        if (throughRelay && !helloStarted) {
-          const transport = relayTransportFrame(event.data);
-          if (transport) {
-            if (relayNegotiationTimeout) clearTimeout(relayNegotiationTimeout);
-            relayNegotiationTimeout = null;
-            if (transport.t === "accepted") {
-              relayAccepted = true;
-            } else if (relayAccepted) {
-              startHello();
-            }
-            // accepted means this Worker enforces readiness. Keep waiting for
-            // final ready within the existing overall authenticated-hello budget.
-            return;
-          }
-        }
-        if (inboundPending > 0) {
-          enqueueAsyncInbound(event.data);
-          return;
-        }
-        try {
-          const decoded = decodeEnvelopeTextSyncOrAsync(dataToText(event.data));
-          if (isPromiseLike(decoded)) {
-            inboundPending += 1;
-            inboundMessages = inboundMessages
-              .then(() => decoded.then((env) => this.handleDecodedEnvelope(env, socket, generation, callbacks)))
-              .catch((error) => {
-                if (!this.isCurrentSocket(socket, generation)) return;
-                fail(error instanceof Error ? error : new Error(String(error)));
-              })
-              .finally(() => {
-                inboundPending -= 1;
-              });
-            return;
-          }
-          const result = this.handleDecodedEnvelope(decoded, socket, generation, callbacks);
-          if (result && isPromiseLike(result)) {
-            inboundPending += 1;
-            inboundMessages = inboundMessages
-              .then(() => result)
-              .catch((error) => {
-                if (!this.isCurrentSocket(socket, generation)) return;
-                fail(error instanceof Error ? error : new Error(String(error)));
-              })
-              .finally(() => {
-                inboundPending -= 1;
-              });
-          }
-        } catch (error) {
-          if (!this.isCurrentSocket(socket, generation)) return;
-          fail(error instanceof Error ? error : new Error(String(error)));
-        }
-      };
-      socket.onerror = () => {
-        if (!this.isCurrentSocket(socket, generation)) return;
-        fail(new Error(`WebSocket failed for ${endpoint}.`));
-      };
-      socket.onclose = (event) => {
-        if (!this.isCurrentSocket(socket, generation)) return;
-        if (!settled) {
-          fail(this.errorForClose(event));
-          return;
-        }
-        this.handleClose(event, false, socket, generation);
-      };
-    });
   }
 
   private async pairWithAccountOnEndpoint(
@@ -1313,11 +1139,8 @@ export class SyncConnection {
     this.outboundSendPending = 0;
     const endpoint = candidate.url;
     const throughRelay = browserEndpointRequiresRelayAccess(candidate);
-    const relayEndpoint = throughRelay
-      ? withRelayCorrelationId(endpoint, correlationId)
-      : endpoint;
     const socket = this.socketFactory(
-      useRelayReadyV2 ? withRelayReadyNegotiation(relayEndpoint) : relayEndpoint,
+      dialUrlForCandidate(candidate, throughRelay, correlationId, useRelayReadyV2),
     );
     this.ws = socket;
     this.shouldReconnect = false;
@@ -1329,8 +1152,6 @@ export class SyncConnection {
       let relayNegotiationTimeout: ReturnType<typeof setTimeout> | null = null;
       let helloStarted = false;
       let relayAccepted = false;
-      let inboundMessages = Promise.resolve();
-      let inboundPending = 0;
       let cancelAttempt: () => void = () => {};
       const clearDeadlines = () => {
         clearTimeout(openTimeout);
@@ -1461,25 +1282,13 @@ export class SyncConnection {
         },
       };
 
-      const enqueueAsyncInbound = (rawData: unknown) => {
-        inboundPending += 1;
-        inboundMessages = inboundMessages
-          .then(() => {
-            if (!this.isCurrentSocket(socket, generation)) return;
-            const decoded = decodeEnvelopeTextSyncOrAsync(dataToText(rawData));
-            if (isPromiseLike(decoded)) {
-              return decoded.then((env) => this.handleDecodedEnvelope(env, socket, generation, accountCallbacks));
-            }
-            return this.handleDecodedEnvelope(decoded, socket, generation, accountCallbacks);
-          })
-          .catch((error) => {
-            if (!this.isCurrentSocket(socket, generation)) return;
-            fail(error instanceof Error ? error : new Error(String(error)));
-          })
-          .finally(() => {
-            inboundPending -= 1;
-          });
-      };
+      const processInboundFrame = createInboundFrameQueue({
+        isActive: () => this.isCurrentSocket(socket, generation),
+        onEnvelope: (env) => this.handleDecodedEnvelope(env, socket, generation, accountCallbacks),
+        onError: (error) => {
+          if (!settled) fail(error, "Invalid sync frame");
+        },
+      });
 
       socket.onmessage = (event) => {
         if (!this.isCurrentSocket(socket, generation)) return;
@@ -1496,42 +1305,7 @@ export class SyncConnection {
             return;
           }
         }
-        if (inboundPending > 0) {
-          enqueueAsyncInbound(event.data);
-          return;
-        }
-        try {
-          const decoded = decodeEnvelopeTextSyncOrAsync(dataToText(event.data));
-          if (isPromiseLike(decoded)) {
-            inboundPending += 1;
-            inboundMessages = inboundMessages
-              .then(() => decoded.then((env) => this.handleDecodedEnvelope(env, socket, generation, accountCallbacks)))
-              .catch((error) => {
-                if (!this.isCurrentSocket(socket, generation)) return;
-                fail(error instanceof Error ? error : new Error(String(error)));
-              })
-              .finally(() => {
-                inboundPending -= 1;
-              });
-            return;
-          }
-          const result = this.handleDecodedEnvelope(decoded, socket, generation, accountCallbacks);
-          if (result && isPromiseLike(result)) {
-            inboundPending += 1;
-            inboundMessages = inboundMessages
-              .then(() => result)
-              .catch((error) => {
-                if (!this.isCurrentSocket(socket, generation)) return;
-                fail(error instanceof Error ? error : new Error(String(error)));
-              })
-              .finally(() => {
-                inboundPending -= 1;
-              });
-          }
-        } catch (error) {
-          if (!this.isCurrentSocket(socket, generation)) return;
-          fail(error instanceof Error ? error : new Error(String(error)));
-        }
+        processInboundFrame(event.data);
       };
       socket.onerror = () => {
         if (!this.isCurrentSocket(socket, generation)) return;
@@ -1565,22 +1339,6 @@ export class SyncConnection {
       dpop: preparedDpop,
       relayAccountToken: preparedRelayAccountToken,
     }));
-  }
-
-  private async sendHello(
-    socket: WebSocketLike,
-    generation: number,
-    environment: WebClientEnvironmentRecord,
-    preparedAuth: PreparedPairedHelloAuth,
-    connectionAttempt: NonNullable<SyncPeerMetadata["connectionAttempt"]>,
-  ): Promise<void> {
-    await this.sendHelloForSocket(
-      socket,
-      () => this.isCurrentSocket(socket, generation),
-      environment,
-      preparedAuth,
-      connectionAttempt,
-    );
   }
 
   private async sendHelloForSocket(
@@ -1643,26 +1401,10 @@ export class SyncConnection {
     // `lastSeenAt` lazily from `lastInboundAtMs`.
     this.lastInboundAtMs = Date.now();
     if (envelope.type === "envelope_chunk") {
-      const chunk = parseEnvelopeChunkPayload(envelope.payload);
-      if (!chunk) throw new Error("Invalid envelope_chunk payload.");
-      const reassembled = this.envelopeChunks.add(chunk);
-      if (!reassembled) return;
-      const nested = decodeEnvelopeTextSyncOrAsync(reassembled);
-      if (isPromiseLike(nested)) {
-        return nested.then((inner) => {
-          if (inner.type === "envelope_chunk") {
-            throw new Error("Nested envelope_chunk frames are not allowed.");
-          }
-          if (!this.isCurrentSocket(socket, generation)) return;
-          this.dispatchDecodedEnvelope(inner, socket, generation, callbacks);
-        });
-      }
-      if (nested.type === "envelope_chunk") {
-        throw new Error("Nested envelope_chunk frames are not allowed.");
-      }
-      if (!this.isCurrentSocket(socket, generation)) return;
-      this.dispatchDecodedEnvelope(nested, socket, generation, callbacks);
-      return;
+      return reassembleEnvelopeChunk(envelope, this.envelopeChunks, (inner) => {
+        if (!this.isCurrentSocket(socket, generation)) return;
+        this.dispatchDecodedEnvelope(inner, socket, generation, callbacks);
+      });
     }
     this.dispatchDecodedEnvelope(envelope, socket, generation, callbacks);
   }
@@ -2004,7 +1746,18 @@ export class SyncConnection {
     this.scheduleRelayAuthorizationRetry(attempt.generation, !requiresFreshToken);
   }
 
-  private handleAuthFailure(environment: WebClientEnvironmentRecord, payload: SyncHelloErrorPayload): SyncConnectionError {
+  private handleAuthFailure(
+    environment: WebClientEnvironmentRecord,
+    payload: SyncHelloErrorPayload,
+    options: { suppressNonTerminalErrorStatus?: boolean } = {},
+  ): SyncConnectionError {
+    if (payload.code === "connection_attempt_superseded") {
+      return new SyncConnectionError(
+        payload.message || "Connection attempt superseded.",
+        payload.code,
+        payload,
+      );
+    }
     if (payload.code === "protocol_version_mismatch") {
       this.shouldReconnect = false;
       const message = protocolVersionMismatchMessage(payload);
@@ -2023,7 +1776,9 @@ export class SyncConnection {
     // accounts is not: stop dialing, but keep the pairing and show the host's
     // own message so the fix ("update ADE over there") is the one displayed.
     if (payload.code === "account_session_changed") {
-      this.setStatus({ state: "error", error: payload.message });
+      if (!options.suppressNonTerminalErrorStatus) {
+        this.setStatus({ state: "error", error: payload.message });
+      }
       return new SyncConnectionError(payload.message, "account_session_changed", payload);
     }
     if (payload.code === "host_update_required") {
@@ -2055,7 +1810,9 @@ export class SyncConnection {
       });
       return new SyncConnectionError(payload.message, "terminal_auth_failed", payload);
     }
-    this.setStatus({ state: "error", error: payload.message });
+    if (!options.suppressNonTerminalErrorStatus) {
+      this.setStatus({ state: "error", error: payload.message });
+    }
     return new SyncConnectionError(payload.message, "auth_failed", payload);
   }
 
@@ -2119,7 +1876,11 @@ export class SyncConnection {
         ? Date.now() - this.lastInboundAtMs
         : fallbackIntervalMs;
       if (elapsedMs < fallbackIntervalMs) {
-        this.scheduleHeartbeatFallback(Math.max(1, fallbackIntervalMs - elapsedMs));
+        const remainingMs = Math.min(
+          fallbackIntervalMs,
+          Math.max(1, fallbackIntervalMs - Math.max(0, elapsedMs)),
+        );
+        this.scheduleHeartbeatFallback(remainingMs);
         return;
       }
       this.send({

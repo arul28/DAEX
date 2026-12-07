@@ -1,6 +1,7 @@
 import * as Sentry from "@sentry/cloudflare";
 import {
   type AccountMappingRow,
+  awaitAllBackgroundTasks,
   base64ToBytes,
   base64UrlEncode,
   claimPeriodicRun,
@@ -21,6 +22,7 @@ import {
   readString,
   type RelayEnv,
   requireWebSocketUpgrade,
+  runAfterResponse,
   sha256Hex,
   text,
   toHex,
@@ -47,7 +49,6 @@ import {
 } from "./linearEvents";
 import { handleCursorRegister, handleCursorWebhook, handleListCursorEvents } from "./cursorEvents";
 import { githubEventFacts, githubRepoTopic, wakeCloudComputersForTopics } from "./cloudEventWakes";
-import { runAfterResponse } from "./linearAgentCore";
 
 export type { RelayEnv } from "./shared";
 export { verifyAccountToken } from "./auth";
@@ -1522,9 +1523,17 @@ async function handleGitHubWebhook(request: Request, env: RelayEnv, projectId: s
     )
     .run();
 
-  // Once the durable event insert commits, run wake-ups, throttled repo status
-  // bookkeeping, retention pruning, and cloud computer wakes after the 202
-  // response (matching Linear and custom webhooks).
+  // Installation lifecycle webhooks mutate installed/removed state and must
+  // commit before HTTP 202 so a rapid follow-up delivery cannot race them.
+  const isInstallationLifecycleEvent =
+    githubEvent === "installation" || githubEvent === "installation_repositories";
+  if (isInstallationLifecycleEvent) {
+    await updateAppRepositoryStatus(env, githubEvent, payload, receivedAt, appRepo);
+  }
+
+  // Once durable writes commit, run wake-ups, throttled non-installation repo
+  // freshness bookkeeping, retention pruning, and cloud computer wakes after
+  // the 202 response (matching Linear and custom webhooks).
   const repoTopic = githubRepoTopic(repoFullName);
   await runAfterResponse(ctx, async () => {
     const tasks: Promise<unknown>[] = [];
@@ -1541,13 +1550,15 @@ async function handleGitHubWebhook(request: Request, env: RelayEnv, projectId: s
         }),
       );
     }
-    tasks.push(updateAppRepositoryStatus(env, githubEvent, payload, receivedAt, appRepo));
+    if (!isInstallationLifecycleEvent) {
+      tasks.push(updateAppRepositoryStatus(env, githubEvent, payload, receivedAt, appRepo));
+    }
     tasks.push(pruneOldEvents(env));
     if (repoTopic) {
       tasks.push(wakeCloudComputersForTopics(env, [{ topic: repoTopic, facts: githubEventFacts(githubEvent, payload) }]));
     }
-    await Promise.all(tasks);
-  });
+    await awaitAllBackgroundTasks(tasks, "github_background_task_failed");
+  }, "github_background_task_failed");
 
   return json({ ok: true, duplicate: false, eventId }, { status: 202 });
 }

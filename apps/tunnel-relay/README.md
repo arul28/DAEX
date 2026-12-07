@@ -164,7 +164,9 @@ computer holding the pending sign-in.
   `PUT /__mcp-account` `{machineKey, op: "add"|"remove", reason?: "off"|"moved"}`
   (`add` and any non-`off` remove clear the machine from `off`);
   `POST /__mcp-account/front` `{machineKey}` (members only).
-- **Failover.** The Worker reads the account object and tries the front first,
+- **Failover.** The Worker reads the account object (caching non-empty
+  membership per isolate for up to 30 s and refreshing immediately on any
+  undelivered failover) and tries the front first,
   then the others newest-first. Each try goes to that machine's object with the
   internal header `x-ade-mcp-mount: a/<accountKey>`; any client copy of that
   header is dropped first, on every MCP route, so a client cannot fake a mount.

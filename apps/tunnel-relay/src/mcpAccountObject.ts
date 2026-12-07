@@ -44,16 +44,20 @@ type CachedMcpAccountState = {
  */
 const mcpAccountStateCache = new WeakMap<DurableObjectStorage, CachedMcpAccountState>();
 
-async function readMcpAccountStorage(storage: DurableObjectStorage): Promise<CachedMcpAccountState> {
+async function readMcpAccountStorage(
+  storage: DurableObjectStorage,
+  populateCache = true,
+): Promise<CachedMcpAccountState> {
   const stored = await storage.get<string[] | string | null>(["members", "front", OFF_MEMBERS_KEY]);
   const rawMembers = stored.get("members");
+  const rawFront = stored.get("front");
   const rawOff = stored.get(OFF_MEMBERS_KEY);
   const state: CachedMcpAccountState = {
     members: rawMembers === undefined ? [] : [...(rawMembers as string[])],
-    front: (stored.get("front") as string | null | undefined) ?? null,
+    front: typeof rawFront === "string" ? rawFront : null,
     off: rawOff === undefined ? [] : [...(rawOff as string[])],
   };
-  mcpAccountStateCache.set(storage, state);
+  if (populateCache) mcpAccountStateCache.set(storage, state);
   return state;
 }
 
@@ -96,7 +100,11 @@ export async function handleMcpAccount(
     if (state.front !== machineKey) {
       try {
         await storage.put("front", machineKey);
-        state.front = machineKey;
+        if (mcpAccountStateCache.get(storage) === state) {
+          mcpAccountStateCache.set(storage, { ...state, front: machineKey });
+        } else {
+          mcpAccountStateCache.delete(storage);
+        }
       } catch (error) {
         mcpAccountStateCache.delete(storage);
         throw error;
@@ -111,7 +119,7 @@ export async function handleMcpAccount(
   let front: string | null;
   let off: string[];
   try {
-    ({ members, front, off } = await readMcpAccountStorage(storage));
+    ({ members, front, off } = await readMcpAccountStorage(storage, false));
   } catch (error) {
     mcpAccountStateCache.delete(storage);
     throw error;

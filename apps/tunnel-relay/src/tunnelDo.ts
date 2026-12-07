@@ -375,7 +375,7 @@ export class TunnelDurableObject implements DurableObject {
       const epoch = this.alarmEpoch;
       const read = this.state.storage.getAlarm().then((alarm) => {
         if (this.alarmEpoch === epoch) this.cachedAlarmAt = alarm;
-        return alarm;
+        return this.cachedAlarmAt !== undefined ? this.cachedAlarmAt : alarm;
       }).finally(() => {
         if (this.pendingAlarmRead === read) this.pendingAlarmRead = null;
       });
@@ -385,6 +385,8 @@ export class TunnelDurableObject implements DurableObject {
   }
 
   private async setAlarmCached(time: number): Promise<void> {
+    this.alarmEpoch += 1;
+    this.pendingAlarmRead = null;
     const epoch = this.alarmEpoch;
     try {
       await this.state.storage.setAlarm(time);
@@ -398,8 +400,7 @@ export class TunnelDurableObject implements DurableObject {
   /** Moves the alarm earlier when needed; never later (the sweep shares it). */
   private async scheduleAlarmBy(time: number): Promise<void> {
     const current = await this.currentAlarm();
-    const latest = this.cachedAlarmAt !== undefined ? this.cachedAlarmAt : current;
-    if (latest === null || latest <= Date.now() || latest > time) {
+    if (current === null || current <= Date.now() || current > time) {
       await this.setAlarmCached(time);
     }
   }
@@ -506,7 +507,6 @@ export class TunnelDurableObject implements DurableObject {
     const epoch = requestedEpoch || LEGACY_CONTROL_EPOCH;
     const hmacKey = await this.loadHmacKey(secret);
     const verified = await verifySignedQuery({
-      secret,
       hmacKey,
       base: requestedEpoch
         ? buildHostSignatureBase(machineKey, requestedEpoch, ts)
@@ -677,7 +677,6 @@ export class TunnelDurableObject implements DurableObject {
     const epoch = requestedEpoch || LEGACY_CONTROL_EPOCH;
     const hmacKey = await this.loadHmacKey(secret);
     const verified = await verifySignedQuery({
-      secret,
       hmacKey,
       base: requestedEpoch
         ? buildPipeSignatureBase(machineKey, id, requestedEpoch, ts)
@@ -1419,8 +1418,7 @@ export class TunnelDurableObject implements DurableObject {
       this.state.getWebSockets("client").length > 0 || this.state.getWebSockets("pipe").length > 0;
     if (!hasNonControlSocket) return;
     const current = await this.currentAlarm();
-    const latest = this.cachedAlarmAt !== undefined ? this.cachedAlarmAt : current;
-    if (latest === null || latest <= Date.now()) {
+    if (current === null || current <= Date.now()) {
       await this.setAlarmCached(Date.now() + IDLE_MS);
     }
   }

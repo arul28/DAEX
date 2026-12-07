@@ -554,13 +554,14 @@ func decodeHydrationPayload<T: Decodable>(_ raw: Any, as type: T.Type, domainLab
 /// order the main actor sent them, so answers still apply in the order they
 /// arrived, as when the decode was synchronous.
 private let syncHydrationDecodeQueue = DispatchQueue(label: "com.ade.sync.hydration-decode", qos: .userInitiated)
+private let syncHydrationDecoder = JSONDecoder()
 
 /// `decodeHydrationPayload` on `syncHydrationDecodeQueue`. Callers keep every
 /// state change on the main actor and recheck their scope after the await.
-func decodeHydrationPayloadOffMain<T: Decodable>(_ raw: Any, as type: T.Type, domainLabel: String, decoder: JSONDecoder) async throws -> T {
+func decodeHydrationPayloadOffMain<T: Decodable>(_ raw: Any, as type: T.Type, domainLabel: String, decoder _: JSONDecoder? = nil) async throws -> T {
   try await withCheckedThrowingContinuation { continuation in
     syncHydrationDecodeQueue.async {
-      continuation.resume(with: Result { try decodeHydrationPayload(raw, as: type, domainLabel: domainLabel, decoder: decoder) })
+      continuation.resume(with: Result { try decodeHydrationPayload(raw, as: type, domainLabel: domainLabel, decoder: syncHydrationDecoder) })
     }
   }
 }
@@ -9062,8 +9063,7 @@ final class SyncService: ObservableObject {
           userInfo: [NSLocalizedDescriptionKey: timeoutMessage]
         )
       }
-      if let object = try? JSONSerialization.jsonObject(with: Data(frame.utf8)),
-         syncRelayTransportControl(from: object) != nil {
+      if syncRelayTransportControl(fromText: frame) != nil {
         continue
       }
       guard let preprocessed = try await Task.detached(priority: .userInitiated, operation: {
@@ -12639,6 +12639,7 @@ final class SyncService: ObservableObject {
           domainLabel: "work session",
           decoder: decoder
         )
+        try requireCurrentHydrationProjectScope(scope)
         partialList = true
         scheduleFullWorkSessionList(cacheKey: cacheKey)
       } else if let conditional = raw as? [String: Any] {
@@ -12648,6 +12649,7 @@ final class SyncService: ObservableObject {
            cached.key == cacheKey,
            cached.signature == signature {
           await awaitEarlierHydrationDecodes()
+          try requireCurrentHydrationProjectScope(scope)
           // An earlier full list may have landed during the wait; the newest
           // cached list for this key wins over the one this reply named.
           if let current = workSessionsConditionalCache, current.key == cacheKey {
@@ -12668,6 +12670,7 @@ final class SyncService: ObservableObject {
               domainLabel: "work session",
               decoder: decoder
             )
+            try requireCurrentHydrationProjectScope(scope)
             sessions = workSessionsApplyingDelta(
               base: cached.sessions,
               upserted: upserted,
@@ -12695,6 +12698,7 @@ final class SyncService: ObservableObject {
               domainLabel: "work session",
               decoder: decoder
             )
+            try requireCurrentHydrationProjectScope(scope)
             workSessionsConditionalCache = (fullObject?["signature"] as? String).map {
               (key: cacheKey, signature: $0, sessions: sessions)
             }
@@ -12709,10 +12713,12 @@ final class SyncService: ObservableObject {
             domainLabel: "work session",
             decoder: decoder
           )
+          try requireCurrentHydrationProjectScope(scope)
           workSessionsConditionalCache = signature.map { (key: cacheKey, signature: $0, sessions: sessions) }
         }
       } else {
         sessions = try await decodeHydrationPayloadOffMain(raw, as: [TerminalSessionSummary].self, domainLabel: "work session", decoder: decoder)
+        try requireCurrentHydrationProjectScope(scope)
         workSessionsConditionalCache = nil
       }
       // The decode above runs off the main actor; the project may have changed.
@@ -13626,15 +13632,18 @@ final class SyncService: ObservableObject {
         try requireCurrentHydrationProjectScope(scope)
         let fullObject = fullRaw as? [String: Any]
         prs = try await decodeHydrationPayloadOffMain(fullObject?["prs"] ?? fullRaw, as: [PrSummary].self, domainLabel: "pull request", decoder: decoder)
+        try requireCurrentHydrationProjectScope(scope)
         pullRequestListConditionalCache = (fullObject?["signature"] as? String).map { (key: cacheKey, signature: $0, prs: prs) }
       } else {
         prs = try await decodeHydrationPayloadOffMain(conditional["prs"] ?? listRaw, as: [PrSummary].self, domainLabel: "pull request", decoder: decoder)
+        try requireCurrentHydrationProjectScope(scope)
         if !activeOnly {
           pullRequestListConditionalCache = signature.map { (key: cacheKey, signature: $0, prs: prs) }
         }
       }
     } else {
       prs = try await decodeHydrationPayloadOffMain(listRaw, as: [PrSummary].self, domainLabel: "pull request", decoder: decoder)
+      try requireCurrentHydrationProjectScope(scope)
       if !activeOnly { pullRequestListConditionalCache = nil }
     }
     try requireCurrentHydrationProjectScope(scope)
@@ -23266,8 +23275,7 @@ final class SyncService: ObservableObject {
 
         while true {
           let text = try await mailbox.next()
-          if let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)),
-             syncRelayTransportControl(from: object) != nil {
+          if syncRelayTransportControl(fromText: text) != nil {
             continue
           }
           guard let preprocessed = try await Task.detached(priority: .userInitiated, operation: {
@@ -23358,8 +23366,7 @@ final class SyncService: ObservableObject {
           userInfo: [NSLocalizedDescriptionKey: "Relay accepted the connection but its secure bridge was not ready in time."]
         )
       case .frame(let text):
-        guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)),
-              let control = syncRelayTransportControl(from: object) else {
+        guard let control = syncRelayTransportControl(fromText: text) else {
           guard negotiation.acceptedV2 else {
             throw NSError(domain: "ADE", code: 36, userInfo: [NSLocalizedDescriptionKey: "Relay negotiation returned an invalid first frame."])
           }
@@ -26994,9 +27001,7 @@ final class SyncService: ObservableObject {
   ) -> Bool {
     let taskIdentifier = task.taskIdentifier
     guard var negotiation = relayTransportNegotiations[taskIdentifier],
-          syncMightBeRelayTransportControl(text),
-          let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)),
-          let control = syncRelayTransportControl(from: object) else { return false }
+          let control = syncRelayTransportControl(fromText: text) else { return false }
     let decision = negotiation.receive(control)
     relayTransportNegotiations[taskIdentifier] = negotiation
     if decision == .sendHello {

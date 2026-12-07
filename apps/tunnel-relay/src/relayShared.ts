@@ -139,16 +139,20 @@ export type SignedQueryResult = { ok: true } | { ok: false; reason: string };
  * of `base` under `secret` matching `sig`. Pure so it can be unit tested
  * without a live Durable Object.
  */
-export async function verifySignedQuery(args: {
-  secret: string;
-  base: string;
-  timestamp: string;
-  signature: string;
-  hmacKey?: CryptoKey;
-  nowSeconds?: number;
-  skewSeconds?: number;
-}): Promise<SignedQueryResult> {
-  const { secret, base, timestamp, signature, hmacKey } = args;
+export type SignedQueryCredential =
+  | { secret: string; hmacKey?: undefined }
+  | { hmacKey: CryptoKey; secret?: undefined };
+
+export async function verifySignedQuery(
+  args: SignedQueryCredential & {
+    base: string;
+    timestamp: string;
+    signature: string;
+    nowSeconds?: number;
+    skewSeconds?: number;
+  },
+): Promise<SignedQueryResult> {
+  const { base, timestamp, signature } = args;
   if (!timestamp || !signature) return { ok: false, reason: "missing ts or sig" };
   const timestampSeconds = parseTimestampSeconds(timestamp);
   const nowSeconds = args.nowSeconds ?? Math.floor(Date.now() / 1000);
@@ -156,9 +160,9 @@ export async function verifySignedQuery(args: {
   if (timestampSeconds == null || Math.abs(nowSeconds - timestampSeconds) > skew) {
     return { ok: false, reason: "stale or invalid timestamp" };
   }
-  const expected = hmacKey
-    ? await hmacSha256HexWithKey(hmacKey, base)
-    : await hmacSha256Hex(secret, base);
+  const expected = args.hmacKey
+    ? await hmacSha256HexWithKey(args.hmacKey, base)
+    : await hmacSha256Hex(args.secret, base);
   if (!constantTimeEqual(expected, signature)) return { ok: false, reason: "bad signature" };
   return { ok: true };
 }
