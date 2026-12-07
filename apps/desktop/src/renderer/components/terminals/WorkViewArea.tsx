@@ -4,7 +4,7 @@ import { lazy, Suspense, useMemo, useCallback, useEffect, useLayoutEffect, useRe
 import { notifyDesktopWindowReady } from "../../lib/windowReady";
 import { RemoteMachineUpdateGate } from "../remoteTargets/RemoteMachineUpdateGate";
 import { useNavigate } from "react-router-dom";
-import { AnimatePresence, motion, useIsPresent } from "motion/react";
+import { AnimatePresence, motion, useIsPresent, usePresenceData } from "motion/react";
 import { STANDARD_EASE } from "../../lib/motion";
 import { previewRowsFromTranscript, transcriptUsesAlternateScreen } from "./terminalPreviewRows";
 import {
@@ -1214,6 +1214,10 @@ const EXITING_FOCUSABLE_SELECTOR =
 
 function WorkAreaModeLayer({ dock, children }: { dock: boolean; children: React.ReactNode }) {
   const isPresent = useIsPresent();
+  const presenceDock = usePresenceData();
+  // AnimatePresence preserves the exiting child's props while updating `custom`
+  // via PresenceContext, so read the current transition mode for exit paths.
+  const exitDock = typeof presenceDock === "boolean" ? presenceDock : dock;
   const ref = useRef<HTMLDivElement>(null);
   // While exiting, release focus and remove outgoing controls from sequential
   // tab order so neither Tab navigation nor delayed timers can focus an
@@ -1228,7 +1232,7 @@ function WorkAreaModeLayer({ dock, children }: { dock: boolean; children: React.
     if (active instanceof HTMLElement && layer.contains(active)) {
       active.blur();
     }
-    if (dock) return;
+    if (exitDock) return;
     const savedTabIndexes: Array<[HTMLElement, string | null]> = [];
     for (const el of layer.querySelectorAll<HTMLElement>(EXITING_FOCUSABLE_SELECTOR)) {
       savedTabIndexes.push([el, el.getAttribute("tabindex")]);
@@ -1240,7 +1244,7 @@ function WorkAreaModeLayer({ dock, children }: { dock: boolean; children: React.
         else el.setAttribute("tabindex", prev);
       }
     };
-  }, [dock, isPresent]);
+  }, [exitDock, isPresent]);
   // A reply that answers before any dissolve ends shows at once.
   useEffect(() => onSendHandoffSettle((tookOverAtMs) => {
     for (const animation of ref.current?.getAnimations() ?? []) {
@@ -1258,7 +1262,7 @@ function WorkAreaModeLayer({ dock, children }: { dock: boolean; children: React.
         if (event.target instanceof HTMLElement) event.target.blur();
       }
     : undefined;
-  const exitingStyle = dock ? EXITING_DOCK_LAYER_STYLE : EXITING_LAYER_STYLE;
+  const exitingStyle = exitDock ? EXITING_DOCK_LAYER_STYLE : EXITING_LAYER_STYLE;
   return (
     <motion.div
       ref={ref}
