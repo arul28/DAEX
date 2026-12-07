@@ -92,7 +92,7 @@ export type LaneEnvInitStep = {
   group?: string;
   startedAt?: string;
   durationMs?: number;
-  /** The running command's last output line, refreshed at most once a second. */
+  /** The running command's last output line: read with the progress, never an event of its own, never written to disk. */
   detail?: string;
   /** Each command of the step with its own time. */
   commands?: LaneEnvInitCommandTiming[];

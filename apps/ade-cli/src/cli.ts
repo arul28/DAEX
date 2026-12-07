@@ -8227,8 +8227,8 @@ async function runLaneSetupCommand(
         // No progress to read (an older brain, or a run from before it kept one): the incomplete marker still says whether the last setup finished.
         // Unreadable (an older brain without the action) is unknown, never "no setup".
         const marker = await callLane("getEnvInitIncomplete").catch(() => null);
-        const incomplete = !isRecord(marker) || marker.incomplete === true;
-        if (!incomplete && !plan.stepId) {
+        const incomplete = isRecord(marker) ? marker.incomplete === true : null;
+        if (incomplete === false && !plan.stepId) {
           return finish({ ...base, ok: true, state: "done", note: "no_setup" }, progress, LANE_SETUP_EXIT.done, `Lane ${plan.laneId}: no setup is running.`);
         }
         return finish(

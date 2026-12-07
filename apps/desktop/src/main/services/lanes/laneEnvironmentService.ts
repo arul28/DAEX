@@ -403,6 +403,8 @@ export function createLaneEnvironmentService({
     update: Partial<LaneEnvInitStep>
   ): void {
     Object.assign(step, update);
+    // A finished step's last output line is not status: it never rides along.
+    if (step.status !== "running") delete step.detail;
     publishProgress(progress);
   }
 
@@ -454,8 +456,6 @@ export function createLaneEnvironmentService({
         durationMs: Date.now() - startTime
       });
       return false;
-    } finally {
-      delete step.detail;
     }
   }
 
@@ -1184,7 +1184,10 @@ export function createLaneEnvironmentService({
             // step of the group must not start after it, unkillable.
             () => processes.isCleanupRequested(lane.id),
           );
-          if (processes.isCleanupRequested(lane.id)) {
+          // A group that all finished well stays a success; the next group's
+          // start check (or the run's end) handles the teardown as before.
+          const unfinished = !allOk || batch.some((entry) => stepFor.get(entry)!.status === "pending");
+          if (unfinished && processes.isCleanupRequested(lane.id)) {
             // The teardown killed these commands: cancelled, not failed. Every
             // failure counts, not only a signalled one: on Windows `taskkill`
             // ends a tree with exit code 1 and no signal.
@@ -1392,7 +1395,20 @@ export function createLaneEnvironmentService({
       full.catch((error) => {
         logger.warn("lane_env_init.detached_run_failed", { laneId: lane.id, error: error instanceof Error ? error.message : String(error) });
         const progress = progressMap.get(lane.id);
-        if (progress?.overallStatus === "running" && detachedStartedAt && progress.startedAt === detachedStartedAt) markFailed(progress, lane.id);
+        if (progress?.overallStatus !== "running" || !detachedStartedAt || progress.startedAt !== detachedStartedAt) return;
+        // Every reader sees where it stopped: the agent's failure notice needs a failed step.
+        const message = error instanceof Error ? error.message : String(error);
+        for (const step of progress.steps) {
+          if (step.status === "running") {
+            step.status = "failed";
+            step.error = setupStepError(message);
+            delete step.detail;
+          } else if (step.status === "pending") {
+            step.status = "skipped";
+          }
+        }
+        if (progress.backgroundStatus === "running" || progress.backgroundStatus === "pending") progress.backgroundStatus = "failed";
+        markFailed(progress, lane.id);
       });
       // Settles at the blocking boundary, or with the whole run when it has no
       // background steps (or stops before reaching them).

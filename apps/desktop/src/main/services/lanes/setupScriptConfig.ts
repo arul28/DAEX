@@ -123,13 +123,13 @@ function stepLabel(step: LaneSetupStep, commands: string[]): string {
   return commands.length > 1 ? `${short} (+${commands.length - 1})` : short;
 }
 
+/** The longest a Node timer waits: above it, it fires at once and would kill every command. */
+const MAX_TIMER_MS = 2_147_483_647;
+
 /**
  * A template's structured steps as they run here: steps with nothing to run on
  * this platform drop out, the rest keep their declared order, phase and group.
  */
-/** The longest a Node timer waits: above it, it fires at once and would kill every command. */
-const MAX_TIMER_MS = 2_147_483_647;
-
 function resolveSetupSteps(steps: readonly LaneSetupStep[], platform: NodeJS.Platform): ResolvedSetupStep[] {
   const resolved: ResolvedSetupStep[] = [];
   steps.forEach((step, index) => {
