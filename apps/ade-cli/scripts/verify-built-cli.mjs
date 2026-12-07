@@ -317,12 +317,16 @@ async function assertPackagedResolutionClaudeUsageFallback({
   const fakeScript = path.join(tempRoot, "fake-claude.cjs");
   // Emit usage windows only after receiving `/usage` on stdin so the verifier
   // proves the full PTY write -> read round-trip instead of an eager exit.
+  // It draws a prompt first, as Claude Code's TUI does: the probe types
+  // `/usage` once a drawn screen goes quiet, and waits 5 s for a CLI that
+  // printed nothing, which on a slow runner pushed this check past its limit.
   await fs.writeFile(
     fakeScript,
     [
       'let buf = "";',
       "let responded = false;",
       "const timer = setTimeout(() => process.exit(1), 10000);",
+      "process.stdout.write('Claude Code\\r\\n> ');",
       'process.stdin.setEncoding("utf8");',
       "process.stdin.resume();",
       'process.stdin.on("data", (chunk) => {',
