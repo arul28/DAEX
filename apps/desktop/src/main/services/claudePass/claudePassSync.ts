@@ -21,6 +21,13 @@
  *   (claudePassLaunch.ts), and restarts idle Claude chats on a pass that
  *   changed (a running turn ends at its settle).
  *
+ * On a person's own computer it makes an account only for each pass the
+ * person turned on for this computer (`claudePassMachines` of the account
+ * setting), never "New chats", and never for a pass whose verified email
+ * already has a working Claude login here: a sign-in made here wins, and the
+ * pass steps aside. Nothing is managed there: only a process that starts in
+ * a pass's config home gets its token, and the person's own env stays.
+ *
  * No function here logs, returns or writes a token, except the vault write of
  * the adopted boot token.
  */
@@ -34,6 +41,7 @@ import { CLAUDE_PASS_LEGACY_KEY, claudePassAccountId, isClaudePassAccountId } fr
 import type { CloudPassAccount } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import {
   type CLAUDE_PASS_VAULT_KIND,
+  type ClaudePassPayload,
   adoptLegacyClaudePass,
   claudePassVaultFromStore,
   listClaudePasses,
@@ -45,7 +53,7 @@ import {
 import { cloudSignInVaultKey } from "../../../shared/cloudSignIns";
 import { claudeConfigHome } from "../shared/providerConfigHomes";
 import { setClaudePassLaunchState } from "./claudePassLaunch";
-import { claudePassUseOf, flushClaudePassUse, keepClaudePassUse } from "./claudePassUse";
+import { claudePassUseOf, claudePassVerifiedEmail, flushClaudePassUse, keepClaudePassUse } from "./claudePassUse";
 import { checkClaudePassToken, type ClaudePassTokenChecker } from "./claudePassTokenCheck";
 
 const TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN";
@@ -67,13 +75,18 @@ export type ClaudePassSyncVault = ClaudePassVaultStoreLike & {
 
 /** The parts of the provider account store the reconcile uses. */
 export type ClaudePassSyncStore = {
-  syncCloudPasses(args: { passes: readonly CloudPassAccount[]; defaultId: string | null; smartBalance: boolean | null }): {
+  syncCloudPasses(args: {
+    passes: readonly CloudPassAccount[];
+    defaultId: string | null;
+    smartBalance: boolean | null;
+    preserveLocalDefault?: boolean;
+  }): {
     added: string[];
     removed: string[];
     changed: string[];
     wrote: boolean;
   };
-  list(provider: "claude"): Array<{ id: string; signedIn: boolean; sameLoginAs?: string; account?: { email?: string } }>;
+  list(provider: "claude"): Array<{ id: string; signedIn: boolean; loginBroken?: boolean; sameLoginAs?: string; account?: { email?: string } }>;
 };
 
 export type ClaudePassSyncDeps = {
@@ -82,6 +95,8 @@ export type ClaudePassSyncDeps = {
   vault: () => ClaudePassSyncVault | null;
   settings: () => { get(scope: string, key: string): unknown } | null;
   store: () => ClaudePassSyncStore | null;
+  /** This computer's machine key, for the passes turned on here (a person's own computer). */
+  machineKey?: () => string | null;
   /** The signed-in ADE account, for the gate (the pass hook names its own). */
   accountUserId: () => string | null;
   /** End idle Claude processes of these accounts; busy ones end at their settle. */
@@ -118,7 +133,14 @@ export type ClaudePassReconcileResult = {
 
 export type { ClaudePassStatusEntry } from "../../../shared/cloudSignIns";
 
-type CloudSettingView = { enabled: boolean; inUseClaude: string | null; off: Set<string>; smartBalance: boolean };
+type CloudSettingView = {
+  enabled: boolean;
+  inUseClaude: string | null;
+  off: Set<string>;
+  smartBalance: boolean;
+  /** Machine key → the pass keys turned on for that computer. */
+  claudePassMachines: Record<string, string[]>;
+};
 
 /** Claude's part of the account setting `providerLogins.cloud`, from the one parser the sync writes by. */
 function readClaudeCloudSetting(raw: unknown): CloudSettingView {
@@ -128,6 +150,20 @@ function readClaudeCloudSetting(raw: unknown): CloudSettingView {
     inUseClaude: setting.inUse.claude ?? null,
     off: new Set(setting.off),
     smartBalance: setting.smartBalance,
+    claudePassMachines: setting.claudePassMachines,
+  };
+}
+
+/** A pass as the provider account store keeps it (never its token). */
+function passAccountOf(entry: { key: string; pass: ClaudePassPayload }): CloudPassAccount {
+  return {
+    id: claudePassAccountId(entry.key),
+    key: entry.key,
+    email: entry.pass.account.email,
+    check: entry.pass.account.check,
+    expiresAt: entry.pass.expiresAt,
+    createdAt: entry.pass.createdAt,
+    ...(entry.pass.endedAt != null ? { endedAt: entry.pass.endedAt } : {}),
   };
 }
 
@@ -193,6 +229,102 @@ export function createClaudePassSync(deps: ClaudePassSyncDeps) {
     return outcome;
   }
 
+  /** The pass accounts whose token changed, came or went: their idle chats restart. */
+  function changedPassIds(nextTokens: ReadonlyMap<string, string>, synced: { added: string[]; removed: string[] }): Set<string> {
+    const changedIds = new Set<string>([...synced.added, ...synced.removed]);
+    for (const [id, token] of nextTokens) {
+      const before = tokens.get(id);
+      // A renewed pass; or, on the first run after a start, a chat that began before the token was known.
+      if (before !== undefined ? before !== token : !initialized) changedIds.add(id);
+    }
+    for (const id of tokens.keys()) if (!nextTokens.has(id)) changedIds.add(id);
+    return changedIds;
+  }
+
+  /** A person's own computer, signed out: every pass account here goes. Returns the ids that went. */
+  function removeLocalPassAccounts(heldTokens: boolean): string[] {
+    try {
+      const store = deps.store();
+      if (!store) return [];
+      if (!heldTokens && !store.list("claude").some((instance) => isClaudePassAccountId(instance.id))) return [];
+      const synced = store.syncCloudPasses({ passes: [], defaultId: null, smartBalance: null, preserveLocalDefault: true });
+      for (const id of synced.removed) logger?.info("claude_pass.removed", { reason: "signed_out", id });
+      return synced.removed;
+    } catch (error) {
+      logger?.warn("claude_pass.local_remove_failed", { reason: error instanceof Error ? error.name : "unknown" });
+      return [];
+    }
+  }
+
+  /**
+   * A person's own computer: one account for each pass turned on for this
+   * computer, except a pass whose verified email has a working Claude login
+   * here. "New chats", smart balance and the person's env stay theirs.
+   */
+  function reconcileOwnComputer(
+    passVault: ReturnType<typeof claudePassVaultFromStore>,
+    result: ClaudePassReconcileResult,
+  ): ClaudePassReconcileResult {
+    const store = deps.store();
+    if (!store) return result;
+    const setting = readClaudeCloudSetting(deps.settings()?.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING));
+    const myMachineKey = deps.machineKey?.()?.trim() || null;
+    const optedInKeys = new Set(myMachineKey ? setting.claudePassMachines[myMachineKey] ?? [] : []);
+    const instances = store.list("claude");
+    // Nothing turned on here and nothing to take away: no read of the passes, no write.
+    if (!optedInKeys.size && !tokens.size && !instances.some((instance) => isClaudePassAccountId(instance.id))) return result;
+    const passes = listClaudePasses(passVault);
+    const nativeEmails = instances
+      .filter((instance) => !isClaudePassAccountId(instance.id) && instance.signedIn && !instance.loginBroken && instance.account?.email)
+      .map((instance) => instance.account!.email!);
+    const steppedAside: string[] = [];
+    const desired = passes.filter((entry) => {
+      if (!optedInKeys.has(entry.key)) return false;
+      const email = claudePassVerifiedEmail(entry.pass.account);
+      // A login made here for the same email wins: one card per email on a computer.
+      if (email && nativeEmails.some((native) => sameClaudeEmail(native, email))) {
+        steppedAside.push(entry.key);
+        return false;
+      }
+      return true;
+    });
+    const synced = store.syncCloudPasses({ passes: desired.map(passAccountOf), defaultId: null, smartBalance: null, preserveLocalDefault: true });
+    result.added = synced.added;
+    result.removed = synced.removed;
+    result.wrote = synced.wrote;
+
+    const nextTokens = new Map<string, string>();
+    for (const entry of desired) nextTokens.set(claudePassAccountId(entry.key), entry.pass.token);
+    const changedIds = changedPassIds(nextTokens, synced);
+    for (const id of synced.added) logger?.info("claude_pass.applied", { key: keyOfId(desired, id), place: "own_computer" });
+    for (const id of synced.removed) {
+      const key = keyById.get(id) ?? id;
+      logger?.info("claude_pass.removed", { key, place: "own_computer", steppedAside: steppedAside.includes(key) });
+    }
+    managed = false;
+    tokens = nextTokens;
+    keyById = new Map(desired.map((entry) => [claudePassAccountId(entry.key), entry.key]));
+    // Only a process in a pass's config home gets its token; nothing else is touched.
+    setClaudePassLaunchState({
+      homes: [...nextTokens].map(([id, token]) => ({ configHome: homeOf(id), token })),
+      defaultHome: null,
+      managed: false,
+    });
+    if (synced.wrote || changedIds.size > 0 || synced.changed.length > 0) deps.noteChanged("claude");
+    if (changedIds.size) {
+      result.restarted = [...changedIds];
+      deps.restart("claude", { instanceIds: result.restarted });
+    }
+    initialized = true;
+    keepClaudePassUse(new Set(passes.map((entry) => entry.key)));
+    flushClaudePassUse(now());
+    return result;
+  }
+
+  function keyOfId(desired: ReadonlyArray<{ key: string }>, id: string): string {
+    return desired.find((entry) => claudePassAccountId(entry.key) === id)?.key ?? id;
+  }
+
   function reconcile(info: { accountUserId: string | null }): ClaudePassReconcileResult {
     const result: ClaudePassReconcileResult = {
       ran: false, legacyAdopted: false, envToken: null, baseHomeLogin: false, added: [], removed: [], restarted: [], wrote: false,
@@ -210,10 +342,15 @@ export function createClaudePassSync(deps: ClaudePassSyncDeps) {
         if (managed) accountlessToken = null;
         setClaudePassLaunchState({ homes: [], defaultHome: null, managed });
         logger?.info("claude_pass.tokens_dropped", { reason: "signed_out" });
-        deps.noteChanged("claude");
-        deps.restart("claude", { instanceIds: held });
       }
-      return { ...result, skipped: "signed_out", restarted: held };
+      // A person's own computer: the last account's pass accounts leave too.
+      const removed = deps.cloudComputer ? [] : removeLocalPassAccounts(held.length > 0);
+      const restarted = [...new Set([...held, ...removed])];
+      if (restarted.length > 0) {
+        deps.noteChanged("claude");
+        deps.restart("claude", { instanceIds: restarted });
+      }
+      return { ...result, skipped: "signed_out", removed, restarted };
     }
     const vault = deps.vault();
     if (!vault) return { ...result, skipped: "no_vault" };
@@ -230,21 +367,13 @@ export function createClaudePassSync(deps: ClaudePassSyncDeps) {
       logger ?? undefined,
     );
     if (result.legacyAdopted) logger?.info("claude_pass.legacy_adopted", { key: CLAUDE_PASS_LEGACY_KEY });
-    if (!deps.cloudComputer) return result;
+    if (!deps.cloudComputer) return reconcileOwnComputer(passVault, result);
 
     result.envToken = takeEnvToken(passVault, accountUserId);
     const setting = readClaudeCloudSetting(deps.settings()?.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING));
     const passes = listClaudePasses(passVault);
     const desired = setting.enabled ? passes.filter((entry) => !setting.off.has(entry.key)) : [];
-    const accounts: CloudPassAccount[] = desired.map((entry) => ({
-      id: claudePassAccountId(entry.key),
-      key: entry.key,
-      email: entry.pass.account.email,
-      check: entry.pass.account.check,
-      expiresAt: entry.pass.expiresAt,
-      createdAt: entry.pass.createdAt,
-      ...(entry.pass.endedAt != null ? { endedAt: entry.pass.endedAt } : {}),
-    }));
+    const accounts: CloudPassAccount[] = desired.map(passAccountOf);
     // An ended pass stays an account (its chats keep it and show the sign-in
     // card), but it is never "New chats".
     const working = accounts.filter((account) => account.endedAt == null);
@@ -260,15 +389,9 @@ export function createClaudePassSync(deps: ClaudePassSyncDeps) {
 
     const nextTokens = new Map<string, string>();
     for (const entry of desired) nextTokens.set(claudePassAccountId(entry.key), entry.pass.token);
-    const changedIds = new Set<string>([...synced.added, ...synced.removed]);
-    for (const [id, token] of nextTokens) {
-      const before = tokens.get(id);
-      // A renewed pass; or, on the first run after a start, a chat that began before the token was known.
-      if (before !== undefined ? before !== token : !initialized) changedIds.add(id);
-    }
-    for (const id of tokens.keys()) if (!nextTokens.has(id)) changedIds.add(id);
+    const changedIds = changedPassIds(nextTokens, synced);
     for (const id of synced.added) {
-      const key = desired.find((entry) => claudePassAccountId(entry.key) === id)?.key ?? id;
+      const key = keyOfId(desired, id);
       logger?.info("claude_pass.applied", { key });
       // Someone signed in inside a pass folder: kept, and named in the status.
       try {
@@ -479,6 +602,10 @@ export function createClaudePassSync(deps: ClaudePassSyncDeps) {
     const inUseKey = setting.inUseClaude;
     const onKeys = summaries.filter((pass) => !pass.unreadable && setting.enabled && !setting.off.has(pass.key)).map((pass) => pass.key);
     const newChatsKey = inUseKey && onKeys.includes(inUseKey) ? inUseKey : onKeys[0] ?? null;
+    const machinesOf = (key: string): string[] => Object.entries(setting.claudePassMachines)
+      .filter(([, keys]) => keys.includes(key))
+      .map(([machineKey]) => machineKey)
+      .sort();
     return summaries.map((pass): ClaudePassStatusEntry => {
       if (pass.unreadable) return { key: pass.key, unreadable: true };
       return {
@@ -502,7 +629,8 @@ export function createClaudePassSync(deps: ClaudePassSyncDeps) {
         localInstanceId: pass.email
           ? localAccounts.find((account) => sameClaudeEmail(account.email, pass.email))?.instanceId ?? null
           : null,
-        appliedHere: deps.cloudComputer && tokens.has(claudePassAccountId(pass.key)),
+        appliedHere: tokens.has(claudePassAccountId(pass.key)),
+        onMachines: machinesOf(pass.key),
         homeHasLogin: deps.cloudComputer && homeHasLogin.has(pass.key),
         smartBalance: setting.smartBalance,
         endedAt: pass.endedAt,

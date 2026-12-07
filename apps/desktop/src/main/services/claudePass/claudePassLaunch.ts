@@ -16,8 +16,10 @@
  * or the base Claude home holds a login made on this computer (the
  * reconcile then gives no "New chats" home).
  *
- * On a person's own computer the map is always empty and nothing is managed,
- * so the helper returns the env it was given.
+ * On a person's own computer only opted-in pass accounts appear in the map
+ * (`managed: false`, `defaultHome: null`), so only Claude processes explicitly
+ * targeting a pass's `CLAUDE_CONFIG_DIR` receive its token; all other Claude
+ * processes and env vars pass through untouched.
  */
 
 import path from "node:path";

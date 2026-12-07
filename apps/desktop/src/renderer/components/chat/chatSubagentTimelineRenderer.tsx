@@ -85,7 +85,7 @@ export function renderSubagentTimelineRow(
 ): ReactNode {
   const { event } = envelope;
   if (event.type === "subagent_stopped_group") {
-    return <SubagentStoppedGroupCard event={event} />;
+    return <SubagentStoppedGroupCard event={event} laneId={options?.laneId ?? null} />;
   }
   const members: SubagentCardGridMember[] = event.type === "subagent_card_grid"
     ? event.members

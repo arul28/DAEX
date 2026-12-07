@@ -39,6 +39,9 @@ export function picksComputers(provider: ProviderLoginProvider, account: Pick<Pr
   return account.keys.length === 1 || (account.named && account.keys.length > 1);
 }
 
+/** A Claude account with a verified pass: a check puts the pass there, with no sign-in. */
+export const CLAUDE_PASS_CARRY_WORDS = "Uses your Claude pass on checked computers without signing in again. Uncheck one to remove it there.";
+
 const CHIPS_SHOWN = 3;
 
 export function CheckMark({ on }: { on: boolean }) {
@@ -62,7 +65,7 @@ export function AccountComputersMenu({ where, account, name, onSignIn }: {
     if (onSignIn) onSignIn(computers);
     else openOn(computers[0]!)?.();
   };
-  const { rows, toggle, picked, signOutEverywhere } = useAccountComputers({
+  const { rows, toggle, picked, signOutEverywhere, claudePassKey } = useAccountComputers({
     where,
     account,
     providerLabel: where.providerLabel,
@@ -100,7 +103,7 @@ export function AccountComputersMenu({ where, account, name, onSignIn }: {
       <AnchoredMenu open={open} anchorRef={anchorRef} onClose={() => setOpen(false)} placement="bottom-start" remeasureKey={`${shown.length}:${Math.min(picked.length, 2)}`} role="dialog" aria-label={`Computers with ${name}`} className="ade-mpick-menu ade-acm-menu">
         <div className="ade-acm-head">
           <span className="ade-acm-title" data-ph-mask="">{name}</span>
-          <span className="ade-acm-sub">{copyOff ?? `${each ? `${signInOnEachWords(where.providerLabel)} ` : ""}Uncheck one to sign out there.`}</span>
+          <span className="ade-acm-sub">{copyOff ?? (claudePassKey ? CLAUDE_PASS_CARRY_WORDS : `${each ? `${signInOnEachWords(where.providerLabel)} ` : ""}Uncheck one to sign out there.`)}</span>
         </div>
         {shown.map((row) => {
           const { computer } = row;

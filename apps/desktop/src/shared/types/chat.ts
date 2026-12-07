@@ -619,6 +619,12 @@ export type AgentChatSpawnCompletion = {
   status: "completed" | "failed" | "stopped";
   summary?: string;
   /**
+   * Closed failure kind when `status === "failed"` (e.g. `"usage_limit"`,
+   * `"auth"`, `"overloaded"`), so parents and timeline folding can classify
+   * the failure without re-parsing prose.
+   */
+  failureKind?: string;
+  /**
    * Human messages the user sent to the child during this turn. Present on
    * subagent wakes so the parent can see the two-drivers overlap before it
    * follows up. Omitted when the count is zero.

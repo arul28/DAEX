@@ -92,11 +92,13 @@ export function AccountCard({
   /** Claude only: sets one of this account's Claude settings; null restores Claude Code's own behavior. */
   onSetClaudeSetting?: (instance: ProviderInstance, patch: ClaudeAccountSettingPatch) => void;
   /**
-   * A Claude pass on a cloud computer (ADE Cloud made the account): it is
-   * not signed in or out, or removed, here. The card shows the pass's state
-   * and a way to ADE Cloud, in place of the sign-in end date.
+   * A Claude pass account: it is not signed in or out, or removed, here. The
+   * card shows the pass's state in place of the sign-in end date. On a cloud
+   * computer (DAEX Cloud made the account) the line leads to DAEX Cloud and the
+   * menu has only the account's settings. On the person's own computer
+   * (`local`) the menu signs in there for real, or stops the pass there.
    */
-  pass?: { line: React.ReactNode; title: string } | null;
+  pass?: { line: React.ReactNode; title: string; local?: { place?: "here" | "there"; onSignInHere: () => void; onStopHere: () => void } | null } | null;
   /** DOM ref for scrolling/focusing a deep-linked account card. */
   cardRef?: React.Ref<HTMLDivElement>;
   /** Transient highlight when opened from the top-bar signed-out chip. */
@@ -144,20 +146,22 @@ export function AccountCard({
     cursor: "pointer",
   });
 
-  const item = (action: RowMenuAction, text: string, danger = false) => (
+  const menuButton = (key: string, text: string, onClick: () => void, danger = false) => (
     <button
-      key={action}
+      key={key}
       type="button"
       role="menuitem"
       onClick={() => {
         closeMenu();
-        onAction(action, instance);
+        onClick();
       }}
       style={menuItemStyle(danger)}
     >
       {text}
     </button>
   );
+  const item = (action: RowMenuAction, text: string, danger = false) => menuButton(action, text, () => onAction(action, instance), danger);
+  const localPass = pass?.local ?? null;
 
   const menuRuleStyle: React.CSSProperties = { height: 1, margin: "4px 0", background: COLORS.borderMuted };
   const menuNoteStyle: React.CSSProperties = {
@@ -357,14 +361,21 @@ export function AccountCard({
           >
             {menuView === "main" ? (
               <>
-                {pass ? null : item("signIn", signedOut ? "Sign in" : "Sign in again")}
-                {!pass && (compactionControl || onSetClaudeSetting) ? <div style={menuRuleStyle} /> : null}
+                {localPass
+                  ? menuButton("signInHere", `Sign in ${localPass.place ?? "here"}`, localPass.onSignInHere)
+                  : pass ? null : item("signIn", signedOut ? "Sign in" : "Sign in again")}
+                {(!pass || localPass) && (compactionControl || onSetClaudeSetting) ? <div style={menuRuleStyle} /> : null}
                 {compactionControl ? subviewRow("compaction", "Auto-compact", instance.compaction ? "Custom" : "Default") : null}
                 {onSetClaudeSetting ? subviewRow("mainCache", "Main chat cache", mainPromptCache === "1h" ? "1 hour" : mainPromptCache === "5m" ? "5 minutes" : "Automatic") : null}
                 {onSetClaudeSetting ? subviewRow("cache", "Subagent cache", longPromptCache ? "1 hour" : "5 minutes") : null}
                 {onSetClaudeSetting ? subviewRow("onExtraUsage", "Extra usage", stopsOnExtraUsage ? "Stop the turn" : "Continue") : null}
                 {/* The store refuses both on the default, and Remove on the machine's own login. */}
-                {instance.isDefault || pass ? null : (
+                {localPass ? (
+                  <>
+                    <div style={menuRuleStyle} />
+                    {menuButton("stopPassHere", `Stop using pass ${localPass.place ?? "here"}`, localPass.onStopHere, true)}
+                  </>
+                ) : instance.isDefault || pass ? null : (
                   <>
                     <div style={menuRuleStyle} />
                     {instance.signedIn || instance.loginBroken ? item("signOut", "Sign out", true) : null}

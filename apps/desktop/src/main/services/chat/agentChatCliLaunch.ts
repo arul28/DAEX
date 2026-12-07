@@ -139,6 +139,13 @@ export async function launchAgentChatCli(
     ? deps.pickAccount?.(providerKey, trackedPreset?.model || arg.model || null) ?? null
     : null;
   const instance = resolveProviderInstanceForLaunch(providerKey, namedInstanceId || pickedInstanceId);
+  if (instance?.id) {
+    await awaitCliProviderLogin(providerKey, {
+      event: "agentChat.launchCli.provider_login",
+      logger: deps.logger,
+      instanceId: instance.id,
+    });
+  }
   const presetTarget = arg.presetId
     ? readPresetLaunchTarget(arg.presetId, resolveMachineAdeDir())
     : null;

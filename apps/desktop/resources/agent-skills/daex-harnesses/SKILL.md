@@ -10,7 +10,8 @@ DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same (olde
 Two words, kept apart:
 
 - **Harness**: the agent program DAEX runs. It is the `--provider` value:
-  `claude` (Claude Code), `codex`, `opencode`, `droid`, `pi`, `cursor`, …
+  `claude`, `codex`, `cursor`, `droid`, `opencode`, `pi`, `muse`, `qwen`,
+  `kimi`, `grok`, `copilot`, `devin`, `antigravity`.
 - **Where the model runs**: the harness's own sign-in, or a source DAEX routes
   it to with `--via`: a provider signed in to OpenCode (OpenCode Go, Zen, or
   any provider connected there), a stored API key, or a Claude, Codex, Grok,
@@ -28,7 +29,8 @@ daex chat models --provider claude --text
 daex harness routes --text                     # every model each harness can reach, and how
 daex harness routes --provider claude --text   # one harness
 daex harness providers --text                  # saved Custom providers, with the flags to launch each
-daex providers accounts list --text            # Claude/Codex accounts on this machine
+daex providers status --text                   # sign-in status of all 13 providers
+daex providers accounts list --text            # multi-account logins (Claude and Codex only)
 ```
 
 Rows tagged `via DAEX proxy` are translated (the proxy starts on demand).

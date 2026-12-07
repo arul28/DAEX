@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHeadlessAccountVaultBridge } from "../../../../../ade-cli/src/services/account/accountRuntimeLifecycle";
 import { createAccountVaultStore, type AccountVaultRelay } from "../../../../../ade-cli/src/services/account/accountVaultStore";
 import { whereAllowsMachine, type WhereScope } from "../../../shared/whereScope";
-import { holdProviderLoginGate, providerLoginGate } from "./providerLoginHooks";
+import { holdProviderLoginGate, onProviderLoginPass, providerLoginGate, registerProviderLoginGate, registerProviderLoginRuntime } from "./providerLoginHooks";
 import { originId } from "./providerLoginPayload";
 import { createProviderLoginSync } from "./providerLoginSync";
 
@@ -263,6 +263,76 @@ describe("provider login capture: stable reads", () => {
     fs.utimesSync(path.join(home, ".factory/auth.v2.file"), seconds, seconds);
     await sync.pass();
     expect(carried("droid")).toEqual({ "auth.v2.file": sealedB.toString("hex"), "auth.v2.key": "key-b" });
+  });
+
+  // A Claude pass on a person's own computer: the account setting names the
+  // computers that use it, and this computer's pass reconcile runs at once.
+  describe("a Claude pass on a computer", () => {
+    const PASS_KEY = "claude-pass/a0a0a0a0a0a1";
+    const passValue = (endedAt?: number) => JSON.stringify({
+      v: 1, kind: "claude_pass", token: "sk-ant-oat01-passtokenpasstokenpasstoken", account: { email: "a@example.test", check: "match" },
+      createdAt: Date.now() - 60_000, expiresAt: Date.now() + 86_400_000, ...(endedAt != null ? { endedAt } : {}),
+    });
+    const machinesOf = (settingValues: Map<string, unknown>) =>
+      (settingValues.get("providerLogins.cloud") as { claudePassMachines?: Record<string, string[]> } | undefined)?.claudePassMachines ?? {};
+    let releases: Array<() => void> = [];
+    afterEach(() => {
+      for (const release of releases.splice(0)) release();
+    });
+
+    it("turns a pass on here and reconciles now, and off elsewhere for later", async () => {
+      const { sync, settingValues } = await makeSync([{ key: PASS_KEY, value: passValue() }], undefined, {
+        "providerLogins.cloud": { v: 1, enabled: true, off: ["claude/keep"] },
+      });
+      const passes: unknown[] = [];
+      releases.push(onProviderLoginPass((info) => void passes.push(info)));
+
+      const on = await sync.setOnComputer({ provider: "claude", key: PASS_KEY, on: true });
+      expect(on.change?.result).toBe("done");
+      expect(machinesOf(settingValues)).toEqual({ "machine-a": [PASS_KEY] });
+      // The other fields of the setting stay.
+      expect((settingValues.get("providerLogins.cloud") as { off: string[] }).off).toEqual(["claude/keep"]);
+      expect(passes).toEqual([expect.objectContaining({ accountUserId: USER, providers: ["claude"] })]);
+
+      const later = await sync.setOnComputer({ provider: "claude", key: PASS_KEY, on: true, machineKey: "machine-b" });
+      expect(later.change?.result).toBe("later_offline");
+      expect(machinesOf(settingValues)).toEqual({ "machine-a": [PASS_KEY], "machine-b": [PASS_KEY] });
+      expect(passes).toHaveLength(1);
+    });
+
+    it("asks before turning off a pass a chat uses here, and turns it off when told to", async () => {
+      const { sync, settingValues } = await makeSync([{ key: PASS_KEY, value: passValue() }], undefined, {
+        "providerLogins.cloud": { v: 1, claudePassMachines: { "machine-a": [PASS_KEY] } },
+      });
+      const countInUse = vi.fn((_provider: string, ids?: readonly string[]) => (ids?.includes("pass-a0a0a0a0a0a1") ? 2 : 0));
+      releases.push(registerProviderLoginRuntime({ restartProviderRuntimesWhenIdle: () => {}, notifyChanged: () => {}, countInUse }));
+
+      const asked = await sync.setOnComputer({ provider: "claude", key: PASS_KEY, on: false });
+      expect(asked.change).toEqual(expect.objectContaining({ result: "in_use", chats: 2 }));
+      expect(machinesOf(settingValues)).toEqual({ "machine-a": [PASS_KEY] });
+
+      const off = await sync.setOnComputer({ provider: "claude", key: PASS_KEY, on: false, evenIfInUse: true });
+      expect(off.change?.result).toBe("done");
+      expect(machinesOf(settingValues)).toEqual({});
+    });
+
+    it("sends the person to sign in here when the pass has ended", async () => {
+      const { sync, settingValues } = await makeSync([{ key: PASS_KEY, value: passValue(Date.now() - 1_000) }]);
+      const status = await sync.setOnComputer({ provider: "claude", key: PASS_KEY, on: true });
+      expect(status.change?.result).toBe("sign_in_there");
+      expect(machinesOf(settingValues)).toEqual({});
+    });
+
+    it("lets a turn on a pass account through the gate here, so the pass check runs before it", async () => {
+      const { sync } = await makeSync();
+      const check = vi.fn(async () => {});
+      releases.push(registerProviderLoginGate("claude", check));
+      sync.start();
+      releases.push(() => sync.stop());
+      expect(providerLoginGate("claude", { instanceId: "claude" })).toBeNull();
+      await expect(providerLoginGate("claude", { instanceId: "pass-a0a0a0a0a0a1" })).resolves.toEqual({ result: "ok" });
+      expect(check).toHaveBeenCalledTimes(1);
+    });
   });
 });
 

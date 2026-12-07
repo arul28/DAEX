@@ -155,10 +155,10 @@ export const CLI_PROVIDER_LOGIN_WAIT_MS = 20_000;
  */
 export async function awaitCliProviderLogin(
   provider: string | null | undefined,
-  log: { event: string; logger?: { info(event: string, data?: Record<string, unknown>): void } | null },
+  log: { event: string; logger?: { info(event: string, data?: Record<string, unknown>): void } | null; instanceId?: string | null },
 ): Promise<void> {
   if (!provider || provider === "shell") return;
-  const loginGate = providerLoginGate(provider);
+  const loginGate = providerLoginGate(provider, log.instanceId ? { instanceId: log.instanceId } : undefined);
   if (!loginGate) return;
   const outcome = await withTimeout(loginGate, CLI_PROVIDER_LOGIN_WAIT_MS);
   if (outcome && outcome.result === "ok" && !outcome.notices?.length) return;

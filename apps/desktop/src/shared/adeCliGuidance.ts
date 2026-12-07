@@ -9,6 +9,7 @@ import {
   withLegacyAgentSkillNames,
   type BundledAgentSkillName,
 } from "./agentSkillRoots";
+import { CHAT_PROVIDER_IDS } from "./types/chat";
 import { SESSION_ACTIVITY_VALUES, type AgentSpawnLineage } from "./types/sessions";
 
 /**
@@ -400,6 +401,7 @@ export function buildAdeBootstrapGuidance(
     // models, and one wake per thing waited on, so an agent never polls.
     // `ade drafts` and `ade settings find` stay named here: without them the
     // 2026-11-16 discovery bench lost both features.
+    `Providers: ${CHAT_PROVIDER_IDS.join(", ")} (\`daex providers status --text\`).`,
     `Stay in this chat and lane unless asked.${options.subagentRouteStated ? "" : " Another model works as your subagent (`daex new chat --mode chat --provider <p> --model <id>`)."} Subagents report back; to wait on a PR use \`daex prs watch\`, on a terminal \`daex terminal watch\`, else \`daex chat scheduled-work create\`. \`daex drafts\` sends a message as the user. DAEX settings: \`daex settings find <words>\`. Stop processes you start; \`daex help <command>\` shows usage.`,
     ADE_SESSION_STATUS_PROTOCOL_GUIDANCE,
   ].join("\n");

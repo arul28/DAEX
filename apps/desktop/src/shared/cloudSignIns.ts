@@ -565,8 +565,10 @@ export type ClaudePassStatusEntry =
     upload: ClaudePassUpload;
     /** The local Claude account (not a pass account) with the same email on the brain that answers. */
     localInstanceId: string | null;
-    /** Cloud computer only: this pass is an account here now. */
+    /** This pass is an active account on the computer that answers now. */
     appliedHere: boolean;
+    /** Machine keys of the person's own computers opted in to use this pass (`providerLogins.cloud.claudePassMachines`). */
+    onMachines?: string[];
     /** Cloud computer only: the pass's folder here also holds a sign-in someone made. */
     homeHasLogin: boolean;
     /** The account setting's Claude smart balance switch for ADE Cloud (the same on every entry). */

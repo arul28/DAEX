@@ -740,8 +740,9 @@ export function SubagentCardGrid<Member extends { key: string }>({
  * Head row is the count and the shared cause; each agent is a detail row inside
  * the same card, which is what keeps a mass stop (a dozen — or fifty — agents)
  * legible at a glance. Collapsible, expanded by default up to a handful of
- * agents. Never a red error block — neither an interrupt nor a usage limit is
- * something that broke.
+ * agents. Never a red error block for an interrupt or a usage limit — neither
+ * is something that broke. A run of same-reason failures (`cause: "failed"`)
+ * is, so it takes the error tint and folds once it passes four agents.
  */
 /**
  * The one sentence this card exists to get right.
@@ -769,6 +770,10 @@ export function stoppedResultStatusLine(event: StoppedAttributionEvent): string 
 
 export function stoppedGroupHeadline(agents: string, event: SubagentStoppedGroupEvent): string {
   if (event.cause === "usage_limit") return `${agents} stopped · usage limit`;
+  if (event.cause === "failed") {
+    const reason = event.stopReason?.trim();
+    return reason ? `${agents} failed · ${reason}` : `${agents} failed`;
+  }
   return `${agents} stopped${stoppedAttributionSuffix(event)}`;
 }
 
@@ -793,23 +798,37 @@ export function stoppedResultOutcome(resultLanded: boolean): string {
   return resultLanded ? "report landed" : "work lost";
 }
 
+// A failed fold is the one stopped group that IS something breaking, so it
+// takes the error colour; `ChatCard` has no error tone, so the rail, glyph and
+// title are tinted here.
+const FAILED_GROUP_RAIL_STYLE: React.CSSProperties = { borderLeftColor: "rgb(252 165 165 / 0.5)" };
+
 export function SubagentStoppedGroupCard({
   event,
+  laneId = null,
 }: {
   event: SubagentStoppedGroupEvent;
+  laneId?: string | null;
 }) {
   const count = event.count;
-  const [expanded, setExpanded] = useState(count <= 6);
+  const failed = event.cause === "failed";
+  const [expanded, setExpanded] = useState(count <= (failed ? 4 : 6));
   const agents = `${count} ${count === 1 ? "agent" : "agents"}`;
   const headline = stoppedGroupHeadline(agents, event);
 
   return (
-    <ChatCard skin="rail" tone="warn">
+    <ChatCard
+      skin="rail"
+      tone="warn"
+      style={failed ? FAILED_GROUP_RAIL_STYLE : undefined}
+      data-subagent-group-cause={event.cause}
+    >
       <ChatCardRow
         tone="warn"
-        icon={Stop}
+        icon={failed ? X : Stop}
+        className={failed ? "[&>span:first-child]:text-red-300/85" : undefined}
         action={(
-          <span className="text-amber-100/55">
+          <span className={failed ? "text-red-100/55" : "text-amber-100/55"}>
             {expanded ? <CaretDown size={12} weight="bold" aria-hidden /> : <CaretRight size={12} weight="bold" aria-hidden />}
           </span>
         )}
@@ -818,22 +837,27 @@ export function SubagentStoppedGroupCard({
           type="button"
           onClick={() => setExpanded((value) => !value)}
           aria-expanded={expanded}
+          title={failed ? headline : undefined}
           className="min-w-0 text-left"
         >
-          <ChatCardTitle className="text-amber-100/85">{headline}</ChatCardTitle>
+          <ChatCardTitle className={failed ? "text-red-100/85" : "text-amber-100/85"}>{headline}</ChatCardTitle>
         </button>
       </ChatCardRow>
       {expanded ? (
         <ChatCardDetail>
-          {event.items.map((item) => (
-            <ChatCardDetailRow
-              key={item.agentKey}
-              tone="idle"
-              label={stoppedGroupItemLabel(item)}
-              value={stoppedGroupItemOutcome(item)}
-              title={stoppedGroupItemLabel(item, " — ")}
-            />
-          ))}
+          {event.items.map((item) => {
+            const childSessionId = item.childSessionId?.trim() || null;
+            return (
+              <ChatCardDetailRow
+                key={item.agentKey}
+                tone={failed ? "warn" : "idle"}
+                label={stoppedGroupItemLabel(item)}
+                value={failed ? "failed" : stoppedGroupItemOutcome(item)}
+                title={stoppedGroupItemLabel(item, " — ")}
+                onClick={childSessionId ? () => navigateToSpawnedChat(childSessionId, laneId) : undefined}
+              />
+            );
+          })}
         </ChatCardDetail>
       ) : null}
     </ChatCard>

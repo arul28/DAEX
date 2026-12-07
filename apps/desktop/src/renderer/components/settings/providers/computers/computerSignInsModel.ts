@@ -22,6 +22,8 @@
 import { isProviderInstanceProvider, PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL, type ProviderInstance } from "../../../../../shared/types/providerInstances";
 import {
   accountIdentityOf,
+  claudePassKeyOfAccountId,
+  isClaudePassAccountId,
   isClaudePassKey,
   type ProviderLoginProvider,
   type ProviderLoginSignIn,
@@ -303,6 +305,9 @@ function cloudRow(provider: ProviderLoginProvider, computer: SignInComputer, acc
   return row([], provider === "muse" ? gap("unsure", "Signs in separately", null, null, "with their own sign-in") : gap("none", "Not signed in"));
 }
 
+/** How a computer has an account whose Claude pass it uses (`pass-<id>`), on this computer and on another alike. */
+export const CLAUDE_PASS_HOW = "Using Claude pass";
+
 /** Claude and Codex: that computer's working accounts, and how its own login got there. */
 function instanceRow(
   provider: ProviderLoginProvider,
@@ -325,10 +330,19 @@ function instanceRow(
     const read = instanceAccountId(instance);
     const own = base != null && sameAccountId(base.id, read) ? base : null;
     const email = instance.account?.email?.trim() || null;
+    // A Claude pass carried to this computer: the account's own pass, not a sign-in made there.
+    const passKey = provider === "claude" && isClaudePassAccountId(instance.id) ? claudePassKeyOfAccountId(instance.id) : null;
     // The longer of the two names the workspace too.
     let id = own && own.id.length > read.length ? own.id : read;
     // Two logins with no email are two accounts.
     for (let count = 2; !email && held.has(id); count += 1) id = `${read}:${count}`;
+    if (passKey) {
+      // A sign-in of the same account there counts over its pass.
+      if (!held.has(id)) held.set(id, { id, kind: email ? "account" : "login", name: email ?? PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL, group: null, keys: [passKey], how: CLAUDE_PASS_HOW, own: false, note: null });
+      continue;
+    }
+    const passHeld = held.get(id);
+    if (passHeld && passHeld.how === CLAUDE_PASS_HOW) held.delete(id);
     if (held.has(id)) continue;
     const extra = provider === "codex" ? status.codexAccounts?.find((entry) => entry.instanceId === instance.id) : undefined;
     const copied = extra?.origin.machineKey && computer.machineKey && extra.origin.machineKey !== computer.machineKey
@@ -481,6 +495,15 @@ function activePasses(account: ProviderLoginStatus) {
   return (account.claudePasses ?? []).flatMap((pass) => (!pass.unreadable && pass.on && pass.state !== "ended" ? [pass] : []));
 }
 
+/**
+ * The passes a person's own computer can use: readable, not ended, and checked
+ * to be the account they name. `on` is DAEX Cloud's switch, not theirs.
+ */
+function usableVerifiedClaudePasses(account: ProviderLoginStatus | null) {
+  return (account?.claudePasses ?? []).flatMap((pass) => (
+    !pass.unreadable && pass.state !== "ended" && pass.check === "match" && pass.email?.trim() ? [{ key: pass.key, email: pass.email.trim() }] : []));
+}
+
 export function accountTitle(held: Pick<HeldAccount, "kind" | "name">): string {
   if (held.kind === "github") return held.name ? `GitHub login (${held.name})` : "GitHub login";
   return held.name ?? "Signed in";
@@ -535,6 +558,13 @@ export function providerAccounts({
   }
   // Every copy in the account, from a listed computer or not, is one of these accounts.
   for (const signIn of signInsOf(account, provider)) add(heldSignIn(signIn, null), null);
+  // A Claude account with a verified pass can use it on any of the person's computers.
+  if (provider === "claude") {
+    for (const pass of usableVerifiedClaudePasses(account)) {
+      const known = accounts.get(accountId(accountIdIn(provider, "", { email: pass.email, id: null })));
+      if (known && !known.keys.includes(pass.key)) known.keys.push(pass.key);
+    }
+  }
 
   const gaps = new Map<string, ProviderAccounts["gaps"][number]>();
   for (const { computer, gap: why } of rows) {
