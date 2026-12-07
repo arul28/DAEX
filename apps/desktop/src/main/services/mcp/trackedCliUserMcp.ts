@@ -463,7 +463,7 @@ function cursorPluginServer(
 /**
  * A Cursor terminal's MCP servers: a private per-terminal plugin folder
  * (`cursor-agent --plugin-dir <dir>`), outside the lane, holding the
- * registry's servers in `.mcp.json`. cursor-agent 2026.11.22 registers a
+ * registry's servers in `.mcp.json`. cursor-agent 2026.11.22+ registers a
  * `--plugin-dir` folder as a local plugin (named by the folder, `daex`) when
  * the signed-in profile has `enableUserLocalPlugins` (its default), reads the
  * plugin's `.mcp.json`, and starts those servers without the approval its
