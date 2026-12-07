@@ -16,7 +16,9 @@ private let proofMediaCacheLog = Logger(subsystem: "com.ade.ios", category: "Pro
 /// A cached video is played straight from here, so every file handed out is
 /// pinned until the chat showing it lets it go
 /// (`workRemoveLoadedArtifactTempFile`): eviction never deletes a video on
-/// screen.
+/// screen. Looking a file up and pinning it, and checking a pin and deleting
+/// the file, each happen under `pinnedPaths`' lock, so a cleanup running in
+/// the background never removes a file that was just reopened.
 enum WorkProofMediaCache {
   static let budgetBytes: Int64 = 400 * 1024 * 1024
   private static let folderName = "ade-proof-media"
@@ -43,11 +45,15 @@ enum WorkProofMediaCache {
   /// The cached copy, marked as just used and pinned; nil when this revision is
   /// not here.
   static func cachedFile(artifactId: String, revision: String, fileExtension: String) -> URL? {
-    guard let url = fileURL(artifactId: artifactId, revision: revision, fileExtension: fileExtension),
-          let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
-          size > 0 else { return nil }
+    guard let url = fileURL(artifactId: artifactId, revision: revision, fileExtension: fileExtension) else { return nil }
+    let path = url.standardizedFileURL.path
+    let found = pinnedPaths.withLock { pins -> Bool in
+      guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > 0 else { return false }
+      pins[path, default: 0] += 1
+      return true
+    }
+    guard found else { return nil }
     try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
-    pin(url)
     return url
   }
 
@@ -59,22 +65,26 @@ enum WorkProofMediaCache {
       return downloaded
     }
     let fileManager = FileManager.default
+    let path = destination.standardizedFileURL.path
     do {
       try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try? fileManager.removeItem(at: destination)
-      try fileManager.moveItem(at: downloaded, to: destination)
+      // Moved in and pinned in one step, so a cleanup in between cannot take it.
+      try pinnedPaths.withLock { pins in
+        try? fileManager.removeItem(at: destination)
+        try fileManager.moveItem(at: downloaded, to: destination)
+        pins[path, default: 0] += 1
+      }
     } catch {
       proofMediaCacheLog.error("proof_media_cache store failed: \(error.localizedDescription, privacy: .public)")
       return downloaded
     }
-    pin(destination)
     Task.detached(priority: .utility) { trim() }
     return destination
   }
 
   /// A proof video as a file on the phone, for Save to Photos: the loaded file,
   /// or, for one the phone streams from a link, the cached copy or a download
-  /// into the cache.
+  /// into the cache. That cached copy comes back pinned; the caller unpins it.
   static func localVideo(for url: URL, artifactId: String) async throws -> URL {
     if url.isFileURL {
       guard FileManager.default.fileExists(atPath: url.path) else { throw CocoaError(.fileNoSuchFile) }
@@ -105,17 +115,16 @@ enum WorkProofMediaCache {
     return url.standardizedFileURL.deletingLastPathComponent() == directory.standardizedFileURL
   }
 
-  static func pin(_ url: URL) {
-    let path = url.standardizedFileURL.path
-    pinnedPaths.withLock { $0[path, default: 0] += 1 }
-  }
-
+  /// Lets a cached file go. When nothing holds it any more, a cleanup runs, so
+  /// videos an open chat kept past the budget do not stay once it closes.
   static func unpin(_ url: URL) {
     let path = url.standardizedFileURL.path
-    pinnedPaths.withLock { pins in
-      guard let count = pins[path] else { return }
+    let released = pinnedPaths.withLock { pins -> Bool in
+      guard let count = pins[path] else { return false }
       pins[path] = count > 1 ? count - 1 : nil
+      return count == 1
     }
+    if released { Task.detached(priority: .utility) { trim() } }
   }
 
   /// Sign-out and a change of account: every cached recording goes.
@@ -139,12 +148,15 @@ enum WorkProofMediaCache {
       guard let values = try? url.resourceValues(forKeys: Set(keys)) else { return nil }
       return (url, Int64(values.fileSize ?? 0), values.contentModificationDate ?? .distantPast)
     }
-    let pinned = pinnedPaths.withLock { $0 }
     var total = entries.reduce(Int64(0)) { $0 + $1.size }
     for entry in entries.sorted(by: { $0.used < $1.used }) where total > budgetBytes {
-      if pinned[entry.url.standardizedFileURL.path] != nil { continue }
-      try? FileManager.default.removeItem(at: entry.url)
-      total -= entry.size
+      let path = entry.url.standardizedFileURL.path
+      // The pin check and the delete share the lock with `cachedFile`.
+      let removed = pinnedPaths.withLock { pins -> Bool in
+        guard pins[path] == nil else { return false }
+        return (try? FileManager.default.removeItem(at: entry.url)) != nil
+      }
+      if removed { total -= entry.size }
     }
   }
 }

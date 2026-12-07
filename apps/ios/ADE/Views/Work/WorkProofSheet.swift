@@ -783,6 +783,9 @@ private struct WorkProofSaveToPhotosPill: View {
           return
         }
         let file = try await WorkProofMediaCache.localVideo(for: url, artifactId: artifact.id)
+        // A streamed video's cached copy is pinned for this save only; the
+        // chat holds the link, not the file, so nothing else lets it go.
+        defer { if !url.isFileURL { WorkProofMediaCache.unpin(file) } }
         try await PHPhotoLibrary.shared().performChanges {
           _ = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: file)
         }
