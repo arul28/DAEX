@@ -52,6 +52,12 @@ pinned CLI when a pin moves.
   arrives (DAEX's cancel, a `cancelled` stopReason, or `isInterrupted()`). A Stop
   during turn-end telemetry finds `AcpSession.turnAnswered` true and sends no
   `session/cancel`.
+- **One runtime start per chat.** `ensureAcpSessionRuntime` shares an in-flight
+  start (`joinRuntimeStart`): the runtime is registered before its mode, model
+  and effort setup finishes, so a message sent during the start must join it.
+  The joined send resumes after the first send has its turn and queues behind
+  it. A second start opened a second session, or ran the later message first
+  and failed the earlier one as "Turn already active".
 - **`session/cancel` is a notification** on every one of these CLIs; the request
   form answers `-32601`.
 - **Never inject the Codex-signed computer-use MCP** into ACP providers; MCP at
