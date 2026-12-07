@@ -390,6 +390,11 @@ commands."
   or cancel (`removeAt`) it.
 - "Interrupt & continue" aborts the turn, waits for it to settle, then sends the
   message as the next turn on the same session (`interruptAndContinueTurn`).
+- A message sent while the worker starts for the first message steers into
+  that turn once it is up (`waitForTurnShownBeforeRuntime`). A send that still
+  finds the runtime busy after the start goes on Copilot's queue
+  (`enqueueCopilotSendBehindActiveTurn`); it never sends a second prompt or
+  takes the running turn's id.
 - Stop's background modes also call `session.rpc.cancelAllBackgroundAgents()`
   (subagents, sidekicks and the shells they attached). A Stop that keeps the
   queue calls `interruptMainTurn({ flushQueued: true })` (a refusal falls back

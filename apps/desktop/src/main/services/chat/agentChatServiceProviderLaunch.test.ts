@@ -503,6 +503,59 @@ describe("Pi follows the chat's effort and names another provider's route", () =
     } as any);
   };
 
+  // A message sent while the first message's Pi worker starts: that turn
+  // shows as working but holds no runtime yet. The message once ran its own
+  // start and was refused behind the first turn, its text gone. It waits for
+  // the start, then goes on Pi's queue and runs next.
+  it.each([
+    ["the composer's steer", "steer"],
+    ["a direct send", "send"],
+  ] as const)("runs %s made while the Pi worker starts after the first turn, losing neither", async (_label, route) => {
+    let releaseFirst: (() => void) | null = null;
+    const pooled = installFakePiWorker(async () => {
+      if (pooled.sendPrompt.mock.calls.length === 1) await new Promise<void>((resolve) => { releaseFirst = resolve; });
+      return {};
+    });
+    const acquire = mockState.piAcquire!;
+    let releaseStart: (() => void) | null = null;
+    const started = new Promise<void>((resolve) => { releaseStart = resolve; });
+    let acquires = 0;
+    mockState.piAcquire = async (args) => {
+      acquires += 1;
+      await started;
+      return acquire(args);
+    };
+    const events: AgentChatEventEnvelope[] = [];
+    const { service, logger } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    const session = await createPiSession(service);
+
+    void service.sendMessage({ sessionId: session.id, text: "first" });
+    await vi.waitFor(() => expect(acquires).toBe(1));
+    const second = { sessionId: session.id, text: "second" };
+    const sent = route === "steer" ? service.steerUserMessage(second) : service.sendMessage(second);
+    // It waits for the start (or settles, or opens a second worker of its own).
+    let settled = false;
+    sent.then(() => { settled = true; }, () => { settled = true; });
+    await vi.waitFor(() => {
+      expect(settled || acquires > 1 || logger.info.mock.calls.some(([name]) => name === "agent_chat.send_waits_for_turn_start")).toBe(true);
+    });
+
+    releaseStart!();
+    await vi.waitFor(() => expect(releaseFirst).not.toBeNull());
+    await sent;
+    expect(events.some(({ event }) => event.type === "user_message" && event.text === "second" && event.deliveryState === "queued")).toBe(true);
+    releaseFirst!();
+    await vi.waitFor(() => expect(events.filter(({ event }) => event.type === "done")).toHaveLength(2));
+    expect(events.flatMap(({ event }) => (event.type === "done" ? [event.status] : []))).toEqual(["completed", "completed"]);
+    expect(events.filter(({ event }) => event.type === "error")).toEqual([]);
+    expect(acquires).toBe(1);
+    const prompts = pooled.sendPrompt.mock.calls.map((call: unknown[]) => JSON.stringify(call));
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]).toContain("first");
+    expect(prompts[1]).toContain("second");
+    service.forceDisposeAll();
+  });
+
   it("holds a Pi message sent during compaction until the compaction ends", async () => {
     const pooled = installFakePiWorker();
     const events: AgentChatEventEnvelope[] = [];

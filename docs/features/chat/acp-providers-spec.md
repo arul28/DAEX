@@ -57,7 +57,9 @@ pinned CLI when a pin moves.
   and effort setup finishes, so a message sent during the start must join it.
   The joined send resumes after the first send has its turn and queues behind
   it. A second start opened a second session, or ran the later message first
-  and failed the earlier one as "Turn already active".
+  and failed the earlier one as "Turn already active". A send made while the
+  first turn is shown (`showTurnBeforeRuntime`) waits before it gets here
+  (`waitForTurnShownBeforeRuntime`); the join covers one that slipped past.
 - **`session/cancel` is a notification** on every one of these CLIs; the request
   form answers `-32601`.
 - **Never inject the Codex-signed computer-use MCP** into ACP providers; MCP at

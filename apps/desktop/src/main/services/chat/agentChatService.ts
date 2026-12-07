@@ -4903,6 +4903,16 @@ type CopilotRuntime = {
   assistedReviewFailureNoticed?: boolean;
 };
 
+/** A turn shown before its provider process was ready (`showTurnBeforeRuntime`). */
+type ShownTurnBeforeRuntime = {
+  turnId: string;
+  /** A Stop (or a delete) ended the turn during the start. */
+  stopped: boolean;
+  /** Resolves once the start settles or a Stop ends the turn. */
+  settled: Promise<void>;
+  release: () => void;
+};
+
 type PiRuntime = {
   kind: "pi";
   poolKey: string;
@@ -9892,6 +9902,7 @@ function parseAutoLaneIdentity(raw: unknown): { laneTitle: string | null; branch
  * failure without matching text. The message itself is unchanged.
  */
 const TURN_IN_FLIGHT_ERROR_CODE = "turn_in_flight";
+const QUEUE_FULL_BEHIND_ACTIVE_TURN = "A turn is already active and the message queue is full. Wait for the current turn to finish.";
 
 /**
  * A guest's message is a plain prompt (`isPlainPromptMessage`): a leading
@@ -17084,9 +17095,11 @@ export function createAgentChatService(args: {
   const piRuntimeSetupInterruptRequested = new WeakMap<ManagedChatSession, boolean>();
   /**
    * Turns shown before their provider process was ready (`showTurnBeforeRuntime`),
-   * by session id: the turn id, and whether a Stop ended it during the start.
+   * by session id: the turn id, whether a Stop ended it during the start, and
+   * `settled`, which resolves once the start settles or a Stop ends the turn
+   * (`waitForTurnShownBeforeRuntime`).
    */
-  const turnsShownBeforeRuntime = new Map<string, { turnId: string; stopped: boolean }>();
+  const turnsShownBeforeRuntime = new Map<string, ShownTurnBeforeRuntime>();
   /** Released Pi workers still holding their chat's session-file lease. */
   const piWorkerExits = createPiWorkerExitTracker({ maxWaitMs: PI_WORKER_EXIT_WAIT_MS });
   /** Interrupt arrived while `ensureCursorSdkRuntime` was still acquiring the SDK worker. */
@@ -26853,7 +26866,9 @@ export function createAgentChatService(args: {
     if (turnsShownBeforeRuntime.has(sessionId) || runtimeMidTurn(managed) || managed.session.status === "active") {
       return false;
     }
-    turnsShownBeforeRuntime.set(sessionId, { turnId, stopped: false });
+    let release!: () => void;
+    const settled = new Promise<void>((resolve) => { release = resolve; });
+    turnsShownBeforeRuntime.set(sessionId, { turnId, stopped: false, settled, release });
     setSessionActive(managed);
     emitUserMessage();
     emitChatEvent(managed, { type: "status", turnStatus: "started", turnId }, { optimisticTurnStart: true });
@@ -26871,7 +26886,34 @@ export function createAgentChatService(args: {
     const entry = turnsShownBeforeRuntime.get(managed.session.id);
     if (!entry || entry.turnId !== turnId) return false;
     turnsShownBeforeRuntime.delete(managed.session.id);
+    // Waiters resume after this turn's synchronous continuation, which takes
+    // the runtime (busy) before anything else can run.
+    entry.release();
     return entry.stopped;
+  };
+
+  /**
+   * A send or steer made while another send's turn is shown but its runtime
+   * still starts waits here. That turn's runtime is not busy yet, so the
+   * message would not route to steer: it would start a turn of its own, which
+   * ran alongside the first (Copilot) or was refused behind it with its text
+   * lost (Muse, Pi). Once the start settles, the shown turn holds the runtime
+   * and the message takes the provider's own steer path; a start that failed
+   * or was stopped leaves the chat idle, and the message runs as its own turn.
+   * Holds nothing the start needs. True when it waited.
+   */
+  const waitForTurnShownBeforeRuntime = async (sessionId: string): Promise<boolean> => {
+    let waited = false;
+    for (
+      let entry = turnsShownBeforeRuntime.get(sessionId);
+      entry && !entry.stopped;
+      entry = turnsShownBeforeRuntime.get(sessionId)
+    ) {
+      if (!waited) logger.info("agent_chat.send_waits_for_turn_start", { sessionId, turnId: entry.turnId });
+      waited = true;
+      await entry.settled;
+    }
+    return waited;
   };
 
   /**
@@ -26882,6 +26924,7 @@ export function createAgentChatService(args: {
     const entry = turnsShownBeforeRuntime.get(managed.session.id);
     if (!entry || entry.stopped) return;
     entry.stopped = true;
+    entry.release();
     // A stopped turn starts no hidden review: drop its correction before the
     // idle mark, which is where the review is scheduled.
     if (managed.ctoTurn) managed.ctoTurn.correction = null;
@@ -43887,18 +43930,7 @@ export function createAgentChatService(args: {
         const live = managed.runtime;
         // A shown turn already has its own row, so it never turns into a queued one.
         if (!shownEarly && validation.reason === TURN_ALREADY_ACTIVE_REASON && live?.kind === "acp" && live.busy) {
-          const queued = enqueueSteerOrDrop(
-            managed,
-            live,
-            managed.session.id,
-            randomUUID(),
-            args.userText?.trim() || args.promptText,
-            args.attachments ?? [],
-            args.contextAttachments ?? [],
-            args.resolvedAttachments ?? [],
-            args.metadata,
-            args.displayText !== undefined ? { displayText: args.displayText } : undefined,
-          );
+          const queued = enqueueSendBehindActiveTurn(managed, live, args);
           // Settled below, past the setup failure: that path would end the
           // running turn's chat.
           behindActiveTurn = queued ? "queued" : "dropped";
@@ -43947,7 +43979,7 @@ export function createAgentChatService(args: {
       return "queued";
     }
     if (behindActiveTurn === "dropped") {
-      throw new Error("A turn is already active and the message queue is full. Wait for the current turn to finish.");
+      throw new Error(QUEUE_FULL_BEHIND_ACTIVE_TURN);
     }
 
     emitAcpDegradationNotes(managed, runtime.dialect, runtime.permissionMode, args.attachments ?? []);
@@ -45330,7 +45362,7 @@ export function createAgentChatService(args: {
       onDispatched?: () => void;
       onBackendDispatched?: () => void;
     },
-  ): Promise<void> => {
+  ): Promise<"queued" | void> => {
     // MSP derives the turn id from the command id, so ADE mints it and uses
     // the same id for its own turn: every item Muse streams already carries it.
     // The chat's one minter mints it, also before its host is up, so the turn
@@ -45371,10 +45403,25 @@ export function createAgentChatService(args: {
       const validation = validateSessionReadyForTurn(managed);
       if (!validation.ready) {
         refusedBehindActiveTurn = validation.reason === TURN_ALREADY_ACTIVE_REASON;
+        // Another send's turn took the runtime while this one waited for it:
+        // this one runs next. A shown turn already has its own row.
+        const live = managed.runtime;
+        if (refusedBehindActiveTurn && !shownEarly && live?.kind === "muse" && live.busy) {
+          if (!enqueueSendBehindActiveTurn(managed, live, args)) {
+            throw new Error(QUEUE_FULL_BEHIND_ACTIVE_TURN);
+          }
+          args.onDispatched?.();
+          args.onBackendDispatched?.();
+          return "queued";
+        }
         throw new Error(validation.reason);
       }
     } catch (error) {
       if (shownEarly && settleTurnShownBeforeRuntime(managed, turnId)) return;
+      // Refused behind another turn, with no row of its own: the send fails
+      // back to its sender. A failed status or `done` here would read as the
+      // running turn ending, and drop its Stop.
+      if (refusedBehindActiveTurn && !shownEarly) throw turnInFlightError(describeMuseError(error));
       // Refused behind another turn: that turn runs on, so its chat stays active.
       if (!refusedBehindActiveTurn) markSessionIdleWithFreshCache(managed);
       const message = describeMuseError(error);
@@ -45765,11 +45812,27 @@ export function createAgentChatService(args: {
         const validation = validateSessionReadyForTurn(managed);
         if (!validation.ready) {
           refusedBehindActiveTurn = validation.reason === TURN_ALREADY_ACTIVE_REASON;
+          // Another send's turn took the runtime while this one waited for it:
+          // this one runs next. A shown turn already has its own row.
+          const live = managed.runtime;
+          if (refusedBehindActiveTurn && !shownEarly && live?.kind === "pi" && live.busy) {
+            if (!enqueueSendBehindActiveTurn(managed, live, args)) {
+              throw new Error(QUEUE_FULL_BEHIND_ACTIVE_TURN);
+            }
+            args.onDispatched?.();
+            args.onBackendDispatched?.();
+            persistChatState(managed);
+            return "queued";
+          }
           throw new Error(validation.reason);
         }
       }
     } catch (error) {
       if (shownEarly && settleTurnShownBeforeRuntime(managed, setupTurnId)) return;
+      // Refused behind another turn, with no row of its own: the send fails
+      // back to its sender. A failed status or `done` here would read as the
+      // running turn ending, and drop its Stop.
+      if (refusedBehindActiveTurn && !shownEarly) throw turnInFlightError(getErrorMessage(error));
       // Refused behind another turn: that turn runs on, so its chat stays active.
       if (!refusedBehindActiveTurn) markSessionIdleWithFreshCache(managed);
       const message = error instanceof Error ? error.message : String(error);
@@ -47002,7 +47065,8 @@ export function createAgentChatService(args: {
       return;
     }
     if (runtimeKind === "muse" || managed.session.provider === "muse") {
-      return runMuseTurn(managed, args);
+      await runMuseTurn(managed, args);
+      return;
     }
     if (runtimeKind !== "opencode") {
       throw new Error(`Streaming runtime is not available for session '${managed.session.id}'.`);
@@ -57025,6 +57089,43 @@ export function createAgentChatService(args: {
   };
 
   /** Enqueue a steer or drop it if the queue is full. Returns true if queued. */
+  /**
+   * A send that waited for its provider's runtime while another send's turn
+   * took it (ACP, Muse, Pi): it runs next, from the queue the running turn
+   * drains when it ends, as a message sent during a turn does. Refused there,
+   * its text was lost. False when the queue is full (its notice says so).
+   */
+  const enqueueSendBehindActiveTurn = (
+    managed: ManagedChatSession,
+    runtime: AcpRuntime | MuseRuntime | PiRuntime,
+    args: {
+      promptText: string;
+      userText?: string;
+      displayText?: string;
+      attachments?: AgentChatFileRef[];
+      contextAttachments?: AgentChatContextAttachment[];
+      resolvedAttachments?: ResolvedAgentChatFileRef[];
+      metadata?: AgentChatEventMetadata | null;
+    },
+  ): boolean => {
+    const queued = enqueueSteerOrDrop(
+      managed,
+      runtime,
+      managed.session.id,
+      randomUUID(),
+      args.userText?.trim() || args.promptText,
+      args.attachments ?? [],
+      args.contextAttachments ?? [],
+      args.resolvedAttachments ?? [],
+      args.metadata,
+      args.displayText !== undefined ? { displayText: args.displayText } : undefined,
+    );
+    if (queued) {
+      logger.info("agent_chat.send_queued_behind_active_turn", { sessionId: managed.session.id, provider: managed.session.provider });
+    }
+    return queued;
+  };
+
   const enqueueSteerOrDrop = (
     managed: ManagedChatSession,
     // OpenCode's inbox owns its queue; its rows are admitted, never staged here.
@@ -73897,6 +73998,63 @@ export function createAgentChatService(args: {
     }
   };
 
+  /**
+   * A send that found another turn holding the Copilot runtime once its start
+   * settled (two sends raced through the send path before either showed): the
+   * message goes on Copilot's queue (`mode: "enqueue"`) and its row reads
+   * queued until Copilot delivers it. A command, which Copilot runs only on an
+   * idle chat, says to wait instead. A failed enqueue fails the row and the
+   * send, never the running turn.
+   */
+  const enqueueCopilotSendBehindActiveTurn = async (managed: ManagedChatSession, runtime: CopilotRuntime, args: {
+    promptText: string; userText: string; displayText: string; attachments: AgentChatFileRef[];
+    contextAttachments: AgentChatContextAttachment[]; resolvedAttachments: ResolvedAgentChatFileRef[];
+    metadata?: AgentChatEventMetadata | null; steerId?: string; agentMode?: CopilotSdkAgentMode;
+    controlReply: string | null; nativeCommand: { name: string } | null;
+    onDispatched?: () => void; onBackendDispatched?: () => void;
+  }): Promise<void> => {
+    const runningTurnId = runtime.activeTurnId ?? undefined;
+    if (args.controlReply || args.nativeCommand) {
+      emitChatEvent(managed, {
+        type: "system_notice", noticeKind: "info", turnId: runningTurnId,
+        message: args.controlReply ?? `Wait for this turn to finish before running /${args.nativeCommand!.name}.`,
+      });
+      args.onDispatched?.();
+      args.onBackendDispatched?.();
+      return;
+    }
+    const row: QueuedSteer = {
+      steerId: args.steerId ?? randomUUID(),
+      uuid: randomUUID(),
+      text: args.userText,
+      ...(args.displayText !== args.userText ? { displayText: args.displayText } : {}),
+      attachments: args.attachments,
+      contextAttachments: args.contextAttachments,
+      resolvedAttachments: args.resolvedAttachments,
+      ...(args.metadata ? { metadata: args.metadata } : {}),
+    };
+    emitSteerUserRow(managed, row, "queued", runningTurnId);
+    persistChatState(managed);
+    try {
+      const prepared = await copilotSdkAttachments(managed, args.resolvedAttachments);
+      const promptText = [args.promptText, prepared.notes.join("\n")].filter(Boolean).join("\n\n");
+      const sent = await runtime.sdk.send(managed.session.id, promptText, prepared.attachments, "enqueue", args.agentMode);
+      const sentMessageId = (sent as { result?: unknown } | null)?.result;
+      if (typeof sentMessageId === "string" && sentMessageId) {
+        runtime.queuedMessageIdBySteerId.set(row.steerId, { messageId: sentMessageId, row });
+      }
+    } catch (error) {
+      emitSteerUserRow(managed, row, "failed", runningTurnId);
+      persistChatState(managed);
+      // The row already says it failed; a failed `done` would end the running turn.
+      markCursorTurnReported(error);
+      throw error;
+    }
+    logger.info("agent_chat.send_queued_behind_active_turn", { sessionId: managed.session.id, provider: "copilot" });
+    args.onDispatched?.();
+    args.onBackendDispatched?.();
+  };
+
   const runCopilotTurn = async (managed: ManagedChatSession, args: {
     promptText: string; userText?: string; displayText: string; attachments: AgentChatFileRef[];
     contextAttachments: AgentChatContextAttachment[]; resolvedAttachments: ResolvedAgentChatFileRef[];
@@ -73989,6 +74147,15 @@ export function createAgentChatService(args: {
     }
     // Stopped during the start: the Stop ended the turn, so nothing is sent.
     if (shownEarly && settleTurnShownBeforeRuntime(managed, turnId)) return;
+    // Another send's turn took the runtime while this one waited for it. Its
+    // turn id is never overwritten and no second prompt runs alongside it:
+    // this message goes on Copilot's own queue, as one sent during a turn does.
+    if (!shownEarly && runtime.busy) {
+      await enqueueCopilotSendBehindActiveTurn(managed, runtime, {
+        ...args, promptText, userText, displayText, agentMode, controlReply, nativeCommand,
+      });
+      return;
+    }
     runtime.interrupted = false;
     runtime.busy = true;
     runtime.activeTurnId = turnId;
@@ -75022,7 +75189,7 @@ export function createAgentChatService(args: {
       if (await runMuseControlCommand(managed, submittedText, { onDispatched, onBackendDispatched })) {
         return;
       }
-      await runMuseTurn(managed, {
+      const outcome = await runMuseTurn(managed, {
         promptText,
         userText: submittedText,
         displayText: visibleText,
@@ -75034,7 +75201,7 @@ export function createAgentChatService(args: {
         onDispatched,
         onBackendDispatched,
       });
-      markEpochDirectivesDelivered();
+      if (outcome !== "queued") markEpochDirectivesDelivered();
       return;
     }
 
@@ -76048,6 +76215,10 @@ export function createAgentChatService(args: {
       }
     }
     await prepareSessionLaunch(managed);
+    // Another send's turn still starting: wait, so a routed send steers into
+    // it and any other queues behind it in the provider's runner. Neither
+    // opens a start of its own (Pi's start is not shared).
+    await waitForTurnShownBeforeRuntime(managed.session.id);
     assertUsageLimitReleased(managed, options?.releasingHeldSteer);
     // Empty sends fall through to prepareSendMessage's no-op path instead of
     // steering, so they don't report queued:false as a delivered message.
@@ -76961,6 +77132,8 @@ export function createAgentChatService(args: {
       return { steerId, queued: false };
     }
 
+    // A turn still starting has no busy runtime to steer: wait for it.
+    await waitForTurnShownBeforeRuntime(sessionId);
     const managed = ensureManagedSession(sessionId);
     assertUsageLimitReleased(managed, options?.releasingHeldSteer);
     assertContinuityDispatchAllowed(managed);
@@ -78304,6 +78477,9 @@ export function createAgentChatService(args: {
   ): Promise<AgentChatSteerResult> => {
     // @-mention expansion happens inside steerWithOptions (the single steer
     // funnel), not here: this wrapper only owns the turn-marker bookkeeping.
+    // Read once the shown turn's start settles (`steerWithOptions` waits for
+    // it too), so `waitsForProviderDispatch` sees the turn that will take it.
+    if (turnsShownBeforeRuntime.has(args.sessionId)) await waitForTurnShownBeforeRuntime(args.sessionId);
     const managed = ensureManagedSession(args.sessionId);
     const routableMessage = args.text.trim().length > 0
       || (args.attachments?.length ?? 0) > 0
@@ -89948,7 +90124,10 @@ export function createAgentChatService(args: {
     // that start's settle to remove. Removing it here would turn the Stop into
     // a send when the start resolves.
     const shownBeforeDelete = turnsShownBeforeRuntime.get(trimmedSessionId);
-    if (shownBeforeDelete) shownBeforeDelete.stopped = true;
+    if (shownBeforeDelete) {
+      shownBeforeDelete.stopped = true;
+      shownBeforeDelete.release();
+    }
     const deletedManaged = managedSessions.get(trimmedSessionId);
     if (deletedManaged) settlePendingClaudeKeychainRetry(deletedManaged, { silent: true });
     automaticContinuityRecoveryAt.delete(trimmedSessionId);

@@ -26,6 +26,9 @@ import { collapseChatTranscriptEvents } from "../../../renderer/components/chat/
 
 type CopilotLevel = "ask" | "assisted" | "auto-edit" | "full-auto";
 
+/** The harness's fake pool, read before any test resets the mock. */
+const openCopilotPool = vi.mocked(acquireCopilotSdkConnection).getMockImplementation()!;
+
 async function openCopilotChat(level: CopilotLevel) {
   const events: AgentChatEventEnvelope[] = [];
   const harness = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
@@ -105,6 +108,58 @@ describe("copilot chat runtime", () => {
     } as never);
     const result = await answer;
     expect(result).toEqual(byPerson ? { copilotPersonAnswer: true, answer: expected } : expected);
+  });
+
+  // A message sent while the first message's Copilot worker starts: that turn
+  // shows as working but holds no runtime yet, so the message took the new-turn
+  // path and was refused ("Turn is already active"), its text gone. It steers
+  // into the first turn once the worker is up, on Copilot's own path.
+  it.each([
+    ["the composer's steer", "steer", "enqueue"],
+    ["an inline steer", "inlineSteer", "immediate"],
+    ["a routed send (CLI, automations)", "routedSend", "enqueue"],
+  ] as const)("steers %s made while the Copilot worker starts into the first turn", async (_label, route, mode) => {
+    const events: AgentChatEventEnvelope[] = [];
+    const harness = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    const session = await harness.service.createSession({
+      laneId: "lane-1", provider: "copilot", model: "auto", modelId: "github-copilot/auto",
+    } as never);
+    let releaseStart: (() => void) | null = null;
+    vi.mocked(acquireCopilotSdkConnection).mockImplementationOnce(async (...args: Parameters<typeof acquireCopilotSdkConnection>) => {
+      await new Promise<void>((resolve) => { releaseStart = resolve; });
+      const opened = await openCopilotPool(...args);
+      // The first turn runs until Copilot says it is idle.
+      (opened.pooled as unknown as { send: ReturnType<typeof vi.fn> }).send.mockImplementation(async () => "copilot-message");
+      return opened;
+    });
+
+    void harness.service.sendMessage({ sessionId: session.id, text: "first" });
+    await waitFor(() => releaseStart !== null);
+    const second = { sessionId: session.id, text: "second" };
+    const steered = route === "routedSend"
+      ? harness.service.sendMessage(second, { routeActiveToSteer: true })
+      : harness.service.steerUserMessage(route === "inlineSteer" ? { ...second, dispatchMode: "inline" } : second);
+    // It waits for the start (or, refused at once, settles).
+    let settled = false;
+    steered.then(() => { settled = true; }, () => { settled = true; });
+    await waitFor(() => settled || harness.logger.info.mock.calls.some(([name]) => name === "agent_chat.send_waits_for_turn_start"));
+
+    releaseStart!();
+    await expect(steered).resolves.toMatchObject({ queued: mode === "enqueue" });
+    const sends = mockState.copilotPooled.send.mock.calls as Array<[string, string, unknown[], string | undefined]>;
+    expect(sends).toHaveLength(2);
+    expect(sends[0]![1]).toContain("first");
+    expect(sends[0]![3]).toBeUndefined();
+    // Never a second prompt alongside the first: Copilot's own mid-turn send.
+    expect(sends[1]![1]).toContain("second");
+    expect(sends[1]![3]).toBe(mode);
+
+    mockState.copilotPooled.bridge.onEvent?.(session.id, { type: "session.idle", data: {} });
+    await waitFor(() => events.some((envelope) => envelope.event.type === "done"));
+    const dones = events.flatMap(({ event }) => (event.type === "done" ? [event] : []));
+    expect(dones.map((event) => event.status)).toEqual(["completed"]);
+    expect(events.filter(({ event }) => event.type === "error")).toEqual([]);
+    expect(events.some(({ event }) => event.type === "user_message" && event.text === "second")).toBe(true);
   });
 
   it("rewinds the exact turn picked, even when another turn reads the same", async () => {
