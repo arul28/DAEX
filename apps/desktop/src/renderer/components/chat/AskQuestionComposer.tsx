@@ -19,7 +19,13 @@ import { CtoAvatar } from "../cto/avatar/CtoAvatar";
 import { useCtoLook } from "../cto/ctoLook";
 import { ProviderLogo } from "../shared/ProviderLogos";
 import { cn } from "../ui/cn";
+import { Banner } from "../ui/notice";
 import { useChatPaneScope } from "./agentChatApi";
+import {
+  hydrateAskQuestionDraft,
+  type AskQuestionDraftState,
+  type PendingInputSubmittedDraft,
+} from "./closingPendingInputs";
 import { QuestionOptionPreview } from "./questionOptionPreview";
 import { ADE_CLOUD_APPROVAL_METADATA_KEY } from "../../../shared/adeCloud";
 import { navigateToAppTarget } from "../../lib/openExternal";
@@ -227,6 +233,8 @@ function OptionRow({
 export function AskQuestionComposer({
   request,
   responding = false,
+  error = null,
+  restoredDraft = null,
   onSubmit,
   onDecline,
   renderAnswerEditor,
@@ -240,9 +248,13 @@ export function AskQuestionComposer({
 }: {
   request: PendingInputRequest;
   responding?: boolean;
+  /** Inline retry error when a previous submission (or optimistic close) failed. */
+  error?: string | null;
+  /** Previously submitted draft to pre-fill when an optimistic close fails and reopens the card. */
+  restoredDraft?: PendingInputSubmittedDraft | null;
   /** Answering disables or removes the focused control; this returns focus to the composer. */
   onFocusLost?: () => void;
-  onSubmit: (answers: Record<string, string | string[]>) => void;
+  onSubmit: (answers: Record<string, string | string[]>, draftState?: AskQuestionDraftState) => void;
   onDecline: () => void;
   /**
    * Throw the question away without answering it.
@@ -292,9 +304,13 @@ export function AskQuestionComposer({
   const questions = request.questions;
   const scoutLook = useCtoLook();
   const scoutName = useChatPaneScope()?.scoutName;
-  const [page, setPage] = useState(0);
-  const [picksById, setPicks] = useState<Record<string, string[]>>({});
-  const [notesById, setNotes] = useState<Record<string, string>>({});
+  const initialHydrated = useMemo(
+    () => hydrateAskQuestionDraft(request, restoredDraft),
+    [request, restoredDraft],
+  );
+  const [page, setPage] = useState(() => initialHydrated.initialPage);
+  const [picksById, setPicks] = useState<Record<string, string[]>>(() => initialHydrated.picksById);
+  const [notesById, setNotes] = useState<Record<string, string>>(() => initialHydrated.notesById);
   const [openPreview, setOpenPreview] = useState<string | null>(null);
   const [comparing, setComparing] = useState(false);
   const [folded, setFolded] = useState(false);
@@ -322,6 +338,27 @@ export function AskQuestionComposer({
     [richAnswerAvailable],
   );
   const richAnswerActive = isRichQuestion(question);
+  // When an optimistic close fails and reopens this card, hand the active
+  // page's restored note back into the host's rich editor once. If the parent
+  // composer temporarily restored a set-aside chat prompt while delivery was
+  // in flight, wait until its effect sets that prompt aside and clears the
+  // editor before marking restored and writing the answer note.
+  const restoredRichDraftRef = useRef<PendingInputSubmittedDraft | null>(null);
+  useEffect(() => {
+    if (!restoredDraft || restoredRichDraftRef.current === restoredDraft) return;
+    if (!question || !richAnswerActive || !onAnswerValueChange) {
+      restoredRichDraftRef.current = restoredDraft;
+      return;
+    }
+    const restoredNote = ownQuestionValue(initialHydrated.notesById, question.id) ?? "";
+    if (!restoredNote) {
+      restoredRichDraftRef.current = restoredDraft;
+      return;
+    }
+    if ((answerValue ?? "").length > 0) return;
+    restoredRichDraftRef.current = restoredDraft;
+    onAnswerValueChange(restoredNote);
+  }, [answerValue, initialHydrated.notesById, onAnswerValueChange, question, restoredDraft, richAnswerActive]);
   const note = question
     ? (richAnswerActive ? answerValue ?? "" : ownQuestionValue(notesById, question.id) ?? "")
     : "";
@@ -371,12 +408,20 @@ export function AskQuestionComposer({
   }, [question]);
 
   const submit = useCallback(() => {
-    onSubmit(buildAnswers(questions, picksById, effectiveNotes));
-  }, [effectiveNotes, onSubmit, picksById, questions]);
+    onSubmit(buildAnswers(questions, picksById, effectiveNotes), {
+      picksById,
+      notesById: effectiveNotes,
+      page: safePage,
+    });
+  }, [effectiveNotes, onSubmit, picksById, questions, safePage]);
   const submitLoneReply = useCallback(() => {
     if (!question) return;
-    onSubmit(loneTypedReplyAnswers(questions, question.id, note));
-  }, [note, onSubmit, question, questions]);
+    onSubmit(loneTypedReplyAnswers(questions, question.id, note), {
+      picksById: {},
+      notesById: note.length > 0 ? { [question.id]: note } : {},
+      page: safePage,
+    });
+  }, [note, onSubmit, question, questions, safePage]);
 
   /* Paging is the one place the host-owned answer has to be moved by hand:
      stash what the shared editor holds under the question being left, then hand
@@ -658,7 +703,28 @@ export function AskQuestionComposer({
       ) : null}
 
       {answerButtons ? (
-        <div className="flex items-center justify-between gap-2 px-3.5 pb-3 pt-1">
+        <>
+          {error ? (
+            <div className="px-3.5 pb-2.5" data-testid="ask-question-error">
+              <Banner
+                layout="inline"
+                model={{
+                  id: "ask-question-submit-error",
+                  tone: "error",
+                  title: "Couldn’t send your answer",
+                  error,
+                  actions: restoredDraft?.answers
+                    ? [{
+                        label: "Retry",
+                        onClick: () => onSubmit(restoredDraft.answers!, restoredDraft.askQuestionState ?? undefined),
+                        disabled: responding,
+                      }]
+                    : [],
+                }}
+              />
+            </div>
+          ) : null}
+          <div className="flex items-center justify-between gap-2 px-3.5 pb-3 pt-1">
           {request.providerMetadata?.[ADE_CLOUD_APPROVAL_METADATA_KEY] === true ? (
             <button
               type="button"
@@ -676,7 +742,11 @@ export function AskQuestionComposer({
               type="button"
               disabled={responding}
               data-testid={`ask-question-answer-${option.value}`}
-              onClick={() => onSubmit(buildAnswers(questions, { [question.id]: [option.value] }, {}))}
+              onClick={() => onSubmit(buildAnswers(questions, { [question.id]: [option.value] }, {}), {
+                picksById: { [question.id]: [option.value] },
+                notesById: {},
+                page: safePage,
+              })}
               className={cn(
                 "rounded-lg px-3.5 py-1.5 text-[length:calc(var(--chat-font-size)*12.5/14)] font-medium transition-colors disabled:pointer-events-none disabled:opacity-40",
                 option.value === "deny"
@@ -688,7 +758,8 @@ export function AskQuestionComposer({
             </button>
           ))}
           </div>
-        </div>
+          </div>
+        </>
       ) : (
         <>
           <div className={cn("border-t", HAIRLINE)}>
@@ -861,6 +932,25 @@ export function AskQuestionComposer({
               </div>
             ) : null}
           </div>
+
+          {error ? (
+            <div className={cn("border-t px-3 py-2.5", HAIRLINE)} data-testid="ask-question-error">
+              <Banner
+                layout="inline"
+                model={{
+                  id: "ask-question-submit-error",
+                  tone: "error",
+                  title: "Couldn’t send your answer",
+                  error,
+                  actions: loneTypedReply
+                    ? [{ label: "Retry", onClick: submitLoneReply, disabled: responding }]
+                    : canSend
+                      ? [{ label: "Retry", onClick: submit, disabled: responding }]
+                      : [],
+                }}
+              />
+            </div>
+          ) : null}
 
           <div className={cn("flex items-center gap-2.5 border-t px-3 py-2.5", HAIRLINE)}>
             <button

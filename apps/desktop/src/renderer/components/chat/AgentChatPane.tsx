@@ -466,11 +466,18 @@ import {
 } from "./chatTurnState";
 import { clearChatSendStart, noteChatSendAccepted, noteChatSendStarting } from "./chatSendStarts";
 import {
+  clearRestoredPendingInputDraft,
   closePendingInputWhile,
   closingPendingInputsOf,
+  closingPendingInputStartedAtMs,
   isPendingInputClosing,
   peekClosingPendingInputs,
+  pruneRestoredPendingInputDrafts,
+  recordClosingPendingInputFailure,
+  restoredPendingInputDraft,
+  shouldOptimisticallyClosePendingInput,
   subscribeClosingPendingInputs,
+  type AskQuestionDraftState,
 } from "./closingPendingInputs";
 import { useComposerSendStart } from "./useComposerSendStart";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
@@ -8274,13 +8281,14 @@ export function AgentChatPane({
   // What the chat shows: without the cards whose answer is on its way.
   const closingInputs = useSyncExternalStore(subscribeClosingPendingInputs, peekClosingPendingInputs, peekClosingPendingInputs);
   const resolvedPendingInputsBySession = useMemo(() => {
-    if (!closingInputs.size) return openPendingInputsBySession;
+    if (!closingInputs.closing.size) return openPendingInputsBySession;
     const resolved: Record<string, DerivedPendingInput[]> = {};
     for (const [sessionId, open] of Object.entries(openPendingInputsBySession)) {
       resolved[sessionId] = open.filter((entry) => !isPendingInputClosing(closingInputs, sessionId, entry.itemId));
     }
     return resolved;
   }, [openPendingInputsBySession, closingInputs]);
+  const closingInputStartedAtMs = closingPendingInputStartedAtMs(closingInputs, renderedSessionId);
 
   // Rows in the subagents panel whose subagent has a card open in this chat.
   const waitingSubagentKeys = useMemo(() => {
@@ -18622,6 +18630,7 @@ export function AgentChatPane({
     setError(message);
   }, []);
   useEffect(() => {
+    pruneRestoredPendingInputDrafts(openPendingInputsBySession);
     const stale = approvalErrorRef.current;
     if (!stale || cardIsOpen(stale.sessionId, stale.itemId)) return;
     approvalErrorRef.current = null;
@@ -18677,7 +18686,7 @@ export function AgentChatPane({
     decision: AgentChatApprovalDecision,
     responseText?: string | null,
     answers?: Record<string, string | string[]>,
-    options?: { inlineError?: boolean; planAction?: "new_chat" },
+    options?: { inlineError?: boolean; planAction?: "new_chat"; askQuestionState?: AskQuestionDraftState },
   ): Promise<boolean> => {
     if (!selectedSessionId) return false;
     const approvalKey = `${selectedSessionId}\u0000${itemId}`;
@@ -18690,29 +18699,64 @@ export function AgentChatPane({
     setInlineApprovalError((current) => (
       current?.sessionId === selectedSessionId && current.itemId === itemId ? null : current
     ));
-    // A closed card (what was typed in it is dropped) and a plain yes go at
-    // once, and the chat shows the agent at work. A card that sends an answer
-    // stays until the answer is in, so a failure loses nothing; so does an
-    // accepted card that does its own work (a sign-in, a removal).
-    const closesAtOnce = !planAction && !answers && !responseText?.trim()
-      && (decision === "decline" || decision === "cancel" || !options?.inlineError);
+    // Hide answered AskUserQuestion, plan approval (including "Implement in a
+    // new chat"), approval, typed-note, and declined cards at 0 ms so sleeping
+    // cloud chats immediately show the agent working without a blocking wake
+    // wall. The submitted draft is stored alongside the in-flight promise so a
+    // failure atomically reopens the card with every pick, note, and retry
+    // error intact. Interactive native cards (OAuth, secrets, removals) stay
+    // open on accept so host validation errors stay inline.
+    const targetEntry = (openPendingInputsRef.current[selectedSessionId] ?? []).find(
+      (entry) => entry.itemId === itemId,
+    ) ?? null;
+    const targetNativeCard = readNativeInputCard(targetEntry?.request);
+    const targetHasSecretQuestion = Boolean(
+      targetEntry?.request.questions.some((question) => question.isSecret === true),
+    );
+    const closesAtOnce = shouldOptimisticallyClosePendingInput({
+      decision,
+      planAction,
+      inlineError: options?.inlineError,
+      isNativeInputCard: targetNativeCard != null,
+      hasSecretQuestion: targetHasSecretQuestion,
+    });
     let reportClosed: (went: boolean) => void = () => {};
     if (closesAtOnce) {
-      closePendingInputWhile(selectedSessionId, itemId, new Promise((resolve) => { reportClosed = resolve; }));
+      closePendingInputWhile(
+        selectedSessionId,
+        itemId,
+        new Promise((resolve) => { reportClosed = resolve; }),
+        {
+          draft: {
+            decision,
+            ...(answers ? { answers } : {}),
+            ...(options?.askQuestionState ? { askQuestionState: options.askQuestionState } : {}),
+            ...(responseText != null ? { responseText } : {}),
+            ...(planAction ? { planAction } : {}),
+          },
+        },
+      );
     }
     let answered = false;
+    let closedRemotely = false;
     let hostTookAnswer = false;
     try {
       touchSession(selectedSessionId);
       setRespondingApprovalIds((prev) => new Set(prev).add(itemId));
-      const result = await sendWithCloudWakeMark(selectedSessionId, chatRuntimePinRef.current, () => withChatPin(sourcePin, (chatPin) => agentChatApiRef.current.respondToInput({
+      const dispatchApproval = () => withChatPin(sourcePin, (chatPin) => agentChatApiRef.current.respondToInput({
         sessionId: selectedSessionId,
         itemId,
         decision,
         responseText,
         ...(answers ? { answers } : {}),
         ...(planAction ? { planAction } : {}),
-      }, chatPin)));
+      }, chatPin));
+      // Optimistically-closed cards already show the calm Working indicator at
+      // 0 ms while the cloud computer wakes in the background; skip the
+      // blocking "Waking the computer…" wake mark for them.
+      const result = closesAtOnce
+        ? await dispatchApproval()
+        : await sendWithCloudWakeMark(selectedSessionId, chatRuntimePinRef.current, dispatchApproval);
       hostTookAnswer = true;
       const implementationSessionId = typeof result?.implementationSessionId === "string"
         ? result.implementationSessionId.trim()
@@ -18742,17 +18786,29 @@ export function AgentChatPane({
       // The card closed while the answer was on its way (it timed out, or was
       // answered elsewhere): nothing waits on this answer any more, so the
       // card shows as closed and there is nothing to report.
-      if (!hostTookAnswer && !cardIsOpen(selectedSessionId, itemId)) return false;
+      if (!hostTookAnswer && !cardIsOpen(selectedSessionId, itemId)) {
+        closedRemotely = true;
+        return false;
+      }
       const message = plainErrorText(approvalError, `${BRAND.NAME} couldn't send your answer.`);
-      if (options?.inlineError) {
-        // The card shows it itself, beside the fields the person retries.
+      if (closesAtOnce) {
+        recordClosingPendingInputFailure(selectedSessionId, itemId, message);
+      }
+      const showsInlineOnCard = Boolean(
+        options?.inlineError
+        || closesAtOnce
+        || isAskQuestionRequest(targetEntry?.request)
+        || targetEntry?.request.kind === "plan_approval",
+      );
+      if (showsInlineOnCard) {
+        // The reopened card shows the error itself beside the restored fields.
         setInlineApprovalError({ sessionId: selectedSessionId, itemId, message });
         return false;
       }
       raiseCardError(message, selectedSessionId, itemId);
       return false;
     } finally {
-      reportClosed(answered);
+      reportClosed(answered || closedRemotely);
       approvalActionsInFlightRef.current.delete(approvalKey);
       if (planAction) {
         setPlanHandoffStartingFor((current) => (current === approvalKey ? null : current));
@@ -18784,6 +18840,7 @@ export function AgentChatPane({
         ...prev,
         [selectedSessionId]: (prev[selectedSessionId] ?? []).filter((entry) => entry.itemId !== itemId),
       }));
+      clearRestoredPendingInputDraft(selectedSessionId, itemId);
       setRespondingApprovalIds((prev) => { const next = new Set(prev); next.delete(itemId); return next; });
       await refreshSessions().catch(() => {});
       return true;
@@ -21304,6 +21361,7 @@ export function AgentChatPane({
     decision: AgentChatApprovalDecision,
     responseText?: string | null,
     answers?: Record<string, string | string[]>,
+    askQuestionState?: AskQuestionDraftState,
   ) => {
     // The boolean matters: the answer composer clears its draft to send it and
     // restores it when delivery failed, because a failed response leaves the
@@ -21320,6 +21378,7 @@ export function AgentChatPane({
     const cleanResponseText = typeof responseText === "string" ? stripPendingAttachmentTokens(responseText) : responseText;
     return await handleApproval(pendingInput.itemId, decision, cleanResponseText, cleanAnswers, {
       inlineError: cardShowsOwnError(readNativeInputCard(pendingInput.request)),
+      ...(askQuestionState ? { askQuestionState } : {}),
     });
   }, [handleApproval, pendingInput, selectedSessionId]);
 
@@ -25252,6 +25311,11 @@ export function AgentChatPane({
       nativeControlsRef.current,
     ));
   };
+  const pendingInputInlineErrorFor = (itemId: string): string | null => (
+    inlineApprovalError?.sessionId === composerSessionId && inlineApprovalError.itemId === itemId
+      ? inlineApprovalError.message
+      : restoredPendingInputDraft(closingInputs, composerSessionId, itemId)?.errorMessage ?? null
+  );
   const composerElement = (
       <LiveDraftComposer
             draftStore={draftStore}
@@ -25350,10 +25414,9 @@ export function AgentChatPane({
             pendingInputQueue={pendingInputQueue}
             onSelectPendingInput={setFocusedPendingItemId}
             approvalResponding={pendingInput ? respondingApprovalIds.has(pendingInput.itemId) : false}
-            pendingInputError={pendingInput
-              && inlineApprovalError?.sessionId === composerSessionId
-              && inlineApprovalError.itemId === pendingInput.itemId
-              ? inlineApprovalError.message
+            pendingInputError={pendingInput ? pendingInputInlineErrorFor(pendingInput.itemId) : null}
+            pendingInputRestoredDraft={pendingInput
+              ? restoredPendingInputDraft(closingInputs, composerSessionId, pendingInput.itemId)
               : null}
             turnActive={composerTurnActive}
             sendOnEnter={sendOnEnter}
@@ -25478,7 +25541,7 @@ export function AgentChatPane({
             }}
             backgroundJobCount={selectedSession?.activeBackgroundTaskCount ?? 0}
             childChatCount={activeChildChatCount}
-            onApproval={(decision, responseText, answers) => approve(decision, responseText, answers)}
+            onApproval={(decision, responseText, answers, askQuestionState) => approve(decision, responseText, answers, askQuestionState)}
             onImplementPlanInNewChat={planHandoffAvailable ? implementPlanInNewChat : undefined}
             planHandoffResponding={planHandoffStartingFor === `${selectedSessionId}\u0000${pendingInput?.itemId}`}
             onAddAttachment={addComposerAttachment}
@@ -25987,9 +26050,17 @@ export function AgentChatPane({
             key={steeringPendingInput.itemId}
             request={steeringPendingInput.request}
             responding={respondingApprovalIds.has(steeringPendingInput.itemId)}
+            error={pendingInputInlineErrorFor(steeringPendingInput.itemId)}
+            restoredDraft={restoredPendingInputDraft(closingInputs, composerSessionId, steeringPendingInput.itemId)}
             onFocusLost={() => setComposerFocusRequest((current) => current + 1)}
-            onSubmit={(answers) => {
-              void handleApproval(steeringPendingInput.itemId, "accept", null, answers);
+            onSubmit={(answers, askQuestionState) => {
+              void handleApproval(
+                steeringPendingInput.itemId,
+                "accept",
+                null,
+                answers,
+                askQuestionState ? { askQuestionState } : undefined,
+              );
             }}
             onDecline={() => {
               void handleApproval(steeringPendingInput.itemId, "decline");
@@ -26395,13 +26466,14 @@ export function AgentChatPane({
                         chatSources={subagentView ? null : selectedChatSources}
                         showStreamingIndicator={subagentView
                           ? subagentTranscriptLoading || subagentViewSnapshot?.status === "running"
-                          // A send still starting (or a launch whose agent just
-                          // started) shows the live working indicator unless the
+                          // A send still starting, an optimistically-closed card
+                          // answer in flight, or a launch whose agent just
+                          // started shows the live working indicator unless the
                           // waking line below already says what it waits for.
-                          : (turnActive || launchStartingFirstTurn || (sendStarting && !cloudWakingSince && !cloudQueueWait))
+                          : (turnActive || launchStartingFirstTurn || closingInputStartedAtMs != null || (sendStarting && !cloudWakingSince && !cloudQueueWait))
                             && selectedSession?.status !== "ended"}
                         sessionTurnActive={composerTurnActive}
-                        fallbackTurnStartedAtMs={subagentView ? null : launchFirstTurnStartedAtMs}
+                        fallbackTurnStartedAtMs={subagentView ? null : (launchFirstTurnStartedAtMs ?? closingInputStartedAtMs)}
                         trailing={sponsoredSlot}
                         // A send waking the computer, or messages the account's
                         // queue holds for it (their bubbles sit just above).

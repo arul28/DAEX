@@ -4165,10 +4165,24 @@ function inferMockChatProvider(
  */
 const BROWSER_MOCK_QUESTION_SESSION_ID = "26abbf0f-20fb-4a97-a1e7-ce6b6dd6ee08";
 
+/**
+ * Preview-only: `?adePendingInputMode=slow` (or `fail`) appends the sample
+ * blocking AskUserQuestion card to the opened preview chat and delays (or
+ * rejects) `agentChat.respondToInput` to visually verify 0 ms optimistic close
+ * and draft restoration on failure.
+ */
+function browserMockPendingInputMode(): "slow" | "fail" | null {
+  const mode = browserMockOverride("adePendingInputMode", "ade.mock.pendingInputMode");
+  return mode === "slow" || mode === "fail" ? mode : null;
+}
+
+browserMockPendingInputMode();
+
 function browserMockQuestionEvents(sessionId: string): any[] {
-  if (sessionId !== BROWSER_MOCK_QUESTION_SESSION_ID) return [];
+  const previewMode = browserMockPendingInputMode();
+  if (sessionId !== BROWSER_MOCK_QUESTION_SESSION_ID && !previewMode) return [];
   const at = new Date(Date.now() - 60_000).toISOString();
-  return [
+  const events: any[] = [
     // The turn's own diff row. Scoped to the turn the transcript actually ends
     // on, so the preview shows the "N files changed" summary where a real one
     // would land rather than inventing a turn of its own.
@@ -4268,6 +4282,7 @@ function browserMockQuestionEvents(sessionId: string): any[] {
       },
     },
   ];
+  return previewMode ? events.slice(0, 2) : events;
 }
 
 function getMockChatTranscriptEvents(sessionId: string): any[] {
@@ -4928,7 +4943,8 @@ function mockAgentChatSummaryFromSession(session: any): any | null {
   const endedAt = session.endedAt ?? null;
   const lastActivityAt =
     session.lastActivityAt ?? session.endedAt ?? session.startedAt ?? now;
-  const status = session.status === "running" ? "idle" : "ended";
+  const previewPendingInput = browserMockPendingInputMode() != null;
+  const status = previewPendingInput ? "active" : session.status === "running" ? "idle" : "ended";
   return {
     sessionId: String(session.id),
     laneId: String(session.laneId ?? ""),
@@ -4968,6 +4984,7 @@ function mockAgentChatSummaryFromSession(session: any): any | null {
     capabilityMode: session.resumeMetadata?.capabilityMode ?? null,
     completion: session.resumeMetadata?.completion ?? null,
     status,
+    ...(previewPendingInput ? { awaitingInput: true, pendingInputItemId: "mock-question-blocking" } : {}),
     idleSinceAt: status === "idle" ? lastActivityAt : null,
     startedAt: session.startedAt ?? now,
     endedAt,
@@ -10962,7 +10979,16 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         };
       },
       approve: resolvedArg(undefined),
-      respondToInput: resolvedArg(undefined),
+      respondToInput: async () => {
+        const mode = browserMockPendingInputMode();
+        if (mode === "slow") {
+          await new Promise((resolve) => window.setTimeout(resolve, 4_000));
+        } else if (mode === "fail") {
+          await new Promise((resolve) => window.setTimeout(resolve, 600));
+          throw new Error("Cloud computer failed to wake: connection timed out.");
+        }
+        return undefined;
+      },
       dismissPendingInput: resolvedArg(undefined),
       launchDefaults: resolvedArg(null),
       models: resolvedArg([]),
