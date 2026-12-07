@@ -7783,7 +7783,10 @@ function AgentChatComposerImpl({
     // Enter that just finished the recording repeats into this phase; only a
     // fresh press is a send.
     if (dictationPhase === "transcribing") {
-      if (!event.repeat) sendAfterDictationRef.current = true;
+      if (event.repeat) return;
+      // The transcript lands where the person pressed Enter.
+      registerAsDictationTarget();
+      sendAfterDictationRef.current = { sessionId: sessionId ?? null, inserted: false };
       return;
     }
     sendFromEnter();
@@ -8661,21 +8664,24 @@ function AgentChatComposerImpl({
   }, [draftInlineSteerHandler, effectiveActiveTurnSendMode, onSendSteerInterrupt, submitComposerDraft]);
 
   // An Enter pressed while voice input was still transcribing sends once the
-  // transcript is in the box: the recorder inserts it and goes idle in the same
-  // tick, so the render that sees `idle` already holds the new draft. A failed
-  // transcription (an error, including no audio) sends nothing; the person
-  // sees why and decides.
-  const sendAfterDictationRef = useRef(false);
+  // transcript is in this box: the recorder inserts it, says so, and goes idle
+  // in the same tick, so the render that sees `idle` already holds the new
+  // draft. Nothing is sent when no text landed here (a cancel, an error, a
+  // transcript that cleaned to nothing, another composer took it) or the box
+  // now shows another chat; the person sees the box and decides.
+  const sendAfterDictationRef = useRef<{ sessionId: string | null; inserted: boolean } | null>(null);
   const dictationPhaseNow = useRootAppStore((state) => state.dictationPhase);
   const sendFromEnterLatest = useLatestCallback(sendFromEnter);
-  useEffect(() => globalVoiceRecorder.onError(() => {
-    sendAfterDictationRef.current = false;
-  }), []);
+  useEffect(() => globalVoiceRecorder.onTranscriptInserted((targetId) => {
+    const pending = sendAfterDictationRef.current;
+    if (pending && targetId === dictationTargetId) pending.inserted = true;
+  }), [dictationTargetId]);
   useEffect(() => {
-    if (dictationPhaseNow !== "idle" || !sendAfterDictationRef.current) return;
-    sendAfterDictationRef.current = false;
-    sendFromEnterLatest();
-  }, [dictationPhaseNow, sendFromEnterLatest]);
+    const pending = sendAfterDictationRef.current;
+    if (dictationPhaseNow !== "idle" || !pending) return;
+    sendAfterDictationRef.current = null;
+    if (pending.inserted && pending.sessionId === (sessionId ?? null)) sendFromEnterLatest();
+  }, [dictationPhaseNow, sendFromEnterLatest, sessionId]);
 
   /**
    * The request behind `askQuestionActive`, narrowed for the card. There is

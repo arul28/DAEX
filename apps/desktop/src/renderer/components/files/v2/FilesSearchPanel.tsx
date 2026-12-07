@@ -238,8 +238,12 @@ export function FilesSearchPanel({
 
   useEffect(() => {
     setCollapsed(new Set());
-    scrollToActiveRef.current = true;
-    setActive(0);
+    // Scroll only when the reset moves the selection; an unchanged `active`
+    // runs no effect and would leave the flag set for the next hover.
+    setActive((current) => {
+      if (current !== 0) scrollToActiveRef.current = true;
+      return 0;
+    });
   }, [searchKey]);
 
   // Results whose key no longer matches are left on screen (no flicker) but do
