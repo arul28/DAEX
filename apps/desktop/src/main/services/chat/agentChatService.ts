@@ -69827,6 +69827,33 @@ export function createAgentChatService(args: {
         questions: [],
       });
     };
+    // An MCP server needs the person to open a link (@cursor/sdk 1.5.5+
+    // `onMcpElicitation`, link-only). The shared MCP card, which waits for the
+    // person even in a full-access chat. Cursor retries the tool call the
+    // moment it gets `accept`, so the card says to finish on the page first.
+    const cursorMcpElicitationItemId = (requestId: string): string => `mcp-elicitation:cursor:${requestId}`;
+    runtime.sdk.bridge.onMcpElicitation = async (req) => {
+      noteCursorSdkStreamActivity(runtime, runtime.activeTurnId, null);
+      if (!managed.runtime || managed.runtime !== runtime) return "cancel";
+      const serverName = req.serverName.trim() || "MCP server";
+      const asked = req.message.trim() || `${serverName} asks you to open a link.`;
+      const host = req.host.trim();
+      const { answer } = await askMcpElicitation(managed, buildMcpElicitationCard({
+        source: "cursor",
+        itemId: cursorMcpElicitationItemId(req.id),
+        serverName,
+        mode: "url",
+        message: `${asked}\n\n${host ? `Opens ${host}. ` : ""}Cursor retries the tool when you allow it, so finish on that page first.`,
+        url: req.url,
+        turnId: runtime.activeTurnId ?? null,
+      }));
+      return answer.action;
+    };
+    // The run ended, was cancelled, or its worker died first: Cursor already
+    // has its answer (`cancel`), so retire the card with a cancelled receipt.
+    runtime.sdk.bridge.onMcpElicitationAbandoned = (requestId) => {
+      cancelLocalPendingInput(managed, cursorMcpElicitationItemId(requestId));
+    };
   };
 
   const ensureCursorSdkRuntime = async (managed: ManagedChatSession): Promise<CursorRuntime> => {
@@ -97130,7 +97157,7 @@ export function createAgentChatService(args: {
   /**
    * An MCP server's elicitation on the shared card path (`mcpElicitation.ts`
    * builds the card), for every provider whose host callback can wait on it:
-   * Claude, Copilot and the ACP agents. Codex answers its own JSON-RPC request
+   * Claude, Copilot, Cursor and the ACP agents. Codex answers its own JSON-RPC request
    * from `runtime.approvals` instead, with the same card and translation.
    *
    * A host policy that refuses whatever it is not told to allow has no one

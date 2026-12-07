@@ -133,6 +133,31 @@ export type CursorSdkHookRequest = {
   reason?: string | null;
 };
 
+/**
+ * An MCP server asks the person to open a link mid-tool-call (MCP
+ * `elicitation/create`, `mode: "url"`: an OAuth sign-in, a key setup, a
+ * payment). @cursor/sdk 1.5.5+ hands it to `local.onMcpElicitation`; the worker
+ * forwards it here with its own `id`. Link-only: the SDK has no form mode.
+ */
+export type CursorSdkMcpElicitationRequest = {
+  id: string;
+  /** The server's key in `mcpServers`. */
+  serverName: string;
+  toolCallId: string;
+  toolName?: string;
+  elicitationId: string;
+  url: string;
+  /** The SDK's normalized ASCII/punycode host, for the consent prompt. */
+  host: string;
+  message: string;
+};
+
+/**
+ * The answer to a {@link CursorSdkMcpElicitationRequest}. `accept` makes the SDK
+ * retry the tool call at once, so it means "done on that page", not "will open".
+ */
+export type CursorSdkMcpElicitationAction = "accept" | "decline" | "cancel";
+
 export type CursorSdkWorkerInit = {
   sessionId: string;
   laneRoot: string;
@@ -541,7 +566,8 @@ export type CursorSdkWorkerRequest =
       requestId: string;
       payload: { apiKey?: string | null; agentId: string; runId?: string | null };
     }
-  | { type: "hook_response"; requestId: string; payload: CursorSdkHookDecision };
+  | { type: "hook_response"; requestId: string; payload: CursorSdkHookDecision }
+  | { type: "mcp_elicitation_response"; requestId: string; payload: { action: CursorSdkMcpElicitationAction } };
 
 export type CursorSdkRuntime = "local" | "cloud";
 
@@ -614,6 +640,14 @@ export type CursorSdkWorkerResponse =
    * ADE retires the approval card instead of leaving it pending.
    */
   | { type: "hook_abandoned"; requestId: string }
+  /** An MCP server's link request on a local run; answered with `mcp_elicitation_response`. */
+  | { type: "mcp_elicitation_request"; requestId: string; request: CursorSdkMcpElicitationRequest }
+  /**
+   * The run behind `requestId` was cancelled or ended, or the worker is going
+   * away, before DAEX answered. The SDK already has its answer (cancel), so
+   * DAEX retires the card.
+   */
+  | { type: "mcp_elicitation_abandoned"; requestId: string }
   /**
    * The local agent's transport retry changed state (`local.onConnectionStateChange`,
    * @cursor/sdk 1.4.2+). `reconnecting` comes after the SDK's stall detector

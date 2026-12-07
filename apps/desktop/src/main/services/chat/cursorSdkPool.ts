@@ -22,6 +22,8 @@ import type {
   CursorSdkGoalReading,
   CursorSdkHookDecision,
   CursorSdkHookRequest,
+  CursorSdkMcpElicitationAction,
+  CursorSdkMcpElicitationRequest,
   CursorSdkModelParameterValue,
   CursorSdkPermissionPolicy,
   CursorSdkRuntime,
@@ -89,6 +91,10 @@ export type CursorSdkBridge = {
   onHookRequest: ((request: CursorSdkHookRequest) => Promise<CursorSdkHookDecision>) | null;
   /** The hook behind an `onHookRequest` stopped waiting; its answer can no longer be delivered. */
   onHookAbandoned: ((requestId: string) => void) | null;
+  /** An MCP server's link request on a local run. Unset declines it (a one-shot task has nobody to ask). */
+  onMcpElicitation?: ((request: CursorSdkMcpElicitationRequest) => Promise<CursorSdkMcpElicitationAction>) | null;
+  /** The run behind an `onMcpElicitation` ended first; the SDK already has its answer. */
+  onMcpElicitationAbandoned?: ((requestId: string) => void) | null;
 };
 
 export type CursorSdkPooled = {
@@ -702,6 +708,8 @@ async function createCursorSdkConnection(args: Parameters<typeof acquireCursorSd
     }),
   });
   const pending = new Map<string, PendingRpc>();
+  /** MCP link requests the worker asked about and has not seen answered or abandoned. */
+  const openMcpElicitations = new Set<string>();
   let disposeTimer: NodeJS.Timeout | null = null;
   let killTimer: NodeJS.Timeout | null = null;
   const bridge: CursorSdkBridge = {
@@ -954,6 +962,36 @@ async function createCursorSdkConnection(args: Parameters<typeof acquireCursorSd
       bridge.onHookAbandoned?.(message.requestId);
       return;
     }
+    if (message.type === "mcp_elicitation_abandoned") {
+      openMcpElicitations.delete(message.requestId);
+      bridge.onMcpElicitationAbandoned?.(message.requestId);
+      return;
+    }
+    if (message.type === "mcp_elicitation_request") {
+      openMcpElicitations.add(message.requestId);
+      void (async () => {
+        let action: CursorSdkMcpElicitationAction = "decline";
+        try {
+          if (bridge.onMcpElicitation) action = await bridge.onMcpElicitation(message.request);
+        } catch (err) {
+          args.logger?.warn?.("agent_chat.cursor_sdk_mcp_elicitation_error", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+          action = "cancel";
+        }
+        openMcpElicitations.delete(message.requestId);
+        sendWorkerMessage({
+          type: "mcp_elicitation_response",
+          requestId: message.requestId,
+          payload: { action },
+        }, (error) => {
+          args.logger?.warn?.("agent_chat.cursor_sdk_mcp_elicitation_response_failed", {
+            error: error.message,
+          });
+        });
+      })();
+      return;
+    }
     if (message.type === "connection_state") {
       bridge.onConnectionState?.(
         { state: message.state, ...(message.attempt != null ? { attempt: message.attempt } : {}) },
@@ -1029,6 +1067,10 @@ async function createCursorSdkConnection(args: Parameters<typeof acquireCursorSd
     disposeTimer = null;
     killTimer = null;
     rejectPending(workerExitedError(code, signal));
+    // A worker that died can no longer post `mcp_elicitation_abandoned`: close
+    // its open link cards here, or each would block the chat's sends forever.
+    for (const requestId of openMcpElicitations) bridge.onMcpElicitationAbandoned?.(requestId);
+    openMcpElicitations.clear();
     settleExit();
     cleanupPoolEntry(pooled);
   });

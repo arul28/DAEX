@@ -1265,6 +1265,37 @@ describe("Cursor SDK pool paths", () => {
     releaseCursorSdkConnection(poolKey, acquired.generation);
   });
 
+  it("answers MCP link requests over worker IPC and closes the open ones when the worker dies", async () => {
+    const child = new FakeSdkChild();
+    forkMock.mockReturnValue(child);
+    const args = poolArgs("test-mcp-elicitation-exit");
+    const { poolKey } = args;
+    const acquired = await acquireCursorSdkConnection(args);
+    const answers = new Map<string, (action: "accept" | "decline" | "cancel") => void>();
+    acquired.pooled.bridge.onMcpElicitation = (request) => new Promise((resolve) => answers.set(request.id, resolve));
+    const abandoned: string[] = [];
+    acquired.pooled.bridge.onMcpElicitationAbandoned = (requestId) => abandoned.push(requestId);
+    const linkRequest = (id: string) => ({
+      type: "mcp_elicitation_request",
+      requestId: id,
+      request: { id, serverName: "linktest", toolCallId: `call-${id}`, elicitationId: `e-${id}`, url: "https://example.com/connect", host: "example.com", message: "Connect." },
+    });
+
+    child.emit("message", linkRequest("answered"));
+    child.emit("message", linkRequest("open"));
+    await vi.waitFor(() => expect(answers.size).toBe(2));
+    answers.get("answered")!("accept");
+    await vi.waitFor(() => {
+      expect(child.sent).toContainEqual({ type: "mcp_elicitation_response", requestId: "answered", payload: { action: "accept" } });
+    });
+
+    // A dead worker can no longer say the run ended: the pool closes the card.
+    child.finishExit(1, null);
+    expect(abandoned).toEqual(["open"]);
+
+    releaseCursorSdkConnection(poolKey, acquired.generation);
+  });
+
   it("does not reuse a worker whose IPC channel has closed", async () => {
     const firstChild = new FakeSdkChild();
     const secondChild = new FakeSdkChild();

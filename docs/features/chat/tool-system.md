@@ -35,7 +35,7 @@ DAEX's `ask_user` and approval-gated built-ins.
   (`prGetChecks`, …) are not tools. Do not "fix" a snake_case name.
 - **Ask-user shapes differ per provider.** Claude's `AskUserQuestion` input is
   coerced to `AskUserToolInput` in `agentChatService`. MCP elicitations from
-  Claude, Codex, Copilot and ACP agents share `mcpElicitation.ts` for the card
+  Claude, Codex, Copilot, Cursor and ACP agents share `mcpElicitation.ts` for the card
   and the answer; only the request envelopes differ.
 
 ## Structured SDK tool results

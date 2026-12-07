@@ -3,7 +3,8 @@
  * form (`mode: "form"`, a JSON Schema of flat fields) or for a link to be
  * opened (`mode: "url"`). Each provider hands DAEX the same request in its own
  * envelope (Claude `onElicitation`, Codex `mcpServer/elicitation/request`,
- * Copilot `onElicitationRequest`, ACP `elicitation/create`). This module turns
+ * Copilot `onElicitationRequest`, Cursor `onMcpElicitation` (links only), ACP
+ * `elicitation/create`). This module turns
  * it into the one DAEX card (`buildMcpElicitationCard`) and turns the card's
  * answer back into the MCP result (`mcpElicitationAnswer`).
  *
