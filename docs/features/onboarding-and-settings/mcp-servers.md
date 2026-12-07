@@ -211,7 +211,8 @@ sign-in, or a tool call to it failed with a sign-in answer (an
 `mcp/www_authenticate` challenge in the result, an HTTP `401`,
 `invalid_token`, "Authentication required", Claude Code's "needs you to sign
 in again (run /mcp to re-authenticate)", a server's "connect your account";
-only failed calls count), the composer shows **<server> needs sign-in · Sign in**
+only failed calls count; not for a server whose credential is the person's
+own key), the composer shows **<server> needs sign-in · Sign in**
 (`mcp_registry.chatStatus` `needsSignIn`). It runs this sign-in on this
 computer; a launch records whether each remote server carried a sign-in, so
 the next message restarts the agent with the token. Agents are told not to
@@ -286,7 +287,10 @@ lacks is not handed over, and one Claude loads from its own config is replaced
 by the registry's entry under that name, which is then not passed a second
 time (`ClaudeUserServers.standIns`; the chat maps tool names back through
 them). A registry server with a DAEX sign-in is never left to the user's copy
-for Claude (`leftToProvider`), so the token reaches it. Keeping the user's
+for Claude (`leftToProvider`), so the token reaches it, unless a project
+`.mcp.json` names its URL (that copy outranks the user scope and is never
+replaced). A launch name the user's config also has, or a caller's own
+server, keeps its name. Keeping the user's
 name keeps a sign-in Claude Code made itself for that server (its own `/mcp`)
 working. A user copy carrying its own key header is kept when the registry's
 entry has no sign-in, and several registry servers at one URL with none under

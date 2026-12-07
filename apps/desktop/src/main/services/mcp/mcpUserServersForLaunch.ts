@@ -210,6 +210,8 @@ export type ClaudeUserServersArgs = {
    * config is replaced by ADE's signed-in entry.
    */
   launchServers?: Readonly<Record<string, unknown>>;
+  /** Launch servers that keep their own name (a caller's servers): never stood in for. */
+  keepNames?: ReadonlySet<string>;
 };
 
 /**
@@ -220,11 +222,20 @@ export type ClaudeUserServersArgs = {
  * headers) is also kept when the launch's carries no sign-in: swapping it
  * would trade a working server for a signed-out one.
  */
-function launchServerAt(args: ClaudeUserServersArgs, userName: string, raw: unknown): { name: string; server: ClaudeLaunchServer } | null {
+function launchServerAt(
+  args: ClaudeUserServersArgs,
+  userName: string,
+  raw: unknown,
+  userNames: ReadonlySet<string>,
+): { name: string; server: ClaudeLaunchServer } | null {
   if (!isRecord(raw) || (raw.type !== "http" && raw.type !== "sse") || typeof raw.url !== "string") return null;
   const url = raw.url;
   const matches: Array<{ name: string; server: Extract<ClaudeLaunchServer, { url: string }> }> = [];
   for (const [name, entry] of Object.entries(args.launchServers ?? {})) {
+    // A launch name the user's config also has, or a caller's own server,
+    // keeps its name: dropping it would revive the user's copy or hide the
+    // caller's tools.
+    if (args.keepNames?.has(name) || (name !== userName && userNames.has(name))) continue;
     const launch = claudeLaunchServer(entry);
     if (launch && launch.type !== "stdio" && sameMcpServerUrl(launch.url, url)) matches.push({ name, server: launch });
   }
@@ -295,10 +306,11 @@ function claudePlan(args: ClaudeUserServersArgs): ClaudePlan {
   }
   const accountPath = claudeGlobalConfigPath(args.env);
   const own = claudeEffectiveServers(readJson(accountPath), args);
+  const ownNames = new Set(own.servers.keys());
   for (const name of [...own.off, ...own.ambiguous]) skip.add(name);
   for (const [name, server] of own.servers) {
     if (skip.has(name)) continue;
-    const shadow = launchServerAt(args, name, server);
+    const shadow = launchServerAt(args, name, server, ownNames);
     if (shadow) {
       plan.shadowed.push({ name, server: shadow.server, replaces: shadow.name });
       continue;
@@ -312,7 +324,7 @@ function claudePlan(args: ClaudeUserServersArgs): ClaudePlan {
     const base = claudeEffectiveServers(readJson(basePath), args);
     for (const name of [...base.off, ...base.ambiguous]) skip.add(name);
     for (const [name, raw] of base.servers) {
-      if (skip.has(name) || own.servers.has(name) || launchServerAt(args, name, raw)) continue;
+      if (skip.has(name) || own.servers.has(name) || launchServerAt(args, name, raw, ownNames)) continue;
       const server = claudeLaunchServer(raw);
       if (server) plan.inherited.push({ name, server });
     }

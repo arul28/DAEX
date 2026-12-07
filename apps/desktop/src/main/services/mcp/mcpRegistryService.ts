@@ -742,8 +742,9 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
             options.logger?.warn("mcp_registry.oauth_renewal_failed", { reason: error instanceof Error ? error.message : String(error) });
             return null;
           });
-          if (!current?.ok || backgroundChecked.has(server.name)) continue;
-          backgroundChecked.add(server.name);
+          const checkedKey = `${server.name}\n${url}`;
+          if (!current?.ok || backgroundChecked.has(checkedKey)) continue;
+          backgroundChecked.add(checkedKey);
           // One real handshake per server per run: it keeps the sign-in mark
           // in step (a server added on another computer is held back here too)
           // and corrects a server saved with the wrong transport (an HTTP

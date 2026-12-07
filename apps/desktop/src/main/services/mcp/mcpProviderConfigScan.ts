@@ -542,6 +542,23 @@ function jsonServerTable(file: string, key: string | null): Record<string, unkno
 }
 
 /**
+ * The URLs of remote servers a project's `.mcp.json` names, approved or not.
+ * Claude's launch never replaces those (they outrank the user scope), so a
+ * registry server at one of them stays left to the project's copy.
+ */
+export function claudeProjectServerUrls(roots: readonly string[]): string[] {
+  const urls: string[] = [];
+  for (const root of roots) {
+    const table = jsonServerTable(path.join(root, ".mcp.json"), "mcpServers");
+    for (const raw of Object.values(table ?? {})) {
+      const url = isRecord(raw) ? raw.url : null;
+      if (typeof url === "string") urls.push(url);
+    }
+  }
+  return urls;
+}
+
+/**
  * Claude starts a project's `.mcp.json` server only once the user approved it
  * (`enableAllProjectMcpServers`, or its name in `enabledMcpjsonServers`, and
  * not in `disabledMcpjsonServers`), kept in `.claude.json`'s project entry or a

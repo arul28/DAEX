@@ -221,7 +221,14 @@ export function useMcpRegistry(): McpRegistryApi {
     try {
       const result = await read({ servers: targets, force });
       if (!result.ok) throw new Error(result.message);
-      answers = new Map(result.value.connections.map((entry) => [entry.server, entry]));
+      const answered = new Map(result.value.connections.map((entry) => [entry.server, entry]));
+      // A server the brain did not check (its saved copy is off, or not a URL
+      // server) is not left on "Checking…".
+      const checkedAt = new Date().toISOString();
+      for (const server of targets) {
+        if (!answered.has(server.name)) answered.set(server.name, { server: server.name, state: "failed", message: "Not checked. Retry, or reopen this page.", checkedAt });
+      }
+      answers = answered;
       if (result.value.repaired.length) void reloadRef.current();
     } catch (error) {
       // No answer is a failed check with Retry, never "Connected" and never

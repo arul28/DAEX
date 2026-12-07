@@ -8,8 +8,8 @@
  */
 
 import type { CallerMcpServers } from "../../../shared/callerMcpServers";
-import { carriesMcpSignIn, sameMcpServerTarget } from "../../../shared/mcpRegistry";
-import { providerLoadedMcpServers, providerOwnMcpServerNames } from "./mcpProviderConfigScan";
+import { carriesMcpSignIn, sameMcpServerTarget, sameMcpServerUrl } from "../../../shared/mcpRegistry";
+import { claudeProjectServerUrls, providerLoadedMcpServers, providerOwnMcpServerNames } from "./mcpProviderConfigScan";
 import {
   claudeUserServersForLaunch,
   mergeClaudeLaunchServers,
@@ -65,6 +65,8 @@ export function createChatUserMcp(args: { projectRoot: string; logger?: Logger |
     const names = Object.keys(registry);
     if (!names.length) return left;
     const ownNames = providerOwnMcpServerNames(target.provider, { cwd: target.cwd });
+    let projectServerUrls: string[] | null = null;
+    const projectUrls = () => (projectServerUrls ??= claudeProjectServerUrls([target.cwd, args.projectRoot]));
     const loaded = providerLoadedMcpServers(target.provider, {
       cwd: target.cwd,
       ...(target.env ? { env: target.env } : {}),
@@ -73,8 +75,12 @@ export function createChatUserMcp(args: { projectRoot: string; logger?: Logger |
     for (const [name, server] of Object.entries(registry)) {
       // Claude's launch replaces the user's copy (same name, or same URL under
       // another name) with a signed-in registry server, so that one is not
-      // left to the user's signed-out copy (`claudeUserServersForLaunch`).
-      if (target.provider === "claude" && server.type !== "stdio" && carriesMcpSignIn(server.headers)) continue;
+      // left to the user's signed-out copy (`claudeUserServersForLaunch`). A
+      // project `.mcp.json` copy is never replaced, so that one still wins.
+      if (
+        target.provider === "claude" && server.type !== "stdio" && carriesMcpSignIn(server.headers)
+        && !projectUrls().some((url) => sameMcpServerUrl(url, server.url))
+      ) continue;
       const twin = loaded.some((own) => own.name !== name && sameMcpServerTarget(own, {
         transport: server.type,
         ...(server.type === "stdio" ? { command: server.command, args: server.args ?? [] } : { url: server.url }),
@@ -158,7 +164,7 @@ export function createChatUserMcp(args: { projectRoot: string; logger?: Logger |
      * the user's MCP config. Answers the user's names that now run a registry
      * server (user name → registry name).
      */
-    applyClaude(options: ClaudeMcpOptions): ReadonlyMap<string, string> {
+    applyClaude(options: ClaudeMcpOptions, keepNames: ReadonlySet<string> = new Set()): ReadonlyMap<string, string> {
       const none = new Map<string, string>();
       if (options.strictMcpConfig || !options.settingSources?.length || !options.cwd) return none;
       const user = claudeUserServersForLaunch(launcher, {
@@ -168,6 +174,7 @@ export function createChatUserMcp(args: { projectRoot: string; logger?: Logger |
         settingSources: options.settingSources,
         skipNames: new Set(Object.keys(options.mcpServers ?? {})),
         launchServers: options.mcpServers ?? {},
+        keepNames,
       });
       if (!Object.keys(user.servers).length) return none;
       options.mcpServers = mergeClaudeLaunchServers(options.mcpServers ?? {}, user);
