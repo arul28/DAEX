@@ -520,6 +520,7 @@ export function descriptorsFromAgentChatModelCatalog(
             ...(model.copilotCategory ? { copilotCategory: model.copilotCategory } : {}),
             ...(model.costTier ? { costTier: model.costTier } : {}),
             ...(model.retiringNote ? { retiringNote: model.retiringNote } : {}),
+            ...(model.copilotCustomSource ? { copilotCustomSource: model.copilotCustomSource } : {}),
             subProvider: useSubsectionAsProvider
               ? subsection.label || model.providerName || provider.displayName || undefined
               : model.providerName || provider.displayName || subsection.label || undefined,

@@ -2686,7 +2686,8 @@ private struct WorkCrossMachineHandoffCardsPreviewHost: View {
 /// `model-picker-copilot`: a Copilot chat on Auto, with the machine's
 /// account tiers on the Auto row (`copilotAutoTiers`): Standard, High (the
 /// pick, several passes), Max refused for the plan, and Intelligence. The
-/// model rows carry Copilot's group, price band and a retiring model.
+/// model rows carry Copilot's group, price band, an organization's custom
+/// model and a retiring model.
 private struct WorkCopilotAutoPickerPreviewHost: View {
   init() {
     let tiers: [[String: Any]] = [
@@ -2707,7 +2708,7 @@ private struct WorkCopilotAutoPickerPreviewHost: View {
       "fetchedAt": "2026-11-30T00:00:00.000Z",
       "groups": [[
         "key": "copilot", "displayName": "GitHub Copilot", "providers": [[
-          "key": "github-copilot", "displayName": "GitHub Copilot", "badgeColor": "#8250DF", "modelCount": 5,
+          "key": "github-copilot", "displayName": "GitHub Copilot", "badgeColor": "#8250DF", "modelCount": 6,
           // Copilot's own order (Fusion, Powerful, Versatile, Lightweight,
           // retiring last), not alphabetical: the picker keeps it.
           "subsections": [["key": "github-copilot", "label": "GitHub Copilot", "models": [
@@ -2715,6 +2716,7 @@ private struct WorkCopilotAutoPickerPreviewHost: View {
             model("github-copilot/claude-opus-5.5", "Claude Opus 5.5", extra: ["copilotCategory": "powerful", "costTier": "very_high"]),
             model("github-copilot/gpt-6.1-terra", "GPT-6.1 Terra", extra: ["copilotCategory": "versatile", "costTier": "medium"]),
             model("github-copilot/mai-code-2-flash", "MAI Code 2 Flash", extra: ["copilotCategory": "lightweight", "costTier": "low"]),
+            model("github-copilot/contoso-gpt-5.5", "GPT-5.5", extra: ["copilotCategory": "versatile", "copilotCustomSource": "Contoso · Azure OpenAI"]),
             model("github-copilot/gpt-5.5", "GPT-5.5", extra: ["copilotCategory": "versatile", "costTier": "high", "retiringNote": "GPT-5.5 retires on 2027-01-15."]),
           ]]],
         ]],

@@ -62,8 +62,8 @@ renderer or iOS.
   standalone runtime's build installs only that package, and the CLI bundle
   inlines the SDK from there. Bump both together; `verify-built-cli.mjs`
   fails a build whose bundles name a package `apps/ade-cli` does not install.
-- `@microsoft/copilot-sdk` 2.0.7 (`apps/desktop/package.json`) ships runtime
-  1.0.120 (SDK protocol 4) in `@microsoft/copilot-sdk-<platform>`. DAEX pins
+- `@microsoft/copilot-sdk` 2.0.8 (`apps/desktop/package.json`) ships runtime
+  1.0.121 (SDK protocol 4) in `@microsoft/copilot-sdk-<platform>`. DAEX pins
   it as tool `copilot` (from `package-lock.json`) and downloads it to
   `~/.ade/tools`; the installer does not carry it.
 - The worker starts it as a child process with
@@ -72,7 +72,7 @@ renderer or iOS.
   default is to load the runtime into the worker process; DAEX never does,
   since it runs its own pinned runtime with its own env and home.
 - The terminal pin `copilot-cli` (`apps/ade-cli/scripts/pins/copilot-cli.json`)
-  is 1.0.120 too, so a chat and a terminal run the same Copilot. The runtime
+  is 1.0.121 too, so a chat and a terminal run the same Copilot. The runtime
   must stay the version its SDK names (the SDK's `package.json`
   `copilotCliVersion`); move `copilot-cli` to that version with a chat bump.
   Both share `~/.copilot`, so a session one wrote can be continued in the
@@ -226,7 +226,10 @@ renderer or iOS.
   Powerful, Versatile and Lightweight, models with a `model_pending_deprecation`
   notice last). Each row's line names its group and `modelPickerPriceCategory`
   band ("Low cost" … "Very high cost"), and a retiring model carries a
-  "Retiring" pill with GitHub's notice (`copilotModelsDiscovery.ts`,
+  "Retiring" pill with GitHub's notice. An enterprise or organization custom
+  model (runtime 1.0.121+ `customModel`) starts its line with who supplies it,
+  its owner and upstream provider ("Contoso · Azure OpenAI"), so it never reads
+  as Copilot's own model of the same name, even where the line is cut (`copilotModelsDiscovery.ts`,
   `withCopilotCatalogOrder`). The phone keeps the same order and says the same
   facts under the name (`workCopilotModelFacts`). The saved list is served
   only for the Copilot login it was read under (cache v5 `login`).

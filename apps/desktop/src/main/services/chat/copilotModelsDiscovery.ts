@@ -23,6 +23,8 @@ type CopilotModel = {
   modelPickerCategory?: unknown;
   /** Notices about the model; `model_pending_deprecation` says it is being retired. */
   infoMessages?: unknown;
+  /** An enterprise or organization custom model's owner and upstream provider (runtime 1.0.121+). */
+  customModel?: { ownerName?: unknown; provider?: unknown };
 };
 
 const COPILOT_PRICE_BANDS = new Set(["low", "medium", "high", "very_high"]);
@@ -36,6 +38,16 @@ function copilotRetiringNote(model: CopilotModel): string | null {
     if (row?.code === "model_pending_deprecation") return typeof row.message === "string" && row.message.trim() ? row.message.trim() : "Being retired.";
   }
   return null;
+}
+
+/** Who supplies a custom model ("Contoso · Azure OpenAI"), or null for Copilot's own models. */
+function copilotCustomSource(model: CopilotModel): string | null {
+  const custom = model.customModel;
+  if (!custom || typeof custom !== "object") return null;
+  const parts = [custom.ownerName, custom.provider]
+    .map((value) => (typeof value === "string" ? value.trim() : ""))
+    .filter(Boolean);
+  return parts.length ? parts.join(" · ") : null;
 }
 
 /** One context tier's prompt budget (SDK 2 removed its old name, `contextMax`). */
@@ -82,6 +94,7 @@ function copilotModelDescriptor(model: CopilotModel, id: string): ModelDescripto
     ? model.supportedReasoningEfforts.filter((effort): effort is string => typeof effort === "string")
     : [];
   const retiringNote = copilotRetiringNote(model);
+  const customSource = copilotCustomSource(model);
   return {
     id: `github-copilot/${id}`,
     shortId: id,
@@ -105,6 +118,7 @@ function copilotModelDescriptor(model: CopilotModel, id: string): ModelDescripto
       ? { copilotCategory: model.modelPickerCategory as NonNullable<ModelDescriptor["copilotCategory"]> }
       : {}),
     ...(retiringNote ? { retiringNote } : {}),
+    ...(customSource ? { copilotCustomSource: customSource } : {}),
     color: "#8250df",
     providerRoute: "copilot-sdk",
     providerModelId: id,
