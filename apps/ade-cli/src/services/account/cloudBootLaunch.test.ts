@@ -190,6 +190,8 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
     { name: "Claude full access with an older app's word", provider: "claude", modelId: "anthropic/claude-sonnet-5", permissions: "default", create: { interactionMode: "default", claudePermissionMode: "bypassPermissions" } },
     // An interaction mode alone names no access: the server's "default" stays, so Copilot still asks.
     { name: "Copilot with only an interaction mode", provider: "copilot", modelId: "github-copilot/auto", permissions: "default", create: { interactionMode: "default" }, keepsWord: true },
+    // Another provider's access field names nothing for this one: Claude keeps the server's ask.
+    { name: "Claude with only Codex's sandbox", provider: "claude", modelId: "anthropic/claude-sonnet-5", permissions: "default", create: { codexSandbox: "danger-full-access" }, keepsWord: true },
   ])("$name reaches the chat's create", async ({ provider, modelId, permissions, create, keepsWord }) => {
     const request = {
       launchId: LAUNCH,

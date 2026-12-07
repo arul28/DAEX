@@ -139,7 +139,11 @@ function transcriptPictures(attachments: readonly AgentChatFileRef[] | undefined
 
 export type TranscriptEntriesOptions = {
   sourceOffsetForEnvelope?: (envelope: AgentChatEventEnvelope) => number | null;
-  onEntrySourceOffset?: (offset: number | null) => void;
+  /**
+   * Each emitted entry's source: the offset of its first envelope, and the
+   * offsets of every envelope merged into it (a streamed message's fragments).
+   */
+  onEntrySourceOffset?: (offset: number | null, mergedOffsets: readonly number[]) => void;
 };
 
 export function transcriptEntriesFromEnvelopes(
@@ -159,6 +163,7 @@ export function transcriptEntriesFromEnvelopes(
   type TranscriptDraftEntry = AgentChatTranscriptEntry & Partial<BufferedAssistantText>;
   const entries: TranscriptDraftEntry[] = [];
   const sourceOffsetByDraft = new WeakMap<TranscriptDraftEntry, number>();
+  const mergedOffsetsByDraft = new WeakMap<TranscriptDraftEntry, number[]>();
   const assistantDraftsByKey = new Map<string, TranscriptDraftEntry>();
   let assistantDraft: (AgentChatTranscriptEntry & BufferedAssistantText) | null = null;
   /**
@@ -182,6 +187,8 @@ export function transcriptEntriesFromEnvelopes(
       };
       const sourceOffset = sourceOffsetByDraft.get(assistantDraft);
       if (sourceOffset != null) sourceOffsetByDraft.set(flushed, sourceOffset);
+      const merged = mergedOffsetsByDraft.get(assistantDraft);
+      if (merged) mergedOffsetsByDraft.set(flushed, merged);
       entries.push(flushed);
     }
     assistantDraft = null;
@@ -190,6 +197,15 @@ export function transcriptEntriesFromEnvelopes(
   const rememberDraftSource = (draft: TranscriptDraftEntry, envelope: AgentChatEventEnvelope): void => {
     const sourceOffset = options?.sourceOffsetForEnvelope?.(envelope);
     if (sourceOffset != null) sourceOffsetByDraft.set(draft, sourceOffset);
+  };
+
+  /** A fragment merged into `draft`: the entry now also holds that envelope. */
+  const rememberMergedSource = (draft: TranscriptDraftEntry, envelope: AgentChatEventEnvelope): void => {
+    const sourceOffset = options?.sourceOffsetForEnvelope?.(envelope);
+    if (sourceOffset == null) return;
+    const merged = mergedOffsetsByDraft.get(draft);
+    if (merged) merged.push(sourceOffset);
+    else mergedOffsetsByDraft.set(draft, [sourceOffset]);
   };
 
   /**
@@ -258,6 +274,7 @@ export function transcriptEntriesFromEnvelopes(
           existing.text = contiguous
             ? `${existing.text}${entry.event.text}`
             : joinAsNewParagraph(existing.text, entry.event.text);
+          rememberMergedSource(existing, entry);
           openStreamKey = stream.key;
           continue;
         }
@@ -278,6 +295,7 @@ export function transcriptEntriesFromEnvelopes(
       }
       if (assistantDraft && canCoalesceBufferedAssistantText(assistantDraft, entry.event)) {
         assistantDraft.text = `${assistantDraft.text}${entry.event.text}`;
+        rememberMergedSource(assistantDraft, entry);
         openStreamKey = null;
         continue;
       }
@@ -316,7 +334,7 @@ export function transcriptEntriesFromEnvelopes(
       ...(entry.phase ? { phase: entry.phase } : {}),
       ...(entry.attachments?.length ? { attachments: entry.attachments } : {}),
     };
-    options?.onEntrySourceOffset?.(sourceOffsetByDraft.get(entry) ?? null);
+    options?.onEntrySourceOffset?.(sourceOffsetByDraft.get(entry) ?? null, mergedOffsetsByDraft.get(entry) ?? []);
     return [normalized];
   });
 }

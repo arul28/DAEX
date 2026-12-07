@@ -145,13 +145,21 @@ describe("transcriptEntriesFromEnvelopes", () => {
   });
 
   it("interleaves two concurrent messages without cross-contaminating their text", () => {
-    const entries = textsOf([
+    const envelopes = [
       envelope({ type: "text", text: "Main agent part one", messageId: "msg-a", turnId: "turn-1" }),
       envelope({ type: "text", text: "Other message", messageId: "msg-b", turnId: "turn-1" }),
       envelope({ type: "text", text: " and part two.", messageId: "msg-a", turnId: "turn-1" }),
-    ]);
+    ];
+    const sources: Array<[number | null, readonly number[]]> = [];
+    const entries = transcriptEntriesFromEnvelopes(SESSION, envelopes, {
+      sourceOffsetForEnvelope: (item) => envelopes.indexOf(item) * 100,
+      onEntrySourceOffset: (offset, merged) => sources.push([offset, merged]),
+    });
 
-    expect(entries).toEqual(["Main agent part one and part two.", "Other message"]);
+    expect(entries.map((entry) => entry.text)).toEqual(["Main agent part one and part two.", "Other message"]);
+    // The CTO's by-id read finds a fragment's message by these: the later
+    // fragment (offset 200) belongs to the first message, not the nearest one.
+    expect(sources).toEqual([[0, [200]], [100, []]]);
   });
 
   it("never glues an assistant stream across a user message", () => {

@@ -465,12 +465,19 @@ const PROMPT_ECHO = /<\/?(?:previous_story|new_messages|story_so_far|conversatio
 const REFUSAL_OPENING = /^\s*(?:i(?:'|’)?m sorry|i am sorry|sorry\b|i (?:can(?:'|’)?t|cannot|won(?:'|’)?t|will not|am unable|am not able|must decline)|i(?:'|’)?m (?:unable|not able)|unfortunately\b|as an ai\b)/i;
 /** A lead-in that talks about a blocked or withheld answer. */
 const REFUSAL_NOTE = /\bsafety (?:classifier|filter|system|policy)\b|\b(?:can(?:'|’)?t|cannot|won(?:'|’)?t) (?:reproduce|help|comply|provide|summari[sz]e)\b/i;
+/** What a refusal says it will not do: the task itself, not something in the story. */
+const REFUSED_TASK = String.raw`(?:help|assist|comply|summari[sz]e|provide|write|produce|create|complete|continue|update|share|fulfil+|do (?:that|this))\b`;
 /**
- * A story line that is a refusal, not news: every first-person refusal or
- * apology `REFUSAL_OPENING` knows, minus the words news opens with too, so
- * "Unfortunately CI is still red" stays.
+ * A story line that is a refusal, not news: an apology, "as an AI", or a
+ * first-person "can't / won't / unable to" aimed at the task. News that opens
+ * the same way stays: "Unfortunately CI is still red", "I can't wait for the
+ * release", "I will not merge until CI passes", "I will notify the team".
  */
-const REFUSAL_LINE = /^\s*(?:i(?:'|’)?m sorry|i am sorry|i (?:can(?:'|’)?t|cannot|won(?:'|’)?t|will not|am unable|am not able|must decline)|i(?:'|’)?m (?:unable|not able)|as an ai\b)/i;
+const REFUSAL_LINE = new RegExp(
+  String.raw`^\s*(?:i(?:'|’)?m sorry\b|i am sorry\b|i must decline\b|as an ai\b|`
+  + String.raw`(?:i (?:can(?:'|’)?t|cannot|won(?:'|’)?t|will not|am unable to|am not able to)|i(?:'|’)?m (?:unable|not able) to) ${REFUSED_TASK})`,
+  "i",
+);
 /** The longest lead-in ("Here is the updated story:") dropped in front of the first heading. */
 const STORY_PREAMBLE_MAX_CHARS = 160;
 
