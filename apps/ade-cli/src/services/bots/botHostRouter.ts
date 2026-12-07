@@ -284,8 +284,13 @@ function untrustedArgs(args: Record<string, unknown>): Record<string, unknown> {
   return stripped ? { ...rest, metadata: stripped } : rest;
 }
 
-/** A card only the person may answer at the screen (the Mac Desktop lease, the shared seat) is never answered over `bots.call`. */
-function refuseUserOnlyConsentCard(chat: AgentChatService, sessionId: string, args: Record<string, unknown>): void {
+/**
+ * A card only the person may answer (the Mac Desktop lease, the shared seat,
+ * DAEX Cloud approvals, secrets, integrations, MCP servers, settings) is
+ * answered over `bots.call` only by the person's own client, never an agent.
+ */
+function refuseUserOnlyConsentCard(chat: AgentChatService, sessionId: string, args: Record<string, unknown>, caller: LocalCaller): void {
+  if (caller.userClient) return;
   const itemId = typeof args.itemId === "string" ? args.itemId.trim() : "";
   if (itemId && chat.isUserOnlyPendingInput?.({ sessionId, itemId })) throw new BotCallError(USER_ONLY_CONSENT_CARD_REFUSAL, "user_only", "policy");
 }
@@ -720,11 +725,19 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       case "editSteer":
         return await chat.editSteer({ ...args, sessionId } as never);
       case "approve":
-        refuseUserOnlyConsentCard(chat, sessionId, args);
+        refuseUserOnlyConsentCard(chat, sessionId, args, caller);
         return await chat.approveToolUse({ ...args, sessionId } as never);
-      case "respondToInput":
-        refuseUserOnlyConsentCard(chat, sessionId, args);
-        return await chat.respondToInput({ ...args, sessionId } as never);
+      case "respondToInput": {
+        refuseUserOnlyConsentCard(chat, sessionId, args, caller);
+        // Strip any caller-sent `unattributed`: only the person's own client
+        // counts as a person's click (`byPerson: true` for always-allow rules).
+        const { unattributed: _callerSent, ...answerArgs } = args;
+        return await chat.respondToInput({
+          ...answerArgs,
+          sessionId,
+          ...(!caller.userClient ? { unattributed: true } : {}),
+        } as never);
+      }
       case "updateSession":
         return await chat.updateSession({ ...untrustedArgs(args), sessionId } as never);
       case "moveSteer":
@@ -742,7 +755,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       case "resolveUnprocessedMessage":
         return await chat.resolveUnprocessedMessage({ ...args, sessionId } as never);
       case "dismissPendingInput":
-        refuseUserOnlyConsentCard(chat, sessionId, args);
+        refuseUserOnlyConsentCard(chat, sessionId, args, caller);
         await chat.dismissPendingInput({ sessionId, itemId: requiredArg(args, "itemId", name) });
         return { ok: true };
       case "listScheduledWork":

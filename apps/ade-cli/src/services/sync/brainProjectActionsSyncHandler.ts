@@ -1612,9 +1612,17 @@ export function createBrainProjectActionsSyncHandler(
             rejectCommand(frozen.code ?? "command_failed", frozen.message);
             break;
           }
+          const personalController = isInteractiveControllerPeer({
+            pairingRecord: peer.authKind === "paired" ? peer.pairingRecord : null,
+          });
           await runAcceptedCommand(async () => action === "personalChats.streamEvents"
             ? await personalChatScope.streamEvents(commandArgs)
-            : (await personalChatScope.call(action.slice("personalChats.".length), commandArgs)).result);
+            : (await personalChatScope.call(
+                action.slice("personalChats.".length),
+                commandArgs,
+                undefined,
+                personalController ? { userClient: true } : undefined,
+              )).result);
           break;
         }
         const envelopeProjectId = optionalString(envelope.projectId);

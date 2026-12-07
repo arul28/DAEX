@@ -23156,7 +23156,7 @@ function buildCloudPlan(args: string[]): CliPlan {
       return cloudStep("sleep", "sleep", { machine: target() });
     case "wake":
     case "start":
-      return cloudStep("wake", "wake", { machine: target() });
+      return cloudStep("wake", "wake", { machine: target() }, "cloud-result", true);
     // An agent's Index search on ADE Cloud Free: a Sponsored card in its chat, nothing installed.
     case "recommend": {
       const need = readValue(args, ["--need"]) ?? firstPositional(args);

@@ -31,6 +31,7 @@ import { CLOUD_SELF_APPROVED_ACTIONS } from "../../../../shared/adeCloud";
 import { CLOUD_PHONE_SPEND_ACTIONS } from "../../../../shared/cloudPhone";
 import { executableTool } from "./executableTool";
 import { DEFAULT_ADE_TOOL_BUDGET_MS, REMOTE_CALL_ALLOWANCE_MS } from "./toolDeadline";
+import { remoteMachineLongCallBudgetMs } from "../../localRuntime/localRuntimeTimeoutPolicy";
 
 /** Creating a worktree on a large repository takes a while. */
 export const REMOTE_LANE_CREATE_TIMEOUT_MS = 120_000;
@@ -561,13 +562,19 @@ export function createCtoCrossMachineToolKit(deps: CtoCrossMachineToolDeps) {
       ),
       timeoutSeconds: z.number().int().positive().max(180).optional().describe("Wait this long for the answer. Default 30."),
     }),
-    // The machine's own timeout plus connecting; the approval card, when one
-    // is raised, does not count.
-    budgetMs: ({ timeoutSeconds }) =>
-      Math.max(
+    // The machine's own timeout (or long-running verb budget, such as DAEX
+    // Cloud approvals / builds) plus connecting; any local approval card also
+    // pauses the deadline clock while open.
+    budgetMs: ({ domain, action, timeoutSeconds }) => {
+      const label = domain && action ? `${domain.trim()}.${action.trim()}` : null;
+      const callTimeoutMs =
+        remoteMachineLongCallBudgetMs(label)
+        ?? (timeoutSeconds ?? RUN_MACHINE_ACTION_DEFAULT_TIMEOUT_SECONDS) * 1000;
+      return Math.max(
         DEFAULT_ADE_TOOL_BUDGET_MS,
-        (timeoutSeconds ?? RUN_MACHINE_ACTION_DEFAULT_TIMEOUT_SECONDS) * 1000 + REMOTE_CALL_ALLOWANCE_MS,
-      ),
+        callTimeoutMs + REMOTE_CALL_ALLOWANCE_MS,
+      );
+    },
     execute: async ({ machine, domain, action, args, arg, purpose, timeoutSeconds }) => {
       if (!deps.crossMachine) return { success: false, error: NOT_REACHABLE };
       // Before anything connects: the result would put a secret in the transcript.

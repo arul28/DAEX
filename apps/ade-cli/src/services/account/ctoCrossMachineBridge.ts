@@ -343,12 +343,13 @@ export function createCtoCrossMachineBridge(
     wanted?: CtoProjectTarget | null,
   ): Promise<unknown> => {
     const { entry, project } = await connectToProject(machine, wanted);
-    const value = await requestOnMachine(machine, entry, `${call.domain}.${call.action}`, {
+    const label = `${call.domain}.${call.action}`;
+    const value = await requestOnMachine(machine, entry, label, {
       projectId: project.projectId,
       ...expectedRepositoryFor(project, wanted),
       name: "run_ade_action",
       arguments: runActionArguments(call),
-    }, clampMachineCallTimeout(call.timeoutMs));
+    }, clampMachineCallTimeout(call.timeoutMs, label));
     return runActionResult(value);
   };
 
@@ -377,7 +378,7 @@ export function createCtoCrossMachineBridge(
   const callLocally = async (call: CtoRemoteActionCall): Promise<unknown> => {
     const caller = await localCaller();
     const label = `${call.domain}.${call.action}`;
-    const timeoutMs = clampMachineCallTimeout(call.timeoutMs);
+    const timeoutMs = clampMachineCallTimeout(call.timeoutMs, label);
     const value = await withTimeout(
       caller("run_ade_action", runActionArguments(call), { chatSessionId: call.callerChatSessionId ?? null }),
       timeoutMs,

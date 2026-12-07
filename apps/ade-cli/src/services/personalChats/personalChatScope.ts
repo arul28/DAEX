@@ -98,14 +98,18 @@ function requiredBoolean(value: unknown, label: string): boolean {
 }
 
 /**
- * `personalChats.call` is an untrusted edge, so it never answers a card only
- * the user may answer (the Mac Desktop input lease, the Windows shared seat).
- * A personal chat has no lane and so never raises one; this keeps it that way.
+ * `personalChats.call` is an untrusted edge unless the transport verified the
+ * caller as the person's own client (`caller.userClient === true`). Anyone else
+ * (embedders, agents, terminals, viewers) is refused on cards only the user may
+ * answer (Mac Desktop lease, shared seat, DAEX Cloud approvals, secrets,
+ * integrations, MCP servers, settings).
  */
 function refuseUserOnlyConsentCard(
   service: { isUserOnlyPendingInput?: (args: { sessionId: string; itemId: string }) => boolean },
   args: ObjectArgs,
+  caller?: { userClient?: boolean },
 ): void {
+  if (caller?.userClient === true) return;
   const itemId = typeof args.itemId === "string" ? args.itemId.trim() : "";
   if (itemId && service.isUserOnlyPendingInput?.({ sessionId: readSessionId(args), itemId })) {
     throw new Error(USER_ONLY_CONSENT_CARD_REFUSAL);
@@ -311,6 +315,7 @@ export class PersonalChatScope {
     actionValue: unknown,
     argsValue: unknown,
     signal?: AbortSignal,
+    caller?: { userClient?: boolean },
   ): Promise<PersonalChatCallResponse> {
     if (!isPersonalChatAction(actionValue)) {
       throw new Error(`Unsupported personal chat action: ${String(actionValue ?? "")}.`);
@@ -606,15 +611,20 @@ export class PersonalChatScope {
         await this.requirePersonalSession(service, readSessionId(args));
         result = await service.resolveUnprocessedMessage(args as never);
         break;
-      case "respondToInput":
+      case "respondToInput": {
         if (args.planAction != null) throw new Error("Plan handoff is available for project chats only.");
         await this.requirePersonalSession(service, readSessionId(args));
-        refuseUserOnlyConsentCard(service, args);
-        result = await service.respondToInput(args as never);
+        refuseUserOnlyConsentCard(service, args, caller);
+        const { unattributed: _callerSent, ...answerArgs } = args;
+        result = await service.respondToInput({
+          ...answerArgs,
+          ...(caller?.userClient === true ? {} : { unattributed: true }),
+        } as never);
         break;
+      }
       case "approve":
         await this.requirePersonalSession(service, readSessionId(args));
-        refuseUserOnlyConsentCard(service, args);
+        refuseUserOnlyConsentCard(service, args, caller);
         result = await service.approveToolUse(args as never);
         break;
       case "pendingInputs": {

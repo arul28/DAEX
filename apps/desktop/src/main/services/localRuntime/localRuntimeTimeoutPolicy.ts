@@ -4,6 +4,7 @@ import { WINDOWS_DESKTOP_TYPE_MAX_TIMEOUT_MS } from "../../../shared/types/macDe
 import { GIT_PULL_ACTION_TIMEOUT_MS, LANE_GIT_WRITE_ACTION_TIMEOUT_MS } from "../git/gitTimeouts";
 import { FILE_DELETE_TIMEOUT_MS } from "../../../shared/removeTreeTimeouts";
 import { CLOUD_PHONE_BUILD_TIMEOUT_MS, CLOUD_PHONE_CALL_TIMEOUT_MS } from "../../../shared/cloudPhone";
+import { CLOUD_SELF_APPROVED_ACTIONS } from "../../../shared/adeCloud";
 import {
   ARCHIVE_DELETE_TIMEOUT_MS,
   ARCHIVE_RESTORE_TIMEOUT_MS,
@@ -326,7 +327,18 @@ export {
   LANE_ENV_SETUP_TIMEOUT_MS,
 } from "../lanes/laneActionTimeouts";
 
+/**
+ * DAEX Cloud actions that may wait for the person's approval card in a chat
+ * (`APPROVAL_TIMEOUT_MS` = 5 min) plus cloud API execution (VM wake, delete,
+ * resize, launch). Outliving the 5-minute card stops `runMachineAction` and
+ * the transport from reporting a false timeout while the card is still open.
+ */
+export const CLOUD_APPROVAL_ACTION_TIMEOUT_MS = 7 * 60_000;
+
 const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = new Map([
+  ...[...CLOUD_SELF_APPROVED_ACTIONS, "tier_request", "grow_disk", "lane_launch_cancel"].map(
+    (action): [string, number] => [`cloud.${action}`, CLOUD_APPROVAL_ACTION_TIMEOUT_MS],
+  ),
   ["ai.piLoginStart", PI_LOGIN_IPC_TIMEOUT_MS],
   ["file.deletePath", FILE_DELETE_TIMEOUT_MS],
   ["ai.cursorAuthLogin", CURSOR_LOGIN_IPC_TIMEOUT_MS],
