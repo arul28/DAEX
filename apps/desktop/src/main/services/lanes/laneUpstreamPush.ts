@@ -30,8 +30,10 @@ export function createLaneUpstreamPushes(deps: {
     const done = (async () => {
       try {
         if (args.onlyWithoutUpstream) {
+          // The named branch's upstream, not HEAD's: a checkout in the lane
+          // meanwhile must not make a tracking branch look untracked.
           const upstreamCheck = await runGit(
-            ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+            ["rev-parse", "--abbrev-ref", "--symbolic-full-name", `${args.branchRef}@{upstream}`],
             { cwd: args.worktreePath, timeoutMs: 5_000, signal: controller.signal },
           );
           if (upstreamCheck.exitCode === 0 || controller.signal.aborted) return;
@@ -75,9 +77,24 @@ export function createLaneUpstreamPushes(deps: {
     await entry.done.catch(() => undefined);
   };
 
-  /** Waits for every push still running (a runtime shutting down lets them finish). Never throws. */
-  const settleAll = async (): Promise<void> => {
-    await Promise.all([...pending.values()].map((entry) => entry.done.catch(() => undefined)));
+  /**
+   * A runtime shutting down: lets running pushes finish for up to `waitMs`,
+   * then stops the rest and waits for their git to exit, so nothing runs
+   * after the runtime is gone. Never throws.
+   */
+  const settleAll = async (waitMs: number): Promise<void> => {
+    const entries = [...pending.values()];
+    if (!entries.length) return;
+    const allDone = Promise.all(entries.map((entry) => entry.done.catch(() => undefined)));
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timedOut = await Promise.race([
+      allDone.then(() => false),
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(true), waitMs); }),
+    ]);
+    if (timer) clearTimeout(timer);
+    if (!timedOut) return;
+    for (const entry of entries) entry.controller.abort();
+    await allDone;
   };
 
   return { start, settle, settleAll };

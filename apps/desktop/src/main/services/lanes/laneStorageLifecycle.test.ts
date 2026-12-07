@@ -127,7 +127,8 @@ function installGitStub(args: {
   vi.mocked(runGitOrThrow).mockImplementation(async (command: string[], options?: { cwd?: string }) => {
     if (command[0] === "worktree" && command[1] === "list") {
       const worktreesDir = path.join(options?.cwd ?? "", ".ade", "worktrees");
-      const names = fs.existsSync(worktreesDir) ? fs.readdirSync(worktreesDir) : [];
+      // A folder renamed aside (`.<name>.ade-deleting-<hex>`) is never one git lists.
+      const names = (fs.existsSync(worktreesDir) ? fs.readdirSync(worktreesDir) : []).filter((name) => !name.startsWith("."));
       const stdout = names
         .map((name) => `worktree ${path.join(worktreesDir, name)}\nbranch refs/heads/feature/storage\n`)
         .concat(args.prunableWorktree
@@ -775,23 +776,33 @@ describe("lane storage lifecycle", () => {
   });
 
   it.skipIf(process.platform === "win32").each([
-    { git: "2.31+ (marks it prunable)", prunableMarked: true },
-    { git: "older (lists it unmarked)", prunableMarked: false },
-  ])("keeps another lane's missing worktree entry: no prune while one is listed, git $git", async ({ prunableMarked }) => {
+    { case: "its own record found, git 2.31+", linked: true, prunableMarked: true },
+    { case: "no record to find, git 2.31+ (marks it prunable)", linked: false, prunableMarked: true },
+    { case: "no record to find, older git (lists it unmarked)", linked: false, prunableMarked: false },
+  ])("keeps another lane's missing worktree entry on delete: $case", async ({ linked, prunableMarked }) => {
     // `git worktree prune` drops every entry whose folder is gone. A lane
     // whose folder the user moved would lose its entry, and the reconcile
-    // would then drop the lane, so the delete removes through git instead.
+    // would then drop the lane. The delete removes only its own record; when
+    // it cannot find that record it removes through git instead.
     const { root, db, service, worktreePath } = await fixture();
     fs.mkdirSync(worktreePath, { recursive: true });
-    installGitStub({ prunableWorktree: path.join(root, "moved-elsewhere"), prunableMarked });
+    const adminDir = path.join(root, ".git", "worktrees", path.basename(worktreePath));
+    if (linked) {
+      fs.mkdirSync(adminDir, { recursive: true });
+      fs.writeFileSync(path.join(adminDir, "gitdir"), `${path.join(worktreePath, ".git")}\n`);
+      fs.writeFileSync(path.join(worktreePath, ".git"), `gitdir: ${adminDir}\n`);
+    }
+    const movedElsewhere = path.join(root, "moved-elsewhere");
+    installGitStub({ prunableWorktree: movedElsewhere, prunableMarked });
 
     await service.delete({ laneId: "12345678-lane", deleteBranch: false });
 
     expect(db.get("select id from lanes where id = ?", ["12345678-lane"])).toBeNull();
     expect(fs.existsSync(worktreePath)).toBe(false);
     const gitCalls = vi.mocked(runGit).mock.calls.map(([command]) => withoutConfigFlags(command).slice(0, 2).join(" "));
-    expect(gitCalls).toContain("worktree remove");
     expect(gitCalls).not.toContain("worktree prune");
+    expect(gitCalls.includes("worktree remove")).toBe(!linked);
+    if (linked) expect(fs.existsSync(adminDir)).toBe(false);
     db.close();
   });
 });

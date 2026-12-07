@@ -1586,9 +1586,9 @@ export async function createAdeRuntime(args: {
     });
     laneServiceRef = laneService;
     // A new lane's upstream push runs after the lane is returned; an exiting
-    // runtime (a headless `daex lanes create`) waits for it only as long as
-    // the teardown step cap allows (a few seconds); a slower push is cut off,
-    // and the lane works without its upstream as before when a push failed.
+    // runtime (a headless `daex lanes create`) lets it finish for 2 s (inside
+    // the 3 s teardown step cap), then stops it and waits for git to exit. The
+    // lane works without its upstream then, as when a push fails.
     teardown.push(() => laneService.settleUpstreamPushes());
     await laneService.ensurePrimaryLane();
 

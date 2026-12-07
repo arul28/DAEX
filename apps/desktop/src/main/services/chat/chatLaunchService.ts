@@ -96,6 +96,8 @@ type LaneServiceLike = {
   ) => Promise<LaneSummary>;
   /** The project's new-lane defaults, plus its default and primary branches. */
   getNewLaneDefaults?: () => NewLaneDefaultsSnapshot;
+  /** Catches the main checkout's branch up with HEAD (`laneService.syncPrimaryLaneBranch`). */
+  syncPrimaryLaneBranch?: () => Promise<void>;
   /** existing-branch launches work on that branch instead of cutting a new one. */
   importBranch?: (
     args: { branchRef: string; name: string; publishUpstream?: boolean; createdBy?: LaneCreator | null },
@@ -596,6 +598,13 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     const stage = stageOf(record, "fetch");
     if (!stage) return notFetched;
     const start = launchStart(record);
+    // A start from the main checkout's branch must see a branch switched
+    // outside DAEX before it picks what to fetch.
+    if (start?.from === "primary" && start.on === "remote") {
+      await deps.laneService.syncPrimaryLaneBranch?.().catch((error: unknown) => {
+        logger.warn("chat_launch.sync_primary_branch_failed", { error: getErrorMessage(error) });
+      });
+    }
     const defaults = laneDefaults();
     const branch = start
       ? laneStartSourceBranch(start, { defaultBranch: defaults?.defaultBranch, primaryBranch: defaults?.primaryBranch })

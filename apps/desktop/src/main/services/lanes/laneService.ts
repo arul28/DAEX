@@ -61,7 +61,9 @@ import {
   gitAdminDirStillExists,
   LaneFolderBusyError,
   moveLaneFolderAsideWhenReleased,
+  findOwnWorktreeRecord,
   moveWorktreeAsideAndPrune,
+  removeWorktreeRecord,
   removeLaneTrashInBackground,
   removeWorktreeDirectoryWithRecovery,
   sweepLaneDeletingTrash,
@@ -6677,12 +6679,16 @@ export function createLaneService({
               // the missing entry is what makes the rename a removal.
               if ((await isListedGitWorktree(target)) !== true) return null;
               // `git worktree prune` drops every entry whose folder is gone.
-              // Off Windows the rename is used only while this worktree is the
-              // one it will drop: a lane whose folder the user moved keeps its
-              // entry (and so its row) until they repair it. (Windows keeps
-              // its rename on every delete: a removal in place there waits on
-              // Defender for minutes and stops at the first held file.)
-              if (!isWindows && await hasOtherPrunableWorktree(target)) return null;
+              // Off Windows only this worktree's own record is removed
+              // (`findOwnWorktreeRecord`, read before the move); the global
+              // prune is a fallback for a record it cannot recognize, and then
+              // only while this worktree is the one it will drop: a lane whose
+              // folder the user moved keeps its entry (and so its row) until
+              // they repair it. (Windows keeps its rename and prune on every
+              // delete: a removal in place there waits on Defender for minutes
+              // and stops at the first held file.)
+              const ownRecord = isWindows ? null : findOwnWorktreeRecord(target, projectRoot);
+              if (!isWindows && !ownRecord && await hasOtherPrunableWorktree(target)) return null;
               // Git kept the worktree (it is locked, or prune failed): the
               // folder is back and `git worktree remove` decides.
               const { trashPath } = await moveWorktreeAsideAndPrune(target, {
@@ -6707,7 +6713,7 @@ export function createLaneService({
                     return null;
                   }
                 },
-                prune: pruneWorktreesBestEffort,
+                prune: () => (ownRecord ? removeWorktreeRecord(ownRecord) : pruneWorktreesBestEffort()),
                 isListed: () => isListedGitWorktree(target),
               });
               if (!trashPath) return null;
@@ -7049,6 +7055,11 @@ export function createLaneService({
       await ensurePrimaryLane();
     },
 
+    /** Catch the main checkout's row up with a branch switched outside DAEX (a HEAD file read, keyed). */
+    async syncPrimaryLaneBranch(): Promise<void> {
+      await syncPrimaryLaneBranchRef();
+    },
+
     /**
      * The project's primary checkout, or null before it exists. Reads the live
      * row so a branch switch on Primary is reflected immediately — the
@@ -7072,11 +7083,11 @@ export function createLaneService({
     },
 
     /**
-     * Waits for new lanes' background upstream pushes. A runtime about to
-     * exit (a headless `daex lanes create`) calls it, so the push the lane
-     * promised still lands.
+     * Gives new lanes' background upstream pushes up to `waitMs` to finish,
+     * then stops them and waits for git to exit. A runtime about to exit (a
+     * headless `daex lanes create`) calls it.
      */
-    settleUpstreamPushes: () => upstreamPushes.settleAll(),
+    settleUpstreamPushes: (waitMs = 2_000) => upstreamPushes.settleAll(waitMs),
 
     refreshLinearIssueSnapshots,
     refreshLinkedIssueSnapshot,
@@ -7797,6 +7808,12 @@ export function createLaneService({
           if (!requestedStart) throw new Error("Invalid lane start.");
           effectiveStart = requestedStart;
         }
+        // The start resolution reads the main checkout's row (its branch, the
+        // folder list): catch up with a branch switched outside DAEX first
+        // (cheap: a HEAD file read, keyed).
+        await syncPrimaryLaneBranchRef().catch((error: unknown) => {
+          logger.warn("laneService.create.sync_primary_branch_failed", { error: error instanceof Error ? error.message : String(error) });
+        });
         const rows = getAllLaneRows(false);
         const folders: LaneStartFolder[] = rows
           .filter((row) => row.worktree_path && row.branch_ref)
