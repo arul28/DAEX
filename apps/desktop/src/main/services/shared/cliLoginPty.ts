@@ -72,51 +72,45 @@ function loadPty(): Pick<typeof NodePty, "spawn"> {
 }
 
 /** What a sign-in runner uses of its PTY. */
-export type LoginPty = Pick<IPty, "pid" | "write" | "onData" | "onExit" | "kill">;
+export type LoginPty = Pick<IPty, "pid" | "write" | "onData" | "onExit" | "kill"> & {
+  /**
+   * Settles once the CLI runs; rejects with why it could not start. A hosted
+   * PTY starts after `spawnLoginPty` returns, so a failed start lands here,
+   * not as a throw. Its exit is delivered after this settles.
+   */
+  started: Promise<void>;
+};
 
 /** The PTY behind each `LoginPty`, for `stopLoginPty`. */
 const ptyOfLogin = new WeakMap<LoginPty, IPty>();
 
-/**
- * A hosted PTY starts after `spawn` returns, so a start the host cannot make
- * arrives as an exit, not a throw. Its exit waits for the start to settle and,
- * on a failed start, the reason is printed first: a runner words a failed
- * sign-in from the CLI's last line, so the person reads why it never ran.
- */
-function loginPtyOf(pty: IPty, command: string): LoginPty {
-  const ready = backgroundPtyReady(pty);
-  const dataListeners = new Set<(data: string) => void>();
-  pty.onData((data) => {
-    for (const listener of dataListeners) listener(data);
+function loginPtyOf(pty: IPty): LoginPty {
+  const started = backgroundPtyReady(pty).catch((error: unknown) => {
+    // It no longer throws to the caller, so report it here (no path or text).
+    captureProblem("A sign-in CLI could not be started in the PTY host", {
+      tags: { area: "cli_login_pty" },
+      extra: { code: (error as NodeJS.ErrnoException | null)?.code ?? null },
+      fingerprint: ["cli-login-pty", "host-spawn-failed"],
+    });
+    // The host's own prefix names DAEX's plumbing, not the problem.
+    const reason = (error instanceof Error ? error.message : String(error)).replace(/^PTY host spawn failed:\s*/, "");
+    throw new Error(reason);
   });
+  // A caller that never asks must not leave an unhandled rejection.
+  started.catch(() => {});
   const login: LoginPty = {
     get pid() {
       return pty.pid;
     },
+    started,
     write: (data) => pty.write(data),
     kill: (signal) => pty.kill(signal),
-    onData: (listener) => {
-      dataListeners.add(listener);
-      return { dispose: () => dataListeners.delete(listener) };
-    },
+    onData: (listener) => pty.onData(listener),
+    // After `started` settles, so a runner hears why a start failed before it
+    // reads the exit as the CLI's own.
     onExit: (listener) =>
       pty.onExit((event) => {
-        void ready.then(
-          () => listener(event),
-          (error: unknown) => {
-            // The host's own prefix names DAEX's plumbing, not the problem.
-            const reason = (error instanceof Error ? error.message : String(error)).replace(/^PTY host spawn failed:\s*/, "");
-            const line = `Could not start the sign-in command (${command}): ${reason}\r\n`;
-            // It no longer throws to the caller, so report it here (no path or text).
-            captureProblem("A sign-in CLI could not be started in the PTY host", {
-              tags: { area: "cli_login_pty" },
-              extra: { code: (error as NodeJS.ErrnoException | null)?.code ?? null },
-              fingerprint: ["cli-login-pty", "host-spawn-failed"],
-            });
-            for (const onData of dataListeners) onData(line);
-            listener(event);
-          },
-        );
+        void started.then(() => listener(event), () => listener(event));
       }),
   };
   ptyOfLogin.set(login, pty);
@@ -125,8 +119,8 @@ function loginPtyOf(pty: IPty, command: string): LoginPty {
 
 /**
  * Spawns a sign-in CLI in a private PTY in the home folder, in the machine's
- * PTY host. Throws when it cannot even ask (the spawn helper is broken); a
- * start the host then fails ends the PTY with the reason as its last line.
+ * PTY host. Throws when it cannot even ask (the spawn helper is broken, or an
+ * in-process spawn fails); a start the host then fails rejects `started`.
  */
 export function spawnLoginPty(command: string, args: string[], env: NodeJS.ProcessEnv): LoginPty {
   // The same repair a terminal makes first: a helper that lost its execute
@@ -154,7 +148,7 @@ export function spawnLoginPty(command: string, args: string[], env: NodeJS.Proce
     cwd: os.homedir(),
     env: env as Record<string, string>,
   });
-  return loginPtyOf(pty, command);
+  return loginPtyOf(pty);
 }
 
 /**

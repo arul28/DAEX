@@ -48,6 +48,8 @@ export type ProviderLoginRunnerDeps = {
 
 type LoginRecord = {
   status: ProviderLoginStatus;
+  /** Start order: a sign-in replaces only those started before it. */
+  seq: number;
   /**
    * The account read as signed in when this started (a login on disk the
    * provider may have refused). Its CLI's failed exit then proves nothing:
@@ -66,6 +68,7 @@ type LoginRecord = {
 
 export function createProviderLoginRunner(deps: ProviderLoginRunnerDeps) {
   const logins = new Map<string, LoginRecord>();
+  let lastSeq = 0;
   const now = () => new Date();
 
   function snapshot(record: LoginRecord): ProviderLoginStatus {
@@ -168,13 +171,24 @@ export function createProviderLoginRunner(deps: ProviderLoginRunnerDeps) {
       throw new Error(`Could not run the ${instance.provider} sign-in command (${cli.command}): ${detail}`);
     }
     record.pty = pty;
-    // One sign-in per account: a second start replaces the first, now that this
-    // one is really running.
-    for (const live of logins.values()) {
-      if (live !== record && live.status.instanceId === instance.id && isLive(live)) {
-        finish(live, { state: "cancelled", message: "Replaced by a new sign-in." });
-      }
-    }
+    // One sign-in per account: a second start replaces the first, once this
+    // one is really running. The PTY host starts it after spawn returns, so a
+    // start that fails there ends only this attempt.
+    void pty.started.then(
+      () => {
+        if (!isLive(record)) return;
+        for (const live of logins.values()) {
+          if (live.seq < record.seq && live.status.instanceId === instance.id && isLive(live)) {
+            finish(live, { state: "cancelled", message: "Replaced by a new sign-in." });
+          }
+        }
+      },
+      (error: unknown) => {
+        if (!isLive(record)) return;
+        const detail = error instanceof Error ? error.message : "the CLI could not be started";
+        finish(record, { state: "failed", message: `Could not run the ${instance.provider} sign-in command (${cli.command}): ${detail}` });
+      },
+    );
     pty.onData((data) => {
       if (!isLive(record)) return;
       // A device code is the last thing Codex prints before it waits. Claude's
@@ -206,6 +220,7 @@ export function createProviderLoginRunner(deps: ProviderLoginRunnerDeps) {
     if (pinned.kind === "blocked") throw new Error(pinned.message);
     const loginId = randomUUID();
     const record: LoginRecord = {
+      seq: ++lastSeq,
       status: {
         loginId,
         instanceId: instance.id,

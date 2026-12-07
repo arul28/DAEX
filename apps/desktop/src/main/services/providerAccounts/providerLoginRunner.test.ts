@@ -124,17 +124,41 @@ describe("providerLoginRunner", () => {
     else process.env.CLAUDE_CODE_EXECUTABLE_PATH = originalClaudeExecutable;
   });
 
-  it("replaces a live sign-in when the same account is started again", () => {
+  it("replaces a live sign-in when the same account is started again", async () => {
     const { runner, ptys } = makeRunner();
 
     const first = runner.start("work");
     const second = runner.start("work");
 
     expect(second.loginId).not.toBe(first.loginId);
-    expect(runner.status(first.loginId)).toMatchObject({ state: "cancelled" });
+    await vi.waitFor(() => expect(runner.status(first.loginId)).toMatchObject({ state: "cancelled" }));
     expect(runner.status(second.loginId)).toMatchObject({ state: "running" });
     expect(ptys[0]?.killed).toBe(true);
     expect(ptys[1]?.killed).toBe(false);
+  });
+
+  it("keeps the live sign-in when its replacement cannot start in the PTY host", async () => {
+    // The PTY host starts a CLI after spawn returns; its failed start rejects
+    // the PTY's ready promise and then reports the exit, as the host does.
+    const { runner, ptys } = makeRunner();
+    const first = runner.start("work");
+    ptyState.spawn.mockImplementationOnce(() => {
+      const pty = Object.assign(makeFakePty(), {
+        __adePtyHostReady: Promise.reject(new Error("PTY host spawn failed: File not found: /gone/claude")),
+      });
+      ptys.push(pty);
+      queueMicrotask(() => pty.emitExit(1));
+      return pty;
+    });
+
+    const second = runner.start("work");
+
+    await vi.waitFor(() => expect(runner.status(second.loginId)).toMatchObject({ state: "failed" }));
+    expect(runner.status(second.loginId)?.message).toBe(
+      "Could not run the claude sign-in command (/ade-test/tools/claude): File not found: /gone/claude",
+    );
+    expect(runner.status(first.loginId)).toMatchObject({ state: "running" });
+    expect(ptys[0]?.killed).toBe(false);
   });
 
   it("fails a sign-in nobody finishes within ten minutes", () => {

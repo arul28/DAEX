@@ -290,6 +290,12 @@ export function createCloudClaudeSignIn(deps: CloudClaudeSignInDeps) {
       return;
     }
     target.pty = pty;
+    // The PTY host starts it after spawn returns: a start that fails there
+    // says why here, before its exit would read as "stopped".
+    void (pty.started ?? Promise.resolve()).catch((error: unknown) => {
+      if (record !== target || target.status.state !== "running") return;
+      end(target, "failed", `Couldn't start Claude Code's sign-in: ${error instanceof Error ? error.message : String(error)}`);
+    });
     pty.onData((data) => {
       if (record !== target || target.status.state !== "running") return;
       // The printed link ends in a code to paste, so the box stays up while it waits.
