@@ -278,6 +278,7 @@ import { CloudLaneApprovalComposer } from "./CloudLaneApprovalCard";
 import { ComposioConnectComposer, ConnectionApprovalComposer } from "./ConnectionApprovalCard";
 import { AgentCardComposer, McpServerRequestComposer } from "./LazyMcpServerCard";
 import { agentCardForRequest, type AgentCardV1 } from "../../../shared/agentCard";
+import { redactCommandLine } from "../../../shared/secretRedaction";
 import { MachineRemovalComposer } from "./MachineRemovalCard";
 import { readNativeInputCard } from "../../../shared/nativeInputCards";
 import { PasswordLoginRequestComposer, passwordLoginSelfAnswers } from "./PasswordLoginCard";
@@ -884,7 +885,7 @@ function fallbackAgentCard(request: PendingInputRequest): AgentCardV1 {
   return {
     v: 1,
     body: { kind: "answer" },
-    headline: request.title?.trim() || pendingInputHeaderLabel(request.source, request.kind),
+    headline: (request.title?.trim() && redactCommandLine(request.title.trim())) || pendingInputHeaderLabel(request.source, request.kind),
     detail: null,
   };
 }

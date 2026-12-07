@@ -71,9 +71,8 @@ export function AgentCardComposer({
     setClicked(id);
     // An answer that did not go out (the card closed, or it failed without a
     // reason to show) gives the buttons back instead of spinning for ever.
-    void Promise.resolve(onAnswer(decision, answers)).then((sent) => {
-      if (sent === false) setClicked((current) => (current === id ? null : current));
-    }, () => setClicked((current) => (current === id ? null : current)));
+    const release = () => setClicked((current) => (current === id ? null : current));
+    void Promise.resolve(onAnswer(decision, answers)).then((sent) => { if (sent === false) release(); }, release);
   }, [busyId, onAnswer]);
   const decline = useCallback(() => answer("decline", "decline"), [answer]);
 

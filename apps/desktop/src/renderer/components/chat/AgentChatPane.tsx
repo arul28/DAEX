@@ -21440,9 +21440,9 @@ export function AgentChatPane({
     // card open and still asking.
     if (!selectedSessionId) return false;
     // A card names itself, so a click lands on that card even when another
-    // took focus while the click was on its way (several cards at once).
-    // The card names itself by its request's id; the open list is keyed by
-    // the event's, and the two can differ, so either one finds it.
+    // took focus while the click was on its way (several cards at once). It
+    // names itself by its request's id while the open list is keyed by the
+    // event's; the two can differ, so either one finds it.
     const target = targetItemId
       ? selectedPendingInputs.find((entry) => (
         entry.itemId === targetItemId

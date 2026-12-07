@@ -417,7 +417,10 @@ export function buildToolApprovalAgentCard(input: ToolApprovalAgentCardInput): A
     : command
       ? { label: grantLabel ?? AGENT_CARD_LABELS.allowCommandForChat, scope: "command" as const }
       : { label: grantLabel ?? (tool ? AGENT_CARD_LABELS.allowToolForChat(tool) : AGENT_CARD_LABELS.allowServerForChat), scope: "tool" as const };
-  const headline = readText(input.request.title)
+  // A provider's own title can quote what it runs (a Pi extension's confirm
+  // sets any title): masked like every approval line on screen.
+  const title = readText(input.request.title);
+  const headline = (title ? redactCommandLine(title) : null)
     ?? (subject ? AGENT_CARD_LABELS.approveHeadline(tool ?? (command ? "this command" : subject.label)) : "Approval needed");
   return {
     v: 1,

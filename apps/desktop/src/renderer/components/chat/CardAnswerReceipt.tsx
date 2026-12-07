@@ -36,7 +36,6 @@ export function CardAnswerReceiptLabel({
   resolved,
   resolvedLabel,
   waitingLabel,
-  headline,
 }: {
   sessionId: string | null | undefined;
   itemId: string;
@@ -48,8 +47,6 @@ export function CardAnswerReceiptLabel({
   /** The outcome in this card's words ("Accepted", "Plan approved"). */
   resolvedLabel: string;
   waitingLabel: string;
-  /** What the card asks (agentCard's headline), after the waiting label. */
-  headline?: string | null;
 }) {
   const phase = useCardAnswerPhase(sessionId, itemId);
   // A decline or a cancel is final as soon as the host says so; an accept
@@ -104,7 +101,6 @@ export function CardAnswerReceiptLabel({
       <span className={cn(LABEL_CLASS, "text-fg/50")}>
         <ChatStatusGlyph status="waiting" size={11} />
         <span className="flex-none">{waitingLabel}</span>
-        {headline ? <span className="min-w-0 truncate font-sans text-fg/72">{headline}</span> : null}
       </span>
     );
   }

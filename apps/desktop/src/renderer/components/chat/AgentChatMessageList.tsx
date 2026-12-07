@@ -5106,7 +5106,8 @@ function renderEvent(
     // link, a plan) keeps one live row: what it asked and where its answer is.
     const receiptCard = requestAgentCard ?? (pendingRequest ? agentCardForRequest(pendingRequest) : null);
     const receiptHeadline = receiptCard?.headline
-      ?? (isPlanApproval ? AGENT_CARD_LABELS.planHeadline : bodyText.split(/\r?\n/)[0]?.trim() || approvalWaitingLabel({ isPlanApproval, isAskUser, isPermissionRequest }));
+      // The provider's own line, masked like every approval line on screen.
+      ?? (isPlanApproval ? AGENT_CARD_LABELS.planHeadline : redactCommandLine(bodyText.split(/\r?\n/)[0]?.trim() ?? "") || approvalWaitingLabel({ isPlanApproval, isAskUser, isPermissionRequest }));
     const receiptVia = [pendingRequest?.subagent?.name, receiptCard?.asker?.serverName]
       .filter((name): name is string => Boolean(name));
     return (
