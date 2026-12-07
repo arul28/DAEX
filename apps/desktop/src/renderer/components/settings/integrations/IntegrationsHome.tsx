@@ -38,6 +38,7 @@ import {
   type IntegrationId,
 } from "./integrationBrand";
 import { SolidLogo } from "../providers/ProviderHero";
+import { useMcpSignIn } from "../mcp/mcpSignIn";
 import type { McpRegistryApi } from "../mcp/useMcpRegistry";
 import { mcpCatalogueBrand } from "../mcp/mcpCatalogueBrand";
 import { McpServerDialog } from "../mcp/McpServerDialog";
@@ -353,6 +354,8 @@ export function IntegrationsHome({
   const [connectedFilter, setConnectedFilter] = useState<"all" | "here">("all");
   const [query, setQuery] = useState("");
   const [addingOwn, setAddingOwn] = useState(false);
+  // A sign-in waits on the browser for minutes; the grid stays usable meanwhile.
+  const { signingIn, signIn: signInFromGrid } = useMcpSignIn({ signIn: registry.signIn });
 
   const needle = query.trim().toLowerCase();
   const servers = registry.servers;
@@ -563,13 +566,14 @@ export function IntegrationsHome({
             {group.label ? <h4 className="ade-ca-group-label">{group.label}</h4> : null}
             <div className="ade-ca-grid">
               {group.rows.map((row) => (
+                <div key={row.key} className="ade-ca-cell" data-has-sign-in={row.signIn ? "true" : undefined}>
                 <button
-                  key={row.key}
                   id={row.anchor}
                   data-settings-anchor={row.anchor}
                   type="button"
                   className="ade-ca-row"
                   data-testid={row.testId}
+                  data-status={row.statusKind}
                   disabled={row.disabled}
                   onClick={() => { if (row.target) onOpen(row.target.page, row.target.server); }}
                 >
@@ -588,7 +592,7 @@ export function IntegrationsHome({
                       <i className="ade-ig-dot" data-tone="warn" aria-hidden />
                       <span>{row.statusLabel ?? "Needs attention"}</span>
                     </span>
-                  ) : row.statusKind === "waiting" || row.statusKind === "unavailable" ? (
+                  ) : row.statusKind === "waiting" || row.statusKind === "unavailable" || row.statusKind === "on" ? (
                     <span className="ade-ca-row-waiting">
                       {row.statusKind === "waiting" ? <i className="ade-ig-dot" data-tone="checking" aria-hidden /> : null}
                       <span>{row.statusLabel ?? "Waiting…"}</span>
@@ -597,6 +601,19 @@ export function IntegrationsHome({
                     <span className="ade-ca-row-connect">Connect</span>
                   )}
                 </button>
+                {row.signIn ? (
+                  <button
+                    type="button"
+                    className="ade-modern-btn"
+                    data-tone="primary"
+                    data-testid={`${row.testId ?? row.key}-sign-in`}
+                    disabled={signingIn != null || registry.phase !== "ready"}
+                    onClick={() => { if (row.signIn) void signInFromGrid(row.signIn); }}
+                  >
+                    {signingIn === row.signIn.name ? "Waiting for browser…" : "Sign in"}
+                  </button>
+                ) : null}
+                </div>
               ))}
             </div>
           </section>

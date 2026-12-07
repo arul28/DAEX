@@ -37,7 +37,8 @@ import {
   type WhereScope,
 } from "../../../../shared/whereScope";
 import { mcpCatalogueAnchor, settingsEntryById } from "../settingsManifest";
-import { missingMcpSecrets, type McpRegistryApi } from "../mcp/useMcpRegistry";
+import type { McpRegistryApi } from "../mcp/useMcpRegistry";
+import { MCP_STATUS_RANK, mcpServerStatus, mcpServerStatusView, mcpStatusWantsSignIn } from "../mcp/mcpServerStatus";
 import { integrationBrand, type IntegrationId } from "./integrationBrand";
 import type { IntegrationTone } from "./IntegrationChrome";
 import type { IntegrationsPageId } from "./IntegrationsHome";
@@ -130,7 +131,12 @@ export function matchesIntegrationQuery(query: string, ...fields: Array<string |
   return fields.some((field) => field?.toLowerCase().includes(query));
 }
 
-export type RowStatusKind = "connected" | "attention" | "waiting" | "unavailable" | "idle";
+/**
+ * `on`: set up and switched on, but not something DAEX can test (a command
+ * server, or a list read from the web where nothing is checked). Shown
+ * without a check mark: only a real handshake earns "Connected".
+ */
+export type RowStatusKind = "connected" | "attention" | "waiting" | "unavailable" | "on" | "idle";
 
 export type UnifiedRowIcon =
   | { kind: "builtin"; id: IntegrationId }
@@ -154,6 +160,8 @@ export type UnifiedRow = {
   icon: UnifiedRowIcon;
   target: { page: IntegrationsPageId; server?: string } | null;
   disabled?: boolean;
+  /** A registry server the person can sign in to from the grid, with its own Sign in button. */
+  signIn?: McpRegistryServer;
 };
 
 /** Summarize the narrowest non-default scope of one or more accounts for a quiet 2nd line on a row. */
@@ -204,9 +212,36 @@ export type BuildUnifiedRowsArgs = {
   vendorServersByEntry: ReadonlyMap<string, readonly McpRegistryServer[]>;
   isWeb: boolean;
   servers: readonly McpRegistryServer[];
-  registry: Pick<McpRegistryApi, "check" | "off">;
+  registry: Pick<McpRegistryApi, "phase" | "check" | "off" | "connections" | "checking">;
   scopes: IntegrationScopesState;
 };
+
+/** The grid's status for one or more registry servers that are on, from what this computer checked. */
+function registryRowStatus(
+  enabled: readonly McpRegistryServer[],
+  registry: Pick<McpRegistryApi, "phase" | "check" | "connections" | "checking">,
+  isWeb: boolean,
+): { statusKind: RowStatusKind; statusLabel?: string; signIn?: McpRegistryServer } {
+  if (!enabled.length) return { statusKind: "idle" };
+  // The web client checks nothing; it can only say the server is set up.
+  if (isWeb) return { statusKind: "on", statusLabel: "On your computers" };
+  const statuses = enabled
+    .map((server) => ({ server, status: mcpServerStatus(server, registry) }))
+    .sort((a, b) => MCP_STATUS_RANK[a.status.kind] - MCP_STATUS_RANK[b.status.kind]);
+  const worst = statuses[0]!.status;
+  const signIn = statuses.find((entry) => mcpStatusWantsSignIn(entry.status))?.server;
+  const many = enabled.length > 1 ? `${enabled.length} accounts` : null;
+  switch (worst.kind) {
+    case "connected":
+      return { statusKind: "connected", statusLabel: many ?? "Connected" };
+    case "on":
+      return { statusKind: "on", statusLabel: many ?? "On" };
+    case "checking":
+      return { statusKind: "waiting", statusLabel: "Checking…" };
+    default:
+      return { statusKind: "attention", statusLabel: mcpServerStatusView(worst).label, signIn };
+  }
+}
 
 export function buildUnifiedIntegrationRows({
   integrations,
@@ -411,17 +446,7 @@ export function buildUnifiedIntegrationRows({
     if (isWeb && list.length === 0) continue;
 
     const enabledList = list.filter((s) => s.enabled);
-    const hasProblem = enabledList.some((server) => {
-      const signIn = registry.check?.signIns.get(server.name);
-      const heldKeys = registry.check?.heldSecretKeys;
-      const missing = heldKeys ? missingMcpSecrets(server, heldKeys) : [];
-      return signIn?.state === "expired" || signIn?.state === "needed" || missing.length > 0;
-    });
-    const statusKind: RowStatusKind = hasProblem
-      ? "attention"
-      : enabledList.length > 0
-        ? "connected"
-        : "idle";
+    const { statusKind, statusLabel, signIn } = registryRowStatus(enabledList, registry, isWeb);
 
     const scopeSubtitle = enabledList.length > 0
       ? summarizeAccountsSubtitle(
@@ -433,14 +458,6 @@ export function buildUnifiedIntegrationRows({
           scopes,
         )
       : null;
-
-    const statusLabel = statusKind === "attention"
-      ? "Needs attention"
-      : enabledList.length > 1
-        ? `${enabledList.length} accounts`
-        : enabledList.length === 1
-          ? (isWeb ? "On your computers" : "Connected")
-          : undefined;
 
     const activeHere = enabledList.some((s) =>
       !registry.off.machine.includes(s.name)
@@ -466,6 +483,7 @@ export function buildUnifiedIntegrationRows({
       testId: `integrations-catalogue-${entry.id}`,
       icon: { kind: "vendor", entry },
       target: { page: `vendor-${entry.id}` },
+      signIn,
     });
   }
 
@@ -474,6 +492,7 @@ export function buildUnifiedIntegrationRows({
     if (matchMcpCatalogue(server)) continue;
     const where = normalizeWhereScope(server.where ?? DEFAULT_WHERE_SCOPE);
     const projects = normalizeProjectsScope(server.projects ?? DEFAULT_PROJECTS_SCOPE);
+    const { statusKind, statusLabel, signIn } = registryRowStatus(server.enabled ? [server] : [], registry, isWeb);
     rows.push({
       key: `custom:${server.name}`,
       kind: "vendor",
@@ -481,8 +500,9 @@ export function buildUnifiedIntegrationRows({
       description: isWeb ? "Managed on your computers" : "Custom connector",
       category: "dev",
       popular: false,
-      statusKind: server.enabled ? "connected" : "idle",
-      statusLabel: server.enabled ? (isWeb ? "On your computers" : "Connected") : undefined,
+      statusKind,
+      statusLabel,
+      signIn,
       activeHere: server.enabled
         && !registry.off.machine.includes(server.name)
         && !registry.off.project.includes(server.name)

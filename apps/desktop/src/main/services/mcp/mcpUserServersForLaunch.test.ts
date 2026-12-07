@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { trackedCliUserMcpFlags } from "../../../shared/cliLaunch";
-import { resolveCodexUserServers } from "./mcpUserServersForLaunch";
+import { claudeUserServersForLaunch, mergeClaudeLaunchServers, resolveCodexUserServers } from "./mcpUserServersForLaunch";
 import { createNpxDirectLauncher, npxCacheInstallDir } from "./npxDirectLaunch";
 import { resolveTrackedCliUserMcp } from "./trackedCliUserMcp";
 import { scanProviderMcpConfigs } from "./mcpProviderConfigScan";
@@ -142,6 +142,51 @@ describe("the user's MCP servers at launch", () => {
     expect(resolved?.args).toEqual([script, "--stdio"]);
     // npm's launcher puts the install's own `.bin` first; so does the direct launch.
     expect(Object.values(resolved?.env ?? {})[0]?.split(path.delimiter)[0]).toBe(path.join(installDir, "node_modules", ".bin"));
+  });
+
+  it("runs a signed-in registry server in place of the user's Claude copy, once, and never with another account's token", () => {
+    const claudeHome = path.join(root, "claude-home");
+    const project = path.join(root, "project");
+    fs.mkdirSync(project, { recursive: true });
+    write(path.join(claudeHome, ".claude.json"), JSON.stringify({
+      mcpServers: {
+        // The same server the account signed in to, added by hand under another name.
+        producthunt: { type: "http", url: "https://ph.example/mcp" },
+        // One server two registry accounts reach: which one this copy means is unknown.
+        gh2: { type: "http", url: "https://gh.example/mcp" },
+        // A copy that carries the user's own key.
+        keyed: { type: "http", url: "https://keyed.example/mcp", headers: { Authorization: "Bearer users-own-key" } },
+      },
+    }));
+    const env = { ...process.env, CLAUDE_CONFIG_DIR: claudeHome };
+    const launchServers = {
+      ProductHunt: { type: "http" as const, url: "https://ph.example/mcp", headers: { Authorization: "Bearer daex-token" } },
+      work: { type: "http" as const, url: "https://gh.example/mcp", headers: { Authorization: "Bearer work-token" } },
+      personal: { type: "http" as const, url: "https://gh.example/mcp", headers: { Authorization: "Bearer personal-token" } },
+      Keyed: { type: "http" as const, url: "https://keyed.example/mcp" },
+    };
+
+    const user = claudeUserServersForLaunch(createNpxDirectLauncher({ fetchImpl: vi.fn() }), {
+      env,
+      baseEnv: env,
+      cwd: project,
+      settingSources: ["user", "local"],
+      skipNames: new Set(Object.keys(launchServers)),
+      launchServers,
+    });
+    const launch = mergeClaudeLaunchServers(launchServers, user);
+
+    // The user's name runs the signed-in server, and the registry copy is not passed twice.
+    expect(user.standIns).toEqual(new Map([["producthunt", "ProductHunt"]]));
+    expect(launch.producthunt).toEqual(launchServers.ProductHunt);
+    expect(launch).not.toHaveProperty("ProductHunt");
+    // Two accounts at one URL: the user's copy keeps its own config, so neither token reaches it.
+    expect(launch).not.toHaveProperty("gh2");
+    expect(launch.work).toEqual(launchServers.work);
+    expect(launch.personal).toEqual(launchServers.personal);
+    // A user copy with its own key is not traded for the registry's signed-out copy.
+    expect(launch).not.toHaveProperty("keyed");
+    expect(launch.Keyed).toEqual(launchServers.Keyed);
   });
 
   it("never puts a secret on a tracked CLI's command line", async () => {

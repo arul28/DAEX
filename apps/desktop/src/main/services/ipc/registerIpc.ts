@@ -1040,6 +1040,7 @@ import type { MacAppId, MacAppSettings } from "../../../shared/types/macAppsInte
 import type { McpRegistryServer } from "../../../shared/mcpRegistry";
 import type {
   McpRegistryCheck,
+  McpRegistryConnections,
   McpRegistryContext,
   McpRegistryImportResult,
   McpRegistryResult,
@@ -1943,6 +1944,12 @@ function prChatLinkBoolean(raw: unknown, field: string): boolean | undefined {
 const ATTENTION_ACCOUNT_READ_MS = 6_000;
 /** A live computer on a list read this recently wins over a missing saved-chat answer. */
 const SAVED_CHAT_LIVE_LIST_MS = 5 * 60_000;
+
+/** The DAEX account signed in on this computer, or null. */
+function signedInAccountUserId(): string | null {
+  const status = getSharedAccountAuthService().getStatus();
+  return status.signedIn ? status.userId?.trim() || null : null;
+}
 
 export function registerIpc({
   getCtx,
@@ -6866,8 +6873,7 @@ export function registerIpc({
   handle(IPC.passwordsProjects, async (): Promise<PasswordsProject[]> => {
     const out = new Map<string, PasswordsProject>();
     const refusalPool = localRuntimeConnectionPool ?? projectRecoveryConnectionPool;
-    const status = getSharedAccountAuthService().getStatus();
-    const accountUserId = status.signedIn ? status.userId?.trim() || null : null;
+    const accountUserId = signedInAccountUserId();
     for (const root of localRecentRoots()) {
       // A project the brain refused as too slow to open is left out: reading
       // its git config here could freeze this process's main thread.
@@ -13946,7 +13952,13 @@ export function registerIpc({
     vault: createAccountVaultBridge({ ...vaultBridgeOptions, machineFallback: true }),
     adeHome: harnessPresetsAdeDir,
     openUrl: async (url) => await openExternalUrl(url),
-    logger: { warn: (event, meta) => getCtx().logger.warn(event, meta) },
+    logger: {
+      warn: (event, meta) => getCtx().logger.warn(event, meta),
+      info: (event, meta) => getCtx().logger.info(event, meta),
+    },
+    // To correct a server saved with the wrong transport, in the brain's copy.
+    settings: accountSettingsSyncService,
+    accountUserId: signedInAccountUserId,
   });
   const stopMcpRenewal = mcpRegistryService.startRenewal();
   app.once("will-quit", () => {
@@ -13962,6 +13974,14 @@ export function registerIpc({
     IPC.mcpRegistryCheck,
     async (_event, args?: { servers?: unknown }): Promise<McpRegistryResult<McpRegistryCheck>> =>
       await mcpRegistryService.check(args?.servers),
+  );
+  handle(
+    IPC.mcpRegistryConnections,
+    async (_event, args?: { names?: unknown; force?: boolean }): Promise<McpRegistryResult<McpRegistryConnections>> =>
+      await mcpRegistryService.connections(
+        Array.isArray(args?.names) ? args.names.filter((name): name is string => typeof name === "string") : [],
+        { force: args?.force === true },
+      ),
   );
   handle(
     IPC.mcpRegistrySetSecret,

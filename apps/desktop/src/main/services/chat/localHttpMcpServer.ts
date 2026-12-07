@@ -1,9 +1,11 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import http from "node:http";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import type * as McpServerModule from "@modelcontextprotocol/sdk/server/mcp.js";
+import type * as StreamableHttpServerModule from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { ZodTypeAny } from "zod";
+
+import { esmWithCjsFallback } from "../shared/esmWithCjsFallback";
 
 export type LocalHttpMcpTool = {
   name: string;
@@ -26,55 +28,34 @@ export type LocalHttpMcpServer = {
   close(): Promise<void>;
 };
 
-type McpSdkModules = {
-  McpServer: typeof import("@modelcontextprotocol/sdk/server/mcp.js").McpServer;
-  StreamableHTTPServerTransport: typeof import("@modelcontextprotocol/sdk/server/streamableHttp.js").StreamableHTTPServerTransport;
-};
-
 class HttpRequestError extends Error {
   constructor(readonly statusCode: number, message: string) {
     super(message);
   }
 }
 
+type McpSdkModules = {
+  McpServer: typeof McpServerModule.McpServer;
+  StreamableHTTPServerTransport: typeof StreamableHttpServerModule.StreamableHTTPServerTransport;
+};
+
 const MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024;
 const JSONRPC_VERSION = "2.0";
 
-let cachedMcpSdkPromise: Promise<McpSdkModules> | null = null;
-
-function isModuleNotFoundError(error: unknown): boolean {
-  const code = (error as { code?: unknown } | null)?.code;
-  return code === "ERR_MODULE_NOT_FOUND" || code === "MODULE_NOT_FOUND";
-}
-
-function loadMcpSdk(): Promise<McpSdkModules> {
-  if (!cachedMcpSdkPromise) {
-    cachedMcpSdkPromise = Promise.all([
-      import("@modelcontextprotocol/sdk/server/mcp.js"),
-      import("@modelcontextprotocol/sdk/server/streamableHttp.js"),
-    ])
-      .catch((error) => {
-        // Packaged Electron (`app.asar.unpacked/node_modules`) and standalone
-        // Node SEA resolve external packages via `NODE_PATH` and CJS `require`,
-        // which ESM `import()` ignores. Fall back to `createRequire`.
-        if (!isModuleNotFoundError(error)) throw error;
-        const req = createRequire(typeof __filename === "string" ? __filename : fileURLToPath(import.meta.url));
-        return [
-          req("@modelcontextprotocol/sdk/server/mcp.js") as typeof import("@modelcontextprotocol/sdk/server/mcp.js"),
-          req("@modelcontextprotocol/sdk/server/streamableHttp.js") as typeof import("@modelcontextprotocol/sdk/server/streamableHttp.js"),
-        ] as const;
-      })
-      .then(([mcpMod, httpMod]) => ({
-        McpServer: mcpMod.McpServer,
-        StreamableHTTPServerTransport: httpMod.StreamableHTTPServerTransport,
-      }))
-      .catch((error) => {
-        cachedMcpSdkPromise = null;
-        throw error;
-      });
-  }
-  return cachedMcpSdkPromise;
-}
+const loadMcpSdk = esmWithCjsFallback(
+  async () => await Promise.all([
+    import("@modelcontextprotocol/sdk/server/mcp.js"),
+    import("@modelcontextprotocol/sdk/server/streamableHttp.js"),
+  ]),
+  (req) => [
+    req("@modelcontextprotocol/sdk/server/mcp.js") as typeof McpServerModule,
+    req("@modelcontextprotocol/sdk/server/streamableHttp.js") as typeof StreamableHttpServerModule,
+  ] as const,
+  ([mcpMod, httpMod]): McpSdkModules => ({
+    McpServer: mcpMod.McpServer,
+    StreamableHTTPServerTransport: httpMod.StreamableHTTPServerTransport,
+  }),
+);
 
 function hasValidBearerToken(authorization: string | undefined, token: string): boolean {
   if (!authorization) return false;

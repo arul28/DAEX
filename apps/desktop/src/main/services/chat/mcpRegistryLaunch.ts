@@ -9,6 +9,7 @@
 import { registryMcpSupport, type CallerMcpServers } from "../../../shared/callerMcpServers";
 import { BRAND } from "../../../shared/brand";
 import {
+  mcpOwnAuthHeaderHeld,
   mcpRegistryToCallerServers,
   type McpLaunchScope,
   type McpRegistryWithheld,
@@ -59,9 +60,14 @@ export type McpRegistryLaunch = {
    * open a browser tab on every 401.
    */
   withheld: McpRegistryWithheld[];
+  /**
+   * Servers passed with the person's own credential header (its value held
+   * here): a refusal there is a wrong key, not a sign-in DAEX can do.
+   */
+  ownKeyed: string[];
 };
 
-const NONE: McpRegistryLaunch = { servers: null, missing: [], unsupported: [], withheld: [] };
+const NONE: McpRegistryLaunch = { servers: null, missing: [], unsupported: [], withheld: [], ownKeyed: [] };
 
 export function resolveMcpRegistryForLaunch(args: {
   adeHome: string;
@@ -99,6 +105,7 @@ export function resolveMcpRegistryForLaunch(args: {
       missing: [],
       unsupported: [],
       withheld: [],
+      ownKeyed: [],
     };
   }
   const { servers: all, off } = cached;
@@ -109,7 +116,8 @@ export function resolveMcpRegistryForLaunch(args: {
   const servers: CallerMcpServers | null = includeDaexApps
     ? { ...(resolved.servers ?? {}), [DAEX_APPS_MCP_SERVER_NAME]: daexAppsBridgeServer(args.cliCommand, bridgeScope) }
     : resolved.servers;
-  return { servers, missing: resolved.missing, unsupported, withheld: resolved.withheld };
+  const ownKeyed = deliverable.filter((server) => mcpOwnAuthHeaderHeld(server, args.readSecret)).map((server) => server.name);
+  return { servers, missing: resolved.missing, unsupported, withheld: resolved.withheld, ownKeyed };
 }
 
 /**

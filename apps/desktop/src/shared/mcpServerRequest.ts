@@ -119,6 +119,12 @@ export type McpRegistryChatStatus = {
   changed?: string[];
   /** Servers it started with that are no longer on for it (removed or turned off). Absent from an older brain. */
   removed?: string[];
+  /**
+   * Registry servers this chat needs a sign-in for: held back from it for
+   * want of one, or turned away by the server mid-chat (a tool call that came
+   * back 401). The chat offers DAEX's own Sign in. Absent from an older brain.
+   */
+  needsSignIn?: string[];
 };
 
 export function mcpServerSecretQuestionId(field: McpSecretField, name: string): string {

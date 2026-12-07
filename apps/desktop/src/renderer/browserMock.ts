@@ -100,7 +100,7 @@ import { chatLaunchAlreadyStartedMessage, createChatLaunchSnapshot, toQueuedMess
 // same source the host stamps onto every snapshot.
 import { usageProviderAccountUrl } from "../shared/types/usage";
 import { remoteProjectBindingKey } from "../shared/projectIdentity";
-import { mcpSecretVaultKey, mcpSecretVaultKeyPrefix } from "../shared/mcpRegistry";
+import { isMcpAuthHeaderName, mcpSecretVaultKey, mcpSecretVaultKeyPrefix } from "../shared/mcpRegistry";
 import type { ComposioConnectionRecord } from "../shared/composioConnections";
 import {
   CHAT_MENTION_KINDS,
@@ -7797,6 +7797,18 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
                 state: signedIn.has(server.name) ? "valid" as const : "needed" as const,
                 expiresAt: signedIn.get(server.name) ?? null,
               })),
+          },
+        }),
+        // A server signed in, or holding a value of its own, connects; any
+        // other asks for a sign-in, as `check` says.
+        connections: async (args: { names: string[] }) => ({
+          ok: true as const,
+          value: {
+            repaired: [],
+            connections: args.names.map((name) => (signedIn.has(name) || [...held].some((key) =>
+              key.startsWith(`${mcpSecretVaultKeyPrefix(name)}header/`) && isMcpAuthHeaderName(key.slice(`${mcpSecretVaultKeyPrefix(name)}header/`.length)))
+              ? { server: name, state: "connected" as const, transport: "http" as const, toolCount: 12, signInOffered: false, toolsNeedingSignIn: null, turnedAway: false, checkedAt: new Date().toISOString() }
+              : { server: name, state: "needs-sign-in" as const, transport: "http" as const, checkedAt: new Date().toISOString() })),
           },
         }),
         signIn: async (args: { server: { name: string } }) => {

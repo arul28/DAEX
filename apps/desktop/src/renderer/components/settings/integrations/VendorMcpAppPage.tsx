@@ -39,7 +39,9 @@ import { Banner } from "../../ui/notice";
 import { ModernRow, ModernRows, ModernSection } from "../primitives";
 import { SolidLogo } from "../providers/ProviderHero";
 import { mcpCatalogueBrand } from "../mcp/mcpCatalogueBrand";
-import { missingMcpSecrets, type McpRegistryApi, type McpSecretValue } from "../mcp/useMcpRegistry";
+import { useMcpSignIn } from "../mcp/mcpSignIn";
+import type { McpRegistryApi, McpSecretValue } from "../mcp/useMcpRegistry";
+import { mcpServerStatus, mcpServerStatusView, mcpStatusWantsSignIn } from "../mcp/mcpServerStatus";
 import type { IntegrationScopesState } from "./useIntegrationScopes";
 import {
   IntegrationAccountHeader,
@@ -64,7 +66,8 @@ function VendorAccountCard({
 }) {
   const [label, setLabel] = useState(server.label || (server.name === entry.id ? entry.name : server.name));
   const [busy, setBusy] = useState(false);
-  const [signingIn, setSigningIn] = useState(false);
+  const { signingIn: signingInName, signIn: signInWithToast } = useMcpSignIn({ signIn: registry.signIn });
+  const signingIn = signingInName === server.name;
 
   useEffect(() => {
     setLabel(server.label || (server.name === entry.id ? entry.name : server.name));
@@ -72,20 +75,17 @@ function VendorAccountCard({
 
   const where = normalizeWhereScope(server.where ?? DEFAULT_WHERE_SCOPE);
   const projects = normalizeProjectsScope(server.projects ?? DEFAULT_PROJECTS_SCOPE);
-  const signIn = registry.check?.signIns.get(server.name) ?? null;
-  const heldKeys = registry.check?.heldSecretKeys;
-  const missing = heldKeys ? missingMcpSecrets(server, heldKeys) : [];
-  const missingCmd = server.transport === "stdio" && registry.check?.missingCommands.has(server.name);
 
+  // "Connected" only after a real handshake (`mcpServerStatus`); a command server is "On".
+  const status = mcpServerStatus(server, registry);
+  const wantsSignIn = mcpStatusWantsSignIn(status);
   const statusView = useMemo((): { tone: IntegrationStatusTone; text: string } => {
     if (!server.enabled) return { tone: "warn", text: "Turned off" };
     if (signingIn) return { tone: "checking", text: "Waiting for sign-in…" };
-    if (signIn?.state === "expired") return { tone: "warn", text: "Sign-in expired" };
-    if (signIn?.state === "needed") return { tone: "warn", text: "Sign in required" };
-    if (missing.length > 0) return { tone: "warn", text: "Missing key" };
-    if (missingCmd) return { tone: "warn", text: "Command not found" };
-    return { tone: "ok", text: isWeb ? "On your computers" : "Connected" };
-  }, [isWeb, missing.length, missingCmd, server.enabled, signIn?.state, signingIn]);
+    if (isWeb) return { tone: "neutral", text: "On your computers" };
+    const view = mcpServerStatusView(status);
+    return { tone: status.kind === "checking" ? "checking" : view.tone, text: view.detail ? `${view.label}: ${view.detail}` : view.label };
+  }, [isWeb, server.enabled, signingIn, status]);
 
   const savePatch = async (patch: Partial<McpRegistryServer>, notifyScope = false) => {
     setBusy(true);
@@ -111,18 +111,6 @@ function VendorAccountCard({
     const current = server.label || (server.name === entry.id ? entry.name : server.name);
     if (!trimmed || trimmed === current) return;
     void savePatch({ label: trimmed });
-  };
-
-  const handleSignIn = async () => {
-    setSigningIn(true);
-    try {
-      const res = await registry.signIn(server);
-      if (!res.ok && !res.cancelled) {
-        showToast({ tone: "error", title: `${entry.name} sign-in failed`, message: res.message });
-      }
-    } finally {
-      setSigningIn(false);
-    }
   };
 
   const handleDisconnect = async () => {
@@ -157,15 +145,26 @@ function VendorAccountCard({
         statusHint={server.name !== entry.id ? server.name : null}
         actions={(
           <>
-            {!isWeb && entry.auth === "oauth" && (signIn?.state === "needed" || signIn?.state === "expired") ? (
+            {!isWeb && server.enabled && wantsSignIn ? (
               <Button
                 size="sm"
                 variant="outline"
                 casing="sentence"
                 disabled={busy || signingIn}
-                onClick={() => void handleSignIn()}
+                onClick={() => void signInWithToast(server)}
               >
-                {signingIn ? "Signing in…" : signIn.state === "expired" ? "Sign in again" : "Sign in"}
+                {signingIn ? "Signing in…" : status.kind === "sign-in-expired" ? "Sign in again" : "Sign in"}
+              </Button>
+            ) : null}
+            {!isWeb && server.enabled && server.transport !== "stdio" && (status.kind === "failed" || status.kind === "connected") ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                casing="sentence"
+                disabled={busy}
+                onClick={() => void registry.recheck(server.name)}
+              >
+                {status.kind === "failed" ? "Retry" : "Check again"}
               </Button>
             ) : null}
             {!isWeb ? (

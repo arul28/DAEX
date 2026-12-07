@@ -35,6 +35,8 @@ async function bodyOf(request: IncomingMessage): Promise<string> {
 
 type FakeOAuthOptions = {
   probeStatus?: number;
+  /** False: no protected-resource metadata at the well-known URL. */
+  publishesMetadata?: boolean;
   authorizationServer?: string;
   registration?: boolean;
   /** The `resource` the protected-resource metadata claims; defaults to the MCP URL. */
@@ -73,7 +75,7 @@ async function startOAuthServer(options: FakeOAuthOptions = {}): Promise<FakeOAu
       } else response.writeHead(options.probeStatus ?? 200).end();
       return;
     }
-    if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+    if (url.pathname === "/.well-known/oauth-protected-resource/mcp" && options.publishesMetadata !== false) {
       hit(url.pathname);
       await options.holdResourceMetadata?.promise;
       response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
@@ -189,8 +191,13 @@ function tokenFor(url: string, patch: Partial<McpOAuthToken> = {}): McpOAuthToke
 }
 
 describe("MCP OAuth sign-in", () => {
-  it("discovers, registers, completes PKCE and closes its loopback listener", async () => {
-    const fake = await fakeServer();
+  it.each<[string, FakeOAuthOptions]>([
+    ["a server that asks for a sign-in", {}],
+    // Product Hunt's shape: `initialize` and `tools/list` need no sign-in, and
+    // the server publishes the sign-in its tools need in its metadata.
+    ["an open server that publishes a sign-in it offers", { probeStatus: 200 }],
+  ])("discovers, registers, completes PKCE and closes its loopback listener: %s", async (_label, options) => {
+    const fake = await fakeServer(options);
     const before = Date.now();
     let authorizeUrl = "";
     const signIns = createMcpOAuthSignIns({
@@ -207,6 +214,7 @@ describe("MCP OAuth sign-in", () => {
     expect(request.get("code")).toBe("auth-code");
     expect(createHash("sha256").update(verifier).digest("base64url")).toBe(authorize.searchParams.get("code_challenge"));
     expect(request.get("resource")).toBe(fake.mcpUrl);
+    expect(fake.registrations).toHaveLength(1);
     expect(new URL(fake.registrations[0]!.redirect_uris instanceof Array ? String((fake.registrations[0]!.redirect_uris as string[])[0]) : "").toString())
       .toBe(authorize.searchParams.get("redirect_uri"));
     await expect(fetch(authorize.searchParams.get("redirect_uri")!)).rejects.toThrow();
@@ -314,7 +322,7 @@ describe("MCP OAuth sign-in", () => {
   });
 
   it.each([
-    ["open server", { probeStatus: 200 } as FakeOAuthOptions],
+    ["open server that offers no sign-in", { probeStatus: 200, publishesMetadata: false } as FakeOAuthOptions],
     ["server without dynamic registration", { registration: false } as FakeOAuthOptions],
     ["metadata naming another server's resource", { resource: "https://other.example/mcp" } as FakeOAuthOptions],
   ])("does not open a browser for an unsupported flow: %s", async (_label, options) => {

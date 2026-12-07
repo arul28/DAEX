@@ -735,6 +735,7 @@ import type {
   AccountSettingsPullState,
   AccountSettingsResult,
   McpRegistryCheck,
+  McpRegistryConnections,
   McpRegistryContext,
   McpRegistryImportResult,
   McpRegistryResult,
@@ -15836,6 +15837,9 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.mcpRegistryContext, args),
     check: (args: { servers: McpRegistryServer[] }): Promise<McpRegistryResult<McpRegistryCheck>> =>
       ipcRenderer.invoke(IPC.mcpRegistryCheck, args),
+    /** A real handshake with each HTTP / SSE server that is on; `force` skips the five-minute reuse. */
+    connections: (args: { names: string[]; force?: boolean }): Promise<McpRegistryResult<McpRegistryConnections>> =>
+      ipcRenderer.invoke(IPC.mcpRegistryConnections, args),
     setSecret: (args: McpRegistrySecretRef & { value: string }): Promise<McpRegistryResult<null>> =>
       ipcRenderer.invoke(IPC.mcpRegistrySetSecret, args),
     removeSecret: (args: McpRegistrySecretRef): Promise<McpRegistryResult<null>> =>

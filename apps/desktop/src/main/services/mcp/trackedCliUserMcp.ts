@@ -43,7 +43,7 @@ import { captureError } from "../../../shared/sentry/capture";
 import type { AntigravityWorkspaceMcpResult } from "./antigravityWorkspaceMcp";
 import { syncLaneMcpFile, type LaneMcpFileProvider, type LaneMcpFileResult } from "./laneMcpConfigFile";
 import { isRecord } from "./mcpProviderConfigScan";
-import { resolveClaudeUserServers, resolveCodexUserServers } from "./mcpUserServersForLaunch";
+import { mergeClaudeLaunchServers, resolveClaudeUserServers, resolveCodexUserServers } from "./mcpUserServersForLaunch";
 import { sharedNpxDirectLauncher } from "./npxDirectLaunch";
 import { isPathEnvKey } from "./pathEnvKey";
 
@@ -304,14 +304,15 @@ export async function resolveTrackedCliUserMcp(args: {
       const safe = Object.fromEntries(Object.entries(merged).filter(([, entry]) => !codexEntryCarriesSecret(entry)));
       return Object.keys(safe).length ? { codex: safe } : null;
     }
-    const userServers = await resolveClaudeUserServers(launcher, {
+    const registry = Object.fromEntries(Object.entries(launchRegistry()).map(([name, server]) => [name, claudeFileServer(server)]));
+    const user = await resolveClaudeUserServers(launcher, {
       env,
       cwd,
       projectRoots: projectRoot ? [projectRoot] : [],
       settingSources: ["user", "local"],
+      launchServers: registry,
     });
-    const registry = Object.fromEntries(Object.entries(launchRegistry()).map(([name, server]) => [name, claudeFileServer(server)]));
-    const servers = { ...userServers, ...registry };
+    const servers = mergeClaudeLaunchServers(registry, user);
     return Object.keys(servers).length ? { claudeConfigPath: writeClaudeMcpConfigFile(servers) } : null;
   } catch (error) {
     // The CLI still starts with the servers its own config gives it.

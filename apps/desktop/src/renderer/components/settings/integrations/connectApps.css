@@ -171,6 +171,16 @@
   cursor: pointer;
 }
 .ade-ca-row:hover:not(:disabled) { background: color-mix(in srgb, var(--color-fg) 5%, transparent); }
+
+/* One grid cell: the row, and beside it a Sign in button when the app wants one. */
+.ade-ca-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ade-ca-cell > .ade-ca-row { flex: 1 1 auto; }
+.ade-ca-cell > .ade-modern-btn { flex: none; margin-right: 12px; white-space: nowrap; }
 .ade-ca-row:disabled { opacity: 0.5; cursor: default; }
 
 .ade-ca-row-text {
