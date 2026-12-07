@@ -12417,12 +12417,15 @@ describe("Pricing v3's ad price", () => {
     });
 
     it("stopped turns require server-verified 2-minute age; peer chats and first-turn launches pass while subagents stay blocked; recently ended Cloud iPhone chats keep reply ads without opening dead-phone cheese", async () => {
-      // Stopped turn anti-cheese: < 2 min rejected even if client sets stopped: true, AND stopping at 30s then opening at 150s is rejected using server-recorded upload time.
+      // Stopped turn anti-cheese: < 2 min rejected even if client sets stopped: true, AND stopping at 30s then opening at 150s returns retryable `unavailable` with zero ad/proof (never permanently poisoning a genuine long turn whose stop upload lands slightly later).
       const stopStart = clock;
       await sendAsk({ turnId: "t-stop-short" });
       harness.exec("update cloud_chat_copies set updated_at = ?, last_activity_at = ? where user_id = ? and chat_id = 'chat-1'", stopStart + 30_000, stopStart + 30_000, OWNER);
       clock = stopStart + 150_000;
-      expect((await ask({ turnId: "t-stop-short", stopped: true })).reason).toBe("no_turn");
+      const shortStopped = await ask({ turnId: "t-stop-short", stopped: true });
+      expect(shortStopped.ad).toBeNull();
+      expect(shortStopped.reason).toBe("unavailable");
+      expect(harness.rows("select turn_id from cloud_ad_proofs where user_id = ? and turn_id = 't-stop-short'", OWNER)).toEqual([]);
 
       // Genuine >= 2 min stopped turn whose server-recorded stop upload landed at >= 2 min passes.
       const longStart = clock;

@@ -71,24 +71,23 @@ export type StoredTurn = {
   prefetchTargets?: PrefetchTargets;
   /** True when the row has not been claimed by any surface yet (`shown_by === ''`). */
   firstShow?: boolean;
+  /** True when another surface already claimed this prefetched card (`shown_by` belongs to another placement). */
+  shownElsewhere?: boolean;
 };
 
 /**
  * The reply's saved answer, for a reader asking in `placementId` (and its
  * `format`). A card asked for another placement (the reply opened on another
  * surface) is this reader's only while no surface showed it (`shown_by` '':
- * `markTurnShown`) and only in a compatible format (inline stays inline; card
- * formats `below_reply` and `above_prompt` share the same text lengths), and
- * comes without Gravity's design, which was drawn for the asker's renderer:
- * the card is DAEX's own, with the same tracked links, which count for the
- * placement it was asked in. An unshown prefetched row in an incompatible
- * format (`inline` vs card) reports `replace_prefetch` so a visible request
- * can replace it cleanly instead of caching a terminal `no_fill`. A card shown
- * on another placement is no card here, whatever placement asked for it. A row
- * saved before `shown_by` was (null) is its own placement's only, as is a
- * reply's no card. A request still out, or the send's no card, reads the same
- * from any placement: the send's no card may be asked about once more, for the
- * asker's own placement.
+ * `markTurnShown`) or this placement already owns it (`shown_by === placementId`),
+ * and only in a compatible format (card formats `below_reply` <-> `above_prompt`,
+ * or an `inline` card falling back to `below_reply` when no reply host exists),
+ * without Gravity's design (drawn for the original placement). An unshown
+ * prefetched card in an incompatible format (`below_reply`/`above_prompt` read
+ * by `inline`) reports `replace_prefetch` so a visible request can replace it
+ * cleanly instead of caching terminal `no_fill`. A card shown on another
+ * placement is no card here (preserving prefetch metadata so the non-owning
+ * surface never writes a proof or meter reset for it).
  */
 export async function readTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, placementId: string, format: CloudSponsoredFormat, now: number): Promise<StoredTurn | null> {
   const row = await env.DB.prepare("select ad_json, reason, created_at, placement_id, format, shown_by from cloud_sponsored_turns where user_id = ? and chat_id = ? and turn_id = ?")
@@ -103,17 +102,26 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
   if (!row.ad_json) {
     return { answer: here ? { ad: null, reason: (row.reason || "no_fill") as CloudSponsoredNoAdReason } : noFill, state: "answer", claimedAt };
   }
-  // Shown on another surface: seen once already.
-  if (row.shown_by && row.shown_by !== placementId) return { answer: noFill, state: "answer", claimedAt };
   const { prefetched, prefetchTargets } = decodePrefetchReason(row.reason);
+  const prefetchMeta = prefetched ? { prefetched: true as const, ...(prefetchTargets ? { prefetchTargets } : {}) } : {};
+  // Shown on another surface: seen once already (preserve prefetch classification so non-owners skip proof/meter effects).
+  if (row.shown_by && row.shown_by !== placementId) {
+    return { answer: noFill, state: "answer", claimedAt, ...prefetchMeta, ...(prefetched ? { shownElsewhere: true as const } : {}) };
+  }
   const rowFormat = (row.format ?? "below_reply") as CloudSponsoredFormat;
   const sameFormat = rowFormat === format;
   const cardCompatible = rowFormat !== "inline" && format !== "inline";
+  // An inline card already satisfies the stricter inline copy length limit, so falling back to plain below_reply when no reply host exists keeps the saved card.
+  const inlineToBelowReply = rowFormat === "inline" && format === "below_reply";
   const elsewhere = !here;
+  const unshown = row.shown_by === "";
+  const claimedHere = row.shown_by === placementId;
   if (elsewhere && row.shown_by == null) return { answer: noFill, state: "answer", claimedAt };
   if (!sameFormat) {
-    if (prefetched && row.shown_by === "") {
-      if (!cardCompatible) return { answer: noFill, state: "replace_prefetch", claimedAt };
+    if (cardCompatible || inlineToBelowReply) {
+      if (!unshown && !claimedHere && elsewhere) return { answer: noFill, state: "answer", claimedAt };
+    } else if (prefetched && unshown) {
+      return { answer: noFill, state: "replace_prefetch", claimedAt };
     } else if (elsewhere) {
       return { answer: noFill, state: "answer", claimedAt };
     }
@@ -125,8 +133,7 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
     reportCloudFailure("cloud.sponsored.turn_unreadable", {});
     return { answer: noFill, state: "answer", claimedAt };
   }
-  const prefetchMeta = prefetched ? { prefetched: true as const, ...(prefetchTargets ? { prefetchTargets } : {}) } : {};
-  const firstShow = row.shown_by === "";
+  const firstShow = unshown;
   if (!elsewhere && sameFormat) return { answer: { ad }, state: "answer", claimedAt, firstShow, ...prefetchMeta };
   const { gravity: _design, ...plain } = ad;
   return { answer: { ad: plain }, state: "answer", claimedAt, firstShow, ...prefetchMeta };
@@ -296,20 +303,26 @@ export async function claimPrefetchedLatest(
   placementId: string,
   format: CloudSponsoredFormat,
   now: number,
-  { replaceSendNoFill = false }: { replaceSendNoFill?: boolean } = {},
+  { replaceSendNoFill = false, sendAt = null }: { replaceSendNoFill?: boolean; sendAt?: number | null } = {},
 ): Promise<StoredTurn | null> {
   if (turnId === PREFETCH_LATEST_TURN_ID) return null;
   const formatMatchSql = "(coalesce(format, 'below_reply') = ? or (? <> 'inline' and coalesce(format, 'below_reply') <> 'inline'))";
+  // Never promote an older reply's `prefetch:latest` onto a newer reply whose send happened after `prefetch:latest` was created.
+  const minCreatedAt = Math.max(now - TURN_TTL_MS, sendAt ?? 0);
+  const notOlderThanAskSql = "not exists (select 1 from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id = ? and kind = 'reply' and at > cloud_sponsored_turns.created_at)";
+  const askTurnId = `ask:${turnId}`;
   const promoteStmt = env.DB.prepare(`
     update cloud_sponsored_turns set turn_id = ?
     where user_id = ? and chat_id = ? and turn_id = ?
       and ad_json is not null and ${IS_PREFETCHED_SQL} and shown_by = '' and hidden_at is null
       and created_at >= ? and ${formatMatchSql}
+      and ${notOlderThanAskSql}
       and not exists (select 1 from cloud_sponsored_turns where user_id = ? and chat_id = ? and turn_id = ?)
   `).bind(
     turnId,
     userId, chatId, PREFETCH_LATEST_TURN_ID,
-    now - TURN_TTL_MS, format, format,
+    minCreatedAt, format, format,
+    userId, chatId, askTurnId,
     userId, chatId, turnId,
   );
   let changes = 0;
@@ -318,14 +331,15 @@ export async function claimPrefetchedLatest(
       delete from cloud_sponsored_turns
       where user_id = ? and chat_id = ? and turn_id = ? and ad_json is null and reason = ?
         and exists (
-          select 1 from cloud_sponsored_turns
-          where user_id = ? and chat_id = ? and turn_id = ?
-            and ad_json is not null and ${IS_PREFETCHED_SQL} and shown_by = '' and hidden_at is null
-            and created_at >= ? and ${formatMatchSql}
+          select 1 from cloud_sponsored_turns as p
+          where p.user_id = ? and p.chat_id = ? and p.turn_id = ?
+            and p.ad_json is not null and ${IS_PREFETCHED_SQL.replace(/reason/g, "p.reason")} and p.shown_by = '' and p.hidden_at is null
+            and p.created_at >= ? and p.created_at >= cloud_sponsored_turns.created_at
+            and (coalesce(p.format, 'below_reply') = ? or (? <> 'inline' and coalesce(p.format, 'below_reply') <> 'inline'))
         )
     `).bind(
       userId, chatId, turnId, SEND_NO_FILL,
-      userId, chatId, PREFETCH_LATEST_TURN_ID, now - TURN_TTL_MS, format, format,
+      userId, chatId, PREFETCH_LATEST_TURN_ID, minCreatedAt, format, format,
     );
     const [, promoted] = await env.DB.batch([clearSendNoFillStmt, promoteStmt]);
     changes = promoted?.meta?.changes ?? 0;

@@ -8398,9 +8398,13 @@ export function AgentChatPane({
   // follow the slot.
   const sponsoredSlotHidden = subagentView != null || (isSubagentView && !freeModelChat);
   // Resolve cloud computer id across Work lanes, bare cloud boxes (CTO/Scouts), and scoped personal/bot chats.
-  const boundCloudInstanceId = useAdeCloudInstanceIdForBinding(chatScope ? null : (renderedChatRuntimePin ?? chatRuntimePin ?? projectBinding));
+  // A scoped chat never inherits the project tab's `projectBinding` or `chatCloudLane`.
+  const sponsoredBinding = chatScope
+    ? (renderedChatRuntimePin ?? chatRuntimePin)
+    : (renderedChatRuntimePin ?? chatRuntimePin ?? projectBinding);
+  const boundCloudInstanceId = useAdeCloudInstanceIdForBinding(sponsoredBinding);
   const scopedCloudInstanceId = useAdeCloudInstanceIdForMachine(chatScope?.cloudMachine);
-  const chatCloudInstanceId = chatCloudLane?.instanceId ?? boundCloudInstanceId ?? scopedCloudInstanceId;
+  const chatCloudInstanceId = (chatScope ? null : chatCloudLane?.instanceId) ?? boundCloudInstanceId ?? scopedCloudInstanceId;
   // Pricing v3: the account's cloud iPhone when this chat holds it (the brain
   // that drives it names the chat that started it or made its latest call).
   // `heldPhoneId` is live-only (for `/sent`); `adPhoneId` also remembers a

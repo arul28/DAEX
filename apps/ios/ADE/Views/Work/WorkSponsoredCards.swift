@@ -187,11 +187,9 @@ struct WorkSponsoredReplySlot: View {
   /// The format the card is drawn (and asked) in: the account's, or under
   /// the reply when the chat has no place for it.
   private var shownFormat: CloudSponsoredFormat {
-    // A turn already asked visibly stays in that format, except `.inline` with no reply host falls back to `.belowReply`.
-    if let asked = store.askedFormats[turnKey] {
-      if asked == .inline, inlineHostRowId == nil { return .belowReply }
-      return asked
-    }
+    // A turn already asked visibly stays in that format so `displayAd(for:format:)` stays consistent.
+    // (`sendTurnAdIfNeeded` does not write `askedFormats`, so a stopped `.inline` turn without a reply row falls back to `.belowReply` below.)
+    if let asked = store.askedFormats[turnKey] { return asked }
     switch freeModels?.format ?? sponsored?.format ?? .belowReply {
     case .belowReply: return .belowReply
     case .abovePrompt: return dockAvailable ? .abovePrompt : .belowReply

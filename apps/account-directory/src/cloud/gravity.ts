@@ -11,6 +11,7 @@ import {
   CLOUD_SPONSORED_RENDERERS,
   CLOUD_SPONSORED_SURFACES,
   CLOUD_SPONSORED_TRACKING,
+  SIDEBAR_KEY_PREFIX,
   TIMED_KEY_PREFIX,
   type CloudSponsoredAdAnswer,
   type CloudSponsoredConsent,
@@ -702,11 +703,19 @@ async function ownEligiblePhone(
   return row ? { phoneId: row.phone_id, live: row.state === "live", linked: true } : null;
 }
 
+/** Allow up to 10s of async send-request arrival lag against the client's 2-minute local stopped-turn rule. */
+const STOPPED_SEND_SKEW_MS = 10_000;
+const MIN_STOPPED_TURN_SERVER_MS = MIN_STOPPED_TURN_MS - STOPPED_SEND_SKEW_MS;
+
 /**
- * Whether a stopped/failed turn ran at least `MIN_STOPPED_TURN_MS` by this
- * server's own clock (anti-abuse: never trusts a client-supplied duration, and
- * measures against the server-recorded stop upload rather than the later open
- * time so stopping at 30s and opening at 125s is rejected).
+ * Whether a stopped/failed turn ran at least 2 minutes by this server's own
+ * clock (anti-abuse: never trusts a client-supplied duration, and measures
+ * against the server-recorded stop upload rather than the later open time).
+ * Returns retryable `unavailable` when the turn is old enough on the server
+ * clock (`now - startAt`) but the final stop upload hasn't crossed the
+ * threshold yet (e.g., mid-turn chat rename beat the stop upload), so a valid
+ * long stopped turn is never permanently poisoned while short stopped turns
+ * still get zero card, zero proof, and zero Gravity calls.
  */
 async function stoppedTurnCheck(
   env: GravityEnv,
@@ -724,7 +733,7 @@ async function stoppedTurnCheck(
   const starts = [startRow?.ask_at, startRow?.turn_at].filter((v): v is number => typeof v === "number" && Number.isFinite(v));
   if (starts.length === 0) return "no_turn";
   const startAt = Math.min(...starts);
-  if (now - startAt < MIN_STOPPED_TURN_MS) return "no_turn";
+  if (now - startAt < MIN_STOPPED_TURN_SERVER_MS) return "no_turn";
 
   if (targets.instanceId) {
     const copy = await env.DB.prepare(`
@@ -733,15 +742,14 @@ async function stoppedTurnCheck(
       order by updated_at desc limit 1
     `).bind(userId, chatId, targets.instanceId).first<{ updated_at: number; last_activity_at: number | null }>();
     // The cloud computer uploads a part right after the turn stops (`cloudChatUploader.ts`):
-    // wait until that server-recorded terminal upload lands rather than trusting open time.
+    // return retryable `unavailable` until a server-recorded stop upload proves >= threshold
+    // (never permanently reject with `no_turn` if an earlier mid-turn rename uploaded first).
     if (!copy || copy.updated_at < startAt) return "unavailable";
     let endAt = Math.min(now, copy.updated_at);
-    // Clamp downward only when the computer's own activity timestamp is earlier than `updated_at`
-    // (e.g. a later metadata rename refreshed `updated_at` without new turn activity).
     if (copy.last_activity_at != null && copy.last_activity_at >= startAt && copy.last_activity_at < endAt) {
       endAt = copy.last_activity_at;
     }
-    return endAt - startAt >= MIN_STOPPED_TURN_MS ? "ok" : "no_turn";
+    return endAt - startAt >= MIN_STOPPED_TURN_SERVER_MS ? "ok" : "unavailable";
   }
 
   if (targets.phoneId) {
@@ -751,7 +759,7 @@ async function stoppedTurnCheck(
     if (!phone) return "no_turn";
     if (phone.ended_at != null) {
       if (phone.ended_at < startAt) return "no_turn";
-      return Math.min(now, phone.ended_at) - startAt >= MIN_STOPPED_TURN_MS ? "ok" : "no_turn";
+      return Math.min(now, phone.ended_at) - startAt >= MIN_STOPPED_TURN_SERVER_MS ? "ok" : "no_turn";
     }
     return phone.state === "live" ? "ok" : "no_turn";
   }
@@ -1005,9 +1013,9 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   const device = readDevice(body.device);
   if (!chatId || !ROW_ID.test(chatId) || !turnId || !ROW_ID.test(turnId) || !device) return badRequest("Name the chat, its reply and the device.");
   const none = (reason: CloudSponsoredNoAdReason, more: Omit<CloudSponsoredAdAnswer, "ad" | "reason"> = {}) => json({ ad: null, reason, ...more } satisfies CloudSponsoredAdAnswer);
-  // A turn id under a prefix of the rows this server writes itself (`ask:`, `fmr:`, a message's `msg:`, the rest):
+  // A turn id under a prefix of the rows this server writes itself (`ask:`, `fmr:`, `msg:`, `prefetch:`, `sidebar:`, the rest):
   // no card, nothing counted, on every ask and whatever the settings, so no reply's proof is read as one of them.
-  if (isServerRowId(turnId) || turnId.toLowerCase().startsWith("prefetch:")) return none("no_fill");
+  if (isServerRowId(turnId) || turnId.toLowerCase().startsWith("prefetch:") || turnId.toLowerCase().startsWith(SIDEBAR_KEY_PREFIX)) return none("no_fill");
   // Sent with the turn's message, before the reply (see above): the request to Gravity, never a proof.
   const atSend = body.phase === "send";
   // Quiet background pre-fetch when a turn ends or recent unread chats warm up: caches the ad without
@@ -1317,10 +1325,11 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   }
   // Visible reply open: if an unread-chat background warm-up (`prefetch:latest`) already fetched a card for
   // this chat before the transcript was opened, promote it atomically onto `turnId` (including over a send's
-  // `no_fill_send` row) so opening serves the warmed card with zero second Gravity call.
+  // `no_fill_send` row when warmed no earlier than that send) so opening serves the warmed card with zero second Gravity call.
   if (!atSend && !isPrefetch && (!stored || stored.state === "send_no_fill")) {
     const promoted = await claimPrefetchedLatest(env, userId, chatId, turnId, placementId, format, now, {
       replaceSendNoFill: stored?.state === "send_no_fill",
+      sendAt: stored?.state === "send_no_fill" ? stored.claimedAt : null,
     });
     if (promoted) stored = promoted;
   }
@@ -1361,7 +1370,16 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     const taken = await takeRetry(stored);
     if ("late" in taken) return none("unavailable");
     if ("took" in taken) ({ took: retryAt, over: tookOver, sendAt } = taken);
-    else stored = taken.found;
+    else {
+      stored = taken.found;
+      // If a competing quiet prefetch failed and restored `send_no_fill` while we waited, retry once on this visible request.
+      if (!isPrefetch && stored?.state === "send_no_fill" && mayRetry(stored)) {
+        const retried = await takeRetry(stored);
+        if ("late" in retried) return none("unavailable");
+        if ("took" in retried) ({ took: retryAt, over: tookOver, sendAt } = retried);
+        else stored = retried.found;
+      }
+    }
   }
   // Still out after the wait: no card yet, and the app asks on its next look (`unavailable` is never kept).
   if (retryAt == null && !atSend && stored && (stored.state === "pending" || (stored.state === "retrying" && Date.now() - stored.claimedAt <= STALE_CLAIM_MS))) {
@@ -1394,6 +1412,10 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   const keptOf = async (found: StoredTurn | null) => {
     if (!found || found.state === "pending" || (found.state === "retrying" && Date.now() - found.claimedAt <= STALE_CLAIM_MS)) return none("unavailable");
     if (found.state === "replace_prefetch") return none("no_fill");
+    // A restored `send_no_fill` on a visible request is retryable on the next look, never terminal `no_fill`.
+    if (!atSend && !isPrefetch && found.state === "send_no_fill") return none("unavailable");
+    // Another placement already owns this prefetched card: skip proof, meter, and Small look so the owner keeps its targets and single proof.
+    if (found.shownElsewhere) return none("no_fill");
     // Filled prefetched reply: claim `markTurnShown` FIRST so no proof, Free Models meter reset, or Small look
     // commits if the claim fails or another surface already showed the card.
     if (found.state === "answer" && found.prefetched && found.answer.ad) {
@@ -1423,12 +1445,38 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     if (!(await claimTurn(env, userId, chatId, storedTurnId, format, placementId, firstAt))) {
       // Another ask claimed the turn between the read above and this claim (the send's, or another
       // screen's): its answer, once in. After a send's no card, the reply's end asks once more, as above.
-      const found = await whenAnswered();
-      if (!found || !mayRetry(found)) return keptOf(found);
-      const taken = await takeRetry(found);
-      if ("late" in taken) return none("unavailable");
-      if (!("took" in taken)) return keptOf(taken.found);
-      ({ took: retryAt, over: tookOver, sendAt } = taken);
+      let found = await whenAnswered();
+      // If a card-format prefetch won the race against a visible inline request, atomically replace it if time remains.
+      if (!atSend && !isPrefetch && found?.state === "replace_prefetch") {
+        if (late()) return none("unavailable");
+        if (await releaseIncompatiblePrefetch(env, userId, chatId, turnId, found.claimedAt)) {
+          firstAt = Date.now();
+          if (await claimTurn(env, userId, chatId, storedTurnId, format, placementId, firstAt)) {
+            found = null;
+          } else {
+            found = await whenAnswered();
+          }
+        } else {
+          found = await readTurn(env, userId, chatId, storedTurnId, placementId, format, now);
+        }
+      }
+      if (found) {
+        if (!mayRetry(found)) return keptOf(found);
+        const taken = await takeRetry(found);
+        if ("late" in taken) return none("unavailable");
+        if (!("took" in taken)) {
+          if (!isPrefetch && taken.found?.state === "send_no_fill" && mayRetry(taken.found)) {
+            const retried = await takeRetry(taken.found);
+            if ("late" in retried) return none("unavailable");
+            if ("took" in retried) ({ took: retryAt, over: tookOver, sendAt } = retried);
+            else return keptOf(retried.found);
+          } else {
+            return keptOf(taken.found);
+          }
+        } else {
+          ({ took: retryAt, over: tookOver, sendAt } = taken);
+        }
+      }
     }
   }
   const retry = retryAt != null;
@@ -1443,6 +1491,16 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
    * only when nothing of the turn did (`meterStartsOver`).
    */
   const cardRequest = !retry || tookOver;
+  // Reserve the last 20% of daily retry quota strictly for visible retries so quiet background prefetches cannot exhaust it.
+  if (isPrefetch && retry && !tookOver) {
+    const retryKind = free ? "free_model_ad_retry" : "ad_retry";
+    const used = await env.DB.prepare("select count from cloud_sponsored_days where day = ? and user_id = ? and kind = ?")
+      .bind(utcDay(now), userId, DAILY_REQUESTS[retryKind].kind).first<{ count: number }>();
+    if ((used?.count ?? 0) >= Math.floor(DAILY_REQUESTS[retryKind].limit * 0.8)) {
+      if (sendAt != null) await restoreSendNoFill(env, userId, chatId, storedTurnId, claimedAt, sendAt);
+      return none("limit");
+    }
+  }
   // The second request counts under its own kind (`ad_retry`): refused, the send's no card stands as the turn's.
   if (!(await reserveRequest(env, now, userId, retry ? (free ? "free_model_ad_retry" : "ad_retry") : free ? "free_model_ad" : "ad", live))) {
     // A card request the limit refused counts as one only a day's first requests' worth of times (`DAILY_LIMITED`).

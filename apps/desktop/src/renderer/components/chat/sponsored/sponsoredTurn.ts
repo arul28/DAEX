@@ -214,6 +214,7 @@ export function lastFinishedTurn(
   for (let index = doneIndex - 1; index >= 0; index -= 1) {
     const envelope = events[index]!;
     const event = envelope.event;
+    if (event.type === "done") break;
     if (event.type === "user_message") {
       if (!reachesModel(event)) continue;
       request = event.displayText ?? event.text;

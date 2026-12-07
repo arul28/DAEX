@@ -17,6 +17,7 @@ private final class WorkSponsoredDockLiveContext {
   var waitingOnPerson = false
   var isRoutedParent = false
   var hasPrimaryCard = false
+  var primaryReplyPending = false
   var freeModels: CloudFreeModelsState?
 }
 
@@ -155,7 +156,8 @@ struct WorkSponsoredDockSlot: View {
     let routed = shownRouted
     let wanted = wanted
     let testFlag = workSponsoredTest(freeModels: freeModels, account: accountStore)
-    let _ = syncLiveContext(hasPrimaryCard: timed != nil || reply != nil)
+    let primaryReplyPending = wanted && turnKey.map { !store.hasConfirmedTurn($0) } == true
+    let _ = syncLiveContext(hasPrimaryCard: timed != nil || reply != nil, primaryReplyPending: primaryReplyPending)
     VStack(spacing: 0) {
       if let timed, store.placeFree(forChat: sessionId) {
         dockCardView(
@@ -260,7 +262,7 @@ struct WorkSponsoredDockSlot: View {
     .transition(.opacity)
   }
 
-  private func syncLiveContext(hasPrimaryCard: Bool) {
+  private func syncLiveContext(hasPrimaryCard: Bool, primaryReplyPending: Bool) {
     liveContext.instanceId = instanceId
     liveContext.events = events
     liveContext.turn = turn
@@ -269,6 +271,7 @@ struct WorkSponsoredDockSlot: View {
     liveContext.waitingOnPerson = waitingOnPerson
     liveContext.isRoutedParent = isRoutedParent
     liveContext.hasPrimaryCard = hasPrimaryCard
+    liveContext.primaryReplyPending = primaryReplyPending
     liveContext.freeModels = freeModels
   }
 
@@ -365,8 +368,9 @@ struct WorkSponsoredDockSlot: View {
         waitSec = 30
         continue
       }
-      // Match the exact renderer gate so we never request/prove a routed card while a primary card holds this chat's dock.
+      // Match the exact renderer gate so we never request/prove a routed card while a primary card holds or is pending for this chat's dock.
       guard !liveContext.hasPrimaryCard,
+            !liveContext.primaryReplyPending,
             store.placeFree(forChat: sessionId, yields: true),
             store.holder == nil || store.holder == routedPlaceId else {
         waitSec = 60
@@ -391,6 +395,7 @@ struct WorkSponsoredDockSlot: View {
         if answer.reason == "needs_text" {
           // Re-check primary card gate before the proof-writing context request.
           guard !liveContext.hasPrimaryCard,
+                !liveContext.primaryReplyPending,
                 store.placeFree(forChat: sessionId, yields: true),
                 store.holder == nil || store.holder == routedPlaceId else {
             waitSec = 60

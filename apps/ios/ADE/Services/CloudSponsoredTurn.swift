@@ -267,6 +267,8 @@ func cloudSponsoredLastFinishedTurn(
   var index = doneIndex - 1
   back: while index >= 0 {
     switch events[index].event {
+    case .done:
+      break back
     case .userMessage(let text, _, _, _, let deliveryState, _):
       guard cloudSponsoredReachesModel(deliveryState: deliveryState) else {
         index -= 1
