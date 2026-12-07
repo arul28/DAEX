@@ -495,13 +495,19 @@ struct WorkRootListScreen: View, Equatable {
   // The five row sources. Each write bumps `projectionDataRevision`, which is
   // what the presentation rebuild keys on instead of the arrays themselves.
   @State var sessions: [TerminalSessionSummary] = [] {
-    didSet { projectionDataRevision &+= 1 }
+    didSet {
+      projectionDataRevision &+= 1
+      entityDirectoryInputsRevision &+= 1
+    }
   }
   @State var chatSummaries: [String: AgentChatSessionSummary] = [:] {
     didSet { projectionDataRevision &+= 1 }
   }
   @State var lanes: [LaneSummary] = [] {
-    didSet { projectionDataRevision &+= 1 }
+    didSet {
+      projectionDataRevision &+= 1
+      entityDirectoryInputsRevision &+= 1
+    }
   }
   /// The project's archived lanes. Their chats are kept, and Work files them
   /// under the lane's name rather than as orphaned sessions.
@@ -515,6 +521,10 @@ struct WorkRootListScreen: View, Equatable {
     didSet { projectionDataRevision &+= 1 }
   }
   @State var projectionDataRevision = 0
+  /// Bumps only when `lanes` or `sessions` changes, so `chatSummaries`,
+  /// `pullRequests`, `archivedLanes`, and `optimisticSessions` churn does not
+  /// invoke `WorkThreadEntityDirectory.shared.record`.
+  @State var entityDirectoryInputsRevision = 0
   /// Terminal output revision, mirrored only while a search is typed (output
   /// is searchable). Terminal output streams constantly; nothing else here
   /// cares about it.
@@ -2564,7 +2574,7 @@ struct WorkRootListScreen: View, Equatable {
       }
       // The transcript draws lane and chat chips from these lists, so a lane
       // id an agent prints shows the lane's name, colour and live state.
-      .onChange(of: projectionDataRevision, initial: true) { _, _ in
+      .onChange(of: entityDirectoryInputsRevision, initial: true) { _, _ in
         WorkThreadEntityDirectory.shared.record(lanes: lanes, sessions: sessions)
       }
       .navigationDestination(for: WorkSessionRoute.self) { route in

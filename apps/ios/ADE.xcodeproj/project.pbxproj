@@ -194,6 +194,7 @@
 		E20000000000000000000C25 /* ChatThreadPresentationBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000C25 /* ChatThreadPresentationBuilder.swift */; };
 		E20000000000000000000C26 /* ChatThreadTimelineFold.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000C26 /* ChatThreadTimelineFold.swift */; };
 		D30000000000000000000F72 /* ChatThreadEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D30000000000000000000F62 /* ChatThreadEngineTests.swift */; };
+		D30000000000000000000F73 /* WorkThreadEntityCacheTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D30000000000000000000F63 /* WorkThreadEntityCacheTests.swift */; };
 		28CFE3D489EA1B208D231519 /* SyncService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 66B5024B0A05F3D9754101F1 /* SyncService.swift */; };
 		F10000000000000000000101 /* ChatToolResultCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000102 /* ChatToolResultCache.swift */; };
 		B70000000000000000000002 /* SyncRecoveryPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = B70000000000000000000001 /* SyncRecoveryPolicy.swift */; };
@@ -1066,6 +1067,7 @@
 		D20000000000000000000C25 /* ChatThreadPresentationBuilder.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ChatThreadPresentationBuilder.swift; path = ADE/Services/ChatThread/ChatThreadPresentationBuilder.swift; sourceTree = "<group>"; };
 		D20000000000000000000C26 /* ChatThreadTimelineFold.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ChatThreadTimelineFold.swift; path = ADE/Services/ChatThread/ChatThreadTimelineFold.swift; sourceTree = "<group>"; };
 		D30000000000000000000F62 /* ChatThreadEngineTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ChatThreadEngineTests.swift; path = ADETests/ChatThreadEngineTests.swift; sourceTree = "<group>"; };
+		D30000000000000000000F63 /* WorkThreadEntityCacheTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkThreadEntityCacheTests.swift; path = ADETests/WorkThreadEntityCacheTests.swift; sourceTree = "<group>"; };
 		5EE4D463D21266B62B422D11 /* PRsTabView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = PRsTabView.swift; path = ADE/Views/PRsTabView.swift; sourceTree = "<group>"; };
 		66B5024B0A05F3D9754101F1 /* SyncService.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SyncService.swift; path = ADE/Services/SyncService.swift; sourceTree = "<group>"; };
 		F10000000000000000000102 /* ChatToolResultCache.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ChatToolResultCache.swift; path = ADE/Services/ChatToolResultCache.swift; sourceTree = "<group>"; };
@@ -2164,6 +2166,7 @@
 				D30000000000000000000008 /* PrMergeMergeStateTests.swift */,
 				D30000000000000000000F61 /* ChatLogStoreTests.swift */,
 				D30000000000000000000F62 /* ChatThreadEngineTests.swift */,
+				D30000000000000000000F63 /* WorkThreadEntityCacheTests.swift */,
 				D30000000000000000F60003 /* WorkApprovalTextTests.swift */,
 				D31000000000000000000F21 /* MacDesktopStreamContractTests.swift */,
 				FA000000000000000000C2C2 /* WorkSessionCanonicalStateTests.swift */,
@@ -3047,6 +3050,7 @@
 				D30000000000000000000018 /* PrMergeMergeStateTests.swift in Sources */,
 				D30000000000000000000F71 /* ChatLogStoreTests.swift in Sources */,
 				D30000000000000000000F72 /* ChatThreadEngineTests.swift in Sources */,
+				D30000000000000000000F73 /* WorkThreadEntityCacheTests.swift in Sources */,
 				E30000000000000000F60003 /* WorkApprovalTextTests.swift in Sources */,
 				E10000000000000000000F21 /* MacDesktopStreamContractTests.swift in Sources */,
 				FB000000000000000000C2C2 /* WorkSessionCanonicalStateTests.swift in Sources */,
