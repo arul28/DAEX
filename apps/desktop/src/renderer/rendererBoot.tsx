@@ -19,6 +19,7 @@ import { injectFontFaces } from "./lib/fontFaces";
 import { captureError } from "../shared/sentry/capture";
 import { installAnimationPhaseAlignment } from "./lib/animationPhaseAlignment";
 import { reportRendererMemorySnapshot } from "./lib/rendererMemorySnapshot";
+import { hydrateCloudTranscriptDiskCache } from "./state/cloudTranscriptDiskCache";
 
 // Every boot module has run (imports evaluate before this body).
 markBoot("modules-evaluated");
@@ -217,6 +218,7 @@ createRoot(document.getElementById("root")!).render(
 );
 
 void initPerfRuntime();
+void hydrateCloudTranscriptDiskCache();
 
 // Answer agents' browser commands for the machines this desktop served before
 // it reloaded or updated (`remoteBrowserCallHost`). After launch settles: each

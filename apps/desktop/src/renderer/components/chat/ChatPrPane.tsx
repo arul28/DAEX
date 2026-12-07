@@ -213,10 +213,10 @@ export type ChatPrPaneProps = {
 /** A sleeping computer's PR, read from GitHub by the window's own machine; only actions that touch the lane's files wake it. */
 export const ChatPrPane = React.memo(function ChatPrPane(props: ChatPrPaneProps) {
   const asleep = useCloudComputerAsleep(props.runtimePin ?? null);
-  return asleep ? <ChatPrPaneAsleep {...props} box={asleep} /> : <ChatPrPaneLive {...props} />;
+  return asleep ? <ChatPrPaneAsleep {...props} /> : <ChatPrPaneLive {...props} />;
 });
 
-function ChatPrPaneAsleep({ laneId, branchName, sessionId = null, runtimePin, box }: ChatPrPaneProps & { box: CloudMachine }) {
+function ChatPrPaneAsleep({ laneId, branchName, sessionId = null, runtimePin }: ChatPrPaneProps) {
   const pinMachine = useMachineEntryForBinding(runtimePin ?? null);
   const scope = useChatRuntimeScopeForPin(runtimePin ?? null, laneId);
   const { pullRequests: github, readFailed, retry } = useWindowMachineGithubPrs(!scope.isActiveBinding);
@@ -237,12 +237,6 @@ function ChatPrPaneAsleep({ laneId, branchName, sessionId = null, runtimePin, bo
     : saved.map((pr) => ({ key: pr.githubUrl ?? pr.id, title: pr.title, number: pr.githubPrNumber, url: pr.githubUrl, state: pr.state }));
   return (
     <div className="flex h-full min-h-0 flex-col gap-2 px-3 py-3 text-[13px]">
-      <Banner
-        layout="inline"
-        model={box.os === "mac"
-          ? { id: "chat-pr-asleep", tone: "info", title: "This lane's Mac is stopped", detail: "Actions on its branch need it running." }
-          : { id: "chat-pr-asleep", tone: "info", title: "This lane's computer is asleep", detail: "Actions on its branch need it awake." }}
-      />
       {rows.map((row) => (
         <a key={row.key} href={row.url ?? undefined} target="_blank" rel="noreferrer" className="truncate text-fg underline">
           #{row.number} {row.title} ({row.state})

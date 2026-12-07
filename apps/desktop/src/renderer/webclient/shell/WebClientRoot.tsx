@@ -101,14 +101,16 @@ async function loadAppRoot(
   accountClient: BrowserAccountClient,
   options: { standaloneSettings?: boolean } = {},
 ): Promise<React.ComponentType> {
-  const [, { App }, { RendererErrorBoundary }, { useAppStore }, { WebOwnedLinkBanner }, { WebCloudPlanLink }] = await Promise.all([
+  const [, { App }, { RendererErrorBoundary }, { useAppStore }, { WebOwnedLinkBanner }, { WebCloudPlanLink }, { hydrateCloudTranscriptDiskCache }] = await Promise.all([
     loadAppStylesheet(),
     import("../../components/app/App"),
     import("../../components/app/RendererErrorBoundary"),
     import("../../state/appStore"),
     import("./WebOwnedLinkBanner"),
     import("./WebCloudPlanLink"),
+    import("../../state/cloudTranscriptDiskCache"),
   ]);
+  void hydrateCloudTranscriptDiskCache();
   try {
     useAppStore.getState().applyAutoSizeChatFontOnLargeScreenIfNotOverridden();
   } catch {

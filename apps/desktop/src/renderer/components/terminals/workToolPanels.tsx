@@ -56,6 +56,7 @@ import { macDesktopWebApi } from "../chat/macDesktopWebStream";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { useCloudComputer } from "../remoteTargets/useCloudComputer";
 import { AndroidCloudComputerNotice, cloudComputerWithoutAndroid } from "../android/AndroidCloudComputerNotice";
+import { isCloudChatPin } from "../../state/cloudSavedChats";
 
 /** App Control loads when its tool is first opened; the chat pane shares the chunk. */
 const ChatAppControlPanel = lazy(() => import("../chat/ChatAppControlPanel")
@@ -384,7 +385,7 @@ function WorkTerminalTool({
     return <WorkToolEmptyState title="Start a shell in this lane" />;
   }
   if (pinnedMachineOffline) {
-    return <WorkToolEmptyState title={`${pinnedMachineName} is offline`} />;
+    return <WorkToolEmptyState title={isCloudChatPin(runtimePin) ? "Connecting…" : `${pinnedMachineName} is offline`} />;
   }
   return (
     <ChatTerminalDrawer
@@ -462,7 +463,7 @@ function WorkGitTool({
   const mountScope = useWorkToolMountScope(runtimePin);
   if (!laneId) return <NoLaneEmptyLine />;
   if (pinnedMachineOffline) {
-    return <WorkToolEmptyState title={`${pinnedMachineName} is offline`} />;
+    return <WorkToolEmptyState title={isCloudChatPin(runtimePin) ? "Connecting…" : `${pinnedMachineName} is offline`} />;
   }
   // The pane shows the selected file or commit's diff itself, in place of the
   // file list, so it gets the full height. Wrapping it in an auto-height box

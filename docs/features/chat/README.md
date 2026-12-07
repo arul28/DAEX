@@ -33,7 +33,7 @@ files are listed in the provider docs; renderer chat files in
 | `main/services/chat/chatLaunchService.ts`, `chatLaunchArgs.ts`, `chatLaunchRecords.ts`, `chatLaunchDelivery.ts`, `shared/types/chatLaunch.ts`, `shared/chatLaunch.ts` | Brain-owned new-lane launches. |
 | `main/services/chat/chatLaunchDefaults.ts`, `renderer/components/chat/accountLaunchDefaults.ts` | Launch defaults per machine and per account. |
 | `renderer/components/chat/useAdeCloudDraft.ts`, `AdeCloudComposerParts.tsx`, `renderer/state/cloudAccess.ts` | Run on DAEX Cloud from the composer. |
-| `renderer/state/adeCloudChatQueue.ts`, `renderer/state/cloudSavedChats.ts` | The account's message queue for an asleep or deleted DAEX Cloud chat. |
+| `renderer/state/adeCloudChatQueue.ts`, `renderer/state/cloudSavedChats.ts`, `renderer/state/cloudTranscriptDiskCache.ts`, `renderer/state/cloudTranscriptPrefetch.ts` | The account's message queue, saved-copy reader, and bounded persistent transcript cache for an asleep or remote DAEX Cloud chat. |
 | `main/services/chat/sideChatService.ts`, `shared/sideChat.ts`, `sideChatClaudeCut.ts`, `piForkCut.ts` | Side chats (`/side`). |
 | `main/services/chat/chatProviderFork.ts`, `crossMachineForkTransport.ts`, `codexEphemeralFork.ts`, `shared/crossMachineHandoff.ts` | Native forks and cross-machine fork transport. |
 | `main/services/chat/deletedChats.ts`, `deletedChatFiles.ts`, `deletedChatLocator.ts`, `cliSessionLifecycle.ts`, `cliCrossMachineMove.ts` | Recently deleted chats (DAEX's kept copy under `.ade/cache/deleted-chats/<id>/` for 30 days; where the agent's copy is); tracked agent CLI lifecycle and moves. |

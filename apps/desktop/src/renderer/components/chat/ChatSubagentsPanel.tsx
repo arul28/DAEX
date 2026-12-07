@@ -20,7 +20,8 @@ import {
   type Icon,
 } from "@phosphor-icons/react";
 import { cn } from "../ui/cn";
-import { formatDurationMs, formatSubagentDurationMs, sentenceCase } from "../../lib/format";
+import { formatDurationMs, formatSubagentDurationMs, personErrorText, sentenceCase } from "../../lib/format";
+import { sendWithCloudWakeMark } from "../../state/cloudSavedChatsSync";
 import type { ChatScheduledWorkSnapshot, ChatSubagentSnapshot } from "./chatExecutionSummary";
 import { subagentTreeDepth } from "./chatExecutionSummary";
 import { annotateSubagentTree, shouldAutoCollapseFinishedSubtree } from "../../../shared/chatSubagentTree";
@@ -1077,28 +1078,35 @@ function SubagentRow({
   const isStopped = snapshot.status === "stopped";
   const isFailed = snapshot.status === "failed";
   const [filesOpen, setFilesOpen] = useState(false);
+  const { pin, sessionId: scopeSessionId } = useChatRuntimeScope();
   const canMessage = isRunning && onMessage != null && !isSpawnedChat && !isSyntheticWorkflowAgent(snapshot);
   const [messageOpen, setMessageOpen] = useState(false);
   const [messageDraft, setMessageDraft] = useState("");
   const [messageSending, setMessageSending] = useState(false);
   const [messageError, setMessageError] = useState<string | null>(null);
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
+  const pinKey = pin?.key ?? null;
   const sendMessage = useCallback(async () => {
     const text = messageDraft.trim();
     if (!text || !onMessage || messageSending) return;
     setMessageSending(true);
     setMessageError(null);
     try {
-      const refusal = await onMessage(snapshot, text);
+      const refusal = await sendWithCloudWakeMark(scopeSessionId, pinRef.current, () => onMessage(snapshot, text));
       if (refusal) {
         setMessageError(refusal);
       } else {
         setMessageDraft("");
         setMessageOpen(false);
       }
+    } catch (error) {
+      // Preserve `messageDraft` on wake or delivery failure so user input is never lost.
+      setMessageError(personErrorText(error));
     } finally {
       setMessageSending(false);
     }
-  }, [messageDraft, messageSending, onMessage, snapshot]);
+  }, [messageDraft, messageSending, onMessage, pinKey, scopeSessionId, snapshot]);
   const nowMs = usePaneClock(isRunning);
   const time = elapsedText(snapshot, nowMs);
   const statusLabel = needsYou ? "needs you" : STATUS_LABEL[snapshot.status];
@@ -1312,7 +1320,17 @@ function SubagentRow({
             </button>
           </div>
           {messageError ? (
-            <span className="font-sans text-[11px] text-rose-300/80">{messageError}</span>
+            <div className="flex items-center gap-2 font-sans text-[11px] text-rose-300/80">
+              <span className="min-w-0 flex-1">{messageError}</span>
+              <button
+                type="button"
+                disabled={messageSending || !messageDraft.trim()}
+                onClick={() => void sendMessage()}
+                className="shrink-0 rounded px-1.5 py-0.5 text-[10.5px] text-fg/75 hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
+              >
+                Retry
+              </button>
+            </div>
           ) : null}
         </form>
       ) : null}

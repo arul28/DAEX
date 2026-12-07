@@ -36,6 +36,14 @@ import { personErrorText } from "../lib/format";
 import { getModelById, resolveProviderGroupForModel } from "../../shared/modelRegistry";
 import { capPermissionsForProviderSwitch, sessionPermissionLevel, SESSION_PERMISSION_FIELDS, type SessionPermissionFields } from "../../shared/permissionLadder";
 import { resolveModelDescriptorWithRuntimeCatalog } from "../components/shared/ModelPicker/modelCatalog";
+import {
+  cachedModelFromSessionSummary,
+  fallbackSessionSummaryFromDiskCache,
+  peekCloudTranscriptDiskCache,
+  updateCloudTranscriptDiskCacheModel,
+  writeCloudTranscriptDiskCache,
+  type CloudTranscriptDiskCacheEntry,
+} from "./cloudTranscriptDiskCache";
 
 /** Whether a store machine id is a saved chat's computer this window has no connection to. */
 export function isSavedChatsMachineId(machineId: string): boolean {
@@ -125,7 +133,7 @@ export function isSavedChatsPin(pin: OpenProjectBinding | null | undefined): boo
 }
 
 /** Whether a pin targets a DAEX Cloud chat (either a live cloud connection or a saved-chats slice). */
-export function isCloudChatPin(pin: OpenProjectBinding | null | undefined): boolean {
+export function isCloudChatPin(pin: OpenProjectBinding | null | undefined): pin is Extract<OpenProjectBinding, { kind: "remote" }> {
   return isSavedChatsPin(pin) || isCloudPin(pin);
 }
 
@@ -807,12 +815,68 @@ export function withSavedChatReads(
       return run(wokenPin);
     }
   };
-  /** A read through `live`, answered from the saved copy when its connection is gone. */
-  const readOr = async <T>(sessionId: string, live: () => Promise<T>, saved: (location: SavedChatLocation) => Promise<T>): Promise<T> => {
+  /**
+   * Resolves a saved-copy location for a cloud chat even right after the box
+   * went to sleep (before `refreshCloudSavedChats` finishes populating
+   * `locations`), using the known cloud connection's machine key.
+   */
+  const fallbackSavedLocation = (
+    sessionId: string,
+    pin?: OpenProjectBinding | null,
+  ): SavedChatLocation | null => {
+    const known = (sessionId
+      ? savedChatLocation(pin, sessionId, () => false)
+        ?? savedChatLocationForSession(sessionId)
+        ?? answeredSavedCopies.get(sessionId)
+      : null) ?? null;
+    if (known) return known;
+    if (pin?.kind !== "remote") return null;
+    const machineKey = savedChatsMachineKey(pin.targetId)
+      ?? (isCloudPin(pin) ? cloudConnectionMachineKey(pin.targetId) : null);
+    if (!machineKey) return null;
+    const row: CloudSavedChatRow = {
+      machineKey,
+      chatId: sessionId,
+      instanceId: pin.hostname ?? null,
+      lastSeq: 0,
+      updatedAt: 0,
+      title: null,
+      laneId: null,
+      laneName: null,
+      status: null,
+      toolType: null,
+      provider: null,
+      model: null,
+      projectKey: pin.gitOriginUrl ?? null,
+      projectId: pin.projectId,
+      projectRoot: pin.rootPath,
+      lastActivityAt: null,
+    };
+    return {
+      machineKey,
+      readMachineKey: machineKey,
+      chatId: sessionId,
+      machineId: pin.targetId,
+      computerGone: false,
+      row,
+    };
+  };
+  /** Whether a cloud read failure means the computer is asleep/away rather than an application error. */
+  const shouldFallbackToSavedRead = (error: unknown, pin?: OpenProjectBinding | null): boolean => (
+    goneConnection(error)
+    || (isCloudChatPin(pin) && (refusedBeforeSend(error) || refusedForSleep(error) || isRemoteMachineAwayError(error)))
+  );
+  /** A read through `live`, answered from the saved copy when its connection is gone or its cloud box just went to sleep. */
+  const readOr = async <T>(
+    sessionId: string,
+    pin: OpenProjectBinding | null | undefined,
+    live: () => Promise<T>,
+    saved: (location: SavedChatLocation) => Promise<T>,
+  ): Promise<T> => {
     try {
       return await live();
     } catch (error) {
-      const location = goneConnection(error) ? savedChatLocationForSession(sessionId) : null;
+      const location = shouldFallbackToSavedRead(error, pin) ? fallbackSavedLocation(sessionId, pin) : null;
       if (!location) throw error;
       return saved(location);
     }
@@ -954,10 +1018,10 @@ export function withSavedChatReads(
       if (accessUnsaved || picksChangeAccessLevel(location?.row ?? { provider: null }, picks)) throw error;
     }
   };
-  const savedReads: Pick<AgentChatApi, "getEventHistory" | "getEventHistoryPage" | "openBundle" | "getSummary" | "send" | "steer" | "respondToInput" | "updateSession" | "delete"> = {
+  const savedReads: Pick<AgentChatApi, "getEventHistory" | "getEventHistoryPage" | "openBundle" | "getSummary" | "send" | "steer" | "respondToInput" | "updateSession" | "delete" | "messageSubagent"> = {
     openBundle: async (args, pin) => {
       // Never dial or wake a resting/sleeping DAEX Cloud computer for a read.
-      if (locate(args.sessionId, pin)) return null;
+      if (locate(args.sessionId, pin) || (isCloudPin(pin) && !machineOnline(pin.targetId))) return null;
       if (typeof api.openBundle !== "function") return null;
       return api.openBundle(args, pin);
     },
@@ -965,11 +1029,30 @@ export function withSavedChatReads(
       const saved = async (location: SavedChatLocation) => {
         const page = await bridge.read({ machineKey: location.readMachineKey, chatId: location.chatId }).catch(logSavedChatReadFailure);
         if (!page) return { sessionId: args.sessionId, events: [], truncated: false, sessionFound: true, hasOlderHistory: false, unavailable: true } satisfies AgentChatEventHistorySnapshot;
-        noteSavedCopyAnswered(location);
-        return savedChatSnapshot(page, args.sessionId);
+        const resolvedLocation = page.chat ? { ...location, row: { ...location.row, ...page.chat } } : location;
+        noteSavedCopyAnswered(resolvedLocation);
+        const snapshot = savedChatSnapshot(page, args.sessionId);
+        if (snapshot.events.length > 0) {
+          const model = cachedModelFromSessionSummary(savedChatSummary(resolvedLocation));
+          const existingDisk = peekCloudTranscriptDiskCache(args.sessionId);
+          if (shouldSeedDiskCacheFromSaved(existingDisk, snapshot, resolvedLocation)) {
+            writeCloudTranscriptDiskCache(args.sessionId, {
+              events: snapshot.events,
+              turnActive: false,
+              historyCursor: snapshot.hasOlderHistory ? (snapshot.tailStartOffset ?? null) : 0,
+              headTrimmed: snapshot.hasOlderHistory === true,
+              model,
+              updatedAtMs: savedCopyFreshnessMs(snapshot, resolvedLocation) ?? undefined,
+            });
+          } else if (existingDisk && model && !existingDisk.model) {
+            updateCloudTranscriptDiskCacheModel(args.sessionId, model);
+          }
+        }
+        return snapshot;
       };
-      const location = locate(args.sessionId, pin);
-      return location ? saved(location) : readOr(args.sessionId, () => api.getEventHistory(args, pin), saved);
+      const location = locate(args.sessionId, pin)
+        ?? (isCloudPin(pin) && !machineOnline(pin.targetId) ? fallbackSavedLocation(args.sessionId, pin) : null);
+      return location ? saved(location) : readOr(args.sessionId, pin, () => api.getEventHistory(args, pin), saved);
     },
     getEventHistoryPage: async (args, pin) => {
       // A part cursor came from the saved copy. It pages the saved copy also
@@ -986,22 +1069,28 @@ export function withSavedChatReads(
         return savedChatHistoryPage(page, args.sessionId);
       };
       if (part != null) {
-        const location = savedChatLocation(pin, args.sessionId, () => false)
-          ?? savedChatLocationForSession(args.sessionId)
-          ?? answeredSavedCopies.get(args.sessionId)
-          ?? null;
+        const location = fallbackSavedLocation(args.sessionId, pin);
         if (location) return saved(location);
         console.warn("[cloud] no saved copy to page this chat's older history from", { chatId: args.sessionId });
         return unavailable;
       }
-      const location = locate(args.sessionId, pin);
-      return location ? saved(location) : readOr(args.sessionId, () => api.getEventHistoryPage(args, pin), saved);
+      const location = locate(args.sessionId, pin)
+        ?? (isCloudPin(pin) && !machineOnline(pin.targetId) ? fallbackSavedLocation(args.sessionId, pin) : null);
+      return location ? saved(location) : readOr(args.sessionId, pin, () => api.getEventHistoryPage(args, pin), saved);
     },
     getSummary: async (args, pin) => {
-      const location = locate(args.sessionId, pin);
+      const savedOrCachedSummary = (location: SavedChatLocation): AgentChatSessionSummary => {
+        if (location.row.model || location.row.provider || location.row.title) {
+          return savedChatSummary(location);
+        }
+        const disk = peekCloudTranscriptDiskCache(args.sessionId);
+        return (disk ? fallbackSessionSummaryFromDiskCache(disk) : null) ?? savedChatSummary(location);
+      };
+      const location = locate(args.sessionId, pin)
+        ?? (isCloudPin(pin) && !machineOnline(pin.targetId) ? fallbackSavedLocation(args.sessionId, pin) : null);
       return location
-        ? savedChatSummary(location)
-        : readOr(args.sessionId, () => api.getSummary(args, pin), async (gone) => savedChatSummary(gone));
+        ? savedOrCachedSummary(location)
+        : readOr(args.sessionId, pin, () => api.getSummary(args, pin), async (gone) => savedOrCachedSummary(gone));
     },
     send: (args, pin) => withMoveSentence(async () => {
       const location = locate(args.sessionId, pin);
@@ -1069,6 +1158,8 @@ export function withSavedChatReads(
     // An answer to a card in a saved copy wakes the chat's computer, which
     // kept the card. It goes once: a second answer finds no card.
     respondToInput: async (args, pin) => forSend(args.sessionId, pin, (callPin) => api.respondToInput(args, callPin), false),
+    // Messaging a subagent on a sleeping cloud computer wakes it before delivery.
+    messageSubagent: async (args, pin) => forSend(args.sessionId, pin, (callPin) => api.messageSubagent(args, callPin), false),
     delete: async (args, pin) => {
       const location = locate(args.sessionId, pin);
       if (location?.computerGone) {
@@ -1089,7 +1180,8 @@ export function withSavedChatReads(
     run: (pin: P | OpenProjectBinding) => Promise<T>,
     repeatable = true,
   ): Promise<T> => {
-    const location = locate(sessionId, pin);
+    const location = (sessionId ? locate(sessionId, pin) : null)
+      ?? (isCloudChatPin(pin) && !machineOnline(pin.targetId) ? fallbackSavedLocation(sessionId, pin) : null);
     if (location?.computerGone) throw new Error(SAVED_CHAT_COMPUTER_GONE_MESSAGE);
     if (location && reach && (isSavedChatsMachineId(location.machineId) || isCloudConnectionTarget(location.machineId))) {
       const reachedPin = await reachPinFor(location);
@@ -1136,4 +1228,41 @@ const sendReaches = new WeakMap<object, ChatSendReach>();
 /** The send reach of a pane's chat API (`withSavedChatReads`), or null for an API without one. */
 export function chatSendReach(api: AgentChatApi | null | undefined): ChatSendReach | null {
   return api ? sendReaches.get(api) ?? null : null;
+}
+
+function latestEventTimeMs(events: readonly AgentChatEventEnvelope[]): number | null {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const parsed = Date.parse(events[index]?.timestamp ?? "");
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function savedCopyFreshnessMs(
+  snapshot: AgentChatEventHistorySnapshot,
+  location: SavedChatLocation,
+): number | null {
+  const rowMs = typeof location.row.updatedAt === "number" && Number.isFinite(location.row.updatedAt)
+    ? location.row.updatedAt
+    : null;
+  const eventMs = latestEventTimeMs(snapshot.events);
+  if (rowMs != null && eventMs != null) return Math.max(rowMs, eventMs);
+  return rowMs ?? eventMs;
+}
+
+/**
+ * Only seed or replace the local disk cache with an account saved copy when
+ * nothing is cached yet or the saved copy is demonstrably fresher than what
+ * this window already captured live.
+ */
+function shouldSeedDiskCacheFromSaved(
+  existing: CloudTranscriptDiskCacheEntry | null,
+  snapshot: AgentChatEventHistorySnapshot,
+  location: SavedChatLocation,
+): boolean {
+  if (!existing || existing.events.length === 0) return true;
+  const savedMs = savedCopyFreshnessMs(snapshot, location);
+  const existingEventMs = latestEventTimeMs(existing.events);
+  const existingMs = existingEventMs != null ? Math.max(existing.updatedAtMs, existingEventMs) : existing.updatedAtMs;
+  return savedMs != null && savedMs > existingMs;
 }

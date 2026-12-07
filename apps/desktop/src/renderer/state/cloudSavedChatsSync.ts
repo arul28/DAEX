@@ -969,7 +969,7 @@ export function savedChatAwareAgentChatApi(api: AgentChatApi): AgentChatApi {
           const machineKey = cloudConnectionMachineKey(pin.targetId);
           if (!machineKey) return null;
           // The chat says it is waking the computer, as a send to a saved chat does.
-          const mark = beginCloudWakeMark(sessionId);
+          const mark = sessionId ? beginCloudWakeMark(sessionId) : null;
           try {
             const { pin: woken } = await projectPinOnMachine(machineKey, {
               projectId: pin.projectId,
@@ -979,7 +979,7 @@ export function savedChatAwareAgentChatApi(api: AgentChatApi): AgentChatApi {
             if (woken?.kind === "remote") rememberCloudConnectionTarget(woken.targetId, machineKey);
             return woken;
           } finally {
-            mark();
+            mark?.();
           }
         },
       }

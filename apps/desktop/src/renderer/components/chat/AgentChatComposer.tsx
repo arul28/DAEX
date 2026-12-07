@@ -10918,6 +10918,7 @@ function AgentChatComposerImpl({
               request={askQuestionRequest}
               card={secretRequestCard}
               responding={approvalResponding ?? false}
+              error={pendingInputError ?? null}
               // A runtime that cannot write temporary files asks no "where" question.
               fileDeliveryAvailable={askQuestionRequest.questions.some((question) => question.id === PROJECT_SECRET_DELIVERY_QUESTION_ID)}
               onSave={(value, delivery) => { void onApproval("accept", null, projectSecretSaveAnswers(secretRequestCard, value, delivery)); }}

@@ -131,6 +131,9 @@ import {
   getAiStatusCached,
   peekAiStatusCached,
 } from "../../lib/aiDiscoveryCache";
+import { prefetchCloudChatTranscript } from "../../state/cloudTranscriptPrefetch";
+
+const CLOUD_TRANSCRIPT_HOVER_PREFETCH_MS = 150;
 
 /* ──────────────────────────────────────────────────────────────────────────
    The Work-sidebar session card.
@@ -749,6 +752,28 @@ function SessionCardInner({
   const statusPinRef = React.useRef(statusPin);
   statusPinRef.current = statusPin;
   const statusPinKey = statusPin?.key ?? null;
+  const canPrefetchCloudTranscript = !isSelected
+    && !disabledReason
+    && isChatToolType(session.toolType)
+    && (statusPin?.kind === "remote" || session.cloudSavedCopy === true);
+  const prefetchTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelCloudPrefetch = React.useCallback(() => {
+    if (prefetchTimerRef.current != null) {
+      clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = null;
+    }
+  }, []);
+  const scheduleCloudPrefetch = React.useCallback(() => {
+    if (!canPrefetchCloudTranscript || prefetchTimerRef.current != null) return;
+    prefetchTimerRef.current = setTimeout(() => {
+      prefetchTimerRef.current = null;
+      void prefetchCloudChatTranscript(session.id, statusPinRef.current);
+    }, CLOUD_TRANSCRIPT_HOVER_PREFETCH_MS);
+  }, [canPrefetchCloudTranscript, session.id]);
+  React.useEffect(() => {
+    if (!canPrefetchCloudTranscript) cancelCloudPrefetch();
+    return cancelCloudPrefetch;
+  }, [cancelCloudPrefetch, canPrefetchCloudTranscript, session.id]);
   const hasCursorCloudAgent = Boolean(session.cursorCloudAgentId?.trim());
   const [cursorCloudConnected, setCursorCloudConnected] = React.useState(() => {
     if (!hasCursorCloudAgent) return false;
@@ -1686,8 +1711,18 @@ function SessionCardInner({
       {...(disabledReason
         ? { "aria-label": `${primaryText}: ${disabledReason}` }
         : { "aria-label": primaryText })}
+      onPointerEnter={canPrefetchCloudTranscript ? scheduleCloudPrefetch : undefined}
       onPointerMove={pointerOnRow ? undefined : () => setPointerOnRow(true)}
-      onPointerLeave={pointerOnRow ? () => setPointerOnRow(false) : undefined}
+      onPointerLeave={
+        pointerOnRow || canPrefetchCloudTranscript
+          ? () => {
+            if (pointerOnRow) setPointerOnRow(false);
+            cancelCloudPrefetch();
+          }
+          : undefined
+      }
+      onFocus={canPrefetchCloudTranscript ? scheduleCloudPrefetch : undefined}
+      onBlur={canPrefetchCloudTranscript ? cancelCloudPrefetch : undefined}
       {...pressActivation((event) => {
         // Selecting loads this session into the very area the card floats over,
         // so the card gets out of the way the moment the row is acted on.

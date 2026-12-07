@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Moon } from "@phosphor-icons/react";
 import { cloudCatalogOf, cloudOutOfHours, cloudSmallUsesHours, type CloudMachine } from "../../../shared/adeCloud";
 import { cloudTierOfMachine, cloudTiers, cloudTierUsesHours } from "../../../shared/cloudTiers";
 import type { OpenProjectBinding } from "../../../shared/types";
@@ -162,7 +161,7 @@ export function CloudToolGate({
       },
       (error: unknown) => {
         setWaking(false);
-        setWakeError(error instanceof Error ? error.message : `${BRAND.NAME} couldn't wake this computer. Try again.`);
+        setWakeError(error instanceof Error ? error.message : `${BRAND.NAME} couldn't connect to this environment. Try again.`);
       },
     );
   }, [instanceId, refresh]);
@@ -237,22 +236,32 @@ export function CloudToolGate({
   const comingUp = waking || box.state === "starting";
   return (
     <div className="flex h-full min-h-0 flex-col justify-center gap-3 px-4">
-      <Banner
-        layout="inline"
-        model={{
-          id: "cloud-tool-asleep",
-          tone: "info",
-          icon: <Moon size={15} />,
-          busy: comingUp,
-          title: box.os === "mac"
-            ? comingUp ? "Starting this lane's Mac…" : "This lane's Mac is stopped"
-            : comingUp ? "Waking this lane's computer…" : "This lane's computer is asleep",
-          // Out of credits, but a Small with ads on still wakes from this button.
-          detail: pressWakes && !comingUp ? "You're out of credits. With ads on, a Small computer still wakes when you wake it." : undefined,
-          actions: comingUp ? undefined : [{ label: box.os === "mac" ? "Start" : "Wake", variant: "solid", onClick: () => wake(true) }],
-        }}
-      />
-      {wakeError ? <Banner layout="inline" model={{ id: "cloud-tool-wake-failed", tone: "error", title: box.os === "mac" ? `${BRAND.NAME} couldn't start this Mac` : `${BRAND.NAME} couldn't wake this computer`, detail: wakeError, report: { surface: "cloud_tool_wake" } }} /> : null}
+      {wakeError ? (
+        <Banner
+          layout="inline"
+          model={{
+            id: "cloud-tool-wake-failed",
+            tone: "error",
+            title: `Couldn't connect to this lane's environment`,
+            detail: wakeError,
+            report: { surface: "cloud_tool_wake" },
+            actions: [{ label: "Try again", onClick: () => wake(true) }],
+          }}
+        />
+      ) : (
+        <Banner
+          layout="inline"
+          model={{
+            id: "cloud-tool-connecting",
+            tone: "info",
+            busy: comingUp,
+            title: comingUp ? "Connecting…" : "Ready to connect",
+            // Out of credits, but a Small with ads on still starts on explicit press.
+            detail: pressWakes && !comingUp ? "You're out of credits. With ads on, a Small computer still starts when you connect." : undefined,
+            actions: comingUp ? undefined : [{ label: "Connect", variant: "solid", onClick: () => wake(true) }],
+          }}
+        />
+      )}
     </div>
   );
 }
