@@ -247,14 +247,18 @@ function launchServerAt(args: ClaudeUserServersArgs, userName: string, raw: unkn
 }
 
 /**
- * Does the launch already give the machine login's copy's URL? Then the copy
- * is not handed over (it would be a second, signed-out copy), unless it
- * carries its own key and nothing the launch gives there signs in.
+ * Does the launch already give the machine login's copy's URL? Then a
+ * signed-out copy is not handed over (it would be a second, signed-out copy).
+ * A copy with its own key is one account's way in: it goes only when the
+ * launch gives that same account signed in (an entry under its name, or the
+ * only one at its URL); several others at the URL may be other accounts.
  */
-function launchCoversUserCopy(args: ClaudeUserServersArgs, raw: unknown): boolean {
+function launchCoversUserCopy(args: ClaudeUserServersArgs, userName: string, raw: unknown): boolean {
   const found = launchServersAtUrl(args, raw);
   if (!found?.matches.length) return false;
-  return !found.userKeyed || found.matches.some((match) => carriesMcpSignIn(match.server.headers));
+  if (!found.userKeyed) return true;
+  const same = found.matches.find((match) => match.name === userName) ?? (found.matches.length === 1 ? found.matches[0] : undefined);
+  return same != null && carriesMcpSignIn(same.server.headers);
 }
 
 /** The servers one `.claude.json` gives this folder (local scope over user scope), and the names it switches off here. */
@@ -341,7 +345,7 @@ function claudePlan(args: ClaudeUserServersArgs): ClaudePlan {
     const base = claudeEffectiveServers(readJson(basePath), args);
     for (const name of [...base.off, ...base.ambiguous]) skip.add(name);
     for (const [name, raw] of base.servers) {
-      if (skip.has(name) || own.servers.has(name) || launchCoversUserCopy(args, raw)) continue;
+      if (skip.has(name) || own.servers.has(name) || launchCoversUserCopy(args, name, raw)) continue;
       const server = claudeLaunchServer(raw);
       if (server) plan.inherited.push({ name, server });
     }
