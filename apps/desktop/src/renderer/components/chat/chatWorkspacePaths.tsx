@@ -67,7 +67,8 @@ export function readWorkspacePathFragmentPosition(
 }
 
 export function splitWorkspacePathLineSuffix(path: string): WorkspacePathLocation {
-  const match = path.match(/^(.*?)(?::(\d+))(?::(\d+))?$/);
+  // `:12`, `:12:3`, or a range `:12-18` (opens at its first line).
+  const match = path.match(/^(.*?)(?::(\d+))(?::(\d+)|-\d+)?$/);
   if (!match) return { path };
   const [, candidatePath, startLineRaw, startColumnRaw] = match;
   if (!candidatePath.length) return { path };
@@ -165,14 +166,15 @@ function singleSegmentLooksLikeProse(path: string): boolean {
   return NON_FILE_SINGLE_SEGMENT_SUFFIXES.has(suffix.toLowerCase());
 }
 
+/** Outside the workspace (`../x`, `~/x`) or shortened (`/tmp/claude-501/.../out.txt`): no file to open. */
+function namesNoWorkspaceFile(path: string): boolean {
+  if (path === "." || path === ".." || path.startsWith("../") || path.startsWith("~/")) return true;
+  return path.split("/").some((segment) => segment === "..." || segment === "…");
+}
+
 export function looksLikeWorkspacePath(value: string): boolean {
   const candidate = parseWorkspacePathLocation(value);
-  if (!candidate) return false;
-  if (candidate.path === ".." || candidate.path.startsWith("../") || candidate.path.startsWith("~/")) {
-    return false;
-  }
-  // A shortened path (`/tmp/claude-501/.../out.txt`) names no real file.
-  if (candidate.path.split("/").some((segment) => segment === "..." || segment === "…")) return false;
+  if (!candidate || namesNoWorkspaceFile(candidate.path)) return false;
   const withoutLeadingSlash = candidate.path.startsWith("/") ? candidate.path.slice(1) : candidate.path;
   if (withoutLeadingSlash.includes("/")) return true;
   // Bare token: it still has to end in something file-shaped, and it must not
@@ -208,17 +210,18 @@ export function inlineCodeWorkspacePath(value: string): WorkspacePathLocation | 
   const text = value.trim();
   if (!text || INLINE_CODE_NON_PATH_CHAR.test(text) || text.includes("://")) return null;
   if (/^[-@]/.test(text) || LEADING_HOST.test(text)) return null;
-  if (!looksLikeWorkspacePath(text)) return null;
   const candidate = parseWorkspacePathLocation(text);
-  if (!candidate) return null;
+  if (!candidate || namesNoWorkspaceFile(candidate.path)) return null;
   const path = candidate.path.replace(/^[A-Za-z]:\//, "/");
   // `npm:pkg`, `origin:main`: a colon left after the line suffix is not a path.
   if (path.includes(":")) return null;
-  return inlineCodePathIsClear(text, path) ? candidate : null;
+  // A drive, a leading `./` or a trailing `/` says "path" outright (`src/`,
+  // `./Dockerfile`); checked on the text, since parsing drops `./` and `/`.
+  if (/^[A-Za-z]:[\\/]/.test(text) || text.startsWith("./") || text.endsWith("/")) return candidate;
+  return looksLikeWorkspacePath(text) && inlineCodePathIsClear(path) ? candidate : null;
 }
 
-function inlineCodePathIsClear(text: string, path: string): boolean {
-  if (/^[A-Za-z]:[\\/]/.test(text) || text.startsWith("./") || text.endsWith("/")) return true;
+function inlineCodePathIsClear(path: string): boolean {
   const segments = path.split("/").filter(Boolean);
   if (path.startsWith("/") ? KNOWN_ABSOLUTE_ROOT.test(path) : segments.length < 2) return true;
   const last = segments[segments.length - 1]!;

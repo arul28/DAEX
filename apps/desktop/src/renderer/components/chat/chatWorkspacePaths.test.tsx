@@ -267,6 +267,8 @@ describe("inlineCodeWorkspacePath", () => {
     "/api/v1/users",
     "npm:react",
     "a && b/c.ts",
+    "../outside.ts",
+    "./",
   ])("keeps %s as code", (value) => {
     expect(inlineCodeWorkspacePath(value)).toBeNull();
   });
@@ -282,8 +284,17 @@ describe("inlineCodeWorkspacePath", () => {
     "/Users/me/project/notes",
     "C:\\Users\\me\\app.ts",
     "release/DAEX.app/Contents/Info.plist",
+    "src/",
+    "./scripts/",
+    "./Dockerfile",
+    "src/main.ts:12-18",
+    "src/../.github/workflows",
   ])("links %s as a file", (value) => {
     expect(inlineCodeWorkspacePath(value)).not.toBeNull();
+  });
+
+  it("opens a line range at its first line", () => {
+    expect(inlineCodeWorkspacePath("src/main.ts:12-18")).toEqual(expect.objectContaining({ path: "src/main.ts", startLine: 12 }));
   });
 });
 
