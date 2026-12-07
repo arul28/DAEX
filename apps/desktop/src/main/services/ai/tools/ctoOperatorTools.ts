@@ -886,17 +886,17 @@ function cloudChatAccessFields(provider: string, permissionMode: string): Record
   return level ? { permissionMode, ...permissionFieldsForLevel(provider, level) } : { permissionMode };
 }
 
-/**
- * A first transcript page with no entries and nothing older: the chat has no
- * paged transcript yet, and the plain read answers from what it keeps in
- * memory. An empty page with a cursor is a run of tool calls; it pages on.
- */
 /** `queued` tells the CTO its message waits for the running turn to end. */
 function deliveryField(result: unknown): { delivery?: string } {
   const delivery = result && typeof result === "object" ? (result as { delivery?: unknown }).delivery : undefined;
   return typeof delivery === "string" ? { delivery } : {};
 }
 
+/**
+ * A first transcript page with no entries and nothing older: the chat has no
+ * paged transcript yet, and the plain read answers from what it keeps in
+ * memory. An empty page with a cursor is a run of tool calls; it pages on.
+ */
 function isEmptyLastTranscriptPage(page: { entries?: unknown; nextCursor?: unknown } | null): boolean {
   return (!Array.isArray(page?.entries) || page.entries.length === 0) && typeof page?.nextCursor !== "number";
 }

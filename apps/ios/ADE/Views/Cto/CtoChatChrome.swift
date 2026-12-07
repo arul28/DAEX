@@ -808,32 +808,42 @@ struct CtoQuietRunModel: Hashable {
 /// Each run of quiet turns (the brain stamped their `done` `quiet`, and no
 /// person wrote in them) becomes one `ctoQuietRun` row: a schedule's check or a
 /// child's report the CTO closed with nothing to say is not news. A person's
-/// message the CTO answered with a reaction is quiet too, and stays.
+/// message the CTO answered with a reaction is quiet too, and stays; so does a
+/// turn that did not complete or where something failed. Desktop `isQuietTurn`.
 func ctoFoldQuietTurns(
   _ rows: [WorkTimelineRenderEntry],
   source entries: [WorkTimelineRenderEntry]
 ) -> [WorkTimelineRenderEntry] {
   var quietTurnKeys: Set<String> = []
   var quietTurnOrder: [String] = []
-  var personTurnKeys: Set<String> = []
+  /// Turns that stay drawn: a person wrote in them, or something in them failed.
+  var keptTurnKeys: Set<String> = []
   var wakeByTurnKey: [String: WorkChatMessage] = [:]
   for entry in entries {
     guard case .entry(let source) = entry.payload else { continue }
     switch source.payload {
-    case .turnEndMarker(let marker) where marker.quiet:
+    case .turnEndMarker(let marker) where marker.quiet && marker.status == "completed":
       if quietTurnKeys.insert(marker.turnId).inserted { quietTurnOrder.append(marker.turnId) }
     case .message(let message) where message.role == "user":
       guard let key = normalizedWorkTurnId(message.turnId ?? source.turnId) else { continue }
       if message.writtenByAde || message.adeReason != nil {
         if wakeByTurnKey[key] == nil { wakeByTurnKey[key] = message }
       } else {
-        personTurnKeys.insert(key)
+        keptTurnKeys.insert(key)
       }
     default:
       continue
     }
   }
-  quietTurnKeys.subtract(personTurnKeys)
+  // What didn't work is news, even in a quiet turn: that turn keeps its rows.
+  for row in rows {
+    guard case .entry(let source) = row.payload,
+          case .ctoNotes(let notes) = source.payload, !notes.failed.isEmpty,
+          let key = normalizedWorkTurnId(source.turnId)
+    else { continue }
+    keptTurnKeys.insert(key)
+  }
+  quietTurnKeys.subtract(keptTurnKeys)
   guard !quietTurnKeys.isEmpty else { return rows }
   quietTurnOrder.removeAll { !quietTurnKeys.contains($0) }
   let quietTurnIndex = Dictionary(uniqueKeysWithValues: quietTurnOrder.enumerated().map { ($1, $0) })
@@ -869,16 +879,10 @@ func ctoFoldQuietTurns(
     )
     out.append(WorkTimelineRenderEntry(id: id, sourceEntryId: open.first.sourceEntryId, timestamp: open.first.timestamp, payload: .entry(entry)))
   }
-  func failedNotes(_ source: WorkTimelineEntry) -> Bool {
-    if case .ctoNotes(let notes) = source.payload { return !notes.failed.isEmpty }
-    return false
-  }
   for row in rows {
-    // What didn't work is news, even in a quiet turn: it keeps its line.
     guard case .entry(let source) = row.payload,
           let key = normalizedWorkTurnId(source.turnId),
-          quietTurnKeys.contains(key),
-          !failedNotes(source)
+          quietTurnKeys.contains(key)
     else {
       flush()
       out.append(row)

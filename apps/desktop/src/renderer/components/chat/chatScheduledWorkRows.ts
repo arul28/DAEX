@@ -123,8 +123,10 @@ type TurnSegment = {
   prompted: boolean;
   /** Someone other than DAEX (a person, another agent) wrote a message in this turn. */
   personAuthored: boolean;
-  /** The turn ended telling the person nothing (`done.quiet`, stamped by the brain). */
+  /** The turn completed telling the person nothing (`done.quiet`, stamped by the brain). */
   quiet: boolean;
+  /** Something in the turn failed: an error, or a tool that did not do what it was asked. */
+  failed: boolean;
   /** The turn scheduled a one-shot wake-up or loop tick. */
   schedulesWake: boolean;
   /** The turn opened with a delivered-wake header. */
@@ -165,6 +167,7 @@ function newSegment(timestamp: string): TurnSegment {
     prompted: false,
     personAuthored: false,
     quiet: false,
+    failed: false,
     schedulesWake: false,
     wakeDivider: false,
     closed: false,
@@ -217,13 +220,19 @@ function splitTurnSegments(
     if (event.type === "user_message" && !isHostAuthoredMessage(event.metadata)) segment.personAuthored = true;
     if (event.type === "scheduled_wake_divider") segment.wakeDivider = true;
     if (
+      event.type === "error"
+      || (event.type === "work_log_group" && event.entries.some((entry) => toolFailed(entry.status, entry.result)))
+    ) {
+      segment.failed = true;
+    }
+    if (
       (event.type === "activity_bundle" && event.items.some(isWakeItem))
       || (event.type === "done" && scheduledByTurnEndKey.get(row.key)?.some(isWakeItem))
     ) {
       segment.schedulesWake = true;
     }
     if (event.type === "done" && segment === current && !foreignEnd) {
-      current.quiet = event.quiet === true;
+      current.quiet = event.quiet === true && event.status === "completed";
       current.closed = true;
       current.doneKey = row.key;
       current = null;
@@ -250,9 +259,20 @@ function isHostAuthoredMessage(metadata: AgentChatEventMetadata | null | undefin
   );
 }
 
-/** A turn DAEX started that ended telling the person nothing. A person's message answered with a reaction is not one. */
+/** A tool that failed, or answered `success: false` / an `error` (iOS `ctoToolCardFailed`). */
+function toolFailed(status: string | undefined, result: unknown): boolean {
+  if (status === "failed") return true;
+  const record = result && typeof result === "object" ? result as Record<string, unknown> : null;
+  return record?.success === false || (typeof record?.error === "string" && record.error.trim().length > 0);
+}
+
+/**
+ * A turn DAEX started that completed telling the person nothing. A person's
+ * message answered with a reaction is not one, and neither is a turn where
+ * something failed: what didn't work is news.
+ */
 function isQuietTurn(segment: TurnSegment): boolean {
-  return segment.closed && segment.quiet && !segment.personAuthored;
+  return segment.closed && segment.quiet && !segment.personAuthored && !segment.failed;
 }
 
 /** Started by the agent's own wake-up: no person started it, and it follows a wake-up or opens with one. */
@@ -282,12 +302,7 @@ export function deriveWakeTurns(
   const segments = splitTurnSegments(rows, scheduledByTurnEndKey);
   const turnIds = new Set<string>();
   const chains: WakeChain[] = [];
-  let run: TurnSegment[] = [];
-  let beforeRun: TurnSegment | null = null;
-  const flush = () => {
-    const hidden = run.slice(0, -1);
-    const anchor = beforeRun;
-    run = [];
+  const pushChain = (hidden: readonly TurnSegment[], kind: "wake-chain" | "quiet-run", anchor: TurnSegment | null) => {
     if (!hidden.length) return;
     const first = hidden[0]!;
     const hiddenKeys = new Set<string>();
@@ -297,37 +312,27 @@ export function deriveWakeTurns(
       if (segment.turnId) hiddenTurnIds.add(segment.turnId);
     }
     chains.push({
-      chainId: `wake-chain:${first.turnId ?? first.keys[0]}`,
+      chainId: `${kind}:${first.turnId ?? first.keys[0]}`,
       hiddenKeys,
       hiddenTurnIds,
       anchorTurnEndKey: anchor?.doneKey ?? null,
       checkCount: hidden.length,
       firstAt: first.firstTimestamp,
       lastAt: hidden[hidden.length - 1]!.lastTimestamp,
+      ...(kind === "quiet-run" ? { quiet: true as const } : {}),
     });
+  };
+  // A wake chain keeps its latest turn in the thread; a quiet run hides all of its turns.
+  let run: TurnSegment[] = [];
+  let beforeRun: TurnSegment | null = null;
+  const flush = () => {
+    pushChain(run.slice(0, -1), "wake-chain", beforeRun);
+    run = [];
   };
   let quietRun: TurnSegment[] = [];
   const flushQuiet = () => {
-    const hidden = quietRun;
+    pushChain(quietRun, "quiet-run", null);
     quietRun = [];
-    if (!hidden.length) return;
-    const first = hidden[0]!;
-    const hiddenKeys = new Set<string>();
-    const hiddenTurnIds = new Set<string>();
-    for (const segment of hidden) {
-      for (const key of segment.keys) hiddenKeys.add(key);
-      if (segment.turnId) hiddenTurnIds.add(segment.turnId);
-    }
-    chains.push({
-      chainId: `quiet-run:${first.turnId ?? first.keys[0]}`,
-      hiddenKeys,
-      hiddenTurnIds,
-      anchorTurnEndKey: null,
-      checkCount: hidden.length,
-      firstAt: first.firstTimestamp,
-      lastAt: hidden[hidden.length - 1]!.lastTimestamp,
-      quiet: true,
-    });
   };
   segments.forEach((segment, index) => {
     const previous = index > 0 ? segments[index - 1]! : null;
