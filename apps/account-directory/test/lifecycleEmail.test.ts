@@ -233,7 +233,11 @@ describe("lifecycle email guards", () => {
     const run = async (extra: Record<string, unknown>) => {
       const pages: Page[] = [];
       for (let offset: number | null = 0; offset !== null; offset = pages.at(-1)!.nextOffset) {
-        const response = await ownerCall(env, { action: "send", campaign: "launch_live", offset, ...extra });
+        // A real send spaces its emails (Resend's rate limit): move the fake clock until the page answers.
+        let done = false;
+        const pending = ownerCall(env, { action: "send", campaign: "launch_live", offset, ...extra }).finally(() => { done = true; });
+        while (!done) await vi.advanceTimersByTimeAsync(600);
+        const response = await pending;
         expect(response.status).toBe(200);
         pages.push(await response.json() as Page);
       }

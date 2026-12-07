@@ -512,6 +512,8 @@ const launchLive: LifecycleCampaign = {
   from: SUPPORT_FROM,
   // One per account, ever.
   idempotencyKey: idempotencyFor("lifecycle-launch-live-2026-12", "launch_live"),
+  // A failed or capped try can run again the same morning (a re-run of the owner's command).
+  retryAfterMs: 10 * 60_000,
   async prepare({ db, userId, now, phLink }) {
     const row = await db.prepare(`
       select

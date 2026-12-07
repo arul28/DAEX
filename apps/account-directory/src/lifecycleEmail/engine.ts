@@ -67,6 +67,8 @@ const RUN_MINUTE = 7;
 const CRON_BATCH = 20;
 const CRON_TICK_MAX = 40;
 const OWNER_MAX_USERS = 50;
+/** An `owner_all` send's spacing between emails: under Resend's default 2 requests a second. */
+const OWNER_ALL_SEND_GAP_MS = 550;
 export const OWNER_LIFECYCLE_PATH = "/cloud/owner/lifecycle";
 
 export type RecipientResult = {
@@ -379,11 +381,21 @@ async function listClerkUserIds(env: LifecycleEmailEnv, offset: number, limit: n
       headers: { authorization: `Bearer ${secretKey}`, accept: "application/json" },
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
-    if (!response.ok) return null;
+    if (!response.ok) {
+      warnCloud("lifecycle_email.clerk_list_failed", { status: response.status });
+      return null;
+    }
     const users = await response.json() as unknown;
-    if (!Array.isArray(users)) return null;
-    return users.flatMap((user) => (typeof (user as { id?: unknown })?.id === "string" && USER_ID.test((user as { id: string }).id) ? [(user as { id: string }).id] : []));
+    if (!Array.isArray(users)) {
+      warnCloud("lifecycle_email.clerk_list_failed", { status: "not_a_list" });
+      return null;
+    }
+    return users.flatMap((user) => {
+      const id = (user as { id?: unknown } | null)?.id;
+      return typeof id === "string" && USER_ID.test(id) ? [id] : [];
+    });
   } catch {
+    warnCloud("lifecycle_email.clerk_list_failed", { status: "unreachable" });
     return null;
   }
 }
@@ -458,8 +470,8 @@ export async function handleOwnerLifecycleRequest(request: Request, env: Lifecyc
   const phLink = body.phLink === undefined ? null : phLinkOf(body.phLink);
   if (body.phLink !== undefined && !phLink) return refuse("bad_request", "phLink is the Product Hunt https link (https://www.producthunt.com/...), not the [PH_LINK] placeholder.", 400);
   if (!dryRun && campaign.needsPhLink && !phLink) return refuse("needs_ph_link", `${campaign.id} needs phLink, the Product Hunt link, to send.`, 400);
-  const offset = body.offset === undefined ? 0 : body.offset;
-  if (campaign.trigger === "owner_all" && (typeof offset !== "number" || !Number.isInteger(offset) || offset < 0)) return refuse("bad_request", "offset is a whole number, 0 or more.", 400);
+  const offset = body.offset === undefined ? 0 : typeof body.offset === "number" ? body.offset : Number.NaN;
+  if (campaign.trigger === "owner_all" && !(Number.isInteger(offset) && offset >= 0)) return refuse("bad_request", "offset is a whole number, 0 or more.", 400);
   const enabled = (await readSwitches(db)).has(campaign.id);
   const settings = readSender(env);
   if (!dryRun) {
@@ -469,10 +481,10 @@ export async function handleOwnerLifecycleRequest(request: Request, env: Lifecyc
   let ids: string[];
   let nextOffset: number | null = null;
   if (campaign.trigger === "owner_all") {
-    const page = await listClerkUserIds(env, offset as number, OWNER_ALL_PAGE);
+    const page = await listClerkUserIds(env, offset, OWNER_ALL_PAGE);
     if (!page) return refuse("unavailable", "Clerk's account list couldn't be read. Try again.", 503);
     ids = [...new Set(page)];
-    nextOffset = page.length === OWNER_ALL_PAGE ? (offset as number) + OWNER_ALL_PAGE : null;
+    nextOffset = page.length === OWNER_ALL_PAGE ? offset + OWNER_ALL_PAGE : null;
   } else {
     const listed = Array.isArray(body.userIds) ? [...new Set(body.userIds)] : [];
     if (!listed.length || listed.length > OWNER_MAX_USERS) return refuse("bad_request", `userIds is a list of 1 to ${OWNER_MAX_USERS} Clerk user ids.`, 400);
@@ -481,8 +493,14 @@ export async function handleOwnerLifecycleRequest(request: Request, env: Lifecyc
   }
   const sender = settings.kind === "ready" ? settings.sender : null;
   const recipients: RecipientResult[] = [];
+  const paced = !dryRun && campaign.trigger === "owner_all";
+  let lastSendAt = 0;
   for (const userId of ids) {
-    recipients.push(await processRecipient(env, db, campaign, { userId, occurrence: "" }, { dryRun, sender, now: Date.now(), phLink }));
+    const wait = paced ? lastSendAt + OWNER_ALL_SEND_GAP_MS - Date.now() : 0;
+    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+    const result = await processRecipient(env, db, campaign, { userId, occurrence: "" }, { dryRun, sender, now: Date.now(), phLink });
+    if (result.result === "sent" || result.result === "failed") lastSendAt = Date.now();
+    recipients.push(result);
   }
   const summary: Record<string, number> = {};
   for (const recipient of recipients) {

@@ -73,7 +73,8 @@ Lifecycle emails (apps/account-directory/src/lifecycleEmail/; every campaign sta
                                          no holdout. A dry run unless --confirm: prints the email and the counts,
                                          sends nothing. --confirm needs --ph-link (the Product Hunt link that
                                          replaces [PH_LINK]) and: lifecycle-set launch_live on. --offset resumes
-                                         a stopped run at that page (a re-run never emails anyone twice)
+                                         a stopped run at that page. A re-run never emails anyone twice and
+                                         retries a failed send after 10 minutes
 
 Environment: CLOUD_OWNER_TOKEN (required), ADE_ACCOUNT_ORIGIN (default https://account.ade-app.dev).`;
 
@@ -394,7 +395,7 @@ switch (command) {
       listed += answer.listed;
       for (const [key, value] of Object.entries(answer.summary)) totals[key] = (totals[key] ?? 0) + value;
       console.log(`  accounts ${offset + 1} to ${offset + answer.listed}: ${Object.entries(answer.summary).map(([key, value]) => `${key} ${value}`).join(", ") || "none"}`);
-      offset = answer.nextOffset;
+      offset = typeof answer.nextOffset === "number" ? answer.nextOffset : null;
     }
     console.log(`Clerk accounts read: ${listed}`);
     console.table(Object.entries(totals).sort().map(([outcome, accounts]) => ({ outcome, accounts })));
