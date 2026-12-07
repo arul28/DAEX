@@ -505,6 +505,9 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // down it (automatic). Never the models, accounts or steps.
   "fallback_chain_set",
   "fallback_chain_moved",
+  // A user resumed an interrupted turn (outcome completed | re_asked). Never
+  // the chat, the turn, or why it stopped.
+  "turn_resumed",
   "new_lane_launch",
   // One event after Codex realtime answers a chat's voice offer. It is scoped
   // to a chat session locally; no audio, transcript, or voice preferences.
@@ -863,6 +866,10 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // A private secret card answered by keeping the value already saved.
     // Distinct from `completed` (a value was saved) and `cancelled` (declined).
     "kept",
+    // A turn resume the provider refused, so DAEX asked the agent to pick up
+    // the last request instead (action "turn_resumed"). Distinct from
+    // `completed`: the question is how often the provider can really continue.
+    "re_asked",
     // Which usage scope an installation actually looked at. Reuses `outcome`
     // rather than adding a parallel `scope` key, the same way the update
     // transaction reuses it for its failed step. These are the three values of

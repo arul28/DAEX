@@ -302,6 +302,16 @@ provider family only, never the models, accounts, steps or chat. A one-hour
 dedupe key per action, outcome and provider allows at most one of each an
 hour, under the existing `ade_feature_used` daily budget.
 
+**Turn resume.** A user resuming an interrupted turn (`chat.recoverTurn`
+`resume_turn`, Cursor local chats) is `ade_feature_used` with `feature:
+"chat"`, `action: "turn_resumed"` and `outcome` `completed` (the provider
+continued the turn from its last saved step) or `re_asked` (it refused, and
+DAEX asked the agent to pick up the last request). Captured in the chat
+service through `onTurnResumed`, with the coarse provider family only, never
+the chat, the turn or why it stopped. A one-hour dedupe key per outcome and
+provider allows at most two an hour, under the existing `ade_feature_used`
+daily budget.
+
 **Fast-path launch dimensions.** `ade_feature_used` for `chat` /
 `new_lane_launch` carries three closed-enum dimensions (zero extra events):
 `hot_spare` (`hit` | `miss` | `fallback` | `off`), `background_setup` (`steps` |

@@ -74,6 +74,7 @@ files are listed in the provider docs; renderer chat files in
 | `main/services/chat/codexAppServerPool.ts`, `codexPlanHandoff.ts`, `codexErrorPresentation.ts`, `codexThreadSample.ts`, `shared/codexAutoReview.ts`, `main/services/net/hostLookupDiagnosis.ts` | Codex runtime pieces; Codex's auto-review cards and "Approve anyway"; the "can't look up chatgpt.com" diagnosis. |
 | `main/services/chat/droidLoopScheduledWork.ts`, `shared/copilotAutoTier.ts`, `shared/copilotShellAuth.ts`, `renderer/components/chat/CopilotShellAuthCard.tsx` | Droid's loops mirrored into DAEX's scheduler; Copilot Auto profiles; Copilot shell password prompts. |
 | `main/services/chat/cursorSdk*.ts`, `cursorCloud*.ts`, `cloudAgentsService.ts` | Cursor adapter, Cursor Cloud, cloud agents. |
+| `main/services/chat/cursorResumableTurn.ts` | The interrupted Cursor turn `resume_turn` can continue, and when a failure offers it. |
 | `main/services/chat/droidSdk*.ts`, `piSdk*.ts`, `piSession*.ts`, `copilotSdk*.ts`, `acpHost/`, `main/services/opencode/*` | Other provider adapters (see provider docs). |
 | `main/services/chat/museSdkHost.ts`, `museSdkEventMapper.ts` | Muse adapter. Chat renames reach Muse only when the host grants `sessionRename` (Windows hosts do not). The mapper tells narration from the answer by `messagePhase` and shows Muse's settled-only kinds (`systemNotice`, `earlierHistory`, `backgroundTerminalCompletion`) as quiet notices or as updates to the row they belong to. |
 | `main/services/chat/sdkWorkerProcess.ts`, `workerAttachmentImages.ts`, `main/services/shared/processOrphans.ts` | Forked SDK workers, worker image IPC, orphan sweeps. |
@@ -1851,6 +1852,33 @@ store, so later sends are refused (`Agent <id> already has active run`).
 `sendExpiringDeadRun` (`cursorSdkWorker.ts`) expires it with `local.force` and
 re-sends, keeping the agent and history.
 
+A Stop that arrives while a run is still starting (before `currentRun` exists;
+the SDK can spend minutes loading plugins first) is held and applied the moment
+the run exists, so the turn does not run on.
+
+### Resuming an interrupted Cursor turn
+
+`chat.recoverTurn` with `resume_turn` continues a local Cursor turn that ended
+stopped, failed, or with its worker gone, from its last saved step
+(`agent.resumeTurn()`, @cursor/sdk 1.5.4+). It works from a fresh worker after a
+crash: the SDK only needs the old process to be gone.
+
+- The chat service remembers one resumable turn per chat
+  (`cursorResumableTurn`, persisted) once Cursor started its run. Any later turn,
+  or a rotation to a new agent, supersedes it. Auth and usage-limit failures do
+  not offer it; their own cards are the next step.
+- The resume is a new turn with no user message; its `status: started` carries
+  `resumedFromTurnId`. The worker passes the same inline MCP servers as a send,
+  and shows nothing until Cursor starts the run.
+- When Cursor refuses (`resume_nothing_saved`, `resume_not_interrupted`,
+  `resume_options_missing`, `resume_missing_last_run`, `agent_busy`), DAEX
+  re-asks the last request (`interrupted_turn_recovery`). A Stop before the
+  resume starts cancels it without the fallback.
+- Progress is `turn_recovery` with `action: "resume_turn"`; the answer's
+  `resume` is `continued` (with the new turn id) or `re_asked` (with the
+  refusal). No event yet tells clients a turn can be resumed; the card comes
+  with the shared card frame.
+
 ### Cursor thread recycling and the first-event watchdog
 
 A Cursor transport failure (stream reset, `ECANCELED`/`EPIPE`) poisons the
@@ -1891,7 +1919,8 @@ steered (amber, with actions), Sent after turn, Steer failed, Couldn't send.
 `userMessageReactionKey()` / `assistantMessageReactionKey()`.
 
 - **Turn health:** stalls use provider-neutral `turn_health` and
-  `chat.recoverTurn` (`wait`, `nudge`, `retry_same_runtime`, `restart_resume`);
+  `chat.recoverTurn` (`wait`, `nudge`, `retry_same_runtime`, `restart_resume`;
+  `resume_turn` continues an interrupted Cursor turn, see above);
   progress is recorded as `turn_recovery`.
 - **The shared quiet watchdog** (`chatQuietWatchdog.ts`) covers every provider:
   2 min to first event, 10 min mid-turn (Cursor first event 90 s). Explainable

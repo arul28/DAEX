@@ -14317,6 +14317,8 @@ export function createAgentChatService(args: {
     outcome: "enabled" | "disabled" | "completed" | "failed";
     provider: AgentChatProvider;
   }) => void;
+  /** Content-free hook: the user resumed an interrupted turn; the provider continued it or DAEX re-asked. */
+  onTurnResumed?: (event: { provider: AgentChatProvider; outcome: "completed" | "re_asked" }) => void;
   onUsageLimitAutoResumed?: (args: { sessionId: string; title?: string | null }) => void;
   /** A chat's goal finished (`reached`) or got stuck (`blocked`); the host may alert the user. */
   onGoalEnded?: (args: {
@@ -14443,6 +14445,7 @@ export function createAgentChatService(args: {
     onPendingInputDismissed,
     onAccountSwitched,
     onFallbackChainOutcome,
+    onTurnResumed,
     onUsageLimitAutoResumed,
     onGoalEnded,
     onSessionEnded,
@@ -83376,6 +83379,7 @@ export function createAgentChatService(args: {
           reason: resumable.reason,
         });
         emit("recovered", "Cursor picked the turn up where it stopped.");
+        onTurnResumed?.({ provider: "cursor", outcome: "completed" });
         return {
           action,
           turnId: interruptedTurnId,
@@ -83412,6 +83416,7 @@ export function createAgentChatService(args: {
         throw error;
       }
       emit("recovered", "Cursor couldn't continue the turn where it stopped, so it was asked to pick up your last request.");
+      onTurnResumed?.({ provider: "cursor", outcome: "re_asked" });
       return { action, turnId: interruptedTurnId, status: "resumed", resume: { mode: "re_asked", refusal } };
     });
   };

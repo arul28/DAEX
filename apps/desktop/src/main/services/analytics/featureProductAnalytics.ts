@@ -56,6 +56,7 @@ export type FeatureAnalyticsAction =
   | "account_switched"
   | "fallback_chain_set"
   | "fallback_chain_moved"
+  | "turn_resumed"
   | "new_lane_launch"
   | "voice_conversation_started"
   | "session_continue_chat"
@@ -101,6 +102,7 @@ export type FeatureAnalyticsOutcome =
   | "cancelled"
   | "failed"
   | "kept"
+  | "re_asked"
   | "skipped_budget";
 
 /**
@@ -471,6 +473,21 @@ export function captureFallbackChainAnalytics(args: {
     feature: "chat",
     ...(args.action === "fallback_chain_moved" ? { automatic: true } : {}),
   });
+}
+
+/**
+ * The user resumed an interrupted turn (`chat.recoverTurn` `resume_turn`):
+ * the provider continued it from its last saved step (`completed`), or refused
+ * and DAEX asked the agent to pick up the last request (`re_asked`). Never the
+ * chat, the turn, or why it stopped.
+ */
+export function captureTurnResumedAnalytics(args: {
+  analytics: FeatureAnalytics | null | undefined;
+  surface: ProductAnalyticsSurface;
+  outcome: Extract<FeatureAnalyticsOutcome, "completed" | "re_asked">;
+  provider: unknown;
+}): void {
+  captureFeatureUsedAnalytics({ ...args, feature: "chat", action: "turn_resumed" });
 }
 
 /**
