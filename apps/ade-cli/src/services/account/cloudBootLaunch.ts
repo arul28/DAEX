@@ -101,8 +101,24 @@ export type CloudBootLaunchDeps = {
   };
   /** Opens the one-time link here; null when this computer has no headless browser. */
   approveHeadless: ((url: string, signal: AbortSignal) => Promise<HeadlessApprovalResult>) | null;
-  /** Sets the GitHub repository up here with this computer's own Git sign-in (a partial clone where it can). */
-  setUpProject: (originUrl: string) => Promise<{ projectId: string; rootPath: string }>;
+  /**
+   * Sets the GitHub repository up here with this computer's own Git sign-in
+   * (a partial clone where it can). `freshClone`: this call cloned it now, so
+   * its default branch was fetched seconds ago.
+   */
+  setUpProject: (originUrl: string) => Promise<{ projectId: string; rootPath: string; freshClone?: boolean }>;
+  /**
+   * After the clone, before the lane: brings `origin/<branch>` here for a
+   * lane on an existing branch (a partial clone has its default branch only).
+   * Best effort; a branch GitHub lacks comes from the lane's backup.
+   */
+  fetchLaneBranch?: (rootPath: string, branch: string) => Promise<boolean | void>;
+  /**
+   * Before the lane: puts back on disk, in the project's main folder, the
+   * tracked files its lane setup reads from there (a partial clone checks out
+   * only the lane's worktree). Best effort.
+   */
+  preparePrimary?: (projectId: string, rootPath: string) => Promise<void>;
   /**
    * Once the launch this boot set up has started its chat: fills the clone's
    * history in the background (`startPartialCloneBackfill`). Never awaited;
@@ -498,6 +514,7 @@ function launchPayloadOf(
   request: CloudServerLaunchRequest,
   attachments: Array<{ path: string; type: "image" | "file" }>,
   priorStages: CloudLaunchStage[],
+  options: { startFetched?: boolean } = {},
 ): Record<string, unknown> {
   const chat = request.chat;
   const endedAt = new Date().toISOString();
@@ -567,6 +584,9 @@ function launchPayloadOf(
     // Never a target again: this computer is the launch's.
     cloud: null,
     priorStages: priorStages.map((stage) => ({ id: stage.id, status: "done", endedAt, detail: stage.detail ?? null })),
+    // The clone just fetched the default branch a new lane starts from: no second fetch. Always
+    // written, so an app's own args never carry one in.
+    startFetched: options.startFetched === true && facts.mode === "new" && facts.start?.from === "default" ? true : undefined,
   };
 }
 
@@ -663,7 +683,8 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     const repository = request.project.origin.replace(/^github\.com\//, "");
     await report({ state: "joined", stages: [computerStage, joinStage, { id: "clone", status: "running", detail: repository }] });
 
-    let project: { projectId: string; rootPath: string };
+    let project: { projectId: string; rootPath: string; freshClone?: boolean };
+    const cloneStartedAt = Date.now();
     try {
       project = await deps.setUpProject(`https://${request.project.origin}.git`);
     } catch (error) {
@@ -680,6 +701,20 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     }
     const cloneStage = doneStage("clone", repository);
     setUpRoot = project.rootPath;
+    // The clone's length on the computer (the server's `cloud.launch_stage_done` times it from the launch's start).
+    logger.info("cloud_boot_launch.clone_done", { launchId, ms: Date.now() - cloneStartedAt, freshClone: project.freshClone === true });
+    const setupStartedAt = Date.now();
+    // Inside the clone's time: a lane on a branch the clone didn't bring, and the main folder's files its setup reads.
+    if (request.lane.existingBranch && deps.fetchLaneBranch) {
+      await deps.fetchLaneBranch(project.rootPath, request.lane.existingBranch).catch((error: unknown) => {
+        logger.warn("cloud_boot_launch.branch_fetch_failed", { launchId, error: errorText(error) });
+      });
+    }
+    if (deps.preparePrimary) {
+      await deps.preparePrimary(project.projectId, project.rootPath).catch((error: unknown) => {
+        logger.warn("cloud_boot_launch.primary_prepare_failed", { launchId, error: errorText(error) });
+      });
+    }
 
     // Past the clone, anything that stops the hand-off is the launch's failure, reported as one.
     let pendingContinue: PendingContinue | null = null;
@@ -736,7 +771,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       // `follow` restores it once the lane is ready, so the setup's stages are reported meanwhile.
       const continuing = request.continueChat && request.chat && deps.continueChat ? request.continueChat : null;
       const payloadRequest: CloudServerLaunchRequest = continuing ? { ...request, kind: "lane", chat: undefined } : request;
-      const args = parseChatLaunchArgs(launchPayloadOf(launchId, record, payloadRequest, attachments, startStages));
+      const args = parseChatLaunchArgs(launchPayloadOf(launchId, record, payloadRequest, attachments, startStages, { startFetched: project.freshClone === true }));
       const launches = await deps.launches(project.projectId);
       await launches.start(args);
       if (continuing && request.chat) {
@@ -770,7 +805,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       ...(pendingContinue ? { continueChat: pendingContinue } : {}),
       ...(laneChatsOwed ? { laneChatsOwed } : {}),
     });
-    logger.info("cloud_boot_launch.handed_off", { launchId, projectId: project.projectId });
+    logger.info("cloud_boot_launch.handed_off", { launchId, projectId: project.projectId, msSinceClone: Date.now() - setupStartedAt });
     await afterJoinDone;
   });
 
@@ -1279,6 +1314,11 @@ export type CloudBootLaunchHost = {
   continueChat?: CloudBootLaunchDeps["continueChat"];
   /** A lane that came back: its other saved chats come back here (`restoreLaneChats`). */
   restoreLaneChats?: CloudBootLaunchDeps["restoreLaneChats"];
+  /**
+   * The project-root paths its lane setups may read (`laneSetupPrimaryPaths`
+   * of the project's templates and lane env config), for `preparePrimary`.
+   */
+  laneSetupPaths: (projectId: string) => Promise<string[]>;
 };
 
 /**
@@ -1315,14 +1355,14 @@ function readRelayMachineKey(secretsDir: string, logger: Logger): string {
 export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: string | null }, host: CloudBootLaunchHost): void {
   const { logger } = host;
   void (async () => {
-    const [{ createCloudApiClient }, headless, { setUpRepositoryOnThisMachine }, { enableCloudSleep }, { recordCloudMachineKey }, { startPinnedToolsForLaunch }, { startPartialCloneBackfill }] = await Promise.all([
+    const [{ createCloudApiClient }, headless, { setUpRepositoryOnThisMachine }, { enableCloudSleep }, { recordCloudMachineKey }, { startPinnedToolsForLaunch }, { startPartialCloneBackfill, fetchCloneBranch, materializePrimaryPaths }] = await Promise.all([
       import("../../../../desktop/src/shared/cloudApiClient"),
       import("./cloudHeadlessApproval"),
       import("../../multiProjectRpcServer"),
       import("../../../../desktop/src/main/services/adeCloud/cloudSleep"),
       import("../../../../desktop/src/main/services/adeCloud/cloudMachines"),
       import("../../../../desktop/src/main/services/ai/pinnedProviderTools"),
-      import("../../../../desktop/src/main/services/projects/projectScaffoldService"),
+      import("../../../../desktop/src/main/services/projects/cloudPartialClone"),
     ]);
     const chromium = headless.findHeadlessChromium();
     const { account, cloudInstanceId } = host;
@@ -1365,6 +1405,11 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
         logger,
       }),
       setUpProject: async (originUrl) => await setUpRepositoryOnThisMachine(host.projectRegistry, originUrl, host.holdCloudWork, { partialClone: true }),
+      fetchLaneBranch: (rootPath, branch) => fetchCloneBranch(rootPath, branch, logger),
+      preparePrimary: async (projectId, rootPath) => {
+        const paths = await host.laneSetupPaths(projectId);
+        if (paths.length) await materializePrimaryPaths(rootPath, paths, logger);
+      },
       // Not on a DAEX Cloud Mac: its drive is a fixed 20 GB, and the fill downloads the whole history the partial clone saved.
       ...(isAdeCloudMac() ? {} : { fillCloneHistory: (rootPath: string) => startPartialCloneBackfill(rootPath, logger) }),
       waitForChatEnd: host.waitForChatEnd,

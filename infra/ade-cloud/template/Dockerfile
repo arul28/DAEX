@@ -3,7 +3,7 @@
 # the default `node` user with /home/node on the box's persistent disk.
 FROM node:24-bookworm-slim
 
-# git/gawk for ADE itself; tini as PID 1; the Linux Desktop lane screen needs
+# gawk for ADE itself (git is built below); tini as PID 1; the Linux Desktop lane screen needs
 # xvfb, openbox, dbus, at-spi2-core, ffmpeg and a browser.
 #
 # The lane screen's "Browser", "Terminal" and "Files" buttons need one app of
@@ -32,11 +32,45 @@ FROM node:24-bookworm-slim
 # baked into the image would be shared by every box made from it, which makes
 # the account directory merge different boxes into one row.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git gawk tini python3 unzip procps build-essential pkg-config bubblewrap \
+      ca-certificates curl xz-utils gawk tini python3 unzip procps build-essential pkg-config bubblewrap \
       xvfb openbox dbus at-spi2-core ffmpeg chromium \
       xterm thunar fonts-liberation fonts-noto-color-emoji librsvg2-common \
  && rm -rf /var/lib/apt/lists/* \
  && rm -f /etc/machine-id /var/lib/dbus/machine-id
+
+# Git from source: Debian 12 ships git 2.39, and `git backfill` (git 2.49 and
+# newer) is what fills a cloud lane's partial clone with its history in one
+# pass (`startPartialCloneBackfill` in cloudPartialClone.ts); an older git
+# refetches all of HEAD's history instead. Pinned to a release and its
+# kernel.org SHA-256, built without Perl, Python, Tcl/Tk or translations (none
+# of which ADE or an agent's git needs), installed under /usr/local (and
+# linked as /usr/bin/git), the only git in the image. The
+# -dev packages go after the build; the libraries git runs on stay. The build
+# checks the version, that `git backfill` is there, and that HTTPS works.
+ARG GIT_VERSION=2.56.1
+ARG GIT_SHA256=f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f
+RUN set -eu; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends libcurl4-openssl-dev libexpat1-dev zlib1g-dev libssl-dev; \
+    apt-mark manual libcurl4 libexpat1 zlib1g libssl3 > /dev/null; \
+    curl -fsSL "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.xz" -o /tmp/git.tar.xz; \
+    echo "${GIT_SHA256}  /tmp/git.tar.xz" | sha256sum -c -; \
+    mkdir /tmp/git-src; tar -xJf /tmp/git.tar.xz -C /tmp/git-src --strip-components=1; \
+    flags="prefix=/usr/local NO_PERL=YesPlease NO_PYTHON=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease INSTALL_SYMLINKS=YesPlease"; \
+    for target in all install; do \
+      make -C /tmp/git-src -j"$(nproc)" $flags "$target" > /tmp/git-build.log 2>&1 \
+        || { tail -n 50 /tmp/git-build.log >&2; exit 1; }; \
+    done; \
+    rm -rf /tmp/git-src /tmp/git.tar.xz /tmp/git-build.log; \
+    apt-get purge -y libcurl4-openssl-dev libexpat1-dev zlib1g-dev libssl-dev > /dev/null; \
+    rm -rf /var/lib/apt/lists/*; \
+    ln -sf /usr/local/bin/git /usr/bin/git; \
+    hash -r; \
+    [ "$(command -v git)" = /usr/local/bin/git ]; \
+    git --version | grep -qx "git version ${GIT_VERSION}"; \
+    git backfill -h 2>&1 | grep -q "usage: git backfill"; \
+    git ls-remote https://github.com/git/git.git HEAD > /dev/null; \
+    echo "git: $(git --version), backfill and https ok"
 
 # The released ADE, installed into the image under /opt (the home folder is
 # masked by the persistent disk at runtime). ADE_VERSION pins a release;
@@ -123,6 +157,44 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && { rm -rf /var/lib/apt/lists/* /root/.android "$sdk/.temp" || true; } \
  && chmod -R a+rX "$sdk"
 
+# Package managers a project's setup may ask for, so its first `pnpm install`,
+# `yarn`, `bun install` or `uv sync` doesn't fetch the tool first:
+# - pnpm and Yarn through corepack (its shims go on PATH; the versions below
+#   are in its cache, COREPACK_HOME on the system layer, and a project's own
+#   `packageManager` pin downloads there, with no prompt). Corepack itself is
+#   the newest release first: the copy bundled with Node carries npm's
+#   signing keys of its day, and refuses a pnpm signed with a newer one
+#   ("Cannot find matching keyid").
+# - Bun and uv (with uvx), pinned releases from their own installers.
+# Their caches are on the system layer (`/var/cache/ade`) with the others.
+# Before the agents, so the agents' size check counts them.
+ARG COREPACK_VERSION=latest
+ARG PNPM_VERSION=latest
+ARG YARN_VERSION=stable
+ARG BUN_VERSION=1.4.5
+ARG UV_VERSION=0.13.13
+ENV COREPACK_HOME=/var/cache/ade/corepack \
+    COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+RUN set -eu; \
+    mkdir -p /var/cache/ade/corepack; \
+    npm install -g --no-audit --no-fund "corepack@${COREPACK_VERSION}" > /dev/null; \
+    rm -rf /root/.npm; \
+    corepack enable; \
+    corepack install -g "pnpm@${PNPM_VERSION}" "yarn@${YARN_VERSION}"; \
+    pnpm --version > /dev/null; yarn --version > /dev/null; \
+    curl -fsSL https://bun.sh/install -o /tmp/bun-install.sh; \
+    # Its own HOME: the installer adds itself to the shell profile it finds there.
+    mkdir /tmp/bun-home; HOME=/tmp/bun-home BUN_INSTALL=/opt/bun bash /tmp/bun-install.sh "bun-v${BUN_VERSION}" > /dev/null; \
+    rm -rf /tmp/bun-install.sh /tmp/bun-home; \
+    ln -sf /opt/bun/bin/bun /usr/local/bin/bun; ln -sf /opt/bun/bin/bun /usr/local/bin/bunx; \
+    chmod -R a+rX /opt/bun; \
+    bun --version | grep -qx "${BUN_VERSION}"; \
+    curl -fsSL "https://astral.sh/uv/${UV_VERSION}/install.sh" -o /tmp/uv-install.sh; \
+    UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh /tmp/uv-install.sh > /dev/null; \
+    rm -f /tmp/uv-install.sh; \
+    uv --version | grep -q "^uv ${UV_VERSION}"; uvx --version > /dev/null; \
+    echo "pnpm $(pnpm --version), yarn $(yarn --version), bun ${BUN_VERSION}, uv ${UV_VERSION}"
+
 # The agents this ADE release pins, baked in read-only under /opt/ade-tools
 # (the tools cache's own layout), so a lane's first turn on Codex, Claude or
 # OpenCode downloads nothing. They are exactly the versions the ADE above pins:
@@ -131,12 +203,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # downloads the new pin instead (onto the system layer, below).
 #
 # Last of the big steps, so the size check sees the whole image: a tool that
-# would take the image's files past ADE_IMAGE_MAX_BYTES (under the 8 GB image
-# cap) is left out, and a tool whose download fails is left out too; either
+# would take the image's files past ADE_IMAGE_MAX_BYTES (13.5 GB, under the
+# provider's 15 GB image cap) is left out, and a tool whose download fails is left out too; either
 # way the lane downloads it on first use. Each tool installs alone first, so
 # its size is known before it joins the image.
-ARG ADE_BAKED_TOOLS="codex claude-code opencode"
-ARG ADE_IMAGE_MAX_BYTES=7500000000
+ARG ADE_BAKED_TOOLS="codex claude-code opencode copilot cursor-cli droid"
+ARG ADE_IMAGE_MAX_BYTES=13500000000
 RUN set -eu; baked=/opt/ade-tools; scratch=/tmp/ade-bake; mkdir -p "$baked"; \
     for tool in $ADE_BAKED_TOOLS; do \
       root="$scratch/$tool"; \
@@ -199,5 +271,7 @@ ENV ADE_HOME=/home/node/.ade \
     ADE_TOOLS_PREFETCH=used \
     npm_config_cache=/var/cache/ade/npm \
     PIP_CACHE_DIR=/var/cache/ade/pip \
-    YARN_CACHE_FOLDER=/var/cache/ade/yarn
+    YARN_CACHE_FOLDER=/var/cache/ade/yarn \
+    UV_CACHE_DIR=/var/cache/ade/uv \
+    BUN_INSTALL_CACHE_DIR=/var/cache/ade/bun
 ENTRYPOINT ["tini", "--", "/usr/local/bin/ade-entrypoint.sh"]

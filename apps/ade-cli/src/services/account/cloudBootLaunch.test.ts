@@ -285,6 +285,73 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
 });
 
 /**
+ * A partial clone brings the default branch alone. Only a lane that starts
+ * from that branch, right after this boot cloned it, skips the launch's fetch;
+ * a lane on an existing branch gets that branch fetched before the lane is
+ * made (a kept lane on a new computer would otherwise not find it).
+ */
+describe("runCloudBootLaunch: the clone's branches", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-boot-branches-"));
+  });
+  afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  it.each([
+    { name: "a new lane from the default branch, freshly cloned", lane: {}, freshClone: true, startFetched: true, fetched: [] as string[] },
+    { name: "a new lane from the default branch, a checkout already here", lane: {}, freshClone: false, startFetched: false, fetched: [] as string[] },
+    { name: "a new lane from another branch", lane: { from: "release" }, freshClone: true, startFetched: false, fetched: [] as string[] },
+    { name: "a lane on an existing branch", lane: { existingBranch: "feature/kept" }, freshClone: true, startFetched: false, fetched: ["feature/kept"] },
+  ])("$name", async ({ lane, freshClone, startFetched, fetched }) => {
+    const request = {
+      launchId: LAUNCH,
+      kind: "lane",
+      sizeId: "small",
+      project: { origin: "github.com/acme/app" },
+      lane: { id: "lane-cloud-1", name: "Fix it", ...lane },
+    };
+    const started: Array<Record<string, any>> = [];
+    const branchFetches: string[] = [];
+    const api = {
+      launchStatus: async () => ({ launchId: LAUNCH, kind: "lane", state: "joined", request, stages: [] }),
+      reportLaunchStages: async () => ({}),
+    } as unknown as CloudApiClient;
+
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: null,
+      instanceId: "chatnew12345",
+      stateFile: path.join(dir, "cloud-launch.json"),
+      logger,
+      api: () => api,
+      account: {
+        isSignedIn: () => true,
+        startDeviceLogin: async () => { throw new Error("already signed in"); },
+        pollDeviceLogin: async () => { throw new Error("already signed in"); },
+      },
+      approveHeadless: null,
+      setUpProject: async () => ({ projectId: "project-1", rootPath: dir, freshClone }),
+      fetchLaneBranch: async (_root, branch) => {
+        branchFetches.push(branch);
+      },
+      launches: async () => ({
+        start: async (args) => {
+          started.push(args as Record<string, any>);
+          return {} as never;
+        },
+        get: async () => null,
+        subscribe: () => () => {},
+      }),
+      sleep: async () => {},
+    } satisfies CloudBootLaunchDeps);
+
+    expect(started).toHaveLength(1);
+    expect(started[0]!.startFetched === true).toBe(startFetched);
+    expect(branchFetches).toEqual(fetched);
+  });
+});
+
+/**
  * A join whose own sign-in link the computer couldn't finish (the headless
  * approval closed): the join claimed that link's code, and an approval page
  * refuses a claimed code, so the code a person is asked to approve must be a

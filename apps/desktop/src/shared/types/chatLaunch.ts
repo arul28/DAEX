@@ -471,6 +471,12 @@ export type ChatLaunchArgs = {
    */
   priorStages?: ChatLaunchStage[];
   /**
+   * The new lane's start branch was fetched moments ago, by the clone that
+   * set this repository up (a DAEX Cloud computer's first launch): no Fetch
+   * stage, and the lane starts from the remote branch the clone brought.
+   */
+  startFetched?: boolean;
+  /**
    * When the host before this brain began the launch's current attempt (an
    * ADE Cloud launch: the launching app's own clock, reset by its Retry), so
    * the card's total counts the steps that ran there (`setupStartedAt`).

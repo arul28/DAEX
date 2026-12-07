@@ -23,6 +23,7 @@ import {
   startMac,
   stopMac,
   syncMac,
+  watchMacReady,
 } from "./macProvider";
 import { CloudProviderError, createCloudProvider, type CloudProvider } from "./provider";
 import type { CloudEnv, ComputerRow } from "./store";
@@ -69,6 +70,10 @@ export function createComputerProvider(env: CloudEnv, fetcher: typeof fetch = fe
     rows.delete(id);
     return macOf(id);
   };
+  /** A Mac start that answered `starting`: its own watch for ready runs after the answer (`watchMacReady`). */
+  const watchStart = (id: string, status: string): void => {
+    if (status === "starting") options.waitUntil?.(watchMacReady(env, id));
+  };
   const refuse = (action: CloudComputerAction) => async (id: string, ..._rest: unknown[]) => {
     if (await macOf(id)) throw macUnsupportedError(action);
     return null;
@@ -95,7 +100,9 @@ export function createComputerProvider(env: CloudEnv, fetcher: typeof fetch = fe
     async createInstance(input) {
       if ((input.type as string) === "mac") {
         if (!hasMac) noLinux();
-        return createMac(env, input);
+        const made = await createMac(env, input);
+        watchStart(made.id, made.status);
+        return made;
       }
       return L().createInstance(input);
     },
@@ -123,6 +130,7 @@ export function createComputerProvider(env: CloudEnv, fetcher: typeof fetch = fe
       if (!await macReaches(env, row.user_id)) throw macUnavailableError();
       const status = await startMac(env, row, Date.now(), id, { reason });
       rows.delete(id);
+      watchStart(id, status);
       return status;
     },
     async stopInstance(id, reason) {

@@ -175,7 +175,11 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   for a first start). A full NoMac queue holds the start (`mac_state =
   'queued'`, an hour at most, retried by the tick). A ready Mac is booted once
   per session by a NoMac job running `~/drive/.daex/boot.sh` with the join
-  code worked out again from the launch; three failed boots stop the Mac and
+  code worked out again from the launch (a start that answers `starting`
+  also watches for ready itself, after its answer: one long-polled session
+  read, `?wait=20`, inside the request's `waitUntil`, `watchMacReady`, so a
+  late or lost `mac.ready` doesn't wait for the tick; a client's read never
+  long-polls); three failed boots stop the Mac and
   fail its launch with what to do. A client's read answers with the Mac's last state
   and writes none: only the tick and the webhook move a Mac to running and
   start its charge. Whoever polls, one client read of a Mac in 10 s asks
@@ -225,9 +229,15 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   with no push. A session DAEX stopped itself (`mac_stopped_session_id`,
   written with the stop) never reads as a failed start, whenever NoMac
   reports its end.
-- **Updates and the screen.** Each session's start brings a Mac's DAEX to
-  its channel's newest build before the brain starts (forward only, bounded,
-  `ADE_MIN_VERSION` as the floor), and grants the brain Screen Recording and
+- **Updates and the screen.** A session's brain starts at once on the
+  drive's DAEX; only a build below `ADE_MIN_VERSION` (the server's floor) is
+  updated first. The channel's newer build is noted at start and installed at
+  the brain's first idle moment (no chat turn, launch or terminal work, no
+  chat waiting on the person): the brain stops itself and the drive's
+  supervisor installs it before the next brain starts (forward only,
+  bounded; `updateIfBehind` in `cloudComputerReports.ts`). Each release also
+  rebuilds its channel's template drive (`cloud-template.yml`), so a new Mac
+  lane usually has nothing to update. The start grants the brain Screen Recording and
   Accessibility, so `daex screen` drives the Mac's own screen (including real
   pointer input and `daex screen hover` without a user approval card, while
   still respecting viewer takeovers). A stop keeps `~/drive` (repositories,
@@ -1694,6 +1704,36 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   (`integration/github`, `integration/github-cli`, or the account GitHub App)
   for a private repository before the computer is made; the composer reads the
   same check.
+- **A lane's first clone checks out once.** A server launch's clone
+  (`cloneArgsFor`, `projects/cloudPartialClone.ts`) is `--filter=blob:none
+  --single-branch --no-tags --no-checkout`: the default branch's commits and
+  trees, no file contents and no checkout. The computer has one lane, so the
+  lane's worktree is the one checkout. Then (`finishLeanClone`) the default
+  refspec and tag following come back (a later `git fetch`, a PR checkout,
+  sees every branch), and the main folder gets a lean index: HEAD's tree in
+  the index, its top-level files and `.daex/` / `.ade/` on disk, every other
+  file skip-worktree, so `git status` is clean, `git worktree add` gives the
+  lane every file, and no sparse-checkout is copied into it. A failed step
+  checks the main folder out in full; an empty repository is left as cloned.
+  Work someone writes in the main folder on a path it keeps off disk is
+  hidden from git until DAEX reads the computer's unsaved work (its idle
+  report and its delete's push): then every such file on disk turns back into
+  an ordinary entry (`revealLeanPrimaryWork`), so it counts as unsaved work
+  and the delete warns about it; when that check fails, the folder counts as
+  unsaved. Before the lane is made the brain puts
+  back on disk, in the main folder, the tracked files a lane setup reads from
+  the project root (`materializePrimaryPaths` of `laneSetupPrimaryPaths`: env
+  file sources and copied paths of every template and the lane env config; a
+  config with a compose file, a setup script file, or setup commands given the
+  main folder's path puts the whole repository back, since those read files no
+  config names). A lane on an existing branch gets that
+  branch fetched first (`fetchCloneBranch`). A lane that starts from the
+  default branch right after this boot cloned it skips the launch's Fetch
+  stage (`ChatLaunchArgs.startFetched`, first attempt only); any other start,
+  and a Retry, fetches as before.
+  Not `--filter=tree:0`: measured on DAEX's own repository, a treeless copy
+  saves under a second, but `git backfill` then fetches trees one at a time
+  (over 300 s, against 35 s blobless), and so would DAEX's own diffs.
 - Clones pass auth through Git's config environment (no token in `.git/config`).
   On a cloud computer only, `daex git credential` (`gitCredentialHelper.ts`) is
   recorded in each clone's local config and in the computer's global Git config
@@ -1891,7 +1931,17 @@ and cloud automations send it with no computer. Routes:
 - **Files** first: `PUT /cloud/launches/:id/files/:fileId` (≤10, 25 MB each; 300
   drafts / 2 GB per account, else 429 `uploads_full`).
 - **Start**: `POST /cloud/launches`; the launch id is the create's request id, so
-  it never makes two computers. Kinds `chat` or `lane` (a CLI goes as `lane` with
+  it never makes two computers. It answers once the computer is made, and the
+  server gives its provider's create up to 5 minutes, so clients wait 6
+  (`CLOUD_LAUNCH_START_TIMEOUT_MS`; the phone the same): a client that gave up
+  at 120 s asked again into `create_in_progress` while that create still ran.
+  The desktop's retries of a start that failed run for 6 minutes from that
+  failure. Each stage's time is logged: the server's `cloud.launch_started`
+  (`createMs`, `msSinceStart`), `cloud.launch_joined`, `cloud.launch_stage_done`
+  and `cloud.launch_finished` (`msSinceStart`), the brain's
+  `cloud_boot_launch.clone_done` (`ms`), the desktop's
+  `cloud_lane_launch.stage_done` (`durationMs`); ids, stage names and times
+  only. Kinds `chat` or `lane` (a CLI goes as `lane` with
   `cli`). `lane.color` is the first palette color no listed lane uses.
   `project: { accountProjectId }` lets a caller with no computer start one.
   The app's own launch args ride as `launch` (`cloudLaunchAppArgs`,

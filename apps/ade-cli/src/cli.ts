@@ -32890,6 +32890,11 @@ async function runServe(
         scopeRegistry: () => scopeRegistry,
         getCloudBrainAccess,
         version: VERSION,
+        adeHome: layout.adeDir,
+        // A Mac's idle update: the drive's supervisor installs it once this brain has stopped (graceful, as any stop).
+        stopForUpdate: () => {
+          setTimeout(() => process.kill(process.pid, "SIGTERM"), 0);
+        },
         logger: headlessProjectLogger,
       })
     : null;
@@ -35485,7 +35490,7 @@ async function runServe(
   }
   if (cloudInstanceId) {
     // A history fill that died with the last brain left git's automatic maintenance off in its copy.
-    void import("../../desktop/src/main/services/projects/projectScaffoldService").then(async ({ clearStaleHistoryFillPause }) => {
+    void import("../../desktop/src/main/services/projects/cloudPartialClone").then(async ({ clearStaleHistoryFillPause }) => {
       for (const project of projectRegistry.list()) await clearStaleHistoryFillPause(project.rootPath, headlessProjectLogger);
     }).catch((error: unknown) => {
       headlessProjectLogger.warn("project_scaffold.history_fill_pause_clear_failed", { error: error instanceof Error ? error.message : String(error) });
@@ -35521,6 +35526,24 @@ async function runServe(
       waitForChatIdle: waitCloudChatIdle,
       // A continued CLI's queued messages are typed at its prompt; a CLI row takes no chat send.
       typeIntoCli: typeIntoCloudCli,
+      // What a lane setup may read from the main folder, which a partial clone leaves lean.
+      laneSetupPaths: async (projectId) => {
+        const { runtime } = await scopeRegistry.get(projectId);
+        const { laneSetupPrimaryPaths } = await import("../../desktop/src/main/services/projects/cloudPartialClone");
+        let effective: ReturnType<typeof runtime.projectConfigService.getEffective> | null = null;
+        try {
+          effective = runtime.projectConfigService.getEffective();
+        } catch (error) {
+          // A config that doesn't validate leaves only the templates to read; the setup reports the config itself.
+          headlessProjectLogger.warn("cloud_boot_launch.lane_setup_config_unreadable", { projectId, error: error instanceof Error ? error.message : String(error) });
+        }
+        const templateService = runtime.laneTemplateService;
+        return laneSetupPrimaryPaths([
+          effective?.laneEnvInit,
+          ...(effective?.laneOverlayPolicies ?? []).map((policy) => policy.overrides?.envInit),
+          ...(templateService ? templateService.listTemplates().map((template) => templateService.resolveTemplateAsEnvInit(template)) : []),
+        ]);
+      },
       // Fork-continue: the chat's old computer is gone; restore it here with the same id.
       continueChat: async (projectId, args) => {
         const chat = (await scopeRegistry.get(projectId)).runtime.agentChatService;

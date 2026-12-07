@@ -225,6 +225,16 @@ const COMPUTER_FEATURE_HEADERS: Record<string, string> = { [CLOUD_COMPUTER_FEATU
 /** Sleep, wake, resize and update: the server waits on its provider, and a move between hosts takes minutes. */
 const LIFECYCLE_TIMEOUT_MS = 3 * 60_000;
 const BACKUP_TIMEOUT_MS = 15 * 60_000;
+/**
+ * `POST /cloud/launches` makes the computer before it answers, and the
+ * server gives its provider's create up to 5 minutes (`CREATE_TIMEOUT_MS` in
+ * apps/account-directory/src/cloud/provider.ts; a new image's first pull on a
+ * host alone took 75 s). A client that stopped waiting sooner (it waited
+ * 120 s) asked again while that create still ran, got `create_in_progress`
+ * and lost minutes. So it waits the server's create and a minute for the
+ * rest of the start.
+ */
+export const CLOUD_LAUNCH_START_TIMEOUT_MS = 6 * 60_000;
 
 type RequestOptions = {
   body?: unknown;
@@ -483,7 +493,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      * (`kind: "bot"`).
      */
     startLaunch: (launch: CloudServerLaunchRequest | CloudLaunchStartRequest | CloudBotLaunchRequest) =>
-      request<CloudLaunchRecord>("POST", launchUrl(CLOUD_PATHS.launches), { body: launch, timeoutMs: timeoutMs * 4 }),
+      request<CloudLaunchRecord>("POST", launchUrl(CLOUD_PATHS.launches), { body: launch, timeoutMs: Math.max(timeoutMs * 4, CLOUD_LAUNCH_START_TIMEOUT_MS) }),
     launchStatus: (launchId: string) => request<CloudLaunchRecord>("GET", launchUrl(launchPath(launchId))),
     /** The caller's launches still in progress (and failures of the last day). */
     activeLaunches: () => request<CloudLaunchList>("GET", launchUrl(CLOUD_PATHS.launches, "active=1")),

@@ -15,8 +15,8 @@ This folder is what runs on it.
 | --- | --- |
 | `~/drive/.daex/env.sh` | Where DAEX's files are; sourced by the boot, the supervisor and every command the server runs (`MAC_EXEC_PRELUDE`). Picks the newer of the template's DAEX and the one `ade brain update` installed. |
 | `~/drive/.daex/boot.sh` | The boot job. The server runs it once per session with the brain's env (`bootMac`). It links the agents' dotfiles to the drive, then starts `supervise.sh` as the NoMac service `daex` and returns within seconds. |
-| `~/drive/.daex/supervise.sh` | The brain's supervisor (the Mac counterpart of `infra/ade-cloud/template/ade-entrypoint.sh`): it unlocks the login keychain, runs `update.sh` once, runs the screen grant before each brain start, and keeps `ade --role cto serve` running with backoff. |
-| `~/drive/.daex/update.sh` | The update at each start: the running build's channel feed (the Beta feed, or the newest stable release; plain release downloads, no GitHub API and no token) names the newest build, and `ade brain update` installs the newer of it and `ADE_MIN_VERSION` (the server's floor) when that is newer than the drive's build; it never moves back. Bounded: 120 s to download, then 60 s from the moment the release is staged, and never stopped once it swaps files in. |
+| `~/drive/.daex/supervise.sh` | The brain's supervisor (the Mac counterpart of `infra/ade-cloud/template/ade-entrypoint.sh`): it unlocks the login keychain, updates first only a build below the server's floor, notes the channel's newer build in the background, installs it between two brain runs when the brain asks, runs the screen grant before each brain start, and keeps `ade --role cto serve` running with backoff. |
+| `~/drive/.daex/update.sh` | The updates, off the brain's start: a drive below `ADE_MIN_VERSION` (the server's floor) updates before the brain starts (`daex_floor_at_start`); any other starts its brain at once. The running build's channel feed (the Beta feed, or the newest stable release; plain release downloads, no GitHub API and no token) names the newest build; the newer of it and the floor, when newer than the drive's build, goes to `$ADE_HOME/runtime/mac-update-due` (`daex_note_update_target`). At an idle moment the brain names it in `runtime/mac-update-now` and stops (`updateIfBehind`, `cloudComputerReports.ts`), and `ade brain update` installs it before the next brain starts (`daex_update_when_asked`). It never moves back. Bounded: 120 s to download, then 60 s from the moment the release is staged, and never stopped once it swaps files in. |
 | `~/drive/.daex/screen.sh` | The screen grant: Screen Recording, Accessibility and event posting for each DAEX binary on the drive, so `daex screen` works with nobody there to click Allow. Details below. |
 | `~/drive/.daex/bin/` | `timeout` (and `gtimeout`, a link): a small Perl script with GNU `timeout`'s options, exit codes and process-group signals, since macOS has none. Last on the PATH. |
 | `~/drive/.daex/ade/` | The template's DAEX release (binary and runtime). |
@@ -97,11 +97,16 @@ daex secrets exec --env CLOUD_OWNER_TOKEN -- node scripts/cloud-owner.mjs mac-te
 - **Upkeep.** A template drive unused for 25 days gets a 2-minute session in
   the daily upkeep (NoMac deletes a drive after 30 days without one). A
   missing template sends the owner an alert.
-- **Min version.** Each start brings the drive to its channel's newest build
-  (`update.sh`). `--min-version` is the floor when the feed can't be read.
-- **After a release.** Rebuild the channel's template from the new release, so
-  a new lane's first start has no update to wait for, and its scripts are the
-  release's.
+- **Min version.** A drive below the floor updates before its brain starts;
+  any other starts at once and moves to its channel's newest build at the
+  brain's first idle moment (`update.sh`). `--min-version` is the floor; raise
+  it only for a build the server can no longer talk to, since every start
+  below it waits for the download.
+- **After a release.** `.github/workflows/cloud-template.yml`
+  (`build-mac-template`) rebuilds the tag's channel's template drive beside
+  the Linux image, with the repository secret `NOMAC_API_KEY` (skipped
+  without it), so a new lane's first start runs that release and its
+  scripts. Build by hand with the command above when that job didn't run.
 
 ## What the drive never holds
 

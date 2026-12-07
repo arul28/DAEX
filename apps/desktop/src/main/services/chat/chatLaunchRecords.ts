@@ -29,6 +29,8 @@ export type ChatLaunchRecord = {
   /** Who started the launch, recorded on its lane (`ChatLaunchArgs.createdBy`); absent in older records. */
   createdBy?: LaneCreator | null;
   templateId: string | null;
+  /** The start branch came with a clone seconds ago (`ChatLaunchArgs.startFetched`): no Fetch stage. */
+  startFetched?: boolean;
   messageSent: boolean;
   startNowRequested: boolean;
   /** A checkout already ran once, so a retry must first clear its leftovers. */

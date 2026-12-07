@@ -9,8 +9,8 @@
 # ade-version  the ADE release baked in; default "latest".
 #
 # ADE_BAKED_TOOLS="codex claude-code" (env) picks which of that release's
-# pinned agents are baked in; the Dockerfile's default is codex, claude-code
-# and opencode.
+# pinned agents are baked in; the Dockerfile's default is codex, claude-code,
+# opencode, copilot, cursor-cli and droid.
 #
 # Building an existing name publishes a new revision, its build number. The
 # last line printed is `name@N`. Boxes already made from the template keep

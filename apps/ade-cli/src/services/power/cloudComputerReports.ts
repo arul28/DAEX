@@ -7,6 +7,8 @@
  * near full CPU with no chat turn running.
  */
 
+import fs from "node:fs";
+import path from "node:path";
 import type { CloudBrainAccess } from "../../../../desktop/src/main/services/adeCloud/cloudBrainAccess";
 import type { CloudDiskUsageReport, CloudIgnoredFiles, CloudSustainedCpuReport } from "../../../../desktop/src/shared/adeCloud";
 import { readCloudIgnoredFiles } from "./cloudIgnoredFiles";
@@ -14,6 +16,8 @@ import type { ProjectScopeRegistry } from "../projects/projectScope";
 import type { ProjectRegistry } from "../projects/projectRegistry";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { isAdeCloudMac } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { compareUpdateVersions } from "../../../../desktop/src/shared/updateVersions";
+import { revealLeanPrimaryWork } from "../../../../desktop/src/main/services/projects/cloudPartialClone";
 
 /**
  * After a failed update check or start, the idle step waits this long before
@@ -21,6 +25,18 @@ import { isAdeCloudMac } from "../../../../desktop/src/main/services/adeCloud/cl
  * (`AUTO_RETRY_AFTER_MS` in the account directory).
  */
 const UPDATE_RETRY_AFTER_MS = 60 * 60_000;
+
+/**
+ * A DAEX Cloud Mac's update handshake with its drive's supervisor
+ * (`infra/ade-cloud-mac/drive/update.sh`): at start the supervisor writes the
+ * newer build it found to `runtime/mac-update-due` and starts the brain on
+ * the drive's build at once; at an idle moment the brain names it in
+ * `runtime/mac-update-now` and stops, and the supervisor installs it before
+ * the next brain starts.
+ */
+const MAC_UPDATE_DUE_FILE = "mac-update-due";
+const MAC_UPDATE_NOW_FILE = "mac-update-now";
+const RELEASE_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/;
 
 export function createCloudComputerReports(deps: {
   /** This computer's ADE Cloud id (`ADE_CLOUD_INSTANCE_ID`), read once; empty when unknown. */
@@ -30,7 +46,11 @@ export function createCloudComputerReports(deps: {
   scopeRegistry: () => Pick<ProjectScopeRegistry, "getIfBooted">;
   getCloudBrainAccess: () => Promise<CloudBrainAccess>;
   version: string;
-  logger?: { warn(event: string, data?: unknown): void };
+  /** `$ADE_HOME`: where a Mac's supervisor and this brain leave the update handshake. */
+  adeHome: string;
+  /** Stops this brain for the supervisor's update (a Mac's `SIGTERM` to itself); its loop starts the next one. */
+  stopForUpdate: () => void;
+  logger?: { warn(event: string, data?: unknown): void; info(event: string, data?: unknown): void };
 }) {
   const { instanceId, projectRegistry, getCloudBrainAccess } = deps;
   let updateRetryAt = 0;
@@ -49,6 +69,25 @@ export function createCloudComputerReports(deps: {
     return { runtimes, failed };
   };
   const bootedRuntimes = async () => (await openRuntimes()).runtimes;
+  /** A Mac at an idle moment: the drive's newer build, noted at start, is installed now between two brain runs. */
+  const updateMacWhenIdle = (stillIdle: () => boolean): boolean => {
+    const runtimeDir = path.join(deps.adeHome, "runtime");
+    let target: string;
+    try {
+      target = fs.readFileSync(path.join(runtimeDir, MAC_UPDATE_DUE_FILE), "utf8").trim();
+    } catch (error) {
+      // No file: nothing newer was found at start.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") deps.logger?.warn("cloud.mac_idle_update_unreadable", { error: error instanceof Error ? error.message : String(error) });
+      return false;
+    }
+    if (!RELEASE_VERSION.test(target) || compareUpdateVersions(target, deps.version) <= 0 || !stillIdle()) return false;
+    const asked = path.join(runtimeDir, MAC_UPDATE_NOW_FILE);
+    fs.writeFileSync(`${asked}.tmp`, `${target}\n`);
+    fs.renameSync(`${asked}.tmp`, asked);
+    deps.logger?.info("cloud.mac_idle_update", { from: deps.version, to: target });
+    deps.stopForUpdate();
+    return true;
+  };
   return {
     /**
      * "Work not on GitHub yet": an uncommitted file, or a commit no remote has
@@ -70,6 +109,8 @@ export function createCloudComputerReports(deps: {
           if (lane.laneType !== "primary") prState ??= runtime.prService?.getForLane(lane.id)?.state ?? null;
           if (unpushed) continue;
           try {
+            // A lean main folder keeps most files off disk; work put there is made visible to git first.
+            if (lane.laneType === "primary" && lane.worktreePath) await revealLeanPrimaryWork(lane.worktreePath, deps.logger);
             const work = await runtime.laneService.readUnsavedWork(lane.id);
             if (work.dirty) unpushed = true;
             else if (work.unpushedCommits > 0) unpushed = !(await runtime.laneService.getAutoArchiveFacts(lane.id)).mergedPrHasHead;
@@ -103,8 +144,9 @@ export function createCloudComputerReports(deps: {
     },
     // Idle and behind its channel's checked image: update now (it restarts), not sleep.
     updateIfBehind: async (stillIdle: () => boolean) => {
-      // A Mac's DAEX comes to its channel's newest build at each start (infra/ade-cloud-mac/drive/update.sh); it has no template update.
-      if (isAdeCloudMac() || Date.now() < updateRetryAt) return false;
+      // A Mac has no template update: its drive's DAEX moves to the channel's newest build here, at an idle moment.
+      if (isAdeCloudMac()) return updateMacWhenIdle(stillIdle);
+      if (Date.now() < updateRetryAt) return false;
       const client = instanceId ? await (await getCloudBrainAccess()).client() : null;
       if (!client) return false;
       try {

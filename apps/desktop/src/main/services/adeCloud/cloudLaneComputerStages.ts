@@ -282,7 +282,8 @@ export function createCloudLaneComputerStages(
     const files = await uploadFiles(record, api);
     assertActive(record, signal);
     const body = serverRequestOf(record, files, record.retryOnServer === true);
-    const waitUntil = Date.now() + CREATE_IN_PROGRESS_WAIT_MS;
+    // From the first failed try: that try alone may have waited the server's whole create.
+    let waitUntil: number | null = null;
     for (;;) {
       try {
         const answer = await api.startLaunch(body);
@@ -293,6 +294,7 @@ export function createCloudLaneComputerStages(
         return answer;
       } catch (error) {
         assertActive(record, signal);
+        waitUntil ??= Date.now() + CREATE_IN_PROGRESS_WAIT_MS;
         if (retryableStart(error) && Date.now() < waitUntil) {
           logger.info("cloud_lane_launch.server_start_again", { launchId: record.snapshot.launchId, error: getErrorMessage(error) });
           await sleep(CREATE_IN_PROGRESS_POLL_MS);

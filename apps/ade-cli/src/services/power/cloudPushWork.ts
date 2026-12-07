@@ -7,6 +7,7 @@
 import type { AdeRuntime } from "../../bootstrap";
 import { classifyGitPushFailure } from "../../../../desktop/src/main/services/git/gitPushFailure";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { revealLeanPrimaryWork } from "../../../../desktop/src/main/services/projects/cloudPartialClone";
 import { checkPushForSecrets, type PushSecretCheck } from "./cloudPushSecretCheck";
 
 const COMMIT_MESSAGE = `Work saved from ${BRAND.CLOUD_NAME}`;
@@ -196,6 +197,8 @@ export async function pushCloudComputerWork(args: {
         }
         let unsaved: { dirty: boolean; unpushedCommits: number };
         try {
+          // A lean main folder keeps most files off disk; work put there is made visible to git first.
+          if (primary && lane.worktreePath) await revealLeanPrimaryWork(lane.worktreePath, args.logger);
           unsaved = await runtime.laneService.readUnsavedWork(lane.id);
         } catch (error) {
           entry.state = "failed";

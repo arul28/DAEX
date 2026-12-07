@@ -35,10 +35,14 @@ mkdir -p "$ADE_HOME/sock" "$ADE_HOME/logs"
 # (serviceManager/entrypointSupervisor.ts).
 export ADE_BRAIN_SUPERVISOR=entrypoint
 
-# The drive's DAEX comes to its channel's newest build before the first brain
-# starts (update.sh), and the brain gets its screen grants (screen.sh).
+# The brain starts at once on the drive's DAEX. Only a build below the
+# server's floor is updated first; the channel's newer build is noted in the
+# background and installed at the brain's first idle moment (update.sh). The
+# brain gets its screen grants before each start (screen.sh).
 . "$HOME/drive/.daex/update.sh"
-daex_update_at_start "$log" || true
+rm -f "$ADE_HOME/runtime/mac-update-now" "$ADE_HOME/runtime/mac-update-tries"
+daex_floor_at_start "$log" || true
+( daex_note_update_target "$log" ) >/dev/null 2>&1 &
 . "$HOME/drive/.daex/screen.sh"
 if [ -x "$daex_home_ade" ] && [ ! -e "$ADE_HOME/bin/daex" ] && [ ! -L "$ADE_HOME/bin/daex" ]; then
   ln -s ade "$ADE_HOME/bin/daex" 2>/dev/null || true
@@ -58,6 +62,8 @@ while true; do
   done
   start=$(date +%s)
   mkdir -p "$ADE_HOME/logs"
+  # The brain stopped itself at an idle moment for a newer build.
+  daex_update_when_asked "$log"
   if [ "$need_pick" = 1 ]; then
     daex_pick
   fi
