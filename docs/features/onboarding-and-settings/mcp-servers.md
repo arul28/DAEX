@@ -27,6 +27,11 @@ read local files.
   server wants a sign-in) and `mcpTurnedAway.ts` (this computer's record of
   servers whose tools turned an agent away, `<ADE_HOME>/cache/mcp-turned-away.json`,
   names and URLs only).
+- `main/services/mcp/mcpLaunchRecord.ts`: what a chat's runtime was started
+  with per registry server (target and credential fingerprint, the names the
+  provider runs it under), for the "Refresh chat" and "needs sign-in" chips.
+- `main/services/shared/esmWithCjsFallback.ts`: loads the MCP SDK in packaged
+  Electron (ESM `import()`, falling back to `require`).
 - `main/services/mcp/mcpProviderConfigScan.ts`: reads provider CLI configs.
 - `main/services/mcp/mcpServerRequest.ts`: agent add/remove requests.
 - `main/services/chat/mcpRegistryLaunch.ts` (`resolveMcpRegistryForLaunch`):
@@ -49,7 +54,8 @@ read local files.
 - `apps/desktop/src/renderer/components/settings/mcp/`: the page
   (`McpServersSection.tsx`), dialogs, `useMcpRegistry.ts`, and
   `mcpServerStatus.ts` (one server's state, shared by the row, the Connect
-  apps grid and a vendor's page).
+  apps grid and a vendor's page), and `mcpSignIn.ts` (the sign-in and its
+  toasts for every surface, the chat chip included).
 - `renderer/components/chat/McpRefreshChip.tsx`: the chat's "Refresh chat"
   and "<server> needs sign-in · Sign in" chips.
 

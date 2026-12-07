@@ -22,6 +22,7 @@ import type * as SseClientModule from "@modelcontextprotocol/sdk/client/sse.js";
 import type * as StreamableHttpClientModule from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 import { BRAND } from "../../../shared/brand";
+import { captureError } from "../../../shared/sentry/capture";
 import type { McpConnectionCheck, McpRemoteTransport } from "../../../shared/types/mcpRegistry";
 import { esmWithCjsFallback } from "../shared/esmWithCjsFallback";
 import { publishedSignIn, type McpFetch } from "./mcpOAuth";
@@ -168,6 +169,9 @@ export async function checkMcpConnection(args: {
   try {
     sdk = await loadClientSdk();
   } catch (error) {
+    // A packaging defect (the SDK or one of its dependencies missing), not
+    // something the server or the person did.
+    captureError(error, { fingerprint: ["mcp_connection_check", "client_sdk_load"] });
     return { state: "failed", message: `${BRAND.NAME} couldn't load its MCP client: ${error instanceof Error ? error.message : String(error)}` };
   }
   const fetchImpl = args.fetch ?? fetch;
