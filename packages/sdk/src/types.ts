@@ -317,6 +317,7 @@ export type PendingInputSource =
   | "pi"
   | "muse"
   | "acp"
+  | "copilot"
   | "ade";
 
 /**
