@@ -556,6 +556,43 @@ describe("Pi follows the chat's effort and names another provider's route", () =
     service.forceDisposeAll();
   });
 
+  // A Stop during the start ends the first turn. The message waiting on that
+  // start once ran straight into the start's setup interrupt and failed; it
+  // waits until the stopped start has cancelled, then runs as its own turn.
+  it("runs a message waiting on a Pi start that Stop ends, once the start has cancelled", async () => {
+    const pooled = installFakePiWorker();
+    const acquire = mockState.piAcquire!;
+    let releaseStart: (() => void) | null = null;
+    const started = new Promise<void>((resolve) => { releaseStart = resolve; });
+    let acquires = 0;
+    mockState.piAcquire = async (args) => {
+      acquires += 1;
+      if (acquires === 1) await started;
+      return acquire(args);
+    };
+    const events: AgentChatEventEnvelope[] = [];
+    const { service, logger } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    const session = await createPiSession(service);
+
+    void service.sendMessage({ sessionId: session.id, text: "first" });
+    await vi.waitFor(() => expect(acquires).toBe(1));
+    const sent = service.steerUserMessage({ sessionId: session.id, text: "second" });
+    await vi.waitFor(() => {
+      expect(logger.info).toHaveBeenCalledWith("agent_chat.send_waits_for_turn_start", expect.anything());
+    });
+    await service.interrupt({ sessionId: session.id });
+    releaseStart!();
+
+    await sent;
+    await vi.waitFor(() => expect(events.filter(({ event }) => event.type === "done")).toHaveLength(2));
+    expect(events.flatMap(({ event }) => (event.type === "done" ? [event.status] : []))).toEqual(["interrupted", "completed"]);
+    expect(events.filter(({ event }) => event.type === "error")).toEqual([]);
+    const prompts = pooled.sendPrompt.mock.calls.map((call: unknown[]) => JSON.stringify(call));
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("second");
+    service.forceDisposeAll();
+  });
+
   it("holds a Pi message sent during compaction until the compaction ends", async () => {
     const pooled = installFakePiWorker();
     const events: AgentChatEventEnvelope[] = [];
