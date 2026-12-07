@@ -483,16 +483,18 @@ then tries the `daex://` link in the browser; see
 `apps/desktop`. Public-site analytics is separately consented
 (`ade_marketing_*`, `marketingAnalytics.ts`); see [logging.md](./logging.md).
 
-The same Vercel project serves `ade-app.dev`. The first two `redirects` in
-`vercel.json` send its pages to the same path and query on daex.dev with a 301
-(`www.ade-app.dev` reaches the apex first through Vercel's domain-level 308).
-What stays on ade-app.dev: any path with a dot (the AASA file under
-`/.well-known/`, which Apple fetches without following redirects;
+The same Vercel project serves `ade-app.dev`. The first three `redirects` in
+`vercel.json` send its pages, versioned changelog pages included, to the same
+path and query on daex.dev with a 301 (`www.ade-app.dev` reaches the apex first
+through Vercel's domain-level 308). What stays on ade-app.dev: any other path
+with a dot (the AASA file under `/.well-known/`, which Apple fetches without
+following redirects;
 `/install.sh`, `/install.ps1`; images such as the PR-footer `/icon-flat.png`
 that older desktop builds' CSP only allows from ade-app.dev), the app links
 `/open`, `/pair`, `/device`, `/invite`, `/link-status`, and `/download`, `/api`,
 `/_t`. `/` also stays for a browser with the `ade_signed_in=1` cookie and for
-`/?from=daex.dev`, the handoff in `index.html` that only ade-app.dev can answer.
+`/?from=daex.dev`, the handoff in `index.html` that only ade-app.dev can answer;
+that script sends any other `/` it renders (`?home`, a `#section`) to daex.dev.
 
 ### 2.6 Cloudflare Workers (`apps/push-relay/`, `apps/tunnel-relay/`, `apps/account-directory/`, `apps/webhook-relay/`)
 

@@ -76,7 +76,13 @@
       "destination": "https://daex.dev/:path",
       "statusCode": 301
     },
-    { "source": "/docs/","destination": "/docs/welcome", "permanent": false },
+    {
+      "source": "/docs/changelog/:version(v[^/]+)",
+      "has": [{ "type": "host", "value": "(?:www\\.)?ade-app\\.dev" }],
+      "destination": "https://daex.dev/docs/changelog/:version",
+      "statusCode": 301
+    },
+    { "source": "/docs/", "destination": "/docs/welcome", "permanent": false },
     { "source": "/welcome", "destination": "/docs/welcome", "permanent": false },
     { "source": "/quickstart", "destination": "/docs/quickstart", "permanent": false },
     { "source": "/key-concepts", "destination": "/docs/key-concepts", "permanent": false },
