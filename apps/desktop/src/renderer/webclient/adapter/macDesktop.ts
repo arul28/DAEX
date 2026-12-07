@@ -247,7 +247,10 @@ export function createMacDesktopNamespace(infra: AdapterInfra): MacDesktopWebApi
       if (botScope()) return null;
       return paneStatus(await commands.call(
         "macDesktop.getStatus",
-        { laneId: args?.laneId ?? null },
+        {
+          laneId: args?.laneId ?? null,
+          ...(args?.startDriver === false ? { startDriver: false } : {}),
+        },
         { fallback: null as SyncMacDesktopStatus | null },
       ));
     },

@@ -1,6 +1,7 @@
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import { SponsoredTerminalViewer } from "../chat/sponsored/SponsoredTerminalViewer";
 import { lazy, Suspense, useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties } from "react";
+import { notifyDesktopWindowReady } from "../../lib/windowReady";
 import { RemoteMachineUpdateGate } from "../remoteTargets/RemoteMachineUpdateGate";
 import { useNavigate } from "react-router-dom";
 import { AnimatePresence, motion, useIsPresent } from "motion/react";
@@ -1175,62 +1176,83 @@ function SessionSurfaceBody({
   );
 }
 
-const WORK_AREA_MODE_TRANSITION = { duration: 0.3, ease: STANDARD_EASE } as const;
-const WORK_AREA_DOCK_TRANSITION = { duration: 0.14, ease: STANDARD_EASE } as const;
+const WORK_AREA_MODE_TRANSITION = { duration: 0.16, ease: STANDARD_EASE } as const;
+const WORK_AREA_DOCK_TRANSITION = { duration: 0 } as const;
 
 /**
- * `custom` = a quick swap (no blur): a composer dock, or a chat switching to
- * a new draft.
+ * `custom` = a quick swap (instant, no exit overlap): a composer dock, a chat
+ * switching to a new draft (`single -> empty`), or a draft launching into its
+ * new chat (`empty -> single`).
  *
- * At rest the layer has no filter at all (`transitionEnd`), not `blur(0px)`:
- * a filter on the whole Work area that holds a composited child (the usage
- * chart's canvas, a chat's scroller) makes Chromium draw the whole area as
- * one more window-sized layer, about 48 MB of tiles on a large screen. The
- * blur is the same at 0 px, so nothing on screen changes. Motion animates the
- * exit blur up from `none` as from 0 px.
+ * No CSS `filter: blur(...)` is used on mode swaps: even `blur(0px)` forces a
+ * window-sized GPU filter layer (~48 MB of tiles) and stalls virtualized GPUs
+ * by 150-250 ms right on the first-word and new-thread critical path.
  */
 const WORK_AREA_MODE_VARIANTS = {
   enter: (dock: boolean) => (dock
     ? { opacity: 1, scale: 1 }
-    : { opacity: 0, filter: "blur(12px)", scale: 0.992 }),
-  visible: {
-    opacity: 1,
-    filter: "blur(0px)",
-    scale: 1,
-    transition: WORK_AREA_MODE_TRANSITION,
-    transitionEnd: { filter: "none" },
-  },
+    : { opacity: 0, scale: 0.994 }),
+  visible: (dock: boolean) => (dock
+    ? { opacity: 1, scale: 1, transition: WORK_AREA_DOCK_TRANSITION }
+    : { opacity: 1, scale: 1, transition: WORK_AREA_MODE_TRANSITION }),
   exit: (dock: boolean) => (dock
     ? { opacity: 0, scale: 1, transition: WORK_AREA_DOCK_TRANSITION }
-    : { opacity: 0, filter: "blur(12px)", scale: 0.992, transition: WORK_AREA_MODE_TRANSITION }),
+    : { opacity: 0, scale: 0.994, transition: WORK_AREA_MODE_TRANSITION }),
 };
 
 /**
- * One mode layer of the Work area. It is `inert` while it animates out: the
- * leaving layer stays in the page for the exit animation, ahead of the layer
- * that replaces it, so without this a keystroke or a focus helper looking for
- * the first prompt box (`focusWorkInputSoon` after ⌘⇧N) could land in the chat
- * the person just left. React 18 has no `inert` prop, so it is set directly.
+ * One mode layer of the Work area. Marks itself with `data-work-layer-exiting`
+ * and `pointer-events: none` while animating out instead of toggling HTML
+ * `inert`, which forces a full-subtree Blink style recalculation on every
+ * `single <-> empty` switch. Focus helpers (`workShortcuts.ts`) skip exiting
+ * layers by that attribute.
  */
 function WorkAreaModeLayer({ dock, children }: { dock: boolean; children: React.ReactNode }) {
   const isPresent = useIsPresent();
   const ref = useRef<HTMLDivElement>(null);
+  // While exiting, release focus and remove outgoing controls from sequential
+  // tab order so neither Tab navigation nor delayed timers can focus an
+  // outgoing surface without toggling HTML `inert`.
   useLayoutEffect(() => {
+    if (isPresent) return;
     const layer = ref.current;
     if (!layer) return;
-    if (isPresent) layer.removeAttribute("inert");
-    else layer.setAttribute("inert", "");
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && layer.contains(active)) {
+      active.blur();
+    }
+    for (const el of layer.querySelectorAll<HTMLElement>(
+      'a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])',
+    )) {
+      el.tabIndex = -1;
+    }
   }, [isPresent]);
-  // A reply that answers before the dissolve ends shows at once, not blurred.
+  // A reply that answers before any dissolve ends shows at once.
   useEffect(() => onSendHandoffSettle((tookOverAtMs) => {
     for (const animation of ref.current?.getAnimations() ?? []) {
       if (animation.playState === "running" && startedWithSendHandoff(animation, tookOverAtMs)) animation.finish();
     }
   }), []);
+  const blockExitingInput = !isPresent
+    ? (event: React.SyntheticEvent) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    : undefined;
+  const blockExitingFocus = !isPresent
+    ? (event: React.FocusEvent) => {
+        if (event.target instanceof HTMLElement) event.target.blur();
+      }
+    : undefined;
   return (
     <motion.div
       ref={ref}
       className="absolute inset-0"
+      data-work-layer-exiting={isPresent ? undefined : "1"}
+      style={isPresent ? undefined : { pointerEvents: "none" }}
+      onFocusCapture={blockExitingFocus}
+      onKeyDownCapture={blockExitingInput}
+      onBeforeInputCapture={blockExitingInput}
       custom={dock}
       variants={WORK_AREA_MODE_VARIANTS}
       initial="enter"
@@ -1433,9 +1455,8 @@ export function WorkViewArea({
     />
   );
 
-  // Coarse work-area mode — switching sessions stays "single" (no remount), but
-  // the new-chat → real-chat and grid↔single transitions cross-fade with a blur
-  // dissolve (the "new-chat pane dissolves into the chat" showcase moment).
+  // Coarse work-area mode — switching sessions stays "single" (no remount), while
+  // grid↔single transitions cross-fade smoothly and single↔empty swaps quickly.
   // A view that remembers an open chat shows this draft until the session list
   // has it (at launch, `activeSession` is null until then), and then swaps to
   // the chat. Text typed into the draft meanwhile means the person is on the
@@ -1450,6 +1471,23 @@ export function WorkViewArea({
     : activeSession
       ? "single"
       : "empty";
+  // Chat drafts and chats call `notifyDesktopWindowReady` from their composer,
+  // and lazy saved terminal copies signal when loaded; a launch restored onto a
+  // live terminal session or grid reveals immediately here.
+  useEffect(() => {
+    if (!pageActive) return;
+    if (
+      workAreaMode === "grid"
+      || (
+        workAreaMode === "single"
+        && activeSession
+        && !isChatToolType(activeSession.toolType)
+        && !isSavedTerminalSession(activeSession)
+      )
+    ) {
+      notifyDesktopWindowReady();
+    }
+  }, [activeSession, pageActive, workAreaMode]);
   const workAreaContent =
     workAreaMode === "grid" && activeGridSet ? (
       <WorkGridView
@@ -1544,21 +1582,22 @@ export function WorkViewArea({
     );
 
   // A foreground new-lane launch opens its chat while the draft composer is
-  // still on screen. That one switch skips the blur dissolve: the chat's own
-  // composer glides down from the draft's position (`chatLaunchDock`), so the
-  // surface underneath just swaps quickly instead of blurring the glide away.
+  // still on screen: the chat's own composer glides down from the draft's
+  // position (`chatLaunchDock`), while the surface underneath swaps quickly.
   useStartModeArrival(projectKey, "draft", pageActive && workAreaMode === "empty", draftRootRef, draftBoxRef);
   const composerDockTransition = workAreaMode === "single" && hasPendingComposerDock(activeSession?.id);
-  // From a chat to a new draft, the same quick swap: the person asked for a
-  // fresh prompt box and types at once, so it shows at once (no blur over the
-  // text). The draft dissolving into its chat keeps the blur. The choice is
-  // made once per mode change and held until the next one: the leaving
+  // Both `single -> empty` (Cmd+Shift+N new draft) and `empty -> single` (draft
+  // send -> first reply) use the quick opacity swap so the composer and first
+  // words show immediately without waiting on a long exit dissolve. The choice
+  // is made once per mode change and held until the next one: the leaving
   // layer's exit reads it for as long as it animates.
   const modeSwitchRef = useRef<{ mode: typeof workAreaMode; quick: boolean }>({ mode: workAreaMode, quick: false });
   if (modeSwitchRef.current.mode !== workAreaMode) {
+    const prevMode = modeSwitchRef.current.mode;
     modeSwitchRef.current = {
       mode: workAreaMode,
-      quick: modeSwitchRef.current.mode === "single" && workAreaMode === "empty",
+      quick: (prevMode === "single" && workAreaMode === "empty")
+        || (prevMode === "empty" && workAreaMode === "single"),
     };
   }
   const quickModeSwap = composerDockTransition || modeSwitchRef.current.quick;

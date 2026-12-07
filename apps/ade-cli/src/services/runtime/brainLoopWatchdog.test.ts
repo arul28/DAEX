@@ -253,6 +253,34 @@ describe("brainLoopWatchdog", () => {
       expected: { verdict: "suspended", suspensionShaped: true, observedLagMs: 120_000 },
     },
     {
+      name: "a sleep during 5 s calm cadence",
+      // Under calm 5 s checks the worker's timer phase can hide up to one 5 s
+      // interval of a real suspend before reporting lateness.
+      input: {
+        heartbeatLagMs: 12_000,
+        eventLoopDelayMaxMs: 0,
+        cpuDeltaMs: 10,
+        majorPageFaultsDelta: 0,
+        workerPausedMs: 8_000,
+        heartbeatIntervalMs: 5_000,
+      },
+      expected: { verdict: "suspended", suspensionShaped: true, observedLagMs: 12_000 },
+    },
+    {
+      name: "a 3 s freeze during 5 s calm cadence with zero worker pause",
+      // Even when lagMs <= heartbeatIntervalMs, zero worker pause proves the
+      // process stayed on the CPU and only the main thread stalled.
+      input: {
+        heartbeatLagMs: 3_000,
+        eventLoopDelayMaxMs: 0,
+        cpuDeltaMs: 10,
+        majorPageFaultsDelta: 0,
+        workerPausedMs: 0,
+        heartbeatIntervalMs: 5_000,
+      },
+      expected: { verdict: "stall", suspensionShaped: true, observedLagMs: 3_000 },
+    },
+    {
       name: "an ordinary heartbeat",
       // Below the near-miss threshold: nothing to report and no suspension shape.
       input: {

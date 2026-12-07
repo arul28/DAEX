@@ -4134,7 +4134,7 @@ export function TerminalView({
 
     const raf = requestAnimationFrame(() => {
       doFit(runtime, true);
-      if (isVisible) {
+      if (isVisible && !runtime.term.element?.closest("[data-work-layer-exiting]")) {
         try {
           runtime.term.focus();
           runtime.term.scrollToBottom();
@@ -4148,7 +4148,7 @@ export function TerminalView({
     const timer = setTimeout(() => {
       if (runtime.disposed) return;
       doFit(runtime, false);
-      if (isVisible) {
+      if (isVisible && !runtime.term.element?.closest("[data-work-layer-exiting]")) {
         try {
           runtime.term.focus();
         } catch {

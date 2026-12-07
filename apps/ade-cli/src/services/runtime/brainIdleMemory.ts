@@ -107,7 +107,22 @@ export function noteUserClientClosed(kind: UserClientKind, sources: IdleMemorySo
   if (!sources) return;
   if (desktopClients === 0 && remoteClients === 0) setBrainLoopWatchdogDormant(true);
   latestSources = sources;
-  if (kind === "desktop" && desktopClients === 0) desktopLeftSinceIdleRelease = true;
+  if (kind === "desktop" && desktopClients === 0) {
+    desktopLeftSinceIdleRelease = true;
+    // Draft warmups exist only for an open desktop composer and hold no
+    // conversation state; release them immediately when the last window leaves
+    // so an app quit never leaves idle provider processes behind.
+    for (const runtime of safeList(sources)) {
+      try {
+        runtime.agentChatService?.releaseAllDraftWarmups?.("desktop_closed");
+      } catch {
+        // Best-effort cleanup on client disconnect.
+      }
+      if (remoteClients === 0) {
+        releaseDesktopHelpers(runtime);
+      }
+    }
+  }
   if (kind === "desktop" && desktopClients === 0 && !historyTimer) {
     historyTimer = setTimeout(() => {
       historyTimer = null;
@@ -280,11 +295,11 @@ function releaseIdleMemory(runtimes: AdeRuntime[]): void {
 
 /**
  * The project's `ade-desktop-driver` processes: the lane screen helper (Mac,
- * Windows and Linux Desktop) and App Control's window recorder (macOS). A
- * window's Work tools start the first with their first status read, and the
- * helpers then ran until the brain quit (about 55 MB on a reference Mac).
- * Each stays while a lane screen, a recording or a call still uses it, and
- * the next call that needs one starts it again. Returns how many stopped.
+ * Windows and Linux Desktop) and App Control's window recorder (macOS). Once
+ * a screen or recording starts the helper, it used to stay running until the
+ * brain quit (about 55 MB on a reference Mac). Each stays while a lane screen,
+ * a recording or a call still uses it, and the next call that needs one starts
+ * it again. Returns how many stopped.
  */
 function releaseDesktopHelpers(runtime: AdeRuntime): number {
   let released = 0;

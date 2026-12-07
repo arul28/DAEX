@@ -6990,6 +6990,7 @@ function registerMacDesktopRemoteCommands({
     register("macDesktop.getStatus", { viewerAllowed: true }, async (payload) =>
       redact(await macDesktopService.getStatus({
         laneId: asTrimmedString(payload.laneId) || null,
+        ...(payload.startDriver === false ? { startDriver: false } : {}),
       })));
 
     // Frozen inspect from a phone or the hosted web viewer: one accessibility

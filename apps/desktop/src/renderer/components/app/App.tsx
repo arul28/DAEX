@@ -89,6 +89,7 @@ import { AppearanceScheduleHost } from "./AppearanceScheduleHost";
 import { fgTint } from "../lanes/laneDesignTokens";
 import { WorkLoadingFallback } from "./EarlyWorkComposer";
 import { whenEarlyComposerSettled } from "../../lib/earlyComposer";
+import { notifyDesktopWindowReady, scheduleDesktopWindowReadyFallback } from "../../lib/windowReady";
 import {
   originUrlForBinding,
   rememberedLocalOrigin,
@@ -1379,11 +1380,30 @@ function ProjectTabHost() {
     }
   }, [mountedProjects, projectEntries]);
 
+  // Work / Welcome surfaces signal ready as soon as their interactive prompt or
+  // welcome page mounts; recovery and non-Work initial routes reveal immediately
+  // once hydrated.
+  const hasProjectRecoveryError = Boolean(
+    !projectTransition && projectTransitionError?.code && projectTransitionError.rootPath,
+  );
+  const waitingForInitialProjectHydration = (!projectHydrated && !activeProject) || bootSplashHeld;
+  React.useEffect(() => {
+    if (webMode) return;
+    if (hasProjectRecoveryError) {
+      notifyDesktopWindowReady();
+      return;
+    }
+    if (waitingForInitialProjectHydration) return;
+    if (!isWorkRoutePath(location.pathname) && location.pathname !== "/") {
+      notifyDesktopWindowReady();
+    }
+  }, [hasProjectRecoveryError, location.pathname, waitingForInitialProjectHydration, webMode]);
+
   // A project open/switch that failed with a typed code takes over the whole
   // surface with the recovery flow. Un-coded string errors still fall through
   // to the dismissible banner in AppShell. Unmounts once the error is cleared
   // or a new transition begins.
-  if (!projectTransition && projectTransitionError?.code && projectTransitionError.rootPath) {
+  if (hasProjectRecoveryError) {
     return (
       <div className="relative h-full min-h-0 w-full">
         <React.Suspense fallback={GuardLoadingFallback}>
@@ -2335,6 +2355,11 @@ export function App() {
   React.useEffect(() => {
     void getAiStatusCached({ projectRoot: projectRoot ?? null }).catch(() => undefined);
   }, [projectRoot]);
+
+  React.useEffect(() => {
+    if (isWebClientMode()) return undefined;
+    return scheduleDesktopWindowReadyFallback(900);
+  }, []);
 
   // A launch that can reopen a folder's Work view (saved project info) loads
   // the Work page while the launch gate and the window session are read,

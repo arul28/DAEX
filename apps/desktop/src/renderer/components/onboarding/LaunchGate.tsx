@@ -10,6 +10,7 @@ import { showFirstRunProjects } from "./firstRunActions";
 import { FirstRunStep, useFirstRunSteps, type FirstRunPhase, type FirstRunStepId } from "./FirstRunSteps";
 import "./launchGateGlass.css";
 import { captureOnboarding, onboardingCountBucket, type OnboardingAction } from "../../onboarding/onboardingAnalytics";
+import { notifyDesktopWindowReady } from "../../lib/windowReady";
 
 type LaunchGateProps = { children: ReactNode };
 
@@ -57,9 +58,10 @@ function gateStep(checking: boolean, firstRun: FirstRunPhase, signedIn: boolean)
  * A computer that finished or skipped setup before only ever sees sign-in.
  */
 function DesktopLaunchGate({ children }: LaunchGateProps) {
+  const initialResolved = Boolean(window.ade?.app?.initialLaunchGateResolved);
   const { status, loading: accountLoading } = useAccountStatus();
-  const [launchStateLoading, setLaunchStateLoading] = useState(true);
-  const [resolved, setResolved] = useState(false);
+  const [launchStateLoading, setLaunchStateLoading] = useState(!initialResolved);
+  const [resolved, setResolved] = useState(initialResolved);
   const setupResultRef = useRef<FirstRunResult | null>(null);
   // What setup added opens once the gate does.
   const keepSetupResult = useCallback((result: FirstRunResult) => {
@@ -67,7 +69,7 @@ function DesktopLaunchGate({ children }: LaunchGateProps) {
     setupResultRef.current = result;
   }, []);
   const reportSkipped = useCallback(() => captureOnboarding("onboarding_skipped"), []);
-  const steps = useFirstRunSteps({ onFinish: keepSetupResult, onSkip: reportSkipped });
+  const steps = useFirstRunSteps({ enabled: !resolved, onFinish: keepSetupResult, onSkip: reportSkipped });
   const firstRun = steps.phase;
   /** Whether this launch showed a first-run card: a computer set up before reports no onboarding. */
   const firstRunSeenRef = useRef(false);
@@ -75,6 +77,7 @@ function DesktopLaunchGate({ children }: LaunchGateProps) {
   firstRunRef.current = firstRun;
 
   useEffect(() => {
+    if (resolved) return;
     let cancelled = false;
     void window.ade.app.getLaunchGateState()
       .then((state) => {
@@ -87,7 +90,7 @@ function DesktopLaunchGate({ children }: LaunchGateProps) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [resolved]);
 
   const enterAde = useCallback(() => {
     setResolved(true);
@@ -116,6 +119,7 @@ function DesktopLaunchGate({ children }: LaunchGateProps) {
 
   useEffect(() => {
     if (!step || resolved) return;
+    notifyDesktopWindowReady();
     if (step !== "sign-in") firstRunSeenRef.current = true;
     // Sign-in alone is a signed-out return, not first run.
     if (step !== "sign-in" || firstRunSeenRef.current) captureOnboarding(STEP_SHOWN[step]);

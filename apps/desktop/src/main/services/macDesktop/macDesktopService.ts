@@ -1099,15 +1099,49 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
     return { ...report, installCommand: linuxDesktopInstallCommand(report.missing) };
   };
 
+  const supportsLaneDisplaySync = (): boolean => {
+    if (!seatSupported) return false;
+    const nowMs = Date.now();
+    if (laneDisplaySupportCache && (laneDisplaySupportCache.supported || nowMs - laneDisplaySupportCache.checkedAt < 60_000)) {
+      return laneDisplaySupportCache.supported;
+    }
+    const driverPath = seatAdapter.resolveExecutablePath();
+    let supported = false;
+    try {
+      supported = Boolean(driverPath) && fs.statSync(driverPath as string).isFile();
+      // macOS copies the driver binary to a private directory and applies mode
+      // 0755 before launch (`macDesktopDriverClient.ts`), so only Linux needs
+      // the execute bit directly on the resolved source path.
+      if (supported && isLinuxSeat) {
+        fs.accessSync(driverPath as string, fs.constants.X_OK);
+      } else if (supported && isMacSeat) {
+        fs.accessSync(driverPath as string, fs.constants.R_OK);
+      }
+    } catch {
+      supported = false;
+    }
+    laneDisplaySupportCache = { supported, checkedAt: nowMs };
+    return supported;
+  };
+
   const buildStatus = async (args: MacDesktopGetStatusArgs = {}): Promise<MacDesktopStatus> => {
     const laneId = args.laneId?.trim() || null;
-    const driverHealth = driverLifecycle.driverHealth() ?? {
-      state: seatSupported ? "starting" as const : "unsupported" as const,
-      title: seatSupported ? `${seatAdapter.driverLabel} is starting` : unsupportedTitle,
-      message: seatSupported ? `${BRAND.NAME} is preparing the native desktop driver.` : unsupportedMessage,
-      recovery: seatSupported ? "retry" as const : null,
-      version: null,
-    };
+    const missingDriver = seatSupported && !deps.createDriverClient && !supportsLaneDisplaySync();
+    const driverHealth = driverLifecycle.driverHealth() ?? (missingDriver
+      ? {
+          state: "missing" as const,
+          title: `${seatAdapter.driverLabel} needs reinstalling`,
+          message: `Reinstall or update ${BRAND.NAME}, then restart it.`,
+          recovery: "reinstall_or_update" as const,
+          version: null,
+        }
+      : {
+          state: seatSupported ? "starting" as const : "unsupported" as const,
+          title: seatSupported ? `${seatAdapter.driverLabel} is starting` : unsupportedTitle,
+          message: seatSupported ? `${BRAND.NAME} is preparing the native desktop driver.` : unsupportedMessage,
+          recovery: seatSupported ? "retry" as const : null,
+          version: null,
+        });
     const supported = seatSupported && driverHealth.state !== "missing" && driverHealth.state !== "unsupported";
     const windows = laneId
       ? await withDeadline(windowLifecycle.listInternal(laneId), STATUS_DRIVER_READ_TIMEOUT_MS, [])
@@ -1534,6 +1568,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       // health ping behind it. Answer from the state we already have.
       if (windowsLongOperationInFlight > 0) return await buildStatus(args);
       if (!driverLifecycle.hasDriver()) {
+        if (args.startDriver === false) return await buildStatus(args);
         // Bring the helper up on the first read so the health card is real
         // rather than a permanent "starting". A failure to start is health,
         // not an exception.
@@ -2150,26 +2185,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       if (!trimmed || !seatSupported) return false;
       return ownership.hasDisplay(trimmed);
     },
-    supportsLaneDisplaySync(): boolean {
-      if (!seatSupported) return false;
-      const now = Date.now();
-      if (laneDisplaySupportCache && (laneDisplaySupportCache.supported || now - laneDisplaySupportCache.checkedAt < 60_000)) {
-        return laneDisplaySupportCache.supported;
-      }
-      const driverPath = seatAdapter.resolveExecutablePath();
-      let supported = false;
-      try {
-        supported = Boolean(driverPath) && fs.statSync(driverPath as string).isFile();
-        // The +x bit is a macOS/Linux concept; on Windows a real file is enough.
-        if (supported && !isWindowsSeat) {
-          fs.accessSync(driverPath as string, fs.constants.X_OK);
-        }
-      } catch {
-        supported = false;
-      }
-      laneDisplaySupportCache = { supported, checkedAt: now };
-      return supported;
-    },
+    supportsLaneDisplaySync,
     /**
      * The host platform of this seat, so the one-line prompt directive knows
      * whether to name the Mac or the Windows screen. Not on the shared contract:

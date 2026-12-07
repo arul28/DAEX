@@ -12,3 +12,44 @@ export const ADE_WELCOME_VIDEO_WATCH_URL = `https://www.youtube.com/watch?v=${AD
 // otherwise (confirmed 404 for this video ID).
 export const ADE_WELCOME_VIDEO_THUMBNAIL_URL =
   `https://img.youtube.com/vi/${ADE_WELCOME_VIDEO_ID}/hqdefault.jpg`;
+
+export type WelcomeVideoStateLike = {
+  videoId?: unknown;
+  version?: unknown;
+  completedAt?: unknown;
+  dismissedAt?: unknown;
+};
+
+function normalizeWelcomeVideoTimestamp(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || Number.isNaN(Date.parse(trimmed))) return null;
+  return trimmed;
+}
+
+export function normalizeWelcomeVideoState(value: WelcomeVideoStateLike | null | undefined): {
+  videoId: string;
+  version: number;
+  completedAt: string | null;
+  dismissedAt: string | null;
+} {
+  if (value?.videoId === ADE_WELCOME_VIDEO_ID && value.version === ADE_WELCOME_VIDEO_VERSION) {
+    return {
+      videoId: ADE_WELCOME_VIDEO_ID,
+      version: ADE_WELCOME_VIDEO_VERSION,
+      completedAt: normalizeWelcomeVideoTimestamp(value.completedAt),
+      dismissedAt: normalizeWelcomeVideoTimestamp(value.dismissedAt),
+    };
+  }
+  return {
+    videoId: ADE_WELCOME_VIDEO_ID,
+    version: ADE_WELCOME_VIDEO_VERSION,
+    completedAt: null,
+    dismissedAt: null,
+  };
+}
+
+export function isWelcomeVideoDone(value: WelcomeVideoStateLike | null | undefined): boolean {
+  const normalized = normalizeWelcomeVideoState(value);
+  return Boolean(normalized.completedAt || normalized.dismissedAt);
+}

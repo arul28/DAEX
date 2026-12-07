@@ -7638,7 +7638,7 @@ const MAX_WARM_IDLE_RUNTIMES = 1;
  * draft RAM.
  */
 const DRAFT_WARMUP_IDLE_MS = 2 * 60 * 1000;
-const MAX_DRAFT_WARMUPS = 2;
+const MAX_DRAFT_WARMUPS = 1;
 /** How long `create` waits for a draft's provider start before it starts cold. */
 const DRAFT_WARMUP_ADOPT_WAIT_MS = 20_000;
 /** A reserved chat id: it names files, so only a plain UUID is accepted. */
@@ -15827,12 +15827,12 @@ export function createAgentChatService(args: {
   // Rebuilt from the real transcripts of one day's 51 chats, that was 98 MB of
   // rings and 47 MB of windows in one project. Once a chat is idle and every
   // event is flushed to disk, release its ring and parsed windows after 60 s
-  // (and keep at most 8 settled idle rings hot so multi-thread RAM stays flat).
+  // (and keep at most 4 settled idle rings hot so multi-thread RAM stays flat).
   const CHAT_EVENT_HISTORY_IDLE_RELEASE_MS = 60 * 1000;
   // CTO stall judge inspects the CTO ring up to 3 min after a turn ends
   // (`CTO_STALL_IDLE_MS`); keep CTO rings warm across that window.
   const CTO_EVENT_HISTORY_IDLE_RELEASE_MS = 10 * 60 * 1000;
-  const MAX_IDLE_EVENT_HISTORY_SESSIONS = 8;
+  const MAX_IDLE_EVENT_HISTORY_SESSIONS = 4;
   const eventHistoryTouchedAt = new Map<string, number>();
   const transcriptHistoryCacheUsedAt = new Map<string, number>();
 
@@ -16490,6 +16490,13 @@ export function createAgentChatService(args: {
    * of racing past and letting a late warmup overwrite `draftWarmups`.
    */
   const draftWarmupResolving = new Map<string, Promise<unknown>>();
+  /**
+   * Incremented whenever `releaseAllDraftWarmups` runs (e.g. last desktop
+   * window closed or shutdown), so an in-flight `prewarmDraft` awaiting
+   * `createSessionInternal` never spawns a lingering provider process after
+   * the window is gone.
+   */
+  let draftWarmupEpoch = 0;
   /** When this service (this brain) started: rows created since belong to this process. */
   const serviceStartedAtMs = Date.now();
   const copilotMcpAuthNotices = new Set<string>();
@@ -91337,7 +91344,7 @@ export function createAgentChatService(args: {
       if (managed?.session.status === "active") continue;
       // After a failed append, the ring is the only copy of those events.
       if (!transcriptWritesSettled(path.join(chatTranscriptsDir, `${sessionId}.jsonl`))) continue;
-      const isCtoSession = managed?.session.identityKey === "cto";
+      const isCtoSession = (managed?.session.identityKey ?? readPersistedState(sessionId)?.identityKey) === "cto";
       const effectiveIdleMs = isCtoSession && idleMs > 0
         ? Math.max(idleMs, CTO_EVENT_HISTORY_IDLE_RELEASE_MS)
         : idleMs;
@@ -91467,10 +91474,7 @@ export function createAgentChatService(args: {
         });
       }
     }
-    for (const sessionId of [...draftWarmups.keys()]) {
-      releaseDraftWarmup(sessionId, "unattended");
-      released += 1;
-    }
+    released += releaseAllDraftWarmups("unattended");
     // Shared provider processes no chat holds any more: OpenCode servers wait
     // 10 min and ACP agents 60 s after their last chat before they exit. A
     // hold released above that ends later goes at the next pass, or in its
@@ -93819,6 +93823,7 @@ export function createAgentChatService(args: {
     if (!chatAutoAdoptable(sessionId, null, { quiet: true })) {
       return { warming: false, reason: "unavailable" };
     }
+    const warmupEpoch = draftWarmupEpoch;
     const resolveAndArm = async (): Promise<AgentChatPrewarmDraftResult> => {
       let draft: ManagedChatSession | null = null;
       try {
@@ -93834,11 +93839,17 @@ export function createAgentChatService(args: {
         return { warming: false, reason: "invalid_settings" };
       }
       // Re-check after awaiting: a fast `create` / `createAndSend` on this
-      // reserved id may have already created the live chat while we resolved.
-      if (serviceDisposed || managedSessions.has(sessionId) || sessionService.get(sessionId)) {
+      // reserved id may have already created the live chat while we resolved,
+      // or the last desktop window may have closed (`draftWarmupEpoch`).
+      const resolved = draft as ManagedChatSession | null;
+      if (serviceDisposed || warmupEpoch !== draftWarmupEpoch) {
+        if (resolved?.runtime) teardownRuntime(resolved, "handle_close");
+        return { warming: false, reason: "unavailable" };
+      }
+      if (managedSessions.has(sessionId) || sessionService.get(sessionId)) {
+        if (resolved?.runtime) teardownRuntime(resolved, "handle_close");
         return { warming: false, reason: "chat_exists" };
       }
-      const resolved = draft as ManagedChatSession | null;
       if (!resolved) return { warming: false, reason: "invalid_settings" };
       const fingerprint = draftWarmupFingerprint(resolved);
       const existing = draftWarmups.get(sessionId);
@@ -93867,7 +93878,11 @@ export function createAgentChatService(args: {
       draftWarmups.set(sessionId, entry);
       entry.warming = startDraftWarmup(resolved).then(() => {
         // Released while the start ran: the runtime it made belongs to nobody.
-        if (resolved.deleted && resolved.runtime) teardownRuntime(resolved, "handle_close");
+        if (resolved.deleted || warmupEpoch !== draftWarmupEpoch) {
+          if (draftWarmups.get(sessionId) === entry) releaseDraftWarmup(sessionId, "released");
+          else if (resolved.runtime) teardownRuntime(resolved, "handle_close");
+          return;
+        }
         logger.info("agent_chat.draft_warmup_started", {
           sessionId,
           provider: resolved.session.provider,
@@ -93895,8 +93910,14 @@ export function createAgentChatService(args: {
     }
   };
 
-  const releaseAllDraftWarmups = (reason: string): void => {
-    for (const sessionId of [...draftWarmups.keys()]) releaseDraftWarmup(sessionId, reason);
+  const releaseAllDraftWarmups = (reason: string): number => {
+    draftWarmupEpoch += 1;
+    let released = 0;
+    for (const sessionId of [...draftWarmups.keys()]) {
+      releaseDraftWarmup(sessionId, reason);
+      released += 1;
+    }
+    return released;
   };
 
   const warmupModel = async ({
@@ -100375,6 +100396,7 @@ ${schedule.prompt}`
       }
     },
     getSessionCapabilities,
+    releaseAllDraftWarmups,
     resolveSmartLinkPreview: ({ url }: { url: string }) => resolveSmartLinkPreview({
       url,
       githubService,

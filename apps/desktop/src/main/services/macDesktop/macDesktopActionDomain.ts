@@ -178,6 +178,7 @@ export function buildMacDesktopDomainService(runtime: MacDesktopActionRuntime): 
     getStatus: (args?: unknown) => service.getStatus({
       laneId: optionalLaneId(args),
       ...chatSessionId(args),
+      startDriver: optionalBoolean(args, "startDriver") ?? undefined,
     }),
     /**
      * "Try again" after a grant. Restarts the helper so a grant macOS made

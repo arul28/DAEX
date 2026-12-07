@@ -1243,6 +1243,12 @@ export {
 export type MacDesktopGetStatusArgs = {
   laneId?: string | null;
   chatSessionId?: string | null;
+  /**
+   * When false, answer from existing host/ownership state without spawning
+   * `ade-desktop-driver` (used by passive Work tab capability and tool-card
+   * status reads so idle Work views do not keep a native helper process alive).
+   */
+  startDriver?: boolean;
 };
 
 export type MacDesktopRecheckPermissionsArgs = {

@@ -3,10 +3,11 @@ import { describeMachineUpdatingDetail, type MachineUpdatingVerdict } from "../.
 import { machineUpdatingVerdictForTargetNow } from "../remoteTargets/useMachineUpdatingState";
 import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
-import type { ComposerDraftStore } from "./chatLiveEvents";
+import { noteComposerTypingActivity, type ComposerDraftStore } from "./chatLiveEvents";
 import { ISSUE_CONTEXT_DND_MIME, readIssueContextDrag } from "../../lib/issueDrag";
 import { openIssueRef } from "../../lib/issueNavigation";
 import { isImeComposing } from "../../lib/imeComposition";
+import { notifyDesktopWindowReady } from "../../lib/windowReady";
 import { ipcErrorMessage, isConnectionTroubleText } from "../../lib/format";
 import { jiraIssueRef, linearIssueRef } from "../../../shared/issueRefs";
 import { LEGACY_MAX_CHAT_ATTACHMENT_BYTES, maxBase64EncodedLength } from "../../../shared/chatAttachmentLimits";
@@ -2566,6 +2567,10 @@ function normalizeComposerNewlines(text: string): string {
   return text.replace(/\r\n?/g, "\n");
 }
 
+const EMPTY_PLAIN_COMPOSER_TOKENS: ReturnType<typeof findConfirmedComposerTokens> = [];
+const EMPTY_EXCLUDED_RANGES: Array<{ start: number; end: number }> = [];
+const EMPTY_PLAIN_ULTRATHINK_TOKENS: Array<{ start: number; end: number; kind: "ultrathink" }> = [];
+
 function AgentChatComposerImpl({
   surfaceMode = "standard",
   surfaceProfile = "standard",
@@ -3334,6 +3339,9 @@ function AgentChatComposerImpl({
       epoch.current += 1;
     };
   }, []);
+  useEffect(() => {
+    if (isActive) notifyDesktopWindowReady();
+  }, [isActive]);
   const pastedTextLineCountsRef = useRef<Map<string, number>>(new Map());
   const pastedTextFilesRef = useRef<WeakMap<File, number>>(new WeakMap());
   const armedAttachmentChipRef = useRef<HTMLElement | null>(null);
@@ -4042,12 +4050,15 @@ function AgentChatComposerImpl({
     [effectiveSlashCommands],
   );
   const plainComposerTokens = useMemo(() => {
-    if (useRichComposer || !draft) return [];
-    return findConfirmedComposerTokens(draft, {
+    if (useRichComposer || !draft || (!draft.includes("@") && !draft.includes("/"))) {
+      return EMPTY_PLAIN_COMPOSER_TOKENS;
+    }
+    const found = findConfirmedComposerTokens(draft, {
       isFile: (body) => attachedPaths.has(body),
       isCommand: (body) => knownSlashCommandNames.has(body.toLowerCase()),
       isMention: isChatMentionTokenBody,
     });
+    return found.length ? found : EMPTY_PLAIN_COMPOSER_TOKENS;
   }, [attachedPaths, draft, knownSlashCommandNames, useRichComposer]);
   const userShellChipRange = sessionProvider === "codex" || sessionProvider === "muse"
     ? codexUserShellChipRange(draft)
@@ -4210,10 +4221,13 @@ function AgentChatComposerImpl({
   const sourceReadsUltrathink = !activeHarnessTarget
     || reasoningDescriptor?.family === "anthropic"
     || /(?:^|[\/\s_-])claude(?:$|[\/\s_.-])/i.test(sourceModelIdForUltrathink);
-  const plainUltrathinkExcludedRanges = useMemo(() => [
-    ...plainComposerTokens.map(({ start, end }) => ({ start, end })),
-    ...(plainUserShellChipRange ? [plainUserShellChipRange] : []),
-  ], [plainComposerTokens, plainUserShellChipRange]);
+  const plainUltrathinkExcludedRanges = useMemo(() => {
+    if (!plainComposerTokens.length && !plainUserShellChipRange) return EMPTY_EXCLUDED_RANGES;
+    return [
+      ...plainComposerTokens.map(({ start, end }) => ({ start, end })),
+      ...(plainUserShellChipRange ? [plainUserShellChipRange] : []),
+    ];
+  }, [plainComposerTokens, plainUserShellChipRange]);
   const plainUltrathinkExcludedRangesRef = useRef(plainUltrathinkExcludedRanges);
   useLayoutEffect(() => {
     plainUltrathinkExcludedRangesRef.current = plainUltrathinkExcludedRanges;
@@ -4226,14 +4240,17 @@ function AgentChatComposerImpl({
     if (
       useRichComposer
       || !draft
+      || draft.length < 10
       || draft.length > MAX_PLAIN_ULTRATHINK_OVERLAY_CHARS
       || !providerReadsUltrathink(sessionProvider)
       || !sourceReadsUltrathink
       || parallelChatMode
-    ) return [];
-    return ultrathinkKeywordRanges(draft)
+      || !/ultrathink/i.test(draft)
+    ) return EMPTY_PLAIN_ULTRATHINK_TOKENS;
+    const found = ultrathinkKeywordRanges(draft)
       .filter((range) => !plainUltrathinkExcludedRanges.some((token) => range.start < token.end && token.start < range.end))
       .map((range) => ({ ...range, kind: "ultrathink" as const }));
+    return found.length ? found : EMPTY_PLAIN_ULTRATHINK_TOKENS;
   }, [draft, parallelChatMode, plainUltrathinkExcludedRanges, sessionProvider, sourceReadsUltrathink, useRichComposer]);
   const plainOverlayTokenCount = plainComposerTokens.length + plainUltrathinkTokens.length;
   const [plainOverlayScrollTop, setPlainOverlayScrollTop] = useState(0);
@@ -8368,6 +8385,7 @@ function AgentChatComposerImpl({
     if (suppressRichInputSyncRef.current) return;
     const editor = richEditorRef.current;
     if (!editor) return;
+    noteComposerTypingActivity();
     const editIntent = pendingDraftEditIntentRef.current;
     pendingDraftEditIntentRef.current = null;
     clearPromptHistory();
@@ -10749,6 +10767,7 @@ function AgentChatComposerImpl({
                   dir="auto"
                   value={draft}
                   onChange={(event) => {
+                    noteComposerTypingActivity();
                     const val = event.target.value;
                     clearPromptHistory();
                     const editIntent = pendingDraftEditIntentRef.current;
@@ -10766,6 +10785,16 @@ function AgentChatComposerImpl({
                       setSmartLinkEditorEnabled(true);
                     }
                     if (imeComposingRef.current) return;
+                    if (
+                      commandMenuTrigger === null
+                      && dismissedTriggerRef.current === null
+                      && !val.includes("@")
+                      && !val.includes("/")
+                      && !val.includes("$")
+                      && !val.includes("#")
+                    ) {
+                      return;
+                    }
                     evaluatePlainTrigger(event.currentTarget, cursorPos, true);
                   }}
                   rows={1}

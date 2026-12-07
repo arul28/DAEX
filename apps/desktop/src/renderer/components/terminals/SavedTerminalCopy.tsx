@@ -20,6 +20,7 @@ import { Button } from "../ui/Button";
 import { SessionCloudLaneButton } from "../cloudLane/CloudLaneHeaderButton";
 import { normalizeTranscriptToGrid } from "./terminalTranscriptNormalize";
 import { BRAND } from "../../../shared/brand";
+import { notifyDesktopWindowReady } from "../../lib/windowReady";
 
 /**
  * CLI and shell copies of an ADE Cloud computer that is not on: the text the
@@ -298,6 +299,9 @@ export function SavedTerminalCopyView({
   /** The Work row's pin: the lane's cloud button reads (never wakes) the computer here. */
   runtimePin: OpenProjectBinding | null;
 }): JSX.Element | null {
+  useEffect(() => {
+    notifyDesktopWindowReady();
+  }, []);
   const address = savedTerminalAddress(session.id);
   const { state, retry } = useAdeCloudAccountRead(address ? { call: "savedSession" as const, ...address } : null);
   const copy = state.data ?? null;

@@ -154,7 +154,7 @@ export function useMacDesktopSupport(args: {
     const machineBound = boundRef.current;
     const read = (attempt: number): void => {
       void api
-        .getStatus({}, pin)
+        .getStatus({ startDriver: false }, pin)
         .then((status) => {
           const answer: MacDesktopSupport = {
             supported: status.supported,

@@ -8,6 +8,7 @@ import { useAppearanceStore } from "../../state/appearanceStore";
 import { DEFAULT_SCENE_PREFERENCES } from "../../scene/scenePreferences";
 import { sceneWillShowPicture, useActiveScene } from "../../scene/useScene";
 import { SceneImageLayer } from "../../scene/SceneImageLayer";
+import { notifyDesktopWindowReady } from "../../lib/windowReady";
 import {
   activateEarlyComposer,
   decideEarlyComposer,
@@ -179,6 +180,7 @@ function EarlyNewChatScreen({
     }
     noteEarlyComposerFocus(document.activeElement === field);
     measure();
+    notifyDesktopWindowReady();
     // After an early Enter the box holds still: the text that Enter sends is
     // the text it was pressed on.
     const holdAfterEnter = (event: InputEvent) => {

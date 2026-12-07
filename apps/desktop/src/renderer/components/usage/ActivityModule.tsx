@@ -1139,6 +1139,14 @@ export function WorkActivityModule() {
   const projectRoot = useAppStore(
     (state) => state.project?.rootPath ?? state.projectBinding?.rootPath ?? "project",
   );
+  // Defer mounting the chart/3D skyline canvas until after the new-chat
+  // composer's first painted frame so ⌘⇧N never constructs canvas/layout work
+  // inside its synchronous focus commit.
+  const [hydrated, setHydrated] = useState(false);
+  useEffect(() => {
+    const rafId = window.requestAnimationFrame(() => setHydrated(true));
+    return () => window.cancelAnimationFrame(rafId);
+  }, []);
   const [preset, setPreset] = useState<AdeUsageRangePreset>(() => readActivityPersisted().preset);
   const cacheKey = `${projectRoot}:${preset}`;
   const [stats, setStats] = useState<AdeUsageStats | null>(() => workStatsCache.get(cacheKey) ?? null);
@@ -1166,25 +1174,31 @@ export function WorkActivityModule() {
   }, []);
 
   useEffect(() => {
+    if (!hydrated) return;
     const cached = workStatsCache.get(cacheKey) ?? null;
     setStats(cached);
     setLoading(!cached);
     void load(cacheKey, preset);
-  }, [cacheKey, load, preset]);
+  }, [cacheKey, hydrated, load, preset]);
 
   // Pick up background ledger-refresh completions whenever they land, instead of
   // a capped retry loop.
   useEffect(() => {
+    if (!hydrated) return undefined;
     const unsubscribe = window.ade?.usage?.onUpdate?.(() => {
       void load(cacheKey, preset);
     });
     return () => unsubscribe?.();
-  }, [cacheKey, load, preset]);
+  }, [cacheKey, hydrated, load, preset]);
 
   const changePreset = useCallback((next: AdeUsageRangePreset) => {
     setPreset(next);
     persistActivityPatch({ preset: next });
   }, []);
+
+  if (!hydrated) {
+    return <div className="mt-8 w-full" style={{ minHeight: 158 }} aria-hidden="true" />;
+  }
 
   // Width is the launch-shelf slot the parent gives this module, and the card
   // fills it so its edges line up with the shelf above.
