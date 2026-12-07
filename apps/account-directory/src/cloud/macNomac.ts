@@ -134,12 +134,17 @@ export async function macCall(env: CloudEnv, method: string, path: string, body?
 export const waitTimeoutMs = (waitSeconds: number): number => (waitSeconds + 10) * 1000;
 
 /**
- * One session's state. `waitSeconds` asks NoMac to hold the answer until the
- * session changes (`?wait=N`, a long poll) and allows for it
- * (`waitTimeoutMs`): only for background work, never for a read a client
- * waits on (`MAC_SESSION_READ_CLIENT_MS`).
+ * One session's state. `timeoutMs` caps the read. `waitSeconds` instead asks
+ * NoMac to hold the answer until the session changes (`?wait=N`, a long poll)
+ * and allows for it (`waitTimeoutMs`): only for background work, never for a
+ * read a client waits on (`MAC_SESSION_READ_CLIENT_MS`).
  */
-export async function readSession(env: CloudEnv, sessionId: string, timeoutMs?: number, waitSeconds?: number): Promise<MacSession | null | "unreadable"> {
+export async function readSession(
+  env: CloudEnv,
+  sessionId: string,
+  options: { timeoutMs?: number; waitSeconds?: never } | { waitSeconds: number; timeoutMs?: never } = {},
+): Promise<MacSession | null | "unreadable"> {
+  const { timeoutMs, waitSeconds } = options;
   const wait = waitSeconds != null && waitSeconds > 0 ? Math.min(50, Math.floor(waitSeconds)) : null;
   const answer = await macCall(
     env,

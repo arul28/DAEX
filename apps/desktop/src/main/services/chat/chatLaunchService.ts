@@ -1318,6 +1318,8 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
         activeStage = "fetch";
         // A fresh cloud clone fetched the start branch seconds ago: the lane create resolves it without a second fetch.
         const startFetch: StartFetchResult = record.startFetched === true ? { fetched: true, start: null } : await runFetchStage(record);
+        // Only the first attempt: a Retry later has no fresh clone behind it, so its lane create fetches.
+        record.startFetched = false;
         assertActive(record);
         activeStage = "checkout";
         await runCheckoutStage(record, startFetch);
@@ -1424,6 +1426,8 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     // Fixed now, so the stages shown and the lane created agree even if the
     // project's defaults change mid-launch.
     const start = chatLaunchLaneStart(laneConfig, laneDefaults()?.defaults.start ?? DEFAULT_LANE_START);
+    // A fresh cloud clone fetched the remote start branch seconds ago: no second fetch.
+    const startFetched = start?.on === "remote" && args.startFetched === true;
     // No template asked for: the project's default template (its new-lane defaults).
     const environment = deps.planEnvironment(laneConfig?.templateId ?? null);
     // An ADE Cloud launch's desktop stages: shown first and never run here.
@@ -1433,8 +1437,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       launch: { ...args, launchId, kind, ...(chat ? { chat } : {}) },
       laneId,
       laneName,
-      // A fresh cloud clone fetched the start branch seconds ago: no second fetch.
-      includeFetch: start?.on === "remote" && args.startFetched !== true,
+      includeFetch: start?.on === "remote" && !startFetched,
       includeEnvironment: environment.hasEnvironment,
       ...(priorStages.length ? { priorStages } : {}),
       templateName: environment.templateName,
@@ -1448,7 +1451,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       provider: args.provider ?? chat?.create.provider ?? null,
       createdBy: args.createdBy ?? null,
       templateId: environment.templateId,
-      startFetched: start?.on === "remote" && args.startFetched === true,
+      startFetched,
       messageSent: false,
       startNowRequested: false,
       checkoutAttempted: false,

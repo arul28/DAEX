@@ -17,6 +17,7 @@ import type { ProjectRegistry } from "../projects/projectRegistry";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { isAdeCloudMac } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { compareUpdateVersions } from "../../../../desktop/src/shared/updateVersions";
+import { revealLeanPrimaryWork } from "../../../../desktop/src/main/services/projects/cloudPartialClone";
 
 /**
  * After a failed update check or start, the idle step waits this long before
@@ -46,10 +47,10 @@ export function createCloudComputerReports(deps: {
   getCloudBrainAccess: () => Promise<CloudBrainAccess>;
   version: string;
   /** `$ADE_HOME`: where a Mac's supervisor and this brain leave the update handshake. */
-  adeHome?: string;
+  adeHome: string;
   /** Stops this brain for the supervisor's update (a Mac's `SIGTERM` to itself); its loop starts the next one. */
-  stopForUpdate?: () => void;
-  logger?: { warn(event: string, data?: unknown): void; info?(event: string, data?: unknown): void };
+  stopForUpdate: () => void;
+  logger?: { warn(event: string, data?: unknown): void; info(event: string, data?: unknown): void };
 }) {
   const { instanceId, projectRegistry, getCloudBrainAccess } = deps;
   let updateRetryAt = 0;
@@ -70,19 +71,20 @@ export function createCloudComputerReports(deps: {
   const bootedRuntimes = async () => (await openRuntimes()).runtimes;
   /** A Mac at an idle moment: the drive's newer build, noted at start, is installed now between two brain runs. */
   const updateMacWhenIdle = (stillIdle: () => boolean): boolean => {
-    if (!deps.adeHome || !deps.stopForUpdate) return false;
     const runtimeDir = path.join(deps.adeHome, "runtime");
     let target: string;
     try {
       target = fs.readFileSync(path.join(runtimeDir, MAC_UPDATE_DUE_FILE), "utf8").trim();
-    } catch {
+    } catch (error) {
+      // No file: nothing newer was found at start.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") deps.logger?.warn("cloud.mac_idle_update_unreadable", { error: error instanceof Error ? error.message : String(error) });
       return false;
     }
     if (!RELEASE_VERSION.test(target) || compareUpdateVersions(target, deps.version) <= 0 || !stillIdle()) return false;
     const asked = path.join(runtimeDir, MAC_UPDATE_NOW_FILE);
     fs.writeFileSync(`${asked}.tmp`, `${target}\n`);
     fs.renameSync(`${asked}.tmp`, asked);
-    deps.logger?.info?.("cloud.mac_idle_update", { from: deps.version, to: target });
+    deps.logger?.info("cloud.mac_idle_update", { from: deps.version, to: target });
     deps.stopForUpdate();
     return true;
   };
@@ -107,6 +109,8 @@ export function createCloudComputerReports(deps: {
           if (lane.laneType !== "primary") prState ??= runtime.prService?.getForLane(lane.id)?.state ?? null;
           if (unpushed) continue;
           try {
+            // A lean main folder keeps most files off disk; work put there is made visible to git first.
+            if (lane.laneType === "primary" && lane.worktreePath) await revealLeanPrimaryWork(lane.worktreePath, deps.logger);
             const work = await runtime.laneService.readUnsavedWork(lane.id);
             if (work.dirty) unpushed = true;
             else if (work.unpushedCommits > 0) unpushed = !(await runtime.laneService.getAutoArchiveFacts(lane.id)).mergedPrHasHead;

@@ -1334,7 +1334,7 @@ export async function startServerLaunch(
     os: parsed.os === "mac" ? "mac" : "linux",
     replay: outcome.kind === "replayed",
     createMs: Date.now() - createStartedAt,
-    msSinceStart: Number.isFinite(after.created_at) ? Math.max(0, Date.now() - after.created_at) : null,
+    msSinceStart: msSinceLaunchStart(after, Date.now()),
   });
   return json(await withMacFacts(env, recordOf(after, now), userId), outcome.kind === "made" ? 201 : 200);
 }
@@ -1785,6 +1785,11 @@ export function parseSignIn(value: unknown): CloudLaunchSignIn | null | undefine
   };
 }
 
+/** The time since a launch's start, for its timing logs; null for a row with no start. */
+function msSinceLaunchStart(row: Pick<LaunchRow, "created_at">, now: number): number | null {
+  return Number.isFinite(row.created_at) ? Math.max(0, now - row.created_at) : null;
+}
+
 /**
  * One log line per stage a report finishes (`cloud.launch_stage_done`) and
  * one when the launch ends (`cloud.launch_finished`), each with the time
@@ -1794,7 +1799,7 @@ export function parseSignIn(value: unknown): CloudLaunchSignIn | null | undefine
  * repository, a prompt or an error's text.
  */
 function logStageTimings(row: LaunchRow, stages: CloudLaunchStage[] | null, state: string | null, now: number): void {
-  const msSinceStart = Number.isFinite(row.created_at) ? Math.max(0, now - row.created_at) : null;
+  const msSinceStart = msSinceLaunchStart(row, now);
   if (stages) {
     const before = new Map(parseJsonColumn<CloudLaunchStage[]>(row.stages_json, [], { launchId: row.launch_id, column: "stages_json" })
       .map((stage) => [stage.id, stage.status]));
@@ -2662,7 +2667,7 @@ export async function handleLaunchJoin(request: Request, env: CloudEnv, path: st
       reportCloudFailure("cloud.computer_join_network_failed", { message: error instanceof Error ? error.message : "unknown" });
     }),
   ]);
-  logCloud("cloud.launch_joined", { launchId, userId: row.user_id, rejoin, msSinceStart: Number.isFinite(row.created_at) ? Math.max(0, now - row.created_at) : null });
+  logCloud("cloud.launch_joined", { launchId, userId: row.user_id, rejoin, msSinceStart: msSinceLaunchStart(row, now) });
   return json({ url: link.url, joinExpiresAt });
 }
 

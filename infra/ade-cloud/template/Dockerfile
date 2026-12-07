@@ -40,7 +40,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Git from source: Debian 12 ships git 2.39, and `git backfill` (git 2.49 and
 # newer) is what fills a cloud lane's partial clone with its history in one
-# pass (`startPartialCloneBackfill` in projectScaffoldService.ts); an older git
+# pass (`startPartialCloneBackfill` in cloudPartialClone.ts); an older git
 # refetches all of HEAD's history instead. Pinned to a release and its
 # kernel.org SHA-256, built without Perl, Python, Tcl/Tk or translations (none
 # of which ADE or an agent's git needs), installed under /usr/local (and
@@ -56,10 +56,11 @@ RUN set -eu; \
     curl -fsSL "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.xz" -o /tmp/git.tar.xz; \
     echo "${GIT_SHA256}  /tmp/git.tar.xz" | sha256sum -c -; \
     mkdir /tmp/git-src; tar -xJf /tmp/git.tar.xz -C /tmp/git-src --strip-components=1; \
-    make -C /tmp/git-src -j"$(nproc)" prefix=/usr/local NO_PERL=YesPlease NO_PYTHON=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease INSTALL_SYMLINKS=YesPlease all > /tmp/git-build.log 2>&1 \
-      || { tail -n 50 /tmp/git-build.log >&2; exit 1; }; \
-    make -C /tmp/git-src prefix=/usr/local NO_PERL=YesPlease NO_PYTHON=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease INSTALL_SYMLINKS=YesPlease install > /tmp/git-build.log 2>&1 \
-      || { tail -n 50 /tmp/git-build.log >&2; exit 1; }; \
+    flags="prefix=/usr/local NO_PERL=YesPlease NO_PYTHON=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease INSTALL_SYMLINKS=YesPlease"; \
+    for target in all install; do \
+      make -C /tmp/git-src -j"$(nproc)" $flags "$target" > /tmp/git-build.log 2>&1 \
+        || { tail -n 50 /tmp/git-build.log >&2; exit 1; }; \
+    done; \
     rm -rf /tmp/git-src /tmp/git.tar.xz /tmp/git-build.log; \
     apt-get purge -y libcurl4-openssl-dev libexpat1-dev zlib1g-dev libssl-dev > /dev/null; \
     rm -rf /var/lib/apt/lists/*; \
@@ -172,14 +173,14 @@ ARG PNPM_VERSION=latest
 ARG YARN_VERSION=stable
 ARG BUN_VERSION=1.4.5
 ARG UV_VERSION=0.13.13
+ENV COREPACK_HOME=/var/cache/ade/corepack \
+    COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 RUN set -eu; \
     mkdir -p /var/cache/ade/corepack; \
     npm install -g --no-audit --no-fund "corepack@${COREPACK_VERSION}" > /dev/null; \
     rm -rf /root/.npm; \
     corepack enable; \
-    COREPACK_HOME=/var/cache/ade/corepack COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack install -g "pnpm@${PNPM_VERSION}" "yarn@${YARN_VERSION}"; \
-    COREPACK_HOME=/var/cache/ade/corepack pnpm --version; \
-    COREPACK_HOME=/var/cache/ade/corepack yarn --version; \
+    corepack install -g "pnpm@${PNPM_VERSION}" "yarn@${YARN_VERSION}"; \
     curl -fsSL https://bun.sh/install -o /tmp/bun-install.sh; \
     # Its own HOME: the installer adds itself to the shell profile it finds there.
     mkdir /tmp/bun-home; HOME=/tmp/bun-home BUN_INSTALL=/opt/bun bash /tmp/bun-install.sh "bun-v${BUN_VERSION}" > /dev/null; \
@@ -191,7 +192,7 @@ RUN set -eu; \
     UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh /tmp/uv-install.sh > /dev/null; \
     rm -f /tmp/uv-install.sh; \
     uv --version | grep -q "^uv ${UV_VERSION}"; uvx --version > /dev/null; \
-    echo "pnpm $(COREPACK_HOME=/var/cache/ade/corepack pnpm --version), yarn $(COREPACK_HOME=/var/cache/ade/corepack yarn --version), bun ${BUN_VERSION}, uv ${UV_VERSION}"
+    echo "pnpm $(pnpm --version), yarn $(yarn --version), bun ${BUN_VERSION}, uv ${UV_VERSION}"
 
 # The agents this ADE release pins, baked in read-only under /opt/ade-tools
 # (the tools cache's own layout), so a lane's first turn on Codex, Claude or
@@ -270,8 +271,6 @@ ENV ADE_HOME=/home/node/.ade \
     npm_config_cache=/var/cache/ade/npm \
     PIP_CACHE_DIR=/var/cache/ade/pip \
     YARN_CACHE_FOLDER=/var/cache/ade/yarn \
-    COREPACK_HOME=/var/cache/ade/corepack \
-    COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
     UV_CACHE_DIR=/var/cache/ade/uv \
     BUN_INSTALL_CACHE_DIR=/var/cache/ade/bun
 ENTRYPOINT ["tini", "--", "/usr/local/bin/ade-entrypoint.sh"]

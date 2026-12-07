@@ -1028,7 +1028,7 @@ export async function syncMac(env: CloudEnv, row: ComputerRow, now: number, reas
       .bind(now, row.instance_id, now - MAC_CLIENT_READ_HOLD_MS).run();
     if ((held.meta?.changes ?? 0) !== 1) return;
   }
-  const session = await readSession(env, row.mac_session_id, client ? MAC_SESSION_READ_CLIENT_MS : undefined);
+  const session = await readSession(env, row.mac_session_id, client ? { timeoutMs: MAC_SESSION_READ_CLIENT_MS } : {});
   if (session === "unreadable") return;
   if (client) {
     if (session?.id !== row.mac_session_id) return;
@@ -1288,7 +1288,7 @@ export async function watchMacReady(env: CloudEnv, instanceId: string): Promise<
       .bind(instanceId, instanceId).first<{ mac_session_id: string | null }>();
     const sessionId = started?.mac_session_id;
     if (!sessionId) return;
-    const session = await readSession(env, sessionId, undefined, MAC_READY_WATCH_S);
+    const session = await readSession(env, sessionId, { waitSeconds: MAC_READY_WATCH_S });
     if (session === "unreadable" || !session || session.state !== "ready") return;
     // Read again: the create's adoption (a pending row taking its id) and any stop happened meanwhile.
     const row = await macRowOf(env, instanceId);

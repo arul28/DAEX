@@ -1705,7 +1705,7 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   for a private repository before the computer is made; the composer reads the
   same check.
 - **A lane's first clone checks out once.** A server launch's clone
-  (`cloneArgsFor`, `projectScaffoldService.ts`) is `--filter=blob:none
+  (`cloneArgsFor`, `projects/cloudPartialClone.ts`) is `--filter=blob:none
   --single-branch --no-tags --no-checkout`: the default branch's commits and
   trees, no file contents and no checkout. The computer has one lane, so the
   lane's worktree is the one checkout. Then (`finishLeanClone`) the default
@@ -1714,14 +1714,20 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   the index, its top-level files and `.daex/` / `.ade/` on disk, every other
   file skip-worktree, so `git status` is clean, `git worktree add` gives the
   lane every file, and no sparse-checkout is copied into it. A failed step
-  checks the main folder out in full. Before the lane is made the brain puts
+  checks the main folder out in full; an empty repository is left as cloned.
+  Work someone writes in the main folder on a path it keeps off disk is
+  hidden from git until DAEX reads the computer's unsaved work (its idle
+  report and its delete's push): then every such file on disk turns back into
+  an ordinary entry (`revealLeanPrimaryWork`), so it is committed, pushed and
+  warned about like any other change. Before the lane is made the brain puts
   back on disk, in the main folder, the tracked files a lane setup reads from
   the project root (`materializePrimaryPaths` of `laneSetupPrimaryPaths`: env
   file sources, copied paths, the compose file, setup scripts of every
   template and the lane env config). A lane on an existing branch gets that
   branch fetched first (`fetchCloneBranch`). A lane that starts from the
   default branch right after this boot cloned it skips the launch's Fetch
-  stage (`ChatLaunchArgs.startFetched`); any other start fetches as before.
+  stage (`ChatLaunchArgs.startFetched`, first attempt only); any other start,
+  and a Retry, fetches as before.
   Not `--filter=tree:0`: measured on DAEX's own repository, a treeless copy
   saves under a second, but `git backfill` then fetches trees one at a time
   (over 300 s, against 35 s blobless), and so would DAEX's own diffs.

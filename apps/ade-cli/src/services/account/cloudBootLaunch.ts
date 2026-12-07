@@ -112,7 +112,7 @@ export type CloudBootLaunchDeps = {
    * lane on an existing branch (a partial clone has its default branch only).
    * Best effort; a branch GitHub lacks comes from the lane's backup.
    */
-  fetchLaneBranch?: (rootPath: string, branch: string) => Promise<void>;
+  fetchLaneBranch?: (rootPath: string, branch: string) => Promise<unknown>;
   /**
    * Before the lane: puts back on disk, in the project's main folder, the
    * tracked files its lane setup reads from there (a partial clone checks out
@@ -584,8 +584,9 @@ function launchPayloadOf(
     // Never a target again: this computer is the launch's.
     cloud: null,
     priorStages: priorStages.map((stage) => ({ id: stage.id, status: "done", endedAt, detail: stage.detail ?? null })),
-    // The clone just fetched the default branch a new lane starts from: no second fetch.
-    ...(options.startFetched && facts.mode === "new" && facts.start?.from === "default" ? { startFetched: true } : {}),
+    // The clone just fetched the default branch a new lane starts from: no second fetch. Always
+    // written, so an app's own args never carry one in.
+    startFetched: options.startFetched === true && facts.mode === "new" && facts.start?.from === "default" ? true : undefined,
   };
 }
 
@@ -1317,7 +1318,7 @@ export type CloudBootLaunchHost = {
    * The project-root paths its lane setups may read (`laneSetupPrimaryPaths`
    * of the project's templates and lane env config), for `preparePrimary`.
    */
-  laneSetupPaths?: (projectId: string) => Promise<string[]>;
+  laneSetupPaths: (projectId: string) => Promise<string[]>;
 };
 
 /**
@@ -1361,7 +1362,7 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
       import("../../../../desktop/src/main/services/adeCloud/cloudSleep"),
       import("../../../../desktop/src/main/services/adeCloud/cloudMachines"),
       import("../../../../desktop/src/main/services/ai/pinnedProviderTools"),
-      import("../../../../desktop/src/main/services/projects/projectScaffoldService"),
+      import("../../../../desktop/src/main/services/projects/cloudPartialClone"),
     ]);
     const chromium = headless.findHeadlessChromium();
     const { account, cloudInstanceId } = host;
@@ -1404,17 +1405,11 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
         logger,
       }),
       setUpProject: async (originUrl) => await setUpRepositoryOnThisMachine(host.projectRegistry, originUrl, host.holdCloudWork, { partialClone: true }),
-      fetchLaneBranch: async (rootPath, branch) => {
-        await fetchCloneBranch(rootPath, branch, logger);
+      fetchLaneBranch: (rootPath, branch) => fetchCloneBranch(rootPath, branch, logger),
+      preparePrimary: async (projectId, rootPath) => {
+        const paths = await host.laneSetupPaths(projectId);
+        if (paths.length) await materializePrimaryPaths(rootPath, paths, logger);
       },
-      ...(host.laneSetupPaths
-        ? {
-            preparePrimary: async (projectId: string, rootPath: string) => {
-              const paths = await host.laneSetupPaths!(projectId);
-              if (paths.length) await materializePrimaryPaths(rootPath, paths, logger);
-            },
-          }
-        : {}),
       // Not on a DAEX Cloud Mac: its drive is a fixed 20 GB, and the fill downloads the whole history the partial clone saved.
       ...(isAdeCloudMac() ? {} : { fillCloneHistory: (rootPath: string) => startPartialCloneBackfill(rootPath, logger) }),
       waitForChatEnd: host.waitForChatEnd,

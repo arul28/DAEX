@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createProjectScaffoldService, materializePrimaryPaths } from "./projectScaffoldService";
+import { materializePrimaryPaths, revealLeanPrimaryWork } from "./cloudPartialClone";
+import { createProjectScaffoldService } from "./projectScaffoldService";
 
 // A DAEX Cloud lane's clone checks files out once, in the lane's worktree.
 // The main folder keeps a lean index: if it read as dirty, or if the lane's
@@ -83,5 +84,11 @@ describe.skipIf(process.platform === "win32")("a DAEX Cloud lane's clone", () =>
     expect(fs.statSync(path.join(rootPath, "scripts/setup.sh")).mode & 0o111).not.toBe(0);
     expect(fs.existsSync(path.join(rootPath, "apps/web/index.ts"))).toBe(false);
     expect(git(rootPath, "status", "--porcelain", "--untracked-files=no")).toBe("");
+
+    // Work written by hand on a path the folder keeps off disk is hidden from git until DAEX reads unsaved work.
+    fs.writeFileSync(path.join(rootPath, "apps/web/index.ts"), "export const changed = 1;\n");
+    expect(git(rootPath, "status", "--porcelain", "--untracked-files=no")).toBe("");
+    expect(await revealLeanPrimaryWork(rootPath, logger)).toBe(1);
+    expect(git(rootPath, "status", "--porcelain", "--untracked-files=no")).toBe("M apps/web/index.ts");
   }, 60_000);
 });

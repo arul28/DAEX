@@ -10,7 +10,8 @@ vi.mock("../git/git", async (importOriginal) => ({
   runGit: runGitMock,
 }));
 
-import { cloneArgsFor, createProjectScaffoldService } from "./projectScaffoldService";
+import { cloneArgsFor } from "./cloudPartialClone";
+import { createProjectScaffoldService } from "./projectScaffoldService";
 
 function makeLogger() {
   return {
