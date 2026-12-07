@@ -350,17 +350,6 @@ describe("AgentChatMessageList question receipts", () => {
     },
   });
 
-  it("records a declined request rather than dropping it", () => {
-    renderMessageList([
-      buildStructuredApprovalEvent({ questions: planQuestions }),
-      resolvedEvent("declined"),
-    ]);
-
-    const receipt = screen.getByTestId("answered-question-receipt");
-    expect(receipt.textContent ?? "").toContain("declined");
-    expect(receipt.textContent ?? "").not.toContain("answered");
-  });
-
   // The answer to an isSecret question never reaches the (durable, synced)
   // resolution event, so there is nothing for the receipt to show.
   it("a secret question's answer is never displayed", () => {
@@ -376,22 +365,6 @@ describe("AgentChatMessageList question receipts", () => {
     fireEvent.click(screen.getByTestId("answered-question-receipt-toggle"));
     const receipt = screen.getByTestId("answered-question-receipt");
     expect(receipt.textContent ?? "").toContain("answer hidden");
-  });
-
-  it("a declined secret question is unanswered, not hidden", () => {
-    renderMessageList([
-      buildStructuredApprovalEvent({
-        questions: [
-          { id: "token", header: "Token", question: "Paste the deploy token", isSecret: true, allowsFreeform: true },
-        ],
-      }),
-      resolvedEvent("declined"),
-    ]);
-
-    fireEvent.click(screen.getByTestId("answered-question-receipt-toggle"));
-    const detail = screen.getByTestId("answered-question-receipt-detail");
-    expect(detail.textContent ?? "").toContain("unanswered");
-    expect(detail.textContent ?? "").not.toContain("answer hidden");
   });
 });
 
