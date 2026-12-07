@@ -4780,6 +4780,12 @@ type CursorRuntime = {
    * would fail the same way, so it is not offered (`cursorFailureOffersResume`).
    */
   failureWithoutResumeTurnId?: string | null;
+  /**
+   * The turn whose local run, once Cursor starts it, is recorded as resumable
+   * (`worker_exit`) until the turn ends, so a brain that dies mid-turn leaves
+   * it resumable after a restart. Not set for a compaction.
+   */
+  resumableRunTurnId?: string | null;
   poolKey: string;
   poolGeneration: number;
   sdk: CursorSdkPooled;
@@ -70150,6 +70156,12 @@ export function createAgentChatService(args: {
       runtime.sdkControlBuffer = null;
       runtime.sdkAgentId = event.agentId;
       runtime.sdkRunId = event.runId;
+      // Cursor started this turn's run, so it may save steps: resumable if the
+      // turn never ends here (the brain dies), until its own end decides.
+      const resumableTurnId = runtime.resumableRunTurnId;
+      if (resumableTurnId && resumableTurnId === runtime.activeTurnId) {
+        managed.cursorResumableTurn = { turnId: resumableTurnId, agentId: event.agentId, reason: "worker_exit", at: nowIso() };
+      }
       // Scope the in-flight turn's watch to this run so a previously
       // abandoned run's late events cannot mark it seen.
       if (runtime.sdkSilenceWatch && runtime.sdkSilenceWatch.runId === null) {
@@ -71625,18 +71637,19 @@ export function createAgentChatService(args: {
     let promptSent = false;
     let cursorLaneGuidance: string | null = null;
     const compactOnly = args.compactOnly === true;
-    /** The run id before the send; set only once the send is made. */
-    let runIdBeforeSend: string | null | undefined;
     /**
-     * Remember this turn for `resume_turn` once Cursor started its run (it may
-     * then have saved a step). A compaction is Cursor's summarize, which
-     * `resumeTurn` refuses.
+     * How the turn ended, for `resume_turn`. The record exists only once Cursor
+     * started this turn's run (`onRunStarted`, as `worker_exit`); a stop or a
+     * failure that offers a resume keeps it with its reason, anything else
+     * drops it. A compaction never has one: `resumeTurn` refuses a summarize.
      */
-    const noteResumableTurn = (reason: CursorResumableTurn["reason"]): void => {
-      if (compactOnly || runIdBeforeSend === undefined || managed.runtime !== runtime) return;
-      if (reason === "failed" && runtime.failureWithoutResumeTurnId === turnId) return;
-      if (!runtime.sdkAgentId || !runtime.sdkRunId || runtime.sdkRunId === runIdBeforeSend) return;
-      managed.cursorResumableTurn = { turnId, agentId: runtime.sdkAgentId, reason, at: nowIso() };
+    const settleResumableTurn = (reason: CursorResumableTurn["reason"] | null): void => {
+      if (runtime.resumableRunTurnId === turnId) runtime.resumableRunTurnId = null;
+      const record = managed.cursorResumableTurn;
+      if (record?.turnId !== turnId) return;
+      const offered = reason !== null && !(reason === "failed" && runtime.failureWithoutResumeTurnId === turnId);
+      if (offered) managed.cursorResumableTurn = { ...record, reason, at: nowIso() };
+      else delete managed.cursorResumableTurn;
     };
     try {
       // The model params do not depend on the prompt, so their catalog lookup
@@ -71780,7 +71793,7 @@ export function createAgentChatService(args: {
 
       const silenceWatch = armCursorSdkSilenceWatch(runtime, turnId);
       promptSent = true;
-      runIdBeforeSend = runtime.sdkRunId;
+      if (!compactOnly) runtime.resumableRunTurnId = turnId;
       const sendPromise = runtime.sdk.sendPrompt({
         promptText,
         ...(images.length ? { images } : {}),
@@ -71896,7 +71909,7 @@ export function createAgentChatService(args: {
         if (managed.runtime !== runtime) return { kind: "settled" };
       }
       if (runtime.interrupted || resultStatus === "cancelled") {
-        noteResumableTurn("stopped");
+        settleResumableTurn("stopped");
         markSessionIdleWithFreshCache(managed);
         cancelQueuedSteers(managed, runtime, "interrupted");
         // A Stop that kept the queue runs it next (`keepQueueThroughStop`).
@@ -71908,7 +71921,7 @@ export function createAgentChatService(args: {
         if (!cursorFailureOffersResume({ message: readErrorMessage(resultRecord?.error) })) {
           runtime.failureWithoutResumeTurnId = turnId;
         }
-        noteResumableTurn("failed");
+        settleResumableTurn("failed");
         markSessionIdleWithFreshCache(managed);
         // A failed compaction says nothing about the messages queued behind it,
         // so they still go, with the full chat.
@@ -71917,6 +71930,7 @@ export function createAgentChatService(args: {
         emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
         emitChatEvent(managed, doneEvent);
       } else {
+        settleResumableTurn(null);
         markSessionIdleWithFreshCache(managed);
         emitChatEvent(managed, { type: "status", turnStatus: "completed", turnId });
         emitChatEvent(managed, doneEvent);
@@ -71961,7 +71975,7 @@ export function createAgentChatService(args: {
       if (ownsChat) {
         const classified = runtime.interrupted ? null : classifyCursorTurnFailure(managed, error);
         if (classified && !cursorFailureOffersResume(classified)) runtime.failureWithoutResumeTurnId = turnId;
-        noteResumableTurn(
+        settleResumableTurn(
           runtime.interrupted
             ? "stopped"
             : isCursorSdkWorkerExitText(readErrorMessage(error)) ? "worker_exit" : "failed",
@@ -83319,6 +83333,7 @@ export function createAgentChatService(args: {
   ): Promise<AgentChatRecoverTurnResult> => {
     const interruptedTurnId = turnId.trim();
     if (!interruptedTurnId) throw new Error("Resuming a turn requires a turn id.");
+    assertChatRuntimeOwnedHere(sessionId, "resume a turn in");
     if (managed.session.provider !== "cursor") {
       throw new AdeExpectedError(`${providerDisplayLabel(managed.session.provider, "The agent")} turns cannot be resumed.`, "user");
     }

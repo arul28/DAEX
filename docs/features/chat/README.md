@@ -1852,9 +1852,9 @@ store, so later sends are refused (`Agent <id> already has active run`).
 `sendExpiringDeadRun` (`cursorSdkWorker.ts`) expires it with `local.force` and
 re-sends, keeping the agent and history.
 
-A Stop that arrives while a run is still starting (before `currentRun` exists;
-the SDK can spend minutes loading plugins first) is held and applied the moment
-the run exists, so the turn does not run on.
+A Stop that arrives while a run is still starting (images prepared, agent
+reopened, or the SDK loading plugins, which can take minutes) is held: the send
+does not start, or the run is cancelled the moment it exists.
 
 ### Resuming an interrupted Cursor turn
 
@@ -1863,10 +1863,12 @@ stopped, failed, or with its worker gone, from its last saved step
 (`agent.resumeTurn()`, @cursor/sdk 1.5.4+). It works from a fresh worker after a
 crash: the SDK only needs the old process to be gone.
 
-- The chat service remembers one resumable turn per chat
-  (`cursorResumableTurn`, persisted) once Cursor started its run. Any later turn,
-  or a rotation to a new agent, supersedes it. Auth and usage-limit failures do
-  not offer it; their own cards are the next step.
+- The chat service records one resumable turn per chat (`cursorResumableTurn`,
+  persisted) as soon as Cursor starts its run, so a brain that dies mid-turn
+  leaves it resumable after a restart. The turn's end keeps it (stopped,
+  failed, worker gone) or drops it (completed). Any later turn, or a rotation
+  to a new agent, supersedes it. Auth and usage-limit failures do not offer it;
+  their own cards are the next step.
 - The resume is a new turn with no user message; its `status: started` carries
   `resumedFromTurnId`. The worker passes the same inline MCP servers as a send,
   and shows nothing until Cursor starts the run.

@@ -34,7 +34,6 @@ import {
   type CursorSdkShellOutputWireEvent,
   cursorSdkOmittedInlineMcpPromptNote,
   sendCursorSdkSkippingBlockedInlineMcp,
-  withoutCursorSdkInlineMcpServers,
   type CursorSdkGoalReading,
   cursorSdkGoalFromCheckpoint,
   isCursorSdkBusyErrorText,
@@ -353,39 +352,48 @@ async function sendWithInlineMcpServers(
       if (noted) omittedInlineMcpNoteAgentId = agentId;
     },
   });
-  if (!newlyBlocked.length) return;
-  const event: CursorSdkInlineMcpOmittedWireEvent = {
-    type: CURSOR_SDK_INLINE_MCP_OMITTED_EVENT,
-    servers: newlyBlocked,
-  };
-  post({ type: "sdk_event", event, runtime: "local" });
+  postInlineMcpOmitted(newlyBlocked);
 }
 
 /**
  * `agent.resumeTurn()`: continue the last interrupted turn from its last saved
- * step, sending no prompt. The SDK refuses when the run was sent with inline
- * MCP servers and this call passes none (`resume_options_missing`), so it gets
- * the same set a send would get now: the configured servers minus the ones the
- * team policy blocks, or an empty set when every one is blocked. The turn's
- * mode is the SDK's to keep, and `local.force` does not apply to a resume.
+ * step, sending no prompt. It carries the inline MCP servers a send would carry
+ * now, with the same one retry when the team policy blocks some
+ * (`sendCursorSdkSkippingBlockedInlineMcp`). The SDK refuses when the run was
+ * sent with servers and the resume passes none (`resume_options_missing`), so
+ * a chat with configured servers that all ended up blocked passes an empty
+ * set. The turn's mode is the SDK's to keep; `local.force` does not apply.
  */
 async function resumeInterruptedTurn(
   target: SdkAgent,
   options: SendOptionsWithAdeMode,
   skipFromHost: readonly string[] | undefined,
 ): Promise<void> {
-  if (typeof target.resumeTurn !== "function") {
+  const resumeTurn = target.resumeTurn?.bind(target);
+  if (!resumeTurn) {
     throw Object.assign(new Error("This Cursor SDK build cannot resume a turn."), { code: "resume_unsupported" });
   }
   const configured = initState?.mcpServers;
-  const servers = configured
-    ? withoutCursorSdkInlineMcpServers(configured, skipFromHost ?? []) ?? {}
-    : undefined;
   const { mode: _mode, local: _local, ...rest } = options;
-  currentRun = await target.resumeTurn({
-    ...rest,
-    ...(servers ? { mcpServers: servers as SendOptions["mcpServers"] } : {}),
+  const { newlyBlocked } = await sendCursorSdkSkippingBlockedInlineMcp({
+    servers: configured,
+    skip: skipFromHost ?? [],
+    send: async (servers) => {
+      const mcpServers = servers ?? (configured ? {} : undefined);
+      currentRun = await resumeTurn({
+        ...rest,
+        ...(mcpServers ? { mcpServers: mcpServers as SendOptions["mcpServers"] } : {}),
+      });
+    },
   });
+  postInlineMcpOmitted(newlyBlocked);
+}
+
+/** Tell the main process which inline MCP servers the team policy blocked this time. */
+function postInlineMcpOmitted(servers: string[]): void {
+  if (!servers.length) return;
+  const event: CursorSdkInlineMcpOmittedWireEvent = { type: CURSOR_SDK_INLINE_MCP_OMITTED_EVENT, servers };
+  post({ type: "sdk_event", event, runtime: "local" });
 }
 
 function isCursorSdkBackoffError(error: unknown): boolean {
@@ -945,7 +953,23 @@ async function cursorSdkSendMessage(
   return materialized.length ? { text, images: materialized } : text;
 }
 
+/**
+ * A local send, resume or compaction, flagged as starting from its first line:
+ * images are prepared and the agent reopened before Cursor starts the run, and
+ * a cancel in any of that time must still count (`cancelBeforeRunStart`).
+ */
 async function sendPrompt(payload: CursorSdkSendPrompt): Promise<unknown> {
+  localRunStarting = true;
+  cancelBeforeRunStart = false;
+  try {
+    return await runLocalPrompt(payload);
+  } finally {
+    localRunStarting = false;
+    cancelBeforeRunStart = false;
+  }
+}
+
+async function runLocalPrompt(payload: CursorSdkSendPrompt): Promise<unknown> {
   if (!initState) throw new Error("Cursor SDK worker is not initialized.");
   if (payload.resetConversation && localAgentPrompted) {
     await resetLocalAgent();
@@ -1002,10 +1026,13 @@ async function sendPrompt(payload: CursorSdkSendPrompt): Promise<unknown> {
     // may still be working; `sendExpiringDeadRun` covers the one proven dead.
     local: { force: payload.forceExpireActiveRun === true },
   };
+  // Stopped before anything reached Cursor: start nothing.
+  if (cancelBeforeRunStart) {
+    post({ type: "log", level: "info", message: "Cursor SDK send cancelled before its run started." });
+    return { status: "cancelled" };
+  }
   startAccountEmailLookup();
   runTelemetry.beginRun(payload.modelSdkId ?? initState.modelSdkId, summarize ? "manual" : "auto");
-  localRunStarting = true;
-  cancelBeforeRunStart = false;
   try {
     if (summarize) {
       const skipped = await summarizeOrSkip(agent);
