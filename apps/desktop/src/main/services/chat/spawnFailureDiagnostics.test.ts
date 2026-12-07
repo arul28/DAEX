@@ -120,7 +120,7 @@ describe("cross-account quota hint", () => {
     const withUnpolled = {
       windows: [
         ...snapshot.windows,
-        { provider: "claude" as const, accountId: "claude:unpolled", windowType: "weekly" as const, percentUsed: Number.NaN },
+        window("claude:unpolled", "claude", Number.NaN, inHours(2), "weekly"),
       ],
       accounts: [
         ...snapshot.accounts,
