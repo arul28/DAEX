@@ -59,6 +59,65 @@ describe("check-test-hygiene", () => {
     });
   });
 
+  it("ignores timer promises driven by vi.useFakeTimers while flagging real wall-clock sleeps", () => {
+    const fakeOnly = `
+      it("uses fake timers", async () => {
+        vi.useFakeTimers();
+        const done = new Promise((r) => setTimeout(r, 1000));
+        await vi.advanceTimersByTimeAsync(1000);
+        await done;
+        vi.useRealTimers();
+        expect(1).toBe(1);
+      });
+    `;
+    assert.deepEqual(analyzeTestSource(fakeOnly), {});
+
+    const suiteFake = `
+      beforeEach(() => {
+        vi.useFakeTimers();
+      });
+      it("waits under suite fake timers", async () => {
+        const p = new Promise((resolve) => setTimeout(resolve, 250));
+        await vi.advanceTimersByTimeAsync(250);
+        await p;
+        expect(true).toBe(true);
+      });
+    `;
+    assert.deepEqual(analyzeTestSource(suiteFake), {});
+
+    const mixed = `
+      it("uses fake timers first", async () => {
+        vi.useFakeTimers();
+        const p = new Promise((r) => setTimeout(r, 100));
+        await vi.advanceTimersByTimeAsync(100);
+        await p;
+        vi.useRealTimers();
+        expect(1).toBe(1);
+      });
+      it("sleeps on real clock", async () => {
+        await new Promise((r) => setTimeout(r, 50));
+        expect(1).toBe(1);
+      });
+    `;
+    assert.deepEqual(analyzeTestSource(mixed), { "no-wall-clock-sleep": 1 });
+  });
+
+  it("flags focused and skipped parameterized tables while allowing skipIf and runIf", () => {
+    const src = `
+      it.only.each([1, 2])("focused table %s", (n) => expect(n).toBeGreaterThan(0));
+      test.skip.each([1, 2])("skipped table %s", (n) => expect(n).toBeGreaterThan(0));
+      describe.only.each(["a"])("focused suite %s", () => {});
+      it.each([1]).skip("trailing skip %s", (n) => expect(n).toBe(1));
+      it.skip.each\`
+        a
+        \${1}
+      \`("tagged table", ({ a }) => expect(a).toBe(1));
+      it.skipIf(process.platform !== "win32").each([1])("conditional table", (n) => expect(n).toBe(1));
+      it.runIf(process.platform === "darwin")("conditional run", () => expect(1).toBe(1));
+    `;
+    assert.deepEqual(analyzeTestSource(src), { "no-skipped-test": 5 });
+  });
+
   it("ratchets growth while allowing drops", () => {
     const baseline = { "a.test.ts": { "no-source-file-read": 2 } };
     assert.deepEqual(compareHygieneCounts(baseline, { "a.test.ts": { "no-source-file-read": 1 } }), {

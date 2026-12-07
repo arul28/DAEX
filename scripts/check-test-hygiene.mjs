@@ -38,10 +38,33 @@ const SOURCE_READ_RE =
 const DOM_RENDER_RE =
   /@vitest-environment\s+(?:jsdom|happy-dom)\b|from\s+["']@testing-library\/react["']|\brenderTo(?:StaticMarkup|String)\s*\(/;
 
-const WALL_CLOCK_SLEEP_RE =
-  /new\s+Promise\s*(?:<[^>\n]+>)?\s*\(\s*(?:\(\s*\w+\s*\)|\w+)\s*=>\s*setTimeout\s*\(/g;
+const SKIPPED_TEST_RE =
+  /\b(?:it|test|describe)(?:\.(?:concurrent|sequential|fails|each\s*\([^)\n]*\)))*\.(?:skip|todo|only)(?:\.(?:each|concurrent|sequential|fails))*\s*(?:\(|`)/g;
 
-const SKIPPED_TEST_RE = /\b(?:it|test|describe)\.(?:skip|todo|only)\s*\(/g;
+const SUITE_FAKE_TIMERS_RE =
+  /\b(?:beforeEach|beforeAll)\s*\([^)]*\)\s*=>\s*\{[\s\S]{0,600}?\bvi\.useFakeTimers\s*\(/;
+
+const SLEEP_CONTEXT_TOKEN_RE =
+  /\bvi\.useFakeTimers\s*\(|\bvi\.useRealTimers\s*\(|(?:^|\n)[ \t]*(?:it|test)\b|new\s+Promise\s*(?:<[^>\n]+>)?\s*\(\s*(?:\(\s*\w+\s*\)|\w+)\s*=>\s*setTimeout\s*\(/g;
+
+function countWallClockSleeps(source) {
+  if (SUITE_FAKE_TIMERS_RE.test(source)) {
+    return 0;
+  }
+  let fakeTimersActive = false;
+  let count = 0;
+  for (const match of source.matchAll(SLEEP_CONTEXT_TOKEN_RE)) {
+    const token = match[0];
+    if (token.includes("vi.useFakeTimers")) {
+      fakeTimersActive = true;
+    } else if (token.includes("vi.useRealTimers") || /^(?:\r?\n)?[ \t]*(?:it|test)\b/.test(token)) {
+      fakeTimersActive = false;
+    } else if (!fakeTimersActive) {
+      count += 1;
+    }
+  }
+  return count;
+}
 
 export function analyzeTestSource(source) {
   const counts = {};
@@ -60,7 +83,7 @@ export function analyzeTestSource(source) {
     counts["no-dom-render-test"] = 1;
   }
 
-  const sleeps = source.match(WALL_CLOCK_SLEEP_RE)?.length ?? 0;
+  const sleeps = countWallClockSleeps(source);
   if (sleeps > 0) {
     counts["no-wall-clock-sleep"] = sleeps;
   }

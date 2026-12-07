@@ -531,6 +531,16 @@ final class PendingSessionSettleOverlayWiringTests: XCTestCase {
   private func withService(
     _ body: (SyncService, DatabaseService) async throws -> Void
   ) async throws {
+    let pauseKeys = [
+      "ade.sync.autoReconnectPausedByUser",
+      "ade.sync.autoReconnectPauseSource",
+    ]
+    let savedPauseDefaults = pauseKeys.reduce(into: [String: Any]()) { snapshot, key in
+      if let value = UserDefaults.standard.object(forKey: key) {
+        snapshot[key] = value
+      }
+      UserDefaults.standard.removeObject(forKey: key)
+    }
     let baseURL = FileManager.default.temporaryDirectory
       .appendingPathComponent(UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
@@ -538,6 +548,13 @@ final class PendingSessionSettleOverlayWiringTests: XCTestCase {
     let service = SyncService(database: database)
     defer {
       service.disconnect(clearCredentials: false)
+      for key in pauseKeys {
+        if let value = savedPauseDefaults[key] {
+          UserDefaults.standard.set(value, forKey: key)
+        } else {
+          UserDefaults.standard.removeObject(forKey: key)
+        }
+      }
       database.close()
       try? FileManager.default.removeItem(at: baseURL)
     }

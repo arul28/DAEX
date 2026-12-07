@@ -1,17 +1,11 @@
 {
   "version": 1,
   "files": {
-    "apps/ade-cli/src/cli.test.ts": {
-      "no-wall-clock-sleep": 3
-    },
     "apps/ade-cli/src/lib/jsonRpcClient.test.ts": {
       "no-wall-clock-sleep": 1
     },
     "apps/ade-cli/src/serviceManager/installWindows.test.ts": {
       "no-wall-clock-sleep": 7
-    },
-    "apps/ade-cli/src/services/account/agentMachineBridge.test.ts": {
-      "no-wall-clock-sleep": 1
     },
     "apps/ade-cli/src/services/account/crossMachineLive.manual.test.ts": {
       "no-wall-clock-sleep": 3
@@ -98,13 +92,10 @@
       "no-wall-clock-sleep": 1
     },
     "apps/desktop/src/main/services/chat/agentChatServiceCompaction.test.ts": {
-      "no-wall-clock-sleep": 3
+      "no-wall-clock-sleep": 2
     },
     "apps/desktop/src/main/services/chat/agentChatServiceCursorDroid.test.ts": {
       "no-wall-clock-sleep": 2
-    },
-    "apps/desktop/src/main/services/chat/agentChatServiceHistory.test.ts": {
-      "no-wall-clock-sleep": 3
     },
     "apps/desktop/src/main/services/chat/agentChatServiceIdentity.test.ts": {
       "no-wall-clock-sleep": 2
@@ -123,9 +114,6 @@
     },
     "apps/desktop/src/main/services/chat/chatLaunchService.test.ts": {
       "no-wall-clock-sleep": 2
-    },
-    "apps/desktop/src/main/services/chat/chatWaitRegistry.test.ts": {
-      "no-wall-clock-sleep": 1
     },
     "apps/desktop/src/main/services/chat/claudeQueryLifecycle.test.ts": {
       "no-wall-clock-sleep": 1
@@ -154,20 +142,11 @@
     "apps/desktop/src/main/services/lanes/laneService.test.ts": {
       "no-wall-clock-sleep": 1
     },
-    "apps/desktop/src/main/services/localRuntime/localRuntimeConnectionPool.test.ts": {
-      "no-wall-clock-sleep": 1
-    },
-    "apps/desktop/src/main/services/macDesktop/macDesktopService.test.ts": {
-      "no-wall-clock-sleep": 3
-    },
     "apps/desktop/src/main/services/macDesktop/macDesktopStreamServer.test.ts": {
       "no-wall-clock-sleep": 2
     },
     "apps/desktop/src/main/services/pty/ptyService.test.ts": {
       "no-wall-clock-sleep": 2
-    },
-    "apps/desktop/src/main/services/remoteRuntime/remoteConnectionService.test.ts": {
-      "no-wall-clock-sleep": 1
     },
     "apps/desktop/src/main/services/remoteRuntime/syncPairedMachineStore.test.ts": {
       "no-wall-clock-sleep": 1
