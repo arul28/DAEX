@@ -1,6 +1,7 @@
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import { SponsoredTerminalViewer } from "../chat/sponsored/SponsoredTerminalViewer";
-import { lazy, Suspense, useMemo, useCallback, useEffect, useRef, useState, type ComponentProps, type CSSProperties } from "react";
+import { lazy, Suspense, useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties } from "react";
+import { notifyDesktopWindowReady } from "../../lib/windowReady";
 import { RemoteMachineUpdateGate } from "../remoteTargets/RemoteMachineUpdateGate";
 import { useNavigate } from "react-router-dom";
 import { AnimatePresence, motion, useIsPresent } from "motion/react";
@@ -1209,18 +1210,36 @@ const WORK_AREA_MODE_VARIANTS = {
 function WorkAreaModeLayer({ dock, children }: { dock: boolean; children: React.ReactNode }) {
   const isPresent = useIsPresent();
   const ref = useRef<HTMLDivElement>(null);
+  // While exiting, release focus from any input inside this layer so keys
+  // cannot keep typing into the outgoing composer without toggling HTML `inert`.
+  useLayoutEffect(() => {
+    if (isPresent) return;
+    const layer = ref.current;
+    const active = document.activeElement;
+    if (layer && active instanceof HTMLElement && layer.contains(active)) {
+      active.blur();
+    }
+  }, [isPresent]);
   // A reply that answers before any dissolve ends shows at once.
   useEffect(() => onSendHandoffSettle((tookOverAtMs) => {
     for (const animation of ref.current?.getAnimations() ?? []) {
       if (animation.playState === "running" && startedWithSendHandoff(animation, tookOverAtMs)) animation.finish();
     }
   }), []);
+  const blockExitingInput = !isPresent
+    ? (event: React.SyntheticEvent) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    : undefined;
   return (
     <motion.div
       ref={ref}
       className="absolute inset-0"
       data-work-layer-exiting={isPresent ? undefined : "1"}
       style={isPresent ? undefined : { pointerEvents: "none" }}
+      onKeyDownCapture={blockExitingInput}
+      onBeforeInputCapture={blockExitingInput}
       custom={dock}
       variants={WORK_AREA_MODE_VARIANTS}
       initial="enter"
@@ -1423,9 +1442,8 @@ export function WorkViewArea({
     />
   );
 
-  // Coarse work-area mode — switching sessions stays "single" (no remount), but
-  // the new-chat → real-chat and grid↔single transitions cross-fade with a blur
-  // dissolve (the "new-chat pane dissolves into the chat" showcase moment).
+  // Coarse work-area mode — switching sessions stays "single" (no remount), while
+  // grid↔single transitions cross-fade smoothly and single↔empty swaps quickly.
   // A view that remembers an open chat shows this draft until the session list
   // has it (at launch, `activeSession` is null until then), and then swaps to
   // the chat. Text typed into the draft meanwhile means the person is on the
@@ -1440,6 +1458,14 @@ export function WorkViewArea({
     : activeSession
       ? "single"
       : "empty";
+  // Chat drafts and chats call `notifyDesktopWindowReady` from their composer;
+  // a launch restored onto a terminal session or grid reveals immediately here.
+  useEffect(() => {
+    if (!pageActive) return;
+    if (workAreaMode === "grid" || (workAreaMode === "single" && activeSession && !isChatToolType(activeSession.toolType))) {
+      notifyDesktopWindowReady();
+    }
+  }, [activeSession, pageActive, workAreaMode]);
   const workAreaContent =
     workAreaMode === "grid" && activeGridSet ? (
       <WorkGridView
@@ -1534,15 +1560,14 @@ export function WorkViewArea({
     );
 
   // A foreground new-lane launch opens its chat while the draft composer is
-  // still on screen. That one switch skips the blur dissolve: the chat's own
-  // composer glides down from the draft's position (`chatLaunchDock`), so the
-  // surface underneath just swaps quickly instead of blurring the glide away.
+  // still on screen: the chat's own composer glides down from the draft's
+  // position (`chatLaunchDock`), while the surface underneath swaps quickly.
   useStartModeArrival(projectKey, "draft", pageActive && workAreaMode === "empty", draftRootRef, draftBoxRef);
   const composerDockTransition = workAreaMode === "single" && hasPendingComposerDock(activeSession?.id);
-  // From a chat to a new draft, the same quick swap: the person asked for a
-  // fresh prompt box and types at once, so it shows at once (no blur over the
-  // text). The draft dissolving into its chat keeps the blur. The choice is
-  // made once per mode change and held until the next one: the leaving
+  // Both `single -> empty` (Cmd+Shift+N new draft) and `empty -> single` (draft
+  // send -> first reply) use the quick opacity swap so the composer and first
+  // words show immediately without waiting on a long exit dissolve. The choice
+  // is made once per mode change and held until the next one: the leaving
   // layer's exit reads it for as long as it animates.
   const modeSwitchRef = useRef<{ mode: typeof workAreaMode; quick: boolean }>({ mode: workAreaMode, quick: false });
   if (modeSwitchRef.current.mode !== workAreaMode) {

@@ -13,7 +13,7 @@ import { readSyncFsCall } from "./syncFsCallTracker";
 export const BRAIN_LOOP_WATCHDOG_HEARTBEAT_MS = 1_000;
 
 /**
- * How late the worker's own 1 s check must run before it reports a pause. A late
+ * How late the worker's own periodic check must run before it reports a pause. A late
  * check means this thread was not running either: the whole process was off the
  * CPU, not just the main thread blocked.
  */
@@ -153,7 +153,7 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
     const brainLoopFreezeCause = ${brainLoopFreezeCause.toString()};
     // Process-wide counters at the last heartbeat: what the freeze since then
     // cost in paging and CPU. resourceUsage() in a worker reads the whole
-    // process, and this thread's own share of it is a timer tick a second.
+    // process, and this thread's own share of it is one timer tick per check interval.
     const usageNow = () => {
       const usage = process.resourceUsage();
       return {
@@ -363,7 +363,7 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
         return;
       }
       if (message && message.type === "cadence" && typeof message.intervalMs === "number" && message.intervalMs >= BRAIN_LOOP_WATCHDOG_HEARTBEAT_MS) {
-        const nextInterval = Math.min(Math.floor(message.intervalMs), Math.max(BRAIN_LOOP_WATCHDOG_HEARTBEAT_MS, Math.floor(workerData.thresholdMs / 3)));
+        const nextInterval = Math.min(Math.floor(message.intervalMs), Math.max(BRAIN_LOOP_WATCHDOG_HEARTBEAT_MS, Math.floor(workerData.thresholdMs / 4)));
         if (nextInterval !== checkIntervalMs) {
           checkIntervalMs = nextInterval;
           previousCheckWallMs = Date.now();

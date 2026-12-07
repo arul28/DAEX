@@ -165,7 +165,7 @@ export function deriveSmartLinkPreview(rawValue: string): SmartLinkPreview | nul
 }
 
 export function findSmartLinks(text: string, limit = 12): SmartLinkMatch[] {
-  if (!text || limit <= 0) return [];
+  if (!text || limit <= 0 || !text.includes("://")) return [];
   const matches: SmartLinkMatch[] = [];
   URL_CANDIDATE_RE.lastIndex = 0;
   let candidate: RegExpExecArray | null;

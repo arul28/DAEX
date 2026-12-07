@@ -295,11 +295,11 @@ function releaseIdleMemory(runtimes: AdeRuntime[]): void {
 
 /**
  * The project's `ade-desktop-driver` processes: the lane screen helper (Mac,
- * Windows and Linux Desktop) and App Control's window recorder (macOS). A
- * window's Work tools start the first with their first status read, and the
- * helpers then ran until the brain quit (about 55 MB on a reference Mac).
- * Each stays while a lane screen, a recording or a call still uses it, and
- * the next call that needs one starts it again. Returns how many stopped.
+ * Windows and Linux Desktop) and App Control's window recorder (macOS). Once
+ * a screen or recording starts the helper, it used to stay running until the
+ * brain quit (about 55 MB on a reference Mac). Each stays while a lane screen,
+ * a recording or a call still uses it, and the next call that needs one starts
+ * it again. Returns how many stopped.
  */
 function releaseDesktopHelpers(runtime: AdeRuntime): number {
   let released = 0;

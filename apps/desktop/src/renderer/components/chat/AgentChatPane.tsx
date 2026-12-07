@@ -12974,22 +12974,14 @@ export function AgentChatPane({
     eventFlushFrameRef.current = null;
   }, []);
 
-  // One flush for a burst of events. The first after a pause runs at the
-  // start of the next frame: the live-events subscribers render inside that
-  // frame, so the first streamed text shows in the first frame after it
-  // arrives (the 16 ms timer is the fallback for a window that draws no
-  // frames). While a stream runs, a flush waits for the next work beat
-  // instead (at most 50 ms), so the growing text and its scroll change in the
-  // frame the thinking indicator already draws: on macOS each frame is a
-  // whole-window composite, and words that land between beats would each
-  // cost one more.
-  const scheduleQueuedEventFlush = useCallback((nextFrame = false) => {
-    if (eventFlushTimerRef.current != null) {
-      // A flush already waits. It keeps its time unless this event is a
-      // turn's first text and the wait is for a work beat, not a frame.
-      if (!nextFrame || eventFlushFrameRef.current != null) return;
-      cancelQueuedEventFlush();
-    }
+  // One flush for a burst of non-edge events (lifecycle edges and a turn's first
+  // text flush synchronously on delivery). The first after a pause runs at the
+  // start of the next frame (the 16 ms timer is the fallback for a window that
+  // draws no frames). While a stream runs, a flush waits for the next work beat
+  // (at most 50 ms) — or longer when the user is actively typing or the previous
+  // commit exceeded 16 ms — so growing text never starves composer input.
+  const scheduleQueuedEventFlush = useCallback(() => {
+    if (eventFlushTimerRef.current != null) return;
     const flush = () => {
       cancelQueuedEventFlush();
       flushQueuedEvents();
@@ -12997,14 +12989,14 @@ export function AgentChatPane({
     const nowMs = performance.now();
     // Yield briefly to live composer typing so keystrokes and accessibility
     // readbacks never collide with heavy streaming transcript commits.
-    const typingYieldMs = !nextFrame ? Math.max(0, 90 - (nowMs - lastComposerTypingAtMs())) : 0;
+    const typingYieldMs = Math.max(0, 90 - (nowMs - lastComposerTypingAtMs()));
     // Adaptive backpressure: if the previous commit took > 16 ms (heavy tool /
     // diff burst), space out subsequent stream flushes so the main thread keeps
     // > 60% idle headroom for input and prevents sustained chat locks.
-    const backpressureMs = !nextFrame && lastEventFlushDurationMsRef.current > 16
+    const backpressureMs = lastEventFlushDurationMsRef.current > 16
       ? Math.min(250, Math.round(lastEventFlushDurationMsRef.current * 2.5))
       : 0;
-    if (!nextFrame && (nowMs - lastEventFlushAtRef.current < STREAM_FLUSH_GAP_MS || typingYieldMs > 0 || backpressureMs > 0)) {
+    if (nowMs - lastEventFlushAtRef.current < STREAM_FLUSH_GAP_MS || typingYieldMs > 0 || backpressureMs > 0) {
       const delayMs = Math.max(msToNextBeat(), typingYieldMs, backpressureMs);
       eventFlushTimerRef.current = window.setTimeout(flush, delayMs);
       return;
@@ -13425,7 +13417,7 @@ export function AgentChatPane({
         cancelQueuedEventFlush();
         flushQueuedEvents();
       } else {
-        scheduleQueuedEventFlush(false);
+        scheduleQueuedEventFlush();
       }
       // After the flush is scheduled, so its paint mark lands after that frame.
       noteChatSendTimingEvent(envelope);

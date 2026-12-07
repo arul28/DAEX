@@ -29,11 +29,7 @@ function sendNow(): void {
 }
 
 export function notifyDesktopWindowReady(): void {
-  if (notified || pendingTimer != null) return;
-  if (typeof window === "undefined") {
-    sendNow();
-    return;
-  }
+  if (notified || pendingTimer != null || typeof window === "undefined") return;
   // Do not gate on `requestAnimationFrame`: on macOS Chromium pauses rAF on a
   // `show: false` BrowserWindow until `win.show()` runs. A macrotask after
   // React's commit lets layout/paint flush without stalling on hidden rAF.
@@ -44,7 +40,7 @@ export function notifyDesktopWindowReady(): void {
 }
 
 export function scheduleDesktopWindowReadyFallback(delayMs = 900): () => void {
-  if (notified || typeof window === "undefined") return () => {};
+  if (notified || pendingTimer != null || typeof window === "undefined") return () => {};
   if (fallbackTimer != null) window.clearTimeout(fallbackTimer);
   fallbackTimer = window.setTimeout(() => {
     fallbackTimer = null;

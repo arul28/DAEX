@@ -85,7 +85,7 @@ import {
   normalizeAppPackageChannel,
   resolveReleaseChannel,
 } from "../shared/packageChannel";
-import { ADE_WELCOME_VIDEO_ID, ADE_WELCOME_VIDEO_VERSION } from "../shared/welcomeVideo";
+import { isWelcomeVideoDone } from "../shared/welcomeVideo";
 import {
   areAutomationsEnabledForPackagedState,
 } from "../shared/automationAvailability";
@@ -1344,7 +1344,6 @@ async function createWindow(args: {
     // macOS/Windows never reveal an unhydrated shell or buffer early keystrokes
     // before `<textarea>` mounts.
     show: false,
-    ...(shouldRestoreFullScreen && !deferRevealUntilRendererReady ? { fullscreen: true } : {}),
     minWidth: MIN_WINDOW_WIDTH,
     ...(process.platform !== "darwin" && icon ? { icon } : {}),
     ...windowChromeOptions(process.platform),
@@ -1356,6 +1355,7 @@ async function createWindow(args: {
   markProjectWindow(win);
   markMainBoot("firstBrowserWindowMs");
 
+  const wcId = win.webContents.id;
   let revealed = !deferRevealUntilRendererReady;
   let revealFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   let revealHardCapTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1373,20 +1373,30 @@ async function createWindow(args: {
     if (revealed) return;
     revealed = true;
     clearRevealTimers();
-    pendingWindowRevealByWebContentsId.delete(win.webContents.id);
+    pendingWindowRevealByWebContentsId.delete(wcId);
     if (win.isDestroyed()) return;
-    if (shouldRestoreFullScreen) {
-      win.setFullScreen(true);
-    } else if (shouldRestoreMaximized) {
+    // On Windows/macOS maximize before show to avoid an unmaximized first frame.
+    // Fullscreen (all OSes) and Linux maximize run after show so the WM/NSWindow
+    // has a mapped surface before transitioning.
+    if (shouldRestoreMaximized && process.platform !== "linux") {
       win.maximize();
     }
     if (!win.isVisible()) win.show();
+    if (shouldRestoreFullScreen) {
+      win.setFullScreen(true);
+    } else if (shouldRestoreMaximized && process.platform === "linux") {
+      win.maximize();
+    }
     if (!win.isFocused()) win.focus();
   };
 
   if (deferRevealUntilRendererReady) {
-    const wcId = win.webContents.id;
     pendingWindowRevealByWebContentsId.set(wcId, showWindowOnce);
+    win.once("show", () => {
+      revealed = true;
+      clearRevealTimers();
+      pendingWindowRevealByWebContentsId.delete(wcId);
+    });
     win.once("ready-to-show", () => {
       if (revealed || revealFallbackTimer) return;
       revealFallbackTimer = setTimeout(showWindowOnce, 1_600);
@@ -1399,8 +1409,6 @@ async function createWindow(args: {
       clearRevealTimers();
       pendingWindowRevealByWebContentsId.delete(wcId);
     });
-  } else if (shouldRestoreMaximized) {
-    win.maximize();
   }
   if (args.onWindowStateChange) trackMainWindowState(win, args.onWindowStateChange);
   args.onCreated?.(win);
@@ -12393,12 +12401,6 @@ app.whenReady().then(async () => {
     void migrateLegacyKeepAwakePreference();
   }
 
-  const isWelcomeVideoDone = (value: { videoId?: unknown; version?: unknown; completedAt?: unknown; dismissedAt?: unknown } | null | undefined): boolean => {
-    if (!value || value.videoId !== ADE_WELCOME_VIDEO_ID || value.version !== ADE_WELCOME_VIDEO_VERSION) return false;
-    const validTs = (ts: unknown): boolean =>
-      typeof ts === "string" && ts.trim().length > 0 && !Number.isNaN(Date.parse(ts.trim()));
-    return validTs(value.completedAt) || validTs(value.dismissedAt);
-  };
   try {
     const initialAuthSignedIn = getSharedAccountAuthService({
       secretsDir: machineAdeLayout.secretsDir,

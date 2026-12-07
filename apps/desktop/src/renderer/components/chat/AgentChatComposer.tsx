@@ -2570,7 +2570,6 @@ function normalizeComposerNewlines(text: string): string {
 const EMPTY_PLAIN_COMPOSER_TOKENS: ReturnType<typeof findConfirmedComposerTokens> = [];
 const EMPTY_EXCLUDED_RANGES: Array<{ start: number; end: number }> = [];
 const EMPTY_PLAIN_ULTRATHINK_TOKENS: Array<{ start: number; end: number; kind: "ultrathink" }> = [];
-const MAYBE_LINK_HINT_RE = /(?::\/\/|www\.|#[0-9]|[A-Za-z]+-[0-9]+)/;
 
 function AgentChatComposerImpl({
   surfaceMode = "standard",
@@ -8384,6 +8383,7 @@ function AgentChatComposerImpl({
     if (suppressRichInputSyncRef.current) return;
     const editor = richEditorRef.current;
     if (!editor) return;
+    noteComposerTypingActivity();
     const editIntent = pendingDraftEditIntentRef.current;
     pendingDraftEditIntentRef.current = null;
     clearPromptHistory();
@@ -10778,7 +10778,7 @@ function AgentChatComposerImpl({
                     // A pasted link (with or without trailing space) promotes right here
                     // so typing immediately after Ctrl+V lands after the chip instead of
                     // racing a deferred frame.
-                    if ((pastedSmartLink || (/\s$/.test(val) && MAYBE_LINK_HINT_RE.test(val))) && findSmartLinks(val).length > 0) {
+                    if ((pastedSmartLink || /\s$/.test(val)) && findSmartLinks(val).length > 0) {
                       richPromotionCaretRef.current = cursorPos;
                       setSmartLinkEditorEnabled(true);
                     }

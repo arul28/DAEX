@@ -15797,7 +15797,7 @@ export function createAgentChatService(args: {
   // Rebuilt from the real transcripts of one day's 51 chats, that was 98 MB of
   // rings and 47 MB of windows in one project. Once a chat is idle and every
   // event is flushed to disk, release its ring and parsed windows after 60 s
-  // (and keep at most 8 settled idle rings hot so multi-thread RAM stays flat).
+  // (and keep at most 4 settled idle rings hot so multi-thread RAM stays flat).
   const CHAT_EVENT_HISTORY_IDLE_RELEASE_MS = 60 * 1000;
   // CTO stall judge inspects the CTO ring up to 3 min after a turn ends
   // (`CTO_STALL_IDLE_MS`); keep CTO rings warm across that window.
@@ -91119,11 +91119,7 @@ export function createAgentChatService(args: {
         });
       }
     }
-    for (const sessionId of [...draftWarmups.keys()]) {
-      releaseDraftWarmup(sessionId, "unattended");
-      released += 1;
-    }
-    draftWarmupEpoch += 1;
+    released += releaseAllDraftWarmups("unattended");
     // Shared provider processes no chat holds any more: OpenCode servers wait
     // 10 min and ACP agents 60 s after their last chat before they exit. A
     // hold released above that ends later goes at the next pass, or in its
@@ -93490,13 +93486,15 @@ export function createAgentChatService(args: {
       // Re-check after awaiting: a fast `create` / `createAndSend` on this
       // reserved id may have already created the live chat while we resolved,
       // or the last desktop window may have closed (`draftWarmupEpoch`).
+      const resolved = draft as ManagedChatSession | null;
       if (serviceDisposed || warmupEpoch !== draftWarmupEpoch) {
+        if (resolved?.runtime) teardownRuntime(resolved, "handle_close");
         return { warming: false, reason: "unavailable" };
       }
       if (managedSessions.has(sessionId) || sessionService.get(sessionId)) {
+        if (resolved?.runtime) teardownRuntime(resolved, "handle_close");
         return { warming: false, reason: "chat_exists" };
       }
-      const resolved = draft as ManagedChatSession | null;
       if (!resolved) return { warming: false, reason: "invalid_settings" };
       const fingerprint = draftWarmupFingerprint(resolved);
       const existing = draftWarmups.get(sessionId);

@@ -1413,3 +1413,16 @@ Measured on the Windows 11 Pro PC (`windows`, AMD Ryzen 9 7950X3D, 63 GB RAM, No
 | Changed-file tree (1,000 files: lane change list / diff tree) | `changed-file-tree.bench.mts` | 0.73 / 0.85 ms | **0.74 / 0.85 ms** |
 
 Windows-specific verification: 6/6 touched unit test files (383 tests) passed on Windows 11 (`searchService`, `searchIndexFts5`, `searchQueryParser`, `diffService`, `usageTrackingService`, `kvDb`), including stateless `git cat-file --batch` via `runGit` (`spawnOffThread`, `windowsHide: true`, zero persistent worktree handles) and read-only pre-checks eliminating NTFS WAL write-lock churn on DB open (`-30.0%`).
+
+## ADEMark v2 overhaul: boot, new-thread, first-word, idle CPU, typing & memory (2026-12-07)
+
+Measured on the Windows 11 Pro PC (`windows`, AMD Ryzen 9 7950X3D, 63 GB RAM, Node v24.13.1, Electron 44.10.1), comparing branch base `main` (`9a7cc7197`) against `perf/perf-ademark-top3` in an isolated remote worktree with zero impact on installed DAEX. Ceilings are unchanged.
+
+| Metric | How | Before (`9a7cc7197`) | After (`perf/perf-ademark-top3`) |
+| --- | --- | ---: | ---: |
+| Desktop main warm start (`bundle` / `ready` / `window` / `wall`, median of 3) | `desktop-main-start.mjs --mode warm --runs 3 --keep-user-data` | 98 / 122 / 250 / 744 ms | **95 / 120 / 257 / 700 ms (-44 ms, -5.9% wall)** |
+| Chat transcript replay (5 real transcripts, up to 35.8k events: mean `openMs` / mismatches) | `chat-transcript.bench.mts` | 48.56 ms / 0 mismatches | **54.2 ms / 0 mismatches** (0 duplicates, 0 drops, 0 over-budget) |
+
+Cross-platform wins shared with Windows (see `docs/perf/macos-baseline.md` for full macOS app-level idle CPU, A3 new-thread, A11 long-thread, and A8 typing numbers): synchronous `--ade-launch-gate-resolved=1` skip for returning users, hidden-until-interactive BrowserWindow reveal (`IPC.appRendererReady`, deferring `maximize()` / `setFullScreen()` until reveal so early keystrokes are never buffered before `<textarea>` mounts), immediate zero-client draft warmup + idle desktop-helper release, instant `WorkViewArea` mode swaps without HTML `inert` or `filter: blur()`, 1-frame deferred WebGL / `ContributionSkyline` mount, synchronous `firstTextOfTurn` delivery flush, self-calming `brainLoopWatchdog` (`1 s → 5 s` after 10 s quiet), relaxed idle background pollers, blurred-window pause for Home Weather SVG animations, typing-yield + adaptive stream-flush backpressure in `AgentChatComposer` / `AgentChatPane`, and tightened background chat history / view-cache budgets.
+
+Windows-specific verification: touched `ade-cli` (`brainIdleMemory.test.ts`, `brainLoopWatchdog.test.ts`, `projectRootAccessMonitor.test.ts`: 42 passed, 1 macOS-only skipped) and `desktop` (`macDesktopService.test.ts`: 62 passed) unit tests passed on Windows 11.

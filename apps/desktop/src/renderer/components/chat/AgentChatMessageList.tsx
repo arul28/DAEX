@@ -7526,6 +7526,7 @@ function AgentChatMessageListMain({
    */
   const commitPinnedScrollTop = useCallback((top: number) => {
     liveScrollTopRef.current = top;
+    lastScrollTopRef.current = top;
     const commitKey = scrollCommitKeyRef.current;
     if (!commitKey || commitKey(top) !== renderedScrollKeyRef.current) setScrollTop(top);
   }, []);
@@ -10211,6 +10212,7 @@ function AgentChatMessageListMain({
       stickToBottomBefore
       && !repinHeld
       && !userScrolledUp
+      && !readerPointerHeldRef.current
       && !hasNewerHistoryRef.current
       && distanceFromBottom >= STICK_THRESHOLD_PX
     ) {

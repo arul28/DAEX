@@ -346,6 +346,8 @@ export function classifyBrainLoopLag(args: {
   /** Milliseconds of the lag during which the worker thread was also late. */
   workerPausedMs: number;
   nearMissMs?: number;
+  /** Active heartbeat interval for this tick (1 s active, up to 5 s calm). */
+  heartbeatIntervalMs?: number;
 }): BrainLoopLagVerdict {
   const nearMissMs = args.nearMissMs ?? BRAIN_LOOP_WATCHDOG_NEAR_MISS_MS;
   const observedLagMs = observedBrainLoopLagMs(args.heartbeatLagMs, args.eventLoopDelayMaxMs);
@@ -361,7 +363,7 @@ export function classifyBrainLoopLag(args: {
     return { verdict: "normal", suspensionShaped, observedLagMs };
   }
   return {
-    verdict: suspensionShaped && brainLoopPauseExplainsLag(observedLagMs, args.workerPausedMs)
+    verdict: suspensionShaped && brainLoopPauseExplainsLag(observedLagMs, args.workerPausedMs, args.heartbeatIntervalMs)
       ? "suspended"
       : "stall",
     suspensionShaped,
@@ -385,9 +387,13 @@ export function observedBrainLoopLagMs(
  * unexplained. A main-thread block needs the worker to have been late for nearly
  * all of it, which a scheduling hiccup never is.
  */
-export function brainLoopPauseExplainsLag(lagMs: number, workerPausedMs: number): boolean {
+export function brainLoopPauseExplainsLag(
+  lagMs: number,
+  workerPausedMs: number,
+  heartbeatIntervalMs = BRAIN_LOOP_WATCHDOG_HEARTBEAT_MS,
+): boolean {
   const unexplainedMs = Math.max(
-    BRAIN_LOOP_WATCHDOG_HEARTBEAT_MS,
+    heartbeatIntervalMs,
     lagMs * BRAIN_LOOP_PAUSE_UNEXPLAINED_FRACTION,
   );
   return workerPausedMs >= lagMs - unexplainedMs;
@@ -675,8 +681,9 @@ let watchdogDormantRequested = true;
 
 /**
  * Pause the sub-second `monitorEventLoopDelay` timer while the brain has no
- * connected desktop or remote clients (`brainIdleMemory.ts`). The 1 s heartbeat
- * and worker thread stay live so real stalls and wedges are still detected.
+ * connected desktop or remote clients (`brainIdleMemory.ts`). The heartbeat
+ * (1 s while active, 5 s after 10 s quiet) and worker thread stay live so real
+ * stalls and wedges are still detected.
  */
 export function setBrainLoopWatchdogDormant(dormant: boolean): void {
   watchdogDormantRequested = dormant;
@@ -885,9 +892,10 @@ export function startBrainLoopWatchdog(args: {
   const monotonicMs = (): number => Number(process.hrtime.bigint() / 1_000_000n);
   let eventLoopDelayActive = false;
   let lastActivityMonotonicMs = monotonicMs();
-  // Calm cadence is bounded well below `thresholdMs` so short test thresholds
-  // keep the 1 s cadence while production 30 s / 60 s thresholds calm to 5 s.
-  const calmHeartbeatIntervalMs = thresholdMs >= BRAIN_LOOP_WATCHDOG_CALM_HEARTBEAT_MS * 3
+  // Calm cadence keeps `checkIntervalMs * 4 <= thresholdMs` so sleep detection
+  // (`sleepGapFloorMs`) never exceeds `thresholdMs`, while production 30 s /
+  // 60 s thresholds calm to 5 s after 10 s quiet.
+  const calmHeartbeatIntervalMs = thresholdMs >= BRAIN_LOOP_WATCHDOG_CALM_HEARTBEAT_MS * 4
     ? BRAIN_LOOP_WATCHDOG_CALM_HEARTBEAT_MS
     : BRAIN_LOOP_WATCHDOG_HEARTBEAT_MS;
   let currentHeartbeatIntervalMs = BRAIN_LOOP_WATCHDOG_HEARTBEAT_MS;
@@ -908,6 +916,12 @@ export function startBrainLoopWatchdog(args: {
   };
   const setHeartbeatCadence = (nextIntervalMs: number): void => {
     if (disposed || currentHeartbeatIntervalMs === nextIntervalMs) return;
+    // Shrinking the interval (5 s calm → 1 s active) must beat once under the
+    // previous cadence first so normal activity arriving mid-calm-tick resets
+    // `lastHeartbeatMonotonicMs` instead of computing false lag against 1 s.
+    if (nextIntervalMs < currentHeartbeatIntervalMs && interval) {
+      heartbeat();
+    }
     currentHeartbeatIntervalMs = nextIntervalMs;
     if (interval) {
       clearInterval(interval);
@@ -976,21 +990,22 @@ export function startBrainLoopWatchdog(args: {
    */
   let blockedFsCallInFreeze: (BrainLoopBlockedFsCall & { atMonotonicMs: number }) | null = null;
   const takeBlockedFsCall = (
-    lag: Pick<ObservedLag, "observedAtMonotonicMs" | "lagMs">,
+    lag: Pick<ObservedLag, "observedAtMonotonicMs" | "lagMs" | "heartbeatIntervalMs">,
   ): BrainLoopBlockedFsCall | null => {
     const call = blockedFsCallInFreeze;
     if (!call) return null;
     // A later freeze's call stays for that freeze.
-    if (call.atMonotonicMs > lag.observedAtMonotonicMs + BRAIN_LOOP_WATCHDOG_HEARTBEAT_MS) return null;
+    if (call.atMonotonicMs > lag.observedAtMonotonicMs + lag.heartbeatIntervalMs) return null;
     blockedFsCallInFreeze = null;
     // Only a call seen inside this lag (with a tick of slack) explains it.
-    if (call.atMonotonicMs < lag.observedAtMonotonicMs - lag.lagMs - BRAIN_LOOP_WATCHDOG_HEARTBEAT_MS) return null;
+    if (call.atMonotonicMs < lag.observedAtMonotonicMs - lag.lagMs - lag.heartbeatIntervalMs) return null;
     return { method: call.method, path: call.path, caller: call.caller, blockedMs: call.blockedMs };
   };
   /** A lag as the watchdog observed it, before the worker has had its say. */
   type ObservedLag = {
     observedAtMonotonicMs: number;
     lagMs: number;
+    heartbeatIntervalMs: number;
     lastCommand: string;
     /** Project scopes still opening when the lag was seen: the step a stall interrupted. */
     openingProjects: BrainLoopProjectOpen[];
@@ -1015,7 +1030,7 @@ export function startBrainLoopWatchdog(args: {
       pauses: recentWorkerPauses,
     });
   const provenSuspension = (lag: ObservedLag): boolean =>
-    brainLoopPauseExplainsLag(lag.lagMs, workerPausedMsOf(lag));
+    brainLoopPauseExplainsLag(lag.lagMs, workerPausedMsOf(lag), lag.heartbeatIntervalMs);
 
   const emitLag = (held: ObservedLag, verdict: "stall" | "suspended"): void => {
     const workerPausedMs = workerPausedMsOf(held);
@@ -1079,9 +1094,10 @@ export function startBrainLoopWatchdog(args: {
 
   const resolveHeldLag = (nowMonotonicMs: number): void => {
     if (!heldLag) return;
+    const graceMs = Math.max(BRAIN_LOOP_SLEEP_PROOF_GRACE_MS, heldLag.heartbeatIntervalMs + 1_000);
     if (
       !provenSuspension(heldLag)
-      && nowMonotonicMs - heldLag.observedAtMonotonicMs < BRAIN_LOOP_SLEEP_PROOF_GRACE_MS
+      && nowMonotonicMs - heldLag.observedAtMonotonicMs < graceMs
     ) {
       return;
     }
@@ -1090,9 +1106,10 @@ export function startBrainLoopWatchdog(args: {
 
   const heartbeat = (): void => {
     const nowMonotonicMs = monotonicMs();
+    const heartbeatIntervalMs = currentHeartbeatIntervalMs;
     const heartbeatLagMs = Math.max(
       0,
-      nowMonotonicMs - lastHeartbeatMonotonicMs - currentHeartbeatIntervalMs,
+      nowMonotonicMs - lastHeartbeatMonotonicMs - heartbeatIntervalMs,
     );
     lastHeartbeatMonotonicMs = nowMonotonicMs;
     const memory = process.memoryUsage();
@@ -1205,6 +1222,7 @@ export function startBrainLoopWatchdog(args: {
         lagMs: observedLagMs,
         observedAtMonotonicMs: nowMonotonicMs,
       }),
+      heartbeatIntervalMs,
     });
     if (lag.observedLagMs >= FREEZE_REPLY_MIN_MS) {
       lastFreeze = { lagMs: lag.observedLagMs, endedAtMonotonicMs: nowMonotonicMs };
@@ -1213,6 +1231,7 @@ export function startBrainLoopWatchdog(args: {
       const observation: ObservedLag = {
         observedAtMonotonicMs: nowMonotonicMs,
         lagMs: lag.observedLagMs,
+        heartbeatIntervalMs,
         lastCommand: currentCommandName(),
         openingProjects: currentProjectOpens(),
         diagnostics,

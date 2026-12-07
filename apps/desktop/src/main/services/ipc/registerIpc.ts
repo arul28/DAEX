@@ -1164,7 +1164,7 @@ declare const __ADE_IN_PROCESS_PROJECT_RUNTIME__: boolean | undefined;
 import { createSessionBoardMoveActions } from "../adeActions/sessionBoardMove";
 import type { AdeRuntime } from "../../../../../ade-cli/src/bootstrap";
 import type { ProxyService } from "../../../../../ade-cli/src/services/proxy/proxyService";
-import { ADE_WELCOME_VIDEO_ID, ADE_WELCOME_VIDEO_VERSION } from "../../../shared/welcomeVideo";
+import { normalizeWelcomeVideoState } from "../../../shared/welcomeVideo";
 import type {
   SubscriptionProxySetDisabledArgs,
   SubscriptionProxySignInArgs,
@@ -2202,35 +2202,6 @@ export function registerIpc({
       }
     }
     throw new Error("Sync service is not available.");
-  };
-
-  const normalizeWelcomeVideoTimestamp = (value: unknown): string | null => {
-    if (typeof value !== "string") return null;
-    const trimmed = value.trim();
-    if (!trimmed || Number.isNaN(Date.parse(trimmed))) return null;
-    return trimmed;
-  };
-
-  const normalizeWelcomeVideoState = (
-    value: AppWelcomeVideoState | null | undefined,
-  ): AppWelcomeVideoState => {
-    if (
-      value?.videoId === ADE_WELCOME_VIDEO_ID &&
-      value.version === ADE_WELCOME_VIDEO_VERSION
-    ) {
-      return {
-        videoId: ADE_WELCOME_VIDEO_ID,
-        version: ADE_WELCOME_VIDEO_VERSION,
-        completedAt: normalizeWelcomeVideoTimestamp(value.completedAt),
-        dismissedAt: normalizeWelcomeVideoTimestamp(value.dismissedAt),
-      };
-    }
-    return {
-      videoId: ADE_WELCOME_VIDEO_ID,
-      version: ADE_WELCOME_VIDEO_VERSION,
-      completedAt: null,
-      dismissedAt: null,
-    };
   };
 
   const getLocalRuntimeRootForEvent = (event: { sender: Electron.WebContents }): string | null => {
