@@ -1109,6 +1109,12 @@ import {
   isProviderRetryActivityEvent,
 } from "../../../shared/providerRetryPresentation";
 import {
+  cachedHostLookupDiagnosis,
+  describeHostLookupFailure,
+  diagnoseHostLookup,
+  isHostLookupFailureText,
+} from "../net/hostLookupDiagnosis";
+import {
   buildClaudeToolApprovalOptions,
   claudeApprovalDecisionFromOptionAnswers,
   claudeToolApprovalFlags,
@@ -52470,6 +52476,64 @@ export function createAgentChatService(args: {
     return true;
   }
 
+  /** The host Codex sends turns to: the OpenAI API for an API key, ChatGPT otherwise. */
+  function codexApiHost(runtime: CodexRuntime): string {
+    return /api.?key/i.test(runtime.authMode ?? "") ? "api.openai.com" : "chatgpt.com";
+  }
+
+  /**
+   * Codex failed to look its host up. Asks this computer the same question
+   * (`hostLookupDiagnosis.ts`) and, when the lookup fails here too, says why in
+   * one notice per turn: Codex itself only says it is reconnecting, for as long
+   * as the lookup keeps failing.
+   */
+  function noteCodexHostLookupFailure(
+    managed: ManagedChatSession,
+    runtime: CodexRuntime,
+    text: string,
+    turnId: string | null,
+  ): void {
+    if (!isHostLookupFailureText(text)) return;
+    const host = codexApiHost(runtime);
+    const noticeKey = `host-lookup:${turnId ?? ""}:${host}`;
+    if (runtime.emittedErrorKeys.has(noticeKey)) return;
+    void diagnoseHostLookup(host).then((diagnosis) => {
+      logger.info("agent_chat.codex_host_lookup_diagnosis", { sessionId: managed.session.id, host, diagnosis });
+      const described = describeHostLookupFailure(host, diagnosis, "Codex");
+      if (!described || managed.runtime !== runtime || runtime.emittedErrorKeys.has(noticeKey)) return;
+      rememberBoundedId(runtime.emittedErrorKeys, noticeKey, 512);
+      emitChatEvent(managed, {
+        type: "system_notice",
+        noticeKind: "warning",
+        severity: "warning",
+        message: `${described.body} ${described.nextAction}`,
+        ...(turnId ? { turnId } : {}),
+      });
+    });
+  }
+
+  /** The failed turn's card for a host lookup already diagnosed as failing, or null. */
+  function codexHostLookupPresentation(
+    managed: ManagedChatSession,
+    runtime: CodexRuntime,
+    text: string,
+    turnId: string | null,
+    technicalDetail: string,
+  ): ChatErrorPresentation | null {
+    if (!isHostLookupFailureText(text)) return null;
+    const host = codexApiHost(runtime);
+    const diagnosis = cachedHostLookupDiagnosis(host);
+    if (!diagnosis) {
+      noteCodexHostLookupFailure(managed, runtime, text, turnId);
+      return null;
+    }
+    const described = describeHostLookupFailure(host, diagnosis, "Codex");
+    if (!described) return null;
+    // The card says it; no notice after it.
+    rememberBoundedId(runtime.emittedErrorKeys, `host-lookup:${turnId ?? ""}:${host}`, 512);
+    return { ...described, ...(technicalDetail ? { technicalDetail } : {}) };
+  }
+
   function emitCodexErrorOnce(
     managed: ManagedChatSession,
     runtime: CodexRuntime,
@@ -52496,11 +52560,16 @@ export function createAgentChatService(args: {
       requestedModel: managed.session.model,
     });
     // A refusal fall-forward can answer keeps its own notice, not "model not available".
-    const presentation = versionRejection
+    const typedPresentation = versionRejection
       ? null
       : presentCodexTurnError({ errorInfo: input.errorInfo, message, detail, model: managed.session.model });
+    // A host this computer cannot look up, already diagnosed while Codex retried.
+    const lookupPresentation = versionRejection || typedPresentation
+      ? null
+      : codexHostLookupPresentation(managed, runtime, `${message} ${detail ?? ""}`, turnId, [message.trim(), detail].filter(Boolean).join("\n"));
+    const presentation = typedPresentation ?? lookupPresentation;
     const errorInfo = presentation
-      ? { category: "unknown" as const, provider: "Codex", ...(managed.session.model ? { model: managed.session.model } : {}), presentation }
+      ? { category: lookupPresentation ? "network" as const : "unknown" as const, provider: "Codex", ...(managed.session.model ? { model: managed.session.model } : {}), presentation }
       : formatCodexErrorInfo(input.errorInfo);
     // The card replaces the typed cause in `errorInfo`; the failure kind (and
     // the fallback chain's triggers) still need it.
@@ -53610,7 +53679,9 @@ export function createAgentChatService(args: {
       const turnId = typeof params.turnId === "string" ? params.turnId : runtime.activeTurnId ?? undefined;
       if (params.willRetry === true) {
         const providerError = String(error?.message ?? "The provider request failed.");
-        const classificationText = `${providerError} ${String(error?.codexErrorInfo ?? "")}`;
+        // The cause rides in `additionalDetails` ("Reconnecting... 2/5" says none).
+        const classificationText = `${providerError} ${String(error?.codexErrorInfo ?? "")} ${stringOrNull(error?.additionalDetails) ?? ""}`;
+        noteCodexHostLookupFailure(managed, runtime, classificationText, turnId ?? null);
         emitLiveOnlyChatEvent(managed, {
           type: "activity",
           activity: "working",
