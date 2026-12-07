@@ -465,8 +465,8 @@ const PROMPT_ECHO = /<\/?(?:previous_story|new_messages|story_so_far|conversatio
 const REFUSAL_OPENING = /^\s*(?:i(?:'|’)?m sorry|i am sorry|sorry\b|i (?:can(?:'|’)?t|cannot|won(?:'|’)?t|will not|am unable|am not able|must decline)|i(?:'|’)?m (?:unable|not able)|unfortunately\b|as an ai\b)/i;
 /** A lead-in that talks about a blocked or withheld answer. */
 const REFUSAL_NOTE = /\bsafety (?:classifier|filter|system|policy)\b|\b(?:can(?:'|’)?t|cannot|won(?:'|’)?t) (?:reproduce|help|comply|provide|summari[sz]e)\b/i;
-/** What a refusal says it will not do: the task itself, not something in the story. */
-const REFUSED_TASK = String.raw`(?:help|assist|comply|summari[sz]e|provide|write|produce|create|complete|continue|update|share|fulfil+|do (?:that|this))\b`;
+/** What a refusal says it will not do: the task itself (after at most one adverb, "safely"), not something in the story. */
+const REFUSED_TASK = String.raw`(?:[a-z]+ly )?(?:help|assist|comply|summari[sz]e|provide|write|produce|reproduce|create|complete|continue|update|share|answer|respond|fulfil+|do (?:that|this))\b`;
 /**
  * A story line that is a refusal, not news: an apology, "as an AI", or a
  * first-person "can't / won't / unable to" aimed at the task. News that opens
