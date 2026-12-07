@@ -477,17 +477,32 @@ show a tool result as a small DAEX view; others get the same text and
 
 - One self-contained HTML app (`ui://ade/app-<hash>.html`, no network); any
   `ui://ade/app*.html` read returns today's HTML.
-- Tools with a view carry `_meta.ui.resourceUri`: `inbox`, `chat_list`,
-  `chat_read`, `chat_status`, `chat_wait`, `chat_respond`, `chat_send`,
-  `chat_start`, `proof_review`, `prs_*`, `lanes_list`, `git_status`, `diff_*`,
-  `usage_limits`, `machines_list`. Unknown results render as a key/value card.
-- Chat cards (`chat_read`, `chat_status`, `chat_wait`, `chat_start`) show the
-  chat's title, lane, model, thinking level, permissions and live phase;
-  `chat_read` stays compact by default with on-demand paging (`Load earlier`),
+- Only what the person acts on or needs to see has a view (`_meta.ui.resourceUri`):
+  `inbox`, `proof_review`, `chat_start` and `chat_send`. Every other result
+  (lanes, git, diffs, PRs and checks, chats, usage, computers, `chat_status`,
+  `chat_wait`, `chat_read`, `chat_respond`) goes back to the bot as text for it
+  to say: a bot that polls a run or CI drew a card per check, stacking frozen,
+  contradicting copies in the conversation.
+- The run row (`runTrackerView.ts`): `chat_start` and `chat_send` draw nothing
+  while the chat works, then one compact row when it is done, needs the person
+  or failed: a status mark (check, dot, cross) in the outcome's colour, the
+  chat's title, one sentence with the model ("Opus 5.5 finished in 9 min",
+  "Opus 5.5 asks: …", "Could not start: …"), and Open (Answer when it needs the
+  person, which opens the inbox in place). Host font and colours; the mark
+  settles in and its stroke draws once, only when the run ended while the row
+  watched, never under reduced motion. The row asks `chat_status` itself
+  through the host (no model tokens): every 3 s in the first minute, 8 s to
+  10 min, 20 s to an hour, then every minute, backing off on errors, paused
+  while the page is hidden, stopped when the run is done or failed, the view
+  is replaced, or after 6 hours ("still working after 6 hours"); a row that
+  needs the person keeps checking, so it moves on once they answer. A row for a message just
+  sent does not read idle as Done for 15 s until the turn is seen running.
+  Drilled into from another view, `chat_status` and `chat_wait` show the same
+  row with "working". `chat_read` (opened in place) drops a workflow's own
+  progress lines (`ship · iter 0/5 · …`), stays compact with paging,
   expand/collapse, refresh and inline reply. `proof_review` renders the
-  captured screenshot or video keyframe sheet inline from the tool's image
-  block with zoom, paging and sign-off feedback. `prs_list` drills into
-  `prs_show` and `prs_checks` in place.
+  captured screenshot or video keyframe sheet inline with zoom, paging and
+  sign-off feedback.
 - The inbox view answers in place through `chat_respond` / `chat_send`; read-only
   connections see disabled buttons. Grok Bot renders views natively; `grok.com`
   stays excluded in `APPS_WITHOUT_VIEWS`.

@@ -41,7 +41,7 @@ export function drill(name: string, args: Json, label: string, title?: string): 
     if (current()) renderNote(e instanceof Error ? e.message : "That did not work.", true, true);
   });
 }
-function goBack(): void {
+export function goBack(): void {
   drillSeq += 1;
   const prev = state.stack.pop();
   if (!prev) return;

@@ -22,10 +22,6 @@ export function h<K extends keyof HTMLElementTagNameMap>(tag: K, props?: Props |
   for (const c of children) add(el, c);
   return el;
 }
-/** A list row you can press: the list item wraps a real button, so it reads as one. */
-export function listButton(props: Props, ...children: Child[]): HTMLDivElement {
-  return h("div", { role: "listitem" }, h("button", { type: "button", ...props }, ...children));
-}
 function add(el: Node, c: Child): void {
   if (c === undefined || c === null || c === false) return;
   if (Array.isArray(c)) { for (const x of c) add(el, x); return; }
@@ -64,16 +60,6 @@ export function rel(iso: unknown): string {
   if (s < 86400) return Math.floor(s / 3600) + "h";
   if (s < 86400 * 30) return Math.floor(s / 86400) + "d";
   return new Date(t).toLocaleDateString();
-}
-export function dur(min: number | null): string {
-  if (min === null) return "";
-  const m = Math.max(0, Math.round(min));
-  const d = Math.floor(m / 1440);
-  const hh = Math.floor((m % 1440) / 60);
-  const mm = m % 60;
-  if (d) return d + "d " + hh + "h";
-  if (hh) return hh + "h " + mm + "m";
-  return mm + "m";
 }
 export function capitalize(s: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);

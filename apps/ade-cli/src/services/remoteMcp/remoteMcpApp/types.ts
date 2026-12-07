@@ -2,16 +2,10 @@
 import type { ChatInboxItem, ChatInboxQuestion } from "../../../cliChatInbox";
 import type { ChatTurnStatusSnapshot } from "../../../../../desktop/src/shared/chatTurnStatus";
 import type { AgentChatTranscriptEntry } from "../../../../../desktop/src/shared/types/chat";
-import type { BranchDiffChanges, DiffChanges, FileChange, FilePatch } from "../../../../../desktop/src/shared/types/git";
-import type { LaneStatus, LaneSummary } from "../../../../../desktop/src/shared/types/lanes";
-import type { PrCheck, PrDetail, PrSummary } from "../../../../../desktop/src/shared/types/prs";
+import type { LaneSummary } from "../../../../../desktop/src/shared/types/lanes";
 import type { ProviderColorPair } from "../../../../../desktop/src/shared/providerColors";
-import type { UsageLimitsAccount, UsageLimitsReport } from "../../../../../desktop/src/shared/usageLimitsReport";
 
-export type {
-  AgentChatTranscriptEntry, BranchDiffChanges, ChatInboxQuestion, DiffChanges, FileChange, FilePatch, PrDetail,
-  UsageLimitsAccount, UsageLimitsReport,
-};
+export type { AgentChatTranscriptEntry, ChatInboxQuestion };
 
 export type Json = Record<string, unknown>;
 
@@ -37,27 +31,7 @@ export type Envelope = {
 };
 /** `machine: "all"`: one row per computer; `result` is that computer's Envelope. */
 export type FanOutRow = { machine: MachineRef; ok: boolean; result?: Envelope; error?: string };
-export type MachineRow = {
-  name: string; key: string; online: boolean | null; included: boolean; supported: boolean; isThisMachine: boolean;
-  /** null when the computer's ADE never reported it. */
-  serving: boolean | null;
-  /** Why it does not serve (RemoteMcpNotServingReason); null when it does or nobody knows. */
-  notServingReason?: string | null;
-};
-export type ChatRow = {
-  sessionId: string; laneId?: string | null; title?: string | null; provider?: string; model?: string | null;
-  status?: string; lastActivityAt?: string | null; currentTurnStartedAt?: string | null; lastOutputPreview?: string | null;
-};
-export type PrRow = Pick<PrSummary, "id" | "githubPrNumber" | "githubUrl" | "title" | "state" | "checksStatus" | "reviewStatus" | "updatedAt" | "createdAt">;
-export type LaneRow = Pick<LaneSummary, "id" | "name" | "laneType" | "baseRef" | "branchRef" | "archivedAt"> & { status?: Partial<LaneStatus> };
-/** `pr_get_checks` (adeRpcServer.ts): each check as `mapCheckToSummary` writes it. */
-export type CheckRow = Pick<PrCheck, "name" | "status" | "conclusion"> & { url: string | null };
-export type ChecksResult = {
-  prId: string;
-  checksStatus: string;
-  checksCounts: { passing: number; failing: number; pending: number; total: number };
-  checks: CheckRow[];
-};
+export type LaneRow = Pick<LaneSummary, "id" | "name" | "laneType">;
 export type TranscriptRead = {
   sessionId: string;
   entries: AgentChatTranscriptEntry[];
@@ -71,6 +45,7 @@ export type ChatStatusResult = Partial<ChatTurnStatusSnapshot> & {
   laneId?: string | null;
   lane?: string | null;
   model?: string | null;
+  modelLabel?: string | null;
   reasoningEffort?: string | null;
   fastMode?: boolean | null;
   access?: string | null;
@@ -119,34 +94,7 @@ export type ProofReviewResult = {
   otherProof?: ProofOther[];
   link?: string | null;
 };
-/** Matches both `daex git status --json` (laneId + status) and `--full --json` (lane + diff + gitConflictState). */
-export type GitStatusResult = {
-  laneId?: string | null;
-  status?: {
-    hasUpstream?: boolean;
-    upstreamState?: string | null;
-    upstreamRef?: string | null;
-    ahead?: number | null;
-    behind?: number | null;
-    diverged?: boolean;
-    recommendedAction?: string | null;
-  } | null;
-  lane?: LaneRow & {
-    status?: Partial<LaneStatus> & {
-      staged?: number;
-      unstaged?: number;
-      untracked?: number;
-      comparedTo?: string | null;
-      headBranchRef?: string | null;
-    };
-  } | null;
-  diff?: { unstagedCount?: number; stagedCount?: number; hasChanges?: boolean } | null;
-  conflict?: { overlappingFileCount?: number; peerConflictCount?: number } | null;
-  gitConflictState?: { inProgress?: boolean; kind?: string | null; conflictedFiles?: string[] } | null;
-  rebaseStatus?: string | null;
-};
 export type InboxItem = Omit<ChatInboxItem, "respond"> & { project?: { id: string; name: string } };
-export type RespondResult = { sessionId: string | null; requestId: string | null; decision: string | null; kind?: string; title?: string; link: string | null };
 export type SendResult = { sessionId: string | null; delivery: string | null; routedAction: string | null; link: string | null };
 export type StartResult = {
   sessionId: string | null;
@@ -156,6 +104,7 @@ export type StartResult = {
   provider?: string | null;
   model?: string | null;
   modelId?: string | null;
+  modelLabel?: string | null;
   reasoningEffort?: string | null;
   fastMode?: boolean | null;
   access?: string | null;

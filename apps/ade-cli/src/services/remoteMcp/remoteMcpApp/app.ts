@@ -15,45 +15,32 @@
  * or `remoteMcpProtocol.ts` (`machines_list`, `machine: "all"`); `types.ts`
  * names them.
  */
-import { viewChatList, viewChatRead } from "./chatViews";
+import { viewChatRead } from "./chatViews";
 import { h, isObj, mount, rows, str } from "./dom";
 import { NO_SCOPE, renderNote, setRenderer, state, viewKv, viewText } from "./frame";
 import { PROTOCOL, applyCtx, ctx, hostCaps, notify, reportSize, request, resultText, setNotificationHandler, setReadOnly } from "./host";
 import { viewInbox } from "./inboxView";
-import { viewDiffChanges, viewDiffPatch, viewGitStatus, viewLanes } from "./laneViews";
-import { viewChecks, viewPrList, viewPrShow } from "./prViews";
 import { viewProofReview } from "./proofView";
-import { viewChatStatus, viewChatWait } from "./runTrackerView";
+import { viewChatSend, viewChatStart, viewChatStatus, viewChatWait } from "./runTrackerView";
 import type { Envelope, FanOutRow, Json, MachineRef, Scope, ToolResult } from "./types";
-import { viewMachines, viewUsage } from "./usageViews";
-import { respondLine, sendLine, startLine, viewWrite } from "./writeViews";
+import { sendLine, startLine, viewWrite } from "./writeViews";
 
 const TITLES: Record<string, string> = {
-  inbox: "Needs you", chat_list: "Chats", chat_read: "Chat", chat_status: "Run", chat_wait: "Run",
-  chat_respond: "Answer", chat_send: "Message", chat_start: "Run",
-  proof_review: "Proof", git_status: "Git",
-  prs_list: "Pull requests", prs_show: "Pull request", prs_checks: "Checks", lanes_list: "Lanes", diff_changes: "Changes",
-  diff_patch: "Diff", usage_limits: "Usage limits", machines_list: "Computers",
+  inbox: "Needs you", chat_read: "Chat", chat_status: "Chat", chat_wait: "Chat",
+  chat_send: "Chat", chat_start: "Chat", proof_review: "Proof",
 };
-/** One view per tool, each reading that tool's `result`. */
+/**
+ * One view per tool that has one (`TOOLS_WITH_VIEWS`), plus the views a card
+ * opens in place (`chat_read`, `chat_status`). Each reads that tool's `result`.
+ */
 const VIEWS: Record<string, (r: unknown, scope: Scope) => HTMLElement> = {
   inbox: viewInbox,
-  chat_list: viewChatList,
   chat_read: viewChatRead,
   chat_status: viewChatStatus,
   chat_wait: viewChatWait,
   proof_review: viewProofReview,
-  git_status: viewGitStatus,
-  prs_checks: viewChecks,
-  prs_list: viewPrList,
-  prs_show: viewPrShow,
-  lanes_list: viewLanes,
-  diff_changes: viewDiffChanges,
-  diff_patch: viewDiffPatch,
-  usage_limits: viewUsage,
-  chat_respond: (r, scope) => viewWrite(respondLine(isObj(r) ? r : {}), scope),
-  chat_send: (r, scope) => viewWrite(sendLine(isObj(r) ? r : {}), scope),
-  chat_start: (r, scope) => viewWrite(startLine(isObj(r) ? r : {}), scope),
+  chat_send: (r, scope) => viewChatSend(r, scope, (s) => viewWrite(sendLine(s), scope)),
+  chat_start: (r, scope) => viewChatStart(r, scope, (s) => viewWrite(startLine(s), scope)),
 };
 function scopeOf(env: Partial<Envelope>, machine?: MachineRef): Scope {
   const p = isObj(env.project) ? env.project : null;
@@ -102,7 +89,6 @@ function render(): void {
   try {
     if (res.isError) mount(viewText(title, resultText(res) || "That did not work.", true, isObj(sc) ? scopeOf(sc) : NO_SCOPE));
     else if (!isObj(sc)) mount(viewText(title, resultText(res), false, NO_SCOPE));
-    else if (tool === "machines_list") mount(viewMachines(sc));
     // Only a fan-out answers with `machines` and no `result`.
     else if (Array.isArray(sc.machines) && !("result" in sc)) mount(viewFanOut(tool, sc));
     else mount(viewEnvelope(tool, sc));

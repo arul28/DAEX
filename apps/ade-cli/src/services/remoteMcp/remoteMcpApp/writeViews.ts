@@ -1,9 +1,9 @@
-/** `chat_respond`, `chat_send` and `chat_start`: confirmation with chat identity and live follow-up actions. */
+/** The one-line fallback for `chat_start` (a launch that failed) and `chat_send` (no chat id came back). */
 import { buildChatMetaBar, metaFrom, type ChatMetaBits } from "./chatMeta";
 import { h, safeLink, str } from "./dom";
 import { drill, scoped } from "./frame";
 import { canCallTools, openLink } from "./host";
-import type { RespondResult, Scope, SendResult, StartResult } from "./types";
+import type { Scope, SendResult, StartResult } from "./types";
 
 type WriteLine = {
   line: string;
@@ -19,16 +19,11 @@ function chatName(title: unknown, sessionId: unknown): string {
   const id = str(sessionId);
   return str(title) ?? (id ? "chat " + id.slice(0, 8) : "chat");
 }
-export function respondLine(r: Partial<RespondResult>): WriteLine {
-  const d = r.decision;
-  const verb = d === "decline" ? "Denied" : d === "cancel" ? "Cancelled" : d === "accept_for_session" ? "Approved for this chat" : d === "accept" ? "Approved" : "Answered";
-  return { line: verb + " · " + chatName(r.title, r.sessionId), tone: d === "decline" || d === "cancel" ? "crit" : "ok", note: null, link: safeLink(r.link), sessionId: str(r.sessionId), title: str(r.title) };
-}
 export function startLine(r: Partial<StartResult>): WriteLine {
   const title = chatName(r.title, r.sessionId);
   const meta = metaFrom(r);
   if (r.phase === "failed" || r.phase === "cancelled") {
-    return { line: (r.phase === "failed" ? "Could not start " : "Cancelled ") + title, tone: "crit", note: str(r.error), link: safeLink(r.link), sessionId: str(r.sessionId), title: str(r.title), meta };
+    return { line: (r.phase === "failed" ? "Could not start " : "Cancelled ") + title, tone: "crit", note: str(r.error), link: safeLink(r.link), sessionId: str(r.sessionId), title: str(r.title) };
   }
   // "running" is the chat working on its prompt; "setting_up" is its lane still being made.
   const settingUp = r.phase === "setting_up";

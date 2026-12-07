@@ -13,15 +13,27 @@ export function phaseMeta(phase: string): PhaseInfo {
   if (phase === "setting_up") return { kind: "other", tone: "info", label: "Starting", active: false };
   if (phase === "blocked") return { kind: "needs", tone: "warn", label: "Needs you", active: false };
   if (phase === "idle") return { kind: "done", tone: "ok", label: "Done", active: false };
+  if (phase === "failed" || phase === "error") return { kind: "failed", tone: "crit", label: "Failed", active: false };
+  if (phase === "cancelled" || phase === "interrupted") return { kind: "failed", tone: "", label: "Stopped", active: false };
   return { kind: "other", tone: "", label: phase ? capitalize(phase.replace(/_/g, " ")) : "Status", active: false };
 }
 
 /** Lane id → display name ("Main checkout" for primary), cached per project + machine. */
 const laneNameCache: Record<string, Promise<Record<string, string>>> = {};
-export function fillLaneNames(spans: Array<{ el: HTMLElement; id: string }>, scope: Scope): void {
+export type LaneSpan = {
+  el: HTMLElement;
+  id: string;
+  /** A name equal to this (the chat's own title) says nothing: `el` is removed instead. */
+  hideIf?: string | null;
+};
+export function fillLaneNames(spans: LaneSpan[], scope: Scope): void {
   if (!spans.length) return;
   const apply = (names: Record<string, string>) => {
-    for (const s of spans) s.el.textContent = names[s.id] || "Lane";
+    for (const s of spans) {
+      const name = names[s.id] || "Lane";
+      if (s.hideIf && name === s.hideIf) s.el.remove();
+      else s.el.textContent = name;
+    }
     reportSize();
   };
   if (!canCallTools()) { apply({}); return; }
@@ -65,6 +77,8 @@ export type ChatMetaBits = {
   laneId?: string | null;
   provider?: string | null;
   model?: string | null;
+  /** The model's name as DAEX's picker shows it ("Opus 5.5"), when the server knew it. */
+  modelLabel?: string | null;
   reasoningEffort?: string | null;
   fastMode?: boolean | null;
   access?: string | null;
@@ -77,6 +91,7 @@ type MetaSource = {
   provider?: string | null;
   model?: string | null;
   modelId?: string | null;
+  modelLabel?: string | null;
   reasoningEffort?: string | null;
   fastMode?: boolean | null;
   access?: string | null;
@@ -89,6 +104,7 @@ export function metaFrom(src: MetaSource, prev?: ChatMetaBits): ChatMetaBits {
     laneId: str(src.laneId) ?? prev?.laneId ?? null,
     provider: str(src.provider) ?? prev?.provider ?? null,
     model: str(src.model) ?? str(src.modelId) ?? prev?.model ?? null,
+    modelLabel: str(src.modelLabel) ?? prev?.modelLabel ?? null,
     reasoningEffort: str(src.reasoningEffort) ?? prev?.reasoningEffort ?? null,
     fastMode: src.fastMode ?? prev?.fastMode ?? null,
     access: str(src.access) ?? prev?.access ?? null,
@@ -105,9 +121,9 @@ function effortLabel(v: unknown): string | null {
 }
 
 /** Renders the identity strip: lane · model · thinking level · access · optional live status. */
-export function buildChatMetaBar(meta: ChatMetaBits, scope: Scope, opts: { showPhase?: boolean; flushBottom?: boolean } = {}): HTMLElement | null {
+export function buildChatMetaBar(meta: ChatMetaBits, scope: Scope, opts: { showPhase?: boolean; flushBottom?: boolean; title?: string | null } = {}): HTMLElement | null {
   const nodes: Array<Node | null> = [];
-  const laneSpans: Array<{ el: HTMLElement; id: string }> = [];
+  const laneSpans: LaneSpan[] = [];
 
   // When a lane name is "Primary" and we have a laneId, resolve through fillLaneNames so it reads "Main checkout".
   const rawLane = str(meta.lane);
@@ -115,14 +131,14 @@ export function buildChatMetaBar(meta: ChatMetaBits, scope: Scope, opts: { showP
   const useLaneId = str(meta.laneId) && (!rawLane || isPrimaryName) && canCallTools();
   if (useLaneId) {
     const sp = h("span", { cls: "meta-item lane", title: "Lane" }, "…");
-    laneSpans.push({ el: sp, id: str(meta.laneId)! });
+    laneSpans.push({ el: sp, id: str(meta.laneId)!, hideIf: str(opts.title) });
     nodes.push(sp);
-  } else if (rawLane) {
+  } else if (rawLane && rawLane !== str(opts.title)) {
     nodes.push(h("span", { cls: "meta-item lane", title: "Lane" }, isPrimaryName ? laneDisplayName({ name: rawLane, laneType: "primary" }) : rawLane));
   }
 
   const provider = str(meta.provider) ?? "";
-  const model = modelName(meta.model);
+  const model = str(meta.modelLabel) ?? modelName(meta.model);
   if (model || provider) {
     nodes.push(h("span", { cls: "meta-item mono", title: "Model" },
       h("span", { cls: "swatch", style: "background:" + providerColor(provider) }),
@@ -149,3 +165,4 @@ export function buildChatMetaBar(meta: ChatMetaBits, scope: Scope, opts: { showP
   if (laneSpans.length) fillLaneNames(laneSpans, scope);
   return bar;
 }
+

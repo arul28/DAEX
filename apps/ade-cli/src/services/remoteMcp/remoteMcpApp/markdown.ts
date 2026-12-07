@@ -84,3 +84,24 @@ function inlineMd(el: HTMLElement, t: string): HTMLElement {
   }
   return el;
 }
+
+/**
+ * A workflow's own progress line, written for the agent running it, not for a
+ * person: `ship · iter 0/5 · PR #3032 · POLL → DECIDE → FIX → MERGE · …`.
+ */
+const INTERNAL_LINE = [
+  /^[a-z][\w-]*\s+·\s+iter(ation)?\s+\d+\s*\/\s*\d+\b/i,
+  /\b[A-Z]{3,}(\s*(→|->)\s*[A-Z]{3,}){2,}\b/,
+];
+/** A reply as a person should read it: internal workflow lines removed, blank runs collapsed. */
+export function withoutInternalLines(text: string): string {
+  return text
+    .split("\n")
+    .filter((line) => {
+      const bare = line.trim().replace(/^`+|`+$/g, "").trim();
+      return !INTERNAL_LINE.some((re) => re.test(bare));
+    })
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
