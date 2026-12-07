@@ -580,6 +580,11 @@ still names `.ade/transcripts/<sessionId>.chat.jsonl` (that column syncs);
   `restoreCancelledQueue`); `stop_only` keeps queues; `*_and_background` also
   stops tasks.
 - **Codex staged messages:** a rejected steer goes to `thread/queue/add`;
+  an inline one rejected only by an automatic compaction is steered into the
+  same turn once the compaction ends (`steerAfterCompactionTurnBySteerId`), in
+  queue order, never into another turn. Edit, cancel and a queue-clearing Stop
+  wait for a message that is coming off the queue to be steered; a refused
+  steer goes back in its place, and a failed requeue cancels the row;
   `cancelSteer` re-reads the server queue (`clientUserMessageId` = `steerId`).
   Failed deletes or unreadable queues keep the chip. `moveSteer` sends the
   whole queue in its new order to `thread/queue/reorder`; submissions DAEX has

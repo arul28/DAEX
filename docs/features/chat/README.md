@@ -2001,6 +2001,12 @@ child's current `spawnKind`.
   metadata: { spawnCompletion } })` (inline steer for an active Claude or Codex
   parent). `AgentChatSpawnCompletion` carries child ids, status and the bounded
   report.
+- **Busy parent:** an inline report (or any agent's message) waits on a
+  Claude parent's running foreground Bash; still unread after 5 s
+  (`CLAUDE_DELIVERY_BASH_GRACE_MS`), that call goes to the background, as for
+  a person's steer. Codex refuses steers while it auto-compacts, so the report
+  goes on Codex's queue; when the compaction ends mid-turn it joins that turn
+  (`steerCodexMessagesHeldByCompaction`), not the turn's end.
 - **The report is the child's final message, lines kept**
   (`boundChildReport`, `childReportText.ts`, `CHILD_REPORT_MAX_CHARS` 3,500),
   keeping the **end** of a long reply behind a "start was cut" line.
