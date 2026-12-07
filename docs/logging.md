@@ -308,9 +308,9 @@ hour, under the existing `ade_feature_used` daily budget.
 continued the turn from its last saved step) or `re_asked` (it refused, and
 DAEX asked the agent to pick up the last request). Captured in the chat
 service through `onTurnResumed`, with the coarse provider family only, never
-the chat, the turn or why it stopped. A one-hour dedupe key per outcome and
-provider allows at most two an hour, under the existing `ade_feature_used`
-daily budget.
+the chat, the turn or why it stopped. One event per resume (a local-only
+per-attempt dedupe key), so the continued-to-re-asked ratio is real; each is a
+person's click, under the existing `ade_feature_used` daily budget.
 
 **Fast-path launch dimensions.** `ade_feature_used` for `chat` /
 `new_lane_launch` carries three closed-enum dimensions (zero extra events):

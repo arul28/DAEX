@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isClaudePromptCacheTtl } from "../../../shared/claudePromptCache";
 import type {
   ProductAnalyticsCapture,
@@ -479,7 +480,8 @@ export function captureFallbackChainAnalytics(args: {
  * The user resumed an interrupted turn (`chat.recoverTurn` `resume_turn`):
  * the provider continued it from its last saved step (`completed`), or refused
  * and DAEX asked the agent to pick up the last request (`re_asked`). Never the
- * chat, the turn, or why it stopped.
+ * chat, the turn, or why it stopped. Each resume is a person's click, so its
+ * volume stays far under the `ade_feature_used` daily budget.
  */
 export function captureTurnResumedAnalytics(args: {
   analytics: FeatureAnalytics | null | undefined;
@@ -487,7 +489,9 @@ export function captureTurnResumedAnalytics(args: {
   outcome: Extract<FeatureAnalyticsOutcome, "completed" | "re_asked">;
   provider: unknown;
 }): void {
-  captureFeatureUsedAnalytics({ ...args, feature: "chat", action: "turn_resumed" });
+  // One event per resume: the product question is the share Cursor really
+  // continues, which an hourly dedupe would flatten. The suffix is local only.
+  captureFeatureUsedAnalytics({ ...args, feature: "chat", action: "turn_resumed", dedupeSuffix: randomUUID() });
 }
 
 /**

@@ -258,6 +258,17 @@ export function readCursorSdkCompactSkipped(result: unknown): CursorSdkCompactSk
   return value === "empty" || value === "cut_off_run" ? value : null;
 }
 
+/**
+ * Set on the result of a local send that a Stop cancelled before it reached
+ * Cursor: no run started and nothing was submitted, so the turn's prompt,
+ * framing and one-shot flags are still undelivered.
+ */
+export const CURSOR_SDK_NOT_SUBMITTED_KEY = "adeNotSubmitted";
+
+export function readCursorSdkNotSubmitted(result: unknown): boolean {
+  return Boolean(result && typeof result === "object" && (result as Record<string, unknown>)[CURSOR_SDK_NOT_SUBMITTED_KEY] === true);
+}
+
 /** Key of the per-turn telemetry the worker attaches to a local run result. */
 export const CURSOR_SDK_TURN_TELEMETRY_KEY = "adeTurnTelemetry";
 

@@ -27,6 +27,7 @@ import type {
 } from "./cursorSdkProtocol";
 import {
   CURSOR_SDK_COMPACT_SKIPPED_KEY,
+  CURSOR_SDK_NOT_SUBMITTED_KEY,
   CURSOR_SDK_INLINE_MCP_OMITTED_EVENT,
   CURSOR_SDK_SHELL_OUTPUT_EVENT,
   type CursorSdkCompactSkipped,
@@ -1029,7 +1030,7 @@ async function runLocalPrompt(payload: CursorSdkSendPrompt): Promise<unknown> {
   // Stopped before anything reached Cursor: start nothing.
   if (cancelBeforeRunStart) {
     post({ type: "log", level: "info", message: "Cursor SDK send cancelled before its run started." });
-    return { status: "cancelled" };
+    return { status: "cancelled", [CURSOR_SDK_NOT_SUBMITTED_KEY]: true };
   }
   startAccountEmailLookup();
   runTelemetry.beginRun(payload.modelSdkId ?? initState.modelSdkId, summarize ? "manual" : "auto");

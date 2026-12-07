@@ -2504,6 +2504,33 @@ describe("createAgentChatService", () => {
         .rejects.toThrow("can no longer be resumed");
     });
 
+    it("does not report a send a Stop cancelled before it reached Cursor as dispatched", async () => {
+      process.env.CURSOR_API_KEY = "cursor-test-key";
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({
+        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+      });
+      const session = await service.createSession({
+        laneId: "lane-1",
+        provider: "cursor",
+        model: "composer-2",
+        modelId: "cursor/composer-2",
+      });
+      // The person stops while the send is on its way; the worker takes the
+      // Stop before it submits anything.
+      mockState.onCursorSendPrompt = () => {
+        void service.interrupt({ sessionId: session.id });
+      };
+      mockState.cursorSendPromptResult = { status: "cancelled", adeNotSubmitted: true };
+
+      await expect(service.sendMessage(
+        { sessionId: session.id, text: "Stopped before it left." },
+        { awaitBackendDispatch: true },
+      )).rejects.toThrow("Stopped before the message reached Cursor.");
+      await vi.waitFor(() => expect(events.some((envelope) =>
+        envelope.event.type === "status" && envelope.event.turnStatus === "interrupted")).toBe(true));
+    });
+
     it("recreates the Cursor SDK agent with recovery context when resume state is missing", async () => {
       process.env.CURSOR_API_KEY = "cursor-test-key";
       const { service } = createService();
