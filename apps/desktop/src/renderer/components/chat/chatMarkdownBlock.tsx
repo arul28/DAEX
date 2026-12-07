@@ -397,6 +397,10 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
   const streamingMermaidBody = openTail?.language === "mermaid" ? openTail.body.trimEnd() : null;
   const streamingMermaidBodyRef = useRef(streamingMermaidBody);
   streamingMermaidBodyRef.current = streamingMermaidBody;
+  // Always false under paced `useSplitRevealed` (which never splits an open
+  // fence); only flips when a caller passes an unclosed mermaid fence in
+  // `markdown` that closes via `tailMarkdown`, ensuring `MarkdownBody` updates.
+  const settledHasStreamingMermaid = Boolean(settledOpenFence?.language === "mermaid" && streamingMermaidBody !== null);
   const chromeTint = useChatChromeTint();
   const neu = bubble || chromeTint === "neutral";
   const openWorkspacePath = useCallback((path: WorkspacePathLocation) => {
@@ -701,7 +705,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
         </a>
       );
     },
-  }), [sceneScopeKey, sceneAnswer, neu, openWorkspacePath, sceneLive, sceneStreaming, bubble, thought, onLinkContextMenu, runnableCode, previewMarkdownFences, onOpenWorkspacePath]);
+  }), [sceneScopeKey, sceneAnswer, neu, openWorkspacePath, sceneLive, sceneStreaming, settledHasStreamingMermaid, bubble, thought, onLinkContextMenu, runnableCode, previewMarkdownFences, onOpenWorkspacePath]);
 
   return (
     <div

@@ -40,7 +40,7 @@ import { attachCursorBlinkClock } from "../../lib/xtermCursorBlink";
 import { isWebClientMode } from "../../lib/webClientMode";
 import type { TerminalToolType } from "../../../shared/types";
 import { resolveTheme, resolveThemeById } from "../../../shared/theme";
-import { peekPendingSessionAnchor, takePendingSessionAnchor } from "./pendingSessionAnchors";
+import { peekPendingSessionAnchor, subscribePendingSessionAnchor, takePendingSessionAnchor } from "./pendingSessionAnchors";
 import { registerTerminalRuntimeSnapshotReader } from "./terminalRuntimeSnapshots";
 import {
   readDismissedScrollHints,
@@ -1000,22 +1000,38 @@ function remeasureTerminalFont(runtime: CachedRuntime): void {
   }
 }
 
+function resolveVisualOptions(args: {
+  theme: XtermTheme;
+  preferences: TerminalRenderPreferences;
+  zoomFactor: number;
+  replayMode: boolean;
+}) {
+  return {
+    theme: args.theme,
+    fontFamily: args.preferences.fontFamily || DEFAULT_TERMINAL_FONT_FAMILY,
+    baseFontSize: args.preferences.fontSize,
+    fontSize: Math.round(args.preferences.fontSize * args.zoomFactor),
+    lineHeight: args.preferences.lineHeight,
+    scrollback: args.replayMode
+      ? Math.max(args.preferences.scrollback, REPLAY_SCROLLBACK_LINES)
+      : args.preferences.scrollback,
+  };
+}
+
 function visualOptionsKey(args: {
   theme: XtermTheme;
   preferences: TerminalRenderPreferences;
   zoomFactor: number;
   replayMode: boolean;
 }): string {
-  const scrollback = args.replayMode
-    ? Math.max(args.preferences.scrollback, REPLAY_SCROLLBACK_LINES)
-    : args.preferences.scrollback;
+  const resolved = resolveVisualOptions(args);
   return JSON.stringify([
-    args.theme,
-    args.preferences.fontFamily || DEFAULT_TERMINAL_FONT_FAMILY,
-    args.preferences.fontSize,
-    args.zoomFactor,
-    args.preferences.lineHeight,
-    scrollback,
+    resolved.theme,
+    resolved.fontFamily,
+    resolved.baseFontSize,
+    resolved.fontSize,
+    resolved.lineHeight,
+    resolved.scrollback,
   ]);
 }
 
@@ -1026,28 +1042,28 @@ function applyRuntimeVisualOptions(
     preferences: TerminalRenderPreferences;
   },
 ): boolean {
-  const nextKey = visualOptionsKey({
+  const visualArgs = {
     theme: args.theme,
     preferences: args.preferences,
     zoomFactor: runtime.lastZoomFactor,
     replayMode: runtime.replayMode,
-  });
+  };
+  const nextKey = visualOptionsKey(visualArgs);
   if (runtime.lastVisualOptionsKey === nextKey) return false;
+  const resolved = resolveVisualOptions(visualArgs);
   try {
-    runtime.term.options.theme = args.theme ? { ...args.theme } : undefined;
-    runtime.term.options.fontFamily = args.preferences.fontFamily || DEFAULT_TERMINAL_FONT_FAMILY;
+    runtime.term.options.theme = resolved.theme ? { ...resolved.theme } : undefined;
+    runtime.term.options.fontFamily = resolved.fontFamily;
     // Integer cell metrics — see the ctor note: fractional sizes crowd glyphs and
     // dash box-drawing strokes in the WebGL renderer.
     // Scaled by the zoom the host element cancels, so the terminal still renders
     // at the size the zoom level asked for. See `applyZoomCompensation`.
-    runtime.baseFontSize = args.preferences.fontSize;
-    runtime.term.options.fontSize = Math.round(args.preferences.fontSize * runtime.lastZoomFactor);
-    runtime.term.options.lineHeight = args.preferences.lineHeight;
+    runtime.baseFontSize = resolved.baseFontSize;
+    runtime.term.options.fontSize = resolved.fontSize;
+    runtime.term.options.lineHeight = resolved.lineHeight;
     // Replay mode owns its own scrollback budget so the flattened transcript
     // stays available; ordinary preference updates must not clobber it.
-    runtime.term.options.scrollback = runtime.replayMode
-      ? Math.max(args.preferences.scrollback, REPLAY_SCROLLBACK_LINES)
-      : args.preferences.scrollback;
+    runtime.term.options.scrollback = resolved.scrollback;
     runtime.lastVisualOptionsKey = nextKey;
     return true;
   } catch {
@@ -1881,7 +1897,7 @@ function doFit(runtime: CachedRuntime, forcePtyResize = false) {
   if (!ensureOpen(runtime)) return;
   // Before measuring anything: a zoom change alters both the host box and the
   // cell size, so compensating first means this fit measures the final state.
-  applyZoomCompensation(runtime);
+  const zoomChanged = applyZoomCompensation(runtime);
   const measurement = measureHost(runtime.host);
   if (!measurement.visible) return;
   const previousDims = hasValidDims(runtime.lastDims)
@@ -1896,27 +1912,24 @@ function doFit(runtime: CachedRuntime, forcePtyResize = false) {
   } catch {
     proposed = undefined;
   }
-  const proposedValid = Boolean(
-    proposed
-    && Number.isFinite(proposed.cols)
-    && Number.isFinite(proposed.rows)
-    && proposed.cols >= MIN_VALID_COLS
-    && proposed.rows >= MIN_VALID_ROWS,
-  );
   const dimsAlreadyMatchTerm = Boolean(
-    proposedValid
-    && proposed
+    hasValidDims(proposed)
     && runtime.hasFittedOnce
-    && proposed.cols === runtime.term.cols
-    && proposed.rows === runtime.term.rows,
+    && sameDims(proposed, { cols: runtime.term.cols, rows: runtime.term.rows }),
   );
   if (
     dimsAlreadyMatchTerm
-    && proposed
     && !forcePtyResize
     && !runtime.hydratedWhileUnfitted
     && sameDims(runtime.lastDims, proposed)
   ) {
+    if (zoomChanged) {
+      try {
+        runtime.term.refresh(0, Math.max(0, runtime.term.rows - 1));
+      } catch {
+        // ignore refresh failures after dispose
+      }
+    }
     return;
   }
 
@@ -2965,6 +2978,7 @@ function rehydrateAfterFit(runtime: CachedRuntime): void {
     // the offset anchor) would never run.
     runtime.hydrationStarted = true;
     runtime.hydrationCompleted = true;
+    consumePendingTerminalOffsetAnchor(runtime);
     runtime.pendingReplaceData = queuedReplace;
     runtime.pendingReplaceIsScreen = queuedReplaceIsScreen;
     runtime.replaceFitRetryAttempts = 0;
@@ -3008,6 +3022,7 @@ function startHydration(runtime: CachedRuntime) {
         runtime.pendingHydrationBytes = 0;
         flushPendingFrameWrites(runtime);
         runtime.hydrationCompleted = true;
+        consumePendingTerminalOffsetAnchor(runtime);
         notifyRuntime(runtime);
         scheduleFit(runtime, true);
         reportHydrationComplete(runtime, data.source);
@@ -3188,26 +3203,31 @@ function loadWebglAddonCtor(): Promise<WebglAddonCtor | null> {
   return webglAddonCtorPromise;
 }
 
+function releaseRendererToDom(runtime: CachedRuntime): boolean {
+  if (runtime.disposed) return false;
+  try {
+    runtime.rendererAddon?.dispose();
+  } catch {
+    // ignore
+  }
+  runtime.rendererAddon = null;
+  runtime.renderer = "dom";
+  webglRuntimes.delete(runtime);
+  syncCursorBlinkClock(runtime);
+  notifyRuntime(runtime);
+  return true;
+}
+
 async function setRenderer(runtime: CachedRuntime, mode: TerminalRendererMode): Promise<boolean> {
   if (runtime.disposed) return false;
 
   if (mode === "dom") {
-    try {
-      runtime.rendererAddon?.dispose();
-    } catch {
-      // ignore
-    }
-    runtime.rendererAddon = null;
-    runtime.renderer = "dom";
-    webglRuntimes.delete(runtime);
-    syncCursorBlinkClock(runtime);
-    notifyRuntime(runtime);
-    return true;
+    return releaseRendererToDom(runtime);
   }
 
   const Ctor = await loadWebglAddonCtor();
-  // Teardown during the import has already given back this runtime's slot.
-  if (!Ctor || runtime.disposed) return false;
+  // Teardown or eviction during the import has already given back this runtime's slot.
+  if (!Ctor || runtime.disposed || !webglRuntimes.has(runtime)) return false;
 
   try {
     const addon = new Ctor();
@@ -3245,28 +3265,26 @@ async function setRenderer(runtime: CachedRuntime, mode: TerminalRendererMode): 
 }
 
 function findOldestParkedWebglRuntime(exclude: CachedRuntime): CachedRuntime | null {
-  let victim: CachedRuntime | null = null;
-  let oldestParkedAt = Infinity;
-  // Prefer unmounted parked runtimes (`refs === 0`) first.
+  let oldestUnmounted: CachedRuntime | null = null;
+  let oldestUnmountedAt = Infinity;
+  let oldestHidden: CachedRuntime | null = null;
+  let oldestHiddenAt = Infinity;
   for (const candidate of webglRuntimes) {
-    if (candidate === exclude || candidate.refs > 0) continue;
+    if (candidate === exclude || candidate.renderer !== "webgl") continue;
     const parkedAt = candidate.parkedAtMs ?? 0;
-    if (!victim || parkedAt < oldestParkedAt) {
-      victim = candidate;
-      oldestParkedAt = parkedAt;
+    if (candidate.refs === 0) {
+      if (!oldestUnmounted || parkedAt < oldestUnmountedAt) {
+        oldestUnmounted = candidate;
+        oldestUnmountedAt = parkedAt;
+      }
+    } else if (!candidate.visible && candidate.webglReleaseTimer) {
+      if (!oldestHidden || parkedAt < oldestHiddenAt) {
+        oldestHidden = candidate;
+        oldestHiddenAt = parkedAt;
+      }
     }
   }
-  if (victim) return victim;
-  // Fall back to hidden runtimes already queued for parked WebGL release.
-  for (const candidate of webglRuntimes) {
-    if (candidate === exclude || candidate.visible || !candidate.webglReleaseTimer) continue;
-    const parkedAt = candidate.parkedAtMs ?? 0;
-    if (!victim || parkedAt < oldestParkedAt) {
-      victim = candidate;
-      oldestParkedAt = parkedAt;
-    }
-  }
-  return victim;
+  return oldestUnmounted ?? oldestHidden;
 }
 
 async function initRendererChain(runtime: CachedRuntime) {
@@ -3279,13 +3297,13 @@ async function initRendererChain(runtime: CachedRuntime) {
   }
 
   if (webglRuntimes.size >= MAX_WEBGL_TERMINALS && !webglRuntimes.has(runtime)) {
-    // Evict the oldest parked WebGL runtime to DOM immediately so a newly
-    // visible terminal does not permanently degrade to the slower DOM renderer.
+    // Evict the oldest parked WebGL runtime synchronously before claiming this
+    // runtime's slot so no concurrent init can interleave and steal the context.
     const victim = findOldestParkedWebglRuntime(runtime);
     if (victim) {
       clearWebglReleaseTimer(victim);
       victim.webglReleasedWhileParked = true;
-      await setRenderer(victim, "dom");
+      releaseRendererToDom(victim);
     }
   }
 
@@ -4166,15 +4184,20 @@ export function TerminalView({
   }, [imagePasteMode, runtimePinIdentity, runtimeProjectRevision, runtimeProjectRoot, ptyId, sessionId]);
 
   useEffect(() => {
-    const runtime = runtimeRef.current;
-    if (!runtime || runtime.disposed || !runtime.hydrationCompleted) return;
-    consumePendingTerminalOffsetAnchor(runtime);
+    const consumeIfHydrated = () => {
+      const runtime = runtimeRef.current;
+      if (!runtime || runtime.disposed || !runtime.hydrationCompleted) return;
+      consumePendingTerminalOffsetAnchor(runtime);
+    };
+    consumeIfHydrated();
+    return subscribePendingSessionAnchor(sessionId, consumeIfHydrated);
   }, [isVisible, ptyId, runtimeProjectRoot, sessionId]);
 
   useEffect(() => {
     const runtime = runtimeRef.current;
     if (!runtime || runtime.disposed) return;
 
+    const wasVisible = runtime.visible;
     const wrapper = wrapperRef.current;
     setRuntimeInteractionState(runtime, isActive);
     setRuntimeVisibilityState(runtime, isVisible);
@@ -4204,6 +4227,15 @@ export function TerminalView({
         });
       }
       scheduleFit(runtime, false);
+      // Repaint on a false -> true reveal even when dims did not change while
+      // hidden (so doFit can skip fit/PTY resize without leaving a blank canvas).
+      if (!wasVisible) {
+        try {
+          runtime.term.refresh(0, Math.max(0, runtime.term.rows - 1));
+        } catch {
+          // ignore redraw failures after disposal
+        }
+      }
     } else {
       scheduleParkedWebglRelease(runtime);
     }

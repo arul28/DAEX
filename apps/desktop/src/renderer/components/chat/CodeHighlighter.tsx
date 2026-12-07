@@ -445,11 +445,20 @@ function HighlightedCodeInner({
     html: readCachedHighlight(code, language, codeTheme.key) ?? null,
   }));
   const mountedRef = useRef(true);
+  const stateRef = useRef(state);
+  stateRef.current = state;
   const latestRef = useRef({ code, language, codeTheme, streaming });
   latestRef.current = { code, language, codeTheme, streaming };
   const lastHighlightAtRef = useRef(0);
   const throttleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const requestSeqRef = useRef(0);
+
+  const clearThrottle = () => {
+    if (throttleTimerRef.current !== null) {
+      clearTimeout(throttleTimerRef.current);
+      throttleTimerRef.current = null;
+    }
+  };
 
   const cachedHtml = readCachedHighlight(code, language, codeTheme.key);
   const exactStateHtml =
@@ -457,57 +466,48 @@ function HighlightedCodeInner({
       ? state.html
       : null;
 
-  // During streaming, keep the settled highlighted HTML completely intact in
-  // `ShikiHtmlBlock` (so the browser never re-parses `innerHTML` on every
-  // token) and render only the trailing unhighlighted lines as a plain sibling
-  // `<pre><code>` text node. For single-line growth before the first newline,
-  // splice the short suffix inline.
-  const canAppendStreamingLines = Boolean(
-    streaming
-    && !cachedHtml
+  // During streaming — and on the settled transition frame before the final
+  // Shiki pass resolves — keep the settled highlighted HTML completely intact
+  // in `ShikiHtmlBlock` (so the browser never re-parses `innerHTML` on every
+  // token or flashes `<PlainCodeFallback>` when a fence closes) and render only
+  // the trailing unhighlighted lines as a plain sibling `<pre><code>` text
+  // node. For single-line growth before the first newline, splice the short
+  // suffix inline.
+  const hasHighlightedPrefix = Boolean(
+    cachedHtml === undefined
     && !exactStateHtml
     && state.html
     && state.language === language
     && state.themeKey === codeTheme.key
     && state.code.length > 0
-    && code.startsWith(state.code)
+    && code.startsWith(state.code),
+  );
+  const canAppendStreamingLines = Boolean(
+    hasHighlightedPrefix
     && code[state.code.length] === "\n",
   );
   const streamingTailLines = canAppendStreamingLines ? code.slice(state.code.length + 1) : null;
 
-  const displayHtml = cachedHtml !== undefined
-    ? (cachedHtml || null)
-    : exactStateHtml ?? (
-      canAppendStreamingLines
-        ? state.html
-        : streaming
-          && state.html
-          && state.language === language
-          && state.themeKey === codeTheme.key
-          && code.startsWith(state.code)
-          ? splicePlainSuffix(state.html, code.slice(state.code.length))
-          : null
-    );
+  let displayHtml: string | null = null;
+  if (cachedHtml !== undefined) {
+    displayHtml = cachedHtml || null;
+  } else if (exactStateHtml) {
+    displayHtml = exactStateHtml;
+  } else if (canAppendStreamingLines) {
+    displayHtml = state.html;
+  } else if (hasHighlightedPrefix && state.html) {
+    displayHtml = splicePlainSuffix(state.html, code.slice(state.code.length));
+  }
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (throttleTimerRef.current !== null) {
-        clearTimeout(throttleTimerRef.current);
-        throttleTimerRef.current = null;
-      }
+      clearThrottle();
     };
   }, []);
 
   useEffect(() => {
-    const clearThrottle = () => {
-      if (throttleTimerRef.current !== null) {
-        clearTimeout(throttleTimerRef.current);
-        throttleTimerRef.current = null;
-      }
-    };
-
     const runHighlight = (
       reqCode: string,
       reqLang: string,
@@ -530,6 +530,8 @@ function HighlightedCodeInner({
     };
 
     if (cachedHtml !== undefined) {
+      // Invalidate any earlier uncached promise so it cannot overwrite state.
+      requestSeqRef.current += 1;
       clearThrottle();
       return;
     }
@@ -541,11 +543,12 @@ function HighlightedCodeInner({
     }
 
     const targetCode = streamingHighlightPrefix(code);
+    const currentState = stateRef.current;
     if (
-      state.code === targetCode
-      && state.language === language
-      && state.themeKey === codeTheme.key
-      && state.html !== null
+      currentState.code === targetCode
+      && currentState.language === language
+      && currentState.themeKey === codeTheme.key
+      && currentState.html !== null
     ) {
       return;
     }

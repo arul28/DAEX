@@ -429,8 +429,14 @@ const EMPTY_CROSS_MACHINE_UNION: CrossMachineUnion = {
 const EMPTY_LANES: LaneSummary[] = [];
 const EMPTY_RETAINED_SLICES: readonly CrossMachineMachineLanes[] = [];
 const EMPTY_MACHINE_RECORD: Record<string, CrossMachineMachineLanes> = {};
-const EMPTY_BINDING_MAP = new Map<string, CrossMachineMachineLanes>();
-const EMPTY_SESSION_LANE_MAP = new Map<string, string>();
+const EMPTY_BINDING_MAP: ReadonlyMap<string, CrossMachineMachineLanes> = new Map();
+const EMPTY_SESSION_LANE_MAP: ReadonlyMap<string, string> = new Map();
+
+type ReadonlyRetainedSlotView = {
+  readonly slices: readonly CrossMachineMachineLanes[];
+  readonly byBindingKey: ReadonlyMap<string, CrossMachineMachineLanes>;
+  readonly laneIdBySessionId: ReadonlyMap<string, string>;
+};
 
 type RetainedCrossMachineSlices = {
   projectStateKey: string | null;
@@ -449,21 +455,32 @@ type RetainedCrossMachineSlices = {
   lastUnionScopeKey: string | null;
 };
 
-const EMPTY_RETAINED_SLOT: RetainedCrossMachineSlices = {
-  projectStateKey: null,
-  repoKey: null,
-  machinesById: new Map(),
-  pendingMachineIds: null,
+const EMPTY_RETAINED_SLOT_VIEW: ReadonlyRetainedSlotView = {
   slices: EMPTY_RETAINED_SLICES,
   byBindingKey: EMPTY_BINDING_MAP,
   laneIdBySessionId: EMPTY_SESSION_LANE_MAP,
-  lastLive: null,
-  lastIntended: null,
-  lastUnionScopeKey: null,
 };
 
 function repoKeyForBinding(binding: OpenProjectBinding | null | undefined): string | null {
   return cachedGitRemoteIdentity(originUrlForBinding(binding));
+}
+
+/**
+ * Resolve the normalized git repo key for a scope consistently between the
+ * root-store subscriber and React selectors. Local bindings do not carry
+ * `gitOriginUrl`, and `originByLocalRoot` populates asynchronously after
+ * `listRecent()`, so preferring `runtime.scope.repoOriginUrl` when the active
+ * sync scope matches keeps both paths reading the exact same retain slot.
+ */
+function resolveRepoKeyForScope(
+  projectStateKey: string | null,
+  binding: OpenProjectBinding | null | undefined,
+): string | null {
+  if (projectStateKey && runtime.scope.scopeKey === projectStateKey && runtime.scope.repoOriginUrl) {
+    const fromScope = cachedGitRemoteIdentity(runtime.scope.repoOriginUrl);
+    if (fromScope) return fromScope;
+  }
+  return repoKeyForBinding(binding);
 }
 
 function emptyRetainedSlices(
@@ -509,7 +526,6 @@ function ensureRootStoreRetainedSubscription(): void {
   if (rootStoreRetainedSubInstalled) return;
   try {
     if (typeof rootAppStoreApi?.subscribe !== "function") return;
-    rootStoreRetainedSubInstalled = true;
     rootAppStoreApi.subscribe((state, prev) => {
       if (
         state.crossMachineLanesByMachineId === prev.crossMachineLanesByMachineId
@@ -520,13 +536,14 @@ function ensureRootStoreRetainedSubscription(): void {
       }
       const activeKey = selectActiveProjectStateKey(state);
       const scopeKey = state.crossMachineLaneScopeKey ?? activeKey;
-      const repoKey = runtime.scope.scopeKey === scopeKey && runtime.scope.repoOriginUrl
-        ? cachedGitRemoteIdentity(runtime.scope.repoOriginUrl)
-        : state.crossMachineLaneScopeKey == null || state.crossMachineLaneScopeKey === activeKey
-          ? repoKeyForBinding(state.projectBinding)
-          : null;
+      const bindingForScope = state.crossMachineLaneScopeKey == null
+        || state.crossMachineLaneScopeKey === activeKey
+        ? state.projectBinding
+        : null;
+      const repoKey = resolveRepoKeyForScope(scopeKey, bindingForScope);
       reconcileRetainedSlot(state, scopeKey, repoKey);
     });
+    rootStoreRetainedSubInstalled = true;
   } catch {
     // Partial test mocks of `appStore` may omit `rootAppStoreApi`; selectors
     // still reconcile synchronously on read.
@@ -616,7 +633,7 @@ type RetainedRootSliceState = Pick<
 
 /**
  * Reconciles the root store's live cross-machine union into the owning retain
- * slot and returns that slot's referentially-stable derived views.
+ * slot and returns that slot's read-only, referentially-stable derived views.
  *
  * Idempotent in O(1) when the root inputs have not changed, so Zustand
  * selectors (`useRetainedCrossMachineSlices`, `useMachineEntryForBinding`,
@@ -628,7 +645,7 @@ function reconcileRetainedSlot(
   rootState: RetainedRootSliceState,
   projectStateKey: string | null,
   nextRepoKey: string | null,
-): RetainedCrossMachineSlices {
+): ReadonlyRetainedSlotView {
   ensureRootStoreRetainedSubscription();
   const crossMachineLanesByMachineId = rootState.crossMachineLanesByMachineId ?? EMPTY_MACHINE_RECORD;
   const intendedMachineIds = rootState.crossMachineLaneIntendedMachineIds ?? null;
@@ -638,7 +655,7 @@ function reconcileRetainedSlot(
   // not copy those machines into its slot (or prune its own with that intent).
   const ownsUnion = unionScopeKey == null || unionScopeKey === projectStateKey;
   if (!ownsUnion) {
-    return findExistingRetainedSlot(nextRepoKey, projectStateKey) ?? EMPTY_RETAINED_SLOT;
+    return findExistingRetainedSlot(nextRepoKey, projectStateKey) ?? EMPTY_RETAINED_SLOT_VIEW;
   }
 
   let retained = retainedSlotFor(nextRepoKey, projectStateKey);
@@ -726,6 +743,15 @@ function reconcileRetainedSlot(
   return retained;
 }
 
+function useRetainedScopeInputs(enabled: boolean): {
+  projectStateKey: string | null;
+  projectBinding: OpenProjectBinding | null;
+} {
+  const projectStateKey = useAppStore((s) => (enabled ? selectActiveProjectStateKey(s) : null));
+  const projectBinding = useAppStore((s) => (enabled ? s.projectBinding : null));
+  return { projectStateKey, projectBinding };
+}
+
 /**
  * One retained cross-machine slice lifecycle for both Work rows and runtime pins.
  *
@@ -736,9 +762,10 @@ function reconcileRetainedSlot(
  * index cannot disagree during a partial refill.
  */
 export function useRetainedCrossMachineSlices(): readonly CrossMachineMachineLanes[] {
-  const projectStateKey = useAppStore(selectActiveProjectStateKey);
-  const repoKey = useAppStore((s) => repoKeyForBinding(s.projectBinding));
-  return useRootAppStore((state) => reconcileRetainedSlot(state, projectStateKey, repoKey).slices);
+  const { projectStateKey, projectBinding } = useRetainedScopeInputs(true);
+  return useRootAppStore((state) => (
+    reconcileRetainedSlot(state, projectStateKey, resolveRepoKeyForScope(projectStateKey, projectBinding)).slices
+  ));
 }
 
 function machineEntryForBindingKey(
@@ -758,13 +785,31 @@ function selectPinnedMachineEntry(
   state: RetainedRootSliceState,
   pinKey: string,
   projectStateKey: string | null,
-  repoKey: string | null,
+  projectBinding: OpenProjectBinding | null,
 ): CrossMachineMachineLanes | null {
+  // Always reconcile (O(1) idempotent when unchanged) so retention is primed
+  // even on views where `useRetainedCrossMachineSlices()` is not mounted.
+  const slot = reconcileRetainedSlot(
+    state,
+    projectStateKey,
+    resolveRepoKeyForScope(projectStateKey, projectBinding),
+  );
   const live = machineEntryForBindingKey(state, pinKey);
   if (live && live.lanes.length > 0) return live;
-  const slot = reconcileRetainedSlot(state, projectStateKey, repoKey);
   const kept = slot.byBindingKey.get(pinKey) ?? retainedByBindingKey.get(pinKey) ?? null;
   return kept ?? live;
+}
+
+function usePinnedMachineSlice<T>(
+  pinKey: string | null,
+  pick: (entry: CrossMachineMachineLanes) => T,
+): T | null {
+  const { projectStateKey, projectBinding } = useRetainedScopeInputs(pinKey != null);
+  return useRootAppStore((state) => {
+    if (!pinKey) return null;
+    const entry = selectPinnedMachineEntry(state, pinKey, projectStateKey, projectBinding);
+    return entry ? pick(entry) : null;
+  });
 }
 
 /**
@@ -806,12 +851,7 @@ function laneCacheKeyForPin(pin: OpenProjectBinding): string {
 export function useMachineEntryForBinding(
   pin: OpenProjectBinding | null | undefined,
 ): CrossMachineMachineLanes | null {
-  const pinKey = pin?.key ?? null;
-  const projectStateKey = useAppStore((s) => (pinKey ? selectActiveProjectStateKey(s) : null));
-  const repoKey = useAppStore((s) => (pinKey ? repoKeyForBinding(s.projectBinding) : null));
-  return useRootAppStore((state) => (
-    pinKey ? selectPinnedMachineEntry(state, pinKey, projectStateKey, repoKey) : null
-  ));
+  return usePinnedMachineSlice(pin?.key ?? null, (entry) => entry);
 }
 
 /**
@@ -827,10 +867,14 @@ export function useForeignSessionLaneId(
   presentLocally: boolean,
 ): string | null {
   const activeSessionId = sessionId && !presentLocally ? sessionId : null;
-  const projectStateKey = useAppStore((s) => (activeSessionId ? selectActiveProjectStateKey(s) : null));
-  const repoKey = useAppStore((s) => (activeSessionId ? repoKeyForBinding(s.projectBinding) : null));
+  const { projectStateKey, projectBinding } = useRetainedScopeInputs(activeSessionId != null);
   return useRootAppStore((state) => {
     if (!activeSessionId) return null;
+    const slot = reconcileRetainedSlot(
+      state,
+      projectStateKey,
+      resolveRepoKeyForScope(projectStateKey, projectBinding),
+    );
     const map = state.crossMachineLanesByMachineId;
     if (map) {
       for (const machineId in map) {
@@ -841,7 +885,6 @@ export function useForeignSessionLaneId(
         }
       }
     }
-    const slot = reconcileRetainedSlot(state, projectStateKey, repoKey);
     return slot.laneIdBySessionId.get(activeSessionId) ?? null;
   });
 }
@@ -878,11 +921,7 @@ export function useLanesForPin(
 ): LaneSummary[] | null {
   const pinKey = pin?.key ?? null;
   const pinCacheKey = pin ? laneCacheKeyForPin(pin) : null;
-  const projectStateKey = useAppStore((s) => (pinKey ? selectActiveProjectStateKey(s) : null));
-  const repoKey = useAppStore((s) => (pinKey ? repoKeyForBinding(s.projectBinding) : null));
-  const entryLanes = useRootAppStore((state) => (
-    pinKey ? selectPinnedMachineEntry(state, pinKey, projectStateKey, repoKey)?.lanes ?? null : null
-  ));
+  const entryLanes = usePinnedMachineSlice(pinKey, (entry) => entry.lanes);
   // A pin that names the tab's own copy reads the tab's live lane list.
   const tabLanes = useAppStore((state) =>
     (pinKey && pinKey === state.projectBinding?.key ? state.lanes : null));
@@ -905,11 +944,7 @@ export function useSessionsForPin(
 ): TerminalSessionSummary[] | null {
   const pinKey = pin?.key ?? null;
   const pinStateKey = pin ? projectStateKeyForBinding(pin) : null;
-  const projectStateKey = useAppStore((s) => (pinKey ? selectActiveProjectStateKey(s) : null));
-  const repoKey = useAppStore((s) => (pinKey ? repoKeyForBinding(s.projectBinding) : null));
-  const entrySessions = useRootAppStore((state) => (
-    pinKey ? selectPinnedMachineEntry(state, pinKey, projectStateKey, repoKey)?.sessions ?? null : null
-  ));
+  const entrySessions = usePinnedMachineSlice(pinKey, (entry) => entry.sessions);
   const cachedSessions = useAppStore((state) =>
     (pinStateKey ? state.sessionsCacheByProject[pinStateKey] ?? null : null));
   if (!pinKey) return null;
@@ -1764,6 +1799,7 @@ onKeptSlicesForgotten(() => {
   keptReadClocks = null;
   if (runtime.refCount > 0) scheduleRefresh("status");
 });
+ensureRootStoreRetainedSubscription();
 
 /**
  * Nobody is looking at the sidebar, so nothing is worth reading for it. The

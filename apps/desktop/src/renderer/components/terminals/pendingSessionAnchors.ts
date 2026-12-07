@@ -16,10 +16,34 @@ export type SessionAnchor = {
 };
 
 const anchors = createKeyedPendingStore<SessionAnchor>();
+const anchorListenersBySessionId = new Map<string, Set<() => void>>();
 
 export function setPendingSessionAnchor(sessionId: string, anchor: SessionAnchor): void {
   if (anchor.event == null && anchor.offset == null) return;
   anchors.set(sessionId, anchor);
+  const listeners = anchorListenersBySessionId.get(sessionId);
+  if (!listeners) return;
+  for (const listener of [...listeners]) {
+    listener();
+  }
+}
+
+export function subscribePendingSessionAnchor(
+  sessionId: string,
+  listener: () => void,
+): () => void {
+  let listeners = anchorListenersBySessionId.get(sessionId);
+  if (!listeners) {
+    listeners = new Set();
+    anchorListenersBySessionId.set(sessionId, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    const current = anchorListenersBySessionId.get(sessionId);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) anchorListenersBySessionId.delete(sessionId);
+  };
 }
 
 export const takePendingSessionAnchor = anchors.take;

@@ -406,6 +406,10 @@ function fileStatusLabel(status: string): string {
 }
 
 // ---- Props ----
+const EMPTY_PR_CHECKS: PrCheck[] = [];
+const EMPTY_PR_REVIEWS: PrReview[] = [];
+const EMPTY_PR_COMMENTS: PrComment[] = [];
+
 type PrDetailPaneProps = {
   pr: PrWithConflicts;
   /**
@@ -414,14 +418,13 @@ type PrDetailPaneProps = {
    * to progressive detail updates.
    */
   useContextDetail?: boolean;
-  status: PrStatus | null;
-  checks: PrCheck[];
-  reviews: PrReview[];
-  comments: PrComment[];
+  status?: PrStatus | null;
+  checks?: PrCheck[];
+  reviews?: PrReview[];
+  comments?: PrComment[];
   snapshotHydration?: PrSnapshotHydration | null;
-  snapshotHydrationOwnedByContext?: boolean;
   liveDetailReady?: boolean;
-  detailBusy: boolean;
+  detailBusy?: boolean;
   lanes: LaneSummary[];
   mergeMethod: MergeMethod;
   onRefresh: (args?: { prId?: string; prIds?: string[] }) => Promise<void>;
@@ -500,14 +503,13 @@ function PrDetailPaneOnMachine({
   runtimePin,
   pr,
   useContextDetail = false,
-  status: propLiveStatus,
-  checks: propLiveChecks,
-  reviews: propLiveReviews,
-  comments: propLiveComments,
+  status: propLiveStatus = null,
+  checks: propLiveChecks = EMPTY_PR_CHECKS,
+  reviews: propLiveReviews = EMPTY_PR_REVIEWS,
+  comments: propLiveComments = EMPTY_PR_COMMENTS,
   snapshotHydration: propSnapshotHydration = null,
-  snapshotHydrationOwnedByContext: _snapshotHydrationOwnedByContext = false,
   liveDetailReady: propLiveDetailReady = false,
-  detailBusy: propDetailBusy,
+  detailBusy: propDetailBusy = false,
   lanes,
   mergeMethod,
   onRefresh,

@@ -37,8 +37,13 @@ let renderSeq = 0;
 let renderQueue: Promise<unknown> = Promise.resolve();
 type MermaidCacheEntry = {
   promise: Promise<MermaidRenderResult>;
-  settled: boolean;
   resolved?: MermaidRenderResult;
+};
+
+const EMPTY_DIAGRAM_RESULT: MermaidRenderResult = {
+  ok: false,
+  kind: "parse",
+  error: "Empty diagram.",
 };
 
 const renderCache = new Map<string, MermaidCacheEntry>();
@@ -49,7 +54,7 @@ function mermaidCacheKey(source: string, theme: "dark" | "light"): string {
 
 /** Synchronous cache lookup so virtualized remounts paint at final SVG height on frame 1. */
 function readCachedMermaid(source: string, theme: "dark" | "light"): MermaidRenderResult | null {
-  if (!source.trim()) return { ok: false, kind: "parse", error: "Empty diagram." };
+  if (!source.trim()) return EMPTY_DIAGRAM_RESULT;
   const key = mermaidCacheKey(source, theme);
   const entry = renderCache.get(key);
   if (!entry?.resolved) return null;
@@ -76,7 +81,7 @@ function trimCache(): void {
   if (renderCache.size <= MAX_SETTLED_RENDERS) return;
   for (const [key, entry] of renderCache) {
     if (renderCache.size <= MAX_SETTLED_RENDERS) break;
-    if (entry.settled) renderCache.delete(key);
+    if (entry.resolved !== undefined) renderCache.delete(key);
   }
 }
 
@@ -127,10 +132,9 @@ function renderMermaid(source: string, theme: "dark" | "light"): Promise<Mermaid
     }
   });
   renderQueue = job.catch(() => undefined);
-  const entry: MermaidCacheEntry = { promise: job, settled: false };
+  const entry: MermaidCacheEntry = { promise: job };
   renderCache.set(key, entry);
   void job.then((result) => {
-    entry.settled = true;
     // A failed import is not a property of the source: drop it so Retry runs again.
     if (!result.ok && result.kind === "load") {
       renderCache.delete(key);
@@ -206,10 +210,7 @@ export function MermaidDiagram({
   const theme = useAppThemeMode();
   const trimmed = React.useMemo(() => source.replace(/\n+$/, ""), [source]);
   const [result, setResult] = React.useState<MermaidRenderResult | null>(() => readCachedMermaid(trimmed, theme));
-  const [lastGoodSvg, setLastGoodSvg] = React.useState<string | null>(() => {
-    const initial = readCachedMermaid(trimmed, theme);
-    return initial?.ok ? initial.svg : null;
-  });
+  const [lastGoodSvg, setLastGoodSvg] = React.useState<string | null>(() => (result?.ok ? result.svg : null));
   const [attempt, setAttempt] = React.useState(0);
   const [showCode, setShowCode] = React.useState(false);
   const [copied, setCopied] = React.useState(false);

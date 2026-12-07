@@ -50,32 +50,34 @@ import { BRAND } from "../../../../shared/brand";
 import { useAppStore } from "../../../state/appStore";
 
 /**
- * Resolves `laneId -> color` once for the PR list host and keeps the Map
- * reference stable while no lane's color changes, eliminating per-row store
- * subscriptions and O(L) `lanes.find(...)` scans on `GitHubTabPrRow`.
+ * Resolves `laneId -> color` once for the PR list host via a primitive
+ * selector so unrelated `lanes` ticks bail out with `Object.is` and never
+ * re-render the list host or `GitHubTabPrRow`.
  */
 function useLaneColorByIdMap(): ReadonlyMap<string, string | null> {
-  const lanes = useAppStore((s) => s.lanes);
-  const prevRef = React.useRef<Map<string, string | null>>(new Map());
+  const colorSignature = useAppStore((s) => {
+    const lanes = s.lanes;
+    if (lanes.length === 0) return "";
+    let out = "";
+    for (let i = 0; i < lanes.length; i += 1) {
+      const lane = lanes[i];
+      if (i > 0) out += "\u0001";
+      out += `${lane.id}\u0000${lane.color ?? ""}`;
+    }
+    return out;
+  });
   return React.useMemo(() => {
-    const prev = prevRef.current;
-    let same = prev.size === lanes.length;
-    if (same) {
-      for (const lane of lanes) {
-        if (!prev.has(lane.id) || prev.get(lane.id) !== (lane.color ?? null)) {
-          same = false;
-          break;
-        }
-      }
+    const map = new Map<string, string | null>();
+    if (!colorSignature) return map;
+    for (const pair of colorSignature.split("\u0001")) {
+      const sep = pair.indexOf("\u0000");
+      if (sep < 0) continue;
+      const id = pair.slice(0, sep);
+      const color = pair.slice(sep + 1);
+      map.set(id, color || null);
     }
-    if (same) return prev;
-    const next = new Map<string, string | null>();
-    for (const lane of lanes) {
-      next.set(lane.id, lane.color ?? null);
-    }
-    prevRef.current = next;
-    return next;
-  }, [lanes]);
+    return map;
+  }, [colorSignature]);
 }
 
 const FILTER_ACCENTS: Record<GitHubFilter, string> = {

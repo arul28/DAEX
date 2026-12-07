@@ -895,15 +895,7 @@ export function GitHubTab({
 
   const detailPaneProps = selectedItem && selectedDisplayPr && foreignPaneRuntime && selectedForeignRuntime ? {
     pr: selectedDisplayPr,
-    // The owner machine answers these; the pane reads them with its pin.
-    status: null,
-    checks: [],
-    reviews: [],
-    comments: [],
-    snapshotHydration: null,
-    snapshotHydrationOwnedByContext: false,
-    liveDetailReady: false,
-    detailBusy: false,
+    // The owner machine answers status/checks/reviews/comments with its pin.
     lanes: [...(machineIndex.lanesByMachineId.get(selectedForeignRuntime.machine.machineId) ?? [])],
     mergeMethod,
     onRefresh: async (args?: { prId?: string; prIds?: string[] }) => {
@@ -925,14 +917,6 @@ export function GitHubTab({
     // Subscribe to progressive detail state inside PrDetailPane via
     // `useContextDetail` so detail loads never re-render GitHubTab or the list.
     useContextDetail: Boolean(selectedLinkedPr),
-    status: null,
-    checks: [],
-    reviews: [],
-    comments: [],
-    snapshotHydration: null,
-    snapshotHydrationOwnedByContext: Boolean(selectedLinkedPr),
-    liveDetailReady: false,
-    detailBusy: false,
     lanes,
     mergeMethod,
     onRefresh: handleSync,

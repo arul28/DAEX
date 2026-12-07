@@ -194,7 +194,12 @@ export function useLanesPageMachines({
     new Map<string, { source: LaneSummary; projected: LaneSummary }>(),
   );
   const deletedLaneCacheRef = useRef(
-    new Map<string, { base: LaneSummary; name: string; branchRef: string; lane: LaneSummary }>(),
+    new Map<string, {
+      sourceLane: CloudLaneWithoutComputerRow["lane"];
+      kept: CloudLaneWithoutComputerRow["kept"];
+      name: string;
+      lane: LaneSummary;
+    }>(),
   );
 
   const foreignLanes = useMemo<ForeignLaneModel & { deletedLaneByKey: ReadonlyMap<string, CloudLaneWithoutComputerRow> }>(() => {
@@ -212,7 +217,12 @@ export function useLanesPageMachines({
       else realLanesByMachineId.set(row.machineId, [row.lane]);
     }
     const prevDeletedCache = deletedLaneCacheRef.current;
-    const nextDeletedCache = new Map<string, { base: LaneSummary; name: string; branchRef: string; lane: LaneSummary }>();
+    const nextDeletedCache = new Map<string, {
+      sourceLane: CloudLaneWithoutComputerRow["lane"];
+      kept: CloudLaneWithoutComputerRow["kept"];
+      name: string;
+      lane: LaneSummary;
+    }>();
     if (deletedCloudLanes.length > 0) {
       // A lane that a computer lists again (another device started it) is that computer's row.
       // Only the rows the list shows count: the tab's own lanes leave it while that machine is offline.
@@ -220,20 +230,30 @@ export function useLanesPageMachines({
       for (const row of rowByKey.values()) listedLaneIds.add(row.lane.id);
       for (const deleted of deletedCloudLanes) {
         if (listedLaneIds.has(deleted.laneId)) continue;
-        const base = deleted.lane ?? (deleted.kept ? keptLaneSummary(deleted.kept) : null);
-        if (!base) continue;
+        if (!deleted.lane && !deleted.kept) continue;
         const key = foreignLaneKey(DELETED_CLOUD_COMPUTER_MACHINE_ID, deleted.laneId);
-        const kept = deleted.kept ? keptLaneSummary(deleted.kept) : null;
-        // The kept record knows the lane's branch; its saved chats do not.
-        const branchRef = base.branchRef || kept?.branchRef || "";
         const cachedDeleted = prevDeletedCache.get(key);
-        const lane: LaneSummary = cachedDeleted
-          && cachedDeleted.base === base
+        let lane: LaneSummary;
+        if (
+          cachedDeleted
+          && cachedDeleted.sourceLane === deleted.lane
+          && cachedDeleted.kept === deleted.kept
           && cachedDeleted.name === deleted.laneName
-          && cachedDeleted.branchRef === branchRef
-          ? cachedDeleted.lane
-          : { ...base, name: deleted.laneName, branchRef };
-        nextDeletedCache.set(key, { base, name: deleted.laneName, branchRef, lane });
+        ) {
+          lane = cachedDeleted.lane;
+        } else {
+          const kept = deleted.kept ? keptLaneSummary(deleted.kept) : null;
+          const base = deleted.lane ?? kept!;
+          // The kept record knows the lane's branch; its saved chats do not.
+          const branchRef = base.branchRef || kept?.branchRef || "";
+          lane = { ...base, name: deleted.laneName, branchRef };
+        }
+        nextDeletedCache.set(key, {
+          sourceLane: deleted.lane,
+          kept: deleted.kept,
+          name: deleted.laneName,
+          lane,
+        });
         deletedLaneByKey.set(key, deleted);
         rowByKey.set(key, {
           key,

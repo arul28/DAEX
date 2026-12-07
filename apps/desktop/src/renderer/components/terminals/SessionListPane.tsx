@@ -2384,9 +2384,9 @@ export const SessionListPane = React.memo(function SessionListPane({
    *     for the COLLAPSE default, where "unreachable" really does mean "not
    *     live right now".
    *
-   * Recomputed per render rather than memoized, like the partition it replaced:
-   * quietness is a function of `Date.now()` (snooze windows lapse), and a memo
-   * keyed on the row array would keep serving a verdict taken before expiry.
+   * Memoized against timer-backed `foreignFilingNowMs` and `stallNowMs` (which
+   * wake on snooze/grace expiry), so verdicts update on expiry without
+   * rebuilding the shelving array or re-running O(L^2) lookups on every render.
    */
   const foreignRowByCompositeId = useMemo(() => {
     const map = new Map<string, CrossMachineLaneRow>();

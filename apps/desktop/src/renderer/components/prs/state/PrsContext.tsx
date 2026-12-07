@@ -1264,11 +1264,6 @@ export function usePrsDetail(): PrsDetailContextValue {
   return ctx;
 }
 
-/** Optional detail-only subscription. */
-export function useOptionalPrsDetail(): PrsDetailContextValue | null {
-  return useContext(PrsDetailContext);
-}
-
 /** For controls that also render outside the PRs tab, where there is no provider. */
 export function useOptionalPrs(): PrsContextValue | null {
   const list = useContext(PrsListContext);
