@@ -176,6 +176,8 @@ async function findTaggedSnapshotForks(
 /**
  * Deletes every temporary fork associated with `snapshotId` (both an explicit
  * `knownForkId` and any provider-side fork tagged `ade_snapshot_id === snapshotId`).
+ * When `jobId` is supplied, skips forks tagged for a different build job so a late
+ * undo or retry can never delete a replacement build's fork.
  * Returns false if scanning or any deletion fails so callers can retry cleanup.
  */
 async function deleteAllSnapshotForks(
@@ -184,13 +186,17 @@ async function deleteAllSnapshotForks(
   snapshotId: string,
   reason: string,
   knownForkId?: string | null,
+  jobId?: string | null,
 ): Promise<boolean> {
   const forkIds = new Set<string>();
   if (knownForkId) forkIds.add(knownForkId);
   let scanOk = true;
   try {
     const tagged = await findTaggedSnapshotForks(env, provider, snapshotId);
-    for (const inst of tagged) forkIds.add(inst.id);
+    for (const inst of tagged) {
+      if (jobId && inst.metadata.ade_snapshot_job_id && inst.metadata.ade_snapshot_job_id !== jobId) continue;
+      forkIds.add(inst.id);
+    }
   } catch (error) {
     scanOk = false;
     reportCloudFailure("cloud.repo_snapshot_fork_cleanup_scan_failed", {
@@ -282,7 +288,7 @@ async function stepFork(env: CloudEnv, job: JobRow, ctx: JobContext, params: Sna
       error: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
     });
     if (ctx.now - (job.step_started_at ?? job.created_at) > FORK_READY_MAX_MS) {
-      await deleteAllSnapshotForks(env, ctx.provider, params.snapshotId, "fork_timeout");
+      await deleteAllSnapshotForks(env, ctx.provider, params.snapshotId, "fork_timeout", null, job.job_id);
       return failSnapshotStep(params.snapshotId, "fork", "fork_timeout", "Timed out creating temporary fork for snapshot.");
     }
     return { kind: "wait", delayMs: 15_000 };
@@ -309,11 +315,11 @@ async function stepFork(env: CloudEnv, job: JobRow, ctx: JobContext, params: Sna
             return { kind: "fail", error: "Source computer was deleted before snapshot fork.", code: "source_deleted", refused: true };
           }
         }
-        await deleteAllSnapshotForks(env, ctx.provider, params.snapshotId, "fork_failed");
+        await deleteAllSnapshotForks(env, ctx.provider, params.snapshotId, "fork_failed", null, job.job_id);
         return failSnapshotStep(params.snapshotId, "fork", error.code, `Source computer unavailable for snapshot fork (${error.code}).`);
       }
       if (ctx.now - (job.step_started_at ?? job.created_at) > FORK_READY_MAX_MS) {
-        await deleteAllSnapshotForks(env, ctx.provider, params.snapshotId, "fork_timeout");
+        await deleteAllSnapshotForks(env, ctx.provider, params.snapshotId, "fork_timeout", null, job.job_id);
         return failSnapshotStep(params.snapshotId, "fork", "fork_timeout", "Timed out creating temporary fork for snapshot.");
       }
       return { kind: "wait", delayMs: 15_000 };
@@ -648,40 +654,41 @@ async function undoRepoSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, why
   const params = paramsOf(job);
   if (!params) return true;
   const facts = factsOf(job);
-  const row = await env.DB.prepare("select fork_instance_id, status from cloud_repo_snapshots where id = ? and user_id = ?")
-    .bind(params.snapshotId, job.user_id).first<{ fork_instance_id: string | null; status: string }>();
+  const row = await env.DB.prepare("select fork_instance_id, status, build_job_id from cloud_repo_snapshots where id = ? and user_id = ?")
+    .bind(params.snapshotId, job.user_id).first<{ fork_instance_id: string | null; status: string; build_job_id: string | null }>();
 
-  const forkId = facts.forkId ?? row?.fork_instance_id ?? null;
+  const ownsRow = Boolean(row && (!row.build_job_id || row.build_job_id === job.job_id));
+  const forkId = facts.forkId ?? (ownsRow ? row?.fork_instance_id : null) ?? null;
   // Only preserve `ready` when the failure happened BEFORE stepSnapshot published a new revision.
   // Once a refresh has overwritten the row with `status = 'saving'` (rev N+1), mark it `failed`
   // immediately (before waiting for fork cleanup retries) so `resolveLaunchSnapshot` cannot hand
   // out an unfinished revision while provider cleanup is still retrying.
-  const preservePriorReady = Boolean(row && params.hadPriorReady && !facts.publishedNewRevision && row.status === "ready");
+  const preservePriorReady = Boolean(ownsRow && row && params.hadPriorReady && !facts.publishedNewRevision && row.status === "ready");
   const errorMessage = (job.error ?? "Snapshot build failed.").slice(0, 240);
-  if (row && row.status !== "deleting" && !preservePriorReady && row.status !== "failed") {
+  if (ownsRow && row && row.status !== "deleting" && !preservePriorReady && row.status !== "failed") {
     await env.DB.prepare(`
       update cloud_repo_snapshots
       set status = 'failed', error = ?, updated_at = ?
-      where id = ? and user_id = ? and status <> 'deleting'
-    `).bind(errorMessage, ctx.now, params.snapshotId, job.user_id).run();
+      where id = ? and user_id = ? and status <> 'deleting' and (build_job_id = ? or build_job_id is null)
+    `).bind(errorMessage, ctx.now, params.snapshotId, job.user_id, job.job_id).run();
   }
 
-  const allDeleted = await deleteAllSnapshotForks(env, ctx.provider, params.snapshotId, `undo_${why}`, forkId);
+  const allDeleted = await deleteAllSnapshotForks(env, ctx.provider, params.snapshotId, `undo_${why}`, forkId, job.job_id);
   if (!allDeleted) return false;
 
-  if (row && row.status !== "deleting") {
+  if (ownsRow && row && row.status !== "deleting") {
     if (preservePriorReady) {
       await env.DB.prepare(`
         update cloud_repo_snapshots
         set status = 'ready', fork_instance_id = null, build_job_id = null, updated_at = ?
-        where id = ? and user_id = ? and status <> 'deleting'
-      `).bind(ctx.now, params.snapshotId, job.user_id).run();
+        where id = ? and user_id = ? and status <> 'deleting' and (build_job_id = ? or build_job_id is null)
+      `).bind(ctx.now, params.snapshotId, job.user_id, job.job_id).run();
     } else {
       await env.DB.prepare(`
         update cloud_repo_snapshots
         set status = 'failed', fork_instance_id = null, build_job_id = null, error = ?, updated_at = ?
-        where id = ? and user_id = ? and status <> 'deleting'
-      `).bind(errorMessage, ctx.now, params.snapshotId, job.user_id).run();
+        where id = ? and user_id = ? and status <> 'deleting' and (build_job_id = ? or build_job_id is null)
+      `).bind(errorMessage, ctx.now, params.snapshotId, job.user_id, job.job_id).run();
     }
   }
   return true;

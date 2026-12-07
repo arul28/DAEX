@@ -599,7 +599,7 @@ export async function sweepRepoSnapshots(
     where s.fork_instance_id is not null and s.updated_at < ?
       and not exists (
         select 1 from cloud_jobs j
-        where j.job_id = s.build_job_id and j.state not in ('done', 'failed', 'cancelled')
+        where j.job_id = s.build_job_id and (j.state not in ('done', 'failed', 'cancelled') or j.step = 'undo')
       )
     limit ?
   `).bind(now - ORPHAN_FORK_MAX_AGE_MS, SWEEP_BATCH_LIMIT).all<{ id: string; user_id: string; fork_instance_id: string }>()).results ?? [];
@@ -647,7 +647,7 @@ export async function sweepRepoSnapshots(
     where (s.status = 'building' or (s.status in ('ready', 'failed') and s.build_job_id is not null)) and s.updated_at < ?
       and not exists (
         select 1 from cloud_jobs j
-        where j.job_id = s.build_job_id and j.state not in ('done', 'failed', 'cancelled')
+        where j.job_id = s.build_job_id and (j.state not in ('done', 'failed', 'cancelled') or j.step = 'undo')
       )
     limit ?
   `).bind(now - STUCK_BUILDING_MAX_AGE_MS, SWEEP_BATCH_LIMIT).all<{ id: string; user_id: string; revision: number; status: string }>()).results ?? [];
@@ -667,7 +667,7 @@ export async function sweepRepoSnapshots(
     where s.status = 'saving' and s.updated_at < ?
       and not exists (
         select 1 from cloud_jobs j
-        where j.job_id = s.build_job_id and j.state not in ('done', 'failed', 'cancelled')
+        where j.job_id = s.build_job_id and (j.state not in ('done', 'failed', 'cancelled') or j.step = 'undo')
       )
     limit ?
   `).bind(now - 60_000, SWEEP_BATCH_LIMIT).all<{ id: string; user_id: string; snapshot_name: string; updated_at: number }>()).results ?? [];
