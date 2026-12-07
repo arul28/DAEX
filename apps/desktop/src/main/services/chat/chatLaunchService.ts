@@ -1084,7 +1084,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     logger.info("chat_launch.environment_background", { launchId, backgroundSteps: background });
     // Start now's path: the agent starts, failures read as warnings, and no
     // disk grow restarts the computer under the running agent.
-    if (!record.startNowRequested) record.backgroundSetup = "steps";
+    if (record.backgroundSetup !== "start_now") record.backgroundSetup = "steps";
     record.startNowRequested = true;
     publish(record);
     runtime.startNow?.();
@@ -1795,7 +1795,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     for (const stage of record.snapshot.stages) {
       if (stage.status === "failed") {
         setStage(record, stage.id, "pending");
-        if (stage.id === "environment") record.backgroundSetup = undefined;
+        if (stage.id === "environment" && !record.startNowRequested) record.backgroundSetup = undefined;
       }
     }
     if (record.snapshot.kind === "cli" && record.snapshot.laneCreated) {
