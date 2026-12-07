@@ -48,6 +48,7 @@ import { isAddressedToThisDesktop } from "../../lib/desktopClient";
 import { subscribeFilesOpenInTools } from "../files/v2/filesOpenRequests";
 import { registerIssueInPlaceHost, subscribeIssueToolRequests } from "../../lib/issueNavigation";
 import { registerVisitingPrHost } from "../chat/chatVisitingPrs";
+import { FilesPanelBesideChatContext } from "../chat/chatWorkspacePaths";
 import {
   SessionContextMenu,
   type SessionContextMenuLaneActions,
@@ -2522,7 +2523,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       </div>
       {scout ? (
         <div ref={scoutViewRef} className="ade-project-page h-full min-h-0" {...parkedSurfaceProps(!scoutOpen)}>
-          {scout}
+          <FilesPanelBesideChatContext.Provider value={false}>{scout}</FilesPanelBesideChatContext.Provider>
         </div>
       ) : null}
     </div>

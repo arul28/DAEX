@@ -640,6 +640,14 @@ export async function probeTerminalPath(args: {
   return missing ? closed : { openable: true, path: args.location.path };
 }
 
+/**
+ * False where chats render inside the Work route but with no Files panel beside
+ * them: the CTO view is drawn over the Work page, so its router location says
+ * `/work`, yet a file sent to the (hidden) tools pane never shows. There a file
+ * opens in the Files tab instead.
+ */
+export const FilesPanelBesideChatContext = createContext(true);
+
 export function useWorkspacePathOpener(args: {
   /**
    * The chat's lane. The router's `location.state.laneId` is folded in here
@@ -666,7 +674,8 @@ export function useWorkspacePathOpener(args: {
   // The tools-pane Files panel only exists inside the Work tab. Anywhere else
   // (a chat rendered under /prs, personal chats) the full Files tab is the only
   // destination that can actually show the file.
-  const inWorkSurface = location.pathname.startsWith("/work");
+  const filesPanelBeside = useContext(FilesPanelBesideChatContext);
+  const inWorkSurface = filesPanelBeside && location.pathname.startsWith("/work");
   const runsOnTab = usePinTargetsTab(runtimePin);
   const [workspaces, setWorkspaces] = React.useState<FilesWorkspace[]>(
     () => cachedFilesWorkspaces.get(machineCacheKey(runtimePin)) ?? [],

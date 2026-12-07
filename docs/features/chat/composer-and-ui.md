@@ -759,6 +759,9 @@ click keeps the selection, and only a plain click opens Files
 (`useSelectionSafeOpen.ts`); its file glyph turns into **Copy path** on hover.
 iOS draws no inline-code file links; `workInlineCodeNamesWorkspacePath` mirrors
 the rule only so thread-comment selections line up with desktop.
+In a Work chat a file opens in the tools pane beside the chat; the CTO view is
+drawn over the Work page with no such pane (`FilesPanelBesideChatContext`), so
+there it opens in the Files tab.
 
 ### Entities an agent's reply names
 
