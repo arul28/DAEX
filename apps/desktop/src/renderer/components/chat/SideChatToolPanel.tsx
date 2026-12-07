@@ -13,8 +13,11 @@ import {
   endSideChatWithConfirm,
   requestSideChat,
   useSideChatChoice,
+  useSideChatUnsent,
+  dismissSideChatUnsent,
   useSideChatView,
   type SideChatChoice,
+  type SideChatUnsent,
 } from "./sideChatState";
 
 /** The question a side chat was asked, as the person's own bubble. */
@@ -75,6 +78,41 @@ function SideChatChoiceCard({ mainSessionId, choice }: { mainSessionId: string; 
   );
 }
 
+/** A question that did not reach the side chat: send it again, or drop it. */
+function UnsentQuestionBanner({ mainSessionId, unsent }: { mainSessionId: string; unsent: SideChatUnsent }) {
+  const [busy, setBusy] = useState(false);
+  return (
+    <Banner
+      layout="inline"
+      model={{
+        id: "side-chat-unsent",
+        tone: "error",
+        title: "Your question didn't reach the side chat",
+        detail: `“${unsent.prompt}” · ${unsent.error}`,
+        report: false,
+        actions: [
+          {
+            label: "Send again",
+            variant: "solid",
+            busy,
+            onClick: () => {
+              setBusy(true);
+              void requestSideChat({
+                mainSessionId,
+                prompt: unsent.prompt,
+                runtimePin: unsent.runtimePin,
+                reuse: "continue",
+                shownSideSessionId: unsent.sideSessionId,
+              }).catch(() => setBusy(false));
+            },
+          },
+          { label: "Dismiss", variant: "link", disabled: busy, onClick: () => dismissSideChatUnsent(mainSessionId) },
+        ],
+      }}
+    />
+  );
+}
+
 /**
  * The Side chat tool: the read-only side chat of the chat the pane serves.
  *
@@ -98,6 +136,7 @@ export function SideChatToolPanel({
 }) {
   const view = useSideChatView(mainSessionId, rowSideChatSessionId);
   const choice = useSideChatChoice(mainSessionId);
+  const unsent = useSideChatUnsent(mainSessionId);
   const shownSideSessionId = view.kind === "open" ? view.sideSessionId : null;
   if (view.kind === "none" || !mainSessionId) return <WorkToolEmptyLine title={SIDE_CHAT_TOOL_UNAVAILABLE_REASON} />;
   const pendingChoice = choice && choice.sideSessionId === shownSideSessionId ? choice : null;
@@ -124,6 +163,11 @@ export function SideChatToolPanel({
           </Button>
         ) : null}
       </div>
+      {unsent && view.kind === "open" && unsent.sideSessionId === view.sideSessionId ? (
+        <div className="shrink-0 px-3 pb-2">
+          <UnsentQuestionBanner mainSessionId={mainSessionId} unsent={unsent} />
+        </div>
+      ) : null}
       <div className="min-h-0 flex-1">
         {pendingChoice ? (
           <SideChatChoiceCard mainSessionId={mainSessionId} choice={pendingChoice} />

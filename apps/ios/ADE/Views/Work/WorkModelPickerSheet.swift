@@ -49,6 +49,10 @@ struct WorkModelPickerSheet: View {
   /// a narrower contract than "every configured model" pass one — the CTO only
   /// accepts providers that can redirect a live turn.
   let modelFilter: ((WorkModelOption) -> Bool)?
+  /// Offer only this runtime provider's catalog group (a side chat stays on
+  /// its main chat's provider). The group, not a model's brand, is what the
+  /// host checks.
+  let runtimeProviderLock: String?
   /// The connected machine's saved Custom harnesses, from
   /// `account.getMachineInventory`. Empty against a host that does not
   /// advertise the action, which also hides the Custom rail entry.
@@ -96,6 +100,7 @@ struct WorkModelPickerSheet: View {
     harnessPresets: [SyncMachineInventoryPreset] = [],
     isBusy: Bool,
     modelFilter: ((WorkModelOption) -> Bool)? = nil,
+    runtimeProviderLock: String? = nil,
     onSelectPreset: ((SyncMachineInventoryPreset) -> Void)? = nil,
     selectedPresetId: String? = nil,
     currentCopilotContextTier: String = "default",
@@ -124,6 +129,7 @@ struct WorkModelPickerSheet: View {
     self.personalMachineKey = personalMachineKey
     self.isBusy = isBusy
     self.modelFilter = modelFilter
+    self.runtimeProviderLock = runtimeProviderLock
     self.harnessPresets = harnessPresets
     self.onSelectPreset = onSelectPreset
     self.selectedPresetId = selectedPresetId
@@ -227,7 +233,7 @@ struct WorkModelPickerSheet: View {
     // The ADE Free Models come from the account: any machine, never a CLI launch.
     let adeFree = accountStore.account?.freeModels
     let include = cursorAvailabilityMode != .cli
-    let fill = modelFilter == nil && availableModelIds == nil
+    let fill = modelFilter == nil && runtimeProviderLock == nil && availableModelIds == nil
     guard separateFreeModelsHost != nil else {
       return workFreeModelGroups(scopedMain, adeFree: adeFree, cloudFree: cloudFreeEntries, includeAdeFree: include, fillFromAccount: fill)
     }
@@ -315,7 +321,7 @@ struct WorkModelPickerSheet: View {
   /// reachable machine can list or set them up.
   private var showsFreeEntry: Bool {
     if !scopedFreeGroups.isEmpty { return true }
-    return cloudCatalog == nil && modelFilter == nil && availableModelIds == nil && freeModelsHost != nil
+    return cloudCatalog == nil && modelFilter == nil && runtimeProviderLock == nil && availableModelIds == nil && freeModelsHost != nil
   }
 
   /// The Free page's source tab: the one picked, else the one holding the
@@ -637,10 +643,13 @@ struct WorkModelPickerSheet: View {
   /// Drops models the caller's contract excludes, then the providers and groups
   /// that end up empty, so the rail never offers a tab with nothing behind it.
   private func applyModelFilter(_ groups: [WorkModelCatalogGroup]) -> [WorkModelCatalogGroup] {
-    guard let modelFilter else { return groups }
+    guard modelFilter != nil || runtimeProviderLock != nil else { return groups }
     return groups.compactMap { group -> WorkModelCatalogGroup? in
+      // LM Studio and Ollama groups run on OpenCode (`runtimeProvider(for:)`).
+      let runtimeGroup = group.key == "lmstudio" || group.key == "ollama" ? "opencode" : group.key
+      if let runtimeProviderLock, runtimeGroup != runtimeProviderLock { return nil }
       let providers = group.providers.compactMap { provider -> WorkModelProvider? in
-        let models = provider.models.filter(modelFilter)
+        let models = modelFilter.map { provider.models.filter($0) } ?? provider.models
         guard !models.isEmpty else { return nil }
         return WorkModelProvider(key: provider.key, displayName: provider.displayName, models: models)
       }

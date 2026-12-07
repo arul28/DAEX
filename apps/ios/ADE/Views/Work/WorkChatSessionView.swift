@@ -3901,13 +3901,7 @@ struct WorkChatSessionView: View {
             isBusy: modelUpdateInFlight,
             // A side chat stays on its main chat's provider (the brain refuses
             // any other): offer only that provider's models.
-            // `option.provider` is the brand (Copilot's is "github-copilot");
-            // the runtime provider is what the brain checks.
-            modelFilter: chatSummaryContext.isSideChat
-              ? { [provider = chatSummaryContext.provider] option in
-                workComposerRuntimeProvider(forModelId: option.id, currentProvider: provider) == provider
-              }
-              : nil,
+            runtimeProviderLock: chatSummaryContext.isSideChat ? chatSummaryContext.provider : nil,
             currentCopilotContextTier: chatSummaryContext.copilotContextTier,
             currentCopilotAutoTier: chatSummaryContext.copilotAutoTier,
             copilotAutoTierPending: chatSummaryContext.copilotAutoTierPending,

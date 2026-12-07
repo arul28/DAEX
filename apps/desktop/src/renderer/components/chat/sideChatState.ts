@@ -60,6 +60,23 @@ export type SideChatChoice = {
   error?: string;
 };
 const choices = new Map<string, SideChatChoice>();
+
+/**
+ * A question that did not reach a side chat that did open (its send failed
+ * after the fork): kept so the Side chat tool can send it again.
+ */
+export type SideChatUnsent = { prompt: string; error: string; sideSessionId: string; runtimePin: OpenProjectBinding | null };
+const unsentQuestions = new Map<string, SideChatUnsent>();
+
+/** The question waiting to be sent again to the main chat's side chat, if any. */
+export function useSideChatUnsent(mainSessionId: string | null | undefined): SideChatUnsent | null {
+  return useEntry(unsentQuestions, mainSessionId) ?? null;
+}
+
+/** Drop the kept question. */
+export function dismissSideChatUnsent(mainSessionId: string): void {
+  if (unsentQuestions.delete(mainSessionId)) emit();
+}
 const listeners = new Set<() => void>();
 
 function emit(): void {
@@ -115,6 +132,7 @@ export function noteSideChatEnded(mainSessionId: string, endedSessionId: string 
   entries.set(mainSessionId, { kind: "ended", sideSessionId: endedSessionId, at: Date.now() });
   liveStatus.delete(mainSessionId);
   choices.delete(mainSessionId);
+  unsentQuestions.delete(mainSessionId);
   emit();
 }
 
@@ -180,6 +198,8 @@ export async function requestSideChat(args: {
   const startsNew = !shownSideSessionId || reuse === "fresh";
   const previousChoice = choices.get(mainSessionId);
   const hadChoice = choices.delete(mainSessionId);
+  const previousUnsent = unsentQuestions.get(mainSessionId);
+  if (unsentQuestions.delete(mainSessionId) && !hadChoice) emit();
   if (startsNew) noteSideChatStarting(mainSessionId, prompt);
   else if (hadChoice) emit();
   try {
@@ -202,7 +222,13 @@ export async function requestSideChat(args: {
     // keep showing it, and say so, rather than cover it with a failed start.
     const entry = entries.get(mainSessionId);
     if (startsNew && entry?.kind === "open") {
-      showToast({ tone: "error", title: "The side chat didn't get your question", message });
+      // The side chat opened but the question did not go: keep it to send again.
+      if (prompt) {
+        unsentQuestions.set(mainSessionId, { prompt, error: message, sideSessionId: entry.sideSessionId, runtimePin });
+        emit();
+      } else {
+        showToast({ tone: "error", title: "Couldn't open the side chat", message });
+      }
     } else if (reuse === "fresh" && shownSideSessionId && entry?.kind === "starting" && !entry.replacedEnded) {
       // A fresh start that failed before it ended the old side chat (it could
       // not fork): the old one is still there, and so is the choice.
@@ -214,6 +240,10 @@ export async function requestSideChat(args: {
     // card can say why instead of the question vanishing.
     else if (previousChoice && !choices.has(mainSessionId)) {
       choices.set(mainSessionId, { ...previousChoice, error: message });
+      emit();
+    } else if (previousUnsent && !unsentQuestions.has(mainSessionId)) {
+      // "Send again" failed too: keep the question, with the new reason.
+      unsentQuestions.set(mainSessionId, { ...previousUnsent, error: message });
       emit();
     }
     throw error;
