@@ -9922,6 +9922,18 @@ function turnInFlightError(message: string): Error & { code: typeof TURN_IN_FLIG
 }
 
 /**
+ * A send refused behind the chat's running turn, with no row of its own: it
+ * fails back to its sender only. Marked reported, so the send path emits no
+ * failed status or `done`, which the transcript reads as the running turn
+ * ending (its Stop drops).
+ */
+function refusedBehindRunningTurn(message: string): Error {
+  const error = turnInFlightError(message);
+  markCursorTurnReported(error);
+  return error;
+}
+
+/**
  * Refuse while `rerunLastTurn` holds the session, unless the caller presents
  * the rerun's own token (its resend).
  */
@@ -26900,20 +26912,17 @@ export function createAgentChatService(args: {
    * lost (Muse, Pi). Once the start settles, the shown turn holds the runtime
    * and the message takes the provider's own steer path; a start that failed
    * or was stopped leaves the chat idle, and the message runs as its own turn.
-   * Holds nothing the start needs. True when it waited.
+   * Holds nothing the start needs.
    */
-  const waitForTurnShownBeforeRuntime = async (sessionId: string): Promise<boolean> => {
-    let waited = false;
+  const waitForTurnShownBeforeRuntime = async (sessionId: string): Promise<void> => {
     for (
       let entry = turnsShownBeforeRuntime.get(sessionId);
       entry && !entry.stopped;
       entry = turnsShownBeforeRuntime.get(sessionId)
     ) {
-      if (!waited) logger.info("agent_chat.send_waits_for_turn_start", { sessionId, turnId: entry.turnId });
-      waited = true;
+      logger.info("agent_chat.send_waits_for_turn_start", { sessionId, turnId: entry.turnId });
       await entry.settled;
     }
-    return waited;
   };
 
   /**
@@ -43952,7 +43961,7 @@ export function createAgentChatService(args: {
       // Refused behind another turn, with no row of its own (an answer card
       // is open, say): the send fails back to its sender. A failed status or
       // `done` here would read as the running turn ending, and drop its Stop.
-      if (refusedBehindActiveTurn && !shownEarly) throw turnInFlightError(message);
+      if (refusedBehindActiveTurn && !shownEarly) throw refusedBehindRunningTurn(message);
       // A crash before the runtime existed (during the handshake) never fires
       // onProcessExit, so the pool's rethrow is the only carrier of stderr.
       const stderrTail = managed.acpLastExitStderrTail ?? readAgentStderrTail(error);
@@ -43979,7 +43988,7 @@ export function createAgentChatService(args: {
       return "queued";
     }
     if (behindActiveTurn === "dropped") {
-      throw new Error(QUEUE_FULL_BEHIND_ACTIVE_TURN);
+      throw refusedBehindRunningTurn(QUEUE_FULL_BEHIND_ACTIVE_TURN);
     }
 
     emitAcpDegradationNotes(managed, runtime.dialect, runtime.permissionMode, args.attachments ?? []);
@@ -45421,7 +45430,7 @@ export function createAgentChatService(args: {
       // Refused behind another turn, with no row of its own: the send fails
       // back to its sender. A failed status or `done` here would read as the
       // running turn ending, and drop its Stop.
-      if (refusedBehindActiveTurn && !shownEarly) throw turnInFlightError(describeMuseError(error));
+      if (refusedBehindActiveTurn && !shownEarly) throw refusedBehindRunningTurn(describeMuseError(error));
       // Refused behind another turn: that turn runs on, so its chat stays active.
       if (!refusedBehindActiveTurn) markSessionIdleWithFreshCache(managed);
       const message = describeMuseError(error);
@@ -45832,7 +45841,7 @@ export function createAgentChatService(args: {
       // Refused behind another turn, with no row of its own: the send fails
       // back to its sender. A failed status or `done` here would read as the
       // running turn ending, and drop its Stop.
-      if (refusedBehindActiveTurn && !shownEarly) throw turnInFlightError(getErrorMessage(error));
+      if (refusedBehindActiveTurn && !shownEarly) throw refusedBehindRunningTurn(getErrorMessage(error));
       // Refused behind another turn: that turn runs on, so its chat stays active.
       if (!refusedBehindActiveTurn) markSessionIdleWithFreshCache(managed);
       const message = error instanceof Error ? error.message : String(error);
@@ -57088,7 +57097,6 @@ export function createAgentChatService(args: {
     return true;
   };
 
-  /** Enqueue a steer or drop it if the queue is full. Returns true if queued. */
   /**
    * A send that waited for its provider's runtime while another send's turn
    * took it (ACP, Muse, Pi): it runs next, from the queue the running turn
@@ -57126,6 +57134,7 @@ export function createAgentChatService(args: {
     return queued;
   };
 
+  /** Enqueue a steer or drop it if the queue is full. Returns true if queued. */
   const enqueueSteerOrDrop = (
     managed: ManagedChatSession,
     // OpenCode's inbox owns its queue; its rows are admitted, never staged here.
@@ -76219,6 +76228,7 @@ export function createAgentChatService(args: {
     // it and any other queues behind it in the provider's runner. Neither
     // opens a start of its own (Pi's start is not shared).
     await waitForTurnShownBeforeRuntime(managed.session.id);
+    if (managed.deleted) throw new Error("This chat was deleted.");
     assertUsageLimitReleased(managed, options?.releasingHeldSteer);
     // Empty sends fall through to prepareSendMessage's no-op path instead of
     // steering, so they don't report queued:false as a delivered message.
