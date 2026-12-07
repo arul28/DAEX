@@ -4,7 +4,8 @@ import {
   isBackgroundableCommandTool,
   providerSupportsCommandBackgrounding,
 } from "../../../shared/chatStopModes";
-import { useAgentChatApi } from "./agentChatApi";
+import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
+import { chatApiPin, withChatPin } from "./chatMachinePin";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import type { ChatWorkLogEntry } from "./chatTranscriptRows";
 
@@ -39,6 +40,18 @@ function isBackgroundableEntry(entry: ChatWorkLogEntry): boolean {
 }
 
 /**
+ * The newest running command the action can move, for a surface that shows the
+ * turn's calls folded (the live "working" line): the folded rows are not drawn,
+ * so the action is offered there instead.
+ */
+export function latestBackgroundableEntry(entries: readonly ChatWorkLogEntry[]): ChatWorkLogEntry | null {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    if (isBackgroundableEntry(entries[index]!)) return entries[index]!;
+  }
+  return null;
+}
+
+/**
  * "Run in background" on a running Claude command row (`chat.backgroundCommand`).
  * Shown after the command has run for a moment, so quick ones never flash it.
  * Once moved, the call returns and the row settles on its own; the command
@@ -48,7 +61,14 @@ export function ChatCommandBackgroundAction({ entry }: { entry: ChatWorkLogEntry
   const scope = useContext(CommandBackgroundingContext);
   const api = useAgentChatApi();
   const pin = useChatRuntimeScope().pin;
-  const eligible = scope !== null && isBackgroundableEntry(entry) && typeof api?.backgroundCommand === "function";
+  // A personal or shared pane's adapter is bound to its machine and takes its own pin.
+  const paneScope = useChatPaneScope();
+  const bound = paneScope !== null;
+  // A lane-share guest's view cannot act on the owner's chat (its API refuses).
+  const eligible = scope !== null
+    && paneScope?.kind !== "lane_share_guest"
+    && isBackgroundableEntry(entry)
+    && typeof api?.backgroundCommand === "function";
   const [revealed, setRevealed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
@@ -66,7 +86,8 @@ export function ChatCommandBackgroundAction({ entry }: { entry: ChatWorkLogEntry
     setBusy(true);
     setRefusal(null);
     try {
-      const result = await api.backgroundCommand({ sessionId: scope.sessionId, itemId: entry.itemId! }, pin as never);
+      const result = await withChatPin(chatApiPin(pin, bound), (chatPin) =>
+        api.backgroundCommand({ sessionId: scope.sessionId, itemId: entry.itemId! }, chatPin));
       if (!result.moved) setRefusal(result.reason ?? "The command could not be moved to the background.");
     } catch (error) {
       setRefusal(error instanceof Error ? error.message : String(error));

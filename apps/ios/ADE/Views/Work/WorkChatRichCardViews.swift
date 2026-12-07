@@ -331,16 +331,6 @@ struct WorkToolCardView: View, Equatable {
 
   @Environment(\.openURL) private var openURL
   @State private var resultExpanded = false
-  @State private var backgroundRevealed = false
-  @State private var movingToBackground = false
-
-  /// A running Claude Bash/PowerShell call Claude did not already start in the background.
-  private var canRunInBackground: Bool {
-    guard onRunInBackground != nil, toolCard.status == .running,
-          toolCard.toolName == "Bash" || toolCard.toolName == "PowerShell" else { return false }
-    let compactArgs = (toolCard.argsText ?? "").replacingOccurrences(of: " ", with: "")
-    return !compactArgs.contains("\"run_in_background\":true")
-  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
@@ -353,25 +343,8 @@ struct WorkToolCardView: View, Equatable {
       }
       .buttonStyle(.plain)
 
-      if canRunInBackground && backgroundRevealed, let onRunInBackground {
-        // Desktop's "Run in background": shown after a moment so quick commands never flash it.
-        Button {
-          guard !movingToBackground else { return }
-          movingToBackground = true
-          Task { @MainActor in
-            await onRunInBackground(toolCard.id)
-            movingToBackground = false
-          }
-        } label: {
-          Label(movingToBackground ? "Moving…" : "Run in background", systemImage: "arrow.down.right.circle")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(ADEColor.accent)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(movingToBackground)
-        .accessibilityLabel("Run this command in the background")
+      if let onRunInBackground, workCanRunInBackground(toolCard) {
+        WorkRunInBackgroundButton(itemId: toolCard.id, action: onRunInBackground)
       }
 
       if isExpanded {
@@ -492,11 +465,6 @@ struct WorkToolCardView: View, Equatable {
     )
     .workCollapsedCardPeek(enabled: !isExpanded && peekText != nil, onExpand: onToggle) {
       WorkStructuredOutputBlock(title: "Result", text: peekText ?? "")
-    }
-    .task(id: canRunInBackground) {
-      guard canRunInBackground, !backgroundRevealed else { return }
-      try? await Task.sleep(nanoseconds: 2_000_000_000)
-      if !Task.isCancelled { backgroundRevealed = true }
     }
   }
 
@@ -689,6 +657,52 @@ private func workWebSearchSourceLabel(for url: URL, title: String?) -> String {
 
 /// Minimal "Tool calls (N)" panel — flat desktop parity. No card chrome: just a
 /// tappable header row and an indented member list when expanded.
+/// A running Claude Bash/PowerShell call that Claude did not already start in
+/// the background: the calls `chat.backgroundCommand` can move.
+func workCanRunInBackground(_ card: WorkToolCardModel) -> Bool {
+  guard card.status == .running, card.toolName == "Bash" || card.toolName == "PowerShell" else { return false }
+  let compactArgs = (card.argsText ?? "").replacingOccurrences(of: " ", with: "")
+  return !compactArgs.contains("\"run_in_background\":true")
+}
+
+/// Desktop's "Run in background" (`ChatCommandBackgroundAction`): shown after
+/// the command has run for 2 s, so quick commands never flash it.
+struct WorkRunInBackgroundButton: View {
+  let itemId: String
+  let action: @MainActor (String) async -> Void
+  @State private var revealed = false
+  @State private var moving = false
+
+  var body: some View {
+    Group {
+      if revealed {
+        Button {
+          guard !moving else { return }
+          moving = true
+          Task { @MainActor in
+            await action(itemId)
+            moving = false
+          }
+        } label: {
+          Label(moving ? "Moving…" : "Run in background", systemImage: "arrow.down.right.circle")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.accent)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(moving)
+        .accessibilityLabel("Run this command in the background")
+      }
+    }
+    .task(id: itemId) {
+      guard !revealed else { return }
+      try? await Task.sleep(nanoseconds: 2_000_000_000)
+      if !Task.isCancelled { revealed = true }
+    }
+  }
+}
+
 struct WorkToolCallsPanelView: View {
   let group: WorkToolGroupModel
   let isExpanded: Bool
@@ -700,10 +714,26 @@ struct WorkToolCallsPanelView: View {
   /// False when a turn-line toggle already names the list (it expands inline
   /// under that toggle, the way desktop `ChatTurnWorkSummary` does).
   var showsHeader = true
+  /// `chat.backgroundCommand`: set only for a Claude chat whose machine takes it.
+  var onRunInBackground: (@MainActor (String) async -> Void)? = nil
+
+  /// The newest member the action can move. A folded cluster offers it on its
+  /// header, since its rows are not drawn.
+  private var backgroundableCard: WorkToolCardModel? {
+    guard onRunInBackground != nil else { return nil }
+    for member in group.members.reversed() {
+      if case .tool(let card) = member, workCanRunInBackground(card) { return card }
+    }
+    return nil
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       if showsHeader { header }
+      if !isExpanded, let card = backgroundableCard, let onRunInBackground {
+        WorkRunInBackgroundButton(itemId: card.id, action: onRunInBackground)
+          .id(card.id)
+      }
       if isExpanded {
         VStack(alignment: .leading, spacing: 2) {
           ForEach(group.members) { member in
@@ -810,6 +840,10 @@ struct WorkToolCallsPanelView: View {
       .frame(minHeight: 44)
     }
     .buttonStyle(.plain)
+    if case .tool(let card) = member, let onRunInBackground, workCanRunInBackground(card) {
+      WorkRunInBackgroundButton(itemId: card.id, action: onRunInBackground)
+        .padding(.leading, 17)
+    }
   }
 
   // MARK: – Member helpers

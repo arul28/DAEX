@@ -1,8 +1,4 @@
-function readRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
+import { readRecord } from "../../../shared/readRecord";
 
 function readString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length ? value.trim() : null;

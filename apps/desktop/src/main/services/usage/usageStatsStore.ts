@@ -75,6 +75,8 @@ const MEANINGFUL_ACTIONS = new Set([
   "chat.typeIntoCli",
   "chat.approve",
   "chat.respondToInput",
+  // "Run in background" on a running Claude command: one row per press.
+  "chat.backgroundCommand",
   "chat.restart",
   // A fresh provider process for a chat, keeping its conversation. One row
   // per press; it is how often people reach for it that matters.

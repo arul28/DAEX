@@ -368,6 +368,7 @@ import {
   mcpElicitationAnswer,
   mcpElicitationContent,
   mcpElicitationSessionPersistScope,
+  type McpElicitationAnswer,
   type McpElicitationCard,
 } from "./mcpElicitation";
 import { discoverCursorSlashCommandsAsync } from "./cursorSlashCommandDiscovery";
@@ -42872,15 +42873,6 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * Raise one ACP permission request as an ADE pending-input card.
-   *
-   * The host is blocked on `pending.select` / `pending.cancel` until something
-   * answers, so every exit from here must end in one of the two. Teardown and
-   * interrupt drain `localPendingInputs`, which is why the card lives there
-   * rather than on the runtime: a card must survive the runtime it came from
-   * long enough to be answered.
-   */
-  /**
    * An ACP agent's `elicitation/create` (DAEX advertises form and URL modes):
    * an MCP server's form or link the agent forwards (Devin, Grok), or the
    * agent's own question asked as a form (Antigravity's `ask_question`, Kimi's
@@ -42929,6 +42921,15 @@ export function createAgentChatService(args: {
       : answer;
   };
 
+  /**
+   * Raise one ACP permission request as an ADE pending-input card.
+   *
+   * The host is blocked on `pending.select` / `pending.cancel` until something
+   * answers, so every exit from here must end in one of the two. Teardown and
+   * interrupt drain `localPendingInputs`, which is why the card lives there
+   * rather than on the runtime: a card must survive the runtime it came from
+   * long enough to be answered.
+   */
   const presentAcpPermissionRequest = (
     managed: ManagedChatSession,
     /** The runtime whose session the request came in on. */
@@ -49424,6 +49425,10 @@ export function createAgentChatService(args: {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       logger.warn("agent_chat.claude_user_background_command_failed", { sessionId, toolUseId: id, error: message });
+      // No answer in time says nothing about the move: the call may still land.
+      if (/timed out/i.test(message)) {
+        return refuse("Claude Code did not answer in time. The command may still move to the background.");
+      }
       // The SDK throws when background tasks are off (CLAUDE_CODE_DISABLE_BACKGROUND_TASKS).
       return refuse(`Claude Code did not move the command to the background: ${message}`);
     } finally {
@@ -97050,7 +97055,7 @@ export function createAgentChatService(args: {
     args: Pick<RequestChatInputArgs, "timeoutMs" | "signal"> = {},
   ): Promise<{
     response: Awaited<ReturnType<typeof parkLocalPendingInput>>;
-    answer: ReturnType<typeof mcpElicitationAnswer>;
+    answer: McpElicitationAnswer;
   }> => {
     const itemId = card.request.itemId ?? card.request.requestId;
     const log = (result: string): void => {
@@ -97094,6 +97099,9 @@ export function createAgentChatService(args: {
     const itemId = request.itemId ?? request.requestId;
     let timedOut = false;
     let expiry: ReturnType<typeof setTimeout> | null = null;
+    // Removed once the card settles: a long-lived signal (an ACP session's)
+    // would otherwise keep one listener per card it ever raised.
+    const onAbort = (): void => cancelLocalPendingInput(managed, itemId);
     const response = await new Promise<{
       decision?: AgentChatApprovalDecision;
       answers?: Record<string, string | string[]>;
@@ -97106,7 +97114,7 @@ export function createAgentChatService(args: {
       }
       managed.localPendingInputs.set(itemId, { request, resolve, ...(args.beforeAccept ? { beforeAccept: args.beforeAccept } : {}) });
       emitPendingInputRequest(managed, request, ui);
-      args.signal?.addEventListener("abort", () => cancelLocalPendingInput(managed, itemId), { once: true });
+      args.signal?.addEventListener("abort", onAbort, { once: true });
       if (args.timeoutMs && args.timeoutMs > 0) {
         const expire = () => {
           const pending = managed.localPendingInputs.get(itemId);
@@ -97126,6 +97134,7 @@ export function createAgentChatService(args: {
       }
     }).finally(() => {
       if (expiry) clearTimeout(expiry);
+      args.signal?.removeEventListener("abort", onAbort);
     });
 
     const normalizedAnswers = normalizePendingInputAnswers(request, response.answers, response.responseText);

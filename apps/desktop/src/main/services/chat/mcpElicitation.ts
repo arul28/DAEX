@@ -17,13 +17,8 @@
  * picked value is what goes back, so "Always allow for this file" is the
  * server's own persistent grant.
  */
+import { readRecord } from "../../../shared/readRecord";
 import type { PendingInputQuestion, PendingInputRequest, PendingInputSource } from "../../../shared/types";
-
-function readRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
 
 function readString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length ? value.trim() : null;
@@ -201,10 +196,19 @@ export function mcpElicitationContent(
       }
       continue;
     }
+    if (otherFieldOf.has(id)) {
+      // A pick and typed text arrive together (`[option, text]`): the text goes
+      // to the companion and the pick stays, so neither is lost.
+      const values = (Array.isArray(raw) ? raw : typeof raw === "string" ? [raw] : [])
+        .map((value) => value.trim())
+        .filter((value) => value.length > 0);
+      const kept = routeOther(id, property, values).at(-1);
+      if (kept !== undefined) content[id] = coerceMcpElicitationValue(kept, property);
+      continue;
+    }
     const value = Array.isArray(raw) ? raw.at(-1) : raw;
     if (typeof value !== "string") continue;
-    const [kept] = routeOther(id, property, [value]);
-    if (kept !== undefined) content[id] = coerceMcpElicitationValue(kept, property);
+    content[id] = coerceMcpElicitationValue(value, property);
   }
   if (entries.length === 1 && Object.keys(content).length === 0 && responseText?.trim()) {
     const [id, propertyValue] = entries[0]!;
