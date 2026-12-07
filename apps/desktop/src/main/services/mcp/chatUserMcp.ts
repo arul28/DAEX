@@ -8,7 +8,7 @@
  */
 
 import type { CallerMcpServers } from "../../../shared/callerMcpServers";
-import { sameMcpServerTarget } from "../../../shared/mcpRegistry";
+import { carriesMcpSignIn, sameMcpServerTarget } from "../../../shared/mcpRegistry";
 import { providerLoadedMcpServers, providerOwnMcpServerNames } from "./mcpProviderConfigScan";
 import {
   claudeUserServersForLaunch,
@@ -70,6 +70,10 @@ export function createChatUserMcp(args: { projectRoot: string; logger?: Logger |
       projectRoots: [args.projectRoot],
     });
     for (const [name, server] of Object.entries(registry)) {
+      // Claude's launch replaces the user's copy (same name, or same URL under
+      // another name) with a signed-in registry server, so that one is not
+      // left to the user's signed-out copy (`claudeUserServersForLaunch`).
+      if (target.provider === "claude" && server.type !== "stdio" && carriesMcpSignIn(server.headers)) continue;
       const twin = loaded.some((own) => own.name !== name && sameMcpServerTarget(own, {
         transport: server.type,
         ...(server.type === "stdio" ? { command: server.command, args: server.args ?? [] } : { url: server.url }),
@@ -150,11 +154,13 @@ export function createChatUserMcp(args: { projectRoot: string; logger?: Logger |
      * Claude, second half: add the user's servers to the launch's MCP config.
      * A server named there replaces the same name from `.claude.json`; every
      * other server of the user's still loads. Nothing when the query ignores
-     * the user's MCP config.
+     * the user's MCP config. Answers the user's names that now run a registry
+     * server (user name → registry name).
      */
-    applyClaude(options: ClaudeMcpOptions): void {
-      if (options.strictMcpConfig || !options.settingSources?.length || !options.cwd) return;
-      const servers = claudeUserServersForLaunch(launcher, {
+    applyClaude(options: ClaudeMcpOptions): ReadonlyMap<string, string> {
+      const none = new Map<string, string>();
+      if (options.strictMcpConfig || !options.settingSources?.length || !options.cwd) return none;
+      const { servers, standIns } = claudeUserServersForLaunch(launcher, {
         env: (options.env ?? process.env) as NodeJS.ProcessEnv,
         cwd: options.cwd,
         projectRoots: [args.projectRoot],
@@ -162,7 +168,12 @@ export function createChatUserMcp(args: { projectRoot: string; logger?: Logger |
         skipNames: new Set(Object.keys(options.mcpServers ?? {})),
         launchServers: options.mcpServers ?? {},
       });
-      if (Object.keys(servers).length) options.mcpServers = { ...servers, ...(options.mcpServers ?? {}) };
+      if (!Object.keys(servers).length) return none;
+      // A launch server now running under the user's name is not passed twice.
+      const replaced = new Set(standIns.values());
+      const launch = Object.fromEntries(Object.entries(options.mcpServers ?? {}).filter(([name]) => !replaced.has(name)));
+      options.mcpServers = { ...servers, ...launch };
+      return standIns;
     },
   };
 }

@@ -42,19 +42,19 @@ type McpSdkModules = {
 const MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024;
 const JSONRPC_VERSION = "2.0";
 
-const loadMcpSdk = esmWithCjsFallback<McpSdkModules>(
-  async () => {
-    const [mcpMod, httpMod] = await Promise.all([
-      import("@modelcontextprotocol/sdk/server/mcp.js"),
-      import("@modelcontextprotocol/sdk/server/streamableHttp.js"),
-    ]);
-    return { McpServer: mcpMod.McpServer, StreamableHTTPServerTransport: httpMod.StreamableHTTPServerTransport };
-  },
-  (req) => {
-    const mcpMod = req("@modelcontextprotocol/sdk/server/mcp.js") as typeof McpServerModule;
-    const httpMod = req("@modelcontextprotocol/sdk/server/streamableHttp.js") as typeof StreamableHttpServerModule;
-    return { McpServer: mcpMod.McpServer, StreamableHTTPServerTransport: httpMod.StreamableHTTPServerTransport };
-  },
+const loadMcpSdk = esmWithCjsFallback(
+  async () => await Promise.all([
+    import("@modelcontextprotocol/sdk/server/mcp.js"),
+    import("@modelcontextprotocol/sdk/server/streamableHttp.js"),
+  ]),
+  (req) => [
+    req("@modelcontextprotocol/sdk/server/mcp.js") as typeof McpServerModule,
+    req("@modelcontextprotocol/sdk/server/streamableHttp.js") as typeof StreamableHttpServerModule,
+  ] as const,
+  ([mcpMod, httpMod]): McpSdkModules => ({
+    McpServer: mcpMod.McpServer,
+    StreamableHTTPServerTransport: httpMod.StreamableHTTPServerTransport,
+  }),
 );
 
 function hasValidBearerToken(authorization: string | undefined, token: string): boolean {

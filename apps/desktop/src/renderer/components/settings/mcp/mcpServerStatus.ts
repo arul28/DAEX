@@ -50,8 +50,10 @@ export function mcpServerStatus(
   if (connection?.state === "connected") {
     if (signIn?.state === "valid") return { kind: "connected", toolCount: connection.toolCount };
     if (connection.turnedAway) return { kind: "needs-sign-in", heldBack: false };
-    if (connection.signInOffered) {
-      const needing = connection.toolsNeedingSignIn;
+    // A server that says per tool that none needs the sign-in it publishes is
+    // usable as it is.
+    const needing = connection.toolsNeedingSignIn;
+    if (connection.signInOffered && needing !== 0) {
       return { kind: "sign-in-to-use", toolCount: connection.toolCount, openTools: needing == null ? null : connection.toolCount - needing };
     }
     return { kind: "connected", toolCount: connection.toolCount };
@@ -65,24 +67,17 @@ export function mcpServerStatus(
   return registry.phase === "ready" ? { kind: "checking" } : { kind: "on" };
 }
 
-function tools(count: number): string {
-  return `${count} ${count === 1 ? "tool" : "tools"}`;
-}
-
-/**
- * What a surface shows for a status: its label and tone. `long` adds the
- * detail a row has room for (the tool count, the reason it can't connect).
- */
-export function mcpServerStatusView(status: McpServerStatus, { long = false } = {}): { label: string; tone: "ok" | "warn" | "neutral" } {
+/** What a surface shows for a status: its label, its tone, and for a failure the reason. */
+export function mcpServerStatusView(status: McpServerStatus): { label: string; tone: "ok" | "warn" | "neutral"; detail?: string } {
   switch (status.kind) {
     case "off": return { label: "Turned off", tone: "neutral" };
     case "checking": return { label: "Checking…", tone: "neutral" };
     case "on": return { label: "On", tone: "ok" };
-    case "connected": return { label: long ? `Connected · ${tools(status.toolCount)}` : "Connected", tone: "ok" };
+    case "connected": return { label: `Connected · ${status.toolCount} ${status.toolCount === 1 ? "tool" : "tools"}`, tone: "ok" };
     case "sign-in-to-use": return { label: "Sign in to use its tools", tone: "warn" };
     case "needs-sign-in": return { label: "Needs sign-in", tone: "warn" };
     case "sign-in-expired": return { label: "Sign-in ran out", tone: "warn" };
-    case "failed": return { label: long ? `Can't connect: ${status.reason}` : "Can't connect", tone: "warn" };
+    case "failed": return { label: "Can't connect", tone: "warn", detail: status.reason };
     case "missing-key": return { label: "Missing key", tone: "warn" };
     case "command-missing": return { label: "Command not found", tone: "warn" };
   }

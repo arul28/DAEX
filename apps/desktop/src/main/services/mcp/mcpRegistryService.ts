@@ -91,6 +91,8 @@ export type McpRegistryServiceOptions = {
    * transport (an HTTP server saved as SSE). Without it nothing is rewritten.
    */
   settings?: Pick<AccountSettingsSyncService, "get" | "set" | "syncStatus"> | null;
+  /** The signed-in account, so a repair never lands in an account that signed in meanwhile. */
+  accountUserId?: () => string | null;
   /** Replaceable so a test need not reach a real server. */
   checkConnection?: typeof checkMcpConnection;
 };
@@ -514,19 +516,36 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
       options.logger?.warn("mcp_registry.transport_repair_skipped", { server: server.name, reason: pulled.ok ? pulled.value ?? "unknown" : pulled.message });
       return false;
     }
-    const row = await settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY);
-    if (!row.ok) {
-      options.logger?.warn("mcp_registry.transport_repair_failed", { server: server.name, reason: row.message });
+    const accountUserId = options.accountUserId?.() ?? null;
+    if (!accountUserId) return false;
+    const read = async (): Promise<unknown> => {
+      const row = await settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY);
+      if (!row.ok) throw new Error(row.message);
+      return row.value;
+    };
+    let before: unknown;
+    try {
+      before = await read();
+    } catch (error) {
+      options.logger?.warn("mcp_registry.transport_repair_failed", { server: server.name, reason: error instanceof Error ? error.message : String(error) });
       return false;
     }
     let changed = false;
-    const next = normalizeMcpRegistry(row.value).map((entry) => {
+    const next = normalizeMcpRegistry(before).map((entry) => {
       if (entry.name !== server.name || entry.transport !== server.transport || !sameMcpServerUrl(entry.url, server.url ?? "")) return entry;
       changed = true;
       return { ...entry, transport };
     });
     if (!changed) return false;
-    const written = await settings.set(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY, next);
+    // The store has no compare-and-set: read again right before the write and
+    // give up if anything moved, so an edit saved meanwhile is never undone
+    // (the next check repairs it then).
+    const again = await read().catch(() => undefined);
+    if (JSON.stringify(again) !== JSON.stringify(before)) {
+      options.logger?.info?.("mcp_registry.transport_repair_deferred", { server: server.name });
+      return false;
+    }
+    const written = await settings.set(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY, next, { expectedAccountUserId: accountUserId });
     if (!written.ok) {
       options.logger?.warn("mcp_registry.transport_repair_failed", { server: server.name });
       return false;
@@ -542,15 +561,12 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
     if (!auth.ok) return { server: server.name, state: "failed", message: auth.message, checkedAt: checkedAt() };
     const key = `${server.url}\n${auth.value.fingerprint}`;
     // A tool call turned away on this computer is newer than any cached
-    // handshake, so it is read every time, not cached with it.
-    const withTurnedAway = (result: McpServerConnection): McpServerConnection => {
-      if (result.state !== "connected") return result;
-      if (auth.value.authenticated) {
-        clearMcpTurnedAway(options.adeHome, server.name);
-        return result;
-      }
-      return { ...result, turnedAway: wasMcpTurnedAway(options.adeHome, server.name, server.url) };
-    };
+    // handshake, so it is read every time, not cached with it. It counts only
+    // for a server that offers the sign-in DAEX's Sign in button does.
+    const withTurnedAway = (result: McpServerConnection): McpServerConnection =>
+      result.state === "connected" && result.signInOffered
+        ? { ...result, turnedAway: wasMcpTurnedAway(options.adeHome, server.name, server.url) }
+        : result;
     const cached = connectionCache.get(server.name);
     if (!force && cached && cached.key === key && Date.now() - cached.at < CONNECTION_TTL_MS) return withTurnedAway(cached.result);
     const inFlightKey = `${server.name}\n${key}`;
@@ -573,6 +589,8 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
           return false;
         });
       }
+      // Signed in and through: an earlier refusal on this computer is over.
+      if (auth.value.authenticated && check.state === "connected") clearMcpTurnedAway(options.adeHome, server.name, options.logger);
       // The person's own key turned away is a wrong key, not a sign-in DAEX
       // can do: its OAuth sign-in would start from a server that never offered one.
       if (check.state === "needs-sign-in" && auth.value.ownCredential) {
@@ -647,14 +665,22 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
      * list (`repaired` names those), so it works without being added again.
      */
     async connections(rawServers: unknown, args: { force?: boolean } = {}): Promise<McpRegistryResult<McpRegistryConnections>> {
+      // Checks send the account's saved header values, so they go only to a
+      // server as the account saved it: the definitions asked about are
+      // looked up by name in the saved list.
+      const saved = options.settings ? await options.settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY) : null;
+      if (saved && !saved.ok) return saved;
+      const savedByName = saved ? new Map(normalizeMcpRegistry(saved.value).map((server) => [server.name, server])) : null;
       const servers = normalizeMcpRegistry(rawServers)
-        .filter((server): server is McpRegistryServer & { url: string } => server.transport !== "stdio" && Boolean(server.url) && server.enabled);
+        .map((server) => (savedByName ? savedByName.get(server.name) : server))
+        .filter((server): server is McpRegistryServer & { url: string } =>
+          server != null && server.transport !== "stdio" && Boolean(server.url) && server.enabled);
       const checked = await Promise.all(servers.map((server) => checkServer(server, args.force === true)));
       return {
         ok: true,
         value: {
           connections: checked.map((entry) => entry.result),
-          repaired: checked.flatMap((entry, index) => (entry.repaired ? [servers[index]!.name] : [])),
+          repaired: checked.filter((entry) => entry.repaired).map((entry) => entry.result.server),
         },
       };
     },
@@ -687,7 +713,7 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
       if (!saved.ok) return saved;
       probes.delete(server.url);
       connectionCache.delete(server.name);
-      clearMcpTurnedAway(options.adeHome, server.name);
+      clearMcpTurnedAway(options.adeHome, server.name, options.logger);
       return { ok: true, value: { server: server.name, state: "valid", expiresAt: outcome.token.expiresAt } };
     },
 
@@ -716,8 +742,8 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
             options.logger?.warn("mcp_registry.oauth_renewal_failed", { reason: error instanceof Error ? error.message : String(error) });
             return null;
           });
-          if (!current?.ok || backgroundChecked.has(url)) continue;
-          backgroundChecked.add(url);
+          if (!current?.ok || backgroundChecked.has(server.name)) continue;
+          backgroundChecked.add(server.name);
           // One real handshake per server per run: it keeps the sign-in mark
           // in step (a server added on another computer is held back here too)
           // and corrects a server saved with the wrong transport (an HTTP

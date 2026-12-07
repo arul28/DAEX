@@ -6,9 +6,10 @@
  * re-authenticate)", or a server's own "connect your account" (Product Hunt:
  * "Connect your Product Hunt account to use this tool"). Only failures count,
  * so a search result that mentions signing in is not one. A bare "401" (an
- * issue number, a line) is not either.
+ * issue number, a line) is not either. A false match only offers a Sign in
+ * that DAEX can do: Settings counts it for a server that publishes one.
  */
-const SIGN_IN_TEXT = /\b(?:HTTP|status(?: code)?)\s*:?\s*\(?401\b|\b401\s+unauthori[sz]ed|invalid_token|authentication required|re-?authenticat|sign in again|needs? (?:you to )?sign[ -]?in|connect your [^.\n]{0,80} account|run \/mcp\b/i;
+const SIGN_IN_TEXT = /\b(?:HTTP|status(?: code)?)"?\s*:?\s*\(?401\b|\bunauthori[sz]ed\b|invalid_token|authentication required|re-?authenticat|sign in again|needs? (?:you to )?sign[ -]?in|connect your [^.\n]{0,80} account|run \/mcp\b/i;
 
 export function isMcpSignInFailure(call: { status?: string; result?: unknown }): boolean {
   const result = call.result;

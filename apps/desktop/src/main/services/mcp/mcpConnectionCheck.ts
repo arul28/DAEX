@@ -24,27 +24,28 @@ import type * as StreamableHttpClientModule from "@modelcontextprotocol/sdk/clie
 import { BRAND } from "../../../shared/brand";
 import type { McpConnectionCheck, McpRemoteTransport } from "../../../shared/types/mcpRegistry";
 import { esmWithCjsFallback } from "../shared/esmWithCjsFallback";
-import { isResourceForServer, readProtectedResourceMetadata, type McpFetch } from "./mcpOAuth";
+import { publishedSignIn, type McpFetch } from "./mcpOAuth";
 
 const DEFAULT_TIMEOUT_MS = 12_000;
 /** A server with more tools than this many pages is still "connected"; the count is then a floor. */
 const MAX_TOOL_PAGES = 5;
 
 const loadClientSdk = esmWithCjsFallback(
-  async () => {
-    const [clientMod, httpMod, sseMod] = await Promise.all([
-      import("@modelcontextprotocol/sdk/client/index.js"),
-      import("@modelcontextprotocol/sdk/client/streamableHttp.js"),
-      import("@modelcontextprotocol/sdk/client/sse.js"),
-    ]);
-    return { Client: clientMod.Client, StreamableHTTPClientTransport: httpMod.StreamableHTTPClientTransport, SSEClientTransport: sseMod.SSEClientTransport };
-  },
-  (req) => {
-    const clientMod = req("@modelcontextprotocol/sdk/client/index.js") as typeof ClientModule;
-    const httpMod = req("@modelcontextprotocol/sdk/client/streamableHttp.js") as typeof StreamableHttpClientModule;
-    const sseMod = req("@modelcontextprotocol/sdk/client/sse.js") as typeof SseClientModule;
-    return { Client: clientMod.Client, StreamableHTTPClientTransport: httpMod.StreamableHTTPClientTransport, SSEClientTransport: sseMod.SSEClientTransport };
-  },
+  async () => await Promise.all([
+    import("@modelcontextprotocol/sdk/client/index.js"),
+    import("@modelcontextprotocol/sdk/client/streamableHttp.js"),
+    import("@modelcontextprotocol/sdk/client/sse.js"),
+  ]),
+  (req) => [
+    req("@modelcontextprotocol/sdk/client/index.js") as typeof ClientModule,
+    req("@modelcontextprotocol/sdk/client/streamableHttp.js") as typeof StreamableHttpClientModule,
+    req("@modelcontextprotocol/sdk/client/sse.js") as typeof SseClientModule,
+  ] as const,
+  ([clientMod, httpMod, sseMod]) => ({
+    Client: clientMod.Client,
+    StreamableHTTPClientTransport: httpMod.StreamableHTTPClientTransport,
+    SSEClientTransport: sseMod.SSEClientTransport,
+  }),
 );
 type ClientSdk = Awaited<ReturnType<typeof loadClientSdk>>;
 
@@ -78,21 +79,6 @@ function toolsNeedingSignIn(tools: readonly unknown[]): number | null {
     if (types.includes("oauth2") && !types.includes("noauth")) needing += 1;
   }
   return declared ? needing : null;
-}
-
-/** Does this server publish RFC 9728 metadata naming an authorization server, for itself? */
-async function publishesOAuthMetadata(url: URL, fetchImpl: McpFetch, signal: AbortSignal): Promise<boolean> {
-  try {
-    const body = await readProtectedResourceMetadata(url, fetchImpl, signal);
-    // Metadata for another resource on the same host is not this server's
-    // sign-in (and the sign-in itself would refuse it).
-    return body != null
-      && Array.isArray(body.authorization_servers) && body.authorization_servers.length > 0
-      && isResourceForServer(typeof body.resource === "string" ? body.resource : url.toString(), url);
-  } catch {
-    // Not published, or not reachable: no sign-in to offer.
-    return false;
-  }
 }
 
 /** One sentence a person can act on, from what a failed handshake threw. */
@@ -194,7 +180,7 @@ export async function checkMcpConnection(args: {
     toolCount: tools.length,
     // Only a sign-in the server publishes can be offered: DAEX's sign-in
     // starts from that metadata.
-    signInOffered: !args.authenticated && await publishesOAuthMetadata(url, fetchImpl, AbortSignal.timeout(Math.min(timeoutMs, 5_000))),
+    signInOffered: !args.authenticated && await publishedSignIn(url, fetchImpl, AbortSignal.timeout(Math.min(timeoutMs, 5_000))),
     toolsNeedingSignIn: toolsNeedingSignIn(tools),
   });
 
@@ -209,5 +195,8 @@ export async function checkMcpConnection(args: {
   const sse = await attempt(sdk, "sse", url, headers, fetchImpl, timeoutMs);
   if (sse.ok) return await connected("sse", sse.tools);
   if (sse.status === 401) return { state: "needs-sign-in", transport: "sse" };
-  return { state: "failed", message: plainReason(http.error, http.status) };
+  // A 4xx there too: it speaks neither, and the first answer says why. Anything
+  // else (no answer, a 5xx) is an SSE server that failed, which says more.
+  const sseRefused = sse.status != null && sse.status >= 400 && sse.status < 500;
+  return { state: "failed", message: sseRefused ? plainReason(http.error, http.status) : plainReason(sse.error, sse.status) };
 }

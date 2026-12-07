@@ -20,7 +20,8 @@ import { SettingsToggle } from "../primitives/SettingsControls";
 import { ModernPage, ModernRow, ModernRows, ModernSection } from "../primitives/SettingsModern";
 import { McpSecretWarnings, mcpServerHoldsPlainSecret } from "./McpSecretWarnings";
 import { McpServerDialog } from "./McpServerDialog";
-import { missingMcpSecrets, useMcpRegistry, useMcpSignIn, type McpRegistryApi, type McpRegistryLevel } from "./useMcpRegistry";
+import { useMcpSignIn } from "./mcpSignIn";
+import { missingMcpSecrets, useMcpRegistry, type McpRegistryApi, type McpRegistryLevel } from "./useMcpRegistry";
 import { mcpServerStatus, mcpServerStatusView, mcpStatusWantsSignIn, type McpServerStatus } from "./mcpServerStatus";
 import "./mcpServers.css";
 import "../integrations/integrationPage.css";
@@ -437,7 +438,7 @@ function ServerRow({
   const target = targetLine(server);
   const remote = server.transport !== "stdio";
   const status = mcpServerStatus(server, registry);
-  const statusView = mcpServerStatusView(status, { long: true });
+  const statusView = mcpServerStatusView(status);
   // A remote server that is on says what a real handshake found, not just "On".
   const showStatus = remote && state === "on" && status.kind !== "missing-key";
 
@@ -448,7 +449,7 @@ function ServerRow({
         <span className="kit-tag">{MCP_TRANSPORT_LABEL[server.transport]}</span>
         {showStatus ? (
           <span className="kit-tag" data-tone={statusView.tone === "neutral" ? undefined : statusView.tone} data-mcp-connection={status.kind}>
-            {status.kind === "failed" ? mcpServerStatusView(status).label : statusView.label}
+            {statusView.label}
           </span>
         ) : (
           <span className="kit-tag" data-tone={state === "on" ? "ok" : undefined} data-mcp-state={state}>
@@ -642,10 +643,10 @@ function SignInNote({
     );
   }
   return (
-    <div className="ade-modern-note" data-tone="warn" data-mcp-sign-in={signIn?.state === "expired" ? "expired" : status.kind}>
+    <div className="ade-modern-note" data-tone="warn" data-mcp-sign-in={status.kind === "sign-in-expired" ? "expired" : status.kind}>
       <Warning size={14} weight="fill" />
       <div className="ade-modern-note-body">
-        <span>{signInAsk(name, signIn, status)}</span>
+        <span>{signInAsk(name, status)}</span>
         <div className="ade-mcp-secret">
           <button type="button" className="ade-modern-btn" data-tone="primary" disabled={disabled} onClick={onSignIn}>
             Sign in
@@ -657,21 +658,24 @@ function SignInNote({
 }
 
 /** Why this server wants a sign-in, in the person's words. */
-function signInAsk(name: string, signIn: McpServerSignIn | null, status: McpServerStatus): string {
+function signInAsk(name: string, status: McpServerStatus): string {
   const everyone = `Sign in once here and every ${BRAND.NAME} agent can use it, on every computer.`;
-  if (signIn?.state === "expired") return `Your sign-in to ${name} ran out, so it is held back from agents until you sign in again.`;
-  if (status.kind === "sign-in-to-use") {
-    const open = status.openTools == null
-      ? ""
-      : status.openTools === 0
-        ? " None of them work without it."
-        : ` ${status.openTools} of its ${status.toolCount} tools work without it.`;
-    return `${name} answers, but its tools need you to sign in.${open} ${everyone}`;
+  switch (status.kind) {
+    case "sign-in-expired":
+      return `Your sign-in to ${name} ran out, so it is held back from agents until you sign in again.`;
+    case "sign-in-to-use": {
+      let open = "";
+      if (status.openTools === 0) open = " None of them work without it.";
+      else if (status.openTools != null) open = ` ${status.openTools} of its ${status.toolCount} tools work without it.`;
+      return `${name} answers, but its tools need you to sign in.${open} ${everyone}`;
+    }
+    case "needs-sign-in":
+      return status.heldBack
+        ? `${name} needs you to sign in. Until you do, it is held back from agents. ${everyone}`
+        : `An agent's tool call to ${name} was turned away because nobody has signed in. ${everyone}`;
+    default:
+      return `${name} needs you to sign in. ${everyone}`;
   }
-  if (status.kind === "needs-sign-in" && !status.heldBack) {
-    return `An agent's tool call to ${name} was turned away because nobody has signed in. ${everyone}`;
-  }
-  return `${name} needs you to sign in. Until you do, it is held back from agents. ${everyone}`;
 }
 
 /** One value this computer does not hold, with the box to give it one. */

@@ -86,7 +86,7 @@ function isLoopbackHost(hostname: string): boolean {
  * looks like, and it cannot point ADE at the rest of the network.
  */
 /** True when `raw` names `mcpUrl` itself or a path above it on the same origin. */
-export function isResourceForServer(raw: string, mcpUrl: URL): boolean {
+function isResourceForServer(raw: string, mcpUrl: URL): boolean {
   let url: URL;
   try {
     url = new URL(raw);
@@ -141,12 +141,15 @@ export async function probeMcpAuth(url: string, fetchImpl: McpFetch = fetch, sig
   // The user's own URL, with no credentials on it: following its redirect
   // (a trailing slash, http to https) is safe, and refusing it would read
   // as "unreachable".
-  const post = async (body: Record<string, unknown>, sessionId: string | null): Promise<Response> => await fetchImpl(url, { ...request({
+  // After `initialize`, every request names the protocol version; the session
+  // id only when the server gave one (a stateless server gives none).
+  const post = async (body: Record<string, unknown>, followUp: { sessionId: string | null } | null): Promise<Response> => await fetchImpl(url, { ...request({
     method: "POST",
     headers: {
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
-      ...(sessionId ? { "mcp-session-id": sessionId, "mcp-protocol-version": PROBE_PROTOCOL_VERSION } : {}),
+      ...(followUp ? { "mcp-protocol-version": PROBE_PROTOCOL_VERSION } : {}),
+      ...(followUp?.sessionId ? { "mcp-session-id": followUp.sessionId } : {}),
     },
     body: JSON.stringify({ jsonrpc: "2.0", ...body }),
   }, signal), redirect: "follow" });
@@ -176,11 +179,11 @@ export async function probeMcpAuth(url: string, fetchImpl: McpFetch = fetch, sig
     }
     return { kind: "open" };
   }
-  const sessionId = response.headers.get("mcp-session-id");
+  const followUp = { sessionId: response.headers.get("mcp-session-id") };
   try {
-    const initialized = await post({ method: "notifications/initialized" }, sessionId);
+    const initialized = await post({ method: "notifications/initialized" }, followUp);
     void initialized.body?.cancel().catch(() => undefined);
-    const listed = await post({ id: 2, method: "tools/list" }, sessionId);
+    const listed = await post({ id: 2, method: "tools/list" }, followUp);
     void listed.body?.cancel().catch(() => undefined);
     if (listed.status === 401) return signInFrom(listed);
   } catch {
@@ -230,6 +233,17 @@ export async function readProtectedResourceMetadata(
     fallback ??= body;
   }
   return fallback;
+}
+
+/**
+ * Does this server publish a sign-in for itself: RFC 9728 metadata naming an
+ * authorization server, for this server's own URL (metadata for another
+ * resource on the host is not its sign-in, and the sign-in would refuse it)?
+ */
+export async function publishedSignIn(mcpUrl: URL, fetchImpl: McpFetch, signal: AbortSignal): Promise<boolean> {
+  const metadata = await readProtectedResourceMetadata(mcpUrl, fetchImpl, signal);
+  const issuer = Array.isArray(metadata?.authorization_servers) ? str(metadata.authorization_servers[0]) : null;
+  return issuer != null && isResourceForServer(str(metadata?.resource) ?? mcpUrl.toString(), mcpUrl);
 }
 
 async function discoverAuthServer(

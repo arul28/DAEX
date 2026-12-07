@@ -13966,6 +13966,10 @@ export function registerIpc({
     },
     // To correct a server saved with the wrong transport, in the brain's copy.
     settings: accountSettingsSyncService,
+    accountUserId: () => {
+      const status = getSharedAccountAuthService().getStatus();
+      return status.signedIn ? status.userId?.trim() || null : null;
+    },
   });
   const stopMcpRenewal = mcpRegistryService.startRenewal();
   app.once("will-quit", () => {

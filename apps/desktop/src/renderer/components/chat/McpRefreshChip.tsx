@@ -7,7 +7,7 @@ import type { OpenProjectBinding } from "../../../shared/types";
 import { showToast } from "../app/toast/toastStore";
 import { captureError } from "../../../shared/sentry/capture";
 import { restartAgentSession } from "../terminals/sessionLifecycleActions";
-import { signInToMcpServer } from "../settings/mcp/useMcpRegistry";
+import { useMcpSignIn } from "../settings/mcp/mcpSignIn";
 import { StatusChip } from "../ui/notice/StatusChip";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { withChatPin } from "./chatMachinePin";
@@ -45,7 +45,9 @@ export function McpRefreshChip({
 }) {
   const [status, setStatus] = React.useState<ChatMcpChanges>(NO_CHANGES);
   const [needsSignIn, setNeedsSignIn] = React.useState<string[]>([]);
-  const [signingIn, setSigningIn] = React.useState<string | null>(null);
+  const { signingIn, signIn } = useMcpSignIn(undefined, {
+    signedIn: "This chat picks it up with your next message. New chats get it too, with every provider.",
+  });
   const [settingsTick, setSettingsTick] = React.useState(0);
   const [busy, setBusy] = React.useState(false);
   const pinRef = React.useRef(runtimePin);
@@ -103,9 +105,8 @@ export function McpRefreshChip({
       names={needsSignIn}
       signingIn={signingIn}
       onSignIn={(name) => {
-        setSigningIn(name);
-        void signInToRegistryServer(name).finally(() => {
-          setSigningIn(null);
+        void readRegistryServer(name).then(async (server) => {
+          if (server) await signIn(server);
           setSettingsTick((tick) => tick + 1);
         });
       }}
@@ -175,27 +176,17 @@ function McpSignInChip({ names, signingIn, onSignIn }: {
   );
 }
 
-/** Runs DAEX's browser sign-in for one registry server, read from the account's list as it is now. */
-async function signInToRegistryServer(name: string): Promise<void> {
-  const settings = window.ade?.accountSettings;
-  if (!settings) return;
-  let server: McpRegistryServer | undefined;
+/** One registry server as the account's list has it now, or a toast saying it is gone. */
+async function readRegistryServer(name: string): Promise<McpRegistryServer | null> {
   try {
-    const row = await settings.get({ scope: ACCOUNT_SCOPE_ALL, key: MCP_SERVERS_SETTING_KEY });
-    server = row.ok ? normalizeMcpRegistry(row.value).find((entry) => entry.name === name) : undefined;
+    const row = await window.ade?.accountSettings?.get({ scope: ACCOUNT_SCOPE_ALL, key: MCP_SERVERS_SETTING_KEY });
+    const server = row?.ok ? normalizeMcpRegistry(row.value).find((entry) => entry.name === name) : undefined;
+    if (server) return server;
   } catch (error) {
     captureError(error, { fingerprint: ["mcp_refresh_chip", "read_servers"] });
   }
-  if (!server) {
-    showToast({ tone: "error", title: `Could not sign in to ${name}`, message: "It is no longer in your MCP servers." });
-    return;
-  }
-  const result = await signInToMcpServer(server);
-  if (result.ok) {
-    showToast({ tone: "success", title: `Signed in to ${name}`, message: "This chat picks it up with your next message. New chats get it too, with every provider." });
-  } else if (!result.cancelled) {
-    showToast({ tone: "error", title: `Could not sign in to ${name}`, message: result.message });
-  }
+  showToast({ tone: "error", title: `Could not sign in to ${name}`, message: "It is no longer in your MCP servers." });
+  return null;
 }
 
 /** How this chat's MCP servers differ from the list: new, edited, and removed or turned off. */

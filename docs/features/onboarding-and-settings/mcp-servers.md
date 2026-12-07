@@ -283,10 +283,14 @@ servers off for the folder, and everything in strict MCP mode. A Claude user
 server at the same URL as a registry server under another name (a `claude mcp
 add` of the same server) would be a second, signed-out copy: one the account
 lacks is not handed over, and one Claude loads from its own config is replaced
-by the registry's entry under that name. Keeping the user's name keeps a
-sign-in Claude Code made itself for that server (its own `/mcp`) working. A
-user copy carrying its own key header is kept when the registry's entry has no
-sign-in. Nothing is
+by the registry's entry under that name, which is then not passed a second
+time (`ClaudeUserServers.standIns`; the chat maps tool names back through
+them). A registry server with a DAEX sign-in is never left to the user's copy
+for Claude (`leftToProvider`), so the token reaches it. Keeping the user's
+name keeps a sign-in Claude Code made itself for that server (its own `/mcp`)
+working. A user copy carrying its own key header is kept when the registry's
+entry has no sign-in, and several registry servers at one URL with none under
+the user's name are left alone (which account it means is not known). Nothing is
 written to either home. Routed Grok and Droid launches get the user's servers
 copied into DAEX's own private config (`userGrokMcpServersToml`,
 `mirrorUserDroidMcpConfig`).

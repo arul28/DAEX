@@ -446,7 +446,7 @@ export function isMcpAuthHeaderName(name: string): boolean {
 }
 
 /** Does a server's header set sign it in (an `Authorization` token, an API key, a cookie)? */
-export function carriesMcpSignIn(headers: Readonly<Record<string, string>> | null | undefined): boolean {
+export function carriesMcpSignIn(headers: Readonly<Record<string, unknown>> | null | undefined): boolean {
   return Object.keys(headers ?? {}).some(isMcpAuthHeaderName);
 }
 

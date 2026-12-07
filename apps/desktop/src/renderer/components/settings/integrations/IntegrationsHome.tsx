@@ -38,7 +38,8 @@ import {
   type IntegrationId,
 } from "./integrationBrand";
 import { SolidLogo } from "../providers/ProviderHero";
-import { useMcpSignIn, type McpRegistryApi } from "../mcp/useMcpRegistry";
+import { useMcpSignIn } from "../mcp/mcpSignIn";
+import type { McpRegistryApi } from "../mcp/useMcpRegistry";
 import { mcpCatalogueBrand } from "../mcp/mcpCatalogueBrand";
 import { McpServerDialog } from "../mcp/McpServerDialog";
 import { showToast } from "../../app/toast/toastStore";

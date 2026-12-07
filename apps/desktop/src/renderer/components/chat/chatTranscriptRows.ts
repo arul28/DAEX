@@ -1909,7 +1909,18 @@ export function readToolFailureText(result: unknown): string | null {
   const error = record?.error;
   if (typeof error === "string") return error.trim() || null;
   const nested = readRecord(error);
-  return typeof nested?.message === "string" ? nested.message.trim() || null : null;
+  if (typeof nested?.message === "string") return nested.message.trim() || null;
+  // An MCP tool's own failed result (`isError` with text content), as Codex
+  // passes it: "Authentication required".
+  if (record?.isError === true && Array.isArray(record.content)) {
+    const text = record.content
+      .map((part) => readRecord(part))
+      .flatMap((part) => (part?.type === "text" && typeof part.text === "string" ? [part.text.trim()] : []))
+      .filter(Boolean)
+      .join("\n");
+    return text || null;
+  }
+  return null;
 }
 
 export function formatStructuredValue(value: unknown): string {

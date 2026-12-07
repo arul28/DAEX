@@ -47,15 +47,26 @@ export function wasMcpTurnedAway(adeHome: string, server: string, url: string): 
   return entry != null && sameMcpServerUrl(entry.url, url);
 }
 
-export function noteMcpTurnedAway(adeHome: string, server: string, url: string): void {
-  const current = read(adeHome);
-  if (current[server] && sameMcpServerUrl(current[server].url, url)) return;
-  writeTextAtomic(filePath(adeHome), JSON.stringify({ ...current, [server]: { url, at: new Date().toISOString() } }));
+type Logger = { warn: (event: string, meta?: Record<string, unknown>) => void } | null | undefined;
+
+/** Best-effort status, never worth failing a sign-in or a check for: a write that fails is logged. */
+function write(adeHome: string, next: TurnedAway, server: string, logger: Logger): void {
+  try {
+    writeTextAtomic(filePath(adeHome), JSON.stringify(next));
+  } catch (error) {
+    logger?.warn("mcp_registry.turned_away_write_failed", { server, reason: error instanceof Error ? error.message : String(error) });
+  }
 }
 
-export function clearMcpTurnedAway(adeHome: string, server: string): void {
+export function noteMcpTurnedAway(adeHome: string, server: string, url: string, logger?: Logger): void {
+  const current = read(adeHome);
+  if (current[server] && sameMcpServerUrl(current[server].url, url)) return;
+  write(adeHome, { ...current, [server]: { url, at: new Date().toISOString() } }, server, logger);
+}
+
+export function clearMcpTurnedAway(adeHome: string, server: string, logger?: Logger): void {
   const current = read(adeHome);
   if (!current[server]) return;
   delete current[server];
-  writeTextAtomic(filePath(adeHome), JSON.stringify(current));
+  write(adeHome, current, server, logger);
 }

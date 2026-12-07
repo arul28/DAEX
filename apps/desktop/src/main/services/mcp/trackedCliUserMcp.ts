@@ -305,14 +305,15 @@ export async function resolveTrackedCliUserMcp(args: {
       return Object.keys(safe).length ? { codex: safe } : null;
     }
     const registry = Object.fromEntries(Object.entries(launchRegistry()).map(([name, server]) => [name, claudeFileServer(server)]));
-    const userServers = await resolveClaudeUserServers(launcher, {
+    const { servers: userServers, standIns } = await resolveClaudeUserServers(launcher, {
       env,
       cwd,
       projectRoots: projectRoot ? [projectRoot] : [],
       settingSources: ["user", "local"],
       launchServers: registry,
     });
-    const servers = { ...userServers, ...registry };
+    const replaced = new Set(standIns.values());
+    const servers = { ...userServers, ...Object.fromEntries(Object.entries(registry).filter(([name]) => !replaced.has(name))) };
     return Object.keys(servers).length ? { claudeConfigPath: writeClaudeMcpConfigFile(servers) } : null;
   } catch (error) {
     // The CLI still starts with the servers its own config gives it.

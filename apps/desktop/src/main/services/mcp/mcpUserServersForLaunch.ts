@@ -213,21 +213,25 @@ export type ClaudeUserServersArgs = {
 };
 
 /**
- * The launch's remote server at this URL, if ADE gives the launch one that
- * should stand in for the user's copy. A user copy that carries its own key
- * (a token in its headers) is kept when ADE's carries no sign-in: swapping it
+ * The launch's remote server that stands in for one of the user's at the same
+ * URL, with its launch name. One under the user's own name wins; several
+ * others with no such name are ambiguous (two accounts of one server), so the
+ * user's copy is kept. A user copy that carries its own key (a token in its
+ * headers) is also kept when the launch's carries no sign-in: swapping it
  * would trade a working server for a signed-out one.
  */
-function launchServerAt(args: ClaudeUserServersArgs, raw: unknown): ClaudeLaunchServer | null {
+function launchServerAt(args: ClaudeUserServersArgs, userName: string, raw: unknown): { name: string; server: ClaudeLaunchServer } | null {
   if (!isRecord(raw) || (raw.type !== "http" && raw.type !== "sse") || typeof raw.url !== "string") return null;
-  const userHeaders = isRecord(raw.headers) ? raw.headers as Record<string, string> : null;
-  for (const server of Object.values(args.launchServers ?? {})) {
-    const launch = claudeLaunchServer(server);
-    if (!launch || launch.type === "stdio" || !sameMcpServerUrl(launch.url, raw.url)) continue;
-    if (carriesMcpSignIn(userHeaders) && !carriesMcpSignIn(launch.headers)) return null;
-    return launch;
+  const url = raw.url;
+  const matches: Array<{ name: string; server: Extract<ClaudeLaunchServer, { url: string }> }> = [];
+  for (const [name, entry] of Object.entries(args.launchServers ?? {})) {
+    const launch = claudeLaunchServer(entry);
+    if (launch && launch.type !== "stdio" && sameMcpServerUrl(launch.url, url)) matches.push({ name, server: launch });
   }
-  return null;
+  const chosen = matches.find((match) => match.name === userName) ?? (matches.length === 1 ? matches[0] : undefined);
+  if (!chosen) return null;
+  if (carriesMcpSignIn(isRecord(raw.headers) ? raw.headers : null) && !carriesMcpSignIn(chosen.server.headers)) return null;
+  return chosen;
 }
 
 /** The servers one `.claude.json` gives this folder (local scope over user scope), and the names it switches off here. */
@@ -273,7 +277,8 @@ type ClaudePlan = {
   own: Array<{ name: string; stdio: StdioCandidate }>;
   inherited: Array<{ name: string; server: ClaudeLaunchServer }>;
   /** Own remote servers ADE also gives the launch at the same URL: replaced by ADE's signed-in entry. */
-  shadowed: Array<{ name: string; server: ClaudeLaunchServer }>;
+  /** The user's server `name` runs the launch's server `replaces` instead. */
+  shadowed: Array<{ name: string; server: ClaudeLaunchServer; replaces: string }>;
 };
 
 function claudePlan(args: ClaudeUserServersArgs): ClaudePlan {
@@ -290,9 +295,9 @@ function claudePlan(args: ClaudeUserServersArgs): ClaudePlan {
   for (const name of [...own.off, ...own.ambiguous]) skip.add(name);
   for (const [name, server] of own.servers) {
     if (skip.has(name)) continue;
-    const shadow = launchServerAt(args, server);
+    const shadow = launchServerAt(args, name, server);
     if (shadow) {
-      plan.shadowed.push({ name, server: shadow });
+      plan.shadowed.push({ name, server: shadow.server, replaces: shadow.name });
       continue;
     }
     const stdio = claudePlainStdio(server);
@@ -304,7 +309,7 @@ function claudePlan(args: ClaudeUserServersArgs): ClaudePlan {
     const base = claudeEffectiveServers(readJson(basePath), args);
     for (const name of [...base.off, ...base.ambiguous]) skip.add(name);
     for (const [name, raw] of base.servers) {
-      if (skip.has(name) || own.servers.has(name) || launchServerAt(args, raw)) continue;
+      if (skip.has(name) || own.servers.has(name) || launchServerAt(args, name, raw)) continue;
       const server = claudeLaunchServer(raw);
       if (server) plan.inherited.push({ name, server });
     }
@@ -346,22 +351,30 @@ export async function prepareClaudeUserServers(launcher: NpxDirectLauncher, args
   await launcher.prepare(claudePlanCandidates(claudePlan(args)), { cwd: args.cwd, env: args.env });
 }
 
+/**
+ * The user's servers a Claude launch adds, and `standIns`: a user's server
+ * name → the launch server it now runs. Drop those launch servers from the
+ * launch, so Claude runs one copy of a server, under the user's own name.
+ */
+export type ClaudeUserServers = { servers: Record<string, ClaudeLaunchServer>; standIns: ReadonlyMap<string, string> };
+
+function claudeUserServers(launcher: NpxDirectLauncher, plan: ClaudePlan, args: ClaudeUserServersArgs): ClaudeUserServers {
+  return {
+    servers: renderClaudePlan(launcher, plan, args),
+    standIns: new Map(plan.shadowed.map((entry) => [entry.name, entry.replaces])),
+  };
+}
+
 /** Launch-level servers: the machine login's servers an account lacks, and npx servers re-pointed. */
-export function claudeUserServersForLaunch(
-  launcher: NpxDirectLauncher,
-  args: ClaudeUserServersArgs,
-): Record<string, ClaudeLaunchServer> {
-  return renderClaudePlan(launcher, claudePlan(args), args);
+export function claudeUserServersForLaunch(launcher: NpxDirectLauncher, args: ClaudeUserServersArgs): ClaudeUserServers {
+  return claudeUserServers(launcher, claudePlan(args), args);
 }
 
 /** Both halves from one read of the configs, for a launch that can wait (a terminal). */
-export async function resolveClaudeUserServers(
-  launcher: NpxDirectLauncher,
-  args: ClaudeUserServersArgs,
-): Promise<Record<string, ClaudeLaunchServer>> {
+export async function resolveClaudeUserServers(launcher: NpxDirectLauncher, args: ClaudeUserServersArgs): Promise<ClaudeUserServers> {
   const plan = claudePlan(args);
   await launcher.prepare(claudePlanCandidates(plan), { cwd: args.cwd, env: args.env });
-  return renderClaudePlan(launcher, plan, args);
+  return claudeUserServers(launcher, plan, args);
 }
 
 // ---------------------------------------------------------------------------

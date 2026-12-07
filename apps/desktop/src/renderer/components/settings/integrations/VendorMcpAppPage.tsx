@@ -39,7 +39,8 @@ import { Banner } from "../../ui/notice";
 import { ModernRow, ModernRows, ModernSection } from "../primitives";
 import { SolidLogo } from "../providers/ProviderHero";
 import { mcpCatalogueBrand } from "../mcp/mcpCatalogueBrand";
-import { useMcpSignIn, type McpRegistryApi, type McpSecretValue } from "../mcp/useMcpRegistry";
+import { useMcpSignIn } from "../mcp/mcpSignIn";
+import type { McpRegistryApi, McpSecretValue } from "../mcp/useMcpRegistry";
 import { mcpServerStatus, mcpServerStatusView, mcpStatusWantsSignIn } from "../mcp/mcpServerStatus";
 import type { IntegrationScopesState } from "./useIntegrationScopes";
 import {
@@ -82,8 +83,8 @@ function VendorAccountCard({
     if (!server.enabled) return { tone: "warn", text: "Turned off" };
     if (signingIn) return { tone: "checking", text: "Waiting for sign-in…" };
     if (isWeb) return { tone: "neutral", text: "On your computers" };
-    const view = mcpServerStatusView(status, { long: true });
-    return { tone: status.kind === "checking" ? "checking" : view.tone, text: view.label };
+    const view = mcpServerStatusView(status);
+    return { tone: status.kind === "checking" ? "checking" : view.tone, text: view.detail ? `${view.label}: ${view.detail}` : view.label };
   }, [isWeb, server.enabled, signingIn, status]);
 
   const savePatch = async (patch: Partial<McpRegistryServer>, notifyScope = false) => {
@@ -110,10 +111,6 @@ function VendorAccountCard({
     const current = server.label || (server.name === entry.id ? entry.name : server.name);
     if (!trimmed || trimmed === current) return;
     void savePatch({ label: trimmed });
-  };
-
-  const handleSignIn = async () => {
-    await signInWithToast(server);
   };
 
   const handleDisconnect = async () => {
@@ -154,7 +151,7 @@ function VendorAccountCard({
                 variant="outline"
                 casing="sentence"
                 disabled={busy || signingIn}
-                onClick={() => void handleSignIn()}
+                onClick={() => void signInWithToast(server)}
               >
                 {signingIn ? "Signing in…" : status.kind === "sign-in-expired" ? "Sign in again" : "Sign in"}
               </Button>

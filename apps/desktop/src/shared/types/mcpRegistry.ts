@@ -48,15 +48,14 @@ export type McpServerSignIn = {
   expiresAt: string | null;
 };
 
+/** The transports a remote server can speak: Streamable HTTP, or the older SSE. */
+export type McpRemoteTransport = Exclude<McpRegistryTransport, "stdio">;
+
 /**
  * What a real handshake with one HTTP / SSE server found: `initialize` and
  * `tools/list`, sent the way an agent sends them, with the headers and the
  * sign-in an agent would get. Never carries a header value or a token.
  */
-/** The transports a remote server can speak: Streamable HTTP, or the older SSE. */
-export type McpRemoteTransport = Exclude<McpRegistryTransport, "stdio">;
-
-/** One real handshake with a remote server (`initialize`, then `tools/list`). */
 export type McpConnectionCheck =
   | {
       state: "connected";
