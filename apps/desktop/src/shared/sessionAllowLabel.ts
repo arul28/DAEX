@@ -1,5 +1,4 @@
 import type { PendingInputRequest } from "./types/chat";
-import { PI_SHELL_TOOLS } from "./piTools";
 
 /**
  * What "allow for this chat" covers, said plainly on the button. A shell call
@@ -12,7 +11,8 @@ export function toolSessionAllowLabel(toolName: string | null | undefined, isShe
   return tool ? `Allow ${tool} for this chat` : null;
 }
 
-const SHELL_TOOLS: ReadonlySet<string> = new Set(["bash", "powershell", ...PI_SHELL_TOOLS]);
+/** The shell tools of Claude and Pi, lowercased: both name them `bash` and `powershell`. */
+const SHELL_TOOLS: ReadonlySet<string> = new Set(["bash", "powershell"]);
 
 function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
