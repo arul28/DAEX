@@ -635,7 +635,9 @@ machine's `accountMachineKey`.
 
 `ctoToolPacks.ts` is the closed pack list. `core` is always loaded; other packs
 stay callable with a one-line scope until `loadCtoTools` loads their full
-descriptions. Destructive calls ask the person first; configuration reads redact
+descriptions. Destructive calls ask the person first, except cancelling a
+scheduled job in the CTO's own chat (its own wake-ups and watches, as
+`daex chat scheduled-work cancel` lets any agent); configuration reads redact
 secrets.
 
 ### Hidden from rosters, but never silent
