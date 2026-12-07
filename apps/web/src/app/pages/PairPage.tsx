@@ -1,4 +1,4 @@
-import { ArrowUpRight, Smartphone } from "lucide-react";
+import { ArrowRight, ArrowUpRight, Smartphone } from "lucide-react";
 
 import { Badge } from "../../components/Badge";
 import { LinkButton } from "../../components/LinkButton";
@@ -54,16 +54,14 @@ export function PairPage() {
           <Reveal delay={0.12}>
             <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:items-center">
               <LinkButton
-                to={LINKS.testflight}
+                to={LINKS.ios}
                 analyticsFeature={MARKETING_FEATURES.DOWNLOAD_IOS}
                 analyticsCta={MARKETING_CTA_LABELS.DOWNLOAD_IOS}
                 analyticsPosition={MARKETING_CTA_POSITIONS.DOWNLOAD_PAGE}
                 size="lg"
                 variant="primary"
-                target="_blank"
-                rel="noreferrer"
               >
-                Get {BRAND.NAME} for iPhone <ArrowUpRight className="h-4 w-4" />
+                Get {BRAND.NAME} for iPhone <ArrowRight className="h-4 w-4" />
               </LinkButton>
               <a
                 href={LINKS.webClient}

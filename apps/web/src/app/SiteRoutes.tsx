@@ -4,6 +4,7 @@ import { AnimatePresence } from "framer-motion";
 import { HomePage } from "./pages/HomePage";
 import { OpenPage } from "./pages/OpenPage";
 import { PairPage } from "./pages/PairPage";
+import { IosPage } from "./pages/IosPage";
 import { InvitePage } from "./pages/InvitePage";
 import { PricingPage } from "./pages/PricingPage";
 import { PrivacyPage } from "./pages/PrivacyPage";
@@ -46,6 +47,8 @@ export function SiteRoutes() {
         <Route path="/_og" element={<OgImage />} />
         <Route path="/open" element={<OpenPage />} />
         <Route path="/pair" element={<PairPage />} />
+        {/* The one page every "get the iPhone app" link opens. */}
+        <Route path="/ios" element={<IosPage />} />
         <Route path="/pricing" element={<PricingPage />} />
         {/* ADE Cloud invites, opened from the link an account shares. */}
         <Route path="/invite/:code" element={<InvitePage />} />

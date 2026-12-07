@@ -8,7 +8,11 @@ export const LINKS = {
   github: `https://github.com/${repo}`,
   releases: `https://github.com/${repo}/releases`,
   releasesLatest: `https://github.com/${repo}/releases/latest`,
-  testflight: "https://testflight.apple.com/join/ZSdJGKPy",
+  // Every "get the iPhone app" link opens this page (`IosPage.tsx`). Only that
+  // page names the App Store and TestFlight addresses below.
+  ios: "/ios",
+  iosAppStore: "https://apps.apple.com/us/app/daex-ai-coding-agents/id6762759870",
+  iosBetaTestFlight: "https://testflight.apple.com/join/SsxDjqbF",
   webClient: "https://app.ade-app.dev",
   docs: "https://daex.dev/docs",
 

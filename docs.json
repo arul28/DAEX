@@ -265,8 +265,8 @@
           "icon": "download"
         },
         {
-          "anchor": "Download for iOS",
-          "href": "https://testflight.apple.com/join/ZSdJGKPy",
+          "anchor": "Download for iPhone",
+          "href": "https://daex.dev/ios",
           "icon": "mobile-screen"
         },
         {
@@ -315,8 +315,8 @@
             "href": "https://daex.dev"
           },
           {
-            "label": "Download for iOS",
-            "href": "https://testflight.apple.com/join/ZSdJGKPy"
+            "label": "Download for iPhone",
+            "href": "https://daex.dev/ios"
           },
           {
             "label": "Lanes",

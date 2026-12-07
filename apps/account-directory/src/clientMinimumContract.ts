@@ -41,7 +41,11 @@ export type ClientMinimumResponse = {
     download: string;
     /** The ADE app on the App Store. */
     appStore: string;
-    /** The ADE app's TestFlight public link. */
+    /**
+     * The ADE app's old TestFlight public link. Only iPhone builds from before
+     * daex.dev/ios read it; newer builds send that install to `appStore`. The
+     * link stays open for those older builds, so do not change it.
+     */
     testFlight: string;
     /** The ADE Beta app's TestFlight public link. */
     betaAppTestFlight: string;

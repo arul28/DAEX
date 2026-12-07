@@ -15,6 +15,8 @@ export const MARKETING_SCREENS = {
   DOWNLOAD: "download",
   OPEN_LINK: "open_link",
   PAIR: "pair",
+  /** `/ios`: the iPhone app, from the App Store or as DAEX Beta on TestFlight. */
+  IOS: "ios",
   /** `/invite/<code>`: the code is never part of the screen or the page address. */
   INVITE: "invite",
   /** `/pricing`: ADE Cloud's plans. */
@@ -108,6 +110,9 @@ export const MARKETING_CTA_LABELS = {
   DOWNLOAD_WINDOWS: "download_for_windows",
   DOWNLOAD_LINUX: "download_for_linux",
   DOWNLOAD_IOS: "download_for_ios",
+  // `/ios`: the App Store (the stable app), or DAEX Beta on TestFlight.
+  DOWNLOAD_IOS_APP_STORE: "download_ios_app_store",
+  JOIN_IOS_BETA: "join_ios_beta",
   // The Download button on a phone, which opens the phone dialog.
   DOWNLOAD_ON_IPHONE: "download_on_iphone",
   DOWNLOAD_ON_ANDROID: "download_on_android",
@@ -141,6 +146,7 @@ export const MARKETING_CTA_POSITIONS = {
   // The phone dialog's choices (the iPhone app, the web app).
   PHONE_DIALOG: "phone_dialog",
   INVITE_PAGE: "invite_page",
+  IOS_PAGE: "ios_page",
   PRICING_PAGE: "pricing_page",
   // The ADE Cloud section of the home page: its four plan tiles.
   HOME_CLOUD: "home_cloud",
@@ -195,6 +201,7 @@ const SCREEN_BY_PATH: Readonly<Record<string, MarketingScreen | null>> = Object.
   "/download": MARKETING_SCREENS.DOWNLOAD,
   "/open": MARKETING_SCREENS.OPEN_LINK,
   "/pair": MARKETING_SCREENS.PAIR,
+  "/ios": MARKETING_SCREENS.IOS,
   "/pricing": MARKETING_SCREENS.PRICING,
   "/privacy": MARKETING_SCREENS.PRIVACY,
   "/security": MARKETING_SCREENS.SECURITY,
