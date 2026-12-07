@@ -42338,7 +42338,11 @@ export function createAgentChatService(args: {
     if (acpRuntimeStarts.get(managed)?.epoch === runtimeTeardownEpoch(managed)) {
       logger.info("agent_chat.acp_runtime_start_joined", { sessionId: managed.session.id });
     }
-    return joinRuntimeStart(acpRuntimeStarts, managed, () => startAcpSessionRuntime(managed));
+    let ownStart: Promise<AcpRuntime> | null = null;
+    // Read only after this start's first await, by when `ownStart` is set.
+    const isOwnStart = () => ownStart !== null && acpRuntimeStarts.get(managed)?.promise === ownStart;
+    ownStart = joinRuntimeStart(acpRuntimeStarts, managed, () => startAcpSessionRuntime(managed, isOwnStart));
+    return ownStart;
   };
 
   /**
@@ -42348,7 +42352,11 @@ export function createAgentChatService(args: {
    * not rearrangeable: dialect, spawn plan, then `openAcpSession`, then persist
    * the id the agent minted. Nothing in here writes a provider's config home.
    */
-  const startAcpSessionRuntime = async (managed: ManagedChatSession): Promise<AcpRuntime> => {
+  const startAcpSessionRuntime = async (
+    managed: ManagedChatSession,
+    /** True while this start is still the chat's shared one (`ensureAcpSessionRuntime`). */
+    isOwnStart: () => boolean,
+  ): Promise<AcpRuntime> => {
     const provider = managed.session.provider;
     if (!isAcpChatProvider(provider)) {
       throw new Error(`Session '${managed.session.id}' is not an ACP chat.`);
@@ -42540,10 +42548,11 @@ export function createAgentChatService(args: {
       runtimeInvalidated: managed.runtimeInvalidated,
       hasExistingRuntime: existing !== null,
       teardownExistingRuntime: () => {
-        // This start replacing its chat's old runtime must stay joinable.
-        const start = acpRuntimeStarts.get(managed);
+        // This start replacing its chat's old runtime must stay joinable; a
+        // stale start never restamps the entry of a newer one.
+        const ownEntry = isOwnStart() ? acpRuntimeStarts.get(managed) : undefined;
         teardownRuntime(managed, "handle_close");
-        if (start) start.epoch = runtimeTeardownEpoch(managed);
+        if (ownEntry) ownEntry.epoch = runtimeTeardownEpoch(managed);
       },
       nativeModeValue: provider === "devin"
         ? resolveDevinChatPermissionMode(managed.session)
