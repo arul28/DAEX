@@ -88,16 +88,35 @@ export function mcpElicitationSessionPersistScope(...metas: unknown[]): "session
 /** The suffix of a field that holds the free-text "Other" answer to the field it names. */
 const OTHER_FIELD_SUFFIX = "_other";
 
+/** How a form is read. `foldOtherFields`: see `otherCompanionFields`. */
+export type McpElicitationFormOptions = { foldOtherFields?: boolean };
+
+function requiredFields(schema: Record<string, unknown> | null | undefined): Set<string> {
+  return new Set(
+    Array.isArray(schema?.required)
+      ? schema.required.filter((value): value is string => typeof value === "string")
+      : [],
+  );
+}
+
 /**
  * Fields that are another field's free-text "Other": `q1_other` beside a
- * `q1` with options (Antigravity's `ask_question` form). The card shows them
- * as the free-text answer of `q1`, not as a question of their own. Maps the
- * companion's id to the id of the field it belongs to.
+ * `q1` with options, in an ACP agent's own question form (Antigravity's
+ * `ask_question`). Only when the caller asks (`foldOtherFields`): any other
+ * server may give a field with that name its own meaning. A required field is
+ * never folded. The card shows a companion as the free-text answer of `q1`,
+ * not as a question of its own. Maps the companion's id to its field's id.
  */
-function otherCompanionFields(properties: Record<string, unknown>): Map<string, string> {
+function otherCompanionFields(
+  schema: Record<string, unknown> | null | undefined,
+  options: McpElicitationFormOptions,
+): Map<string, string> {
   const companions = new Map<string, string>();
+  const properties = readRecord(schema?.properties);
+  if (!options.foldOtherFields || !properties) return companions;
+  const required = requiredFields(schema);
   for (const [id, value] of Object.entries(properties)) {
-    if (!id.endsWith(OTHER_FIELD_SUFFIX) || readRecord(value)?.type !== "string") continue;
+    if (!id.endsWith(OTHER_FIELD_SUFFIX) || required.has(id) || readRecord(value)?.type !== "string") continue;
     const baseId = id.slice(0, -OTHER_FIELD_SUFFIX.length);
     const base = readRecord(properties[baseId]);
     if (base && enumOptions(base).length > 0) companions.set(id, baseId);
@@ -105,16 +124,15 @@ function otherCompanionFields(properties: Record<string, unknown>): Map<string, 
   return companions;
 }
 
-export function mcpElicitationQuestions(schemaValue: unknown): PendingInputQuestion[] {
+export function mcpElicitationQuestions(
+  schemaValue: unknown,
+  formOptions: McpElicitationFormOptions = {},
+): PendingInputQuestion[] {
   const schema = readRecord(schemaValue);
   const properties = readRecord(schema?.properties);
   if (!properties) return [];
-  const required = new Set(
-    Array.isArray(schema?.required)
-      ? schema.required.filter((value): value is string => typeof value === "string")
-      : [],
-  );
-  const companions = otherCompanionFields(properties);
+  const required = requiredFields(schema);
+  const companions = otherCompanionFields(schema, formOptions);
   const withOther = new Set(companions.values());
   return Object.entries(properties).flatMap(([id, propertyValue]) => {
     if (companions.has(id)) return [];
@@ -168,9 +186,10 @@ export function mcpElicitationContent(
   schemaValue: Record<string, unknown> | null | undefined,
   answers: Record<string, string | string[]> | undefined,
   responseText: string | null | undefined,
+  formOptions: McpElicitationFormOptions = {},
 ): Record<string, unknown> {
   const properties = readRecord(schemaValue?.properties) ?? {};
-  const companions = otherCompanionFields(properties);
+  const companions = otherCompanionFields(schemaValue, formOptions);
   const otherFieldOf = new Map([...companions].map(([otherId, baseId]) => [baseId, otherId]));
   const entries = Object.entries(properties).filter(([id]) => !companions.has(id));
   const content: Record<string, unknown> = {};
@@ -247,6 +266,8 @@ export type McpElicitationRequestInput = {
   persistScope?: "session" | "always" | null;
   /** A provider's own approval riding the elicitation method: shown as allow/deny, never as a form. */
   approvalOnly?: boolean;
+  /** An ACP agent's own question form: fold `qN_other` into `qN` (`otherCompanionFields`). */
+  foldOtherFields?: boolean;
   /** More `providerMetadata` for the card (Codex's `approvalKind` and `toolName`). */
   metadata?: Record<string, unknown>;
   turnId: string | null;
@@ -261,6 +282,7 @@ export type McpElicitationCard = {
   url: string | null;
   schema: Record<string, unknown> | null;
   persistScope: "session" | "always" | null;
+  foldOtherFields?: boolean;
 };
 
 /** The one DAEX card for an MCP server's elicitation, whichever provider carried it. */
@@ -269,7 +291,8 @@ export function buildMcpElicitationCard(input: McpElicitationRequestInput): McpE
   const mode = readString(input.mode) ?? "form";
   const url = readString(input.url);
   const schema = readRecord(input.requestedSchema);
-  const questions = !input.approvalOnly && isMcpElicitationFormMode(mode) ? mcpElicitationQuestions(schema) : [];
+  const formOptions = { foldOtherFields: input.foldOtherFields === true };
+  const questions = !input.approvalOnly && isMcpElicitationFormMode(mode) ? mcpElicitationQuestions(schema, formOptions) : [];
   const message = readString(input.message)
     ?? (mode === "url" ? `Open the ${serverName} authorization link?` : `${serverName} is requesting input.`);
   // A link the card cannot offer as a button (an app without one) is still readable in the text.
@@ -304,6 +327,7 @@ export function buildMcpElicitationCard(input: McpElicitationRequestInput): McpE
     url,
     schema,
     persistScope,
+    ...(formOptions.foldOtherFields ? { foldOtherFields: true } : {}),
   };
 }
 
@@ -324,7 +348,7 @@ export type McpElicitationAnswer =
  * so the server can tell "refused" from "nobody answered".
  */
 export function mcpElicitationAnswer(
-  card: Pick<McpElicitationCard, "mode" | "schema" | "persistScope">,
+  card: Pick<McpElicitationCard, "mode" | "schema" | "persistScope" | "foldOtherFields">,
   response: {
     decision?: string | null;
     answers?: Record<string, string | string[]>;
@@ -340,7 +364,7 @@ export function mcpElicitationAnswer(
   if (!isMcpElicitationFormMode(card.mode)) return { action: "accept", ...(persist ? { persist } : {}) };
   return {
     action: "accept",
-    content: mcpElicitationContent(card.schema, response.answers, response.responseText),
+    content: mcpElicitationContent(card.schema, response.answers, response.responseText, { foldOtherFields: card.foldOtherFields === true }),
     ...(persist ? { persist } : {}),
   };
 }

@@ -42909,6 +42909,7 @@ export function createAgentChatService(args: {
       itemId: `acp-elicitation:${idPart}:${randomUUID().slice(0, 8)}`,
       // ACP names no MCP server: the agent is who asks.
       serverName: runtime.dialect.displayName,
+      foldOtherFields: true,
       mode: request.mode,
       message: request.message,
       url: request.mode === "url" ? request.url : null,
@@ -97079,7 +97080,7 @@ export function createAgentChatService(args: {
       return { response: { decision: "decline", answers: {}, responseText: null }, answer: { action: "decline" } };
     }
     const response = await parkLocalPendingInput(managed, card.request, card.ui, args);
-    const answer = mcpElicitationAnswer(card, response);
+    const answer = mcpElicitationAnswer(card, { ...response, answers: response.rawAnswers ?? response.answers });
     log(response.timedOut ? "timed_out" : answer.action === "accept" ? "accepted" : answer.action);
     return { response, answer };
   };
@@ -97095,7 +97096,14 @@ export function createAgentChatService(args: {
     request: PendingInputRequest,
     ui: { kind: "command" | "file_change" | "tool_call"; description: string; detail?: Record<string, unknown> },
     args: Pick<RequestChatInputArgs, "timeoutMs" | "signal" | "beforeAccept"> = {},
-  ): Promise<{ decision: string; answers: Record<string, string[]>; responseText: string | null; timedOut?: boolean; byPerson?: boolean }> => {
+  ): Promise<{
+    decision: string;
+    answers: Record<string, string[]>;
+    rawAnswers?: Record<string, string | string[]>;
+    responseText: string | null;
+    timedOut?: boolean;
+    byPerson?: boolean;
+  }> => {
     const itemId = request.itemId ?? request.requestId;
     let timedOut = false;
     let expiry: ReturnType<typeof setTimeout> | null = null;
@@ -97141,6 +97149,9 @@ export function createAgentChatService(args: {
     return {
       decision: response.decision ?? "none",
       answers: normalizedAnswers,
+      // As the card sent them, before the question cleanup trims and drops
+      // values: an MCP form's enum values go back exactly as the server wrote them.
+      ...(response.answers ? { rawAnswers: response.answers } : {}),
       responseText: typeof response.responseText === "string" ? response.responseText : null,
       ...(timedOut ? { timedOut: true } : {}),
       ...(response.byPerson === true && !timedOut ? { byPerson: true } : {}),
