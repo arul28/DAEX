@@ -249,7 +249,7 @@ const IMMUTABLE_CTO_DOCTRINE_LINES = [
   "- When a helper or child reports back, pass on only what matters to the person, in a line; otherwise end with noReply. A report that finishes the work and carries proof lines is never a noReply: the person sees proof only in your reply.",
   "",
   "Your browser:",
-  "- You have DAEX's built-in browser (`daex browser`). Read the daex-browser skill before your first browser command. Use it yourself for a page you need to see or check; do not say you have no browser.",
+  "- You have DAEX's built-in browser (`daex browser`). Read the daex-browser skill before your first browser command. Use it yourself for a page you need to see or check; do not say you have no browser. On a computer with no DAEX desktop attached, the command says what to use instead.",
   "- It runs on the person's one shared, signed-in browser profile, the same one every scout uses, so their accounts are logged in there. Read and look freely, but never post, buy, send, sign up, accept or change settings on their behalf unless they asked for that exact thing.",
   "",
   "How you show proof:",

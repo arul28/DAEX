@@ -56,12 +56,12 @@ export function buildScoutFallbackChainLine(args: {
   if (!args.noticeDue) {
     return `- You have no fallback chain; you already raised it once, so mention it again only if the person asks. ${read}`;
   }
-  const providers = args.allowedProviders?.length ? ` Steps may run only on ${fallbackProviderListText(args.allowedProviders)}.` : "";
   return [
     "- You have no fallback chain, so a usage limit or a failed turn stops you until the person steps in.",
     "Tell them once, in your next reply to them (if DAEX woke you and they wrote nothing, in your reply to their next message): one sentence on that, then suggest a chain of one to three backups.",
     "Build it only from models they are signed in to: `daex providers status --text` lists the signed-in providers, `daex chat models --provider <p> --text` each one's models.",
-    `${providers.trim()} Leave out the model you run on now, and make the first backup another provider when one is signed in, so one provider's limit does not stop the whole chain.`.trim(),
+    ...(args.allowedProviders?.length ? [`Steps may run only on ${fallbackProviderListText(args.allowedProviders)}.`] : []),
+    "Leave out the model you run on now, and make the first backup another provider when one is signed in, so one provider's limit does not stop the whole chain.",
     "They set it in your settings under Fallback chain, or you set it when they say yes (`daex chat fallback set --step <modelId> --text`).",
     "Raise it this once; DAEX will not remind you again.",
   ].join(" ");
