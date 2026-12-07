@@ -622,6 +622,9 @@ describe("Agent37 per-repo cloud snapshots", () => {
       git("config", "user.name", "Canary");
       git("config", "commit.gpgsign", "false");
       fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+      fs.mkdirSync(path.join(repo, ".ade", "templates"), { recursive: true });
+      fs.writeFileSync(path.join(repo, ".ade", ".gitignore"), "worktrees/\nlocal.yaml\n");
+      fs.writeFileSync(path.join(repo, ".ade", "templates", ".gitkeep"), "");
       fs.writeFileSync(path.join(repo, "package.json"), '{"name":"webapp"}\n');
       fs.writeFileSync(path.join(repo, "package-lock.json"), '{"lockfileVersion":3}\n');
       fs.writeFileSync(path.join(repo, "src", "index.ts"), "export const x = 1;\n");
@@ -635,6 +638,7 @@ describe("Agent37 per-repo cloud snapshots", () => {
       git("checkout", "-q", "-b", "feat/secret-branch");
       git("checkout", "-q", "main");
       fs.writeFileSync(path.join(repo, ".env"), "DATABASE_URL=postgres://secret\n");
+      fs.writeFileSync(path.join(repo, ".ade", "local.yaml"), "secretToken: runtime-only\n");
       fs.writeFileSync(path.join(repo, ".git", "hooks", "post-checkout"), "#!/bin/sh\necho leaked\n", { mode: 0o755 });
       fs.mkdirSync(path.join(repo, ".ade", "worktrees", "lane1", "node_modules", "left-pad"), { recursive: true });
       fs.writeFileSync(path.join(repo, ".ade", "worktrees", "lane1", "package-lock.json"), '{"lockfileVersion":3}\n');
@@ -681,11 +685,59 @@ describe("Agent37 per-repo cloud snapshots", () => {
         path.join(home, ".config"),
         path.join(home, ".claude"),
         path.join(repo, ".env"),
-        path.join(repo, ".ade"),
+        path.join(repo, ".ade", "local.yaml"),
+        path.join(repo, ".ade", "worktrees"),
         path.join(repo, ".git", "hooks", "post-checkout"),
       ]) {
         expect(fs.existsSync(secretPath)).toBe(false);
       }
+      // Git-tracked repo files under .ade/ (such as shared templates) survive cleanly.
+      expect(fs.existsSync(path.join(repo, ".ade", "templates", ".gitkeep"))).toBe(true);
+
+      // Verify all three clean-room gate rejection paths exit 3 when violated right before the gate.
+      const gateOnly = script.slice(script.indexOf("# 4. Mandatory clean-room verification gate"));
+      const runGateOn = (targetRepo: string) => {
+        const harness = [
+          "#!/bin/sh",
+          "set -u",
+          `H=${JSON.stringify(home)}`,
+          'A="$H/.ade"',
+          `HOLD=${JSON.stringify(SNAPSHOT_HOLD_MARKER)}`,
+          "GATE_WAIT=0",
+          "META_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; META_LOCK=; META_BRANCH=main; META_LEAN=true",
+          'say() { echo "scrub: $*"; }',
+          `set -- ${JSON.stringify(targetRepo)}`,
+          gateOnly,
+        ].join("\n");
+        try {
+          const out = execFileSync("/bin/sh", ["-c", harness], { encoding: "utf8" });
+          return { exitCode: 0, stdout: out };
+        } catch (err: unknown) {
+          const e = err as { status?: number; stdout?: string };
+          return { exitCode: e.status ?? 1, stdout: String(e.stdout ?? "") };
+        }
+      };
+      // (a) Gitignored runtime file under tracked .ade/ -> exit 3
+      fs.writeFileSync(path.join(repo, ".ade", "local.yaml"), "leaked=1\n");
+      const ignoredLeak = runGateOn(repo);
+      expect(ignoredLeak.exitCode).toBe(3);
+      expect(ignoredLeak.stdout).toContain("repo/.ade/local.yaml");
+      fs.rmSync(path.join(repo, ".ade", "local.yaml"), { force: true });
+      // (b) Empty forbidden runtime dir .ade/worktrees under tracked .ade/ -> exit 3
+      fs.mkdirSync(path.join(repo, ".ade", "worktrees"), { recursive: true });
+      const worktreeDirLeak = runGateOn(repo);
+      expect(worktreeDirLeak.exitCode).toBe(3);
+      expect(worktreeDirLeak.stdout).toContain("repo/.ade/worktrees");
+      fs.rmSync(path.join(repo, ".ade", "worktrees"), { recursive: true, force: true });
+      // (c) Empty untracked .ade/ dir in a repo with no tracked .ade files -> exit 3
+      const repoNoTrackedAde = path.join(home, "Projects", "plain-repo");
+      fs.mkdirSync(repoNoTrackedAde, { recursive: true });
+      execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repoNoTrackedAde });
+      fs.mkdirSync(path.join(repoNoTrackedAde, ".ade"), { recursive: true });
+      const emptyUntrackedAdeLeak = runGateOn(repoNoTrackedAde);
+      expect(emptyUntrackedAdeLeak.exitCode).toBe(3);
+      expect(emptyUntrackedAdeLeak.stdout).toContain("repo/.ade ");
+      fs.rmSync(repoNoTrackedAde, { recursive: true, force: true });
 
       expect(git("remote", "get-url", "origin").trim()).toBe("https://github.com/acme/webapp.git");
       expect(git("branch", "--list").trim()).toBe("* main");
