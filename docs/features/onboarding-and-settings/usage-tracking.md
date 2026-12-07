@@ -14,6 +14,8 @@ Under `apps/desktop/src/main/services/usage/` unless noted.
   per-provider quota polls. `providerQuotaParsers.ts`: payload normalization.
   `extraProviderQuota.ts`, `museLiveQuota.ts`, `antigravityLiveQuota.ts`:
   Cursor, Copilot, Grok, OpenCode, Kimi, Muse and Antigravity.
+- `claudeCliUsageProbe.ts`: the Claude CLI `/usage` fallback (see **Claude
+  CLI `/usage` probe** below).
 - `sharedUsageTracking.ts`: one tracker per DAEX home. `bootedUsageScope.ts`:
   unbound windows borrow a booted brain scope.
 - `accountBalance.ts`: smart balance. `windowAutoStart.ts`: auto-start windows.
@@ -275,6 +277,33 @@ while limits show, held up to six hours), and `poolPeerQuota` builds two views:
 Freshness comes from each window's `readAt`. `lastSnapshot` stays this
 machine's own reading, and `usage.getLiveQuota` answers unpooled, so a peer's
 number is never echoed back as this machine's.
+
+## Claude CLI `/usage` probe
+
+When the OAuth usage endpoint cannot answer (an expired or unreadable login, an
+unrecognized payload, a network error) the poller starts `claude` in a PTY in
+`<adeHome>/cache/claude-usage-probe` and reads its `/usage` panel
+(`claudeCliUsageProbe.ts`).
+
+- **Never on the brain's thread.** The PTY spawns through the machine's
+  supervised PTY host process (`pty/backgroundPty.ts`), the same host terminals
+  use, which stops when its last PTY ends. On Windows, node-pty builds the
+  ConPTY and starts the CLI synchronously; in the brain that froze the event
+  loop for seconds (Sentry ADE-BRAIN-AX). `ADE_DISABLE_SUPERVISED_PTY_HOST=1`
+  keeps it in-process, as for terminals.
+- **Bounded.** One probe per account at a time (callers join it). The 16 s
+  deadline and every key start only once the host has started the CLI; a host
+  that cannot start it within 15 s counts as a timeout. After a timeout the
+  account's probes are skipped for 1, 2, 4 … 30 minutes. A probe is ended
+  through its host, which on Windows runs `taskkill /T` before node-pty's
+  kill (that kill ends only the ConPTY leader).
+- **Reading the TUI.** Claude Code places words with cursor moves (`CSI n G` on
+  macOS/Linux, `CSI n C` and `CSI r;c H` from ConPTY), read as spaces and line
+  breaks. The folder-trust menu defaults to "No, exit": the probe waits for it
+  to take input, presses Down, then Enter 600 ms later (sooner still picks
+  "No"). `/usage` is typed once the CLI is idle, and again if a menu swallowed
+  it. The sign-in picker ends the probe as "sign-in required" before any key
+  can open a browser sign-in.
 
 ## Claude credential hygiene
 

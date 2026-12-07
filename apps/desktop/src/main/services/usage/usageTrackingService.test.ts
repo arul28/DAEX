@@ -228,6 +228,9 @@ beforeEach(() => {
   // The mocked spawn is the boundary; on Windows the app-server would start
   // on the off-thread spawner instead and skip it.
   vi.stubEnv("ADE_DISABLE_OFF_THREAD_SPAWN", "1");
+  // Same for the Claude `/usage` probe's PTY: the mocked node-pty is the
+  // boundary, not the supervised PTY host it runs in for real.
+  vi.stubEnv("ADE_DISABLE_SUPERVISED_PTY_HOST", "1");
   // Per-account rate-limit memory outlives a poll by design; a test that
   // exercises a 429 must not hand its cooldown to the next one.
   _testing.resetAccountRateLimitsForTest();
@@ -776,6 +779,126 @@ describe("pollCodexViaCliRpc", () => {
       vi.unstubAllGlobals();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+// ── Claude CLI /usage probe ──────────────────────────────────────
+
+describe("Claude CLI /usage probe", () => {
+  type FakeClaudeTui = {
+    writes: string[];
+    print: (raw: string) => void;
+    onWrite?: (data: string) => void;
+  };
+  let tempHome: string;
+  let homedirSpy: ReturnType<typeof vi.spyOn>;
+  let terminals: FakeClaudeTui[];
+
+  beforeEach(() => {
+    tempHome = makeTmpDir();
+    // The probe's working folder lives in the ADE home under the user's home.
+    homedirSpy = vi.spyOn(os, "homedir").mockReturnValue(tempHome);
+    vi.stubEnv("CLAUDE_CODE_EXECUTABLE_PATH", "/fake/claude");
+    terminals = [];
+    mockState.ptySpawn.mockImplementation(() => {
+      const data = new Set<(chunk: string) => void>();
+      const tui: FakeClaudeTui = {
+        writes: [],
+        print: (raw) => {
+          for (const listener of data) listener(raw);
+        },
+      };
+      terminals.push(tui);
+      return {
+        pid: 4242,
+        onData: (listener: (chunk: string) => void) => {
+          data.add(listener);
+          return { dispose: () => data.delete(listener) };
+        },
+        onExit: () => ({ dispose: () => {} }),
+        write: (chunk: string) => {
+          tui.writes.push(chunk);
+          tui.onWrite?.(chunk);
+        },
+        kill: () => {},
+      };
+    });
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    homedirSpy.mockRestore();
+    fs.rmSync(tempHome, { recursive: true, force: true });
+  });
+
+  it("takes Yes on a trust menu that defaults to 'No, exit' and reads a cursor-placed panel", async () => {
+    // Claude Code 2.1 as ConPTY draws it: words placed with cursor moves, no
+    // spaces, the pointer on "No, exit". Enter there quits the CLI.
+    const poll = _testing.pollClaudeViaCli(createLogger() as never, path.join(tempHome, "claude-home"));
+    await vi.waitFor(() => expect(terminals).toHaveLength(1));
+    const tui = terminals[0]!;
+    tui.onWrite = (chunk) => {
+      if (chunk === "\x1b[B") {
+        tui.print("\x1b[15;2H  No,\x1b[1Cexit\x1b[16;2H❯\x1b[1CYes,\x1b[1CI\x1b[1Ctrust\x1b[1Cthis\x1b[1Cfolder");
+        return;
+      }
+      if (chunk !== "/usage\r") return;
+      // macOS/Linux style: a jump to each word's column.
+      tui.print(
+        "\x1b[2GCurrent\x1b[10Gsession\r\n\x1b[2G14%\x1b[6Gused\r\n\x1b[2GResets\x1b[9G3pm\r\n"
+          + "\x1b[2GCurrent\x1b[10Gweek\x1b[15G(all\x1b[20Gmodels)\r\n\x1b[2G100%\x1b[7Gused\r\n",
+      );
+    };
+    tui.print(
+      "\x1b[7;2HQuick\x1b[1Csafety\x1b[1Ccheck:\x1b[15;2H❯\x1b[1CNo,\x1b[1Cexit\x1b[16;4HYes,\x1b[1CI\x1b[1Ctrust\x1b[1Cthis\x1b[1Cfolder",
+    );
+    // Down once the menu has gone quiet, never Enter on the default.
+    await vi.advanceTimersByTimeAsync(300);
+    expect(tui.writes).toEqual([]);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(tui.writes).toEqual(["\x1b[B"]);
+    // Enter only after the pointer reached "Yes" and 600 ms passed.
+    await vi.advanceTimersByTimeAsync(400);
+    expect(tui.writes).toEqual(["\x1b[B"]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(tui.writes).toEqual(["\x1b[B", "\r"]);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    const result = await poll;
+    expect(tui.writes.filter((chunk) => chunk === "/usage\r")).toHaveLength(1);
+    expect(result.errors).toEqual([]);
+    expect(result.windows.map((window) => [window.windowType, window.percentUsed])).toEqual([
+      ["five_hour", 14],
+      ["weekly", 100],
+    ]);
+  });
+
+  it("shares one hung CLI between callers and does not respawn it until the back-off passes", async () => {
+    const logger = createLogger();
+    const home = path.join(tempHome, "claude-home");
+    const first = _testing.pollClaudeViaCli(logger as never, home);
+    const second = _testing.pollClaudeViaCli(logger as never, home);
+    await vi.waitFor(() => expect(terminals).toHaveLength(1));
+    terminals[0]!.print("\x1b[2G❯\x1b[4G");
+
+    await vi.advanceTimersByTimeAsync(16_000);
+    const [a, b] = await Promise.all([first, second]);
+    expect(mockState.ptySpawn).toHaveBeenCalledTimes(1);
+    expect(a.errorKind).toBe("timeout");
+    expect(b.errors).toEqual(a.errors);
+
+    // Within the back-off: answered at once, no new CLI.
+    const skipped = await _testing.pollClaudeViaCli(logger as never, home);
+    expect(mockState.ptySpawn).toHaveBeenCalledTimes(1);
+    expect(skipped.windows).toEqual([]);
+    expect(skipped.errors[0]).toContain("skipped");
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    const retried = _testing.pollClaudeViaCli(logger as never, home);
+    await vi.waitFor(() => expect(mockState.ptySpawn).toHaveBeenCalledTimes(2));
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect((await retried).errorKind).toBe("timeout");
   });
 });
 

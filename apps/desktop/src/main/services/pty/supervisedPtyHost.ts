@@ -91,6 +91,8 @@ const INTERNAL_PTY_HOST_WORKER_ARG = "__ade-pty-host-worker";
 export type HostedPty = IPty & {
   __adePtyHostReady: Promise<void>;
   __adePtyHostId: string;
+  /** Has the host end the PTY and, on Windows, its process tree; reports exit 0 here at once. */
+  disposeFromParent(): void;
 };
 
 function hostErrorToError(prefix: string, payload?: HostErrorPayload): Error {
@@ -415,7 +417,8 @@ class SupervisedPtyHost {
     const timer = setTimeout(() => {
       const pending = this.takePendingSpawn(requestId);
       if (!pending) return;
-      const error = new Error("PTY host spawn timed out.");
+      const error: NodeJS.ErrnoException = new Error("PTY host spawn timed out.");
+      error.code = "ETIMEDOUT";
       this.logger.warn("pty.host_spawn_timeout", { ptyId });
       this.ptys.delete(ptyId);
       this.markUnresponsive(ptyId);
