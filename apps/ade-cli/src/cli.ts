@@ -31689,6 +31689,12 @@ async function runBrainCommand(
     const { serviceHomeMismatch } = await import("./serviceManager");
     const refused = serviceHomeMismatch(sub);
     if (refused) return refused;
+    // These wait for the service manager (up to a minute or two on Windows)
+    // and print only when done; one line on a terminal says it is working.
+    if (process.stderr.isTTY) {
+      const doing = sub === "start" ? "Starting" : sub === "stop" ? "Stopping" : "Restarting";
+      process.stderr.write(`${doing} ${BRAND.NAME}'s background service… this can take a minute.\n`);
+    }
   }
 
   if (sub === "start") {

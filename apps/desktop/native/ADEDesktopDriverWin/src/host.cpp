@@ -654,7 +654,7 @@ class Host {
       const auto settled = signInChild("start", width, height, credential,
           [this, width, height, hasCredential] {
             unparkHostWindow(window_, width, height);
-            SetWindowTextW(window_, L"Sign in to your ADE private screen");
+            SetWindowTextW(window_, L"Sign in to your DAEX private screen");
             ShowWindow(window_, hasCredential ? SW_HIDE : SW_SHOWNORMAL);
             // Topmost while the user signs in: it must not open behind ADE.
             if (!hasCredential) bringToFront(window_, true);

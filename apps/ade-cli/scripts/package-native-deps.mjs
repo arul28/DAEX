@@ -322,26 +322,39 @@ async function copyLinuxDesktopDriver(bundleRoot, target) {
 }
 
 /**
- * The Windows lane-screen helper. Built by
- * apps/desktop/scripts/build-windows-desktop-driver.mjs (MSVC) into
- * apps/desktop/resources/native. A Windows brain with no DAEX app installed
- * finds it in <ADE_RUNTIME_ROOT>/native (nativeHelperPaths
- * .resolveWindowsDesktopDriverBinary); before this copy such a machine had no
- * `daex screen` at all. The release sets ADE_REQUIRE_WINDOWS_DESKTOP_DRIVER=1.
+ * The Windows helpers a standalone brain runs itself, built with MSVC into
+ * apps/desktop/resources/native:
+ * - `ade-desktop-driver.exe` (build-windows-desktop-driver.mjs): the lane
+ *   screen (nativeHelperPaths.resolveWindowsDesktopDriverBinary).
+ * - `ade-cli-launcher.exe` (build-cli-launcher-win.mjs): the native launcher
+ *   behind `gh` and git's credential helper in agent shells
+ *   (windowsCliLauncher.resolveWindowsCliLauncherSource).
+ * A Windows brain with no DAEX app installed finds them in
+ * <ADE_RUNTIME_ROOT>/native; before this copy such a machine had neither.
+ * The release sets ADE_REQUIRE_WINDOWS_DESKTOP_DRIVER=1.
  */
+const WINDOWS_RUNTIME_NATIVE_HELPERS = {
+  "ade-desktop-driver.exe": "node apps/desktop/scripts/build-windows-desktop-driver.mjs",
+  "ade-cli-launcher.exe": "node apps/desktop/scripts/build-cli-launcher-win.mjs",
+};
+
 async function copyWindowsDesktopDriver(bundleRoot, target) {
-  if (target !== "win32-x64") return false;
-  const source = path.join(packageRoot, "..", "desktop", "resources", "native", "ade-desktop-driver.exe");
-  if (!(await exists(source))) {
-    const message = `no Windows desktop driver built (${source}); run node apps/desktop/scripts/build-windows-desktop-driver.mjs on Windows`;
-    if (process.env.ADE_REQUIRE_WINDOWS_DESKTOP_DRIVER === "1") throw new Error(message);
-    process.stderr.write(`[package-native-deps] warning: ${message}. A standalone Windows brain will use the installed ADE app's copy.\n`);
-    return false;
+  if (target !== "win32-x64") return [];
+  const copied = [];
+  for (const [name, buildCommand] of Object.entries(WINDOWS_RUNTIME_NATIVE_HELPERS)) {
+    const source = path.join(packageRoot, "..", "desktop", "resources", "native", name);
+    if (!(await exists(source))) {
+      const message = `no ${name} built (${source}); run ${buildCommand} on Windows`;
+      if (process.env.ADE_REQUIRE_WINDOWS_DESKTOP_DRIVER === "1") throw new Error(message);
+      process.stderr.write(`[package-native-deps] warning: ${message}. A standalone Windows brain will use the installed ADE app's copy.\n`);
+      continue;
+    }
+    const destination = path.join(bundleRoot, "native", name);
+    await fs.mkdir(path.dirname(destination), { recursive: true });
+    await fs.copyFile(source, destination);
+    copied.push(name);
   }
-  const destination = path.join(bundleRoot, "native", "ade-desktop-driver.exe");
-  await fs.mkdir(path.dirname(destination), { recursive: true });
-  await fs.copyFile(source, destination);
-  return true;
+  return copied;
 }
 
 /**
