@@ -2384,19 +2384,25 @@ export const SessionListPane = React.memo(function SessionListPane({
    *     for the COLLAPSE default, where "unreachable" really does mean "not
    *     live right now".
    *
-   * Recomputed per render rather than memoized, like the partition it replaced:
-   * quietness is a function of `Date.now()` (snooze windows lapse), and a memo
-   * keyed on the row array would keep serving a verdict taken before expiry.
+   * Memoized against timer-backed `foreignFilingNowMs` and `stallNowMs` (which
+   * wake on snooze/grace expiry), so verdicts update on expiry without
+   * rebuilding the shelving array or re-running O(L^2) lookups on every render.
    */
-  const foreignLaneShelving: ForeignLaneEntry[] = visibleForeignRows.map((row) => {
+  const foreignRowByCompositeId = useMemo(() => {
+    const map = new Map<string, CrossMachineLaneRow>();
+    for (const candidate of foreignRows) {
+      map.set(`${candidate.machineId}:${candidate.lane.id}`, candidate);
+    }
+    return map;
+  }, [foreignRows]);
+
+  const foreignLaneShelving: ForeignLaneEntry[] = useMemo(() => visibleForeignRows.map((row) => {
     const compositeLaneId = `${row.machineId}:${row.lane.id}`;
     // Search and chip filters can hide the parent that makes an attached child
     // settled. Resolve relationships against the complete foreign row first,
     // then partition the visible slice with that same map. This keeps both the
     // shelf decision and the rendered child card on the sidebar's filing rule.
-    const fullRow = foreignRows.find(
-      (candidate) => `${candidate.machineId}:${candidate.lane.id}` === compositeLaneId,
-    ) ?? row;
+    const fullRow = foreignRowByCompositeId.get(compositeLaneId) ?? row;
     const effectiveFilingBuckets = filingBucketsForForeignSessions(fullRow.sessions);
     const fullQuiet = partitionQuietSessions(fullRow.sessions, effectiveFilingBuckets);
     const nowMs = foreignFilingNowMs;
@@ -2441,16 +2447,30 @@ export const SessionListPane = React.memo(function SessionListPane({
       return settledRows > snoozedRows ? "settled" : "snoozed";
     })();
     return { row, compositeLaneId, quiet, fullQuiet, nesting, fullNesting, shelf, focusStatus: focus.status, focusFailed: focus.failed };
-  });
+  }), [
+    busySubagentParentIds,
+    filingBucketsForForeignSessions,
+    foldBusyLanesActive,
+    foreignFilingNowMs,
+    foreignRowByCompositeId,
+    nestSubagents,
+    stallNowMs,
+    unfilteredForeignNestingByCompositeId,
+    visibleForeignRows,
+    workPinnedLaneIdSet,
+    workSeenAtBySessionId,
+  ]);
 
   // Foreign composite ids fold and return exactly like local lane ids: a
   // cross-machine lane parked on the Working shelf must come back to the front
   // of the inbox when it needs the user, not stay buried below unrelated work.
-  const foldedForeignLaneSignature = foreignLaneShelving
-    .filter((entry) => entry.shelf === "working")
-    .map((entry) => entry.compositeLaneId)
-    .sort()
-    .join("\n");
+  const foldedForeignLaneSignature = useMemo(() => (
+    foreignLaneShelving
+      .filter((entry) => entry.shelf === "working")
+      .map((entry) => entry.compositeLaneId)
+      .sort()
+      .join("\n")
+  ), [foreignLaneShelving]);
   const foldedForeignLaneIds = useMemo(
     () => new Set(foldedForeignLaneSignature ? foldedForeignLaneSignature.split("\n") : []),
     [foldedForeignLaneSignature],
@@ -2474,10 +2494,12 @@ export const SessionListPane = React.memo(function SessionListPane({
     }
     return set;
   }, [foldedForeignLaneSignature, foldedLaneIds]);
-  const presentForeignLaneSignature = foreignLaneShelving
-    .map((entry) => entry.compositeLaneId)
-    .sort()
-    .join("\n");
+  const presentForeignLaneSignature = useMemo(() => (
+    foreignLaneShelving
+      .map((entry) => entry.compositeLaneId)
+      .sort()
+      .join("\n")
+  ), [foreignLaneShelving]);
   const presentLaneIds = useMemo(
     () => [
       ...lanes.map((lane) => lane.id),
@@ -3538,9 +3560,7 @@ export const SessionListPane = React.memo(function SessionListPane({
         toggleWorkSectionCollapsed(marker, { preserveDeeplink: true });
         continue;
       }
-      const foreignRow = foreignRows.find(
-        (row) => `${row.machineId}:${row.lane.id}` === laneId,
-      );
+      const foreignRow = foreignRowByCompositeId.get(laneId);
       if (
         foreignRow
         && foreignRowHasLiveWork(
@@ -3557,7 +3577,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     }
   }, [
     filingBucketsForForeignSessions,
-    foreignRows,
+    foreignRowByCompositeId,
     isLaneQuiet,
     reconnectingMachineIds,
     toggleWorkSectionCollapsed,

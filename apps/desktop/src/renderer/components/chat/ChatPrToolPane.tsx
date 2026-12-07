@@ -288,11 +288,6 @@ function VisitingGitHubPr({ hostSessionId, visiting, github }: {
     <PrsProvider active={false}>
       <PrDetailPane
         pr={pr}
-        status={null}
-        checks={[]}
-        reviews={[]}
-        comments={[]}
-        detailBusy={false}
         lanes={[]}
         mergeMethod="squash"
         unmapped

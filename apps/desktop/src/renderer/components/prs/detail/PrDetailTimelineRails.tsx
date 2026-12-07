@@ -50,7 +50,7 @@ import { isPrBotAuthor } from "../../../../shared/prBotIdentity";
 import { PR_DESCRIPTION_BOT_EVENT_PREFIX, splitPrBodyBotSections } from "../../../../shared/prBodyBotSections";
 import type { PrNeedsAttentionItem } from "../../../../shared/prConversationDigest";
 import { PrMarkdownEnvContext, type PrChatQuote, type PrMarkdownEnv } from "../shared/prMarkdownContext";
-import { usePrs } from "../state/PrsContext";
+import { usePrsList } from "../state/PrsContext";
 
 /**
  * The Overview is one column: the thread, with the push tick rail and the
@@ -721,7 +721,7 @@ export const PrDetailTimelineRails = forwardRef<PrDetailTimelineRailsRef, Props>
       onPrStateAction,
       onOpenPrFile,
     } = props;
-    const { prs: repoPrs } = usePrs();
+    const { prs: repoPrs } = usePrsList();
 
     const timelineRef = useRef<PrTimelineRef | null>(null);
     const navigate = useNavigate();

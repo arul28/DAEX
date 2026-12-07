@@ -197,7 +197,36 @@ function readCachedHighlight(code: string, language: string, themeKey: string): 
   return highlightCache.get(highlightCacheKey(code, language, themeKey));
 }
 
-async function highlightCode(code: string, language: string, codeTheme: CodeTheme): Promise<string> {
+const STREAM_HIGHLIGHT_THROTTLE_MS = 120;
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/**
+ * Append newly streamed plain text right before `</code>` inside the previous
+ * Shiki HTML so the user sees every streamed character immediately with zero
+ * `<PlainCodeFallback>` DOM swap flash while Shiki highlighting coalesces.
+ */
+function splicePlainSuffix(html: string, suffix: string): string | null {
+  if (!suffix) return html;
+  const closeAt = html.lastIndexOf("</code>");
+  if (closeAt < 0) return null;
+  return `${html.slice(0, closeAt)}${escapeHtml(suffix)}${html.slice(closeAt)}`;
+}
+
+async function highlightCode(
+  code: string,
+  language: string,
+  codeTheme: CodeTheme,
+  options: { skipCacheWrite?: boolean } = {},
+): Promise<string> {
+  const skipCacheWrite = Boolean(options.skipCacheWrite);
   const cacheKey = highlightCacheKey(code, language, codeTheme.key);
   const cached = highlightCache.get(cacheKey);
   if (cached !== undefined) return cached;
@@ -206,7 +235,7 @@ async function highlightCode(code: string, language: string, codeTheme: CodeThem
   try {
     highlighter = await getHighlighter();
   } catch {
-    highlightCache.set(cacheKey, "");
+    if (!skipCacheWrite) highlightCache.set(cacheKey, "");
     return "";
   }
   const lang = isSupportedLanguage(language) ? language : "text";
@@ -214,7 +243,7 @@ async function highlightCode(code: string, language: string, codeTheme: CodeThem
     try {
       await ensureLanguage(highlighter, lang);
     } catch {
-      highlightCache.set(cacheKey, "");
+      if (!skipCacheWrite) highlightCache.set(cacheKey, "");
       return "";
     }
   }
@@ -227,7 +256,7 @@ async function highlightCode(code: string, language: string, codeTheme: CodeThem
         await highlighter.loadTheme(codeTheme.data);
         loadedThemeNames.add(themeName);
       } catch {
-        highlightCache.set(cacheKey, "");
+        if (!skipCacheWrite) highlightCache.set(cacheKey, "");
         return "";
       }
     }
@@ -241,7 +270,7 @@ async function highlightCode(code: string, language: string, codeTheme: CodeThem
     html = "";
   }
 
-  if (html) {
+  if (html && !skipCacheWrite) {
     highlightCache.set(cacheKey, html);
   }
   return html;
@@ -381,7 +410,31 @@ const HIGHLIGHTED_PRE_CLASS = [
   "[&_.shiki]:!bg-transparent",
 ].join(" ");
 
-function HighlightedCodeInner({ code, language, codeTheme }: { code: string; language: string; codeTheme: CodeTheme }) {
+const ShikiHtmlBlock = React.memo(function ShikiHtmlBlock({ html }: { html: string }) {
+  return (
+    <div
+      className={HIGHLIGHTED_PRE_CLASS}
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
+});
+
+function streamingHighlightPrefix(code: string): string {
+  const lastNewline = code.lastIndexOf("\n");
+  return lastNewline > 0 ? code.slice(0, lastNewline) : code;
+}
+
+function HighlightedCodeInner({
+  code,
+  language,
+  codeTheme,
+  streaming = false,
+}: {
+  code: string;
+  language: string;
+  codeTheme: CodeTheme;
+  streaming?: boolean;
+}) {
   // A cache hit renders highlighted on the first frame: a remounted row (a
   // virtualized row scrolling back in, a reopened chat) must not flash plain
   // code and then re-highlight at a different height.
@@ -392,44 +445,147 @@ function HighlightedCodeInner({ code, language, codeTheme }: { code: string; lan
     html: readCachedHighlight(code, language, codeTheme.key) ?? null,
   }));
   const mountedRef = useRef(true);
-  // New code (a streaming block growing): take the cached answer synchronously
-  // when there is one, else show the new text plain until it highlights. Both
-  // render the same box, so the swap never changes the row's height.
-  let current = state;
-  if (state.code !== code || state.language !== language || state.themeKey !== codeTheme.key) {
-    current = { code, language, themeKey: codeTheme.key, html: readCachedHighlight(code, language, codeTheme.key) ?? null };
-    setState(current);
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const latestRef = useRef({ code, language, codeTheme, streaming });
+  latestRef.current = { code, language, codeTheme, streaming };
+  const lastHighlightAtRef = useRef(0);
+  const throttleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const requestSeqRef = useRef(0);
+
+  const clearThrottle = () => {
+    if (throttleTimerRef.current !== null) {
+      clearTimeout(throttleTimerRef.current);
+      throttleTimerRef.current = null;
+    }
+  };
+
+  const cachedHtml = readCachedHighlight(code, language, codeTheme.key);
+  const exactStateHtml =
+    state.code === code && state.language === language && state.themeKey === codeTheme.key
+      ? state.html
+      : null;
+
+  // During streaming — and on the settled transition frame before the final
+  // Shiki pass resolves — keep the settled highlighted HTML completely intact
+  // in `ShikiHtmlBlock` (so the browser never re-parses `innerHTML` on every
+  // token or flashes `<PlainCodeFallback>` when a fence closes) and render only
+  // the trailing unhighlighted lines as a plain sibling `<pre><code>` text
+  // node. For single-line growth before the first newline, splice the short
+  // suffix inline.
+  const hasHighlightedPrefix = Boolean(
+    cachedHtml === undefined
+    && !exactStateHtml
+    && state.html
+    && state.language === language
+    && state.themeKey === codeTheme.key
+    && state.code.length > 0
+    && code.startsWith(state.code),
+  );
+  const canAppendStreamingLines = Boolean(
+    hasHighlightedPrefix
+    && code[state.code.length] === "\n",
+  );
+  const streamingTailLines = canAppendStreamingLines ? code.slice(state.code.length + 1) : null;
+
+  let displayHtml: string | null = null;
+  if (cachedHtml !== undefined) {
+    displayHtml = cachedHtml || null;
+  } else if (exactStateHtml) {
+    displayHtml = exactStateHtml;
+  } else if (canAppendStreamingLines) {
+    displayHtml = state.html;
+  } else if (hasHighlightedPrefix && state.html) {
+    displayHtml = splicePlainSuffix(state.html, code.slice(state.code.length));
   }
 
   useEffect(() => {
     mountedRef.current = true;
-    return () => { mountedRef.current = false; };
+    return () => {
+      mountedRef.current = false;
+      clearThrottle();
+    };
   }, []);
 
   useEffect(() => {
-    if (readCachedHighlight(code, language, codeTheme.key) !== undefined) return;
-    let cancelled = false;
-    void highlightCode(code, language, codeTheme).then((result) => {
-      if (cancelled || !mountedRef.current) return;
-      setState((previous) => (
-        previous.code === code && previous.language === language && previous.themeKey === codeTheme.key
-          ? { code, language, themeKey: codeTheme.key, html: result || null }
-          : previous
-      ));
-    });
-    return () => { cancelled = true; };
-  }, [code, language, codeTheme]);
+    const runHighlight = (
+      reqCode: string,
+      reqLang: string,
+      reqTheme: CodeTheme,
+      skipCacheWrite: boolean,
+    ) => {
+      const seq = ++requestSeqRef.current;
+      lastHighlightAtRef.current = Date.now();
+      void highlightCode(reqCode, reqLang, reqTheme, { skipCacheWrite }).then((result) => {
+        if (!mountedRef.current || requestSeqRef.current !== seq) return;
+        setState((previous) => (
+          previous.code === reqCode
+          && previous.language === reqLang
+          && previous.themeKey === reqTheme.key
+          && previous.html === (result || null)
+            ? previous
+            : { code: reqCode, language: reqLang, themeKey: reqTheme.key, html: result || null }
+        ));
+      });
+    };
 
-  if (!current.html) {
+    if (cachedHtml !== undefined) {
+      // Invalidate any earlier uncached promise so it cannot overwrite state.
+      requestSeqRef.current += 1;
+      clearThrottle();
+      return;
+    }
+
+    if (!streaming) {
+      clearThrottle();
+      runHighlight(code, language, codeTheme, false);
+      return;
+    }
+
+    const targetCode = streamingHighlightPrefix(code);
+    const currentState = stateRef.current;
+    if (
+      currentState.code === targetCode
+      && currentState.language === language
+      && currentState.themeKey === codeTheme.key
+      && currentState.html !== null
+    ) {
+      return;
+    }
+
+    const elapsed = Date.now() - lastHighlightAtRef.current;
+    if (lastHighlightAtRef.current === 0 || elapsed >= STREAM_HIGHLIGHT_THROTTLE_MS) {
+      clearThrottle();
+      runHighlight(targetCode, language, codeTheme, true);
+      return;
+    }
+
+    if (throttleTimerRef.current === null) {
+      throttleTimerRef.current = setTimeout(() => {
+        throttleTimerRef.current = null;
+        if (!mountedRef.current) return;
+        const latest = latestRef.current;
+        if (readCachedHighlight(latest.code, latest.language, latest.codeTheme.key) !== undefined) return;
+        const nextTarget = latest.streaming ? streamingHighlightPrefix(latest.code) : latest.code;
+        runHighlight(nextTarget, latest.language, latest.codeTheme, latest.streaming);
+      }, Math.max(16, STREAM_HIGHLIGHT_THROTTLE_MS - elapsed));
+    }
+  }, [cachedHtml, code, language, codeTheme, streaming]);
+
+  if (!displayHtml) {
     return <PlainCodeFallback code={code} />;
   }
 
-  return (
-    <div
-      className={HIGHLIGHTED_PRE_CLASS}
-      dangerouslySetInnerHTML={{ __html: current.html }}
-    />
-  );
+  if (streamingTailLines !== null) {
+    return (
+      <>
+        <ShikiHtmlBlock html={displayHtml} />
+        <PlainCodeFallback code={streamingTailLines || "\n"} />
+      </>
+    );
+  }
+
+  return <ShikiHtmlBlock html={displayHtml} />;
 }
 
 /* ── Plain code fallback ── */
@@ -450,6 +606,7 @@ export const HighlightedCode = React.memo(function HighlightedCode({
   code,
   language,
   runnable = false,
+  streaming = false,
 }: {
   code: string;
   language: string;
@@ -459,6 +616,13 @@ export const HighlightedCode = React.memo(function HighlightedCode({
    * untouched block costs nothing beyond this flag.
    */
   runnable?: boolean;
+  /**
+   * True while this block's fence is still streaming tokens. Coalesces Shiki
+   * passes, keeps the previous highlighted DOM alive with the live suffix
+   * instead of flashing `<PlainCodeFallback>`, and skips global LRU writes so
+   * intermediate prefixes never evict settled blocks across other chats.
+   */
+  streaming?: boolean;
 }) {
   const copyButtonPosition = useAppStore((s) => s.codeBlockCopyButtonPosition);
   const resolvedTheme = useActiveResolvedTheme();
@@ -504,7 +668,7 @@ export const HighlightedCode = React.memo(function HighlightedCode({
         ) : (
           <CodeErrorBoundary fallback={<PlainCodeFallback code={trimmedCode} />}>
             <Suspense fallback={<PlainCodeFallback code={trimmedCode} />}>
-              <HighlightedCodeInner code={trimmedCode} language={language} codeTheme={codeTheme} />
+              <HighlightedCodeInner code={trimmedCode} language={language} codeTheme={codeTheme} streaming={streaming} />
             </Suspense>
           </CodeErrorBoundary>
         )}

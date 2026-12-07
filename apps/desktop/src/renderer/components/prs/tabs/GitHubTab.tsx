@@ -12,7 +12,7 @@ import type {
 import { parseSyntheticGithubPrId } from "../../../../shared/types/prs";
 import { selectActiveProjectRoot, useAppStore, useAppStoreApi } from "../../../state/appStore";
 import type { UnmappedAffordance } from "../detail/PrDetailPane";
-import { usePrs } from "../state/PrsContext";
+import { usePrsList } from "../state/PrsContext";
 import {
   prRouteCoordinatesKey,
   prRouteCoordinatesMatch,
@@ -108,14 +108,6 @@ export function GitHubTab({
   const appStore = useAppStoreApi();
   const {
     prs,
-    detailStatus,
-    detailChecks,
-    detailReviews,
-    detailComments,
-    detailSnapshot,
-    detailSnapshotsByPrId = {},
-    detailLiveDataPrId,
-    detailBusy,
     loading: prsContextLoading,
     setViewerLogin: setContextViewerLogin,
     setWriteViewerLogin: setContextWriteViewerLogin,
@@ -123,7 +115,7 @@ export function GitHubTab({
     // The repository reader: GitHub is read through this machine, and the
     // snapshot's lane links name its lanes.
     pin: readerPin,
-  } = usePrs();
+  } = usePrsList();
   const projectRoot = useAppStore(selectActiveProjectRoot);
   const readerPinKey = readerPin?.key ?? null;
   const readerPinRef = React.useRef(readerPin);
@@ -903,15 +895,7 @@ export function GitHubTab({
 
   const detailPaneProps = selectedItem && selectedDisplayPr && foreignPaneRuntime && selectedForeignRuntime ? {
     pr: selectedDisplayPr,
-    // The owner machine answers these; the pane reads them with its pin.
-    status: null,
-    checks: [],
-    reviews: [],
-    comments: [],
-    snapshotHydration: null,
-    snapshotHydrationOwnedByContext: false,
-    liveDetailReady: false,
-    detailBusy: false,
+    // The owner machine answers status/checks/reviews/comments with its pin.
     lanes: [...(machineIndex.lanesByMachineId.get(selectedForeignRuntime.machine.machineId) ?? [])],
     mergeMethod,
     onRefresh: async (args?: { prId?: string; prIds?: string[] }) => {
@@ -930,18 +914,9 @@ export function GitHubTab({
     laneMachineChip: selectedForeignRuntime.chip,
   } : selectedItem && selectedDisplayPr ? {
     pr: selectedDisplayPr,
-    status: selectedLinkedPr ? detailStatus : null,
-    checks: selectedLinkedPr ? detailChecks : [],
-    reviews: selectedLinkedPr ? detailReviews : [],
-    comments: selectedLinkedPr ? detailComments : [],
-    snapshotHydration: selectedLinkedPr
-      ? (detailSnapshot?.prId === selectedDisplayPr.id
-          ? detailSnapshot
-          : detailSnapshotsByPrId[selectedDisplayPr.id] ?? null)
-      : null,
-    snapshotHydrationOwnedByContext: Boolean(selectedLinkedPr),
-    liveDetailReady: Boolean(selectedLinkedPr) && detailLiveDataPrId === selectedDisplayPr.id,
-    detailBusy,
+    // Subscribe to progressive detail state inside PrDetailPane via
+    // `useContextDetail` so detail loads never re-render GitHubTab or the list.
+    useContextDetail: Boolean(selectedLinkedPr),
     lanes,
     mergeMethod,
     onRefresh: handleSync,

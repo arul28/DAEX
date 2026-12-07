@@ -7,7 +7,6 @@ import { PrRowChangeStat } from "./PrChangeSplit";
 import { COLORS, MONO_FONT, SANS_FONT, toneText, fgTint } from "../../lanes/laneDesignTokens";
 import { LaneIcon } from "../../ui/vcsIcons";
 import { LaneChip } from "../../terminals/LaneChip";
-import { useAppStore } from "../../../state/appStore";
 import { isTerminalPrState } from "../../../lib/prState";
 import { formatTimeAgoCompact } from "./prFormatters";
 import { PrCiRunningIndicator } from "./prVisuals";
@@ -341,12 +340,6 @@ function PrRowAuthorAvatar({ item, accentBg }: { item: GitHubPrListItem; accentB
 }
 
 /* ---- PR row (shared between list and virtualizer) ---- */
-function useLaneColorById(laneId: string | null | undefined): string | null {
-  return useAppStore((s) => {
-    if (!laneId) return null;
-    return s.lanes.find((l) => l.id === laneId)?.color ?? null;
-  });
-}
 
 /**
  * One PR in the list column.
@@ -369,6 +362,7 @@ export const GitHubTabPrRow = React.memo(function GitHubTabPrRow({
   item,
   selected,
   linkedPr,
+  linkedLaneColor = null,
   onSelect,
   onActionDone,
   onActionError,
@@ -376,6 +370,8 @@ export const GitHubTabPrRow = React.memo(function GitHubTabPrRow({
   item: GitHubPrListItem;
   selected: boolean;
   linkedPr: PrSummary | null;
+  /** Scalar lane color resolved once in the list host (avoids per-row store scans). */
+  linkedLaneColor?: string | null;
   onSelect: (item: GitHubPrListItem) => void;
   /** After a right-click menu action changes this PR. */
   onActionDone?: (prId: string) => void;
@@ -400,7 +396,7 @@ export const GitHubTabPrRow = React.memo(function GitHubTabPrRow({
   const labels = item.labels ?? [];
   const visibleLabels = labels.slice(0, 4);
   const overflowCount = labels.length - 4;
-  const rowLinkedLaneColor = useLaneColorById(item.linkedLaneId ?? null);
+  const rowLinkedLaneColor = linkedLaneColor;
   const actionTarget = React.useMemo<PrActionsTarget>(() => ({
     id: ownerPr?.id ?? syntheticUnmappedPrId(item),
     // A foreign lane id only ever travels with its owner's pin. Without a

@@ -47,6 +47,38 @@ import type { GitHubTabSort } from "./prBlockedSort";
 import { prRouteCoordinatesMatch } from "../prsRouteState";
 import { PRS_LIST_ROOT_CLASS, PrsListPortal, usePrsListHost } from "../shared/PrsListHost";
 import { BRAND } from "../../../../shared/brand";
+import { useAppStore } from "../../../state/appStore";
+
+/**
+ * Resolves `laneId -> color` once for the PR list host via a primitive
+ * selector so unrelated `lanes` ticks bail out with `Object.is` and never
+ * re-render the list host or `GitHubTabPrRow`.
+ */
+function useLaneColorByIdMap(): ReadonlyMap<string, string | null> {
+  const colorSignature = useAppStore((s) => {
+    const lanes = s.lanes;
+    if (lanes.length === 0) return "";
+    let out = "";
+    for (let i = 0; i < lanes.length; i += 1) {
+      const lane = lanes[i];
+      if (i > 0) out += "\u0001";
+      out += `${lane.id}\u0000${lane.color ?? ""}`;
+    }
+    return out;
+  });
+  return React.useMemo(() => {
+    const map = new Map<string, string | null>();
+    if (!colorSignature) return map;
+    for (const pair of colorSignature.split("\u0001")) {
+      const sep = pair.indexOf("\u0000");
+      if (sep < 0) continue;
+      const id = pair.slice(0, sep);
+      const color = pair.slice(sep + 1);
+      map.set(id, color || null);
+    }
+    return map;
+  }, [colorSignature]);
+}
 
 const FILTER_ACCENTS: Record<GitHubFilter, string> = {
   open: "#60A5FA",
@@ -688,6 +720,7 @@ function GitHubTabPlainList({
   onRowActionDone?: (prId: string) => void;
   onRowActionError?: (message: string) => void;
 }) {
+  const laneColorById = useLaneColorByIdMap();
   const scrolledToIdRef = React.useRef<string | null>(null);
   React.useEffect(() => {
     if (!selectedItemId || scrolledToIdRef.current === selectedItemId) return;
@@ -709,6 +742,7 @@ function GitHubTabPlainList({
               item={row.item}
               selected={row.item.id === selectedItemId}
               linkedPr={row.item.linkedPrId ? prsByIdMap.get(row.item.linkedPrId) ?? null : null}
+              linkedLaneColor={row.item.linkedLaneId ? laneColorById.get(row.item.linkedLaneId) ?? null : null}
               onSelect={onSelect}
               onActionDone={onRowActionDone}
               onActionError={onRowActionError}
@@ -763,6 +797,7 @@ function GitHubTabVirtualList({
   onRowActionDone?: (prId: string) => void;
   onRowActionError?: (message: string) => void;
 }) {
+  const laneColorById = useLaneColorByIdMap();
   const headerIndices = React.useMemo(() => prListHeaderIndices(rows), [rows]);
 
   const virtualizer = useVirtualizer({
@@ -838,6 +873,7 @@ function GitHubTabVirtualList({
                 item={row.item}
                 selected={row.item.id === selectedItemId}
                 linkedPr={row.item.linkedPrId ? prsByIdMap.get(row.item.linkedPrId) ?? null : null}
+                linkedLaneColor={row.item.linkedLaneId ? laneColorById.get(row.item.linkedLaneId) ?? null : null}
                 onSelect={onSelect}
                 onActionDone={onRowActionDone}
                 onActionError={onRowActionError}

@@ -194,7 +194,7 @@ function MarkdownFenceBlock({
       ) : (
         // The fence's own row carries the gap above; the code block keeps the one below.
         <div className="[&>div]:mt-1 [&>div]:mb-0">
-          <HighlightedCode code={code} language="markdown" />
+          <HighlightedCode code={code} language="markdown" streaming={streaming} />
         </div>
       )}
     </div>
@@ -391,8 +391,16 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
   const sceneAnswer = (sceneScopeKey && sceneAnswers?.get(sceneScopeKey)) || null;
   // A mermaid fence still arriving is shown as its source: half a diagram
   // either fails to parse or draws the wrong graph. Only that fence holds;
-  // the diagrams above it, already closed, stay drawn.
+  // the diagrams above it, already closed, stay drawn. Read through a ref so
+  // `components` keeps its identity across 60 Hz reveal frames instead of
+  // unmounting and remounting every earlier block in the reply.
   const streamingMermaidBody = openTail?.language === "mermaid" ? openTail.body.trimEnd() : null;
+  const streamingMermaidBodyRef = useRef(streamingMermaidBody);
+  streamingMermaidBodyRef.current = streamingMermaidBody;
+  // Always false under paced `useSplitRevealed` (which never splits an open
+  // fence); only flips when a caller passes an unclosed mermaid fence in
+  // `markdown` that closes via `tailMarkdown`, ensuring `MarkdownBody` updates.
+  const settledHasStreamingMermaid = Boolean(settledOpenFence?.language === "mermaid" && streamingMermaidBody !== null);
   const chromeTint = useChatChromeTint();
   const neu = bubble || chromeTint === "neutral";
   const openWorkspacePath = useCallback((path: WorkspacePathLocation) => {
@@ -589,7 +597,8 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
       // Replies draw their diagrams; a fence in the user's own message stays the
       // source they wrote (and a diagram has no background that suits the
       // accent bubble). Tool calls render elsewhere and are untouched.
-      if (isBlock && language === "mermaid" && !bubble && text.trimEnd() !== streamingMermaidBody) {
+      const isStreamingMermaid = isBlock && language === "mermaid" && !bubble && text.trimEnd() === streamingMermaidBodyRef.current;
+      if (isBlock && language === "mermaid" && !bubble && !isStreamingMermaid) {
         return (
           <MermaidDiagram
             source={text}
@@ -602,7 +611,12 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
         return <MarkdownFenceBlock code={text} streaming={Boolean(sceneLive)} onOpenWorkspacePath={onOpenWorkspacePath} />;
       }
       return isBlock ? (
-        <HighlightedCode code={text} language={language} runnable={runnableCode && !sceneLive && !bubble && !thought} />
+        <HighlightedCode
+          code={text}
+          language={language}
+          streaming={isStreamingMermaid}
+          runnable={runnableCode && !sceneLive && !bubble && !thought}
+        />
       ) : workspacePath ? (
         <WorkspacePathLink code neutral={neu} copyText={text.trim()} onOpen={() => openWorkspacePath(workspacePath)}>
           {children}
@@ -691,7 +705,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
         </a>
       );
     },
-  }), [sceneScopeKey, sceneAnswer, neu, openWorkspacePath, sceneLive, sceneStreaming, streamingMermaidBody, bubble, thought, onLinkContextMenu, runnableCode, previewMarkdownFences, onOpenWorkspacePath]);
+  }), [sceneScopeKey, sceneAnswer, neu, openWorkspacePath, sceneLive, sceneStreaming, settledHasStreamingMermaid, bubble, thought, onLinkContextMenu, runnableCode, previewMarkdownFences, onOpenWorkspacePath]);
 
   return (
     <div
@@ -714,7 +728,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
         ))
         : <MarkdownBody markdown={mathMarkdown} components={components} remarkPlugins={remarkPlugins} />}
       {openFenceTail
-        ? <HighlightedCode code={openFenceTail.code} language={openFenceTail.language} />
+        ? <HighlightedCode code={openFenceTail.code} language={openFenceTail.language} streaming />
         : mathTail ? <MarkdownBody markdown={mathTail} components={components} remarkPlugins={tailRemarkPlugins} /> : null}
       {linkContextMenu}
     </div>

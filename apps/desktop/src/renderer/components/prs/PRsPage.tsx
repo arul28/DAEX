@@ -3,7 +3,7 @@ import { Desktop, Plus } from "@phosphor-icons/react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { EmptyState } from "../ui/EmptyState";
 import { Button } from "../ui/Button";
-import { PrsProvider, usePrs } from "./state/PrsContext";
+import { PrsProvider, usePrsList } from "./state/PrsContext";
 import type { CreatePrModalInitialValues } from "./CreatePrModal";
 
 const CreatePrModal = React.lazy(() =>
@@ -171,7 +171,7 @@ function PRsPageInner({ active }: { active: boolean }) {
     error,
     refresh,
     reader,
-  } = usePrs();
+  } = usePrsList();
   // No machine: `direct` shows the account's read-only list, `none` an empty state.
   const direct = reader.kind === "direct";
   const noMachine = reader.kind !== "machine";

@@ -565,11 +565,12 @@ export function buildWorkTabGroupModel(args: {
     ?? effectiveSessionFilingBuckets(args.sessions, nowMs);
 
   if (args.organization === "by-lane") {
+    const laneById = new Map(args.lanes.map((lane) => [lane.id, lane] as const));
     const laneOrder = new Map(sortLanesForTabs(args.lanes).map((lane, index) => [lane.id, index] as const));
     const laneGroups = new Map<string, { id: string; label: string; kind: WorkTabGroupKind; sessions: TerminalSessionSummary[] }>();
 
     for (const session of orderedSessions) {
-      const lane = args.lanes.find((entry) => entry.id === session.laneId);
+      const lane = laneById.get(session.laneId);
       const groupId = `lane:${session.laneId}`;
       const group = laneGroups.get(groupId) ?? {
         id: groupId,
@@ -591,7 +592,7 @@ export function buildWorkTabGroupModel(args: {
     const visibleSessions: TerminalSessionSummary[] = [];
     const finalGroups = groups.map((group) => {
       const laneId = group.id.startsWith("lane:") ? group.id.slice("lane:".length) : null;
-      const lane = laneId ? args.lanes.find((l) => l.id === laneId) : null;
+      const lane = laneId ? laneById.get(laneId) ?? null : null;
       const collapsed = collapseSet.has(group.id);
 
       const customOrder = laneId ? laneOrderMap[laneId] : undefined;
@@ -2832,6 +2833,11 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // this project. On remount or warm cache hydration, `sessions` can briefly
     // reflect the previous project — pruning then drops the destination tabs.
     if (pendingProjectSwitchRef.current != null) return;
+    // Record every session already observed for this project before gating on
+    // the local authoritative fetch, so a foreign session that arrived first
+    // and later leaves is not misclassified as an unseen row in its grace window.
+    const seen = seenSessionIdsRef.current;
+    for (const sessionId of sessionsById.keys()) seen.add(sessionId);
     if (!hasAuthoritativeSessionsRef.current) return;
     // Open Work tabs are the cross-machine union, not just the active
     // project's refresh result. A foreign chat can stay open while the local
@@ -2850,8 +2856,6 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     for (const sessionId of knownLaunchSessionIds) {
       validIds.add(sessionId);
     }
-    const seen = seenSessionIdsRef.current;
-    for (const sessionId of sessionsById.keys()) seen.add(sessionId);
 
     setProjectViewState((prev) => {
       if (!unseenOpenRowGraceOver) {
