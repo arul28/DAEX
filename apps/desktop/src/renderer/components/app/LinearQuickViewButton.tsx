@@ -248,8 +248,10 @@ export function LinearQuickViewButton({
   // issue sheet). Disconnected: the pane would only say so, so go straight to
   // the place that fixes it.
   const handlePaneOpenRequest = useCallback(() => {
-    // A connection confirmed in the last minute opens the pane at once.
+    // A connection confirmed in the last minute opens the pane at once; a
+    // remembered "not connected" is asked again before it sends to Settings.
     void loadVisibility()
+      .then((cachedVisible) => cachedVisible || loadVisibility({ force: true }))
       .then((nextVisible) => {
         setVisible(nextVisible);
         if (nextVisible) {

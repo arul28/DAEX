@@ -104,12 +104,27 @@ export function cachedLinearBrowserIssues(): NormalizedLinearIssue[] {
   return [...byId.values()];
 }
 
-// A new issue may belong in any list read before it: those lists still paint at
-// once, and are read again the next time they show.
+// A new issue may belong in any list read before it: a first page it surely
+// belongs in holds it at once, so a list painted from the cache never drops it
+// until Linear answers. Every list is read again the next time it shows.
 subscribeIssueCreated((event) => {
   if (event.provider !== "linear") return;
+  const { issue } = event;
   for (const entry of linearIssueBrowserCache.values()) {
-    for (const search of entry.searches.values()) search.fetchedAt = 0;
+    const viewerId = entry.quickView?.viewer?.id ?? null;
+    for (const [key, search] of entry.searches) {
+      search.fetchedAt = 0;
+      const result = search.result;
+      if (!result || result.issues.some((listed) => listed.id === issue.id)) continue;
+      // The cache key is the search's own args (`searchCacheKey`).
+      const args = JSON.parse(key) as CtoSearchLinearIssuesArgs;
+      if (args.after || issueMatchesSearch(issue, args, viewerId) !== true) continue;
+      search.result = {
+        ...result,
+        issues: [issue, ...result.issues],
+        totalCount: result.totalCount == null ? result.totalCount : result.totalCount + 1,
+      };
+    }
     entry.counts.clear();
   }
 });
