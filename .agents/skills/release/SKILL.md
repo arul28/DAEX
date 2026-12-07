@@ -252,7 +252,9 @@ Then bump the version in a small PR (`/quality`, `/test`, `/ship`): set every
 (the project's Debug, Release and Beta, which the app and widgets inherit,
 and the App Clip's own three). Betas after the stable build
 that new version on the separate DAEX Beta app, which never goes to App
-Review, so a version is always open for them.
+Review, so a version is always open for them. `scope.sh` does not count a
+change to the Xcode project that only sets `MARKETING_VERSION`, so the bump
+does not start another iOS release.
 
 ### 4. Desktop workflow (~30 min)
 

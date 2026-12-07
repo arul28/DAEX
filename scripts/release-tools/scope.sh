@@ -23,7 +23,17 @@ next_desktop="$(echo "${DESKTOP_LAST_TAG#v}" | awk -F. '{printf "v%d.%d.%d", $1,
 
 # iOS: files changed since the newest ios-v*-build* tag.
 IOS_LAST_TAG="$(git tag --list 'ios-v*-build*' --sort=-creatordate | head -n 1)"
-ios_changes="$(git diff --name-only "$IOS_LAST_TAG..origin/main" -- apps/ios | wc -l | tr -d ' ')"
+# A change to the Xcode project that only sets MARKETING_VERSION is the
+# version bump each stable makes after its build: bookkeeping, not a change
+# to ship, so it does not count.
+ios_files="$(git diff --name-only "$IOS_LAST_TAG..origin/main" -- apps/ios)"
+PBXPROJ=apps/ios/ADE.xcodeproj/project.pbxproj
+if grep -qxF "$PBXPROJ" <<< "$ios_files" \
+  && ! git diff -U0 "$IOS_LAST_TAG..origin/main" -- "$PBXPROJ" \
+    | grep -E '^[-+]' | grep -vE '^(\+\+\+|---) ' | grep -qv 'MARKETING_VERSION = '; then
+  ios_files="$(grep -vxF "$PBXPROJ" <<< "$ios_files")"
+fi
+ios_changes="$(grep -c . <<< "$ios_files")"
 
 echo "desktop: changed_files=$desktop_changes since=$DESKTOP_LAST_TAG next=$next_desktop"
 echo "ios:     changed_files=$ios_changes since=$IOS_LAST_TAG"
