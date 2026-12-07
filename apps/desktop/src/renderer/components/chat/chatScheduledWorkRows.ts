@@ -127,7 +127,7 @@ type TurnSegment = {
   quiet: boolean;
   /** Something in the turn failed: an error, or a tool that did not do what it was asked. */
   failed: boolean;
-  /** The agent wrote words in the turn (a `noReply` may follow a reply). */
+  /** The agent told the person something: words (a `noReply` may follow a reply) or a learned rule. */
   replied: boolean;
   /** The turn scheduled a one-shot wake-up or loop tick. */
   schedulesWake: boolean;
@@ -224,7 +224,7 @@ function splitTurnSegments(
     if (event.type === "user_message" && !event.metadata?.scheduledWake) segment.prompted = true;
     if (event.type === "user_message" && !isHostAuthoredMessage(event.metadata)) segment.personAuthored = true;
     if (event.type === "scheduled_wake_divider") segment.wakeDivider = true;
-    if (event.type === "text" && event.text.trim()) segment.replied = true;
+    if ((event.type === "text" && event.text.trim()) || event.type === "cto_learned") segment.replied = true;
     if (
       event.type === "error"
       || (event.type === "work_log_group" && event.entries.some((entry) => toolFailed(entry.status, entry.result)))
@@ -276,8 +276,9 @@ function toolFailed(status: string | undefined, result: unknown): boolean {
 /**
  * A turn DAEX started that completed telling the person nothing. A person's
  * message answered with a reaction is not one, nor a turn where the agent
- * replied in words before `noReply`, nor one where something failed: what
- * didn't work is news. iOS `ctoFoldQuietTurns`.
+ * replied in words before `noReply` or saved a learned rule (its Undo stays in
+ * reach), nor one where something failed: what didn't work is news. iOS
+ * `ctoFoldQuietTurns`.
  */
 function isQuietTurn(segment: TurnSegment): boolean {
   return segment.closed && segment.quiet && !segment.personAuthored && !segment.replied && !segment.failed;
