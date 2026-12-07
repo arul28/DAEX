@@ -1723,9 +1723,10 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   unsaved. Before the lane is made the brain puts
   back on disk, in the main folder, the tracked files a lane setup reads from
   the project root (`materializePrimaryPaths` of `laneSetupPrimaryPaths`: env
-  file sources, copied paths and setup scripts of every template and the lane
-  env config; a config with a compose file puts the whole repository back,
-  since compose builds from the folder it is in). A lane on an existing branch gets that
+  file sources and copied paths of every template and the lane env config; a
+  config with a compose file, a setup script file, or setup commands given the
+  main folder's path puts the whole repository back, since those read files no
+  config names). A lane on an existing branch gets that
   branch fetched first (`fetchCloneBranch`). A lane that starts from the
   default branch right after this boot cloned it skips the launch's Fetch
   stage (`ChatLaunchArgs.startFetched`, first attempt only); any other start,

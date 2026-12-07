@@ -281,11 +281,12 @@ export async function fetchCloneBranch(rootPath: string, branch: string, logger:
 
 /**
  * The project-root paths a lane setup reads (`laneEnvironmentService`): env
- * file sources, copied paths and the setup script files, for
- * `materializePrimaryPaths`, from every config that may run here. A compose
- * file runs from the project root with its build contexts and env files
- * beside it, wherever they are, so a config with one asks for the whole
- * repository (`.`).
+ * file sources and copied paths, for `materializePrimaryPaths`, from every
+ * config that may run here. Some setups read files no config names, so a
+ * config with one asks for the whole repository (`.`): a compose file (its
+ * build contexts and env files sit beside it), a setup script file (it can
+ * source the scripts beside it), and setup commands given the main folder's
+ * path (`injectPrimaryPath`, `$PRIMARY_WORKTREE_PATH`).
  */
 export function laneSetupPrimaryPaths(configs: ReadonlyArray<LaneEnvInitConfig | null | undefined>): string[] {
   const paths: string[] = [];
@@ -298,7 +299,9 @@ export function laneSetupPrimaryPaths(configs: ReadonlyArray<LaneEnvInitConfig |
     for (const entry of config.copyPaths ?? []) add(entry?.source);
     if (typeof config.docker?.composePath === "string" && config.docker.composePath.trim()) return ["."];
     const script = config.setupScript;
-    if (script) for (const key of ["scriptPath", "unixScriptPath", "macosScriptPath", "linuxScriptPath", "windowsScriptPath"] as const) add(script[key]);
+    if (script?.injectPrimaryPath === true) return ["."];
+    if (script && (["scriptPath", "unixScriptPath", "macosScriptPath", "linuxScriptPath", "windowsScriptPath"] as const)
+      .some((key) => typeof script[key] === "string" && script[key]!.trim())) return ["."];
   }
   return [...new Set(paths)];
 }
