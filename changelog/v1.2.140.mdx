@@ -1,0 +1,48 @@
+---
+title: "v1.2.140"
+description: "Release notes for DAEX v1.2.140, December 7, 2026"
+---
+
+DAEX 1.2.140 makes DAEX faster almost everywhere, starts DAEX Cloud lanes from a warm copy of your repository, makes approval cards safer, and fixes a freeze on Windows when you sign in to a provider.
+
+## New
+
+- DAEX Cloud keeps a private, cleaned warm copy of each repository after its first launch, so the next lanes in that repository start much faster (#3065).
+- DAEX keeps a spare lane ready in the background, so a new local lane opens almost at once, and a deleted lane gives its installed packages to the next one (#3059).
+- A Claude account with a verified pass can be turned on for your other computers without a new browser sign-in (#3060).
+- Cursor chats show the links that MCP servers ask you to open, the same as other providers (#2827).
+- The model picker shows who supplies a company's own Copilot models (#2828).
+
+## Improved
+
+- DAEX starts and quits faster, typing stays smooth while several chats stream, and new chats open sooner (#3055, #3074).
+- The brain does less work in the background: search, file watching, saved chat state, terminals, pull request checks and Claude resume use less CPU and disk (#3067, #3073).
+- Terminals, streaming code blocks and the Work, Lanes and PRs tabs redraw less, also when other computers are busy (#3072).
+- Large diffs open without freezing the app (#3068).
+- Remote computers, DAEX Cloud and daex.dev use less network and wake and reconnect faster (#3069, #3070, #3071).
+- DAEX Cloud chats open at once from a saved copy, also when the computer sleeps, and a sleeping computer no longer puts banners in your way (#3082).
+- After Start now, the lane setup card folds out of the way, and the chat keeps its model and state while setup finishes (#3081).
+- Question and plan cards close the moment you answer, and your answer comes back if the send fails (#3083).
+- DAEX Cloud lane setup runs at a lower priority, so the agent stays quick while packages install (#3079).
+- Custom MCP connectors pick their connection kind, offer Sign in, and show Connected only after a real test (#3054).
+- When subagents run out of Claude quota, DAEX says so once and shows where another account has room (#3060).
+- Copilot chats and terminals use the newest Copilot release, and Cursor terminals use the newest Cursor CLI (#2828, #2825).
+
+## Fixed
+
+- Approval cards now ask before Claude uses MCP tools and before PowerShell commands, and every card says what each answer allows (#3086).
+- Messages from other agents no longer wait behind a long command or a context compaction (#3057).
+- A command you move to the background stays yours when an agent's message also moves it (#3064).
+- Files picked with the paperclip button attach again (#3077).
+- A deleted chat that belongs to a parent chat now shows in Recently deleted, so you can get it back (#3076).
+- A closed or refused card in a scout chat leaves no stuck banner, and the CTO can cancel its own schedules (#3066).
+- DAEX Cloud warm copies clean up correctly in repositories that keep files in `.ade` (#3091, #3092).
+- DAEX Cloud computer images build again with the newest Git (#3075).
+
+## Windows
+
+- Signing in to a provider no longer freezes DAEX for seconds at a time (#3063).
+
+## iOS
+
+- Long chats scroll smoothly, and the app syncs and wakes DAEX Cloud computers with less waiting (#3068, #3071).
