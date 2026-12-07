@@ -684,7 +684,22 @@ export async function syncSnapshotCheckout(
 
   let fetched = await runFetch(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin", `+refs/heads/${defaultBranch}:refs/remotes/origin/${defaultBranch}`]);
   if (fetched.exitCode !== 0 && /couldn't find remote ref/i.test(String(fetched.stderr ?? ""))) {
-    fetched = await runFetch(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin"]);
+    // Default branch may have been renamed upstream: prune stale refs and re-resolve origin/HEAD.
+    const oldBranch = defaultBranch;
+    fetched = await runFetch(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--prune", "origin"]);
+    if (fetched.exitCode === 0) {
+      const setHead = await runFetch(["remote", "set-head", "origin", "-a"]);
+      const refreshedHead = setHead.exitCode === 0
+        ? await git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], { timeoutMs: 10_000 })
+        : null;
+      const nextBranch = refreshedHead && refreshedHead.exitCode === 0
+        ? refreshedHead.stdout.trim().replace(/^origin\//, "")
+        : "";
+      if (!nextBranch || nextBranch === oldBranch) {
+        return fail(`remote default branch "${oldBranch}" no longer exists`);
+      }
+      defaultBranch = nextBranch;
+    }
   }
   if (fetched.exitCode !== 0) {
     const err = redactGitOutput(String(fetched.stderr ?? "")).slice(-240) || `exit ${fetched.exitCode}`;
@@ -834,8 +849,11 @@ export function canSkipJsInstallForWarmSnapshot(worktreePath: string): boolean {
     };
     if (pkg.workspaces != null) return false;
     const scripts = pkg.scripts && typeof pkg.scripts === "object" ? pkg.scripts : null;
-    if (scripts && (typeof scripts.postinstall === "string" || typeof scripts.prepare === "string")) {
-      return false;
+    if (scripts) {
+      for (const key of ["preinstall", "install", "postinstall", "prepare"] as const) {
+        const val = scripts[key];
+        if (typeof val === "string" && val.trim().length > 0) return false;
+      }
     }
     return true;
   } catch {

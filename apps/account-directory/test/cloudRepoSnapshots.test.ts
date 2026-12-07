@@ -606,7 +606,9 @@ describe("Agent37 per-repo cloud snapshots", () => {
       fs.writeFileSync(path.join(repo, ".env"), "DATABASE_URL=postgres://secret\n");
       fs.writeFileSync(path.join(repo, ".git", "hooks", "post-checkout"), "#!/bin/sh\necho leaked\n", { mode: 0o755 });
       fs.mkdirSync(path.join(repo, ".ade", "worktrees", "lane1", "node_modules", "left-pad"), { recursive: true });
+      fs.writeFileSync(path.join(repo, ".ade", "worktrees", "lane1", "package-lock.json"), '{"lockfileVersion":3}\n');
       fs.writeFileSync(path.join(repo, ".ade", "worktrees", "lane1", "node_modules", "left-pad", "index.js"), "module.exports = 42;\n");
+      fs.writeFileSync(path.join(repo, ".ade", "worktrees", "lane1", "node_modules", "left-pad", ".env"), "SECRET_IN_PKG=leak\n");
 
       // Pre-check refusal when entrypoint lacks brain.snapshot-hold support (exit 4).
       fs.writeFileSync(entrypoint, "#!/bin/sh\n# old entrypoint without hold marker\n");
@@ -662,6 +664,7 @@ describe("Agent37 per-repo cloud snapshots", () => {
       expect(localCfg).toContain("daex.leanprimary=true");
 
       expect(fs.readFileSync(path.join(repo, "node_modules", "left-pad", "index.js"), "utf8")).toBe("module.exports = 42;\n");
+      expect(fs.existsSync(path.join(repo, "node_modules", "left-pad", ".env"))).toBe(false);
       expect(fs.readFileSync(path.join(home, ".npm", "_cacache", "content-v2", "cached-pkg"), "utf8")).toBe("ok-cache\n");
     },
   );

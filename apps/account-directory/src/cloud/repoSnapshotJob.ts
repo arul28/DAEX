@@ -55,6 +55,7 @@ export type SnapshotJobParams = {
   baseTemplateVersion: string;
   diskGb: number;
   hadPriorReady: boolean;
+  priorRevision: number;
 };
 
 type SnapshotJobFacts = {
@@ -67,6 +68,7 @@ type SnapshotJobFacts = {
   leanPrimary?: boolean;
   revision?: number;
   snapshotCreatedAt?: number;
+  publishedNewRevision?: boolean;
 };
 
 function paramsOf(job: JobRow): SnapshotJobParams | null {
@@ -91,6 +93,7 @@ function paramsOf(job: JobRow): SnapshotJobParams | null {
       baseTemplateVersion: typeof raw.baseTemplateVersion === "string" ? raw.baseTemplateVersion : "",
       diskGb: typeof raw.diskGb === "number" && Number.isFinite(raw.diskGb) && raw.diskGb > 0 ? Math.round(raw.diskGb) : 4,
       hadPriorReady: raw.hadPriorReady === true,
+      priorRevision: typeof raw.priorRevision === "number" && Number.isFinite(raw.priorRevision) && raw.priorRevision >= 0 ? Math.round(raw.priorRevision) : 0,
     };
   } catch {
     return null;
@@ -295,50 +298,75 @@ async function stepSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, params:
   const forkId = facts.forkId;
   if (!forkId) return { kind: "fail", error: "Temporary fork ID missing before snapshot.", code: "missing_fork" };
 
-  let created: Awaited<ReturnType<CloudProvider["snapshotInstance"]>> | null = null;
-  let snapshotErr: unknown = null;
-  let abortedDeleted = false;
-  try {
-    // Re-check row right before publishing a template on Agent 37 so a concurrent DELETE cannot orphan a new template.
-    const current = await env.DB.prepare("select status, build_job_id from cloud_repo_snapshots where id = ? and user_id = ?")
-      .bind(params.snapshotId, job.user_id).first<{ status: string; build_job_id: string | null }>();
-    if (!current || current.status === "deleting" || current.build_job_id !== job.job_id) {
-      abortedDeleted = true;
-    } else {
-      created = await ctx.provider.snapshotInstance(forkId, {
-        name: params.snapshotName,
-        description: `DAEX warm repo snapshot (${params.baseTemplateVersion})`,
-      });
-    }
-  } catch (error) {
-    snapshotErr = error;
-  } finally {
-    // Lab 1 proved deleting the temporary fork 0.3s after snapshot 201 succeeds cleanly.
-    const deleted = await deleteTemporaryFork(ctx.provider, forkId, {
-      snapshotId: params.snapshotId,
-      reason: abortedDeleted ? "aborted_deleted" : snapshotErr ? "snapshot_failed" : "snapshot_created",
-    });
+  const current = await env.DB.prepare("select status, revision, build_job_id from cloud_repo_snapshots where id = ? and user_id = ?")
+    .bind(params.snapshotId, job.user_id).first<{ status: string; revision: number; build_job_id: string | null }>();
+
+  const cleanupFork = async (reason: string): Promise<boolean> => {
+    const deleted = await deleteTemporaryFork(ctx.provider, forkId, { snapshotId: params.snapshotId, reason });
     if (deleted) {
       await env.DB.prepare("update cloud_repo_snapshots set fork_instance_id = null, updated_at = ? where id = ? and user_id = ?")
         .bind(ctx.now, params.snapshotId, job.user_id).run();
     }
-  }
+    return deleted;
+  };
 
-  if (abortedDeleted) {
+  if (!current || current.status === "deleting" || current.build_job_id !== job.job_id) {
+    await cleanupFork("aborted_deleted");
     return { kind: "end", patch: { state: "done", message: "Snapshot was deleted before publish; temporary fork cleaned up." } };
   }
 
-  if (snapshotErr || !created) {
-    const message = snapshotErr instanceof Error ? snapshotErr.message.slice(0, 200) : "Snapshot API call failed.";
+  // Idempotent retry: if a previous attempt already published and saved the new revision before dying,
+  // clean up any remaining fork and resume polling without calling snapshotInstance on a deleted fork.
+  if (current.revision > params.priorRevision && (current.status === "saving" || current.status === "ready")) {
+    await cleanupFork("snapshot_retry_resumed");
+    if (current.status === "ready") {
+      return { kind: "end", patch: { state: "done", message: "Warm repo snapshot ready." } };
+    }
+    return {
+      kind: "next",
+      step: "poll",
+      patch: {
+        message: "Finalizing warm repo snapshot…",
+        facts_json: withFacts(job, { revision: current.revision, snapshotCreatedAt: facts.snapshotCreatedAt ?? ctx.now, publishedNewRevision: true }),
+      },
+      delayMs: SNAPSHOT_POLL_DELAY_MS,
+    };
+  }
+
+  let created: Awaited<ReturnType<CloudProvider["snapshotInstance"]>>;
+  try {
+    created = await ctx.provider.snapshotInstance(forkId, {
+      name: params.snapshotName,
+      description: `DAEX warm repo snapshot (${params.baseTemplateVersion})`,
+    });
+  } catch (error) {
+    await cleanupFork("snapshot_failed");
+    const message = error instanceof Error ? error.message.slice(0, 200) : "Snapshot API call failed.";
     reportCloudFailure("cloud.repo_snapshot_create_failed", { snapshotId: params.snapshotId, error: message });
     return { kind: "fail", error: message, code: "snapshot_create_failed" };
   }
 
+  // Post-publish deletion guard: if the snapshot was deleted while snapshotInstance was in flight,
+  // immediately delete the newly published template and the fork so nothing is orphaned on Agent 37.
+  const afterPublish = await env.DB.prepare("select status, build_job_id from cloud_repo_snapshots where id = ? and user_id = ?")
+    .bind(params.snapshotId, job.user_id).first<{ status: string; build_job_id: string | null }>();
+  if (!afterPublish || afterPublish.status === "deleting" || afterPublish.build_job_id !== job.job_id) {
+    await ctx.provider.deleteTemplate(params.snapshotName).catch((error) => {
+      logCloud("cloud.repo_snapshot_raced_delete_failed", {
+        snapshotId: params.snapshotId,
+        error: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
+      });
+    });
+    await cleanupFork("aborted_deleted_after_publish");
+    return { kind: "end", patch: { state: "done", message: "Snapshot was deleted during publish; template and fork cleaned up." } };
+  }
+
   const nextRegion = facts.forkRegion || params.region || "";
   const nextDiskGb = facts.forkDiskGb ?? params.diskGb;
-  const nextRevision = created.revision ?? 1;
+  const nextRevision = created.revision ?? Math.max(1, params.priorRevision + 1);
   const nextStatus = created.status === "ready" ? "ready" : "saving";
 
+  // Persist snapshot state BEFORE deleting the temporary fork so a crash or retry cannot lose the created template.
   await env.DB.prepare(`
     update cloud_repo_snapshots
     set status = ?,
@@ -358,6 +386,7 @@ async function stepSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, params:
               and o.setup_fingerprint = cloud_repo_snapshots.setup_fingerprint
               and o.instance_type = cloud_repo_snapshots.instance_type
               and o.region = ?
+              and o.channel = cloud_repo_snapshots.channel
               and o.id <> cloud_repo_snapshots.id
           ) then ?
           else region
@@ -365,7 +394,7 @@ async function stepSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, params:
         build_job_id = case when ? = 'ready' then null else build_job_id end,
         error = null,
         updated_at = ?
-    where id = ? and user_id = ?
+    where id = ? and user_id = ? and status <> 'deleting'
   `).bind(
     nextStatus,
     nextRevision,
@@ -385,11 +414,14 @@ async function stepSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, params:
     job.user_id,
   ).run();
 
+  // Lab 1 proved deleting the temporary fork 0.3s after snapshot 201 succeeds cleanly.
+  const forkDeleted = await cleanupFork("snapshot_created");
+
   logCloud("cloud.repo_snapshot_created", {
     snapshotId: params.snapshotId,
     status: nextStatus,
     revision: nextRevision,
-    forkDeleted: true,
+    forkDeleted,
   });
 
   if (nextStatus === "ready") {
@@ -400,7 +432,7 @@ async function stepSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, params:
     step: "poll",
     patch: {
       message: "Finalizing warm repo snapshot…",
-      facts_json: withFacts(job, { revision: nextRevision, snapshotCreatedAt: ctx.now }),
+      facts_json: withFacts(job, { revision: nextRevision, snapshotCreatedAt: ctx.now, publishedNewRevision: true }),
     },
     delayMs: SNAPSHOT_POLL_DELAY_MS,
   };
@@ -479,8 +511,10 @@ async function undoRepoSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, why
   }
 
   if (row && row.status !== "deleting") {
-    // If refreshing an already-ready snapshot, preserve its ready state and untouched metadata!
-    if (params.hadPriorReady) {
+    // Only preserve `ready` when the failure happened BEFORE stepSnapshot published a new revision.
+    // Once a refresh has overwritten the row with `status = 'saving'` (rev N+1), a poll failure must
+    // mark the snapshot `failed` rather than handing out an unfinished revision as warm!
+    if (params.hadPriorReady && !facts.publishedNewRevision && row.status === "ready") {
       await env.DB.prepare(`
         update cloud_repo_snapshots
         set status = 'ready', fork_instance_id = null, build_job_id = null, updated_at = ?

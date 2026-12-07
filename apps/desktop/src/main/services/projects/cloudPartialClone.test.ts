@@ -190,6 +190,8 @@ describe.skipIf(process.platform === "win32")("a DAEX Cloud lane's clone", () =>
     expect(wasWorktreeSeededFromSnapshot(worktree)).toBe(true);
     expect(fs.readFileSync(path.join(worktree, "node_modules", "pkg", "index.js"), "utf8")).toBe("module.exports = 'warm';\n");
     expect(canSkipJsInstallForWarmSnapshot(worktree)).toBe(true);
+    fs.writeFileSync(path.join(worktree, "package.json"), '{"name":"demo","scripts":{"preinstall":"node gen.js"}}\n');
+    expect(canSkipJsInstallForWarmSnapshot(worktree)).toBe(false);
     fs.writeFileSync(path.join(worktree, "package.json"), '{"name":"mono","workspaces":["packages/*"]}\n');
     expect(canSkipJsInstallForWarmSnapshot(worktree)).toBe(false);
 

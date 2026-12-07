@@ -163,9 +163,10 @@ export async function generateOpaqueSnapshotName(
   setupFingerprint: string,
   instanceType: "default" | "vm",
   region: string,
+  channel: CloudUpdateChannel = "stable",
 ): Promise<string> {
   const nonce = crypto.randomUUID();
-  const digest = await sha256Hex(`ade-repo-snap:v1:${cloudEnvironmentOf(env)}:${userId}:${repoKey}:${setupFingerprint}:${instanceType}:${region}:${nonce}`);
+  const digest = await sha256Hex(`ade-repo-snap:v1:${cloudEnvironmentOf(env)}:${userId}:${repoKey}:${setupFingerprint}:${instanceType}:${region}:${channel}:${nonce}`);
   return `ade-rs-${digest.slice(0, 24)}`;
 }
 
@@ -281,6 +282,15 @@ async function deleteSnapshotTemplateAndRow(
         error: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
       });
     });
+    // If a worker currently holds an active lease on this job, keep the `deleting` row until the
+    // lease finishes so an in-flight `snapshotInstance` cannot publish after row removal and orphan
+    // a template on Agent 37 (stepSnapshot's post-publish check + sweepRepoSnapshots finish cleanup).
+    const activeJob = await env.DB.prepare(
+      "select state, step from cloud_jobs where job_id = ? and state not in ('done', 'failed', 'cancelled') and lease_until is not null and lease_until > ?",
+    ).bind(row.build_job_id, now).first<{ state: string; step: string }>();
+    if (activeJob) {
+      return { deleted: false, error: new Error(`build_in_progress:${activeJob.step}`) };
+    }
   }
   if (!provider) return { deleted: false, error: new Error("no_provider_key") };
 
@@ -383,21 +393,22 @@ export async function enqueueRepoSnapshotBuild(
   }
 
   // When region isn't known up front (e.g. launch completion / brain refresh), match any existing row
-  // for this (user, repo, setup, instance_type) so we refresh rev N -> rev N+1 instead of duplicating!
+  // for this (user, repo, setup, instance_type, channel) so we refresh rev N -> rev N+1 without
+  // overwriting another channel's warm snapshot.
   const existing = requestedRegion
     ? await env.DB.prepare(`
         select * from cloud_repo_snapshots
-        where user_id = ? and repo_key = ? and setup_fingerprint = ? and instance_type = ? and region = ?
+        where user_id = ? and repo_key = ? and setup_fingerprint = ? and instance_type = ? and region = ? and channel = ?
           and status <> 'deleting'
         limit 1
-      `).bind(userId, repoKey, setupFingerprint, instanceType, requestedRegion).first<RepoSnapshotRow>()
+      `).bind(userId, repoKey, setupFingerprint, instanceType, requestedRegion, channel).first<RepoSnapshotRow>()
     : await env.DB.prepare(`
         select * from cloud_repo_snapshots
-        where user_id = ? and repo_key = ? and setup_fingerprint = ? and instance_type = ?
+        where user_id = ? and repo_key = ? and setup_fingerprint = ? and instance_type = ? and channel = ?
           and status <> 'deleting'
         order by case when status = 'ready' then 0 else 1 end, last_used_at desc
         limit 1
-      `).bind(userId, repoKey, setupFingerprint, instanceType).first<RepoSnapshotRow>();
+      `).bind(userId, repoKey, setupFingerprint, instanceType, channel).first<RepoSnapshotRow>();
 
   if (existing) {
     if (existing.build_job_id || existing.status === "building" || existing.status === "saving") {
@@ -434,7 +445,7 @@ export async function enqueueRepoSnapshotBuild(
     }
   } else {
     snapshotId = crypto.randomUUID();
-    snapshotName = await generateOpaqueSnapshotName(env, userId, repoKey, setupFingerprint, instanceType, effectiveRegion);
+    snapshotName = await generateOpaqueSnapshotName(env, userId, repoKey, setupFingerprint, instanceType, effectiveRegion, channel);
     try {
       await env.DB.prepare(`
         insert into cloud_repo_snapshots (
@@ -480,6 +491,7 @@ export async function enqueueRepoSnapshotBuild(
     baseTemplateVersion,
     diskGb,
     hadPriorReady,
+    priorRevision: existing?.revision ?? 0,
   };
 
   await env.DB.prepare(`
@@ -622,9 +634,10 @@ export async function sweepRepoSnapshots(
   }
 
   // 2. Stuck `building` rows (or stale `build_job_id` on `ready` rows) whose job ended/expired.
+  // Never touch `saving` rows here — step 3 reconciles them against Agent 37's template status.
   const stuckBuilding = (await env.DB.prepare(`
     select id, user_id, revision, status from cloud_repo_snapshots s
-    where (s.status = 'building' or s.build_job_id is not null) and s.updated_at < ?
+    where (s.status = 'building' or (s.status = 'ready' and s.build_job_id is not null)) and s.updated_at < ?
       and not exists (
         select 1 from cloud_jobs j
         where j.job_id = s.build_job_id and j.state not in ('done', 'failed', 'cancelled')
@@ -632,7 +645,7 @@ export async function sweepRepoSnapshots(
     limit ?
   `).bind(now - STUCK_BUILDING_MAX_AGE_MS, SWEEP_BATCH_LIMIT).all<{ id: string; user_id: string; revision: number; status: string }>()).results ?? [];
   for (const row of stuckBuilding) {
-    const nextStatus = row.revision > 0 ? "ready" : "failed";
+    const nextStatus = row.status === "ready" ? "ready" : "failed";
     await env.DB.prepare(`
       update cloud_repo_snapshots
       set status = ?, build_job_id = null, error = case when ? = 'failed' then 'Snapshot build timed out.' else error end, updated_at = ?

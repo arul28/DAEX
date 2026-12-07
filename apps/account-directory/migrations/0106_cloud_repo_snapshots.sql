@@ -1,5 +1,5 @@
 -- Per-repo warm snapshots on Agent 37, strictly scoped to each account.
--- Server resolves (user_id, repo_key, setup_fingerprint, instance_type, region)
+-- Server resolves (user_id, repo_key, setup_fingerprint, instance_type, region, channel)
 -- to an opaque server-generated snapshot_name; clients never supply a template name.
 create table if not exists cloud_repo_snapshots (
   id text primary key,
@@ -25,7 +25,7 @@ create table if not exists cloud_repo_snapshots (
   last_used_at integer not null,
   created_at integer not null,
   updated_at integer not null,
-  unique (user_id, repo_key, setup_fingerprint, instance_type, region)
+  unique (user_id, repo_key, setup_fingerprint, instance_type, region, channel)
 );
 
 create index if not exists idx_cloud_repo_snapshots_user
