@@ -29,6 +29,7 @@ import {
 import {
   SNAPSHOT_GATE_OK_MARKER,
   SNAPSHOT_HOLD_MARKER,
+  buildSnapshotNodeProcessCleanupSnippet,
   buildSnapshotScrubScript,
   parseSnapshotScrubResult,
 } from "../src/cloud/repoSnapshotScrub";
@@ -696,6 +697,56 @@ describe("Agent37 per-repo cloud snapshots", () => {
       expect(fs.readFileSync(path.join(repo, "node_modules", "left-pad", "index.js"), "utf8")).toBe("module.exports = 42;\n");
       expect(fs.existsSync(path.join(repo, "node_modules", "left-pad", ".env"))).toBe(false);
       expect(fs.readFileSync(path.join(home, ".npm", "_cacache", "content-v2", "cached-pkg"), "utf8")).toBe("ok-cache\n");
+
+      // Full production scrub script must parse cleanly under POSIX /bin/sh and its
+      // node-process cleanup snippet must preserve ancestors + Agent 37 runners while
+      // still killing project services whose paths contain substrings like "martini".
+      const prodScript = buildSnapshotScrubScript();
+      execFileSync("/bin/sh", ["-n", "-c", prodScript], { encoding: "utf8" });
+
+      const fakeProc = path.join(root, "fakeproc");
+      const fakeBin = path.join(root, "fakebin");
+      const killLog = path.join(root, "killed.log");
+      fs.mkdirSync(fakeBin, { recursive: true });
+      const writeProc = (pid: number, ppid: number, argv: string[]) => {
+        const dir = path.join(fakeProc, String(pid));
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, "status"), `Name:\tproc${pid}\nPPid:\t${ppid}\n`);
+        fs.writeFileSync(path.join(dir, "cmdline"), `${argv.join("\0")}\0`);
+      };
+      // Synthetic process tree: 1 -> 200 (grandparent wrapper) -> 201 (parent timeout) -> $$ (shell).
+      // Plus: 300 (ade-entrypoint), 301 (agent37-init), 302 (/.agent37/bin/agent37-init),
+      //       400 (project service in /Projects/martini — MUST be killed), 401 (brain child — MUST be killed),
+      //       999 (exited PID with no /proc entry — MUST skip with 0 stderr).
+      writeProc(1, 0, ["tini", "--", "/usr/local/bin/ade-entrypoint.sh"]);
+      writeProc(200, 1, ["custom-wrapper"]);
+      writeProc(201, 200, ["timeout", "-k", "5", "900", "sh"]);
+      writeProc(300, 1, ["/bin/sh", "/usr/local/bin/ade-entrypoint.sh"]);
+      writeProc(301, 2, ["agent37-init"]);
+      writeProc(302, 0, ["/.agent37/bin/agent37-init", "run", "--", "sh"]);
+      writeProc(400, 1, ["node", "/home/node/Projects/martini/server.js"]);
+      writeProc(401, 1, ["/opt/ade-tools/opencode", "serve"]);
+      fs.writeFileSync(
+        path.join(fakeBin, "pgrep"),
+        "#!/bin/sh\nprintf '1\\n200\\n201\\n300\\n301\\n302\\n400\\n401\\n999\\n'\n",
+        { mode: 0o755 },
+      );
+      const cleanupLines = buildSnapshotNodeProcessCleanupSnippet(fakeProc);
+      const harnessScript = [
+        "#!/bin/sh",
+        "set -u",
+        `PATH=${JSON.stringify(fakeBin)}:"$PATH"`,
+        'say() { echo "scrub: $*"; }',
+        `kill() { printf '%s\\n' "$2" >> ${JSON.stringify(killLog)}; return 0; }`,
+        // Point $$'s synthetic /proc status at PPid: 201 so the ancestor walk traverses $$ -> 201 -> 200 -> 1.
+        `mkdir -p ${JSON.stringify(fakeProc)}/"$$" && printf 'Name:\\tsh\\nPPid:\\t201\\n' > ${JSON.stringify(fakeProc)}/"$$"/status`,
+        ...cleanupLines,
+      ].join("\n");
+      const cleanupRun = execFileSync("/bin/sh", ["-c", harnessScript], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      expect(cleanupRun).toContain("killed 400");
+      expect(cleanupRun).toContain("killed 401");
+      const killedPids = fs.readFileSync(killLog, "utf8").trim().split("\n").filter(Boolean);
+      expect(killedPids).toEqual(["400", "401"]);
     },
   );
 
