@@ -281,9 +281,10 @@ Lanes
   stand in). --project-root <dir>, before or after the subcommand, names
   another one; then the shell's DAEX_LANE_ID and DAEX_WORKSPACE_ROOT are ignored.
 
-  "lanes create" pushes the new branch to origin with upstream tracking right
-  away (best effort; the lane still works locally if the push fails), so the
-  branch is ready for a PR.
+  "lanes create" pushes the new branch to origin with upstream tracking in the
+  background once the lane is made (best effort; a one-shot headless run waits
+  only a few seconds for it, and the lane still works locally if the push does
+  not land). "prs create" pushes the branch itself.
 
   Branch patterns: {slug} (the lane name, required once), {user} (git user.name),
   and your own {variables} (lower-case letters, digits, - and _). Each variable
