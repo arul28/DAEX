@@ -479,6 +479,7 @@ import {
   isPendingInputClosing,
   peekClosingPendingInputs,
   pruneRestoredPendingInputDrafts,
+  settleCardAnswersFromHistory,
   recordClosingPendingInputFailure,
   restoredPendingInputDraft,
   shouldOptimisticallyClosePendingInput,
@@ -18662,6 +18663,14 @@ export function AgentChatPane({
     approvalErrorRef.current = null;
     setError((current) => (current === stale.message ? null : current));
   }, [cardIsOpen, openPendingInputsBySession]);
+  // An answer whose turn ended while this pane was not listening (the person
+  // left the chat) settles from the loaded events, so its receipt shows the
+  // outcome. Free when no answer is in flight.
+  useEffect(() => {
+    for (const [sessionId, events] of Object.entries(eventsBySession)) {
+      settleCardAnswersFromHistory(sessionId, events);
+    }
+  }, [eventsBySession]);
   const [inlineApprovalError, setInlineApprovalError] = useState<{ sessionId: string; itemId: string; message: string } | null>(null);
   const approvalActionsInFlightRef = useRef(new Map<string, "new_chat" | null>());
   /** The card whose "Implement in a new chat" is still starting; drives its spinner. */

@@ -54,6 +54,7 @@ import { isWebClientMode } from "../../lib/webClientMode";
 import {
   ADE_OPEN_BUILT_IN_BROWSER_EVENT,
   navigateUrlInAdeBrowser,
+  openExternalUrl,
   type OpenBuiltInBrowserDetail,
 } from "../../lib/openExternal";
 import { useAppStore } from "../../state/appStore";
@@ -292,7 +293,16 @@ export function PersonalChatsPage({
       const event = rawEvent as CustomEvent<OpenBuiltInBrowserDetail>;
       if (!event.detail?.url || isWebClientMode()) return;
       event.preventDefault();
-      if (hasContentRef.current || (toolPanelRef.current !== "browser" && browserTabOpenRef.current)) {
+      const toBrowserTab = hasContentRef.current || (toolPanelRef.current !== "browser" && browserTabOpenRef.current);
+      if (toBrowserTab && event.detail.keepChatVisible) {
+        // A card's link (an agent's sign-in) must not take the person off the
+        // chat waiting for them, and the Browser tab would: the system browser
+        // opens it, as it does off Work. (A remote chat's loopback link never
+        // asks for this; see `openUrlInAdeBrowser`.)
+        openExternalUrl(event.detail.url);
+        return;
+      }
+      if (toBrowserTab) {
         // The page moves to the Browser tab, so a failure is a toast: this
         // page's banner is not on screen there.
         openUrlInBrowserTab(

@@ -1,4 +1,4 @@
-import type { AgentChatApprovalDecision, PendingInputRequest } from "../../../shared/types";
+import type { AgentChatApprovalDecision, AgentChatEventEnvelope, PendingInputRequest } from "../../../shared/types";
 import {
   ownQuestionValue,
   QUESTION_SKIPPED_FOR_REPLY_ANSWER,
@@ -301,6 +301,35 @@ export function noteCardAnswerChatEvent(sessionId: string, eventType: string): v
       ...(firstEvent ? { firstEventAtMs: nowMs(), firstEventType: eventType } : {}),
       turnEnded: entry.turnEnded || turnEnded,
     });
+  }
+  if (answers) publish({ ...snapshot, answers });
+}
+
+/**
+ * Settles answers whose turn already ended in the chat's loaded events: a
+ * `done` after the card's `pending_input_resolved` receipt. The live feed
+ * (`noteCardAnswerChatEvent`) only hears a chat while its pane listens, so a
+ * person who left before the turn ended comes back to the saved outcome, not
+ * a receipt stuck on Sent or continuing. Read by order, not clocks.
+ */
+export function settleCardAnswersFromHistory(sessionId: string, events: readonly AgentChatEventEnvelope[]): void {
+  if (!snapshot.answers.size) return;
+  let answers: Map<string, CardAnswerEntry> | null = null;
+  for (const [key, entry] of snapshot.answers) {
+    if (entry.sessionId !== sessionId) continue;
+    let turnEndedAfter = false;
+    let receiptFound = false;
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index]!.event;
+      if (event.type === "done") turnEndedAfter = true;
+      else if (event.type === "pending_input_resolved" && event.itemId === entry.itemId) {
+        receiptFound = true;
+        break;
+      }
+    }
+    if (!receiptFound || !turnEndedAfter) continue;
+    answers ??= new Map(snapshot.answers);
+    answers.delete(key);
   }
   if (answers) publish({ ...snapshot, answers });
 }
