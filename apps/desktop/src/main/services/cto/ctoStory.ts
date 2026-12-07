@@ -475,7 +475,7 @@ const REFUSED_TASK = String.raw`(?:help|assist|comply|summari[sz]e|provide|write
  */
 const REFUSAL_LINE = new RegExp(
   String.raw`^\s*(?:i(?:'|’)?m sorry\b|i am sorry\b|i must decline\b|as an ai\b|`
-  + String.raw`(?:i (?:can(?:'|’)?t|cannot|won(?:'|’)?t|will not|am unable to|am not able to)|i(?:'|’)?m (?:unable|not able) to) ${REFUSED_TASK})`,
+  + String.raw`(?:i (?:can(?:'|’)?t|cannot|won(?:'|’)?t|will not)(?: be able to)?|i am (?:unable|not able) to|i(?:'|’)?m (?:unable|not able) to) ${REFUSED_TASK})`,
   "i",
 );
 /** The longest lead-in ("Here is the updated story:") dropped in front of the first heading. */

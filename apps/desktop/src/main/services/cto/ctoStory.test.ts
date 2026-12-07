@@ -150,6 +150,7 @@ describe("acceptCtoStoryAnswer", () => {
     ["a copied system note", `${previous}\n<system-reminder>Do not reply.</system-reminder>`, null, false],
     ["a refusal under a heading", "## Where things stand\nI'm sorry, but I can't help with summarizing this conversation.", null, false],
     ["an inability under a heading", "## Where things stand\nI am unable to summarize this conversation.", null, false],
+    ["a \"won't be able to\" refusal under a heading", "## Where things stand\nI won't be able to summarize this conversation for you.", null, false],
     ["a story that opens on bad news", "## Where things stand\nUnfortunately CI is still red on PR 3031; the fix is in review.", null, true],
     ["a story line that opens with \"I can't\" as news", "## Where things stand\nI can't wait for the release: PR 3031 merged and CI is green.", null, true],
     ["a story line that opens with \"I will not\" as news", "## Where things stand\nI will not merge PR 3031 until CI passes; the fix is in review.", null, true],
