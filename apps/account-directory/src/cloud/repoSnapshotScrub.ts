@@ -57,6 +57,40 @@ function shellQuote(value: string): string {
 }
 
 /**
+ * Generates the POSIX `sh` snippet that terminates leftover `node`-user processes
+ * while preserving PID 1, the running shell's ancestor chain, Agent 37 exec wrappers,
+ * and `ade-entrypoint.sh`. Exported for direct behavioral testing against synthetic `/proc`.
+ */
+export function buildSnapshotNodeProcessCleanupSnippet(procRoot = "/proc"): string[] {
+  const proc = shellQuote(procRoot);
+  return [
+    "# Preserve PID 1, our own shell, every ancestor up to PID 1, and Agent 37 / entrypoint runners.",
+    `PROC_ROOT=${proc}`,
+    'KEEP_PIDS=" 1 $$ "',
+    '_cur="$$"; _depth=0',
+    'while [ -n "$_cur" ] && [ "$_cur" -gt 1 ] 2>/dev/null && [ "$_depth" -lt 32 ]; do',
+    "  _depth=$((_depth + 1))",
+    '  _pp=$(awk \'/^PPid:/ { print $2; exit }\' "$PROC_ROOT/$_cur/status" 2>/dev/null || true)',
+    '  [ -n "$_pp" ] || break',
+    '  case "$KEEP_PIDS" in *" $_pp "*) break;; esac',
+    '  KEEP_PIDS="${KEEP_PIDS}${_pp} "',
+    '  _cur="$_pp"',
+    "done",
+    '[ -n "${PPID:-}" ] && case "$KEEP_PIDS" in *" $PPID "*) ;; *) KEEP_PIDS="${KEEP_PIDS}${PPID} ";; esac',
+    "for p in $(pgrep -u node 2>/dev/null || true); do",
+    '  case "$KEEP_PIDS" in *" $p "*) continue;; esac',
+    '  [ -r "$PROC_ROOT/$p/cmdline" ] || continue',
+    '  c=$(cat "$PROC_ROOT/$p/cmdline" 2>/dev/null | tr \'\\0\' \' \' || true)',
+    '  exe=${c%% *}; exe_base=${exe##*/}',
+    '  case "$exe_base" in tini|agent37-init|sshd) continue;; esac',
+    '  case "$exe" in /.agent37/*) continue;; esac',
+    '  case "$c" in ""|*"/ade-entrypoint.sh"*|"sleep "[0-9]*|*"__a37c="*|*"scrub: "*) continue;; esac',
+    '  kill -KILL "$p" 2>/dev/null && say "killed $p $c"',
+    "done",
+  ];
+}
+
+/**
  * Generates the POSIX `sh` scrub script for a temporary snapshot fork.
  * Production callers pass no overrides (defaults: `/home/node`,
  * `/usr/local/bin/ade-entrypoint.sh`, 12 s gate wait, full system layer scrub).
@@ -118,25 +152,7 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
           "for p in $(pgrep -f -- '[-]-role cto serve' 2>/dev/null || true); do kill -TERM \"$p\" 2>/dev/null || true; done",
           "i=0; while pgrep -f -- '[-]-role cto serve' >/dev/null 2>&1 && [ $i -lt 20 ]; do sleep 0.5; i=$((i+1)); done",
           "for p in $(pgrep -f -- '[-]-role cto serve' 2>/dev/null || true); do kill -KILL \"$p\" 2>/dev/null || true; done",
-          "# Preserve PID 1, our own shell, every ancestor up to PID 1, and Agent 37 / entrypoint runners.",
-          'KEEP_PIDS=" 1 $$ "',
-          '_cur="$$"; _depth=0',
-          'while [ -n "$_cur" ] && [ "$_cur" -gt 1 ] 2>/dev/null && [ "$_depth" -lt 32 ]; do',
-          "  _depth=$((_depth + 1))",
-          '  _pp=$(awk \'/^PPid:/ { print $2; exit }\' "/proc/$_cur/status" 2>/dev/null || true)',
-          '  [ -n "$_pp" ] || break',
-          '  case "$KEEP_PIDS" in *" $_pp "*) break;; esac',
-          '  KEEP_PIDS="${KEEP_PIDS}${_pp} "',
-          '  _cur="$_pp"',
-          "done",
-          '[ -n "${PPID:-}" ] && case "$KEEP_PIDS" in *" $PPID "*) ;; *) KEEP_PIDS="${KEEP_PIDS}${PPID} ";; esac',
-          "for p in $(pgrep -u node 2>/dev/null || true); do",
-          '  case "$KEEP_PIDS" in *" $p "*) continue;; esac',
-          '  [ -r "/proc/$p/cmdline" ] || continue',
-          '  c=$(cat "/proc/$p/cmdline" 2>/dev/null | tr \'\\0\' \' \' || true)',
-          '  case "$c" in ""|*ade-entrypoint.sh*|*agent37*|*tini*|*sshd*|*"sleep "[0-9]*|*scrub*|*__a37c*) continue;; esac',
-          '  kill -KILL "$p" 2>/dev/null && say "killed $p $c"',
-          "done",
+          ...buildSnapshotNodeProcessCleanupSnippet(),
           "# Stop dockerd/containerd on VM forks so /home/node/.docker-data is not busy during scrub.",
           "for svc in dockerd containerd; do pkill -TERM -x \"$svc\" 2>/dev/null || true; done",
           "sleep 1",
