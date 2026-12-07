@@ -87,7 +87,8 @@ export type ClaudePassSyncStore = {
     changed: string[];
     wrote: boolean;
   };
-  list(provider: "claude"): Array<{ id: string; signedIn: boolean; loginBroken?: boolean; sameLoginAs?: string; account?: { email?: string } }>;
+  list(provider: "claude"): Array<{ id: string; createdAt?: string; signedIn: boolean; loginBroken?: boolean; sameLoginAs?: string; account?: { email?: string } }>;
+  cloudPassOf?: (id: string) => { key: string; email: string | null; check: CloudPassAccount["check"]; expiresAt: number; endedAt?: number } | null;
 };
 
 export type ClaudePassSyncDeps = {
@@ -373,6 +374,59 @@ export function createClaudePassSync(deps: ClaudePassSyncDeps) {
     return desired.find((entry) => claudePassAccountId(entry.key) === id)?.key ?? id;
   }
 
+  /**
+   * Drop opted-out local passes even when vault sync is not ready, so stopping
+   * a pass on this computer takes effect immediately without reading the vault.
+   */
+  function dropUnoptedLocalPasses(result: ClaudePassReconcileResult): ClaudePassReconcileResult {
+    const store = deps.store();
+    if (!store) return result;
+    const setting = readClaudeCloudSetting(deps.settings()?.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING));
+    const myMachineKey = deps.machineKey?.()?.trim() || null;
+    const optedInKeys = new Set(myMachineKey ? setting.claudePassMachines[myMachineKey] ?? [] : []);
+    const optedInIds = new Set([...optedInKeys].map((key) => claudePassAccountId(key)));
+    const existingPasses = store.list("claude").filter((instance) => isClaudePassAccountId(instance.id));
+    const droppedTokenIds = [...tokens.keys()].filter((id) => !optedInIds.has(id));
+    const droppedStoreIds = existingPasses.filter((instance) => !optedInIds.has(instance.id)).map((instance) => instance.id);
+    if (!droppedTokenIds.length && !droppedStoreIds.length) return result;
+    const keptAccounts: CloudPassAccount[] = [];
+    for (const instance of existingPasses) {
+      if (!optedInIds.has(instance.id)) continue;
+      const meta = store.cloudPassOf?.(instance.id);
+      if (!meta) continue;
+      keptAccounts.push({
+        id: instance.id,
+        key: meta.key,
+        email: meta.email,
+        check: meta.check,
+        createdAt: (instance.createdAt ? Date.parse(instance.createdAt) : Number.NaN) || now(),
+        expiresAt: meta.expiresAt,
+        ...(meta.endedAt != null ? { endedAt: meta.endedAt } : {}),
+      });
+    }
+    const synced = store.syncCloudPasses({
+      passes: keptAccounts,
+      defaultId: null,
+      smartBalance: null,
+      preserveLocalDefault: true,
+    });
+    const removedKeys = new Map(synced.removed.map((id) => [id, keyById.get(id) ?? id]));
+    for (const id of droppedTokenIds) {
+      tokens.delete(id);
+      keyById.delete(id);
+    }
+    setClaudePassLaunchState({
+      homes: [...tokens].map(([id, token]) => ({ configHome: homeOf(id), token })),
+      defaultHome: null,
+      managed: false,
+    });
+    const restarted = [...new Set([...droppedTokenIds, ...synced.removed])];
+    for (const id of synced.removed) logger?.info("claude_pass.removed", { key: removedKeys.get(id) ?? id, place: "own_computer", vaultReady: false });
+    if (synced.wrote || restarted.length > 0) deps.noteChanged("claude");
+    if (restarted.length > 0) deps.restart("claude", { instanceIds: restarted });
+    return { ...result, removed: synced.removed, restarted, wrote: synced.wrote };
+  }
+
   function reconcile(info: { accountUserId: string | null }): ClaudePassReconcileResult {
     const result: ClaudePassReconcileResult = {
       ran: false, legacyAdopted: false, envToken: null, baseHomeLogin: false, added: [], removed: [], restarted: [], wrote: false,
@@ -401,8 +455,14 @@ export function createClaudePassSync(deps: ClaudePassSyncDeps) {
       return { ...result, skipped: "signed_out", removed, restarted };
     }
     const vault = deps.vault();
-    if (!vault) return { ...result, skipped: "no_vault" };
-    if (vault.health().syncReady === false) return { ...result, skipped: "vault_not_ready" };
+    if (!vault) {
+      const cleaned = deps.cloudComputer ? result : dropUnoptedLocalPasses(result);
+      return { ...cleaned, skipped: "no_vault" };
+    }
+    if (vault.health().syncReady === false) {
+      const cleaned = deps.cloudComputer ? result : dropUnoptedLocalPasses(result);
+      return { ...cleaned, skipped: "vault_not_ready" };
+    }
     const passVault = claudePassVaultFromStore(vault);
     const writeOptions = { expectedAccountUserId: accountUserId };
     result.ran = true;

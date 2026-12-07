@@ -5082,14 +5082,13 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     // A named account wins; otherwise a new CLI session starts where a new
     // chat would. A preset or a stored key brings its own sign-in.
     const namedInstanceId = parsed.instanceId?.trim() || null;
-    const pickLaunchInstanceId = (): string | null =>
-      namedInstanceId
-        || (provider !== "shell" && !parsed.presetId && !parsed.credentialId
-          ? args.agentChatService?.pickNewCliSessionAccount(provider, trackedPreset?.model || parsed.modelId || parsed.model || null) ?? null
-          : null);
+    const pickedInstanceId = provider !== "shell" && !namedInstanceId && !parsed.presetId && !parsed.credentialId
+      ? args.agentChatService?.pickNewCliSessionAccount(provider, trackedPreset?.model || parsed.modelId || parsed.model || null) ?? null
+      : null;
+    const requestedInstanceId = namedInstanceId || pickedInstanceId;
     let resolvedInstance = provider === "shell"
       ? null
-      : resolveProviderInstanceForLaunch(provider, pickLaunchInstanceId());
+      : resolveProviderInstanceForLaunch(provider, requestedInstanceId);
     if (resolvedInstance?.id && resolvedInstance.id !== provider) {
       await awaitCliProviderLogin(provider, {
         event: "sync_remote.start_cli.provider_login",
@@ -5097,8 +5096,9 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
         instanceId: resolvedInstance.id,
       });
       // The gate can remove a local pass once a working native login for the
-      // same email is seen; re-resolve so this launch does not keep its home.
-      resolvedInstance = resolveProviderInstanceForLaunch(provider, pickLaunchInstanceId());
+      // same email is seen; re-resolve the same id without re-picking so smart
+      // balance never double-counts this launch.
+      resolvedInstance = resolveProviderInstanceForLaunch(provider, requestedInstanceId);
     }
     const userMcp = provider === "shell"
       ? null

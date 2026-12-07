@@ -280,12 +280,17 @@ function ComputerGaps({ provider, gaps }: { provider: ProviderLoginProvider; gap
 export function AccountRows({ provider, accounts, where, choose = null, children = null }: {
   provider: ProviderLoginProvider;
   /** Set when an account's computers can be picked here. */
-  choose?: Omit<ChooseComputers, "account"> | null;
+  choose?: Omit<ChooseComputers, "account"> | ((account: ProviderAccount) => ChooseComputers | null) | null;
   accounts: readonly ProviderAccount[];
   where: ProviderAccounts | null;
   children?: ReactNode;
 }) {
   if (!children && !accounts.length && !where?.passes.length && !where?.gaps.length) return null;
+  const chooseAccount = (account: ProviderAccount): ChooseComputers | null => {
+    if (!choose) return null;
+    if (typeof choose === "function") return choose(account);
+    return picksComputers(provider, account) ? { ...choose, account } : null;
+  };
   return (
     <div className="ade-onpc-rest">
       {children}
@@ -297,7 +302,7 @@ export function AccountRows({ provider, accounts, where, choose = null, children
           title={account.group ? (account.named ? `${account.title} · ${account.group}` : account.group) : account.title}
           places={account.places}
           note={account.places.length ? null : SAVED_ONLY}
-          choose={choose && picksComputers(provider, account) ? { ...choose, account } : null}
+          choose={chooseAccount(account)}
         />
       ))}
       {where?.passes.length ? (

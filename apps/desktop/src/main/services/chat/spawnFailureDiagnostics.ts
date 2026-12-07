@@ -372,7 +372,12 @@ function findCurrentAccount(
     const byInstance = accounts.find((account) => (
       account.instanceId === currentInstanceId
       || account.id === `${provider}:${currentInstanceId}`
-      || (!account.notSignedInHere && currentInstanceId === provider && !account.instanceId && account.id === provider)
+      || (
+        !account.notSignedInHere
+        && currentInstanceId === provider
+        && !account.instanceId
+        && (account.id === provider || account.id === `${provider}:local`)
+      )
     ));
     if (byInstance) return byInstance;
     const email = instances.find((instance) => instance.id === currentInstanceId)?.account?.email?.trim().toLowerCase();

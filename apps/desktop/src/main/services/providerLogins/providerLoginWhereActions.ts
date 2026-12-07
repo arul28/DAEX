@@ -307,6 +307,12 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     }
     // The pass reconcile hears this and makes (or removes) the account here before the answer.
     notifyProviderLoginPass({ accountUserId, cloudComputer: deps.cloudComputer, providers: ["claude"], captureOff: null });
+    if (on && vault.health?.().syncReady === false) {
+      return {
+        result: "finishing",
+        message: "This computer will start using this Claude pass as soon as your account finishes syncing.",
+      };
+    }
     return {
       result: "done",
       message: on ? "This computer uses this Claude pass now." : "This computer no longer uses this Claude pass.",

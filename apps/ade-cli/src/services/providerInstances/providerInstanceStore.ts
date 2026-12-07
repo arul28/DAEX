@@ -704,11 +704,23 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     return toPublic(record, file);
   }
 
+  function workingNativeClaudeForEmail(file: RegistryFile, email: string | null | undefined): StoredInstance | undefined {
+    const wanted = email?.trim();
+    if (!wanted) return undefined;
+    return allRecords(file).find((record) =>
+      record.provider === "claude"
+      && !record.cloudPass
+      && !isClaudePassAccountId(record.id)
+      && sameEmail(record.account?.email, wanted)
+      && !loginBrokenOf(record));
+  }
+
   /**
    * The instance a caller asked for, or the provider's default when that id no
    * longer names anything. One resolution rule, shared by chat launch, the PTY
    * resume path and the usage poller, so a removed account cannot mean three
-   * different things.
+   * different things. When a removed Claude pass stepped aside for a working
+   * native login of the same email, resolution hands off to that login first.
    */
   function resolve(
     provider: ProviderInstanceProvider,
@@ -719,6 +731,11 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       const file = readFile();
       const found = findRecord(file, requested, provider);
       if (found) return { instance: toPublic(found, file), fellBack: false };
+      if (provider === "claude" && isClaudePassAccountId(requested)) {
+        const removed = [...file.removed].reverse().find((entry) => entry.provider === "claude" && entry.id === requested);
+        const sameEmailNative = removed?.label?.includes("@") ? workingNativeClaudeForEmail(file, removed.label) : undefined;
+        if (sameEmailNative) return { instance: toPublic(sameEmailNative, file), fellBack: true };
+      }
       return { instance: getDefault(provider), fellBack: true };
     }
     return { instance: getDefault(provider), fellBack: false };
@@ -1262,13 +1279,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     if (!currentDefault || !currentIsPass || passHere(currentDefault)) return false;
     // The default pass left: the account of the same email signed in here takes over (a pass → own login upgrade).
     const email = removedEmails.get(currentDefault) ?? null;
-    const native = email
-      ? allRecords(file).find((record) => record.provider === "claude"
-        && !record.cloudPass
-        && !isClaudePassAccountId(record.id)
-        && sameEmail(record.account?.email, email)
-        && !loginBrokenOf(record))
-      : undefined;
+    const native = workingNativeClaudeForEmail(file, email);
     if (native && native.id !== "claude") file.defaults.claude = native.id;
     else delete file.defaults.claude;
     return true;

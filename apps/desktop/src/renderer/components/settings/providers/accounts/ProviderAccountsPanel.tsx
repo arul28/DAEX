@@ -651,7 +651,7 @@ export function ProviderAccountsPanel({
             provider={provider}
             accounts={elsewhereRows}
             where={where}
-            choose={choosing ? { where, onSignIn: signInOn(null) } : null}
+            choose={chooseFor}
           />
         ) : null}
       </ProviderPanel>
