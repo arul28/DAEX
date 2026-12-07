@@ -14,13 +14,19 @@ name: Cache cleanup
 # 10 GB. The entry is gone after the run, so "Re-run failed jobs" on a pins/*
 # run finds no node_modules; use "Re-run all jobs" there.
 #
-# pull_request_target and workflow_run run with this repository's token, so
-# the job checks out nothing and runs no code from the pull request. The
+# The close uses pull_request, not pull_request_target: GitHub blocks
+# pull_request_target on public repositories unless an Actions policy allows
+# it, and every close run failed to start from 2026-12-02. pull_request is
+# GitHub's documented trigger for this cleanup. A pull request from this
+# repository gets a token that can delete; a fork's gets a read-only one, so
+# its delete is a warning and GitHub's eviction takes those entries.
+#
+# The job checks out nothing and runs no code from the pull request. The
 # branch name reaches the shell only through env. A failed delete is a
 # warning, never a failure.
 
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
   workflow_run:
     workflows: [CI]
@@ -33,7 +39,7 @@ jobs:
   delete-caches:
     # Of the CI runs, only a dispatch on a pins/* branch of this repository.
     if: >-
-      github.event_name == 'pull_request_target' ||
+      github.event_name == 'pull_request' ||
       (github.event.workflow_run.event == 'workflow_dispatch' &&
        startsWith(github.event.workflow_run.head_branch, 'pins/') &&
        github.event.workflow_run.head_repository.full_name == github.repository)
