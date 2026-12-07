@@ -79,6 +79,12 @@ export const ACP_METHOD = {
   terminalWaitForExit: "terminal/wait_for_exit",
   terminalKill: "terminal/kill",
   terminalRelease: "terminal/release",
+  /**
+   * Agent to client. Request, only when the client advertises
+   * `elicitation`: a form to fill or a link to open (ACP v1, stable since
+   * 2026-07; it carries MCP servers' elicitations and the agent's own asks).
+   */
+  elicitationCreate: "elicitation/create",
 } as const;
 
 export type AcpMethodName = (typeof ACP_METHOD)[keyof typeof ACP_METHOD];
@@ -557,9 +563,38 @@ export type AcpFileSystemCapabilities = {
   writeTextFile?: boolean;
 };
 
+/** ACP v1 `clientCapabilities.elicitation`: each mode is advertised by presence (`{}`). */
+export type AcpElicitationCapabilities = {
+  form?: Record<string, never> | null;
+  url?: Record<string, never> | null;
+};
+
+/**
+ * `elicitation/create` params. Form mode carries `requestedSchema` (a flat
+ * MCP form schema), URL mode `url` and `elicitationId`. `toolCallId` names
+ * the tool call that asked, when one did.
+ */
+export type AcpCreateElicitationRequest = {
+  sessionId?: AcpSessionId;
+  requestId?: string | number;
+  toolCallId?: string;
+  mode?: "form" | "url" | (string & {});
+  message?: string;
+  requestedSchema?: Record<string, unknown>;
+  url?: string;
+  elicitationId?: string;
+  _meta?: AcpMeta;
+};
+
+export type AcpCreateElicitationResponse =
+  | { action: "accept"; content?: Record<string, unknown> }
+  | { action: "decline" }
+  | { action: "cancel" };
+
 export type AcpClientCapabilities = {
   fs?: AcpFileSystemCapabilities;
   terminal?: boolean;
+  elicitation?: AcpElicitationCapabilities | null;
   session?: { compaction?: unknown; configOptions?: unknown } | null;
   _meta?: AcpMeta;
 };

@@ -171,6 +171,7 @@ import type {
   AgentChatCancelDispatchedSteerArgs,
   AgentChatInterruptArgs,
   AgentChatStopTaskArgs,
+  AgentChatBackgroundCommandArgs,
   AgentChatRestoreCancelledQueueArgs,
   AgentChatRecoverCodexTurnArgs,
   AgentChatRecoverTurnArgs,
@@ -3089,6 +3090,13 @@ function parseAgentChatInterruptArgs(value: Record<string, unknown>): AgentChatI
   return {
     sessionId: requireString(value.sessionId, "chat.interrupt requires sessionId."),
     ...(mode ? { mode } : {}),
+  };
+}
+
+function parseAgentChatBackgroundCommandArgs(value: Record<string, unknown>): AgentChatBackgroundCommandArgs {
+  return {
+    sessionId: requireString(value.sessionId, "chat.backgroundCommand requires sessionId."),
+    itemId: requireString(value.itemId, "chat.backgroundCommand requires itemId."),
   };
 }
 
@@ -6090,6 +6098,11 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("chat.stopTask", { viewerAllowed: true, queueable: false }, async (payload) => {
     const result = await requireService(args.agentChatService, "Agent chat service not available.")
       .stopTask(parseAgentChatStopTaskArgs(payload));
+    return { ...result, ok: true };
+  });
+  register("chat.backgroundCommand", { viewerAllowed: true, queueable: false }, async (payload) => {
+    const result = await requireService(args.agentChatService, "Agent chat service not available.")
+      .backgroundCommand(parseAgentChatBackgroundCommandArgs(payload));
     return { ...result, ok: true };
   });
   register("chat.restoreCancelledQueue", { viewerAllowed: true, queueable: false }, async (payload) => {

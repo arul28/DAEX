@@ -552,6 +552,7 @@ import type {
   AgentChatCrossMachineBatchMoveRecord,
   AgentChatInterruptArgs,
   AgentChatInterruptResult,
+  AgentChatBackgroundCommandResult,
   AgentChatStopTaskArgs,
   AgentChatStopTaskResult,
   AgentChatMessageSubagentArgs,
@@ -10215,6 +10216,15 @@ export function registerIpc({
       sessionId: (arg as { sessionId: string }).sessionId,
       taskId: (arg as { taskId: string }).taskId,
     });
+  });
+
+  handle(IPC.agentChatBackgroundCommand, async (_event, arg: unknown): Promise<AgentChatBackgroundCommandResult> => {
+    const ctx = ensureAgentChatContext();
+    const record = arg && typeof arg === "object" ? arg as Record<string, unknown> : null;
+    if (!record || typeof record.sessionId !== "string" || typeof record.itemId !== "string") {
+      throw new Error("A chat session id and command item id are required.");
+    }
+    return await ctx.agentChatService.backgroundCommand({ sessionId: record.sessionId, itemId: record.itemId });
   });
 
   handle(IPC.agentChatMessageSubagent, async (_event, arg: unknown): Promise<AgentChatMessageSubagentResult> => {

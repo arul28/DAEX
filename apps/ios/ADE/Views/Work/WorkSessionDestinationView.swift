@@ -1917,6 +1917,18 @@ struct WorkSessionDestinationView: View {
     }
   }
 
+  /// "Run in background" on a running Claude command row: only a Claude chat
+  /// on a machine that takes `chat.backgroundCommand`.
+  private var backgroundCommandAction: (@MainActor (String) async -> Void)? {
+    guard subagentProvider == "claude",
+          syncService.canInvokeChatRemoteAction("chat.backgroundCommand", sessionId: sessionId) else {
+      return nil
+    }
+    return { itemId in
+      await backgroundChatCommand(itemId: itemId)
+    }
+  }
+
   private var stopTaskAction: (@MainActor (String) async -> Void)? {
     guard syncService.canInvokeChatRemoteAction("chat.stopTask", sessionId: sessionId) else {
       return nil
@@ -2948,6 +2960,7 @@ struct WorkSessionDestinationView: View {
       onResumeUsageLimitNow: resumeUsageLimitNowAction,
       onContinueUsageLimitOnAlternate: continueUsageLimitOnAlternateAction,
       onStopSubagentTask: stopTaskAction,
+      onBackgroundCommand: backgroundCommandAction,
       onSelectSubagent: { snapshot in await handleSubagentSelection(snapshot) },
       onOpenRemoteSpawnedChat: { spawn in openRemoteSpawnedChat(spawn) },
       onOpenSubagentDetail: { snapshot in await openSubagentDetail(snapshot) },

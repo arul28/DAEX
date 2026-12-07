@@ -314,6 +314,7 @@ private struct WorkWebSearchSource: Identifiable {
 struct WorkToolCardView: View, Equatable {
   static func == (lhs: WorkToolCardView, rhs: WorkToolCardView) -> Bool {
     lhs.toolCard == rhs.toolCard && lhs.isExpanded == rhs.isExpanded
+      && (lhs.onRunInBackground == nil) == (rhs.onRunInBackground == nil)
   }
 
   let toolCard: WorkToolCardModel
@@ -325,6 +326,8 @@ struct WorkToolCardView: View, Equatable {
   let onToggle: () -> Void
   let onOpenFile: (String) -> Void
   let onOpenPr: (Int) -> Void
+  /// `chat.backgroundCommand`: set only for a Claude chat whose machine takes it.
+  var onRunInBackground: (@MainActor (String) async -> Void)? = nil
 
   @Environment(\.openURL) private var openURL
   @State private var resultExpanded = false
@@ -339,6 +342,10 @@ struct WorkToolCardView: View, Equatable {
         }
       }
       .buttonStyle(.plain)
+
+      if let onRunInBackground, workCanRunInBackground(toolCard) {
+        WorkRunInBackgroundButton(itemId: toolCard.id, action: onRunInBackground)
+      }
 
       if isExpanded {
         VStack(alignment: .leading, spacing: 10) {
@@ -650,6 +657,62 @@ private func workWebSearchSourceLabel(for url: URL, title: String?) -> String {
 
 /// Minimal "Tool calls (N)" panel — flat desktop parity. No card chrome: just a
 /// tappable header row and an indented member list when expanded.
+/// A running Claude Bash/PowerShell call that Claude did not already start in
+/// the background: the calls `chat.backgroundCommand` can move.
+func workCanRunInBackground(_ card: WorkToolCardModel) -> Bool {
+  guard card.status == .running, card.parentItemId == nil,
+        card.toolName == "Bash" || card.toolName == "PowerShell" else { return false }
+  // Read the arguments as JSON, so spacing or line breaks cannot hide the flag.
+  if let data = card.argsText?.data(using: .utf8),
+     let args = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+     args["run_in_background"] as? Bool == true {
+    return false
+  }
+  return true
+}
+
+/// Desktop's "Run in background" (`ChatCommandBackgroundAction`): shown after
+/// the command has run for 2 s, so quick commands never flash it.
+struct WorkRunInBackgroundButton: View {
+  let itemId: String
+  let action: @MainActor (String) async -> Void
+  @State private var revealed = false
+  @State private var moving = false
+
+  var body: some View {
+    Group {
+      if revealed {
+        Button {
+          guard !moving else { return }
+          moving = true
+          Task { @MainActor in
+            await action(itemId)
+            moving = false
+          }
+        } label: {
+          Label(moving ? "Moving…" : "Run in background", systemImage: "arrow.down.right.circle")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.accent)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(moving)
+        .accessibilityLabel("Run this command in the background")
+      } else {
+        // SwiftUI starts no task on a view with nothing in it: this keeps the
+        // reveal timer alive until the button shows.
+        Color.clear.frame(height: 0)
+      }
+    }
+    .task(id: itemId) {
+      guard !revealed else { return }
+      try? await Task.sleep(nanoseconds: 2_000_000_000)
+      if !Task.isCancelled { revealed = true }
+    }
+  }
+}
+
 struct WorkToolCallsPanelView: View {
   let group: WorkToolGroupModel
   let isExpanded: Bool
@@ -661,10 +724,26 @@ struct WorkToolCallsPanelView: View {
   /// False when a turn-line toggle already names the list (it expands inline
   /// under that toggle, the way desktop `ChatTurnWorkSummary` does).
   var showsHeader = true
+  /// `chat.backgroundCommand`: set only for a Claude chat whose machine takes it.
+  var onRunInBackground: (@MainActor (String) async -> Void)? = nil
+
+  /// The newest member the action can move. A folded cluster offers it on its
+  /// header, since its rows are not drawn.
+  private var backgroundableCard: WorkToolCardModel? {
+    guard onRunInBackground != nil else { return nil }
+    for member in group.members.reversed() {
+      if case .tool(let card) = member, workCanRunInBackground(card) { return card }
+    }
+    return nil
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       if showsHeader { header }
+      if !isExpanded, let card = backgroundableCard, let onRunInBackground {
+        WorkRunInBackgroundButton(itemId: card.id, action: onRunInBackground)
+          .id(card.id)
+      }
       if isExpanded {
         VStack(alignment: .leading, spacing: 2) {
           ForEach(group.members) { member in
@@ -771,6 +850,10 @@ struct WorkToolCallsPanelView: View {
       .frame(minHeight: 44)
     }
     .buttonStyle(.plain)
+    if case .tool(let card) = member, let onRunInBackground, workCanRunInBackground(card) {
+      WorkRunInBackgroundButton(itemId: card.id, action: onRunInBackground)
+        .padding(.leading, 17)
+    }
   }
 
   // MARK: – Member helpers

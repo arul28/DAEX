@@ -3494,6 +3494,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat interrupt <session> --mode <mode>   stop_and_clear | stop_only | stop_and_background | stop_and_clear_and_background
                                                     | stop_and_clear_and_children | stop_everything_and_children
     $ daex chat stop-task <session> <taskId>        Stop one Claude or OpenCode background task; siblings keep running
+    $ daex chat background-command <session> <itemId>
+                                                    Move a running Claude Bash/PowerShell call (its tool row's item id) to background work; Claude is woken when it exits
     $ daex chat restart [<session>] [--stop | --after-turn]
                                                     Restart the agent session: fresh process, same conversation (picks up new skills/plugins/MCP).
                                                     With no session, restarts your own chat once this turn ends (--stop is ignored for your own chat)
@@ -14567,6 +14569,27 @@ function buildChatPlan(args: string[]): CliPlan {
       ],
     };
   }
+  if (sub === "background-command") {
+    const itemId = requireValue(
+      readValue(args, ["--item", "--item-id", "--tool-use-id"]) ?? firstStandalonePositional(args),
+      "itemId",
+    );
+    return {
+      kind: "execute",
+      label: "chat background command",
+      steps: [
+        actionStep(
+          "result",
+          "chat",
+          "backgroundCommand",
+          withSession({
+            sessionId: requireValue(sessionId, "sessionId"),
+            itemId,
+          }),
+        ),
+      ],
+    };
+  }
   if (sub === "stop-task") {
     const taskId = requireValue(
       readValue(args, ["--task", "--task-id"]) ?? firstStandalonePositional(args),
@@ -15970,6 +15993,7 @@ function buildPersonalChatPlan(sub: string, args: string[]): CliPlan {
     "interrupt",
     "stop",
     "stop-task",
+    "background-command",
     "restore-queue",
     "restore-cancelled-queue",
     "undo-stop",
@@ -15986,7 +16010,7 @@ function buildPersonalChatPlan(sub: string, args: string[]): CliPlan {
     "status",
   ]);
   if (!sessionSubcommands.has(sub)) {
-    throw new CliUsageError(`Personal chats support actions, action, list, create, show, read, send, steer, ask, note, activity, update, models, model-catalog, interrupt, stop-task, restore-queue, recover, resolve-unprocessed, archive, unarchive, or delete; got '${sub}'.`);
+    throw new CliUsageError(`Personal chats support actions, action, list, create, show, read, send, steer, ask, note, activity, update, models, model-catalog, interrupt, stop-task, background-command, restore-queue, recover, resolve-unprocessed, archive, unarchive, or delete; got '${sub}'.`);
   }
 
   const sessionId = requireValue(
@@ -16061,6 +16085,20 @@ function buildPersonalChatPlan(sub: string, args: string[]): CliPlan {
       ...base,
       label: "personal chat interrupt",
       steps: [personalChatStep("interrupt", interruptArgs)],
+    };
+  }
+  if (sub === "background-command") {
+    const itemId = requireValue(
+      readValue(args, ["--item", "--item-id", "--tool-use-id"]) ?? firstStandalonePositional(args),
+      "itemId",
+    );
+    return {
+      ...base,
+      label: "personal chat background command",
+      steps: [personalChatStep("backgroundCommand", collectGenericObjectArgs(args, {
+        sessionId,
+        itemId,
+      }))],
     };
   }
   if (sub === "stop-task") {

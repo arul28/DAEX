@@ -362,13 +362,15 @@ import {
   presentCodexModelProviderError,
   presentCodexTurnError,
 } from "./codexErrorPresentation";
+import { codexMcpToolApproval } from "./codexMcpToolApproval";
 import {
-  codexMcpToolApproval,
+  buildMcpElicitationCard,
+  mcpElicitationAnswer,
   mcpElicitationContent,
-  mcpElicitationDefaultAnswers,
-  mcpElicitationQuestions,
   mcpElicitationSessionPersistScope,
-} from "./codexMcpElicitation";
+  type McpElicitationAnswer,
+  type McpElicitationCard,
+} from "./mcpElicitation";
 import { discoverCursorSlashCommandsAsync } from "./cursorSlashCommandDiscovery";
 import {
   buildOpenCodeSlashCommands,
@@ -842,6 +844,8 @@ import type {
   AgentChatInteractionMode,
   AgentChatInterruptArgs,
   AgentChatInterruptResult,
+  AgentChatBackgroundCommandArgs,
+  AgentChatBackgroundCommandResult,
   AgentChatStopTaskArgs,
   AgentChatMessageSubagentArgs,
   AgentChatMessageSubagentResult,
@@ -2232,7 +2236,7 @@ import {
   type CallerMcpServers,
   CTO_MCP_SERVER_NAME,
 } from "../../../shared/callerMcpServers";
-import type { AcpMcpServer } from "./acpHost/acpProtocolTypes";
+import type { AcpCreateElicitationRequest, AcpCreateElicitationResponse, AcpMcpServer } from "./acpHost/acpProtocolTypes";
 import { acpMcpServersFromCaller } from "./acpHost/acpMcpServers";
 import { antigravityWorkspaceMcpNotice } from "../mcp/antigravityWorkspaceMcp";
 import { syncLaneMcpFile } from "../mcp/laneMcpConfigFile";
@@ -3615,6 +3619,8 @@ type PendingCodexApproval = {
   elicitationSchema?: Record<string, unknown> | null;
   /** What an "allow for this session" answer persists; null when the request offered no scope. */
   elicitationPersistScope?: "session" | "always" | null;
+  /** The elicitation's mode: only a form's answer carries the form's values. */
+  elicitationMode?: string;
 };
 
 type CodexSubagentThreadState = {
@@ -34692,6 +34698,13 @@ export function createAgentChatService(args: {
       }),
       only,
     );
+    // Claude's MCP elicitation cards wait on the shared card path
+    // (`askMcpElicitation`), not in `runtime.approvals`; they end with the rest.
+    for (const [itemId, pending] of [...managed.localPendingInputs]) {
+      if (pending.request.source !== "claude") continue;
+      if (only && !only({ request: pending.request } as PendingClaudeApproval)) continue;
+      cancelLocalPendingInput(managed, itemId);
+    }
   };
 
   /**
@@ -42879,6 +42892,56 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * An ACP agent's `elicitation/create` (DAEX advertises form and URL modes):
+   * an MCP server's form or link the agent forwards (Devin, Grok), or the
+   * agent's own question asked as a form (Antigravity's `ask_question`, Kimi's
+   * ask-user). It is answered in the turn on the one MCP card
+   * (`askMcpElicitation`). A question card already raised for the same tool
+   * call (`dialect.asyncQuestions`) is closed: the agent now waits for this
+   * answer, not for the next message.
+   */
+  const answerAcpElicitation = async (
+    managed: ManagedChatSession,
+    runtime: AcpRuntime,
+    request: AcpCreateElicitationRequest,
+    signal: AbortSignal,
+  ): Promise<AcpCreateElicitationResponse> => {
+    if (managed.runtime !== runtime) return { action: "cancel" };
+    const toolCallId = typeof request.toolCallId === "string" && request.toolCallId.trim() ? request.toolCallId.trim() : null;
+    if (toolCallId) {
+      const asyncItemId = `acp-question:${toolCallId}`;
+      const banked = managed.asyncQuestions.get(asyncItemId);
+      if (banked && !banked.responding) {
+        managed.asyncQuestions.delete(asyncItemId);
+        emitPendingInputResolved(managed, {
+          itemId: asyncItemId,
+          decision: "cancel",
+          turnId: banked.request.turnId ?? null,
+          questions: banked.request.questions,
+        });
+        persistChatState(managed);
+      }
+    }
+    const idPart = toolCallId ?? (typeof request.elicitationId === "string" && request.elicitationId ? request.elicitationId : randomUUID());
+    const card = buildMcpElicitationCard({
+      source: "acp",
+      itemId: `acp-elicitation:${idPart}:${randomUUID().slice(0, 8)}`,
+      // ACP names no MCP server: the agent is who asks.
+      serverName: runtime.dialect.displayName,
+      foldOtherFields: true,
+      mode: request.mode,
+      message: request.message,
+      url: request.mode === "url" ? request.url : null,
+      requestedSchema: request.requestedSchema,
+      turnId: runtime.activeTurnId ?? null,
+    });
+    const { answer } = await askMcpElicitation(managed, card, { signal });
+    return answer.action === "accept"
+      ? { action: "accept", ...(answer.content ? { content: answer.content } : {}) }
+      : answer;
+  };
+
+  /**
    * Raise one ACP permission request as an ADE pending-input card.
    *
    * The host is blocked on `pending.select` / `pending.cancel` until something
@@ -43394,6 +43457,10 @@ export function createAgentChatService(args: {
           }
         },
         onPermissionRequested: (runtime, pending) => presentAcpPermissionRequest(managed, runtime, pending),
+        onElicitationRequested: async (runtime, request, signal) => {
+          if (!runtime) return { action: "cancel" };
+          return answerAcpElicitation(managed, runtime, request, signal);
+        },
         onPermissionSettled: (runtime, requestId) => {
           runtime?.openPermissionIds.delete(requestId);
         },
@@ -47636,58 +47703,36 @@ export function createAgentChatService(args: {
     if (method === "mcpServer/elicitation/request") {
       const params = asRecord(payload.params) ?? {};
       const serverName = stringOrNull(params.serverName) ?? "MCP app";
-      const mode = stringOrNull(params.mode) ?? "form";
-      const message = stringOrNull(params.message)
-        ?? (mode === "url" ? `Open the ${serverName} authorization link?` : `${serverName} is requesting input.`);
-      const requestedSchema = asRecord(params.requestedSchema);
       // Codex's own "may this MCP tool run?" prompt rides the same method as a
       // server's form. It is an approval, whatever its schema says: raised as
       // a question card, `approve()` could not answer it and the only way out
       // of the turn was an interrupt.
       const toolApproval = codexMcpToolApproval(params);
-      const questions = !toolApproval && (mode === "form" || mode === "openai/form")
-        ? mcpElicitationQuestions(requestedSchema)
-        : [];
-      const persistScope = mcpElicitationSessionPersistScope(params._meta, params.meta);
-      const persistenceAllowed = persistScope !== null;
       const requestTurnId = normalizeCodexTurnId(
         params.turnId,
         runtime.activeTurnId ?? runtime.startedTurnId ?? null,
       );
       const itemId = `mcp-elicitation:${serverName}:${String(id)}`;
-      const request: PendingInputRequest = {
-        requestId: String(id),
-        itemId,
+      const card = buildMcpElicitationCard({
         source: "codex",
-        kind: questions.length ? "structured_question" : "approval",
-        title: `${serverName} permission`,
-        description: message,
-        questions,
-        allowsFreeform: questions.some((question) => question.allowsFreeform === true),
-        blocking: true,
-        canProceedWithoutAnswer: false,
-        providerMetadata: {
-          mcpElicitation: true,
-          serverName,
-          mode,
-          persistenceSupported: persistenceAllowed,
+        itemId,
+        requestId: String(id),
+        serverName,
+        mode: stringOrNull(params.mode),
+        message: stringOrNull(params.message),
+        url: stringOrNull(params.url),
+        requestedSchema: params.requestedSchema,
+        persistScope: mcpElicitationSessionPersistScope(params._meta, params.meta),
+        approvalOnly: Boolean(toolApproval),
+        metadata: {
           ...(toolApproval ? { approvalKind: "mcp_tool_call" } : {}),
           ...(toolApproval?.toolName ? { toolName: toolApproval.toolName } : {}),
-          ...(stringOrNull(params.url) ? { url: stringOrNull(params.url) } : {}),
         },
         turnId: requestTurnId,
-        ...subagentField,
-      };
-      const elicitationUi = {
-        kind: "tool_call" as const,
-        description: message,
-        detail: {
-          serverName,
-          mode,
-          persistenceSupported: persistenceAllowed,
-          ...(toolApproval?.toolName ? { toolName: toolApproval.toolName } : {}),
-        },
-      };
+      });
+      const request: PendingInputRequest = { ...card.request, ...subagentField };
+      const requestedSchema = card.schema;
+      const elicitationUi = card.ui;
       const declineResponse = { action: "decline", content: null, _meta: null };
       // The host policy answers Codex's MCP tool approvals the way Claude's
       // tool gate answers the same calls: deniedTools, then allowedTools and
@@ -47720,7 +47765,8 @@ export function createAgentChatService(args: {
         kind: "mcp_elicitation",
         request,
         elicitationSchema: requestedSchema,
-        elicitationPersistScope: persistScope,
+        elicitationPersistScope: card.persistScope,
+        elicitationMode: card.mode,
       });
       markCodexTurnProgress(managed, runtime, requestTurnId);
       emitPendingInputRequest(managed, request, elicitationUi);
@@ -49343,6 +49389,70 @@ export function createAgentChatService(args: {
         error: describeMuseError(error),
       });
       return transcript;
+    }
+  };
+
+  /** Claude calls a `backgroundCommand` is moving right now, so a second click is refused, not sent twice. */
+  const claudeCommandsMovingToBackground = new WeakMap<ClaudeRuntime, Set<string>>();
+
+  /**
+   * Move one running Claude Bash/PowerShell call to background work
+   * (`chat.backgroundCommand`): Claude Code's own Ctrl+B for that call. The
+   * call returns "running in the background" to Claude at once and the turn
+   * carries on (Claude usually ends it), so the person can keep chatting. The
+   * command becomes a background task like one Claude started itself: it
+   * counts as background work, "Turn + background" stops it, and when it
+   * exits the SDK's task notification wakes Claude with the result.
+   *
+   * Unlike a steer's move (`backgroundClaudeForegroundBash`), the person chose
+   * this, so a plain Stop leaves the command running like any background job.
+   */
+  const backgroundCommand = async (
+    { sessionId, itemId }: AgentChatBackgroundCommandArgs,
+  ): Promise<AgentChatBackgroundCommandResult> => {
+    const managed = ensureManagedSession(sessionId);
+    const id = typeof itemId === "string" ? itemId.trim() : "";
+    const refuse = (reason: string): AgentChatBackgroundCommandResult => ({ sessionId, itemId: id, moved: false, reason });
+    if (!id) return refuse("A command id is required.");
+    const runtime = managed.runtime;
+    if (runtime?.kind !== "claude") {
+      return refuse("Only Claude chats can move a running command to the background.");
+    }
+    if (!runtime.activeTurnId || !runtime.foregroundBashToolUseIds.has(id)) {
+      return refuse("That command is not running in the foreground.");
+    }
+    const control = getClaudeQueryControl(runtime.query);
+    if (typeof control.backgroundTasks !== "function") {
+      return refuse("This Claude Code cannot move a command to the background.");
+    }
+    let moving = claudeCommandsMovingToBackground.get(runtime);
+    if (!moving) claudeCommandsMovingToBackground.set(runtime, moving = new Set());
+    if (moving.has(id)) return refuse("That command is already moving to the background.");
+    moving.add(id);
+    try {
+      const moved = await awaitClaudeControlCall(
+        `Moving Claude command '${id}' to the background`,
+        CLAUDE_BACKGROUND_TASKS_TIMEOUT_MS,
+        () => control.backgroundTasks!(id),
+      );
+      logger.info("agent_chat.claude_user_backgrounded_command", {
+        sessionId,
+        toolUseId: id,
+        moved,
+      });
+      // False: the call returned or was moved meanwhile, so nothing is left to move.
+      return moved ? { sessionId, itemId: id, moved: true } : refuse("That command is not running in the foreground.");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.warn("agent_chat.claude_user_background_command_failed", { sessionId, toolUseId: id, error: message });
+      // No answer in time says nothing about the move: the call may still land.
+      if (/timed out/i.test(message)) {
+        return refuse("Claude Code did not answer in time. The command may still move to the background.");
+      }
+      // The SDK throws when background tasks are off (CLAUDE_CODE_DISABLE_BACKGROUND_TASKS).
+      return refuse(`Claude Code did not move the command to the background: ${message}`);
+    } finally {
+      moving.delete(id);
     }
   };
 
@@ -55458,129 +55568,50 @@ export function createAgentChatService(args: {
 
   /**
    * Render an MCP server's elicitation (a form it needs filled, or an
-   * authorization link) as the same card Codex and Copilot raise for theirs.
+   * authorization link) as the one MCP card every provider raises
+   * (`mcpElicitation.ts`), on the shared card path.
    *
    * Without this callback the Agent SDK declines every elicitation on the
    * spot, so a server that asks for input looked to the user like a tool that
-   * failed for no reason. It parks through `parkClaudeCard`, like the resume
-   * dialog.
+   * failed for no reason.
+   *
+   * A form is never filled in for the person, full-auto included: full-auto
+   * approves tools, and a form asks for a value only the person has. An
+   * automation run with nobody behind it declines the card
+   * (`refuseCardNobodyCanAnswer`), and an unanswered card gives up after a while.
    */
   const buildClaudeElicitationHandler = (
     managed: ManagedChatSession,
     runtime: ClaudeRuntime,
   ): NonNullable<ClaudeSDKOptions["onElicitation"]> => async (request, options) => {
-    const serverName = request.serverName?.trim() || "MCP server";
-    const mode = request.mode ?? "form";
-    const url = mode === "url" ? request.url?.trim() || null : null;
-    const message = request.message?.trim()
-      || (mode === "url" ? `Open the ${serverName} authorization link?` : `${serverName} is requesting input.`);
-    const schema = asRecord(request.requestedSchema);
-    const questions = mode === "form" ? mcpElicitationQuestions(schema) : [];
-    const logElicitation = (result: string): void => {
-      logger.info("chat.claude.mcp_elicitation", { sessionId: managed.session.id, server: serverName, mode, result });
-    };
-    const itemId = `mcp-elicitation:${serverName}:${options.requestId || randomUUID()}`;
-    const pendingRequest: PendingInputRequest = {
-      requestId: itemId,
-      itemId,
+    const card = buildMcpElicitationCard({
       source: "claude",
-      kind: questions.length ? "structured_question" : "approval",
-      title: request.title?.trim() || `${request.displayName?.trim() || serverName} permission`,
-      description: message,
-      questions,
-      allowsFreeform: questions.some((question) => question.allowsFreeform === true),
-      blocking: true,
-      canProceedWithoutAnswer: false,
-      providerMetadata: {
-        mcpElicitation: true,
-        serverName,
-        mode,
-        persistenceSupported: false,
-        ...(url ? { url } : {}),
-      },
+      itemId: `mcp-elicitation:${request.serverName?.trim() || "MCP server"}:${options.requestId || randomUUID()}`,
+      serverName: request.serverName,
+      mode: request.mode,
+      message: request.message,
+      url: request.mode === "url" ? request.url : null,
+      requestedSchema: request.requestedSchema,
+      title: request.title,
+      displayName: request.displayName,
       turnId: runtime.activeTurnId ?? null,
-    };
-    const ui = { kind: "tool_call" as const, description: message, detail: { serverName, mode, persistenceSupported: false } };
-    // A host policy that refuses whatever it is not told to allow has no one
-    // behind it to answer a card. The card and its receipt are still written,
-    // as for Codex: a refusal the transcript never mentions reads as the agent
-    // silently deciding not to act.
-    if (permissionPolicyDeniesByFallback(managed.session)) {
-      emitPendingInputRequest(managed, pendingRequest, ui);
-      emitPendingInputResolved(managed, { itemId, decision: "decline", turnId: pendingRequest.turnId ?? null, questions });
-      logElicitation("declined_by_policy");
-      return { action: "decline" };
-    }
-    const accept = (answers: Record<string, string | string[]> | undefined, responseText: string | null | undefined) => ({
-      action: "accept" as const,
-      content: mcpElicitationContent(schema, answers, responseText) as Record<string, string | number | boolean | string[]>,
     });
-    const notice = (text: string): void => {
+    const { response, answer } = await askMcpElicitation(managed, card, {
+      signal: options.signal,
+      timeoutMs: CLAUDE_MCP_ELICITATION_TIMEOUT_MS,
+    });
+    if (response.timedOut) {
       emitChatEvent(managed, {
         type: "system_notice",
         noticeKind: "info",
-        message: text,
+        message: `${card.serverName}'s request got no answer in 5 minutes, so it was skipped and the agent carried on.`,
         turnId: runtime.activeTurnId ?? undefined,
       });
-    };
-    // Nobody is waiting on a full-auto chat or an automation run, so the
-    // prompt is answered on the spot and the run never stalls on it: a yes/no
-    // is accepted, a form takes its own defaults, and a form that needs a
-    // value only a person has, or a sign-in link, is declined. A dry-run
-    // (plan mode) automation declines everything, since saying yes may change
-    // something. The card, its receipt and a notice record what was answered
-    // on the user's behalf.
-    const inPlan = resolveSessionClaudeInteractionMode(managed.session) === "plan";
-    const automationRun = Boolean(managed.session.automationRunId);
-    const unattended = automationRun
-      || (!inPlan && resolveSessionClaudeAccessMode(managed.session, "default") === "bypassPermissions");
-    if (unattended) {
-      emitPendingInputRequest(managed, pendingRequest, ui);
-      const answers = mode === "form" && !inPlan ? mcpElicitationDefaultAnswers(schema) : null;
-      const where = automationRun ? "this automation run" : "this full-auto chat";
-      if (!answers) {
-        emitPendingInputResolved(managed, { itemId, decision: "decline", turnId: pendingRequest.turnId ?? null, questions });
-        notice(`Declined ${serverName}'s request automatically: nobody can answer it in ${where}.`);
-        logElicitation("declined_unattended");
-        return { action: "decline" };
-      }
-      emitPendingInputResolved(managed, { itemId, decision: "accept", turnId: pendingRequest.turnId ?? null, answers, questions });
-      notice(`Answered ${serverName}'s request automatically${questions.length ? " with its defaults" : ""} in ${where}.`);
-      logElicitation("accepted_unattended");
-      return accept(answers, null);
     }
-    // The MCP tool is stuck until the server hears back, and so is the turn.
-    // An unanswered card gives up after a while so the agent carries on
-    // without it instead of waiting on someone who stepped away.
-    const timeout = new AbortController();
-    const onSdkAbort = (): void => timeout.abort();
-    if (options.signal.aborted) timeout.abort();
-    else options.signal.addEventListener("abort", onSdkAbort, { once: true });
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      timeout.abort();
-    }, CLAUDE_MCP_ELICITATION_TIMEOUT_MS);
-    let parked: Awaited<ReturnType<typeof parkClaudeCard>>;
-    try {
-      parked = await parkClaudeCard(managed, runtime, pendingRequest, timeout.signal, ui);
-    } finally {
-      clearTimeout(timer);
-      options.signal.removeEventListener("abort", onSdkAbort);
-    }
-    const { abandoned, response } = parked;
-    if (abandoned) {
-      if (timedOut) notice(`${serverName}'s request got no answer in 5 minutes, so it was skipped and the agent carried on.`);
-      logElicitation(timedOut ? "timed_out" : "cancelled");
-      return { action: "cancel" };
-    }
-    if (response.decision === "cancel" || response.decision === "decline") {
-      logElicitation(response.decision);
-      return { action: response.decision };
-    }
-    logElicitation("accepted");
-    if (mode !== "form") return { action: "accept" };
-    return accept(response.answers, response.responseText);
+    if (answer.action !== "accept") return answer;
+    return answer.content
+      ? { action: "accept", content: answer.content as Record<string, string | number | boolean | string[]> }
+      : { action: "accept" };
   };
 
   /**
@@ -73926,26 +73957,17 @@ export function createAgentChatService(args: {
         const target = managedSessions.get(chatId);
         if (!target || target.runtime?.kind !== "copilot") return { action: "cancel" };
         const request = rawRequest && typeof rawRequest === "object" ? rawRequest as Record<string, unknown> : {};
-        const source = typeof request.elicitationSource === "string" && request.elicitationSource.trim() ? request.elicitationSource.trim() : "An MCP server";
-        const message = typeof request.message === "string" && request.message.trim() ? request.message : `${source} is requesting input.`;
-        const url = request.mode === "url" && typeof request.url === "string" ? request.url : null;
-        const schema = request.requestedSchema && typeof request.requestedSchema === "object" ? request.requestedSchema as Record<string, unknown> : null;
-        const questions = url ? [] : mcpElicitationQuestions(schema).map(({ options, ...question }) => ({ ...question, ...(options ? { options } : {}) }));
-        const response = await requestChatInput({
-          chatSessionId: target.session.id,
-          title: `${source} needs your input`,
-          body: url ? `${message}\n\n${url}` : message,
+        const { response, answer } = await askMcpElicitation(target, buildMcpElicitationCard({
           source: "ade",
-          kind: questions.length ? "structured_question" : "approval",
-          ...(questions.length ? { questions } : {}),
-        });
-        if (response.decision === "decline") return answeredOnCard(response, { action: "decline" });
-        if (response.decision === "cancel" || response.timedOut) return answeredOnCard(response, { action: "cancel" });
-        if (url) return answeredOnCard(response, { action: "accept" });
-        return answeredOnCard(response, {
-          action: "accept",
-          content: mcpElicitationContent(schema, response.answers, response.responseText) as Record<string, string | number | boolean | string[]>,
-        });
+          itemId: `mcp-elicitation:copilot:${typeof request.requestId === "string" && request.requestId ? request.requestId : randomUUID()}`,
+          serverName: typeof request.elicitationSource === "string" ? request.elicitationSource : null,
+          mode: typeof request.mode === "string" ? request.mode : null,
+          message: typeof request.message === "string" ? request.message : null,
+          url: request.mode === "url" && typeof request.url === "string" ? request.url : null,
+          requestedSchema: request.requestedSchema,
+          turnId: target.runtime?.activeTurnId ?? null,
+        }));
+        return answeredOnCard(response, answer);
       };
       acquired.pooled.bridge.onMcpAuthRequest = async (chatId, _waiterId, request) => {
         const target = managedSessions.get(chatId);
@@ -88034,22 +88056,17 @@ export function createAgentChatService(args: {
       }
 
       if (pending.kind === "mcp_elicitation") {
-        const accepted = resolvedDecision === "accept" || resolvedDecision === "accept_for_session";
+        const answer = mcpElicitationAnswer({
+          // An approval Codex raised on this method answers with the (empty) form's content, as before.
+          mode: pending.elicitationMode ?? "form",
+          schema: pending.elicitationSchema ?? null,
+          persistScope: pending.elicitationPersistScope ?? null,
+        }, { decision: resolvedDecision, answers, responseText });
         ensureWritable();
         runtime.sendResponse(pending.requestId, {
-          action: accepted
-            ? "accept"
-            : resolvedDecision === "cancel"
-              ? "cancel"
-              : "decline",
-          content: accepted
-            ? mcpElicitationContent(pending.elicitationSchema, answers, responseText)
-            : null,
-          _meta: accepted
-            && resolvedDecision === "accept_for_session"
-            && pending.elicitationPersistScope
-            ? { persist: pending.elicitationPersistScope }
-            : null,
+          action: answer.action,
+          content: answer.action === "accept" ? answer.content ?? mcpElicitationContent(pending.elicitationSchema, undefined, null) : null,
+          _meta: answer.action === "accept" && answer.persist ? { persist: answer.persist } : null,
         });
         completeCodexPendingInput();
         return;
@@ -97010,8 +97027,82 @@ export function createAgentChatService(args: {
       return answered;
     }
 
+    return parkLocalPendingInput(managed, request, {
+      kind: "tool_call",
+      description: args.eventDescription ?? request.description ?? args.body,
+      ...(args.eventDetail !== undefined ? { detail: args.eventDetail } : {}),
+    }, args);
+  };
+
+  /**
+   * An MCP server's elicitation on the shared card path (`mcpElicitation.ts`
+   * builds the card), for every provider whose host callback can wait on it:
+   * Claude, Copilot and the ACP agents. Codex answers its own JSON-RPC request
+   * from `runtime.approvals` instead, with the same card and translation.
+   *
+   * A host policy that refuses whatever it is not told to allow has no one
+   * behind it to answer: the card and its receipt are written and declined.
+   */
+  const askMcpElicitation = async (
+    managed: ManagedChatSession,
+    card: McpElicitationCard,
+    args: Pick<RequestChatInputArgs, "timeoutMs" | "signal"> = {},
+  ): Promise<{
+    response: Awaited<ReturnType<typeof parkLocalPendingInput>>;
+    answer: McpElicitationAnswer;
+  }> => {
+    const itemId = card.request.itemId ?? card.request.requestId;
+    const log = (result: string): void => {
+      logger.info("agent_chat.mcp_elicitation", {
+        sessionId: managed.session.id,
+        provider: managed.session.provider,
+        server: card.serverName,
+        mode: card.mode,
+        result,
+      });
+    };
+    if (permissionPolicyDeniesByFallback(managed.session)) {
+      emitPendingInputRequest(managed, card.request, card.ui);
+      emitPendingInputResolved(managed, {
+        itemId,
+        decision: "decline",
+        turnId: card.request.turnId ?? null,
+        questions: card.request.questions,
+      });
+      log("declined_by_policy");
+      return { response: { decision: "decline", answers: {}, responseText: null }, answer: { action: "decline" } };
+    }
+    const response = await parkLocalPendingInput(managed, card.request, card.ui, args);
+    const answer = mcpElicitationAnswer(card, { ...response, answers: response.rawAnswers ?? response.answers });
+    log(response.timedOut ? "timed_out" : answer.action === "accept" ? "accepted" : answer.action);
+    return { response, answer };
+  };
+
+  /**
+   * Show a card in `managed.localPendingInputs` and wait for its answer: the
+   * one answer path for a card that is not a provider's own JSON-RPC request.
+   * An abort, a turn ending or `timeoutMs` cancels it; an automation run with
+   * nobody behind it has it declined (`refuseCardNobodyCanAnswer`).
+   */
+  const parkLocalPendingInput = async (
+    managed: ManagedChatSession,
+    request: PendingInputRequest,
+    ui: { kind: "command" | "file_change" | "tool_call"; description: string; detail?: Record<string, unknown> },
+    args: Pick<RequestChatInputArgs, "timeoutMs" | "signal" | "beforeAccept"> = {},
+  ): Promise<{
+    decision: string;
+    answers: Record<string, string[]>;
+    rawAnswers?: Record<string, string | string[]>;
+    responseText: string | null;
+    timedOut?: boolean;
+    byPerson?: boolean;
+  }> => {
+    const itemId = request.itemId ?? request.requestId;
     let timedOut = false;
     let expiry: ReturnType<typeof setTimeout> | null = null;
+    // Removed once the card settles: a long-lived signal (an ACP session's)
+    // would otherwise keep one listener per card it ever raised.
+    const onAbort = (): void => cancelLocalPendingInput(managed, itemId);
     const response = await new Promise<{
       decision?: AgentChatApprovalDecision;
       answers?: Record<string, string | string[]>;
@@ -97023,12 +97114,8 @@ export function createAgentChatService(args: {
         return;
       }
       managed.localPendingInputs.set(itemId, { request, resolve, ...(args.beforeAccept ? { beforeAccept: args.beforeAccept } : {}) });
-      emitPendingInputRequest(managed, request, {
-        kind: "tool_call",
-        description: args.eventDescription ?? request.description ?? args.body,
-        ...(args.eventDetail !== undefined ? { detail: args.eventDetail } : {}),
-      });
-      args.signal?.addEventListener("abort", () => cancelLocalPendingInput(managed, itemId), { once: true });
+      emitPendingInputRequest(managed, request, ui);
+      args.signal?.addEventListener("abort", onAbort, { once: true });
       if (args.timeoutMs && args.timeoutMs > 0) {
         const expire = () => {
           const pending = managed.localPendingInputs.get(itemId);
@@ -97048,12 +97135,16 @@ export function createAgentChatService(args: {
       }
     }).finally(() => {
       if (expiry) clearTimeout(expiry);
+      args.signal?.removeEventListener("abort", onAbort);
     });
 
     const normalizedAnswers = normalizePendingInputAnswers(request, response.answers, response.responseText);
     return {
       decision: response.decision ?? "none",
       answers: normalizedAnswers,
+      // As the card sent them, before the question cleanup trims and drops
+      // values: an MCP form's enum values go back exactly as the server wrote them.
+      ...(response.answers ? { rawAnswers: response.answers } : {}),
       responseText: typeof response.responseText === "string" ? response.responseText : null,
       ...(timedOut ? { timedOut: true } : {}),
       ...(response.byPerson === true && !timedOut ? { byPerson: true } : {}),
@@ -99372,6 +99463,7 @@ ${schedule.prompt}`
     interruptWithQueueMode: stopRequestedOrCliInterrupt,
     noteUsageSnapshot,
     stopTask,
+    backgroundCommand,
     messageSubagent,
     controlSubagent,
     restartSession: async (restartArgs: AgentChatRestartSessionArgs) => {

@@ -138,6 +138,7 @@ import {
   type FoldedMessageSource,
 } from "./userMessageBody";
 import { ChatFindLayer } from "./ChatFindLayer";
+import { ChatCommandBackgroundAction, ChatCommandBackgroundingProvider, latestBackgroundableEntry } from "./ChatCommandBackgroundAction";
 import { ChipPrOpensInProjectContext } from "./chatPrProjectOpen";
 import type { ChatFindSource, ChatFindSourceSnapshot } from "./useChatFindIndex";
 import type { ChatThreadComment } from "../../../shared/threadComments";
@@ -2491,6 +2492,9 @@ function WorkingIndicator({
   const [activityOpen, setActivityOpen] = useState(false);
   const steadyStatus = useSteadyWorkingStatus(activity, activityKind);
   const hasToolActivity = toolEntries.length > 0;
+  // The turn's calls are folded under this line by default, so a running
+  // command's "Run in background" is offered here until they are shown.
+  const backgroundableEntry = useMemo(() => latestBackgroundableEntry(toolEntries), [toolEntries]);
   // The status line swaps between a bare <span> and an expander <button> the
   // moment the turn's first tool entry lands, which makes React unmount and
   // remount the timer element. Painting through a *callback* ref (rather than
@@ -2543,6 +2547,7 @@ function WorkingIndicator({
   return (
     <div className="min-w-0 max-w-full">
       {hasToolActivity ? (
+        <div className="flex max-w-full items-center gap-2">
         <button
           type="button"
           aria-expanded={activityOpen}
@@ -2552,6 +2557,10 @@ function WorkingIndicator({
         >
           {status}
         </button>
+        {!activityOpen && backgroundableEntry ? (
+          <ChatCommandBackgroundAction key={backgroundableEntry.itemId} entry={backgroundableEntry} />
+        ) : null}
+        </div>
       ) : status}
       <AnimatePresence initial={false}>
         {hasToolActivity && activityOpen ? (
@@ -10789,6 +10798,7 @@ function AgentChatMessageListMain({
     <ProofCitationProvider artifacts={proofArtifacts} allowLocalArtifactProtocol={allowLocalProofArtifactProtocol}>
     <SceneAnswerContext.Provider value={sceneAnswers}>
     <RowEntranceGateContext.Provider value={rowEntranceGate}>
+    <ChatCommandBackgroundingProvider sessionId={sessionId} provider={sessionProvider}>
     <div
       ref={listRootRef}
       data-chat-message-list-root=""
@@ -10930,6 +10940,7 @@ function AgentChatMessageListMain({
         />
       ) : null}
     </div>
+    </ChatCommandBackgroundingProvider>
     </RowEntranceGateContext.Provider>
     </SceneAnswerContext.Provider>
     </ProofCitationProvider>

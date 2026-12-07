@@ -87,6 +87,8 @@ import {
   normalizeAcpConfigOptions,
   type AcpAgentCapabilities,
   type AcpContentBlock,
+  type AcpCreateElicitationRequest,
+  type AcpCreateElicitationResponse,
   type AcpMcpServer,
   type AcpNewSessionResponse,
   type AcpPromptResponse,
@@ -217,6 +219,12 @@ export type AcpSessionCallbacks = {
   onPermissionRequested: (pending: AcpPendingPermission) => void;
   /** The permission request settled. Drop the card. */
   onPermissionSettled: (requestId: string, outcome: "selected" | "cancelled" | "closed") => void;
+  /**
+   * The agent asked for a form or a link (`elicitation/create`). Resolve with
+   * the person's answer. `signal` aborts when the agent process exits or the
+   * session closes; answer `cancel` then. Absent: every ask is cancelled.
+   */
+  onElicitationRequested?: (request: AcpCreateElicitationRequest, signal: AbortSignal) => Promise<AcpCreateElicitationResponse>;
   /** The advertised slash command list changed. */
   onSlashCommands?: (commands: AcpSlashCommand[]) => void;
   /** The agent reported session config options or a mode change. */
@@ -712,6 +720,29 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     ),
   );
 
+  // Aborted when the session closes or the process exits, so an open card
+  // stops waiting for an agent that can no longer read its answer.
+  const elicitationAbort = new AbortController();
+  unsubscribers.push(() => elicitationAbort.abort());
+  unsubscribers.push(
+    connection.onRequest(
+      ACP_METHOD.elicitationCreate,
+      async (params): Promise<AcpCreateElicitationResponse> => {
+        const request = (params ?? {}) as AcpCreateElicitationRequest;
+        if (!callbacks.onElicitationRequested || elicitationAbort.signal.aborted) return { action: "cancel" };
+        return callbacks.onElicitationRequested(request, elicitationAbort.signal);
+      },
+      {
+        // As for permissions: a pooled process's ask belongs to the session it names.
+        matches: (params) => {
+          if (!params || typeof params !== "object" || Array.isArray(params)) return false;
+          const requestSessionId = (params as { sessionId?: unknown }).sessionId;
+          return typeof requestSessionId === "string" && requestSessionId === sessionId;
+        },
+      },
+    ),
+  );
+
   for (const [method, read] of Object.entries(dialect.extensionNotifications)) {
     unsubscribers.push(
       connection.onNotification(method, (params) => {
@@ -732,6 +763,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     connection.onExit((exit) => {
       processExited = true;
       permissionBridge.rejectAll("the agent process exited");
+      elicitationAbort.abort();
       callbacks.onProcessExit?.({ code: exit.code, signal: exit.signal, stderrTail: exit.stderrTail });
     }),
   );

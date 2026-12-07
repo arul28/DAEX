@@ -35,7 +35,7 @@ package (deprecated). See `packages/MIGRATING-TO-DAEX-DEV.md`.
 | `packages/demo/` | DataDesk reference app and live e2e. |
 | `apps/ade-cli/src/bootstrap.ts`, `services/runtime/parentDeathWatchdog.ts` | `runtimeProfile: "embedded"` and the parent-death watchdog. |
 | `apps/desktop/src/shared/callerMcpServers.ts`, `hostSessionConfig.ts`, `permissionPolicy.ts`, `providers.ts`, `pathContainment.ts` | Engine-side honesty tables, policy rules, `ShippedProvider`, path containment. |
-| `apps/desktop/src/main/services/chat/personalSession.ts`, `claudeToolGate.ts`, `codexApprovalContainment.ts`, `codexMcpElicitation.ts` | Personal chat cwd and prompt; the Claude tool gate; Codex approval containment and MCP elicitation. |
+| `apps/desktop/src/main/services/chat/personalSession.ts`, `claudeToolGate.ts`, `codexApprovalContainment.ts`, `codexMcpToolApproval.ts` | Personal chat cwd and prompt; the Claude tool gate; Codex approval containment and MCP tool approval. |
 | `apps/desktop/src/main/services/ai/providerStatusProbe.ts` (+ `providerBinaryResolvers.ts`, `providerAuthResolvers.ts`, `providerProbeSeams.ts`, `providerStatusDetails.ts`), `apps/desktop/src/shared/providerRemediation.ts` | The `providers.status` probe and the shared install/login/docs table. |
 | `apps/ade-cli/scripts/build-runtime-npm-packages.mjs`, `verify-runtime-package-contents.mjs`, `.github/workflows/publish-runtime-packages.yml` | Build, verify and publish the `@ade-dev/runtime*` packages on `release.published`. |
 | `scripts/check-package-licenses.mjs` | License consistency check for published packages. |
@@ -304,7 +304,7 @@ both the Claude gate and the Codex handlers.
   policy only answers what Codex raises: sandbox escapes
   (`codexApprovalContainment.ts`) and MCP tool calls. Codex asks before every MCP
   tool call via `mcpServer/elicitation/request`; the tool name comes from
-  `_meta.tool_name` or the message (`codexMcpElicitation.ts`), and is judged on
+  `_meta.tool_name` or the message (`codexMcpToolApproval.ts`), and is judged on
   `mcp:<server>:<tool>`. Unparseable names are judged on the server alone.
 - Summary: `permissionCapability` `{ level, mechanism, residual }`.
 

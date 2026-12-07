@@ -1494,6 +1494,51 @@ describe("permission round trip", () => {
     expect(agent.methodsReceived().filter((method) => method === ACP_METHOD.sessionClose)).toHaveLength(1);
   });
 
+  it("advertises elicitation on a chat's pooled process and answers each ask from the session it names", async () => {
+    const agent = createMockAcpAgent();
+    let nextSession = 1;
+    agent.on(ACP_METHOD.sessionNew, () => ({ result: { sessionId: `session-${nextSession++}` } }));
+    const pool = createAcpSessionPool();
+    openHarnesses.push(() => pool.disposeAll("test teardown"));
+    const asked: Record<string, unknown[]> = { first: [], second: [] };
+    const open = (sessionToken: string, key: "first" | "second") => openAcpSession({
+      dialect: kimiDialect,
+      cwd: "/lane/worktree",
+      spawnPlan: kimiDialect.buildSpawnPlan({ binaryPath: "/bin/kimi", cwd: "/lane/worktree", baseEnv: {} }),
+      sessionToken,
+      pool,
+      spawnOverride: () => agent.child,
+      callbacks: {
+        onEvents: () => undefined,
+        onPermissionRequested: () => undefined,
+        onPermissionSettled: () => undefined,
+        onElicitationRequested: async (request) => {
+          asked[key]!.push(request);
+          return { action: "accept", content: { color: key } };
+        },
+      },
+    });
+    const [firstSession, secondSession] = await withDeadline("pooled opens", Promise.all([
+      open("chat-first", "first"),
+      open("chat-second", "second"),
+    ]));
+    const initialize = agent.received.find((entry) => entry.method === ACP_METHOD.initialize);
+    expect((initialize?.params as { clientCapabilities?: Record<string, unknown> }).clientCapabilities?.elicitation)
+      .toEqual({ form: {}, url: {} });
+
+    const answer = agent.callClient(ACP_METHOD.elicitationCreate, {
+      sessionId: secondSession.sessionId,
+      mode: "form",
+      message: "Pick a color",
+      requestedSchema: { type: "object", properties: { color: { type: "string" } } },
+    });
+    await expect(withDeadline("elicitation", answer)).resolves.toEqual({ action: "accept", content: { color: "second" } });
+    expect(asked.first).toHaveLength(0);
+    expect(asked.second).toHaveLength(1);
+    await firstSession.close("test finished");
+    await secondSession.close("test finished");
+  });
+
   it("answers cancelled for every open request when the turn is cancelled", async () => {
     const harness = makeHarness(qwenDialect);
     harness.agent.on(ACP_METHOD.sessionCancel, () => ({ result: {} }));

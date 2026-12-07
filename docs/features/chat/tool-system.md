@@ -34,9 +34,9 @@ DAEX's `ask_user` and approval-gated built-ins.
 - **camelCase vs snake_case PR tools.** The camelCase `pr*` names
   (`prGetChecks`, …) are not tools. Do not "fix" a snake_case name.
 - **Ask-user shapes differ per provider.** Claude's `AskUserQuestion` input is
-  coerced to `AskUserToolInput` in `agentChatService`. Codex and Claude MCP
-  elicitations (`buildClaudeElicitationHandler`) share
-  `codexMcpElicitation.ts` for questions and answers; the request shapes differ.
+  coerced to `AskUserToolInput` in `agentChatService`. MCP elicitations from
+  Claude, Codex, Copilot and ACP agents share `mcpElicitation.ts` for the card
+  and the answer; only the request envelopes differ.
 
 ## Structured SDK tool results
 

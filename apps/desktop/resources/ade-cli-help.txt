@@ -881,6 +881,8 @@ Work chats
     $ daex chat interrupt <session> --mode <mode>   stop_and_clear | stop_only | stop_and_background | stop_and_clear_and_background
                                                     | stop_and_clear_and_children | stop_everything_and_children
     $ daex chat stop-task <session> <taskId>        Stop one Claude or OpenCode background task; siblings keep running
+    $ daex chat background-command <session> <itemId>
+                                                    Move a running Claude Bash/PowerShell call (its tool row's item id) to background work; Claude is woken when it exits
     $ daex chat restart [<session>] [--stop | --after-turn]
                                                     Restart the agent session: fresh process, same conversation (picks up new skills/plugins/MCP).
                                                     With no session, restarts your own chat once this turn ends (--stop is ignored for your own chat)

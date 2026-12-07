@@ -872,7 +872,7 @@ struct WorkToolCardFold {
 
   mutating func consume(_ envelope: WorkChatEnvelope) {
     switch envelope.event {
-    case .toolCall(let tool, let argsText, let itemId, _, let turnId):
+    case .toolCall(let tool, let argsText, let itemId, let parentItemId, let turnId):
       if suppressedPendingItemIds.contains(itemId) {
         return
       }
@@ -894,7 +894,8 @@ struct WorkToolCardFold {
         completedAt: nil,
         argsText: nonEmpty(argsText),
         resultText: cardsById[itemId]?.resultText,
-        turnId: turnId ?? cardsById[itemId]?.turnId
+        turnId: turnId ?? cardsById[itemId]?.turnId,
+        parentItemId: parentItemId ?? cardsById[itemId]?.parentItemId
       )
     case .toolResult(let tool, let resultText, let itemId, _, let turnId, let status, _, _):
       // Skip results only when the corresponding call was intentionally
@@ -923,7 +924,8 @@ struct WorkToolCardFold {
         sessionId: envelope.sessionId,
         resultSequence: envelope.sequence,
         resultSourceOffset: envelope.sourceOffset,
-        turnId: turnId ?? existing?.turnId
+        turnId: turnId ?? existing?.turnId,
+        parentItemId: existing?.parentItemId
       )
     case .webSearch(let query, let action, let actions, let results, let status, let itemId, let turnId):
       // Web searches are tool calls — render them as tool cards so they're

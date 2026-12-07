@@ -658,7 +658,8 @@ extension WorkChatSessionView {
       isExpanded: cardIsExpanded(group.id, entryId: entryId),
       onToggle: { toggleCard(group.id, entryId: entryId) },
       expandedMemberIds: cardExpansion.expandedIds,
-      onToggleMember: { memberId in toggleNestedCard(memberId) }
+      onToggleMember: { memberId in toggleNestedCard(memberId) },
+      onRunInBackground: onBackgroundCommand
     )
   }
 
@@ -685,7 +686,8 @@ extension WorkChatSessionView {
       },
       onOpenPr: { prNumber in
         Task { await onOpenPr(prNumber) }
-      }
+      },
+      onRunInBackground: onBackgroundCommand
     )
     .equatable()
   }

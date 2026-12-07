@@ -987,6 +987,8 @@ struct WorkChatSessionView: View {
   /// `chat.continueUsageLimitOnAlternate` — starts the task on another account.
   var onContinueUsageLimitOnAlternate: (@MainActor () async -> Void)? = nil
   var onStopSubagentTask: (@MainActor (String) async -> Void)? = nil
+  /// `chat.backgroundCommand` for a running Claude command row, by its item id.
+  var onBackgroundCommand: (@MainActor (String) async -> Void)? = nil
   /// Opens a spawned child chat on its machine; the CTO thread's spawn rows use it.
   var onSelectSubagent: (@MainActor (WorkSubagentSnapshot) async -> Void)? = nil
   /// Opens a chat the CTO started on another machine or ADE Cloud.
