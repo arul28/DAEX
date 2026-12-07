@@ -69,11 +69,6 @@ export function withStandIns(record: McpLaunchRecord, standIns: ReadonlyMap<stri
   return standIns.size ? { ...record, knownAs: new Map([...record.knownAs, ...standIns]) } : record;
 }
 
-/** Does the registry still give this server what the runtime started it with (same place, same credential)? */
-export function launchedUnchanged(record: McpLaunchRecord, name: string, server: CallerMcpServers[string]): boolean {
-  return record.targets.get(name)?.key === mcpLaunchTarget(server).key;
-}
-
 /**
  * The registry server a tool result came from: by the server name the
  * provider reports, else by the `mcp__<name>__` tool prefix. `knownAs` maps

@@ -7663,16 +7663,14 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
               })),
           },
         }),
-        // A server signed in (or with a header) connects; any other asks for a sign-in, as `check` says.
-        connections: async (args: { servers: Array<{ name: string; transport: string; enabled: boolean; headerNames: string[] }> }) => ({
+        // A server signed in connects; any other asks for a sign-in, as `check` says.
+        connections: async (args: { names: string[] }) => ({
           ok: true as const,
           value: {
             repaired: [],
-            connections: args.servers
-              .filter((server) => server.transport !== "stdio" && server.enabled)
-              .map((server) => (signedIn.has(server.name) || server.headerNames.length
-                ? { server: server.name, state: "connected" as const, transport: "http" as const, toolCount: 12, signInOffered: false, toolsNeedingSignIn: null, turnedAway: false, checkedAt: new Date().toISOString() }
-                : { server: server.name, state: "needs-sign-in" as const, transport: "http" as const, checkedAt: new Date().toISOString() })),
+            connections: args.names.map((name) => (signedIn.has(name)
+              ? { server: name, state: "connected" as const, transport: "http" as const, toolCount: 12, signInOffered: false, toolsNeedingSignIn: null, turnedAway: false, checkedAt: new Date().toISOString() }
+              : { server: name, state: "needs-sign-in" as const, transport: "http" as const, checkedAt: new Date().toISOString() })),
           },
         }),
         signIn: async (args: { server: { name: string } }) => {

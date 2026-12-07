@@ -226,16 +226,20 @@ function launchServerAt(
   args: ClaudeUserServersArgs,
   userName: string,
   raw: unknown,
-  userNames: ReadonlySet<string>,
+  /**
+   * For a stand-in (the launch server then runs under `userName` and its own
+   * name is dropped): the names the user's config also has. A launch name
+   * among them, or a caller's own server, keeps its name: dropping it would
+   * revive the user's copy or hide the caller's tools. Null when the match
+   * only drops the user's copy (the machine login's config).
+   */
+  standIn: { userNames: ReadonlySet<string> } | null,
 ): { name: string; server: ClaudeLaunchServer } | null {
   if (!isRecord(raw) || (raw.type !== "http" && raw.type !== "sse") || typeof raw.url !== "string") return null;
   const url = raw.url;
   const matches: Array<{ name: string; server: Extract<ClaudeLaunchServer, { url: string }> }> = [];
   for (const [name, entry] of Object.entries(args.launchServers ?? {})) {
-    // A launch name the user's config also has, or a caller's own server,
-    // keeps its name: dropping it would revive the user's copy or hide the
-    // caller's tools.
-    if (args.keepNames?.has(name) || (name !== userName && userNames.has(name))) continue;
+    if (standIn && (args.keepNames?.has(name) || (name !== userName && standIn.userNames.has(name)))) continue;
     const launch = claudeLaunchServer(entry);
     if (launch && launch.type !== "stdio" && sameMcpServerUrl(launch.url, url)) matches.push({ name, server: launch });
   }
@@ -300,17 +304,19 @@ function claudePlan(args: ClaudeUserServersArgs): ClaudePlan {
   const skip = new Set(args.skipNames ?? []);
   // The project's `.mcp.json` outranks the user scope; a launch entry would
   // replace the project's server.
+  const projectNames = new Set<string>();
   for (const root of [args.cwd, ...(args.projectRoots ?? [])]) {
     const projectMcp = readJson(path.join(root, ".mcp.json"));
-    if (isRecord(projectMcp?.mcpServers)) for (const name of Object.keys(projectMcp.mcpServers)) skip.add(name);
+    if (isRecord(projectMcp?.mcpServers)) for (const name of Object.keys(projectMcp.mcpServers)) projectNames.add(name);
   }
+  for (const name of projectNames) skip.add(name);
   const accountPath = claudeGlobalConfigPath(args.env);
   const own = claudeEffectiveServers(readJson(accountPath), args);
-  const ownNames = new Set(own.servers.keys());
   for (const name of [...own.off, ...own.ambiguous]) skip.add(name);
+  const userNames = new Set([...own.servers.keys(), ...projectNames]);
   for (const [name, server] of own.servers) {
     if (skip.has(name)) continue;
-    const shadow = launchServerAt(args, name, server, ownNames);
+    const shadow = launchServerAt(args, name, server, { userNames });
     if (shadow) {
       plan.shadowed.push({ name, server: shadow.server, replaces: shadow.name });
       continue;
@@ -324,7 +330,7 @@ function claudePlan(args: ClaudeUserServersArgs): ClaudePlan {
     const base = claudeEffectiveServers(readJson(basePath), args);
     for (const name of [...base.off, ...base.ambiguous]) skip.add(name);
     for (const [name, raw] of base.servers) {
-      if (skip.has(name) || own.servers.has(name) || launchServerAt(args, name, raw, ownNames)) continue;
+      if (skip.has(name) || own.servers.has(name) || launchServerAt(args, name, raw, null)) continue;
       const server = claudeLaunchServer(raw);
       if (server) plan.inherited.push({ name, server });
     }

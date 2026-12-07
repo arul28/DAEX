@@ -542,20 +542,57 @@ function jsonServerTable(file: string, key: string | null): Record<string, unkno
 }
 
 /**
- * The URLs of remote servers a project's `.mcp.json` names, approved or not.
+ * The server tables Claude loads: `user` from each config home's
+ * `.claude.json` (user scope and this project's local scope), `project` the
+ * project `.mcp.json` servers the user approved.
+ */
+function claudeServerTables(
+  env: NodeJS.ProcessEnv,
+  baseEnv: NodeJS.ProcessEnv,
+  homeDir: string,
+  roots: readonly string[],
+): { user: Array<Record<string, unknown> | null>; project: Array<Record<string, unknown> | null> } {
+  const configDirs = [env, baseEnv]
+    .map((candidate) => {
+      const dir = candidate.CLAUDE_CONFIG_DIR?.trim();
+      return dir ? path.resolve(dir) : homeDir;
+    })
+    .filter((dir, index, all) => all.findIndex((other) => pathsEqual(other, dir)) === index);
+  const user: Array<Record<string, unknown> | null> = [];
+  const approvals: Array<Record<string, unknown>> = [];
+  for (const dir of configDirs) {
+    const config = readJson(path.join(dir, ".claude.json"));
+    const settings = readJson(path.join(dir === homeDir ? path.join(homeDir, ".claude") : dir, "settings.json"));
+    if (settings) approvals.push(settings);
+    if (!config) continue;
+    user.push(isRecord(config.mcpServers) ? config.mcpServers : null);
+    if (isRecord(config.projects)) {
+      for (const [projectPath, entry] of Object.entries(config.projects)) {
+        if (isRecord(entry) && roots.some((root) => pathsEqual(projectPath, root))) {
+          user.push(isRecord(entry.mcpServers) ? entry.mcpServers : null);
+          approvals.push(entry);
+        }
+      }
+    }
+  }
+  for (const root of roots) {
+    for (const name of ["settings.json", "settings.local.json"]) {
+      const settings = readJson(path.join(root, ".claude", name));
+      if (settings) approvals.push(settings);
+    }
+  }
+  const project = roots.map((root) => claudeApprovedProjectServers(jsonServerTable(path.join(root, ".mcp.json"), "mcpServers"), approvals));
+  return { user, project };
+}
+
+/**
+ * The URLs of the approved project `.mcp.json` servers Claude starts here.
  * Claude's launch never replaces those (they outrank the user scope), so a
  * registry server at one of them stays left to the project's copy.
  */
-export function claudeProjectServerUrls(roots: readonly string[]): string[] {
-  const urls: string[] = [];
-  for (const root of roots) {
-    const table = jsonServerTable(path.join(root, ".mcp.json"), "mcpServers");
-    for (const raw of Object.values(table ?? {})) {
-      const url = isRecord(raw) ? raw.url : null;
-      if (typeof url === "string") urls.push(url);
-    }
-  }
-  return urls;
+export function claudeProjectServerUrls(args: { cwd: string; env?: NodeJS.ProcessEnv; projectRoots?: readonly string[] }): string[] {
+  const { project } = claudeServerTables(args.env ?? process.env, process.env, os.homedir(), [args.cwd, ...(args.projectRoots ?? [])]);
+  return project.flatMap((table) => Object.values(table ?? {}).flatMap((raw) => (isRecord(raw) && typeof raw.url === "string" ? [raw.url] : [])));
 }
 
 /**
@@ -619,35 +656,8 @@ export function providerLoadedMcpServers(
   const distinct = (files: string[]): string[] => files.filter((file, index) => files.findIndex((other) => pathsEqual(other, file)) === index);
   switch (provider) {
     case "claude": {
-      const configDirs = distinct([env, baseEnv].map((candidate) => {
-        const dir = candidate.CLAUDE_CONFIG_DIR?.trim();
-        return dir ? path.resolve(dir) : homeDir;
-      }));
-      const approvals: Array<Record<string, unknown>> = [];
-      for (const dir of configDirs) {
-        const config = readJson(path.join(dir, ".claude.json"));
-        const settings = readJson(path.join(dir === homeDir ? path.join(homeDir, ".claude") : dir, "settings.json"));
-        if (settings) approvals.push(settings);
-        if (!config) continue;
-        tables.push(isRecord(config.mcpServers) ? config.mcpServers : null);
-        if (isRecord(config.projects)) {
-          for (const [projectPath, entry] of Object.entries(config.projects)) {
-            if (isRecord(entry) && roots.some((root) => pathsEqual(projectPath, root))) {
-              tables.push(isRecord(entry.mcpServers) ? entry.mcpServers : null);
-              approvals.push(entry);
-            }
-          }
-        }
-      }
-      for (const root of roots) {
-        for (const name of ["settings.json", "settings.local.json"]) {
-          const settings = readJson(path.join(root, ".claude", name));
-          if (settings) approvals.push(settings);
-        }
-      }
-      for (const root of roots) {
-        tables.push(claudeApprovedProjectServers(jsonServerTable(path.join(root, ".mcp.json"), "mcpServers"), approvals));
-      }
+      const claude = claudeServerTables(env, baseEnv, homeDir, roots);
+      tables.push(...claude.user, ...claude.project);
       break;
     }
     case "codex":

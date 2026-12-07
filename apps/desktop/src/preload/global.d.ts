@@ -5783,7 +5783,7 @@ declare global {
          * server saved with the wrong transport is corrected (`repaired`).
          * Optional: an older desktop has no such call.
          */
-        connections?: (args: { servers: McpRegistryServer[]; force?: boolean }) => Promise<McpRegistryResult<McpRegistryConnections>>;
+        connections?: (args: { names: string[]; force?: boolean }) => Promise<McpRegistryResult<McpRegistryConnections>>;
         setSecret: (args: McpRegistrySecretRef & { value: string }) => Promise<McpRegistryResult<null>>;
         removeSecret: (args: McpRegistrySecretRef) => Promise<McpRegistryResult<null>>;
         /** Drops the vault items `server` no longer names; all of them when `keep` is null. */

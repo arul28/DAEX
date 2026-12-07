@@ -651,13 +651,12 @@ import { providerOwnMcpServerNames } from "../mcp/mcpProviderConfigScan";
 import {
   mcpRegistrySignInGap,
   mcpRegistryState,
-  isMcpAuthHeaderName,
   sameMcpServerUrl,
   type McpRegistryServer,
   type McpRegistryState,
 } from "../../../shared/mcpRegistry";
 import { noteMcpTurnedAway } from "../mcp/mcpTurnedAway";
-import { launchedUnchanged, mcpLaunchRecord, mcpLaunchTarget, registryServerOfTool, withStandIns, type McpLaunchRecord } from "../mcp/mcpLaunchRecord";
+import { mcpLaunchRecord, mcpLaunchTarget, registryServerOfTool, withStandIns, type McpLaunchRecord } from "../mcp/mcpLaunchRecord";
 import { isMcpSignInFailure } from "../mcp/mcpSignInFailure";
 import { readCachedMcpRegistry } from "../mcp/mcpRegistryCache";
 import type { McpRegistryAuthLookup } from "../mcp/mcpRegistryService";
@@ -14395,9 +14394,9 @@ export function createAgentChatService(args: {
   /**
    * Registry servers an agent in each chat was turned away from for want of a
    * sign-in (a tool call that came back 401 / "sign in again"), so the chat
-   * can offer DAEX's own Sign in rather than the agent's `/mcp`. Kept for the
-   * session; the chat status leaves out a name once its server is passed
-   * with another credential.
+   * can offer DAEX's own Sign in rather than the agent's `/mcp`: server name →
+   * the launch-target key it was refused under. A sign-in changes the key,
+   * which ends the hit; a refusal under the new key records it again.
    */
   const mcpSignInHitsBySession = new Map<string, Map<string, string>>();
 
@@ -14406,24 +14405,26 @@ export function createAgentChatService(args: {
     const launched = mcpRegistryLaunchedBySession.get(managed);
     if (!launched) return;
     const server = registryServerOfTool(launched.knownAs, event);
-    if (!server || !isMcpSignInFailure(event)) return;
-    // Remembered with the credential it was refused under (its target key),
-    // so a sign-in, which changes it, ends the hit for good.
-    const refusedUnder = launched.targets.get(server)?.key ?? "";
+    const target = server ? launched.targets.get(server) : undefined;
+    if (!server || !target || !isMcpSignInFailure(event)) return;
     const hits = mcpSignInHitsBySession.get(managed.session.id) ?? new Map<string, string>();
-    if (hits.get(server) === refusedUnder) return;
-    hits.set(server, refusedUnder);
+    if (hits.get(server) === target.key) return;
+    hits.set(server, target.key);
     mcpSignInHitsBySession.set(managed.session.id, hits);
     logger.info("agent_chat.mcp_sign_in_needed", { sessionId: managed.session.id, provider: managed.session.provider, server });
     // Passed with no credential and turned away: Settings shows "Needs
     // sign-in" for it on this computer until someone signs in.
-    const target = launched.targets.get(server);
     const adeHome = args.machineAdeHome?.trim();
-    if (adeHome && target?.url && target.credential == null) noteMcpTurnedAway(adeHome, server, target.url, logger);
+    if (adeHome && target.url && target.credential == null) noteMcpTurnedAway(adeHome, server, target.url, logger);
   };
 
-  /** Records the user's names Claude runs registry servers under (`chatUserMcp.applyClaude`'s stand-ins). */
-  const noteMcpLaunchStandIns = (managed: ManagedChatSession, standIns: ReadonlyMap<string, string>): void => {
+  /**
+   * Adds the user's Claude servers to a query's MCP config
+   * (`chatUserMcp.applyClaude`; the chat's own servers keep their names) and
+   * records the user's names Claude now runs registry servers under.
+   */
+  const applyClaudeMcp = (managed: ManagedChatSession, options: Parameters<typeof chatUserMcp.applyClaude>[0]): void => {
+    const standIns = chatUserMcp.applyClaude(options, new Set(Object.keys(managed.session.mcpServers ?? {})));
     const launched = mcpRegistryLaunchedBySession.get(managed);
     if (launched) mcpRegistryLaunchedBySession.set(managed, withStandIns(launched, standIns));
   };
@@ -14449,7 +14450,7 @@ export function createAgentChatService(args: {
    * profile (side jobs, embedders, personal chats), get none: those callers
    * decide their own servers.
    */
-  const registryMcpServersForChat = (managed: ManagedChatSession): { servers: CallerMcpServers; gaps: string[]; withheld: string[] } | null => {
+  const registryMcpServersForChat = (managed: ManagedChatSession): { servers: CallerMcpServers; gaps: string[]; withheld: string[]; ownKeyed: string[] } | null => {
     const adeHome = args.machineAdeHome?.trim();
     if (!adeHome) return null;
     if (managed.session.strictMcpConfig === true || managed.session.sessionProfile === "light") return null;
@@ -14466,6 +14467,7 @@ export function createAgentChatService(args: {
           : {},
         gaps: [],
         withheld: [],
+        ownKeyed: [],
       };
     }
     // The real vault reader: a server held back for a missing sign-in must
@@ -14476,7 +14478,12 @@ export function createAgentChatService(args: {
       provider: managed.session.provider,
       readSecret: (vaultKey) => args.readAccountSecret?.(vaultKey) ?? null,
     });
-    return { servers: registry.servers ?? {}, gaps: mcpRegistryLaunchNotices(registry), withheld: registry.withheld.map((entry) => entry.server) };
+    return {
+      servers: registry.servers ?? {},
+      gaps: mcpRegistryLaunchNotices(registry),
+      withheld: registry.withheld.map((entry) => entry.server),
+      ownKeyed: registry.ownKeyed,
+    };
   };
 
   /** Those servers as the provider gets them; the first read in a runtime's life is recorded as its launch. */
@@ -14526,18 +14533,10 @@ export function createAgentChatService(args: {
     // Held back for a sign-in this account does not have, or turned away by
     // the server mid-chat while passed with none: the chat offers Sign in.
     const hits = mcpSignInHitsBySession.get(sessionId);
-    // A server whose credential is the person's own key (a header in its
-    // definition) is not one DAEX's Sign in can fix.
-    const adeHome = args.machineAdeHome?.trim();
-    const ownKeyed = new Set(hits?.size && adeHome
-      ? (readCachedMcpRegistry(adeHome, args.projectRoot).cached?.servers ?? [])
-        .filter((server) => server.headerNames.some(isMcpAuthHeaderName))
-        .map((server) => server.name)
-      : []);
+    // A refusal of the person's own key is not one DAEX's Sign in can fix.
+    const ownKeyed = new Set(registry?.ownKeyed ?? []);
     const needsSignIn = [...new Set([
       ...(registry?.withheld ?? []),
-      // Turned away, and still passed the credential it was refused under
-      // (none, or the token that was refused): a sign-in ends it.
       ...[...(hits ?? [])].filter(([name, refusedUnder]) => {
         const server = current[name];
         return server && server.type !== "stdio" && !ownKeyed.has(name) && mcpLaunchTarget(server).key === refusedUnder;
@@ -14546,7 +14545,7 @@ export function createAgentChatService(args: {
     const removed = [...launched.passed].filter((name) => !Object.hasOwn(current, name) && !callerOwns(name)).sort();
     const added: CallerMcpServers = {};
     for (const [name, server] of Object.entries(current)) {
-      if (!launchedUnchanged(launched, name, server) && !callerOwns(name)) added[name] = server;
+      if (launched.targets.get(name)?.key !== mcpLaunchTarget(server).key && !callerOwns(name)) added[name] = server;
     }
     if (!Object.keys(added).length) return { missing: [], changed: [], removed, needsSignIn };
     const leftOut = chatUserMcp.registryServersLeftToProvider(chatMcpTarget(managed), added);
@@ -56902,7 +56901,7 @@ export function createAgentChatService(args: {
     const options: ReturnType<typeof buildClaudeQueryOptions> = startsWarm
       ? { model: managed.session.model }
       : buildClaudeQueryOptions(managed, runtime);
-    if (!startsWarm) noteMcpLaunchStandIns(managed, chatUserMcp.applyClaude(options, new Set(Object.keys(managed.session.mcpServers ?? {}))));
+    if (!startsWarm) applyClaudeMcp(managed, options);
     if (runtime.forkFromSdkSessionId) {
       if (!runtime.sdkSessionId) {
         runtime.sdkSessionId = randomUUID();
@@ -57445,7 +57444,7 @@ export function createAgentChatService(args: {
       ignoresUserMcp: resolveClaudeStrictMcpConfig(managed.session, isLightweightSession(managed.session)),
     });
         const options = buildClaudeQueryOptions(managed, runtime);
-        noteMcpLaunchStandIns(managed, chatUserMcp.applyClaude(options, new Set(Object.keys(managed.session.mcpServers ?? {}))));
+        applyClaudeMcp(managed, options);
         if (runtime.forkFromSdkSessionId) {
           if (!runtime.sdkSessionId) {
             assignedSessionId = randomUUID();

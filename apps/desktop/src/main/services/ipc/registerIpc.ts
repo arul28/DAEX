@@ -1036,7 +1036,7 @@ import type {
   ComposioWhereScope,
 } from "../../../shared/composioConnections";
 import type { MacAppId, MacAppSettings } from "../../../shared/types/macAppsIntegration";
-import { normalizeMcpRegistry, type McpRegistryServer } from "../../../shared/mcpRegistry";
+import type { McpRegistryServer } from "../../../shared/mcpRegistry";
 import type {
   McpRegistryCheck,
   McpRegistryConnections,
@@ -13990,9 +13990,9 @@ export function registerIpc({
   );
   handle(
     IPC.mcpRegistryConnections,
-    async (_event, args?: { servers?: unknown; force?: boolean }): Promise<McpRegistryResult<McpRegistryConnections>> =>
+    async (_event, args?: { names?: unknown; force?: boolean }): Promise<McpRegistryResult<McpRegistryConnections>> =>
       await mcpRegistryService.connections(
-        normalizeMcpRegistry(args?.servers).map((server) => server.name),
+        Array.isArray(args?.names) ? args.names.filter((name): name is string => typeof name === "string") : [],
         { force: args?.force === true },
       ),
   );

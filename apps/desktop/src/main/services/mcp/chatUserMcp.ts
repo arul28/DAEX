@@ -66,7 +66,11 @@ export function createChatUserMcp(args: { projectRoot: string; logger?: Logger |
     if (!names.length) return left;
     const ownNames = providerOwnMcpServerNames(target.provider, { cwd: target.cwd });
     let projectServerUrls: string[] | null = null;
-    const projectUrls = () => (projectServerUrls ??= claudeProjectServerUrls([target.cwd, args.projectRoot]));
+    const projectUrls = () => (projectServerUrls ??= claudeProjectServerUrls({
+      cwd: target.cwd,
+      ...(target.env ? { env: target.env } : {}),
+      projectRoots: [args.projectRoot],
+    }));
     const loaded = providerLoadedMcpServers(target.provider, {
       cwd: target.cwd,
       ...(target.env ? { env: target.env } : {}),
@@ -161,8 +165,9 @@ export function createChatUserMcp(args: { projectRoot: string; logger?: Logger |
      * Claude, second half: add the user's servers to the launch's MCP config.
      * A server named there replaces the same name from `.claude.json`; every
      * other server of the user's still loads. Nothing when the query ignores
-     * the user's MCP config. Answers the user's names that now run a registry
-     * server (user name → registry name).
+     * the user's MCP config. A caller's own servers (`keepNames`) are never
+     * stood in for. Answers the user's names that now run a registry server
+     * (user name → registry name).
      */
     applyClaude(options: ClaudeMcpOptions, keepNames: ReadonlySet<string> = new Set()): ReadonlyMap<string, string> {
       const none = new Map<string, string>();

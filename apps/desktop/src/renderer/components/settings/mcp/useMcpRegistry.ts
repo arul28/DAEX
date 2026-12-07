@@ -219,7 +219,7 @@ export function useMcpRegistry(): McpRegistryApi {
     setChecking((current) => new Set([...current, ...ids.keys()]));
     let answers: ReadonlyMap<string, McpServerConnection>;
     try {
-      const result = await read({ servers: targets, force });
+      const result = await read({ names: targets.map((server) => server.name), force });
       if (!result.ok) throw new Error(result.message);
       const answered = new Map(result.value.connections.map((entry) => [entry.server, entry]));
       // A server the brain did not check (its saved copy is off, or not a URL
