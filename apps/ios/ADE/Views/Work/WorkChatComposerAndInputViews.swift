@@ -1651,9 +1651,34 @@ struct WorkStructuredQuestionCard: View {
           size: 18
         )
       }
-      Text(askerLine)
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(scoutAvatar == nil ? providerAccent : ADEColor.textPrimary)
+      if scoutAvatar == nil, let headline = question.cardHeadline, !headline.isEmpty {
+        // The agent card frame's header: who asks, small (the provider, then
+        // the MCP server), then what they ask.
+        VStack(alignment: .leading, spacing: 1) {
+          HStack(spacing: 5) {
+            Text(workChatSurfaceProviderName(resolvedProvider))
+              .font(.caption2)
+              .foregroundStyle(ADEColor.textSecondary)
+            if let server = question.serverName, !server.isEmpty {
+              Text(server)
+                .font(.caption2.monospaced())
+                .foregroundStyle(ADEColor.textSecondary)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(ADEColor.textSecondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .lineLimit(1)
+            }
+          }
+          Text(headline)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(providerAccent)
+            .lineLimit(2)
+        }
+      } else {
+        Text(askerLine)
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(scoutAvatar == nil ? providerAccent : ADEColor.textPrimary)
+      }
       Spacer(minLength: 0)
     }
     .accessibilityHidden(true)
@@ -1860,7 +1885,7 @@ struct WorkStructuredQuestionCard: View {
         .transition(.opacity)
       }
 
-      Button("Decline") {
+      Button(WorkAgentCardLabels.notNow) {
         Task { await declineQuestion() }
       }
       .buttonStyle(.glass)

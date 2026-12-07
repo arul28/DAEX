@@ -112,7 +112,7 @@ struct WorkPlanApprovalActionRow: View {
           let feedback = feedbackText.trimmingCharacters(in: .whitespacesAndNewlines)
           Task { await onDecision(.decline, feedback.isEmpty ? nil : feedback) }
         } label: {
-          Text("Send Rejection")
+          Text(WorkAgentCardLabels.planKeepPlanning)
             .font(.caption.weight(.semibold))
             .foregroundStyle(.white)
             .frame(maxWidth: .infinity)
@@ -121,7 +121,7 @@ struct WorkPlanApprovalActionRow: View {
         }
         .buttonStyle(.plain)
         .disabled(busy)
-        .accessibilityLabel("Send plan rejection")
+        .accessibilityLabel("Keep planning, with this feedback")
 
         Button {
           withAnimation(.smooth(duration: 0.2)) {
@@ -224,11 +224,11 @@ struct WorkPlanComposerStrip: View {
 
       if !rejectFlowVisible {
         compactActionButton(
-          title: "Approve",
+          title: WorkAgentCardLabels.planImplement,
           icon: "checkmark",
           tint: ADEColor.success,
           filled: true,
-          accessibilityLabel: "Approve plan and begin implementation"
+          accessibilityLabel: "Implement this plan"
         ) {
           Task { await onDecision(.accept, nil) }
         }
@@ -259,16 +259,16 @@ struct WorkPlanComposerStrip: View {
           }
           .menuOrder(.fixed)
           .disabled(busy)
-          .accessibilityLabel("More ways to approve this plan")
+          .accessibilityLabel("More ways to implement this plan")
           .accessibilityHint("Opens a menu with Implement in a new chat.")
         }
 
         compactActionButton(
-          title: "Reject",
-          icon: "xmark",
-          tint: ADEColor.danger,
+          title: WorkAgentCardLabels.planKeepPlanning,
+          icon: "arrow.uturn.backward",
+          tint: ADEColor.textSecondary,
           filled: false,
-          accessibilityLabel: "Reject plan and request revisions"
+          accessibilityLabel: "Keep planning and say what to change"
         ) {
           withAnimation(.smooth(duration: 0.2)) {
             rejectFlowVisible = true
@@ -642,7 +642,7 @@ struct WorkPlanFullScreenView: View {
       }
       .scrollIndicators(.hidden)
       .background(workChatCanvasBackground.ignoresSafeArea())
-      .navigationTitle("Plan ready")
+      .navigationTitle(WorkAgentCardLabels.planHeadline)
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .topBarLeading) {
@@ -663,14 +663,20 @@ struct WorkPlanFullScreenView: View {
   }
 }
 
-/// An agent's ask on the agent card frame (`providerMetadata.agentCard`): an
-/// MCP server's sign-in link or an MCP approval. The header says who asks (the
-/// provider, then the server); the buttons name what the answer does. A tap
-/// shows at once: the tapped button spins and says "Sending…", the others
-/// disable. The desktop twin is `AgentCardComposer.tsx`.
+/// An agent's ask on the agent card frame (`providerMetadata.agentCard`): any
+/// provider's tool, command or file approval, or an MCP server's sign-in link.
+/// The header says who asks (the provider, then the subagent and the server);
+/// the buttons name what the answer does. A tap shows at once: the tapped
+/// button spins and says "Sending…", the others disable. The desktop twin is
+/// `AgentCardComposer.tsx`.
 struct WorkAgentCardStrip: View {
-  let approval: WorkPendingApprovalModel
+  /// The card's item id: a new card starts fresh.
+  let itemId: String
   let card: WorkAgentCardModel
+  /// The provider's own words about the ask (the request's description).
+  var prose: String? = nil
+  /// The subagent that raised the card, named in the header.
+  var subagentName: String? = nil
   let busy: Bool
   var fallbackProvider: String? = nil
   let onDecision: @MainActor (AgentChatApprovalDecision) async -> Void
@@ -686,7 +692,7 @@ struct WorkAgentCardStrip: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 9) {
       header
-      if let detail = card.detail, !detail.isEmpty {
+      if card.kind != .approve, let detail = card.detail, !detail.isEmpty {
         // Masked, with each character a screen would not draw named, as every
         // approval shows its text.
         ScrollView {
@@ -720,7 +726,7 @@ struct WorkAgentCardStrip: View {
     )
     .accessibilityElement(children: .contain)
     .accessibilityLabel(card.headline)
-    .onChange(of: approval.id) { _, _ in
+    .onChange(of: itemId) { _, _ in
       opened = false
       tapped = nil
       status = nil
@@ -729,7 +735,7 @@ struct WorkAgentCardStrip: View {
 
   private var header: some View {
     HStack(alignment: .top, spacing: 9) {
-      Image(systemName: "powerplug.fill")
+      Image(systemName: card.kind == .approve && card.serverName == nil ? "checkmark.shield.fill" : "powerplug.fill")
         .font(.system(size: 13, weight: .semibold))
         .foregroundStyle(.white)
         .frame(width: 28, height: 28)
@@ -746,7 +752,7 @@ struct WorkAgentCardStrip: View {
           Text(workChatSurfaceProviderName(fallbackProvider))
             .font(.caption2)
             .foregroundStyle(ADEColor.textSecondary)
-          if let server = card.serverName, !server.isEmpty {
+          ForEach([subagentName, card.serverName].compactMap { $0?.isEmpty == false ? $0 : nil }, id: \.self) { server in
             Text(server)
               .font(.caption2.monospaced())
               .foregroundStyle(ADEColor.textSecondary)
@@ -838,7 +844,20 @@ struct WorkAgentCardStrip: View {
 
   @ViewBuilder
   private var approveBody: some View {
-    if let subject = card.subjectVerbatim, !subject.isEmpty {
+    // The provider's words, then the exact subject: masked first, then every
+    // character a screen would not draw named in place (`WorkApprovalTextView`).
+    // Both scroll when long; nothing is cut silently.
+    let shownProse = (card.detail ?? prose).map { workRedactCommandLine($0) }
+      .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || $0.trimmingCharacters(in: .whitespacesAndNewlines) == card.headline ? nil : $0 }
+    if let shownProse {
+      ScrollView {
+        WorkApprovalTextView(text: shownProse, font: .footnote, foreground: ADEColor.textSecondary)
+      }
+      .frame(maxHeight: 96)
+      .fixedSize(horizontal: false, vertical: true)
+    }
+    if let subject = card.subjectVerbatim, !subject.isEmpty,
+       !(shownProse?.contains(workRedactCommandLine(subject)) ?? false) || workHasHiddenApprovalChars(subject) {
       ScrollView {
         WorkApprovalTextView(text: workRedactCommandLine(subject), font: .caption.monospaced())
       }
@@ -854,6 +873,11 @@ struct WorkAgentCardStrip: View {
         secondaryButton(label, id: "accept_for_session") { answer("accept_for_session", .acceptForSession) }
       }
       primaryButton(WorkAgentCardLabels.allow, icon: "checkmark", id: "accept") { answer("accept", .accept) }
+    }
+    if subagentName != nil, let label = card.allowForChatLabel {
+      Text("\(label) covers this whole chat: the main agent and all its subagents.")
+        .font(.caption2)
+        .foregroundStyle(ADEColor.textSecondary)
     }
   }
 

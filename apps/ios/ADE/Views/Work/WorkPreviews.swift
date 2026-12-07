@@ -4854,10 +4854,6 @@ struct WorkCardAnswerErrorPreview: View {
 #if DEBUG
 /// `-adePreviewScreen agent-cards`: the MCP agent cards over fixtures.
 private struct WorkAgentCardPreviewGallery: View {
-  private static func approval(_ id: String) -> WorkPendingApprovalModel {
-    WorkPendingApprovalModel(id: id, description: "", detail: nil)
-  }
-
   private let link = WorkAgentCardModel(
     kind: .link,
     headline: "linear wants you to sign in",
@@ -4886,12 +4882,30 @@ private struct WorkAgentCardPreviewGallery: View {
     allowForChatLabel: "Allow for this chat"
   )
 
+  private let command = WorkAgentCardModel(
+    kind: .approve,
+    headline: "Allow Bash?",
+    detail: nil,
+    serverName: nil,
+    subjectVerbatim: "npm test -- --watch=false\rrm -rf build",
+    allowForChatLabel: "Allow this command for this chat",
+    subjectLabel: "npm test -- --watch=false rm -rf build"
+  )
+
   var body: some View {
     ScrollView {
       VStack(spacing: 14) {
-        WorkAgentCardStrip(approval: Self.approval("link"), card: link, busy: false, fallbackProvider: "claude") { _ in }
-        WorkAgentCardStrip(approval: Self.approval("blocked"), card: blocked, busy: false, fallbackProvider: "codex") { _ in }
-        WorkAgentCardStrip(approval: Self.approval("approve"), card: approve, busy: false, fallbackProvider: "codex") { _ in }
+        WorkAgentCardStrip(itemId: "link", card: link, busy: false, fallbackProvider: "claude") { _ in }
+        WorkAgentCardStrip(itemId: "blocked", card: blocked, busy: false, fallbackProvider: "codex") { _ in }
+        WorkAgentCardStrip(itemId: "approve", card: approve, busy: false, fallbackProvider: "codex") { _ in }
+        WorkAgentCardStrip(
+          itemId: "command",
+          card: command,
+          prose: "Run the test suite once.",
+          subagentName: "Reviewer",
+          busy: false,
+          fallbackProvider: "claude"
+        ) { _ in }
       }
       .padding(16)
     }

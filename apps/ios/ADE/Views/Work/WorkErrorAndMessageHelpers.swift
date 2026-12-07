@@ -1985,15 +1985,16 @@ func workBoolValue(_ value: Any?) -> Bool? {
   return nil
 }
 
-/// The agent card descriptor on an MCP card (`providerMetadata.agentCard`,
-/// v1). Nil for any other card, a missing or malformed descriptor, or a newer
-/// version: the caller keeps the card it drew before. Like the desktop reader,
-/// a link is openable only when it is http or https, whatever the host says.
-func workReadMcpAgentCard(detail: String?) -> WorkAgentCardModel? {
+/// The agent card descriptor on a provider-raised card
+/// (`providerMetadata.agentCard`, v1): an approval from any provider, an MCP
+/// sign-in link, a question, a plan. Nil for a missing or malformed
+/// descriptor, or a newer version: the caller keeps the card it drew before
+/// (an older host). Like the desktop reader, a link is openable only when it
+/// is http or https, whatever the host says.
+func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
   guard let detailObject = workJSONObject(from: detail),
         let request = detailObject["request"] as? [String: Any],
         let metadata = request["providerMetadata"] as? [String: Any],
-        workBoolValue(metadata["mcpElicitation"]) == true,
         let card = metadata["agentCard"] as? [String: Any],
         (card["v"] as? NSNumber)?.intValue == 1,
         let body = card["body"] as? [String: Any],
@@ -2017,12 +2018,28 @@ func workReadMcpAgentCard(detail: String?) -> WorkAgentCardModel? {
     model.retriesOnAccept = workBoolValue(body["retriesOnAccept"]) == true
   case .approve:
     let subject = body["subject"] as? [String: Any]
+    model.subjectLabel = optionalString(subject?["label"])
     model.subjectVerbatim = optionalString(subject?["verbatim"])
     model.allowForChatLabel = optionalString((body["allowForChat"] as? [String: Any])?["label"])
   case .answer, .plan:
     break
   }
   return model
+}
+
+/// The descriptor on an MCP card only (`providerMetadata.mcpElicitation`).
+func workReadMcpAgentCard(detail: String?) -> WorkAgentCardModel? {
+  guard let request = workJSONObject(from: detail)?["request"] as? [String: Any],
+        let metadata = request["providerMetadata"] as? [String: Any],
+        workBoolValue(metadata["mcpElicitation"]) == true
+  else { return nil }
+  return workReadAgentCard(detail: detail)
+}
+
+/// An approval or permission the agent card frame draws (its descriptor's
+/// `approve` or `link` body). Nil on an older host, which keeps its old card.
+func workReadApproveAgentCard(detail: String?) -> WorkAgentCardModel? {
+  workReadAgentCard(detail: detail).flatMap { $0.kind == .link || $0.kind == .approve ? $0 : nil }
 }
 
 /// `providerMetadata.dismissible` on the first object that carries a request.
@@ -2183,6 +2200,13 @@ func pendingWorkQuestionFromApproval(
   if let request = detailObject["request"] as? [String: Any] {
     let kind = optionalString(request["kind"])?.lowercased() ?? ""
     let rawQuestions = request["questions"] as? [[String: Any]] ?? []
+    // An approval that carries its agent card (any provider's, Claude's
+    // Allow / Allow for this chat / Deny included) draws on the agent card
+    // frame, not as a question; the host reads the decision itself.
+    if kind == "approval" || kind == "permissions" || kind == "permission",
+       workReadApproveAgentCard(detail: detail) != nil {
+      return nil
+    }
     // An `approval` request whose questions offer nothing to pick is a verdict,
     // not a question: Pi's bash/edit/write gate ships exactly one freeform entry
     // and expects accept / accept-for-session / decline back. Rendering it as a
@@ -2211,6 +2235,8 @@ func pendingWorkQuestionFromApproval(
       // An MCP server's form names the server that asks (agentCard's headline).
       title: workReadMcpAgentCard(detail: detail).flatMap { $0.kind == .answer ? $0.headline : nil }
         ?? optionalString(request["title"]),
+      cardHeadline: workReadAgentCard(detail: detail).flatMap { $0.kind == .answer ? $0.headline : nil },
+      serverName: workReadAgentCard(detail: detail)?.serverName,
       body: optionalString(request["body"]) ?? optionalString(request["description"]),
       source: optionalString(request["source"]) ?? optionalString(detailObject["source"]),
       blocking: workReadIsBlocking([request]),
@@ -2319,7 +2345,8 @@ func pendingWorkPermissionFromApproval(
     id: itemId,
     tool: tool.isEmpty ? "tool" : tool,
     description: description,
-    detail: optionalString(request["description"]) ?? optionalString(detailObject["description"])
+    detail: optionalString(request["description"]) ?? optionalString(detailObject["description"]),
+    agentCard: workReadApproveAgentCard(detail: detail)
   )
 }
 
@@ -2551,7 +2578,7 @@ func deriveWorkPendingInputQueue(from transcript: [WorkChatEnvelope]) -> WorkPen
           description: description,
           detail: detail,
           title: workPendingApprovalTitle(detail: detail),
-          agentCard: workReadMcpAgentCard(detail: detail).flatMap { $0.kind == .link || $0.kind == .approve ? $0 : nil }
+          agentCard: workReadApproveAgentCard(detail: detail)
         )))
       }
     case .structuredQuestion(let question, let options, let itemId, _):

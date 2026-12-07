@@ -1274,8 +1274,10 @@ extension WorkChatSessionView {
     case .approval(let model):
       if let card = model.agentCard {
         WorkAgentCardStrip(
-          approval: model,
+          itemId: model.id,
           card: card,
+          prose: model.description,
+          subagentName: timelineSnapshot.pendingInputQueue.subagentByItemId[model.id]?.name,
           busy: actionInFlight || !pendingInputAnswerable,
           fallbackProvider: chatSummaryContext.provider,
           onDecision: { decision in
@@ -1297,15 +1299,33 @@ extension WorkChatSessionView {
         )
       }
     case .permission(let model):
-      WorkPermissionCard(
-        permission: model,
-        busy: actionInFlight || !pendingInputAnswerable,
-        onDecision: { decision in
-          await dispatchPendingInputAnswer(itemId: model.id) {
-            await onRespondToPermission(model.id, decision)
+      if let card = model.agentCard {
+        // A provider permission on the agent card frame; an older host keeps
+        // the permission card below.
+        WorkAgentCardStrip(
+          itemId: model.id,
+          card: card,
+          prose: model.detail ?? model.description,
+          subagentName: timelineSnapshot.pendingInputQueue.subagentByItemId[model.id]?.name,
+          busy: actionInFlight || !pendingInputAnswerable,
+          fallbackProvider: chatSummaryContext.provider,
+          onDecision: { decision in
+            await dispatchPendingInputAnswer(itemId: model.id) {
+              await onRespondToPermission(model.id, decision)
+            }
           }
-        }
-      )
+        )
+      } else {
+        WorkPermissionCard(
+          permission: model,
+          busy: actionInFlight || !pendingInputAnswerable,
+          onDecision: { decision in
+            await dispatchPendingInputAnswer(itemId: model.id) {
+              await onRespondToPermission(model.id, decision)
+            }
+          }
+        )
+      }
     case .question(let model):
       WorkStructuredQuestionCard(
         question: model,
