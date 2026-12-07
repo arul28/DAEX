@@ -79,7 +79,12 @@ function SideChatChoiceCard({ mainSessionId, choice }: { mainSessionId: string; 
 }
 
 /** A question that did not reach the side chat: send it again, or drop it. */
-function UnsentQuestionBanner({ mainSessionId, unsent }: { mainSessionId: string; unsent: SideChatUnsent }) {
+function UnsentQuestionBanner({ mainSessionId, sideSessionId, unsent }: {
+  mainSessionId: string;
+  /** The side chat on screen now (a fresh start may have replaced the one that missed it). */
+  sideSessionId: string;
+  unsent: SideChatUnsent;
+}) {
   const [busy, setBusy] = useState(false);
   return (
     <Banner
@@ -102,7 +107,7 @@ function UnsentQuestionBanner({ mainSessionId, unsent }: { mainSessionId: string
                 prompt: unsent.prompt,
                 runtimePin: unsent.runtimePin,
                 reuse: "continue",
-                shownSideSessionId: unsent.sideSessionId,
+                shownSideSessionId: sideSessionId,
               }).catch(() => setBusy(false));
             },
           },
@@ -163,9 +168,9 @@ export function SideChatToolPanel({
           </Button>
         ) : null}
       </div>
-      {unsent && view.kind === "open" && unsent.sideSessionId === view.sideSessionId ? (
+      {unsent && view.kind === "open" && !pendingChoice ? (
         <div className="shrink-0 px-3 pb-2">
-          <UnsentQuestionBanner mainSessionId={mainSessionId} unsent={unsent} />
+          <UnsentQuestionBanner mainSessionId={mainSessionId} sideSessionId={view.sideSessionId} unsent={unsent} />
         </div>
       ) : null}
       <div className="min-h-0 flex-1">

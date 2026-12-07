@@ -65,7 +65,7 @@ const choices = new Map<string, SideChatChoice>();
  * A question that did not reach a side chat that did open (its send failed
  * after the fork): kept so the Side chat tool can send it again.
  */
-export type SideChatUnsent = { prompt: string; error: string; sideSessionId: string; runtimePin: OpenProjectBinding | null };
+export type SideChatUnsent = { prompt: string; error: string; runtimePin: OpenProjectBinding | null };
 const unsentQuestions = new Map<string, SideChatUnsent>();
 
 /** The question waiting to be sent again to the main chat's side chat, if any. */
@@ -198,8 +198,10 @@ export async function requestSideChat(args: {
   const startsNew = !shownSideSessionId || reuse === "fresh";
   const previousChoice = choices.get(mainSessionId);
   const hadChoice = choices.delete(mainSessionId);
-  const previousUnsent = unsentQuestions.get(mainSessionId);
-  if (unsentQuestions.delete(mainSessionId) && !hadChoice) emit();
+  // Only a request that carries a question replaces the kept one; one that
+  // just opens the side chat leaves it for Send again or Dismiss.
+  const previousUnsent = prompt ? unsentQuestions.get(mainSessionId) : undefined;
+  if (previousUnsent && unsentQuestions.delete(mainSessionId) && !hadChoice) emit();
   if (startsNew) noteSideChatStarting(mainSessionId, prompt);
   else if (hadChoice) emit();
   try {
@@ -224,7 +226,7 @@ export async function requestSideChat(args: {
     if (startsNew && entry?.kind === "open") {
       // The side chat opened but the question did not go: keep it to send again.
       if (prompt) {
-        unsentQuestions.set(mainSessionId, { prompt, error: message, sideSessionId: entry.sideSessionId, runtimePin });
+        unsentQuestions.set(mainSessionId, { prompt, error: message, runtimePin });
         emit();
       } else {
         showToast({ tone: "error", title: "Couldn't open the side chat", message });
