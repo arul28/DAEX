@@ -822,7 +822,7 @@
       ],
       "owner": "apps/account-directory/src/lifecycleEmail/engine.ts",
       "source": "server",
-      "purpose": "A lifecycle email campaign reached an account, on the account's distinct id (once per account, campaign and occurrence). campaign_id: winback, no_computer_day3, weekly_digest, first_success_next_step or winback_whats_new. category: onboarding, activity, winback or product_news. variant: sent (the email went) or held_out (the campaign's fixed ~10% holdout: logged, never emailed), so a return within 7 days can be compared between the two.",
+      "purpose": "A lifecycle email campaign reached an account, on the account's distinct id (once per account, campaign and occurrence). campaign_id: winback, no_computer_day3, weekly_digest, first_success_next_step, winback_whats_new or launch_live. category: onboarding, activity, winback or product_news. variant: sent (the email went) or held_out (the campaign's fixed ~10% holdout: logged, never emailed; launch_live has no holdout), so a return within 7 days can be compared between the two.",
       "properties": [
         "campaign_id",
         "category",

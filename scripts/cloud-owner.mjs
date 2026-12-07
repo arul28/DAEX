@@ -64,10 +64,16 @@ Switches:
 Lifecycle emails (apps/account-directory/src/lifecycleEmail/; every campaign starts off):
   lifecycle-status                       every campaign, on or off, and its send log by outcome
   lifecycle-set <campaign> <on|off>      turns a campaign on or off (winback, no_computer_day3,
-                                         weekly_digest, first_success_next_step, winback_whats_new)
+                                         weekly_digest, first_success_next_step, winback_whats_new, launch_live)
   winback <recipients.csv> [--confirm]   the win-back email for the CSV's user_id column, 50 accounts a request.
                                          A dry run unless --confirm: answers what each account would get
                                          and sends nothing. --confirm needs: lifecycle-set winback on
+  launch-live [--ph-link <url>] [--confirm] [--offset N]
+                                         the one-time launch letter to every eligible Clerk account, 50 a request,
+                                         no holdout. A dry run unless --confirm: prints the email and the counts,
+                                         sends nothing. --confirm needs --ph-link (the Product Hunt link that
+                                         replaces [PH_LINK]) and: lifecycle-set launch_live on. --offset resumes
+                                         a stopped run at that page (a re-run never emails anyone twice)
 
 Environment: CLOUD_OWNER_TOKEN (required), ADE_ACCOUNT_ORIGIN (default https://account.ade-app.dev).`;
 
@@ -103,6 +109,7 @@ const COMMAND_OPTIONS = {
   "ad-price": ["days"],
   "mac-template": ["drive", "min-version"],
   winback: ["confirm"],
+  "launch-live": ["confirm", "ph-link", "offset"],
 };
 /** Options that take no value. */
 const FLAG_OPTIONS = new Set(["confirm"]);
@@ -359,6 +366,38 @@ switch (command) {
       for (const [key, value] of Object.entries(answer.summary)) totals[key] = (totals[key] ?? 0) + value;
     }
     console.table(Object.entries(totals).map(([outcome, accounts]) => ({ outcome, accounts })));
+    break;
+  }
+  case "launch-live": {
+    const confirm = options.confirm === true;
+    const phLink = options["ph-link"];
+    if (confirm && (!phLink || phLink.includes("PH_LINK"))) fail("--confirm needs --ph-link <the Product Hunt link>.");
+    if (!token) fail("CLOUD_OWNER_TOKEN is not set. Run it as: ade secrets exec --env CLOUD_OWNER_TOKEN -- node scripts/cloud-owner.mjs …");
+    let offset = whole("offset", options.offset) ?? 0;
+    console.log(confirm ? "SENDING the launch letter" : "Dry run (nothing is sent)");
+    const totals = {};
+    let listed = 0;
+    while (offset !== null) {
+      const response = await fetch(`${origin}/cloud/owner/lifecycle`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ action: "send", campaign: "launch_live", offset, confirm, ...(phLink ? { phLink } : {}) }),
+      }).catch(() => null);
+      const answer = response ? await response.json().catch(() => null) : null;
+      if (!response?.ok || !answer?.ok) {
+        fail(`Stopped at offset ${offset}: ${response?.status ?? "unreachable"} ${answer?.error?.message ?? ""}\nResume with the same command and --offset ${offset}.`);
+      }
+      if (answer.preview) {
+        console.log(`Campaign ${answer.campaign} ${answer.enabled ? "on" : "off"} · sender ${answer.sender} · from ${answer.from} · holdout ${answer.holdout ? "on" : "off"}`);
+        console.log(`\nSubject: ${answer.preview.subject}\n\n${answer.preview.text}\n`);
+      }
+      listed += answer.listed;
+      for (const [key, value] of Object.entries(answer.summary)) totals[key] = (totals[key] ?? 0) + value;
+      console.log(`  accounts ${offset + 1} to ${offset + answer.listed}: ${Object.entries(answer.summary).map(([key, value]) => `${key} ${value}`).join(", ") || "none"}`);
+      offset = answer.nextOffset;
+    }
+    console.log(`Clerk accounts read: ${listed}`);
+    console.table(Object.entries(totals).sort().map(([outcome, accounts]) => ({ outcome, accounts })));
     break;
   }
   case "set":

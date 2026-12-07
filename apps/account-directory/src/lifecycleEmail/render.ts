@@ -2,8 +2,11 @@
  * One lifecycle email's page and plain-text copy, in the day-2 welcome
  * email's look (`welcomeEmail.ts` renders the frame). Pure: everything it
  * shows comes in. Copy rules for every campaign: say DAEX, no em dashes, and
- * never say a cloud iPhone simulator or a Windows or Mac cloud computer is
- * live.
+ * never say a Windows cloud computer is live.
+ *
+ * Two forms: the card (heading, button, small print) most campaigns use, and
+ * the plain letter (`LifecycleLetterContent`) for a note from the founder,
+ * whose text part is the copy word for word.
  */
 
 import { escapeHtml, FONT } from "../cloud/email";
@@ -11,7 +14,24 @@ import { button, COLORS, renderHtml, rowsTable } from "../welcomeEmail";
 
 export type RenderedLifecycleEmail = { subject: string; text: string; html: string };
 
+/**
+ * A plain letter: paragraphs (a line that is only an https link becomes a
+ * link), then the signature lines. No heading, no button.
+ */
+export type LifecycleLetterContent = {
+  kind: "letter";
+  subject: string;
+  /** The inbox preview line (hidden in the page). */
+  preheader: string;
+  paragraphs: string[];
+  signature: string[];
+  footer: string;
+  unsubscribeUrl: string;
+  homeUrl: string;
+};
+
 export type LifecycleEmailContent = {
+  kind?: "card";
   subject: string;
   heading: string;
   /** The line under the heading; also the inbox preview. */
@@ -52,7 +72,43 @@ function bulletList(bullets: string[]): string {
 </tr>`))}</div>`;
 }
 
-export function renderLifecycleEmail(content: LifecycleEmailContent): RenderedLifecycleEmail {
+const BARE_LINK = /^https:\/\/\S+$/;
+
+function letterParagraph(text: string): string {
+  const lines = text.split("\n").map((line) => (BARE_LINK.test(line)
+    ? `<a href="${escapeHtml(line)}" style="color:${COLORS.accentBright};text-decoration:underline;word-break:break-all;">${escapeHtml(line)}</a>`
+    : escapeHtml(line)));
+  return `<p style="margin:0 0 16px;font:16px/24px ${FONT};color:${COLORS.body};">${lines.join("<br>")}</p>`;
+}
+
+function renderLetter(content: LifecycleLetterContent): RenderedLifecycleEmail {
+  const text = [
+    ...content.paragraphs.flatMap((line) => [line, ""]),
+    ...content.signature,
+    "",
+    content.footer,
+    `Unsubscribe: ${content.unsubscribeUrl}`,
+  ].join("\n");
+  const body = [...content.paragraphs, content.signature.join("\n")].map(letterParagraph).join("\n");
+  return {
+    subject: content.subject,
+    text,
+    html: renderHtml({
+      subject: content.subject,
+      intro: content.preheader,
+      body,
+      footer: content.footer,
+      unsubscribeUrl: content.unsubscribeUrl,
+      homeUrl: content.homeUrl,
+    }),
+  };
+}
+
+export function renderLifecycleEmail(content: LifecycleEmailContent | LifecycleLetterContent): RenderedLifecycleEmail {
+  return content.kind === "letter" ? renderLetter(content) : renderCard(content);
+}
+
+function renderCard(content: LifecycleEmailContent): RenderedLifecycleEmail {
   const body = [
     ...content.paragraphs.map((text) => paragraph(text)),
     content.facts?.length ? factsTable(content.facts) : "",
