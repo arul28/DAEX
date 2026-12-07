@@ -41,6 +41,16 @@ function issueNode(number: number, over: Record<string, unknown> = {}): Record<s
 }
 const issues = Array.from({ length: 250 }, (_, index) => issueNode(250 - index));
 
+/** The state part of a Linear issue filter (type or id), so counts match the lists. */
+function matchesFilter(node: Record<string, unknown>, filter: Record<string, any> | null): boolean {
+  if (!filter) return true;
+  if (Array.isArray(filter.and) && !filter.and.every((part: Record<string, any>) => matchesFilter(node, part))) return false;
+  const state = node.state as { id: string; type: string };
+  const types: string[] | undefined = filter.state?.type?.in;
+  const ids: string[] | undefined = filter.state?.id?.in;
+  return (!types?.length || types.includes(state.type)) && (!ids?.length || ids.includes(state.id));
+}
+
 /** [operation in the document, delay in ms, answer]; the first match answers. */
 type Answer = [RegExp, number, (variables: Record<string, any>) => Record<string, unknown>];
 const ANSWERS: Answer[] = [
@@ -51,15 +61,14 @@ const ANSWERS: Answer[] = [
   }],
   [/query SearchIssues/, 430, (v) => {
     const start = v.after ? Number(v.after) : 0;
-    const wanted: string[] | undefined = v.filter?.state?.type?.in;
-    const all = issues.filter((node) => !wanted?.length || wanted.includes((node.state as { type: string }).type));
+    const all = issues.filter((node) => matchesFilter(node, v.filter ?? null));
     const nodes = all.slice(start, start + v.first);
     const connection = { nodes, pageInfo: { hasNextPage: start + v.first < all.length, endCursor: String(start + v.first) } };
     return { issues: connection, searchIssues: { ...connection, totalCount: all.length } };
   }],
   [/query IssueById/, 260, (v) => ({ issue: issues.find((node) => node.id === v.id || node.identifier === v.id) ?? null })],
   [/query CountIssues/, 300, (v) => Object.fromEntries(Object.keys(v).filter((key) => key.startsWith("f"))
-    .map((key) => [`k${key.slice(1)}`, { nodes: issues.map((node) => ({ id: node.id })), pageInfo: { hasNextPage: false } }]))],
+    .map((key) => [`k${key.slice(1)}`, { nodes: issues.filter((node) => matchesFilter(node, v[key])).map((node) => ({ id: node.id })), pageInfo: { hasNextPage: false } }]))],
   [/query TeamByKey/, 110, () => ({ teams: { nodes: [TEAM] } })],
   [/query (AllTeamStates|TeamStates)/, 150, () => ({ teams: { nodes: [{ ...TEAM, states: { nodes: STATES.map(([id, name, type], position) => ({ id, name, type, position })) } }] } })],
   [/query IssueCreateOptions/, 150, () => ({ team: { ...TEAM, cyclesEnabled: false, issueEstimationType: "notUsed", cycles: { nodes: [] }, templates: { nodes: [] } } })],

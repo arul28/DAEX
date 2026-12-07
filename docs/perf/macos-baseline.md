@@ -4299,26 +4299,27 @@ Key changes:
 - **SQLite first-open & usage reads (`kvDb.ts`, `usageStatsStore.ts`):** Added a single-snapshot migration schema cache in `migrate()`, short-circuited `retrofitForeignKeyCascadeActions` when cr-sqlite is enabled, eliminated redundant `crsql_master`/`crsql_changes` scans in `removeExcludedCrrMetadata` and 131 `pragma_table_info` calls in `listEligibleCrrTables`, shared one `readTableNames` snapshot across retired-schema checks, and skipped unnecessary write transactions in `forceSiteId`, `retireLaneStacking`, and `removeLegacyQueueStorage` when state is already converged; in `usageStatsStore.ts`, derived `activeDateRows` and per-client `activeDays` from already-fetched daily/session/delta rows whenever daily scans are uncapped, skipping the 5-table `UNION` and redundant `count(distinct date(...))` pass.
 - **Large-repo diffs (`git.ts`, `diffService.ts`):** Added raw-byte `rawStdout` support to `runGit` and batched two-blob reads (`mode === "branch"`, `"staged"`, and `"commit"` parent comparisons) into one stateless `git cat-file --batch` spawn (`-50%` git spawns, zero persistent handles, clean fallback for oversized/non-blob objects), added bounded 64-entry SHA-keyed LRU caches for immutable `(mergeBase, headRef)` branch diffs/patches, and switched single-path non-rename branch patches to `--no-renames`.
 
-## Mac Studio (M4 Max): Linear pane and new issue (browser mock, 2026-12-04, ADE-330)
+## Mac Studio (M4 Max): Linear pane and new issue (browser mock, 2026-12-06, ADE-330)
 
 Mac Studio (M4 Max, 14 cores, 36 GB), the renderer's Vite dev server in
 headless Chrome, with the real Linear client and tracker against a fake Linear
 (`scripts/perf/ui/linear-fake-brain.mts`). Its delays are what linear.app took
-for reads that day; the 450 ms for a create is an assumption. Not the packaged
-app. Base `a65fc5d6f7`. Medians of 5 runs after one warm-up, in ms, from the
-click to the paint: `node scripts/perf/ui/linear-pane.mjs --runs 5`.
-"Far" adds 120 ms to every brain call (`--lag 120`).
+for reads on 2026-12-04; the 450 ms for a create is an assumption. Not the
+packaged app. Base `35ff6ac634` (main); after is `perf/linear-speed-3` rebased
+on it. Medians of 5 runs after one warm-up, in ms, from the click to the
+paint: `node scripts/perf/ui/linear-pane.mjs --runs 5`. "Far" adds 120 ms to
+every brain call (`--lag 120`).
 
 | Metric | Before | After | Far, before | Far, after | Ceiling |
 |---|---:|---:|---:|---:|---:|
-| Linear pane, first rows | 739 | 533 | 870 | 650 | 670 |
-| Linear pane, first rows, pointer on the button 200 ms before the click | 745 | 345 | — | — | 430 |
-| Tab not read before (Active to Backlog), first rows | 698 | 49 | 816 | 39 | 100 |
-| Create from the form, until the issue shows | 928 | 552 | 1181 | 674 | 690 |
-| Create from the pane, until the form closes | 590 | 478 | 710 | 591 | 600 |
-| New issue form after the pane was open | 276 | 18 | 397 | 16 | 50 |
-| New issue form, nothing read yet | 267 | 267 | 502 | 513 | 340 |
-| Pane opened again | 89 | 94 | 90 | 93 | 120 |
+| Linear pane, first rows | 724 | 515 | 841 | 635 | 670 |
+| Linear pane, first rows, pointer on the button 200 ms before the click | 713 | 343 | — | — | 430 |
+| Tab not read before (Active to Backlog), first rows | 686 | 22 | 800 | 31 | 100 |
+| Create from the form, until the issue shows | 928 | 529 | 1157 | 655 | 690 |
+| Create from the pane, until the form closes | 582 | 469 | 700 | 595 | 600 |
+| New issue form after the pane was open | 263 | 10 | 383 | 22 | 50 |
+| New issue form, nothing read yet | 267 | 268 | 433 | 421 | 340 |
+| Pane opened again | 95 | 89 | 91 | 89 | 120 |
 | Brain calls for one first open (list reads) | 21 (3) | 21 (3) | 21 (3) | 21 (3) | 21 (3) |
 
 - The tab row is the time to the matching issues other lists already hold.

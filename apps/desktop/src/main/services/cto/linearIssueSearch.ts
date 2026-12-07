@@ -354,6 +354,14 @@ export function createLinearIssueSearch(args: {
   const COUNT_CACHE_MAX = 500;
   const countCache = new Map<string, { value: CtoLinearIssueCount | null; at: number }>();
   const countInFlight = new Map<string, Promise<CtoLinearIssueCount | null>>();
+  /** Bumped by every issue write: a count read before it is not kept. */
+  let countGeneration = 0;
+  /** An issue was made or changed: the counts held (and in flight) may be off by it. */
+  const invalidateCounts = (): void => {
+    countGeneration += 1;
+    countCache.clear();
+    countInFlight.clear();
+  };
 
   const countIssues = async (params: IssueTrackerIssueCountQuery = { queries: {} }): Promise<CtoCountLinearIssuesResult> => {
     const cap = Math.min(MAX_COUNT_CAP, Math.max(1, Math.floor(params.cap ?? DEFAULT_COUNT_CAP)));
@@ -387,16 +395,19 @@ export function createLinearIssueSearch(args: {
       const meter: LinearRequestMeter = { requests: 0, complexity: 0 };
       const startedAt = Date.now();
       const run = countIssuesUncached(Object.fromEntries(misses.map(([key, query]) => [key, query])), cap, meter);
+      const generation = countGeneration;
       for (const [key, , cacheKey] of misses) {
         const one = run.then((result) => result[key] ?? null);
         countInFlight.set(cacheKey, one);
         waits.push(one.then(
           (value) => {
             counts[key] = value;
-            if (value) countCache.set(cacheKey, { value, at: Date.now() });
+            if (value && generation === countGeneration) countCache.set(cacheKey, { value, at: Date.now() });
           },
           () => { counts[key] = null; },
-        ).finally(() => countInFlight.delete(cacheKey)));
+        ).finally(() => {
+          if (countInFlight.get(cacheKey) === one) countInFlight.delete(cacheKey);
+        }));
       }
       waits.push(run.then(() => {
         args.logger?.info("linear.count_issues", {
@@ -566,6 +577,7 @@ export function createLinearIssueSearch(args: {
   return {
     searchIssues,
     countIssues,
+    invalidateCounts,
     listCustomViews,
     findOpenIssuesByTitle,
   };
