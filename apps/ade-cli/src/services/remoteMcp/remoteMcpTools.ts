@@ -1,6 +1,7 @@
 import os from "node:os";
 import { buildDeeplink, type DeeplinkOwnership } from "../../../../desktop/src/shared/deeplinks";
 import { launchModelRequiredMessage } from "../../../../desktop/src/shared/launchModelRule";
+import { resolveModelDescriptor } from "../../../../desktop/src/shared/modelRegistry";
 import { redactOutgoingChatText } from "../../../../desktop/src/main/utils/redaction";
 import { CHAT_SETTING_FIELDS } from "../../../../desktop/src/shared/chatTurnStatus";
 import type { SessionPermissionFields } from "../../../../desktop/src/shared/permissionLadder";
@@ -272,6 +273,12 @@ function chatAccess(settings: Record<string, unknown>, provider: string | null):
   return spawnedChatAccess({ ...(settings as SessionPermissionFields), provider });
 }
 
+/** The model's name as DAEX's picker shows it ("Opus 5.5"), for the live run card; null when DAEX does not know it. */
+function chatModelLabel(model: unknown): string | null {
+  const id = nonEmptyString(model);
+  return id ? resolveModelDescriptor(id)?.displayName ?? null : null;
+}
+
 /** A link that opens the chat in ADE, for the model to hand the person. */
 function chatLink(sessionId: string | null, laneId: string | null, context: TypedShapeContext): string | null {
   if (!sessionId) return null;
@@ -450,7 +457,6 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     title: "List lanes",
     description: "The project's lanes (git worktrees): id, branch, status.",
     fanOut: true,
-    view: true,
     properties: {
       include_archived: { type: "boolean", description: "Include archived lanes." },
       full: { type: "boolean", description: "Whole lane records." },
@@ -610,7 +616,6 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     name: "diff_changes",
     title: "List a lane's changed files",
     description: "A lane's uncommitted files, or with `branch`, only what it committed since its base.",
-    view: true,
     properties: {
       lane: LANE,
       branch: { type: "boolean", description: "Only commits since the base." },
@@ -627,7 +632,6 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     name: "diff_patch",
     title: "Show a file's diff",
     description: "One changed file's patch in a lane. A new (untracked) file has none: use files_read.",
-    view: true,
     properties: {
       lane: LANE,
       path: RELATIVE_PATH,
@@ -648,7 +652,6 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     name: "git_status",
     title: "Git status of a lane",
     description: "A lane's branch against its upstream (ahead, behind). `full` adds changes and conflicts.",
-    view: true,
     properties: {
       lane: LANE,
       full: { type: "boolean", description: "Add changes, conflicts, rebase state." },
@@ -666,7 +669,6 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     name: "prs_list",
     title: "List pull requests",
     description: "The project's pull requests, newest first, with checks and review state.",
-    view: true,
     properties: {
       state: { type: "string", enum: [...PR_STATES], description: "Default open." },
       lane: { ...LANE, description: "Only this lane's." },
@@ -692,7 +694,6 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     name: "prs_show",
     title: "Show a pull request",
     description: "One pull request: body, labels, reviewers, linked issues.",
-    view: true,
     properties: { pr: PR },
     required: ["pr"],
     build: (input) => {
@@ -706,7 +707,6 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     name: "prs_checks",
     title: "Checks of a pull request",
     description: "A pull request's CI checks: each one's status and link, plus counts.",
-    view: true,
     properties: { pr: PR },
     required: ["pr"],
     build: (input) => {
@@ -725,7 +725,6 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     description: "Agent chats and agent CLI sessions (`kind: \"cli\"`), most recently active first. "
       + "`machine: \"all\"` without `project`: every recent project's, `limit` per machine.",
     fanOut: true,
-    view: true,
     properties: {
       lane: { ...LANE, description: "Only this lane's." },
       include_archived: { type: "boolean", description: "Include archived chats." },
@@ -775,7 +774,6 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     name: "chat_read",
     title: "Read a chat",
     description: "A chat's latest messages.",
-    view: true,
     properties: {
       session: SESSION,
       limit: LIMIT(100, 20),
@@ -827,7 +825,6 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     name: "chat_status",
     title: "Chat status",
     description: "Whether a chat is running, waiting, idle or blocked (on the person: see inbox), what it is doing now, and its model, effort, permissions (`access`) and account (`instanceLabel`).",
-    view: true,
     properties: { session: SESSION },
     required: ["session"],
     build: (input) => {
@@ -840,7 +837,13 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     shape: (value, _input, context) => {
       if (!isRecord(value) || !nonEmptyString(value.sessionId)) return value;
       const access = chatAccess(value, nonEmptyString(value.provider));
-      return { ...value, ...(access ? { access } : {}), link: chatLink(nonEmptyString(value.sessionId), nonEmptyString(value.laneId), context) };
+      const modelLabel = chatModelLabel(value.model ?? value.modelId);
+      return {
+        ...value,
+        ...(access ? { access } : {}),
+        ...(modelLabel ? { modelLabel } : {}),
+        link: chatLink(nonEmptyString(value.sessionId), nonEmptyString(value.laneId), context),
+      };
     },
     next: (result) => {
       const phase = isRecord(result) ? nonEmptyString(result.phase) : null;
@@ -856,7 +859,6 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     name: "chat_wait",
     title: "Wait for a chat",
     description: `Waits until a chat reaches a state (default idle): ${DEFAULT_WAIT_SECONDS} s by default, at most ${WAIT_CAP_SECONDS} s a call. \`waitAgain: true\`: call it again.`,
-    view: true,
     properties: {
       session: SESSION,
       for: { type: "string", enum: [...WAIT_TARGETS], description: "Default idle: its turn is done." },
@@ -1007,7 +1009,6 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       + "monthly), reset time, whether the usage is on pace to last the window, and the account id to start a chat on (chat_start `instance`).",
     machineWide: true,
     fanOut: true,
-    view: true,
     properties: {
       provider: {
         type: "string",
@@ -1101,7 +1102,6 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     name: "chat_respond",
     title: "Answer a chat",
     description: "Answers a chat's question or approval.",
-    view: true,
     write: true,
     properties: {
       session: SESSION,
@@ -1265,7 +1265,7 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       return { argv: [...argv, "--json"] };
     },
   },
-  // result: { sessionId, laneId, lane, branch?, startedFrom?: { ref, sha, notes? }, title,
+  // result: { sessionId, launchId? (while setting_up), laneId, lane, branch?, startedFrom?: { ref, sha, notes? }, title,
   //           phase: "running"|"setting_up"|"failed"|"cancelled", error?, link,
   //           model?, modelId?, reasoningEffort?, permissionMode?, claudePermissionMode?, fastMode?, instanceId?,
   //           instanceLabel? (the account), access? (with `provider`: plan|ask|auto-edit|full-auto|unknown), notify? }
@@ -1359,9 +1359,13 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       const startNotes = Array.isArray(launch.startNotes) ? launch.startNotes.filter((note) => typeof note === "string" && note.trim()) : [];
       // The chat's real access, when its provider is known here (the launch does not print it).
       const access = chatAccess(session, text(input, "provider"));
+      const modelLabel = chatModelLabel(session.model ?? session.modelId ?? text(input, "model"));
       const attached = attachedSummary(input);
+      // While the lane is still being made, the launch is what to follow (`chat launch-status`): its chat starts after.
+      const launchId = nonEmptyString(record.launchId) ?? nonEmptyString(launch.launchId);
       return {
         sessionId,
+        ...(launchId && phase === "setting_up" ? { launchId } : {}),
         laneId,
         lane: nonEmptyString(launch.laneName),
         ...(branch ? { branch } : {}),
@@ -1372,6 +1376,7 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
         phase,
         ...(error ? { error } : {}),
         ...pick(session, CHAT_SETTING_FIELDS),
+        ...(modelLabel ? { modelLabel } : {}),
         ...(Object.keys(session).length && access ? { access } : {}),
         ...(isRecord(record.notify) ? { notify: record.notify } : {}),
         ...(attached.length ? { attached } : {}),
@@ -1403,11 +1408,12 @@ export function findTypedTool(name: unknown): TypedTool | null {
   return TYPED_TOOLS.find((tool) => tool.name === name) ?? null;
 }
 
-/** The tools whose results the ADE MCP app draws: those marked `view`, and machines_list. */
-export const TOOLS_WITH_VIEWS: ReadonlySet<string> = new Set([
-  ...TYPED_TOOLS.filter((tool) => tool.view).map((tool) => tool.name),
-  MACHINES_TOOL_NAME,
-]);
+/**
+ * The tools whose results the ADE MCP app draws: those marked `view`. Only what
+ * the person acts on or needs to see (a job's outcome, what waits on them,
+ * proof); every other result goes back to the bot as text for it to say.
+ */
+export const TOOLS_WITH_VIEWS: ReadonlySet<string> = new Set(TYPED_TOOLS.filter((tool) => tool.view).map((tool) => tool.name));
 
 // ── Results ────────────────────────────────────────────────────────────────
 

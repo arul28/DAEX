@@ -1,55 +1,11 @@
-/** `chat_list` and `chat_read`. */
-import { buildChatMetaBar, fetchChatMeta, fillLaneNames, metaFrom, refreshChatMeta } from "./chatMeta";
+/** `chat_read`: a chat's transcript, opened from a failed launch or a message line. */
+import { buildChatMetaBar, fetchChatMeta, metaFrom, refreshChatMeta } from "./chatMeta";
 import { createComposer } from "./composer";
-import { capitalize, h, listButton, isObj, modelName, num, plural, providerColor, providerName, rel, rows, safeLink, str } from "./dom";
-import { drill, emptyFrame, frame, listBody, scoped, setFrameTitle, state } from "./frame";
+import { h, isObj, num, plural, rows, safeLink, str } from "./dom";
+import { drill, frame, scoped, setFrameTitle, state } from "./frame";
 import { callResult, canCallTools, canWrite, openLink, reportSize } from "./host";
-import { mdBlocks } from "./markdown";
-import type { AgentChatTranscriptEntry, ChatRow, ChatStatusResult, Scope, TranscriptRead } from "./types";
-
-const CHAT_STATUS_MAP: Record<string, [string, string]> = {
-  active: ["info", "Working"],
-  idle: ["ok", "Done"],
-  ended: ["", "Ended"],
-};
-
-function chatStatus(status: unknown): [string, string] {
-  const st = String(status ?? "").toLowerCase();
-  return CHAT_STATUS_MAP[st] ?? ["", st ? capitalize(st) : ""];
-}
-
-export function viewChatList(r: unknown, scope: Scope): HTMLElement {
-  const chats = rows<ChatRow>(r);
-  if (!chats.length) return emptyFrame(scope, "Chats", "No chats");
-  const laneSpans: Array<{ el: HTMLElement; id: string }> = [];
-  const items = chats.map((c) => {
-    const [tone, word] = chatStatus(c.status);
-    const title = str(c.title) || "Untitled chat";
-    const when = rel(c.lastActivityAt ?? c.currentTurnStartedAt);
-    const lane = c.laneId ? h("span", { cls: "lane", title: c.laneId }) : null;
-    if (lane && c.laneId) laneSpans.push({ el: lane, id: c.laneId });
-    const provider = str(c.provider) ?? "";
-    const inner = [
-      h("div", { cls: "wl" }, lane,
-        h("span", { cls: "status", "data-s": tone }, tone ? h("span", { cls: "dot", "data-s": tone }) : null, word,
-          when ? h("span", { cls: "dim" }, " · " + when) : null)),
-      h("div", { cls: "wt trunc" }, title),
-      h("div", { cls: "wp" }, h("i", null, str(c.lastOutputPreview) ?? ""),
-        h("span", { cls: "mono small dim", style: "flex:none" },
-          h("span", { cls: "swatch", style: "display:inline-block;margin-right:5px;background:" + providerColor(provider) }),
-          modelName(c.model) || providerName(provider))),
-    ];
-    if (c.sessionId && canCallTools()) {
-      return listButton({
-        cls: "row wrow", "aria-label": title + ", " + word,
-        onclick: () => drill("chat_read", scoped(scope, { session: c.sessionId }), "chat", title),
-      }, inner);
-    }
-    return h("div", { cls: "wrow", role: "listitem" }, inner);
-  });
-  fillLaneNames(laneSpans, scope);
-  return frame(scope, "Chats", chats.length, listBody(items, 12, ""));
-}
+import { mdBlocks, withoutInternalLines } from "./markdown";
+import type { AgentChatTranscriptEntry, ChatStatusResult, Scope, TranscriptRead } from "./types";
 
 function entryKey(e: AgentChatTranscriptEntry): string {
   const id = str(e.messageId) ?? str(e.itemId);
@@ -58,9 +14,17 @@ function entryKey(e: AgentChatTranscriptEntry): string {
   return `${e.role}|${str(e.timestamp) ?? ""}|${(str(e.displayText) ?? str(e.text) ?? "").slice(0, 120)}`;
 }
 
-function entryNode(e: AgentChatTranscriptEntry): HTMLElement {
+/** A transcript entry's node; null for a reply that is only a workflow's own progress lines, which is left out. */
+function entryNode(e: AgentChatTranscriptEntry): HTMLElement | null {
   const text = str(e.displayText) ?? str(e.text) ?? "(empty)";
-  return e.role === "user" ? h("div", { cls: "u" }, text) : mdBlocks(text, h("div", { cls: "a" }));
+  if (e.role === "user") return h("div", { cls: "u" }, text);
+  // `ship · iter 0/5 · POLL → DECIDE …` lines are for the agent, not the person.
+  const shown = withoutInternalLines(text);
+  return shown ? mdBlocks(shown, h("div", { cls: "a" })) : null;
+}
+function appendEntry(parent: Node, e: AgentChatTranscriptEntry): void {
+  const node = entryNode(e);
+  if (node) parent.appendChild(node);
 }
 
 function syncScrollFades(el: HTMLElement): void {
@@ -79,7 +43,7 @@ function applyChatMeta(
   if (!st) return;
   const title = str(st.title);
   if (title) setFrameTitle(card, title);
-  const bar = buildChatMetaBar(metaFrom(st), scope, { showPhase: true });
+  const bar = buildChatMetaBar(metaFrom(st), scope, { showPhase: true, title });
   if (bar) {
     metaSlot.replaceChildren(bar);
     metaSlot.hidden = false;
@@ -139,7 +103,7 @@ export function viewChatRead(r: unknown, scope: Scope): HTMLElement {
   else if (hasEarlier) tx.appendChild(h("div", { cls: "eyebrow tx-note" }, "Earlier messages not shown"));
 
   const msgBox = h("div", { cls: "tx-msgs" });
-  for (const e of entries) msgBox.appendChild(entryNode(e));
+  for (const e of entries) appendEntry(msgBox, e);
   tx.appendChild(msgBox);
 
   const updateFades = () => syncScrollFades(tx);
@@ -207,7 +171,7 @@ export function viewChatRead(r: unknown, scope: Scope): HTMLElement {
         const frag = document.createDocumentFragment();
         for (const e of fresh) {
           seen.add(entryKey(e));
-          frag.appendChild(entryNode(e));
+          appendEntry(frag, e);
         }
         if (fresh.length) {
           msgBox.insertBefore(frag, msgBox.firstChild);
@@ -257,7 +221,7 @@ export function viewChatRead(r: unknown, scope: Scope): HTMLElement {
           msgBox.textContent = "";
           for (const e of freshEntries) {
             seen.add(entryKey(e));
-            msgBox.appendChild(entryNode(e));
+            appendEntry(msgBox, e);
           }
           shownCount = freshEntries.length;
           total = num(fresh.totalEntries) ?? shownCount;
