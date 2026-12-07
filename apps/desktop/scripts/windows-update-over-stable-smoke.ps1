@@ -143,10 +143,18 @@ function Format-CliResult($Result) {
   return "$($Result.Command) $outcome.`nstdout: $($Result.Stdout.Trim())`nstderr: $($Result.Stderr.Trim())"
 }
 
+# Runs the CLI and fails on any error but one: a brain connection that dropped
+# because the app or the service was restarting the brain. That call is tried
+# again, up to three times in all.
 function Invoke-CliOk([string[]]$Arguments, [int]$TimeoutSeconds = 120) {
-  $result = Invoke-Cli $Arguments $TimeoutSeconds
-  if ($result.TimedOut -or $result.ExitCode -ne 0) { Fail (Format-CliResult $result) }
-  return $result
+  for ($attempt = 1; ; $attempt++) {
+    $result = Invoke-Cli $Arguments $TimeoutSeconds
+    if (-not $result.TimedOut -and $result.ExitCode -eq 0) { return $result }
+    $dropped = "$($result.Stdout) $($result.Stderr)" -match 'brain_connection_lost'
+    if (-not $dropped -or $attempt -ge 3) { Fail (Format-CliResult $result) }
+    Write-Step "$($result.Command): the brain connection dropped; trying again."
+    Start-Sleep -Seconds 5
+  }
 }
 
 # The app's own processes (the Electron main process and its helpers): the
@@ -213,22 +221,38 @@ function Invoke-Installer([string]$Path, [string[]]$Arguments, [string]$Label) {
 
 # ---------------------------------------------------------------- the brain
 
-# Waits for a brain of $Version that is not $PreviousPid. `runtime status`
-# only asks; it never starts or repairs the service, so the brain it finds is
-# the one the app started. A status call that hangs or misses a busy brain
-# counts as "not up yet".
-function Wait-Brain([string]$Version, [int]$PreviousPid, [string]$Phase) {
+# Waits for a settled brain of $Version that is not $PreviousPid: the same
+# pid answers for 10 s, under a supervisor, with a startup entry. The app can
+# replace the brain soon after it opens, and a brain mid-replace drops the
+# CLI's connection. `runtime status` only asks; it never starts or repairs the
+# service, so the brain it finds is the one the app or the service started. A
+# status call that hangs or misses a busy brain counts as "not up yet".
+function Wait-SettledBrain([string]$Version, [int]$PreviousPid, [string]$Phase) {
   $deadline = [DateTime]::UtcNow.AddSeconds($brainTimeoutSeconds)
+  $candidatePid = 0
+  $candidateSince = $null
   $last = $null
+  $supervisors = 0
+  $entries = 0
   while ([DateTime]::UtcNow -lt $deadline) {
     $last = Invoke-Cli @("runtime", "status", "--json") 60
     $status = $last.Json
-    if ($status -and $status.running -eq $true -and [string]$status.version -eq $Version -and [int]$status.pid -ne $PreviousPid) {
-      return $status
+    $supervisors = @(Get-ChannelSupervisors).Count
+    $entries = @(Get-ChannelStartupEntryNames "stable").Count
+    $answered = $status -and $status.running -eq $true -and [string]$status.version -eq $Version -and [int]$status.pid -ne $PreviousPid
+    if ($answered -and $supervisors -gt 0 -and $entries -gt 0) {
+      if ($candidatePid -ne [int]$status.pid) {
+        $candidatePid = [int]$status.pid
+        $candidateSince = [DateTime]::UtcNow
+      } elseif (([DateTime]::UtcNow - $candidateSince).TotalSeconds -ge 10) {
+        return $status
+      }
+    } else {
+      $candidatePid = 0
     }
     Start-Sleep -Seconds 2
   }
-  Fail "${Phase}: no $Version brain answered within $brainTimeoutSeconds s. Last status:`n$(Format-CliResult $last)"
+  Fail "${Phase}: no $Version brain settled under its background service within $brainTimeoutSeconds s (supervisors $supervisors, startup entries $entries). Last status:`n$(Format-CliResult $last)"
 }
 
 # Every brain of this install (`ADE.exe ...\cli.cjs serve`), whichever pid a
@@ -242,21 +266,9 @@ function Get-BrainProcesses {
 # The check the app runs before it starts the installer. A refusal, or a check
 # slower than the app's budget, is a refused update: the app keeps the old
 # version and says it could not update.
-function Invoke-PreUpdateCheck([string]$FromVersion, [string]$Phase, [int]$SupervisorsBeforeClose) {
-  $brainPid = [int](Wait-Brain $FromVersion 0 "${Phase}, before the update").pid
-  # The app may restart the service when it opens, so wait for it to settle.
-  $deadline = [DateTime]::UtcNow.AddSeconds(60)
-  while ($true) {
-    $supervisorPids = @(Get-ChannelSupervisors | ForEach-Object { [int]$_.ProcessId })
-    $entries = @(Get-ChannelStartupEntryNames "stable")
-    if ($supervisorPids.Count -gt 0 -and $entries.Count -gt 0) { break }
-    if ([DateTime]::UtcNow -gt $deadline) {
-      $shells = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue | ForEach-Object { "$($_.ProcessId): $($_.CommandLine)" })
-      $runValues = if (Test-Path -LiteralPath $windowsRunKey) { $key = Get-Item -LiteralPath $windowsRunKey; @($key.GetValueNames() | ForEach-Object { "$_ = $($key.GetValue($_))" }) } else { @() }
-      Fail "${Phase}: brain $brainPid answered, but it did not run as the background service within 60 s (supervisors $($supervisorPids.Count), $SupervisorsBeforeClose before the app closed; startup entries $($entries.Count)), so the update path cannot be tested.`nPowerShell processes:`n$($shells -join "`n")`nRun values:`n$($runValues -join "`n")"
-    }
-    Start-Sleep -Seconds 1
-  }
+function Invoke-PreUpdateCheck([string]$FromVersion, [string]$Phase) {
+  $brainPid = [int](Wait-SettledBrain $FromVersion 0 "${Phase}, before the update").pid
+  $supervisorPids = @(Get-ChannelSupervisors | ForEach-Object { [int]$_.ProcessId })
   $timer = [Diagnostics.Stopwatch]::StartNew()
   $result = Invoke-Cli @("runtime", "uninstall-service", "--json") $prepareBudgetSeconds
   $elapsed = "{0:N1}" -f $timer.Elapsed.TotalSeconds
@@ -374,7 +386,7 @@ try {
   if ($installedVersion -ne $stableVersion) { Fail "the $stableVersion installer registered version $installedVersion." }
   Start-Process -FilePath $appExe
   Wait-AppRunning "Opening $stableVersion"
-  $status = Wait-Brain $stableVersion 0 "Opening $stableVersion"
+  $status = Wait-SettledBrain $stableVersion 0 "Opening $stableVersion"
   Write-Step "Installed and opened $stableVersion; its brain $($status.pid) is running."
 
   Add-SeedData
@@ -389,13 +401,12 @@ try {
   foreach ($update in $updates) {
     $updateName = $update.Name
     $phaseTimer = [Diagnostics.Stopwatch]::StartNew()
-    $supervisorsBeforeClose = @(Get-ChannelSupervisors).Count
     Stop-App
-    $oldBrainPid = Invoke-PreUpdateCheck $update.From $updateName $supervisorsBeforeClose
+    $oldBrainPid = Invoke-PreUpdateCheck $update.From $updateName
     Invoke-Installer $newInstaller @("--updated", "/S", "--force-run") "${updateName}: the update installer"
     Write-Step "${updateName}: the installer finished."
     Wait-AppRunning $updateName
-    $status = Wait-Brain $newVersion $oldBrainPid $updateName
+    $status = Wait-SettledBrain $newVersion $oldBrainPid $updateName
     $installedVersion = Get-InstalledDisplayVersion
     if ($installedVersion -ne $newVersion) { Fail "${updateName}: Apps lists DAEX $installedVersion, not $newVersion." }
     if ($status.desktopAppVersion -and [string]$status.desktopAppVersion -ne $newVersion) {
