@@ -107,6 +107,12 @@ function loginPtyOf(pty: IPty, command: string): LoginPty {
             // The host's own prefix names DAEX's plumbing, not the problem.
             const reason = (error instanceof Error ? error.message : String(error)).replace(/^PTY host spawn failed:\s*/, "");
             const line = `Could not start the sign-in command (${command}): ${reason}\r\n`;
+            // It no longer throws to the caller, so report it here (no path or text).
+            captureProblem("A sign-in CLI could not be started in the PTY host", {
+              tags: { area: "cli_login_pty" },
+              extra: { code: (error as NodeJS.ErrnoException | null)?.code ?? null },
+              fingerprint: ["cli-login-pty", "host-spawn-failed"],
+            });
             for (const onData of dataListeners) onData(line);
             listener(event);
           },
