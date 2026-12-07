@@ -4211,6 +4211,7 @@ export function createLaneService({
     if (!includeStatus) {
       const earlyCached = laneListCache.get(cacheKey);
       if (earlyCached && earlyCached.expiresAt > Date.now()) {
+        if (readEpoch) readEpoch.value = laneListEpoch;
         return earlyCached.rows.map(cloneLaneSummary);
       }
     }

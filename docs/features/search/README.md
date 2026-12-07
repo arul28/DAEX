@@ -55,9 +55,13 @@ search` still works) through the `search` action domain.
   queue and timer; all IO is in the drain.
 - **Schema changes mean drop-and-rebuild**: bump `SEARCH_INDEX_SCHEMA_VERSION`;
   never hand-migrate the cache.
-- **Torn-tail rule.** Processors never consume an unterminated final line. A
-  shrunk file reindexes the session. A `.gz` compaction is not a shrink
-  (`readHistoryFileSync` returns the same bytes, so cursors survive).
+- **Torn-tail rule.** Processors never consume an unterminated final line on an
+  active file. A shrunk file reindexes the session. A `.gz` compaction is not a
+  shrink: processors track `{ path, mtimeMs, compressedSize, metaHash,
+  metaUpdatedAt }` in `sources.state` to skip unchanged archives via
+  `fs.promises.stat`, and stream changed archives asynchronously with
+  `readHistoryFileSize` / `openHistoryReadStream` so cursors survive without
+  blocking the brain loop.
 - **Branches come from the primary lane only**; commits are per lane (100
   recent).
 - **PR documents use local rows only** (title, number, URL from `listAll()`);

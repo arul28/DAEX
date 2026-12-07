@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { FileChangeEvent } from "../../../shared/types";
-import { watchTree, type TreeWatcher, type TreeWatcherOptions } from "../shared/treeWatcher";
+import { watchTree, type TreeWatcher, type TreeWatcherEvent, type TreeWatcherOptions } from "../shared/treeWatcher";
 import { normalizeRelative } from "../shared/utils";
 import { ADE_DIR_NAME_PATTERN, isUnderAdeDirRelative, withCurrentAdeDirName } from "../../../shared/adeDirNames";
 import { isVolatileAdeRuntimePath } from "../../../shared/adeLayout";
@@ -55,12 +55,10 @@ function mapEventType(kind: "add" | "change" | "unlink" | "addDir" | "unlinkDir"
   return "modified";
 }
 
-type WatchEventKind = "add" | "change" | "unlink" | "addDir" | "unlinkDir";
-
 type PendingBatch = {
   timer: NodeJS.Timeout;
   firstQueuedAt: number;
-  eventsByPath: Map<string, WatchEventKind>;
+  eventsByPath: Map<string, TreeWatcherEvent>;
 };
 
 export function createFileWatcherService() {
@@ -123,7 +121,6 @@ export function createFileWatcherService() {
   const ALWAYS_IGNORED_PATTERNS: RegExp[] = [
     /(^|[/\\])\.git($|[/\\])/,
     /(^|[/\\])node_modules($|[/\\])/,
-    BUILD_ARTIFACT_DIR_PATTERN,
   ];
   const DEFAULT_IGNORED_PATTERNS: RegExp[] = [
     ...ALWAYS_IGNORED_PATTERNS,
@@ -135,6 +132,9 @@ export function createFileWatcherService() {
     (candidatePath: string) => {
       const relPath = normalizeRelative(path.relative(rootPath, candidatePath));
       if (!relPath || relPath.startsWith("../") || path.isAbsolute(relPath)) return false;
+      // Match build-artifact folders on the workspace-relative path so a repo
+      // cloned under an ancestor named `target` or `coverage` is never blinded.
+      if (BUILD_ARTIFACT_DIR_PATTERN.test(relPath)) return true;
       return isVolatileAdePathAtAnyDepth(relPath);
     },
   ];
@@ -163,7 +163,7 @@ export function createFileWatcherService() {
       setImmediate(() => closeManagedWatcher(managed));
     });
 
-    const forward = (kind: WatchEventKind, absPath: string) => {
+    const forward = (kind: TreeWatcherEvent, absPath: string) => {
       if (!managed.active || subscription.watcher !== managed) return;
       const relRaw = path.relative(subscription.rootPath, absPath);
       const relPath = normalizeRelative(relRaw);
@@ -290,7 +290,7 @@ export function createFileWatcherService() {
   const enqueueBatched = (
     subKey: string,
     subscription: WatchSubscription,
-    kind: WatchEventKind,
+    kind: TreeWatcherEvent,
     relPath: string
   ): void => {
     const now = Date.now();
@@ -314,7 +314,7 @@ export function createFileWatcherService() {
       );
       return;
     }
-    const eventsByPath = new Map<string, WatchEventKind>([[relPath, kind]]);
+    const eventsByPath = new Map<string, TreeWatcherEvent>([[relPath, kind]]);
     const timer = setTimeout(() => flushBatch(subKey, subscription), EVENT_DEBOUNCE_MS);
     pendingBySub.set(subKey, { timer, firstQueuedAt: now, eventsByPath });
   };

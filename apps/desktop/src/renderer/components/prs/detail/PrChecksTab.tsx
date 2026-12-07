@@ -114,6 +114,25 @@ import { accountReadStamp } from "../../../state/accountScopedStorage";
  */
 const PrChecksGraphCanvas = React.lazy(() => import("./PrChecksGraphCanvas"));
 
+/**
+ * Automatic graph reads allowed per head SHA before the tab stops asking.
+ *
+ * Two, so a single transient failure still recovers on its own, and a PR whose
+ * Actions read never succeeds costs at most two reads instead of one every time
+ * the poll governor changes state.
+ *
+ * The cap survives a stand-down cycle deliberately — the governor clearing its
+ * ladder is the signal that would otherwise re-arm the fetch effect, which is
+ * the loop this exists to prevent. It therefore also survives a *credential*
+ * change, which is the one case where re-asking would be right: the service's
+ * `githubReadBackoff` and `mergeStateGraphqlBrake` both clear on the auth
+ * generation bump, but no auth-generation signal reaches this renderer surface
+ * to key on. The consequence is bounded and visible: after reconnecting GitHub,
+ * the check list and merge box heal on the next tick and the pipeline graph
+ * needs one press of Retry, which is always on screen while the graph is
+ * unreachable. Plumbing the auth generation through the poll governor would
+ * close it properly.
+ */
 const MAX_AUTO_GRAPH_ATTEMPTS = 2;
 
 // ---------------------------------------------------------------------------
@@ -258,7 +277,7 @@ function RunHistorySparkline({ runs }: { runs: PrActionRun[] }) {
 // ---------------------------------------------------------------------------
 
 const CheckRow = React.memo(function CheckRow({
-  name, label, state, startedAt, completedAt, pageShown, detailsUrl, selected, onSelect, badge, divided,
+  name, label, state, startedAt, completedAt, pageShown, detailsUrl, selected, node, onSelectNode, badge, divided,
 }: {
   /** Full, unabbreviated name — the stable identity for tests and tooling. */
   name: string;
@@ -270,21 +289,23 @@ const CheckRow = React.memo(function CheckRow({
   pageShown: boolean;
   detailsUrl: string | null;
   selected?: boolean;
-  onSelect?: () => void;
+  node?: PrWorkflowGraphNode | null;
+  onSelectNode?: (node: PrWorkflowGraphNode) => void;
   badge?: string | null;
   divided?: boolean;
 }) {
-  const interactive = Boolean(onSelect);
+  const interactive = Boolean(node && onSelectNode);
+  const handleSelect = interactive ? () => onSelectNode!(node!) : undefined;
   return (
     <div
       role={interactive ? "button" : undefined}
       tabIndex={interactive ? 0 : undefined}
       aria-pressed={interactive ? Boolean(selected) : undefined}
-      onClick={onSelect}
+      onClick={handleSelect}
       onKeyDown={interactive ? (event) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
-          onSelect?.();
+          handleSelect?.();
         }
       } : undefined}
       data-testid="pr-checks-row"
@@ -324,7 +345,7 @@ const CheckRow = React.memo(function CheckRow({
         <ElapsedTime
           startedAt={startedAt}
           completedAt={completedAt}
-          active={pageShown}
+          active={pageShown && (state === "running" || state === "queued")}
           fallback={STATE_LABEL[state]}
         />
       </span>
@@ -971,7 +992,8 @@ export function PrChecksTab({
                   badge={item.source === "check" ? "External" : null}
                   divided={itemIndex > 0}
                   selected={node != null && node.jobId === selectedJobId}
-                  onSelect={node ? () => toggleDrawerFor(node) : undefined}
+                  node={node}
+                  onSelectNode={toggleDrawerFor}
                 />
               );
             })}
@@ -1178,7 +1200,7 @@ export function PrChecksTab({
                   startedAt={drawer.node.startedAt}
                   completedAt={drawer.node.completedAt}
                   durationMs={drawer.node.durationMs}
-                  active={pageShown}
+                  active={pageShown && (drawer.node.state === "running" || drawer.node.state === "queued")}
                   fallback={null}
                 />
               )

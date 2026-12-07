@@ -115,13 +115,17 @@ export function mergeTreePreservingLoadedChildren(
   nextNodes: FileTreeNode[],
   previousNodes: FileTreeNode[],
 ): FileTreeNode[] {
-  // Only direct roots are looked up, so a shallow map is enough — walking every
-  // loaded descendant here made each root refresh O(total loaded nodes).
   const previousByPath = new Map(previousNodes.map((node) => [node.path, node]));
   return nextNodes.map((node) => {
     if (node.type !== "directory") return node;
     const previous = previousByPath.get(node.path);
-    if (!previous?.children || node.children) return node;
+    if (!previous?.children) return node;
+    if (node.children) {
+      return {
+        ...node,
+        children: mergeTreePreservingLoadedChildren(node.children, previous.children),
+      };
+    }
     return {
       ...node,
       children: previous.children,

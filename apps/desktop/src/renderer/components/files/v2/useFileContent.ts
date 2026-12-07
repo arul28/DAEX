@@ -54,6 +54,8 @@ export function primeFileContent(workspaceId: string, path: string, content: Fil
 // from a forced reload (reloadToken > 0 bypasses the cache) or the LRU entry
 // was evicted.
 const savedTextListeners = new Set<(key: string, text: string) => void>();
+let savedTextVersionSeq = 0;
+const lastSavedByKey = new Map<string, { version: number; text: string }>();
 
 function contentAcceptsTextUpdate(content: FileContent): boolean {
   return !content.isBinary && content.encoding !== "base64" && !content.isPartial;
@@ -68,6 +70,14 @@ function contentAcceptsTextUpdate(content: FileContent): boolean {
  */
 export function updateCachedFileContentText(workspaceId: string, path: string, text: string): void {
   const key = cacheKey(workspaceId, path);
+  savedTextVersionSeq += 1;
+  lastSavedByKey.delete(key);
+  lastSavedByKey.set(key, { version: savedTextVersionSeq, text });
+  while (lastSavedByKey.size > MAX_CACHE) {
+    const oldest = lastSavedByKey.keys().next().value;
+    if (!oldest) break;
+    lastSavedByKey.delete(oldest);
+  }
   const existing = cache.get(key);
   if (existing && contentAcceptsTextUpdate(existing)) {
     cache.delete(key);
@@ -102,13 +112,20 @@ export function useFileContent(
       setState({ status: "ready", content: cached });
       return;
     }
+    const savedVersionAtStart = lastSavedByKey.get(key)?.version ?? 0;
     setState({ status: "loading" });
     files
       .readFile({ workspaceId, path })
       .then((content) => {
         if (cancelled) return;
-        primeFileContent(workspaceId, path, content);
-        setState({ status: "ready", content });
+        // If a save completed while this read was in flight, never replace the
+        // saved text with pre-save bytes returned by the earlier read.
+        const latestSaved = lastSavedByKey.get(key);
+        const resolved = latestSaved && latestSaved.version !== savedVersionAtStart && contentAcceptsTextUpdate(content)
+          ? { ...content, content: latestSaved.text }
+          : content;
+        primeFileContent(workspaceId, path, resolved);
+        setState({ status: "ready", content: resolved });
       })
       .catch((err: unknown) => {
         if (cancelled) return;

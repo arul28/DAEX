@@ -631,7 +631,16 @@ export function createSearchService(deps: SearchServiceDeps) {
     mtimeMs?: number;
     compressedSize?: number;
     metaHash?: string;
+    metaUpdatedAt?: string;
   };
+
+  class CompressedStreamReadError extends Error {
+    constructor(cause: unknown) {
+      super(cause instanceof Error ? cause.message : String(cause));
+      this.name = "CompressedStreamReadError";
+      this.cause = cause;
+    }
+  }
 
   const parseSessionSourceState = (raw: string | null): SessionSourceState | null => {
     if (!raw) return null;
@@ -655,6 +664,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     const ownerSessionId = kind === "terminal" ? session.chatSessionId ?? null : null;
     const snippetSource = session.summary || session.lastOutputPreview || session.goal || null;
     const body = sanitizeIndexedText(bodyParts.join("\n"));
+    const updatedAt = sessionUpdatedAt(session);
     const metaHash = createHash("sha1")
       .update(
         JSON.stringify([
@@ -669,7 +679,7 @@ export function createSearchService(deps: SearchServiceDeps) {
         ])
       )
       .digest("base64");
-    return { ownerSessionId, snippetSource, body, metaHash };
+    return { ownerSessionId, snippetSource, body, metaHash, updatedAt };
   };
 
   const upsertSessionMetaDoc = (
@@ -691,39 +701,66 @@ export function createSearchService(deps: SearchServiceDeps) {
       rankTitle: session.title,
       snippetSource: fields.snippetSource,
       deepLink,
-      updatedAt: sessionUpdatedAt(session),
+      updatedAt: fields.updatedAt,
       body: fields.body
     });
+  };
+
+  const touchSessionMetaUpdatedAt = (docId: string, updatedAt: string): void => {
+    ensureDb().prepare("UPDATE docs SET updated_at = ? WHERE doc_id = ?").run(updatedAt, docId);
   };
 
   /**
    * Stream a `.gz` transcript asynchronously off the event loop (libuv zlib
    * threadpool) in bounded passes, yielding between commits so large archives
    * never block the brain loop or double-buffer in memory.
+   *
+   * Returns `true` only when EOF was reached and every buffered byte was
+   * consumed by `onPass`. Stream/decompression failures are wrapped in
+   * `CompressedStreamReadError` so SQLite errors from `onPass` propagate cleanly.
    */
+  const activeSessionIngestions = new Map<string, { invalidated: boolean }>();
+
   const streamCompressedHistory = async (
     filePath: string,
     startOffset: number,
-    onPass: (chunk: Buffer, isEof: boolean) => Promise<{ consumed: number; stop?: boolean }>
-  ): Promise<{ reachedEof: boolean; totalLogicalBytes: number }> => {
-    const stream = openHistoryReadStream(filePath);
+    onPass: (chunk: Buffer, isEof: boolean) => number,
+    isInvalidated: () => boolean
+  ): Promise<boolean> => {
+    let stream: ReturnType<typeof openHistoryReadStream>;
+    try {
+      stream = openHistoryReadStream(filePath);
+    } catch (err) {
+      throw new CompressedStreamReadError(err);
+    }
     let totalLogicalBytes = 0;
     let skipped = 0;
     let pending: Buffer = Buffer.alloc(0);
-    let stopped = false;
 
     try {
-      for await (const rawChunk of stream) {
-        if (disposed) {
-          stopped = true;
+      const iterator = stream[Symbol.asyncIterator]();
+      while (true) {
+        if (isInvalidated()) {
           stream.destroy();
-          break;
+          return false;
         }
+        let step: IteratorResult<unknown>;
+        try {
+          step = await iterator.next();
+        } catch (err) {
+          throw new CompressedStreamReadError(err);
+        }
+        if (step.done) break;
+        if (isInvalidated()) {
+          stream.destroy();
+          return false;
+        }
+        const rawChunk = step.value;
         const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk as Uint8Array);
         totalLogicalBytes += chunk.length;
         if (totalLogicalBytes > MAX_TRANSPARENT_HISTORY_BYTES) {
           stream.destroy();
-          throw new Error("compressed_history_too_large");
+          throw new CompressedStreamReadError(new Error("compressed_history_too_large"));
         }
         let slice = chunk;
         if (skipped < startOffset) {
@@ -738,29 +775,249 @@ export function createSearchService(deps: SearchServiceDeps) {
         if (slice.length === 0) continue;
         pending = pending.length === 0 ? slice : Buffer.concat([pending, slice]);
         while (pending.length >= MAX_READ_BYTES_PER_PASS) {
-          const res = await onPass(pending, false);
-          if (res.consumed > 0) {
-            pending = res.consumed >= pending.length ? Buffer.alloc(0) : pending.subarray(res.consumed);
-          }
-          if (res.stop || disposed) {
-            stopped = true;
+          if (isInvalidated()) {
             stream.destroy();
-            break;
+            return false;
           }
-          if (res.consumed === 0) break;
+          const consumed = onPass(pending, false);
+          if (consumed > 0) {
+            pending = consumed >= pending.length ? Buffer.alloc(0) : pending.subarray(consumed);
+          }
+          if (isInvalidated()) {
+            stream.destroy();
+            return false;
+          }
+          if (consumed === 0) break;
           await yieldLoop();
         }
-        if (stopped) break;
       }
-      if (!stopped && !disposed) {
-        if (pending.length > 0) {
-          await onPass(pending, true);
+      if (isInvalidated()) return false;
+      if (pending.length > 0) {
+        const consumed = onPass(pending, true);
+        if (consumed > 0) {
+          pending = consumed >= pending.length ? Buffer.alloc(0) : pending.subarray(consumed);
         }
-        return { reachedEof: true, totalLogicalBytes };
       }
-      return { reachedEof: false, totalLogicalBytes };
+      return !isInvalidated() && pending.length === 0;
     } finally {
       if (!stream.destroyed) stream.destroy();
+    }
+  };
+
+  type SessionIndexContext = {
+    filePath: string;
+    metaFields: ReturnType<typeof sessionMetaFields>;
+    getSource: () => SourceRow;
+    setSource: (next: SourceRow) => void;
+    isInvalidated: () => boolean;
+    syncMetaInTx: () => void;
+    flushMetaOnly: (nextStateObj: SessionSourceState) => void;
+    withMetaFields: (extra?: Omit<SessionSourceState, "metaHash" | "metaUpdatedAt">) => SessionSourceState;
+  };
+
+  const indexSessionTranscript = async (params: {
+    session: TerminalSessionSummary;
+    kind: "chat" | "terminal";
+    sourceKind: "chat-session" | "terminal-session";
+    sourceId: string;
+    filePath: string | null;
+    baseLink: string;
+    checkMovedPath: boolean;
+    onCompressedPass: (ctx: SessionIndexContext, buf: Buffer, isEof: boolean) => number;
+    onPlainFile: (ctx: SessionIndexContext, stat: fs.Stats) => Promise<void>;
+  }): Promise<void> => {
+    const { session, kind, sourceKind, sourceId, filePath, baseLink, checkMovedPath, onCompressedPass, onPlainFile } = params;
+    const ingestionToken = { invalidated: false };
+    activeSessionIngestions.set(session.id, ingestionToken);
+    const isInvalidated = (): boolean => disposed || ingestionToken.invalidated;
+
+    try {
+      const prefix = kind === "chat" ? "chat" : "term";
+      const metaDocId = `${prefix}:${session.id}:meta`;
+      const metaFields = sessionMetaFields(session, kind, baseLink);
+
+      let source = getSource(sourceId);
+      const priorState = parseSessionSourceState(source.state);
+      let metaDirty = priorState?.metaHash !== metaFields.metaHash;
+      let metaTimestampDirty = !metaDirty && priorState?.metaUpdatedAt !== metaFields.updatedAt;
+      let pendingResetBeforeFirstWrite = false;
+
+      const withMetaFields = (
+        extra: Omit<SessionSourceState, "metaHash" | "metaUpdatedAt"> = {}
+      ): SessionSourceState => ({
+        ...extra,
+        metaHash: metaFields.metaHash,
+        metaUpdatedAt: metaFields.updatedAt,
+      });
+
+      const syncMetaInTx = (): void => {
+        if (pendingResetBeforeFirstWrite) {
+          deleteDocsWhere("session_id = ? AND kind = ? AND doc_id NOT LIKE '%:meta'", [session.id, kind]);
+          pendingResetBeforeFirstWrite = false;
+        }
+        if (metaDirty) {
+          upsertSessionMetaDoc(session, kind, baseLink, metaFields);
+          metaDirty = false;
+          metaTimestampDirty = false;
+        } else if (metaTimestampDirty) {
+          touchSessionMetaUpdatedAt(metaDocId, metaFields.updatedAt);
+          metaTimestampDirty = false;
+        }
+      };
+
+      const flushMetaOnly = (nextStateObj: SessionSourceState): void => {
+        if (isInvalidated()) return;
+        const nextState = serializeSessionSourceState(nextStateObj);
+        const sourceChanged = !source.exists || source.state !== nextState;
+        if (!metaDirty && !metaTimestampDirty && !sourceChanged) return;
+        withTransaction(() => {
+          syncMetaInTx();
+          putSourceIfChanged(source, sourceId, sourceKind, source.cursor, source.docSeq, nextState);
+        });
+        source = { exists: true, cursor: source.cursor, docSeq: source.docSeq, state: nextState };
+      };
+
+      const priorWithoutMeta = (state: SessionSourceState | null): Omit<SessionSourceState, "metaHash" | "metaUpdatedAt"> => {
+        if (!state) return {};
+        const { metaHash: _h, metaUpdatedAt: _u, ...rest } = state;
+        return rest;
+      };
+
+      if (!filePath) {
+        if (metaDirty || metaTimestampDirty) {
+          flushMetaOnly(withMetaFields(priorWithoutMeta(priorState)));
+        }
+        return;
+      }
+
+      const isGzip = filePath.endsWith(".gz");
+      if (checkMovedPath) {
+        const canonicalFilePath = isGzip ? filePath.slice(0, -3) : filePath;
+        const canonicalPriorPath = priorState?.path?.endsWith(".gz") ? priorState.path.slice(0, -3) : priorState?.path;
+        if (canonicalPriorPath && canonicalPriorPath !== canonicalFilePath) {
+          // Transcript moved (durable file appeared) — reindex from scratch.
+          withTransaction(() => {
+            deleteDocsWhere("session_id = ? AND kind = ? AND doc_id NOT LIKE '%:meta'", [session.id, kind]);
+          });
+          source = { exists: source.exists, cursor: 0, docSeq: 0, state: null };
+        }
+      }
+
+      let stat: fs.Stats;
+      try {
+        stat = await fs.promises.stat(filePath);
+      } catch {
+        if (!isInvalidated() && (metaDirty || metaTimestampDirty)) {
+          flushMetaOnly(withMetaFields(priorWithoutMeta(priorState)));
+        }
+        return;
+      }
+      if (isInvalidated()) return;
+
+      const ctx: SessionIndexContext = {
+        filePath,
+        metaFields,
+        getSource: () => source,
+        setSource: (next) => {
+          source = next;
+        },
+        isInvalidated,
+        syncMetaInTx,
+        flushMetaOnly,
+        withMetaFields,
+      };
+
+      if (isGzip) {
+        // Fast path: unchanged compressed archive already indexed to EOF.
+        // Avoids reading or gunzipping hundreds of MB on every brain boot.
+        if (
+          priorState?.path === filePath &&
+          priorState.mtimeMs === stat.mtimeMs &&
+          priorState.compressedSize === stat.size
+        ) {
+          flushMetaOnly(withMetaFields({ path: filePath, mtimeMs: stat.mtimeMs, compressedSize: stat.size }));
+          return;
+        }
+
+        const sourceBeforeReset = source;
+        if (source.cursor > 0) {
+          let logicalSize: number | null = null;
+          try {
+            logicalSize = await readHistoryFileSize(filePath);
+          } catch {
+            logicalSize = null;
+          }
+          if (isInvalidated()) return;
+          if (logicalSize !== null) {
+            if (logicalSize === source.cursor) {
+              flushMetaOnly(withMetaFields({ path: filePath, mtimeMs: stat.mtimeMs, compressedSize: stat.size }));
+              return;
+            }
+            if (logicalSize < source.cursor) {
+              // Defer deleting existing search hits until the shorter archive
+              // opens and delivers its first replacement write transaction, so
+              // an unreadable archive leaves the previous generation intact.
+              pendingResetBeforeFirstWrite = true;
+              source = { exists: source.exists, cursor: 0, docSeq: 0, state: source.state };
+            }
+          }
+        }
+
+        try {
+          const fullyConsumed = await streamCompressedHistory(
+            filePath,
+            source.cursor,
+            (buf, isEof) => onCompressedPass(ctx, buf, isEof),
+            isInvalidated
+          );
+          if (isInvalidated()) return;
+          if (fullyConsumed) {
+            const doneState = serializeSessionSourceState(
+              withMetaFields({ path: filePath, mtimeMs: stat.mtimeMs, compressedSize: stat.size })
+            );
+            withTransaction(() => {
+              syncMetaInTx();
+              putSourceIfChanged(source, sourceId, sourceKind, source.cursor, source.docSeq, doneState);
+            });
+            source = { exists: true, cursor: source.cursor, docSeq: source.docSeq, state: doneState };
+          }
+        } catch (err) {
+          if (!(err instanceof CompressedStreamReadError)) throw err;
+          if (isInvalidated()) return;
+          logger?.warn("search.compressed_stream_failed", {
+            sourceId,
+            filePath,
+            error: err.message,
+          });
+          if (pendingResetBeforeFirstWrite) {
+            // Archive never became readable — preserve previous hits & cursor.
+            pendingResetBeforeFirstWrite = false;
+            source = sourceBeforeReset;
+          }
+          const currentState = parseSessionSourceState(source.state);
+          const { mtimeMs: _m, compressedSize: _c, ...rest } = priorWithoutMeta(currentState);
+          flushMetaOnly(withMetaFields(rest));
+        }
+        return;
+      }
+
+      if (stat.size < source.cursor) {
+        // Truncated/rewritten (e.g. storage compaction) — reindex from scratch.
+        withTransaction(() => {
+          deleteDocsWhere("session_id = ? AND kind = ? AND doc_id NOT LIKE '%:meta'", [session.id, kind]);
+        });
+        source = { exists: source.exists, cursor: 0, docSeq: 0, state: null };
+      }
+      if (stat.size === source.cursor) {
+        flushMetaOnly(withMetaFields({ path: filePath }));
+        return;
+      }
+
+      await onPlainFile(ctx, stat);
+    } finally {
+      if (activeSessionIngestions.get(session.id) === ingestionToken) {
+        activeSessionIngestions.delete(session.id);
+      }
     }
   };
 
@@ -803,84 +1060,21 @@ export function createSearchService(deps: SearchServiceDeps) {
     const sourceId = `chat:${sessionId}`;
     const filePath = chatTranscriptPathFor(session);
     const baseLink = sessionDeepLink(session, await envelopeForLane(session.laneId));
-    const metaFields = sessionMetaFields(session, "chat", baseLink);
-
-    let source = getSource(sourceId);
-    const priorState = parseSessionSourceState(source.state);
-    let metaDirty = priorState?.metaHash !== metaFields.metaHash;
-
-    if (!filePath) {
-      if (metaDirty) {
-        const nextState = serializeSessionSourceState({
-          ...(priorState ?? {}),
-          metaHash: metaFields.metaHash,
-        });
-        withTransaction(() => {
-          upsertSessionMetaDoc(session, "chat", baseLink, metaFields);
-          putSourceIfChanged(source, sourceId, "chat-session", source.cursor, source.docSeq, nextState);
-        });
-      }
-      return;
-    }
-
-    const isGzip = filePath.endsWith(".gz");
-    const canonicalFilePath = isGzip ? filePath.slice(0, -3) : filePath;
-    const canonicalPriorPath = priorState?.path?.endsWith(".gz") ? priorState.path.slice(0, -3) : priorState?.path;
-    if (canonicalPriorPath && canonicalPriorPath !== canonicalFilePath) {
-      // Transcript moved (durable file appeared) — reindex from scratch.
-      withTransaction(() => {
-        deleteDocsWhere("session_id = ? AND kind = 'chat' AND doc_id NOT LIKE '%:meta'", [sessionId]);
-      });
-      source = { exists: source.exists, cursor: 0, docSeq: 0, state: null };
-    }
-
-    let stat: fs.Stats;
-    try {
-      stat = await fs.promises.stat(filePath);
-    } catch {
-      if (metaDirty) {
-        const nextState = serializeSessionSourceState({
-          ...(priorState ?? {}),
-          metaHash: metaFields.metaHash,
-        });
-        withTransaction(() => {
-          upsertSessionMetaDoc(session, "chat", baseLink, metaFields);
-          putSourceIfChanged(source, sourceId, "chat-session", source.cursor, source.docSeq, nextState);
-        });
-      }
-      return;
-    }
-
-    const flushMetaOnly = (nextStateObj: SessionSourceState): void => {
-      const nextState = serializeSessionSourceState(nextStateObj);
-      const sourceChanged = !source.exists || source.state !== nextState;
-      if (!metaDirty && !sourceChanged) return;
-      withTransaction(() => {
-        if (metaDirty) {
-          upsertSessionMetaDoc(session, "chat", baseLink, metaFields);
-          metaDirty = false;
-        }
-        putSourceIfChanged(source, sourceId, "chat-session", source.cursor, source.docSeq, nextState);
-      });
-    };
-
     const laneId = session.laneId || null;
     const laneName = session.laneName || null;
+
     const indexChatBuffer = (
+      ctx: SessionIndexContext,
       buf: Buffer,
-      cursorStart: number,
-      docSeqStart: number,
       nextStateObj: SessionSourceState
     ): { cursor: number; docSeq: number } => {
+      const current = ctx.getSource();
       const envelopes = parseAgentChatTranscript(buf.toString("utf8"));
-      let docSeq = docSeqStart;
-      const nextCursor = cursorStart + buf.length;
+      let docSeq = current.docSeq;
+      const nextCursor = current.cursor + buf.length;
       const nextState = serializeSessionSourceState(nextStateObj);
       withTransaction(() => {
-        if (metaDirty) {
-          upsertSessionMetaDoc(session, "chat", baseLink, metaFields);
-          metaDirty = false;
-        }
+        ctx.syncMetaInTx();
         for (const envelope of envelopes) {
           const seq = docSeq;
           docSeq += 1;
@@ -920,175 +1114,91 @@ export function createSearchService(deps: SearchServiceDeps) {
         }
         putSource(sourceId, "chat-session", nextCursor, docSeq, nextState);
       });
-      source = { exists: true, cursor: nextCursor, docSeq, state: nextState };
+      ctx.setSource({ exists: true, cursor: nextCursor, docSeq, state: nextState });
       return { cursor: nextCursor, docSeq };
     };
 
-    if (isGzip) {
-      // Fast path: unchanged compressed archive already indexed to EOF.
-      // Avoids reading or gunzipping hundreds of MB on every brain boot.
-      if (
-        priorState?.path === filePath &&
-        priorState.mtimeMs === stat.mtimeMs &&
-        priorState.compressedSize === stat.size
-      ) {
-        flushMetaOnly({
-          path: filePath,
-          mtimeMs: stat.mtimeMs,
-          compressedSize: stat.size,
-          metaHash: metaFields.metaHash,
-        });
-        return;
-      }
-
-      if (source.cursor > 0) {
-        let logicalSize: number | null = null;
-        try {
-          logicalSize = await readHistoryFileSize(filePath);
-        } catch {
-          logicalSize = null;
-        }
-        if (logicalSize !== null) {
-          if (logicalSize === source.cursor) {
-            flushMetaOnly({
-              path: filePath,
-              mtimeMs: stat.mtimeMs,
-              compressedSize: stat.size,
-              metaHash: metaFields.metaHash,
-            });
-            return;
-          }
-          if (logicalSize < source.cursor) {
+    await indexSessionTranscript({
+      session,
+      kind: "chat",
+      sourceKind: "chat-session",
+      sourceId,
+      filePath,
+      baseLink,
+      checkMovedPath: true,
+      onCompressedPass: (ctx, buf, isEof) => {
+        const lastNewline = buf.lastIndexOf(0x0a);
+        if (lastNewline < 0) {
+          if (!isEof && buf.length < MAX_CHAT_RECORD_BYTES) return 0;
+          if (!isEof) {
+            // Single record over MAX_CHAT_RECORD_BYTES; skip defensively.
+            const current = ctx.getSource();
+            const nextCursor = current.cursor + buf.length;
+            const midState = serializeSessionSourceState(ctx.withMetaFields({ path: ctx.filePath }));
             withTransaction(() => {
-              deleteDocsWhere("session_id = ? AND kind = 'chat' AND doc_id NOT LIKE '%:meta'", [sessionId]);
+              ctx.syncMetaInTx();
+              putSource(sourceId, "chat-session", nextCursor, current.docSeq, midState);
             });
-            source = { exists: source.exists, cursor: 0, docSeq: 0, state: null };
+            ctx.setSource({ exists: true, cursor: nextCursor, docSeq: current.docSeq, state: midState });
+            return buf.length;
           }
         }
-      }
-
-      let cursor = source.cursor;
-      let docSeq = source.docSeq;
-      try {
-        const result = await streamCompressedHistory(filePath, cursor, async (buf, isEof) => {
-          const lastNewline = buf.lastIndexOf(0x0a);
-          if (lastNewline < 0) {
-            if (!isEof && buf.length < MAX_CHAT_RECORD_BYTES) {
-              return { consumed: 0 };
-            }
-            if (!isEof) {
-              // Single record over MAX_CHAT_RECORD_BYTES; skip defensively.
-              cursor += buf.length;
-              const midState = serializeSessionSourceState({ path: filePath, metaHash: metaFields.metaHash });
-              withTransaction(() => {
-                if (metaDirty) {
-                  upsertSessionMetaDoc(session, "chat", baseLink, metaFields);
-                  metaDirty = false;
-                }
-                putSource(sourceId, "chat-session", cursor, docSeq, midState);
-              });
-              source = { exists: true, cursor, docSeq, state: midState };
-              return { consumed: buf.length };
-            }
-            // Unterminated tail at EOF of an immutable archive: leave unconsumed.
-            return { consumed: 0 };
+        // Immutable `.gz` archive at EOF: consume the full remaining buffer so
+        // a final JSONL line without a trailing newline is indexed cleanly.
+        const consumed = isEof ? buf.length : lastNewline + 1;
+        indexChatBuffer(ctx, buf.subarray(0, consumed), ctx.withMetaFields({ path: ctx.filePath }));
+        return consumed;
+      },
+      onPlainFile: async (ctx, stat) => {
+        const fileSize = stat.size;
+        const current = ctx.getSource();
+        const readRange = async (start: number, end: number): Promise<Buffer> => {
+          const range = Buffer.alloc(end - start);
+          const handle = await fs.promises.open(ctx.filePath, "r");
+          try {
+            await handle.read(range, 0, range.length, start);
+          } finally {
+            await handle.close();
           }
-          const consumed = lastNewline + 1;
-          const updated = indexChatBuffer(buf.subarray(0, consumed), cursor, docSeq, {
-            path: filePath,
-            metaHash: metaFields.metaHash,
-          });
-          cursor = updated.cursor;
-          docSeq = updated.docSeq;
-          return { consumed };
-        });
-        if (result.reachedEof) {
-          const doneState = serializeSessionSourceState({
-            path: filePath,
-            mtimeMs: stat.mtimeMs,
-            compressedSize: stat.size,
-            metaHash: metaFields.metaHash,
-          });
+          return range;
+        };
+        let readEnd = Math.min(fileSize, current.cursor + MAX_READ_BYTES_PER_PASS);
+        const ranges = [await readRange(current.cursor, readEnd)];
+        // One record longer than the pass: read on to its newline, so it is indexed
+        // whole instead of being split across passes. The ranges are joined once.
+        const recordEnd = Math.min(fileSize, current.cursor + MAX_CHAT_RECORD_BYTES);
+        while (ranges[ranges.length - 1].lastIndexOf(0x0a) < 0 && readEnd < recordEnd) {
+          const nextEnd = Math.min(recordEnd, readEnd + MAX_READ_BYTES_PER_PASS);
+          ranges.push(await readRange(readEnd, nextEnd));
+          readEnd = nextEnd;
+        }
+        const buf = ranges.length === 1 ? ranges[0] : Buffer.concat(ranges);
+        if (ctx.isInvalidated()) return;
+        const lastNewline = buf.lastIndexOf(0x0a);
+        if (lastNewline < 0 && readEnd < fileSize) {
+          // A single record over MAX_CHAT_RECORD_BYTES; skip past it defensively.
+          const nextState = serializeSessionSourceState(ctx.withMetaFields({ path: ctx.filePath }));
           withTransaction(() => {
-            if (metaDirty) {
-              upsertSessionMetaDoc(session, "chat", baseLink, metaFields);
-              metaDirty = false;
-            }
-            putSourceIfChanged(source, sourceId, "chat-session", cursor, docSeq, doneState);
+            ctx.syncMetaInTx();
+            putSource(sourceId, "chat-session", readEnd, current.docSeq, nextState);
           });
+          ctx.setSource({ exists: true, cursor: readEnd, docSeq: current.docSeq, state: nextState });
+          enqueue("chat-session", sessionId, 0);
+          return;
         }
-      } catch {
-        flushMetaOnly({
-          ...(priorState ?? {}),
-          metaHash: metaFields.metaHash,
-        });
-      }
-      return;
-    }
-
-    const fileSize = stat.size;
-    if (fileSize < source.cursor) {
-      // Truncated/rewritten (e.g. storage compaction) — reindex from scratch.
-      withTransaction(() => {
-        deleteDocsWhere("session_id = ? AND kind = 'chat' AND doc_id NOT LIKE '%:meta'", [sessionId]);
-      });
-      source = { exists: source.exists, cursor: 0, docSeq: 0, state: null };
-    }
-    if (fileSize === source.cursor) {
-      flushMetaOnly({ path: filePath, metaHash: metaFields.metaHash });
-      return;
-    }
-
-    const readRange = async (start: number, end: number): Promise<Buffer> => {
-      const range = Buffer.alloc(end - start);
-      const handle = await fs.promises.open(filePath, "r");
-      try {
-        await handle.read(range, 0, range.length, start);
-      } finally {
-        await handle.close();
-      }
-      return range;
-    };
-    let readEnd = Math.min(fileSize, source.cursor + MAX_READ_BYTES_PER_PASS);
-    const ranges = [await readRange(source.cursor, readEnd)];
-    // One record longer than the pass: read on to its newline, so it is indexed
-    // whole instead of being split across passes. The ranges are joined once.
-    const recordEnd = Math.min(fileSize, source.cursor + MAX_CHAT_RECORD_BYTES);
-    while (ranges[ranges.length - 1].lastIndexOf(0x0a) < 0 && readEnd < recordEnd) {
-      const nextEnd = Math.min(recordEnd, readEnd + MAX_READ_BYTES_PER_PASS);
-      ranges.push(await readRange(readEnd, nextEnd));
-      readEnd = nextEnd;
-    }
-    const buf = ranges.length === 1 ? ranges[0] : Buffer.concat(ranges);
-    const lastNewline = buf.lastIndexOf(0x0a);
-    if (lastNewline < 0 && readEnd < fileSize) {
-      // A single record over MAX_CHAT_RECORD_BYTES; skip past it defensively.
-      const nextState = serializeSessionSourceState({ path: filePath, metaHash: metaFields.metaHash });
-      withTransaction(() => {
-        if (metaDirty) {
-          upsertSessionMetaDoc(session, "chat", baseLink, metaFields);
-          metaDirty = false;
+        // Never consume an unterminated tail: the writer appends whole
+        // `JSON.stringify(envelope) + "\n"` lines, so a missing trailing newline
+        // means a torn in-progress write — consuming it would advance the cursor
+        // past a half-written event and permanently drop it from the index.
+        const consumed = lastNewline >= 0 ? lastNewline + 1 : 0;
+        if (consumed === 0) {
+          ctx.flushMetaOnly(ctx.withMetaFields({ path: ctx.filePath }));
+          return;
         }
-        putSource(sourceId, "chat-session", readEnd, source.docSeq, nextState);
-      });
-      enqueue("chat-session", sessionId, 0);
-      return;
-    }
-    // Never consume an unterminated tail: the writer appends whole
-    // `JSON.stringify(envelope) + "\n"` lines, so a missing trailing newline
-    // means a torn in-progress write — consuming it would advance the cursor
-    // past a half-written event and permanently drop it from the index.
-    const consumed = lastNewline >= 0 ? lastNewline + 1 : 0;
-    if (consumed === 0) {
-      flushMetaOnly({ path: filePath, metaHash: metaFields.metaHash });
-      return;
-    }
-
-    const updated = indexChatBuffer(buf.subarray(0, consumed), source.cursor, source.docSeq, {
-      path: filePath,
-      metaHash: metaFields.metaHash,
+        const updated = indexChatBuffer(ctx, buf.subarray(0, consumed), ctx.withMetaFields({ path: ctx.filePath }));
+        if (updated.cursor < fileSize) enqueue("chat-session", sessionId, 0);
+      },
     });
-    if (updated.cursor < fileSize) enqueue("chat-session", sessionId, 0);
   };
 
   const terminalTranscriptPathFor = (session: TerminalSessionSummary): string | null => {
@@ -1115,75 +1225,22 @@ export function createSearchService(deps: SearchServiceDeps) {
     if (isChatSession(session)) return;
     const sourceId = `term:${sessionId}`;
     const baseLink = sessionDeepLink(session, await envelopeForLane(session.laneId));
-    const metaFields = sessionMetaFields(session, "terminal", baseLink);
-
-    let source = getSource(sourceId);
-    const priorState = parseSessionSourceState(source.state);
-    let metaDirty = priorState?.metaHash !== metaFields.metaHash;
-
     const filePath = terminalTranscriptPathFor(session);
-    if (!filePath) {
-      if (metaDirty) {
-        const nextState = serializeSessionSourceState({
-          ...(priorState ?? {}),
-          metaHash: metaFields.metaHash,
-        });
-        withTransaction(() => {
-          upsertSessionMetaDoc(session, "terminal", baseLink, metaFields);
-          putSourceIfChanged(source, sourceId, "terminal-session", source.cursor, source.docSeq, nextState);
-        });
-      }
-      return;
-    }
-
-    const isGzip = filePath.endsWith(".gz");
-    let stat: fs.Stats;
-    try {
-      stat = await fs.promises.stat(filePath);
-    } catch {
-      if (metaDirty) {
-        const nextState = serializeSessionSourceState({
-          ...(priorState ?? {}),
-          metaHash: metaFields.metaHash,
-        });
-        withTransaction(() => {
-          upsertSessionMetaDoc(session, "terminal", baseLink, metaFields);
-          putSourceIfChanged(source, sourceId, "terminal-session", source.cursor, source.docSeq, nextState);
-        });
-      }
-      return;
-    }
-
-    const flushMetaOnly = (nextStateObj: SessionSourceState): void => {
-      const nextState = serializeSessionSourceState(nextStateObj);
-      const sourceChanged = !source.exists || source.state !== nextState;
-      if (!metaDirty && !sourceChanged) return;
-      withTransaction(() => {
-        if (metaDirty) {
-          upsertSessionMetaDoc(session, "terminal", baseLink, metaFields);
-          metaDirty = false;
-        }
-        putSourceIfChanged(source, sourceId, "terminal-session", source.cursor, source.docSeq, nextState);
-      });
-    };
 
     const indexTerminalBuffer = (
+      ctx: SessionIndexContext,
       buf: Buffer,
-      cursorStart: number,
-      docSeqStart: number,
       force: boolean,
       nextStateObj: SessionSourceState
     ): { cursor: number; docSeq: number; consumedBytes: number } => {
-      const { chunks, consumedBytes } = chunkTerminalTranscript(buf, cursorStart, { force });
-      if (consumedBytes === 0) return { cursor: cursorStart, docSeq: docSeqStart, consumedBytes: 0 };
-      let docSeq = docSeqStart;
-      const nextCursor = cursorStart + consumedBytes;
+      const current = ctx.getSource();
+      const { chunks, consumedBytes } = chunkTerminalTranscript(buf, current.cursor, { force });
+      if (consumedBytes === 0) return { cursor: current.cursor, docSeq: current.docSeq, consumedBytes: 0 };
+      let docSeq = current.docSeq;
+      const nextCursor = current.cursor + consumedBytes;
       const nextState = serializeSessionSourceState(nextStateObj);
       withTransaction(() => {
-        if (metaDirty) {
-          upsertSessionMetaDoc(session, "terminal", baseLink, metaFields);
-          metaDirty = false;
-        }
+        ctx.syncMetaInTx();
         for (const chunk of chunks) {
           const seq = docSeq;
           docSeq += 1;
@@ -1199,125 +1256,49 @@ export function createSearchService(deps: SearchServiceDeps) {
             rankTitle: null,
             snippetSource: chunk.text.slice(0, 240),
             deepLink: withQueryParam(baseLink, "offset", chunk.startOffset),
-            updatedAt: sessionUpdatedAt(session),
+            updatedAt: ctx.metaFields.updatedAt,
             body: chunk.text
           });
         }
         putSource(sourceId, "terminal-session", nextCursor, docSeq, nextState);
       });
-      source = { exists: true, cursor: nextCursor, docSeq, state: nextState };
+      ctx.setSource({ exists: true, cursor: nextCursor, docSeq, state: nextState });
       return { cursor: nextCursor, docSeq, consumedBytes };
     };
 
-    if (isGzip) {
-      if (
-        priorState?.path === filePath &&
-        priorState.mtimeMs === stat.mtimeMs &&
-        priorState.compressedSize === stat.size
-      ) {
-        flushMetaOnly({
-          path: filePath,
-          mtimeMs: stat.mtimeMs,
-          compressedSize: stat.size,
-          metaHash: metaFields.metaHash,
-        });
-        return;
-      }
-
-      if (source.cursor > 0) {
-        let logicalSize: number | null = null;
+    await indexSessionTranscript({
+      session,
+      kind: "terminal",
+      sourceKind: "terminal-session",
+      sourceId,
+      filePath,
+      baseLink,
+      checkMovedPath: false,
+      onCompressedPass: (ctx, buf, isEof) => {
+        const force = isEof && session.status !== "running";
+        return indexTerminalBuffer(ctx, buf, force, ctx.withMetaFields({ path: ctx.filePath })).consumedBytes;
+      },
+      onPlainFile: async (ctx, stat) => {
+        const fileSize = stat.size;
+        const current = ctx.getSource();
+        const readEnd = Math.min(fileSize, current.cursor + MAX_READ_BYTES_PER_PASS);
+        const buf = Buffer.alloc(readEnd - current.cursor);
+        const handle = await fs.promises.open(ctx.filePath, "r");
         try {
-          logicalSize = await readHistoryFileSize(filePath);
-        } catch {
-          logicalSize = null;
+          await handle.read(buf, 0, buf.length, current.cursor);
+        } finally {
+          await handle.close();
         }
-        if (logicalSize !== null) {
-          if (logicalSize === source.cursor) {
-            flushMetaOnly({
-              path: filePath,
-              mtimeMs: stat.mtimeMs,
-              compressedSize: stat.size,
-              metaHash: metaFields.metaHash,
-            });
-            return;
-          }
-          if (logicalSize < source.cursor) {
-            withTransaction(() => {
-              deleteDocsWhere("session_id = ? AND kind = 'terminal' AND doc_id NOT LIKE '%:meta'", [sessionId]);
-            });
-            source = { exists: source.exists, cursor: 0, docSeq: 0, state: null };
-          }
+        if (ctx.isInvalidated()) return;
+        const force = session.status !== "running" && readEnd === fileSize;
+        const updated = indexTerminalBuffer(ctx, buf, force, ctx.withMetaFields({ path: ctx.filePath }));
+        if (updated.consumedBytes === 0) {
+          ctx.flushMetaOnly(ctx.withMetaFields({ path: ctx.filePath }));
+          return;
         }
-      }
-
-      let cursor = source.cursor;
-      let docSeq = source.docSeq;
-      try {
-        const result = await streamCompressedHistory(filePath, cursor, async (buf, isEof) => {
-          const force = isEof && session.status !== "running";
-          const updated = indexTerminalBuffer(buf, cursor, docSeq, force, {
-            path: filePath,
-            metaHash: metaFields.metaHash,
-          });
-          cursor = updated.cursor;
-          docSeq = updated.docSeq;
-          return { consumed: updated.consumedBytes };
-        });
-        if (result.reachedEof) {
-          const doneState = serializeSessionSourceState({
-            path: filePath,
-            mtimeMs: stat.mtimeMs,
-            compressedSize: stat.size,
-            metaHash: metaFields.metaHash,
-          });
-          withTransaction(() => {
-            if (metaDirty) {
-              upsertSessionMetaDoc(session, "terminal", baseLink, metaFields);
-              metaDirty = false;
-            }
-            putSourceIfChanged(source, sourceId, "terminal-session", cursor, docSeq, doneState);
-          });
-        }
-      } catch {
-        flushMetaOnly({
-          ...(priorState ?? {}),
-          metaHash: metaFields.metaHash,
-        });
-      }
-      return;
-    }
-
-    const fileSize = stat.size;
-    if (fileSize < source.cursor) {
-      withTransaction(() => {
-        deleteDocsWhere("session_id = ? AND kind = 'terminal' AND doc_id NOT LIKE '%:meta'", [sessionId]);
-      });
-      source = { exists: source.exists, cursor: 0, docSeq: 0, state: null };
-    }
-    if (fileSize === source.cursor) {
-      flushMetaOnly({ path: filePath, metaHash: metaFields.metaHash });
-      return;
-    }
-
-    const readEnd = Math.min(fileSize, source.cursor + MAX_READ_BYTES_PER_PASS);
-    const buf = Buffer.alloc(readEnd - source.cursor);
-    const handle = await fs.promises.open(filePath, "r");
-    try {
-      await handle.read(buf, 0, buf.length, source.cursor);
-    } finally {
-      await handle.close();
-    }
-
-    const force = session.status !== "running" && readEnd === fileSize;
-    const updated = indexTerminalBuffer(buf, source.cursor, source.docSeq, force, {
-      path: filePath,
-      metaHash: metaFields.metaHash,
+        if (updated.cursor < fileSize) enqueue("terminal-session", sessionId, 0);
+      },
     });
-    if (updated.consumedBytes === 0) {
-      flushMetaOnly({ path: filePath, metaHash: metaFields.metaHash });
-      return;
-    }
-    if (updated.cursor < fileSize) enqueue("terminal-session", sessionId, 0);
   };
 
   /**
@@ -1340,6 +1321,7 @@ export function createSearchService(deps: SearchServiceDeps) {
       const nextState = serializeSessionSourceState({
         ...(priorState ?? {}),
         metaHash: metaFields.metaHash,
+        metaUpdatedAt: metaFields.updatedAt,
       });
       withTransaction(() => {
         upsertSessionMetaDoc(session, "chat", link, metaFields);
@@ -1565,6 +1547,8 @@ export function createSearchService(deps: SearchServiceDeps) {
   };
 
   const removeSessionDocs = (sessionId: string): void => {
+    const active = activeSessionIngestions.get(sessionId);
+    if (active) active.invalidated = true;
     withTransaction(() => {
       deleteDocsWhere("session_id = ?", [sessionId]);
       run("DELETE FROM sources WHERE source_id IN (?, ?)", [`chat:${sessionId}`, `term:${sessionId}`]);
@@ -2039,6 +2023,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     rebuildIndex(): SearchRebuildResult {
       if (disposed) return { started: false };
       queue.clear();
+      for (const active of activeSessionIngestions.values()) active.invalidated = true;
       // Serialize the clear behind any in-flight source processor: clearing
       // mid-source would let that processor resume, write only its later
       // chunk, and persist an advanced cursor into the freshly cleared index.

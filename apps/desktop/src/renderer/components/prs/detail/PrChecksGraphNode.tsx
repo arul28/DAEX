@@ -168,7 +168,7 @@ export const PrChecksGraphNode = memo(function PrChecksGraphNode({
             startedAt={node.startedAt}
             completedAt={node.completedAt}
             durationMs={node.durationMs}
-            active={pageShown}
+            active={pageShown && (node.state === "running" || node.state === "queued")}
             fallback={STATE_LABEL[node.state]}
           />
         </span>

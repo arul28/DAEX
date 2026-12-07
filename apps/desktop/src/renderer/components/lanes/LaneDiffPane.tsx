@@ -222,6 +222,10 @@ function LaneDiffPaneOnMachine({
         });
         unsubscribe = files.onChange((event) => {
           if (event.workspaceId !== workspace.id) return;
+          if (!event.path && !event.oldPath) {
+            scheduleRefresh();
+            return;
+          }
           const nextPath = normalizePath(event.path);
           const oldPath = normalizePath(event.oldPath ?? "");
           if (
