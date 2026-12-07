@@ -60,7 +60,23 @@
     }
   ],
   "redirects": [
-    { "source": "/docs/", "destination": "/docs/welcome", "permanent": false },
+    {
+      "source": "/",
+      "has": [{ "type": "host", "value": "(?:www\\.)?ade-app\\.dev" }],
+      "missing": [
+        { "type": "query", "key": "from", "value": "daex.dev" },
+        { "type": "cookie", "key": "ade_signed_in", "value": "1" }
+      ],
+      "destination": "https://daex.dev/",
+      "statusCode": 301
+    },
+    {
+      "source": "/:path((?!(?:open|pair|device|invite|link-status|download|api|_t)(?:/|$))[^.]+)",
+      "has": [{ "type": "host", "value": "(?:www\\.)?ade-app\\.dev" }],
+      "destination": "https://daex.dev/:path",
+      "statusCode": 301
+    },
+    { "source": "/docs/","destination": "/docs/welcome", "permanent": false },
     { "source": "/welcome", "destination": "/docs/welcome", "permanent": false },
     { "source": "/quickstart", "destination": "/docs/quickstart", "permanent": false },
     { "source": "/key-concepts", "destination": "/docs/key-concepts", "permanent": false },
