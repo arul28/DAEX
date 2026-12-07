@@ -153,7 +153,7 @@ export function createTestService({
   const getSuiteMap = (config: EffectiveProjectConfig) => new Map(config.testSuites.map((s) => [s.id, s] as const));
 
   const getLaneSummary = async (laneId: string): Promise<LaneSummary> => {
-    const lanes = await laneService.list({ includeArchived: false });
+    const lanes = await laneService.list({ includeArchived: false, includeStatus: false });
     const lane = lanes.find((entry) => entry.id === laneId);
     if (!lane) throw new Error(`Lane not found: ${laneId}`);
     return lane;

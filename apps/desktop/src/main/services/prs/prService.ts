@@ -3115,9 +3115,11 @@ export function createPrService({
    * snapshot only — `listPrsByLane` is a 30s poll and must stay local.
    * Review threads are not in the snapshot, so thread counts do not appear.
    */
+  type LanePrSnapshot = Pick<PrSnapshotHydration, "prId" | "status" | "checks" | "reviews" | "comments">;
+
   const lanePrInsights = (
     pr: PrSummary,
-    snapshot: PrSnapshotHydration | null,
+    snapshot: LanePrSnapshot | null,
     rollup: ReturnType<typeof rollupPrChecks>,
   ): Pick<PrLaneSummary, "nextStep" | "agents"> => {
     if (!snapshot) return {};
@@ -3141,7 +3143,7 @@ export function createPrService({
     return { nextStep: { kind: step.kind, headline: step.headline, tone: step.tone }, agents: [...agents] };
   };
 
-  const summaryToLanePrSummary = (pr: PrSummary, checks: PrCheck[] = [], snapshot: PrSnapshotHydration | null = null): PrLaneSummary => {
+  const summaryToLanePrSummary = (pr: PrSummary, checks: PrCheck[] = [], snapshot: LanePrSnapshot | null = null): PrLaneSummary => {
     const state: PrLaneSummary["state"] = pr.state === "merged" || pr.state === "closed" ? pr.state : "open";
     // ADE-135: `checksPassed` used to count any `success` row, so a lane whose
     // PR had only preview/review bots reported N/N and every consumer of this
@@ -3358,6 +3360,47 @@ export function createPrService({
       commits: decodeSnapshotJson<PrCommit[]>(row.commits_json) ?? [],
       updatedAt: row.updated_at,
     }));
+  };
+
+  /**
+   * Lightweight snapshot projection for `listPrsByLane`: queries only the
+   * requested active PR IDs and reads only the 4 JSON columns consumed by
+   * `summaryToLanePrSummary`/`lanePrInsights`, skipping multi-MB `detail_json`,
+   * `files_json`, and `commits_json` as well as every historical merged PR.
+   */
+  const listLanePrSnapshotRows = (prIds: readonly string[]): LanePrSnapshot[] => {
+    const uniquePrIds = [...new Set(prIds)];
+    if (uniquePrIds.length === 0) return [];
+    const results: LanePrSnapshot[] = [];
+    const CHUNK_SIZE = 500;
+    for (let offset = 0; offset < uniquePrIds.length; offset += CHUNK_SIZE) {
+      const chunk = uniquePrIds.slice(offset, offset + CHUNK_SIZE);
+      const rows = db.all<{
+        pr_id: string;
+        status_json: string | null;
+        checks_json: string | null;
+        reviews_json: string | null;
+        comments_json: string | null;
+      }>(
+        `
+          select s.pr_id, s.status_json, s.checks_json, s.reviews_json, s.comments_json
+            from pull_request_snapshots s
+            join pull_requests p on p.id = s.pr_id and p.project_id = ?
+           where s.pr_id in (${chunk.map(() => "?").join(", ")})
+        `,
+        [projectId, ...chunk],
+      );
+      for (const row of rows) {
+        results.push({
+          prId: row.pr_id,
+          status: decodeSnapshotJson<PrStatus>(row.status_json),
+          checks: decodeSnapshotJson<PrCheck[]>(row.checks_json) ?? [],
+          reviews: decodeSnapshotJson<PrReview[]>(row.reviews_json) ?? [],
+          comments: decodeSnapshotJson<PrComment[]>(row.comments_json) ?? [],
+        });
+      }
+    }
+    return results;
   };
 
   const upsertRow = (
@@ -8689,14 +8732,19 @@ export function createPrService({
   };
 
   const createFromLane = async (args: CreatePrFromLaneInternalArgs): Promise<PrSummary> => {
-    const allLanes = await laneService.list({ includeArchived: true });
+    const allLanes = await laneService.list({ includeArchived: true, includeStatus: false });
     const recorded = allLanes.find((entry) => entry.id === args.laneId);
     if (!recorded) throw new Error(`Lane not found: ${args.laneId}`);
-    assertDirtyWorktreesAllowed({
-      lanes: allLanes,
-      laneIds: [recorded.id],
-      allowDirtyWorktree: args.allowDirtyWorktree
-    });
+    if (!args.allowDirtyWorktree) {
+      const targetWithStatus = typeof laneService.getSummary === "function"
+        ? (await laneService.getSummary(recorded.id, { includeStatus: true })) ?? recorded
+        : recorded;
+      assertDirtyWorktreesAllowed({
+        lanes: [targetWithStatus],
+        laneIds: [recorded.id],
+        allowDirtyWorktree: args.allowDirtyWorktree
+      });
+    }
 
     // The lane's compare base: its open PR's base, else the default branch.
     const defaultBaseBranch = laneService.getCompareBase(recorded.id);
@@ -8983,7 +9031,7 @@ export function createPrService({
   };
 
   const linkToLane = async (args: LinkPrToLaneArgs): Promise<PrSummary> => {
-    const lane = (await laneService.list({ includeArchived: true })).find((entry) => entry.id === args.laneId);
+    const lane = (await laneService.list({ includeArchived: true, includeStatus: false })).find((entry) => entry.id === args.laneId);
     if (!lane) throw new Error(`Lane not found: ${args.laneId}`);
 
     const locator = parsePrLocator(args.prUrlOrNumber);
@@ -11879,9 +11927,15 @@ export function createPrService({
           projectionRows,
         }))
         .filter((candidate): candidate is LanePrDisplayCandidate => candidate != null);
-      const snapshotByPrId = new Map(listSnapshotRows().map((snapshot) => [snapshot.prId, snapshot] as const));
-      return candidates.map(({ summary, mappedRow }) => {
-        const enriched = withGithubStackMembership(summary) ?? summary;
+      const activeMappedPrIds = candidates.flatMap(({ summary, mappedRow }) => (
+        mappedRow && isActivePrState(summary.state) ? [mappedRow.id] : []
+      ));
+      const snapshotByPrId = new Map(
+        listLanePrSnapshotRows(activeMappedPrIds).map((snapshot) => [snapshot.prId, snapshot] as const),
+      );
+      const enrichedSummaries = withGithubStackMemberships(candidates.map((candidate) => candidate.summary));
+      return candidates.map(({ summary, mappedRow }, index) => {
+        const enriched = enrichedSummaries[index] ?? summary;
         const snapshot = mappedRow && isActivePrState(summary.state) ? snapshotByPrId.get(mappedRow.id) ?? null : null;
         return summaryToLanePrSummary(enriched, snapshot?.checks ?? [], snapshot);
       });

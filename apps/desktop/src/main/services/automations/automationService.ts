@@ -1761,6 +1761,9 @@ export function createAutomationService({
   const fileWatchers = new Map<string, TreeWatcher>();
   const fileChangeDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let scheduledCleanupTimer: NodeJS.Timeout | null = null;
+  let startupRetentionPruneTimer: NodeJS.Timeout | null = null;
+  let lastRoutineRetentionPruneAt = 0;
+  let disposed = false;
   let scheduledCleanupSweepRunning = false;
   const fileChangeDebounceBatches = new Map<string, {
     root: WatchedFileRoot;
@@ -1795,6 +1798,33 @@ export function createAutomationService({
     [tableName],
   ));
 
+  const INGRESS_LEGACY_PAYLOAD_RECLAIMED_KV_KEY = "automations:legacy_ingress_payloads_reclaimed:v1";
+  const STARTUP_RETENTION_PRUNE_DELAY_MS = 5_000;
+  const ROUTINE_RETENTION_PRUNE_INTERVAL_MS = 60 * 60_000;
+
+  const isLegacyIngressPayloadReclaimed = (): boolean => {
+    try {
+      const row = db.get<{ value: string }>(
+        "select value from kv where key = ? limit 1",
+        [INGRESS_LEGACY_PAYLOAD_RECLAIMED_KV_KEY],
+      );
+      return row?.value === "1" || row?.value === "true";
+    } catch {
+      return false;
+    }
+  };
+
+  const markLegacyIngressPayloadReclaimed = (): void => {
+    try {
+      db.run(
+        "insert into kv(key, value) values (?, ?) on conflict(key) do update set value = excluded.value",
+        [INGRESS_LEGACY_PAYLOAD_RECLAIMED_KV_KEY, "1"],
+      );
+    } catch {
+      // Lightweight test DBs without a kv table skip durable caching.
+    }
+  };
+
   // Gates the insert-path sweep so a relay burst pays for one prune, not one per event.
   const ingressPruneGate = createRetentionPruneGate();
 
@@ -1821,7 +1851,25 @@ export function createAutomationService({
     pruneIngressEventOverflowForProject(targetProjectId);
   };
 
+  const pruneRoutineRetentionTables = (): void => {
+    const referenceTime = new Date();
+    for (const row of db.all<{ project_id: string }>(
+      "select distinct project_id from automation_ingress_events",
+    )) {
+      pruneIngressEventsForProject(row.project_id, referenceTime);
+    }
+
+    if (tableExists("pull_request_snapshots")) {
+      db.run(
+        "delete from pull_request_snapshots where updated_at < ?",
+        [new Date(referenceTime.getTime() - PR_SNAPSHOT_RETENTION_MS).toISOString()],
+      );
+    }
+    lastRoutineRetentionPruneAt = Date.now();
+  };
+
   const reclaimLegacyIngressPayloads = (): void => {
+    if (isLegacyIngressPayloadReclaimed()) return;
     const hasPayloads = db.get<{ present: number }>(
       "select 1 as present from automation_ingress_events where raw_payload_json is not null limit 1",
     );
@@ -1858,19 +1906,7 @@ export function createAutomationService({
       }
     }
 
-    const referenceTime = new Date();
-    for (const row of db.all<{ project_id: string }>(
-      "select distinct project_id from automation_ingress_events",
-    )) {
-      pruneIngressEventsForProject(row.project_id, referenceTime);
-    }
-
-    if (tableExists("pull_request_snapshots")) {
-      db.run(
-        "delete from pull_request_snapshots where updated_at < ?",
-        [new Date(referenceTime.getTime() - PR_SNAPSHOT_RETENTION_MS).toISOString()],
-      );
-    }
+    markLegacyIngressPayloadReclaimed();
 
     if (hasPayloads) {
       logger.info("automations.ingress_payload_reclaim", {
@@ -1881,6 +1917,23 @@ export function createAutomationService({
   };
 
   const ensureSchema = () => {
+    const tableColumns = new Map<string, Set<string>>();
+    const getTableColumns = (table: string): Set<string> => {
+      let columns = tableColumns.get(table);
+      if (!columns) {
+        columns = new Set(db.all<{ name: string }>(`pragma table_info(${table})`).map((row) => row.name));
+        tableColumns.set(table, columns);
+      }
+      return columns;
+    };
+    const ensureColumn = (table: string, column: string, sql: string): boolean => {
+      const columns = getTableColumns(table);
+      if (columns.has(column)) return false;
+      safeAlter(sql);
+      columns.add(column);
+      return true;
+    };
+
     const runColumns = [
       ["chat_session_id", "alter table automation_runs add column chat_session_id text"],
       ["worker_run_id", "alter table automation_runs add column worker_run_id text"],
@@ -1898,7 +1951,7 @@ export function createAutomationService({
       ["billing_code", "alter table automation_runs add column billing_code text"],
     ] as const;
     for (const [column, sql] of runColumns) {
-      if (!columnExists("automation_runs", column)) safeAlter(sql);
+      ensureColumn("automation_runs", column, sql);
     }
 
     ensureAutomationScheduleOccurrenceSchema(db);
@@ -1929,7 +1982,7 @@ export function createAutomationService({
     `);
     db.run("create index if not exists idx_automation_queue_items_project_status on automation_queue_items(project_id, queue_status, created_at)");
     db.run("create index if not exists idx_automation_queue_items_project_automation on automation_queue_items(project_id, automation_id, created_at)");
-    if (!columnExists("automation_queue_items", "position")) safeAlter("alter table automation_queue_items add column position integer not null default 0");
+    ensureColumn("automation_queue_items", "position", "alter table automation_queue_items add column position integer not null default 0");
 
     db.run(`
       create table if not exists automation_night_shift_settings (
@@ -1979,8 +2032,7 @@ export function createAutomationService({
         foreign key(project_id) references projects(id)
       )
     `);
-    if (!columnExists("automation_ingress_events", "run_claim")) {
-      safeAlter("alter table automation_ingress_events add column run_claim text");
+    if (ensureColumn("automation_ingress_events", "run_claim", "alter table automation_ingress_events add column run_claim text")) {
       // Rows from before claims existed either ran or were dropped long ago;
       // none of them may be picked up as interrupted by a restart replay.
       db.run("update automation_ingress_events set run_claim = ? where run_claim is null", [LEGACY_INGRESS_RUN_CLAIM]);
@@ -3779,7 +3831,7 @@ export function createAutomationService({
       const suiteId = (action.suiteId ?? "").trim();
       if (!suiteId) throw new Error("run-tests requires suiteId");
       if (!testService) throw new Error("Test service unavailable");
-      const activeLanes = await laneService.list({ includeArchived: false });
+      const activeLanes = await laneService.list({ includeArchived: false, includeStatus: false });
       const configuredLaneId = getConfiguredTargetLaneId(rule, action);
       const laneId = requiresTriggerLane(rule) || createsLaneForRun(rule)
         ? await resolveExecutionLaneId(rule, trigger, action, runId)
@@ -4218,7 +4270,7 @@ export function createAutomationService({
       throw new Error("Lane name template resolved to an empty string.");
     }
 
-    const existingLanes = await laneService.list({ includeArchived: false });
+    const existingLanes = await laneService.list({ includeArchived: false, includeStatus: false });
     const existingNames = new Set(existingLanes.map((lane: { name?: string | null }) => (lane.name ?? "").trim().toLowerCase()));
 
     let candidate = baseName;
@@ -4267,7 +4319,7 @@ export function createAutomationService({
       triggerLane: triggerLaneId ? { id: triggerLaneId, name: trigger.laneName ?? triggerLaneId } : null,
       laneName: rendered && !/\{\{[^}]+\}\}/.test(rendered) ? rendered.trim() : "",
       prService: prServiceRef,
-      listActiveLanes: () => laneService.list({ includeArchived: false }),
+      listActiveLanes: () => laneService.list({ includeArchived: false, includeStatus: false }),
       advanceLaneToPrHead: (lane, prNumber) => advanceLaneToPrHead(laneService.getLaneWorktreePath(lane.id), lane.name, prNumber),
     });
     trigger.laneId = lane.id;
@@ -4450,7 +4502,7 @@ export function createAutomationService({
     if (triggerLaneId) return triggerLaneId;
 
     try {
-      const lanes = await laneService.list({ includeArchived: false });
+      const lanes = await laneService.list({ includeArchived: false, includeStatus: false });
       const primaryLane = lanes.find((lane) => lane.laneType === "primary");
       return primaryLane?.id ?? lanes[0]?.id ?? null;
     } catch {
@@ -5078,7 +5130,7 @@ export function createAutomationService({
     const removed: AutomationTestCleanupResult["removed"] = [];
     const failed: AutomationTestCleanupResult["failed"] = [];
     const lanes = Array.isArray(test.lanes) ? test.lanes : [];
-    const existing = new Set((await laneService.list({ includeArchived: true })).map((lane) => lane.id));
+    const existing = new Set((await laneService.list({ includeArchived: true, includeStatus: false })).map((lane) => lane.id));
     for (const lane of lanes) {
       if (!existing.has(lane.id)) {
         removed.push(lane);
@@ -5893,8 +5945,29 @@ export function createAutomationService({
         error: error instanceof Error ? error.message : String(error),
       });
     });
+    if (!disposed && Date.now() - lastRoutineRetentionPruneAt >= ROUTINE_RETENTION_PRUNE_INTERVAL_MS) {
+      try {
+        pruneRoutineRetentionTables();
+      } catch (error) {
+        logger.warn("automations.retention_prune_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
   }, 60_000);
   scheduledCleanupTimer.unref?.();
+  startupRetentionPruneTimer = setTimeout(() => {
+    startupRetentionPruneTimer = null;
+    if (disposed) return;
+    try {
+      pruneRoutineRetentionTables();
+    } catch (error) {
+      logger.warn("automations.retention_prune_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }, STARTUP_RETENTION_PRUNE_DELAY_MS);
+  startupRetentionPruneTimer.unref?.();
   void sweepScheduledCleanups().catch((error) => {
     logger.warn("automations.scheduled_cleanup_initial_sweep_failed", {
       error: error instanceof Error ? error.message : String(error),
@@ -6776,6 +6849,11 @@ export function createAutomationService({
     },
 
     dispose() {
+      disposed = true;
+      if (startupRetentionPruneTimer) {
+        clearTimeout(startupRetentionPruneTimer);
+        startupRetentionPruneTimer = null;
+      }
       if (scheduledCleanupTimer) {
         clearInterval(scheduledCleanupTimer);
         scheduledCleanupTimer = null;

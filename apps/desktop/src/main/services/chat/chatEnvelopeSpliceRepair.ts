@@ -2,8 +2,13 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
+import { scanTextLinesAsync } from "./jsonlLineStream";
 
 const MAX_ENVELOPE_REPAIR_BYTES = 64 * 1024 * 1024;
+
+function lineMayContainTextEnvelope(line: string): boolean {
+  return line.includes('"type":"text"') || line.includes('"type": "text"');
+}
 
 export type ChatEnvelopeSpliceRepairResult = {
   changed: boolean;
@@ -26,6 +31,7 @@ type SdkAssistantMessage = {
 };
 
 function parseTextEnvelope(line: string): ParsedTextEnvelope | null {
+  if (!line || !lineMayContainTextEnvelope(line)) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
@@ -181,40 +187,122 @@ export function repairSplicedEnvelopeLines(
   };
 }
 
-/** Bounded, best-effort, atomic file wrapper. Never throws. */
-export function repairSplicedEnvelopeFileSync(
+export type SplicedEnvelopeScanResult = {
+  detected: boolean;
+  skipped: boolean;
+};
+
+type BoundedEnvelopeStatResult =
+  | { status: "ok"; stat: fs.Stats }
+  | { status: "absent" }
+  | { status: "skipped" };
+
+async function statBoundedEnvelopeFileAsync(
+  filePath: string,
+  onSkip?: (reason: "oversize" | "read_failed", detail?: unknown) => void,
+): Promise<BoundedEnvelopeStatResult> {
+  if (!filePath) return { status: "absent" };
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(filePath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT") return { status: "absent" };
+    onSkip?.("read_failed", error);
+    return { status: "skipped" };
+  }
+  if (!stat.isFile()) return { status: "absent" };
+  if (stat.size > MAX_ENVELOPE_REPAIR_BYTES) {
+    onSkip?.("oversize", stat.size);
+    return { status: "skipped" };
+  }
+  return { status: "ok", stat };
+}
+
+/**
+ * Async streaming pre-scan of a DAEX JSONL transcript to check whether any
+ * maximal consecutive same-turn text run matches the splice signature
+ * (`run.length >= 3 && distinctIds.size === run.length`).
+ *
+ * Pre-filters lines before `JSON.parse`, yields periodically to keep the brain
+ * event loop responsive, and lets callers skip `claudeSdk.getSessionMessages()`
+ * completely for healthy transcripts. Never throws.
+ */
+export async function hasSplicedEnvelopeRunAsync(
+  filePath: string,
+  options?: { onSkip?: (reason: "oversize" | "read_failed", detail?: unknown) => void },
+): Promise<SplicedEnvelopeScanResult> {
+  try {
+    const check = await statBoundedEnvelopeFileAsync(filePath, options?.onSkip);
+    if (check.status === "skipped") return { detected: false, skipped: true };
+    if (check.status === "absent" || check.stat.size === 0) return { detected: false, skipped: false };
+
+    let activeTurnId: string | null = null;
+    let runLength = 0;
+    const distinctIds = new Set<string>();
+    const flushRunIsSpliced = (): boolean => {
+      const detected = runLength >= 3 && distinctIds.size === runLength;
+      activeTurnId = null;
+      runLength = 0;
+      distinctIds.clear();
+      return detected;
+    };
+
+    const processLine = (line: string): boolean => {
+      const parsed = parseTextEnvelope(line);
+      if (!parsed) {
+        return runLength > 0 && flushRunIsSpliced();
+      }
+      if (parsed.turnId === activeTurnId) {
+        runLength += 1;
+        distinctIds.add(parsed.messageId);
+        return false;
+      }
+      if (runLength > 0 && flushRunIsSpliced()) return true;
+      activeTurnId = parsed.turnId;
+      runLength = 1;
+      distinctIds.add(parsed.messageId);
+      return false;
+    };
+
+    const detected = await scanTextLinesAsync(filePath, processLine);
+    if (detected || (runLength > 0 && flushRunIsSpliced())) {
+      return { detected: true, skipped: false };
+    }
+    return { detected: false, skipped: false };
+  } catch (error) {
+    options?.onSkip?.("read_failed", error);
+    return { detected: false, skipped: true };
+  }
+}
+
+/** Bounded, best-effort, async atomic file repair wrapper. Never throws. */
+export async function repairSplicedEnvelopeFileAsync(
   filePath: string,
   sdkMessages: SessionMessage[],
   options?: { onSkip?: (reason: "oversize" | "read_failed" | "write_failed", detail?: unknown) => void },
-): ChatEnvelopeSpliceRepairResult {
+): Promise<ChatEnvelopeSpliceRepairResult> {
   try {
-    if (!filePath || !fs.existsSync(filePath)) return NO_REPAIR;
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile()) return NO_REPAIR;
-    if (stat.size > MAX_ENVELOPE_REPAIR_BYTES) {
-      options?.onSkip?.("oversize", stat.size);
-      return NO_REPAIR;
-    }
-    const raw = fs.readFileSync(filePath, "utf8");
+    const check = await statBoundedEnvelopeFileAsync(filePath, options?.onSkip);
+    if (check.status !== "ok") return NO_REPAIR;
+    const raw = await fs.promises.readFile(filePath, "utf8");
     const repaired = repairSplicedEnvelopeLines(raw.split("\n"), sdkMessages);
     if (!repaired.changed) return NO_REPAIR;
 
     const backupPath = `${filePath}.splice.bak`;
-    if (!fs.existsSync(backupPath)) {
-      try {
-        fs.copyFileSync(filePath, backupPath);
-      } catch {
-        // Backup is best-effort; the atomic replacement remains safe.
-      }
+    try {
+      await fs.promises.copyFile(filePath, backupPath, fs.constants.COPYFILE_EXCL);
+    } catch {
+      // Backup already exists or is best-effort; atomic replacement remains safe.
     }
 
     const tempPath = `${filePath}.splice-${process.pid}-${randomUUID()}.tmp`;
     try {
-      fs.writeFileSync(tempPath, repaired.lines.join("\n"), "utf8");
-      fs.renameSync(tempPath, filePath);
+      await fs.promises.writeFile(tempPath, repaired.lines.join("\n"), "utf8");
+      await fs.promises.rename(tempPath, filePath);
     } catch (error) {
       try {
-        if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+        await fs.promises.unlink(tempPath);
       } catch {
         // Ignore cleanup failure.
       }

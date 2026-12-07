@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockGit = vi.hoisted(() => ({
@@ -678,4 +681,172 @@ describe("gitOperationsService cached lane reads", () => {
     expect(mockGit.runGitOrThrow).not.toHaveBeenCalled();
   });
 
+});
+
+describe("gitOperationsService.getSyncStatuses batched for-each-ref", () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-sync-statuses-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function makeRepoWithWorktrees(options: { worktreeConfig?: boolean } = {}) {
+    const repo = path.join(tmpDir, "repo");
+    const gitDir = path.join(repo, ".git");
+    fs.mkdirSync(path.join(gitDir, "worktrees"), { recursive: true });
+    fs.writeFileSync(
+      path.join(gitDir, "config"),
+      options.worktreeConfig ? "[extensions]\n\tworktreeConfig = true\n" : "[core]\n\trepositoryformatversion = 0\n",
+      "utf8",
+    );
+    fs.writeFileSync(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n", "utf8");
+
+    const addWorktree = (name: string, headContent: string) => {
+      const wtPath = path.join(tmpDir, name);
+      const wtGitDir = path.join(gitDir, "worktrees", name);
+      fs.mkdirSync(wtPath, { recursive: true });
+      fs.mkdirSync(wtGitDir, { recursive: true });
+      fs.writeFileSync(path.join(wtPath, ".git"), `gitdir: ${wtGitDir}\n`, "utf8");
+      fs.writeFileSync(path.join(wtGitDir, "commondir"), "../..\n", "utf8");
+      fs.writeFileSync(path.join(wtGitDir, "HEAD"), `${headContent}\n`, "utf8");
+      return wtPath;
+    };
+
+    return { repo, addWorktree };
+  }
+
+  function createBatchSyncService(
+    laneMap: Map<string, { baseRef: string; branchRef: string; worktreePath: string; laneType: "primary" | "worktree" }>,
+  ) {
+    return createGitOperationsService({
+      laneService: {
+        getLaneBaseAndBranch: (id: string) => {
+          const lane = laneMap.get(id);
+          if (!lane) throw new Error(`Missing lane ${id}`);
+          return lane;
+        },
+        invalidateListCache: vi.fn(),
+        listBranchOwners: () => [],
+      } as unknown as Parameters<typeof createGitOperationsService>[0]["laneService"],
+      operationService: {
+        start: vi.fn(),
+        finish: vi.fn(),
+        list: vi.fn(),
+        listHeadChanges: vi.fn(),
+      } as unknown as Parameters<typeof createGitOperationsService>[0]["operationService"],
+      logger: {
+        info: vi.fn(),
+        warn: vi.fn(),
+        debug: vi.fn(),
+        error: vi.fn(),
+      } as unknown as Parameters<typeof createGitOperationsService>[0]["logger"],
+    });
+  }
+
+  it("resolves all worktree lanes with a single git for-each-ref and falls back only for detached HEAD", async () => {
+    const { repo, addWorktree } = makeRepoWithWorktrees();
+    const wtAhead = addWorktree("wt-ahead", "ref: refs/heads/feat/ahead");
+    const wtGone = addWorktree("wt-gone", "ref: refs/heads/feat/gone");
+    const wtNone = addWorktree("wt-none", "ref: refs/heads/feat/none");
+    const wtDetached = addWorktree("wt-detached", "a".repeat(40));
+
+    const laneMap = new Map([
+      ["lane-main", { baseRef: "main", branchRef: "main", worktreePath: repo, laneType: "primary" as const }],
+      ["lane-ahead", { baseRef: "main", branchRef: "feat/ahead", worktreePath: wtAhead, laneType: "worktree" as const }],
+      ["lane-gone", { baseRef: "main", branchRef: "feat/gone", worktreePath: wtGone, laneType: "worktree" as const }],
+      ["lane-none", { baseRef: "main", branchRef: "feat/none", worktreePath: wtNone, laneType: "worktree" as const }],
+      ["lane-detached", { baseRef: "main", branchRef: "HEAD", worktreePath: wtDetached, laneType: "worktree" as const }],
+    ]);
+
+    mockGit.runGit.mockImplementation(async (args: string[], opts: { cwd: string }) => {
+      if (args[0] === "for-each-ref") {
+        return {
+          exitCode: 0,
+          stdout: [
+            "main\u001forigin/main\u001f\u001forigin\u001frefs/heads/main",
+            "feat/ahead\u001forigin/feat/ahead\u001f[ahead 2]\u001forigin\u001frefs/heads/feat/ahead",
+            "feat/gone\u001forigin/feat/gone\u001f[gone]\u001forigin\u001frefs/heads/feat/gone",
+            "feat/none\u001f\u001f\u001f\u001f",
+          ].join("\n"),
+          stderr: "",
+        };
+      }
+      if (args[0] === "rev-parse" && args.includes("--show-toplevel")) {
+        return { exitCode: 0, stdout: `${opts.cwd}\n`, stderr: "" };
+      }
+      if (args[0] === "rev-parse" && args.includes("@{upstream}")) {
+        return { exitCode: 128, stdout: "", stderr: "fatal: HEAD does not point to a branch" };
+      }
+      return { exitCode: 1, stdout: "", stderr: "" };
+    });
+
+    const service = createBatchSyncService(laneMap);
+
+    const statuses = await service.getSyncStatuses({
+      laneIds: ["lane-main", "lane-ahead", "lane-gone", "lane-none", "lane-detached"],
+      skipRecommendation: true,
+    });
+
+    expect(statuses["lane-main"]).toEqual({
+      hasUpstream: true, upstreamState: "tracking", upstreamRef: "origin/main",
+      ahead: 0, behind: 0, diverged: false, recommendedAction: "none",
+    });
+    expect(statuses["lane-ahead"]).toEqual({
+      hasUpstream: true, upstreamState: "tracking", upstreamRef: "origin/feat/ahead",
+      ahead: 2, behind: 0, diverged: false, recommendedAction: "push",
+    });
+    expect(statuses["lane-gone"]).toEqual({
+      hasUpstream: false, upstreamState: "missing", upstreamRef: "origin/feat/gone",
+      ahead: 0, behind: 0, diverged: false, recommendedAction: "push",
+    });
+    expect(statuses["lane-none"]).toEqual({
+      hasUpstream: false, upstreamState: "none", upstreamRef: null,
+      ahead: 0, behind: 0, diverged: false, recommendedAction: "push",
+    });
+    expect(statuses["lane-detached"]).toEqual({
+      hasUpstream: false, upstreamState: "none", upstreamRef: null,
+      ahead: 0, behind: 0, diverged: false, recommendedAction: "push",
+    });
+
+    const forEachCalls = mockGit.runGit.mock.calls.filter((call) => (call[0] as string[])[0] === "for-each-ref");
+    expect(forEachCalls).toHaveLength(1);
+    expect((forEachCalls[0]![0] as string[])[1]).toContain("%(refname:lstrip=2)");
+    const upstreamCalls = mockGit.runGit.mock.calls.filter((call) => (call[0] as string[]).includes("@{upstream}"));
+    // Only detached HEAD fell back to per-lane rev-parse @{upstream}.
+    expect(upstreamCalls).toHaveLength(1);
+  });
+
+  it("falls back to per-lane sync checks when extensions.worktreeConfig is enabled", async () => {
+    const { repo, addWorktree } = makeRepoWithWorktrees({ worktreeConfig: true });
+    const wt1 = addWorktree("wt-1", "ref: refs/heads/feat/one");
+    const laneMap = new Map([
+      ["lane-main", { baseRef: "main", branchRef: "main", worktreePath: repo, laneType: "primary" as const }],
+      ["lane-1", { baseRef: "main", branchRef: "feat/one", worktreePath: wt1, laneType: "worktree" as const }],
+    ]);
+
+    mockGit.runGit.mockImplementation(async (args: string[], opts: { cwd: string }) => {
+      if (args[0] === "rev-parse" && args.includes("--show-toplevel")) {
+        return { exitCode: 0, stdout: `${opts.cwd}\n`, stderr: "" };
+      }
+      if (args[0] === "rev-parse" && args.includes("@{upstream}")) {
+        return { exitCode: 0, stdout: "origin/main\n", stderr: "" };
+      }
+      if (args[0] === "rev-list") {
+        return { exitCode: 0, stdout: "0\t1\n", stderr: "" };
+      }
+      return { exitCode: 1, stdout: "", stderr: "" };
+    });
+
+    const service = createBatchSyncService(laneMap);
+
+    const statuses = await service.getSyncStatuses({ laneIds: ["lane-main", "lane-1"], skipRecommendation: true });
+    expect(statuses["lane-main"]?.ahead).toBe(1);
+    expect(statuses["lane-1"]?.ahead).toBe(1);
+    expect(mockGit.runGit.mock.calls.some((call) => (call[0] as string[])[0] === "for-each-ref")).toBe(false);
+  });
 });

@@ -165,10 +165,13 @@ import {
 } from "./claudeStructuredActivity";
 import {
   isCorruptThinkingTranscriptError,
-  repairClaudeResumeTranscript,
+  repairClaudeResumeTranscriptAsync,
 } from "./claudeThinkingTranscriptRepair";
 import { piForkCutBeforePrompt } from "./piForkCut";
-import { repairSplicedEnvelopeFileSync } from "./chatEnvelopeSpliceRepair";
+import {
+  hasSplicedEnvelopeRunAsync,
+  repairSplicedEnvelopeFileAsync,
+} from "./chatEnvelopeSpliceRepair";
 import { createClientSendLedger, heldSendSentAt } from "./chatClientSendLedger";
 import { createQuietTurnHandler, type TurnRecoveryState } from "./chatQuietTurn";
 import {
@@ -1613,7 +1616,7 @@ import {
 } from "../skills/agentSkillRuntimeService";
 import {
   cursorAgentSkillShimRoot,
-  resolveCursorAgentSkillDirs,
+  resolveCursorAgentSkillDirsAsync,
 } from "../skills/cursorAgentSkillShim";
 import {
   logSkillDelivery as recordSkillDelivery,
@@ -3066,6 +3069,8 @@ type PersistedChatState = {
   usageLimitResume?: AgentChatUsageLimitResume | null;
   /** PDF pages and media bytes ADE inlined into the current Claude session. */
   claudeRetainedMedia?: ClaudeRetainedMedia;
+  /** True once this chat's transcript has been verified free of historical Claude envelope splices. */
+  claudeEnvelopeSpliceClean?: boolean;
   codexServiceTier?: string | null;
   executionMode?: AgentChatExecutionMode | null;
   interactionMode?: AgentChatInteractionMode | null;
@@ -7083,6 +7088,8 @@ type ManagedChatSession = {
    * a resumed session keeps counting what it already carries.
    */
   claudeRetainedMedia?: ClaudeRetainedMedia;
+  /** Durable marker: transcript verified free of historical Claude envelope splices. */
+  claudeEnvelopeSpliceClean?: boolean;
   /** Counts resets of that budget, so a message built across one can restore its own spend. Not persisted. */
   claudeRetainedMediaResets?: number;
   /**
@@ -7869,6 +7876,39 @@ function flushQueuedTranscriptWrite(
   // unhandled rejection separate from the returned `flush` promise.
   void flush.then(clearInFlight, clearInFlight);
   return flush;
+}
+
+/**
+ * Serialize a whole-file transcript operation (such as splice repair) on the
+ * same per-file chain as `flushQueuedTranscriptWrite` so concurrent appends
+ * wait for the atomic read-and-replace to finish instead of being overwritten.
+ */
+async function runWithTranscriptFileLock<T>(
+  filePath: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const normalizedPath = normalizeTranscriptWritePath(filePath);
+  await flushQueuedTranscriptWrite(normalizedPath);
+  const prior = transcriptWriteFlushInFlight.get(normalizedPath) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prior.catch(() => {}).then(() => gate);
+  transcriptWriteFlushInFlight.set(normalizedPath, chained);
+  const clearInFlight = () => {
+    if (transcriptWriteFlushInFlight.get(normalizedPath) === chained) {
+      transcriptWriteFlushInFlight.delete(normalizedPath);
+    }
+  };
+  void chained.then(clearInFlight, clearInFlight);
+  try {
+    await prior.catch(() => {});
+    return await operation();
+  } finally {
+    checkedTranscriptTails.delete(normalizedPath);
+    release();
+  }
 }
 
 /**
@@ -25094,6 +25134,7 @@ export function createAgentChatService(args: {
         ? { usageLimitHeldSteers: managed.usageLimitHeldSteers.map(toPersistedPendingSteer) }
         : {}),
       ...(managed.claudeRetainedMedia ? { claudeRetainedMedia: managed.claudeRetainedMedia } : {}),
+      ...(managed.claudeEnvelopeSpliceClean ? { claudeEnvelopeSpliceClean: true } : {}),
       ...(managed.session.codexServiceTier !== undefined ? { codexServiceTier: managed.session.codexServiceTier } : {}),
         ...(managed.session.executionMode ? { executionMode: managed.session.executionMode } : {}),
         ...(managed.session.interactionMode ? { interactionMode: managed.session.interactionMode } : {}),
@@ -25973,6 +26014,7 @@ export function createAgentChatService(args: {
         ...(usageLimitParkedUntil ? { usageLimitParkedUntil } : {}),
         ...(usageLimitResume ? { usageLimitResume } : {}),
         ...(claudeRetainedMedia ? { claudeRetainedMedia } : {}),
+        ...(record.claudeEnvelopeSpliceClean === true ? { claudeEnvelopeSpliceClean: true } : {}),
         ...(hasCodexServiceTier ? { codexServiceTier } : {}),
         ...(executionMode ? { executionMode } : {}),
           ...(interactionMode ? { interactionMode } : {}),
@@ -36162,6 +36204,7 @@ export function createAgentChatService(args: {
       ...(persisted?.usageLimitParkedUntil ? { usageLimitParkedUntil: persisted.usageLimitParkedUntil } : {}),
       ...(persisted?.usageLimitResume ? { usageLimitResume: persisted.usageLimitResume } : {}),
       ...(persisted?.claudeRetainedMedia ? { claudeRetainedMedia: { ...persisted.claudeRetainedMedia } } : {}),
+      ...(persisted?.claudeEnvelopeSpliceClean === true ? { claudeEnvelopeSpliceClean: true } : {}),
       claudeSessionQuotaSnapshot: null,
       codexTerminalTurnIds: new Set<string>(persisted?.codexTerminalTurnIds ?? []),
       answeredPlanApprovalItemIds: new Set<string>(persisted?.answeredPlanApprovalItemIds ?? []),
@@ -42322,7 +42365,7 @@ export function createAgentChatService(args: {
         // already torn down above, so repairing the transcript and re-warming
         // lets the next message resume cleanly.
         if (!isAuthFailure && runtime.sdkSessionId && isCorruptThinkingTranscriptError(effectiveError)) {
-          const repair = repairClaudeResumeTranscript(runtime.sdkSessionId, managed.laneWorktreePath, sessionConfigHome(managed));
+          const repair = await repairClaudeResumeTranscriptAsync(runtime.sdkSessionId, managed.laneWorktreePath, sessionConfigHome(managed));
           if (repair.repaired) {
             logger.warn("agent_chat.claude_thinking_transcript_repaired", {
               sessionId: managed.session.id,
@@ -43589,7 +43632,7 @@ export function createAgentChatService(args: {
     // Grok loads the bundled root as a plugin; Antigravity and Devin scan the
     // lane's shim as a workspace folder. Kimi has no such channel (`kimi.ts`).
     // Same personal-chat rule as Qwen.
-    const acpNativeSkillDirs = ((): string[] => {
+    const acpNativeSkillDirs = await (async (): Promise<string[]> => {
       const channel = dialect.nativeSkillDirs;
       if (!channel || devinCloud) return [];
       const skillEnv = agentSkillRootEnvFor(managed);
@@ -43608,7 +43651,7 @@ export function createAgentChatService(args: {
         const shimRoot = cursorAgentSkillShimRoot({ laneWorktreePath: managed.laneWorktreePath });
         // agy reads `.agents/skills` in the folder itself and in each parent
         // up to its repository root, so the shim's own folder always counts.
-        const shim = resolveCursorAgentSkillDirs({
+        const shim = await resolveCursorAgentSkillDirsAsync({
           personalSession: false,
           settingSources: ["all"],
           skillRoots: existingAgentSkillRoots(skillEnv),
@@ -57165,8 +57208,42 @@ export function createAgentChatService(args: {
     sdkSessionId: string,
   ): Promise<void> => {
     const sessionId = managed.session.id;
-    if (envelopeSpliceRepairAttemptedSessionIds.has(sessionId)) return;
+    if (managed.claudeEnvelopeSpliceClean || envelopeSpliceRepairAttemptedSessionIds.has(sessionId)) return;
     envelopeSpliceRepairAttemptedSessionIds.add(sessionId);
+
+    const transcriptPaths = sessionTranscriptPaths(managed);
+    const logSpliceSkip = (
+      transcriptPath: string,
+      reason: "oversize" | "read_failed" | "write_failed",
+      detail?: unknown,
+    ): void => {
+      logger.debug("agent_chat.envelope_splice_repair_skipped", {
+        sessionId,
+        sdkSessionId,
+        transcriptPath,
+        reason,
+        ...(reason === "oversize" && typeof detail === "number" ? { fileBytes: detail } : {}),
+      });
+    };
+    const splicedPaths: string[] = [];
+    let hadScanSkip = false;
+    for (const transcriptPath of transcriptPaths) {
+      await flushQueuedTranscriptWrite(transcriptPath);
+      const scan = await hasSplicedEnvelopeRunAsync(transcriptPath, {
+        onSkip: (reason, detail) => logSpliceSkip(transcriptPath, reason, detail),
+      });
+      if (scan.skipped) hadScanSkip = true;
+      if (scan.detected) splicedPaths.push(transcriptPath);
+    }
+
+    if (splicedPaths.length === 0) {
+      if (!hadScanSkip) {
+        managed.claudeEnvelopeSpliceClean = true;
+        persistChatState(managed);
+      }
+      logger.debug("agent_chat.envelope_splice_repair_not_needed", { sessionId, sdkSessionId });
+      return;
+    }
 
     let sdkMessages: ClaudeSdkSessionMessage[];
     try {
@@ -57187,22 +57264,18 @@ export function createAgentChatService(args: {
       return;
     }
 
-    const transcriptPaths = sessionTranscriptPaths(managed);
     let repairedTurns = 0;
     let filesChanged = 0;
-    for (const transcriptPath of transcriptPaths) {
-      await flushQueuedTranscriptWrite(transcriptPath);
-      const result = repairSplicedEnvelopeFileSync(transcriptPath, sdkMessages, {
-        onSkip: (reason, detail) => {
-          logger.debug("agent_chat.envelope_splice_repair_skipped", {
-            sessionId,
-            sdkSessionId,
-            transcriptPath,
-            reason,
-            ...(reason === "oversize" && typeof detail === "number" ? { fileBytes: detail } : {}),
-          });
-        },
-      });
+    let hadRepairSkip = false;
+    for (const transcriptPath of splicedPaths) {
+      const result = await runWithTranscriptFileLock(transcriptPath, () =>
+        repairSplicedEnvelopeFileAsync(transcriptPath, sdkMessages, {
+          onSkip: (reason, detail) => {
+            hadRepairSkip = true;
+            logSpliceSkip(transcriptPath, reason, detail);
+          },
+        }),
+      );
       if (result.changed) {
         filesChanged += 1;
         // The dedicated and legacy files mirror the same turns. Report the
@@ -57212,8 +57285,15 @@ export function createAgentChatService(args: {
     }
 
     if (!filesChanged) {
+      if (!hadRepairSkip && !hadScanSkip) {
+        managed.claudeEnvelopeSpliceClean = true;
+        persistChatState(managed);
+      }
       logger.debug("agent_chat.envelope_splice_repair_not_needed", { sessionId, sdkSessionId });
       return;
+    }
+    if (!hadRepairSkip && !hadScanSkip) {
+      managed.claudeEnvelopeSpliceClean = true;
     }
     // The repair renumbered sequences in place: anything a client cached under
     // the old numbering is now wrong.
@@ -57362,7 +57442,7 @@ export function createAgentChatService(args: {
     if (!runtime.warmQuery && options.resume) {
       await ensureClaudeThreadInSessionHome(managed, options.resume);
       assertCurrentStart();
-      const repair = repairClaudeResumeTranscript(options.resume, managed.laneWorktreePath, sessionConfigHome(managed));
+      const repair = await repairClaudeResumeTranscriptAsync(options.resume, managed.laneWorktreePath, sessionConfigHome(managed));
       if (repair.repaired) {
         logger.warn("agent_chat.claude_thinking_transcript_repaired", {
           sessionId: managed.session.id,
@@ -57886,7 +57966,7 @@ export function createAgentChatService(args: {
         // claudeThinkingTranscriptRepair). No-op for healthy transcripts.
         if (options.resume) {
           await ensureClaudeThreadInSessionHome(managed, options.resume);
-          const repair = repairClaudeResumeTranscript(options.resume, managed.laneWorktreePath, sessionConfigHome(managed));
+          const repair = await repairClaudeResumeTranscriptAsync(options.resume, managed.laneWorktreePath, sessionConfigHome(managed));
           if (repair.repaired) {
             logger.warn("agent_chat.claude_thinking_transcript_repaired", {
               sessionId: managed.session.id,
@@ -64586,7 +64666,7 @@ export function createAgentChatService(args: {
       }
       args.managed.claudeBackgroundResumeSessionId = placed.newSessionId;
       mirrorClaudeSessionPointer(args.managed, placed.newSessionId);
-      repairClaudeResumeTranscript(placed.newSessionId, args.managed.laneWorktreePath, sessionConfigHome(args.managed));
+      await repairClaudeResumeTranscriptAsync(placed.newSessionId, args.managed.laneWorktreePath, sessionConfigHome(args.managed));
       // The moved history carries the source's documents.
       const retainedMedia = parseClaudeRetainedMedia(transport.claudeRetainedMedia);
       if (retainedMedia) args.managed.claudeRetainedMedia = retainedMedia;
@@ -66689,7 +66769,7 @@ export function createAgentChatService(args: {
       });
       // The exact transcript this import read: one id can sit in several project folders.
       await placeImportedThreadInChatAccount(managed, "claude", targetClaudeSessionId, source.configRoot, targetTranscriptPath);
-      const repair = repairClaudeResumeTranscript(targetClaudeSessionId, managed.laneWorktreePath, sessionConfigHome(managed));
+      const repair = await repairClaudeResumeTranscriptAsync(targetClaudeSessionId, managed.laneWorktreePath, sessionConfigHome(managed));
       if (repair.repaired) {
         logger.warn("agent_chat.external_import_claude_thinking_transcript_repaired", {
           sessionId: managed.session.id,
@@ -70359,12 +70439,13 @@ export function createAgentChatService(args: {
     // prompt pointer. The env var stays on the worker env as the fallback for
     // every session this declines (personal chats, orchestration leads, and any
     // launch where the shim could not be written).
-    const cursorAgentSkills = resolveCursorAgentSkillDirs({
+    const cursorAgentSkills = await resolveCursorAgentSkillDirsAsync({
       personalSession: adeSkillCatalogFor(managed.session) === "none",
       settingSources: cursorSdkSettingSources(policy),
       skillRoots: existingAgentSkillRoots(cursorRuntimeEnv),
       shimRoot: cursorAgentSkillShimRoot({ laneWorktreePath: managed.laneWorktreePath }),
     });
+    throwIfCursorSetupInterrupted();
     logSkillDelivery(managed, {
       mechanism: "cursor-workspace-dirs",
       rootCount: cursorAgentSkills.rootCount,

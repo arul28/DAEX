@@ -3239,6 +3239,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     resolveLaneName: args.resolveLaneName ?? null,
     store: args.laneDeviceStore ?? null,
     projectRoot: args.projectRoot,
+    onDevicesChanged: () => {
+      maintenance?.refresh();
+    },
     // The cleanup pass is about to power off or delete this device: nothing in
     // this process may still be reading it.
     releaseDeviceHolds: async (udid) => {
@@ -8268,6 +8271,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         await deviceStop({ laneId: device.laneId, udid: device.udid, ignoreOwnership: true });
       },
       isBusyHere,
+      projectRoot: args.projectRoot,
       logger: args.logger,
     });
     return maintenance;

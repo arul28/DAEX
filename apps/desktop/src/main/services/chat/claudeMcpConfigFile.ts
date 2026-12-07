@@ -81,22 +81,22 @@ export function removeClaudeMcpConfigFiles(files: readonly string[]): void {
 /**
  * Delete the files no running Claude process uses. A brain that was killed
  * never ran its exit handlers, so its processes' files stay behind with their
- * secrets. Run once when the reaper starts.
+ * secrets. Run once asynchronously when the reaper starts.
  *
  * `liveCommandLines` is every process's command line on this machine (one
  * `ps` read), or null where it could not be read (Windows, or `ps` failed);
  * then only files older than `maxAgeMs` go. A file younger than a minute is
  * always kept: another brain may be starting its process right now.
  */
-export function pruneStaleClaudeMcpConfigFiles(
+export async function pruneStaleClaudeMcpConfigFilesAsync(
   dir: string,
   maxAgeMs: number,
   liveCommandLines: string | null,
   now = Date.now(),
-): void {
+): Promise<void> {
   let names: string[];
   try {
-    names = fs.readdirSync(dir);
+    names = await fs.promises.readdir(dir);
   } catch {
     return;
   }
@@ -104,10 +104,11 @@ export function pruneStaleClaudeMcpConfigFiles(
     if (!name.endsWith(".json")) continue;
     const file = path.join(dir, name);
     try {
-      const age = now - fs.statSync(file).mtimeMs;
+      const stat = await fs.promises.stat(file);
+      const age = now - stat.mtimeMs;
       if (age < 60_000) continue;
       const unused = liveCommandLines != null ? !liveCommandLines.includes(name) : age > maxAgeMs;
-      if (unused) fs.rmSync(file, { force: true });
+      if (unused) await fs.promises.rm(file, { force: true });
     } catch {
       // Another brain removed it first.
     }

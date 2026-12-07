@@ -1373,6 +1373,33 @@ describe("automation ingress storage bounds", () => {
     }
   }, 120_000);
 
+  it("persists a durable KV flag after legacy ingress payload reclaim so subsequent boots skip scanning", () => {
+    const { db, raw } = createInMemoryAdeDb();
+    raw.run(
+      `insert into automation_ingress_events(id, project_id, source, event_key, automation_ids_json, trigger_type, status, raw_payload_json, received_at)
+       values ('legacy-1', 'proj', 'github-relay', 'legacy-1', '[]', 'github.issue_opened', 'dispatched', '{"big":true}', ?)`,
+      [new Date().toISOString()],
+    );
+
+    const first = createIngressService(db);
+    first.dispose();
+
+    expect(mapExecRows(raw.exec(
+      "select count(*) as count from automation_ingress_events where raw_payload_json is not null",
+    ))[0]?.count).toBe(0);
+
+    let legacyScanQueries = 0;
+    const origGet = db.get.bind(db);
+    db.get = ((sql: string, params?: Parameters<typeof db.get>[1]) => {
+      if (sql.includes("raw_payload_json is not null")) legacyScanQueries += 1;
+      return origGet(sql, params);
+    }) as typeof db.get;
+
+    const second = createIngressService(db);
+    second.dispose();
+    expect(legacyScanQueries).toBe(0);
+  });
+
 });
 
 describe("scopeAutomationAdeActionArgs", () => {

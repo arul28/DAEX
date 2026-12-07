@@ -4,7 +4,8 @@ import path from "node:path";
 import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
-  repairSplicedEnvelopeFileSync,
+  hasSplicedEnvelopeRunAsync,
+  repairSplicedEnvelopeFileAsync,
   repairSplicedEnvelopeLines,
 } from "./chatEnvelopeSpliceRepair";
 
@@ -203,7 +204,7 @@ describe("repairSplicedEnvelopeLines", () => {
   });
 });
 
-describe("repairSplicedEnvelopeFileSync", () => {
+describe("repairSplicedEnvelopeFileAsync", () => {
   let directory: string;
 
   beforeEach(() => {
@@ -214,12 +215,12 @@ describe("repairSplicedEnvelopeFileSync", () => {
     fs.rmSync(directory, { recursive: true, force: true });
   });
 
-  it("atomically rewrites and keeps the original one-time backup", () => {
+  it("atomically rewrites and keeps the original one-time backup", async () => {
     const filePath = path.join(directory, "chat.jsonl");
     const original = `${splicedRun().join("\n")}\n`;
     fs.writeFileSync(filePath, original, "utf8");
 
-    expect(repairSplicedEnvelopeFileSync(filePath, [assistantMessage("msg-stable", "Hello from the SDK")]))
+    expect(await repairSplicedEnvelopeFileAsync(filePath, [assistantMessage("msg-stable", "Hello from the SDK")]))
       .toEqual({ changed: true, repairedTurns: 1 });
     expect(fs.readFileSync(`${filePath}.splice.bak`, "utf8")).toBe(original);
     expect(fs.readFileSync(filePath, "utf8").endsWith("\n")).toBe(true);
@@ -227,23 +228,47 @@ describe("repairSplicedEnvelopeFileSync", () => {
 
     const firstBackup = fs.readFileSync(`${filePath}.splice.bak`, "utf8");
     fs.writeFileSync(filePath, original.replaceAll("wire-", "again-"), "utf8");
-    expect(repairSplicedEnvelopeFileSync(filePath, [])).toEqual({ changed: true, repairedTurns: 1 });
+    expect(await repairSplicedEnvelopeFileAsync(filePath, [])).toEqual({ changed: true, repairedTurns: 1 });
     expect(fs.readFileSync(`${filePath}.splice.bak`, "utf8")).toBe(firstBackup);
   });
 
-  it("skips a file larger than 64 MB", () => {
+  it("skips a file larger than 64 MB", async () => {
     const filePath = path.join(directory, "oversize.jsonl");
     fs.writeFileSync(filePath, "", "utf8");
     fs.truncateSync(filePath, 64 * 1024 * 1024 + 1);
     const skips: string[] = [];
-    expect(repairSplicedEnvelopeFileSync(filePath, [], { onSkip: (reason) => skips.push(reason) }))
+    expect(await repairSplicedEnvelopeFileAsync(filePath, [], { onSkip: (reason) => skips.push(reason) }))
       .toEqual({ changed: false, repairedTurns: 0 });
     expect(skips).toEqual(["oversize"]);
     expect(fs.existsSync(`${filePath}.splice.bak`)).toBe(false);
   });
 
-  it("returns a no-op for a missing file", () => {
-    expect(repairSplicedEnvelopeFileSync(path.join(directory, "missing.jsonl"), []))
+  it("returns a no-op for a missing file", async () => {
+    expect(await repairSplicedEnvelopeFileAsync(path.join(directory, "missing.jsonl"), []))
       .toEqual({ changed: false, repairedTurns: 0 });
+  });
+
+  it("async streaming pre-scan matches splice detection semantics and repairs atomically", async () => {
+    const healthyPath = path.join(directory, "healthy.jsonl");
+    // 4 consecutive text envelopes where two share a messageId: NOT a splice run.
+    fs.writeFileSync(
+      healthyPath,
+      `${[
+        textEnvelope("a", "m1", { sequence: 1 }),
+        textEnvelope("b", "m2", { sequence: 2 }),
+        textEnvelope("c", "m3", { sequence: 3 }),
+        textEnvelope("d", "m1", { sequence: 4 }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+    expect(await hasSplicedEnvelopeRunAsync(healthyPath)).toEqual({ detected: false, skipped: false });
+
+    const splicedPath = path.join(directory, "spliced.jsonl");
+    fs.writeFileSync(splicedPath, `${splicedRun().join("\n")}\n`, "utf8");
+    expect(await hasSplicedEnvelopeRunAsync(splicedPath)).toEqual({ detected: true, skipped: false });
+
+    expect(await repairSplicedEnvelopeFileAsync(splicedPath, [assistantMessage("msg-stable", "Hello from the SDK")]))
+      .toEqual({ changed: true, repairedTurns: 1 });
+    expect(await hasSplicedEnvelopeRunAsync(splicedPath)).toEqual({ detected: false, skipped: false });
   });
 });
