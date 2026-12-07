@@ -7663,12 +7663,13 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
               })),
           },
         }),
-        // A server signed in connects; any other asks for a sign-in, as `check` says.
+        // A server signed in, or holding a value of its own, connects; any
+        // other asks for a sign-in, as `check` says.
         connections: async (args: { names: string[] }) => ({
           ok: true as const,
           value: {
             repaired: [],
-            connections: args.names.map((name) => (signedIn.has(name)
+            connections: args.names.map((name) => (signedIn.has(name) || [...held].some((key) => key.startsWith(mcpSecretVaultKeyPrefix(name)))
               ? { server: name, state: "connected" as const, transport: "http" as const, toolCount: 12, signInOffered: false, toolsNeedingSignIn: null, turnedAway: false, checkedAt: new Date().toISOString() }
               : { server: name, state: "needs-sign-in" as const, transport: "http" as const, checkedAt: new Date().toISOString() })),
           },

@@ -20,22 +20,22 @@ afterEach(() => {
 /** The account's settings, in memory: what the brain's store holds for `mcp.servers`. */
 function accountSettings(servers: McpRegistryServer[]) {
   let value: unknown = servers;
-  /**
-   * Runs once, right after the repair's first read (a check reads the list to
-   * find the server, then the repair reads it twice): an edit another
-   * computer saved meanwhile.
-   */
-  let editBetweenReads: (() => void) | null = null;
-  let reads = 0;
+  /** An edit another computer saves right after the repair's pull and first read. */
+  let pendingEdit: ((current: McpRegistryServer[]) => McpRegistryServer[]) | null = null;
+  let armed = false;
   const store: NonNullable<McpRegistryServiceOptions["settings"]> = {
-    syncStatus: async () => ({ ok: true, value: "ready" }),
+    // The repair pulls the account's latest right before it reads the list.
+    syncStatus: async () => {
+      armed = pendingEdit != null;
+      return { ok: true, value: "ready" };
+    },
     get: async (_scope, key) => {
       if (key !== MCP_SERVERS_SETTING_KEY) return { ok: true, value: undefined };
-      reads += 1;
       const answer = structuredClone(value);
-      if (reads === 2 && editBetweenReads) {
-        editBetweenReads();
-        editBetweenReads = null;
+      if (armed && pendingEdit) {
+        value = pendingEdit(structuredClone(value) as McpRegistryServer[]);
+        pendingEdit = null;
+        armed = false;
       }
       return { ok: true, value: answer };
     },
@@ -47,10 +47,7 @@ function accountSettings(servers: McpRegistryServer[]) {
   return {
     store,
     saved: () => value as McpRegistryServer[],
-    editMeanwhile: (edit: (current: McpRegistryServer[]) => McpRegistryServer[]) => {
-      reads = 0;
-      editBetweenReads = () => { value = edit(structuredClone(value) as McpRegistryServer[]); };
-    },
+    editMeanwhile: (edit: (current: McpRegistryServer[]) => McpRegistryServer[]) => { pendingEdit = edit; },
   };
 }
 

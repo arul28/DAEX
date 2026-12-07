@@ -660,7 +660,7 @@ import { mcpLaunchRecord, mcpLaunchTarget, registryServerOfTool, withStandIns, t
 import { isMcpSignInFailure } from "../mcp/mcpSignInFailure";
 import { readCachedMcpRegistry } from "../mcp/mcpRegistryCache";
 import type { McpRegistryAuthLookup } from "../mcp/mcpRegistryService";
-import { createChatUserMcp } from "../mcp/chatUserMcp";
+import { createChatUserMcp, type ClaudeMcpOptions } from "../mcp/chatUserMcp";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import {
   createCredentialModelDescriptorBase,
@@ -14423,7 +14423,7 @@ export function createAgentChatService(args: {
    * (`chatUserMcp.applyClaude`; the chat's own servers keep their names) and
    * records the user's names Claude now runs registry servers under.
    */
-  const applyClaudeMcp = (managed: ManagedChatSession, options: Parameters<typeof chatUserMcp.applyClaude>[0]): void => {
+  const applyClaudeMcp = (managed: ManagedChatSession, options: ClaudeMcpOptions): void => {
     const standIns = chatUserMcp.applyClaude(options, new Set(Object.keys(managed.session.mcpServers ?? {})));
     const launched = mcpRegistryLaunchedBySession.get(managed);
     if (launched) mcpRegistryLaunchedBySession.set(managed, withStandIns(launched, standIns));

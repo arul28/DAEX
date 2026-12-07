@@ -9,9 +9,8 @@
 import { registryMcpSupport, type CallerMcpServers } from "../../../shared/callerMcpServers";
 import { BRAND } from "../../../shared/brand";
 import {
-  isMcpAuthHeaderName,
+  mcpOwnAuthHeaderHeld,
   mcpRegistryToCallerServers,
-  mcpSecretVaultKey,
   type McpLaunchScope,
   type McpRegistryWithheld,
 } from "../../../shared/mcpRegistry";
@@ -117,10 +116,7 @@ export function resolveMcpRegistryForLaunch(args: {
   const servers: CallerMcpServers | null = includeDaexApps
     ? { ...(resolved.servers ?? {}), [DAEX_APPS_MCP_SERVER_NAME]: daexAppsBridgeServer(args.cliCommand, bridgeScope) }
     : resolved.servers;
-  const ownKeyed = deliverable
-    .filter((server) => server.headerNames.some((name) =>
-      isMcpAuthHeaderName(name) && args.readSecret(mcpSecretVaultKey(server.name, "header", name)) != null))
-    .map((server) => server.name);
+  const ownKeyed = deliverable.filter((server) => mcpOwnAuthHeaderHeld(server, args.readSecret)).map((server) => server.name);
   return { servers, missing: resolved.missing, unsupported, withheld: resolved.withheld, ownKeyed };
 }
 

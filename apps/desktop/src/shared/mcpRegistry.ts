@@ -452,6 +452,18 @@ export function carriesMcpSignIn(headers: Readonly<Record<string, unknown>> | nu
 
 type McpRegistrySignInServer = Pick<McpRegistryServer, "name" | "transport" | "url" | "headerNames">;
 
+/**
+ * Does this computer hold the value of a credential header the person set on
+ * this server (an API key, a Bearer token)? That is their own way in: it is
+ * never held back, and its refusal is a wrong key, not a sign-in DAEX can do.
+ */
+export function mcpOwnAuthHeaderHeld(
+  server: Pick<McpRegistryServer, "name" | "headerNames">,
+  secret: (vaultKey: string) => string | null,
+): boolean {
+  return server.headerNames.some((name) => isMcpAuthHeaderName(name) && secret(mcpSecretVaultKey(server.name, "header", name)) != null);
+}
+
 function mcpRegistrySignIn(
   server: McpRegistrySignInServer,
   secret: (vaultKey: string) => string | null,
@@ -461,10 +473,7 @@ function mcpRegistrySignIn(
   const token = parseMcpOAuthToken(secret(mcpOAuthVaultKey(server.name)));
   const state = mcpOAuthTokenState(token, server, now);
   if (state === "valid") return { gap: null, validToken: token };
-  const authHeaderHeld = server.headerNames.some((name) =>
-    isMcpAuthHeaderName(name) && secret(mcpSecretVaultKey(server.name, "header", name)) != null
-  );
-  if (authHeaderHeld) return { gap: null, validToken: null };
+  if (mcpOwnAuthHeaderHeld(server, secret)) return { gap: null, validToken: null };
   if (state === "expired") return { gap: "sign_in_expired", validToken: null };
   return {
     gap: sameMcpServerUrl(secret(mcpOAuthRequiredVaultKey(server.name)), server.url) ? "needs_sign_in" : null,

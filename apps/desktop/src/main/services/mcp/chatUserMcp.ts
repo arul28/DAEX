@@ -65,17 +65,10 @@ export function createChatUserMcp(args: { projectRoot: string; logger?: Logger |
     const names = Object.keys(registry);
     if (!names.length) return left;
     const ownNames = providerOwnMcpServerNames(target.provider, { cwd: target.cwd });
+    const where = { cwd: target.cwd, ...(target.env ? { env: target.env } : {}), projectRoots: [args.projectRoot] };
     let projectServerUrls: string[] | null = null;
-    const projectUrls = () => (projectServerUrls ??= claudeProjectServerUrls({
-      cwd: target.cwd,
-      ...(target.env ? { env: target.env } : {}),
-      projectRoots: [args.projectRoot],
-    }));
-    const loaded = providerLoadedMcpServers(target.provider, {
-      cwd: target.cwd,
-      ...(target.env ? { env: target.env } : {}),
-      projectRoots: [args.projectRoot],
-    });
+    const projectUrls = () => (projectServerUrls ??= claudeProjectServerUrls(where));
+    const loaded = providerLoadedMcpServers(target.provider, where);
     for (const [name, server] of Object.entries(registry)) {
       // Claude's launch replaces the user's copy (same name, or same URL under
       // another name) with a signed-in registry server, so that one is not
@@ -169,7 +162,7 @@ export function createChatUserMcp(args: { projectRoot: string; logger?: Logger |
      * stood in for. Answers the user's names that now run a registry server
      * (user name → registry name).
      */
-    applyClaude(options: ClaudeMcpOptions, keepNames: ReadonlySet<string> = new Set()): ReadonlyMap<string, string> {
+    applyClaude(options: ClaudeMcpOptions, keepNames: ReadonlySet<string>): ReadonlyMap<string, string> {
       const none = new Map<string, string>();
       if (options.strictMcpConfig || !options.settingSources?.length || !options.cwd) return none;
       const user = claudeUserServersForLaunch(launcher, {

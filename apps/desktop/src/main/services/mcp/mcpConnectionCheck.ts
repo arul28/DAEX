@@ -49,6 +49,7 @@ const loadClientSdk = esmWithCjsFallback(
   }),
 );
 type ClientSdk = Awaited<ReturnType<typeof loadClientSdk>>;
+const reportedLoadFailures = new WeakSet<object>();
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -170,8 +171,12 @@ export async function checkMcpConnection(args: {
     sdk = await loadClientSdk();
   } catch (error) {
     // A packaging defect (the SDK or one of its dependencies missing), not
-    // something the server or the person did.
-    captureError(error, { fingerprint: ["mcp_connection_check", "client_sdk_load"] });
+    // something the server or the person did. Every check waiting on the same
+    // failed load gets the same error: report it once.
+    if (!(error instanceof Object) || !reportedLoadFailures.has(error)) {
+      if (error instanceof Object) reportedLoadFailures.add(error);
+      captureError(error, { fingerprint: ["mcp_connection_check", "client_sdk_load"] });
+    }
     return { state: "failed", message: `${BRAND.NAME} couldn't load its MCP client: ${error instanceof Error ? error.message : String(error)}` };
   }
   const fetchImpl = args.fetch ?? fetch;

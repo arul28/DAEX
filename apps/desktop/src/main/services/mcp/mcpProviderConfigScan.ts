@@ -541,6 +541,22 @@ function jsonServerTable(file: string, key: string | null): Record<string, unkno
   return isRecord(table) ? table : null;
 }
 
+/** Where a provider's config files are read from, for one launch. */
+export type ProviderLoadedMcpArgs = {
+  cwd: string;
+  env?: NodeJS.ProcessEnv;
+  /** The env whose config home is the machine login's. Defaults to this process's. */
+  baseEnv?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  /** More folders a provider keys this project's own servers by (a worktree's main checkout). */
+  projectRoots?: readonly string[];
+};
+
+/** The paths once each, compared as the file system does. */
+function distinctPaths(files: string[]): string[] {
+  return files.filter((file, index) => files.findIndex((other) => pathsEqual(other, file)) === index);
+}
+
 /**
  * The server tables Claude loads: `user` from each config home's
  * `.claude.json` (user scope and this project's local scope), `project` the
@@ -552,12 +568,10 @@ function claudeServerTables(
   homeDir: string,
   roots: readonly string[],
 ): { user: Array<Record<string, unknown> | null>; project: Array<Record<string, unknown> | null> } {
-  const configDirs = [env, baseEnv]
-    .map((candidate) => {
-      const dir = candidate.CLAUDE_CONFIG_DIR?.trim();
-      return dir ? path.resolve(dir) : homeDir;
-    })
-    .filter((dir, index, all) => all.findIndex((other) => pathsEqual(other, dir)) === index);
+  const configDirs = distinctPaths([env, baseEnv].map((candidate) => {
+    const dir = candidate.CLAUDE_CONFIG_DIR?.trim();
+    return dir ? path.resolve(dir) : homeDir;
+  }));
   const user: Array<Record<string, unknown> | null> = [];
   const approvals: Array<Record<string, unknown>> = [];
   for (const dir of configDirs) {
@@ -590,8 +604,13 @@ function claudeServerTables(
  * Claude's launch never replaces those (they outrank the user scope), so a
  * registry server at one of them stays left to the project's copy.
  */
-export function claudeProjectServerUrls(args: { cwd: string; env?: NodeJS.ProcessEnv; projectRoots?: readonly string[] }): string[] {
-  const { project } = claudeServerTables(args.env ?? process.env, process.env, os.homedir(), [args.cwd, ...(args.projectRoots ?? [])]);
+export function claudeProjectServerUrls(args: ProviderLoadedMcpArgs): string[] {
+  const { project } = claudeServerTables(
+    args.env ?? process.env,
+    args.baseEnv ?? process.env,
+    args.homeDir ?? os.homedir(),
+    [args.cwd, ...(args.projectRoots ?? [])],
+  );
   return project.flatMap((table) => Object.values(table ?? {}).flatMap((raw) => (isRecord(raw) && typeof raw.url === "string" ? [raw.url] : [])));
 }
 
@@ -635,25 +654,13 @@ function folderAndAbove(cwd: string): string[] {
  * the scan. Used to leave out a registry server the provider already starts
  * under another name, so a chat does not run two copies of one server.
  */
-export function providerLoadedMcpServers(
-  provider: string,
-  args: {
-    cwd: string;
-    env?: NodeJS.ProcessEnv;
-    /** The env whose config home is the machine login's. Defaults to this process's. */
-    baseEnv?: NodeJS.ProcessEnv;
-    homeDir?: string;
-    /** More folders a provider keys this project's own servers by (a worktree's main checkout). */
-    projectRoots?: readonly string[];
-  },
-): McpServerDefinition[] {
+export function providerLoadedMcpServers(provider: string, args: ProviderLoadedMcpArgs): McpServerDefinition[] {
   const env = args.env ?? process.env;
   const baseEnv = args.baseEnv ?? process.env;
   const homeDir = args.homeDir ?? os.homedir();
   const roots = [args.cwd, ...(args.projectRoots ?? [])];
   const tables: Array<Record<string, unknown> | null> = [];
   const homesFor = (candidate: NodeJS.ProcessEnv) => ({ env: candidate, homeDir });
-  const distinct = (files: string[]): string[] => files.filter((file, index) => files.findIndex((other) => pathsEqual(other, file)) === index);
   switch (provider) {
     case "claude": {
       const claude = claudeServerTables(env, baseEnv, homeDir, roots);
@@ -661,7 +668,7 @@ export function providerLoadedMcpServers(
       break;
     }
     case "codex":
-      for (const file of distinct([env, baseEnv].map((candidate) => path.join(codexConfigHome(homesFor(candidate)), "config.toml")))) {
+      for (const file of distinctPaths([env, baseEnv].map((candidate) => path.join(codexConfigHome(homesFor(candidate)), "config.toml")))) {
         tables.push(tomlServerTable(file));
       }
       tables.push(tomlServerTable(path.join(args.cwd, ".codex", "config.toml")));

@@ -226,20 +226,14 @@ function launchServerAt(
   args: ClaudeUserServersArgs,
   userName: string,
   raw: unknown,
-  /**
-   * For a stand-in (the launch server then runs under `userName` and its own
-   * name is dropped): the names the user's config also has. A launch name
-   * among them, or a caller's own server, keeps its name: dropping it would
-   * revive the user's copy or hide the caller's tools. Null when the match
-   * only drops the user's copy (the machine login's config).
-   */
-  standIn: { userNames: ReadonlySet<string> } | null,
+  /** Launch names this match must not take (they keep their own name). */
+  excluded: ReadonlySet<string>,
 ): { name: string; server: ClaudeLaunchServer } | null {
   if (!isRecord(raw) || (raw.type !== "http" && raw.type !== "sse") || typeof raw.url !== "string") return null;
   const url = raw.url;
   const matches: Array<{ name: string; server: Extract<ClaudeLaunchServer, { url: string }> }> = [];
   for (const [name, entry] of Object.entries(args.launchServers ?? {})) {
-    if (standIn && (args.keepNames?.has(name) || (name !== userName && standIn.userNames.has(name)))) continue;
+    if (excluded.has(name)) continue;
     const launch = claudeLaunchServer(entry);
     if (launch && launch.type !== "stdio" && sameMcpServerUrl(launch.url, url)) matches.push({ name, server: launch });
   }
@@ -247,6 +241,22 @@ function launchServerAt(
   if (!chosen) return null;
   if (carriesMcpSignIn(isRecord(raw.headers) ? raw.headers : null) && !carriesMcpSignIn(chosen.server.headers)) return null;
   return chosen;
+}
+
+/**
+ * Does the launch already give the machine login's copy's URL? Then the copy
+ * is not handed over (it would be a second, signed-out copy), unless it
+ * carries its own key and nothing the launch gives there signs in.
+ */
+function launchCoversUserCopy(args: ClaudeUserServersArgs, raw: unknown): boolean {
+  if (!isRecord(raw) || (raw.type !== "http" && raw.type !== "sse") || typeof raw.url !== "string") return false;
+  const url = raw.url;
+  const matches = Object.values(args.launchServers ?? {})
+    .map((entry) => claudeLaunchServer(entry))
+    .filter((launch): launch is Extract<ClaudeLaunchServer, { url: string }> =>
+      launch != null && launch.type !== "stdio" && sameMcpServerUrl(launch.url, url));
+  if (!matches.length) return false;
+  return !carriesMcpSignIn(isRecord(raw.headers) ? raw.headers : null) || matches.some((launch) => carriesMcpSignIn(launch.headers));
 }
 
 /** The servers one `.claude.json` gives this folder (local scope over user scope), and the names it switches off here. */
@@ -313,10 +323,13 @@ function claudePlan(args: ClaudeUserServersArgs): ClaudePlan {
   const accountPath = claudeGlobalConfigPath(args.env);
   const own = claudeEffectiveServers(readJson(accountPath), args);
   for (const name of [...own.off, ...own.ambiguous]) skip.add(name);
-  const userNames = new Set([...own.servers.keys(), ...projectNames]);
+  // A stand-in drops the launch server's own name, so a launch name the
+  // user's config also has (or a caller's own server) keeps its name:
+  // dropping it would revive the user's copy or hide the caller's tools.
+  const keptNames = new Set([...(args.keepNames ?? []), ...own.servers.keys(), ...projectNames]);
   for (const [name, server] of own.servers) {
     if (skip.has(name)) continue;
-    const shadow = launchServerAt(args, name, server, { userNames });
+    const shadow = launchServerAt(args, name, server, new Set([...keptNames].filter((kept) => kept !== name)));
     if (shadow) {
       plan.shadowed.push({ name, server: shadow.server, replaces: shadow.name });
       continue;
@@ -330,7 +343,7 @@ function claudePlan(args: ClaudeUserServersArgs): ClaudePlan {
     const base = claudeEffectiveServers(readJson(basePath), args);
     for (const name of [...base.off, ...base.ambiguous]) skip.add(name);
     for (const [name, raw] of base.servers) {
-      if (skip.has(name) || own.servers.has(name) || launchServerAt(args, name, raw, null)) continue;
+      if (skip.has(name) || own.servers.has(name) || launchCoversUserCopy(args, raw)) continue;
       const server = claudeLaunchServer(raw);
       if (server) plan.inherited.push({ name, server });
     }

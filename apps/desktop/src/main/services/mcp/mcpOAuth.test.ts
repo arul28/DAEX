@@ -191,8 +191,13 @@ function tokenFor(url: string, patch: Partial<McpOAuthToken> = {}): McpOAuthToke
 }
 
 describe("MCP OAuth sign-in", () => {
-  it("discovers, registers, completes PKCE and closes its loopback listener", async () => {
-    const fake = await fakeServer();
+  it.each([
+    ["a server that asks for a sign-in", {} as FakeOAuthOptions],
+    // Product Hunt's shape: `initialize` and `tools/list` need no sign-in, and
+    // the server publishes the sign-in its tools need in its metadata.
+    ["an open server that publishes a sign-in it offers", { probeStatus: 200 } as FakeOAuthOptions],
+  ])("discovers, registers, completes PKCE and closes its loopback listener: %s", async (_label, options) => {
+    const fake = await fakeServer(options);
     const before = Date.now();
     let authorizeUrl = "";
     const signIns = createMcpOAuthSignIns({
@@ -212,17 +217,6 @@ describe("MCP OAuth sign-in", () => {
     expect(new URL(fake.registrations[0]!.redirect_uris instanceof Array ? String((fake.registrations[0]!.redirect_uris as string[])[0]) : "").toString())
       .toBe(authorize.searchParams.get("redirect_uri"));
     await expect(fetch(authorize.searchParams.get("redirect_uri")!)).rejects.toThrow();
-    signIns.dispose();
-  });
-
-  // Product Hunt's shape: `initialize` and `tools/list` need no sign-in, some
-  // tools do, and the server says so in its protected-resource metadata.
-  it("signs in to an open server that publishes a sign-in it offers", async () => {
-    const fake = await fakeServer({ probeStatus: 200 });
-    const signIns = createMcpOAuthSignIns({ openUrl: async (url) => { await completeBrowserRedirect(url); } });
-    const outcome = await signIns.signIn({ name: "Docs", url: fake.mcpUrl });
-    expect(outcome.ok).toBe(true);
-    expect(fake.registrations).toHaveLength(1);
     signIns.dispose();
   });
 
