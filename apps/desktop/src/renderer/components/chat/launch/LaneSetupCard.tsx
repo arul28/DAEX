@@ -52,6 +52,12 @@ import {
   isChatLaunchTerminal,
   laneSetupLaunchIdFromCardId,
 } from "../../../../shared/chatLaunch";
+import {
+  CLOUD_FIRST_LAUNCH_SNAPSHOT_NOTICE,
+  CLOUD_WARM_SNAPSHOT_LABEL,
+  isWarmSnapshotLaunch,
+  shouldShowFirstLaunchSnapshotNotice,
+} from "../../../../shared/accountCloudLaunches";
 import { cn } from "../../ui/cn";
 import { Banner } from "../../ui/notice";
 import { BranchIcon, LaneIcon } from "../../ui/vcsIcons";
@@ -393,6 +399,12 @@ function CardHeader({ snapshot, metaSize }: { snapshot: ChatLaunchSnapshot; meta
               <span className="min-w-0 truncate">{base}</span>
             </Chip>
           ) : null}
+          {isWarmSnapshotLaunch(snapshot.cloud?.snapshot) ? (
+            <Chip title={CLOUD_WARM_SNAPSHOT_LABEL}>
+              <Lightning size={10} weight="fill" className="text-fg/55" />
+              <span data-testid="lane-setup-warm-snapshot">{CLOUD_WARM_SNAPSHOT_LABEL}</span>
+            </Chip>
+          ) : null}
         </>
       )}
     />
@@ -609,6 +621,16 @@ export function LaneSetupCard({
           className="mt-1.5"
           metaClassName={metaSize}
         />
+      ) : null}
+
+      {cloudLaunch && !refused && !failed && snapshot.phase !== "cancelled" && shouldShowFirstLaunchSnapshotNotice(snapshot.cloud?.snapshot) ? (
+        <p
+          data-testid="lane-setup-snapshot-notice"
+          className={cn("mt-2 flex items-start gap-1.5 leading-snug text-fg/60", metaSize)}
+        >
+          <Lightning size={12} weight="fill" aria-hidden className="mt-0.5 shrink-0 text-fg/45" />
+          <span>{CLOUD_FIRST_LAUNCH_SNAPSHOT_NOTICE}</span>
+        </p>
       ) : null}
 
       {gitWarning ? (

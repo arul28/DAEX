@@ -17,6 +17,9 @@ import {
   CLOUD_INSTANCE_HEADER,
   CLOUD_LANE_METADATA,
   CLOUD_LAUNCH_ENV,
+  CLOUD_REPO_SNAPSHOT_METADATA,
+  CLOUD_SNAPSHOT_ENV,
+  type CloudLaunchSnapshotInfo,
   CLOUD_LAUNCH_ZEN_QUERY,
   CLOUD_LAUNCH_JOIN_TTL_MS,
   CLOUD_LAUNCH_MAX_ARGS_BYTES,
@@ -100,7 +103,8 @@ import {
   type ComputerRow,
 } from "./store";
 import { createAnswerOf, type CreateComputerExtras, type CreateComputerOutcome } from "./createOutcome";
-import { launchChannel, readUpdateChannel, readUpdateTargets } from "./updates";
+import { accountOnBeta, channelTemplate, launchChannel, readUpdateChannel, readUpdateTargets } from "./updates";
+import { launchSnapshotInfoFor, resolveLaunchSnapshot } from "./repoSnapshots";
 import { MAC_DELETE_FAILED_CODE, MAC_SIZE, isMacRow, macStateForClient, macStoppedForDelete, macsStoppedByPerson, markMacDeleteAfterSave } from "./macProvider";
 import { afterComputerDeleted, afterDeleteOptionsFor, type AfterDeleteOptions } from "./computerDeleteAfter";
 import { macReaches } from "./macSwitch";
@@ -196,6 +200,8 @@ export type LaunchRow = {
   computer_used_at?: number | null;
   /** Migration 0096: the bot a `bot` launch is for (one live launch per bot). */
   bot_id?: string | null;
+  /** Migration 0106: `CloudLaunchSnapshotInfo` as JSON (used/eligible/buildQueued). */
+  snapshot_info_json?: string | null;
   created_at: number;
   updated_at: number;
   expires_at: number;
@@ -241,6 +247,11 @@ export type LaunchRouteDeps = {
   zenFreeModel?: boolean;
   /** The request's own `waitUntil`, for the step's events. */
   waitUntil?: CloudWaitUntil;
+  /**
+   * Called once a cold eligible Linux launch reaches `state: "done"` (after repo
+   * clone + dependency setup finished) to enqueue the async fork->scrub->snapshot build.
+   */
+  onSnapshotReadyToBuild?: (args: { userId: string; instanceId: string; repoOrigin: string; setupKey: string; now: number }) => Promise<void>;
 };
 
 const UUID = UUID_PATTERN;
@@ -519,6 +530,7 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
   const computerDeleted = row.error === LAUNCH_COMPUTER_DELETED || row.error === LEGACY_LAUNCH_COMPUTER_DELETED;
   const computerInUse = !retrying && row.state !== "cancelled" && !computerDeleted && row.instance_id != null && (row.computer_used_at != null || row.sign_in_used_at != null);
   const error = neverJoined ? JOIN_NEVER_FINISHED : retryStopped ? RETRY_STOPPED : row.error;
+  const snapshot = parseJsonColumn<CloudLaunchSnapshotInfo | null>(row.snapshot_info_json ?? null, null, { launchId: row.launch_id, column: "snapshot_info_json" });
   return {
     launchId: row.launch_id,
     state: neverJoined || retryStopped ? "failed" : retrying ? "making" : row.state as CloudLaunchState,
@@ -546,6 +558,7 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
     computerInUse,
     keptComputerId: row.state === "cancelled" && row.error === CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT ? row.instance_id : null,
     ...(row.kind !== "machine" && row.kind !== "bot" && row.request_json?.includes('"os":"mac"') ? { os: "mac" as const } : {}),
+    ...(snapshot ? { snapshot } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     expiresAt: row.expires_at,
@@ -744,6 +757,7 @@ function summaryOf(row: LaunchRow, now: number): CloudLaunchSummary {
     // A cancel's warning reads these from the list too (`daex cloud jobs cancel`, the phone).
     computerInUse: record.computerInUse ?? false,
     keptComputerId: record.keptComputerId ?? null,
+    ...(record.snapshot ? { snapshot: record.snapshot } : {}),
     provider: record.request?.chat?.provider ?? null,
     modelId: record.request?.chat?.modelId ?? null,
   };
@@ -1264,33 +1278,86 @@ export async function startServerLaunch(
     ? { request: options.request, chatId: parsed.continueChat?.chatId ?? launchId, messageId: parsed.chat.messageId }
     : undefined;
   const createStartedAt = Date.now();
+  const isMac = parsed.os === "mac";
+  const targets = await readUpdateTargets(env);
+  const requestedChannel = isMac ? parsed.channel ?? "stable" : launchChannel(targets, parsed.channel);
+  const effectiveChannel = requestedChannel === "beta" || (!isMac && await accountOnBeta(env, userId, now)) ? "beta" : "stable";
+  const activeTemplateVersion = isMac ? null : channelTemplate(targets, effectiveChannel);
+  // Strictly server-side snapshot lookup scoped to authenticated `userId`. Clients NEVER pass a snapshot name.
+  const resolvedSnapshot = !isMac && (size.type === "default" || size.type === "vm")
+    ? await resolveLaunchSnapshot(env, {
+      userId,
+      repoOrigin: parsed.project.origin,
+      setupKey: setupKeyOf(parsed),
+      instanceType: size.type,
+      channel: effectiveChannel,
+      activeTemplateVersion,
+      maxDiskGb: size.diskMaxGb,
+      now,
+    })
+    : null;
+  const plannedSnapshotInfo = await launchSnapshotInfoFor(env, {
+    os: isMac ? "mac" : "linux",
+    kind: parsed.kind,
+    resolved: resolvedSnapshot,
+  });
+  const serverEnv: Record<string, string> = {
+    [CLOUD_LAUNCH_ENV.launchId]: launchId,
+    [CLOUD_LAUNCH_ENV.join]: joinCode,
+    ...(resolvedSnapshot
+      ? {
+        [CLOUD_SNAPSHOT_ENV.used]: "1",
+        ...(resolvedSnapshot.commitSha ? { [CLOUD_SNAPSHOT_ENV.commitSha]: resolvedSnapshot.commitSha } : {}),
+        ...(resolvedSnapshot.lockfileFingerprint ? { [CLOUD_SNAPSHOT_ENV.lockfileFingerprint]: resolvedSnapshot.lockfileFingerprint } : {}),
+      }
+      : {}),
+  };
   const outcome = await deps.createComputer(userId, deps.provider, {
     ...(adProof ? { adProof } : {}),
     // The disk this repository's setup needed before: no fill, restart and setup again.
     setupDiskGb: await rememberedSetupDiskGb(env, userId, parsed, now),
+    ...(resolvedSnapshot
+      ? {
+        repoSnapshot: {
+          id: resolvedSnapshot.id,
+          snapshotName: resolvedSnapshot.snapshotName,
+          baseTemplateVersion: resolvedSnapshot.baseTemplateVersion,
+          diskGb: resolvedSnapshot.diskGb,
+          region: resolvedSnapshot.region,
+        },
+      }
+      : {}),
     body: {
       name: computerNameOf(parsed.lane.name),
       type: size.type,
       resources: { cpu: size.cpu, memory: size.memoryGb },
       metadata,
       // A Mac has no public ports: its brain reaches the account outward, and its wake is a new Mac.
-      ...(parsed.os === "mac" ? {} : { publicPorts: [{ port: WAKE_PORT, label: "ADE wake" }] }),
+      ...(isMac ? {} : { publicPorts: [{ port: WAKE_PORT, label: "ADE wake" }] }),
       // A Mac's drive brings its own DAEX, so the Linux image's launch floor doesn't move it to beta.
-      channel: parsed.os === "mac" ? parsed.channel ?? "stable" : launchChannel(await readUpdateTargets(env), parsed.channel),
+      channel: requestedChannel,
     },
-    serverEnv: { [CLOUD_LAUNCH_ENV.launchId]: launchId, [CLOUD_LAUNCH_ENV.join]: joinCode },
-    ...(parsed.os === "mac" ? { mac: true } : {}),
+    serverEnv,
+    ...(isMac ? { mac: true } : {}),
     // A computer this call made: its join window opens with the adoption, in
     // one batch. It holds exactly this call's code, so the hash is rewritten to
     // match it (a start retried across a key rotation works the code out under
     // the new key); a replay keeps the hash the first attempt wrote.
-    onMade: (instance) => [
-      env.DB.prepare(`
-        update cloud_launches set instance_id = ?, join_hash = ?, join_expires_at = ?, join_used_at = null, join_rejoins = 0, join_user_code = null,
-          state = case when state = 'making' then 'joining' else state end, updated_at = ?
-        where launch_id = ?
-      `).bind(instance.id, joinHash, joinExpiresAt, now, launchId),
-    ],
+    onMade: (instance) => {
+      const actuallyUsedSnapshot = Boolean(resolvedSnapshot && instance.metadata[CLOUD_REPO_SNAPSHOT_METADATA] === "1");
+      const finalSnapshotInfo: CloudLaunchSnapshotInfo | null = plannedSnapshotInfo
+        ? actuallyUsedSnapshot
+          ? { used: true, eligible: true, buildQueued: false }
+          : { used: false, eligible: true, buildQueued: true }
+        : null;
+      return [
+        env.DB.prepare(`
+          update cloud_launches set instance_id = ?, join_hash = ?, join_expires_at = ?, join_used_at = null, join_rejoins = 0, join_user_code = null,
+            snapshot_info_json = ?, state = case when state = 'making' then 'joining' else state end, updated_at = ?
+          where launch_id = ?
+        `).bind(instance.id, joinHash, joinExpiresAt, finalSnapshotInfo ? JSON.stringify(finalSnapshotInfo) : null, now, launchId),
+      ];
+    },
   });
   if (outcome.kind === "replayed") {
     // An earlier start made this computer, with the code worked out from the same salt.
@@ -1333,6 +1400,7 @@ export async function startServerLaunch(
     launchKind: parsed.kind,
     os: parsed.os === "mac" ? "mac" : "linux",
     replay: outcome.kind === "replayed",
+    snapshotUsed: parseJsonColumn<CloudLaunchSnapshotInfo | null>(after.snapshot_info_json ?? null, null, { launchId, column: "snapshot_info_json" })?.used === true,
     createMs: Date.now() - createStartedAt,
     msSinceStart: msSinceLaunchStart(after, Date.now()),
   });
@@ -1813,7 +1881,7 @@ function logStageTimings(row: LaunchRow, stages: CloudLaunchStage[] | null, stat
   }
 }
 
-async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now: number, deps: Pick<LaunchRouteDeps, "waitUntil"> = {}): Promise<Response> {
+async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now: number, deps: Pick<LaunchRouteDeps, "waitUntil" | "onSnapshotReadyToBuild"> = {}): Promise<Response> {
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   if (row.state === "cancelled" || row.state === "draft" || row.state === "retrying" || !row.instance_id) return fail("launch_closed", "This launch isn't running.", 409);
@@ -1906,6 +1974,29 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   }
   if (row.state === "waiting_for_sign_in" && (state === "joined" || state === "running" || state === "done")) {
     noteSignInStep(env, deps, row, "signed_in", "computer", now);
+  }
+  // Cold eligible Linux launch just finished setup (`state: "done"`): trigger the async
+  // background fork -> scrub -> 12 s gate -> snapshot pipeline without blocking the user.
+  if (state === "done" && row.state !== "done" && row.instance_id && row.project_origin && deps.onSnapshotReadyToBuild) {
+    const snapInfo = parseJsonColumn<CloudLaunchSnapshotInfo | null>(row.snapshot_info_json ?? null, null, { launchId: row.launch_id, column: "snapshot_info_json" });
+    if (snapInfo && snapInfo.eligible && !snapInfo.used && snapInfo.buildQueued) {
+      const parsedReq = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
+      const task = deps.onSnapshotReadyToBuild({
+        userId: row.user_id,
+        instanceId: row.instance_id,
+        repoOrigin: row.project_origin,
+        setupKey: setupKeyOf(parsedReq),
+        now,
+      }).catch((error: unknown) => {
+        reportCloudFailure("cloud.repo_snapshot_enqueue_failed", {
+          launchId: row.launch_id,
+          instanceId: row.instance_id,
+          message: error instanceof Error ? error.name : "unknown",
+        });
+      });
+      if (deps.waitUntil) deps.waitUntil(task);
+      else await task;
+    }
   }
   return json(recordOf((await readLaunch(env, row.launch_id))!, now));
 }

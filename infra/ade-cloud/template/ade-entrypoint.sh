@@ -47,6 +47,17 @@ export ADE_CLOUD_INSTANCE_ID="${AGENT37_INSTANCE_ID:-}"
 # A boot starts with no ADE running, so a sync-host lock left in /tmp is
 # stale: a fork copies its source's, naming a process that isn't there.
 rm -f /tmp/ade-sync-host-*.json
+# A per-repo snapshot scrubs its temporary fork under `$ADE_HOME/brain.snapshot-hold`
+# so the entrypoint stays out of the way for the entire scrub (independent of
+# `brain.paused` and never auto-deleted by its 120-minute timer). A fresh
+# container/VM booted from that snapshot starts with a clean `/tmp` and clears
+# the hold marker once on boot so its fresh brain starts immediately with zero
+# extra exec round trips. The running fork is already inside the supervisor loop
+# below, so wiping `/tmp` during scrub never clears the hold in the fork.
+if [ ! -f /tmp/.ade-entrypoint-booted ]; then
+  rm -f "$ADE_HOME/brain.snapshot-hold"
+  touch /tmp/.ade-entrypoint-booted 2>/dev/null || true
+fi
 # a cloud machine is a sandbox. Claude Code refuses full-auto permissions
 # to root unless told so; the brain here runs as `node`, but anything that runs
 # an agent as root on the machine (sudo, a root exec) gets the same answer.
@@ -163,9 +174,14 @@ while true; do
   # every database is copied whole (cloudMachineCopy.ts). A move ends within
   # its hour-long download link; a pause older than two hours is one whose
   # desktop quit mid-move, so the brain comes back.
-  while [ -f "$ADE_HOME/brain.paused" ]; do
+  # A per-repo snapshot scrub holds the brain under `brain.snapshot-hold`, which
+  # is NEVER auto-deleted by the 120-minute timer and is cleared once on a fresh
+  # container/VM boot above.
+  while [ -f "$ADE_HOME/brain.paused" ] || [ -f "$ADE_HOME/brain.snapshot-hold" ]; do
     need_pick=1
-    find "$ADE_HOME/brain.paused" -mmin +120 -delete 2>/dev/null
+    if [ -f "$ADE_HOME/brain.paused" ]; then
+      find "$ADE_HOME/brain.paused" -mmin +120 -delete 2>/dev/null
+    fi
     sleep 5
   done
   start=$(date +%s)

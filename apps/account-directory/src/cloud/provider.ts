@@ -166,6 +166,23 @@ function readStatusReason(value: unknown): CloudInstance["statusReason"] {
   return code || message ? { code, message } : null;
 }
 
+function parseSnapshotTemplate(raw: unknown, fallbackName: string): CloudSnapshotTemplate | null {
+  const record = raw && typeof raw === "object" ? raw as Record<string, unknown> : null;
+  if (!record) return null;
+  const name = str(record.name) ?? fallbackName;
+  const revisions = Array.isArray(record.revisions) ? record.revisions : [];
+  const latestRev = revisions[0] && typeof revisions[0] === "object" ? revisions[0] as Record<string, unknown> : null;
+  return {
+    name,
+    status: str(record.status) ?? "saving",
+    revision: num(record.revision) ?? num(latestRev?.revision),
+    snapshotId: str(record.snapshot_id) ?? str(latestRev?.snapshot_id),
+    sizeBytes: num(record.size_bytes) ?? num(latestRev?.size_bytes),
+    created: num(record.created),
+    updated: num(record.updated),
+  };
+}
+
 function toInstance(raw: unknown): CloudInstance | null {
   const record = raw && typeof raw === "object" ? raw as Record<string, unknown> : null;
   const id = str(record?.id);
@@ -199,10 +216,22 @@ export type CloudCreateInput = {
   name: string;
   /** `mac` only through the router (`createComputerProvider`), never Agent 37's client. */
   type: "default" | "vm" | "mac";
+  /** Optional region pin; omitted uses the provider default (or a snapshot's locked region). */
+  region?: string;
   resources: { cpu: number; memory: number; disk: number };
   env?: Record<string, string>;
   metadata?: Record<string, string>;
   publicPorts?: Array<{ port: number; label: string }>;
+};
+
+export type CloudSnapshotTemplate = {
+  name: string;
+  status: string;
+  revision: number | null;
+  snapshotId: string | null;
+  sizeBytes: number | null;
+  created: number | null;
+  updated: number | null;
 };
 
 export type CloudUsageWindow = {
@@ -347,6 +376,7 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
         template: input.template,
         name: input.name,
         type: input.type,
+        ...(input.region ? { region: input.region } : {}),
         resources: input.resources,
         auto_sleep: false,
         ...(input.env ? { env: input.env } : {}),
@@ -484,6 +514,42 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
     async hasTemplate(name: string): Promise<boolean> {
       try {
         await api("GET", `/templates/${encodeURIComponent(name)}`);
+        return true;
+      } catch (error) {
+        if (error instanceof CloudProviderError && error.status === 404) return false;
+        throw error;
+      }
+    },
+
+    /** Reads a workspace template (including snapshot status, revision, snapshot_id and size_bytes); null on 404. */
+    async getTemplate(name: string): Promise<CloudSnapshotTemplate | null> {
+      try {
+        const body = await api("GET", `/templates/${encodeURIComponent(name)}`) as Record<string, unknown> | null;
+        return parseSnapshotTemplate(body, name);
+      } catch (error) {
+        if (error instanceof CloudProviderError && error.status === 404) return null;
+        throw error;
+      }
+    },
+
+    /**
+     * Snapshots an instance's disk into a private workspace template (`POST /v1/instances/{id}/snapshot`).
+     * Publishing under an existing name appends the next revision.
+     */
+    async snapshotInstance(id: string, input: { name: string; description?: string }): Promise<CloudSnapshotTemplate> {
+      const body = await api("POST", instancePath(id, "snapshot"), {
+        name: input.name,
+        ...(input.description ? { description: input.description } : {}),
+      }, LIFECYCLE_TIMEOUT_MS) as Record<string, unknown> | null;
+      const parsed = parseSnapshotTemplate(body, input.name);
+      if (!parsed) throw new CloudProviderError("DAEX Cloud answered with a snapshot DAEX could not read.", "bad_response", 201);
+      return parsed;
+    },
+
+    /** Deletes a workspace template and every revision's snapshot; false when already gone (404). */
+    async deleteTemplate(name: string): Promise<boolean> {
+      try {
+        await api("DELETE", `/templates/${encodeURIComponent(name)}`);
         return true;
       } catch (error) {
         if (error instanceof CloudProviderError && error.status === 404) return false;

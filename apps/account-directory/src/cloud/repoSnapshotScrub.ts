@@ -1,0 +1,294 @@
+/**
+ * Strict allow-list scrub script + 12 s clean-room verification gate for
+ * Agent 37 per-repo snapshots.
+ *
+ * Adapted directly from the Lab 1 torture-tested scrub script, upgraded with:
+ * - Dedicated `$ADE_HOME/brain.snapshot-hold` marker (never auto-cleared by
+ *   `brain.paused`'s 120-minute timer; cleared once automatically on a fresh
+ *   container/VM boot by `ade-entrypoint.sh`).
+ * - Full compatibility with Lane 3's lean primary checkouts (`daex.leanPrimary`),
+ *   harvesting installed `node_modules` from `.ade/worktrees/*` before removing
+ *   `.ade/` and resetting lean primary folders without network fetches.
+ * - Mandatory 12-second post-scrub clean-room gate verifying `~/.ade` holds
+ *   ONLY `brain.snapshot-hold`, 0 brain processes are running, and no secrets,
+ *   `.gitconfig`, `.env`, or machine-id files remain.
+ *
+ * Never runs on the user's live computer — runs ONLY on a temporary fork that
+ * is deleted immediately after `POST /v1/instances/{forkId}/snapshot` (or on
+ * any gate/scrub error).
+ */
+
+import { SNAPSHOT_LOCKFILE_NAMES } from "./contract";
+export { SNAPSHOT_LOCKFILE_NAMES };
+
+/** Marker file in `$ADE_HOME` that holds the entrypoint supervisor during scrub. */
+export const SNAPSHOT_HOLD_MARKER = "brain.snapshot-hold";
+
+/** Required clean-room gate wait after scrub before verifying zero restarts/writes. */
+export const SNAPSHOT_GATE_WAIT_SECONDS = 12;
+
+/** Required stdout marker proving the 12 s clean-room verification gate passed. */
+export const SNAPSHOT_GATE_OK_MARKER = "scrub: gate ok: ~/.ade holds only brain.snapshot-hold, no brain running";
+
+export type ScrubCommandOptions = {
+  /** Override home directory (tests only; production always uses `/home/node`). */
+  homeDir?: string;
+  /** Override entrypoint path checked for `brain.snapshot-hold` support (tests only). */
+  entrypointPath?: string;
+  /** Override gate wait seconds (tests only; production always uses `SNAPSHOT_GATE_WAIT_SECONDS` = 12). */
+  gateWaitSeconds?: number;
+  /** Skip system-layer root deletes (`/etc/machine-id`, `/var/log`, `/root`, `/tmp`) — tests only. */
+  skipSystemLayer?: boolean;
+  /** Explicit repo directories under `homeDir` to scrub; omitted discovers `$HOME/Projects/*` with `.git`. */
+  repoDirs?: readonly string[];
+};
+
+export type ParsedScrubOutput = {
+  gateOk: boolean;
+  commitSha: string | null;
+  lockfileFingerprint: string | null;
+  branch: string | null;
+  leanPrimary: boolean;
+  reason: string | null;
+};
+
+/** Single-quote one shell argument safely. */
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Generates the POSIX `sh` scrub script for a temporary snapshot fork.
+ * Production callers pass no overrides (defaults: `/home/node`,
+ * `/usr/local/bin/ade-entrypoint.sh`, 12 s gate wait, full system layer scrub).
+ */
+export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): string {
+  const homeDir = options.homeDir ?? "/home/node";
+  const entrypointPath = options.entrypointPath ?? "/usr/local/bin/ade-entrypoint.sh";
+  const gateWaitSeconds = options.gateWaitSeconds ?? SNAPSHOT_GATE_WAIT_SECONDS;
+  const skipSystem = options.skipSystemLayer === true;
+  const lockfilesList = SNAPSHOT_LOCKFILE_NAMES.join(" ");
+  const explicitRepos = (options.repoDirs ?? []).filter((dir) => dir.startsWith(`${homeDir}/`) && !dir.includes(".."));
+
+  const lines: string[] = [
+    "#!/bin/sh",
+    "# DAEX per-repo snapshot scrub. Runs ONLY on a temporary fork (never the live computer).",
+    "# Strict allow-list: keep only scrubbed repo checkouts (with node_modules) and rebuildable caches.",
+    "set -u",
+    `H=${shellQuote(homeDir)}`,
+    'A="$H/.ade"',
+    `HOLD=${shellQuote(SNAPSHOT_HOLD_MARKER)}`,
+    `ENTRYPOINT=${shellQuote(entrypointPath)}`,
+    `GATE_WAIT=${Math.max(0, Math.floor(gateWaitSeconds))}`,
+    'say() { echo "scrub: $*"; }',
+    "",
+    "# Pre-flight: require an image whose entrypoint supports brain.snapshot-hold so we never",
+    "# risk brain.paused's 120-minute auto-delete timer or a mid-scrub brain restart.",
+    'if [ ! -f "$ENTRYPOINT" ] || ! grep -q "brain\\.snapshot-hold" "$ENTRYPOINT" 2>/dev/null; then',
+    '  say "ABORT: image entrypoint lacks brain.snapshot-hold support"',
+    "  exit 4",
+    "fi",
+    "",
+    "# Discover repos to scrub (strictly under $H).",
+  ];
+
+  if (explicitRepos.length > 0) {
+    lines.push(`set -- ${explicitRepos.map(shellQuote).join(" ")}`);
+  } else {
+    lines.push(
+      'set --',
+      'for cand in "$H"/Projects/*; do',
+      '  [ -d "$cand/.git" ] && set -- "$@" "$cand"',
+      "done",
+    );
+  }
+
+  lines.push(
+    'if [ "$#" -eq 0 ]; then',
+    '  say "ABORT: no git repository found under $H/Projects"',
+    "  exit 5",
+    "fi",
+    "",
+    "# 0. Quiesce the brain under brain.snapshot-hold (never moved or removed during scrub).",
+    'mkdir -p "$A"',
+    'touch "$A/$HOLD"',
+    'chown node:node "$A/$HOLD" 2>/dev/null || true',
+    ...(skipSystem
+      ? []
+      : [
+          "for p in $(pgrep -f -- '[-]-role cto serve' 2>/dev/null || true); do kill -TERM \"$p\" 2>/dev/null || true; done",
+          "i=0; while pgrep -f -- '[-]-role cto serve' >/dev/null 2>&1 && [ $i -lt 20 ]; do sleep 0.5; i=$((i+1)); done",
+          "for p in $(pgrep -f -- '[-]-role cto serve' 2>/dev/null || true); do kill -KILL \"$p\" 2>/dev/null || true; done",
+          "for p in $(pgrep -u node 2>/dev/null || true); do",
+          '  [ "$p" = "$$" ] && continue',
+          '  c=$(tr \'\\0\' \' \' < "/proc/$p/cmdline" 2>/dev/null || true)',
+          '  case "$c" in *ade-entrypoint.sh*|*"sleep "[0-9]*|*scrub*) continue;; esac',
+          '  kill -KILL "$p" 2>/dev/null && say "killed $p $c"',
+          "done",
+          "sleep 1",
+        ]),
+    "",
+    "# 1. Repos: identity-free, clean checkout at origin/<default>, node_modules preserved.",
+    "META_SHA=''",
+    "META_LOCK=''",
+    "META_BRANCH=''",
+    "META_LEAN='false'",
+    'for R in "$@"; do',
+    '  [ -d "$R/.git" ] || { say "no repo $R"; continue; }',
+    "  g() { GIT_NO_LAZY_FETCH=1 git -C \"$R\" -c safe.directory='*' \"$@\"; }",
+    "  # Harvest node_modules from a lane worktree into the primary repo before removing .ade/",
+    "  # so Lane 3 lean-primary launches keep installed dependencies in the snapshot.",
+    '  if [ ! -d "$R/node_modules" ]; then',
+    '    for wt_nm in "$R"/.ade/worktrees/*/node_modules "$R"/.daex/worktrees/*/node_modules; do',
+    '      if [ -d "$wt_nm" ]; then',
+    '        mv "$wt_nm" "$R/node_modules" 2>/dev/null || true',
+    "        break",
+    "      fi",
+    "    done",
+    "  fi",
+    '  rm -rf "$R/.ade"',
+    '  rm -rf "$R/.daex/worktrees" "$R/.daex/attachments" "$R/.daex/local.yaml" "$R/.daex/sync-site-id" "$R/.daex"/*.db "$R/.daex"/*.db-* 2>/dev/null || true',
+    "  g worktree prune 2>/dev/null || true",
+    '  find "$R" -type d -name node_modules -prune -exec sh -c \'for d; do rm -rf "$d/.cache"; done\' _ {} + 2>/dev/null || true',
+    "  DEF=$(g symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##')",
+    '  [ -n "$DEF" ] || DEF=$(g rev-parse --abbrev-ref HEAD 2>/dev/null || true)',
+    '  [ -n "$DEF" ] && [ "$DEF" != "HEAD" ] || DEF=main',
+    '  LEAN=$(g config --local --get daex.leanPrimary 2>/dev/null || true)',
+    '  if [ "$LEAN" = "true" ]; then',
+    "    g clean -ffdxq -e node_modules 2>/dev/null || true",
+    '    if g rev-parse --verify --quiet "refs/remotes/origin/$DEF^{commit}" >/dev/null 2>&1; then',
+    '      TARGET=$(g rev-parse "refs/remotes/origin/$DEF")',
+    '      g update-ref "refs/heads/$DEF" "$TARGET"',
+    '      g symbolic-ref HEAD "refs/heads/$DEF"',
+    "    fi",
+    "    g read-tree --reset HEAD",
+    "    # Keep top-level files and .daex/ on disk; mark everything deeper skip-worktree.",
+    "    g ls-files -z | tr '\\0' '\\n' | awk 'index($0, \"/\") > 0 && $0 !~ /^\\.(daex|ade)\\//' | tr '\\n' '\\0' | g update-index -z --skip-worktree --stdin 2>/dev/null || true",
+    "    g checkout-index --all --force",
+    "    g clean -ffdxq -e node_modules 2>/dev/null || true",
+    "    g config --local daex.leanPrimary true",
+    "  else",
+    "    g reset -q --hard",
+    "    g clean -ffdxq -e node_modules",
+    '    g checkout -q "$DEF" 2>/dev/null || g checkout -q -B "$DEF" "origin/$DEF" 2>/dev/null || true',
+    '    if g rev-parse --verify --quiet "refs/remotes/origin/$DEF^{commit}" >/dev/null 2>&1; then',
+    '      g reset -q --hard "origin/$DEF"',
+    "    fi",
+    "    g clean -ffdxq -e node_modules",
+    "  fi",
+    '  for b in $(g for-each-ref --format=\'%(refname:short)\' refs/heads 2>/dev/null || true); do',
+    '    [ "$b" = "$DEF" ] || g branch -q -D "$b" 2>/dev/null || true',
+    "  done",
+    '  for r in $(g remote 2>/dev/null || true); do',
+    '    [ "$r" = origin ] || g remote remove "$r" 2>/dev/null || true',
+    "  done",
+    "  URL=$(g remote get-url origin 2>/dev/null | sed -E 's#^(https?://)[^@/]+@#\\1#')",
+    '  [ -n "$URL" ] && g remote set-url origin "$URL" 2>/dev/null || true',
+    "  for k in $(g config --local --name-only --list 2>/dev/null | grep -Ei '^(credential\\.|http\\..*extraheader|url\\..*insteadof|user\\.|include\\.|includeif\\.|core\\.hookspath|core\\.sshcommand|gpg\\.|commit\\.gpgsign)' | sort -u); do",
+    '    g config --local --unset-all "$k" 2>/dev/null || true',
+    "  done",
+    '  find "$R/.git/hooks" -type f ! -name \'*.sample\' -delete 2>/dev/null || true',
+    '  rm -f "$R/.git/FETCH_HEAD" "$R/.git/ORIG_HEAD" "$R/.git/COMMIT_EDITMSG" "$R/.git/gc.log"',
+    '  rm -rf "$R/.git/ade" "$R/.git/daex" "$R/.git/logs/refs/stash"',
+    "  g stash clear 2>/dev/null || true",
+    "  g reflog expire --expire=now --all 2>/dev/null || true",
+    "  g gc -q --prune=now 2>/dev/null || true",
+    '  if [ -z "$META_SHA" ]; then',
+    '    META_SHA=$(g rev-parse HEAD 2>/dev/null || true)',
+    '    META_BRANCH="$DEF"',
+    '    META_LEAN=$([ "$LEAN" = "true" ] && echo true || echo false)',
+    "    LOCK_INPUT=''",
+    `    for lf in ${lockfilesList}; do`,
+    '      if [ -f "$R/$lf" ]; then',
+    '        h=$(sha256sum "$R/$lf" 2>/dev/null | awk \'{print $1}\' || shasum -a 256 "$R/$lf" 2>/dev/null | awk \'{print $1}\')',
+    '        LOCK_INPUT="${LOCK_INPUT}${lf}:${h};"',
+    "      fi",
+    "    done",
+    '    if [ -n "$LOCK_INPUT" ]; then',
+    '      META_LOCK=$(printf "%s" "$LOCK_INPUT" | (sha256sum 2>/dev/null || shasum -a 256) | awk \'{print $1}\')',
+    "    fi",
+    "  fi",
+    ...(skipSystem ? [] : ['  chown -R node:node "$R" 2>/dev/null || true']),
+    '  say "repo $R at $(g rev-parse --short HEAD 2>/dev/null || echo unknown) on $DEF"',
+    "done",
+    "",
+    "# 2. Strict allow-list on $H: keep ONLY scrubbed repos + rebuildable package caches.",
+    "# Everything else (~/.ade/* except brain.snapshot-hold, gh/claude/codex/opencode/ssh/gitconfig/npmrc/history) is deleted.",
+    'K="$H/.snapkeep.$$"; mkdir -p "$K"',
+    'keep() { [ -e "$1" ] || return 0; rel=${1#"$H/"}; mkdir -p "$K/$(dirname "$rel")"; mv "$1" "$K/$rel"; }',
+    'for R in "$@"; do keep "$R"; done',
+    "for c in .npm/_cacache .cache/node-gyp .cache/ms-playwright .cache/puppeteer .cache/Cypress .cache/pip .cache/yarn .cache/electron \\",
+    '         .local/share/pnpm .bun/install/cache .cargo/registry .rustup; do keep "$H/$c"; done',
+    "# brain.snapshot-hold NEVER moves: the entrypoint polls it and stays quiet while it exists.",
+    'find "$A" -mindepth 1 -maxdepth 1 ! -name "$HOLD" -exec rm -rf {} +',
+    'find "$H" -mindepth 1 -maxdepth 1 ! -path "$K" ! -path "$A" -exec rm -rf {} +',
+    '(cd "$K" && tar cf - .) | (cd "$H" && tar xpf -) 2>/dev/null || cp -a "$K/." "$H/"',
+    'rm -rf "$K"',
+    ...(skipSystem ? [] : ['chown -R node:node "$H" 2>/dev/null || true']),
+    "",
+    "# 3. System layer scrub.",
+    ...(skipSystem
+      ? ['say "system layer skipped (test mode)"']
+      : [
+          "rm -f /etc/machine-id /var/lib/dbus/machine-id",
+          "rm -rf /tmp/* /tmp/.[!.]* /var/tmp/* /var/tmp/.[!.]* /dev/shm/* 2>/dev/null || true",
+          "rm -rf /root/* /root/.[!.]* 2>/dev/null || true",
+          "find /var/log -type f -exec truncate -s0 {} + 2>/dev/null || true",
+          "rm -rf /var/cache/ade/tools/*/.*auth* 2>/dev/null || true",
+        ]),
+    "sync",
+    "",
+    "# 4. Mandatory clean-room verification gate: wait past entrypoint poll & brain start, then verify.",
+    'sleep "$GATE_WAIT"',
+    'left=$(ls -A "$A" 2>/dev/null || true)',
+    ...(skipSystem ? ['procs=""'] : ['procs=$(pgrep -fa -- \'[-]-role cto serve\' 2>/dev/null || true)']),
+    "leak=''",
+    'for f in .gitconfig .git-credentials .npmrc .ssh .config .claude .codex .opencode .aws .netrc .env; do',
+    '  [ -e "$H/$f" ] && leak="${leak}home/$f "',
+    "done",
+    ...(skipSystem
+      ? []
+      : [
+          '[ -e /etc/machine-id ] && leak="${leak}etc/machine-id "',
+          '[ -e /var/lib/dbus/machine-id ] && leak="${leak}dbus/machine-id "',
+        ]),
+    'for R in "$@"; do',
+    '  [ -d "$R/.git" ] || continue',
+    '  if [ -e "$R/.ade" ]; then leak="${leak}repo/.ade "; fi',
+    '  envleaks=$(GIT_NO_LAZY_FETCH=1 git -C "$R" -c safe.directory=\'*\' ls-files --others --ignored --exclude-standard 2>/dev/null | grep -E \'(^|/)\\.env($|\\.)\' | head -n 1 || true)',
+    '  [ -n "$envleaks" ] && leak="${leak}repo/$envleaks "',
+    "done",
+    'if [ "$left" != "$HOLD" ] || [ -n "$procs" ] || [ -n "$leak" ]; then',
+    '  say "GATE FAILED: ade=[$left] brain=[$procs] leak=[$leak]"',
+    "  exit 3",
+    "fi",
+    'say "meta sha=$META_SHA lockfile=$META_LOCK branch=$META_BRANCH lean=$META_LEAN"',
+    `say "gate ok: ~/.ade holds only ${SNAPSHOT_HOLD_MARKER}, no brain running"`,
+    'say "done"',
+  );
+
+  return lines.join("\n");
+}
+
+/** Parses stdout/exitCode from a scrub exec run and verifies the clean-room gate passed. */
+export function parseSnapshotScrubResult(result: { exitCode: number; stdout: string; stderr: string }): ParsedScrubOutput {
+  const stdout = result.stdout ?? "";
+  const gateOk = result.exitCode === 0 && stdout.includes(SNAPSHOT_GATE_OK_MARKER);
+  const metaMatch = /^scrub: meta sha=([^\s]*) lockfile=([^\s]*) branch=([^\s]*) lean=(true|false)/m.exec(stdout);
+  const sha = metaMatch?.[1] && /^[0-9a-f]{7,64}$/i.test(metaMatch[1]) ? metaMatch[1].toLowerCase() : null;
+  const lockfile = metaMatch?.[2] && /^[0-9a-f]{64}$/i.test(metaMatch[2]) ? metaMatch[2].toLowerCase() : null;
+  const branch = metaMatch?.[3]?.trim() || null;
+  const leanPrimary = metaMatch?.[4] === "true";
+
+  let reason: string | null = null;
+  if (!gateOk) {
+    const failedLine = stdout
+      .split("\n")
+      .map((line) => line.trim())
+      .find((line) => line.startsWith("scrub: GATE FAILED:") || line.startsWith("scrub: ABORT:"));
+    reason = failedLine
+      ? failedLine.slice("scrub: ".length).slice(0, 240)
+      : `Scrub exited with code ${result.exitCode}${result.stderr.trim() ? `: ${result.stderr.trim().slice(0, 180)}` : ""}`;
+  }
+  return { gateOk, commitSha: sha, lockfileFingerprint: lockfile, branch, leanPrimary, reason };
+}

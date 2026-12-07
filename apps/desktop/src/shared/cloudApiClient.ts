@@ -150,6 +150,8 @@ import {
   type CloudSponsoredHideRequest,
   type CloudSponsoredState,
   type CloudPhoneState,
+  type CloudRepoSnapshotList,
+  type CloudRepoSnapshotRefreshRequest,
 } from "../../../account-directory/src/cloud/contract";
 import { BRAND } from "./brand";
 import { markExpected } from "./expectedError";
@@ -961,6 +963,18 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
         body: { watches } satisfies CloudPrWakesRequest,
         headers: { [CLOUD_INSTANCE_HEADER]: instanceId },
         timeoutMs: Math.max(1, Math.min(timeoutMs, options.timeoutMs ?? Infinity)),
+      })),
+    /** Lists the account's warm per-repo snapshots (`GET /cloud/snapshots`). Null from an older server. */
+    listRepoSnapshots: () =>
+      orNullOn404(() => request<CloudRepoSnapshotList>("GET", CLOUD_PATHS.snapshots)),
+    /** Deletes one account-owned per-repo snapshot (`DELETE /cloud/snapshots/:id`). */
+    deleteRepoSnapshot: (snapshotId: string) =>
+      request<{ deleted: true; id: string }>("DELETE", `${CLOUD_PATHS.snapshots}/${encodeURIComponent(snapshotId)}`),
+    /** Requests a background refresh of the repo snapshot from a live cloud computer after delta drift. */
+    refreshRepoSnapshot: (body: CloudRepoSnapshotRefreshRequest) =>
+      orNullOn404(() => request<{ queued: boolean; snapshotId?: string; jobId?: string; reason?: string }>("POST", `${CLOUD_PATHS.snapshots}/refresh`, {
+        body,
+        headers: { [CLOUD_INSTANCE_HEADER]: body.instanceId },
       })),
   };
 }

@@ -261,6 +261,8 @@ WORKDIR /home/node
 # its first use, so nothing needs restoring (no post-image-update hook).
 # ADE_TOOLS_PREFETCH=used: the brain fetches at startup only the agents this
 # computer ran, never every agent whose sign-in was copied here.
+# npm_config_cache lives under /home/node/.npm/_cacache so it survives ade@N
+# template updates and is naturally preserved by the per-repo snapshot scrub allow-list.
 ENV ADE_HOME=/home/node/.ade \
     ADE_RUNTIME_ROOT=/opt/ade/runtime/linux-x64 \
     ADE_RUNTIME_NODE_MODULES=/opt/ade/runtime/linux-x64/node_modules \
@@ -269,7 +271,7 @@ ENV ADE_HOME=/home/node/.ade \
     ADE_SYSTEM_CACHE_ROOT=/var/cache/ade \
     ADE_SYSTEM_CACHE_BUDGET_BYTES=7000000000 \
     ADE_TOOLS_PREFETCH=used \
-    npm_config_cache=/var/cache/ade/npm \
+    npm_config_cache=/home/node/.npm/_cacache \
     PIP_CACHE_DIR=/var/cache/ade/pip \
     YARN_CACHE_FOLDER=/var/cache/ade/yarn \
     UV_CACHE_DIR=/var/cache/ade/uv \

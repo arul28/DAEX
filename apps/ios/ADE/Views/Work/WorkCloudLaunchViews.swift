@@ -586,7 +586,14 @@ struct WorkCloudLaunchSetupCard: View {
         .padding(.top, 12)
         .padding(.bottom, 4)
       VStack(alignment: .leading, spacing: 0) {
-        stepLine("cloud", "Start computer", steps.computer, detail: record?.state == "needs_approval" ? "Waiting for you" : nil)
+        stepLine(
+          "cloud",
+          "Start computer",
+          steps.computer,
+          detail: record?.state == "needs_approval"
+            ? "Waiting for you"
+            : (record?.snapshot?.used == true ? "Warm snapshot" : nil)
+        )
         // A Mac waits for a free one, then starts: the server's sentence while it does.
         if record?.state == "making", record?.os == "mac", let message = nonEmptyTrimmed(record?.mac?.message) {
           Text(message)
@@ -628,6 +635,19 @@ struct WorkCloudLaunchSetupCard: View {
           WorkChatLaunchHairline()
           stepLine("sparkles", "Start agent", steps.send)
         }
+      }
+      if !entry.failed, !entry.cancelled, record?.snapshot?.showsFirstLaunchNotice == true {
+        HStack(alignment: .top, spacing: 6) {
+          Image(systemName: "bolt.fill")
+            .font(.caption2)
+            .foregroundStyle(ADEColor.textMuted)
+            .padding(.top, 2)
+          Text(cloudFirstLaunchSnapshotNotice)
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.top, 8)
       }
       if let note {
         Text(note)

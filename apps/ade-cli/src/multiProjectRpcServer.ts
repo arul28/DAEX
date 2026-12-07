@@ -2037,7 +2037,15 @@ type HoldCloudWork = <T>(reason: string, ttlMs: number, run: () => Promise<T>) =
  * computer's busy list sees such a clone, so it is held while it runs; the
  * hold wraps only a real clone. `partialClone`: see `CloneRepositoryOptions`.
  */
-function machineCloneIntoFolder(holdCloudWork: HoldCloudWork | null, partialClone = false, onCloned?: () => void) {
+function machineCloneIntoFolder(
+  holdCloudWork: HoldCloudWork | null,
+  partialClone = false,
+  onCloned?: () => void,
+  snapshotOptions?: {
+    snapshotSync?: { commitSha?: string | null; lockfileFingerprint?: string | null } | null;
+    onSnapshotSync?: (result: import("../../desktop/src/main/services/projects/cloudPartialClone").SnapshotDeltaSyncResult) => void;
+  },
+) {
   const whileFirstCloneHeld = async <T>(run: () => Promise<T>): Promise<T> => {
     const result = await (holdCloudWork ? holdCloudWork("first_clone", 30 * 60_000, run) : run());
     onCloned?.();
@@ -2049,6 +2057,8 @@ function machineCloneIntoFolder(holdCloudWork: HoldCloudWork | null, partialClon
       beforeClone,
       wrapClone: whileFirstCloneHeld,
       partialClone,
+      ...(snapshotOptions?.snapshotSync ? { snapshotSync: snapshotOptions.snapshotSync } : {}),
+      ...(snapshotOptions?.onSnapshotSync ? { onSnapshotSync: snapshotOptions.onSnapshotSync } : {}),
     });
 }
 
@@ -2064,15 +2074,22 @@ export async function setUpRepositoryOnThisMachine(
   projectRegistry: ProjectRegistry,
   originUrl: string,
   holdCloudWork: HoldCloudWork | null,
-  options: { partialClone?: boolean } = {},
-): Promise<ProjectRecord & { freshClone: boolean }> {
+  options: {
+    partialClone?: boolean;
+    snapshotSync?: { commitSha?: string | null; lockfileFingerprint?: string | null } | null;
+  } = {},
+): Promise<ProjectRecord & { freshClone: boolean; snapshotSync?: import("../../desktop/src/main/services/projects/cloudPartialClone").SnapshotDeltaSyncResult | null }> {
   let freshClone = false;
+  let snapshotSyncResult: import("../../desktop/src/main/services/projects/cloudPartialClone").SnapshotDeltaSyncResult | null = null;
   const record = await cloneRepositoryForRemoteAgent(
     projectRegistry,
     originUrl,
-    machineCloneIntoFolder(holdCloudWork, options.partialClone === true, () => { freshClone = true; }),
+    machineCloneIntoFolder(holdCloudWork, options.partialClone === true, () => { freshClone = true; }, {
+      snapshotSync: options.snapshotSync ?? null,
+      onSnapshotSync: (delta) => { snapshotSyncResult = delta; },
+    }),
   );
-  return { ...record, freshClone };
+  return { ...record, freshClone, ...(snapshotSyncResult ? { snapshotSync: snapshotSyncResult } : {}) };
 }
 
 function readEventCategory(value: unknown): RuntimeEventCategory | null {

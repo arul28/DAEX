@@ -3,7 +3,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { materializePrimaryPaths, revealLeanPrimaryWork } from "./cloudPartialClone";
+import {
+  computeRepoLockfileFingerprint,
+  isPureJsInstallCommand,
+  materializePrimaryPaths,
+  revealLeanPrimaryWork,
+  seedWorktreeNodeModulesFromSnapshot,
+  wasWorktreeSeededFromSnapshot,
+} from "./cloudPartialClone";
 import { createProjectScaffoldService } from "./projectScaffoldService";
 
 // A DAEX Cloud lane's clone checks files out once, in the lane's worktree.
@@ -96,5 +103,110 @@ describe.skipIf(process.platform === "win32")("a DAEX Cloud lane's clone", () =>
     await materializePrimaryPaths(rootPath, ["."], logger);
     expect(fs.readFileSync(path.join(rootPath, "apps/web/index.js"), "utf8")).toBe("export const changed = 1;\n");
     expect(git(rootPath, "status", "--porcelain", "--untracked-files=no")).toBe("M apps/web/index.js");
+  }, 60_000);
+
+  it("runs fast delta catch-up on a snapshot-born lean checkout, seeds node_modules, and falls back on corrupt repo", async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-snap-delta-")));
+    roots.push(root);
+    const src = path.join(root, "src");
+    fs.mkdirSync(path.join(src, "src"), { recursive: true });
+    git(src, "init", "-q", "-b", "main");
+    git(src, "config", "user.email", "t@example.com");
+    git(src, "config", "user.name", "T");
+    git(src, "config", "commit.gpgsign", "false");
+    fs.writeFileSync(path.join(src, "package.json"), '{"name":"demo","version":"1.0.0"}\n');
+    fs.writeFileSync(path.join(src, "package-lock.json"), '{"lockfileVersion":3,"v":1}\n');
+    fs.writeFileSync(path.join(src, "OBSOLETE.txt"), "will be deleted\n");
+    fs.writeFileSync(path.join(src, "src/app.ts"), "export const v = 1;\n");
+    git(src, "add", "-A");
+    git(src, "commit", "-qm", "v1");
+    git(src, "config", "uploadpack.allowFilter", "true");
+    git(src, "config", "uploadpack.allowAnySHA1InWant", "true");
+
+    Object.assign(process.env, {
+      GIT_CONFIG_COUNT: "2",
+      GIT_CONFIG_KEY_0: `url.file://${src}.insteadOf`,
+      GIT_CONFIG_VALUE_0: "https://github.com/o/demo.git",
+      GIT_CONFIG_KEY_1: "protocol.file.allow",
+      GIT_CONFIG_VALUE_1: "always",
+      ADE_CLOUD_INSTANCE_ID: "snapinst01",
+      ADE_HOME: path.join(root, "home/.ade"),
+    });
+    fs.mkdirSync(path.join(root, "home/.ade/bin"), { recursive: true });
+    fs.writeFileSync(path.join(root, "home/.ade/bin/ade"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+    const service = createProjectScaffoldService({ logger, githubService: { getGitTransportTokenOrThrowAsync: async () => { throw new Error("none"); } } as never });
+    const projectsDir = path.join(root, "Projects");
+    const { rootPath } = await service.cloneRepository({ url: "https://github.com/o/demo.git", parentDir: projectsDir }, { partialClone: true });
+
+    // Simulate scrubbed snapshot state: no .ade/, no credential helper, harvested node_modules/.
+    const bakedSha = git(rootPath, "rev-parse", "HEAD");
+    const bakedLock = computeRepoLockfileFingerprint(rootPath);
+    expect(bakedLock).toMatch(/^[0-9a-f]{64}$/);
+    fs.rmSync(path.join(rootPath, ".ade"), { recursive: true, force: true });
+    git(rootPath, "config", "--local", "--unset-all", "credential.https://github.com.helper");
+    fs.mkdirSync(path.join(rootPath, "node_modules", "pkg"), { recursive: true });
+    fs.writeFileSync(path.join(rootPath, "node_modules", "pkg", "index.js"), "module.exports = 'warm';\n");
+
+    // Advance upstream remote by 2 commits (including deleting OBSOLETE.txt and updating package-lock.json).
+    fs.rmSync(path.join(src, "OBSOLETE.txt"));
+    fs.writeFileSync(path.join(src, "src/app.ts"), "export const v = 2;\n");
+    git(src, "add", "-A");
+    git(src, "commit", "-qm", "v2");
+    fs.writeFileSync(path.join(src, "package-lock.json"), '{"lockfileVersion":3,"v":2}\n');
+    git(src, "add", "-A");
+    git(src, "commit", "-qm", "v3");
+    const latestSha = git(src, "rev-parse", "HEAD");
+
+    let synced: Awaited<ReturnType<typeof import("./cloudPartialClone").syncSnapshotCheckout>> | null = null;
+    await service.cloneRepository(
+      { url: "https://github.com/o/demo.git", parentDir: projectsDir },
+      {
+        reuseExistingCheckout: true,
+        partialClone: true,
+        snapshotSync: { commitSha: bakedSha, lockfileFingerprint: bakedLock },
+        onSnapshotSync: (delta) => { synced = delta; },
+      },
+    );
+
+    expect(synced?.ok).toBe(true);
+    expect(synced?.commitSha).toBe(latestSha);
+    expect(synced?.commitsBehind).toBe(2);
+    expect(synced?.lockfileChanged).toBe(true);
+    expect(synced?.leanPrimary).toBe(true);
+    expect(fs.existsSync(path.join(rootPath, "OBSOLETE.txt"))).toBe(false);
+    expect(fs.existsSync(path.join(rootPath, ".ade"))).toBe(true);
+    expect(fs.existsSync(path.join(rootPath, "node_modules", "pkg", "index.js"))).toBe(true);
+    expect(git(rootPath, "config", "--local", "--get-all", "credential.https://github.com.helper")).toContain("git credential");
+    expect(git(rootPath, "status", "--porcelain", "--untracked-files=no")).toBe("");
+
+    // Seeding node_modules into a lane worktree moves it in O(1) and marks worktree seeded.
+    const worktree = path.join(root, "lane-wt");
+    git(rootPath, "worktree", "add", "-q", "-b", "ade/snap-lane", worktree, "origin/main");
+    expect(seedWorktreeNodeModulesFromSnapshot(rootPath, worktree, logger)).toBe(true);
+    expect(wasWorktreeSeededFromSnapshot(worktree)).toBe(true);
+    expect(fs.readFileSync(path.join(worktree, "node_modules", "pkg", "index.js"), "utf8")).toBe("module.exports = 'warm';\n");
+
+    // Pure JS install detector matches plain installs and rejects custom scripts/filters.
+    expect(isPureJsInstallCommand(["npm", "ci"])).toBe(true);
+    expect(isPureJsInstallCommand(["pnpm", "install", "--frozen-lockfile"])).toBe(true);
+    expect(isPureJsInstallCommand(["yarn"])).toBe(true);
+    expect(isPureJsInstallCommand(["npm", "run", "build"])).toBe(false);
+    expect(isPureJsInstallCommand(["pnpm", "--filter", "web", "install"])).toBe(false);
+
+    // Corrupt snapshot directory falls back transparently to a clean fresh clone.
+    fs.rmSync(path.join(rootPath, ".git", "index"), { force: true });
+    let syncedCorrupt = false;
+    await service.cloneRepository(
+      { url: "https://github.com/o/demo.git", parentDir: projectsDir },
+      {
+        reuseExistingCheckout: true,
+        partialClone: true,
+        snapshotSync: { commitSha: bakedSha, lockfileFingerprint: bakedLock },
+        onSnapshotSync: () => { syncedCorrupt = true; },
+      },
+    );
+    expect(syncedCorrupt).toBe(false);
+    expect(git(rootPath, "rev-parse", "HEAD")).toBe(latestSha);
   }, 60_000);
 });

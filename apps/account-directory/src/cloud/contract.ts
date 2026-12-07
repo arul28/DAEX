@@ -258,6 +258,8 @@ export const CLOUD_PATHS = {
   capsules: "/cloud/capsules",
   /** Lane backups saved at rest: the work of each lane that is not on GitHub yet (`laneBackups.ts`). */
   backups: "/cloud/backups",
+  /** Per-repo warm snapshots scoped strictly to the authenticated account (`repoSnapshots.ts`). */
+  snapshots: "/cloud/snapshots",
   /** Hosted PR proof media fallback when only the GitHub App token is available (`prProof.ts`). */
   prProof: "/cloud/pr-proof",
   /** Public unguessable read prefix for hosted PR proof media (`GET/HEAD /pr-proof/<id>.<ext>`). */
@@ -3078,6 +3080,89 @@ export type AccountSpendTotals = {
  * and SHA-256.
  */
 export const CLOUD_LAUNCH_ENV = { launchId: "ADE_LAUNCH_ID", join: "ADE_LAUNCH_JOIN" } as const;
+/** Env vars set by the server on a snapshot-born computer so its brain runs the fast delta path. */
+export const CLOUD_SNAPSHOT_ENV = {
+  used: "ADE_REPO_SNAPSHOT",
+  commitSha: "ADE_SNAPSHOT_COMMIT",
+  lockfileFingerprint: "ADE_SNAPSHOT_LOCKFILE_HASH",
+} as const;
+/** Lockfiles hashed (in fixed order) to compute a repo snapshot's lockfile fingerprint. */
+export const SNAPSHOT_LOCKFILE_NAMES = [
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
+  "uv.lock",
+  "Cargo.lock",
+  "poetry.lock",
+  "Gemfile.lock",
+  "go.sum",
+] as const;
+/** Metadata key written server-side on snapshot-born computers. */
+export const CLOUD_REPO_SNAPSHOT_METADATA = "ade_repo_snapshot";
+
+/**
+ * First-launch free-snapshot notice shown in cloud launch UIs when a repo has no warm
+ * snapshot yet and DAEX is saving one in the background for free. Never shown on a warm
+ * snapshot-born launch.
+ */
+export const CLOUD_FIRST_LAUNCH_SNAPSHOT_NOTICE =
+  `Next time in this repo will be much faster — ${BRAND.NAME} is saving a warm snapshot to your account for free.`;
+export const CLOUD_WARM_SNAPSHOT_LABEL = "Warm snapshot";
+
+export type CloudLaunchSnapshotInfo = {
+  /** True when this computer booted from an existing warm per-repo snapshot. */
+  used: boolean;
+  /** True when this repo/launch qualifies for automatic per-repo snapshot warming. */
+  eligible: boolean;
+  /** True when this cold first launch will save a warm snapshot in the background for free. */
+  buildQueued: boolean;
+};
+
+/** True ONLY on a cold eligible first launch (never on a warm snapshot-born launch). */
+export function shouldShowFirstLaunchSnapshotNotice(snapshot: CloudLaunchSnapshotInfo | null | undefined): boolean {
+  return Boolean(snapshot && !snapshot.used && snapshot.eligible && snapshot.buildQueued);
+}
+
+/** True when a cloud launch booted from an existing warm per-repo snapshot. */
+export function isWarmSnapshotLaunch(snapshot: CloudLaunchSnapshotInfo | null | undefined): boolean {
+  return Boolean(snapshot?.used);
+}
+
+export type CloudRepoSnapshotStatus = "building" | "saving" | "ready" | "failed" | "deleting";
+
+/** Account-scoped summary of a per-repo warm snapshot (`GET /cloud/snapshots`). Never exposes provider template names. */
+export type CloudRepoSnapshot = {
+  id: string;
+  repoOrigin: string;
+  setupKey: string;
+  instanceType: "default" | "vm";
+  region: string;
+  revision: number;
+  baseTemplateVersion: string;
+  channel: CloudUpdateChannel;
+  commitSha: string | null;
+  diskGb: number;
+  sizeBytes: number | null;
+  status: CloudRepoSnapshotStatus;
+  lastUsedAt: number;
+  createdAt: number;
+  updatedAt: number;
+};
+
+export type CloudRepoSnapshotList = { snapshots: CloudRepoSnapshot[] };
+
+/** Sent by a cloud computer's brain after delta catch-up detects lockfile or commit drift (`POST /cloud/snapshots/refresh`). */
+export type CloudRepoSnapshotRefreshRequest = {
+  instanceId: string;
+  repoOrigin: string;
+  setupKey?: string | null;
+  commitSha?: string | null;
+  lockfileFingerprint?: string | null;
+  commitsBehind?: number | null;
+  lockfileChanged?: boolean;
+};
 /**
  * The same two values for a computer that can't be given env: a server copy's
  * fork (`copies.ts`) gets them in this file under `$ADE_HOME`,
@@ -3408,6 +3493,12 @@ export type CloudLaunchRecord = {
    * from an older server.
    */
   mac?: CloudMacState | null;
+  /**
+   * Per-repo snapshot status for this launch: whether it booted from an existing
+   * warm snapshot (`used`) or is saving a warm snapshot in the background for free
+   * (`eligible` + `buildQueued`). Absent from older servers or non-repo launches.
+   */
+  snapshot?: CloudLaunchSnapshotInfo | null;
   createdAt: number;
   updatedAt: number;
   expiresAt: number;
@@ -3812,7 +3903,7 @@ export type CloudLaunchList = { launches: CloudLaunchSummary[] };
 export type CloudLaunchSummary = Pick<
   CloudLaunchRecord,
   "launchId" | "state" | "kind" | "projectOrigin" | "laneId" | "laneName" | "instanceId" | "approval" | "sessionId" | "error" | "createdAt" | "updatedAt"
-> & Pick<CloudLaunchRecord, "endNote" | "computerInUse" | "keptComputerId"> & {
+> & Pick<CloudLaunchRecord, "endNote" | "computerInUse" | "keptComputerId" | "snapshot"> & {
   /** The stage running now, or the last one (`CloudLaunchStage.id`). */
   stage: CloudLaunchStage | null;
   signIn: CloudLaunchSignIn | null;

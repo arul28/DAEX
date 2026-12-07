@@ -166,10 +166,12 @@ struct CloudLaunchRecord: Decodable, Equatable {
   let sizeId: String?
   /// Why the computer is bigger than the size the start asked for; nil when it isn't.
   let autoSize: CloudLaunchAutoSize?
+  /// Per-repo warm snapshot status from the account server (warm hit vs cold eligible first launch).
+  let snapshot: CloudLaunchSnapshotInfo?
 
   private enum CodingKeys: String, CodingKey {
     case launchId, state, kind, projectOrigin, laneId, laneName, instanceId, stages, sessionId, error, signIn, provider, modelId, request, approval, createdAt, endNote, computerInUse, keptComputerId
-    case os, mac, sizeId, autoSize
+    case os, mac, sizeId, autoSize, snapshot
   }
   private struct Approval: Decodable { let url: String? }
   private struct Request: Decodable {
@@ -214,6 +216,7 @@ struct CloudLaunchRecord: Decodable, Equatable {
     mac = os == "mac" ? c.lenient(CloudMacState.self, forKey: .mac) : nil
     sizeId = c.lenient(String.self, forKey: .sizeId).flatMap { nonEmptyTrimmed($0) }
     autoSize = c.lenient(CloudLaunchAutoSize.self, forKey: .autoSize)
+    snapshot = c.lenient(CloudLaunchSnapshotInfo.self, forKey: .snapshot)
   }
 
   /// Still on its way to a running chat.
@@ -233,6 +236,29 @@ struct CloudLaunchRecord: Decodable, Equatable {
     sessionId == nil && !["draft", "done", "failed", "cancelled", "retrying"].contains(state)
   }
 }
+
+/// Per-repo warm snapshot metadata on a cloud launch (`CloudLaunchSnapshotInfo` in contract.ts).
+struct CloudLaunchSnapshotInfo: Decodable, Equatable {
+  let used: Bool
+  let eligible: Bool
+  let buildQueued: Bool
+
+  /// True ONLY on a cold eligible first launch (never on a warm snapshot-born launch).
+  var showsFirstLaunchNotice: Bool { !used && eligible && buildQueued }
+
+  private enum CodingKeys: String, CodingKey { case used, eligible, buildQueued }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    used = c.lenient(Bool.self, forKey: .used) ?? false
+    eligible = c.lenient(Bool.self, forKey: .eligible) ?? false
+    buildQueued = c.lenient(Bool.self, forKey: .buildQueued) ?? false
+  }
+}
+
+/// First-launch free-snapshot notice (`CLOUD_FIRST_LAUNCH_SNAPSHOT_NOTICE` in contract.ts).
+let cloudFirstLaunchSnapshotNotice =
+  "Next time in this repo will be much faster — \(Brand.name) is saving a warm snapshot to your account for free."
 
 /// Why a launch's computer is bigger than the size it asked for
 /// (`CloudLaunchAutoSize` in contract.ts).

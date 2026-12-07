@@ -29,6 +29,7 @@ import { createAnswerOf, createInProgress, type CreateComputerExtras, type Creat
 import { handleMoveStart, routeMoves, type MoveRouteDeps } from "./moves";
 import { handleFreeStart, routeFrees } from "./frees";
 import { handleCopyStart, routeCopies, type CopyRouteDeps } from "./copies";
+import { enqueueRepoSnapshotBuild, markSnapshotMissing, routeRepoSnapshots, touchSnapshotUsedStatement } from "./repoSnapshots";
 import { relayCallerOf, serverGitCheck, type RelayEnv } from "./accountVault";
 import { routeAccountSignIns } from "./accountSignIns";
 import { routeAccountSecrets } from "./accountSecrets";
@@ -99,6 +100,8 @@ import {
   CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT,
   CLOUD_LAUNCH_FAILED_COMPUTER_KEPT,
   CLOUD_LAUNCH_CLEANUP_DELETE_REASON,
+  CLOUD_REPO_SNAPSHOT_METADATA,
+  CLOUD_SNAPSHOT_ENV,
 } from "./contract";
 import { commandWith, overPlanInForce, readPlanCleanupChoiceIds, readPlanCleanupPick, readResult, restingBackupState, unfreezeComputer } from "./planCleanup";
 import { deleteBackupsForLane, markRestedWithBackups, routeLaneBackups } from "./laneBackups";
@@ -1151,6 +1154,13 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   // A move carries the old computer's disk; a plain create starts at the smallest, or at its repository's setup disk.
   // A Mac's drive is its own fixed size (`CLOUD_MAC_SHAPE`), outside the plan's disk.
   let diskGb = size.type === "mac" ? size.diskMaxGb : setupStartDiskGb(size, extras.setupDiskGb);
+  const repoSnapshot = size.type !== "mac" && !isMove && extras.repoSnapshot && extras.repoSnapshot.diskGb <= size.diskMaxGb
+    ? extras.repoSnapshot
+    : null;
+  if (repoSnapshot && repoSnapshot.diskGb > diskGb) {
+    diskGb = repoSnapshot.diskGb;
+  }
+  let recordedTemplateVersion = repoSnapshot ? repoSnapshot.baseTemplateVersion : templateVersion;
   let moveFromInstanceId: string | null = null;
   let lane = laneFactsOf(metadata);
   // A `bot` launch's bot; otherwise only the legacy CTO-home marker (`botFactsOf`), which names no bot id of its own.
@@ -1176,7 +1186,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   }
   // The computer limit is checked in the reservation's own write (a move's count leaves its source out).
   const adPrice = adRates && firstProof ? { rates: adRates, proof: { chatId: firstProof.chatId, messageId: firstProof.messageId } } : null;
-  const reservation = await reserveComputer(env, account, { size, diskGb, moveFromInstanceId, name, requestId, templateVersion, channel, lane, bot, adPrice, now });
+  const reservation = await reserveComputer(env, account, { size, diskGb, moveFromInstanceId, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, adPrice, now });
   if (!reservation.ok) {
     if ("replay" in reservation) return await replayAndFinish(env, provider, userId, requestId, now) ?? { kind: "in_progress" };
     return refused(reservation.refusal ? refuse({ response: reservation.response, refusal: reservation.refusal }) : reservation.response);
@@ -1192,26 +1202,74 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   }
 
   try {
-    const instance = await provider.createInstance({
-      template: templateVersion,
-      name,
-      type: size.type,
-      resources: { cpu: size.cpu, memory: size.memoryGb, disk: diskGb },
-      ...(Object.keys(clientEnv).length ? { env: clientEnv } : {}),
-      metadata,
-      ...(publicPorts.length ? { publicPorts } : {}),
-    });
+    let usedSnapshot = Boolean(repoSnapshot);
+    let instance: CloudInstance;
+    if (repoSnapshot) {
+      const snapMetadata = { ...metadata, [CLOUD_REPO_SNAPSHOT_METADATA]: "1" };
+      try {
+        instance = await provider.createInstance({
+          template: repoSnapshot.snapshotName,
+          name,
+          type: size.type,
+          ...(repoSnapshot.region ? { region: repoSnapshot.region } : {}),
+          resources: { cpu: size.cpu, memory: size.memoryGb, disk: diskGb },
+          ...(Object.keys(clientEnv).length ? { env: clientEnv } : {}),
+          metadata: snapMetadata,
+          ...(publicPorts.length ? { publicPorts } : {}),
+        });
+      } catch (snapError) {
+        if (snapError instanceof CloudProviderError && (snapError.code === "not_found" || snapError.code === "invalid_request" || snapError.code === TRY_AGAIN_CODE)) {
+          logCloud("cloud.repo_snapshot_create_fallback", { userId, snapshotId: repoSnapshot.id, code: snapError.code });
+          if (snapError.code === "not_found") {
+            await markSnapshotMissing(env, repoSnapshot.id, now).catch(() => undefined);
+          }
+          usedSnapshot = false;
+          recordedTemplateVersion = templateVersion;
+          const fallbackEnv = { ...clientEnv };
+          delete fallbackEnv[CLOUD_SNAPSHOT_ENV.used];
+          delete fallbackEnv[CLOUD_SNAPSHOT_ENV.commitSha];
+          delete fallbackEnv[CLOUD_SNAPSHOT_ENV.lockfileFingerprint];
+          if (recordedTemplateVersion !== repoSnapshot.baseTemplateVersion) {
+            await env.DB.prepare("update cloud_computers set template_version = ? where instance_id = ?")
+              .bind(recordedTemplateVersion, reservation.pendingId).run().catch(() => undefined);
+          }
+          instance = await provider.createInstance({
+            template: templateVersion,
+            name,
+            type: size.type,
+            resources: { cpu: size.cpu, memory: size.memoryGb, disk: diskGb },
+            ...(Object.keys(fallbackEnv).length ? { env: fallbackEnv } : {}),
+            metadata,
+            ...(publicPorts.length ? { publicPorts } : {}),
+          });
+        } else {
+          throw snapError;
+        }
+      }
+    } else {
+      instance = await provider.createInstance({
+        template: templateVersion,
+        name,
+        type: size.type,
+        resources: { cpu: size.cpu, memory: size.memoryGb, disk: diskGb },
+        ...(Object.keys(clientEnv).length ? { env: clientEnv } : {}),
+        metadata,
+        ...(publicPorts.length ? { publicPorts } : {}),
+      });
+    }
     // Billed disk only once the provider made it (a move's source stays out while the move runs).
     // The adoption also ends the lane's row in "Lanes without a computer", in this one batch.
+    const adoptedAt = Date.now();
     await env.DB.batch([
-      ...adoptionStatements(env, { pendingId: reservation.pendingId, instance, machineKey: metadata.ade_machine_key ?? null, now: Date.now(), reason: "create" }),
+      ...adoptionStatements(env, { pendingId: reservation.pendingId, instance, machineKey: metadata.ade_machine_key ?? null, now: adoptedAt, reason: "create" }),
       diskDayStatement(env, account, now),
+      ...(usedSnapshot && repoSnapshot ? [touchSnapshotUsedStatement(env, repoSnapshot.id, adoptedAt)] : []),
       ...(extras.onMade?.(instance) ?? []),
     ]);
     // A block that landed while the provider made it (a launch mid-create), an outside agent's work, its first message.
     await finishMadeComputer(env, provider, userId, instance, Date.now(), { hadAdFirstProof: Boolean(adPrice && !reservation.adPriceTaken) });
     track({ action, tier: tierOf(size) });
-    return { kind: "made", instance, answer: withUpdateFacts(instance, { channel, template_version: templateVersion, update_state: null, updated_at: null, update_error: null, provider: size.type === "mac" ? "nomac" : null }, targets) };
+    return { kind: "made", instance, answer: withUpdateFacts(instance, { channel, template_version: recordedTemplateVersion, update_state: null, updated_at: null, update_error: null, provider: size.type === "mac" ? "nomac" : null }, targets) };
   } catch (error) {
     if (providerMadeNothing(error)) await releasePending(env, reservation.pendingId);
     if (error instanceof CloudProviderError && (error.code === "not_found" || error.code === "invalid_request")) {
@@ -2626,6 +2684,29 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
     computerLimitRefusal: async () => (await computerLimitCheck(env, await loadAccount(env, userId, ctx.now), ctx.now))?.response ?? null,
     onProgress: (record) => noteAutomationLaunchProgress(env, record, { now: ctx.now }),
     waitUntil: ctx.waitUntil,
+    onSnapshotReadyToBuild: async (args) => {
+      const computer = await ownedComputer(env, args.userId, args.instanceId);
+      if (!computer || isMacRow(computer)) return;
+      const targets = await readUpdateTargets(env);
+      const channel = computer.channel === "beta" ? "beta" : "stable";
+      const baseTemplateVersion = computer.template_version || channelTemplate(targets, channel);
+      if (!baseTemplateVersion) return;
+      await enqueueRepoSnapshotBuild(
+        env,
+        {
+          userId: args.userId,
+          sourceInstanceId: computer.instance_id,
+          repoOrigin: args.repoOrigin,
+          setupKey: args.setupKey,
+          instanceType: computer.type === "vm" ? "vm" : "default",
+          channel,
+          baseTemplateVersion,
+          diskGb: computer.disk_gb,
+          now: args.now,
+        },
+        { provider, jobDeps: moveDepsFor(env, provider, ctx), waitUntil: ctx.waitUntil },
+      );
+    },
     signInExtras: async () => {
       const account = await loadAccount(env, userId, ctx.now);
       const free = await freeModelsAccountState(env as GravityEnv, account, sponsoredRequester(request), ctx.now);
@@ -3066,6 +3147,16 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   if (path.startsWith(`${CLOUD_PATHS.capsules}/`)) return routeForkCapsules(request, path, env, caller.userId, now);
   // Lane backups: rows and R2 only, so a person gets their work back with no wake and no hours.
   if (path === CLOUD_PATHS.backups || path.startsWith(`${CLOUD_PATHS.backups}/`)) return routeLaneBackups(request, url, path, env, caller.userId, now);
+  // Per-repo warm snapshots: strictly scoped to the authenticated account.
+  if (path === CLOUD_PATHS.snapshots || path.startsWith(`${CLOUD_PATHS.snapshots}/`)) {
+    return providerCall(() => routeRepoSnapshots(request, path, env, caller.userId, {
+      provider,
+      now,
+      waitUntil,
+      jobDeps: moveDepsFor(env, provider, ctx),
+      activeTemplateFor: async (channel) => channelTemplate(await readUpdateTargets(env), channel),
+    }));
+  }
   const chatMessages = chatMessagesRouteOf(path);
   if (chatMessages) {
     return providerCall(() => routeChatMessages(request, env, caller.userId, chatMessages.machineKey, chatMessages.chatId, chatMessages.rest, {

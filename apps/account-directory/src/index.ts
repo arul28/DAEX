@@ -4,6 +4,7 @@ import { runCloudPrWakes } from "./cloud/prWakes";
 import { noteAutomationLaunchProgress, runCloudAutomations } from "./cloud/automations";
 import { handleInviteLookup, isInviteLookupRequest } from "./cloud/referrals";
 import { runCloudMinuteCron } from "./cloud/cron";
+import { sweepRepoSnapshots } from "./cloud/repoSnapshots";
 import { handlePublicPricing, isPublicPricingRequest } from "./cloud/adPrice";
 import { handlePublicPrProofRequest, isPublicPrProofRequest } from "./cloud/prProof";
 import { runAccountErasureRepeats } from "./accountErasure";
@@ -364,6 +365,11 @@ export default Sentry.withSentry(sentryOptions, {
         settle("cloud_idle_cleanup", async () => {
           const provider = createComputerProvider(env);
           if (provider) await runIdleCleanup(env, provider, Date.now(), (promise) => ctx.waitUntil(promise));
+        }),
+        // Per-repo warm snapshots: reap orphaned temporary forks, reconcile saving rows, and prune stale snapshots.
+        settle("cloud_repo_snapshots", async () => {
+          const provider = createComputerProvider(env);
+          if (provider) await sweepRepoSnapshots(env, provider, Date.now());
         }),
       ]);
     } catch (error) {

@@ -37,6 +37,7 @@ export async function runLaneEnvironmentSetup(
   const templateId = args.templateId?.trim() || null;
   if (!templateId) {
     if (!context.envInitConfig) {
+      deps.laneEnvironmentService.seedSnapshotWorktree?.(context.lane.worktreePath);
       const now = new Date().toISOString();
       return { laneId: args.laneId, steps: [], startedAt: now, completedAt: now, overallStatus: "completed" };
     }

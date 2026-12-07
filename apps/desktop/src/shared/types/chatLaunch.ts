@@ -4,7 +4,7 @@ import type { LaneJiraIssue } from "./jira";
 import type { LaneCreator, LaneGitHubIssue, LaneLinearIssue } from "./lanes";
 import type { LaneStart } from "../laneStart";
 import type { OpenProjectBinding } from "./core";
-import type { CLOUD_COMPUTER_LIMIT_CODE, CLOUD_OUTSIDE_AGENT_FREE_CODE, CloudComputerLimitDetail } from "../../../../account-directory/src/cloud/contract";
+import type { CLOUD_COMPUTER_LIMIT_CODE, CLOUD_OUTSIDE_AGENT_FREE_CODE, CloudComputerLimitDetail, CloudLaunchSnapshotInfo } from "../../../../account-directory/src/cloud/contract";
 
 /**
  * A chat (or CLI session) launched into a lane that does not exist yet.
@@ -157,6 +157,8 @@ export type ChatLaunchCloudState = {
   os?: "linux" | "mac";
   /** Why the computer is bigger than the size asked for, in plain words ("Medium: this repo's setup needed more than 4 GB before."). */
   sizeNote?: string | null;
+  /** Per-repo warm snapshot status from the account server (warm hit vs cold eligible first launch). */
+  snapshot?: CloudLaunchSnapshotInfo | null;
   /** The repository the lane clones, `github.com/owner/repo`: which project's views show this launch. */
   projectOrigin: string;
   /** The ADE Cloud computer, once the create answered. */

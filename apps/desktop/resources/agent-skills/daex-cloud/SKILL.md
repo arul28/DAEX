@@ -148,7 +148,9 @@ The cleanup, in order (reads wake nothing):
    computer (`state` awake, asleep, …) or `computer_deleted` (the lane and its
    chats stay; its next message makes a new computer on its branch).
 2. `daex cloud lanes git <lane> --json` and `daex cloud backups --json`: what is
-   not on GitHub yet.
+   not on GitHub yet. `daex cloud snapshots --text` lists warm per-repo snapshots
+   saved for free to speed up future cloud launches (`daex cloud snapshots delete <id>`
+   deletes one; running computers stay intact).
 3. Then one of these. Each shows the person a card in your chat:
    - `daex cloud lanes free <lane>`: keep it for later. DAEX pushes its work,
      removes its computer and keeps the lane and its chats; the lane gets a

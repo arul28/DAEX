@@ -19,6 +19,14 @@ import type {
 } from "../../../shared/types";
 import { laneSetupScriptIsConfigured } from "../../../shared/types";
 import { diskFullLine, LANE_SETUP_DISK_FULL_ERROR, laneSetupDiskFullError, laneSetupOutOfMemoryError } from "../../../shared/types/storage";
+import { CLOUD_SNAPSHOT_ENV } from "../../../../../account-directory/src/cloud/contract";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
+import {
+  computeRepoLockfileFingerprint,
+  isPureJsInstallCommand,
+  seedWorktreeNodeModulesFromSnapshot,
+  wasWorktreeSeededFromSnapshot,
+} from "../projects/cloudPartialClone";
 
 /** What a command's output keeps past its 10 MB start: the end, where a tool says why it stopped. */
 const OUTPUT_TAIL_CHARS = 64 * 1024;
@@ -774,6 +782,11 @@ export function createLaneEnvironmentService({
     return false;
   }
 
+  function seedSnapshotWorktree(worktreePath: string): boolean {
+    if (!isAdeCloudComputer() || process.env[CLOUD_SNAPSHOT_ENV.used] !== "1") return false;
+    return seedWorktreeNodeModulesFromSnapshot(projectRoot, worktreePath, logger);
+  }
+
   async function installDependencies(
     worktreePath: string,
     deps: LaneDependencyInstallConfig[],
@@ -782,9 +795,27 @@ export function createLaneEnvironmentService({
     laneId: string,
   ): Promise<{ failures: string[] }> {
     const failures: string[] = [];
+    seedSnapshotWorktree(worktreePath);
+    const snapshotLockHash = process.env[CLOUD_SNAPSHOT_ENV.used] === "1"
+      ? process.env[CLOUD_SNAPSHOT_ENV.lockfileFingerprint]?.trim() || null
+      : null;
+    const warmNodeModulesUpToDate = Boolean(
+      isAdeCloudComputer()
+      && snapshotLockHash
+      && wasWorktreeSeededFromSnapshot(worktreePath)
+      && computeRepoLockfileFingerprint(worktreePath) === snapshotLockHash,
+    );
     for (const dep of deps) {
       if (!dep.command[0]?.trim()) {
         failures.push("An install step has no command.");
+        continue;
+      }
+      const depCwd = (dep.cwd ?? ".").trim();
+      if (warmNodeModulesUpToDate && (depCwd === "" || depCwd === "." || depCwd === "./") && isPureJsInstallCommand(dep.command)) {
+        logger.info("lane_env_init.dependency_skipped_warm_snapshot", {
+          command: commandLabel(dep.command.join(" ")),
+          worktreePath,
+        });
         continue;
       }
       const cwd = resolveCheckedPath(worktreePath, dep.cwd ?? ".", logger, "lane_env_init.dependency_cwd_escape", { cwd: dep.cwd ?? ".", worktreePath });
@@ -1174,6 +1205,8 @@ export function createLaneEnvironmentService({
       }
 
       const laneVars = buildLaneVars(lane, overrides);
+      // On a snapshot-born cloud computer, move harvested primary node_modules into the lane worktree before any setup step runs.
+      seedSnapshotWorktree(lane.worktreePath);
 
       /**
        * The steps to announce and the work each one does, planned together so
@@ -1519,6 +1552,7 @@ export function createLaneEnvironmentService({
 
   return {
     ...service,
+    seedSnapshotWorktree,
     initLaneEnvironment: (
       lane: LaneSummary,
       config: LaneEnvInitConfig,

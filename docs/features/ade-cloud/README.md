@@ -77,7 +77,7 @@ Server (`apps/account-directory/src/cloud/`): `routes.ts`, `store.ts`,
 `chatMessages.ts`, `sessionCopies.ts`, `gitSummaries.ts`, `mentionSnapshots.ts`,
 `forkCapsules.ts`, `prProof.ts`,
 `projectOverview.ts`, `seal.ts`, `launches.ts`, `launchMessages.ts`,
-`launchFiles.ts`, `moves.ts`, `laneBackups.ts`, `computerDeleteAfter.ts`, `idleCleanup.ts`,
+`launchFiles.ts`, `moves.ts`, `laneBackups.ts`, `repoSnapshots.ts`, `repoSnapshotScrub.ts`, `computerDeleteAfter.ts`, `idleCleanup.ts`,
 `planCleanup.ts`, `updates.ts`, `computerStatus.ts`, `automations.ts`,
 `eventWakes.ts`, `limits.ts`, `integrations.ts`, `ctoCopy.ts`, `referrals.ts`,
 `freePlan.ts`, `safety.ts`, `blocks.ts`, `costReport.ts`, `gravity.ts`,
@@ -2497,3 +2497,45 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   sleeping cloud computer wake it the same way; a read does not.
 
 Both are use: they bill credits and restart the idle-cleanup clock.
+
+## Per-repo warm snapshots
+
+Linux cloud launches automatically save an account-scoped warm snapshot of each
+repository in the background for free (`repoSnapshots.ts`, `repoSnapshotScrub.ts`,
+migration `0106_cloud_repo_snapshots.sql`):
+
+- **Strict account isolation:** Snapshots are keyed strictly server-side by
+  `(user_id, repo_key, setup_fingerprint, instance_type, region)` with opaque
+  server-generated template names (`ade-rs-<hash>`). Clients never supply a
+  snapshot/template name on `POST /cloud/launches` or `POST /cloud/instances`.
+- **Zero-disruption background pipeline (`cloud_jobs`, `kind = "repo_snapshot"`):**
+  After an eligible cold Linux launch finishes (`state: "done"`), the server forks
+  the live computer, pauses the fork's brain under `$ADE_HOME/brain.snapshot-hold`
+  (never auto-deleted by `brain.paused`'s 120-minute timer; cleared once on a fresh
+  container/VM boot by `ade-entrypoint.sh`), runs an allow-list scrub that strips
+  all credentials, machine identity, `.ade/`, `.env`, and tokens while preserving
+  the clean git checkout, harvested `node_modules/`, and `/home/node/.npm/_cacache`,
+  enforces a mandatory 12-second clean-room verification gate, calls
+  `POST /v1/instances/{forkId}/snapshot`, and deletes the temporary fork immediately
+  (and on any failure/cancellation/cron sweep).
+- **Shape-locked lookup & template updates:** `POST /cloud/launches` resolves a
+  compatible `ready`/`saving` snapshot matching `instance_type`, `region`, `channel`,
+  `base_template_version`, and `disk_gb <= maxDiskGb` (bumping disk transparently to
+  `max(requestedDiskGb, snapshot.disk_gb)`). Snapshot-born computers store
+  `base_template_version` (`ade@N`) in `cloud_computers.template_version` so idle
+  auto-update and rollback continue working cleanly without adding columns to
+  `cloud_computers`.
+- **Fast delta catch-up:** Snapshot-born computers detect `ADE_REPO_SNAPSHOT=1`,
+  re-record the cloud git credential helper, fast-forward onto `origin/<default>`
+  for both lean primary (`daex.leanPrimary=true`) and full checkouts while keeping
+  `node_modules/` intact, seed `node_modules` into the lane worktree, skip redundant
+  JS installs when the lockfile SHA-256 matches, fall back to a clean clone on any
+  inconsistency, and request a background refresh (`POST /cloud/snapshots/refresh`)
+  when lockfiles change or the snapshot is ≥20 commits behind.
+- **First-launch notice & CLI:** Cold eligible first launches surface
+  `CLOUD_FIRST_LAUNCH_SNAPSHOT_NOTICE` across desktop, web, and iOS (never shown on
+  warm snapshot-born launches). Users can list or delete their own snapshots with
+  `daex cloud snapshots [list | delete <id>]` (`GET /cloud/snapshots`,
+  `DELETE /cloud/snapshots/:id`). Snapshots are capped at 10 per account (LRU
+  evicted), pruned after 14 days idle, deleted on account deletion, and never billed
+  against user credits.

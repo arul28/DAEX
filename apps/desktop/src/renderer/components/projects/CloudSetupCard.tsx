@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowSquareOut, Copy, PaperPlaneRight } from "@phosphor-icons/react";
+import { ArrowSquareOut, Copy, Lightning, PaperPlaneRight } from "@phosphor-icons/react";
 import { SetupSteps, type SetupStep, type SetupStepState } from "./SetupSteps";
 import { Banner } from "../ui/notice";
 import { extractError } from "../../lib/format";
@@ -15,7 +15,16 @@ import {
   retryAccountCloudLaunch,
   type AccountCloudLaunchEntry,
 } from "../../state/accountCloudLaunches";
-import { CLOUD_REMOTE_SIGN_IN, type CloudLaunchRecord, type CloudLaunchSignIn, type CloudLaunchStage } from "../../../shared/accountCloudLaunches";
+import {
+  CLOUD_FIRST_LAUNCH_SNAPSHOT_NOTICE,
+  CLOUD_REMOTE_SIGN_IN,
+  CLOUD_WARM_SNAPSHOT_LABEL,
+  isWarmSnapshotLaunch,
+  shouldShowFirstLaunchSnapshotNotice,
+  type CloudLaunchRecord,
+  type CloudLaunchSignIn,
+  type CloudLaunchStage,
+} from "../../../shared/accountCloudLaunches";
 import { humanizeProvider } from "../usage/usageProviderNames";
 import { BRAND } from "../../../shared/brand";
 import { CLOUD_LAUNCH_IN_USE_CANCEL_NOTE } from "../../../shared/chatLaunch";
@@ -481,6 +490,8 @@ export function CloudSetupCard({
             Confirm
           </button>
         </div>
+      ) : isWarmSnapshotLaunch(record?.snapshot) ? (
+        <span className="text-[11.5px]" style={{ color: "var(--kit-text-3)" }} data-testid="cloud-setup-warm-snapshot">{CLOUD_WARM_SNAPSHOT_LABEL}</span>
       ) : undefined,
     },
     { id: "repo", title: "Cloned repo", state: steps.repo },
@@ -529,6 +540,16 @@ export function CloudSetupCard({
         ) : (
           <SetupSteps steps={rows} label={`Getting ${BRAND.CLOUD_NAME} ready`} />
         )}
+        {!failed && phase !== "cancelled" && shouldShowFirstLaunchSnapshotNotice(record?.snapshot) ? (
+          <p
+            data-testid="cloud-setup-snapshot-notice"
+            className="m-0 flex items-start gap-1.5 px-1 text-[11.5px] leading-snug"
+            style={{ color: "var(--kit-text-2)" }}
+          >
+            <Lightning size={12} weight="fill" aria-hidden className="mt-0.5 shrink-0 opacity-65" />
+            <span>{CLOUD_FIRST_LAUNCH_SNAPSHOT_NOTICE}</span>
+          </p>
+        ) : null}
         {pending.length > 0 ? (
           <ul className="m-0 flex list-none flex-col gap-1.5 p-0" aria-label="Messages waiting to send">
             {pending.map((message) => (

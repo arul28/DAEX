@@ -59,15 +59,22 @@ Debian 12, and its main process is the ADE brain.
   rebuild: agents downloaded later (`ADE_SYSTEM_CACHE_ROOT`, about 7 GB
   budget `ADE_SYSTEM_CACHE_BUDGET_BYTES` checked with the layer's free space
   each time an agent installs: old agent versions out first, then the package
-  caches; overflow to `/home/node/.ade/tools`) and the npm, pip, yarn,
-  corepack, uv and bun caches (`npm_config_cache`, `PIP_CACHE_DIR`,
+  caches; overflow to `/home/node/.ade/tools`) and the pip, yarn,
+  corepack, uv and bun caches (`PIP_CACHE_DIR`,
   `YARN_CACHE_FOLDER`, `COREPACK_HOME`, `UV_CACHE_DIR`,
-  `BUN_INSTALL_CACHE_DIR`).
+  `BUN_INSTALL_CACHE_DIR`). npm's cache (`npm_config_cache`) lives on the
+  persistent disk at `/home/node/.npm/_cacache` so it survives `ade@N` template
+  updates and is preserved by the per-repo snapshot scrub allow-list.
   `ADE_TOOLS_PREFETCH=used` keeps the brain's startup fetch to agents this
-  computer ran. An image update resets the folder to empty, and each agent
+  computer ran. An image update resets `/var/cache/ade` to empty, and each agent
   downloads again on its first use, so there is no `post-image-update.sh`.
 - A move to another machine pauses the brain while its home is copied: the
-  entrypoint's loop waits while `$ADE_HOME/brain.paused` exists.
+  entrypoint's loop waits while `$ADE_HOME/brain.paused` exists (auto-deleted
+  after 120 minutes if abandoned). Per-repo snapshot scrubbing uses a separate
+  marker, `$ADE_HOME/brain.snapshot-hold`, which is never auto-deleted at
+  runtime and is cleared automatically once on a fresh container/VM boot
+  (gated on `/tmp/.ade-entrypoint-booted`), so snapshot-born children boot
+  their fresh brain immediately with no extra exec round trip.
 - The entrypoint's loop is the brain's supervisor (the box has no systemd).
   It exports `ADE_BRAIN_SUPERVISOR=entrypoint` and starts the newer of
   `/opt/ade/bin/ade` and the `~/.ade/bin/ade` that `ade brain update`
