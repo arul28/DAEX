@@ -640,11 +640,11 @@ export async function sweepRepoSnapshots(
     });
   }
 
-  // 2. Stuck `building` rows (or stale `build_job_id` on `ready` rows) whose job ended/expired.
+  // 2. Stuck `building` rows (or stale `build_job_id` on `ready`/`failed` rows) whose job ended/expired.
   // Never touch `saving` rows here — step 3 reconciles them against Agent 37's template status.
   const stuckBuilding = (await env.DB.prepare(`
     select id, user_id, revision, status from cloud_repo_snapshots s
-    where (s.status = 'building' or (s.status = 'ready' and s.build_job_id is not null)) and s.updated_at < ?
+    where (s.status = 'building' or (s.status in ('ready', 'failed') and s.build_job_id is not null)) and s.updated_at < ?
       and not exists (
         select 1 from cloud_jobs j
         where j.job_id = s.build_job_id and j.state not in ('done', 'failed', 'cancelled')
@@ -655,9 +655,9 @@ export async function sweepRepoSnapshots(
     const nextStatus = row.status === "ready" ? "ready" : "failed";
     await env.DB.prepare(`
       update cloud_repo_snapshots
-      set status = ?, build_job_id = null, error = case when ? = 'failed' then 'Snapshot build timed out.' else error end, updated_at = ?
+      set status = ?, build_job_id = null, error = case when ? = 'building' then 'Snapshot build timed out.' else error end, updated_at = ?
       where id = ? and user_id = ? and status <> 'deleting'
-    `).bind(nextStatus, nextStatus, now, row.id, row.user_id).run();
+    `).bind(nextStatus, row.status, now, row.id, row.user_id).run();
     reconciled += 1;
   }
 
