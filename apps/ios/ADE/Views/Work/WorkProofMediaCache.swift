@@ -24,6 +24,10 @@ enum WorkProofMediaCache {
   private static let folderName = "ade-proof-media"
   /// Path → how many loaded views hold it; two open chats can show one video.
   private static let pinnedPaths = OSAllocatedUnfairLock(initialState: [String: Int]())
+  /// Whether a cleanup pass is running, and whether another was asked for
+  /// meanwhile. Passes run one at a time: two counting the same files at once
+  /// would each delete down to the budget and together delete too much.
+  private static let trimState = OSAllocatedUnfairLock(initialState: (running: false, again: false))
 
   private static var directory: URL? {
     FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
@@ -78,7 +82,7 @@ enum WorkProofMediaCache {
       proofMediaCacheLog.error("proof_media_cache store failed: \(error.localizedDescription, privacy: .public)")
       return downloaded
     }
-    Task.detached(priority: .utility) { trim() }
+    requestTrim()
     return destination
   }
 
@@ -124,7 +128,7 @@ enum WorkProofMediaCache {
       pins[path] = count > 1 ? count - 1 : nil
       return count == 1
     }
-    if released { Task.detached(priority: .utility) { trim() } }
+    if released { requestTrim() }
   }
 
   /// Sign-out and a change of account: every cached recording goes.
@@ -134,9 +138,27 @@ enum WorkProofMediaCache {
     try? FileManager.default.removeItem(at: directory)
   }
 
-  /// Drops the least recently used unpinned files until the folder fits the
-  /// budget. Runs off the main thread after each store.
-  static func trim() {
+  /// Starts a cleanup pass off the main thread, or, when one is running, has
+  /// it run once more when it ends (requests meanwhile fold into that one).
+  static func requestTrim() {
+    let start = trimState.withLock { state -> Bool in
+      if state.running { state.again = true; return false }
+      state.running = true
+      return true
+    }
+    guard start else { return }
+    Task.detached(priority: .utility) {
+      repeat { trim() } while trimState.withLock { state -> Bool in
+        if state.again { state.again = false; return true }
+        state.running = false
+        return false
+      }
+    }
+  }
+
+  /// One cleanup pass: drops the least recently used unpinned files until the
+  /// folder fits the budget. Call `requestTrim`, which runs passes one at a time.
+  private static func trim() {
     guard let directory else { return }
     let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey]
     guard let files = try? FileManager.default.contentsOfDirectory(
