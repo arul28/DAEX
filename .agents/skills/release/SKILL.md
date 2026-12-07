@@ -1,6 +1,6 @@
 ---
 name: release
-description: 'DAEX release conductor: detect whether desktop, iOS, and/or the Cloudflare web tier actually changed, bump desktop patch versions, keep iOS marketing versions fixed while bumping build numbers, ship desktop through the GitHub Actions release workflow, distribute TestFlight builds to all beta users, and reconcile every Cloudflare surface (Pages web client, the five Workers, D1 migrations, R2 buckets and lifecycle rules, Durable Object migration tags, cron triggers, vars and secrets) against what actually exists in the Cloudflare account.'
+description: 'DAEX release conductor: detect whether desktop, iOS, and/or the Cloudflare web tier actually changed, bump desktop patch versions, give each stable that ships iOS the next iPhone marketing version (one build to every TestFlight group and to App Store review), ship desktop through the GitHub Actions release workflow, distribute TestFlight builds to all beta users, and reconcile every Cloudflare surface (Pages web client, the five Workers, D1 migrations, R2 buckets and lifecycle rules, Durable Object migration tags, cron triggers, vars and secrets) against what actually exists in the Cloudflare account.'
 ---
 
 # DAEX Release
@@ -39,8 +39,13 @@ only when a step goes off the happy path.
 - **Nothing changed → do nothing.** No release just to bump numbers.
 - **Tiers are independent.** Ship only the tiers that changed. Never wait on one
   tier to start another; run long waits in the background and keep going.
-- **Desktop bumps the patch only** (`v1.2.108 → v1.2.109`). **iOS keeps its
-  marketing version**; the build number is App Store Connect's next one.
+- **Desktop bumps the patch only** (`v1.2.108 → v1.2.109`).
+- **Each stable that ships iOS bumps the iPhone marketing version itself**
+  (`1.1.11 → 1.1.12`), with no owner sign-off. Apple closes a version to new
+  builds once it is approved (upload errors 90062 and 90186), so only a new
+  version takes a new build. The build number is App Store Connect's next
+  one. Build once; that one build goes to every TestFlight group (the public
+  link group goes to Apple's beta review) and to App Store review.
 - **Stable promotes a beta that passed the Sentry gate.** `beta.yml` builds
   `vX.Y.Z-beta.N` from `main` every few hours; a stable release rebuilds the
   commit of a beta, as `vX.Y.Z`. The beta must pass `beta-gate.mjs`: machines
@@ -76,7 +81,11 @@ bash scripts/release-tools/scope.sh
   of `asc builds next-build-number --app <id> --version <mv> --platform IOS`
   for DAEX (`6762759870`) and DAEX Beta (`6829373114`): both apps share one
   sequence, so the minimum check below works for both. The marketing version
-  is the current one (`MARKETING_VERSION` in the Xcode project).
+  `<mv>` is the patch above the newest DAEX version on App Store Connect:
+  `asc versions list --app 6762759870 --platform IOS --limit 1 --output json | jq -r '.data[0].attributes.versionString'`.
+  If that newest version is still waiting for review or in review, do not
+  bump and do not submit: give its TestFlight groups a build only, and
+  never touch the submission in review.
 - **iPhone minimum check.** Read `MIN_SUPPORTED_MOBILE_APP_VERSION` and
   `MIN_SUPPORTED_MOBILE_APP_BUILD` in the commit you release. The normal app's
   newest build is the highest processed, unexpired one (`next-build-number`
@@ -201,6 +210,26 @@ git checkout $IOS_SHA
 bash scripts/release-tools/ios-testflight.sh <mv> <build> $IOS_SHA   # run_in_background, timeout ≥ 90 min
 ```
 
+The script passes `MARKETING_VERSION=<mv>` to the app, widgets and App Clip,
+so the build does not wait for the version bump in the Xcode project. Upload
+once; never upload a second build of the same release.
+
+When the build is processed, send that same build to App Store review, with
+the release settings, screenshots and review details of the previous version:
+
+```bash
+asc release stage --app 6762759870 --version <mv> --build <build id> \
+  --copy-metadata-from <previous mv> --exclude-fields whatsNew --confirm
+asc localizations list --version <version id> --output json   # set whatsNew per locale from the iOS release notes
+asc review submit --app 6762759870 --version <mv> --build <build id> --confirm
+```
+
+Then bump the version in a small PR (`/quality`, `/test`, `/ship`): set every
+`MARKETING_VERSION` in `apps/ios/ADE.xcodeproj/project.pbxproj` to `<mv>`
+(the app, widgets and App Clip configurations). Betas after the stable build
+that new version on the separate DAEX Beta app, which never goes to App
+Review, so a version is always open for them.
+
 ### 4. Desktop workflow (~30 min)
 
 ```bash
@@ -257,7 +286,9 @@ One short block:
 
 - desktop: tag, the beta it promoted, release URL, asset count, `DRAFT OK`,
   npm + brew status
-- iOS: `<mv> (<build>)`, build id, each group with testers and the build
+- iOS: `<mv> (<build>)`, build id, each group with testers and the build,
+  the public group's beta review state, the App Store submission id, and the
+  version bump PR
 - Cloudflare: one line per surface — deployed by CI / rerun / unchanged, and
   what was checked
 - anything blocked: the failing check and the recovery command
