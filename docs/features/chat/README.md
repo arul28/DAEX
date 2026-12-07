@@ -1852,9 +1852,11 @@ store, so later sends are refused (`Agent <id> already has active run`).
 `sendExpiringDeadRun` (`cursorSdkWorker.ts`) expires it with `local.force` and
 re-sends, keeping the agent and history.
 
-A Stop that arrives while a run is still starting (images prepared, agent
-reopened, or the SDK loading plugins, which can take minutes) is held: the send
-does not start, or the run is cancelled the moment it exists.
+A Stop that arrives while a run is still starting is never lost. Stopped while
+DAEX builds the prompt, nothing is sent and the turn settles as interrupted;
+stopped while the worker prepares images, reopens the agent or the SDK loads
+plugins (which can take minutes), the send does not start or the run is
+cancelled the moment it exists.
 
 ### Resuming an interrupted Cursor turn
 
@@ -1869,6 +1871,8 @@ crash: the SDK only needs the old process to be gone.
   failed, worker gone) or drops it (completed). Any later turn, or a rotation
   to a new agent, supersedes it. Auth and usage-limit failures do not offer it;
   their own cards are the next step.
+- A resume is a new turn, so it passes the same gates as a rerun (spend cap,
+  disk pressure); a refusal leaves the turn resumable.
 - The resume is a new turn with no user message; its `status: started` carries
   `resumedFromTurnId`. The worker passes the same inline MCP servers as a send,
   and shows nothing until Cursor starts the run.

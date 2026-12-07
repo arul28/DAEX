@@ -71797,10 +71797,21 @@ export function createAgentChatService(args: {
         persistChatState(managed);
       }
 
+      // Stopped while the prompt was being prepared: the worker had no send to
+      // cancel, so nothing goes to Cursor. A resume gives the turn back; a send
+      // settles as interrupted, its staged context kept for the next turn.
+      const stoppedBeforeSend = runtime.interrupted;
+      if (stoppedBeforeSend && resumeOfTurnId) {
+        return resumeNotStarted("resume_failed", "Stopped before Cursor picked the turn up.");
+      }
+      if (stoppedBeforeSend && consumedTurnContext) {
+        restoreConsumedTurnContext(managed, consumedTurnContext);
+        consumedTurnContext = null;
+      }
       const silenceWatch = armCursorSdkSilenceWatch(runtime, turnId);
-      promptSent = true;
-      if (!compactOnly) runtime.resumableRunTurnId = turnId;
-      const sendPromise = runtime.sdk.sendPrompt({
+      promptSent = !stoppedBeforeSend;
+      if (!compactOnly && !stoppedBeforeSend) runtime.resumableRunTurnId = turnId;
+      const sendPromise = stoppedBeforeSend ? Promise.resolve({ status: "cancelled" }) : runtime.sdk.sendPrompt({
         promptText,
         ...(images.length ? { images } : {}),
         modelSdkId: runtime.modelSdkId,
@@ -71880,10 +71891,12 @@ export function createAgentChatService(args: {
       // chat away: the run's result settles nothing.
       if (managed.runtime !== runtime) return { kind: "settled" };
 
-      persistDeliveredLaneDirectiveKey(managed, args.laneDirectiveKey);
-      // Here, not when the send resolves: a stale-token or transport recovery
-      // above re-sends this same prompt, framing included.
-      if (cursorLaneGuidance) markLaneGuidanceDelivered(managed, runtime.sdkAgentId, cursorLaneGuidance);
+      if (!stoppedBeforeSend) {
+        persistDeliveredLaneDirectiveKey(managed, args.laneDirectiveKey);
+        // Here, not when the send resolves: a stale-token or transport recovery
+        // above re-sends this same prompt, framing included.
+        if (cursorLaneGuidance) markLaneGuidanceDelivered(managed, runtime.sdkAgentId, cursorLaneGuidance);
+      }
       void emitTurnDiffSummaryIfChanged(managed, turnId);
 
       const resultRecord = asRecord(result);
@@ -71905,7 +71918,7 @@ export function createAgentChatService(args: {
         doneEvent = { ...doneEvent, usage: { ...doneEvent.usage, contextTokens: runtime.eventMapperState.lastContextTokens, contextWindow: runtime.eventMapperState.contextWindow } };
       }
       // A skipped compaction ran nothing, so the last run's usage is not its own.
-      const localAgentId = compactSkipped ? null : runtime.sdkAgentId;
+      const localAgentId = compactSkipped || stoppedBeforeSend ? null : runtime.sdkAgentId;
       if (localAgentId) {
         doneEvent = await fetchAndApplyCursorUsage({
           managed,
@@ -83351,6 +83364,14 @@ export function createAgentChatService(args: {
     if (sessionTurnRunning(managed)) {
       throw new AdeExpectedError("Cursor is working on another turn.", "user");
     }
+    // A resume is a new turn: the same gates as a rerun. A refusal leaves the
+    // turn resumable for later.
+    const diskDecision = diskPressureMonitor?.canPerform("chat_turn");
+    if (diskDecision && !diskDecision.allowed) throw new AdeExpectedError(diskDecision.message, "user");
+    const refusedTurn = turnStartRefusal?.() ?? null;
+    if (refusedTurn) throw new AdeExpectedError(refusedTurn, "user");
+    const capRefusal = await spendCap.refuse(managed, null);
+    if (capRefusal) throw new AdeExpectedError(capRefusal, "user");
     return await quietTurnHandler.runRecovery(sessionId, interruptedTurnId, "This Cursor turn is already being resumed.", async () => {
       const emit = (state: TurnRecoveryState, message: string): void => {
         quietTurnHandler.emitTurnRecovery(managed, { turnId: interruptedTurnId, state, message, automatic: false, action: "resume_turn" });
