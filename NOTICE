@@ -236,8 +236,10 @@ Ported as:  parts of the iOS device viewer in
             AppleDevice3DView.tsx and useAppleDeviceInput.ts; the shared
             device scene and flat view in
             apps/desktop/src/renderer/components/device/: deviceScene.ts
-            and DeviceFlatView.tsx; and
-            apps/desktop/src/renderer/components/shared/floatingPlayerLayout.ts
+            and DeviceFlatView.tsx;
+            apps/desktop/src/renderer/components/shared/floatingPlayerLayout.ts;
+            and the background .deb install in
+            apps/desktop/src/main/services/updates/debBackgroundInstall.ts
 
 MIT License
 
