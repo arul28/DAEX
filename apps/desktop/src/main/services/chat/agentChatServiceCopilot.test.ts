@@ -45,7 +45,7 @@ async function openCopilotChat(level: CopilotLevel) {
   const bridge = mockState.copilotPooled.bridge;
   const ask = (request: Record<string, unknown>) => bridge.onPermissionRequest(session.id, "waiter-1", request);
   const cards = () => events.filter((envelope) => envelope.event.type === "approval_request");
-  return { harness, session, ask, cards };
+  return { harness, session, ask, cards, events };
 }
 
 describe("copilot chat runtime", () => {
@@ -81,6 +81,30 @@ describe("copilot chat runtime", () => {
     await chat.harness.service.respondToInput({ sessionId: chat.session.id, itemId: card.itemId, decision } as never);
     // The person's answer goes back labeled, for Copilot to record as theirs.
     await expect(answer).resolves.toMatchObject({ copilotPersonAnswer: true, answer: expected });
+  });
+
+  // Copilot's cards carry their own source ("copilot"), so the one card sweep
+  // (`settleOpenCards`) must close them on every end: a card left open after
+  // the turn is gone blocks the chat behind an answer nothing can take, and
+  // Copilot waits forever on a permission it never hears back about.
+  it.each([
+    ["Stop", (chat: Awaited<ReturnType<typeof openCopilotChat>>) => chat.harness.service.interrupt({ sessionId: chat.session.id })],
+    ["the worker exiting", (chat: Awaited<ReturnType<typeof openCopilotChat>>) =>
+      mockState.copilotPooled.bridge.onWorkerExit(chat.session.id, new Error("worker crashed"))],
+    ["Restart", (chat: Awaited<ReturnType<typeof openCopilotChat>>) =>
+      chat.harness.service.restartSession({ sessionId: chat.session.id })],
+  ] as const)("closes an open card on %s, with one cancel receipt", async (_label, end) => {
+    const chat = await openCopilotChat("ask");
+    const answer = chat.ask({ kind: "shell", fullCommandText: "rm -rf build" });
+    await waitFor(() => chat.cards().length === 1);
+    const card = chat.cards()[0]!.event as { itemId: string; detail: { request: { source: string } } };
+    expect(card.detail.request.source).toBe("copilot");
+    await end(chat);
+    await expect(answer).resolves.toMatchObject({ kind: "reject" });
+    const receipts = chat.events.filter((envelope) =>
+      envelope.event.type === "pending_input_resolved" && envelope.event.itemId === card.itemId);
+    expect(receipts.map((envelope) => (envelope.event as { resolution: string }).resolution)).toEqual(["cancelled"]);
+    await expect(chat.harness.service.getSessionSummary(chat.session.id)).resolves.not.toMatchObject({ awaitingInput: true });
   });
 
   // Who answered decides whether Copilot records the decision as the

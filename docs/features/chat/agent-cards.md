@@ -1,0 +1,204 @@
+# Agent cards: one shared "the agent needs you" card (agentCard v1)
+
+The source of truth for the card a provider raises when the agent needs the
+person: approve, answer, link, plan (and turn health, which stays an event).
+Desktop (and the web client, which is the desktop renderer) and the iPhone both
+follow this page. Swift cannot import the TypeScript constants, so the
+[label table](#label-table) here is the contract both sides copy.
+
+Owner decisions (2026-12-07) are in **bold**.
+
+## Goals
+
+- One card frame for every provider and every surface.
+- Five bodies: **approve**, **answer**, **link**, **plan**, **turn_health**.
+- The header always says who is asking: the provider logo, plus the MCP server
+  or subagent name when there is one.
+- The primary button names its effect.
+- Every click changes the screen at once, and every card leaves exactly one
+  receipt in the chat history.
+- Shared code wherever providers do the same thing.
+
+DAEX's own cards (secret, connect, mcp-server, machine-removal, login,
+connection-approval, composio-connect, cloud-lane-approval) stay in
+`shared/nativeInputCards.ts`. agentCard covers provider-raised cards.
+
+## Data: `providerMetadata.agentCard`
+
+`apps/desktop/src/shared/agentCard.ts` holds the type, the reader and the
+builders.
+
+```ts
+type AgentCardV1 = {
+  v: 1;
+  body: AgentCardBody;
+  asker?: { serverName?: string | null; toolName?: string | null };
+  headline: string;        // one line, plain text, never the raw URL
+  detail?: string | null;  // the server's or agent's own words, rendered as text
+};
+type AgentCardBody =
+  | { kind: "approve"; subject?: { label: string; verbatim?: string | null } | null;
+      allowForChat?: { label: string; scope: "command" | "tool" | "server_session" | "server_always" } | null }
+  | { kind: "answer" }     // fields = request.questions (unchanged)
+  | { kind: "link"; url: string; host: string; openable: boolean; retriesOnAccept: boolean }
+  | { kind: "plan"; handoffSupported: boolean }
+  | { kind: "turn_health" }; // reserved
+```
+
+- **Why `providerMetadata`:** `readPendingInputRequest` drops unknown top-level
+  fields but keeps `providerMetadata` whole, and the iPhone reads it as a
+  dictionary. The descriptor is additive; old clients ignore it. Never add a
+  new top-level field for it.
+- **Reader:** `readAgentCard(request)` is defensive. A missing, malformed or
+  newer (`v` other than 1) descriptor is `null`, and the client falls back to
+  today's behaviour for that request kind, so a new client works against an
+  old brain. `openable` is re-derived from the URL: a peer cannot make a
+  non-http(s) link openable.
+- **Builders** (the only place a card's words are decided):
+  - `buildMcpElicitationAgentCard` (called by `buildMcpElicitationCard`):
+    `link` for a URL elicitation, `answer` for a form, `approve` for an
+    approval riding the elicitation method (Codex's MCP tool approval).
+  - `buildPlanApprovalRequest`: the one plan card for Claude (ExitPlanMode),
+    Codex (plan item and plan text) and Copilot (exit plan mode). Every
+    provider reads `plan_decision: approve | reject` (`planAnswerApproves`).
+  - `buildToolApprovalAgentCard`: `approve` with the subject (the exact
+    command, the file, or the tool) and `allowForChat` only when the provider
+    can honour a chat-wide answer for this ask.
+  - `deriveAgentCard`: applied once in `emitPendingInputRequest`, so every
+    provider-raised card carries a descriptor even when no specific builder
+    ran.
+
+## Answers (unchanged wire)
+
+- `decision: accept | accept_for_session | decline | cancel`, plus `answers` /
+  `responseText`. **No new answer path.**
+- accept = the primary button. decline = **Not now** or **Deny**. cancel = the
+  card closed without an answer (timeout, turn end, crash, Stop).
+- **"Allow for this chat" is only offered in modes that ask** (full access
+  shows no approve card).
+  - Shell and command tools: the scope is **the exact command**.
+  - Other tools: the tool, labelled honestly, "Allow `<tool>` for this chat".
+  - The grant semantics belong to the session-grant code; the card only draws
+    `allowForChat.label`.
+
+## Link flow (every provider that sends links)
+
+1. **Open `<host>`** (primary), **Not now** (decline), and a small "Copy link".
+2. After Open, the primary becomes **I've signed in — continue** (accept),
+   with a small "Open again".
+3. A non-http(s) link: no Open button, the reason shown, and the link as plain
+   text with Copy.
+
+Opening must not take the person off the chat: the browser opens in the side
+tools pane when the chat is on Work, otherwise in the system browser.
+
+## Feedback after every click
+
+- **Composer:** the clicked button shows a spinner and its in-progress label at
+  once; other buttons disable; errors show on the card (`CardError`).
+- **Transcript receipt:** one row per card, `waiting on you` → `sent` →
+  `<agent> continuing` → `done` / `declined` / `cancelled` / `failed`, driven by
+  one shared answer-in-flight state used by both the composer and the
+  transcript.
+- An answer from another device closes the card with "Answered on `<device>`"
+  when known, else "Answered elsewhere". Never silently.
+- A cloud wake shows "Waking `<machine>`…" while the answer waits for it.
+- Timing breadcrumbs: click → host accepted → card closed → the provider's
+  first event after.
+
+## Lifecycle (main), shared across providers
+
+- **One way to close open cards:** `settleOpenCards(managed, { reason, runtime?,
+  only?, codexPlanApprovals?, providerReason? })` in `agentChatService.ts`.
+  Stop, turn failure, runtime teardown, worker / CLI exit and Restart use it
+  for every provider. Each card is answered `cancel` and gets exactly one
+  `pending_input_resolved` receipt. Codex keeps its JSON-RPC store
+  (`settleCodexPendingInputs`), OpenCode answers its permission and form
+  requests, Cursor and Droid answer their hook waiters; every other card waits
+  in `localPendingInputs` and closes by source (the provider's own plus the
+  `ade` cards DAEX's tools raised during the turn).
+- **Claude parks on the shared path:** `parkClaudeCard` is a thin wrapper over
+  `parkLocalPendingInput` (it keeps the idle-watchdog pause and the
+  unattended refusal). A Claude tool approval answered with `accept` plus a
+  "Deny" chip is read through the entry's `decide`.
+- **Copilot has its own source**, `"copilot"`, on every card it raises.
+- **Cards wait for the person; there is no cutoff.** Claude's 5-minute MCP
+  cutoff is gone.
+- **"Still waiting on you":** a quiet turn that waits on an open card no longer
+  stays silent. After the normal quiet threshold the quiet watch posts a
+  `turn_health` with `reason: "waiting_on_input"`, `supportedActions: []` (no
+  Restart: the agent is not stuck) and `pendingItemId` pointing at the card,
+  and raises the chat's Needs-you attention once (cleared when the chat owes no
+  answer).
+- Automation runs that nobody can answer still decline
+  (`refuseCardNobodyCanAnswer`).
+- **Restored cards are honest.** An answer to a card whose waiter a restart cut
+  off tells the agent (the message path) and says "This request ended when
+  DAEX restarted". An allowed tool never ran, so its receipt is `cancelled`,
+  never `accepted`.
+
+## Turn health
+
+One contract: the `turn_health` event with `supportedActions` from
+`wait | nudge | retry_same_runtime | restart_resume | resume_turn`. The legacy
+`codex_turn_stalled` is derived in one place. Cursor's Resume, Restart / Keep
+waiting and "Still waiting on you" use the same frame and receipt.
+
+## Edge cases
+
+- Two windows or devices answering at once: the first wins; the second shows
+  "Answered elsewhere".
+- An answer after the turn ended, after a worker crash, or after an app
+  restart.
+- Stop with cards open, for every provider.
+- Several cards at once, and subagent cards: the right card is answered even
+  if focus moves mid-answer.
+- Esc never wipes typed text.
+- Long messages and URLs: the body scrolls, the URL shows as its host, and the
+  full URL is reachable via Copy.
+- Secret fields are never echoed into receipts or drafts.
+- Full access never shows approve cards, but always shows answer and link
+  cards.
+- Old clients against a new host, and new clients against an old host.
+
+## Label table
+
+`AGENT_CARD_LABELS` in `shared/agentCard.ts`. The iPhone copies these strings.
+
+| Key | Text |
+| --- | --- |
+| `linkOpen` | Open `<host>` |
+| `linkOpening` | Opening… |
+| `linkContinue` | I've signed in — continue |
+| `linkOpenAgain` | Open again |
+| `linkCopy` | Copy link |
+| `linkNotOpenable` | This link can't be opened from here. Copy it and open it yourself. |
+| `linkRetriesOnAccept` | The agent retries the tool as soon as you continue, so finish on that page first. |
+| `linkHeadline` | `<asker>` wants you to sign in |
+| `notNow` | Not now |
+| `deny` | Deny |
+| `allow` | Allow |
+| `allowCommandForChat` | Allow this command for this chat |
+| `allowToolForChat` | Allow `<tool>` for this chat |
+| `allowServerForChat` | Allow for this chat |
+| `allowServerAlways` | Always allow |
+| `submit` | Send |
+| `planImplement` | Implement |
+| `planKeepPlanning` | Keep planning |
+| `planHeadline` | Plan ready for review |
+| `answerHeadline` | `<asker>` needs your input |
+| `approveHeadline` | Allow `<subject>`? |
+| `sending` | Sending… |
+| `restarting` | Restarting… |
+| `receiptWaiting` | Waiting on you |
+| `receiptSent` | Sent |
+| `receiptContinuing` | `<agent>` continuing |
+| `receiptDone` | Done |
+| `receiptDeclined` | Declined |
+| `receiptCancelled` | Cancelled |
+| `receiptFailed` | Failed |
+| `answeredOn` | Answered on `<device>` |
+| `answeredElsewhere` | Answered elsewhere |
+| `waking` | Waking `<machine>`… |
+| `endedOnRestart` | This request ended when DAEX restarted |
+| `stillWaitingOnYou` | Still waiting on you |

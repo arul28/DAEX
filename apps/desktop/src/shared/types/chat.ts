@@ -2978,6 +2978,11 @@ export type AgentChatEvent =
       automaticRecoveryAttempted: boolean;
       /** Owning child chat when this health event is mirrored into a parent. */
       sourceSessionId?: string;
+      /**
+       * `waiting_on_input`: the open card the turn waits on ("Still waiting
+       * on you"), so a client can point at it. Absent on a real stall.
+       */
+      pendingItemId?: string;
     }
   | {
       type: "codex_turn_recovery";
@@ -3611,7 +3616,7 @@ export const AGENT_CHAT_ACP_PERMISSION_MODE_VALUES = [
  * is `session/request_permission` in every dialect, so a card cannot tell them
  * apart and does not need to.
  */
-export type PendingInputSource = "claude" | "codex" | "cursor" | "droid" | "opencode" | "pi" | "muse" | "acp" | "ade";
+export type PendingInputSource = "claude" | "codex" | "cursor" | "droid" | "opencode" | "pi" | "muse" | "acp" | "copilot" | "ade";
 export type PendingInputKind = "approval" | "question" | "structured_question" | "permissions" | "plan_approval" | "model_selection";
 
 export type PendingInputOption = {

@@ -1,6 +1,7 @@
 import { DAEX_ENV_MIRROR_KEY, applyDaexEnvAliases, daexEnvCopies, withDaexEnvAliases } from "../../../shared/envAliases";
 import { createCodexPlanDecisions, readCodexPlanHandoffs, type CodexPlanHandoffRecord, type PlanPresence } from "./codexPlanHandoff";
 import { cutTextAtCodePoint, tailTextAtCodePoint } from "../../../shared/codePointText";
+import { AGENT_CARD_LABELS, attachAgentCard, buildPlanApprovalRequest, deriveAgentCard, planAnswerApproves } from "../../../shared/agentCard";
 import { wrapCtoMidTaskText } from "../../../shared/chatOutputContext";
 import { StringDecoder } from "node:string_decoder";
 import { githubExtraHeaderGitEnv, runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
@@ -3676,13 +3677,6 @@ type CodexSubagentThreadState = {
   tokenUsage: CodexTokenUsageBreakdown | null;
 };
 
-type PendingClaudeApproval = {
-  kind: "approval" | "question";
-  questionIds?: string[];
-  resolve: (response: { decision?: AgentChatApprovalDecision; answers?: Record<string, string | string[]>; responseText?: string | null }) => void;
-  request?: PendingInputRequest;
-};
-
 type CodexLiveItem = { type: string; state: "started" | "completed"; text: string };
 
 type CodexRuntime = {
@@ -4267,7 +4261,6 @@ type ClaudeRuntime = {
   knownQueuedMessages: Map<string, ClaudeKnownQueuedMessage>;
   commandLifecycleByUuid: Map<string, "queued" | "started" | "completed" | "cancelled" | "discarded">;
   contextGuardrail: ClaudeContextGuardrailState;
-  approvals: Map<string, PendingClaudeApproval>;
   interrupted: boolean;
   /** Set when early interrupt events have been emitted to avoid duplicate emission later. */
   interruptEventsEmitted: boolean;
@@ -5475,12 +5468,11 @@ function hasLivePendingInput(managed: ManagedChatSession | null | undefined): bo
     }
     return false;
   }
-  if (runtime.kind === "claude") return runtime.approvals.size > 0;
   if (runtime.kind === "opencode") return runtime.pendingApprovals.size > 0;
   if (runtime.kind === "cursor" || runtime.kind === "droid") return runtime.permissionWaiters.size > 0;
-  // Pi and the ACP providers both raise their cards through
+  // Claude, Pi, Copilot and the ACP providers raise their cards through
   // `localPendingInputs`, which the check above already covered.
-  if (runtime.kind === "pi" || runtime.kind === "acp" || runtime.kind === "copilot") return false;
+  if (runtime.kind === "claude" || runtime.kind === "pi" || runtime.kind === "acp" || runtime.kind === "copilot") return false;
   return false;
 }
 
@@ -5530,7 +5522,7 @@ function collectPendingInputRequests(
   for (const pending of managed.asyncQuestions.values()) add(pending.request);
   const runtime = managed.runtime;
   if (runtime) {
-    if (runtime.kind === "claude" || runtime.kind === "codex") {
+    if (runtime.kind === "codex") {
       for (const pending of runtime.approvals.values()) add(pending.request);
     } else if (runtime.kind === "opencode") {
       for (const pending of runtime.pendingApprovals.values()) add(pending.request);
@@ -5699,7 +5691,6 @@ function claudeHasBoundedWorkload(runtime: ClaudeRuntime): boolean {
     runtime.busy
     || runtime.activeTurnId
     || runtime.pendingSteers.length > 0
-    || runtime.approvals.size > 0
   );
 }
 
@@ -7157,6 +7148,16 @@ type ManagedChatSession = {
     beforeAccept?: (answers: Record<string, string[]>) => void | Promise<void>;
     /** Set while an async `beforeAccept` runs, so a second answer cannot run it twice. */
     accepting?: boolean;
+    /**
+     * Reads the decision the answer really carries, when a client can answer
+     * with `accept` plus a chosen option (a Claude tool approval answered with
+     * its "Deny" chip). The receipt and the waiter both get the result.
+     */
+    decide?: (
+      decision: AgentChatApprovalDecision,
+      answers: Record<string, string | string[]> | undefined,
+      responseText: string | null | undefined,
+    ) => AgentChatApprovalDecision;
   }>;
   /**
    * Codex async questions, keyed by item id. Deliberately NOT in
@@ -17135,6 +17136,18 @@ export function createAgentChatService(args: {
    * and the card's actions. Codex's own reading of a silence is
    * `handleCodexQuietTurn`; its restart stays `recoverCodexTurn`.
    */
+  /**
+   * Chats whose Needs-you attention the quiet watch raised ("Still waiting on
+   * you"). Cleared once the chat owes no answer any more.
+   */
+  const waitingOnYouAttention = new Set<string>();
+  const clearWaitingOnYouAttention = (managed: ManagedChatSession): void => {
+    if (!waitingOnYouAttention.has(managed.session.id)) return;
+    if (hasLivePendingInput(managed)) return;
+    waitingOnYouAttention.delete(managed.session.id);
+    sessionService.clearAttentionRequest(managed.session.id, "provider_structured");
+  };
+
   const quietTurnHandler = createQuietTurnHandler<ManagedChatSession>({
     logger,
     getManaged: (sessionId) => managedSessions.get(sessionId) ?? null,
@@ -17144,6 +17157,12 @@ export function createAgentChatService(args: {
     persistChatState: (managed) => persistChatState(managed),
     turnRunning: (managed) => sessionTurnRunning(managed),
     pendingInputItemId: (managed) => latestLivePendingInputItemId(managed),
+    raiseWaitingAttention: (managed, message) => {
+      if (waitingOnYouAttention.has(managed.session.id)) return;
+      if (requestSessionAttention({ sessionId: managed.session.id, message, source: "provider_structured" })) {
+        waitingOnYouAttention.add(managed.session.id);
+      }
+    },
     handleProviderQuiet: (managed, info) => handleCodexQuietTurn(managed, info),
     recoverCodexTurn: (args) => recoverCodexTurn(args),
     restart: {
@@ -17675,30 +17694,14 @@ export function createAgentChatService(args: {
 
       const approvalItemId = randomUUID();
       const turnId = runtime.activeTurnId ?? undefined;
-      const request: PendingInputRequest = {
-        requestId: approvalItemId,
+      const request = buildPlanApprovalRequest({
         itemId: approvalItemId,
         source: "claude",
-        kind: "plan_approval",
-        title: "Plan Ready for Review",
-        description: planSummary,
-        questions: [{
-          id: "plan_decision",
-          header: "Implementation Plan",
-          question: planSummary,
-          options: [
-            { label: "Implement", value: "approve", recommended: true },
-            { label: "Keep planning", value: "reject" },
-          ],
-          allowsFreeform: true,
-        }],
-        allowsFreeform: true,
-        blocking: true,
-        canProceedWithoutAnswer: false,
-        providerMetadata: { tool: "ExitPlanMode", planContent },
+        planText: planSummary,
         turnId: turnId ?? null,
-        ...(claudeSubagent ? { subagent: claudeSubagent } : {}),
-      };
+        providerMetadata: { tool: "ExitPlanMode", planContent },
+        subagent: claudeSubagent,
+      });
 
       // Block until the user responds via the approval UI, or Claude
       // withdraws the request (the SDK aborts its signal).
@@ -17706,7 +17709,7 @@ export function createAgentChatService(args: {
         kind: "tool_call",
         description: planSummary,
         detail: { tool: "ExitPlanMode", planContent },
-      }, "approval");
+      });
       if (parked.abandoned) return { behavior: "deny", message: CLAUDE_REQUEST_WITHDRAWN_MESSAGE };
       const response = parked.response;
 
@@ -17964,7 +17967,7 @@ export function createAgentChatService(args: {
         kind: normalizedToolName.includes("bash") ? "command" : "file_change",
         description,
         detail: { tool: toolName, ...(sdkOptions?.blockedPath ? { blockedPath: sdkOptions.blockedPath } : {}) },
-      }, "approval");
+      });
       if (parked.abandoned) return { behavior: "deny", message: CLAUDE_REQUEST_WITHDRAWN_MESSAGE };
       if (parked.unattended) return { behavior: "deny", message: CLAUDE_UNATTENDED_APPROVAL_MESSAGE };
       const response = parked.response;
@@ -22124,7 +22127,7 @@ export function createAgentChatService(args: {
     const runtime = managed.runtime;
     if (runtime.kind === "claude") {
       if (runtime.busy || runtime.activeTurnId) return turnActive;
-      if (runtime.approvals.size > 0) return awaitingInput;
+      if ([...managed.localPendingInputs.values()].some((pending) => pending.request.source === "claude")) return awaitingInput;
     }
     if (runtime.kind === "opencode") {
       if (runtime.busy || runtime.activeTurn) return turnActive;
@@ -34312,6 +34315,12 @@ export function createAgentChatService(args: {
       answeredByNewTurn?: boolean;
     },
   ): void => {
+    // Every provider-raised card carries its descriptor
+    // (`providerMetadata.agentCard`). Builders that know more (MCP, plans)
+    // attached theirs already; the rest get the derived one here, in place,
+    // so the copy a waiter holds and a reload re-reads carry it too.
+    const derivedCard = deriveAgentCard(request);
+    if (derivedCard) attachAgentCard(request, derivedCard);
     const firstQuestion = request.questions[0] ?? null;
     const description = args?.description
       ?? request.description
@@ -34445,6 +34454,7 @@ export function createAgentChatService(args: {
       ...(typeof args.turnId === "string" && args.turnId.trim().length ? { turnId: args.turnId.trim() } : {}),
     });
     managed.pendingInputSettlementResolvedIds?.add(args.itemId);
+    clearWaitingOnYouAttention(managed);
     persistChatState(managed);
   };
 
@@ -34985,20 +34995,15 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * Settle every Claude approval still waiting on the user.
+   * Settle every Claude card still waiting on the user.
    *
-   * A Claude approval is a `canUseTool` callback promise: it can only be
-   * answered on the query that raised it, so once that query is finished the
-   * waiter would otherwise hang forever and hold the session's gates shut.
-   *
-   * Resolving the waiter is only half of it, and the missing half was a real
-   * stuck-"Needs you": the map was cleared with no `pending_input_resolved`
-   * receipt, so the summary's restart fallback
-   * (`latestPendingInputItemIdFromEvents`, which clears only on that event)
-   * went on naming a card nothing could answer, and the row stayed blocked.
-   * So this settles through the shared `settlePendingWaiters` helper: one
-   * receipt per item, then persist — so a reload re-derives a settled card,
-   * not a live one.
+   * A Claude card is a `canUseTool` / `onElicitation` / dialog callback
+   * promise: it can only be answered on the query that raised it, so once
+   * that query is finished the waiter would otherwise hang forever and hold
+   * the session's gates shut. Every Claude card parks in
+   * `localPendingInputs` (`parkClaudeCard`), so this cancels Claude's cards
+   * there, each with its `pending_input_resolved` receipt, then persists once
+   * — so a reload re-derives a settled card, not a live one.
    *
    * The map is emptied as each entry settles, so a second call (a teardown
    * landing after an interrupt already settled) finds nothing and cannot write
@@ -35006,26 +35011,17 @@ export function createAgentChatService(args: {
    */
   const settleClaudePendingApprovals = (
     managed: ManagedChatSession,
-    runtime: ClaudeRuntime,
-    only?: (pending: PendingClaudeApproval) => boolean,
+    _runtime?: ClaudeRuntime | null,
+    only?: (pending: { request: PendingInputRequest }) => boolean,
   ): void => {
-    settlePendingWaiters(
-      managed,
-      runtime.approvals,
-      (pending) => pending.resolve({ decision: "cancel" }),
-      (pending) => ({
-        turnId: pending.request?.turnId ?? null,
-        questions: pending.request?.questions ?? [],
-      }),
-      only,
-    );
-    // Claude's MCP elicitation cards wait on the shared card path
-    // (`askMcpElicitation`), not in `runtime.approvals`; they end with the rest.
+    let settled = 0;
     for (const [itemId, pending] of [...managed.localPendingInputs]) {
       if (pending.request.source !== "claude") continue;
-      if (only && !only({ request: pending.request } as PendingClaudeApproval)) continue;
+      if (only && !only({ request: pending.request })) continue;
       cancelLocalPendingInput(managed, itemId);
+      settled += 1;
     }
+    if (settled) persistChatState(managed);
   };
 
   /**
@@ -35268,6 +35264,103 @@ export function createAgentChatService(args: {
     // A Codex turn owns the `ade` cards raised by ADE's own tools during it as
     // well as its own, and both block the next send.
     if (!options.only) cancelPendingInputsFrom(managed, "codex", "ade");
+  };
+
+  /**
+   * The one way to close a provider's open cards: Stop, a failed turn, a
+   * runtime teardown, a worker or CLI exit, and a quiet-turn Restart all come
+   * here, for every provider. Each card is answered with `cancel` (the card
+   * closed without an answer) and gets exactly one `pending_input_resolved`
+   * receipt, so no path can leave a card on screen that nothing can answer.
+   *
+   * The provider registries stay as adapters: Codex keeps its JSON-RPC store
+   * (`settleCodexPendingInputs`), OpenCode answers its permission and form
+   * requests, Cursor and Droid answer their hook waiters. Every other card,
+   * Claude's included (`parkClaudeCard`), waits in `localPendingInputs` and is
+   * closed by source. A turn owns its provider's cards and the `ade` cards
+   * DAEX's own tools raised during it, so both go.
+   *
+   * Returns how many cards it closed.
+   */
+  const settleOpenCards = (
+    managed: ManagedChatSession,
+    options: {
+      reason: "stop" | "turn_failed" | "teardown" | "worker_exit" | "restart" | "settle";
+      /** The runtime whose cards close; defaults to the chat's live one. */
+      runtime?: ChatRuntime | null;
+      /** Close only these (a Stop that spares a live background subagent's cards). */
+      only?: (request: PendingInputRequest) => boolean;
+      /** Codex: what happens to an unanswered plan card (`settleCodexPendingInputs`). */
+      codexPlanApprovals?: "retain-waiters" | "preserve-cards";
+      /** What a Cursor or Droid hook is told. */
+      providerReason?: string;
+    },
+  ): number => {
+    const runtime = options.runtime === undefined ? managed.runtime : options.runtime;
+    const before = collectPendingInputRequests(managed).length;
+    const closeLocal = (...sources: [PendingInputSource, ...PendingInputSource[]]): void => {
+      for (const [itemId, pending] of [...managed.localPendingInputs]) {
+        if (!sources.includes(pending.request.source)) continue;
+        if (options.only && !options.only(pending.request)) continue;
+        cancelLocalPendingInput(managed, itemId);
+      }
+    };
+    const providerReason = (fallback: string): string => options.providerReason ?? fallback;
+    switch (runtime?.kind ?? managed.session.provider) {
+      case "codex":
+        if (runtime?.kind === "codex") {
+          settleCodexPendingInputs(managed, runtime, {
+            ...(options.codexPlanApprovals ? { planApprovals: options.codexPlanApprovals } : {}),
+            ...(options.only ? { only: (pending: PendingCodexApproval) => Boolean(pending.request && options.only!(pending.request)) } : {}),
+          });
+        } else {
+          closeLocal("codex", "ade");
+        }
+        break;
+      case "claude":
+        settleClaudePendingApprovals(managed, runtime?.kind === "claude" ? runtime : null, options.only ? (pending) => options.only!(pending.request) : undefined);
+        break;
+      case "opencode":
+        if (runtime?.kind === "opencode") {
+          settleOpenCodePendingApprovals(managed, runtime, options.only ? (pending) => options.only!(pending.request) : undefined);
+          settleOpenCodePendingForms(managed, runtime, options.only);
+        } else {
+          closeLocal("opencode", "ade");
+        }
+        break;
+      case "cursor":
+        if (runtime?.kind === "cursor") {
+          settleCursorPermissionWaiters(managed, runtime, providerReason(CURSOR_PERMISSION_WAITER_CLOSED_REASON));
+        }
+        break;
+      case "droid":
+        if (runtime?.kind === "droid") {
+          settleDroidPermissionWaiters(managed, runtime, providerReason("Droid tool approval was cancelled because the session closed."));
+        }
+        break;
+      case "copilot":
+        closeLocal("copilot", "ade");
+        break;
+      case "pi":
+        closeLocal("pi", "ade");
+        break;
+      case "muse":
+        closeLocal("muse", "ade");
+        break;
+      default:
+        if (runtime?.kind === "acp" || isAcpChatProvider(managed.session.provider)) closeLocal("acp", "ade");
+        break;
+    }
+    const closed = Math.max(0, before - collectPendingInputRequests(managed).length);
+    if (closed > 0) {
+      logger.info("agent_chat.open_cards_settled", {
+        sessionId: managed.session.id,
+        provider: managed.session.provider,
+        reason: options.reason,
+        closed,
+      });
+    }
+    return closed;
   };
 
   const CURSOR_PERMISSION_WAITER_CLOSED_REASON =
@@ -35536,7 +35629,7 @@ export function createAgentChatService(args: {
         runtime.pending,
         `Codex app-server runtime was torn down (${openCodeReason}).`,
       );
-      settleCodexPendingInputs(managed, runtime, { planApprovals: "preserve-cards" });
+      settleOpenCards(managed, { reason: "teardown", runtime, codexPlanApprovals: "preserve-cards" });
       runtime.codexAgentIndexByTurn.clear();
       if (shouldMarkInterrupted && options?.deadCodexRuntime) {
         markAcceptedCodexSteersUnprocessed(managed, runtime, interruptedTurnId);
@@ -35668,7 +35761,7 @@ export function createAgentChatService(args: {
       runtime.subagentEffortById.clear();
       runtime.workflowAgentsByTask.clear();
       runtime.dispatchingSteerIds.clear();
-      settleClaudePendingApprovals(managed, runtime);
+      settleOpenCards(managed, { reason: "teardown", runtime });
       managed.runtime = null;
     }
     if (managed.runtime?.kind === "opencode") {
@@ -35682,8 +35775,7 @@ export function createAgentChatService(args: {
         void runtime.handle.client.session.interrupt({ sessionID: runtime.handle.sessionId }).catch(() => {});
         finishOpenCodeTurn(managed, runtime, { status: "interrupted" });
       }
-      settleOpenCodePendingApprovals(managed, runtime);
-      settleOpenCodePendingForms(managed, runtime);
+      settleOpenCards(managed, { reason: "teardown", runtime });
       cancelQueuedSteers(managed, runtime, "disposed");
       // Written while the handle is still here, so the pointer comes from the
       // live session id and not from whatever the last persist happened to
@@ -35736,22 +35828,18 @@ export function createAgentChatService(args: {
         });
         if (managed.session.status === "active") markSessionIdleWithFreshCache(managed);
       }
-      settleCursorPermissionWaiters(
-        managed,
-        rt,
-        options?.cursorPermissionWaiterReason ?? CURSOR_PERMISSION_WAITER_CLOSED_REASON,
-      );
+      settleOpenCards(managed, {
+        reason: "teardown",
+        runtime: rt,
+        ...(options?.cursorPermissionWaiterReason ? { providerReason: options.cursorPermissionWaiterReason } : {}),
+      });
       if (preserveProviderResumeState) persistChatState(managed);
       releaseCursorSdkConnection(rt.poolKey, rt.poolGeneration);
       managed.runtime = null;
     }
     if (managed.runtime?.kind === "droid") {
       const rt = managed.runtime;
-      settleDroidPermissionWaiters(
-        managed,
-        rt,
-        "Droid tool approval was cancelled because the session closed.",
-      );
+      settleOpenCards(managed, { reason: "teardown", runtime: rt });
       if (preserveProviderResumeState) persistChatState(managed);
       releaseDroidSdkConnection(rt.poolKey, rt.poolGeneration);
       managed.runtime = null;
@@ -35761,7 +35849,7 @@ export function createAgentChatService(args: {
       rt.interrupted = true;
       cancelQueuedSteers(managed, rt, "interrupted");
       if (preserveProviderResumeState) persistChatState(managed);
-      cancelPendingInputsFrom(managed, "ade");
+      settleOpenCards(managed, { reason: "teardown", runtime: rt });
       cancelCopilotShellAuthPrompts(managed, rt);
       void rt.sdk.abort(managed.session.id).catch(() => undefined);
       void rt.sdk.disconnect(managed.session.id).catch(() => undefined);
@@ -35775,7 +35863,7 @@ export function createAgentChatService(args: {
       const rt = managed.runtime;
       rt.interrupted = true;
       cancelQueuedSteers(managed, rt, "interrupted");
-      cancelPendingInputsFrom(managed, "pi", "ade");
+      settleOpenCards(managed, { reason: "teardown", runtime: rt });
       if (preserveProviderResumeState) persistChatState(managed);
       if (isPiSdkPooledAlive(rt.sdk)) {
         void rt.sdk.abort().catch(() => {});
@@ -35806,7 +35894,7 @@ export function createAgentChatService(args: {
         });
       }
       cancelQueuedSteers(managed, rt, "interrupted");
-      cancelPendingInputsFrom(managed, "acp", "ade");
+      settleOpenCards(managed, { reason: "teardown", runtime: rt });
       // Persist before detaching: the ACP session id is this chat's only handle
       // on the conversation, and a preserved teardown must not lose it.
       if (preserveProviderResumeState) persistChatState(managed);
@@ -35825,7 +35913,7 @@ export function createAgentChatService(args: {
       const rt = managed.runtime;
       rt.interrupted = true;
       cancelQueuedSteers(managed, rt, "interrupted");
-      cancelPendingInputsFrom(managed, "muse", "ade");
+      settleOpenCards(managed, { reason: "teardown", runtime: rt });
       // Persist before closing: the Muse session id is this chat's only handle
       // on the conversation, and a preserved teardown must not lose it.
       if (preserveProviderResumeState) persistChatState(managed);
@@ -43876,7 +43964,7 @@ export function createAgentChatService(args: {
           runtime.backgroundWork = null;
           managed.runtimeInvalidated = true;
           managed.acpReasoningEffortInvalidated = false;
-          cancelPendingInputsFrom(managed, "acp", "ade");
+          settleOpenCards(managed, { reason: "worker_exit", runtime });
           logger.warn("agent_chat.acp_process_exit", {
             sessionId: managed.session.id,
             provider,
@@ -45820,7 +45908,7 @@ export function createAgentChatService(args: {
           markSessionIdleWithFreshCache(managed);
           persistChatState(managed);
         }
-        cancelPendingInputsFrom(managed, "muse");
+        settleOpenCards(managed, { reason: "worker_exit", runtime });
         if (!runtime.busy && exit.kind !== "clean") {
           emitChatEvent(managed, {
             type: "system_notice",
@@ -48629,29 +48717,14 @@ export function createAgentChatService(args: {
     }
 
     const planApprovalItemId = randomUUID();
-    const request: PendingInputRequest = {
-      requestId: planApprovalItemId,
+    const request = buildPlanApprovalRequest({
       itemId: planApprovalItemId,
       source: "codex",
-      kind: "plan_approval",
-      title: "Plan Ready for Review",
-      description: planSummary,
-      questions: [{
-        id: "plan_decision",
-        header: "Implementation Plan",
-        question: planSummary,
-        options: [
-          { label: "Implement", value: "approve", recommended: true },
-          { label: "Keep planning", value: "reject" },
-        ],
-        allowsFreeform: true,
-      }],
-      allowsFreeform: true,
-      blocking: true,
-      canProceedWithoutAnswer: false,
-      providerMetadata: { tool: "codexPlanApproval", planHandoffSupported: managed.session.surface !== "personal" },
+      planText: planSummary,
       turnId: turnId ?? runtime.activeTurnId ?? null,
-    };
+      handoffSupported: managed.session.surface !== "personal",
+      providerMetadata: { tool: "codexPlanApproval" },
+    });
     runtime.approvals.set(planApprovalItemId, {
       requestId: planApprovalItemId,
       kind: "plan_approval",
@@ -48743,29 +48816,14 @@ export function createAgentChatService(args: {
     if (hasExistingApproval || (turnId && managed.codexPlanHandoffs?.some((record) => record.submitted && record.turnId === turnId))) return true;
 
     const planApprovalItemId = randomUUID();
-    const request: PendingInputRequest = {
-      requestId: planApprovalItemId,
+    const request = buildPlanApprovalRequest({
       itemId: planApprovalItemId,
       source: "codex",
-      kind: "plan_approval",
-      title: "Plan Ready for Review",
-      description: planText,
-      questions: [{
-        id: "plan_decision",
-        header: "Implementation Plan",
-        question: planText,
-        options: [
-          { label: "Implement", value: "approve", recommended: true },
-          { label: "Keep planning", value: "reject" },
-        ],
-        allowsFreeform: true,
-      }],
-      allowsFreeform: true,
-      blocking: true,
-      canProceedWithoutAnswer: false,
-      providerMetadata: { tool: "codexPlanApproval", planHandoffSupported: managed.session.surface !== "personal" },
+      planText: planText,
       turnId: turnId ?? runtime.activeTurnId ?? null,
-    };
+      handoffSupported: managed.session.surface !== "personal",
+      providerMetadata: { tool: "codexPlanApproval" },
+    });
     runtime.approvals.set(planApprovalItemId, {
       requestId: planApprovalItemId,
       kind: "plan_approval",
@@ -53439,7 +53497,7 @@ export function createAgentChatService(args: {
       runtime.startedTurnId = null;
       runtime.pendingTurnPlanningApprovalGuarded = null;
       // The thread is gone, so nothing here can be recovered or answered later.
-      settleCodexPendingInputs(managed, runtime);
+      settleOpenCards(managed, { reason: "turn_failed", runtime });
       await interruptActiveCodexSubagentTurns(managed, runtime);
       markSessionIdleWithFreshCache(managed);
       if (managed.session.threadId === deletedThreadId) {
@@ -55901,13 +55959,15 @@ export function createAgentChatService(args: {
   const CLAUDE_SUPPORTED_DIALOG_KINDS = ["resume_return"] as const;
 
   /**
-   * Raise a blocking card for a Claude SDK callback and wait for its answer.
+   * Raise a blocking card for a Claude SDK callback and wait for its answer,
+   * on the shared card path (`parkLocalPendingInput`): every turn-ending path
+   * settles `localPendingInputs`, and a waiter parked anywhere else survives
+   * the death of the runtime holding it. What stays Claude's own: the idle
+   * watchdog pauses while the person decides, and an automation run with
+   * nobody behind it is refused on the spot so the model is told why.
    *
-   * It parks on `runtime.approvals` and not a private map: every turn-ending
-   * path already settles that registry, and a waiter parked anywhere else
-   * survives the death of the runtime holding it. When the SDK aborts the
-   * request first, nobody answered, so this writes the cancel receipt itself;
-   * without it the card is redrawn by the next re-derivation with no waiter.
+   * When the SDK aborts the request first (Claude withdrew it), the card is
+   * cancelled with its receipt and the result says `abandoned`.
    */
   const parkClaudeCard = async (
     managed: ManagedChatSession,
@@ -55915,7 +55975,6 @@ export function createAgentChatService(args: {
     pendingRequest: PendingInputRequest,
     signal: AbortSignal | undefined,
     ui: { kind: "command" | "file_change" | "tool_call"; description: string; detail?: Record<string, unknown> },
-    cardKind: PendingClaudeApproval["kind"] = "question",
   ): Promise<{
     abandoned: boolean;
     /** Set when nobody could answer: the card was refused on the spot. */
@@ -55923,10 +55982,10 @@ export function createAgentChatService(args: {
     response: { decision?: AgentChatApprovalDecision; answers?: Record<string, string | string[]>; responseText?: string | null };
   }> => {
     const itemId = pendingRequest.itemId ?? pendingRequest.requestId;
-    emitPendingInputRequest(managed, pendingRequest, ui);
     // The card and its receipt are still written, so the run says what was
     // refused. See `refuseCardNobodyCanAnswer`.
     if (sessionTurnCollectors.get(managed.session.id)?.unattended) {
+      emitPendingInputRequest(managed, pendingRequest, ui);
       emitPendingInputResolved(managed, {
         itemId,
         decision: "decline",
@@ -55936,39 +55995,34 @@ export function createAgentChatService(args: {
       noteCardRefusedUnattended(managed, pendingRequest);
       return { abandoned: false, unattended: true, response: { decision: "decline" } };
     }
-    let abandoned = false;
+    // A question-card client (iOS) renders a tool approval's options as chips
+    // and answers with `accept` plus the chosen value in `answers` — or, for a
+    // typed note, only in `responseText`. The approval's decision is what
+    // canUseTool reads, so without this a chip labeled "Deny" would allow the
+    // tool. Only a tool approval's options are this vocabulary (the plan card
+    // speaks approve/reject), so the request kind guards the mapping.
+    const decide = pendingRequest.kind === "approval"
+      ? (decision: AgentChatApprovalDecision, answers: Record<string, string | string[]> | undefined, responseText: string | null | undefined): AgentChatApprovalDecision =>
+        decision === "accept"
+          ? claudeApprovalDecisionFromOptionAnswers(
+            pendingRequest.questions,
+            normalizePendingInputAnswers(pendingRequest, answers, responseText),
+          ) ?? decision
+          : decision
+      : undefined;
+    runtime.pauseIdleWatchdog?.();
     try {
-      runtime.pauseIdleWatchdog?.();
-      const response = await new Promise<{
-        decision?: AgentChatApprovalDecision;
-        answers?: Record<string, string | string[]>;
-        responseText?: string | null;
-      }>((resolve) => {
-        const entry: PendingClaudeApproval = { kind: cardKind, resolve, request: pendingRequest };
-        runtime.approvals.set(itemId, entry);
-        if (!signal) return;
-        const onAbort = (): void => {
-          // Only when this entry is still the live one: a replaced waiter
-          // belongs to a newer card and must not be resolved by this signal.
-          if (runtime.approvals.get(itemId) !== entry) return;
-          runtime.approvals.delete(itemId);
-          abandoned = true;
-          resolve({ decision: "cancel" });
-        };
-        if (signal.aborted) onAbort();
-        else signal.addEventListener("abort", onAbort, { once: true });
-      });
-      if (abandoned) {
-        emitPendingInputResolved(managed, {
-          itemId,
-          decision: "cancel",
-          turnId: pendingRequest.turnId ?? null,
-          questions: pendingRequest.questions,
-        });
-      }
-      return { abandoned, response };
+      const response = await parkLocalPendingInput(managed, pendingRequest, ui, { signal, ...(decide ? { decide } : {}) });
+      const abandoned = signal?.aborted === true && response.decision === "cancel";
+      return {
+        abandoned,
+        response: {
+          ...(response.decision !== "none" ? { decision: response.decision as AgentChatApprovalDecision } : {}),
+          ...(response.rawAnswers ? { answers: response.rawAnswers } : {}),
+          responseText: response.responseText,
+        },
+      };
     } finally {
-      runtime.approvals.delete(itemId);
       runtime.resumeIdleWatchdog?.();
     }
   };
@@ -56055,9 +56109,6 @@ export function createAgentChatService(args: {
     return { behavior: "completed", result: choice };
   };
 
-  /** How long a Claude MCP prompt card waits for an answer before giving up. */
-  const CLAUDE_MCP_ELICITATION_TIMEOUT_MS = 5 * 60_000;
-
   /**
    * Render an MCP server's elicitation (a form it needs filled, or an
    * authorization link) as the one MCP card every provider raises
@@ -56070,7 +56121,8 @@ export function createAgentChatService(args: {
    * A form is never filled in for the person, full-auto included: full-auto
    * approves tools, and a form asks for a value only the person has. An
    * automation run with nobody behind it declines the card
-   * (`refuseCardNobodyCanAnswer`), and an unanswered card gives up after a while.
+   * (`refuseCardNobodyCanAnswer`). Otherwise the card waits for the person:
+   * there is no cutoff, and the quiet-turn watch says "Still waiting on you".
    */
   const buildClaudeElicitationHandler = (
     managed: ManagedChatSession,
@@ -56088,18 +56140,7 @@ export function createAgentChatService(args: {
       displayName: request.displayName,
       turnId: runtime.activeTurnId ?? null,
     });
-    const { response, answer } = await askMcpElicitation(managed, card, {
-      signal: options.signal,
-      timeoutMs: CLAUDE_MCP_ELICITATION_TIMEOUT_MS,
-    });
-    if (response.timedOut) {
-      emitChatEvent(managed, {
-        type: "system_notice",
-        noticeKind: "info",
-        message: `${card.serverName}'s request got no answer in 5 minutes, so it was skipped and the agent carried on.`,
-        turnId: runtime.activeTurnId ?? undefined,
-      });
-    }
+    const { answer } = await askMcpElicitation(managed, card, { signal: options.signal });
     if (answer.action !== "accept") return answer;
     return answer.content
       ? { action: "accept", content: answer.content as Record<string, string | number | boolean | string[]> }
@@ -58441,7 +58482,6 @@ export function createAgentChatService(args: {
         latestSnapshotRequestId: 0,
         usageRevision: 0,
       },
-      approvals: new Map<string, PendingClaudeApproval>(),
       interrupted: false,
       interruptEventsEmitted: false,
       spareBackgroundOnInterrupt: false,
@@ -61926,8 +61966,8 @@ export function createAgentChatService(args: {
         emitChatEvent(managed, { type: "status", turnStatus: "interrupted", turnId: interruptedTurnId });
         emitChatEvent(managed, { type: "done", turnId: interruptedTurnId, status: "interrupted" });
       }
-      // Settle the canUseTool approvals so the gate below passes.
-      settleClaudePendingApprovals(managed, runtime);
+      // Settle the open cards so the gate below passes.
+      settleOpenCards(managed, { reason: "restart", runtime });
       await clearClaudeSubagentStartIdsAfterSettlement(
         runtime,
         stopActiveClaudeSubagents(
@@ -70340,6 +70380,8 @@ export function createAgentChatService(args: {
         serverName,
         mode: "url",
         message: `${asked}\n\n${host ? `Opens ${host}. ` : ""}Cursor retries the tool when you allow it, so finish on that page first.`,
+        serverMessage: req.message.trim() || null,
+        retriesOnAccept: true,
         url: req.url,
         turnId: runtime.activeTurnId ?? null,
       }));
@@ -71795,11 +71837,11 @@ export function createAgentChatService(args: {
       // gave the chat away: nothing here may settle the chat's new turn.
       const ownsChat = managed.runtime === runtime;
       if (ownsChat) markSessionIdleWithFreshCache(managed);
-      settleCursorPermissionWaiters(
-        managed,
+      settleOpenCards(managed, {
+        reason: "turn_failed",
         runtime,
-        "Cursor tool approval was cancelled because the turn failed.",
-      );
+        providerReason: "Cursor tool approval was cancelled because the turn failed.",
+      });
       if (ownsChat) {
         const classified = runtime.interrupted ? null : classifyCursorTurnFailure(managed, error);
         if (classified) holdQueueIfUsageLimitFailure(managed, classified);
@@ -74315,7 +74357,7 @@ export function createAgentChatService(args: {
         const current = target?.runtime;
         // Matched by worker, not exit code: a worker killed by a signal has none.
         if (!target || current?.kind !== "copilot" || current.sdk !== acquired.pooled) return;
-        cancelPendingInputsFrom(target, "ade");
+        settleOpenCards(target, { reason: "worker_exit", runtime: current });
         cancelCopilotShellAuthPrompts(target, current);
         current.interrupted = true;
         current.turnSettled?.(true);
@@ -74347,16 +74389,19 @@ export function createAgentChatService(args: {
         const planText = typeof request.planContent === "string" && request.planContent.trim()
           ? request.planContent
           : typeof request.summary === "string" ? request.summary : "Review the proposed plan before Copilot continues.";
-        const response = await requestChatInput({
-          chatSessionId: target.session.id, title: "Copilot is ready to leave plan mode",
-          body: planText,
-          source: "ade", kind: "plan_approval", eventDescription: "Copilot is requesting approval to leave plan mode.",
-          questions: [{ id: "copilot-exit-plan", question: "Approve this plan and let Copilot continue?", options: [
-            { label: "Approve and continue", value: safeAction }, { label: "Reject", value: "reject" },
-          ] }],
+        const plan = buildPlanApprovalRequest({
+          itemId: randomUUID(), source: "copilot", planText, turnId: target.runtime?.kind === "copilot" ? target.runtime.activeTurnId ?? null : null,
         });
-        const choice = response.answers["copilot-exit-plan"]?.[0];
-        const approved = (response.decision === "accept" || response.decision === "accept_for_session") && choice !== "reject";
+        const response = await requestChatInput({
+          chatSessionId: target.session.id, title: plan.title ?? "Plan Ready for Review",
+          body: planText,
+          source: "copilot", kind: "plan_approval", eventDescription: "Copilot is requesting approval to leave plan mode.",
+          ...(plan.providerMetadata ? { providerMetadata: plan.providerMetadata } : {}),
+          questions: plan.questions.map((question) => ({ ...question, options: question.options ?? undefined })),
+        });
+        // The shared plan card answers `approve` / `reject`; Copilot continues
+        // with its own safe action (never Autopilot).
+        const approved = planAnswerApproves(response);
         if (!approved) return answeredOnCard(response, { approved: false, feedback: response.responseText || "Plan not approved in DAEX." });
         // Copilot leaves plan mode with manual approvals (see the worker's
         // applyPermissionMode), which is ADE's Ask.
@@ -74366,7 +74411,7 @@ export function createAgentChatService(args: {
           persistChatState(target);
           emitSessionModeMeta(target);
         }
-        return answeredOnCard(response, { approved: true, selectedAction: choice && actions.includes(choice) ? choice : safeAction });
+        return answeredOnCard(response, { approved: true, selectedAction: safeAction });
       };
       acquired.pooled.bridge.onPermissionRequest = async (chatId, _waiterId, rawRequest) => {
         const target = managedSessions.get(chatId);
@@ -74462,7 +74507,7 @@ export function createAgentChatService(args: {
           chatSessionId: target.session.id,
           title,
           body: summary,
-          source: "ade",
+          source: "copilot",
           kind: kind === "exit_plan_mode" ? "plan_approval" : "approval",
           providerMetadata: { copilotSdk: true, request },
           eventDescription: summary,
@@ -74502,7 +74547,7 @@ export function createAgentChatService(args: {
           chatSessionId: target.session.id,
           title: "Copilot is asking a question",
           body: typeof request.question === "string" ? request.question : "Copilot needs your input to continue.",
-          source: "ade",
+          source: "copilot",
           kind: "structured_question",
           questions: [{
             id: "copilot-user-input",
@@ -74540,7 +74585,7 @@ export function createAgentChatService(args: {
             body: recovery
               ? `${originalModel ?? "This model"} hit a rate limit. Continue this turn on Auto, which picks an available model? Nothing is sent again.${retryAfter}`
               : `Switch this chat to Auto, which picks an available model?${retryAfter}`,
-            source: "ade",
+            source: "copilot",
             kind: "structured_question",
             // Never "Always": `yes_always` writes Copilot's own
             // `continueOnAutoMode` setting, which then applies outside DAEX too.
@@ -74575,7 +74620,7 @@ export function createAgentChatService(args: {
         if (!target || target.runtime?.kind !== "copilot") return { action: "cancel" };
         const request = rawRequest && typeof rawRequest === "object" ? rawRequest as Record<string, unknown> : {};
         const { response, answer } = await askMcpElicitation(target, buildMcpElicitationCard({
-          source: "ade",
+          source: "copilot",
           itemId: `mcp-elicitation:copilot:${typeof request.requestId === "string" && request.requestId ? request.requestId : randomUUID()}`,
           serverName: typeof request.elicitationSource === "string" ? request.elicitationSource : null,
           mode: typeof request.mode === "string" ? request.mode : null,
@@ -75168,11 +75213,11 @@ export function createAgentChatService(args: {
         });
       }
       if (existing.poolKey !== poolKey || !workerAlive) {
-        settleDroidPermissionWaiters(
-          managed,
-          existing,
-          "Droid tool approval was cancelled because the runtime restarted.",
-        );
+        settleOpenCards(managed, {
+          reason: "restart",
+          runtime: existing,
+          providerReason: "Droid tool approval was cancelled because the runtime restarted.",
+        });
         releaseDroidSdkConnection(existing.poolKey, existing.poolGeneration);
         managed.runtime = null;
       } else {
@@ -75546,11 +75591,11 @@ export function createAgentChatService(args: {
         || msg.toLowerCase().includes("abort")
         || msg.toLowerCase().includes("interrupt");
 
-      settleDroidPermissionWaiters(
-        managed,
+      settleOpenCards(managed, {
+        reason: "turn_failed",
         runtime,
-        "Droid tool approval was cancelled because the turn failed.",
-      );
+        providerReason: "Droid tool approval was cancelled because the turn failed.",
+      });
 
       if (!treatAsInterrupt) holdQueueIfUsageLimitFailure(managed, classified);
       cancelQueuedSteers(managed, runtime, treatAsInterrupt ? "interrupted" : "failed");
@@ -81709,8 +81754,7 @@ export function createAgentChatService(args: {
       // A Stop that spares background children spares their cards; the
       // modes that stop them settled them above, so their cards go here.
       const settles = (request: PendingInputRequest): boolean => !subagentCardIsLive(managed, request);
-      settleOpenCodePendingApprovals(managed, runtime, (pending) => settles(pending.request));
-      settleOpenCodePendingForms(managed, runtime, settles);
+      settleOpenCards(managed, { reason: "stop", runtime, only: settles });
       try {
         await runtime.handle.client.session.interrupt({ sessionID: runtime.handle.sessionId });
         // An idle session emits no `execution.interrupted`: a turn whose
@@ -81747,7 +81791,7 @@ export function createAgentChatService(args: {
         }
         rt.queuedMessageIdBySteerId.clear();
       }
-      cancelPendingInputsFrom(managed, "ade");
+      settleOpenCards(managed, { reason: "stop", runtime: rt });
       // A Stop that keeps the queue interrupts only the main turn
       // (`interruptMainTurn({ flushQueued: true })`); Copilot then runs its
       // queue as a turn DAEX follows (`followCopilotOwnTurn`). The background
@@ -81802,11 +81846,11 @@ export function createAgentChatService(args: {
           });
         }
       }
-      settleCursorPermissionWaiters(
-        managed,
-        rt,
-        "Cursor tool approval was cancelled because the turn was interrupted.",
-      );
+      settleOpenCards(managed, {
+        reason: "stop",
+        runtime: rt,
+        providerReason: "Cursor tool approval was cancelled because the turn was interrupted.",
+      });
       if (stopModeClearsQueue(mode)) cancelQueuedSteers(managed, rt, "interrupted");
       return result;
     }
@@ -81836,7 +81880,7 @@ export function createAgentChatService(args: {
       } catch {
         // ignore
       }
-      cancelPendingInputsFrom(managed, "pi", "ade");
+      settleOpenCards(managed, { reason: "stop", runtime: rt });
       persistChatState(managed);
       return result;
     }
@@ -81877,7 +81921,7 @@ export function createAgentChatService(args: {
       // Answer the open permission cards before the cancel. `session.cancel`
       // does the same for the host's own bridge; this drains ADE's side so a
       // card cannot outlive the turn it belongs to.
-      cancelPendingInputsFrom(managed, "acp", "ade");
+      settleOpenCards(managed, { reason: "stop", runtime: rt });
       try {
         await rt.session.cancel("the user stopped this turn");
       } catch (error) {
@@ -81901,7 +81945,7 @@ export function createAgentChatService(args: {
       if (stopModeClearsQueue(mode)) {
         cancelQueuedSteers(managed, { pendingSteers: [], activeTurnId: null }, "interrupted");
       }
-      cancelPendingInputsFrom(managed, "acp", "ade");
+      settleOpenCards(managed, { reason: "stop", runtime: null });
       setSessionIdle(managed);
       persistChatState(managed);
       return result;
@@ -81953,7 +81997,7 @@ export function createAgentChatService(args: {
       if (stopModeClearsQueue(mode)) {
         cancelQueuedSteers(managed, { pendingSteers: [], activeTurnId: null }, "interrupted");
       }
-      cancelPendingInputsFrom(managed, "muse");
+      settleOpenCards(managed, { reason: "stop", runtime: null });
       setSessionIdle(managed);
       persistChatState(managed);
       return result;
@@ -81979,11 +82023,11 @@ export function createAgentChatService(args: {
           });
         });
       }
-      settleDroidPermissionWaiters(
-        managed,
-        rt,
-        "Droid tool approval was cancelled because the turn was interrupted.",
-      );
+      settleOpenCards(managed, {
+        reason: "stop",
+        runtime: rt,
+        providerReason: "Droid tool approval was cancelled because the turn was interrupted.",
+      });
       if (stopModeClearsQueue(mode)) cancelQueuedSteers(managed, rt, "interrupted");
       return result;
     }
@@ -82017,7 +82061,7 @@ export function createAgentChatService(args: {
         // The teardown keeps an unanswered plan card (a crash must leave it
         // answerable). A clearing Stop discards it, as on a live runtime
         // below; `stop_only` leaves it for the user.
-        if (stopModeClearsQueue(mode)) settleCodexPendingInputs(managed, deadRuntime);
+        if (stopModeClearsQueue(mode)) settleOpenCards(managed, { reason: "stop", runtime: deadRuntime });
         dropDeadCodexRuntime(managed, "settle");
         persistChatState(managed);
         return result;
@@ -82041,7 +82085,7 @@ export function createAgentChatService(args: {
       // because the request behind the card dies with the turn either way.
       const settleCardsIfClearing = (): void => {
         if (!stopModeClearsQueue(mode)) return;
-        settleCodexPendingInputs(managed, runtime);
+        settleOpenCards(managed, { reason: "stop", runtime });
       };
       // Codex's queue lives on the app-server and runs on its own after a stop,
       // so a clearing Stop cancels it here.
@@ -82327,11 +82371,11 @@ export function createAgentChatService(args: {
     // A Stop that spares background subagents spares their open cards: the
     // subagent is still running and still waits on the answer. Every other
     // card belongs to the stopped turn.
-    settleClaudePendingApprovals(
-      managed,
+    settleOpenCards(managed, {
+      reason: "stop",
       runtime,
-      stopModeStopsBackground(mode) ? undefined : (pending) => !keepsBackgroundSubagentCard(managed, pending.request),
-    );
+      ...(stopModeStopsBackground(mode) ? {} : { only: (request: PendingInputRequest) => !keepsBackgroundSubagentCard(managed, request) }),
+    });
 
     persistChatState(managed);
     logger.info("agent_chat.turn_interrupt_completed", {
@@ -83332,10 +83376,6 @@ export function createAgentChatService(args: {
         }
         return null;
       }
-      case "claude": {
-        const approval = runtime.approvals.keys().next().value;
-        return typeof approval === "string" && approval.trim().length ? approval : null;
-      }
       case "opencode": {
         const approval = runtime.pendingApprovals.keys().next().value;
         return typeof approval === "string" && approval.trim().length ? approval : null;
@@ -83345,6 +83385,7 @@ export function createAgentChatService(args: {
         const permission = runtime.permissionWaiters.keys().next().value;
         return typeof permission === "string" && permission.trim().length ? permission : null;
       }
+      case "claude":
       case "pi":
       case "copilot":
       case "acp":
@@ -88422,10 +88463,6 @@ export function createAgentChatService(args: {
         for (const followup of runtime.pendingPlanFollowups.splice(0)) {
           rememberPendingItem(followup.itemId, followup.turnId);
         }
-      } else if (runtime?.kind === "claude") {
-        for (const [itemId, pending] of runtime.approvals) {
-          rememberPendingItem(itemId, pending.request?.turnId);
-        }
       } else if (runtime?.kind === "opencode") {
         for (const [itemId, pending] of runtime.pendingApprovals) {
           rememberPendingItem(itemId, pending.request.turnId);
@@ -88462,9 +88499,9 @@ export function createAgentChatService(args: {
         // The interrupt above settles these too. This is the net for the cases
         // where it could not run or bailed early: no runtime, no thread id, or a
         // provider interrupt that threw and was only logged.
-        settleCodexPendingInputs(managed, runtime);
+        settleOpenCards(managed, { reason: "settle", runtime });
       } else if (runtime?.kind === "claude") {
-        settleClaudePendingApprovals(managed, runtime);
+        settleOpenCards(managed, { reason: "settle", runtime });
         runtime.busy = false;
         runtime.activeTurnId = null;
       } else if (runtime?.kind === "opencode") {
@@ -88746,8 +88783,11 @@ export function createAgentChatService(args: {
       logger.info("agent_chat.answer_continued_after_restart", { sessionId, itemId, outcome, provider: managed.session.provider });
       emitPendingInputResolved(managed, {
         itemId,
-        // An acceptance nothing acted on is not recorded as one.
-        decision: outcome === "not_saved" ? "cancel" : outcome === "declined" ? "decline" : decision,
+        // An acceptance nothing acted on is not recorded as one: an allowed
+        // tool never ran (the request ended with the restart), and a key that
+        // was not saved is not an answer. Only a sign-in that really finished
+        // keeps its accept.
+        decision: outcome === "declined" ? "decline" : outcome === "signed_in" ? decision : "cancel",
         turnId: request.turnId ?? null,
         questions: [],
       });
@@ -88755,8 +88795,10 @@ export function createAgentChatService(args: {
         type: "system_notice",
         noticeKind: "info",
         message: outcome === "not_saved"
-          ? `${BRAND.NAME} restarted while this waited, so nothing was saved. The agent was told to ask again.`
-          : `${BRAND.NAME} restarted while this waited, so it told the agent to go on.`,
+          ? `${AGENT_CARD_LABELS.endedOnRestart}, so nothing was saved. ${BRAND.NAME} told the agent to ask again.`
+          : outcome === "allowed"
+            ? `${AGENT_CARD_LABELS.endedOnRestart}, so it never ran. ${BRAND.NAME} told the agent you allowed it, so it can run it again.`
+            : `${AGENT_CARD_LABELS.endedOnRestart}. ${BRAND.NAME} told the agent your answer so it can go on.`,
       });
       persistChatState(managed);
       return;
@@ -88872,15 +88914,16 @@ export function createAgentChatService(args: {
         }
       }
       managed.localPendingInputs.delete(itemId);
+      const effectiveDecision = localPending.decide?.(resolvedDecision, answers, responseText) ?? resolvedDecision;
       emitPendingInputResolved(managed, {
         itemId,
-        decision: resolvedDecision,
+        decision: effectiveDecision,
         turnId: localPending.request.turnId ?? null,
         answers,
         responseText,
         questions: localPending.request.questions,
       });
-      localPending.resolve({ decision: resolvedDecision, answers, responseText, ...(byPerson ? { byPerson: true } : {}) });
+      localPending.resolve({ decision: effectiveDecision, answers, responseText, ...(byPerson ? { byPerson: true } : {}) });
       if (managed.runtime?.kind === "codex") {
         resumeCodexTurnWatchdogAfterInput(
           managed,
@@ -89025,47 +89068,15 @@ export function createAgentChatService(args: {
     }
 
     if (managed.runtime?.kind === "claude") {
-      const pending = managed.runtime.approvals.get(itemId);
-      if (!pending) {
-        // The approval may have already been resolved (e.g. double-click,
-        // turn interrupted, or stale UI state). Settle rather than throw —
-        // but settle with a receipt, not silence. See
-        // `settleUnclaimedPendingInput`.
-        logger.warn("agent_chat.claude_approval_not_found", {
-          sessionId,
-          itemId,
-          decision: resolvedDecision,
-        });
-        await settleUnclaimedPendingInput(managed, itemId, resolvedDecision, { answers, responseText });
-        return;
-      }
-      managed.runtime.approvals.delete(itemId);
-      // A question-card client (iOS) renders a tool approval's options as chips
-      // and answers with `accept` plus the chosen value in `answers` — or, for
-      // a typed note, only in `responseText`. The approval's decision is what
-      // canUseTool reads, so without this a chip labeled "Deny" would allow the
-      // tool and a note saying "deny" would too. Only an `accept` needs
-      // reading: the verdict controls already send the decision itself.
-      // `runtime.approvals` also holds `AskUserQuestion` (kind "question") and
-      // the plan approval (request kind "plan_approval", vocabulary
-      // approve/reject), so the REQUEST kind guards the mapping: only a tool
-      // approval's options are this vocabulary.
-      const approvalAnswers = pending.request?.kind === "approval"
-        ? normalizePendingInputAnswers(pending.request, answers, responseText)
-        : null;
-      const optionDecision = resolvedDecision === "accept" && approvalAnswers
-        ? claudeApprovalDecisionFromOptionAnswers(pending.request?.questions, approvalAnswers)
-        : null;
-      const effectiveDecision = optionDecision ?? resolvedDecision;
-      pending.resolve({ decision: effectiveDecision, answers, responseText });
-      emitPendingInputResolved(managed, {
+      // Claude's cards park in `localPendingInputs` (`parkClaudeCard`), which
+      // answered above. One that is gone already resolved (a double click, an
+      // interrupted turn, stale UI): settle with a receipt, not silence.
+      logger.warn("agent_chat.claude_approval_not_found", {
+        sessionId,
         itemId,
-        decision: effectiveDecision,
-        turnId: pending.request?.turnId ?? null,
-        answers,
-        responseText,
-        questions: pending.request?.questions ?? [],
+        decision: resolvedDecision,
       });
+      await settleUnclaimedPendingInput(managed, itemId, resolvedDecision, { answers, responseText });
       return;
     }
 
@@ -89581,7 +89592,7 @@ export function createAgentChatService(args: {
     const banked = managed.asyncQuestions.get(trimmedItemId);
     const request = banked?.request
       ?? managed.localPendingInputs.get(trimmedItemId)?.request
-      ?? (managed.runtime?.kind === "codex" || managed.runtime?.kind === "claude"
+      ?? (managed.runtime?.kind === "codex"
         ? managed.runtime.approvals.get(trimmedItemId)?.request
         : undefined);
     if (banked?.responding) {
@@ -89632,7 +89643,7 @@ export function createAgentChatService(args: {
     }
     const request = managed.asyncQuestions.get(trimmedItemId)?.request
       ?? managed.localPendingInputs.get(trimmedItemId)?.request
-      ?? (managed.runtime?.kind === "codex" || managed.runtime?.kind === "claude"
+      ?? (managed.runtime?.kind === "codex"
         ? managed.runtime.approvals.get(trimmedItemId)?.request
         : undefined);
     return isUserOnlyConsentCard(request?.providerMetadata ?? null);
@@ -98014,7 +98025,9 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     request: PendingInputRequest,
     ui: { kind: "command" | "file_change" | "tool_call"; description: string; detail?: Record<string, unknown> },
-    args: Pick<RequestChatInputArgs, "timeoutMs" | "signal" | "beforeAccept"> = {},
+    args: Pick<RequestChatInputArgs, "timeoutMs" | "signal" | "beforeAccept"> & {
+      decide?: NonNullable<ManagedChatSession["localPendingInputs"] extends Map<string, infer E> ? E : never>["decide"];
+    } = {},
   ): Promise<{
     decision: string;
     answers: Record<string, string[]>;
@@ -98039,7 +98052,12 @@ export function createAgentChatService(args: {
         resolve({ decision: "cancel" });
         return;
       }
-      managed.localPendingInputs.set(itemId, { request, resolve, ...(args.beforeAccept ? { beforeAccept: args.beforeAccept } : {}) });
+      managed.localPendingInputs.set(itemId, {
+        request,
+        resolve,
+        ...(args.beforeAccept ? { beforeAccept: args.beforeAccept } : {}),
+        ...(args.decide ? { decide: args.decide } : {}),
+      });
       emitPendingInputRequest(managed, request, ui);
       args.signal?.addEventListener("abort", onAbort, { once: true });
       if (args.timeoutMs && args.timeoutMs > 0) {

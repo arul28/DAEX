@@ -18,6 +18,7 @@
  * picked value is what goes back, so "Always allow for this file" is the
  * server's own persistent grant.
  */
+import { attachAgentCard, buildMcpElicitationAgentCard } from "../../../shared/agentCard";
 import { readRecord } from "../../../shared/readRecord";
 import type { PendingInputQuestion, PendingInputRequest, PendingInputSource } from "../../../shared/types";
 
@@ -277,6 +278,13 @@ export type McpElicitationRequestInput = {
   foldOtherFields?: boolean;
   /** More `providerMetadata` for the card (Codex's `approvalKind` and `toolName`). */
   metadata?: Record<string, unknown>;
+  /** Cursor: an accept retries the tool at once, so the link card says to finish first. */
+  retriesOnAccept?: boolean;
+  /**
+   * The server's own words for the card's descriptor, when `message` carries
+   * provider text around them (Cursor adds the host and its retry note).
+   */
+  serverMessage?: string | null;
   turnId: string | null;
 };
 
@@ -313,6 +321,16 @@ export function buildMcpElicitationCard(input: McpElicitationRequestInput): McpE
     ...(url ? { url } : {}),
     ...input.metadata,
   };
+  const toolName = readString(input.metadata?.toolName);
+  const agentCard = buildMcpElicitationAgentCard({
+    serverName,
+    toolName,
+    mode: !input.approvalOnly && mode === "url" && url ? "link" : questions.length ? "answer" : "approve",
+    url,
+    message: input.serverMessage !== undefined ? input.serverMessage : readString(input.message),
+    persistScope,
+    retriesOnAccept: input.retriesOnAccept === true,
+  });
   return {
     request: {
       requestId: input.requestId ?? input.itemId,
@@ -325,7 +343,7 @@ export function buildMcpElicitationCard(input: McpElicitationRequestInput): McpE
       allowsFreeform: questions.some((question) => question.allowsFreeform === true),
       blocking: true,
       canProceedWithoutAnswer: false,
-      providerMetadata: { mcpElicitation: true, ...detail },
+      providerMetadata: attachAgentCard({ providerMetadata: { mcpElicitation: true, ...detail } }, agentCard).providerMetadata,
       turnId: input.turnId,
     },
     ui: { kind: "tool_call", description, detail },
