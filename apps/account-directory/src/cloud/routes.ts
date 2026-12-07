@@ -1,7 +1,6 @@
 import { adsOnHere, countStoredFirstProof, firstMessageRoom, freeSmallWayOut, messageTurnIds, nextProofDayAt, noRoomOf, noteActivityReport, noteOutsideAgentWork, proofDayFull, readWakePrice, syncComputerPrice, wakeRateMilli, type ProofAnswer } from "./adPrice";
 import { firstMessageRate, proofIds, proveWakeMessage } from "./adProof";
 import { authenticate } from "../callerToken";
-import { buildAccountMachineListPayload } from "../directory";
 import { accountTokenStaleResponse, refuseSignedOutMachine } from "../machineGrants";
 import { accountWithUnsettledPhones, liveUsedWithPhones } from "./credits";
 import { handleCloudWakeRequest, isCloudWakeRequest, type MacTimedWake } from "../cloudWake";
@@ -10,6 +9,7 @@ import { captureCloudAction, cloudActionTracker, type CloudActionOrigin, type Cl
 import { CloudBillingError, accountReturnUrl, createCheckoutUrl, createFreeUnlockUrl, createPortalUrl, pickPlanCleanup, setExtraHours, webReturnUrl, type BillingReturnUrlFor } from "./billing";
 import { parseSustainedCpuReport, recordSustainedCpu } from "./abuseSignals";
 import { buildAccountState } from "./accountState";
+import { handleCloudBootstrap } from "./bootstrap";
 import { deleteSavedChatsForLaneEverywhere, routeSavedChats } from "./chats";
 import { handleUploadPrProof } from "./prProof";
 import { readComputerSignal, settleFreePlanComputer } from "./freePlan";
@@ -174,11 +174,13 @@ import {
   SAVED_DELETE_CLAIM_STALE_MS,
   takeFromDeletes,
   takeRequest,
+  withBotLinks,
   type AccountRow,
   type CloudEnv,
   type CloudRequestBucket,
   type ComputerRow,
 } from "./store";
+import { readCloudSettings, type CloudSettings } from "./settings";
 import {
   CloudUpdateInProgressError,
   MAC_TEMPLATE_VERSION,
@@ -2127,14 +2129,25 @@ async function handleTemplate(env: CloudEnv, provider: CloudProvider): Promise<R
   return json({ exists: await provider.hasTemplate(templateVersion) });
 }
 
-async function buildInstancesPayload(env: CloudEnv, userId: string, provider: CloudProvider): Promise<{ data: unknown[] }> {
+async function buildInstancesPayload(
+  env: CloudEnv,
+  userId: string,
+  provider: CloudProvider,
+  preloaded?: {
+    shownWithSpend?: { rows: ComputerRow[]; settled: Map<string, number> | null };
+    settings?: CloudSettings;
+    macShown?: boolean;
+  },
+): Promise<{ data: CloudInstance[] }> {
   // The rows and each computer's settled spend this period, from one snapshot.
   const [{ rows, settled: spent }, targets] = await Promise.all([
-    listShownComputersWithSpend(env, userId),
+    preloaded?.shownWithSpend !== undefined
+      ? Promise.resolve(preloaded.shownWithSpend)
+      : listShownComputersWithSpend(env, userId),
     readUpdateTargets(env),
   ]);
   // A Mac the switch doesn't reach reads as a plain stopped computer whose wake answers one sentence (`hiddenMacInstance`).
-  const macHidden = rows.some(isMacRow) && !await macReaches(env, userId);
+  const macHidden = rows.some(isMacRow) && !(preloaded?.macShown ?? await macReaches(env, userId, preloaded?.settings));
   // Agent 37's list is kept a few seconds (`instanceListCache.ts`), except right after this account's rows changed.
   const changedSince = Date.now() - INSTANCE_LIST_TTL_S * 1000;
   const fresh = rows.some((row) => isPendingId(row.instance_id) || row.created_at > changedSince || row.status_changed_at > changedSince);
@@ -2626,7 +2639,12 @@ const CORS_HEADERS = new Set(["authorization", "content-type", "x-ade-correlatio
 function withCors(response: Response, origin: string): Response {
   const headers = new Headers(response.headers);
   headers.set("access-control-allow-origin", origin);
-  headers.set("access-control-expose-headers", "ETag");
+  const existingExpose = headers.get("access-control-expose-headers");
+  if (!existingExpose) {
+    headers.set("access-control-expose-headers", "ETag");
+  } else if (!existingExpose.split(",").some((header) => header.trim().toLowerCase() === "etag")) {
+    headers.set("access-control-expose-headers", `${existingExpose}, ETag`);
+  }
   headers.set("vary", "Origin");
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
@@ -2799,7 +2817,8 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
       // A Mac is never past due (only Agent 37 suspends a computer), so it skips the list.
       if (!awake && provider && !isMacRow(computer)) {
         // The provider suspends a computer whose plan payment failed: the server's own sentence, before anything is stored.
-        const listed = (await provider.listInstances(keepInstanceList(env, false), { rows: [] })).find((instance) => instance.id === computer.instance_id);
+        // Pass `[computer]` so `computerProvider.listInstances` calls Agent 37 while skipping Mac lookups.
+        const listed = (await provider.listInstances(keepInstanceList(env, false), { rows: [computer] })).find((instance) => instance.id === computer.instance_id);
         if (listed?.pastDue) return fail("plan_past_due", CLOUD_PLAN_PAST_DUE_SENTENCE, 402);
       }
       const capped = await awakeRoom(env, computer, now, AWAKE_CAP_WAIT_MS);
@@ -3013,15 +3032,12 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     return await jsonWithEtag(request, { ...(await buildAccountState(env, caller.userId, Date.now(), request)), blocked: true });
   }
   if (blocked && path === CLOUD_PATHS.bootstrap) {
-    const nowBlocked = Date.now();
-    const [machines, accountState] = await Promise.all([
-      buildAccountMachineListPayload(env, caller.userId, nowBlocked),
-      buildAccountState(env, caller.userId, nowBlocked, request),
-    ]);
-    return await jsonWithEtag(request, {
-      machines,
-      account: { ...accountState, blocked: true },
-      instances: null,
+    return await handleCloudBootstrap({
+      request,
+      env,
+      userId: caller.userId,
+      now: Date.now(),
+      blocked: true,
     });
   }
   if (isCloudWakeRequest(url)) {
@@ -3050,7 +3066,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   const ctx: CloudRequestContext = { now, waitUntil };
   // One free plan per computer (`freePlan.ts`) and per GitHub account (`freePlanGithub.ts`): settled before the request's own hours check.
   const freePlanMoment = freePlanMomentOf(request.method, path);
-  let preloadedAccount: Awaited<ReturnType<typeof loadAccount>> | undefined;
+  let preloadedAccount: AccountRow | undefined;
   if (freePlanMoment || startsComputerElsewhere(request.method, path)) {
     preloadedAccount = await loadAccount(env, caller.userId, now);
     const computerChanged = freePlanMoment
@@ -3069,32 +3085,16 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   if (path === CLOUD_PATHS.bootstrap) {
     if (request.method !== "GET") return notFound();
     const includeInstances = url.searchParams.get("instances") !== "0";
-    const [machines, accountState, instancesResult] = await Promise.all([
-      buildAccountMachineListPayload(env, caller.userId, now),
-      buildAccountState(env, caller.userId, now, request, { account: preloadedAccount }),
-      includeInstances && provider
-        ? buildInstancesPayload(env, caller.userId, provider)
-            .then((value) => ({ ok: true as const, value }))
-            .catch((error: unknown) => {
-              if (error instanceof CloudProviderError) {
-                if (error.status === 401 || error.status === 403 || error.status >= 500 || error.status === 0) {
-                  reportCloudFailure("cloud.provider_call_failed", { code: error.code, status: error.status, route: "bootstrap" });
-                }
-              } else {
-                reportCloudFailure("cloud.bootstrap_instances_failed", {
-                  userId: caller.userId,
-                  message: error instanceof Error ? error.message : "unknown",
-                });
-              }
-              return { ok: false as const, value: null };
-            })
-        : Promise.resolve({ ok: true as const, value: null }),
-    ]);
-    return await jsonWithEtag(request, {
-      machines,
-      account: accountState,
-      instances: instancesResult.value,
-      ...(!instancesResult.ok ? { instancesError: true } : {}),
+    return await handleCloudBootstrap({
+      request,
+      env,
+      userId: caller.userId,
+      now,
+      blocked: false,
+      preloadedAccount,
+      loadInstances: includeInstances && provider
+        ? (preloaded) => buildInstancesPayload(env, caller.userId, provider, preloaded)
+        : undefined,
     });
   }
   // The ADE Cloud iPhone: no computer, so no provider (`phones.ts`). A chat link is a write of its own bucket.

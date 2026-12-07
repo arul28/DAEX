@@ -199,7 +199,11 @@ type IndexRow = {
   updated_at: number;
   machine_name: string | null;
   last_seen_at: number | null;
-  cloud_status: string | null;
+};
+
+type CloudStatusRow = {
+  machine_key_lower: string;
+  status: string;
 };
 
 async function handleList(url: URL, env: AccountLaneEnv, userId: string, now: number): Promise<Response> {
@@ -218,33 +222,53 @@ async function handleList(url: URL, env: AccountLaneEnv, userId: string, now: nu
     where.push("l.pr_number = ?");
     binds.push(pr);
   }
-  // The machine's name and when it was last seen from the roster. A resting cloud computer reads `online:false` and `cloud:true`.
-  const rows = (await env.DB.prepare(`
-    select l.machine_key, l.lane_id, l.project_id, l.project_key, l.name, l.branch, l.pr_number, l.is_primary, l.updated_at,
-      m.name as machine_name, m.last_seen_at,
-      (select c.status from cloud_computers c where c.user_id = l.user_id and lower(c.machine_key) = lower(l.machine_key) and c.deleted_at is null
-        order by c.created_at desc limit 1) as cloud_status
-    from account_lane_index l left join machines m on m.user_id = l.user_id and m.machine_key = l.machine_key
-    where ${where.join(" and ")} order by l.updated_at desc limit ?
-  `).bind(...binds, MAX_LIST).all<IndexRow>()).results ?? [];
+  // Batch the lane list and live cloud computers in ONE D1 round trip, joining
+  // by `lower(machine_key)` in JS instead of a per-row correlated subquery.
+  const [lanesResult, cloudResult] = await env.DB.batch([
+    env.DB.prepare(`
+      select l.machine_key, l.lane_id, l.project_id, l.project_key, l.name, l.branch, l.pr_number, l.is_primary, l.updated_at,
+        m.name as machine_name, m.last_seen_at
+      from account_lane_index l left join machines m on m.user_id = l.user_id and m.machine_key = l.machine_key
+      where ${where.join(" and ")} order by l.updated_at desc limit ?
+    `).bind(...binds, MAX_LIST),
+    env.DB.prepare(`
+      select lower(machine_key) as machine_key_lower, status
+      from cloud_computers
+      where user_id = ? and deleted_at is null and machine_key is not null
+      order by created_at desc
+    `).bind(userId),
+  ]);
+  const rows = (lanesResult?.results ?? []) as IndexRow[];
+  const cloudStatusByKey = new Map<string, string>();
+  for (const computer of (cloudResult?.results ?? []) as CloudStatusRow[]) {
+    // Use SQLite's `lower(machine_key)` directly so non-ASCII characters (e.g.
+    // Kelvin sign U+212A) match SQLite's ASCII-only folding identically.
+    // Ordered by `created_at desc`, so the first row per machine key wins.
+    if (!cloudStatusByKey.has(computer.machine_key_lower)) {
+      cloudStatusByKey.set(computer.machine_key_lower, computer.status);
+    }
+  }
   const configured = Number(env.ONLINE_WINDOW_MS);
   const windowMs = Number.isFinite(configured) && configured >= 0 ? Math.trunc(configured) : DEFAULT_ONLINE_WINDOW_MS;
   return json({
-    lanes: rows.map((row): AccountLaneIndexRow => ({
-      laneId: row.lane_id,
-      projectId: row.project_id,
-      projectKey: row.project_key,
-      name: row.name,
-      branch: row.branch,
-      prNumber: row.pr_number,
-      isPrimary: row.is_primary === 1,
-      machineKey: row.machine_key,
-      machineName: row.machine_name,
-      online: typeof row.last_seen_at === "number" && now - row.last_seen_at <= windowMs
-        && (row.cloud_status == null || row.cloud_status === "running" || row.cloud_status === "restarting" || row.cloud_status === "updating"),
-      cloud: row.cloud_status != null,
-      updatedAt: row.updated_at,
-    })),
+    lanes: rows.map((row): AccountLaneIndexRow => {
+      const cloudStatus = cloudStatusByKey.get(row.machine_key.toLowerCase()) ?? null;
+      return {
+        laneId: row.lane_id,
+        projectId: row.project_id,
+        projectKey: row.project_key,
+        name: row.name,
+        branch: row.branch,
+        prNumber: row.pr_number,
+        isPrimary: row.is_primary === 1,
+        machineKey: row.machine_key,
+        machineName: row.machine_name,
+        online: typeof row.last_seen_at === "number" && now - row.last_seen_at <= windowMs
+          && (cloudStatus == null || cloudStatus === "running" || cloudStatus === "restarting" || cloudStatus === "updating"),
+        cloud: cloudStatus != null,
+        updatedAt: row.updated_at,
+      };
+    }),
   });
 }
 

@@ -93,14 +93,31 @@ export async function handleProjectOverview(url: URL, env: CloudEnv, userId: str
   const ofProject = (raw: string | null | undefined): boolean => { const key = projectKeyOf(raw); return key != null && addresses.has(key); };
 
   // Both lists are the account's own, indexed by user (`idx_cloud_computers_user`) and bounded.
-  // Pass `addressList` down so chats, sessions, and git summaries don't each re-query `projectKeysOf`.
+  // Share `computers`, `kept`, and `macShown` promises with `listSavedChats` so `savedChatComputers`
+  // and `lastLaneSizeIds` never duplicate those D1 reads.
+  const OVERVIEW_KEPT_LANES_LIMIT = 500;
+  const computersPromise = env.DB.prepare("select * from cloud_computers where user_id = ? and deleted_at is null and mac_delete_after_save_at is null order by created_at desc limit 500").bind(userId).all<ComputerRow>();
+  const keptPromise = env.DB.prepare("select * from cloud_lanes_without_computer where user_id = ? order by created_at desc limit ?").bind(userId, OVERVIEW_KEPT_LANES_LIMIT).all<LaneKeptRow>();
+  const macShownPromise = macReaches(env, userId);
   const [computers, kept, chats, sessions, git, macShown] = await Promise.all([
-    env.DB.prepare("select * from cloud_computers where user_id = ? and deleted_at is null and mac_delete_after_save_at is null order by created_at desc limit 500").bind(userId).all<ComputerRow>(),
-    env.DB.prepare("select * from cloud_lanes_without_computer where user_id = ? order by created_at desc limit 500").bind(userId).all<LaneKeptRow>(),
-    listSavedChats(env, keys, userId, { project: origin, projectKeys: addressList, limit: OVERVIEW_CHATS }),
+    computersPromise,
+    keptPromise,
+    listSavedChats(env, keys, userId, {
+      project: origin,
+      projectKeys: addressList,
+      limit: OVERVIEW_CHATS,
+      preloaded: {
+        liveComputers: computersPromise.then((res) => res.results ?? []),
+        keptLanes: keptPromise.then((res) => {
+          const rows = res.results ?? [];
+          return { rows, complete: rows.length < OVERVIEW_KEPT_LANES_LIMIT };
+        }),
+        macShown: macShownPromise,
+      },
+    }),
     listSessionRows(env, keys, userId, { project: origin, projectKeys: addressList, limit: OVERVIEW_SESSIONS }),
     listGitSummaries(env, keys, userId, origin, addressList),
-    macReaches(env, userId),
+    macShownPromise,
   ]);
 
   // Exclude orphaned shell/CLI copies and Git summaries left behind by computers that were

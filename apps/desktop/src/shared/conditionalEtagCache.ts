@@ -147,3 +147,75 @@ export class ConditionalEtagCache<T> {
     }
   }
 }
+
+/**
+ * Coalesces concurrent in-flight GET requests keyed by `(account/subject, url)`,
+ * fenced by both the ETag cache's clear epoch and a local monotonic write epoch.
+ * Reused values are cloned via `cloneConditionalCacheValue` so callers never
+ * share mutable DTOs; mutations call `invalidateWrites()` so post-write reads
+ * never join pre-write GETs.
+ */
+export class InFlightGetCoalescer {
+  private writeEpoch = 0;
+  private readonly inFlight = new Map<string, {
+    promise: Promise<unknown>;
+    etagEpoch: number;
+    writeEpoch: number;
+  }>();
+
+  currentWriteEpoch(): number {
+    return this.writeEpoch;
+  }
+
+  invalidateWrites(): void {
+    this.writeEpoch += 1;
+    this.inFlight.clear();
+  }
+
+  clear(): void {
+    this.inFlight.clear();
+  }
+
+  peek(key: string, epochs: { etagEpoch: number; writeEpoch: number }): Promise<unknown> | null {
+    const existing = this.inFlight.get(key);
+    if (existing && existing.etagEpoch === epochs.etagEpoch && existing.writeEpoch === epochs.writeEpoch) {
+      return existing.promise;
+    }
+    return null;
+  }
+
+  async start<T>(
+    key: string,
+    epochs: { etagEpoch: number; writeEpoch: number },
+    execute: () => Promise<T>,
+  ): Promise<T> {
+    const entry = {
+      promise: execute(),
+      etagEpoch: epochs.etagEpoch,
+      writeEpoch: epochs.writeEpoch,
+    };
+    this.inFlight.set(key, entry);
+    try {
+      return await entry.promise as T;
+    } finally {
+      if (this.inFlight.get(key) === entry) {
+        this.inFlight.delete(key);
+      }
+    }
+  }
+
+  async run<T>(
+    key: string,
+    epochs: { etagEpoch: number; writeEpoch: number },
+    execute: () => Promise<T>,
+    afterReuse?: () => void,
+  ): Promise<T> {
+    const existing = this.peek(key, epochs);
+    if (existing) {
+      const value = await existing;
+      afterReuse?.();
+      return cloneConditionalCacheValue(value) as T;
+    }
+    return await this.start(key, epochs, execute);
+  }
+}

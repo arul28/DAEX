@@ -8,9 +8,9 @@
  * already one plain sentence; that sentence is the error the person sees.
  */
 
-import { getSharedCloudApiEtagCache } from "../../../shared/cloudApiClient";
+import { bumpSharedCloudWriteEpoch, getSharedCloudApiEtagCache, getSharedCloudWriteEpoch } from "../../../shared/cloudApiClient";
 import { cloudClientHeaders } from "../../../shared/cloudClientHeaders";
-import { jwtSubjectScope, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
+import { InFlightGetCoalescer, jwtSubjectScope, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
 import { CLOUD_COMPUTER_LIMIT_CODE, readCloudComputerLimitDetail, readCloudPlanCleanup, readCloudReferralSummary, type CloudAccountState, type CloudComputerLimitDetail, type CloudComputerStatus, type CloudFreeUnlockResult } from "../../../shared/adeCloud";
 import {
   CLOUD_COMPUTER_FEATURES,
@@ -174,6 +174,7 @@ function statusOf(body: unknown, fallback: string): string {
 
 export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudProvider {
   const fetcher: FetchLike = deps.fetch ?? ((input, init) => fetch(input, init));
+  const coalescer = new InFlightGetCoalescer();
 
   const assertSameAccount = (): void => {
     if (deps.signedInAccount && deps.signedInAccount() !== deps.account) {
@@ -201,106 +202,140 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       timeoutMs?: number;
       signal?: AbortSignal;
       conditional?: boolean;
+      coalesce?: boolean;
       validate?: (body: unknown) => boolean;
     } = {},
   ): Promise<unknown> {
+    if (method !== "GET") {
+      bumpSharedCloudWriteEpoch();
+      coalescer.invalidateWrites();
+    }
     const base = deps.baseUrl()?.replace(/\/+$/, "");
     if (!base) throw new CloudProviderError(`${BRAND.NAME}'s account service isn't set up on this computer.`, "network", 0);
     const url = `${base}${path}`;
-    const etagCache = init.conditional && method === "GET" ? getSharedCloudApiEtagCache() : null;
-    const conditionalStartEpoch = etagCache ? etagCache.currentEpoch() : 0;
+    const sharedEtag = getSharedCloudApiEtagCache();
+    const etagCache = init.conditional && method === "GET" ? sharedEtag : null;
+    const conditionalStartEpoch = sharedEtag.currentEpoch();
+    const combinedWriteEpoch = () => coalescer.currentWriteEpoch() + getSharedCloudWriteEpoch();
+    const startWriteEpoch = combinedWriteEpoch();
     const token = await accountToken();
     const conditionalSubject = etagCache ? jwtSubjectScope(token) : null;
     const conditionalLookup: ConditionalEtagLookup<unknown> | null = etagCache && conditionalSubject
       ? etagCache.lookup(conditionalSubject, url)
       : null;
-    // Cached after the first read: one OS probe per process. Not on the access
-    // check, which every signed-in account polls: the id goes only to an
-    // account ADE Cloud lets in.
-    const computer = path === CLOUD_PATHS.access ? null : await deps.computer?.().catch(() => null) ?? null;
-    const controller = new AbortController();
-    const timedOut = () => init.signal?.aborted
-      ? new CloudProviderError("Cancelled.", "cancelled", 0)
-      : markExpected(new CloudProviderError(`${BRAND.CLOUD_NAME} did not answer in time. Try again.`, "timeout", 0), "network");
-    // The caller's signal (a cancelled create) stops the request too.
-    const onCallerAbort = () => controller.abort();
-    if (init.signal?.aborted) controller.abort();
-    else init.signal?.addEventListener("abort", onCallerAbort, { once: true });
-    // The timer covers the body too: a server that sends headers and then
-    // stalls would otherwise hang the read with no timeout at all.
-    const timer = setTimeout(() => controller.abort(), init.timeoutMs ?? REQUEST_TIMEOUT_MS);
-    let response: Response;
-    let body: unknown;
-    try {
+    const execute = async (): Promise<unknown> => {
+      // Cached after the first read: one OS probe per process. Not on the access
+      // check, which every signed-in account polls: the id goes only to an
+      // account ADE Cloud lets in.
+      const computer = path === CLOUD_PATHS.access ? null : await deps.computer?.().catch(() => null) ?? null;
+      const controller = new AbortController();
+      const timedOut = () => init.signal?.aborted
+        ? new CloudProviderError("Cancelled.", "cancelled", 0)
+        : markExpected(new CloudProviderError(`${BRAND.CLOUD_NAME} did not answer in time. Try again.`, "timeout", 0), "network");
+      // The caller's signal (a cancelled create) stops the request too.
+      const onCallerAbort = () => controller.abort();
+      if (init.signal?.aborted) controller.abort();
+      else init.signal?.addEventListener("abort", onCallerAbort, { once: true });
+      // The timer covers the body too: a server that sends headers and then
+      // stalls would otherwise hang the read with no timeout at all.
+      const timer = setTimeout(() => controller.abort(), init.timeoutMs ?? REQUEST_TIMEOUT_MS);
+      let response: Response;
+      let body: unknown;
       try {
-        response = await fetcher(url, {
-          method,
-          headers: {
-            accept: "application/json",
-            authorization: `Bearer ${token}`,
-            // This build knows Pricing v3: without it the server answers as to an older build.
-            ...cloudClientHeaders(),
-            ...(computer ? { [CLOUD_COMPUTER_HEADER]: computer.id, [CLOUD_COMPUTER_PLATFORM_HEADER]: computer.platform } : {}),
-            ...(conditionalLookup ? { "if-none-match": conditionalLookup.etag } : {}),
-            ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
-          },
-          ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
-          signal: controller.signal,
-          redirect: "error",
-        });
-      } catch (error) {
-        if (controller.signal.aborted) throw timedOut();
-        // Offline, DNS, a dropped connection: the person's network, not a defect.
-        throw markExpected(
-          new CloudProviderError(`Could not reach ${BRAND.CLOUD_NAME}: ${error instanceof Error ? error.message : String(error)}`, "network", 0),
-          "network",
-        );
-      }
-      // Recheck account identity after response headers and body on all GET
-      // reads so an account switch mid-flight never returns or caches the old
-      // account's data, while never discarding a committed POST/DELETE reply.
-      if (method === "GET") assertSameAccount();
-      if (response.status === 304 && conditionalLookup && etagCache) {
-        return etagCache.touch(conditionalLookup);
-      }
-      body = response.status === 204
-        ? null
-        : await response.json().catch(() => {
+        try {
+          response = await fetcher(url, {
+            method,
+            headers: {
+              accept: "application/json",
+              authorization: `Bearer ${token}`,
+              // This build knows Pricing v3: without it the server answers as to an older build.
+              ...cloudClientHeaders(),
+              ...(computer ? { [CLOUD_COMPUTER_HEADER]: computer.id, [CLOUD_COMPUTER_PLATFORM_HEADER]: computer.platform } : {}),
+              ...(conditionalLookup ? { "if-none-match": conditionalLookup.etag } : {}),
+              ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
+            },
+            ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+            signal: controller.signal,
+            redirect: "error",
+          });
+        } catch (error) {
           if (controller.signal.aborted) throw timedOut();
-          return null;
-        });
-      if (method === "GET") assertSameAccount();
-    } finally {
-      clearTimeout(timer);
-      init.signal?.removeEventListener("abort", onCallerAbort);
+          // Offline, DNS, a dropped connection: the person's network, not a defect.
+          throw markExpected(
+            new CloudProviderError(`Could not reach ${BRAND.CLOUD_NAME}: ${error instanceof Error ? error.message : String(error)}`, "network", 0),
+            "network",
+          );
+        }
+        // Recheck account identity after response headers and body on all GET
+        // reads so an account switch mid-flight never returns or caches the old
+        // account's data, while never discarding a committed POST/DELETE reply.
+        if (method === "GET") assertSameAccount();
+        if (response.status === 304 && conditionalLookup && etagCache) {
+          return etagCache.touch(conditionalLookup);
+        }
+        body = response.status === 204
+          ? null
+          : await response.json().catch(() => {
+            if (controller.signal.aborted) throw timedOut();
+            return null;
+          });
+        if (method === "GET") assertSameAccount();
+      } finally {
+        clearTimeout(timer);
+        init.signal?.removeEventListener("abort", onCallerAbort);
+      }
+      if (!response.ok) {
+        const { code, message, reason, computerLimit } = readError(body);
+        // Off the access list, the server answers every route 404. On the list route
+        // that means this account, not one computer.
+        const refused = response.status === 401 || code === "unauthorized"
+          || (response.status === 404 && method === "GET" && path === INSTANCES);
+        const failure = new CloudProviderError(
+          message ?? (response.status >= 500 ? `${BRAND.CLOUD_NAME} is having trouble right now. Try again in a moment.` : `${BRAND.CLOUD_NAME} answered with an error (${response.status}).`),
+          refused ? CLOUD_ACCESS_REFUSED : code ?? `http_${response.status}`,
+          response.status,
+          { reason, ...(computerLimit ? { computerLimit } : {}) },
+        );
+        // A gateway or an unavailable server (502/503/504, ADE-BRAIN-97) is the
+        // server's failure: the account server reports its own, and every
+        // client that met it would report it again. A 500 stays reported.
+        if (response.status === 502 || response.status === 503 || response.status === 504) throw markExpected(failure, "network");
+        // A refusal the server words for the person ("Update ADE to use your ADE
+        // Cloud iPhone.", out of hours, a plan limit), shown as is: an answer,
+        // not a defect (ADE-DESKTOP-EF, ADE-BRAIN-9B). A 500 stays reported
+        // whatever code it carries.
+        if (response.status < 500 && isCloudRefusalCode(code)) throw markExpected(failure, "user");
+        throw failure;
+      }
+      if (method !== "GET") {
+        bumpSharedCloudWriteEpoch();
+        coalescer.invalidateWrites();
+        sharedEtag.clear();
+      } else if (etagCache && conditionalSubject && body !== null && startWriteEpoch === combinedWriteEpoch() && (!init.validate || init.validate(body))) {
+        etagCache.store(conditionalSubject, url, response.headers?.get?.("etag"), body, conditionalStartEpoch);
+      }
+      return body;
+    };
+    const coalesceKey = method === "GET" && init.coalesce && !init.signal
+      ? `${deps.account}\0${url}`
+      : null;
+    if (!coalesceKey) {
+      if (method !== "GET") {
+        try {
+          return await execute();
+        } finally {
+          bumpSharedCloudWriteEpoch();
+          coalescer.invalidateWrites();
+        }
+      }
+      return await execute();
     }
-    if (!response.ok) {
-      const { code, message, reason, computerLimit } = readError(body);
-      // Off the access list, the server answers every route 404. On the list route
-      // that means this account, not one computer.
-      const refused = response.status === 401 || code === "unauthorized"
-        || (response.status === 404 && method === "GET" && path === INSTANCES);
-      const failure = new CloudProviderError(
-        message ?? (response.status >= 500 ? `${BRAND.CLOUD_NAME} is having trouble right now. Try again in a moment.` : `${BRAND.CLOUD_NAME} answered with an error (${response.status}).`),
-        refused ? CLOUD_ACCESS_REFUSED : code ?? `http_${response.status}`,
-        response.status,
-        { reason, ...(computerLimit ? { computerLimit } : {}) },
-      );
-      // A gateway or an unavailable server (502/503/504, ADE-BRAIN-97) is the
-      // server's failure: the account server reports its own, and every
-      // client that met it would report it again. A 500 stays reported.
-      if (response.status === 502 || response.status === 503 || response.status === 504) throw markExpected(failure, "network");
-      // A refusal the server words for the person ("Update ADE to use your ADE
-      // Cloud iPhone.", out of hours, a plan limit), shown as is: an answer,
-      // not a defect (ADE-DESKTOP-EF, ADE-BRAIN-9B). A 500 stays reported
-      // whatever code it carries.
-      if (response.status < 500 && isCloudRefusalCode(code)) throw markExpected(failure, "user");
-      throw failure;
-    }
-    if (etagCache && conditionalSubject && body !== null && (!init.validate || init.validate(body))) {
-      etagCache.store(conditionalSubject, url, response.headers?.get?.("etag"), body, conditionalStartEpoch);
-    }
-    return body;
+    return await coalescer.run(
+      coalesceKey,
+      { etagEpoch: sharedEtag.currentEpoch(), writeEpoch: combinedWriteEpoch() },
+      execute,
+      assertSameAccount,
+    );
   }
 
   return {
@@ -321,6 +356,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     async getAccount(): Promise<CloudAccountState> {
       const account = await request("GET", "/cloud/account", {
         conditional: true,
+        coalesce: true,
         validate: (candidate) => Boolean(record(record(candidate)?.billing)),
       });
       // Every surface reads the plan's period; an answer without it is a failed read, not a crash.
@@ -329,7 +365,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     },
 
     async listInstances(): Promise<CloudInstance[]> {
-      const data = record(await request("GET", INSTANCES))?.data;
+      const data = record(await request("GET", INSTANCES, { coalesce: true }))?.data;
       // An unreadable reply is a failed read, never "no computers": a caller
       // that reads absence as deleted (a launch's gone-computer check) must not.
       if (!Array.isArray(data)) throw new Error(`${BRAND.CLOUD_NAME} sent a list of computers ${BRAND.NAME} couldn't read.`);

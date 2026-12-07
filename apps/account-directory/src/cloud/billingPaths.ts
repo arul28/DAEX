@@ -7,6 +7,7 @@
  */
 export const CLOUD_ACCESS_PATH = "/cloud/access" as const;
 export const CLOUD_ACCOUNT_PATH = "/cloud/account" as const;
+export const CLOUD_BOOTSTRAP_PATH = "/cloud/bootstrap" as const;
 
 export const CLOUD_BILLING_PATHS = {
   billingCheckout: "/cloud/billing/checkout",

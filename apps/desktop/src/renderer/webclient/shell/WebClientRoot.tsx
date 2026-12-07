@@ -322,6 +322,7 @@ export function WebClientRoot({
   // Pruning of removed/forgotten environments runs in the effect below after
   // `applyAccountPrivacy` is declared.
   useEffect(() => accountClient.onMachinesChanged(() => setAccount(accountClient.getSnapshot())), [accountClient]);
+  useEffect(() => accountClient.onProfileChanged?.(() => setAccount(accountClient.getSnapshot())), [accountClient]);
   // Every surface's "Updating <machine>…" follows the directory's install
   // announcements from this list too (a machine updated from the phone).
   // Loaded after the first screen: the module brings the account and machine

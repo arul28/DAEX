@@ -178,6 +178,22 @@ export async function recentUsedMilli(env: CloudEnv, userId: string, now: number
   return Math.max(0, Math.round(row?.used ?? 0));
 }
 
+/** Period settled spend per instance statement (shared by `listShownComputersWithSpend` and `GET /cloud/bootstrap`). */
+export function settledSpendStatement(db: CloudEnv["DB"], userId: string): D1PreparedStatement {
+  return db.prepare(`
+    select d.instance_id, coalesce(sum(d.metered_milli + coalesce(d.corrected_milli, 0)), 0) as used
+    from cloud_computer_days d join cloud_accounts a on a.user_id = d.user_id
+    where d.user_id = ? and d.day >= strftime('%Y-%m-%d', a.period_start / 1000, 'unixepoch')
+    group by d.instance_id
+  `).bind(userId);
+}
+
+/** Parse a `settledSpendStatement` result into an `instance_id -> settledMilli` map. */
+export function settledSpendMapOf(days: D1Result | undefined): Map<string, number> {
+  const used = (days?.results ?? []) as Array<{ instance_id: string; used: number }>;
+  return new Map(used.map((row) => [row.instance_id, Math.max(0, Math.round(row.used))]));
+}
+
 /**
  * The computers the person sees (as `listShownComputers`), with what each used
  * this billing period, in milli, settled (the meter's day rows plus the daily
@@ -193,21 +209,15 @@ export async function listShownComputersWithSpend(env: CloudEnv, userId: string)
   try {
     [computers, days] = await env.DB.batch([
       env.DB.prepare("select * from cloud_computers where user_id = ? and deleted_at is null and mac_delete_after_save_at is null").bind(userId),
-      env.DB.prepare(`
-        select d.instance_id, coalesce(sum(d.metered_milli + coalesce(d.corrected_milli, 0)), 0) as used
-        from cloud_computer_days d join cloud_accounts a on a.user_id = d.user_id
-        where d.user_id = ? and d.day >= strftime('%Y-%m-%d', a.period_start / 1000, 'unixepoch')
-        group by d.instance_id
-      `).bind(userId),
+      settledSpendStatement(env.DB, userId),
     ]);
   } catch (error) {
     reportCloudFailure("cloud.instance_spend_read_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
     return { rows: await listShownComputers(env, userId), settled: null };
   }
-  const used = (days?.results ?? []) as Array<{ instance_id: string; used: number }>;
   return {
     rows: await withBotLinks(env, (computers?.results ?? []) as ComputerRow[]),
-    settled: new Map(used.map((row) => [row.instance_id, Math.max(0, Math.round(row.used))])),
+    settled: settledSpendMapOf(days),
   };
 }
 

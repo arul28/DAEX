@@ -1,7 +1,7 @@
-import { PHONE_CREDIT_MILLI_PER_MINUTE, liveUsedWithPhones } from "./credits";
+import { PHONE_CREDIT_MILLI_PER_MINUTE, accountWithUnsettledPhones } from "./credits";
 import { sponsoredAccountState } from "./gravity";
 import { cardRulesAccountState } from "./sponsoredCards";
-import { readCloudSettings } from "./settings";
+import { readCloudSettings, type CloudSettings } from "./settings";
 import { freeModelsAccountState } from "./freeModels";
 import { smallUsesNoHours, smallUsesNoHoursToday } from "./sponsoredSmall";
 import { pricingAccountState } from "./adPrice";
@@ -19,7 +19,7 @@ import { planCleanupState } from "./planCleanup";
 import { cloudCatalog, cloudMacOffer, isMeteredStatus, nextPlanOffer } from "./plans";
 import { macIdleStopMinutes, macReaches } from "./macSwitch";
 import { readSummaryRow, referralSummary } from "./referrals";
-import { phoneAccountState } from "./phones";
+import { periodPhones, phoneAccess, phoneAccessConfigured, phoneAccountStateFrom, type PhoneRow } from "./phones";
 import {
   cloudOffers,
   computerLimitOf,
@@ -32,15 +32,16 @@ import {
   extraUsedMilli,
   hoursState,
   includedMilliOf,
-  listShownComputers,
   liveUsedMilli,
   loadAccount,
   percentUsed,
   reportCloudFailure,
   shownPlanIdOf,
   shownRulesOf,
+  withBotLinks,
   type AccountRow,
   type CloudEnv,
+  type ComputerRow,
 } from "./store";
 
 /**
@@ -74,17 +75,41 @@ async function recentlyDeletedInstanceIds(env: CloudEnv, userId: string, now: nu
   return (rows.results ?? []).map((row) => row.instance_id);
 }
 
+export type AccountStatePreloaded = {
+  account?: AccountRow;
+  snapshot?: { shownComputers: ComputerRow[]; liveUsedMilli: number };
+  settings?: CloudSettings;
+  macShown?: boolean;
+};
+
 export async function buildAccountState(
   env: CloudEnv,
   userId: string,
   now: number,
   request?: Request,
-  preloaded?: { account?: Awaited<ReturnType<typeof loadAccount>> },
+  preloaded?: AccountStatePreloaded,
 ): Promise<CloudAccountState> {
   const account = preloaded?.account ?? await loadAccount(env, userId, now);
-  // Run all independent account-read queries concurrently instead of chaining them.
-  const [computers, deletedInstanceIds, recentMilli, growth, freeGithub, live, settings] = await Promise.all([
-    listShownComputers(env, userId),
+  const phonesConfigured = phoneAccessConfigured(env);
+  const preloadedSnapshot = preloaded?.snapshot;
+  // Wave 1: run all independent reads concurrently, reusing one atomic snapshot
+  // for computers + live credits and hoisting phone access out of the tail waterfall.
+  const [
+    snapshot,
+    deletedInstanceIds,
+    recentMilli,
+    growth,
+    freeGithub,
+    settings,
+    phoneAccessRead,
+  ] = await Promise.all([
+    preloadedSnapshot
+      ? Promise.resolve({ computers: preloadedSnapshot.shownComputers, live: preloadedSnapshot.liveUsedMilli })
+      : accountWithUnsettledPhones(env, userId, now).then(async (read) => {
+          const shown = await withBotLinks(env, read.computers.filter((computer) => computer.mac_delete_after_save_at == null));
+          const live = read.liveUsedMilli ?? liveUsedMilli(account, [], now);
+          return { computers: shown, live };
+        }),
     recentlyDeletedInstanceIds(env, userId, now),
     recentUsedMilli(env, userId, now),
     // A summary that can't be read or built (D1, Clerk, a code clash) never costs the account read its answer.
@@ -96,11 +121,16 @@ export async function buildAccountState(
       reportCloudFailure("cloud.free_plan.github_view_failed", { userId, message: error instanceof Error ? error.message : "unknown" }, "cloud-free-plan");
       return undefined;
     }),
-    // A running credits phone's minutes its provider hasn't billed yet count now, as the limits count them.
-    liveUsedWithPhones(env, account, now),
-    // One read of the settings for the sponsored state and the card rules below (no new read on main's path).
-    readCloudSettings(env).catch(() => undefined),
+    // One read of the settings for the sponsored state, card rules, and Mac idle minutes.
+    preloaded?.settings !== undefined
+      ? Promise.resolve(preloaded.settings)
+      : readCloudSettings(env).catch(() => undefined),
+    phoneAccess(env, userId).catch((error: unknown) => {
+      reportCloudFailure("cloud.phone_account_state_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+      return null;
+    }),
   ]);
+  const { computers, live } = snapshot;
   // What the person sees follows the account test tool's plan (`ownerAccounts.ts`); billing below stays the real plan.
   const rules = shownRulesOf(account);
   const shownPlan = shownPlanIdOf(account);
@@ -114,7 +144,10 @@ export async function buildAccountState(
   const who = sponsoredRequester(request ?? null);
   // Read before Pricing v3's state below: an older app (no `X-ADE-Pricing: 3`) gets today's Free rule.
   const knowsV3 = request ? knowsPricingV3(request) : false;
-  const [referral, sponsoredRead, priced] = await Promise.all([
+  // Wave 2: all reads that depend on Wave 1 (`growth`, `computers`, `settings`,
+  // `phoneAccessRead`), including `freeModelsAccountState`, `macReaches`, and
+  // `periodPhones` (only when phone access is actually `"on"`).
+  const [referral, sponsoredRead, priced, freeModels, macShown, periodPhoneRows] = await Promise.all([
     growth
       ? referralSummary(env, account, now, growth).catch((error: unknown) => {
         reportCloudFailure("cloud.referral.summary_failed", { userId, message: error instanceof Error ? error.message : "unknown" }, "cloud-referrals");
@@ -130,6 +163,22 @@ export async function buildAccountState(
       reportCloudFailure("cloud.ad_price.state_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
       return undefined;
     }),
+    freeModelsAccountState(env, account, who, now).catch((error: unknown) => {
+      reportCloudFailure("cloud.free_models.state_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+      return undefined;
+    }),
+    preloaded?.macShown !== undefined
+      ? Promise.resolve(preloaded.macShown)
+      : macReaches(env, userId, settings).catch((error: unknown) => {
+          reportCloudFailure("cloud.mac_switch_read_failed", { message: error instanceof Error ? error.message : "unknown" });
+          return false;
+        }),
+    phonesConfigured && phoneAccessRead?.access === "on"
+      ? periodPhones(env, account.user_id, account.period_start).catch((error: unknown) => {
+          reportCloudFailure("cloud.phone_account_state_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+          return null;
+        })
+      : Promise.resolve<PhoneRow[]>([]),
   ]);
   const pricing = priced?.state;
   // Credits in the dashboard's sentences, as this app shows them: Pricing v3's scale only where it reads `pricing` below.
@@ -138,24 +187,19 @@ export async function buildAccountState(
   // account, and `sponsored` only on Free, by today's Free rule: it keeps its ads there (its card requests are
   // proofs, and keep Small as free as today), and never shows an ad on a paid plan. The catalog's numbers are real.
   const sponsored = pricing && !knowsV3 && shownPlan !== "free" ? undefined : sponsoredRead;
-  // Three independent reads at once. ADE Free Models (`freeModels.ts`), any plan: left out while their switch
-  // doesn't reach the account or a key is missing. Timed and routed cards (`sponsoredCards.ts`): left out while
-  // neither setting reaches the account. Routed cards only with the ad price, read by an app that knows it, and
+  // Wave 3: reads that depend on `pricing`/`sponsored` (`cardRulesAccountState` and Small's rate).
+  // Routed cards only with the ad price, read by an app that knows it, and
   // sponsored cards on (`handleRoutedAd` refuses them otherwise): only then are their chats read.
   const routedAllowed = Boolean(pricing && knowsV3 && sponsored?.ads);
-  const [freeModels, cardRules, macShown] = await Promise.all([
-    freeModelsAccountState(env, account, who, now).catch((error: unknown) => {
-      reportCloudFailure("cloud.free_models.state_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
-      return undefined;
-    }),
+  const [cardRules, baseCatalog, macIdleMinutes] = await Promise.all([
     cardRulesAccountState(env, userId, { timed: true, routed: routedAllowed }, settings).catch((error: unknown) => {
       reportCloudFailure("cloud.sponsored.card_rules_failed", { message: error instanceof Error ? error.message : "unknown" });
       return undefined;
     }),
-    macReaches(env, userId, settings).catch((error: unknown) => {
-      reportCloudFailure("cloud.mac_switch_read_failed", { message: error instanceof Error ? error.message : "unknown" });
-      return false;
-    }),
+    priced
+      ? legacySmallRate(cloudCatalog(offers, shownPlan, { v3: priced.catalog }), knowsV3 ? null : () => smallUsesNoHoursToday(env, account))
+      : smallUsesNoHours(env, account).then((freeSmall) => cloudCatalog(offers, shownPlan, { smallUsesHours: !freeSmall })),
+    macShown ? macIdleStopMinutes(env, settings) : Promise.resolve(null),
   ]);
   // Timed cards only under Pricing v3, read by an app that knows it (`handleAd` refuses them otherwise), where the
   // account gets sponsored cards or DAEX Free Models.
@@ -163,6 +207,16 @@ export async function buildAccountState(
   const sponsoredCards = !cardRules ? undefined
     : timedAllowed ? cardRules
     : cardRules.routed ? { activeMinutes: cardRules.activeMinutes, routed: cardRules.routed } : undefined;
+  // D1 only: assembled synchronously from Wave 1's preloaded phone access + period rows.
+  const phone = phoneAccessRead && (phoneAccessRead.access !== "on" || periodPhoneRows !== null)
+    ? phoneAccountStateFrom(
+        account,
+        now,
+        { liveUsedMilli: live, phoneRateMilli: pricing ? PHONE_MILLI_PER_MINUTE_V3 : PHONE_CREDIT_MILLI_PER_MINUTE },
+        phoneAccessRead,
+        periodPhoneRows ?? [],
+      )
+    : undefined;
   return {
     ...(pricing && knowsV3 ? { pricing } : {}),
     ...(sponsored ? { sponsored } : {}),
@@ -192,11 +246,7 @@ export async function buildAccountState(
     },
     freePlan: { ...freePlanOf(account, growth?.has_claim === 1, creditScale), ...(freeGithub ? { github: freeGithub } : {}) },
     ...(referral ? { referral } : {}),
-    // D1 only: the account read is polled, and never asks NoMac.
-    phone: await phoneAccountState(env, account, now, { liveUsedMilli: live, phoneRateMilli: pricing ? PHONE_MILLI_PER_MINUTE_V3 : PHONE_CREDIT_MILLI_PER_MINUTE }).catch((error: unknown) => {
-      reportCloudFailure("cloud.phone_account_state_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
-      return undefined;
-    }),
+    phone,
     // No account-wide disk since Pricing v2: each size has its own maximum.
     disk: { usedGb: diskUsed, limitGb: null },
     computers: {
@@ -213,12 +263,10 @@ export async function buildAccountState(
     deletedInstanceIds,
     // Small's rate is the account's own: half a Medium-hour on Free with no sponsored cards (`gravity.ts` `smallUsesNoHours`).
     catalog: {
-      ...(priced
-        ? await legacySmallRate(cloudCatalog(offers, shownPlan, { v3: priced.catalog }), knowsV3 ? null : () => smallUsesNoHoursToday(env, account))
-        : cloudCatalog(offers, shownPlan, { smallUsesHours: !(await smallUsesNoHours(env, account)) })),
+      ...baseCatalog,
       // The DAEX Cloud Mac: only while the switch reaches this account (`macSwitch.ts`); absent, no app shows anything of it.
       // Under Pricing v3 it carries its ad price too (`adCreditMilliPerMinute`).
-      ...(macShown ? { mac: cloudMacOffer(await macIdleStopMinutes(env), priced ? priced.catalog.discountPct : null) } : {}),
+      ...(macShown && macIdleMinutes != null ? { mac: cloudMacOffer(macIdleMinutes, priced ? priced.catalog.discountPct : null) } : {}),
     },
     billing: {
       periodStart: account.period_start,

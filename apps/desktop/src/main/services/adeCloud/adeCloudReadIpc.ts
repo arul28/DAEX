@@ -49,22 +49,41 @@ export function registerAdeCloudReadIpc(args: {
 }): void {
   const { logger } = args;
 
-  /** The account server's client, or null while signed out. Built per call: the base URL can change at sign-in. */
+  /**
+   * The account server's client, or null while signed out. Cached per base URL
+   * so Desktop reuses one client instance across IPC reads (preserving in-flight
+   * GET coalescing and avoiding per-call client construction; the shared ETag
+   * cache is already scoped by JWT subject and cleared on sign-out/switch).
+   */
+  let cachedClient: { baseUrl: string; api: CloudApiClient } | null = null;
   const client = (): CloudApiClient | null => {
     const account = getSharedAccountAuthService();
-    if (account?.getStatus().signedIn !== true) return null;
+    if (account?.getStatus().signedIn !== true) {
+      cachedClient = null;
+      return null;
+    }
     let baseUrl = "";
     try {
       baseUrl = getSharedAccountDirectoryBaseUrl();
     } catch {
+      cachedClient = null;
       return null;
     }
-    if (!baseUrl) return null;
-    return createCloudApiClient({
+    if (!baseUrl) {
+      cachedClient = null;
+      return null;
+    }
+    if (cachedClient && cachedClient.baseUrl === baseUrl) return cachedClient.api;
+    const api = createCloudApiClient({
       baseUrl,
       timeoutMs: ACCOUNT_REQUEST_TIMEOUT_MS,
-      accessToken: (options) => accountTokenWithin(account, DESKTOP_CLOUD_TOKEN_WAIT_MS, options),
+      accessToken: (options) => {
+        const current = getSharedAccountAuthService();
+        return current ? accountTokenWithin(current, DESKTOP_CLOUD_TOKEN_WAIT_MS, options) : Promise.resolve(null);
+      },
     });
+    cachedClient = { baseUrl, api };
+    return api;
   };
 
   /** A read: its answer, null from an older server or while signed out; a failure says it could not load. */

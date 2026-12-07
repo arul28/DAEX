@@ -24,7 +24,7 @@ import {
 } from "./contract";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, pageCursorOf, pageCursorSql, readJson } from "./http";
 import { inList, projectKeysOf } from "./repositoryAddresses";
-import { lastLaneSizeIds } from "./lanesWithoutComputer";
+import { lastLaneSizeIds, type PreloadedKeptLanes } from "./lanesWithoutComputer";
 import { macReaches } from "./macSwitch";
 import { rewardAfterCloudChat } from "./referrals";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
@@ -656,7 +656,7 @@ function computerDeleteReason(reason: string | null | undefined): CloudComputerD
 /** D1 refuses a statement with too many bound values; `in (…)` reads go in chunks. */
 const D1_IN_CHUNK = 90;
 
-type ComputerRow = { instance_id: string; machine_key: string | null; deleted_at: number | null; mac_delete_after_save_at: number | null; mac_delete_after_save_json?: string | null };
+type ComputerRow = { instance_id: string; machine_key: string | null; deleted_at: number | null; mac_delete_after_save_at?: number | null; mac_delete_after_save_json?: string | null };
 
 /** Why a Mac waiting on its delete was deleted (`markMacDeleteAfterSave`): its mark's reason, a launch's when it names none. */
 function markedDeleteReason(json: string | null | undefined): CloudComputerDeleteReason {
@@ -687,27 +687,47 @@ async function rowsIn<T>(env: CloudEnv, select: string, column: string, userId: 
  * chat is matched by the computer that saved it, else by the newest deleted
  * computer with its key.
  */
+export type SavedChatsPreloaded = {
+  liveComputers?: ReadonlyArray<ComputerRow> | Promise<ReadonlyArray<ComputerRow>>;
+  keptLanes?: PreloadedKeptLanes | Promise<PreloadedKeptLanes>;
+  macShown?: boolean | Promise<boolean>;
+};
+
 async function savedChatComputers(
   env: CloudEnv,
   userId: string,
   page: readonly CopyRow[],
+  preloaded?: SavedChatsPreloaded,
 ): Promise<(row: CopyRow) => CloudChatComputer | null> {
   if (page.length === 0) return () => null;
-  // Only the computers this page names, by id or by key: an account keeps every deleted computer's row.
-  const select = "select instance_id, machine_key, deleted_at, mac_delete_after_save_at, mac_delete_after_save_json from cloud_computers";
-  const [byId, byKey] = await Promise.all([
-    rowsIn<ComputerRow>(env, select, "instance_id", userId, [...new Set(page.flatMap((row) => (row.instance_id ? [row.instance_id] : [])))]),
-    rowsIn<ComputerRow>(env, select, "lower(machine_key)", userId, [...new Set(page.map((row) => row.machine_key.toLowerCase()))]),
-  ]);
-  const byInstance = new Map([...byId, ...byKey].map((computer) => [computer.instance_id, computer]));
-  const computers = [...byInstance.values()];
+  const preloadedLive = preloaded?.liveComputers ? await preloaded.liveComputers : null;
+  const byInstance = new Map<string, ComputerRow>();
   const byMachineKey = new Map<string, ComputerRow[]>();
-  for (const computer of computers) {
+  const registerComputer = (computer: ComputerRow): void => {
+    if (byInstance.has(computer.instance_id)) return;
+    byInstance.set(computer.instance_id, computer);
     const key = computer.machine_key?.toLowerCase();
-    if (!key) continue;
+    if (!key) return;
     const list = byMachineKey.get(key);
     if (list) list.push(computer);
     else byMachineKey.set(key, [computer]);
+  };
+  if (preloadedLive) {
+    for (const computer of preloadedLive) registerComputer(computer);
+  }
+  const hasPreloadedLiveMatch = (row: CopyRow): boolean => {
+    const sameKey = byMachineKey.get(row.machine_key.toLowerCase());
+    return Boolean(sameKey?.some((computer) => computer.deleted_at == null && computer.mac_delete_after_save_at == null));
+  };
+  // Only query D1 for rows not already matched to a preloaded live computer.
+  const unresolved = preloadedLive ? page.filter((row) => !hasPreloadedLiveMatch(row)) : page;
+  if (unresolved.length > 0) {
+    const select = "select instance_id, machine_key, deleted_at, mac_delete_after_save_at, mac_delete_after_save_json from cloud_computers";
+    const [byId, byKey] = await Promise.all([
+      rowsIn<ComputerRow>(env, select, "instance_id", userId, [...new Set(unresolved.flatMap((row) => (row.instance_id ? [row.instance_id] : [])))]),
+      rowsIn<ComputerRow>(env, select, "lower(machine_key)", userId, [...new Set(unresolved.map((row) => row.machine_key.toLowerCase()))]),
+    ]);
+    for (const computer of [...byId, ...byKey]) registerComputer(computer);
   }
   const matchOf = (row: CopyRow) => {
     const sameKey = byMachineKey.get(row.machine_key.toLowerCase()) ?? [];
@@ -718,16 +738,29 @@ async function savedChatComputers(
       ?? sameKey.reduce<ComputerRow | undefined>((newest, computer) => (!newest || (computer.deleted_at ?? 0) > (newest.deleted_at ?? 0) ? computer : newest), undefined);
   };
   const gone = [...new Set(page.map(matchOf).filter((computer) => computer && computer.deleted_at != null).map((computer) => computer!.instance_id))];
-  const logged = await rowsIn<{ instance_id: string; reason: string; created_at: number }>(
-    env, "select instance_id, reason, created_at from cloud_delete_log", "instance_id", userId, gone,
-  );
+  const goneOf = (computer: ComputerRow | undefined) => computer != null && (computer.deleted_at != null || computer.mac_delete_after_save_at != null);
+  const goneLaneIds = page.flatMap((row) => (row.lane_id && goneOf(matchOf(row)) ? [row.lane_id] : []));
+  const [logged, sizes] = await Promise.all([
+    gone.length > 0
+      ? rowsIn<{ instance_id: string; reason: string; created_at: number }>(
+          env, "select instance_id, reason, created_at from cloud_delete_log", "instance_id", userId, gone,
+        )
+      : Promise.resolve([]),
+    goneLaneIds.length > 0
+      ? Promise.resolve(preloaded?.keptLanes).then((keptLanes) =>
+          lastLaneSizeIds(
+            env,
+            userId,
+            goneLaneIds,
+            () => (preloaded?.macShown !== undefined ? Promise.resolve(preloaded.macShown) : macReaches(env, userId)),
+            keptLanes ? { keptLanes } : undefined,
+          ))
+      : Promise.resolve(new Map()),
+  ]);
   // The oldest entry wins: the delete is logged first, so a later close (the tick finding it gone) never hides its reason.
   logged.sort((a, b) => a.created_at - b.created_at);
   const reasons = new Map<string, string>();
   for (const entry of logged) if (!reasons.has(entry.instance_id)) reasons.set(entry.instance_id, entry.reason);
-  const goneOf = (computer: ComputerRow | undefined) => computer != null && (computer.deleted_at != null || computer.mac_delete_after_save_at != null);
-  // The size a message to a chat whose computer is gone makes (`CloudChatComputer.sizeId`), read only for those chats' lanes.
-  const sizes = await lastLaneSizeIds(env, userId, page.flatMap((row) => (row.lane_id && goneOf(matchOf(row)) ? [row.lane_id] : [])), () => macReaches(env, userId));
   return (row) => {
     const computer = matchOf(row);
     if (!computer) return null;
@@ -750,7 +783,16 @@ export async function listSavedChats(
   env: CloudEnv,
   keys: UserKeys,
   userId: string,
-  filter: { machine?: string | null; notMachine?: string | null; project?: string | null; projectKeys?: readonly string[]; lane?: string | null; cursor?: string | null; limit: number },
+  filter: {
+    machine?: string | null;
+    notMachine?: string | null;
+    project?: string | null;
+    projectKeys?: readonly string[];
+    lane?: string | null;
+    cursor?: string | null;
+    limit: number;
+    preloaded?: SavedChatsPreloaded;
+  },
 ): Promise<{ chats: CloudChatRow[]; nextCursor: string | null }> {
   const cursor = pageCursorSql(filter.cursor, "chat_id");
   const where = ["user_id = ?"];
@@ -787,7 +829,7 @@ export async function listSavedChats(
   const page = results.slice(0, filter.limit);
   const [summaries, computerOf] = await Promise.all([
     Promise.all(page.map((row) => openSummary(keys, row))),
-    savedChatComputers(env, userId, page),
+    savedChatComputers(env, userId, page, filter.preloaded),
   ]);
   const chats: CloudChatRow[] = page.map((row, index) => ({ ...rowToJson(row, summaries[index] ?? null), computer: computerOf(row) }));
   const last = page[page.length - 1];

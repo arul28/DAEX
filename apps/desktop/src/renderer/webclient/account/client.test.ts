@@ -148,7 +148,7 @@ describe("BrowserAccountClient", () => {
     expect(requests.map((request) => request.url)).toEqual([
       "https://clerk.example/oauth/token",
       "https://clerk.example/oauth/userinfo",
-      "https://directory.example/account/machines",
+      "https://directory.example/cloud/bootstrap",
     ]);
     expect(requests.every((request) => !request.url.includes(token) && !request.url.includes("refresh-secret"))).toBe(true);
     expect(requests.every((request) => request.init?.redirect === "error")).toBe(true);
@@ -403,7 +403,7 @@ describe("BrowserAccountClient", () => {
     const refreshedToken = accessToken("initial");
     const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
-      if (url === "https://directory.example/account/machines") {
+      if (url === "https://directory.example/account/machines" || url === "https://directory.example/cloud/bootstrap") {
         return new Response(JSON.stringify({ machines: [] }), { status: 200 });
       }
       if (url === "https://clerk.example/oauth/userinfo") {
@@ -481,7 +481,7 @@ describe("BrowserAccountClient", () => {
     });
     const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
-      if (url === "https://directory.example/account/machines") {
+      if (url === "https://directory.example/account/machines" || url === "https://directory.example/cloud/bootstrap") {
         return new Response(JSON.stringify({ machines: [] }), { status: 200 });
       }
       if (url === "https://clerk.example/oauth/userinfo") {
@@ -533,7 +533,7 @@ describe("BrowserAccountClient", () => {
     let now = 0;
     const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
-      if (url === "https://directory.example/account/machines") {
+      if (url === "https://directory.example/account/machines" || url === "https://directory.example/cloud/bootstrap") {
         return new Response(JSON.stringify({ machines: [] }), { status: 200 });
       }
       if (url === "https://clerk.example/oauth/userinfo") {
@@ -756,7 +756,7 @@ describe("BrowserAccountClient", () => {
           expires_in: 3600,
         }), { status: 200 });
       }
-      if (url === "https://directory.example/account/machines") {
+      if (url === "https://directory.example/account/machines" || url === "https://directory.example/cloud/bootstrap") {
         return new Response(JSON.stringify({
           machines: [{
             machineKey: "alpha",
@@ -810,7 +810,7 @@ describe("BrowserAccountClient", () => {
           expires_in: 3600,
         }), { status: 200 });
       }
-      if (url === "https://directory.example/account/machines") {
+      if (url === "https://directory.example/account/machines" || url === "https://directory.example/cloud/bootstrap") {
         return new Response(JSON.stringify({
           machines: [{
             machineKey: "alpha",
@@ -915,7 +915,7 @@ describe("BrowserAccountClient", () => {
     await client.cloudRequest({ method: "POST", path: CLOUD_PATHS.billingPortal, body: {} });
     await webAccountCloudApi(client)!.account();
     expect([...sent.keys()].map((key) => key.split(" ").slice(0, 2).join(" "))).toEqual([
-      `GET ${CLOUD_PATHS.account}`, `GET ${CLOUD_PATHS.access}`, `POST ${CLOUD_PATHS.billingPortal}`, `GET ${CLOUD_PATHS.account}`,
+      `GET ${CLOUD_PATHS.bootstrap}`, `GET ${CLOUD_PATHS.account}`, `GET ${CLOUD_PATHS.access}`, `POST ${CLOUD_PATHS.billingPortal}`, `GET ${CLOUD_PATHS.account}`,
     ]);
     for (const headers of sent.values()) expect(headers.get(CLOUD_PRICING_HEADER)).toBe(CLOUD_PRICING_VERSION);
   });

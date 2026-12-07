@@ -200,8 +200,12 @@ class SqliteD1Statement {
     return { success: true, meta: { changes: Number(result.changes ?? 0) } };
   }
 
+  isReadOnly(): boolean {
+    return /^\s*(select|with|pragma|explain)\b/i.test(this.sql);
+  }
+
   runSync(): Array<Record<string, unknown>> {
-    if (/\breturning\b/i.test(this.sql)) {
+    if (this.isReadOnly() || /\breturning\b/i.test(this.sql)) {
       return this.database.prepare(this.sql).all(...this.values);
     }
     this.database.prepare(this.sql).run(...this.values);
@@ -236,6 +240,7 @@ class SqliteD1Database {
         "../migrations/0014_retention_prune_indexes.sql",
         "../migrations/0015_machine_sign_out.sql",
         "../migrations/0016_vault_where.sql",
+        "../migrations/0017_attention_perf_indexes.sql",
       ]) {
         this.native.exec(readFileSync(new URL(migration, import.meta.url), "utf8"));
       }
@@ -255,7 +260,8 @@ class SqliteD1Database {
   async batch(
     statements: SqliteD1Statement[],
   ): Promise<Array<{ success: boolean; results: Array<Record<string, unknown>> }>> {
-    this.native.exec("begin immediate");
+    const readOnly = statements.every((statement) => statement.isReadOnly());
+    this.native.exec(readOnly ? "begin deferred" : "begin immediate");
     try {
       const results: Array<{
         success: boolean;

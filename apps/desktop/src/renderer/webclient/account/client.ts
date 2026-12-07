@@ -4,6 +4,7 @@ import {
   CLOUD_ACCESS_PATH,
   CLOUD_ACCOUNT_PATH,
   CLOUD_BILLING_PATHS as CLOUD_BILLING_PATH_MAP,
+  CLOUD_BOOTSTRAP_PATH,
 } from "../../../../../account-directory/src/cloud/billingPaths";
 import { LATEST_RELEASES_PATH, type LatestReleasesResponse } from "../../../../../account-directory/src/latestReleasesContract";
 import { ACCOUNT_DELETE_PATH } from "../../../../../account-directory/src/clientMinimumContract";
@@ -15,6 +16,7 @@ import type { AccountProjectChangeResult, AccountProjectListResult } from "../..
 import type { CloudApiClientOptions } from "../../../shared/cloudApiClient";
 import { cloudClientHeaders } from "../../../shared/cloudClientHeaders";
 import { ConditionalEtagCache, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
+import { BootstrapCloudSeedStore, parseBootstrapPayload, type WebBootstrapCloudSeedData } from "./bootstrapSeed";
 import {
   ACCOUNT_MACHINE_CLOUD_COMPUTER_CODE,
   ACCOUNT_MACHINE_CLOUD_COMPUTER_ERROR,
@@ -431,14 +433,17 @@ export class BrowserAccountClient {
   private session: BrowserAccountSession | null = null;
   private sessionGeneration = 0;
   private machinesApplyEpoch = 0;
+  private cloudWriteEpoch = 0;
   private refreshPromise: Promise<string> | null = null;
   private persistedSessionLoadPromise: Promise<PersistedBrowserAccountSession | null> | null = null;
   private readonly directoryEtagCache = new ConditionalEtagCache<unknown>({ maxEntries: 16 });
+  private readonly bootstrapSeedStore = new BootstrapCloudSeedStore();
   private readonly sessionClearListeners = new Set<() => void>();
   private currentSnapshot: BrowserAccountSnapshot;
   private readonly options: BrowserAccountClientOptions;
   private readonly sessionStore: BrowserAccountSessionPersistence;
   private readonly machinesListeners = new Set<() => void>();
+  private readonly profileListeners = new Set<() => void>();
 
   constructor(options: BrowserAccountClientOptions = {}) {
     this.options = options;
@@ -544,6 +549,14 @@ export class BrowserAccountClient {
     };
   }
 
+  /** Calls `listener` when background profile refresh updates account metadata (`name`, `email`, `imageUrl`). */
+  onProfileChanged(listener: () => void): () => void {
+    this.profileListeners.add(listener);
+    return () => {
+      this.profileListeners.delete(listener);
+    };
+  }
+
   /** The account directory this browser signs in to, or null when none is configured. */
   getDirectoryBaseUrl(): string | null {
     return this.config?.directoryBaseUrl ?? null;
@@ -607,7 +620,7 @@ export class BrowserAccountClient {
         this.session = dev.session;
         this.sessionGeneration += 1;
         this.snapshot = devTestSnapshotOf(dev, this.snapshot, true);
-        return await this.loadMachines();
+        return await this.loadStartupMachines();
       }
     }
     const params = new URLSearchParams(this.location.search);
@@ -654,7 +667,7 @@ export class BrowserAccountClient {
       }, null);
       await this.setSession(token, config);
       this.writeSignedOutByUser(false);
-      return await this.loadMachines();
+      return await this.loadStartupMachines();
     } catch {
       await this.expireSession(`${BRAND.NAME} account sign-in expired or was rejected. Try again.`);
       return this.getSnapshot();
@@ -754,8 +767,19 @@ export class BrowserAccountClient {
     };
   }
 
+  private invalidateBootstrapCloudSeed(): void {
+    this.cloudWriteEpoch += 1;
+    this.bootstrapSeedStore.clear();
+  }
+
+  /** Monotonic counter bumped whenever any non-GET cloud/directory request or session clear runs. */
+  cloudWriteEpochValue(): number {
+    return this.cloudWriteEpoch;
+  }
+
   private clearSessionCaches(): void {
     this.machinesApplyEpoch += 1;
+    this.invalidateBootstrapCloudSeed();
     this.directoryEtagCache.clear();
     clearAccountDirectoryEtagCache();
     for (const listener of [...this.sessionClearListeners]) {
@@ -810,6 +834,52 @@ export class BrowserAccountClient {
     return await this.signOut();
   }
 
+  private bootstrapSeedContext() {
+    return {
+      userId: this.sessionUserId() ?? "",
+      generation: this.sessionGeneration,
+      nowMs: this.options.now?.() ?? Date.now(),
+    };
+  }
+
+  /** Fresh DAEX Cloud access answer seeded by startup `GET /cloud/bootstrap`, or null. */
+  peekBootstrapCloudAccess() {
+    return this.bootstrapSeedStore.peekAccess(this.bootstrapSeedContext());
+  }
+
+  /** True when a fresh startup `GET /cloud/bootstrap` account/instances bundle is still available. */
+  hasBootstrapCloudBundle(): boolean {
+    return this.bootstrapSeedStore.hasBundle(this.bootstrapSeedContext());
+  }
+
+  /** One-shot DAEX Cloud account state seeded by startup `GET /cloud/bootstrap`, or null. */
+  consumeBootstrapCloudAccount() {
+    return this.bootstrapSeedStore.consumeAccount(this.bootstrapSeedContext());
+  }
+
+  /** One-shot DAEX Cloud account + instances seeded by startup `GET /cloud/bootstrap`, or null. */
+  consumeBootstrapCloudBundle() {
+    return this.bootstrapSeedStore.consumeBundle(this.bootstrapSeedContext());
+  }
+
+  private storeBootstrapSeed(
+    seed: WebBootstrapCloudSeedData | null,
+    expectedSession: BrowserAccountSession | null,
+    expectedGeneration: number,
+    expectedWriteEpoch: number,
+  ): void {
+    if (
+      !seed
+      || !expectedSession
+      || this.session !== expectedSession
+      || this.sessionGeneration !== expectedGeneration
+      || this.cloudWriteEpoch !== expectedWriteEpoch
+    ) {
+      return;
+    }
+    this.bootstrapSeedStore.store(seed, this.bootstrapSeedContext());
+  }
+
   async loadMachines(): Promise<BrowserAccountSnapshot> {
     const config = this.config;
     if (!config) return this.getSnapshot();
@@ -827,6 +897,104 @@ export class BrowserAccountClient {
     }
     await this.applyDirectoryResult(result);
     return this.getSnapshot();
+  }
+
+  /**
+   * Startup directory read: tries `GET /cloud/bootstrap` first so cold boot
+   * populates `machines`, `cloudAccess`, `cloudBilling` account state, and
+   * initial `instances` in a single round trip, falling back cleanly on 404 to
+   * `GET /account/machines`.
+   */
+  private async loadStartupMachines(): Promise<BrowserAccountSnapshot> {
+    const config = this.config;
+    if (!config) return this.getSnapshot();
+    const sessionAtStart = this.session;
+    const userIdAtStart = sessionAtStart?.userId ?? null;
+    let accessToken: string;
+    try {
+      accessToken = await this.getAccessToken();
+    } catch {
+      return this.getSnapshot();
+    }
+    const activeSession = this.session;
+    const activeGeneration = this.sessionGeneration;
+    const writeEpochAtStart = this.cloudWriteEpoch;
+    if (!activeSession || (userIdAtStart !== null && activeSession.userId !== userIdAtStart)) {
+      return this.getSnapshot();
+    }
+    const { result, seed } = await this.readStartupBootstrapOrMachines(config, accessToken);
+    if (!this.session || this.session !== activeSession || this.sessionGeneration !== activeGeneration) {
+      return this.getSnapshot();
+    }
+    await this.applyDirectoryResult(result);
+    if (result.state === "ok") {
+      this.storeBootstrapSeed(seed, activeSession, activeGeneration, writeEpochAtStart);
+    }
+    return this.getSnapshot();
+  }
+
+  private async readStartupBootstrapOrMachines(
+    config: BrowserAccountConfig,
+    accessToken: string,
+  ): Promise<{ result: AdeAccountMachinesResult; seed: WebBootstrapCloudSeedData | null }> {
+    const requestUrl = `${config.directoryBaseUrl}${CLOUD_BOOTSTRAP_PATH}`;
+    const subject = stringValue(decodeJwtPayload(accessToken)?.sub);
+    const startEpoch = this.directoryEtagCache.currentEpoch();
+    const lookup = this.directoryEtagCache.lookup(subject, requestUrl);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), CLOUD_REQUEST_TIMEOUT_MS);
+    try {
+      const response = await (this.options.fetchImpl ?? fetch)(requestUrl, {
+        method: "GET",
+        headers: {
+          accept: "application/json",
+          ...cloudClientHeaders(),
+          ...(lookup ? { "if-none-match": lookup.etag } : {}),
+          authorization: `Bearer ${accessToken}`,
+          "x-ade-correlation-id": createAccountDirectoryCorrelationId(),
+        },
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
+        cache: "no-store",
+        redirect: "error",
+        signal: controller.signal,
+      });
+      if (response.status === 401) {
+        await response.body?.cancel().catch(() => undefined);
+        return {
+          result: {
+            state: "auth_expired",
+            machines: [],
+            message: `Your ${BRAND.NAME} account session expired. Sign in again.`,
+          },
+          seed: null,
+        };
+      }
+      if (response.status === 304 && lookup) {
+        await response.body?.cancel().catch(() => undefined);
+        const parsed = parseBootstrapPayload(this.directoryEtagCache.touch(lookup));
+        if (parsed.result.state === "ok") return parsed;
+      } else if (response.ok) {
+        const body = await readBoundedAccountDirectoryJson(response);
+        const parsed = parseBootstrapPayload(body);
+        if (parsed.result.state === "ok") {
+          if (isRecord(body) && isRecord(body.machines)) {
+            this.directoryEtagCache.store(subject, requestUrl, response.headers.get("etag"), body, startEpoch);
+          }
+          return parsed;
+        }
+      } else {
+        await response.body?.cancel().catch(() => undefined);
+      }
+    } catch {
+      // Fall through to `/account/machines` below.
+    } finally {
+      clearTimeout(timer);
+    }
+    // Keep machine discovery available whenever `/cloud/bootstrap` fails or
+    // returns unreadable data, and let `/account/machines` remain the canonical
+    // authority on session validity (`auth_expired`).
+    return { result: await this.readMachinesWith(config, accessToken), seed: null };
   }
 
   private async readMachinesWith(config: BrowserAccountConfig, accessToken: string): Promise<AdeAccountMachinesResult> {
@@ -988,9 +1156,18 @@ export class BrowserAccountClient {
     const now = this.options.now?.() ?? Date.now();
     const expiresAtMs = accessTokenExpiresAtMs(token.accessToken)
       ?? now + token.expiresInSec * 1000;
+    const canFetchUserinfo = expiresAtMs - now > REFRESH_SKEW_MS;
+    // When refreshing an existing session that already knows its userId and
+    // email or name, do not stall token refresh / getAccessToken() on
+    // /oauth/userinfo: install the renewed token now and refresh profile in background.
+    const hasKnownProfile = Boolean(
+      expectedSession
+      && (claims.userId ?? previous?.userId)
+      && (claims.email ?? previous?.email ?? claims.name ?? previous?.name),
+    );
     // Do not send a near-expiry JWT to userinfo. Install only enough session
     // state to let getAccessToken() refresh it before any authenticated read.
-    const userinfo = expiresAtMs - now > REFRESH_SKEW_MS
+    const userinfo = canFetchUserinfo && !hasKnownProfile
       ? await this.fetchUserinfoProfile(config, token.accessToken)
       : null;
     if (expectedSession && this.session !== expectedSession) return false;
@@ -1039,7 +1216,63 @@ export class BrowserAccountClient {
     this.session = nextSession;
     this.sessionGeneration += 1;
     this.snapshot = nextSnapshot;
+    if (canFetchUserinfo && hasKnownProfile) {
+      void this.refreshProfileInBackground(config, nextSession);
+    }
     return true;
+  }
+
+  private async refreshProfileInBackground(
+    config: BrowserAccountConfig,
+    targetSession: BrowserAccountSession,
+  ): Promise<void> {
+    const userinfo = await this.fetchUserinfoProfile(config, targetSession.accessToken);
+    if (!userinfo || this.session !== targetSession) return;
+    const nextProfile: BrowserAccountProfile = {
+      userId: targetSession.userId ?? userinfo.userId ?? null,
+      email: userinfo.email ?? targetSession.email ?? null,
+      name: userinfo.name ?? targetSession.name ?? null,
+      imageUrl: trustedProfileImageUrl(userinfo.imageUrl ?? targetSession.imageUrl ?? null, config.issuer),
+    };
+    if (
+      nextProfile.userId === targetSession.userId
+      && nextProfile.email === targetSession.email
+      && nextProfile.name === targetSession.name
+      && nextProfile.imageUrl === targetSession.imageUrl
+    ) {
+      return;
+    }
+    // Mutate profile fields in place on `targetSession` so concurrent
+    // `loadStartupMachines()` and `refreshSession()` identity checks
+    // (`this.session === activeSession`) remain valid for this same session.
+    targetSession.userId = nextProfile.userId;
+    targetSession.email = nextProfile.email;
+    targetSession.name = nextProfile.name;
+    targetSession.imageUrl = nextProfile.imageUrl;
+    this.snapshot = {
+      ...this.snapshot,
+      ...nextProfile,
+    };
+    for (const listener of [...this.profileListeners]) {
+      try {
+        listener();
+      } catch {
+        // Profile listeners must never disrupt background refresh.
+      }
+    }
+    // Skip persisting while a token refresh is already in flight (that refresh
+    // will persist the updated profile alongside its rotated refresh token).
+    if (targetSession.refreshToken && !this.refreshPromise && this.session === targetSession) {
+      await this.sessionStore.save({
+        version: 1,
+        refreshToken: targetSession.refreshToken,
+        issuer: config.issuer,
+        clientId: config.clientId,
+        ...nextProfile,
+        accessToken: targetSession.accessToken,
+        accessTokenExpiresAtMs: targetSession.expiresAtMs,
+      }).catch(() => undefined);
+    }
   }
 
   /** Monotonic counter bumped whenever the machines snapshot is updated or cleared. */
@@ -1158,17 +1391,26 @@ export class BrowserAccountClient {
     };
     try {
       if (stored) {
-        const result = await this.readMachinesWith(config, stored.accessToken);
+        const sessionAtStart = this.session;
+        const generationAtStart = this.sessionGeneration;
+        const writeEpochAtStart = this.cloudWriteEpoch;
+        const { result, seed } = await this.readStartupBootstrapOrMachines(config, stored.accessToken);
         // The directory turned the stored token down (revoked, or a clock
         // that disagrees): refresh once, as a reload without one would.
         if (result.state !== "auth_expired") {
+          if (!this.session || this.session !== sessionAtStart || this.sessionGeneration !== generationAtStart) {
+            return this.getSnapshot();
+          }
           await this.applyDirectoryResult(result);
+          if (result.state === "ok") {
+            this.storeBootstrapSeed(seed, sessionAtStart, generationAtStart, writeEpochAtStart);
+          }
           return this.getSnapshot();
         }
         if (this.session) this.session = { ...this.session, accessToken: "", expiresAtMs: 0 };
       }
       await this.getAccessToken();
-      return await this.loadMachines();
+      return await this.loadStartupMachines();
     } catch {
       if (this.snapshot.state === "auth_expired") return this.getSnapshot();
       this.snapshot = {
@@ -1296,6 +1538,11 @@ export class BrowserAccountClient {
         }
       },
       fetch: async (input, init) => {
+        const method = (init?.method ?? "GET").toUpperCase();
+        const isMutation = method !== "GET";
+        if (isMutation) {
+          this.invalidateBootstrapCloudSeed();
+        }
         const send = (headers: Record<string, string> | undefined) => fetchImpl(input, {
           ...init,
           headers: { ...headers, "x-ade-correlation-id": createAccountDirectoryCorrelationId() },
@@ -1306,13 +1553,21 @@ export class BrowserAccountClient {
         });
         const headers = init?.headers as Record<string, string> | undefined;
         const sentFor = this.sessionUserId();
-        const response = await send(headers);
-        if (response.status !== 401 || !headers?.authorization) return response;
-        // The directory refused a token that has not expired here: refresh it once, as the directory reads do.
-        const fresh = await this.getAccessToken({ forceRefresh: true }).catch(() => null);
-        // Another account signed in meanwhile: its token never carries this account's request.
-        if (!fresh || this.sessionUserId() !== sentFor) return response;
-        return await send({ ...headers, authorization: `Bearer ${fresh}` });
+        try {
+          const response = await send(headers);
+          if (response.status !== 401 || !headers?.authorization) return response;
+          // The directory refused a token that has not expired here: refresh it once, as the directory reads do.
+          const fresh = await this.getAccessToken({ forceRefresh: true }).catch(() => null);
+          // Another account signed in meanwhile: its token never carries this account's request.
+          if (!fresh || this.sessionUserId() !== sentFor) return response;
+          return await send({ ...headers, authorization: `Bearer ${fresh}` });
+        } finally {
+          // Advance the write epoch again on settlement (success or failure) so
+          // any read started while the mutation was in flight is rejected too.
+          if (isMutation) {
+            this.invalidateBootstrapCloudSeed();
+          }
+        }
       },
       timeoutMs: CLOUD_REQUEST_TIMEOUT_MS,
     };
@@ -1334,6 +1589,10 @@ export class BrowserAccountClient {
       throw signedOut();
     }
     const conditionalEligible = request.method === "GET" && request.path === CLOUD_ACCOUNT_PATH;
+    const isMutation = request.method !== "GET";
+    if (isMutation) {
+      this.invalidateBootstrapCloudSeed();
+    }
     const requestUrl = `${config.directoryBaseUrl}${request.path}`;
     const send = async (accessToken: string): Promise<{
       response: Response;
@@ -1373,46 +1632,52 @@ export class BrowserAccountClient {
       }
     };
     const sentFor = this.sessionUserId();
-    let attempt: {
-      response: Response;
-      subject: string | null;
-      startEpoch: number;
-      lookup: ConditionalEtagLookup<unknown> | null;
-    };
     try {
-      attempt = await send(token);
-      if (attempt.response.status === 401) {
-        await attempt.response.body?.cancel().catch(() => undefined);
-        let refreshed: string;
-        try {
-          refreshed = await this.getAccessToken({ forceRefresh: true });
-        } catch {
-          throw signedOut();
+      let attempt: {
+        response: Response;
+        subject: string | null;
+        startEpoch: number;
+        lookup: ConditionalEtagLookup<unknown> | null;
+      };
+      try {
+        attempt = await send(token);
+        if (attempt.response.status === 401) {
+          await attempt.response.body?.cancel().catch(() => undefined);
+          let refreshed: string;
+          try {
+            refreshed = await this.getAccessToken({ forceRefresh: true });
+          } catch {
+            throw signedOut();
+          }
+          // Another account signed in meanwhile: its token never carries this account's request.
+          if (this.sessionUserId() !== sentFor) throw signedOut();
+          attempt = await send(refreshed);
         }
-        // Another account signed in meanwhile: its token never carries this account's request.
-        if (this.sessionUserId() !== sentFor) throw signedOut();
-        attempt = await send(refreshed);
+      } catch (cause) {
+        if (parseCodedErrorMessage(cause).code === "signed_out") throw cause;
+        throw new Error(encodeCodedErrorMessage("unavailable", "The account directory could not be reached."));
       }
-    } catch (cause) {
-      if (parseCodedErrorMessage(cause).code === "signed_out") throw cause;
-      throw new Error(encodeCodedErrorMessage("unavailable", "The account directory could not be reached."));
+      const { response, subject, startEpoch, lookup } = attempt;
+      if (response.status === 304 && lookup) {
+        await response.body?.cancel().catch(() => undefined);
+        return { status: 200, body: this.directoryEtagCache.touch(lookup) };
+      }
+      let body: unknown;
+      try {
+        body = await readBoundedAccountDirectoryJson(response);
+      } catch {
+        body = undefined;
+        await response.body?.cancel().catch(() => undefined);
+      }
+      if (response.ok && body !== undefined) {
+        this.directoryEtagCache.store(subject, requestUrl, response.headers.get("etag"), body, startEpoch);
+      }
+      return { status: response.status, body };
+    } finally {
+      if (isMutation) {
+        this.invalidateBootstrapCloudSeed();
+      }
     }
-    const { response, subject, startEpoch, lookup } = attempt;
-    if (response.status === 304 && lookup) {
-      await response.body?.cancel().catch(() => undefined);
-      return { status: 200, body: this.directoryEtagCache.touch(lookup) };
-    }
-    let body: unknown;
-    try {
-      body = await readBoundedAccountDirectoryJson(response);
-    } catch {
-      body = undefined;
-      await response.body?.cancel().catch(() => undefined);
-    }
-    if (response.ok && body !== undefined) {
-      this.directoryEtagCache.store(subject, requestUrl, response.headers.get("etag"), body, startEpoch);
-    }
-    return { status: response.status, body };
   }
 
   /**

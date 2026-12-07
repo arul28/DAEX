@@ -26,6 +26,7 @@ import {
   type CloudSponsoredIndexRequest,
 } from "../../../shared/adeCloud";
 import { CLOUD_MACHINE_KEY_METADATA, cloudMachineOfInstance as toCloudMachine } from "../../../shared/cloudMachineOfInstance";
+import { getSharedCloudWriteEpoch } from "../../../shared/cloudApiClient";
 import type { CloudPhoneProviderChoice, CloudPhoneProviderChoiceAnswer } from "../../../shared/cloudPhone";
 import { cloudMachineRefusal, runCloudMachineLifecycleAction } from "../../../shared/cloudMachineActions";
 import { CLOUD_ACCESS_REFUSED, CloudProviderError, type CloudProvider, type CloudInstance } from "./cloudProvider";
@@ -246,6 +247,13 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
   const notListedKeys = new Map<string, { readAtMs: number; confirmed: boolean }>();
   let lastFailedReadAtMs = Number.NEGATIVE_INFINITY;
   let knownKeysRead: Promise<boolean> | null = null;
+  let inFlightList: { accountId: string | null; writeEpoch: number; promise: Promise<CloudMachinesResult> } | null = null;
+  let inFlightInstances: {
+    scope: string | CloudProvider;
+    writeEpoch: number;
+    startedAtMs: number;
+    promise: Promise<CloudInstance[]>;
+  } | null = null;
   /** From the last account read that worked, so a failed read doesn't bring deleted computers' rows back. */
   let lastDeletedInstanceIds: string[] = [];
   /** The newest account read whose deletions are stored: an older one finishing late must not replace them. */
@@ -401,17 +409,50 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
     return shown;
   }
 
+  /**
+   * Coalesces concurrent `client.listInstances()` calls across `list()` and
+   * `loadKnownMachines()` under a stable account/directory scope (`client.account`),
+   * fenced by the shared cloud write epoch and preserving the original read
+   * timestamp so a reused snapshot never masks a newer `noteInstances()` read.
+   */
+  async function listInstancesCoalesced(
+    client: CloudProvider,
+    asked: CloudRead,
+  ): Promise<{ instances: CloudInstance[]; startedAtMs: number }> {
+    const scope: string | CloudProvider = client.account ? `account:${client.account}` : client;
+    const writeEpoch = getSharedCloudWriteEpoch();
+    const canReuse = inFlightInstances !== null
+      && inFlightInstances.scope === scope
+      && inFlightInstances.writeEpoch === writeEpoch
+      && !(asked.accountId && lastListed?.accountId === asked.accountId && inFlightInstances.startedAtMs < lastListed.startedAtMs);
+    if (canReuse && inFlightInstances) {
+      const reusedStartedAtMs = inFlightInstances.startedAtMs;
+      const instances = await inFlightInstances.promise;
+      return { instances, startedAtMs: reusedStartedAtMs };
+    }
+    const promise = client.listInstances();
+    const entry = { scope, writeEpoch, startedAtMs: asked.startedAtMs, promise };
+    inFlightInstances = entry;
+    void promise.then(
+      () => { if (inFlightInstances === entry) inFlightInstances = null; },
+      () => { if (inFlightInstances === entry) inFlightInstances = null; },
+    );
+    const instances = await promise;
+    return { instances, startedAtMs: asked.startedAtMs };
+  }
+
   /** One bounded read of the account's computers, shared by concurrent callers. True when it worked. */
   function readKnownMachineKeys(client: CloudProvider, reason: "startup" | "miss"): Promise<boolean> {
     if (knownKeysRead) return knownKeysRead;
     const read = (async () => {
       try {
         const asked = startRead();
-        recordRead(await withDeadline(
-          client.listInstances(),
+        const listed = await withDeadline(
+          listInstancesCoalesced(client, asked),
           KNOWN_KEYS_READ_TIMEOUT_MS,
           () => new Error(`${BRAND.CLOUD_NAME} didn't answer in ${KNOWN_KEYS_READ_TIMEOUT_MS / 1000} s.`),
-        ), asked);
+        );
+        recordRead(listed.instances, { accountId: asked.accountId, startedAtMs: listed.startedAtMs });
         return true;
       } catch (error) {
         lastFailedReadAtMs = now();
@@ -428,40 +469,60 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
     return read;
   }
 
-  /** Every computer on the account (the server lists only the account's own). */
-  async function list(): Promise<CloudMachinesResult> {
-    const client = await deps.client();
-    if (!client) return emptyResult("not_connected", (await deps.whyNoClient?.()) ?? null);
-    const asked = startRead();
-    // The plan and hours do not depend on the list: asked together, so the
-    // list costs one server round trip, not two in a row inside its deadline.
-    const accountReadNumber = ++accountReadsStarted;
-    const accountRead = readAccount(client);
-    let instances: CloudInstance[];
-    try {
-      instances = await client.listInstances();
-    } catch (error) {
-      const refused = error instanceof CloudProviderError && error.code === CLOUD_ACCESS_REFUSED;
-      logger.warn?.("cloud.machines_read_failed", { error: getErrorMessage(error), refused });
-      return emptyResult(refused ? "access_refused" : "unreachable", getErrorMessage(error));
+  /** Every computer on the account (the server lists only the account's own). Coalesces concurrent calls for the same signed-in account with no intervening write. */
+  function list(): Promise<CloudMachinesResult> {
+    const accountId = deps.accountId?.() ?? null;
+    const writeEpoch = getSharedCloudWriteEpoch();
+    if (
+      accountId !== null
+      && inFlightList
+      && inFlightList.accountId === accountId
+      && inFlightList.writeEpoch === writeEpoch
+    ) {
+      return inFlightList.promise;
     }
-    const account = await accountRead;
-    if (account && accountReadNumber > storedAccountRead) {
-      storedAccountRead = accountReadNumber;
-      lastDeletedInstanceIds = account.deletedInstanceIds;
-    }
-    const catalog = cloudCatalogOf(account);
-    const live = recordRead(instances, asked).filter((instance) => instance.status !== "deleted");
-    const machines = live.map((instance) => toCloudMachine(instance, catalog));
-    return {
-      state: "ok",
-      machines,
-      instanceCount: live.filter((instance) => instance.status !== "failed").length,
-      runningCount: live.filter((instance) => cloudStatusAwake(instance.status)).length,
-      account,
-      deletedInstanceIds: lastDeletedInstanceIds,
-      message: null,
-    };
+    const promise = (async (): Promise<CloudMachinesResult> => {
+      const client = await deps.client();
+      if (!client) return emptyResult("not_connected", (await deps.whyNoClient?.()) ?? null);
+      const asked = startRead();
+      // The plan and hours do not depend on the list: asked together, so the
+      // list costs one server round trip, not two in a row inside its deadline.
+      const accountReadNumber = ++accountReadsStarted;
+      const accountRead = readAccount(client);
+      let listed: { instances: CloudInstance[]; startedAtMs: number };
+      try {
+        listed = await listInstancesCoalesced(client, asked);
+      } catch (error) {
+        const refused = error instanceof CloudProviderError && error.code === CLOUD_ACCESS_REFUSED;
+        logger.warn?.("cloud.machines_read_failed", { error: getErrorMessage(error), refused });
+        return emptyResult(refused ? "access_refused" : "unreachable", getErrorMessage(error));
+      }
+      const account = await accountRead;
+      if (account && accountReadNumber > storedAccountRead) {
+        storedAccountRead = accountReadNumber;
+        lastDeletedInstanceIds = account.deletedInstanceIds;
+      }
+      const catalog = cloudCatalogOf(account);
+      const live = recordRead(listed.instances, { accountId: asked.accountId, startedAtMs: listed.startedAtMs })
+        .filter((instance) => instance.status !== "deleted");
+      const machines = live.map((instance) => toCloudMachine(instance, catalog));
+      return {
+        state: "ok",
+        machines,
+        instanceCount: live.filter((instance) => instance.status !== "failed").length,
+        runningCount: live.filter((instance) => cloudStatusAwake(instance.status)).length,
+        account,
+        deletedInstanceIds: lastDeletedInstanceIds,
+        message: null,
+      };
+    })();
+    const entry = { accountId, writeEpoch, promise };
+    inFlightList = entry;
+    void promise.then(
+      () => { if (inFlightList === entry) inFlightList = null; },
+      () => { if (inFlightList === entry) inFlightList = null; },
+    );
+    return promise;
   }
 
   /** Plan and hours, or null when they can't be read. Unknown is not "out". */
@@ -473,6 +534,8 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
   }
 
   async function run(args: CloudMachineActionArgs): Promise<CloudMachineActionResult> {
+    inFlightList = null;
+    inFlightInstances = null;
     const client = await deps.client();
     if (!client) return { ok: false, blocker: null, message: (await deps.whyNoClient?.()) ?? `${BRAND.CLOUD_NAME} isn't available on this account yet.` };
     const instanceId = typeof args?.instanceId === "string" ? args.instanceId.trim() : "";
@@ -543,6 +606,9 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
         reason: error instanceof CloudProviderError ? error.detail.reason : null,
         detail: error instanceof CloudProviderError ? error.detail.computerLimit ?? null : null,
       });
+    } finally {
+      inFlightList = null;
+      inFlightInstances = null;
     }
   }
 

@@ -51,7 +51,8 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
 **Account**
 
 - `account/client.ts`: Clerk OAuth (code + PKCE); the session record in
-  IndexedDB (`account/sessionStore.ts`). Account requests go only to exact
+  IndexedDB (`account/sessionStore.ts`) and startup `/cloud/bootstrap` seed
+  cache (`account/bootstrapSeed.ts`). Account requests go only to exact
   trusted origins, with no browser credentials or referrer.
 - `account/clerkFrontendApi.ts`, `clerkCaptcha.ts`, `useClerkSignIn.ts`: DAEX's
   own Clerk Frontend API client (instead of the ~570 KB SDK), Turnstile, and
