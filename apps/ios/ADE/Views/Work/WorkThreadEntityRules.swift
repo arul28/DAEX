@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -9,6 +10,10 @@ struct WorkThreadEntityLane: Equatable {
   let id: String
   let name: String
   let colorHex: String?
+
+  var facts: WorkThreadEntityFacts {
+    WorkThreadEntityFacts(label: name, colorHex: colorHex, live: nil)
+  }
 }
 
 /// One chat the rules can name, with its title and live state for the dot.
@@ -21,6 +26,10 @@ struct WorkThreadEntitySession: Equatable {
   let id: String
   let title: String?
   let live: Live?
+
+  var facts: WorkThreadEntityFacts {
+    WorkThreadEntityFacts(label: title, colorHex: nil, live: live)
+  }
 }
 
 /// What a chip's lane or chat really is right now. The parse only knows an
@@ -80,30 +89,44 @@ struct WorkThreadEntityLookup {
     self.skillNames = Set(skillNames.map { $0.lowercased() })
   }
 
-  /// The live facts for a lane or chat chip, from a mention or an `ade://`
-  /// link. Nil for every other chip, and for an id this device does not know.
-  func facts(for chip: WorkChip) -> WorkThreadEntityFacts? {
-    var laneId: String?
-    var sessionId: String?
+  /// Stable fact key (`"lane:<id>"` or `"chat:<id>"`) for chips whose live
+  /// rendering depends on mutable directory facts (name/title, colour, live
+  /// dot). Nil for static chips (PRs, commits, Linear issues, skills, models).
+  static func entityFactKey(for chip: WorkChip) -> String? {
     switch chip.origin {
     case .mention(let mention):
-      if mention.kind == .lane { laneId = mention.id }
-      if mention.kind == .chat { sessionId = mention.id }
+      if mention.kind == .lane { return "lane:\(mention.id.lowercased())" }
+      if mention.kind == .chat { return "chat:\(mention.id.lowercased())" }
+      return nil
     case .link(let link):
       guard link.provider == .ade, let components = URLComponents(string: link.url) else { return nil }
-      let id = components.path.split(separator: "/").first.map(String.init)?.removingPercentEncoding
-      if chip.kind == .lane { laneId = id }
-      if chip.kind == .chat { sessionId = id }
+      guard let id = components.path.split(separator: "/").first.map(String.init)?.removingPercentEncoding,
+            !id.isEmpty
+      else { return nil }
+      if chip.kind == .lane { return "lane:\(id.lowercased())" }
+      if chip.kind == .chat { return "chat:\(id.lowercased())" }
+      return nil
     default:
       return nil
     }
-    if let laneId, let lane = laneById[laneId.lowercased()] {
-      return WorkThreadEntityFacts(label: lane.name, colorHex: lane.colorHex, live: nil)
+  }
+
+  /// The live facts for a `"lane:<id>"` or `"chat:<id>"` key.
+  func facts(forKey key: String) -> WorkThreadEntityFacts? {
+    if key.hasPrefix("lane:") {
+      return laneById[String(key.dropFirst(5))]?.facts
     }
-    if let sessionId, let session = sessionById[sessionId.lowercased()] {
-      return WorkThreadEntityFacts(label: session.title, colorHex: nil, live: session.live)
+    if key.hasPrefix("chat:") {
+      return sessionById[String(key.dropFirst(5))]?.facts
     }
     return nil
+  }
+
+  /// The live facts for a lane or chat chip, from a mention or an `ade://`
+  /// link. Nil for every other chip, and for an id this device does not know.
+  func facts(for chip: WorkChip) -> WorkThreadEntityFacts? {
+    guard let key = Self.entityFactKey(for: chip) else { return nil }
+    return facts(forKey: key)
   }
 }
 
@@ -479,6 +502,18 @@ final class WorkThreadEntityDirectory: ObservableObject {
   static let shared = WorkThreadEntityDirectory()
 
   @Published private(set) var revision = 0
+  /// Bumps ONLY when matchable entity identities change (lane ids/names,
+  /// session ids, Linear team keys, or skill names). Ephemeral `session.live`,
+  /// `session.title`, and `lane.colorHex` updates never bump this revision so
+  /// non-entity and negative-match markdown paragraphs stay cached and idle.
+  private(set) var structureRevision = 0
+  /// Fires with the new `structureRevision` whenever matchable entity
+  /// identities change.
+  let structurePublisher = PassthroughSubject<Int, Never>()
+  /// Fires with the exact `"lane:<id>"` / `"chat:<id>"` keys whose live facts
+  /// (label, colour, live status) changed, so only paragraphs referencing one
+  /// of those keys re-render.
+  let factsPublisher = PassthroughSubject<Set<String>, Never>()
   private(set) var lookup = WorkThreadEntityLookup.empty
 
   private var lanes: [WorkThreadEntityLane] = []
@@ -493,7 +528,8 @@ final class WorkThreadEntityDirectory: ObservableObject {
     Array(Set(laneLinearTeamKeys).union(workspaceLinearTeamKeys)).sorted()
   }
   private var skillNames: [String] = []
-  private var signature = ""
+  private var structureSignature = ""
+  private var factsByKey: [String: WorkThreadEntityFacts] = [:]
 
   private static let linearKeyRegex = try! NSRegularExpression(pattern: "^([A-Za-z][A-Za-z0-9]{0,9})-\\d+$")
 
@@ -549,15 +585,53 @@ final class WorkThreadEntityDirectory: ObservableObject {
   }
 
   private func rebuildIfChanged() {
-    let laneParts = lanes.map { "\($0.id)\u{1}\($0.name)\u{1}\($0.colorHex ?? "")" }.joined(separator: "\u{2}")
-    let sessionParts = sessions.map { "\($0.id)\u{1}\($0.title ?? "")\u{1}\(String(describing: $0.live))" }.joined(separator: "\u{2}")
+    let laneStructure = lanes
+      .map { "\($0.id.lowercased())\u{1}\($0.name.trimmingCharacters(in: .whitespacesAndNewlines))" }
+      .sorted()
+      .joined(separator: "\u{2}")
+    let sessionStructure = sessions
+      .map { $0.id.lowercased() }
+      .sorted()
+      .joined(separator: "\u{2}")
     let teamKeys = linearTeamKeys
-    let next = [laneParts, sessionParts, teamKeys.joined(separator: ","), skillNames.joined(separator: ",")]
-      .joined(separator: "\u{3}")
-    guard next != signature else { return }
-    signature = next
+    let nextStructureSignature = [
+      laneStructure,
+      sessionStructure,
+      teamKeys.joined(separator: ","),
+      skillNames.joined(separator: ","),
+    ].joined(separator: "\u{3}")
+
+    var nextFactsByKey: [String: WorkThreadEntityFacts] = [:]
+    nextFactsByKey.reserveCapacity(lanes.count + sessions.count)
+    for lane in lanes {
+      nextFactsByKey["lane:\(lane.id.lowercased())"] = lane.facts
+    }
+    for session in sessions {
+      nextFactsByKey["chat:\(session.id.lowercased())"] = session.facts
+    }
+
+    var changedFactKeys = Set<String>()
+    for (key, value) in nextFactsByKey where factsByKey[key] != value {
+      changedFactKeys.insert(key)
+    }
+    for key in factsByKey.keys where nextFactsByKey[key] == nil {
+      changedFactKeys.insert(key)
+    }
+
+    let structureChanged = nextStructureSignature != structureSignature
+    guard structureChanged || !changedFactKeys.isEmpty else { return }
+
+    structureSignature = nextStructureSignature
+    factsByKey = nextFactsByKey
     lookup = WorkThreadEntityLookup(lanes: lanes, sessions: sessions, linearTeamKeys: teamKeys, skillNames: skillNames)
     revision &+= 1
+    if structureChanged {
+      structureRevision &+= 1
+      structurePublisher.send(structureRevision)
+    }
+    if !changedFactKeys.isEmpty {
+      factsPublisher.send(changedFactKeys)
+    }
   }
 }
 

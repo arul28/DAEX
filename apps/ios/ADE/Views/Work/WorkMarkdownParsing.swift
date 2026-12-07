@@ -1509,6 +1509,7 @@ func workPurgeMarkdownRenderCaches() {
   workMarkdownBlocksCache.removeAllObjects()
   workStreamingMarkdownCache.removeAllObjects()
   workStreamingInlineMarkdownCache.removeAllObjects()
+  workPurgeThreadEntityCache()
 }
 
 // MARK: - Scene fences
