@@ -2938,8 +2938,10 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
                                                     env init before returning, a plain unarchive returns immediately
                                                     and restarts Docker in the background (watch lane env init events).
                                                     Run "daex lanes action initEnv --arg laneId=<lane>" for the full sequence
-    $ daex lanes delete <lane> --force              Delete a lane and clean up its worktree. Uncommitted files and
-                                                    commits no other branch or remote holds are kept for ${DELETED_LANE_KEEP_DAYS} days
+    $ daex lanes delete <lane> [--delete-branch] [--delete-remote-branch] [--force]
+                                                    Delete a lane and clean up its worktree (optionally also delete its local
+                                                    and/or remote branch). Uncommitted files and commits no other branch or
+                                                    remote holds are kept for ${DELETED_LANE_KEEP_DAYS} days
     $ daex lanes deleted list --text                Deleted lanes whose work ${BRAND.NAME} kept
     $ daex lanes deleted restore <id>               Bring one back, uncommitted files included: as a new lane, or into its lane if space was freed
     $ daex lanes rename <lane> --name "<name>"      Rename a lane (its branch keeps its name)

@@ -400,8 +400,8 @@ export function recordChatsDeletedWithLane(db: DeletedChatsDb, args: {
     // session it was copied from, which must not stand in for its own.
     const record = before ? overBefore(before, current) : current;
     if (!record) continue;
-    // Subagents and side chats go with their parent; only chats the user had are listed.
-    if (asText(record.spawnKind) === "subagent" || asText(record.sideChatParentSessionId)) continue;
+    // Ephemeral side chats go with their parent; full DAEX chats (including subagent chats) are listed.
+    if (asText(record.sideChatParentSessionId)) continue;
     if (recordDeletedChat(db, {
       id: row.id,
       laneId: args.laneId,

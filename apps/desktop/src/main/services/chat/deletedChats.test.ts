@@ -156,7 +156,7 @@ describe("Recently deleted chats", () => {
     await expect(service.list()).resolves.toEqual({ chats: [] });
   });
 
-  it("keeps a deleted lane's chats, also one whose stop cleared its agent id, but not its subagents, side chats, or chats that never launched", () => {
+  it("keeps a deleted lane's chats (including subagent chats and ones whose stop cleared their agent id), but not side chats or chats that never launched", () => {
     insertLane("lane-1");
     const chatSessionsDir = path.join(root, "chat-sessions");
     fs.mkdirSync(chatSessionsDir, { recursive: true });
@@ -190,12 +190,22 @@ describe("Recently deleted chats", () => {
       recordsBeforeStop,
     });
 
-    expect(recorded).toBe(3);
+    expect(recorded).toBe(4);
     expect(db.all<{ id: string }>("select id from deleted_chats order by id")).toEqual([
       { id: "chat-real" },
       { id: "chat-restored-copy" },
       { id: "chat-stopped" },
+      { id: "chat-subagent" },
     ]);
+    expect(db.get<Record<string, unknown>>(
+      "select origin, external_provider as externalProvider, external_id as externalId, hidden_at as hiddenAt from deleted_chats where id = ?",
+      ["chat-subagent"],
+    )).toEqual({
+      origin: "lane_delete",
+      externalProvider: "codex",
+      externalId: OTHER_CODEX_THREAD_ID,
+      hiddenAt: null,
+    });
     expect(db.get<Record<string, unknown>>(
       "select external_provider as externalProvider, external_id as externalId from deleted_chats where id = ?",
       ["chat-restored-copy"],
