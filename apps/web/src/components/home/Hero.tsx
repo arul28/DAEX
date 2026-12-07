@@ -166,18 +166,15 @@ export function InstallBlock({ position, animated, compact }: { position: string
           >
             <LinuxMark className="h-4 w-4" /> Linux
           </button>
-          {/* A new tab, so the invite page (which shows this block) keeps its code on screen. */}
-          <a
-            href={LINKS.ios}
-            target="_blank"
-            rel="noreferrer"
+          <Link
+            to={LINKS.ios}
             data-ade-analytics-feature={MARKETING_FEATURES.DOWNLOAD_IOS}
             data-ade-analytics-cta={MARKETING_CTA_LABELS.DOWNLOAD_IOS}
             data-ade-analytics-position={position}
             className={secondaryButton}
           >
             <Smartphone className="h-4 w-4" /> iPhone
-          </a>
+          </Link>
           </>
           )}
         </div>
