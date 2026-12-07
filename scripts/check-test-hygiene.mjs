@@ -1,14 +1,21 @@
 #!/usr/bin/env node
 /**
  * Ratcheted test-hygiene check enforcing the mechanically checkable rules
- * from "Writing tests" (formerly copied across AGENTS.md, CLAUDE.md, and
- * .agents/skills/test/SKILL.md):
+ * from `.agents/skills/test/SKILL.md` ("Test value rules"):
  *
  *   1. `no-source-file-read`: tests must not read source/config files
- *      (`.ts`, `.tsx`, `.swift`, `.css`, `.yml`) via readFileSync/readFile
+ *      (`.ts`, `.tsx`, `.swift`, `.css`, `.github/*.yml`) via readFileSync/readFile
  *      to assert on code text (change-detector tests).
  *   2. `no-over-mocked-test`: a test file must not have more `vi.mock(`
  *      declarations than `expect(` assertions.
+ *   3. `no-dom-render-test`: tests must not add new jsdom/happy-dom or
+ *      React DOM render suites (`@vitest-environment jsdom|happy-dom`,
+ *      `@testing-library/react`, `renderToStaticMarkup`, `renderToString`).
+ *   4. `no-wall-clock-sleep`: tests must not introduce wall-clock sleeps
+ *      (`new Promise((r) => setTimeout(r, ...))`); wait on events/promises
+ *      or use fake timers instead.
+ *   5. `no-skipped-test`: tests must not commit unconditional `.skip(`,
+ *      `.todo(`, or `.only(` blocks (`skipIf`/`runIf` are allowed).
  *
  * Existing counts are recorded in `scripts/test-hygiene-baseline.json` and may
  * only stay flat or decrease. Run `--update` to rewrite the baseline.
@@ -28,6 +35,14 @@ const TEST_FILE_RE = /\.test\.tsx?$/;
 const SOURCE_READ_RE =
   /\b(?:readFileSync|readFile)\s*\([^)\n;]{0,240}?(?:\.(?:ts|tsx|swift|css)\b|\.github[^)\n;]{0,120}?\.ya?ml\b)/g;
 
+const DOM_RENDER_RE =
+  /@vitest-environment\s+(?:jsdom|happy-dom)\b|from\s+["']@testing-library\/react["']|\brenderTo(?:StaticMarkup|String)\s*\(/;
+
+const WALL_CLOCK_SLEEP_RE =
+  /new\s+Promise\s*(?:<[^>\n]+>)?\s*\(\s*(?:\(\s*\w+\s*\)|\w+)\s*=>\s*setTimeout\s*\(/g;
+
+const SKIPPED_TEST_RE = /\b(?:it|test|describe)\.(?:skip|todo|only)\s*\(/g;
+
 export function analyzeTestSource(source) {
   const counts = {};
   const sourceReads = source.match(SOURCE_READ_RE)?.length ?? 0;
@@ -39,6 +54,20 @@ export function analyzeTestSource(source) {
   const expectCount = (source.match(/\bexpect\s*\(/g) ?? []).length;
   if (mockCount > 0 && mockCount > expectCount) {
     counts["no-over-mocked-test"] = mockCount - expectCount;
+  }
+
+  if (DOM_RENDER_RE.test(source)) {
+    counts["no-dom-render-test"] = 1;
+  }
+
+  const sleeps = source.match(WALL_CLOCK_SLEEP_RE)?.length ?? 0;
+  if (sleeps > 0) {
+    counts["no-wall-clock-sleep"] = sleeps;
+  }
+
+  const skipped = source.match(SKIPPED_TEST_RE)?.length ?? 0;
+  if (skipped > 0) {
+    counts["no-skipped-test"] = skipped;
   }
 
   return counts;

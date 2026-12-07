@@ -1,20 +1,330 @@
 {
   "version": 1,
   "files": {
+    "apps/ade-cli/src/cli.test.ts": {
+      "no-wall-clock-sleep": 3
+    },
+    "apps/ade-cli/src/lib/jsonRpcClient.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/ade-cli/src/serviceManager/installWindows.test.ts": {
+      "no-wall-clock-sleep": 7
+    },
+    "apps/ade-cli/src/services/account/agentMachineBridge.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/ade-cli/src/services/account/crossMachineLive.manual.test.ts": {
+      "no-wall-clock-sleep": 3
+    },
+    "apps/ade-cli/src/services/bots/botComputerRelease.test.ts": {
+      "no-wall-clock-sleep": 2
+    },
+    "apps/ade-cli/src/services/bots/botHostRouter.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/ade-cli/src/services/bots/cloudBootBot.test.ts": {
+      "no-wall-clock-sleep": 2
+    },
+    "apps/ade-cli/src/services/credentials/credentialStore.test.ts": {
+      "no-wall-clock-sleep": 6
+    },
+    "apps/ade-cli/src/services/runtime/compileCachePrune.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/ade-cli/src/services/runtime/socketSpawnLock.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/ade-cli/src/services/sync/syncHostService.test.ts": {
+      "no-wall-clock-sleep": 16
+    },
+    "apps/ade-cli/src/services/sync/syncHostStartupLoop.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/ade-cli/src/services/sync/syncPairedChannelService.test.ts": {
+      "no-wall-clock-sleep": 3
+    },
+    "apps/ade-cli/src/services/sync/syncTunnelClientService.test.ts": {
+      "no-wall-clock-sleep": 2
+    },
+    "apps/ade-cli/src/services/tools/install.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/ade-cli/src/stdioRpcDaemon.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/adeCloud/cloudPhoneService.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/ai/grokPermissionPreflight.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/ai/providerStatusProbe.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/automations/automationService.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/automations/automationSessionTriggers.test.ts": {
+      "no-wall-clock-sleep": 5
+    },
+    "apps/desktop/src/main/services/builtInBrowser/builtInBrowserSecurity.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/builtInBrowser/builtInBrowserService.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/chat/acpHost/acpTelemetry.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/chat/agentChatServiceAcpRuntime.test.ts": {
+      "no-wall-clock-sleep": 5
+    },
+    "apps/desktop/src/main/services/chat/agentChatServiceClaudeStreams.test.ts": {
+      "no-wall-clock-sleep": 2
+    },
+    "apps/desktop/src/main/services/chat/agentChatServiceClaudeSubagents.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/chat/agentChatServiceCodexGoals.test.ts": {
+      "no-wall-clock-sleep": 2
+    },
+    "apps/desktop/src/main/services/chat/agentChatServiceCodexRecovery.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/chat/agentChatServiceCodexSubagents.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/chat/agentChatServiceCommands.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/chat/agentChatServiceCompaction.test.ts": {
+      "no-wall-clock-sleep": 3
+    },
+    "apps/desktop/src/main/services/chat/agentChatServiceCursorDroid.test.ts": {
+      "no-wall-clock-sleep": 2
+    },
+    "apps/desktop/src/main/services/chat/agentChatServiceHistory.test.ts": {
+      "no-wall-clock-sleep": 3
+    },
+    "apps/desktop/src/main/services/chat/agentChatServiceIdentity.test.ts": {
+      "no-wall-clock-sleep": 2
+    },
+    "apps/desktop/src/main/services/chat/agentChatServiceInteractionMode.test.ts": {
+      "no-wall-clock-sleep": 5
+    },
+    "apps/desktop/src/main/services/chat/agentChatServiceSteering.test.ts": {
+      "no-wall-clock-sleep": 11
+    },
+    "apps/desktop/src/main/services/chat/agentChatServiceTurnLimits.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/chat/chatAutoResumeCoordinator.test.ts": {
+      "no-wall-clock-sleep": 5
+    },
+    "apps/desktop/src/main/services/chat/chatLaunchService.test.ts": {
+      "no-wall-clock-sleep": 2
+    },
+    "apps/desktop/src/main/services/chat/chatWaitRegistry.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/chat/claudeQueryLifecycle.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
     "apps/desktop/src/main/services/chat/claudeSubagentResultGate.test.ts": {
       "no-over-mocked-test": 3
     },
-    "apps/desktop/src/main/services/files/fileService.test.ts": {
-      "no-source-file-read": 1
+    "apps/desktop/src/main/services/chat/cursorSdkPool.test.ts": {
+      "no-wall-clock-sleep": 3
     },
-    "apps/desktop/src/preload/preload.test.ts": {
-      "no-source-file-read": 3
+    "apps/desktop/src/main/services/chat/draftScheduler.test.ts": {
+      "no-wall-clock-sleep": 1
     },
-    "apps/desktop/src/renderer/tailwindTokens.test.ts": {
-      "no-source-file-read": 1
+    "apps/desktop/src/main/services/computerUse/artifactMediaServer.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/cto/linearAuth.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/github/githubAppUserAuthService.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/github/githubService.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/lanes/laneService.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/localRuntime/localRuntimeConnectionPool.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/macDesktop/macDesktopService.test.ts": {
+      "no-wall-clock-sleep": 3
+    },
+    "apps/desktop/src/main/services/macDesktop/macDesktopStreamServer.test.ts": {
+      "no-wall-clock-sleep": 2
+    },
+    "apps/desktop/src/main/services/pty/ptyService.test.ts": {
+      "no-wall-clock-sleep": 2
+    },
+    "apps/desktop/src/main/services/remoteRuntime/remoteConnectionService.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/remoteRuntime/syncPairedMachineStore.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/remoteRuntime/syncPortForwardClient.test.ts": {
+      "no-wall-clock-sleep": 2
+    },
+    "apps/desktop/src/main/services/remoteRuntime/syncRuntimeTransport.test.ts": {
+      "no-wall-clock-sleep": 3
+    },
+    "apps/desktop/src/main/services/search/searchService.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/sync/syncHostService.test.ts": {
+      "no-wall-clock-sleep": 5
+    },
+    "apps/desktop/src/main/services/updates/clientUpdateGate.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/usage/usageTrackingService.test.ts": {
+      "no-wall-clock-sleep": 2
+    },
+    "apps/desktop/src/renderer/components/activity/useActivitySync.test.tsx": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/app/TopBar.test.tsx": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/chat/AgentChatComposer.test.tsx": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/chat/AgentChatMessageList.test.tsx": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/chat/AgentChatPane.test.tsx": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/chat/ChatBuiltInBrowserPanel.test.tsx": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/chat/ComposerDrafts.test.tsx": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/chat/CrossMachineHandoffModal.test.tsx": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/chat/PendingInputStack.test.tsx": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/chat/SceneFrame.test.tsx": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/chat/browser/RemoteBrowserTabs.test.tsx": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/chat/chatWorkspacePaths.test.tsx": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/chat/deviceHeldSend.test.ts": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/chat/draftAttachmentTransfer.test.ts": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/chat/heldChatAttachments.test.ts": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/chat/imageAnnotationEngine.test.ts": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/chat/launch/LaneSetupCard.test.tsx": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/chat/launch/chatLaunchActions.test.ts": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/chat/pendingInput.test.ts": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/chat/sandboxedFrame.test.ts": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/chat/useMacDesktopRealInput.test.ts": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/cto/ctoSettingsUi.test.tsx": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/files/v2/viewers/HtmlViewer.test.tsx": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/files/v2/viewers/RichMarkdown.test.tsx": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/files/v2/viewers/office/office.test.ts": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/remoteTargets/RemoteTargetList.test.tsx": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/settings/OAuthConnectModal.test.tsx": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/shared/ModelPicker/useModelFavorites.test.ts": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/terminals/TerminalsPage.test.tsx": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/terminals/useChatLaunchCliDriver.test.tsx": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/components/terminals/useWorkSessions.test.ts": {
+      "no-dom-render-test": 1,
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/renderer/components/work/WorkLiveCornerCard.test.tsx": {
+      "no-dom-render-test": 1,
+      "no-wall-clock-sleep": 2
+    },
+    "apps/desktop/src/renderer/lib/account.test.ts": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/lib/accountValueSync.test.ts": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/state/accountCloudLaunches.test.ts": {
+      "no-dom-render-test": 1,
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/renderer/state/accountOwnedCaches.test.ts": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/state/adeCloudLaneIndex.test.ts": {
+      "no-dom-render-test": 1,
+      "no-wall-clock-sleep": 2
+    },
+    "apps/desktop/src/renderer/state/chatLaunchStore.test.ts": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/state/cloudSavedChatsSync.test.ts": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/state/crossMachineLanes.test.ts": {
+      "no-dom-render-test": 1
     },
     "apps/desktop/src/renderer/webclient/adapter/__tests__/adapter.test.ts": {
       "no-source-file-read": 1
+    },
+    "apps/desktop/src/renderer/webclient/adapter/__tests__/federated.test.ts": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/webclient/adapter/accountSettings.test.ts": {
+      "no-dom-render-test": 1
+    },
+    "apps/desktop/src/renderer/webclient/sync/__tests__/sync.test.ts": {
+      "no-wall-clock-sleep": 1
     }
   }
 }

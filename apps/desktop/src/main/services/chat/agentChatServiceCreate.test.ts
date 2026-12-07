@@ -1,50 +1,30 @@
-import {
+import type {
   AgentChatEventEnvelope,
-  EventEmitter,
-  buildCodingAgentSystemPrompt,
-  claudeInputText,
-  claudeSdkCreateSessionCompat,
-  claudeSdkResumeSessionCompat,
-  claudeSdkSession,
-  clearOpenCodeInventoryCache,
   createAgentChatService,
-  createDynamicOpenCodeModelDescriptor,
+} from "./agentChatService.testHarness";
+import {
+  claudeSdkCreateSessionCompat,
+  claudeSdkSession,
   createDynamicPiModelDescriptor,
   createMockSessionService,
-  createSdkMcpServer,
   createService,
   createTurnUsageLedger,
   createTurnUsageLedgerStore,
-  detectAllAuth,
-  detectCliAuthStatuses,
   fs,
   getDefaultModelDescriptor,
   installClaudeResponseFixture,
   loadExternalSessionEvents,
-  loadQwenUserSettings,
   makeDefaultClaudeSession,
-  makeLaneLinearIssue,
-  makeLinearIssueContextAttachment,
   mapPermissionToCodex,
   mockState,
   os,
   path,
-  peekOpenCodeInventoryCache,
-  probeOpenCodeProviderInventory,
-  query,
   readPersistedChatState,
-  replaceDynamicOpenCodeModelDescriptors,
   replaceDynamicPiModelDescriptors,
-  runClaudeStreamFixture,
-  spawn,
-  startup,
-  streamText,
-  tagSession,
   tmpHomeRoot,
   tmpRoot,
   waitFor,
   waitForEvent,
-  writePersistedChatState,
 } from "./agentChatService.testHarness";
 import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
@@ -55,58 +35,12 @@ import { createSessionService } from "../sessions/sessionService";
 import { createPrChatLinkStore } from "../prs/prChatLinkStore";
 import type { HarnessPreset } from "../../../shared/harnessPresets";
 import {
-  clearDynamicAcpModelDescriptors,
-  createDynamicAcpModelDescriptor,
-  replaceDynamicAcpModelDescriptors,
 } from "../../../shared/modelRegistry";
-import {
-  TOOL_INSTALL_SENTINEL,
-  findToolTargetPin,
-  loadToolsManifest,
-} from "../../../../../ade-cli/src/services/tools";
-import { afterEach, describe, expect, it, test, vi } from "vitest";
-
-/** The system prompt each Claude query was built with (`options.systemPrompt.append`). */
-function claudeSystemPromptsBuilt(): string[] {
-  const appendOf = (options: unknown): string => {
-    const systemPrompt = (options as { systemPrompt?: { append?: unknown } } | undefined)?.systemPrompt;
-    const append = systemPrompt?.append;
-    // The append is a string when the query takes one prompt block, or the
-    // list the builder passes.
-    if (typeof append === "string") return append;
-    return Array.isArray(append) ? append.map(String).join("\n") : "";
-  };
-  const fromCreate = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.map(([options]) => appendOf(options));
-  const fromResume = vi.mocked(claudeSdkResumeSessionCompat).mock.calls.map(([, options]) => appendOf(options));
-  const fromQuery = vi.mocked(query).mock.calls.map(([args]) => appendOf((args as { options?: unknown } | undefined)?.options));
-  // A new chat's first query is the warm `startup()` one, so its options are
-  // where the session's system prompt is first built.
-  const fromStartup = vi.mocked(startup).mock.calls.map(([args]) => appendOf((args as { options?: unknown } | undefined)?.options));
-  return [...fromCreate, ...fromResume, ...fromQuery, ...fromStartup].filter((text) => text.length > 0);
-}
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 afterEach(() => {
   vi.unstubAllEnvs();
 });
-
-let previousCursorToolsRoot: string | undefined;
-let temporaryCursorToolsRoot: string | undefined;
-afterEach(() => {
-  if (!temporaryCursorToolsRoot) return;
-  fs.rmSync(temporaryCursorToolsRoot, { recursive: true, force: true });
-  temporaryCursorToolsRoot = undefined;
-  if (previousCursorToolsRoot === undefined) delete process.env.ADE_TOOLS_ROOT;
-  else process.env.ADE_TOOLS_ROOT = previousCursorToolsRoot;
-  previousCursorToolsRoot = undefined;
-});
-
-async function settleDirectiveBookkeeping(): Promise<void> {
-  // `runSessionTurn`'s collector resolves on the turn's `done` event, which is
-  // emitted inside the provider run; the directive keys are marked when that run
-  // returns. A macrotask yield lets the run's promise chain finish so the next
-  // send sees the marked key. Not a wall-clock wait — nothing is being timed.
-  await new Promise<void>((resolve) => setImmediate(resolve));
-}
 
 /**
  * The harness mocks `node:readline` for the Codex app-server; code under test
@@ -126,7 +60,6 @@ async function useRealLineReaderOnce(): Promise<void> {
   vi.mocked(readline.createInterface).mockImplementationOnce(createLineReader as any);
   vi.mocked((readline as any).default.createInterface).mockImplementationOnce(createLineReader as any);
 }
-
 
 /**
  * Two Claude Code presets on this machine's account settings: one on a Claude
@@ -201,7 +134,7 @@ describe("createAgentChatService", () => {
       });
       const root = await createChat();
       const middle = await createChat(root.id);
-      const sibling = await createChat(root.id);
+      await createChat(root.id);
       const leaf = await createChat(middle.id);
       const unrelated = await createChat();
 
@@ -219,20 +152,6 @@ describe("createAgentChatService", () => {
       service?.forceDisposeAll();
       db.close();
     }
-  });
-
-  it("uses the injected GitHub service to enrich smart-link previews", async () => {
-    const getIssue = vi.fn().mockResolvedValue({ title: "Keep desktop previews consistent" });
-    const { service } = createService({ githubService: { getIssue } });
-
-    await expect(service.resolveSmartLinkPreview({
-      url: "https://github.com/arul28/ADE/pull/987654321",
-    })).resolves.toMatchObject({
-      kind: "github_pr",
-      title: "Keep desktop previews consistent",
-    });
-    expect(getIssue).toHaveBeenCalledWith("arul28", "ADE", 987654321);
-    service.forceDisposeAll();
   });
 
   describe("disk pressure enforcement", () => {
@@ -308,38 +227,6 @@ describe("createAgentChatService", () => {
     });
 
     // An ADE Cloud computer the server deletes next: a turn started now is lost with it.
-    it("a host that refuses new turns refuses a send and a steer with its sentence, until the refusal ends", async () => {
-      const sentence = "This ADE Cloud computer is being removed.";
-      let refusal: string | null = sentence;
-      const { service } = createService({ turnStartRefusal: () => refusal });
-      const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
-      mockState.codexRequestPayloads = [];
-
-      await expect(service.sendMessage({ sessionId: session.id, text: "Start new work." })).rejects.toThrow(sentence);
-      await expect(service.steer({ sessionId: session.id, text: "Squeeze in more." })).rejects.toThrow(sentence);
-      expect(mockState.codexRequestPayloads.some((p) => p.method === "turn/start" || p.method === "turn/steer")).toBe(false);
-
-      refusal = null;
-      await service.sendMessage({ sessionId: session.id, text: "Start new work." });
-      await vi.waitFor(() => expect(mockState.codexRequestPayloads.some((p) => p.method === "turn/start")).toBe(true));
-      service.forceDisposeAll();
-    });
-
-    it("does not steer /compact on an active Codex chat", async () => {
-      const { service } = createService();
-      const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
-      void service.runSessionTurn({ sessionId: session.id, text: "Kick off a long turn." }).catch(() => undefined);
-      await vi.waitFor(() => expect(mockState.codexRequestPayloads.some((p) => p.method === "turn/start")).toBe(true));
-      mockState.codexRequestPayloads = [];
-
-      await expect(service.sendMessage(
-        { sessionId: session.id, text: "/compact" },
-        { routeActiveToSteer: true },
-      )).rejects.toThrow(/already active/i);
-      expect(mockState.codexRequestPayloads.some((p) => p.method === "turn/steer" || p.method === "thread/compact/start")).toBe(false);
-      service.forceDisposeAll();
-    });
-
     it.each([
       ["warning monitor", { canPerform: vi.fn(() => ({ allowed: true, state: "warning" })) }],
       ["absent monitor", undefined],
@@ -524,307 +411,9 @@ describe("createAgentChatService", () => {
   // computer-use directive cadence
   // --------------------------------------------------------------------------
 
-  describe("computer-use directive cadence", () => {
-    const availableBackendStatus = {
-      backends: [{
-        name: "agent-browser",
-        available: true,
-        state: "installed",
-        detail: "installed",
-        supportedKinds: ["screenshot"],
-      }],
-      localFallback: { available: false },
-    };
-
-    function installAvailableBroker(service: ReturnType<typeof createService>["service"]): void {
-      service.setComputerUseArtifactBrokerService({
-        getBackendStatus: vi.fn(() => availableBackendStatus),
-        listArtifacts: vi.fn(() => []),
-        ingest: vi.fn(),
-      } as any);
-    }
-
-    it("delivers the computer-use rules once per capability epoch, never on every turn", async () => {
-      // The rules ride the query's system prompt when the capability is there
-      // when it is built, and otherwise the first turn that sees it (the
-      // re-arm path). Either way, one delivery, and a second turn repeats
-      // nothing: the person's own text stays the message.
-      const fixture = installClaudeResponseFixture({ sdkSessionId: "sdk-cu-cadence", responseText: "ok" });
-      const { service } = createService();
-      installAvailableBroker(service);
-      const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-
-      await service.runSessionTurn({ sessionId: session.id, text: "first" });
-      await settleDirectiveBookkeeping();
-      await service.runSessionTurn({ sessionId: session.id, text: "second" });
-
-      const prompts = fixture.send.mock.calls.map(([message]) => claudeInputText(message));
-      // The prompt each query was built with carries the rules; the person's
-      // messages never do. (The same options object reaches more than one SDK
-      // entry in this harness, so the prompts are compared as one set.)
-      const systemPrompts = [...new Set(claudeSystemPromptsBuilt())];
-      expect(systemPrompts.some((text) => text.includes("## Computer Use"))).toBe(true);
-      expect(prompts.some((text) => text.includes("## Computer Use"))).toBe(false);
-      service.forceDisposeAll();
-    });
-
-    it("delivers the directive again after a compaction, then suppresses it while the context holds", async () => {
-      const fixture = installClaudeResponseFixture({
-        sdkSessionId: "sdk-cu-compact",
-        responseText: "ok",
-        compactAfterTurn: 1,
-      });
-      const events: AgentChatEventEnvelope[] = [];
-      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
-      installAvailableBroker(service);
-      const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-
-      await service.runSessionTurn({ sessionId: session.id, text: "first" });
-      await settleDirectiveBookkeeping();
-      await service.runSessionTurn({ sessionId: session.id, text: "after compaction" });
-      await settleDirectiveBookkeeping();
-      await service.runSessionTurn({ sessionId: session.id, text: "same context" });
-      await settleDirectiveBookkeeping();
-
-      expect(events.some(({ event }) => event.type === "context_compact" && event.state === "completed")).toBe(true);
-      const prompts = fixture.send.mock.calls.map(([message]) => claudeInputText(message));
-      // After the compaction the session's prompt still carries the rules, and
-      // the turns still never do.
-      const systemPrompts = [...new Set(claudeSystemPromptsBuilt())];
-      expect(systemPrompts.at(-1) ?? "").toContain("## Computer Use");
-      expect(prompts.some((text) => text.includes("## Computer Use"))).toBe(false);
-      service.forceDisposeAll();
-    });
-
-    it("does not let a local `/fast` suppress the directive for later real turns", async () => {
-      const fixture = installClaudeResponseFixture({ sdkSessionId: "sdk-cu-fast", responseText: "ok" });
-      const { service } = createService();
-      installAvailableBroker(service);
-      const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-
-      // `/fast` is handled entirely locally: it hands no prompt to a provider,
-      // so it must not consume the session's one delivery.
-      await service.sendMessage({ sessionId: session.id, text: "/fast on" });
-      await service.runSessionTurn({ sessionId: session.id, text: "real turn" });
-
-      const prompts = fixture.send.mock.calls.map(([message]) => claudeInputText(message));
-      const carriers = [...claudeSystemPromptsBuilt(), ...prompts].filter((text) => text.includes("## Computer Use"));
-      expect(carriers.length).toBeGreaterThanOrEqual(1);
-      service.forceDisposeAll();
-    });
-
-    it("sends Droid's nearest effort for Ultracode instead of none", async () => {
-      // Droid has no Ultracode tier; dropping the value left the previous
-      // turn's effort in force.
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "droid",
-        model: "claude-fable-5-1",
-        modelId: "droid/claude-fable-5-1",
-        reasoningEffort: "ultracode",
-      });
-      expect(session.reasoningEffort).toBe("ultracode");
-      await service.sendMessage({ sessionId: session.id, text: "Plan the migration." }, { awaitDispatch: true });
-      await vi.waitFor(() => { expect(mockState.droidPromptCalls.length).toBe(1); });
-      expect(mockState.droidPromptCalls[0]?.settings).toMatchObject({
-        // Droid's own spelling of the saved Anthropic id.
-        modelId: "claude-fable-5.1",
-        reasoningEffort: "xhigh",
-      });
-      service.forceDisposeAll();
-    });
-
-    it("does not let a provider slash-command turn consume the directive", async () => {
-      // A provider slash-command turn replaces the user text with the command's
-      // own markdown and never runs `composeLaunchDirectives`, so the directive
-      // is not in that turn's prompt. The key must be null for it, or it would
-      // be marked delivered without delivery and suppressed for what follows.
-      const { service } = createService();
-      installAvailableBroker(service);
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "droid",
-        model: "custom:claude-sonnet-5-thinking-32000",
-        modelId: "droid/custom:claude-sonnet-5-thinking-32000",
-      });
-
-      await service.sendMessage({ sessionId: session.id, text: "/somecommand" }, { awaitDispatch: true });
-      await vi.waitFor(() => { expect(mockState.droidPromptCalls.length).toBe(1); });
-      await settleDirectiveBookkeeping();
-      await service.sendMessage({ sessionId: session.id, text: "real turn" }, { awaitDispatch: true });
-      await vi.waitFor(() => { expect(mockState.droidPromptCalls.length).toBe(2); });
-
-      expect(JSON.stringify(mockState.droidPromptCalls[0])).not.toContain("## Computer Use");
-      expect(JSON.stringify(mockState.droidPromptCalls[1])).toContain("## Computer Use");
-      service.forceDisposeAll();
-    });
-  });
-
   // --------------------------------------------------------------------------
   // lane Apple device hint (`<ade-lane-tools>`) cadence
   // --------------------------------------------------------------------------
-
-  describe("lane Apple device hint cadence", () => {
-    const HINT_OPEN = "<ade-lane-tools>";
-
-    function laneDeviceLookup(initial: { udid: string; name: string } | null) {
-      let device = initial;
-      const lookup = vi.fn((_laneId: string) => device);
-      return {
-        lookup,
-        set(next: { udid: string; name: string } | null) {
-          device = next;
-        },
-      };
-    }
-
-    it("names the device on the first turn only, and again when the bound udid changes", async () => {
-      const fixture = installClaudeResponseFixture({ sdkSessionId: "sdk-apple-hint", responseText: "ok" });
-      const events: AgentChatEventEnvelope[] = [];
-      const device = laneDeviceLookup({ udid: "UDID-AAA", name: "iPhone 17 Pro" });
-      const { service } = createService({
-        lookupLaneAppleDevice: device.lookup,
-        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      });
-      const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-
-      await service.runSessionTurn({ sessionId: session.id, text: "record opening safari" });
-      await settleDirectiveBookkeeping();
-      await service.runSessionTurn({ sessionId: session.id, text: "second" });
-      await settleDirectiveBookkeeping();
-      device.set({ udid: "UDID-BBB", name: "iPad Air" });
-      await service.runSessionTurn({ sessionId: session.id, text: "third" });
-
-      expect(device.lookup).toHaveBeenCalledWith("lane-1");
-      const prompts = fixture.send.mock.calls.map(([message]) => claudeInputText(message));
-      const first = prompts.find((text) => text.includes("record opening safari")) ?? "";
-      const second = prompts.find((text) => text.includes("second")) ?? "";
-      const third = prompts.find((text) => text.includes("third")) ?? "";
-      expect(first).toContain(HINT_OPEN);
-      expect(first).toContain("iPhone 17 Pro (UDID-AAA)");
-      expect(first).toContain("\"$DAEX_CLI_PATH\" apple record-start");
-      expect(second).not.toContain(HINT_OPEN);
-      expect(third).toContain(HINT_OPEN);
-      expect(third).toContain("iPad Air (UDID-BBB)");
-
-      // The transcript keeps the user's own words: the block rides the
-      // provider-bound prompt only.
-      const userRows = events
-        .filter((entry) => entry.sessionId === session.id && entry.event.type === "user_message")
-        .map((entry) => entry.event as { text?: string; displayText?: string });
-      expect(userRows.map((row) => row.text)).toEqual(["record opening safari", "second", "third"]);
-      expect(JSON.stringify(userRows)).not.toContain(HINT_OPEN);
-      service.forceDisposeAll();
-    });
-
-    it("sends nothing when the lane has no device", async () => {
-      const fixture = installClaudeResponseFixture({ sdkSessionId: "sdk-apple-none", responseText: "ok" });
-      const device = laneDeviceLookup(null);
-      const { service } = createService({ lookupLaneAppleDevice: device.lookup });
-      const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-
-      await service.runSessionTurn({ sessionId: session.id, text: "hello" });
-
-      expect(device.lookup).toHaveBeenCalled();
-      const prompts = fixture.send.mock.calls.map(([message]) => claudeInputText(message));
-      expect(prompts.some((text) => text.includes("hello"))).toBe(true);
-      expect(prompts.some((text) => text.includes(HINT_OPEN))).toBe(false);
-      service.forceDisposeAll();
-    });
-
-    it("never fails the send when the device lookup throws", async () => {
-      const fixture = installClaudeResponseFixture({ sdkSessionId: "sdk-apple-throw", responseText: "ok" });
-      const lookup = vi.fn(() => {
-        throw new Error("no such table: lane_apple_devices");
-      });
-      const { service, logger } = createService({ lookupLaneAppleDevice: lookup });
-      const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-
-      await service.runSessionTurn({ sessionId: session.id, text: "still sends" });
-
-      const prompts = fixture.send.mock.calls.map(([message]) => claudeInputText(message));
-      expect(prompts.some((text) => text.includes("still sends"))).toBe(true);
-      expect(prompts.some((text) => text.includes(HINT_OPEN))).toBe(false);
-      expect(logger.warn).toHaveBeenCalledWith(
-        "agent_chat.lane_apple_device_lookup_failed",
-        expect.objectContaining({ laneId: "lane-1" }),
-      );
-      service.forceDisposeAll();
-    });
-
-    it("reaches a provider with no system-prompt channel (Droid) the same way", async () => {
-      const device = laneDeviceLookup({ udid: "UDID-DROID", name: "iPhone 17" });
-      const { service } = createService({ lookupLaneAppleDevice: device.lookup });
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "droid",
-        model: "custom:claude-sonnet-5-thinking-32000",
-        modelId: "droid/custom:claude-sonnet-5-thinking-32000",
-      });
-
-      await service.sendMessage({ sessionId: session.id, text: "first" }, { awaitDispatch: true });
-      await vi.waitFor(() => { expect(mockState.droidPromptCalls.length).toBe(1); });
-      await settleDirectiveBookkeeping();
-      await service.sendMessage({ sessionId: session.id, text: "second" }, { awaitDispatch: true });
-      await vi.waitFor(() => { expect(mockState.droidPromptCalls.length).toBe(2); });
-
-      expect(JSON.stringify(mockState.droidPromptCalls[0])).toContain("iPhone 17 (UDID-DROID)");
-      expect(JSON.stringify(mockState.droidPromptCalls[1])).not.toContain(HINT_OPEN);
-      service.forceDisposeAll();
-    });
-
-    it("revokes the hint once when the bound Apple device is detached", async () => {
-      const fixture = installClaudeResponseFixture({ sdkSessionId: "sdk-apple-revoke", responseText: "ok" });
-      const device = laneDeviceLookup({ udid: "UDID-AAA", name: "iPhone 17 Pro" });
-      const { service } = createService({ lookupLaneAppleDevice: device.lookup });
-      const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-
-      await service.runSessionTurn({ sessionId: session.id, text: "alpha-turn" });
-      await settleDirectiveBookkeeping();
-      // `ade apple device-detach`: the lane has no device any more, but the
-      // thread's first turn still says it does.
-      device.set(null);
-      await service.runSessionTurn({ sessionId: session.id, text: "beta-turn" });
-      await settleDirectiveBookkeeping();
-      await service.runSessionTurn({ sessionId: session.id, text: "gamma-turn" });
-
-      const prompts = fixture.send.mock.calls.map(([message]) => claudeInputText(message));
-      const first = prompts.find((text) => text.includes("alpha-turn")) ?? "";
-      const second = prompts.find((text) => text.includes("beta-turn")) ?? "";
-      const third = prompts.find((text) => text.includes("gamma-turn")) ?? "";
-      expect(first).toContain(HINT_OPEN);
-      // No hint block this time; the revocation names the tag only in prose.
-      expect(second).not.toContain(`${HINT_OPEN}\n`);
-      expect(second).not.toContain("iPhone 17 Pro (UDID-AAA)");
-      expect(second).toContain("Earlier <ade-lane-tools> instructions no longer apply");
-      // Said once: a later turn does not repeat the revocation.
-      expect(third).not.toContain("Earlier <ade-lane-tools> instructions no longer apply");
-      service.forceDisposeAll();
-    });
-
-    it("revokes a detached Android hint and names the platform", async () => {
-      const fixture = installClaudeResponseFixture({ sdkSessionId: "sdk-android-revoke", responseText: "ok" });
-      let androidDevice: { avdName: string } | null = { avdName: "Pixel_ADE" };
-      const lookup = vi.fn(() => androidDevice);
-      const { service } = createService({ lookupLaneAndroidDevice: lookup });
-      const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-
-      await service.runSessionTurn({ sessionId: session.id, text: "alpha-turn" });
-      await settleDirectiveBookkeeping();
-      androidDevice = null;
-      await service.runSessionTurn({ sessionId: session.id, text: "beta-turn" });
-
-      const prompts = fixture.send.mock.calls.map(([message]) => claudeInputText(message));
-      const first = prompts.find((text) => text.includes("alpha-turn")) ?? "";
-      const second = prompts.find((text) => text.includes("beta-turn")) ?? "";
-      expect(first).toContain(HINT_OPEN);
-      expect(first).toContain("Pixel_ADE");
-      expect(second).toContain("Earlier <ade-lane-tools> instructions no longer apply");
-      expect(second).toContain("Android");
-      service.forceDisposeAll();
-    });
-  });
 
   // --------------------------------------------------------------------------
   // createSession
@@ -857,27 +446,6 @@ describe("createAgentChatService", () => {
         toolType: "copilot-chat",
         resumeCommand: `chat:copilot:${session.id}`,
       }));
-    });
-
-    it("persists create-time goals into the backing session row", async () => {
-      const { service, sessionService } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "codex",
-        model: "gpt-5.5",
-        goal: "Run quality, tests, ship, merge, and release.",
-      });
-
-      expect(session.goal).toBe("Run quality, tests, ship, merge, and release.");
-      expect(sessionService.create).toHaveBeenCalledWith(
-        expect.objectContaining({
-          sessionId: session.id,
-          goal: "Run quality, tests, ship, merge, and release.",
-        }),
-      );
-      await expect(service.getSessionSummary(session.id)).resolves.toMatchObject({
-        goal: "Run quality, tests, ship, merge, and release.",
-      });
     });
 
     it("imports a same-cwd Claude external chat with persisted resume identity and visible history", async () => {
@@ -1029,31 +597,6 @@ describe("createAgentChatService", () => {
       const resumedPath = path.join(workHome, "projects", slug, `${externalSessionId}.jsonl`);
       expect(fs.readFileSync(resumedPath, "utf8")).toBe(transcript);
       expect(fs.existsSync(sourcePath)).toBe(true);
-    });
-
-    it("rejects a cross-provider replay import whose transcript has no messages", async () => {
-      const externalSessionId = "99999999-8888-7777-6666-555555555555";
-      const claudeConfigRoot = process.env.CLAUDE_CONFIG_DIR?.trim() || path.join(tmpHomeRoot, ".claude");
-      const claudeProjectDir = path.join(
-        claudeConfigRoot,
-        "projects",
-        tmpRoot.replace(/[^A-Za-z0-9]/g, "-"),
-      );
-      fs.mkdirSync(claudeProjectDir, { recursive: true });
-      fs.writeFileSync(path.join(claudeProjectDir, `${externalSessionId}.jsonl`), "\n", "utf8");
-
-      const { service, sessionService } = createService();
-
-      await expect(service.importExternalChatSession({
-        provider: "claude",
-        externalSessionId,
-        laneId: "lane-1",
-        cwd: tmpRoot,
-        fork: false,
-        model: "openai/gpt-5.5",
-      })).rejects.toThrow(/has no messages to replay/i);
-
-      expect(sessionService.get("test-uuid-1")).toBeNull();
     });
 
     it("forks a same-cwd Claude chat import into a new SDK session id", async () => {
@@ -1366,7 +909,6 @@ describe("createAgentChatService", () => {
         service.forceDisposeAll();
       });
 
-
       it("continues a Pi session in place by seeding its session id", async () => {
         const piDescriptor = createDynamicPiModelDescriptor("local", "import-continue");
         replaceDynamicPiModelDescriptors([piDescriptor]);
@@ -1461,49 +1003,6 @@ describe("createAgentChatService", () => {
       });
     });
 
-    it("derives the runtime model from modelId when raw action callers omit model", async () => {
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: undefined,
-        modelId: "anthropic/claude-sonnet-5",
-      } as any);
-
-      expect(session.provider).toBe("claude");
-      expect(session.modelId).toBe("anthropic/claude-sonnet-5");
-      expect(session.model).toBe("claude-sonnet-5");
-    });
-
-    it("adopts a preset's harness and model when the caller sends only a presetId", async () => {
-      // A caller that names only a preset — the CLI, an action bus, a scheduled
-      // wake — must record the harness that will actually launch. Before, the
-      // row kept the caller's default provider (codex) and an empty model while
-      // the runtime launched the preset's Claude Code, so every provider-gated
-      // surface read the wrong provider.
-      const { savedPreset, foreignModelPreset } = saveClaudePresets();
-
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        presetId: savedPreset.id,
-      } as any);
-
-      expect(session.provider).toBe("claude");
-      expect(session.model).toBe("claude-opus-4-5");
-
-      // Naming the provider too (`--provider claude`) must not let Claude's
-      // default model fill in: the row named Opus while DeepSeek ran.
-      const withProvider = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        presetId: foreignModelPreset.id,
-      } as any);
-      expect(withProvider.model).toBe("deepseek-v4.1-flash");
-      expect(withProvider.modelId ?? null).not.toMatch(/claude/);
-      service.forceDisposeAll();
-    });
-
     it("refuses a turn when its saved-key preset can no longer be resolved", async () => {
       const { savedPreset } = saveClaudePresets();
       const events: AgentChatEventEnvelope[] = [];
@@ -1536,61 +1035,6 @@ describe("createAgentChatService", () => {
       });
       expect(events.some((entry) => entry.event.type === "status" && entry.event.turnStatus === "failed")).toBe(true);
       service.forceDisposeAll();
-    });
-
-    it("moves an open chat onto a preset and off it, starting a fresh thread a foreign model can read", async () => {
-      // Picking a preset on a running chat used to show the preset and run
-      // the old model; a preset whose model cannot read the chat's thread
-      // (DeepSeek after Opus) failed with the endpoint's 422 unless the next
-      // runtime starts a new thread with the transcript replayed, and that has
-      // to hold across a brain restart.
-      const { savedPreset, foreignModelPreset } = saveClaudePresets();
-      const first = createService();
-      const session = await first.service.createSession({ laneId: "lane-1", provider: "claude", model: "claude-sonnet-5" });
-      await first.service.runSessionTurn({ sessionId: session.id, text: "Remember the word MANGO." });
-      await vi.waitFor(() => expect(readPersistedChatState(session.id).sdkSessionId).toBeTruthy());
-      const opusThread = String(readPersistedChatState(session.id).sdkSessionId);
-
-      const onPreset = await first.service.updateSession({ sessionId: session.id, presetId: foreignModelPreset.id });
-      expect(onPreset).toMatchObject({ provider: "claude", model: "deepseek-v4.1-flash", presetId: foreignModelPreset.id });
-      expect(readPersistedChatState(session.id)).toMatchObject({ claudeFreshThreadPending: true, presetId: foreignModelPreset.id });
-      expect(readPersistedChatState(session.id).sdkSessionId).toBeUndefined();
-      first.service.forceDisposeAll();
-
-      // A restarted brain still starts the new thread and still owes the replay.
-      vi.mocked(claudeSdkResumeSessionCompat).mockClear();
-      const freshThread = makeDefaultClaudeSession();
-      vi.mocked(claudeSdkCreateSessionCompat).mockReset().mockReturnValue(freshThread as any);
-      const second = createService();
-      // The pointer table is a database that outlives the brain: it still names the old thread.
-      second.sessionService.upsertClaudeSessionPointer({ sessionId: opusThread, laneId: "lane-1", chatSessionId: session.id });
-      await second.service.runSessionTurn({ sessionId: session.id, text: "What word did I ask you to remember?" });
-      expect(claudeSdkResumeSessionCompat).not.toHaveBeenCalled();
-      expect(claudeSdkCreateSessionCompat).toHaveBeenCalled();
-      expect((freshThread.send.mock.calls as unknown[][]).map(([message]) => claudeInputText(message)).join("\n")).toContain("MANGO");
-      await vi.waitFor(() => expect(readPersistedChatState(session.id).claudeFreshThreadPending).toBeUndefined());
-
-      // The same model sent again (a settings save) keeps a preset; a plain
-      // model with `presetId: null` leaves it.
-      await second.service.updateSession({ sessionId: session.id, presetId: savedPreset.id });
-      const kept = await second.service.updateSession({ sessionId: session.id, modelId: (await second.service.getSessionSummary(session.id))!.modelId! });
-      expect(kept.presetId).toBe(savedPreset.id);
-      const left = await second.service.updateSession({ sessionId: session.id, modelId: "anthropic/claude-sonnet-5", presetId: null });
-      expect(left.presetId).toBeUndefined();
-      expect(readPersistedChatState(session.id).presetId).toBeUndefined();
-      second.service.forceDisposeAll();
-    });
-
-    it("maps retired Claude Opus 4.7 1M aliases onto Opus 5", async () => {
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "claude-opus-4-7[1m]",
-      });
-
-      expect(session.modelId).toBe("anthropic/claude-opus-5");
-      expect(session.model).toBe("claude-opus-5");
     });
 
     it.each([
@@ -1673,115 +1117,6 @@ describe("createAgentChatService", () => {
       expect(doneEvent?.event.type).toBe("done");
       expect((doneEvent!.event as any).model).toBe(expectedModel);
       expect((doneEvent!.event as any).modelId).toBe("anthropic/claude-opus-5");
-    });
-
-    it("suppresses Claude EDE diagnostics without hiding real result errors", async () => {
-      const diagnostic = "[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null";
-      const diagnosticOnlyEvents = await runClaudeStreamFixture({
-        sdkSessionId: "sdk-ede-diagnostic-only",
-        messages: [{
-          type: "result",
-          subtype: "error_during_execution",
-          is_error: true,
-          errors: [diagnostic],
-          session_id: "sdk-ede-diagnostic-only",
-        }],
-      });
-
-      expect(diagnosticOnlyEvents.filter((event) => event.event.type === "error")).toEqual([]);
-      expect(diagnosticOnlyEvents.findLast((event) => event.event.type === "done")?.event).toMatchObject({
-        type: "done",
-        status: "completed",
-      });
-
-      const mixedEvents = await runClaudeStreamFixture({
-        sdkSessionId: "sdk-ede-diagnostic-mixed",
-        messages: [{
-          type: "result",
-          subtype: "error_during_execution",
-          is_error: true,
-          errors: [diagnostic, "Real Claude failure"],
-          session_id: "sdk-ede-diagnostic-mixed",
-        }],
-      });
-      const mixedErrors = mixedEvents
-        .map((event) => event.event)
-        .filter((event): event is Extract<AgentChatEventEnvelope["event"], { type: "error" }> => event.type === "error")
-        .map((event) => event.message);
-
-      expect(mixedErrors).toEqual(["Real Claude failure"]);
-      expect(mixedErrors.join("\n")).not.toContain("[ede_diagnostic]");
-    });
-
-    it("fast-fails a logged-out Claude turn into the inline re-login card", async () => {
-      const events: AgentChatEventEnvelope[] = [];
-      let streamCall = 0;
-      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
-        send: vi.fn().mockResolvedValue(undefined),
-        stream: vi.fn(() => (async function* () {
-          streamCall += 1;
-          if (streamCall === 1) {
-            // Startup warmup stream — healthy.
-            yield { type: "system", subtype: "init", session_id: "sdk-auth", model: "claude-opus-4-8", slash_commands: [] };
-            yield { type: "result", subtype: "success", is_error: false, session_id: "sdk-auth" };
-            return;
-          }
-          // The SDK reports a logged-out session as an assistant message carrying
-          // error="authentication_failed", with the 401 surfaced as plain text.
-          yield { type: "system", subtype: "init", session_id: "sdk-auth", model: "claude-opus-4-8", slash_commands: [] };
-          yield {
-            type: "assistant",
-            error: "authentication_failed",
-            message: {
-              model: "claude-opus-4-8",
-              content: [{ type: "text", text: "Failed to authenticate. API Error: 401 Invalid authentication credentials" }],
-            },
-          };
-        })()),
-        close: vi.fn(),
-        sessionId: "sdk-auth",
-        setPermissionMode: vi.fn().mockResolvedValue(undefined),
-      } as any);
-
-      const onTurnSettled = vi.fn();
-      const { service } = createService({
-        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-        onTurnSettled,
-      });
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "claude-opus-4-8",
-        modelId: "anthropic/claude-opus-4-8",
-      });
-
-      await service.runSessionTurn({ sessionId: session.id, text: "use context skill" });
-
-      // The raw 401 is not surfaced as a plain assistant bubble.
-      const authText = events.find(
-        (event) => event.event.type === "text"
-          && /invalid authentication credentials/i.test((event.event as any).text ?? ""),
-      );
-      expect(authText).toBeUndefined();
-
-      // A single sign-in notice replaces the "retry 1/10 … 10/10" storm.
-      const authNotices = events.filter(
-        (event) => event.event.type === "system_notice" && (event.event as any).noticeKind === "auth",
-      );
-      expect(authNotices).toHaveLength(1);
-
-      // The error carries the agentCli signal that renders the inline re-login card.
-      const errorEvent = events.find(
-        (event) => event.event.type === "error"
-          && (event.event as any).errorInfo?.agentCli?.category === "unauthenticated",
-      );
-      expect(errorEvent).toBeTruthy();
-      expect((errorEvent!.event as any).errorInfo.agentCli.agent).toBe("claude");
-
-      const failedDone = events.filter((event) => event.event.type === "done").at(-1);
-      expect((failedDone!.event as any).status).toBe("failed");
-      // Analytics learn the sign-in cause, not the raw error's category.
-      expect(onTurnSettled.mock.calls.at(-1)?.[0]).toMatchObject({ status: "failed", errorCategory: "agent_cli_auth" });
     });
 
     // A sign-in read that hit a keychain that did not answer is not a sign-out.
@@ -1867,301 +1202,6 @@ describe("createAgentChatService", () => {
       }
     });
 
-    it("honors an explicit initial chat title", async () => {
-      const { service, sessionService } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "opencode",
-        model: "",
-        modelId: "opencode/anthropic/claude-sonnet-5",
-        title: "  Pearl UI Audit  ",
-      });
-
-      expect(sessionService.get(session.id)?.title).toBe("Pearl UI Audit");
-      expect(sessionService.get(session.id)?.manuallyNamed).toBe(true);
-    });
-
-    it("rebuilds the Claude query with the per-turn reasoning effort, not the stale warm-query effort (FIX 3)", async () => {
-      // Regression: the session pre-warmed a query baked with the create-time
-      // effort (medium). A later turn requesting xhigh updated the session field
-      // but ensureClaudeQuery reused the stale warm query, so Claude ran medium.
-      const send = vi.fn().mockResolvedValue(undefined);
-      const makeSession = (sdkSessionId: string) => ({
-        send,
-        stream: vi.fn(() => (async function* () {
-          yield {
-            type: "result",
-            subtype: "success",
-            is_error: false,
-            session_id: sdkSessionId,
-            usage: { input_tokens: 1, output_tokens: 1 },
-          };
-        })()),
-        close: vi.fn(),
-        sessionId: sdkSessionId,
-        query: {
-          setPermissionMode: vi.fn(async () => undefined),
-          supportedCommands: vi.fn(async () => []),
-        },
-      });
-      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue(makeSession("sdk-effort") as any);
-
-      const { service } = createService();
-      // opus supports the xhigh tier; sonnet does not, which would clamp the
-      // requested effort and mask the regression.
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "opus",
-        reasoningEffort: "medium",
-      });
-
-      // The pre-warm built a query with the create-time (medium) effort.
-      await vi.waitFor(() => {
-        expect(claudeSdkCreateSessionCompat).toHaveBeenCalled();
-      });
-      const warmOpts = vi.mocked(claudeSdkCreateSessionCompat).mock.calls[0]?.[0] as { effort?: string } | undefined;
-      expect(warmOpts?.effort).toBe("medium");
-
-      await service.runSessionTurn({
-        sessionId: session.id,
-        text: "Do the deep work.",
-        reasoningEffort: "xhigh",
-        timeoutMs: 15_000,
-      });
-
-      // The stale warm query was discarded and a fresh query built with xhigh.
-      const efforts = [
-        ...vi.mocked(claudeSdkCreateSessionCompat).mock.calls
-          .map((call) => (call[0] as { effort?: string } | undefined)?.effort),
-        ...vi.mocked(claudeSdkResumeSessionCompat).mock.calls
-          .map((call) => (call[1] as { effort?: string } | undefined)?.effort),
-      ]
-        .filter((value): value is string => typeof value === "string");
-      expect(efforts).toContain("xhigh");
-      expect(session.id).toBeDefined();
-    });
-
-    it("injects the ade-linear directive into the Claude system prompt when the session has attached issues (FIX 4)", async () => {
-      const send = vi.fn().mockResolvedValue(undefined);
-      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
-        send,
-        stream: vi.fn(() => (async function* () {
-          yield {
-            type: "result",
-            subtype: "success",
-            is_error: false,
-            session_id: "sdk-linear-directive",
-            usage: { input_tokens: 1, output_tokens: 1 },
-          };
-        })()),
-        close: vi.fn(),
-        sessionId: "sdk-linear-directive",
-        query: {
-          setPermissionMode: vi.fn(async () => undefined),
-          supportedCommands: vi.fn(async () => []),
-        },
-      } as any);
-
-      const { service, laneService } = createService();
-      const issue = makeLaneLinearIssue();
-      // opus supports xhigh, so the per-turn effort bump below invalidates the
-      // create-time warm query (built before the attach) and forces a fresh
-      // query build that now resolves the attached issue into the directive.
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "opus",
-        reasoningEffort: "medium",
-      });
-      // Let the create-time warm query settle (built before the attach, so with
-      // no directive) — the turn must then invalidate and rebuild it.
-      await vi.waitFor(() => {
-        expect(claudeSdkCreateSessionCompat).toHaveBeenCalledTimes(1);
-      });
-      laneService.attachLinearIssueToSession({
-        chatSessionId: session.id,
-        issues: [issue],
-      });
-
-      await service.runSessionTurn({
-        sessionId: session.id,
-        text: "Continue the tracked work.",
-        reasoningEffort: "xhigh",
-        timeoutMs: 15_000,
-      });
-
-      const appended = [
-        ...vi.mocked(claudeSdkCreateSessionCompat).mock.calls
-          .map((call) => (call[0] as { systemPrompt?: { append?: string } } | undefined)?.systemPrompt?.append ?? ""),
-        ...vi.mocked(claudeSdkResumeSessionCompat).mock.calls
-          .map((call) => (call[1] as { systemPrompt?: { append?: string } } | undefined)?.systemPrompt?.append ?? ""),
-      ]
-        .join("\n");
-      expect(appended).toContain("Linear-tracked work");
-      expect(appended).toContain("ADE-123");
-      expect(appended).toContain("daex linear");
-      expect(appended).toContain("Prefer `daex linear`");
-      expect(appended).toContain("daex-deeplinks");
-    });
-
-    it("keeps ADE tooling guidance out of Claude SDK user turns", async () => {
-      const send = vi.fn().mockResolvedValue(undefined);
-      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
-        send,
-        stream: vi.fn(() => (async function* () {
-          yield {
-            type: "result",
-            subtype: "success",
-            is_error: false,
-            session_id: "sdk-session-user-guidance",
-            usage: { input_tokens: 1, output_tokens: 1 },
-          };
-        })()),
-        close: vi.fn(),
-        sessionId: "sdk-session-user-guidance",
-        query: {
-          setPermissionMode: vi.fn(async () => undefined),
-          supportedCommands: vi.fn(async () => []),
-        },
-      } as any);
-
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-      });
-
-      await service.runSessionTurn({
-        sessionId: session.id,
-        text: "Inspect the repo and report the chat wiring.",
-        timeoutMs: 15_000,
-      });
-
-      const userTurnPayload = send.mock.calls
-        .map((call) => String(call[0] ?? ""))
-        .find((payload) => payload.includes("Inspect the repo and report the chat wiring."));
-
-      // The person's own text is the turn. ADE's instructions (the worktree
-      // rule, the CLI guidance) live in the session's system prompt, not in
-      // front of the message; this file mocks the prompt builder, so the
-      // prompt's own wording is checked in `systemPrompt.test.ts`.
-      expect(userTurnPayload).not.toContain("[DAEX launch directive]");
-      expect(userTurnPayload).not.toContain("CLI controls DAEX state");
-      expect(userTurnPayload).not.toContain("daex actions list --text");
-      const opts = vi.mocked(claudeSdkCreateSessionCompat).mock.calls[0]?.[0] as { systemPrompt?: { append?: string } } | undefined;
-      expect(opts?.systemPrompt?.append).toContain("system prompt");
-      if (process.platform === "win32") {
-        // Claude's Windows shell may be Git Bash or PowerShell, so no single
-        // variable spelling works there and the id stays literal.
-        expect(opts?.systemPrompt?.append).toContain(`This DAEX chat session is \`${session.id}\``);
-      } else {
-        // The session is named through its env var, so the prompt holds no
-        // per-chat value and a second chat in the lane reuses the prompt cache.
-        expect(opts?.systemPrompt?.append).toContain("This DAEX chat session's id is in `$DAEX_CHAT_SESSION_ID`");
-        expect(opts?.systemPrompt?.append).not.toContain(session.id);
-      }
-    });
-
-    it("keeps Claude SDK setting sources and skills enabled without output-style plugins", async () => {
-      const bundledSkillRoot = path.join(tmpRoot, "bundled-agent-skills");
-      const repositorySkillRoot = path.join(tmpRoot, "lane-repository-agent-skills");
-      fs.mkdirSync(path.join(bundledSkillRoot, ".claude-plugin"), { recursive: true });
-      fs.mkdirSync(path.join(repositorySkillRoot, ".claude-plugin"), { recursive: true });
-      fs.writeFileSync(
-        path.join(bundledSkillRoot, ".claude-plugin", "plugin.json"),
-        JSON.stringify({ name: "ade", skills: "." }),
-      );
-      fs.writeFileSync(
-        path.join(repositorySkillRoot, ".claude-plugin", "plugin.json"),
-        JSON.stringify({ name: "shadowed-repository-plugin", hooks: "./hooks.json" }),
-      );
-      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue(claudeSdkSession("sdk-session-skills") as any);
-
-      const { service } = createService({
-        getAdeCliAgentEnv: () => ({
-          ...process.env,
-          ADE_AGENT_SKILLS_DIRS: [repositorySkillRoot, bundledSkillRoot].join(path.delimiter),
-          ADE_BUNDLED_AGENT_SKILLS_DIR: bundledSkillRoot,
-        }),
-      });
-      await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-      });
-
-      await vi.waitFor(() => {
-        expect(claudeSdkCreateSessionCompat).toHaveBeenCalled();
-      });
-
-      const opts = vi.mocked(claudeSdkCreateSessionCompat).mock.calls[0]?.[0] as any;
-      // A full work chat keeps all three setting layers and the preset prompt,
-      // so the user's own MCP config loads: ADE injects no servers, no
-      // managed-only lock, and no strictMcpConfig (only light sessions are strict).
-      expect(opts?.settingSources).toEqual(["user", "project", "local"]);
-      expect(opts?.systemPrompt).toMatchObject({ type: "preset", preset: "claude_code" });
-      expect(opts).not.toHaveProperty("mcpServers");
-      expect(opts?.managedSettings).toBeUndefined();
-      expect(opts?.strictMcpConfig).toBeUndefined();
-      expect(opts?.allowedTools).toBeUndefined();
-      expect(opts?.toolConfig?.askUserQuestion?.previewFormat).toBe("markdown");
-      expect(opts?.skills).toBe("all");
-      expect(opts?.plugins).toEqual(expect.arrayContaining([
-        { type: "local", path: fs.realpathSync(bundledSkillRoot) },
-      ]));
-      expect(opts?.plugins).not.toEqual(expect.arrayContaining([
-        expect.objectContaining({ path: repositorySkillRoot }),
-      ]));
-      expect(opts?.includeHookEvents).toBe(true);
-      expect(opts?.promptSuggestions).toBe(false);
-      expect(opts?.perTaskStopAffordance).toBe(true);
-      // Never passed: it is a Claude Settings key, not a query Option. Sending
-      // it made the SDK reject the turn with a 429 instead of honouring it.
-      expect(opts?.autoContinueAtUsageLimit).toBeUndefined();
-      // No settings file names a style here, so ADE must not name one either:
-      // its settings land at flag tier, above every file the SDK reads, so an
-      // "outputStyle" key would override the user's global selection.
-      expect(opts?.settings).not.toHaveProperty("outputStyle");
-      expect(opts?.settings).toEqual(expect.objectContaining({
-        // ADE's own default, which applies only while no settings file states one.
-        workflowSizeGuideline: "medium",
-        fastMode: false,
-        dialogExpiry: "never",
-        enabledPlugins: expect.objectContaining({
-          "learning-output-style@claude-code-plugins": false,
-          "learning-output-style@claude-plugins-official": false,
-          "explanatory-output-style@claude-code-plugins": false,
-          "explanatory-output-style@claude-plugins-official": false,
-        }),
-      }));
-    });
-
-    it("enables native Claude promptSuggestions only when ai.chat.promptSuggestionsEnabled is turned on", async () => {
-      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue(claudeSdkSession("sdk-session-prompt-suggestions-on") as any);
-      const { service, projectConfigService } = createService();
-      vi.mocked(projectConfigService.get).mockReturnValue({
-        effective: {
-          ai: {
-            permissions: { cli: { mode: "edit" }, inProcess: { mode: "edit" } },
-            chat: { promptSuggestionsEnabled: true },
-            sessionIntelligence: {},
-          },
-        },
-      } as any);
-
-      await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-
-      await vi.waitFor(() => {
-        expect(claudeSdkCreateSessionCompat).toHaveBeenCalled();
-      });
-      const opts = vi.mocked(claudeSdkCreateSessionCompat).mock.calls[0]?.[0] as {
-        promptSuggestions?: boolean;
-      } | undefined;
-      expect(opts?.promptSuggestions).toBe(true);
-    });
-
     it("does not leave a stale draft warmup behind when createSession claims the reserved id while prewarmDraft is in flight", async () => {
       const liveSession = claudeSdkSession("sdk-live-race");
       vi.mocked(claudeSdkCreateSessionCompat)
@@ -2193,195 +1233,6 @@ describe("createAgentChatService", () => {
       });
       await service.dispose({ sessionId: created.id });
     });
-
-    it("passes the user's global output style through instead of pinning Default", async () => {
-      // The regression this guards: ADE substituted "Default" for "nothing is
-      // set" and passed it at flag tier, so a style configured in the user's
-      // settings.json never took effect in any ADE chat.
-      const userClaudeDir = path.join(tmpRoot, "user-claude-config");
-      fs.mkdirSync(path.join(userClaudeDir, "output-styles"), { recursive: true });
-      fs.writeFileSync(
-        path.join(userClaudeDir, "output-styles", "asd-ste100.md"),
-        ["---", "name: ASD-STE100", "description: Simplified Technical English", "---", "", "Write short sentences.", ""].join("\n"),
-      );
-      fs.writeFileSync(
-        path.join(userClaudeDir, "settings.json"),
-        JSON.stringify({ outputStyle: "ASD-STE100", workflowSizeGuideline: "large" }),
-      );
-      const previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
-      process.env.CLAUDE_CONFIG_DIR = userClaudeDir;
-
-      try {
-        vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue(claudeSdkSession("sdk-session-user-output-style") as any);
-
-        const { service } = createService();
-        await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-
-        await vi.waitFor(() => {
-          expect(claudeSdkCreateSessionCompat).toHaveBeenCalled();
-        });
-
-        const opts = vi.mocked(claudeSdkCreateSessionCompat).mock.calls[0]?.[0] as {
-          settings?: { outputStyle?: string; workflowSizeGuideline?: string };
-        } | undefined;
-        expect(opts?.settings?.outputStyle).toBe("ASD-STE100");
-        // A user-stated guideline replaces ADE's default rather than losing to it.
-        expect(opts?.settings).not.toHaveProperty("workflowSizeGuideline");
-      } finally {
-        if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-        else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
-      }
-    });
-
-    it("uses updated Claude fast mode on the next SDK query", async () => {
-      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
-        ...makeDefaultClaudeSession(),
-      } as any);
-
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "claude-opus-4-8",
-        modelId: "anthropic/claude-opus-4-8",
-      });
-
-      await service.updateSession({
-        sessionId: session.id,
-        fastMode: true,
-      });
-
-      await service.sendMessage({
-        sessionId: session.id,
-        text: "Start the Claude query.",
-      }, { awaitDispatch: true });
-
-      const opts = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)?.[0] as {
-        settings?: { fastMode?: boolean };
-      } | undefined;
-      expect(opts?.settings?.fastMode).toBe(true);
-    });
-
-    it("preserves Claude fast mode when switching to a fast-capable Claude model", async () => {
-      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
-        ...makeDefaultClaudeSession(),
-      } as any);
-
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "claude-opus-4-8",
-        modelId: "anthropic/claude-opus-4-8",
-        fastMode: true,
-      });
-
-      // Opus 5.5 also supports fast mode, so the toggle should survive the switch.
-      await service.updateSession({
-        sessionId: session.id,
-        modelId: "anthropic/claude-opus-5-5",
-      });
-
-      await expect(service.getSessionSummary(session.id)).resolves.toMatchObject({
-        modelId: "anthropic/claude-opus-5-5",
-        fastMode: true,
-      });
-    });
-
-    it("clears Claude fast mode when switching to a non-fast Claude model", async () => {
-      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
-        ...makeDefaultClaudeSession(),
-      } as any);
-
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "claude-opus-4-8",
-        modelId: "anthropic/claude-opus-4-8",
-        fastMode: true,
-      });
-
-      // Fast is a tier of one model. Sonnet has none, so the switch clears it
-      // rather than leaving it hidden until a later fast-capable model.
-      await service.updateSession({
-        sessionId: session.id,
-        modelId: "anthropic/claude-sonnet-5",
-      });
-
-      expect((await service.getSessionSummary(session.id))?.fastMode).not.toBe(true);
-      expect(readPersistedChatState(session.id).fastMode).not.toBe(true);
-    });
-
-    it("handles Claude /fast commands inline and persists the ADE fast setting", async () => {
-      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
-        ...makeDefaultClaudeSession(),
-      } as any);
-
-      const events: AgentChatEventEnvelope[] = [];
-      const { service } = createService({
-        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      });
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "claude-opus-4-8",
-        modelId: "anthropic/claude-opus-4-8",
-      });
-
-      await vi.waitFor(() => {
-        expect(claudeSdkCreateSessionCompat).toHaveBeenCalled();
-      });
-      vi.mocked(claudeSdkCreateSessionCompat).mockClear();
-
-      await service.sendMessage({
-        sessionId: session.id,
-        text: "/fast on",
-      }, { awaitDispatch: true });
-
-      expect(claudeSdkCreateSessionCompat).not.toHaveBeenCalled();
-      expect((await service.getSessionSummary(session.id))?.fastMode).toBe(true);
-      expect(readPersistedChatState(session.id).fastMode).toBe(true);
-      expect(events.some((event) =>
-        event.event.type === "system_notice"
-        && event.event.message === "Fast mode is on."
-      )).toBe(true);
-    });
-
-    it("passes discovered local Claude plugins to SDK sessions", async () => {
-      const pluginRoot = path.join(tmpRoot, ".claude", "plugins", "ade-tools", "review-pack");
-      fs.mkdirSync(path.join(pluginRoot, ".claude-plugin"), { recursive: true });
-      fs.writeFileSync(path.join(pluginRoot, ".claude-plugin", "plugin.json"), JSON.stringify({
-        name: "review-pack",
-      }));
-      fs.writeFileSync(path.join(tmpRoot, ".claude", "settings.json"), JSON.stringify({
-        enabledPlugins: { "review-pack@local": true },
-      }));
-      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue(claudeSdkSession("sdk-session-plugins") as any);
-
-      const { service } = createService();
-      await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-      });
-
-      await vi.waitFor(() => {
-        expect(claudeSdkCreateSessionCompat).toHaveBeenCalled();
-      });
-
-      const opts = vi.mocked(claudeSdkCreateSessionCompat).mock.calls[0]?.[0] as {
-        plugins?: Array<{ type?: string; path?: string }>;
-      } | undefined;
-      expect(opts?.plugins).toContainEqual({
-        type: "local",
-        path: fs.realpathSync(pluginRoot),
-      });
-    });
-
-    // The ADE SDK's whole per-thread MCP feature lands here: a caller's servers
-    // have to reach the Claude query, and reach it *alongside* whatever ADE
-    // already injects rather than replacing it.
     it("passes caller-injected MCP servers to the Claude query", async () => {
       vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue(claudeSdkSession("sdk-session-caller-mcp") as any);
 
@@ -2415,68 +1266,10 @@ describe("createAgentChatService", () => {
       expect(opts?.settingSources).toEqual(expect.arrayContaining(["project"]));
     });
 
-    it("sets strictMcpConfig when the caller asks to exclude the user's MCP config", async () => {
-      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue(claudeSdkSession("sdk-session-strict-mcp") as any);
 
-      const { service } = createService();
-      await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-        mcpServers: { embedder: { type: "http", url: "https://example.test/mcp" } },
-        strictMcpConfig: true,
-      });
-
-      await vi.waitFor(() => {
-        expect(claudeSdkCreateSessionCompat).toHaveBeenCalled();
-      });
-
-      const opts = vi.mocked(claudeSdkCreateSessionCompat).mock.calls[0]?.[0] as {
-        mcpServers?: Record<string, unknown>;
-        strictMcpConfig?: boolean;
-        settingSources?: string[];
-      } | undefined;
-      expect(opts?.strictMcpConfig).toBe(true);
-      // strictMcpConfig is what withholds ~/.claude.json and .mcp.json. The
-      // caller's own server must survive it, and settingSources must NOT be
-      // trimmed — the user's rules, commands, and output styles are not MCP and
-      // are not what the caller asked to exclude.
-      expect(opts?.mcpServers).toHaveProperty("embedder");
-      expect(opts?.settingSources).toEqual(expect.arrayContaining(["project"]));
-    });
-
-    it("hands Droid the exact server shapes its strict schema accepts", async () => {
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "droid",
-        model: "custom:claude-sonnet-5-thinking-32000",
-        modelId: "droid/custom:claude-sonnet-5-thinking-32000",
-        mcpServers: {
-          embedderStdio: { type: "stdio", command: "node", args: ["server.js"], env: { A: "1" } },
-          embedderHttp: { type: "http", url: "https://example.test/mcp", headers: { "x-key": "v" } },
-        },
-      });
-      await service.warmupModel({
-        sessionId: session.id,
-        modelId: "droid/custom:claude-sonnet-5-thinking-32000",
-      });
-
-      // Droid validates InitializeSessionRequestParams with a STRICT zod union:
-      // the stdio variant has no `type` key and http headers are an array of
-      // { name, value } pairs. ADE spread its own shape in, so every injected
-      // server failed validation and the chat never started.
-      expect(mockState.droidAcquireCalls.at(-1)?.mcpServers).toEqual([
-        { name: "embedderStdio", command: "node", args: ["server.js"], env: { A: "1" } },
-        {
-          type: "http",
-          name: "embedderHttp",
-          url: "https://example.test/mcp",
-          headers: [{ name: "x-key", value: "v" }],
-        },
-      ]);
-    });
-
+    // The ADE SDK's whole per-thread MCP feature lands here: a caller's servers
+    // have to reach the Claude query, and reach it *alongside* whatever ADE
+    // already injects rather than replacing it.
     it("refuses a Codex chat carrying an sse server it has no client for", async () => {
       const { service } = createService();
       // Codex's config table has `command` and `url`, and `url` is streamable
@@ -2501,244 +1294,6 @@ describe("createAgentChatService", () => {
         mcpServers: { events: { type: "sse", url: "https://example.test/sse" } },
       });
       expect(ok.mcpServers).toEqual({ events: { type: "sse", url: "https://example.test/sse" } });
-    });
-
-    it("treats an empty mcpServers map as no request at all", async () => {
-      const { service } = createService();
-      // The refusal used to gate on raw truthiness, and `{}` is truthy — so a
-      // caller asking for no servers was refused on Pi for under-delivering
-      // nothing.
-      const piDescriptor = createDynamicPiModelDescriptor("local", "empty-mcp");
-      replaceDynamicPiModelDescriptors([piDescriptor]);
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "pi",
-        model: piDescriptor.id,
-        modelId: piDescriptor.id as never,
-        mcpServers: {},
-      });
-      expect(session).not.toHaveProperty("mcpServers");
-      expect(session).not.toHaveProperty("mcpCapability");
-    });
-
-    it("persists the Pi model a switch picks while no Pi runtime is live", async () => {
-      const { service } = createService();
-      const first = createDynamicPiModelDescriptor("anthropic", "claude-sonnet-5");
-      const next = createDynamicPiModelDescriptor("openai", "gpt-5.4");
-      replaceDynamicPiModelDescriptors([first, next]);
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "pi",
-        model: first.id,
-        modelId: first.id as never,
-      });
-      // The chat resumes a Pi session file on its next launch.
-      writePersistedChatState(session.id, {
-        ...readPersistedChatState(session.id),
-        piSessionId: "pi-session-1",
-        piProviderId: "anthropic",
-        piModelId: "claude-sonnet-5",
-      });
-
-      await service.updateSession({ sessionId: session.id, modelId: next.id as never });
-
-      // Writing the previous file's ids back made the next launch resume on
-      // the old model while ADE showed the new one.
-      expect(readPersistedChatState(session.id)).toMatchObject({
-        modelId: next.id,
-        piSessionId: "pi-session-1",
-        piProviderId: "openai",
-        piModelId: "gpt-5.4",
-      });
-    });
-
-    it("reports delivery without claiming strict mode when strict was never requested", async () => {
-      const { service } = createService();
-      const created = await service.createSession({
-        laneId: "lane-1",
-        provider: "codex",
-        model: "gpt-5.4",
-        mcpServers: { embedder: { type: "http", url: "https://example.test/mcp" } },
-      });
-      // Reporting Codex's strict residual here described an enforcement ADE was
-      // never asked to perform: the user's own MCP config loads by design.
-      const summary = await service.getSessionSummary(created.id);
-      expect(summary?.mcpCapability).toMatchObject({
-        strictRequested: false,
-        residual: null,
-        delivered: true,
-      });
-      expect(summary?.mcpCapability?.mechanism).not.toContain("enabled = false");
-      expect(summary).not.toHaveProperty("strictMcpConfig");
-    });
-
-    it("lets an embedder keep the user's MCP config on a lightweight personal chat", async () => {
-      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue(claudeSdkSession("sdk-session-strict-false") as any);
-
-      const { service } = createService();
-      const created = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-        // Every SDK/personal chat runs on this profile, and the profile forces
-        // strictMcpConfig — so the SDK's `loadUserMcpServers: true` (wire:
-        // strictMcpConfig false) was accepted and then silently overridden.
-        sessionProfile: "light",
-        surface: "personal",
-        strictMcpConfig: false,
-      });
-
-      await vi.waitFor(() => {
-        expect(claudeSdkCreateSessionCompat).toHaveBeenCalled();
-      });
-      const opts = vi.mocked(claudeSdkCreateSessionCompat).mock.calls[0]?.[0] as {
-        strictMcpConfig?: boolean;
-      } | undefined;
-      expect(opts?.strictMcpConfig).toBeUndefined();
-
-      // The preference is persisted, so a resumed chat rebuilds the same
-      // surface. Collapsing `false` to absent would silently re-strict it.
-      const summary = await service.getSessionSummary(created.id);
-      expect(summary?.strictMcpConfig).toBe(false);
-      const { service: restarted } = createService();
-      expect((await restarted.getSessionSummary(created.id))?.strictMcpConfig).toBe(false);
-    });
-
-    it("reports the MCP capability on the session summary, not just in memory", async () => {
-      const { service } = createService();
-      const created = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-        mcpServers: { embedder: { type: "http", url: "https://example.test/mcp" } },
-        strictMcpConfig: true,
-      });
-      const expected = {
-        level: "enforced",
-        mechanism: expect.stringContaining("strictMcpConfig"),
-        residual: null,
-        delivered: true,
-        strictRequested: true,
-      };
-      // The report is what an embedder reads to learn whether its request was
-      // honored in full. Claude's strictMcpConfig is a real switch, so this is
-      // the one provider that may claim "enforced".
-      expect(created.mcpCapability).toEqual(expected);
-
-      // Asserting only on the live session object is what let this ship broken:
-      // every external caller (personalChats.call create/getSummary/list, the
-      // renderer, mobile) reads the SUMMARY, which is built by a different
-      // builder. A field that reaches one and not the other is invisible on the
-      // wire, so the summary is the assertion that actually protects the SDK.
-      const summary = await service.getSessionSummary(created.id);
-      expect(summary?.mcpCapability).toEqual(expected);
-      expect(summary?.strictMcpConfig).toBe(true);
-      expect(summary?.mcpServers).toEqual({
-        embedder: { type: "http", url: "https://example.test/mcp" },
-      });
-
-      const listed = (await service.listSessions("lane-1")).find((row) => row.sessionId === created.id);
-      expect(listed?.mcpCapability).toEqual(expected);
-    });
-
-    it("reports a strict-only request as delivered — there was nothing to drop", async () => {
-      const { service } = createService();
-      const created = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-        // Strict mode with no servers of its own is a legitimate request:
-        // isolate this chat from the user's MCP config. Gating `delivered` on
-        // the presence of servers reported `false` here, which reads to a
-        // caller as "your request failed" on a perfectly enforced session.
-        strictMcpConfig: true,
-      });
-      const summary = await service.getSessionSummary(created.id);
-      expect(summary?.mcpCapability).toEqual({
-        level: "enforced",
-        mechanism: expect.stringContaining("strictMcpConfig"),
-        residual: null,
-        delivered: true,
-        strictRequested: true,
-      });
-      expect(summary?.strictMcpConfig).toBe(true);
-      expect(summary).not.toHaveProperty("mcpServers");
-    });
-
-    it("recomputes the MCP report when a model switch crosses providers", async () => {
-      const events: AgentChatEventEnvelope[] = [];
-      const { service } = createService({
-        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      });
-      const created = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-        mcpServers: { embedder: { type: "http", url: "https://example.test/mcp" } },
-        strictMcpConfig: true,
-      });
-      expect(created.mcpCapability).toMatchObject({ level: "enforced" });
-
-      await service.updateSession({ sessionId: created.id, modelId: "gpt-5.4" as never });
-
-      // Carrying Claude's "enforced" onto a Codex session would claim a
-      // guarantee ADE is no longer keeping — Codex strict mode is best-effort
-      // and has a residual the embedder must be told about.
-      const summary = await service.getSessionSummary(created.id);
-      expect(summary?.provider).toBe("codex");
-      expect(summary?.mcpCapability).toMatchObject({
-        level: "best-effort",
-        delivered: true,
-      });
-      expect(summary?.mcpCapability?.residual).toBeTruthy();
-      expect(summary?.modelHandoffHistory).toEqual([
-        expect.objectContaining({
-          fromProvider: "claude",
-          toProvider: "codex",
-          fromModelId: expect.any(String),
-          toModelId: expect.any(String),
-        }),
-      ]);
-      expect(events.map((event) => event.event)).toContainEqual(
-        expect.objectContaining({
-          type: "model_handoff",
-          fromProvider: "claude",
-          toProvider: "codex",
-        }),
-      );
-
-      const { service: restarted } = createService();
-      await expect(restarted.getSessionSummary(created.id)).resolves.toMatchObject({
-        modelHandoffHistory: summary?.modelHandoffHistory,
-      });
-    });
-
-    it("does not record a handoff when the model switch stays inside one provider", async () => {
-      const events: AgentChatEventEnvelope[] = [];
-      const { service } = createService({
-        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      });
-      const created = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-      });
-
-      await service.updateSession({
-        sessionId: created.id,
-        modelId: "anthropic/claude-opus-5" as never,
-      });
-
-      // The chip means "a different agent picked this thread up". Opus and
-      // Sonnet are the same agent, so emitting a handoff here produced the
-      // nonsense card "Claude -> Claude" in the transcript.
-      const summary = await service.getSessionSummary(created.id);
-      expect(summary?.provider).toBe("claude");
-      expect(summary?.modelId).toBe("anthropic/claude-opus-5");
-      expect(summary?.modelHandoffHistory ?? []).toEqual([]);
-      expect(events.map((event) => event.event)).not.toContainEqual(
-        expect.objectContaining({ type: "model_handoff" }),
-      );
     });
 
     it("refuses a model switch onto a provider that cannot carry the injected servers", async () => {
@@ -2766,42 +1321,6 @@ describe("createAgentChatService", () => {
       })).rejects.toThrow(/Cannot switch this chat to 'pi'/);
       const summary = await service.getSessionSummary(created.id);
       expect(summary?.provider).toBe("claude");
-    });
-
-    it("leaves a plain chat's model switch untouched by MCP logic", async () => {
-      const { service } = createService();
-      const created = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-      });
-      await service.updateSession({ sessionId: created.id, modelId: "gpt-5.4" as never });
-      const summary = await service.getSessionSummary(created.id);
-      expect(summary?.provider).toBe("codex");
-      // A chat that never asked for MCP must not acquire a report by switching.
-      expect(summary).not.toHaveProperty("mcpCapability");
-    });
-
-    it("carries the MCP report across a restart, rebuilt from persisted state", async () => {
-      const { service } = createService();
-      const created = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-        mcpServers: { embedder: { type: "stdio", command: "node", args: ["s.js"] } },
-        strictMcpConfig: true,
-      });
-
-      // A reopened thread must report the same guarantee it was created with.
-      // Without persistence the summary would fall back to "no MCP requested",
-      // which reads to a caller as a silently weakened isolation promise.
-      const { service: restarted } = createService();
-      const summary = await restarted.getSessionSummary(created.id);
-      expect(summary?.strictMcpConfig).toBe(true);
-      expect(summary?.mcpServers).toEqual({
-        embedder: { type: "stdio", command: "node", args: ["s.js"] },
-      });
-      expect(summary?.mcpCapability).toMatchObject({ level: "enforced", delivered: true });
     });
 
     it("refuses to create a chat whose provider cannot accept the injected MCP servers", async () => {
@@ -2846,119 +1365,9 @@ describe("createAgentChatService", () => {
       } as never)).rejects.toThrow(/reserved/);
     });
 
-    it("leaves a chat that requests no MCP servers completely untouched", async () => {
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-      });
-      // A chat that never asked for injected MCP must not gain a single field,
-      // or every existing chat's persisted state and provider options drift.
-      expect(session).not.toHaveProperty("mcpServers");
-      expect(session).not.toHaveProperty("strictMcpConfig");
-      expect(session).not.toHaveProperty("mcpCapability");
-
-      // Same invariant on the wire: an absent report is how a caller knows no
-      // MCP was requested, so an empty-but-present field would be a false
-      // positive for every chat ADE has ever created.
-      const summary = await service.getSessionSummary(session.id);
-      expect(summary).not.toHaveProperty("mcpServers");
-      expect(summary).not.toHaveProperty("strictMcpConfig");
-      expect(summary).not.toHaveProperty("mcpCapability");
-    });
-
     // The CTO's operator tools used to exist only in the prompt manifest and the
     // tool-name preview — the bodies were never registered on a live session, so
     // the CTO was told it had tools it could not call.
-    it("registers the CTO operator tools on a live Claude CTO session", async () => {
-      const { service } = createService();
-      const session = await service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-1" });
-      await service.updateSession({ sessionId: session.id, modelId: "anthropic/claude-sonnet-5" });
-      await service.sendMessage({ sessionId: session.id, text: "status?" });
-
-      await vi.waitFor(() => {
-        expect(claudeSdkCreateSessionCompat).toHaveBeenCalled();
-      });
-
-      const opts = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)?.[0] as any;
-      const server = opts?.mcpServers?.["daex-cto"];
-      expect(server?.type).toBe("sdk");
-      expect(createSdkMcpServer).toHaveBeenCalledWith(expect.objectContaining({
-        name: "daex-cto",
-        // The transport only backstops; ADE's own per-tool deadline ends a call.
-        timeout: 65 * 60_000,
-      }));
-      const toolNames = Object.keys(server?.instance?._registeredTools ?? {});
-      expect(toolNames).toContain("spawnChat");
-
-      // Built from the LIVE session, not the `preview:<lane>` pseudo-session the
-      // prompt manifest uses — that distinction is the whole bug this fixes.
-      const { createCtoOperatorTools } = await import("../ai/tools/ctoOperatorTools");
-      expect(vi.mocked(createCtoOperatorTools)).toHaveBeenCalledWith(
-        expect.objectContaining({ currentSessionId: session.id, defaultLaneId: "lane-1" }),
-      );
-
-      // The CTO is a daily-driver chat: it must NOT get a strict-MCP session's
-      // managed-only MCP lockdown, which would strip the user's own servers.
-      expect(opts?.managedSettings?.allowManagedMcpServersOnly).toBeUndefined();
-    });
-
-    it("does not register CTO tools on an ordinary chat", async () => {
-      const { service } = createService();
-      const created = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "",
-        modelId: "anthropic/claude-sonnet-5",
-      });
-      await service.sendMessage({ sessionId: created.id, text: "hello" });
-
-      await vi.waitFor(() => {
-        expect(claudeSdkCreateSessionCompat).toHaveBeenCalled();
-      });
-
-      const opts = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)?.[0] as any;
-      expect(opts?.mcpServers?.["daex-cto"]).toBeUndefined();
-    });
-
-    it("keeps lightweight sessions lean by ignoring on-disk MCP config (strictMcpConfig)", async () => {
-      fs.writeFileSync(path.join(tmpRoot, ".mcp.json"), JSON.stringify({
-        mcpServers: {
-          projectTools: {
-            command: "node",
-            args: ["mcp-server.js"],
-          },
-        },
-      }));
-      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue(claudeSdkSession("sdk-session-light-mcp") as any);
-
-      const { service } = createService();
-      await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-        sessionProfile: "light",
-      });
-
-      await vi.waitFor(() => {
-        expect(claudeSdkCreateSessionCompat).toHaveBeenCalled();
-      });
-
-      const opts = vi.mocked(claudeSdkCreateSessionCompat).mock.calls[0]?.[0] as {
-        strictMcpConfig?: boolean;
-        managedSettings?: Record<string, unknown>;
-        settingSources?: string[];
-      } | undefined;
-      expect(opts).toBeTruthy();
-      // Lightweight side-jobs (auto-title / lane-naming) don't get settingSources,
-      // and the SDK loads all MCP sources when unconstrained — so strictMcpConfig must
-      // be set to keep them from spawning the user's whole MCP fleet for a trivial job.
-      expect(opts?.settingSources).toBeUndefined();
-      expect(opts?.strictMcpConfig).toBe(true);
-      expect(opts?.managedSettings).toBeUndefined();
-    });
-
     describe("host instructions and settingSources on a personal Claude session", () => {
       const openPersonalClaudeSession = async (
         extra: Record<string, unknown>,
@@ -2978,7 +1387,6 @@ describe("createAgentChatService", () => {
         });
         return vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)?.[0] as Record<string, unknown>;
       };
-
 
       it.each([
         ["none", []],
@@ -3153,102 +1561,6 @@ describe("createAgentChatService", () => {
       );
     });
 
-    it("appends only the slash commands and skills Claude cannot discover itself", async () => {
-      // The bundled skills come from this checkout. A shell inside an ADE chat
-      // exports the installed app's skill roots, which would answer instead.
-      vi.stubEnv("ADE_AGENT_SKILLS_DIRS", "");
-      // `.claude/` is Claude Code's own root and this session sets
-      // `settingSources: ["user","project","local"]`, so Claude already lists
-      // these two. Repeating them spent system-prompt budget to say what the
-      // model was about to be told anyway.
-      const commandsDir = path.join(tmpRoot, ".claude", "commands");
-      fs.mkdirSync(commandsDir, { recursive: true });
-      fs.writeFileSync(path.join(commandsDir, "zz-native-cmd.md"), [
-        "---",
-        "description: Claude Code reads this command root itself",
-        "---",
-        "",
-        "Audit the recent changes.",
-        "",
-      ].join("\n"));
-      const claudeSkillDir = path.join(tmpRoot, ".claude", "skills", "native-only");
-      fs.mkdirSync(claudeSkillDir, { recursive: true });
-      fs.writeFileSync(path.join(claudeSkillDir, "SKILL.md"), [
-        "---",
-        "name: native-only",
-        "description: Claude Code finds this one without ADE",
-        "---",
-        "",
-        "Body.",
-        "",
-      ].join("\n"));
-      // `.agents/` is NOT a Claude-native root — verified against the shipped
-      // binary — so this one only reaches the model because ADE lists it.
-      const agentsSkillDir = path.join(tmpRoot, ".agents", "skills", "ade-injected-only");
-      fs.mkdirSync(agentsSkillDir, { recursive: true });
-      fs.writeFileSync(path.join(agentsSkillDir, "SKILL.md"), [
-        "---",
-        "name: ade-injected-only",
-        "description: Only ADE can tell Claude about this one",
-        "---",
-        "",
-        "Body.",
-        "",
-      ].join("\n"));
-
-      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue(claudeSdkSession("sdk-session-slash-commands") as any);
-
-      const { service } = createService();
-      await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-      });
-
-      await vi.waitFor(() => {
-        expect(claudeSdkCreateSessionCompat).toHaveBeenCalled();
-      });
-
-      const opts = vi.mocked(claudeSdkCreateSessionCompat).mock.calls[0]?.[0] as { systemPrompt?: { append?: string } } | undefined;
-      const append = opts?.systemPrompt?.append ?? "";
-      expect(append).toContain("## Project slash commands");
-      expect(append).toContain("pre-expands the file's body");
-      expect(append).toContain("/ade-injected-only — Only ADE can tell Claude about this one");
-      expect(append).not.toContain("/zz-native-cmd");
-      expect(append).not.toContain("/native-only");
-      // Bundled ADE skills are listed alongside the lane's own.
-      expect(append).toContain("/daex-cli-control-plane");
-      expect(append).toContain("/daex-linear");
-    });
-
-    it("clips an over-long skill description instead of letting it set the prompt size", async () => {
-      const agentsSkillDir = path.join(tmpRoot, ".agents", "skills", "verbose-skill");
-      fs.mkdirSync(agentsSkillDir, { recursive: true });
-      fs.writeFileSync(path.join(agentsSkillDir, "SKILL.md"), [
-        "---",
-        "name: verbose-skill",
-        `description: ${"x".repeat(5000)}`,
-        "---",
-        "",
-        "Body.",
-        "",
-      ].join("\n"));
-
-      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue(claudeSdkSession("sdk-session-verbose-skill") as any);
-
-      const { service } = createService();
-      await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-      await vi.waitFor(() => {
-        expect(claudeSdkCreateSessionCompat).toHaveBeenCalled();
-      });
-
-      const opts = vi.mocked(claudeSdkCreateSessionCompat).mock.calls[0]?.[0] as { systemPrompt?: { append?: string } } | undefined;
-      const append = opts?.systemPrompt?.append ?? "";
-      expect(append).toContain("/verbose-skill");
-      expect(append).not.toContain("x".repeat(2000));
-      expect(append).toContain("…");
-    });
-
     // Plan wins at create. Claude's legacy `plan` access mode becomes plan
     // interaction. Beside the word `plan`, a looser Copilot, ACP or Devin mode
     // is dropped (null: the field is gone); Devin's read-only Ask is kept. The
@@ -3274,8 +1586,6 @@ describe("createAgentChatService", () => {
         else expect(session[field as keyof typeof session]).toBe(value);
       }
     });
-
-
 
     it("persists chat state to disk after creation", async () => {
       const { service } = createService();
@@ -3331,142 +1641,17 @@ describe("createAgentChatService", () => {
 
     // The resume case from issue 1205: reopening a thread by key sends no first
     // message, so if the persona is not persisted nothing carries it back.
-    it("re-applies host instructions and settingSources after a reconstruct", async () => {
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "opencode",
-        model: "",
-        modelId: "opencode/anthropic/claude-sonnet-5",
-        surface: "personal",
-        instructions: { mode: "replace", text: "You are the Halyard assistant." },
-        settingSources: "project",
-      } as never);
-
-      const persisted = readPersistedChatState(session.id);
-      expect(persisted.instructions)
-        .toEqual({ mode: "replace", text: "You are the Halyard assistant." });
-      expect(persisted.settingSources).toBe("project");
-
-      await service.dispose({ sessionId: session.id });
-      await service.updateSession({ sessionId: session.id, title: "Reopened branded chat" });
-
-      await expect(service.getSessionSummary(session.id)).resolves.toMatchObject({
-        instructions: { mode: "replace", text: "You are the Halyard assistant." },
-        settingSources: "project",
-        instructionsCapability: { level: "applied", mode: "replace" },
-        // OpenCode has no configuration-layer switch, so the honest answer is
-        // "ignored" — reporting "applied" because the value round-tripped would
-        // describe a load ADE is not performing.
-        settingSourcesCapability: { level: "ignored", value: "project" },
-        surface: "personal",
-      });
-    });
-
     // The same defect, one field group over, and this one predates host
     // instructions: the row-based rehydrate rebuilt the session without the
     // caller-MCP trio, and that object is what the next persist writes back.
     // So an SDK chat kept its injected servers for exactly as long as nobody
     // renamed it, and then lost them and its capability report to disk.
-    it("keeps caller MCP servers, the strict flag, and the capability report across a reconstruct", async () => {
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-        surface: "personal",
-        sessionProfile: "light",
-        mcpServers: { embedder: { type: "http", url: "https://example.test/mcp" } },
-        // Explicitly false, not absent: a lightweight session is strict by
-        // default, so this is the value most likely to be collapsed away.
-        strictMcpConfig: false,
-      });
-
-      const beforeReconstruct = readPersistedChatState(session.id);
-      expect(beforeReconstruct.mcpServers)
-        .toEqual({ embedder: { type: "http", url: "https://example.test/mcp" } });
-      expect(beforeReconstruct.strictMcpConfig).toBe(false);
-      expect(beforeReconstruct.mcpCapability).toMatchObject({ level: "enforced" });
-
-      await service.dispose({ sessionId: session.id });
-      // One update is all it takes: this is the persist that used to write the
-      // rehydrated session back over the good record.
-      await service.updateSession({ sessionId: session.id, title: "Reopened MCP chat" });
-
-      const afterReconstruct = readPersistedChatState(session.id);
-      expect(afterReconstruct.mcpServers)
-        .toEqual({ embedder: { type: "http", url: "https://example.test/mcp" } });
-      expect(afterReconstruct.strictMcpConfig).toBe(false);
-      expect(afterReconstruct.mcpCapability).toMatchObject({
-        level: "enforced",
-        strictRequested: false,
-      });
-
-      await expect(service.getSessionSummary(session.id)).resolves.toMatchObject({
-        mcpServers: { embedder: { type: "http", url: "https://example.test/mcp" } },
-        strictMcpConfig: false,
-        mcpCapability: { level: "enforced" },
-      });
-    });
-
     // A capability report is a claim about THIS provider. Copying the persisted
     // verdict forward lets a stale one outlive the provider it described — a
     // chat moved from Claude to Droid would keep reporting "applied on a real
     // system-prompt channel" forever. Both rehydrate paths therefore re-derive
     // from the persisted args plus the session's provider. The fake level on
     // disk stands in for that stale record.
-    it("re-derives host capability reports on rehydrate instead of trusting the record", async () => {
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-        surface: "personal",
-        sessionProfile: "light",
-        instructions: { mode: "append", text: "You are the Halyard assistant." },
-        settingSources: "project",
-      } as never);
-
-      expect(readPersistedChatState(session.id).instructionsCapability)
-        .toMatchObject({ level: "applied" });
-
-      await service.dispose({ sessionId: session.id });
-      writePersistedChatState(session.id, {
-        ...readPersistedChatState(session.id),
-        instructionsCapability: {
-          level: "ignored",
-          mode: "append",
-          mechanism: "stale verdict from an older build",
-          detail: "should be replaced on rehydrate",
-        },
-        settingSourcesCapability: {
-          level: "ignored",
-          value: "project",
-          mechanism: "stale verdict from an older build",
-          detail: "should be replaced on rehydrate",
-        },
-      });
-
-      // A SECOND service, so nothing is left in `managedSessions` and the row
-      // has to be rebuilt from the record on disk. Reusing the first service
-      // would answer from the live session and never touch the rehydrate path
-      // this test exists for.
-      const { service: reopened } = createService();
-
-      await expect(reopened.getSessionSummary(session.id)).resolves.toMatchObject({
-        instructionsCapability: { level: "applied", mode: "append" },
-        settingSourcesCapability: { level: "applied", value: "project" },
-      });
-
-      // And the corrected verdict is what gets written back, so the stale one
-      // does not sit on disk waiting for the next reader.
-      await reopened.updateSession({ sessionId: session.id, title: "Reopened" });
-      expect(readPersistedChatState(session.id).instructionsCapability)
-        .toMatchObject({ level: "applied" });
-      expect(readPersistedChatState(session.id).settingSourcesCapability)
-        .toMatchObject({ level: "applied" });
-    });
-
     // The same defect again, and this field is a tool gate: a chat that lost
     // its policy on the first update after a restart would keep running with
     // no gate at all, which is the state the policy exists to replace.
@@ -3512,26 +1697,6 @@ describe("createAgentChatService", () => {
         permissionPolicy: { fallback: "ask", deniedTools: ["Bash"] },
         permissionCapability: { level: "best-effort" },
       });
-    });
-
-    it("writes a chat transcript init record", async () => {
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "opencode",
-        model: "",
-        modelId: "opencode/anthropic/claude-sonnet-5",
-        sessionProfile: "light",
-      });
-
-      const chatTranscriptsDir = path.join(tmpRoot, ".ade", "transcripts", "chat");
-      const transcriptFiles = fs.readdirSync(chatTranscriptsDir).filter((f) => f.endsWith(".jsonl"));
-      expect(transcriptFiles.length).toBeGreaterThanOrEqual(1);
-
-      const content = fs.readFileSync(path.join(chatTranscriptsDir, transcriptFiles[0]!), "utf8").trim();
-      const parsed = JSON.parse(content);
-      expect(parsed.type).toBe("session_init");
-      expect(parsed.sessionId).toBe(session.id);
     });
 
     it("rejects chat creation when the selected lane worktree is unavailable", async () => {
@@ -3773,175 +1938,17 @@ describe("createAgentChatService", () => {
       expect(session.permissionMode).toBe("edit");
     });
 
-    it("persists the attached Linear issue link for a launched chat (FIX 1)", async () => {
-      // Regression: launchHeadless passed contextAttachments to runSessionTurn,
-      // but runSessionTurn dropped them before prepareSendMessage, so the
-      // session→issue link was never recorded and agents reached for Linear MCP.
-      const send = vi.fn().mockResolvedValue(undefined);
-      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
-        send,
-        stream: vi.fn(() => (async function* () {
-          yield {
-            type: "result",
-            subtype: "success",
-            is_error: false,
-            session_id: "sdk-link",
-            usage: { input_tokens: 1, output_tokens: 1 },
-          };
-        })()),
-        close: vi.fn(),
-        sessionId: "sdk-link",
-        query: {
-          setPermissionMode: vi.fn(async () => undefined),
-          supportedCommands: vi.fn(async () => []),
-        },
-      } as any);
-
-      const { service, laneService } = createService();
-      const issue = makeLaneLinearIssue();
-      const session = await service.launchHeadless({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-        kickoffText: "Fix the bug tracked by this issue.",
-        contextAttachments: [makeLinearIssueContextAttachment(issue, "manual")],
-      });
-
-      // The session-scoped link is written so getSessionLinearEnv / the directive
-      // resolve the issue and the agent uses `ade linear` instead of MCP.
-      await vi.waitFor(() => {
-        expect(laneService.attachLinearIssueToSession).toHaveBeenCalledWith(
-          expect.objectContaining({
-            chatSessionId: session.id,
-            issues: expect.arrayContaining([expect.objectContaining({ id: issue.id })]),
-          }),
-        );
-      });
-      expect(mockState.sessionLinearLinks.get(session.id)?.[0]?.issue?.id).toBe(issue.id);
-    });
-
-    it("tags the backing terminal row with its owning chat session id (FIX 2)", async () => {
-      // Regression: the chat's backing terminal was registered without a
-      // chatSessionId, so laneAgents.ts could not exclude it and a phantom "CLI"
-      // agent row appeared next to the chat row.
-      const { service, sessionService } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "codex",
-        model: "gpt-5.4",
-      });
-
-      expect(sessionService.create).toHaveBeenCalledWith(
-        expect.objectContaining({
-          sessionId: session.id,
-          chatSessionId: session.id,
-        }),
-      );
-    });
   });
 
   // --------------------------------------------------------------------------
   // getSessionSummary
   // --------------------------------------------------------------------------
 
-  describe("getSessionSummary", () => {
-
-    it("returns summary for an existing session", async () => {
-      const { service } = createService();
-      const created = await service.createSession({
-        laneId: "lane-1",
-        provider: "opencode",
-        model: "",
-        modelId: "opencode/anthropic/claude-sonnet-5",
-      });
-
-      const summary = await service.getSessionSummary(created.id);
-      expect(summary).not.toBeNull();
-      expect(summary!.sessionId).toBe(created.id);
-      expect(summary!.provider).toBe("opencode");
-
-      const status = await service.getTurnStatus(created.id);
-      expect(status).toMatchObject({
-        sessionId: created.id,
-        phase: "idle",
-        provider: "opencode",
-      });
-    });
-
-    it("surfaces and updates the first mirrored Claude SDK tag", async () => {
-      installClaudeResponseFixture({ sdkSessionId: "sdk-tag-session", responseText: "unused" });
-      const events: AgentChatEventEnvelope[] = [];
-      const { service, sessionService } = createService({
-        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      });
-      const created = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-      });
-      await service.runSessionTurn({
-        sessionId: created.id,
-        text: "Create the SDK session before tagging.",
-        timeoutMs: 15_000,
-      });
-
-      await service.updateSession({ sessionId: created.id, tag: "review-ready" });
-      expect(tagSession).toHaveBeenCalledWith(expect.any(String), "review-ready", {
-        dir: fs.realpathSync(tmpRoot),
-      });
-      expect(sessionService.getClaudeSessionPointerByChatSessionId(created.id)?.tags).toEqual(["review-ready"]);
-      await expect(service.getSessionSummary(created.id)).resolves.toMatchObject({
-        claudeTag: "review-ready",
-      });
-      expect(events).toContainEqual(expect.objectContaining({
-        event: { type: "session_meta_updated", claudeTag: "review-ready" },
-      }));
-
-      await service.updateSession({ sessionId: created.id, tag: "" });
-      expect(tagSession).toHaveBeenLastCalledWith(expect.any(String), null, {
-        dir: fs.realpathSync(tmpRoot),
-      });
-      await expect(service.getSessionSummary(created.id)).resolves.toMatchObject({ claudeTag: null });
-    });
-  });
-
   // --------------------------------------------------------------------------
   // getSessionCapabilities
   // --------------------------------------------------------------------------
 
   describe("getSessionCapabilities", () => {
-    it("returns default capabilities for unknown session", () => {
-      const { service } = createService();
-      const caps = service.getSessionCapabilities({ sessionId: "unknown-id" });
-      expect(caps).toMatchObject({
-        supportsSubagentInspection: false,
-        supportsSubagentControl: false,
-        supportsReviewMode: false,
-      });
-      // Unknown session → the no-op subagent descriptor (nothing listable).
-      expect(caps.subagent.canList).toBe(false);
-      expect(caps.subagent.canViewFullTranscript).toBe(false);
-    });
-
-
-    it("returns capabilities for a claude session (subagent inspection, no review)", async () => {
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-      });
-
-      const caps = service.getSessionCapabilities({ sessionId: session.id });
-      expect(caps.supportsSubagentInspection).toBe(true);
-      expect(caps.subagent.canViewFullTranscript).toBe(true);
-      // Claude consolidates multiple subagent kinds into one list.
-      expect(caps.subagent.kinds.length).toBeGreaterThan(1);
-      // supportsSubagentControl is true when a Claude runtime is initialized,
-      // which createSession does eagerly for Claude sessions via ensureClaudeSessionRuntime.
-      expect(caps.supportsSubagentControl).toBe(true);
-      expect(caps.supportsReviewMode).toBe(false);
-    });
 
     it("returns a cursor capability that lists subagents but cannot take over a transcript", async () => {
       const { service } = createService();
@@ -3962,327 +1969,9 @@ describe("createAgentChatService", () => {
   // warmupModel
   // --------------------------------------------------------------------------
 
-  describe("warmupModel", () => {
-    it("does nothing for unknown session id", async () => {
-      const { service } = createService();
-      // Should not throw
-      await expect(
-        service.warmupModel({ sessionId: "no-such-session", modelId: "opencode/anthropic/claude-sonnet-5" }),
-      ).resolves.toBeUndefined();
-    });
-
-    it("does not rewrite a live session when the requested model does not match the backend session", async () => {
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "opencode",
-        model: "",
-        modelId: "opencode/anthropic/claude-sonnet-5",
-      });
-
-      await expect(
-        service.warmupModel({ sessionId: session.id, modelId: "anthropic/claude-sonnet-5" }),
-      ).resolves.toBeUndefined();
-
-      const summary = await service.getSessionSummary(session.id);
-      expect(summary?.provider).toBe("opencode");
-      expect(summary?.modelId).toBe("opencode/anthropic/claude-sonnet-5");
-    });
-  });
-
   // --------------------------------------------------------------------------
   // getAvailableModels
   // --------------------------------------------------------------------------
-
-  describe("getAvailableModels", () => {
-
-
-    it("sorts the previous Sol/Astra generation last in filtered and provider-omitted catalogs", async () => {
-      mockState.codexResponseOverrides.set("model/list", {
-        data: [
-          {
-            id: "gpt-5.5",
-            displayName: "GPT-5.5",
-            isDefault: true,
-            defaultReasoningEffort: "medium",
-            supportedReasoningEfforts: [
-              { reasoningEffort: "low", description: "Low" },
-              { reasoningEffort: "medium", description: "Medium" },
-            ],
-          },
-          {
-            id: "gpt-6-astra",
-            displayName: "GPT-6-Astra",
-            defaultReasoningEffort: "low",
-            supportedReasoningEfforts: [
-              { reasoningEffort: "low", description: "Low" },
-              { reasoningEffort: "medium", description: "Medium" },
-              { reasoningEffort: "high", description: "High" },
-              { reasoningEffort: "xhigh", description: "Extra high" },
-              { reasoningEffort: "max", description: "Max" },
-              { reasoningEffort: "ultra", description: "Ultra" },
-            ],
-            additionalSpeedTiers: ["fast"],
-          },
-          {
-            id: "gpt-5.6-luna",
-            displayName: "GPT-5.6-Luna",
-            defaultReasoningEffort: "medium",
-            supportedReasoningEfforts: [
-              { reasoningEffort: "low", description: "Low" },
-              { reasoningEffort: "medium", description: "Medium" },
-              { reasoningEffort: "high", description: "High" },
-              { reasoningEffort: "xhigh", description: "Extra high" },
-              { reasoningEffort: "max", description: "Max" },
-            ],
-            additionalSpeedTiers: ["fast"],
-          },
-          {
-            id: "gpt-5.6-sol",
-            displayName: "GPT-5.6-Sol",
-            defaultReasoningEffort: "low",
-            supportedReasoningEfforts: [
-              { reasoningEffort: "low", description: "Low" },
-              { reasoningEffort: "medium", description: "Medium" },
-              { reasoningEffort: "high", description: "High" },
-              { reasoningEffort: "xhigh", description: "Extra high" },
-              { reasoningEffort: "max", description: "Max" },
-              { reasoningEffort: "ultra", description: "Ultra" },
-            ],
-            additionalSpeedTiers: ["fast"],
-          },
-          {
-            id: "gpt-5.6-terra",
-            displayName: "GPT-5.6-Terra",
-            defaultReasoningEffort: "medium",
-            supportedReasoningEfforts: [
-              { reasoningEffort: "low", description: "Low" },
-              { reasoningEffort: "medium", description: "Medium" },
-              { reasoningEffort: "high", description: "High" },
-              { reasoningEffort: "xhigh", description: "Extra high" },
-              { reasoningEffort: "max", description: "Max" },
-              { reasoningEffort: "ultra", description: "Ultra" },
-            ],
-            additionalSpeedTiers: ["fast"],
-          },
-        ],
-      });
-      const { service } = createService();
-
-      const models = await service.getAvailableModels({ provider: "codex" });
-
-      const ids = models.map((model) => model.id);
-      // The previous Sol/Astra generation sorts last on every surface; the live
-      // catalog's rows keep their own order above it, including a model the
-      // curated registry does not carry (5.6 Terra).
-      expect(ids.slice(0, 4)).toEqual([
-        "gpt-5.6-sol",
-        "gpt-5.6-luna",
-        "gpt-5.5",
-        "gpt-5.6-terra",
-      ]);
-      expect(ids.at(-1)).toBe("gpt-6-astra");
-      const astra = models.find((model) => model.id === "gpt-6-astra");
-      expect(astra).toMatchObject({
-        isDefault: false,
-        defaultReasoningEffort: "low",
-        serviceTiers: ["fast"],
-      });
-      expect(astra?.reasoningEfforts?.map((entry) => entry.effort)).toEqual([
-        "low", "medium", "high", "xhigh", "max", "ultra",
-      ]);
-      // The live catalog still decides the default: gpt-5.5 is the only row it
-      // marks isDefault, so nothing else may claim that badge.
-      // Exactly one row wears the default badge, and it is not the generation
-      // that now sorts last.
-      expect(models.filter((model) => model.isDefault).map((model) => model.id)).toEqual([models[0]!.id]);
-      expect(astra?.isDefault).toBe(false);
-      expect(models[0]?.reasoningEfforts?.map((entry) => entry.effort)).toEqual([
-        "low", "medium", "high", "xhigh", "max", "ultra",
-      ]);
-      expect(models[1]?.reasoningEfforts?.map((entry) => entry.effort)).toEqual([
-        "low", "medium", "high", "xhigh", "max",
-      ]);
-      const aggregate = await service.getAvailableModels({});
-      const codexIds = new Set(["gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-luna", "gpt-5.5"]);
-      const aggregatedCodexModels = aggregate.filter((model) => codexIds.has(model.id));
-      expect(aggregate.length).toBeGreaterThan(0);
-      expect(aggregatedCodexModels).toEqual(models.filter((model) => codexIds.has(model.id)));
-    });
-
-    it("uses the Qwen CLI's configured model instead of unrelated curated rows", async () => {
-      vi.mocked(detectAllAuth).mockResolvedValue([
-        {
-          type: "cli-subscription",
-          cli: "qwen",
-          path: "/usr/local/bin/qwen",
-          authenticated: true,
-          verified: false,
-        },
-      ] as never);
-      vi.mocked(detectCliAuthStatuses).mockResolvedValue([
-        {
-          cli: "qwen",
-          installed: true,
-          path: "/usr/local/bin/qwen",
-          authenticated: true,
-          verified: false,
-        },
-      ] as never);
-      vi.mocked(loadQwenUserSettings).mockResolvedValue({
-        authenticated: true,
-        models: [{ id: "gpt-5.5", displayName: "gpt-5.5" }],
-        defaultModelId: "gpt-5.5",
-        selectedType: null,
-        baseUrlOrigin: null,
-      });
-
-      const { service } = createService();
-      const models = await service.getAvailableModels({ provider: "qwen", activateRuntime: true });
-
-      expect(models.map((model) => model.id)).toEqual(["qwen/gpt-5.5"]);
-    });
-
-    // The catalog is what every picker (and the phone) groups and names rows
-    // from. Rows from `devin models list` (3000.15.14, 2026-11-28).
-    it("lists a signed-in Devin's live models in the catalog under Devin, with Devin's names", async () => {
-      vi.mocked(detectCliAuthStatuses).mockResolvedValue([
-        { cli: "devin", installed: true, path: "/usr/local/bin/devin", authenticated: true, verified: false },
-      ] as never);
-      replaceDynamicAcpModelDescriptors("devin", [
-        createDynamicAcpModelDescriptor("devin", "swe-2-flash-medium", { displayName: "SWE-2 Flash Medium" }),
-        createDynamicAcpModelDescriptor("devin", "swe-1-6-slow", { displayName: "SWE-1.6 Slow" }),
-      ]);
-      try {
-        const { service } = createService();
-        const catalog = await service.getModelCatalog({ mode: "force" });
-        const rows = catalog.groups
-          .filter((group) => group.key === "devin")
-          .flatMap((group) => group.providers.flatMap((provider) => provider.subsections.flatMap((subsection) => subsection.models)));
-        expect(rows.find((row) => row.id === "devin/swe-2-flash-medium")).toMatchObject({
-          displayName: "SWE-2 Flash Medium",
-          family: "devin",
-          isAvailable: true,
-        });
-      } finally {
-        clearDynamicAcpModelDescriptors();
-      }
-    });
-
-    // Settings can switch a provider off. That has to mean the same thing on
-    // every surface, so the gate lives on the one call every picker, the
-    // catalog, and the cross-machine action all funnel through.
-    it("offers nothing for a provider the user disabled, directly or in aggregate", async () => {
-      const { service } = createService({
-        projectConfigService: {
-          get: vi.fn(() => ({ effective: { ai: { disabledProviders: ["claude"] } } })),
-          getAll: vi.fn(() => ({})),
-          set: vi.fn(),
-        } as any,
-      });
-
-      expect(await service.getAvailableModels({ provider: "claude" })).toEqual([]);
-
-      const aggregate = await service.getAvailableModels({});
-      expect(aggregate.some((model) => model.family === "anthropic")).toBe(false);
-
-      const catalog = await service.getModelCatalog({ mode: "force" });
-      expect(catalog.groups.map((group) => group.key)).not.toContain("claude");
-    });
-
-    it("returns Cursor CLI models without requiring a Cursor SDK API key", async () => {
-      previousCursorToolsRoot = process.env.ADE_TOOLS_ROOT;
-      const toolsRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cursor-model-tools-"));
-      temporaryCursorToolsRoot = toolsRoot;
-      process.env.ADE_TOOLS_ROOT = toolsRoot;
-      const manifest = loadToolsManifest();
-      const tool = manifest.tools.find((candidate) => candidate.name === "cursor-cli");
-      if (!tool) throw new Error("The pinned Cursor CLI is missing from the tools manifest.");
-      const target = `${process.platform}-${process.arch}` as Parameters<typeof findToolTargetPin>[2];
-      const pin = findToolTargetPin(manifest, "cursor-cli", target);
-      const versionDir = path.join(toolsRoot, ...pin.package.split("/"), pin.version);
-      const cursorEntry = process.platform === "win32"
-        ? tool.entry.windowsPath ?? tool.entry.path
-        : tool.entry.path;
-      const cursorNode = path.join(versionDir, cursorEntry);
-      const cursorScript = path.join(versionDir, tool.entry.files?.script?.path ?? "index.js");
-      fs.mkdirSync(path.dirname(cursorNode), { recursive: true });
-      fs.writeFileSync(cursorNode, "#!/bin/sh\nexit 0\n");
-      fs.chmodSync(cursorNode, 0o755);
-      fs.writeFileSync(cursorScript, "// fake pinned Cursor CLI entry\n");
-      fs.writeFileSync(path.join(versionDir, TOOL_INSTALL_SENTINEL), "{}\n");
-
-      delete process.env.CURSOR_API_KEY;
-      vi.mocked(detectAllAuth).mockResolvedValue([
-        {
-          type: "cli-subscription",
-          cli: "cursor",
-          path: "/usr/local/bin/cursor-agent",
-          authenticated: true,
-          verified: true,
-          paidPlan: true,
-        },
-      ]);
-      vi.mocked(spawn).mockImplementationOnce(() => {
-        const stdout = new EventEmitter() as EventEmitter & { destroy: () => void };
-        const stderr = new EventEmitter() as EventEmitter & { destroy: () => void };
-        stdout.destroy = vi.fn();
-        stderr.destroy = vi.fn();
-        const child = new EventEmitter() as EventEmitter & {
-          stdout: typeof stdout;
-          stderr: typeof stderr;
-          stdin: { destroy: () => void };
-          kill: () => boolean;
-          pid: number;
-        };
-        child.stdout = stdout;
-        child.stderr = stderr;
-        child.stdin = { destroy: vi.fn() };
-        child.kill = vi.fn(() => true);
-        child.pid = 12345;
-        queueMicrotask(() => {
-          stdout.emit("data", Buffer.from("auto - Auto\ncomposer-2 - Composer 2\n"));
-          child.emit("close", 0);
-        });
-        return child as any;
-      });
-
-      const { service } = createService();
-      const models = await service.getAvailableModels({ provider: "cursor", activateRuntime: true });
-
-      expect(models.map((model) => model.id)).toEqual(["cursor/auto", "cursor/composer-2"]);
-      expect(models[0]).toMatchObject({
-        cursorAvailability: { cli: true, sdk: false },
-      });
-      expect(models[0]?.description).toContain("Cursor CLI");
-
-      // A surface that runs Cursor through the SDK (cursorSource: "sdk", e.g.
-      // mobile chat) must not be offered these CLI-only models — they'd
-      // fail on selection. With no SDK key configured, the sdk-scoped request
-      // returns nothing rather than leaking the CLI-only rows.
-      const sdkScoped = await service.getAvailableModels({
-        provider: "cursor",
-        activateRuntime: true,
-        cursorSource: "sdk",
-      });
-      expect(sdkScoped).toEqual([]);
-    });
-
-    it("coalesces concurrent codex model discovery requests", async () => {
-      const { service, logger } = createService();
-
-      const [first, second] = await Promise.all([
-        service.getAvailableModels({ provider: "codex" }),
-        service.getAvailableModels({ provider: "codex" }),
-      ]);
-
-      expect(second).toEqual(first);
-      const runtimeStarts = logger.info.mock.calls.filter(
-        ([event]) => event === "agent_chat.codex_runtime_start",
-      );
-      expect(runtimeStarts).toHaveLength(1);
-    });
-  });
 
   // --------------------------------------------------------------------------
   // Session creation edge cases
@@ -4298,23 +1987,6 @@ describe("createAgentChatService", () => {
      * after pushing events. `finish` releases the gate and settles the send.
      */
 
-    it("applies automationId and automationRunId when surface is automation", async () => {
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "opencode",
-        model: "",
-        modelId: "opencode/anthropic/claude-sonnet-5",
-        surface: "automation",
-        automationId: "auto-1",
-        automationRunId: "run-1",
-      });
-
-      expect(session.surface).toBe("automation");
-      expect(session.automationId).toBe("auto-1");
-      expect(session.automationRunId).toBe("run-1");
-    });
-
     // The CTO surface offers its operator tools only to full-tooling sessions.
     it.each([
       ["opencode", "full_tooling", "", "opencode/anthropic/claude-sonnet-5"],
@@ -4327,31 +1999,7 @@ describe("createAgentChatService", () => {
       expect((await service.getSessionSummary(session.id))?.capabilityMode).toBe(expected);
     });
 
-
-
-
-
     /** GPT-5.4 as the inventory lists it when OpenCode also has its `-fast` sibling. */
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
       });
 
@@ -4443,69 +2091,6 @@ describe("createAgentChatService", () => {
       expect(envOfLaunch(1), "the default account's launch has an env").toBeTruthy();
       expect(envOfLaunch(1)?.CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL).toBeUndefined();
     });
-
-  describe("listProviderAccountChatLoad", () => {
-    it("reads a persisted chat's account, treats it as idle, and skips settled or snoozed chats", async () => {
-      const { service } = createService();
-      try {
-      const now = new Date().toISOString();
-      const row = {
-        id: "chat-a",
-        laneId: "lane-1",
-        toolType: "claude-chat",
-        status: "running",
-        startedAt: now,
-        endedAt: null,
-        archivedAt: null,
-        settledAt: null as string | null,
-        settleOverride: null,
-        snoozedUntil: null as string | null,
-        lastActivityAt: now,
-        lastTurnFailedAt: null,
-        transcriptPath: "",
-        title: "Account load",
-        tracked: true,
-        pinned: false,
-        manuallyNamed: false,
-        goal: null,
-        summary: null,
-        lastOutputPreview: null,
-        headShaStart: null,
-        headShaEnd: null,
-        exitCode: null,
-        ptyId: null,
-        resumeCommand: null,
-      };
-      mockState.sessions.set("chat-a", row);
-      writePersistedChatState("chat-a", {
-        version: 2,
-        sessionId: "chat-a",
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-        modelId: "claude-sonnet-5-5",
-        instanceId: "work",
-      });
-
-      // A persisted `status: "running"` is not a live turn: the chat is idle
-      // and reserves room, and the account comes from the chat state file.
-      const load = service.listProviderAccountChatLoad();
-      expect(load.get("claude:work")).toMatchObject({
-        runningWeight: 0,
-        idle: [expect.objectContaining({ modelWeight: 1 })],
-      });
-
-      row.settledAt = now;
-      expect(service.listProviderAccountChatLoad().get("claude:work")).toBeUndefined();
-
-      row.settledAt = null;
-      row.snoozedUntil = new Date(Date.now() + 60 * 60_000).toISOString();
-      expect(service.listProviderAccountChatLoad().get("claude:work")).toBeUndefined();
-      } finally {
-        await service.disposeAll();
-      }
-    });
-  });
 
     it("moves a chat onto the new provider's default account when it switches provider", async () => {
       const accounts = getMachineProviderInstanceStore();

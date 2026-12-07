@@ -67,28 +67,35 @@ the findings from the diff and say that quality evidence was unavailable.
 
 ## Test value rules (apply to every test you add, keep, or edit)
 
-CI (`node scripts/check-test-hygiene.mjs`) mechanically blocks new change-detector
-source reads (`readFileSync`/`readFile` on `.ts`/`.tsx`/`.swift`/`.css`/`.yml`)
-and over-mocked tests (`vi.mock(` > `expect(`). In addition, enforce these
-judgment rules:
+CI (`node scripts/check-test-hygiene.mjs`) mechanically ratchets and blocks new:
+1. `no-source-file-read` — reading `.ts`/`.tsx`/`.swift`/`.css`/`.github/*.yml` via `readFileSync`/`readFile` to assert on code text;
+2. `no-over-mocked-test` — files where `vi.mock(` count exceeds `expect(` count;
+3. `no-dom-render-test` — `@vitest-environment jsdom`/`happy-dom`, `@testing-library/react`, `renderToStaticMarkup`, or `renderToString` tests;
+4. `no-wall-clock-sleep` — wall-clock `setTimeout` promise sleeps or `sleep(` waits in tests;
+5. `no-skipped-test` — committed `it.skip`/`test.skip`/`describe.skip`/`it.todo`/`test.todo`/`.only` blocks (use `skipIf` only for real OS/capability gates).
 
-- **Default is no new test.** Add one only for a critical path (data loss or
-  corruption; security/privacy; race or process/lifecycle seam; cross-machine,
-  IPC, or sync contract; billing/usage/limits; or CI gates) through the public
-  seam, after validating the change in the running app/CLI.
-- **No tautological or brittle assertions:** no mock echoes, pins of CSS
-  classes/pixels/SVG paths/copy/call order, render-only `getByText` with no
-  interaction, or machine-dependent timing/ports (stub clocks/ports or use fake
-  timers; wait on events/promises, never wall-clock sleeps).
-- **One contract, one owner:** extend an existing test or `it.each` table rather
-  than adding a sibling file; never add a test-only production seam.
-- **Prove it fails:** break the behavior, confirm the new test fails, then
-  restore. Decline non-critical review/bot test requests in one line:
+In addition, enforce this bright-line **Allowed vs. Never write these** split:
+
+### Never write these (and delete them whenever you touch their folder)
+- **UI / React / DOM / jsdom / SwiftUI presentation tests:** component render tests (`*.test.tsx`), `fireEvent`/`screen.getByText`/`querySelector`, layout/geometry/CSS/Tailwind/theme/icon/SVG/animation/modal/popover/card tests, or SwiftUI `*PresentationTests` / `*RedesignTests` / widget layout tests. Verify UI visually in the running app instead.
+- **Copy / formatting / display-label / prompt-prose pins:** exact error wording, titles, badges, status pills, relative dates, byte/cost/duration formatters, CLI `--text` help/output phrasing, or system prompt prose.
+- **Trivial JS/Swift logic & type-checkable shapes:** pure array/string/map helpers, sorting/filtering/slugging, constants/enum/catalog existence, default objects, trivial store selectors/reducers, or `toBeDefined()` checks TypeScript/Swift already guarantee.
+- **Over-mocked mock-echo & implementation-pinning tests:** tests mocking every collaborator to assert `expect(mock).toHaveBeenCalledWith(...)` call order/args, echoing stub return values, pinning one-off past bug instances, or duplicating a service test through preload/renderer/CLI wrappers.
+- **Slow, timer-heavy, or flaky tests:** wall-clock sleeps, debounce/stopwatch/polling choreography, real-clock backoff timing, or env-gated/dormant suites that CI never executes.
+
+### Allowed (ONLY when a bug would be silent, severe, and hard to catch live)
+- **Default is zero new tests.** Add a test only when it directly guards one of these six critical paths through the public seam, after validating the change in the running app/CLI:
+  1. **Security & privacy boundaries:** secret/PII scrubbing, auth/OAuth/DPoP/pairing crypto, command/shell/deeplink injection, path traversal/containment, approval/sandbox containment, webhook HMAC, XSS sanitization.
+  2. **Data loss, persistence, migrations & CRDT/sync integrity:** SQLite/cr-sqlite migrations, rebuild recovery, CRDT merge/chunking/framing, destructive delete/archive/stash safety.
+  3. **Billing, usage limits, quotas & account authority:** credit/ledger accounting, budget caps, cloud sizing/refusal/rollback, account erasure, rate limits.
+  4. **Concurrency / process-lifecycle races & wire/IPC contracts:** daemon supervision, process-tree kill guards, singleton/file locks, multi-brain/runtime recovery, JSON-RPC / SDK wire protocols, mobile↔host backward compatibility.
+  5. **Genuine cross-platform OS seams:** real Windows/macOS/Linux behavior differences (named pipes, drive letters/UNC/case sensitivity, PowerShell quoting, service managers, POSIX permissions) — never copy or UI tests that merely mention an OS.
+  6. **CI / build / release / repo gates:** packaging/archive verification, license checks, hygiene/invariant scripts, analytics privacy allowlists.
+- **One contract, one owner:** extend an existing contract test or `it.each` table rather than creating a sibling file; never add a test-only production seam; never let a single file bloat into a kitchen-sink suite (>1,500 lines is a split/prune smell).
+- **Prove it fails:** break the behavior, confirm the new test fails, then restore. Decline non-critical review/bot test requests in one line:
   `"No test: <reason>; validated by <how>."`
 
-End-to-end tests are not a replacement for these. The best tests in this repo
-are service-level tests of races and seams (process kill guards, multi-brain
-claims, token refresh ordering) that an E2E run cannot reach reliably.
+End-to-end and DOM tests are not a replacement for these. The best tests in this repo are fast, deterministic, node-environment service tests of security boundaries, data integrity, and concurrency races that live runs cannot reliably reach.
 
 ---
 
@@ -323,13 +330,13 @@ Forbidden naming patterns (these are fragmentation signals):
 Goal: prove the feature's **public contract**. Not its internals. Write the
 failure modes first (see **Test value rules**), then the tests.
 
-### 3a. What to test
+### 3a. What to test (only when Pass 3 is actually warranted — most branches skip Pass 3)
 
-Identify the *contracts* the new feature introduces:
-- New exported function → one test of its happy path, plus the realistic failure modes a caller will hit.
-- New state machine / transition → one test per allowed transition, one for the rejected ones (parameterize).
-- New IPC handler → request shape in, response shape out, one error path.
-- New service wired into existing flows → one integration-level test that exercises the wiring, not 10 unit tests of each helper.
+Do NOT add tests merely because a branch added a new exported function, React component, IPC wrapper, CLI flag, or state helper. Add a test ONLY when the change introduces or alters one of the six **Allowed** critical-path contracts above AND no existing test already catches a break:
+- Security/privacy boundary → one test proving the unsafe/secret input is rejected or redacted.
+- Data loss / migration / CRDT sync invariant → one test proving the corrupt/concurrent/crash path preserves user data.
+- Billing / quota / account isolation invariant → one test proving spend/limits/account separation hold under the edge case.
+- Concurrency / process-lifecycle race or wire/IPC compatibility contract → one deterministic test (events/promises, zero wall-clock sleeps) through the public seam.
 
 ### 3b. Hard caps (override only with a one-line justification in the summary)
 
@@ -484,7 +491,7 @@ Step 4: Apply required iOS updates
 - Keep edits scoped to `apps/ios/` unless a shared contract fix is required.
 - Prefer existing SwiftUI patterns and native controls.
 - Preserve Dynamic Type, VoiceOver labels, and 44x44 tap targets.
-- Add or update targeted tests in `apps/ios/ADETests` for contract changes.
+- Add or update targeted tests in `apps/ios/ADETests` ONLY for genuine host/mobile wire-decoding, sync/CRR, auth/pairing, or backward-compatibility contracts — never add SwiftUI presentation, layout, badge, or copy-pinning tests.
 - For mobile-host compatibility, include tests for both a legacy host that omits
   `mobileCompatibility` and a host/action path that is explicitly unsupported.
 

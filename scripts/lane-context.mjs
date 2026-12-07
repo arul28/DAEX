@@ -295,4 +295,5 @@ if (isDirectRun) {
   console.log(`Relevant docs (${matched.docs.length}): ${matched.docs.length ? matched.docs.join(", ") : "none matched"}`);
   console.log(`Perf skills: ${matched.perfSkills.length ? matched.perfSkills.join(", ") : "none"}`);
   console.log("Enforced automatically by CI: `npm --prefix apps/desktop run lint:ci`, `node scripts/check-repo-invariants.mjs`, `node scripts/check-test-hygiene.mjs`.");
+  console.log("Test rule: default is NO new test (no UI/DOM/jsdom, copy, trivial helper, mock-echo, or sleep tests; critical-path contracts only — see `.agents/skills/test/SKILL.md`).");
 }

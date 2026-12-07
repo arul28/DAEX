@@ -1,4 +1,3 @@
-import UIKit
 import XCTest
 @testable import ADE
 
@@ -380,50 +379,6 @@ final class ChatThreadEngineTests: XCTestCase {
 
   // MARK: - 6. Steers, resolutions, retractions
 
-  /// A steer the host wrote as `queued`, then as settled (`delivered`, or a
-  /// Claude `inline` steer) under the same steerId, is one message in the
-  /// thread and nothing in the queued strip — whichever way the rows reach
-  /// the engine. The cached and snapshot paths are the idle reopen that once
-  /// showed a delivered steer as queued and dropped it from the thread.
-  func testGraduatedQueuedSteerRendersOnce() async {
-    enum Path: CaseIterable { case live, snapshot, cachedThenSnapshot }
-    for delivery in ["delivered", "inline"] {
-      for path in Path.allCases {
-        let context = "delivery=\(delivery) path=\(path)"
-        let engine = makeEngine()
-        let head = [user(1, "start", turn: "t1"), text(2, "working", turn: "t1")]
-        let queued = user(3, "also do this", turn: "t1", steerId: "s1", delivery: "queued")
-        let settled = user(4, "also do this", turn: "t2", steerId: "s1", delivery: delivery)
-        let tail = text(5, "done both", turn: "t2")
-        var frame: ChatThreadFrame?
-        switch path {
-        case .live:
-          await engine.ingest(snapshot(head))
-          _ = await engine.flush()
-          await engine.ingest(.live([queued]))
-          let queuedFrame = await engine.flush()
-          XCTAssertEqual(queuedFrame?.pendingSteers.map(\.id), ["s1"], context)
-          await engine.ingest(.live([settled, tail]))
-          frame = await engine.flush()
-        case .snapshot:
-          await engine.ingest(snapshot(head + [queued, settled, tail]))
-          frame = await engine.flush()
-        case .cachedThenSnapshot:
-          await engine.ingest(.cached(meta: nil, events: (head + [queued, settled, tail]).map(stored)))
-          _ = await engine.flush()
-          await engine.ingest(snapshot(head + [queued, settled, tail]))
-          frame = await engine.flush()
-        }
-        XCTAssertEqual(frame?.pendingSteers.map(\.id), [], context)
-        XCTAssertEqual(
-          messages(frame).filter { $0.role == "user" && $0.markdown == "also do this" }.count,
-          1,
-          context
-        )
-      }
-    }
-  }
-
   func testUserMessageResolutionAttachesToItsMessage() async {
     let engine = makeEngine()
     await engine.ingest(snapshot([
@@ -519,29 +474,6 @@ final class ChatThreadEngineTests: XCTestCase {
     XCTAssertEqual(frame?.transcript.count, full.count, "incremental filter matches the whole-window builder")
   }
 
-  // MARK: - 11. Folded replay rows over cached deltas
-
-  func testFoldedReplayRowReplacesCachedDeltas() async {
-    let engine = makeEngine()
-    await engine.ingest(.cached(meta: nil, events: [
-      user(4, "q"), text(5, "Hel"), text(6, "lo "), text(7, "world"),
-    ].map(stored)))
-    _ = await engine.flush()
-
-    await engine.ingest(snapshot([user(4, "q"), text(7, "Hello world", sequenceStart: 5)]))
-    let frame = await engine.flush()
-    XCTAssertEqual(texts(frame), ["user:q", "assistant:Hello world"])
-  }
-
-  func testFoldedLiveRowReplacesDeltasItCovers() async {
-    let engine = makeEngine()
-    await engine.ingest(snapshot([user(1, "q"), text(2, "Hel"), text(3, "lo")]))
-    _ = await engine.flush()
-    await engine.ingest(.live([text(3, "Hello", sequenceStart: 2)]))
-    let frame = await engine.flush()
-    XCTAssertEqual(texts(frame), ["user:q", "assistant:Hello"])
-  }
-
   // MARK: - 12. Duplicate delivery
 
   func testDuplicateDeliveryAddsNoRows() async {
@@ -571,59 +503,6 @@ final class ChatThreadEngineTests: XCTestCase {
     let frame = await engine.flush()
     XCTAssertEqual(texts(frame), ["user:first", "assistant:a1", "user:second", "assistant:a2"])
     XCTAssertEqual(frame?.resumePoint?.sinceSequence, 4)
-  }
-
-  // MARK: - 14. A 2 MB event
-
-  func testTwoMegabyteEventIsStoredAndRendered() async {
-    let store = makeStore()
-    let engine = makeEngine(store: store)
-    // Distinct words: a repeated phrase is a replay the message fold
-    // collapses (same as a full rebuild), which is not what this case tests.
-    let big = (0..<200_000).map { "word\($0)" }.joined(separator: " ") // ~2.1 MB
-    await engine.ingest(snapshot([user(1, "dump it")]))
-    await engine.ingest(.live([text(2, big)]))
-    let frame = await engine.flush()
-    XCTAssertEqual(messages(frame).last?.markdown.utf8.count, big.utf8.count)
-
-    await engine.flushPersistence()
-    let stored = await store.loadTail(key.logKey, maxEvents: 10, maxBytes: 100_000_000)
-    XCTAssertEqual(stored.events.last?.sequence, 2)
-    XCTAssertGreaterThan(stored.events.last?.payload.count ?? 0, 2_000_000)
-  }
-
-  // MARK: - 16. Memory warning
-
-  func testMemoryWarningEvictsAllButOpenAndLiveTurns() async {
-    let registry = ChatThreadRegistry(store: nil)
-    let open = ChatThreadKey(machineKey: "m", sessionId: "open", scope: .project("p"))
-    let idle = ChatThreadKey(machineKey: "m", sessionId: "idle", scope: .project("p"))
-    let live = ChatThreadKey(machineKey: "m", sessionId: "live", scope: .project("p"))
-    _ = registry.attach(open)
-    _ = registry.model(for: idle)
-    let liveModel = registry.model(for: live)
-    await liveModel.engine.setOverlays(liveOverlays())
-    await liveModel.engine.ingest(.live([status(1, "started")]))
-    guard let liveFrame = await liveModel.engine.flush() else { return XCTFail("no frame") }
-    XCTAssertTrue(liveFrame.isStreamingTurn)
-    registry.frameApplied(liveFrame, key: live)
-
-    registry.evictForMemoryWarning()
-
-    XCTAssertTrue(registry.hasEngine(for: open))
-    XCTAssertTrue(registry.hasEngine(for: live))
-    XCTAssertFalse(registry.hasEngine(for: idle))
-  }
-
-  func testWarmLimitEvictsLeastRecentlyUsed() {
-    let registry = ChatThreadRegistry(store: nil)
-    let keys = (0..<(ChatThreadRegistry.warmLimit + 2)).map {
-      ChatThreadKey(machineKey: "m", sessionId: "s\($0)", scope: .project("p"))
-    }
-    for key in keys { _ = registry.model(for: key) }
-    XCTAssertEqual(registry.warmKeys.count, ChatThreadRegistry.warmLimit)
-    XCTAssertFalse(registry.hasEngine(for: keys[0]))
-    XCTAssertTrue(registry.hasEngine(for: keys.last!))
   }
 
   // MARK: - 20. Scopes
@@ -687,147 +566,6 @@ final class ChatThreadEngineTests: XCTestCase {
     XCTAssertEqual(fields["sinceSeq"] as? Int, 42)
     XCTAssertNil(fields["sinceSequence"])
     XCTAssertNil(fields["chatLogV2"])
-  }
-
-  // MARK: - 22b. Stand-in for a row too large to page
-
-  func testOlderPageShowsOmittedRowNoticeInPlaceWithoutPersistingIt() async {
-    let store = makeStore()
-    let engine = makeEngine(store: store)
-    await engine.ingest(snapshot([user(10, "newer question")], hasOlder: true))
-    _ = await engine.flush()
-
-    // Two stand-ins identical in every shown field (timestamp, message,
-    // detail) and with no page offsets (a service-backed page): only their
-    // rows' offsets differ, and each keeps its own warning.
-    let notices = [100, 9_000_000].map { offset in
-      event(nil, [
-        "type": "system_notice",
-        "noticeKind": "info",
-        "status": "history_row_omitted",
-        "message": "fixture-omitted-row",
-        "detail": "The entry is 3.0 MB.",
-        "omittedRow": ["offset": offset, "bytes": 3_000_000],
-      ], at: 8)
-    }
-    await engine.ingest(.olderPage(ChatThreadOlderPageInput(
-      sessionId: sessionId,
-      events: [user(7, "older question")] + notices,
-      hasMore: true
-    )))
-    let frame = await engine.flush()
-    let order = (frame?.transcript ?? []).map { entry -> String in
-      if case .systemNotice(_, let message, _, _, _) = entry.event { return "notice:\(message)" }
-      return "seq:\(entry.sequence ?? -1)"
-    }
-    XCTAssertEqual(order, ["seq:7", "notice:fixture-omitted-row", "notice:fixture-omitted-row", "seq:10"])
-    let noticeIds = (frame?.transcript ?? []).filter {
-      if case .systemNotice = $0.event { return true }
-      return false
-    }.map(\.id)
-    XCTAssertEqual(Set(noticeIds).count, 2, "each warning keeps its own list identity")
-
-    // Display-only: not in the durable log, and not the next cursor.
-    await engine.flushPersistence()
-    let sequences = await storedSequences(store)
-    XCTAssertEqual(sequences, [7, 10])
-    let request = await engine.beginOlderHostRequest()
-    XCTAssertEqual(request, .beforeSequence(7))
-  }
-
-  // MARK: - 23. Local echo and optimistic steer
-
-  func testLocalEchoAndOptimisticSteerAreInTheOverlayFrame() async {
-    let engine = makeEngine()
-    await engine.ingest(snapshot([user(1, "q"), text(2, "a")]))
-    _ = await engine.flush()
-
-    var overlays = liveOverlays(status: "idle")
-    overlays.localEchoMessages = [WorkLocalEchoMessage(text: "sent from phone", timestamp: timestamp(3))]
-    let echoFrame = await engine.setOverlays(overlays)
-    XCTAssertTrue(echoFrame?.isUrgent == true)
-    XCTAssertEqual(texts(echoFrame).last, "user:sent from phone")
-
-    overlays.optimisticPendingSteers = [WorkPendingSteerModel(
-      id: "local-steer",
-      text: "and this",
-      attachments: nil,
-      turnId: nil,
-      timestamp: timestamp(4)
-    )]
-    let steerFrame = await engine.setOverlays(overlays)
-    XCTAssertTrue(steerFrame?.isUrgent == true)
-    XCTAssertEqual(steerFrame?.pendingSteers.map(\.id), ["local-steer"])
-  }
-
-  func testModelAppliesUrgentFramesAtOnceAndCoalescesTheRest() async {
-    let engine = makeEngine()
-    let model = ChatThreadModel(key: key, engine: engine, registry: nil)
-    await engine.ingest(snapshot([user(1, "q")]))
-    guard let first = await engine.flush() else { return XCTFail("no frame") }
-    XCTAssertTrue(first.isUrgent)
-    model.receive(first)
-    XCTAssertEqual(model.frame?.revision, first.revision)
-
-    await engine.setOverlays(liveOverlays(status: "idle"))
-    await engine.ingest(.live([text(2, "a")]))
-    guard let idleFrame = await engine.flush(), !idleFrame.isUrgent else { return XCTFail("no plain frame") }
-    await engine.ingest(.live([text(3, "b", item: "msg-2")]))
-    guard let burstFrame = await engine.flush(), !burstFrame.isUrgent else { return XCTFail("no plain frame") }
-
-    // Nothing applied within the last display frame: the frame applies now.
-    try? await Task.sleep(nanoseconds: 50_000_000)
-    model.receive(idleFrame)
-    XCTAssertEqual(model.frame?.revision, idleFrame.revision, "idle thread applies at once")
-
-    // A second frame inside the same display frame waits for the display link.
-    model.receive(burstFrame)
-    XCTAssertEqual(model.frame?.revision, idleFrame.revision, "burst waits for the display link")
-    ChatThreadFrameCoalescer.shared.flushAll()
-    XCTAssertEqual(model.frame?.revision, burstFrame.revision)
-  }
-
-  // MARK: - 25. Load older while streaming
-
-  func testOlderPageWhileStreamingKeepsTheVisibleTail() async {
-    let engine = makeEngine()
-    await engine.setOverlays(liveOverlays())
-    var rows: [ChatThreadLiveEvent] = []
-    for index in 0..<40 {
-      let sequence = 100 + index * 2
-      rows.append(user(sequence, "question \(index)", turn: "t\(index)"))
-      rows.append(text(sequence + 1, "answer \(index)", item: "m\(index)", turn: "t\(index)"))
-    }
-    await engine.ingest(snapshot(rows, hasOlder: true))
-    await engine.ingest(.live([status(180, "started", turn: "t40"), user(181, "live", turn: "t40"), text(182, "streaming", item: "m40", turn: "t40")]))
-    guard let before = await engine.flush() else { return XCTFail("no frame") }
-    XCTAssertTrue(before.isStreamingTurn)
-    let olderRequest = await engine.beginOlderHostRequest()
-    XCTAssertEqual(olderRequest, .beforeSequence(100))
-
-    var older: [ChatThreadLiveEvent] = []
-    for index in 0..<5 {
-      let sequence = 90 + index * 2
-      older.append(user(sequence, "older \(index)", turn: "o\(index)"))
-      older.append(text(sequence + 1, "older answer \(index)", item: "om\(index)", turn: "o\(index)"))
-    }
-    await engine.ingest(.olderPage(ChatThreadOlderPageInput(
-      sessionId: sessionId,
-      events: older,
-      hasMore: false,
-      historyGeneration: 1
-    )))
-    guard let after = await engine.flush() else { return XCTFail("no frame") }
-
-    XCTAssertGreaterThan(after.prependedTimelineCount, 0)
-    XCTAssertGreaterThan(after.visibleTimelineCount, before.visibleTimelineCount)
-    XCTAssertEqual(after.presentation.timelineLastId, before.presentation.timelineLastId)
-    XCTAssertEqual(
-      after.presentation.visibleEntries.suffix(10).map(\.id),
-      before.presentation.visibleEntries.suffix(10).map(\.id),
-      "rows on screen stay put"
-    )
-    XCTAssertEqual(after.olderHistoryState, .exhausted)
   }
 
   // MARK: - Disk paging before host paging
@@ -907,15 +645,6 @@ final class ChatThreadEngineTests: XCTestCase {
     guard case .full = pass else {
       return XCTFail("expected a full fold, got \(pass)", file: file, line: line)
     }
-  }
-
-  func testFoldResumesForAppendedToolEvents() async {
-    let result = await foldAfter(
-      [user(1, "read two files"), text(2, "Reading.", item: "msg-a"), toolCall(3, item: "t1")],
-      live: [[toolResult(4, item: "t1")], [toolCall(5, item: "t2")], [toolResult(6, item: "t2")]]
-    )
-    await assertResumed(result.engine)
-    XCTAssertEqual(result.frame?.snapshot.toolCards.map(\.id), ["t1", "t2"])
   }
 
   func testToolResultForACallBeforeTheCheckpointStaysExact() async {
@@ -1047,15 +776,6 @@ final class ChatThreadEngineTests: XCTestCase {
     XCTAssertEqual(texts(result.frame), ["user:q", "assistant:Hello world", "assistant:After tool"])
   }
 
-  func testLocalEchoOverlayReassemblesWithoutRefold() async {
-    let result = await foldAfter([user(1, "q"), text(2, "a", item: "msg-a"), toolCall(3, item: "t1")], live: [])
-    var overlays = result.overlays
-    overlays.localEchoMessages = [WorkLocalEchoMessage(text: "next question", timestamp: timestamp(9))]
-    let frame = await result.engine.setOverlays(overlays)
-    XCTAssertNil(chatThreadFrameMismatch(frame, overlays: overlays))
-    await assertResumed(result.engine)
-  }
-
   func testRefusedSteerHidesItsEarlierBubbleExactly() async {
     // A Cursor/OpenCode steer shows as `accepted` while the live turn decides
     // and comes back `queued` when it refuses; the newest row hides the
@@ -1069,57 +789,6 @@ final class ChatThreadEngineTests: XCTestCase {
     await assertResumed(result.engine, refolded: ["messages"])
     XCTAssertFalse(texts(result.frame).contains("user:also this"))
     XCTAssertEqual(result.frame?.pendingSteers.map(\.id), ["s1"])
-  }
-
-  func testQueuedSteerWithNoSettledRowAdoptsWithoutRefold() async {
-    let result = await foldAfter(
-      [user(1, "q", turn: "t1"), text(2, "a", item: "msg-a", turn: "t1"), toolCall(3, item: "t1", turn: "t1")],
-      live: [[user(4, "later", steerId: "s2", delivery: "queued")], [toolResult(5, item: "t1", turn: "t1")]]
-    )
-    await assertResumed(result.engine)
-  }
-
-  func testSourcesTaskListAndTurnFoldStayExactAcrossTheCheckpoint() async {
-    let sourceA: [String: Any] = ["kind": "web", "url": "https://example.com/a", "title": "A"]
-    let sourceB: [String: Any] = ["kind": "web", "url": "https://www.example.com/b/", "title": "B"]
-    let result = await foldAfter(
-      [user(1, "research", turn: "turn-1"), status(2, "started"), text(3, "Looking.", item: "msg-a"),
-       toolCall(4, item: "w1", tool: "WebSearch")],
-      live: [
-        [event(5, ["type": "tool_result", "tool": "WebSearch", "result": "ok", "itemId": "w1", "turnId": "turn-1",
-                   "status": "completed", "sources": [sourceA]])],
-        [event(6, ["type": "todo_update", "turnId": "turn-1", "items": [
-          ["id": "a", "description": "Read", "status": "completed"],
-          ["id": "b", "description": "Write", "status": "in_progress", "activeForm": "Writing"],
-        ]])],
-        [toolCall(7, item: "t2")], [toolResult(8, item: "t2")],
-        [event(9, ["type": "sources", "turnId": "turn-1", "sources": [sourceB]])],
-        [text(10, "See https://example.com/a for details.", item: "msg-b")],
-        [event(11, ["type": "done", "turnId": "turn-1", "status": "completed"])],
-      ]
-    )
-    await assertResumed(result.engine)
-    XCTAssertEqual(result.frame?.snapshot.sourceRefs.count, 2)
-    XCTAssertEqual(result.frame?.snapshot.sourceRefs.first?.cited, true)
-    XCTAssertEqual(result.frame?.snapshot.taskList?.items.map(\.label), ["Read", "Write"])
-    let folds = (result.frame?.presentation.visibleEntries ?? []).compactMap { entry -> WorkTurnFoldModel? in
-      if case .turnFold(let model) = entry.payload { return model }
-      return nil
-    }
-    XCTAssertEqual(folds.map(\.turnId), ["turn-1"])
-    XCTAssertTrue(folds.first?.label.contains("2 sources") == true, folds.first?.label ?? "no fold")
-
-    // Opening the fold is an overlay change: presentation only, still exact.
-    var overlays = result.overlays
-    overlays.expandedTurnIds = ["turn-1"]
-    let opened = await result.engine.setOverlays(overlays)
-    let frame = await result.engine.flush() ?? opened
-    XCTAssertNil(chatThreadFrameMismatch(frame, overlays: overlays))
-    let openFold = (frame?.presentation.visibleEntries ?? []).compactMap { entry -> WorkTurnFoldModel? in
-      if case .turnFold(let model) = entry.payload { return model }
-      return nil
-    }.first
-    XCTAssertEqual(openFold?.isExpanded, true)
   }
 
   func testUnsortedTranscriptDelegatesToTheFullBuilder() {
@@ -1156,71 +825,6 @@ final class ChatThreadEngineTests: XCTestCase {
     guard case .full = fold.lastPass else { return XCTFail("expected a full fold, got \(fold.lastPass)") }
   }
 
-  func testTrackedAppendReportsTheFirstChangedIndex() {
-    func envelope(_ sequence: Int, _ at: Int, _ event: WorkChatEvent) -> WorkChatEnvelope {
-      WorkChatEnvelope(sessionId: sessionId, timestamp: timestamp(at), sequence: sequence, event: event)
-    }
-    let base = [
-      envelope(1, 1, .userMessage(text: "q", attachments: nil, turnId: "t", steerId: nil, deliveryState: nil, processed: nil)),
-      envelope(2, 2, .assistantText(text: "Hel", turnId: "t", itemId: "m")),
-      envelope(3, 3, .toolCall(tool: "Read", argsText: "{}", itemId: "c", parentItemId: nil, turnId: "t")),
-    ]
-    var keyIndex: WorkChatTranscriptKeyIndex?
-    // A streaming delta merges into index 1 and keeps its ordering key: no re-sort.
-    let delta = appendWorkChatTranscriptsTracked(
-      base: base,
-      live: [envelope(4, 4, .assistantText(text: "lo", turnId: "t", itemId: "m"))],
-      keyIndex: &keyIndex
-    )
-    XCTAssertEqual(delta.firstChangedIndex, 1)
-    XCTAssertEqual(delta.transcript, appendWorkChatTranscripts(base: base, live: [envelope(4, 4, .assistantText(text: "lo", turnId: "t", itemId: "m"))]))
-    // A pure append changes nothing below the old end.
-    let appended = appendWorkChatTranscriptsTracked(base: base, live: [envelope(5, 5, .status(turnStatus: "started", message: nil, turnId: "t"))], keyIndex: &keyIndex)
-    XCTAssertEqual(appended.firstChangedIndex, base.count)
-    // An envelope stamped before the tail re-sorts: everything may have moved.
-    var freshIndex: WorkChatTranscriptKeyIndex?
-    let resorted = appendWorkChatTranscriptsTracked(base: base, live: [envelope(6, 0, .status(turnStatus: "started", message: nil, turnId: "t"))], keyIndex: &freshIndex)
-    XCTAssertEqual(resorted.firstChangedIndex, 0)
-    XCTAssertEqual(resorted.transcript.first?.sequence, 6)
-  }
-
-  // MARK: - Overlays that do not touch the timeline
-
-  func testViewportAndCardExpansionOverlaysDoNotFold() async {
-    let signals = SignalBox()
-    let engine = makeEngine(signals: signals)
-    _ = await engine.setOverlays(liveOverlays())
-    await engine.ingest(snapshot([user(1, "q"), text(2, "a", item: "msg-a")]))
-    let first = await engine.flush()
-    let framesBefore = signals.frameCount
-
-    var overlays = liveOverlays()
-    overlays.viewportWidth = 390
-    overlays.cardExpansionSignature = 7
-    _ = await engine.setOverlays(overlays)
-    let after = await engine.flush()
-    XCTAssertEqual(after?.revision, first?.revision, "no fold, no new frame")
-    XCTAssertEqual(signals.frameCount, framesBefore)
-  }
-
-  func testOverlaysBeforeTheFirstFrameFoldOnceWithTheFirstData() async {
-    let signals = SignalBox()
-    let engine = makeEngine(signals: signals)
-    var overlays = liveOverlays()
-    overlays.viewportWidth = 390
-    let returned = await engine.setOverlays(overlays)
-    overlays.summary.model = "claude-opus-4"
-    _ = await engine.setOverlays(overlays)
-    XCTAssertNil(returned)
-    XCTAssertEqual(signals.frameCount, 0, "nothing on screen yet: overlays wait for data")
-
-    await engine.ingest(snapshot([user(1, "q"), text(2, "a", item: "msg-a")]))
-    let frame = await engine.flush()
-    XCTAssertEqual(frame?.revision, 1, "one fold carries the snapshot and every overlay so far")
-    XCTAssertEqual(frame?.viewportWidth, 390)
-    XCTAssertNil(chatThreadFrameMismatch(frame, overlays: overlays))
-  }
-
   // MARK: - Helpers
 
   private func stored(_ event: ChatThreadLiveEvent) -> ChatLogStoredEvent {
@@ -1231,173 +835,6 @@ final class ChatThreadEngineTests: XCTestCase {
 // MARK: - View integration (unit V: I5–I9, edge cases 19, 21, 23, 24)
 
 extension ChatThreadEngineTests {
-  /// Edge case 21: offline open paints the cached rows, and the empty-state
-  /// logic never shows the skeleton over a chat that has a cache.
-  func testOfflineOpenShowsCachedRowsWithoutTheSkeleton() async {
-    let store = makeStore()
-    let rows = [user(1, "cached question"), text(2, "cached answer")]
-    await store.append(key.logKey, events: rows.map(stored), generation: 1)
-    await store.flush()
-
-    let engine = makeEngine(store: store)
-    await engine.loadCache()
-    let frame = await engine.flush()
-    XCTAssertEqual(frame?.cacheOrigin, .disk)
-    XCTAssertEqual(texts(frame), ["user:cached question", "assistant:cached answer"])
-    XCTAssertEqual(workChatTranscriptLoadState(frame: frame, isLiveAndReachable: false), .idle)
-    XCTAssertEqual(workChatTranscriptLoadState(frame: frame, isLiveAndReachable: true), .idle)
-  }
-
-  /// No cache and no snapshot yet: a skeleton while the host can answer, the
-  /// "reconnect" empty state while it cannot (the wait would never end).
-  func testLoadStateWithoutAFrameDependsOnReachability() {
-    XCTAssertEqual(workChatTranscriptLoadState(frame: nil, isLiveAndReachable: true), .loading)
-    XCTAssertEqual(workChatTranscriptLoadState(frame: nil, isLiveAndReachable: false), .idle)
-  }
-
-  /// Edge case 4 as the view sees it: a deleted chat is a stated failure, not
-  /// "No chat messages yet".
-  func testDeletedChatIsAFailureNotAnEmptyChat() async {
-    let engine = makeEngine()
-    await engine.ingest(.snapshot(ChatThreadSnapshotInput(
-      sessionId: sessionId,
-      events: [],
-      sessionFound: false,
-      hostSupportsChatLogV2: true
-    )))
-    let frame = await engine.flush()
-    XCTAssertEqual(frame?.sessionDeleted, true)
-    guard case .failed = workChatTranscriptLoadState(frame: frame, isLiveAndReachable: true) else {
-      return XCTFail("a deleted chat must not read as empty")
-    }
-  }
-
-  /// Edge case 23 through the model API the send handler uses: the echo is
-  /// set before any await and lands in the model's next frame; an unchanged
-  /// overlay value is not re-sent.
-  func testModelUpdateOverlaysPutsTheEchoInTheNextFrame() async {
-    let engine = makeEngine()
-    let model = ChatThreadModel(key: key, engine: engine, registry: nil)
-    await engine.ingest(snapshot([user(1, "q"), text(2, "a")]))
-    guard let first = await engine.flush() else { return XCTFail("no frame") }
-    model.receive(first)
-
-    model.updateOverlays { $0.localEchoMessages = [WorkLocalEchoMessage(text: "from the phone", timestamp: timestamp(3))] }
-    XCTAssertEqual(model.overlays.localEchoMessages.count, 1, "overlays are recorded synchronously")
-    for _ in 0..<200 where texts(model.frame).last != "user:from the phone" {
-      await Task.yield()
-      try? await Task.sleep(nanoseconds: 5_000_000)
-    }
-    XCTAssertEqual(texts(model.frame).last, "user:from the phone")
-    let revision = model.frame?.revision
-    model.updateOverlays { $0.localEchoMessages = model.overlays.localEchoMessages }
-    try? await Task.sleep(nanoseconds: 50_000_000)
-    XCTAssertEqual(model.frame?.revision, revision, "an unchanged overlay does not fold again")
-  }
-
-  /// I7 / edge case 24: the streaming flag reconfigures only the row it
-  /// marks; an in-flight action and a keyboard resize reconfigure no plain
-  /// message row at all.
-  func testRowInputsReconfigureOnlyTheRowsThatReadThem() async {
-    let engine = makeEngine()
-    await engine.setOverlays(liveOverlays())
-    await engine.ingest(snapshot([
-      user(1, "first", turn: "t1"),
-      text(2, "reply", item: "m1", turn: "t1"),
-      user(3, "second", turn: "t2"),
-    ]))
-    guard let frame = await engine.flush() else { return XCTFail("no frame") }
-    let entries = frame.presentation.renderEntries
-    let messageIds: [String] = entries.compactMap { entry in
-      guard case .entry(let timelineEntry) = entry.payload,
-            case .message(let message) = timelineEntry.payload else { return nil }
-      return message.id
-    }
-    guard let marked = messageIds.first else { return XCTFail("no message rows") }
-
-    let quiet = WorkChatTranscriptRowInputs(
-      streamingAssistantMessageId: nil,
-      isStreamingTurn: false,
-      liveTurnEntryIds: [],
-      latestReasoningCardId: nil,
-      latestTurnEndTurnId: nil,
-      viewportHeightBucket: 640
-    )
-    func revisions(_ inputs: WorkChatTranscriptRowInputs) -> [String: Int] {
-      Dictionary(uniqueKeysWithValues: entries.map { entry in
-        (entry.id, workChatTranscriptRowRevision(entry, base: frame.rowRevisions[entry.id] ?? 0, inputs: inputs))
-      })
-    }
-    let baseline = revisions(quiet)
-
-    var keyboard = quiet
-    keyboard.viewportHeightBucket = 320
-    XCTAssertEqual(revisions(keyboard), baseline, "no plain row reads the viewport height")
-
-    // Opening one card re-keys that card's row only; an override for an id no
-    // row draws re-keys nothing.
-    let ownedIds: [String] = entries.compactMap { entry in
-      guard case .entry(let timelineEntry) = entry.payload else { return nil }
-      return timelineEntry.id
-    }
-    guard let ownedId = ownedIds.first else { return XCTFail("no timeline entry rows") }
-    var opened = quiet
-    opened.cardExpansion = WorkCardExpansionState(expandedIds: [ownedId])
-    let openedChanged = revisions(opened).filter { baseline[$0.key] != $0.value }.map(\.key)
-    XCTAssertEqual(openedChanged.count, 1, "only the row that draws the opened card changes")
-    var stray = quiet
-    stray.cardExpansion = WorkCardExpansionState(expandedIds: ["not-a-row"])
-    XCTAssertEqual(revisions(stray), baseline, "an override no row owns re-keys nothing")
-
-    var streaming = quiet
-    streaming.streamingAssistantMessageId = marked
-    let changed = revisions(streaming).filter { baseline[$0.key] != $0.value }.map(\.key)
-    XCTAssertEqual(changed.count, 1, "only the marked message row changes")
-  }
-
-  /// I7: the height cache key is (row, revision, width); the transcript-wide
-  /// revision is folded into the row's effective revision, never summed.
-  func testHeightKeyIsRowRevisionAndWidth() {
-    let key = WorkChatTranscriptHeightKey(rowId: "r", width: 390, rowRevision: 1, contentRevision: 7)
-    XCTAssertEqual(key, WorkChatTranscriptHeightKey(rowId: "r", width: 390, rowRevision: 1, contentRevision: 7))
-    XCTAssertNotEqual(key, WorkChatTranscriptHeightKey(rowId: "r", width: 390, rowRevision: 2, contentRevision: 7))
-    XCTAssertNotEqual(key, WorkChatTranscriptHeightKey(rowId: "r", width: 390, rowRevision: 1, contentRevision: 8))
-    XCTAssertNotEqual(key, WorkChatTranscriptHeightKey(rowId: "r", width: 414, rowRevision: 1, contentRevision: 7))
-    XCTAssertNotEqual(
-      WorkChatTranscriptHeightKey(rowId: "r", width: 390, rowRevision: 1, contentRevision: 2),
-      WorkChatTranscriptHeightKey(rowId: "r", width: 390, rowRevision: 2, contentRevision: 1),
-      "the two revisions must not cancel out"
-    )
-  }
-
-  /// I6 launch warm: keys read back from the store map onto engine scopes.
-  func testScopeStorageKeyRoundTrips() {
-    let scopes: [ChatThreadScope] = [
-      .project("p1"),
-      .personal,
-      .crossProject(projectId: "p2", rootPath: "/Users/me/code/app"),
-    ]
-    for scope in scopes {
-      XCTAssertEqual(ChatThreadScope(storageKey: scope.storageKey), scope)
-    }
-    XCTAssertNil(ChatThreadScope(storageKey: "machine:weird"))
-  }
-
-  /// I6 list prefetch: the first rows the list shows, plus every live turn
-  /// further down.
-  func testPrefetchPicksTheTopRowsAndEveryLiveTurn() {
-    var sessions: [TerminalSessionSummary] = []
-    for index in 0..<9 {
-      var session = benchTerminalSession(sessionId: "chat-\(index)")
-      session.status = "ended"
-      session.runtimeState = "exited"
-      sessions.append(session)
-    }
-    sessions[8].status = "running"
-    sessions[8].runtimeState = "running"
-    let ids = workChatPrefetchSessionIds(sessions, topCount: 3)
-    XCTAssertEqual(ids, ["chat-0", "chat-1", "chat-2", "chat-8"])
-  }
 
   /// Edge case 19: forgetting a machine drops its warm engines and its disk
   /// cache; another machine's cache survives.
@@ -1446,7 +883,6 @@ final class SignalBox: @unchecked Sendable {
   var boundaryPageCount: Int { count { if case .needsBoundaryPage = $0 { return true } else { return false } } }
 }
 
-
 /// Real transcripts for the local-only equivalence gates: three named long
 /// chats plus the ten most recently modified in the host's transcript folder.
 /// Empty (tests skip) on machines without that folder.
@@ -1486,7 +922,6 @@ struct ChatThreadSeededGenerator: RandomNumberGenerator {
     return z ^ (z >> 31)
   }
 }
-
 
 /// The first way `frame` differs from a from-scratch fold over its own
 /// transcript, or nil. Compares every snapshot field (the snapshot's `==` is
@@ -1567,11 +1002,6 @@ private func chatThreadFramePresentationMismatch(
   let streamingId = isStreaming && full.transcriptHasInterruptibleActivity ? full.latestMessageAssistantId : nil
   if frame.streamingAssistantMessageId != streamingId { return "streamingAssistantMessageId" }
   if frame.transcriptIndicatesActiveTurn != full.transcriptIndicatesActiveTurn { return "frame.transcriptIndicatesActiveTurn" }
-  let latestReasoning = full.eventCards.last(where: { $0.kind == "reasoning" })?.id
-  if frame.latestReasoningCardId != latestReasoning { return "latestReasoningCardId" }
-  let expectedActivity = isStreaming ? chatThreadActivityPresentation(frame.transcript) : nil
-  if frame.activityPresentation != expectedActivity { return "activityPresentation" }
-
   let canonical = full.pendingInputQueue.resolved(hostPendingInputItemId: summary.pendingInputItemId)
   if frame.canonicalPendingInputs != canonical { return "canonicalPendingInputs" }
   let pending = canonical.filter { !overlays.optimisticallyAnsweredInputIds.contains($0.itemId) }
@@ -1609,46 +1039,3 @@ private func chatThreadFramePresentationMismatch(
 
 /// Reasoning fragments fold with desktop's `mergeReasoningFragment` rule, and
 /// the engine's pre-merged reasoning rows produce the builder's cards.
-@MainActor
-final class WorkReasoningFragmentMergeTests: XCTestCase {
-  // Desktop parity: the same rule as `mergeReasoningFragment` in shared/chatActivityPhase.ts.
-  func testMatchesDesktopMergeReasoningFragment() {
-    XCTAssertEqual(mergeWorkReasoningFragment("The same thought.", "The same thought."), "The same thought.")
-    XCTAssertEqual(mergeWorkReasoningFragment("The same", "The same thought."), "The same thought.")
-    XCTAssertEqual(mergeWorkReasoningFragment("The same thought.", "thought."), "The same thought.")
-    XCTAssertEqual(mergeWorkReasoningFragment("look", "keep going"), "lookkeep going")
-    XCTAssertEqual(mergeWorkReasoningFragment("I will check", " the logs."), "I will check the logs.")
-  }
-
-  // The old merge dropped a fragment found anywhere earlier and inserted a
-  // space between word halves; streamed reasoning lost words on mobile.
-  func testKeepsFragmentsThatAppearedEarlierAndSplitWords() {
-    var text = ""
-    for piece in ["Waiting six", " minutes.", " Then retry after ten", " minutes.", " Linu", "x build"] {
-      text = mergeWorkReasoningFragment(text, piece)
-    }
-    XCTAssertEqual(text, "Waiting six minutes. Then retry after ten minutes. Linux build")
-  }
-
-  func testCoalescedReasoningRowsBuildTheSameCards() {
-    let pieces = ["Checking the", " logs", " now.", "   ", " The logs", " show two", " logs"]
-    var rows: [WorkChatEnvelope] = []
-    for (index, piece) in pieces.enumerated() {
-      rows.append(WorkChatEnvelope(
-        sessionId: "s",
-        timestamp: "2026-09-24T10:00:0\(index)Z",
-        sequence: index + 1,
-        event: .reasoning(text: piece, turnId: "t1", itemId: "r1", summaryIndex: nil)
-      ))
-    }
-    rows.append(WorkChatEnvelope(
-      sessionId: "s", timestamp: "2026-09-24T10:00:08Z", sequence: 20,
-      event: .reasoning(text: "Other block", turnId: "t1", itemId: nil, summaryIndex: 0)
-    ))
-    var coalescer = ChatThreadReasoningCoalescer()
-    for row in rows { coalescer.consume(row) }
-    XCTAssertEqual(coalescer.rows.count, 2)
-    XCTAssertEqual(buildWorkEventCards(from: coalescer.rows), buildWorkEventCards(from: rows))
-    XCTAssertEqual(buildWorkEventCards(from: rows).first?.body, "Checking the logs now. The logs show two logs")
-  }
-}

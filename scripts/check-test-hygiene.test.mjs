@@ -40,6 +40,25 @@ describe("check-test-hygiene", () => {
     assert.deepEqual(analyzeTestSource(src), { "no-over-mocked-test": 2 });
   });
 
+  it("flags DOM render environments, wall-clock sleeps, and unconditional skips while allowing skipIf", () => {
+    const src = `
+      /* @vitest-environment jsdom */
+      import { render } from "@testing-library/react";
+      it.skip("dead test", async () => {
+        await new Promise((r) => setTimeout(r, 50));
+        expect(render).toBeDefined();
+      });
+      it.skipIf(process.platform !== "win32")("windows gate", () => {
+        expect(1).toBe(1);
+      });
+    `;
+    assert.deepEqual(analyzeTestSource(src), {
+      "no-dom-render-test": 1,
+      "no-wall-clock-sleep": 1,
+      "no-skipped-test": 1,
+    });
+  });
+
   it("ratchets growth while allowing drops", () => {
     const baseline = { "a.test.ts": { "no-source-file-read": 2 } };
     assert.deepEqual(compareHygieneCounts(baseline, { "a.test.ts": { "no-source-file-read": 1 } }), {

@@ -516,9 +516,11 @@ Harvest fixes stay local until every signal on the remote head is terminal.
   real code (quality synthesis step 4), then fix it or reject it. Never trust a
   bot finding as fact. Record every handled id.
 - **A request for a test is not a reason for a test.** When a bot or a
-  reviewer asks for "tests for this", ask the critical-path question in
-  **Writing tests** (`AGENTS.md`). If it fails, reply in one line ("No test:
-  <reason>; validated by <how>.") and resolve the thread.
+  reviewer asks for "tests for this", apply **Tests** (`AGENTS.md`) and
+  **Test value rules** (`.agents/skills/test/SKILL.md`). Default is zero new
+  tests; never add UI/DOM, copy, trivial helper, mock-echo, or sleep tests. If
+  it is not a critical-path contract, reply in one line (`"No test: <reason>;
+  validated by <how>."`) and resolve the thread.
 - **Rerun each CI failure locally** with only the failing file (Fix
   discipline §2). The phase's own edits often fixed it already. Fix the real
   failures that remain. At the `/quality` harvest, route a failure whose cause
@@ -1100,7 +1102,7 @@ If both CI fixes and review-comment fixes are needed, spawn them **in parallel**
 
 **review-fix-agent** input:
 - List of new comments: `{id, author, body, path, line}`
-- Comment filter: address **every** comment that touches code — bot bugs, bot nits, human change-requests, human style nits. A comment that asks only for a test gets a test only when it guards a critical path (**Writing tests** in `AGENTS.md`); otherwise reply "No test: <reason>; validated by <how>." and resolve it. Skip only:
+- Comment filter: address **every** comment that touches code — bot bugs, bot nits, human change-requests, human style nits. A comment that asks only for a test gets a test only when it guards an allowed critical path (**Tests** in `AGENTS.md` and **Test value rules** in `.agents/skills/test/SKILL.md`); otherwise reply `"No test: <reason>; validated by <how>."` and resolve it. Skip only:
   - Pure questions with no change requested
   - Praise
   - Comments whose referenced line no longer exists in the current diff

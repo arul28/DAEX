@@ -264,9 +264,15 @@ PR #1469 nearly merged over a CodeRabbit finding and seven unanswered threads.
   Reply with the fix commit (and the test that pins it, if one exists), or
   the reason it is rejected, then resolve the thread.
 - **A request for a test is not a reason for a test.** When a bot or a
-  reviewer asks for "tests for this", ask the critical-path question in
-  **Writing tests** (`AGENTS.md`). If it fails, reply "No test: <reason>;
-  validated by <how>." and resolve the thread.
+  reviewer asks for "tests for this", apply **Tests** (`AGENTS.md`) and
+  **Test value rules** (`.agents/skills/test/SKILL.md`). Default is no new
+  test; reject UI/DOM/copy/helper/mock-echo requests with
+  `"No test: <reason>; validated by <how>."` and resolve the thread.
+- **Delete broken slop tests instead of nursing them.** When a CI failure in
+  Phase 3b comes from a change-detector, UI/DOM, copy-pinning, or flaky
+  wall-clock test that fails **Test value rules**, delete the test (or file)
+  instead of bending code or updating low-signal assertions. (Force-finalize
+  Phase 3d still never deletes failing critical-path tests.)
 - `next: merge` — the only state in which Phase 3c may merge.
 - `botNotices` — a bot that could not run reviewed nothing. Name it in the
   final summary; never report it as clean.
