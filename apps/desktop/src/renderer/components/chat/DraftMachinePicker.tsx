@@ -1,6 +1,6 @@
-import { CaretDown, Check, CloudArrowUp, DesktopTower, Scales } from "@phosphor-icons/react";
+import { CaretDown, Check, CircleNotch, CloudArrowUp, DesktopTower, Scales } from "@phosphor-icons/react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useCallback, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { DevinLogo } from "../shared/ProviderLogos";
 import { CloudMark } from "../remoteTargets/cloudBrand";
@@ -11,6 +11,7 @@ import { usePortalContainer } from "../ui/portalContainer";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { Z_LAYERS } from "../ui/zLayers";
 import { BRAND } from "../../../shared/brand";
+import { useConnectableAccountMachines, type ConnectableMachineRow } from "./useConnectableAccountMachines";
 
 export type DraftMachineOption = {
   id: string;
@@ -58,6 +59,57 @@ function machineIcon(option: DraftMachineOption) {
 function fallbackLine(option: DraftMachineOption): string {
   if (option.kind === "cloud") return option.cloudProvider === "cloud" ? "A computer for each lane" : "Runs in the cloud";
   return "Connected";
+}
+
+const ROW_CLASS = "min-h-[30px] w-full items-center gap-2 text-left text-[11px]";
+const SECOND_LINE_CLASS = "min-w-0 flex-1 truncate text-right text-[10px] tabular-nums";
+
+/**
+ * A computer of the account that is online but not connected here. Picking it
+ * connects it, then picks the row the caller lists for it; the menu stays
+ * open meanwhile so the row can say how that went.
+ */
+function ConnectableMachineItem({
+  row,
+  onConnect,
+}: {
+  row: ConnectableMachineRow;
+  onConnect: (row: ConnectableMachineRow) => void;
+}) {
+  const secondLine = row.busy ? "Connecting…" : row.error ?? "Connects when you pick it";
+  return (
+    <SmartTooltip
+      forceEnabled={Boolean(row.error)}
+      wrapperStyle={{ display: "flex", width: "100%" }}
+      content={{ label: row.name, description: row.error ?? "" }}
+    >
+      <DropdownMenu.Item
+        data-connectable-machine={row.machineKey}
+        aria-busy={row.busy || undefined}
+        className={cn(MENU_ITEM_CLASS, ROW_CLASS, "text-fg/70")}
+        onSelect={(event) => {
+          event.preventDefault();
+          onConnect(row);
+        }}
+        onKeyDown={moveAmongRows}
+      >
+        <span className="inline-flex h-[14px] w-[14px] shrink-0 items-center justify-center" aria-hidden>
+          <DesktopTower size={12} weight="duotone" className="shrink-0 text-amber-400/50" />
+        </span>
+        <span className="min-w-0 max-w-[48%] shrink-0 truncate font-medium">{row.name}</span>
+        <span
+          className={cn(SECOND_LINE_CLASS, row.error ? "text-[var(--kit-warn)]" : "text-muted-fg/60")}
+          title={secondLine}
+          aria-live="polite"
+        >
+          {secondLine}
+        </span>
+        <span className="flex w-[11px] shrink-0 justify-end" aria-hidden>
+          {row.busy ? <CircleNotch size={11} className="shrink-0 animate-spin text-muted-fg/70" /> : null}
+        </span>
+      </DropdownMenu.Item>
+    </SmartTooltip>
+  );
 }
 
 /**
@@ -114,6 +166,7 @@ export function DraftMachinePicker({
   menuLabel = null,
   onPointerClose,
   showSettingsFooter = true,
+  connectAccountMachines = false,
 }: {
   machines: readonly DraftMachineOption[];
   selectedMachineId: string | null;
@@ -155,6 +208,12 @@ export function DraftMachinePicker({
   onPointerClose?: () => void;
   /** A "Manage computers…" row at the foot of the menu. Off where Settings cannot open over the host. */
   showSettingsFooter?: boolean;
+  /**
+   * Also list the account's computers that are online but not connected here
+   * (not this computer, not ADE Cloud computers), under the connected ones.
+   * Picking one connects it, then picks it as if it had been listed.
+   */
+  connectAccountMachines?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   // The last input in the open menu was the pointer: closing then keeps focus where it is.
@@ -166,11 +225,21 @@ export function DraftMachinePicker({
   // dialog blocks clicks outside its content). Portal into the panel instead,
   // the same way the lane combobox and composer chips do.
   const portalContainer = usePortalContainer();
+  const pickConnected = useCallback((machineId: string) => {
+    setOpen(false);
+    if (machineId !== selectedMachineId) onChange(machineId);
+  }, [onChange, selectedMachineId]);
+  const connectable = useConnectableAccountMachines({
+    enabled: connectAccountMachines,
+    rows: machines,
+    onSelect: pickConnected,
+  });
+  const connectRows = connectable.rows;
   const selected = machines.find((machine) => machine.id === selectedMachineId) ?? null;
   const displayed = selected ?? machines[0];
   const selectionUnavailable = selectedMachineId != null && selected == null;
   if (
-    machines.length < 2
+    machines.length + connectRows.length < 2
     && !selectionUnavailable
     && !selected?.unavailableReason?.trim()
   ) {
@@ -205,6 +274,17 @@ export function DraftMachinePicker({
   } else {
     triggerAriaLabel = `${triggerLabel}, current machine unavailable; fallback ${displayed.name}`;
   }
+  const openMenu = () => {
+    onOpen?.();
+    if (connectAccountMachines) connectable.refresh();
+  };
+  // The computers that connect when picked sit under the connected ones,
+  // above the cloud rows.
+  const firstCloudIndex = machines.findIndex((machine) => machine.kind === "cloud");
+  const connectRowsAt = firstCloudIndex < 0 ? machines.length : firstCloudIndex;
+  const renderConnectRows = () => connectRows.map((row) => (
+    <ConnectableMachineItem key={`connect:${row.machineKey}`} row={row} onConnect={connectable.connect} />
+  ));
   const hasCloudOption = machines.some((machine) => machine.kind === "cloud");
   const adeCloudSelected = selected?.kind === "cloud" && selected.cloudProvider === "cloud";
   const cloudNames = [
@@ -227,7 +307,7 @@ export function DraftMachinePicker({
       open={open}
       onOpenChange={(nextOpen) => {
         setOpen(nextOpen);
-        if (nextOpen) onOpen?.();
+        if (nextOpen) openMenu();
       }}
       modal={false}
     >
@@ -256,14 +336,14 @@ export function DraftMachinePicker({
             onClick={() => {
               const nextOpen = !open;
               setOpen(nextOpen);
-              if (nextOpen) onOpen?.();
+              if (nextOpen) openMenu();
             }}
             onKeyDown={(event) => {
               if (event.key !== "Enter" && event.key !== " " && event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
               event.preventDefault();
               const nextOpen = event.key === "ArrowDown" || event.key === "ArrowUp" ? true : !open;
               setOpen(nextOpen);
-              if (nextOpen) onOpen?.();
+              if (nextOpen) openMenu();
             }}
             className={cn(
               "inline-flex h-7 min-w-0 shrink items-center gap-1.5 rounded-md border px-2",
@@ -343,6 +423,7 @@ export function DraftMachinePicker({
                   disabled={Boolean(autoPickUnavailableReason)}
                   className={cn(MENU_ITEM_CLASS, "min-h-[30px] w-full items-center gap-2 text-left text-[11px] text-fg/75")}
                   onSelect={() => {
+                    connectable.abandon();
                     if (autoPick.machineId !== selectedMachineId) onChange(autoPick.machineId);
                   }}
                   onKeyDown={moveAmongRows}
@@ -361,10 +442,11 @@ export function DraftMachinePicker({
           <DropdownMenu.RadioGroup
             value={selectedMachineId ?? ""}
             onValueChange={(machineId) => {
+              connectable.abandon();
               if (machineId !== selectedMachineId) onChange(machineId);
             }}
           >
-            {machines.map((machine) => {
+            {machines.map((machine, index) => {
               const active = machine.id === selectedMachineId;
               const reason = machine.unavailableReason?.trim() || null;
               // A row that can't be picked says why on its right, not only on hover.
@@ -377,7 +459,7 @@ export function DraftMachinePicker({
                   className={cn(
                     MENU_ITEM_CLASS,
                     // One line per row: the name, then its status on the right (B14-14).
-                    "min-h-[30px] w-full items-center gap-2 text-left text-[11px]",
+                    ROW_CLASS,
                     active ? "text-fg/90" : "text-fg/70",
                   )}
                 >
@@ -389,7 +471,7 @@ export function DraftMachinePicker({
                     <span className="flex shrink-0">{machineIcon(machine)}</span>
                     <span className="min-w-0 max-w-[48%] shrink-0 truncate font-medium">{machine.name}</span>
                     <span
-                      className={cn("min-w-0 flex-1 truncate text-right text-[10px] tabular-nums", reason ? "text-[var(--kit-warn)]" : "text-muted-fg/60")}
+                      className={cn(SECOND_LINE_CLASS, reason ? "text-[var(--kit-warn)]" : "text-muted-fg/60")}
                       title={secondLine ?? undefined}
                     >
                       {machine.detailPending && !secondLine ? "\u00a0" : secondLine ?? fallbackLine(machine)}
@@ -408,6 +490,7 @@ export function DraftMachinePicker({
               // dropped keyboard focus) each time a reason came or went.
               return (
                 <div key={machine.id} className="contents">
+                  {index === connectRowsAt ? renderConnectRows() : null}
                   {machine.separatorBefore ? <DropdownMenu.Separator className="my-1 h-px bg-fg/[0.06]" /> : null}
                   <SmartTooltip
                     forceEnabled={Boolean(reason)}
@@ -419,6 +502,7 @@ export function DraftMachinePicker({
                 </div>
               );
             })}
+            {connectRowsAt === machines.length ? renderConnectRows() : null}
           </DropdownMenu.RadioGroup>
           {showSettingsFooter ? (
             <MenuSettingsFooter variant="dropdown" entryId="account.computers" label="Manage computers…" />

@@ -26658,6 +26658,7 @@ export function AgentChatPane({
                                 onPointerClose={returnFocusToComposer}
                                 side="bottom"
                                 menuLabel="Run on"
+                                connectAccountMachines
                                 showWhenSingle
                               />
                               <LaneCombobox

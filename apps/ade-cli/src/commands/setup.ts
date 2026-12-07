@@ -160,6 +160,15 @@ export type SetupDeps = {
    * agents can open apps on this machine with no further setup. Optional and
    * never fatal: a machine where it cannot run gets the command to run later.
    */
+  /**
+   * Installs git when the machine has none: a project is a git clone, and a
+   * fresh Windows or server image often ships without it. Optional and never
+   * fatal; a machine where it cannot run gets the command to run later.
+   */
+  ensureGit?: (args: {
+    interactive: boolean;
+    onProgress: (progress: SetupProgress) => void;
+  }) => Promise<SetupStepResult>;
   setupLaneScreen?: (args: {
     interactive: boolean;
     onProgress: (progress: SetupProgress) => void;
@@ -284,6 +293,7 @@ const STEP_LABELS: Record<string, string> = {
   native: "Native dependencies",
   tools: "Agent CLIs",
   account: "Account",
+  git: "Git",
   screen: "Lane screen",
   desktop: "Desktop app",
 };
@@ -330,9 +340,10 @@ export async function runSetupCommand(
 
   const toolsStep = makeStep("tools");
   const accountStep = makeStep("account");
+  const gitStep = deps.ensureGit ? makeStep("git") : null;
   const screenStep = platform === "linux" && deps.setupLaneScreen ? makeStep("screen") : null;
   const desktopStep = makeStep("desktop");
-  const steps = [runtimeStep, nativeStep, toolsStep, accountStep, ...(screenStep ? [screenStep] : []), desktopStep];
+  const steps = [runtimeStep, nativeStep, toolsStep, accountStep, ...(gitStep ? [gitStep] : []), ...(screenStep ? [screenStep] : []), desktopStep];
   let downloadedBytes = options.downloadedBytes;
 
   // --- step: agent CLIs ------------------------------------------------------
@@ -395,6 +406,25 @@ export async function runSetupCommand(
     accountStep.nextAction = "daex connect";
   }
   reporter.completeStep(accountStep);
+
+  // --- step: git ------------------------------------------------------------
+  if (gitStep && deps.ensureGit) {
+    gitStep.state = "active";
+    reporter.beginStep(gitStep);
+    try {
+      const result = await deps.ensureGit({
+        interactive,
+        onProgress: (progress) => reporter.updateStep(gitStep, progress),
+      });
+      gitStep.state = result.ok ? "ok" : "skipped";
+      gitStep.detail = result.detail;
+      gitStep.nextAction = result.ok ? undefined : result.nextAction;
+    } catch (error) {
+      gitStep.state = "skipped";
+      gitStep.detail = describeError(error);
+    }
+    reporter.completeStep(gitStep);
+  }
 
   // --- step: lane screen (Linux) ----------------------------------------------
   // A headless Linux box is driven from another computer's browser or desktop

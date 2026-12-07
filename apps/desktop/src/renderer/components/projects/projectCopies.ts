@@ -346,6 +346,7 @@ export type CopyFailureKind =
   | "no_access"
   | "invalid_url"
   | "unsupported"
+  | "git_missing"
   | "web"
   | "unknown";
 
@@ -399,6 +400,15 @@ export function describeCopyFailure(error: unknown, online: boolean): CopyFailur
     return failure("no_access", "Repo not found or no access");
   }
   if (text.includes("invalid_github_url")) return failure("invalid_url", "Not a GitHub repo");
+  if (
+    /spawn git(\.exe)? enoent/.test(text)
+    || text.includes("'git' is not recognized")
+    || text.includes("git: command not found")
+    || text.includes("git: not found")
+    || text.includes("git is not installed")
+  ) {
+    return failure("git_missing", `Git isn't installed there. Run ${BRAND.CLI} setup on that computer`);
+  }
   if (
     text.startsWith("copy_unsupported")
     || text.includes("unknown method")

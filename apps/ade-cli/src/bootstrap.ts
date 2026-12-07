@@ -3102,7 +3102,20 @@ export async function createAdeRuntime(args: {
             if (!laneId) return null;
             const chat = chatSessionId ? { chatSessionId } : {};
             const status = await screens.getStatus({ laneId });
-            if (!status.display) await screens.start({ laneId, ...chat });
+            if (!status.display) {
+              // Windows: the private screen signs in to a second Windows
+              // session, and with no saved password that waits for someone
+              // to type it on that PC. A machine that reaches this fallback
+              // has no DAEX app open, so nobody is there to type it: use the
+              // main desktop instead, as the person's own Use main desktop does.
+              const windows = status.windowsDesktop ?? null;
+              const shared = windows != null && windows.passwordSaved === false;
+              await screens.start({
+                laneId,
+                ...chat,
+                ...(shared ? { seatMode: "shared" as const, sharedDesktopConsent: true } : {}),
+              });
+            }
             const opened = await screens.open({ laneId, target: url, ...chat });
             return {
               laneId,

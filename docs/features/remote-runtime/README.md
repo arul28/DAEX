@@ -490,7 +490,10 @@ changes where `localhost` points and which desktop answers.
   acknowledges. `remoteRequestClaims.ts` lets only the first panel answer. When
   no desktop takes it, the brain opens the URL on the lane's own screen
   (`openOnOwnScreen` in `remoteBrowserForwarder.ts`, starting the screen if
-  needed) and answers `opened_on_lane_screen`; a scout keeps the next step.
+  needed) and answers `opened_on_lane_screen`; a scout keeps the next step. On
+  Windows with no saved password, it starts the main-desktop seat instead of
+  the private one, because the private seat waits for a password typed on that
+  PC, and a machine with no DAEX app open has nobody there to type it.
 - **The browser where the user sits.** Agent `daex browser` commands run in the
   desktop that sent the chat's last message, when that is not the agent's
   machine. `BUILT_IN_BROWSER_METHOD_ROUTES` (`desktopBridgeMethods.ts`) gives

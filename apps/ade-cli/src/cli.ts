@@ -31310,6 +31310,49 @@ async function runSetupCli(
         return { ok: true, detail: names.join(", ") };
       },
       getAccountStatus: () => readSetupAccountStatus(options),
+      ensureGit: async ({ interactive, onProgress }) => {
+        const { spawnSync } = await import("node:child_process");
+        const has = (cmd: string, args: string[]) => spawnSync(cmd, args, { stdio: "ignore", windowsHide: true }).status === 0;
+        if (has("git", ["--version"])) return { ok: true, detail: "installed" };
+        onProgress({ fraction: null, item: "git" });
+        if (process.platform === "win32") {
+          // winget is on every current Windows 10 and 11. Git for Windows
+          // installs per machine; winget asks for elevation itself.
+          // `--source winget`: a fresh Windows also lists the Store source, whose
+          // agreement prompt stops a silent install.
+          const winget = ["install", "--id", "Git.Git", "-e", "--source", "winget", "--silent", "--accept-package-agreements", "--accept-source-agreements"];
+          if (!has("winget", ["--version"])) {
+            return { ok: false, detail: "not installed (no winget here)", nextAction: "Install Git for Windows: https://git-scm.com/download/win" };
+          }
+          const result = spawnSync("winget", winget, { stdio: "ignore", windowsHide: true });
+          return result.status === 0
+            ? { ok: true, detail: "installed (open a new terminal to use it)" }
+            : { ok: false, detail: "install did not finish", nextAction: `winget ${winget.join(" ")}` };
+        }
+        if (process.platform === "darwin") {
+          // Apple's git comes with the Command Line Tools, which only a
+          // person can accept in macOS's own dialog.
+          if (interactive) spawnSync("xcode-select", ["--install"], { stdio: "ignore" });
+          return { ok: false, detail: "needs Apple's Command Line Tools", nextAction: "xcode-select --install" };
+        }
+        const managers: Array<[string, string[]]> = [
+          ["apt-get", ["install", "-y", "git"]],
+          ["dnf", ["install", "-y", "git"]],
+          ["pacman", ["-S", "--noconfirm", "--needed", "git"]],
+          ["zypper", ["--non-interactive", "install", "git"]],
+          ["apk", ["add", "git"]],
+        ];
+        const manager = managers.find(([bin]) => has("sh", ["-c", `command -v ${bin}`]));
+        if (!manager) return { ok: false, detail: "not installed", nextAction: "Install git with your package manager" };
+        const root = typeof process.getuid === "function" && process.getuid() === 0;
+        const argv = root ? [manager[0], ...manager[1]] : ["sudo", interactive ? "" : "-n", manager[0], ...manager[1]].filter(Boolean);
+        const env = { ...process.env, DEBIAN_FRONTEND: "noninteractive" };
+        if (manager[0] === "apt-get") spawnSync(argv[0]!, [...argv.slice(1, argv.indexOf("apt-get") + 1), "update"], { stdio: "ignore", env });
+        const result = spawnSync(argv[0]!, argv.slice(1), { stdio: interactive ? "inherit" : "ignore", env });
+        return result.status === 0
+          ? { ok: true, detail: "installed" }
+          : { ok: false, detail: "install did not finish", nextAction: `sudo ${manager[0]} ${manager[1].join(" ")}` };
+      },
       setupLaneScreen: async ({ interactive, onProgress, line }) => {
         const setup = await import("../../desktop/src/main/services/linuxDesktop/linuxDesktopSetup");
         const missing = setup.linuxDesktopMissingRequirements();

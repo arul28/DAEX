@@ -5,16 +5,11 @@ import { extractError } from "../../lib/format";
 import { captureError } from "../../../shared/sentry/capture";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
-import {
-  cachedAccountMachinesNow,
-  fetchAccountMachines,
-  onAccountMachinesRead,
-  useAccountStatus,
-} from "../../lib/account";
+import { useAccountMachines } from "../chat/useConnectableAccountMachines";
+import { useAccountStatus } from "../../lib/account";
 import { connectMachine } from "../../lib/machineConnect";
 import { useThisMachineKey } from "../../state/accountProjectListStore";
 import { isAdeCloudComputer, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
-import { useOptionalWebWorkspace } from "../../webclient/workspace/WebWorkspaceContext";
 import { useAppStore } from "../../state/appStore";
 import { showToast } from "../app/toast/toastStore";
 import { Banner } from "../ui/notice";
@@ -114,25 +109,7 @@ function moveKey<T>(record: Record<string, T>, from: string, to: string): Record
  * that read answers). Read when the form opens, then followed.
  */
 function useAccountMachinesForCopies(): readonly AdeAccountMachine[] {
-  const workspaceAccount = useOptionalWebWorkspace()?.account ?? null;
-  const workspaceMachines = workspaceAccount?.state === "signed_in" ? workspaceAccount.machines : null;
-  const [read, setRead] = useState<readonly AdeAccountMachine[] | null>(() => cachedAccountMachinesNow());
-  useEffect(() => {
-    let cancelled = false;
-    const unsubscribe = onAccountMachinesRead((machines) => {
-      if (!cancelled) setRead(machines);
-    });
-    void fetchAccountMachines().then((result) => {
-      if (cancelled) return;
-      if (result.state === "ok") setRead(result.machines);
-      else if (result.state === "signed_out") setRead([]);
-    });
-    return () => {
-      cancelled = true;
-      unsubscribe();
-    };
-  }, []);
-  return read ?? workspaceMachines ?? [];
+  return useAccountMachines(true).machines;
 }
 
 /** "A", "A and B", "A, B and C". */
