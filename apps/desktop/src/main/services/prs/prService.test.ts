@@ -2843,6 +2843,47 @@ describe("prService.getStatus superseded cancelled checks", () => {
     const checks = await service.getChecks("pr-superseded");
     expect(checks.some((check) => check.conclusion === "cancelled")).toBe(cancelledRowRemains);
   });
+
+  const failedCheck = (id: number, name: string, suiteId: number) => ({
+    ...passedCheck(id, name, suiteId),
+    conclusion: "failure",
+    started_at: "2026-01-02T00:00:00Z",
+    completed_at: "2026-01-02T00:01:00Z",
+  });
+
+  it.each([
+    {
+      name: "keeps a failed job hidden behind a same-named pass from another workflow",
+      workflowRuns: [
+        { workflow_id: 1, event: "pull_request", run_number: 41, check_suite_id: 960 },
+        { workflow_id: 2, event: "pull_request", run_number: 7, check_suite_id: 961 },
+      ],
+      expectedStatus: "failing" as const,
+    },
+    {
+      name: "lets a newer run of the same workflow replace a same-named failure",
+      workflowRuns: [
+        { workflow_id: 1, event: "pull_request", run_number: 41, check_suite_id: 960 },
+        { workflow_id: 1, event: "pull_request", run_number: 42, check_suite_id: 961 },
+      ],
+      expectedStatus: "passing" as const,
+    },
+    {
+      name: "keeps a same-named failure when the workflow runs read fails",
+      workflowRuns: "throws" as const,
+      expectedStatus: "failing" as const,
+    },
+  ])("$name", async ({ workflowRuns, expectedStatus }) => {
+    const { service } = buildSupersededChecksService({
+      checkRuns: [failedCheck(2501, "test", 960), passedCheck(2502, "test", 961)],
+      workflowRuns,
+    });
+
+    const status = await service.getStatus("pr-superseded");
+    expect(status.checksStatus).toBe(expectedStatus);
+    const checks = await service.getChecks("pr-superseded");
+    expect(checks.some((check) => check.conclusion === "failure")).toBe(expectedStatus === "failing");
+  });
 });
 
 describe("prService.refresh", () => {

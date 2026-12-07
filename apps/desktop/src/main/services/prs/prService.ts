@@ -947,18 +947,79 @@ function withoutSupersededCancelledChecks(
 }
 
 /**
- * One row per (app, name): the newest. GitHub's check-runs order is
- * undocumented, and a job re-run inside the same workflow run (same
- * `run_number`, so the lineage rule above cannot see it) or by an app that
- * exposes no run lineage leaves the old row beside its replacement.
+ * The workflow a check run belongs to, when the head's workflow runs are known,
+ * else its check suite. GitHub keeps one check suite per app per commit, and
+ * one per workflow run for Actions, so two workflows that each have a job
+ * called `test` never share a group, while a job re-run inside one workflow run
+ * (same suite) does.
  */
-function newestCheckRunPerName(raw: any[]): any[] {
+/** The check run's suite id, or null when GitHub sent none. */
+function checkSuiteIdOf(run: any): number | null {
+  const suiteId = Number(run?.check_suite?.id);
+  return Number.isFinite(suiteId) && suiteId > 0 ? suiteId : null;
+}
+
+/** One app's check name, the part of the dedupe key every grouping shares. */
+function appCheckName(run: any): string {
+  return `${asString(run?.app?.slug).toLowerCase()}\u0000${(asString(run?.name) || "check").trim()}`;
+}
+
+function checkRunGroup(run: any, workflowBySuite: ReadonlyMap<number, string>): string {
+  const suiteId = checkSuiteIdOf(run);
+  if (suiteId === null) return "";
+  const workflow = workflowBySuite.get(suiteId);
+  return workflow ? `workflow:${workflow}` : `suite:${suiteId}`;
+}
+
+function workflowsBySuite(runs: readonly HeadWorkflowRun[] | null): Map<number, string> {
+  const out = new Map<number, string>();
+  for (const run of runs ?? []) {
+    const suiteId = Number(run?.check_suite_id);
+    const workflowId = Number(run?.workflow_id);
+    if (Number.isFinite(suiteId) && suiteId > 0 && Number.isFinite(workflowId)) out.set(suiteId, String(workflowId));
+  }
+  return out;
+}
+
+/**
+ * True when one app reports the same check name from two check suites. Only
+ * the head's workflow runs can say whether those are two workflows (both rows
+ * stay) or two runs of one workflow on the same head (the newest replaces the
+ * older), so a failing verdict over such rows is worth that read.
+ */
+function hasCrossSuiteSameNameChecks(raw: any[]): boolean {
+  if (!Array.isArray(raw) || raw.length <= 1) return false;
+  const suiteByName = new Map<string, number>();
+  for (const run of raw) {
+    const suiteId = checkSuiteIdOf(run);
+    if (suiteId === null) continue;
+    const key = appCheckName(run);
+    const seen = suiteByName.get(key);
+    if (seen === undefined) suiteByName.set(key, suiteId);
+    else if (seen !== suiteId) return true;
+  }
+  return false;
+}
+
+/** True when a reduction with the head's workflow runs could read these rows differently. */
+function checkRowsNeedWorkflowRuns(raw: any[]): boolean {
+  return raw.some(isCancelledCheckRun) || hasCrossSuiteSameNameChecks(raw);
+}
+
+/**
+ * One row per (app, workflow or check suite, name): the newest. GitHub's
+ * check-runs order is undocumented, and a job re-run inside the same workflow
+ * run (same `run_number`, so the lineage rule above cannot see it) or by an app
+ * that exposes no run lineage leaves the old row beside its replacement. Two
+ * workflows that share a job name are separate checks: keying by name alone
+ * let a newer green `test` hide an older red one from every surface.
+ */
+function newestCheckRunPerName(raw: any[], runs: readonly HeadWorkflowRun[] | null): any[] {
   if (!Array.isArray(raw) || raw.length <= 1) return raw;
+  const workflowBySuite = workflowsBySuite(runs);
   const newest = new Map<string, any>();
   for (const run of raw) {
-    const name = asString(run?.name) || "check";
-    const appSlug = asString(run?.app?.slug).toLowerCase();
-    const key = `${appSlug}\u0000${name.trim()}`;
+    const key = `${appCheckName(run)}\u0000${checkRunGroup(run, workflowBySuite)}`;
     const current = newest.get(key);
     if (!current || checkRunRecency(run, current) > 0) newest.set(key, run);
   }
@@ -967,11 +1028,11 @@ function newestCheckRunPerName(raw: any[]): any[] {
 
 /**
  * The row set every surface judges: cancelled rows a newer workflow run
- * replaced are gone, then each (app, name) keeps its newest row. The rollup
- * and the `PrCheck` list both go through here, because a surface that keeps
- * every row while another keeps only the newest reads the same head red and
- * green at once — and prWatch, which wakes on the list, never sees the
- * failure the row reports.
+ * replaced are gone, then each (app, workflow or suite, name) keeps its newest
+ * row. The rollup and the `PrCheck` list both go through here, because a
+ * surface that keeps every row while another keeps only the newest reads the
+ * same head red and green at once — and prWatch, which wakes on the list,
+ * never sees the failure the row reports.
  */
 function reduceCheckRunRows(
   raw: any[],
@@ -979,7 +1040,7 @@ function reduceCheckRunRows(
   requiredNames?: ReadonlySet<string>,
 ): any[] {
   const filtered = runs ? withoutSupersededCancelledChecks(raw, runs, requiredNames) : raw;
-  return newestCheckRunPerName(filtered);
+  return newestCheckRunPerName(filtered, runs);
 }
 
 function toRollupCommitStatuses(
@@ -6602,7 +6663,7 @@ export function createPrService({
     // T3: only a cancelled row can turn a pass into a false failure, and only
     // then is the extra runs read worth making on this hot path. A failed read
     // keeps the first rollup — never invent a pass from a partial picture.
-    if (first.status !== "failing" || !args.checkRuns.some(isCancelledCheckRun) || !args.headSha) return first;
+    if (first.status !== "failing" || !checkRowsNeedWorkflowRuns(args.checkRuns) || !args.headSha) return first;
     const runs = await fetchHeadWorkflowRuns(args.repo, args.headSha).catch((error: unknown) => {
       logger.warn("prs.superseded_check_runs_failed", {
         repo: `${args.repo.owner}/${args.repo.name}`,
@@ -7278,7 +7339,7 @@ export function createPrService({
     // they came rather than inventing a different list.
     const currentRows = reduceCheckRunRows(checkRuns, null);
     let effectiveCheckRuns = currentRows;
-    if (checkRuns.some(isCancelledCheckRun) && checkRowsAreFailing(currentRows, combinedStatus.statuses)) {
+    if (checkRowsNeedWorkflowRuns(checkRuns) && checkRowsAreFailing(currentRows, combinedStatus.statuses)) {
       const required = await requiredChecksResolver
         .resolve(repo, asString(pr?.base?.ref), false)
         .catch(() => ({ contexts: null, source: "unavailable" as const }));
@@ -7767,7 +7828,7 @@ export function createPrService({
           // T3: only the head can carry a superseded run on the same SHA; an
           // older commit's cancellation has no newer run here to replace it. A
           // failed runs read keeps the raw rows rather than hiding the dot.
-          const headWorkflowRuns = isHead && runs.some(isCancelledCheckRun)
+          const headWorkflowRuns = isHead && checkRowsNeedWorkflowRuns(runs)
             ? await fetchHeadWorkflowRuns(repo, commit.sha).catch((err: unknown) => {
                 logger.warn("prs.commit_head_workflow_runs_failed", {
                   prId,

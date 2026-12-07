@@ -135,7 +135,9 @@ export const LOGIN_IMPORT_BROWSERS: BrowserDefinition[] = [
     keychainAccount: "Microsoft Edge",
     macSegments: ["Microsoft Edge"],
     linuxSegments: ["microsoft-edge"],
-    linuxSecretApplication: "msedge",
+    // Edge on Linux keeps its libsecret key under Chromium's application name
+    // ("Chromium Safe Storage"), not under its own.
+    linuxSecretApplication: "chromium",
   }),
   // Arc has no Linux build.
   chromiumSource({

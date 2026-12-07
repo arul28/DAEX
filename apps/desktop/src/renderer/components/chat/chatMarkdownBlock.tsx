@@ -2,7 +2,7 @@ import React, { useCallback, useContext, useMemo, useRef, useState } from "react
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
-import { remarkCachedParse } from "./remarkCachedParse";
+import { createRemarkCachedParse, remarkCachedParse } from "./remarkCachedParse";
 import { remarkBareAdeLinks } from "./remarkBareAdeLinks";
 import { remarkBareLinkSuffix } from "./remarkBareLinkSuffix";
 import { Checks, Code, CopySimple, Eye, FileCode } from "@phosphor-icons/react";
@@ -331,17 +331,33 @@ const MarkdownBody = React.memo(function MarkdownBody({
   );
 });
 
+/**
+ * The parse cache is keyed by text alone, so a body parsed without math (a
+ * user's bubble) keeps its own: a reply with the same text would otherwise
+ * hand it a tree with the math already in it.
+ */
+// Smaller than the replies' cache: only user bubbles that read as markdown parse here.
+const remarkCachedParseNoMath = createRemarkCachedParse({ maxTrees: 200 });
+
+/** Windows paths keep their backslashes; `math` also rewrites the `$` that are math to `$$`. */
+function prepareMarkdown(markdown: string, math: boolean): string {
+  const withPaths = keepWindowsPathBackslashes(markdown);
+  return math ? normalizeMathDelimiters(withPaths) : withPaths;
+}
+
 /** One settled piece of a streaming reply: rewritten and parsed when it settles, then memoized. */
 const SettledMarkdownSegment = React.memo(function SettledMarkdownSegment({
   markdown,
   components,
   remarkPlugins,
+  math,
 }: {
   markdown: string;
   components: MarkdownComponents;
   remarkPlugins: React.ComponentProps<typeof ReactMarkdown>["remarkPlugins"];
+  math: boolean;
 }) {
-  const mathMarkdown = useMemo(() => normalizeMathDelimiters(keepWindowsPathBackslashes(markdown)), [markdown]);
+  const mathMarkdown = useMemo(() => prepareMarkdown(markdown, math), [markdown, math]);
   return <MarkdownBody markdown={mathMarkdown} components={components} remarkPlugins={remarkPlugins} />;
 });
 
@@ -408,13 +424,16 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
    * read as a divider instead of one continuous thought.
    *
    * `bubble`: a markdown brief inside the user's message bubble. Always the
-   * neutral white palette (the bubble is the accent colour), body-sized.
+   * neutral white palette (the bubble is the accent colour), body-sized. Never
+   * typeset as math: a person's `$5 and $10` or `$HOME/$PATH` is what they
+   * typed, so `$…$` and `$$…$$` stay as source.
    */
   tone?: "thought" | "bubble";
 }) {
   const thought = tone === "thought";
   const bubble = tone === "bubble";
   const previewMarkdownFences = markdownFencePreview && !thought && !bubble;
+  const math = !bubble;
   // This component knows both halves of "still arriving", so it answers the
   // question once instead of handing the frame two flags to combine. Fence
   // state is read over the WHOLE body — settled prose plus the growing tail —
@@ -467,19 +486,20 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
   // Lanes, chats, models and the rest that this reply names. The lookup only
   // changes identity when an id or name changes, so settled bodies stay memoized.
   const entityLookup = useThreadEntityLookup();
+  const parseCache = math ? remarkCachedParse : remarkCachedParseNoMath;
   const remarkPlugins = useMemo(
     // Single-dollar math stays off: `normalizeMathDelimiters` decides which `$`
     // are math (money is not) and rewrites those to `$$`.
-    () => [remarkCachedParse, remarkGfm, remarkBareLinkSuffix, remarkBareAdeLinks, [remarkMath, { singleDollarTextMath: false }], [remarkThreadEntities, { lookup: entityLookup, filePathOf: workspaceFilePathOf }]] as React.ComponentProps<typeof ReactMarkdown>["remarkPlugins"],
-    [entityLookup],
+    () => [parseCache, remarkGfm, remarkBareLinkSuffix, remarkBareAdeLinks, ...(math ? [[remarkMath, { singleDollarTextMath: false }]] : []), [remarkThreadEntities, { lookup: entityLookup, filePathOf: workspaceFilePathOf }]] as React.ComponentProps<typeof ReactMarkdown>["remarkPlugins"],
+    [entityLookup, math, parseCache],
   );
   // The growing tail is new text on every reveal frame and is never read
   // again, so it stays out of the parse cache: stored, it cost a tree clone
   // per frame, and a few seconds of streaming pushed every other chat's
   // settled trees out.
   const tailRemarkPlugins = useMemo(
-    () => remarkPlugins?.filter((plugin) => plugin !== remarkCachedParse),
-    [remarkPlugins],
+    () => remarkPlugins?.filter((plugin) => plugin !== parseCache),
+    [remarkPlugins, parseCache],
   );
 
   // A reference definition (`[docs]: https://…`) serves the whole document, but
@@ -491,8 +511,8 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
     [markdown, settledSegments],
   );
   // Memoized per body, so the settled half is rewritten once, not per tick.
-  const mathMarkdown = useMemo(() => (pieces ? "" : normalizeMathDelimiters(keepWindowsPathBackslashes(markdown))), [markdown, pieces]);
-  const mathTail = useMemo(() => (tailMarkdown ? normalizeMathDelimiters(keepWindowsPathBackslashes(tailMarkdown)) : tailMarkdown), [tailMarkdown]);
+  const mathMarkdown = useMemo(() => (pieces ? "" : prepareMarkdown(markdown, math)), [markdown, pieces, math]);
+  const mathTail = useMemo(() => (tailMarkdown ? prepareMarkdown(tailMarkdown, math) : tailMarkdown), [tailMarkdown, math]);
   // A tail that is one code fence still open draws the code block the parser
   // would, without parsing it on every reveal frame (a 300-line fence costs
   // about 1 ms a frame to parse).
@@ -760,7 +780,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
         // cache like the tail: each mounts once, and a long reply's pieces
         // would push other chats' trees out of it.
         ? pieces.map((segment, index) => (
-          <SettledMarkdownSegment key={index} markdown={segment} components={components} remarkPlugins={tailRemarkPlugins} />
+          <SettledMarkdownSegment key={index} markdown={segment} components={components} remarkPlugins={tailRemarkPlugins} math={math} />
         ))
         : <MarkdownBody markdown={mathMarkdown} components={components} remarkPlugins={remarkPlugins} />}
       {openFenceTail

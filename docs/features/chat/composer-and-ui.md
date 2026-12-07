@@ -437,6 +437,9 @@ by itself.
 
 - **Dictation:** `globalVoiceRecorder` records 16 kHz mono, transcribes locally
   (bundled `transcribe-cli` + Parakeet model), inserts at the caret and copies.
+  Text arrives only when the recording finishes, so Enter while recording
+  finishes it into the box and sends nothing; Enter while it transcribes sends
+  once the transcript lands in that box, and not at all when no text arrives.
 - **Voice conversation:** see [Voice conversations](#voice-conversations).
 
 ### Toolbar controls

@@ -94,18 +94,30 @@ export function parseAntigravityUsage(stdout: string): AntigravityUsageGroup[] |
     if (!isRecord(rawGroup) || !Array.isArray(rawGroup.buckets)) continue;
     const name = typeof rawGroup.name === "string" && rawGroup.name.trim() ? rawGroup.name.trim().slice(0, 80) : "Models";
     const buckets: AntigravityUsageBucket[] = [];
+    const disabledBuckets: AntigravityUsageBucket[] = [];
+    // When a disabled bucket opens again: the group's spent limit resets.
+    let spentReset: number | null = null;
     for (const rawBucket of rawGroup.buckets.slice(0, 16)) {
       if (!isRecord(rawBucket) || typeof rawBucket.window !== "string") continue;
+      const reset = typeof rawBucket.reset_time === "string" ? Date.parse(rawBucket.reset_time) : Number.NaN;
+      // The epoch (or anything before 2000) is agy's "no reset yet".
+      const resetsAtMs = Number.isFinite(reset) && reset > Date.UTC(2000, 0, 1) ? reset : null;
+      // A spent weekly limit switches the group's 5 h bucket off: agy marks it
+      // `disabled`, drops its reset and leaves a stale `remaining_fraction`.
+      // It is exhausted, whatever that fraction says.
+      if (rawBucket.disabled === true) {
+        const bucket = { window: rawBucket.window, remainingFraction: 0, resetsAtMs };
+        buckets.push(bucket);
+        disabledBuckets.push(bucket);
+        continue;
+      }
       const remaining = rawBucket.remaining_fraction;
       if (typeof remaining !== "number" || !Number.isFinite(remaining)) continue;
-      const reset = typeof rawBucket.reset_time === "string" ? Date.parse(rawBucket.reset_time) : Number.NaN;
-      buckets.push({
-        window: rawBucket.window,
-        remainingFraction: Math.max(0, Math.min(1, remaining)),
-        // The epoch (or anything before 2000) is agy's "no reset yet".
-        resetsAtMs: Number.isFinite(reset) && reset > Date.UTC(2000, 0, 1) ? reset : null,
-      });
+      const remainingFraction = Math.max(0, Math.min(1, remaining));
+      if (remainingFraction === 0 && resetsAtMs !== null) spentReset = Math.max(spentReset ?? 0, resetsAtMs);
+      buckets.push({ window: rawBucket.window, remainingFraction, resetsAtMs });
     }
+    for (const bucket of disabledBuckets) bucket.resetsAtMs ??= spentReset;
     if (buckets.length) groups.push({ name, buckets });
   }
   return groups.length ? groups : null;

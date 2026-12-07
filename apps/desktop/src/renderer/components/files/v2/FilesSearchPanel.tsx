@@ -170,6 +170,15 @@ export function FilesSearchPanel({
   const panelRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const activeRowRef = useRef<HTMLElement | null>(null);
+  // Set by a keyboard move (and a new search). A hover also moves `active`,
+  // and scrolling then would slide a half-visible row out from under the
+  // pointer, so only these scroll the active row into view.
+  const scrollToActiveRef = useRef(false);
+  // A hover makes a row active without scrolling to it.
+  const hoverRow = useCallback((index: number) => {
+    scrollToActiveRef.current = false;
+    setActive(index);
+  }, []);
   // `pin` is an object prop; reading it through a ref keeps the request effects
   // from re-firing when the caller hands us a new-but-equivalent binding.
   const pinRef = useRef(pin);
@@ -229,7 +238,12 @@ export function FilesSearchPanel({
 
   useEffect(() => {
     setCollapsed(new Set());
-    setActive(0);
+    // Scroll only when the reset moves the selection; an unchanged `active`
+    // runs no effect and would leave the flag set for the next hover.
+    setActive((current) => {
+      if (current !== 0) scrollToActiveRef.current = true;
+      return 0;
+    });
   }, [searchKey]);
 
   // Results whose key no longer matches are left on screen (no flicker) but do
@@ -255,6 +269,8 @@ export function FilesSearchPanel({
   }, [flat.length]);
 
   useEffect(() => {
+    if (!scrollToActiveRef.current) return;
+    scrollToActiveRef.current = false;
     activeRowRef.current?.scrollIntoView?.({ block: "nearest" });
   }, [active]);
 
@@ -284,10 +300,12 @@ export function FilesSearchPanel({
   const handleKey = useCallback((key: string): boolean => {
     const { flat: rows, active: index, openItem: open, dismiss: close } = latest.current;
     if (key === "ArrowDown") {
+      scrollToActiveRef.current = true;
       setActive((current) => Math.min(rows.length - 1, current + 1));
       return true;
     }
     if (key === "ArrowUp") {
+      scrollToActiveRef.current = true;
       setActive((current) => Math.max(0, current - 1));
       return true;
     }
@@ -425,7 +443,7 @@ export function FilesSearchPanel({
             role="option"
             aria-selected={isActive}
             type="button"
-            onMouseEnter={() => setActive(index)}
+            onMouseEnter={() => hoverRow(index)}
             onClick={() => openItem({ kind: "file", path: item.path })}
             className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
             style={{ background: isActive ? COLORS.accentSubtle : "transparent" }}
@@ -479,7 +497,7 @@ export function FilesSearchPanel({
                     role="option"
                     aria-selected={isActive}
                     type="button"
-                    onMouseEnter={() => setActive(index)}
+                    onMouseEnter={() => hoverRow(index)}
                     onClick={() => openItem({ kind: "line", path: group.path, line: match.line })}
                     className="flex w-full items-center gap-2 py-1 pl-8 pr-3 text-left text-[11px]"
                     style={{ background: isActive ? COLORS.accentSubtle : "transparent" }}

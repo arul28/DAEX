@@ -151,6 +151,12 @@ function completedDurationSeconds(
     : null;
 }
 
+// Two workflows can each report a check with the same name, so the check-run
+// id, when there is one, keeps their rows apart.
+function unifiedCheckRowId(check: PrCheck): string {
+  return check.id ? `check-${check.id}` : `check-${check.name}`;
+}
+
 export function buildUnifiedChecks(checks: PrCheck[], actionRuns: PrActionRun[]): UnifiedCheckItem[] {
   const items: UnifiedCheckItem[] = [];
   const coveredNames = new Set<string>();
@@ -222,7 +228,7 @@ export function buildUnifiedChecks(checks: PrCheck[], actionRuns: PrActionRun[])
     }
 
     items.push({
-      id: `check-${check.name}`,
+      id: unifiedCheckRowId(check),
       name: check.name,
       displayName: check.name,
       status: check.status,
@@ -282,7 +288,7 @@ export function findUnifiedCheckId(check: PrCheck, checks: PrCheck[], actionRuns
     if (byComposite) return byComposite.id;
   }
 
-  const fallback = unified.find((item) => item.id === `check-${check.name}`);
+  const fallback = unified.find((item) => item.id === unifiedCheckRowId(check));
   return fallback?.id ?? null;
 }
 

@@ -9,7 +9,8 @@ import { useCallback, useEffect, useId, useRef, useState, type MutableRefObject 
 import { claimAppMenuCommands } from "../../lib/appMenuCommands";
 import { trackFindTargets } from "../../lib/findScope";
 import { focusFindInput, publishFindHighlights } from "../../lib/findText";
-import { eventMatchesBinding } from "../../lib/keybindings";
+import { findStepFromEvent } from "../../lib/keybindings";
+import { rootAppStoreApi } from "../../state/appStore";
 
 type FindSession = {
   open: boolean;
@@ -126,11 +127,11 @@ export function useFindSession({
         closeBar();
         return;
       }
-      const forward = eventMatchesBinding(event, "Mod+G");
-      if (!forward && !eventMatchesBinding(event, "Mod+Shift+G")) return;
-      if (!ownsFindRef.current()) return;
+      // `find.next` / `find.prev`, rebindable in Settings › Keyboard.
+      const step = findStepFromEvent(event, rootAppStoreApi.getState().keybindings);
+      if (step === null || !ownsFindRef.current()) return;
       event.preventDefault();
-      onStepRef.current(forward ? 1 : -1);
+      onStepRef.current(step);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);

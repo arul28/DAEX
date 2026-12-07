@@ -16889,6 +16889,25 @@ export function createAgentChatService(args: {
     },
     logger,
   });
+  /**
+   * The dispatch commit points' resume sweep. Only the person taking over the
+   * chat cancels an armed usage-limit resume: their own message
+   * (`isPersonAuthoredUserMessage`) or their Work-board drag. A PR or terminal
+   * watch wake, a subagent report, a relay or a CTO message starts a turn too
+   * and leaves it armed. Two of those exemptions are load-bearing: a scheduled
+   * wake IS the fired resume, and Resume now (`usageLimitResume: "manual"`)
+   * already cancelled the row and waited for it, so a second cancel would move
+   * the epoch its failure path needs to undo the swap. Any message but a
+   * scheduled wake also cancels a pending update resume: that row has no
+   * cancel epoch to protect and would add a second continuation prompt.
+   */
+  const cancelResumesForDispatchedMessage = (sessionId: string, metadata: AgentChatEventMetadata | null | undefined): void => {
+    if (metadata?.scheduledWake) return;
+    if (isPersonAuthoredUserMessage(metadata) || metadata?.boardMove) {
+      void autoResume.cancelForSession(sessionId, "user_message");
+    }
+    void cancelPendingUpdateResume(sessionId);
+  };
   // Listeners for "this chat is over" (deleted or archived). Services that hold
   // a per-chat lock — the iOS simulator session, for one — release it here
   // instead of staying bound to a chat that no longer exists.
@@ -57290,20 +57309,8 @@ export function createAgentChatService(args: {
       return false;
     }
     // Past the drop, so a steer the queue refused is not mistaken for activity
-    // and leaves any pending auto-resume armed. The queued message itself is
-    // real user input, and it will run. Same two exemptions as the send commit
-    // point: a fired resume must not cancel itself, and Resume now already
-    // awaited its own cancel (a second one moves the epoch its failure path
-    // needs to undo the swap).
-    if (!metadata?.scheduledWake) {
-      if (metadata?.usageLimitResume !== "manual") {
-        void autoResume.cancelForSession(sessionId, "user_message");
-      }
-      // Typing into a chat also cancels a pending update resume, even when the
-      // send is a manual usage-limit resume: the update row has no cancel epoch
-      // to protect and would otherwise add a second continuation prompt.
-      void cancelPendingUpdateResume(sessionId);
-    }
+    // and leaves any pending auto-resume armed. The queued message will run.
+    cancelResumesForDispatchedMessage(sessionId, metadata);
     const displayText = extra?.displayText != null ? extra.displayText.trim() : text;
     const uuid = randomUUID();
     runtime.pendingSteers.push({
@@ -75078,23 +75085,9 @@ export function createAgentChatService(args: {
     // route a message can take — send, steer, wake queue, continuity capsule
     // and the headless `runSessionTurn`, which reaches the provider through
     // here and so can no longer walk past the sweep. A message that was refused
-    // upstream never gets here, so it leaves the resume armed.
-    //
-    // Two senders are exempt. A scheduled wake must not cancel itself — it IS
-    // the fired resume. And Resume now already cancelled the row and waited for
-    // it: sweeping again here moves the cancel epoch it captured before
-    // dispatching, which would make its own failure path (restore the streak,
-    // re-arm the row, republish the state) read as "someone newer took over"
-    // and leave the chat with a live limit, no state and no schedule.
-    if (!metadata?.scheduledWake) {
-      if (metadata?.usageLimitResume !== "manual") {
-        void autoResume.cancelForSession(sessionId, "user_message");
-      }
-      // Typing into a chat also cancels a pending update resume, even when the
-      // send is a manual usage-limit resume: the update row has no cancel epoch
-      // to protect and would otherwise add a second continuation prompt.
-      void cancelPendingUpdateResume(sessionId);
-    }
+    // upstream never gets here, so it leaves the resume armed. Which messages
+    // cancel it: `cancelResumesForDispatchedMessage`.
+    cancelResumesForDispatchedMessage(sessionId, metadata);
     recordLinearIssueContextForLane(managed, contextAttachments);
     recordGitHubIssueContextForLane(managed, contextAttachments);
     recordJiraIssueContextForLane(managed, contextAttachments);

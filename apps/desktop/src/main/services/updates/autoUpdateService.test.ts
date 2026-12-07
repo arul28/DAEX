@@ -3921,7 +3921,7 @@ describe("track switch guard", () => {
 // below finishes only once a timer on the main event loop releases it, so a
 // blocked main thread makes it give up and the install fail.
 describe.skipIf(process.platform === "win32")("background .deb install", () => {
-  type Tools = { dpkg: string; "apt-get": string };
+  type Tools = { dpkg: string; "apt-get": string; pkexec?: string };
   const tempDirs: string[] = [];
 
   function makeTempDir(prefix: string): string {
@@ -4043,6 +4043,29 @@ describe.skipIf(process.platform === "win32")("background .deb install", () => {
         await expect(result).rejects.toThrow(/exited with code 1/);
       }
       expect(fs.readFileSync(aptRuns, "utf8").trim()).toBe("install -f -y");
+      expect(app.relaunch).not.toHaveBeenCalled();
+    } finally {
+      autoUpdate.dispose();
+    }
+  });
+
+  it("stops without the apt-get fallback when the password prompt is dismissed", async () => {
+    const dir = makeTempDir("ade-deb-signal-");
+    const aptRuns = path.join(dir, "apt-runs");
+    const { app, service, autoUpdate } = setup({
+      // pkexec exits 126 when the polkit prompt is dismissed; dpkg never runs.
+      pkexec: [
+        'case "$*" in *dpkg*) echo "Request dismissed" >&2; exit 126 ;; esac',
+        '[ "$1" = --disable-internal-agent ] && shift',
+        'exec "$@"',
+      ].join("\n"),
+      dpkg: "exit 0",
+      "apt-get": `echo "$@" >> '${aptRuns}'\nexit 0`,
+    });
+
+    try {
+      await expect(service.installDebInBackground()).rejects.toThrow(/code 126: Request dismissed/);
+      expect(fs.existsSync(aptRuns)).toBe(false);
       expect(app.relaunch).not.toHaveBeenCalled();
     } finally {
       autoUpdate.dispose();

@@ -1,5 +1,5 @@
 import type { KeybindingDefinition, KeybindingsSnapshot } from "../../shared/types";
-import { clientKeybindingDefault, KEYBINDING_UNASSIGNED } from "../../shared/keybindings";
+import { clientKeybindingDefault, KEYBINDING_DEFINITIONS, KEYBINDING_UNASSIGNED } from "../../shared/keybindings";
 import type { KeyboardPlatform } from "../../shared/keybindingEditor";
 import { acceleratorChord } from "../../shared/globalAccelerator";
 import { isMacPlatform, modifierKeyLabel } from "./platform";
@@ -162,6 +162,19 @@ export function getEffectiveBinding(
   // Invalid/empty binding: fall back to default.
   const defBinding = (defaultBinding ?? fallback).trim() || fallback;
   return parseBinding(defBinding).length > 0 ? defBinding : fallback;
+}
+
+/** The chord an open find bar steps on: `find.next` / `find.prev` (⌘G / ⇧⌘G by default). */
+export function findStepBinding(snapshot: KeybindingsSnapshot | null, id: "find.next" | "find.prev"): string {
+  const fallback = KEYBINDING_DEFINITIONS.find((definition) => definition.id === id)?.defaultBinding ?? "";
+  return getEffectiveBinding(snapshot, id, fallback);
+}
+
+/** 1 / -1 when `event` is the find bar's next / previous match shortcut, else null. */
+export function findStepFromEvent(event: KeyboardEvent, snapshot: KeybindingsSnapshot | null): 1 | -1 | null {
+  if (eventMatchesBinding(event, findStepBinding(snapshot, "find.next"))) return 1;
+  if (eventMatchesBinding(event, findStepBinding(snapshot, "find.prev"))) return -1;
+  return null;
 }
 
 /** A resolved combo, platform modifiers already applied (`Mod` → ⌘ or Ctrl). */

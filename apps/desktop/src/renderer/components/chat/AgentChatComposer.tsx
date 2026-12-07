@@ -305,6 +305,7 @@ import { PaneTooltip } from "../ui/PaneTooltip";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { ViewportOverlayPortal } from "../ui/ViewportOverlayHost";
 import { VoiceDictationButton } from "./VoiceDictationButton";
+import { globalVoiceRecorder } from "../../services/globalVoiceRecorder";
 import { CodexVoiceBar, CodexVoiceButton, useCodexVoice } from "./CodexVoice";
 import { useProviderAuthStatus } from "../shared/ModelPicker/useProviderAuthStatus";
 import { ProviderLogo, DevinLogo } from "../shared/ProviderLogos";
@@ -7763,10 +7764,44 @@ function AgentChatComposerImpl({
     if (event.key !== "Enter" || event.shiftKey) return;
     // Enter that confirms an IME candidate is part of typing, not a send.
     if (imeComposingRef.current) return;
+    // The Enter that finished a recording, still held: its repeats are neither
+    // a send nor a queued send, whatever phase the recorder has reached. The
+    // next fresh press is.
+    if (enterFinishedDictationRef.current) {
+      if (event.repeat) {
+        event.preventDefault();
+        return;
+      }
+      enterFinishedDictationRef.current = false;
+    }
+    // Voice input is transcribed only when it finishes, so a send while it
+    // records would go out without the words just spoken. Enter there finishes
+    // the recording into this box and sends nothing, whatever the send key; a
+    // second Enter sends.
+    const dictationPhase = rootAppStoreApi.getState().dictationPhase;
+    if (dictationPhase === "recording" && !event.altKey && !event.repeat) {
+      event.preventDefault();
+      enterFinishedDictationRef.current = true;
+      registerAsDictationTarget();
+      void globalVoiceRecorder.finish();
+      return;
+    }
     const commandEnter = commandModified;
     const shouldSend = sendOnEnter ? !commandEnter : commandEnter;
     if (!shouldSend) return;
     event.preventDefault();
+    // Still transcribing: the send waits for the transcript to land.
+    if (dictationPhase === "transcribing") {
+      if (event.repeat) return;
+      // The transcript lands where the person pressed Enter.
+      registerAsDictationTarget();
+      sendAfterDictationRef.current = { sessionId: sessionId ?? null, inserted: false };
+      return;
+    }
+    sendFromEnter();
+  };
+
+  const sendFromEnter = () => {
     // During a Claude or Cursor turn, Enter follows the delivery mode selected
     // from the split send button. Other providers keep queue-on-Enter.
     if (turnActive && activeTurnSendMenuEnabled) {
@@ -8636,6 +8671,27 @@ function AgentChatComposerImpl({
     if (draftInlineSteerHandler) draftInlineSteerHandler();
     else submitComposerDraft();
   }, [draftInlineSteerHandler, effectiveActiveTurnSendMode, onSendSteerInterrupt, submitComposerDraft]);
+
+  // An Enter pressed while voice input was still transcribing sends once the
+  // transcript is in this box: the recorder inserts it, says so, and goes idle
+  // in the same tick, so the render that sees `idle` already holds the new
+  // draft. Nothing is sent when no text landed here (a cancel, an error, a
+  // transcript that cleaned to nothing, another composer took it) or the box
+  // now shows another chat; the person sees the box and decides.
+  const sendAfterDictationRef = useRef<{ sessionId: string | null; inserted: boolean } | null>(null);
+  const enterFinishedDictationRef = useRef(false);
+  const dictationPhaseNow = useRootAppStore((state) => state.dictationPhase);
+  const sendFromEnterLatest = useLatestCallback(sendFromEnter);
+  useEffect(() => globalVoiceRecorder.onTranscriptInserted((targetId) => {
+    const pending = sendAfterDictationRef.current;
+    if (pending && targetId === dictationTargetId) pending.inserted = true;
+  }), [dictationTargetId]);
+  useEffect(() => {
+    const pending = sendAfterDictationRef.current;
+    if (dictationPhaseNow !== "idle" || !pending) return;
+    sendAfterDictationRef.current = null;
+    if (pending.inserted && pending.sessionId === (sessionId ?? null)) sendFromEnterLatest();
+  }, [dictationPhaseNow, sendFromEnterLatest, sessionId]);
 
   /**
    * The request behind `askQuestionActive`, narrowed for the card. There is

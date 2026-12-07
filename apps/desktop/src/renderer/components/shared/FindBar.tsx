@@ -11,6 +11,13 @@ import type { MutableRefObject } from "react";
 import { CaretDown, CaretUp, MagnifyingGlass, X } from "@phosphor-icons/react";
 import { cn } from "../ui/cn";
 import { isImeComposing } from "../../lib/imeComposition";
+import { bindingChipLabel, findStepBinding, findStepFromEvent } from "../../lib/keybindings";
+import { useRootAppStore } from "../../state/appStore";
+
+function stepTitle(label: string, enterKeys: string, binding: string): string {
+  const chip = bindingChipLabel(binding);
+  return `${label} (${enterKeys}${chip ? ` or ${chip}` : ""})`;
+}
 
 type FindFieldProps = {
   inputRef: MutableRefObject<HTMLInputElement | null>;
@@ -43,6 +50,7 @@ export function FindField({
   inputClassName,
   buttonClassName,
 }: FindFieldProps) {
+  const keybindings = useRootAppStore((state) => state.keybindings);
   return (
     <>
       <MagnifyingGlass size={13} className="shrink-0 text-muted-fg/55" aria-hidden />
@@ -60,9 +68,19 @@ export function FindField({
           onClose();
         }}
         onKeyDown={(event) => {
-          if (event.key !== "Enter" || isImeComposing(event)) return;
+          if (isImeComposing(event)) return;
+          if (event.key === "Enter") {
+            event.preventDefault();
+            onStep(event.shiftKey ? -1 : 1);
+            return;
+          }
+          // The chat and diff bars also answer these from anywhere in their
+          // surface (`useFindSession`); the browser page's bar only here.
+          const step = findStepFromEvent(event.nativeEvent, keybindings);
+          if (step === null) return;
           event.preventDefault();
-          onStep(event.shiftKey ? -1 : 1);
+          event.stopPropagation();
+          if (canStep) onStep(step);
         }}
         placeholder={placeholder}
         aria-label={placeholder}
@@ -84,10 +102,10 @@ export function FindField({
       >
         {status}
       </span>
-      <button type="button" onClick={() => onStep(-1)} disabled={!canStep} title="Previous match (⇧↵)" aria-label="Previous match" className={buttonClassName}>
+      <button type="button" onClick={() => onStep(-1)} disabled={!canStep} title={stepTitle("Previous match", "⇧↵", findStepBinding(keybindings, "find.prev"))} aria-label="Previous match" className={buttonClassName}>
         <CaretUp size={12} />
       </button>
-      <button type="button" onClick={() => onStep(1)} disabled={!canStep} title="Next match (↵)" aria-label="Next match" className={buttonClassName}>
+      <button type="button" onClick={() => onStep(1)} disabled={!canStep} title={stepTitle("Next match", "↵", findStepBinding(keybindings, "find.next"))} aria-label="Next match" className={buttonClassName}>
         <CaretDown size={12} />
       </button>
       <button type="button" onClick={onClose} title="Close (Esc)" aria-label="Close find bar" className={buttonClassName}>

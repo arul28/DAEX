@@ -38,6 +38,7 @@ const TRANSCRIPTION_ERROR_PREFIXES: ReadonlyArray<readonly [string, GlobalVoiceR
 ];
 
 type ErrorListener = (error: GlobalVoiceRecorderError) => void;
+type InsertedListener = (targetId: string) => void;
 
 /**
  * Downsample mono Float32 PCM from `sourceRate` to 16 kHz and quantize to Int16.
@@ -90,6 +91,20 @@ class GlobalVoiceRecorder {
   /** Invalidates an optimistic start when Cancel fires before getUserMedia resolves. */
   private startGeneration = 0;
   private readonly errorListeners = new Set<ErrorListener>();
+  private readonly insertedListeners = new Set<InsertedListener>();
+
+  /**
+   * Fires once the cleaned transcript went into a composer, with that
+   * composer's target id, before the session returns to idle. Going idle alone
+   * does not mean text landed: a cancel, an error or a transcript that cleans
+   * to nothing ends the same way.
+   */
+  onTranscriptInserted(listener: InsertedListener): () => void {
+    this.insertedListeners.add(listener);
+    return () => {
+      this.insertedListeners.delete(listener);
+    };
+  }
 
   onError(listener: ErrorListener): () => void {
     this.errorListeners.add(listener);
@@ -285,10 +300,21 @@ class GlobalVoiceRecorder {
           } catch {
             // focus is best-effort
           }
+          let inserted = false;
           try {
             target.insertText(cleaned);
+            inserted = true;
           } catch {
             // Clipboard copy below is the recovery path when the live target fails.
+          }
+          if (inserted) {
+            for (const listener of this.insertedListeners) {
+              try {
+                listener(target.id);
+              } catch {
+                // a listener throwing must not stop the others or the reset below
+              }
+            }
           }
         }
         // Always copy to the clipboard as a recovery net (and the sole sink when

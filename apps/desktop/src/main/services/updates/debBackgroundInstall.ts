@@ -1,6 +1,30 @@
 import { spawn } from "node:child_process";
 
 /**
+ * A pkexec/sudo-wrapped install command that exited non-zero. Carries the exit
+ * code and stderr so the caller can tell a refused password prompt from a dpkg
+ * failure, and so the reason ("Request dismissed", "pkexec must be setuid
+ * root") reaches the log instead of a bare exit code.
+ */
+class DebInstallCommandError extends Error {
+  constructor(
+    readonly command: string,
+    readonly exitCode: number | null,
+    readonly stderr: string,
+  ) {
+    const detail = stderr.trim().slice(-2_000);
+    super(`Command ${command} exited with code ${exitCode}${detail ? `: ${detail}` : ""}`);
+    this.name = "DebInstallCommandError";
+  }
+}
+
+// dpkg itself exits 0-2. 126 is pkexec's "dismissed or not authorized", and
+// 126/127 are also the shell's "cannot run" / "not found": dpkg never ran.
+function failedBeforeDpkgRan(error: unknown): boolean {
+  return error instanceof DebInstallCommandError && (error.exitCode === 126 || error.exitCode === 127);
+}
+
+/**
  * Installs a downloaded Linux .deb without blocking the main thread.
  *
  * electron-updater's `DebUpdater` runs pkexec/sudo and dpkg through
@@ -56,7 +80,9 @@ export function attachBackgroundDebInstallIfDebUpdater(updater: object): void {
  * Asks electron-updater for the exact command it would run (package manager,
  * pkexec/sudo choice, quoting, environment) and runs it with an async `spawn`
  * instead, keeping its `apt-get install -f -y` fallback when
- * dpkg fails. After a successful install, `doInstall` only relaunches, so the
+ * dpkg fails. A dismissed or refused pkexec prompt (exit 126) is not a dpkg
+ * failure: it stops the install, so the person is not asked twice and the app
+ * is not relaunched on the old version. After a successful install, `doInstall` only relaunches, so the
  * normal `quitAndInstall` quits as usual (`before-quit-for-update` included).
  * Ported from T3 Code (pingdotgg/t3code#46949).
  */
@@ -104,7 +130,7 @@ export function attachBackgroundDebInstall(updater: DebUpdaterInternals, DebUpda
           return;
         }
         updater._logger.error(stderr);
-        reject(new Error(`Command ${cmd} exited with code ${status}`));
+        reject(new DebInstallCommandError(cmd, status, stderr));
       });
     });
   };
@@ -136,7 +162,7 @@ export function attachBackgroundDebInstall(updater: DebUpdaterInternals, DebUpda
     updater.quitAndInstallCalled = true;
     try {
       await runWithSudo(command).catch((error: unknown) => {
-        if (command[0] !== "dpkg") throw error;
+        if (command[0] !== "dpkg" || failedBeforeDpkgRan(error)) throw error;
         updater._logger.warn(error instanceof Error ? error.message : String(error));
         updater._logger.warn("dpkg installation failed, trying to fix broken dependencies with apt-get");
         return runWithSudo(["apt-get", "install", "-f", "-y"]);
