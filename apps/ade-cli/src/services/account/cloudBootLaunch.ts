@@ -830,7 +830,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
 
   const after = readState(deps.stateFile, logger);
   if (after?.launchId === launchId && after.phase === "handed_off" && after.projectId) {
-    const followedPhase = await follow(deps, after.projectId, report, after.reported ?? "");
+    const followed = await follow(deps, after.projectId, report, after.reported ?? "");
     // The lane is set up and its chat started, so the fill never slows the first turn's setup.
     if (setUpRoot) {
       try {
@@ -839,9 +839,11 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
         logger.warn("cloud_boot_launch.clone_history_fill_failed", { launchId, error: errorText(error) });
       }
     }
-    // Only refresh after a completed launch (never after a failed/cancelled setup with broken node_modules).
+    // Only refresh after a completed launch whose environment stage settled cleanly
+    // (never after a failed/cancelled setup or a `Start now` / `phase: "background"` warning with broken node_modules).
     if (
-      followedPhase === "completed"
+      followed.phase === "completed"
+      && followed.environmentClean
       && snapshotDelta?.ok
       && launchRepoOrigin
       && (snapshotDelta.lockfileChanged || snapshotDelta.commitsBehind >= SNAPSHOT_REFRESH_COMMIT_DRIFT)
@@ -1075,6 +1077,14 @@ async function deliverOwedMessages(deps: CloudBootLaunchDeps, projectId: string,
   return true;
 }
 
+/** True when the environment stage (if present) finished cleanly so snapshot refresh is safe. */
+function isEnvironmentCleanForSnapshot(stages: ReadonlyArray<{ id: string; status: string }>): boolean {
+  const envStage = stages.find((stage) => stage.id === "environment");
+  return !envStage || envStage.status === "done" || envStage.status === "skipped";
+}
+
+type FollowOutcome = { phase: ChatLaunchPhase | null; environmentClean: boolean };
+
 /**
  * Reports the brain's own launch until it ends: a write when a stage's status
  * (or a running stage's detail) changes or the launch ends, never on a timer,
@@ -1088,7 +1098,7 @@ async function follow(
   projectId: string,
   report: ReportStages,
   reported: string,
-): Promise<ChatLaunchPhase | null> {
+): Promise<FollowOutcome> {
   const { launchId, logger } = deps;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const launches = await deps.launches(projectId);
@@ -1198,6 +1208,7 @@ async function follow(
       timer.unref?.();
     });
   };
+  let continueFailed = false;
   const send = async (snapshot: ChatLaunchSnapshot): Promise<boolean> => {
     const stages = stagesOf(snapshot);
     if (snapshot.phase === "completed" && pendingContinue) {
@@ -1205,6 +1216,7 @@ async function follow(
       if (failure) {
         // The lane is there, but the chat isn't: the launch failed, and the person sends again.
         pendingContinue = null;
+        continueFailed = true;
         const update: CloudLaunchStagesUpdate = { state: "failed", stages, error: failure };
         const landed = await reportFinal(report, update, sleep);
         if (!landed) logger.warn("cloud_boot_launch.final_report_unsent", { launchId, phase: "continue_failed" });
@@ -1264,6 +1276,7 @@ async function follow(
     return true;
   };
   let finalPhase: ChatLaunchPhase | null = null;
+  let environmentClean = false;
   await new Promise<void>((resolve) => {
     let ended = false;
     let unsubscribe: (() => void) | null = null;
@@ -1291,7 +1304,8 @@ async function follow(
       queue = queue.then(() => send(snapshot)).then(
         (terminal) => {
           if (terminal && snapshot.phase !== "failed") {
-            finalPhase = snapshot.phase;
+            finalPhase = continueFailed ? "failed" : snapshot.phase;
+            environmentClean = !continueFailed && snapshot.phase === "completed" && isEnvironmentCleanForSnapshot(snapshot.stages);
             end();
           }
         },
@@ -1313,7 +1327,7 @@ async function follow(
       },
     );
   });
-  return finalPhase;
+  return { phase: finalPhase, environmentClean };
 }
 
 type HoldCloudWork = <T>(reason: string, ttlMs: number, run: () => Promise<T>) => Promise<T>;

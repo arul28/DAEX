@@ -1729,9 +1729,13 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   back on disk, in the main folder, the tracked files a lane setup reads from
   the project root (`materializePrimaryPaths` of `laneSetupPrimaryPaths`: env
   file sources and copied paths of every template and the lane env config; a
-  config with a compose file, a setup script file, or setup commands given the
-  main folder's path puts the whole repository back, since those read files no
-  config names). A lane on an existing branch gets that
+  config with a compose file, a setup script file resolved for the current
+  platform, or current-platform setup commands that read tracked files via
+  `PRIMARY_WORKTREE_PATH` puts the whole repository back, while other-OS
+  scripts and Darwin-guarded blocks on Linux are ignored and literal dependency
+  paths (`node_modules`, `.venv`, `Pods`, etc.) are checked individually against
+  the Git index so untracked caches stay lean while committed trees still
+  restore). A lane on an existing branch gets that
   branch fetched first (`fetchCloneBranch`). A lane that starts from the
   default branch right after this boot cloned it skips the launch's Fetch
   stage (`ChatLaunchArgs.startFetched`, first attempt only); any other start,
@@ -2514,7 +2518,9 @@ migration `0106_cloud_repo_snapshots.sql`):
   server-generated template names (`ade-rs-<hash>`). Clients never supply a
   snapshot/template name on `POST /cloud/launches` or `POST /cloud/instances`.
 - **Zero-disruption background pipeline (`cloud_jobs`, `kind = "repo_snapshot"`):**
-  After an eligible cold Linux launch finishes (`state: "done"`), the server forks
+  After an eligible cold Linux launch finishes (`state: "done"`) with a clean
+  `environment` stage (never while background/`Start now` setup is still running
+  or after it ends in a `warning` / failure), the server forks
   the live computer, pauses the fork's brain under `$ADE_HOME/brain.snapshot-hold`
   (never auto-deleted by `brain.paused`'s 120-minute timer; cleared once on a fresh
   container/VM boot by `ade-entrypoint.sh`), runs an allow-list scrub that strips

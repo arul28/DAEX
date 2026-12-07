@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import type { CloudLaunchStagesUpdate } from "../../../../account-directory/src/cloud/contract";
+import type { ChatLaunchEvent } from "../../../../desktop/src/shared/types";
 import { runCloudBootLaunch, takeCloudLaunch, type CloudBootLaunchDeps } from "./cloudBootLaunch";
 
 const logger = { info: () => {}, warn: () => {} };
@@ -420,5 +421,198 @@ describe("runCloudBootLaunch: a join that needs a person's approval", () => {
     expect(approvalCodes).toHaveLength(1);
     expect(claimed.has(approvalCodes[0])).toBe(false);
     expect(signedIn).toBe(true);
+  });
+});
+
+/**
+ * Snapshot enqueue & refresh timing when `phase: "background"` or `Start now`
+ * starts the agent while environment setup is still installing dependencies:
+ * - While `environment` is still `running`, the computer reports `state: "running"`
+ *   (never `"done"`), so the server never snapshots mid-`npm ci`.
+ * - Once `environment` completes cleanly, it reports `state: "done"` and triggers
+ *   warm-snapshot refresh if drifted.
+ * - If background/`Start now` setup fails (`environment: "warning"`), it still
+ *   finishes the launch (`state: "done"` with the warning stage) and skips
+ *   `refreshRepoSnapshot` so broken `node_modules` never overwrite a warm snapshot.
+ */
+describe("runCloudBootLaunch: background setup and snapshot timing", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-boot-bg-snap-"));
+  });
+  afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const makeRequest = () => ({
+    launchId: LAUNCH,
+    kind: "chat" as const,
+    sizeId: "medium" as const,
+    project: { origin: "github.com/acme/app" },
+    lane: { id: "lane-cloud-1", name: "Fix it", autoName: true },
+    chat: { provider: "claude", modelId: "anthropic/claude-sonnet-5", permissions: "full-auto", prompt: "Fix it", messageId: "msg_0123456789abcdef01234567" },
+  });
+
+  const baseSnapshot = (overrides: Record<string, unknown>) => ({
+    launchId: LAUNCH,
+    kind: "chat",
+    phase: "running",
+    laneId: "lane-cloud-1",
+    laneName: "Fix it",
+    sessionId: LAUNCH,
+    sessionCreated: true,
+    agentStarted: true,
+    laneCreated: true,
+    stages: [
+      { id: "checkout", status: "done", detail: null, error: null },
+      { id: "environment", status: "running", detail: "Installing deps", error: null },
+      { id: "agent", status: "done", detail: null, error: null },
+    ],
+    error: null,
+    ...overrides,
+  });
+
+  it("waits to report state=done until background environment setup finishes cleanly, then refreshes a drifted snapshot", async () => {
+    const reports: CloudLaunchStagesUpdate[] = [];
+    const refreshes: Array<Record<string, unknown>> = [];
+    const listeners = new Set<(event: ChatLaunchEvent) => void>();
+    let onRunningReported!: () => void;
+    const runningReported = new Promise<void>((resolve) => { onRunningReported = resolve; });
+    const runningSnap = baseSnapshot({ phase: "running" });
+
+    const api = {
+      launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request: makeRequest(), stages: [] }),
+      reportLaunchStages: async (_id: string, update: CloudLaunchStagesUpdate) => {
+        reports.push(update);
+        if (update.state === "running") onRunningReported();
+        return {};
+      },
+      refreshRepoSnapshot: async (body: Record<string, unknown>) => {
+        refreshes.push(body);
+        return { queued: true };
+      },
+    } as unknown as CloudApiClient;
+
+    const runPromise = runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: null,
+      instanceId: "bgclean12345",
+      stateFile: path.join(dir, "cloud-launch.json"),
+      logger,
+      api: () => api,
+      account: {
+        isSignedIn: () => true,
+        startDeviceLogin: async () => { throw new Error("already signed in"); },
+        pollDeviceLogin: async () => { throw new Error("already signed in"); },
+      },
+      approveHeadless: null,
+      setUpProject: async () => ({
+        projectId: "project-1",
+        rootPath: dir,
+        snapshotSync: {
+          ok: true,
+          defaultBranch: "main",
+          commitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          lockfileFingerprint: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          commitsBehind: 2,
+          lockfileChanged: true,
+          leanPrimary: true,
+        },
+      }),
+      launches: async () => ({
+        start: async () => runningSnap as never,
+        get: async () => runningSnap as never,
+        subscribe: (cb) => {
+          listeners.add(cb);
+          return () => { listeners.delete(cb); };
+        },
+      }),
+      sleep: async () => {},
+    } satisfies CloudBootLaunchDeps);
+
+    await runningReported;
+    expect(reports.map((r) => r.state)).toEqual(["joined", "running"]);
+    expect(refreshes).toHaveLength(0);
+
+    // Background setup finishes cleanly -> launch transitions to completed -> reports state=done and refreshes snapshot.
+    const completedEvent = {
+      type: "launch-updated",
+      launch: baseSnapshot({
+        phase: "completed",
+        stages: [
+          { id: "checkout", status: "done", detail: null, error: null },
+          { id: "environment", status: "done", detail: null, error: null },
+          { id: "agent", status: "done", detail: null, error: null },
+        ],
+      }),
+    } as unknown as ChatLaunchEvent;
+    for (const listener of listeners) listener(completedEvent);
+
+    await runPromise;
+    expect(reports.map((r) => r.state)).toEqual(["joined", "running", "done"]);
+    expect(reports.at(-1)?.stages?.find((s) => s.id === "environment")?.status).toBe("done");
+    expect(refreshes).toHaveLength(1);
+    expect(refreshes[0]).toMatchObject({ instanceId: "bgclean12345", repoOrigin: "github.com/acme/app", lockfileChanged: true });
+  });
+
+  it("skips refreshRepoSnapshot when background/Start-now environment setup ends with a warning", async () => {
+    const reports: CloudLaunchStagesUpdate[] = [];
+    const refreshes: Array<Record<string, unknown>> = [];
+    const warningSnap = baseSnapshot({
+      phase: "completed",
+      stages: [
+        { id: "checkout", status: "done", detail: null, error: null },
+        { id: "environment", status: "warning", detail: "npm ci exited with code 1", error: "npm ci exited with code 1" },
+        { id: "agent", status: "done", detail: null, error: null },
+      ],
+    });
+
+    const api = {
+      launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request: makeRequest(), stages: [] }),
+      reportLaunchStages: async (_id: string, update: CloudLaunchStagesUpdate) => {
+        reports.push(update);
+        return {};
+      },
+      refreshRepoSnapshot: async (body: Record<string, unknown>) => {
+        refreshes.push(body);
+        return { queued: true };
+      },
+    } as unknown as CloudApiClient;
+
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: null,
+      instanceId: "bgwarn123456",
+      stateFile: path.join(dir, "cloud-launch.json"),
+      logger,
+      api: () => api,
+      account: {
+        isSignedIn: () => true,
+        startDeviceLogin: async () => { throw new Error("already signed in"); },
+        pollDeviceLogin: async () => { throw new Error("already signed in"); },
+      },
+      approveHeadless: null,
+      setUpProject: async () => ({
+        projectId: "project-1",
+        rootPath: dir,
+        snapshotSync: {
+          ok: true,
+          defaultBranch: "main",
+          commitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          lockfileFingerprint: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          commitsBehind: 2,
+          lockfileChanged: true,
+          leanPrimary: true,
+        },
+      }),
+      launches: async () => ({
+        start: async () => warningSnap as never,
+        get: async () => warningSnap as never,
+        subscribe: () => () => {},
+      }),
+      sleep: async () => {},
+    } satisfies CloudBootLaunchDeps);
+
+    expect(reports.map((r) => r.state)).toEqual(["joined", "done"]);
+    expect(reports.at(-1)?.stages?.find((s) => s.id === "environment")?.status).toBe("warning");
+    expect(refreshes).toHaveLength(0);
   });
 });

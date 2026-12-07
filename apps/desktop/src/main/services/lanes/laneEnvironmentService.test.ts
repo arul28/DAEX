@@ -3,7 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LaneEnvInitEvent, LaneEnvInitProgress, LaneSummary } from "../../../shared/types";
-import { createLaneEnvironmentService } from "./laneEnvironmentService";
+import { createLaneEnvironmentService, lowerSetupChildPriority } from "./laneEnvironmentService";
+import { laneSetupGroupConcurrency } from "./laneSetupSteps";
 
 // Real `/bin/sh` commands: the contracts here are process lifecycle (groups,
 // detach, teardown kills), which a mocked spawn would only echo back.
@@ -146,5 +147,61 @@ describePosix("laneEnvironmentService setup steps", () => {
     const dayAgo = new Date(Date.now() - 25 * 60 * 60_000);
     fs.utimesSync(file, dayAgo, dayAgo);
     expect(f.make().getProgress(LANE_ID)!.overallStatus).toBe("failed");
+  });
+
+  it("lowers OS scheduling priority for setup children and their grandchildren without breaking exit codes", async () => {
+    const f = fixture();
+    const service = f.make();
+    const progress = await service.initLaneEnvironment(f.lane, {
+      setupScript: {
+        steps: [
+          {
+            id: "prio",
+            phase: "background",
+            commands: [
+              // Record both the shell's nice value and a forked grandchild's nice value.
+              "ps -o nice= -p $$ > nice.txt; /bin/sh -c 'ps -o nice= -p $$' >> nice.txt",
+            ],
+          },
+        ],
+      },
+    }, {});
+    expect(progress.overallStatus).toBe("completed");
+    const values = fs.readFileSync(path.join(f.worktreePath, "nice.txt"), "utf8")
+      .trim()
+      .split(/\s+/)
+      .map((entry) => Number.parseInt(entry, 10));
+    expect(values).toHaveLength(2);
+    // Child and grandchild both inherit lowered niceness (>= 10, unless the host itself already runs at higher nice).
+    for (const nice of values) {
+      expect(Number.isFinite(nice)).toBe(true);
+      expect(nice).toBeGreaterThanOrEqual(10);
+    }
+  });
+});
+
+describe("lane setup CPU throttling", () => {
+  it("applies PRIORITY_BELOW_NORMAL best-effort and swallows sandbox/exited-pid errors", () => {
+    const calls: Array<{ pid: number; priority: number }> = [];
+    lowerSetupChildPriority(undefined, (pid, priority) => { calls.push({ pid, priority }); });
+    expect(calls).toEqual([]);
+
+    lowerSetupChildPriority(4242, (pid, priority) => { calls.push({ pid, priority }); });
+    expect(calls).toEqual([{ pid: 4242, priority: os.constants.priority.PRIORITY_BELOW_NORMAL }]);
+
+    expect(() => lowerSetupChildPriority(4242, () => {
+      throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+    })).not.toThrow();
+  });
+
+  it("caps parallel group concurrency for background setup on DAEX Cloud computers", () => {
+    // Cloud background: 1 on 2-CPU Small, capped at 2 on 4-CPU Medium and larger hosts.
+    expect(laneSetupGroupConcurrency(2, { phase: "background", isCloud: true })).toBe(1);
+    expect(laneSetupGroupConcurrency(4, { phase: "background", isCloud: true })).toBe(2);
+    expect(laneSetupGroupConcurrency(8, { phase: "background", isCloud: true })).toBe(2);
+    // Desktop / non-cloud keeps existing floor-2..cap-4 concurrency.
+    expect(laneSetupGroupConcurrency(2, { phase: "background", isCloud: false })).toBe(2);
+    expect(laneSetupGroupConcurrency(8, { phase: "background", isCloud: false })).toBe(4);
+    expect(laneSetupGroupConcurrency(8, { phase: "blocking", isCloud: true })).toBe(4);
   });
 });

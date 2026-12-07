@@ -3567,6 +3567,54 @@ describe("ADE Cloud server launcher", () => {
     expect(listed.messages.map((message) => [message.messageId, message.state])).toEqual([[expect.any(String), "delivered"], ["m2", "delivered"]]);
   });
 
+  it("enqueues a repo snapshot only after background environment setup finishes cleanly, never mid-setup or after an environment warning", async () => {
+    harness.insert("cloud_settings", { key: "template_version_stable", value: "ade@170", updated_at: NOW });
+    const WARN_LAUNCH = "0b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a99";
+    // Launch 1: background setup runs while agent already started, then finishes cleanly.
+    expect((await harness.send(OWNER, "POST", "/cloud/launches", launchBody)).status).toBe(201);
+    expect((await harness.send(OWNER, "PUT", `/cloud/launches/${LAUNCH}/stages`, {
+      state: "running",
+      sessionId: "chat-clean",
+      stages: [
+        { id: "checkout", status: "done" },
+        { id: "environment", status: "running", detail: "Installing deps" },
+        { id: "agent", status: "done" },
+      ],
+    })).status).toBe(200);
+    expect(harness.rows("select id from cloud_repo_snapshots")).toHaveLength(0);
+
+    // Launch 2: background / Start now setup fails -> lands as environment=warning with state=done -> MUST NOT enqueue a broken snapshot.
+    expect((await harness.send(OWNER, "POST", "/cloud/launches", {
+      ...launchBody,
+      launchId: WARN_LAUNCH,
+      lane: { id: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c99", name: "Broken setup" },
+    })).status).toBe(201);
+    expect((await harness.send(OWNER, "PUT", `/cloud/launches/${WARN_LAUNCH}/stages`, {
+      state: "done",
+      sessionId: "chat-warn",
+      stages: [
+        { id: "checkout", status: "done" },
+        { id: "environment", status: "warning", error: "npm ci exited with code 1" },
+        { id: "agent", status: "done" },
+      ],
+    })).status).toBe(200);
+    expect(harness.rows("select id from cloud_repo_snapshots")).toHaveLength(0);
+
+    // Launch 1 finishes background setup cleanly -> state=done with environment=done -> enqueues snapshot now!
+    expect((await harness.send(OWNER, "PUT", `/cloud/launches/${LAUNCH}/stages`, {
+      state: "done",
+      sessionId: "chat-clean",
+      stages: [
+        { id: "checkout", status: "done" },
+        { id: "environment", status: "done" },
+        { id: "agent", status: "done" },
+      ],
+    })).status).toBe(200);
+    expect(harness.rows("select id, repo_key from cloud_repo_snapshots")).toEqual([
+      { id: expect.any(String), repo_key: "github.com/acme/widgets" },
+    ]);
+  });
+
   it("the follow-ups queued before the chat existed join the new chat's own queue once its computer has its key: the chat shows each one as the launch sends it, a failed one with its reason", async () => {
     harness.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 4).toString("base64");
     const messages = `/cloud/launches/${LAUNCH}/messages`;

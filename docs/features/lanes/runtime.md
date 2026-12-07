@@ -76,8 +76,11 @@ the OAuth callback URL all live on the remote host.
 
 Every **blocking** step runs before any **background** step (below). Steps
 next to each other with the same `group` run together, at most
-`laneSetupGroupConcurrency()` at once (`min(4, max(2, floor(cpus/2)))`, each
-command still under the memory guard); a group's steps all finish, then the
+`laneSetupGroupConcurrency()` at once (`min(4, max(2, floor(cpus/2)))`, capped to
+`min(2, max(1, floor(cpus/2)))` for background groups on DAEX Cloud computers;
+install and setup commands also run at below-normal OS scheduling priority so
+they never starve the brain or `sync_tunnel`, and each command stays under the
+memory guard); a group's steps all finish, then the
 run stops at the first failed group. Everything else runs one after another.
 `copy-paths` and `mount-points` copy off the event loop
 (`secureCopyPathIntoRoot`, async, `COPYFILE_FICLONE`: an APFS/Btrfs clone,

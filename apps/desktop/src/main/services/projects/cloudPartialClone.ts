@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { CLOUD_SNAPSHOT_ENV, SNAPSHOT_LOCKFILE_NAMES } from "../../../../../account-directory/src/cloud/contract";
 import type { LaneEnvInitConfig } from "../../../shared/types/config";
+import { resolveSetupScriptConfig } from "../lanes/setupScriptConfig";
 import { gitCommandError, resolveGitExecutable, runGit } from "../git/git";
 import { GIT_HEADLESS_PROMPT_ENV, GIT_NO_LAZY_FETCH_ENV } from "../git/gitReadEnv";
 import { runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
@@ -309,15 +310,110 @@ export async function fetchCloneBranch(rootPath: string, branch: string, logger:
 }
 
 /**
+ * Dependency/cache directories that are normally untracked. Literal paths under
+ * `$PRIMARY_WORKTREE_PATH` targeting these (including `Pods`) are passed through
+ * to `materializePrimaryPaths`, which checks the Git index so untracked folders
+ * materialize 0 files while committed ones (e.g. a committed `Pods/` tree) are
+ * still restored on disk.
+ */
+const DYNAMIC_UNTRACKED_DEP_DIRS = new Set([
+  "node_modules",
+  ".venv",
+  "venv",
+  ".gradle",
+  ".pnpm-store",
+  ".turbo",
+  ".next",
+  "DerivedData",
+]);
+
+const LITERAL_DEP_DIRS = new Set([...DYNAMIC_UNTRACKED_DEP_DIRS, "Pods"]);
+
+const SHELL_PATH_META_RE = /[$`*?[\]{}]/;
+
+/**
+ * Strips a leading Darwin-only shell guard when running on a non-macOS host so
+ * a cross-platform `unixCommands` entry (e.g. `if [ "$(uname -s)" = "Darwin" ]; then cp -cR "$PRIMARY_WORKTREE_PATH/..." .; fi`)
+ * does not trigger full primary materialization on Linux. Returns null if the
+ * entire command is Darwin-only, or the remaining unguarded portion to inspect.
+ */
+function stripNonDarwinGuardedPrefix(command: string, platform: NodeJS.Platform): string | null {
+  if (platform === "darwin") return command;
+  const trimmed = command.trim();
+  const ifGuard = /^if\s+\[\s*(?:\[\s*)?["']?\$\(\s*uname(?:\s+-s)?\s*\)["']?\s*==?\s*["']?Darwin["']?\s*\](?:\s*\])?\s*(?:;\s*|\r?\n\s*)then\b([\s\S]*?)\bfi\b([\s\S]*)$/.exec(trimmed);
+  if (ifGuard) {
+    const body = ifGuard[1]!;
+    if (!/\b(?:else|elif|if)\b/.test(body)) {
+      const rest = ifGuard[2]!.trim();
+      return rest.length > 0 ? rest : null;
+    }
+  }
+  const andGuard = /^\[\s*(?:\[\s*)?["']?\$\(\s*uname(?:\s+-s)?\s*\)["']?\s*==?\s*["']?Darwin["']?\s*\](?:\s*\])?\s*&&([\s\S]+)$/.exec(trimmed);
+  if (andGuard) {
+    const body = andGuard[1]!;
+    const sepIndex = body.search(/;|\r?\n|\|\|/);
+    if (sepIndex < 0) return null;
+    return body.slice(sepIndex).trim() || null;
+  }
+  return command;
+}
+
+/**
+ * Primary-checkout paths a setup command on `platform` may read via
+ * `$PRIMARY_WORKTREE_PATH`. Returns `"all"` (materialize `.`) whenever a
+ * reference is bare, traverses `..`, or points outside a known dependency
+ * folder; returns specific literal dep paths (verified against the Git index
+ * by `materializePrimaryPaths`) so untracked caches cost 0 checkouts while
+ * committed dependency trees (such as a committed `Pods/` folder) are still
+ * restored.
+ */
+function commandPrimaryPaths(command: string, platform: NodeJS.Platform): "all" | string[] {
+  const effective = stripNonDarwinGuardedPrefix(command, platform);
+  if (!effective) return [];
+  const literalPaths: string[] = [];
+  for (const match of effective.matchAll(/\bPRIMARY_WORKTREE_PATH\b/g)) {
+    const start = match.index ?? 0;
+    let end = start + match[0].length;
+    const before = effective.slice(0, start);
+    if (/\$\{(?:env:)?$/.test(before) && effective[end] === "}") {
+      end += 1;
+    } else if (before.endsWith("%") && effective[end] === "%") {
+      end += 1;
+    }
+    // Allow `"$PRIMARY_WORKTREE_PATH"/node_modules` (and PowerShell/cmd quoted forms) where the variable itself was double-quoted.
+    if (/(?:"\$(?:\{(?:env:)?|env:)?|"%)$/.test(before) && effective[end] === '"') {
+      end += 1;
+    }
+    const after = effective.slice(end);
+    const pathMatch = /^[/\\]([^\s"'`;|&<>)\r\n]+)/.exec(after);
+    if (!pathMatch) return "all";
+    const rel = pathMatch[1]!.replace(/\\/g, "/").replace(/\/+$/, "");
+    const segments = rel.split("/").filter(Boolean);
+    if (segments.length === 0 || segments.includes("..")) return "all";
+    if (!segments.some((segment) => LITERAL_DEP_DIRS.has(segment))) return "all";
+    if (SHELL_PATH_META_RE.test(rel)) {
+      if (!segments.some((segment) => DYNAMIC_UNTRACKED_DEP_DIRS.has(segment))) return "all";
+    } else {
+      literalPaths.push(rel);
+    }
+  }
+  return literalPaths;
+}
+
+/**
  * The project-root paths a lane setup reads (`laneEnvironmentService`): env
  * file sources and copied paths, for `materializePrimaryPaths`, from every
- * config that may run here. Some setups read files no config names, so a
- * config with one asks for the whole repository (`.`): a compose file (its
- * build contexts and env files sit beside it), a setup script file (it can
- * source the scripts beside it), and setup commands given the main folder's
- * path (`injectPrimaryPath`, `$PRIMARY_WORKTREE_PATH`).
+ * config that may run on `platform`. Some setups read files no config names,
+ * so a config with one asks for the whole repository (`.`): a compose file
+ * (its build contexts and env files sit beside it), a setup script file
+ * resolved for `platform` (it can source the scripts beside it), and setup
+ * commands on `platform` that actually read tracked files via
+ * `PRIMARY_WORKTREE_PATH` (`injectPrimaryPath: true`).
  */
-export function laneSetupPrimaryPaths(configs: ReadonlyArray<LaneEnvInitConfig | null | undefined>): string[] {
+export function laneSetupPrimaryPaths(
+  configs: ReadonlyArray<LaneEnvInitConfig | null | undefined>,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
   const paths: string[] = [];
   const add = (value: unknown) => {
     if (typeof value === "string" && value.trim()) paths.push(value.trim());
@@ -327,10 +423,18 @@ export function laneSetupPrimaryPaths(configs: ReadonlyArray<LaneEnvInitConfig |
     for (const file of config.envFiles ?? []) add(file?.source);
     for (const entry of config.copyPaths ?? []) add(entry?.source);
     if (typeof config.docker?.composePath === "string" && config.docker.composePath.trim()) return ["."];
-    const script = config.setupScript;
-    if (script?.injectPrimaryPath === true) return ["."];
-    if (script && (["scriptPath", "unixScriptPath", "macosScriptPath", "linuxScriptPath", "windowsScriptPath"] as const)
-      .some((key) => typeof script[key] === "string" && script[key]!.trim())) return ["."];
+    const resolved = resolveSetupScriptConfig(config.setupScript, platform);
+    if (!resolved) continue;
+    if (resolved.scriptPath) return ["."];
+    if (resolved.injectPrimaryPath) {
+      for (const step of resolved.steps) {
+        for (const command of step.commands) {
+          const needed = commandPrimaryPaths(command, platform);
+          if (needed === "all") return ["."];
+          for (const rel of needed) add(rel);
+        }
+      }
+    }
   }
   return [...new Set(paths)];
 }

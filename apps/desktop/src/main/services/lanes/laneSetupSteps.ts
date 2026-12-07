@@ -1,11 +1,24 @@
 import os from "node:os";
 import { stripAnsi } from "../../../shared/ansiStrip";
+import type { LaneSetupStepPhase } from "../../../shared/types";
 
-/** How many steps of one parallel group run at once: min(4, max(2, floor(cpus/2))). */
+/**
+ * How many steps of one parallel group run at once:
+ * - Default: `min(4, max(2, floor(cpus/2)))`.
+ * - Background groups on a DAEX Cloud computer: `min(2, max(1, floor(cpus/2)))`
+ *   so 2-CPU boxes run one heavy background step at a time and 4-CPU boxes run
+ *   at most two, leaving headroom for the brain, `sync_tunnel`, and the agent.
+ */
 export function laneSetupGroupConcurrency(
   cpuCount: number = typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length,
+  options: { phase?: LaneSetupStepPhase; isCloud?: boolean } = {},
 ): number {
-  return Math.min(4, Math.max(2, Math.floor(cpuCount / 2)));
+  const safeCpus = Number.isFinite(cpuCount) && cpuCount > 0 ? Math.floor(cpuCount) : 1;
+  const half = Math.floor(safeCpus / 2);
+  if (options.isCloud && options.phase === "background") {
+    return Math.min(2, Math.max(1, half));
+  }
+  return Math.min(4, Math.max(2, half));
 }
 
 /**
