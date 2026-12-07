@@ -8,12 +8,13 @@ import type { CtoSearchLinearIssuesResult, NormalizedLinearIssue, OpenProjectBin
  */
 
 function issue(id: string, stateType: string): NormalizedLinearIssue {
-  return {
+  const fixture: NormalizedLinearIssue = {
     id, identifier: id.toUpperCase(), title: id, description: "", url: null, projectId: "p-1", projectSlug: "p",
     teamId: "t-1", teamKey: "ADE", stateId: `s-${stateType}`, stateName: stateType, stateType, priority: 0,
     priorityLabel: "none", labels: [], assigneeId: null, assigneeName: null, ownerId: null, blockerIssueIds: [],
-    hasOpenBlockers: false, createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z",
-  } as NormalizedLinearIssue;
+    hasOpenBlockers: false, createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z", raw: {},
+  };
+  return fixture;
 }
 
 function page(issues: NormalizedLinearIssue[]): CtoSearchLinearIssuesResult {
