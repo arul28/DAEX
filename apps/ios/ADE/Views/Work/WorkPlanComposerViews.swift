@@ -481,7 +481,7 @@ private struct WorkApprovalCompactActionButton: View {
 }
 
 /// Expanded approval sheet: full request detail plus the three decision actions,
-/// including "Accept all for session" which doesn't fit the collapsed strip.
+/// including "Allow for this chat" which doesn't fit the collapsed strip.
 struct WorkApprovalDetailSheet: View {
   let approval: WorkPendingApprovalModel
   let busy: Bool
@@ -524,7 +524,7 @@ struct WorkApprovalDetailSheet: View {
             actionButton(title: "Accept", icon: "checkmark", tint: ADEColor.success, filled: true) {
               await onDecision(.accept)
             }
-            actionButton(title: "Accept all for session", icon: "checkmark.circle", tint: accent, filled: false) {
+            actionButton(title: "Allow for this chat", icon: "checkmark.circle", tint: accent, filled: false) {
               await onDecision(.acceptForSession)
             }
             actionButton(title: "Decline", icon: "xmark", tint: ADEColor.danger, filled: false) {

@@ -1372,6 +1372,25 @@ describe("permission option normalization", () => {
     expect(normalizePermissionOption({ optionId: "deny-always", name: "Never" }).kind).toBe("reject_always");
   });
 
+  // A decline picks the first reject option, so a misread label here turns a
+  // Decline into a permanent allow, or an Allow into a refusal.
+  it.each([
+    ["Allow and never ask again", "allow_always"],
+    ["Yes, and don't ask again", "allow_always"],
+    ["Allow for now", "allow_once"],
+    ["Another time", "reject_once"],
+    ["No", "reject_once"],
+    ["Don't allow", "reject_once"],
+    ["Never", "reject_always"],
+    ["Deny always", "reject_always"],
+  ])("reads %j by whole words, the first decision word first", (name, kind) => {
+    expect(normalizePermissionOption({ optionId: "opt-1", name }).kind).toBe(kind);
+  });
+
+  it("reads the always kind from an id alone", () => {
+    expect(normalizePermissionOption({ optionId: "enable-always-approve", name: "" }).kind).toBe("allow_always");
+  });
+
   it("never guesses an unknown option into an always kind", () => {
     expect(normalizePermissionOption({ optionId: "zzz", name: "Hmm" }).kind).toBe("allow_once");
   });

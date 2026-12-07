@@ -180,7 +180,7 @@ import {
 } from "./chatQuietWatchdog";
 import { readClaudeWorkflowAgentMessages } from "./claudeWorkflowTranscript";
 import { answerAfterRestartMessage, isQuestionShapedPendingInput, pendingInputIsLatestWork, pickedOptionsAllow, readPendingInputRecord } from "./pendingInputRecovery";
-import { sessionApprovalGrantKey } from "./sessionApprovalGrants";
+import { sessionApprovalGrantKey, toolSessionApprovalKey } from "./sessionApprovalGrants";
 import {
   discoverClaudePluginPaths,
   discoverClaudePlugins,
@@ -1122,6 +1122,7 @@ import {
   claudeApprovalDecisionFromOptionAnswers,
   claudeToolApprovalFlags,
 } from "../../../shared/claudePermissionDialog";
+import { toolSessionAllowLabel } from "../../../shared/sessionAllowLabel";
 import {
   collectClaudeTerminalSlashCommandNames,
   filterClaudeGuiSlashCommands,
@@ -1141,6 +1142,7 @@ import {
 import {
   PENDING_INPUT_SEND_BLOCKED_MESSAGE,
   QUESTION_DECLINED_MODEL_MESSAGE,
+  QUESTION_UNANSWERED_MODEL_MESSAGE,
   answersForModel,
   declineMessageForModel,
   flattenAnswerForSingleStringProvider,
@@ -1926,7 +1928,7 @@ import type { CopilotSdkQueueRequest, CopilotSdkQueueResult, CopilotSdkTaskContr
 import { copilotPersonAnswer } from "./copilotSdkProtocol";
 import { copilotBreadcrumb, reportCopilotProblem } from "./copilotSentry";
 import { classifyCopilotError, createCopilotSdkEventMapperState, mapCopilotSdkEvent, mapCopilotSubagentEventsToTranscript, copilotGoalBlockedDetail, copilotSdkDoneUsage, copilotTurnOwnPaths, isCopilotFusionPassEvent, takeCopilotFusionTurnNotice, type CopilotSdkEventMapperState } from "./copilotSdkEventMapper";
-import { copilotParentDomainApproval, copilotSessionApproval, copilotSessionApprovalLabel, copilotShellRequestReadsOnly } from "./copilotSdkPermissions";
+import { copilotParentDomainApproval, copilotSessionApproval, copilotSessionApprovalLabel, copilotShellRequestReadsOnly, copilotUserInputReply } from "./copilotSdkPermissions";
 import {
   copilotLoginKey,
   copilotModelCatalogGeneration,
@@ -2153,6 +2155,7 @@ import {
 import {
   allowCursorHook,
   approvalPolicyLabel,
+  cursorSdkSessionApprovalKey,
   cursorSdkSettingSources,
   denyCursorHook,
   evaluateCursorSdkHook,
@@ -2284,6 +2287,7 @@ import {
   claudeToolCallAllowedInPlanMode,
   claudeToolCallAllowedInSideChat,
   claudeToolInputPaths,
+  claudeShellDialect,
   claudeToolNeedsApproval,
   normalizeToolNameForApproval,
 } from "./claudeToolGate";
@@ -4746,6 +4750,8 @@ type OpenCodeRuntime = {
 type CursorPermissionWaiter =
   {
     toolName: string;
+    /** What "allow for this chat" remembers for this call (`cursorSdkSessionApprovalKey`). */
+    sessionGrantKey: string | null;
     pendingInputRequest: PendingInputRequest;
     resolve: (value: CursorSdkHookDecision) => void;
   };
@@ -17899,10 +17905,13 @@ export function createAgentChatService(args: {
     const needsApproval = (approvalFlags.askRuleForced === true && effectivePermMode !== "bypassPermissions")
       || (policyDecision !== null
         ? policyDecision === "ask"
-        : claudeToolNeedsApproval(toolName, input, effectivePermMode));
+        : claudeToolNeedsApproval(toolName, input, effectivePermMode, sdkOptions?.mcpServer));
     if (needsApproval) {
-      // Check session-wide overrides — user already said "Allow for Session" for this tool
-      if (!noSessionWideAnswer && runtime.approvalOverrides.has(normalizedToolName)) {
+      // Check session-wide overrides: the user already allowed this tool for
+      // the chat, or, for a shell, this exact command.
+      const isShellTool = claudeShellDialect(toolName) !== null;
+      const sessionGrantKey = toolSessionApprovalKey(normalizedToolName, input, isShellTool);
+      if (!noSessionWideAnswer && sessionGrantKey && runtime.approvalOverrides.has(sessionGrantKey)) {
         return { behavior: "allow", updatedInput: input };
       }
 
@@ -17929,7 +17938,7 @@ export function createAgentChatService(args: {
           id: "tool_decision",
           header: toolName,
           question: description,
-          options: buildClaudeToolApprovalOptions(approvalFlags),
+          options: buildClaudeToolApprovalOptions(approvalFlags, toolSessionAllowLabel(toolName, isShellTool)),
           allowsFreeform: true,
         }],
         allowsFreeform: true,
@@ -17964,9 +17973,9 @@ export function createAgentChatService(args: {
       // A suppressed ask must not persist anything, even if a client sends
       // `accept_for_session` anyway (an older client, a deeplink, a scripted
       // answer). Downgrade it to a one-shot accept rather than honoring it.
-      const sessionWide = response.decision === "accept_for_session" && !noSessionWideAnswer;
+      const sessionWide = response.decision === "accept_for_session" && !noSessionWideAnswer && sessionGrantKey !== null;
       if (sessionWide) {
-        runtime.approvalOverrides.add(normalizedToolName);
+        runtime.approvalOverrides.add(sessionGrantKey);
         // Persist now, not on the next provider event: the resolution receipt
         // was already written by `deliverInputResponse` before this promise
         // continuation runs, so a crash before that next event would drop the
@@ -17983,7 +17992,9 @@ export function createAgentChatService(args: {
       if (approved) {
         return {
           behavior: "allow",
-          ...(sessionWide && sdkOptions?.suggestions?.length
+          // A shell's grant is this command alone, which ADE's own override
+          // above answers; Claude's suggested rule can be a whole prefix.
+          ...(sessionWide && !isShellTool && sdkOptions?.suggestions?.length
             ? { updatedPermissions: sdkOptions.suggestions }
             : {}),
         };
@@ -35101,6 +35112,19 @@ export function createAgentChatService(args: {
     });
   };
 
+  /**
+   * Cancel a provider's own cards in `localPendingInputs` and persist once if
+   * any closed. Cursor's text-fenced question and plan cards and Droid's
+   * AskUser cards wait there rather than in a waiter map, so a Stop, a failed
+   * turn or a teardown that settled only the waiter map left them open: still
+   * "Needs you", and a later Decline on one queued a whole new turn.
+   */
+  const settleLocalCardsFrom = (managed: ManagedChatSession, source: PendingInputSource): void => {
+    const before = managed.localPendingInputs.size;
+    cancelPendingInputsFrom(managed, source);
+    if (managed.localPendingInputs.size !== before) persistChatState(managed);
+  };
+
   const settleCursorPermissionWaiters = (
     managed: ManagedChatSession,
     runtime: CursorRuntime,
@@ -35112,6 +35136,7 @@ export function createAgentChatService(args: {
       (waiter) => cancelCursorPermissionWaiter(waiter, reason),
       () => ({ turnId: runtime.activeTurnId ?? null, questions: [] }),
     );
+    settleLocalCardsFrom(managed, "cursor");
   };
 
   const settleDroidPermissionWaiters = (
@@ -35125,6 +35150,7 @@ export function createAgentChatService(args: {
       (waiter) => cancelDroidPermissionWaiter(waiter, reason),
       () => ({ turnId: runtime.activeTurnId ?? null, questions: [] }),
     );
+    settleLocalCardsFrom(managed, "droid");
   };
 
   /**
@@ -68764,9 +68790,6 @@ export function createAgentChatService(args: {
   const cursorSdkModeForPolicy = (policy: CursorSdkPermissionPolicy): CursorSdkAgentMode =>
     policy.chatMode === "agent" ? "agent" : "plan";
 
-  const normalizeCursorSdkToolName = (name: string): string =>
-    name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_");
-
   const mapChatDecisionToCursorSdkHook = (
     decision: AgentChatApprovalDecision | undefined,
   ): CursorSdkHookDecision => {
@@ -68844,7 +68867,7 @@ export function createAgentChatService(args: {
     canProceedWithoutAnswer: false,
     options: [
       { label: "Allow once", value: "allow_once" },
-      { label: "Allow for session", value: "allow_always", recommended: true },
+      { label: toolSessionAllowLabel(req.toolName, req.risk === "shell") ?? "Allow for this chat", value: "allow_always", recommended: true },
       { label: "Reject once", value: "reject_once" },
     ],
     providerMetadata: {
@@ -69224,6 +69247,9 @@ export function createAgentChatService(args: {
         answers?: Record<string, string | string[]>;
         responseText?: string | null;
       }) => {
+        // A cancel is a Stop, a failed turn or a teardown closing the card,
+        // not a rejection: it must not queue a "rejected the plan" turn.
+        if (response.decision === "cancel") return;
         const approved = response.decision === "accept" || response.decision === "accept_for_session";
         const feedback = typeof response.responseText === "string" && response.responseText.trim().length
           ? response.responseText.trim()
@@ -70254,6 +70280,7 @@ export function createAgentChatService(args: {
       return new Promise<CursorSdkHookDecision>((outerResolve) => {
         runtime.permissionWaiters.set(itemId, {
           toolName: req.toolName,
+          sessionGrantKey: cursorSdkSessionApprovalKey(req),
           pendingInputRequest: request,
           resolve: (decision) => {
             runtime.permissionWaiters.delete(itemId);
@@ -74468,7 +74495,7 @@ export function createAgentChatService(args: {
       };
       acquired.pooled.bridge.onUserInputRequest = async (chatId, _waiterId, rawRequest) => {
         const target = managedSessions.get(chatId);
-        if (!target) return { answer: "", wasFreeform: true };
+        if (!target) return { answer: QUESTION_UNANSWERED_MODEL_MESSAGE, wasFreeform: true };
         const request = rawRequest && typeof rawRequest === "object" ? rawRequest as Record<string, unknown> : {};
         const choices = Array.isArray(request.choices) ? request.choices.filter((value): value is string => typeof value === "string") : [];
         const response = await requestChatInput({
@@ -74484,8 +74511,8 @@ export function createAgentChatService(args: {
             allowsFreeform: request.allowFreeform !== false,
           }],
         });
-        const answer = response.answers["copilot-user-input"]?.[0] ?? response.responseText ?? "";
-        return answeredOnCard(response, { answer, wasFreeform: !choices.includes(answer) });
+        const { answeredByPerson, ...reply } = copilotUserInputReply(response, "copilot-user-input", choices);
+        return answeredByPerson ? answeredOnCard(response, reply) : reply;
       };
       acquired.pooled.bridge.onAutoModeSwitchRequest = async (chatId, _waiterId, rawRequest) => {
         const target = managedSessions.get(chatId);
@@ -89094,8 +89121,8 @@ export function createAgentChatService(args: {
         return;
       }
       cursorRuntime.permissionWaiters.delete(itemId);
-      if (resolvedDecision === "accept_for_session") {
-        cursorRuntime.sdkApprovedTools.add(normalizeCursorSdkToolName(pending.toolName));
+      if (resolvedDecision === "accept_for_session" && pending.sessionGrantKey) {
+        cursorRuntime.sdkApprovedTools.add(pending.sessionGrantKey);
       }
       pending.resolve(mapChatDecisionToCursorSdkHook(resolvedDecision));
       emitPendingInputResolved(managed, {

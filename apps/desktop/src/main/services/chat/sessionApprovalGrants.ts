@@ -29,3 +29,20 @@ export function sessionApprovalGrantKey(request: PendingInputRequest | null | un
   }
   return null;
 }
+
+/**
+ * The key one tool call's "allow for this chat" is remembered by, for the
+ * providers DAEX remembers it for itself (Claude, Cursor, Pi). A shell call is
+ * keyed by its exact command, as Codex and Copilot key theirs: allowing
+ * `npm test` for the chat never allows `rm -rf`. Any other tool is keyed by
+ * its name, so the grant covers that tool for the chat. Null for a shell call
+ * with no command, which is then never remembered.
+ */
+export function toolSessionApprovalKey(toolKey: string, input: unknown, isShell: boolean): string | null {
+  if (!isShell) return toolKey;
+  const record = input && typeof input === "object" && !Array.isArray(input) ? input as Record<string, unknown> : null;
+  const raw = typeof record?.command === "string" ? record.command : typeof record?.cmd === "string" ? record.cmd : "";
+  // The text exactly as it runs: trailing whitespace can change what a shell
+  // does (`rm build\ ` names `build `), so only emptiness is judged trimmed.
+  return raw.trim() ? `${toolKey}:command:${JSON.stringify(raw)}` : null;
+}

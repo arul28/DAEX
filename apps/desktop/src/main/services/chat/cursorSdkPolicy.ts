@@ -7,6 +7,7 @@ import { cursorProjectSlug } from "../../../shared/cursorProjectSlug";
 import { isAdeCliCommandWord } from "../../../shared/cliCommandNames";
 import { pathComparisonKey } from "../shared/pathCompare";
 import { shellCommandIsReadOnlyOnPlatform } from "./readOnlyShellCommand";
+import { toolSessionApprovalKey } from "./sessionApprovalGrants";
 import type {
   CursorSdkAgentMode,
   CursorSdkApprovalPolicy,
@@ -947,7 +948,6 @@ export function evaluateCursorSdkHook(args: {
     return "deny";
   }
 
-  const normalized = normalizeToolName(args.request.toolName);
   if (args.policy.approvalPolicy === "never") return "allow";
   if (args.policy.approvalPolicy === "read-only") {
     if (cursorReadOnlyRequestAllowed(args.request)) return "allow";
@@ -957,8 +957,18 @@ export function evaluateCursorSdkHook(args: {
     return "deny";
   }
   if (args.request.risk === "read") return "allow";
-  if (args.sessionAllowedTools?.has(normalized)) return "allow";
+  const grantKey = cursorSdkSessionApprovalKey(args.request);
+  if (grantKey && args.sessionAllowedTools?.has(grantKey)) return "allow";
   return "ask";
+}
+
+/**
+ * The key a Cursor "allow for this chat" answer is remembered by: the exact
+ * command for a shell call, the tool for any other. Null when a shell call
+ * names no command, which is then never remembered.
+ */
+export function cursorSdkSessionApprovalKey(request: Pick<CursorSdkHookRequest, "toolName" | "toolInput" | "risk">): string | null {
+  return toolSessionApprovalKey(normalizeToolName(request.toolName), request.toolInput, request.risk === "shell");
 }
 
 /**

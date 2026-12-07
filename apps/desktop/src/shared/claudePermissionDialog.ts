@@ -66,7 +66,10 @@ export function claudeToolApprovalFlags(sdkOptions: unknown): ClaudeToolApproval
   };
 }
 
-export function buildClaudeToolApprovalOptions(args: ClaudeToolApprovalFlags): PendingInputOption[] {
+export function buildClaudeToolApprovalOptions(
+  args: ClaudeToolApprovalFlags,
+  sessionLabel?: string | null,
+): PendingInputOption[] {
   if (args.defaultToNo || args.suppressAlwaysAllowRule || args.askRuleForced) {
     return [
       { label: "Allow", value: CLAUDE_APPROVAL_ALLOW_VALUE },
@@ -75,7 +78,7 @@ export function buildClaudeToolApprovalOptions(args: ClaudeToolApprovalFlags): P
   }
   return [
     { label: "Allow", value: CLAUDE_APPROVAL_ALLOW_VALUE, recommended: true },
-    { label: "Allow for Session", value: CLAUDE_APPROVAL_ALLOW_SESSION_VALUE },
+    { label: sessionLabel?.trim() || "Allow for this chat", value: CLAUDE_APPROVAL_ALLOW_SESSION_VALUE },
     { label: "Deny", value: CLAUDE_APPROVAL_DENY_VALUE },
   ];
 }

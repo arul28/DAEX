@@ -1,6 +1,29 @@
 import type { PermissionRequestResult } from "@microsoft/copilot-sdk";
 import { asRecord as record, toOptionalString as text } from "../shared/utils";
 import { shellCommandIsReadOnly } from "./readOnlyShellCommand";
+import { QUESTION_DECLINED_MODEL_MESSAGE, QUESTION_UNANSWERED_MODEL_MESSAGE } from "../../../shared/pendingInputAnswers";
+
+/**
+ * Copilot's reply to its `ask_user` tool from one card answer. Copilot's
+ * user-input answer has no refusal field: whatever `answer` holds reaches the
+ * model as what the user said. So a decline is said in words, as DAEX tells
+ * every other provider, and never looks like an answer the user left empty.
+ * A card closed without a decision (a Stop, a timeout) says it went unanswered.
+ */
+export function copilotUserInputReply(
+  response: { decision: string; answers: Record<string, string[]>; responseText: string | null; timedOut?: boolean },
+  questionId: string,
+  choices: readonly string[],
+): { answer: string; wasFreeform: boolean; answeredByPerson: boolean } {
+  if (response.decision === "decline") {
+    return { answer: QUESTION_DECLINED_MODEL_MESSAGE, wasFreeform: true, answeredByPerson: false };
+  }
+  if (response.decision === "cancel" || response.timedOut === true) {
+    return { answer: QUESTION_UNANSWERED_MODEL_MESSAGE, wasFreeform: true, answeredByPerson: false };
+  }
+  const answer = response.answers[questionId]?.[0] ?? response.responseText ?? "";
+  return { answer, wasFreeform: !choices.includes(answer), answeredByPerson: true };
+}
 
 type SessionApproval = Extract<PermissionRequestResult, { kind: "approve-for-session" }>;
 

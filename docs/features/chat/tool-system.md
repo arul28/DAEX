@@ -70,7 +70,8 @@ dropped from the sync wire. Clients read typed fields.
   read-only.
 - A tool whose factory a Pi build does not export is withheld and reported as
   `ungateableTools`, never granted ungated.
-- "Allow for this chat" is remembered per tool name. A denial throws (Pi marks a
+- "Allow for this chat" is remembered per tool name, except `bash` and
+  `powershell`, which remember the exact command. A denial throws (Pi marks a
   call failed only on throw).
 - Extension tools are outside this gate; see
   [Chat › Pi UI bridge](README.md#pi-ui-bridge-ask_user-and-extensions). The

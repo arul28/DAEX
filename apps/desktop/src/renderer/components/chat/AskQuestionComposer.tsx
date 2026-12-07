@@ -511,6 +511,13 @@ export function AskQuestionComposer({
       || Boolean(target?.closest?.("[contenteditable='true']"));
     if (event.key === "Escape") {
       event.preventDefault();
+      // The first Escape in an answer field only leaves the field, focusing
+      // the card so a second one declines. Declining clears the draft, so a
+      // reflex Escape while typing must never throw the answer away.
+      if (inField) {
+        event.currentTarget.focus();
+        return;
+      }
       onDecline();
       return;
     }

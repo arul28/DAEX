@@ -303,6 +303,21 @@ mode, since launches that send nothing (automations, CLI) depend on it.
 bypassPermissions`; `auto` uses the SDK's automatic gate. Changes mid-session via
 `query.setPermissionMode`.
 
+- **What asks** (`claudeToolNeedsApproval`, `claudeToolGate.ts`; chats with no
+  host permission policy). Claude's own allow rules (the person's
+  `permissions.allow`) and permission mode answer first; `canUseTool` only
+  hears what Claude would ask about. In `default` and `acceptEdits` every MCP
+  tool call then gets a card, as the Claude CLI does, except DAEX's own servers
+  by exact name: `daex-cto` (only as the host's in-process `sdk` server) and
+  `daex-apps` (it raises its own approval card per action). Both shells
+  (`Bash`, `PowerShell`) ask in both modes; `default` also asks for writes,
+  edits and subagents. Claude's read-only built-ins never ask, `plan` has its
+  own fence, and `bypassPermissions` never asks.
+- **Allow for this chat** remembers a shell call by its exact command
+  (`toolSessionApprovalKey`, `sessionApprovalGrants.ts`) and passes Claude no
+  suggested rule for it (that rule can be a whole prefix); any other tool is
+  remembered by name. The button says which (`shared/sessionAllowLabel.ts`).
+
 - Turn telemetry (`claudeTurnUsage.ts`, `extractClaudeResultMetadata`): turn
   total usage plus `cacheWrite1hTokens`, `requestCount` from main-thread
   `message_start`s, `servedModel` from `modelUsage`, `costUsd` list price.

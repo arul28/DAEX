@@ -168,6 +168,10 @@ files are listed in the provider docs; renderer chat files in
   `planApprovals: "preserve-cards"` so plan approvals can be rebuilt from the
   transcript; a completed turn passes `"retain-waiters"`; queue-preserving stop
   modes do not settle cards. Exactly one receipt per card.
+- **Cursor and Droid settle their own cards too.** Stop, a failed turn, a
+  runtime restart and teardown close Cursor's text-fenced question and plan
+  cards and Droid's AskUser cards (`settleLocalCardsFrom`), not only the hook
+  waiters, so a stopped chat is not left "Needs you".
 - **Dismiss & settle** is one backend transaction (`settleTerminalSession`,
   `dismissPendingInputForSettlement`), never renderer `respondToInput` then
   settle.
