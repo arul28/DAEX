@@ -829,7 +829,15 @@ export function createWebCloudNamespace(
       const api = webAccountCloudApi(accountClient);
       if (!api) return { ad: null, reason: "unavailable" };
       // This browser is the web surface: its own Gravity placements.
-      return api.sponsoredAd({ ...input, surface: "web" }).catch(() => ({ ad: null, reason: "unavailable" as const }));
+      return api.sponsoredAd({ ...input, surface: "web" }).catch((error: unknown) => {
+        if (!(error instanceof Error && error.name === "AbortError")) {
+          forwardSignalToSentry("web.cloud_sponsored_ad_failed", {
+            phase: input.phase ?? "reply",
+            message: error instanceof Error ? error.message : String(error),
+          });
+        }
+        return { ad: null, reason: "unavailable" as const };
+      });
     },
     // This page may reach Gravity itself (`_headers`: `connect-src https:`).
     sponsoredViewed: async (impUrl) => {

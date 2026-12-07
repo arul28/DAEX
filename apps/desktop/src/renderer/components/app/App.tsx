@@ -757,7 +757,7 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
   return (
     <ProjectSidebarSlotProvider>
       <div className="relative flex h-full min-h-0 w-full">
-        <ProjectSidebar route={route} heldRoute={overlayOpen ? heldRoute : null} />
+        <ProjectSidebar active={active} route={route} heldRoute={overlayOpen ? heldRoute : null} />
         {/* App banners draw in the slot at the top of this column (see
             `appBannerAnchor.ts`), so they start to the right of the sidebar. */}
         <div className="ade-project-main relative flex h-full min-h-0 min-w-0 flex-1 flex-col">

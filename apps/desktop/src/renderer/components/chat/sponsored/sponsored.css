@@ -369,49 +369,12 @@
   color: var(--kit-text-2);
 }
 
-/* Consumer-facing "Why am I seeing this?" modal (`SponsoredWhyModal.tsx`). */
-.ade-sponsored-why-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 9999;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-  background: color-mix(in srgb, #000 52%, transparent);
-  backdrop-filter: blur(4px);
-}
-.ade-sponsored-why-modal {
-  width: min(460px, 100%);
-  max-height: calc(100vh - 40px);
-  overflow-y: auto;
+/* Consumer-facing "Why am I seeing this?" dialog body (`SponsoredWhyModal.tsx`, hosted inside `<Dialog>`). */
+.ade-sponsored-why-body {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 18px 18px 16px;
-  border-radius: 14px;
-  border: 1px solid var(--kit-rule);
-  background: var(--color-bg, var(--kit-surface));
-  color: var(--color-fg);
-  box-shadow: 0 20px 56px color-mix(in srgb, #000 38%, transparent);
 }
-.ade-sponsored-why-head {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-}
-.ade-sponsored-why-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--adec-400) 14%, transparent);
-  color: var(--adec-400);
-}
-.ade-sponsored-why-head-text { min-width: 0; flex: 1; }
 .ade-sponsored-why-kicker {
   font-size: 10.5px;
   font-weight: 600;
@@ -468,12 +431,3 @@
 }
 .ade-sponsored-why-turnoff-title { font-size: 12px; font-weight: 600; color: var(--color-fg); }
 .ade-sponsored-why-turnoff-copy { margin: 0; font-size: 11.5px; line-height: 1.48; color: var(--kit-text-2); }
-.ade-sponsored-why-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding-top: 2px;
-}
-.ade-sponsored-why-btns { display: flex; flex-wrap: wrap; gap: 8px; }

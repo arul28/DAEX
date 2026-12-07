@@ -1042,7 +1042,10 @@ export function applyBrowserMockCloud(ade: any): void {
           sidebar: { kind: "computer" as const, instanceId: "i9d1l2e3", laneName: "pricing-page", chatId: "mock-lane-chat", count: 2 },
         };
       }
-      const key = sidebar ? `sidebar:${Date.now()}` : routed ? `routed:${Date.now()}` : input?.phase === "timed" ? `timed:${Date.now()}` : undefined;
+      let key: string | undefined;
+      if (sidebar) key = `sidebar:${Date.now()}`;
+      else if (routed) key = `routed:${Date.now()}`;
+      else if (input?.phase === "timed") key = `timed:${Date.now()}`;
       return {
         ...(key ? { key } : {}),
         ...(routed ? { routed: { chatId: "mock-lane-chat", instanceId: "i9d1l2e3", laneName: "pricing-page" }, proved: true } : {}),

@@ -172,7 +172,10 @@ export async function inlineFavicon(url: string): Promise<string | null> {
   const remember = (value: string | null): string | null => {
     faviconCache.delete(url);
     faviconCache.set(url, { value, at: now });
-    if (faviconCache.size > FAVICON_CACHE_MAX) faviconCache.delete(faviconCache.keys().next().value as string);
+    if (faviconCache.size > FAVICON_CACHE_MAX) {
+      const oldest = faviconCache.keys().next();
+      if (!oldest.done) faviconCache.delete(oldest.value);
+    }
     return value;
   };
   try {

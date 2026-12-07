@@ -1,3 +1,4 @@
+import { ROUTED_KEY_PREFIX, SIDEBAR_KEY_PREFIX, TIMED_KEY_PREFIX } from "./adPrice";
 import type { CloudSponsoredAd, CloudSponsoredAdAnswer, CloudSponsoredFormat, CloudSponsoredNoAdReason } from "./contract";
 import type { GravityEnv } from "./gravity";
 import { reportCloudFailure } from "./store";
@@ -26,10 +27,30 @@ const SEND_NO_FILL = "no_fill_send";
 /**
  * A card saved by a quiet background pre-fetch (`phase: "prefetch"`): `ad_json`
  * is present and `shown_by = ''`, and ZERO ad-price proof or `ask:<turn>` mark
- * was written yet. On the visible reply-end ask, `handleAd` writes the proof
- * against its server-verified targets and clears this marker via `markTurnShown`.
+ * was written yet. Encodes the server-verified targets present when Gravity
+ * ran (`prefetched:<instanceId>|<phoneId>|<free>`) so a later visible `show`
+ * can never cross-back onto a different computer or a newly-started phone.
  */
 const PREFETCHED_AD = "prefetched";
+const PREFETCHED_PREFIX = "prefetched:";
+export type PrefetchTargets = { instanceId: string | null; phoneId: string | null; free: boolean };
+
+const encodePrefetchReason = (targets?: PrefetchTargets): string => (targets
+  ? `${PREFETCHED_PREFIX}${targets.instanceId ?? ""}|${targets.phoneId ?? ""}|${targets.free ? "1" : "0"}`
+  : PREFETCHED_AD);
+
+const decodePrefetchReason = (reason: string | null): { prefetched: boolean; prefetchTargets?: PrefetchTargets } => {
+  if (reason === PREFETCHED_AD) return { prefetched: true };
+  if (!reason || !reason.startsWith(PREFETCHED_PREFIX)) return { prefetched: false };
+  const [instanceId, phoneId, free] = reason.slice(PREFETCHED_PREFIX.length).split("|");
+  return {
+    prefetched: true,
+    prefetchTargets: { instanceId: instanceId || null, phoneId: phoneId || null, free: free === "1" },
+  };
+};
+
+const IS_PREFETCHED_SQL = `(reason = '${PREFETCHED_AD}' or substr(reason, 1, ${PREFETCHED_PREFIX.length}) = '${PREFETCHED_PREFIX}')`;
+
 /** Reserved turn id used when a client pre-warms a finished chat before opening its transcript (`phase: "prefetch", turnId: "latest"`). */
 export const PREFETCH_LATEST_TURN_ID = "prefetch:latest";
 /** A claim older than this was never answered (its Worker stopped): the turn may be asked once more. */
@@ -40,13 +61,15 @@ export const STALE_CLAIM_MS = 15_000;
  * (`pending`: the first, `retrying`: the second), or that the send's request
  * answered no card (`send_no_fill`). `claimedAt`: when the open request began.
  * `prefetched`: true when the stored ad came from `phase: "prefetch"` (no
- * `ask:<turn>` mark written yet).
+ * `ask:<turn>` mark written yet), with `prefetchTargets` recording the targets
+ * verified when Gravity ran.
  */
 export type StoredTurn = {
   answer: CloudSponsoredAdAnswer;
   state: "answer" | "pending" | "retrying" | "send_no_fill";
   claimedAt: number;
   prefetched?: boolean;
+  prefetchTargets?: PrefetchTargets;
 };
 
 /**
@@ -86,10 +109,11 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
     reportCloudFailure("cloud.sponsored.turn_unreadable", {});
     return { answer: noFill, state: "answer", claimedAt };
   }
-  const prefetched = row.reason === PREFETCHED_AD;
-  if (!elsewhere) return { answer: { ad }, state: "answer", claimedAt, ...(prefetched ? { prefetched: true } : {}) };
+  const { prefetched, prefetchTargets } = decodePrefetchReason(row.reason);
+  const prefetchMeta = prefetched ? { prefetched: true as const, ...(prefetchTargets ? { prefetchTargets } : {}) } : {};
+  if (!elsewhere) return { answer: { ad }, state: "answer", claimedAt, ...prefetchMeta };
   const { gravity: _design, ...plain } = ad;
-  return { answer: { ad: plain }, state: "answer", claimedAt, ...(prefetched ? { prefetched: true } : {}) };
+  return { answer: { ad: plain }, state: "answer", claimedAt, ...prefetchMeta };
 }
 
 /**
@@ -102,10 +126,10 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
  */
 export async function markTurnShown(env: GravityEnv, userId: string, chatId: string, turnId: string, placementId: string): Promise<boolean> {
   const marked = await env.DB.prepare(`
-    update cloud_sponsored_turns set shown_by = ?, reason = case when reason = ? then null else reason end
+    update cloud_sponsored_turns set shown_by = ?, reason = case when ${IS_PREFETCHED_SQL} then null else reason end
     where user_id = ? and chat_id = ? and turn_id = ? and ad_json is not null
       and (shown_by = '' or shown_by = ? or (shown_by is null and placement_id = ?))
-  `).bind(placementId, PREFETCHED_AD, userId, chatId, turnId, placementId, placementId).run();
+  `).bind(placementId, userId, chatId, turnId, placementId, placementId).run();
   return (marked.meta?.changes ?? 0) === 1;
 }
 
@@ -131,9 +155,9 @@ export async function claimTurn(env: GravityEnv, userId: string, chatId: string,
  * newer one. False when it didn't save. `fromSend`: the ask sent with the
  * message, whose no card the reply's end may ask about once more.
  */
-export async function saveTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, answer: CloudSponsoredAdAnswer, { fromSend = false, fromPrefetch = false }: { fromSend?: boolean; fromPrefetch?: boolean } = {}): Promise<boolean> {
+export async function saveTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, answer: CloudSponsoredAdAnswer, { fromSend = false, fromPrefetch = false, prefetchTargets }: { fromSend?: boolean; fromPrefetch?: boolean; prefetchTargets?: PrefetchTargets } = {}): Promise<boolean> {
   const reason = answer.ad
-    ? (fromPrefetch ? PREFETCHED_AD : null)
+    ? (fromPrefetch ? encodePrefetchReason(prefetchTargets) : null)
     : fromSend && (answer.reason ?? "no_fill") === "no_fill" ? SEND_NO_FILL : answer.reason ?? "no_fill";
   const saved = await env.DB.prepare(`
     update cloud_sponsored_turns set ad_json = ?, reason = ?
@@ -194,6 +218,9 @@ export async function readLatestUnshownTurn(
     select turn_id, ad_json, placement_id, format from cloud_sponsored_turns
     where user_id = ? and chat_id = ? and ad_json is not null and shown_by = '' and hidden_at is null and created_at >= ?
       and coalesce(format, 'below_reply') = ?
+      and substr(turn_id, 1, ${TIMED_KEY_PREFIX.length}) <> '${TIMED_KEY_PREFIX}'
+      and substr(turn_id, 1, ${ROUTED_KEY_PREFIX.length}) <> '${ROUTED_KEY_PREFIX}'
+      and substr(turn_id, 1, ${SIDEBAR_KEY_PREFIX.length}) <> '${SIDEBAR_KEY_PREFIX}'
     order by created_at desc limit 1
   `).bind(userId, chatId, now - TURN_TTL_MS, format).first<{ turn_id: string; ad_json: string; placement_id: string | null; format: string | null }>();
   if (!row) return null;
@@ -210,9 +237,12 @@ export async function readLatestUnshownTurn(
 
 /**
  * Atomically promotes a chat-level pre-warmed card (`prefetch:latest`) onto a
- * real `turnId` on first visible open so the reply-end ask confirms the exact
- * same ad that painted on Frame 1, writes its single billing proof, and never
- * leaves `prefetch:latest` around for a second turn.
+ * real `turnId` on first visible open so the reply-end ask reuses the warmed
+ * card with zero second Gravity call, writes its single billing proof, and
+ * never leaves `prefetch:latest` around for a second turn.
+ * `replaceSendNoFill`: when the turn's earlier `phase: "send"` returned
+ * `no_fill_send`, atomically replaces that empty send row with the warmed
+ * `prefetch:latest` card in one batch instead of calling Gravity again.
  */
 export async function claimPrefetchedLatest(
   env: GravityEnv,
@@ -222,21 +252,42 @@ export async function claimPrefetchedLatest(
   placementId: string,
   format: CloudSponsoredFormat,
   now: number,
+  { replaceSendNoFill = false }: { replaceSendNoFill?: boolean } = {},
 ): Promise<StoredTurn | null> {
   if (turnId === PREFETCH_LATEST_TURN_ID) return null;
-  const promoted = await env.DB.prepare(`
+  const promoteStmt = env.DB.prepare(`
     update cloud_sponsored_turns set turn_id = ?
     where user_id = ? and chat_id = ? and turn_id = ?
-      and ad_json is not null and reason = ? and shown_by = '' and hidden_at is null
+      and ad_json is not null and ${IS_PREFETCHED_SQL} and shown_by = '' and hidden_at is null
       and created_at >= ? and coalesce(format, 'below_reply') = ?
       and not exists (select 1 from cloud_sponsored_turns where user_id = ? and chat_id = ? and turn_id = ?)
   `).bind(
     turnId,
     userId, chatId, PREFETCH_LATEST_TURN_ID,
-    PREFETCHED_AD,
     now - TURN_TTL_MS, format,
     userId, chatId, turnId,
-  ).run();
-  if ((promoted.meta?.changes ?? 0) !== 1) return null;
+  );
+  let changes = 0;
+  if (replaceSendNoFill) {
+    const clearSendNoFillStmt = env.DB.prepare(`
+      delete from cloud_sponsored_turns
+      where user_id = ? and chat_id = ? and turn_id = ? and ad_json is null and reason = ?
+        and exists (
+          select 1 from cloud_sponsored_turns
+          where user_id = ? and chat_id = ? and turn_id = ?
+            and ad_json is not null and ${IS_PREFETCHED_SQL} and shown_by = '' and hidden_at is null
+            and created_at >= ? and coalesce(format, 'below_reply') = ?
+        )
+    `).bind(
+      userId, chatId, turnId, SEND_NO_FILL,
+      userId, chatId, PREFETCH_LATEST_TURN_ID, now - TURN_TTL_MS, format,
+    );
+    const [, promoted] = await env.DB.batch([clearSendNoFillStmt, promoteStmt]);
+    changes = promoted?.meta?.changes ?? 0;
+  } else {
+    const promoted = await promoteStmt.run();
+    changes = promoted.meta?.changes ?? 0;
+  }
+  if (changes !== 1) return null;
   return readTurn(env, userId, chatId, turnId, placementId, format, now);
 }

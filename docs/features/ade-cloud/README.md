@@ -670,16 +670,21 @@ is owed, sends Gravity that chat's last message and reply.
   message carries it; a message sent during the turn shares it), in parallel
   with the model, while the window and the chat's pane are visible, wherever
   the chat is scrolled and whatever card holds the window's one place. The
-  server asks Gravity then and keeps the answer, and the client caches any
-  returned card synchronously in memory (`readyAds`, never painting it until the
-  turn finishes and its slot is on screen). Quiet background pre-fetch
-  (`phase: "prefetch"`, plus `cacheOnly: true` for cheap D1 reads and
-  `turnId: "latest"` for unread cloud chats noticed before opening) warms
-  finished or unread cloud turns without writing any ad-price proof, resetting
-  any Free Models meter, delivering a notice, or marking `shown_by`; when the
-  user opens the chat, the card paints on Frame 1 (`0 ms`) while the visible
-  reply-end ask confirms `markTurnShown` (promoting `prefetch:latest` atomically
-  onto the real `turnId` when needed) and writes the single billing proof.
+  server asks Gravity then and keeps the answer in D1 (`cloud_sponsored_turns`).
+  Quiet background pre-fetch (`phase: "prefetch"`, including `turnId: "latest"`
+  for unread cloud chats noticed before opening) warms finished or unread cloud
+  turns in D1 (and preloads Gravity's renderer on desktop/web) without painting
+  anything on screen, writing any ad-price proof, resetting any Free Models
+  meter, delivering a notice, or marking `shown_by` — and binds each
+  pre-fetched row to the exact targets (`instanceId`, `phoneId`, Free Models
+  flag) it was verified against. When the user opens the chat on screen, the
+  visible reply-end ask hits the already-warmed D1 card (atomically promoting
+  `prefetch:latest` onto the real `turnId`, even over an earlier send's
+  `no_fill_send` row), wins the single-surface `markTurnShown` claim, and
+  writes the single billing proof — returning in one edge RTT with zero Gravity
+  call, caching the confirmed ad locally so re-opens paint at 0 ms, and
+  guaranteeing two devices never paint or double-count impressions for the same
+  reply.
   Favicon inlining (`inlineFavicon`) is capped at 400 ms and LRU-cached per
   isolate. At the reply's end the client asks once more under the same id, as
   older apps do, with the turn's text: every rule is checked again, that ask
@@ -690,7 +695,7 @@ is owed, sends Gravity that chat's last message and reply.
   (`spawn_kind = 'peer'`) and bare DAEX Cloud computers (projectless/personal
   and Scout cloud boxes) are eligible, while subagents reporting to a parent
   stay blocked. Brand-new cloud chats whose copy hasn't uploaded yet fall back
-  to recent non-automation `cloud_launches` rows (24 h) plus progressive client
+  to recent person-started `cloud_launches` rows (24 h, non-CLI) plus progressive client
   retries (`2 s, 6 s, 12 s`), and chats whose Cloud iPhone ended shortly before
   the reply finished stay eligible for up to 2 hours via `cloud_phone_chats`.
   An ask with no text is answered no card and is no proof and no notice. When
@@ -843,10 +848,13 @@ is owed, sends Gravity that chat's last message and reply.
     is active in the window: (1) awake background cloud computers or a live
     Cloud iPhone with expiring ad coverage (writes 1 non-backing window proof
     under `sidebar:<ms>`, excluded from `NOT_ROUTED` so it backs no messages and
-    clears no openings), or (2) recent (24 h) unread finished cloud chats
-    (writes zero billing proofs and never marks those chats' own reply cards as
-    shown so opening them later still paints instantly). Both routed and sidebar
-    paths deliver the starts-on notice once when owed (`noticeDelivered: true`).
+    clears no openings), or (2) recent (24 h by `last_activity_at`) unsettled
+    (`settled_at is null`) unread finished cloud chats
+    (writes zero billing proofs, never marks those chats' own reply cards as
+    shown so opening them later still hits warm D1, and shows at most one
+    unread reminder per finished turn update). Both routed and sidebar paths
+    refuse with `notice` while the starts-on notice is still due, so the legal
+    notice is never stamped without being visibly rendered to the user.
 - Gravity's own renderer is used when the client names one (`web1`, `psp1`); DAEX
   keeps placement, hide and link rules.
 - **Index pick** (`daex cloud recommend --need "…"`): an agent on a DAEX Cloud

@@ -1,4 +1,4 @@
-import { adTimesOf, notMarkerSql, phoneAdTimesOf, type ProofTargets } from "./adPrice";
+import { ROUTED_KEY_PREFIX, SIDEBAR_KEY_PREFIX, TIMED_KEY_PREFIX, adTimesOf, notMarkerSql, phoneAdTimesOf, type ProofTargets } from "./adPrice";
 import type { CloudSponsoredCardRules, CloudSponsoredSidebarContext } from "./contract";
 import type { GravityEnv } from "./gravity";
 import { isMeteredStatus } from "./plans";
@@ -52,9 +52,7 @@ import type { AccountRow, ComputerRow } from "./store";
  * unset: a hard off; `testers`; `all`), as `gravity_ads` is under `GRAVITY_ADS`.
  */
 
-export const TIMED_KEY_PREFIX = "timed:";
-export const ROUTED_KEY_PREFIX = "routed:";
-export const SIDEBAR_KEY_PREFIX = "sidebar:";
+export { TIMED_KEY_PREFIX, ROUTED_KEY_PREFIX, SIDEBAR_KEY_PREFIX };
 
 /** Whether a turn id is one only this server makes, in any letter case: a client naming one gets no card. */
 export const isServerCardKey = (turnId: string): boolean => {
@@ -115,7 +113,7 @@ export async function cardRulesAccountState(
   allows: { timed: boolean; routed: boolean },
   settings?: CloudSettings,
 ): Promise<CloudSponsoredCardRules | undefined> {
-  if (cardsHardOff(env)) return undefined;
+  if ((!allows.timed && !allows.routed) || cardsHardOff(env)) return undefined;
   const read = settings ?? (await readCloudSettings(env));
   if (cardModes(env, read).every((mode) => mode === "off")) return undefined;
   const rules = await cardRulesOf(env, userId, read);
@@ -492,21 +490,30 @@ export async function owedSidebarCard(
       },
     };
   }
-  // Priority 2: recent unread finished cloud chats sitting in the sidebar (excluding the currently open chat).
+  // Priority 2: recent unsettled unread finished cloud chats sitting in the sidebar (excluding the currently
+  // open chat, deleted computers, settled chats, chats whose latest reply turn already showed or got no_fill
+  // near the chat's last activity, and chats that already received a sidebar reminder for this activity).
   const unreadRows = await env.DB.prepare(`
     select k.chat_id, k.instance_id, c.lane_name
     from cloud_chat_copies k
-    left join cloud_computers c on c.instance_id = k.instance_id and c.user_id = k.user_id
-    where k.user_id = ?1 and k.updated_at >= ?2
+    inner join cloud_computers c on c.instance_id = k.instance_id and c.user_id = k.user_id and c.deleted_at is null
+    where k.user_id = ?1 and k.settled_at is null and coalesce(k.last_activity_at, k.updated_at) >= ?2
       and (?3 is null or k.chat_id <> ?3)
       and ${NOT_SUBAGENT_COPY_SQL("k")}
       and not exists (
         select 1 from cloud_sponsored_turns t
         where t.user_id = k.user_id and t.chat_id = k.chat_id
-          and t.shown_by is not null and t.shown_by <> ''
-          and t.created_at >= k.updated_at - 60000
+          and not ${serverKeySql("t.")}
+          and ((t.shown_by is not null and t.shown_by <> '') or (t.ad_json is null and t.reason = 'no_fill'))
+          and t.created_at >= coalesce(k.last_activity_at, k.updated_at) - 1800000
       )
-    order by k.updated_at desc limit 10
+      and not exists (
+        select 1 from cloud_sponsored_turns s
+        where s.user_id = k.user_id and s.chat_id = k.chat_id
+          and substr(s.turn_id, 1, ${SIDEBAR_KEY_PREFIX.length}) = '${SIDEBAR_KEY_PREFIX}'
+          and s.created_at >= coalesce(k.last_activity_at, k.updated_at)
+      )
+    order by coalesce(k.last_activity_at, k.updated_at) desc limit 10
   `).bind(userId, now - SIDEBAR_UNREAD_WINDOW_MS, exclude.chatId).all<{ chat_id: string; instance_id: string; lane_name: string | null }>();
   const unread = unreadRows.results ?? [];
   if (unread.length > 0) {

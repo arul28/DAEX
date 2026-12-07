@@ -75,7 +75,10 @@ export function publishCloudPhoneStatus(status: CloudPhoneStatusView, readAt = D
   if (chatSessionId && status.phone?.id) {
     recentPhoneByChat.delete(chatSessionId);
     recentPhoneByChat.set(chatSessionId, { phoneId: status.phone.id, seenAt: readAt });
-    if (recentPhoneByChat.size > 30) recentPhoneByChat.delete(recentPhoneByChat.keys().next().value as string);
+    if (recentPhoneByChat.size > 30) {
+      const oldest = recentPhoneByChat.keys().next();
+      if (!oldest.done) recentPhoneByChat.delete(oldest.value);
+    }
   }
   emit({ status: { ...status, lastActivityAt, chatSessionId }, readAt, inputAt: samePhone ? live.inputAt : null });
 }

@@ -8422,24 +8422,35 @@ export function AgentChatPane({
     && !isAdeCloudBinding(renderedChatRuntimePin);
   useEffect(() => {
     if (!phoneReadAtTurnEnd) return;
+    const readPhone = () => {
+      void readCloudPhoneStatus(renderedChatPinRef.current).catch((error: unknown) => {
+        console.warn("[chat] cloud phone status read failed", error);
+      });
+    };
     if (!turnActive) {
-      void readCloudPhoneStatus(renderedChatPinRef.current).catch(() => undefined);
+      readPhone();
       return;
     }
     if (heldPhoneId != null) return;
     let live = true;
     let intervalId: number | null = null;
     const poll = () => {
-      if (live) void readCloudPhoneStatus(renderedChatPinRef.current).catch(() => undefined);
+      if (!live || (typeof document !== "undefined" && document.visibilityState === "hidden")) return;
+      readPhone();
+    };
+    const onVisibility = () => {
+      if (live && typeof document !== "undefined" && document.visibilityState === "visible") readPhone();
     };
     const firstTimer = window.setTimeout(() => {
       poll();
       intervalId = window.setInterval(poll, 25_000);
     }, 12_000);
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
     return () => {
       live = false;
       window.clearTimeout(firstTimer);
       if (intervalId != null) window.clearInterval(intervalId);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [phoneReadAtTurnEnd, renderedSessionId, renderedChatPinKey, turnActive, heldPhoneId]);
   const cloudAdsProofRef = useRef<CloudAdsProofTarget>({ sessionId: null, instanceId: null, phoneId: null });
@@ -8456,21 +8467,25 @@ export function AgentChatPane({
     void detachedSponsoredTailVersion;
     return detachedSponsoredTailBySessionRef.current[renderedSessionId] ?? NO_CHAT_EVENTS;
   }, [selectedDetachedFromTail, renderedSessionId, selectedEventsForDisplay, detachedSponsoredTailVersion]);
+  const sponsoredEventsRef = useRef(sponsoredEvents);
+  sponsoredEventsRef.current = sponsoredEvents;
   const sponsoredChatTitle = selectedSession?.title ?? renderedSession?.title ?? null;
-  // Share the visible open chat context with the bottom-left sidebar card so it only covers background cloud work.
+  // Share the visible open chat context lazily with the bottom-left sidebar card (zero per-token transcript scanning).
   useEffect(() => {
     if (!isTileVisible || !renderedSessionId) return;
-    const finished = lastFinishedTurn(sponsoredEvents);
-    const messages = finished ? finished.messages : lastUserMessage(sponsoredEvents);
     setActiveSponsoredChatContext({
       chatId: renderedSessionId,
       instanceId: chatCloudInstanceId,
       phoneId: heldPhoneId,
       title: sponsoredChatTitle,
-      messages,
+      getMessages: () => {
+        const latest = sponsoredEventsRef.current;
+        const finished = lastFinishedTurn(latest);
+        return finished ? finished.messages : lastUserMessage(latest);
+      },
     });
     return () => clearActiveSponsoredChatContext(renderedSessionId);
-  }, [isTileVisible, renderedSessionId, chatCloudInstanceId, heldPhoneId, sponsoredChatTitle, sponsoredEvents]);
+  }, [isTileVisible, renderedSessionId, chatCloudInstanceId, heldPhoneId, sponsoredChatTitle]);
   const sponsoredSlot = useMemo(
     () => (sponsoredSlotHidden ? null : (
       <SponsoredReplySlot

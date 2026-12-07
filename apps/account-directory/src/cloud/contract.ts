@@ -5377,8 +5377,6 @@ export type CloudSponsoredAdRequest = {
    * resetting a DAEX Free Models meter, without delivering the notice, and
    * without marking `shown_by` — so opening the chat draws on frame 1 while
    * billing and viewability stay strictly gated on actual on-screen display.
-   * With `cacheOnly: true`, reads only an already-stored unshown card without
-   * calling Gravity.
    *
    * `sidebar`: account-wide background card for the bottom-left sidebar when
    * no card is visible in the main pane. Covers active background cloud
@@ -5387,8 +5385,6 @@ export type CloudSponsoredAdRequest = {
    * billing proof and never marking those chats' own reply cards shown).
    */
   phase?: "send" | "prefetch" | "timed" | "routed" | "sidebar";
-  /** `prefetch` only: read an already-cached unshown card without calling Gravity. */
-  cacheOnly?: boolean;
   /**
    * Reply-end or `prefetch` only: the turn ended early (stopped or failed)
    * after running at least 2 minutes. The server independently verifies the
@@ -5513,8 +5509,6 @@ export type CloudSponsoredAdAnswer = {
   routed?: CloudSponsoredRouted;
   /** `sidebar`: the background cloud work or unread cloud chat(s) this sidebar card covers (also powers the "Why am I seeing this?" modal). */
   sidebar?: CloudSponsoredSidebarContext;
-  /** True when a `routed` or `sidebar` request delivered the account's one-time starts-on notice. */
-  noticeDelivered?: boolean;
   /**
    * `routed`, once its request went: whether its proof counted for the lane's computer (it keeps that
    * computer at the price with ads), whatever the partner answered. False: no such effect known (the day's

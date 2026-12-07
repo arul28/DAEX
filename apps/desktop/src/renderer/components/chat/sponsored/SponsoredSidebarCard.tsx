@@ -10,16 +10,16 @@ import {
 } from "../../../../shared/adeCloud";
 import { cloudAdsViewOf } from "../../../../shared/cloudAdPriceWords";
 import { laneDisplayName } from "../../../../shared/laneDisplayName";
-import { openExternalUrl } from "../../../lib/openExternal";
 import { registerAccountOwnedCache } from "../../../state/accountOwnedCaches";
 import { activityStore } from "../../../state/activityStore";
 import { adeCloudInstanceIdForMachine, useAdeCloudLaneComputers } from "../../../state/adeCloudLaneIndex";
-import { refreshCloudAccount, useCloudAccount } from "../../../state/cloudAccountStore";
+import { cloudAccountGeneration, useCloudAccount } from "../../../state/cloudAccountStore";
 import { onNextInput, personActiveWithin } from "../../../state/sponsoredPresence";
 import { preloadGravityRenderer } from "./SponsoredGravityCard";
-import { holdSponsoredPlace, releaseSponsoredPlace, useOnScreen, useSponsoredPlaceFree, useSponsoredPlaceHolder } from "./sponsoredOnScreen";
+import { holdSponsoredPlace, releaseSponsoredPlace, useSponsoredPlaceFree, useSponsoredPlaceHolder } from "./sponsoredOnScreen";
 import { getActiveSponsoredChatContext, prefetchLatestChatAd, sponsoredSurface } from "./sponsoredPrefetch";
 import { sponsoredDevice } from "./sponsoredTurn";
+import { hiddenSponsoredKeys, useSponsoredView } from "./sponsoredView";
 import { SponsoredWhyButton } from "./SponsoredWhyModal";
 import { useDocumentVisible } from "./useSponsoredViewer";
 
@@ -29,8 +29,8 @@ import { useDocumentVisible } from "./useSponsoredViewer";
  * Shows ONE quiet, compact card right above the left sidebar footer whenever:
  * - No sponsored card is currently visible in the main pane (strict 1-card-per-window rule;
  *   holds the window place `yields: true` and immediately steps aside if the open chat shows a card).
- * - The account has ads on and either active background cloud compute (running cloud computers
- *   or Cloud iPhone needing ad coverage) OR recent unread finished cloud chats waiting in the sidebar.
+ * - The account has ads on (with the notice already seen) and either active background cloud compute
+ *   (running cloud computers or Cloud iPhone needing ad coverage) OR recent unread finished cloud chats.
  * - The person is actively using the window (`activeMinutes`) and server spacing (`gapMinutes`) passed.
  */
 
@@ -38,47 +38,26 @@ const SIDEBAR_SETTLE_MS = 5_000;
 const SIDEBAR_FALLBACK_MS = 90_000;
 const SIDEBAR_FLOOR_MS = 25_000;
 const SIDEBAR_STOP_MS = 15 * 60_000;
-const SIDEBAR_VIEWABLE_MS = 1_000;
-const SIDEBAR_STOPS = new Set<CloudSponsoredAdAnswer["reason"]>(["off", "plan", "country", "consent", "unverified"]);
+const SIDEBAR_STOPS = new Set<CloudSponsoredAdAnswer["reason"]>(["off", "plan", "country", "consent", "notice", "unverified"]);
 const MAX_UNREAD_PREFETCH_PER_SESSION = 5;
+const UNREAD_WARM_DEBOUNCE_MS = 2_000;
 
 let sidebarLastAskedAt = Number.NEGATIVE_INFINITY;
 let sidebarNextAt = 0;
-const sidebarHiddenKeys = new Set<string>();
-const sidebarViewedLinks = new Set<string>();
 const warmedUnreadChats = new Set<string>();
 
 registerAccountOwnedCache("sponsored: sidebar card state", () => {
   sidebarLastAskedAt = Number.NEGATIVE_INFINITY;
   sidebarNextAt = 0;
-  sidebarHiddenKeys.clear();
-  sidebarViewedLinks.clear();
   warmedUnreadChats.clear();
 });
 
-function sendSidebarLink(key: string, url: string | null): void {
-  if (!url || sidebarViewedLinks.has(key)) return;
-  sidebarViewedLinks.add(key);
-  void window.ade?.cloud?.sponsoredViewed?.(url)?.then((ok) => {
-    if (!ok) sidebarViewedLinks.delete(key);
-  }, () => sidebarViewedLinks.delete(key));
-}
-
-function sidebarViewabilityUrl(impUrl: string, ev: "measured" | "viewable"): string | null {
-  try {
-    const url = new URL(impUrl);
-    url.searchParams.append("ev", ev);
-    url.searchParams.append("sdk", "ade-js");
-    url.searchParams.append("sv", "1");
-    return url.toString();
-  } catch {
-    return null;
-  }
-}
-
-function fallbackSidebarMessages(sidebar: CloudSponsoredSidebarContext): CloudSponsoredMessage[] {
+function sidebarMessages(withText: boolean, sidebar: CloudSponsoredSidebarContext | null): CloudSponsoredMessage[] {
+  if (!withText) return [];
   const active = getActiveSponsoredChatContext();
-  if (active.messages.length > 0) return active.messages;
+  const activeMessages = active.getMessages();
+  if (activeMessages.length > 0) return activeMessages;
+  if (!sidebar) return [];
   const lane = sidebar.laneName ? laneDisplayName({ name: sidebar.laneName }) : null;
   const topic = lane ?? active.title ?? (sidebar.kind === "phone" ? "iOS app testing on cloud iPhone" : "Software engineering workspace");
   return [{ role: "user", content: `Working on ${topic}` }];
@@ -93,7 +72,11 @@ function useWarmUnreadCloudChats(enabled: boolean, format: CloudSponsoredFormat)
     if (format !== "inline") preloadGravityRenderer();
     if (!cloudIndex.known) return;
 
+    let timer: number | null = null;
+    let lastItemsRef = activityStore.getState().itemsById;
+
     const warmFromActivity = () => {
+      timer = null;
       if (warmedUnreadChats.size >= MAX_UNREAD_PREFETCH_PER_SESSION) return;
       const activeChatId = getActiveSponsoredChatContext().chatId;
       const items = Object.values(activityStore.getState().itemsById)
@@ -127,8 +110,21 @@ function useWarmUnreadCloudChats(enabled: boolean, format: CloudSponsoredFormat)
       }
     };
 
+    const scheduleWarm = () => {
+      if (warmedUnreadChats.size >= MAX_UNREAD_PREFETCH_PER_SESSION) return;
+      const nextItemsRef = activityStore.getState().itemsById;
+      if (nextItemsRef === lastItemsRef) return;
+      lastItemsRef = nextItemsRef;
+      if (timer != null) return;
+      timer = window.setTimeout(warmFromActivity, UNREAD_WARM_DEBOUNCE_MS);
+    };
+
     warmFromActivity();
-    return activityStore.subscribe(warmFromActivity);
+    const unsub = activityStore.subscribe(scheduleWarm);
+    return () => {
+      unsub();
+      if (timer != null) window.clearTimeout(timer);
+    };
   }, [enabled, docVisible, format, cloudIndex.known, cloudIndex.computers, cloudIndex.cloudComputers]);
 }
 
@@ -138,11 +134,9 @@ export function SponsoredSidebarCard({ visible }: { visible: boolean }) {
   const sidebarRules = rules?.sidebar ?? null;
   const view = cloudAdsViewOf(account);
   const adsFormat: CloudSponsoredFormat = account?.sponsored?.format ?? "below_reply";
-  useWarmUnreadCloudChats(visible && Boolean(view?.available && view?.on), adsFormat);
-  const canShow = visible
-    && Boolean(sidebarRules)
-    && Boolean(view?.available)
-    && Boolean(view?.on || (view?.startsOn && !view.noticeSeen && view.noticeDue === true));
+  const noticeReady = Boolean(view?.available && view?.on && !view.noticeDue);
+  useWarmUnreadCloudChats(visible && noticeReady, adsFormat);
+  const canShow = visible && Boolean(sidebarRules) && noticeReady;
 
   if (!canShow || !rules || !sidebarRules || !view) return null;
 
@@ -219,8 +213,9 @@ function SponsoredSidebarCardLive({
     }
 
     function send(withText: boolean, pendingSidebar: CloudSponsoredSidebarContext | null) {
+      const generation = cloudAccountGeneration();
       const active = getActiveSponsoredChatContext();
-      const messages = !withText ? [] : pendingSidebar ? fallbackSidebarMessages(pendingSidebar) : active.messages;
+      const messages = sidebarMessages(withText, pendingSidebar);
       void askSidebar({
         instanceId: null,
         chatId: active.chatId ?? "sidebar",
@@ -237,12 +232,8 @@ function SponsoredSidebarCardLive({
       })
         .then((answer): CloudSponsoredAdAnswer | null => answer, () => null)
         .then((answer) => {
-          if (!live) return;
+          if (!live || cloudAccountGeneration() !== generation) return;
           if (!answer) return later(SIDEBAR_FALLBACK_MS);
-          if (answer.noticeDelivered) {
-            refreshCloudAccount();
-            return later(SIDEBAR_FLOOR_MS);
-          }
           if (answer.reason === "needs_text" && answer.sidebar) {
             if (withText || !placeFreeRef.current) return later(SIDEBAR_FALLBACK_MS);
             return send(true, answer.sidebar);
@@ -280,7 +271,7 @@ function SponsoredSidebarCardLive({
   }, [receivedAt, windowMs]);
 
   const hiddenKey = card ? `${card.sidebar.chatId}:${card.key}` : null;
-  const showing = card !== null && docVisible && hiddenKey !== null && !sidebarHiddenKeys.has(hiddenKey);
+  const showing = card !== null && docVisible && hiddenKey !== null && !hiddenSponsoredKeys.has(hiddenKey);
 
   // Strictly yielding: any main-pane card immediately takes the window's one place.
   useEffect(() => {
@@ -294,32 +285,14 @@ function SponsoredSidebarCardLive({
 
   const holds = holder === slotId;
   const cardRef = useRef<HTMLElement | null>(null);
-  const halfOnScreen = useOnScreen(cardRef, 0.5, holds && showing);
-
-  // Gravity viewability beacons: only once half on screen in a visible window.
-  useEffect(() => {
-    const impUrl = card?.ad.impUrl ?? null;
-    if (!holds || !showing || !halfOnScreen || !docVisible || !card || !impUrl) return;
-    sendSidebarLink(card.ad.id, impUrl);
-    sendSidebarLink(`${card.ad.id} measured`, sidebarViewabilityUrl(impUrl, "measured"));
-    if (sidebarViewedLinks.has(`${card.ad.id} viewable`)) return;
-    const timer = window.setTimeout(
-      () => sendSidebarLink(`${card.ad.id} viewable`, sidebarViewabilityUrl(impUrl, "viewable")),
-      SIDEBAR_VIEWABLE_MS,
-    );
-    return () => window.clearTimeout(timer);
-  }, [holds, showing, halfOnScreen, docVisible, card]);
+  const open = useSponsoredView(cardRef, card?.ad ?? null, holds && showing);
 
   if (!holds || !showing || !card) return null;
 
   const hide = () => {
-    sidebarHiddenKeys.add(`${card.sidebar.chatId}:${card.key}`);
+    hiddenSponsoredKeys.add(`${card.sidebar.chatId}:${card.key}`);
     setCard(null);
     void window.ade?.cloud?.sponsoredHide?.({ chatId: card.sidebar.chatId, turnId: card.key }).catch(() => undefined);
-  };
-
-  const open = () => {
-    if (isGravityUrl(card.ad.clickUrl)) openExternalUrl(card.ad.clickUrl);
   };
 
   const label = test || card.ad.test ? "Ad · test" : "Ad";

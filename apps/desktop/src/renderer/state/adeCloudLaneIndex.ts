@@ -292,10 +292,10 @@ export function useAdeCloudLaneForBinding(binding: OpenProjectBinding | null | u
 export function useAdeCloudInstanceIdForBinding(binding: OpenProjectBinding | null | undefined): string | null {
   const index = useAdeCloudLaneComputers();
   if (!binding) return null;
-  const laneId = adeCloudLaneForBinding(binding, index.computers)?.instanceId ?? null;
-  if (laneId) return laneId;
+  const laneInstanceId = adeCloudLaneForBinding(binding, index.computers)?.instanceId ?? null;
+  if (laneInstanceId) return laneInstanceId;
   if (binding.kind !== "remote") return null;
-  return adeCloudInstanceIdForMachine({ targetId: binding.targetId, machineKey: binding.targetId }, index);
+  return adeCloudInstanceIdForMachine({ hostname: binding.hostname, targetId: binding.targetId, machineKey: binding.targetId }, index);
 }
 
 /** The DAEX Cloud `instanceId` for a machine reference (`ChatPaneScope.cloudMachine`), or null. */

@@ -2356,6 +2356,7 @@ struct WorkChatSessionView: View {
               sessionId: session.id,
               turnId: host.turnId,
               slot: sponsoredSlot,
+              instanceId: sponsoredChatInstanceId,
               freeModels: sponsoredChatFreeModels,
               holdsPhone: sponsoredChatHoldsPhone,
               chatTitle: sponsoredChatTitle

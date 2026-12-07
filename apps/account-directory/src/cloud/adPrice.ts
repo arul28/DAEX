@@ -830,13 +830,18 @@ export async function proofDayFull(env: GravityEnv, userId: string, now: number)
 
 type TargetColumn = "instance_id" | "phone_id";
 
+/** Server-owned card key prefixes (`sponsoredCards.ts` re-exports these). */
+export const TIMED_KEY_PREFIX = "timed:";
+export const ROUTED_KEY_PREFIX = "routed:";
+export const SIDEBAR_KEY_PREFIX = "sidebar:";
+
 /**
  * A routed or sidebar background card's proof (`sponsoredCards.ts`, keys
  * `routed:<ms>` and `sidebar:<ms>`, matched case-exactly): one window for its
  * background computer or phone and nothing more. Nobody looked at that lane,
  * so it is no card request there: it backs no message and clears no opening.
  */
-const NOT_ROUTED = "(substr(turn_id, 1, 7) <> 'routed:' and substr(turn_id, 1, 8) <> 'sidebar:')";
+const NOT_ROUTED = `(substr(turn_id, 1, ${ROUTED_KEY_PREFIX.length}) <> '${ROUTED_KEY_PREFIX}' and substr(turn_id, 1, ${SIDEBAR_KEY_PREFIX.length}) <> '${SIDEBAR_KEY_PREFIX}')`;
 
 /** The newest card request (kind `reply`: a reply's proof, a timed card's, or a send's mark; never a routed card's) on computer `id`, or on any of the account's phone sessions; 0 with none. */
 const lastCardSql = (userId: string, column: TargetColumn, id: string | null): Sql => (column === "instance_id"

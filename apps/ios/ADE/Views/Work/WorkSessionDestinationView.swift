@@ -782,7 +782,10 @@ struct WorkSessionDestinationView: View {
   }
 
   var sessionCloudMachineKey: String? {
-    chatContext?.machineKey
+    if personalChat {
+      return personalChatMachineKey ?? syncService.remoteChatMachineKey(sessionId: sessionId)
+    }
+    return chatContext?.machineKey
       ?? syncService.remoteChatMachineKey(sessionId: sessionId)
       ?? syncService.focusedMachineKey
   }
@@ -3155,7 +3158,8 @@ struct WorkSessionDestinationView: View {
   private var sponsoredHeldPhoneTaskKey: String {
     let phoneId = accountCloud.account?.pricing?.phone?.phoneId ?? ""
     let active = normalizedWorkChatSessionStatus(session: session, summary: chatSummary) == "active"
-    return "\(sessionId)|\(phoneId)|\(sponsoredTurnsEnded)|\(active)"
+    let appActive = CloudSponsoredStore.shared.appActive
+    return "\(sessionId)|\(phoneId)|\(sponsoredTurnsEnded)|\(active)|\(appActive)"
   }
 
   @MainActor
@@ -3163,10 +3167,11 @@ struct WorkSessionDestinationView: View {
     let found = await cloudHeldPhoneId(sessionId: sessionId)
     sponsoredHeldPhoneId = found
     guard found == nil,
+          CloudSponsoredStore.shared.appActive,
           normalizedWorkChatSessionStatus(session: session, summary: chatSummary) == "active",
           accountCloud.account?.phoneOn == true else { return }
     try? await Task.sleep(for: .seconds(12))
-    while !Task.isCancelled, sponsoredHeldPhoneId == nil {
+    while !Task.isCancelled, sponsoredHeldPhoneId == nil, CloudSponsoredStore.shared.appActive {
       if let midTurn = await cloudHeldPhoneId(sessionId: sessionId) {
         sponsoredHeldPhoneId = midTurn
         return

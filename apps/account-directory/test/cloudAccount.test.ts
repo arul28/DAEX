@@ -12357,7 +12357,7 @@ describe("Pricing v3's ad price", () => {
       expect(harness.row("select calls from cloud_free_model_meters where user_id = ?", OWNER).calls).toBe(300);
     });
 
-    it("prefetch caches a card without writing proofs, resetting Free Models, or marking shown_by; cacheOnly skips Gravity; visible reply-end counts once without re-asking Gravity", async () => {
+    it("prefetch caches a card without writing proofs, resetting Free Models, or marking shown_by; visible reply-end counts once without re-asking Gravity", async () => {
       Object.assign(harness.env, { GRAVITY_INFERENCE_KEY: "gr_inf_test", GRAVITY_INFERENCE: "all" });
       setting("gravity_inference", "all");
       harness.insert("cloud_free_model_consent", { user_id: OWNER, consent: "granted", email_hash: "f".repeat(64), decided_at: NOW, country: "US", terms_version: CLOUD_FREE_MODELS_TERMS_VERSION });
@@ -12373,10 +12373,6 @@ describe("Pricing v3's ad price", () => {
       // Anti-cheese: prefetch wrote NO reply proof, did NOT reset the Free Models meter, and left shown_by empty.
       expect(harness.rows("select turn_id from cloud_ad_proofs where user_id = ? and turn_id = 't-pf'", OWNER)).toEqual([]);
       expect(harness.row("select shown_by from cloud_sponsored_turns where user_id = ? and turn_id = 't-pf'", OWNER).shown_by).toBe("");
-      // cacheOnly returns the cached card with empty messages and zero Gravity calls.
-      const cached = await ask({ turnId: "t-pf", phase: "prefetch", cacheOnly: true, messages: [] });
-      expect(cached.ad).toMatchObject({ brand: "Neon" });
-      expect(gravity).toHaveLength(2);
       // Visible reply-end serves the cached card (still 2 Gravity calls), marks shown_by, and counts ONE proof.
       const shown = await ask({ turnId: "t-pf" });
       expect(shown.ad).toMatchObject({ brand: "Neon" });
