@@ -671,9 +671,9 @@ export function useWorkspacePathOpener(args: {
   const routeState = location.state as { laneId?: unknown } | null;
   const laneId = laneIdArg
     ?? (typeof routeState?.laneId === "string" ? routeState.laneId : null);
-  // The tools-pane Files panel only exists inside the Work tab. Anywhere else
-  // (a chat rendered under /prs, personal chats) the full Files tab is the only
-  // destination that can actually show the file.
+  // The tools-pane Files panel only exists beside Work chats. Anywhere else (a
+  // chat rendered under /prs, personal chats, the CTO view drawn over Work) the
+  // full Files tab is the only destination that can actually show the file.
   const filesPanelBeside = useContext(FilesPanelBesideChatContext);
   const inWorkSurface = filesPanelBeside && location.pathname.startsWith("/work");
   const runsOnTab = usePinTargetsTab(runtimePin);
