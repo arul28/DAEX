@@ -518,18 +518,12 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
     }
     const accountUserId = options.accountUserId?.() ?? null;
     if (!accountUserId) return false;
-    const read = async (): Promise<unknown> => {
-      const row = await settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY);
-      if (!row.ok) throw new Error(row.message);
-      return row.value;
-    };
-    let before: unknown;
-    try {
-      before = await read();
-    } catch (error) {
-      options.logger?.warn("mcp_registry.transport_repair_failed", { server: server.name, reason: error instanceof Error ? error.message : String(error) });
+    const first = await settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY);
+    if (!first.ok) {
+      options.logger?.warn("mcp_registry.transport_repair_failed", { server: server.name, reason: first.message });
       return false;
     }
+    const before = first.value;
     let changed = false;
     const next = normalizeMcpRegistry(before).map((entry) => {
       if (entry.name !== server.name || entry.transport !== server.transport || !sameMcpServerUrl(entry.url, server.url ?? "")) return entry;
@@ -540,8 +534,8 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
     // The store has no compare-and-set: read again right before the write and
     // give up if anything moved, so an edit saved meanwhile is never undone
     // (the next check repairs it then).
-    const again = await read().catch(() => undefined);
-    if (JSON.stringify(again) !== JSON.stringify(before)) {
+    const again = await settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY);
+    if (!again.ok || JSON.stringify(again.value) !== JSON.stringify(before)) {
       options.logger?.info?.("mcp_registry.transport_repair_deferred", { server: server.name });
       return false;
     }
@@ -664,23 +658,29 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
      * transport is not the one that answered is corrected in the account's
      * list (`repaired` names those), so it works without being added again.
      */
-    async connections(rawServers: unknown, args: { force?: boolean } = {}): Promise<McpRegistryResult<McpRegistryConnections>> {
+    async connections(names: readonly string[], args: { force?: boolean } = {}): Promise<McpRegistryResult<McpRegistryConnections>> {
       // Checks send the account's saved header values, so they go only to a
-      // server as the account saved it: the definitions asked about are
-      // looked up by name in the saved list.
-      const saved = options.settings ? await options.settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY) : null;
-      if (saved && !saved.ok) return saved;
-      const savedByName = saved ? new Map(normalizeMcpRegistry(saved.value).map((server) => [server.name, server])) : null;
-      const servers = normalizeMcpRegistry(rawServers)
-        .map((server) => (savedByName ? savedByName.get(server.name) : server))
-        .filter((server): server is McpRegistryServer & { url: string } =>
-          server != null && server.transport !== "stdio" && Boolean(server.url) && server.enabled);
-      const checked = await Promise.all(servers.map((server) => checkServer(server, args.force === true)));
+      // server as the account saved it: each name is looked up in the saved
+      // list, never taken from the caller.
+      if (!options.settings) return { ok: true, value: { connections: [], repaired: [] } };
+      const saved = await options.settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY);
+      if (!saved.ok) return saved;
+      const savedByName = new Map(normalizeMcpRegistry(saved.value).map((server) => [server.name, server]));
+      const checked = await Promise.all([...new Set(names)].map(async (name) => {
+        const server = savedByName.get(name);
+        if (!server) {
+          const result: McpServerConnection = { server: name, state: "failed", message: "It isn't in your account's list yet.", checkedAt: new Date().toISOString() };
+          return { result, repaired: false };
+        }
+        if (server.transport === "stdio" || !server.url || !server.enabled) return null;
+        return await checkServer({ ...server, url: server.url }, args.force === true);
+      }));
+      const done = checked.filter((entry) => entry != null);
       return {
         ok: true,
         value: {
-          connections: checked.map((entry) => entry.result),
-          repaired: checked.filter((entry) => entry.repaired).map((entry) => entry.result.server),
+          connections: done.map((entry) => entry.result),
+          repaired: done.filter((entry) => entry.repaired).map((entry) => entry.result.server),
         },
       };
     },

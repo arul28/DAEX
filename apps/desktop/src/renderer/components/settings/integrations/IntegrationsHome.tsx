@@ -355,7 +355,7 @@ export function IntegrationsHome({
   const [query, setQuery] = useState("");
   const [addingOwn, setAddingOwn] = useState(false);
   // A sign-in waits on the browser for minutes; the grid stays usable meanwhile.
-  const { signingIn, signIn: signInFromGrid } = useMcpSignIn(registry.signIn);
+  const { signingIn, signIn: signInFromGrid } = useMcpSignIn({ signIn: registry.signIn });
 
   const needle = query.trim().toLowerCase();
   const servers = registry.servers;

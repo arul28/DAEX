@@ -1036,7 +1036,7 @@ import type {
   ComposioWhereScope,
 } from "../../../shared/composioConnections";
 import type { MacAppId, MacAppSettings } from "../../../shared/types/macAppsIntegration";
-import type { McpRegistryServer } from "../../../shared/mcpRegistry";
+import { normalizeMcpRegistry, type McpRegistryServer } from "../../../shared/mcpRegistry";
 import type {
   McpRegistryCheck,
   McpRegistryConnections,
@@ -1942,6 +1942,12 @@ function prChatLinkBoolean(raw: unknown, field: string): boolean | undefined {
 const ATTENTION_ACCOUNT_READ_MS = 6_000;
 /** A live computer on a list read this recently wins over a missing saved-chat answer. */
 const SAVED_CHAT_LIVE_LIST_MS = 5 * 60_000;
+
+/** The DAEX account signed in on this computer, or null. */
+function signedInAccountUserId(): string | null {
+  const status = getSharedAccountAuthService().getStatus();
+  return status.signedIn ? status.userId?.trim() || null : null;
+}
 
 export function registerIpc({
   getCtx,
@@ -6889,8 +6895,7 @@ export function registerIpc({
   handle(IPC.passwordsProjects, async (): Promise<PasswordsProject[]> => {
     const out = new Map<string, PasswordsProject>();
     const refusalPool = localRuntimeConnectionPool ?? projectRecoveryConnectionPool;
-    const status = getSharedAccountAuthService().getStatus();
-    const accountUserId = status.signedIn ? status.userId?.trim() || null : null;
+    const accountUserId = signedInAccountUserId();
     for (const root of localRecentRoots()) {
       // A project the brain refused as too slow to open is left out: reading
       // its git config here could freeze this process's main thread.
@@ -13966,10 +13971,7 @@ export function registerIpc({
     },
     // To correct a server saved with the wrong transport, in the brain's copy.
     settings: accountSettingsSyncService,
-    accountUserId: () => {
-      const status = getSharedAccountAuthService().getStatus();
-      return status.signedIn ? status.userId?.trim() || null : null;
-    },
+    accountUserId: signedInAccountUserId,
   });
   const stopMcpRenewal = mcpRegistryService.startRenewal();
   app.once("will-quit", () => {
@@ -13989,7 +13991,10 @@ export function registerIpc({
   handle(
     IPC.mcpRegistryConnections,
     async (_event, args?: { servers?: unknown; force?: boolean }): Promise<McpRegistryResult<McpRegistryConnections>> =>
-      await mcpRegistryService.connections(args?.servers, { force: args?.force === true }),
+      await mcpRegistryService.connections(
+        normalizeMcpRegistry(args?.servers).map((server) => server.name),
+        { force: args?.force === true },
+      ),
   );
   handle(
     IPC.mcpRegistrySetSecret,

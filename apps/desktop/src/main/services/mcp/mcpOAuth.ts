@@ -241,9 +241,20 @@ export async function readProtectedResourceMetadata(
  * resource on the host is not its sign-in, and the sign-in would refuse it)?
  */
 export async function publishedSignIn(mcpUrl: URL, fetchImpl: McpFetch, signal: AbortSignal): Promise<boolean> {
-  const metadata = await readProtectedResourceMetadata(mcpUrl, fetchImpl, signal);
+  const signIn = metadataSignIn(await readProtectedResourceMetadata(mcpUrl, fetchImpl, signal), mcpUrl);
+  return signIn.issuer != null && signIn.forThisServer;
+}
+
+/**
+ * What protected-resource metadata says about signing in to this server: the
+ * authorization server it names (null for none), the resource it is for, and
+ * whether that resource is this server. The check that offers Sign in and the
+ * sign-in itself read it the same way.
+ */
+function metadataSignIn(metadata: Record<string, unknown> | null, mcpUrl: URL): { issuer: string | null; resource: string; forThisServer: boolean } {
   const issuer = Array.isArray(metadata?.authorization_servers) ? str(metadata.authorization_servers[0]) : null;
-  return issuer != null && isResourceForServer(str(metadata?.resource) ?? mcpUrl.toString(), mcpUrl);
+  const resource = str(metadata?.resource) ?? mcpUrl.toString();
+  return { issuer, resource, forThisServer: isResourceForServer(resource, mcpUrl) };
 }
 
 async function discoverAuthServer(
@@ -256,16 +267,16 @@ async function discoverAuthServer(
   const challenge = probe.kind === "sign-in" ? probe : { resourceMetadataUrl: null, scope: null };
   if (challenge.resourceMetadataUrl && !isAllowedMcpAuthEndpoint(challenge.resourceMetadataUrl, mcpUrl)) return refused;
   const resourceMetadata = await readProtectedResourceMetadata(mcpUrl, fetchImpl, signal, challenge.resourceMetadataUrl);
+  const published = metadataSignIn(resourceMetadata, mcpUrl);
   // A server that let an anonymous client in offers a sign-in only through its
   // published metadata; without it there is nothing to sign in to, and the
   // spec's fixed-path guesses below would point at the wrong place.
-  const servers = Array.isArray(resourceMetadata?.authorization_servers) ? resourceMetadata.authorization_servers : [];
-  if (probe.kind === "open" && !str(servers[0])) return null;
-  const issuer = str(servers[0]) ?? mcpUrl.origin;
-  const resource = str(resourceMetadata?.resource) ?? mcpUrl.toString();
+  if (probe.kind === "open" && !published.issuer) return null;
+  const issuer = published.issuer ?? mcpUrl.origin;
+  const resource = published.resource;
   // RFC 9728: the metadata must describe this server. A token minted for
   // another resource would otherwise be handed to this one.
-  if (!isResourceForServer(resource, mcpUrl)) return "The server's sign-in settings name a different server.";
+  if (!published.forThisServer) return "The server's sign-in settings name a different server.";
   if (!isAllowedMcpAuthEndpoint(issuer, mcpUrl)) return refused;
   const issuerUrl = new URL(issuer);
   let raw: Record<string, unknown> | null = null;

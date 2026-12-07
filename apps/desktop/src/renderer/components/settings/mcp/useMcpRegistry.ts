@@ -217,14 +217,6 @@ export function useMcpRegistry(): McpRegistryApi {
     }));
     const isNewest = (name: string) => checkIds.current.get(name) === ids.get(name);
     setChecking((current) => new Set([...current, ...ids.keys()]));
-    const settle = (answers: ReadonlyMap<string, McpServerConnection>) => {
-      setConnections((current) => {
-        const next = new Map(current);
-        for (const [name, entry] of answers) if (isNewest(name)) next.set(name, entry);
-        return next;
-      });
-      setChecking((current) => new Set([...current].filter((name) => !(ids.has(name) && isNewest(name)))));
-    };
     let answers: ReadonlyMap<string, McpServerConnection>;
     try {
       const result = await read({ servers: targets, force });
@@ -239,7 +231,12 @@ export function useMcpRegistry(): McpRegistryApi {
       const checkedAt = new Date().toISOString();
       answers = new Map(targets.map((server) => [server.name, { server: server.name, state: "failed", message, checkedAt }]));
     }
-    settle(answers);
+    setConnections((current) => {
+      const next = new Map(current);
+      for (const [name, entry] of answers) if (isNewest(name)) next.set(name, entry);
+      return next;
+    });
+    setChecking((current) => new Set([...current].filter((name) => !(ids.has(name) && isNewest(name)))));
   }, []);
 
   const reload = useCallback(async (syncFirst = false): Promise<void> => {

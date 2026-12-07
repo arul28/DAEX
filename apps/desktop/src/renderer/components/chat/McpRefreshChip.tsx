@@ -45,7 +45,7 @@ export function McpRefreshChip({
 }) {
   const [status, setStatus] = React.useState<ChatMcpChanges>(NO_CHANGES);
   const [needsSignIn, setNeedsSignIn] = React.useState<string[]>([]);
-  const { signingIn, signIn } = useMcpSignIn(undefined, {
+  const { signingIn, signIn } = useMcpSignIn({
     signedIn: "This chat picks it up with your next message. New chats get it too, with every provider.",
   });
   const [settingsTick, setSettingsTick] = React.useState(0);

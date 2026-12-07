@@ -66,7 +66,7 @@ function VendorAccountCard({
 }) {
   const [label, setLabel] = useState(server.label || (server.name === entry.id ? entry.name : server.name));
   const [busy, setBusy] = useState(false);
-  const { signingIn: signingInName, signIn: signInWithToast } = useMcpSignIn(registry.signIn);
+  const { signingIn: signingInName, signIn: signInWithToast } = useMcpSignIn({ signIn: registry.signIn });
   const signingIn = signingInName === server.name;
 
   useEffect(() => {

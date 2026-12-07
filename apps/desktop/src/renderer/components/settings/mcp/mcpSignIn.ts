@@ -36,10 +36,14 @@ const SIGNED_IN = "New chats can use its tools, with every provider, on every co
  * to the plain sign-in; the settings page passes its own, which reloads the
  * page after.
  */
-export function useMcpSignIn(
-  signIn: (server: McpRegistryServer) => Promise<McpSignInOutcome> = signInToMcpServer,
-  { signedIn = SIGNED_IN }: { signedIn?: string } = {},
-) {
+export function useMcpSignIn({
+  signIn = signInToMcpServer,
+  signedIn = SIGNED_IN,
+}: {
+  signIn?: (server: McpRegistryServer) => Promise<McpSignInOutcome>;
+  /** The success toast's line. */
+  signedIn?: string;
+} = {}) {
   const [signingIn, setSigningIn] = useState<string | null>(null);
   const run = useCallback(async (server: McpRegistryServer): Promise<boolean> => {
     const name = server.label || server.name;

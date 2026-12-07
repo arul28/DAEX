@@ -12,6 +12,7 @@ import { carriesMcpSignIn, sameMcpServerTarget } from "../../../shared/mcpRegist
 import { providerLoadedMcpServers, providerOwnMcpServerNames } from "./mcpProviderConfigScan";
 import {
   claudeUserServersForLaunch,
+  mergeClaudeLaunchServers,
   NPX_DIRECT_OWN_SERVER_PROVIDERS,
   prepareClaudeUserServers,
   prepareProviderUserNpxDirect,
@@ -160,7 +161,7 @@ export function createChatUserMcp(args: { projectRoot: string; logger?: Logger |
     applyClaude(options: ClaudeMcpOptions): ReadonlyMap<string, string> {
       const none = new Map<string, string>();
       if (options.strictMcpConfig || !options.settingSources?.length || !options.cwd) return none;
-      const { servers, standIns } = claudeUserServersForLaunch(launcher, {
+      const user = claudeUserServersForLaunch(launcher, {
         env: (options.env ?? process.env) as NodeJS.ProcessEnv,
         cwd: options.cwd,
         projectRoots: [args.projectRoot],
@@ -168,12 +169,9 @@ export function createChatUserMcp(args: { projectRoot: string; logger?: Logger |
         skipNames: new Set(Object.keys(options.mcpServers ?? {})),
         launchServers: options.mcpServers ?? {},
       });
-      if (!Object.keys(servers).length) return none;
-      // A launch server now running under the user's name is not passed twice.
-      const replaced = new Set(standIns.values());
-      const launch = Object.fromEntries(Object.entries(options.mcpServers ?? {}).filter(([name]) => !replaced.has(name)));
-      options.mcpServers = { ...servers, ...launch };
-      return standIns;
+      if (!Object.keys(user.servers).length) return none;
+      options.mcpServers = mergeClaudeLaunchServers(options.mcpServers ?? {}, user);
+      return user.standIns;
     },
   };
 }

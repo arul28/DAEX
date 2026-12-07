@@ -276,8 +276,11 @@ function claudeEffectiveServers(
 type ClaudePlan = {
   own: Array<{ name: string; stdio: StdioCandidate }>;
   inherited: Array<{ name: string; server: ClaudeLaunchServer }>;
-  /** Own remote servers ADE also gives the launch at the same URL: replaced by ADE's signed-in entry. */
-  /** The user's server `name` runs the launch's server `replaces` instead. */
+  /**
+   * Own remote servers ADE also gives the launch at the same URL: the user's
+   * server `name` runs the launch's server `replaces` instead (its URL and
+   * sign-in), under the user's name.
+   */
   shadowed: Array<{ name: string; server: ClaudeLaunchServer; replaces: string }>;
 };
 
@@ -353,10 +356,22 @@ export async function prepareClaudeUserServers(launcher: NpxDirectLauncher, args
 
 /**
  * The user's servers a Claude launch adds, and `standIns`: a user's server
- * name → the launch server it now runs. Drop those launch servers from the
- * launch, so Claude runs one copy of a server, under the user's own name.
+ * name → the launch server it now runs (merge with `mergeClaudeLaunchServers`).
  */
 export type ClaudeUserServers = { servers: Record<string, ClaudeLaunchServer>; standIns: ReadonlyMap<string, string> };
+
+/**
+ * The launch's full MCP config: the user's servers, then the launch's own
+ * except those now running under a user's name, so Claude runs one copy of a
+ * server.
+ */
+export function mergeClaudeLaunchServers<T>(
+  launch: Readonly<Record<string, T>>,
+  user: ClaudeUserServers,
+): Record<string, T | ClaudeLaunchServer> {
+  const replaced = new Set(user.standIns.values());
+  return { ...user.servers, ...Object.fromEntries(Object.entries(launch).filter(([name]) => !replaced.has(name))) };
+}
 
 function claudeUserServers(launcher: NpxDirectLauncher, plan: ClaudePlan, args: ClaudeUserServersArgs): ClaudeUserServers {
   return {

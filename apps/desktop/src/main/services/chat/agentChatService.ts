@@ -656,7 +656,7 @@ import {
   type McpRegistryState,
 } from "../../../shared/mcpRegistry";
 import { noteMcpTurnedAway } from "../mcp/mcpTurnedAway";
-import { mcpLaunchTarget, registryServerOfTool, type McpLaunchTarget } from "../mcp/mcpLaunchRecord";
+import { launchedUnchanged, mcpLaunchRecord, registryServerOfTool, withStandIns, type McpLaunchRecord } from "../mcp/mcpLaunchRecord";
 import { isMcpSignInFailure } from "../mcp/mcpSignInFailure";
 import { readCachedMcpRegistry } from "../mcp/mcpRegistryCache";
 import type { McpRegistryAuthLookup } from "../mcp/mcpRegistryService";
@@ -14389,18 +14389,7 @@ export function createAgentChatService(args: {
    * In memory only: a chat with no live runtime gets every server on its next
    * launch anyway. Read by `mcpRegistryChatStatus` (the "Refresh chat" chip).
    */
-  const mcpRegistryLaunchedBySession = new WeakMap<ManagedChatSession, {
-    epoch: number;
-    targets: ReadonlyMap<string, McpLaunchTarget>;
-    /** The ones ADE handed to the provider (not left to its own config): what a removal takes away on refresh. */
-    passed: ReadonlySet<string>;
-    /**
-     * The names the provider runs registry servers under: each registry name,
-     * and the user's own name where Claude runs a registry server in place of
-     * the user's copy (`producthunt` for the registry's `ProductHunt`).
-     */
-    knownAs: ReadonlyMap<string, string>;
-  }>();
+  const mcpRegistryLaunchedBySession = new WeakMap<ManagedChatSession, McpLaunchRecord>();
 
   /**
    * Registry servers an agent in each chat was turned away from for want of a
@@ -14432,8 +14421,7 @@ export function createAgentChatService(args: {
   /** Records the user's names Claude runs registry servers under (`chatUserMcp.applyClaude`'s stand-ins). */
   const noteMcpLaunchStandIns = (managed: ManagedChatSession, standIns: ReadonlyMap<string, string>): void => {
     const launched = mcpRegistryLaunchedBySession.get(managed);
-    if (!launched || !standIns.size) return;
-    mcpRegistryLaunchedBySession.set(managed, { ...launched, knownAs: new Map([...launched.knownAs, ...standIns]) });
+    if (launched) mcpRegistryLaunchedBySession.set(managed, withStandIns(launched, standIns));
   };
 
   /**
@@ -14496,12 +14484,7 @@ export function createAgentChatService(args: {
     // same epoch (redaction, status lookups) see what it already runs.
     const epoch = runtimeTeardownEpoch(managed);
     if (mcpRegistryLaunchedBySession.get(managed)?.epoch !== epoch) {
-      mcpRegistryLaunchedBySession.set(managed, {
-        epoch,
-        targets: new Map(Object.entries(registry.servers).map(([name, server]) => [name, mcpLaunchTarget(server)])),
-        knownAs: new Map(Object.keys(registry.servers).map((name) => [name, name])),
-        passed: new Set(Object.keys(passed ?? {})),
-      });
+      mcpRegistryLaunchedBySession.set(managed, mcpLaunchRecord(epoch, registry.servers, Object.keys(passed ?? {})));
     }
     const { gaps } = registry;
     const key = gaps.join("\n");
@@ -14545,13 +14528,13 @@ export function createAgentChatService(args: {
       // that was refused): a new sign-in changes the target and ends it.
       ...[...(hits ?? [])].filter((name) => {
         const server = current[name];
-        return server && server.type !== "stdio" && launched.targets.get(name)?.key === mcpLaunchTarget(server).key;
+        return server && server.type !== "stdio" && launchedUnchanged(launched, name, server);
       }),
     ])].filter((name) => !callerOwns(name)).sort();
     const removed = [...launched.passed].filter((name) => !Object.hasOwn(current, name) && !callerOwns(name)).sort();
     const added: CallerMcpServers = {};
     for (const [name, server] of Object.entries(current)) {
-      if (launched.targets.get(name)?.key !== mcpLaunchTarget(server).key && !callerOwns(name)) added[name] = server;
+      if (!launchedUnchanged(launched, name, server) && !callerOwns(name)) added[name] = server;
     }
     if (!Object.keys(added).length) return { missing: [], changed: [], removed, needsSignIn };
     const leftOut = chatUserMcp.registryServersLeftToProvider(chatMcpTarget(managed), added);

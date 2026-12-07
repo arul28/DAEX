@@ -83,8 +83,10 @@ export function mcpServerStatusView(status: McpServerStatus): { label: string; t
   }
 }
 
-/** True when the person can fix it with the Sign in button. */
-export function mcpStatusWantsSignIn(status: McpServerStatus): boolean {
+/** A status the person can fix with the Sign in button. */
+export type McpSignInStatus = Extract<McpServerStatus, { kind: "needs-sign-in" | "sign-in-expired" | "sign-in-to-use" }>;
+
+export function mcpStatusWantsSignIn(status: McpServerStatus): status is McpSignInStatus {
   return status.kind === "needs-sign-in" || status.kind === "sign-in-expired" || status.kind === "sign-in-to-use";
 }
 

@@ -40,6 +40,40 @@ export function mcpLaunchTarget(server: CallerMcpServers[string]): McpLaunchTarg
   return { key: JSON.stringify([server.type, server.url, credential]), url: server.url, credential };
 }
 
+/** What one runtime of a chat was started with. */
+export type McpLaunchRecord = {
+  /** The runtime epoch it was read in: a teardown bumps it, and the next launch records afresh. */
+  epoch: number;
+  targets: ReadonlyMap<string, McpLaunchTarget>;
+  /** The ones ADE handed to the provider (not left to its own config): what a removal takes away on refresh. */
+  passed: ReadonlySet<string>;
+  /**
+   * The names the provider runs registry servers under: each registry name,
+   * and the user's own name where Claude runs a registry server in place of
+   * the user's copy (`producthunt` for the registry's `ProductHunt`).
+   */
+  knownAs: ReadonlyMap<string, string>;
+};
+
+export function mcpLaunchRecord(epoch: number, servers: CallerMcpServers, passed: Iterable<string>): McpLaunchRecord {
+  return {
+    epoch,
+    targets: new Map(Object.entries(servers).map(([name, server]) => [name, mcpLaunchTarget(server)])),
+    passed: new Set(passed),
+    knownAs: new Map(Object.keys(servers).map((name) => [name, name])),
+  };
+}
+
+/** Adds the user's names Claude runs registry servers under (`chatUserMcp.applyClaude`'s stand-ins). */
+export function withStandIns(record: McpLaunchRecord, standIns: ReadonlyMap<string, string>): McpLaunchRecord {
+  return standIns.size ? { ...record, knownAs: new Map([...record.knownAs, ...standIns]) } : record;
+}
+
+/** Does the registry still give this server what the runtime started it with (same place, same credential)? */
+export function launchedUnchanged(record: McpLaunchRecord, name: string, server: CallerMcpServers[string]): boolean {
+  return record.targets.get(name)?.key === mcpLaunchTarget(server).key;
+}
+
 /**
  * The registry server a tool result came from: by the server name the
  * provider reports, else by the `mcp__<name>__` tool prefix. `knownAs` maps
@@ -50,8 +84,8 @@ export function registryServerOfTool(
   knownAs: ReadonlyMap<string, string>,
   call: { tool: string; mcp?: { server?: string } | null },
 ): string | null {
-  const named = call.mcp?.server;
-  if (named && knownAs.has(named)) return knownAs.get(named)!;
+  const direct = call.mcp?.server ? knownAs.get(call.mcp.server) : undefined;
+  if (direct) return direct;
   for (const [name, registryName] of knownAs) {
     if (call.tool.startsWith(`mcp__${name}__`)) return registryName;
   }

@@ -22,7 +22,7 @@ import { McpSecretWarnings, mcpServerHoldsPlainSecret } from "./McpSecretWarning
 import { McpServerDialog } from "./McpServerDialog";
 import { useMcpSignIn } from "./mcpSignIn";
 import { missingMcpSecrets, useMcpRegistry, type McpRegistryApi, type McpRegistryLevel } from "./useMcpRegistry";
-import { mcpServerStatus, mcpServerStatusView, mcpStatusWantsSignIn, type McpServerStatus } from "./mcpServerStatus";
+import { mcpServerStatus, mcpServerStatusView, mcpStatusWantsSignIn, type McpServerStatus, type McpSignInStatus } from "./mcpServerStatus";
 import "./mcpServers.css";
 import "../integrations/integrationPage.css";
 import { isImeComposing } from "../../../lib/imeComposition";
@@ -131,7 +131,7 @@ export function McpServersSection() {
   const [busy, setBusy] = useState<string | null>(null);
   // A sign-in waits on the browser for minutes, so it is not `busy`: the rest
   // of the page stays usable while it runs.
-  const { signingIn, signIn: handleSignIn } = useMcpSignIn(registry.signIn);
+  const { signingIn, signIn: handleSignIn } = useMcpSignIn({ signIn: registry.signIn });
   const ready = registry.phase === "ready";
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
@@ -642,6 +642,7 @@ function SignInNote({
       </div>
     );
   }
+  if (!mcpStatusWantsSignIn(status)) return null;
   return (
     <div className="ade-modern-note" data-tone="warn" data-mcp-sign-in={status.kind === "sign-in-expired" ? "expired" : status.kind}>
       <Warning size={14} weight="fill" />
@@ -658,7 +659,7 @@ function SignInNote({
 }
 
 /** Why this server wants a sign-in, in the person's words. */
-function signInAsk(name: string, status: McpServerStatus): string {
+function signInAsk(name: string, status: McpSignInStatus): string {
   const everyone = `Sign in once here and every ${BRAND.NAME} agent can use it, on every computer.`;
   switch (status.kind) {
     case "sign-in-expired":
@@ -673,8 +674,6 @@ function signInAsk(name: string, status: McpServerStatus): string {
       return status.heldBack
         ? `${name} needs you to sign in. Until you do, it is held back from agents. ${everyone}`
         : `An agent's tool call to ${name} was turned away because nobody has signed in. ${everyone}`;
-    default:
-      return `${name} needs you to sign in. ${everyone}`;
   }
 }
 
