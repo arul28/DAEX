@@ -306,13 +306,31 @@ bypassPermissions`; `auto` uses the SDK's automatic gate. Changes mid-session vi
 - **What asks** (`claudeToolNeedsApproval`, `claudeToolGate.ts`; chats with no
   host permission policy). Claude's own allow rules (the person's
   `permissions.allow`) and permission mode answer first; `canUseTool` only
-  hears what Claude would ask about. In `default` and `acceptEdits` every MCP
-  tool call then gets a card, as the Claude CLI does, except DAEX's own servers
-  by exact name: `daex-cto` (only as the host's in-process `sdk` server) and
-  `daex-apps` (it raises its own approval card per action). Both shells
-  (`Bash`, `PowerShell`) ask in both modes; `default` also asks for writes,
-  edits and subagents. Claude's read-only built-ins never ask, `plan` has its
-  own fence, and `bypassPermissions` never asks.
+  hears what Claude would ask about. Manual (`default`) asks for every tool not
+  on `CLAUDE_NO_APPROVAL_TOOLS`, an exact-name allowlist built from the pinned
+  CLI's tool list (reads, Claude's own task and to-do bookkeeping, `Skill`,
+  `ToolSearch`, and the plan and question tools, which keep their own cards);
+  each entry says why in the code. A tool Claude adds later asks until it is
+  added there. Accept edits also runs the file-edit tools (`Write`, `Edit`,
+  `MultiEdit`, `NotebookEdit`); everything else off the list asks, like the
+  shells. Every MCP tool call gets a card in both modes, as the Claude CLI
+  does, except DAEX's own servers by exact name: `daex-cto` (only as the
+  host's in-process `sdk` server) and `daex-apps` (it raises its own approval
+  card per action). `auto` keeps the older rule (shells, writes, edits and
+  agents ask), `plan` has its own fence, and `bypassPermissions` never asks.
+- **Built-ins the CLI runs unasked.** The CLI never calls `canUseTool` for
+  most built-ins (measured on CLI 2.1.332: `Agent`, `CronCreate`,
+  `ScheduleWakeup`, `PushNotification`, `RemoteTrigger`, `SendMessage`,
+  `EnterWorktree`), so a lane chat's PreToolUse hook answers "ask" for any
+  tool `claudeToolNeedsHostAsk` names: Manual or Accept edits, off the
+  allowlist, and not a shell, file edit or MCP tool (the CLI already routes
+  those through its own check). A hook's "ask" outranks the person's allow
+  rules in the CLI, so the hook first reads the `permissions.allow` rules of
+  the layers the chat loads (`readClaudeAllowRules`: the Claude config dir's
+  `settings.json`, the lane's `.claude/settings.json` and
+  `.claude/settings.local.json`) and lets a bare-name or `Name(*)` rule run
+  the tool. Managed (enterprise) settings are not read, so their allow rules
+  still get a card.
 - **Allow for this chat** remembers a shell call by its exact command
   (`toolSessionApprovalKey`, `sessionApprovalGrants.ts`) and passes Claude no
   suggested rule for it (that rule can be a whole prefix); any other tool is
