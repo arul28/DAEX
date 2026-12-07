@@ -21,7 +21,9 @@
  * denied, 9 waiting for the user's approval; 5 cleared: an ended step agy took
  * out of its context when it compacted (seen 1.5.19, most of a long log).
  * Anything else (1 pending, 2 running, 8 generating, 11 queued) reads as
- * still running, which the importer skips.
+ * still running, which the importer skips. A call refused at its permission
+ * check is 7 with "user denied permission" in the step's `error_details`
+ * column (1.5.20), read as `refused`.
  *
  * A reply's or tool's step has its time at 5.6 (1 seconds). A tool's result
  * text opens with a "Created At: …" and a "Completed At: …" line, which are
@@ -70,7 +72,16 @@ export type AntigravityStep =
     status: AntigravityStepStatus;
   }
   | { kind: "message"; idx: number; senderId: string | null; title: string; content: string }
-  | { kind: "tool"; idx: number; toolCall: AntigravityToolCall; text: string; atMs: number | null; status: AntigravityStepStatus }
+  | {
+    kind: "tool";
+    idx: number;
+    toolCall: AntigravityToolCall;
+    text: string;
+    atMs: number | null;
+    status: AntigravityStepStatus;
+    /** The call was refused at its permission check (`error_details`; only `readAntigravitySteps` reads it). */
+    refused?: true;
+  }
   | { kind: "error"; idx: number; text: string }
   | { kind: "other"; idx: number; type: number };
 
@@ -195,11 +206,19 @@ function stepTime(payload: Uint8Array): number | null {
   return seconds && seconds > 0 ? seconds * 1000 : null;
 }
 
+/**
+ * A refused call's `error_details` (1.5.20): "permission check failed for
+ * … : user denied permission to run command". Matched on the words, not on a
+ * field number, so a renumbered field still reads.
+ */
+const REFUSAL = /\bdenied permission\b/i;
+
 export function parseAntigravityStep(
   idx: number,
   type: number,
   payload: Uint8Array | null,
   status: unknown = 3,
+  errorDetails: Uint8Array | null = null,
 ): AntigravityStep {
   if (!payload) return { kind: "other", idx, type };
   if (type === 14) {
@@ -236,19 +255,37 @@ export function parseAntigravityStep(
   if (call) {
     // A denied or unanswered call has no result.
     const resultText = text(payload, 140, 2, 1).replace(RESULT_HEADER, "");
-    return { kind: "tool", idx, toolCall: call, text: resultText, atMs: stepTime(payload), status: stepStatus(status) };
+    const refused = errorDetails !== null && REFUSAL.test(decoder.decode(errorDetails));
+    return {
+      kind: "tool",
+      idx,
+      toolCall: call,
+      text: resultText,
+      atMs: stepTime(payload),
+      status: stepStatus(status),
+      ...(refused ? { refused: true as const } : {}),
+    };
   }
   return { kind: "other", idx, type };
 }
 
 // ── reading ────────────────────────────────────────────────────────────────
 
-type StepRow = { idx?: unknown; type?: unknown; status?: unknown; payload?: unknown };
+type StepRow = { idx?: unknown; type?: unknown; status?: unknown; payload?: unknown; error?: unknown };
 
 function stepFromRow(row: StepRow): AntigravityStep[] {
   if (typeof row.idx !== "number" || typeof row.type !== "number") return [];
-  return [parseAntigravityStep(row.idx, row.type, row.payload instanceof Uint8Array ? row.payload : null, row.status)];
+  return [parseAntigravityStep(
+    row.idx,
+    row.type,
+    row.payload instanceof Uint8Array ? row.payload : null,
+    row.status,
+    row.error instanceof Uint8Array ? row.error : null,
+  )];
 }
+
+/** One step's `error_details` is read up to this many bytes; the refusal is in its first line. */
+const MAX_ERROR_BYTES = 4 * 1024;
 
 /** Log files and error codes already warned about, so a poll of a locked log warns once. */
 const warnedUnreadable = new Set<string>();
@@ -309,12 +346,19 @@ export function antigravityLastStepIndex(file: string): number | undefined {
 
 /** Steps after `afterIdx`, oldest first, at most `limit`. */
 export function readAntigravitySteps(file: string, afterIdx: number, limit = 200): AntigravityStep[] | undefined {
-  return withLog(file, (db) => db
-    .prepare(
-      "SELECT idx, step_type AS type, status, substr(step_payload, 1, ?) AS payload FROM steps WHERE idx > ? ORDER BY idx LIMIT ?",
-    )
-    .all<StepRow>(MAX_PAYLOAD_BYTES, afterIdx, limit)
-    .flatMap(stepFromRow));
+  return withLog(file, (db) => {
+    // `error_details` says whether a failed call was refused; a log without the column reads without it.
+    const hasErrorDetails = db
+      .prepare("SELECT 1 AS present FROM pragma_table_info('steps') WHERE name = 'error_details'")
+      .get() !== undefined;
+    const error = hasErrorDetails ? `substr(error_details, 1, ${MAX_ERROR_BYTES})` : "NULL";
+    return db
+      .prepare(
+        `SELECT idx, step_type AS type, status, substr(step_payload, 1, ?) AS payload, ${error} AS error FROM steps WHERE idx > ? ORDER BY idx LIMIT ?`,
+      )
+      .all<StepRow>(MAX_PAYLOAD_BYTES, afterIdx, limit)
+      .flatMap(stepFromRow);
+  });
 }
 
 /**

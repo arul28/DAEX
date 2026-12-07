@@ -12,6 +12,7 @@ pinned CLI when a pin moves.
 |---|---|
 | `apps/desktop/src/main/services/chat/acpHost/acpConnection.ts` | Spawn, process-tree kill, NDJSON JSON-RPC over stdio (stdout decoded across chunks; last unterminated line handled on exit). |
 | `…/acpHost/acpSession.ts`, `acpSessionPool.ts` | Session lifecycle; pooling keyed `{provider, cwd, env}` with idle TTL and a generation counter. |
+| `…/acpHost/acpSessionIdHolders.ts` | Which DAEX sessions hold each agent session id per process, so a replaced runtime's close never ends the live one's session. |
 | `…/acpHost/acpMidTurn.ts` | A message sent into a running turn, in the dialect's style (`prompt`, `ext`, `drain`); a `prompt`-style steer holds the turn open until it answers. |
 | `…/acpHost/acpEventTranslator.ts` | `session/update` → `AgentChatEvent`. |
 | `…/acpHost/acpPermissionBridge.ts` | `session/request_permission` → DAEX approval cards. |
@@ -60,6 +61,27 @@ pinned CLI when a pin moves.
   and failed the earlier one as "Turn already active". A send made while the
   first turn is shown (`showTurnBeforeRuntime`) waits before it gets here
   (`waitForTurnShownBeforeRuntime`); the join covers one that slipped past.
+- **A replaced runtime never keeps answering.** A start that a teardown or a
+  newer start superseded while it opened is refused, not adopted: it checks
+  before opening and again when its runtime exists, and its session is
+  closed while its senders take the chat's current start
+  (`AcpRuntimeSupersededError`). A session it rejoined is only released
+  (`keepAgentSession`), since a newer start may be taking it back. Left registered, its
+  permission handler answered the chat's requests on the pooled process, the
+  chat cancelled them as not its runtime, and the agent read every cancel as
+  "user denied permission". Two more guards stand behind it, for every ACP
+  provider:
+  - The connection gives a reverse request to the newest matching handler,
+    and `AcpSession.close` ends the agent's session (`session/close`, or a
+    private process) only when no other DAEX session on that process holds or
+    is rejoining the same session id.
+  - A permission request that reaches a runtime the chat no longer runs goes
+    to the live runtime when that one carries the same session on the same
+    process. While the chat has no runtime (a newer start is still opening)
+    it waits for the next one. Otherwise it is cancelled. Every case logs
+    `agent_chat.acp_permission_stale_runtime`. A request for the stored id while
+    a session rejoins it, or in the same chunk as the entry call's answer,
+    waits for the runtime instead of being refused.
 - **`session/cancel` is a notification** on every one of these CLIs; the request
   form answers `-32601`.
 - **Never inject the Codex-signed computer-use MCP** into ACP providers; MCP at

@@ -94,6 +94,7 @@ import {
   type AcpSessionConfigOption,
   type AcpStopReason,
 } from "./acpProtocolTypes";
+import { acpSessionIdHeldByAnother, holdAcpSessionId } from "./acpSessionIdHolders";
 import { acpSessionPool, type AcpPooledConnection, type AcpSessionPool } from "./acpSessionPool";
 
 /** A turn is bounded by the user, not by a timer. Cancel is the way out. */
@@ -302,8 +303,18 @@ export type AcpSession = {
    * reported.
    */
   noteCurrentModel(modelId: string): void;
-  /** End the session and release the pooled connection. Idempotent. */
-  close(reason: string): Promise<void>;
+  /**
+   * End the session and release the pooled connection. Idempotent.
+   *
+   * The agent's session itself (`session/close`, or a private process) ends
+   * only when no other DAEX session on this process holds or is rejoining the
+   * same session id: a chat whose runtime was replaced while the agent kept
+   * its session must not end it under the replacement. `keepAgentSession`
+   * asks for that outright (a start that lost to a newer one). Either way
+   * this session stops listening, and requests it already raised stay with
+   * whoever holds their card.
+   */
+  close(reason: string, options?: { keepAgentSession?: boolean }): Promise<void>;
 };
 
 export type { AcpMidTurnArgs, AcpMidTurnResult } from "./acpMidTurn";
@@ -476,6 +487,15 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
   ];
 
   let sessionId = "";
+  /** This session's claim on its agent session id (`acpSessionIdHolders.ts`). */
+  const sessionIdHolder = Symbol("acp-session");
+  let releaseSessionIdHold: () => void = () => undefined;
+  const holdSessionId = (id: string) => {
+    releaseSessionIdHold();
+    releaseSessionIdHold = holdAcpSessionId(connection, id, sessionIdHolder);
+  };
+  /** The stored id while `session/resume` or `session/load` runs for it. */
+  let rejoiningSessionId = "";
   let suppressUpdates = false;
   let closed = false;
   let cancelRequested = false;
@@ -683,7 +703,10 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         matches: (params) => {
           if (!params || typeof params !== "object" || Array.isArray(params)) return false;
           const requestSessionId = (params as { sessionId?: unknown }).sessionId;
-          return typeof requestSessionId === "string" && requestSessionId === sessionId;
+          // While it rejoins, the stored id is already this session's: a
+          // request for it then waits for the runtime (the coordinator holds
+          // it) instead of being refused as unhandled.
+          return typeof requestSessionId === "string" && requestSessionId === (sessionId || rejoiningSessionId);
         },
       },
     ),
@@ -748,6 +771,12 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
 
   try {
     let mode = entryPlan.mode;
+    // Held while rejoining, so a replaced runtime closing meanwhile leaves
+    // the session this one is about to take alone.
+    if (mode !== "new" && args.existingSessionId) {
+      holdSessionId(args.existingSessionId);
+      rejoiningSessionId = args.existingSessionId;
+    }
     /** The last rejoin method tried on this process, when it fell back to `session/new`. */
     let rejoinMode: AcpSessionEntryMode | null = null;
     while (mode !== "new") {
@@ -842,11 +871,15 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
       }
     }
   } catch (error) {
+    rejoiningSessionId = "";
+    releaseSessionIdHold();
     for (const unsubscribe of unsubscribers) unsubscribe();
     permissionBridge.rejectAll("the session could not be opened");
     leased.release();
     throw error;
   }
+  rejoiningSessionId = "";
+  holdSessionId(sessionId);
 
   noteAgentConfigOptions(initialConfigOptions);
   const localUsageBehavior = behaviorOf(dialect.localUsage);
@@ -1083,10 +1116,26 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
       if (model) telemetry.noteSignal({ kind: "current_model", modelId: plainModelId(model) });
     },
 
-    close: async (reason: string) => {
+    close: async (reason, options) => {
       if (closed) return;
       closed = true;
       midTurn.close();
+      const shared = acpSessionIdHeldByAnother(connection, sessionId, sessionIdHolder);
+      releaseSessionIdHold();
+      if (shared || options?.keepAgentSession === true) {
+        // Another DAEX session carries this agent session on: stop listening,
+        // and end nothing on the agent's side.
+        args.logger?.info("agent_chat.acp_session_released", {
+          provider: dialect.providerId,
+          acpSessionId: sessionId,
+          reason,
+          heldByAnother: shared,
+          openPermissionRequests: permissionBridge.openRequestIds().length,
+        });
+        detach();
+        leased.release();
+        return;
+      }
       permissionBridge.cancelAll(reason);
       const closeBehavior = hasAcpSessionCapability(agentCapabilities, "close")
         ? behaviorOf(dialect.closeSession)

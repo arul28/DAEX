@@ -1451,6 +1451,49 @@ describe("permission round trip", () => {
     await secondSession.close("test finished");
   });
 
+  it("lets the live session answer for an agent session a replaced one still holds, and never ends it under the live one", async () => {
+    // A chat's runtime replaced while the agent kept its session: both DAEX
+    // sessions sit on one agent session in one pooled process. The replaced
+    // one's chat cancels whatever reaches it, which the agent reads as the
+    // user's refusal; the live one runs Full access and allows.
+    const agent = createMockAcpAgent();
+    agent.on(ACP_METHOD.sessionResume, () => ({ result: {} }));
+    agent.on(ACP_METHOD.sessionClose, () => ({ result: {} }));
+    const pool = createAcpSessionPool();
+    openHarnesses.push(() => pool.disposeAll("test teardown"));
+    const open = (onPermissionRequested: (pending: AcpPendingPermission) => void) => openAcpSession({
+      dialect: kimiDialect,
+      cwd: "/lane/worktree",
+      spawnPlan: kimiDialect.buildSpawnPlan({ binaryPath: "/bin/kimi", cwd: "/lane/worktree", baseEnv: {} }),
+      sessionToken: "chat-1",
+      existingSessionId: "agent-session-1",
+      adeHasTranscript: true,
+      pool,
+      spawnOverride: () => agent.child,
+      callbacks: { onEvents: () => undefined, onPermissionRequested, onPermissionSettled: () => undefined },
+    });
+    const replaced = await withDeadline("replaced open", open((pending) => pending.cancel()));
+    const live = await withDeadline("live open", open((pending) => pending.select("allow")));
+    expect(live.connection).toBe(replaced.connection);
+    expect(live.sessionId).toBe(replaced.sessionId);
+
+    const ask = () => agent.callClient(ACP_METHOD.sessionRequestPermission, {
+      sessionId: "agent-session-1",
+      toolCall: { toolCallId: "tc1", title: "Run daex chat note", kind: "execute" },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+    });
+    await expect(withDeadline("permission", ask())).resolves.toMatchObject({ outcome: { outcome: "selected", optionId: "allow" } });
+
+    // Closing the replaced one ends nothing on the agent's side.
+    await replaced.close("replaced");
+    expect(agent.methodsReceived()).not.toContain(ACP_METHOD.sessionClose);
+    await expect(withDeadline("permission after release", ask())).resolves.toMatchObject({ outcome: { outcome: "selected", optionId: "allow" } });
+
+    // The last one holding it does end it.
+    await live.close("chat closed");
+    expect(agent.methodsReceived().filter((method) => method === ACP_METHOD.sessionClose)).toHaveLength(1);
+  });
+
   it("answers cancelled for every open request when the turn is cancelled", async () => {
     const harness = makeHarness(qwenDialect);
     harness.agent.on(ACP_METHOD.sessionCancel, () => ({ result: {} }));

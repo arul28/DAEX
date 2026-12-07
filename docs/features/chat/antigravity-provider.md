@@ -289,7 +289,11 @@ own log. What comes over ACP (verified 1.5.19, Windows):
 - A subagent's own steps never come over ACP. Its tool calls that need approval
   do, on the parent's session, with a `<childId>:<callId>` tool call id, and so
   does their `session/request_permission` (with the parent's `sessionId`), so
-  they show as rows and cards in the running turn.
+  they show as rows and cards in the running turn, under the parent chat's
+  permission policy (rechecked 1.5.20).
+- Refusing a subagent's call, with "deny" or a `cancelled` answer, makes agy
+  cancel that whole subagent at once (`CancelCascadeInvocation`, 1.5.20). It
+  never reports back.
 - Work after a turn (a daemon command, `IsDaemon`, that wakes agy when it
   finishes) comes over ACP as it happens (1.5.10): the tool's update and agy's
   reply, outside any turn.
@@ -309,8 +313,14 @@ So DAEX reads the logs for subagent cards only (`dialect.backgroundWork`,
   child's log for progress and the parent's for its result and any later
   launch, skipping unchanged files. agy's own replies and tool calls are never
   read from the log, since ACP already carried them.
-- An open child keeps the chat from idling out. A child silent for 30 min, or
-  every open child when agy exits, is reported stopped.
+- An open child keeps the chat from idling out. A child agy stopped is
+  reported stopped from its log: at once when it ends on a refused call
+  (status 7 with "user denied permission" in `error_details`, then any
+  cancelled siblings), saying which call was refused; after 10 s unchanged
+  when it ends on cancelled calls with no refusal. A child silent for 30 min,
+  or every open child when agy exits, is reported stopped too. agy settles a
+  step in place, so the poll reads a child again from its first step that was
+  still running or waiting for approval.
 - A card's transcript is the child's own log (`dialect.storedSubagentTranscript`,
   `antigravitySubagentTranscript.ts`): the parent's task and later messages,
   its thinking, replies, tool calls and results (a tool still running shows
@@ -328,8 +338,9 @@ So DAEX reads the logs for subagent cards only (`dialect.backgroundWork`,
   after 3 h (`SESSION_STALE_AFTER_MS`, the stale bar) is let go, so a dev
   server left up does not hold agy's process forever.
 - `steps.status`: 3 done, 6 cancelled (also a command stopped by
-  `session/cancel`), 12 interrupted (read as cancelled), 7 failed/denied, 9
-  awaiting approval, else running.
+  `session/cancel`), 12 interrupted (read as cancelled), 7 failed/denied
+  (a refusal names itself in `error_details`), 9 awaiting approval, else
+  running.
 
 ### Session log
 

@@ -194,8 +194,8 @@ export type AcpConnection = {
   onNotification(method: string, handler: (params: unknown) => void): () => void;
   /**
    * Answer an agent-to-client request. A matcher scopes a handler to one
-   * protocol object (for example, one session inside a pooled process).
-   * Returns unsubscribe.
+   * protocol object (for example, one session inside a pooled process). When
+   * several match, the newest registration answers. Returns unsubscribe.
    */
   onRequest(
     method: string,
@@ -405,7 +405,11 @@ export function createAcpConnection(args: CreateAcpConnectionArgs): AcpConnectio
 
   const answerReverseRequest = (id: AcpRpcId, method: string, params: unknown) => {
     const registrations = requestHandlers.get(method);
-    const registration = [...(registrations ?? [])].find((candidate) => {
+    // The newest matching handler answers. Two handlers match one request only
+    // when two DAEX sessions sit on the same agent session in this process:
+    // the older one is a runtime its chat replaced, and an answer from it
+    // (a cancel) reads to the agent as the user's refusal.
+    const registration = [...(registrations ?? [])].reverse().find((candidate) => {
       if (!candidate.matches) return true;
       try {
         return candidate.matches(params);
