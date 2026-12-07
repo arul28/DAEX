@@ -7,6 +7,7 @@ import {
   laneStartRefLabel,
   sameLaneStart,
   type LaneStart,
+  type LaneStartFrom,
 } from "../../../shared/laneStart";
 import { isSimpleLaneBranchPattern, renderLaneBranchPrefix } from "../../../shared/laneBranchName";
 import type { NewLaneDefaultsSnapshot, OpenProjectBinding } from "../../../shared/types";
@@ -52,6 +53,13 @@ export function DraftLaneStartText({ label, title }: { label: string; title?: st
   );
 }
 
+/** Before the defaults load, the trigger names the pick itself, never a branch it may not be. */
+const UNRESOLVED_START_LABEL: Record<LaneStartFrom, string> = {
+  default: "the default branch",
+  primary: "the main checkout's branch",
+  branch: "a branch",
+};
+
 export type DraftLaneStartPopoverProps = {
   /** The machine new lanes start on: its branches fill the list. Read only while open. */
   pin: OpenProjectBinding | null;
@@ -84,7 +92,7 @@ export function DraftLaneStartPopover(props: DraftLaneStartPopoverProps) {
   const { start, snapshot, overridden, disabled } = props;
   const [open, setOpen] = React.useState(false);
   const portalContainer = usePortalContainer();
-  const label = draftLaneStartLabel(start, snapshot) || "the default branch";
+  const label = draftLaneStartLabel(start, snapshot) || UNRESOLVED_START_LABEL[start.from];
   return (
     <Popover.Root open={open} onOpenChange={(next) => setOpen(next && !disabled)}>
       <Popover.Trigger asChild>

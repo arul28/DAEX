@@ -42325,6 +42325,22 @@ export function createAgentChatService(args: {
     return acpMcpServersFromCaller(callerMcpServersForLaunch(managed));
   };
 
+  const acpRuntimeStarts = new WeakMap<ManagedChatSession, { epoch: number; promise: Promise<AcpRuntime> }>();
+  /**
+   * One ACP start per chat at a time. The runtime is registered before its
+   * setup (mode, model, effort) finishes, and a send that arrived meanwhile
+   * once opened a second session or took the turn first: the earlier message
+   * then failed as "Turn already active" and the chat went idle over a working
+   * agent. A joined send resumes after the first one, which by then has its
+   * turn, so it queues behind it.
+   */
+  const ensureAcpSessionRuntime = (managed: ManagedChatSession): Promise<AcpRuntime> => {
+    if (acpRuntimeStarts.get(managed)?.epoch === runtimeTeardownEpoch(managed)) {
+      logger.info("agent_chat.acp_runtime_start_joined", { sessionId: managed.session.id });
+    }
+    return joinRuntimeStart(acpRuntimeStarts, managed, () => startAcpSessionRuntime(managed));
+  };
+
   /**
    * Open (or reuse) the ACP session backing this chat.
    *
@@ -42332,7 +42348,7 @@ export function createAgentChatService(args: {
    * not rearrangeable: dialect, spawn plan, then `openAcpSession`, then persist
    * the id the agent minted. Nothing in here writes a provider's config home.
    */
-  const ensureAcpSessionRuntime = async (managed: ManagedChatSession): Promise<AcpRuntime> => {
+  const startAcpSessionRuntime = async (managed: ManagedChatSession): Promise<AcpRuntime> => {
     const provider = managed.session.provider;
     if (!isAcpChatProvider(provider)) {
       throw new Error(`Session '${managed.session.id}' is not an ACP chat.`);
@@ -42523,7 +42539,12 @@ export function createAgentChatService(args: {
       existingRuntime: existing?.kind === "acp" ? existing : null,
       runtimeInvalidated: managed.runtimeInvalidated,
       hasExistingRuntime: existing !== null,
-      teardownExistingRuntime: () => teardownRuntime(managed, "handle_close"),
+      teardownExistingRuntime: () => {
+        // This start replacing its chat's old runtime must stay joinable.
+        const start = acpRuntimeStarts.get(managed);
+        teardownRuntime(managed, "handle_close");
+        if (start) start.epoch = runtimeTeardownEpoch(managed);
+      },
       nativeModeValue: provider === "devin"
         ? resolveDevinChatPermissionMode(managed.session)
         : acpNativeModeValue(permissionMode),
@@ -43186,6 +43207,7 @@ export function createAgentChatService(args: {
 
     let runtime: AcpRuntime;
     let behindActiveTurn: "queued" | "dropped" | null = null;
+    let refusedBehindActiveTurn = false;
     try {
       runtime = await ensureAcpSessionRuntime(managed);
       // Stopped during the start: the Stop ended the turn, so nothing is sent.
@@ -43217,6 +43239,7 @@ export function createAgentChatService(args: {
           // running turn's chat.
           behindActiveTurn = queued ? "queued" : "dropped";
         } else {
+          refusedBehindActiveTurn = live?.kind === "acp" && live.busy;
           throw new Error(validation.reason);
         }
       }
@@ -43225,14 +43248,19 @@ export function createAgentChatService(args: {
       if (shownEarly && settleTurnShownBeforeRuntime(managed, turnId)) return;
       // Setup failure. One visible error, then the terminal markers that
       // release the composer — a chat that never reaches `done` stays stuck
-      // with no way for the user to see why.
-      markSessionIdleWithFreshCache(managed);
+      // with no way for the user to see why. Refused behind another turn:
+      // that turn runs on, so its chat stays active (no Stop lost, no idle
+      // composer over a working agent).
+      if (!refusedBehindActiveTurn) markSessionIdleWithFreshCache(managed);
       const message = error instanceof Error ? error.message : String(error);
       // A crash before the runtime existed (during the handshake) never fires
       // onProcessExit, so the pool's rethrow is the only carrier of stderr.
       const stderrTail = managed.acpLastExitStderrTail ?? readAgentStderrTail(error);
       // Settings shows this as the provider's blocker: the agent's sentence, not the RPC lead-in.
-      reportProviderRuntimeFailure(provider, qwenExecutionSandboxRefusal(stderrTail, "chat") ?? acpAgentErrorText(message));
+      // A turn refused behind another one is no fault of the provider.
+      if (!refusedBehindActiveTurn) {
+        reportProviderRuntimeFailure(provider, qwenExecutionSandboxRefusal(stderrTail, "chat") ?? acpAgentErrorText(message));
+      }
       emitAcpTurnFailure(managed, turnId, message, stderrTail);
       emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
       emitChatEvent(managed, { type: "done", turnId, status: "failed", ...doneModel });

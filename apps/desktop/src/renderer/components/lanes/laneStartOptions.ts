@@ -87,7 +87,8 @@ export function startBranchItems(args: {
     {
       ref: START_PRIMARY_REF,
       label: "Main checkout's branch",
-      tag: primaryBranch || "detached",
+      // "detached" only once the defaults have loaded; before that the branch is unknown.
+      tag: primaryBranch || (args.snapshot ? "detached" : undefined),
       branch: pinnedBranch(byName.get(primaryBranch)),
       pinned: true,
     },
