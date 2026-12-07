@@ -10,7 +10,7 @@
 
 import { getSharedCloudApiEtagCache } from "../../../shared/cloudApiClient";
 import { cloudClientHeaders } from "../../../shared/cloudClientHeaders";
-import { cloneConditionalCacheValue, jwtSubjectScope, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
+import { InFlightGetCoalescer, jwtSubjectScope, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
 import { CLOUD_COMPUTER_LIMIT_CODE, readCloudComputerLimitDetail, readCloudPlanCleanup, readCloudReferralSummary, type CloudAccountState, type CloudComputerLimitDetail, type CloudComputerStatus, type CloudFreeUnlockResult } from "../../../shared/adeCloud";
 import {
   CLOUD_COMPUTER_FEATURES,
@@ -174,12 +174,7 @@ function statusOf(body: unknown, fallback: string): string {
 
 export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudProvider {
   const fetcher: FetchLike = deps.fetch ?? ((input, init) => fetch(input, init));
-  let writeEpoch = 0;
-  const inFlightGets = new Map<string, {
-    promise: Promise<unknown>;
-    etagEpoch: number;
-    writeEpoch: number;
-  }>();
+  const coalescer = new InFlightGetCoalescer();
 
   const assertSameAccount = (): void => {
     if (deps.signedInAccount && deps.signedInAccount() !== deps.account) {
@@ -212,8 +207,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     } = {},
   ): Promise<unknown> {
     if (method !== "GET") {
-      writeEpoch += 1;
-      inFlightGets.clear();
+      coalescer.invalidateWrites();
     }
     const base = deps.baseUrl()?.replace(/\/+$/, "");
     if (!base) throw new CloudProviderError(`${BRAND.NAME}'s account service isn't set up on this computer.`, "network", 0);
@@ -221,23 +215,12 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     const sharedEtag = getSharedCloudApiEtagCache();
     const etagCache = init.conditional && method === "GET" ? sharedEtag : null;
     const conditionalStartEpoch = sharedEtag.currentEpoch();
-    const startWriteEpoch = writeEpoch;
+    const startWriteEpoch = coalescer.currentWriteEpoch();
     const token = await accountToken();
     const conditionalSubject = etagCache ? jwtSubjectScope(token) : null;
     const conditionalLookup: ConditionalEtagLookup<unknown> | null = etagCache && conditionalSubject
       ? etagCache.lookup(conditionalSubject, url)
       : null;
-    const coalesceKey = method === "GET" && init.coalesce && !init.signal
-      ? `${deps.account}\0${url}`
-      : null;
-    if (coalesceKey) {
-      const existing = inFlightGets.get(coalesceKey);
-      if (existing && existing.etagEpoch === sharedEtag.currentEpoch() && existing.writeEpoch === writeEpoch) {
-        const value = await existing.promise;
-        assertSameAccount();
-        return cloneConditionalCacheValue(value);
-      }
-    }
     const execute = async (): Promise<unknown> => {
       // Cached after the first read: one OS probe per process. Not on the access
       // check, which every signed-in account polls: the id goes only to an
@@ -323,30 +306,25 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
         throw failure;
       }
       if (method !== "GET") {
-        writeEpoch += 1;
-        inFlightGets.clear();
+        coalescer.invalidateWrites();
         sharedEtag.clear();
-      } else if (etagCache && conditionalSubject && body !== null && startWriteEpoch === writeEpoch && (!init.validate || init.validate(body))) {
+      } else if (etagCache && conditionalSubject && body !== null && startWriteEpoch === coalescer.currentWriteEpoch() && (!init.validate || init.validate(body))) {
         etagCache.store(conditionalSubject, url, response.headers?.get?.("etag"), body, conditionalStartEpoch);
       }
       return body;
     };
+    const coalesceKey = method === "GET" && init.coalesce && !init.signal
+      ? `${deps.account}\0${url}`
+      : null;
     if (!coalesceKey) {
       return await execute();
     }
-    const entry = {
-      promise: execute(),
-      etagEpoch: conditionalStartEpoch,
-      writeEpoch: startWriteEpoch,
-    };
-    inFlightGets.set(coalesceKey, entry);
-    try {
-      return await entry.promise;
-    } finally {
-      if (inFlightGets.get(coalesceKey) === entry) {
-        inFlightGets.delete(coalesceKey);
-      }
-    }
+    return await coalescer.run(
+      coalesceKey,
+      { etagEpoch: sharedEtag.currentEpoch(), writeEpoch: coalescer.currentWriteEpoch() },
+      execute,
+      assertSameAccount,
+    );
   }
 
   return {

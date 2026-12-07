@@ -197,6 +197,12 @@ export function laneSizeIdOf(shape: { type: string; cpu: number; memory_gb: numb
 
 export type LaneShape = { lane_id: string; type: string; cpu: number; memory_gb: number };
 
+export type PreloadedKeptLanes = {
+  rows: ReadonlyArray<LaneShape>;
+  /** True only when the query returned every kept lane for the user (not truncated by a LIMIT). */
+  complete: boolean;
+};
+
 /**
  * Each lane's last size, as a message that continues one of its chats makes it
  * again (`chatMessages.ts` `laneFactsForChat`): its kept lane record's, else
@@ -209,14 +215,14 @@ export async function lastLaneSizeIds(
   userId: string,
   laneIds: readonly string[],
   macShown: () => Promise<boolean>,
-  preloaded?: { keptLanes?: ReadonlyArray<LaneShape> },
+  preloaded?: { keptLanes?: PreloadedKeptLanes },
 ): Promise<Map<string, CloudLaneSizeId | null>> {
   if (laneIds.length === 0) return new Map();
   const uniqueLaneIds = [...new Set(laneIds)];
   const shapes = new Map<string, LaneShape>();
   if (preloaded?.keptLanes) {
     const wanted = new Set(uniqueLaneIds);
-    for (const row of preloaded.keptLanes) {
+    for (const row of preloaded.keptLanes.rows) {
       if (wanted.has(row.lane_id) && !shapes.has(row.lane_id)) shapes.set(row.lane_id, row);
     }
   }
@@ -224,7 +230,7 @@ export async function lastLaneSizeIds(
   if (missingLaneIds.length > 0) {
     const lanes = JSON.stringify(missingLaneIds);
     const [kept, computers] = await Promise.all([
-      preloaded?.keptLanes && preloaded.keptLanes.length < 500
+      preloaded?.keptLanes?.complete
         ? Promise.resolve({ results: [] as LaneShape[] })
         : env.DB.prepare("select lane_id, type, cpu, memory_gb from cloud_lanes_without_computer where user_id = ? and lane_id in (select value from json_each(?))").bind(userId, lanes).all<LaneShape>(),
       env.DB.prepare("select lane_id, type, cpu, memory_gb from cloud_computers where user_id = ? and lane_id in (select value from json_each(?)) order by created_at desc").bind(userId, lanes).all<LaneShape>(),

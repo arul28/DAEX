@@ -673,13 +673,15 @@ async function handleWrite(
   }
 
   const updatedAt = new Date(clock.nowMs).toISOString();
-  // Indexed by position, not by a recomputed composite key: the batch below
-  // walks the same array in the same order, so position is already the join.
-  const sealed = await Promise.all(parsed.map((write) => sealValue(key, write.value)));
+  const sealedWrites = await Promise.all(
+    parsed.map(async (write) => ({ write, sealed: await sealValue(key, write.value) })),
+  );
   // Each check is its statement's own `where`: atomic per row, so a write
   // racing another machine's cannot slip between a read and a write.
-  const outcomes = await env.DB.batch(parsed.map((write, index) =>
-    vaultWriteStatement(env, userId, write, sealed[index]!, updatedAt, writerDeviceId, itemResults, clock)));
+  const outcomes = await env.DB.batch(
+    sealedWrites.map(({ write, sealed }) =>
+      vaultWriteStatement(env, userId, write, sealed, updatedAt, writerDeviceId, itemResults, clock)),
+  );
 
   if (!itemResults) return json({ ok: true, written: parsed.length, updatedAt });
 

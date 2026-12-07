@@ -296,6 +296,17 @@ export function createWebCloudNamespace(
     return shown;
   };
 
+  const resolveInstances = async (
+    api: CloudApiClient | null,
+    rawInstances: CloudInstance[] | null,
+    instancesError?: boolean,
+  ): Promise<CloudInstance[] | null> => {
+    const listedInstances = !instancesError && Array.isArray(rawInstances) ? rawInstances : null;
+    return listedInstances && api
+      ? await withUnconfirmed(api, listedInstances).catch(() => listedInstances)
+      : listedInstances;
+  };
+
   /**
    * No computer online: the plan, hours and the account's ADE Cloud computers
    * straight from the account server (`GET /cloud/bootstrap` when available,
@@ -304,19 +315,16 @@ export function createWebCloudNamespace(
    * person with no computer of their own still sees their cloud lanes. A failed
    * list leaves the computers unread and the plan standing.
    */
-  const accountOnly = async (): Promise<CloudMachinesResult> => {
+  const accountOnly = async (
+    preloadedAccountRead?: Promise<CloudMachinesResult["account"] | null>,
+  ): Promise<CloudMachinesResult> => {
     const api = webAccountCloudApi(accountClient);
     const seeded = accountClient.consumeBootstrapCloudBundle?.() ?? null;
     let account: NonNullable<CloudMachinesResult["account"]>;
     let instances: CloudInstance[] | null;
     if (seeded?.account) {
-      account = seeded.account as NonNullable<CloudMachinesResult["account"]>;
-      const listedInstances = !seeded.instancesError && Array.isArray(seeded.instances)
-        ? seeded.instances as CloudInstance[]
-        : null;
-      instances = listedInstances && api
-        ? await withUnconfirmed(api, listedInstances).catch(() => listedInstances)
-        : listedInstances;
+      account = seeded.account;
+      instances = await resolveInstances(api, seeded.instances, seeded.instancesError);
     } else {
       const bootstrapLease = accountClient.captureSessionLease?.() ?? null;
       const machinesEpochAtStart = accountClient.directoryMachinesEpoch?.();
@@ -349,15 +357,10 @@ export function createWebCloudNamespace(
           ).catch(() => undefined);
         }
         account = bootstrap.account;
-        const listedInstances = !bootstrap.instancesError && Array.isArray(bootstrap.instances?.data)
-          ? bootstrap.instances.data
-          : null;
-        instances = listedInstances && api
-          ? await withUnconfirmed(api, listedInstances).catch(() => listedInstances)
-          : listedInstances;
+        instances = await resolveInstances(api, bootstrap.instances?.data ?? null, bootstrap.instancesError);
       } else {
         const [accountResult, instancesResult] = await Promise.all([
-          billing.readAccount(),
+          (preloadedAccountRead ? preloadedAccountRead.then((value) => value ?? billing.readAccount()) : billing.readAccount()),
           api
             ? api.listComputers().then((listed) => withUnconfirmed(api, listed)).catch((error: unknown) => {
               // The page still shows the plan and hours; the computers come on the next read.
@@ -419,12 +422,12 @@ export function createWebCloudNamespace(
       );
     } catch (error) {
       // A brain too old to have the command leaves the plan and hours to the server.
-      if (error instanceof UnsupportedRemoteCommandError) return await accountOnly();
+      if (error instanceof UnsupportedRemoteCommandError) return await accountOnly(ownAccountRead);
       throw error;
     }
     // A brain too old to answer still leaves the plan and hours to the server.
     const fromComputer = machinesResultOf(answer);
-    return fromComputer ? await withOwnAds(fromComputer, ownAccountRead) : await accountOnly();
+    return fromComputer ? await withOwnAds(fromComputer, ownAccountRead) : await accountOnly(ownAccountRead);
   };
 
   const getStatus = async (): Promise<CloudStatus | null> => {

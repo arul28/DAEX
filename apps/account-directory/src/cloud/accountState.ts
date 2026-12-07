@@ -75,22 +75,23 @@ async function recentlyDeletedInstanceIds(env: CloudEnv, userId: string, now: nu
   return (rows.results ?? []).map((row) => row.instance_id);
 }
 
+export type AccountStatePreloaded = {
+  account?: AccountRow;
+  snapshot?: { shownComputers: ComputerRow[]; liveUsedMilli: number };
+  settings?: CloudSettings;
+  macShown?: boolean;
+};
+
 export async function buildAccountState(
   env: CloudEnv,
   userId: string,
   now: number,
   request?: Request,
-  preloaded?: {
-    account?: Awaited<ReturnType<typeof loadAccount>>;
-    shownComputers?: ComputerRow[];
-    liveUsedMilli?: number;
-    settings?: CloudSettings;
-    macShown?: boolean;
-  },
+  preloaded?: AccountStatePreloaded,
 ): Promise<CloudAccountState> {
   const account = preloaded?.account ?? await loadAccount(env, userId, now);
   const phonesConfigured = phoneAccessConfigured(env);
-  const needsSnapshot = preloaded?.shownComputers === undefined || preloaded?.liveUsedMilli === undefined;
+  const preloadedSnapshot = preloaded?.snapshot;
   // Wave 1: run all independent reads concurrently, reusing one atomic snapshot
   // for computers + live credits and hoisting phone access + period phones out
   // of the tail waterfall.
@@ -104,14 +105,13 @@ export async function buildAccountState(
     phoneAccessRead,
     periodPhoneRows,
   ] = await Promise.all([
-    needsSnapshot
-      ? accountWithUnsettledPhones(env, userId, now).then(async (read) => {
-          const shown = preloaded?.shownComputers
-            ?? await withBotLinks(env, read.computers.filter((computer) => computer.mac_delete_after_save_at == null));
-          const live = preloaded?.liveUsedMilli ?? read.liveUsedMilli ?? liveUsedMilli(account, [], now);
+    preloadedSnapshot
+      ? Promise.resolve({ computers: preloadedSnapshot.shownComputers, live: preloadedSnapshot.liveUsedMilli })
+      : accountWithUnsettledPhones(env, userId, now).then(async (read) => {
+          const shown = await withBotLinks(env, read.computers.filter((computer) => computer.mac_delete_after_save_at == null));
+          const live = read.liveUsedMilli ?? liveUsedMilli(account, [], now);
           return { computers: shown, live };
-        })
-      : Promise.resolve({ computers: preloaded!.shownComputers!, live: preloaded!.liveUsedMilli! }),
+        }),
     recentlyDeletedInstanceIds(env, userId, now),
     recentUsedMilli(env, userId, now),
     // A summary that can't be read or built (D1, Clerk, a code clash) never costs the account read its answer.
@@ -136,7 +136,7 @@ export async function buildAccountState(
           reportCloudFailure("cloud.phone_account_state_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
           return null;
         })
-      : Promise.resolve([] as PhoneRow[]),
+      : Promise.resolve<PhoneRow[]>([]),
   ]);
   const { computers, live } = snapshot;
   // What the person sees follows the account test tool's plan (`ownerAccounts.ts`); billing below stays the real plan.

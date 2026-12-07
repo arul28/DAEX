@@ -14,7 +14,7 @@
  */
 
 import { ACCOUNT_MACHINE_KEY_HEADER } from "./accountDirectory";
-import { ConditionalEtagCache, cloneConditionalCacheValue, jwtSubjectScope, type ConditionalEtagLookup } from "./conditionalEtagCache";
+import { ConditionalEtagCache, InFlightGetCoalescer, jwtSubjectScope, type ConditionalEtagLookup } from "./conditionalEtagCache";
 import { cloudSavedChatLaneUrl } from "./cloudSavedChats";
 import {
   CLOUD_CAPSULE_UPLOAD_HEADER,
@@ -54,6 +54,7 @@ import {
   type CloudBackupUploadCommit,
   type CloudBackupUploadStart,
   type CloudBackupUploadStarted,
+  type CloudBootstrapResponse,
   type CloudLaneBackup,
   type CloudCapsuleCommit,
   type CloudCapsuleManifest,
@@ -157,18 +158,7 @@ import type { CloudSponsoredRefusal } from "./adeCloud";
 import { cloudClientHeaders } from "./cloudClientHeaders";
 
 export type CloudApiFetch = (input: string, init?: RequestInit) => Promise<Response>;
-
-export type CloudBootstrapResponse = {
-  machines: {
-    machines?: unknown[];
-    forgotten?: unknown[];
-    removed?: unknown[];
-    wipes?: unknown[];
-  };
-  account: CloudAccountState;
-  instances: { data: CloudInstance[] } | null;
-  instancesError?: true;
-};
+export type { CloudBootstrapResponse };
 
 export type CloudApiClientOptions = {
   /** The account directory's origin (`https://…`), no trailing path. */
@@ -273,17 +263,11 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
   const base = options.baseUrl.replace(/\/+$/, "");
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const etagCache = sharedCloudApiEtagCache;
-  let writeEpoch = 0;
-  const inFlightConditionalGets = new Map<string, {
-    promise: Promise<unknown>;
-    etagEpoch: number;
-    writeEpoch: number;
-  }>();
+  const coalescer = new InFlightGetCoalescer();
 
   async function request<T>(method: string, path: string, init: RequestOptions = {}): Promise<T> {
     if (method !== "GET") {
-      writeEpoch += 1;
-      inFlightConditionalGets.clear();
+      coalescer.invalidateWrites();
     }
     // One limit for the whole call: the sign-in token's wait counts against it, and the fetch gets what is left.
     const limitMs = init.timeoutMs ?? timeoutMs;
@@ -297,7 +281,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     const conditionalRead = Boolean(init.conditional && method === "GET" && !init.rawResponse);
     let conditionalSubject: string | null = null;
     const conditionalStartEpoch = conditionalRead ? etagCache.currentEpoch() : 0;
-    const startWriteEpoch = writeEpoch;
+    const startWriteEpoch = coalescer.currentWriteEpoch();
     let conditionalLookup: ConditionalEtagLookup<unknown> | null = null;
     if (!init.anonymous) {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -325,15 +309,6 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
         machineKey = null;
       }
       if (machineKey) headers[ACCOUNT_MACHINE_KEY_HEADER] = machineKey;
-    }
-    const coalesceKey = conditionalRead && conditionalSubject && !init.headers && !init.renewedToken
-      ? `${conditionalSubject}\0${requestUrl}`
-      : null;
-    if (coalesceKey) {
-      const existing = inFlightConditionalGets.get(coalesceKey);
-      if (existing && existing.etagEpoch === etagCache.currentEpoch() && existing.writeEpoch === writeEpoch) {
-        return cloneConditionalCacheValue(await existing.promise) as T;
-      }
     }
     const execute = async (): Promise<T> => {
       const leftMs = limitMs - (Date.now() - startedAt);
@@ -387,7 +362,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
         }
         if (response.status === 403 && parsed && typeof parsed === "object" && (parsed as { code?: unknown }).code === "machine_signed_out") {
           etagCache.clear();
-          inFlightConditionalGets.clear();
+          coalescer.clear();
           const revokedAt = (parsed as { revokedAt?: unknown }).revokedAt;
           try {
             processMachineIdentity?.onMachineSignedOut?.({
@@ -408,29 +383,24 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
         );
       }
       if (method !== "GET") {
-        writeEpoch += 1;
-        inFlightConditionalGets.clear();
-      } else if (conditionalSubject && parsed !== null && startWriteEpoch === writeEpoch) {
+        coalescer.invalidateWrites();
+        etagCache.clear();
+      } else if (conditionalSubject && parsed !== null && startWriteEpoch === coalescer.currentWriteEpoch()) {
         etagCache.store(conditionalSubject, requestUrl, response.headers.get("etag"), parsed, conditionalStartEpoch);
       }
       return parsed as T;
     };
+    const coalesceKey = conditionalRead && conditionalSubject && !init.headers && !init.renewedToken
+      ? `${conditionalSubject}\0${requestUrl}`
+      : null;
     if (!coalesceKey) {
       return await execute();
     }
-    const entry = {
-      promise: execute(),
-      etagEpoch: conditionalStartEpoch,
-      writeEpoch: startWriteEpoch,
-    };
-    inFlightConditionalGets.set(coalesceKey, entry);
-    try {
-      return await entry.promise;
-    } finally {
-      if (inFlightConditionalGets.get(coalesceKey) === entry) {
-        inFlightConditionalGets.delete(coalesceKey);
-      }
-    }
+    return await coalescer.run(
+      coalesceKey,
+      { etagEpoch: etagCache.currentEpoch(), writeEpoch: coalescer.currentWriteEpoch() },
+      execute,
+    );
   }
 
   const launchPath = (launchId: string) => `${CLOUD_PATHS.launches}/${encodeURIComponent(launchId)}`;
@@ -458,7 +428,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** Clear conditional ETag responses (call on sign-out or account switch). */
     clearEtagCache: () => {
       etagCache.clear();
-      inFlightConditionalGets.clear();
+      coalescer.clear();
     },
     /* ---- List ---- */
     /** `enabled` false with `readOnly` true: blocked, but reading works (`reason` is the server's sentence). */

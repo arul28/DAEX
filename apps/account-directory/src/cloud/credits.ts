@@ -172,6 +172,31 @@ export async function unsettledPhoneMilli(env: Pick<CloudEnv, "DB">, account: Pi
   return (await unsettledPhoneMilliByUser(env, [account], now)).get(account.user_id) ?? 0;
 }
 
+/** The 3 atomic statements behind `accountWithUnsettledPhones` (also reused by `GET /cloud/bootstrap`). */
+export function accountSnapshotStatements(db: CloudEnv["DB"], userId: string): [D1PreparedStatement, D1PreparedStatement, D1PreparedStatement] {
+  return [
+    db.prepare("select * from cloud_accounts where user_id = ?").bind(userId),
+    db.prepare("select * from cloud_computers where user_id = ? and deleted_at is null").bind(userId),
+    liveCreditPhonesRead(db, userId),
+  ];
+}
+
+/** Parse the 3 results returned by `accountSnapshotStatements` into `{ account, computers, liveUsedMilli }`. */
+export function parseAccountSnapshot(
+  results: readonly (D1Result | undefined)[],
+  now: number,
+): { account: AccountRow | null; computers: ComputerRow[]; liveUsedMilli: number | null } {
+  const [accounts, computers, phones] = results;
+  const account = (accounts?.results?.[0] as AccountRow | undefined) ?? null;
+  const computerRows = (computers?.results ?? []) as ComputerRow[];
+  if (!account) return { account: null, computers: computerRows, liveUsedMilli: null };
+  return {
+    account,
+    computers: computerRows,
+    liveUsedMilli: liveUsedMilli(account, computerRows, now) + unsettledPhoneMilliOfRead(phones, account, now),
+  };
+}
+
 /**
  * The account row, its computers and its running credits phones from one
  * read, and the hours used now from them (`liveUsedMilli` plus the phones'
@@ -184,19 +209,7 @@ export async function accountWithUnsettledPhones(
   userId: string,
   now: number,
 ): Promise<{ account: AccountRow | null; computers: ComputerRow[]; liveUsedMilli: number | null }> {
-  const [accounts, computers, phones] = await env.DB.batch([
-    env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId),
-    env.DB.prepare("select * from cloud_computers where user_id = ? and deleted_at is null").bind(userId),
-    liveCreditPhonesRead(env.DB, userId),
-  ]);
-  const account = (accounts?.results?.[0] as AccountRow | undefined) ?? null;
-  const computerRows = (computers?.results ?? []) as ComputerRow[];
-  if (!account) return { account: null, computers: computerRows, liveUsedMilli: null };
-  return {
-    account,
-    computers: computerRows,
-    liveUsedMilli: liveUsedMilli(account, computerRows, now) + unsettledPhoneMilliOfRead(phones, account, now),
-  };
+  return parseAccountSnapshot(await env.DB.batch(accountSnapshotStatements(env.DB, userId)), now);
 }
 
 /** One account's running credits phones, as a statement for the caller's own batch (read with `unsettledPhoneMilliOfRead`). */

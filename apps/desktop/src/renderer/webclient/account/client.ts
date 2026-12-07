@@ -15,7 +15,8 @@ import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import type { AccountProjectChangeResult, AccountProjectListResult } from "../../../shared/accountProject";
 import type { CloudApiClientOptions } from "../../../shared/cloudApiClient";
 import { cloudClientHeaders } from "../../../shared/cloudClientHeaders";
-import { ConditionalEtagCache, cloneConditionalCacheValue, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
+import { ConditionalEtagCache, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
+import { BootstrapCloudSeedStore, parseBootstrapPayload, type WebBootstrapCloudSeedData } from "./bootstrapSeed";
 import {
   ACCOUNT_MACHINE_CLOUD_COMPUTER_CODE,
   ACCOUNT_MACHINE_CLOUD_COMPUTER_ERROR,
@@ -427,21 +428,6 @@ function devTestSnapshotOf(dev: DevTestSession, previous: BrowserAccountSnapshot
 
 /** How long one `/releases/latest` answer is reused. */
 const LATEST_RELEASES_REUSE_MS = 10 * 60_000;
-/** How long startup `/cloud/bootstrap` seed data may warm cloudAccess/accountOnly before falling back to live reads. */
-const BOOTSTRAP_CLOUD_SEED_TTL_MS = 30_000;
-
-type WebBootstrapCloudSeedData = {
-  readonly access: { enabled: boolean; reason: string | null } | null;
-  account: unknown | null;
-  instances: unknown[] | null;
-  readonly instancesError: boolean;
-};
-
-type WebBootstrapCloudSeed = WebBootstrapCloudSeedData & {
-  readonly userId: string;
-  readonly generation: number;
-  readonly atMs: number;
-};
 
 export class BrowserAccountClient {
   private session: BrowserAccountSession | null = null;
@@ -450,7 +436,7 @@ export class BrowserAccountClient {
   private refreshPromise: Promise<string> | null = null;
   private persistedSessionLoadPromise: Promise<PersistedBrowserAccountSession | null> | null = null;
   private readonly directoryEtagCache = new ConditionalEtagCache<unknown>({ maxEntries: 16 });
-  private bootstrapCloudSeed: WebBootstrapCloudSeed | null = null;
+  private readonly bootstrapSeedStore = new BootstrapCloudSeedStore();
   private readonly sessionClearListeners = new Set<() => void>();
   private currentSnapshot: BrowserAccountSnapshot;
   private readonly options: BrowserAccountClientOptions;
@@ -773,7 +759,7 @@ export class BrowserAccountClient {
 
   private clearSessionCaches(): void {
     this.machinesApplyEpoch += 1;
-    this.bootstrapCloudSeed = null;
+    this.bootstrapSeedStore.clear();
     this.directoryEtagCache.clear();
     clearAccountDirectoryEtagCache();
     for (const listener of [...this.sessionClearListeners]) {
@@ -828,48 +814,27 @@ export class BrowserAccountClient {
     return await this.signOut();
   }
 
-  private currentBootstrapSeed(): WebBootstrapCloudSeed | null {
-    const seed = this.bootstrapCloudSeed;
-    if (!seed) return null;
-    const nowMs = this.options.now?.() ?? Date.now();
-    if (
-      seed.userId !== (this.sessionUserId() ?? "")
-      || seed.generation !== this.sessionGeneration
-      || nowMs - seed.atMs >= BOOTSTRAP_CLOUD_SEED_TTL_MS
-    ) {
-      this.bootstrapCloudSeed = null;
-      return null;
-    }
-    return seed;
+  private bootstrapSeedContext() {
+    return {
+      userId: this.sessionUserId() ?? "",
+      generation: this.sessionGeneration,
+      nowMs: this.options.now?.() ?? Date.now(),
+    };
   }
 
   /** Fresh DAEX Cloud access answer seeded by startup `GET /cloud/bootstrap`, or null. */
-  peekBootstrapCloudAccess(): { enabled: boolean; reason: string | null } | null {
-    const access = this.currentBootstrapSeed()?.access ?? null;
-    return access ? { ...access } : null;
+  peekBootstrapCloudAccess() {
+    return this.bootstrapSeedStore.peekAccess(this.bootstrapSeedContext());
   }
 
   /** One-shot DAEX Cloud account state seeded by startup `GET /cloud/bootstrap`, or null. */
-  consumeBootstrapCloudAccount(): unknown | null {
-    const seed = this.currentBootstrapSeed();
-    if (!seed || seed.account === null) return null;
-    const account = cloneConditionalCacheValue(seed.account);
-    seed.account = null;
-    return account;
+  consumeBootstrapCloudAccount() {
+    return this.bootstrapSeedStore.consumeAccount(this.bootstrapSeedContext());
   }
 
   /** One-shot DAEX Cloud account + instances seeded by startup `GET /cloud/bootstrap`, or null. */
-  consumeBootstrapCloudBundle(): { account: unknown; instances: unknown[] | null; instancesError: boolean } | null {
-    const seed = this.currentBootstrapSeed();
-    if (!seed || seed.account === null) return null;
-    const bundle = {
-      account: cloneConditionalCacheValue(seed.account),
-      instances: seed.instances ? cloneConditionalCacheValue(seed.instances) : null,
-      instancesError: seed.instancesError,
-    };
-    seed.account = null;
-    seed.instances = null;
-    return bundle;
+  consumeBootstrapCloudBundle() {
+    return this.bootstrapSeedStore.consumeBundle(this.bootstrapSeedContext());
   }
 
   private storeBootstrapSeed(
@@ -878,12 +843,7 @@ export class BrowserAccountClient {
     expectedGeneration: number,
   ): void {
     if (!seed || !expectedSession || this.session !== expectedSession || this.sessionGeneration !== expectedGeneration) return;
-    this.bootstrapCloudSeed = {
-      ...seed,
-      userId: this.sessionUserId() ?? "",
-      generation: this.sessionGeneration,
-      atMs: this.options.now?.() ?? Date.now(),
-    };
+    this.bootstrapSeedStore.store(seed, this.bootstrapSeedContext());
   }
 
   async loadMachines(): Promise<BrowserAccountSnapshot> {
@@ -938,39 +898,6 @@ export class BrowserAccountClient {
     return this.getSnapshot();
   }
 
-  private parseBootstrapPayload(body: unknown): {
-    result: AdeAccountMachinesResult;
-    seed: WebBootstrapCloudSeedData | null;
-  } {
-    if (isRecord(body) && isRecord(body.machines)) {
-      const result = parseAccountMachinesResultPayload(body.machines);
-      let seed: WebBootstrapCloudSeedData | null = null;
-      if (isRecord(body.account)) {
-        const blocked = body.account.blocked === true;
-        const instancesError = body.instancesError === true;
-        const instances = !instancesError && isRecord(body.instances) && Array.isArray(body.instances.data)
-          ? body.instances.data
-          : null;
-        seed = {
-          // Only seed `access: enabled` when not blocked; a blocked account still
-          // queries `/cloud/access` so it receives the server's exact `reason`.
-          access: blocked ? null : { enabled: true, reason: null },
-          account: body.account,
-          instances,
-          instancesError,
-        };
-      }
-      return { result, seed };
-    }
-    if (isRecord(body) && Array.isArray(body.machines)) {
-      return { result: parseAccountMachinesResultPayload(body), seed: null };
-    }
-    return {
-      result: { state: "unavailable", machines: [], message: "The machine directory returned unreadable data." },
-      seed: null,
-    };
-  }
-
   private async readStartupBootstrapOrMachines(
     config: BrowserAccountConfig,
     accessToken: string,
@@ -1014,7 +941,7 @@ export class BrowserAccountClient {
       }
       if (response.status === 304 && lookup) {
         await response.body?.cancel().catch(() => undefined);
-        return this.parseBootstrapPayload(this.directoryEtagCache.touch(lookup));
+        return parseBootstrapPayload(this.directoryEtagCache.touch(lookup));
       }
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
@@ -1031,7 +958,7 @@ export class BrowserAccountClient {
       if (isRecord(body) && isRecord(body.machines)) {
         this.directoryEtagCache.store(subject, requestUrl, response.headers.get("etag"), body, startEpoch);
       }
-      return this.parseBootstrapPayload(body);
+      return parseBootstrapPayload(body);
     } catch {
       return {
         result: {
@@ -1291,24 +1218,28 @@ export class BrowserAccountClient {
     ) {
       return;
     }
-    const updatedSession: BrowserAccountSession = {
-      ...targetSession,
-      ...nextProfile,
-    };
-    this.session = updatedSession;
+    // Mutate profile fields in place on `targetSession` so concurrent
+    // `loadStartupMachines()` and `refreshSession()` identity checks
+    // (`this.session === activeSession`) remain valid for this same session.
+    targetSession.userId = nextProfile.userId;
+    targetSession.email = nextProfile.email;
+    targetSession.name = nextProfile.name;
+    targetSession.imageUrl = nextProfile.imageUrl;
     this.snapshot = {
       ...this.snapshot,
       ...nextProfile,
     };
-    if (updatedSession.refreshToken) {
+    // Skip persisting while a token refresh is already in flight (that refresh
+    // will persist the updated profile alongside its rotated refresh token).
+    if (targetSession.refreshToken && !this.refreshPromise && this.session === targetSession) {
       await this.sessionStore.save({
         version: 1,
-        refreshToken: updatedSession.refreshToken,
+        refreshToken: targetSession.refreshToken,
         issuer: config.issuer,
         clientId: config.clientId,
         ...nextProfile,
-        accessToken: updatedSession.accessToken,
-        accessTokenExpiresAtMs: updatedSession.expiresAtMs,
+        accessToken: targetSession.accessToken,
+        accessTokenExpiresAtMs: targetSession.expiresAtMs,
       }).catch(() => undefined);
     }
   }
@@ -1614,7 +1545,7 @@ export class BrowserAccountClient {
     }
     const conditionalEligible = request.method === "GET" && request.path === CLOUD_ACCOUNT_PATH;
     if (request.method !== "GET") {
-      this.bootstrapCloudSeed = null;
+      this.bootstrapSeedStore.clear();
     }
     const requestUrl = `${config.directoryBaseUrl}${request.path}`;
     const send = async (accessToken: string): Promise<{

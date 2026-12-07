@@ -445,10 +445,10 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
     return read;
   }
 
-  /** Every computer on the account (the server lists only the account's own). Coalesces concurrent calls for the same account. */
+  /** Every computer on the account (the server lists only the account's own). Coalesces concurrent calls for the same signed-in account. */
   function list(): Promise<CloudMachinesResult> {
     const accountId = deps.accountId?.() ?? null;
-    if (inFlightList && inFlightList.accountId === accountId) {
+    if (accountId !== null && inFlightList && inFlightList.accountId === accountId) {
       return inFlightList.promise;
     }
     const promise = (async (): Promise<CloudMachinesResult> => {

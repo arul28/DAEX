@@ -24,7 +24,7 @@ import {
 } from "./contract";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, pageCursorOf, pageCursorSql, readJson } from "./http";
 import { inList, projectKeysOf } from "./repositoryAddresses";
-import { lastLaneSizeIds, type LaneShape } from "./lanesWithoutComputer";
+import { lastLaneSizeIds, type PreloadedKeptLanes } from "./lanesWithoutComputer";
 import { macReaches } from "./macSwitch";
 import { rewardAfterCloudChat } from "./referrals";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
@@ -689,7 +689,7 @@ async function rowsIn<T>(env: CloudEnv, select: string, column: string, userId: 
  */
 export type SavedChatsPreloaded = {
   liveComputers?: ReadonlyArray<ComputerRow> | Promise<ReadonlyArray<ComputerRow>>;
-  keptLanes?: ReadonlyArray<LaneShape> | Promise<ReadonlyArray<LaneShape>>;
+  keptLanes?: PreloadedKeptLanes | Promise<PreloadedKeptLanes>;
   macShown?: boolean | Promise<boolean>;
 };
 

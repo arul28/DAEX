@@ -5607,3 +5607,20 @@ export const CLOUD_PUBLIC_PRICING_PATH = "/public/pricing";
 export type CloudPublicPricing =
   | { pricingV3: false }
   | { pricingV3: true; mac: boolean; freeSmallMilli?: number; ads: { startsOn: boolean; discountPct: number; adWindowMinutes: number } | null };
+
+/**
+ * `GET /cloud/bootstrap`: combined cold-launch / foreground read returning the
+ * account's directory machines, cloud account state, and (unless `?instances=0`
+ * or blocked) cloud instances in one conditional Worker call.
+ */
+export type CloudBootstrapResponse = {
+  machines: {
+    machines?: unknown[];
+    forgotten?: unknown[];
+    removed?: unknown[];
+    wipes?: unknown[];
+  };
+  account: CloudAccountState;
+  instances: { data: CloudInstance[] } | null;
+  instancesError?: true;
+};

@@ -2034,13 +2034,13 @@ export function cloudComputerTruthFromRows(
   }>,
 ): Map<string, CloudTruthRow> {
   const live = rows
-    .filter((row) => row.deleted_at == null && row.machine_key != null)
+    .filter((row): row is typeof row & { machine_key: string } => row.deleted_at == null && row.machine_key != null)
     .sort((left, right) => left.created_at - right.created_at);
   return new Map(
     live.map((row) => [
-      row.machine_key!.toLowerCase(),
+      row.machine_key.toLowerCase(),
       {
-        machine_key: row.machine_key!,
+        machine_key: row.machine_key,
         status: row.status,
         status_changed_at: row.status_changed_at,
         idle_deleting_at: row.idle_deleting_at ?? null,

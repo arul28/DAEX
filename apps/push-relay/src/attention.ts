@@ -1268,6 +1268,7 @@ async function claimAttentionNotificationDelivery(
     itemId: string;
     deviceId: string;
     receiptState: string;
+    alertFingerprint: string;
   },
 ): Promise<string | null> {
   const claimState = `pending:${args.receiptState}`;
@@ -1276,10 +1277,20 @@ async function claimAttentionNotificationDelivery(
   const staleBefore = new Date(
     claimNowMs - NOTIFICATION_DELIVERY_CLAIM_TTL_MS,
   ).toISOString();
+  // Atomically reject if another overlapping publish already recorded a
+  // completed receipt or alert-log entry after our initial batch prefetch.
   const row = await env.DB.prepare(`
     insert into attention_delivery_receipts(
       user_id, item_id, device_id, state, delivered_at
-    ) values (?, ?, ?, ?, ?)
+    )
+    select ?, ?, ?, ?, ?
+    where not exists (
+      select 1 from attention_delivery_receipts
+      where user_id = ? and item_id = ? and device_id = ? and state = ?
+    ) and not exists (
+      select 1 from attention_alert_log
+      where user_id = ? and alert_fingerprint = ? and device_id = ?
+    )
     on conflict(user_id, item_id, device_id, state) do update set
       delivered_at = excluded.delivered_at
     where substr(attention_delivery_receipts.delivered_at, 1, 24) <= ?
@@ -1290,6 +1301,13 @@ async function claimAttentionNotificationDelivery(
     args.deviceId,
     claimState,
     claim,
+    args.userId,
+    args.itemId,
+    args.deviceId,
+    args.receiptState,
+    args.userId,
+    args.alertFingerprint,
+    args.deviceId,
     staleBefore,
   ).first<{ delivered_at: string }>();
   return row?.delivered_at === claim ? claim : null;
@@ -1440,41 +1458,37 @@ async function deliverAttentionNotifications(
   const uniqueItemIds = [...new Set(candidates.map((c) => c.item.id))];
   const uniqueFingerprints = [...new Set(candidates.map((c) => c.item.alertFingerprint))];
   const lookupStatements: D1PreparedStatement[] = [];
-  const itemChunkCount = Math.ceil(uniqueItemIds.length / D1_IN_CHUNK);
-  for (let start = 0; start < uniqueItemIds.length; start += D1_IN_CHUNK) {
-    const chunk = uniqueItemIds.slice(start, start + D1_IN_CHUNK);
-    lookupStatements.push(
-      env.DB.prepare(`
-        select item_id, source_revision, fingerprint,
-          coalesce(alert_fingerprint, fingerprint) as alert_fingerprint,
-          seen_at, dismissed_at
-        from attention_items
-        where user_id = ? and item_id in (${chunk.map(() => "?").join(", ")})
-      `).bind(userId, ...chunk),
-    );
-  }
+  const pushChunked = (values: readonly string[], build: (chunk: string[], placeholders: string) => D1PreparedStatement): void => {
+    for (let start = 0; start < values.length; start += D1_IN_CHUNK) {
+      const chunk = values.slice(start, start + D1_IN_CHUNK);
+      lookupStatements.push(build(chunk, chunk.map(() => "?").join(", ")));
+    }
+  };
+  pushChunked(uniqueItemIds, (chunk, placeholders) =>
+    env.DB.prepare(`
+      select item_id, source_revision, fingerprint,
+        coalesce(alert_fingerprint, fingerprint) as alert_fingerprint,
+        seen_at, dismissed_at
+      from attention_items
+      where user_id = ? and item_id in (${placeholders})
+    `).bind(userId, ...chunk),
+  );
   const receiptChunkStart = lookupStatements.length;
-  for (let start = 0; start < uniqueItemIds.length; start += D1_IN_CHUNK) {
-    const chunk = uniqueItemIds.slice(start, start + D1_IN_CHUNK);
-    lookupStatements.push(
-      env.DB.prepare(`
-        select item_id, device_id, state
-        from attention_delivery_receipts
-        where user_id = ? and item_id in (${chunk.map(() => "?").join(", ")})
-      `).bind(userId, ...chunk),
-    );
-  }
+  pushChunked(uniqueItemIds, (chunk, placeholders) =>
+    env.DB.prepare(`
+      select item_id, device_id, state
+      from attention_delivery_receipts
+      where user_id = ? and item_id in (${placeholders})
+    `).bind(userId, ...chunk),
+  );
   const alertLogChunkStart = lookupStatements.length;
-  for (let start = 0; start < uniqueFingerprints.length; start += D1_IN_CHUNK) {
-    const chunk = uniqueFingerprints.slice(start, start + D1_IN_CHUNK);
-    lookupStatements.push(
-      env.DB.prepare(`
-        select alert_fingerprint, device_id
-        from attention_alert_log
-        where user_id = ? and alert_fingerprint in (${chunk.map(() => "?").join(", ")})
-      `).bind(userId, ...chunk),
-    );
-  }
+  pushChunked(uniqueFingerprints, (chunk, placeholders) =>
+    env.DB.prepare(`
+      select alert_fingerprint, device_id
+      from attention_alert_log
+      where user_id = ? and alert_fingerprint in (${placeholders})
+    `).bind(userId, ...chunk),
+  );
   const lookupResults = await env.DB.batch(lookupStatements);
   type CurrentItemState = {
     item_id: string;
@@ -1485,7 +1499,7 @@ async function deliverAttentionNotifications(
     dismissed_at: string | null;
   };
   const currentById = new Map<string, CurrentItemState>();
-  for (let i = 0; i < itemChunkCount; i += 1) {
+  for (let i = 0; i < receiptChunkStart; i += 1) {
     for (const row of (lookupResults[i]?.results ?? []) as CurrentItemState[]) {
       currentById.set(row.item_id, row);
     }
@@ -1533,6 +1547,7 @@ async function deliverAttentionNotifications(
         itemId: item.id,
         deviceId: device.device_id,
         receiptState,
+        alertFingerprint: item.alertFingerprint,
       });
       if (!deliveryClaim) continue;
 
@@ -3204,12 +3219,8 @@ export async function handleAttentionMachinePublish(
     // window held back: without it, a Working-to-Waiting change made just
     // after a push would sit unsent until the next real change. When nothing
     // is pending, this only reads.
-    let headRevision: number | undefined;
-    await deliverAccountLiveActivity(env, account.userId, {
+    const { headRevision } = await deliverAccountLiveActivity(env, account.userId, {
       ...(preferencesRow !== undefined ? { preferencesRow } : {}),
-      onHeadRevision: (revision) => {
-        headRevision = revision;
-      },
     });
     const [current, acks, accountChanges] = await Promise.all([
       headRevision !== undefined
@@ -3454,7 +3465,7 @@ async function handleSnapshot(
     .sort()
     .join("|");
   const tagDigest = (await sha256Hex(
-    `${since}|${responseRevision}|${itemsTruncated ? 1 : 0}|${includeMessages ? 1 : 0}|${machineTag}`,
+    `${userId}|${since}|${responseRevision}|${itemsTruncated ? 1 : 0}|${includeMessages ? 1 : 0}|${machineTag}`,
   )).slice(0, 24);
   const etag = `"att-${since}-${responseRevision}-${tagDigest}"`;
   const ifNoneMatch = request?.headers.get("if-none-match")?.trim();

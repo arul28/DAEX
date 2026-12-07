@@ -602,16 +602,15 @@ function earlierIso(left: string | null, right: string | null): string | null {
 export type LiveActivityPreloaded = {
   headRevision?: number;
   preferencesRow?: { payload_json: string; updated_at: string } | null;
-  onHeadRevision?: (revision: number) => void;
 };
 
 export async function deliverAccountLiveActivity(
   env: AttentionRelayEnv,
   userId: string,
   preloaded?: LiveActivityPreloaded,
-): Promise<void> {
+): Promise<{ headRevision?: number }> {
   const config = apnsConfig(env);
-  if (!config) return;
+  if (!config) return {};
   const activityId = "agent-runs";
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
@@ -668,8 +667,7 @@ export async function deliverAccountLiveActivity(
   const headRevision = revIdx !== -1
     ? Number(((batchResults[revIdx]?.results?.[0] as { revision: number } | undefined)?.revision) ?? 0)
     : (preloaded?.headRevision ?? 0);
-  preloaded?.onHeadRevision?.(headRevision);
-  if (devices.length === 0) return;
+  if (devices.length === 0) return { headRevision };
 
   const preferences = readPreferences(preferencesRow?.payload_json);
   const accountPreferences = isRecord(preferences.account) ? preferences.account : {};
@@ -708,7 +706,7 @@ export async function deliverAccountLiveActivity(
     if (device.live_activity_eval_until && device.live_activity_eval_until <= nowIso) return false;
     return true;
   });
-  if (allDevicesFresh) return;
+  if (allDevicesFresh) return { headRevision };
 
   const {
     contentState,
@@ -951,70 +949,59 @@ export async function deliverAccountLiveActivity(
           }),
           earliestExpiresAt,
         );
-      } else if (event === "start" && startClaim) {
+      } else {
         const stateUpdatedAt = new Date().toISOString();
-        await env.DB
-          .prepare(`
-            update attention_activity_state
-            set started = 1, fingerprint = ?, updated_at = ?
-            where user_id = ? and device_id = ? and activity_id = ?
-              and started = 0 and fingerprint = ?
-              and exists (
-                select 1
-                from attention_devices
-                where user_id = ? and device_id = ? and generation = ?
-              )
-          `)
-          .bind(
+        if (event === "start" && startClaim) {
+          await env.DB
+            .prepare(`
+              update attention_activity_state
+              set started = 1, fingerprint = ?, updated_at = ?
+              where user_id = ? and device_id = ? and activity_id = ?
+                and started = 0 and fingerprint = ?
+                and exists (
+                  select 1
+                  from attention_devices
+                  where user_id = ? and device_id = ? and generation = ?
+                )
+            `)
+            .bind(
+              deviceFingerprint,
+              stateUpdatedAt,
+              userId,
+              device.device_id,
+              activityId,
+              startClaim,
+              userId,
+              device.device_id,
+              device.generation,
+            )
+            .run();
+        } else {
+          await env.DB.prepare(`
+            insert into attention_activity_state(
+              user_id, device_id, activity_id, started, fingerprint, updated_at
+            )
+            select ?, ?, ?, 1, ?, ?
+            where exists (
+              select 1
+              from attention_devices
+              where user_id = ? and device_id = ? and generation = ?
+            )
+            on conflict(user_id, device_id, activity_id) do update set
+              started = 1,
+              fingerprint = excluded.fingerprint,
+              updated_at = excluded.updated_at
+          `).bind(
+            userId,
+            device.device_id,
+            activityId,
             deviceFingerprint,
             stateUpdatedAt,
             userId,
             device.device_id,
-            activityId,
-            startClaim,
-            userId,
-            device.device_id,
             device.generation,
-          )
-          .run();
-        queueEvalUpdate(
-          device,
-          liveActivityDeviceEvalKey(headRevision, {
-            ...device,
-            liveActivitiesEnabled,
-            hideDetails,
-            activity_started: 1,
-            activity_fingerprint: deviceFingerprint,
-            activity_updated_at: stateUpdatedAt,
-          }),
-          earliestExpiresAt,
-        );
-      } else {
-        const stateUpdatedAt = new Date().toISOString();
-        await env.DB.prepare(`
-          insert into attention_activity_state(
-            user_id, device_id, activity_id, started, fingerprint, updated_at
-          )
-          select ?, ?, ?, 1, ?, ?
-          where exists (
-            select 1
-            from attention_devices
-            where user_id = ? and device_id = ? and generation = ?
-          )
-          on conflict(user_id, device_id, activity_id) do update set
-            started = 1,
-            fingerprint = excluded.fingerprint,
-            updated_at = excluded.updated_at
-        `).bind(
-          userId,
-          device.device_id,
-          activityId,
-          deviceFingerprint,
-          stateUpdatedAt,
-          userId,
-          device.device_id,
-          device.generation,
-        ).run();
+          ).run();
+        }
         queueEvalUpdate(
           device,
           liveActivityDeviceEvalKey(headRevision, {
@@ -1098,6 +1085,7 @@ export async function deliverAccountLiveActivity(
           .bind(entry.evalKey, entry.evalUntil, userId, entry.deviceId, entry.generation)),
     );
   }
+  return { headRevision };
 }
 
 /**

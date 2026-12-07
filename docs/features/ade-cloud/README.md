@@ -71,7 +71,7 @@ Brain (`apps/ade-cli/src/services/`):
 - `github/cloudGitIdentity.ts`; `apps/ade-cli/src/cliCloudStatus.ts`,
   `cliCloudLanes.ts`.
 
-Server (`apps/account-directory/src/cloud/`): `routes.ts`, `store.ts`,
+Server (`apps/account-directory/src/cloud/`): `routes.ts`, `bootstrap.ts`, `store.ts`,
 `plans.ts`, `credits.ts`, `phones.ts`, `billing.ts`, `cron.ts`, `provider.ts`
 (the only code that knows Agent 37's API), `contract.ts`, `chats.ts`,
 `chatMessages.ts`, `sessionCopies.ts`, `gitSummaries.ts`, `mentionSnapshots.ts`,

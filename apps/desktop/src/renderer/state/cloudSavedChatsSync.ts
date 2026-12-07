@@ -225,46 +225,19 @@ const SAVED_CHATS_PAGE = 500;
 const SAVED_CHATS_MAX_PAGES = 10;
 
 /**
- * Every saved chat of the project, page by page (newest activity first), so a
- * project with more than one page of chats lists them all. A page that fails
- * after the first keeps what the earlier pages read; a failed first page is
- * "couldn't read" (null), never an empty list.
+ * Follow remaining saved-chat pages from an initial page (`overview.chats` or
+ * `bridge.list`), deduplicating by `(machineKey, chatId)` keeping the newer
+ * copy. A page that fails after the first keeps what the earlier pages read.
  */
-async function listAllSavedChats(
+async function paginateSavedChats(
   bridge: NonNullable<NonNullable<Window["ade"]["cloud"]>["savedChats"]>,
   context: SavedChatsContext,
-): Promise<{ chats: CloudSavedChatRow[]; nextCursor: string | null } | null> {
-  const first = await bridge.list({ projectKey: context.projectKey, limit: SAVED_CHATS_PAGE });
-  if (!first) return null;
-  const chats = [...first.chats];
-  let cursor = first.nextCursor;
-  for (let page = 1; cursor && page < SAVED_CHATS_MAX_PAGES && context.isActive(); page += 1) {
-    const next = await bridge.list({ projectKey: context.projectKey, limit: SAVED_CHATS_PAGE, cursor }).catch((error: unknown) => {
-      console.warn("[cloud] a later saved chats page failed; the list keeps the pages read", error instanceof Error ? error.message : String(error));
-      return null;
-    });
-    if (!next) break;
-    chats.push(...next.chats);
-    cursor = next.nextCursor;
-  }
-  return { chats, nextCursor: cursor };
-}
-
-/**
- * Reuse the first page of saved chats returned by `GET /cloud/projects/overview`
- * so the common case (`nextChatCursor == null`) avoids a duplicate `GET /cloud/chats`
- * request altogether. When more pages exist, paginate from `nextChatCursor` and
- * deduplicate by `(machineKey, chatId)` keeping the newer copy.
- */
-async function listSavedChatsFromOverview(
-  bridge: NonNullable<NonNullable<Window["ade"]["cloud"]>["savedChats"]>,
-  context: SavedChatsContext,
-  overview: CloudProjectOverview,
+  initialChats: readonly CloudSavedChatRow[],
+  initialCursor: string | null,
 ): Promise<{ chats: CloudSavedChatRow[]; nextCursor: string | null }> {
-  const initialChats = overview.chats as CloudSavedChatRow[];
-  let cursor: string | null = overview.nextChatCursor ?? null;
+  let cursor: string | null = initialCursor;
   if (!cursor) {
-    return { chats: initialChats, nextCursor: null };
+    return { chats: [...initialChats], nextCursor: null };
   }
   const merged = new Map<string, CloudSavedChatRow>();
   const recordRow = (row: CloudSavedChatRow): void => {
@@ -305,9 +278,13 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     // directly instead of making a second `GET /cloud/chats` round trip.
     const overview = await readProjectOverview(context.projectKey);
     if (!context.isActive()) return;
-    const list = overview && Array.isArray(overview.chats)
-      ? await listSavedChatsFromOverview(bridge, context, overview)
-      : await listAllSavedChats(bridge, context);
+    let list: { chats: CloudSavedChatRow[]; nextCursor: string | null } | null;
+    if (overview && Array.isArray(overview.chats)) {
+      list = await paginateSavedChats(bridge, context, overview.chats as CloudSavedChatRow[], overview.nextChatCursor ?? null);
+    } else {
+      const first = await bridge.list({ projectKey: context.projectKey, limit: SAVED_CHATS_PAGE });
+      list = first ? await paginateSavedChats(bridge, context, first.chats, first.nextCursor) : null;
+    }
     if (!list || !context.isActive()) return;
     const store = rootAppStoreApi.getState();
     // Live here: connected, and its rows not dimmed. A connection can stay up
