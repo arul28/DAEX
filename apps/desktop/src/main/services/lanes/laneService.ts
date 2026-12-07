@@ -28,6 +28,7 @@ import {
   runGitOrThrow,
   runGitRepoCached,
   type GitCheckoutProgress,
+  type GitRunResult,
 } from "../git/git";
 import { runGitWithGithubAuthFallback, runGitWithGithubAuthFallbackOrThrow } from "../git/gitTransportAuth";
 import { readHeadSymbolicRefViaFs, readRefShaViaFs, resolveGitDirViaFs } from "../git/gitHeadFs";
@@ -1210,16 +1211,35 @@ async function isExpectedGitWorktreeRootCached(worktreePath: string): Promise<bo
   return await gitWorktreeRootCached(worktreePath, () => isExpectedGitWorktreeRoot(worktreePath));
 }
 
+/**
+ * A worktree DAEX checked out a moment ago, on `branchRef`, with nothing
+ * copied into it yet: its files are the commit's, so `git status` has nothing
+ * to find. That status would also be the slowest read of the lane's life: the
+ * checkout wrote the files and the index in the same second, so the index is
+ * "racily clean" and git re-reads every file (550-1,200 ms on this
+ * repository, against 80 ms once `refreshNewWorktreeIndexSoon` has run).
+ * `headOid` is the commit the checkout started from, when the caller knows it.
+ */
+type FreshCheckoutStatusHint = { headOid?: string | null };
+
 async function computeLaneStatus(
   worktreePath: string,
   baseRef: string,
   branchRef: string,
-  options: { worktreeRootVerified?: boolean; trackedFileCountCache: TrackedFileCountCache },
+  options: {
+    worktreeRootVerified?: boolean;
+    trackedFileCountCache: TrackedFileCountCache;
+    freshCheckout?: FreshCheckoutStatusHint;
+  },
 ): Promise<LaneStatus> {
   // Callers that just proved the worktree root pass `worktreeRootVerified` so
   // the same `rev-parse --show-toplevel` is not spawned twice per lane. Every
-  // other caller keeps the guard.
-  if (options.worktreeRootVerified !== true && !(await isExpectedGitWorktreeRootCached(worktreePath))) {
+  // other caller keeps the guard. A fresh checkout is the root git just made.
+  if (
+    options.worktreeRootVerified !== true
+    && !options.freshCheckout
+    && !(await isExpectedGitWorktreeRootCached(worktreePath))
+  ) {
     return cloneLaneStatus(DEFAULT_LANE_STATUS);
   }
 
@@ -1242,10 +1262,18 @@ async function computeLaneStatus(
   // Taken before the status starts: the HEAD it names then answers the
   // conflict and rebase checks' `rev-parse HEAD` for this worktree.
   const observation = await beginGitRepoObservation(worktreePath).catch(() => null);
-  const statusPromise = runGit(
-    ["status", "--porcelain=v2", "--branch", "--untracked-files=normal", "-z"],
-    { cwd: worktreePath, timeoutMs: 8_000 },
-  );
+  const freshCheckout = options.freshCheckout ?? null;
+  const freshHeadOid = freshCheckout
+    ? (freshCheckout.headOid?.trim() || await resolveCommitOid(worktreePath, `refs/heads/${normalizeBranchName(branchRef).trim()}`))
+    : null;
+  // A fresh checkout's answer is known without reading the files. Its exit
+  // code stands for "no status was read", so the upstream is asked below.
+  const statusPromise: Promise<GitRunResult | null> = freshCheckout
+    ? Promise.resolve(null)
+    : runGit(
+      ["status", "--porcelain=v2", "--branch", "--untracked-files=normal", "-z"],
+      { cwd: worktreePath, timeoutMs: 8_000 },
+    );
   const readHeadMeta = async (): Promise<{ oid: string; date: string } | null> => {
     const res = await optionalGit(["log", "-1", "--format=%H%x00%T%x00%cI"], 8_000);
     if (res?.exitCode !== 0) return null;
@@ -1263,9 +1291,9 @@ async function computeLaneStatus(
         staged: 0,
         unstaged: 0,
         untracked: 0,
-        headBranchRef: null,
+        headBranchRef: freshCheckout ? normalizeBranchName(branchRef).trim() || null : null,
         upstreamBehind: null,
-        headOid: null,
+        headOid: freshHeadOid,
       };
   if (observation && parsedStatus.headOid) {
     rememberGitRepoResult(observation, `rev-parse:${worktreePath}:HEAD`, {
@@ -1610,6 +1638,12 @@ export type LaneCreateRuntimeOptions = {
   signal?: AbortSignal;
   /** The caller already fetched the start branch (the chat launch's fetch stage). */
   skipStartFetch?: boolean;
+  /**
+   * The remote-tracking ref that fetch read (`origin/main`) and its commit.
+   * With `skipStartFetch`, a start on that ref begins at this commit instead
+   * of reading the ref again: the commit the launch showed is the one used.
+   */
+  fetchedStart?: { ref: string; sha: string } | null;
   /**
    * Made by an automation run, or as the copy of a moved chat's lane. Its
    * `lane-created` event says so, and `lane.created` rules do not run for it:
@@ -2700,7 +2734,7 @@ export function createLaneService({
     worktreePath: string,
     baseRef: string,
     branchRef: string,
-    options: { worktreeRootVerified?: boolean } = {},
+    options: { worktreeRootVerified?: boolean; freshCheckout?: FreshCheckoutStatusHint } = {},
   ): Promise<LaneStatus> => computeLaneStatus(worktreePath, baseRef, branchRef, {
     ...options,
     trackedFileCountCache,
@@ -3077,6 +3111,74 @@ export function createLaneService({
     };
   };
 
+  /**
+   * The best-effort `git push -u origin <branch>` a new lane makes runs after
+   * the lane is returned: it can take a minute on a slow network, and nothing
+   * the lane does first needs the upstream. Kept per lane so the steps it
+   * could race wait for it: a delete stops it (and then deletes the remote
+   * branch it may have made, when asked to), a branch rename or a reclaim
+   * waits for it to finish.
+   */
+  const pendingUpstreamPushes = new Map<string, { controller: AbortController; done: Promise<void> }>();
+
+  const startUpstreamPush = (args: {
+    laneId: string;
+    worktreePath: string;
+    branchRef: string;
+    /** Push only when the branch tracks nothing yet (an imported branch may already). */
+    onlyWithoutUpstream?: boolean;
+  }): void => {
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    const done = (async () => {
+      try {
+        if (args.onlyWithoutUpstream) {
+          const upstreamCheck = await runGit(
+            ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+            { cwd: args.worktreePath, timeoutMs: 5_000, signal: controller.signal },
+          );
+          if (upstreamCheck.exitCode === 0 || controller.signal.aborted) return;
+        }
+        if (!fs.existsSync(args.worktreePath)) return;
+        const result = await runGitWithGithubAuthFallback(["push", "-u", "origin", args.branchRef], {
+          cwd: args.worktreePath,
+          timeoutMs: 60_000,
+          signal: controller.signal,
+        });
+        if (result.exitCode === 0) {
+          logger.info("laneService.upstream_push_done", { laneId: args.laneId, durationMs: Date.now() - startedAt });
+          // The lane now tracks a remote branch; lists re-read its status.
+          invalidateLaneListCache();
+        } else if (!result.cancelled) {
+          logger.info("laneService.upstream_push_failed", {
+            laneId: args.laneId,
+            durationMs: Date.now() - startedAt,
+            error: (result.stderr || result.stdout || "").trim().slice(0, 300) || `exit ${result.exitCode}`,
+          });
+        }
+      } catch (error) {
+        // Non-fatal: the lane works locally without remote tracking.
+        logger.info("laneService.upstream_push_failed", {
+          laneId: args.laneId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    })();
+    const entry = { controller, done };
+    pendingUpstreamPushes.set(args.laneId, entry);
+    void done.finally(() => {
+      if (pendingUpstreamPushes.get(args.laneId) === entry) pendingUpstreamPushes.delete(args.laneId);
+    });
+  };
+
+  /** Waits for the lane's background upstream push, if one runs; `stop` cancels it first. Never throws. */
+  const settleUpstreamPush = async (laneId: string, options: { stop?: boolean } = {}): Promise<void> => {
+    const pending = pendingUpstreamPushes.get(laneId);
+    if (!pending) return;
+    if (options.stop) pending.controller.abort();
+    await pending.done.catch(() => undefined);
+  };
+
   const isPendingWorktreeCreation = (worktreePath: string, branchRef: string): boolean =>
     pendingWorktreeCreationPaths.has(normAbs(worktreePath)) ||
     pendingWorktreeCreationPaths.has(canonicalPath(worktreePath)) ||
@@ -3136,6 +3238,19 @@ export function createLaneService({
         !worktree.isBare && (sameFolder(worktree.path, target) || canonicalPath(worktree.path) === canonicalTarget));
     },
     () => null,
+  );
+
+  /** Whether git lists a missing (prunable) worktree other than `target`; true when git could not say. */
+  const hasOtherPrunableWorktree = (target: string): Promise<boolean> => listGitWorktrees().then(
+    (worktrees) => {
+      const canonicalTarget = canonicalPath(target);
+      return worktrees.some((worktree) =>
+        !worktree.isBare
+        && worktree.isPrunable
+        && !sameFolder(worktree.path, target)
+        && canonicalPath(worktree.path) !== canonicalTarget);
+    },
+    () => true,
   );
 
   const registeredWorktreeForLane = async (
@@ -4638,7 +4753,7 @@ export function createLaneService({
           releaseCloudLaneClaim(cloudLaneClaimed, laneId);
           // The raced copy was in every list that read it; they re-read now
           // rather than at this create's own `lane-created`, which waits on
-          // the upstream push.
+          // the status read.
           if (absorbedLaneIds.length) announceLaneSetChanged([...absorbedLaneIds, laneId]);
         } catch (txError) {
           try {
@@ -4679,23 +4794,20 @@ export function createLaneService({
 
     // Automatic lanes must remain local and renameable until their background
     // identity generation completes. Ordinary lane creation keeps the existing
-    // best-effort upstream setup.
+    // best-effort upstream setup, in the background (startUpstreamPush).
     if (temporaryBranch) {
       await setTemporaryBranchMarker(worktreePath, branchRef, true);
-    } else {
-      try {
-        await runGitWithGithubAuthFallback(["push", "-u", "origin", branchRef], {
-          cwd: worktreePath,
-          timeoutMs: 60_000,
-        });
-      } catch {
-        // Non-fatal: lane works locally even without remote tracking
-      }
     }
 
     const row = getLaneRow(laneId);
     if (!row) throw new Error(`Failed to create lane: ${laneId}`);
-    const status = await computeServiceLaneStatus(worktreePath, args.baseRef, branchRef);
+    // The checkout just wrote this branch's start commit and nothing else, so
+    // its status is known without reading the files (see FreshCheckoutStatusHint).
+    // A create that copies uncommitted changes in reads the real status after.
+    const status = await computeServiceLaneStatus(worktreePath, args.baseRef, branchRef, {
+      freshCheckout: { headOid: /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(args.startPoint) ? args.startPoint : null },
+    });
+    if (!temporaryBranch) startUpstreamPush({ laneId, worktreePath, branchRef });
 
     const summary = toLaneSummary({
       row,
@@ -6030,6 +6142,7 @@ export function createLaneService({
     normalizeBranchKey,
     autoLaneIdentityInFlight,
     renameLane: (args) => laneServiceApi.rename(args),
+    settleUpstreamPush: (laneId) => settleUpstreamPush(laneId),
     updateBranchRef: (laneId, branchRef) => laneServiceApi.updateBranchRef(laneId, branchRef),
     invalidateLaneListCache,
     broadcastLifecycleEvent,
@@ -6249,6 +6362,10 @@ export function createLaneService({
       // The checks passed: from here the delete stops and removes things, and
       // it finishes here even when the caller that started it is gone.
       onAccepted();
+      // A new lane's background upstream push stops before anything is
+      // removed, so it cannot recreate a remote branch this delete removes or
+      // push from a folder being deleted.
+      await settleUpstreamPush(laneId, { stop: true });
 
       // Stopping a chat drops its agent's id from the chat's record, and
       // Recently deleted needs that id to bring the chat back with the lane.
@@ -6556,16 +6673,21 @@ export function createLaneService({
               }
               return { detail };
             };
-            // Windows: deleting a few hundred thousand node_modules files
-            // one at a time (each scanned by Defender) takes minutes, and
-            // every other lane delete in the project waits behind it in
-            // this queue. Renaming the checkout aside is instant on the
-            // same volume; once Git prunes the now-missing worktree the
-            // lane is gone, and the files are removed after the queue moves
-            // on. The git_status step already refused a dirty tree without
-            // `force`, which is the check `git worktree remove` would make.
+            // Deleting a few hundred thousand node_modules files takes
+            // minutes on Windows (each one scanned by Defender) and 16-28 s
+            // on macOS, and every lane create and delete in the project
+            // waits behind it in this queue. Renaming the checkout aside is
+            // instant on the same volume; once Git prunes the now-missing
+            // worktree the lane is gone, and the files are removed after the
+            // queue moves on. The git_status step already refused a dirty
+            // tree without `force`, which is the check `git worktree remove`
+            // would make. Off Windows only a folder DAEX made (a direct
+            // child of `.ade/worktrees`, checked for links above) is moved:
+            // a rename there never waits on open files, and a folder of the
+            // user's own stays where they put it until git removes it.
             const renameAsideWorktree = async (): Promise<{ detail: string } | null> => {
-              if (process.platform !== "win32") return null;
+              const isWindows = process.platform === "win32";
+              if (!isWindows && !managedWorktreePath) return null;
               const target = normAbs(row.worktree_path);
               if (!fs.existsSync(target) || !(await isExpectedGitWorktreeRoot(target))) return null;
               // Git refuses to remove a worktree with submodules unless forced.
@@ -6573,6 +6695,11 @@ export function createLaneService({
               // Only a folder Git lists as this worktree is renamed: pruning
               // the missing entry is what makes the rename a removal.
               if ((await isListedGitWorktree(target)) !== true) return null;
+              // `git worktree prune` drops every entry whose folder is gone.
+              // Off Windows the rename is used only while this worktree is the
+              // one it will drop: a lane whose folder the user moved keeps its
+              // entry (and so its row) until they repair it.
+              if (!isWindows && await hasOtherPrunableWorktree(target)) return null;
               // Git kept the worktree (it is locked, or prune failed): the
               // folder is back and `git worktree remove` decides.
               const { trashPath } = await moveWorktreeAsideAndPrune(target, {
@@ -6584,7 +6711,9 @@ export function createLaneService({
                     // seconds after: the rename waits for them to let go,
                     // as Archive & Reclaim's does, instead of falling back
                     // at once to a removal that stops at the first held file.
-                    return await moveLaneFolderAsideWhenReleased(folder, { waitMs: LANE_DELETE_FOLDER_RELEASE_WAIT_MS });
+                    // Elsewhere a rename is refused only for a reason
+                    // waiting does not fix (permissions), so it is tried once.
+                    return await moveLaneFolderAsideWhenReleased(folder, { waitMs: isWindows ? LANE_DELETE_FOLDER_RELEASE_WAIT_MS : 0 });
                   } catch (error) {
                     // A handle still open inside the tree blocks the rename;
                     // `git worktree remove` gets its usual chance below.
@@ -7692,6 +7821,9 @@ export function createLaneService({
             : null,
           folders,
           skipFetch: runtimeOptions.skipStartFetch === true,
+          ...(runtimeOptions.skipStartFetch === true && runtimeOptions.fetchedStart
+            ? { fetchedRemote: runtimeOptions.fetchedStart }
+            : {}),
         });
         let resolved: Awaited<ReturnType<typeof resolveLaneStart>>;
         const fallbackNotes: string[] = [];
@@ -7725,6 +7857,7 @@ export function createLaneService({
 
         const notes = [...fallbackNotes, ...resolved.notes];
         let copiedFiles = 0;
+        let laneStatus = lane.status;
         if (resolved.copyFrom && lane.worktreePath) {
           try {
             // Copy only from a folder that really is that worktree's root; a
@@ -7742,11 +7875,17 @@ export function createLaneService({
               error: error instanceof Error ? error.message : String(error),
             });
           }
+          // The status the create returned was the clean checkout's; the
+          // copied files make it dirty, so read it for real.
+          if (copiedFiles > 0) {
+            laneStatus = await computeServiceLaneStatus(lane.worktreePath, lane.baseRef, lane.branchRef).catch(() => laneStatus);
+          }
         }
         if (!runtimeOptions.origin) markFeatureFound("lanes");
         if (!runtimeOptions.origin && fromIssue) markFeatureFound("issues");
         return {
           ...lane,
+          status: laneStatus,
           createdFrom: {
             start: effectiveStart,
             sourceBranch: resolved.sourceBranch,
@@ -7962,24 +8101,16 @@ export function createLaneService({
         }
         invalidateLanePathCaches();
 
-        // Best-effort push to establish upstream if not already tracking a remote
-        if (args.publishUpstream !== false) {
-          try {
-            const upstreamCheck = await runGit(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], { cwd: worktreePath, timeoutMs: 5_000 });
-            if (upstreamCheck.exitCode !== 0) {
-              await runGitWithGithubAuthFallback(["push", "-u", "origin", branchRef], {
-                cwd: worktreePath,
-                timeoutMs: 60_000,
-              });
-            }
-          } catch {
-            // Non-fatal: lane works locally even without remote tracking
-          }
-        }
-
         const row = getLaneRow(laneId);
         if (!row) throw new Error(`Failed to import lane: ${laneId}`);
-        const status = await computeServiceLaneStatus(worktreePath, baseRef, branchRef);
+        // Just checked out, so clean (see FreshCheckoutStatusHint).
+        const status = await computeServiceLaneStatus(worktreePath, baseRef, branchRef, { freshCheckout: {} });
+
+        // Best-effort push to establish upstream if not already tracking a
+        // remote, in the background (startUpstreamPush).
+        if (args.publishUpstream !== false) {
+          startUpstreamPush({ laneId, worktreePath, branchRef, onlyWithoutUpstream: true });
+        }
 
         if (onHeadChanged) {
           try {
@@ -9192,6 +9323,8 @@ export function createLaneService({
         throw new AdeExpectedError(`${BRAND.NAME} will not reclaim a folder through a symbolic link.`, "user");
       }
 
+      // A new lane's background upstream push decides what is unpushed.
+      await settleUpstreamPush(args.laneId);
       const risk = await laneServiceApi.getReclaimRisk({ laneId: args.laneId });
       const hardBlock = risk.blockedReasons.find((reason) => reason.disposition === "blocked");
       if (hardBlock) throw new AdeExpectedError(hardBlock.message, "user");

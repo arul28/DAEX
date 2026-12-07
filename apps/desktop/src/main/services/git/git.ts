@@ -433,6 +433,20 @@ function describeStall(args: string[], stderr: string, idleTimeoutMs: number): s
     + (lastLine ? ` Its last output was: ${lastLine}` : "");
 }
 
+/**
+ * Options for a command that writes a whole tree. `checkout.workers=0` checks
+ * files out on one worker per CPU (git 2.32+; older git ignores the key). On
+ * this repository (11,852 files) `git worktree add` went from 5.85 s to
+ * 1.4-1.7 s on an M3 Pro and from 5.6 s to 2.7 s on Windows. Git keeps its
+ * own 100-file threshold, so a small checkout stays sequential, and entries
+ * that go through a long-running filter (LFS) are still written one at a time.
+ */
+const PARALLEL_CHECKOUT_ARGS = ["-c", "checkout.workers=0"] as const;
+
+function treeWriteConfigArgs(args: string[]): readonly string[] {
+  return gitSubcommandLabel(args) === "worktree add" ? PARALLEL_CHECKOUT_ARGS : [];
+}
+
 async function runGitOnce(args: string[], opts: GitRunOptions): Promise<GitRunResult> {
   const timeoutMs = opts.timeoutMs ?? 30_000;
   const maxOutputBytes = Number.isFinite(opts.maxOutputBytes)
@@ -449,7 +463,7 @@ async function runGitOnce(args: string[], opts: GitRunOptions): Promise<GitRunRe
   return await new Promise<GitRunResult>((resolve) => {
     // A caller's env wins over GIT_READ_ENV and GIT_NO_PROMPT_ENV.
     const envPatch = { ...GIT_READ_ENV, ...GIT_NO_PROMPT_ENV, ...(opts.env ?? {}) };
-    const spawnArgs = [...GIT_CONFIG_OVERRIDE_ARGS, ...args];
+    const spawnArgs = [...GIT_CONFIG_OVERRIDE_ARGS, ...treeWriteConfigArgs(args), ...args];
     // On Windows, CreateProcess runs on the calling thread, so a git spawned
     // here blocks the event loop for 5-1,000 ms. See offThreadSpawn.ts.
     const child: GitChild = offThreadSpawnEnabled()
@@ -728,12 +742,49 @@ export function parseNameStatusRecords(stdout: string): Array<{ letter: string; 
  * index would be racy too. A failure (another git holds `index.lock`, the
  * lane was removed meanwhile) changes nothing; the next index write fixes it.
  */
+/**
+ * Windows: keep the new worktree's untracked-file cache in its own index.
+ * Listing every folder for untracked files is most of a `git status` there;
+ * with the cache, git re-lists only folders whose time changed. It lives in
+ * this worktree's index, not in any config, and git's default
+ * (`core.untrackedCache=keep`) uses a cache the index has, so later reads
+ * (which never write the index, `GIT_OPTIONAL_LOCKS=0`) keep using it. A user
+ * who turned it off (`core.untrackedCache=false`) keeps it off. One status
+ * that may save the index fills it in. Best effort: any failure leaves the
+ * index as git made it.
+ */
+async function enableNewWorktreeUntrackedCache(worktreePath: string): Promise<void> {
+  const configured = await runGit(["config", "--get", "core.untrackedCache"], { cwd: worktreePath, timeoutMs: 10_000 });
+  if (configured.exitCode === 0 && /^(false|no|off|0)$/i.test(configured.stdout.trim())) return;
+  const enabled = await runGit(["update-index", "--untracked-cache"], { cwd: worktreePath, timeoutMs: 30_000 });
+  if (enabled.exitCode !== 0) return;
+  await runGit(
+    ["status", "--porcelain", "--untracked-files=normal"],
+    { cwd: worktreePath, timeoutMs: 60_000, env: { GIT_OPTIONAL_LOCKS: "1" } },
+  );
+}
+
 export function refreshNewWorktreeIndexSoon(worktreePath: string): void {
-  const msIntoSecond = Date.now() % 1_000;
-  const timer = setTimeout(() => {
+  // `--really-refresh` also re-checks entries a personal `core.ignoreStat` or
+  // an assume-unchanged default marked valid; on Windows a plain `--refresh`
+  // could leave the new index racy, and every later read there paid
+  // 600-1,400 ms instead of 64-78 ms. A fresh index has no such marks of the
+  // user's own to lose. One retry covers an `index.lock` another git held.
+  const refresh = (attempt: number) => {
     if (!fs.existsSync(worktreePath)) return;
-    void runGit(["update-index", "-q", "--refresh"], { cwd: worktreePath, timeoutMs: 60_000 }).catch(() => undefined);
-  }, 1_000 - msIntoSecond + 50);
+    void runGit(["update-index", "-q", "--really-refresh"], { cwd: worktreePath, timeoutMs: 60_000 })
+      .then(async (result) => {
+        if (result.exitCode !== 0 && attempt === 0 && /index\.lock/.test(result.stderr)) {
+          const retry = setTimeout(() => refresh(1), 2_000);
+          retry.unref?.();
+          return;
+        }
+        if (result.exitCode === 0 && process.platform === "win32") await enableNewWorktreeUntrackedCache(worktreePath);
+      })
+      .catch(() => undefined);
+  };
+  const msIntoSecond = Date.now() % 1_000;
+  const timer = setTimeout(() => refresh(0), 1_000 - msIntoSecond + 50);
   timer.unref?.();
 }
 

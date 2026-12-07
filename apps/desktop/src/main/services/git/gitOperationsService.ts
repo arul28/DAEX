@@ -244,6 +244,18 @@ async function recommendDivergedAction(
 /** Git's refusal when no `user.name` / `user.email` is set anywhere. */
 const MISSING_GIT_IDENTITY = /author identity unknown|unable to auto-detect email|empty ident name|please tell me who you are/i;
 
+/**
+ * A branch name a single-ref fetch can name in its refspec, or null for a
+ * full fetch: no refspec syntax (`:`, `*`, `^`, `~`, `?`, `[`, spaces) and no
+ * leading `-` that git would read as an option.
+ */
+function singleFetchBranch(raw: string | null | undefined): string | null {
+  const branch = (raw ?? "").trim().replace(/^refs\/heads\//, "");
+  if (!branch || branch.startsWith("-") || branch.startsWith("/") || branch.endsWith("/")) return null;
+  if (/[\s:*^~?[\\]|\.\.|@\{/.test(branch)) return null;
+  return branch;
+}
+
 export function createGitOperationsService({
   laneService,
   operationService,
@@ -1502,13 +1514,43 @@ export function createGitOperationsService({
      * branch deleted on GitHub loses its tracking ref, so its commits read as
      * unsaved unless they are already in the base (`readUnsavedWork`).
      */
-    async fetch(args: { laneId: string; signal?: AbortSignal; allRemotes?: boolean }): Promise<GitActionResult> {
+    async fetch(args: { laneId: string; signal?: AbortSignal; allRemotes?: boolean; branch?: string | null }): Promise<GitActionResult> {
       const fetchArgs = args.allRemotes ? ["fetch", "--all", "--prune"] : ["fetch", "--prune"];
+      const branch = args.allRemotes ? null : singleFetchBranch(args.branch);
       const { action } = await runLaneOperation({
         laneId: args.laneId,
         kind: "git_fetch",
         reason: "fetch",
+        ...(branch ? { metadata: { branch } } : {}),
         fn: async (lane) => {
+          const deadline = Date.now() + GIT_FETCH_TIMEOUT_MS;
+          if (branch) {
+            try {
+              // `branch`: only that branch, the one a new lane starts from.
+              // Every other ref waits for a full fetch, which can take many
+              // times longer on a repository with thousands of branches.
+              // FETCH_HEAD is left alone: its time stands for "every ref
+              // fetched" when a launch decides how stale the others are.
+              await runGitWithGithubAuthFallbackOrThrow(
+                ["fetch", "--no-write-fetch-head", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`],
+                { cwd: lane.worktreePath, timeoutMs: GIT_FETCH_TIMEOUT_MS, signal: args.signal },
+              );
+              return;
+            } catch (error) {
+              // A branch gone from the remote (or a git too old for the flag):
+              // the full fetch prunes or fetches it as before.
+              const leftMs = deadline - Date.now();
+              if (args.signal?.aborted || leftMs <= 0 || /timed out|timeout/i.test(error instanceof Error ? error.message : String(error))) {
+                throw error;
+              }
+              await runGitWithGithubAuthFallbackOrThrow(fetchArgs, {
+                cwd: lane.worktreePath,
+                timeoutMs: leftMs,
+                signal: args.signal,
+              });
+              return;
+            }
+          }
           await runGitWithGithubAuthFallbackOrThrow(fetchArgs, {
             cwd: lane.worktreePath,
             timeoutMs: GIT_FETCH_TIMEOUT_MS,

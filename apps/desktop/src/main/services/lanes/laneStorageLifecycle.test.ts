@@ -80,6 +80,8 @@ function installGitStub(args: {
    */
   onWorktreeMutation?: () => Promise<void> | void;
   onAdd?: (target: string) => Promise<void> | void;
+  /** Another worktree git lists whose folder is gone (`prunable`). */
+  prunableWorktree?: string;
 } = {}) {
   let statusCall = 0;
   let mutationSignalled = false;
@@ -126,6 +128,7 @@ function installGitStub(args: {
       const names = fs.existsSync(worktreesDir) ? fs.readdirSync(worktreesDir) : [];
       const stdout = names
         .map((name) => `worktree ${path.join(worktreesDir, name)}\nbranch refs/heads/feature/storage\n`)
+        .concat(args.prunableWorktree ? [`worktree ${args.prunableWorktree}\nbranch refs/heads/moved\nprunable gitdir file points to non-existent location\n`] : [])
         .join("\n");
       return stdout as never;
     }
@@ -708,12 +711,12 @@ describe("lane storage lifecycle", () => {
     db.close();
   });
 
-  it("removes a managed lane's worktree, renaming the checkout aside on Windows", async () => {
+  it("removes a managed lane's worktree by renaming the checkout aside", async () => {
     // This file runs natively on the Windows CI job, and it is the only place
-    // the managed-worktree delete path is exercised there. On Windows the lane
-    // delete renames the checkout aside and prunes instead of walking every
-    // file; both platforms must still end with the lane row and the folder
-    // gone from its path.
+    // the managed-worktree delete path is exercised there. Every platform
+    // renames a managed checkout aside and prunes instead of walking every
+    // file under the worktree queue; the lane row and the folder must still
+    // be gone from its path.
     const { db, service, worktreePath } = await fixture();
     fs.mkdirSync(worktreePath, { recursive: true });
     fs.writeFileSync(path.join(worktreePath, "work.txt"), "lane work\n", "utf8");
@@ -724,13 +727,64 @@ describe("lane storage lifecycle", () => {
     expect(db.get("select id from lanes where id = ?", ["12345678-lane"])).toBeNull();
     expect(fs.existsSync(worktreePath)).toBe(false);
     const gitCalls = vi.mocked(runGit).mock.calls.map(([command]) => withoutConfigFlags(command).slice(0, 2).join(" "));
-    if (process.platform === "win32") {
-      expect(gitCalls).toContain("worktree prune");
-      expect(gitCalls).not.toContain("worktree remove");
-    } else {
-      expect(gitCalls).toContain("worktree remove");
-      expect(gitCalls).not.toContain("worktree prune");
-    }
+    expect(gitCalls).toContain("worktree prune");
+    expect(gitCalls).not.toContain("worktree remove");
+    db.close();
+  });
+
+  it("a delete stops a new lane's background upstream push before it removes anything", async () => {
+    // The best-effort `git push -u` runs after create returns. A delete right
+    // after must not race it: the push could recreate a remote branch the
+    // delete removes, or push from a folder being deleted.
+    const { db, service } = await fixture();
+    const order: string[] = [];
+    installGitStub({ onWorktreeMutation: () => { order.push("remove"); } });
+    const stub = vi.mocked(runGit).getMockImplementation()!;
+    let pushSignal: AbortSignal | undefined;
+    let pushStarted!: () => void;
+    const started = new Promise<void>((resolve) => { pushStarted = resolve; });
+    vi.mocked(runGit).mockImplementation(async (gitArgs: string[], options?: any) => {
+      const command = withoutConfigFlags(gitArgs);
+      if (command[0] === "push" && command[1] === "-u") {
+        pushSignal = options?.signal;
+        pushStarted();
+        await new Promise<void>((resolve) => pushSignal?.addEventListener("abort", () => resolve(), { once: true }));
+        order.push("push stopped");
+        return { exitCode: 130, stdout: "", stderr: "git was cancelled", cancelled: true };
+      }
+      if (command[0] === "show-ref" && command.at(-1) === "refs/heads/feature/pushed") return gitResult(1);
+      if (command[0] === "ls-remote" && command.at(-1) === "refs/heads/feature/pushed") return gitResult(0);
+      if (command[0] === "rev-parse" && command.includes("--verify")) return gitResult(0, `${"a".repeat(40)}\n`);
+      return stub(gitArgs, options);
+    });
+
+    const lane = await service.create({ name: "Pushed", branchName: "feature/pushed", start: { from: "default", on: "local" } });
+    await started;
+    // Create answered while the push still runs.
+    expect(pushSignal?.aborted).toBe(false);
+
+    await service.delete({ laneId: lane.id, deleteBranch: false });
+
+    expect(order).toEqual(["push stopped", "remove"]);
+    expect(db.get("select id from lanes where id = ?", [lane.id])).toBeNull();
+    db.close();
+  });
+
+  it.skipIf(process.platform === "win32")("keeps another lane's missing worktree entry: no prune while one is listed", async () => {
+    // `git worktree prune` drops every entry whose folder is gone. A lane
+    // whose folder the user moved would lose its entry, and the reconcile
+    // would then drop the lane, so the delete removes through git instead.
+    const { root, db, service, worktreePath } = await fixture();
+    fs.mkdirSync(worktreePath, { recursive: true });
+    installGitStub({ prunableWorktree: path.join(root, "moved-elsewhere") });
+
+    await service.delete({ laneId: "12345678-lane", deleteBranch: false });
+
+    expect(db.get("select id from lanes where id = ?", ["12345678-lane"])).toBeNull();
+    expect(fs.existsSync(worktreePath)).toBe(false);
+    const gitCalls = vi.mocked(runGit).mock.calls.map(([command]) => withoutConfigFlags(command).slice(0, 2).join(" "));
+    expect(gitCalls).toContain("worktree remove");
+    expect(gitCalls).not.toContain("worktree prune");
     db.close();
   });
 });

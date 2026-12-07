@@ -35,14 +35,15 @@ export type LaneStartFreshness = {
 export type LaneStartFetchDeps = ChatLaunchBaseProgress & {
   /** The branch the lane starts from, e.g. `main` (never `origin/main`). */
   branch: string;
-  laneService: Pick<ReturnType<typeof createLaneService>, "list">;
+  laneService: Pick<ReturnType<typeof createLaneService>, "list"> &
+    Partial<Pick<ReturnType<typeof createLaneService>, "getPrimaryLane">>;
   gitService?: Pick<ReturnType<typeof createGitOperationsService>, "fetch"> | null;
   /** How long to wait for the fetch when the ref looks fresh. */
   fetchTimeoutMs?: number;
   /** How long to wait for the fetch when the ref looks stale (the fetch's own budget). */
   staleFetchTimeoutMs?: number;
-  /** True when `ref` resolves to a commit in `cwd`. Defaults to `git rev-parse --verify`. */
-  refResolves?: (ref: string, cwd: string) => Promise<boolean>;
+  /** The commit `ref` names in `cwd`, or null when it does not resolve. Defaults to `git rev-parse --verify`. */
+  resolveRef?: (ref: string, cwd: string) => Promise<string | null>;
   /** Reads how old `ref` is in `cwd`. Defaults to FETCH_HEAD/reflog/commit times from git. */
   readFreshness?: (args: { ref: string; cwd: string; localBranch: string | null }) => Promise<LaneStartFreshness>;
   now?: () => number;
@@ -50,8 +51,24 @@ export type LaneStartFetchDeps = ChatLaunchBaseProgress & {
 
 type FetchOutcome = "ok" | "timeout" | "failed";
 
-async function gitRefResolves(ref: string, cwd: string): Promise<boolean> {
-  return (await resolveGitCommit(ref, cwd)) !== null;
+async function gitResolveRef(ref: string, cwd: string): Promise<string | null> {
+  return await resolveGitCommit(ref, cwd);
+}
+
+/**
+ * The main checkout's lane id and folder. Read from its row, not a lane
+ * list: a list runs the whole worktree reconcile (the main checkout's own
+ * repair, `git worktree list`, adoption) only to find one path. The list is
+ * the fallback for a project whose main checkout has no row yet.
+ */
+async function findPrimaryLane(
+  laneService: LaneStartFetchDeps["laneService"],
+): Promise<{ id: string; worktreePath: string } | null> {
+  const known = laneService.getPrimaryLane?.() ?? null;
+  if (known?.laneId && known.worktreePath) return { id: known.laneId, worktreePath: known.worktreePath };
+  const lanes = await laneService.list({ includeStatus: false });
+  const primary = lanes.find((lane) => lane.laneType === "primary");
+  return primary?.worktreePath ? { id: primary.id, worktreePath: primary.worktreePath } : null;
 }
 
 async function gitOutput(args: string[], cwd: string): Promise<string | null> {
@@ -140,10 +157,9 @@ export async function fetchLaneStartBranch(deps: LaneStartFetchDeps): Promise<Ch
   const remoteRef = `origin/${branch}`;
   const now = deps.now ?? Date.now;
   const readFreshness = deps.readFreshness ?? readGitLaneStartFreshness;
-  const refResolves = deps.refResolves ?? gitRefResolves;
+  const resolveRef = deps.resolveRef ?? gitResolveRef;
   try {
-    const lanes = await deps.laneService.list({ includeStatus: false });
-    const primary = lanes.find((lane) => lane.laneType === "primary");
+    const primary = await findPrimaryLane(deps.laneService);
     const cwd = primary?.worktreePath || null;
     if (!primary || !cwd) return none("skipped");
 
@@ -156,11 +172,12 @@ export async function fetchLaneStartBranch(deps: LaneStartFetchDeps): Promise<Ch
     // Resolve the ref we already have before `git fetch` takes the repo: a
     // fresh ref that gives up after a few seconds uses this answer, because
     // asking again while the fetch runs blocks on git's lock.
-    const resolvedBefore = await refResolves(remoteRef, cwd).catch(() => false);
+    const resolvedBefore = await resolveRef(remoteRef, cwd).catch(() => null);
     if (deps.signal?.aborted) return none("failed", "cancelled");
 
     const fetchResult: Promise<{ outcome: FetchOutcome; error: string | null }> = gitService
-      .fetch({ laneId: primary.id, ...(deps.signal ? { signal: deps.signal } : {}) })
+      // Only the branch the lane starts from (gitOperationsService.fetch).
+      .fetch({ laneId: primary.id, branch, ...(deps.signal ? { signal: deps.signal } : {}) })
       .then(() => ({ outcome: "ok" as const, error: null }))
       .catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
@@ -201,10 +218,10 @@ export async function fetchLaneStartBranch(deps: LaneStartFetchDeps): Promise<Ch
 
     // A timed-out fetch is still running and holds the repo; reuse the check
     // made before it started instead of waiting on its lock.
-    const resolves = result.outcome === "timeout"
+    const baseSha = result.outcome === "timeout"
       ? resolvedBefore
-      : await refResolves(remoteRef, cwd).catch(() => false);
-    if (!resolves) return none(fetch, fetchError);
+      : await resolveRef(remoteRef, cwd).catch(() => null);
+    if (!baseSha) return none(fetch, fetchError);
 
     if (result.outcome === "timeout") {
       // Age was read before the fetch. Reading it again now would wait on
@@ -212,6 +229,7 @@ export async function fetchLaneStartBranch(deps: LaneStartFetchDeps): Promise<Ch
       const before = await freshnessBefore;
       return {
         baseRef: remoteRef,
+        baseSha,
         fetch,
         fetchError,
         lastFetchedAtMs: before.lastFetchedAtMs,
@@ -220,7 +238,7 @@ export async function fetchLaneStartBranch(deps: LaneStartFetchDeps): Promise<Ch
         stale: isLaneBaseStale({ ...before, nowMs: now() }),
       };
     }
-    if (result.outcome === "ok") return { baseRef: remoteRef, fetch, fetchError, stale: false };
+    if (result.outcome === "ok") return { baseRef: remoteRef, baseSha, fetch, fetchError, stale: false };
     // Starting from whatever was fetched last: say how old it is.
     const before = await freshnessBefore;
     const after = await readFreshness({ ref: remoteRef, cwd, localBranch: branch }).catch(() => UNKNOWN_FRESHNESS);
@@ -231,6 +249,7 @@ export async function fetchLaneStartBranch(deps: LaneStartFetchDeps): Promise<Ch
     };
     return {
       baseRef: remoteRef,
+      baseSha,
       fetch,
       fetchError,
       lastFetchedAtMs: freshness.lastFetchedAtMs,

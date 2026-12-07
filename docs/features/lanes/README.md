@@ -186,7 +186,9 @@ them; `daex lanes defaults set --from <branch>` / `--branch-pattern` /
 `--branch-fallback` change them. `daex lanes rename-branch <lane> <branch>`
 renames an unpushed lane branch. `daex lanes create` from an agent shell uses the shell's project
 (`ADE_PROJECT_ROOT`) unless `--project-root` is given, and pushes the new branch
-with upstream tracking, best effort.
+with upstream tracking, best effort, in the background after the lane is
+returned (`startUpstreamPush`). A delete stops that push before it removes
+anything; a branch rename and Archive & Reclaim wait for it.
 
 ### Compare base and Catch up
 
@@ -307,6 +309,9 @@ abort `signal`. An abort mid-checkout removes the worktree and new branch.
 never returned.
 
 - A checkout silent for 2 minutes is stopped (`GIT_TREE_WRITE_IDLE_TIMEOUT_MS`), under a 15-minute bound.
+- `git worktree add` checks files out in parallel (`-c checkout.workers=0`, added by `runGit`; git 2.32+, older git ignores it): 5.85 s → 1.4-1.7 s on macOS and 5.6 s → 2.7 s on Windows for this repository.
+- The new lane's status is not read from disk: a fresh checkout is clean at its start commit, and its index is still "racily clean", so `git status` would re-read every file. Ahead/behind and the upstream are still read. A create that copies uncommitted changes reads the real status after the copy. `refreshNewWorktreeIndexSoon` refreshes the index once the checkout's second has passed (`update-index --really-refresh`); on Windows it also keeps an untracked-file cache in that worktree's index (not in any config; a user's `core.untrackedCache=false` wins).
+- The chat launch's fetch stage fetches only the start branch (`git fetch origin +refs/heads/<b>:refs/remotes/origin/<b>`, without writing FETCH_HEAD, so FETCH_HEAD's time still means "every ref fetched"), finds the main checkout from its row (not a lane list), and hands the commit it read to the create (`fetchedStart`). A branch gone from the remote falls back to the full `fetch --prune`.
 - `create`, `importBranch`, `switchBranch` and `git.checkoutBranch` take an `operationId`; `cancelGitWrite({ operationId })` stops one. `cancelDelete(laneId)` works while `cancellable`.
 
 ### Deleting a lane removes the worktree
@@ -317,7 +322,7 @@ the folder for the user to reveal or delete. Never the project root, the main
 checkout or `.ade/worktrees` itself, and never through a symlink.
 
 - A failed removal falls back to deleting the folder and pruning; then `worktreeResidualCleanup` retries later.
-- **Windows:** the folder is renamed aside (`.<name>.ade-deleting-<hex>`), pruned and removed in the background.
+- **Rename aside:** the folder is renamed aside (`.<name>.ade-deleting-<hex>`), pruned and removed in the background, so the worktree queue (every create and delete in the project) is held for milliseconds, not the 16-28 s a large `git worktree remove` took on macOS. Off Windows this is only for a direct child of `.ade/worktrees`, and only while git lists no other missing worktree (`git worktree prune` would drop that lane's entry too); otherwise `git worktree remove` runs as before. Windows renames any registered lane folder, waiting for handles to close.
 - Every whole-folder removal runs in a child process (`removeTreeOffProcess`): a recursive `fs.rm` in the brain blocked its I/O threads for 30 s on a large folder.
 - A delete on another machine answers once its checks pass (`background`) and the window follows `lane.listDeleteProgress`.
 
