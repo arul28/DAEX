@@ -699,6 +699,10 @@ struct WorkRunInBackgroundButton: View {
         .buttonStyle(.plain)
         .disabled(moving)
         .accessibilityLabel("Run this command in the background")
+      } else {
+        // SwiftUI starts no task on a view with nothing in it: this keeps the
+        // reveal timer alive until the button shows.
+        Color.clear.frame(height: 0)
       }
     }
     .task(id: itemId) {

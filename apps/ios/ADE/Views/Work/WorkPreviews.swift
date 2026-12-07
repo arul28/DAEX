@@ -528,7 +528,8 @@ func workPreviewChatSessionView(
   artifacts: [ComputerUseArtifactSummary] = [WorkPreviewData.artifact],
   artifactContent: [String: WorkLoadedArtifactContent] = [:],
   hasOlderHistory: Bool = false,
-  isLive: Bool = true
+  isLive: Bool = true,
+  onBackgroundCommand: (@MainActor (String) async -> Void)? = nil
 ) -> WorkChatSessionView {
   var summary = WorkPreviewData.chatSummary
   if let provider {
@@ -628,6 +629,7 @@ func workPreviewChatSessionView(
     previewLaneTools: laneTools
   )
   view.onOpenSideChat = onOpenSideChat
+  view.onBackgroundCommand = onBackgroundCommand
   view.ctoLive = ctoLive
   view.providerSignInHost = providerSignInHost
   if let providerSignInMachineName { view.providerSignInMachineName = providerSignInMachineName }
@@ -679,6 +681,16 @@ enum WorkProviderRowsPreviewData {
     at(12, 1, .userMessage(text: "/compact", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true)),
     at(12, 2, .contextCompact(summary: "state:failed\nfailReason:nothing_to_compact", isInProgress: false, postTokens: nil, turnId: "turn-1", compactionId: "compact-1")),
     at(3, 3, .assistantText(text: "I matched Stopped and Ready on the phone's rows. Two rows still read Done after a stop, so I'm checking the restart path next.", turnId: "turn-2", itemId: "a1")),
+  ]
+
+  /// `chat-run-in-background`: a Claude turn with long commands still running.
+  static let runInBackgroundTranscript: [WorkChatEnvelope] = [
+    at(4, 1, .userMessage(text: "Run the desktop tests and build the image", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true)),
+    at(3, 2, .toolCall(tool: "Read", argsText: "{\"file_path\":\"package.json\"}", itemId: "toolu_read_1", parentItemId: nil, turnId: "turn-1")),
+    at(3, 3, .toolResult(tool: "Read", resultText: "{ \"scripts\": { \"test\": \"vitest run\" } }", itemId: "toolu_read_1", parentItemId: nil, turnId: "turn-1", status: .completed, sources: nil, sourceRefsOmittedForMobile: nil)),
+    at(3, 4, .toolCall(tool: "Read", argsText: "{\"file_path\":\"Dockerfile\"}", itemId: "toolu_read_2", parentItemId: nil, turnId: "turn-1")),
+    at(3, 5, .toolResult(tool: "Read", resultText: "FROM node:24-slim", itemId: "toolu_read_2", parentItemId: nil, turnId: "turn-1", status: .completed, sources: nil, sourceRefsOmittedForMobile: nil)),
+    at(2, 6, .toolCall(tool: "Bash", argsText: "{\"command\":\"npm test\",\"description\":\"Run the desktop tests\"}", itemId: "toolu_bash_1", parentItemId: nil, turnId: "turn-1")),
   ]
 
   static let autoReviewTranscript: [WorkChatEnvelope] = [
@@ -1696,6 +1708,10 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// compact yet; `-adePreviewOpenGoal` opens the goal sheet with Pause, Mark
   /// blocked, Mark reached and Clear.
   case chatGoalCodex = "chat-goal-codex"
+  /// A Claude chat in a turn: two finished reads and a running `npm test` in
+  /// one cluster: Run in background on its folded header, and on the row
+  /// once the cluster is open.
+  case chatRunInBackground = "chat-run-in-background"
   /// A Codex chat with auto-review rows: blocked with "Approve anyway" and
   /// "Why" open (`-adePreviewOpenWhy`), approved, and still checking.
   case chatAutoReview = "chat-auto-review"
@@ -2179,6 +2195,17 @@ struct ADEPreviewScreenHost: View {
           transcript: WorkProviderRowsPreviewData.goalTranscript,
           provider: "opencode",
           chatGoal: WorkProviderRowsPreviewData.goal
+        )
+      }
+      .environmentObject(WorkPreviewData.syncService)
+      .environmentObject(WorkPreviewData.dictationController)
+    case .chatRunInBackground:
+      NavigationStack {
+        workPreviewChatSessionView(
+          transcript: WorkProviderRowsPreviewData.runInBackgroundTranscript,
+          provider: "claude",
+          isStreaming: true,
+          onBackgroundCommand: { _ in }
         )
       }
       .environmentObject(WorkPreviewData.syncService)
