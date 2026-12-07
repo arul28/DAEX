@@ -516,6 +516,24 @@ export const GENERIC_BY_LEVEL: Record<PermissionLevel, GenericPermissionWord> = 
   "full-auto": "full-auto",
 };
 
+/**
+ * The one generic word for a chat's access across every field that sets it:
+ * what a DAEX Cloud launch tells the server (`chat.permissions`), which the
+ * new computer then writes as the chat's `permissionMode`. Read from the
+ * provider's own fields when any is set, so a launch that named Claude's or
+ * Codex's mode (and no generic word) is not sent as `default`, which Claude
+ * then reads as ask. `config-toml` (Codex reading its own file) stays as it is.
+ */
+export function launchPermissionWord(fields: SessionPermissionFields): GenericPermissionWord | "config-toml" {
+  if (fields.permissionMode === "config-toml" || fields.codexConfigSource === "config-toml") return "config-toml";
+  const named = SESSION_PERMISSION_FIELDS.some((field) => field !== "permissionMode" && fields[field] != null);
+  if (!named) {
+    const generic = fields.permissionMode?.trim();
+    return generic === "plan" || generic === "edit" || generic === "auto" || generic === "full-auto" ? generic : "default";
+  }
+  return GENERIC_BY_LEVEL[sessionPermissionLevel(fields, "ask")];
+}
+
 /** Concrete fields a ceiling writes; each is a value the provider accepts. */
 export type PermissionFieldsPatch = {
   permissionMode?: GenericPermissionWord;

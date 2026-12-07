@@ -1915,7 +1915,11 @@ and cloud automations send it with no computer. Routes:
   prefetches the agent's tool, and runs `chat.startLaunch` with the same ids,
   posting stage changes (`PUT .../stages`). Its args are the app's own `launch`
   with the facts on top (`launchPayloadOf`), checked by `chatLaunchArgs.ts`,
-  which keeps a provider's own mode or tier only when it is a listed value. A provider that needs a sign-in there
+  which keeps a provider's own mode or tier only when it is a listed value.
+  The facts' access word (`chat.permissions`) is built from every access field
+  (`launchPermissionWord`), not `permissionMode` alone; its fallback `default`
+  never replaces a provider's own access fields in the app's `launch` (an older
+  app sent it for Claude's full access, and the chat started asking). A provider that needs a sign-in there
   reports `waiting_for_sign_in` (30 minutes on the computer, 45 on the server).
 - **The sign-in step's free way out**: on each read the server adds
   `signIn.freeModel`, the model **Start with … instead** moves the chat to, and
@@ -2194,7 +2198,8 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   computer (`settleUnclaimedPendingInput`).
 - **A chat an agent starts on a new cloud lane** has nobody to answer its
   prompts, so an Auto or full-auto chat's one runs at that level too unless the
-  command names a mode (`withCallerAccess`).
+  command names a mode (`withCallerAccess`). A mode the CTO names in `spawnChat`
+  goes as the word and the provider's own fields together.
 - **Typing** in a cloud chat sends `chat.warmupModel` (`sdkOnly`) at most every
   30 s (`CLOUD_TYPING_PING_MS`); it keeps an awake computer awake (within 20
   minutes of real work, `CLOUD_TYPING_KEEPS_AWAKE_MS`) but never wakes one.

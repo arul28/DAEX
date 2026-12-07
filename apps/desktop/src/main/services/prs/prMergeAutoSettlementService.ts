@@ -158,9 +158,15 @@ export function createPrMergeAutoSettlementService(args: {
    *
    * Declared sessions are looked up by id rather than found inside a lane page:
    * the PR named them, so a long-lived lane whose session list runs past the
-   * page size must not silently drop the ones it named. Linked chats may live
-   * on another lane (GitHub stack members), so this path does not re-filter
-   * them back onto the PR's lane.
+   * page size must not silently drop the ones it named.
+   *
+   * Only the PR's own lane owns it. A link alone also reaches chats on other
+   * lanes: the parent chat that started the subagent that opened the PR, a
+   * chat that armed PR Watch on it, a GitHub stack member. Filing those would
+   * settle a chat over someone else's merge (a coordinator waiting on the
+   * person was settled and its request cleared this way). A chat on another
+   * lane is filed by its own lane's PR, whose merge waits while this one is
+   * still open (`sessionHasOpenLinkedPrs`).
    *
    * The sweep keeps the bounded listing: it is a guess, and a guess should stay
    * bounded. It also skips chat tool types — chats settle only through explicit
@@ -173,7 +179,7 @@ export function createPrMergeAutoSettlementService(args: {
       case "linked":
         return [...scope.sessionIds]
           .map((sessionId) => args.sessionService.get(sessionId))
-          .filter((session): session is NonNullable<typeof session> => session != null);
+          .filter((session): session is NonNullable<typeof session> => session != null && session.laneId === pr.laneId);
       case "sweep":
         return args.sessionService.list({ laneId: pr.laneId, limit: 500 })
           .filter((session) => !scope.claimedByOtherPrs.has(session.id))

@@ -18047,6 +18047,7 @@ export function createAgentChatService(args: {
         getChatStatus: getSessionSummary,
         armChatWait: (args) => chatWaitRegistry.arm(args),
         getChatTranscript,
+        getChatTranscriptPage,
         // In-process CTO tools: the CTO is trusted with permissions but, like
         // any non-person caller, never moves the machine's launch defaults.
         createChat: (createArgs) => createSession({ ...createArgs, runtimeActor: { kind: "cto" } }),

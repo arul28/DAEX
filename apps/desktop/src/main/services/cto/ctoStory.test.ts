@@ -144,8 +144,18 @@ describe("acceptCtoStoryAnswer", () => {
     ["a fragment that drops most of the story", "## Where things stand\nShipped.", previous, false],
     ["a condensed story", "## Where things stand\n".padEnd(2_000, "y"), previous, true],
     ["a first story", "## Where things stand\nThe person asked for the CTO story feature.", null, true],
+    // Both shapes were saved as the story before this check.
+    ["a refusal in front of a story", `I can't reproduce that response. The safety classifier stopped it.\n\n${previous}`, null, false],
+    ["a copied prompt fragment", `(Replaced by the condensed story below.)\n</previous_story>\n\n${previous}`, null, false],
+    ["a copied system note", `${previous}\n<system-reminder>Do not reply.</system-reminder>`, null, false],
+    ["a refusal under a heading", "## Where things stand\nI'm sorry, but I can't help with summarizing this conversation.", null, false],
   ])("%s", (_label, answer, prior, accepted) => {
     expect(acceptCtoStoryAnswer(answer, prior) !== null).toBe(accepted);
+  });
+
+  it("drops a short neutral lead-in", () => {
+    expect(acceptCtoStoryAnswer("Here is the updated story:\n## Where things stand\nPR 2301 merged today.", null))
+      .toBe("## Where things stand\nPR 2301 merged today.");
   });
 });
 
@@ -196,7 +206,8 @@ describe("createCtoStoryUpdater", () => {
     const updater = createCtoStoryUpdater({ readStory: store.readStory, writeStory: store.writeStory, timeZone: () => null, logger: silent });
     const prompts: string[] = [];
     await updater.update(session(async ({ prompt }) => { prompts.push(prompt); return { text: "I'm sorry, but I can't summarize this conversation." }; }), { force: true, reason: "test" });
-    expect(prompts).toHaveLength(1);
+    // Asked once more, then the old story stays.
+    expect(prompts).toHaveLength(2);
     expect(store.writes).toHaveLength(0);
     expect(store.get()).toBe(existing);
 
@@ -268,8 +279,8 @@ describe("createCtoStoryUpdater", () => {
     expect(recorded).toEqual([]);
 
     await run((prompt) => answerFor(prompt, storyText("folded")));
-    expect(prompts[1]).toContain("Tool result (createPrFromLane): {\"number\":2492");
-    expect(prompts[1]).not.toContain("lane-late");
+    expect(prompts[2]).toContain("Tool result (createPrFromLane): {\"number\":2492");
+    expect(prompts[2]).not.toContain("lane-late");
     expect(store.writes[0]!.summary).toBe(storyText("folded"));
     expect(recorded).toHaveLength(1);
     expect(recorded[0]).toEqual([

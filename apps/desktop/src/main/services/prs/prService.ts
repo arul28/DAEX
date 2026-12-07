@@ -2310,6 +2310,91 @@ export function createPrService({
     if (row) chatWatchStore.recordAdeComment(row.id, commentId);
   };
 
+  /**
+   * A PR of this project's repository by GitHub alone, for PR Watch on a PR no
+   * lane here owns. `gh:` ids carry their coordinates; a number or URL is
+   * read against this project's repository (a URL to another repository is
+   * not this project's PR). Null when the target is none of these.
+   */
+  const readUnmappedPrSummary = async (prId: string): Promise<PrSummary | null> => {
+    const coords = parseSyntheticGithubPrId(prId);
+    if (!coords) return null;
+    const repo: GitHubRepoRef = { owner: coords.repoOwner, name: coords.repoName };
+    const prNumber = Number(coords.githubPrNumber);
+    const raw = await fetchPr(repo, prNumber, { fresh: true });
+    const state = toPrState({
+      state: asString(raw?.state) || "open",
+      draft: Boolean(raw?.draft),
+      mergedAt: asString(raw?.merged_at) || null,
+    });
+    const status = isActivePrState(state)
+      ? await getStatusByCoords(coords).catch((error: unknown) => {
+        logger.debug("prs.unmapped_status_read_failed", { prId, error: getErrorMessage(error) });
+        return null;
+      })
+      : null;
+    const updatedAt = asString(raw?.updated_at) || nowIso();
+    return {
+      id: syntheticGithubPrId(coords),
+      unmapped: true,
+      laneId: "",
+      projectId,
+      repoOwner: coords.repoOwner,
+      repoName: coords.repoName,
+      githubPrNumber: prNumber,
+      githubUrl: asString(raw?.html_url) || `https://github.com/${coords.repoOwner}/${coords.repoName}/pull/${prNumber}`,
+      githubNodeId: asString(raw?.node_id) || null,
+      title: asString(raw?.title) || `PR #${prNumber}`,
+      state,
+      baseBranch: asString(raw?.base?.ref),
+      headBranch: asString(raw?.head?.ref),
+      checksStatus: status?.checksStatus ?? "none",
+      checksReason: status?.checksReason ?? null,
+      checksMissingRequired: status?.checksMissingRequired ?? [],
+      reviewStatus: status?.reviewStatus ?? "none",
+      additions: Number(raw?.additions ?? 0) || 0,
+      deletions: Number(raw?.deletions ?? 0) || 0,
+      mergeConflicts: isActivePrState(state) ? status?.mergeConflicts ?? mergeConflictsFromPull(raw) : null,
+      behindBaseBy: status?.behindBaseBy ?? null,
+      headSha: asString(raw?.head?.sha) || null,
+      lastSyncedAt: nowIso(),
+      createdAt: asString(raw?.created_at) || updatedAt,
+      updatedAt,
+      creationStrategy: null,
+    };
+  };
+
+  const resolveUnmappedWatchTarget = async (target: string): Promise<PrSummary | null> => {
+    // Any repository the GitHub credential can read is out of bounds: a watch
+    // hands the PR's comments to the chat, so only this project's PRs qualify,
+    // whichever form (`gh:` id, URL, number) names them.
+    const synthetic = parseSyntheticGithubPrId(target);
+    let named: { owner?: string; repo?: string; number: number };
+    if (synthetic) {
+      named = { owner: synthetic.repoOwner, repo: synthetic.repoName, number: synthetic.githubPrNumber };
+    } else {
+      try {
+        named = parsePrLocator(target);
+      } catch {
+        return null;
+      }
+    }
+    const projectRepo = canonicalRepoFor(await githubService.getRepoOrThrow());
+    if (named.owner && named.repo && repoRefKey(canonicalRepoFor({ owner: named.owner, name: named.repo })) !== repoRefKey(projectRepo)) {
+      throw new Error(`PR ${target} is not on this project's repository (${projectRepo.owner}/${projectRepo.name}).`);
+    }
+    const coords: PrGithubCoords = { repoOwner: projectRepo.owner, repoName: projectRepo.name, githubPrNumber: named.number };
+    // A row (its lane is here) answers through the row, never twice.
+    if (getLiveRowForRepoPr(coords.repoOwner, coords.repoName, coords.githubPrNumber)) return null;
+    try {
+      return await readUnmappedPrSummary(syntheticGithubPrId(coords));
+    } catch (error) {
+      const status = (error as { status?: unknown } | null)?.status;
+      if (status === 404) return null;
+      throw error;
+    }
+  };
+
   const requireRow = (prId: string): PullRequestRow => {
     const row = getRow(prId);
     if (!row) throw new Error(`PR not found: ${prId}`);
@@ -7220,6 +7305,8 @@ export function createPrService({
   });
 
   const getChecks = async (prId: string): Promise<PrCheck[]> => {
+    const synthetic = parseSyntheticGithubPrId(prId);
+    if (synthetic) return await getChecksByCoords(synthetic);
     const row = getRow(prId);
     if (!row) throw new Error(`PR not found: ${prId}`);
     return await getChecksByCoords(coordsFromRow(row));
@@ -7232,6 +7319,8 @@ export function createPrService({
   };
 
   const getReviews = async (prId: string): Promise<PrReview[]> => {
+    const synthetic = parseSyntheticGithubPrId(prId);
+    if (synthetic) return await getReviewsByCoords(synthetic);
     const row = getRow(prId);
     if (!row) throw new Error(`PR not found: ${prId}`);
     return await getReviewsByCoords(coordsFromRow(row));
@@ -7262,6 +7351,8 @@ export function createPrService({
   };
 
   const getComments = async (prId: string): Promise<PrComment[]> => {
+    const synthetic = parseSyntheticGithubPrId(prId);
+    if (synthetic) return await getCommentsByCoords(synthetic);
     const row = getRow(prId);
     if (!row) throw new Error(`PR not found: ${prId}`);
     return await getCommentsByCoords(coordsFromRow(row));
@@ -11768,19 +11859,19 @@ export function createPrService({
 
     async getChecks(prId: string): Promise<PrCheck[]> {
       const checks = await getChecks(prId);
-      upsertSnapshotRow({ prId, checks });
+      if (!parseSyntheticGithubPrId(prId)) upsertSnapshotRow({ prId, checks });
       return checks;
     },
 
     async getComments(prId: string): Promise<PrComment[]> {
       const comments = await getComments(prId);
-      upsertSnapshotRow({ prId, comments });
+      if (!parseSyntheticGithubPrId(prId)) upsertSnapshotRow({ prId, comments });
       return comments;
     },
 
     async getReviews(prId: string): Promise<PrReview[]> {
       const reviews = await getReviews(prId);
-      upsertSnapshotRow({ prId, reviews });
+      if (!parseSyntheticGithubPrId(prId)) upsertSnapshotRow({ prId, reviews });
       return reviews;
     },
 
@@ -12030,8 +12121,12 @@ export function createPrService({
      * Turn PR Watch / Ship on, switch it, or (`mode: null`) turn it off for one
      * chat. Watching links the chat to the PR when it was not linked yet,
      * because the watch only makes sense for a chat that works on the PR.
+     *
+     * A PR of this project's repository with no row here (its lane is on
+     * another machine, or outside DAEX) is watched by its GitHub coordinates
+     * under its `gh:` id: the watch reads GitHub directly and links nothing.
      */
-    setChatWatch(args: SetPrChatWatchArgs): PrChatWatchSummary | null {
+    async setChatWatch(args: SetPrChatWatchArgs): Promise<PrChatWatchSummary | null> {
       const sessionId = String(args.sessionId ?? "").trim();
       const canonicalSessionId = resolveCanonicalChatSessionId(sessionId) ?? sessionId;
       const target = String(args.prId ?? "").trim();
@@ -12040,8 +12135,9 @@ export function createPrService({
       // resolves all three. A bare number that exists in two repos is
       // ambiguous unless this chat is already linked to one of them.
       let pr: PullRequestRow | null = null;
+      let ambiguity: unknown = null;
       try {
-        pr = target ? getRow(target) : null;
+        pr = target && !parseSyntheticGithubPrId(target) ? getRow(target) : null;
       } catch (error) {
         const number = Number(/^#?(\d+)$/.exec(target)?.[1] ?? Number.NaN);
         const candidates = Number.isInteger(number)
@@ -12052,15 +12148,19 @@ export function createPrService({
           : [];
         const links = chatLinks.chatSessionIdsByPrId(candidates.map((row) => row.id));
         pr = candidates.find((row) => links.get(row.id)?.includes(canonicalSessionId)) ?? null;
-        if (!pr) throw error;
+        if (!pr) ambiguity = error;
       }
-      if (!pr || !sessionId) {
+      if (!pr && ambiguity) throw ambiguity;
+      const unmapped = !pr && target && sessionId ? await resolveUnmappedWatchTarget(target) : null;
+      if ((!pr && !unmapped) || !sessionId) {
         if (mode === null) return null;
-        throw new Error(`No pull request "${target}" is tracked in this project. Use a DAEX PR id, a PR number, or a PR URL.`);
+        throw new Error(`No pull request "${target}" is open on this project's repository. Use a DAEX PR id, a PR number, or a PR URL.`);
       }
+      const prId = pr ? pr.id : unmapped!.id;
+      const githubPrNumber = pr ? pr.github_pr_number : unmapped!.githubPrNumber;
       let record: PrChatWatchRecord | null;
       if (mode === null) {
-        const existing = chatWatchStore.getForPair(pr.id, canonicalSessionId);
+        const existing = chatWatchStore.getForPair(prId, canonicalSessionId);
         record = existing && !existing.stoppedAt ? chatWatchStore.stop(existing.id, "unwatched") : existing;
       } else {
         // The watch wakes the chat through a chat turn; a terminal (a tracked
@@ -12072,34 +12172,44 @@ export function createPrService({
         if (!isChatToolType(sessionRow?.tool_type)) {
           throw new Error("PR Watch wakes a DAEX chat, and this session is not one. Run it from a chat, or pass --chat <chat id>.");
         }
-        if (pr.state === "merged" || pr.state === "closed") {
-          throw new Error(`PR #${pr.github_pr_number} is ${pr.state}; there is nothing left to watch.`);
+        const state = pr ? pr.state : unmapped!.state;
+        if (state === "merged" || state === "closed") {
+          throw new Error(`PR #${githubPrNumber} is ${state}; there is nothing left to watch.`);
         }
-        if (pr.detached_at) {
+        if (pr?.detached_at) {
           throw new Error(`PR #${pr.github_pr_number} is no longer attached to a lane in this project; there is nothing to watch.`);
         }
         // An explicit watch is an explicit link, even over an earlier unlink.
-        if (linkPrToChatFamily({ prId: pr.id, laneId: pr.lane_id, sessionId: canonicalSessionId, allowCrossLane: true }).ok) {
+        if (pr && linkPrToChatFamily({ prId: pr.id, laneId: pr.lane_id, sessionId: canonicalSessionId, allowCrossLane: true }).ok) {
           emitPrsUpdated();
         }
         record = chatWatchStore.arm({
-          prId: pr.id,
+          prId,
           sessionId: canonicalSessionId,
           mode,
           armedBy: args.armedBy === "agent" ? "agent" : "user",
-          headSha: pr.head_sha ?? null,
+          headSha: (pr ? pr.head_sha : unmapped!.headSha) ?? null,
         });
-        markHotRefresh([pr.id]);
+        if (pr) markHotRefresh([pr.id]);
         markFeatureFound("pr-watch");
       }
-      const summary = record ? prChatWatchSummary(record, { githubPrNumber: pr.github_pr_number }) : null;
+      const summary = record ? prChatWatchSummary(record, { githubPrNumber }) : null;
       emitPrEvent?.({
         type: "pr-chat-watch-changed",
         sessionId: canonicalSessionId,
-        prId: pr.id,
+        prId,
         watch: summary && summary.status === "active" ? summary : null,
       });
       return summary;
+    },
+
+    /**
+     * A watched PR with no row here (`gh:` id), read from GitHub now. Null when
+     * the id is not one; a failed read throws, so PR Watch can tell a PR that
+     * is gone (404) from GitHub being unreachable.
+     */
+    async getUnmappedPrSummary(prId: string): Promise<PrSummary | null> {
+      return await readUnmappedPrSummary(prId);
     },
 
     /**
@@ -12306,6 +12416,8 @@ export function createPrService({
     },
 
     async getActionRuns(prId: string): Promise<PrActionRun[]> {
+      const synthetic = parseSyntheticGithubPrId(prId);
+      if (synthetic) return await getActionRunsByCoords(synthetic);
       const row = requireRow(prId);
       return await getActionRunsByCoords(coordsFromRow(row));
     },

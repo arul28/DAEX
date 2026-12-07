@@ -4,8 +4,9 @@
  * One run per chat at a time; a request during a run runs once after it. A
  * run reads the transcript once, then folds up to four batches of the oldest
  * messages outside the tail, each with one call to the helper model, and only
- * ever moves the story's cursor forward. A failed or unusable answer keeps the
- * story as it was and waits before trying again (a fresh thread, `force`,
+ * ever moves the story's cursor forward. An unusable answer (a refusal, an
+ * echoed prompt, a fragment) is asked for once more; a failed call or a
+ * second unusable answer keeps the story as it was and waits before trying again (a fresh thread, `force`,
  * still tries now). The story file is re-read before each write: a move that
  * replaced it meanwhile wins.
  *
@@ -71,6 +72,9 @@ export type CtoStoryUpdaterArgs = {
 
 export type CtoStoryUpdateRequest = { force?: boolean; reason: string };
 
+/** A rejected answer is asked for once more before the story waits. */
+const CTO_STORY_ATTEMPTS_PER_BATCH = 2;
+
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 export function createCtoStoryUpdater(args: CtoStoryUpdaterArgs) {
@@ -112,37 +116,39 @@ export function createCtoStoryUpdater(args: CtoStoryUpdaterArgs) {
         return;
       }
       const startedAt = now();
-      let answer: { text: string | null | undefined; model?: string | null };
-      try {
-        answer = await session.runPrompt({
-          modelId,
-          systemPrompt: CTO_STORY_SYSTEM_PROMPT,
-          prompt: buildCtoStoryPrompt({
-            previousSummary: story?.summary ?? null,
-            carried,
-            batch: plan?.batch ?? [],
-            tools: plan?.tools ?? [],
-            // After a move: the old home's turns between its story's end and
-            // the ones it carried were not in the copy.
-            gap: plan?.gap ?? (story?.movedFrom
-              ? { from: story.movedFrom.coveredThrough, to: story.movedAt ?? story.coveredThrough }
-              : null),
-            timeZone: args.timeZone(),
-          }),
-          timeoutMs: CTO_STORY_TIMEOUT_MS,
-        });
-      } catch (error) {
-        backOff(sessionId);
-        logger.warn("cto.story_update_failed", { sessionId, modelId, reason: request.reason, error: errorText(error) });
-        return;
+      const prompt = buildCtoStoryPrompt({
+        previousSummary: story?.summary ?? null,
+        carried,
+        batch: plan?.batch ?? [],
+        tools: plan?.tools ?? [],
+        // After a move: the old home's turns between its story's end and
+        // the ones it carried were not in the copy.
+        gap: plan?.gap ?? (story?.movedFrom
+          ? { from: story.movedFrom.coveredThrough, to: story.movedAt ?? story.coveredThrough }
+          : null),
+        timeZone: args.timeZone(),
+      });
+      const sources = numberCtoFoldSources(plan?.batch ?? [], plan?.tools ?? []);
+      let answer: { text: string | null | undefined; model?: string | null } = { text: null };
+      let split: ReturnType<typeof splitCtoStoryAnswer> = { story: null, facts: [] };
+      let summary: string | null = null;
+      // A refusal, an echoed prompt or a fragment would replace the only
+      // record of what the story covers, and the cursor never goes back: ask
+      // once more, then keep the old story and wait.
+      for (let attempt = 0; attempt < CTO_STORY_ATTEMPTS_PER_BATCH && !summary; attempt += 1) {
+        try {
+          answer = await session.runPrompt({ modelId, systemPrompt: CTO_STORY_SYSTEM_PROMPT, prompt, timeoutMs: CTO_STORY_TIMEOUT_MS });
+        } catch (error) {
+          backOff(sessionId);
+          logger.warn("cto.story_update_failed", { sessionId, modelId, reason: request.reason, error: errorText(error) });
+          return;
+        }
+        split = splitCtoStoryAnswer(answer.text, sources);
+        summary = acceptCtoStoryAnswer(cleanCtoStoryAnswer(split.story), story?.summary ?? null);
+        if (!summary) logger.warn("cto.story_answer_rejected", { sessionId, modelId, attempt, chars: answer.text?.length ?? 0 });
       }
-      const split = splitCtoStoryAnswer(answer.text, numberCtoFoldSources(plan?.batch ?? [], plan?.tools ?? []));
-      const summary = acceptCtoStoryAnswer(cleanCtoStoryAnswer(split.story), story?.summary ?? null);
       if (!summary) {
-        // A refusal or a fragment would replace the only record of what the
-        // story covers, and the cursor never goes back: keep the old one.
         backOff(sessionId);
-        logger.warn("cto.story_answer_rejected", { sessionId, modelId, chars: answer.text?.length ?? 0 });
         return;
       }
       if (!sameStory(args.readStory(), story)) {

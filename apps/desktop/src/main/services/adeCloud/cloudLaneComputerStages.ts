@@ -26,6 +26,7 @@ import type {
   CloudServerLaunchRequest,
 } from "../../../../../account-directory/src/cloud/contract";
 import { getErrorMessage } from "../shared/utils";
+import { launchPermissionWord } from "../../../shared/permissionLadder";
 import { CloudCreateCancelled, waitForCloudAccountRow } from "./cloudMachineCreator";
 import type { CloudLaneLaunchRecord } from "./cloudLaneLaunchRecords";
 import {
@@ -259,7 +260,8 @@ export function createCloudLaneComputerStages(
             provider: create.provider,
             modelId: create.modelId ?? create.model,
             ...(create.reasoningEffort ? { effort: create.reasoningEffort } : {}),
-            permissions: create.permissionMode ?? "default",
+            // From every access field, not the generic word alone: the computer writes this as the chat's mode.
+            permissions: launchPermissionWord(create),
             ...(create.fastMode ? { fast: true } : {}),
             prompt: launch.chat.message.text,
             ...(files.length ? { attachments: files } : {}),

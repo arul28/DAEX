@@ -53,6 +53,12 @@ export type PrWatchServiceDeps = {
     getActionRuns?: (prId: string) => Promise<PrActionRun[]>;
     /** Absent on an older PR service: the watch then never reports a merge-queue drop. */
     getMergeQueueRemoval?: (prId: string) => Promise<PrMergeQueueRemoval | null>;
+    /**
+     * A watched PR with no row on this machine (`gh:` id: its lane is on
+     * another machine), read from GitHub. Absent on an older PR service: such
+     * a watch then stops as if the PR were gone.
+     */
+    getUnmappedPrSummary?: (prId: string) => Promise<PrSummary | null>;
     chatWatchStore: PrChatWatchStore;
   };
   /** The chat's row; a missing or non-chat row ends its watch. */
@@ -237,6 +243,46 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
   const rerun = new Set<string>();
   let timer: ReturnType<typeof setInterval> | null = null;
   let disposed = false;
+  /** The last read of each watched `gh:` PR, for the synchronous rest snapshot and deadline reads. */
+  const unmappedPrs = new Map<string, PrSummary>();
+  const isUnmappedPrId = (prId: string): boolean => prId.startsWith("gh:");
+
+  /** Every PR row here, plus the last read of each watched `gh:` PR. */
+  const knownPrs = (): Map<string, PrSummary> => {
+    const prs = new Map(prService.listAll().map((pr) => [pr.id, pr] as const));
+    for (const [prId, pr] of unmappedPrs) if (!prs.has(prId)) prs.set(prId, pr);
+    return prs;
+  };
+
+  /**
+   * Reads the watched `gh:` PRs into `prs`. A PR GitHub says is gone stays
+   * out (its watch stops as closed); one GitHub could not answer for is
+   * returned, so this pass leaves its watch alone.
+   */
+  const readUnmappedPrs = async (records: readonly PrChatWatchRecord[], prs: Map<string, PrSummary>): Promise<Set<string>> => {
+    const unreadable = new Set<string>();
+    const prIds = [...new Set(records.map((record) => record.prId).filter((prId) => isUnmappedPrId(prId) && !prs.has(prId)))];
+    await Promise.all(prIds.map(async (prId) => {
+      if (!prService.getUnmappedPrSummary) return;
+      try {
+        const pr = await prService.getUnmappedPrSummary(prId);
+        if (pr) {
+          unmappedPrs.set(prId, pr);
+          prs.set(prId, pr);
+        } else {
+          unmappedPrs.delete(prId);
+        }
+      } catch (error) {
+        if (isPermanentPrReadFailure(error)) {
+          unmappedPrs.delete(prId);
+          return;
+        }
+        unreadable.add(prId);
+        logger.debug("prs.watch_unmapped_read_failed", { prId, error: getErrorMessage(error) });
+      }
+    }));
+    return unreadable;
+  };
 
   const chatStateFor = (sessionId: string): PrWatchChatState | null => {
     const row = deps.sessionService.get(sessionId);
@@ -256,6 +302,9 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
   const stopWatch = (record: PrChatWatchRecord, reason: Parameters<PrChatWatchStore["stop"]>[1], pr: PrSummary | null) => {
     const stopped = store.stop(record.id, reason);
     memory.delete(record.id);
+    if (isUnmappedPrId(record.prId) && !store.list({ prId: record.prId, activeOnly: true }).length) {
+      unmappedPrs.delete(record.prId);
+    }
     emitWatchChanged(record, stopped, pr);
   };
 
@@ -499,7 +548,9 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
       : allActive;
     if (records.length === 0) return;
     const prs = new Map(prService.listAll().map((pr) => [pr.id, pr] as const));
+    const unreadable = await readUnmappedPrs(records, prs);
     await Promise.all(records.map(async (record) => {
+      if (unreadable.has(record.prId)) return;
       if (inFlight.has(record.id)) {
         if (options.force) rerun.add(record.id);
         return;
@@ -558,7 +609,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
       if (disposed) return [];
       const records = store.list({ activeOnly: true });
       if (records.length === 0) return [];
-      const prs = new Map(prService.listAll().map((pr) => [pr.id, pr] as const));
+      const prs = knownPrs();
       const snapshots: PrWatchRestSnapshot[] = [];
       for (const record of records) {
         const chat = chatStateFor(record.sessionId);
@@ -590,7 +641,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
       if (disposed) return null;
       const records = store.list({ activeOnly: true });
       if (records.length === 0) return null;
-      const prs = new Map(prService.listAll().map((pr) => [pr.id, pr] as const));
+      const prs = knownPrs();
       const nowMs = now();
       const retryAt = nowMs + (deps.tickMs ?? PR_WATCH_TICK_MS);
       let soonest: number | null = null;
