@@ -35,6 +35,8 @@ async function bodyOf(request: IncomingMessage): Promise<string> {
 
 type FakeOAuthOptions = {
   probeStatus?: number;
+  /** False: no protected-resource metadata at the well-known URL. */
+  publishesMetadata?: boolean;
   authorizationServer?: string;
   registration?: boolean;
   /** The `resource` the protected-resource metadata claims; defaults to the MCP URL. */
@@ -73,7 +75,7 @@ async function startOAuthServer(options: FakeOAuthOptions = {}): Promise<FakeOAu
       } else response.writeHead(options.probeStatus ?? 200).end();
       return;
     }
-    if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+    if (url.pathname === "/.well-known/oauth-protected-resource/mcp" && options.publishesMetadata !== false) {
       hit(url.pathname);
       await options.holdResourceMetadata?.promise;
       response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
@@ -213,6 +215,17 @@ describe("MCP OAuth sign-in", () => {
     signIns.dispose();
   });
 
+  // Product Hunt's shape: `initialize` and `tools/list` need no sign-in, some
+  // tools do, and the server says so in its protected-resource metadata.
+  it("signs in to an open server that publishes a sign-in it offers", async () => {
+    const fake = await fakeServer({ probeStatus: 200 });
+    const signIns = createMcpOAuthSignIns({ openUrl: async (url) => { await completeBrowserRedirect(url); } });
+    const outcome = await signIns.signIn({ name: "Docs", url: fake.mcpUrl });
+    expect(outcome.ok).toBe(true);
+    expect(fake.registrations).toHaveLength(1);
+    signIns.dispose();
+  });
+
   it.each([
     ["https remote", "https://auth.example/path", "http://127.0.0.1:5000/mcp", true],
     ["loopback HTTP for loopback MCP", "http://localhost:5000/auth", "http://127.0.0.1:5000/mcp", true],
@@ -314,7 +327,7 @@ describe("MCP OAuth sign-in", () => {
   });
 
   it.each([
-    ["open server", { probeStatus: 200 } as FakeOAuthOptions],
+    ["open server that offers no sign-in", { probeStatus: 200, publishesMetadata: false } as FakeOAuthOptions],
     ["server without dynamic registration", { registration: false } as FakeOAuthOptions],
     ["metadata naming another server's resource", { resource: "https://other.example/mcp" } as FakeOAuthOptions],
   ])("does not open a browser for an unsupported flow: %s", async (_label, options) => {

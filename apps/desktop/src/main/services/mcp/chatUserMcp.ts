@@ -160,6 +160,7 @@ export function createChatUserMcp(args: { projectRoot: string; logger?: Logger |
         projectRoots: [args.projectRoot],
         settingSources: options.settingSources,
         skipNames: new Set(Object.keys(options.mcpServers ?? {})),
+        launchServers: options.mcpServers ?? {},
       });
       if (Object.keys(servers).length) options.mcpServers = { ...servers, ...(options.mcpServers ?? {}) };
     },

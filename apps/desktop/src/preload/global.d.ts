@@ -788,6 +788,7 @@ import type {
   AccountSettingsPullState,
   AccountSettingsResult,
   McpRegistryCheck,
+  McpRegistryConnections,
   McpRegistryContext,
   McpRegistryImportResult,
   McpRegistryResult,
@@ -5776,6 +5777,13 @@ declare global {
       mcpRegistry?: {
         context: (args: { projectRoot: string | null }) => Promise<McpRegistryContext>;
         check: (args: { servers: McpRegistryServer[] }) => Promise<McpRegistryResult<McpRegistryCheck>>;
+        /**
+         * A real handshake (`initialize` + `tools/list`) with each HTTP / SSE
+         * server that is on, with the headers and sign-in an agent gets. A
+         * server saved with the wrong transport is corrected (`repaired`).
+         * Optional: an older desktop has no such call.
+         */
+        connections?: (args: { servers: McpRegistryServer[]; force?: boolean }) => Promise<McpRegistryResult<McpRegistryConnections>>;
         setSecret: (args: McpRegistrySecretRef & { value: string }) => Promise<McpRegistryResult<null>>;
         removeSecret: (args: McpRegistrySecretRef) => Promise<McpRegistryResult<null>>;
         /** Drops the vault items `server` no longer names; all of them when `keep` is null. */

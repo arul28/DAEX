@@ -21,6 +21,7 @@ import { ModernPage, ModernRow, ModernRows, ModernSection } from "../primitives/
 import { McpSecretWarnings, mcpServerHoldsPlainSecret } from "./McpSecretWarnings";
 import { McpServerDialog } from "./McpServerDialog";
 import { missingMcpSecrets, useMcpRegistry, type McpRegistryApi, type McpRegistryLevel } from "./useMcpRegistry";
+import { mcpServerStatus, mcpServerStatusLabel, mcpStatusWantsSignIn, type McpServerStatus } from "./mcpServerStatus";
 import "./mcpServers.css";
 import "../integrations/integrationPage.css";
 import { isImeComposing } from "../../../lib/imeComposition";
@@ -305,6 +306,7 @@ export function McpServersSection() {
                   onSignIn={() => void handleSignIn(server)}
                   onCancelSignIn={() => handleCancelSignIn(server.name)}
                   onSignOut={() => void handleSignOut(server)}
+                  onRecheck={() => void registry.recheck(server.name)}
                 />
               ))}
             </div>
@@ -414,6 +416,7 @@ function ServerRow({
   onSignIn,
   onCancelSignIn,
   onSignOut,
+  onRecheck,
 }: {
   server: McpRegistryServer;
   registry: McpRegistryApi;
@@ -429,6 +432,7 @@ function ServerRow({
   onSignIn: () => void;
   onCancelSignIn: () => void;
   onSignOut: () => void;
+  onRecheck: () => void;
 }) {
   const state = mcpRegistryState(server, registry.off, {
     ...(registry.context.machineKey || registry.context.isCloud
@@ -442,21 +446,45 @@ function ServerRow({
   const hasComputer = registry.context.deviceOffKey != null;
   const hasProject = registry.context.repoScope != null;
   const target = targetLine(server);
+  const remote = server.transport !== "stdio";
+  const status = mcpServerStatus(server, registry);
+  // A remote server that is on says what a real handshake found, not just "On".
+  const showStatus = remote && state === "on" && status.kind !== "missing-key";
 
   return (
-    <div className="ade-mcp-row" data-mcp-server={server.name} data-state={state === "on" ? "on" : "off"}>
+    <div className="ade-mcp-row" data-mcp-server={server.name} data-state={state === "on" ? "on" : "off"} data-mcp-status={status.kind}>
       <div className="ade-mcp-head">
         <span className="ade-mcp-name">{server.name}</span>
         <span className="kit-tag">{MCP_TRANSPORT_LABEL[server.transport]}</span>
-        <span className="kit-tag" data-tone={state === "on" ? "ok" : undefined} data-mcp-state={state}>
-          {STATE_LABEL[state]}
-        </span>
-        {signIn ? (
-          <span className="kit-tag" data-tone={signIn.state === "valid" ? "ok" : "warn"} data-mcp-sign-in-state={signIn.state}>
-            {signIn.state === "valid" ? "Signed in" : signIn.state === "expired" ? "Sign-in ran out" : "Sign in required"}
+        {showStatus ? (
+          <span className="kit-tag" data-tone={statusTone(status)} data-mcp-connection={status.kind}>
+            {status.kind === "connected"
+              ? `Connected · ${status.toolCount} ${status.toolCount === 1 ? "tool" : "tools"}`
+              : mcpServerStatusLabel(status)}
           </span>
+        ) : (
+          <span className="kit-tag" data-tone={state === "on" ? "ok" : undefined} data-mcp-state={state}>
+            {STATE_LABEL[state]}
+          </span>
+        )}
+        {signIn?.state === "valid" ? (
+          <span className="kit-tag" data-tone="ok" data-mcp-sign-in-state="valid">Signed in</span>
         ) : null}
         <span className="ade-mcp-head-end">
+          {remote && state === "on" ? (
+            <button
+              type="button"
+              className="ade-modern-btn"
+              data-variant="ghost"
+              data-icon="true"
+              aria-label={`Check ${server.name} again`}
+              title="Check the connection again"
+              disabled={status.kind === "checking"}
+              onClick={onRecheck}
+            >
+              <ArrowClockwise size={13} weight="bold" />
+            </button>
+          ) : null}
           <button type="button" className="ade-modern-btn" data-variant="ghost" data-icon="true" aria-label={`Edit ${server.name}`} title="Edit" disabled={readOnly} onClick={onEdit}>
             <PencilSimple size={13} weight="bold" />
           </button>
@@ -494,10 +522,23 @@ function ServerRow({
         />
       </div>
 
-      {signIn || signingIn ? (
+      {state === "on" && status.kind === "failed" ? (
+        <div className="ade-modern-note" data-tone="warn" data-mcp-connection-failed="">
+          <Warning size={14} weight="fill" />
+          <div className="ade-modern-note-body">
+            <span>Can&apos;t connect: {status.reason}</span>
+            <div className="ade-mcp-secret">
+              <button type="button" className="ade-modern-btn" onClick={onRecheck}>Retry</button>
+              <button type="button" className="ade-modern-btn" data-variant="ghost" disabled={readOnly} onClick={onEdit}>Edit</button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {signingIn || signIn?.state === "valid" || (state === "on" && mcpStatusWantsSignIn(status)) ? (
         <SignInNote
           name={server.name}
           signIn={signIn}
+          optional={status.kind === "connected" && status.signInOffered}
           signingIn={signingIn}
           disabled={busy || readOnly}
           onSignIn={onSignIn}
@@ -551,6 +592,12 @@ function LevelSwitch({
   );
 }
 
+function statusTone(status: McpServerStatus): "ok" | "warn" | undefined {
+  if (status.kind === "connected" || status.kind === "on") return "ok";
+  if (status.kind === "checking" || status.kind === "off") return undefined;
+  return "warn";
+}
+
 function expiresLine(expiresAt: string | null): string {
   if (!expiresAt) return `Every ${BRAND.NAME} agent uses this sign-in, on every computer you use.`;
   const ms = Date.parse(expiresAt) - Date.now();
@@ -563,6 +610,7 @@ function expiresLine(expiresAt: string | null): string {
 function SignInNote({
   name,
   signIn,
+  optional,
   signingIn,
   disabled,
   onSignIn,
@@ -571,6 +619,8 @@ function SignInNote({
 }: {
   name: string;
   signIn: McpServerSignIn | null;
+  /** It works without a sign-in; some of its tools need one. */
+  optional: boolean;
   signingIn: boolean;
   disabled: boolean;
   onSignIn: () => void;
@@ -604,6 +654,21 @@ function SignInNote({
       </div>
     );
   }
+  if (optional) {
+    return (
+      <div className="ade-modern-note" data-mcp-sign-in="offered">
+        <Key size={14} weight="fill" />
+        <div className="ade-modern-note-body">
+          <span>{name} works without signing in, but some of its tools need you to. Sign in once here and every {BRAND.NAME} agent gets them, on every computer.</span>
+          <div className="ade-mcp-secret">
+            <button type="button" className="ade-modern-btn" data-tone="primary" disabled={disabled} onClick={onSignIn}>
+              Sign in
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="ade-modern-note" data-tone="warn" data-mcp-sign-in={signIn?.state ?? "needed"}>
       <Warning size={14} weight="fill" />
@@ -611,7 +676,7 @@ function SignInNote({
         <span>
           {signIn?.state === "expired"
             ? `Your sign-in to ${name} ran out, so it is held back from agents until you sign in again.`
-            : `Sign in required — ${name} is held back from agents until you sign in. Sign in once here and every ${BRAND.NAME} agent gets it, on every computer.`}
+            : `${name} needs you to sign in. Until you do, it is held back from agents. Sign in once here and every ${BRAND.NAME} agent gets it, on every computer.`}
         </span>
         <div className="ade-mcp-secret">
           <button type="button" className="ade-modern-btn" data-tone="primary" disabled={disabled} onClick={onSignIn}>

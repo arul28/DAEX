@@ -25,6 +25,7 @@
 import os from "node:os";
 import path from "node:path";
 
+import { sameMcpServerUrl } from "../../../shared/mcpRegistry";
 import { pathsEqual } from "../shared/pathCompare";
 import { isRecord, parseCodexMcpServers, readJson, readText } from "./mcpProviderConfigScan";
 import { serverLaunchEnv, withDirectLaunchEnv, type NpxDirectCommand, type NpxDirectLauncher } from "./npxDirectLaunch";
@@ -201,7 +202,25 @@ export type ClaudeUserServersArgs = {
   settingSources: readonly string[];
   /** Names ADE or a caller sets for this launch; theirs win. */
   skipNames?: ReadonlySet<string>;
+  /**
+   * The remote servers ADE itself gives this launch (the MCP registry, with
+   * its sign-in as an `Authorization` header). A user server at the same URL
+   * under another name would be a second, signed-out copy of it: one the
+   * account lacks is not handed over, and one Claude loads from its own
+   * config is replaced by ADE's signed-in entry.
+   */
+  launchServers?: Readonly<Record<string, unknown>>;
 };
+
+/** The launch's remote server at this URL, if ADE gives the launch one. */
+function launchServerAt(args: ClaudeUserServersArgs, raw: unknown): ClaudeLaunchServer | null {
+  if (!isRecord(raw) || (raw.type !== "http" && raw.type !== "sse") || typeof raw.url !== "string") return null;
+  for (const server of Object.values(args.launchServers ?? {})) {
+    const launch = claudeLaunchServer(server);
+    if (launch && launch.type !== "stdio" && sameMcpServerUrl(launch.url, raw.url)) return launch;
+  }
+  return null;
+}
 
 /** The servers one `.claude.json` gives this folder (local scope over user scope), and the names it switches off here. */
 function claudeEffectiveServers(
@@ -245,10 +264,12 @@ function claudeEffectiveServers(
 type ClaudePlan = {
   own: Array<{ name: string; stdio: StdioCandidate }>;
   inherited: Array<{ name: string; server: ClaudeLaunchServer }>;
+  /** Own remote servers ADE also gives the launch at the same URL: replaced by ADE's signed-in entry. */
+  shadowed: Array<{ name: string; server: ClaudeLaunchServer }>;
 };
 
 function claudePlan(args: ClaudeUserServersArgs): ClaudePlan {
-  const plan: ClaudePlan = { own: [], inherited: [] };
+  const plan: ClaudePlan = { own: [], inherited: [], shadowed: [] };
   const skip = new Set(args.skipNames ?? []);
   // The project's `.mcp.json` outranks the user scope; a launch entry would
   // replace the project's server.
@@ -261,6 +282,11 @@ function claudePlan(args: ClaudeUserServersArgs): ClaudePlan {
   for (const name of [...own.off, ...own.ambiguous]) skip.add(name);
   for (const [name, server] of own.servers) {
     if (skip.has(name)) continue;
+    const shadow = launchServerAt(args, server);
+    if (shadow) {
+      plan.shadowed.push({ name, server: shadow });
+      continue;
+    }
     const stdio = claudePlainStdio(server);
     if (stdio) plan.own.push({ name, stdio });
   }
@@ -270,7 +296,7 @@ function claudePlan(args: ClaudeUserServersArgs): ClaudePlan {
     const base = claudeEffectiveServers(readJson(basePath), args);
     for (const name of [...base.off, ...base.ambiguous]) skip.add(name);
     for (const [name, raw] of base.servers) {
-      if (skip.has(name) || own.servers.has(name)) continue;
+      if (skip.has(name) || own.servers.has(name) || launchServerAt(args, raw)) continue;
       const server = claudeLaunchServer(raw);
       if (server) plan.inherited.push({ name, server });
     }
@@ -299,6 +325,7 @@ function renderClaudePlan(launcher: NpxDirectLauncher, plan: ClaudePlan, args: C
       ? { ...server, command: resolved.command, args: resolved.args, env: withDirectLaunchEnv(server.env, resolved) }
       : server;
   }
+  for (const { name, server } of plan.shadowed) servers[name] = server;
   return servers;
 }
 

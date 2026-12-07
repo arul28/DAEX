@@ -86,7 +86,7 @@ function isLoopbackHost(hostname: string): boolean {
  * looks like, and it cannot point ADE at the rest of the network.
  */
 /** True when `raw` names `mcpUrl` itself or a path above it on the same origin. */
-function isResourceForServer(raw: string, mcpUrl: URL): boolean {
+export function isResourceForServer(raw: string, mcpUrl: URL): boolean {
   let url: URL;
   try {
     url = new URL(raw);
@@ -119,39 +119,65 @@ export function bearerChallengeParam(header: string | null, name: string): strin
   return match ? (match[1] ?? match[2] ?? null) : null;
 }
 
-/**
- * Asks the server, with no credentials, whether it wants a sign-in. An MCP
- * `initialize` is the request every client sends first, so a server that
- * gates on auth answers it with its challenge.
- */
-export async function probeMcpAuth(url: string, fetchImpl: McpFetch = fetch, signal?: AbortSignal): Promise<McpAuthProbe> {
-  let response: Response;
-  try {
-    // The user's own URL, with no credentials on it: following its redirect
-    // (a trailing slash, http to https) is safe, and refusing it would read
-    // as "unreachable".
-    response = await fetchImpl(url, { ...request({
-      method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "DAEX", version: "1" } },
-      }),
-    }, signal), redirect: "follow" });
-  } catch (error) {
-    return { kind: "unknown", message: error instanceof Error ? error.message : String(error) };
-  }
-  // The body is not needed, and an unread SSE stream would hold the socket.
-  void response.body?.cancel().catch(() => undefined);
-  if (response.status !== 401) return response.status < 500 ? { kind: "open" } : { kind: "unknown", message: `The server answered ${response.status}.` };
+const PROBE_PROTOCOL_VERSION = "2025-06-18";
+
+function signInFrom(response: Response): McpAuthProbe {
   const challenge = response.headers.get("www-authenticate");
   return {
     kind: "sign-in",
     resourceMetadataUrl: bearerChallengeParam(challenge, "resource_metadata"),
     scope: bearerChallengeParam(challenge, "scope"),
   };
+}
+
+/**
+ * Asks the server, with no credentials, whether it wants a sign-in. An MCP
+ * `initialize` is the request every client sends first, so a server that
+ * gates on auth usually answers it with its challenge. Some let `initialize`
+ * through and gate the next request, so a server that answered it is also
+ * sent `tools/list` (with its session id), the request every agent sends next.
+ */
+export async function probeMcpAuth(url: string, fetchImpl: McpFetch = fetch, signal?: AbortSignal): Promise<McpAuthProbe> {
+  // The user's own URL, with no credentials on it: following its redirect
+  // (a trailing slash, http to https) is safe, and refusing it would read
+  // as "unreachable".
+  const post = async (body: Record<string, unknown>, sessionId: string | null): Promise<Response> => await fetchImpl(url, { ...request({
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      ...(sessionId ? { "mcp-session-id": sessionId, "mcp-protocol-version": PROBE_PROTOCOL_VERSION } : {}),
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", ...body }),
+  }, signal), redirect: "follow" });
+  let response: Response;
+  try {
+    response = await post({
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: PROBE_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "DAEX", version: "1" } },
+    }, null);
+  } catch (error) {
+    return { kind: "unknown", message: error instanceof Error ? error.message : String(error) };
+  }
+  // The body is not needed, and an unread SSE stream would hold the socket.
+  void response.body?.cancel().catch(() => undefined);
+  if (response.status === 401) return signInFrom(response);
+  if (response.status >= 500) return { kind: "unknown", message: `The server answered ${response.status}.` };
+  // Not an MCP answer (an SSE-only server, a wrong URL): nothing more to ask.
+  if (!response.ok) return { kind: "open" };
+  const sessionId = response.headers.get("mcp-session-id");
+  try {
+    const initialized = await post({ method: "notifications/initialized" }, sessionId);
+    void initialized.body?.cancel().catch(() => undefined);
+    const listed = await post({ id: 2, method: "tools/list" }, sessionId);
+    void listed.body?.cancel().catch(() => undefined);
+    if (listed.status === 401) return signInFrom(listed);
+  } catch {
+    // The server answered `initialize` without asking for a sign-in; a
+    // follow-up that does not get through is not a sign-in either.
+  }
+  return { kind: "open" };
 }
 
 async function getJson(url: string, fetchImpl: McpFetch, signal: AbortSignal): Promise<Record<string, unknown> | null> {
@@ -171,12 +197,16 @@ function wellKnown(base: URL, suffix: string): string[] {
   return path && path !== "/" ? [`${base.origin}/.well-known/${suffix}${path}`, `${base.origin}/.well-known/${suffix}`] : [`${base.origin}/.well-known/${suffix}`];
 }
 
+/** Said when a server neither asked for a sign-in nor publishes one it offers. */
+export const MCP_NO_SIGN_IN_OFFERED = "did not ask for a sign-in. Agents can use it as it is.";
+
 async function discoverAuthServer(
   mcpUrl: URL,
   probe: Extract<McpAuthProbe, { kind: "sign-in" }>,
   fetchImpl: McpFetch,
   signal: AbortSignal,
-): Promise<{ metadata: AuthServerMetadata; resource: string } | string> {
+  options: { optional?: boolean } = {},
+): Promise<{ metadata: AuthServerMetadata; resource: string } | string | null> {
   const refused = `The server pointed its sign-in at an address ${BRAND.NAME} won't send it to.`;
   if (probe.resourceMetadataUrl && !isAllowedMcpAuthEndpoint(probe.resourceMetadataUrl, mcpUrl)) return refused;
   let resourceMetadata: Record<string, unknown> | null = null;
@@ -184,7 +214,11 @@ async function discoverAuthServer(
     resourceMetadata = await getJson(candidate, fetchImpl, signal);
     if (resourceMetadata) break;
   }
+  // A server that let an anonymous client in offers a sign-in only through its
+  // published metadata; without it there is nothing to sign in to, and the
+  // spec's fixed-path guesses below would point at the wrong place.
   const servers = Array.isArray(resourceMetadata?.authorization_servers) ? resourceMetadata.authorization_servers : [];
+  if (options.optional && !str(servers[0])) return null;
   const issuer = str(servers[0]) ?? mcpUrl.origin;
   const resource = str(resourceMetadata?.resource) ?? mcpUrl.toString();
   // RFC 9728: the metadata must describe this server. A token minted for
@@ -337,10 +371,14 @@ export function createMcpOAuthSignIns(options: {
   const run = async (server: { name: string; url: string }, mcpUrl: URL, signal: AbortSignal): Promise<McpOAuthOutcome> => {
     const probe = await probeMcpAuth(server.url, fetchImpl, signal);
     if (signal.aborted) return CANCELLED;
-    if (probe.kind === "open") return { ok: false, message: `${server.name} did not ask for a sign-in. Agents can use it as it is.` };
     if (probe.kind === "unknown") return { ok: false, message: `${BRAND.NAME} could not reach ${server.name}: ${probe.message}` };
-    const discovered = await discoverAuthServer(mcpUrl, probe, fetchImpl, signal);
+    // An open server can still offer a sign-in (some of its tools need one):
+    // it says so in its protected-resource metadata, read from the well-known URL.
+    const discovered = probe.kind === "open"
+      ? await discoverAuthServer(mcpUrl, { kind: "sign-in", resourceMetadataUrl: null, scope: null }, fetchImpl, signal, { optional: true })
+      : await discoverAuthServer(mcpUrl, probe, fetchImpl, signal);
     if (signal.aborted) return CANCELLED;
+    if (discovered == null) return { ok: false, message: `${server.name} ${MCP_NO_SIGN_IN_OFFERED}` };
     if (typeof discovered === "string") return { ok: false, message: discovered };
     const { metadata, resource } = discovered;
     const registrationEndpoint = metadata.registrationEndpoint;

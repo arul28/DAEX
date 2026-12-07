@@ -7663,6 +7663,18 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
               })),
           },
         }),
+        // A server signed in (or with a header) connects; any other asks for a sign-in, as `check` says.
+        connections: async (args: { servers: Array<{ name: string; transport: string; enabled: boolean; headerNames: string[] }> }) => ({
+          ok: true as const,
+          value: {
+            repaired: [],
+            connections: args.servers
+              .filter((server) => server.transport !== "stdio" && server.enabled)
+              .map((server) => (signedIn.has(server.name) || server.headerNames.length
+                ? { server: server.name, state: "connected" as const, transport: "http" as const, toolCount: 12, signInOffered: false, checkedAt: new Date().toISOString() }
+                : { server: server.name, state: "needs-sign-in" as const, transport: "http" as const, checkedAt: new Date().toISOString() })),
+          },
+        }),
         signIn: async (args: { server: { name: string } }) => {
           const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
           signedIn.set(args.server.name, expiresAt);

@@ -20,6 +20,9 @@ read local files.
   (`window.ade.mcpRegistry`): this-computer checks, vault writes, scan, import,
   sign-in. No call returns a secret value.
 - `main/services/mcp/mcpOAuth.ts`: the browser sign-in and renewal.
+- `main/services/mcp/mcpConnectionCheck.ts`: the real handshake (`initialize`
+  + `tools/list`) behind every "Connected", with the MCP SDK's Streamable
+  HTTP → SSE fallback.
 - `main/services/mcp/mcpProviderConfigScan.ts`: reads provider CLI configs.
 - `main/services/mcp/mcpServerRequest.ts`: agent add/remove requests.
 - `main/services/chat/mcpRegistryLaunch.ts` (`resolveMcpRegistryForLaunch`):
@@ -40,7 +43,11 @@ read local files.
 - `main/services/mcp/codexMcpOff.ts`, `providerTaskMcpOff.ts`: no servers for
   background jobs.
 - `apps/desktop/src/renderer/components/settings/mcp/`: the page
-  (`McpServersSection.tsx`), dialogs, `useMcpRegistry.ts`.
+  (`McpServersSection.tsx`), dialogs, `useMcpRegistry.ts`, and
+  `mcpServerStatus.ts` (one server's state, shared by the row, the Connect
+  apps grid and a vendor's page).
+- `renderer/components/chat/McpRefreshChip.tsx`: the chat's "Refresh chat"
+  and "<server> needs sign-in · Sign in" chips.
 
 ## The data
 
@@ -93,15 +100,33 @@ Three plain JSON rows in the account settings store:
 - Row status is about this computer: a missing secret value (the server still
   starts without it), a `stdio` command not found
   (`resolveExecutableFromKnownLocations`), browser sign-in state.
+- **Connected is earned** (`mcpRegistry.connections`, `mcpServerStatus`). Each
+  HTTP / SSE server that is on gets a real handshake after the list loads, with
+  the headers and sign-in an agent gets: **Connected · N tools**, **Needs
+  sign-in**, or **Can't connect: <reason>** with Retry. A command server is
+  not started just to look, so it says **On**, never Connected. Answers are
+  reused for five minutes unless the headers or sign-in change; Retry (and the
+  row's refresh button) skips that. The Connect apps grid shows the same
+  state, and a **Sign in** button of its own beside a row that wants one.
+- **Transport repair.** The handshake tries Streamable HTTP first and SSE only
+  when the server turns that down with a 4xx (the MCP SDK's rule). When the
+  transport that answers is not the saved one, the brain's copy of the list is
+  corrected (that one entry, only if nobody changed it meanwhile). The
+  desktop's background pass does the same once per run per server, so an HTTP
+  server saved as SSE works again without the page being opened.
 - When the brain cannot answer, the page shows this computer's cached copy
   read-only.
-- **Add/edit** (`McpServerDialog.tsx`): Command, HTTP or SSE; saved values show
-  as "Saved" and are never read back. **Paste JSON instead** accepts the usual
+- **Add/edit** (`McpServerDialog.tsx`): URL (the default) or Command; a URL's
+  connection type is **HTTP (most servers)** (the default) or **SSE (older
+  servers)**, which DAEX corrects after the save if the server answers the
+  other way. Saved values show as "Saved" and are never read back. **Paste JSON instead** accepts the usual
   `mcpServers`, OpenCode's `mcp`, a bare map or one object.
 - **Saving** (`useMcpRegistry.ts`): each change re-reads the row from the brain
   first, and shows only after the brain confirms. Secret values are written
   before the server joins the list; removal goes list, then off lists, then
-  vault items.
+  vault items. The page also reads the list again when the account's
+  settings change (an agent's `daex mcp servers add`, another computer, a
+  transport repair), so it never needs leaving and reopening.
 
 ## The catalogue
 
@@ -138,9 +163,14 @@ the person presses **Refresh chat**.
 `mcpOAuth.ts` runs the MCP authorization flow once, instead of each CLI into
 its own store:
 
-1. Probe with an unauthenticated `initialize`; a `401` with a Bearer
-   `resource_metadata` challenge means sign-in (cached per URL 10 minutes; a
-   server with its own header is not probed).
+1. Probe with an unauthenticated `initialize`, and when that gets through,
+   `tools/list` with its session id (some servers gate the second request); a
+   `401` with a Bearer `resource_metadata` challenge means sign-in (cached per
+   URL 10 minutes; a server with its own header is not probed). A server that
+   lets an anonymous client in can still **offer** a sign-in: some tools need
+   one (MCP `securitySchemes`, as Product Hunt does), or it publishes
+   protected-resource metadata for its own URL. Its row says it works without
+   signing in and shows **Sign in**; such a server is not held back.
 2. Read protected-resource metadata (RFC 9728), then authorization-server
    metadata (RFC 8414, then OpenID).
 3. Register via dynamic client registration for
@@ -160,8 +190,18 @@ credential header for it (`Authorization`, `Cookie`, an API key or token
 header; `isMcpAuthHeaderName`, so `X-Workspace-Id` does not count),
 DAEX withholds that server from launched chats and tracked CLIs across all
 providers instead of passing an unauthenticated URL that can trigger surprise
-browser tabs. Settings shows a **Sign in required** badge and new chats note
-the withheld server names until the person signs in once. Tokens with a refresh token renew under 15 minutes left,
+browser tabs. Settings shows **Needs sign-in** with a Sign in button and new chats note
+the withheld server names until the person signs in once.
+
+**In a chat.** When a registry server was held back from a running chat for a
+sign-in, or a tool call to it failed with a sign-in answer (a `401`,
+`invalid_token`, Claude Code's "needs you to sign in again (run /mcp to
+re-authenticate)", a server's "connect your account"; only failed calls
+count), the composer shows **<server> needs sign-in · Sign in**
+(`mcp_registry.chatStatus` `needsSignIn`). It runs this sign-in on this
+computer; a launch records whether each remote server carried a sign-in, so
+the next message restarts the agent with the token. Agents are told not to
+send the person to `/mcp` (`adeCliGuidance.ts`). Tokens with a refresh token renew under 15 minutes left,
 every five minutes while the desktop runs, one renewal per server at a time
 (rotating refresh tokens break on reuse). Discovery refuses metadata for another
 resource, requires HTTPS (except loopback) and never follows redirects.
@@ -225,7 +265,11 @@ A DAEX-made Claude or Codex account runs on its own config home, which lacks the
 machine login's servers. So a chat on such an account also gets the login's
 user-scope servers (Claude `.claude.json`, Codex `config.toml`) at launch
 (`mcpUserServersForLaunch.ts`), minus names the account or project declares,
-servers off for the folder, and everything in strict MCP mode. Nothing is
+servers off for the folder, and everything in strict MCP mode. A Claude user
+server at the same URL as a registry server under another name (a `claude mcp
+add` of the same server) would be a second, signed-out copy: one the account
+lacks is not handed over, and one Claude loads from its own config is replaced
+by the registry's signed-in entry under that name. Nothing is
 written to either home. Routed Grok and Droid launches get the user's servers
 copied into DAEX's own private config (`userGrokMcpServersToml`,
 `mirrorUserDroidMcpConfig`).

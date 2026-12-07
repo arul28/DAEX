@@ -6102,7 +6102,7 @@ function buildMcpRegistryDomainService(runtime: AdeRuntime): OpaqueService {
           chatStatus: (args?: { chatSessionId?: unknown; sessionId?: unknown }) => {
             const raw = args?.chatSessionId ?? args?.sessionId;
             const sessionId = typeof raw === "string" ? raw.trim() : "";
-            return sessionId ? agentChatService.mcpRegistryChatStatus(sessionId) : { missing: [], changed: [], removed: [] };
+            return sessionId ? agentChatService.mcpRegistryChatStatus(sessionId) : { missing: [], changed: [], removed: [], needsSignIn: [] };
           },
         }
       : {}),

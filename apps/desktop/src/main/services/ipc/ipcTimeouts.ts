@@ -302,6 +302,10 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     // sign-in gives up on its own first, so the renderer hears why.
     case IPC.mcpRegistrySignIn:
       return MCP_SIGN_IN_TIMEOUT_MS + 60_000;
+    // A real handshake with each remote server, Streamable HTTP and then SSE,
+    // each bounded on its own (`mcpConnectionCheck.ts`).
+    case IPC.mcpRegistryConnections:
+      return 60_000;
     // Downloads and installs a build on another machine. On the 30s default the
     // renderer reported a timeout while the update was still going.
     case IPC.remoteRuntimeUpdateAndRestart:

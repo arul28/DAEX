@@ -14393,10 +14393,59 @@ export function createAgentChatService(args: {
     passed: ReadonlySet<string>;
   }>();
 
-  /** What a registry server reaches (its URL, or its command line), never its env or header values. */
+  /**
+   * What a registry server reaches (its URL, or its command line), never its
+   * env or header values. A remote server also records WHETHER it carries a
+   * sign-in, so signing in after the chat started reads as a change and the
+   * chat picks the token up.
+   */
   const mcpRegistryTarget = (server: CallerMcpServers[string]): string => JSON.stringify(
-    server.type === "stdio" ? [server.type, server.command, server.args ?? []] : [server.type, server.url],
+    server.type === "stdio"
+      ? [server.type, server.command, server.args ?? []]
+      : [server.type, server.url, Object.keys(server.headers ?? {}).some((name) => name.toLowerCase() === "authorization")],
   );
+
+  /**
+   * Registry servers an agent in each chat was turned away from for want of a
+   * sign-in (a tool call that came back 401 / "sign in again"), so the chat
+   * can offer DAEX's own Sign in rather than the agent's `/mcp`. A name stays
+   * until the server is passed with a sign-in.
+   */
+  const mcpSignInHitsBySession = new Map<string, Set<string>>();
+
+  /**
+   * A failed MCP tool call to a registry server whose answer says the server
+   * wants a sign-in: a 401, `invalid_token`, Claude Code's "needs you to sign
+   * in again (run /mcp to re-authenticate)", or a server's own "connect your
+   * account". Only failures count, so a search result that mentions "sign in"
+   * is not one.
+   */
+  const MCP_SIGN_IN_RESULT = /\b401\b|unauthori[sz]ed|invalid_token|re-?authenticat|sign in again|needs? (?:you to )?sign[ -]?in|connect your [^.\n]{0,80} account|run \/mcp\b/i;
+  const noteMcpSignInHit = (managed: ManagedChatSession, event: Extract<AgentChatEvent, { type: "tool_result" }>): void => {
+    const launched = mcpRegistryLaunchedBySession.get(managed);
+    if (!launched || !launched.targets.size) return;
+    const named = event.mcp?.server;
+    const server = named && launched.targets.has(named)
+      ? named
+      : [...launched.targets.keys()].find((name) => event.tool.startsWith(`mcp__${name}__`));
+    if (!server) return;
+    const result = event.result;
+    const failed = event.status === "failed"
+      || (Boolean(result) && typeof result === "object" && (result as { isError?: unknown }).isError === true);
+    if (!failed) return;
+    let text = "";
+    try {
+      text = typeof result === "string" ? result : JSON.stringify(result) ?? "";
+    } catch {
+      return;
+    }
+    if (!MCP_SIGN_IN_RESULT.test(text.slice(0, 8_000))) return;
+    const hits = mcpSignInHitsBySession.get(managed.session.id) ?? new Set<string>();
+    if (hits.has(server)) return;
+    hits.add(server);
+    mcpSignInHitsBySession.set(managed.session.id, hits);
+    logger.info("agent_chat.mcp_sign_in_needed", { sessionId: managed.session.id, provider: managed.session.provider, server });
+  };
 
   /**
    * A scout's `daex-apps` bridge names the scout as its subject in its own
@@ -14419,7 +14468,7 @@ export function createAgentChatService(args: {
    * profile (side jobs, embedders, personal chats), get none: those callers
    * decide their own servers.
    */
-  const registryMcpServersForChat = (managed: ManagedChatSession): { servers: CallerMcpServers; gaps: string[] } | null => {
+  const registryMcpServersForChat = (managed: ManagedChatSession): { servers: CallerMcpServers; gaps: string[]; withheld: string[] } | null => {
     const adeHome = args.machineAdeHome?.trim();
     if (!adeHome) return null;
     if (managed.session.strictMcpConfig === true || managed.session.sessionProfile === "light") return null;
@@ -14435,6 +14484,7 @@ export function createAgentChatService(args: {
           ? { [DAEX_APPS_MCP_SERVER_NAME]: daexAppsBridgeServer(undefined, { isPersonalChat: true }) }
           : {},
         gaps: [],
+        withheld: [],
       };
     }
     // The real vault reader: a server held back for a missing sign-in must
@@ -14445,7 +14495,7 @@ export function createAgentChatService(args: {
       provider: managed.session.provider,
       readSecret: (vaultKey) => args.readAccountSecret?.(vaultKey) ?? null,
     });
-    return { servers: registry.servers ?? {}, gaps: mcpRegistryLaunchNotices(registry) };
+    return { servers: registry.servers ?? {}, gaps: mcpRegistryLaunchNotices(registry), withheld: registry.withheld.map((entry) => entry.server) };
   };
 
   /** Those servers as the provider gets them; the first read in a runtime's life is recorded as its launch. */
@@ -14487,23 +14537,35 @@ export function createAgentChatService(args: {
    * list as it is) or is a chat the registry does not reach. Reads files only;
    * never restarts.
    */
-  const mcpRegistryChatStatus = (sessionId: string): { missing: string[]; changed: string[]; removed: string[] } => {
-    const none = { missing: [], changed: [], removed: [] };
+  const mcpRegistryChatStatus = (sessionId: string): { missing: string[]; changed: string[]; removed: string[]; needsSignIn: string[] } => {
+    const none = { missing: [], changed: [], removed: [], needsSignIn: [] };
     const managed = managedSessions.get(sessionId);
     if (!managed || !managed.runtime) return none;
     const launched = mcpRegistryLaunchedBySession.get(managed);
     if (!launched || launched.epoch !== runtimeTeardownEpoch(managed)) return none;
-    const current = registryMcpServersForChat(managed)?.servers ?? {};
+    const registry = registryMcpServersForChat(managed);
+    const current = registry?.servers ?? {};
     const callerOwns = (name: string) => Object.hasOwn(managed.session.mcpServers ?? {}, name);
+    // Held back for a sign-in this account does not have, or turned away by
+    // the server mid-chat while passed with none: the chat offers Sign in.
+    const hits = mcpSignInHitsBySession.get(sessionId);
+    const needsSignIn = [...new Set([
+      ...(registry?.withheld ?? []),
+      ...[...(hits ?? [])].filter((name) => {
+        const server = current[name];
+        return server && server.type !== "stdio"
+          && !Object.keys(server.headers ?? {}).some((header) => header.toLowerCase() === "authorization");
+      }),
+    ])].filter((name) => !callerOwns(name)).sort();
     const removed = [...launched.passed].filter((name) => !Object.hasOwn(current, name) && !callerOwns(name)).sort();
     const added: CallerMcpServers = {};
     for (const [name, server] of Object.entries(current)) {
       if (launched.targets.get(name) !== mcpRegistryTarget(server) && !callerOwns(name)) added[name] = server;
     }
-    if (!Object.keys(added).length) return { missing: [], changed: [], removed };
+    if (!Object.keys(added).length) return { missing: [], changed: [], removed, needsSignIn };
     const leftOut = chatUserMcp.registryServersLeftToProvider(chatMcpTarget(managed), added);
     const missing = Object.keys(added).filter((name) => !leftOut.has(name)).sort();
-    return { missing, changed: missing.filter((name) => launched.targets.has(name)), removed };
+    return { missing, changed: missing.filter((name) => launched.targets.has(name)), removed, needsSignIn };
   };
 
   /**
@@ -30689,6 +30751,7 @@ export function createAgentChatService(args: {
     }
     // Buffered command output came first, so it goes out first.
     flushBufferedCommandOutput(managed);
+    if (event.type === "tool_result") noteMcpSignInHit(managed, event);
     // A message ADE wrote carries its row's one line, so no client keeps its
     // own table of reasons (`HOST_CONTINUATION_REASON_LABEL`).
     const continuation = event.type === "user_message" ? event.metadata?.hostContinuation : undefined;
@@ -35628,6 +35691,7 @@ export function createAgentChatService(args: {
     }
 
     managedSessions.delete(managed.session.id);
+    mcpSignInHitsBySession.delete(managed.session.id);
     quietTurnHandler.forget(managed.session.id);
     clearAcceptedStartWatch(managed.session.id);
     claudePluginUi.end(managed.session.id);

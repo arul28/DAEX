@@ -14,7 +14,9 @@
  * on screen is only changed after the brain confirmed it.
  *
  * Nothing here polls. The page loads once when it opens, again after each
- * change, and when asked.
+ * change, and when asked. Each load is followed by a real handshake with every
+ * HTTP / SSE server that is on (`connections`), which is what the page's
+ * "Connected", "Needs sign-in" and "Can't connect" come from.
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -30,7 +32,7 @@ import {
   type McpRegistryServer,
   type McpSecretField,
 } from "../../../../shared/mcpRegistry";
-import type { McpFoundServer, McpRegistryContext, McpServerSignIn } from "../../../../shared/types/mcpRegistry";
+import type { McpFoundServer, McpRegistryContext, McpServerConnection, McpServerSignIn } from "../../../../shared/types/mcpRegistry";
 import { useAppStore } from "../../../state/appStore";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { plainErrorText } from "../../../lib/plainError";
@@ -70,6 +72,15 @@ export type McpRegistryView = {
 };
 
 export type McpRegistryApi = McpRegistryView & {
+  /**
+   * The last handshake with each HTTP / SSE server that is on, by name. A
+   * server with no entry has not been checked yet (or cannot be, here).
+   */
+  connections: ReadonlyMap<string, McpServerConnection>;
+  /** Names of servers being checked right now. */
+  checking: ReadonlySet<string>;
+  /** Checks again now, skipping the reuse of a recent answer: one server, or all of them. */
+  recheck: (name?: string) => Promise<void>;
   /** A reload is running (the page's Try again shows it). */
   reloading: boolean;
   reload: (syncFirst?: boolean) => Promise<void>;
@@ -105,6 +116,10 @@ export function useMcpRegistry(): McpRegistryApi {
     state.projectBinding?.kind === "remote" ? null : state.project?.rootPath?.trim() || null);
   const [view, setView] = useState<McpRegistryView>(EMPTY);
   const [reloading, setReloading] = useState(false);
+  const [connections, setConnections] = useState<ReadonlyMap<string, McpServerConnection>>(new Map());
+  const [checking, setChecking] = useState<ReadonlySet<string>>(new Set());
+  const serversRef = useRef<McpRegistryServer[]>([]);
+  const reloadRef = useRef<(syncFirst?: boolean) => Promise<void>>(async () => undefined);
   // The newest load wins: a slow answer for a project the user has left must
   // not overwrite the page for the project they are on.
   const loadSeq = useRef(0);
@@ -178,6 +193,36 @@ export function useMcpRegistry(): McpRegistryApi {
     };
   }, [projectRoot]);
 
+  /**
+   * The handshake with each remote server that is on (all of `servers`, or
+   * the one named). Runs after the list shows, so a slow server never holds
+   * the page. A server the brain corrected (saved as SSE, answers HTTP) makes
+   * the list load again.
+   */
+  const loadConnections = useCallback(async (servers: readonly McpRegistryServer[], force: boolean, only?: string): Promise<void> => {
+    const read = window.ade?.mcpRegistry?.connections;
+    if (!isAdeAvailable(read)) return;
+    const targets = servers.filter((server) =>
+      server.transport !== "stdio" && server.enabled && (only == null || server.name === only));
+    if (!targets.length) return;
+    const names = targets.map((server) => server.name);
+    setChecking((current) => new Set([...current, ...names]));
+    try {
+      const result = await read({ servers: targets, force });
+      if (!result.ok) return;
+      setConnections((current) => {
+        const next = new Map(current);
+        for (const entry of result.value.connections) next.set(entry.server, entry);
+        return next;
+      });
+      if (result.value.repaired.length) void reloadRef.current();
+    } catch {
+      // No answer is "not checked", which the page shows as checking, never as connected.
+    } finally {
+      setChecking((current) => new Set([...current].filter((name) => !names.includes(name))));
+    }
+  }, []);
+
   const reload = useCallback(async (syncFirst = false): Promise<void> => {
     const seq = ++loadSeq.current;
     setReloading(true);
@@ -190,8 +235,15 @@ export function useMcpRegistry(): McpRegistryApi {
     if (seq === loadSeq.current) {
       setView(next);
       setReloading(false);
+      serversRef.current = next.servers;
+      if (next.phase === "ready") void loadConnections(next.servers, false);
     }
-  }, [readAll]);
+  }, [loadConnections, readAll]);
+  reloadRef.current = reload;
+
+  const recheck = useCallback(async (name?: string) => {
+    await loadConnections(serversRef.current, true, name);
+  }, [loadConnections]);
 
   useEffect(() => {
     void reload();
@@ -199,6 +251,26 @@ export function useMcpRegistry(): McpRegistryApi {
       loadSeq.current += 1;
     };
   }, [reload]);
+
+  // A server added, edited or repaired elsewhere (an agent's `daex mcp
+  // servers add`, another computer, a transport repair) shows up without
+  // leaving the page. One read for a burst of changes.
+  useEffect(() => {
+    const onChanged = window.ade?.accountSettings?.onChanged;
+    if (typeof onChanged !== "function") return undefined;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const stop = onChanged(() => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        void reloadRef.current();
+      }, 400);
+    });
+    return () => {
+      if (timer) clearTimeout(timer);
+      stop();
+    };
+  }, []);
 
   /**
    * One change to the list, applied to the brain's copy as it is NOW rather
@@ -383,7 +455,7 @@ export function useMcpRegistry(): McpRegistryApi {
     return result.ok ? null : result.message;
   }), [mutate]);
 
-  return { ...view, reloading, reload, saveServer, removeServer, setLevel, setSecret, importFound, signIn, cancelSignIn, signOut };
+  return { ...view, connections, checking, recheck, reloading, reload, saveServer, removeServer, setLevel, setSecret, importFound, signIn, cancelSignIn, signOut };
 }
 
 /** The secret values of one server this computer does not hold, as `field` + `name`. */

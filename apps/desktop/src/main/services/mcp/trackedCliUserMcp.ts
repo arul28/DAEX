@@ -304,13 +304,14 @@ export async function resolveTrackedCliUserMcp(args: {
       const safe = Object.fromEntries(Object.entries(merged).filter(([, entry]) => !codexEntryCarriesSecret(entry)));
       return Object.keys(safe).length ? { codex: safe } : null;
     }
+    const registry = Object.fromEntries(Object.entries(launchRegistry()).map(([name, server]) => [name, claudeFileServer(server)]));
     const userServers = await resolveClaudeUserServers(launcher, {
       env,
       cwd,
       projectRoots: projectRoot ? [projectRoot] : [],
       settingSources: ["user", "local"],
+      launchServers: registry,
     });
-    const registry = Object.fromEntries(Object.entries(launchRegistry()).map(([name, server]) => [name, claudeFileServer(server)]));
     const servers = { ...userServers, ...registry };
     return Object.keys(servers).length ? { claudeConfigPath: writeClaudeMcpConfigFile(servers) } : null;
   } catch (error) {

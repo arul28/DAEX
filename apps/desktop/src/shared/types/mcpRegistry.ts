@@ -48,6 +48,28 @@ export type McpServerSignIn = {
   expiresAt: string | null;
 };
 
+/**
+ * What a real handshake with one HTTP / SSE server found: `initialize` and
+ * `tools/list`, sent the way an agent sends them, with the headers and the
+ * sign-in an agent would get. Never carries a header value or a token.
+ */
+export type McpServerConnection =
+  | {
+      server: string;
+      state: "connected";
+      /** The transport that answered. Differs from the saved one when the saved one was wrong. */
+      transport: Exclude<McpRegistryTransport, "stdio">;
+      toolCount: number;
+      /** It works without a sign-in, and some of its tools need one. */
+      signInOffered: boolean;
+      checkedAt: string;
+    }
+  | { server: string; state: "needs-sign-in"; transport: Exclude<McpRegistryTransport, "stdio">; checkedAt: string }
+  | { server: string; state: "failed"; message: string; checkedAt: string };
+
+/** What `mcpRegistry.connections` answers: each server's handshake, and the ones whose saved transport was corrected. */
+export type McpRegistryConnections = { connections: McpServerConnection[]; repaired: string[] };
+
 /** A provider CLI whose own config the scan reads: every chat provider. */
 export type McpConfigProvider =
   | "claude" | "codex" | "copilot" | "cursor" | "opencode" | "droid" | "pi"

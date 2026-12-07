@@ -1039,6 +1039,7 @@ import type { MacAppId, MacAppSettings } from "../../../shared/types/macAppsInte
 import type { McpRegistryServer } from "../../../shared/mcpRegistry";
 import type {
   McpRegistryCheck,
+  McpRegistryConnections,
   McpRegistryContext,
   McpRegistryImportResult,
   McpRegistryResult,
@@ -13959,7 +13960,15 @@ export function registerIpc({
     vault: createAccountVaultBridge({ ...vaultBridgeOptions, machineFallback: true }),
     adeHome: harnessPresetsAdeDir,
     openUrl: async (url) => await openExternalUrl(url),
-    logger: { warn: (event, meta) => getCtx().logger.warn(event, meta) },
+    logger: {
+      warn: (event, meta) => getCtx().logger.warn(event, meta),
+      info: (event, meta) => getCtx().logger.info(event, meta),
+    },
+    // To correct a server saved with the wrong transport, in the brain's copy.
+    settings: {
+      get: async (scope, key) => await accountSettingsSyncService.get(scope, key),
+      set: async (scope, key, value) => await accountSettingsSyncService.set(scope, key, value),
+    },
   });
   const stopMcpRenewal = mcpRegistryService.startRenewal();
   app.once("will-quit", () => {
@@ -13975,6 +13984,11 @@ export function registerIpc({
     IPC.mcpRegistryCheck,
     async (_event, args?: { servers?: unknown }): Promise<McpRegistryResult<McpRegistryCheck>> =>
       await mcpRegistryService.check(args?.servers),
+  );
+  handle(
+    IPC.mcpRegistryConnections,
+    async (_event, args?: { servers?: unknown; force?: boolean }): Promise<McpRegistryResult<McpRegistryConnections>> =>
+      await mcpRegistryService.connections(args?.servers, { force: args?.force === true }),
   );
   handle(
     IPC.mcpRegistrySetSecret,

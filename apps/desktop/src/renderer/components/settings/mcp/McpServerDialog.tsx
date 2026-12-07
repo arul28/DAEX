@@ -2,7 +2,6 @@ import React, { useMemo, useState } from "react";
 import { Plus, X } from "@phosphor-icons/react";
 import { ADE_RESERVED_MCP_SERVER_NAMES } from "../../../../shared/callerMcpServers";
 import {
-  MCP_TRANSPORT_LABEL,
   isValidMcpFieldName,
   isValidMcpRegistryName,
   mcpSecretVaultKey,
@@ -44,8 +43,23 @@ type FormState = {
   fields: FieldRow[];
 };
 
-const TRANSPORTS: ReadonlyArray<{ value: McpRegistryTransport; label: string }> =
-  (Object.keys(MCP_TRANSPORT_LABEL) as McpRegistryTransport[]).map((value) => ({ value, label: MCP_TRANSPORT_LABEL[value] }));
+type ServerKind = "url" | "command";
+
+const KINDS: ReadonlyArray<{ value: ServerKind; label: string }> = [
+  { value: "url", label: "URL" },
+  { value: "command", label: "Command" },
+];
+
+/**
+ * HTTP is Streamable HTTP, what MCP servers speak today; SSE is the older
+ * transport. Not a guess the person has to get right: after a save DAEX
+ * connects to the server and corrects the saved choice if the server answers
+ * the other way (`mcpRegistry.connections`).
+ */
+const URL_TRANSPORTS: ReadonlyArray<{ value: Exclude<McpRegistryTransport, "stdio">; label: string }> = [
+  { value: "http", label: "HTTP (most servers)" },
+  { value: "sse", label: "SSE (older servers)" },
+];
 
 const SNIPPET_PLACEHOLDER = '{ "mcpServers": { "context7": { "type": "http", "url": "https://mcp.context7.com/mcp" } } }';
 
@@ -67,7 +81,8 @@ function formFromDefinition(definition: McpServerDefinition): FormState {
 }
 
 function formFromServer(server: McpRegistryServer | null): FormState {
-  if (!server) return { name: "", transport: "stdio", command: "", argsText: "", url: "", fields: [] };
+  // Most servers people add by hand are remote, and most remote ones speak HTTP.
+  if (!server) return { name: "", transport: "http", command: "", argsText: "", url: "", fields: [] };
   const names = server.transport === "stdio" ? server.envNames : server.headerNames;
   return {
     name: server.name,
@@ -262,16 +277,21 @@ export function McpServerDialog({
           <div>
             <SettingsSegmented
               ariaLabel={`How ${BRAND.NAME} reaches it`}
-              value={form.transport}
-              options={TRANSPORTS}
-              onChange={(transport) => {
+              value={isCommand ? "command" : "url"}
+              options={KINDS}
+              onChange={(kind) => {
+                if ((kind === "command") === isCommand) return;
                 // Env variables and headers are different things: switching
                 // between a command and a URL starts their list again.
-                const keepsFields = (transport === "stdio") === isCommand;
-                patch({ transport, ...(keepsFields ? {} : { fields: [] }) });
+                patch({ transport: kind === "command" ? "stdio" : "http", fields: [] });
               }}
             />
           </div>
+          <p className="ade-modern-muted">
+            {isCommand
+              ? "A program this computer starts, like npx or uvx."
+              : "A server on the internet (or your network) at a web address."}
+          </p>
         </div>
 
         {isCommand ? (
@@ -319,11 +339,28 @@ export function McpServerDialog({
               onChange={(event) => patch({ url: event.target.value })}
             />
             <p className="ade-modern-muted">
-              If it asks you to sign in with a browser, save it, then press Sign in on its row. {BRAND.NAME} signs in once for every agent.
+              If it asks you to sign in with a browser, {BRAND.NAME} shows a Sign in button on its row once it&apos;s added. {BRAND.NAME} signs in once for every agent.
             </p>
             <McpSecretWarnings server={{ transport: form.transport, url: form.url }} where="url" />
           </div>
         )}
+
+        {!isCommand ? (
+          <div className="ade-ap-field">
+            <span className="ade-mcp-label">Connection type</span>
+            <div>
+              <SettingsSegmented
+                ariaLabel="Connection type"
+                value={form.transport === "sse" ? "sse" : "http"}
+                options={URL_TRANSPORTS}
+                onChange={(transport) => patch({ transport })}
+              />
+            </div>
+            <p className="ade-modern-muted">
+              Not sure? Leave HTTP. {BRAND.NAME} connects to the server after you save and switches to SSE by itself if that&apos;s what it speaks.
+            </p>
+          </div>
+        ) : null}
 
         <div className="ade-ap-field">
           <span className="ade-mcp-label">{isCommand ? "Environment variables" : "Headers"}</span>
