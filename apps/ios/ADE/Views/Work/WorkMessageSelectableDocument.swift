@@ -180,7 +180,7 @@ private struct WorkSelectableDocumentBuilder {
       // (plain text, not inside a link, bold or italic) or a `code` element.
       // Inline code that names a file is a path link there (a `span`), so it
       // gets none.
-      let codeElement = intent.contains(.code) && !workLooksLikeWorkspacePath(piece)
+      let codeElement = intent.contains(.code) && !workInlineCodeNamesWorkspacePath(piece)
       if codeElement || (intent.isEmpty && run.link == nil) {
         softBreaks.insert(output.length)
       }
@@ -223,6 +223,54 @@ func workLooksLikeWorkspacePath(_ value: String) -> Bool {
   let ext = bare[dot].dropFirst().lowercased()
   if ext.allSatisfy(\.isNumber) { return false }
   return !["com", "org", "net", "io", "ai", "dev", "gov", "edu"].contains(ext)
+}
+
+private let workInlineCodeNonPathCharacters = CharacterSet.whitespacesAndNewlines
+  .union(CharacterSet(charactersIn: "|;&$<>*?`\"'=,!{}"))
+private let workExtensionlessFileNames: Set<String> = [
+  "makefile", "dockerfile", "containerfile", "procfile", "gemfile", "rakefile", "podfile", "brewfile",
+  "justfile", "vagrantfile", "jenkinsfile", "license", "readme", "codeowners", "changelog",
+]
+
+/// Desktop `inlineCodeNamesWorkspacePath` (`chatWorkspacePaths.tsx`): inline
+/// code desktop draws as a file link rather than a `code` element. Commands,
+/// URLs, globs, options and branch names (`origin/main`) stay code. Keep the
+/// two in step.
+func workInlineCodeNamesWorkspacePath(_ value: String) -> Bool {
+  let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !text.isEmpty,
+        text.rangeOfCharacter(from: workInlineCodeNonPathCharacters) == nil,
+        !text.contains("://"),
+        !text.hasPrefix("-"), !text.hasPrefix("@") else { return false }
+  let leadingHost = #"^(?:localhost(?::\d+)?|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:com|org|net|io|ai|dev|gov|edu|app|co|sh|me|so|xyz)(?::\d+)?)/"#
+  if text.range(of: leadingHost, options: [.regularExpression, .caseInsensitive]) != nil { return false }
+  guard workLooksLikeWorkspacePath(text) else { return false }
+  // The path without its `#…`, `?…` and `:12` line suffix, slashes forward.
+  var path = String(text.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+    .replacingOccurrences(of: "\\", with: "/")
+  if let suffix = path.range(of: #":\d+(:\d+)?$"#, options: .regularExpression), suffix.lowerBound != path.startIndex {
+    path = String(path[..<suffix.lowerBound])
+  }
+  if let drive = path.range(of: #"^/?[A-Za-z]:/"#, options: .regularExpression) {
+    path.replaceSubrange(drive, with: "/")
+  }
+  if path.hasPrefix("./") { path.removeFirst(2) }
+  // `npm:pkg`, `origin:main`: a colon left after the line suffix is not a path.
+  if path.contains(":") { return false }
+  if text.range(of: #"^[A-Za-z]:[\\/]"#, options: .regularExpression) != nil
+    || text.hasPrefix("./") || text.hasSuffix("/") { return true }
+  let segments = path.split(separator: "/").map(String.init)
+  if path.hasPrefix("/") {
+    let roots = #"^/(?:Users|home|tmp|private|var|Volumes|opt|usr|etc|mnt|srv|root|workspace|workspaces)/"#
+    if path.range(of: roots, options: .regularExpression) != nil { return true }
+  } else if segments.count < 2 {
+    return true
+  }
+  guard let first = segments.first, let last = segments.last else { return false }
+  return last.range(of: #"\.[A-Za-z0-9]{1,10}$"#, options: .regularExpression) != nil
+    || last.hasPrefix(".")
+    || first.hasPrefix(".")
+    || workExtensionlessFileNames.contains(last.lowercased())
 }
 
 // MARK: - The anchor

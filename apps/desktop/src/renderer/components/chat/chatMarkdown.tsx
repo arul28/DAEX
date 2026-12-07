@@ -10,6 +10,7 @@ import { keepWindowsPathBackslashes } from "./chatMath";
 import { openLinkFromUi } from "../../lib/openExternal";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { useChatLinkContextMenu } from "./useChatLinkContextMenu";
+import { useSelectionSafeOpen } from "./WorkspacePathLink";
 import { parseProofCitationUrl } from "../../../shared/proofCitation";
 import { hasAdeDeeplinkScheme, parseDeeplink } from "../../../shared/deeplinks";
 import { cn } from "../ui/cn";
@@ -168,6 +169,10 @@ function ChatMarkdownAnchor({
   const runtimePin = useChatRuntimeScope().pin;
   // Right-click on a link: copy it, or open it in a browser of your choosing.
   const { onContextMenu: onLinkContextMenu, menu: linkContextMenu } = useChatLinkContextMenu(runtimePin);
+  // A drag or double-click that selects the label keeps the selection; only a plain click opens Files.
+  const openPathHandlers = useSelectionSafeOpen(() => {
+    if (workspacePath && openWorkspacePath) openWorkspacePath(workspacePath);
+  });
 
   // Allowing `file:` and drive schemes past the sanitizer (above) means an href
   // that is NEITHER a resolvable workspace path NOR a real URL — `file:///tmp`,
@@ -182,17 +187,15 @@ function ChatMarkdownAnchor({
   if (workspacePath) {
     if (!openWorkspacePath) return <span className="break-words">{children}</span>;
     return (
-      <button
-        type="button"
+      <span
+        role="button"
+        tabIndex={0}
         title={workspacePath.path}
-        className={cn(className, "cursor-pointer break-words text-left")}
-        onClick={(event) => {
-          event.preventDefault();
-          openWorkspacePath(workspacePath);
-        }}
+        className={cn(className, "cursor-pointer select-text break-words text-left")}
+        {...openPathHandlers}
       >
         {children}
-      </button>
+      </span>
     );
   }
 

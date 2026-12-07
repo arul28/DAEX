@@ -181,6 +181,49 @@ export function looksLikeWorkspacePath(value: string): boolean {
   return !singleSegmentLooksLikeProse(withoutLeadingSlash);
 }
 
+/** Characters a shell command, glob, option or expression has and a file path does not. */
+const INLINE_CODE_NON_PATH_CHAR = /[\s|;&$<>*?`"'=,!{}]/;
+/** A host at the front (`mcp.example.com/mcp`, `localhost:3000/x`) makes it an address, not a file. */
+const LEADING_HOST = /^(?:localhost(?::\d+)?|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:com|org|net|io|ai|dev|gov|edu|app|co|sh|me|so|xyz)(?::\d+)?)\//i;
+/** Where an absolute path on a dev machine starts. `/api/v1/users` is a route, not a file. */
+const KNOWN_ABSOLUTE_ROOT = /^\/(?:Users|home|tmp|private|var|Volumes|opt|usr|etc|mnt|srv|root|workspace|workspaces)\//;
+/** Files people name without an extension. */
+const EXTENSIONLESS_FILE_NAMES = new Set([
+  "makefile", "dockerfile", "containerfile", "procfile", "gemfile", "rakefile", "podfile", "brewfile",
+  "justfile", "vagrantfile", "jenkinsfile", "license", "readme", "codeowners", "changelog",
+]);
+
+/**
+ * Whether inline code in a reply names a workspace file, so it renders as a
+ * file link. Stricter than `looksLikeWorkspacePath`: inline code is also where
+ * agents put commands (`claude mcp add … https://…`), globs (`src/**`), options
+ * and branch names (`origin/main`), and any of those drawn as a file chip that
+ * opens Files is wrong. So a span with a space, a URL, or a shell character is
+ * code. A path with more than one part needs a file-shaped last part
+ * (`a/b.ts`, `apps/web/Dockerfile`, `.github/workflows`), a trailing `/`, a
+ * leading `./`, or, when absolute, a machine root (`/Users/…`, `C:\…`).
+ * The iPhone app mirrors this in `workInlineCodeNamesWorkspacePath`.
+ */
+export function inlineCodeNamesWorkspacePath(value: string): boolean {
+  const text = value.trim();
+  if (!text || INLINE_CODE_NON_PATH_CHAR.test(text) || text.includes("://")) return false;
+  if (/^[-@]/.test(text) || LEADING_HOST.test(text)) return false;
+  if (!looksLikeWorkspacePath(text)) return false;
+  const candidate = parseWorkspacePathLocation(text);
+  if (!candidate) return false;
+  const path = candidate.path.replace(/^[A-Za-z]:\//, "/");
+  // `npm:pkg`, `origin:main`: a colon left after the line suffix is not a path.
+  if (path.includes(":")) return false;
+  if (/^[A-Za-z]:[\\/]/.test(text) || text.startsWith("./") || text.endsWith("/")) return true;
+  const segments = path.split("/").filter(Boolean);
+  if (path.startsWith("/") ? KNOWN_ABSOLUTE_ROOT.test(path) : segments.length < 2) return true;
+  const last = segments[segments.length - 1]!;
+  return /\.[A-Za-z0-9]{1,10}$/.test(last)
+    || last.startsWith(".")
+    || segments[0]!.startsWith(".")
+    || EXTENSIONLESS_FILE_NAMES.has(last.toLowerCase());
+}
+
 const EDITOR_FILE_LINK_PROTOCOLS = new Set(["cursor:", "vscode:", "vscode-insiders:"]);
 
 /**

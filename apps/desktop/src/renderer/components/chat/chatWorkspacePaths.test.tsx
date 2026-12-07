@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { ChatMarkdown } from "./chatMarkdown";
 import {
   ChatWorkspacePathProvider,
+  inlineCodeNamesWorkspacePath,
   looksLikeWorkspacePath,
   probeWorkspacePath,
   resetFilesWorkspaceCacheForTests,
@@ -245,6 +246,43 @@ describe("looksLikeWorkspacePath", () => {
     // A separator means the author meant a path, so the domain rule stops applying.
     expect(looksLikeWorkspacePath("docs/example.com")).toBe(true);
     expect(looksLikeWorkspacePath("apps/desktop/src/main.ts")).toBe(true);
+  });
+});
+
+describe("inlineCodeNamesWorkspacePath", () => {
+  // Inline code is also where agents put commands, URLs and branch names; a
+  // file chip there opened Files on a click meant to select the command.
+  it.each([
+    "claude mcp add --transport http --scope user producthunt https://mcp.producthunt.com/mcp",
+    "https://mcp.producthunt.com/mcp",
+    "mcp.producthunt.com/mcp",
+    "localhost:3000/api",
+    "npm run dev:desktop",
+    "src/**/*.ts",
+    "origin/main",
+    "arul28/DAEX",
+    "text/plain",
+    "@types/node",
+    "--scope=user",
+    "/api/v1/users",
+    "npm:react",
+    "a && b/c.ts",
+  ])("keeps %s as code", (value) => {
+    expect(inlineCodeNamesWorkspacePath(value)).toBe(false);
+  });
+
+  it.each([
+    "apps/desktop/src/main.ts",
+    "apps/desktop/src/main.ts:12",
+    "preload.ts",
+    "./scripts/run",
+    "apps/desktop/",
+    ".github/workflows",
+    "apps/web/Dockerfile",
+    "/Users/me/project/notes",
+    "C:\\Users\\me\\app.ts",
+  ])("links %s as a file", (value) => {
+    expect(inlineCodeNamesWorkspacePath(value)).toBe(true);
   });
 });
 
