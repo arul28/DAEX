@@ -82,9 +82,11 @@ Only the first step is required to start running agents: the rest unlock GitHub,
   </Step>
 </Steps>
 
-## Shared vs. local config
+## Where project config lives
 
-DAEX splits project configuration into two files: shared, version-controlled team config (`.ade/ade.yaml`) and a per-user, gitignored overlay (`.ade/local.yaml`). Saving shared config triggers a trust confirmation, since shared settings can introduce commands that run on every teammate's machine. Anything with a secret (provider keys, GitHub and Linear tokens) stays in a local encrypted store and is never committed.
+DAEX keeps project config for your account and your computer, in your gitignored `.ade/local.yaml` and your account settings. DAEX does not take commands from a repository's config. Anything with a secret (provider keys, GitHub and Linear tokens) stays in a local encrypted store and is never committed.
+
+Agents can change some of these settings too. See [what agents can change in DAEX settings](/configuration/permissions#what-agents-can-change-in-daex-settings).
 
 <CardGroup cols={2}>
   <Card title="AI providers" icon="brain" href="/configuration/ai-providers">
