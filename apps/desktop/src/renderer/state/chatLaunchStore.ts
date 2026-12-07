@@ -1034,14 +1034,20 @@ export function useChatLaunchRowSources(): ChatLaunchRowSource[] {
 function samePaneSnapshot(a: ChatLaunchSnapshot | null, b: ChatLaunchSnapshot | null): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
+  const aAgent = a.stages.find((stage) => stage.id === "agent");
+  const bAgent = b.stages.find((stage) => stage.id === "agent");
   return a.launchId === b.launchId
     && a.kind === b.kind
     && a.phase === b.phase
     && a.sessionId === b.sessionId
     && a.sessionCreated === b.sessionCreated
     && a.agentStarted === b.agentStarted
+    && a.modelId === b.modelId
     && a.laneId === b.laneId
     && a.laneName === b.laneName
+    && (a.cloud != null) === (b.cloud != null)
+    && (a.cloud?.binding?.key ?? null) === (b.cloud?.binding?.key ?? null)
+    && (aAgent?.endedAt ?? aAgent?.startedAt ?? null) === (bAgent?.endedAt ?? bAgent?.startedAt ?? null)
     && a.prompt.text === b.prompt.text
     && a.prompt.displayText === b.prompt.displayText
     && a.prompt.attachments.length === b.prompt.attachments.length
@@ -1114,29 +1120,54 @@ function sameBackgroundSetup(a: LaneBackgroundSetupState | null, b: LaneBackgrou
 
 /**
  * A launch's background setup once its agent runs: still running, or failed.
- * Null before the agent starts (the row's own "Setting up" covers that), with
- * no background steps, and once they all completed (success stays quiet).
+ * Covers both template `phase: "background"` steps and blocking steps that
+ * continue in the background after the user clicks Start now. Null before the
+ * agent starts (the row's own "Setting up" covers that), and once they all
+ * completed (success stays quiet).
  */
 export function launchBackgroundSetup(snapshot: ChatLaunchSnapshot): LaneBackgroundSetupState | null {
   if (!snapshot.agentStarted && snapshot.phase !== "awaiting-client") return null;
   if (snapshot.phase === "cancelled") return null;
   const stage = snapshot.stages.find((entry) => entry.id === "environment");
-  if (!stage?.steps?.length) return null;
-  const summary = summarizeBackgroundSetup(stage.steps);
-  if (!summary || summary.state === "completed") return null;
-  // The stage ended without a failed background step (cancelled, interrupted): nothing runs.
-  if (summary.state === "running" && stage.status !== "running") return null;
-  return {
-    launchId: snapshot.launchId,
-    laneId: snapshot.laneId,
-    state: summary.state,
-    done: summary.done,
-    total: summary.total,
-    currentLabel: summary.current?.label ?? null,
-    since: summary.current?.startedAt ?? summary.startedAt,
-    failedLabel: summary.failed?.label ?? null,
-    error: summary.failed?.error ?? null,
-  };
+  if (!stage) return null;
+  const steps = stage.steps ?? [];
+  const summary = steps.length ? summarizeBackgroundSetup(steps) : null;
+  if (summary) {
+    if (summary.state === "completed") return null;
+    // The stage ended without a failed background step (cancelled, interrupted): nothing runs.
+    if (summary.state === "running" && stage.status !== "running") return null;
+    return {
+      launchId: snapshot.launchId,
+      laneId: snapshot.laneId,
+      state: summary.state,
+      done: summary.done,
+      total: summary.total,
+      currentLabel: summary.current?.label ?? null,
+      since: summary.current?.startedAt ?? summary.startedAt,
+      failedLabel: summary.failed?.label ?? null,
+      error: summary.failed?.error ?? null,
+    };
+  }
+  // Start now started the agent while blocking environment steps still run in
+  // the background (no explicit `phase: "background"` steps on the template).
+  if (snapshot.agentStarted && stage.status === "running") {
+    const finished = new Set<LaneEnvInitStep["status"]>(["completed", "failed", "skipped"]);
+    const runningStep = steps.find((step) => step.status === "running") ?? null;
+    const done = steps.filter((step) => finished.has(step.status)).length;
+    const total = Math.max(steps.length, 1);
+    return {
+      launchId: snapshot.launchId,
+      laneId: snapshot.laneId,
+      state: "running",
+      done,
+      total,
+      currentLabel: runningStep?.label ?? stage.detail?.trim() ?? snapshot.templateName ?? null,
+      since: runningStep?.startedAt ?? stage.startedAt,
+      failedLabel: null,
+      error: null,
+    };
+  }
+  return null;
 }
 
 /**

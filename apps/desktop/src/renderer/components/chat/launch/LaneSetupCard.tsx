@@ -5,6 +5,7 @@ import {
   ArrowSquareOut,
   CaretRight,
   Check,
+  CircleNotch,
   Cloud,
   CloudArrowDown,
   Copy,
@@ -238,7 +239,7 @@ export function laneSetupActions(snapshot: ChatLaunchSnapshot): LaneSetupActions
   const environment = snapshot.stages.find((stage) => stage.id === "environment") ?? null;
   const failedStage = snapshot.stages.find((stage) => stage.status === "failed") ?? null;
   return {
-    cancel: running,
+    cancel: running && !snapshot.agentStarted,
     startNow: running && !snapshot.agentStarted && environment?.status === "running",
     retry: failed,
     startAnyway: failed && snapshot.laneCreated && failedStage?.id === "environment",
@@ -784,14 +785,41 @@ function stageStatusFromCardRow(row: AdeCardRow): ChatLaunchStageStatus {
   }
 }
 
+function laneSetupBackgroundSummary(snapshot: ChatLaunchSnapshot): {
+  title: string;
+  detail: string;
+  failed: boolean;
+} {
+  const envStage = snapshot.stages.find((stage) => stage.id === "environment") ?? null;
+  const runningStep = envStage?.steps?.find((step) => step.status === "running")?.label?.trim() || null;
+  const runningStage = snapshot.stages.find((stage) => stage.status === "running") ?? null;
+  const failed = chatLaunchHasWarnings(snapshot);
+  const detail = runningStep
+    ? `Setup running in background · ${runningStep}`
+    : envStage?.status === "running"
+      ? "Setup running in background…"
+      : runningStage
+        ? `${chatLaunchStageLabel(runningStage.id, { kind: snapshot.kind, templateName: snapshot.templateName })} in background…`
+        : "Setup running in background…";
+  return {
+    title: "Lane ready",
+    detail,
+    failed,
+  };
+}
+
 function CollapsedSummary({
   title,
+  detail,
+  running = false,
   failed,
   expanded,
   onToggle,
   children,
 }: {
   title: string;
+  detail?: string | null;
+  running?: boolean;
   failed: boolean;
   expanded: boolean;
   onToggle: () => void;
@@ -799,27 +827,46 @@ function CollapsedSummary({
 }) {
   const reduceMotion = useReducedMotion();
   return (
-    <div className={cn(CHAT_CARD_WIDTH_CLASS, "font-sans text-[length:calc(var(--chat-font-size)*11.5/14)]")} data-testid="lane-setup-summary">
+    <div
+      className={cn(CHAT_CARD_WIDTH_CLASS, "font-sans text-[length:calc(var(--chat-font-size)*11.5/14)]")}
+      data-testid="lane-setup-summary"
+      data-launch-state={running ? "background" : failed ? "warning" : "completed"}
+    >
       <button
         type="button"
         onClick={onToggle}
         aria-expanded={expanded}
         className={cn(
-          "inline-flex items-center gap-1.5 rounded-md px-1.5 py-0.5 -ml-1.5 transition-colors",
-          failed ? "text-amber-200/80 hover:bg-amber-400/[0.06] hover:text-amber-100" : "text-fg/45 hover:bg-fg/[0.04] hover:text-fg/75",
+          "inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 -ml-1.5 transition-colors",
+          failed ? "text-amber-200/80 hover:bg-amber-400/[0.06] hover:text-amber-100" : "text-fg/55 hover:bg-fg/[0.04] hover:text-fg/80",
         )}
       >
         <span
           className={cn(
-            "grid h-4 w-4 place-items-center rounded-[5px] border",
+            "grid h-4 w-4 shrink-0 place-items-center rounded-[5px] border",
             failed ? TILE_TONE.failed : TILE_TONE.done,
           )}
           aria-hidden
         >
           {failed ? <Warning size={9} weight="bold" /> : <Check size={9} weight="bold" />}
         </span>
-        <span>{title}</span>
-        <CaretRight size={10} weight="bold" aria-hidden className={cn("transition-transform duration-150", expanded && "rotate-90")} />
+        <span className="shrink-0">{title}</span>
+        {detail ? (
+          <>
+            <span className="shrink-0 text-fg/25" aria-hidden>·</span>
+            {running ? (
+              <span
+                className="inline-flex h-3 w-3 shrink-0 items-center justify-center text-violet-300/80 motion-safe:animate-spin"
+                aria-hidden
+                data-testid="lane-setup-background-spinner"
+              >
+                <CircleNotch size={10} weight="bold" />
+              </span>
+            ) : null}
+            <span className="min-w-0 truncate text-fg/45" title={detail}>{detail}</span>
+          </>
+        ) : null}
+        <CaretRight size={10} weight="bold" aria-hidden className={cn("shrink-0 transition-transform duration-150", expanded && "rotate-90")} />
       </button>
       <AnimatePresence initial={false}>
         {expanded ? (
@@ -876,8 +923,23 @@ export function LaneSetupTranscriptCard({ card }: { card: AdeCardPayload }) {
   }, [binding, hydrateAttempt, launchId, payloadFailed, storeSnapshot]);
   const live = storeBehindTranscript ? null : storeSnapshot;
 
-  if (live && (isChatLaunchPending(live) || live.phase === "running" || live.phase === "failed")) {
+  if (live && (isChatLaunchPending(live) || live.phase === "failed")) {
     return <LaneSetupCard snapshot={live} variant="thread" />;
+  }
+  if (live && live.agentStarted && (live.phase === "running" || live.phase === "awaiting-client")) {
+    const background = laneSetupBackgroundSummary(live);
+    return (
+      <CollapsedSummary
+        title={background.title}
+        detail={background.detail}
+        running
+        failed={background.failed}
+        expanded={expanded}
+        onToggle={() => setExpanded((v) => !v)}
+      >
+        <LaneSetupCard snapshot={live} variant="compact" showTitle={false} />
+      </CollapsedSummary>
+    );
   }
   if (live && live.phase === "completed") {
     return (
@@ -905,6 +967,8 @@ function LaneSetupCardFromPayload({
 }) {
   const rows = card.rows ?? [];
   const failed = rows.some((row) => row.icon === "fail" || row.tone === "warning");
+  const hardFailed = rows.some((row) => row.icon === "fail");
+  const agentDone = rows.some((row) => stageIdForCardRow(row) === "agent" && stageStatusFromCardRow(row) === "done");
   const templateName = card.metrics?.find((metric) => metric.label === LANE_SETUP_CARD_TEMPLATE_METRIC)?.value?.trim() || null;
   const title = card.title;
   const kind = launchKindForCardRows(rows);
@@ -928,6 +992,21 @@ function LaneSetupCardFromPayload({
       })}
     </ul>
   );
+  if (card.state === "live" && agentDone && !hardFailed) {
+    const envDetail = rows.find((row) => stageIdForCardRow(row) === "environment")?.detail?.trim() || null;
+    return (
+      <CollapsedSummary
+        title="Lane ready"
+        detail={envDetail ? `Setup running in background · ${envDetail}` : "Setup running in background…"}
+        running
+        failed={failed}
+        expanded={expanded}
+        onToggle={onToggle}
+      >
+        {list}
+      </CollapsedSummary>
+    );
+  }
   if (card.state === "live") {
     return (
       <div
