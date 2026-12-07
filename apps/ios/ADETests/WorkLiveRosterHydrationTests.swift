@@ -897,6 +897,46 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     )
   }
 
+  // After the app comes back, computers reconnecting one by one would each
+  // re-sort the Hub's chat rows. The settle window holds those reorders, but a
+  // chat that newly needs the person must never wait behind it.
+  func testResumeSettleHoldsReordersButNeverANewApproval() {
+    let project = makeProject(id: "project-1", name: "App")
+    let lane = makeRosterLane(id: "lane-1", name: "Main", branch: "main")
+    var older = makeRosterChat(id: "chat-a", laneId: "lane-1")
+    older.lastActivityAt = "2026-12-01T10:00:00.000Z"
+    var newer = makeRosterChat(id: "chat-b", laneId: "lane-1")
+    newer.lastActivityAt = "2026-12-01T09:00:00.000Z"
+    func cards(_ chats: [RemoteRosterChat]) -> [HubProjectPresentation] {
+      [buildHubProjectPresentation(
+        project: project,
+        roster: makeRoster(projectId: "project-1", name: "App", lanes: [lane], chats: chats),
+        isActive: true,
+        isSwitching: false
+      )]
+    }
+    let shown = cards([older, newer])
+
+    var reordered = newer
+    reordered.lastActivityAt = "2026-12-01T11:00:00.000Z"
+    var asking = reordered
+    asking.status = .awaiting
+    asking.awaitingInput = true
+
+    let now = Date()
+    var settle = HubResumeSettle()
+    settle.begin(now: now)
+    let during = now.addingTimeInterval(1)
+    XCTAssertTrue(settle.holds(shown: shown, next: cards([older, reordered]), now: during))
+    XCTAssertFalse(settle.holds(shown: shown, next: cards([older, asking]), now: during))
+    XCTAssertFalse(settle.holds(shown: [], next: cards([older, reordered]), now: during))
+    XCTAssertFalse(settle.holds(
+      shown: shown,
+      next: cards([older, reordered]),
+      now: now.addingTimeInterval(HubResumeSettle.window + 0.1)
+    ))
+  }
+
   private func makeProject(id: String, name: String, owner: String? = nil, repoName: String? = nil) -> MobileProjectSummary {
     MobileProjectSummary(id: id, displayName: name, rootPath: "/tmp/\(id)", repoOwner: owner, repoName: repoName, laneCount: 1, isAvailable: true, isCached: true)
   }

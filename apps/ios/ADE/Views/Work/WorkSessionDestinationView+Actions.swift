@@ -1294,10 +1294,22 @@ extension WorkSessionDestinationView {
       return
     }
 
-    let videoURL = workArtifactVideoTempURL(
+    let videoExtension = fileExtension(for: artifact.mimeType, fallback: "mp4")
+    let videoURL = workArtifactVideoTempURL(artifactId: artifact.id, fileExtension: videoExtension)
+    /// A finished download goes into the proof media cache, so the next open
+    /// of this chat (and Save and Share) does not fetch it again.
+    func cachedVideo(_ downloaded: URL) -> URL {
+      WorkProofMediaCache.store(downloaded, artifactId: artifact.id, revision: artifact.uri, fileExtension: videoExtension)
+    }
+
+    if isVideo, let cached = WorkProofMediaCache.cachedFile(
       artifactId: artifact.id,
-      fileExtension: fileExtension(for: artifact.mimeType, fallback: "mp4")
-    )
+      revision: artifact.uri,
+      fileExtension: videoExtension
+    ) {
+      publish(.video(cached))
+      return
+    }
 
     if isVideo {
       // Pulled in slices: a long recording is larger than the whole-file read
@@ -1318,7 +1330,7 @@ extension WorkSessionDestinationView {
           to: videoURL,
           shouldContinue: { scope.isActive }
         )
-        publish(.video(videoURL))
+        publish(.video(cachedVideo(videoURL)))
         return
       } catch {
         switch workArtifactVideoLoadFailure(error) {
@@ -1349,7 +1361,7 @@ extension WorkSessionDestinationView {
 
       if isVideo {
         try data.write(to: videoURL, options: .atomic)
-        publish(.video(videoURL))
+        publish(.video(cachedVideo(videoURL)))
       } else if let image = workDecodedProofImage(data) {
         ADEImageCache.shared.store(data, for: cacheKey)
         publish(.image(image))

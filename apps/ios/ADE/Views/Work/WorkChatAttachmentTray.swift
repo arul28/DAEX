@@ -872,6 +872,34 @@ private enum WorkChatEncodedPickedImage: Sendable {
   case ready(image: UIImage, data: Data)
 }
 
+/// A photo taken with the composer's camera, attached exactly as a picked one
+/// is: a loading tile at once, then the same downscale and JPEG steps off the
+/// main thread, under the same size cap and attachment limit.
+@MainActor
+func workChatAppendCapturedPhoto(_ photo: UIImage, to attachments: Binding<[WorkChatInputAttachment]>) async {
+  guard attachments.wrappedValue.count < workChatInputAttachmentLimit else { return }
+  let id = UUID()
+  let filename = "photo-\(id.uuidString.prefix(8)).jpg"
+  attachments.wrappedValue.append(WorkChatInputAttachment(id: id, filename: filename, state: .loading))
+  let encoded = await Task.detached(priority: .userInitiated) { () -> WorkChatEncodedPickedImage in
+    guard let encoded = workChatJPEGDataForUpload(photo) else { return .tooLarge }
+    return .ready(image: encoded.image, data: encoded.data)
+  }.value
+  guard let index = attachments.wrappedValue.firstIndex(where: { $0.id == id }) else { return }
+  switch encoded {
+  case .ready(let image, let data):
+    attachments.wrappedValue[index] = WorkChatInputAttachment(
+      id: id,
+      image: image,
+      uploadData: data,
+      filename: filename,
+      state: .ready
+    )
+  case .tooLarge, .unreadable:
+    attachments.wrappedValue[index].state = .failed("This photo could not be prepared for upload.")
+  }
+}
+
 extension View {
   func workChatAttachmentPicker(
     isPresented: Binding<Bool>,

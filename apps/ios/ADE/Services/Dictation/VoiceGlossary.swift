@@ -35,6 +35,20 @@ struct VoiceGlossary: Sendable {
   /// Empty glossary used as a safe fallback when the resource is missing or
   /// malformed. Cleanup with an empty glossary is a no-op beyond trimming.
   static let empty = VoiceGlossary(version: 0, contextualTerms: [], corrections: [], fillers: [])
+
+  /// The glossary for a transcript in `languageCode`. The fillers are English
+  /// words ("er" is German for "he"), so another language keeps every word;
+  /// the technical-term corrections apply in every language. Nil (no
+  /// recording yet) counts as English.
+  func forLanguage(_ languageCode: String?) -> VoiceGlossary {
+    guard let languageCode, languageCode != "en" else { return self }
+    return VoiceGlossary(version: version, contextualTerms: contextualTerms, corrections: corrections, fillers: [])
+  }
+
+  /// The shared glossary for the language of the last recording.
+  static var forActiveDictation: VoiceGlossary {
+    shared.forLanguage(DictationLanguage.activeLanguageCode)
+  }
 }
 
 extension VoiceGlossary {

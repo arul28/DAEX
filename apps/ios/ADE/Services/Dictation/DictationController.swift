@@ -262,7 +262,7 @@ final class DictationController: ObservableObject {
         } else {
             // No live prompt binding: clean deterministically and copy so the
             // dictated input is still recoverable.
-            let cleaned = DictationCleanup.clean(trimmed, glossary: glossary)
+            let cleaned = DictationCleanup.clean(trimmed, glossary: glossary.forLanguage(DictationLanguage.activeLanguageCode))
             UIPasteboard.general.string = cleaned.isEmpty ? trimmed : cleaned
             ADEHaptics.success()
         }

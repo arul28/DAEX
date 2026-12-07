@@ -281,6 +281,17 @@ struct WorkChatComposerOverflowMenu: View {
             .accessibilityLabel("Attach file")
           }
         }
+        // Its own row: a fourth icon would shrink the compact row to icons
+        // without names. No camera (the simulator), no row.
+        if workComposerCameraAvailable {
+          Button {
+            presentedPicker = .camera
+          } label: {
+            Label("Take Photo", systemImage: "camera")
+          }
+          .disabled(attachDisabled)
+          .accessibilityLabel("Take photo")
+        }
       } header: {
         if let attachSectionHint {
           Text(attachSectionHint)

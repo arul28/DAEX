@@ -288,6 +288,11 @@ external links infer an owner, never a cold-launch restore.
   (`hubRemoveCopy`), never another machine.
 - **Use for new lanes** sends `projects.setMainCheckout`; **Publish to GitHub**
   sends `github.publishCurrentProject`.
+- **Resume settle.** Back from the background with two or more computers, the
+  Hub holds chat-row reorders for 2.5 s (`HubResumeSettle`) and then publishes
+  them as one update, so rows do not jump as each computer reconnects. A chat
+  that newly needs you publishes at once; a reorder or hide you make ends the
+  window.
 
 ### GitHub on the phone
 
@@ -614,7 +619,13 @@ launches (connect, foreground, every 3 s on the Hub). See
   `chat.saveTempAttachment` (up to ten, JPEG); video and documents via the
   chunked `chat.beginTempFileAttachment` route up to 50 MB
   (`workChatFileAttachmentMaxBytes` mirrors `MAX_CHAT_ATTACHMENT_BYTES`; change
-  both). Personal chats are images-only.
+  both). Personal chats are images-only. **Take Photo** (only where there is a
+  camera) attaches a camera photo with the same downscale and JPEG steps.
+- **Dictation** (`Services/Dictation/`) transcribes on the phone with
+  `SpeechTranscriber` in the phone's first supported preferred language, or the
+  one picked in Settings › Chat › Dictation (`DictationLanguage`, saved on the
+  phone). The glossary's term corrections apply in every language; its English
+  fillers only to English.
 - **Drafts and scheduled sends** (`WorkDraftScheduleSheet`) need the
   `chat.*Draft` actions; attaching a draft claims it first.
 - **Chips** (`WorkComposerTypedTriggers.swift`, `WorkThreadEntityRules.swift`)
@@ -692,7 +703,10 @@ input only after Take control. See
 (`WorkProofDrawerModel.swift` mirrors `shared/proofDrawerModel.ts`). Inline
 `![caption](ade-proof://<id>)` lines become citations; another machine's chat
 reads its proof from that host. `WorkProofViewer` pages items; videos read in
-2 MiB slices (`readArtifactRange`), auto-downloading up to 8 MiB.
+2 MiB slices (`readArtifactRange`), auto-downloading up to 8 MiB. A downloaded
+video is kept in `WorkProofMediaCache` (Caches, keyed by artifact id and `uri`,
+400 MB least recently used), so reopening a chat, Share and **Save to Photos**
+(add-only Photos access) do not download it again.
 
 ### Tabs
 

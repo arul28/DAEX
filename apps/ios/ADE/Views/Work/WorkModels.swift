@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import UIKit
 import ImageIO
@@ -2506,6 +2507,78 @@ func workArtifactVideoTempURL(artifactId: String, fileExtension: String) -> URL 
   FileManager.default.temporaryDirectory
     .appendingPathComponent("ade-work-artifact-\(artifactId)-\(UUID().uuidString)")
     .appendingPathExtension(fileExtension)
+}
+
+/// Downloaded proof videos, kept on disk between chat opens so Preview, Share
+/// and Save to Photos use one download. Keyed by the artifact and its revision
+/// (its `uri`: a re-recorded proof gets a new one, so a stale copy is never
+/// shown), held to `budgetBytes` with the least recently used dropped first.
+/// In Caches, so iOS may also clear it when the phone is short on space.
+enum WorkProofMediaCache {
+  static let budgetBytes: Int64 = 400 * 1024 * 1024
+  private static let folderName = "ade-proof-media"
+
+  private static var directory: URL? {
+    FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+      .appendingPathComponent(folderName, isDirectory: true)
+  }
+
+  static func fileURL(artifactId: String, revision: String, fileExtension: String) -> URL? {
+    let digest = SHA256.hash(data: Data("\(artifactId)\n\(revision)".utf8))
+    let key = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    return directory?.appendingPathComponent(key).appendingPathExtension(fileExtension)
+  }
+
+  /// The cached copy, marked as just used; nil when this revision is not here.
+  static func cachedFile(artifactId: String, revision: String, fileExtension: String) -> URL? {
+    guard let url = fileURL(artifactId: artifactId, revision: revision, fileExtension: fileExtension),
+          let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+          size > 0 else { return nil }
+    try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+    return url
+  }
+
+  /// Moves a finished download into the cache and returns where it now is.
+  /// When the move fails the download stays where it was and is returned, so
+  /// the video still plays (and its temp file is still cleaned up later).
+  static func store(_ downloaded: URL, artifactId: String, revision: String, fileExtension: String) -> URL {
+    guard let destination = fileURL(artifactId: artifactId, revision: revision, fileExtension: fileExtension) else {
+      return downloaded
+    }
+    let fileManager = FileManager.default
+    do {
+      try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try? fileManager.removeItem(at: destination)
+      try fileManager.moveItem(at: downloaded, to: destination)
+    } catch {
+      return downloaded
+    }
+    trim(keeping: destination)
+    return destination
+  }
+
+  /// Drops the least recently used files until the folder fits the budget.
+  /// `keeping` (the file just stored) always stays, even when it alone is
+  /// larger than the budget.
+  static func trim(keeping: URL?) {
+    guard let directory else { return }
+    let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey]
+    guard let files = try? FileManager.default.contentsOfDirectory(
+      at: directory,
+      includingPropertiesForKeys: keys,
+      options: [.skipsHiddenFiles]
+    ) else { return }
+    let entries = files.compactMap { url -> (url: URL, size: Int64, used: Date)? in
+      guard let values = try? url.resourceValues(forKeys: Set(keys)) else { return nil }
+      return (url, Int64(values.fileSize ?? 0), values.contentModificationDate ?? .distantPast)
+    }
+    var total = entries.reduce(Int64(0)) { $0 + $1.size }
+    for entry in entries.sorted(by: { $0.used < $1.used }) where total > budgetBytes {
+      if entry.url.standardizedFileURL == keeping?.standardizedFileURL { continue }
+      try? FileManager.default.removeItem(at: entry.url)
+      total -= entry.size
+    }
+  }
 }
 
 /// True when a row that appears must not download this video: a preview of a
