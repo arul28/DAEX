@@ -696,6 +696,15 @@ describe("Agent37 per-repo cloud snapshots", () => {
       expect(fs.readFileSync(path.join(repo, "node_modules", "left-pad", "index.js"), "utf8")).toBe("module.exports = 42;\n");
       expect(fs.existsSync(path.join(repo, "node_modules", "left-pad", ".env"))).toBe(false);
       expect(fs.readFileSync(path.join(home, ".npm", "_cacache", "content-v2", "cached-pkg"), "utf8")).toBe("ok-cache\n");
+
+      // Full production scrub script must parse cleanly under POSIX /bin/sh and protect
+      // its own ancestor chain and Agent 37 exec wrappers when run as uid node.
+      const prodScript = buildSnapshotScrubScript();
+      execFileSync("/bin/sh", ["-n", "-c", prodScript], { encoding: "utf8" });
+      expect(prodScript).toContain("KEEP_PIDS");
+      expect(prodScript).toContain("*agent37*");
+      expect(prodScript).toContain("*__a37c*");
+      expect(prodScript).not.toContain('< "/proc/$p/cmdline"');
     },
   );
 
