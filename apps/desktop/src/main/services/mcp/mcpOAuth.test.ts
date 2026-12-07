@@ -191,11 +191,11 @@ function tokenFor(url: string, patch: Partial<McpOAuthToken> = {}): McpOAuthToke
 }
 
 describe("MCP OAuth sign-in", () => {
-  it.each([
-    ["a server that asks for a sign-in", {} as FakeOAuthOptions],
+  it.each<[string, FakeOAuthOptions]>([
+    ["a server that asks for a sign-in", {}],
     // Product Hunt's shape: `initialize` and `tools/list` need no sign-in, and
     // the server publishes the sign-in its tools need in its metadata.
-    ["an open server that publishes a sign-in it offers", { probeStatus: 200 } as FakeOAuthOptions],
+    ["an open server that publishes a sign-in it offers", { probeStatus: 200 }],
   ])("discovers, registers, completes PKCE and closes its loopback listener: %s", async (_label, options) => {
     const fake = await fakeServer(options);
     const before = Date.now();
@@ -214,6 +214,7 @@ describe("MCP OAuth sign-in", () => {
     expect(request.get("code")).toBe("auth-code");
     expect(createHash("sha256").update(verifier).digest("base64url")).toBe(authorize.searchParams.get("code_challenge"));
     expect(request.get("resource")).toBe(fake.mcpUrl);
+    expect(fake.registrations).toHaveLength(1);
     expect(new URL(fake.registrations[0]!.redirect_uris instanceof Array ? String((fake.registrations[0]!.redirect_uris as string[])[0]) : "").toString())
       .toBe(authorize.searchParams.get("redirect_uri"));
     await expect(fetch(authorize.searchParams.get("redirect_uri")!)).rejects.toThrow();

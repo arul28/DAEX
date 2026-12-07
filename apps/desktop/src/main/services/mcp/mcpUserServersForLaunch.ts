@@ -214,32 +214,35 @@ export type ClaudeUserServersArgs = {
   keepNames?: ReadonlySet<string>;
 };
 
+type LaunchMatch = { name: string; server: Extract<ClaudeLaunchServer, { url: string }> };
+
+/** The launch's remote servers at a user server's URL, or null when the user's server is not remote. */
+function launchServersAtUrl(args: ClaudeUserServersArgs, raw: unknown): { matches: LaunchMatch[]; userKeyed: boolean } | null {
+  if (!isRecord(raw) || (raw.type !== "http" && raw.type !== "sse") || typeof raw.url !== "string") return null;
+  const url = raw.url;
+  const matches: LaunchMatch[] = [];
+  for (const [name, entry] of Object.entries(args.launchServers ?? {})) {
+    const launch = claudeLaunchServer(entry);
+    if (launch && launch.type !== "stdio" && sameMcpServerUrl(launch.url, url)) matches.push({ name, server: launch });
+  }
+  return { matches, userKeyed: carriesMcpSignIn(isRecord(raw.headers) ? raw.headers : null) };
+}
+
 /**
  * The launch's remote server that stands in for one of the user's at the same
  * URL, with its launch name. One under the user's own name wins; several
  * others with no such name are ambiguous (two accounts of one server), so the
  * user's copy is kept. A user copy that carries its own key (a token in its
  * headers) is also kept when the launch's carries no sign-in: swapping it
- * would trade a working server for a signed-out one.
+ * would trade a working server for a signed-out one. `kept` names launch
+ * servers that keep their own name (a stand-in drops it), except the user's.
  */
-function launchServerAt(
-  args: ClaudeUserServersArgs,
-  userName: string,
-  raw: unknown,
-  /** Launch names this match must not take (they keep their own name). */
-  excluded: ReadonlySet<string>,
-): { name: string; server: ClaudeLaunchServer } | null {
-  if (!isRecord(raw) || (raw.type !== "http" && raw.type !== "sse") || typeof raw.url !== "string") return null;
-  const url = raw.url;
-  const matches: Array<{ name: string; server: Extract<ClaudeLaunchServer, { url: string }> }> = [];
-  for (const [name, entry] of Object.entries(args.launchServers ?? {})) {
-    if (excluded.has(name)) continue;
-    const launch = claudeLaunchServer(entry);
-    if (launch && launch.type !== "stdio" && sameMcpServerUrl(launch.url, url)) matches.push({ name, server: launch });
-  }
+function launchServerAt(args: ClaudeUserServersArgs, userName: string, raw: unknown, kept: ReadonlySet<string>): LaunchMatch | null {
+  const found = launchServersAtUrl(args, raw);
+  if (!found) return null;
+  const matches = found.matches.filter((match) => match.name === userName || !kept.has(match.name));
   const chosen = matches.find((match) => match.name === userName) ?? (matches.length === 1 ? matches[0] : undefined);
-  if (!chosen) return null;
-  if (carriesMcpSignIn(isRecord(raw.headers) ? raw.headers : null) && !carriesMcpSignIn(chosen.server.headers)) return null;
+  if (!chosen || (found.userKeyed && !carriesMcpSignIn(chosen.server.headers))) return null;
   return chosen;
 }
 
@@ -249,14 +252,9 @@ function launchServerAt(
  * carries its own key and nothing the launch gives there signs in.
  */
 function launchCoversUserCopy(args: ClaudeUserServersArgs, raw: unknown): boolean {
-  if (!isRecord(raw) || (raw.type !== "http" && raw.type !== "sse") || typeof raw.url !== "string") return false;
-  const url = raw.url;
-  const matches = Object.values(args.launchServers ?? {})
-    .map((entry) => claudeLaunchServer(entry))
-    .filter((launch): launch is Extract<ClaudeLaunchServer, { url: string }> =>
-      launch != null && launch.type !== "stdio" && sameMcpServerUrl(launch.url, url));
-  if (!matches.length) return false;
-  return !carriesMcpSignIn(isRecord(raw.headers) ? raw.headers : null) || matches.some((launch) => carriesMcpSignIn(launch.headers));
+  const found = launchServersAtUrl(args, raw);
+  if (!found?.matches.length) return false;
+  return !found.userKeyed || found.matches.some((match) => carriesMcpSignIn(match.server.headers));
 }
 
 /** The servers one `.claude.json` gives this folder (local scope over user scope), and the names it switches off here. */
@@ -329,7 +327,7 @@ function claudePlan(args: ClaudeUserServersArgs): ClaudePlan {
   const keptNames = new Set([...(args.keepNames ?? []), ...own.servers.keys(), ...projectNames]);
   for (const [name, server] of own.servers) {
     if (skip.has(name)) continue;
-    const shadow = launchServerAt(args, name, server, new Set([...keptNames].filter((kept) => kept !== name)));
+    const shadow = launchServerAt(args, name, server, keptNames);
     if (shadow) {
       plan.shadowed.push({ name, server: shadow.server, replaces: shadow.name });
       continue;
