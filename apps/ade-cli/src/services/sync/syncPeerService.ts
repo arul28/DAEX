@@ -533,7 +533,12 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
           sendChangesetAck(payload, true, args.db.sync.getDbVersion(), appliedCount);
           emitStatus();
         } catch (error) {
-          changesetApplyBlockedCursor = latestRemoteDbVersion;
+          // Block against the failed batch's starting cursor (not `latestRemoteDbVersion`,
+          // which `hello_ok` or outbound acks may already have advanced to the host head)
+          // so later pipelined catch-up batches cannot bypass the guard and skip failed rows.
+          changesetApplyBlockedCursor = changesetApplyBlockedCursor === null
+            ? fromDbVersion
+            : Math.min(changesetApplyBlockedCursor, fromDbVersion);
           sendChangesetAck(payload, false, args.db.sync.getDbVersion(), 0, error);
           throw error;
         }
