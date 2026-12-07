@@ -6593,9 +6593,10 @@ type ManagedChatSession = {
    * The fallback-chain line staged now is the one-time "no chain" notice.
    * `delivered` once a send carried it, and it stays so across quiet turns
    * (a wake the person wrote nothing to) until the scout writes words in a
-   * turn the person wrote in: then `told`, and the turn's end records
-   * `CTO_FALLBACK_NOTICE_ONBOARDING_STEP`. A failed turn before that (a usage
-   * limit, an error) re-arms the line, so the scout still gets to say it.
+   * turn the person wrote in: then `told`, and the turn's completion records
+   * `CTO_FALLBACK_NOTICE_ONBOARDING_STEP`. A turn that fails first (a usage
+   * limit, an error, an interrupt) re-arms the line, so the scout still gets
+   * to say it.
    */
   ctoFallbackNotice?: "staged" | "delivered" | "told" | null;
   pendingTranscriptReplay: string | null;
@@ -20669,19 +20670,21 @@ export function createAgentChatService(args: {
 
   /**
    * A turn settled while the one-time "no fallback chain" notice was out.
-   * The scout replied to the person (`told`): recorded, never staged again.
-   * A completed turn with no reply to the person (a quiet wake) leaves it
+   * Completed after the scout replied to the person (`told`): recorded, never
+   * staged again. Completed with no reply to the person (a quiet wake): left
    * pending in the thread for their next message. Anything else (a usage
-   * limit, an error, an interrupt): the line is armed again for the next send.
+   * limit, an error, an interrupt, even mid-reply): the line is armed again
+   * for the next send, since the reply may have stopped before the notice.
    */
   const settleCtoFallbackNotice = (managed: ManagedChatSession, completed: boolean): void => {
-    if (managed.ctoFallbackNotice === "delivered") {
-      if (completed) return;
+    const notice = managed.ctoFallbackNotice;
+    if (notice !== "delivered" && notice !== "told") return;
+    if (!completed) {
       managed.ctoFallbackNotice = null;
       resetStagedSection(ctoTurnSection(managed, "fallback"));
       return;
     }
-    if (managed.ctoFallbackNotice !== "told") return;
+    if (notice === "delivered") return;
     managed.ctoFallbackNotice = null;
     try {
       scoutServicesForManaged(managed).state?.completeOnboardingStep(CTO_FALLBACK_NOTICE_ONBOARDING_STEP);

@@ -330,10 +330,10 @@ Continue on <account>). The CTO is never handed off as a new chat
   (`daex providers status`, `daex chat models`, limited to the allowed
   providers). `daex chat fallback show --text` reads the chain fresh. The
   notice is write-once per scout: the onboarding marker `fallback_notice`
-  (`CTO_FALLBACK_NOTICE_ONBOARDING_STEP`) is set at the end of the turn in
-  which the scout wrote words to the person with the notice out; a quiet wake
-  leaves it pending in the thread, and a failed or usage-limited turn first
-  re-arms it. After that the line is a plain fact the scout raises only when
+  (`CTO_FALLBACK_NOTICE_ONBOARDING_STEP`) is set when a turn in which the
+  scout wrote words to the person with the notice out completes; a quiet wake
+  leaves it pending in the thread, and a failed, interrupted or usage-limited
+  turn re-arms it. After that the line is a plain fact the scout raises only when
   asked.
 - **Steps** must be on `CTO_LIVE_REDIRECT_PROVIDERS`: refused on save
   (`fallbackStepProviderRefusal`), skipped at run time, filtered in the editor
