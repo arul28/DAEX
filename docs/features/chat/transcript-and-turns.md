@@ -334,8 +334,10 @@ onto the turn-end line as chips (`moveScheduledWorkToTurnEnds`). Wake turns
 `+N more checks`. A run of quiet turns (`done.quiet`, with no message a person
 or another agent wrote, such as the CTO's checks and child reports it closed
 with `noReply`) folds whole, the latest too, into one `N quiet checks, nothing
-new` row that opens on click (iOS: a line that lists them in a sheet). A
-scheduled wake's folded message previews the schedule's title, not its prompt.
+new` row that opens on click (iOS: a line that lists them in a sheet). A turn
+stays drawn when the agent replied in words before `noReply`, when something in
+it failed, or when it did not complete. A scheduled wake's folded message
+previews the schedule's title, not its prompt.
 
 #### DAEX cards
 
