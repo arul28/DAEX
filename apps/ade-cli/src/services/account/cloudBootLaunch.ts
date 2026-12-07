@@ -55,7 +55,9 @@ import {
   CLOUD_LAUNCH_ENV,
   CLOUD_LAUNCH_JOIN_FILE,
   CLOUD_LAUNCH_MAX_STAGES,
+  SNAPSHOT_REFRESH_COMMIT_DRIFT,
 } from "../../../../account-directory/src/cloud/contract";
+import { readCloudSnapshotEnv, type SnapshotDeltaSyncResult } from "../../../../desktop/src/main/services/projects/cloudPartialClone";
 import type { CloudProvider } from "../../../../desktop/src/main/services/adeCloud/cloudProvider";
 import { parseChatLaunchArgs } from "../../../../desktop/src/main/services/chat/chatLaunchArgs";
 import { HOST_INSTANCE_ENV } from "../sync/hostInstanceGuard";
@@ -106,7 +108,7 @@ export type CloudBootLaunchDeps = {
    * (a partial clone where it can). `freshClone`: this call cloned it now, so
    * its default branch was fetched seconds ago.
    */
-  setUpProject: (originUrl: string) => Promise<{ projectId: string; rootPath: string; freshClone?: boolean }>;
+  setUpProject: (originUrl: string) => Promise<{ projectId: string; rootPath: string; freshClone?: boolean; snapshotSync?: SnapshotDeltaSyncResult | null }>;
   /**
    * After the clone, before the lane: brings `origin/<branch>` here for a
    * lane on an existing branch (a partial clone has its default branch only).
@@ -624,6 +626,9 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
   // The folder this boot cloned into, for the history fill after the launch is set up.
   // Set inside `hold`'s callback, which TypeScript's narrowing does not follow.
   let setUpRoot = null as string | null;
+  let snapshotDelta = null as SnapshotDeltaSyncResult | null;
+  let launchRepoOrigin = null as string | null;
+  let launchSetupKey = "" as string;
   await hold(async () => {
     // Before the join, so a restart mid-sign-in finds a launch in progress here.
     writeState(deps.stateFile, { launchId, phase: "joining" });
@@ -683,7 +688,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     const repository = request.project.origin.replace(/^github\.com\//, "");
     await report({ state: "joined", stages: [computerStage, joinStage, { id: "clone", status: "running", detail: repository }] });
 
-    let project: { projectId: string; rootPath: string; freshClone?: boolean };
+    let project: { projectId: string; rootPath: string; freshClone?: boolean; snapshotSync?: SnapshotDeltaSyncResult | null };
     const cloneStartedAt = Date.now();
     try {
       project = await deps.setUpProject(`https://${request.project.origin}.git`);
@@ -701,8 +706,20 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     }
     const cloneStage = doneStage("clone", repository);
     setUpRoot = project.rootPath;
+    snapshotDelta = project.snapshotSync ?? null;
+    launchRepoOrigin = request.project.origin;
+    const reqLaneCfg = request.launch && typeof request.launch === "object"
+      ? (request.launch as { laneConfig?: { templateId?: unknown } }).laneConfig
+      : null;
+    launchSetupKey = typeof reqLaneCfg?.templateId === "string" ? reqLaneCfg.templateId.trim().slice(0, 120) : "";
     // The clone's length on the computer (the server's `cloud.launch_stage_done` times it from the launch's start).
-    logger.info("cloud_boot_launch.clone_done", { launchId, ms: Date.now() - cloneStartedAt, freshClone: project.freshClone === true });
+    logger.info("cloud_boot_launch.clone_done", {
+      launchId,
+      ms: Date.now() - cloneStartedAt,
+      freshClone: project.freshClone === true,
+      snapshotUsed: snapshotDelta?.ok === true,
+      ...(snapshotDelta?.ok ? { snapshotCommitsBehind: snapshotDelta.commitsBehind, snapshotLockfileChanged: snapshotDelta.lockfileChanged } : {}),
+    });
     const setupStartedAt = Date.now();
     // Inside the clone's time: a lane on a branch the clone didn't bring, and the main folder's files its setup reads.
     if (request.lane.existingBranch && deps.fetchLaneBranch) {
@@ -771,7 +788,9 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       // `follow` restores it once the lane is ready, so the setup's stages are reported meanwhile.
       const continuing = request.continueChat && request.chat && deps.continueChat ? request.continueChat : null;
       const payloadRequest: CloudServerLaunchRequest = continuing ? { ...request, kind: "lane", chat: undefined } : request;
-      const args = parseChatLaunchArgs(launchPayloadOf(launchId, record, payloadRequest, attachments, startStages, { startFetched: project.freshClone === true }));
+      const args = parseChatLaunchArgs(launchPayloadOf(launchId, record, payloadRequest, attachments, startStages, {
+        startFetched: project.freshClone === true || project.snapshotSync?.ok === true,
+      }));
       const launches = await deps.launches(project.projectId);
       await launches.start(args);
       if (continuing && request.chat) {
@@ -811,13 +830,33 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
 
   const after = readState(deps.stateFile, logger);
   if (after?.launchId === launchId && after.phase === "handed_off" && after.projectId) {
-    await follow(deps, after.projectId, report, after.reported ?? "");
+    const followedPhase = await follow(deps, after.projectId, report, after.reported ?? "");
     // The lane is set up and its chat started, so the fill never slows the first turn's setup.
     if (setUpRoot) {
       try {
         deps.fillCloneHistory?.(setUpRoot);
       } catch (error) {
         logger.warn("cloud_boot_launch.clone_history_fill_failed", { launchId, error: errorText(error) });
+      }
+    }
+    // Only refresh after a completed launch (never after a failed/cancelled setup with broken node_modules).
+    if (
+      followedPhase === "completed"
+      && snapshotDelta?.ok
+      && launchRepoOrigin
+      && (snapshotDelta.lockfileChanged || snapshotDelta.commitsBehind >= SNAPSHOT_REFRESH_COMMIT_DRIFT)
+    ) {
+      const refreshApi = deps.api();
+      if (refreshApi) {
+        void refreshApi.refreshRepoSnapshot({
+          instanceId: deps.instanceId,
+          repoOrigin: launchRepoOrigin,
+          ...(launchSetupKey ? { setupKey: launchSetupKey } : {}),
+          commitsBehind: snapshotDelta.commitsBehind,
+          lockfileChanged: snapshotDelta.lockfileChanged,
+        }).catch((error: unknown) => {
+          logger.warn("cloud_boot_launch.snapshot_refresh_failed", { launchId, error: errorText(error) });
+        });
       }
     }
     await reportAutomationRunEnd(deps, after.projectId);
@@ -1049,7 +1088,7 @@ async function follow(
   projectId: string,
   report: ReportStages,
   reported: string,
-): Promise<void> {
+): Promise<ChatLaunchPhase | null> {
   const { launchId, logger } = deps;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const launches = await deps.launches(projectId);
@@ -1224,6 +1263,7 @@ async function follow(
     savedFailure = false;
     return true;
   };
+  let finalPhase: ChatLaunchPhase | null = null;
   await new Promise<void>((resolve) => {
     let ended = false;
     let unsubscribe: (() => void) | null = null;
@@ -1250,7 +1290,10 @@ async function follow(
     const onSnapshot = (snapshot: ChatLaunchSnapshot) => {
       queue = queue.then(() => send(snapshot)).then(
         (terminal) => {
-          if (terminal && snapshot.phase !== "failed") end();
+          if (terminal && snapshot.phase !== "failed") {
+            finalPhase = snapshot.phase;
+            end();
+          }
         },
         (error: unknown) => logger.warn("cloud_boot_launch.follow_report_failed", { launchId, error: errorText(error) }),
       );
@@ -1270,6 +1313,7 @@ async function follow(
       },
     );
   });
+  return finalPhase;
 }
 
 type HoldCloudWork = <T>(reason: string, ttlMs: number, run: () => Promise<T>) => Promise<T>;
@@ -1404,7 +1448,13 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
         trust: () => ({ clerkIssuer: host.clerkIssuer(), directoryBaseUrl: host.directoryBaseUrl() }),
         logger,
       }),
-      setUpProject: async (originUrl) => await setUpRepositoryOnThisMachine(host.projectRegistry, originUrl, host.holdCloudWork, { partialClone: true }),
+      setUpProject: async (originUrl) => {
+        const snapshotSync = readCloudSnapshotEnv();
+        return await setUpRepositoryOnThisMachine(host.projectRegistry, originUrl, host.holdCloudWork, {
+          partialClone: true,
+          ...(snapshotSync ? { snapshotSync } : {}),
+        });
+      },
       fetchLaneBranch: (rootPath, branch) => fetchCloneBranch(rootPath, branch, logger),
       preparePrimary: async (projectId, rootPath) => {
         const paths = await host.laneSetupPaths(projectId);

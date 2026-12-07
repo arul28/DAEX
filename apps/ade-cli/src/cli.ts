@@ -687,6 +687,7 @@ import {
   formatCloudLanes,
   formatCloudProject,
   formatCloudSessions,
+  formatCloudSnapshots,
 } from "./cliCloudLanes";
 import {
   REMOTE_MCP_HELP,
@@ -1245,6 +1246,7 @@ export type FormatterId =
   | "cloud-chat-read"
   | "cloud-sessions"
   | "cloud-backups"
+  | "cloud-snapshots"
   | "cloud-jobs"
   | "cloud-project"
   | "mcp-servers"
@@ -5547,6 +5549,7 @@ ${SCOUTS_HELP_BODY}`,
     $ daex cloud chats [read|delete <chat id>]    The account's saved chats (readable with the computer asleep or deleted)
     $ daex cloud sessions [read|delete <id>]      Saved CLI and shell copies
     $ daex cloud backups [forget <lane id>]       Work not on GitHub that ${BRAND.NAME} saved for each lane
+    $ daex cloud snapshots [delete <id>]          Warm per-repo snapshots saved to your account for free
     $ daex cloud jobs [cancel <id>]               Launches, moves and copies ${BRAND.NAME}'s server runs now
     $ daex cloud project [--origin <origin>]      One project's whole ${BRAND.CLOUD_NAME} view
 
@@ -23531,6 +23534,19 @@ function buildCloudPlan(args: string[]): CliPlan {
       }
       throw new CliUsageError("daex cloud backups [list [lane id] | forget <lane id>]");
     }
+    case "snapshots":
+    case "snapshot": {
+      const verb = firstPositional(args) ?? "list";
+      if (verb === "list" || verb === "ls") {
+        return cloudStep("snapshots", "snapshots_list", {}, "cloud-snapshots");
+      }
+      if (verb === "delete" || verb === "rm") {
+        const snapshotId = firstPositional(args);
+        if (!snapshotId) throw new CliUsageError("daex cloud snapshots delete <snapshot id> (daex cloud snapshots lists them)");
+        return cloudStep("snapshot delete", "snapshot_delete", { snapshotId }, "cloud-result", true);
+      }
+      throw new CliUsageError("daex cloud snapshots [list | delete <snapshot id>]");
+    }
     case "jobs":
     case "job": {
       const verb = firstPositional(args) ?? "list";
@@ -23551,7 +23567,7 @@ function buildCloudPlan(args: string[]): CliPlan {
       // Ready machines are gone: a new lane gets its own computer when it starts.
       throw new CliUsageError(`daex cloud ready no longer exists: ${BRAND.NAME} makes a computer for each new lane. Use daex chat create --machine cloud --provider <p> --model <id> --prompt \"…\".`);
     default:
-      throw new CliUsageError(`Unknown cloud command "${sub}". Use: status, lanes, chats, sessions, backups, jobs, project, list, create, sleep, wake, resize, update, copy, move, delete, limits, hours, phone-provider, prepare-stop, push-work, work-state.`);
+      throw new CliUsageError(`Unknown cloud command "${sub}". Use: status, lanes, chats, sessions, backups, snapshots, jobs, project, list, create, sleep, wake, resize, update, copy, move, delete, limits, hours, phone-provider, prepare-stop, push-work, work-state.`);
   }
 }
 
@@ -44624,6 +44640,8 @@ function formatTextOutput(
       return formatCloudSessions(value);
     case "cloud-backups":
       return formatCloudBackups(value);
+    case "cloud-snapshots":
+      return formatCloudSnapshots(value);
     case "cloud-jobs":
       return formatCloudJobs(value);
     case "cloud-project":

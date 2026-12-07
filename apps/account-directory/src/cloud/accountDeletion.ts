@@ -5,6 +5,7 @@ import { deleteAccountLaunches } from "./launches";
 import { deleteAccountAutomations } from "./automations";
 import { createComputerProvider } from "./computerProvider";
 import { forgetAccountMacs } from "./macProvider";
+import { deleteAccountRepoSnapshots } from "./repoSnapshots";
 import { CLOUD_DELETED_ACCOUNT_PREFIX, CLOUD_REFERRAL_FRIEND_REASON, CLOUD_REFERRAL_REFERRER_REASON } from "./contract";
 import { sha256Hex } from "../sinkUtils";
 import {
@@ -47,6 +48,14 @@ export async function deleteCloudAccount(
   // Any Mac drive still kept under the account's label (a Mac closed earlier whose drive delete failed).
   // The Worker's whole env reaches here (`accountErasure.ts`), as the router needs.
   if (env.NOMAC_API_KEY?.trim()) await forgetAccountMacs(env as CloudEnv, userId, now);
+  // Per-repo warm snapshots: delete every Agent 37 snapshot template, any lingering fork, and D1 rows.
+  // A transient provider outage must not block clearing the rest of the account; thrown at the end so Clerk retries cleanly.
+  let snapshotFailure: unknown = null;
+  try {
+    await deleteAccountRepoSnapshots(env, createComputerProvider(env as CloudEnv), userId, now);
+  } catch (error) {
+    snapshotFailure = error;
+  }
 
   // The ADE Cloud iPhone's saved states, replays and workspace at NoMac, and the beta list.
   // NoMac being down must not hold back the rest: its failure is thrown at the end, so Clerk's
@@ -170,6 +179,7 @@ export async function deleteCloudAccount(
   // account's session and could write its sign-ins back into the vault.
   const relay = await purgeRelayAccountData(env, userId);
   if (!relay.ok) throw new Error(`relay_purge_failed: ${relay.reason}`);
+  if (snapshotFailure) throw snapshotFailure;
   if (phoneFailure) throw phoneFailure;
 }
 

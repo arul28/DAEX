@@ -740,7 +740,7 @@ const CLOUD_LIMITS_READ_FLAGS: ReadonlySet<string> = new Set(["--text", "--json"
 const CLOUD_ACCOUNT_READS: ReadonlyMap<string, ReadonlySet<string> | true> = new Map<string, ReadonlySet<string> | true>([
   ...["lanes", "lane"].map((noun) => [noun, new Set(["list", "ls", "show", "git"])] as const),
   ...["chats", "chat", "sessions", "session", "terminals"].map((noun) => [noun, new Set(["list", "ls", "read", "show"])] as const),
-  ...["backups", "backup", "jobs", "job"].map((noun) => [noun, new Set(["list", "ls"])] as const),
+  ...["backups", "backup", "snapshots", "snapshot", "jobs", "job"].map((noun) => [noun, new Set(["list", "ls"])] as const),
   ["project", true],
 ]);
 /** The flags of those reads that take a value, so the value never reads as the verb. */

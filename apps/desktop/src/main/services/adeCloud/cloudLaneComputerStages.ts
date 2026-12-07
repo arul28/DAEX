@@ -352,6 +352,12 @@ export function createCloudLaneComputerStages(
       else delete record.snapshot.cloud.computerInUse;
       publish(record, { persist: false });
     }
+    const snap = server.snapshot ?? null;
+    if (JSON.stringify(record.snapshot.cloud.snapshot ?? null) !== JSON.stringify(snap)) {
+      if (snap) record.snapshot.cloud.snapshot = snap;
+      else delete record.snapshot.cloud.snapshot;
+      publish(record, { persist: false });
+    }
     // The person moved the chat to a free model in its sign-in step: the launch shows the model that answers.
     // Only the shown model: a Retry still sends the first choice, and the server keeps the move.
     const movedTo = server.request?.chat?.modelId;

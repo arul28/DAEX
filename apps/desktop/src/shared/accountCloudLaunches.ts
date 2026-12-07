@@ -26,6 +26,7 @@ export type {
   CloudLaunchMessage,
   CloudLaunchRecord,
   CloudLaunchSignIn,
+  CloudLaunchSnapshotInfo,
   CloudLaunchStage,
   CloudLaunchStartRequest,
   CloudLaunchState,
@@ -34,7 +35,15 @@ export type {
   CloudRemoteSignInKind,
   CloudRemoteSignInStatus,
 } from "../../../account-directory/src/cloud/contract";
-export { CLOUD_REMOTE_SIGN_IN, cloudRemoteSignInOf, cloudRemoteSignInRefusal } from "../../../account-directory/src/cloud/contract";
+export {
+  CLOUD_FIRST_LAUNCH_SNAPSHOT_NOTICE,
+  CLOUD_REMOTE_SIGN_IN,
+  CLOUD_WARM_SNAPSHOT_LABEL,
+  cloudRemoteSignInOf,
+  cloudRemoteSignInRefusal,
+  isWarmSnapshotLaunch,
+  shouldShowFirstLaunchSnapshotNotice,
+} from "../../../account-directory/src/cloud/contract";
 import { CloudApiError, type CloudApiClient } from "./cloudApiClient";
 
 export type AccountCloudLaunchesBridge = {

@@ -392,7 +392,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   cloud: {
     read: [
       "access", "status", "list", "hours", "referral", "make_status", "limits", "cloud_sign_in_status", "lane_launch_status", "saved_chat_machine",
-      "lanes", "lane_show", "lane_git", "saved_chats_list", "saved_chats_read", "sessions_list", "session_read", "backups_list", "jobs_list", "project_overview",
+      "lanes", "lane_show", "lane_git", "saved_chats_list", "saved_chats_read", "sessions_list", "session_read", "backups_list", "snapshots_list", "jobs_list", "project_overview",
       "kept_lane_move_preview", "kept_lane_move_status",
     ],
     write: [
@@ -400,7 +400,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "kept_lane_move",
       "update", "set_limits", "lane_launch", "lane_launch_cancel", "tier_request", "tier_request_answer", "recommend",
       "clear_caches", "grow_disk",
-      "lane_delete", "lane_free", "lane_start", "lane_keep", "saved_chat_delete", "session_delete", "backup_forget", "job_cancel",
+      "lane_delete", "lane_free", "lane_start", "lane_keep", "saved_chat_delete", "session_delete", "backup_forget", "snapshot_delete", "job_cancel",
       "cloud_sign_in_start", "cloud_sign_in_code", "cloud_sign_in_cancel", "cloud_sign_in_save_key", "cloud_sign_in_remove",
       "cloud_sign_in_keep",
     ],

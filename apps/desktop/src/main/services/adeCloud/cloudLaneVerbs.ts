@@ -811,6 +811,34 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       });
     },
 
+    /** The account's warm per-repo snapshots (`daex cloud snapshots`). */
+    async snapshots_list() {
+      const list = await requireApi().listRepoSnapshots();
+      return list ?? { snapshots: [] };
+    },
+
+    /** Deletes one warm per-repo snapshot owned by this account (`daex cloud snapshots delete <id>`). */
+    async snapshot_delete(rawArgs?: unknown) {
+      const args = record(rawArgs);
+      const snapshotId = text(args, "snapshotId");
+      if (!snapshotId) throw new Error("Pass the snapshot id (daex cloud snapshots).");
+      const api = requireApi();
+      const approval = readApproval(args);
+      const what = `warm snapshot "${snapshotId}"`;
+      await deps.approve(approval, {
+        action: "delete",
+        title: `Delete ${what}`,
+        body: `${BRAND.NAME} deletes this warm repo snapshot from your account. Running computers stay intact, and the next cold launch in that repo will save a fresh snapshot automatically.`,
+        confirm: "Delete snapshot",
+        personPlace: PERSON_PLACE,
+      });
+      return await shownInChat(
+        approval,
+        { running: `Deleting ${what}…`, done: `Deleted ${what}`, failed: `Couldn't delete ${what}` },
+        () => api.deleteRepoSnapshot(snapshotId),
+      );
+    },
+
     /** What ADE's server runs now: lane launches, moves and copies (`ade cloud jobs`). */
     async jobs_list() {
       const api = requireApi();

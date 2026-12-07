@@ -34,7 +34,7 @@ import { initializeOrRepairAdeProject } from "./adeProjectService";
 import { ensureProjectLocalDatabase } from "./projectLocalDatabase";
 import { redactGitOutput } from "../../utils/redaction";
 import { BRAND } from "../../../shared/brand";
-import { cloneArgsFor, finishLeanClone, PARTIAL_CLONE_FILTER } from "./cloudPartialClone";
+import { cloneArgsFor, finishLeanClone, PARTIAL_CLONE_FILTER, syncSnapshotCheckout, type SnapshotDeltaSyncResult, type SnapshotSyncInput } from "./cloudPartialClone";
 
 type GithubService = ReturnType<typeof createGithubService>;
 
@@ -183,6 +183,15 @@ export type CloneRepositoryOptions = {
    * the clone is a full one.
    */
   partialClone?: boolean;
+  /**
+   * Snapshot-born cloud computer metadata. When reusing a pre-warmed checkout
+   * on a cloud computer, re-records the cloud git credential helper, fast-forwards
+   * onto `origin/<default>`, re-initializes `.ade/`, and falls back to a fresh
+   * clone if anything looks inconsistent.
+   */
+  snapshotSync?: SnapshotSyncInput | null;
+  /** Called with delta sync metrics when a pre-warmed snapshot checkout was reused. */
+  onSnapshotSync?: (result: SnapshotDeltaSyncResult) => void;
 };
 
 /** The wait before a partial clone's second try at recording its sign-in helper. */
@@ -351,8 +360,34 @@ export function createProjectScaffoldService({
     const entry = {
       repo: target.repo,
       result: (async (): Promise<CloneProjectResult> => {
-        if (options.reuseExistingCheckout && await isCompleteCheckoutOf(target.rootPath, target.repo, logger)) {
-          return { rootPath: target.rootPath };
+        if (options.reuseExistingCheckout) {
+          if (await isCompleteCheckoutOf(target.rootPath, target.repo, logger)) {
+            if (options.snapshotSync && isAdeCloudComputer()) {
+              const credentialLauncher = cloudAdeLauncherPath(resolveMachineAdeDir());
+              await recordCloudCredentialHelper(target.rootPath, credentialLauncher);
+              const delta = await syncSnapshotCheckout(target.rootPath, {
+                snapshotCommit: options.snapshotSync.commitSha ?? null,
+                snapshotLockfileHash: options.snapshotSync.lockfileFingerprint ?? null,
+                logger,
+              });
+              if (delta.ok) {
+                initializeOrRepairAdeProject(target.rootPath, { logger, mode: "shared" });
+                await warmLocalDatabase(target.rootPath, "project_scaffold.snapshot_local_db_warm_failed");
+                options.onSnapshotSync?.(delta);
+                return { rootPath: target.rootPath };
+              }
+              logger.warn("project_scaffold.snapshot_reuse_fallback_to_clone", {
+                rootPath: target.rootPath,
+                error: delta.error ?? "unknown",
+              });
+              fs.rmSync(target.rootPath, { recursive: true, force: true });
+            } else {
+              return { rootPath: target.rootPath };
+            }
+          } else if (options.snapshotSync && isAdeCloudComputer() && fs.existsSync(target.rootPath)) {
+            logger.warn("project_scaffold.snapshot_incomplete_fallback_to_clone", { rootPath: target.rootPath });
+            fs.rmSync(target.rootPath, { recursive: true, force: true });
+          }
         }
         return await wrapClone(async () => {
           await options.beforeClone?.();

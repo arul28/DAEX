@@ -201,6 +201,12 @@ export function createComputerProvider(env: CloudEnv, fetcher: typeof fetch = fe
     },
     billing: () => L().billing(),
     hasTemplate: (name) => L().hasTemplate(name),
+    getTemplate: (name) => L().getTemplate(name),
+    async snapshotInstance(id, input) {
+      await refuse("backup")(id);
+      return L().snapshotInstance(id, input);
+    },
+    deleteTemplate: (name) => L().deleteTemplate(name),
     async instanceHealth(id) {
       if (await macOf(id)) return null;
       return L().instanceHealth(id);

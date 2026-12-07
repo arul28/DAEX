@@ -42,6 +42,19 @@ export type CreateComputerExtras = {
    * (`CLOUD_BOT_METADATA` is dropped from it).
    */
   bot?: { botId: string; projectOrigin: string | null };
+  /**
+   * Server-resolved per-repo snapshot for this launch (`repoSnapshots.ts`).
+   * Strictly resolved server-side by authenticated `userId` — NEVER supplied by a client.
+   * `snapshotName` is passed to the provider, while `baseTemplateVersion` (`ade@N`) is
+   * stored on `cloud_computers.template_version` so update/rollback logic stays intact.
+   */
+  repoSnapshot?: {
+    id: string;
+    snapshotName: string;
+    baseTemplateVersion: string;
+    diskGb: number;
+    region: string | null;
+  };
 };
 
 export const createInProgress = () => fail("create_in_progress", "DAEX Cloud is still making this computer. Try again in a moment.", 409);

@@ -7,13 +7,16 @@
  * (`projectScaffoldService.ts`).
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { CLOUD_SNAPSHOT_ENV, SNAPSHOT_LOCKFILE_NAMES } from "../../../../../account-directory/src/cloud/contract";
 import type { LaneEnvInitConfig } from "../../../shared/types/config";
 import { gitCommandError, resolveGitExecutable, runGit } from "../git/git";
 import { GIT_HEADLESS_PROMPT_ENV, GIT_NO_LAZY_FETCH_ENV } from "../git/gitReadEnv";
 import { runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
+import { pathKey, pathsEqual } from "../shared/pathCompare";
 import { terminateProcessTree } from "../shared/processExecution";
 import type { Logger } from "../logging/logger";
 import { redactGitOutput } from "../../utils/redaction";
@@ -145,6 +148,47 @@ async function writeLocalConfig(git: LeanGit, args: string[]): Promise<boolean> 
  * (`isCompleteCheckoutOf`). Any failure falls back to a full checkout (the
  * old way). An empty repository has nothing to check out.
  */
+/**
+ * Builds a fresh lean primary index for `HEAD` aside at `index.daex-lean`, marks
+ * non-`isLeanPrimaryPath` entries skip-worktree, prefetches and checks out the kept
+ * entries, refreshes stats, runs optional `beforeRename` (e.g. writing `daex.leanPrimary`),
+ * and atomically renames the index into place.
+ */
+async function rebuildLeanPrimaryIndex(
+  git: LeanGit,
+  gitDir: string,
+  logger: Pick<Logger, "warn">,
+  options: { checkoutTimeoutMs: number; beforeRename?: () => Promise<void> },
+): Promise<{ kept: IndexEntry[]; skipped: string[] }> {
+  const leanIndex = path.join(gitDir, "index.daex-lean");
+  const indexEnv = { GIT_INDEX_FILE: leanIndex };
+  fs.rmSync(leanIndex, { force: true });
+  try {
+    const read = await git(["read-tree", "HEAD"], { env: indexEnv });
+    if (read.exitCode !== 0) throw new Error(`read-tree: ${read.stderr.trim()}`);
+    const listed = await git(["ls-files", "-z", "-s"], { env: indexEnv });
+    if (listed.exitCode !== 0) throw new Error(`ls-files: ${listed.stderr.trim()}`);
+    const entries = parseIndexEntries(listed.stdout, false);
+    const kept = entries.filter((entry) => isLeanPrimaryPath(entry.file));
+    const skipped = entries.filter((entry) => !isLeanPrimaryPath(entry.file)).map((entry) => entry.file);
+    if (skipped.length) {
+      const marked = await git(["update-index", "-z", "--skip-worktree", "--stdin"], { env: indexEnv, stdin: `${skipped.join("\0")}\0` });
+      if (marked.exitCode !== 0) throw new Error(`update-index: ${marked.stderr.trim()}`);
+    }
+    await prefetchMissingBlobs(git, kept.flatMap((entry) => (entry.blob ? [entry.blob] : [])), logger);
+    // Skip-worktree entries are left alone: only the kept files are written.
+    const written = await git(["checkout-index", "--all", "--force"], { env: indexEnv, timeoutMs: options.checkoutTimeoutMs });
+    if (written.exitCode !== 0) throw new Error(`checkout-index: ${written.stderr.trim()}`);
+    await git(["update-index", "-q", "--refresh"], { env: indexEnv });
+    await options.beforeRename?.();
+    fs.renameSync(leanIndex, path.join(gitDir, "index"));
+    return { kept, skipped };
+  } catch (error) {
+    fs.rmSync(leanIndex, { force: true });
+    throw error;
+  }
+}
+
 export async function finishLeanClone(rootPath: string, authEnv: NodeJS.ProcessEnv, logger: Pick<Logger, "info" | "warn">): Promise<void> {
   const git = leanGitIn(rootPath, authEnv);
   // `--unset-all` of a key that isn't there exits 5: only a refspec that stayed single-branch matters.
@@ -160,27 +204,12 @@ export async function finishLeanClone(rootPath: string, authEnv: NodeJS.ProcessE
     if (head.exitCode === 1 && !head.stderr.trim()) return;
     if (head.exitCode !== 0) throw new Error(`rev-parse HEAD: ${head.stderr.trim()}`);
     if (!gitDir) throw new Error("no git folder");
-    const leanIndex = path.join(gitDir, "index.daex-lean");
-    const indexEnv = { GIT_INDEX_FILE: leanIndex };
-    fs.rmSync(leanIndex, { force: true });
-    const read = await git(["read-tree", "HEAD"], { env: indexEnv });
-    if (read.exitCode !== 0) throw new Error(`read-tree: ${read.stderr.trim()}`);
-    const listed = await git(["ls-files", "-z", "-s"], { env: indexEnv });
-    if (listed.exitCode !== 0) throw new Error(`ls-files: ${listed.stderr.trim()}`);
-    const entries = parseIndexEntries(listed.stdout, false);
-    const kept = entries.filter((entry) => isLeanPrimaryPath(entry.file));
-    const skipped = entries.filter((entry) => !isLeanPrimaryPath(entry.file)).map((entry) => entry.file);
-    if (skipped.length) {
-      const marked = await git(["update-index", "-z", "--skip-worktree", "--stdin"], { env: indexEnv, stdin: `${skipped.join("\0")}\0` });
-      if (marked.exitCode !== 0) throw new Error(`update-index: ${marked.stderr.trim()}`);
-    }
-    await prefetchMissingBlobs(git, kept.flatMap((entry) => (entry.blob ? [entry.blob] : [])), logger);
-    // Skip-worktree entries are left alone: only the kept files are written.
-    const written = await git(["checkout-index", "--all", "--force"], { env: indexEnv, timeoutMs: 5 * 60_000 });
-    if (written.exitCode !== 0) throw new Error(`checkout-index: ${written.stderr.trim()}`);
-    await git(["update-index", "-q", "--refresh"], { env: indexEnv });
-    if (!await writeLocalConfig(git, [LEAN_PRIMARY_KEY, "true"])) throw new Error("the lean folder's mark wasn't written");
-    fs.renameSync(leanIndex, path.join(gitDir, "index"));
+    const { kept, skipped } = await rebuildLeanPrimaryIndex(git, gitDir, logger, {
+      checkoutTimeoutMs: 5 * 60_000,
+      beforeRename: async () => {
+        if (!await writeLocalConfig(git, [LEAN_PRIMARY_KEY, "true"])) throw new Error("the lean folder's mark wasn't written");
+      },
+    });
     logger.info("project_scaffold.lean_primary", { outcome: "done", kept: kept.length, skipped: skipped.length, ms: Date.now() - startedAt });
   } catch (error) {
     logger.warn("project_scaffold.lean_primary", { outcome: "full_checkout", error: redactGitOutput(error instanceof Error ? error.message : String(error)).slice(0, 300) });
@@ -549,4 +578,320 @@ export function startPartialCloneBackfill(rootPath: string, logger: Pick<Logger,
     if (outcome === "done") logger.info("project_scaffold.history_fill", fields);
     else logger.warn("project_scaffold.history_fill", fields);
   })();
+}
+
+/* ---- Snapshot-Born Delta Catch-Up & node_modules Seeding ---- */
+
+export type SnapshotSyncInput = {
+  commitSha?: string | null;
+  lockfileFingerprint?: string | null;
+};
+
+/** Reads snapshot-born metadata injected by the server via `CLOUD_SNAPSHOT_ENV`, or null on non-snapshot boots. */
+export function readCloudSnapshotEnv(env: NodeJS.ProcessEnv = process.env): SnapshotSyncInput | null {
+  if (env[CLOUD_SNAPSHOT_ENV.used] !== "1") return null;
+  return {
+    commitSha: env[CLOUD_SNAPSHOT_ENV.commitSha]?.trim() || null,
+    lockfileFingerprint: env[CLOUD_SNAPSHOT_ENV.lockfileFingerprint]?.trim() || null,
+  };
+}
+
+/**
+ * Computes the exact SHA-256 lockfile fingerprint used by `repoSnapshotScrub.ts`.
+ * Returns `null` when none of the tracked lockfiles exist at the repository root.
+ */
+export function computeRepoLockfileFingerprint(rootPath: string): string | null {
+  let combined = "";
+  for (const name of SNAPSHOT_LOCKFILE_NAMES) {
+    const filePath = path.join(rootPath, name);
+    try {
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile()) continue;
+      const hash = crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+      combined += `${name}:${hash};`;
+    } catch {
+      continue;
+    }
+  }
+  if (!combined) return null;
+  return crypto.createHash("sha256").update(combined, "utf8").digest("hex");
+}
+
+export type SnapshotDeltaSyncResult = {
+  ok: boolean;
+  defaultBranch: string | null;
+  commitSha: string | null;
+  lockfileFingerprint: string | null;
+  commitsBehind: number;
+  lockfileChanged: boolean;
+  leanPrimary: boolean;
+  error?: string;
+};
+
+/**
+ * Fast-forwards a snapshot-born primary checkout onto `origin/<default>` while
+ * keeping `node_modules/` untouched. Supports both Lane 3's lean primary layout
+ * (`daex.leanPrimary = true`) and full checkouts.
+ *
+ * Returns `ok: false` if the repo/index is inconsistent or fetch fails so the
+ * caller can safely remove the folder and fall back to a clean clone.
+ */
+export async function syncSnapshotCheckout(
+  rootPath: string,
+  options: {
+    snapshotCommit?: string | null;
+    snapshotLockfileHash?: string | null;
+    authEnv?: NodeJS.ProcessEnv;
+    logger: Pick<Logger, "info" | "warn">;
+  },
+): Promise<SnapshotDeltaSyncResult> {
+  const { logger, authEnv, snapshotCommit, snapshotLockfileHash } = options;
+  const git = leanGitIn(rootPath, authEnv);
+  const startedAt = Date.now();
+  const fail = (error: string): SnapshotDeltaSyncResult => ({
+    ok: false,
+    defaultBranch: null,
+    commitSha: null,
+    lockfileFingerprint: null,
+    commitsBehind: 0,
+    lockfileChanged: false,
+    leanPrimary: false,
+    error,
+  });
+
+  const gitDir = resolveGitMetadataDirectory(rootPath);
+  if (!gitDir) return fail("missing git metadata directory");
+
+  // Resolve default branch from origin/HEAD, falling back to current branch then `main`.
+  let defaultBranch = "";
+  const originHead = await git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], { timeoutMs: 10_000 });
+  if (originHead.exitCode === 0) {
+    defaultBranch = originHead.stdout.trim().replace(/^origin\//, "");
+  }
+  if (!defaultBranch) {
+    const headRef = await git(["rev-parse", "--abbrev-ref", "HEAD"], { timeoutMs: 10_000 });
+    if (headRef.exitCode === 0 && headRef.stdout.trim() && headRef.stdout.trim() !== "HEAD") {
+      defaultBranch = headRef.stdout.trim();
+    }
+  }
+  if (!defaultBranch) defaultBranch = "main";
+
+  // Single-ref delta fetch against origin/<default>.
+  const runFetch = async (args: string[]) => (authEnv && Object.keys(authEnv).length > 0
+    ? await git(args, { timeoutMs: 120_000 })
+    : await runGitWithGithubAuthFallback(args, { cwd: rootPath, timeoutMs: 120_000 })
+      .catch((error: unknown) => ({ exitCode: 1, stdout: "", stderr: error instanceof Error ? error.message : String(error) })));
+
+  let fetched = await runFetch(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin", `+refs/heads/${defaultBranch}:refs/remotes/origin/${defaultBranch}`]);
+  if (fetched.exitCode !== 0 && /couldn't find remote ref/i.test(String(fetched.stderr ?? ""))) {
+    // Default branch may have been renamed upstream: prune stale refs and re-resolve origin/HEAD.
+    const oldBranch = defaultBranch;
+    fetched = await runFetch(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--prune", "origin"]);
+    if (fetched.exitCode === 0) {
+      const setHead = await runFetch(["remote", "set-head", "origin", "-a"]);
+      const refreshedHead = setHead.exitCode === 0
+        ? await git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], { timeoutMs: 10_000 })
+        : null;
+      const nextBranch = refreshedHead && refreshedHead.exitCode === 0
+        ? refreshedHead.stdout.trim().replace(/^origin\//, "")
+        : "";
+      if (!nextBranch || nextBranch === oldBranch) {
+        return fail(`remote default branch "${oldBranch}" no longer exists`);
+      }
+      defaultBranch = nextBranch;
+    }
+  }
+  if (fetched.exitCode !== 0) {
+    const err = redactGitOutput(String(fetched.stderr ?? "")).slice(-240) || `exit ${fetched.exitCode}`;
+    logger.warn("project_scaffold.snapshot_delta_fetch_failed", { rootPath, defaultBranch, error: err });
+    return fail(`fetch failed: ${err}`);
+  }
+
+  const targetRef = await git(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${defaultBranch}^{commit}`], { timeoutMs: 10_000 });
+  if (targetRef.exitCode !== 0) {
+    return fail(`origin/${defaultBranch} missing after fetch`);
+  }
+  const targetSha = targetRef.stdout.trim();
+
+  const lean = await isLeanPrimary(git);
+  if (lean) {
+    // Capture previously checked-out top-level paths so deleted files don't linger untracked.
+    const prevListed = await git(["ls-files", "-z", "-s", "-v"]);
+    const prevKept = prevListed.exitCode === 0
+      ? new Set(parseIndexEntries(prevListed.stdout, true).filter((entry) => !entry.skipWorktree).map((entry) => entry.file))
+      : new Set<string>();
+
+    const updateBranch = await git(["update-ref", `refs/heads/${defaultBranch}`, targetSha]);
+    const pointHead = await git(["symbolic-ref", "HEAD", `refs/heads/${defaultBranch}`]);
+    if (updateBranch.exitCode !== 0 || pointHead.exitCode !== 0) {
+      return fail("failed to advance HEAD on lean primary");
+    }
+
+    try {
+      const { kept } = await rebuildLeanPrimaryIndex(git, gitDir, logger, { checkoutTimeoutMs: 2 * 60_000 });
+      const keptSet = new Set(kept.map((entry) => entry.file));
+      // Remove top-level tracked files that were deleted upstream (never touching node_modules).
+      for (const oldFile of prevKept) {
+        if (!keptSet.has(oldFile) && oldFile !== "node_modules" && !oldFile.startsWith("node_modules/")) {
+          fs.rmSync(path.join(rootPath, oldFile), { force: true });
+        }
+      }
+    } catch (error) {
+      const msg = redactGitOutput(error instanceof Error ? error.message : String(error)).slice(0, 240);
+      logger.warn("project_scaffold.snapshot_delta_lean_failed", { rootPath, error: msg });
+      return fail(msg);
+    }
+  } else {
+    // Full checkout: advance branch and reset working tree (`reset --hard` keeps untracked `node_modules`).
+    const checkout = await git(["checkout", "--quiet", "-B", defaultBranch, `origin/${defaultBranch}`], { timeoutMs: 2 * 60_000 });
+    if (checkout.exitCode !== 0) {
+      return fail(`checkout failed: ${redactGitOutput(checkout.stderr.trim()).slice(-200)}`);
+    }
+    const reset = await git(["reset", "--quiet", "--hard", `origin/${defaultBranch}`], { timeoutMs: 2 * 60_000 });
+    if (reset.exitCode !== 0) {
+      return fail(`reset failed: ${redactGitOutput(reset.stderr.trim()).slice(-200)}`);
+    }
+  }
+
+  // Count commits behind the snapshot's baked SHA (if provided).
+  let commitsBehind = 0;
+  const baseSha = snapshotCommit?.trim() || "";
+  if (/^[0-9a-f]{7,40}$/i.test(baseSha) && baseSha.toLowerCase() !== targetSha.toLowerCase()) {
+    const count = await git(["rev-list", "--count", `${baseSha}..${targetSha}`], { timeoutMs: 10_000 });
+    if (count.exitCode === 0) {
+      const parsed = Number.parseInt(count.stdout.trim(), 10);
+      commitsBehind = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+    } else {
+      // Snapshot commit no longer in history (force push / shallow mismatch): treat as drifted.
+      commitsBehind = 999;
+    }
+  }
+
+  const lockfileFingerprint = computeRepoLockfileFingerprint(rootPath);
+  const baseLock = snapshotLockfileHash?.trim() || null;
+  const lockfileChanged = Boolean(baseLock ? lockfileFingerprint !== baseLock : lockfileFingerprint !== null);
+
+  logger.info("project_scaffold.snapshot_delta_synced", {
+    rootPath,
+    defaultBranch,
+    lean,
+    commitsBehind,
+    lockfileChanged,
+    ms: Date.now() - startedAt,
+  });
+
+  return {
+    ok: true,
+    defaultBranch,
+    commitSha: targetSha,
+    lockfileFingerprint,
+    commitsBehind,
+    lockfileChanged,
+    leanPrimary: lean,
+  };
+}
+
+const seededSnapshotWorktrees = new Set<string>();
+
+/** True if `seedWorktreeNodeModulesFromSnapshot` already moved a warm snapshot's `node_modules` into `worktreePath`. */
+export function wasWorktreeSeededFromSnapshot(worktreePath: string): boolean {
+  return seededSnapshotWorktrees.has(pathKey(path.resolve(worktreePath)));
+}
+
+/**
+ * Moves a warm snapshot's harvested `<primaryRoot>/node_modules` into the lane
+ * worktree in O(1) when the worktree doesn't have its own `node_modules` yet.
+ * Returns true if `node_modules` was seeded into `worktreePath`.
+ */
+export function seedWorktreeNodeModulesFromSnapshot(
+  primaryRoot: string,
+  worktreePath: string,
+  logger?: Pick<Logger, "info" | "warn">,
+): boolean {
+  const source = path.join(primaryRoot, "node_modules");
+  const dest = path.join(worktreePath, "node_modules");
+  if (pathsEqual(source, dest)) return false;
+  try {
+    if (!fs.existsSync(source) || !fs.statSync(source).isDirectory()) return false;
+    if (fs.existsSync(dest)) return false;
+    fs.renameSync(source, dest);
+    seededSnapshotWorktrees.add(pathKey(path.resolve(worktreePath)));
+    logger?.info("lane_env_init.snapshot_node_modules_seeded", { primaryRoot, worktreePath });
+    return true;
+  } catch (error) {
+    logger?.warn("lane_env_init.snapshot_node_modules_seed_failed", {
+      primaryRoot,
+      worktreePath,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return false;
+  }
+}
+
+/**
+ * Whether it is safe to skip a root JS package-manager install when root `node_modules`
+ * was seeded from a warm snapshot with a byte-identical lockfile.
+ *
+ * Returns `false` for workspace monorepos (`pnpm-workspace.yaml` or `package.json#workspaces`)
+ * and repos declaring root `postinstall`/`prepare` lifecycle scripts, because the snapshot
+ * harvests only root `node_modules` (not nested workspace `packages/*\/node_modules` or
+ * generated lifecycle artifacts). Those repos still benefit from seeded root `node_modules`
+ * and warm `/home/node/.npm/_cacache`.
+ */
+export function canSkipJsInstallForWarmSnapshot(worktreePath: string): boolean {
+  if (fs.existsSync(path.join(worktreePath, "pnpm-workspace.yaml"))) return false;
+  try {
+    const pkgPath = path.join(worktreePath, "package.json");
+    if (!fs.existsSync(pkgPath)) return true;
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
+      workspaces?: unknown;
+      scripts?: Record<string, unknown>;
+    };
+    if (pkg.workspaces != null) return false;
+    const scripts = pkg.scripts && typeof pkg.scripts === "object" ? pkg.scripts : null;
+    if (scripts) {
+      for (const key of ["preinstall", "install", "postinstall", "prepare"] as const) {
+        const val = scripts[key];
+        if (typeof val === "string" && val.trim().length > 0) return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const PURE_JS_INSTALL_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
+const PURE_JS_INSTALL_SUBCOMMANDS = new Set(["install", "i", "ci"]);
+const SAFE_JS_INSTALL_FLAGS = new Set([
+  "--prefer-offline",
+  "--offline",
+  "--frozen-lockfile",
+  "--no-audit",
+  "--no-fund",
+  "--ignore-scripts",
+  "--silent",
+  "--quiet",
+  "-s",
+  "-q",
+]);
+
+/**
+ * True when `command` is a plain JS package-manager install (`npm ci`, `npm install`,
+ * `pnpm install`, `yarn`, `yarn install`, `bun install`, with optional safe flags)
+ * that can be skipped when `node_modules` was just seeded from a warm snapshot whose
+ * lockfile fingerprint still matches byte-for-byte.
+ */
+export function isPureJsInstallCommand(command: readonly string[]): boolean {
+  if (command.length === 0) return false;
+  const bin = path.basename(command[0]!.trim()).toLowerCase().replace(/\.(?:cmd|exe|bat)$/, "");
+  if (!PURE_JS_INSTALL_MANAGERS.has(bin)) return false;
+  const rest = command.slice(1).map((arg) => arg.trim()).filter(Boolean);
+  if (rest.length === 0) return bin === "yarn";
+  const first = rest[0]!;
+  if (first.startsWith("-")) {
+    return bin === "yarn" && rest.every((arg) => SAFE_JS_INSTALL_FLAGS.has(arg));
+  }
+  if (!PURE_JS_INSTALL_SUBCOMMANDS.has(first)) return false;
+  return rest.slice(1).every((arg) => SAFE_JS_INSTALL_FLAGS.has(arg));
 }

@@ -84,6 +84,15 @@ export const pageCursorOf = (updatedAt: number, id: string, machineKey: string):
 /** A lowercase 8-4-4-4-12 UUID: a launch, a lane on a launch, a delete job. Callers lowercase first. */
 export const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+/** `github.com/owner/repo` from any spelling a git remote has, or null for anything that isn't GitHub. */
+export function githubOriginOf(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const text = raw.trim().replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/i, "");
+  const match = /^(?:(?:https?|ssh|git):\/\/(?:[^@/]+@)?|git@)?github\.com[:/]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/i.exec(text);
+  if (!match || match[1] === "." || match[1] === ".." || match[2] === "." || match[2] === "..") return null;
+  return `github.com/${match[1]!.toLowerCase()}/${match[2]!.toLowerCase()}`;
+}
+
 /** Largest request body a `/cloud` route reads. */
 const MAX_BODY_BYTES = 256_000;
 

@@ -1,0 +1,671 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { deleteCloudAccount } from "../src/cloud/accountDeletion";
+import {
+  CLOUD_PATHS,
+  CLOUD_SNAPSHOT_ENV,
+  shouldShowFirstLaunchSnapshotNotice,
+  type CloudInstance,
+  type CloudLaunchRecord,
+  type CloudRepoSnapshotList,
+} from "../src/cloud/contract";
+import { runCloudJobs, type CloudJobDeps } from "../src/cloud/jobs";
+import { createCloudProvider, type CloudSnapshotTemplate } from "../src/cloud/provider";
+import {
+  SNAPSHOT_MAX_PER_ACCOUNT,
+  SNAPSHOT_STALE_MS,
+  enqueueRepoSnapshotBuild,
+  sweepRepoSnapshots,
+} from "../src/cloud/repoSnapshots";
+import {
+  SNAPSHOT_GATE_OK_MARKER,
+  SNAPSHOT_HOLD_MARKER,
+  buildSnapshotScrubScript,
+  parseSnapshotScrubResult,
+} from "../src/cloud/repoSnapshotScrub";
+import { handleCloudRequest } from "../src/cloud/routes";
+import { applyCloudPlanChange, type CloudEnv } from "../src/cloud/store";
+import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
+import { sqliteD1 } from "./sqliteD1";
+
+const NOW = Date.UTC(2026, 11, 1, 12, 0, 0);
+const OWNER_A = "user_snap_a";
+const OWNER_B = "user_snap_b";
+const DAY_MS = 24 * 60 * 60 * 1000;
+const REAL_FETCH = globalThis.fetch;
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  vi.unstubAllGlobals();
+  for (const dir of tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+type FakeA37State = {
+  creates: Array<Record<string, unknown>>;
+  forks: Array<{ sourceId: string; id: string }>;
+  execs: Array<{ id: string; command: string }>;
+  snapshots: Array<{ id: string; name: string; description?: string }>;
+  deletedInstances: string[];
+  deletedTemplates: string[];
+  templates: Map<string, { name: string; status: string; revision: number; snapshotId: string; sizeBytes: number }>;
+  instances: Map<string, CloudInstance>;
+  nextId: number;
+  failTemplateCreateOnce?: string;
+  execResult?: { exit_code: number; stdout: string; stderr: string };
+};
+
+function installFakeAgent37Fetch(state: FakeA37State): void {
+  const jsonRes = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+  const mkInstance = (id: string, input: Partial<CloudInstance> = {}): CloudInstance => ({
+    id,
+    name: input.name ?? id,
+    status: input.status ?? "running",
+    type: input.type ?? "default",
+    region: input.region ?? "us-west",
+    resources: input.resources ?? { cpu: 2, memory: 4, disk: 8 },
+    metadata: input.metadata ?? {},
+    template: input.template ?? "ade@170",
+    created: Math.floor(NOW / 1000),
+    createdAt: new Date(NOW).toISOString(),
+  } as unknown as CloudInstance);
+
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    // Pass local JWKS server through to real fetch.
+    if (url.startsWith("http://127.0.0.1:")) return await REAL_FETCH(input, init);
+    if (!url.startsWith("https://api.agent37.com/v1/") && !url.startsWith("https://sandbox.agent37.app/v1/")) {
+      return jsonRes({ ok: true });
+    }
+    const method = (init?.method ?? "GET").toUpperCase();
+    const parsedUrl = new URL(url);
+    const p = parsedUrl.pathname.replace(/^\/v1/, "");
+    const body = typeof init?.body === "string" && init.body ? JSON.parse(init.body) as Record<string, unknown> : {};
+
+    // POST /instances
+    if (method === "POST" && p === "/instances") {
+      state.creates.push(body);
+      const tpl = String(body.template ?? "ade@170");
+      if (state.failTemplateCreateOnce && tpl === state.failTemplateCreateOnce) {
+        state.failTemplateCreateOnce = undefined;
+        return jsonRes({ error: { code: "not_found", message: "Template not found" } }, 404);
+      }
+      const id = `inst_${++state.nextId}`;
+      const res = (body.resources ?? { cpu: 2, memory: 4, disk: 8 }) as { cpu: number; memory: number; disk: number };
+      const inst = mkInstance(id, {
+        name: String(body.name ?? id),
+        type: (body.type === "vm" ? "vm" : "default"),
+        region: typeof body.region === "string" ? body.region : "us-west",
+        resources: res,
+        metadata: (body.metadata ?? {}) as Record<string, string>,
+        template: tpl,
+      });
+      state.instances.set(id, inst);
+      return jsonRes(inst, 201);
+    }
+
+    // GET /instances
+    if (method === "GET" && p === "/instances") {
+      return jsonRes({ data: [...state.instances.values()] });
+    }
+
+    // Instance-specific routes: /instances/:id[/action]
+    const instMatch = /^\/instances\/([^/]+)(?:\/(.+))?$/.exec(p);
+    if (instMatch) {
+      const id = decodeURIComponent(instMatch[1]!);
+      const sub = instMatch[2] ?? "";
+      if (method === "GET" && !sub) {
+        const inst = state.instances.get(id);
+        return inst ? jsonRes(inst) : jsonRes({ error: { code: "not_found", message: "Not found" } }, 404);
+      }
+      if (method === "DELETE" && !sub) {
+        state.deletedInstances.push(id);
+        state.instances.delete(id);
+        return new Response(null, { status: 204 });
+      }
+      if (method === "POST" && sub === "fork") {
+        const src = state.instances.get(id);
+        if (!src) return jsonRes({ error: { code: "not_found", message: "Not found" } }, 404);
+        const forkId = `fork_${++state.nextId}`;
+        const fork = mkInstance(forkId, {
+          name: String(body.name ?? forkId),
+          type: src.type,
+          region: src.region,
+          resources: src.resources,
+          metadata: (body.metadata ?? {}) as Record<string, string>,
+          template: src.template,
+        });
+        state.instances.set(forkId, fork);
+        state.forks.push({ sourceId: id, id: forkId });
+        return jsonRes(fork, 201);
+      }
+      if (method === "POST" && sub === "exec") {
+        state.execs.push({ id, command: String(body.command ?? "") });
+        return jsonRes(state.execResult ?? {
+          exit_code: 0,
+          stdout: [
+            "scrub: meta sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa lockfile=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb branch=main lean=true",
+            SNAPSHOT_GATE_OK_MARKER,
+          ].join("\n"),
+          stderr: "",
+        });
+      }
+      if (method === "POST" && sub === "snapshot") {
+        const name = String(body.name ?? "");
+        state.snapshots.push({ id, name, description: typeof body.description === "string" ? body.description : undefined });
+        const prev = state.templates.get(name);
+        const revision = (prev?.revision ?? 0) + 1;
+        const entry = { name, status: "saving", revision, snapshotId: `snap_${revision}`, sizeBytes: 2_100_000_000 };
+        state.templates.set(name, entry);
+        return jsonRes({
+          name,
+          status: entry.status,
+          revision: entry.revision,
+          revisions: [{ revision: entry.revision, snapshot_id: entry.snapshotId, size_bytes: entry.sizeBytes, status: entry.status }],
+        }, 201);
+      }
+      if (method === "PATCH" && sub === "metadata") {
+        const inst = state.instances.get(id);
+        if (inst) inst.metadata = { ...inst.metadata, ...((body.metadata ?? body) as Record<string, string>) };
+        return jsonRes({ ok: true });
+      }
+      return jsonRes({ status: "running" });
+    }
+
+    // Template routes: /templates/:name
+    const tplMatch = /^\/templates\/([^/]+)$/.exec(p);
+    if (tplMatch) {
+      const name = decodeURIComponent(tplMatch[1]!);
+      if (method === "GET") {
+        const entry = state.templates.get(name);
+        if (!entry) return jsonRes({ error: { code: "not_found", message: "Not found" } }, 404);
+        return jsonRes({
+          name: entry.name,
+          status: entry.status,
+          revision: entry.revision,
+          revisions: [{ revision: entry.revision, snapshot_id: entry.snapshotId, size_bytes: entry.sizeBytes, status: entry.status }],
+        });
+      }
+      if (method === "DELETE") {
+        state.deletedTemplates.push(name);
+        state.templates.delete(name);
+        return new Response(null, { status: 204 });
+      }
+    }
+
+    return jsonRes({ ok: true });
+  });
+}
+
+async function setupHarness() {
+  const { DB, exec, rows } = sqliteD1();
+  const state: FakeA37State = {
+    creates: [],
+    forks: [],
+    execs: [],
+    snapshots: [],
+    deletedInstances: [],
+    deletedTemplates: [],
+    templates: new Map(),
+    instances: new Map(),
+    nextId: 0,
+  };
+  installFakeAgent37Fetch(state);
+  const env = {
+    DB,
+    CLERK_ISSUER: ISSUER,
+    CLERK_JWKS_URL: jwksEndpoint(),
+    CLERK_OAUTH_CLIENT_ID: OAUTH_CLIENT_ID,
+    CLOUD_ENVIRONMENT: "production",
+    AGENT37_API_KEY: "test-key",
+    CLOUD_LAUNCH_JOIN_KEY: "test-launch-join-key",
+    ACTIVITY_RELAY: { fetch: async () => new Response(null, { status: 204 }) },
+    PUSH_RELAY_URL: "https://relay.daex.test",
+    DIRECTORY_AUTH_SECRET: "test-relay-secret",
+  } as unknown as CloudEnv;
+  const provider = createCloudProvider("test-key");
+
+  exec("insert or replace into cloud_settings (key, value, updated_at) values (?, ?, ?)", "template_version", "ade@170", NOW);
+  exec("insert or replace into cloud_settings (key, value, updated_at) values (?, ?, ?)", "github_launch_check_disabled", "1", NOW);
+
+  for (const userId of [OWNER_A, OWNER_B]) {
+    await applyCloudPlanChange(env, userId, {
+      plan: "paid",
+      paidPlan: "pro",
+      periodStart: NOW,
+      periodEnd: NOW + 30 * DAY_MS,
+    }, NOW);
+  }
+
+  const req = async (userId: string, method: string, urlPath: string, body?: unknown) => {
+    const token = await mintToken({ sub: userId });
+    const request = new Request(`https://api.daex.test${urlPath}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    return await handleCloudRequest(request, env);
+  };
+
+  const launchBody = (launchId: string, overrides: Record<string, unknown> = {}) => ({
+    launchId,
+    kind: "lane",
+    sizeId: "small",
+    project: { origin: "github.com/acme/webapp" },
+    lane: { id: "11111111-1111-4111-8111-111111111111", name: "fix-login" },
+    ...overrides,
+  });
+
+  const jobDeps: CloudJobDeps = {
+    provider,
+    createComputer: async () => { throw new Error("unused"); },
+  };
+
+  return { DB, exec, rows, state, provider, env, req, launchBody, jobDeps };
+}
+
+describe("Agent37 per-repo cloud snapshots", () => {
+  it("enforces strict cross-account isolation and ignores client-supplied template names", async () => {
+    const h = await setupHarness();
+    const snapIdA = "aaaa1111-1111-4111-8111-111111111111";
+    const snapNameA = "ade-rs-aaaaaaaaaaaaaaaaaaaaaaaa";
+    h.exec(
+      `insert into cloud_repo_snapshots (
+        id, user_id, repo_key, setup_fingerprint, instance_type, region, channel,
+        snapshot_name, revision, base_template_version, commit_sha, lockfile_fingerprint,
+        disk_gb, size_bytes, status, last_used_at, created_at, updated_at
+      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      snapIdA,
+      OWNER_A,
+      "github.com/acme/webapp",
+      "",
+      "default",
+      "us-west",
+      "stable",
+      snapNameA,
+      1,
+      "ade@170",
+      "1111111111111111111111111111111111111111",
+      "2222222222222222222222222222222222222222222222222222222222222222",
+      12,
+      2_000_000_000,
+      "ready",
+      NOW,
+      NOW,
+      NOW,
+    );
+
+    // Account B launches the exact same repo AND tries to smuggle Account A's snapshot template name.
+    const resB = await h.req(OWNER_B, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222201", {
+      template: snapNameA,
+      snapshotName: snapNameA,
+    }));
+    expect(resB.status).toBe(201);
+    const bodyB = await resB.json() as CloudLaunchRecord;
+    expect(h.state.creates).toHaveLength(1);
+    expect(h.state.creates[0]!.template).toBe("ade@170");
+    expect((h.state.creates[0]!.env as Record<string, string> | undefined)?.[CLOUD_SNAPSHOT_ENV.used]).toBeUndefined();
+    expect(bodyB.snapshot).toEqual({ used: false, eligible: true, buildQueued: true });
+    expect(shouldShowFirstLaunchSnapshotNotice(bodyB.snapshot)).toBe(true);
+
+    // Account B cannot list or delete Account A's snapshot.
+    const listB = await h.req(OWNER_B, "GET", CLOUD_PATHS.snapshots);
+    expect(listB.status).toBe(200);
+    expect((await listB.json() as CloudRepoSnapshotList).snapshots).toEqual([]);
+
+    const delB = await h.req(OWNER_B, "DELETE", `${CLOUD_PATHS.snapshots}/${snapIdA}`);
+    expect(delB.status).toBe(404);
+    expect(h.state.deletedTemplates).toEqual([]);
+
+    // Account A lists its own snapshot (opaque ID only — never leaks provider template name).
+    const listA = await h.req(OWNER_A, "GET", CLOUD_PATHS.snapshots);
+    expect(listA.status).toBe(200);
+    const snapsA = (await listA.json() as CloudRepoSnapshotList).snapshots;
+    expect(snapsA).toHaveLength(1);
+    expect(snapsA[0]!.id).toBe(snapIdA);
+    expect(JSON.stringify(snapsA)).not.toContain(snapNameA);
+  });
+
+  it("matches shape-locked snapshots, bumps disk, tracks base_template_version, and falls back to cold ade@N", async () => {
+    const h = await setupHarness();
+    const snapNameA = "ade-rs-bbbbbbbbbbbbbbbbbbbbbbbb";
+    h.exec(
+      `insert into cloud_repo_snapshots (
+        id, user_id, repo_key, setup_fingerprint, instance_type, region, channel,
+        snapshot_name, revision, base_template_version, commit_sha, lockfile_fingerprint,
+        disk_gb, size_bytes, status, last_used_at, created_at, updated_at
+      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      "snap_a_warm",
+      OWNER_A,
+      "github.com/acme/webapp",
+      "",
+      "default",
+      "us-west",
+      "stable",
+      snapNameA,
+      2,
+      "ade@170",
+      "3333333333333333333333333333333333333333",
+      "4444444444444444444444444444444444444444444444444444444444444444",
+      12,
+      1_900_000_000,
+      "ready",
+      NOW - 10_000,
+      NOW - 10_000,
+      NOW - 10_000,
+    );
+
+    // Warm hit: small asks for 8 GB disk, snapshot requires 12 GB (<= small maxDiskGb) -> bumps to 12 GB!
+    const warmRes = await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222202"));
+    expect(warmRes.status).toBe(201);
+    const warmBody = await warmRes.json() as CloudLaunchRecord;
+    expect(h.state.creates[0]!.template).toBe(snapNameA);
+    expect((h.state.creates[0]!.resources as { disk: number }).disk).toBeGreaterThanOrEqual(12);
+    expect((h.state.creates[0]!.env as Record<string, string>)[CLOUD_SNAPSHOT_ENV.used]).toBe("1");
+    expect((h.state.creates[0]!.env as Record<string, string>)[CLOUD_SNAPSHOT_ENV.commitSha]).toBe("3333333333333333333333333333333333333333");
+    expect(warmBody.snapshot).toEqual({ used: true, eligible: true, buildQueued: false });
+    expect(shouldShowFirstLaunchSnapshotNotice(warmBody.snapshot)).toBe(false);
+
+    // cloud_computers.template_version MUST record base ade@170 (not snapNameA) so updates/rollbacks work.
+    const compRow = h.rows("select template_version from cloud_computers where instance_id = ?", warmBody.instanceId)[0];
+    expect(compRow?.template_version).toBe("ade@170");
+
+    // Shape-locking: a `large` VM launch does NOT match the `default` box snapshot.
+    const vmRes = await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222203", { sizeId: "large" }));
+    expect(vmRes.status).toBe(201);
+    const vmBody = await vmRes.json() as CloudLaunchRecord;
+    expect(h.state.creates[1]!.template).toBe("ade@170");
+    expect(vmBody.snapshot).toEqual({ used: false, eligible: true, buildQueued: true });
+
+    // Graceful cold fallback: if Agent 37 returns 404 on the snapshot template, launch still succeeds on ade@170.
+    h.state.failTemplateCreateOnce = snapNameA;
+    const fbRes = await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222204"));
+    expect(fbRes.status).toBe(201);
+    expect(h.state.creates.slice(-2).map((c) => c.template)).toEqual([snapNameA, "ade@170"]);
+    const snapAfter = h.rows("select status from cloud_repo_snapshots where id = ?", "snap_a_warm")[0];
+    expect(snapAfter?.status).toBe("failed");
+  });
+
+  it("runs the background fork->scrub->snapshot pipeline, deletes forks in finally, and aborts on gate failure", async () => {
+    const h = await setupHarness();
+    const launchRes = await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222205"));
+    expect(launchRes.status).toBe(201);
+    const launched = await launchRes.json() as CloudLaunchRecord;
+    const srcId = launched.instanceId!;
+
+    const queued = await enqueueRepoSnapshotBuild(h.env, {
+      userId: OWNER_A,
+      sourceInstanceId: srcId,
+      repoOrigin: "github.com/acme/webapp",
+      instanceType: "default",
+      region: "us-west",
+      channel: "stable",
+      baseTemplateVersion: "ade@170",
+      diskGb: 8,
+      now: NOW,
+    });
+    expect(queued.queued).toBe(true);
+
+    // Drive job steps: fork -> wait_fork -> scrub -> snapshot (deletes fork immediately!) -> poll.
+    let tick = NOW;
+    for (let i = 0; i < 6; i += 1) {
+      if (i === 4) {
+        for (const tpl of h.state.templates.values()) tpl.status = "ready";
+      }
+      await runCloudJobs(h.env, { ...h.jobDeps, clock: () => tick });
+      tick += 60_000;
+    }
+
+    expect(h.state.forks).toHaveLength(1);
+    const forkId = h.state.forks[0]!.id;
+    expect(h.state.deletedInstances).toContain(forkId);
+    expect(h.state.snapshots).toHaveLength(1);
+
+    const readyRow = h.rows("select * from cloud_repo_snapshots where id = ?", queued.snapshotId)[0];
+    expect(readyRow?.status).toBe("ready");
+    expect(readyRow?.revision).toBe(1);
+    expect(readyRow?.commit_sha).toBe("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    expect(readyRow?.size_bytes).toBe(2_100_000_000);
+
+    // Negative gate test on refresh: failed clean-room gate MUST delete fork, NEVER call snapshot,
+    // and preserve the prior ready snapshot's status, revision, base_template_version, and disk_gb!
+    h.state.execResult = { exit_code: 1, stdout: "scrub: GATE FAILED: ~/.ade leaked machine-id", stderr: "" };
+    tick += 2 * 60 * 60_000;
+    const refresh = await enqueueRepoSnapshotBuild(h.env, {
+      userId: OWNER_A,
+      sourceInstanceId: srcId,
+      repoOrigin: "github.com/acme/webapp",
+      instanceType: "default",
+      region: "us-west",
+      channel: "stable",
+      baseTemplateVersion: "ade@171",
+      diskGb: 16,
+      now: tick,
+    });
+    expect(refresh.queued).toBe(true);
+    for (let i = 0; i < 4; i += 1) {
+      await runCloudJobs(h.env, { ...h.jobDeps, clock: () => tick });
+      tick += 60_000;
+    }
+    expect(h.state.forks).toHaveLength(2);
+    expect(h.state.deletedInstances).toContain(h.state.forks[1]!.id);
+    expect(h.state.snapshots).toHaveLength(1);
+    const preserved = h.rows(
+      "select status, revision, base_template_version, disk_gb from cloud_repo_snapshots where id = ?",
+      queued.snapshotId,
+    )[0];
+    expect(preserved?.status).toBe("ready");
+    expect(preserved?.revision).toBe(1);
+    expect(preserved?.base_template_version).toBe("ade@170");
+    expect(preserved?.disk_gb).toBe(8);
+
+    // Account deletion cleans up all snapshots for OWNER_A.
+    await deleteCloudAccount(h.env, OWNER_A);
+    expect(h.state.deletedTemplates).toContain(readyRow?.snapshot_name);
+    expect(h.rows("select id from cloud_repo_snapshots where user_id = ?", OWNER_A)).toEqual([]);
+  });
+
+  it("prunes stale snapshots (>14d), deletes orphan forks, and enforces per-account LRU cap", async () => {
+    const h = await setupHarness();
+    const launchRes = await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222206"));
+    expect(launchRes.status).toBe(201);
+    const srcId = (await launchRes.json() as CloudLaunchRecord).instanceId!;
+
+    for (let i = 0; i < SNAPSHOT_MAX_PER_ACCOUNT; i += 1) {
+      const ts = NOW - (SNAPSHOT_MAX_PER_ACCOUNT - i) * 1_000;
+      h.exec(
+        `insert into cloud_repo_snapshots (
+          id, user_id, repo_key, setup_fingerprint, instance_type, region, channel,
+          snapshot_name, revision, base_template_version, disk_gb, status,
+          last_used_at, created_at, updated_at
+        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `snap_cap_${i}`,
+        OWNER_A,
+        `github.com/acme/repo-${i}`,
+        "default",
+        "default",
+        "us-west",
+        "stable",
+        `ade-rs-cap${String(i).padStart(20, "0")}`,
+        1,
+        "ade@170",
+        8,
+        "ready",
+        ts,
+        ts,
+        ts,
+      );
+    }
+    h.exec(
+      `insert into cloud_repo_snapshots (
+        id, user_id, repo_key, setup_fingerprint, instance_type, region, channel,
+        snapshot_name, revision, base_template_version, disk_gb, status,
+        fork_instance_id, last_used_at, created_at, updated_at
+      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      "snap_stale",
+      OWNER_B,
+      "github.com/acme/old",
+      "default",
+      "default",
+      "us-west",
+      "stable",
+      "ade-rs-stale00000000000000000",
+      1,
+      "ade@170",
+      8,
+      "ready",
+      "fork_orphan_99",
+      NOW - SNAPSHOT_STALE_MS - DAY_MS,
+      NOW - SNAPSHOT_STALE_MS - DAY_MS,
+      NOW - SNAPSHOT_STALE_MS - DAY_MS,
+    );
+
+    const eleventh = await enqueueRepoSnapshotBuild(h.env, {
+      userId: OWNER_A,
+      sourceInstanceId: srcId,
+      repoOrigin: "github.com/acme/repo-new",
+      instanceType: "default",
+      region: "us-west",
+      channel: "stable",
+      baseTemplateVersion: "ade@170",
+      diskGb: 8,
+      now: NOW,
+    });
+    expect(eleventh.queued).toBe(true);
+    let tick = NOW;
+    for (let i = 0; i < 6; i += 1) {
+      if (i === 4) {
+        for (const tpl of h.state.templates.values()) tpl.status = "ready";
+      }
+      await runCloudJobs(h.env, { ...h.jobDeps, clock: () => tick });
+      tick += 60_000;
+    }
+
+    // Sweeps 1 stale (>14d) snapshot + 1 LRU-evicted snapshot queued for deletion, plus 1 orphan fork.
+    const swept = await sweepRepoSnapshots(h.env, h.provider, tick);
+    expect(swept.staleDeleted).toBe(2);
+    expect(swept.forksDeleted).toBe(1);
+    expect(h.state.deletedInstances).toContain("fork_orphan_99");
+    expect(h.state.deletedTemplates).toContain("ade-rs-stale00000000000000000");
+    expect(h.rows("select id from cloud_repo_snapshots where user_id = ? and status <> 'deleting'", OWNER_A)).toHaveLength(SNAPSHOT_MAX_PER_ACCOUNT);
+    expect(h.rows("select id from cloud_repo_snapshots where id = ?", "snap_cap_0")).toEqual([]);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "scrub script removes all planted secrets, harvests lean worktree node_modules, keeps .npm cache, and enforces entrypoint pre-check",
+    () => {
+      const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "daex-scrub-test-")));
+      tempDirs.push(root);
+      const home = path.join(root, "home");
+      const repo = path.join(home, "Projects", "webapp");
+      const entrypoint = path.join(root, "ade-entrypoint.sh");
+      fs.mkdirSync(repo, { recursive: true });
+      fs.mkdirSync(path.join(home, ".ade", "secrets"), { recursive: true });
+      fs.mkdirSync(path.join(home, ".ssh"), { recursive: true });
+      fs.mkdirSync(path.join(home, ".config", "gh"), { recursive: true });
+      fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+      fs.mkdirSync(path.join(home, ".npm", "_cacache", "content-v2"), { recursive: true });
+
+      fs.writeFileSync(path.join(home, ".gitconfig"), "[user]\n\tname = Canary\n\temail = leak@example.com\n");
+      fs.writeFileSync(path.join(home, ".git-credentials"), "https://x-access-token:ghp_SECRET@github.com\n");
+      fs.writeFileSync(path.join(home, ".npmrc"), "//registry.npmjs.org/:_authToken=npm_SECRET\n");
+      fs.writeFileSync(path.join(home, ".ssh", "id_ed25519"), "PRIVATE-KEY-CANARY\n");
+      fs.writeFileSync(path.join(home, ".config", "gh", "hosts.yml"), "oauth_token: gho_SECRET\n");
+      fs.writeFileSync(path.join(home, ".claude", ".credentials.json"), '{"accessToken":"sk-ant-SECRET"}\n');
+      fs.writeFileSync(path.join(home, ".ade", "projects.json"), '{"bad":true}\n');
+      fs.writeFileSync(path.join(home, ".ade", "secrets", "vault.json"), '{"key":"VAULT_SECRET"}\n');
+      fs.writeFileSync(path.join(home, ".npm", "_cacache", "content-v2", "cached-pkg"), "ok-cache\n");
+
+      const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+      git("init", "-q", "-b", "main");
+      git("config", "user.email", "canary@example.com");
+      git("config", "user.name", "Canary");
+      git("config", "commit.gpgsign", "false");
+      fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+      fs.writeFileSync(path.join(repo, "package.json"), '{"name":"webapp"}\n');
+      fs.writeFileSync(path.join(repo, "package-lock.json"), '{"lockfileVersion":3}\n');
+      fs.writeFileSync(path.join(repo, "src", "index.ts"), "export const x = 1;\n");
+      git("add", "-A");
+      git("commit", "-qm", "init");
+      git("remote", "add", "origin", "https://x-access-token:ghp_SECRET@github.com/acme/webapp.git");
+      git("update-ref", "refs/remotes/origin/main", "HEAD");
+      git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+      git("config", "--local", "daex.leanPrimary", "true");
+      git("config", "--local", "credential.https://github.com.helper", "/home/node/.ade/bin/ade git credential");
+      git("checkout", "-q", "-b", "feat/secret-branch");
+      git("checkout", "-q", "main");
+      fs.writeFileSync(path.join(repo, ".env"), "DATABASE_URL=postgres://secret\n");
+      fs.writeFileSync(path.join(repo, ".git", "hooks", "post-checkout"), "#!/bin/sh\necho leaked\n", { mode: 0o755 });
+      fs.mkdirSync(path.join(repo, ".ade", "worktrees", "lane1", "node_modules", "left-pad"), { recursive: true });
+      fs.writeFileSync(path.join(repo, ".ade", "worktrees", "lane1", "package-lock.json"), '{"lockfileVersion":3}\n');
+      fs.writeFileSync(path.join(repo, ".ade", "worktrees", "lane1", "node_modules", "left-pad", "index.js"), "module.exports = 42;\n");
+      fs.writeFileSync(path.join(repo, ".ade", "worktrees", "lane1", "node_modules", "left-pad", ".env"), "SECRET_IN_PKG=leak\n");
+
+      // Pre-check refusal when entrypoint lacks brain.snapshot-hold support (exit 4).
+      fs.writeFileSync(entrypoint, "#!/bin/sh\n# old entrypoint without hold marker\n");
+      const oldScript = buildSnapshotScrubScript({
+        homeDir: home,
+        entrypointPath: entrypoint,
+        gateWaitSeconds: 0,
+        skipSystemLayer: true,
+      });
+      let exitCode = 0;
+      try {
+        execFileSync("/bin/sh", ["-c", oldScript], { encoding: "utf8" });
+      } catch (err: unknown) {
+        exitCode = (err as { status?: number }).status ?? 1;
+      }
+      expect(exitCode).toBe(4);
+
+      fs.writeFileSync(entrypoint, `#!/bin/sh\n# supports ${SNAPSHOT_HOLD_MARKER}\n`);
+      const script = buildSnapshotScrubScript({
+        homeDir: home,
+        entrypointPath: entrypoint,
+        gateWaitSeconds: 0,
+        skipSystemLayer: true,
+      });
+      const stdout = execFileSync("/bin/sh", ["-c", script], { encoding: "utf8" });
+      const parsed = parseSnapshotScrubResult({ exitCode: 0, stdout, stderr: "" });
+      expect(parsed.gateOk).toBe(true);
+      expect(parsed.commitSha).toMatch(/^[0-9a-f]{40}$/);
+      expect(parsed.lockfileFingerprint).toMatch(/^[0-9a-f]{64}$/);
+      expect(parsed.branch).toBe("main");
+      expect(parsed.leanPrimary).toBe(true);
+
+      expect(fs.readdirSync(path.join(home, ".ade"))).toEqual([SNAPSHOT_HOLD_MARKER]);
+      for (const secretPath of [
+        path.join(home, ".gitconfig"),
+        path.join(home, ".git-credentials"),
+        path.join(home, ".npmrc"),
+        path.join(home, ".ssh"),
+        path.join(home, ".config"),
+        path.join(home, ".claude"),
+        path.join(repo, ".env"),
+        path.join(repo, ".ade"),
+        path.join(repo, ".git", "hooks", "post-checkout"),
+      ]) {
+        expect(fs.existsSync(secretPath)).toBe(false);
+      }
+
+      expect(git("remote", "get-url", "origin").trim()).toBe("https://github.com/acme/webapp.git");
+      expect(git("branch", "--list").trim()).toBe("* main");
+      const localCfg = git("config", "--local", "--list");
+      expect(localCfg).not.toContain("credential.");
+      expect(localCfg).not.toContain("user.email");
+      expect(localCfg).toContain("daex.leanprimary=true");
+
+      expect(fs.readFileSync(path.join(repo, "node_modules", "left-pad", "index.js"), "utf8")).toBe("module.exports = 42;\n");
+      expect(fs.existsSync(path.join(repo, "node_modules", "left-pad", ".env"))).toBe(false);
+      expect(fs.readFileSync(path.join(home, ".npm", "_cacache", "content-v2", "cached-pkg"), "utf8")).toBe("ok-cache\n");
+    },
+  );
+});

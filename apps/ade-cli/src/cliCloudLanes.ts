@@ -222,6 +222,32 @@ export function formatCloudBackups(value: unknown): string {
   ].join("\n");
 }
 
+/** `daex cloud snapshots`: account-scoped warm per-repo snapshots. */
+export function formatCloudSnapshots(value: unknown): string {
+  const raw = resultOf(value);
+  const snapshots = rows(isRecord(raw) ? raw.snapshots : null);
+  if (!snapshots.length) return `${BRAND.CLOUD_NAME} has no warm repo snapshots saved yet. Your first cloud launch in a repo saves one for free.`;
+  const formatSize = (bytes: unknown): string => {
+    const num = typeof bytes === "number" && Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+    if (!num) return "";
+    if (num >= 1024 ** 3) return `${(num / 1024 ** 3).toFixed(1)} GB`;
+    if (num >= 1024 ** 2) return `${Math.round(num / 1024 ** 2)} MB`;
+    return `${Math.round(num / 1024)} KB`;
+  };
+  return [
+    ...table(snapshots.map((snap) => [
+      str(snap.repoOrigin).replace(/^github\.com\//i, ""),
+      str(snap.status),
+      `rev ${Number(snap.revision ?? 1)}`,
+      [str(snap.instanceType), str(snap.region)].filter(Boolean).join(" · "),
+      formatSize(snap.sizeBytes),
+      snap.lastUsedAt != null ? `used ${day(snap.lastUsedAt)}` : `saved ${day(snap.createdAt)}`,
+      str(snap.id),
+    ])),
+    "Delete one: daex cloud snapshots delete <snapshot id>",
+  ].join("\n");
+}
+
 /** `ade cloud jobs`: launches, moves and copies the server runs. */
 export function formatCloudJobs(value: unknown): string {
   const raw = resultOf(value);

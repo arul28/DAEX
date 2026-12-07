@@ -123,7 +123,7 @@ export function channelTemplate(targets: CloudUpdateTargets, channel: CloudUpdat
  * ade@53 (v1.2.130 betas). Stable sat on ade@17 (v1.2.129) until then, and a
  * computer made from that never joins its launch.
  */
-const LAUNCH_BOOT_MIN_BUILD = 53;
+export const LAUNCH_BOOT_MIN_BUILD = 53;
 
 function templateBuild(template: string | null): number | null {
   const match = template ? /@(\d+)$/.exec(template.trim()) : null;

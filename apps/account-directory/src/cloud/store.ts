@@ -45,6 +45,8 @@ export type CloudEnv = CallerTokenEnv & CloudEmailEnv & {
   AGENT37_WEBHOOK_SECRET?: string;
   /** `1`: ADE Cloud makes no new computers or launches (the owner's kill switch); existing computers keep working. */
   CLOUD_CREATES_PAUSED?: string;
+  /** `1`: disables automatic per-repo snapshot building and snapshot-born creates (`repoSnapshots.ts`). */
+  CLOUD_REPO_SNAPSHOTS_DISABLED?: string;
   /** Secret. The bearer of the owner's block and unblock routes (`safety.ts`). Unset: those routes answer 503. */
   CLOUD_OWNER_TOKEN?: string;
   /** Secret. NoMac's account key (`nmk_…`) for the ADE Cloud iPhone (`phoneNomac.ts`). Unset: the phone answers `off`. */

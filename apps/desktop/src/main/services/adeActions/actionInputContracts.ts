@@ -476,6 +476,16 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       input: "object { laneId: string, machineKey?: string }",
       example: "daex cloud backups forget <lane id>",
     },
+    snapshots_list: {
+      description: "The account's warm per-repo snapshots for DAEX Cloud (used to start future launches in those repos much faster, stored for free). No wake.",
+      input: "no input",
+      example: "daex cloud snapshots --text",
+    },
+    snapshot_delete: {
+      description: "Delete one warm per-repo snapshot from this account. Running computers stay unaffected; the next cold launch in that repo will build a fresh snapshot automatically. Asks the person first, as a delete.",
+      input: "object { snapshotId: string }",
+      example: "daex cloud snapshots delete <snapshot id>",
+    },
     jobs_list: {
       description: "What DAEX's server runs now for the account: lane launches, computer moves and copies, each with its id and state. unread lists the parts DAEX couldn't read.",
       input: "no input",
