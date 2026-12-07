@@ -111,6 +111,28 @@ function safeRealpathSync(p: string): string {
   }
 }
 
+/**
+ * Resolve symlinks along `targetPath`, falling back to the nearest existing
+ * ancestor when the final leaf does not exist yet so dangling symlinks through
+ * an outside alias into `sourceRoot` are still detected.
+ */
+function resolveRealpathOrNearestAncestor(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  const missingTail: string[] = [];
+  let cursor = abs;
+  while (true) {
+    try {
+      const realBase = fs.realpathSync.native(cursor);
+      return missingTail.length === 0 ? realBase : path.join(realBase, ...missingTail.reverse());
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return abs;
+      missingTail.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
 async function runPool<T>(
   items: T[],
   concurrency: number,
@@ -254,7 +276,7 @@ export async function scanDepTreeSafety(dirPath: string, sourceRoot: string): Pr
               return;
             }
             if (path.isAbsolute(linkTarget)) {
-              const targetReal = safeRealpathSync(linkTarget);
+              const targetReal = resolveRealpathOrNearestAncestor(linkTarget);
               if (
                 pathIsInsideRoot(linkTarget, absSource) ||
                 pathIsInsideRoot(linkTarget, realSource) ||
@@ -271,11 +293,16 @@ export async function scanDepTreeSafety(dirPath: string, sourceRoot: string): Pr
               }
             } else {
               const resolvedTarget = path.resolve(dir, linkTarget);
+              const resolvedReal = resolveRealpathOrNearestAncestor(resolvedTarget);
               const staysInDepDir =
-                pathIsInsideRoot(resolvedTarget, absDir) || pathIsInsideRoot(resolvedTarget, realDir);
+                (pathIsInsideRoot(resolvedTarget, absDir) || pathIsInsideRoot(resolvedTarget, realDir)) &&
+                (pathIsInsideRoot(resolvedReal, absDir) || pathIsInsideRoot(resolvedReal, realDir));
               if (
                 !staysInDepDir &&
-                (pathIsInsideRoot(resolvedTarget, absSource) || pathIsInsideRoot(resolvedTarget, realSource))
+                (pathIsInsideRoot(resolvedTarget, absSource) ||
+                  pathIsInsideRoot(resolvedTarget, realSource) ||
+                  pathIsInsideRoot(resolvedReal, absSource) ||
+                  pathIsInsideRoot(resolvedReal, realSource))
               ) {
                 violation ??= {
                   safe: false,

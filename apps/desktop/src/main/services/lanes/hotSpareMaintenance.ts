@@ -154,6 +154,10 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       if (knownSlotDirs.has(entry.name) || activeLockedSlotIds.has(entry.name)) continue;
+      // Re-check live on disk right before removal so a worker (warm/recycle)
+      // that acquired its slot lock or published meta.json after `readdirSync`
+      // is never treated as an orphan.
+      if (fs.existsSync(slotClaimLockPath(entry.name)) || fs.existsSync(slotMetaPath(entry.name))) continue;
       const orphanDir = path.join(slotsDir, entry.name);
       if (commonGitDir) {
         const ownRecord = findOwnWorktreeRecord(orphanDir, projectRoot);
@@ -179,7 +183,7 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
             const recordedFolder = path.dirname(path.resolve(adminDir, recorded));
             if (!isPathInsideHotSparePool(recordedFolder, worktreesDir)) continue;
             const maybeSlotId = path.basename(recordedFolder);
-            if (fs.existsSync(slotClaimLockPath(maybeSlotId))) continue;
+            if (fs.existsSync(slotClaimLockPath(maybeSlotId)) || fs.existsSync(slotMetaPath(maybeSlotId))) continue;
             fs.rmSync(adminDir, { recursive: true, force: true });
             result.cleanedOrphanAdminDirs += 1;
           } catch {

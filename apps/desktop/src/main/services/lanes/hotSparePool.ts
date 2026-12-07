@@ -72,6 +72,8 @@ export const DEFAULT_HOT_SPARE_TARGET_COUNT = 1;
 export const DEFAULT_HOT_SPARE_MAX_IDLE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 export const DEFAULT_HOT_SPARE_MIN_FREE_DISK_BYTES = 10 * 1024 * 1024 * 1024; // 10 GB
 const MAINTENANCE_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
+const DEFAULT_INITIAL_WARM_DELAY_MS = 5_000;
+const FRESH_CLAIM_HANDOFF_TTL_MS = 60_000;
 const SPARE_LOCK_REASON = "DAEX hot spare pool\n";
 const SPARE_RECYCLE_LOCK_REASON = "DAEX hot spare pool (recycling)\n";
 
@@ -244,6 +246,8 @@ export type CreateLaneHotSparePoolDeps = {
   getFreeDiskBytesFn?: (dirPath: string) => Promise<number | null>;
   /** Override racy-index wait in ms (default: wait past checkout second). */
   defaultRacyWaitMs?: number | "auto";
+  /** Delay after `start()` recovery before warming an empty pool (default: 5s). */
+  initialWarmDelayMs?: number;
 };
 
 export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
@@ -260,6 +264,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     sleepFn = defaultSleep,
     getFreeDiskBytesFn = defaultGetFreeDiskBytes,
     defaultRacyWaitMs = "auto",
+    initialWarmDelayMs = DEFAULT_INITIAL_WARM_DELAY_MS,
   } = deps;
 
   const poolRoot = path.join(path.resolve(worktreesDir), HOT_SPARE_POOL_DIR_NAME);
@@ -271,9 +276,15 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
   const warmLockPath = path.join(poolRoot, "warm.lock");
 
   let warmingInFlight: Promise<WarmSpareResult> | null = null;
+  let fillInFlight: Promise<void> | null = null;
   let recyclingCount = 0;
   let stopped = false;
+  let initialWarmTimer: NodeJS.Timeout | null = null;
   let maintenanceTimer: NodeJS.Timeout | null = null;
+  const freshClaimDepHandoffs = new Map<
+    string,
+    { depRoots: Set<string>; usedKeys: Set<string>; claimedAtMs: number }
+  >();
 
   const effectiveConfig = (): Required<HotSparePoolConfig> => {
     const cfg = getConfig?.();
@@ -384,6 +395,21 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       if (!rel) continue;
       const srcPath = path.join(sourceRoot, ...rel.split("/"));
       if (!fs.existsSync(srcPath)) continue;
+
+      // Only clone dependencies when the source checkout's lockfiles match the
+      // spare slot's checked-out commit, so mismatched packages are never
+      // stamped with the destination commit's lockfile hashes.
+      const [sourceLockHashes, slotLockHashes] = await Promise.all([
+        computeLockfileHashes(sourceRoot, [rel]),
+        computeLockfileHashes(slotDir, [rel]),
+      ]);
+      if (Object.keys(slotLockHashes).length === 0 || !lockfileHashesMatch(sourceLockHashes, slotLockHashes)) {
+        logger.info("lane.hot_spare.dep_clone_skipped_lockfile_mismatch", {
+          depRoot: rel,
+        });
+        continue;
+      }
+
       const safety = await scanDepTreeSafety(srcPath, sourceRoot);
       if (!safety.safe) {
         logger.info("lane.hot_spare.dep_clone_skipped_unsafe", {
@@ -461,12 +487,25 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       const slotId = `spare-${randomBytes(4).toString("hex")}`;
       const dir = slotDirPath(slotId);
       const metaFile = slotMetaPath(slotId);
+      const slotLockPath = slotClaimLockPath(slotId);
       let adminId: string | null = null;
+      let acquiredSlotLock = false;
 
       try {
+        // Hold the slot lock through publication so maintenance never treats
+        // this in-progress warm folder or its git admin record as an orphan.
+        acquiredSlotLock = acquireExclusiveLockFile(
+          slotLockPath,
+          { pid: process.pid, claimedAt: new Date().toISOString(), laneId: "warm", targetWorktreePath: dir },
+          platform,
+        );
+        if (!acquiredSlotLock) {
+          return { warmed: false, reason: "slot-lock-contended" };
+        }
+
         let method: "worktree-add" | "cow-clone-patched" = "worktree-add";
 
-        if (options.cloneFromWorktree && platform !== "win32") {
+        if (options.cloneFromWorktree && options.cloneFromWorktree.baseSha === baseSha && platform !== "win32") {
           const cloneSrc = options.cloneFromWorktree;
           let clonedOk = false;
           try {
@@ -585,6 +624,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         });
         return { warmed: false, reason: error instanceof Error ? error.message : String(error) };
       } finally {
+        if (acquiredSlotLock) fs.rmSync(slotLockPath, { force: true });
         fs.rmSync(warmLockPath, { force: true });
       }
     })().finally(() => {
@@ -599,11 +639,25 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     if (stopped) return;
     const cfg = effectiveConfig();
     if (!cfg.enabled) return;
-    void warmSpare(options).catch((error) => {
-      logger.warn("lane.hot_spare.background_warm_failed", {
-        error: error instanceof Error ? error.message : String(error),
+    if (fillInFlight) return;
+    fillInFlight = (async () => {
+      while (!stopped) {
+        const currentCfg = effectiveConfig();
+        if (!currentCfg.enabled) break;
+        const readyCount = listSlotMetas().filter((m) => m.state === "ready").length;
+        if (readyCount >= currentCfg.targetCount) break;
+        const res = await warmSpare(options);
+        if (!res.warmed) break;
+      }
+    })()
+      .catch((error) => {
+        logger.warn("lane.hot_spare.background_warm_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .finally(() => {
+        fillInFlight = null;
       });
-    });
   };
 
   /**
@@ -682,6 +736,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
       let movedFolder = false;
       let movedAdmin = false;
+      let branchCreatedByThisClaim = false;
       let newAdminId: string | null = null;
       let newAdminDir: string | null = null;
 
@@ -768,6 +823,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           const errText = (checkoutRes.stderr || checkoutRes.stdout).trim();
           throw new Error(`git checkout -b ${args.branchRef} failed: ${errText}`);
         }
+        branchCreatedByThisClaim = true;
         const advanceMs = Math.round((performance.now() - advanceT0) * 100) / 100;
 
         await args.onClaimStep?.("post_advance_refresh");
@@ -832,6 +888,14 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         };
         writeFileAtomic(laneMetaPath(args.laneId), JSON.stringify(provenance, null, 2));
 
+        if (activeDepRoots.length > 0) {
+          freshClaimDepHandoffs.set(args.laneId, {
+            depRoots: new Set(activeDepRoots),
+            usedKeys: new Set(),
+            claimedAtMs: Date.now(),
+          });
+        }
+
         fs.rmSync(metaFile, { force: true });
         fs.rmSync(lockPath, { force: true });
 
@@ -869,7 +933,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           quarantineAndRemoveInBackground(dir, `${slotId}-slot`);
         }
 
-        if (!args.branchPreexisted) {
+        if (branchCreatedByThisClaim && !args.branchPreexisted) {
           await runGit(["branch", "-D", args.branchRef], {
             cwd: projectRoot,
             timeoutMs: 10_000,
@@ -917,6 +981,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     laneId: string,
     worktreePath: string,
     depRelPath: string,
+    consumer: "copy-paths" | "install" = "copy-paths",
   ): Promise<boolean> => {
     const norm = normalizeDepRootRelPath(depRelPath);
     if (!norm) return false;
@@ -940,7 +1005,38 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       }
     }
     if (Object.keys(currentHashes).length === 0) return false;
-    return lockfileHashesMatch(relevantExpected, currentHashes);
+    if (!lockfileHashesMatch(relevantExpected, currentHashes)) return false;
+
+    // Fast one-time handoff immediately after claimSpare (during the lane's
+    // initial setup before any user/agent code has run). Any subsequent rerun
+    // of initEnv verifies the full saved dependency manifest so deleted or
+    // corrupted packages inside `node_modules` are never silently skipped.
+    const handoff = freshClaimDepHandoffs.get(laneId);
+    const consumeKey = `${consumer}:${norm}`;
+    if (
+      handoff &&
+      handoff.depRoots.has(norm) &&
+      !handoff.usedKeys.has(consumeKey) &&
+      Date.now() - handoff.claimedAtMs <= FRESH_CLAIM_HANDOFF_TTL_MS
+    ) {
+      handoff.usedKeys.add(consumeKey);
+      return true;
+    }
+
+    if (!provenance.depManifestFile) return false;
+    const savedManifest = readJsonFileSafe<DepTreeManifest>(
+      path.join(laneManifestsDir, provenance.depManifestFile),
+    );
+    if (!savedManifest || !savedManifest.roots.includes(norm)) return false;
+    const prefix = `${norm}/`;
+    const singleRootManifest: DepTreeManifest = {
+      version: 1,
+      roots: [norm],
+      lockfileHashes: relevantExpected,
+      entries: savedManifest.entries.filter((entry) => entry[1] === norm || entry[1].startsWith(prefix)),
+    };
+    const verified = await verifyDepTreeManifest(worktreePath, singleRootManifest);
+    return verified.ok;
   };
 
   const recordLaneDepManifest = async (
@@ -1000,6 +1096,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
   };
 
   const cleanupLaneRecycleArtifacts = (laneId: string): void => {
+    freshClaimDepHandoffs.delete(laneId);
     fs.rmSync(laneMetaPath(laneId), { force: true });
     fs.rmSync(laneManifestPath(laneId), { force: true });
     fs.rmSync(recycleIndexPath(laneId), { force: true });
@@ -1013,9 +1110,31 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
   const recycleOrRemoveTrash = async (args: RecycleLaneArgs): Promise<RecycleLaneResult> => {
     const t0 = performance.now();
     const { laneId, trashPath, fallbackRemove } = args;
+    let movedToSlot = false;
+    let newSlotId = "";
+    let newSlotDir = "";
+    let newSlotLockPath = "";
+    let acquiredSlotLock = false;
+
+    const handoffSlotToFallbackRemove = (): void => {
+      if (movedToSlot && fs.existsSync(newSlotDir)) {
+        try {
+          fs.mkdirSync(quarantineDir, { recursive: true });
+          const quarantined = path.join(quarantineDir, `${newSlotId}-recycle-reject-${randomBytes(4).toString("hex")}`);
+          renameSyncFn(newSlotDir, quarantined);
+          fallbackRemove(quarantined);
+          return;
+        } catch {
+          fallbackRemove(newSlotDir);
+          return;
+        }
+      }
+      if (fs.existsSync(trashPath)) fallbackRemove(trashPath);
+    };
+
     const reject = (reason: string, extra: Record<string, unknown> = {}): RecycleLaneResult => {
       cleanupLaneRecycleArtifacts(laneId);
-      if (fs.existsSync(trashPath)) fallbackRemove(trashPath);
+      handoffSlotToFallbackRemove();
       logger.info("lane.hot_spare.recycle_rejected", {
         laneId,
         spare_recycle_hit: false,
@@ -1032,27 +1151,50 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     const readyCount = listSlotMetas().filter((m) => m.state === "ready").length;
     if (readyCount + recyclingCount >= cfg.targetCount) return reject("pool-full");
 
-    const freeBytes = await getFreeDiskBytesFn(worktreesDir);
-    if (freeBytes !== null && freeBytes < cfg.minFreeDiskBytes) {
-      return reject("low-disk", { freeDiskBytes: freeBytes });
-    }
-
     const provenance = getLaneProvenance(laneId);
     if (!provenance) return reject("no-provenance");
 
-    const eligibility = await checkHotSpareEligibility(projectRoot, { enabled: cfg.enabled });
-    if (!eligibility.eligible) return reject(`ineligible:${eligibility.reason}`);
-
     recyclingCount += 1;
-    const newSlotId = `spare-${randomBytes(4).toString("hex")}`;
-    const newSlotDir = slotDirPath(newSlotId);
+    newSlotId = `spare-${randomBytes(4).toString("hex")}`;
+    newSlotDir = slotDirPath(newSlotId);
+    newSlotLockPath = slotClaimLockPath(newSlotId);
     const newAdminId = `ade-${newSlotId}`;
-    const newAdminDir = path.join(eligibility.commonGitDir, "worktrees", newAdminId);
-    let movedToSlot = false;
+    let commonGitDir: string | null = null;
     let createdAdmin = false;
 
     try {
-      await stopWorktreeFsmonitorBestEffort(trashPath, platform);
+      ensurePoolDirs();
+      // Hold the slot lock through publication AND move the renamed-aside
+      // folder out of `.ade-deleting-*` BEFORE any slow async check so neither
+      // `sweepLaneDeletingTrash` nor `runHotSpareRecoveryAndMaintenance` can
+      // race recycling.
+      acquiredSlotLock = acquireExclusiveLockFile(
+        newSlotLockPath,
+        { pid: process.pid, claimedAt: new Date().toISOString(), laneId: `recycle:${laneId}`, targetWorktreePath: newSlotDir },
+        platform,
+      );
+      if (!acquiredSlotLock) {
+        return reject("slot-lock-contended");
+      }
+
+      try {
+        await stopWorktreeFsmonitorBestEffort(trashPath, platform);
+        await renameWithWindowsRetry(trashPath, newSlotDir, { platform, renameSyncFn, sleepFn });
+        movedToSlot = true;
+      } catch (renameErr) {
+        return reject("rename-in-use", {
+          error: renameErr instanceof Error ? renameErr.message : String(renameErr),
+        });
+      }
+
+      const freeBytes = await getFreeDiskBytesFn(worktreesDir);
+      if (freeBytes !== null && freeBytes < cfg.minFreeDiskBytes) {
+        return reject("low-disk", { freeDiskBytes: freeBytes });
+      }
+
+      const eligibility = await checkHotSpareEligibility(projectRoot, { enabled: cfg.enabled });
+      if (!eligibility.eligible) return reject(`ineligible:${eligibility.reason}`);
+      commonGitDir = eligibility.commonGitDir;
 
       let verifiedManifest: DepTreeManifest | null = null;
       let verifiedDepRoots: string[] = [];
@@ -1061,7 +1203,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         const manifestFilePath = path.join(laneManifestsDir, provenance.depManifestFile);
         const manifest = readJsonFileSafe<DepTreeManifest>(manifestFilePath);
         if (!manifest) return reject("unreadable-dep-manifest");
-        const verify = await verifyDepTreeManifest(trashPath, manifest);
+        const verify = await verifyDepTreeManifest(newSlotDir, manifest);
         if (!verify.ok) {
           return reject(`dep-integrity:${verify.reason}`, {
             offendingPath: verify.path,
@@ -1076,17 +1218,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       const baseSha = await resolveDefaultBaseSha();
       if (!baseSha) return reject("no-base-sha");
 
-      ensurePoolDirs();
-
-      try {
-        await renameWithWindowsRetry(trashPath, newSlotDir, { platform, renameSyncFn, sleepFn });
-        movedToSlot = true;
-      } catch (renameErr) {
-        return reject("rename-in-use", {
-          error: renameErr instanceof Error ? renameErr.message : String(renameErr),
-        });
-      }
-
+      const newAdminDir = path.join(commonGitDir, "worktrees", newAdminId);
       fs.mkdirSync(newAdminDir, { recursive: true });
       createdAdmin = true;
       const canonSlot = safeRealpathSync(newSlotDir);
@@ -1115,6 +1247,23 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         throw new Error(`git reset --hard failed: ${(resetRes.stderr || resetRes.stdout).trim()}`);
       }
 
+      // Compare the lane's verified dependency lockfile hashes against the
+      // recycled `baseSha`'s lockfiles BEFORE `git clean -ffdx`. If lockfiles
+      // changed, do NOT keep old packages under new hashes — let `git clean`
+      // remove the stale dep dirs cleanly.
+      if (verifiedManifest && verifiedDepRoots.length > 0) {
+        const baseLockHashes = await computeLockfileHashes(canonSlot, verifiedDepRoots);
+        if (!lockfileHashesMatch(verifiedManifest.lockfileHashes, baseLockHashes)) {
+          logger.info("lane.hot_spare.recycle_dropped_stale_deps", {
+            laneId,
+            slotId: newSlotId,
+            depRoots: verifiedDepRoots,
+          });
+          verifiedManifest = null;
+          verifiedDepRoots = [];
+        }
+      }
+
       const cleanArgs = ["-c", "core.fsmonitor=false", "clean", "-ffdx"];
       for (const depRoot of verifiedDepRoots) cleanArgs.push("-e", `/${depRoot}`);
       const cleanRes = await runGit(cleanArgs, { cwd: canonSlot, timeoutMs: 10 * 60 * 1000 });
@@ -1140,10 +1289,11 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
             throw new Error(`Preserved dep root missing after git clean: ${depRoot}`);
           }
         }
-        lockfileHashes = await computeLockfileHashes(canonSlot, verifiedDepRoots);
-        const updatedManifest: DepTreeManifest = { ...verifiedManifest, lockfileHashes };
+        // Preserve the original verified manifest & lockfileHashes verbatim
+        // (already proven equal to `baseSha`'s lockfiles above).
+        lockfileHashes = verifiedManifest.lockfileHashes;
         newManifestFile = `${newSlotId}.dep-manifest.json`;
-        writeFileAtomic(slotManifestPath(newSlotId), JSON.stringify(updatedManifest));
+        writeFileAtomic(slotManifestPath(newSlotId), JSON.stringify(verifiedManifest));
       }
 
       fs.writeFileSync(path.join(newAdminDir, "locked"), SPARE_LOCK_REASON, "utf8");
@@ -1175,12 +1325,8 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       });
       return { recycled: true, slotId: newSlotId, baseSha, durationMs, depRoots: verifiedDepRoots };
     } catch (error) {
-      if (createdAdmin) removeGitAdminDirSafe(eligibility.commonGitDir, newAdminId);
-      if (movedToSlot && fs.existsSync(newSlotDir)) {
-        quarantineAndRemoveInBackground(newSlotDir, `${newSlotId}-recycle-fail`);
-      } else if (fs.existsSync(trashPath)) {
-        fallbackRemove(trashPath);
-      }
+      if (createdAdmin && commonGitDir) removeGitAdminDirSafe(commonGitDir, newAdminId);
+      handoffSlotToFallbackRemove();
       fs.rmSync(slotMetaPath(newSlotId), { force: true });
       fs.rmSync(slotManifestPath(newSlotId), { force: true });
       cleanupLaneRecycleArtifacts(laneId);
@@ -1193,6 +1339,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       });
       return { recycled: false, reason };
     } finally {
+      if (acquiredSlotLock) fs.rmSync(newSlotLockPath, { force: true });
       recyclingCount = Math.max(0, recyclingCount - 1);
     }
   };
@@ -1245,18 +1392,38 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
   const start = (): void => {
     stopped = false;
-    void recoverAndMaintain().catch((error) => {
-      logger.warn("lane.hot_spare.startup_recovery_failed", {
-        error: error instanceof Error ? error.message : String(error),
+    void recoverAndMaintain()
+      .then(() => {
+        if (stopped) return;
+        const cfg = effectiveConfig();
+        if (!cfg.enabled) return;
+        if (initialWarmDelayMs <= 0) {
+          ensureWarmSpareInBackground();
+          return;
+        }
+        if (initialWarmTimer) clearTimeout(initialWarmTimer);
+        initialWarmTimer = setTimeout(() => {
+          initialWarmTimer = null;
+          if (!stopped) ensureWarmSpareInBackground();
+        }, initialWarmDelayMs);
+        initialWarmTimer.unref?.();
+      })
+      .catch((error) => {
+        logger.warn("lane.hot_spare.startup_recovery_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
       });
-    });
     if (!maintenanceTimer) {
       maintenanceTimer = setInterval(() => {
-        void recoverAndMaintain().catch((error) => {
-          logger.warn("lane.hot_spare.maintenance_failed", {
-            error: error instanceof Error ? error.message : String(error),
+        void recoverAndMaintain()
+          .then(() => {
+            if (!stopped) ensureWarmSpareInBackground();
+          })
+          .catch((error) => {
+            logger.warn("lane.hot_spare.maintenance_failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
           });
-        });
       }, MAINTENANCE_INTERVAL_MS);
       maintenanceTimer.unref?.();
     }
@@ -1264,6 +1431,10 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
   const stop = (): void => {
     stopped = true;
+    if (initialWarmTimer) {
+      clearTimeout(initialWarmTimer);
+      initialWarmTimer = null;
+    }
     if (maintenanceTimer) {
       clearInterval(maintenanceTimer);
       maintenanceTimer = null;

@@ -241,6 +241,22 @@ describe("gitIndexStatPatcher (v2, v3, v4 + strict mode)", () => {
       });
       const dirtyLines = status.split(/\r?\n/).filter((l) => l && !l.startsWith("# "));
       expect(dirtyLines).toEqual([]);
+
+      // Also verify `assume-valid` bit from the base index is cleared in the
+      // patched spare index so subsequent edits are always detected by Git.
+      gitSync(repoRoot, ["update-index", "--assume-unchanged", "src/app.txt"]);
+      const assumeRes = patchGitIndexStats({
+        sourceIndexPath: sourceIndex,
+        targetIndexPath: targetIndex,
+        targetWorktreeRoot: cloneRoot,
+        strictBaseRoot: repoRoot,
+      });
+      expect(assumeRes.ok).toBe(true);
+      fs.writeFileSync(path.join(cloneRoot, "src", "app.txt"), "edited-in-spare\n", "utf8");
+      const afterEditStatus = gitSync(cloneRoot, ["status", "--porcelain"], {
+        GIT_OPTIONAL_LOCKS: "0",
+      }).trim();
+      expect(afterEditStatus).toContain("src/app.txt");
     },
   );
 
@@ -457,6 +473,18 @@ describe("depTreeManifest (safety scan + all 8 tamper modes)", () => {
       const absRes = await scanDepTreeSafety(badDir, badNm);
       expect(absRes.safe).toBe(false);
       if (!absRes.safe) expect(absRes.reason).toBe("absolute-symlink-into-source");
+
+      // Relative symlink escaping through an outside alias symlink back into source checkout
+      const aliasHost = createTempDir("daex-depsafe-alias-");
+      const aliasToSource = path.join(aliasHost, "alias-to-src");
+      fs.symlinkSync(badNm, aliasToSource);
+      const relBadDir = path.join(badNm, "node_modules_rel");
+      fs.mkdirSync(relBadDir, { recursive: true });
+      const relToAlias = path.relative(relBadDir, path.join(aliasToSource, "target.js"));
+      fs.symlinkSync(relToAlias, path.join(relBadDir, "sneaky-rel"));
+      const relRes = await scanDepTreeSafety(relBadDir, badNm);
+      expect(relRes.safe).toBe(false);
+      if (!relRes.safe) expect(relRes.reason).toBe("relative-symlink-escapes-to-source");
     }
 
     // `.venv/bin/pip` shebang hardcoded to sourceRoot
@@ -691,6 +719,32 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
       expect(branches).toBe("");
     }
 
+    // Concurrent branch creation race: if another process created `branchRef`
+    // after the caller's existence check (`branchPreexisted: false`), rollback
+    // MUST NOT delete the other process's branch.
+    {
+      const { repoRoot: raceRepo, worktreesDir: raceWt, headSha } = initTestRepo("daex-branch-race-");
+      const racePool = createLaneHotSparePool({
+        projectRoot: raceRepo,
+        worktreesDir: raceWt,
+        defaultBaseRef: "main",
+        logger: createLogger(),
+        defaultRacyWaitMs: 0,
+      });
+      expect((await racePool.warmSpare({ racyWaitMs: 0 })).warmed).toBe(true);
+      gitSync(raceRepo, ["branch", "daex/raced-branch", headSha]);
+      await expect(
+        racePool.claimSpare({
+          laneId: "race-branch-1",
+          branchRef: "daex/raced-branch",
+          startPoint: headSha,
+          targetWorktreePath: path.join(raceWt, "race-branch-1"),
+          branchPreexisted: false,
+        }),
+      ).rejects.toThrow(/already exists/i);
+      expect(gitSync(raceRepo, ["branch", "--list", "daex/raced-branch"]).trim()).toBe("daex/raced-branch");
+    }
+
     // Startup recovery sweep cleans stale claim lock (dead PID), orphan slot dir, and orphan spare admin dir.
     const { repoRoot, worktreesDir } = initTestRepo("daex-recover-");
     const logger = createLogger();
@@ -850,6 +904,18 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
     expect(initProgress.overallStatus).toBe("completed");
     expect(fs.existsSync(path.join(created.worktreePath, ".env.sample"))).toBe(true);
     expect(logger.events.some((e: any) => e.event === "lane_env_init.copy_path_reused_from_spare")).toBe(true);
+
+    // Rerunning dep-reuse check after deleting a package inside `node_modules`
+    // must fail manifest verification so setup repairs instead of skipping.
+    const pkgFile = path.join(created.worktreePath, "node_modules", "pkg", "index.js");
+    const pkgSaved = fs.readFileSync(pkgFile);
+    fs.rmSync(pkgFile);
+    expect(await pool.canReuseClaimedDepRoot(created.id, created.worktreePath, "node_modules", "copy-paths")).toBe(
+      false,
+    );
+    // Restore original exact file (or re-record manifest) before continuing recycle test.
+    fs.writeFileSync(pkgFile, pkgSaved);
+    await pool.recordLaneDepManifest(created.id, created.worktreePath, ["node_modules"]);
 
     // Untracked junk in lane will be cleaned during recycle while verified `node_modules` stays intact.
     fs.writeFileSync(path.join(created.worktreePath, "scratch-junk.txt"), "remove me");
@@ -1013,14 +1079,20 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
       defaultRacyWaitMs: 0,
     });
 
-    // 1. Clean CoW clone + strict index patcher on POSIX.
+    // 1. Clean CoW clone + strict index patcher on POSIX (and never leaks gitignored secrets).
     if (process.platform !== "win32") {
+      fs.appendFileSync(path.join(repoRoot, ".gitignore"), "\n.env\n");
+      gitSync(repoRoot, ["add", ".gitignore"]);
+      gitSync(repoRoot, ["commit", "-m", "add gitignore"]);
+      const ignoreHeadSha = gitSync(repoRoot, ["rev-parse", "HEAD"]).trim();
+      fs.writeFileSync(path.join(repoRoot, ".env"), "SECRET_TOKEN=do-not-leak\n");
+
       const warmedCow = await pool.warmSpare({
-        baseSha: headSha,
+        baseSha: ignoreHeadSha,
         cloneFromWorktree: {
           root: repoRoot,
           indexPath: path.join(repoRoot, ".git", "index"),
-          baseSha: headSha,
+          baseSha: ignoreHeadSha,
         },
         racyWaitMs: 0,
       });
@@ -1028,6 +1100,7 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
       if (warmedCow.warmed) {
         expect(warmedCow.method).toBe("cow-clone-patched");
         const slotDir = path.join(pool.slotsDir, warmedCow.slotId);
+        expect(fs.existsSync(path.join(slotDir, ".env"))).toBe(false);
         const status = gitSync(slotDir, ["status", "--porcelain=v2", "--branch"], {
           GIT_OPTIONAL_LOCKS: "0",
         });

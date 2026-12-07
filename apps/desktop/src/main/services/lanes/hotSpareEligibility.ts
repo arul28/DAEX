@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { runGit } from "../git/git";
 import { inspectGitIndex } from "./gitIndexStatPatcher";
@@ -113,9 +114,21 @@ function isTruthyGitBool(values: string[] | undefined): boolean {
   return last === "true" || last === "yes" || last === "on" || last === "1";
 }
 
-function lastConfigValue(values: string[] | undefined): string {
+function lastConfigValueRaw(values: string[] | undefined): string {
   if (!values || values.length === 0) return "";
-  return values[values.length - 1]!.trim().toLowerCase();
+  return values[values.length - 1]!.trim();
+}
+
+function lastConfigValue(values: string[] | undefined): string {
+  return lastConfigValueRaw(values).toLowerCase();
+}
+
+function expandGitTildePath(rawPath: string): string {
+  if (rawPath === "~") return os.homedir();
+  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+    return path.join(os.homedir(), rawPath.slice(2));
+  }
+  return rawPath;
 }
 
 function directoryIsNonEmpty(dirPath: string): boolean {
@@ -223,9 +236,9 @@ export async function checkHotSpareEligibility(
     path.join(projectRoot, ".gitattributes"),
     path.join(commonGitDir, "info", "attributes"),
   ]);
-  const localAttrsFile = lastConfigValue(localConfig.get("core.attributesfile"));
+  const localAttrsFile = lastConfigValueRaw(localConfig.get("core.attributesfile"));
   if (localAttrsFile) {
-    attrFilesToCheck.add(path.resolve(projectRoot, localAttrsFile));
+    attrFilesToCheck.add(path.resolve(projectRoot, expandGitTildePath(localAttrsFile)));
   }
   const trackedAttrsRes = await runGit(["ls-files", "-z", "--", ".gitattributes", "**/.gitattributes"], {
     cwd: projectRoot,

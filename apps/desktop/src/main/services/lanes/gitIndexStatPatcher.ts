@@ -587,6 +587,13 @@ export function patchGitIndexStats(options: PatchGitIndexStatsOptions): PatchGit
     patchedHeadAndEntries.writeUInt32BE(isWindows ? 0 : toU32(targetStat.uid), off + 28);
     patchedHeadAndEntries.writeUInt32BE(isWindows ? 0 : toU32(targetStat.gid), off + 32);
     patchedHeadAndEntries.writeUInt32BE(targetSize, off + 36);
+    if (entry.assumeValid) {
+      // Clear ASSUME_VALID so lanes built from a patched spare never ignore
+      // subsequent edits to files that were marked assume-unchanged in the base.
+      const flagsOffset = off + STAT_BLOCK_SIZE + OID_SIZE;
+      const origFlags = patchedHeadAndEntries.readUInt16BE(flagsOffset);
+      patchedHeadAndEntries.writeUInt16BE(origFlags & ~FLAG_ASSUME_VALID, flagsOffset);
+    }
   }
 
   // Filter extensions: strip UNTR/FSMN/EOIE/IEOT/REUC, preserve one TREE.

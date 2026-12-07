@@ -6734,6 +6734,7 @@ export function createLaneService({
               if (!trashPath) return null;
               residualWorktreeCleanup.deleteRow(target);
               if (hotSparePool) {
+                const parentDir = path.dirname(target);
                 void hotSparePool
                   .recycleOrRemoveTrash({
                     laneId,
@@ -6746,11 +6747,14 @@ export function createLaneService({
                       error: error instanceof Error ? error.message : String(error),
                     });
                     removeLaneTrashInBackground(trashPath, logger);
+                  })
+                  .finally(() => {
+                    void sweepLaneDeletingTrash(parentDir, logger);
                   });
               } else {
                 removeLaneTrashInBackground(trashPath, logger);
+                void sweepLaneDeletingTrash(path.dirname(target), logger);
               }
-              void sweepLaneDeletingTrash(path.dirname(target), logger);
               return { detail: `${target} (removing files in the background)` };
             };
             const renamedAside = await renameAsideWorktree();

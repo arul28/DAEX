@@ -4,7 +4,6 @@ import path from "node:path";
 import type { Logger } from "../logging/logger";
 import { runGit } from "../git/git";
 import { nonAsarFs } from "../shared/nonAsarFs";
-import { execFileOffThread } from "../shared/offThreadSpawn";
 import { isPathInside, pathsEqual } from "../shared/pathCompare";
 import { removeLaneTrashInBackground } from "./laneFolderRemoval";
 
@@ -294,40 +293,78 @@ export async function cloneEntryPreservingSymlinks(srcPath: string, dstPath: str
 export async function cloneWorktreeTreeCow(
   srcRoot: string,
   dstRoot: string,
-  platform: NodeJS.Platform,
+  _platform: NodeJS.Platform,
 ): Promise<void> {
-  await nonAsarFs.promises.mkdir(dstRoot, { recursive: true });
-  const entries = await nonAsarFs.promises.readdir(srcRoot);
-  for (const entry of entries) {
-    if (entry === ".git" || entry === ".ade") continue;
-    const srcEntry = path.join(srcRoot, entry);
-    const dstEntry = path.join(dstRoot, entry);
-    if (platform === "darwin") {
-      const res = await execFileOffThread("/bin/cp", ["-cRp", srcEntry, dstEntry], {
-        timeoutMs: 120_000,
-      });
-      if (res.exitCode === 0) continue;
-    }
-    await cloneEntryPreservingSymlinks(srcEntry, dstEntry);
+  // Clone ONLY git-tracked files so `.gitignore`d secrets (`.env`), build
+  // outputs, `node_modules`, and `.ade/ade.db`/`.ade/worktrees` are never
+  // copied from the source checkout into a hot spare.
+  const trackedRes = await runGit(["ls-files", "-z"], {
+    cwd: srcRoot,
+    timeoutMs: 30_000,
+  });
+  if (trackedRes.exitCode !== 0) {
+    throw new Error(`git ls-files -z failed: ${(trackedRes.stderr || trackedRes.stdout).trim()}`);
   }
-  // Copy ONLY git-tracked files under `.ade/` (e.g. `.ade/.gitignore`,
-  // `.ade/config.yaml`) so tracked files stay clean while local runtime state
-  // (`.ade/worktrees/`, `.ade/ade.db`, `.ade/local.yaml`) is never cloned.
-  if (fs.existsSync(path.join(srcRoot, ".ade"))) {
-    const trackedAde = await runGit(["ls-files", "-z", "--", ".ade"], {
-      cwd: srcRoot,
-      timeoutMs: 10_000,
-    });
-    if (trackedAde.exitCode === 0) {
-      for (const rel of trackedAde.stdout.split("\0")) {
-        if (!rel) continue;
-        const srcFile = path.join(srcRoot, ...rel.split("/"));
-        const dstFile = path.join(dstRoot, ...rel.split("/"));
-        await nonAsarFs.promises.mkdir(path.dirname(dstFile), { recursive: true });
-        await cloneEntryPreservingSymlinks(srcFile, dstFile);
+
+  await nonAsarFs.promises.mkdir(dstRoot, { recursive: true });
+  const createdDirs = new Set<string>([dstRoot]);
+  const ensureParentDir = async (dstFile: string): Promise<void> => {
+    const parent = path.dirname(dstFile);
+    if (createdDirs.has(parent)) return;
+    await nonAsarFs.promises.mkdir(parent, { recursive: true });
+    let cur = parent;
+    while (!createdDirs.has(cur) && cur.length >= dstRoot.length) {
+      createdDirs.add(cur);
+      const next = path.dirname(cur);
+      if (next === cur) break;
+      cur = next;
+    }
+  };
+
+  const relPaths = trackedRes.stdout.split("\0").filter(Boolean);
+  const CONCURRENCY = 32;
+  let index = 0;
+
+  const cloneOneTracked = async (rel: string): Promise<void> => {
+    const segments = rel.split("/");
+    if (segments.some((s) => !s || s === "." || s === ".." || s.includes("\\"))) {
+      throw new Error(`Unsafe tracked path during CoW clone: ${rel}`);
+    }
+    const srcFile = path.join(srcRoot, ...segments);
+    const dstFile = path.join(dstRoot, ...segments);
+    await ensureParentDir(dstFile);
+    const stat = await nonAsarFs.promises.lstat(srcFile);
+    if (stat.isSymbolicLink()) {
+      const linkTarget = await nonAsarFs.promises.readlink(srcFile);
+      await nonAsarFs.promises.symlink(linkTarget, dstFile);
+      return;
+    }
+    if (!stat.isFile()) {
+      throw new Error(`Unexpected non-file tracked entry during CoW clone: ${rel}`);
+    }
+    try {
+      await nonAsarFs.promises.copyFile(srcFile, dstFile, fs.constants.COPYFILE_FICLONE);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "EXDEV" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "ENOSYS" || code === "EINVAL") {
+        await nonAsarFs.promises.copyFile(srcFile, dstFile);
+      } else {
+        throw error;
       }
     }
-  }
+    if (process.platform !== "win32") {
+      await nonAsarFs.promises.chmod(dstFile, stat.mode & 0o777);
+    }
+  };
+
+  const workers = Array.from({ length: Math.min(CONCURRENCY, relPaths.length) }, async () => {
+    while (index < relPaths.length) {
+      const current = index;
+      index += 1;
+      await cloneOneTracked(relPaths[current]!);
+    }
+  });
+  await Promise.all(workers);
 }
 
 export function removeGitAdminDirSafe(commonGitDir: string, adminId: string): void {
