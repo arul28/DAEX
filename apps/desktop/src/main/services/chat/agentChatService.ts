@@ -20685,10 +20685,11 @@ export function createAgentChatService(args: {
       return;
     }
     if (notice === "delivered") return;
-    managed.ctoFallbackNotice = null;
     try {
       scoutServicesForManaged(managed).state?.completeOnboardingStep(CTO_FALLBACK_NOTICE_ONBOARDING_STEP);
+      managed.ctoFallbackNotice = null;
     } catch (error) {
+      // Stays `told`, so the next completed turn writes the marker again.
       logger.warn("agent_chat.cto_fallback_notice_mark_failed", { sessionId: managed.session.id, error: getErrorMessage(error) });
     }
   };
