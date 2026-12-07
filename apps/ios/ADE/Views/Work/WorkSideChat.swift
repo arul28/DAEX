@@ -848,11 +848,12 @@ extension WorkSessionDestinationView {
   }
 
   /// The person picked in the continue-or-fresh choice. The held prompt goes
-  /// to the side chat they picked. A failed Continue leaves the choice up; a
-  /// failed fresh start shows why (the old side chat may be gone by then).
+  /// to the side chat they picked. A failed Continue, or a fresh start that
+  /// failed before it ended the old side chat, leaves the choice up with why;
+  /// a fresh start that failed after that shows the failure.
   @MainActor
   func chooseSideChat(_ reuse: WorkSideChatReuse) async throws {
-    guard case .choice(let sideId, let prompt, _) = sideChatPanelState else { return }
+    guard case .choice(let sideId, let prompt, let turnsBehind) = sideChatPanelState else { return }
     if reuse == .fresh { sideChatPanelState = .starting(prompt: prompt) }
     do {
       let result = try await syncService.startSideChat(
@@ -864,6 +865,12 @@ extension WorkSessionDestinationView {
       sideChatPanelState = .open(sideSessionId: result.session.sessionId, created: result.created ? result.session : nil)
     } catch {
       guard reuse == .fresh else { throw error }
+      // A fresh start that could not fork (the main chat is mid-turn) keeps
+      // the old side chat: back to the choice, which shows why.
+      if syncService.sideChatSessionId(forMainSession: sessionId, summary: composerChatSummary) == sideId {
+        sideChatPanelState = .choice(sideSessionId: sideId, prompt: prompt, turnsBehind: turnsBehind)
+        throw error
+      }
       ADEHaptics.error()
       sideChatPanelState = .failed(error.localizedDescription)
     }

@@ -21,7 +21,8 @@ type SideChatEntry =
   | { kind: "open"; sideSessionId: string; at: number }
   /** The side chat this window ended (null when it did not know which). */
   | { kind: "ended"; sideSessionId: string | null; at: number }
-  | { kind: "starting"; prompt: string; error?: string };
+  /** `replacedEnded`: a fresh start in flight that already ended the side chat it replaces. */
+  | { kind: "starting"; prompt: string; error?: string; replacedEnded?: true };
 
 /**
  * How long this window's own answer outranks a session row that disagrees:
@@ -38,7 +39,12 @@ const entries = new Map<string, SideChatEntry>();
  * the row, which catches up at the next list refresh.
  */
 type HeardSideChatStatus = { answering?: boolean; turnsBehind?: number };
-const liveStatus = new Map<string, HeardSideChatStatus>();
+/**
+ * Heard values beat the row only for `SIDE_CHAT_TRUST_MS` after they were
+ * heard: the row refreshes on every one of these events, so after that it is
+ * as new, and it is right again after a link that dropped one.
+ */
+const liveStatus = new Map<string, HeardSideChatStatus & { at: number }>();
 
 /**
  * A side chat that is behind its main chat, waiting for the person to pick
@@ -50,6 +56,8 @@ export type SideChatChoice = {
   sideSessionId: string;
   turnsBehind: number;
   runtimePin: OpenProjectBinding | null;
+  /** Why the last pick failed, shown on the card. */
+  error?: string;
 };
 const choices = new Map<string, SideChatChoice>();
 /** The side chat the Side chat tool last drew for each main chat: what End means. */
@@ -98,6 +106,7 @@ export function noteSideChat(mainSessionId: string, sideSessionId: string | null
     // start in flight stays on screen, not "none" (which would close its tab).
     if (previous?.kind === "starting") {
       liveStatus.delete(mainSessionId);
+      entries.set(mainSessionId, { ...previous, replacedEnded: true });
       emit();
       return;
     }
@@ -118,11 +127,10 @@ export function noteSideChatEnded(mainSessionId: string, endedSessionId: string 
 
 /** The main chat's side chat started or stopped answering, or fell further behind. */
 export function noteSideChatStatus(mainSessionId: string, patch: HeardSideChatStatus): void {
-  const current = liveStatus.get(mainSessionId) ?? {};
-  const next = { ...current, ...patch };
-  if (next.answering === current.answering && next.turnsBehind === current.turnsBehind) return;
+  const current = liveStatus.get(mainSessionId);
+  const next = { ...current, ...patch, at: Date.now() };
   liveStatus.set(mainSessionId, next);
-  emit();
+  if (next.answering !== current?.answering || next.turnsBehind !== current?.turnsBehind) emit();
 }
 
 export type SideChatStatus = { answering: boolean; turnsBehind: number };
@@ -135,7 +143,11 @@ export function sideChatStatusNow(mainSessionId: string | null | undefined, row:
   return sideChatStatusFrom(mainSessionId ? liveStatus.get(mainSessionId) : undefined, row);
 }
 
-function sideChatStatusFrom(heard: HeardSideChatStatus | undefined, row: SideChatRowStatus | null | undefined): SideChatStatus {
+function sideChatStatusFrom(
+  heardEntry: (HeardSideChatStatus & { at: number }) | undefined,
+  row: SideChatRowStatus | null | undefined,
+): SideChatStatus {
+  const heard = heardEntry && Date.now() - heardEntry.at < SIDE_CHAT_TRUST_MS ? heardEntry : undefined;
   return {
     answering: heard?.answering ?? row?.answering === true,
     turnsBehind: Math.max(0, heard?.turnsBehind ?? row?.turnsBehind ?? 0),
@@ -192,11 +204,23 @@ export async function requestSideChat(args: {
     }
     return result;
   } catch (error) {
-    if (startsNew) noteSideChatStartFailed(mainSessionId, prompt, plainErrorText(error, `${BRAND.NAME} couldn't open the side chat.`));
+    const message = plainErrorText(error, `${BRAND.NAME} couldn't open the side chat.`);
+    // The side chat opened (its pointer arrived) but the question did not go:
+    // keep showing it, and say so, rather than cover it with a failed start.
+    const entry = entries.get(mainSessionId);
+    if (startsNew && entry?.kind === "open") {
+      showToast({ tone: "error", title: "The side chat didn't get your question", message });
+    } else if (reuse === "fresh" && shownSideSessionId && entry?.kind === "starting" && !entry.replacedEnded) {
+      // A fresh start that failed before it ended the old side chat (it could
+      // not fork): the old one is still there, and so is the choice.
+      entries.set(mainSessionId, { kind: "open", sideSessionId: shownSideSessionId, at: Date.now() });
+      if (previousChoice) choices.set(mainSessionId, { ...previousChoice, error: message });
+      emit();
+    } else if (startsNew) noteSideChatStartFailed(mainSessionId, prompt, message);
     // A Continue that failed puts the choice back, with its question, so the
     // card can say why instead of the question vanishing.
     else if (previousChoice && !choices.has(mainSessionId)) {
-      choices.set(mainSessionId, previousChoice);
+      choices.set(mainSessionId, { ...previousChoice, error: message });
       emit();
     }
     throw error;

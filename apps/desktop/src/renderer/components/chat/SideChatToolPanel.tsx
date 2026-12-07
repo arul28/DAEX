@@ -2,8 +2,6 @@ import { ChatsCircle } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { sideChatBehindLabel } from "../../../shared/sideChat";
-import { BRAND } from "../../../shared/brand";
-import { plainErrorText } from "../../lib/plainError";
 import { WorkToolEmptyLine } from "../terminals/workToolChrome";
 import { SIDE_CHAT_TOOL_COLOR, SIDE_CHAT_TOOL_UNAVAILABLE_REASON } from "../terminals/workTools";
 import { Button } from "../ui/Button";
@@ -36,20 +34,18 @@ function HeldQuestion({ text }: { text: string }) {
  */
 function SideChatChoiceCard({ mainSessionId, choice }: { mainSessionId: string; choice: SideChatChoice }) {
   const [busy, setBusy] = useState<"continue" | "fresh" | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  // The last pick's failure rides the choice: the card unmounts while a pick
+  // runs, and the choice comes back with why it failed.
+  const error = choice.error ?? null;
   const pick = (reuse: "continue" | "fresh") => {
     setBusy(reuse);
-    setError(null);
     void requestSideChat({
       mainSessionId,
       prompt: choice.prompt,
       runtimePin: choice.runtimePin,
       reuse,
       shownSideSessionId: choice.sideSessionId,
-    }).catch((pickError: unknown) => {
-      setError(plainErrorText(pickError, `${BRAND.NAME} couldn't open the side chat.`));
-      setBusy(null);
-    });
+    }).catch(() => setBusy(null));
   };
   const behind = sideChatBehindLabel(choice.turnsBehind) ?? "behind";
   return (

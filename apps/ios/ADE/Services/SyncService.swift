@@ -32872,6 +32872,10 @@ struct SyncSideChatPointer: Equatable {
 struct SyncSideChatLiveStatus: Equatable {
   var answering: Bool?
   var turnsBehind: Int?
+  /// When it was last heard. It beats summaries and roster rows only inside
+  /// the pointer trust window: they refresh too, and are right again after a
+  /// link that dropped an event.
+  var learnedAt = Date()
 }
 
 /// `chat.startSideChat` reuse (desktop `AgentChatSideChatReuse`): `continue`
@@ -32946,12 +32950,21 @@ extension SyncService {
   func noteSideChatLiveStatus(mainSessionId: String, answering: Bool?, turnsBehind: Int?) {
     let mainId = mainSessionId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !mainId.isEmpty else { return }
-    var status = sideChatLiveStatus[mainId] ?? SyncSideChatLiveStatus()
+    let previous = sideChatLiveStatus[mainId]
+    var status = previous ?? SyncSideChatLiveStatus()
     if let answering { status.answering = answering }
     if let turnsBehind { status.turnsBehind = max(0, turnsBehind) }
-    guard sideChatLiveStatus[mainId] != status else { return }
+    status.learnedAt = Date()
     sideChatLiveStatus[mainId] = status
-    sideChatRevision &+= 1
+    // The cached summary takes it too, so it holds once the trust window ends.
+    if var cached = chatSummaryCache[mainId] {
+      if let answering { cached.sideChatAnswering = answering }
+      if let turnsBehind { cached.sideChatTurnsBehind = max(0, turnsBehind) }
+      if cached != chatSummaryCache[mainId] { chatSummaryCache[mainId] = cached }
+    }
+    if previous?.answering != status.answering || previous?.turnsBehind != status.turnsBehind {
+      sideChatRevision &+= 1
+    }
   }
 
   /// Whether the main chat's side chat is answering, and how far behind it is:
@@ -32962,7 +32975,9 @@ extension SyncService {
     session: TerminalSessionSummary? = nil
   ) -> (answering: Bool, turnsBehind: Int) {
     let mainId = mainSessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-    let heard = sideChatLiveStatus[mainId]
+    let heard = sideChatLiveStatus[mainId].flatMap { status in
+      Date().timeIntervalSince(status.learnedAt) <= Self.sideChatPointerTrustWindow ? status : nil
+    }
     let known = summary ?? chatSummaryCache[mainId]
     let row = session ?? (known == nil ? activeProjectRosterSession(sessionId: mainId) : nil)
     let answering = heard?.answering ?? known?.sideChatAnswering ?? row?.sideChatAnswering ?? false

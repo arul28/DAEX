@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import {
+  SIDE_CHAT_MAIN_MODEL_ONLY_MESSAGE,
   SIDE_CHAT_UNSUPPORTED_MESSAGE,
   SIDE_CHAT_WAIT_FOR_TURN_MESSAGE,
   buildSideChatFirstPrompt,
@@ -56,7 +57,12 @@ type SideChatManaged = {
   claudeRetainedMedia?: ClaudeRetainedMedia;
 };
 
-type SideChatFork<TManaged> = { wasClosed: boolean; pointToFork: ChatProviderForkPointer<TManaged> };
+type SideChatFork<TManaged> = {
+  wasClosed: boolean;
+  pointToFork: ChatProviderForkPointer<TManaged>;
+  /** Copilot mid-turn: no fork; the side chat asks the main chat's session, on its model. */
+  asksMain: boolean;
+};
 
 type SideChatLineage = { sideChatParentSessionId?: string; sideChatSessionId?: string; sideChatTurnsBehind?: number };
 
@@ -404,7 +410,9 @@ export function createSideChatService<
    */
   const forkForNewSideChat = async (parent: TManaged): Promise<SideChatFork<TManaged>> => {
     const wasClosed = parent.closed;
-    return { wasClosed, pointToFork: await forkMainChatForSide(parent) };
+    const asksMain = parent.session.provider === "copilot"
+      && (parent.session.status === "active" || deps.runtimeMidTurn(parent));
+    return { wasClosed, asksMain, pointToFork: await forkMainChatForSide(parent) };
   };
 
   const createSideChat = async (
@@ -496,11 +504,22 @@ export function createSideChatService<
     if (unavailable) throw deps.unsupportedError(unavailable);
     const pickedModel = requestedModelId ? await deps.resolveSideChatModel(parent, requestedModelId) : null;
 
+    // The model switch and the send run inside the start's turn, so a fresh
+    // start from another client never ends a side chat this one is messaging.
+    const sendTo = async (side: TManaged, existed: boolean): Promise<void> => {
+      if (existed && pickedModel && pickedModel.modelId !== side.session.modelId) {
+        await deps.switchSideChatModel(side, pickedModel.modelId);
+      }
+      if (text) await deps.sendMessage({ sessionId: side.session.id, text }, { routeActiveToSteer: true });
+    };
+
     const opened = await serializeSideChatStart(parentId, async () => {
       const existing = liveSideChatOf(parent);
       if (existing && reuse !== "fresh") {
         const turnsBehind = turnsBehindOf(parent, existing);
-        return { side: existing, created: false, turnsBehind, needsChoice: reuse === "ask" && turnsBehind > 0, endedSessionId: null };
+        const needsChoice = reuse === "ask" && turnsBehind > 0;
+        if (!needsChoice) await sendTo(existing, true);
+        return { side: existing, created: false, turnsBehind, needsChoice, endedSessionId: null };
       }
       if (existing && expected && expected !== existing.session.id) {
         throw new Error("This chat has a different side chat now. Open it before starting a fresh one.");
@@ -512,6 +531,9 @@ export function createSideChatService<
         // Fork first: a fresh start that cannot fork (the main chat is mid-turn
         // on a provider that forks only between turns) keeps the old side chat.
         const fork = await forkForNewSideChat(parent);
+        if (fork.asksMain && pickedModel && pickedModel.modelId !== parent.session.modelId) {
+          throw deps.unsupportedError(SIDE_CHAT_MAIN_MODEL_ONLY_MESSAGE);
+        }
         let endedSessionId: string | null = null;
         if (existing) {
           endedSessionId = existing.session.id;
@@ -523,6 +545,7 @@ export function createSideChatService<
         opened = true;
         const missed = turnsMissedWhileOpening.get(parentId) ?? 0;
         if (missed > 0 && !deps.sideChatAsksMain(side)) setTurnsBehind(parent, missed);
+        await sendTo(side, false);
         return { side, created: true, turnsBehind: parent.session.sideChatTurnsBehind ?? 0, needsChoice: false, endedSessionId };
       } finally {
         const missed = turnsMissedWhileOpening.get(parentId) ?? 0;
@@ -537,12 +560,6 @@ export function createSideChatService<
     const { side } = opened;
     if (opened.needsChoice) {
       return { session: side.session, created: false, turnsBehind: opened.turnsBehind, needsChoice: true };
-    }
-    if (!opened.created && pickedModel && pickedModel.modelId !== side.session.modelId) {
-      await deps.switchSideChatModel(side, pickedModel.modelId);
-    }
-    if (text) {
-      await deps.sendMessage({ sessionId: side.session.id, text }, { routeActiveToSteer: true });
     }
     return {
       session: side.session,
