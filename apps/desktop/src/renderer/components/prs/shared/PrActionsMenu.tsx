@@ -44,7 +44,7 @@ import {
   type PrChatFinding,
 } from "./prChatActions";
 import { readLastMergeMethod } from "./prMergeRailUtils";
-import { useOptionalPrs } from "../state/PrsContext";
+import { useOptionalPrsList } from "../state/PrsContext";
 import { requirePin } from "../../../state/repositoryScope";
 
 /**
@@ -175,7 +175,7 @@ export function usePrActionsMenu(context: PrActionsContext) {
   }, [pr.id, pr.laneId, runtimePinKey]);
 
   // Close and reopen paint the list at once, before the refetch, like a merge.
-  const prs = useOptionalPrs();
+  const prs = useOptionalPrsList();
   const run = React.useCallback(async (key: string, action: () => Promise<void>) => {
     setBusy(key);
     try {

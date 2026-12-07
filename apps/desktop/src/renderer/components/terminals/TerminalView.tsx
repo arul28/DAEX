@@ -221,6 +221,10 @@ type CachedRuntime = {
   webglReleaseTimer: ReturnType<typeof setTimeout> | null;
   /** Its WebGL was released while parked; the next mount asks for it again. */
   webglReleasedWhileParked: boolean;
+  /** Timestamp when this runtime was parked (refs === 0 or hidden), for LRU WebGL eviction. */
+  parkedAtMs: number | null;
+  /** Fingerprint of the last applied theme/font visual options to skip no-op atlas wipes. */
+  lastVisualOptionsKey: string | null;
   inputEnabled: boolean;
   active: boolean;
   visible: boolean;
@@ -996,13 +1000,39 @@ function remeasureTerminalFont(runtime: CachedRuntime): void {
   }
 }
 
+function visualOptionsKey(args: {
+  theme: XtermTheme;
+  preferences: TerminalRenderPreferences;
+  zoomFactor: number;
+  replayMode: boolean;
+}): string {
+  const scrollback = args.replayMode
+    ? Math.max(args.preferences.scrollback, REPLAY_SCROLLBACK_LINES)
+    : args.preferences.scrollback;
+  return JSON.stringify([
+    args.theme,
+    args.preferences.fontFamily || DEFAULT_TERMINAL_FONT_FAMILY,
+    args.preferences.fontSize,
+    args.zoomFactor,
+    args.preferences.lineHeight,
+    scrollback,
+  ]);
+}
+
 function applyRuntimeVisualOptions(
   runtime: CachedRuntime,
   args: {
     theme: XtermTheme;
     preferences: TerminalRenderPreferences;
   },
-) {
+): boolean {
+  const nextKey = visualOptionsKey({
+    theme: args.theme,
+    preferences: args.preferences,
+    zoomFactor: runtime.lastZoomFactor,
+    replayMode: runtime.replayMode,
+  });
+  if (runtime.lastVisualOptionsKey === nextKey) return false;
   try {
     runtime.term.options.theme = args.theme ? { ...args.theme } : undefined;
     runtime.term.options.fontFamily = args.preferences.fontFamily || DEFAULT_TERMINAL_FONT_FAMILY;
@@ -1018,8 +1048,11 @@ function applyRuntimeVisualOptions(
     runtime.term.options.scrollback = runtime.replayMode
       ? Math.max(args.preferences.scrollback, REPLAY_SCROLLBACK_LINES)
       : args.preferences.scrollback;
+    runtime.lastVisualOptionsKey = nextKey;
+    return true;
   } catch {
     // ignore updates after disposal
+    return false;
   }
 }
 
@@ -1857,17 +1890,51 @@ function doFit(runtime: CachedRuntime, forcePtyResize = false) {
       ? { cols: runtime.term.cols, rows: runtime.term.rows }
       : null;
 
-  // Hide cursor before fit to prevent ghost cursor artifact at stale position
-  const cursorLayer = runtime.host.querySelector<HTMLElement>(".xterm-cursor-layer");
-  if (cursorLayer) cursorLayer.style.visibility = "hidden";
-  clearTextureAtlas(runtime);
-
+  let proposed: TerminalDims | undefined;
   try {
-    runtime.fit.fit();
+    proposed = runtime.fit.proposeDimensions?.();
   } catch {
-    if (cursorLayer) cursorLayer.style.visibility = "";
-    incrementHealth(runtime, "fitFailures");
+    proposed = undefined;
+  }
+  const proposedValid = Boolean(
+    proposed
+    && Number.isFinite(proposed.cols)
+    && Number.isFinite(proposed.rows)
+    && proposed.cols >= MIN_VALID_COLS
+    && proposed.rows >= MIN_VALID_ROWS,
+  );
+  const dimsAlreadyMatchTerm = Boolean(
+    proposedValid
+    && proposed
+    && runtime.hasFittedOnce
+    && proposed.cols === runtime.term.cols
+    && proposed.rows === runtime.term.rows,
+  );
+  if (
+    dimsAlreadyMatchTerm
+    && proposed
+    && !forcePtyResize
+    && !runtime.hydratedWhileUnfitted
+    && sameDims(runtime.lastDims, proposed)
+  ) {
     return;
+  }
+
+  // Hide cursor before fit to prevent ghost cursor artifact at stale position.
+  // Never wipe the WebGL glyph atlas on ordinary resizes/fits — atlas clears
+  // belong strictly on font/DPR/zoom/theme/reveal/context-loss transitions.
+  const cursorLayer = dimsAlreadyMatchTerm
+    ? null
+    : runtime.host.querySelector<HTMLElement>(".xterm-cursor-layer");
+  if (!dimsAlreadyMatchTerm) {
+    if (cursorLayer) cursorLayer.style.visibility = "hidden";
+    try {
+      runtime.fit.fit();
+    } catch {
+      if (cursorLayer) cursorLayer.style.visibility = "";
+      incrementHealth(runtime, "fitFailures");
+      return;
+    }
   }
 
   const next = { cols: runtime.term.cols, rows: runtime.term.rows };
@@ -1925,12 +1992,14 @@ function doFit(runtime: CachedRuntime, forcePtyResize = false) {
     }
   }
 
-  // Safety pass for right-edge clipping and stale col counts.
+  // Safety pass for genuinely stale col counts (require at least one full cell
+  // of missing width — sub-cell pixel remainder is normal on most pane widths).
   const viewport = runtime.host.querySelector<HTMLElement>(".xterm-viewport");
   const screen = runtime.host.querySelector<HTMLElement>(".xterm-screen");
-  if (viewport && screen) {
+  if (viewport && screen && next.cols > 0) {
     const slack = viewport.clientWidth - screen.clientWidth;
-    if (slack > 2 && Date.now() - runtime.lastFitSafetyAt > 120) {
+    const cellWidth = screen.clientWidth / next.cols;
+    if (cellWidth > 0 && slack >= cellWidth && Date.now() - runtime.lastFitSafetyAt > 120) {
       runtime.lastFitSafetyAt = Date.now();
       runtime.pendingForceResize = true;
       if (runtime.fitRafId == null) {
@@ -3069,6 +3138,7 @@ function clearWebglReleaseTimer(runtime: CachedRuntime): void {
 
 function scheduleParkedWebglRelease(runtime: CachedRuntime): void {
   clearWebglReleaseTimer(runtime);
+  if (runtime.parkedAtMs == null) runtime.parkedAtMs = Date.now();
   if (runtime.renderer !== "webgl") return;
   runtime.webglReleaseTimer = setTimeout(() => {
     runtime.webglReleaseTimer = null;
@@ -3081,6 +3151,7 @@ function scheduleParkedWebglRelease(runtime: CachedRuntime): void {
 /** On mount: keep the context if it is still held, or ask for it again. */
 function reclaimParkedWebgl(runtime: CachedRuntime): void {
   clearWebglReleaseTimer(runtime);
+  runtime.parkedAtMs = null;
   if (!runtime.webglReleasedWhileParked) return;
   runtime.webglReleasedWhileParked = false;
   runtime.rendererInitStarted = false;
@@ -3173,11 +3244,54 @@ async function setRenderer(runtime: CachedRuntime, mode: TerminalRendererMode): 
   }
 }
 
+function findOldestParkedWebglRuntime(exclude: CachedRuntime): CachedRuntime | null {
+  let victim: CachedRuntime | null = null;
+  let oldestParkedAt = Infinity;
+  // Prefer unmounted parked runtimes (`refs === 0`) first.
+  for (const candidate of webglRuntimes) {
+    if (candidate === exclude || candidate.refs > 0) continue;
+    const parkedAt = candidate.parkedAtMs ?? 0;
+    if (!victim || parkedAt < oldestParkedAt) {
+      victim = candidate;
+      oldestParkedAt = parkedAt;
+    }
+  }
+  if (victim) return victim;
+  // Fall back to hidden runtimes already queued for parked WebGL release.
+  for (const candidate of webglRuntimes) {
+    if (candidate === exclude || candidate.visible || !candidate.webglReleaseTimer) continue;
+    const parkedAt = candidate.parkedAtMs ?? 0;
+    if (!victim || parkedAt < oldestParkedAt) {
+      victim = candidate;
+      oldestParkedAt = parkedAt;
+    }
+  }
+  return victim;
+}
+
 async function initRendererChain(runtime: CachedRuntime) {
   if (runtime.rendererInitStarted || runtime.disposed) return;
   runtime.rendererInitStarted = true;
 
-  if (!terminalWebglRendererEnabled() || webglRuntimes.size >= MAX_WEBGL_TERMINALS) {
+  if (!terminalWebglRendererEnabled()) {
+    await setRenderer(runtime, "dom");
+    return;
+  }
+
+  if (webglRuntimes.size >= MAX_WEBGL_TERMINALS && !webglRuntimes.has(runtime)) {
+    // Evict the oldest parked WebGL runtime to DOM immediately so a newly
+    // visible terminal does not permanently degrade to the slower DOM renderer.
+    const victim = findOldestParkedWebglRuntime(runtime);
+    if (victim) {
+      clearWebglReleaseTimer(victim);
+      victim.webglReleasedWhileParked = true;
+      await setRenderer(victim, "dom");
+    }
+  }
+
+  if (runtime.disposed) return;
+
+  if (webglRuntimes.size >= MAX_WEBGL_TERMINALS && !webglRuntimes.has(runtime)) {
     await setRenderer(runtime, "dom");
     return;
   }
@@ -3326,6 +3440,13 @@ function createRuntime(args: {
     rendererInitStarted: false,
     webglReleaseTimer: null,
     webglReleasedWhileParked: false,
+    parkedAtMs: null,
+    lastVisualOptionsKey: visualOptionsKey({
+      theme: args.theme,
+      preferences: args.preferences,
+      zoomFactor: 1,
+      replayMode: false,
+    }),
     inputEnabled: true,
     active: true,
     visible: true,
@@ -3795,7 +3916,6 @@ export function TerminalView({
       if (w === lastObsWidth && h === lastObsHeight) return;
       lastObsWidth = w;
       lastObsHeight = h;
-      clearTextureAtlas(runtime);
       schedule();
     };
     const obs = new ResizeObserver((entries) => {
@@ -4049,7 +4169,7 @@ export function TerminalView({
     const runtime = runtimeRef.current;
     if (!runtime || runtime.disposed || !runtime.hydrationCompleted) return;
     consumePendingTerminalOffsetAnchor(runtime);
-  });
+  }, [isVisible, ptyId, runtimeProjectRoot, sessionId]);
 
   useEffect(() => {
     const runtime = runtimeRef.current;
@@ -4075,16 +4195,6 @@ export function TerminalView({
 
     if (isVisible) {
       reclaimParkedWebgl(runtime);
-      const redraw = () => {
-        requestAnimationFrame(() => {
-          scheduleFit(runtime, false);
-          try {
-            runtime.term.refresh(0, Math.max(0, runtime.term.rows - 1));
-          } catch {
-            // ignore redraw failures after disposal
-          }
-        });
-      };
       flushPendingFrameWrites(runtime);
       if (runtime.active && runtime.displayedLiveDataBeforeHydration && !terminalShowsRenderableText(runtime)) {
         scheduleHydrationBackfill(runtime, {
@@ -4093,7 +4203,7 @@ export function TerminalView({
           snapshotOnly: true,
         });
       }
-      redraw();
+      scheduleFit(runtime, false);
     } else {
       scheduleParkedWebglRelease(runtime);
     }
@@ -4116,24 +4226,26 @@ export function TerminalView({
     const runtime = runtimeRef.current;
     if (!runtime || runtime.disposed) return;
     const id = requestAnimationFrame(() => {
-      applyRuntimeVisualOptions(runtime, {
+      const changed = applyRuntimeVisualOptions(runtime, {
         theme: termTheme,
         preferences: resolvedPreferences,
       });
+      if (!changed) return;
       clearTextureAtlas(runtime);
       scheduleFit(runtime, false);
     });
     return () => cancelAnimationFrame(id);
   }, [runtimeProjectRoot, resolvedPreferences, sessionId, termTheme]);
 
-  // When this terminal becomes the active tab, force fit + focus + scroll
+  // When this terminal becomes the active tab, schedule fit + focus + scroll
   useEffect(() => {
     if (!isActive) return;
     const runtime = runtimeRef.current;
     if (!runtime || runtime.disposed) return;
 
+    scheduleFit(runtime, true);
     const raf = requestAnimationFrame(() => {
-      doFit(runtime, true);
+      if (runtime.disposed) return;
       if (isVisible && !runtime.term.element?.closest("[data-work-layer-exiting]")) {
         try {
           runtime.term.focus();
@@ -4147,7 +4259,7 @@ export function TerminalView({
     // Second settle pass after CSS transitions complete (only sends PTY resize if dims changed)
     const timer = setTimeout(() => {
       if (runtime.disposed) return;
-      doFit(runtime, false);
+      scheduleFit(runtime, false);
       if (isVisible && !runtime.term.element?.closest("[data-work-layer-exiting]")) {
         try {
           runtime.term.focus();

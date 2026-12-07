@@ -544,6 +544,9 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     () => (availableLaneIdsKey ? availableLaneIdsKey.split("\0") : []),
     [availableLaneIdsKey],
   );
+  const foreignPrTagsCacheRef = useRef(
+    new Map<string, { lane: LaneSummary; prs: readonly PrSummary[]; tags: LaneTabPrTag[] | null }>(),
+  );
   const lanePrTagsByLaneId = useMemo(() => {
     const map = new Map<string, LaneTabPrTag[]>();
     for (const lane of dedupedLanes) {
@@ -553,11 +556,24 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     // Another machine's lanes match only that machine's own PR rows: the tab's
     // PR list and GitHub snapshot link PRs to the tab machine's lane ids. Its
     // PR ids are rows in that machine's database, so the tags drop them and
-    // open by GitHub number instead.
+    // open by GitHub number instead. Cache projected tag arrays per foreign row
+    // so local lane/PR updates keep `LaneSidebarRow` `prs` props referentially stable.
+    const prevCache = foreignPrTagsCacheRef.current;
+    const nextCache = new Map<string, { lane: LaneSummary; prs: readonly PrSummary[]; tags: LaneTabPrTag[] | null }>();
     for (const row of foreignRowByKey.values()) {
-      const tags = selectLaneTabPrTags(row.lane, allMachineLanes.prsByMachineId.get(row.machineId) ?? EMPTY_PRS, []);
-      if (tags.length > 0) map.set(row.key, tags.map((tag) => ({ ...tag, linkedPrId: null })));
+      const machinePrs = allMachineLanes.prsByMachineId.get(row.machineId) ?? EMPTY_PRS;
+      const cached = prevCache.get(row.key);
+      let projected: LaneTabPrTag[] | null;
+      if (cached && cached.lane === row.lane && cached.prs === machinePrs) {
+        projected = cached.tags;
+      } else {
+        const tags = selectLaneTabPrTags(row.lane, machinePrs, []);
+        projected = tags.length > 0 ? tags.map((tag) => ({ ...tag, linkedPrId: null })) : null;
+      }
+      nextCache.set(row.key, { lane: row.lane, prs: machinePrs, tags: projected });
+      if (projected) map.set(row.key, projected);
     }
+    foreignPrTagsCacheRef.current = nextCache;
     return map;
   }, [allMachineLanes.prsByMachineId, dedupedLanes, foreignRowByKey, lanePrTags, laneGithubPrTags]);
 

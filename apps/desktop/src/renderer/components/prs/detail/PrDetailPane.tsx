@@ -61,7 +61,7 @@ import { COLORS, MONO_FONT, SANS_FONT, LABEL_STYLE, cardStyle } from "../../lane
 import { LazyAdeDiffViewer as AdeDiffViewer } from "../../shared/LazyAdeDiffViewer";
 import { DiffFileTree, type DiffFileTreeEntry } from "../../shared/DiffFileTree";
 import { readPersistedFlag, writePersistedFlag } from "../../shared/persistedFlag";
-import { usePrs } from "../state/PrsContext";
+import { usePrsDetail, usePrsList } from "../state/PrsContext";
 import {
   buildUnifiedChecks,
   isPipelineTerminal,
@@ -408,6 +408,12 @@ function fileStatusLabel(status: string): string {
 // ---- Props ----
 type PrDetailPaneProps = {
   pr: PrWithConflicts;
+  /**
+   * When true, reads live status/checks/reviews/comments/snapshot/busy state
+   * directly from `PrsDetailContext` so the parent list view never subscribes
+   * to progressive detail updates.
+   */
+  useContextDetail?: boolean;
   status: PrStatus | null;
   checks: PrCheck[];
   reviews: PrReview[];
@@ -493,14 +499,15 @@ export function PrDetailPane(props: PrDetailPaneProps) {
 function PrDetailPaneOnMachine({
   runtimePin,
   pr,
-  status: liveStatus,
-  checks: liveChecks,
-  reviews: liveReviews,
-  comments: liveComments,
-  snapshotHydration = null,
+  useContextDetail = false,
+  status: propLiveStatus,
+  checks: propLiveChecks,
+  reviews: propLiveReviews,
+  comments: propLiveComments,
+  snapshotHydration: propSnapshotHydration = null,
   snapshotHydrationOwnedByContext: _snapshotHydrationOwnedByContext = false,
-  liveDetailReady = false,
-  detailBusy,
+  liveDetailReady: propLiveDetailReady = false,
+  detailBusy: propDetailBusy,
   lanes,
   mergeMethod,
   onRefresh,
@@ -519,16 +526,21 @@ function PrDetailPaneOnMachine({
 }: PrDetailPaneProps & { runtimePin: OpenProjectBinding }) {
   // The machine every call below targets: the lane owner's when the PR lives on
   // another machine (`runtime`), else the machine of the surrounding PR list
-  // (the repository reader, from `PrsProvider`).
+  // (the repository reader, from `PrsProvider`). Key `onPin` on `runtimePin.key`
+  // so rebuilt pin objects for the same machine never churn fetch callbacks.
   const foreignRuntimePin = runtime?.pin ?? null;
-  const onPin = React.useMemo((): [OpenProjectBinding] => [runtimePin], [runtimePin]);
+  const hasForeignRuntimePin = Boolean(foreignRuntimePin);
+  const runtimePinRef = React.useRef(runtimePin);
+  runtimePinRef.current = runtimePin;
+  const onPin = React.useMemo(
+    (): [OpenProjectBinding] => [runtimePinRef.current],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [runtimePin.key],
+  );
   // Chat hand-offs keep the lane's machine: a foreign chat is focused with its
   // binding and a new chat starts as a draft on the owner machine.
   const chatHandoff = usePrChatHandoff(runtimePin);
   const {
-    detailReviewThreads: ctxReviewThreads,
-    detailDeployments,
-    detailLiveDataPrId: ctxDetailPrId,
     viewerLogin,
     writeViewerLogin,
     isGithubPollStoodDown,
@@ -538,7 +550,32 @@ function PrDetailPaneOnMachine({
     githubPollGeneration,
     markPrTerminalLocally,
     clearPrTerminalLocally,
-  } = usePrs();
+  } = usePrsList();
+  const {
+    detailStatus: ctxDetailStatus,
+    detailChecks: ctxDetailChecks,
+    detailReviews: ctxDetailReviews,
+    detailComments: ctxDetailComments,
+    detailReviewThreads: ctxReviewThreads,
+    detailDeployments,
+    detailSnapshot: ctxDetailSnapshot,
+    detailSnapshotsByPrId: ctxDetailSnapshotsByPrId,
+    detailLiveDataPrId: ctxDetailPrId,
+    detailBusy: ctxDetailBusy,
+  } = usePrsDetail();
+  const liveStatus = useContextDetail ? ctxDetailStatus : propLiveStatus;
+  const liveChecks = useContextDetail ? ctxDetailChecks : propLiveChecks;
+  const liveReviews = useContextDetail ? ctxDetailReviews : propLiveReviews;
+  const liveComments = useContextDetail ? ctxDetailComments : propLiveComments;
+  const snapshotHydration = useContextDetail
+    ? (ctxDetailSnapshot?.prId === pr.id
+        ? ctxDetailSnapshot
+        : ctxDetailSnapshotsByPrId[pr.id] ?? null)
+    : propSnapshotHydration;
+  const liveDetailReady = useContextDetail
+    ? ctxDetailPrId === pr.id
+    : propLiveDetailReady;
+  const detailBusy = useContextDetail ? ctxDetailBusy : propDetailBusy;
   const routeLocation = useLocation();
   const onPrsRoute = routeLocation.pathname === "/prs";
   const initialSnapshotHydration = snapshotHydration?.prId === pr.id ? snapshotHydration : null;
@@ -1015,11 +1052,11 @@ function PrDetailPaneOnMachine({
               }
             }))
             .catch(keepOnFailure(null))
-        : foreignRuntimePin && runtimePin
+        : hasForeignRuntimePin
           // Another machine's PR has no PrsContext live data here: its owner
           // answers status, checks, reviews and comments directly.
           ? Promise.allSettled([
-              window.ade.prs.getStatus(pr.id, runtimePin).then(keepThenApplyIfCurrent(
+              window.ade.prs.getStatus(pr.id, ...onPin).then(keepThenApplyIfCurrent(
                 (value) => (value ? { status: value } : null),
                 (value) => {
                   if (value) {
@@ -1029,21 +1066,21 @@ function PrDetailPaneOnMachine({
                   }
                 },
               )),
-              window.ade.prs.getChecks(pr.id, runtimePin).then(keepThenApplyIfCurrent(
+              window.ade.prs.getChecks(pr.id, ...onPin).then(keepThenApplyIfCurrent(
                 (value) => ({ checks: value }),
                 (value) => {
                   liveChecksLoadedForPrRef.current = pr.id;
                   setSnapshotChecks(value);
                 },
               )),
-              window.ade.prs.getReviews(pr.id, runtimePin).then(keepThenApplyIfCurrent(
+              window.ade.prs.getReviews(pr.id, ...onPin).then(keepThenApplyIfCurrent(
                 (value) => ({ reviews: value }),
                 (value) => {
                   liveReviewsLoadedForPrRef.current = pr.id;
                   setSnapshotReviews(value);
                 },
               )),
-              window.ade.prs.getComments(pr.id, runtimePin).then(keepThenApplyIfCurrent(
+              window.ade.prs.getComments(pr.id, ...onPin).then(keepThenApplyIfCurrent(
                 (value) => ({ comments: value }),
                 (value) => {
                   liveCommentsLoadedForPrRef.current = pr.id;
@@ -1063,7 +1100,7 @@ function PrDetailPaneOnMachine({
       }
     }
     return refusal;
-  }, [applySnapshotHydration, changeSplitKey, fetchActionRuns, fetchCommits, fetchDetail, fetchFiles, foreignRuntimePin, isUnmapped, onPin, pr.id, runtimePin]);
+  }, [applySnapshotHydration, changeSplitKey, fetchActionRuns, fetchCommits, fetchDetail, fetchFiles, hasForeignRuntimePin, isUnmapped, onPin, pr.id, runtimePin.key]);
 
   const refreshReviewThreads = React.useCallback(async () => {
     const requestId = detailLoadSeqRef.current;

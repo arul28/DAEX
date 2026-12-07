@@ -89,26 +89,13 @@ export type OptimisticTerminalState = {
   at: string;
 };
 
-type PrsState = {
+type PrsListState = {
   prs: PrWithConflicts[];
   lanes: LaneSummary[];
   selectedPrId: string | null;
   mergeMethod: MergeMethod;
   loading: boolean;
   error: string | null;
-
-  // Detail state
-  detailStatus: PrStatus | null;
-  detailChecks: PrCheck[];
-  detailReviews: PrReview[];
-  detailComments: PrComment[];
-  detailReviewThreads: PrReviewThread[];
-  detailDeployments: PrDeployment[];
-  detailSnapshot: PrSnapshotHydration | null;
-  detailSnapshotsByPrId: Record<string, PrSnapshotHydration>;
-  detailLiveDataPrId: string | null;
-  detailBusy: boolean;
-
   viewerLogin: string | null;
   writeViewerLogin?: string | null;
 
@@ -124,7 +111,20 @@ type PrsState = {
   optimisticTerminalStates: Record<string, OptimisticTerminalState>;
 };
 
-type PrsContextValue = PrsState & {
+export type PrsDetailContextValue = {
+  detailStatus: PrStatus | null;
+  detailChecks: PrCheck[];
+  detailReviews: PrReview[];
+  detailComments: PrComment[];
+  detailReviewThreads: PrReviewThread[];
+  detailDeployments: PrDeployment[];
+  detailSnapshot: PrSnapshotHydration | null;
+  detailSnapshotsByPrId: Record<string, PrSnapshotHydration>;
+  detailLiveDataPrId: string | null;
+  detailBusy: boolean;
+};
+
+export type PrsListContextValue = PrsListState & {
   /**
    * The machine that holds this surface's PR rows and reads GitHub for it.
    * Null when no machine is online: nothing is read, and the page shows its
@@ -155,7 +155,10 @@ type PrsContextValue = PrsState & {
   ) => void;
 } & GithubPollGovernor;
 
-const PrsContext = createContext<PrsContextValue | null>(null);
+type PrsContextValue = PrsListContextValue & PrsDetailContextValue;
+
+const PrsListContext = createContext<PrsListContextValue | null>(null);
+const PrsDetailContext = createContext<PrsDetailContextValue | null>(null);
 
 const PRS_CONTEXT_CACHE_TTL_MS = 120_000;
 const PRS_DETAIL_CACHE_TTL_MS = 60_000;
@@ -1153,7 +1156,7 @@ function PrsReaderProvider({
     writeViewerLogin,
   ]);
 
-  const value = useMemo<PrsContextValue>(
+  const listValue = useMemo<PrsListContextValue>(
     () => ({
       pin,
       reader,
@@ -1163,16 +1166,6 @@ function PrsReaderProvider({
       mergeMethod,
       loading,
       error,
-      detailStatus,
-      detailChecks,
-      detailReviews,
-      detailComments,
-      detailReviewThreads,
-      detailDeployments,
-      detailSnapshot,
-      detailSnapshotsByPrId,
-      detailLiveDataPrId,
-      detailBusy,
       viewerLogin,
       writeViewerLogin,
       optimisticTerminalStates,
@@ -1205,16 +1198,6 @@ function PrsReaderProvider({
       mergeMethod,
       loading,
       error,
-      detailStatus,
-      detailChecks,
-      detailReviews,
-      detailComments,
-      detailReviewThreads,
-      detailDeployments,
-      detailSnapshot,
-      detailSnapshotsByPrId,
-      detailLiveDataPrId,
-      detailBusy,
       viewerLogin,
       writeViewerLogin,
       refresh,
@@ -1226,20 +1209,78 @@ function PrsReaderProvider({
     ],
   );
 
-  return (
-    <PrsContext.Provider value={value}>
-      <PrRuntimePinProvider value={pin}>{children}</PrRuntimePinProvider>
-    </PrsContext.Provider>
+  const detailValue = useMemo<PrsDetailContextValue>(
+    () => ({
+      detailStatus,
+      detailChecks,
+      detailReviews,
+      detailComments,
+      detailReviewThreads,
+      detailDeployments,
+      detailSnapshot,
+      detailSnapshotsByPrId,
+      detailLiveDataPrId,
+      detailBusy,
+    }),
+    [
+      detailStatus,
+      detailChecks,
+      detailReviews,
+      detailComments,
+      detailReviewThreads,
+      detailDeployments,
+      detailSnapshot,
+      detailSnapshotsByPrId,
+      detailLiveDataPrId,
+      detailBusy,
+    ],
   );
+
+  return (
+    <PrsListContext.Provider value={listValue}>
+      <PrsDetailContext.Provider value={detailValue}>
+        <PrRuntimePinProvider value={pin}>{children}</PrRuntimePinProvider>
+      </PrsDetailContext.Provider>
+    </PrsListContext.Provider>
+  );
+}
+
+/** List-only subscription: immune to progressive detail loads and 60 s detail polls. */
+export function usePrsList(): PrsListContextValue {
+  const ctx = useContext(PrsListContext);
+  if (!ctx) throw new Error("usePrsList must be used within PrsProvider");
+  return ctx;
+}
+
+/** Optional list-only subscription for controls that also render outside the PRs tab. */
+export function useOptionalPrsList(): PrsListContextValue | null {
+  return useContext(PrsListContext);
+}
+
+/** Detail-only subscription for the active PR detail pane. */
+export function usePrsDetail(): PrsDetailContextValue {
+  const ctx = useContext(PrsDetailContext);
+  if (!ctx) throw new Error("usePrsDetail must be used within PrsProvider");
+  return ctx;
+}
+
+/** Optional detail-only subscription. */
+export function useOptionalPrsDetail(): PrsDetailContextValue | null {
+  return useContext(PrsDetailContext);
 }
 
 /** For controls that also render outside the PRs tab, where there is no provider. */
 export function useOptionalPrs(): PrsContextValue | null {
-  return useContext(PrsContext);
+  const list = useContext(PrsListContext);
+  const detail = useContext(PrsDetailContext);
+  return useMemo(
+    () => (list && detail ? { ...list, ...detail } : null),
+    [detail, list],
+  );
 }
 
 export function usePrs(): PrsContextValue {
-  const ctx = useContext(PrsContext);
-  if (!ctx) throw new Error("usePrs must be used within PrsProvider");
-  return ctx;
+  const list = usePrsList();
+  const detail = usePrsDetail();
+  return useMemo(() => ({ ...list, ...detail }), [detail, list]);
 }

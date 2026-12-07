@@ -1,4 +1,4 @@
-import { type ReactNode } from "react";
+import React, { useMemo, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import { HighlightedCode } from "./CodeHighlighter";
 import { MarkdownTableFrame } from "./MarkdownTable";
@@ -338,23 +338,47 @@ export function buildChatMarkdownComponents(tone: Tone = "sky", overrides: Overr
   } satisfies Components;
 }
 
+const CHAT_MARKDOWN_REMARK_PLUGINS: React.ComponentProps<typeof ReactMarkdown>["remarkPlugins"] = [
+  remarkGfm,
+  remarkBareLinkSuffix,
+];
+const CHAT_MARKDOWN_REHYPE_PLUGINS: React.ComponentProps<typeof ReactMarkdown>["rehypePlugins"] = [
+  rehypeRaw,
+  [rehypeSanitize, SAFE_PREVIEW_SCHEMA],
+];
+const defaultChatMarkdownComponentsByTone = new Map<Tone, Components>();
+
+function getDefaultChatMarkdownComponents(tone: Tone): Components {
+  let cached = defaultChatMarkdownComponentsByTone.get(tone);
+  if (!cached) {
+    cached = buildChatMarkdownComponents(tone);
+    defaultChatMarkdownComponentsByTone.set(tone, cached);
+  }
+  return cached;
+}
+
 type ChatMarkdownProps = {
   children: string;
   tone?: Tone;
   componentOverrides?: Overrides;
 };
 
-export function ChatMarkdown({ children, tone = "sky", componentOverrides }: ChatMarkdownProps): ReactNode {
+export const ChatMarkdown = React.memo(function ChatMarkdown({ children, tone = "sky", componentOverrides }: ChatMarkdownProps): ReactNode {
+  const components = useMemo(
+    () => (componentOverrides ? buildChatMarkdownComponents(tone, componentOverrides) : getDefaultChatMarkdownComponents(tone)),
+    [componentOverrides, tone],
+  );
+  const processed = useMemo(() => keepWindowsPathBackslashes(children), [children]);
   return (
     <ReactMarkdown
-      remarkPlugins={[remarkGfm, remarkBareLinkSuffix]}
-      rehypePlugins={[rehypeRaw, [rehypeSanitize, SAFE_PREVIEW_SCHEMA]]}
+      remarkPlugins={CHAT_MARKDOWN_REMARK_PLUGINS}
+      rehypePlugins={CHAT_MARKDOWN_REHYPE_PLUGINS}
       // Keep `file:` and Windows drive hrefs intact — the default transform
       // drops them, which would hide exactly the paths we want to linkify.
       urlTransform={chatMarkdownUrlTransform}
-      components={buildChatMarkdownComponents(tone, componentOverrides)}
+      components={components}
     >
-      {keepWindowsPathBackslashes(children)}
+      {processed}
     </ReactMarkdown>
   );
-}
+});

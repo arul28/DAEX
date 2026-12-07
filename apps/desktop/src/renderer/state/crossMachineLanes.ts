@@ -427,6 +427,10 @@ const EMPTY_CROSS_MACHINE_UNION: CrossMachineUnion = {
   markersByLaneId: EMPTY_MARKERS,
 };
 const EMPTY_LANES: LaneSummary[] = [];
+const EMPTY_RETAINED_SLICES: readonly CrossMachineMachineLanes[] = [];
+const EMPTY_MACHINE_RECORD: Record<string, CrossMachineMachineLanes> = {};
+const EMPTY_BINDING_MAP = new Map<string, CrossMachineMachineLanes>();
+const EMPTY_SESSION_LANE_MAP = new Map<string, string>();
 
 type RetainedCrossMachineSlices = {
   projectStateKey: string | null;
@@ -435,6 +439,27 @@ type RetainedCrossMachineSlices = {
   machinesById: Map<string, CrossMachineMachineLanes>;
   /** Fallback for older callers that have not supplied authoritative scope intent yet. */
   pendingMachineIds: Set<string> | null;
+  /** Derived array & lookup indices, replaced only when `machinesById` actually mutates. */
+  slices: readonly CrossMachineMachineLanes[];
+  byBindingKey: Map<string, CrossMachineMachineLanes>;
+  laneIdBySessionId: Map<string, string>;
+  /** Last root store references reconciled into this slot for O(1) idempotent reads. */
+  lastLive: Record<string, CrossMachineMachineLanes> | null;
+  lastIntended: string[] | null;
+  lastUnionScopeKey: string | null;
+};
+
+const EMPTY_RETAINED_SLOT: RetainedCrossMachineSlices = {
+  projectStateKey: null,
+  repoKey: null,
+  machinesById: new Map(),
+  pendingMachineIds: null,
+  slices: EMPTY_RETAINED_SLICES,
+  byBindingKey: EMPTY_BINDING_MAP,
+  laneIdBySessionId: EMPTY_SESSION_LANE_MAP,
+  lastLive: null,
+  lastIntended: null,
+  lastUnionScopeKey: null,
 };
 
 function repoKeyForBinding(binding: OpenProjectBinding | null | undefined): string | null {
@@ -450,6 +475,12 @@ function emptyRetainedSlices(
     repoKey,
     machinesById: new Map(),
     pendingMachineIds: null,
+    slices: EMPTY_RETAINED_SLICES,
+    byBindingKey: new Map(),
+    laneIdBySessionId: new Map(),
+    lastLive: null,
+    lastIntended: null,
+    lastUnionScopeKey: null,
   };
 }
 
@@ -466,12 +497,86 @@ function retainSlotKey(repoKey: string | null, projectStateKey: string | null): 
  * this repo's Studio slice: it writes a different slot.
  */
 const retainedSlots = new Map<string, RetainedCrossMachineSlices>();
+/** Cross-slot index by binding key so pin lookups stay O(1) without scanning every slot. */
+const retainedByBindingKey = new Map<string, CrossMachineMachineLanes>();
+let rootStoreRetainedSubInstalled = false;
 
 function retainedEntryForPin(pin: OpenProjectBinding): CrossMachineMachineLanes | null {
-  for (const retained of retainedSlots.values()) {
-    for (const entry of retained.machinesById.values()) {
-      if (entry.binding?.key === pin.key) return entry;
+  return retainedByBindingKey.get(pin.key) ?? null;
+}
+
+function ensureRootStoreRetainedSubscription(): void {
+  if (rootStoreRetainedSubInstalled) return;
+  try {
+    if (typeof rootAppStoreApi?.subscribe !== "function") return;
+    rootStoreRetainedSubInstalled = true;
+    rootAppStoreApi.subscribe((state, prev) => {
+      if (
+        state.crossMachineLanesByMachineId === prev.crossMachineLanesByMachineId
+        && state.crossMachineLaneIntendedMachineIds === prev.crossMachineLaneIntendedMachineIds
+        && state.crossMachineLaneScopeKey === prev.crossMachineLaneScopeKey
+      ) {
+        return;
+      }
+      const activeKey = selectActiveProjectStateKey(state);
+      const scopeKey = state.crossMachineLaneScopeKey ?? activeKey;
+      const repoKey = runtime.scope.scopeKey === scopeKey && runtime.scope.repoOriginUrl
+        ? cachedGitRemoteIdentity(runtime.scope.repoOriginUrl)
+        : state.crossMachineLaneScopeKey == null || state.crossMachineLaneScopeKey === activeKey
+          ? repoKeyForBinding(state.projectBinding)
+          : null;
+      reconcileRetainedSlot(state, scopeKey, repoKey);
+    });
+  } catch {
+    // Partial test mocks of `appStore` may omit `rootAppStoreApi`; selectors
+    // still reconcile synchronously on read.
+  }
+}
+
+function clearRetainedSlots(): void {
+  retainedSlots.clear();
+  retainedByBindingKey.clear();
+}
+
+function rebuildGlobalRetainedByBindingKey(): void {
+  retainedByBindingKey.clear();
+  for (const slot of retainedSlots.values()) {
+    for (const [bindingKey, entry] of slot.byBindingKey) {
+      retainedByBindingKey.set(bindingKey, entry);
     }
+  }
+}
+
+function rebuildRetainedSlotDerived(slot: RetainedCrossMachineSlices): void {
+  const slices = slot.machinesById.size === 0
+    ? EMPTY_RETAINED_SLICES
+    : Array.from(slot.machinesById.values());
+  const byBindingKey = new Map<string, CrossMachineMachineLanes>();
+  const laneIdBySessionId = new Map<string, string>();
+  for (const entry of slices) {
+    if (entry.binding?.key) byBindingKey.set(entry.binding.key, entry);
+    for (const session of entry.sessions) {
+      if (!laneIdBySessionId.has(session.id)) {
+        laneIdBySessionId.set(session.id, session.laneId);
+      }
+    }
+  }
+  slot.slices = slices;
+  slot.byBindingKey = byBindingKey;
+  slot.laneIdBySessionId = laneIdBySessionId;
+  rebuildGlobalRetainedByBindingKey();
+}
+
+function findExistingRetainedSlot(
+  repoKey: string | null,
+  projectStateKey: string | null,
+): RetainedCrossMachineSlices | null {
+  const key = retainSlotKey(repoKey, projectStateKey);
+  const existing = retainedSlots.get(key);
+  if (existing) return existing;
+  if (repoKey) {
+    const tabKey = retainSlotKey(null, projectStateKey);
+    if (tabKey !== key) return retainedSlots.get(tabKey) ?? null;
   }
   return null;
 }
@@ -482,7 +587,15 @@ function retainedSlotFor(
 ): RetainedCrossMachineSlices {
   const key = retainSlotKey(repoKey, projectStateKey);
   const existing = retainedSlots.get(key);
-  if (existing) return existing;
+  if (existing) {
+    if (repoKey) {
+      const tabKey = retainSlotKey(null, projectStateKey);
+      if (tabKey !== key && retainedSlots.delete(tabKey)) {
+        rebuildGlobalRetainedByBindingKey();
+      }
+    }
+    return existing;
+  }
   const tabKey = retainSlotKey(null, projectStateKey);
   const pending = repoKey && tabKey !== key ? retainedSlots.get(tabKey) : undefined;
   if (pending) {
@@ -496,6 +609,123 @@ function retainedSlotFor(
   return created;
 }
 
+type RetainedRootSliceState = Pick<
+  AppState,
+  "crossMachineLanesByMachineId" | "crossMachineLaneIntendedMachineIds" | "crossMachineLaneScopeKey"
+>;
+
+/**
+ * Reconciles the root store's live cross-machine union into the owning retain
+ * slot and returns that slot's referentially-stable derived views.
+ *
+ * Idempotent in O(1) when the root inputs have not changed, so Zustand
+ * selectors (`useRetainedCrossMachineSlices`, `useMachineEntryForBinding`,
+ * `useLanesForPin`, `useSessionsForPin`, `useForeignSessionLaneId`) never
+ * mutate inside component `useMemo` and bail out with `Object.is` whenever
+ * an unrelated machine ticks.
+ */
+function reconcileRetainedSlot(
+  rootState: RetainedRootSliceState,
+  projectStateKey: string | null,
+  nextRepoKey: string | null,
+): RetainedCrossMachineSlices {
+  ensureRootStoreRetainedSubscription();
+  const crossMachineLanesByMachineId = rootState.crossMachineLanesByMachineId ?? EMPTY_MACHINE_RECORD;
+  const intendedMachineIds = rootState.crossMachineLaneIntendedMachineIds ?? null;
+  const unionScopeKey = rootState.crossMachineLaneScopeKey ?? null;
+
+  // The live union is one repository. A background tab for another repo must
+  // not copy those machines into its slot (or prune its own with that intent).
+  const ownsUnion = unionScopeKey == null || unionScopeKey === projectStateKey;
+  if (!ownsUnion) {
+    return findExistingRetainedSlot(nextRepoKey, projectStateKey) ?? EMPTY_RETAINED_SLOT;
+  }
+
+  let retained = retainedSlotFor(nextRepoKey, projectStateKey);
+  if (
+    retained.projectStateKey === projectStateKey
+    && retained.lastLive === crossMachineLanesByMachineId
+    && retained.lastIntended === intendedMachineIds
+    && retained.lastUnionScopeKey === unionScopeKey
+  ) {
+    return retained;
+  }
+
+  let mutated = false;
+  if (retained.projectStateKey !== projectStateKey) {
+    // The project state key is the tab's binding key, so a same-repo machine
+    // switch changes it and also clears the live store. Keep slices only when
+    // both sides resolve to the same origin (binding stamp or recents).
+    // Local tabs do not carry gitOriginUrl; guessing "unknown means same
+    // repo" leaked repo A's PTYs into repo B. Fail closed unless the
+    // identities match.
+    const sameKnownRepo = nextRepoKey != null
+      && retained.repoKey != null
+      && nextRepoKey === retained.repoKey;
+    if (intendedMachineIds != null && sameKnownRepo) {
+      retained.projectStateKey = projectStateKey;
+      retained.repoKey = nextRepoKey ?? retained.repoKey;
+    } else {
+      const hadEntries = retained.machinesById.size > 0;
+      retained = emptyRetainedSlices(projectStateKey, nextRepoKey);
+      retainedSlots.set(retainSlotKey(retained.repoKey, projectStateKey), retained);
+      if (hadEntries) mutated = true;
+    }
+  }
+
+  const machines = Object.values(crossMachineLanesByMachineId);
+  if (intendedMachineIds != null) {
+    const intended = new Set(intendedMachineIds);
+    for (const machineId of retained.machinesById.keys()) {
+      if (!intended.has(machineId)) {
+        retained.machinesById.delete(machineId);
+        mutated = true;
+      }
+    }
+    for (const machine of machines) {
+      if (intended.has(machine.machineId) && retained.machinesById.get(machine.machineId) !== machine) {
+        retained.machinesById.set(machine.machineId, machine);
+        mutated = true;
+      }
+    }
+    // Authoritative intent makes arrival bookkeeping unnecessary: absence is
+    // pending until membership says otherwise, however many peers arrive first.
+    retained.pendingMachineIds = null;
+  } else if (machines.length === 0) {
+    // Compatibility fallback while scope identity is still unresolved. Once
+    // intent is published, the branch above becomes the only lifecycle rule.
+    if (retained.machinesById.size > 0 && retained.pendingMachineIds == null) {
+      retained.pendingMachineIds = new Set(retained.machinesById.keys());
+    }
+  } else {
+    const presentMachineIds = new Set(machines.map((machine) => machine.machineId));
+    if (retained.pendingMachineIds == null) {
+      for (const machineId of retained.machinesById.keys()) {
+        if (!presentMachineIds.has(machineId)) {
+          retained.machinesById.delete(machineId);
+          mutated = true;
+        }
+      }
+    }
+    for (const machine of machines) {
+      if (retained.machinesById.get(machine.machineId) !== machine) {
+        retained.machinesById.set(machine.machineId, machine);
+        mutated = true;
+      }
+      retained.pendingMachineIds?.delete(machine.machineId);
+    }
+    if (retained.pendingMachineIds?.size === 0) retained.pendingMachineIds = null;
+  }
+
+  if (mutated) {
+    rebuildRetainedSlotDerived(retained);
+  }
+  retained.lastLive = crossMachineLanesByMachineId;
+  retained.lastIntended = intendedMachineIds;
+  retained.lastUnionScopeKey = unionScopeKey;
+  return retained;
+}
+
 /**
  * One retained cross-machine slice lifecycle for both Work rows and runtime pins.
  *
@@ -507,93 +737,34 @@ function retainedSlotFor(
  */
 export function useRetainedCrossMachineSlices(): readonly CrossMachineMachineLanes[] {
   const projectStateKey = useAppStore(selectActiveProjectStateKey);
-  const projectBinding = useAppStore((s) => s.projectBinding);
-  const crossMachineLanesByMachineId = useRootAppStore((s) => s.crossMachineLanesByMachineId) ?? {};
-  const intendedMachineIds = useRootAppStore((s) => s.crossMachineLaneIntendedMachineIds);
-  const unionScopeKey = useRootAppStore((s) => s.crossMachineLaneScopeKey);
-
-  return useMemo(() => {
-    const nextRepoKey = repoKeyForBinding(projectBinding);
-    let retained = retainedSlotFor(nextRepoKey, projectStateKey);
-    // The live union is one repository. A background tab for another repo must
-    // not copy those machines into its slot (or prune its own with that intent).
-    const ownsUnion = unionScopeKey == null || unionScopeKey === projectStateKey;
-    if (!ownsUnion) {
-      return Array.from(retained.machinesById.values());
-    }
-    if (retained.projectStateKey !== projectStateKey) {
-      // The project state key is the tab's binding key, so a same-repo machine
-      // switch changes it and also clears the live store. Keep slices only when
-      // both sides resolve to the same origin (binding stamp or recents).
-      // Local tabs do not carry gitOriginUrl; guessing "unknown means same
-      // repo" leaked repo A's PTYs into repo B. Fail closed unless the
-      // identities match.
-      const sameKnownRepo = nextRepoKey != null
-        && retained.repoKey != null
-        && nextRepoKey === retained.repoKey;
-      if (intendedMachineIds != null && sameKnownRepo) {
-        retained = {
-          ...retained,
-          projectStateKey,
-          repoKey: nextRepoKey ?? retained.repoKey,
-        };
-      } else {
-        retained = emptyRetainedSlices(projectStateKey, nextRepoKey);
-      }
-      retainedSlots.set(retainSlotKey(retained.repoKey, projectStateKey), retained);
-    }
-
-    const machines = Object.values(crossMachineLanesByMachineId);
-    if (intendedMachineIds != null) {
-      const intended = new Set(intendedMachineIds);
-      for (const machineId of retained.machinesById.keys()) {
-        if (!intended.has(machineId)) retained.machinesById.delete(machineId);
-      }
-      for (const machine of machines) {
-        if (intended.has(machine.machineId)) {
-          retained.machinesById.set(machine.machineId, machine);
-        }
-      }
-      // Authoritative intent makes arrival bookkeeping unnecessary: absence is
-      // pending until membership says otherwise, however many peers arrive first.
-      retained.pendingMachineIds = null;
-    } else if (machines.length === 0) {
-      // Compatibility fallback while scope identity is still unresolved. Once
-      // intent is published, the branch above becomes the only lifecycle rule.
-      if (retained.machinesById.size > 0 && retained.pendingMachineIds == null) {
-        retained.pendingMachineIds = new Set(retained.machinesById.keys());
-      }
-    } else {
-      const presentMachineIds = new Set(machines.map((machine) => machine.machineId));
-      if (retained.pendingMachineIds == null) {
-        for (const machineId of retained.machinesById.keys()) {
-          if (!presentMachineIds.has(machineId)) retained.machinesById.delete(machineId);
-        }
-      }
-      for (const machine of machines) {
-        retained.machinesById.set(machine.machineId, machine);
-        retained.pendingMachineIds?.delete(machine.machineId);
-      }
-      if (retained.pendingMachineIds?.size === 0) retained.pendingMachineIds = null;
-    }
-
-    const slices = Array.from(retained.machinesById.values());
-    return slices;
-  }, [crossMachineLanesByMachineId, intendedMachineIds, projectBinding, projectStateKey, unionScopeKey]);
+  const repoKey = useAppStore((s) => repoKeyForBinding(s.projectBinding));
+  return useRootAppStore((state) => reconcileRetainedSlot(state, projectStateKey, repoKey).slices);
 }
 
-function pickPinnedMachineEntry(
-  pin: OpenProjectBinding | null | undefined,
-  live: CrossMachineMachineLanes | null,
-  retained: readonly CrossMachineMachineLanes[],
+function machineEntryForBindingKey(
+  state: Pick<AppState, "crossMachineLanesByMachineId">,
+  pinKey: string,
 ): CrossMachineMachineLanes | null {
-  if (!pin) return null;
+  const map = state.crossMachineLanesByMachineId;
+  if (!map) return null;
+  for (const machineId in map) {
+    const entry = map[machineId];
+    if (entry?.binding?.key === pinKey) return entry;
+  }
+  return null;
+}
+
+function selectPinnedMachineEntry(
+  state: RetainedRootSliceState,
+  pinKey: string,
+  projectStateKey: string | null,
+  repoKey: string | null,
+): CrossMachineMachineLanes | null {
+  const live = machineEntryForBindingKey(state, pinKey);
   if (live && live.lanes.length > 0) return live;
-  const kept = retained.find((entry) => entry.binding?.key === pin.key)
-    ?? retainedEntryForPin(pin)
-    ?? null;
-  if (kept) return kept;
-  return live;
+  const slot = reconcileRetainedSlot(state, projectStateKey, repoKey);
+  const kept = slot.byBindingKey.get(pinKey) ?? retainedByBindingKey.get(pinKey) ?? null;
+  return kept ?? live;
 }
 
 /**
@@ -616,10 +787,7 @@ export function machineEntryForBinding(
   pin: OpenProjectBinding | null | undefined,
 ): CrossMachineMachineLanes | null {
   if (!pin) return null;
-  for (const entry of Object.values(state.crossMachineLanesByMachineId ?? {})) {
-    if (entry.binding?.key === pin.key) return entry;
-  }
-  return null;
+  return machineEntryForBindingKey(state, pin.key);
 }
 
 function laneCacheKeyForPin(pin: OpenProjectBinding): string {
@@ -631,19 +799,19 @@ function laneCacheKeyForPin(pin: OpenProjectBinding): string {
  * retained Work slices when a same-repo tab switch has already wiped the live
  * map.
  *
- * This is the only correct React reading of {@link machineEntryForBinding}:
- * under `AppStoreProvider` a plain `useAppStore` resolves to the project-scoped
- * store, which never carries `crossMachineLanesByMachineId` at all.
+ * Narrowly keyed on `pin?.key`: unrelated remote/cloud machine ticks return the
+ * exact same object reference (or `null` when unpinned) and bail out with
+ * `Object.is` and zero re-renders.
  */
 export function useMachineEntryForBinding(
   pin: OpenProjectBinding | null | undefined,
 ): CrossMachineMachineLanes | null {
-  const live = useRootAppStore((state) => machineEntryForBinding(state, pin));
-  const retained = useRetainedCrossMachineSlices();
-  return useMemo(
-    () => pickPinnedMachineEntry(pin, live, retained),
-    [live, pin, retained],
-  );
+  const pinKey = pin?.key ?? null;
+  const projectStateKey = useAppStore((s) => (pinKey ? selectActiveProjectStateKey(s) : null));
+  const repoKey = useAppStore((s) => (pinKey ? repoKeyForBinding(s.projectBinding) : null));
+  return useRootAppStore((state) => (
+    pinKey ? selectPinnedMachineEntry(state, pinKey, projectStateKey, repoKey) : null
+  ));
 }
 
 /**
@@ -658,24 +826,24 @@ export function useForeignSessionLaneId(
   sessionId: string | null,
   presentLocally: boolean,
 ): string | null {
-  const liveId = useRootAppStore((state) => {
-    if (!sessionId || presentLocally) return null;
-    for (const machine of Object.values(state.crossMachineLanesByMachineId ?? {})) {
-      const session = machine.sessions.find((candidate) => candidate.id === sessionId);
-      if (session) return session.laneId;
+  const activeSessionId = sessionId && !presentLocally ? sessionId : null;
+  const projectStateKey = useAppStore((s) => (activeSessionId ? selectActiveProjectStateKey(s) : null));
+  const repoKey = useAppStore((s) => (activeSessionId ? repoKeyForBinding(s.projectBinding) : null));
+  return useRootAppStore((state) => {
+    if (!activeSessionId) return null;
+    const map = state.crossMachineLanesByMachineId;
+    if (map) {
+      for (const machineId in map) {
+        const machine = map[machineId];
+        if (!machine) continue;
+        for (const candidate of machine.sessions) {
+          if (candidate.id === activeSessionId) return candidate.laneId;
+        }
+      }
     }
-    return null;
+    const slot = reconcileRetainedSlot(state, projectStateKey, repoKey);
+    return slot.laneIdBySessionId.get(activeSessionId) ?? null;
   });
-  const retained = useRetainedCrossMachineSlices();
-  return useMemo(() => {
-    if (liveId) return liveId;
-    if (!sessionId || presentLocally) return null;
-    for (const machine of retained) {
-      const session = machine.sessions.find((candidate) => candidate.id === sessionId);
-      if (session) return session.laneId;
-    }
-    return null;
-  }, [liveId, presentLocally, retained, sessionId]);
 }
 
 /**
@@ -702,24 +870,26 @@ export function usePinTargetsTab(pin: { key: string } | null | undefined): boole
  * Returns null for an absent pin so callers keep their own unpinned source
  * (`state.lanes`, `availableLanes`, …) explicitly rather than by accident.
  *
- * Each half is read from the store that actually owns it: the union from the
- * root store, the warm lane cache from the surrounding (project-scoped) store.
- * A single `useAppStore` read of both would resolve the union against a scoped
- * store and see nothing at all.
+ * Narrowly selects `lanes` for `pin?.key`, so unrelated machines and even
+ * session-only ticks on the pinned machine bail out with zero re-renders.
  */
 export function useLanesForPin(
   pin: OpenProjectBinding | null | undefined,
 ): LaneSummary[] | null {
-  const entry = useMachineEntryForBinding(pin);
+  const pinKey = pin?.key ?? null;
+  const pinCacheKey = pin ? laneCacheKeyForPin(pin) : null;
+  const projectStateKey = useAppStore((s) => (pinKey ? selectActiveProjectStateKey(s) : null));
+  const repoKey = useAppStore((s) => (pinKey ? repoKeyForBinding(s.projectBinding) : null));
+  const entryLanes = useRootAppStore((state) => (
+    pinKey ? selectPinnedMachineEntry(state, pinKey, projectStateKey, repoKey)?.lanes ?? null : null
+  ));
   // A pin that names the tab's own copy reads the tab's live lane list.
   const tabLanes = useAppStore((state) =>
-    (pin && pin.key === state.projectBinding?.key ? state.lanes : null));
-  const cached = useAppStore((state) =>
-    (pin ? state.laneCacheByProject[laneCacheKeyForPin(pin)] ?? null : null));
-  return useMemo(
-    () => (!pin ? null : tabLanes ?? entry?.lanes ?? cached?.lanes ?? EMPTY_LANES),
-    [cached, entry, pin, tabLanes],
-  );
+    (pinKey && pinKey === state.projectBinding?.key ? state.lanes : null));
+  const cachedLanes = useAppStore((state) =>
+    (pinCacheKey ? state.laneCacheByProject[pinCacheKey]?.lanes ?? null : null));
+  if (!pinKey) return null;
+  return tabLanes ?? entryLanes ?? cachedLanes ?? EMPTY_LANES;
 }
 
 const EMPTY_SESSIONS: TerminalSessionSummary[] = [];
@@ -733,13 +903,17 @@ const EMPTY_SESSIONS: TerminalSessionSummary[] = [];
 export function useSessionsForPin(
   pin: OpenProjectBinding | null | undefined,
 ): TerminalSessionSummary[] | null {
-  const entry = useMachineEntryForBinding(pin);
-  const cached = useAppStore((state) =>
-    (pin ? state.sessionsCacheByProject[projectStateKeyForBinding(pin)] ?? null : null));
-  return useMemo(
-    () => (!pin ? null : entry?.sessions ?? cached ?? EMPTY_SESSIONS),
-    [cached, entry, pin],
-  );
+  const pinKey = pin?.key ?? null;
+  const pinStateKey = pin ? projectStateKeyForBinding(pin) : null;
+  const projectStateKey = useAppStore((s) => (pinKey ? selectActiveProjectStateKey(s) : null));
+  const repoKey = useAppStore((s) => (pinKey ? repoKeyForBinding(s.projectBinding) : null));
+  const entrySessions = useRootAppStore((state) => (
+    pinKey ? selectPinnedMachineEntry(state, pinKey, projectStateKey, repoKey)?.sessions ?? null : null
+  ));
+  const cachedSessions = useAppStore((state) =>
+    (pinStateKey ? state.sessionsCacheByProject[pinStateKey] ?? null : null));
+  if (!pinKey) return null;
+  return entrySessions ?? cachedSessions ?? EMPTY_SESSIONS;
 }
 
 /**
@@ -1583,7 +1757,7 @@ onKeptSlicesForgotten(() => {
   const store = rootAppStoreApi.getState();
   const machineIds = Object.keys(store.crossMachineLanesByMachineId);
   if (machineIds.length > 0) store.dropCrossMachineLanes(machineIds);
-  retainedSlots.clear();
+  clearRetainedSlots();
   sessionFeeds.forgetUnlistedChats();
   runtime.laneReadAtMsByMachineId.clear();
   runtime.laneStatusReadAtMsByMachineId.clear();
@@ -3641,7 +3815,7 @@ export function resetCrossMachineLaneSyncForTest(): void {
   runtime.connections = [];
   pendingForeignOptimisticSessionsByBinding.clear();
   pendingForeignPinsByBinding.clear();
-  retainedSlots.clear();
+  clearRetainedSlots();
   projectListReadAtMs.clear();
   refusedLocalCopyKeys.clear();
   runtime.scope = {

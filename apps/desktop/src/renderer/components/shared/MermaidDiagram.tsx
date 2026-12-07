@@ -35,7 +35,29 @@ let mermaidPromise: Promise<MermaidApi> | null = null;
 const MERMAID_DEFAULT_SECURE_KEYS = ["secure", "securityLevel", "startOnLoad", "maxTextSize", "suppressErrorRendering", "maxEdges"];
 let renderSeq = 0;
 let renderQueue: Promise<unknown> = Promise.resolve();
-const renderCache = new Map<string, { promise: Promise<MermaidRenderResult>; settled: boolean }>();
+type MermaidCacheEntry = {
+  promise: Promise<MermaidRenderResult>;
+  settled: boolean;
+  resolved?: MermaidRenderResult;
+};
+
+const renderCache = new Map<string, MermaidCacheEntry>();
+
+function mermaidCacheKey(source: string, theme: "dark" | "light"): string {
+  return `${theme}\u0000${source}`;
+}
+
+/** Synchronous cache lookup so virtualized remounts paint at final SVG height on frame 1. */
+function readCachedMermaid(source: string, theme: "dark" | "light"): MermaidRenderResult | null {
+  if (!source.trim()) return { ok: false, kind: "parse", error: "Empty diagram." };
+  const key = mermaidCacheKey(source, theme);
+  const entry = renderCache.get(key);
+  if (!entry?.resolved) return null;
+  // Refresh insertion order so hot diagrams stay in cache under trimCache().
+  renderCache.delete(key);
+  renderCache.set(key, entry);
+  return entry.resolved;
+}
 
 function loadMermaid(): Promise<MermaidApi> {
   if (!mermaidPromise) {
@@ -70,7 +92,7 @@ function appBackgroundColor(theme: "dark" | "light"): string {
  * theme and renders before the next one can change it.
  */
 function renderMermaid(source: string, theme: "dark" | "light"): Promise<MermaidRenderResult> {
-  const key = `${theme}\u0000${source}`;
+  const key = mermaidCacheKey(source, theme);
   const cached = renderCache.get(key);
   if (cached) return cached.promise;
   const job = renderQueue.then(async (): Promise<MermaidRenderResult> => {
@@ -105,12 +127,16 @@ function renderMermaid(source: string, theme: "dark" | "light"): Promise<Mermaid
     }
   });
   renderQueue = job.catch(() => undefined);
-  const entry = { promise: job, settled: false };
+  const entry: MermaidCacheEntry = { promise: job, settled: false };
   renderCache.set(key, entry);
   void job.then((result) => {
     entry.settled = true;
     // A failed import is not a property of the source: drop it so Retry runs again.
-    if (!result.ok && result.kind === "load") renderCache.delete(key);
+    if (!result.ok && result.kind === "load") {
+      renderCache.delete(key);
+    } else {
+      entry.resolved = result;
+    }
     trimCache();
   });
   return job;
@@ -179,20 +205,25 @@ export function MermaidDiagram({
 }) {
   const theme = useAppThemeMode();
   const trimmed = React.useMemo(() => source.replace(/\n+$/, ""), [source]);
-  const [result, setResult] = React.useState<MermaidRenderResult | null>(null);
-  const [lastGoodSvg, setLastGoodSvg] = React.useState<string | null>(null);
+  const [result, setResult] = React.useState<MermaidRenderResult | null>(() => readCachedMermaid(trimmed, theme));
+  const [lastGoodSvg, setLastGoodSvg] = React.useState<string | null>(() => {
+    const initial = readCachedMermaid(trimmed, theme);
+    return initial?.ok ? initial.svg : null;
+  });
   const [attempt, setAttempt] = React.useState(0);
   const [showCode, setShowCode] = React.useState(false);
   const [copied, setCopied] = React.useState(false);
   const [lightboxUrl, setLightboxUrl] = React.useState<string | null>(null);
 
   React.useEffect(() => {
-    let cancelled = false;
-    setResult(null);
-    if (!trimmed.trim()) {
-      setResult({ ok: false, kind: "parse", error: "Empty diagram." });
+    const cached = readCachedMermaid(trimmed, theme);
+    if (cached !== null) {
+      setResult((prev) => (prev === cached ? prev : cached));
+      if (cached.ok) setLastGoodSvg((prev) => (prev === cached.svg ? prev : cached.svg));
       return;
     }
+    let cancelled = false;
+    setResult(null);
     void renderMermaid(trimmed, theme).then((next) => {
       if (cancelled) return;
       setResult(next);

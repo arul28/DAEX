@@ -46,6 +46,12 @@ const DELETED_CLOUD_COMPUTER_REASON = `This lane's ${BRAND.CLOUD_NAME} computer 
  * shared with History, which shows the lane the Lanes list has selected.
  */
 const NO_LANES: LaneSummary[] = [];
+const DELETED_CLOUD_MACHINE_CHIP: MachineChipModel = {
+  machineId: DELETED_CLOUD_COMPUTER_MACHINE_ID,
+  machineName: ADE_CLOUD_NAME,
+  online: true,
+  isThisMachine: false,
+};
 
 const useForeignLaneSelectionStore = create<{ byProject: Record<string, string | null> }>(() => ({ byProject: {} }));
 
@@ -176,6 +182,20 @@ export function useLanesPageMachines({
     && !isCloudMachine(activeMachine);
   // The tab machine's own lanes leave the list while it is offline.
   const shownLocalLanes = tabMachineOffline ? NO_LANES : localLanes;
+  // Local lane ticks only affect `foreignLanes` when `deletedCloudLanes` is
+  // non-empty (to suppress a deleted cloud lane that another computer revived).
+  // Gating on a sorted ID-set key keeps local status/PTY churn from rebuilding
+  // foreign row projections.
+  const shownLocalLaneIdsKey = useMemo(() => {
+    if (deletedCloudLanes.length === 0) return "";
+    return shownLocalLanes.map((lane) => lane.id).sort().join("\u0000");
+  }, [deletedCloudLanes.length, shownLocalLanes]);
+  const projectedViewLaneCacheRef = useRef(
+    new Map<string, { source: LaneSummary; projected: LaneSummary }>(),
+  );
+  const deletedLaneCacheRef = useRef(
+    new Map<string, { base: LaneSummary; name: string; branchRef: string; lane: LaneSummary }>(),
+  );
 
   const foreignLanes = useMemo<ForeignLaneModel & { deletedLaneByKey: ReadonlyMap<string, CloudLaneWithoutComputerRow> }>(() => {
     const rowByKey = new Map<string, MachineLane>();
@@ -191,41 +211,65 @@ export function useLanesPageMachines({
       if (machineLanes) machineLanes.push(row.lane);
       else realLanesByMachineId.set(row.machineId, [row.lane]);
     }
-    // A lane that a computer lists again (another device started it) is that computer's row.
-    // Only the rows the list shows count: the tab's own lanes leave it while that machine is offline.
-    const listedLaneIds = new Set([...shownLocalLanes.map((lane) => lane.id), ...[...rowByKey.values()].map((row) => row.lane.id)]);
-    for (const deleted of deletedCloudLanes) {
-      if (listedLaneIds.has(deleted.laneId)) continue;
-      const base = deleted.lane ?? (deleted.kept ? keptLaneSummary(deleted.kept) : null);
-      if (!base) continue;
-      const key = foreignLaneKey(DELETED_CLOUD_COMPUTER_MACHINE_ID, deleted.laneId);
-      const kept = deleted.kept ? keptLaneSummary(deleted.kept) : null;
-      // The kept record knows the lane's branch; its saved chats do not.
-      const lane: LaneSummary = { ...base, name: deleted.laneName, branchRef: base.branchRef || kept?.branchRef || "" };
-      deletedLaneByKey.set(key, deleted);
-      rowByKey.set(key, {
-        key,
-        lane,
-        machineId: DELETED_CLOUD_COMPUTER_MACHINE_ID,
-        machineName: ADE_CLOUD_NAME,
-        online: false,
-        isThisMachine: false,
-        isActiveBinding: false,
-        binding: null,
-        pin: null,
-        address: null,
-        routable: false,
-        hasRepo: false,
-        deviceId: null,
-        hostname: null,
-        version: null,
-      });
+    const prevDeletedCache = deletedLaneCacheRef.current;
+    const nextDeletedCache = new Map<string, { base: LaneSummary; name: string; branchRef: string; lane: LaneSummary }>();
+    if (deletedCloudLanes.length > 0) {
+      // A lane that a computer lists again (another device started it) is that computer's row.
+      // Only the rows the list shows count: the tab's own lanes leave it while that machine is offline.
+      const listedLaneIds = new Set<string>(shownLocalLaneIdsKey ? shownLocalLaneIdsKey.split("\u0000") : []);
+      for (const row of rowByKey.values()) listedLaneIds.add(row.lane.id);
+      for (const deleted of deletedCloudLanes) {
+        if (listedLaneIds.has(deleted.laneId)) continue;
+        const base = deleted.lane ?? (deleted.kept ? keptLaneSummary(deleted.kept) : null);
+        if (!base) continue;
+        const key = foreignLaneKey(DELETED_CLOUD_COMPUTER_MACHINE_ID, deleted.laneId);
+        const kept = deleted.kept ? keptLaneSummary(deleted.kept) : null;
+        // The kept record knows the lane's branch; its saved chats do not.
+        const branchRef = base.branchRef || kept?.branchRef || "";
+        const cachedDeleted = prevDeletedCache.get(key);
+        const lane: LaneSummary = cachedDeleted
+          && cachedDeleted.base === base
+          && cachedDeleted.name === deleted.laneName
+          && cachedDeleted.branchRef === branchRef
+          ? cachedDeleted.lane
+          : { ...base, name: deleted.laneName, branchRef };
+        nextDeletedCache.set(key, { base, name: deleted.laneName, branchRef, lane });
+        deletedLaneByKey.set(key, deleted);
+        rowByKey.set(key, {
+          key,
+          lane,
+          machineId: DELETED_CLOUD_COMPUTER_MACHINE_ID,
+          machineName: ADE_CLOUD_NAME,
+          online: false,
+          isThisMachine: false,
+          isActiveBinding: false,
+          binding: null,
+          pin: null,
+          address: null,
+          routable: false,
+          hasRepo: false,
+          deviceId: null,
+          hostname: null,
+          version: null,
+        });
+      }
     }
+    deletedLaneCacheRef.current = nextDeletedCache;
+    // Preserve per-row projected LaneSummary identity whenever the source lane
+    // object is unchanged so `React.memo` on `LaneSidebarRow` bails out.
+    const prevProjectedCache = projectedViewLaneCacheRef.current;
+    const nextProjectedCache = new Map<string, { source: LaneSummary; projected: LaneSummary }>();
     for (const row of rowByKey.values()) {
-      viewLanes.push({ ...row.lane, id: row.key });
+      const cached = prevProjectedCache.get(row.key);
+      const projected = cached && cached.source === row.lane
+        ? cached.projected
+        : { ...row.lane, id: row.key };
+      nextProjectedCache.set(row.key, { source: row.lane, projected });
+      viewLanes.push(projected);
     }
+    projectedViewLaneCacheRef.current = nextProjectedCache;
     return { rowByKey, viewLanes, realLanesByMachineId, deletedLaneByKey };
-  }, [allMachineLanes, deletedCloudLanes, goneMachineIds, reconnectingIdSet, restingMachineIds, shownLocalLanes]);
+  }, [allMachineLanes, deletedCloudLanes, goneMachineIds, reconnectingIdSet, restingMachineIds, shownLocalLaneIdsKey]);
   const deletedLaneByKey = foreignLanes.deletedLaneByKey;
   const deletedLaneByKeyRef = useRef(deletedLaneByKey);
   deletedLaneByKeyRef.current = deletedLaneByKey;
@@ -367,30 +411,39 @@ export function useLanesPageMachines({
   // hover card names it while the project has lanes on more than one machine.
   // An ADE Cloud lane's computer reads "ADE Cloud".
   const cloudMachineLabel = useMachineLabelForMachine();
+  const machineChipCacheRef = useRef(new Map<string, MachineChipModel>());
   const machineByLaneId = useMemo(() => {
     if (!multiMachine) return undefined;
+    const prevChips = machineChipCacheRef.current;
     const byMachineId = new Map<string, MachineChipModel>();
     for (const machine of liveMachines) {
       const chip = machineChipFor(machine);
-      byMachineId.set(machine.machineId, {
-        ...chip,
-        ...(staleUpdatedAtByMachineId.has(chip.machineId)
-          ? { staleUpdatedAtMs: staleUpdatedAtByMachineId.get(chip.machineId) ?? null }
-          : {}),
-        // An asleep ADE Cloud computer is not offline: opening wakes it.
-        online: chip.online || restingMachineIds.has(chip.machineId),
-        machineName: chip.isThisMachine
-          ? THIS_MACHINE_NAME
-          : cloudMachineLabel({ machineId: chip.machineId, name: chip.machineName }),
-      });
+      const hasStale = staleUpdatedAtByMachineId.has(chip.machineId);
+      const staleUpdatedAtMs = hasStale ? (staleUpdatedAtByMachineId.get(chip.machineId) ?? null) : undefined;
+      const online = chip.online || restingMachineIds.has(chip.machineId);
+      const machineName = chip.isThisMachine
+        ? THIS_MACHINE_NAME
+        : cloudMachineLabel({ machineId: chip.machineId, name: chip.machineName });
+      const prev = prevChips.get(machine.machineId);
+      const nextChip: MachineChipModel = prev
+        && prev.machineId === chip.machineId
+        && prev.machineName === machineName
+        && prev.online === online
+        && prev.isThisMachine === chip.isThisMachine
+        && prev.staleUpdatedAtMs === staleUpdatedAtMs
+        ? prev
+        : {
+            ...chip,
+            ...(hasStale ? { staleUpdatedAtMs } : {}),
+            // An asleep ADE Cloud computer is not offline: opening wakes it.
+            online,
+            machineName,
+          };
+      byMachineId.set(machine.machineId, nextChip);
     }
     // A deleted computer's lane is still an ADE Cloud lane, as an asleep one's is.
-    byMachineId.set(DELETED_CLOUD_COMPUTER_MACHINE_ID, {
-      machineId: DELETED_CLOUD_COMPUTER_MACHINE_ID,
-      machineName: ADE_CLOUD_NAME,
-      online: true,
-      isThisMachine: false,
-    });
+    byMachineId.set(DELETED_CLOUD_COMPUTER_MACHINE_ID, DELETED_CLOUD_MACHINE_CHIP);
+    machineChipCacheRef.current = byMachineId;
     const map = new Map<string, MachineChipModel>();
     for (const lane of allViewLanes) {
       const machineId = machineIdForKey(lane.id);
