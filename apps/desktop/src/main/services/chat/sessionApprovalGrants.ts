@@ -42,6 +42,7 @@ export function toolSessionApprovalKey(toolKey: string, input: unknown, isShell:
   if (!isShell) return toolKey;
   const record = input && typeof input === "object" && !Array.isArray(input) ? input as Record<string, unknown> : null;
   const raw = typeof record?.command === "string" ? record.command : typeof record?.cmd === "string" ? record.cmd : "";
-  const command = raw.trim();
-  return command ? `${toolKey}:command:${JSON.stringify(command)}` : null;
+  // The text exactly as it runs: trailing whitespace can change what a shell
+  // does (`rm build\ ` names `build `), so only emptiness is judged trimmed.
+  return raw.trim() ? `${toolKey}:command:${JSON.stringify(raw)}` : null;
 }
