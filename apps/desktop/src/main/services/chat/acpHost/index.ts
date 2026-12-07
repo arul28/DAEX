@@ -109,6 +109,7 @@ export {
   acpHasTranscript,
   acpInvocationKey,
   AcpModeUnsupportedError,
+  AcpRuntimeSupersededError,
   createAcpRuntime,
   resolveAcpConfigValue,
   runningAcpBackgroundTaskIds,

@@ -1804,6 +1804,7 @@ import {
   acpHasTranscript,
   acpInvocationKey,
   AcpModeUnsupportedError,
+  AcpRuntimeSupersededError,
   buildAcpPromptBlocks,
   acpSessionPool,
   createAcpRuntime,
@@ -42852,13 +42853,36 @@ export function createAgentChatService(args: {
    */
   const presentAcpPermissionRequest = (
     managed: ManagedChatSession,
-    runtime: AcpRuntime,
+    /** The runtime whose session the request came in on; null while it opens. */
+    from: AcpRuntime | null,
     pending: AcpPendingPermission,
   ): void => {
-    if (managed.runtime !== runtime) {
-      pending.cancel();
-      return;
+    const live = managed.runtime?.kind === "acp" ? managed.runtime : null;
+    if (!live || live !== from) {
+      // A request on a runtime the chat no longer runs. When the live runtime
+      // carries the same agent session on the same process, the request is
+      // its own: it gets the live runtime's policy (Full access answers it).
+      // Anything else is cancelled, which the agent reads as a refusal, so it
+      // is never silent.
+      const forwarded = live !== null
+        && live.session.sessionId === pending.sessionId
+        && (from === null || live.session.connection === from.session.connection);
+      logger.warn("agent_chat.acp_permission_stale_runtime", {
+        sessionId: managed.session.id,
+        provider: managed.session.provider,
+        acpSessionId: pending.sessionId,
+        toolCallId: pending.toolCall.toolCallId,
+        fromAcpSessionId: from?.session.sessionId ?? null,
+        liveAcpSessionId: live?.session.sessionId ?? null,
+        liveRuntimeKind: managed.runtime?.kind ?? null,
+        forwarded,
+      });
+      if (!forwarded) {
+        pending.cancel();
+        return;
+      }
     }
+    const runtime: AcpRuntime = live;
     const request = pendingPermissionToInputRequest({
       pending,
       source: "acp",
@@ -43043,15 +43067,36 @@ export function createAgentChatService(args: {
    * agent. A joined send resumes after the first one, which by then has its
    * turn, so it queues behind it.
    */
-  const ensureAcpSessionRuntime = (managed: ManagedChatSession): Promise<AcpRuntime> => {
+  const ensureAcpSessionRuntime = (managed: ManagedChatSession, retried = false): Promise<AcpRuntime> => {
     if (acpRuntimeStarts.get(managed)?.epoch === runtimeTeardownEpoch(managed)) {
       logger.info("agent_chat.acp_runtime_start_joined", { sessionId: managed.session.id });
     }
     let ownStart: Promise<AcpRuntime> | null = null;
     // Read only after this start's first await, by when `ownStart` is set.
     const isOwnStart = () => ownStart !== null && acpRuntimeStarts.get(managed)?.promise === ownStart;
-    ownStart = joinRuntimeStart(acpRuntimeStarts, managed, () => startAcpSessionRuntime(managed, isOwnStart));
-    return ownStart;
+    // Still the start the chat's runtime comes from: no teardown and no newer
+    // start since. Before its first await it runs inside `joinRuntimeStart`,
+    // so it is the current one by definition.
+    const isCurrentStart = () => {
+      if (ownStart === null) return true;
+      const entry = acpRuntimeStarts.get(managed);
+      return entry?.promise === ownStart && entry.epoch === runtimeTeardownEpoch(managed);
+    };
+    ownStart = joinRuntimeStart(
+      acpRuntimeStarts,
+      managed,
+      () => startAcpSessionRuntime(managed, { isOwnStart, isCurrentStart }),
+    );
+    return ownStart.catch((error: unknown) => {
+      // A teardown or a newer start superseded this start while it opened,
+      // and its runtime was released, not adopted. Its senders take the
+      // chat's current start (joined, or a fresh one) once, unless the chat
+      // itself is gone.
+      if (!(error instanceof AcpRuntimeSupersededError) || retried || managedSessions.get(managed.session.id) !== managed) {
+        throw error;
+      }
+      return ensureAcpSessionRuntime(managed, true);
+    });
   };
 
   /**
@@ -43063,9 +43108,14 @@ export function createAgentChatService(args: {
    */
   const startAcpSessionRuntime = async (
     managed: ManagedChatSession,
-    /** True while this start is still the chat's shared one (`ensureAcpSessionRuntime`). */
-    isOwnStart: () => boolean,
+    start: {
+      /** True while this start is still the chat's shared one (`ensureAcpSessionRuntime`). */
+      isOwnStart: () => boolean;
+      /** True while no teardown or newer start has superseded it. */
+      isCurrentStart: () => boolean;
+    },
   ): Promise<AcpRuntime> => {
+    const { isOwnStart, isCurrentStart } = start;
     const provider = managed.session.provider;
     if (!isAcpChatProvider(provider)) {
       throw new Error(`Session '${managed.session.id}' is not an ACP chat.`);
@@ -43225,6 +43275,12 @@ export function createAgentChatService(args: {
       }))
       : null;
 
+    // Superseded during the waits above: it must neither tear down nor reuse
+    // the runtime a newer start may already have put on the chat.
+    if (!isCurrentStart()) {
+      logger.info("agent_chat.acp_runtime_start_superseded", { sessionId: managed.session.id, provider, stage: "before_open" });
+      throw new AcpRuntimeSupersededError(dialect.displayName);
+    }
     const existing = managed.runtime;
     const runtime = await createAcpRuntime<QueuedSteer>({
       owner: managed,
@@ -43292,13 +43348,7 @@ export function createAgentChatService(args: {
             if (question) raiseAsyncQuestion(managed, question);
           }
         },
-        onPermissionRequested: (runtime, pending) => {
-          if (!runtime) {
-            pending.cancel();
-            return;
-          }
-          presentAcpPermissionRequest(managed, runtime, pending);
-        },
+        onPermissionRequested: (runtime, pending) => presentAcpPermissionRequest(managed, runtime, pending),
         onPermissionSettled: (runtime, requestId) => {
           runtime?.openPermissionIds.delete(requestId);
         },
@@ -43347,6 +43397,36 @@ export function createAgentChatService(args: {
           });
         },
         onRuntimeCreated: (runtime) => {
+          // Superseded while it opened (a teardown, or a newer start after
+          // one): adopting it would orphan the chat's runtime or resurrect a
+          // closed one. The coordinator releases it instead.
+          if (!isCurrentStart()) {
+            logger.info("agent_chat.acp_runtime_start_superseded", {
+              sessionId: managed.session.id,
+              provider,
+              stage: "after_open",
+              acpSessionId: runtime.session.sessionId,
+            });
+            return false;
+          }
+          const stray = managed.runtime;
+          if (stray && stray !== runtime) {
+            // Never expected: a start tears its chat's runtime down before it
+            // opens. A runtime left here would keep its permission handler.
+            logger.warn("agent_chat.acp_runtime_replaced_live", {
+              sessionId: managed.session.id,
+              provider,
+              strayKind: stray.kind,
+              strayAcpSessionId: stray.kind === "acp" ? stray.session.sessionId : null,
+              acpSessionId: runtime.session.sessionId,
+            });
+            if (stray.kind === "acp") {
+              stray.backgroundWork?.dispose();
+              stray.backgroundWork = null;
+              cancelPendingInputsFrom(managed, "acp", "ade");
+              void stray.session.close("replaced by a newer runtime").catch(() => undefined);
+            }
+          }
           managed.runtime = runtime;
           managed.runtimeInvalidated = false;
           managed.acpReasoningEffortInvalidated = false;

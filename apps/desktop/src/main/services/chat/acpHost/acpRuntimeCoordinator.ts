@@ -131,8 +131,14 @@ export type AcpRuntimeCoordinatorCallbacks<TSteer> = {
     runtime: AcpRuntimeState<TSteer> | null,
     detail: { code: number | null; signal: string | null; stderrTail: string },
   ) => void;
-  /** Assign the runtime to the owning chat before session config is applied. */
-  onRuntimeCreated: (runtime: AcpRuntimeState<TSteer>) => void;
+  /**
+   * Assign the runtime to the owning chat before session config is applied.
+   * `false` refuses it: a newer start or a teardown superseded this one while
+   * it opened. The session is then released without ending the agent's
+   * session, which the chat's current runtime may hold, and the start fails
+   * with `AcpRuntimeSupersededError`.
+   */
+  onRuntimeCreated: (runtime: AcpRuntimeState<TSteer>) => boolean | void;
   /** Remove a runtime whose required mode setup failed before readiness. */
   onRuntimeSetupFailed?: (runtime: AcpRuntimeState<TSteer>, error: unknown) => void;
   /** Record an open failure before it is returned to the chat service. */
@@ -349,6 +355,19 @@ async function applyAcpModeWithoutConfigOption<TSteer>(
   }
 }
 
+/**
+ * A runtime start that a newer start or a teardown superseded while it
+ * opened. Its session was released, never adopted; the caller takes the
+ * chat's current start instead.
+ */
+export class AcpRuntimeSupersededError extends Error {
+  constructor(displayName: string) {
+    super(`A newer ${displayName} start replaced this one.`);
+    this.name = "AcpRuntimeSupersededError";
+    markExpected(this, "environment");
+  }
+}
+
 export type AcpReasoningEffortUpdateResult = "applied" | "unchanged" | "rejected" | "transient_failure";
 
 /**
@@ -525,6 +544,12 @@ export async function createAcpRuntime<TSteer>(
    * exists.
    */
   let pendingSlashCommands: AcpSlashCommand[] | null = null;
+  /**
+   * A permission request in the same stdout chunk as the entry call's answer
+   * also lands before `runtime` exists. Cancelling it would read to the agent
+   * as a refusal, so it waits for the runtime too.
+   */
+  const earlyPermissions: AcpPendingPermission[] = [];
   let session: AcpSession;
   try {
     const resolvedMcp = args.resolveMcpServers ? await args.resolveMcpServers() : null;
@@ -553,7 +578,10 @@ export async function createAcpRuntime<TSteer>(
       ...(args.loginGeneration !== undefined ? { loginGeneration: args.loginGeneration } : {}),
       callbacks: {
         onEvents: (events) => args.callbacks.onEvents(runtime, events),
-        onPermissionRequested: (pending) => args.callbacks.onPermissionRequested(runtime, pending),
+        onPermissionRequested: (pending) => {
+          if (runtime) args.callbacks.onPermissionRequested(runtime, pending);
+          else earlyPermissions.push(pending);
+        },
         onPermissionSettled: (requestId) => args.callbacks.onPermissionSettled(runtime, requestId),
         onSlashCommands: (commands) => {
           if (runtime) args.callbacks.onSlashCommands(runtime, commands);
@@ -588,7 +616,16 @@ export async function createAcpRuntime<TSteer>(
     currentModeId: session.initialModeId,
     openPermissionIds: new Set<string>(),
   };
-  args.callbacks.onRuntimeCreated(runtime);
+  const adopted = args.callbacks.onRuntimeCreated(runtime) !== false;
+  // Through the chat either way: a refused runtime's requests go to the
+  // chat's live runtime when it holds the same agent session.
+  for (const pending of earlyPermissions.splice(0)) args.callbacks.onPermissionRequested(runtime, pending);
+  if (!adopted) {
+    // Never left open: its permission handler would keep answering the
+    // agent's requests for this session after the chat moved on.
+    await session.close("superseded by a newer start", { keepAgentSession: true });
+    throw new AcpRuntimeSupersededError(args.dialect.displayName);
+  }
   const createdRuntime = runtime as AcpRuntimeState<TSteer>;
   if (pendingSlashCommands) {
     args.callbacks.onSlashCommands(runtime, pendingSlashCommands);

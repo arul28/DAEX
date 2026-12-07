@@ -25,6 +25,13 @@
  * - A chat with an open child counts as busy, so ADE does not close agy's
  *   process (which stops the child) for idling. A child that writes nothing
  *   for 30 minutes is let go.
+ * - A child agy stopped never reports back, so its log says so instead. A
+ *   refused tool call (deny or cancel, on the parent's session) makes agy
+ *   cancel the whole child at once (`CancelCascadeInvocation`, verified
+ *   1.5.20): its log ends on that call, refused, and on any sibling calls,
+ *   cancelled. That card settles as stopped right away. A log that ends on
+ *   cancelled calls with no refusal (a cancel from elsewhere) settles once it
+ *   stays unchanged for `STOPPED_QUIET_MS`.
  * - A tool still running when a turn ends is a daemon command (agy writes it
  *   as a `run_command` step left at RUNNING; it flips to DONE in place when
  *   the command ends, verified 1.5.19). It counts as busy too: closing the
@@ -56,6 +63,8 @@ const POLL_MS = 2_000;
 const REPLY_GRACE_MS = 90_000;
 /** A child with no new step this long is let go. */
 const SILENCE_MS = 30 * 60_000;
+/** A child whose log ends on cancelled calls, with no refusal, is stopped once it stays unchanged this long. */
+const STOPPED_QUIET_MS = 10_000;
 /**
  * After a child reports back, its card stays open until its own log goes
  * quiet or ends on a closing reply: agy can write the child's last reply (and
@@ -84,6 +93,12 @@ type Child = {
   endedOnReply: boolean;
   /** The result the child sent its parent, once it did; the card settles after the trailing window. */
   result: { summary: string; at: number } | null;
+  /**
+   * The child's log ends on calls agy stopped: `refusedTool` names the call
+   * refused at its permission check, if one was. Null once a later step shows
+   * the child went on.
+   */
+  stoppedTail: { refusedTool: string | null } | null;
 };
 
 type ToolStep = Extract<AntigravityStep, { kind: "tool" }>;
@@ -178,6 +193,7 @@ export function createAntigravityBackgroundWork(args: {
         signature: "",
         endedOnReply: false,
         result: null,
+        stoppedTail: null,
       });
       const label = ids.length > 1 ? `${info.role} ${index + 1}` : info.role;
       events.push({
@@ -263,6 +279,14 @@ export function createAntigravityBackgroundWork(args: {
           const call = step.toolCalls.at(-1);
           if (call) lastTool = call.name;
         }
+        if (step.kind === "tool" && step.refused) {
+          child.stoppedTail = { refusedTool: step.toolCall.name };
+        } else if (step.kind === "tool" && step.status === "cancelled") {
+          // Siblings of a refused call come after it, cancelled with the child.
+          child.stoppedTail ??= { refusedTool: null };
+        } else {
+          child.stoppedTail = null;
+        }
       }
       // A reply partway through the log is not its end.
       if (!caughtUp) child.endedOnReply = false;
@@ -277,6 +301,16 @@ export function createAntigravityBackgroundWork(args: {
       if (child.endedOnReply || quiet || at - child.result.at >= TRAILING_MAX_MS) {
         settle(child.taskId, "completed", child.result.summary, events);
       }
+      return;
+    }
+    // Only a log read to its end says how the child stopped.
+    const stopped = child.signature === signature ? child.stoppedTail : null;
+    if (stopped?.refusedTool) {
+      settle(child.taskId, "stopped", `Antigravity stopped this subagent when its ${stopped.refusedTool} call was refused.`, events);
+      return;
+    }
+    if (stopped && !changed && now() - child.lastActivityAt >= STOPPED_QUIET_MS) {
+      settle(child.taskId, "stopped", "Antigravity stopped this subagent.", events);
       return;
     }
     if (now() - child.lastActivityAt > SILENCE_MS) {

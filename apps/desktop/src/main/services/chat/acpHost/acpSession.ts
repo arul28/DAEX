@@ -302,8 +302,18 @@ export type AcpSession = {
    * reported.
    */
   noteCurrentModel(modelId: string): void;
-  /** End the session and release the pooled connection. Idempotent. */
-  close(reason: string): Promise<void>;
+  /**
+   * End the session and release the pooled connection. Idempotent.
+   *
+   * The agent's session itself (`session/close`, or a private process) ends
+   * only when no other DAEX session on this process holds or is rejoining the
+   * same session id: a chat whose runtime was replaced while the agent kept
+   * its session must not end it under the replacement. `keepAgentSession`
+   * asks for that outright (a start that lost to a newer one). Either way
+   * this session stops listening, and requests it already raised stay with
+   * whoever holds their card.
+   */
+  close(reason: string, options?: { keepAgentSession?: boolean }): Promise<void>;
 };
 
 export type { AcpMidTurnArgs, AcpMidTurnResult } from "./acpMidTurn";
@@ -401,6 +411,34 @@ export type OpenAcpSessionArgs = {
 const ACP_RPC_INTERNAL_ERROR = -32603;
 
 /**
+ * The DAEX sessions that hold each agent session id, per process: the ones
+ * open on it and the ones rejoining it. More than one means a chat's runtime
+ * was replaced while the agent kept its session, so closing the older one
+ * must leave that session alone (`AcpSession.close`).
+ */
+const acpSessionIdHolders = new WeakMap<AcpConnection, Map<string, Set<symbol>>>();
+
+function holdAcpSessionId(connection: AcpConnection, sessionId: string, holder: symbol): () => void {
+  let byId = acpSessionIdHolders.get(connection);
+  if (!byId) {
+    byId = new Map();
+    acpSessionIdHolders.set(connection, byId);
+  }
+  const holders = byId.get(sessionId) ?? new Set<symbol>();
+  holders.add(holder);
+  byId.set(sessionId, holders);
+  return () => {
+    holders.delete(holder);
+    if (!holders.size && byId.get(sessionId) === holders) byId.delete(sessionId);
+  };
+}
+
+function acpSessionIdHeldByAnother(connection: AcpConnection, sessionId: string, holder: symbol): boolean {
+  const holders = acpSessionIdHolders.get(connection)?.get(sessionId);
+  return Boolean(holders && [...holders].some((other) => other !== holder));
+}
+
+/**
  * The agent's process exited while it rejoined the stored session: that
  * session takes the agent down with it, so it is not tried again. Thrown only
  * for a dialect with `loadFailureOpensNewSession`.
@@ -476,6 +514,13 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
   ];
 
   let sessionId = "";
+  /** This session's claim on its agent session id (`acpSessionIdHolders`). */
+  const sessionIdHolder = Symbol("acp-session");
+  let releaseSessionIdHold: () => void = () => undefined;
+  const holdSessionId = (id: string) => {
+    releaseSessionIdHold();
+    releaseSessionIdHold = holdAcpSessionId(connection, id, sessionIdHolder);
+  };
   let suppressUpdates = false;
   let closed = false;
   let cancelRequested = false;
@@ -748,6 +793,9 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
 
   try {
     let mode = entryPlan.mode;
+    // Held while rejoining, so a replaced runtime closing meanwhile leaves
+    // the session this one is about to take alone.
+    if (mode !== "new" && args.existingSessionId) holdSessionId(args.existingSessionId);
     /** The last rejoin method tried on this process, when it fell back to `session/new`. */
     let rejoinMode: AcpSessionEntryMode | null = null;
     while (mode !== "new") {
@@ -842,11 +890,13 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
       }
     }
   } catch (error) {
+    releaseSessionIdHold();
     for (const unsubscribe of unsubscribers) unsubscribe();
     permissionBridge.rejectAll("the session could not be opened");
     leased.release();
     throw error;
   }
+  holdSessionId(sessionId);
 
   noteAgentConfigOptions(initialConfigOptions);
   const localUsageBehavior = behaviorOf(dialect.localUsage);
@@ -1083,10 +1133,26 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
       if (model) telemetry.noteSignal({ kind: "current_model", modelId: plainModelId(model) });
     },
 
-    close: async (reason: string) => {
+    close: async (reason, options) => {
       if (closed) return;
       closed = true;
       midTurn.close();
+      const shared = acpSessionIdHeldByAnother(connection, sessionId, sessionIdHolder);
+      releaseSessionIdHold();
+      if (shared || options?.keepAgentSession === true) {
+        // Another DAEX session carries this agent session on: stop listening,
+        // and end nothing on the agent's side.
+        args.logger?.info("agent_chat.acp_session_released", {
+          provider: dialect.providerId,
+          acpSessionId: sessionId,
+          reason,
+          heldByAnother: shared,
+          openPermissionRequests: permissionBridge.openRequestIds().length,
+        });
+        detach();
+        leased.release();
+        return;
+      }
       permissionBridge.cancelAll(reason);
       const closeBehavior = hasAcpSessionCapability(agentCapabilities, "close")
         ? behaviorOf(dialect.closeSession)

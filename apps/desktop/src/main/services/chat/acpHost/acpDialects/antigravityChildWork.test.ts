@@ -22,6 +22,8 @@ const { DatabaseSync } = requireForTest("node:sqlite") as {
 
 const RUNNING = 2;
 const DONE = 3;
+const CANCELLED = 6;
+const FAILED = 7;
 const RUN_COMMAND = 132;
 
 /** A length-delimited protobuf field. */
@@ -173,6 +175,42 @@ describe("antigravityChildWork", () => {
     expect(work.hasOpenWork()).toBe(false);
   });
 
+  it("settles a child agy stopped after a refused call at once, instead of after the silence bound", () => {
+    // The shape agy 1.5.20 left on a refused subagent: the refused call
+    // (status 7, "user denied permission" in error_details), its siblings
+    // cancelled (6), and no result for the parent, ever.
+    const sessionId = crypto.randomUUID();
+    const childId = crypto.randomUUID();
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-agy-child-work-"));
+    fs.mkdirSync(path.join(dir, "conversations"));
+    const parent = openLog(path.join(dir, "conversations", `${sessionId}.db`));
+    const child = openLog(path.join(dir, "conversations", `${childId}.db`), { errorDetails: true });
+    child.insert(0, MESSAGE, DONE, messagePayload(sessionId, "Find the permission bug"));
+    child.insert(1, REPLY, DONE, replyPayload("Searching.", "", [callBytes("c1", "run_command", { CommandLine: "rg permission" })]));
+
+    const events: AcpBackgroundEvent[] = [];
+    const work = createAntigravityBackgroundWork({ sessionId, emit: (batch) => events.push(...batch), cliDir: dir });
+    disposeWork = () => work.dispose();
+    work.turnStarting();
+    parent.insert(0, RUN_COMMAND, DONE, toolResultPayload("launch-1", "invoke_subagent", { Role: "Researcher" }, `{"conversationId": "${childId}"}`));
+    work.turnEnded();
+    vi.advanceTimersByTime(2_000);
+    expect(work.hasOpenWork()).toBe(true);
+
+    child.insert(2, RUN_COMMAND, FAILED, toolPayload("c1", "run_command", { CommandLine: "rg permission" }),
+      utf8("\u0012permission check failed for unsandboxed \"rg permission\": user denied permission to run command:\nrg permission"));
+    child.insert(3, RUN_COMMAND, CANCELLED, toolPayload("c2", "run_command", { CommandLine: "ls" }));
+    child.touch();
+    vi.advanceTimersByTime(2_000);
+    expect(events.at(-1)).toMatchObject({
+      kind: "subagent_result",
+      taskId: childId,
+      status: "stopped",
+      summary: "Antigravity stopped this subagent when its run_command call was refused.",
+    });
+    expect(work.hasOpenWork()).toBe(false);
+  });
+
   it("projects a child's thinking, replies and tools from its log, running and finished", async () => {
     const childId = crypto.randomUUID();
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-agy-child-work-"));
@@ -217,15 +255,16 @@ describe("antigravityChildWork", () => {
   });
 });
 
-/** A conversation log in the test's folder, closed after the test. */
-function openLog(file: string) {
+/** A conversation log in the test's folder, closed after the test. `errorDetails`: agy 1.5.20's column. */
+function openLog(file: string, options: { errorDetails?: boolean } = {}) {
   const log = new DatabaseSync(file);
   extraDbs.push(log);
-  log.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)");
+  log.exec(`CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB${options.errorDetails ? ", error_details BLOB" : ""})`);
   return {
     db: log,
-    insert: (idx: number, type: number, status: number, payload: Uint8Array) =>
-      log.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)").run(idx, type, status, payload),
+    insert: (idx: number, type: number, status: number, payload: Uint8Array, errorDetails: Uint8Array | null = null) => options.errorDetails
+      ? log.prepare("INSERT INTO steps (idx, step_type, status, step_payload, error_details) VALUES (?, ?, ?, ?, ?)").run(idx, type, status, payload, errorDetails)
+      : log.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)").run(idx, type, status, payload),
     touch: () => {
       // A distinct mtime, so the change is seen whatever the file system's clock resolution.
       const at = new Date(Date.now() + 1_000);

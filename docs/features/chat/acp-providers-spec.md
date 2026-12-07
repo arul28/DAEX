@@ -60,6 +60,24 @@ pinned CLI when a pin moves.
   and failed the earlier one as "Turn already active". A send made while the
   first turn is shown (`showTurnBeforeRuntime`) waits before it gets here
   (`waitForTurnShownBeforeRuntime`); the join covers one that slipped past.
+- **A replaced runtime never keeps answering.** A start that a teardown or a
+  newer start superseded while it opened is refused, not adopted: it checks
+  before opening and again when its runtime exists, and its session is
+  released (`close(…, { keepAgentSession: true })`) while its senders take the
+  chat's current start (`AcpRuntimeSupersededError`). Left registered, its
+  permission handler answered the chat's requests on the pooled process, the
+  chat cancelled them as not its runtime, and the agent read every cancel as
+  "user denied permission". Two more guards stand behind it, for every ACP
+  provider:
+  - The connection gives a reverse request to the newest matching handler,
+    and `AcpSession.close` ends the agent's session (`session/close`, or a
+    private process) only when no other DAEX session on that process holds or
+    is rejoining the same session id.
+  - A permission request that reaches a runtime the chat no longer runs goes
+    to the live runtime when that one carries the same session on the same
+    process. Otherwise it is cancelled. Both cases log
+    `agent_chat.acp_permission_stale_runtime`. A request in the same chunk as
+    the entry call's answer waits for the runtime instead of being cancelled.
 - **`session/cancel` is a notification** on every one of these CLIs; the request
   form answers `-32601`.
 - **Never inject the Codex-signed computer-use MCP** into ACP providers; MCP at
