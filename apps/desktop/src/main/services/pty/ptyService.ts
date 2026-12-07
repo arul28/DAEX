@@ -8910,8 +8910,11 @@ export function createPtyService({
   };
 
   /** The sign-in gate before a CLI process starts (`awaitCliProviderLogin`). */
-  const awaitCliLogin = (provider: string | null | undefined): Promise<void> =>
-    awaitCliProviderLogin(provider, { event: "pty.provider_login_gate", logger });
+  const awaitCliLogin = (
+    provider: string | null | undefined,
+    instanceId?: string | null,
+  ): Promise<void> =>
+    awaitCliProviderLogin(provider, { event: "pty.provider_login_gate", logger, instanceId });
 
   /**
    * A Claude or Codex terminal whose recorded account was removed resumes on
@@ -9566,7 +9569,7 @@ export function createPtyService({
         runtimeCliLaunch = { ...runtimeCliLaunch, permissionMode: "edit" };
       }
       if (runtimeCliLaunch) {
-        await awaitCliLogin(String(runtimeCliLaunch.provider));
+        await awaitCliLogin(String(runtimeCliLaunch.provider), runtimeCliLaunch.instanceId ?? null);
         // A routed CLI (Claude Code on an OpenAI-only model) needs ADE's proxy
         // running before the synchronous materializer resolves its endpoint.
         await prepareHarnessLaunch({
@@ -12304,7 +12307,7 @@ export function createPtyService({
           },
         }) ?? resumableSession;
       }
-      await awaitCliLogin(provider);
+      await awaitCliLogin(provider, trackedCliResumeInstanceId(resumableSession.resumeMetadata));
       resumableSession = await settleRemovedAccountForResume(resumableSession);
       const codexComputerUse = provider === "codex"
         ? await resolveCodexComputerUseMcpConfig()
@@ -12430,7 +12433,7 @@ export function createPtyService({
 
       const ended = await resolveEndedResumeSession(sessionId, session);
       const { provider } = ended;
-      await awaitCliLogin(provider);
+      await awaitCliLogin(provider, trackedCliResumeInstanceId(ended.session.resumeMetadata));
       const resumableSession = await settleRemovedAccountForResume(ended.session);
       const codexComputerUse = provider === "codex"
         ? await resolveCodexComputerUseMcpConfig()
@@ -12947,9 +12950,6 @@ export function createPtyService({
             ), "user");
           }
         }
-        // A removed account: the conversation's newest copy goes where this launch reads.
-        session = await settleRemovedAccountForResume(session);
-
         const parsedResumeCommand = parseTrackedCliResumeCommand(
           session.resumeCommand,
           session.toolType,
@@ -12957,7 +12957,7 @@ export function createPtyService({
         const provider = session.resumeMetadata?.provider
           ?? parsedResumeCommand?.provider
           ?? providerFromTool(session.toolType);
-        const metadata = session.resumeMetadata
+        const initialMetadata = session.resumeMetadata
           ?? (parsedResumeCommand && provider
             ? {
                 provider,
@@ -12973,11 +12973,15 @@ export function createPtyService({
         // protocol: it has no CLI to relaunch, and run as a shell command it
         // only fails (exit 127) and stamps the live chat's row `failed`, which
         // then makes its scheduled work, update resume included, read as ended.
-        if (!metadata && /^chat:/i.test(session.resumeCommand?.trim() ?? "")) {
+        if (!initialMetadata && /^chat:/i.test(session.resumeCommand?.trim() ?? "")) {
           logger.info("pty.reattach_chat_cli_refused", { chatSessionId, toolType: session.toolType, reason: "sdk_chat" });
           throw markExpected(new Error(`Session '${chatSessionId}' is an agent chat, not a CLI session; it has no terminal to reattach.`), "user");
         }
-        await awaitCliLogin(provider);
+        await awaitCliLogin(provider, initialMetadata ? trackedCliResumeInstanceId(initialMetadata) : null);
+        // A removed account (including a local pass removed during the login gate
+        // above): copy the newest conversation to the fallback account first.
+        session = await settleRemovedAccountForResume(session);
+        const metadata = session.resumeMetadata ?? initialMetadata;
         const codexComputerUse = metadata?.provider === "codex"
           ? await resolveCodexComputerUseMcpConfig()
           : null;

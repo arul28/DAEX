@@ -50,7 +50,13 @@ import {
 } from "../../../shared/hostSleepNotice";
 import { isLegacyProviderRetryNotice } from "../../../shared/providerRetryPresentation";
 import { isDroppedSteerDeliveryState, isSettledSteerDeliveryState, isSteerDeliveringNotice } from "../../../shared/chatTranscript";
-import { groupStoppedSubagentResultCards, subagentResultKey, subagentSpawnKey } from "./chatSubagentCardGrid";
+import {
+  dropRedundantSpawnWakeDividers,
+  foldSpawnWakeDividers,
+  groupStoppedSubagentResultCards,
+  subagentResultKey,
+  subagentSpawnKey,
+} from "./chatSubagentCardGrid";
 import { groupedEnvelopeTurnId } from "./chatTranscriptTurnFolds";
 import { computerUseEntryWroteImage } from "./chatComputerUseRows";
 import { imageViewLocalPath } from "../../../shared/chatImageUrls";
@@ -333,6 +339,8 @@ export type SubagentResultCardRenderEvent = {
    * settled child chat stays openable. Null for runtime-native subagents.
    */
   childSessionId: string | null;
+  /** Child turn id that produced this settled card, when known. */
+  childTurnId?: string | null;
   /** Cosmetic relationship; null for runtime-native subagents. */
   spawnKind: AgentChatSpawnKind | null;
   /** A spawned ADE chat that started read-only: a background helper. */
@@ -366,6 +374,11 @@ export type SubagentStoppedGroupItem = {
    * that was finished and then discarded by the fold.
   */
   resultLanded: boolean;
+  /**
+   * The spawned DAEX chat behind this agent, so a folded row still opens it.
+   * Null (or absent, in older fixtures) for runtime-native subagents.
+   */
+  childSessionId?: string | null;
 };
 
 /**
@@ -373,7 +386,7 @@ export type SubagentStoppedGroupItem = {
  * "12 agents stopped" is a useful sentence exactly when the twelve share one
  * explanation, and a lie the moment they do not.
  */
-export type SubagentStoppedGroupCause = "interrupt" | "usage_limit";
+export type SubagentStoppedGroupCause = "interrupt" | "usage_limit" | "failed";
 
 /**
  * A run of more than `SUBAGENT_CARD_GRID_MAX_COLUMNS` consecutive subagent
@@ -392,7 +405,11 @@ export type SubagentStoppedGroupEvent = {
    * taking the chat over both used to render as the reader's own doing.
    */
   stopSource: AgentChatStopSource;
-  /** Plain clause rendered after "N agents stopped: " for a non-user stop. */
+  /**
+   * Plain clause rendered after "N agents stopped: " for a non-user stop. For
+   * `failed`, the shared first line of the failure, or null when every member
+   * failed with only the generic "Turn failed.".
+   */
   stopReason: string | null;
   count: number;
   items: SubagentStoppedGroupItem[];
@@ -500,10 +517,14 @@ export type ScheduledWakeDividerRenderEvent = {
 export type SpawnWakeDividerRenderEvent = {
   type: "spawn_wake_divider";
   childSessionId: string;
+  /** Child turn id that produced this wake divider, when known. */
+  childTurnId?: string | null;
   childTitle: string;
   spawnKind: AgentChatSpawnKind;
   status: "completed" | "failed" | "stopped";
   summary: string | null;
+  /** Closed failure kind off the completion (`"usage_limit"`, `"auth"`, …), when it carried one. */
+  failureKind?: string;
   /** Set when the child ran on another machine than this chat. */
   childMachineName?: string;
   /**
@@ -512,6 +533,12 @@ export type SpawnWakeDividerRenderEvent = {
    */
   bot?: { botId: string; look: { animal: string; color: string } | null };
   turnId?: string;
+};
+
+/** A later divider folded onto a leading {@link SpawnWakeDividerRenderEvent}'s line. */
+export type SpawnWakeDividerSibling = {
+  key: string;
+  event: SpawnWakeDividerRenderEvent;
 };
 
 /** One member of a {@link SubagentCardGridEvent}: the card row as the collapse built it. */
@@ -688,6 +715,12 @@ export type ChatTranscriptRenderEnvelope = {
    */
   spawnCompletionSiblings?: SpawnCompletionSibling[];
   /**
+   * Later `spawn_wake_divider` rows drawn on this divider's one grouped line,
+   * in transcript order. Set only by `foldSpawnWakeDividers`. Render-side
+   * only, like `repeatCount`.
+   */
+  spawnWakeSiblings?: SpawnWakeDividerSibling[];
+  /**
    * Other receipts drawn on this line's `+N`, in transcript order. Set only by
    * `foldQuietNoticeLines`. Render-side only, like `repeatCount`.
    */
@@ -735,6 +768,8 @@ export type ChatTranscriptGroupedEnvelope = {
   imageViewSiblings?: CodexImageViewRenderEvent[];
   /** Carried through from `ChatTranscriptRenderEnvelope`; see its `spawnCompletionSiblings`. */
   spawnCompletionSiblings?: SpawnCompletionSibling[];
+  /** Carried through from `ChatTranscriptRenderEnvelope`; see its `spawnWakeSiblings`. */
+  spawnWakeSiblings?: SpawnWakeDividerSibling[];
   /** Carried through from `ChatTranscriptRenderEnvelope`; see its `quietNoticeSiblings`. */
   quietNoticeSiblings?: QuietNoticeSibling[];
   /**
@@ -3263,6 +3298,7 @@ function handleSubagentLifecycleEvent(
   if (sweepStop && state.endedAt != null && state.status !== "running") return true;
 
   // Real subagent terminal: the agent's card settles in place.
+  const previousStatus = state.status;
   state.status = terminalStatus;
   if (event.type === "subagent_result") {
     if (typeof event.totalTokens === "number") state.totalTokens = event.totalTokens;
@@ -3274,13 +3310,19 @@ function handleSubagentLifecycleEvent(
   }
   state.endedAt = timestamp;
   // Read BEFORE the merge: once the stop summary lands, "had a report already"
-  // and "only has the stop sentence" are indistinguishable.
-  const resultLandedBeforeStop = !isSubagentPlaceholderSummary(state.resultSummary);
+  // and "only has the stop sentence" are indistinguishable. An earlier failed
+  // or stopped headline is not a landed report.
+  const resultLandedBeforeStop =
+    previousStatus !== "failed"
+    && previousStatus !== "stopped"
+    && state.resultSummary !== state.error
+    && !isSubagentPlaceholderSummary(state.resultSummary);
   state.resultSummary = preferSubagentSummary(state.resultSummary, incomingSummary);
   if (terminalStatus === "failed") {
     state.error = state.resultSummary ?? state.error;
   }
 
+  const childTurnId = event.type === "subagent_result" ? subagentText(event.childTurnId) : null;
   const resultEvent: SubagentResultCardRenderEvent = {
     type: "subagent_result_card",
     agentKey: state.renderKeyBase,
@@ -3312,6 +3354,7 @@ function handleSubagentLifecycleEvent(
     })(),
     resultLanded: resultLandedBeforeStop,
     childSessionId: state.childSessionId,
+    ...(childTurnId ? { childTurnId } : {}),
     spawnKind: state.spawnKind,
     ...(state.readOnly ? { readOnly: true } : {}),
     ...(state.startNotLoaded ? { startNotLoaded: true } : {}),
@@ -3573,7 +3616,8 @@ export function appendCollapsedChatTranscriptEvent(
       // re-delivered message on the same `steerId`. The `rows.some` scan covers
       // older transcripts that already hold the same child turn's report twice,
       // under different steerIds: the second would repeat this key.
-      const deliveryId = completion.childTurnId?.trim() || steerId || event.turnId || rowKey;
+      const childTurnId = completion.childTurnId?.trim() || null;
+      const deliveryId = childTurnId || steerId || event.turnId || rowKey;
       const key = `spawn-wake:${childSessionId}:${deliveryId}`;
       if (childSessionId && spawnKind && status && !rows.some((row) => row.key === key)) {
         rows.push({
@@ -3582,10 +3626,14 @@ export function appendCollapsedChatTranscriptEvent(
           event: {
             type: "spawn_wake_divider",
             childSessionId,
+            ...(childTurnId ? { childTurnId } : {}),
             childTitle: completion.childTitle?.trim() || "spawned chat",
             spawnKind,
             status,
             summary: completion.summary?.trim() || null,
+            ...(typeof completion.failureKind === "string" && completion.failureKind.trim()
+              ? { failureKind: completion.failureKind.trim() }
+              : {}),
             ...(completion.childMachineName?.trim() ? { childMachineName: completion.childMachineName.trim() } : {}),
             ...(typeof event.metadata?.botReply?.botId === "string"
               ? { bot: { botId: event.metadata.botReply.botId, look: event.metadata.botReply.look ?? null } }
@@ -4931,12 +4979,14 @@ export {
 } from "./chatTranscriptTurnFolds";
 
 export {
+  describeSpawnWakeGroup,
   groupSubagentCardGrids,
   meaningfulStoppedSummary,
   subagentCardGridColumns,
   subagentCardGridKeyByMemberKey,
   subagentCardGridSpan,
   subagentCardRowKeyCandidates,
+  SPAWN_WAKE_STATUS_LABEL,
 } from "./chatSubagentCardGrid";
 
 export function groupChatTranscriptRows(
@@ -4961,7 +5011,9 @@ function rowDrawsVisibleItem({ event }: ChatTranscriptRenderEnvelope): boolean {
 export function filterVisibleTranscriptRows(
   rows: readonly ChatTranscriptRenderEnvelope[],
 ): ChatTranscriptRenderEnvelope[] {
-  return foldQuietNoticeLines(foldSpawnCompletionLines(foldSelfHealedFailures(dropDeliveredSteerNotices(rows.filter(rowDrawsVisibleItem)))));
+  return foldSpawnWakeDividers(dropRedundantSpawnWakeDividers(
+    foldQuietNoticeLines(foldSpawnCompletionLines(foldSelfHealedFailures(dropDeliveredSteerNotices(rows.filter(rowDrawsVisibleItem))))),
+  ));
 }
 
 /**

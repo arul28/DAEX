@@ -223,6 +223,7 @@ import {
   type CollapseTranscriptResult,
   type ScheduledWakeDividerRenderEvent,
   type SpawnWakeDividerRenderEvent,
+  type SpawnWakeDividerSibling,
   type SubagentCardGridEvent,
   type SubagentResultCardRenderEvent,
   type SubagentSpawnAnchorRenderEvent,
@@ -244,6 +245,7 @@ import {
   formatThinkingElapsed,
 } from "./ThinkingPreview";
 import { renderSubagentTimelineRow, type SpawnedChatProviderProps } from "./chatSubagentTimelineRenderer";
+import { SpawnWakeChildButton, SpawnWakeGroupDivider } from "./SpawnWakeDivider";
 import { WorkflowScriptRow } from "./WorkflowScriptRow";
 import type { WorkflowScriptRenderEvent } from "./chatTranscriptRows";
 import { SUBAGENT_RUN_HEADER_MIN } from "./SubagentActivityCards";
@@ -1538,6 +1540,8 @@ type RenderEnvelope = {
   imageViewSiblings?: Array<Extract<AgentChatEvent, { type: "codex_image_view" }>>;
   /** Other children's finished-turn notices on this line; see ChatTranscriptRenderEnvelope. */
   spawnCompletionSiblings?: SpawnCompletionSibling[];
+  /** Later wake dividers drawn on this divider's grouped line; see ChatTranscriptRenderEnvelope. */
+  spawnWakeSiblings?: SpawnWakeDividerSibling[];
   /** Other receipts drawn on this line's `+N`; see ChatTranscriptRenderEnvelope. */
   quietNoticeSiblings?: QuietNoticeSibling[];
   /** On a `done` row: the turn ended at a usage limit; see ChatTranscriptRenderEnvelope. */
@@ -3496,37 +3500,28 @@ function renderEvent(
 
   /* ── Spawn-completion header ── */
   if (event.type === "spawn_wake_divider") {
+    // Several children back at once (a fan-out finishing or failing together)
+    // share ONE line that opens to the list (`foldSpawnWakeDividers`).
+    const siblings = envelope.spawnWakeSiblings;
+    if (siblings?.length) {
+      return (
+        <SpawnWakeGroupDivider
+          dividers={[event, ...siblings.map((sibling) => sibling.event)]}
+          onOpen={(divider) => openSpawnedChat(divider.childSessionId, null, divider.childMachineName)}
+        />
+      );
+    }
     // One line: who came back, how it ended, and the first line of what it
     // said. The wake message the agent read is the same news, so its bubble
     // is not drawn (see the user_message branch below).
-    const firstLine = event.summary?.split("\n")[0]?.trim() ?? "";
-    // A failed or stopped turn's summary is its status ("Turn failed."); do
-    // not print it twice.
-    const summary = event.status === "completed" && !/^(Subagent|Chat) turn finished\.$/.test(firstLine) ? firstLine : "";
-    const StatusIcon = event.status === "completed" ? CheckCircle : event.status === "failed" ? XCircle : Circle;
-    const statusLabel = event.status === "completed" ? "done" : event.status === "failed" ? "failed" : "stopped";
-    const statusTone = event.status === "completed" ? "text-emerald-300/85" : event.status === "failed" ? "text-red-300/85" : "text-fg/45";
     return (
       <div className="my-3 flex items-center gap-2" data-spawn-wake-child={event.childSessionId}>
         <span className="h-px w-4 shrink-0 bg-violet-300/[0.12]" />
-        <button
-          type="button"
-          onClick={() => openSpawnedChat(event.childSessionId, null, event.childMachineName)}
-          className="group inline-flex min-w-0 max-w-[var(--chat-content-width,52rem)] items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left font-sans text-[length:calc(var(--chat-font-size)*11/14)] text-fg/55 transition-colors hover:bg-fg/[0.05] hover:text-fg/80"
-          title={`Open ${event.spawnKind === "peer" ? "chat" : "subagent"} "${event.childTitle}"`}
-        >
-          {event.bot
-            ? <FoldedBotFace botId={event.bot.botId} savedLook={event.bot.look} />
-            : <Robot size={12} weight="duotone" className="shrink-0 text-violet-300/80" aria-hidden />}
-          <span className="max-w-[16rem] shrink-0 truncate font-medium text-fg/80">{event.childTitle}</span>
-          <span className={cn("inline-flex shrink-0 items-center gap-1", statusTone)}>
-            <StatusIcon size={11} weight="fill" aria-hidden />
-            {statusLabel}
-          </span>
-          {event.childMachineName ? <span className="shrink-0 text-fg/40">· {event.childMachineName}</span> : null}
-          {summary ? <span data-chat-find-text="" className="min-w-0 truncate text-fg/45">· {summary}</span> : null}
-          <CaretRight size={10} weight="bold" className="shrink-0 text-fg/35 group-hover:text-fg/60" aria-hidden />
-        </button>
+        <SpawnWakeChildButton
+          event={event}
+          botFace={event.bot ? <FoldedBotFace botId={event.bot.botId} savedLook={event.bot.look} /> : null}
+          onOpen={() => openSpawnedChat(event.childSessionId, null, event.childMachineName)}
+        />
         <span className="h-px min-w-4 flex-1 bg-violet-300/[0.12]" />
       </div>
     );

@@ -48,11 +48,12 @@ import { useProvidersPlace, useSettingsMachineScope } from "../../SettingsMachin
 import { checkProviderSignIn } from "../../../../lib/providerSignInCheck";
 import { providerActionMessage } from "../providerErrorMessage";
 import { CompactionSettings } from "../CompactionSettings";
-import { AdeCloudPassLink, passAccountLine, passAccountTitle, useComputerPassRows } from "../cloud/passAccounts";
+import { AdeCloudPassLink, LocalPassLine, passAccountLine, passAccountTitle, useComputerPassRows } from "../cloud/passAccounts";
 import { claudePassKeyOfAccountId, isClaudePassAccountId } from "../../../../../shared/types/providerLogins";
 import { BRAND } from "../../../../../shared/brand";
 import { AccountPlaces, AccountRows, AddAccountButton, AskComputersButton, type AccountsWhere } from "../computers/AccountPlaces";
 import { picksComputers } from "../computers/AccountComputersMenu";
+import { answerChange, confirmStopClaudePass, STOP_CLAUDE_PASS_IN_USE_LABEL } from "../computers/useAccountComputers";
 import { ElsewhereAccountCard } from "./ElsewhereAccountCard";
 import { accountOfInstance, countedAccounts, signsInOnEach, type ProviderAccount, type SignInComputer } from "../computers/computerSignInsModel";
 
@@ -148,7 +149,7 @@ export function ProviderAccountsPanel({
   onFocusHandled?: (() => void) | null;
 }) {
   // Accounts belong to the machine the Settings page is showing.
-  const { pin } = useSettingsMachineScope();
+  const { pin, isThisMachine, machineName } = useSettingsMachineScope();
   const place = useProvidersPlace();
   const { instances, settings, loading, bridgeMissing, error, reload, saveSettings } =
     useProviderInstances(provider);
@@ -188,9 +189,16 @@ export function ProviderAccountsPanel({
   const showSmartBalance = loginCount >= 2 || settings.smartBalance === true;
   const showAutoStart = providerOffersAutoStart(snapshot, provider);
   const nextPickId = snapshot?.balanceNext?.find((entry) => entry.provider === provider)?.instanceId ?? null;
-  // A cloud computer holds each Claude pass as an account; their state comes from its own status, read only then.
+  // A cloud computer holds each Claude pass as an account, and so does one of the person's own computers that
+  // chose to use a pass; their state comes from its own status, read only then.
   const hasPassAccounts = provider === "claude" && instances.some((instance) => isClaudePassAccountId(instance.id));
-  const passRows = useComputerPassRows(hasPassAccounts, pin);
+  const { rows: passRows, cloudComputer } = useComputerPassRows(hasPassAccounts, pin);
+  // The computers list only ever names the person's own computers as the page's.
+  const passMode: "local" | "cloud" | "loading" = where != null || cloudComputer === false
+    ? "local"
+    : cloudComputer === true
+      ? "cloud"
+      : "loading";
 
   useEffect(() => {
     if (!onAddOpened || loading || bridgeMissing) return;
@@ -297,6 +305,7 @@ export function ProviderAccountsPanel({
     },
     [pin, provider, run],
   );
+
 
   const signedOutById = useMemo(() => {
     const out = new Map<string, boolean>();
@@ -407,10 +416,13 @@ export function ProviderAccountsPanel({
   const chooseFor = (account: ProviderAccount) => (choosing && picksComputers(provider, account)
     ? { where, account, onSignIn: signInOn(account.kind === "account" ? account.title : null) }
     : null);
-  /** The account of each card, as the computers list names it. A pass is DAEX Cloud's, not a computer's login. */
+  /**
+   * The account of each card, as the computers list names it. A pass on a cloud computer is DAEX Cloud's, not a
+   * computer's login; on the person's own computer it is that account, used there through its pass.
+   */
   const whereOf = new Map(where
     ? instances.flatMap((instance) => {
-        const account = isClaudePassAccountId(instance.id) ? null : accountOfInstance(where.accounts, instance, where.computerId);
+        const account = accountOfInstance(where.accounts, instance, where.computerId);
         return account ? [[instance.id, account] as const] : [];
       })
     : []);
@@ -426,6 +438,55 @@ export function ProviderAccountsPanel({
   const titles = where?.accounts.map((account) => account.title) ?? [];
   /** Usage is kept per email, so two accounts with one email have none to show apart. */
   const usageEmail = (title: string) => (title.includes("@") && titles.filter((entry) => entry === title).length === 1 ? title : null);
+
+  /** Stops the pass on the page's computer only: the pass stays in the account and on DAEX Cloud. */
+  const stopPassHere = (instance: ProviderInstance, passKey: string) => {
+    const bridge = window.ade?.providerLogins;
+    if (!bridge?.setOnComputer) return;
+    const there = isThisMachine ? "this computer" : machineName;
+    const who = accountPhrase(instance, true);
+    void confirmStopClaudePass({ who, where: there, isThisComputer: isThisMachine }).then((ok) => {
+      if (!ok) return;
+      void run(async () => {
+        const done = await answerChange(
+          {
+            title: `Stop using Claude pass on ${there}?`,
+            providerLabel,
+            where: there,
+            Who: who,
+            inUseConfirmLabel: STOP_CLAUDE_PASS_IN_USE_LABEL,
+          },
+          (more) => bridge.setOnComputer({ provider: "claude", key: passKey, on: false, machineKey: null, ...more }, pin),
+        );
+        if (done?.result === "failed" || done?.result === "in_use" || done?.result === "other_account") throw new Error(done.message);
+        where?.refresh();
+      });
+    });
+  };
+
+  /** A pass account's card: DAEX Cloud's on a cloud computer, the person's choice on their own one. */
+  const passCard = (instance: ProviderInstance) => {
+    const passKey = claudePassKeyOfAccountId(instance.id);
+    if (!passKey) return null;
+    const row = passRows.get(passKey);
+    const state = passAccountLine(row, nowMs);
+    if (passMode === "cloud") return { title: passAccountTitle(row, nowMs), line: <AdeCloudPassLink state={state} /> };
+    if (passMode === "loading") {
+      return {
+        title: passAccountTitle(row, nowMs),
+        line: <span style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim }}>{state.text}</span>,
+      };
+    }
+    const email = instance.account?.email?.trim() || (row && !row.unreadable ? row.email : null);
+    const passPlace: "here" | "there" = isThisMachine ? "here" : "there";
+    // A real sign-in for the same account; the pass steps aside once it works.
+    const onSignInHere = () => openSheet({ existing: null, ...(email ? { email } : {}) });
+    return {
+      title: passAccountTitle(row, nowMs),
+      line: <LocalPassLine state={state} place={passPlace} onSignInHere={onSignInHere} />,
+      local: { place: passPlace, onSignInHere, onStopHere: () => stopPassHere(instance, passKey) },
+    };
+  };
 
   return (
     <>
@@ -567,12 +628,7 @@ export function ProviderAccountsPanel({
                 places={state.kind !== "copy" && whereOf.has(instance.id)
                   ? <AccountPlaces provider={provider} account={providerAccountName(instance)} places={whereOf.get(instance.id)!.places} choose={chooseFor(whereOf.get(instance.id)!)} />
                   : null}
-                pass={isClaudePassAccountId(instance.id)
-                  ? {
-                    title: passAccountTitle(passRows.get(claudePassKeyOfAccountId(instance.id) ?? ""), nowMs),
-                    line: <AdeCloudPassLink state={passAccountLine(passRows.get(claudePassKeyOfAccountId(instance.id) ?? ""), nowMs)} />,
-                  }
-                  : null}
+                pass={passCard(instance)}
               />
             );
           })}
@@ -590,7 +646,14 @@ export function ProviderAccountsPanel({
           ))}
         </div>
 
-        {where ? <AccountRows provider={provider} accounts={elsewhereRows} where={where} /> : null}
+        {where ? (
+          <AccountRows
+            provider={provider}
+            accounts={elsewhereRows}
+            where={where}
+            choose={chooseFor}
+          />
+        ) : null}
       </ProviderPanel>
 
       {/* Outside the panel: a folded panel must still open its own sheet. */}

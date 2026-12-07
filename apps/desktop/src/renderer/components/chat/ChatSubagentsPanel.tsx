@@ -409,26 +409,29 @@ function SectionDisclosure({ open, children }: { open: boolean; children: ReactN
   );
 }
 
-function EarlierToggle({
-  count,
-  clearedCount,
+function PaneFoldToggle({
+  label,
   expanded,
+  tone = "muted",
   onToggle,
 }: {
-  count: number;
-  clearedCount: number;
+  label: string;
   expanded: boolean;
+  tone?: "muted" | "failed";
   onToggle: () => void;
 }) {
+  const colorClass = tone === "failed"
+    ? "text-rose-300/60 hover:text-rose-300/85"
+    : "text-fg/40 hover:text-fg/60";
   return (
     <button
       type="button"
       onClick={onToggle}
       aria-expanded={expanded}
-      className="flex min-w-0 flex-1 items-center gap-1.5 px-2 py-1 text-left font-sans text-[10.5px] text-fg/40 transition-colors hover:text-fg/60"
+      className={`flex min-w-0 flex-1 items-center gap-1.5 px-2 py-1 text-left font-sans text-[10.5px] transition-colors ${colorClass}`}
     >
       <span aria-hidden>{expanded ? <CaretDown size={10} weight="bold" /> : <CaretRight size={10} weight="bold" />}</span>
-      <span className="whitespace-nowrap">Done ({count}){clearedCount ? ` · ${clearedCount} hidden` : ""}</span>
+      <span className="whitespace-nowrap">{label}</span>
     </button>
   );
 }
@@ -445,11 +448,12 @@ function ShowAllButton({ hiddenLabel, onClick }: { hiddenLabel: string; onClick:
   );
 }
 
-function PaneTextAction({ children, onClick }: { children: ReactNode; onClick: () => void }) {
+function PaneTextAction({ children, onClick, label }: { children: ReactNode; onClick: () => void; label?: string }) {
   return (
     <button
       type="button"
       onClick={onClick}
+      aria-label={label}
       className="whitespace-nowrap rounded px-1.5 py-0.5 font-sans text-[10.5px] text-fg/55 transition-colors hover:bg-fg/[0.06] hover:text-fg/85"
     >
       {children}
@@ -457,14 +461,28 @@ function PaneTextAction({ children, onClick }: { children: ReactNode; onClick: (
   );
 }
 
+/**
+ * Failed rows fold behind one "Failed (N)" line once there are this many, so a
+ * burst of failures (a usage limit, a lost login) never buries the live rows.
+ * One or two failures stay inline: a single failure needs no extra chrome.
+ */
+const FAILED_FOLD_MIN = 3;
+
 type ScalablePaneSectionKey = keyof PaneClearedStorageState;
+
+type PaneFailedFold<T> = {
+  items: T[];
+  open: boolean;
+  onToggle: () => void;
+  onClear: (ids: string[]) => void;
+};
 
 function PaneScalableSection<T>({
   sectionKey, label, hint, tone, cap, groups, capped, paneUi, sticky, extraHeaderAction,
   idOf, renderActiveRow, renderEarlierRow, onToggleCollapsed, onToggleEarlier,
   onClear, onRestore, onShowAll, showAll, hasPrecedingSection, showAllLabel,
   animateActiveRows = true, animateEarlierRows = false, keepEmptyActiveList = true,
-  subagentTaskIdOf,
+  subagentTaskIdOf, failedFold,
 }: {
   sectionKey: ScalablePaneSectionKey;
   label: string;
@@ -491,6 +509,8 @@ function PaneScalableSection<T>({
   animateEarlierRows?: boolean;
   keepEmptyActiveList?: boolean;
   subagentTaskIdOf?: (item: T) => string;
+  /** Failed rows folded out of `capped.visible`, shown under the live rows. */
+  failedFold?: PaneFailedFold<T> | null;
 }) {
   const allClear = groups.active.length === 0 && groups.earlier.length === 0 && groups.clearedCount > 0;
   const earlierExpanded = paneUi.earlier[sectionKey] === true;
@@ -590,10 +610,29 @@ function PaneScalableSection<T>({
         {!showAll && capped.hiddenCount > 0 ? (
           <ShowAllButton hiddenLabel={showAllLabel ?? `${capped.hiddenCount}`} onClick={onShowAll} />
         ) : null}
+        {failedFold && failedFold.items.length > 0 ? (
+          <div className="px-2 pt-0.5" data-pane-failed-fold="">
+            <div className="flex items-center rounded-md transition-colors hover:bg-rose-400/[0.04]">
+              <PaneFoldToggle label={`Failed (${failedFold.items.length})`} tone="failed" expanded={failedFold.open} onToggle={failedFold.onToggle} />
+              <span className="shrink-0 pl-1.5 pr-1">
+                <PaneTextAction label="Clear failed" onClick={() => failedFold.onClear(failedFold.items.map(idOf))}>Clear</PaneTextAction>
+              </span>
+            </div>
+            <SectionDisclosure open={failedFold.open}>
+              <div className="space-y-px pb-1" data-pane-failed-list="">
+                {renderRows(failedFold.items, renderActiveRow, animateActiveRows)}
+              </div>
+            </SectionDisclosure>
+          </div>
+        ) : null}
         {groups.earlier.length > 0 || groups.clearedCount > 0 ? (
           <div className="px-2 pt-0.5">
             <div className="flex items-center rounded-md transition-colors hover:bg-fg/[0.035]">
-              <EarlierToggle count={groups.earlier.length} clearedCount={groups.clearedCount} expanded={earlierExpanded} onToggle={onToggleEarlier} />
+              <PaneFoldToggle
+                label={`Done (${groups.earlier.length})${groups.clearedCount ? ` · ${groups.clearedCount} hidden` : ""}`}
+                expanded={earlierExpanded}
+                onToggle={onToggleEarlier}
+              />
               {earlierExpanded && clearAction ? (
                 <span className="shrink-0 pl-1.5 pr-1">{clearAction}</span>
               ) : null}
@@ -1521,6 +1560,9 @@ export function ChatSubagentsPanel({
   const [paneUi, setPaneUi] = useState<PaneUiStorageState>(() => readPaneUiState(sessionId));
   const [paneCleared, setPaneCleared] = useState<PaneClearedStorageState>(() => readPaneClearedState(sessionId));
   const [showAll, setShowAll] = useState<Partial<Record<PaneSectionKey, boolean>>>({});
+  // The Subagents "Failed (N)" fold: null follows the default, a boolean is
+  // the user's own choice for this chat.
+  const [failedFoldOpen, setFailedFoldOpen] = useState<boolean | null>(null);
   // Which agent's inline details drawer is open (agents with no transcript).
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   // Which agent we're currently probing for a transcript (shows a row spinner).
@@ -1534,6 +1576,7 @@ export function ChatSubagentsPanel({
     setPaneUi(readPaneUiState(sessionId));
     setPaneCleared(readPaneClearedState(sessionId));
     setShowAll({});
+    setFailedFoldOpen(null);
   }, [sessionId]);
 
   useEffect(() => {
@@ -1719,13 +1762,18 @@ export function ChatSubagentsPanel({
   const clearedBackgroundIds = useMemo(() => new Set(paneCleared.background), [paneCleared.background]);
   const clearedScheduleIds = useMemo(() => new Set(paneCleared.schedule), [paneCleared.schedule]);
 
+  const isPinnedSubagent = useCallback(
+    (snapshot: ChatSubagentSnapshot) =>
+      pinnedSubagentIds.has(snapshot.taskId) || pinnedSubagentIds.has(subagentIdentity(snapshot)),
+    [pinnedSubagentIds],
+  );
+
   const subagentGroups = useMemo(() => {
     const grouped = groupPaneSectionItems(subagents, {
       isEarlier: isEarlierSubagentSnapshot,
       // Clear hides finished rows; a row that is running again comes back.
       isCleared: (snapshot) => snapshot.status !== "running" && clearedSubagentIds.has(snapshot.taskId),
-      isPinned: (snapshot) =>
-        pinnedSubagentIds.has(snapshot.taskId) || pinnedSubagentIds.has(subagentIdentity(snapshot)),
+      isPinned: isPinnedSubagent,
     });
     const visible = (items: ChatSubagentSnapshot[]) => items.filter((item) => !hiddenDescendantIds.has(subagentIdentity(item)));
     return {
@@ -1733,7 +1781,7 @@ export function ChatSubagentsPanel({
       active: visible(grouped.active),
       earlier: visible(grouped.earlier),
     };
-  }, [clearedSubagentIds, hiddenDescendantIds, pinnedSubagentIds, subagents]);
+  }, [clearedSubagentIds, hiddenDescendantIds, isPinnedSubagent, subagents]);
   const backgroundGroups = useMemo(() => groupPaneSectionItems(healedBackgroundItems, {
     isEarlier: isEarlierBackgroundItem,
     isCleared: (snapshot) => clearedBackgroundIds.has(snapshot.id),
@@ -1745,15 +1793,39 @@ export function ChatSubagentsPanel({
     isPinned: () => false,
   }), [clearedScheduleIds, scheduleItems]);
 
+  // Three or more failed rows fold behind one "Failed (N)" line under the live
+  // rows. A selected or opened failed row stays in the fold (so a click never
+  // makes it jump) and opens the fold instead, below.
+  const failedSubagentFold = useMemo((): {
+    items: ChatSubagentSnapshot[];
+    rest: ChatSubagentSnapshot[];
+    pinnedKey: string;
+  } => {
+    const failed: ChatSubagentSnapshot[] = [];
+    const rest: ChatSubagentSnapshot[] = [];
+    for (const snapshot of subagentGroups.active) {
+      if (snapshot.status === "failed") failed.push(snapshot);
+      else rest.push(snapshot);
+    }
+    if (failed.length < FAILED_FOLD_MIN) return { items: [], rest: subagentGroups.active, pinnedKey: "" };
+    const pinnedKey = failed
+      .filter(isPinnedSubagent)
+      .map((snapshot) => snapshot.taskId)
+      .join("\n");
+    return { items: failed, rest, pinnedKey };
+  }, [isPinnedSubagent, subagentGroups.active]);
+  const failedFoldDefaultOpen = runningCount === 0 && failedSubagentFold.items.length < 4;
+  const failedFoldIsOpen = failedFoldOpen ?? failedFoldDefaultOpen;
+  useEffect(() => {
+    if (failedSubagentFold.pinnedKey) setFailedFoldOpen(true);
+  }, [failedSubagentFold.pinnedKey]);
   const cappedSubagents = useMemo(() => (
     showAll.subagents
-      ? { visible: subagentGroups.active, hiddenCount: 0 }
-      : capPaneSectionItems(subagentGroups.active, SUBAGENTS_ACTIVE_CAP, (snapshot) => (
-          snapshot.status === "failed"
-          || pinnedSubagentIds.has(snapshot.taskId)
-          || pinnedSubagentIds.has(subagentIdentity(snapshot))
+      ? { visible: failedSubagentFold.rest, hiddenCount: 0 }
+      : capPaneSectionItems(failedSubagentFold.rest, SUBAGENTS_ACTIVE_CAP, (snapshot) => (
+          snapshot.status === "failed" || isPinnedSubagent(snapshot)
         ))
-  ), [pinnedSubagentIds, showAll.subagents, subagentGroups.active]);
+  ), [failedSubagentFold.rest, isPinnedSubagent, showAll.subagents]);
   const cappedBackground = useMemo(() => (
     showAll.background
       ? { visible: backgroundGroups.active, hiddenCount: 0 }
@@ -2013,6 +2085,15 @@ export function ChatSubagentsPanel({
           onShowAll={() => setShowAll((current) => ({ ...current, subagents: true }))} showAll={showAll.subagents === true}
           hasPrecedingSection={Boolean(hasGoal || hasTasks)} showAllLabel={`${cappedSubagents.hiddenCount} running`}
           animateEarlierRows subagentTaskIdOf={(snap) => snap.taskId}
+          failedFold={failedSubagentFold.items.length > 0 ? {
+            items: failedSubagentFold.items,
+            open: failedFoldIsOpen,
+            onToggle: () => setFailedFoldOpen(!failedFoldIsOpen),
+            onClear: (ids) => {
+              clearEarlier("subagents", ids);
+              setFailedFoldOpen(null);
+            },
+          } : null}
         />
       ) : null}
 

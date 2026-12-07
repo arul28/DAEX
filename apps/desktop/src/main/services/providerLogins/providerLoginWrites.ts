@@ -11,7 +11,7 @@ import { PROVIDER_LOGINS_CLOUD_SETTING, cloudChoiceKey } from "../../../shared/p
 import { isClaudePassKey, type ProviderLoginProvider, type ProviderLoginStatus } from "../../../shared/types/providerLogins";
 import { DAEX_CLOUD_WHERE_KEY, whereAllowsMachine } from "../../../shared/whereScope";
 import { isRecord } from "../shared/utils";
-import { notifyProviderLoginsChanged } from "./providerLoginHooks";
+import { notifyProviderLoginPass, notifyProviderLoginsChanged } from "./providerLoginHooks";
 import { PROVIDER_LOGIN_VAULT_KIND, isNewerProviderLoginPayload, isOriginOf, originId, parseProviderLoginKey } from "./providerLoginPayload";
 import {
   OFF_MESSAGES,
@@ -43,25 +43,43 @@ export function createWrites(s: SyncShared) {
    * own removal (`dropKey`). Fields this code does not know (P6:
    * `claude.smartBalance`) are kept as they are.
    */
-  async function saveSetting(next: CloudSetting, dropKey: string | null = null, claude: Record<string, unknown> | null = null): Promise<ProviderLoginStatus> {
+  async function saveSetting(
+    next: CloudSetting,
+    dropKey: string | null = null,
+    claude: Record<string, unknown> | null = null,
+    reconcileOwnPass = false,
+  ): Promise<ProviderLoginStatus> {
     const { vault, settings } = await writableStores();
     const live = liveSignInKeys(vault);
     const keep = (key: string) => key !== dropKey && (isClaudePassKey(key) || live.has(key));
     const inUse = Object.fromEntries(Object.entries(next.inUse).filter(([, key]) => key === "key" || keep(key)));
     const off = [...new Set(next.off.filter(keep))].sort();
     const raw = settings.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING);
-    const unknownFields = isRecord(raw) ? raw : {};
+    const unknownFields: Record<string, unknown> = isRecord(raw) ? { ...raw } : {};
+    if (dropKey && isClaudePassKey(dropKey) && isRecord(unknownFields.claudePassMachines)) {
+      const nextMachines: Record<string, string[]> = {};
+      for (const [machineKey, list] of Object.entries(unknownFields.claudePassMachines)) {
+        if (!Array.isArray(list)) continue;
+        const filtered = list.filter((entry): entry is string => typeof entry === "string" && entry !== dropKey);
+        if (filtered.length > 0) nextMachines[machineKey] = filtered;
+      }
+      if (Object.keys(nextMachines).length > 0) unknownFields.claudePassMachines = nextMachines;
+      else delete unknownFields.claudePassMachines;
+    }
     const fields = { ...unknownFields, v: 1, enabled: next.enabled, inUse, off, ...(claude ? { claude } : {}) };
     if (!settings.set(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING, fields)) {
       throw new Error(`${BRAND.NAME} couldn't save that to your account. Try again in a moment.`);
     }
-    return await afterWrite();
+    return await afterWrite(reconcileOwnPass);
   }
 
-  async function afterWrite(): Promise<ProviderLoginStatus> {
+  async function afterWrite(reconcileOwnPass = false): Promise<ProviderLoginStatus> {
     notifyProviderLoginsChanged();
-    // On a cloud computer the change applies now; elsewhere the status reads it.
+    // On a cloud computer the change applies now; on an own computer a removed pass drops immediately.
     if (deps.cloudComputer) await jobs.pass();
+    else if (reconcileOwnPass) {
+      notifyProviderLoginPass({ accountUserId: deps.accountUserId(), cloudComputer: false, providers: ["claude"], captureOff: null });
+    }
     return await jobs.status();
   }
 
@@ -168,7 +186,7 @@ export function createWrites(s: SyncShared) {
         throw new Error(`${BRAND.NAME} couldn't remove that sign-in from your account. Try again in a moment.`);
       }
       deps.logger.info("provider_login.removed", { provider: found.provider, slot: found.slot ?? "pass", reason: "removed_by_person" });
-      return await saveSetting(cloudSetting(), args.key);
+      return await saveSetting(cloudSetting(), args.key, null, found.pass && !deps.cloudComputer);
     },
   };
 

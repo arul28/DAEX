@@ -5,10 +5,12 @@
  *
  * A checkmark moves at once and goes back when the change could not be made;
  * the row says why. Nothing here runs a provider's logout, except for Claude,
- * whose login is only ever on the one computer.
+ * whose login is only ever on the one computer. A Claude account with a
+ * verified Claude pass goes to a computer as that pass (no sign-in there), and
+ * unchecking it stops the pass there; the pass itself stays in the account.
  */
 import { useEffect, useRef, useState } from "react";
-import type { ProviderLoginChange, ProviderLoginSignIn } from "../../../../../shared/types/providerLogins";
+import { isClaudePassAccountId, isClaudePassKey, type ProviderLoginChange, type ProviderLoginSignIn } from "../../../../../shared/types/providerLogins";
 import { DAEX_CLOUD_WHERE_KEY } from "../../../../../shared/whereScope";
 import { isUnsupportedAdeActionError } from "../../../../../shared/codedError";
 import { isProviderInstanceProvider, type ProviderInstance } from "../../../../../shared/types/providerInstances";
@@ -43,7 +45,13 @@ const onComputer = (message: string, computer: SignInComputer) =>
 
 /** Asks the person what the change needs, and makes it. Null: the person said no. */
 export async function answerChange(
-  { title, providerLabel, where, Who }: { title: string; providerLabel: string; where: string; Who: string },
+  {
+    title,
+    providerLabel,
+    where,
+    Who,
+    inUseConfirmLabel = "Sign out anyway",
+  }: { title: string; providerLabel: string; where: string; Who: string; inUseConfirmLabel?: string },
   send: (more: { replace?: boolean; evenIfInUse?: boolean }) => Promise<{ change?: ProviderLoginChange }>,
 ): Promise<ProviderLoginChange | null> {
   const more: { replace?: boolean; evenIfInUse?: boolean } = {};
@@ -54,7 +62,7 @@ export async function answerChange(
       const ok = await confirmDialog({
         title,
         message: `${chatsWords(answer.chats ?? 1)} using ${providerLabel} there now. They stop working until it is signed in again.`,
-        confirmLabel: "Sign out anyway",
+        confirmLabel: inUseConfirmLabel,
         destructive: true,
       });
       if (!ok) return null;
@@ -79,6 +87,25 @@ function bestKey(signIns: readonly ProviderLoginSignIn[], account: ProviderAccou
   return newest ? { key: newest.key, slot: newest.slot } : account.keys[0] ? { key: account.keys[0], slot: null } : null;
 }
 
+export const STOP_CLAUDE_PASS_IN_USE_LABEL = "Stop using anyway";
+
+/** Confirmation dialog before removing an opted-in Claude pass from one computer. */
+export function confirmStopClaudePass({
+  who,
+  where,
+  isThisComputer,
+}: {
+  who: string;
+  where: string;
+  isThisComputer: boolean;
+}): Promise<boolean> {
+  return confirmDialog({
+    title: `Stop using Claude pass on ${where}?`,
+    message: `${who} will no longer use your Claude pass ${isThisComputer ? "here" : "there"}. Your pass stays in your account and on ${BRAND.CLOUD_NAME}.`,
+    confirmLabel: "Stop using",
+  });
+}
+
 export function useAccountComputers({ where, account, providerLabel, shown, onSignIn }: {
   where: AccountsWhere;
   account: ProviderAccount;
@@ -94,6 +121,8 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
   picked: readonly SignInComputer[];
   /** Null: this account has no copies to end. */
   signOutEverywhere: (() => void) | null;
+  /** Claude: the verified pass a check puts on a computer, in place of a sign-in there. */
+  claudePassKey: string | null;
 } {
   const { provider, computers, signIns } = where;
   const [moving, setMoving] = useState<ReadonlyMap<string, Moving>>(new Map());
@@ -120,6 +149,16 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
   /** Why nothing can be copied now (signed out, no DAEX Cloud, sign-ins off). */
   const copyOff = copied && signIns.account?.thisComputer.capture === "off" ? signIns.account.thisComputer.message : null;
   const extraOnly = copies.length > 0 && copies.every((copy) => copy.slot === "extra" && provider === "codex");
+  /** A Claude account's verified pass: a check carries it there at once (`computerSignInsModel`). */
+  const claudePassKey = provider === "claude" ? account.keys.find(isClaudePassKey) ?? null : null;
+  const usesPass = (computerId: string) => Boolean(claudePassKey && !placeOf.get(computerId)?.own);
+  const movingStatus = (computerId: string, on: boolean) => {
+    if (usesPass(computerId)) return on ? "Adding Claude pass…" : "Stopping Claude pass…";
+    return on ? "Signing in…" : "Signing out…";
+  };
+  const passEntry = claudePassKey ? signIns.account?.claudePasses?.find((pass) => pass.key === claudePassKey) : undefined;
+  /** The computers chosen for the pass, as the account last said; undefined when it doesn't say. */
+  const passMachines = passEntry && !passEntry.unreadable ? passEntry.onMachines : undefined;
   /** Another account in the one place that a tool (or DAEX Cloud) has for it. */
   const rivalOn = (computer: SignInComputer) => (computer.kind !== "cloud" && isProviderInstanceProvider(provider) ? undefined : where.accounts.find((other) =>
     other !== account && (other.group === account.group || other.kind === "key") && other.places.some((place) => place.computer.id === computer.id)));
@@ -146,6 +185,12 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
       return row(held, place?.how ?? (brokenHere ? "Needs a new sign-in" : "Not signed in"));
     }
     const away = computer.online ? "Can't be reached now" : "Offline";
+    // A pass is chosen in the account, so a computer that is off picks it up when it's back.
+    if (usesPass(computer.id) && computer.machineKey) {
+      const chosenPass = passMachines?.includes(computer.machineKey);
+      if (held) return passMachines && !chosenPass ? row(false, "Stops using Claude pass when it's back online") : row(true, place.how);
+      return chosenPass ? row(true, "Uses Claude pass when it's back online") : row(false, away);
+    }
     if (!copied || !computer.machineKey) return row(held, `${away}. Change it when it's back`, true);
     const chosen = chosenFor(copies, computer.machineKey);
     if (held) return chosen === false ? row(false, "Signs out when it's back online") : row(true, place.how);
@@ -163,7 +208,7 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
       if (!move) return !row.on && !row.fixed && picks.has(computer.id) ? { ...row, on: true, status: "Sign in below" } : row;
       return "problem" in move
         ? { ...row, status: move.problem, problem: true }
-        : { ...row, on: move.on, status: move.on ? "Signing in…" : "Signing out…", busy: true };
+        : { ...row, on: move.on, status: movingStatus(computer.id, move.on), busy: true };
     });
 
   const settle = (id: string, move: Moving | null) => setMoving((current) => {
@@ -173,12 +218,13 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
     return next;
   });
 
-  const change = (computer: SignInComputer, title: string, send: Parameters<typeof answerChange>[1]) =>
-    answerChange({ title, providerLabel, where: computerWords(computer), Who }, send);
+  const change = (computer: SignInComputer, title: string, send: Parameters<typeof answerChange>[1], inUseConfirmLabel?: string) =>
+    answerChange({ title, providerLabel, where: computerWords(computer), Who, ...(inUseConfirmLabel ? { inUseConfirmLabel } : {}) }, send);
 
-  const write = async (computer: SignInComputer, on: boolean): Promise<ProviderLoginChange | null> => {
+  /** `pass`: the Claude pass to start or stop there, in place of a copy of the account. */
+  const write = async (computer: SignInComputer, on: boolean, pass: string | null = null): Promise<ProviderLoginChange | null> => {
     const bridge = window.ade?.providerLogins;
-    const best = bestKey(copies, account);
+    const best = pass ? { key: pass, slot: null } : bestKey(copies, account);
     // A computer that answers changes itself; any other is told through the account, from one that answers.
     const direct = computer.kind !== "cloud" && signIns.reads.get(computer.id)?.state === "ok" ? signIns.reach(computer.id) : null;
     const via = direct ?? (here ? signIns.reach(here.id) : null) ?? computers.map((other) => signIns.reach(other.id)).find(Boolean);
@@ -193,8 +239,8 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
       });
       if (!ok) return null;
     }
-    const done = await change(computer, `Sign out of ${providerLabel} on ${computerWords(computer)}?`, (more) =>
-      bridge.setOnComputer({ provider, key: best?.key ?? null, on, machineKey, ...more }, via.pin));
+    const done = await change(computer, pass ? `Stop using Claude pass on ${computerWords(computer)}?` : `Sign out of ${providerLabel} on ${computerWords(computer)}?`, (more) =>
+      bridge.setOnComputer({ provider, key: best?.key ?? null, on, machineKey, ...more }, via.pin), pass ? STOP_CLAUDE_PASS_IN_USE_LABEL : undefined);
     if (rival && best && done?.result === "done") await bridge.use({ provider, ...best }, via.pin);
     return done;
   };
@@ -204,7 +250,10 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
     const read = signIns.reads.get(computer.id);
     const reach = signIns.reach(computer.id);
     const instance: ProviderInstance | undefined = read?.state === "ok"
-      ? read.instances?.find((entry) => entry.provider === provider && accountOfInstance(where.accounts, entry, computer.id) === account)
+      ? read.instances?.find((entry) =>
+          entry.provider === provider
+          && !isClaudePassAccountId(entry.id)
+          && accountOfInstance(where.accounts, entry, computer.id) === account)
       : undefined;
     const api = reach ? pinnedProviderInstances(reach.pin) : null;
     if (!instance || !api) throw new Error(`Open ${computerLabel(computer)} to sign out there.`);
@@ -214,7 +263,36 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
       confirmLabel: "Sign out",
       destructive: true,
     });
-    if (ok) await api.signOut({ id: instance.id });
+    if (ok) {
+      await api.signOut({ id: instance.id });
+      // If this computer also had a saved Claude pass opt-in for the same
+      // account (stepped aside while the native login existed), clear it so
+      // the next reconcile does not re-enable the computer behind the user.
+      const passOptedIn = claudePassKey && (!computer.machineKey || !passMachines || passMachines.includes(computer.machineKey));
+      const bridge = window.ade?.providerLogins;
+      if (passOptedIn && bridge?.setOnComputer) {
+        let optOutError: string | null = null;
+        try {
+          const optOut = (await bridge.setOnComputer(
+            { provider: "claude", key: claudePassKey, on: false, machineKey: null, evenIfInUse: true },
+            reach?.pin ?? null,
+          )).change;
+          if (!optOut) {
+            optOutError = `Update ${BRAND.NAME} on ${computerLabel(computer)} to change this.`;
+          } else if (optOut.result === "failed" || optOut.result === "in_use" || optOut.result === "other_account") {
+            optOutError = onComputer(optOut.message, computer);
+          }
+        } catch (error) {
+          optOutError = isUnsupportedAdeActionError(error)
+            ? `Update ${BRAND.NAME} on ${computerLabel(computer)} to change this.`
+            : ipcErrorMessage(error) || "Try again.";
+        }
+        if (optOutError) {
+          await signIns.askAgain([computer.id, ...(here ? [here.id] : [])]).catch(() => undefined);
+          throw new Error(`Signed out on ${computerLabel(computer)}, but couldn't turn off your Claude pass there: ${optOutError}`);
+        }
+      }
+    }
     return ok;
   };
 
@@ -273,6 +351,21 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
     const { computer } = row;
     if (row.fixed || row.busy) return;
     const on = !row.on;
+    // A verified Claude pass goes there at once, and stops there the same way; a sign-in of its own signs out below.
+    if (usesPass(computer.id) && claudePassKey) {
+      void (async () => {
+        if (!on) {
+          const ok = await confirmStopClaudePass({
+            who: Who,
+            where: computerWords(computer),
+            isThisComputer: computer.kind === "this",
+          });
+          if (!ok) return;
+        }
+        await run(computer, on, () => write(computer, on, claudePassKey));
+      })();
+      return;
+    }
     if (!copied && !placeOf.has(computer.id)) {
       setPicks((current) => {
         const next = new Set(current);
@@ -310,5 +403,12 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
     destructive: true,
   }).then((ok) => (ok ? endEverywhere() : undefined));
 
-  return { rows, toggle, picked: rows.flatMap((row) => (picks.has(row.computer.id) && row.on && !row.busy && !placeOf.has(row.computer.id) ? [row.computer] : [])), signOutEverywhere: copied && !copyOff && copies.length ? askSignOutEverywhere : null };
+  return {
+    rows,
+    toggle,
+    picked: rows.flatMap((row) => (picks.has(row.computer.id) && row.on && !row.busy && !placeOf.has(row.computer.id) ? [row.computer] : [])),
+    // Never for Claude: a pass is not ended from a computer list.
+    signOutEverywhere: copied && !copyOff && copies.length ? askSignOutEverywhere : null,
+    claudePassKey,
+  };
 }

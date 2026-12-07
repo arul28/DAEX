@@ -7,18 +7,27 @@
  */
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
-import { PROVIDER_LOGINS_CLOUD_SETTING, cloudChoiceKey } from "../../../shared/providerLoginsCloudSetting";
-import { accountIdentityOf, type ProviderLoginChange, type ProviderLoginProvider, type ProviderLoginStatus } from "../../../shared/types/providerLogins";
+import { PROVIDER_LOGINS_CLOUD_SETTING, cloudChoiceKey, withClaudePassOnMachine } from "../../../shared/providerLoginsCloudSetting";
+import {
+  accountIdentityOf,
+  claudePassAccountId,
+  isClaudePassKey,
+  type ProviderLoginChange,
+  type ProviderLoginProvider,
+  type ProviderLoginStatus,
+} from "../../../shared/types/providerLogins";
 import { DAEX_CLOUD_WHERE_KEY, type WhereScope } from "../../../shared/whereScope";
 import { BRAND } from "../../../shared/brand";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { setProviderOffHere } from "../ai/providerOffHere";
 import { isRecord } from "../shared/utils";
+import { parseClaudePass } from "../adeCloud/claudePassStore";
+import { claudePassVerifiedEmail } from "../claudePass/claudePassUse";
 import { carryRow } from "./providerLoginCarry";
 import { isCodexAccountKey } from "./providerLoginCodexAccounts";
 import type { ProviderOwnSignOut } from "../ai/providerOwnSignOut";
 import { removeLocalLogins } from "./providerLoginApply";
-import { countProviderLoginInUse, notifyProviderLoginsChanged, restartProviderRuntimesWhenIdle } from "./providerLoginHooks";
+import { countProviderLoginInUse, notifyProviderLoginPass, notifyProviderLoginsChanged, restartProviderRuntimesWhenIdle } from "./providerLoginHooks";
 import { PROVIDER_LOGIN_VAULT_KIND, carriedFileBytes, parseProviderLoginKey, readProviderLoginPayload, shortHash, type ProviderLoginMachine } from "./providerLoginPayload";
 import type { ProviderLoginStateFile } from "./providerLoginState";
 import { OFF_MESSAGES, PROVIDER_NAMES, STABLE_AGE_MS, delay, type ProviderLoginVault, type SyncShared } from "./providerLoginSyncShared";
@@ -260,6 +269,56 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     return { result: "done", message: `Signed out of ${name} on this computer.` };
   }
 
+  /**
+   * A Claude pass on one of the person's own computers: the account setting
+   * names the computers that use it (`claudePassMachines`). This computer's
+   * pass reconcile (claudePassSync.ts) makes or removes its account at once;
+   * another computer does it at its next reconcile. No login file moves.
+   */
+  async function claudePassOnComputer(key: string, on: boolean, elsewhere: string | null, evenIfInUse: boolean): Promise<ProviderLoginChange> {
+    const vault = deps.staticOff ? null : deps.vault();
+    const settings = deps.staticOff ? null : deps.settings();
+    const accountUserId = deps.staticOff ? null : deps.accountUserId();
+    if (!accountUserId) return failed(`${OFF_MESSAGES[deps.staticOff ?? "signed_out"]} Nothing changed.`);
+    if (!vault || !settings?.set) return failed(`${OFF_MESSAGES.vault_unavailable} Nothing changed.`);
+    const targetMachine = elsewhere ?? (deps.machine()?.machineKey?.trim() || null);
+    if (targetMachine === DAEX_CLOUD_WHERE_KEY) {
+      return failed(`${BRAND.CLOUD_NAME} has its own switch for this Claude pass. Nothing changed.`);
+    }
+    if (!targetMachine) return failed(`${BRAND.NAME} couldn't tell which computer this is. Nothing changed.`);
+    if (on) {
+      const pass = parseClaudePass(vault.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND, key));
+      if (!pass || pass.endedAt != null) {
+        return { result: "sign_in_there", message: "That Claude pass is no longer active. Sign in on this computer instead." };
+      }
+      if (!claudePassVerifiedEmail(pass.account)) {
+        return { result: "sign_in_there", message: "That Claude pass isn't verified for this account yet. Sign in on this computer instead." };
+      }
+    } else if (!elsewhere && !evenIfInUse) {
+      const chats = countProviderLoginInUse("claude", [claudePassAccountId(key)]);
+      if (chats > 0) return inUse("claude", chats);
+    }
+    const raw = settings.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING);
+    if (!settings.set(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING, withClaudePassOnMachine(raw, targetMachine, key, on))) {
+      return failed(WHERE_FAILED.unavailable);
+    }
+    if (elsewhere) {
+      return { result: "later_offline", message: `That computer ${on ? "starts using" : "stops using"} this Claude pass at its next check, or when it is back on.` };
+    }
+    // The pass reconcile hears this and makes (or removes) the account here before the answer.
+    notifyProviderLoginPass({ accountUserId, cloudComputer: deps.cloudComputer, providers: ["claude"], captureOff: null });
+    if (on && vault.health?.().syncReady === false) {
+      return {
+        result: "finishing",
+        message: "This computer will start using this Claude pass as soon as your account finishes syncing.",
+      };
+    }
+    return {
+      result: "done",
+      message: on ? "This computer uses this Claude pass now." : "This computer no longer uses this Claude pass.",
+    };
+  }
+
   async function copilot(on: boolean, elsewhere: boolean, evenIfInUse: boolean): Promise<ProviderLoginChange> {
     if (elsewhere) return failed("Copilot's login stays on each computer. Change it there while that computer is on. Nothing changed.");
     const chats = on || evenIfInUse ? 0 : countProviderLoginInUse("copilot");
@@ -293,6 +352,10 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       const elsewhere = args.machineKey && args.machineKey !== thisMachine ? args.machineKey : deps.cloudComputer ? DAEX_CLOUD_WHERE_KEY : null;
       const change = await (async (): Promise<ProviderLoginChange> => {
         if (provider === "copilot") return copilot(on, Boolean(elsewhere), args.evenIfInUse === true);
+        // A Claude pass is never a carried login: the account setting names the computers that use it.
+        if (provider === "claude" && args.key && isClaudePassKey(args.key)) {
+          return await claudePassOnComputer(args.key, on, elsewhere, args.evenIfInUse === true);
+        }
         const slot = args.slot ?? null;
         /** A key from an older list can name an account that left: what is here now is another one. */
         const isHere = (entry: string): boolean => !isCodexAccountKey(entry) && [...(s.localStates.get(provider)?.values() ?? [])].some((local) => local.key === entry);

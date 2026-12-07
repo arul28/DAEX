@@ -5,6 +5,9 @@
  * of a pass that a chat reports (claudePassEnd.ts), checked with Claude
  * first (claudePassTokenCheck.ts). No timer of its own. `ade serve` calls it next to the sign-in sync's installer.
  *
+ * On a person's own computer a Claude sign-in made here reconciles at once,
+ * so a pass of the same email steps aside before the next chat starts.
+ *
  * With `staticOff` (an embedded runtime, a development build, sync off) it
  * does nothing: a cloud computer then keeps today's boot token in its env.
  */
@@ -19,6 +22,7 @@ type Logger = {
 export async function installClaudePassSync(args: {
   staticOff: string | null;
   adeDir: string;
+  secretsDir?: string;
   logger: Logger;
 }): Promise<void> {
   if (args.staticOff) return;
@@ -28,9 +32,11 @@ export async function installClaudePassSync(args: {
     { getMachineAccountStores },
     { getMachineProviderInstanceStore },
     { isAdeCloudComputer },
-    { noteProviderLoginChanged },
+    { noteProviderLoginChanged, onProviderLoginChanged },
     { configureClaudePassUse },
     { setClaudePassEndHandler },
+    { getOrCreateLocalAccountMachineIdentity },
+    { isClaudePassAccountId },
   ] = await Promise.all([
     import("../providerLogins/providerLoginHooks"),
     import("./claudePassSync"),
@@ -40,16 +46,32 @@ export async function installClaudePassSync(args: {
     import("../ai/providerLoginChanged"),
     import("./claudePassUse"),
     import("./claudePassEnd"),
+    import("../account/localMachineIdentity"),
+    import("../../../shared/types/providerLogins"),
   ]);
   // Last use of each pass, from the file the brain wrote before (keys and numbers only).
   configureClaudePassUse({ adeDir: args.adeDir });
   const stores = getMachineAccountStores(args.logger);
+  const cloudComputer = isAdeCloudComputer();
+  let machineKey: string | null = null;
   const sync = createClaudePassSync({
-    cloudComputer: isAdeCloudComputer(),
+    cloudComputer,
     adeDir: args.adeDir,
     vault: () => stores.vault,
     settings: () => stores.settings,
     store: () => getMachineProviderInstanceStore(),
+    // The key the sign-in sync names this computer by (`providerLogins.cloud.claudePassMachines`).
+    machineKey: () => {
+      if (machineKey) return machineKey;
+      try {
+        machineKey = getOrCreateLocalAccountMachineIdentity(
+          args.secretsDir ? { secretsDir: args.secretsDir } : undefined,
+        ).machineKey?.trim() || null;
+      } catch {
+        // No identity yet: no pass is on for this computer until there is one.
+      }
+      return machineKey;
+    },
     accountUserId: stores.accountUserId,
     restart: (provider, options) => hooks.restartProviderRuntimesWhenIdle(provider, options),
     noteChanged: (provider) => {
@@ -59,11 +81,17 @@ export async function installClaudePassSync(args: {
     },
     logger: args.logger,
   });
+  /** True while a reconcile runs: its own `noteChanged` must not start another. */
+  let reconciling = false;
   const run = (label: string, work: () => unknown): void => {
+    const outer = !reconciling;
+    reconciling = true;
     try {
       work();
     } catch (error) {
       args.logger.warn("claude_pass.reconcile_failed", { at: label, reason: error instanceof Error ? error.name : "unknown" });
+    } finally {
+      if (outer) reconciling = false;
     }
   };
   const runAsync = (label: string, work: () => Promise<unknown>): void => {
@@ -80,6 +108,29 @@ export async function installClaudePassSync(args: {
   setClaudePassEndHandler((instanceId) => runAsync("end", () => sync.endPass(instanceId)));
   // Local reads and at most one small file write: no time limit is needed.
   hooks.registerProviderLoginGate("claude", async () => run("gate", () => sync.reconcileForTurn()));
+  if (!cloudComputer) {
+    // A Claude sign-in made here (Settings, `claude /login`): a pass of the same
+    // email steps aside now. Only a change to the logins that are not passes
+    // counts, so a reconcile's own change never starts another.
+    const nativeLogins = (): string => {
+      try {
+        return JSON.stringify(getMachineProviderInstanceStore().list("claude")
+          .filter((instance) => !isClaudePassAccountId(instance.id))
+          .map((instance) => [instance.id, instance.signedIn, instance.loginBroken === true, instance.account?.email?.toLowerCase() ?? null]));
+      } catch {
+        return "";
+      }
+    };
+    let seenNative = nativeLogins();
+    onProviderLoginChanged((provider) => {
+      if (provider !== "claude" || reconciling) return;
+      const next = nativeLogins();
+      if (next === seenNative) return;
+      seenNative = next;
+      const accountUserId = stores.accountUserId();
+      if (accountUserId) run("native_login", () => sync.reconcile({ accountUserId }));
+    });
+  }
   hooks.registerProviderLoginStatusPart(({ provider }) => {
     if (provider && provider !== "claude") return {};
     const entries = sync.statusEntries();

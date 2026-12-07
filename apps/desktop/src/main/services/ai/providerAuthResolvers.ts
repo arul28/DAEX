@@ -20,7 +20,7 @@ import { shouldIsolateEmbeddedProviderLogins } from "../../../shared/providerLog
 import { getCachedCliAuthStatuses, parseJsonAuthStatus } from "./authDetector";
 import { getCursorSdkAuthSnapshot } from "./cursorSdkAuth";
 import { inspectMuseCredentials } from "./museAuth";
-import { claudePassSignedInHere } from "../claudePass/claudePassLaunch";
+import { claudePassForAccountless, claudePassHasTokenForHome } from "../claudePass/claudePassLaunch";
 import { readClaudeCredentials, readCodexCredentials } from "./providerCredentialSources";
 import {
   PROVIDER_AUTH_STATUS_TIMEOUT_MS,
@@ -159,9 +159,12 @@ export const DEFAULT_AUTH: Record<ShippedProvider, ProviderAuthResolver> = {
     if (envKeyPresent(context.env, "CLAUDE_CODE_OAUTH_TOKEN")) {
       return { authenticated: true, authMethod: "subscription" };
     }
-    // A Claude pass of the ADE account signs Claude in here (a cloud computer);
-    // its token is added at each spawn, never kept in this env.
-    if (claudePassSignedInHere()) {
+    // A Claude pass of the ADE account signs Claude in when either this probe
+    // targets a pass account's config home, or a managed cloud computer injects
+    // the "New chats" pass into accountless spawns. Never leak host passes into
+    // isolated/embedded probes or an own computer's default ~/.claude probe.
+    const claudeConfigDir = context.env.CLAUDE_CONFIG_DIR?.trim();
+    if (!isolated && (claudeConfigDir ? claudePassHasTokenForHome(claudeConfigDir) : claudePassForAccountless() != null)) {
       return { authenticated: true, authMethod: "subscription" };
     }
     if (claudeConfigOauthAccountPresent(context)) {

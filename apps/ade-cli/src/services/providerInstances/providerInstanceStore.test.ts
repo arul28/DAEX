@@ -663,4 +663,43 @@ describe("providerInstanceStore", () => {
     expect(store.loginCommand("claude").env).toEqual({});
     expect(store.loginCommand("codex").env).toEqual({});
   });
+
+  // A person's own computer holds the passes they turned on for it, but
+  // "New chats" stays on their own login; a pass default that leaves after the
+  // person signed in to the same email moves to that login.
+  it("keeps a person's own default when passes come and go on their computer", async () => {
+    const { store } = makeStore({
+      readAccount: async (_provider, configHome) => (configHome.includes("provider-homes") && !configHome.includes("pass-") ? { email: "a@example.test" } : {}),
+    });
+    const pass = {
+      id: "pass-a0a0a0a0a0a1", key: "claude-pass/a0a0a0a0a0a1", email: "a@example.test", check: "match" as const,
+      expiresAt: Date.now() + 86_400_000, createdAt: Date.now() - 60_000,
+    };
+
+    expect(store.syncCloudPasses({ passes: [pass], defaultId: pass.id, smartBalance: null, preserveLocalDefault: true }).added).toEqual([pass.id]);
+    expect(store.list("claude").map((instance) => instance.id)).toContain(pass.id);
+    expect(store.cloudPassOf(pass.id)?.key).toBe(pass.key);
+    // Pass accounts are managed through the pass setting, never native login/logout/remove.
+    expect(() => store.loginCommand(pass.id)).toThrow(/Claude pass/);
+    expect(() => store.logoutCommand(pass.id)).toThrow(/Claude pass/);
+    expect(() => store.remove(pass.id)).toThrow(/Claude pass/);
+    // No default set means the base account holds it: a pass never takes it.
+    expect(store.list("claude").find((instance) => instance.isDefault)?.id).toBe("claude");
+
+    // The pass was the default (as a cloud computer sets it), then the person signed in here to the same email.
+    store.syncCloudPasses({ passes: [pass], defaultId: pass.id, smartBalance: null });
+    expect(store.list("claude").find((instance) => instance.isDefault)?.id).toBe(pass.id);
+    const own = store.create({ provider: "claude", label: "Own" }).instance;
+    await store.refreshAccounts("claude");
+    const removed = store.syncCloudPasses({ passes: [], defaultId: null, smartBalance: null, preserveLocalDefault: true });
+    expect(removed.removed).toEqual([pass.id]);
+    expect(store.list("claude").find((instance) => instance.isDefault)?.id).toBe(own.id);
+    // Removed pass records its email so existing chats migrate to the same-email native login.
+    expect(store.removedAccount("claude", pass.id)?.label).toBe("a@example.test");
+
+    // A pass that comes back never takes "New chats" from that login and clears its removed mark.
+    store.syncCloudPasses({ passes: [pass], defaultId: pass.id, smartBalance: true, preserveLocalDefault: true });
+    expect(store.list("claude").find((instance) => instance.isDefault)?.id).toBe(own.id);
+    expect(store.removedAccount("claude", pass.id)).toBeNull();
+  });
 });

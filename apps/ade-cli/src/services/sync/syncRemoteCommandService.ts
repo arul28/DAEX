@@ -5085,9 +5085,21 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     const pickedInstanceId = provider !== "shell" && !namedInstanceId && !parsed.presetId && !parsed.credentialId
       ? args.agentChatService?.pickNewCliSessionAccount(provider, trackedPreset?.model || parsed.modelId || parsed.model || null) ?? null
       : null;
-    const resolvedInstance = provider === "shell"
+    const requestedInstanceId = namedInstanceId || pickedInstanceId;
+    let resolvedInstance = provider === "shell"
       ? null
-      : resolveProviderInstanceForLaunch(provider, namedInstanceId || pickedInstanceId);
+      : resolveProviderInstanceForLaunch(provider, requestedInstanceId);
+    if (resolvedInstance?.id && resolvedInstance.id !== provider) {
+      await awaitCliProviderLogin(provider, {
+        event: "sync_remote.start_cli.provider_login",
+        logger: args.logger,
+        instanceId: resolvedInstance.id,
+      });
+      // The gate can remove a local pass once a working native login for the
+      // same email is seen; re-resolve the same id without re-picking so smart
+      // balance never double-counts this launch.
+      resolvedInstance = resolveProviderInstanceForLaunch(provider, requestedInstanceId);
+    }
     const userMcp = provider === "shell"
       ? null
       : await resolveTrackedCliUserMcp({

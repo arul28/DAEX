@@ -9,7 +9,7 @@ import {
 } from "../../../shared/cliLaunch";
 import type { AgentChatLaunchCliArgs, AgentChatLaunchCliResult } from "../../../shared/types/chat";
 import type { createLaneService } from "../lanes/laneService";
-import { cloudMacCliGuidance } from "../adeCloud/cloudComputerRules";
+import { cloudMacCliGuidance, isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import type { createPtyService } from "../pty/ptyService";
 import { awaitCliProviderLogin } from "../providerLogins/providerLoginHooks";
 import { resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
@@ -90,7 +90,8 @@ export async function launchAgentChatCli(
     throw new Error(`agentChat.launchCli: unsupported provider '${providerKey}'.`);
   }
   // On a cloud computer, the account's sign-in for this provider is written
-  // before the CLI starts (P5 §4.4). Null everywhere else: no await.
+  // before the CLI starts (P5 §4.4). On a person's own computer this checks the
+  // base login; non-base accounts (including opted-in Claude passes) run below.
   await awaitCliProviderLogin(providerKey, { event: "agentChat.launchCli.provider_login", logger: deps.logger });
   const kickoffPrompt =
     typeof arg?.kickoffPrompt === "string" ? arg.kickoffPrompt : "";
@@ -138,7 +139,19 @@ export async function launchAgentChatCli(
   const pickedInstanceId = !namedInstanceId && !presetPlan && !arg.credentialId
     ? deps.pickAccount?.(providerKey, trackedPreset?.model || arg.model || null) ?? null
     : null;
-  const instance = resolveProviderInstanceForLaunch(providerKey, namedInstanceId || pickedInstanceId);
+  const requestedInstanceId = namedInstanceId || pickedInstanceId;
+  let instance = resolveProviderInstanceForLaunch(providerKey, requestedInstanceId);
+  if (instance?.id && instance.id !== providerKey && !isAdeCloudComputer()) {
+    await awaitCliProviderLogin(providerKey, {
+      event: "agentChat.launchCli.provider_login",
+      logger: deps.logger,
+      instanceId: instance.id,
+    });
+    // The gate can remove a local pass once a working native login for the
+    // same email is seen; re-resolve the same id without re-picking so smart
+    // balance never double-counts this launch.
+    instance = resolveProviderInstanceForLaunch(providerKey, requestedInstanceId);
+  }
   const presetTarget = arg.presetId
     ? readPresetLaunchTarget(arg.presetId, resolveMachineAdeDir())
     : null;

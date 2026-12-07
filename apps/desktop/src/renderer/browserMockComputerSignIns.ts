@@ -20,14 +20,7 @@
  */
 import type { ProviderInstance } from "../shared/types/providerInstances";
 import type { WhereScope } from "../shared/whereScope";
-import type {
-  ProviderLoginChange,
-  ProviderLoginLocalState,
-  ProviderLoginProvider,
-  ProviderLoginProviderStatus,
-  ProviderLoginSignIn,
-  ProviderLoginStatus,
-} from "../shared/types/providerLogins";
+import { claudePassAccountId, isClaudePassKey, type ProviderLoginChange, type ProviderLoginLocalState, type ProviderLoginProvider, type ProviderLoginProviderStatus, type ProviderLoginSignIn, type ProviderLoginStatus } from "../shared/types/providerLogins";
 import type { PasswordItemSummary, PasswordsStatus } from "../shared/types/passwords";
 
 const DAY = 86_400_000;
@@ -213,18 +206,26 @@ export function applyBrowserMockComputerSignIns(ade: any): void {
   if (flagValue("mockWhere") == null || !ade?.providerLogins?.status) return;
   const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+  const claudePassMachines = new Map<string, Set<string>>();
+  const withPassMachines = (passes: ProviderLoginStatus["claudePasses"], viewerKey: string): ProviderLoginStatus["claudePasses"] => passes?.map((entry) => {
+    if (entry.unreadable) return entry;
+    const onMachines = [...(claudePassMachines.get(entry.key) ?? [])].sort();
+    return { ...entry, appliedHere: onMachines.includes(viewerKey), ...(onMachines.length ? { onMachines } : {}) };
+  });
+
   const baseStatus = ade.providerLogins.status;
   ade.providerLogins.status = async (args: unknown, pin?: unknown): Promise<ProviderLoginStatus> => {
     const computer = targetOf(pin);
     const status: ProviderLoginStatus = await baseStatus(args, computer ? null : pin);
     if (status.thisComputer.cloudComputer) return status;
-    if (!computer) return { ...status, offHere: [], signIns: accountSignIns(status.signIns, THIS_KEY), providers: rowsFor(status.providers, THIS_KEY) };
+    if (!computer) return { ...status, offHere: [], claudePasses: withPassMachines(status.claudePasses, THIS_KEY), signIns: accountSignIns(status.signIns, THIS_KEY), providers: rowsFor(status.providers, THIS_KEY) };
     if (!computer.online) throw new Error(`${computer.name} is offline`);
     await wait(computer.id === "mock-work-server" ? 900 : 400);
     return {
       ...status,
       offHere: [],
       thisComputer: { ...status.thisComputer, label: computer.name },
+      claudePasses: withPassMachines(status.claudePasses, computer.machineKey),
       signIns: accountSignIns(status.signIns, computer.machineKey),
       providers: rowsFor(status.providers, computer.machineKey),
     };
@@ -235,10 +236,20 @@ export function applyBrowserMockComputerSignIns(ade: any): void {
     args: { provider: ProviderLoginProvider; key?: string | null; on: boolean; machineKey?: string | null; replace?: boolean; evenIfInUse?: boolean },
     pin?: unknown,
   ): Promise<ProviderLoginStatus> => {
-    await wait(700);
+    await wait(300);
     const at = targetOf(pin)?.machineKey ?? THIS_KEY;
     const machineKey = args.machineKey ?? at;
     const answer = async (change: ProviderLoginChange) => ({ ...(await ade.providerLogins.status({}, pin)), change });
+    if (args.provider === "claude" && args.key && isClaudePassKey(args.key)) {
+      const machines = claudePassMachines.get(args.key) ?? new Set<string>();
+      if (args.on) machines.add(machineKey);
+      else machines.delete(machineKey);
+      claudePassMachines.set(args.key, machines);
+      return await answer({
+        result: args.machineKey ? "later_offline" : "done",
+        message: args.on ? "Using your Claude pass on this computer." : "Stopped using your Claude pass on this computer.",
+      });
+    }
     if (!args.on && at === "mk_work_server" && args.provider === "codex" && !args.evenIfInUse) return await answer({ result: "in_use", chats: 2, message: "" });
     if (args.on && at === "mk_work_server" && args.provider === "cursor" && !args.replace) return await answer({ result: "other_account", otherAccount: "work@company.example", message: "" });
     if (args.on && at === "mk_macbook" && args.provider === "grok") return await answer({ result: "failed", message: "DAEX couldn't write the Grok login on this computer. Nothing changed." });
@@ -257,17 +268,41 @@ export function applyBrowserMockComputerSignIns(ade: any): void {
   ade.providerLogins.signOutEverywhere = async (_args: unknown, pin?: unknown) =>
     ({ ...(await ade.providerLogins.status({}, pin)), change: { result: "done", ended: true, message: "Signed out everywhere." } });
 
+  const passInstancesAt = (machineKey: string): ProviderInstance[] => {
+    const out: ProviderInstance[] = [];
+    for (const [key, machines] of claudePassMachines) {
+      if (!machines.has(machineKey)) continue;
+      const email = key === "claude-pass/a0a0a0a0a0a1" ? "ada@example.com" : "work@company.example";
+      out.push({
+        id: claudePassAccountId(key),
+        provider: "claude",
+        label: email,
+        configHome: `~/.ade/provider-homes/claude/${claudePassAccountId(key)}`,
+        isDefault: false,
+        createdAt: iso(Date.now() - 20 * DAY),
+        account: { email, plan: "max" },
+        signedIn: true,
+      });
+    }
+    return out;
+  };
+
   const instances = ade.providerInstances;
   if (instances?.list) {
     const baseList = instances.list;
     instances.list = async (args?: { provider?: string }, pin?: unknown) => {
       const computer = targetOf(pin);
-      if (!computer) return baseList(args, pin);
+      if (!computer) {
+        const base = await baseList(args, pin);
+        const passes = (!args?.provider || args.provider === "claude") ? passInstancesAt(THIS_KEY) : [];
+        return [...base, ...passes];
+      }
       await wait(300);
       const codex = CODEX_AT.get(computer.machineKey);
       const work = computer.id === "mock-work-server";
       return [
         accountOf("claude", work ? "work@company.example" : "ada@example.com", "max"),
+        ...passInstancesAt(computer.machineKey),
         ...(codex === null ? [] : [accountOf("codex", codex ?? (work ? "work@company.example" : "dev@example.com"), "pro")]),
       ].filter((account) => !args?.provider || account.provider === args.provider);
     };

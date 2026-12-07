@@ -1,7 +1,7 @@
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { withClaudePassEnv } from "./claudePassLaunch";
+import { setClaudePassLaunchState, withClaudePassEnv } from "./claudePassLaunch";
 import { createClaudePassSync, type ClaudePassSyncStore, type ClaudePassSyncVault } from "./claudePassSync";
 
 /**
@@ -194,5 +194,126 @@ describe("claude pass sync: end of a pass", () => {
     await expect(pass.sync.reviewEndedPasses({ accountUserId: "user_a" })).resolves.toEqual([PASS_KEY]);
     expect(pass.endedAt()).toBeNull();
     expect(pass.checkToken).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * A person's own computer uses a pass only where they turned it on for that
+ * computer, never manages Claude's env (their own token and `~/.claude`
+ * stay), and drops the pass the moment a login of the same email is signed in
+ * here, so one email never shows as two accounts.
+ */
+describe("claude pass sync: a person's own computer", () => {
+  const MACHINE = "machine-a";
+  const passHome = path.join(ADE_DIR, "provider-homes", "claude", PASS_ID);
+  // The launch state is the process's; a test before this one may have left a cloud computer's.
+  beforeEach(() => setClaudePassLaunchState({ homes: [], defaultHome: null, managed: false }));
+
+  function verifiedVault(): ClaudePassSyncVault {
+    const value = JSON.stringify({
+      v: 1, kind: "claude_pass", token: TOKEN, account: { email: "a@example.test", check: "match" },
+      createdAt: Date.now() - 60_000, expiresAt: Date.now() + 86_400_000,
+    });
+    return {
+      list: () => [{ kind: "provider_login", key: PASS_KEY }],
+      get: (_scope, kind, key) => (kind === "provider_login" && key === PASS_KEY ? value : null),
+      set: () => true,
+      remove: () => true,
+      health: () => ({ state: "ready", syncReady: true }),
+    };
+  }
+
+  function setup(options: { machines?: Record<string, string[]>; machineKey?: string | null } = {}) {
+    const native: Array<{ id: string; signedIn: boolean; loginBroken?: boolean; account?: { email?: string } }> = [];
+    let ids: string[] = [];
+    const calls: Array<Parameters<ClaudePassSyncStore["syncCloudPasses"]>[0]> = [];
+    const store: ClaudePassSyncStore = {
+      syncCloudPasses: (args) => {
+        calls.push(args);
+        const next = args.passes.map((pass) => pass.id);
+        const added = next.filter((id) => !ids.includes(id));
+        const removed = ids.filter((id) => !next.includes(id));
+        ids = next;
+        return { added, removed, changed: [], wrote: added.length + removed.length > 0 };
+      },
+      list: () => [...native, ...ids.map((id) => ({ id, signedIn: true }))],
+    };
+    const restart = vi.fn();
+    const noteChanged = vi.fn();
+    const sync = createClaudePassSync({
+      cloudComputer: false,
+      adeDir: ADE_DIR,
+      vault: verifiedVault,
+      settings: () => ({ get: () => ({ v: 1, claudePassMachines: options.machines ?? { [MACHINE]: [PASS_KEY] } }) }),
+      store: () => store,
+      machineKey: () => (options.machineKey === undefined ? MACHINE : options.machineKey),
+      accountUserId: () => "user_a",
+      restart,
+      noteChanged,
+      env: {},
+    });
+    return { sync, calls, native, ids: () => ids, restart, noteChanged };
+  }
+
+  it("makes an account only for a pass turned on for this computer, and leaves the person's env alone", () => {
+    const off = setup({ machines: { "machine-b": [PASS_KEY] } });
+    off.sync.reconcile({ accountUserId: "user_a" });
+    expect(off.ids()).toEqual([]);
+    expect(withClaudePassEnv({ CLAUDE_CONFIG_DIR: passHome }).CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+
+    const on = setup();
+    const result = on.sync.reconcile({ accountUserId: "user_a" });
+    expect(result.added).toEqual([PASS_ID]);
+    expect(on.calls.at(-1)).toEqual(expect.objectContaining({ defaultId: null, smartBalance: null, preserveLocalDefault: true }));
+    expect(withClaudePassEnv({ CLAUDE_CONFIG_DIR: passHome }).CLAUDE_CODE_OAUTH_TOKEN).toBe(TOKEN);
+    // Not managed, no "New chats" pass: a process with no account and the person's own token are untouched.
+    expect(withClaudePassEnv({}).CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    expect(withClaudePassEnv({ CLAUDE_CODE_OAUTH_TOKEN: "own" }).CLAUDE_CODE_OAUTH_TOKEN).toBe("own");
+    expect(on.noteChanged).toHaveBeenCalledWith("claude");
+
+    const entry = on.sync.statusEntries()?.[0];
+    expect(entry).toEqual(expect.objectContaining({ key: PASS_KEY, appliedHere: true, onMachines: [MACHINE] }));
+  });
+
+  it("steps the pass aside once a login of the same email is signed in here", () => {
+    const own = setup();
+    own.sync.reconcile({ accountUserId: "user_a" });
+    expect(own.ids()).toEqual([PASS_ID]);
+    own.restart.mockClear();
+
+    own.native.push({ id: "claude-2", signedIn: true, account: { email: "A@Example.test" } });
+    const result = own.sync.reconcile({ accountUserId: "user_a" });
+    expect(result.removed).toEqual([PASS_ID]);
+    expect(own.restart).toHaveBeenCalledWith("claude", { instanceIds: [PASS_ID] });
+    expect(withClaudePassEnv({ CLAUDE_CONFIG_DIR: passHome }).CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    expect(own.sync.statusEntries()?.[0]).toEqual(expect.objectContaining({ appliedHere: false, localInstanceId: "claude-2" }));
+
+    // That login breaks: the pass comes back.
+    own.native[0]!.loginBroken = true;
+    own.native[0]!.signedIn = false;
+    expect(own.sync.reconcile({ accountUserId: "user_a" }).added).toEqual([PASS_ID]);
+  });
+
+  it("removes the pass accounts and their tokens when the person signs out of the account", () => {
+    const own = setup();
+    own.sync.reconcile({ accountUserId: "user_a" });
+    own.restart.mockClear();
+
+    const result = own.sync.reconcile({ accountUserId: null });
+    expect(result.removed).toEqual([PASS_ID]);
+    expect(own.calls.at(-1)).toEqual({ passes: [], defaultId: null, smartBalance: null, preserveLocalDefault: true });
+    expect(own.restart).toHaveBeenCalledWith("claude", { instanceIds: [PASS_ID] });
+    expect(withClaudePassEnv({ CLAUDE_CONFIG_DIR: passHome }).CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+
+    // Signed out again: nothing left, no write.
+    const calls = own.calls.length;
+    own.sync.reconcile({ accountUserId: null });
+    expect(own.calls).toHaveLength(calls);
+  });
+
+  it("uses no pass when this computer has no machine key", () => {
+    const own = setup({ machineKey: null });
+    own.sync.reconcile({ accountUserId: "user_a" });
+    expect(own.calls).toEqual([]);
   });
 });

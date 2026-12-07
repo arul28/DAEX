@@ -1559,6 +1559,12 @@ import {
 } from "../../../shared/chatAutoResume";
 import { isUsageLimitFailureText, isUsageLimitTurn, parseUsageLimitResume } from "../../../shared/usageLimitResumePresentation";
 import {
+  buildSubagentFailureSummary,
+  needsCrossAccountFailureHint,
+  latestTurnErrorMessage,
+  resolveSubagentFailureKind,
+} from "./spawnFailureDiagnostics";
+import {
   CLAUDE_PER_TASK_STOP_CONTROLS_REACHABLE,
   DEFAULT_AGENT_CHAT_STOP_MODE,
   parseAgentChatStopMode,
@@ -6542,6 +6548,13 @@ type ManagedChatSession = {
   turnFallbackFailure?: FallbackFailure | null;
   /** The failed turn's error names a usage limit only in its words (`isUsageLimitFailureText`). Spent by its `done`. */
   turnUsageLimitByText?: boolean;
+  /**
+   * The running turn's error words, from the same error event that set
+   * `turnErrorCategory`. A failed subagent's report to its parent leads with
+   * them (`spawnFailureDiagnostics.ts`). Cleared when a turn starts and when
+   * it settles. In memory only.
+   */
+  turnErrorMessage?: string | null;
   /**
    * What started the chat's latest turn (`turnTriggerOf`), from the newest
    * `user_message` that opened one. Read by the settle for the turn events'
@@ -26962,6 +26975,7 @@ export function createAgentChatService(args: {
       managed.turnErrorBusyReason = null;
       managed.turnFallbackFailure = null;
       managed.turnUsageLimitByText = false;
+      managed.turnErrorMessage = null;
       // The rules, skills and notes as this turn found them: its "Learned" row
       // is the difference at its end.
       if (managed.session.identityKey === "cto") scoutServicesForManaged(managed).memory?.beginLearningTurn();
@@ -28536,10 +28550,17 @@ export function createAgentChatService(args: {
       || pendingUsageLimitMoves.has(sessionId)
       || usageLimitHandoffInFlight.has(sessionId)
     ) return null;
+    const removedEmail = removed?.label?.includes("@") ? removed.label.trim().toLowerCase() : null;
+    const sameEmailTarget = removedEmail
+      ? instances.find((instance) => (
+        providerAccountCanTakeChats(instance) && instance.account?.email?.trim().toLowerCase() === removedEmail
+      ))
+      : undefined;
     const fallback = resolved.instance;
-    const target = providerAccountCanTakeChats(fallback)
-      ? fallback
-      : instances.find((instance) => providerAccountCanTakeChats(instance)) ?? fallback;
+    const target = sameEmailTarget
+      ?? (providerAccountCanTakeChats(fallback)
+        ? fallback
+        : instances.find((instance) => providerAccountCanTakeChats(instance)) ?? fallback);
     const oldLabel = removed?.label?.trim() || requestedId;
     const moving = (async (): Promise<AgentChatSwitchAccountResult> => {
       const moved = await moveChatToAccount(managed, target.id);
@@ -29586,6 +29607,8 @@ export function createAgentChatService(args: {
         managed.turnErrorCategory = turnErrorCategory;
         // Only the kind leaves the machine; the words it is read from do not.
         const turnErrorText = [decoratedEvent.message, decoratedEvent.detail].filter(Boolean).join("\n");
+        // Kept on this machine for a parent's failure report.
+        managed.turnErrorMessage = decoratedEvent.message?.trim() || decoratedEvent.detail?.trim() || null;
         managed.turnErrorKind = turnFailureKind(turnErrorCategory, turnErrorText, {
           provider: managed.session.provider,
           // A Codex card keeps its typed cause beside it, not in `errorInfo`.
@@ -30067,6 +30090,7 @@ export function createAgentChatService(args: {
       managed.turnErrorCategory = null;
       managed.turnErrorKind = null;
       managed.turnErrorBusyReason = null;
+      managed.turnErrorMessage = null;
       onTurnSettled({
         sessionId: managed.session.id,
         turnId: event.turnId,
@@ -59473,6 +59497,7 @@ export function createAgentChatService(args: {
               type: "subagent_result",
               taskId: `chat:${childSessionId}`,
               agentId: childSessionId,
+              ...(childTurnId ? { childTurnId } : {}),
               provider: delivery.childProvider,
               agentType: delivery.childProvider,
               parentToolUseId: null,
@@ -59783,6 +59808,60 @@ export function createAgentChatService(args: {
     readHistory: () => readonly AgentChatEventEnvelope[],
   ): ExternalParentWake => routeCtoOrphanReportFor(child.session, wake, readHistory);
 
+  /**
+   * A failed child turn, as its parent reads it: the real error (not "Turn
+   * failed."), a closed `failureKind`, and for a usage limit or a sign-in
+   * failure where this provider's other accounts stand, here or on another
+   * machine. The usage snapshot is best effort: without it the report still
+   * carries the error.
+   */
+  const describeChildTurnFailure = (
+    child: ManagedChatSession,
+    turnId: string,
+    readHistory: () => readonly AgentChatEventEnvelope[],
+  ): { summary: string; failureKind?: string } => {
+    const limitResume = child.usageLimitResume ?? null;
+    const usageLimitTurn = limitResume?.turnId === turnId;
+    let failureMessage = child.turnErrorMessage?.trim() || null;
+    if (!failureMessage) {
+      // After a restart the in-memory copy is gone; the transcript has the error.
+      try {
+        failureMessage = latestTurnErrorMessage(readHistory(), turnId);
+      } catch (error) {
+        logger.warn("agent_chat.spawn_failure_history_read_failed", { sessionId: child.session.id, error: getErrorMessage(error) });
+      }
+    }
+    if (!failureMessage && usageLimitTurn) failureMessage = limitResume?.providerDetail?.trim() || null;
+    const failureKind = resolveSubagentFailureKind({
+      turnErrorKind: child.turnErrorKind,
+      turnErrorCategory: child.turnErrorCategory,
+      usageLimitByText: child.turnUsageLimitByText === true,
+      usageLimitTurn,
+      failureMessage,
+    });
+    const provider = child.session.provider;
+    let snapshot: Pick<UsageSnapshot, "windows" | "accounts"> | null = null;
+    let instances: ProviderInstance[] = [];
+    if (needsCrossAccountFailureHint(failureKind, failureMessage)) {
+      try {
+        snapshot = getAccountUsage()?.getUsageSnapshot() ?? null;
+        if (isProviderInstanceProvider(provider)) instances = getMachineProviderInstanceStore().list(provider);
+      } catch (error) {
+        logger.warn("agent_chat.spawn_failure_usage_snapshot_failed", { sessionId: child.session.id, provider, error: getErrorMessage(error) });
+      }
+    }
+    const summary = buildSubagentFailureSummary({
+      provider,
+      currentInstanceId: child.session.instanceId?.trim()
+        || (isProviderInstanceProvider(provider) ? defaultProviderInstanceId(provider) : null),
+      failureKind,
+      failureMessage,
+      snapshot,
+      instances,
+    });
+    return { summary, ...(failureKind ? { failureKind } : {}) };
+  };
+
   const reportChildSpawnEnded = (
     childSessionId: string,
     status: "completed" | "interrupted" | "failed",
@@ -59879,6 +59958,7 @@ export function createAgentChatService(args: {
       .find((entry) => entry.role === "assistant" && entry.turnId === resolvedTurnId)
       ?.text;
     let baseSummary: string;
+    let failureKind: string | undefined;
     if (resultStatus === "completed" && assistantFinal?.trim()) {
       baseSummary = boundChildReport(assistantFinal, { childSessionId });
     } else if (resultStatus === "completed") {
@@ -59886,7 +59966,9 @@ export function createAgentChatService(args: {
     } else if (resultStatus === "stopped") {
       baseSummary = "Stopped before finishing.";
     } else {
-      baseSummary = "Turn failed.";
+      const failure = describeChildTurnFailure(child, resolvedTurnId, readChildHistory);
+      failureKind = failure.failureKind;
+      baseSummary = failure.summary;
     }
     const childRow = sessionService.get(childSessionId);
     const raisedHandAnnotation = childRow
@@ -59904,6 +59986,7 @@ export function createAgentChatService(args: {
       childTurnId: resolvedTurnId,
       status: resultStatus,
       summary,
+      ...(failureKind ? { failureKind } : {}),
       ...(humanMessageCount > 0 ? { humanMessageCount } : {}),
     };
 

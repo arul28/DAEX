@@ -89,8 +89,9 @@ export function endProviderLoginGateHold(): void {
 
 /**
  * Add a check that runs before each turn and each CLI start of `provider`,
- * after the sign-in sync's own gate, and only where that gate is installed (a
- * cloud computer with the sync on). The check owns its time limit; a
+ * after the sign-in sync's own gate, and only where that gate applies (a cloud
+ * computer with the sync on, or an own computer for carried logins and opted-in
+ * Claude pass accounts). The check owns its time limit; a
  * rejection is swallowed, so a check can never stop a turn. Returns the call
  * that removes it. Also reachable as `providerLoginGate.register`.
  */
@@ -136,7 +137,7 @@ async function runGate(
  */
 export const providerLoginGate = Object.assign(
   (provider: string, options?: ProviderLoginGateOptions): Promise<ProviderLoginGateOutcome | null> | null => {
-    // No installed gate (every computer but a cloud computer with the sync on): nothing runs, not even a registered check.
+    // No installed gate or the gate doesn't apply to this provider/account: nothing runs, not even a registered check.
     if (!gate || (gate.applies && !gate.applies(provider, options))) return null;
     return runGate(provider, gate, options);
   },
@@ -155,10 +156,10 @@ export const CLI_PROVIDER_LOGIN_WAIT_MS = 20_000;
  */
 export async function awaitCliProviderLogin(
   provider: string | null | undefined,
-  log: { event: string; logger?: { info(event: string, data?: Record<string, unknown>): void } | null },
+  log: { event: string; logger?: { info(event: string, data?: Record<string, unknown>): void } | null; instanceId?: string | null },
 ): Promise<void> {
   if (!provider || provider === "shell") return;
-  const loginGate = providerLoginGate(provider);
+  const loginGate = providerLoginGate(provider, log.instanceId ? { instanceId: log.instanceId } : undefined);
   if (!loginGate) return;
   const outcome = await withTimeout(loginGate, CLI_PROVIDER_LOGIN_WAIT_MS);
   if (outcome && outcome.result === "ok" && !outcome.notices?.length) return;
@@ -258,12 +259,12 @@ export function notifyProviderLoginsChanged(): void {
 // ── each pass of the process-wide sync ──────────────────────────────────
 
 export type ProviderLoginPassInfo = {
-  accountUserId: string;
+  accountUserId: string | null;
   cloudComputer: boolean;
   /** The providers this pass looked at, or null for all. */
   providers: ProviderLoginProvider[] | null;
-  /** "all_off" when the off switch for all is on: nothing was captured (apply still ran on cloud). */
-  captureOff: "all_off" | null;
+  /** "all_off" when the off switch for all is on; "signed_out" when the account signed out. */
+  captureOff: "all_off" | "signed_out" | null;
 };
 
 type PassListener = (info: ProviderLoginPassInfo) => void | Promise<void>;

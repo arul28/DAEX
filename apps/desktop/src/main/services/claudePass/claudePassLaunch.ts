@@ -1,6 +1,7 @@
 /**
  * The one place a Claude pass token joins a process: the env of a Claude
- * process that starts on a pass account, on a cloud computer.
+ * process that starts on a pass account, on a cloud computer or on one of the
+ * person's own computers that opted into a pass.
  *
  * A pass account is an ordinary Claude account whose config home holds no
  * login (claudePassSync.ts makes it). The token lives in this module's memory
@@ -16,8 +17,10 @@
  * or the base Claude home holds a login made on this computer (the
  * reconcile then gives no "New chats" home).
  *
- * On a person's own computer the map is always empty and nothing is managed,
- * so the helper returns the env it was given.
+ * On a person's own computer only opted-in pass accounts appear in the map
+ * (`managed: false`, `defaultHome: null`), so only Claude processes explicitly
+ * targeting a pass's `CLAUDE_CONFIG_DIR` receive its token; all other Claude
+ * processes and env vars pass through untouched.
  */
 
 import path from "node:path";
@@ -78,9 +81,17 @@ export function claudePassForAccountless(): string | null {
   return managed ? defaultId : null;
 }
 
-/** True when a pass signs Claude in on this computer (a cloud computer with a pass on). */
+/** True when any Claude pass token is active in memory on this computer (cloud or opted-in own computer). */
 export function claudePassSignedInHere(): boolean {
   return tokenByHome.size > 0;
+}
+
+/** True when `configHome` matches an active Claude pass account's config directory on this computer. */
+export function claudePassHasTokenForHome(configHome: string, platform: NodeJS.Platform = process.platform): boolean {
+  const trimmed = configHome.trim();
+  if (!trimmed || !tokenByHome.size) return false;
+  if (platform !== keyedFor) tokenByHome = keyHomes(platform);
+  return tokenByHome.has(pathKey(trimmed, platform));
 }
 
 /** The value of `name` in `env`, by a case-folded name on Windows. */
