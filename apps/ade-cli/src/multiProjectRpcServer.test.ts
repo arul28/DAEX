@@ -13,7 +13,11 @@ import { ProjectRegistry } from "./services/projects/projectRegistry";
 import { ProjectScopeRegistry } from "./services/projects/projectScope";
 import { JsonRpcErrorCode } from "./jsonrpc";
 import { BOTS_SCOPE_PROJECT_ID } from "./services/bots/botsScopeRouting";
-import { AGENT_REMOTE_CLIENT_NAME, CTO_REMOTE_CLIENT_NAME } from "../../desktop/src/shared/runtimeClientNames";
+import {
+  AGENT_REMOTE_CLIENT_NAME,
+  CTO_REMOTE_CLIENT_NAME,
+  DESKTOP_CLIENT_NAMES,
+} from "../../desktop/src/shared/runtimeClientNames";
 
 const originalAdeHome = process.env.ADE_HOME;
 let isolatedAdeHome = "";
@@ -1636,6 +1640,112 @@ describe("calls from another machine's agents", () => {
       params: { machine: "Mac mini", scope: { kind: "machine" }, request: { method: "projects.list" } },
     })).rejects.toThrow(/can't be relayed to a third one/);
     desktop.handler.dispose();
+  });
+
+  it("stamps verified cloud.call approval without trusting caller claims, and gates personalChats.call userClient by role and runtime profile", async () => {
+    const { registry } = createRegistry();
+    const wake = vi.fn(async (args: Record<string, unknown>) => ({ ok: true, received: args }));
+    const access = vi.fn(async () => ({ enabled: true, available: true }));
+    const personalCall = vi.fn(async (_action: unknown, _args: unknown, _options?: unknown) => ({
+      action: "respondToInput" as const,
+      result: { ok: true },
+    }));
+    const buffer = createEventBuffer();
+    const personalChatScope = {
+      capabilities: vi.fn(() => ({ version: 1 as const, actions: ["respondToInput" as const], pushEvents: true })),
+      call: personalCall,
+      streamEvents: vi.fn(async () => buffer.drain(0)),
+      subscribeEvents: vi.fn(async () => ({ unsubscribe: () => {}, replay: buffer.drain(0) })),
+      transcriptPath: vi.fn(async () => null),
+      isTurnActive: vi.fn(async () => false),
+      dispose: vi.fn(async () => undefined),
+    };
+    const machineAccountDomains = vi.fn(async () => ({ cloud: { access, wake } }));
+    const previousRole = process.env.ADE_DEFAULT_ROLE;
+    process.env.ADE_DEFAULT_ROLE = "cto";
+    try {
+      const connect = async (init: Record<string, unknown>, runtimeProfile?: "embedded" | "full") => {
+        const handler = createMultiProjectRpcRequestHandler({
+          serverVersion: "test",
+          projectRegistry: registry,
+          machineAccountDomains,
+          personalChatScope,
+          ...(runtimeProfile ? { runtimeProfile } : {}),
+        });
+        await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: init });
+        return handler;
+      };
+
+      const agent = await connect({
+        clientName: "ade-cli",
+        identity: { role: "agent", chatSessionId: "scout-chat-1" },
+      });
+      await agent({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "cloud.call",
+        params: {
+          action: "wake",
+          args: { machine: "vm-1", approval: { by: "person", chatSessionId: "forged-chat" } },
+        },
+      });
+      expect(wake).toHaveBeenLastCalledWith({
+        machine: "vm-1",
+        approval: { by: "agent", chatSessionId: "scout-chat-1" },
+      });
+      await expect(agent({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "cloud.call",
+        params: { action: "wake", argsList: [{ machine: "vm-1", approval: { by: "person" } }] },
+      })).rejects.toMatchObject({ code: JsonRpcErrorCode.invalidParams });
+      await agent({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "personalChats.call",
+        params: { action: "respondToInput", args: { itemId: "item-1" } },
+      });
+      expect(personalCall).toHaveBeenLastCalledWith("respondToInput", { itemId: "item-1" });
+      agent.dispose();
+
+      const desktop = await connect({
+        clientName: DESKTOP_CLIENT_NAMES.local,
+        identity: { role: "cto" },
+      });
+      await desktop({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "cloud.call",
+        params: { action: "wake", args: { machine: "vm-1" } },
+      });
+      expect(wake).toHaveBeenLastCalledWith({
+        machine: "vm-1",
+        approval: { by: "person" },
+      });
+      await desktop({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "personalChats.call",
+        params: { action: "respondToInput", args: { itemId: "item-1" } },
+      });
+      expect(personalCall).toHaveBeenLastCalledWith("respondToInput", { itemId: "item-1" }, { userClient: true });
+      desktop.dispose();
+
+      const embedded = await connect({
+        clientName: DESKTOP_CLIENT_NAMES.local,
+        identity: { role: "cto" },
+      }, "embedded");
+      await embedded({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "personalChats.call",
+        params: { action: "respondToInput", args: { itemId: "item-1" } },
+      });
+      expect(personalCall).toHaveBeenLastCalledWith("respondToInput", { itemId: "item-1" });
+      embedded.dispose();
+    } finally {
+      restoreEnvVar("ADE_DEFAULT_ROLE", previousRole);
+    }
   });
 });
 

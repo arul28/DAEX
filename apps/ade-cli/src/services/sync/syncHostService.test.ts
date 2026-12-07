@@ -5307,6 +5307,146 @@ describe("sync host account authentication", () => {
       cleanup();
     }
   });
+
+  it("refuses read-only viewer peers on owner-only personalChats commands and grants userClient only to interactive controllers", async () => {
+    const { projectRoot, cleanup } = createTempProjectRoot();
+    const secretsDir = path.join(projectRoot, "secrets");
+    fs.mkdirSync(secretsDir, { recursive: true });
+    resetBrainMachineSyncStoresForTests();
+    const { pinStore, pairingStore } = resolveBrainMachineSyncStores(secretsDir);
+    pinStore.setPin("428193");
+
+    const viewerPeer = {
+      deviceId: "viewer-mac-personal",
+      deviceName: "Viewer Mac",
+      platform: "macOS" as const,
+      deviceType: "desktop" as const,
+      siteId: "viewer-mac-personal-site",
+      dbVersion: 0,
+    } satisfies SyncPeerMetadata;
+    const controllerPeer = {
+      deviceId: "controller-iphone-personal",
+      deviceName: "Controller iPhone",
+      platform: "iOS" as const,
+      deviceType: "phone" as const,
+      siteId: "controller-iphone-personal-site",
+      dbVersion: 0,
+    } satisfies SyncPeerMetadata;
+    const viewerSecret = pairingStore.pairPeer(viewerPeer, "428193").secret;
+    const controllerSecret = pairingStore.pairPeer(controllerPeer, "428193").secret;
+
+    const personalCall = vi.fn(async (_action: unknown, _args: unknown, _options?: unknown) => ({
+      action: "respondToInput" as const,
+      result: { ok: true },
+    }));
+    const handler = createBrainProjectActionsSyncHandler({
+      logger: createDiscoveryLogger(),
+      projectCatalogProvider: {
+        listProjects: vi.fn(async () => ({ projects: [] })),
+        prepareProjectConnection: vi.fn(),
+      },
+      bootstrapCredentialStore: new EncryptedFileCredentialStore({
+        secretsDir,
+        keyMaterial: { read: () => null },
+      }),
+      secretsDir,
+      localDeviceIdPath: path.join(secretsDir, "sync-device-id"),
+      localSiteIdPath: path.join(secretsDir, "sync-site-id"),
+      personalChatScope: {
+        capabilities: vi.fn(() => ({
+          version: 1 as const,
+          actions: ["createScheduledWork" as const, "respondToInput" as const],
+          pushEvents: true,
+        })),
+        call: personalCall,
+        streamEvents: vi.fn(async () => ({ events: [], nextCursor: 0, hasMore: false })),
+        transcriptPath: vi.fn(async () => null),
+        isTurnActive: vi.fn(async () => false),
+      },
+    });
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    server.on("connection", (ws, request) => handler({
+      ws,
+      remoteAddress: request.socket.remoteAddress ?? null,
+      remotePort: request.socket.remotePort ?? null,
+      transportOrigin: "direct",
+    }));
+    const clients: WebSocket[] = [];
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once("listening", resolve);
+        server.once("error", reject);
+      });
+      const port = (server.address() as AddressInfo).port;
+      const connectPaired = async (peer: SyncPeerMetadata, secret: string, requestId: string) => {
+        const client = await openAccountClient(port);
+        clients.push(client.ws);
+        client.ws.send(encodeSyncEnvelope({
+          type: "hello",
+          requestId,
+          payload: {
+            peer,
+            auth: { kind: "paired", deviceId: peer.deviceId, secret },
+          },
+        }));
+        await waitForEnvelope(client.envelopes, "hello_ok", requestId);
+        return client;
+      };
+
+      const viewer = await connectPaired(viewerPeer, viewerSecret, "viewer-hello");
+      viewer.ws.send(encodeSyncEnvelope({
+        type: "command",
+        requestId: "viewer-scheduled",
+        payload: {
+          commandId: "viewer-scheduled",
+          action: "personalChats.createScheduledWork",
+          args: { sessionId: "p-1", prompt: "run" },
+        } satisfies SyncCommandPayload,
+      }));
+      await expect(waitForEnvelope(viewer.envelopes, "command_result", "viewer-scheduled"))
+        .resolves.toMatchObject({ payload: { ok: false, error: { code: "forbidden_command" } } });
+      expect(personalCall).not.toHaveBeenCalled();
+
+      viewer.ws.send(encodeSyncEnvelope({
+        type: "command",
+        requestId: "viewer-respond",
+        payload: {
+          commandId: "viewer-respond",
+          action: "personalChats.respondToInput",
+          args: { sessionId: "p-1", itemId: "item-1", answer: "1" },
+        } satisfies SyncCommandPayload,
+      }));
+      await expect(waitForEnvelope(viewer.envelopes, "command_result", "viewer-respond"))
+        .resolves.toMatchObject({ payload: { ok: true, result: { ok: true } } });
+      expect(personalCall).toHaveBeenLastCalledWith(
+        "respondToInput",
+        { sessionId: "p-1", itemId: "item-1", answer: "1" },
+        undefined,
+      );
+
+      const controller = await connectPaired(controllerPeer, controllerSecret, "controller-hello");
+      controller.ws.send(encodeSyncEnvelope({
+        type: "command",
+        requestId: "controller-respond",
+        payload: {
+          commandId: "controller-respond",
+          action: "personalChats.respondToInput",
+          args: { sessionId: "p-1", itemId: "item-1", answer: "1" },
+        } satisfies SyncCommandPayload,
+      }));
+      await expect(waitForEnvelope(controller.envelopes, "command_result", "controller-respond"))
+        .resolves.toMatchObject({ payload: { ok: true, result: { ok: true } } });
+      expect(personalCall).toHaveBeenLastCalledWith(
+        "respondToInput",
+        { sessionId: "p-1", itemId: "item-1", answer: "1" },
+        { userClient: true },
+      );
+    } finally {
+      for (const client of clients) client.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      cleanup();
+    }
+  });
 });
 
 describe("paired runtime host authorization", () => {
