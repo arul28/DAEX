@@ -545,28 +545,10 @@ function errorInfoForCompare(info: unknown): unknown {
 const ROUTE_LATENCY_BROADCAST_MIN_DELTA_MS = 25;
 const ROUTE_LATENCY_BROADCAST_MIN_RATIO = 0.25;
 
-function routeWithoutLatency(route: unknown): unknown {
-  if (route === null || typeof route !== "object") return route;
-  const { latencyMs: _latencyMs, ...rest } = route as Record<string, unknown>;
-  return rest;
-}
-
-function routeLatencyMs(route: unknown): number | null {
-  if (route === null || typeof route !== "object") return null;
-  const value = (route as { latencyMs?: unknown }).latencyMs;
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function isMeaningfulRouteBroadcastChange(
-  previousRoute: unknown,
-  nextRoute: unknown,
-  lastBroadcastLatencyMs: number | null | undefined,
+function isMeaningfulLatencyJump(
+  nextLatency: number | null,
+  baseline: number | null,
 ): boolean {
-  if (!sameStatusValue(routeWithoutLatency(previousRoute), routeWithoutLatency(nextRoute))) {
-    return true;
-  }
-  const nextLatency = routeLatencyMs(nextRoute);
-  const baseline = lastBroadcastLatencyMs !== undefined ? lastBroadcastLatencyMs : routeLatencyMs(previousRoute);
   if (nextLatency === baseline) return false;
   if (nextLatency === null || baseline === null) return true;
   const threshold = Math.max(
@@ -574,6 +556,54 @@ function isMeaningfulRouteBroadcastChange(
     baseline * ROUTE_LATENCY_BROADCAST_MIN_RATIO,
   );
   return Math.abs(nextLatency - baseline) > threshold;
+}
+
+function routeWithoutLatency(route: RemoteRuntimeConnectionStatus["route"] | undefined): unknown {
+  if (!route) return route;
+  const { latencyMs: _latencyMs, ...rest } = route;
+  return rest;
+}
+
+function routeLatencyMs(route: RemoteRuntimeConnectionStatus["route"] | undefined): number | null {
+  if (!route) return null;
+  return typeof route.latencyMs === "number" && Number.isFinite(route.latencyMs) ? route.latencyMs : null;
+}
+
+function isMeaningfulRouteBroadcastChange(
+  previousRoute: RemoteRuntimeConnectionStatus["route"] | undefined,
+  nextRoute: RemoteRuntimeConnectionStatus["route"] | undefined,
+  lastBroadcastLatencyMs: number | null | undefined,
+): boolean {
+  if (!sameStatusValue(routeWithoutLatency(previousRoute), routeWithoutLatency(nextRoute))) {
+    return true;
+  }
+  const nextLatency = routeLatencyMs(nextRoute);
+  const baseline = lastBroadcastLatencyMs !== undefined ? lastBroadcastLatencyMs : routeLatencyMs(previousRoute);
+  return isMeaningfulLatencyJump(nextLatency, baseline);
+}
+
+function slowLinkWithoutRtt(slowLink: RemoteRuntimeConnectionStatus["slowLink"] | undefined): unknown {
+  if (!slowLink) return slowLink;
+  const { rttMs: _rttMs, ...rest } = slowLink;
+  return rest;
+}
+
+function slowLinkRttMs(slowLink: RemoteRuntimeConnectionStatus["slowLink"] | undefined): number | null {
+  if (!slowLink) return null;
+  return typeof slowLink.rttMs === "number" && Number.isFinite(slowLink.rttMs) ? slowLink.rttMs : null;
+}
+
+function isMeaningfulSlowLinkBroadcastChange(
+  previousSlowLink: RemoteRuntimeConnectionStatus["slowLink"] | undefined,
+  nextSlowLink: RemoteRuntimeConnectionStatus["slowLink"] | undefined,
+  lastBroadcastRttMs: number | null | undefined,
+): boolean {
+  if (!sameStatusValue(slowLinkWithoutRtt(previousSlowLink), slowLinkWithoutRtt(nextSlowLink))) {
+    return true;
+  }
+  const nextRtt = slowLinkRttMs(nextSlowLink);
+  const baseline = lastBroadcastRttMs !== undefined ? lastBroadcastRttMs : slowLinkRttMs(previousSlowLink);
+  return isMeaningfulLatencyJump(nextRtt, baseline);
 }
 
 /**
@@ -622,11 +652,11 @@ export class RemoteConnectionService {
     CLOUD_ASLEEP_FOLLOW_UP_MS,
   );
   private readonly disconnectGenerationByTargetId = new Map<string, number>();
-  private readonly latencyProbeTargetIds = new Set<string>();
   /** Per-target re-entrancy guard for concurrent `maintainSavedConnections` passes. */
   private readonly maintainingTargetIds = new Set<string>();
-  /** Last broadcast `route.latencyMs` per target, to suppress trivial RTT jitter broadcasts. */
+  /** Last broadcast `route.latencyMs` and `slowLink.rttMs` per target, to suppress trivial RTT jitter broadcasts. */
   private readonly lastBroadcastLatencyMsByTargetId = new Map<string, number | null>();
+  private readonly lastBroadcastSlowLinkRttMsByTargetId = new Map<string, number | null>();
   /** Until when a dropped link redials fast (REMOTE_FAST_REDIAL_WINDOW_MS), by target. */
   private readonly fastRedialUntilByTargetId = new Map<string, number>();
   /** Ends a machine's "updating" state when its platform limit passes. */
@@ -941,6 +971,7 @@ export class RemoteConnectionService {
         this.clearHostUpdatingExpiry(targetId);
         this.statusById.delete(targetId);
         this.lastBroadcastLatencyMsByTargetId.delete(targetId);
+        this.lastBroadcastSlowLinkRttMsByTargetId.delete(targetId);
         this.slowLinkMeasures.delete(targetId);
         this.linkSummaries.delete(targetId);
         this.manuallyDisconnectedTargetIds.delete(targetId);
@@ -948,7 +979,6 @@ export class RemoteConnectionService {
         this.clearAutomaticReconnectState(targetId);
         this.endDropRecovery(targetId);
         this.pool.clearConnectFailure(targetId);
-        this.latencyProbeTargetIds.delete(targetId);
         this.pairedFallbackSshTrustByTargetId.delete(targetId);
         this.personFixAccountByTargetId.delete(targetId);
         this.personFixReleasedFailureByTargetId.delete(targetId);
@@ -1027,6 +1057,7 @@ export class RemoteConnectionService {
     targetId: string,
     update: (measure: SlowLinkMeasure) => SlowLinkMeasure,
     sample: { rttMs?: number; drop?: boolean } = {},
+    extraPatch?: Partial<RemoteRuntimeConnectionStatus>,
   ): void {
     const target = this.registry.get(targetId);
     if (!target) return;
@@ -1044,13 +1075,17 @@ export class RemoteConnectionService {
     if (sample.drop) summary.drops += 1;
     const next = slowLinkStatus(measure, normalizeSlowLinkPreference(target.slowLinkMode));
     const current = this.statusById.get(targetId)?.slowLink;
-    if (
+    const slowLinkUnchanged = Boolean(
       current
       && current.active === next.active
       && current.reason === next.reason
       && current.rttMs === next.rttMs
-      && current.far === next.far
-    ) return;
+      && current.far === next.far,
+    );
+    if (slowLinkUnchanged) {
+      if (extraPatch) this.mergeStatus(targetId, extraPatch);
+      return;
+    }
     if ((current?.active ?? false) !== next.active) {
       // Rare by design (hysteresis): one line per switch.
       summary.switches += 1;
@@ -1062,7 +1097,7 @@ export class RemoteConnectionService {
         recentDrops: measure.dropAt.length,
       });
     }
-    this.mergeStatus(targetId, { slowLink: next });
+    this.mergeStatus(targetId, extraPatch ? { ...extraPatch, slowLink: next } : { slowLink: next });
   }
 
   private linkSummaryFor(targetId: string): LinkSummaryPeriod {
@@ -1402,6 +1437,7 @@ export class RemoteConnectionService {
     this.clearHostUpdatingExpiry(targetId);
     this.statusById.delete(targetId);
     this.lastBroadcastLatencyMsByTargetId.delete(targetId);
+    this.lastBroadcastSlowLinkRttMsByTargetId.delete(targetId);
     this.latestConnectAttemptById.delete(targetId);
     this.slowLinkMeasures.delete(targetId);
     this.linkSummaries.delete(targetId);
@@ -2751,9 +2787,9 @@ export class RemoteConnectionService {
     for (const timer of this.hostUpdatingExpiryTimers.values()) clearTimeout(timer);
     this.hostUpdatingExpiryTimers.clear();
     this.pool.dispose();
-    this.latencyProbeTargetIds.clear();
     this.maintainingTargetIds.clear();
     this.lastBroadcastLatencyMsByTargetId.clear();
+    this.lastBroadcastSlowLinkRttMsByTargetId.clear();
     this.automaticReconnectFailuresByTargetId.clear();
     this.automaticReconnectRetryAtByTargetId.clear();
     this.pairedFallbackSshTrustByTargetId.clear();
@@ -2801,8 +2837,6 @@ export class RemoteConnectionService {
       const status = this.statusById.get(target.id);
       if (status?.state === "connecting") return;
       if (status?.state === "connected") {
-        if (this.latencyProbeTargetIds.has(target.id)) return;
-        this.latencyProbeTargetIds.add(target.id);
         try {
           // The ping has its own wait and one quick retry: a link that stays
           // silent through both is down (`remoteLinkLiveness.ts`). Both pings
@@ -2842,15 +2876,12 @@ export class RemoteConnectionService {
           if (Number.isFinite(hostFrozenMs) && hostFrozenMs > 0) return;
           const latencyMs = verdict.rttMs;
           const currentRoute = this.statusById.get(target.id)?.route;
-          if (currentRoute) {
-            this.mergeStatus(target.id, {
-              route: {
-                ...currentRoute,
-                latencyMs,
-              },
-            });
-          }
-          this.noteSlowLink(target.id, (measure) => noteSlowLinkRtt(measure, latencyMs, Date.now()), { rttMs: latencyMs });
+          this.noteSlowLink(
+            target.id,
+            (measure) => noteSlowLinkRtt(measure, latencyMs, Date.now()),
+            { rttMs: latencyMs },
+            currentRoute ? { route: { ...currentRoute, latencyMs } } : undefined,
+          );
           this.maybeLogLinkSummary(target.id);
           return;
         } catch (error) {
@@ -2866,8 +2897,6 @@ export class RemoteConnectionService {
             recovery,
           });
           if (watching) return;
-        } finally {
-          this.latencyProbeTargetIds.delete(target.id);
         }
       }
       void this.connect(target.id).catch(() => {});
@@ -3739,10 +3768,12 @@ export class RemoteConnectionService {
     // diagnostic id and timings) is not a change either; the status keeps
     // the newest, and the next broadcast or read carries it.
     const lastBroadcastLatencyMs = this.lastBroadcastLatencyMsByTargetId.get(targetId);
+    const lastBroadcastSlowLinkRttMs = this.lastBroadcastSlowLinkRttMsByTargetId.get(targetId);
     const meaningful = Object.entries(next).some(([key, value]) => {
       if (key === "lastAttemptedAt") return false;
       if (key === "lastErrorInfo") return !sameStatusValue(errorInfoForCompare(previous[key]), errorInfoForCompare(value));
-      if (key === "route") return isMeaningfulRouteBroadcastChange(previous[key], value, lastBroadcastLatencyMs);
+      if (key === "route") return isMeaningfulRouteBroadcastChange(current.route, next.route, lastBroadcastLatencyMs);
+      if (key === "slowLink") return isMeaningfulSlowLinkBroadcastChange(current.slowLink, next.slowLink, lastBroadcastSlowLinkRttMs);
       return !sameStatusValue(previous[key], value);
     });
     if (meaningful) {
@@ -3750,6 +3781,11 @@ export class RemoteConnectionService {
         this.lastBroadcastLatencyMsByTargetId.set(targetId, routeLatencyMs(next.route));
       } else {
         this.lastBroadcastLatencyMsByTargetId.delete(targetId);
+      }
+      if (next.slowLink) {
+        this.lastBroadcastSlowLinkRttMsByTargetId.set(targetId, slowLinkRttMs(next.slowLink));
+      } else {
+        this.lastBroadcastSlowLinkRttMsByTargetId.delete(targetId);
       }
       this.emit();
     }

@@ -39,6 +39,7 @@ afterEach(() => {
 function endpointWithoutCorrelation(endpoint: string): string {
   const url = new URL(endpoint);
   url.searchParams.delete("cid");
+  url.searchParams.delete("ready");
   return url.toString();
 }
 

@@ -5,7 +5,7 @@ import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { fileIdentity } from "../projects/fileIdentity";
 import { publicAccountProjectFields } from "../projects/publicProjectRecord";
 import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/crossMachineHandoff";
-import { pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
+import { pathKey, pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
 import { normalizeSessionStatusNote } from "../../../../desktop/src/shared/sessionStatusNote";
 import { normalizeSessionActivityReport } from "../../../../desktop/src/shared/sessionActivity";
 import {
@@ -247,26 +247,25 @@ function normalizePath(value: string | null | undefined): string | null {
 
 // TTL-cached lane worktree existence check so 1 Hz / frequent roster rebuilds
 // on booted projects don't run synchronous `fs.existsSync` for every lane on
-// every pass. Invalidated explicitly on lane mutations.
+// every pass. Keyed via `pathKey()` for Windows/macOS case-insensitive parity,
+// stamped with monotonic `performance.now()`, and invalidated explicitly on
+// lane mutations.
 const LANE_EXISTS_CACHE_TTL_MS = 12_000;
 const LANE_EXISTS_CACHE_MAX = 2_000;
 const laneExistsCache = new Map<string, { exists: boolean; at: number }>();
 
-export function invalidateLaneExistsCache(targetPath?: string | null): void {
-  if (!targetPath) {
-    laneExistsCache.clear();
-    return;
-  }
-  const normalized = normalizePath(targetPath);
-  if (normalized) laneExistsCache.delete(normalized);
+export function invalidateLaneExistsCache(): void {
+  laneExistsCache.clear();
 }
 
-function pathExistsCached(candidate: string, nowMs: number): boolean {
-  const cached = laneExistsCache.get(candidate);
-  if (cached && nowMs - cached.at < LANE_EXISTS_CACHE_TTL_MS) return cached.exists;
+function pathExistsCached(candidate: string): boolean {
+  const key = pathKey(candidate);
+  const nowMono = performance.now();
+  const cached = laneExistsCache.get(key);
+  if (cached && nowMono - cached.at < LANE_EXISTS_CACHE_TTL_MS) return cached.exists;
   const exists = fs.existsSync(candidate);
-  laneExistsCache.delete(candidate);
-  laneExistsCache.set(candidate, { exists, at: nowMs });
+  laneExistsCache.delete(key);
+  laneExistsCache.set(key, { exists, at: nowMono });
   if (laneExistsCache.size > LANE_EXISTS_CACHE_MAX) {
     const oldest = laneExistsCache.keys().next().value;
     if (oldest !== undefined) laneExistsCache.delete(oldest);
@@ -278,13 +277,13 @@ function pathExistsCached(candidate: string, nowMs: number): boolean {
 // desktop's recentProjectSummary.ts (its `countedLane` + `laneExistsOnDisk`
 // pair) so the roster never advertises lanes whose worktree was deleted out
 // from under ADE.
-function laneExistsOnDisk(row: LaneRow, projectRoot: string, nowMs: number): boolean {
+function laneExistsOnDisk(row: LaneRow, projectRoot: string): boolean {
   if ((row.lane_type ?? "").trim() === "primary") {
     const normalizedRoot = normalizePath(projectRoot);
-    return normalizedRoot ? pathExistsCached(normalizedRoot, nowMs) : false;
+    return normalizedRoot ? pathExistsCached(normalizedRoot) : false;
   }
   const candidate = normalizePath(row.worktree_path) ?? normalizePath(row.attached_root_path);
-  return candidate ? pathExistsCached(candidate, nowMs) : false;
+  return candidate ? pathExistsCached(candidate) : false;
 }
 
 /**
@@ -682,7 +681,6 @@ function syncSidecarClock(wallNow: number): void {
   if (sidecarClockLead !== null && clockLead < sidecarClockLead - 500) {
     sidecarCache.clear();
     sidecarDirCache.clear();
-    laneExistsCache.clear();
   }
   sidecarClockLead = clockLead;
 }
@@ -1014,7 +1012,7 @@ async function buildRosterProject(
   }
 
   const visibleLanes = disk.lanes
-    .filter((lane) => laneExistsOnDisk(lane, record.rootPath, nowMs))
+    .filter((lane) => laneExistsOnDisk(lane, record.rootPath))
     .sort(compareLanes);
   const visibleLaneIds = new Set(visibleLanes.map((lane) => lane.id));
 

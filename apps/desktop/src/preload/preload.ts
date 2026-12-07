@@ -265,6 +265,7 @@ import {
   LOCAL_RUNTIME_EVENT_KEEPALIVE_POLL_MS,
   REMOTE_RUNTIME_EVENT_HIDDEN_IDLE_POLL_MS,
   REMOTE_RUNTIME_EVENT_IDLE_POLL_MS,
+  windowHidden,
 } from "./pinnedRuntimeEvents";
 import type {
   WorkToolId,
@@ -4399,9 +4400,16 @@ let remoteRuntimeSeenEventBindingKey: string | null = null;
 const remoteRuntimeSeenEventIds = new Set<number>();
 /** A stream-ended notice came while a poll was in flight: poll again when it is done. */
 let remoteRuntimeEventRepollWhenDone = false;
+/** True while draining multi-page `hasMore: true` catch-up batches. */
+let remoteRuntimeEventCatchUpInProgress = false;
 
-function activeRemotePumpWindowHidden(): boolean {
-  return typeof document !== "undefined" && document.visibilityState === "hidden";
+function repollActiveRemoteRuntimeEventsNow(): void {
+  if (remoteRuntimeEventInFlight) {
+    remoteRuntimeEventRepollWhenDone = true;
+    return;
+  }
+  clearPendingRemoteRuntimeEventPoll();
+  scheduleRemoteRuntimeEventPoll(0);
 }
 
 // Every pump that reads a binding the window is not bound to lives in this
@@ -4413,6 +4421,11 @@ const pinnedRuntimeEvents = createPinnedRuntimeEvents({
   isPtyDataFilteringConfigured: () => ptyDataSubscriptionsConfigured,
   isRemoteTargetOffline: (targetId) => remoteTargetGate.isOffline(targetId),
   activePumpKeepsSubscription: (pin) => activeRuntimeEventPumpKeepsSubscription(pin),
+  onWindowVisible: () => {
+    if (currentProjectBinding?.kind !== "remote" || remoteRuntimeEventPollParked) return;
+    if (!hasRemoteRuntimeEventSubscribers()) return;
+    repollActiveRemoteRuntimeEventsNow();
+  },
 });
 const startPinnedRuntimeEventPump =
   pinnedRuntimeEvents.startPinnedRuntimeEventPump;
@@ -4597,6 +4610,7 @@ async function pollRemoteRuntimeEvents(): Promise<void> {
       remoteRuntimeEventEpoch = null;
       remoteRuntimeEventStartedAtMs = 0;
       remoteRuntimeEventReplaySuppressed = false;
+      remoteRuntimeEventCatchUpInProgress = false;
       resetRemoteRuntimeEventDedup(null);
       return;
     }
@@ -4613,6 +4627,7 @@ async function pollRemoteRuntimeEvents(): Promise<void> {
       remoteRuntimeEventStartedAtMs =
         binding.kind === "local" ? Date.now() : 0;
       remoteRuntimeEventReplaySuppressed = binding.kind === "remote";
+      remoteRuntimeEventCatchUpInProgress = false;
       resetRemoteRuntimeEventDedup(binding.key);
     }
 
@@ -4647,6 +4662,7 @@ async function pollRemoteRuntimeEvents(): Promise<void> {
             id: binding.targetId,
             projectId: binding.projectId,
             request,
+            ...(remoteRuntimeEventCatchUpInProgress ? { forceResync: true } : {}),
           })) as RemoteRuntimeStreamEventsResult)
         : ((await ipcRenderer.invoke(IPC.localRuntimeStreamEvents, {
             rootPath: binding.rootPath,
@@ -4670,6 +4686,7 @@ async function pollRemoteRuntimeEvents(): Promise<void> {
       if (epochChanged) {
         remoteRuntimeEventCursor = 0;
         remoteRuntimeEventReplaySuppressed = binding.kind === "remote";
+        remoteRuntimeEventCatchUpInProgress = false;
         resetRemoteRuntimeEventDedup(binding.key);
         remoteRuntimeEventPollFailed = false;
         notifyActiveRuntimeEventResync();
@@ -4690,6 +4707,7 @@ async function pollRemoteRuntimeEvents(): Promise<void> {
     if (suppressingInitialRemoteReplay) {
       remoteRuntimeEventReplaySuppressed = false;
     }
+    remoteRuntimeEventCatchUpInProgress = batch.hasMore === true;
 
     for (const event of batch.events) {
       // The polled path reaches the renderer without passing through
@@ -4715,7 +4733,7 @@ async function pollRemoteRuntimeEvents(): Promise<void> {
       // Remote events arrive by push via main's live subscription; idle polls
       // only renew main's 180 s subscription (zero network RPC while healthy)
       // and throttle further when the window is hidden.
-      nextDelayMs = activeRemotePumpWindowHidden()
+      nextDelayMs = windowHidden()
         ? REMOTE_RUNTIME_EVENT_HIDDEN_IDLE_POLL_MS
         : REMOTE_RUNTIME_EVENT_IDLE_POLL_MS;
     } else {
@@ -4836,29 +4854,8 @@ ipcRenderer.on(IPC.runtimeEventStreamEnded, (_event, payload: unknown) => {
   if (!bindingKey) return;
   pinnedRuntimeEvents.handlePinnedRuntimeStreamEnded(bindingKey);
   if (currentProjectBinding?.key !== bindingKey || remoteRuntimeEventPollParked) return;
-  if (remoteRuntimeEventInFlight) {
-    remoteRuntimeEventRepollWhenDone = true;
-    return;
-  }
-  clearPendingRemoteRuntimeEventPoll();
-  scheduleRemoteRuntimeEventPoll(0);
+  repollActiveRemoteRuntimeEventsNow();
 });
-
-// Active remote pump mirrors pinnedRuntimeEvents: throttle while hidden and
-// refresh promptly when the window becomes visible again.
-if (typeof document !== "undefined") {
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState !== "visible") return;
-    if (currentProjectBinding?.kind !== "remote" || remoteRuntimeEventPollParked) return;
-    if (!hasRemoteRuntimeEventSubscribers()) return;
-    if (remoteRuntimeEventInFlight) {
-      remoteRuntimeEventRepollWhenDone = true;
-      return;
-    }
-    clearPendingRemoteRuntimeEventPoll();
-    scheduleRemoteRuntimeEventPoll(0);
-  });
-}
 
 function dispatchRemoteRuntimeEventPayload(
   payload: Record<string, unknown>,

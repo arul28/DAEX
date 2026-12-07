@@ -15,6 +15,7 @@ import {
 import { settingsEntryById } from "../../../shared/settingsManifest";
 import type { AdeActionDomain } from "./domains";
 import { ADE_ACTION_ACCESS, isReplaySafeAdeAction, thisDesktopOnlyRefusal } from "../../../shared/adeActionAccess";
+import { NON_CONDITIONAL_ACTIONS, NON_CONDITIONAL_DOMAINS } from "../../../shared/conditionalActionResult";
 
 /**
  * The gate, tested over the tables alone.
@@ -313,6 +314,20 @@ describe("ADE_ACTION_ACCESS", () => {
       const live = ADE_ACTION_ACCESS[domain]?.live;
       for (const action of Array.isArray(live) ? live : []) {
         if (!declared.has(action)) problems.push(`${domain}.${action} is marked live but not declared read or write`);
+      }
+    }
+    for (const domain of NON_CONDITIONAL_DOMAINS) {
+      if (!(domain in ADE_ACTION_ACCESS)) {
+        problems.push(`NON_CONDITIONAL_DOMAINS contains unknown domain "${domain}"`);
+      }
+    }
+    for (const key of NON_CONDITIONAL_ACTIONS) {
+      const dot = key.indexOf(".");
+      const domain = dot > 0 ? key.slice(0, dot) : "";
+      const action = dot > 0 ? key.slice(dot + 1) : "";
+      const entry = ADE_ACTION_ACCESS[domain];
+      if (!entry || (!entry.read.includes(action) && !entry.write.includes(action))) {
+        problems.push(`NON_CONDITIONAL_ACTIONS contains unknown action "${key}"`);
       }
     }
     expect(problems).toEqual([]);

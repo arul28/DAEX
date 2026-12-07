@@ -1,6 +1,5 @@
 import { WebSocket, type RawData } from "ws";
 import {
-  SYNC_APPLICATION_COMPRESSION_THRESHOLD_BYTES,
   SYNC_CHANGESET_ACK_WINDOW_CAPABILITY,
   type SyncBrainStatusPayload,
   type SyncChangesetAckPayload,
@@ -21,12 +20,9 @@ import { nowIso } from "../../../../desktop/src/main/services/shared/utils";
 import type { DeviceRegistryService } from "./deviceRegistryService";
 import {
   createSyncEnvelopeChunkAssembler,
-  DEFAULT_SYNC_COMPRESSION_THRESHOLD_BYTES,
   encodeSyncEnvelope,
-  parseSyncEnvelope,
-  parseSyncEnvelopeChunkPayload,
-  parseSyncEnvelopeFrame,
-  shouldSkipApplicationCompression,
+  reassembleSyncEnvelopeFrame,
+  resolveOutboundSyncCompression,
   SYNC_BINARY_ENVELOPES_CAPABILITY,
   SYNC_CHUNKED_ENVELOPES_CAPABILITY,
 } from "./syncProtocol";
@@ -90,6 +86,10 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
   let latestBrainStatus: SyncBrainStatusPayload | null = null;
   let outboundLocalDbVersion = args.db.sync.getDbVersion();
   let latestRemoteDbVersion = 0;
+  // Required by `SYNC_CHANGESET_ACK_WINDOW_CAPABILITY`: after a batch fails to
+  // apply, reject subsequent pipelined batches past this cursor until the host
+  // resends starting at or before it so CRDT holes cannot be skipped.
+  let changesetApplyBlockedCursor: number | null = null;
   let pendingOutboundChangeset: PendingChangesetBatch | null = null;
   let outboundChangesetRecoveryLevel = 0;
   let outboundChangesetRecoveryNotBeforeMs = 0;
@@ -190,25 +190,12 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
     payload: unknown,
     requestId?: string | null,
   ): void => {
-    const transportCompresses = shouldSkipApplicationCompression(socket.extensions);
     socket.send(
       encodeSyncEnvelope({
         type,
         requestId,
         payload,
-        ...(transportCompresses
-          ? {
-              compressionThresholdBytes: Number.POSITIVE_INFINITY,
-              compressionCodec: "none" as const,
-            }
-          : negotiatedOutboundCompression
-            ? {
-                compressionThresholdBytes: SYNC_APPLICATION_COMPRESSION_THRESHOLD_BYTES,
-                compressionCodec: negotiatedOutboundCompression,
-              }
-            : {
-                compressionThresholdBytes: DEFAULT_SYNC_COMPRESSION_THRESHOLD_BYTES,
-              }),
+        ...resolveOutboundSyncCompression(socket.extensions, negotiatedOutboundCompression),
       }),
     );
   };
@@ -433,6 +420,7 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
     stopTimers();
     chunkAssembler.reset();
     negotiatedOutboundCompression = null;
+    changesetApplyBlockedCursor = null;
     flushLocalChangesAgain = false;
     if (pendingConnectTimeout) clearTimeout(pendingConnectTimeout);
     pendingConnectTimeout = null;
@@ -476,30 +464,16 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
   };
 
   const handleMessage = (raw: RawData) => {
-    let envelope = parseSyncEnvelopeFrame(raw);
-    if (envelope.type === "envelope_chunk") {
-      if (envelope.binaryChunk) {
-        const reassembled = chunkAssembler.addBinary(envelope.binaryChunk, envelope.binaryChunk.body);
-        if (!reassembled) return;
-        envelope = parseSyncEnvelopeFrame(reassembled);
-      } else {
-        const chunk = parseSyncEnvelopeChunkPayload(envelope.payload);
-        if (!chunk) throw new Error("Invalid envelope_chunk payload.");
-        const reassembled = chunkAssembler.add(chunk);
-        if (!reassembled) return;
-        envelope = parseSyncEnvelope(reassembled);
-      }
-      if (envelope.type === "envelope_chunk") {
-        throw new Error("Nested envelope_chunk frames are not allowed.");
-      }
-    }
+    const envelope = reassembleSyncEnvelopeFrame(raw, chunkAssembler);
+    if (!envelope) return;
     status.lastSeenAt = nowIso();
     if (status.state === "connected") scheduleHeartbeatFallback();
     switch (envelope.type) {
       case "hello_ok": {
-        const payload = envelope.payload as SyncHelloOkPayload & { host?: SyncPeerMetadata; compression?: { codec?: unknown } };
+        const payload = envelope.payload as SyncHelloOkPayload & { host?: SyncPeerMetadata };
         const host = payload.host ?? payload.brain;
         negotiatedOutboundCompression = payload.compression?.codec === "deflate" ? "deflate" : null;
+        changesetApplyBlockedCursor = null;
         latestRemoteDbVersion = Math.max(0, Math.floor(payload.serverDbVersion ?? 0));
         status.state = "connected";
         status.connectedAt = nowIso();
@@ -534,6 +508,17 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
       }
       case "changeset_batch": {
         const payload = (envelope.payload ?? {}) as SyncChangesetBatchPayload;
+        const fromDbVersion = Math.max(0, Math.floor(payload.fromDbVersion ?? 0));
+        if (changesetApplyBlockedCursor !== null && fromDbVersion > changesetApplyBlockedCursor) {
+          sendChangesetAck(
+            payload,
+            false,
+            args.db.sync.getDbVersion(),
+            0,
+            new Error("Blocked after prior changeset apply failure; awaiting resend from applied cursor."),
+          );
+          break;
+        }
         const changes = Array.isArray(payload.changes) ? payload.changes : [];
         try {
           let appliedCount = 0;
@@ -542,11 +527,13 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
             appliedCount = applyResult.appliedCount;
             args.onRemoteChangesApplied?.();
           }
+          changesetApplyBlockedCursor = null;
           latestRemoteDbVersion = Math.max(latestRemoteDbVersion, Math.floor(payload.toDbVersion ?? latestRemoteDbVersion));
           if (connectionDraft) connectionDraft.lastRemoteDbVersion = latestRemoteDbVersion;
           sendChangesetAck(payload, true, args.db.sync.getDbVersion(), appliedCount);
           emitStatus();
         } catch (error) {
+          changesetApplyBlockedCursor = latestRemoteDbVersion;
           sendChangesetAck(payload, false, args.db.sync.getDbVersion(), 0, error);
           throw error;
         }

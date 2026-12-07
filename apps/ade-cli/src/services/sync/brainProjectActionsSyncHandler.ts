@@ -408,13 +408,16 @@ function canManageSyncHost(peer: BrainPeerState): boolean {
  */
 export const BOOTSTRAP_TOKEN_KEY = "sync.bootstrapToken.v1";
 const BRAIN_SYNC_AUTH_TIMEOUT_MS = 15_000;
-const brainPeerCompressionBySocket = new WeakMap<WebSocket, SyncApplicationCompressionCodec>();
-// Peers that declared `chunkedEnvelopes` get oversized envelopes split, like
-// the project host does, so a large roster snapshot never exceeds the phone's
-// ~1 MiB websocket receive limit.
-const brainPeerChunkedSockets = new WeakSet<WebSocket>();
-/** Sockets whose peer declared `SYNC_BINARY_ENVELOPES_CAPABILITY`. */
-const brainPeerBinarySockets = new WeakSet<WebSocket>();
+type BrainPeerWireOptions = {
+  compression: SyncApplicationCompressionCodec | null;
+  chunked: boolean;
+  binary: boolean;
+};
+
+// Per-socket wire capabilities negotiated during `hello`: application-level
+// compression codec, chunk splitting (keeping frames under mobile's ~1 MiB
+// limit), and binary `ADE1` envelopes.
+const brainPeerWireOptionsBySocket = new WeakMap<WebSocket, BrainPeerWireOptions>();
 
 function ensureSecretFile(filePath: string, bytes: number): string {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -481,8 +484,9 @@ function send(
 ): boolean {
   if (ws.readyState !== WS_OPEN) return false;
   try {
+    const wire = brainPeerWireOptionsBySocket.get(ws);
     const transportCompresses = shouldSkipApplicationCompression(ws.extensions);
-    const compressionCodec = transportCompresses ? "none" : (brainPeerCompressionBySocket.get(ws) ?? null);
+    const compressionCodec = transportCompresses ? "none" : (wire?.compression ?? null);
     for (const frame of encodeSyncEnvelopeFrames({
       type,
       requestId,
@@ -491,8 +495,8 @@ function send(
         ? SYNC_APPLICATION_COMPRESSION_THRESHOLD_BYTES
         : DEFAULT_SYNC_COMPRESSION_THRESHOLD_BYTES,
       compressionCodec: compressionCodec ?? "gzip",
-      maxFrameBytes: brainPeerChunkedSockets.has(ws) ? DEFAULT_SYNC_MAX_FRAME_BYTES : null,
-      binaryFrames: brainPeerBinarySockets.has(ws),
+      maxFrameBytes: wire?.chunked ? DEFAULT_SYNC_MAX_FRAME_BYTES : null,
+      binaryFrames: wire?.binary === true,
     })) {
       ws.send(frame);
     }
@@ -2118,9 +2122,7 @@ export function createBrainProjectActionsSyncHandler(
             peer.envelopeChunks.reset();
             detachSocketForHandoff(ws);
             clearInterval(chatSubscriptionPump);
-            brainPeerCompressionBySocket.delete(ws);
-            brainPeerChunkedSockets.delete(ws);
-            brainPeerBinarySockets.delete(ws);
+            brainPeerWireOptionsBySocket.delete(ws);
             peers.delete(peer);
             const routed = await args.routeLaneShareGuest({
               ws,
@@ -2502,8 +2504,11 @@ export function createBrainProjectActionsSyncHandler(
           });
           // Framing follows the peer's declared capability from hello_ok on,
           // exactly as on the project host.
-          if (chunkedEnvelopes) brainPeerChunkedSockets.add(ws);
-          else brainPeerChunkedSockets.delete(ws);
+          if (chunkedEnvelopes) {
+            brainPeerWireOptionsBySocket.set(ws, { compression: null, chunked: true, binary: false });
+          } else {
+            brainPeerWireOptionsBySocket.delete(ws);
+          }
           // The selection frame itself must retain the legacy wire encoding.
           // Apply the selected codec only after it has been queued successfully.
           const helloOkSent = sealedAdoption
@@ -2511,13 +2516,15 @@ export function createBrainProjectActionsSyncHandler(
             : send(ws, "hello_ok", helloOkPayload, envelope.requestId);
           if (helloOkSent) {
             reportPeerAccepted({ logger: args.logger, hello, transportOrigin, hostDeviceId: () => brainMetadata().deviceId });
-            if (negotiatedCompression) {
-              brainPeerCompressionBySocket.set(ws, negotiatedCompression);
+            if (negotiatedCompression || chunkedEnvelopes || binaryEnvelopes) {
+              brainPeerWireOptionsBySocket.set(ws, {
+                compression: negotiatedCompression ?? null,
+                chunked: chunkedEnvelopes,
+                binary: binaryEnvelopes,
+              });
             } else {
-              brainPeerCompressionBySocket.delete(ws);
+              brainPeerWireOptionsBySocket.delete(ws);
             }
-            if (binaryEnvelopes) brainPeerBinarySockets.add(ws);
-            else brainPeerBinarySockets.delete(ws);
             peer.helloAnswered = true;
             if (waitsForProjectHost(hello.peer)) {
               if (args.projectHostAttached?.()) {
@@ -2682,9 +2689,7 @@ export function createBrainProjectActionsSyncHandler(
       clearAuthTimeout();
       peer.relayAuthorization?.dispose();
       peer.relayAuthorization = null;
-      brainPeerCompressionBySocket.delete(ws);
-      brainPeerChunkedSockets.delete(ws);
-      brainPeerBinarySockets.delete(ws);
+      brainPeerWireOptionsBySocket.delete(ws);
       const wasRosterSubscribed = peer.rosterSubscribed;
       peers.delete(peer);
       peer.rosterSubscribed = false;

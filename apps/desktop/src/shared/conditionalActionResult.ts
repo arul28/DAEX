@@ -18,52 +18,58 @@ export const CONDITIONAL_ACTION_RESULT_MIN_CHARS = 1024;
  * Domains whose reads are predominantly one-shot bulk/content fetches (diffs,
  * search results, artifact reads) that rarely repeat verbatim and would evict
  * re-polled list/status/summary entries from the 96-entry conditional cache.
+ * Every domain here is validated against `ADE_ACTION_ACCESS` in `actionPolicy.test.ts`.
  */
-const NON_CONDITIONAL_DOMAINS = new Set<string>([
+export const NON_CONDITIONAL_DOMAINS: ReadonlySet<string> = new Set<string>([
   "diff",
   "search",
-  "artifacts",
-  "proof",
+  "computer_use_artifacts",
 ]);
 
 /**
  * Specific one-shot actions on otherwise re-polled domains that should not
  * request conditional ETags or occupy the conditional result cache.
+ * Every entry here is validated against `ADE_ACTION_ACCESS` in `actionPolicy.test.ts`.
  */
-const NON_CONDITIONAL_ACTIONS = new Set<string>([
+export const NON_CONDITIONAL_ACTIONS: ReadonlySet<string> = new Set<string>([
   "file.readFile",
   "file.readFileRange",
   "file.searchText",
   "file.quickOpen",
-  "file.gitBlame",
+  "file.blame",
   "file.listTreeChildren",
-  "chat.getHistory",
-  "chat.getHistoryPage",
+  "chat.getChatEventHistory",
+  "chat.getChatEventHistoryPage",
   "chat.getMainTranscript",
   "chat.getSubagentTranscript",
+  "chat.readTranscript",
+  "chat.readTranscriptPage",
+  "chat.readToolOutput",
+  "chat.getImageDataUrl",
   "chat.getTurnFileDiff",
   "chat.openBundle",
   "chat.fileSearch",
-  "chat.mentionSuggest",
-  "chat.readTranscriptTail",
-  "chat.claudeSessionMessages",
+  "chat.codexFuzzyFileSearch",
+  "chat.listMentionSuggestions",
+  "chat.getClaudeSessionMessages",
+  "chat.getDeletedChatDetail",
+  "git.getCommit",
   "git.getCommitMessage",
+  "git.getFileHistory",
   "git.listCommitFiles",
-  "git.getFileDiff",
-  "git.getFilePatch",
   "git.listRecentCommits",
   "pr.getCheckLog",
   "pr.getDetail",
   "pr.getDetailBundle",
-  "pr.searchGitHubPrs",
+  "pr.getDetailByGithub",
+  "pr.getFiles",
+  "pr.getFilesByGithub",
+  "pr.searchGithubPrs",
   "pr.searchMentionables",
-  "terminal.readTranscriptTail",
-  "pty.readTranscriptTail",
-  "sessions.readTranscriptTail",
-  "sessions.getTestLogTail",
-  "sessions.exportHistory",
-  "externalSessions.getDetail",
-  "deletedChats.getDetail",
+  "terminal.read",
+  "session.readTranscriptTail",
+  "tests.getLogTail",
+  "external-sessions.getDetail",
 ]);
 
 /**

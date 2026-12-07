@@ -268,17 +268,26 @@ function annotateFailingPath(error: unknown): { error: unknown; path?: string } 
 }
 
 /**
- * Optional non-enumerable symbol on a JSON-RPC `result` object carrying its
- * already-serialized JSON text. Used by `conditionalActionResult` so the host
- * does not `JSON.stringify` a large action payload twice (once for ETag
- * hashing and again inside `writeMessage`).
+ * Side-table of frozen JSON-RPC `result` objects carrying their already-serialized
+ * JSON text. Used by `conditionalActionResult` so the host does not `JSON.stringify`
+ * a large action payload twice (once for ETag hashing and again inside `writeMessage`).
  */
-export const PRE_SERIALIZED_JSON_SYMBOL = Symbol.for("ade.jsonrpc.preSerializedJson");
+const preSerializedJsonByObject = new WeakMap<object, string>();
+
+/**
+ * Freeze `value` and associate its exact pre-serialized JSON representation so
+ * `writeMessage` writes it verbatim without re-stringifying. Freezing prevents
+ * post-attachment mutation from diverging from the pre-serialized JSON.
+ */
+export function withPreSerializedJson<T extends object>(value: T, json: string): T {
+  const frozen = Object.freeze(value);
+  preSerializedJsonByObject.set(frozen, json);
+  return frozen;
+}
 
 function readPreSerializedJson(value: unknown): string | null {
   if (!value || typeof value !== "object") return null;
-  const raw = (value as Record<symbol, unknown>)[PRE_SERIALIZED_JSON_SYMBOL];
-  return typeof raw === "string" ? raw : null;
+  return preSerializedJsonByObject.get(value) ?? null;
 }
 
 function serializeSingleMessage(message: JsonRpcResponse | JsonRpcNotification): string {

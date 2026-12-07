@@ -2648,32 +2648,33 @@ export function registerRuntimeBridge({
       // Terminal output crosses the link only for the terminals this window
       // shows; it drops the rest itself (`shouldForwardRuntimeEvent`).
       const carriesPtyData = request.category === undefined || request.category === "pty";
-      const subscribe = withRemotePtyDataFilter(
-        event.sender,
-        bindingKey,
-        carriesPtyData,
-        (onEvent, onEnded, onSubscribed, ptyDataFilter) =>
-          remoteConnectionService.subscribeEvents(
-            target.id,
-            projectId,
-            {
-              cursor: request.cursor,
-              limit: request.limit,
-              category: request.category,
-              replay: request.replay,
-            },
-            onEvent,
-            onEnded,
-            onSubscribed,
-            { projectRootPath, ...(ptyDataFilter ? { ptyDataFilter } : {}) },
-          ),
-      );
+      const makeSubscribe = (cursor: number | undefined) =>
+        withRemotePtyDataFilter(
+          event.sender,
+          bindingKey,
+          carriesPtyData,
+          (onEvent, onEnded, onSubscribed, ptyDataFilter) =>
+            remoteConnectionService.subscribeEvents(
+              target.id,
+              projectId,
+              {
+                cursor,
+                limit: request.limit,
+                category: request.category,
+                replay: request.replay,
+              },
+              onEvent,
+              onEnded,
+              onSubscribed,
+              { projectRootPath, ...(ptyDataFilter ? { ptyDataFilter } : {}) },
+            ),
+        );
       if (request.replay === false) {
         const subscriptionInit = await ensureRuntimeEventSubscription(
           event.sender,
           bindingKey,
           requestKey,
-          subscribe,
+          makeSubscribe(request.cursor),
           remoteFileWatchRuntimeKey(target.id, projectId),
         );
         return {
@@ -2690,7 +2691,9 @@ export function registerRuntimeBridge({
       // keepalive poll renews its 180 s idle clock locally and returns with
       // ZERO network RPC. When the stream drops, disconnects, or ends,
       // `onEnded` / `cleanupRuntimeEventSubscriptions` removes it so the next
-      // poll falls through to `streamEvents` and re-subscribes.
+      // poll falls through to `streamEvents` and re-subscribes. Callers
+      // draining a multi-page `hasMore: true` catch-up pass `forceResync: true`
+      // so a sibling pump's live subscription cannot truncate the drain.
       const liveRequestKey = runtimeEventRequestKey(bindingKey, { ...request, replay: false });
       if (arg?.forceResync !== true) {
         const existing =
@@ -2714,12 +2717,20 @@ export function registerRuntimeBridge({
           { projectRootPath },
         ),
       );
+      // Do not attach the live push subscription while catch-up still has more
+      // pages to drain; wait until the caller reaches the head (`!hasMore`) so
+      // subsequent catch-up pages aren't short-circuited by the registry.
+      if (result.hasMore) return result;
       if (refreshRuntimeEventSubscription(event.sender.id, liveRequestKey)) return result;
+      const subscribeCursor =
+        (result.events.length > 0 || request.cursor !== undefined) && Number.isFinite(result.nextCursor)
+          ? result.nextCursor
+          : request.cursor;
       void ensureRuntimeEventSubscription(
         event.sender,
         bindingKey,
         requestKey,
-        subscribe,
+        makeSubscribe(subscribeCursor),
         remoteFileWatchRuntimeKey(target.id, projectId),
       ).catch(() => {});
       return result;

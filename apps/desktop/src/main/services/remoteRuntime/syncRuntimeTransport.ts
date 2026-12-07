@@ -14,11 +14,10 @@ import {
   type DesktopPairedMachineCredentials,
   type PairedRuntimeHelloOkPayload,
 } from "../../../shared/types/pairedRuntime";
-import {
-  SYNC_APPLICATION_COMPRESSION_THRESHOLD_BYTES,
-  type SyncEnvelope,
-  type SyncHelloErrorPayload,
-  type SyncHelloPayload,
+import type {
+  SyncEnvelope,
+  SyncHelloErrorPayload,
+  SyncHelloPayload,
 } from "../../../shared/types/sync";
 import {
   buildSyncDpopChallenge,
@@ -29,11 +28,9 @@ import {
   decodeStrictBase64,
   encodeSyncEnvelope,
   normalizeChannelId,
-  parseSyncEnvelope,
-  parseSyncEnvelopeChunkPayload,
-  parseSyncEnvelopeFrame,
+  reassembleSyncEnvelopeFrame,
+  resolveOutboundSyncCompression,
   RPC_DATA_CHUNK_BYTES,
-  shouldSkipApplicationCompression,
   SYNC_BINARY_ENVELOPES_CAPABILITY,
   SYNC_CHUNKED_ENVELOPES_CAPABILITY,
   SYNC_RUNTIME_ONLY_CAPABILITY,
@@ -157,6 +154,14 @@ export type OpenPairedSyncConnectionOptions = OpenSyncEnvelopeConnectionOptions 
   relayAccountToken?: string | null;
   /** `"probe"`: a connection test (see SyncPeerMetadata.connectionPurpose). */
   purpose?: "probe";
+  /**
+   * Shared identity across concurrent Happy Eyeballs route candidates in one
+   * connect race so a slower losing route cannot evict the winner on the host.
+   */
+  connectionAttempt?: {
+    id: string;
+    startedAtMs: number;
+  };
 };
 
 export type OpenSyncRuntimeTransportOptions = Omit<
@@ -238,7 +243,7 @@ function emitCallbacks<T>(callbacks: Set<(value: T) => void>, value: T): void {
 }
 
 type InternalSyncEnvelopeConnection = SyncEnvelopeConnection & {
-  setNegotiatedCompression?: (codec: "deflate" | null) => void;
+  setNegotiatedCompression: (codec: "deflate" | null) => void;
 };
 
 function createConnection(
@@ -277,28 +282,10 @@ function createConnection(
     }
   };
   const acceptFrame = (data: RawData): void => {
-    let envelope: ParsedSyncEnvelope;
+    let envelope: ParsedSyncEnvelope | null;
     try {
-      envelope = parseSyncEnvelopeFrame(data);
-      if (envelope.type === "envelope_chunk") {
-        if (envelope.binaryChunk) {
-          const assembled = chunkAssembler.addBinary(
-            envelope.binaryChunk,
-            envelope.binaryChunk.body,
-          );
-          if (assembled == null) return;
-          envelope = parseSyncEnvelopeFrame(assembled);
-        } else {
-          const chunk = parseSyncEnvelopeChunkPayload(envelope.payload);
-          if (!chunk) throw new Error("Invalid sync envelope chunk payload.");
-          const assembled = chunkAssembler.add(chunk);
-          if (assembled == null) return;
-          envelope = parseSyncEnvelope(assembled);
-        }
-        if (envelope.type === "envelope_chunk") {
-          throw new Error("Nested sync envelope chunks are not supported.");
-        }
-      }
+      envelope = reassembleSyncEnvelopeFrame(data, chunkAssembler);
+      if (!envelope) return;
     } catch (error) {
       emitError(error);
       try {
@@ -326,22 +313,11 @@ function createConnection(
       }
       // Skip application-level gzip/deflate when permessage-deflate already
       // compresses the WebSocket stream (LAN/Tailnet) to avoid double-compressing.
-      const transportCompresses = shouldSkipApplicationCompression(ws.extensions);
       ws.send(encodeSyncEnvelope({
         type,
         payload,
         requestId,
-        ...(transportCompresses
-          ? {
-              compressionThresholdBytes: Number.POSITIVE_INFINITY,
-              compressionCodec: "none" as const,
-            }
-          : negotiatedCompression
-            ? {
-                compressionThresholdBytes: SYNC_APPLICATION_COMPRESSION_THRESHOLD_BYTES,
-                compressionCodec: negotiatedCompression,
-              }
-            : {}),
+        ...resolveOutboundSyncCompression(ws.extensions, negotiatedCompression),
       }));
     },
     onEnvelope(callback) {
@@ -536,9 +512,9 @@ async function openAndWaitRelay(
   });
 }
 
-export async function openSyncEnvelopeConnection(
+async function openInternalSyncEnvelopeConnection(
   options: OpenSyncEnvelopeConnectionOptions,
-): Promise<SyncEnvelopeConnection> {
+): Promise<InternalSyncEnvelopeConnection> {
   const endpoint = normalizeSyncEndpoint(options.endpoint);
   const { endpoint: waitEndpoint, waitMs: relayWaitMs, relayReady } = withSyncRelayWaitForHost(
     endpoint,
@@ -564,6 +540,12 @@ export async function openSyncEnvelopeConnection(
   const connection = createConnection(endpoint, ws);
   options.onSocketOpen?.();
   return connection;
+}
+
+export async function openSyncEnvelopeConnection(
+  options: OpenSyncEnvelopeConnectionOptions,
+): Promise<SyncEnvelopeConnection> {
+  return await openInternalSyncEnvelopeConnection(options);
 }
 
 export function createDesktopSyncDpopProof(
@@ -604,9 +586,13 @@ export function buildDesktopPairedHello(
     appVersion?: string;
     relayAccountToken?: string | null;
     purpose?: "probe";
+    connectionAttempt?: {
+      id: string;
+      startedAtMs: number;
+    };
   } = {},
 ): SyncHelloPayload {
-  const { appVersion, relayAccountToken, purpose } = options;
+  const { appVersion, relayAccountToken, purpose, connectionAttempt } = options;
   return {
     peer: {
       deviceId: credentials.deviceId,
@@ -628,6 +614,7 @@ export function buildDesktopPairedHello(
       ],
       ...(appVersion?.trim() ? { appVersion: appVersion.trim() } : {}),
       ...(purpose ? { connectionPurpose: purpose } : {}),
+      ...(connectionAttempt ? { connectionAttempt } : {}),
     },
     compression: ["deflate"],
     auth: {
@@ -725,7 +712,7 @@ function helloError(payload: unknown): Error {
 export async function openPairedSyncConnection(
   options: OpenPairedSyncConnectionOptions,
 ): Promise<AuthenticatedSyncConnection> {
-  const connection = await openSyncEnvelopeConnection(options);
+  const connection = await openInternalSyncEnvelopeConnection(options);
   const requestId = `hello-${randomUUID()}`;
   let response: Promise<ParsedSyncEnvelope> | null = null;
   try {
@@ -733,6 +720,7 @@ export async function openPairedSyncConnection(
       appVersion: options.appVersion,
       relayAccountToken: options.relayAccountToken,
       purpose: options.purpose,
+      connectionAttempt: options.connectionAttempt,
     });
     response = waitForSyncEnvelope(
       connection,
@@ -765,10 +753,8 @@ export async function openPairedSyncConnection(
     if (!actualHostId || actualHostId !== expectedHostId) {
       throw new PairedRuntimeHostMismatchError(expectedHostId, actualHostId ?? "");
     }
-    const negotiatedCodec = (hello as { compression?: { codec?: unknown } }).compression?.codec === "deflate"
-      ? "deflate"
-      : null;
-    (connection as InternalSyncEnvelopeConnection).setNegotiatedCompression?.(negotiatedCodec);
+    const negotiatedCodec = hello.compression?.codec === "deflate" ? "deflate" : null;
+    connection.setNegotiatedCompression(negotiatedCodec);
     return Object.assign(connection, {
       hello,
       credentials: options.credentials,

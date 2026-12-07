@@ -60,7 +60,7 @@ export function normalizePinnedRuntimeEventEpoch(value: unknown): string | null 
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
-function windowHidden(): boolean {
+export function windowHidden(): boolean {
   return typeof document !== "undefined" && document.visibilityState === "hidden";
 }
 
@@ -73,8 +73,9 @@ function pinnedRuntimeBatchDelayMs(
   // A remote poll can return events the push lost on the way; a local one never does.
   if (pin.kind === "local") return LOCAL_RUNTIME_EVENT_KEEPALIVE_POLL_MS;
   if (batch.events?.length) return REMOTE_RUNTIME_EVENT_ACTIVE_POLL_MS;
+  if (windowHidden()) return REMOTE_RUNTIME_EVENT_HIDDEN_IDLE_POLL_MS;
   if (passiveKeepalive) return REMOTE_RUNTIME_EVENT_PASSIVE_KEEPALIVE_POLL_MS;
-  return windowHidden() ? REMOTE_RUNTIME_EVENT_HIDDEN_IDLE_POLL_MS : REMOTE_RUNTIME_EVENT_IDLE_POLL_MS;
+  return REMOTE_RUNTIME_EVENT_IDLE_POLL_MS;
 }
 
 function pinnedRuntimeFailureDelayMs(consecutiveFailures: number): number {
@@ -131,6 +132,8 @@ type PinnedPtyEventState = {
   epochGeneration: number;
   /** A stream-ended notice came while a poll was in flight: poll again when it is done. */
   repollWhenDone: boolean;
+  /** True while draining multi-page `hasMore: true` catch-up batches. */
+  catchUpInProgress: boolean;
   /** The machine is offline: no poll runs until it is back (see `resumePinnedRuntimeEventPumps`). */
   parked: boolean;
   cancelled: boolean;
@@ -183,6 +186,8 @@ type PinnedRuntimeEventPumpState = {
   resyncOnNextPoll: boolean;
   // An event can arrive twice: pushed, then again in the next poll's batch.
   seenEventIds: Set<number>;
+  /** True while draining multi-page `hasMore: true` catch-up batches. */
+  catchUpInProgress: boolean;
   parked: boolean;
   cancelled: boolean;
   onPush: (eventEpoch: unknown, event: RemoteRuntimeBufferedEvent) => void;
@@ -217,6 +222,8 @@ type PinnedRuntimeEventsDeps = {
    * computer): a new chat's first words came about 20 s late.
    */
   activePumpKeepsSubscription: (pin: OpenProjectBinding) => boolean;
+  /** Optional hook called when the window becomes visible (avoids duplicate visibilitychange listeners). */
+  onWindowVisible?: () => void;
 };
 
 /**
@@ -308,13 +315,20 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
   const invokePinnedRuntimeStreamEvents = (
     pin: OpenProjectBinding,
     request: RemoteRuntimeStreamEventsRequest,
+    forceResync = false,
   ): Promise<RemoteRuntimeStreamEventsResult> =>
     ipcRenderer.invoke(
       pin.kind === "remote"
         ? IPC.remoteRuntimeStreamEvents
         : IPC.localRuntimeStreamEvents,
       pin.kind === "remote"
-        ? { id: pin.targetId, projectId: pin.projectId, projectRootPath: pin.rootPath || null, request }
+        ? {
+            id: pin.targetId,
+            projectId: pin.projectId,
+            projectRootPath: pin.rootPath || null,
+            request,
+            ...(forceResync ? { forceResync: true } : {}),
+          }
         : { rootPath: pin.rootPath, request },
     ) as Promise<RemoteRuntimeStreamEventsResult>;
 
@@ -396,7 +410,7 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
         limit: 200,
         ...(state.replaySuppressed && state.cursor === 0 ? { replay: false } : {}),
       } satisfies RemoteRuntimeStreamEventsRequest;
-      const batch = await invokePinnedRuntimeStreamEvents(pin, request);
+      const batch = await invokePinnedRuntimeStreamEvents(pin, request, state.catchUpInProgress);
       if (state.cancelled) return;
       const recovered = state.consecutiveFailures > 0 || state.resyncOnNextPoll;
       state.consecutiveFailures = 0;
@@ -417,6 +431,7 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
         // without replaying the pre-restart transcript.
         state.cursor = 0;
         state.replaySuppressed = state.suppressReplay;
+        state.catchUpInProgress = false;
         state.seenEventIds.clear();
         delay = 0;
       } else {
@@ -424,6 +439,7 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
           ? Math.max(state.cursor, 0, Math.floor(batch.nextCursor))
           : state.cursor;
         if (request.replay === false) state.replaySuppressed = false;
+        state.catchUpInProgress = batch.hasMore === true;
         for (const event of batch.events ?? []) deliverPinnedRuntimeEvent(state, event);
         delay = pinnedRuntimeBatchDelayMs(pin, batch, isPassiveKeepalivePump(state));
       }
@@ -469,6 +485,7 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
       consecutiveFailures: 0,
       resyncOnNextPoll: false,
       seenEventIds: new Set(),
+      catchUpInProgress: false,
       parked: false,
       cancelled: false,
       // A push from a restarted runtime (new epoch) is not dispatched: the
@@ -585,6 +602,7 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
     seenEventIds: new Set(),
     epochGeneration: 0,
     repollWhenDone: false,
+    catchUpInProgress: false,
     parked: false,
     cancelled: false,
   });
@@ -751,13 +769,14 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
           : {}),
       } satisfies RemoteRuntimeStreamEventsRequest;
       const pin = state.pin;
-      const batch = await invokePinnedRuntimeStreamEvents(pin, request);
+      const batch = await invokePinnedRuntimeStreamEvents(pin, request, state.catchUpInProgress);
       if (state.cancelled || pinnedPtyEventStates.get(pin.key) !== state) return;
       state.consecutiveFailures = 0;
       if (state.epochGeneration !== pollEpochGeneration) {
         // A push notification rewound the cursor while this poll was in flight.
         // The batch (and its epoch stamp) predates the rewind, so applying either
         // would restore the stale cursor and drop the replay. Re-poll from zero.
+        state.catchUpInProgress = false;
         nextDelayMs = 0;
         return;
       }
@@ -766,12 +785,14 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
         batch.eventEpoch,
       );
       if (resetForEpochChange) {
+        state.catchUpInProgress = false;
         nextDelayMs = 0;
       } else {
         state.cursor = Number.isFinite(batch.nextCursor)
           ? Math.max(state.cursor, 0, Math.floor(batch.nextCursor))
           : state.cursor;
         if (request.replay === false) state.replaySuppressed = false;
+        state.catchUpInProgress = batch.hasMore === true;
         if (batch.gap === true) resetPinnedPtyEventDedup(state);
         for (const event of batch.events ?? []) {
           dispatchPinnedPtyRuntimeEvent(state, event);
@@ -939,6 +960,7 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
         if (ptyState.inFlight) ptyState.repollWhenDone = true;
         else repollPinnedPtyEventsNow(ptyState);
       }
+      deps.onWindowVisible?.();
     });
   }
 

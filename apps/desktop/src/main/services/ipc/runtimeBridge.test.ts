@@ -1195,13 +1195,22 @@ describe("registerRuntimeBridge", () => {
       expect(subscriptions).toHaveLength(1);
       expect(remoteStreamEventsForTargetMock).not.toHaveBeenCalled();
 
-      // When that stream ends (a dropped connection), the next poll catches up
-      // via streamEvents and opens a fresh subscription.
+      // When that stream ends (a dropped connection), multi-page catch-up
+      // (hasMore: true) must drain every page via streamEvents before attaching
+      // a fresh live push subscription.
       subscriptions[0].end();
-      await poll({ cursor: 5, limit: 200, category: "pty" });
+      remoteStreamEventsForTargetMock
+        .mockResolvedValueOnce({ events: [{ id: 6, timestamp: "now", category: "pty", payload: { type: "pty_exit" } }], nextCursor: 6, hasMore: true })
+        .mockResolvedValueOnce({ events: [{ id: 7, timestamp: "now", category: "pty", payload: { type: "pty_exit" } }], nextCursor: 7, hasMore: false });
+      const page1 = await poll({ cursor: 5, limit: 1, category: "pty" });
       await settle();
+      expect(page1).toMatchObject({ nextCursor: 6, hasMore: true });
+      expect(subscriptions).toHaveLength(1);
+      const page2 = await poll({ cursor: 6, limit: 1, category: "pty" });
+      await settle();
+      expect(page2).toMatchObject({ nextCursor: 7, hasMore: false });
       expect(subscriptions).toHaveLength(2);
-      expect(remoteStreamEventsForTargetMock).toHaveBeenCalledTimes(1);
+      expect(remoteStreamEventsForTargetMock).toHaveBeenCalledTimes(2);
 
       await expect(
         release(eventForSender(active.webContents), {

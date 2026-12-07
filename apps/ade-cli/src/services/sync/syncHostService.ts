@@ -11,43 +11,6 @@ import {
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
 import { isClaudePluginUiOnlyMetaEvent } from "../../../../desktop/src/shared/claudePluginUi";
 import { isCopilotShellAuthOnlyMetaEvent } from "../../../../desktop/src/shared/copilotShellAuth";
-import { isThreadCommentsOnlyMetaEvent } from "../../../../desktop/src/shared/threadComments";
-
-/**
- * Streaming chat delta events that carry no roster-visible state change.
- * Active chat subscribers receive live `seq` directly via `chat_event`;
- * skipping these keeps a streaming turn from firing 1 Hz full machine-wide
- * roster rebuilds on every token while turn lifecycle events (`user_message`,
- * `done`, `error`, `status`, approvals/attention, tool-use start/end) and the
- * safety poll still update Hub promptly.
- */
-const ROSTER_NON_DIRTYING_CHAT_EVENT_TYPES = new Set<string>([
-  "text",
-  "reasoning",
-  "thinking",
-  "tool_progress",
-  "subagent_progress",
-  "subagent.progress",
-  "mission_progress",
-  "tokens",
-  "context_usage",
-  "usage",
-  "turn_diagnostics",
-  "codex_safety_buffering",
-  "codex_moderation_metadata",
-  "api_retry",
-  "step_boundary",
-  "todo_update",
-  "plan",
-  "file_change",
-  "user_message_reaction",
-  "assistant_message_reaction",
-]);
-
-function shouldMarkRosterDirtyForChatEvent(event: AgentChatEventEnvelope["event"]): boolean {
-  if (isThreadCommentsOnlyMetaEvent(event)) return false;
-  return !ROSTER_NON_DIRTYING_CHAT_EVENT_TYPES.has(event.type);
-}
 import fs from "node:fs";
 import http from "node:http";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
@@ -219,6 +182,7 @@ import {
   createSyncRosterFanout,
   rosterResumeIdentity,
   ROSTER_DIRTYING_COMMAND_ACTIONS,
+  shouldMarkRosterDirtyForChatEvent,
   type SyncRosterPeerState,
   type SyncRosterProvider,
 } from "./syncRosterFanout";

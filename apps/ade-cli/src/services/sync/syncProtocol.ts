@@ -880,3 +880,57 @@ export function parseSyncEnvelope(rawText: string): ParsedSyncEnvelope {
     raw: decoded,
   };
 }
+
+/**
+ * Parse an incoming sync WebSocket frame (binary `ADE1` or UTF-8 JSON) and
+ * reassemble chunked envelopes through `chunkAssembler`. Returns `null` when
+ * a chunk was buffered and the final part has not arrived yet.
+ */
+export function reassembleSyncEnvelopeFrame(
+  raw: unknown,
+  chunkAssembler: ReturnType<typeof createSyncEnvelopeChunkAssembler>,
+): ParsedSyncEnvelope | null {
+  let envelope = parseSyncEnvelopeFrame(raw);
+  if (envelope.type !== "envelope_chunk") return envelope;
+  if (envelope.binaryChunk) {
+    const reassembled = chunkAssembler.addBinary(envelope.binaryChunk, envelope.binaryChunk.body);
+    if (!reassembled) return null;
+    envelope = parseSyncEnvelopeFrame(reassembled);
+  } else {
+    const chunk = parseSyncEnvelopeChunkPayload(envelope.payload);
+    if (!chunk) throw new Error("Invalid envelope_chunk payload.");
+    const reassembled = chunkAssembler.add(chunk);
+    if (!reassembled) return null;
+    envelope = parseSyncEnvelope(reassembled);
+  }
+  if (envelope.type === "envelope_chunk") {
+    throw new Error("Nested envelope_chunk frames are not allowed.");
+  }
+  return envelope;
+}
+
+/**
+ * Resolve outbound envelope compression options for a peer socket: skip
+ * application-level compression when WebSocket `permessage-deflate` is active,
+ * otherwise use the negotiated codec (if any) or the legacy default threshold.
+ */
+export function resolveOutboundSyncCompression(
+  wsExtensions: string | null | undefined,
+  negotiatedCodec: SyncApplicationCompressionCodec | null,
+): { compressionThresholdBytes: number; compressionCodec?: SyncCompressionCodec } {
+  if (shouldSkipApplicationCompression(wsExtensions)) {
+    return {
+      compressionThresholdBytes: Number.POSITIVE_INFINITY,
+      compressionCodec: "none",
+    };
+  }
+  if (negotiatedCodec) {
+    return {
+      compressionThresholdBytes: SYNC_APPLICATION_COMPRESSION_THRESHOLD_BYTES,
+      compressionCodec: negotiatedCodec,
+    };
+  }
+  return {
+    compressionThresholdBytes: DEFAULT_SYNC_COMPRESSION_THRESHOLD_BYTES,
+  };
+}

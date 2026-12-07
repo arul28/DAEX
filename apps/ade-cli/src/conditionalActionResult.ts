@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { CONDITIONAL_ACTION_RESULT_MIN_CHARS } from "../../desktop/src/shared/conditionalActionResult";
-import { PRE_SERIALIZED_JSON_SYMBOL } from "./jsonrpc";
+import { withPreSerializedJson } from "./jsonrpc";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-const frozenResultEtagCache = new WeakMap<object, { etag: string | null; chars: number; body: string }>();
+const frozenResultEtagCache = new WeakMap<object, { etag: string | null; chars: number; body: string | null }>();
 
 /**
  * The host side of a conditional `run_ade_action` read (see
@@ -17,7 +17,7 @@ const frozenResultEtagCache = new WeakMap<object, { etag: string | null; chars: 
  * memoize their ETag and serialized JSON body by identity so 100 ms–1 s remote
  * frame polls avoid re-stringifying and SHA-1 hashing 200–300 KB base64 buffers
  * on every tick. For all modified replies, the already-serialized payload JSON
- * is attached via `PRE_SERIALIZED_JSON_SYMBOL` so `jsonrpc.ts` writes it once
+ * is registered via `withPreSerializedJson` so `jsonrpc.ts` writes it once
  * without a second `JSON.stringify(result.result)`.
  */
 export function conditionalActionResult(result: unknown, ifNoneMatch: unknown): unknown {
@@ -32,10 +32,10 @@ export function conditionalActionResult(result: unknown, ifNoneMatch: unknown): 
     const etag = chars < CONDITIONAL_ACTION_RESULT_MIN_CHARS
       ? null
       : createHash("sha1").update(body).digest("base64url");
-    entry = { etag, chars, body };
+    entry = { etag, chars, body: etag === null ? null : body };
     if (frozenObj) frozenResultEtagCache.set(frozenObj, entry);
   }
-  if (entry.etag === null) return result;
+  if (entry.etag === null || entry.body === null) return result;
   const { result: _innerValue, ...rest } = result;
   if (ifNoneMatch === entry.etag) {
     return { ...rest, notModified: true, etag: entry.etag };
@@ -46,9 +46,5 @@ export function conditionalActionResult(result: unknown, ifNoneMatch: unknown): 
   // `jsonrpc.ts` does not stringify the large inner payload a second time.
   const wrapperJson = JSON.stringify({ ...rest, etag: entry.etag, etagChars: entry.chars });
   const rawResultJson = `{"result":${entry.body},${wrapperJson.slice(1)}`;
-  Object.defineProperty(out, PRE_SERIALIZED_JSON_SYMBOL, {
-    value: rawResultJson,
-    enumerable: false,
-  });
-  return out;
+  return withPreSerializedJson(out, rawResultJson);
 }

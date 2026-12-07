@@ -125,6 +125,11 @@ async function connectInBackground(machineKeys: readonly string[], fromTimer: bo
   let nextIndex = 0;
   let noRoomSeen = false;
 
+  const noteNoRoom = (key: string, at: number): void => {
+    // Nothing is wrong with it: look again on the next tick, without backoff.
+    retryByMachineKey.set(key, { failures: 0, nextAt: at + RETRY_BASE_MS, triedAt: at, declined: false });
+  };
+
   const dialOne = async (key: string): Promise<void> => {
     const result = await connect(key, { background: true }).catch((error: unknown) => ({
       ok: false as const,
@@ -142,9 +147,7 @@ async function connectInBackground(machineKeys: readonly string[], fromTimer: bo
     }
     if (result.reason === "no_room") {
       noRoomSeen = true;
-      // Nothing is wrong with it: look again on the next tick, without backoff.
-      const at = Date.now();
-      retryByMachineKey.set(key, { failures: 0, nextAt: at + RETRY_BASE_MS, triedAt: at, declined: false });
+      noteNoRoom(key, Date.now());
       return;
     }
     noteFailure(key, Date.now());
@@ -159,18 +162,19 @@ async function connectInBackground(machineKeys: readonly string[], fromTimer: bo
       while (nextIndex < onlineDue.length) {
         // Hidden during the read or an earlier dial, or Web session slots full:
         // stop launching new dials. Remaining keys stay due for the next pass.
-        if (isPageHidden()) return;
-        if (noRoomSeen) {
-          const remainingKey = onlineDue[nextIndex++]!;
-          const at = Date.now();
-          retryByMachineKey.set(remainingKey, { failures: 0, nextAt: at + RETRY_BASE_MS, triedAt: at, declined: false });
-          continue;
-        }
-        const key = onlineDue[nextIndex++]!;
+        if (isPageHidden() || noRoomSeen) return;
+        const key = onlineDue[nextIndex++];
+        if (!key) return;
         await dialOne(key);
       }
     }),
   );
+  if (noRoomSeen) {
+    const at = Date.now();
+    for (const key of onlineDue.slice(nextIndex)) {
+      noteNoRoom(key, at);
+    }
+  }
 }
 
 /**

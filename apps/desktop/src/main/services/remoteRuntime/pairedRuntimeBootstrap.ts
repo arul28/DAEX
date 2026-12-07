@@ -65,26 +65,323 @@ export const HAPPY_EYEBALLS_LAN_STAGGER_MS = 400;
 export const HAPPY_EYEBALLS_TAILNET_STAGGER_MS = 1_000;
 export const HAPPY_EYEBALLS_RELAY_STAGGER_MS = 1_500;
 
+const HAPPY_EYEBALLS_STAGGER_BY_KIND: Record<PairedRuntimeEndpointCandidate["kind"], number> = {
+  lan: HAPPY_EYEBALLS_LAN_STAGGER_MS,
+  tailnet: HAPPY_EYEBALLS_TAILNET_STAGGER_MS,
+  relay: HAPPY_EYEBALLS_RELAY_STAGGER_MS,
+};
+
+let lastPairedConnectionAttemptStartedAtMs = 0;
+
+function nextPairedConnectionAttempt(): { id: string; startedAtMs: number } {
+  const now = Date.now();
+  lastPairedConnectionAttemptStartedAtMs = Math.max(now, lastPairedConnectionAttemptStartedAtMs + 1);
+  return {
+    id: randomUUID(),
+    startedAtMs: lastPairedConnectionAttemptStartedAtMs,
+  };
+}
+
 type PairedRuntimeBootstrapOptions = {
   openTransport?: typeof openSyncRuntimeTransport;
   getAccountRelayProof?: () => Promise<AccountRelayProof | null>;
   relayWaitForHostMs?: number;
   signal?: AbortSignal;
-  /** Optional override for RFC 8305 staggered Happy Eyeballs head-start delays. */
-  staggerMs?: {
-    lan?: number;
-    tailnet?: number;
-    relay?: number;
-  };
 };
 
-function happyEyeballsStaggerMs(
-  kind: PairedRuntimeEndpointCandidate["kind"],
-  overrides?: PairedRuntimeBootstrapOptions["staggerMs"],
-): number {
-  if (kind === "lan") return overrides?.lan ?? HAPPY_EYEBALLS_LAN_STAGGER_MS;
-  if (kind === "tailnet") return overrides?.tailnet ?? HAPPY_EYEBALLS_TAILNET_STAGGER_MS;
-  return overrides?.relay ?? HAPPY_EYEBALLS_RELAY_STAGGER_MS;
+type PairedBootstrapRaceState = {
+  nextCandidateIndex: number;
+  relayAuthError: PairedRuntimeRelayAuthRequiredError | null;
+  accountHelloCode: PairedRuntimeAccountHelloCode | null;
+};
+
+type OpenRaceWinner = {
+  candidate: PairedRuntimeEndpointCandidate;
+  safeHost: string;
+  attemptStartedAt: number;
+  socketOpenAt: number | null;
+  relayAccountOwnerUserId: string | null;
+  transport: SyncRuntimeTransport;
+  /**
+   * Lower-priority fallback routes that were launched in parallel and aborted
+   * when this transport won the open race. If this transport later fails
+   * post-open handshake (`portForward`, `initialize`, `projects.list`), these
+   * are spliced back at `nextCandidateIndex` so no fallback route is lost.
+   */
+  supersededCandidates: PairedRuntimeEndpointCandidate[];
+};
+
+/**
+ * Staggered Happy Eyeballs (RFC 8305): give each direct route a short head
+ * start (400 ms LAN, 1,000 ms Tailnet) before launching the next candidate
+ * concurrently with per-attempt AbortControllers. Healthy direct routes win
+ * alone without ever dialing fallback tiers; off-LAN/blackholed routes fall
+ * through in ~400–800 ms instead of 3–8 s. Losing attempts are aborted and
+ * any late-resolving loser transport is closed immediately before handshake.
+ */
+async function raceNextPairedTransport(args: {
+  orderedCandidates: PairedRuntimeEndpointCandidate[];
+  state: PairedBootstrapRaceState;
+  credentials: DesktopPairedMachineCredentials;
+  appVersion: string;
+  correlationId: string;
+  openTransport: typeof openSyncRuntimeTransport;
+  getAccountRelayProof?: () => Promise<AccountRelayProof | null>;
+  relayWaitForHostMs?: number;
+  outerSignal?: AbortSignal;
+  recordAttempt: ReturnType<typeof createRouteAttemptRecorder>["record"];
+  failEndpoint: (
+    candidate: PairedRuntimeEndpointCandidate,
+    error: unknown,
+    failure: RemoteRuntimeConnectionAttemptFailure,
+  ) => boolean;
+}): Promise<OpenRaceWinner | null> {
+  const { orderedCandidates, state, outerSignal } = args;
+  if (state.nextCandidateIndex >= orderedCandidates.length) return null;
+  if (outerSignal?.aborted) {
+    throw outerSignal.reason instanceof Error
+      ? outerSignal.reason
+      : new Error("Sync connection cancelled.");
+  }
+  // Share one attempt identity across all concurrent Happy Eyeballs candidates
+  // in this race so the host's `arbitrateConnectionAttempt` rejects a slower
+  // losing hello with `connection_attempt_superseded` instead of closing the
+  // winning connection.
+  const connectionAttempt = nextPairedConnectionAttempt();
+
+  return await new Promise<OpenRaceWinner | null>((resolve, reject) => {
+    let settled = false;
+    let staggerTimer: ReturnType<typeof setTimeout> | null = null;
+    // Track launch order so any aborted fallback candidates are re-queued in
+    // their original priority order if the winning transport fails handshake.
+    const inFlight = new Map<AbortController, PairedRuntimeEndpointCandidate>();
+
+    const clearStagger = (): void => {
+      if (!staggerTimer) return;
+      clearTimeout(staggerTimer);
+      staggerTimer = null;
+    };
+
+    const abortAllInFlight = (except?: AbortController): PairedRuntimeEndpointCandidate[] => {
+      const superseded: PairedRuntimeEndpointCandidate[] = [];
+      for (const [controller, candidate] of [...inFlight.entries()]) {
+        if (controller === except) continue;
+        superseded.push(candidate);
+        try {
+          controller.abort(new Error("Sync connection attempt superseded by faster route."));
+        } catch {
+          // Best-effort abort.
+        }
+      }
+      return superseded;
+    };
+
+    const cleanupOuter = (): void => {
+      clearStagger();
+      outerSignal?.removeEventListener("abort", onOuterAbort);
+    };
+
+    const finishResolve = (
+      winner: Omit<OpenRaceWinner, "supersededCandidates"> | null,
+      winnerController?: AbortController,
+    ): void => {
+      if (settled) return;
+      settled = true;
+      cleanupOuter();
+      const supersededCandidates = abortAllInFlight(winnerController);
+      resolve(winner ? { ...winner, supersededCandidates } : null);
+    };
+
+    const finishReject = (error: unknown): void => {
+      if (settled) return;
+      settled = true;
+      cleanupOuter();
+      abortAllInFlight();
+      reject(error);
+    };
+
+    const onOuterAbort = (): void => {
+      finishReject(
+        outerSignal?.reason instanceof Error
+          ? outerSignal.reason
+          : new Error("Sync connection cancelled."),
+      );
+    };
+    outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
+
+    const armStagger = (kind: PairedRuntimeEndpointCandidate["kind"]): void => {
+      clearStagger();
+      if (settled || state.nextCandidateIndex >= orderedCandidates.length) return;
+      staggerTimer = setTimeout(() => {
+        staggerTimer = null;
+        if (!settled) launchNext();
+      }, HAPPY_EYEBALLS_STAGGER_BY_KIND[kind]);
+      staggerTimer.unref?.();
+    };
+
+    const maybeAdvanceOrExhaust = (): void => {
+      if (settled) return;
+      if (inFlight.size === 0) {
+        if (state.nextCandidateIndex < orderedCandidates.length) {
+          clearStagger();
+          launchNext();
+        } else {
+          finishResolve(null);
+        }
+      }
+    };
+
+    const launchNext = (): void => {
+      if (settled) return;
+      const candidate = orderedCandidates[state.nextCandidateIndex];
+      if (!candidate) {
+        maybeAdvanceOrExhaust();
+        return;
+      }
+      state.nextCandidateIndex += 1;
+      const hasFallback = state.nextCandidateIndex < orderedCandidates.length;
+      const attemptStartedAt = Date.now();
+      const safeHost = pairedRuntimeRouteHost(candidate.endpoint);
+      const controller = new AbortController();
+      inFlight.set(controller, candidate);
+      if (hasFallback) armStagger(candidate.kind);
+
+      void (async () => {
+        let relayAccountToken: string | null = null;
+        let relayAccountOwnerUserId: string | null = null;
+        let socketOpenAt: number | null = null;
+        try {
+          if (candidate.kind === "relay") {
+            let proof: AccountRelayProof;
+            try {
+              proof = await resolveAccountRelayProof(args.credentials, args.getAccountRelayProof);
+            } catch (error) {
+              inFlight.delete(controller);
+              if (settled || controller.signal.aborted) return;
+              state.relayAuthError = error instanceof PairedRuntimeRelayAuthRequiredError
+                ? error
+                : new PairedRuntimeRelayAuthRequiredError(
+                    `Sign in to ${BRAND.NAME} to connect through ${BRAND.NAME} Relay.`,
+                    error,
+                  );
+              args.recordAttempt({
+                kind: candidate.kind,
+                host: safeHost,
+                startedAt: attemptStartedAt,
+                durationMs: Math.max(0, Date.now() - attemptStartedAt),
+                outcome: "skipped",
+                failure: "authentication",
+              });
+              maybeAdvanceOrExhaust();
+              return;
+            }
+            if (settled || controller.signal.aborted) {
+              inFlight.delete(controller);
+              return;
+            }
+            relayAccountToken = proof.token;
+            relayAccountOwnerUserId = proof.userId;
+          }
+
+          const directConnectTimeoutMs = pairedRouteConnectTimeoutMs(candidate.kind, hasFallback);
+          const transport = await args.openTransport({
+            credentials: args.credentials,
+            endpoint: candidate.endpoint,
+            appVersion: args.appVersion,
+            relayAccountToken,
+            connectionAttempt,
+            ...(candidate.kind === "relay" ? { correlationId: args.correlationId } : {}),
+            ...(candidate.kind === "relay" && args.relayWaitForHostMs
+              ? { relayWaitForHostMs: args.relayWaitForHostMs }
+              : {}),
+            signal: controller.signal,
+            ...(directConnectTimeoutMs != null ? { connectTimeoutMs: directConnectTimeoutMs } : {}),
+            onSocketOpen: () => { socketOpenAt = Date.now(); },
+          });
+          inFlight.delete(controller);
+          if (settled || controller.signal.aborted || outerSignal?.aborted) {
+            try {
+              transport.close();
+            } catch {
+              // Best-effort close for late-resolving loser.
+            }
+            return;
+          }
+          finishResolve(
+            {
+              candidate,
+              safeHost,
+              attemptStartedAt,
+              socketOpenAt,
+              relayAccountOwnerUserId,
+              transport,
+            },
+            controller,
+          );
+        } catch (error) {
+          inFlight.delete(controller);
+          if (outerSignal?.aborted) {
+            finishReject(error);
+            return;
+          }
+          if (settled || controller.signal.aborted) {
+            return;
+          }
+          if (error instanceof PairedRuntimeRelayAuthRequiredError) {
+            state.relayAuthError = error;
+            args.recordAttempt({
+              kind: candidate.kind,
+              host: safeHost,
+              startedAt: attemptStartedAt,
+              durationMs: Math.max(0, Date.now() - attemptStartedAt),
+              outcome: "failed",
+              failure: "authentication",
+            });
+            maybeAdvanceOrExhaust();
+            return;
+          }
+          if (
+            error instanceof PairedRuntimeHelloRejectedError
+            && (
+              error.helloCode === "account_not_signed_in"
+              || error.helloCode === "account_verification_failed"
+            )
+            && state.accountHelloCode == null
+          ) {
+            state.accountHelloCode = error.helloCode;
+          }
+          const failure = classifyPairedRuntimeFailure(error);
+          let requeuedRelayRetry = false;
+          try {
+            requeuedRelayRetry = args.failEndpoint(candidate, error, failure);
+          } catch (unpairedError) {
+            finishReject(unpairedError);
+            return;
+          }
+          args.recordAttempt({
+            kind: candidate.kind,
+            host: safeHost,
+            startedAt: attemptStartedAt,
+            durationMs: Math.max(0, Date.now() - attemptStartedAt),
+            outcome: "failed",
+            failure,
+            errorCode: pairedRuntimeFailureCode(error),
+          });
+          if (requeuedRelayRetry) {
+            // A 4505 host-replaced close means the waking host just opened a new
+            // relay link — launch the retry immediately instead of waiting for a
+            // blackholed LAN/Tailnet sibling to time out.
+            clearStagger();
+            launchNext();
+          } else {
+            maybeAdvanceOrExhaust();
+          }
+        }
+      })();
+    };
+
+    launchNext();
+  });
 }
 
 function errorMessage(error: unknown): string {
@@ -163,8 +460,11 @@ export async function bootstrapPairedRuntime(args: {
     if (isProtocolDrift(attempt)) protocolDriftSeen = true;
     attemptRecorder.record(attempt);
   };
-  let relayAuthError: PairedRuntimeRelayAuthRequiredError | null = null;
-  let accountHelloCode: PairedRuntimeAccountHelloCode | null = null;
+  const raceState: PairedBootstrapRaceState = {
+    nextCandidateIndex: 0,
+    relayAuthError: null,
+    accountHelloCode: null,
+  };
   let relayRetried = false;
   // A route whose socket and hello went through but whose runtime never
   // answered `ade/initialize`: the final message names that step.
@@ -184,270 +484,42 @@ export async function bootstrapPairedRuntime(args: {
         "user",
         { cause: error },
       );
-  let nextCandidateIndex = 0;
 
   // The host just opened a new relay link (a machine back from sleep), during
   // the connect or the first calls: try the relay once more now, and don't
-  // count it against the route.
+  // count it against the route. Returns true when a 4505 retry was spliced in.
   const failEndpoint = (
     candidate: PairedRuntimeEndpointCandidate,
     error: unknown,
     failure: RemoteRuntimeConnectionAttemptFailure,
-  ): void => {
+  ): boolean => {
     if (candidate.kind === "relay" && !relayRetried && isRelayHostReplacedError(error)) {
       relayRetried = true;
-      orderedCandidates.splice(nextCandidateIndex, 0, candidate);
-      return;
+      orderedCandidates.splice(raceState.nextCandidateIndex, 0, candidate);
+      return true;
     }
     try {
       recordPairedRouteFailure(args.pairedStore, credentials.hostIdentity.deviceId, candidate.endpoint, failure);
     } catch (recordError) {
       throw unpairedMidDial(recordError);
     }
+    return false;
   };
 
-  type OpenRaceWinner = {
-    candidate: PairedRuntimeEndpointCandidate;
-    safeHost: string;
-    attemptStartedAt: number;
-    socketOpenAt: number | null;
-    relayAccountOwnerUserId: string | null;
-    transport: SyncRuntimeTransport;
-  };
-
-  // Staggered Happy Eyeballs (RFC 8305): give each direct route a short head
-  // start (400 ms LAN, 1,000 ms Tailnet) before launching the next candidate
-  // concurrently with per-attempt AbortControllers. Healthy direct routes win
-  // alone without ever dialing fallback tiers; off-LAN/blackholed routes fall
-  // through in ~400–800 ms instead of 3–8 s. Losing attempts are aborted and
-  // any late-resolving loser transport is closed immediately before handshake.
-  const raceNextTransport = async (): Promise<OpenRaceWinner | null> => {
-    if (nextCandidateIndex >= orderedCandidates.length) return null;
-    const outerSignal = args.options?.signal;
-    if (outerSignal?.aborted) {
-      throw outerSignal.reason instanceof Error
-        ? outerSignal.reason
-        : new Error("Sync connection cancelled.");
-    }
-
-    return await new Promise<OpenRaceWinner | null>((resolve, reject) => {
-      let settled = false;
-      let staggerTimer: ReturnType<typeof setTimeout> | null = null;
-      const inFlight = new Set<AbortController>();
-
-      const clearStagger = (): void => {
-        if (!staggerTimer) return;
-        clearTimeout(staggerTimer);
-        staggerTimer = null;
-      };
-
-      const abortAllInFlight = (except?: AbortController): void => {
-        for (const controller of [...inFlight]) {
-          if (controller === except) continue;
-          try {
-            controller.abort(new Error("Sync connection attempt superseded by faster route."));
-          } catch {
-            // Best-effort abort.
-          }
-        }
-      };
-
-      const cleanupOuter = (): void => {
-        clearStagger();
-        outerSignal?.removeEventListener("abort", onOuterAbort);
-      };
-
-      const finishResolve = (winner: OpenRaceWinner | null, winnerController?: AbortController): void => {
-        if (settled) return;
-        settled = true;
-        cleanupOuter();
-        abortAllInFlight(winnerController);
-        resolve(winner);
-      };
-
-      const finishReject = (error: unknown): void => {
-        if (settled) return;
-        settled = true;
-        cleanupOuter();
-        abortAllInFlight();
-        reject(error);
-      };
-
-      const onOuterAbort = (): void => {
-        finishReject(
-          outerSignal?.reason instanceof Error
-            ? outerSignal.reason
-            : new Error("Sync connection cancelled."),
-        );
-      };
-      outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
-
-      const armStagger = (kind: PairedRuntimeEndpointCandidate["kind"]): void => {
-        clearStagger();
-        if (settled || nextCandidateIndex >= orderedCandidates.length) return;
-        const delayMs = happyEyeballsStaggerMs(kind, args.options?.staggerMs);
-        staggerTimer = setTimeout(() => {
-          staggerTimer = null;
-          if (!settled) launchNext();
-        }, delayMs);
-        staggerTimer.unref?.();
-      };
-
-      const maybeAdvanceOrExhaust = (): void => {
-        if (settled) return;
-        if (inFlight.size === 0) {
-          if (nextCandidateIndex < orderedCandidates.length) {
-            clearStagger();
-            launchNext();
-          } else {
-            finishResolve(null);
-          }
-        }
-      };
-
-      const launchNext = (): void => {
-        if (settled || nextCandidateIndex >= orderedCandidates.length) {
-          maybeAdvanceOrExhaust();
-          return;
-        }
-        const candidate = orderedCandidates[nextCandidateIndex++]!;
-        const hasFallback = nextCandidateIndex < orderedCandidates.length;
-        const attemptStartedAt = Date.now();
-        const safeHost = pairedRuntimeRouteHost(candidate.endpoint);
-        const controller = new AbortController();
-        inFlight.add(controller);
-        if (hasFallback) armStagger(candidate.kind);
-
-        void (async () => {
-          let relayAccountToken: string | null = null;
-          let relayAccountOwnerUserId: string | null = null;
-          let socketOpenAt: number | null = null;
-          try {
-            if (candidate.kind === "relay") {
-              let proof: AccountRelayProof;
-              try {
-                proof = await resolveAccountRelayProof(credentials, args.options?.getAccountRelayProof);
-              } catch (error) {
-                inFlight.delete(controller);
-                if (settled || controller.signal.aborted) return;
-                relayAuthError = error instanceof PairedRuntimeRelayAuthRequiredError
-                  ? error
-                  : new PairedRuntimeRelayAuthRequiredError(
-                      `Sign in to ${BRAND.NAME} to connect through ${BRAND.NAME} Relay.`,
-                      error,
-                    );
-                recordAttempt({
-                  kind: candidate.kind,
-                  host: safeHost,
-                  startedAt: attemptStartedAt,
-                  durationMs: Math.max(0, Date.now() - attemptStartedAt),
-                  outcome: "skipped",
-                  failure: "authentication",
-                });
-                maybeAdvanceOrExhaust();
-                return;
-              }
-              if (settled || controller.signal.aborted) {
-                inFlight.delete(controller);
-                return;
-              }
-              relayAccountToken = proof.token;
-              relayAccountOwnerUserId = proof.userId;
-            }
-
-            const directConnectTimeoutMs = pairedRouteConnectTimeoutMs(candidate.kind, hasFallback);
-            const transport = await openTransport({
-              credentials,
-              endpoint: candidate.endpoint,
-              appVersion: args.appVersion,
-              relayAccountToken,
-              ...(candidate.kind === "relay" ? { correlationId } : {}),
-              ...(candidate.kind === "relay" && args.options?.relayWaitForHostMs
-                ? { relayWaitForHostMs: args.options.relayWaitForHostMs }
-                : {}),
-              signal: controller.signal,
-              ...(directConnectTimeoutMs != null ? { connectTimeoutMs: directConnectTimeoutMs } : {}),
-              onSocketOpen: () => { socketOpenAt = Date.now(); },
-            });
-            inFlight.delete(controller);
-            if (settled || controller.signal.aborted || outerSignal?.aborted) {
-              try {
-                transport.close();
-              } catch {
-                // Best-effort close for late-resolving loser.
-              }
-              return;
-            }
-            finishResolve(
-              {
-                candidate,
-                safeHost,
-                attemptStartedAt,
-                socketOpenAt,
-                relayAccountOwnerUserId,
-                transport,
-              },
-              controller,
-            );
-          } catch (error) {
-            inFlight.delete(controller);
-            if (outerSignal?.aborted) {
-              finishReject(error);
-              return;
-            }
-            if (settled || controller.signal.aborted) {
-              return;
-            }
-            if (error instanceof PairedRuntimeRelayAuthRequiredError) {
-              relayAuthError = error;
-              recordAttempt({
-                kind: candidate.kind,
-                host: safeHost,
-                startedAt: attemptStartedAt,
-                durationMs: Math.max(0, Date.now() - attemptStartedAt),
-                outcome: "failed",
-                failure: "authentication",
-              });
-              maybeAdvanceOrExhaust();
-              return;
-            }
-            if (
-              error instanceof PairedRuntimeHelloRejectedError
-              && (
-                error.helloCode === "account_not_signed_in"
-                || error.helloCode === "account_verification_failed"
-              )
-              && accountHelloCode == null
-            ) {
-              accountHelloCode = error.helloCode;
-            }
-            const failure = classifyPairedRuntimeFailure(error);
-            try {
-              failEndpoint(candidate, error, failure);
-            } catch (unpairedError) {
-              finishReject(unpairedError);
-              return;
-            }
-            recordAttempt({
-              kind: candidate.kind,
-              host: safeHost,
-              startedAt: attemptStartedAt,
-              durationMs: Math.max(0, Date.now() - attemptStartedAt),
-              outcome: "failed",
-              failure,
-              errorCode: pairedRuntimeFailureCode(error),
-            });
-            maybeAdvanceOrExhaust();
-          }
-        })();
-      };
-
-      launchNext();
+  while (raceState.nextCandidateIndex < orderedCandidates.length) {
+    const winner = await raceNextPairedTransport({
+      orderedCandidates,
+      state: raceState,
+      credentials,
+      appVersion: args.appVersion,
+      correlationId,
+      openTransport,
+      getAccountRelayProof: args.options?.getAccountRelayProof,
+      relayWaitForHostMs: args.options?.relayWaitForHostMs,
+      outerSignal: args.options?.signal,
+      recordAttempt,
+      failEndpoint,
     });
-  };
-
-  while (nextCandidateIndex < orderedCandidates.length) {
-    const winner = await raceNextTransport();
     if (!winner) break;
     const {
       candidate,
@@ -456,7 +528,13 @@ export async function bootstrapPairedRuntime(args: {
       socketOpenAt,
       relayAccountOwnerUserId,
       transport,
+      supersededCandidates,
     } = winner;
+    const requeueSupersededFallbacks = (): void => {
+      if (supersededCandidates.length > 0) {
+        orderedCandidates.splice(raceState.nextCandidateIndex, 0, ...supersededCandidates);
+      }
+    };
 
     if (transport.connection.hello.features?.portForward !== true) {
       transport.close();
@@ -468,6 +546,7 @@ export async function bootstrapPairedRuntime(args: {
         outcome: "failed",
         failure: "capability",
       });
+      requeueSupersededFallbacks();
       continue;
     }
 
@@ -504,6 +583,7 @@ export async function bootstrapPairedRuntime(args: {
           failure,
           errorCode: failure === "timeout" ? "handshake_timeout" : pairedRuntimeFailureCode(error),
         });
+        requeueSupersededFallbacks();
         continue;
       }
       throw compatibilityError(error);
@@ -547,6 +627,7 @@ export async function bootstrapPairedRuntime(args: {
           failure,
           errorCode: pairedRuntimeFailureCode(error),
         });
+        requeueSupersededFallbacks();
         continue;
       }
       throw compatibilityError(error);
@@ -646,18 +727,17 @@ export async function bootstrapPairedRuntime(args: {
   };
   // A skipped relay leg only wins when nothing more actionable was found; a
   // host that rejected the pairing outranks "you aren't signed in".
-  const finalRelayAuthError = relayAuthError as PairedRuntimeRelayAuthRequiredError | null;
-  if (finalRelayAuthError && failure === "authentication" && accountHelloCode == null) {
+  if (raceState.relayAuthError && failure === "authentication" && raceState.accountHelloCode == null) {
     throw new PairedRuntimeRelayAuthRequiredError(
-      finalRelayAuthError.message,
-      finalRelayAuthError.cause,
+      raceState.relayAuthError.message,
+      raceState.relayAuthError.cause,
       diagnostic,
     );
   }
   const unavailable = new PairedRuntimeTransportUnavailableError(
     // The message names the computer as ADE shows it (its ADE name), not
     // the host name of its operating system.
-    pairedRuntimeFailureMessage(failure, args.target.name.trim() || credentials.hostIdentity.name, accountHelloCode, { handshakeTimedOut }),
+    pairedRuntimeFailureMessage(failure, args.target.name.trim() || credentials.hostIdentity.name, raceState.accountHelloCode, { handshakeTimedOut }),
     undefined,
     diagnostic,
   );
