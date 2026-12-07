@@ -9,24 +9,21 @@ DAEX keeps project state local. Everything DAEX creates for a project lives unde
 ```text
 .ade/
   ade.db        # lanes, sessions, PR mappings, proof metadata, settings
-  ade.yaml      # shared, version-controlled team config
-  local.yaml    # per-user overrides (gitignored)
+  local.yaml    # your project config for this computer (gitignored)
   worktrees/    # managed lane worktrees (one directory per lane)
   artifacts/    # proof artifacts (screenshots, recordings, traces)
   cache/        # derived data DAEX can rebuild
   secrets/      # encrypted, machine-local credentials
 ```
 
-## Shared vs. local config
+## Where project config lives
 
-DAEX splits configuration into two files, both merged into one effective config at read time:
+| Place | Scope | In Git? | Holds |
+|-------|-------|---------|-------|
+| Your DAEX account | You, on every computer | No | Project settings that follow you, such as lane templates and new-lane defaults, when you are signed in. |
+| `.ade/local.yaml` | This computer | Gitignored | Processes, stacks, tests, automations, AI mode, ports, env vars, and paths for this computer. |
 
-| File | Scope | In Git? | Holds |
-|------|-------|---------|-------|
-| `.ade/ade.yaml` | Shared | Committed | Team-wide processes, stacks, tests, lane templates, automations, AI mode, and provider/Linear preferences. |
-| `.ade/local.yaml` | Local | Gitignored | Personal overrides: ports, env vars, machine-specific paths, local-only processes. |
-
-Keep secrets and machine-specific paths in local config. Shared config is visible to the whole team, so anything in it ships to every teammate.
+Change these settings in **Settings**. Your teammates do not get them from the repository.
 
 ## What stays local
 
@@ -44,10 +41,10 @@ DAEX does not take commands, such as test suites, lane setup scripts and automat
 
 ## What's committed, and what isn't
 
-DAEX manages this for you. It writes a `.ade/.gitignore` that ignores everything under `.ade/` by default and allowlists only the authored files meant to travel with the repo: `ade.yaml`, lane templates, skills, and project icons. Runtime files (the database, worktrees, artifacts, cache, and secrets) stay out of Git automatically, so you don't have to maintain ignore rules by hand.
+DAEX manages this for you. It writes a `.ade/.gitignore` that ignores everything under `.ade/` by default and allowlists only the authored files meant to travel with the repo: `templates/`, `skills/`, `workflows/linear/`, and `project-icons/`. Runtime files (the database, worktrees, artifacts, cache, and secrets) stay out of Git automatically, so you don't have to maintain ignore rules by hand.
 
 <Warning>
-Never put provider keys, tokens, or other secrets in `.ade/ade.yaml` or any committed file. Secrets belong in the local encrypted store or `.ade/local.yaml`, both of which stay off the shared path.
+Never put provider keys, tokens, or other secrets in a committed file. Secrets belong in the local encrypted store, which stays off the shared path.
 </Warning>
 
 <CardGroup cols={2}>

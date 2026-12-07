@@ -65,7 +65,7 @@ For lanes that need more than a running server, DAEX can run an **env-init** seq
 
     A script *file* is run directly rather than through a shell, so on macOS and Linux it has to be executable (`chmod +x`) and start with a shebang line such as `#!/bin/sh`. On Windows, `.ps1` files run under PowerShell.
 
-    Setup scripts run shell commands, so they need the project's shared configuration to be trusted. If it isn't, the setup step fails and asks you to trust it in Settings first.
+    Setup scripts run shell commands on your computer. DAEX takes them only from your own templates, never from the repository, so read a script before you add it to a template.
   </Accordion>
   <Accordion title="Where to find these settings" icon="sliders">
     - **Settings → Proxy & Preview**: start/stop the proxy and configure OAuth redirect.

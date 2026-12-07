@@ -19,7 +19,7 @@ DAEX agents edit files and run commands, so permissions matter. DAEX starts each
     An agent that changes a risky DAEX setting gets a card in its chat. Nothing changes until you say yes.
   </Card>
   <Card title="Secrets" icon="key">
-    Provider keys and credentials stay in local encrypted stores or gitignored files, never in shared config.
+    Provider keys and credentials stay in local encrypted stores or gitignored files, never in the repository.
   </Card>
 </CardGroup>
 
@@ -92,7 +92,7 @@ Older versions of DAEX read a shared `.ade/ade.yaml` from the repository. If DAE
 - Keep the main checkout for inspection or manual commands.
 - Review diffs before committing or pushing.
 - Use stricter approval modes for unfamiliar repositories.
-- Keep provider keys and tokens out of shared config and out of Git.
+- Keep provider keys and tokens out of the repository and out of Git.
 - Read the settings card before you select **Change it**.
 
 ## Sensitive actions
