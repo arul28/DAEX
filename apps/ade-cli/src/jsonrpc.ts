@@ -267,12 +267,51 @@ function annotateFailingPath(error: unknown): { error: unknown; path?: string } 
   };
 }
 
+/**
+ * Optional non-enumerable symbol on a JSON-RPC `result` object carrying its
+ * already-serialized JSON text. Used by `conditionalActionResult` so the host
+ * does not `JSON.stringify` a large action payload twice (once for ETag
+ * hashing and again inside `writeMessage`).
+ */
+export const PRE_SERIALIZED_JSON_SYMBOL = Symbol.for("ade.jsonrpc.preSerializedJson");
+
+function readPreSerializedJson(value: unknown): string | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = (value as Record<symbol, unknown>)[PRE_SERIALIZED_JSON_SYMBOL];
+  return typeof raw === "string" ? raw : null;
+}
+
+function serializeSingleMessage(message: JsonRpcResponse | JsonRpcNotification): string {
+  if ("result" in message) {
+    const preSerialized = readPreSerializedJson(message.result);
+    if (preSerialized !== null) {
+      return `{"jsonrpc":"2.0","id":${JSON.stringify(message.id)},"result":${preSerialized}}`;
+    }
+  }
+  return JSON.stringify(message);
+}
+
+function serializeMessage(
+  message: JsonRpcResponse | JsonRpcResponse[] | JsonRpcNotification,
+): string {
+  if (!Array.isArray(message)) return serializeSingleMessage(message);
+  let hasPreSerialized = false;
+  for (const item of message) {
+    if ("result" in item && readPreSerializedJson(item.result) !== null) {
+      hasPreSerialized = true;
+      break;
+    }
+  }
+  if (!hasPreSerialized) return JSON.stringify(message);
+  return `[${message.map((item) => serializeSingleMessage(item)).join(",")}]`;
+}
+
 function writeMessage(
   message: JsonRpcResponse | JsonRpcResponse[] | JsonRpcNotification,
   mode: TransportMode,
   writeFn: (data: string) => void,
 ): void {
-  const payload = JSON.stringify(message);
+  const payload = serializeMessage(message);
   if (mode === "jsonl") {
     writeFn(`${payload}\n`);
     return;

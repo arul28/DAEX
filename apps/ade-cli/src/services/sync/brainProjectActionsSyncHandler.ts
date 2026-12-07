@@ -98,6 +98,7 @@ import {
   mobileAppTooOldHelloError,
   sendSyncProtocolVersionMismatchAndClose,
   shouldSkipApplicationCompression,
+  SYNC_BINARY_ENVELOPES_CAPABILITY,
   SYNC_CHUNKED_ENVELOPES_CAPABILITY,
   SYNC_RUNTIME_ONLY_CAPABILITY,
   SyncProtocolVersionMismatchError,
@@ -412,6 +413,8 @@ const brainPeerCompressionBySocket = new WeakMap<WebSocket, SyncApplicationCompr
 // the project host does, so a large roster snapshot never exceeds the phone's
 // ~1 MiB websocket receive limit.
 const brainPeerChunkedSockets = new WeakSet<WebSocket>();
+/** Sockets whose peer declared `SYNC_BINARY_ENVELOPES_CAPABILITY`. */
+const brainPeerBinarySockets = new WeakSet<WebSocket>();
 
 function ensureSecretFile(filePath: string, bytes: number): string {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -489,6 +492,7 @@ function send(
         : DEFAULT_SYNC_COMPRESSION_THRESHOLD_BYTES,
       compressionCodec: compressionCodec ?? "gzip",
       maxFrameBytes: brainPeerChunkedSockets.has(ws) ? DEFAULT_SYNC_MAX_FRAME_BYTES : null,
+      binaryFrames: brainPeerBinarySockets.has(ws),
     })) {
       ws.send(frame);
     }
@@ -2116,6 +2120,7 @@ export function createBrainProjectActionsSyncHandler(
             clearInterval(chatSubscriptionPump);
             brainPeerCompressionBySocket.delete(ws);
             brainPeerChunkedSockets.delete(ws);
+            brainPeerBinarySockets.delete(ws);
             peers.delete(peer);
             const routed = await args.routeLaneShareGuest({
               ws,
@@ -2441,6 +2446,7 @@ export function createBrainProjectActionsSyncHandler(
             }));
           const negotiatedCompression = negotiateSyncApplicationCompression(hello.compression);
           const chunkedEnvelopes = hello.peer.capabilities?.includes(SYNC_CHUNKED_ENVELOPES_CAPABILITY) === true;
+          const binaryEnvelopes = hello.peer.capabilities?.includes(SYNC_BINARY_ENVELOPES_CAPABILITY) === true;
           const helloOkPayload = buildSyncHostHelloOkPayload({
             peer: hello.peer,
             brain,
@@ -2510,6 +2516,8 @@ export function createBrainProjectActionsSyncHandler(
             } else {
               brainPeerCompressionBySocket.delete(ws);
             }
+            if (binaryEnvelopes) brainPeerBinarySockets.add(ws);
+            else brainPeerBinarySockets.delete(ws);
             peer.helloAnswered = true;
             if (waitsForProjectHost(hello.peer)) {
               if (args.projectHostAttached?.()) {
@@ -2676,6 +2684,7 @@ export function createBrainProjectActionsSyncHandler(
       peer.relayAuthorization = null;
       brainPeerCompressionBySocket.delete(ws);
       brainPeerChunkedSockets.delete(ws);
+      brainPeerBinarySockets.delete(ws);
       const wasRosterSubscribed = peer.rosterSubscribed;
       peers.delete(peer);
       peer.rosterSubscribed = false;

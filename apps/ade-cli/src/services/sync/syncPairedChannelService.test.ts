@@ -705,4 +705,48 @@ describe("createSyncPairedChannelService", () => {
     ).toString("utf8")).toBe("held");
     service.dispose();
   });
+
+  it("sheds superseded droppable RPC notifications above 1 MiB and flushes the newest once drained", async () => {
+    let bufferedBytes = 2 * 1024 * 1024;
+    type NotifierFn = (method: string, params?: unknown, options?: { droppable?: boolean; supersedeKey?: string }) => void;
+    let notifier: NotifierFn | null = null;
+    const { service, sent, peer } = createHarness({
+      bufferedAmount: () => bufferedBytes,
+      backpressurePollMs: 10,
+      createRpcHandler: () => {
+        const handler: SyncRuntimeRpcHandler = async () => ({ ok: true });
+        handler.setNotifier = (notify) => { notifier = notify; };
+        return handler;
+      },
+    });
+
+    await service.handleEnvelope(peer, "rpc_open", { channelId: "rpc-drop" }, true, true);
+    await service.handleEnvelope(peer, "rpc_data", {
+      channelId: "rpc-drop",
+      data: Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`, "utf8").toString("base64"),
+    }, true, true);
+    await waitFor(() => sent.some((e) => e.type === "rpc_data"), "initial ping reply");
+    const baselineCount = sent.length;
+    const emit = notifier as NotifierFn | null;
+    expect(emit).toBeTypeOf("function");
+
+    // Emit 10 droppable frames while socket bufferedAmount is 2 MiB (> 1 MiB droppable limit, < 12 MiB close limit).
+    for (let i = 1; i <= 10; i += 1) {
+      emit!("runtime.event", { frame: i }, { droppable: true, supersedeKey: "screencast" });
+    }
+    expect(sent.length).toBe(baselineCount);
+    expect(sent.some((e) => e.type === "rpc_close")).toBe(false);
+
+    // Drain below 1 MiB: only the newest superseded frame (frame 10) flushes.
+    bufferedBytes = 0;
+    await waitFor(() => sent.length > baselineCount, "flushed newest droppable frame");
+    const flushedText = sent
+      .slice(baselineCount)
+      .filter((e) => e.type === "rpc_data")
+      .map((e) => Buffer.from((e.payload as { data: string }).data, "base64").toString("utf8"))
+      .join("");
+    expect(flushedText).toContain('"frame":10');
+    expect(flushedText).not.toContain('"frame":1,');
+    service.dispose();
+  });
 });

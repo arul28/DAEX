@@ -1,22 +1,35 @@
 import { WebSocket, type RawData } from "ws";
-import type {
-  SyncBrainStatusPayload,
-  SyncChangesetAckPayload,
-  SyncChangesetBatchPayload,
-  SyncClientStatus,
-  SyncCommandAckPayload,
-  SyncCommandResultPayload,
-  SyncDesktopConnectionDraft,
-  SyncHelloOkPayload,
-  SyncRemoteCommandAction,
-  SyncPeerMetadata,
-  SyncRunQuickCommandArgs,
+import {
+  SYNC_APPLICATION_COMPRESSION_THRESHOLD_BYTES,
+  SYNC_CHANGESET_ACK_WINDOW_CAPABILITY,
+  type SyncBrainStatusPayload,
+  type SyncChangesetAckPayload,
+  type SyncChangesetBatchPayload,
+  type SyncClientStatus,
+  type SyncCommandAckPayload,
+  type SyncCommandResultPayload,
+  type SyncDesktopConnectionDraft,
+  type SyncEnvelope,
+  type SyncHelloOkPayload,
+  type SyncRemoteCommandAction,
+  type SyncPeerMetadata,
+  type SyncRunQuickCommandArgs,
 } from "../../../../desktop/src/shared/types";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import type { AdeDb } from "../../../../desktop/src/main/services/state/kvDb";
 import { nowIso } from "../../../../desktop/src/main/services/shared/utils";
 import type { DeviceRegistryService } from "./deviceRegistryService";
-import { DEFAULT_SYNC_COMPRESSION_THRESHOLD_BYTES, encodeSyncEnvelope, parseSyncEnvelope, wsDataToText } from "./syncProtocol";
+import {
+  createSyncEnvelopeChunkAssembler,
+  DEFAULT_SYNC_COMPRESSION_THRESHOLD_BYTES,
+  encodeSyncEnvelope,
+  parseSyncEnvelope,
+  parseSyncEnvelopeChunkPayload,
+  parseSyncEnvelopeFrame,
+  shouldSkipApplicationCompression,
+  SYNC_BINARY_ENVELOPES_CAPABILITY,
+  SYNC_CHUNKED_ENVELOPES_CAPABILITY,
+} from "./syncProtocol";
 import {
   buildChangesetBatchPayload,
   DEFAULT_MAX_CHANGESET_BATCH_BYTES,
@@ -80,6 +93,10 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
   let pendingOutboundChangeset: PendingChangesetBatch | null = null;
   let outboundChangesetRecoveryLevel = 0;
   let outboundChangesetRecoveryNotBeforeMs = 0;
+  let sendingLocalChanges = false;
+  let flushLocalChangesAgain = false;
+  let negotiatedOutboundCompression: "deflate" | null = null;
+  const chunkAssembler = createSyncEnvelopeChunkAssembler();
   const pendingRequests = new Map<string, PendingRequest>();
   let pendingConnect: { resolve: () => void; reject: (error: Error) => void } | null = null;
   let pendingConnectSocket: WebSocket | null = null;
@@ -158,8 +175,42 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
       deviceType: localDevice.deviceType,
       siteId: localDevice.siteId,
       dbVersion: latestRemoteDbVersion,
-      capabilities: ["changesetAck"],
+      capabilities: [
+        "changesetAck",
+        SYNC_CHANGESET_ACK_WINDOW_CAPABILITY,
+        SYNC_CHUNKED_ENVELOPES_CAPABILITY,
+        SYNC_BINARY_ENVELOPES_CAPABILITY,
+      ],
     };
+  };
+
+  const sendWireEnvelope = (
+    socket: WebSocket,
+    type: SyncEnvelope["type"],
+    payload: unknown,
+    requestId?: string | null,
+  ): void => {
+    const transportCompresses = shouldSkipApplicationCompression(socket.extensions);
+    socket.send(
+      encodeSyncEnvelope({
+        type,
+        requestId,
+        payload,
+        ...(transportCompresses
+          ? {
+              compressionThresholdBytes: Number.POSITIVE_INFINITY,
+              compressionCodec: "none" as const,
+            }
+          : negotiatedOutboundCompression
+            ? {
+                compressionThresholdBytes: SYNC_APPLICATION_COMPRESSION_THRESHOLD_BYTES,
+                compressionCodec: negotiatedOutboundCompression,
+              }
+            : {
+                compressionThresholdBytes: DEFAULT_SYNC_COMPRESSION_THRESHOLD_BYTES,
+              }),
+      }),
+    );
   };
 
   const sendChangesetAck = (
@@ -181,27 +232,13 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
         ? { error: { code: "changeset_apply_failed", message: error instanceof Error ? error.message : String(error) } }
         : {}),
     };
-    ws.send(
-      encodeSyncEnvelope({
-        type: "changeset_ack",
-        requestId: batch.batchId,
-        payload,
-        compressionThresholdBytes: DEFAULT_SYNC_COMPRESSION_THRESHOLD_BYTES,
-      }),
-    );
+    sendWireEnvelope(ws, "changeset_ack", payload, batch.batchId);
   };
 
   const sendOutboundChangeset = (pending: PendingChangesetBatch) => {
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
     try {
-      ws.send(
-        encodeSyncEnvelope({
-          type: "changeset_batch",
-          requestId: pending.batchId,
-          payload: pending.payload,
-          compressionThresholdBytes: DEFAULT_SYNC_COMPRESSION_THRESHOLD_BYTES,
-        }),
-      );
+      sendWireEnvelope(ws, "changeset_batch", pending.payload, pending.batchId);
       return true;
     } catch {
       return false;
@@ -261,89 +298,118 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
     return true;
   };
 
-  const sendLocalChanges = () => {
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    const nowMs = Date.now();
-    if (pendingOutboundChangeset) {
-      const pending = pendingOutboundChangeset;
-      const rejectedRetryDue = pending.retryNotBeforeMs > 0 && nowMs >= pending.retryNotBeforeMs;
-      const ackTimedOut = pending.retryNotBeforeMs === 0
-        && nowMs - pending.sentAtMs >= CHANGESET_ACK_TIMEOUT_MS;
-      if (rejectedRetryDue || ackTimedOut) {
-        if (pending.attemptCount >= MAX_CHANGESET_SEND_ATTEMPTS) {
-          abandonPendingOutboundChangeset(ackTimedOut ? "ack_timeout" : "ack_failed", nowMs);
+  const sendLocalChanges = async (): Promise<void> => {
+    if (sendingLocalChanges) {
+      flushLocalChangesAgain = true;
+      return;
+    }
+    sendingLocalChanges = true;
+    try {
+      do {
+        flushLocalChangesAgain = false;
+        const activeSocket = ws;
+        if (disposed || !activeSocket || activeSocket.readyState !== WebSocket.OPEN) return;
+        const nowMs = Date.now();
+        if (pendingOutboundChangeset) {
+          const pending = pendingOutboundChangeset;
+          const rejectedRetryDue = pending.retryNotBeforeMs > 0 && nowMs >= pending.retryNotBeforeMs;
+          const ackTimedOut = pending.retryNotBeforeMs === 0
+            && nowMs - pending.sentAtMs >= CHANGESET_ACK_TIMEOUT_MS;
+          if (rejectedRetryDue || ackTimedOut) {
+            if (pending.attemptCount >= MAX_CHANGESET_SEND_ATTEMPTS) {
+              abandonPendingOutboundChangeset(ackTimedOut ? "ack_timeout" : "ack_failed", nowMs);
+              return;
+            }
+            if (resendPendingOutboundChangeset(pending)) {
+              args.logger.debug("sync_peer.changeset_ack_retry", {
+                batchId: pending.batchId,
+                attemptCount: pending.attemptCount,
+                trigger: ackTimedOut ? "timeout" : "rejected",
+              });
+            }
+          }
           return;
         }
-        if (resendPendingOutboundChangeset(pending)) {
-          args.logger.debug("sync_peer.changeset_ack_retry", {
-            batchId: pending.batchId,
-            attemptCount: pending.attemptCount,
-            trigger: ackTimedOut ? "timeout" : "rejected",
-          });
+        if (nowMs < outboundChangesetRecoveryNotBeforeMs) return;
+        const currentDbVersion = args.db.sync.getDbVersion();
+        if (currentDbVersion <= outboundLocalDbVersion) return;
+        const localSiteId = args.deviceRegistryService.getLocalSiteId();
+        const batchLimits = outboundChangesetBatchLimits();
+        // Bounded export — scan a db_version window, not the whole backlog. An
+        // open-ended scan of a deep backlog aborts under concurrent writes
+        // (SQLITE_ABORT), permanently stalling the relay; empty windows advance
+        // the cursor so sparse ranges are crossed in a few ticks. Run off-thread
+        // when the database exposes `exportChangesSinceOffThread` so large CRDT
+        // exports never stall the brain event loop.
+        const exportFromVersion = outboundLocalDbVersion;
+        const scanThroughDbVersion = Math.min(
+          exportFromVersion + OUTBOUND_EXPORT_VERSION_WINDOW,
+          currentDbVersion,
+        );
+        const exported = await (args.db.sync.exportChangesSinceOffThread ?? args.db.sync.exportChangesSince)(
+          exportFromVersion,
+          { maxRows: batchLimits.maxRows * 4, throughDbVersion: scanThroughDbVersion },
+        );
+        // Socket may have disconnected or cursor may have been reset while the
+        // off-thread export ran.
+        if (
+          disposed
+          || ws !== activeSocket
+          || activeSocket.readyState !== WebSocket.OPEN
+          || pendingOutboundChangeset
+          || outboundLocalDbVersion !== exportFromVersion
+        ) {
+          return;
         }
-      }
-      return;
+        const exportedThroughDbVersion = exported.length > 0
+          ? Number(exported[exported.length - 1].db_version)
+          : scanThroughDbVersion;
+        const changes = exported.filter((change) => change.site_id === localSiteId);
+        const previousDbVersion = outboundLocalDbVersion;
+        if (!changes.length) {
+          outboundLocalDbVersion = exportedThroughDbVersion;
+          continue;
+        }
+        const payload = buildChangesetBatchPayload({
+          deviceId: currentLocalPeerMetadata().deviceId,
+          reason: "relay",
+          fromDbVersion: previousDbVersion,
+          toDbVersion: exportedThroughDbVersion,
+          changes,
+          maxRows: batchLimits.maxRows,
+          maxBytes: batchLimits.maxBytes,
+        });
+        if (!payload) return;
+        const pending: PendingChangesetBatch = {
+          batchId: payload.batchId,
+          payload,
+          sentAtMs: 0,
+          attemptCount: 0,
+          retryNotBeforeMs: 0,
+        };
+        if (!sendOutboundChangeset(pending)) return;
+        pending.sentAtMs = Date.now();
+        pending.attemptCount = 1;
+        outboundChangesetRecoveryNotBeforeMs = 0;
+        pendingOutboundChangeset = pending;
+      } while (flushLocalChangesAgain && !pendingOutboundChangeset);
+    } finally {
+      sendingLocalChanges = false;
     }
-    if (nowMs < outboundChangesetRecoveryNotBeforeMs) return;
-    const currentDbVersion = args.db.sync.getDbVersion();
-    if (currentDbVersion <= outboundLocalDbVersion) return;
-    const localSiteId = args.deviceRegistryService.getLocalSiteId();
-    const batchLimits = outboundChangesetBatchLimits();
-    // Bounded export — scan a db_version window, not the whole backlog. An
-    // open-ended scan of a deep backlog aborts under concurrent writes
-    // (SQLITE_ABORT), permanently stalling the relay; empty windows advance
-    // the cursor so sparse ranges are crossed in a few ticks.
-    const scanThroughDbVersion = Math.min(
-      outboundLocalDbVersion + OUTBOUND_EXPORT_VERSION_WINDOW,
-      currentDbVersion,
-    );
-    const exported = args.db.sync.exportChangesSince(
-      outboundLocalDbVersion,
-      { maxRows: batchLimits.maxRows * 4, throughDbVersion: scanThroughDbVersion },
-    );
-    const exportedThroughDbVersion = exported.length > 0
-      ? Number(exported[exported.length - 1].db_version)
-      : scanThroughDbVersion;
-    const changes = exported.filter((change) => change.site_id === localSiteId);
-    const previousDbVersion = outboundLocalDbVersion;
-    if (!changes.length) {
-      outboundLocalDbVersion = exportedThroughDbVersion;
-      return;
-    }
-    const payload = buildChangesetBatchPayload({
-      deviceId: currentLocalPeerMetadata().deviceId,
-      reason: "relay",
-      fromDbVersion: previousDbVersion,
-      toDbVersion: exportedThroughDbVersion,
-      changes,
-      maxRows: batchLimits.maxRows,
-      maxBytes: batchLimits.maxBytes,
+  };
+
+  const triggerSendLocalChanges = (): void => {
+    void sendLocalChanges().catch((error) => {
+      args.logger.warn("sync_peer.relay_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
     });
-    if (!payload) return;
-    const pending: PendingChangesetBatch = {
-      batchId: payload.batchId,
-      payload,
-      sentAtMs: 0,
-      attemptCount: 0,
-      retryNotBeforeMs: 0,
-    };
-    if (!sendOutboundChangeset(pending)) return;
-    pending.sentAtMs = Date.now();
-    pending.attemptCount = 1;
-    outboundChangesetRecoveryNotBeforeMs = 0;
-    pendingOutboundChangeset = pending;
   };
 
   const startRelay = () => {
     stopTimers();
     relayTimer = setInterval(() => {
-      try {
-        sendLocalChanges();
-      } catch (error) {
-        args.logger.warn("sync_peer.relay_failed", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
+      triggerSendLocalChanges();
     }, 400);
   };
 
@@ -353,16 +419,11 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
     heartbeatTimer = setTimeout(() => {
       heartbeatTimer = null;
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      ws.send(
-        encodeSyncEnvelope({
-          type: "heartbeat",
-          payload: {
-            kind: "ping",
-            sentAt: nowIso(),
-            dbVersion: latestRemoteDbVersion,
-          },
-        }),
-      );
+      sendWireEnvelope(ws, "heartbeat", {
+        kind: "ping",
+        sentAt: nowIso(),
+        dbVersion: latestRemoteDbVersion,
+      });
       scheduleHeartbeatFallback();
     }, peerHeartbeatFallbackDelayMs(heartbeatIntervalMs));
     heartbeatTimer.unref?.();
@@ -370,6 +431,9 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
 
   const disconnectInternal = (state: SyncClientStatus["state"], message: string | null, error: string | null) => {
     stopTimers();
+    chunkAssembler.reset();
+    negotiatedOutboundCompression = null;
+    flushLocalChangesAgain = false;
     if (pendingConnectTimeout) clearTimeout(pendingConnectTimeout);
     pendingConnectTimeout = null;
     pendingConnectSocket = null;
@@ -412,13 +476,30 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
   };
 
   const handleMessage = (raw: RawData) => {
-    const envelope = parseSyncEnvelope(wsDataToText(raw));
+    let envelope = parseSyncEnvelopeFrame(raw);
+    if (envelope.type === "envelope_chunk") {
+      if (envelope.binaryChunk) {
+        const reassembled = chunkAssembler.addBinary(envelope.binaryChunk, envelope.binaryChunk.body);
+        if (!reassembled) return;
+        envelope = parseSyncEnvelopeFrame(reassembled);
+      } else {
+        const chunk = parseSyncEnvelopeChunkPayload(envelope.payload);
+        if (!chunk) throw new Error("Invalid envelope_chunk payload.");
+        const reassembled = chunkAssembler.add(chunk);
+        if (!reassembled) return;
+        envelope = parseSyncEnvelope(reassembled);
+      }
+      if (envelope.type === "envelope_chunk") {
+        throw new Error("Nested envelope_chunk frames are not allowed.");
+      }
+    }
     status.lastSeenAt = nowIso();
     if (status.state === "connected") scheduleHeartbeatFallback();
     switch (envelope.type) {
       case "hello_ok": {
-        const payload = envelope.payload as SyncHelloOkPayload & { host?: SyncPeerMetadata };
+        const payload = envelope.payload as SyncHelloOkPayload & { host?: SyncPeerMetadata; compression?: { codec?: unknown } };
         const host = payload.host ?? payload.brain;
+        negotiatedOutboundCompression = payload.compression?.codec === "deflate" ? "deflate" : null;
         latestRemoteDbVersion = Math.max(0, Math.floor(payload.serverDbVersion ?? 0));
         status.state = "connected";
         status.connectedAt = nowIso();
@@ -532,16 +613,15 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
       case "heartbeat": {
         const payload = envelope.payload as { kind?: string; sentAt?: string };
         if (payload?.kind === "ping" && ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            encodeSyncEnvelope({
-              type: "heartbeat",
-              requestId: envelope.requestId ?? null,
-              payload: {
-                kind: "pong",
-                sentAt: payload.sentAt ?? nowIso(),
-                dbVersion: latestRemoteDbVersion,
-              },
-            }),
+          sendWireEnvelope(
+            ws,
+            "heartbeat",
+            {
+              kind: "pong",
+              sentAt: payload.sentAt ?? nowIso(),
+              dbVersion: latestRemoteDbVersion,
+            },
+            envelope.requestId ?? null,
           );
         }
         break;
@@ -631,16 +711,15 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
                 kind: "bootstrap" as const,
                 token: draft.token,
               };
-          socket.send(
-            encodeSyncEnvelope({
-              type: "hello",
-              requestId: "hello",
-              payload: {
-                peer,
-                auth,
-              },
-              compressionThresholdBytes: DEFAULT_SYNC_COMPRESSION_THRESHOLD_BYTES,
-            }),
+          sendWireEnvelope(
+            socket,
+            "hello",
+            {
+              peer,
+              compression: ["deflate"],
+              auth,
+            },
+            "hello",
           );
         };
 
@@ -710,7 +789,7 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
     },
 
     flushLocalChanges(): void {
-      sendLocalChanges();
+      triggerSendLocalChanges();
     },
 
     acknowledgeLocalDbVersion(): void {
@@ -732,17 +811,15 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
         }, 20_000);
         pendingRequests.set(requestId, { resolve, reject, timer });
       });
-      ws.send(
-        encodeSyncEnvelope({
-          type: "command",
-          requestId,
-          payload: {
-            commandId: requestId,
-            action,
-            args: commandArgs,
-          },
-          compressionThresholdBytes: DEFAULT_SYNC_COMPRESSION_THRESHOLD_BYTES,
-        }),
+      sendWireEnvelope(
+        ws,
+        "command",
+        {
+          commandId: requestId,
+          action,
+          args: commandArgs,
+        },
+        requestId,
       );
       return await promise;
     },

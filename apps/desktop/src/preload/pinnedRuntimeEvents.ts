@@ -15,15 +15,23 @@ type IpcRendererLike = {
 };
 
 export const REMOTE_RUNTIME_EVENT_ACTIVE_POLL_MS = 750;
-export const REMOTE_RUNTIME_EVENT_IDLE_POLL_MS = 5_000;
+/**
+ * Healthy push-backed remote keepalive cadence. Remote events arrive by push
+ * through main's live subscription; once established, main answers keepalive
+ * polls locally (renewing the 180 s subscription idle window with zero network
+ * RPC), and only invokes `streamEvents` after a disconnect/stream-end/resync.
+ * 45 s matches `LOCAL_RUNTIME_EVENT_KEEPALIVE_POLL_MS` so Cloudflare Tunnel
+ * DOs can hibernate at idle.
+ */
+export const REMOTE_RUNTIME_EVENT_IDLE_POLL_MS = 45_000;
 export const REMOTE_RUNTIME_EVENT_CATCH_UP_POLL_MS = 50;
 /**
  * Idle backstop for a remote pump whose listeners are all passive keepalives
  * (such as background `remoteBrowserCallHost` machines waiting for a pushed
  * `built_in_browser_remote_call`). Events still arrive immediately via main's
  * push subscription; polling only renews the 180 s subscription and catches
- * dropped pushes (9x fewer Relay RPCs than the 5 s active idle poll). Joining
- * a non-passive listener on the same pump immediately polls at the active pace.
+ * dropped pushes. Joining a non-passive listener on the same pump immediately
+ * polls once to ensure the subscription is live.
  */
 export const REMOTE_RUNTIME_EVENT_PASSIVE_KEEPALIVE_POLL_MS = 45_000;
 /**
@@ -38,15 +46,13 @@ export const REMOTE_RUNTIME_EVENT_PASSIVE_KEEPALIVE_POLL_MS = 45_000;
  */
 export const LOCAL_RUNTIME_EVENT_KEEPALIVE_POLL_MS = 45_000;
 /**
- * A remote pump's idle backstop while the window is hidden. Events still come
- * at once by push (main's subscription), so a chat that finishes on another
- * machine still notifies; the poll only finds what a push lost, and renews
- * main's subscription (idle expiry 180 s). Each remote poll is a round trip to
- * that machine (through ADE Relay, a paid frame), and the 5 s idle poll ran
- * on in a hidden window until Chromium's own throttling (about one a minute
- * after five hidden minutes). Showing the window polls at once.
+ * A remote pump's keepalive cadence while the window is hidden. Events still
+ * arrive at once by push (main's subscription), so a chat that finishes on
+ * another machine still notifies; 60 s keeps the 180 s subscription renewed
+ * with room for Chromium's hidden-window timer throttling. Showing the window
+ * polls at once to verify the subscription is still live.
  */
-const REMOTE_RUNTIME_EVENT_HIDDEN_IDLE_POLL_MS = 30_000;
+export const REMOTE_RUNTIME_EVENT_HIDDEN_IDLE_POLL_MS = 60_000;
 const PINNED_RUNTIME_EVENT_FAILURE_BASE_POLL_MS = 2_000;
 const PINNED_RUNTIME_EVENT_FAILURE_MAX_POLL_MS = 30_000;
 
@@ -329,6 +335,7 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
     event: RemoteRuntimeBufferedEvent,
   ): void => {
     if (!rememberPinnedRuntimeEventId(state.seenEventIds, event.id)) return;
+    state.cursor = Math.max(state.cursor, event.id);
     for (const listener of [...state.listeners]) {
       try {
         listener.dispatch(event);
@@ -414,7 +421,7 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
         delay = 0;
       } else {
         state.cursor = Number.isFinite(batch.nextCursor)
-          ? Math.max(0, Math.floor(batch.nextCursor))
+          ? Math.max(state.cursor, 0, Math.floor(batch.nextCursor))
           : state.cursor;
         if (request.replay === false) state.replaySuppressed = false;
         for (const event of batch.events ?? []) deliverPinnedRuntimeEvent(state, event);
@@ -469,9 +476,15 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
       onPush: (pushEpoch, event) => {
         if (state.cancelled) return;
         const epoch = normalizePinnedRuntimeEventEpoch(pushEpoch);
-        if (epoch && state.eventEpoch && epoch !== state.eventEpoch) {
-          pollPinnedRuntimeEventsNow(state);
-          return;
+        if (epoch) {
+          const epochChanged = state.eventEpoch
+            ? epoch !== state.eventEpoch
+            : state.cursor > 0 || state.seenEventIds.size > 0;
+          if (epochChanged) {
+            pollPinnedRuntimeEventsNow(state);
+            return;
+          }
+          state.eventEpoch = epoch;
         }
         deliverPinnedRuntimeEvent(state, event);
       },

@@ -2629,6 +2629,8 @@ export function registerRuntimeBridge({
         /** The pin's folder, as for `remoteRuntimeCallAction`. */
         projectRootPath?: string | null;
         request?: RemoteRuntimeStreamEventsRequest;
+        /** Bypass the live-subscription fast path and force a catch-up RPC. */
+        forceResync?: boolean;
       },
     ): Promise<RemoteRuntimeStreamEventsResult> => {
       const id = typeof arg?.id === "string" ? arg.id.trim() : "";
@@ -2683,6 +2685,26 @@ export function registerRuntimeBridge({
           ...(typeof subscriptionInit?.oldestCursor === "number" ? { oldestCursor: subscriptionInit.oldestCursor } : {}),
         };
       }
+      // Mirror IPC.localRuntimeStreamEvents: once a live push subscription is
+      // healthy in main for this (sender, binding, category), a periodic
+      // keepalive poll renews its 180 s idle clock locally and returns with
+      // ZERO network RPC. When the stream drops, disconnects, or ends,
+      // `onEnded` / `cleanupRuntimeEventSubscriptions` removes it so the next
+      // poll falls through to `streamEvents` and re-subscribes.
+      const liveRequestKey = runtimeEventRequestKey(bindingKey, { ...request, replay: false });
+      if (arg?.forceResync !== true) {
+        const existing =
+          refreshRuntimeEventSubscription(event.sender.id, liveRequestKey)
+          ?? refreshRuntimeEventSubscription(event.sender.id, requestKey);
+        if (existing?.cleanup) {
+          return {
+            events: [],
+            nextCursor: request.cursor ?? 0,
+            hasMore: false,
+            ...(existing.eventEpoch ? { eventEpoch: existing.eventEpoch } : {}),
+          };
+        }
+      }
       const ptyDataIds = carriesPtyData ? ptyDataIdsForSender(event.sender) : null;
       const result = withRendererVisibleEvents(
         await remoteConnectionService.streamEvents(
@@ -2692,11 +2714,6 @@ export function registerRuntimeBridge({
           { projectRootPath },
         ),
       );
-      // A pump that started live already has a push stream for this binding and
-      // category. A second, replaying one would send every event over the wire
-      // twice (and through the paid relay when that is the route), so a caught-up
-      // poll only keeps the live one alive.
-      const liveRequestKey = runtimeEventRequestKey(bindingKey, { ...request, replay: false });
       if (refreshRuntimeEventSubscription(event.sender.id, liveRequestKey)) return result;
       void ensureRuntimeEventSubscription(
         event.sender,

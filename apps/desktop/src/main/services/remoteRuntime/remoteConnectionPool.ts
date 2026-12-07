@@ -71,7 +71,11 @@ import {
 import { GIT_PULL_ACTION_TIMEOUT_MS, LANE_GIT_WRITE_ACTION_TIMEOUT_MS } from "../git/gitTimeouts";
 import { bootstrapPairedRuntime } from "./pairedRuntimeBootstrap";
 import { ConditionalActionCache } from "./conditionalActionCache";
-import { CONDITIONAL_ACTION_IF_NONE_MATCH_PARAM, CONDITIONAL_ACTION_PARAM } from "../../../shared/conditionalActionResult";
+import {
+  CONDITIONAL_ACTION_IF_NONE_MATCH_PARAM,
+  CONDITIONAL_ACTION_PARAM,
+  isConditionalCacheableAction,
+} from "../../../shared/conditionalActionResult";
 import { BACKGROUND_JOB_PARAM, isBackgroundJobRunningReply } from "../../../shared/backgroundActionJob";
 import {
   PairedRuntimeCompatibilityError,
@@ -1604,9 +1608,14 @@ export class RemoteConnectionPool {
     ) {
       return optionalFallback;
     }
-    // Only reads go conditional: the host runs the action before it answers
-    // "not modified", and asking again in full must never run a write twice.
-    const conditionalKey = !follow && isReplaySafeAdeAction(request.domain, request.action)
+    // Only re-polled replay-safe reads go conditional: the host runs the action
+    // before it answers "not modified" (so writes must never go conditional),
+    // and one-shot bulk reads (`file.readFile`, `diff.*`, `chat.getHistory*`,
+    // `search.query`) are skipped so they neither waste host SHA-1 hashing nor
+    // evict hot list/status reads from the 96-entry cache.
+    const conditionalKey = !follow
+      && isReplaySafeAdeAction(request.domain, request.action)
+      && isConditionalCacheableAction(request.domain, request.action)
       ? this.conditionalResults.key(entry.result.target.id, projectId, request, conditionalResultScope(entry.result.target))
       : null;
     // A followed call answers "still running" by itself within FOLLOW_WAIT_MS.

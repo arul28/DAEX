@@ -14,8 +14,10 @@ import {
   PAIRED_RUNTIME_RPC_OVER_BUDGET_REASON,
 } from "../../../../desktop/src/shared/types/pairedRuntime";
 import {
+  JSON_RPC_DROPPABLE_NOTIFY_PENDING_LIMIT_BYTES,
   startJsonRpcServer,
   type JsonRpcHandler,
+  type JsonRpcNotifyOptions,
   type JsonRpcTransport,
 } from "../../jsonrpc";
 import {
@@ -43,7 +45,7 @@ const MAX_FORWARDS_PER_PEER = 64;
 export type SyncRuntimeRpcHandler = JsonRpcHandler & {
   dispose?: () => void;
   setNotifier?: (
-    notify: ((method: string, params?: unknown) => void) | null,
+    notify: ((method: string, params?: unknown, options?: JsonRpcNotifyOptions) => void) | null,
   ) => void;
 };
 
@@ -173,6 +175,7 @@ type RpcChannel = {
   handler: SyncRuntimeRpcHandler;
   stop: ReturnType<typeof startJsonRpcServer>;
   receive: (chunk: Buffer) => void;
+  clearDrainTimer: () => void;
 };
 
 type ForwardChannel = {
@@ -334,6 +337,7 @@ export function createSyncPairedChannelService<TPeer extends object>(
     const channel = channels?.rpc.get(channelId);
     if (!channels || !channel) return;
     channels.rpc.delete(channelId);
+    channel.clearDrainTimer();
     try {
       channel.stop();
     } catch {
@@ -498,6 +502,29 @@ export function createSyncPairedChannelService<TPeer extends object>(
     closeRpc(peer, channelId, "RPC channel replaced.", true);
 
     let receive: ((chunk: Buffer) => void) | null = null;
+    let drainCallback: (() => void) | null = null;
+    let drainTimer: ReturnType<typeof setInterval> | null = null;
+    const clearDrainTimer = (): void => {
+      if (!drainTimer) return;
+      clearInterval(drainTimer);
+      drainTimer = null;
+    };
+    // Only poll bufferedAmount while droppable frames were actually skipped
+    // due to backpressure; zero idle timers when the link is healthy.
+    const scheduleDrainPoll = (): void => {
+      if (drainTimer || !drainCallback) return;
+      drainTimer = setInterval(() => {
+        if (!peers.get(peer)?.rpc.has(channelId)) {
+          clearDrainTimer();
+          return;
+        }
+        if (args.getBufferedAmount(peer) <= JSON_RPC_DROPPABLE_NOTIFY_PENDING_LIMIT_BYTES) {
+          clearDrainTimer();
+          drainCallback?.();
+        }
+      }, backpressurePollMs);
+      drainTimer.unref?.();
+    };
     // Request id to method, so a reply the host refuses can be named in the
     // log. Only replies are refused by size in practice, and a reply carries
     // only its id.
@@ -528,6 +555,16 @@ export function createSyncPairedChannelService<TPeer extends object>(
     const transport: JsonRpcTransport = {
       onData(callback) {
         receive = callback;
+      },
+      pendingWriteBytes() {
+        const pending = args.getBufferedAmount(peer);
+        if (pending > JSON_RPC_DROPPABLE_NOTIFY_PENDING_LIMIT_BYTES) {
+          scheduleDrainPoll();
+        }
+        return pending;
+      },
+      onDrain(callback) {
+        drainCallback = callback;
       },
       write(data) {
         const bytes = Buffer.from(data, "utf8");
@@ -618,8 +655,9 @@ export function createSyncPairedChannelService<TPeer extends object>(
         });
       },
     });
-    handler.setNotifier?.((method, params) => stop.notify(method, params));
+    handler.setNotifier?.((method, params, notifyOptions) => stop.notify(method, params, notifyOptions));
     if (!receive) {
+      clearDrainTimer();
       try {
         stop();
       } catch {}
@@ -629,7 +667,7 @@ export function createSyncPairedChannelService<TPeer extends object>(
       sendRpcClose(peer, channelId, "Runtime RPC transport did not initialize.");
       return;
     }
-    channelsFor(peer).rpc.set(channelId, { handler, stop, receive });
+    channelsFor(peer).rpc.set(channelId, { handler, stop, receive, clearDrainTimer });
   };
 
   const openForward = (

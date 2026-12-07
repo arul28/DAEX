@@ -36,6 +36,7 @@ import { sameMachineKey } from "../../shared/machineAddress";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { fetchAccountMachines } from "../lib/account";
 import { isPageHidden } from "../lib/pageVisibility";
+import { isWebClientMode } from "../lib/webClientMode";
 import type { RepositoryCopy } from "../../shared/repositoryTab";
 import type { AdeAccountMachine } from "../../shared/types";
 import { resolveMachinePresence, type MachinePresence } from "../../shared/types/power";
@@ -46,6 +47,10 @@ import { useRepositoryCopies } from "./useRepositoryCopies";
 const RETRY_BASE_MS = 15_000;
 /** The longest wait between two tries of one computer. */
 const RETRY_MAX_MS = 60_000;
+/** Bounded parallel background dialing so one dead/stale-online peer never blocks healthy peers. */
+const DESKTOP_BACKGROUND_CONNECT_CONCURRENCY = 4;
+/** Smaller parallel cap on Web to respect `WEB_MACHINE_SESSION_LIMIT` without overshooting slots. */
+const WEB_BACKGROUND_CONNECT_CONCURRENCY = 2;
 
 type RetryState = {
   /** Failed tries in a row (a computer the account lists as off counts). */
@@ -101,16 +106,26 @@ async function connectInBackground(machineKeys: readonly string[], fromTimer: bo
     }
     return;
   }
+  const onlineDue: string[] = [];
   for (const key of due) {
-    // Hidden during the read or an earlier dial: stop here. The rest stay due
-    // and the pass runs again when the page is shown.
-    if (isPageHidden()) return;
     const row = machines.machines.find((machine) => sameMachineKey(machine.machineKey, key));
     if (accountMachinePresence(row) !== "online") {
       // Off or asleep: look again later, and never wake it from here.
       noteFailure(key, Date.now());
       continue;
     }
+    onlineDue.push(key);
+  }
+  if (onlineDue.length === 0) return;
+
+  const maxConcurrency = isWebClientMode()
+    ? WEB_BACKGROUND_CONNECT_CONCURRENCY
+    : DESKTOP_BACKGROUND_CONNECT_CONCURRENCY;
+  const workerCount = Math.min(maxConcurrency, onlineDue.length);
+  let nextIndex = 0;
+  let noRoomSeen = false;
+
+  const dialOne = async (key: string): Promise<void> => {
     const result = await connect(key, { background: true }).catch((error: unknown) => ({
       ok: false as const,
       reason: "unreachable" as const,
@@ -119,24 +134,43 @@ async function connectInBackground(machineKeys: readonly string[], fromTimer: bo
     }));
     if (result.ok) {
       retryByMachineKey.delete(key);
-      continue;
+      return;
     }
     if (result.reason === "declined") {
       retryByMachineKey.set(key, { failures: 0, nextAt: 0, triedAt: Date.now(), declined: true });
-      continue;
+      return;
     }
     if (result.reason === "no_room") {
+      noRoomSeen = true;
       // Nothing is wrong with it: look again on the next tick, without backoff.
       const at = Date.now();
       retryByMachineKey.set(key, { failures: 0, nextAt: at + RETRY_BASE_MS, triedAt: at, declined: false });
-      continue;
+      return;
     }
     noteFailure(key, Date.now());
     // Once per computer while it stays down, not once per try.
     if ((retryByMachineKey.get(key)?.failures ?? 0) === 1) {
       forwardSignalToSentry("repository.copy_connect_failed", { reason: result.reason }, `copy_connect_failed:${result.reason}`, "info");
     }
-  }
+  };
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < onlineDue.length) {
+        // Hidden during the read or an earlier dial, or Web session slots full:
+        // stop launching new dials. Remaining keys stay due for the next pass.
+        if (isPageHidden()) return;
+        if (noRoomSeen) {
+          const remainingKey = onlineDue[nextIndex++]!;
+          const at = Date.now();
+          retryByMachineKey.set(remainingKey, { failures: 0, nextAt: at + RETRY_BASE_MS, triedAt: at, declined: false });
+          continue;
+        }
+        const key = onlineDue[nextIndex++]!;
+        await dialOne(key);
+      }
+    }),
+  );
 }
 
 /**

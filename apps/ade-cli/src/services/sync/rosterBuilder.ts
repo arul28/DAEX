@@ -245,16 +245,46 @@ function normalizePath(value: string | null | undefined): string | null {
   return trimmed ? path.resolve(trimmed) : null;
 }
 
+// TTL-cached lane worktree existence check so 1 Hz / frequent roster rebuilds
+// on booted projects don't run synchronous `fs.existsSync` for every lane on
+// every pass. Invalidated explicitly on lane mutations.
+const LANE_EXISTS_CACHE_TTL_MS = 12_000;
+const LANE_EXISTS_CACHE_MAX = 2_000;
+const laneExistsCache = new Map<string, { exists: boolean; at: number }>();
+
+export function invalidateLaneExistsCache(targetPath?: string | null): void {
+  if (!targetPath) {
+    laneExistsCache.clear();
+    return;
+  }
+  const normalized = normalizePath(targetPath);
+  if (normalized) laneExistsCache.delete(normalized);
+}
+
+function pathExistsCached(candidate: string, nowMs: number): boolean {
+  const cached = laneExistsCache.get(candidate);
+  if (cached && nowMs - cached.at < LANE_EXISTS_CACHE_TTL_MS) return cached.exists;
+  const exists = fs.existsSync(candidate);
+  laneExistsCache.delete(candidate);
+  laneExistsCache.set(candidate, { exists, at: nowMs });
+  if (laneExistsCache.size > LANE_EXISTS_CACHE_MAX) {
+    const oldest = laneExistsCache.keys().next().value;
+    if (oldest !== undefined) laneExistsCache.delete(oldest);
+  }
+  return exists;
+}
+
 // A lane is renderable only if its worktree still exists on disk — mirrors the
 // desktop's recentProjectSummary.ts (its `countedLane` + `laneExistsOnDisk`
 // pair) so the roster never advertises lanes whose worktree was deleted out
 // from under ADE.
-function laneExistsOnDisk(row: LaneRow, projectRoot: string): boolean {
+function laneExistsOnDisk(row: LaneRow, projectRoot: string, nowMs: number): boolean {
   if ((row.lane_type ?? "").trim() === "primary") {
-    return fs.existsSync(projectRoot);
+    const normalizedRoot = normalizePath(projectRoot);
+    return normalizedRoot ? pathExistsCached(normalizedRoot, nowMs) : false;
   }
   const candidate = normalizePath(row.worktree_path) ?? normalizePath(row.attached_root_path);
-  return candidate ? fs.existsSync(candidate) : false;
+  return candidate ? pathExistsCached(candidate, nowMs) : false;
 }
 
 /**
@@ -629,18 +659,54 @@ const positiveInteger = (value: unknown): number | null =>
  * stamp. A wall clock stepped back drops every entry.
  */
 const SIDECAR_SETTLE_MS = 2_000;
+const SIDECAR_DIR_SETTLE_MS = 500;
 const SIDECAR_CACHE_MAX = 5_000;
+const SIDECAR_DIR_CACHE_MAX_AGE_MS = 15_000;
+const SIDECAR_DIR_CACHE_MAX = 256;
 const sidecarCache = new Map<string, { stamp: string; sidecar: Sidecar }>();
+/**
+ * Per-project sidecar map keyed by `chatSessionsDir` stat identity
+ * (`ino:size:mtimeMs:ctimeMs`). When the directory has settled and its stat
+ * identity is unchanged, a booted project rebuild pays 1 `statSync` on the
+ * folder instead of 500–1,000 per-session `statSync` calls.
+ */
+const sidecarDirCache = new Map<string, {
+  identity: string;
+  at: number;
+  bySessionId: Map<string, Sidecar | null>;
+}>();
 let sidecarClockLead: number | null = null;
+
+function syncSidecarClock(wallNow: number): void {
+  const clockLead = wallNow - performance.now();
+  if (sidecarClockLead !== null && clockLead < sidecarClockLead - 500) {
+    sidecarCache.clear();
+    sidecarDirCache.clear();
+    laneExistsCache.clear();
+  }
+  sidecarClockLead = clockLead;
+}
+
+type SidecarFolderStat = {
+  identity: string;
+  settled: boolean;
+};
+
+function readSidecarFolderStat(chatSessionsDir: string, wallNow: number): SidecarFolderStat | null {
+  try {
+    const stat = fs.statSync(chatSessionsDir);
+    const identity = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    const settled = stat.ino !== 0 && Math.max(stat.mtimeMs, stat.ctimeMs) <= wallNow - SIDECAR_DIR_SETTLE_MS;
+    return { identity, settled };
+  } catch {
+    return null;
+  }
+}
 
 // Best-effort read of a chat's persisted sidecar for provider/model/awaiting.
 // A missing or unparsable sidecar leaves those fields null — never throws.
-function readChatSidecar(chatSessionsDir: string, sessionId: string): Sidecar | null {
+function readChatSidecar(chatSessionsDir: string, sessionId: string, wallNow: number): Sidecar | null {
   const filePath = path.join(chatSessionsDir, `${sessionId}.json`);
-  const wallNow = Date.now();
-  const clockLead = wallNow - performance.now();
-  if (sidecarClockLead !== null && clockLead < sidecarClockLead - 500) sidecarCache.clear();
-  sidecarClockLead = clockLead;
   let stat: fs.Stats | null = null;
   try {
     stat = fs.statSync(filePath);
@@ -661,6 +727,52 @@ function readChatSidecar(chatSessionsDir: string, sessionId: string): Sidecar | 
     }
   }
   return sidecar;
+}
+
+function readProjectSidecars(
+  chatSessionsDir: string,
+  folderStat: SidecarFolderStat | null,
+  rows: readonly TerminalSessionRow[],
+  wallNow: number,
+): Map<string, Sidecar | null> {
+  syncSidecarClock(wallNow);
+  if (!folderStat) {
+    sidecarDirCache.delete(chatSessionsDir);
+    return new Map();
+  }
+  const cached = sidecarDirCache.get(chatSessionsDir);
+  if (
+    cached
+    && cached.identity === folderStat.identity
+    && wallNow - cached.at < SIDECAR_DIR_CACHE_MAX_AGE_MS
+  ) {
+    // Only stat any newly-appearing session id not yet recorded in the cached map.
+    for (const row of rows) {
+      if (!cached.bySessionId.has(row.id)) {
+        cached.bySessionId.set(row.id, readChatSidecar(chatSessionsDir, row.id, wallNow));
+      }
+    }
+    return cached.bySessionId;
+  }
+  const bySessionId = new Map<string, Sidecar | null>();
+  for (const row of rows) {
+    bySessionId.set(row.id, readChatSidecar(chatSessionsDir, row.id, wallNow));
+  }
+  if (folderStat.settled) {
+    sidecarDirCache.delete(chatSessionsDir);
+    sidecarDirCache.set(chatSessionsDir, {
+      identity: folderStat.identity,
+      at: wallNow,
+      bySessionId,
+    });
+    if (sidecarDirCache.size > SIDECAR_DIR_CACHE_MAX) {
+      const oldest = sidecarDirCache.keys().next().value;
+      if (oldest !== undefined) sidecarDirCache.delete(oldest);
+    }
+  } else {
+    sidecarDirCache.delete(chatSessionsDir);
+  }
+  return bySessionId;
 }
 
 function parseChatSidecar(filePath: string): Sidecar | null {
@@ -863,7 +975,9 @@ async function buildRosterProject(
   const chatSessionsDir = resolveAdeLayout(record.rootPath).chatSessionsDir;
   // The link is part of the key: a sign-out must drop it from a memoized row.
   const recordKey = rosterRecordKey(record, account);
-  const sidecarFolderIdentity = refused ? null : fileIdentity(chatSessionsDir);
+  const nowMs = Date.now();
+  const sidecarFolderStat = refused ? null : readSidecarFolderStat(chatSessionsDir, nowMs);
+  const sidecarFolderIdentity = sidecarFolderStat?.identity ?? null;
   const memo = unbootedProjectMemo.get(record.projectId);
   if (
     memo
@@ -871,7 +985,7 @@ async function buildRosterProject(
     && memo.disk === disk
     && memo.sidecarFolderIdentity === sidecarFolderIdentity
     && memo.recordKey === recordKey
-    && Date.now() < memo.validUntilMs
+    && nowMs < memo.validUntilMs
   ) {
     return memo.project;
   }
@@ -900,17 +1014,14 @@ async function buildRosterProject(
   }
 
   const visibleLanes = disk.lanes
-    .filter((lane) => laneExistsOnDisk(lane, record.rootPath))
+    .filter((lane) => laneExistsOnDisk(lane, record.rootPath, nowMs))
     .sort(compareLanes);
   const visibleLaneIds = new Set(visibleLanes.map((lane) => lane.id));
 
   const visibleRows = desktopVisibleRosterRows(disk.chats, visibleLaneIds);
-  // Each sidecar is read once and shared by the identity pass and the row pass
-  // below; both run synchronously, so neither can see a different file.
-  const sidecarBySessionId = new Map<string, Sidecar | null>();
-  for (const row of visibleRows) {
-    sidecarBySessionId.set(row.id, readChatSidecar(chatSessionsDir, row.id));
-  }
+  // Each sidecar is read once (or reused from the folder-stat-keyed cache) and
+  // shared by the identity pass and the row pass below.
+  const sidecarBySessionId = readProjectSidecars(chatSessionsDir, sidecarFolderStat, visibleRows, nowMs);
   const identitySessionIds = new Set<string>();
   for (const row of visibleRows) {
     const liveIdentityKey = liveBySessionId.get(row.id)?.identityKey?.trim() || null;

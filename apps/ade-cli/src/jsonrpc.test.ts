@@ -498,4 +498,35 @@ describe("internal error replies", () => {
     expect(response.error.message).toBe("Project root does not exist: /tmp/gone");
     expect(response.error.data).toBeUndefined();
   });
+
+  it("serializes pre-serialized conditionalActionResult responses cleanly without double-stringify", async () => {
+    const { conditionalActionResult } = await import("./conditionalActionResult");
+    const payload = {
+      ok: true,
+      domain: "lanes",
+      action: "list",
+      result: { items: Array.from({ length: 40 }, (_, i) => ({ id: `lane-${i}`, title: "x".repeat(40) })) },
+    };
+    const transport = new MemoryTransport();
+    const stop = startJsonRpcServer(
+      async (req) => conditionalActionResult(payload, (req.params as { ifNoneMatch?: string } | undefined)?.ifNoneMatch),
+      transport,
+      { nonFatal: true },
+    );
+    transport.push({ jsonrpc: "2.0", id: 1, method: "ade/actions/call" });
+    await stop.waitForIdle();
+    const responses = jsonlResponses(transport) as Array<{ id: number; result: { ok: boolean; etag?: string; etagChars?: number; notModified?: boolean; result?: unknown } }>;
+    expect(responses).toHaveLength(1);
+    expect(responses[0]!.result.ok).toBe(true);
+    expect(responses[0]!.result.etag).toBeTypeOf("string");
+    expect(responses[0]!.result.result).toEqual(payload.result);
+
+    // Second request with matching etag returns notModified without result body.
+    transport.push({ jsonrpc: "2.0", id: 2, method: "ade/actions/call", params: { ifNoneMatch: responses[0]!.result.etag } });
+    await stop.waitForIdle();
+    const allResponses = jsonlResponses(transport) as Array<{ id: number; result: { notModified?: boolean; result?: unknown } }>;
+    expect(allResponses[1]!.result.notModified).toBe(true);
+    expect(allResponses[1]!.result.result).toBeUndefined();
+    stop();
+  });
 });

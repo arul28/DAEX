@@ -12,6 +12,42 @@ import type { ChatLaunchService } from "../../../../desktop/src/main/services/ch
 import { isClaudePluginUiOnlyMetaEvent } from "../../../../desktop/src/shared/claudePluginUi";
 import { isCopilotShellAuthOnlyMetaEvent } from "../../../../desktop/src/shared/copilotShellAuth";
 import { isThreadCommentsOnlyMetaEvent } from "../../../../desktop/src/shared/threadComments";
+
+/**
+ * Streaming chat delta events that carry no roster-visible state change.
+ * Active chat subscribers receive live `seq` directly via `chat_event`;
+ * skipping these keeps a streaming turn from firing 1 Hz full machine-wide
+ * roster rebuilds on every token while turn lifecycle events (`user_message`,
+ * `done`, `error`, `status`, approvals/attention, tool-use start/end) and the
+ * safety poll still update Hub promptly.
+ */
+const ROSTER_NON_DIRTYING_CHAT_EVENT_TYPES = new Set<string>([
+  "text",
+  "reasoning",
+  "thinking",
+  "tool_progress",
+  "subagent_progress",
+  "subagent.progress",
+  "mission_progress",
+  "tokens",
+  "context_usage",
+  "usage",
+  "turn_diagnostics",
+  "codex_safety_buffering",
+  "codex_moderation_metadata",
+  "api_retry",
+  "step_boundary",
+  "todo_update",
+  "plan",
+  "file_change",
+  "user_message_reaction",
+  "assistant_message_reaction",
+]);
+
+function shouldMarkRosterDirtyForChatEvent(event: AgentChatEventEnvelope["event"]): boolean {
+  if (isThreadCommentsOnlyMetaEvent(event)) return false;
+  return !ROSTER_NON_DIRTYING_CHAT_EVENT_TYPES.has(event.type);
+}
 import fs from "node:fs";
 import http from "node:http";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
@@ -186,6 +222,7 @@ import {
   type SyncRosterPeerState,
   type SyncRosterProvider,
 } from "./syncRosterFanout";
+import { invalidateLaneExistsCache } from "./rosterBuilder";
 import {
   readChatTranscriptEventsSince,
   readSubscribedTranscriptHistoryPage,
@@ -6697,8 +6734,9 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     }
     // A chat lifecycle event for the host project updates its roster status
     // live (other booted scopes are covered by the safety poll + live overlay).
-    // A comment-list update changes nothing a roster shows.
-    if (!isThreadCommentsOnlyMetaEvent(event.event)) markRosterDirty();
+    // Per-token streaming deltas and comment-list updates change nothing on the
+    // roster.
+    if (shouldMarkRosterDirtyForChatEvent(event.event)) markRosterDirty();
   }
 
   async function pumpChanges(peer: PeerState, pollGeneration: number): Promise<void> {
@@ -7692,7 +7730,10 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         }
         // Create-in-place (possibly into another project) adds a lane/chat row the
         // hub must see; nudge the roster (coalesced, no-op without subscribers).
-        if (ROSTER_DIRTYING_COMMAND_ACTIONS.has(payload.action)) markRosterDirty();
+        if (ROSTER_DIRTYING_COMMAND_ACTIONS.has(payload.action)) {
+          if (payload.action.startsWith("lanes.")) invalidateLaneExistsCache();
+          markRosterDirty();
+        }
         answer({
           commandId,
           ok: true,

@@ -30,7 +30,14 @@ import { isRemoteRuntimeConnectionError, isRuntimeTransportTimeoutError } from "
 /** The first ping's wait. */
 export const LINK_PING_TIMEOUT_MS = 8_000;
 /** The second ping's wait, sent at once after a first ping that got nothing back. */
-const LINK_PING_RETRY_TIMEOUT_MS = 6_000;
+export const LINK_PING_RETRY_TIMEOUT_MS = 6_000;
+/**
+ * Crisp wake / network-switch ping deadlines (matching the brain's 3 s resume
+ * pong deadline): half-open sockets after sleep or Wi-Fi roaming are declared
+ * dead in ~5 s instead of 11–14 s, and run concurrently across all machines.
+ */
+export const WAKE_LINK_PING_TIMEOUT_MS = 3_000;
+export const WAKE_LINK_PING_RETRY_TIMEOUT_MS = 2_000;
 // A call that has waited REMOTE_PENDING_SILENCE_CHECK_MS (8 s, shared/remoteConnectionPhase.ts) on a link
 // where nothing arrived starts the check at once (`RuntimeRpcClient.onQuietWhileWaiting`): a view waiting
 // on a machine that went silent learns it in about 22 s. A link that answers costs one ping per 8 s of
