@@ -513,9 +513,9 @@ final class SpeechDictationService: ObservableObject {
     let reserved = await AssetInventory.reservedLocales
     if !reserved.contains(where: { $0.identifier(.bcp47) == locale.identifier(.bcp47) }) {
       // An app may hold only a few reserved languages. Picking another one in
-      // Settings must not run out of them, so free the oldest first.
-      if reserved.count >= AssetInventory.maximumReservedLocales, let oldest = reserved.first {
-        _ = await AssetInventory.release(reservedLocale: oldest)
+      // Settings must not run out of them, so free one first.
+      if reserved.count >= AssetInventory.maximumReservedLocales, let freed = reserved.first {
+        _ = await AssetInventory.release(reservedLocale: freed)
       }
       try await AssetInventory.reserve(locale: locale)
     }
@@ -606,9 +606,9 @@ enum DictationLanguage {
 
   /// The locale the next recording uses.
   @available(iOS 26.0, *)
-  static func resolvedLocale(choice: String = savedChoice) async -> Locale {
+  static func resolvedLocale() async -> Locale {
     let supported = await SpeechTranscriber.supportedLocales
-    return bestLocale(choice: choice, preferredLanguages: Locale.preferredLanguages, supported: supported)
+    return bestLocale(choice: savedChoice, preferredLanguages: Locale.preferredLanguages, supported: supported)
       ?? Locale(identifier: fallbackIdentifier)
   }
 

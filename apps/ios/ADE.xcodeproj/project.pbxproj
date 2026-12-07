@@ -281,6 +281,8 @@
 		E10000000000000000000047 /* ADEInspectable.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000047 /* ADEInspectable.swift */; };
 		E1000000000000000000002E /* WorkChatComposerAndInputViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000002E /* WorkChatComposerAndInputViews.swift */; };
 		E10000000000000000000F03 /* WorkDrafts.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000F03 /* WorkDrafts.swift */; };
+		E1000000000000000000C002 /* WorkProofMediaCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000C002 /* WorkProofMediaCache.swift */; };
+		E1000000000000000000C001 /* WorkComposerCameraView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000C001 /* WorkComposerCameraView.swift */; };
 		E10000000000000000000F90 /* WorkDraftScheduleSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000F90 /* WorkDraftScheduleSheet.swift */; };
 		7C0FFEE0000000000000A002 /* WorkThreadComments.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE0000000000000A001 /* WorkThreadComments.swift */; };
 		7C0FFEE0000000000000A0B2 /* WorkMessageTextSelection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE0000000000000A0B1 /* WorkMessageTextSelection.swift */; };
@@ -386,6 +388,7 @@
 		A1E700000000000000000004 /* UpdateGateViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1E700000000000000000003 /* UpdateGateViews.swift */; };
 		AC8100000000000000000002 /* ProjectHostRecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC8000000000000000000002 /* ProjectHostRecoveryTests.swift */; };
 		E20000000000000000000051 /* HubComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000051 /* HubComponents.swift */; };
+		E1000000000000000000C003 /* HubResumeSettle.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000C003 /* HubResumeSettle.swift */; };
 		5E77000000000000000B0009 /* HubHeaderRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E77000000000000000A0009 /* HubHeaderRow.swift */; };
 		5E77000000000000000B000A /* HubStatusBand.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E77000000000000000A000A /* HubStatusBand.swift */; };
 		E20000000000000000000054 /* HubActivityState.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000054 /* HubActivityState.swift */; };
@@ -860,6 +863,8 @@
 		D10000000000000000000047 /* ADEInspectable.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ADEInspectable.swift; path = ADE/Debug/ADEInspectorKit/ADEInspectable.swift; sourceTree = "<group>"; };
 		D1000000000000000000002E /* WorkChatComposerAndInputViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkChatComposerAndInputViews.swift; path = ADE/Views/Work/WorkChatComposerAndInputViews.swift; sourceTree = "<group>"; };
 		D10000000000000000000F03 /* WorkDrafts.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkDrafts.swift; path = ADE/Views/Work/WorkDrafts.swift; sourceTree = "<group>"; };
+		D1000000000000000000C002 /* WorkProofMediaCache.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkProofMediaCache.swift; path = ADE/Views/Work/WorkProofMediaCache.swift; sourceTree = "<group>"; };
+		D1000000000000000000C001 /* WorkComposerCameraView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkComposerCameraView.swift; path = ADE/Views/Work/WorkComposerCameraView.swift; sourceTree = "<group>"; };
 		D10000000000000000000F90 /* WorkDraftScheduleSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkDraftScheduleSheet.swift; path = ADE/Views/Work/WorkDraftScheduleSheet.swift; sourceTree = "<group>"; };
 		7C0FFEE0000000000000A001 /* WorkThreadComments.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkThreadComments.swift; path = ADE/Views/Work/WorkThreadComments.swift; sourceTree = "<group>"; };
 		7C0FFEE0000000000000A0B1 /* WorkMessageTextSelection.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkMessageTextSelection.swift; path = ADE/Views/Work/WorkMessageTextSelection.swift; sourceTree = "<group>"; };
@@ -1007,6 +1012,7 @@
 		A1E700000000000000000003 /* UpdateGateViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = UpdateGateViews.swift; path = ADE/Views/Hub/UpdateGateViews.swift; sourceTree = "<group>"; };
 		AC8000000000000000000002 /* ProjectHostRecoveryTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ProjectHostRecoveryTests.swift; path = ADETests/ProjectHostRecoveryTests.swift; sourceTree = "<group>"; };
 		D20000000000000000000051 /* HubComponents.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = HubComponents.swift; path = ADE/Views/Hub/HubComponents.swift; sourceTree = "<group>"; };
+		D1000000000000000000C003 /* HubResumeSettle.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = HubResumeSettle.swift; path = ADE/Views/Hub/HubResumeSettle.swift; sourceTree = "<group>"; };
 		5E77000000000000000A0009 /* HubHeaderRow.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = HubHeaderRow.swift; path = ADE/Views/Hub/HubHeaderRow.swift; sourceTree = "<group>"; };
 		5E77000000000000000A000A /* HubStatusBand.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = HubStatusBand.swift; path = ADE/Views/Hub/HubStatusBand.swift; sourceTree = "<group>"; };
 		D20000000000000000000054 /* HubActivityState.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = HubActivityState.swift; path = ADE/Views/Hub/HubActivityState.swift; sourceTree = "<group>"; };
@@ -1512,6 +1518,7 @@
 				AC8000000000000000000001 /* ProjectHostRecoveryScreen.swift */,
 				A1E700000000000000000003 /* UpdateGateViews.swift */,
 				D20000000000000000000051 /* HubComponents.swift */,
+				D1000000000000000000C003 /* HubResumeSettle.swift */,
 				5E77000000000000000A0009 /* HubHeaderRow.swift */,
 				5E77000000000000000A000A /* HubStatusBand.swift */,
 				D20000000000000000000054 /* HubActivityState.swift */,
@@ -1766,6 +1773,8 @@
 				D1000000000000000000AA03 /* WorkQueuedSteerDetailSheet.swift */,
 				D1000000000000000000002E /* WorkChatComposerAndInputViews.swift */,
 				D10000000000000000000F03 /* WorkDrafts.swift */,
+				D1000000000000000000C002 /* WorkProofMediaCache.swift */,
+				D1000000000000000000C001 /* WorkComposerCameraView.swift */,
 				D10000000000000000000F90 /* WorkDraftScheduleSheet.swift */,
 				7C0FFEE0000000000000A001 /* WorkThreadComments.swift */,
 				7C0FFEE0000000000000A0B1 /* WorkMessageTextSelection.swift */,
@@ -2667,6 +2676,7 @@
 				AC8100000000000000000001 /* ProjectHostRecoveryScreen.swift in Sources */,
 				A1E700000000000000000004 /* UpdateGateViews.swift in Sources */,
 				E20000000000000000000051 /* HubComponents.swift in Sources */,
+				E1000000000000000000C003 /* HubResumeSettle.swift in Sources */,
 				5E77000000000000000B0009 /* HubHeaderRow.swift in Sources */,
 				5E77000000000000000B000A /* HubStatusBand.swift in Sources */,
 				E20000000000000000000054 /* HubActivityState.swift in Sources */,
@@ -2924,6 +2934,8 @@
 				E10000000000000000000047 /* ADEInspectable.swift in Sources */,
 				E1000000000000000000002E /* WorkChatComposerAndInputViews.swift in Sources */,
 				E10000000000000000000F03 /* WorkDrafts.swift in Sources */,
+				E1000000000000000000C002 /* WorkProofMediaCache.swift in Sources */,
+				E1000000000000000000C001 /* WorkComposerCameraView.swift in Sources */,
 				E10000000000000000000F90 /* WorkDraftScheduleSheet.swift in Sources */,
 				7C0FFEE0000000000000A002 /* WorkThreadComments.swift in Sources */,
 				7C0FFEE0000000000000A0B2 /* WorkMessageTextSelection.swift in Sources */,

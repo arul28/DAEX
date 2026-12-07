@@ -697,8 +697,8 @@ private struct WorkProofVideoPage: View {
 
 /// One tap saves the proof video to the photo library: Save, Saving…, Saved,
 /// or what went wrong (tap again to retry). Asks for add-only access, so
-/// DAEX can put videos in the library but never read it. A video the phone
-/// streams from a link is downloaded once into the proof media cache first.
+/// DAEX can put videos in the library but never read it. The file comes from
+/// `WorkProofMediaCache.localVideo`.
 private struct WorkProofSaveToPhotosPill: View {
   let url: URL
   let artifact: ComputerUseArtifactSummary
@@ -782,42 +782,18 @@ private struct WorkProofSaveToPhotosPill: View {
           ADEHaptics.error()
           return
         }
-        let file = try await localFile()
+        let file = try await WorkProofMediaCache.localVideo(for: url, artifactId: artifact.id)
         try await PHPhotoLibrary.shared().performChanges {
           _ = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: file)
         }
         phase = .saved
         ADEHaptics.success()
       } catch {
+        CrashReporting.capture(error, context: ["area": "proof_save_to_photos"])
         phase = .failed
         ADEHaptics.error()
       }
     }
-  }
-
-  /// The video as a file on the phone: the loaded one, the cached copy, or a
-  /// download into the cache for a video the phone streams.
-  private func localFile() async throws -> URL {
-    if url.isFileURL { return url }
-    let fileExtension = url.pathExtension.isEmpty ? "mp4" : url.pathExtension
-    if let cached = WorkProofMediaCache.cachedFile(
-      artifactId: artifact.id,
-      revision: url.absoluteString,
-      fileExtension: fileExtension
-    ) {
-      return cached
-    }
-    let (downloaded, response) = try await URLSession.shared.download(from: url)
-    if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-      try? FileManager.default.removeItem(at: downloaded)
-      throw URLError(.badServerResponse)
-    }
-    return WorkProofMediaCache.store(
-      downloaded,
-      artifactId: artifact.id,
-      revision: url.absoluteString,
-      fileExtension: fileExtension
-    )
   }
 }
 

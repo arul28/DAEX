@@ -439,9 +439,11 @@ private enum SettingsChatTopic: CaseIterable {
 /// languages (`DictationLanguage`); the list is every language the on-device
 /// transcriber knows. Saved on this phone.
 struct SettingsDictationSection: View {
+  #if DEBUG
   /// Fixture languages for the preview screen; the simulator's transcriber
   /// supports none.
   var previewLanguages: [Locale]?
+  #endif
   @AppStorage(DictationLanguage.storageKey) private var choice = ""
   @State private var languages: [Locale] = []
   @State private var automatic: Locale?
@@ -487,14 +489,10 @@ struct SettingsDictationSection: View {
   }
 
   private func load() async {
-    let supported: [Locale]
-    if let previewLanguages {
-      supported = previewLanguages
-    } else if #available(iOS 26.0, *) {
-      supported = await SpeechTranscriber.supportedLocales
-    } else {
-      return
-    }
+    var supported = await SpeechTranscriber.supportedLocales
+    #if DEBUG
+    if let previewLanguages { supported = previewLanguages }
+    #endif
     languages = supported.sorted {
       DictationLanguage.displayName($0).localizedCaseInsensitiveCompare(DictationLanguage.displayName($1)) == .orderedAscending
     }

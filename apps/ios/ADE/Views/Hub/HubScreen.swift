@@ -1314,6 +1314,12 @@ struct HubScreen: View {
     return hubMergedRoster(remote: remoteRoster, local: activeRoster)
   }
 
+  /// The computers whose work the Hub lists: the connected set and the open
+  /// project's, and every DAEX Cloud computer.
+  private var hubListedMachines: [MachineFleet.Machine] {
+    machineFleet.machines.filter { $0.isWanted || $0.isCloud }
+  }
+
   /// Coming back with two or more computers opens the settle window; its end
   /// publishes whatever the reconnects changed in one update.
   private func handleScenePhaseForResumeSettle(_ phase: ScenePhase) {
@@ -1323,8 +1329,7 @@ struct HubScreen: View {
     case .active:
       guard wasInBackground else { return }
       wasInBackground = false
-      let computers = machineFleet.machines.filter { $0.isWanted || $0.isCloud }.count
-      guard computers >= 2 else { return }
+      guard HubResumeSettle.applies(computerCount: hubListedMachines.count) else { return }
       resumeSettle.begin()
       resumeSettleTask?.cancel()
       resumeSettleTask = Task { @MainActor in
@@ -1381,7 +1386,7 @@ struct HubScreen: View {
       // An asleep ADE Cloud computer lists its saved work too, also when this
       // phone never connected to it, when no other computer is connected, and
       // when it was paired for a project that is no longer open.
-      machines: (machineFleet.machines.filter { $0.isWanted || $0.isCloud } + machineFleet.restingCloudMachines)
+      machines: (hubListedMachines + machineFleet.restingCloudMachines)
         .map(hubMachineWithListedWork),
       resolver: resolver,
       focusedMachineKey: syncService.focusedMachineKey
@@ -1479,27 +1484,30 @@ struct HubScreen: View {
         return false
       }
     }
-    if join != accountJoin { accountJoin = join }
     let sections = hubLocalSections(local, merge: merge)
     // Right after the app comes back, computers reconnecting one by one would
-    // each re-sort the rows; hold the rows until the window ends, unless a chat
-    // newly needs the person.
+    // each re-sort the rows; the cards, and what taps and selection resolve
+    // them through, wait until the window ends, unless a chat newly needs the
+    // person (`HubResumeSettle`).
     let holdsRows = resumeSettle.holds(
       shown: hubProjectPresentations + duplicatePresentations + localSections.flatMap(\.presentations),
       next: nextPresentations + duplicates + sections.flatMap(\.presentations)
     )
-    if !holdsRows, duplicates != duplicatePresentations { duplicatePresentations = duplicates }
+    if !holdsRows {
+      if join != accountJoin { accountJoin = join }
+      if accountOnly != accountOnlyProjects { accountOnlyProjects = accountOnly }
+      if duplicates != duplicatePresentations { duplicatePresentations = duplicates }
+      if sections != localSections { localSections = sections }
+      // A ticked card that left the list is no longer selected.
+      let selectable = Set(nextPresentations.map(\.project.id) + sections.flatMap { $0.presentations.map(\.project.id) })
+      if !selectedIds.isSubset(of: selectable) { selectedIds.formIntersection(selectable) }
+    }
     hiddenMatched.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     if hiddenMatched != hiddenEntries { hiddenEntries = hiddenMatched }
-    if !holdsRows, sections != localSections { localSections = sections }
-    // A ticked card that left the list is no longer selected.
-    let selectable = Set(nextPresentations.map(\.project.id) + sections.flatMap { $0.presentations.map(\.project.id) })
-    if !selectedIds.isSubset(of: selectable) { selectedIds.formIntersection(selectable) }
     let byId = accountProjects.governsHub
       ? Dictionary(accountProjects.liveProjects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
       : [:]
     if byId != accountProjectById { accountProjectById = byId }
-    if accountOnly != accountOnlyProjects { accountOnlyProjects = accountOnly }
     // A project merged into another on the account keeps its place as the
     // project it became.
     if let redirected = hubRedirectedOrder(projectOrder, through: accountProjects.mergedTargets) {

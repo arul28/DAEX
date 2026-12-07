@@ -1298,13 +1298,16 @@ extension WorkSessionDestinationView {
     let videoURL = workArtifactVideoTempURL(artifactId: artifact.id, fileExtension: videoExtension)
     /// A finished download goes into the proof media cache, so the next open
     /// of this chat (and Save and Share) does not fetch it again.
+    let videoRevision = WorkProofMediaCache.revision(of: artifact)
     func cachedVideo(_ downloaded: URL) -> URL {
-      WorkProofMediaCache.store(downloaded, artifactId: artifact.id, revision: artifact.uri, fileExtension: videoExtension)
+      WorkProofMediaCache.store(downloaded, artifactId: artifact.id, revision: videoRevision, fileExtension: videoExtension)
     }
 
+    // Already downloaded once: shown at once, even a video over the eager
+    // size a row would otherwise wait on Play for.
     if isVideo, let cached = WorkProofMediaCache.cachedFile(
       artifactId: artifact.id,
-      revision: artifact.uri,
+      revision: videoRevision,
       fileExtension: videoExtension
     ) {
       publish(.video(cached))
