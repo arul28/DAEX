@@ -81,6 +81,10 @@ export type RosterLiveSession = {
   status: "active" | "idle" | "ended";
   /** The main chat's side chat (`shared/sideChat.ts`); the side chat itself is never a roster row. */
   sideChatSessionId?: string | null;
+  /** How far that side chat is behind the main chat. */
+  sideChatTurnsBehind?: number;
+  /** That side chat is answering now. */
+  sideChatAnswering?: boolean;
   awaitingInput?: boolean;
   provider?: string | null;
   model?: string | null;
@@ -592,6 +596,7 @@ type Sidecar = {
   sideChatParentSessionId?: string | null;
   /** Set on a main chat that has a side chat. */
   sideChatSessionId?: string | null;
+  sideChatTurnsBehind?: number | null;
   /** Persisted chat log freshness (chatLogV2): sequence high-water + generation. */
   eventSequence?: number | null;
   historyGeneration?: number | null;
@@ -784,6 +789,7 @@ function parseChatSidecar(filePath: string): Sidecar | null {
       identityKey: typeof parsed.identityKey === "string" ? parsed.identityKey.trim() || null : null,
       sideChatParentSessionId: typeof parsed.sideChatParentSessionId === "string" ? parsed.sideChatParentSessionId.trim() || null : null,
       sideChatSessionId: typeof parsed.sideChatSessionId === "string" ? parsed.sideChatSessionId.trim() || null : null,
+      sideChatTurnsBehind: positiveInteger(parsed.sideChatTurnsBehind),
       eventSequence: positiveInteger(parsed.eventSequence),
       historyGeneration: positiveInteger(parsed.historyGeneration),
       spawnKind: rosterSpawnKind(parsed.spawnKind),
@@ -1145,6 +1151,9 @@ async function buildRosterProject(
       };
     }
     const sideChatSessionId = live ? live.sideChatSessionId : sidecar?.sideChatSessionId;
+    const knownTurnsBehind = live ? live.sideChatTurnsBehind : sidecar?.sideChatTurnsBehind;
+    const sideChatTurnsBehind = sideChatSessionId ? knownTurnsBehind ?? 0 : 0;
+    const sideChatAnswering = Boolean(sideChatSessionId && live?.sideChatAnswering);
     // Spawn lineage: the live summary first (a demote or promote updates it
     // before the sidecar is rewritten), then the chat's sidecar, then a tracked
     // CLI row's resume metadata. Sent only when known, so peers and plain chats
@@ -1175,6 +1184,8 @@ async function buildRosterProject(
       status,
       ...(identityKey ? { identityKey } : {}),
       ...(sideChatSessionId ? { sideChatSessionId } : {}),
+      ...(sideChatTurnsBehind > 0 ? { sideChatTurnsBehind } : {}),
+      ...(sideChatAnswering ? { sideChatAnswering: true } : {}),
       ...(awaitingInput ? { awaitingInput: true } : {}),
       ...(row.pinned ? { pinned: true } : {}),
       lastActivityAt,

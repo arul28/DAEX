@@ -14,6 +14,7 @@ import { buildProviderLoginsDomainService } from "../../../../desktop/src/main/s
 import { PROVIDER_LOGIN_ACCOUNT_WRITES } from "../../../../desktop/src/shared/types/providerLogins";
 import { parseGitHubIssueCreateInput, parseGitHubIssueUpdate } from "../../../../desktop/src/shared/laneGitHubIssue";
 import { parseLaneLinearIssueValue } from "../../../../desktop/src/shared/laneLinearIssue";
+import { isSideChatReuse } from "../../../../desktop/src/shared/sideChat";
 import { COPILOT_AUTO_TIER_INPUT_VALUES, normalizeCopilotAutoTier } from "../../../../desktop/src/shared/copilotAutoTier";
 import { pickKeptLaneRestoreArgs } from "../../../../desktop/src/shared/cloudKeptLaneRestore";
 import { cloudDomainEnabled } from "../../../../desktop/src/shared/adeCloud";
@@ -1644,9 +1645,15 @@ function parseAgentChatHandoffArgs(value: Record<string, unknown>): AgentChatHan
 }
 
 function parseStartSideChatArgs(value: Record<string, unknown>): AgentChatStartSideChatArgs {
+  const reuse = isSideChatReuse(value.reuse) ? value.reuse : null;
+  const modelId = typeof value.modelId === "string" ? value.modelId.trim() : "";
+  const expected = typeof value.expectedSideSessionId === "string" ? value.expectedSideSessionId.trim() : "";
   return {
     sessionId: requireString(value.sessionId, "chat.startSideChat requires sessionId."),
     text: typeof value.text === "string" ? value.text : "",
+    ...(reuse ? { reuse } : {}),
+    ...(modelId ? { modelId } : {}),
+    ...(expected ? { expectedSideSessionId: expected } : {}),
   };
 }
 

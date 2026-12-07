@@ -3127,6 +3127,10 @@ export type AgentChatEvent =
       orchestrationParentSessionId?: string | null;
       /** This chat's side chat opened (its id) or ended (null). See `shared/sideChat.ts`. */
       sideChatSessionId?: string | null;
+      /** How far this chat's side chat is behind it (`SpawnLineageSessionFields.sideChatTurnsBehind`). */
+      sideChatTurnsBehind?: number;
+      /** This chat's side chat started (true) or stopped (false) answering. */
+      sideChatAnswering?: boolean;
       /**
        * The chat's full list of pending thread comments, sent after every
        * change. Absent means this patch is about something else.
@@ -3519,6 +3523,12 @@ export type SpawnLineageSessionFields = {
   sideChatParentSessionId?: string;
   /** Set on a main chat while it has a side chat: that side chat's id. */
   sideChatSessionId?: string;
+  /**
+   * Set on a main chat while it has a side chat: how many of the main chat's
+   * turns finished after the side chat's fork, which the side chat does not
+   * know. Absent or 0 means it is current.
+   */
+  sideChatTurnsBehind?: number;
 };
 export type AgentChatIdentityKey = "cto";
 export type AgentChatSurface = "work" | "automation" | "personal";
@@ -4208,6 +4218,16 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
    * `asyncQuestions` entry the host rehydrates from.
    */
   asyncQuestion?: boolean;
+  /**
+   * Live-only, on a main chat: its side chat is answering now. Never
+   * persisted; drives the spinner on the side-chat mark.
+   */
+  sideChatAnswering?: boolean;
+  /**
+   * Live-only, on a side chat: it answers through the main chat's own session
+   * (Copilot opened mid-turn), so it cannot pick another model.
+   */
+  sideChatAsksMain?: boolean;
   /** Earliest armed, unpaused schedule for this chat. */
   nextWakeAt: string | null;
   /**
@@ -5589,13 +5609,35 @@ export type AgentChatHandoffResult = {
 };
 
 /**
+ * What to do when the main chat already has a side chat. `continue` (the
+ * default, and what older clients get) uses it as it is. `fresh` ends it and
+ * forks the main chat again from its latest finished turn. `ask` continues a
+ * side chat that is current, and sends nothing to one that is behind, so the
+ * caller can ask the person which they want (`needsChoice`).
+ */
+export type AgentChatSideChatReuse = "ask" | "continue" | "fresh";
+
+/**
  * Open the chat's side chat with a first message, or send the message to the
  * side chat it already has (a chat has at most one). See `shared/sideChat.ts`.
  */
+
 export type AgentChatStartSideChatArgs = {
   /** The main chat. */
   sessionId: string;
   text: string;
+  reuse?: AgentChatSideChatReuse;
+  /**
+   * The side chat's model, from the main chat's provider. A new side chat
+   * starts on it; an existing one switches to it before `text` is sent.
+   * Absent: a new side chat takes the main chat's model.
+   */
+  modelId?: string | null;
+  /**
+   * With `reuse: "fresh"`: the side chat the caller means to replace. When the
+   * main chat now has a different one, nothing is ended and the call fails.
+   */
+  expectedSideSessionId?: string | null;
   /** Who made the call; see `AgentChatRuntimeActor`. Stamped by the RPC server only. */
   runtimeActor?: AgentChatRuntimeActor;
 };
@@ -5605,6 +5647,15 @@ export type AgentChatStartSideChatResult = {
   session: AgentChatSession;
   /** False when the message went to the side chat the main chat already had. */
   created: boolean;
+  /** How many of the main chat's turns finished after this side chat's fork. */
+  turnsBehind: number;
+  /**
+   * `reuse: "ask"` found a side chat that is behind: nothing was sent. Call
+   * again with `continue` or `fresh`.
+   */
+  needsChoice?: boolean;
+  /** The side chat a `fresh` start ended, when it ended one. */
+  endedSessionId?: string | null;
 };
 
 /** End a side chat for good. Either the side chat's id or its main chat's id. */

@@ -18,6 +18,7 @@ import type { AccountRollupFetcher } from "../../desktop/src/main/services/usage
 import type { AccountResetCreditSpender } from "../../desktop/src/main/services/usage/accountUsageLiveRefresh";
 import { DELETED_LANE_KEEP_DAYS } from "../../desktop/src/shared/laneCleanup";
 import { normalizeLaneCreator } from "../../desktop/src/shared/laneCreator";
+import { sideChatBehindLabel } from "../../desktop/src/shared/sideChat";
 import { COPILOT_AUTO_TIER_INPUT_VALUES, normalizeCopilotAutoTier } from "../../desktop/src/shared/copilotAutoTier";
 import { stripAnsiWithOptions } from "../../desktop/src/shared/ansiStrip";
 import {
@@ -3480,6 +3481,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     Fork from an earlier finished turn; later turns are left out
     $ daex chat side <session> "Why did we pick Redis?"
                                                     Ask the chat's read-only side chat (opens it if needed)
+    $ daex chat side <session> --fresh "…"           Start a fresh side chat from the latest turn (ends the old one)
+    $ daex chat side <session> --model <model> "…"   Use another model of the main chat's provider
     $ daex chat side <session> --end                 End the chat's side chat for good
     $ daex chat rewind-files <session> --message <user-message-id> --dry-run
                                                     Preview or apply file/context rewind
@@ -14561,6 +14564,12 @@ function buildChatPlan(args: string[]): CliPlan {
         steps: [actionStep("result", "chat", "endSideChat", { sessionId: requireSession() })],
       };
     }
+    // A side chat behind its main chat is continued unless --fresh asks
+    // for a new fork from the latest turn (which ends the old one).
+    const fresh = readFlag(args, ["--fresh"]);
+    const keep = readFlag(args, ["--continue"]);
+    if (fresh && keep) throw new CliUsageError("Pass --fresh or --continue, not both.");
+    const sideModelId = readValue(args, ["--model", "--model-id"]);
     const sideText = requireValue(
       readChatTextFile(args, ["--text-file"], ["--text", "--message"])
         ?? readValue(args, ["--text", "--message"]) ?? args.join(" "),
@@ -14569,7 +14578,12 @@ function buildChatPlan(args: string[]): CliPlan {
     return {
       kind: "execute",
       label: "chat side",
-      steps: [actionStep("result", "chat", "startSideChat", { sessionId: requireSession(), text: sideText })],
+      steps: [actionStep("result", "chat", "startSideChat", {
+        sessionId: requireSession(),
+        text: sideText,
+        reuse: fresh ? "fresh" : "continue",
+        ...(sideModelId ? { modelId: sideModelId } : {}),
+      })],
     };
   }
   if (sub === "steer") {
@@ -45352,6 +45366,15 @@ function summarizeExecution(args: {
     const events = unwrapActionEnvelope(values.result);
     if (events == null) chatMissedHere = true;
     return events;
+  }
+
+  if (plan.label === "chat side") {
+    const raw = unwrapActionEnvelope(values.result);
+    if (!isRecord(raw)) return raw;
+    const behind = raw.created ? null : sideChatBehindLabel(typeof raw.turnsBehind === "number" ? raw.turnsBehind : 0);
+    return behind
+      ? { ...raw, note: `The side chat is ${behind} the main chat; pass --fresh to start from the latest turn.` }
+      : raw;
   }
 
   if (plan.label === "chat send" || plan.label === "chat steer" || plan.label === "chat message") {

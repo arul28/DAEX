@@ -3,7 +3,7 @@ import { isClaudePluginUiOnlyMetaEvent } from "../../shared/claudePluginUi";
 import { isCopilotShellAuthOnlyMetaEvent } from "../../shared/copilotShellAuth";
 import { isThreadCommentsOnlyMetaEvent } from "../../shared/threadComments";
 import { isPrWatchChangedOnlyMetaEvent } from "../../shared/prWatch";
-import { isSessionModelOnlyMetaEvent } from "../../shared/sessionMetaEvents";
+import { isSessionModelOnlyMetaEvent, isSideChatStatusOnlyMetaEvent } from "../../shared/sessionMetaEvents";
 import { invalidateAgentChatSessionListCache } from "./agentChatSessionListCache";
 import { invalidateSessionListCache } from "./sessionListCache";
 
@@ -107,6 +107,7 @@ export function getChatSessionLocalTouchTimestampForEvent(
         || isCopilotShellAuthOnlyMetaEvent(envelope.event)
         || isPrWatchChangedOnlyMetaEvent(envelope.event)
         || isSessionModelOnlyMetaEvent(envelope.event)
+        || isSideChatStatusOnlyMetaEvent(envelope.event)
         ? null
         : envelope.timestamp;
     case "approval_request":
@@ -134,6 +135,7 @@ export function shouldRefreshSessionListForChatEvent(envelope: AgentChatEventEnv
   return isPrWatchChangedOnlyMetaEvent(envelope.event)
     || isBackgroundTaskEdgeEvent(envelope.event)
     || isSessionModelOnlyMetaEvent(envelope.event)
+    || isSideChatStatusOnlyMetaEvent(envelope.event)
     || getChatSessionLocalTouchTimestampForEvent(envelope) != null;
 }
 

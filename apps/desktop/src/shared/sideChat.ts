@@ -4,7 +4,10 @@
  * A side chat is a read-only fork of a chat, opened beside it for a quick
  * question or a discussion. It knows the main chat's conversation (the provider
  * history is forked), but its own view starts blank. It runs on the main chat's
- * machine, in the same lane and folder, and a chat has at most one.
+ * machine, in the same lane and folder, on any model of the main chat's
+ * provider, and a chat has at most one. The main chat counts its turns that
+ * finished after the fork (`sideChatTurnsBehind`), so a client can offer to
+ * start a fresh side chat instead of continuing a stale one.
  *
  * It never edits. When the user asks it to, it sends a message to its main
  * chat, and to nothing else: it writes the message inside a
@@ -79,6 +82,43 @@ export const SIDE_CHAT_WAIT_FOR_TURN_MESSAGE =
 
 export const SIDE_CHAT_READ_ONLY_MESSAGE =
   "Side chats are read-only. Ask the main chat to make changes, or ask the side chat to send it a message.";
+
+export const SIDE_CHAT_SAME_PROVIDER_MESSAGE =
+  "A side chat stays on its main chat's provider. Pick one of that provider's models.";
+
+/** A Custom provider (a harness preset) names its own model, so a side chat on one keeps it. */
+export const SIDE_CHAT_PRESET_MODEL_MESSAGE =
+  "This side chat runs on its main chat's Custom provider, which picks the model.";
+
+/** Copilot's quick-question side chat (opened mid-turn) asks the main chat's own session. */
+export const SIDE_CHAT_MAIN_MODEL_ONLY_MESSAGE =
+  "This side chat uses the main chat's model: it was opened while the main chat was working.";
+
+const SIDE_CHAT_REUSE_VALUES = ["ask", "continue", "fresh"] as const;
+
+/** A `reuse` value `chat.startSideChat` takes (`AgentChatSideChatReuse`). */
+export function isSideChatReuse(value: unknown): value is (typeof SIDE_CHAT_REUSE_VALUES)[number] {
+  return typeof value === "string" && (SIDE_CHAT_REUSE_VALUES as readonly string[]).includes(value);
+}
+
+/**
+ * What a main chat's Side chat entry says of its side chat: an offer before
+ * one exists, then whether it is answering and how far behind it is. iOS
+ * mirrors it (`workSideChatMenuStatus`).
+ */
+export function sideChatMenuStatus(args: { exists: boolean; answering: boolean; turnsBehind: number }): string {
+  if (!args.exists) return "Ask a quick question";
+  const behind = sideChatBehindLabel(args.turnsBehind);
+  if (args.answering) return behind ? `Answering · ${behind}` : "Answering";
+  return behind ?? "Open";
+}
+
+/** "3 turns behind", or null when the side chat is current. iOS mirrors it. */
+export function sideChatBehindLabel(turnsBehind: number | null | undefined): string | null {
+  const count = typeof turnsBehind === "number" && Number.isFinite(turnsBehind) ? Math.floor(turnsBehind) : 0;
+  if (count <= 0) return null;
+  return count === 1 ? "1 turn behind" : `${count} turns behind`;
+}
 
 /**
  * `/side <prompt>` from a composer. Returns the prompt (empty for a bare

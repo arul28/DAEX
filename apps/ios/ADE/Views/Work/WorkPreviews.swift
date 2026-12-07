@@ -1850,6 +1850,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   case sideChat = "side-chat"
   /// The same main chat with the panel down: the chip and the label.
   case sideChatMain = "side-chat-main"
+  /// The panel holding a question for a side chat that is behind its main
+  /// chat: Start fresh from latest, or Continue.
+  case sideChatChoice = "side-chat-choice"
   /// A chat ADE continued after a restart: one restart line with its time;
   /// no "Woke at" line and no resume message. A later ordinary wake keeps
   /// its look. Read through the saved-transcript parser. See
@@ -2309,6 +2312,11 @@ struct ADEPreviewScreenHost: View {
       WorkSideChatPreviewHost(panelPresented: true)
     case .sideChatMain:
       WorkSideChatPreviewHost(panelPresented: false)
+    case .sideChatChoice:
+      WorkSideChatPreviewHost(
+        panelPresented: true,
+        panelState: .choice(sideSessionId: "preview-side-chat", prompt: "Why did we pick Redis over Postgres?", turnsBehind: 3)
+      )
     case .chatRestart:
       NavigationStack {
         workPreviewChatSessionView(transcript: WorkRestartResumePreviewData.savedTranscript)
@@ -3711,6 +3719,7 @@ struct WorkChatInfoPreviewHost: View {
 /// side-chat panel slid up over it with a sent and a still-sending block.
 private struct WorkSideChatPreviewHost: View {
   @State var panelPresented: Bool
+  var panelState: WorkSideChatPanelState = .open(sideSessionId: "preview-side-chat", created: nil)
 
   var body: some View {
     NavigationStack {
@@ -3723,7 +3732,7 @@ private struct WorkSideChatPreviewHost: View {
     .environmentObject(WorkPreviewData.dictationController)
     .sheet(isPresented: $panelPresented) {
       WorkSideChatPanel(
-        state: .open(sideSessionId: "preview-side-chat", created: nil),
+        state: panelState,
         mainSessionId: WorkPreviewData.chatSummary.sessionId,
         mainSession: WorkPreviewData.terminalSession,
         mainSummary: WorkPreviewData.chatSummary,
@@ -3731,6 +3740,8 @@ private struct WorkSideChatPreviewHost: View {
         lanes: [WorkPreviewData.lane],
         isLive: true,
         onEnd: {},
+        onChoose: { _ in },
+        onCancelChoice: {},
         previewContent: AnyView(
           workPreviewChatSessionView(
             transcript: WorkSideChatPreviewData.sideTranscript,

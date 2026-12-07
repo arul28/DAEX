@@ -292,6 +292,14 @@ and `manual` from a terminal, one an hour per mode. Never the scout, its name,
 project or model, the question, the asker or the machine. At most 49 a day per
 installation, under the existing `ade_feature_used` budget.
 
+**Side chats.** `ade_feature_used` with `feature: "chat"`, `action:
+"side_chat"` (`captureChatSideChatAnalytics`, from `sideChatService.ts`):
+`outcome` `started` (opened), `delivered` or `failed` (a message it sent to its
+main chat), and for one behind its main chat `refreshed` (started fresh) or
+`continued` (kept). The coarse provider slug only, never the question, reply,
+message or model. A ten-minute dedupe per chat and outcome keeps it to a few a
+day per installation, under the existing `ade_feature_used` budget.
+
 **Fallback chains.** A chat's fallback chain saved or cleared is
 `ade_feature_used` with `feature: "chat"`, `action: "fallback_chain_set"` and
 `outcome` `enabled` or `disabled`; a usage limit moving a chat down its chain is

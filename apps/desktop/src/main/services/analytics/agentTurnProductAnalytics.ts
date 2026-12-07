@@ -122,12 +122,14 @@ export function captureChatHandoffReplayAnalytics(args: {
 }
 
 /** What became of a side chat step; see `side_chat` in the policy. */
-export type ChatSideChatOutcome = "started" | "delivered" | "failed";
+export type ChatSideChatOutcome = "started" | "delivered" | "failed" | "refreshed" | "continued";
 
 /**
  * One coarse fact per side chat step: opened, or a message it sent to its main
- * chat delivered or lost. The product question is whether people use side
- * chats and whether "send this to the agent" works. `provider` is the coarse
+ * chat delivered or lost, or, for a side chat behind its main chat, started
+ * fresh (`refreshed`) or kept (`continued`). The product questions are whether
+ * people use side chats, whether "send this to the agent" works, and whether
+ * a stale side chat is worth keeping. `provider` is the coarse
  * slug. Deduped per chat and outcome with a ten-minute minimum interval: a
  * side chat is opened once and sends only when the user asks, so realistic
  * volume is a few events per installation per day.

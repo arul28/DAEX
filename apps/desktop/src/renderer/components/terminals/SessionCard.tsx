@@ -1483,7 +1483,12 @@ function SessionCardInner({
         disabled={Boolean(disabledReason) || readOnly}
         size={11}
       />
-      <SideChatBadge mainSessionId={session.id} rowSideChatSessionId={session.sideChatSessionId ?? null} size={11} />
+      <SideChatBadge
+        mainSessionId={session.id}
+        rowSideChatSessionId={session.sideChatSessionId ?? null}
+        rowStatus={{ answering: session.sideChatAnswering, turnsBehind: session.sideChatTurnsBehind }}
+        size={11}
+      />
     </>
   );
   const gridIndicator = gridBadge ? (

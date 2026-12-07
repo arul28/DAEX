@@ -443,12 +443,13 @@ import { requestChatActionsPane, takeChatActionsPaneRequest } from "./chatAction
 import { SessionToolUseMarks } from "../terminals/SessionToolUseMarks";
 import { chatToolUseTurn } from "../../../shared/sessionToolUse";
 import { sessionToolUseOf } from "../../../shared/chatRemoteWork";
-import { SideChatHeaderButton } from "./SideChatBadge";
+import { SideChatDrawerRow, SideChatHeaderButton } from "./SideChatBadge";
 import {
   noteSideChat,
-  noteSideChatStartFailed,
-  noteSideChatStarting,
+  noteSideChatStatus,
+  requestSideChat,
   resolveSideChatView,
+  sideChatStatusNow,
 } from "./sideChatState";
 import { parseSideSlashCommand, sideChatUnavailableReason } from "../../../shared/sideChat";
 import { hasAttachedTerminalShell, useAttachedTerminalShells } from "../terminals/useAttachedTerminalShells";
@@ -9614,8 +9615,16 @@ export function AgentChatPane({
   // Rebuilt whenever the transcript grows (`selectedEvents.length` is a dep), so
   // the identity is held while the ids themselves hold: the composer is memoized
   // and a fresh array on every streamed event would re-render it for nothing.
+  const modelProviderLock = selectedSession?.sideChatParentSessionId ? selectedSession.provider : null;
   const effectiveAvailableModelIds = useStableIdentity(useMemo(() => {
-    const sourceAvailableModelIds = availableModelIdsOverride ?? availableModelIds;
+    // A side chat stays on its main chat's provider: offer only its models. A
+    // dynamic id the registry does not know is the provider's when named for it.
+    const inLockedProvider = (id: string): boolean => {
+      const descriptor = getModelById(id);
+      return descriptor ? resolveProviderGroupForModel(descriptor) === modelProviderLock : id.startsWith(`${modelProviderLock}/`);
+    };
+    const unlockedModelIds = availableModelIdsOverride ?? availableModelIds;
+    const sourceAvailableModelIds = modelProviderLock ? unlockedModelIds.filter(inLockedProvider) : unlockedModelIds;
     const base = filterChatModelIdsForSession({
       availableModelIds: sourceAvailableModelIds,
       activeSessionModelId: selectedSessionModelId,
@@ -9624,12 +9633,12 @@ export function AgentChatPane({
     });
     if (modelSelectionConstrained) return filterCursorModelIdsForDraftKind(base, workDraftKind, modelCatalogScopeKey);
     // Union in the runtime catalog's dynamic ids (ollama, LM Studio, opencode, cursor).
-    const runtimeIds = runtimeCatalogModelIds(modelCatalogScopeKey);
+    const runtimeIds = runtimeCatalogModelIds(modelCatalogScopeKey).filter((id) => !modelProviderLock || inLockedProvider(id));
     if (!runtimeIds.length) return filterCursorModelIdsForDraftKind(base, workDraftKind, modelCatalogScopeKey);
     const merged = new Set(base);
     for (const id of runtimeIds) merged.add(id);
     return filterCursorModelIdsForDraftKind([...merged], workDraftKind, modelCatalogScopeKey);
-  }, [availableModelIds, availableModelIdsOverride, modelCatalogScopeKey, modelSelectionConstrained, selectedSessionModelId, selectedEvents.length, runtimeCatalogVersion, workDraftKind]), sameKeyList);
+  }, [availableModelIds, availableModelIdsOverride, modelCatalogScopeKey, modelProviderLock, modelSelectionConstrained, selectedSessionModelId, selectedEvents.length, runtimeCatalogVersion, workDraftKind]), sameKeyList);
   const modelPickerProviderAuthStatus = useMemo(
     () => (aiStatus
       ? familiesFromStatus(aiStatus, { allowCliOnlyModels: workDraftKind === "cli" })
@@ -13475,6 +13484,14 @@ export function AgentChatPane({
         if (meta.sideChatSessionId !== undefined) {
           summaryPatch.sideChatSessionId = meta.sideChatSessionId ?? undefined;
           noteSideChat(envelope.sessionId, meta.sideChatSessionId);
+        }
+        if (meta.sideChatTurnsBehind !== undefined || meta.sideChatAnswering !== undefined) {
+          if (meta.sideChatTurnsBehind !== undefined) summaryPatch.sideChatTurnsBehind = meta.sideChatTurnsBehind;
+          if (meta.sideChatAnswering !== undefined) summaryPatch.sideChatAnswering = meta.sideChatAnswering;
+          noteSideChatStatus(envelope.sessionId, {
+            ...(meta.sideChatTurnsBehind !== undefined ? { turnsBehind: meta.sideChatTurnsBehind } : {}),
+            ...(meta.sideChatAnswering !== undefined ? { answering: meta.sideChatAnswering } : {}),
+          });
         }
         if (typeof meta.instanceId === "string" && meta.instanceId) summaryPatch.instanceId = meta.instanceId;
         // The host republishes the whole usage-limit resume state on every
@@ -19030,18 +19047,16 @@ export function AgentChatPane({
     const pin = chatRuntimePinRef.current;
     setError(null);
     updateComposerDraft("");
-    const alreadyOpen = resolveSideChatView(mainSessionId, selectedSession?.sideChatSessionId ?? null).kind === "open";
-    if (!alreadyOpen) noteSideChatStarting(mainSessionId, prompt);
+    const view = resolveSideChatView(mainSessionId, selectedSession?.sideChatSessionId ?? null);
+    const shownSideSessionId = view.kind === "open" ? view.sideSessionId : null;
     workSidebar.setTool("side-chat");
-    void withChatPin(pin, (chatPin) => window.ade.agentChat.startSideChat({ sessionId: mainSessionId, text: prompt }, chatPin))
-      .then((result) => noteSideChat(mainSessionId, result.session.id))
+    // A side chat behind this chat holds the question and asks whether to
+    // continue it or start fresh (the Side chat tool draws the choice).
+    void requestSideChat({ mainSessionId, prompt, runtimePin: pin, reuse: "ask", shownSideSessionId })
       .catch((startError: unknown) => {
-        const message = errorMessage(startError);
-        if (!alreadyOpen) {
-          noteSideChatStartFailed(mainSessionId, prompt, message);
-          return;
-        }
-        setError(message);
+        // A new side chat's failure shows in the Side chat tool.
+        if (!shownSideSessionId) return;
+        setError(errorMessage(startError));
         // The question went nowhere: put it back, unless the user has typed
         // something new or moved to another chat meanwhile.
         if (!draftValueRef.current.trim() && selectedSessionIdRef.current === mainSessionId) {
@@ -19050,6 +19065,39 @@ export function AgentChatPane({
       });
     return true;
   }, [isBoundScopePane, selectedSession, selectedSessionId, sessionProvider, updateComposerDraft, workSidebar]);
+
+  /**
+   * The chat actions drawer's Side chat row and the header mark: open the side
+   * chat in the Work tools pane, starting one when the chat has none. One that
+   * is behind this chat asks whether to continue it or start fresh first.
+   */
+  const openSideChatFromActions = useCallback(() => {
+    const mainSessionId = selectedSessionId;
+    if (!mainSessionId) return;
+    const view = resolveSideChatView(mainSessionId, selectedSession?.sideChatSessionId ?? null);
+    workSidebar.setTool("side-chat");
+    if (view.kind === "starting" && !view.error) return;
+    const shownSideSessionId = view.kind === "open" ? view.sideSessionId : null;
+    const { turnsBehind } = sideChatStatusNow(mainSessionId, {
+      turnsBehind: selectedSession?.sideChatTurnsBehind,
+    });
+    if (shownSideSessionId && turnsBehind <= 0) return;
+    void requestSideChat({
+      mainSessionId,
+      prompt: "",
+      runtimePin: chatRuntimePinRef.current,
+      reuse: "ask",
+      shownSideSessionId,
+    }).catch((openError: unknown) => {
+      // A new side chat's failure shows in the Side chat tool.
+      if (!shownSideSessionId) return;
+      showToast({ tone: "error", title: "Couldn't open the side chat", message: errorMessage(openError) });
+    });
+  }, [selectedSession?.sideChatSessionId, selectedSession?.sideChatTurnsBehind, selectedSessionId, workSidebar]);
+  const sideChatRowStatus = useMemo(() => ({
+    answering: selectedSession?.sideChatAnswering ?? null,
+    turnsBehind: selectedSession?.sideChatTurnsBehind ?? null,
+  }), [selectedSession?.sideChatAnswering, selectedSession?.sideChatTurnsBehind]);
 
   // A launch can show this view from saved state while its project is still
   // opening (`cachedProjectViewRoot`, see `switchProjectToPath`). A send made
@@ -19158,7 +19206,9 @@ export function AgentChatPane({
           ? { fastMode, fastTier: fastMode && fastTier === "ultrafast" ? "ultrafast" as const : null }
           : {}),
         ...(reasoningChanged ? { reasoningEffort: sendEffort } : {}),
-        ...(modelChanged ? summarizeNativeControls(sessionProvider, nativeControls) : {}),
+        // A side chat's access is fixed read-only by the brain: its model
+        // change carries no permission controls (they would be refused).
+        ...(modelChanged && !selectedSession?.sideChatParentSessionId ? summarizeNativeControls(sessionProvider, nativeControls) : {}),
         ...(modelChanged && sessionProvider === "cursor"
           ? { cursorConfigValues: nativeControls.cursorConfigValues }
           : {}),
@@ -23147,9 +23197,16 @@ export function AgentChatPane({
   const adeCloudDraftAuthStatus = adeCloudMode && !selectedSessionId && !cursorCloudSessionActive && adeCloudModelIds
     ? adeCloudProviderAuthStatus
     : null;
-  const composerConstrainModelSelection = modelSelectionConstrained || cursorCloudSessionActive || adeCloudDraftAuthStatus != null;
+  // A side chat's picker lists only its provider's models (`modelProviderLock`).
+  const composerConstrainModelSelection = modelSelectionConstrained || cursorCloudSessionActive || adeCloudDraftAuthStatus != null
+    || modelProviderLock != null;
   // The composer's model controls are locked (the same rule its picker uses).
-  const composerModelLocked = modelSelectionLocked || sessionMutationKind === "model" || turnActive
+  // A side chat keeps the model when it asks the main chat's session or runs
+  // on a Custom provider (which picks the model).
+  const sideChatModelFixed = selectedSession?.sideChatAsksMain === true
+    || Boolean(selectedSession?.sideChatParentSessionId && selectedSession.presetId);
+  const composerModelLocked = modelSelectionLocked || sideChatModelFixed
+    || sessionMutationKind === "model" || turnActive
     || projectTransitionBlocksChat || Boolean(subagentView);
   // A newer version of the composer's model (ADE-300): offered, never applied
   // by ADE. Only a model this composer can pick on the chat's machine.
@@ -24257,9 +24314,20 @@ export function AgentChatPane({
   const fallbackChainRow = fallbackChainAvailable && selectedSession && selectedSession.sessionId === renderedSessionId ? (
     <FallbackChainRow chain={renderedFallbackChain} state={renderedFallbackChainState} onOpen={openFallbackEditor} />
   ) : null;
+  // Offered wherever this chat could have a side chat: a Work chat on a
+  // provider that forks natively, not a side chat itself.
+  const sideChatRow = selectedSession && selectedSession.sessionId === renderedSessionId && !isBoundScopePane
+    && !sideChatUnavailableReason(selectedSession) ? (
+      <SideChatDrawerRow
+        mainSessionId={selectedSession.sessionId}
+        rowSideChatSessionId={selectedSession.sideChatSessionId ?? null}
+        rowStatus={sideChatRowStatus}
+        onOpen={openSideChatFromActions}
+      />
+    ) : null;
   const chatActionsPanelContent = (
     <ChatActionsDrawerPanel
-      footer={fallbackChainRow || chatAccountNote ? <>{fallbackChainRow}{chatAccountNote}</> : null}
+      footer={sideChatRow || fallbackChainRow || chatAccountNote ? <>{sideChatRow}{fallbackChainRow}{chatAccountNote}</> : null}
       sections={[
         spawnParentRosterContent && { key: "parent", content: spawnParentRosterContent },
         { key: "agents", content: agentsTabContent },
@@ -24600,7 +24668,8 @@ export function AgentChatPane({
       <SideChatHeaderButton
         mainSessionId={selectedSession?.sideChatParentSessionId ? null : selectedSessionId}
         rowSideChatSessionId={selectedSession?.sideChatSessionId ?? null}
-        onClick={() => workSidebar.setTool("side-chat")}
+        rowStatus={sideChatRowStatus}
+        onClick={openSideChatFromActions}
       />
       <CloudLaneHeaderButton laneId={headerCloudLaneId} turnRunning={turnActive} />
       {hasAttachedTerminal ? (

@@ -265,6 +265,8 @@ private struct WorkSessionRowRenderSignature: Equatable {
   let activeGoal: SessionActiveGoal?
   /// The chat has a side chat (`/side`); drawn as a small mark on line 1.
   let hasSideChat: Bool
+  /// That side chat is answering now: the mark spins.
+  let sideChatAnswering: Bool
   let showsLaneIdentity: Bool
   let settledAt: String?
   let statusNote: String?
@@ -396,6 +398,8 @@ private struct WorkSessionRowRenderSignature: Equatable {
     self.activeGoal = workSessionActiveGoal(session: session, summary: chatSummary)
     self.hasSideChat = (session.sideChatSessionId ?? chatSummary?.sideChatSessionId)?
       .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    self.sideChatAnswering = hasSideChat
+      && (chatSummary?.sideChatAnswering ?? session.sideChatAnswering ?? false)
     self.showsLaneIdentity = showsLaneIdentity
     self.settledAt = session.settledAt
     self.statusNote = session.statusNote
@@ -664,7 +668,7 @@ struct WorkSessionRow: View, Equatable {
           .accessibilityHidden(true)
       }
       if renderSignature.hasSideChat {
-        WorkSideChatPresenceMark(font: .caption2)
+        WorkSideChatPresenceMark(font: .caption2, answering: renderSignature.sideChatAnswering)
       }
       HStack(spacing: 5) {
         if showsLaneIdentity {
@@ -1165,7 +1169,7 @@ struct WorkSessionRow: View, Equatable {
       parts.append(workSessionActiveGoalTitle(goal))
     }
     if renderSignature.hasSideChat {
-      parts.append(workSideChatPresenceLabel.lowercased())
+      parts.append((renderSignature.sideChatAnswering ? workSideChatAnsweringLabel : workSideChatPresenceLabel).lowercased())
     }
     if let pullRequest {
       parts.append("pull request #\(pullRequest.githubPrNumber), \(lanePrStateLabel(pullRequest.state))")

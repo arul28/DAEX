@@ -536,9 +536,14 @@ struct WorkChatSummaryRenderContext: Equatable {
   let crossMachineHandoff: AgentChatCrossMachineHandoffRecord?
   /// Batch move waiting for approval in this chat, projected by the host.
   let crossMachineBatchApproval: AgentChatCrossMachineBatchMoveApproval?
-  /// This chat is a side chat (`/side`): read-only on its main chat's model,
-  /// so the composer shows no model or access controls.
+  /// This chat is a side chat (`/side`): read-only, on its main chat's
+  /// provider, so the composer shows no access controls and its model picker
+  /// offers only that provider's models.
   var isSideChat = false
+  /// A side chat whose model is fixed: it answers through the main chat's own
+  /// session (Copilot opened mid-turn), or runs on a Custom provider, which
+  /// picks the model. Desktop `sideChatModelFixed`.
+  var sideChatModelFixed = false
   /// The composer offers `/side` (a Work chat on a provider that can fork).
   var offersSideChat = false
   /// The chat's work copies on other machines whose simulator, emulator or
@@ -638,6 +643,8 @@ struct WorkChatSummaryRenderContext: Equatable {
     self.crossMachineBatchApproval = summary.crossMachineBatchApproval
     self.isSideChat = summary.sideChatParentSessionId?
       .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    self.sideChatModelFixed = self.isSideChat
+      && (summary.sideChatAsksMain == true || summary.presetId?.isEmpty == false)
     self.remoteDevices = workRemoteWorkDevices(summary.remoteWork)
   }
 
@@ -3043,7 +3050,7 @@ struct WorkChatSessionView: View {
               }
             },
             onOpenModelPicker: !chatSummaryContext.isAvailable
-              || chatSummaryContext.isSideChat
+              || chatSummaryContext.sideChatModelFixed
               || (isPersonalChat && (
                 !personalModelCatalogAvailable || !personalSessionUpdatesAvailable
               ))
@@ -3892,6 +3899,9 @@ struct WorkChatSessionView: View {
             commandScope: isPersonalChat ? .personal : .project,
             personalMachineKey: personalMachineKey,
             isBusy: modelUpdateInFlight,
+            // A side chat stays on its main chat's provider (the brain refuses
+            // any other): offer only that provider's models.
+            runtimeProviderLock: chatSummaryContext.isSideChat ? chatSummaryContext.provider : nil,
             currentCopilotContextTier: chatSummaryContext.copilotContextTier,
             currentCopilotAutoTier: chatSummaryContext.copilotAutoTier,
             copilotAutoTierPending: chatSummaryContext.copilotAutoTierPending,
@@ -4842,16 +4852,15 @@ private struct WorkChatComposerDraftInput: View {
           composerOverflowMenu()
         },
         controls: {
-          // A side chat is fixed: read-only, on its main chat's model.
-          if !chatSummary.isSideChat {
-            WorkComposerChipStrip(
-              chatSummary: chatSummary,
-              settingsMutationInFlight: settingsMutationInFlight,
-              codexFastModeOverride: codexFastModeOverride,
-              onOpenModelPicker: onOpenModelPicker,
-              onSelectRuntimeMode: onSelectRuntimeMode
-            )
-          }
+          // A side chat stays read-only: its strip offers the model (its main
+          // chat's provider only) and no mode or access controls.
+          WorkComposerChipStrip(
+            chatSummary: chatSummary,
+            settingsMutationInFlight: settingsMutationInFlight,
+            codexFastModeOverride: codexFastModeOverride,
+            onOpenModelPicker: onOpenModelPicker,
+            onSelectRuntimeMode: onSelectRuntimeMode
+          )
 
           DictationRawUndoChip(coordinator: dictationCoordinator, draft: $draftState.text)
 

@@ -29,3 +29,18 @@ const SESSION_MODEL_META_KEYS = ["provider", "modelId", "presetId", "reasoningEf
 export function isSessionModelOnlyMetaEvent(event: { type: string }): boolean {
   return isSessionMetaOnly(event, "model", SESSION_MODEL_META_KEYS);
 }
+
+/** The keys of the `session_meta_updated` that says how a chat's side chat is doing. */
+const SIDE_CHAT_STATUS_META_KEYS: readonly string[] = ["sideChatAnswering", "sideChatTurnsBehind"];
+
+/**
+ * True for a `session_meta_updated` that only says the chat's side chat
+ * started or stopped answering, or fell further behind. The row's side-chat
+ * mark reads it; it is not the main chat's activity, so it moves no chat up a
+ * list.
+ */
+export function isSideChatStatusOnlyMetaEvent(event: { type: string }): boolean {
+  if (event.type !== "session_meta_updated") return false;
+  const keys = Object.keys(event).filter((key) => key !== "type");
+  return keys.length > 0 && keys.every((key) => SIDE_CHAT_STATUS_META_KEYS.includes(key));
+}

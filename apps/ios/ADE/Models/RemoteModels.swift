@@ -1974,6 +1974,14 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   var sideChatParentSessionId: String? = nil
   /// Set on a main chat while it has a side chat: that side chat's id.
   var sideChatSessionId: String? = nil
+  /// Set on a main chat while it has a side chat: how many of its turns
+  /// finished after the side chat's fork. Absent or 0 means it is current.
+  var sideChatTurnsBehind: Int? = nil
+  /// Live-only, on a main chat: its side chat is answering now.
+  var sideChatAnswering: Bool? = nil
+  /// Live-only, on a side chat: it answers through the main chat's own
+  /// session (Copilot opened mid-turn), so it cannot pick another model.
+  var sideChatAsksMain: Bool? = nil
   /// This chat's move to another machine, owned by the source brain. Absent on
   /// older hosts and for a chat that never moved.
   var crossMachineHandoff: AgentChatCrossMachineHandoffRecord? = nil
@@ -2083,6 +2091,9 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
       lhs.subagentTakeoverPromptShownAt == rhs.subagentTakeoverPromptShownAt,
       lhs.sideChatParentSessionId == rhs.sideChatParentSessionId,
       lhs.sideChatSessionId == rhs.sideChatSessionId,
+      lhs.sideChatTurnsBehind == rhs.sideChatTurnsBehind,
+      lhs.sideChatAnswering == rhs.sideChatAnswering,
+      lhs.sideChatAsksMain == rhs.sideChatAsksMain,
       lhs.crossMachineHandoff == rhs.crossMachineHandoff,
       lhs.remoteWork == rhs.remoteWork,
       lhs.crossMachineBatchApproval == rhs.crossMachineBatchApproval
@@ -8042,6 +8053,10 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
   /// The chat's side chat (`/side`) while it has one, projected by the host
   /// onto session rows and roster rows. Drives the row's side-chat mark.
   var sideChatSessionId: String? = nil
+  /// How far that side chat is behind the chat. Absent or 0 means current.
+  var sideChatTurnsBehind: Int? = nil
+  /// That side chat is answering now (the mark's spinner).
+  var sideChatAnswering: Bool? = nil
   /// The chat's live goal (Codex `thread/goal`, Claude `/goal`), projected by
   /// the host onto `work.listSessions` rows. Absent on older hosts and on rows
   /// read back from the database, which has no column for it.
@@ -8135,6 +8150,8 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
       lhs.launchedBySessionId == rhs.launchedBySessionId,
       lhs.spawnKind == rhs.spawnKind,
       lhs.sideChatSessionId == rhs.sideChatSessionId,
+      lhs.sideChatTurnsBehind == rhs.sideChatTurnsBehind,
+      lhs.sideChatAnswering == rhs.sideChatAnswering,
       lhs.activeGoal == rhs.activeGoal,
       lhs.claudeTag == rhs.claudeTag,
       lhs.crossMachineHandoff == rhs.crossMachineHandoff,
@@ -8203,6 +8220,8 @@ extension TerminalSessionSummary {
     case launchedBySessionId
     case spawnKind
     case sideChatSessionId
+    case sideChatTurnsBehind
+    case sideChatAnswering
     case activeGoal
     case claudeTag
     case crossMachineHandoff
@@ -8268,6 +8287,8 @@ extension TerminalSessionSummary {
     launchedBySessionId = try container.decodeIfPresent(String.self, forKey: .launchedBySessionId)
     spawnKind = try container.decodeIfPresent(AgentChatSpawnKind.self, forKey: .spawnKind)
     sideChatSessionId = try? container.decodeIfPresent(String.self, forKey: .sideChatSessionId)
+    sideChatTurnsBehind = try? container.decodeIfPresent(Int.self, forKey: .sideChatTurnsBehind)
+    sideChatAnswering = try? container.decodeIfPresent(Bool.self, forKey: .sideChatAnswering)
     // Tolerant: a goal shape this build does not know drops the decoration,
     // never the row.
     activeGoal = try? container.decodeIfPresent(SessionActiveGoal.self, forKey: .activeGoal)

@@ -4,6 +4,7 @@ import { LinkSimple } from "@phosphor-icons/react";
 import type { AgentChatFallbackChain, AgentChatFallbackChainState } from "../../../../shared/chatFallbackChain";
 import { SmartTooltip } from "../../ui/SmartTooltip";
 import { cn } from "../../ui/cn";
+import { ChatActionsFooterRow } from "../ChatActionsDrawerPanel";
 import { fallbackChainMarkModel } from "./fallbackChainPresentation";
 
 /**
@@ -95,16 +96,13 @@ export function FallbackChainRow({
       ? `On backup ${model.label}`
       : `${count} backup${count === 1 ? "" : "s"}`;
   return (
-    <button
-      type="button"
+    <ChatActionsFooterRow
       onClick={onOpen}
-      data-testid="fallback-chain-row"
+      testId="fallback-chain-row"
       title={model?.tooltip ?? "Backup models this chat moves to when it runs out of usage."}
-      className="group flex h-[30px] w-full min-w-0 items-center gap-2 px-4 text-left font-sans text-[11px] leading-4 outline-none transition-colors hover:bg-fg/[0.03] focus-visible:bg-fg/[0.05]"
-    >
-      <LinkSimple size={12} weight="bold" className="shrink-0 text-fg/55" aria-hidden />
-      <span className="min-w-0 flex-1 truncate text-fg/75">Fallback chain</span>
-      <span className="shrink-0 truncate text-fg/45 group-hover:text-fg/70">{side}</span>
-    </button>
+      icon={<LinkSimple size={12} weight="bold" className="shrink-0 text-fg/55" aria-hidden />}
+      label="Fallback chain"
+      status={side}
+    />
   );
 }

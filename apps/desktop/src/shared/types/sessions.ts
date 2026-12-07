@@ -557,6 +557,10 @@ export type TerminalSessionSummary = {
   spawnKind?: AgentChatSpawnKind;
   /** The chat's side chat (`shared/sideChat.ts`), while it has one. Drives the session card's side-chat mark. */
   sideChatSessionId?: string;
+  /** How far that side chat is behind the chat (`AgentChatSessionSummary.sideChatTurnsBehind`). */
+  sideChatTurnsBehind?: number;
+  /** Live-only: that side chat is answering now (the mark's spinner). */
+  sideChatAnswering?: boolean;
   /** Other machines the chat ran commands on (`ade shell start --machine`); their shells join the terminal tool. */
   remoteWork?: AgentChatRemoteWorkUse[];
   /**

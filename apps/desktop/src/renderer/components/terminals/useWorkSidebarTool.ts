@@ -15,7 +15,6 @@ import { retakeAndroidMiniPlayer, suppressAndroidMiniPlayerHandoff } from "../an
 import { unfloatWorkLiveCardForChat } from "../chat/chatCompanionUiState";
 import { isDesktopWorkTool } from "./workTools";
 import { subscribeRemoteRuntimeIdentityChanges, subscribeRuntimeIdentityChanges } from "../../lib/runtimeIdentity";
-import { confirmSideChatToolClose } from "../chat/sideChatState";
 
 /**
  * The scope key is the store's own — `laneWorkViewScopeKey`. Re-exported under
@@ -309,14 +308,8 @@ export function useWorkSidebarTool(
             : {}),
         });
       };
-      // Closing the Side chat tab asks whether to hide it or end it. Either
-      // way the tab goes; Hide keeps the chat for Tools to bring back.
-      if (target === "side-chat") {
-        void confirmSideChatToolClose({ mainSessionId: chatSessionId, runtimePin }).then((close) => {
-          if (close) drop();
-        });
-        return;
-      }
+      // Closing the Side chat tab only hides it: the side chat stays, and
+      // the chat actions drawer opens it again. End is in its own header.
       drop();
     },
     [chatSessionId, laneId, runtimePin, write],

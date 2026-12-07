@@ -855,6 +855,8 @@ Work chats
                                                     Fork from an earlier finished turn; later turns are left out
     $ daex chat side <session> "Why did we pick Redis?"
                                                     Ask the chat's read-only side chat (opens it if needed)
+    $ daex chat side <session> --fresh "…"           Start a fresh side chat from the latest turn (ends the old one)
+    $ daex chat side <session> --model <model> "…"   Use another model of the main chat's provider
     $ daex chat side <session> --end                 End the chat's side chat for good
     $ daex chat rewind-files <session> --message <user-message-id> --dry-run
                                                     Preview or apply file/context rewind

@@ -275,7 +275,10 @@ import { codexDaybreakProgram, readCodexCyberAccessPrograms, readCodexDaybreakAv
 import { accountMachineDisplayName } from "../../../shared/accountDirectory";
 import { ancestorConfigRoots, mergeSlashCommands } from "./markdownSlashCommandDiscovery";
 import {
+  SIDE_CHAT_MAIN_MODEL_ONLY_MESSAGE,
+  SIDE_CHAT_PRESET_MODEL_MESSAGE,
   SIDE_CHAT_READ_ONLY_MESSAGE,
+  SIDE_CHAT_SAME_PROVIDER_MESSAGE,
   buildSideChatFirstPrompt,
   parseSideSlashCommand,
   sideChatUnavailableReason,
@@ -3313,6 +3316,8 @@ type PersistedChatState = {
   sideChatParentSessionId?: string;
   /** See SpawnLineageSessionFields.sideChatSessionId. */
   sideChatSessionId?: string;
+  /** See SpawnLineageSessionFields.sideChatTurnsBehind. */
+  sideChatTurnsBehind?: number;
   pendingTranscriptReplay?: string | null;
   /** Provider threads this chat left behind when it moved provider, by provider (`parkedProviderThreads.ts`). */
   parkedProviderThreads?: ParkedProviderThreads;
@@ -12647,6 +12652,7 @@ const SPAWN_LINEAGE_FIELD_NAMES = [
   "subagentTakeoverPromptShownAt",
   "sideChatParentSessionId",
   "sideChatSessionId",
+  "sideChatTurnsBehind",
 ] as const;
 
 type SpawnLineageFieldSource = Partial<Record<(typeof SPAWN_LINEAGE_FIELD_NAMES)[number], unknown>>;
@@ -12708,6 +12714,10 @@ function hydrateSpawnLineageFields(
   if (typeof sideParentId === "string" && sideParentId.trim().length) out.sideChatParentSessionId = sideParentId.trim();
   const sideChatId = record.sideChatSessionId;
   if (typeof sideChatId === "string" && sideChatId.trim().length) out.sideChatSessionId = sideChatId.trim();
+  const turnsBehind = record.sideChatTurnsBehind;
+  if (out.sideChatSessionId && typeof turnsBehind === "number" && Number.isSafeInteger(turnsBehind) && turnsBehind > 0) {
+    out.sideChatTurnsBehind = turnsBehind;
+  }
   return out;
 }
 
@@ -27198,6 +27208,7 @@ export function createAgentChatService(args: {
     }
     managed.session.status = "active";
     managed.session.idleSinceAt = null;
+    noteSideChatStatusChange(managed);
     // The accepted turn has started, so it no longer waits on a provider start.
     clearTurnAccepted(managed);
     // The next brain opens this project at once if this one crashes mid-turn.
@@ -27313,6 +27324,7 @@ export function createAgentChatService(args: {
     managed.session.status = "idle";
     managed.session.currentTurnStartedAt = null;
     managed.turnReasoningEffort = undefined;
+    noteSideChatStatusChange(managed);
     clearTurnAccepted(managed);
     noteLiveTurn(projectRoot, `chat:${managed.session.id}`, false);
     if (options && "idleSinceAt" in options) {
@@ -28048,6 +28060,7 @@ export function createAgentChatService(args: {
     managed.session.status = "ended";
     managed.session.currentTurnStartedAt = null;
     managed.session.idleSinceAt = null;
+    noteSideChatStatusChange(managed);
   };
 
   const clipText = (value: string, maxChars: number): string => {
@@ -31404,6 +31417,11 @@ export function createAgentChatService(args: {
       managed.lastTurnInterrupted = normalizedEvent.status === "interrupted";
       if (managed.session.sideChatParentSessionId && normalizedEvent.status === "completed") {
         forwardSideChatSendsToMain(managed, normalizedEvent.turnId);
+      }
+      // A main chat's finished turn is one its side chat (or the one being
+      // opened) did not see.
+      if (!managed.session.sideChatParentSessionId && normalizedEvent.status !== "failed") {
+        noteMainTurnFinished(managed);
       }
       // The row's failed mark is a database write. A project folder that stops
       // answering throws here, and that throw skipped the rest of this event:
@@ -62661,6 +62679,9 @@ export function createAgentChatService(args: {
     deleteSideChatOf,
     forgetForwardedTurnsOf: forgetSideChatForwardedTurnsOf,
     forwardSideChatSendsToMain,
+    noteMainTurnFinished,
+    noteSideChatStatusChange,
+    sideChatAnsweringFor,
   } = createSideChatService({
     logger,
     loadedSession: (sessionId: string) => managedSessions.get(sessionId),
@@ -62688,6 +62709,16 @@ export function createAgentChatService(args: {
     activeTurnIdFor: (managed) => activeTurnIdForManaged(managed),
     hasLivePendingInput: (managed) => hasLivePendingInput(managed),
     instanceIdOf: (managed) => resolveSessionInstance(managed)?.id,
+    resolveSideChatModel: async (parent, modelId) => {
+      if (parent.session.presetId) throw unsupportedError(SIDE_CHAT_PRESET_MODEL_MESSAGE);
+      const { descriptor, nextProvider, nextModel } = await resolveRequestedModelSwitch(modelId);
+      if (nextProvider !== parent.session.provider) throw unsupportedError(SIDE_CHAT_SAME_PROVIDER_MESSAGE);
+      return { model: nextModel, modelId: descriptor.id };
+    },
+    switchSideChatModel: async (side, modelId) => {
+      await updateSession({ sessionId: side.session.id, modelId });
+    },
+    sideChatAsksMain: (side) => copilotQuickQuestionMainId(side) != null,
     createSession: (createArgs) => createSessionInternal(createArgs),
     deleteSession: (deleteArgs) => deleteSession(deleteArgs),
     sendMessage: (sendArgs, options) => sendMessage(sendArgs, options),
@@ -84044,6 +84075,9 @@ export function createAgentChatService(args: {
       // Live-only, exactly like `steeringInput`: never persisted, never paired
       // with `awaitingInput` / `pendingInputItemId`.
       ...((liveManaged?.asyncQuestions.size ?? 0) > 0 ? { asyncQuestion: true } : {}),
+      // Live-only too: the side chat answering now (its mark's spinner).
+      ...(sideChatAnsweringFor(liveSession?.sideChatSessionId ?? persisted?.sideChatSessionId) ? { sideChatAnswering: true } : {}),
+      ...(liveManaged && copilotQuickQuestionMainId(liveManaged) ? { sideChatAsksMain: true } : {}),
       ...(liveSession?.threadId || persisted?.threadId
         ? { threadId: liveSession?.threadId ?? persisted?.threadId }
         : {}),
@@ -92822,16 +92856,21 @@ export function createAgentChatService(args: {
     const touchesPermissions = permissionMode !== undefined
       || interactionMode !== undefined
       || Object.keys(nativePermissionPatch).length > 0;
-    // A side chat stays read-only, on its main chat's model, for its whole life.
+    // A side chat stays read-only, on its main chat's provider, for its whole
+    // life. Any model of that provider is fine: the fork is the provider's own.
     if (managed.session.sideChatParentSessionId) {
       const readOnly: Partial<SessionPermissionFields> = sideChatReadOnlySettings(managed.session.provider);
       const raisesAccess = (Object.keys(nativePermissionPatch) as Array<keyof SessionPermissionFields>)
         .some((key) => nativePermissionPatch[key] !== (readOnly[key] ?? managed.session[key]))
         || (permissionMode !== undefined && permissionMode !== managed.session.permissionMode)
         || (interactionMode !== undefined && interactionMode !== null && interactionMode !== "default");
-      const movesModel = (modelId !== undefined && modelId !== managed.session.modelId)
-        || (requestedPresetIdArg !== undefined && (requestedPresetIdArg ?? null) !== (managed.session.presetId ?? null));
-      if (raisesAccess || movesModel) throw new Error(SIDE_CHAT_READ_ONLY_MESSAGE);
+      const switchesModel = modelId !== undefined && modelId !== managed.session.modelId;
+      const movesPreset = requestedPresetIdArg !== undefined && (requestedPresetIdArg ?? null) !== (managed.session.presetId ?? null);
+      if (raisesAccess || movesPreset) throw new Error(SIDE_CHAT_READ_ONLY_MESSAGE);
+      // Copilot's quick-question side chat asks the main chat's session. The
+      // provider stays put: checked below, once the model is resolved.
+      if (switchesModel && copilotQuickQuestionMainId(managed)) throw new Error(SIDE_CHAT_MAIN_MODEL_ONLY_MESSAGE);
+      if (switchesModel && managed.session.presetId) throw new Error(SIDE_CHAT_PRESET_MODEL_MESSAGE);
     }
     // Devin's own mode means nothing to another provider's chat; say so rather
     // than drop it. A model switch onto Devin may carry it.
@@ -92947,6 +92986,9 @@ export function createAgentChatService(args: {
       };
     } else if (modelId !== undefined) {
       requestedModel = await resolveRequestedModelSwitch(modelId);
+    }
+    if (requestedModel && managed.session.sideChatParentSessionId && requestedModel.nextProvider !== managed.session.provider) {
+      throw new Error(SIDE_CHAT_SAME_PROVIDER_MESSAGE);
     }
     // The CTO steers its own running turns, so it may only move to a provider
     // that can take a message mid-turn (the same rule its thread starts with).

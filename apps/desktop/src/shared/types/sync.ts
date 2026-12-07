@@ -1419,6 +1419,10 @@ export type SyncRosterChat = {
   identityKey?: string | null;
   /** This chat's side chat (`shared/sideChat.ts`). Side chats are never roster rows of their own. */
   sideChatSessionId?: string | null;
+  /** How far that side chat is behind this chat. Omitted when current. */
+  sideChatTurnsBehind?: number | null;
+  /** That side chat is answering now. Omitted otherwise. */
+  sideChatAnswering?: boolean | null;
   title?: string | null;
   provider?: string | null;
   model?: string | null;

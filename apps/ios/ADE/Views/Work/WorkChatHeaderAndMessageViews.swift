@@ -125,6 +125,9 @@ struct WorkChatHeaderMenuModel: Equatable {
   /// Changes whenever something the shared actions list draws changes (pin,
   /// mute, lifecycle, hand off), so the open menu is rebuilt only then.
   var actionsKey: String = ""
+  /// The Side chat item's status ("Ask a quick question", "Answering",
+  /// "3 turns behind"), or nil when this chat cannot have a side chat.
+  var sideChatStatus: String? = nil
 }
 
 /// One running lane tool, as the Tools menus list it.
@@ -284,6 +287,8 @@ struct WorkChatHeaderMenu: View, Equatable {
   /// Fresh provider process, same conversation: picks up new skills, plugins,
   /// and MCP servers (desktop "Restart agent session").
   var onRestartAgent: (() -> Void)? = nil
+  /// Opens the chat's side chat, starting one when it has none.
+  var onOpenSideChat: (() -> Void)? = nil
 
   static func == (lhs: WorkChatHeaderMenu, rhs: WorkChatHeaderMenu) -> Bool {
     lhs.model == rhs.model
@@ -313,6 +318,13 @@ struct WorkChatHeaderMenu: View, Equatable {
           if !model.tools.isEmpty {
             Text("\(model.tools.count) running")
           }
+        }
+        if let status = model.sideChatStatus, let onOpenSideChat {
+          Button(action: onOpenSideChat) {
+            Label("Side chat", systemImage: workSideChatSymbol)
+            Text(status)
+          }
+          .accessibilityIdentifier("Work.Chat.Menu.SideChat")
         }
       }
       WorkChatActionsMenuItems(
@@ -352,6 +364,7 @@ struct WorkChatRailButtons: View {
   var onCopySessionDeepLink: () -> Void
   var onTogglePinned: () -> Void
   var onRestartAgent: (() -> Void)? = nil
+  var onOpenSideChat: (() -> Void)? = nil
 
   var body: some View {
     Button("Chat Info", systemImage: DuoToolTab.chatInfo.symbolName, action: onShowChatInfo)
@@ -372,6 +385,11 @@ struct WorkChatRailButtons: View {
     }
     .badge(model.tools.count)
     .accessibilityIdentifier("Work.Chat.Rail.Tools")
+    if let status = model.sideChatStatus, let onOpenSideChat {
+      Button("Side chat", systemImage: workSideChatSymbol, action: onOpenSideChat)
+        .accessibilityValue(status)
+        .accessibilityIdentifier("Work.Chat.Rail.SideChat")
+    }
     ADEMenu {
       WorkChatActionsMenuItems(
         session: session,

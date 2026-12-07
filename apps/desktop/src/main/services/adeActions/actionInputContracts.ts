@@ -1105,8 +1105,11 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     startSideChat: {
       description:
         "Open a chat's side chat (a read-only fork shown inside the chat, at most one per chat) with a first message, "
-        + "or send the message to the side chat it already has.",
-      input: "object { sessionId: string, text: string }",
+        + "or send the message to the side chat it already has. The result's turnsBehind counts the main chat's turns the "
+        + "side chat has not seen. reuse: \"continue\" (default) uses it as it is, \"fresh\" ends it and forks again from the "
+        + "latest turn, \"ask\" sends nothing to one that is behind and returns needsChoice. modelId picks another model of "
+        + "the main chat's provider.",
+      input: "object { sessionId: string, text: string, reuse?: \"continue\" | \"fresh\" | \"ask\", modelId?: string, expectedSideSessionId?: string }",
       example: "daex actions run chat.startSideChat --input-json '{\"sessionId\":\"chat-123\",\"text\":\"Why did we pick Redis?\"}' --json",
     },
     endSideChat: {

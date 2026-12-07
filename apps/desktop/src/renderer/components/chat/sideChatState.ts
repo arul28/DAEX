@@ -1,5 +1,5 @@
 import { createContext, useSyncExternalStore } from "react";
-import type { OpenProjectBinding } from "../../../shared/types";
+import type { AgentChatSideChatReuse, AgentChatStartSideChatResult, OpenProjectBinding } from "../../../shared/types";
 import { showToast } from "../app/toast/toastStore";
 import { confirmDialog } from "../ui/dialog";
 import { withChatPin } from "./chatMachinePin";
@@ -21,7 +21,8 @@ type SideChatEntry =
   | { kind: "open"; sideSessionId: string; at: number }
   /** The side chat this window ended (null when it did not know which). */
   | { kind: "ended"; sideSessionId: string | null; at: number }
-  | { kind: "starting"; prompt: string; error?: string };
+  /** `replacedEnded`: a fresh start in flight that already ended the side chat it replaces. */
+  | { kind: "starting"; prompt: string; error?: string; replacedEnded?: true };
 
 /**
  * How long this window's own answer outranks a session row that disagrees:
@@ -31,18 +32,54 @@ type SideChatEntry =
 const SIDE_CHAT_TRUST_MS = 30_000;
 
 const entries = new Map<string, SideChatEntry>();
-/** The side chat the Side chat tool last drew for each main chat: what End means. */
-const shownSideChats = new Map<string, string>();
 
-/** The Side chat tool calls this for the side chat it draws. */
-export function rememberShownSideChat(mainSessionId: string, sideSessionId: string): void {
-  shownSideChats.set(mainSessionId, sideSessionId);
+/**
+ * What this window last heard of each main chat's side chat while it runs:
+ * answering or not, and how far behind (`session_meta_updated`). Newer than
+ * the row, which catches up at the next list refresh.
+ */
+type HeardSideChatStatus = { answering?: boolean; turnsBehind?: number };
+/**
+ * Heard values beat the row only for `SIDE_CHAT_TRUST_MS` after they were
+ * heard: the row refreshes on every one of these events, so after that it is
+ * as new, and it is right again after a link that dropped one.
+ */
+const liveStatus = new Map<string, HeardSideChatStatus & { at: number }>();
+
+/**
+ * A side chat that is behind its main chat, waiting for the person to pick
+ * Continue or Start fresh (`reuse: "ask"` answered `needsChoice`). `prompt`
+ * is the held question; empty when they only opened the side chat.
+ */
+export type SideChatChoice = {
+  prompt: string;
+  sideSessionId: string;
+  turnsBehind: number;
+  runtimePin: OpenProjectBinding | null;
+  /** Why the last pick failed, shown on the card. */
+  error?: string;
+};
+const choices = new Map<string, SideChatChoice>();
+
+/**
+ * A question that did not reach a side chat that did open (its send failed
+ * after the fork): kept so the Side chat tool can send it again.
+ */
+export type SideChatUnsent = { prompt: string; error: string; runtimePin: OpenProjectBinding | null };
+const unsentQuestions = new Map<string, SideChatUnsent>();
+
+/** The question waiting to be sent again to the main chat's side chat, if any. */
+export function useSideChatUnsent(mainSessionId: string | null | undefined): SideChatUnsent | null {
+  return useEntry(unsentQuestions, mainSessionId) ?? null;
+}
+
+/** Drop the kept question. */
+export function dismissSideChatUnsent(mainSessionId: string): void {
+  if (unsentQuestions.delete(mainSessionId)) emit();
 }
 const listeners = new Set<() => void>();
-let version = 0;
 
 function emit(): void {
-  version += 1;
   for (const listener of [...listeners]) listener();
 }
 
@@ -51,12 +88,38 @@ function subscribe(listener: () => void): () => void {
   return () => { listeners.delete(listener); };
 }
 
-const getVersion = (): number => version;
+/**
+ * Each hook reads its own entry as the store's snapshot and computes from it.
+ * Entries are replaced, never mutated, so the snapshot changes exactly when
+ * the answer can. (Reading a module map beside a discarded version number is
+ * not enough: the React Compiler caches a call by its arguments, so a change
+ * only this window knows of would never redraw.)
+ */
+function useEntry<T>(map: Map<string, T>, key: string | null | undefined): T | undefined {
+  return useSyncExternalStore(
+    subscribe,
+    () => (key ? map.get(key) : undefined),
+    () => (key ? map.get(key) : undefined),
+  );
+}
 
 /** The main chat's side chat as this window just learned it; null for "ended". */
 export function noteSideChat(mainSessionId: string, sideSessionId: string | null): void {
+  const previous = entries.get(mainSessionId);
+  // Another side chat (or none): what was heard of the last one is moot.
+  if (previous?.kind === "open" && previous.sideSessionId !== sideSessionId) liveStatus.delete(mainSessionId);
+  if (previous?.kind !== "open" && sideSessionId) liveStatus.delete(mainSessionId);
+  const choice = choices.get(mainSessionId);
+  if (choice && choice.sideSessionId !== sideSessionId) choices.delete(mainSessionId);
   if (!sideSessionId) {
-    const previous = entries.get(mainSessionId);
+    // A fresh start ends the old side chat before it forks the new one: the
+    // start in flight stays on screen, not "none" (which would close its tab).
+    if (previous?.kind === "starting") {
+      liveStatus.delete(mainSessionId);
+      entries.set(mainSessionId, { ...previous, replacedEnded: true });
+      emit();
+      return;
+    }
     noteSideChatEnded(mainSessionId, previous?.kind === "open" ? previous.sideSessionId : null);
     return;
   }
@@ -67,17 +130,136 @@ export function noteSideChat(mainSessionId: string, sideSessionId: string | null
 /** This window ended `endedSessionId` (the id `endSideChat` answered). */
 export function noteSideChatEnded(mainSessionId: string, endedSessionId: string | null): void {
   entries.set(mainSessionId, { kind: "ended", sideSessionId: endedSessionId, at: Date.now() });
+  liveStatus.delete(mainSessionId);
+  choices.delete(mainSessionId);
+  unsentQuestions.delete(mainSessionId);
   emit();
 }
 
+/** The main chat's side chat started or stopped answering, or fell further behind. */
+export function noteSideChatStatus(mainSessionId: string, patch: HeardSideChatStatus): void {
+  const current = liveStatus.get(mainSessionId);
+  const next = { ...current, ...patch, at: Date.now() };
+  liveStatus.set(mainSessionId, next);
+  if (next.answering !== current?.answering || next.turnsBehind !== current?.turnsBehind) emit();
+}
+
+export type SideChatStatus = { answering: boolean; turnsBehind: number };
+
+/** What a main chat's row says of its side chat (`TerminalSessionSummary.sideChatAnswering` / `sideChatTurnsBehind`). */
+export type SideChatRowStatus = { answering?: boolean | null; turnsBehind?: number | null };
+
+/** Answering and lag of the main chat's side chat: this window's newer answer, else the row's. */
+export function sideChatStatusNow(mainSessionId: string | null | undefined, row: SideChatRowStatus | null | undefined): SideChatStatus {
+  return sideChatStatusFrom(mainSessionId ? liveStatus.get(mainSessionId) : undefined, row);
+}
+
+function sideChatStatusFrom(
+  heardEntry: (HeardSideChatStatus & { at: number }) | undefined,
+  row: SideChatRowStatus | null | undefined,
+): SideChatStatus {
+  const heard = heardEntry && Date.now() - heardEntry.at < SIDE_CHAT_TRUST_MS ? heardEntry : undefined;
+  return {
+    answering: heard?.answering ?? row?.answering === true,
+    turnsBehind: Math.max(0, heard?.turnsBehind ?? row?.turnsBehind ?? 0),
+  };
+}
+
+export function useSideChatStatus(mainSessionId: string | null | undefined, row: SideChatRowStatus | null | undefined): SideChatStatus {
+  return sideChatStatusFrom(useEntry(liveStatus, mainSessionId), row);
+}
+
+/** The choice waiting on the main chat's side chat, if any. */
+export function useSideChatChoice(mainSessionId: string | null | undefined): SideChatChoice | null {
+  return useEntry(choices, mainSessionId) ?? null;
+}
+
+/** Drop the waiting choice (the person cancelled it). */
+export function dismissSideChatChoice(mainSessionId: string): void {
+  if (choices.delete(mainSessionId)) emit();
+}
+
+/**
+ * Open the main chat's side chat with `prompt` (empty only opens it), on the
+ * main chat's machine. `reuse: "ask"` holds the prompt as a choice when the
+ * side chat is behind; the Side chat tool draws it. A start that makes a new
+ * side chat shows as "starting" meanwhile, and its failure stays there.
+ * Rejects with the error, for a caller that has a draft to put back.
+ */
+export async function requestSideChat(args: {
+  mainSessionId: string;
+  prompt: string;
+  runtimePin: OpenProjectBinding | null;
+  reuse: AgentChatSideChatReuse;
+  /** The side chat this window shows now, if any. */
+  shownSideSessionId: string | null;
+}): Promise<AgentChatStartSideChatResult> {
+  const { mainSessionId, prompt, runtimePin, reuse, shownSideSessionId } = args;
+  const startsNew = !shownSideSessionId || reuse === "fresh";
+  const previousChoice = choices.get(mainSessionId);
+  const hadChoice = choices.delete(mainSessionId);
+  // Only a request that carries a question replaces the kept one; one that
+  // just opens the side chat leaves it for Send again or Dismiss.
+  const previousUnsent = prompt ? unsentQuestions.get(mainSessionId) : undefined;
+  if (previousUnsent && unsentQuestions.delete(mainSessionId) && !hadChoice) emit();
+  if (startsNew) noteSideChatStarting(mainSessionId, prompt);
+  else if (hadChoice) emit();
+  try {
+    const result = await withChatPin(runtimePin, (chatPin) => window.ade.agentChat.startSideChat({
+      sessionId: mainSessionId,
+      text: prompt,
+      reuse,
+      ...(reuse === "fresh" && shownSideSessionId ? { expectedSideSessionId: shownSideSessionId } : {}),
+    }, chatPin));
+    noteSideChat(mainSessionId, result.session.id);
+    noteSideChatStatus(mainSessionId, { turnsBehind: result.turnsBehind });
+    if (result.needsChoice) {
+      choices.set(mainSessionId, { prompt, sideSessionId: result.session.id, turnsBehind: result.turnsBehind, runtimePin });
+      emit();
+    }
+    return result;
+  } catch (error) {
+    const message = plainErrorText(error, `${BRAND.NAME} couldn't open the side chat.`);
+    // The side chat opened (its pointer arrived) but the question did not go:
+    // keep showing it, and say so, rather than cover it with a failed start.
+    const entry = entries.get(mainSessionId);
+    if (startsNew && entry?.kind === "open") {
+      // The side chat opened but the question did not go: keep it to send again.
+      if (prompt) {
+        unsentQuestions.set(mainSessionId, { prompt, error: message, runtimePin });
+        emit();
+      } else {
+        showToast({ tone: "error", title: "Couldn't open the side chat", message });
+      }
+    } else if (reuse === "fresh" && shownSideSessionId && entry?.kind === "starting" && !entry.replacedEnded) {
+      // A fresh start that failed before it ended the old side chat (it could
+      // not fork): the old one is still there, and so is the choice.
+      entries.set(mainSessionId, { kind: "open", sideSessionId: shownSideSessionId, at: Date.now() });
+      if (previousChoice) choices.set(mainSessionId, { ...previousChoice, error: message });
+      emit();
+    } else if (startsNew) noteSideChatStartFailed(mainSessionId, prompt, message);
+    // A Continue that failed puts the choice back, with its question, so the
+    // card can say why instead of the question vanishing.
+    else if (previousChoice && !choices.has(mainSessionId)) {
+      choices.set(mainSessionId, { ...previousChoice, error: message });
+      emit();
+    } else if (previousUnsent && !unsentQuestions.has(mainSessionId)) {
+      // "Send again" failed too: keep the question, with the new reason.
+      unsentQuestions.set(mainSessionId, { ...previousUnsent, error: message });
+      emit();
+    }
+    throw error;
+  }
+}
+
 /** A start in flight for `prompt`. */
-export function noteSideChatStarting(mainSessionId: string, prompt: string): void {
+function noteSideChatStarting(mainSessionId: string, prompt: string): void {
   entries.set(mainSessionId, { kind: "starting", prompt });
   emit();
 }
 
 /** The start for `prompt` failed; the panel shows `error` beside it. */
-export function noteSideChatStartFailed(mainSessionId: string, prompt: string, error: string): void {
+function noteSideChatStartFailed(mainSessionId: string, prompt: string, error: string): void {
   entries.set(mainSessionId, { kind: "starting", prompt, error });
   emit();
 }
@@ -101,8 +283,15 @@ export function resolveSideChatView(
   now = Date.now(),
 ): SideChatView {
   if (!mainSessionId) return { kind: "none" };
+  return sideChatViewFrom(entries.get(mainSessionId), rowSideSessionId, now);
+}
+
+function sideChatViewFrom(
+  entry: SideChatEntry | undefined,
+  rowSideSessionId: string | null | undefined,
+  now: number,
+): SideChatView {
   const row = rowSideSessionId?.trim() || null;
-  const entry = entries.get(mainSessionId);
   const fromRow = (): SideChatView => (row ? { kind: "open", sideSessionId: row } : { kind: "none" });
   if (!entry) return fromRow();
   if (entry.kind === "starting") return { kind: "starting", prompt: entry.prompt, error: entry.error ?? null };
@@ -120,46 +309,46 @@ export function useSideChatView(
   mainSessionId: string | null | undefined,
   rowSideSessionId: string | null | undefined,
 ): SideChatView {
-  useSyncExternalStore(subscribe, getVersion, getVersion);
-  return resolveSideChatView(mainSessionId, rowSideSessionId);
+  const entry = useEntry(entries, mainSessionId);
+  if (!mainSessionId) return { kind: "none" };
+  return sideChatViewFrom(entry, rowSideSessionId, Date.now());
 }
 
 /**
- * Closing the Side chat tab asks what to do with the chat behind it. "Hide"
- * (also Escape) closes only the tab, and Tools brings it back; "End side chat"
- * deletes it, on the main chat's machine. Always asked: ending cannot be undone.
- * Resolves true when the tab should close.
+ * End the main chat's side chat for good, after asking (it cannot be undone),
+ * on the main chat's machine. Closing the Side chat tab only hides it.
  */
-export async function confirmSideChatToolClose(args: {
-  mainSessionId: string | null;
+export async function endSideChatWithConfirm(args: {
+  mainSessionId: string;
   runtimePin: OpenProjectBinding | null;
+  /** The side chat on screen when End was pressed: the only one this may end. */
+  shownSideSessionId: string;
 }): Promise<boolean> {
-  const { mainSessionId, runtimePin } = args;
-  if (!mainSessionId) return true;
+  const { mainSessionId, runtimePin, shownSideSessionId } = args;
   const end = await confirmDialog({
-    title: "Close the side chat?",
-    message: "Hide keeps it, and you can open it again from Tools. Ending it deletes it for good.",
+    title: "End the side chat?",
+    message: "It is deleted for good. You can start a new one from the chat's actions.",
     confirmLabel: "End side chat",
-    cancelLabel: "Hide",
     destructive: true,
   });
-  if (!end) return true;
+  if (!end) return false;
   try {
     // The main chat's id: the brain ends whichever side chat it has.
-    // The side chat this window shows: if another client replaced it, the
-    // brain refuses rather than deleting one the user never saw here.
-    const shown = shownSideChats.get(mainSessionId);
+    // The side chat shown when End was pressed: if another client replaced
+    // it, even while the confirm was open, the brain refuses rather than
+    // deleting one the user never saw here.
     const result = await withChatPin(runtimePin, (chatPin) => window.ade.agentChat.endSideChat(
-      { sessionId: mainSessionId, ...(shown ? { expectedSideSessionId: shown } : {}) },
+      { sessionId: mainSessionId, expectedSideSessionId: shownSideSessionId },
       chatPin,
     ));
     noteSideChatEnded(mainSessionId, result.endedSessionId);
+    return true;
   } catch (error) {
     showToast({
       tone: "error",
       title: "Couldn't end the side chat",
       message: plainErrorText(error, `${BRAND.NAME} couldn't end the side chat.`),
     });
+    return false;
   }
-  return true;
 }

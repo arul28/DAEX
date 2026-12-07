@@ -397,7 +397,7 @@ const CLOUD_MACHINE_TOOLS = new Set<WorkSidebarTab>(["ios", "android", "mac-desk
 /** Shown when the host answers `platformSupported: false` without a reason. */
 export const ANDROID_HOST_UNSUPPORTED_REASON = "This lane's host can't run the Android emulator.";
 
-export const SIDE_CHAT_TOOL_UNAVAILABLE_REASON = "This chat has no side chat. Type /side and a question in its composer.";
+export const SIDE_CHAT_TOOL_UNAVAILABLE_REASON = "This chat has no side chat. Type /side and a question in its composer, or pick Side chat in its actions.";
 
 export function workToolAvailability(
   id: WorkSidebarTab,

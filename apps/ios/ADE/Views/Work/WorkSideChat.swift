@@ -37,6 +37,25 @@ let workSideChatOfSideChatMessage = "This is a side chat. Open side chats from t
 /// One sentence, everywhere the mark appears (desktop `SIDE_CHAT_PRESENCE_LABEL`).
 let workSideChatPresenceLabel = "Has a side chat"
 
+/// Desktop `SIDE_CHAT_ANSWERING_LABEL`.
+let workSideChatAnsweringLabel = "Side chat is answering"
+
+/// "3 turns behind", or nil when the side chat is current. Mirrors `sideChatBehindLabel`.
+func workSideChatBehindLabel(_ turnsBehind: Int?) -> String? {
+  guard let turnsBehind, turnsBehind > 0 else { return nil }
+  return turnsBehind == 1 ? "1 turn behind" : "\(turnsBehind) turns behind"
+}
+
+/// What the chat's Side chat menu item says of it: an offer before one
+/// exists, then whether it is answering and how far behind it is. Mirrors
+/// `sideChatMenuStatus`.
+func workSideChatMenuStatus(exists: Bool, answering: Bool, turnsBehind: Int) -> String {
+  guard exists else { return "Ask a quick question" }
+  let behind = workSideChatBehindLabel(turnsBehind)
+  if answering { return behind.map { "Answering · \($0)" } ?? "Answering" }
+  return behind ?? "Open"
+}
+
 let workSideChatSymbol = "bubble.left.and.text.bubble.right"
 
 /// The desktop mark's teal (`#5eead4`).
@@ -304,18 +323,29 @@ func workSideChatStubSession(
 /// goal and pin glyphs.
 struct WorkSideChatPresenceMark: View {
   var font: Font = .caption2
+  /// The side chat is answering: a spinner of the same size takes the glyph's place.
+  var answering = false
 
   var body: some View {
-    Image(systemName: workSideChatSymbol)
-      .font(font.weight(.semibold))
-      .foregroundStyle(workSideChatTint)
-      .fixedSize()
-      .accessibilityHidden(true)
+    if answering {
+      ProgressView()
+        .controlSize(.mini)
+        .tint(workSideChatTint)
+        .fixedSize()
+        .accessibilityHidden(true)
+    } else {
+      Image(systemName: workSideChatSymbol)
+        .font(font.weight(.semibold))
+        .foregroundStyle(workSideChatTint)
+        .fixedSize()
+        .accessibilityHidden(true)
+    }
   }
 }
 
 /// The same mark as a chat-header control that opens the side chat.
 struct WorkSideChatHeaderButton: View {
+  var answering = false
   let onOpen: () -> Void
 
   var body: some View {
@@ -323,11 +353,20 @@ struct WorkSideChatHeaderButton: View {
       ADEHaptics.light()
       onOpen()
     } label: {
-      WorkChatGlassCircleLabel(systemName: workSideChatSymbol, glyphSize: 16, tint: workSideChatTint)
+      // While it answers, a spinner takes the glyph's place in the same glass.
+      WorkChatGlassCircleLabel(systemName: workSideChatSymbol, glyphSize: 16, tint: answering ? .clear : workSideChatTint)
+        .overlay {
+          if answering {
+            ProgressView()
+              .controlSize(.small)
+              .tint(workSideChatTint)
+              .allowsHitTesting(false)
+          }
+        }
     }
     .buttonStyle(.plain)
     .accessibilityLabel("Open side chat")
-    .accessibilityHint(workSideChatPresenceLabel)
+    .accessibilityHint(answering ? workSideChatAnsweringLabel : workSideChatPresenceLabel)
     .accessibilityIdentifier("Work.Chat.Header.SideChat")
   }
 }
@@ -395,11 +434,15 @@ enum WorkSideChatPanelState: Equatable {
   /// `chat.startSideChat` is in flight (the brain forks the main chat's history).
   case starting(prompt: String)
   case open(sideSessionId: String, created: AgentChatSession?)
-  case failed(String)
+  /// The side chat is behind its main chat: continue it, or start fresh from
+  /// the latest turn. `prompt` is the held question (empty when only opened).
+  case choice(sideSessionId: String, prompt: String, turnsBehind: Int)
+  /// `prompt` is the question that did not go, shown so it is not lost.
+  case failed(String, prompt: String = "")
 }
 
 /// The side chat, slid up over its main chat nearly full height. A swipe down
-/// only hides it; the X asks whether to hide it or end it for good.
+/// or the X only hides it; End deletes it for good, after asking.
 struct WorkSideChatPanel: View {
   let state: WorkSideChatPanelState
   let mainSessionId: String
@@ -410,6 +453,10 @@ struct WorkSideChatPanel: View {
   let isLive: Bool
   /// Ends the side chat on its machine. Throws the brain's error.
   let onEnd: @MainActor () async throws -> Void
+  /// Answers the continue-or-fresh choice. Throws the brain's error.
+  let onChoose: @MainActor (WorkSideChatReuse) async throws -> Void
+  /// Drops the choice and shows the side chat as it is.
+  let onCancelChoice: @MainActor () -> Void
   #if DEBUG
   /// Fixture seam for `-adePreviewScreen side-chat`: a fixture transcript in
   /// place of the live chat, which needs a brain.
@@ -417,9 +464,11 @@ struct WorkSideChatPanel: View {
   #endif
 
   @Environment(\.dismiss) private var dismiss
-  @State private var closeDialogPresented = false
+  @State private var endDialogPresented = false
   @State private var ending = false
   @State private var endError: String?
+  @State private var choosing = false
+  @State private var chooseError: String?
 
   var body: some View {
     content
@@ -458,7 +507,7 @@ struct WorkSideChatPanel: View {
         }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
-    case .failed(let message):
+    case .failed(let message, let prompt):
       VStack(spacing: 12) {
         Image(systemName: "exclamationmark.bubble")
           .font(.title3.weight(.semibold))
@@ -471,8 +520,22 @@ struct WorkSideChatPanel: View {
           .foregroundStyle(ADEColor.textSecondary)
           .multilineTextAlignment(.center)
           .padding(.horizontal, 32)
+        if !prompt.isEmpty {
+          // The question that did not go, kept so it can be copied and asked again.
+          Text(prompt)
+            .font(.body)
+            .foregroundStyle(ADEColor.textPrimary)
+            .textSelection(.enabled)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(ADEColor.textMuted.opacity(0.16), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .padding(.horizontal, 24)
+            .accessibilityLabel("Your question: \(prompt)")
+        }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
+    case .choice(_, let prompt, let turnsBehind):
+      choiceCard(prompt: prompt, turnsBehind: turnsBehind)
     case .open(let sideSessionId, let created):
       #if DEBUG
       if let previewContent {
@@ -483,6 +546,76 @@ struct WorkSideChatPanel: View {
       #else
       liveSideChat(sideSessionId: sideSessionId, created: created)
       #endif
+    }
+  }
+
+  /// Continue the side chat as it is, or end it and fork the main chat again
+  /// from its latest turn. The held question goes to whichever is picked.
+  private func choiceCard(prompt: String, turnsBehind: Int) -> some View {
+    VStack(alignment: .leading, spacing: 14) {
+      Spacer(minLength: 0)
+      if !prompt.isEmpty {
+        Text(prompt)
+          .font(.body)
+          .foregroundStyle(ADEColor.textPrimary)
+          .padding(.horizontal, 14)
+          .padding(.vertical, 10)
+          .background(ADEColor.textMuted.opacity(0.16), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+          .frame(maxWidth: .infinity, alignment: .trailing)
+      }
+      VStack(alignment: .leading, spacing: 4) {
+        Text("This side chat is \(workSideChatBehindLabel(turnsBehind) ?? "behind") the main chat.")
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+        Text("Start fresh to give it the latest turns. That ends the old side chat.")
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textSecondary)
+      }
+      HStack(spacing: 10) {
+        Button {
+          Task { await choose(.fresh) }
+        } label: {
+          Text("Start fresh from latest").frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(workSideChatTint)
+        .accessibilityIdentifier("Work.SideChat.StartFresh")
+        Button {
+          Task { await choose(.continue) }
+        } label: {
+          Text("Continue").frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.bordered)
+        .accessibilityIdentifier("Work.SideChat.Continue")
+      }
+      .disabled(choosing)
+      Button("Cancel") { onCancelChoice() }
+        .font(.footnote)
+        .foregroundStyle(ADEColor.textSecondary)
+        .frame(maxWidth: .infinity)
+        .disabled(choosing)
+      if let chooseError {
+        Text(chooseError)
+          .font(.footnote)
+          .foregroundStyle(ADEColor.warning)
+      }
+    }
+    .padding(.horizontal, 20)
+    .padding(.bottom, 24)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+
+  @MainActor
+  private func choose(_ reuse: WorkSideChatReuse) async {
+    guard !choosing else { return }
+    choosing = true
+    chooseError = nil
+    defer { choosing = false }
+    do {
+      try await onChoose(reuse)
+    } catch {
+      ADEHaptics.error()
+      chooseError = error.localizedDescription
     }
   }
 
@@ -547,28 +680,32 @@ struct WorkSideChatPanel: View {
         ProgressView()
           .frame(width: 44, height: 44)
       } else {
+        if canEnd {
+          Button("End") { endDialogPresented = true }
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(ADEColor.textSecondary)
+            .confirmationDialog(
+              "End the side chat?",
+              isPresented: $endDialogPresented,
+              titleVisibility: .visible
+            ) {
+              Button("End side chat", role: .destructive) {
+                Task { await end() }
+              }
+              Button("Cancel", role: .cancel) {}
+            } message: {
+              Text("It is deleted for good. You can start a new one from the chat's actions.")
+            }
+            .accessibilityIdentifier("Work.SideChat.End")
+        }
+        // Closing only hides it: the chat's actions open it again.
         Button {
-          closeDialogPresented = true
+          dismiss()
         } label: {
           WorkChatGlassCircleLabel(systemName: "xmark", size: 36, glyphSize: 14)
         }
         .buttonStyle(.plain)
-        .confirmationDialog(
-          "Close the side chat?",
-          isPresented: $closeDialogPresented,
-          titleVisibility: .visible
-        ) {
-          Button("Hide") { dismiss() }
-          if case .open = state {
-            Button("End side chat", role: .destructive) {
-              Task { await end() }
-            }
-          }
-          Button("Cancel", role: .cancel) {}
-        } message: {
-          Text("Hide keeps it, and you can reopen it from Tools. Ending it deletes it and can't be undone.")
-        }
-        .accessibilityLabel("Close side chat")
+        .accessibilityLabel("Hide side chat")
         .accessibilityIdentifier("Work.SideChat.Close")
       }
     }
@@ -582,6 +719,13 @@ struct WorkSideChatPanel: View {
       Rectangle()
         .fill(ADEColor.textMuted.opacity(0.18))
         .frame(height: 0.5)
+    }
+  }
+
+  private var canEnd: Bool {
+    switch state {
+    case .open, .choice: return true
+    default: return false
     }
   }
 
@@ -658,8 +802,8 @@ extension WorkSessionDestinationView {
       errorMessage = reason
       return false
     }
-    // A bare `/side` with a side chat already open needs no round-trip.
-    if prompt.isEmpty, currentSideChatSessionId != nil {
+    // A bare `/side` with a current side chat needs no round-trip.
+    if prompt.isEmpty, currentSideChatSessionId != nil, currentSideChatStatus.turnsBehind <= 0 {
       openSideChatPanel()
       return true
     }
@@ -671,7 +815,17 @@ extension WorkSessionDestinationView {
     }
     sideChatPanelPresented = true
     do {
-      let result = try await syncService.startSideChat(mainSessionId: sessionId, text: prompt)
+      // A side chat behind this chat holds the prompt and asks whether to
+      // continue it or start fresh from the latest turn.
+      let result = try await syncService.startSideChat(mainSessionId: sessionId, text: prompt, reuse: .ask)
+      if result.needsChoice == true {
+        sideChatPanelState = .choice(
+          sideSessionId: result.session.sessionId,
+          prompt: prompt,
+          turnsBehind: max(1, result.turnsBehind ?? 1)
+        )
+        return true
+      }
       if case .open(let current, _) = sideChatPanelState, current == result.session.sessionId {
         // Already showing it; the prompt arrives on its transcript.
       } else {
@@ -680,8 +834,58 @@ extension WorkSessionDestinationView {
       return true
     } catch {
       ADEHaptics.error()
-      sideChatPanelState = .failed(error.localizedDescription)
+      sideChatPanelState = .failed(error.localizedDescription, prompt: prompt)
       return false
+    }
+  }
+
+  /// Whether this chat's side chat is answering, and how far behind it is.
+  var currentSideChatStatus: (answering: Bool, turnsBehind: Int) {
+    syncService.sideChatStatus(forMainSession: sessionId, summary: composerChatSummary, session: session ?? initialSession)
+  }
+
+  /// The chat's actions (⋯ Side chat): open the side chat, starting one when
+  /// the chat has none. One that is behind asks continue-or-fresh first.
+  @MainActor
+  func openSideChatFromActions() {
+    if let reason = sideChatUnavailableReason {
+      ADEHaptics.error()
+      errorMessage = reason
+      return
+    }
+    if currentSideChatSessionId != nil, currentSideChatStatus.turnsBehind <= 0 {
+      openSideChatPanel()
+      return
+    }
+    Task { @MainActor in _ = await openSideChatFromComposer(prompt: "") }
+  }
+
+  /// The person picked in the continue-or-fresh choice. The held prompt goes
+  /// to the side chat they picked. A failed Continue, or a fresh start that
+  /// failed before it ended the old side chat, leaves the choice up with why;
+  /// a fresh start that failed after that shows the failure.
+  @MainActor
+  func chooseSideChat(_ reuse: WorkSideChatReuse) async throws {
+    guard case .choice(let sideId, let prompt, let turnsBehind) = sideChatPanelState else { return }
+    if reuse == .fresh { sideChatPanelState = .starting(prompt: prompt) }
+    do {
+      let result = try await syncService.startSideChat(
+        mainSessionId: sessionId,
+        text: prompt,
+        reuse: reuse,
+        expectedSideSessionId: sideId
+      )
+      sideChatPanelState = .open(sideSessionId: result.session.sessionId, created: result.created ? result.session : nil)
+    } catch {
+      guard reuse == .fresh else { throw error }
+      // A fresh start that could not fork (the main chat is mid-turn) keeps
+      // the old side chat: back to the choice, which shows why.
+      if syncService.sideChatSessionId(forMainSession: sessionId, summary: composerChatSummary) == sideId {
+        sideChatPanelState = .choice(sideSessionId: sideId, prompt: prompt, turnsBehind: turnsBehind)
+        throw error
+      }
+      ADEHaptics.error()
+      sideChatPanelState = .failed(error.localizedDescription, prompt: prompt)
     }
   }
 
@@ -699,6 +903,7 @@ extension WorkSessionDestinationView {
       onEnd: {
         let shownSideSessionId: String? = {
           if case .open(let sideId, _) = sideChatPanelState { return sideId }
+          if case .choice(let sideId, _, _) = sideChatPanelState { return sideId }
           return nil
         }()
         try await syncService.endSideChat(mainSessionId: sessionId, expectedSideSessionId: shownSideSessionId)
@@ -717,6 +922,12 @@ extension WorkSessionDestinationView {
           }
         }
         sideChatPanelState = .closed
+      },
+      onChoose: { reuse in try await chooseSideChat(reuse) },
+      onCancelChoice: {
+        if case .choice(let sideId, _, _) = sideChatPanelState {
+          sideChatPanelState = .open(sideSessionId: sideId, created: nil)
+        }
       }
     )
     .environmentObject(syncService)
