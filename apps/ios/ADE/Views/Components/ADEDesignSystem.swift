@@ -573,36 +573,62 @@ enum ADEColor {
   /// near-white on dark). The label is whichever of black or white reads
   /// better on that fill.
   static func readableAccentFill(_ accent: Color, dark: Bool) -> (fill: Color, label: Color) {
-    let card: (r: Double, g: Double, b: Double) = dark ? (0x1a / 255.0, 0x18 / 255.0, 0x30 / 255.0) : (1, 1, 1)
+    let card: RGB = dark ? cardDarkRGB : cardLightRGB
     let shown = accentComponents(accent, dark: dark)
-    let fill: (r: Double, g: Double, b: Double)
+    let fill: RGB
     let fillColor: Color
     if wcagContrast(shown, card) >= 1.6 {
       fill = shown
       fillColor = accent
     } else {
-      fill = dark ? (0xE7 / 255.0, 0xE5 / 255.0, 0xE4 / 255.0) : (0x1a / 255.0, 0x1a / 255.0, 0x1e / 255.0)
+      fill = dark ? inkDarkRGB : inkLightRGB
       fillColor = Color(red: fill.r, green: fill.g, blue: fill.b)
     }
-    let onWhite = wcagContrast(fill, (1, 1, 1))
-    let onBlack = wcagContrast(fill, (0, 0, 0))
+    let onWhite = wcagContrast(fill, whiteRGB)
+    let onBlack = wcagContrast(fill, blackRGB)
     return (fillColor, onWhite >= onBlack ? .white : .black)
   }
 
-  private static func accentComponents(_ color: Color, dark: Bool) -> (r: Double, g: Double, b: Double) {
+  private typealias RGB = (r: Double, g: Double, b: Double)
+  private static func rgb(_ packed: UInt32) -> RGB {
+    let r = Double((packed >> 16) & 0xFF) / 255
+    let g = Double((packed >> 8) & 0xFF) / 255
+    let b = Double(packed & 0xFF) / 255
+    return (r, g, b)
+  }
+  /// `cardBackground` in each mode, and the ink a too-faint accent becomes.
+  private static let cardLightRGB: RGB = rgb(0xFFFFFF)
+  private static let cardDarkRGB: RGB = rgb(0x1A1830)
+  private static let inkLightRGB: RGB = rgb(0x1A1A1E)
+  private static let inkDarkRGB: RGB = rgb(0xE7E5E4)
+  private static let whiteRGB: RGB = rgb(0xFFFFFF)
+  private static let blackRGB: RGB = rgb(0x000000)
+
+  private static func accentComponents(_ color: Color, dark: Bool) -> RGB {
     let resolved = UIColor(color).resolvedColor(with: UITraitCollection(userInterfaceStyle: dark ? .dark : .light))
     var (r, g, b, a): (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
     resolved.getRed(&r, green: &g, blue: &b, alpha: &a)
     return (Double(r), Double(g), Double(b))
   }
 
-  private static func wcagContrast(_ x: (r: Double, g: Double, b: Double), _ y: (r: Double, g: Double, b: Double)) -> Double {
-    func channel(_ c: Double) -> Double { c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
-    func luminance(_ c: (r: Double, g: Double, b: Double)) -> Double {
-      0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
-    }
-    let (a, b) = (luminance(x), luminance(y))
-    return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+  private static func wcagContrast(_ x: RGB, _ y: RGB) -> Double {
+    let a = relativeLuminance(x)
+    let b = relativeLuminance(y)
+    let lighter: Double = max(a, b) + 0.05
+    let darker: Double = min(a, b) + 0.05
+    return lighter / darker
+  }
+
+  private static func relativeLuminance(_ c: RGB) -> Double {
+    let r: Double = linearChannel(c.r)
+    let g: Double = linearChannel(c.g)
+    let b: Double = linearChannel(c.b)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+  }
+
+  private static func linearChannel(_ c: Double) -> Double {
+    if c <= 0.03928 { return c / 12.92 }
+    return pow((c + 0.055) / 1.055, 2.4)
   }
 
   /// Dark enough that shading it further would erase the bubble's edges — the
