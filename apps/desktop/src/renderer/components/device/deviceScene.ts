@@ -1,5 +1,4 @@
-// Portions adapted from T3 Code (https://github.com/pingdotgg/t3code),
-// MIT License, Copyright (c) 2026 T3 Tools Inc. See NOTICE.
+// Portions adapted from MIT-licensed code; see NOTICE.
 // Adapted: the normalized-GLB display contract (one `device-screen` mesh,
 // portrait, front +Z, height 2.2) and the planar display UVs.
 import type {

@@ -4,7 +4,7 @@ import XCTest
 /// The approval card's text is the command the agent will run. A character a
 /// screen would not draw must be named in place, never drawn raw, and a long
 /// text must still show what it ends with. Same rules as desktop
-/// `shared/approvalText.ts` (T3 Code #43049).
+/// `shared/approvalText.ts`.
 final class WorkApprovalTextTests: XCTestCase {
   private func shown(_ text: String, limit: WorkApprovalTextLimit = .standard) -> String {
     workApprovalTextParts(text, limit: limit).parts.map(\.text).joined()

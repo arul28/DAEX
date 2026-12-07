@@ -2,8 +2,8 @@
 ;
 ; NSIS installers are 32-bit, so on 64-bit Windows $SYSDIR is SysWOW64 and its
 ; powershell.exe is the 32-bit one; on Windows on ARM that is x86 emulation,
-; which has been seen spinning at full CPU inside Get-CimInstance for hours
-; (T3 Code, pingdotgg/t3code#45719). With no timeout the installer then never
+; which has been seen spinning at full CPU inside Get-CimInstance for hours.
+; With no timeout the installer then never
 ; finishes, keeps its single-instance mutex, and every later update quits DAEX,
 ; meets the mutex and exits without installing. A 32-bit process reaches the
 ; native System32 through Sysnative; 32-bit Windows has no Sysnative and keeps

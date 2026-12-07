@@ -9791,7 +9791,7 @@ const GENERIC_REMAINDER_TOKENS = new Set([
   "ready", "response", "reply", "result", "output", "pass", "passed"
 ]);
 
-/** T3 Code's rule: a first prompt of this many words or fewer names the chat itself. */
+/** A first prompt of this many words or fewer names the chat itself. */
 const SHORT_TITLE_PROMPT_MAX_WORDS = 4;
 
 /** One line of at most {@link SHORT_TITLE_PROMPT_MAX_WORDS} words: titled from its own text, with no model call. */

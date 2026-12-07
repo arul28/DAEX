@@ -84,7 +84,6 @@ export function attachBackgroundDebInstallIfDebUpdater(updater: object): void {
  * failure: it stops the install, so the person is not asked twice and the app
  * is not relaunched on the old version. After a successful install, `doInstall` only relaunches, so the
  * normal `quitAndInstall` quits as usual (`before-quit-for-update` included).
- * Ported from T3 Code (pingdotgg/t3code#46949).
  */
 export function attachBackgroundDebInstall(updater: DebUpdaterInternals, DebUpdater: DebUpdaterClass): void {
   if (updater.installDebInBackground) return;

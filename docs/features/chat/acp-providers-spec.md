@@ -230,7 +230,7 @@ quirks, cancel/close/usage behavior and the slash-command allowlist.
   `end_turn` and no error (`turnEndReasonToStopReason`). DAEX reads the
   turn's `turn.ended` line from
   `<KIMI_CODE_HOME>/sessions/<ws>/<id>/agents/main/wire.jsonl` once the prompt
-  answers (`watchKimiTurnOutcome`, as T3 Code's `kimiAcp.ts`):
+  answers (`watchKimiTurnOutcome`):
   `provider.rate_limit` is a usage limit, any other failure fails the turn
   with Kimi's reason.
 - Caps (the same on 0.39.1, 2.1.1, 2.3.1 and 2.8.1): loadSession, list, resume,

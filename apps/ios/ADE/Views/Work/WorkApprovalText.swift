@@ -8,8 +8,8 @@ import SwiftUI
 // is not the one the agent will run. This file names each such character in
 // place (`\r`, `\b`, `\e`, `U+202E`) so the card can tint it.
 //
-// The Swift copy of desktop `apps/desktop/src/shared/approvalText.ts` (ported
-// from T3 Code #43049). Change both together. Callers mask secrets first
+// The Swift copy of desktop `apps/desktop/src/shared/approvalText.ts` (portions
+// adapted from MIT-licensed code; see NOTICE). Change both together. Callers mask secrets first
 // (`workRedactCommandLine`), then split the masked text here, so a secret stays
 // hidden and a hidden character in the masked text is still named.
 //

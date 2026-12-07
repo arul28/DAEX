@@ -6,7 +6,7 @@ import {
   hasHiddenApprovalChars,
 } from "./approvalText";
 
-// Ported from T3 Code #43049 (`threadRequests.test.ts`). Every character a
+// Portions adapted from MIT-licensed code; see NOTICE. Every character a
 // screen would not draw is written as an escape, so this file has none.
 describe("approvalTextParts", () => {
   it("names the characters of an approval that a screen would not draw", () => {

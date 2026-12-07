@@ -12,8 +12,8 @@ import { persistedPointerState } from "./providerThreadContinuity";
  * holds turns 1-3 natively (its own tool calls, file reads and reasoning), and
  * its prompt cache still covers them while the cache is warm. Starting a new
  * Codex thread instead replays the whole chat at full price and loses that
- * native memory. T3 Code ships the same two-layer model (an app thread plus a
- * native thread per provider with a sync point).
+ * native memory. The model is two layers: an app thread, plus a native thread
+ * per provider with a sync point.
  *
  * This module is the pure half: what a kept thread records, which fields name
  * it, and whether one may be resumed. `agentChatService` does the moves.

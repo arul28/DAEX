@@ -8,7 +8,7 @@
  * Loaded on first use (`MarkdownTable` imports it on click), so a transcript
  * never pays for it.
  *
- * Adapted from T3 Code's table painter (pingdotgg/t3code#43435, MIT).
+ * Portions adapted from MIT-licensed code; see NOTICE.
  */
 
 /** Space around the table, in CSS pixels, so the outer columns are not cut at the image edge. */

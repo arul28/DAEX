@@ -194,8 +194,8 @@ function firstNalType(data: Uint8Array): number | null {
  * - **Every keyframe carries its parameter sets.** `MediaCodec` sends SPS and
  *   PPS once, as a config packet, and its later IDRs come bare. The record
  *   for a keyframe is therefore the last SPS + PPS followed by the frame. A
- *   reader that missed the config packet decodes it anyway. (t3code's
- *   "Connecting video" loop came from keyframes that lacked them.)
+ *   reader that missed the config packet decodes it anyway. (Keyframes that
+ *   lack them leave a viewer stuck on "Connecting video".)
  * - **A config record only on a change.** The renderer rebuilds its decoder on
  *   every config record and then waits for a keyframe, so a config packet that
  *   names the same codec and size (an encoder reset, a keyframe request) does

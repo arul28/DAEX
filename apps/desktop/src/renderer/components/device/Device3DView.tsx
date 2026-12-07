@@ -1,5 +1,4 @@
-// Portions adapted from T3 Code (https://github.com/pingdotgg/t3code),
-// MIT License, Copyright (c) 2026 T3 Tools Inc. See NOTICE.
+// Portions adapted from MIT-licensed code; see NOTICE.
 // Adapted: the phone scene and the trackpad rule that ctrl-wheel and pinch
 // are camera zoom while a plain wheel is the DEVICE's scroll. The body and display live in `deviceScene.ts`.
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";

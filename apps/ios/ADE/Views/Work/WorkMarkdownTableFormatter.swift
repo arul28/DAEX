@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Copying a chat table
 
 // The text halves of a rendered table's Copy menu (`WorkMarkdownTable`): a
-// clean GFM table, and space-aligned columns for chat apps (T3 Code #44055).
+// clean GFM table, and space-aligned columns for chat apps.
 // Pure string work over the parsed cells, run only on a tap.
 
 /// A column's alignment, from the table's separator row.
@@ -92,7 +92,7 @@ func workMarkdownInlinePlainText(_ markdown: String) -> String {
 
 /// Columns a chat app's monospaced font gives the text. CJK, emoji, flags and
 /// keycaps count as two: close enough to East Asian Width for chat fonts, and
-/// the same rule as desktop and T3 Code.
+/// the same rule as desktop.
 func workMonospaceWidth(_ text: String) -> Int {
   text.reduce(0) { $0 + (workIsWideGrapheme($1) ? 2 : 1) }
 }
