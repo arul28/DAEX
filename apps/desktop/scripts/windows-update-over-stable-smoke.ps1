@@ -207,7 +207,8 @@ function Invoke-Installer([string]$Path, [string[]]$Arguments, [string]$Label) {
 
 # Waits for a brain of $Version that is not $PreviousPid. `runtime status`
 # only asks; it never starts or repairs the service, so the brain it finds is
-# the one the app started. A status call that hangs counts as "not up yet".
+# the one the app started. A status call that hangs or misses a busy brain
+# counts as "not up yet".
 function Wait-Brain([string]$Version, [int]$PreviousPid, [string]$Phase) {
   $deadline = [DateTime]::UtcNow.AddSeconds($brainTimeoutSeconds)
   $last = $null
@@ -219,7 +220,7 @@ function Wait-Brain([string]$Version, [int]$PreviousPid, [string]$Phase) {
     }
     Start-Sleep -Seconds 2
   }
-  Fail "${Phase}: no $Version brain came back within $brainTimeoutSeconds s. Last status:`n$(Format-CliResult $last)"
+  Fail "${Phase}: no $Version brain answered within $brainTimeoutSeconds s. Last status:`n$(Format-CliResult $last)"
 }
 
 function Test-ProcessIsBrain([int]$ProcessId) {
@@ -230,10 +231,8 @@ function Test-ProcessIsBrain([int]$ProcessId) {
 # The check the app runs before it starts the installer. A refusal, or a check
 # slower than the app's budget, is a refused update: the app keeps the old
 # version and says it could not update.
-function Invoke-PreUpdateCheck([string]$Phase) {
-  $before = (Invoke-Cli @("runtime", "status", "--json") 60).Json
-  if (-not $before -or $before.running -ne $true) { Fail "${Phase}: no brain was running before the update." }
-  $brainPid = [int]$before.pid
+function Invoke-PreUpdateCheck([string]$FromVersion, [string]$Phase) {
+  $brainPid = [int](Wait-Brain $FromVersion 0 "${Phase}, before the update").pid
   $supervisorPids = @(Get-ChannelSupervisors | ForEach-Object { [int]$_.ProcessId })
   if ($supervisorPids.Count -eq 0 -or @(Get-ChannelStartupEntryNames "stable").Count -eq 0) {
     Fail "${Phase}: the brain was not running as the background service (no supervisor or startup entry), so the update path cannot be tested."
@@ -363,10 +362,15 @@ try {
   Write-Step "Added project $script:projectId and chat $script:chatId with the $stableVersion CLI."
 
   # ------------------------------------------------------------ the updates
-  foreach ($updateName in @("Update 1 ($stableVersion to $newVersion)", "Update 2 ($newVersion to $newVersion)")) {
+  $updates = @(
+    @{ From = $stableVersion; Name = "Update 1 ($stableVersion to $newVersion)" },
+    @{ From = $newVersion; Name = "Update 2 ($newVersion to $newVersion)" }
+  )
+  foreach ($update in $updates) {
+    $updateName = $update.Name
     $phaseTimer = [Diagnostics.Stopwatch]::StartNew()
     Stop-App
-    $oldBrainPid = Invoke-PreUpdateCheck $updateName
+    $oldBrainPid = Invoke-PreUpdateCheck $update.From $updateName
     Invoke-Installer $newInstaller @("--updated", "/S", "--force-run") "${updateName}: the update installer"
     Write-Step "${updateName}: the installer finished."
     Wait-AppRunning $updateName
