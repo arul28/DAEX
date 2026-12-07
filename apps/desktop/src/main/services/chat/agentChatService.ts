@@ -79934,6 +79934,10 @@ export function createAgentChatService(args: {
             ...(steerId ? { steerId } : {}),
             error: getErrorMessage(error),
           });
+          // A steer refused because the turn changed: the new turn's own held
+          // messages get their pass; this one waits on the queue as before.
+          const turnNow = codexTurnTakingHeldSteers(managed, runtime);
+          turnChanged = turnNow != null && turnNow !== turnId;
           return;
         }
       }
