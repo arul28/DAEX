@@ -8,7 +8,7 @@ import { isClaudePassKey, type ProviderLoginProvider } from "./types/providerLog
 
 export const PROVIDER_LOGINS_CLOUD_SETTING = "providerLogins.cloud";
 
-// Kept here, not imported: this module has no runtime imports, so the renderer's settings chunk stays small.
+// Kept local rather than pulling in a larger utility bundle so the renderer's settings chunk stays small.
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

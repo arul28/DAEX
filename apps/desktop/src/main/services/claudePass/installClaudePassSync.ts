@@ -22,6 +22,7 @@ type Logger = {
 export async function installClaudePassSync(args: {
   staticOff: string | null;
   adeDir: string;
+  secretsDir?: string;
   logger: Logger;
 }): Promise<void> {
   if (args.staticOff) return;
@@ -63,7 +64,9 @@ export async function installClaudePassSync(args: {
     machineKey: () => {
       if (machineKey) return machineKey;
       try {
-        machineKey = getOrCreateLocalAccountMachineIdentity().machineKey?.trim() || null;
+        machineKey = getOrCreateLocalAccountMachineIdentity(
+          args.secretsDir ? { secretsDir: args.secretsDir } : undefined,
+        ).machineKey?.trim() || null;
       } catch {
         // No identity yet: no pass is on for this computer until there is one.
       }

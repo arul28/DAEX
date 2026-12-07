@@ -52,11 +52,25 @@ export function latestTurnErrorMessage(
   history: readonly AgentChatEventEnvelope[],
   turnId: string | null | undefined,
 ): string | null {
-  const wanted = turnId?.trim();
+  const wanted = turnId?.trim() || null;
+  if (wanted) {
+    for (let index = history.length - 1; index >= 0; index -= 1) {
+      const event = history[index]?.event;
+      if (event?.type !== "error" || event.turnId !== wanted) continue;
+      const text = event.message?.trim() || event.detail?.trim();
+      if (text) return text;
+    }
+  }
   for (let index = history.length - 1; index >= 0; index -= 1) {
     const event = history[index]?.event;
-    if (!event || event.type !== "error") continue;
-    if (wanted && event.turnId && event.turnId !== wanted) continue;
+    if (!event) continue;
+    if (wanted) {
+      const eventTurnId = "turnId" in event && typeof event.turnId === "string" ? event.turnId.trim() : "";
+      if (eventTurnId && eventTurnId !== wanted) break;
+      if ((event.type === "done" || event.type === "user_message") && (!eventTurnId || eventTurnId !== wanted)) break;
+    }
+    if (event.type !== "error") continue;
+    if (wanted && event.turnId) continue;
     const text = event.message?.trim() || event.detail?.trim();
     if (text) return text;
   }
@@ -93,12 +107,17 @@ export function resolveSubagentFailureKind(input: SubagentFailureKindInput): str
   return undefined;
 }
 
-export function isUsageLimitFailure(failureKind: string | null | undefined, failureMessage?: string | null): boolean {
+function isUsageLimitFailure(failureKind: string | null | undefined, failureMessage?: string | null): boolean {
   return failureKind === "usage_limit" || isUsageLimitFailureText(failureMessage);
 }
 
 function isAuthFailure(failureKind: string | null | undefined): boolean {
   return Boolean(failureKind && AUTH_FAILURE_KINDS.has(failureKind));
+}
+
+/** True when a failed child turn can benefit from a cross-account / cross-machine quota hint. */
+export function needsCrossAccountFailureHint(failureKind: string | null | undefined, failureMessage?: string | null): boolean {
+  return isUsageLimitFailure(failureKind, failureMessage) || isAuthFailure(failureKind);
 }
 
 /**
@@ -149,22 +168,25 @@ type AccountRoom = {
   fullest: { window: UsageWindow; resetAtMs: number } | null;
 };
 
-function parseFutureMs(iso: string | undefined, nowMs: number): number | null {
-  const ms = Date.parse(iso ?? "");
-  return Number.isFinite(ms) && ms > nowMs ? ms : null;
-}
-
-/** Null when there is no reading at all: no reading is not room. */
+/** Null when there is no usable reading at all: no reading is not room. */
 function accountRoom(windows: readonly UsageWindow[], nowMs: number): AccountRoom | null {
   if (windows.length === 0) return null;
+  let usable = false;
   let leftPercent = 100;
   const exhausted: AccountRoom["exhausted"] = [];
   let fullest: AccountRoom["fullest"] = null;
   for (const window of windows) {
-    if (window.unlimited || !Number.isFinite(window.percentUsed)) continue;
-    const resetAtMs = parseFutureMs(window.resetsAt, nowMs);
+    if (window.unlimited) {
+      usable = true;
+      continue;
+    }
+    if (!Number.isFinite(window.percentUsed)) continue;
+    usable = true;
+    const parsedReset = Date.parse(window.resetsAt ?? "");
+    const hasReset = Number.isFinite(parsedReset);
+    const resetAtMs = hasReset && parsedReset > nowMs ? parsedReset : null;
     // A window whose reset already passed is empty again, whatever it said.
-    const resetPassed = resetAtMs === null && Number.isFinite(Date.parse(window.resetsAt ?? ""));
+    const resetPassed = hasReset && resetAtMs === null;
     const used = resetPassed ? 0 : Math.min(100, Math.max(0, window.percentUsed));
     leftPercent = Math.min(leftPercent, 100 - used);
     if (used >= 100) exhausted.push({ window, resetAtMs });
@@ -172,15 +194,12 @@ function accountRoom(windows: readonly UsageWindow[], nowMs: number): AccountRoo
       fullest = { window: { ...window, percentUsed: used }, resetAtMs };
     }
   }
+  if (!usable) return null;
   const resets = exhausted.map((entry) => entry.resetAtMs);
   const backAtMs = exhausted.length > 0 && resets.every((ms): ms is number => ms !== null)
     ? Math.max(...resets)
     : null;
   return { leftPercent: Math.round(leftPercent), exhausted, backAtMs, fullest };
-}
-
-function hasRoom(room: AccountRoom | null): boolean {
-  return Boolean(room && room.exhausted.length === 0 && room.leftPercent > 0);
 }
 
 function accountName(account: UsageAccount): string {
@@ -218,8 +237,8 @@ export type CrossAccountFailureHintArgs = {
  * nothing useful about the provider.
  */
 export function formatCrossAccountFailureHint(args: CrossAccountFailureHintArgs): string | null {
+  if (!needsCrossAccountFailureHint(args.failureKind, args.failureMessage)) return null;
   const usageLimit = isUsageLimitFailure(args.failureKind, args.failureMessage);
-  if (!usageLimit && !isAuthFailure(args.failureKind)) return null;
   const provider = args.provider.trim().toLowerCase();
   if (!provider || !args.snapshot) return null;
   const nowMs = args.nowMs ?? Date.now();
@@ -239,7 +258,12 @@ export function formatCrossAccountFailureHint(args: CrossAccountFailureHintArgs)
   const currentRoom = accountRoom(windowsFor(current), nowMs);
   if (usageLimit && currentRoom) {
     const who = current ? `This ${providerName} account (${accountName(current)})` : `This ${providerName} account`;
-    const exhaustedWindow = currentRoom.exhausted[0]?.window;
+    // Name the exhausted window that determines `backAtMs` (the latest reset),
+    // not an earlier-resetting window like 5-hour when weekly is also exhausted.
+    const exhaustedEntry = currentRoom.backAtMs !== null
+      ? currentRoom.exhausted.find((entry) => entry.resetAtMs === currentRoom.backAtMs) ?? currentRoom.exhausted[0]
+      : currentRoom.exhausted[0];
+    const exhaustedWindow = exhaustedEntry?.window;
     if (exhaustedWindow && currentRoom.backAtMs !== null) {
       lines.push(`${who} is at its ${WINDOW_LABELS[exhaustedWindow.windowType] ?? exhaustedWindow.windowType} limit; it resets ${formatResetAt(currentRoom.backAtMs, nowMs)}.`);
     } else if (exhaustedWindow) {
@@ -256,7 +280,8 @@ export function formatCrossAccountFailureHint(args: CrossAccountFailureHintArgs)
   const localWithRoom: Array<{ account: UsageAccount; room: AccountRoom }> = [];
   const remoteWithRoom: Array<{ account: UsageAccount; room: AccountRoom }> = [];
   let soonest: { account: UsageAccount; atMs: number } | null = null;
-  let otherAccounts = 0;
+  let otherAccountsWithReading = 0;
+  let otherAccountsUnknown = 0;
   for (const account of accounts) {
     if (account === current || account.login === "signed_out") continue;
     // The same login under another account row is the same quota.
@@ -265,11 +290,15 @@ export function formatCrossAccountFailureHint(args: CrossAccountFailureHintArgs)
       const instance = instanceById.get(account.instanceId);
       if (instance && (!instance.signedIn || instance.sameLoginAs)) continue;
     }
-    otherAccounts += 1;
     const room = accountRoom(windowsFor(account), nowMs);
-    if (room && hasRoom(room)) {
+    if (!room) {
+      otherAccountsUnknown += 1;
+      continue;
+    }
+    otherAccountsWithReading += 1;
+    if (room.exhausted.length === 0 && room.leftPercent > 0) {
       (account.notSignedInHere ? remoteWithRoom : localWithRoom).push({ account, room });
-    } else if (room?.backAtMs != null && (!soonest || room.backAtMs < soonest.atMs)) {
+    } else if (room.backAtMs != null && (!soonest || room.backAtMs < soonest.atMs)) {
       soonest = { account, atMs: room.backAtMs };
     }
   }
@@ -285,16 +314,27 @@ export function formatCrossAccountFailureHint(args: CrossAccountFailureHintArgs)
     lines.push(`Another ${providerName} account (${accountName(account)}, ${room.leftPercent}% left) is signed in on ${machinesOf(account)} — not on this computer.`);
   }
 
-  if (usageLimit && otherAccounts > 0 && localWithRoom.length === 0 && remoteWithRoom.length === 0) {
-    // Nothing else has room: the soonest reset anywhere is when a retry can work.
-    const currentBack = currentRoom?.backAtMs ?? null;
-    const next = currentBack !== null && (!soonest || currentBack <= soonest.atMs)
-      ? { label: current ? accountName(current) : "this account", atMs: currentBack }
-      : soonest ? { label: accountName(soonest.account), atMs: soonest.atMs } : null;
-    if (next) {
-      lines.push(`No other ${providerName} account has room; the soonest reset is ${formatResetAt(next.atMs, nowMs)} (${next.label}). Retrying before then will fail the same way.`);
-    } else {
-      lines.push(`No other ${providerName} account has room. Retrying now will fail the same way.`);
+  if (usageLimit && localWithRoom.length === 0 && remoteWithRoom.length === 0) {
+    if (otherAccountsWithReading > 0 && otherAccountsUnknown === 0) {
+      // Every other account has a reading and none has room: the soonest reset is when a retry can work.
+      const currentBack = currentRoom?.backAtMs ?? null;
+      let next: { label: string; atMs: number } | null = null;
+      if (currentBack !== null && (!soonest || currentBack <= soonest.atMs)) {
+        next = { label: current ? accountName(current) : "this account", atMs: currentBack };
+      } else if (soonest) {
+        next = { label: accountName(soonest.account), atMs: soonest.atMs };
+      }
+      if (next) {
+        lines.push(`No other ${providerName} account has room; the soonest reset is ${formatResetAt(next.atMs, nowMs)} (${next.label}). Retrying before then will fail the same way.`);
+      } else {
+        lines.push(`No other ${providerName} account has room. Retrying now will fail the same way.`);
+      }
+    } else if (otherAccountsUnknown > 0) {
+      lines.push(
+        otherAccountsWithReading > 0
+          ? `Other polled ${providerName} accounts have no room; ${otherAccountsUnknown} other ${otherAccountsUnknown === 1 ? "account has" : "accounts have"} no usage reading yet.`
+          : `Other ${providerName} ${otherAccountsUnknown === 1 ? "account has" : "accounts have"} no usage reading yet.`,
+      );
     }
   }
   return lines.length > 0 ? lines.join("\n") : null;
@@ -322,7 +362,7 @@ function findCurrentAccount(
     }
   }
   const local = accounts.filter((account) => !account.notSignedInHere);
-  return local.length === 1 ? local[0]! : null;
+  return local.length === 1 ? local[0] ?? null : null;
 }
 
 export type SubagentFailureSummaryArgs = CrossAccountFailureHintArgs;

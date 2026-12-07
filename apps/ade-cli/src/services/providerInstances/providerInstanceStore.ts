@@ -90,8 +90,9 @@ type StoredInstance = {
   replacedAccount?: ProviderInstanceReplacedAccount;
   /**
    * A Claude pass of the ADE account (claudePassSync.ts), on a cloud computer
-   * only. The config home holds no login: the pass token is added to the
-   * Claude process env at its spawn (claudePassLaunch.ts), never written here.
+   * or an opted-in own computer. The config home holds no login: the pass token
+   * is added to the Claude process env at its spawn (claudePassLaunch.ts),
+   * never written here.
    */
   cloudPass?: StoredCloudPass;
 };
@@ -748,7 +749,11 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
    * or the user's own shell. `env` is a patch — the caller keeps its own
    * environment and never has `HOME` rewritten under it.
    */
+  const CLAUDE_PASS_ACCOUNT_MANAGED_MESSAGE =
+    "This account uses your Claude pass. Stop using the pass in Settings › Providers, or add a new account to sign in directly.";
+
   function loginCommandFor(instance: ProviderInstance): ProviderInstanceLoginCommand {
+    if (isClaudePassAccountId(instance.id)) throw new Error(CLAUDE_PASS_ACCOUNT_MANAGED_MESSAGE);
     return {
       command: resolveBinary(instance.provider),
       args: instance.provider === "claude" ? ["auth", "login"] : ["login"],
@@ -761,10 +766,11 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     };
   }
 
-  /** The provider CLI's own sign-out; the default is refused like `remove`. */
+  /** The provider CLI's own sign-out; the default and Claude pass accounts are refused like `remove`. */
   function logoutCommandFor(id: string): { instance: ProviderInstance; command: ProviderInstanceLoginCommand } {
     const instance = get(id);
     if (!instance) throw missingAccountError(String(id ?? "").trim());
+    if (isClaudePassAccountId(instance.id)) throw new Error(CLAUDE_PASS_ACCOUNT_MANAGED_MESSAGE);
     if (instance.isDefault) throw new Error("This account is the default. Make another account the default first.");
     const args = instance.provider === "claude" ? ["auth", "logout"] : ["logout"];
     return { instance, command: { ...loginCommandFor(instance), args } };
@@ -921,6 +927,9 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     if (signingOut.has(trimmed)) throw new Error("This account is already being signed out.");
     if (isDefaultProviderInstanceId(trimmed)) {
       throw new Error("The machine's own provider login cannot be removed; it is where the provider reads its config.");
+    }
+    if (isClaudePassAccountId(trimmed)) {
+      throw new Error(CLAUDE_PASS_ACCOUNT_MANAGED_MESSAGE);
     }
     if (defaultIdFor(record.provider, file) === trimmed) {
       throw new Error("This account is the default. Make another account the default first.");
@@ -1171,7 +1180,20 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       const pass = wanted.get(entry.id);
       if (!pass) {
         result.removed.push(entry.id);
-        removedEmails.set(entry.id, entry.cloudPass?.email ?? entry.account?.email ?? null);
+        const removedEmail = entry.cloudPass?.email ?? entry.account?.email ?? null;
+        removedEmails.set(entry.id, removedEmail);
+        // Remember the removed pass's email and folder so chats running on it
+        // migrate to a same-email native login when the pass steps aside.
+        file.removed = [
+          ...file.removed.filter((removed) => !(removed.id === entry.id && pathsEqual(removed.configHome, entry.configHome))),
+          {
+            id: entry.id,
+            provider: entry.provider,
+            label: removedEmail?.trim() || entry.label || entry.id,
+            configHome: entry.configHome,
+            removedAt: now().toISOString(),
+          },
+        ].slice(-MAX_REMOVED_RECORDS);
         brokenLogins.delete(entry.id);
         dirty = true;
         continue;
@@ -1192,13 +1214,14 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
         currentUser: options.currentWindowsUser,
       });
       kept.push(passRecord(pass, null, configHome));
+      file.removed = file.removed.filter((removed) => removed.id !== pass.id);
       result.added.push(pass.id);
       dirty = true;
     }
     file.instances = kept;
     const currentDefault = file.defaults.claude;
     if (args.preserveLocalDefault) {
-      if (applyLocalPassDefault(file, args.defaultId, removedEmails)) dirty = true;
+      if (applyLocalPassDefault(file, removedEmails)) dirty = true;
     } else if (args.defaultId && kept.some((entry) => entry.id === args.defaultId && entry.cloudPass)) {
       if (currentDefault !== args.defaultId) {
         file.defaults.claude = args.defaultId;
@@ -1226,16 +1249,10 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
    * `syncCloudPasses` on a person's own computer: "New chats" stays on an
    * account that is not a pass. Returns true when the default changed.
    */
-  function applyLocalPassDefault(file: RegistryFile, defaultId: string | null, removedEmails: ReadonlyMap<string, string | null>): boolean {
+  function applyLocalPassDefault(file: RegistryFile, removedEmails: ReadonlyMap<string, string | null>): boolean {
     const currentDefault = file.defaults.claude;
     const currentIsPass = Boolean(currentDefault && isClaudePassAccountId(currentDefault));
     const passHere = (id: string | null | undefined): boolean => Boolean(id && file.instances.some((entry) => entry.id === id && entry.cloudPass));
-    // A pass may take "New chats" only from another pass: no default means the base account holds it.
-    if (defaultId && passHere(defaultId) && currentIsPass) {
-      if (currentDefault === defaultId) return false;
-      file.defaults.claude = defaultId;
-      return true;
-    }
     if (!currentDefault || !currentIsPass || passHere(currentDefault)) return false;
     // The default pass left: the account of the same email signed in here takes over (a pass → own login upgrade).
     const email = removedEmails.get(currentDefault) ?? null;

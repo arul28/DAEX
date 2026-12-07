@@ -76,7 +76,7 @@ function stateColor(state: PassLine): string {
  * page): a pass card on the person's own computer, in the slot of a sign-in's
  * end date. The pass's state shows above it only when it needs attention.
  */
-export function LocalPassLine({ state, place = "here", onSignInHere }: { state: PassLine; place?: "here" | "there"; onSignInHere: () => void }) {
+export function LocalPassLine({ state, place, onSignInHere }: { state: PassLine; place: "here" | "there"; onSignInHere: () => void }) {
   return (
     <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
       {state.tone ? <span style={{ fontSize: 11, fontFamily: SANS_FONT, color: stateColor(state) }}>{state.text}</span> : null}

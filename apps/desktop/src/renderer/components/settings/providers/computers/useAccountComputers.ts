@@ -87,6 +87,25 @@ function bestKey(signIns: readonly ProviderLoginSignIn[], account: ProviderAccou
   return newest ? { key: newest.key, slot: newest.slot } : account.keys[0] ? { key: account.keys[0], slot: null } : null;
 }
 
+export const STOP_CLAUDE_PASS_IN_USE_LABEL = "Stop using anyway";
+
+/** Confirmation dialog before removing an opted-in Claude pass from one computer. */
+export function confirmStopClaudePass({
+  who,
+  where,
+  isThisComputer,
+}: {
+  who: string;
+  where: string;
+  isThisComputer: boolean;
+}): Promise<boolean> {
+  return confirmDialog({
+    title: `Stop using Claude pass on ${where}?`,
+    message: `${who} will no longer use your Claude pass ${isThisComputer ? "here" : "there"}. Your pass stays in your account and on ${BRAND.CLOUD_NAME}.`,
+    confirmLabel: "Stop using",
+  });
+}
+
 export function useAccountComputers({ where, account, providerLabel, shown, onSignIn }: {
   where: AccountsWhere;
   account: ProviderAccount;
@@ -131,7 +150,12 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
   const copyOff = copied && signIns.account?.thisComputer.capture === "off" ? signIns.account.thisComputer.message : null;
   const extraOnly = copies.length > 0 && copies.every((copy) => copy.slot === "extra" && provider === "codex");
   /** A Claude account's verified pass: a check carries it there at once (`computerSignInsModel`). */
-  const claudePassKey = provider === "claude" ? account.keys.find((key) => isClaudePassKey(key)) ?? null : null;
+  const claudePassKey = provider === "claude" ? account.keys.find(isClaudePassKey) ?? null : null;
+  const usesPass = (computerId: string) => Boolean(claudePassKey && !placeOf.get(computerId)?.own);
+  const movingStatus = (computerId: string, on: boolean) => {
+    if (usesPass(computerId)) return on ? "Adding Claude pass…" : "Stopping Claude pass…";
+    return on ? "Signing in…" : "Signing out…";
+  };
   const passEntry = claudePassKey ? signIns.account?.claudePasses?.find((pass) => pass.key === claudePassKey) : undefined;
   /** The computers chosen for the pass, as the account last said; undefined when it doesn't say. */
   const passMachines = passEntry && !passEntry.unreadable ? passEntry.onMachines : undefined;
@@ -162,7 +186,7 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
     }
     const away = computer.online ? "Can't be reached now" : "Offline";
     // A pass is chosen in the account, so a computer that is off picks it up when it's back.
-    if (claudePassKey && computer.machineKey && !place?.own) {
+    if (usesPass(computer.id) && computer.machineKey) {
       const chosenPass = passMachines?.includes(computer.machineKey);
       if (held) return passMachines && !chosenPass ? row(false, "Stops using Claude pass when it's back online") : row(true, place.how);
       return chosenPass ? row(true, "Uses Claude pass when it's back online") : row(false, away);
@@ -184,7 +208,7 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
       if (!move) return !row.on && !row.fixed && picks.has(computer.id) ? { ...row, on: true, status: "Sign in below" } : row;
       return "problem" in move
         ? { ...row, status: move.problem, problem: true }
-        : { ...row, on: move.on, status: claudePassKey && !placeOf.get(computer.id)?.own ? (move.on ? "Adding Claude pass…" : "Stopping Claude pass…") : move.on ? "Signing in…" : "Signing out…", busy: true };
+        : { ...row, on: move.on, status: movingStatus(computer.id, move.on), busy: true };
     });
 
   const settle = (id: string, move: Moving | null) => setMoving((current) => {
@@ -216,7 +240,7 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
       if (!ok) return null;
     }
     const done = await change(computer, pass ? `Stop using Claude pass on ${computerWords(computer)}?` : `Sign out of ${providerLabel} on ${computerWords(computer)}?`, (more) =>
-      bridge.setOnComputer({ provider, key: best?.key ?? null, on, machineKey, ...more }, via.pin), pass ? "Stop using anyway" : undefined);
+      bridge.setOnComputer({ provider, key: best?.key ?? null, on, machineKey, ...more }, via.pin), pass ? STOP_CLAUDE_PASS_IN_USE_LABEL : undefined);
     if (rival && best && done?.result === "done") await bridge.use({ provider, ...best }, via.pin);
     return done;
   };
@@ -236,7 +260,20 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
       confirmLabel: "Sign out",
       destructive: true,
     });
-    if (ok) await api.signOut({ id: instance.id });
+    if (ok) {
+      await api.signOut({ id: instance.id });
+      // If this computer also had a saved Claude pass opt-in for the same
+      // account (stepped aside while the native login existed), clear it so
+      // the next reconcile does not re-enable the computer behind the user.
+      const passOptedIn = claudePassKey && (!computer.machineKey || !passMachines || passMachines.includes(computer.machineKey));
+      const bridge = window.ade?.providerLogins;
+      if (passOptedIn && bridge?.setOnComputer) {
+        await bridge.setOnComputer(
+          { provider: "claude", key: claudePassKey, on: false, machineKey: null, evenIfInUse: true },
+          reach?.pin ?? null,
+        ).catch(() => undefined);
+      }
+    }
     return ok;
   };
 
@@ -296,13 +333,13 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
     if (row.fixed || row.busy) return;
     const on = !row.on;
     // A verified Claude pass goes there at once, and stops there the same way; a sign-in of its own signs out below.
-    if (claudePassKey && !placeOf.get(computer.id)?.own) {
+    if (usesPass(computer.id) && claudePassKey) {
       void (async () => {
         if (!on) {
-          const ok = await confirmDialog({
-            title: `Stop using Claude pass on ${computerWords(computer)}?`,
-            message: `${Who} will no longer use your Claude pass there. Your pass stays in your account and on ${BRAND.CLOUD_NAME}.`,
-            confirmLabel: "Stop using",
+          const ok = await confirmStopClaudePass({
+            who: Who,
+            where: computerWords(computer),
+            isThisComputer: computer.kind === "this",
           });
           if (!ok) return;
         }

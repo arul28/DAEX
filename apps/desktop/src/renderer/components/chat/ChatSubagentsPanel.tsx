@@ -409,26 +409,29 @@ function SectionDisclosure({ open, children }: { open: boolean; children: ReactN
   );
 }
 
-function EarlierToggle({
-  count,
-  clearedCount,
+function PaneFoldToggle({
+  label,
   expanded,
+  tone = "muted",
   onToggle,
 }: {
-  count: number;
-  clearedCount: number;
+  label: string;
   expanded: boolean;
+  tone?: "muted" | "failed";
   onToggle: () => void;
 }) {
+  const colorClass = tone === "failed"
+    ? "text-rose-300/60 hover:text-rose-300/85"
+    : "text-fg/40 hover:text-fg/60";
   return (
     <button
       type="button"
       onClick={onToggle}
       aria-expanded={expanded}
-      className="flex min-w-0 flex-1 items-center gap-1.5 px-2 py-1 text-left font-sans text-[10.5px] text-fg/40 transition-colors hover:text-fg/60"
+      className={`flex min-w-0 flex-1 items-center gap-1.5 px-2 py-1 text-left font-sans text-[10.5px] transition-colors ${colorClass}`}
     >
       <span aria-hidden>{expanded ? <CaretDown size={10} weight="bold" /> : <CaretRight size={10} weight="bold" />}</span>
-      <span className="whitespace-nowrap">Done ({count}){clearedCount ? ` · ${clearedCount} hidden` : ""}</span>
+      <span className="whitespace-nowrap">{label}</span>
     </button>
   );
 }
@@ -464,21 +467,6 @@ function PaneTextAction({ children, onClick, label }: { children: ReactNode; onC
  * One or two failures stay inline: a single failure needs no extra chrome.
  */
 const FAILED_FOLD_MIN = 3;
-
-/** The "Failed (N)" line: the Done line's shape with a quiet rose accent. */
-function FailedFoldToggle({ count, expanded, onToggle }: { count: number; expanded: boolean; onToggle: () => void }) {
-  return (
-    <button
-      type="button"
-      onClick={onToggle}
-      aria-expanded={expanded}
-      className="flex min-w-0 flex-1 items-center gap-1.5 px-2 py-1 text-left font-sans text-[10.5px] text-rose-300/60 transition-colors hover:text-rose-300/85"
-    >
-      <span aria-hidden>{expanded ? <CaretDown size={10} weight="bold" /> : <CaretRight size={10} weight="bold" />}</span>
-      <span className="whitespace-nowrap">Failed ({count})</span>
-    </button>
-  );
-}
 
 type ScalablePaneSectionKey = keyof PaneClearedStorageState;
 
@@ -625,7 +613,7 @@ function PaneScalableSection<T>({
         {failedFold && failedFold.items.length > 0 ? (
           <div className="px-2 pt-0.5" data-pane-failed-fold="">
             <div className="flex items-center rounded-md transition-colors hover:bg-rose-400/[0.04]">
-              <FailedFoldToggle count={failedFold.items.length} expanded={failedFold.open} onToggle={failedFold.onToggle} />
+              <PaneFoldToggle label={`Failed (${failedFold.items.length})`} tone="failed" expanded={failedFold.open} onToggle={failedFold.onToggle} />
               <span className="shrink-0 pl-1.5 pr-1">
                 <PaneTextAction label="Clear failed" onClick={() => failedFold.onClear(failedFold.items.map(idOf))}>Clear</PaneTextAction>
               </span>
@@ -640,7 +628,11 @@ function PaneScalableSection<T>({
         {groups.earlier.length > 0 || groups.clearedCount > 0 ? (
           <div className="px-2 pt-0.5">
             <div className="flex items-center rounded-md transition-colors hover:bg-fg/[0.035]">
-              <EarlierToggle count={groups.earlier.length} clearedCount={groups.clearedCount} expanded={earlierExpanded} onToggle={onToggleEarlier} />
+              <PaneFoldToggle
+                label={`Done (${groups.earlier.length})${groups.clearedCount ? ` · ${groups.clearedCount} hidden` : ""}`}
+                expanded={earlierExpanded}
+                onToggle={onToggleEarlier}
+              />
               {earlierExpanded && clearAction ? (
                 <span className="shrink-0 pl-1.5 pr-1">{clearAction}</span>
               ) : null}
@@ -1770,13 +1762,18 @@ export function ChatSubagentsPanel({
   const clearedBackgroundIds = useMemo(() => new Set(paneCleared.background), [paneCleared.background]);
   const clearedScheduleIds = useMemo(() => new Set(paneCleared.schedule), [paneCleared.schedule]);
 
+  const isPinnedSubagent = useCallback(
+    (snapshot: ChatSubagentSnapshot) =>
+      pinnedSubagentIds.has(snapshot.taskId) || pinnedSubagentIds.has(subagentIdentity(snapshot)),
+    [pinnedSubagentIds],
+  );
+
   const subagentGroups = useMemo(() => {
     const grouped = groupPaneSectionItems(subagents, {
       isEarlier: isEarlierSubagentSnapshot,
       // Clear hides finished rows; a row that is running again comes back.
       isCleared: (snapshot) => snapshot.status !== "running" && clearedSubagentIds.has(snapshot.taskId),
-      isPinned: (snapshot) =>
-        pinnedSubagentIds.has(snapshot.taskId) || pinnedSubagentIds.has(subagentIdentity(snapshot)),
+      isPinned: isPinnedSubagent,
     });
     const visible = (items: ChatSubagentSnapshot[]) => items.filter((item) => !hiddenDescendantIds.has(subagentIdentity(item)));
     return {
@@ -1784,7 +1781,7 @@ export function ChatSubagentsPanel({
       active: visible(grouped.active),
       earlier: visible(grouped.earlier),
     };
-  }, [clearedSubagentIds, hiddenDescendantIds, pinnedSubagentIds, subagents]);
+  }, [clearedSubagentIds, hiddenDescendantIds, isPinnedSubagent, subagents]);
   const backgroundGroups = useMemo(() => groupPaneSectionItems(healedBackgroundItems, {
     isEarlier: isEarlierBackgroundItem,
     isCleared: (snapshot) => clearedBackgroundIds.has(snapshot.id),
@@ -1799,15 +1796,24 @@ export function ChatSubagentsPanel({
   // Three or more failed rows fold behind one "Failed (N)" line under the live
   // rows. A selected or opened failed row stays in the fold (so a click never
   // makes it jump) and opens the fold instead, below.
-  const failedSubagentFold = useMemo(() => {
-    const failed = subagentGroups.active.filter((snapshot) => snapshot.status === "failed");
-    if (failed.length < FAILED_FOLD_MIN) return { items: [] as ChatSubagentSnapshot[], rest: subagentGroups.active, pinnedKey: "" };
+  const failedSubagentFold = useMemo((): {
+    items: ChatSubagentSnapshot[];
+    rest: ChatSubagentSnapshot[];
+    pinnedKey: string;
+  } => {
+    const failed: ChatSubagentSnapshot[] = [];
+    const rest: ChatSubagentSnapshot[] = [];
+    for (const snapshot of subagentGroups.active) {
+      if (snapshot.status === "failed") failed.push(snapshot);
+      else rest.push(snapshot);
+    }
+    if (failed.length < FAILED_FOLD_MIN) return { items: [], rest: subagentGroups.active, pinnedKey: "" };
     const pinnedKey = failed
-      .filter((snapshot) => pinnedSubagentIds.has(snapshot.taskId) || pinnedSubagentIds.has(subagentIdentity(snapshot)))
+      .filter(isPinnedSubagent)
       .map((snapshot) => snapshot.taskId)
       .join("\n");
-    return { items: failed, rest: subagentGroups.active.filter((snapshot) => snapshot.status !== "failed"), pinnedKey };
-  }, [pinnedSubagentIds, subagentGroups.active]);
+    return { items: failed, rest, pinnedKey };
+  }, [isPinnedSubagent, subagentGroups.active]);
   const failedFoldDefaultOpen = runningCount === 0 && failedSubagentFold.items.length < 4;
   const failedFoldIsOpen = failedFoldOpen ?? failedFoldDefaultOpen;
   useEffect(() => {
@@ -1817,11 +1823,9 @@ export function ChatSubagentsPanel({
     showAll.subagents
       ? { visible: failedSubagentFold.rest, hiddenCount: 0 }
       : capPaneSectionItems(failedSubagentFold.rest, SUBAGENTS_ACTIVE_CAP, (snapshot) => (
-          snapshot.status === "failed"
-          || pinnedSubagentIds.has(snapshot.taskId)
-          || pinnedSubagentIds.has(subagentIdentity(snapshot))
+          snapshot.status === "failed" || isPinnedSubagent(snapshot)
         ))
-  ), [failedSubagentFold.rest, pinnedSubagentIds, showAll.subagents]);
+  ), [failedSubagentFold.rest, isPinnedSubagent, showAll.subagents]);
   const cappedBackground = useMemo(() => (
     showAll.background
       ? { visible: backgroundGroups.active, hiddenCount: 0 }

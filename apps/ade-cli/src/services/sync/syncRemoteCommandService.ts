@@ -5088,6 +5088,13 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     const resolvedInstance = provider === "shell"
       ? null
       : resolveProviderInstanceForLaunch(provider, namedInstanceId || pickedInstanceId);
+    if (resolvedInstance?.id && resolvedInstance.id !== provider) {
+      await awaitCliProviderLogin(provider, {
+        event: "sync_remote.start_cli.provider_login",
+        logger: args.logger,
+        instanceId: resolvedInstance.id,
+      });
+    }
     const userMcp = provider === "shell"
       ? null
       : await resolveTrackedCliUserMcp({

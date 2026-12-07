@@ -8910,8 +8910,11 @@ export function createPtyService({
   };
 
   /** The sign-in gate before a CLI process starts (`awaitCliProviderLogin`). */
-  const awaitCliLogin = (provider: string | null | undefined): Promise<void> =>
-    awaitCliProviderLogin(provider, { event: "pty.provider_login_gate", logger });
+  const awaitCliLogin = (
+    provider: string | null | undefined,
+    instanceId?: string | null,
+  ): Promise<void> =>
+    awaitCliProviderLogin(provider, { event: "pty.provider_login_gate", logger, instanceId });
 
   /**
    * A Claude or Codex terminal whose recorded account was removed resumes on
@@ -9566,7 +9569,7 @@ export function createPtyService({
         runtimeCliLaunch = { ...runtimeCliLaunch, permissionMode: "edit" };
       }
       if (runtimeCliLaunch) {
-        await awaitCliLogin(String(runtimeCliLaunch.provider));
+        await awaitCliLogin(String(runtimeCliLaunch.provider), runtimeCliLaunch.instanceId ?? null);
         // A routed CLI (Claude Code on an OpenAI-only model) needs ADE's proxy
         // running before the synchronous materializer resolves its endpoint.
         await prepareHarnessLaunch({
@@ -12304,7 +12307,7 @@ export function createPtyService({
           },
         }) ?? resumableSession;
       }
-      await awaitCliLogin(provider);
+      await awaitCliLogin(provider, trackedCliResumeInstanceId(resumableSession.resumeMetadata));
       resumableSession = await settleRemovedAccountForResume(resumableSession);
       const codexComputerUse = provider === "codex"
         ? await resolveCodexComputerUseMcpConfig()
@@ -12430,7 +12433,7 @@ export function createPtyService({
 
       const ended = await resolveEndedResumeSession(sessionId, session);
       const { provider } = ended;
-      await awaitCliLogin(provider);
+      await awaitCliLogin(provider, trackedCliResumeInstanceId(ended.session.resumeMetadata));
       const resumableSession = await settleRemovedAccountForResume(ended.session);
       const codexComputerUse = provider === "codex"
         ? await resolveCodexComputerUseMcpConfig()
@@ -12977,7 +12980,7 @@ export function createPtyService({
           logger.info("pty.reattach_chat_cli_refused", { chatSessionId, toolType: session.toolType, reason: "sdk_chat" });
           throw markExpected(new Error(`Session '${chatSessionId}' is an agent chat, not a CLI session; it has no terminal to reattach.`), "user");
         }
-        await awaitCliLogin(provider);
+        await awaitCliLogin(provider, metadata ? trackedCliResumeInstanceId(metadata) : null);
         const codexComputerUse = metadata?.provider === "codex"
           ? await resolveCodexComputerUseMcpConfig()
           : null;

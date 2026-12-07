@@ -4955,8 +4955,6 @@ export {
 
 export {
   describeSpawnWakeGroup,
-  dropRedundantSpawnWakeDividers,
-  foldSpawnWakeDividers,
   groupSubagentCardGrids,
   meaningfulStoppedSummary,
   subagentCardGridColumns,

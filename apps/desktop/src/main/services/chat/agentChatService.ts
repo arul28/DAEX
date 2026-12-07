@@ -1557,7 +1557,7 @@ import {
 import { isUsageLimitFailureText, isUsageLimitTurn, parseUsageLimitResume } from "../../../shared/usageLimitResumePresentation";
 import {
   buildSubagentFailureSummary,
-  isUsageLimitFailure,
+  needsCrossAccountFailureHint,
   latestTurnErrorMessage,
   resolveSubagentFailureKind,
 } from "./spawnFailureDiagnostics";
@@ -28501,10 +28501,17 @@ export function createAgentChatService(args: {
       || pendingUsageLimitMoves.has(sessionId)
       || usageLimitHandoffInFlight.has(sessionId)
     ) return null;
+    const removedEmail = removed?.label?.includes("@") ? removed.label.trim().toLowerCase() : null;
+    const sameEmailTarget = removedEmail
+      ? instances.find((instance) => (
+        providerAccountCanTakeChats(instance) && instance.account?.email?.trim().toLowerCase() === removedEmail
+      ))
+      : undefined;
     const fallback = resolved.instance;
-    const target = providerAccountCanTakeChats(fallback)
-      ? fallback
-      : instances.find((instance) => providerAccountCanTakeChats(instance)) ?? fallback;
+    const target = sameEmailTarget
+      ?? (providerAccountCanTakeChats(fallback)
+        ? fallback
+        : instances.find((instance) => providerAccountCanTakeChats(instance)) ?? fallback);
     const oldLabel = removed?.label?.trim() || requestedId;
     const moving = (async (): Promise<AgentChatSwitchAccountResult> => {
       const moved = await moveChatToAccount(managed, target.id);
@@ -59761,7 +59768,7 @@ export function createAgentChatService(args: {
     const provider = child.session.provider;
     let snapshot: Pick<UsageSnapshot, "windows" | "accounts"> | null = null;
     let instances: ProviderInstance[] = [];
-    if (isUsageLimitFailure(failureKind, failureMessage) || failureKind === "auth") {
+    if (needsCrossAccountFailureHint(failureKind, failureMessage)) {
       try {
         snapshot = getAccountUsage()?.getUsageSnapshot() ?? null;
         if (isProviderInstanceProvider(provider)) instances = getMachineProviderInstanceStore().list(provider);

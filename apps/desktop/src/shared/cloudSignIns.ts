@@ -577,7 +577,8 @@ export type ClaudePassStatusEntry =
     endedAt: number | null;
     /**
      * Use from this pass's own turns, on the computer that answers (the cloud
-     * computer that ran them). `none_seen` until its first turn there: never 0 %.
+     * computer or opted-in own computer that ran them). `none_seen` until its
+     * first turn there: never 0 %.
      */
     use: ClaudePassUseView;
   }

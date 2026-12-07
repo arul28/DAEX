@@ -75,7 +75,7 @@ const GENERIC_FAILURE_LINE = /^(?:(?:subagent|chat|agent)\s+)?(?:turn\s+)?failed
  * generic "Turn failed." — so generic failures fold together, and identical
  * specific errors fold together under that error.
  */
-export function subagentFailureReasonOf(
+function subagentFailureReasonOf(
   event: Pick<SubagentResultCardRenderEvent, "error" | "summaryPreview">,
 ): string | null {
   const text = event.error?.trim() || event.summaryPreview?.trim() || "";
@@ -103,8 +103,8 @@ function stopSourceOf(event: SubagentResultCardRenderEvent): SubagentStoppedGrou
   return event.stopSource ?? "unknown";
 }
 
-function stopReasonOf(event: SubagentResultCardRenderEvent): string | null {
-  if (stoppedGroupCauseOf(event) === "failed") return subagentFailureReasonOf(event);
+function stopReasonOf(event: SubagentResultCardRenderEvent, cause: SubagentStoppedGroupCause | null): string | null {
+  if (cause === "failed") return subagentFailureReasonOf(event);
   return event.stopReason?.trim() || null;
 }
 
@@ -134,11 +134,15 @@ export function groupStoppedSubagentResultCards(
     const run = collectConsecutiveRun(rows, index, {
       isMember: isFoldableStoppedCard,
       isIgnorable: isHiddenBetweenStoppedCards,
-      canJoin: (first, candidate) => (
-        stoppedGroupCauseOf(first.event) === stoppedGroupCauseOf(candidate.event)
-        && stopSourceOf(first.event) === stopSourceOf(candidate.event)
-        && stopReasonOf(first.event) === stopReasonOf(candidate.event)
-      ),
+      canJoin: (first, candidate) => {
+        const firstCause = stoppedGroupCauseOf(first.event);
+        const candidateCause = stoppedGroupCauseOf(candidate.event);
+        return (
+          firstCause === candidateCause
+          && stopSourceOf(first.event) === stopSourceOf(candidate.event)
+          && stopReasonOf(first.event, firstCause) === stopReasonOf(candidate.event, candidateCause)
+        );
+      },
     });
     if (!run) {
       result?.push(row);
@@ -157,7 +161,7 @@ export function groupStoppedSubagentResultCards(
     const last = run.members[run.members.length - 1]!;
     const cause = stoppedGroupCauseOf(first.event)!;
     const stopSource = stopSourceOf(first.event);
-    const stopReason = stopReasonOf(first.event);
+    const stopReason = stopReasonOf(first.event, cause);
     const items: SubagentStoppedGroupItem[] = run.members.map(({ event }) => {
       const childSessionId = event.childSessionId?.trim() || null;
       return {
@@ -312,9 +316,9 @@ function isUnhappySpawnWakeDivider(row: ChatTranscriptRenderEnvelope): row is Sp
  * split the card grid. A divider with no card beside it (an older page, a
  * direct wake) keeps its row. Returns `rows` itself when nothing drops.
  */
-export function dropRedundantSpawnWakeDividers<Row extends ChatTranscriptRenderEnvelope>(rows: Row[]): Row[] {
+export function dropRedundantSpawnWakeDividers(rows: ChatTranscriptRenderEnvelope[]): ChatTranscriptRenderEnvelope[] {
   if (!rows.some(isUnhappySpawnWakeDivider)) return rows;
-  let dropped: Set<Row> | null = null;
+  let dropped: Set<ChatTranscriptRenderEnvelope> | null = null;
   let start = 0;
   for (let end = 0; end <= rows.length; end += 1) {
     if (end < rows.length && !isSpawnWakeBurstBoundary(rows[end]!)) continue;
@@ -369,10 +373,6 @@ function isFoldableSpawnWakeDivider(row: ChatTranscriptRenderEnvelope): row is S
   return isSpawnWakeDividerRow(row) && !row.event.bot;
 }
 
-function drawsNothingBetweenSpawnWakeDividers(row: ChatTranscriptRenderEnvelope): boolean {
-  return transcriptEventDrawsNothing(row.event);
-}
-
 /**
  * Two or more wake dividers in a row (stepping over rows that draw nothing,
  * such as each child's hidden report message) draw as ONE line on the first
@@ -391,18 +391,23 @@ export function foldSpawnWakeDividers(rows: ChatTranscriptRenderEnvelope[]): Cha
     const row = rows[index]!;
     const run = collectConsecutiveRun(rows, index, {
       isMember: isFoldableSpawnWakeDivider,
-      isIgnorable: drawsNothingBetweenSpawnWakeDividers,
+      isIgnorable: (candidate) => transcriptEventDrawsNothing(candidate.event),
     });
     if (!run) {
       result?.push(row);
       index += 1;
       continue;
     }
-    if (!result) result = rows.slice(0, index);
     const [leader, ...rest] = run.members;
+    if (!leader) {
+      result?.push(row);
+      index += 1;
+      continue;
+    }
+    if (!result) result = rows.slice(0, index);
     const siblings = rest.map((member) => ({ key: member.key, event: member.event }));
     // The leader stays where it was, so the line does not move as children join.
-    result.push(spawnWakeLine(leader!, siblings), ...run.skipped);
+    result.push(spawnWakeLine(leader, siblings), ...run.skipped);
     index = run.nextIndex;
   }
   return result ?? rows;
@@ -415,11 +420,6 @@ export const SPAWN_WAKE_STATUS_LABEL: Readonly<Record<SpawnWakeDividerRenderEven
   stopped: "stopped",
 };
 
-/** `usage_limit` → `usage limit`; the closed kinds are snake_case words. */
-function spawnWakeFailureKindLabel(kind: string): string {
-  return kind.replace(/[_-]+/g, " ").trim();
-}
-
 /**
  * The one sentence a grouped wake line says: `7 subagents failed · usage limit`
  * when every child ended the same way, `7 subagents · 2 done · 5 failed` when
@@ -427,22 +427,24 @@ function spawnWakeFailureKindLabel(kind: string): string {
  */
 export function describeSpawnWakeGroup(dividers: readonly SpawnWakeDividerRenderEvent[]): string {
   const count = dividers.length;
-  const noun = dividers.every((divider) => divider.spawnKind === "peer")
-    ? (count === 1 ? "chat" : "chats")
+  const singular = dividers.every((divider) => divider.spawnKind === "peer")
+    ? "chat"
     : dividers.every((divider) => divider.spawnKind === "subagent")
-      ? (count === 1 ? "subagent" : "subagents")
-      : (count === 1 ? "spawned chat" : "spawned chats");
+      ? "subagent"
+      : "spawned chat";
+  const noun = count === 1 ? singular : `${singular}s`;
   const statuses = (["completed", "failed", "stopped"] as const)
     .map((status) => ({ status, count: dividers.filter((divider) => divider.status === status).length }))
     .filter((entry) => entry.count > 0);
   const failureKinds = new Set(dividers.map((divider) => divider.failureKind?.trim() || ""));
-  const sharedFailureKind = failureKinds.size === 1 ? [...failureKinds][0]! : "";
-  if (statuses.length === 1) {
-    const label = SPAWN_WAKE_STATUS_LABEL[statuses[0]!.status];
+  const [onlyFailureKind = ""] = failureKinds;
+  const sharedFailureKind = failureKinds.size === 1 ? onlyFailureKind : "";
+  const [onlyStatus] = statuses;
+  if (statuses.length === 1 && onlyStatus) {
+    const label = SPAWN_WAKE_STATUS_LABEL[onlyStatus.status];
     const base = `${count} ${noun} ${label}`;
-    return statuses[0]!.status === "failed" && sharedFailureKind
-      ? `${base} · ${spawnWakeFailureKindLabel(sharedFailureKind)}`
-      : base;
+    const prettyKind = sharedFailureKind.replace(/[_-]+/g, " ").trim();
+    return onlyStatus.status === "failed" && prettyKind ? `${base} · ${prettyKind}` : base;
   }
   return [`${count} ${noun}`, ...statuses.map((entry) => `${entry.count} ${SPAWN_WAKE_STATUS_LABEL[entry.status]}`)].join(" · ");
 }

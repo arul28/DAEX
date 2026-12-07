@@ -32733,6 +32733,7 @@ async function runServe(
   void import("../../desktop/src/main/services/claudePass/installClaudePassSync").then(({ installClaudePassSync }) => installClaudePassSync({
     staticOff: providerLoginStaticOff,
     adeDir: layout.adeDir,
+    secretsDir: layout.secretsDir,
     logger: headlessProjectLogger,
   })).catch((error: unknown) => {
     headlessProjectLogger.warn("claude_pass.install_failed", { name: error instanceof Error ? error.name : "unknown" });

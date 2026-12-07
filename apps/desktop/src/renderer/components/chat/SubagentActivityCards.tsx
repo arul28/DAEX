@@ -798,11 +798,6 @@ export function stoppedResultOutcome(resultLanded: boolean): string {
   return resultLanded ? "report landed" : "work lost";
 }
 
-// A failed fold is the one stopped group that IS something breaking, so it
-// takes the error colour; `ChatCard` has no error tone, so the rail, glyph and
-// title are tinted here.
-const FAILED_GROUP_RAIL_STYLE: React.CSSProperties = { borderLeftColor: "rgb(252 165 165 / 0.5)" };
-
 export function SubagentStoppedGroupCard({
   event,
   laneId = null,
@@ -812,7 +807,8 @@ export function SubagentStoppedGroupCard({
 }) {
   const count = event.count;
   const failed = event.cause === "failed";
-  const [expanded, setExpanded] = useState(count <= (failed ? 4 : 6));
+  const [expandedOverride, setExpandedOverride] = useState<boolean | null>(null);
+  const expanded = expandedOverride ?? count <= (failed ? 4 : 6);
   const agents = `${count} ${count === 1 ? "agent" : "agents"}`;
   const headline = stoppedGroupHeadline(agents, event);
 
@@ -820,27 +816,25 @@ export function SubagentStoppedGroupCard({
     <ChatCard
       skin="rail"
       tone="warn"
-      style={failed ? FAILED_GROUP_RAIL_STYLE : undefined}
       data-subagent-group-cause={event.cause}
     >
       <ChatCardRow
         tone="warn"
         icon={failed ? X : Stop}
-        className={failed ? "[&>span:first-child]:text-red-300/85" : undefined}
         action={(
-          <span className={failed ? "text-red-100/55" : "text-amber-100/55"}>
+          <span className="text-amber-100/55">
             {expanded ? <CaretDown size={12} weight="bold" aria-hidden /> : <CaretRight size={12} weight="bold" aria-hidden />}
           </span>
         )}
       >
         <button
           type="button"
-          onClick={() => setExpanded((value) => !value)}
+          onClick={() => setExpandedOverride(!expanded)}
           aria-expanded={expanded}
           title={failed ? headline : undefined}
           className="min-w-0 text-left"
         >
-          <ChatCardTitle className={failed ? "text-red-100/85" : "text-amber-100/85"}>{headline}</ChatCardTitle>
+          <ChatCardTitle className="text-amber-100/85">{headline}</ChatCardTitle>
         </button>
       </ChatCardRow>
       {expanded ? (

@@ -51,7 +51,7 @@ import { PROVIDER_LOGIN_CARRY } from "./providerLoginCarry";
 import { setCopilotCarriedToken } from "./providerLoginCopilotEnv";
 import { createCodexAccounts } from "./providerLoginCodexAccounts";
 import { createGate } from "./providerLoginGate";
-import { installProviderLoginGate, installSharedSignOut } from "./providerLoginHooks";
+import { installProviderLoginGate, installSharedSignOut, notifyProviderLoginPass } from "./providerLoginHooks";
 import { removeProviderLoginState } from "./providerLoginState";
 import { createStatus } from "./providerLoginStatus";
 import { OFF_MESSAGES, SHORT_WAIT_GATE_LIMIT_MS, createSyncShared, isSavedKeySource, type ProviderLoginSyncDeps, type SyncJobs } from "./providerLoginSyncShared";
@@ -246,6 +246,12 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
       metaMemo.clear();
       s.stateCache = null;
       setCopilotCarriedToken(null);
+      notifyProviderLoginPass({
+        accountUserId: null,
+        cloudComputer: deps.cloudComputer,
+        providers: ["claude"],
+        captureOff: "signed_out",
+      });
       try {
         removeProviderLoginState(deps.adeDir);
       } catch (error) {
