@@ -24,6 +24,7 @@ import {
   mergeIssuePages,
   readCachedSearch,
   readSearchPage,
+  readerKeyOfCacheKey,
   searchCacheKey,
   type LinearIssueBrowserFilters,
   type ServerOrder,
@@ -286,7 +287,11 @@ export function useLinearBrowserData({
     if (!cachedResult && !append) {
       // Never read: show what other lists already hold of it meanwhile.
       const known = knownIssuesForSearch(entry, args, issuesRef.current);
-      if (known) setIssues(known);
+      if (known) {
+        setIssues(known);
+        // These rows are no list's page: going back to the last filters must not count them as its.
+        setListedKey(null);
+      }
     }
     setLoadingIssues(force || append || !cachedResult);
     setAppendingMore(append);
@@ -318,11 +323,16 @@ export function useLinearBrowserData({
   // When only Linear can say (a text query, a view, a label), it is asked again.
   useEffect(() => subscribeIssueCreated((event) => {
     if (event.provider !== "linear") return;
+    // Another reader's issue is another Linear workspace's.
+    if ((event.readerKey ?? null) !== readerKeyOfCacheKey(cacheKey)) return;
     const args = buildIssueSearchArgs(filters, null, { order: serverOrder, showCompletedIssues });
     const viewerId = getBrowserCacheEntry(cacheKey).quickView?.viewer?.id ?? null;
     const matches = issueMatchesSearch(event.issue, args, viewerId);
     if (matches === null) searchIssues(false, true);
-    else if (matches) setIssues((current) => mergeIssuePages([event.issue], current));
+    else if (matches && !issuesRef.current.some((listed) => listed.id === event.issue.id)) {
+      setIssues((current) => mergeIssuePages([event.issue], current));
+      setSearchTotalCount((total) => (total == null ? total : total + 1));
+    }
   }), [cacheKey, filters, searchIssues, serverOrder, showCompletedIssues]);
 
   // Only a new refresh press forces a reload; a project or machine switch

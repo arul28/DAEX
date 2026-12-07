@@ -39,7 +39,8 @@ function issueNode(number: number, over: Record<string, unknown> = {}): Record<s
     relations: { nodes: [] }, comments: { nodes: [] }, attachments: { nodes: [] }, ...over,
   };
 }
-const issues = Array.from({ length: 250 }, (_, index) => issueNode(250 - index));
+const freshIssues = () => Array.from({ length: 250 }, (_, index) => issueNode(250 - index));
+let issues = freshIssues();
 
 /** The state part of a Linear issue filter (type or id), so counts match the lists. */
 function matchesFilter(node: Record<string, unknown>, filter: Record<string, any> | null): boolean {
@@ -97,6 +98,8 @@ const credentials = { getStatus: () => ({ tokenStored: true, authMode: "manual",
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
 let service: Record<string, (...args: unknown[]) => unknown>;
 const start = () => {
+  // Every run starts from the same 250 issues: creates do not carry over.
+  issues = freshIssues();
   const client = createLinearClient({ credentials: credentials as never, fetchImpl, logger: logger as never });
   const runtime = new Proxy({ linearIssueTracker: createLinearIssueTracker({ client }), linearCredentialService: credentials, logger, projectRoot: "/nowhere" }, {
     get: (target, key) => (target as Record<PropertyKey, unknown>)[key] ?? null,

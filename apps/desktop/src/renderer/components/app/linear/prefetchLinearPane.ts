@@ -18,11 +18,11 @@ import { linearScopeViewType } from "./linearScope";
  * page of its list) into the caches the window opens from. A click while the
  * read is in flight joins it. Nothing when a fresh page is already held.
  */
-export function prefetchLinearPane(projectRoot: string | null | undefined, pin: OpenProjectBinding): void {
+export async function prefetchLinearPane(projectRoot: string | null | undefined, pin: OpenProjectBinding): Promise<void> {
   if (!browserIsOnline() || !window.ade?.cto?.searchLinearIssues) return;
   const filters = safeLoadFilters(projectRoot);
   const scope = activeLinearScope(filters);
-  const prefs = prefetchLinearDisplayPreferences(
+  const prefs = await prefetchLinearDisplayPreferences(
     pin,
     linearScopeViewType(scope, filters.statePreset),
     scope.kind === "view" ? scope.id : null,

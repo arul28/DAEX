@@ -29,9 +29,10 @@ afterEach(() => {
 
 describe("list reads overtaken by a create", () => {
   it.each([
-    { name: "a backlog list keeps a new backlog issue", created: issue("new", "backlog"), joins: true },
-    { name: "a backlog list leaves out a new started issue", created: issue("new", "started"), joins: false },
-  ])("$name", async ({ created, joins }) => {
+    { name: "a backlog list keeps a new backlog issue", created: issue("new", "backlog"), readerKey: pin.key, joins: true },
+    { name: "a backlog list leaves out a new started issue", created: issue("new", "started"), readerKey: pin.key, joins: false },
+    { name: "another reader's issue is another workspace's", created: issue("new", "backlog"), readerKey: "remote:other:proj", joins: false },
+  ])("$name", async ({ created, readerKey, joins }) => {
     vi.resetModules();
     let answer!: (result: CtoSearchLinearIssuesResult) => void;
     const searchLinearIssues = vi.fn(() => new Promise<CtoSearchLinearIssuesResult>((resolve) => { answer = resolve; }));
@@ -43,7 +44,7 @@ describe("list reads overtaken by a create", () => {
     const args = { stateTypes: ["backlog"], first: 50, after: null };
     const read = data.readSearchPage(entry, args, pin);
     // The issue is made while Linear works on the read, and Linear answers from before it.
-    announceIssueCreated({ provider: "linear", issue: created });
+    announceIssueCreated({ provider: "linear", issue: created, readerKey });
     answer(page([issue("old", "backlog")]));
     const result = await read;
 

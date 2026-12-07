@@ -13,6 +13,7 @@ const flag = (name, fallback) => {
   return index >= 0 ? process.argv[index + 1] : fallback;
 };
 const runs = Number(flag("--runs", "5"));
+if (!Number.isInteger(runs) || runs < 1) throw new Error(`--runs needs a whole number of 1 or more, not ${flag("--runs", "")}`);
 const lag = Number(flag("--lag", "0"));
 const app = flag("--app", "http://127.0.0.1:5899/");
 const brain = Number(flag("--brain-port", "4599"));
@@ -165,7 +166,13 @@ await client.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${install
 async function paneThenNew() {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const find = (selector, text) => [...document.querySelectorAll(selector)].find((node) => node.textContent.trim().startsWith(text));
-  const until = async (done) => { while (!done()) await new Promise((resolve) => requestAnimationFrame(resolve)); };
+  const until = async (done, limit = 40000) => {
+    const start = performance.now();
+    while (!done()) {
+      if (performance.now() - start > limit) throw new Error(`timed out: ${done}`);
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    }
+  };
   await until(() => document.querySelector('[aria-label="Linear quick view"]') || find("button", "Skip setup"));
   find("button", "Skip setup")?.click();
   await until(() => document.querySelector('[aria-label="Linear quick view"]'));
@@ -189,6 +196,9 @@ for (let run = 0; run <= runs; run += 1) {
   await client.send("Page.navigate", { url: app });
   await new Promise((resolve) => setTimeout(resolve, 3000));
   result.browseThenNewFormReady = await evaluate(paneThenNew);
+  // A measured step that timed out fails the run instead of dropping out of the medians.
+  const missed = Object.entries(result).filter(([, value]) => value === null).map(([key]) => key);
+  if (missed.length > 0) throw new Error(`run ${run}: timed out on ${missed.join(", ")}`);
   // Run 0 warms the dev server and the JIT; it does not count.
   if (run > 0) results.push(result);
   console.error(run, JSON.stringify(result));

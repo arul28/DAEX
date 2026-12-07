@@ -249,9 +249,17 @@ export function LinearQuickViewButton({
   // the place that fixes it.
   const handlePaneOpenRequest = useCallback(() => {
     // A connection confirmed in the last minute opens the pane at once; a
-    // remembered "not connected" is asked again before it sends to Settings.
+    // remembered "not connected" is asked again before it sends to Settings,
+    // a "not connected" read just now is not.
+    const askedAt = Date.now();
     void loadVisibility()
-      .then((cachedVisible) => cachedVisible || loadVisibility({ force: true }))
+      .then((cachedVisible) => {
+        if (cachedVisible) return true;
+        const entry = activeProjectRoot && linearReaderPin
+          ? linearVisibilityCacheByProject.get(linearVisibilityKey(activeProjectRoot, linearReaderPin.key))
+          : undefined;
+        return entry && entry.checkedAtMs >= askedAt ? false : loadVisibility({ force: true });
+      })
       .then((nextVisible) => {
         setVisible(nextVisible);
         if (nextVisible) {
@@ -265,7 +273,7 @@ export function LinearQuickViewButton({
         setVisible(false);
         openLinearSettings();
       });
-  }, [loadVisibility, openLinearSettings]);
+  }, [activeProjectRoot, linearReaderPin, loadVisibility, openLinearSettings]);
 
   useEffect(() => {
     if (variant !== "icon") return;
@@ -402,9 +410,9 @@ export function LinearQuickViewButton({
   const setOpenIntent = useIntentTarget(() => {
     if (open) return;
     void Promise.all([importPaneModal(), importIssueBrowser(), import("./linear/prefetchLinearPane")])
-      .then(([, , { prefetchLinearPane }]) => {
-        if (linearReaderPin && !isAdeCloudBinding(linearReaderPin)) prefetchLinearPane(project?.rootPath, linearReaderPin);
-      })
+      .then(([, , { prefetchLinearPane }]) => (
+        linearReaderPin && !isAdeCloudBinding(linearReaderPin) ? prefetchLinearPane(project?.rootPath, linearReaderPin) : undefined
+      ))
       .catch((error: unknown) => console.debug("[linear] pane preload failed", error));
   }, OPEN_INTENT_DWELL_MS);
 

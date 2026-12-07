@@ -104,9 +104,14 @@ export function cachedLinearBrowserIssues(): NormalizedLinearIssue[] {
   return [...byId.values()];
 }
 
-/** Issues made in this window, newest last, so a read that began before one still shows it. */
-const createdIssues: Array<{ seq: number; issue: NormalizedLinearIssue }> = [];
+/**
+ * Issues made in this window, newest last, with the reader copy that made them
+ * (its Linear workspace), so a read that began before one still shows it.
+ */
+const createdIssues: Array<{ seq: number; issue: NormalizedLinearIssue; readerKey: string | null }> = [];
 let createdSeq = 0;
+/** The create sequence each list read began at. */
+const readStartSeq = new WeakMap<Promise<CtoSearchLinearIssuesResult>, number>();
 const MAX_CREATED_KEPT = 20;
 
 /** `result` with `issues` added where they surely belong (a first page, a sure match). */
@@ -127,21 +132,26 @@ function withCreatedIssues(
   };
 }
 
-// A new issue may belong in any list read before it: a first page it surely
-// belongs in holds it at once, so a list painted from the cache never drops it
-// until Linear answers. Every list is read again the next time it shows.
+// A new issue may belong in any list read before it: a first page of the same
+// reader (the same Linear workspace) that it surely belongs in holds it at
+// once, so a list painted from the cache never drops it until Linear answers.
+// Every list is read again the next time it shows.
 subscribeIssueCreated((event) => {
   if (event.provider !== "linear") return;
   const { issue } = event;
+  const readerKey = event.readerKey ?? null;
   createdSeq += 1;
-  createdIssues.push({ seq: createdSeq, issue });
+  createdIssues.push({ seq: createdSeq, issue, readerKey });
   if (createdIssues.length > MAX_CREATED_KEPT) createdIssues.shift();
-  for (const entry of linearIssueBrowserCache.values()) {
+  for (const [cacheKey, entry] of linearIssueBrowserCache) {
+    const sameReader = readerKey != null && readerKeyOfCacheKey(cacheKey) === readerKey;
     const viewerId = entry.quickView?.viewer?.id ?? null;
     for (const [key, search] of entry.searches) {
       search.fetchedAt = 0;
       // The cache key is the search's own args (`searchCacheKey`).
-      if (search.result) search.result = withCreatedIssues(search.result, JSON.parse(key) as CtoSearchLinearIssuesArgs, viewerId, [issue]);
+      if (sameReader && search.result) {
+        search.result = withCreatedIssues(search.result, JSON.parse(key) as CtoSearchLinearIssuesArgs, viewerId, [issue]);
+      }
     }
     entry.counts.clear();
   }
@@ -317,28 +327,34 @@ export function readSearchPage(
 ): Promise<CtoSearchLinearIssuesResult> {
   const key = searchCacheKey(args);
   const cached = entry.searches.get(key);
-  if (cached?.promise) return cached.promise;
+  // A read that began before an issue was made answers from before it, so a
+  // caller after the create starts its own read instead of joining that one.
+  if (cached?.promise && readStartSeq.get(cached.promise) === createdSeq) return cached.promise;
   const seqAtStart = createdSeq;
-  const promise = window.ade.cto!.searchLinearIssues(args, pin).then(
+  const promise: Promise<CtoSearchLinearIssuesResult> = window.ade.cto!.searchLinearIssues(args, pin).then(
     (answer) => {
-      if (createdSeq === seqAtStart) {
-        rememberSearchResult(entry, key, answer);
-        return answer;
+      // Linear may have answered from before an issue this reader made
+      // meanwhile: show the issue, and read the list again the next time.
+      const created = createdIssues
+        .filter((item) => item.seq > seqAtStart && item.readerKey === pin.key)
+        .map((item) => item.issue);
+      const result = created.length > 0 ? withCreatedIssues(answer, args, entry.quickView?.viewer?.id ?? null, created) : answer;
+      // A newer read of the same page owns the cache entry now.
+      if (entry.searches.get(key)?.promise === promise) {
+        rememberSearchResult(entry, key, result);
+        const stored = entry.searches.get(key);
+        if (stored && createdSeq !== seqAtStart) stored.fetchedAt = 0;
       }
-      // Linear answered from before an issue made meanwhile: show the issue,
-      // and read the list again the next time it shows.
-      const created = createdIssues.filter((item) => item.seq > seqAtStart).map((item) => item.issue);
-      const result = withCreatedIssues(answer, args, entry.quickView?.viewer?.id ?? null, created);
-      rememberSearchResult(entry, key, result);
-      const stored = entry.searches.get(key);
-      if (stored) stored.fetchedAt = 0;
       return result;
     },
     (error: unknown) => {
-      entry.searches.set(key, { result: cached?.result ?? null, fetchedAt: cached?.fetchedAt ?? 0, promise: null });
+      // Only the read ends: what changed meanwhile (an issue made, a stale mark) stays.
+      const latest = entry.searches.get(key);
+      if (latest?.promise === promise) entry.searches.set(key, { ...latest, promise: null });
       throw error;
     },
   );
+  readStartSeq.set(promise, seqAtStart);
   entry.searches.set(key, { result: cached?.result ?? null, fetchedAt: cached?.fetchedAt ?? 0, promise });
   return promise;
 }

@@ -203,14 +203,20 @@ function readView(target: ViewTarget, force = false): void {
     });
 }
 
-/** Starts the read a view makes when it opens, and answers the settings known now. */
-export function prefetchLinearDisplayPreferences(
+/**
+ * Starts the read a view makes when it opens, and answers its settings once
+ * that read settles (the defaults when it fails), so a prefetch asks Linear
+ * for the page in the order the view will show.
+ */
+export async function prefetchLinearDisplayPreferences(
   pin: OpenProjectBinding,
   viewType: LinearIssueViewType,
   customViewId: string | null,
-): LinearDisplayPreferences {
+): Promise<LinearDisplayPreferences> {
   const key = viewCacheKey(pin.key, viewType, customViewId);
   readView({ key, pin, viewType, customViewId });
+  // The read catches its own failure, so this never throws.
+  await entryFor(key).promise;
   return entryFor(key).prefs;
 }
 

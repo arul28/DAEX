@@ -74,7 +74,8 @@ export function issueCreateRequestFromSelection(
 
 /** A just-created issue, for the panes to select. */
 export type IssueCreatedEvent =
-  | { provider: "linear"; issue: NormalizedLinearIssue }
+  /** `readerKey`: the pin key of the machine copy that made it (its Linear workspace). */
+  | { provider: "linear"; issue: NormalizedLinearIssue; readerKey?: string | null }
   | { provider: "github"; owner: string; repo: string; number: number }
   | { provider: "jira"; siteUrl: string; key: string; projectKey?: string };
 

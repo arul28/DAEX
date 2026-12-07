@@ -444,7 +444,7 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
         });
         captureIssueCreated("linear");
         noteLinearIssueCreated(projectRoot, issue);
-        announceIssueCreated({ provider: "linear", issue });
+        announceIssueCreated({ provider: "linear", issue, readerKey: pin?.key ?? null });
         if (!createMore && request.origin !== "pane") {
           openIssueRef({ ref: { provider: "linear", identifier: issue.identifier, url: issue.url }, source: "issue-viewer" });
         }

@@ -6,7 +6,6 @@ import type {
   OpenProjectBinding,
 } from "../../../shared/types";
 import { useActiveProjectRoot } from "../../state/appStore";
-import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 import { useActiveRepositoryReader } from "../../state/repositoryScope";
 import { cacheScopePin } from "../../lib/tabBindingKey";
 import { applyIssueEdit, type LinearIssueEdit } from "../app/linearIssueBrowserModel";
@@ -177,15 +176,6 @@ type CatalogEntry = {
 
 const catalogs = new Map<string, CatalogEntry>();
 const EMPTY_CATALOG_ENTRY: CatalogEntry = { data: null, fetchedAt: 0, promise: null };
-
-// Issues and catalogs are read through the project's reader, which may be
-// another machine's copy: they belong to the signed-in account. The keys name
-// the project, not the copy, so a change of account drops them all.
-registerAccountOwnedCache("linear issue store", () => {
-  issues.entries.clear();
-  catalogs.clear();
-  notify();
-});
 
 /** The catalog is the machine's Linear connection; the tab's own machine shares the unpinned entry. */
 function catalogKey(projectRoot: string | null, pin: LinearPin): string {
