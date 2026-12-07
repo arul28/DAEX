@@ -168,6 +168,8 @@ done
 # drive either way) leaves the drive's earlier release in place, so a release
 # that rebuilds the template can never leave new Macs with no DAEX.
 ade_dir="$HOME/drive/.daex/ade.next"
+# A failed step leaves no half copy on the drive (a stop saves it either way).
+trap 'rm -rf "$HOME/drive/.daex/ade.next" "$stage"' EXIT
 rm -rf "$ade_dir"
 mkdir -p "$ade_dir/bin" "$ade_dir/runtime"
 cp -a "$stage/home/.ade/bin/ade" "$ade_dir/bin/ade"
@@ -179,7 +181,7 @@ DO_NOT_TRACK=1 ADE_SENTRY_DISABLED=1 ADE_TEMPLATE_CHECK=1 "$daex_bin" --version
 ${daexCheck}
 rm -rf "$HOME/drive/.daex/ade.previous"
 if [ -d "$HOME/drive/.daex/ade" ]; then mv "$HOME/drive/.daex/ade" "$HOME/drive/.daex/ade.previous"; fi
-mv "$ade_dir" "$HOME/drive/.daex/ade"
+mv "$ade_dir" "$HOME/drive/.daex/ade" || { [ -d "$HOME/drive/.daex/ade.previous" ] && mv "$HOME/drive/.daex/ade.previous" "$HOME/drive/.daex/ade"; exit 1; }
 rm -rf "$HOME/drive/.daex/ade.previous" "$stage"
 . "$HOME/drive/.daex/env.sh"
 DO_NOT_TRACK=1 ADE_SENTRY_DISABLED=1 ADE_TEMPLATE_CHECK=1 "$daex_bin" --version

@@ -90,5 +90,11 @@ describe.skipIf(process.platform === "win32")("a DAEX Cloud lane's clone", () =>
     expect(git(rootPath, "status", "--porcelain", "--untracked-files=no")).toBe("");
     expect(await revealLeanPrimaryWork(rootPath, logger)).toBe(1);
     expect(git(rootPath, "status", "--porcelain", "--untracked-files=no")).toBe("M apps/web/index.ts");
+
+    // Putting the whole repository back (a compose template) never overwrites a file someone wrote.
+    git(rootPath, "update-index", "--skip-worktree", "apps/web/index.ts");
+    await materializePrimaryPaths(rootPath, ["."], logger);
+    expect(fs.readFileSync(path.join(rootPath, "apps/web/index.ts"), "utf8")).toBe("export const changed = 1;\n");
+    expect(git(rootPath, "status", "--porcelain", "--untracked-files=no")).toBe("M apps/web/index.ts");
   }, 60_000);
 });

@@ -62,7 +62,7 @@ function isLeanPrimaryPath(file: string): boolean {
   return !file.includes("/") || /^\.(?:daex|ade)\//.test(file);
 }
 
-type LeanGit = (args: string[], options?: { env?: NodeJS.ProcessEnv; stdin?: string; timeoutMs?: number }) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
+type LeanGit = (args: string[], options?: { env?: NodeJS.ProcessEnv; stdin?: string; timeoutMs?: number }) => Promise<{ exitCode: number; stdout: string; stderr: string; timedOut?: boolean }>;
 
 /** Room for `ls-files` of a very large repository (about 60 bytes and a path per file). */
 const LEAN_GIT_MAX_OUTPUT_BYTES = 512 * 1024 * 1024;
@@ -111,6 +111,8 @@ async function prefetchMissingBlobs(git: LeanGit, oids: readonly string[], logge
     );
     if (fetched.exitCode !== 0) {
       logger.warn("project_scaffold.lean_primary_prefetch_failed", { blobs: missing.length, error: redactGitOutput(fetched.stderr.trim()).slice(-200) });
+      // A stalled remote would hold every later batch the same: the checkout fetches what is left.
+      if (fetched.timedOut) return;
     }
   }
 }
@@ -319,7 +321,14 @@ export async function materializePrimaryPaths(rootPath: string, relativePaths: r
   try {
     const listed = await git(["ls-files", "-z", "-s", "-v", "--", ...specs.map((spec) => `:(literal)${spec}`)]);
     if (listed.exitCode !== 0) throw new Error(`ls-files: ${listed.stderr.trim()}`);
-    const hidden = parseIndexEntries(listed.stdout, true).filter((entry) => entry.skipWorktree);
+    // A file already on disk at a hidden path is someone's work: it is never overwritten, only shown to git.
+    const skipped = parseIndexEntries(listed.stdout, true).filter((entry) => entry.skipWorktree);
+    const onDisk = new Set(skipped.filter((entry) => fs.existsSync(path.join(rootPath, entry.file))).map((entry) => entry.file));
+    if (onDisk.size) {
+      const shown = await git(["update-index", "-z", "--no-skip-worktree", "--stdin"], { stdin: `${[...onDisk].join("\0")}\0` });
+      if (shown.exitCode !== 0) throw new Error(`update-index: ${shown.stderr.trim()}`);
+    }
+    const hidden = skipped.filter((entry) => !onDisk.has(entry.file));
     if (!hidden.length) return 0;
     const files = hidden.map((entry) => entry.file);
     await prefetchMissingBlobs(git, hidden.flatMap((entry) => (entry.blob ? [entry.blob] : [])), logger);
