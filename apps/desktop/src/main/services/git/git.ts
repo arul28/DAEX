@@ -555,7 +555,7 @@ async function runGitOnce(args: string[], opts: GitRunOptions): Promise<GitRunRe
       armIdleTimer();
       if (stdoutTruncated) return;
       const chunk = Buffer.isBuffer(d) ? d : Buffer.from(String(d), "utf8");
-      if (opts.rawStdout) {
+      if (!stdoutDecoder) {
         const remaining = maxOutputBytes - stdoutBytes;
         if (remaining <= 0) {
           stdoutTruncated = true;
@@ -576,7 +576,7 @@ async function runGitOnce(args: string[], opts: GitRunOptions): Promise<GitRunRe
         chunk,
         currentBytes: stdoutBytes,
         maxBytes: maxOutputBytes,
-        decoder: stdoutDecoder!,
+        decoder: stdoutDecoder,
       });
       stdout = next.text;
       stdoutBytes = next.bytes;

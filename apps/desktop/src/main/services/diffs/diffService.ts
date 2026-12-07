@@ -204,6 +204,8 @@ type GitShowTextResult = {
   isBinary?: boolean;
   isTruncated?: boolean;
   size?: number;
+  /** True when git failed for a transient/non-missing reason (timeout, I/O), so callers skip caching. */
+  failed?: boolean;
 };
 
 const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
@@ -231,18 +233,12 @@ async function gitShowText(
     timeoutMs: 10_000,
     maxOutputBytes: maxBytes + 64 * 1024
   });
-  if (res.exitCode !== 0) return { exists: false, text: "" };
-  const buf = Buffer.from(res.stdout, "utf8");
-  if (detectBinary(buf)) return { exists: true, text: "", isBinary: true };
-  if (buf.length > maxBytes) {
-    return {
-      exists: true,
-      text: appendDiffTruncationNotice(buf.subarray(0, maxBytes).toString("utf8")),
-      isTruncated: true,
-      size: buf.length,
-    };
+  if (res.exitCode !== 0) {
+    const confirmedMissing = !res.timedOut && !res.cancelled
+      && /does not exist|exists on disk, but not in|invalid object name/i.test(res.stderr);
+    return { exists: false, text: "", ...(confirmedMissing ? {} : { failed: true }) };
   }
-  return { exists: true, text: res.stdout, size: buf.length };
+  return formatBlobBytes(Buffer.from(res.stdout, "utf8"), maxBytes);
 }
 
 /**
@@ -304,10 +300,11 @@ async function gitShowTwoTexts(
     offset += size + 1;
     results.push(formatBlobBytes(body, maxBytes));
   }
-  if (offset !== buf.length || results.length !== 2) {
+  const [first, second] = results;
+  if (offset !== buf.length || !first || !second || results.length !== 2) {
     return await fallback();
   }
-  return [results[0]!, results[1]!];
+  return [first, second];
 }
 
 function parsePatchSummary(patch: string, fallbackPath: string): Pick<FilePatch, "oldPath" | "path" | "status" | "isBinary" | "additions" | "deletions"> {
@@ -475,6 +472,7 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
     renameByPath: Map<string, string> | null;
   };
   const branchCompareCache = new Map<string, BranchCompareCacheEntry>();
+  const BRANCH_COMPARE_CACHE_MAX = 32;
   const BRANCH_FILE_CONTENT_CACHE_MAX = 64;
   const branchFileDiffCache = new Map<string, FileDiff>();
   const branchFilePatchCache = new Map<string, FilePatch>();
@@ -486,22 +484,27 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
     }
     return hit;
   };
-  const putLru = <T,>(cache: Map<string, T>, key: string, value: T): void => {
+  const putLru = <T,>(cache: Map<string, T>, key: string, value: T, maxSize: number): void => {
     if (cache.has(key)) {
       cache.delete(key);
-    } else if (cache.size >= BRANCH_FILE_CONTENT_CACHE_MAX) {
+    } else if (cache.size >= maxSize) {
       const oldest = cache.keys().next().value;
       if (oldest !== undefined) cache.delete(oldest);
     }
     cache.set(key, value);
   };
   const putBranchCompareCache = (cacheKey: string, entry: BranchCompareCacheEntry): void => {
-    if (branchCompareCache.size >= 32 && !branchCompareCache.has(cacheKey)) {
-      const oldest = branchCompareCache.keys().next().value;
-      if (oldest !== undefined) branchCompareCache.delete(oldest);
-    }
-    branchCompareCache.set(cacheKey, entry);
+    putLru(branchCompareCache, cacheKey, entry, BRANCH_COMPARE_CACHE_MAX);
   };
+  const immutableBranchCacheKey = (
+    worktreePath: string,
+    mergeBase: string,
+    headRef: string,
+    gitPath: string,
+  ): string | null =>
+    FULL_COMMIT_SHA_RE.test(mergeBase) && FULL_COMMIT_SHA_RE.test(headRef)
+      ? `${worktreePath}\0${mergeBase}\0${headRef}\0${gitPath}`
+      : null;
   const readBranchRefPair = async (
     worktreePath: string,
     baseRef: string,
@@ -783,9 +786,7 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
       if (mode === "branch") {
         // The file at the lane's starting point against its last commit.
         const { mergeBase, headRef } = await resolveBranchCompareCached(worktreePath, baseRef, branchRef);
-        const immutableKey = FULL_COMMIT_SHA_RE.test(mergeBase) && FULL_COMMIT_SHA_RE.test(headRef)
-          ? `${worktreePath}\0${mergeBase}\0${headRef}\0${gitPath}`
-          : null;
+        const immutableKey = immutableBranchCacheKey(worktreePath, mergeBase, headRef, gitPath);
         if (immutableKey) {
           const cached = getLru(branchFileDiffCache, immutableKey);
           if (cached) return cached;
@@ -804,7 +805,9 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
           modified: { exists: head.exists, text: head.text, size: head.size, isTruncated: head.isTruncated },
           ...(isBinary ? { isBinary: true } : {})
         };
-        if (immutableKey) putLru(branchFileDiffCache, immutableKey, result);
+        if (immutableKey && !original.failed && !head.failed && (original.exists || head.exists)) {
+          putLru(branchFileDiffCache, immutableKey, result, BRANCH_FILE_CONTENT_CACHE_MAX);
+        }
         return result;
       }
 
@@ -906,9 +909,7 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
         // reused across file clicks instead of re-running full-branch rename
         // detection on every click.
         const { label, mergeBase, headRef, renameByPath, cacheKey, refPair } = await resolveBranchCompareCached(worktreePath, baseRef, branchRef);
-        const immutableKey = FULL_COMMIT_SHA_RE.test(mergeBase) && FULL_COMMIT_SHA_RE.test(headRef)
-          ? `${worktreePath}\0${mergeBase}\0${headRef}\0${gitPath}`
-          : null;
+        const immutableKey = immutableBranchCacheKey(worktreePath, mergeBase, headRef, gitPath);
         if (immutableKey) {
           const cached = getLru(branchFilePatchCache, immutableKey);
           if (cached) return cached;
@@ -919,7 +920,7 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
             ["diff", "--name-status", "-z", "--find-renames", mergeBase, headRef],
             { cwd: worktreePath, timeoutMs: 20_000 },
           );
-          if (names.exitCode === 0) {
+          if (names.exitCode === 0 && !names.stdoutTruncated) {
             resolvedRenames = new Map<string, string>();
             for (const record of parseNameStatusRecords(names.stdout)) {
               if (record.oldPath) resolvedRenames.set(record.path, record.oldPath);
@@ -941,7 +942,9 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
           isTruncated: res.stdoutTruncated || undefined,
           ...parsePatchSummary(res.stdout, gitPath)
         };
-        if (immutableKey) putLru(branchFilePatchCache, immutableKey, result);
+        if (immutableKey && resolvedRenames) {
+          putLru(branchFilePatchCache, immutableKey, result, BRANCH_FILE_CONTENT_CACHE_MAX);
+        }
         return result;
       }
 

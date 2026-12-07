@@ -667,6 +667,11 @@ function readShellPath(
     refreshShellPathInBackground(key, shellPath, shellFlag, timeoutMs, env);
     return null;
   }
+  // If a cold non-blocking startup probe for this exact shell key is already
+  // in flight, don't block the event loop by spawning a duplicate sync probe.
+  if (shellPathRefreshesInFlight.has(key)) {
+    return null;
+  }
   const resolved = readShellPathUncached(shellPath, shellFlag, timeoutMs, env);
   if (resolved !== null) {
     rememberProbe(shellPathCache, key, resolved);
@@ -814,9 +819,15 @@ function refreshShellPathInBackground(
           rememberProbe(shellPathCache, key, resolved);
           shellPathFailedAt.delete(key);
         } else if (entry) entry.at = Date.now();
-        // A shell that never answers keeps its retries in the background
-        // instead of earning a synchronous probe again after each window.
-        else if (shellPathFailedAt.has(key)) shellPathFailedAt.set(key, Date.now());
+        // A shell that never answers (including a cold non-blocking startup
+        // probe) records its failure timestamp so retries stay on backoff
+        // instead of respawning on every call.
+        else {
+          if (shellPathFailedAt.size >= ENVIRONMENT_PROBE_CACHE_MAX && !shellPathFailedAt.has(key)) {
+            shellPathFailedAt.clear();
+          }
+          shellPathFailedAt.set(key, Date.now());
+        }
         if (resolved !== null && !sameShellProbeAnswer(resolved, entry?.value)) {
           for (const listener of shellPathRefreshListeners) {
             try {

@@ -590,16 +590,9 @@ export function collectAdeDatabaseUsageStats(
         active_days?: number;
         sessions: number;
         last_active_at: string | null;
-      }>(db, clientDailyCapped ? `
+      }>(db, `
         select client_surface, count(*) interactions,
-               count(distinct date(occurred_at, 'localtime')) active_days,
-               count(distinct session_id) sessions,
-               max(occurred_at) last_active_at
-          from usage_events
-         where ${eventRange.sql}
-         group by client_surface
-      ` : `
-        select client_surface, count(*) interactions,
+               ${clientDailyCapped ? "count(distinct date(occurred_at, 'localtime')) active_days," : ""}
                count(distinct session_id) sessions,
                max(occurred_at) last_active_at
           from usage_events
@@ -982,9 +975,9 @@ export function collectAdeDatabaseUsageStats(
     return existing;
   };
   const cappedDailySources = [
-    clientDailyScanCount === DAILY_BUCKET_SCAN_MAX_ROWS ? "usage_events" : null,
-    operationDailyScanCount === DAILY_BUCKET_SCAN_MAX_ROWS ? "operations" : null,
-    aiDailyScanCount === DAILY_BUCKET_SCAN_MAX_ROWS ? "ai_usage_log" : null,
+    clientDailyCapped ? "usage_events" : null,
+    operationDailyCapped ? "operations" : null,
+    aiDailyCapped ? "ai_usage_log" : null,
   ].filter((source): source is string => source !== null);
   if (cappedDailySources.length > 0) {
     logger?.debug("usage.daily_bucket_scan_capped", {

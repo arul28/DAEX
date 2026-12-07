@@ -833,12 +833,12 @@ function fixElectronShellPath(): void {
   primeShellPathCache(readSavedShellPaths(cacheFile));
   const launchEnv = { ...process.env };
   const appliedShellConfigEnv: ShellConfigEnv = {};
-  const apply = (nonBlocking: boolean): void => {
+  const apply = (): void => {
     const nextPath = augmentProcessPathWithShellAndKnownCliDirs({
       env: launchEnv,
       includeInteractiveShell: true,
       timeoutMs: 1_500,
-      nonBlocking,
+      nonBlocking: true,
     });
     if (nextPath) {
       // Use setPathEnvValue so Windows processes inheriting a `Path` key collapse
@@ -855,12 +855,12 @@ function fixElectronShellPath(): void {
       applied: appliedShellConfigEnv,
     });
   };
-  apply(true);
+  apply();
   onShellPathRefreshed(() => {
     // Directories added to PATH since launch (an ADE CLI bin dir, say) stay:
     // the refreshed shell answer goes first, the current entries after it.
     const current = getPathEnvValue(process.env);
-    apply(true);
+    apply();
     setPathEnvValue(process.env, mergePathEntries(getPathEnvValue(process.env), current));
     saveShellPaths(cacheFile);
   });
@@ -1223,29 +1223,28 @@ function adeWindowWebPreferences(): WebPreferences {
   };
 }
 
-let cachedNonMacWindowIcon: Electron.NativeImage | null = null;
+let windowIconResolved = false;
+let cachedWindowIcon: Electron.NativeImage | undefined;
 function resolveWindowIcon(isDev: boolean): Electron.NativeImage | undefined {
-  // macOS ignores BrowserWindow's `icon` option (the app bundle / dock owns
-  // the icon), so skip synchronous disk stats and 1024x1024 PNG decoding there.
-  if (process.platform === "darwin") return undefined;
-  if (cachedNonMacWindowIcon) return cachedNonMacWindowIcon;
+  // Packaged macOS builds already use the `.app` bundle icon and ignore
+  // BrowserWindow's `icon` option, so skip synchronous disk stats and
+  // 1024x1024 PNG decoding there. Dev macOS still sets the Dock icon.
+  if (process.platform === "darwin" && !isDev) return undefined;
+  if (windowIconResolved) return cachedWindowIcon;
+  windowIconResolved = true;
   const iconDir = path.join(__dirname, "../../build");
   const icoPath = path.join(iconDir, "icon.ico");
   const pngPath = path.join(iconDir, "icon.png");
   const devPngPath = path.join(iconDir, "icon.dev.png");
-  const icnsPath = path.join(iconDir, "icon.icns");
   if (isDev && fs.existsSync(devPngPath)) {
-    cachedNonMacWindowIcon = nativeImage.createFromPath(devPngPath);
+    cachedWindowIcon = nativeImage.createFromPath(devPngPath);
   } else if (process.platform === "win32" && fs.existsSync(icoPath)) {
-    cachedNonMacWindowIcon = nativeImage.createFromPath(icoPath);
+    cachedWindowIcon = nativeImage.createFromPath(icoPath);
   } else if (fs.existsSync(pngPath)) {
-    cachedNonMacWindowIcon = nativeImage.createFromPath(pngPath);
-  } else if (fs.existsSync(icnsPath)) {
-    cachedNonMacWindowIcon = nativeImage.createFromPath(icnsPath);
-  } else {
-    cachedNonMacWindowIcon = nativeImage.createEmpty();
+    cachedWindowIcon = nativeImage.createFromPath(pngPath);
   }
-  return cachedNonMacWindowIcon;
+  if (cachedWindowIcon?.isEmpty()) cachedWindowIcon = undefined;
+  return cachedWindowIcon;
 }
 
 async function createWindow(args: {
@@ -1320,7 +1319,7 @@ async function createWindow(args: {
     ...(args.bounds || args.hidden ? { show: false } : {}),
     ...(restoredBounds && restoreState?.fullScreen && !args.hidden ? { fullscreen: true } : {}),
     minWidth: MIN_WINDOW_WIDTH,
-    ...(icon ? { icon } : {}),
+    ...(process.platform !== "darwin" && icon ? { icon } : {}),
     ...windowChromeOptions(process.platform),
     // Match renderer dark theme to avoid a flash on load.
     backgroundColor: ADE_WINDOW_BACKGROUND_COLOR,
@@ -1374,8 +1373,8 @@ async function createWindow(args: {
     });
   });
 
-  // Set macOS Dock icon
-  if (process.platform === "darwin" && !icon.isEmpty()) {
+  // Set macOS Dock icon (dev builds only; packaged macOS uses the .app icon)
+  if (process.platform === "darwin" && icon && !icon.isEmpty()) {
     app.dock?.setIcon(icon);
   }
 
@@ -4788,131 +4787,82 @@ app.whenReady().then(async () => {
     userSelectedProject?: boolean;
   }): Promise<AppContext> => {
     // Loaded here, not at the top: only an in-process project runtime (tests,
-    // the opt-in desktop sync host) reaches this, and the chat service brings
-    // the Claude Agent SDK with it, which main otherwise never loads.
-    const {
-      createAgentChatService,
-      listMachineProviderAccountChatLoad,
-      writeSessionLinearIssueContextFile,
-    } = await import("./services/chat/agentChatService");
-    // The same for these: each module starts work at load or pulls in heavy
-    // brain-only service graphs (headless xterm, zod's locales, RPC/sync/action
-    // registries, external session discovery, automation ingress, SQLite/PRs/lanes)
-    // that only the in-process project runtime uses.
+    // the opt-in desktop sync host) reaches this, so normal daemon-backed builds
+    // dead-code-eliminate the entire graph.
     const [
-      { createPtyService },
-      { createProjectConfigService },
-      { createAdeRpcRequestHandler },
       {
+        createAgentChatService,
+        listMachineProviderAccountChatLoad,
+        writeSessionLinearIssueContextFile,
+        createPtyService,
+        createProjectConfigService,
         createAutomationAdeActionLookup,
         getAdeActionDomainServices,
         requestSessionAttentionForRuntime,
+        createSyncService,
+        openKvDb,
+        createLaneService,
+        createLaneEnvironmentService,
+        createLaneTemplateService,
+        createProjectNewLaneSettings,
+        runDefaultLaneEnvironmentSetup,
+        createLaneWorktreeLockService,
+        createPortAllocationService,
+        createLaneProxyService,
+        releaseLaneRuntimeResources,
+        teardownArchivedLaneEnvironment,
+        createOAuthRedirectService,
+        createRuntimeDiagnosticsService,
+        createSessionService,
+        STALE_RUNNING_SESSION_RESCAN_DELAY_MS,
+        createLateBoundSettle,
+        createSettleWiring,
+        createSessionDeltaService,
+        createDiffService,
+        createConflictService,
+        createDiskPressureMonitor,
+        createStorageInsightsService,
+        createTestService,
+        createOperationService,
+        createGitOperationsService,
+        createProjectSearchService,
+        createExternalSessionsService,
+        chatImportedRefsProvider,
+        createAiIntegrationService,
+        createPrService,
+        createPrPollingService,
+        createPrWatchService,
+        createPrShellLinkWatcher,
+        shellPrBodyRepairVia,
+        chatLivenessReader,
+        createPrMergeAutoSettlementService,
+        emitPrCardsForChange,
+        createAutomationService,
+        dispatchLaneAutomation,
+        createAutomationPlannerService,
+        createAutomationSecretService,
+        createAutomationIngressService,
+        createKvIngressCursorStore,
+        createLinearAccessTokenGetter,
+        createLinearIngressService,
+        buildLinearAutomationDispatches,
+        createCursorCloudIngressService,
+        createCursorCloudFleetService,
+        createCloudAgentsServiceFromHost,
+        resolveDevinCloudBinary,
+        buildCursorCloudAutomationDispatches,
+        openCursorCloudCredentialStore,
+        createGithubPollingService,
+        createWebhookRemoteSource,
+        createCtoStateService,
+        createCtoMemoryService,
       },
-      { createSyncService },
-      { openKvDb },
-      { createLaneService },
-      { createLaneEnvironmentService },
-      { createLaneTemplateService },
-      { createProjectNewLaneSettings },
-      { runDefaultLaneEnvironmentSetup },
-      { createLaneWorktreeLockService },
-      { createPortAllocationService },
-      { createLaneProxyService },
-      { releaseLaneRuntimeResources, teardownArchivedLaneEnvironment },
-      { createOAuthRedirectService },
-      { createRuntimeDiagnosticsService },
-      { createSessionService, STALE_RUNNING_SESSION_RESCAN_DELAY_MS },
-      { createLateBoundSettle, createSettleWiring },
-      { createSessionDeltaService },
-      { createDiffService },
-      { createConflictService },
-      { createDiskPressureMonitor },
-      { createStorageInsightsService },
+      { createAdeRpcRequestHandler },
       { createProjectHealthService, createProjectHealthTurnStateReader },
-      { createTestService },
-      { createOperationService },
-      { createGitOperationsService },
-      { createProjectSearchService },
-      { createExternalSessionsService },
-      { chatImportedRefsProvider },
-      { createAiIntegrationService },
-      { createPrService },
-      { createPrPollingService },
-      { createPrWatchService },
-      { createPrShellLinkWatcher, shellPrBodyRepairVia },
-      { chatLivenessReader, createPrMergeAutoSettlementService },
-      { emitPrCardsForChange },
-      { createAutomationService, dispatchLaneAutomation },
-      { createAutomationPlannerService },
-      { createAutomationSecretService },
-      { createAutomationIngressService, createKvIngressCursorStore },
-      { createLinearAccessTokenGetter, createLinearIngressService },
-      { buildLinearAutomationDispatches },
-      { createCursorCloudIngressService },
-      { createCursorCloudFleetService },
-      { createCloudAgentsServiceFromHost },
-      { resolveDevinCloudBinary },
-      { buildCursorCloudAutomationDispatches },
-      { openCursorCloudCredentialStore },
-      { createGithubPollingService },
-      { createWebhookRemoteSource },
-      { createCtoStateService },
-      { createCtoMemoryService },
     ] = await Promise.all([
-      import("./services/pty/ptyService"),
-      import("./services/config/projectConfigService"),
+      import("./inProcessProjectRuntimeModules"),
       import("../../../ade-cli/src/adeRpcServer"),
-      import("./services/adeActions/registry"),
-      import("./services/sync/syncService"),
-      import("./services/state/kvDb"),
-      import("./services/lanes/laneService"),
-      import("./services/lanes/laneEnvironmentService"),
-      import("./services/lanes/laneTemplateService"),
-      import("./services/lanes/newLaneSettingsStore"),
-      import("./services/lanes/laneEnvironmentSetup"),
-      import("./services/lanes/laneWorktreeLockService"),
-      import("./services/lanes/portAllocationService"),
-      import("./services/lanes/laneProxyService"),
-      import("./services/lanes/laneRuntimeLifecycle"),
-      import("./services/lanes/oauthRedirectService"),
-      import("./services/lanes/runtimeDiagnosticsService"),
-      import("./services/sessions/sessionService"),
-      import("./services/sessions/settleWiring"),
-      import("./services/sessions/sessionDeltaService"),
-      import("./services/diffs/diffService"),
-      import("./services/conflicts/conflictService"),
-      import("./services/storage/diskPressure"),
-      import("./services/storage/storageInsightsService"),
       import("../../../ade-cli/src/services/projects/projectHealth/projectHealthService"),
-      import("./services/tests/testService"),
-      import("./services/history/operationService"),
-      import("./services/git/gitOperationsService"),
-      import("./services/search/searchServiceWiring"),
-      import("./services/externalSessions/externalSessionsService"),
-      import("./services/externalSessions/liveChatProviderRefs"),
-      import("./services/ai/aiIntegrationService"),
-      import("./services/prs/prService"),
-      import("./services/prs/prPollingService"),
-      import("./services/prs/prWatchService"),
-      import("./services/prs/prShellLinkWatcher"),
-      import("./services/prs/prMergeAutoSettlementService"),
-      import("./services/prs/prChatCards"),
-      import("./services/automations/automationService"),
-      import("./services/automations/automationPlannerService"),
-      import("./services/automations/automationSecretService"),
-      import("./services/automations/automationIngressService"),
-      import("./services/automations/linearIngressService"),
-      import("./services/automations/linearAutomationDispatch"),
-      import("./services/automations/cursorCloudIngressService"),
-      import("./services/chat/cursorCloudFleetService"),
-      import("./services/chat/cloudAgentsService"),
-      import("./services/chat/devinCloudBinary"),
-      import("./services/automations/cursorCloudAutomationDispatch"),
-      import("./services/chat/cursorCloudCreateOptions"),
-      import("./services/automations/githubPollingService"),
-      import("./services/automations/webhookAutomationFactory"),
-      import("./services/cto/ctoStateService"),
-      import("./services/cto/ctoMemoryService"),
     ]);
     // The .ade directory may exist from git (shared scaffold files like ade.yaml),
     // but the db is gitignored and machine-local. A missing db, or a scaffold
@@ -7927,14 +7877,19 @@ app.whenReady().then(async () => {
     const project = toProjectInfo(projectRoot, baseRef);
     // The brain's registration and this window's own database open do not
     // depend on each other; a project open waited for one, then the other.
-    const [registered, opened] = await Promise.allSettled([
+    // Load the SQLite/storage modules lazily here so cold launch never pays
+    // to evaluate them before a project opens.
+    const [registered, opened, storageInsightsMod, diskPressureMod] = await Promise.allSettled([
       localRuntimePool.ensureProject(projectRoot),
-      openKvDb(adePaths.dbPath, logger, {
-        // The machine runtime owns sync and the real storage doctor in this mode;
-        // this dormant fallback has no authoritative local peer signal.
-        hasSyncPeers: () => true,
-        appVersion: shippedVersionOrNull(app.getVersion()),
-      }),
+      import("./services/state/kvDb").then(({ openKvDb }) =>
+        openKvDb(adePaths.dbPath, logger, {
+          // The machine runtime owns sync and the real storage doctor in this mode;
+          // this dormant fallback has no authoritative local peer signal.
+          hasSyncPeers: () => true,
+          appVersion: shippedVersionOrNull(app.getVersion()),
+        })),
+      import("./services/storage/storageInsightsService"),
+      import("./services/storage/diskPressure"),
     ]);
     if (registered.status === "rejected") {
       if (opened.status === "fulfilled") {
@@ -7943,6 +7898,16 @@ app.whenReady().then(async () => {
       throw registered.reason;
     }
     if (opened.status === "rejected") throw opened.reason;
+    if (storageInsightsMod.status === "rejected") {
+      try { opened.value.close(); } catch { /* report module load error */ }
+      throw storageInsightsMod.reason;
+    }
+    if (diskPressureMod.status === "rejected") {
+      try { opened.value.close(); } catch { /* report module load error */ }
+      throw diskPressureMod.reason;
+    }
+    const { createStorageInsightsService } = storageInsightsMod.value;
+    const { createDiskPressureMonitor } = diskPressureMod.value;
     const runtimeProject = registered.value;
     const db = opened.value;
     recordLocalProjectDatabaseIdentity(projectRoot, logger);

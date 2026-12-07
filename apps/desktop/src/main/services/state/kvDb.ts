@@ -1231,11 +1231,9 @@ function retrofitForeignKeyCascadeActions(
       if (!desired) continue;
 
       // CRR tables must not carry checked FK constraints — cr-sqlite strips
-      // them during crsql_as_crr() and they must stay stripped.  Skip tables
-      // that already are CRR-managed or will become CRR-eligible when the
-      // extension is loaded.
+      // them during crsql_as_crr() and they must stay stripped. Skip tables
+      // that already are CRR-managed.
       if (rawHasTable(db, `${table.name}__crsql_clock`)) continue;
-      if (crsqliteEnabled) continue;
 
       let nextSql = table.sql;
       let needsRebuild = false;
@@ -1874,7 +1872,7 @@ function removeExcludedCrrMetadata(db: DatabaseSyncType, logger?: Logger): void 
   // Read once per pass: cleaning one excluded table touches only that table's
   // own shadow tables, triggers and metadata rows, never another's.
   const crrSchema = readCrrSchemaSnapshot(db);
-  const masterHasTableNames = rawHasTable(db, "crsql_master") && rawHasColumn(db, "crsql_master", "tbl_name");
+  const masterHasTableNames = crrSchema.tableNames.has("crsql_master") && rawHasColumn(db, "crsql_master", "tbl_name");
   const masterTableNames = masterHasTableNames
     ? new Set(
         allRows<{ tbl_name: string | null }>(db, "select distinct tbl_name from crsql_master")
@@ -1892,7 +1890,7 @@ function removeExcludedCrrMetadata(db: DatabaseSyncType, logger?: Logger): void 
     let hasChangesRows = false;
     if (hasClockTable || hasPksTable || hasMasterRows) {
       if (changesHasTableNames === null) {
-        changesHasTableNames = rawHasTable(db, "crsql_changes") && rawHasColumn(db, "crsql_changes", "table");
+        changesHasTableNames = crrSchema.tableNames.has("crsql_changes") && rawHasColumn(db, "crsql_changes", "table");
       }
       hasChangesRows = changesHasTableNames
         && Boolean(getRow(db, "select 1 as present from crsql_changes where [table] = ? limit 1", [tableName]));
@@ -2032,17 +2030,19 @@ const RETIRED_TABLE_DROPS = [
   { tables: ["session_settle_residue"], tag: "retired-settle-residue-schema", event: "db.retired_settle_residue_schema_cleaned" },
 ] as const;
 
+function hasTableOrCrrShadows(tableNames: ReadonlySet<string>, tableName: string): boolean {
+  return tableNames.has(tableName)
+    || tableNames.has(`${tableName}__crsql_clock`)
+    || tableNames.has(`${tableName}__crsql_pks`);
+}
+
 function dropRetiredSchema(
   db: DatabaseSyncType,
   drop: (typeof RETIRED_TABLE_DROPS)[number],
   logger?: Logger,
   knownTableNames?: ReadonlySet<string>,
 ): void {
-  if (knownTableNames && !drop.tables.some((name) =>
-    knownTableNames.has(name)
-    || knownTableNames.has(`${name}__crsql_clock`)
-    || knownTableNames.has(`${name}__crsql_pks`)
-  )) {
+  if (knownTableNames && !drop.tables.some((name) => hasTableOrCrrShadows(knownTableNames, name))) {
     return;
   }
   const presentTables = dropRetiredTables(db, drop.tables, drop.tag, logger);
@@ -2050,13 +2050,13 @@ function dropRetiredSchema(
   logger?.info(drop.event, { tables: presentTables });
 }
 
-function existingRetiredTables(db: DatabaseSyncType, tableNames: readonly string[]): string[] {
-  const present = readTableNames(db);
-  return tableNames.filter((tableName) =>
-    present.has(tableName)
-    || present.has(`${tableName}__crsql_clock`)
-    || present.has(`${tableName}__crsql_pks`),
-  );
+function existingRetiredTables(
+  db: DatabaseSyncType,
+  tableNames: readonly string[],
+  knownTableNames?: ReadonlySet<string>,
+): string[] {
+  const present = knownTableNames ?? readTableNames(db);
+  return tableNames.filter((tableName) => hasTableOrCrrShadows(present, tableName));
 }
 
 /** Strip CRR metadata, then drop each retired table and its shadow tables. */
@@ -2814,11 +2814,14 @@ type MigrationDb = {
   runChanged: (sql: string, params?: SqlValue[]) => number;
   get: <T extends Record<string, unknown> = Record<string, unknown>>(sql: string, params?: SqlValue[]) => T | null;
   all: <T extends Record<string, unknown> = Record<string, unknown>>(sql: string, params?: SqlValue[]) => T[];
-  hasColumn?: (tableName: string, columnName: string) => boolean;
+};
+
+type CachedMigrationDb = MigrationDb & {
+  hasColumn: (tableName: string, columnName: string) => boolean;
+  invalidateSchemaCache: () => void;
 };
 
 const SQL_IDENT = String.raw`(?:"[^"]+"|'[^']+'|` + "`[^`]+`" + String.raw`|\[[^\]]+\]|[A-Za-z0-9_]+)`;
-const ALTER_TABLE_TARGET_RE = /^\s*alter\s+table\s+([`"'[\]A-Za-z0-9_]+)\s+add\s+column\s+/i;
 const ALTER_TABLE_ADD_COLUMN_RE = new RegExp(
   String.raw`^\s*alter\s+table\s+(${SQL_IDENT})\s+add\s+column\s+(${SQL_IDENT})\b`,
   "i",
@@ -2846,12 +2849,6 @@ function isSingleSqlStatement(sql: string): boolean {
   return semi === -1 || sql.slice(semi + 1).trim().length === 0;
 }
 
-function parseAlterTableTarget(sql: string): string | null {
-  const match = sql.match(ALTER_TABLE_TARGET_RE);
-  if (!match?.[1]) return null;
-  return unquoteSqlIdentifier(match[1]);
-}
-
 function parseAlterTableAddColumn(sql: string): { tableName: string; columnName: string } | null {
   const match = sql.match(ALTER_TABLE_ADD_COLUMN_RE);
   if (!match?.[1] || !match[2]) return null;
@@ -2861,18 +2858,13 @@ function parseAlterTableAddColumn(sql: string): { tableName: string; columnName:
   };
 }
 
-function migrationHasColumn(db: MigrationDb, tableName: string, columnName: string): boolean {
-  if (db.hasColumn) return db.hasColumn(tableName, columnName);
-  return Boolean(db.get(HAS_COLUMN_SQL, [tableName, columnName]));
-}
-
 /**
  * Snapshot existing tables and indexes once at the start of `migrate()`, and
  * lazily cache `pragma_table_info` per table. Avoids re-parsing ~200 no-op
  * `CREATE TABLE/INDEX IF NOT EXISTS` statements and scanning `sqlite_master`
  * / `pragma_table_info` per column on every database open.
  */
-function withMigrationSchemaCache(base: MigrationDb, rawDb: DatabaseSyncType): MigrationDb {
+function withMigrationSchemaCache(base: MigrationDb): CachedMigrationDb {
   const existingTables = new Set<string>();
   const existingIndexes = new Set<string>();
   const columnsByTable = new Map<string, Set<string>>();
@@ -2881,8 +2873,7 @@ function withMigrationSchemaCache(base: MigrationDb, rawDb: DatabaseSyncType): M
     existingTables.clear();
     existingIndexes.clear();
     columnsByTable.clear();
-    for (const row of allRows<{ type: string; name: string }>(
-      rawDb,
+    for (const row of base.all<{ type: string; name: string }>(
       "select type, name from sqlite_master where type in ('table', 'index')",
     )) {
       const lower = row.name.toLowerCase();
@@ -2897,7 +2888,7 @@ function withMigrationSchemaCache(base: MigrationDb, rawDb: DatabaseSyncType): M
     let cols = columnsByTable.get(tableKey);
     if (!cols) {
       cols = new Set(
-        allRows<{ name: string }>(rawDb, "select name from pragma_table_info(?)", [tableName])
+        base.all<{ name: string }>("select name from pragma_table_info(?)", [tableName])
           .map((row) => row.name.toLowerCase()),
       );
       columnsByTable.set(tableKey, cols);
@@ -2938,15 +2929,23 @@ function withMigrationSchemaCache(base: MigrationDb, rawDb: DatabaseSyncType): M
           const key = unquoteSqlIdentifier(dropTable[1]).toLowerCase();
           if (!existingTables.has(key)) return;
           base.run(sql, params);
-          existingTables.delete(key);
-          columnsByTable.delete(key);
+          // Dropping a table cascades to its indexes in SQLite; reload so
+          // subsequent `CREATE INDEX IF NOT EXISTS` statements are not skipped.
+          loadSnapshot();
           return;
         }
         const alterAdd = parseAlterTableAddColumn(sql);
         if (alterAdd) {
-          base.run(sql, params);
           const tableKey = alterAdd.tableName.toLowerCase();
-          columnsByTable.get(tableKey)?.add(alterAdd.columnName.toLowerCase());
+          try {
+            base.run(sql, params);
+            columnsByTable.get(tableKey)?.add(alterAdd.columnName.toLowerCase());
+          } catch (error) {
+            // Evict cached columns so `safeAddColumn` re-reads live schema on a
+            // concurrent duplicate-column race from a sibling process.
+            columnsByTable.delete(tableKey);
+            throw error;
+          }
           return;
         }
       }
@@ -2961,6 +2960,7 @@ function withMigrationSchemaCache(base: MigrationDb, rawDb: DatabaseSyncType): M
     all: <T extends Record<string, unknown> = Record<string, unknown>>(sql: string, params: SqlValue[] = []) =>
       base.all<T>(sql, params),
     hasColumn,
+    invalidateSchemaCache: loadSnapshot,
   };
 }
 
@@ -2969,18 +2969,18 @@ function isDuplicateColumnError(error: unknown): boolean {
   return /duplicate column name/i.test(message);
 }
 
-function safeAddColumn(db: MigrationDb, sql: string): boolean {
+function safeAddColumn(db: CachedMigrationDb, sql: string): boolean {
   const parsed = parseAlterTableAddColumn(sql);
   if (!parsed) {
     db.run(sql);
     return true;
   }
-  if (migrationHasColumn(db, parsed.tableName, parsed.columnName)) return false;
+  if (db.hasColumn(parsed.tableName, parsed.columnName)) return false;
   try {
     db.run(sql);
     return true;
   } catch (error) {
-    if (isDuplicateColumnError(error) && migrationHasColumn(db, parsed.tableName, parsed.columnName)) {
+    if (isDuplicateColumnError(error) && db.hasColumn(parsed.tableName, parsed.columnName)) {
       return false;
     }
     console.warn("kvDb.migrate.add_column_failed", {
@@ -3037,7 +3037,7 @@ function makeCrrAwareDb({
   return {
     run: (sql: string, params: SqlValue[] = []) => {
       const db = getDb();
-      const alterTable = parseAlterTableTarget(sql);
+      const alterTable = parseAlterTableAddColumn(sql)?.tableName ?? null;
       if (alterTable && isCrsqliteLoaded()) {
         if (rawHasTable(db, `${alterTable}__crsql_clock`)) {
           // cr-sqlite's alter compacts the clock against the pks table; with
@@ -3088,7 +3088,7 @@ function makeCrrAwareDb({
 }
 
 function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
-  const db = withMigrationSchemaCache(baseDb, rawDb);
+  const db = withMigrationSchemaCache(baseDb);
   // Keep KV for UI layout persistence.
   db.run("create table if not exists kv (key text primary key, value text not null)");
 
@@ -3718,6 +3718,9 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
         runStatement(rawDb, "alter table __ade_runtime_processes_v2 rename to runtime_processes");
         runStatement(rawDb, "commit");
         transactionOpen = false;
+        // Dropping `runtime_processes` cascades to `idx_runtime_processes_last_seen`
+        // directly on `rawDb`; reload the schema snapshot so the index is recreated.
+        db.invalidateSchemaCache();
       } catch (error) {
         if (transactionOpen) {
           try {
@@ -5587,11 +5590,7 @@ async function openKvDbOnce(
         if (!isReadonlyDatabaseError(error)) throw error;
       }
     }
-    if (RETIRED_EXECUTION_TABLES.some((name) =>
-      retiredCheckTables.has(name)
-      || retiredCheckTables.has(`${name}__crsql_clock`)
-      || retiredCheckTables.has(`${name}__crsql_pks`)
-    )) {
+    if (RETIRED_EXECUTION_TABLES.some((name) => hasTableOrCrrShadows(retiredCheckTables, name))) {
       try {
         dropRetiredExecutionSchema(db, logger);
       } catch (error) {
@@ -5622,6 +5621,7 @@ async function openKvDbOnce(
     if (retrofittedLegacyPrimaryKeySchema) {
       closeDatabase(db);
       db = openRawDatabase(dbPath);
+      runStatement(db, "pragma foreign_keys = on");
       await ensureWalJournalMode(db, logger);
       crsqliteLoaded = false;
       loadCrsqliteIfAvailable();

@@ -1449,7 +1449,7 @@ export function createSearchService(deps: SearchServiceDeps) {
       sessionId: parsed.sessionId,
       scopeChatSessionId,
       excludeSessionContent,
-    }, { deferSnippets: true });
+    });
 
     const delegated: Candidate[] = [];
     // `session:<id>` is also an exact lookup contract, not merely an FTS
@@ -1508,7 +1508,10 @@ export function createSearchService(deps: SearchServiceDeps) {
     const tiered = rankCandidates(candidates, parsed);
 
     const page = tiered.slice(offset, offset + limit);
-    hydrateFtsSnippets(all, page, parsed);
+    // If the service was disposed during the async delegated lookups above,
+    // keep the already-populated `snippet_source` fallback instead of reopening
+    // or throwing from a closed index handle.
+    if (!disposed) hydrateFtsSnippets(all, page, parsed);
     const results: SearchResultItem[] = page.map((candidate) => ({
       kind: candidate.kind,
       id: candidate.docId,

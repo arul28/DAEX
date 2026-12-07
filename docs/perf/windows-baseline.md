@@ -1402,7 +1402,7 @@ Measured on the Windows 11 Pro PC (`windows`, AMD Ryzen 9 7950X3D, 63 GB RAM, No
 
 | Metric | How | Before (`624941b7f9`) | After (`perf/perf-coldstart-search`) |
 | --- | --- | ---: | ---: |
-| Desktop main bundle (`dist/main/main.cjs`) | `tsup` production build | 7.71 MB | **6.52 MB (-1.19 MB, -15.5%)** |
+| Desktop main bundle (`dist/main/main.cjs`) | `tsup` production build | 7.71 MB | **6.62 MB (-1.09 MB, -14.1%)** |
 | Desktop main warm start (`bundle` / `ready` / `window` / `wall`, median of 5) | `desktop-main-start.mjs --mode warm --runs 5` | 118 / 146 / 291 / 754 ms | **91 (-22.9%) / 118 (-19.2%) / 238 (-18.2%, -53 ms) / 696 ms (-7.7%)** |
 | Desktop main cold start (`bundle` / `ready` / `window` / `wall`, median of 5) | `desktop-main-start.mjs --mode cold --runs 5` | 226 / 252 / 402 / 857 ms | **184 (-18.6%) / 211 (-16.3%) / 343 (-14.7%, -59 ms) / 799 ms (-6.8%)** |
 | Global search fanout (37 projects × 2k docs: `cold` / `warm` median / `longestBlock`) | `search-fanout.bench.mts` | 424.4 / 400.1 / 11.1 ms | **244.7 (-42.3%) / 199.5 (-50.1%, 2.01×) / 5.9 ms (-46.8%)** |
