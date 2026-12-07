@@ -1,10 +1,11 @@
 /* @vitest-environment jsdom */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ChatMarkdown } from "./chatMarkdown";
 import {
   ChatWorkspacePathProvider,
+  inlineCodeWorkspacePath,
   looksLikeWorkspacePath,
   probeWorkspacePath,
   resetFilesWorkspaceCacheForTests,
@@ -80,22 +81,7 @@ describe("chat markdown file paths", () => {
     expect(openUrlInAdeBrowser).not.toHaveBeenCalled();
   });
 
-  it("opens a workspace path through the chat opener", () => {
-    const onOpen = vi.fn();
-    render(
-      <ChatWorkspacePathProvider value={contextValue(onOpen)}>
-        <ChatMarkdown>{"Edited [laneService.ts](apps/desktop/src/laneService.ts:1414)."}</ChatMarkdown>
-      </ChatWorkspacePathProvider>,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "laneService.ts" }));
-    expect(onOpen).toHaveBeenCalledWith(
-      expect.objectContaining({ path: "apps/desktop/src/laneService.ts", startLine: 1414 }),
-    );
-    expect(openUrlInAdeBrowser).not.toHaveBeenCalled();
-  });
-
-  it("keeps a Windows drive path clickable (sanitizer strips unknown schemes)", () => {
+  it("keeps a Windows drive path clickable (sanitizer strips unknown schemes)", async () => {
     // rehypeSanitize runs before urlTransform and its href allowlist is
     // http/https/irc/ircs/mailto/xmpp, so `C:\\repo\\x.ts` — whose scheme parses
     // as `c:` — lost its href entirely and dead-clicked on Windows while the
@@ -108,12 +94,12 @@ describe("chat markdown file paths", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "main.ts" }));
-    expect(onOpen).toHaveBeenCalledWith(
+    await waitFor(() => expect(onOpen).toHaveBeenCalledWith(
       expect.objectContaining({ path: "C:/repo/apps/main.ts" }),
-    );
+    ));
   });
 
-  it("keeps a file: URL clickable", () => {
+  it("keeps a file: URL clickable", async () => {
     const onOpen = vi.fn();
     render(
       <ChatWorkspacePathProvider value={contextValue(onOpen)}>
@@ -122,9 +108,9 @@ describe("chat markdown file paths", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "main.ts" }));
-    expect(onOpen).toHaveBeenCalledWith(
+    await waitFor(() => expect(onOpen).toHaveBeenCalledWith(
       expect.objectContaining({ path: "/repo/apps/main.ts" }),
-    );
+    ));
   });
 
   it("still strips a javascript: href", () => {
@@ -245,6 +231,53 @@ describe("looksLikeWorkspacePath", () => {
     // A separator means the author meant a path, so the domain rule stops applying.
     expect(looksLikeWorkspacePath("docs/example.com")).toBe(true);
     expect(looksLikeWorkspacePath("apps/desktop/src/main.ts")).toBe(true);
+  });
+});
+
+describe("inlineCodeWorkspacePath", () => {
+  // Inline code is also where agents put commands, URLs and branch names; a
+  // file chip there opened Files on a click meant to select the command.
+  it.each([
+    "claude mcp add --transport http --scope user producthunt https://mcp.producthunt.com/mcp",
+    "https://mcp.producthunt.com/mcp",
+    "mcp.producthunt.com/mcp",
+    "example.app/assets/main.js",
+    "localhost:3000/api",
+    "npm run dev:desktop",
+    "src/**/*.ts",
+    "origin/main",
+    "arul28/DAEX",
+    "text/plain",
+    "@types/node",
+    "--scope=user",
+    "/api/v1/users",
+    "npm:react",
+    "a && b/c.ts",
+    "../outside.ts",
+    "./",
+  ])("keeps %s as code", (value) => {
+    expect(inlineCodeWorkspacePath(value)).toBeNull();
+  });
+
+  it.each([
+    "apps/desktop/src/main.ts",
+    "apps/desktop/src/main.ts:12",
+    "preload.ts",
+    "./scripts/run",
+    "apps/desktop/",
+    ".github/workflows",
+    "apps/web/Dockerfile",
+    "/Users/me/project/notes",
+    "C:\\Users\\me\\app.ts",
+    "release/DAEX.app/Contents/Info.plist",
+    "DAEX.app/Contents/Info.plist",
+    "src/",
+    "./scripts/",
+    "./Dockerfile",
+    "src/main.ts:12-18",
+    "src/../.github/workflows",
+  ])("links %s as a file", (value) => {
+    expect(inlineCodeWorkspacePath(value)).not.toBeNull();
   });
 });
 

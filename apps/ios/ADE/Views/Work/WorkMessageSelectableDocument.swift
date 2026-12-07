@@ -180,7 +180,7 @@ private struct WorkSelectableDocumentBuilder {
       // (plain text, not inside a link, bold or italic) or a `code` element.
       // Inline code that names a file is a path link there (a `span`), so it
       // gets none.
-      let codeElement = intent.contains(.code) && !workLooksLikeWorkspacePath(piece)
+      let codeElement = intent.contains(.code) && !workInlineCodeNamesWorkspacePath(piece)
       if codeElement || (intent.isEmpty && run.link == nil) {
         softBreaks.insert(output.length)
       }
@@ -223,6 +223,81 @@ func workLooksLikeWorkspacePath(_ value: String) -> Bool {
   let ext = bare[dot].dropFirst().lowercased()
   if ext.allSatisfy(\.isNumber) { return false }
   return !["com", "org", "net", "io", "ai", "dev", "gov", "edu"].contains(ext)
+}
+
+private let workInlineCodeNonPathCharacters = CharacterSet.whitespacesAndNewlines
+  .union(CharacterSet(charactersIn: "|;&$<>*?`\"'=,!{}"))
+private let workExtensionlessFileNames: Set<String> = [
+  "makefile", "dockerfile", "containerfile", "procfile", "gemfile", "rakefile", "podfile", "brewfile",
+  "justfile", "vagrantfile", "jenkinsfile", "license", "readme", "codeowners", "changelog",
+]
+
+/// Desktop `inlineCodeWorkspacePath` (`chatWorkspacePaths.tsx`): inline
+/// code desktop draws as a file link rather than a `code` element. Commands,
+/// URLs, globs, options and branch names (`origin/main`) stay code. Keep the
+/// two in step.
+func workInlineCodeNamesWorkspacePath(_ value: String) -> Bool {
+  let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !text.isEmpty,
+        text.rangeOfCharacter(from: workInlineCodeNonPathCharacters) == nil,
+        !text.contains("://"),
+        !text.hasPrefix("-"), !text.hasPrefix("@") else { return false }
+  let leadingHost = #"^(?:localhost(?::\d+)?|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:com|org|net|io|ai|dev|gov|edu|app|co|sh|me|so|xyz)(?::\d+)?)/(?!Contents/)"#
+  if text.range(of: leadingHost, options: [.regularExpression, .caseInsensitive]) != nil { return false }
+  guard let path = workInlineCodePath(text) else { return false }
+  // `npm:pkg`, `origin:main`: a colon left after the line suffix is not a path.
+  if path.contains(":") { return false }
+  // Outside the workspace (`../x`, `~/x`) or shortened (`/tmp/.../out.txt`).
+  let segments = path.split(separator: "/").map(String.init)
+  if path == "." || path == ".." || path.hasPrefix("../") || path.hasPrefix("~/")
+    || segments.contains(where: { $0 == "..." || $0 == "\u{2026}" }) { return false }
+  // A drive, a leading `./` or a trailing `/` says "path" outright.
+  if text.range(of: #"^[A-Za-z]:[\\/]"#, options: .regularExpression) != nil
+    || text.hasPrefix("./") || text.hasSuffix("/") { return true }
+  guard let first = segments.first, let last = segments.last else { return false }
+  // One part: desktop's bare-token rule (file-shaped, not a version or a domain).
+  if segments.count < 2 {
+    guard let dot = last.range(of: #"\.[A-Za-z0-9]{1,8}$"#, options: .regularExpression) else { return false }
+    let ext = last[dot].dropFirst().lowercased()
+    return !ext.allSatisfy(\.isNumber) && !["com", "org", "net", "io", "ai", "dev", "gov", "edu"].contains(ext)
+  }
+  if path.hasPrefix("/"),
+     path.range(of: #"^/(?:Users|home|tmp|private|var|Volumes|opt|usr|etc|mnt|srv|root|workspace|workspaces)/"#, options: .regularExpression) != nil {
+    return true
+  }
+  return last.range(of: #"\.[A-Za-z0-9]{1,10}$"#, options: .regularExpression) != nil
+    || last.hasPrefix(".")
+    || first.hasPrefix(".")
+    || workExtensionlessFileNames.contains(last.lowercased())
+}
+
+/// The path inline code names, cleaned the way desktop's
+/// `parseWorkspacePathLocation` cleans it: no `#…` fragment, forward slashes,
+/// no `:12`, `:12:3` or `:12-18` line suffix, a drive written as `/`, and `.`
+/// and `..` parts collapsed. Nil when nothing is left.
+private func workInlineCodePath(_ text: String) -> String? {
+  var raw = String(text.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+    .replacingOccurrences(of: "\\", with: "/")
+  if let suffix = raw.range(of: #":\d+(?::\d+|-\d+)?$"#, options: .regularExpression), suffix.lowerBound != raw.startIndex {
+    raw = String(raw[..<suffix.lowerBound])
+  }
+  if let drive = raw.range(of: #"^/?[A-Za-z]:/"#, options: .regularExpression) {
+    raw.replaceSubrange(drive, with: "/")
+  }
+  let absolute = raw.hasPrefix("/")
+  var parts: [Substring] = []
+  for part in raw.split(separator: "/") where part != "." {
+    if part == "..", let previous = parts.last, previous != ".." {
+      parts.removeLast()
+    } else if part == ".." && absolute {
+      continue
+    } else {
+      parts.append(part)
+    }
+  }
+  let joined = parts.joined(separator: "/")
+  if absolute { return "/" + joined }
+  return joined.isEmpty ? (raw.hasPrefix(".") ? "." : nil) : joined
 }
 
 // MARK: - The anchor

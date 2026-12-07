@@ -5,7 +5,7 @@ import remarkMath from "remark-math";
 import { createRemarkCachedParse, remarkCachedParse } from "./remarkCachedParse";
 import { remarkBareAdeLinks } from "./remarkBareAdeLinks";
 import { remarkBareLinkSuffix } from "./remarkBareLinkSuffix";
-import { Checks, Code, CopySimple, Eye, FileCode } from "@phosphor-icons/react";
+import { Checks, Code, CopySimple, Eye } from "@phosphor-icons/react";
 
 import { openFence, SCENE_FENCE_LANGUAGE, sceneScopeKeyFor } from "../../../shared/chatScene";
 import { MermaidDiagram } from "../shared/MermaidDiagram";
@@ -19,9 +19,8 @@ import { cn } from "../ui/cn";
 import { useChatChromeTint } from "./chatAppearance";
 import { RTL_FOLLOWS_FIRST_BLOCK_CLASS, RTL_TABLE_FOLLOWS_FIRST_CELL_CLASS, chatMarkdownUrlTransform } from "./chatMarkdown";
 import {
+  inlineCodeWorkspacePath,
   isExternalHref,
-  looksLikeWorkspacePath,
-  parseWorkspacePathLocation,
   resolveWorkspacePathFromHref,
   type WorkspacePathLocation,
 } from "./chatWorkspacePaths";
@@ -38,6 +37,7 @@ import { SceneAnswerContext, SceneFrame } from "./SceneFrame";
 import { TranscriptChip } from "./ChipText";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { useChatLinkContextMenu } from "./useChatLinkContextMenu";
+import { WorkspacePathLink } from "./WorkspacePathLink";
 import { openScoutTranscriptLink, useScoutTranscriptLinks } from "./chatPrProjectOpen";
 import { chipFromDeeplinkTarget, isKnownDeeplinkTarget } from "../../../shared/chips";
 import { parseDeeplink } from "../../../shared/deeplinks";
@@ -47,74 +47,6 @@ import {
   THREAD_ENTITY_TAG,
   useThreadEntityLookup,
 } from "./threadEntities";
-
-// File links read as code that happens to be clickable: the file glyph, and
-// a tint and underline only on hover, like the chips (`chipStyles.css`). A
-// border plus an underline plus a glyph on every path looked like a form.
-const PATH_LINK_BASE =
-  "inline-flex max-w-full cursor-pointer items-baseline gap-1 whitespace-normal [overflow-wrap:anywhere] rounded-md align-baseline"
-  + " decoration-1 underline-offset-[3px] transition-colors hover:underline focus-visible:outline-none focus-visible:ring-1";
-const PATH_LINK_TONE = {
-  neutral: "text-(color:--chat-ink)/88 decoration-(color:--chat-ink)/40 hover:bg-(color:--chat-ink)/[0.1] hover:text-(color:--chat-ink) focus-visible:ring-(color:--chat-ink)/30",
-  accent: "text-sky-200/95 decoration-sky-300/45 hover:bg-sky-400/[0.14] hover:text-sky-100 focus-visible:ring-sky-300/40 [[data-theme=light]_&]:text-fg [[data-theme=light]_&]:hover:text-fg",
-} as const;
-
-function WorkspacePathLink({
-  children,
-  code,
-  neutral,
-  onOpen,
-  lineRef = false,
-  title = "Open file in Files",
-}: {
-  children: React.ReactNode;
-  code: boolean;
-  neutral: boolean;
-  onOpen: () => void;
-  /** A bare `3461-3468` that refers back to the file before it: no glyph, tighter. */
-  lineRef?: boolean;
-  title?: string;
-}) {
-  const content = lineRef ? (
-    <span className="min-w-0 [overflow-wrap:anywhere]">{children}</span>
-  ) : (
-    <>
-      <FileCode size={12} aria-hidden className="shrink-0 self-center opacity-75" />
-      <span className="min-w-0 [overflow-wrap:anywhere]">{children}</span>
-    </>
-  );
-  const className = cn(
-    PATH_LINK_BASE,
-    PATH_LINK_TONE[neutral ? "neutral" : "accent"],
-    code || lineRef
-      ? "px-1.5 py-px font-mono text-[length:calc(var(--chat-font-size)*11/14)]"
-      : "px-1.5 py-px text-left font-sans text-[length:calc(var(--chat-font-size)*12/14)]",
-    lineRef && "px-1",
-  );
-
-  return code ? (
-    <span
-      role="button"
-      tabIndex={0}
-      className={className}
-      onClick={onOpen}
-      onKeyDown={(event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          onOpen();
-        }
-      }}
-      title={title}
-    >
-      {content}
-    </span>
-  ) : (
-    // The label is reply text: find (⌘F) searches it.
-    <button type="button" data-ade-find-include="" className={className} onClick={onOpen} title={title}>
-      {content}
-    </button>
-  );
-}
 
 /* ── Markdown renderer ── */
 
@@ -136,8 +68,7 @@ function paragraphHasProofCitation(node: MarkdownNode | undefined): boolean {
 
 /** The workspace file a code span names, or null. One rule for file chips and line follow-ups. */
 function workspaceFilePathOf(code: string): string | null {
-  if (/\n/.test(code) || !looksLikeWorkspacePath(code)) return null;
-  return parseWorkspacePathLocation(code)?.path ?? null;
+  return inlineCodeWorkspacePath(code)?.path ?? null;
 }
 
 /**
@@ -631,8 +562,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
         return <MathFormula tex={text} display={classes.includes("math-display")} />;
       }
       const isBlock = /\n/.test(text) || (typeof className === "string" && className.length > 0);
-      const workspacePath = !isBlock ? parseWorkspacePathLocation(text) : null;
-      const pathIsClickable = Boolean(workspacePath && looksLikeWorkspacePath(text));
+      const workspacePath = isBlock ? null : inlineCodeWorkspacePath(text);
       const language = typeof className === "string"
         ? (className.match(/language-([^\s]+)/)?.[1] ?? "text")
         : "text";
@@ -673,8 +603,8 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
       }
       return isBlock ? (
         <HighlightedCode code={text} language={language} runnable={runnableCode && !sceneLive && !bubble && !thought} />
-      ) : pathIsClickable ? (
-        <WorkspacePathLink code neutral={neu} onOpen={() => openWorkspacePath(workspacePath!)}>
+      ) : workspacePath ? (
+        <WorkspacePathLink code neutral={neu} copyText={text.trim()} onOpen={() => openWorkspacePath(workspacePath)}>
           {children}
         </WorkspacePathLink>
       ) : (
@@ -725,7 +655,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
       const workspacePath = resolveWorkspacePathFromHref(href);
       if (workspacePath) {
         return (
-          <WorkspacePathLink code={false} neutral={neu} onOpen={() => openWorkspacePath(workspacePath)}>
+          <WorkspacePathLink code={false} neutral={neu} copyText={workspacePath.path} onOpen={() => openWorkspacePath(workspacePath)}>
             {children}
           </WorkspacePathLink>
         );

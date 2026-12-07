@@ -731,6 +731,20 @@ on the chat's machine, read via `streamFileBytes` over
 `createPinnedFilesApi(pin)`, ≤ 100 MB): images inline, audio and video players,
 other files as chips.
 
+### File paths in a reply
+
+Inline code becomes a file link only when it reads as a path
+(`inlineCodeWorkspacePath` in `chatWorkspacePaths.tsx`): no spaces, web
+address or shell characters; a multi-part path needs a file-shaped last part,
+a leading `./`, a trailing `/`, or a machine root when absolute. Commands,
+URLs, globs and branch names (`origin/main`) stay code. Markdown links and
+terminal links use the looser `looksLikeWorkspacePath`. The link
+(`WorkspacePathLink.tsx`) is selectable text: a drag, double-click or modified
+click keeps the selection, and only a plain click opens Files
+(`useSelectionSafeOpen.ts`); its file glyph turns into **Copy path** on hover.
+iOS draws no inline-code file links; `workInlineCodeNamesWorkspacePath` mirrors
+the rule only so thread-comment selections line up with desktop.
+
 ### Entities an agent's reply names
 
 `shared/threadEntities.ts` turns names in a reply (lanes, chats, models,
