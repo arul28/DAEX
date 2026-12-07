@@ -1272,16 +1272,30 @@ extension WorkChatSessionView {
           : nil
       )
     case .approval(let model):
-      WorkApprovalComposerStrip(
-        approval: model,
-        busy: actionInFlight || !pendingInputAnswerable,
-        fallbackProvider: chatSummaryContext.provider,
-        onDecision: { decision in
-          await dispatchPendingInputAnswer(itemId: model.id) {
-            await onApproveRequest(model.id, decision, nil)
+      if let card = model.agentCard {
+        WorkAgentCardStrip(
+          approval: model,
+          card: card,
+          busy: actionInFlight || !pendingInputAnswerable,
+          fallbackProvider: chatSummaryContext.provider,
+          onDecision: { decision in
+            await dispatchPendingInputAnswer(itemId: model.id) {
+              await onApproveRequest(model.id, decision, nil)
+            }
           }
-        }
-      )
+        )
+      } else {
+        WorkApprovalComposerStrip(
+          approval: model,
+          busy: actionInFlight || !pendingInputAnswerable,
+          fallbackProvider: chatSummaryContext.provider,
+          onDecision: { decision in
+            await dispatchPendingInputAnswer(itemId: model.id) {
+              await onApproveRequest(model.id, decision, nil)
+            }
+          }
+        )
+      }
     case .permission(let model):
       WorkPermissionCard(
         permission: model,

@@ -255,8 +255,10 @@ import {
   ADE_NAVIGATE_TARGET_EVENT,
   ADE_OPEN_BUILT_IN_BROWSER_EVENT,
   ADE_OPEN_DEEPLINK_EVENT,
+  openExternalUrl,
   setWindowRuntimeBinding,
   type NavigateTargetDetail,
+  type OpenBuiltInBrowserDetail,
   type OpenDeeplinkDetail,
 } from "../../lib/openExternal";
 import { isBrowserTabRoute } from "../browser/browserTab";
@@ -658,7 +660,16 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
 
   React.useEffect(() => {
     if (!active || !projectRoot) return;
-    const revealWorkBrowser = () => {
+    const revealWorkBrowser = (event?: Event) => {
+      const detail = (event as CustomEvent<OpenBuiltInBrowserDetail> | undefined)?.detail;
+      if (detail?.keepChatVisible && (!isWorkRoute || isCtoRoute)) {
+        // A card's link (an agent's sign-in) must not take the person off the
+        // chat that waits for them: off Work, the system browser opens it.
+        if (event?.defaultPrevented) return;
+        event?.preventDefault();
+        openExternalUrl(detail.url);
+        return;
+      }
       // Openness is project-wide, so the shell can set it directly. WHICH tool
       // is open is per lane, and only the Work page knows the lane its tools
       // pane is following — so that half is a request the page drains, whether

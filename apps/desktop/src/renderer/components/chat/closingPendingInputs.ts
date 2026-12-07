@@ -1,4 +1,4 @@
-import type { AgentChatApprovalDecision, PendingInputRequest } from "../../../shared/types";
+import type { AgentChatApprovalDecision, AgentChatEventEnvelope, PendingInputRequest } from "../../../shared/types";
 import {
   ownQuestionValue,
   QUESTION_SKIPPED_FOR_REPLY_ANSWER,
@@ -52,11 +52,14 @@ type ClosingEntry = {
 export type ClosingInputsSnapshot = {
   readonly closing: ReadonlyMap<string, ClosingEntry>;
   readonly restored: ReadonlyMap<string, PendingInputSubmittedDraft>;
+  /** Answers the host took, until the agent's turn ends: the transcript receipt's live half. */
+  readonly answers: ReadonlyMap<string, CardAnswerEntry>;
 };
 
 const EMPTY_SNAPSHOT: ClosingInputsSnapshot = {
   closing: new Map(),
   restored: new Map(),
+  answers: new Map(),
 };
 
 let snapshot: ClosingInputsSnapshot = EMPTY_SNAPSHOT;
@@ -126,7 +129,7 @@ export function closePendingInputWhile(
         return copy;
       })()
     : snapshot.restored;
-  publish({ closing: nextClosing, restored: nextRestored });
+  publish({ ...snapshot, closing: nextClosing, restored: nextRestored });
 
   const settle = (went: boolean) => {
     if (snapshot.closing.get(key) !== entry) return;
@@ -141,7 +144,7 @@ export function closePendingInputWhile(
         errorMessage: entry.failureMessage ?? entry.draft?.errorMessage ?? null,
       });
     }
-    publish({ closing: settledClosing, restored: settledRestored });
+    publish({ ...snapshot, closing: settledClosing, restored: settledRestored });
   };
 
   void answer.then(settle, () => settle(false));
@@ -159,6 +162,212 @@ export function recordClosingPendingInputFailure(
 ): void {
   const entry = snapshot.closing.get(inputKey(sessionId, itemId));
   if (entry) entry.failureMessage = errorMessage;
+}
+
+/**
+ * One card answer, from the click until the agent's turn after it ends. The
+ * composer and the transcript receipt both read it, so the two never
+ * disagree about where an answer is: sending, sent (the host took it), the
+ * agent continuing (its first event after), or failed (the card reopened
+ * with its draft, `restored`).
+ *
+ * The timing marks are the breadcrumbs for "a click changes the screen at
+ * once": click → card closed (the next frame) → host accepted → the
+ * provider's first event after.
+ */
+export type CardAnswerEntry = {
+  sessionId: string;
+  itemId: string;
+  decision: AgentChatApprovalDecision;
+  clickedAtMs: number;
+  closedAtMs: number | null;
+  hostAcceptedAtMs: number | null;
+  firstEventAtMs: number | null;
+  /** The first provider event after the click, for the breadcrumb. */
+  firstEventType: string | null;
+  /** The agent's turn ended; it can land before the host's reply does. */
+  turnEnded: boolean;
+  /** The breadcrumb was written. */
+  logged: boolean;
+};
+
+export type CardAnswerPhase = "sending" | "sent" | "continuing" | "failed";
+
+type CardAnswerTimingLog = (event: string, payload: Record<string, unknown>) => void;
+let logCardAnswerTiming: CardAnswerTimingLog = () => {};
+
+/** Where the timing breadcrumbs go (the renderer debug log); set once by the pane. */
+export function setCardAnswerTimingLog(log: CardAnswerTimingLog): void {
+  logCardAnswerTiming = log;
+}
+
+const nowMs = (): number => (typeof performance !== "undefined" ? performance.now() : Date.now());
+
+function putAnswer(key: string, entry: CardAnswerEntry): void {
+  publish({ ...snapshot, answers: new Map(snapshot.answers).set(key, entry) });
+}
+
+/**
+ * The person clicked an answer. Records the click and, on the next frame, the
+ * moment the screen changed (the card closed or showed its busy state).
+ */
+export function beginCardAnswer(sessionId: string, itemId: string, decision: AgentChatApprovalDecision): void {
+  const key = inputKey(sessionId, itemId);
+  const entry: CardAnswerEntry = {
+    sessionId,
+    itemId,
+    decision,
+    clickedAtMs: nowMs(),
+    closedAtMs: null,
+    hostAcceptedAtMs: null,
+    firstEventAtMs: null,
+    firstEventType: null,
+    turnEnded: false,
+    logged: false,
+  };
+  putAnswer(key, entry);
+  const markClosed = () => {
+    const current = snapshot.answers.get(key);
+    if (!current || current.clickedAtMs !== entry.clickedAtMs || current.closedAtMs != null) return;
+    putAnswer(key, { ...current, closedAtMs: nowMs() });
+  };
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(markClosed);
+  else markClosed();
+}
+
+/** The host took the answer; the receipt says Sent. */
+export function markCardAnswerAccepted(sessionId: string, itemId: string): void {
+  const key = inputKey(sessionId, itemId);
+  const current = snapshot.answers.get(key);
+  if (!current || current.hostAcceptedAtMs != null) return;
+  const answers = new Map(snapshot.answers);
+  reconcileAnswer(answers, key, { ...current, hostAcceptedAtMs: nowMs() });
+  publish({ ...snapshot, answers });
+}
+
+/**
+ * Writes the breadcrumb once both halves are known (the host took the answer,
+ * and the agent moved), and ends the live phase once the turn ended. The two
+ * halves arrive in either order: provider events and the answer's reply travel
+ * separately, over a remote connection especially.
+ */
+function reconcileAnswer(answers: Map<string, CardAnswerEntry>, key: string, entry: CardAnswerEntry): void {
+  let next = entry;
+  if (next.hostAcceptedAtMs != null && next.firstEventAtMs != null && !next.logged) {
+    logCardAnswerTiming("agent_chat.card_answer_timing", {
+      sessionId: next.sessionId,
+      itemId: next.itemId,
+      decision: next.decision,
+      firstEvent: next.firstEventType,
+      clickToClosedMs: next.closedAtMs == null ? null : Math.round(next.closedAtMs - next.clickedAtMs),
+      clickToHostAcceptedMs: Math.round(next.hostAcceptedAtMs - next.clickedAtMs),
+      clickToFirstEventMs: Math.round(next.firstEventAtMs - next.clickedAtMs),
+    });
+    next = { ...next, logged: true };
+  }
+  if (next.hostAcceptedAtMs != null && next.turnEnded) answers.delete(key);
+  else answers.set(key, next);
+}
+
+/** The answer did not go through: the card reopens with its draft (`restored`), which says why. */
+export function dropCardAnswer(sessionId: string, itemId: string): void {
+  const key = inputKey(sessionId, itemId);
+  if (!snapshot.answers.has(key)) return;
+  const answers = new Map(snapshot.answers);
+  answers.delete(key);
+  publish({ ...snapshot, answers });
+}
+
+/**
+ * An event for the chat arrived. The first provider event after the click
+ * moves the receipt to "continuing" once the host took the answer, and the
+ * turn's end (`done`) ends the live phase so the receipt shows the card's
+ * final outcome. Either can come before the host's reply; `reconcileAnswer`
+ * settles them when it lands.
+ */
+export function noteCardAnswerChatEvent(sessionId: string, eventType: string): void {
+  if (!snapshot.answers.size) return;
+  const providerEvent = CARD_ANSWER_PROVIDER_EVENTS.has(eventType);
+  const turnEnded = eventType === "done";
+  if (!providerEvent && !turnEnded) return;
+  let answers: Map<string, CardAnswerEntry> | null = null;
+  for (const [key, entry] of snapshot.answers) {
+    if (entry.sessionId !== sessionId) continue;
+    const firstEvent = entry.firstEventAtMs == null;
+    if (!firstEvent && !turnEnded) continue;
+    answers ??= new Map(snapshot.answers);
+    reconcileAnswer(answers, key, {
+      ...entry,
+      ...(firstEvent ? { firstEventAtMs: nowMs(), firstEventType: eventType } : {}),
+      turnEnded: entry.turnEnded || turnEnded,
+    });
+  }
+  if (answers) publish({ ...snapshot, answers });
+}
+
+/**
+ * Settles answers whose turn already ended in the chat's loaded events: a
+ * `done` after the card's `pending_input_resolved` receipt. The live feed
+ * (`noteCardAnswerChatEvent`) only hears a chat while its pane listens, so a
+ * person who left before the turn ended comes back to the saved outcome, not
+ * a receipt stuck on Sent or continuing. Read by order, not clocks.
+ */
+export function settleCardAnswersFromHistory(sessionId: string, events: readonly AgentChatEventEnvelope[]): void {
+  if (!snapshot.answers.size) return;
+  let answers: Map<string, CardAnswerEntry> | null = null;
+  for (const [key, entry] of snapshot.answers) {
+    if (entry.sessionId !== sessionId) continue;
+    let turnEndedAfter = false;
+    let receiptFound = false;
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index]!.event;
+      if (event.type === "done") turnEndedAfter = true;
+      else if (event.type === "pending_input_resolved" && event.itemId === entry.itemId) {
+        receiptFound = true;
+        break;
+      }
+    }
+    if (!receiptFound || !turnEndedAfter) continue;
+    answers ??= new Map(snapshot.answers);
+    answers.delete(key);
+  }
+  if (answers) publish({ ...snapshot, answers });
+}
+
+/** Events that show the agent working again after an answer. */
+const CARD_ANSWER_PROVIDER_EVENTS: ReadonlySet<string> = new Set([
+  "text",
+  "reasoning",
+  "tool_call",
+  "tool_result",
+  "file_change",
+  "command",
+  "plan",
+  "activity",
+  "web_search",
+  "todo_update",
+  "subagent_started",
+  "subagent.started",
+  // The agent asking the next thing is the agent moving on too.
+  "approval_request",
+  "structured_question",
+  "error",
+  "done",
+]);
+
+/** Where one card's answer is, for the composer and the transcript receipt alike; null when nobody answered it here. */
+export function cardAnswerPhase(
+  inputs: ClosingInputsSnapshot,
+  sessionId: string | null | undefined,
+  itemId: string | null | undefined,
+): CardAnswerPhase | null {
+  if (!sessionId || !itemId) return null;
+  const key = inputKey(sessionId, itemId);
+  const entry = inputs.answers.get(key);
+  if (entry?.hostAcceptedAtMs != null) return entry.firstEventAtMs != null ? "continuing" : "sent";
+  if (inputs.closing.has(key) || entry) return "sending";
+  if (inputs.restored.get(key)?.errorMessage) return "failed";
+  return null;
 }
 
 /** A stable `useSyncExternalStore` snapshot. */
@@ -220,7 +429,7 @@ export function clearRestoredPendingInputDraft(sessionId: string, itemId: string
   if (!snapshot.restored.has(key)) return;
   const nextRestored = new Map(snapshot.restored);
   nextRestored.delete(key);
-  publish({ closing: snapshot.closing, restored: nextRestored });
+  publish({ ...snapshot, restored: nextRestored });
 }
 
 /** Drops restored drafts for cards no longer open on sessions owned by `openBySession`. */
@@ -242,7 +451,7 @@ export function pruneRestoredPendingInputDrafts(
       changed = true;
     }
   }
-  if (changed) publish({ closing: snapshot.closing, restored: nextRestored });
+  if (changed) publish({ ...snapshot, restored: nextRestored });
 }
 
 export function subscribeClosingPendingInputs(listener: () => void): () => void {

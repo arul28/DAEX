@@ -467,13 +467,19 @@ import {
 } from "./chatTurnState";
 import { clearChatSendStart, noteChatSendAccepted, noteChatSendStarting } from "./chatSendStarts";
 import {
+  beginCardAnswer,
   clearRestoredPendingInputDraft,
   closePendingInputWhile,
+  dropCardAnswer,
+  markCardAnswerAccepted,
+  noteCardAnswerChatEvent,
+  setCardAnswerTimingLog,
   closingPendingInputsOf,
   closingPendingInputStartedAtMs,
   isPendingInputClosing,
   peekClosingPendingInputs,
   pruneRestoredPendingInputDrafts,
+  settleCardAnswersFromHistory,
   recordClosingPendingInputFailure,
   restoredPendingInputDraft,
   shouldOptimisticallyClosePendingInput,
@@ -821,6 +827,9 @@ import { recordStartOnLastMachine } from "./startOnLastMachine";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
+
+// Card answer timing breadcrumbs (click → closed → host accepted → first provider event) go to the debug log.
+setCardAnswerTimingLog(logRendererDebugEvent);
 
 const CloneToMachineDialog = lazy(() =>
   import("../projects/CloneToMachineDialog").then((m) => ({ default: m.CloneToMachineDialog })),
@@ -13428,6 +13437,7 @@ export function AgentChatPane({
         || optimisticSessionIdsRef.current.has(envelope.sessionId)
         || pendingSelectedSessionIdRef.current === envelope.sessionId;
       if (!acceptsEvent) return;
+      noteCardAnswerChatEvent(envelope.sessionId, envelope.event.type);
 
       // A move to another machine: the record rides on the session summary,
       // which drives the banner above the composer. The live-only state notice
@@ -18653,6 +18663,14 @@ export function AgentChatPane({
     approvalErrorRef.current = null;
     setError((current) => (current === stale.message ? null : current));
   }, [cardIsOpen, openPendingInputsBySession]);
+  // An answer whose turn ended while this pane was not listening (the person
+  // left the chat) settles from the loaded events, so its receipt shows the
+  // outcome. Free when no answer is in flight.
+  useEffect(() => {
+    for (const [sessionId, events] of Object.entries(eventsBySession)) {
+      settleCardAnswersFromHistory(sessionId, events);
+    }
+  }, [eventsBySession]);
   const [inlineApprovalError, setInlineApprovalError] = useState<{ sessionId: string; itemId: string; message: string } | null>(null);
   const approvalActionsInFlightRef = useRef(new Map<string, "new_chat" | null>());
   /** The card whose "Implement in a new chat" is still starting; drives its spinner. */
@@ -18730,6 +18748,7 @@ export function AgentChatPane({
     const targetHasSecretQuestion = Boolean(
       targetEntry?.request.questions.some((question) => question.isSecret === true),
     );
+    beginCardAnswer(selectedSessionId, itemId, decision);
     const closesAtOnce = shouldOptimisticallyClosePendingInput({
       decision,
       planAction,
@@ -18775,6 +18794,7 @@ export function AgentChatPane({
         ? await dispatchApproval()
         : await sendWithCloudWakeMark(selectedSessionId, chatRuntimePinRef.current, dispatchApproval);
       hostTookAnswer = true;
+      markCardAnswerAccepted(selectedSessionId, itemId);
       const implementationSessionId = typeof result?.implementationSessionId === "string"
         ? result.implementationSessionId.trim()
         : null;
@@ -18803,6 +18823,7 @@ export function AgentChatPane({
       // The card closed while the answer was on its way (it timed out, or was
       // answered elsewhere): nothing waits on this answer any more, so the
       // card shows as closed and there is nothing to report.
+      dropCardAnswer(selectedSessionId, itemId);
       if (!hostTookAnswer && !cardIsOpen(selectedSessionId, itemId)) {
         closedRemotely = true;
         return false;

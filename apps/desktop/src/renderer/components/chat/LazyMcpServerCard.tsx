@@ -1,4 +1,5 @@
 import React, { lazy, Suspense } from "react";
+import type { AgentCardComposer as AgentCardComposerType } from "./AgentCardComposer";
 
 const McpServerRequestComposerInner = lazy(() =>
   import("./McpServerCard").then((m) => ({ default: m.McpServerRequestComposer })),
@@ -27,6 +28,20 @@ export function McpServerRequestReceipt(props: ReceiptProps) {
   return (
     <Suspense fallback={null}>
       <McpServerRequestReceiptInner {...props} />
+    </Suspense>
+  );
+}
+
+const AgentCardComposerInner = lazy(() =>
+  import("./AgentCardComposer").then((m) => ({ default: m.AgentCardComposer })),
+);
+type AgentCardComposerProps = React.ComponentPropsWithoutRef<typeof AgentCardComposerType>;
+
+/** The MCP sign-in and approval card (`AgentCardComposer`); it reads the MCP catalogue for the server's brand. */
+export function AgentCardComposer(props: AgentCardComposerProps) {
+  return (
+    <Suspense fallback={null}>
+      <AgentCardComposerInner {...props} />
     </Suspense>
   );
 }

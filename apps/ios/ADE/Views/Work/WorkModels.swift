@@ -273,6 +273,43 @@ struct WorkPendingApprovalModel: Identifiable, Equatable {
   /// Pi's "Run bash?" above a description that is only the command. Without it
   /// an `edit` and a `write` gate on the same file look identical.
   var title: String? = nil
+  /// An MCP server's sign-in link or approval (`providerMetadata.agentCard`),
+  /// drawn on the agent card frame. Nil on an older host: the strip above.
+  var agentCard: WorkAgentCardModel? = nil
+}
+
+/// The agent card descriptor (`providerMetadata.agentCard`, v1), the shape
+/// `apps/desktop/src/shared/agentCard.ts` writes. See
+/// `docs/features/chat/agent-cards.md`; the labels below copy its label table.
+struct WorkAgentCardModel: Equatable {
+  enum Kind: String { case approve, answer, link, plan }
+  let kind: Kind
+  let headline: String
+  let detail: String?
+  let serverName: String?
+  /// `link`: the URL, the host shown in its place, and whether it can be opened (http or https only).
+  var linkURL: String? = nil
+  var linkHost: String? = nil
+  var linkOpenable: Bool = false
+  var retriesOnAccept: Bool = false
+  /// `approve`: the exact subject (a command, a file) and the chat-wide answer, when offered.
+  var subjectVerbatim: String? = nil
+  var allowForChatLabel: String? = nil
+}
+
+/// `AGENT_CARD_LABELS` in `apps/desktop/src/shared/agentCard.ts`.
+enum WorkAgentCardLabels {
+  static func linkOpen(_ host: String) -> String { "Open \(host)" }
+  static let linkOpening = "Opening…"
+  static let linkContinue = "I've signed in — continue"
+  static let linkOpenAgain = "Open again"
+  static let linkCopy = "Copy link"
+  static let linkNotOpenable = "This link can't be opened from here. Copy it and open it yourself."
+  static let linkRetriesOnAccept = "The agent retries the tool as soon as you continue, so finish on that page first."
+  static let notNow = "Not now"
+  static let deny = "Deny"
+  static let allow = "Allow"
+  static let sending = "Sending…"
 }
 
 struct WorkPendingQuestionOption: Hashable {

@@ -15,6 +15,7 @@ import {
   sendLabel,
 } from "../../../shared/pendingInputAnswers";
 import { pendingInputHeaderLabel } from "../../../shared/pendingInputLabels";
+import { readAgentCard } from "../../../shared/agentCard";
 import { CtoAvatar } from "../cto/avatar/CtoAvatar";
 import { useCtoLook } from "../cto/ctoLook";
 import { ProviderLogo } from "../shared/ProviderLogos";
@@ -552,9 +553,13 @@ export function AskQuestionComposer({
   const askerMark = scoutName
     ? <CtoAvatar look={scoutLook} state="idle" size={22} />
     : <ProviderLogo family={request.source} size={10} />;
+  // An MCP server's form says which server asks (agentCard's headline).
+  const mcpAnswerCard = request.providerMetadata?.mcpElicitation === true ? readAgentCard(request) : null;
   const askerLabel = scoutName
     ? `${scoutName} ${request.blocking === false ? "has a question" : "asks"}`
-    : pendingInputHeaderLabel(request.source, request.kind, { blocking: request.blocking });
+    : mcpAnswerCard?.body.kind === "answer"
+      ? mcpAnswerCard.headline
+      : pendingInputHeaderLabel(request.source, request.kind, { blocking: request.blocking });
 
   /* FOLDED. The gate is still open and still blocking — it has just collapsed
      to one line so the transcript gets the screen back. Deliberately NOT a
@@ -618,7 +623,7 @@ export function AskQuestionComposer({
         <span className={cn("inline-flex flex-none items-center justify-center rounded-full", scoutName ? "h-[22px] w-[22px]" : "h-[17px] w-[17px] bg-[color:color-mix(in_srgb,var(--chat-accent)_16%,transparent)]")}>
           {askerMark}
         </span>
-        <span className={scoutName
+        <span className={scoutName || mcpAnswerCard?.body.kind === "answer"
           ? "min-w-0 truncate text-[length:calc(var(--chat-font-size)*12.5/14)] font-medium text-fg/75"
           : cn("font-mono text-[length:calc(var(--chat-font-size)*10/14)] font-bold uppercase tracking-[0.15em]", ACCENT_TEXT)}>
           {askerLabel}

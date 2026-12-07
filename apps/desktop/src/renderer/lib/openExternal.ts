@@ -18,12 +18,20 @@ export type OpenBuiltInBrowserDetail = {
    * `localhost` means.
    */
   runtimePin?: OpenProjectBinding | null;
+  /**
+   * The link came from a card the person still has to answer (an agent's
+   * sign-in link): it must not take them off the chat. On Work it opens in
+   * the side tools pane; anywhere else, in the system browser.
+   */
+  keepChatVisible?: boolean;
 };
 
 /** Where a link was clicked, for the cases where that changes what it means. */
 export type LinkOpenContext = {
   /** The pin of the chat or terminal the link is in. Omit for the window's machine. */
   runtimePin?: OpenProjectBinding | null;
+  /** See `OpenBuiltInBrowserDetail.keepChatVisible`. */
+  keepChatVisible?: boolean;
 };
 
 /**
@@ -194,13 +202,18 @@ export function openUrlInAdeBrowser(
   }
 
   const runtimePin = context?.runtimePin ?? null;
+  const remoteMachine = remoteMachineForLoopbackLink(normalized, context);
+  // A remote chat's loopback link only means something on that machine, so it
+  // always takes the pinned Browser path below, even from a card that would
+  // rather keep the chat in view: the system browser would load this
+  // computer's port.
+  const keepChatVisible = context?.keepChatVisible === true && !remoteMachine;
   const openEvent = new CustomEvent<OpenBuiltInBrowserDetail>(ADE_OPEN_BUILT_IN_BROWSER_EVENT, {
-    detail: { url: normalized, runtimePin },
+    detail: { url: normalized, runtimePin, ...(keepChatVisible ? { keepChatVisible: true } : {}) },
     cancelable: true,
   });
   const handledBySurface = !window.dispatchEvent(openEvent);
   if (handledBySurface) return;
-  const remoteMachine = remoteMachineForLoopbackLink(normalized, context);
   if (remoteMachine) {
     // The event just revealed the Browser pane; let it open the link once it
     // mounts, so the URL bar shows the address that was clicked.

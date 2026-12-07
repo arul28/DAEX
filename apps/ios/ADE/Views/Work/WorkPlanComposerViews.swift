@@ -662,3 +662,268 @@ struct WorkPlanFullScreenView: View {
     }
   }
 }
+
+/// An agent's ask on the agent card frame (`providerMetadata.agentCard`): an
+/// MCP server's sign-in link or an MCP approval. The header says who asks (the
+/// provider, then the server); the buttons name what the answer does. A tap
+/// shows at once: the tapped button spins and says "Sending…", the others
+/// disable. The desktop twin is `AgentCardComposer.tsx`.
+struct WorkAgentCardStrip: View {
+  let approval: WorkPendingApprovalModel
+  let card: WorkAgentCardModel
+  let busy: Bool
+  var fallbackProvider: String? = nil
+  let onDecision: @MainActor (AgentChatApprovalDecision) async -> Void
+
+  @Environment(\.openURL) private var openURL
+  @State private var opened = false
+  @State private var tapped: String? = nil
+  @State private var status: String? = nil
+
+  private var accent: Color { ADEColor.providerChatAccent(for: fallbackProvider) }
+  private var locked: Bool { busy || tapped != nil }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 9) {
+      header
+      if let detail = card.detail, !detail.isEmpty {
+        // Masked, with each character a screen would not draw named, as every
+        // approval shows its text.
+        ScrollView {
+          WorkApprovalTextView(
+            text: workRedactCommandLine(detail),
+            font: .footnote,
+            foreground: ADEColor.textSecondary
+          )
+        }
+        .frame(maxHeight: 96)
+        .fixedSize(horizontal: false, vertical: true)
+      }
+      switch card.kind {
+      case .link: linkBody
+      case .approve: approveBody
+      case .answer, .plan: EmptyView()
+      }
+      if let status {
+        Text(status)
+          .font(.caption2)
+          .foregroundStyle(accent)
+          .accessibilityAddTraits(.updatesFrequently)
+      }
+    }
+    .padding(12)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(ADEColor.cardBackground.opacity(0.82), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 14, style: .continuous)
+        .stroke(accent.opacity(0.28), lineWidth: 1)
+    )
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel(card.headline)
+    .onChange(of: approval.id) { _, _ in
+      opened = false
+      tapped = nil
+      status = nil
+    }
+  }
+
+  private var header: some View {
+    HStack(alignment: .top, spacing: 9) {
+      Image(systemName: "powerplug.fill")
+        .font(.system(size: 13, weight: .semibold))
+        .foregroundStyle(.white)
+        .frame(width: 28, height: 28)
+        .background(accent.opacity(0.7), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 5) {
+          WorkProviderBareLogo(
+            provider: fallbackProvider,
+            fallbackSymbol: providerIcon(fallbackProvider ?? ""),
+            tint: accent,
+            size: 12
+          )
+          Text(workChatSurfaceProviderName(fallbackProvider))
+            .font(.caption2)
+            .foregroundStyle(ADEColor.textSecondary)
+          if let server = card.serverName, !server.isEmpty {
+            Text(server)
+              .font(.caption2.monospaced())
+              .foregroundStyle(ADEColor.textSecondary)
+              .padding(.horizontal, 5)
+              .padding(.vertical, 1)
+              .background(ADEColor.textSecondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+              .lineLimit(1)
+          }
+        }
+        Text(card.headline)
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(2)
+      }
+      Spacer(minLength: 0)
+      Button {
+        answer("decline", .decline)
+      } label: {
+        Image(systemName: "xmark")
+          .font(.system(size: 11, weight: .bold))
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(width: 26, height: 26)
+          .background(ADEColor.textSecondary.opacity(0.1), in: Circle())
+      }
+      .buttonStyle(.plain)
+      .disabled(locked)
+      .accessibilityLabel(WorkAgentCardLabels.notNow)
+    }
+  }
+
+  @ViewBuilder
+  private var linkBody: some View {
+    let url = card.linkURL ?? ""
+    let host = card.linkHost ?? url
+    if !card.linkOpenable {
+      Text(WorkAgentCardLabels.linkNotOpenable)
+        .font(.footnote)
+        .foregroundStyle(ADEColor.textSecondary)
+      ScrollView {
+        WorkApprovalTextView(
+          text: workRedactCommandLine(url),
+          font: .caption.monospaced(),
+          foreground: ADEColor.textSecondary
+        )
+      }
+      .frame(maxHeight: 60)
+      .fixedSize(horizontal: false, vertical: true)
+      // Opened by hand somewhere else: the person still tells the agent when
+      // they are done.
+      HStack(spacing: 8) {
+        quietButton(WorkAgentCardLabels.linkCopy) { copy(url) }
+        quietButton(WorkAgentCardLabels.notNow) { answer("decline", .decline) }
+        Spacer(minLength: 0)
+        secondaryButton(WorkAgentCardLabels.linkContinue, id: "accept") { answer("accept", .accept) }
+      }
+    } else {
+      if opened && card.retriesOnAccept {
+        Text(WorkAgentCardLabels.linkRetriesOnAccept)
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+      }
+      HStack(spacing: 8) {
+        Text(host)
+          .font(.caption.monospaced())
+          .foregroundStyle(ADEColor.textSecondary)
+          .lineLimit(1)
+          .truncationMode(.middle)
+        Spacer(minLength: 4)
+        quietButton(WorkAgentCardLabels.linkCopy) { copy(url) }
+        if opened {
+          quietButton(WorkAgentCardLabels.linkOpenAgain) { open(url) }
+        }
+      }
+      HStack(spacing: 8) {
+        quietButton(WorkAgentCardLabels.notNow) { answer("decline", .decline) }
+        Spacer(minLength: 0)
+        if opened {
+          primaryButton(WorkAgentCardLabels.linkContinue, icon: "checkmark", id: "accept") {
+            answer("accept", .accept)
+          }
+        } else {
+          primaryButton(WorkAgentCardLabels.linkOpen(host), icon: "arrow.up.right.square", id: "open") {
+            open(url)
+          }
+        }
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var approveBody: some View {
+    if let subject = card.subjectVerbatim, !subject.isEmpty {
+      ScrollView {
+        WorkApprovalTextView(text: workRedactCommandLine(subject), font: .caption.monospaced())
+      }
+      .frame(maxHeight: 84)
+      .fixedSize(horizontal: false, vertical: true)
+      .padding(8)
+      .background(Color.black.opacity(0.2), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+    HStack(spacing: 8) {
+      quietButton(WorkAgentCardLabels.deny, id: "decline") { answer("decline", .decline) }
+      Spacer(minLength: 0)
+      if let label = card.allowForChatLabel {
+        secondaryButton(label, id: "accept_for_session") { answer("accept_for_session", .acceptForSession) }
+      }
+      primaryButton(WorkAgentCardLabels.allow, icon: "checkmark", id: "accept") { answer("accept", .accept) }
+    }
+  }
+
+  private func open(_ url: String) {
+    guard let target = URL(string: url) else { return }
+    openURL(target)
+    opened = true
+    status = nil
+  }
+
+  private func copy(_ url: String) {
+    UIPasteboard.general.string = url
+    status = "Link copied"
+  }
+
+  private func answer(_ id: String, _ decision: AgentChatApprovalDecision) {
+    guard !locked else { return }
+    tapped = id
+    Task {
+      await onDecision(decision)
+      // A failed answer leaves the card up: let it be tapped again.
+      tapped = nil
+    }
+  }
+
+  private func primaryButton(_ title: String, icon: String, id: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      HStack(spacing: 5) {
+        if tapped == id {
+          ProgressView().controlSize(.mini).tint(.white)
+        } else {
+          Image(systemName: icon).font(.system(size: 11, weight: .bold))
+        }
+        Text(tapped == id ? WorkAgentCardLabels.sending : title)
+          .font(.footnote.weight(.semibold))
+          .lineLimit(1)
+      }
+      .foregroundStyle(.white)
+      .padding(.horizontal, 12)
+      .padding(.vertical, 8)
+      .background(accent.opacity(locked ? 0.45 : 0.9), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+    .buttonStyle(.plain)
+    .disabled(locked)
+  }
+
+  private func secondaryButton(_ title: String, id: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      HStack(spacing: 5) {
+        if tapped == id { ProgressView().controlSize(.mini) }
+        Text(tapped == id ? WorkAgentCardLabels.sending : title)
+          .font(.footnote.weight(.semibold))
+          .lineLimit(1)
+      }
+      .foregroundStyle(ADEColor.textPrimary)
+      .padding(.horizontal, 10)
+      .padding(.vertical, 8)
+      .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(accent.opacity(0.45), lineWidth: 1))
+    }
+    .buttonStyle(.plain)
+    .disabled(locked)
+  }
+
+  private func quietButton(_ title: String, id: String? = nil, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Text(id != nil && tapped == id ? WorkAgentCardLabels.sending : title)
+        .font(.caption.weight(.medium))
+        .foregroundStyle(ADEColor.textSecondary)
+    }
+    .buttonStyle(.plain)
+    .disabled(locked)
+  }
+}
