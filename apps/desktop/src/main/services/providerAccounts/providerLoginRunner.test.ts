@@ -112,9 +112,12 @@ describe("providerLoginRunner", () => {
     // resolver an explicit executable so this suite never depends on the
     // host's ADE tools cache.
     process.env.CLAUDE_CODE_EXECUTABLE_PATH = "/ade-test/tools/claude";
+    // The shimmed loader is the boundary, not the PTY host a sign-in runs in.
+    vi.stubEnv("ADE_DISABLE_SUPERVISED_PTY_HOST", "1");
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     vi.useRealTimers();
     vi.restoreAllMocks();
     if (originalClaudeExecutable === undefined) delete process.env.CLAUDE_CODE_EXECUTABLE_PATH;

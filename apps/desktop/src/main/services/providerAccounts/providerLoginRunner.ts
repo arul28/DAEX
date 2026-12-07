@@ -15,7 +15,6 @@
  * which works the same over local IPC and a pinned remote machine.
  */
 import { randomUUID } from "node:crypto";
-import type { IPty } from "node-pty";
 import {
   isProviderLoginLive,
   type ProviderInstance,
@@ -29,6 +28,7 @@ import {
   lastOutputLine,
   readLoginOutput,
   spawnLoginPty,
+  type LoginPty,
   stopLoginPty,
   writeLoginCode,
 } from "../shared/cliLoginPty";
@@ -54,7 +54,7 @@ type LoginRecord = {
    * the old login still reads back.
    */
   signedInAtStart: boolean;
-  pty: IPty | null;
+  pty: LoginPty | null;
   rawOutput: string;
   /** Codes pasted into this sign-in, redacted from the output if the CLI echoes them. */
   submittedCodes: string[];
@@ -158,7 +158,7 @@ export function createProviderLoginRunner(deps: ProviderLoginRunnerDeps) {
       // command is missing, which Claude Code also takes as "no page").
       ...(browserElsewhere && instance.provider === "claude" ? { BROWSER: "true" } : {}),
     };
-    let pty: IPty;
+    let pty: LoginPty;
     try {
       pty = spawnLoginPty(cli.command, args, env);
     } catch (error) {

@@ -260,8 +260,9 @@ initialized client call.
   restore.
 - Never call node-pty's `spawn` on the brain's thread: on Windows it builds the
   ConPTY and starts the process synchronously, seconds on a busy machine.
-  Terminals use the supervised PTY host; the brain's own background PTYs use
-  `pty/backgroundPty.ts`, which also ends their tree first.
+  Terminals use the supervised PTY host; the brain's own background PTYs (the
+  Claude `/usage` probe, CLI sign-ins) use `pty/backgroundPty.ts`, which also
+  ends their tree first.
 - Provider credentials are machine-local; never copy a credential store into
   evidence or across machines.
 - The shared credential store (`credentials.json.enc`) is sealed with the bare

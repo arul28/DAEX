@@ -259,6 +259,9 @@ Renderer components are under `renderer/components/`.
   `main/services/shared/cliLoginPty.ts`: the same for Grok, Devin, Muse,
   Copilot, Droid and Kimi (`ai.cliLoginStart` and friends). Success is the saved
   login read back by file fingerprint (`authDetector.ts`), never output text.
+  Every sign-in PTY runs in the machine's supervised PTY host
+  (`pty/backgroundPty.ts`), never on the brain's thread; a start the host cannot
+  make ends the sign-in with the reason as its last line.
 - `main/services/ai/providerContextInventory.ts`, `ai/providerContext/`: the
   [Initial context window](#initial-context-window) read.
 - `main/services/ai/apiKeyStore.ts`: API key storage names.
