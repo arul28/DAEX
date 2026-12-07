@@ -72,9 +72,10 @@ Lifecycle emails (apps/account-directory/src/lifecycleEmail/; every campaign sta
                                          the one-time launch letter to every eligible Clerk account, 50 a request,
                                          no holdout. A dry run unless --confirm: prints the email and the counts,
                                          sends nothing. --confirm needs --ph-link (the Product Hunt link that
-                                         replaces [PH_LINK]) and: lifecycle-set launch_live on. --offset resumes
-                                         a stopped run at that page. A re-run never emails anyone twice and
-                                         retries a failed send after 10 minutes
+                                         replaces [PH_LINK]) and: lifecycle-set launch_live on. --confirm ends
+                                         with a catch-up pass and exits 1 if any account is still failed or
+                                         waiting. --offset resumes a stopped run at that page. A re-run never
+                                         emails anyone twice and retries a failed send after 10 minutes
 
 Environment: CLOUD_OWNER_TOKEN (required), ADE_ACCOUNT_ORIGIN (default https://account.ade-app.dev).`;
 
@@ -374,31 +375,45 @@ switch (command) {
     const phLink = options["ph-link"];
     if (confirm && (!phLink || phLink.includes("PH_LINK"))) fail("--confirm needs --ph-link <the Product Hunt link>.");
     if (!token) fail("CLOUD_OWNER_TOKEN is not set. Run it as: ade secrets exec --env CLOUD_OWNER_TOKEN -- node scripts/cloud-owner.mjs …");
-    let offset = whole("offset", options.offset) ?? 0;
+    /** One pass over every Clerk account from `start`; the outcome counts. */
+    const pass = async (start, label) => {
+      const totals = {};
+      let listed = 0;
+      for (let offset = start; offset !== null;) {
+        const response = await fetch(`${origin}/cloud/owner/lifecycle`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          body: JSON.stringify({ action: "send", campaign: "launch_live", offset, confirm, ...(phLink ? { phLink } : {}) }),
+        }).catch(() => null);
+        const answer = response ? await response.json().catch(() => null) : null;
+        if (!response?.ok || !answer?.ok) {
+          fail(`Stopped at offset ${offset} (${label}): ${response?.status ?? "unreachable"} ${answer?.error?.message ?? ""}\nResume with the same command and --offset ${offset}.`);
+        }
+        if (answer.preview && label === "pass 1") {
+          console.log(`Campaign ${answer.campaign} ${answer.enabled ? "on" : "off"} · sender ${answer.sender} · from ${answer.from} · holdout ${answer.holdout ? "on" : "off"}`);
+          console.log(`\nSubject: ${answer.preview.subject}\n\n${answer.preview.text}\n`);
+        }
+        listed += answer.listed;
+        for (const [key, value] of Object.entries(answer.summary)) totals[key] = (totals[key] ?? 0) + value;
+        console.log(`  ${label} · accounts ${offset + 1} to ${offset + answer.listed}: ${Object.entries(answer.summary).map(([key, value]) => `${key} ${value}`).join(", ") || "none"}`);
+        offset = typeof answer.nextOffset === "number" ? answer.nextOffset : null;
+      }
+      console.log(`${label}: ${listed} Clerk accounts read`);
+      console.table(Object.entries(totals).sort().map(([outcome, accounts]) => ({ outcome, accounts })));
+      return totals;
+    };
     console.log(confirm ? "SENDING the launch letter" : "Dry run (nothing is sent)");
-    const totals = {};
-    let listed = 0;
-    while (offset !== null) {
-      const response = await fetch(`${origin}/cloud/owner/lifecycle`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-        body: JSON.stringify({ action: "send", campaign: "launch_live", offset, confirm, ...(phLink ? { phLink } : {}) }),
-      }).catch(() => null);
-      const answer = response ? await response.json().catch(() => null) : null;
-      if (!response?.ok || !answer?.ok) {
-        fail(`Stopped at offset ${offset}: ${response?.status ?? "unreachable"} ${answer?.error?.message ?? ""}\nResume with the same command and --offset ${offset}.`);
-      }
-      if (answer.preview) {
-        console.log(`Campaign ${answer.campaign} ${answer.enabled ? "on" : "off"} · sender ${answer.sender} · from ${answer.from} · holdout ${answer.holdout ? "on" : "off"}`);
-        console.log(`\nSubject: ${answer.preview.subject}\n\n${answer.preview.text}\n`);
-      }
-      listed += answer.listed;
-      for (const [key, value] of Object.entries(answer.summary)) totals[key] = (totals[key] ?? 0) + value;
-      console.log(`  accounts ${offset + 1} to ${offset + answer.listed}: ${Object.entries(answer.summary).map(([key, value]) => `${key} ${value}`).join(", ") || "none"}`);
-      offset = typeof answer.nextOffset === "number" ? answer.nextOffset : null;
+    await pass(whole("offset", options.offset) ?? 0, "pass 1");
+    if (confirm) {
+      // Offset pages shift when an account is deleted mid-run: one more pass from the start reaches
+      // anyone that skipped. Accounts already settled cost one database read and get nothing.
+      const catchUp = await pass(0, "catch-up");
+      const open = Object.entries(catchUp)
+        .filter(([key]) => /^(failed|retry_later)|^skipped:already_(failed|sending)$/.test(key))
+        .reduce((sum, [, value]) => sum + value, 0);
+      if (open) fail(`${open} accounts did not get it yet (failed or waiting). Run the same command again in 10 minutes; nobody gets it twice.`);
+      console.log("Done: every eligible account has the email.");
     }
-    console.log(`Clerk accounts read: ${listed}`);
-    console.table(Object.entries(totals).sort().map(([outcome, accounts]) => ({ outcome, accounts })));
     break;
   }
   case "set":
