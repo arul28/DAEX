@@ -8032,17 +8032,19 @@ function copilotModelOffersLongContext(descriptor: ModelDescriptor | null | unde
   return saved?.supportedContextTiers?.includes("long_context") === true;
 }
 
-type CopilotPickerFacts = Pick<AgentChatModelInfo, "copilotCategory" | "costTier" | "retiringNote">;
+type CopilotPickerFacts = Pick<AgentChatModelInfo, "copilotCategory" | "costTier" | "retiringNote" | "copilotCustomSource">;
 
-/** Copilot's picker group, price band and retirement notice, from the first source that has each. */
+/** Copilot's picker group, price band, retirement notice and custom-model source, from the first source that has each. */
 function copilotPickerFacts(...sources: Array<CopilotPickerFacts | null | undefined>): CopilotPickerFacts {
   const copilotCategory = sources.find((source) => source?.copilotCategory)?.copilotCategory;
   const costTier = sources.find((source) => source?.costTier)?.costTier;
   const retiringNote = sources.find((source) => source?.retiringNote)?.retiringNote;
+  const copilotCustomSource = sources.find((source) => source?.copilotCustomSource)?.copilotCustomSource;
   return {
     ...(copilotCategory ? { copilotCategory } : {}),
     ...(costTier ? { costTier } : {}),
     ...(retiringNote ? { retiringNote } : {}),
+    ...(copilotCustomSource ? { copilotCustomSource } : {}),
   };
 }
 

@@ -2066,19 +2066,21 @@ private func workDynamicModelOption(
 }
 
 /// Copilot's own facts for a model, as desktop's picker line says them:
-/// "Retiring", its group and its price band. Nil when the brain sent none.
+/// "Retiring", who supplies a custom model, its group and its price band.
+/// Nil when the brain sent none.
 private func workCopilotModelFacts(_ model: AgentChatModelInfo) -> String? {
-  workCopilotModelFacts(family: model.family, category: model.copilotCategory, costTier: model.costTier, retiringNote: model.retiringNote)
+  workCopilotModelFacts(family: model.family, category: model.copilotCategory, costTier: model.costTier, retiringNote: model.retiringNote, customSource: model.copilotCustomSource)
 }
 
 private func workCopilotModelFacts(_ model: AgentChatModelCatalogModel) -> String? {
-  workCopilotModelFacts(family: model.family, category: model.copilotCategory, costTier: model.costTier, retiringNote: model.retiringNote)
+  workCopilotModelFacts(family: model.family, category: model.copilotCategory, costTier: model.costTier, retiringNote: model.retiringNote, customSource: model.copilotCustomSource)
 }
 
-private func workCopilotModelFacts(family: String?, category: String?, costTier: String?, retiringNote: String?) -> String? {
+private func workCopilotModelFacts(family: String?, category: String?, costTier: String?, retiringNote: String?, customSource: String?) -> String? {
   guard family == "github-copilot" else { return nil }
   var parts: [String] = []
   if retiringNote?.isEmpty == false { parts.append("Retiring") }
+  if let customSource, !customSource.isEmpty { parts.append(customSource) }
   switch category {
   case "powerful": parts.append("Powerful")
   case "versatile": parts.append("Versatile")

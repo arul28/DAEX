@@ -171,6 +171,9 @@ export function modelDetailLine(model: ModelDescriptor, options?: { omitProvider
   } else {
     parts.push(distinctSub ? `${family} · ${distinctSub}` : family);
   }
+  // A Copilot custom model names who supplies it, so it never reads as
+  // Copilot's own model of the same name.
+  if (model.family === "github-copilot" && model.copilotCustomSource) parts.push(model.copilotCustomSource);
   const context = options?.omitContext ? null : formatContextWindow(model.contextWindow);
   if (context) parts.push(context);
   // Copilot's own picker group and price band, in its words.

@@ -96,6 +96,8 @@ export type ModelDescriptor = {
   copilotCategory?: "lightweight" | "versatile" | "powerful";
   /** Copilot's notice that the model is being retired ("… has a planned deprecation date of 2026-12-14."). */
   retiringNote?: string;
+  /** Who supplies a Copilot custom model ("Contoso · Azure OpenAI"); absent for Copilot's own models. */
+  copilotCustomSource?: string;
   /** Provider-reported multiplier used for request-cost display when available. */
   billingMultiplier?: number;
   serviceTiers?: string[];

@@ -4770,6 +4770,8 @@ export type AgentChatModelInfo = {
   copilotCategory?: "lightweight" | "versatile" | "powerful";
   costTier?: "low" | "medium" | "high" | "very_high";
   retiringNote?: string;
+  /** Who supplies a Copilot enterprise or organization custom model ("Contoso · Azure OpenAI"). */
+  copilotCustomSource?: string;
   cursorCliVariants?: Array<{
     modelId: string;
     reasoningEffort?: string;
