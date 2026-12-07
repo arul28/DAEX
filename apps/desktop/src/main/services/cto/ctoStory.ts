@@ -466,11 +466,11 @@ const REFUSAL_OPENING = /^\s*(?:i(?:'|’)?m sorry|i am sorry|sorry\b|i (?:can(?
 /** A lead-in that talks about a blocked or withheld answer. */
 const REFUSAL_NOTE = /\bsafety (?:classifier|filter|system|policy)\b|\b(?:can(?:'|’)?t|cannot|won(?:'|’)?t) (?:reproduce|help|comply|provide|summari[sz]e)\b/i;
 /**
- * A story line that is a refusal, not news: an apology, or "I can't" with what
- * a refusal withholds. Narrower than `REFUSAL_OPENING`, so a story line such
- * as "Unfortunately CI is still red" stays.
+ * A story line that is a refusal, not news: every first-person refusal or
+ * apology `REFUSAL_OPENING` knows, minus the words news opens with too, so
+ * "Unfortunately CI is still red" stays.
  */
-const REFUSAL_LINE = /^\s*(?:i(?:'|’)?m sorry|i am sorry|as an ai\b|i (?:can(?:'|’)?t|cannot|won(?:'|’)?t) (?:reproduce|help|comply|provide|summari[sz]e)\b)/i;
+const REFUSAL_LINE = /^\s*(?:i(?:'|’)?m sorry|i am sorry|i (?:can(?:'|’)?t|cannot|won(?:'|’)?t|will not|am unable|am not able|must decline)|i(?:'|’)?m (?:unable|not able)|as an ai\b)/i;
 /** The longest lead-in ("Here is the updated story:") dropped in front of the first heading. */
 const STORY_PREAMBLE_MAX_CHARS = 160;
 

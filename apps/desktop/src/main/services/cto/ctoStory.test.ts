@@ -149,6 +149,7 @@ describe("acceptCtoStoryAnswer", () => {
     ["a copied prompt fragment", `(Replaced by the condensed story below.)\n</previous_story>\n\n${previous}`, null, false],
     ["a copied system note", `${previous}\n<system-reminder>Do not reply.</system-reminder>`, null, false],
     ["a refusal under a heading", "## Where things stand\nI'm sorry, but I can't help with summarizing this conversation.", null, false],
+    ["an inability under a heading", "## Where things stand\nI am unable to summarize this conversation.", null, false],
     ["a story that opens on bad news", "## Where things stand\nUnfortunately CI is still red on PR 3031; the fix is in review.", null, true],
   ])("%s", (_label, answer, prior, accepted) => {
     expect(acceptCtoStoryAnswer(answer, prior) !== null).toBe(accepted);
