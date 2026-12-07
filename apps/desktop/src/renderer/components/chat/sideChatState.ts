@@ -60,13 +60,6 @@ export type SideChatChoice = {
   error?: string;
 };
 const choices = new Map<string, SideChatChoice>();
-/** The side chat the Side chat tool last drew for each main chat: what End means. */
-const shownSideChats = new Map<string, string>();
-
-/** The Side chat tool calls this for the side chat it draws. */
-export function rememberShownSideChat(mainSessionId: string, sideSessionId: string): void {
-  shownSideChats.set(mainSessionId, sideSessionId);
-}
 const listeners = new Set<() => void>();
 
 function emit(): void {
@@ -296,8 +289,10 @@ export function useSideChatView(
 export async function endSideChatWithConfirm(args: {
   mainSessionId: string;
   runtimePin: OpenProjectBinding | null;
+  /** The side chat on screen when End was pressed: the only one this may end. */
+  shownSideSessionId: string;
 }): Promise<boolean> {
-  const { mainSessionId, runtimePin } = args;
+  const { mainSessionId, runtimePin, shownSideSessionId } = args;
   const end = await confirmDialog({
     title: "End the side chat?",
     message: "It is deleted for good. You can start a new one from the chat's actions.",
@@ -307,11 +302,11 @@ export async function endSideChatWithConfirm(args: {
   if (!end) return false;
   try {
     // The main chat's id: the brain ends whichever side chat it has.
-    // The side chat this window shows: if another client replaced it, the
-    // brain refuses rather than deleting one the user never saw here.
-    const shown = shownSideChats.get(mainSessionId);
+    // The side chat shown when End was pressed: if another client replaced
+    // it, even while the confirm was open, the brain refuses rather than
+    // deleting one the user never saw here.
     const result = await withChatPin(runtimePin, (chatPin) => window.ade.agentChat.endSideChat(
-      { sessionId: mainSessionId, ...(shown ? { expectedSideSessionId: shown } : {}) },
+      { sessionId: mainSessionId, expectedSideSessionId: shownSideSessionId },
       chatPin,
     ));
     noteSideChatEnded(mainSessionId, result.endedSessionId);

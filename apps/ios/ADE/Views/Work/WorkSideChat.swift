@@ -437,7 +437,8 @@ enum WorkSideChatPanelState: Equatable {
   /// The side chat is behind its main chat: continue it, or start fresh from
   /// the latest turn. `prompt` is the held question (empty when only opened).
   case choice(sideSessionId: String, prompt: String, turnsBehind: Int)
-  case failed(String)
+  /// `prompt` is the question that did not go, shown so it is not lost.
+  case failed(String, prompt: String = "")
 }
 
 /// The side chat, slid up over its main chat nearly full height. A swipe down
@@ -506,7 +507,7 @@ struct WorkSideChatPanel: View {
         }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
-    case .failed(let message):
+    case .failed(let message, let prompt):
       VStack(spacing: 12) {
         Image(systemName: "exclamationmark.bubble")
           .font(.title3.weight(.semibold))
@@ -519,6 +520,18 @@ struct WorkSideChatPanel: View {
           .foregroundStyle(ADEColor.textSecondary)
           .multilineTextAlignment(.center)
           .padding(.horizontal, 32)
+        if !prompt.isEmpty {
+          // The question that did not go, kept so it can be copied and asked again.
+          Text(prompt)
+            .font(.body)
+            .foregroundStyle(ADEColor.textPrimary)
+            .textSelection(.enabled)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(ADEColor.textMuted.opacity(0.16), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .padding(.horizontal, 24)
+            .accessibilityLabel("Your question: \(prompt)")
+        }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     case .choice(_, let prompt, let turnsBehind):
@@ -821,7 +834,7 @@ extension WorkSessionDestinationView {
       return true
     } catch {
       ADEHaptics.error()
-      sideChatPanelState = .failed(error.localizedDescription)
+      sideChatPanelState = .failed(error.localizedDescription, prompt: prompt)
       return false
     }
   }
@@ -872,7 +885,7 @@ extension WorkSessionDestinationView {
         throw error
       }
       ADEHaptics.error()
-      sideChatPanelState = .failed(error.localizedDescription)
+      sideChatPanelState = .failed(error.localizedDescription, prompt: prompt)
     }
   }
 

@@ -1,5 +1,5 @@
 import { ChatsCircle } from "@phosphor-icons/react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { sideChatBehindLabel } from "../../../shared/sideChat";
 import { WorkToolEmptyLine } from "../terminals/workToolChrome";
@@ -11,7 +11,6 @@ import {
   SideChatTranscriptContext,
   dismissSideChatChoice,
   endSideChatWithConfirm,
-  rememberShownSideChat,
   requestSideChat,
   useSideChatChoice,
   useSideChatView,
@@ -100,9 +99,6 @@ export function SideChatToolPanel({
   const view = useSideChatView(mainSessionId, rowSideChatSessionId);
   const choice = useSideChatChoice(mainSessionId);
   const shownSideSessionId = view.kind === "open" ? view.sideSessionId : null;
-  useEffect(() => {
-    if (mainSessionId && shownSideSessionId) rememberShownSideChat(mainSessionId, shownSideSessionId);
-  }, [mainSessionId, shownSideSessionId]);
   if (view.kind === "none" || !mainSessionId) return <WorkToolEmptyLine title={SIDE_CHAT_TOOL_UNAVAILABLE_REASON} />;
   const pendingChoice = choice && choice.sideSessionId === shownSideSessionId ? choice : null;
   return (
@@ -122,7 +118,7 @@ export function SideChatToolPanel({
             data-testid="side-chat-end"
             className="h-6 shrink-0 px-1.5 text-[11px]"
             title="End the side chat for good"
-            onClick={() => void endSideChatWithConfirm({ mainSessionId, runtimePin })}
+            onClick={() => void endSideChatWithConfirm({ mainSessionId, runtimePin, shownSideSessionId: view.sideSessionId })}
           >
             End
           </Button>
