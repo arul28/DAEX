@@ -178,19 +178,35 @@ daex_note_update_target() {
 # Between two brain runs: the brain stopped itself for an update at an idle
 # moment and left the version in $ADE_HOME/runtime/mac-update-now. Installed
 # with the same bounds as at start (the brain isn't running, so nothing is
-# swapped under it); any failure keeps the drive's build. Forward only.
+# swapped under it); any failure keeps the drive's build. A failed install is
+# tried once more at a later idle moment (the due file stays), then not again
+# this session (`mac-update-tries`, cleared at each start), so a release that
+# can't be had never restarts the brain over and over. Forward only.
 daex_update_when_asked() {
-  local log="$1" asked="$ADE_HOME/runtime/mac-update-now" target
+  local log="$1" asked="$ADE_HOME/runtime/mac-update-now" due="$ADE_HOME/runtime/mac-update-due"
+  local tries_file="$ADE_HOME/runtime/mac-update-tries" target tries
   [ -f "$asked" ] || return 0
   target=$(head -n 1 "$asked" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$')
-  rm -f "$asked" "$ADE_HOME/runtime/mac-update-due"
+  rm -f "$asked"
   daex_pick
   if [ -z "$target" ] || ! daex_is_newer "$daex_running_version" "$target"; then
+    rm -f "$due"
     return 0
   fi
   echo "$(date -u +%FT%TZ) updating DAEX ${daex_running_version:-none} to ${target} (the brain was idle)" >> "$log"
-  daex_install_bounded "$target" "$log" \
-    || echo "$(date -u +%FT%TZ) the update to ${target} did not finish; keeping ${daex_running_version:-the DAEX on this drive}" >> "$log"
+  if daex_install_bounded "$target" "$log"; then
+    rm -f "$due" "$tries_file"
+    daex_pick
+    return 0
+  fi
   daex_pick
+  tries=$(( $(cat "$tries_file" 2>/dev/null | grep -E '^[0-9]+$' || echo 0) + 1 ))
+  echo "$tries" > "$tries_file"
+  if [ "$tries" -lt 2 ]; then
+    echo "$(date -u +%FT%TZ) the update to ${target} did not finish; keeping ${daex_running_version:-the DAEX on this drive} and trying again at a later idle moment" >> "$log"
+  else
+    rm -f "$due"
+    echo "$(date -u +%FT%TZ) the update to ${target} did not finish twice; keeping ${daex_running_version:-the DAEX on this drive} until the next start" >> "$log"
+  fi
   return 0
 }

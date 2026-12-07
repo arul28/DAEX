@@ -112,7 +112,7 @@ export type CloudBootLaunchDeps = {
    * lane on an existing branch (a partial clone has its default branch only).
    * Best effort; a branch GitHub lacks comes from the lane's backup.
    */
-  fetchLaneBranch?: (rootPath: string, branch: string) => Promise<unknown>;
+  fetchLaneBranch?: (rootPath: string, branch: string) => Promise<boolean | void>;
   /**
    * Before the lane: puts back on disk, in the project's main folder, the
    * tracked files its lane setup reads from there (a partial clone checks out

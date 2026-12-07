@@ -111,7 +111,6 @@ async function prefetchMissingBlobs(git: LeanGit, oids: readonly string[], logge
     );
     if (fetched.exitCode !== 0) {
       logger.warn("project_scaffold.lean_primary_prefetch_failed", { blobs: missing.length, error: redactGitOutput(fetched.stderr.trim()).slice(-200) });
-      return;
     }
   }
 }
@@ -125,8 +124,8 @@ async function isLeanPrimary(git: LeanGit): Promise<boolean> {
 /** One `git config --local` write, tried twice (a moment's `.git/config.lock`); true when it landed. */
 async function writeLocalConfig(git: LeanGit, args: string[]): Promise<boolean> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 500));
     if ((await git(["config", "--local", ...args])).exitCode === 0) return true;
-    await new Promise((resolve) => setTimeout(resolve, 500));
   }
   return false;
 }
@@ -151,10 +150,13 @@ export async function finishLeanClone(rootPath: string, authEnv: NodeJS.ProcessE
   if (!await writeLocalConfig(git, ["--replace-all", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"])) {
     logger.warn("project_scaffold.lean_primary_refspec_failed", { note: "later fetches bring the default branch only" });
   }
-  if ((await git(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])).exitCode !== 0) return;
   const gitDir = resolveGitMetadataDirectory(rootPath);
   const startedAt = Date.now();
   try {
+    const head = await git(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+    // An empty repository (no commit yet) has nothing to check out; any other failure is a real one.
+    if (head.exitCode === 1 && !head.stderr.trim()) return;
+    if (head.exitCode !== 0) throw new Error(`rev-parse HEAD: ${head.stderr.trim()}`);
     if (!gitDir) throw new Error("no git folder");
     const leanIndex = path.join(gitDir, "index.daex-lean");
     const indexEnv = { GIT_INDEX_FILE: leanIndex };
@@ -195,31 +197,49 @@ export async function finishLeanClone(rootPath: string, authEnv: NodeJS.ProcessE
 /**
  * Work done in a lean main folder on a path it keeps off disk (a file put
  * there by hand, a terminal or an agent) is invisible to git while its entry
- * is skip-worktree: no status, no commit, no push, and a computer's delete
- * would not warn. So before DAEX reads a cloud computer's unsaved work
+ * is skip-worktree: no status, no commit, and a computer's delete would not
+ * warn. So before DAEX reads a cloud computer's unsaved work
  * (`readUnsavedWork` for its dashboard and its delete), every such entry
  * whose file is on disk goes back to an ordinary one, and git sees it.
- * Anywhere else it does nothing. Never throws; answers how many came back.
+ * Anywhere else (no lean mark) it is one config read. Throws when it can't
+ * tell (a busy index, tried twice): its callers then count the folder as
+ * unsaved, never as clean. Answers how many entries came back.
  */
 export async function revealLeanPrimaryWork(rootPath: string, logger?: Pick<Logger, "info" | "warn">): Promise<number> {
   const git = leanGitIn(rootPath);
   if (!await isLeanPrimary(git)) return 0;
-  const listed = await git(["ls-files", "-z", "-s", "-v"]);
-  if (listed.exitCode !== 0) {
-    logger?.warn("project_scaffold.lean_primary_reveal_failed", { error: redactGitOutput(listed.stderr.trim()).slice(-200) });
-    return 0;
+  let failure = "";
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 500));
+    const listed = await git(["ls-files", "-z", "-s", "-v"]);
+    if (listed.exitCode !== 0) {
+      failure = listed.stderr.trim();
+      continue;
+    }
+    // Most hidden entries sit under a top-level folder the lean folder never has: one look per folder.
+    const topExists = new Map<string, boolean>();
+    const present = parseIndexEntries(listed.stdout, true).filter((entry) => {
+      if (!entry.skipWorktree) return false;
+      const top = entry.file.split("/")[0]!;
+      let exists = topExists.get(top);
+      if (exists === undefined) {
+        exists = fs.existsSync(path.join(rootPath, top));
+        topExists.set(top, exists);
+      }
+      return exists && fs.existsSync(path.join(rootPath, entry.file));
+    }).map((entry) => entry.file);
+    if (!present.length) return 0;
+    const cleared = await git(["update-index", "-z", "--no-skip-worktree", "--stdin"], { stdin: `${present.join("\0")}\0` });
+    if (cleared.exitCode !== 0) {
+      failure = cleared.stderr.trim();
+      continue;
+    }
+    logger?.info("project_scaffold.lean_primary_revealed", { files: present.length });
+    return present.length;
   }
-  const present = parseIndexEntries(listed.stdout, true)
-    .filter((entry) => entry.skipWorktree && fs.existsSync(path.join(rootPath, entry.file)))
-    .map((entry) => entry.file);
-  if (!present.length) return 0;
-  const cleared = await git(["update-index", "-z", "--no-skip-worktree", "--stdin"], { stdin: `${present.join("\0")}\0` });
-  if (cleared.exitCode !== 0) {
-    logger?.warn("project_scaffold.lean_primary_reveal_failed", { error: redactGitOutput(cleared.stderr.trim()).slice(-200) });
-    return 0;
-  }
-  logger?.info("project_scaffold.lean_primary_revealed", { files: present.length });
-  return present.length;
+  const error = redactGitOutput(failure).slice(-200);
+  logger?.warn("project_scaffold.lean_primary_reveal_failed", { error });
+  throw new Error(`Couldn't check the main folder's hidden files: ${error || "git failed"}`);
 }
 
 /**
@@ -244,11 +264,14 @@ export async function fetchCloneBranch(rootPath: string, branch: string, logger:
       { cwd: rootPath, timeoutMs: 120_000 },
     ).catch((caught: unknown) => ({ exitCode: 1, stderr: caught instanceof Error ? caught.message : String(caught) }));
     if (fetched.exitCode === 0) return true;
-    error = redactGitOutput(String(fetched.stderr ?? "")).slice(-200);
-    if (/couldn't find remote ref/i.test(error)) {
+    const stderr = redactGitOutput(String(fetched.stderr ?? ""));
+    if (/couldn't find remote ref/i.test(stderr)) {
       logger.info("project_scaffold.branch_fetch", { outcome: "missing" });
       return false;
     }
+    error = stderr.slice(-200);
+    // A fetch that used its whole time isn't tried again: the lane would wait twice as long.
+    if ("timedOut" in fetched && fetched.timedOut) break;
   }
   logger.warn("project_scaffold.branch_fetch", { outcome: "failed", error });
   return false;
@@ -256,8 +279,11 @@ export async function fetchCloneBranch(rootPath: string, branch: string, logger:
 
 /**
  * The project-root paths a lane setup reads (`laneEnvironmentService`): env
- * file sources, copied paths, the compose file and the setup script files.
- * For `materializePrimaryPaths`, from every config that may run here.
+ * file sources, copied paths and the setup script files, for
+ * `materializePrimaryPaths`, from every config that may run here. A compose
+ * file runs from the project root with its build contexts and env files
+ * beside it, wherever they are, so a config with one asks for the whole
+ * repository (`.`).
  */
 export function laneSetupPrimaryPaths(configs: ReadonlyArray<LaneEnvInitConfig | null | undefined>): string[] {
   const paths: string[] = [];
@@ -268,7 +294,7 @@ export function laneSetupPrimaryPaths(configs: ReadonlyArray<LaneEnvInitConfig |
     if (!config) continue;
     for (const file of config.envFiles ?? []) add(file?.source);
     for (const entry of config.copyPaths ?? []) add(entry?.source);
-    add(config.docker?.composePath);
+    if (typeof config.docker?.composePath === "string" && config.docker.composePath.trim()) return ["."];
     const script = config.setupScript;
     if (script) for (const key of ["scriptPath", "unixScriptPath", "macosScriptPath", "linuxScriptPath", "windowsScriptPath"] as const) add(script[key]);
   }
@@ -298,10 +324,12 @@ export async function materializePrimaryPaths(rootPath: string, relativePaths: r
     const files = hidden.map((entry) => entry.file);
     await prefetchMissingBlobs(git, hidden.flatMap((entry) => (entry.blob ? [entry.blob] : [])), logger);
     const stdin = `${files.join("\0")}\0`;
+    // The files first, then the bits: a checkout that fails leaves them skip-worktree (hidden, retried next
+    // time), never ordinary entries with no file, which would read as deleted.
+    const written = await git(["checkout-index", "-z", "--force", "--ignore-skip-worktree-bits", "--stdin"], { stdin, timeoutMs: 5 * 60_000 });
+    if (written.exitCode !== 0) throw new Error(`checkout-index: ${written.stderr.trim()}`);
     const cleared = await git(["update-index", "-z", "--no-skip-worktree", "--stdin"], { stdin });
     if (cleared.exitCode !== 0) throw new Error(`update-index: ${cleared.stderr.trim()}`);
-    const written = await git(["checkout-index", "-z", "--force", "--stdin"], { stdin, timeoutMs: 120_000 });
-    if (written.exitCode !== 0) throw new Error(`checkout-index: ${written.stderr.trim()}`);
     logger.info("project_scaffold.lean_primary_paths", { files: files.length });
     return files.length;
   } catch (error) {
@@ -309,7 +337,6 @@ export async function materializePrimaryPaths(rootPath: string, relativePaths: r
     return 0;
   }
 }
-
 
 /** How long a partial clone's history fill may run, all its steps together, before it is stopped. */
 const HISTORY_FILL_LIMIT_MS = 20 * 60_000;

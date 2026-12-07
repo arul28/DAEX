@@ -181,6 +181,7 @@ RUN set -eu; \
     rm -rf /root/.npm; \
     corepack enable; \
     corepack install -g "pnpm@${PNPM_VERSION}" "yarn@${YARN_VERSION}"; \
+    pnpm --version > /dev/null; yarn --version > /dev/null; \
     curl -fsSL https://bun.sh/install -o /tmp/bun-install.sh; \
     # Its own HOME: the installer adds itself to the shell profile it finds there.
     mkdir /tmp/bun-home; HOME=/tmp/bun-home BUN_INSTALL=/opt/bun bash /tmp/bun-install.sh "bun-v${BUN_VERSION}" > /dev/null; \

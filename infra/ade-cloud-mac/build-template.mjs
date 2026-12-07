@@ -135,19 +135,19 @@ const tag = version === "latest" ? "latest" : version.startsWith("v") ? version 
 // argv bug, #2740) and fails the build, as the Linux template Dockerfile does.
 // An older release keeps `ade` only and says why. DAEX-OLD-RELEASES: drop the
 // old-release branch once templates are never built from a release older than
-// 1.2.138.
+// 1.2.138. It checks the release in "$ade_dir" (run by "$daex_bin").
 const daexCheck = String.raw`
 daex_version="$(DO_NOT_TRACK=1 ADE_SENTRY_DISABLED=1 ADE_TEMPLATE_CHECK=1 "$daex_bin" --version | head -n 1)"
 daex_renamed="$(printf '%s\n' "$daex_version" | awk '{ split($2, v, /[.-]/); print ((v[1] > 1 || (v[1] == 1 && (v[2] > 2 || (v[2] == 2 && v[3] >= 138)))) ? 1 : 0) }')"
-ln -sf ade "$HOME/drive/.daex/ade/bin/daex"
-if DO_NOT_TRACK=1 ADE_SENTRY_DISABLED=1 ADE_TEMPLATE_CHECK=1 "$HOME/drive/.daex/ade/bin/daex" --version | grep -Eq '^(ade|daex) [0-9]'; then
+ln -sf ade "$ade_dir/bin/daex"
+if DO_NOT_TRACK=1 ADE_SENTRY_DISABLED=1 ADE_TEMPLATE_CHECK=1 "$ade_dir/bin/daex" --version | grep -Eq '^(ade|daex) [0-9]'; then
   echo "daex answers ($daex_version)"
 elif [ "$daex_renamed" = 1 ]; then
   echo "FAIL: $daex_version is from the DAEX rename on, and daex does not answer through its link (see #2740)." >&2
   exit 1
 else
   echo "$daex_version is from before the DAEX names and does not answer to daex; the drive keeps ade only."
-  rm -f "$HOME/drive/.daex/ade/bin/daex"
+  rm -f "$ade_dir/bin/daex"
 fi
 `;
 const install = String.raw`
@@ -163,15 +163,26 @@ HOME="$stage/home" ADE_HOME="$stage/home/.ade" "$stage/home/.ade/bin/ade" brain 
 for plist in "$stage/home/Library/LaunchAgents"/*.plist; do
   [ -f "$plist" ] && launchctl bootout "gui/$(id -u)" "$plist" >/dev/null 2>&1 || true
 done
-rm -rf "$HOME/drive/.daex/ade"
-mkdir -p "$HOME/drive/.daex/ade/bin" "$HOME/drive/.daex/ade/runtime"
-cp -a "$stage/home/.ade/bin/ade" "$HOME/drive/.daex/ade/bin/ade"
-ln -sf ade "$HOME/drive/.daex/ade/bin/daex"
-cp -a "$stage/home/.ade/runtime/$target" "$HOME/drive/.daex/ade/runtime/$target"
-. "$HOME/drive/.daex/env.sh"
+# Staged beside the drive's release and checked there; it replaces that one
+# only once it answers. A build that fails before the swap (a stop saves the
+# drive either way) leaves the drive's earlier release in place, so a release
+# that rebuilds the template can never leave new Macs with no DAEX.
+ade_dir="$HOME/drive/.daex/ade.next"
+rm -rf "$ade_dir"
+mkdir -p "$ade_dir/bin" "$ade_dir/runtime"
+cp -a "$stage/home/.ade/bin/ade" "$ade_dir/bin/ade"
+ln -sf ade "$ade_dir/bin/daex"
+cp -a "$stage/home/.ade/runtime/$target" "$ade_dir/runtime/$target"
+daex_bin="$ade_dir/bin/ade"
+export ADE_RUNTIME_ROOT="$ade_dir/runtime/$target" ADE_RUNTIME_NODE_MODULES="$ade_dir/runtime/$target/node_modules" NODE_PATH="$ade_dir/runtime/$target/node_modules"
 DO_NOT_TRACK=1 ADE_SENTRY_DISABLED=1 ADE_TEMPLATE_CHECK=1 "$daex_bin" --version
 ${daexCheck}
-rm -rf "$stage"
+rm -rf "$HOME/drive/.daex/ade.previous"
+if [ -d "$HOME/drive/.daex/ade" ]; then mv "$HOME/drive/.daex/ade" "$HOME/drive/.daex/ade.previous"; fi
+mv "$ade_dir" "$HOME/drive/.daex/ade"
+rm -rf "$HOME/drive/.daex/ade.previous" "$stage"
+. "$HOME/drive/.daex/env.sh"
+DO_NOT_TRACK=1 ADE_SENTRY_DISABLED=1 ADE_TEMPLATE_CHECK=1 "$daex_bin" --version
 `;
 // The branch's runtime in place of the release's, laid out as install.sh lays a release out.
 const fromSource = String.raw`
@@ -195,6 +206,7 @@ tar -xzf "$native" -C "$HOME/drive/.daex/ade/runtime/$target"
 . "$HOME/drive/.daex/env.sh"
 echo "source ${source} at $(git -C "$src/ADE" rev-parse --short HEAD)"
 DO_NOT_TRACK=1 ADE_SENTRY_DISABLED=1 ADE_TEMPLATE_CHECK=1 "$daex_bin" --version
+ade_dir="$HOME/drive/.daex/ade"
 ${daexCheck}
 rm -rf "$src"
 `;

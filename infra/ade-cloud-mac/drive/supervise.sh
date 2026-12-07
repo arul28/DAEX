@@ -40,7 +40,7 @@ export ADE_BRAIN_SUPERVISOR=entrypoint
 # background and installed at the brain's first idle moment (update.sh). The
 # brain gets its screen grants before each start (screen.sh).
 . "$HOME/drive/.daex/update.sh"
-rm -f "$ADE_HOME/runtime/mac-update-now"
+rm -f "$ADE_HOME/runtime/mac-update-now" "$ADE_HOME/runtime/mac-update-tries"
 daex_floor_at_start "$log" || true
 ( daex_note_update_target "$log" ) >/dev/null 2>&1 &
 . "$HOME/drive/.daex/screen.sh"

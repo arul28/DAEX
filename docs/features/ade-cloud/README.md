@@ -1718,12 +1718,14 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   Work someone writes in the main folder on a path it keeps off disk is
   hidden from git until DAEX reads the computer's unsaved work (its idle
   report and its delete's push): then every such file on disk turns back into
-  an ordinary entry (`revealLeanPrimaryWork`), so it is committed, pushed and
-  warned about like any other change. Before the lane is made the brain puts
+  an ordinary entry (`revealLeanPrimaryWork`), so it counts as unsaved work
+  and the delete warns about it; when that check fails, the folder counts as
+  unsaved. Before the lane is made the brain puts
   back on disk, in the main folder, the tracked files a lane setup reads from
   the project root (`materializePrimaryPaths` of `laneSetupPrimaryPaths`: env
-  file sources, copied paths, the compose file, setup scripts of every
-  template and the lane env config). A lane on an existing branch gets that
+  file sources, copied paths and setup scripts of every template and the lane
+  env config; a config with a compose file puts the whole repository back,
+  since compose builds from the folder it is in). A lane on an existing branch gets that
   branch fetched first (`fetchCloneBranch`). A lane that starts from the
   default branch right after this boot cloned it skips the launch's Fetch
   stage (`ChatLaunchArgs.startFetched`, first attempt only); any other start,
