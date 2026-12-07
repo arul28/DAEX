@@ -83408,6 +83408,15 @@ export function createAgentChatService(args: {
         quietTurnHandler.emitTurnRecovery(managed, { turnId: interruptedTurnId, state, message, automatic: false, action: "resume_turn" });
         persistChatState(managed);
       };
+      // A chat that rested through a restart loads ended: reopen it and its
+      // row the way a send does, or the worker setup sees a closed chat.
+      reopenSessionRowForThisProcess(sessionId);
+      if (managed.session.status === "ended") {
+        setSessionIdle(managed);
+        managed.closed = false;
+        managed.endedNotified = false;
+        refreshReconstructionContext(managed);
+      }
       // Reserve the chat before the runtime opens: a send in the meantime is
       // queued behind the resume instead of starting a turn beside it, and a
       // Stop lands on this attempt (the stopped turn's flag is cleared first).

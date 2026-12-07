@@ -2430,12 +2430,12 @@ describe("createAgentChatService", () => {
       expect(laneGuidanceCount(nextRotatedPrompt)).toBe(0);
     });
 
-    it("resumes a stopped Cursor turn without its prompt, and asks again only when Cursor refuses", async () => {
+    it("resumes a stopped Cursor turn after a restart without its prompt, and asks again only when Cursor refuses", async () => {
       process.env.CURSOR_API_KEY = "cursor-test-key";
       const events: AgentChatEventEnvelope[] = [];
-      const { service } = createService({
-        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      });
+      const onEvent = (event: AgentChatEventEnvelope) => events.push(event);
+      const first = createService({ onEvent });
+      let service = first.service;
       const session = await service.createSession({
         laneId: "lane-1",
         provider: "cursor",
@@ -2465,6 +2465,11 @@ describe("createAgentChatService", () => {
       await vi.waitFor(() => expect(statuses("interrupted")).toHaveLength(1));
       await vi.waitFor(() => expect(service.hasActiveWorkloads()).toBe(false));
       const stoppedTurnId = statuses("interrupted")[0]!.turnId!;
+
+      // DAEX restarts: the turn stays resumable from what was persisted, and
+      // the chat that rested through the shutdown reopens for the resume.
+      await first.service.disposeAll();
+      service = createService({ onEvent, laneService: first.laneService, sessionService: first.sessionService }).service;
       const userMessagesBeforeResume = userMessages();
 
       const resumed = await service.recoverTurn({ sessionId: session.id, turnId: stoppedTurnId, action: "resume_turn" });
