@@ -1413,6 +1413,8 @@ import {
 } from "../ai/tools/ctoOperatorTools";
 import { createCtoExecutionLaneResolver } from "../ai/tools/ctoExecutionLane";
 import {
+  buildScoutFallbackChainLine,
+  CTO_FALLBACK_NOTICE_ONBOARDING_STEP,
   CTO_INTRO_ONBOARDING_STEP,
   CTO_INTRO_PROMPT,
 } from "../cto/ctoPromptContent";
@@ -1482,6 +1484,7 @@ import {
 } from "../../../shared/claudeSessionQuota";
 import {
   emptyFallbackChainState,
+  fallbackAllowedStepProviders,
   FALLBACK_CHAIN_REMOVED_MESSAGE,
   isEmptyFallbackChainState,
   parseFallbackChain,
@@ -6372,9 +6375,10 @@ async function resolveClaudeDaemonControlSocket(): Promise<string | null> {
 
 /**
  * The CTO's per-thread sections besides the static block: each part of its
- * memory (`CtoMemoryContextSectionId`) and the running-model line.
+ * memory (`CtoMemoryContextSectionId`), the running-model line and the
+ * fallback-chain line.
  */
-type CtoTurnSectionId = CtoMemoryContextSectionId | "model";
+type CtoTurnSectionId = CtoMemoryContextSectionId | "model" | "fallback";
 
 /** Which staged section a span of the rendered turn prefix belongs to. */
 type ReconstructionSectionId = "static" | "tail" | "reactions" | `cto:${CtoTurnSectionId}`;
@@ -6585,6 +6589,14 @@ type ManagedChatSession = {
    * in memory only, so a restarted brain sends them all again.
    */
   ctoTurnSections?: Map<CtoTurnSectionId, StagedSection>;
+  /**
+   * The fallback-chain line staged now is the one-time "no chain" notice.
+   * `delivered` once a send carried it: the turn that settles next records
+   * `CTO_FALLBACK_NOTICE_ONBOARDING_STEP` when it completes, and re-arms the
+   * line when it fails (a usage limit, an error), so the scout still gets to
+   * say it.
+   */
+  ctoFallbackNotice?: "staged" | "delivered" | null;
   pendingTranscriptReplay: string | null;
   /** See PersistedChatState.parkedProviderThreads. */
   parkedProviderThreads?: ParkedProviderThreads;
@@ -20654,6 +20666,26 @@ export function createAgentChatService(args: {
     if (staged.pending) sections.push({ id: `cto:${section.id}`, text: section.text });
   };
 
+  /**
+   * The turn that carried the one-time "no fallback chain" notice settled.
+   * Completed: the scout had its chance to say it, so it is recorded and never
+   * staged again. Anything else (a usage limit, an error, an interrupt): the
+   * line is armed again for the next send.
+   */
+  const settleCtoFallbackNotice = (managed: ManagedChatSession, completed: boolean): void => {
+    if (managed.ctoFallbackNotice !== "delivered") return;
+    managed.ctoFallbackNotice = null;
+    if (!completed) {
+      resetStagedSection(ctoTurnSection(managed, "fallback"));
+      return;
+    }
+    try {
+      scoutServicesForManaged(managed).state?.completeOnboardingStep(CTO_FALLBACK_NOTICE_ONBOARDING_STEP);
+    } catch (error) {
+      logger.warn("agent_chat.cto_fallback_notice_mark_failed", { sessionId: managed.session.id, error: getErrorMessage(error) });
+    }
+  };
+
   /** The CTO's not-yet-told reactions, rebuilt from the transcript on first read. */
   const ctoReactionFeedbackFor = (
     managed: ManagedChatSession,
@@ -20714,6 +20746,29 @@ export function createAgentChatService(args: {
       }
       for (const section of scoutState.buildMemoryContextSections()) {
         stageCtoTurnSection(managed, sections, threadKey, section);
+      }
+      // The chat's fallback chain, which the scout cannot see otherwise. With
+      // none, the scout is told once to raise it; the marker is recorded when
+      // the turn that carried the notice completes (`settleCtoFallbackNotice`).
+      // Every no-chain variant shares one key, so recording the marker does
+      // not re-send the line to the thread that just got the notice. Staged
+      // before the running-model line: a tight budget cuts from the front.
+      const fallbackChain = managed.session.fallbackChain ?? null;
+      const noticeDue = !fallbackChain?.steps.length
+        && !scoutState.getOnboardingState().completedSteps.includes(CTO_FALLBACK_NOTICE_ONBOARDING_STEP);
+      const fallbackText = buildScoutFallbackChainLine({
+        chain: fallbackChain,
+        state: managed.session.fallbackChainState ?? null,
+        noticeDue,
+        allowedProviders: fallbackAllowedStepProviders(managed.session),
+      });
+      stageCtoTurnSection(managed, sections, threadKey, {
+        id: "fallback",
+        text: fallbackText,
+        ...(fallbackChain?.steps.length ? {} : { key: "no-chain" }),
+      });
+      if (managed.ctoFallbackNotice !== "delivered") {
+        managed.ctoFallbackNotice = noticeDue && ctoTurnSection(managed, "fallback").pending ? "staged" : null;
       }
       // What runs this turn, which the preference above is not while on a
       // backup. Without it a model asked "which model are you" guesses from
@@ -21650,6 +21705,7 @@ export function createAgentChatService(args: {
       if (!staged) continue;
       staged.pending = false;
       deliveredCtoSections.push(id as `cto:${CtoTurnSectionId}`);
+      if (id === "cto:fallback" && managed.ctoFallbackNotice === "staged") managed.ctoFallbackNotice = "delivered";
     }
     const toldReactions = hadReconstruction && managed.ctoReactionFeedback
       ? settleCtoReactionFeedback(managed.ctoReactionFeedback, delivered.has("reactions"))
@@ -29439,6 +29495,7 @@ export function createAgentChatService(args: {
           managed.ctoFreshThreadUnused = false;
           noteCtoTurnForStory(managed);
         }
+        settleCtoFallbackNotice(managed, storedEvent.status === "completed");
         if (
           managed.ctoReactionFeedback?.pending.length
           && !managed.ctoReactionActionPending
