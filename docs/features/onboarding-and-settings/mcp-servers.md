@@ -23,6 +23,10 @@ read local files.
 - `main/services/mcp/mcpConnectionCheck.ts`: the real handshake (`initialize`
   + `tools/list`) behind every "Connected", with the MCP SDK's Streamable
   HTTP → SSE fallback.
+- `main/services/mcp/mcpSignInFailure.ts` (a failed tool call that says the
+  server wants a sign-in) and `mcpTurnedAway.ts` (this computer's record of
+  servers whose tools turned an agent away, `<ADE_HOME>/cache/mcp-turned-away.json`,
+  names and URLs only).
 - `main/services/mcp/mcpProviderConfigScan.ts`: reads provider CLI configs.
 - `main/services/mcp/mcpServerRequest.ts`: agent add/remove requests.
 - `main/services/chat/mcpRegistryLaunch.ts` (`resolveMcpRegistryForLaunch`):
@@ -102,16 +106,25 @@ Three plain JSON rows in the account settings store:
   (`resolveExecutableFromKnownLocations`), browser sign-in state.
 - **Connected is earned** (`mcpRegistry.connections`, `mcpServerStatus`). Each
   HTTP / SSE server that is on gets a real handshake after the list loads, with
-  the headers and sign-in an agent gets: **Connected · N tools**, **Needs
-  sign-in**, or **Can't connect: <reason>** with Retry. A command server is
+  the headers and sign-in an agent gets: **Connected · N tools**, **Sign in
+  to use its tools**, **Needs sign-in**, or **Can't connect: <reason>** with
+  Retry. A server that lets anyone list its tools but publishes an OAuth
+  sign-in for itself (RFC 9728 metadata; Product Hunt) is not Connected until
+  someone signs in: its tools answer agents "connect your account". Its row
+  says how many tools work signed out when the server says per tool (MCP
+  `securitySchemes`), and it is still passed to agents for those. Once an
+  agent's call on this computer is turned away for a missing sign-in, it reads
+  **Needs sign-in** until a sign-in. A server whose own key in its headers is
+  refused (401) is **Can't connect**, not a sign-in. A command server is
   not started just to look, so it says **On**, never Connected. Answers are
   reused for five minutes unless the headers or sign-in change; Retry (and the
   row's refresh button) skips that. The Connect apps grid shows the same
   state, and a **Sign in** button of its own beside a row that wants one.
 - **Transport repair.** The handshake tries Streamable HTTP first and SSE only
-  when the server turns that down with a 4xx (the MCP SDK's rule). When the
-  transport that answers is not the saved one, the brain's copy of the list is
-  corrected (that one entry, only if nobody changed it meanwhile). The
+  when the server turns that down with a 4xx (the MCP SDK's rule). When a full
+  handshake (not a 401, which says nothing about the transport) answers on the
+  transport that is not the saved one, the list is pulled from the account
+  first and that one entry corrected, only if nobody changed it meanwhile. The
   desktop's background pass does the same once per run per server, so an HTTP
   server saved as SSE works again without the page being opened.
 - When the brain cannot answer, the page shows this computer's cached copy
@@ -165,12 +178,12 @@ its own store:
 
 1. Probe with an unauthenticated `initialize`, and when that gets through,
    `tools/list` with its session id (some servers gate the second request); a
-   `401` with a Bearer `resource_metadata` challenge means sign-in (cached per
-   URL 10 minutes; a server with its own header is not probed). A server that
-   lets an anonymous client in can still **offer** a sign-in: some tools need
-   one (MCP `securitySchemes`, as Product Hunt does), or it publishes
-   protected-resource metadata for its own URL. Its row says it works without
-   signing in and shows **Sign in**; such a server is not held back.
+   POST turned down with a 4xx is followed by an SSE `GET` (an older server
+   challenges there). A `401` with a Bearer `resource_metadata` challenge means
+   sign-in (cached per URL 10 minutes; a server with its own header is not
+   probed). A server that lets an anonymous client in can still **offer** a
+   sign-in through protected-resource metadata for its own URL; its row shows
+   **Sign in to use its tools**, and it is not held back.
 2. Read protected-resource metadata (RFC 9728), then authorization-server
    metadata (RFC 8414, then OpenID).
 3. Register via dynamic client registration for
@@ -194,10 +207,11 @@ browser tabs. Settings shows **Needs sign-in** with a Sign in button and new cha
 the withheld server names until the person signs in once.
 
 **In a chat.** When a registry server was held back from a running chat for a
-sign-in, or a tool call to it failed with a sign-in answer (a `401`,
-`invalid_token`, Claude Code's "needs you to sign in again (run /mcp to
-re-authenticate)", a server's "connect your account"; only failed calls
-count), the composer shows **<server> needs sign-in · Sign in**
+sign-in, or a tool call to it failed with a sign-in answer (an
+`mcp/www_authenticate` challenge in the result, an HTTP `401`,
+`invalid_token`, "Authentication required", Claude Code's "needs you to sign
+in again (run /mcp to re-authenticate)", a server's "connect your account";
+only failed calls count), the composer shows **<server> needs sign-in · Sign in**
 (`mcp_registry.chatStatus` `needsSignIn`). It runs this sign-in on this
 computer; a launch records whether each remote server carried a sign-in, so
 the next message restarts the agent with the token. Agents are told not to
@@ -269,7 +283,10 @@ servers off for the folder, and everything in strict MCP mode. A Claude user
 server at the same URL as a registry server under another name (a `claude mcp
 add` of the same server) would be a second, signed-out copy: one the account
 lacks is not handed over, and one Claude loads from its own config is replaced
-by the registry's signed-in entry under that name. Nothing is
+by the registry's entry under that name. Keeping the user's name keeps a
+sign-in Claude Code made itself for that server (its own `/mcp`) working. A
+user copy carrying its own key header is kept when the registry's entry has no
+sign-in. Nothing is
 written to either home. Routed Grok and Droid launches get the user's servers
 copied into DAEX's own private config (`userGrokMcpServersToml`,
 `mirrorUserDroidMcpConfig`).

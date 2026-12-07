@@ -2,12 +2,14 @@ import React from "react";
 import { Key, Plugs } from "@phosphor-icons/react";
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
-import { MCP_SERVERS_SETTING_KEY, normalizeMcpRegistry } from "../../../shared/mcpRegistry";
+import { MCP_SERVERS_SETTING_KEY, normalizeMcpRegistry, type McpRegistryServer } from "../../../shared/mcpRegistry";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { showToast } from "../app/toast/toastStore";
 import { captureError } from "../../../shared/sentry/capture";
 import { restartAgentSession } from "../terminals/sessionLifecycleActions";
+import { signInToMcpServer } from "../settings/mcp/useMcpRegistry";
 import { StatusChip } from "../ui/notice/StatusChip";
+import { isAdeAvailable } from "../../lib/adeAvailability";
 import { withChatPin } from "./chatMachinePin";
 
 /**
@@ -151,7 +153,7 @@ function McpSignInChip({ names, signingIn, onSignIn }: {
   onSignIn: (name: string) => void;
 }) {
   const name = names[0]!;
-  const canSignIn = typeof window.ade?.mcpRegistry?.signIn === "function";
+  const canSignIn = isAdeAvailable(window.ade?.mcpRegistry?.signIn);
   const others = names.length > 1 ? ` (and ${names.length - 1} more)` : "";
   return (
     <StatusChip
@@ -176,23 +178,23 @@ function McpSignInChip({ names, signingIn, onSignIn }: {
 /** Runs DAEX's browser sign-in for one registry server, read from the account's list as it is now. */
 async function signInToRegistryServer(name: string): Promise<void> {
   const settings = window.ade?.accountSettings;
-  const registry = window.ade?.mcpRegistry;
-  if (!settings || !registry) return;
+  if (!settings) return;
+  let server: McpRegistryServer | undefined;
   try {
     const row = await settings.get({ scope: ACCOUNT_SCOPE_ALL, key: MCP_SERVERS_SETTING_KEY });
-    const server = row.ok ? normalizeMcpRegistry(row.value).find((entry) => entry.name === name) : undefined;
-    if (!server) {
-      showToast({ tone: "error", title: `Could not sign in to ${name}`, message: "It is no longer in your MCP servers." });
-      return;
-    }
-    const result = await registry.signIn({ server });
-    if (result.ok) {
-      showToast({ tone: "success", title: `Signed in to ${name}`, message: "This chat picks it up with your next message. New chats get it too, with every provider." });
-    } else if (!("cancelled" in result && result.cancelled)) {
-      showToast({ tone: "error", title: `Could not sign in to ${name}`, message: result.message });
-    }
+    server = row.ok ? normalizeMcpRegistry(row.value).find((entry) => entry.name === name) : undefined;
   } catch (error) {
-    captureError(error, { fingerprint: ["mcp_refresh_chip", "sign_in"] });
+    captureError(error, { fingerprint: ["mcp_refresh_chip", "read_servers"] });
+  }
+  if (!server) {
+    showToast({ tone: "error", title: `Could not sign in to ${name}`, message: "It is no longer in your MCP servers." });
+    return;
+  }
+  const result = await signInToMcpServer(server);
+  if (result.ok) {
+    showToast({ tone: "success", title: `Signed in to ${name}`, message: "This chat picks it up with your next message. New chats get it too, with every provider." });
+  } else if (!result.cancelled) {
+    showToast({ tone: "error", title: `Could not sign in to ${name}`, message: result.message });
   }
 }
 

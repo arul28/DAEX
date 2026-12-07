@@ -38,7 +38,7 @@ import {
 } from "../../../../shared/whereScope";
 import { mcpCatalogueAnchor, settingsEntryById } from "../settingsManifest";
 import type { McpRegistryApi } from "../mcp/useMcpRegistry";
-import { mcpServerStatus, mcpServerStatusLabel, mcpStatusWantsSignIn, type McpServerStatus } from "../mcp/mcpServerStatus";
+import { MCP_STATUS_RANK, mcpServerStatus, mcpServerStatusView, mcpStatusWantsSignIn } from "../mcp/mcpServerStatus";
 import { integrationBrand, type IntegrationId } from "./integrationBrand";
 import type { IntegrationTone } from "./IntegrationChrome";
 import type { IntegrationsPageId } from "./IntegrationsHome";
@@ -212,27 +212,14 @@ export type BuildUnifiedRowsArgs = {
   vendorServersByEntry: ReadonlyMap<string, readonly McpRegistryServer[]>;
   isWeb: boolean;
   servers: readonly McpRegistryServer[];
-  registry: Pick<McpRegistryApi, "check" | "off" | "connections" | "checking">;
+  registry: Pick<McpRegistryApi, "phase" | "check" | "off" | "connections" | "checking">;
   scopes: IntegrationScopesState;
-};
-
-/** How bad a status is for a row that sums up several accounts: the worst one shows. */
-const STATUS_RANK: Record<McpServerStatus["kind"], number> = {
-  "sign-in-expired": 0,
-  "needs-sign-in": 1,
-  failed: 2,
-  "missing-key": 3,
-  "command-missing": 4,
-  checking: 5,
-  connected: 6,
-  on: 7,
-  off: 8,
 };
 
 /** The grid's status for one or more registry servers that are on, from what this computer checked. */
 function registryRowStatus(
   enabled: readonly McpRegistryServer[],
-  registry: Pick<McpRegistryApi, "check" | "connections" | "checking">,
+  registry: Pick<McpRegistryApi, "phase" | "check" | "connections" | "checking">,
   isWeb: boolean,
 ): { statusKind: RowStatusKind; statusLabel?: string; signIn?: McpRegistryServer } {
   if (!enabled.length) return { statusKind: "idle" };
@@ -240,19 +227,19 @@ function registryRowStatus(
   if (isWeb) return { statusKind: "on", statusLabel: "On your computers" };
   const statuses = enabled
     .map((server) => ({ server, status: mcpServerStatus(server, registry) }))
-    .sort((a, b) => STATUS_RANK[a.status.kind] - STATUS_RANK[b.status.kind]);
+    .sort((a, b) => MCP_STATUS_RANK[a.status.kind] - MCP_STATUS_RANK[b.status.kind]);
   const worst = statuses[0]!.status;
   const signIn = statuses.find((entry) => mcpStatusWantsSignIn(entry.status))?.server;
   const many = enabled.length > 1 ? `${enabled.length} accounts` : null;
   switch (worst.kind) {
     case "connected":
-      return { statusKind: "connected", statusLabel: many ?? "Connected", ...(signIn ? { signIn } : {}) };
+      return { statusKind: "connected", statusLabel: many ?? "Connected" };
     case "on":
       return { statusKind: "on", statusLabel: many ?? "On" };
     case "checking":
       return { statusKind: "waiting", statusLabel: "Checking…" };
     default:
-      return { statusKind: "attention", statusLabel: mcpServerStatusLabel(worst), ...(signIn ? { signIn } : {}) };
+      return { statusKind: "attention", statusLabel: mcpServerStatusView(worst).label, signIn };
   }
 }
 
@@ -496,7 +483,7 @@ export function buildUnifiedIntegrationRows({
       testId: `integrations-catalogue-${entry.id}`,
       icon: { kind: "vendor", entry },
       target: { page: `vendor-${entry.id}` },
-      ...(signIn ? { signIn } : {}),
+      signIn,
     });
   }
 
@@ -515,7 +502,7 @@ export function buildUnifiedIntegrationRows({
       popular: false,
       statusKind,
       statusLabel,
-      ...(signIn ? { signIn } : {}),
+      signIn,
       activeHere: server.enabled
         && !registry.off.machine.includes(server.name)
         && !registry.off.project.includes(server.name)

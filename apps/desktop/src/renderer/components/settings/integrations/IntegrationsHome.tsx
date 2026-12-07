@@ -38,7 +38,7 @@ import {
   type IntegrationId,
 } from "./integrationBrand";
 import { SolidLogo } from "../providers/ProviderHero";
-import type { McpRegistryApi } from "../mcp/useMcpRegistry";
+import { useMcpSignIn, type McpRegistryApi } from "../mcp/useMcpRegistry";
 import { mcpCatalogueBrand } from "../mcp/mcpCatalogueBrand";
 import { McpServerDialog } from "../mcp/McpServerDialog";
 import { showToast } from "../../app/toast/toastStore";
@@ -354,18 +354,7 @@ export function IntegrationsHome({
   const [query, setQuery] = useState("");
   const [addingOwn, setAddingOwn] = useState(false);
   // A sign-in waits on the browser for minutes; the grid stays usable meanwhile.
-  const [signingIn, setSigningIn] = useState<string | null>(null);
-
-  const signInFromGrid = async (server: McpRegistryServer) => {
-    setSigningIn(server.name);
-    const result = await registry.signIn(server);
-    setSigningIn((current) => (current === server.name ? null : current));
-    if (result.ok) {
-      showToast({ tone: "success", title: `Signed in to ${server.label || server.name}`, message: "New chats can use its tools, with every provider, on every computer." });
-    } else if (!result.cancelled) {
-      showToast({ tone: "error", title: `Could not sign in to ${server.label || server.name}`, message: result.message });
-    }
-  };
+  const { signingIn, signIn: signInFromGrid } = useMcpSignIn(registry.signIn);
 
   const needle = query.trim().toLowerCase();
   const servers = registry.servers;
@@ -614,7 +603,8 @@ export function IntegrationsHome({
                 {row.signIn ? (
                   <button
                     type="button"
-                    className="ade-ca-row-sign-in"
+                    className="ade-modern-btn"
+                    data-tone="primary"
                     data-testid={`${row.testId ?? row.key}-sign-in`}
                     disabled={signingIn != null || registry.phase !== "ready"}
                     onClick={() => { if (row.signIn) void signInFromGrid(row.signIn); }}

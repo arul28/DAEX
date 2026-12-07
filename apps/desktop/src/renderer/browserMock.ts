@@ -7671,7 +7671,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             connections: args.servers
               .filter((server) => server.transport !== "stdio" && server.enabled)
               .map((server) => (signedIn.has(server.name) || server.headerNames.length
-                ? { server: server.name, state: "connected" as const, transport: "http" as const, toolCount: 12, signInOffered: false, checkedAt: new Date().toISOString() }
+                ? { server: server.name, state: "connected" as const, transport: "http" as const, toolCount: 12, signInOffered: false, toolsNeedingSignIn: null, turnedAway: false, checkedAt: new Date().toISOString() }
                 : { server: server.name, state: "needs-sign-in" as const, transport: "http" as const, checkedAt: new Date().toISOString() })),
           },
         }),

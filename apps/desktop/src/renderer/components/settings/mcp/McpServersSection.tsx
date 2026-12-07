@@ -20,8 +20,8 @@ import { SettingsToggle } from "../primitives/SettingsControls";
 import { ModernPage, ModernRow, ModernRows, ModernSection } from "../primitives/SettingsModern";
 import { McpSecretWarnings, mcpServerHoldsPlainSecret } from "./McpSecretWarnings";
 import { McpServerDialog } from "./McpServerDialog";
-import { missingMcpSecrets, useMcpRegistry, type McpRegistryApi, type McpRegistryLevel } from "./useMcpRegistry";
-import { mcpServerStatus, mcpServerStatusLabel, mcpStatusWantsSignIn, type McpServerStatus } from "./mcpServerStatus";
+import { missingMcpSecrets, useMcpRegistry, useMcpSignIn, type McpRegistryApi, type McpRegistryLevel } from "./useMcpRegistry";
+import { mcpServerStatus, mcpServerStatusView, mcpStatusWantsSignIn, type McpServerStatus } from "./mcpServerStatus";
 import "./mcpServers.css";
 import "../integrations/integrationPage.css";
 import { isImeComposing } from "../../../lib/imeComposition";
@@ -130,7 +130,7 @@ export function McpServersSection() {
   const [busy, setBusy] = useState<string | null>(null);
   // A sign-in waits on the browser for minutes, so it is not `busy`: the rest
   // of the page stays usable while it runs.
-  const [signingIn, setSigningIn] = useState<string | null>(null);
+  const { signingIn, signIn: handleSignIn } = useMcpSignIn(registry.signIn);
   const ready = registry.phase === "ready";
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
@@ -189,17 +189,6 @@ export function McpServersSection() {
       showToast({ tone: "success", title: `Removed ${server.name}` });
     }
   }, [registry, run]);
-
-  const handleSignIn = useCallback(async (server: McpRegistryServer) => {
-    setSigningIn(server.name);
-    const result = await registry.signIn(server);
-    setSigningIn((current) => (current === server.name ? null : current));
-    if (!result.ok) {
-      if (!result.cancelled) showToast({ tone: "error", title: `Could not sign in to ${server.name}`, message: result.message });
-      return;
-    }
-    showToast({ tone: "success", title: `Signed in to ${server.name}`, message: "New chats can use its tools, with every provider, on every computer." });
-  }, [registry]);
 
   const handleCancelSignIn = useCallback((name: string) => registry.cancelSignIn(name), [registry]);
 
@@ -448,6 +437,7 @@ function ServerRow({
   const target = targetLine(server);
   const remote = server.transport !== "stdio";
   const status = mcpServerStatus(server, registry);
+  const statusView = mcpServerStatusView(status, { long: true });
   // A remote server that is on says what a real handshake found, not just "On".
   const showStatus = remote && state === "on" && status.kind !== "missing-key";
 
@@ -457,10 +447,8 @@ function ServerRow({
         <span className="ade-mcp-name">{server.name}</span>
         <span className="kit-tag">{MCP_TRANSPORT_LABEL[server.transport]}</span>
         {showStatus ? (
-          <span className="kit-tag" data-tone={statusTone(status)} data-mcp-connection={status.kind}>
-            {status.kind === "connected"
-              ? `Connected · ${status.toolCount} ${status.toolCount === 1 ? "tool" : "tools"}`
-              : mcpServerStatusLabel(status)}
+          <span className="kit-tag" data-tone={statusView.tone === "neutral" ? undefined : statusView.tone} data-mcp-connection={status.kind}>
+            {status.kind === "failed" ? mcpServerStatusView(status).label : statusView.label}
           </span>
         ) : (
           <span className="kit-tag" data-tone={state === "on" ? "ok" : undefined} data-mcp-state={state}>
@@ -523,22 +511,28 @@ function ServerRow({
       </div>
 
       {state === "on" && status.kind === "failed" ? (
-        <div className="ade-modern-note" data-tone="warn" data-mcp-connection-failed="">
-          <Warning size={14} weight="fill" />
-          <div className="ade-modern-note-body">
-            <span>Can&apos;t connect: {status.reason}</span>
-            <div className="ade-mcp-secret">
-              <button type="button" className="ade-modern-btn" onClick={onRecheck}>Retry</button>
-              <button type="button" className="ade-modern-btn" data-variant="ghost" disabled={readOnly} onClick={onEdit}>Edit</button>
-            </div>
-          </div>
-        </div>
+        // A wrong address or key is the person's to fix, not a DAEX failure to report.
+        <Banner
+          layout="inline"
+          testId={`mcp-connection-failed-${server.name}`}
+          model={{
+            id: `mcp-connection-failed-${server.name}`,
+            tone: "warning",
+            title: "Can't connect",
+            detail: status.reason,
+            report: false,
+            actions: [
+              { label: "Retry", onClick: onRecheck },
+              { label: "Edit", onClick: onEdit, disabled: readOnly },
+            ],
+          }}
+        />
       ) : null}
       {signingIn || signIn?.state === "valid" || (state === "on" && mcpStatusWantsSignIn(status)) ? (
         <SignInNote
           name={server.name}
           signIn={signIn}
-          optional={status.kind === "connected" && status.signInOffered}
+          status={status}
           signingIn={signingIn}
           disabled={busy || readOnly}
           onSignIn={onSignIn}
@@ -592,12 +586,6 @@ function LevelSwitch({
   );
 }
 
-function statusTone(status: McpServerStatus): "ok" | "warn" | undefined {
-  if (status.kind === "connected" || status.kind === "on") return "ok";
-  if (status.kind === "checking" || status.kind === "off") return undefined;
-  return "warn";
-}
-
 function expiresLine(expiresAt: string | null): string {
   if (!expiresAt) return `Every ${BRAND.NAME} agent uses this sign-in, on every computer you use.`;
   const ms = Date.parse(expiresAt) - Date.now();
@@ -610,7 +598,7 @@ function expiresLine(expiresAt: string | null): string {
 function SignInNote({
   name,
   signIn,
-  optional,
+  status,
   signingIn,
   disabled,
   onSignIn,
@@ -619,8 +607,7 @@ function SignInNote({
 }: {
   name: string;
   signIn: McpServerSignIn | null;
-  /** It works without a sign-in; some of its tools need one. */
-  optional: boolean;
+  status: McpServerStatus;
   signingIn: boolean;
   disabled: boolean;
   onSignIn: () => void;
@@ -654,30 +641,11 @@ function SignInNote({
       </div>
     );
   }
-  if (optional) {
-    return (
-      <div className="ade-modern-note" data-mcp-sign-in="offered">
-        <Key size={14} weight="fill" />
-        <div className="ade-modern-note-body">
-          <span>{name} works without signing in, but some of its tools need you to. Sign in once here and every {BRAND.NAME} agent gets them, on every computer.</span>
-          <div className="ade-mcp-secret">
-            <button type="button" className="ade-modern-btn" data-tone="primary" disabled={disabled} onClick={onSignIn}>
-              Sign in
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
   return (
-    <div className="ade-modern-note" data-tone="warn" data-mcp-sign-in={signIn?.state ?? "needed"}>
+    <div className="ade-modern-note" data-tone="warn" data-mcp-sign-in={signIn?.state === "expired" ? "expired" : status.kind}>
       <Warning size={14} weight="fill" />
       <div className="ade-modern-note-body">
-        <span>
-          {signIn?.state === "expired"
-            ? `Your sign-in to ${name} ran out, so it is held back from agents until you sign in again.`
-            : `${name} needs you to sign in. Until you do, it is held back from agents. Sign in once here and every ${BRAND.NAME} agent gets it, on every computer.`}
-        </span>
+        <span>{signInAsk(name, signIn, status)}</span>
         <div className="ade-mcp-secret">
           <button type="button" className="ade-modern-btn" data-tone="primary" disabled={disabled} onClick={onSignIn}>
             Sign in
@@ -686,6 +654,24 @@ function SignInNote({
       </div>
     </div>
   );
+}
+
+/** Why this server wants a sign-in, in the person's words. */
+function signInAsk(name: string, signIn: McpServerSignIn | null, status: McpServerStatus): string {
+  const everyone = `Sign in once here and every ${BRAND.NAME} agent can use it, on every computer.`;
+  if (signIn?.state === "expired") return `Your sign-in to ${name} ran out, so it is held back from agents until you sign in again.`;
+  if (status.kind === "sign-in-to-use") {
+    const open = status.openTools == null
+      ? ""
+      : status.openTools === 0
+        ? " None of them work without it."
+        : ` ${status.openTools} of its ${status.toolCount} tools work without it.`;
+    return `${name} answers, but its tools need you to sign in.${open} ${everyone}`;
+  }
+  if (status.kind === "needs-sign-in" && !status.heldBack) {
+    return `An agent's tool call to ${name} was turned away because nobody has signed in. ${everyone}`;
+  }
+  return `${name} needs you to sign in. Until you do, it is held back from agents. ${everyone}`;
 }
 
 /** One value this computer does not hold, with the box to give it one. */

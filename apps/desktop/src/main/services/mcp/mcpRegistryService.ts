@@ -21,7 +21,7 @@ import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import {
   MCP_SECRET_VAULT_KIND,
   MCP_SERVERS_SETTING_KEY,
-  isMcpAuthHeaderName,
+  carriesMcpSignIn,
   isValidMcpFieldName,
   isValidMcpRegistryName,
   mcpOAuthRequiredVaultKey,
@@ -63,7 +63,10 @@ import { safeVault } from "../account/accountVaultRead";
 import { describeVaultFailure } from "../account/vaultWrite";
 import { scanProviderMcpConfigs, toFoundServers, type ProviderMcpScan } from "./mcpProviderConfigScan";
 import { createMcpOAuthSignIns, probeMcpAuth, refreshMcpOAuthToken, type McpFetch } from "./mcpOAuth";
-import { checkMcpConnection, type McpConnectionCheck } from "./mcpConnectionCheck";
+import { clearMcpTurnedAway, wasMcpTurnedAway } from "./mcpTurnedAway";
+import { checkMcpConnection } from "./mcpConnectionCheck";
+import type { AccountSettingsSyncService } from "../account/accountSettingsSync";
+import type { McpConnectionCheck, McpRemoteTransport } from "../../../shared/types/mcpRegistry";
 import { BRAND } from "../../../shared/brand";
 
 /** The vault calls this service makes. `createAccountVaultBridge` satisfies it. */
@@ -87,10 +90,7 @@ export type McpRegistryServiceOptions = {
    * The account settings store, to correct a server saved with the wrong
    * transport (an HTTP server saved as SSE). Without it nothing is rewritten.
    */
-  settings?: {
-    get(scope: string, key: string): Promise<{ ok: true; value: unknown } | { ok: false; message?: string }>;
-    set(scope: string, key: string, value: unknown): Promise<{ ok: boolean; message?: string }>;
-  } | null;
+  settings?: Pick<AccountSettingsSyncService, "get" | "set" | "syncStatus"> | null;
   /** Replaceable so a test need not reach a real server. */
   checkConnection?: typeof checkMcpConnection;
 };
@@ -370,7 +370,7 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
   // Keyed by URL: the answer is about the server, not about its name here.
   const probes = new Map<string, { at: number; needsSignIn: boolean }>();
   // URLs the background pass has probed in this run: once each, never a poll.
-  const backgroundProbed = new Set<string>();
+  const backgroundChecked = new Set<string>();
   const runCheck = options.checkConnection ?? checkMcpConnection;
   // Keyed by server name; `key` is the URL plus a hash of what the agent would send.
   const connectionCache = new Map<string, { key: string; at: number; result: McpServerConnection }>();
@@ -474,7 +474,10 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
    */
   const agentHeaders = async (server: McpRegistryServer): Promise<McpRegistryResult<{
     headers: Record<string, string>;
+    /** Some header signs in: the person's own key, or DAEX's token. */
     authenticated: boolean;
+    /** The sign-in is the person's own header, not DAEX's token. */
+    ownCredential: boolean;
     fingerprint: string;
   }>> => {
     const headers: Record<string, string> = {};
@@ -483,6 +486,7 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
       if (!value.ok) return value;
       if (value.value) headers[name] = value.value;
     }
+    const ownCredential = carriesMcpSignIn(headers);
     const current = await currentSignIn(server);
     if (!current.ok) return current;
     const token = current.value;
@@ -492,7 +496,7 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
     const fingerprint = createHash("sha256")
       .update(JSON.stringify(Object.entries(headers).sort(([a], [b]) => a.localeCompare(b))))
       .digest("hex");
-    return { ok: true, value: { headers, authenticated: Object.keys(headers).some(isMcpAuthHeaderName), fingerprint } };
+    return { ok: true, value: { headers, authenticated: carriesMcpSignIn(headers), ownCredential, fingerprint } };
   };
 
   /**
@@ -500,11 +504,21 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
    * now: only the entry with this name, URL and old transport changes, so an
    * edit made meanwhile on another computer wins.
    */
-  const repairTransport = async (server: McpRegistryServer, transport: "http" | "sse"): Promise<boolean> => {
+  const repairTransport = async (server: McpRegistryServer, transport: McpRemoteTransport): Promise<boolean> => {
     const settings = options.settings;
     if (!settings || server.transport === transport) return false;
+    // The whole list is written back, so it must be the account's latest:
+    // at startup the local copy may predate another computer's edit.
+    const pulled = await settings.syncStatus();
+    if (!pulled.ok || pulled.value !== "ready") {
+      options.logger?.warn("mcp_registry.transport_repair_skipped", { server: server.name, reason: pulled.ok ? pulled.value ?? "unknown" : pulled.message });
+      return false;
+    }
     const row = await settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY);
-    if (!row.ok) return false;
+    if (!row.ok) {
+      options.logger?.warn("mcp_registry.transport_repair_failed", { server: server.name, reason: row.message });
+      return false;
+    }
     let changed = false;
     const next = normalizeMcpRegistry(row.value).map((entry) => {
       if (entry.name !== server.name || entry.transport !== server.transport || !sameMcpServerUrl(entry.url, server.url ?? "")) return entry;
@@ -527,11 +541,21 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
     const auth = await agentHeaders(server);
     if (!auth.ok) return { server: server.name, state: "failed", message: auth.message, checkedAt: checkedAt() };
     const key = `${server.url}\n${auth.value.fingerprint}`;
+    // A tool call turned away on this computer is newer than any cached
+    // handshake, so it is read every time, not cached with it.
+    const withTurnedAway = (result: McpServerConnection): McpServerConnection => {
+      if (result.state !== "connected") return result;
+      if (auth.value.authenticated) {
+        clearMcpTurnedAway(options.adeHome, server.name);
+        return result;
+      }
+      return { ...result, turnedAway: wasMcpTurnedAway(options.adeHome, server.name, server.url) };
+    };
     const cached = connectionCache.get(server.name);
-    if (!force && cached && cached.key === key && Date.now() - cached.at < CONNECTION_TTL_MS) return cached.result;
+    if (!force && cached && cached.key === key && Date.now() - cached.at < CONNECTION_TTL_MS) return withTurnedAway(cached.result);
     const inFlightKey = `${server.name}\n${key}`;
     const running = connectionsInFlight.get(inFlightKey);
-    if (running) return await running;
+    if (running) return withTurnedAway(await running);
     const pending = (async (): Promise<McpServerConnection> => {
       let check: McpConnectionCheck;
       try {
@@ -544,18 +568,35 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
       // token's own state covers.
       if (!auth.value.authenticated && check.state !== "failed") {
         probes.set(server.url, { at: Date.now(), needsSignIn: check.state === "needs-sign-in" });
-        await syncSignInRequired(server, check.state === "needs-sign-in").catch(() => false);
+        await syncSignInRequired(server, check.state === "needs-sign-in").catch((error: unknown) => {
+          options.logger?.warn("mcp_registry.sign_in_mark_failed", { server: server.name, reason: error instanceof Error ? error.message : String(error) });
+          return false;
+        });
+      }
+      // The person's own key turned away is a wrong key, not a sign-in DAEX
+      // can do: its OAuth sign-in would start from a server that never offered one.
+      if (check.state === "needs-sign-in" && auth.value.ownCredential) {
+        check = { state: "failed", message: "The server refused the key in its headers (401). Check the key." };
       }
       const result: McpServerConnection = check.state === "connected"
-        ? { server: server.name, state: "connected", transport: check.transport, toolCount: check.toolCount, signInOffered: check.signInOffered, checkedAt: checkedAt() }
-        : check.state === "needs-sign-in"
-          ? { server: server.name, state: "needs-sign-in", transport: check.transport, checkedAt: checkedAt() }
-          : { server: server.name, state: "failed", message: check.message, checkedAt: checkedAt() };
+        ? { ...check, turnedAway: false, server: server.name, checkedAt: checkedAt() }
+        : { ...check, server: server.name, checkedAt: checkedAt() };
       connectionCache.set(server.name, { key, at: Date.now(), result });
       return result;
     })().finally(() => connectionsInFlight.delete(inFlightKey));
     connectionsInFlight.set(inFlightKey, pending);
-    return await pending;
+    return withTurnedAway(await pending);
+  };
+
+  /**
+   * One server's handshake, then its saved transport corrected when a full
+   * handshake (not a 401, which says nothing of the transport) answered on
+   * the other one.
+   */
+  const checkServer = async (server: McpRegistryServer & { url: string }, force: boolean): Promise<{ result: McpServerConnection; repaired: boolean }> => {
+    const result = await connectionFor(server, force);
+    const repaired = result.state === "connected" && await repairTransport(server, result.transport);
+    return { result, repaired };
   };
 
   /** Removes every vault item under one server, except the keys named. */
@@ -608,15 +649,14 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
     async connections(rawServers: unknown, args: { force?: boolean } = {}): Promise<McpRegistryResult<McpRegistryConnections>> {
       const servers = normalizeMcpRegistry(rawServers)
         .filter((server): server is McpRegistryServer & { url: string } => server.transport !== "stdio" && Boolean(server.url) && server.enabled);
-      const results = await Promise.all(servers.map((server) => connectionFor(server, args.force === true)));
-      const repaired: string[] = [];
-      for (const [index, result] of results.entries()) {
-        const server = servers[index]!;
-        if (result.state !== "failed" && result.transport !== server.transport && await repairTransport(server, result.transport)) {
-          repaired.push(server.name);
-        }
-      }
-      return { ok: true, value: { connections: results, repaired } };
+      const checked = await Promise.all(servers.map((server) => checkServer(server, args.force === true)));
+      return {
+        ok: true,
+        value: {
+          connections: checked.map((entry) => entry.result),
+          repaired: checked.flatMap((entry, index) => (entry.repaired ? [servers[index]!.name] : [])),
+        },
+      };
     },
 
     /**
@@ -647,6 +687,7 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
       if (!saved.ok) return saved;
       probes.delete(server.url);
       connectionCache.delete(server.name);
+      clearMcpTurnedAway(options.adeHome, server.name);
       return { ok: true, value: { server: server.name, state: "valid", expiresAt: outcome.token.expiresAt } };
     },
 
@@ -675,23 +716,16 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
             options.logger?.warn("mcp_registry.oauth_renewal_failed", { reason: error instanceof Error ? error.message : String(error) });
             return null;
           });
-          // A server with no sign-in and no header of its own is asked once
-          // per run whether it wants one, so a server added before the mark
-          // existed (or on another computer) is held back from agents too,
-          // without the settings page being opened.
-          if (!current?.ok || backgroundProbed.has(url)) continue;
-          backgroundProbed.add(url);
+          if (!current?.ok || backgroundChecked.has(url)) continue;
+          backgroundChecked.add(url);
           // One real handshake per server per run: it keeps the sign-in mark
-          // in step and corrects a server saved with the wrong transport (an
-          // HTTP server saved as SSE fails in every agent), so it works
-          // without the settings page being opened.
-          await connectionFor({ ...server, url }, false)
-            .then(async (result) => {
-              if (result.state !== "failed" && result.transport !== server.transport) await repairTransport(server, result.transport);
-            })
-            .catch((error: unknown) => {
-              options.logger?.warn("mcp_registry.oauth_probe_failed", { reason: error instanceof Error ? error.message : String(error) });
-            });
+          // in step (a server added on another computer is held back here too)
+          // and corrects a server saved with the wrong transport (an HTTP
+          // server saved as SSE fails in every agent), without the settings
+          // page being opened.
+          await checkServer({ ...server, url }, false).catch((error: unknown) => {
+            options.logger?.warn("mcp_registry.background_check_failed", { server: server.name, reason: error instanceof Error ? error.message : String(error) });
+          });
         }
       };
       const timer = setInterval(() => void renewDue(), RENEW_EVERY_MS);

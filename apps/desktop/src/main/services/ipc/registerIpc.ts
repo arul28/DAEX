@@ -13965,10 +13965,7 @@ export function registerIpc({
       info: (event, meta) => getCtx().logger.info(event, meta),
     },
     // To correct a server saved with the wrong transport, in the brain's copy.
-    settings: {
-      get: async (scope, key) => await accountSettingsSyncService.get(scope, key),
-      set: async (scope, key, value) => await accountSettingsSyncService.set(scope, key, value),
-    },
+    settings: accountSettingsSyncService,
   });
   const stopMcpRenewal = mcpRegistryService.startRenewal();
   app.once("will-quit", () => {

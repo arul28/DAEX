@@ -53,19 +53,39 @@ export type McpServerSignIn = {
  * `tools/list`, sent the way an agent sends them, with the headers and the
  * sign-in an agent would get. Never carries a header value or a token.
  */
-export type McpServerConnection =
+/** The transports a remote server can speak: Streamable HTTP, or the older SSE. */
+export type McpRemoteTransport = Exclude<McpRegistryTransport, "stdio">;
+
+/** One real handshake with a remote server (`initialize`, then `tools/list`). */
+export type McpConnectionCheck =
   | {
-      server: string;
       state: "connected";
       /** The transport that answered. Differs from the saved one when the saved one was wrong. */
-      transport: Exclude<McpRegistryTransport, "stdio">;
+      transport: McpRemoteTransport;
       toolCount: number;
-      /** It works without a sign-in, and some of its tools need one. */
+      /**
+       * It let this client in without a sign-in but publishes an OAuth
+       * sign-in for itself (RFC 9728 metadata). Never set once signed in.
+       */
       signInOffered: boolean;
-      checkedAt: string;
+      /** How many of its tools say they need the sign-in (MCP `securitySchemes`); null when it does not say per tool. */
+      toolsNeedingSignIn: number | null;
     }
-  | { server: string; state: "needs-sign-in"; transport: Exclude<McpRegistryTransport, "stdio">; checkedAt: string }
-  | { server: string; state: "failed"; message: string; checkedAt: string };
+  | { state: "needs-sign-in"; transport: McpRemoteTransport }
+  | { state: "failed"; message: string };
+
+/** A server's handshake as Settings gets it. */
+export type McpServerConnection = { server: string; checkedAt: string } & (
+  | Exclude<McpConnectionCheck, { state: "connected" }>
+  | (Extract<McpConnectionCheck, { state: "connected" }> & {
+      /**
+       * An agent's tool call on this computer was turned away for a missing
+       * sign-in since the last sign-in: reachable, but its tools are not
+       * usable as it is.
+       */
+      turnedAway: boolean;
+    })
+);
 
 /** What `mcpRegistry.connections` answers: each server's handshake, and the ones whose saved transport was corrected. */
 export type McpRegistryConnections = { connections: McpServerConnection[]; repaired: string[] };

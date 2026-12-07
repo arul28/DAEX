@@ -6,32 +6,41 @@ import { missingMcpSecrets, type McpRegistryApi } from "./useMcpRegistry";
  * (the server's row, the Connect apps grid, a vendor's page).
  *
  * "Connected" is earned: only a real handshake with the server (`initialize`
- * then `tools/list`, with the headers and sign-in an agent gets) gives it. A
- * command server is not started just to look, so it is "On", never
- * "Connected".
+ * then `tools/list`, with the headers and sign-in an agent gets) gives it,
+ * and only when nothing says its tools still want a sign-in. A server that
+ * lets anyone list its tools but offers OAuth (Product Hunt) answers tool
+ * calls with "connect your account" until someone signs in, so it reads
+ * "Sign in to use its tools", not "Connected". A command server is not
+ * started just to look, so it is "On", never "Connected".
  */
 export type McpServerStatus =
   | { kind: "off" }
   | { kind: "checking" }
-  | { kind: "connected"; toolCount: number; signInOffered: boolean }
-  | { kind: "needs-sign-in" }
+  | { kind: "connected"; toolCount: number }
+  /** Reachable, but it offers a sign-in nobody has done. `openTools`: how many work without it, when the server says. */
+  | { kind: "sign-in-to-use"; toolCount: number; openTools: number | null }
+  /**
+   * `heldBack`: it refuses agents without a sign-in, so DAEX does not pass it.
+   * Otherwise an agent's tool call on this computer was turned away.
+   */
+  | { kind: "needs-sign-in"; heldBack: boolean }
   | { kind: "sign-in-expired" }
   | { kind: "failed"; reason: string }
-  | { kind: "missing-key"; names: string[] }
+  | { kind: "missing-key" }
   | { kind: "command-missing" }
   /** A command server that is on and can start here. Not tested. */
   | { kind: "on" };
 
 export function mcpServerStatus(
   server: McpRegistryServer,
-  registry: Pick<McpRegistryApi, "check" | "connections" | "checking">,
+  registry: Pick<McpRegistryApi, "phase" | "check" | "connections" | "checking">,
 ): McpServerStatus {
   if (!server.enabled) return { kind: "off" };
   const check = registry.check;
-  const missing = check ? missingMcpSecrets(server, check.heldSecretKeys).map((entry) => entry.name) : [];
+  const missing = check ? missingMcpSecrets(server, check.heldSecretKeys).length > 0 : false;
   if (server.transport === "stdio") {
     if (check?.missingCommands.has(server.name)) return { kind: "command-missing" };
-    if (missing.length) return { kind: "missing-key", names: missing };
+    if (missing) return { kind: "missing-key" };
     return { kind: "on" };
   }
   const signIn = check?.signIns.get(server.name) ?? null;
@@ -39,33 +48,61 @@ export function mcpServerStatus(
   if (signIn?.state === "expired") return { kind: "sign-in-expired" };
   const connection = registry.checking.has(server.name) ? null : registry.connections.get(server.name) ?? null;
   if (connection?.state === "connected") {
-    return { kind: "connected", toolCount: connection.toolCount, signInOffered: connection.signInOffered && signIn?.state !== "valid" };
+    if (signIn?.state === "valid") return { kind: "connected", toolCount: connection.toolCount };
+    if (connection.turnedAway) return { kind: "needs-sign-in", heldBack: false };
+    if (connection.signInOffered) {
+      const needing = connection.toolsNeedingSignIn;
+      return { kind: "sign-in-to-use", toolCount: connection.toolCount, openTools: needing == null ? null : connection.toolCount - needing };
+    }
+    return { kind: "connected", toolCount: connection.toolCount };
   }
-  if (connection?.state === "needs-sign-in") return { kind: "needs-sign-in" };
-  if (missing.length) return { kind: "missing-key", names: missing };
+  if (connection?.state === "needs-sign-in") return { kind: "needs-sign-in", heldBack: true };
+  if (missing) return { kind: "missing-key" };
   if (connection?.state === "failed") return { kind: "failed", reason: connection.message };
   // Not checked yet: the sign-in check, which is quicker, may already know.
-  if (signIn?.state === "needed") return { kind: "needs-sign-in" };
-  return { kind: "checking" };
+  if (signIn?.state === "needed") return { kind: "needs-sign-in", heldBack: true };
+  // With no brain to ask, nothing will be checked: say only that it is on.
+  return registry.phase === "ready" ? { kind: "checking" } : { kind: "on" };
 }
 
-/** The short label for a status: a tag, or the grid's right-hand text. */
-export function mcpServerStatusLabel(status: McpServerStatus, isWeb = false): string {
+function tools(count: number): string {
+  return `${count} ${count === 1 ? "tool" : "tools"}`;
+}
+
+/**
+ * What a surface shows for a status: its label and tone. `long` adds the
+ * detail a row has room for (the tool count, the reason it can't connect).
+ */
+export function mcpServerStatusView(status: McpServerStatus, { long = false } = {}): { label: string; tone: "ok" | "warn" | "neutral" } {
   switch (status.kind) {
-    case "off": return "Turned off";
-    case "checking": return "Checking…";
-    case "connected": return isWeb ? "On your computers" : "Connected";
-    case "needs-sign-in": return "Needs sign-in";
-    case "sign-in-expired": return "Sign-in ran out";
-    case "failed": return "Can't connect";
-    case "missing-key": return "Missing key";
-    case "command-missing": return "Command not found";
-    case "on": return "On";
+    case "off": return { label: "Turned off", tone: "neutral" };
+    case "checking": return { label: "Checking…", tone: "neutral" };
+    case "on": return { label: "On", tone: "ok" };
+    case "connected": return { label: long ? `Connected · ${tools(status.toolCount)}` : "Connected", tone: "ok" };
+    case "sign-in-to-use": return { label: "Sign in to use its tools", tone: "warn" };
+    case "needs-sign-in": return { label: "Needs sign-in", tone: "warn" };
+    case "sign-in-expired": return { label: "Sign-in ran out", tone: "warn" };
+    case "failed": return { label: long ? `Can't connect: ${status.reason}` : "Can't connect", tone: "warn" };
+    case "missing-key": return { label: "Missing key", tone: "warn" };
+    case "command-missing": return { label: "Command not found", tone: "warn" };
   }
 }
 
 /** True when the person can fix it with the Sign in button. */
 export function mcpStatusWantsSignIn(status: McpServerStatus): boolean {
-  return status.kind === "needs-sign-in" || status.kind === "sign-in-expired"
-    || (status.kind === "connected" && status.signInOffered);
+  return status.kind === "needs-sign-in" || status.kind === "sign-in-expired" || status.kind === "sign-in-to-use";
 }
+
+/** Worst first: the state a group of servers (a vendor's) shows. */
+export const MCP_STATUS_RANK: Record<McpServerStatus["kind"], number> = {
+  "sign-in-expired": 0,
+  "needs-sign-in": 1,
+  "sign-in-to-use": 2,
+  "missing-key": 3,
+  "command-missing": 4,
+  failed: 5,
+  checking: 6,
+  on: 7,
+  connected: 8,
+  off: 9,
+};

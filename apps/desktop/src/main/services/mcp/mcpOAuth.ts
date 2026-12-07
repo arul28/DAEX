@@ -164,8 +164,18 @@ export async function probeMcpAuth(url: string, fetchImpl: McpFetch = fetch, sig
   void response.body?.cancel().catch(() => undefined);
   if (response.status === 401) return signInFrom(response);
   if (response.status >= 500) return { kind: "unknown", message: `The server answered ${response.status}.` };
-  // Not an MCP answer (an SSE-only server, a wrong URL): nothing more to ask.
-  if (!response.ok) return { kind: "open" };
+  if (!response.ok) {
+    // The MCP SDK's own fallback: a 4xx on the POST may be an older SSE-only
+    // server, which challenges on its event-stream GET instead.
+    try {
+      const stream = await fetchImpl(url, { ...request({ method: "GET", headers: { accept: "text/event-stream" } }, signal), redirect: "follow" });
+      void stream.body?.cancel().catch(() => undefined);
+      if (stream.status === 401) return signInFrom(stream);
+    } catch {
+      // No stream either: a wrong URL, which asks for nothing.
+    }
+    return { kind: "open" };
+  }
   const sessionId = response.headers.get("mcp-session-id");
   try {
     const initialized = await post({ method: "notifications/initialized" }, sessionId);
@@ -198,27 +208,45 @@ function wellKnown(base: URL, suffix: string): string[] {
 }
 
 /** Said when a server neither asked for a sign-in nor publishes one it offers. */
-export const MCP_NO_SIGN_IN_OFFERED = "did not ask for a sign-in. Agents can use it as it is.";
+const MCP_NO_SIGN_IN_OFFERED = "did not ask for a sign-in. Agents can use it as it is.";
+
+/**
+ * RFC 9728 protected-resource metadata for an MCP server: at the URL its
+ * challenge named, else at the well-known URLs. The first answer that names
+ * an authorization server wins; one that names none is kept only when
+ * nothing better answers.
+ */
+export async function readProtectedResourceMetadata(
+  mcpUrl: URL,
+  fetchImpl: McpFetch,
+  signal: AbortSignal,
+  metadataUrl: string | null = null,
+): Promise<Record<string, unknown> | null> {
+  let fallback: Record<string, unknown> | null = null;
+  for (const candidate of metadataUrl ? [metadataUrl] : wellKnown(mcpUrl, "oauth-protected-resource")) {
+    const body = await getJson(candidate, fetchImpl, signal);
+    if (!body) continue;
+    if (Array.isArray(body.authorization_servers) && str(body.authorization_servers[0])) return body;
+    fallback ??= body;
+  }
+  return fallback;
+}
 
 async function discoverAuthServer(
   mcpUrl: URL,
-  probe: Extract<McpAuthProbe, { kind: "sign-in" }>,
+  probe: Exclude<McpAuthProbe, { kind: "unknown" }>,
   fetchImpl: McpFetch,
   signal: AbortSignal,
-  options: { optional?: boolean } = {},
 ): Promise<{ metadata: AuthServerMetadata; resource: string } | string | null> {
   const refused = `The server pointed its sign-in at an address ${BRAND.NAME} won't send it to.`;
-  if (probe.resourceMetadataUrl && !isAllowedMcpAuthEndpoint(probe.resourceMetadataUrl, mcpUrl)) return refused;
-  let resourceMetadata: Record<string, unknown> | null = null;
-  for (const candidate of probe.resourceMetadataUrl ? [probe.resourceMetadataUrl] : wellKnown(mcpUrl, "oauth-protected-resource")) {
-    resourceMetadata = await getJson(candidate, fetchImpl, signal);
-    if (resourceMetadata) break;
-  }
+  const challenge = probe.kind === "sign-in" ? probe : { resourceMetadataUrl: null, scope: null };
+  if (challenge.resourceMetadataUrl && !isAllowedMcpAuthEndpoint(challenge.resourceMetadataUrl, mcpUrl)) return refused;
+  const resourceMetadata = await readProtectedResourceMetadata(mcpUrl, fetchImpl, signal, challenge.resourceMetadataUrl);
   // A server that let an anonymous client in offers a sign-in only through its
   // published metadata; without it there is nothing to sign in to, and the
   // spec's fixed-path guesses below would point at the wrong place.
   const servers = Array.isArray(resourceMetadata?.authorization_servers) ? resourceMetadata.authorization_servers : [];
-  if (options.optional && !str(servers[0])) return null;
+  if (probe.kind === "open" && !str(servers[0])) return null;
   const issuer = str(servers[0]) ?? mcpUrl.origin;
   const resource = str(resourceMetadata?.resource) ?? mcpUrl.toString();
   // RFC 9728: the metadata must describe this server. A token minted for
@@ -232,8 +260,8 @@ async function discoverAuthServer(
     if (raw) break;
   }
   const scopes = [
-    ...(probe.scope ? probe.scope.split(/\s+/) : []),
-    ...(Array.isArray(resourceMetadata?.scopes_supported) && !probe.scope
+    ...(challenge.scope ? challenge.scope.split(/\s+/) : []),
+    ...(Array.isArray(resourceMetadata?.scopes_supported) && !challenge.scope
       ? resourceMetadata.scopes_supported.filter((entry): entry is string => typeof entry === "string")
       : []),
   ].filter(Boolean);
@@ -374,9 +402,7 @@ export function createMcpOAuthSignIns(options: {
     if (probe.kind === "unknown") return { ok: false, message: `${BRAND.NAME} could not reach ${server.name}: ${probe.message}` };
     // An open server can still offer a sign-in (some of its tools need one):
     // it says so in its protected-resource metadata, read from the well-known URL.
-    const discovered = probe.kind === "open"
-      ? await discoverAuthServer(mcpUrl, { kind: "sign-in", resourceMetadataUrl: null, scope: null }, fetchImpl, signal, { optional: true })
-      : await discoverAuthServer(mcpUrl, probe, fetchImpl, signal);
+    const discovered = await discoverAuthServer(mcpUrl, probe, fetchImpl, signal);
     if (signal.aborted) return CANCELLED;
     if (discovered == null) return { ok: false, message: `${server.name} ${MCP_NO_SIGN_IN_OFFERED}` };
     if (typeof discovered === "string") return { ok: false, message: discovered };

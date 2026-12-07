@@ -11,78 +11,42 @@
  * can be corrected.
  *
  * A 401 at any step is a sign-in, not a failure. A server that lets an
- * anonymous client in but marks some tools as needing OAuth (MCP
- * `securitySchemes`), or publishes OAuth protected-resource metadata, offers an
- * optional sign-in: it works as it is, and signing in unlocks more.
+ * anonymous client in but marks tools as needing OAuth (MCP
+ * `securitySchemes`), or publishes OAuth protected-resource metadata, offers a
+ * sign-in: its tools (all, or the ones that say so) answer an agent with an
+ * auth error until the person signs in.
  */
 
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import type * as ClientModule from "@modelcontextprotocol/sdk/client/index.js";
+import type * as SseClientModule from "@modelcontextprotocol/sdk/client/sse.js";
+import type * as StreamableHttpClientModule from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
-import type { McpRegistryTransport } from "../../../shared/mcpRegistry";
 import { BRAND } from "../../../shared/brand";
-import { isResourceForServer, type McpFetch } from "./mcpOAuth";
-
-type RemoteTransport = Exclude<McpRegistryTransport, "stdio">;
-
-export type McpConnectionCheck =
-  | {
-      state: "connected";
-      transport: RemoteTransport;
-      toolCount: number;
-      /** The server works without a sign-in but offers one (some tools need it). */
-      signInOffered: boolean;
-    }
-  | { state: "needs-sign-in"; transport: RemoteTransport }
-  | { state: "failed"; message: string };
-
-type ClientSdk = {
-  Client: typeof import("@modelcontextprotocol/sdk/client/index.js").Client;
-  StreamableHTTPClientTransport: typeof import("@modelcontextprotocol/sdk/client/streamableHttp.js").StreamableHTTPClientTransport;
-  SSEClientTransport: typeof import("@modelcontextprotocol/sdk/client/sse.js").SSEClientTransport;
-};
+import type { McpConnectionCheck, McpRemoteTransport } from "../../../shared/types/mcpRegistry";
+import { esmWithCjsFallback } from "../shared/esmWithCjsFallback";
+import { isResourceForServer, readProtectedResourceMetadata, type McpFetch } from "./mcpOAuth";
 
 const DEFAULT_TIMEOUT_MS = 12_000;
 /** A server with more tools than this many pages is still "connected"; the count is then a floor. */
 const MAX_TOOL_PAGES = 5;
 
-let cachedSdk: Promise<ClientSdk> | null = null;
-
-function isModuleNotFoundError(error: unknown): boolean {
-  const code = (error as { code?: unknown } | null)?.code;
-  return code === "ERR_MODULE_NOT_FOUND" || code === "MODULE_NOT_FOUND";
-}
-
-function loadClientSdk(): Promise<ClientSdk> {
-  if (!cachedSdk) {
-    cachedSdk = Promise.all([
+const loadClientSdk = esmWithCjsFallback(
+  async () => {
+    const [clientMod, httpMod, sseMod] = await Promise.all([
       import("@modelcontextprotocol/sdk/client/index.js"),
       import("@modelcontextprotocol/sdk/client/streamableHttp.js"),
       import("@modelcontextprotocol/sdk/client/sse.js"),
-    ])
-      .catch((error) => {
-        // Packaged Electron resolves external packages through CJS `require`,
-        // which ESM `import()` ignores (same fallback as localHttpMcpServer.ts).
-        if (!isModuleNotFoundError(error)) throw error;
-        const req = createRequire(typeof __filename === "string" ? __filename : fileURLToPath(import.meta.url));
-        return [
-          req("@modelcontextprotocol/sdk/client/index.js") as typeof import("@modelcontextprotocol/sdk/client/index.js"),
-          req("@modelcontextprotocol/sdk/client/streamableHttp.js") as typeof import("@modelcontextprotocol/sdk/client/streamableHttp.js"),
-          req("@modelcontextprotocol/sdk/client/sse.js") as typeof import("@modelcontextprotocol/sdk/client/sse.js"),
-        ] as const;
-      })
-      .then(([clientMod, httpMod, sseMod]) => ({
-        Client: clientMod.Client,
-        StreamableHTTPClientTransport: httpMod.StreamableHTTPClientTransport,
-        SSEClientTransport: sseMod.SSEClientTransport,
-      }))
-      .catch((error) => {
-        cachedSdk = null;
-        throw error;
-      });
-  }
-  return cachedSdk;
-}
+    ]);
+    return { Client: clientMod.Client, StreamableHTTPClientTransport: httpMod.StreamableHTTPClientTransport, SSEClientTransport: sseMod.SSEClientTransport };
+  },
+  (req) => {
+    const clientMod = req("@modelcontextprotocol/sdk/client/index.js") as typeof ClientModule;
+    const httpMod = req("@modelcontextprotocol/sdk/client/streamableHttp.js") as typeof StreamableHttpClientModule;
+    const sseMod = req("@modelcontextprotocol/sdk/client/sse.js") as typeof SseClientModule;
+    return { Client: clientMod.Client, StreamableHTTPClientTransport: httpMod.StreamableHTTPClientTransport, SSEClientTransport: sseMod.SSEClientTransport };
+  },
+);
+type ClientSdk = Awaited<ReturnType<typeof loadClientSdk>>;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -90,46 +54,45 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /** The HTTP status an SDK transport error carries (`StreamableHTTPError.code`, `SseError.code`), if any. */
 function httpStatusOf(error: unknown): number | null {
-  const code = isRecord(error) ? error.code : (error as { code?: unknown } | null)?.code;
+  const code = (error as { code?: unknown } | null)?.code;
   if (typeof code === "number" && code >= 100 && code < 600) return code;
   const message = error instanceof Error ? error.message : String(error ?? "");
   const match = /\b(?:status code|HTTP)\s*\(?(\d{3})\)?/i.exec(message);
   return match ? Number(match[1]) : null;
 }
 
-/** Does any tool say it needs an OAuth sign-in (MCP `securitySchemes`, top level or in `_meta`)? */
-function toolsOfferSignIn(tools: readonly unknown[]): boolean {
-  const oauth = (schemes: unknown) => Array.isArray(schemes)
-    && schemes.some((scheme) => isRecord(scheme) && typeof scheme.type === "string" && scheme.type.toLowerCase() === "oauth2");
-  return tools.some((tool) => isRecord(tool) && (oauth(tool.securitySchemes) || (isRecord(tool._meta) && oauth(tool._meta.securitySchemes))));
+/**
+ * How many tools need an OAuth sign-in, from MCP `securitySchemes` (top level
+ * or in `_meta`): `oauth2` without a `noauth` alternative. Null when no tool
+ * declares its schemes, so the count is unknown.
+ */
+function toolsNeedingSignIn(tools: readonly unknown[]): number | null {
+  let declared = false;
+  let needing = 0;
+  for (const tool of tools) {
+    if (!isRecord(tool)) continue;
+    const raw = tool.securitySchemes ?? (isRecord(tool._meta) ? tool._meta.securitySchemes : undefined);
+    if (!Array.isArray(raw)) continue;
+    declared = true;
+    const types = raw.map((scheme) => (isRecord(scheme) && typeof scheme.type === "string" ? scheme.type.toLowerCase() : ""));
+    if (types.includes("oauth2") && !types.includes("noauth")) needing += 1;
+  }
+  return declared ? needing : null;
 }
 
-/** RFC 9728 protected-resource metadata for this URL, published by a server that offers OAuth. */
+/** Does this server publish RFC 9728 metadata naming an authorization server, for itself? */
 async function publishesOAuthMetadata(url: URL, fetchImpl: McpFetch, signal: AbortSignal): Promise<boolean> {
-  const path = url.pathname.replace(/\/+$/, "");
-  const candidates = path && path !== "/"
-    ? [`${url.origin}/.well-known/oauth-protected-resource${path}`, `${url.origin}/.well-known/oauth-protected-resource`]
-    : [`${url.origin}/.well-known/oauth-protected-resource`];
-  for (const candidate of candidates) {
-    try {
-      const response = await fetchImpl(candidate, { headers: { accept: "application/json" }, redirect: "error", signal });
-      if (!response.ok) {
-        void response.body?.cancel().catch(() => undefined);
-        continue;
-      }
-      const body: unknown = await response.json().catch(() => null);
-      // Metadata for another resource on the same host is not this server's
-      // sign-in (and the sign-in itself would refuse it).
-      if (
-        isRecord(body)
-        && Array.isArray(body.authorization_servers) && body.authorization_servers.length > 0
-        && isResourceForServer(typeof body.resource === "string" ? body.resource : url.toString(), url)
-      ) return true;
-    } catch {
-      // Not published, or not reachable: no optional sign-in to offer.
-    }
+  try {
+    const body = await readProtectedResourceMetadata(url, fetchImpl, signal);
+    // Metadata for another resource on the same host is not this server's
+    // sign-in (and the sign-in itself would refuse it).
+    return body != null
+      && Array.isArray(body.authorization_servers) && body.authorization_servers.length > 0
+      && isResourceForServer(typeof body.resource === "string" ? body.resource : url.toString(), url);
+  } catch {
+    // Not published, or not reachable: no sign-in to offer.
+    return false;
   }
-  return false;
 }
 
 /** One sentence a person can act on, from what a failed handshake threw. */
@@ -155,7 +118,7 @@ type Attempt =
 
 async function attempt(
   sdk: ClientSdk,
-  transportKind: RemoteTransport,
+  transportKind: McpRemoteTransport,
   url: URL,
   headers: Record<string, string>,
   fetchImpl: McpFetch,
@@ -203,8 +166,8 @@ async function attempt(
  */
 export async function checkMcpConnection(args: {
   url: string;
-  headers?: Record<string, string>;
-  authenticated?: boolean;
+  headers: Record<string, string>;
+  authenticated: boolean;
   fetch?: McpFetch;
   timeoutMs?: number;
 }): Promise<McpConnectionCheck> {
@@ -222,17 +185,18 @@ export async function checkMcpConnection(args: {
     return { state: "failed", message: `${BRAND.NAME} couldn't load its MCP client: ${error instanceof Error ? error.message : String(error)}` };
   }
   const fetchImpl = args.fetch ?? fetch;
-  const headers = args.headers ?? {};
+  const headers = args.headers;
   const timeoutMs = args.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
-  const connected = async (transport: RemoteTransport, tools: unknown[]): Promise<McpConnectionCheck> => {
-    let signInOffered = false;
-    if (!args.authenticated) {
-      signInOffered = toolsOfferSignIn(tools)
-        || await publishesOAuthMetadata(url, fetchImpl, AbortSignal.timeout(Math.min(timeoutMs, 5_000)));
-    }
-    return { state: "connected", transport, toolCount: tools.length, signInOffered };
-  };
+  const connected = async (transport: McpRemoteTransport, tools: unknown[]): Promise<McpConnectionCheck> => ({
+    state: "connected",
+    transport,
+    toolCount: tools.length,
+    // Only a sign-in the server publishes can be offered: DAEX's sign-in
+    // starts from that metadata.
+    signInOffered: !args.authenticated && await publishesOAuthMetadata(url, fetchImpl, AbortSignal.timeout(Math.min(timeoutMs, 5_000))),
+    toolsNeedingSignIn: toolsNeedingSignIn(tools),
+  });
 
   const http = await attempt(sdk, "http", url, headers, fetchImpl, timeoutMs);
   if (http.ok) return await connected("http", http.tools);

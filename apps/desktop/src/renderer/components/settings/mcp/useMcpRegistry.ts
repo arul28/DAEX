@@ -38,6 +38,8 @@ import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { plainErrorText } from "../../../lib/plainError";
 import { markFoundHere } from "../../../onboarding/foundFeatures";
 import { BRAND } from "../../../../shared/brand";
+import { captureError } from "../../../../shared/sentry/capture";
+import { showToast } from "../../app/toast/toastStore";
 
 /** The three places a server can be switched off. */
 export type McpRegistryLevel = "account" | "machine" | "project";
@@ -206,18 +208,26 @@ export function useMcpRegistry(): McpRegistryApi {
       server.transport !== "stdio" && server.enabled && (only == null || server.name === only));
     if (!targets.length) return;
     const names = targets.map((server) => server.name);
+    const askedUrl = new Map(targets.map((server) => [server.name, server.url]));
     setChecking((current) => new Set([...current, ...names]));
     try {
       const result = await read({ servers: targets, force });
       if (!result.ok) return;
       setConnections((current) => {
         const next = new Map(current);
-        for (const entry of result.value.connections) next.set(entry.server, entry);
+        for (const entry of result.value.connections) {
+          // An answer for a URL the server no longer has (edited while it
+          // was checked) is not this server's.
+          const now = serversRef.current.find((server) => server.name === entry.server);
+          if (now && now.url !== askedUrl.get(entry.server)) continue;
+          next.set(entry.server, entry);
+        }
         return next;
       });
       if (result.value.repaired.length) void reloadRef.current();
-    } catch {
+    } catch (error) {
       // No answer is "not checked", which the page shows as checking, never as connected.
+      captureError(error, { fingerprint: ["mcp_registry", "connections"] });
     } finally {
       setChecking((current) => new Set([...current].filter((name) => !names.includes(name))));
     }
@@ -239,7 +249,9 @@ export function useMcpRegistry(): McpRegistryApi {
       if (next.phase === "ready") void loadConnections(next.servers, false);
     }
   }, [loadConnections, readAll]);
-  reloadRef.current = reload;
+  useEffect(() => {
+    reloadRef.current = reload;
+  }, [reload]);
 
   const recheck = useCallback(async (name?: string) => {
     await loadConnections(serversRef.current, true, name);
@@ -431,17 +443,14 @@ export function useMcpRegistry(): McpRegistryApi {
     return written;
   }), [mutate, projectRoot, writeServers]);
 
-  const signIn = useCallback(async (server: McpRegistryServer) => {
-    let cancelled = false;
-    const message = await mutate(async () => {
-      const registry = window.ade?.mcpRegistry;
-      if (!isAdeAvailable(registry)) return NO_BRIDGE;
-      const result = await registry.signIn({ server });
-      if (result.ok) return null;
-      cancelled = "cancelled" in result && result.cancelled === true;
-      return result.message;
+  const signIn = useCallback(async (server: McpRegistryServer): Promise<McpSignInOutcome> => {
+    // Read after `mutate`, which reloads the page once the browser comes back.
+    const answer: { outcome: McpSignInOutcome } = { outcome: { ok: true } };
+    await mutate(async () => {
+      answer.outcome = await signInToMcpServer(server);
+      return answer.outcome.ok ? null : answer.outcome.message;
     });
-    return message == null ? { ok: true as const } : { ok: false as const, cancelled, message };
+    return answer.outcome;
   }, [mutate]);
 
   const cancelSignIn = useCallback((name: string) => {
@@ -456,6 +465,44 @@ export function useMcpRegistry(): McpRegistryApi {
   }), [mutate]);
 
   return { ...view, connections, checking, recheck, reloading, reload, saveServer, removeServer, setLevel, setSecret, importFound, signIn, cancelSignIn, signOut };
+}
+
+export type McpSignInOutcome = { ok: true } | { ok: false; cancelled: boolean; message: string };
+
+/**
+ * DAEX's browser sign-in for one registry server, on this computer. For a
+ * surface without the settings hook (the chat's sign-in chip); the hook's
+ * `signIn` reloads the page after it.
+ */
+export async function signInToMcpServer(server: McpRegistryServer): Promise<McpSignInOutcome> {
+  const registry = window.ade?.mcpRegistry;
+  if (!isAdeAvailable(registry)) return { ok: false, cancelled: false, message: NO_BRIDGE };
+  try {
+    const result = await registry.signIn({ server });
+    if (result.ok) return { ok: true };
+    return { ok: false, cancelled: "cancelled" in result && result.cancelled === true, message: result.message };
+  } catch (error) {
+    captureError(error, { fingerprint: ["mcp_registry", "sign_in"] });
+    return { ok: false, cancelled: false, message: plainErrorText(error, `${BRAND.NAME} couldn't sign in to ${server.name}.`) };
+  }
+}
+
+/** Sign-in from a settings surface: which server waits on the browser, and the toast after. */
+export function useMcpSignIn(signIn: (server: McpRegistryServer) => Promise<McpSignInOutcome>) {
+  const [signingIn, setSigningIn] = useState<string | null>(null);
+  const run = useCallback(async (server: McpRegistryServer): Promise<boolean> => {
+    const name = server.label || server.name;
+    setSigningIn(server.name);
+    const result = await signIn(server);
+    setSigningIn((current) => (current === server.name ? null : current));
+    if (result.ok) {
+      showToast({ tone: "success", title: `Signed in to ${name}`, message: "New chats can use its tools, with every provider, on every computer." });
+    } else if (!result.cancelled) {
+      showToast({ tone: "error", title: `Could not sign in to ${name}`, message: result.message });
+    }
+    return result.ok;
+  }, [signIn]);
+  return { signingIn, signIn: run };
 }
 
 /** The secret values of one server this computer does not hold, as `field` + `name`. */

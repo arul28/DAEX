@@ -445,6 +445,11 @@ export function isMcpAuthHeaderName(name: string): boolean {
   return MCP_AUTH_HEADER_NAMES.has(lower) || MCP_AUTH_HEADER_NAME_PARTS.some((part) => lower.includes(part));
 }
 
+/** Does a server's header set sign it in (an `Authorization` token, an API key, a cookie)? */
+export function carriesMcpSignIn(headers: Readonly<Record<string, string>> | null | undefined): boolean {
+  return Object.keys(headers ?? {}).some(isMcpAuthHeaderName);
+}
+
 type McpRegistrySignInServer = Pick<McpRegistryServer, "name" | "transport" | "url" | "headerNames">;
 
 function mcpRegistrySignIn(

@@ -25,7 +25,7 @@
 import os from "node:os";
 import path from "node:path";
 
-import { sameMcpServerUrl } from "../../../shared/mcpRegistry";
+import { carriesMcpSignIn, sameMcpServerUrl } from "../../../shared/mcpRegistry";
 import { pathsEqual } from "../shared/pathCompare";
 import { isRecord, parseCodexMcpServers, readJson, readText } from "./mcpProviderConfigScan";
 import { serverLaunchEnv, withDirectLaunchEnv, type NpxDirectCommand, type NpxDirectLauncher } from "./npxDirectLaunch";
@@ -212,12 +212,20 @@ export type ClaudeUserServersArgs = {
   launchServers?: Readonly<Record<string, unknown>>;
 };
 
-/** The launch's remote server at this URL, if ADE gives the launch one. */
+/**
+ * The launch's remote server at this URL, if ADE gives the launch one that
+ * should stand in for the user's copy. A user copy that carries its own key
+ * (a token in its headers) is kept when ADE's carries no sign-in: swapping it
+ * would trade a working server for a signed-out one.
+ */
 function launchServerAt(args: ClaudeUserServersArgs, raw: unknown): ClaudeLaunchServer | null {
   if (!isRecord(raw) || (raw.type !== "http" && raw.type !== "sse") || typeof raw.url !== "string") return null;
+  const userHeaders = isRecord(raw.headers) ? raw.headers as Record<string, string> : null;
   for (const server of Object.values(args.launchServers ?? {})) {
     const launch = claudeLaunchServer(server);
-    if (launch && launch.type !== "stdio" && sameMcpServerUrl(launch.url, raw.url)) return launch;
+    if (!launch || launch.type === "stdio" || !sameMcpServerUrl(launch.url, raw.url)) continue;
+    if (carriesMcpSignIn(userHeaders) && !carriesMcpSignIn(launch.headers)) return null;
+    return launch;
   }
   return null;
 }

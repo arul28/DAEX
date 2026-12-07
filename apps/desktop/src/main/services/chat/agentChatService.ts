@@ -651,10 +651,13 @@ import { providerOwnMcpServerNames } from "../mcp/mcpProviderConfigScan";
 import {
   mcpRegistrySignInGap,
   mcpRegistryState,
+  carriesMcpSignIn,
   sameMcpServerUrl,
   type McpRegistryServer,
   type McpRegistryState,
 } from "../../../shared/mcpRegistry";
+import { noteMcpTurnedAway } from "../mcp/mcpTurnedAway";
+import { isMcpSignInFailure } from "../mcp/mcpSignInFailure";
 import { readCachedMcpRegistry } from "../mcp/mcpRegistryCache";
 import type { McpRegistryAuthLookup } from "../mcp/mcpRegistryService";
 import { createChatUserMcp } from "../mcp/chatUserMcp";
@@ -14391,6 +14394,13 @@ export function createAgentChatService(args: {
     targets: ReadonlyMap<string, string>;
     /** The ones ADE handed to the provider (not left to its own config): what a removal takes away on refresh. */
     passed: ReadonlySet<string>;
+    /**
+     * Other names the provider knows a registry server by: Claude runs a
+     * `~/.claude.json` server at the same URL under the user's own name
+     * (`producthunt` for the registry's `ProductHunt`), so its tools carry
+     * that name.
+     */
+    aliases?: ReadonlyMap<string, string>;
   }>();
 
   /**
@@ -14402,49 +14412,74 @@ export function createAgentChatService(args: {
   const mcpRegistryTarget = (server: CallerMcpServers[string]): string => JSON.stringify(
     server.type === "stdio"
       ? [server.type, server.command, server.args ?? []]
-      : [server.type, server.url, Object.keys(server.headers ?? {}).some((name) => name.toLowerCase() === "authorization")],
+      : [server.type, server.url, carriesMcpSignIn(server.headers)],
   );
 
   /**
    * Registry servers an agent in each chat was turned away from for want of a
    * sign-in (a tool call that came back 401 / "sign in again"), so the chat
-   * can offer DAEX's own Sign in rather than the agent's `/mcp`. A name stays
-   * until the server is passed with a sign-in.
+   * can offer DAEX's own Sign in rather than the agent's `/mcp`. Kept for the
+   * session; the chat status leaves out a name once its server is passed
+   * with a sign-in.
    */
   const mcpSignInHitsBySession = new Map<string, Set<string>>();
 
-  /**
-   * A failed MCP tool call to a registry server whose answer says the server
-   * wants a sign-in: a 401, `invalid_token`, Claude Code's "needs you to sign
-   * in again (run /mcp to re-authenticate)", or a server's own "connect your
-   * account". Only failures count, so a search result that mentions "sign in"
-   * is not one.
-   */
-  const MCP_SIGN_IN_RESULT = /\b401\b|unauthori[sz]ed|invalid_token|re-?authenticat|sign in again|needs? (?:you to )?sign[ -]?in|connect your [^.\n]{0,80} account|run \/mcp\b/i;
+  /** A failed tool call to a registry server that says the server wants a sign-in (`isMcpSignInFailure`). */
   const noteMcpSignInHit = (managed: ManagedChatSession, event: Extract<AgentChatEvent, { type: "tool_result" }>): void => {
     const launched = mcpRegistryLaunchedBySession.get(managed);
     if (!launched || !launched.targets.size) return;
-    const named = event.mcp?.server;
-    const server = named && launched.targets.has(named)
-      ? named
-      : [...launched.targets.keys()].find((name) => event.tool.startsWith(`mcp__${name}__`));
-    if (!server) return;
-    const result = event.result;
-    const failed = event.status === "failed"
-      || (Boolean(result) && typeof result === "object" && (result as { isError?: unknown }).isError === true);
-    if (!failed) return;
-    let text = "";
-    try {
-      text = typeof result === "string" ? result : JSON.stringify(result) ?? "";
-    } catch {
-      return;
-    }
-    if (!MCP_SIGN_IN_RESULT.test(text.slice(0, 8_000))) return;
+    const registryName = (name: string | undefined): string | undefined =>
+      name == null ? undefined : launched.targets.has(name) ? name : launched.aliases?.get(name);
+    const server = registryName(event.mcp?.server)
+      ?? [...launched.targets.keys(), ...(launched.aliases?.keys() ?? [])]
+        .filter((name) => event.tool.startsWith(`mcp__${name}__`))
+        .map(registryName)
+        .find(Boolean);
+    if (!server || !isMcpSignInFailure(event)) return;
     const hits = mcpSignInHitsBySession.get(managed.session.id) ?? new Set<string>();
     if (hits.has(server)) return;
     hits.add(server);
     mcpSignInHitsBySession.set(managed.session.id, hits);
     logger.info("agent_chat.mcp_sign_in_needed", { sessionId: managed.session.id, provider: managed.session.provider, server });
+    // Passed with no sign-in and turned away: Settings shows "Needs sign-in"
+    // for it on this computer until someone signs in.
+    const adeHome = args.machineAdeHome?.trim();
+    const target = launched.targets.get(server);
+    if (!adeHome || !target) return;
+    try {
+      const [type, url, signedIn] = JSON.parse(target) as [string, unknown, unknown];
+      if (type !== "stdio" && typeof url === "string" && signedIn !== true) noteMcpTurnedAway(adeHome, server, url);
+    } catch (error) {
+      logger.warn("agent_chat.mcp_turned_away_note_failed", { server, error: error instanceof Error ? error.message : String(error) });
+    }
+  };
+
+  /**
+   * Records the names Claude will know registry servers by after
+   * `chatUserMcp.applyClaude` merged in the user's own servers: an entry at
+   * a registry server's URL under another name is that server.
+   */
+  const noteMcpLaunchAliases = (managed: ManagedChatSession, servers: Readonly<Record<string, unknown>> | undefined): void => {
+    const launched = mcpRegistryLaunchedBySession.get(managed);
+    if (!launched || !servers) return;
+    const urls = new Map<string, string>();
+    for (const [name, target] of launched.targets) {
+      try {
+        const [type, url] = JSON.parse(target) as [string, unknown];
+        if (type !== "stdio" && typeof url === "string") urls.set(name, url);
+      } catch {
+        // Built by mcpRegistryTarget: always JSON.
+      }
+    }
+    const aliases = new Map<string, string>();
+    for (const [name, raw] of Object.entries(servers)) {
+      if (launched.targets.has(name)) continue;
+      const url = (raw as { url?: unknown } | null)?.url;
+      if (typeof url !== "string") continue;
+      const owner = [...urls].find(([, registryUrl]) => sameMcpServerUrl(registryUrl, url))?.[0];
+      if (owner) aliases.set(name, owner);
+    }
+    mcpRegistryLaunchedBySession.set(managed, { ...launched, aliases });
   };
 
   /**
@@ -14553,8 +14588,7 @@ export function createAgentChatService(args: {
       ...(registry?.withheld ?? []),
       ...[...(hits ?? [])].filter((name) => {
         const server = current[name];
-        return server && server.type !== "stdio"
-          && !Object.keys(server.headers ?? {}).some((header) => header.toLowerCase() === "authorization");
+        return server && server.type !== "stdio" && !carriesMcpSignIn(server.headers);
       }),
     ])].filter((name) => !callerOwns(name)).sort();
     const removed = [...launched.passed].filter((name) => !Object.hasOwn(current, name) && !callerOwns(name)).sort();
@@ -51463,7 +51497,9 @@ export function createAgentChatService(args: {
         emitChatEvent(managed, {
           type: "tool_result",
           tool: label,
-          result: failed ? item.error ?? "Failed" : item.result ?? "Completed",
+          // A failed call's own result says why (a server's "Authentication
+          // required" and its `mcp/www_authenticate` challenge).
+          result: failed ? item.error ?? item.result ?? "Failed" : item.result ?? "Completed",
           mcp,
           itemId,
           turnId,
@@ -56914,7 +56950,10 @@ export function createAgentChatService(args: {
     const options: ReturnType<typeof buildClaudeQueryOptions> = startsWarm
       ? { model: managed.session.model }
       : buildClaudeQueryOptions(managed, runtime);
-    if (!startsWarm) chatUserMcp.applyClaude(options);
+    if (!startsWarm) {
+      chatUserMcp.applyClaude(options);
+      noteMcpLaunchAliases(managed, options.mcpServers);
+    }
     if (runtime.forkFromSdkSessionId) {
       if (!runtime.sdkSessionId) {
         runtime.sdkSessionId = randomUUID();
@@ -57458,6 +57497,7 @@ export function createAgentChatService(args: {
     });
         const options = buildClaudeQueryOptions(managed, runtime);
         chatUserMcp.applyClaude(options);
+        noteMcpLaunchAliases(managed, options.mcpServers);
         if (runtime.forkFromSdkSessionId) {
           if (!runtime.sdkSessionId) {
             assignedSessionId = randomUUID();

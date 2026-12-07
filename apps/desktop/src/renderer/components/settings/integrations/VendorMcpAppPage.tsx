@@ -39,8 +39,8 @@ import { Banner } from "../../ui/notice";
 import { ModernRow, ModernRows, ModernSection } from "../primitives";
 import { SolidLogo } from "../providers/ProviderHero";
 import { mcpCatalogueBrand } from "../mcp/mcpCatalogueBrand";
-import type { McpRegistryApi, McpSecretValue } from "../mcp/useMcpRegistry";
-import { mcpServerStatus, mcpServerStatusLabel, mcpStatusWantsSignIn } from "../mcp/mcpServerStatus";
+import { useMcpSignIn, type McpRegistryApi, type McpSecretValue } from "../mcp/useMcpRegistry";
+import { mcpServerStatus, mcpServerStatusView, mcpStatusWantsSignIn } from "../mcp/mcpServerStatus";
 import type { IntegrationScopesState } from "./useIntegrationScopes";
 import {
   IntegrationAccountHeader,
@@ -65,7 +65,8 @@ function VendorAccountCard({
 }) {
   const [label, setLabel] = useState(server.label || (server.name === entry.id ? entry.name : server.name));
   const [busy, setBusy] = useState(false);
-  const [signingIn, setSigningIn] = useState(false);
+  const { signingIn: signingInName, signIn: signInWithToast } = useMcpSignIn(registry.signIn);
+  const signingIn = signingInName === server.name;
 
   useEffect(() => {
     setLabel(server.label || (server.name === entry.id ? entry.name : server.name));
@@ -73,7 +74,6 @@ function VendorAccountCard({
 
   const where = normalizeWhereScope(server.where ?? DEFAULT_WHERE_SCOPE);
   const projects = normalizeProjectsScope(server.projects ?? DEFAULT_PROJECTS_SCOPE);
-  const signIn = registry.check?.signIns.get(server.name) ?? null;
 
   // "Connected" only after a real handshake (`mcpServerStatus`); a command server is "On".
   const status = mcpServerStatus(server, registry);
@@ -82,13 +82,8 @@ function VendorAccountCard({
     if (!server.enabled) return { tone: "warn", text: "Turned off" };
     if (signingIn) return { tone: "checking", text: "Waiting for sign-in…" };
     if (isWeb) return { tone: "neutral", text: "On your computers" };
-    switch (status.kind) {
-      case "connected": return { tone: "ok", text: `Connected · ${status.toolCount} ${status.toolCount === 1 ? "tool" : "tools"}` };
-      case "checking": return { tone: "checking", text: "Checking…" };
-      case "on": return { tone: "neutral", text: "On" };
-      case "failed": return { tone: "warn", text: `Can't connect: ${status.reason}` };
-      default: return { tone: "warn", text: mcpServerStatusLabel(status) };
-    }
+    const view = mcpServerStatusView(status, { long: true });
+    return { tone: status.kind === "checking" ? "checking" : view.tone, text: view.label };
   }, [isWeb, server.enabled, signingIn, status]);
 
   const savePatch = async (patch: Partial<McpRegistryServer>, notifyScope = false) => {
@@ -118,15 +113,7 @@ function VendorAccountCard({
   };
 
   const handleSignIn = async () => {
-    setSigningIn(true);
-    try {
-      const res = await registry.signIn(server);
-      if (!res.ok && !res.cancelled) {
-        showToast({ tone: "error", title: `${entry.name} sign-in failed`, message: res.message });
-      }
-    } finally {
-      setSigningIn(false);
-    }
+    await signInWithToast(server);
   };
 
   const handleDisconnect = async () => {
@@ -161,7 +148,7 @@ function VendorAccountCard({
         statusHint={server.name !== entry.id ? server.name : null}
         actions={(
           <>
-            {!isWeb && server.enabled && (wantsSignIn || signIn?.state === "needed") ? (
+            {!isWeb && server.enabled && wantsSignIn ? (
               <Button
                 size="sm"
                 variant="outline"
