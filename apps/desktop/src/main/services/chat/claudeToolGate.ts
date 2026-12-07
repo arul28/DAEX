@@ -388,28 +388,50 @@ export function claudeAllowRulesCoverTool(rules: readonly unknown[], toolName: s
   });
 }
 
+/** How long the hook waits for the settings files before it asks anyway. */
+export const CLAUDE_ALLOW_RULES_READ_TIMEOUT_MS = 2_000;
+
 /**
- * The `permissions.allow` rules of the setting layers a DAEX lane chat loads
- * (`settingSources: ["user", "project", "local"]`): the Claude config dir's
- * `settings.json`, then the working folder's `.claude/settings.json` and
- * `.claude/settings.local.json`. A missing or unreadable file adds nothing.
+ * The `permissions.allow` rules of the setting layers the chat loads (its
+ * `settingSources`): `user` is the Claude config dir's `settings.json`,
+ * `project` and `local` the working folder's `.claude/settings.json` and
+ * `.claude/settings.local.json` (the CLI reads no ancestor folder's, measured
+ * on 2.1.332). A layer the chat does not load is not read, so its rules cannot
+ * skip a card. A missing or malformed file adds nothing.
+ *
+ * Asynchronous and bounded: a stalled drive must not hold the brain, and a
+ * read that has not answered in time counts as no rules, which shows the card.
  */
-export function readClaudeAllowRules(args: { configDir?: string | null; cwd: string }): string[] {
+export async function readClaudeAllowRules(args: {
+  configDir?: string | null;
+  cwd: string;
+  settingSources: readonly string[];
+}): Promise<string[]> {
   const configDir = args.configDir?.trim() || path.join(os.homedir(), ".claude");
-  const files = [
-    path.join(configDir, "settings.json"),
-    path.join(args.cwd, ".claude", "settings.json"),
-    path.join(args.cwd, ".claude", "settings.local.json"),
-  ];
-  const rules: string[] = [];
-  for (const file of files) {
+  const layerFiles: Record<string, string> = {
+    user: path.join(configDir, "settings.json"),
+    project: path.join(args.cwd, ".claude", "settings.json"),
+    local: path.join(args.cwd, ".claude", "settings.local.json"),
+  };
+  const files = args.settingSources.map((source) => layerFiles[source]).filter((file): file is string => Boolean(file));
+  const readRules = async (file: string): Promise<string[]> => {
     try {
-      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { permissions?: { allow?: unknown } } | null;
+      const parsed = JSON.parse(await fs.promises.readFile(file, "utf8")) as { permissions?: { allow?: unknown } } | null;
       const allow = parsed?.permissions?.allow;
-      if (Array.isArray(allow)) rules.push(...allow.filter((rule): rule is string => typeof rule === "string"));
+      return Array.isArray(allow) ? allow.filter((rule): rule is string => typeof rule === "string") : [];
     } catch {
       // Missing or malformed: Claude itself would load no rules from it.
+      return [];
     }
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), CLAUDE_ALLOW_RULES_READ_TIMEOUT_MS);
+  });
+  try {
+    const layers = await Promise.race([Promise.all(files.map(readRules)), timedOut]);
+    return layers ? layers.flat() : [];
+  } finally {
+    clearTimeout(timer);
   }
-  return rules;
 }

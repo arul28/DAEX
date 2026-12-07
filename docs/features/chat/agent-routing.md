@@ -326,11 +326,13 @@ bypassPermissions`; `auto` uses the SDK's automatic gate. Changes mid-session vi
   allowlist, and not a shell, file edit or MCP tool (the CLI already routes
   those through its own check). A hook's "ask" outranks the person's allow
   rules in the CLI, so the hook first reads the `permissions.allow` rules of
-  the layers the chat loads (`readClaudeAllowRules`: the Claude config dir's
-  `settings.json`, the lane's `.claude/settings.json` and
-  `.claude/settings.local.json`) and lets a bare-name or `Name(*)` rule run
-  the tool. Managed (enterprise) settings are not read, so their allow rules
-  still get a card.
+  the layers the chat's `settingSources` load (`readClaudeAllowRules`: `user`
+  is the Claude config dir's `settings.json`, `project` and `local` the working
+  folder's `.claude/settings.json` and `.claude/settings.local.json`; the CLI
+  reads no ancestor folder's) and lets a bare-name or `Name(*)` rule run the
+  tool. The read is asynchronous and gives up after 2 s, which shows the card.
+  Managed (enterprise) settings are not read, so their allow rules still get a
+  card.
 - **Allow for this chat** remembers a shell call by its exact command
   (`toolSessionApprovalKey`, `sessionApprovalGrants.ts`) and passes Claude no
   suggested rule for it (that rule can be a whole prefix); any other tool is

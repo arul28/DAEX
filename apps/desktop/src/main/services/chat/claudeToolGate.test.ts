@@ -226,7 +226,7 @@ describe("claude allow rules", () => {
     expect(claudeAllowRulesCoverTool(["Push", "PushNotificationX", 42], "PushNotification")).toBe(false);
   });
 
-  it("reads the user, project and local layers and skips a malformed file", () => {
+  it("reads only the layers the chat loads, and skips a malformed file", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "daex-claude-rules-"));
     try {
       const configDir = path.join(root, "config");
@@ -236,7 +236,10 @@ describe("claude allow rules", () => {
       fs.writeFileSync(path.join(configDir, "settings.json"), JSON.stringify({ permissions: { allow: ["CronCreate"] } }));
       fs.writeFileSync(path.join(cwd, ".claude", "settings.json"), "{ not json");
       fs.writeFileSync(path.join(cwd, ".claude", "settings.local.json"), JSON.stringify({ permissions: { allow: ["Monitor", 7] } }));
-      expect(readClaudeAllowRules({ configDir, cwd })).toEqual(["CronCreate", "Monitor"]);
+      expect(await readClaudeAllowRules({ configDir, cwd, settingSources: ["user", "project", "local"] }))
+        .toEqual(["CronCreate", "Monitor"]);
+      // A chat that loads only the user layer: a project rule must not skip its card.
+      expect(await readClaudeAllowRules({ configDir, cwd, settingSources: ["user"] })).toEqual(["CronCreate"]);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

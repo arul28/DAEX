@@ -55996,7 +55996,7 @@ export function createAgentChatService(args: {
   const buildAdeClaudeHooks = (
     managed: ManagedChatSession,
     runtime: ClaudeRuntime,
-    claudeSettingsLocation: () => { configDir?: string | null; cwd: string },
+    claudeSettingsLocation: () => { configDir?: string | null; cwd: string; settingSources: readonly string[] },
   ): NonNullable<ClaudeSDKOptions["hooks"]> => ({
     // A side chat refuses edits, subagents and MCP tools even when the user's
     // allow rules would run them without asking (`canUseTool` never sees
@@ -56050,7 +56050,7 @@ export function createAgentChatService(args: {
               ? input.permission_mode
               : managed.session.claudePermissionMode ?? "default";
             if (!claudeToolNeedsHostAsk(input.tool_name, mode)) return { continue: true };
-            if (claudeAllowRulesCoverTool(readClaudeAllowRules(claudeSettingsLocation()), input.tool_name)) {
+            if (claudeAllowRulesCoverTool(await readClaudeAllowRules(claudeSettingsLocation()), input.tool_name)) {
               return { continue: true };
             }
             return {
@@ -57109,6 +57109,7 @@ export function createAgentChatService(args: {
       opts.hooks = buildAdeClaudeHooks(managed, runtime, () => ({
         configDir: (opts.env as Record<string, string | undefined> | undefined)?.CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR,
         cwd: opts.cwd ?? managed.laneWorktreePath,
+        settingSources: opts.settingSources ?? [],
       }));
 
       // Tool search is left to the pinned CLI's default, for every session,
