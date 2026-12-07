@@ -529,6 +529,40 @@ describe("createAgentChatService", () => {
       )).toBe(true);
     });
 
+    it("sends a message an automatic compaction staged into the turn once the compaction ends", async () => {
+      // Codex refuses turn/steer while it compacts, so a message meant for the
+      // running turn (a child's report, another agent's note) went on Codex's
+      // queue and waited for the whole turn to end. A CTO never queues, so its
+      // reports read "Queued" for as long as that turn ran.
+      const { service, session } = await setupQueuedCodexTurn();
+      const { steerId: inlineId } = await service.steer({ sessionId: session.id, text: "child finished", dispatchMode: "inline" });
+      const { steerId: afterTurnId } = await service.steer({ sessionId: session.id, text: "after the turn" });
+      mockState.codexResponseOverrides.set("thread/queue/list", {
+        data: [
+          { id: "sub-inline", clientUserMessageId: inlineId, input: [{ type: "text", text: "child finished" }] },
+          { id: "sub-after", clientUserMessageId: afterTurnId, input: [{ type: "text", text: "after the turn" }] },
+        ],
+        nextCursor: null,
+      });
+      const steers = () => mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/steer");
+      expect(steers()).toHaveLength(0);
+
+      mockState.emitCodexPayload({
+        jsonrpc: "2.0",
+        method: "item/completed",
+        params: { turnId: "turn-1", item: { id: "compact-1", type: "contextCompaction" } },
+      });
+
+      await vi.waitFor(() => {
+        expect(steers().map((payload) => (payload.params as { clientUserMessageId?: string }).clientUserMessageId)).toEqual([inlineId]);
+      });
+      const deleted = mockState.codexRequestPayloads
+        .filter((payload) => payload.method === "thread/queue/delete")
+        .map((payload) => (payload.params as { queuedSubmissionId?: string }).queuedSubmissionId);
+      // "Send after turn" keeps its place on Codex's queue.
+      expect(deleted).toEqual(["sub-inline"]);
+    });
+
     it("runs the turn Codex starts from its own queue as the queued message's turn", async () => {
       // Codex 0.172 starts a queued submission itself when the running turn
       // ends; DAEX sends no turn/start, and the turn names its message only in
