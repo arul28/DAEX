@@ -1041,6 +1041,45 @@ describe("createAgentChatService", () => {
         });
       });
 
+      it("keeps the pending auto-resume armed through a PR watch wake", async () => {
+        const scheduledWork = createScheduledWorkDb();
+        const { service } = createService({ db: scheduledWork.db });
+        const session = await service.createSession({
+          laneId: "lane-1",
+          provider: "codex",
+          model: "gpt-5.4",
+        });
+
+        await failTurnAtUsageLimit(
+          service,
+          session.id,
+          "turn-limit-pr-wake",
+          new Date(Date.now() + 30 * 60_000).toISOString(),
+        );
+        await vi.waitFor(async () => {
+          expect(await service.listScheduledWork({ sessionId: session.id })).toHaveLength(1);
+          expect((await service.getSessionSummary(session.id))?.usageLimitResume ?? null).not.toBeNull();
+        });
+
+        // A wake starts a turn, but it is not the person taking over the chat.
+        // A cancel clears the published resume state synchronously, so it would
+        // already show once the send returns.
+        const turnStartsBefore = codexTurnStarts();
+        await service.sendMessage({
+          sessionId: session.id,
+          text: "CI finished on PR #12.",
+          metadata: {
+            prWatchWake: { watchId: "watch-1", prId: "pr-12", githubPrNumber: 12, mode: "watch", card: { title: "CI finished" } },
+          },
+        } as any);
+        await waitForNextCodexTurnStart(turnStartsBefore);
+
+        expect((await service.getSessionSummary(session.id))?.usageLimitResume ?? null).not.toBeNull();
+        expect(await service.listScheduledWork({ sessionId: session.id })).toEqual([
+          expect.objectContaining({ id: `auto-resume:${session.id}`, status: "scheduled" }),
+        ]);
+      });
+
       it("leaves user-created scheduled work untouched when it cancels an auto-resume", async () => {
         const scheduledWork = createScheduledWorkDb();
         const { service } = createService({ db: scheduledWork.db });

@@ -1197,7 +1197,7 @@ export function PrChecksTab({
             <div className="flex flex-col">
               {graph.externalChecks.map((check, index) => (
                 <CheckRow
-                  key={check.name}
+                  key={check.id ?? `${check.name}:${index}`}
                   name={check.name}
                   label={check.name}
                   state={pipelineStateOf(check)}

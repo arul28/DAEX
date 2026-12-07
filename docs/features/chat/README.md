@@ -252,6 +252,10 @@ files are listed in the provider docs; renderer chat files in
 - Painting uses the CSS Custom Highlight API (`ade-find`, `ade-find-active`),
   never touching reply DOM. Closed, it costs nothing.
 - ⌘K offers `Find "…" in this chat`.
+- In every find bar (chat, diff, browser page) Enter / Shift+Enter and ⌘G /
+  ⇧⌘G (Ctrl on Windows and Linux) step matches. The chords are `find.next` and
+  `find.prev` in `shared/keybindings.ts`, rebindable under Settings › Keyboard
+  (scope "Find bar").
 - Clear timer/frame handles on unmount, not just cancel them.
 
 ## Built-in browser

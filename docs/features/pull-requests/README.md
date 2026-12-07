@@ -194,6 +194,7 @@ CI pass → all CI skipped → only non-CI or `blocked` → nothing.
 - `CI_PENDING_GRACE_MS` (5 min) holds `pending` after a push, clocked from the earliest check start (else the PR's `updated_at`).
 - `checks_reason` and `checks_missing_required` columns on `pull_requests` (a CRR table; ALTERs go through `crrAwareDb`). On `PrSummary`, absent means "keep", null means "clear".
 - Webhooks only say which PR changed; `computeStatus` re-derives, as the poll does. A failed checks fetch keeps the previous rollup instead of storing a false `not_run`.
+- Before any verdict, `reduceCheckRunRows` (`prService.ts`) keeps one check run per app, workflow and name: the newest. Without the head's workflow runs the check suite stands in for the workflow, so two workflows that each have a `test` job stay two rows and an older red one cannot hide behind a newer green one. A failing verdict over same-named rows from different suites reads the head's workflow runs once, so a newer run of the same workflow still replaces the older.
 
 ## IPC surface
 

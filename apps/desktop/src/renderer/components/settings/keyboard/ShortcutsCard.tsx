@@ -46,6 +46,7 @@ const SCOPE_ORDER: ReadonlyArray<{ scope: Scope; label: string; hint: string }> 
   { scope: "work", label: "Work", hint: "While the Work page is showing." },
   { scope: "chat", label: "Prompt box", hint: "The chat you last worked in, wherever it is." },
   { scope: "terminal", label: "Terminal", hint: "While the caret is in the terminal tool." },
+  { scope: "find", label: "Find bar", hint: "While the caret is in a find bar." },
   { scope: "lanes", label: "Lanes", hint: "While Lanes is showing and you are not typing." },
   { scope: "home", label: "Home", hint: "While Home is showing." },
   { scope: "files", label: "Files", hint: "While Files is showing." },

@@ -305,6 +305,7 @@ import { PaneTooltip } from "../ui/PaneTooltip";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { ViewportOverlayPortal } from "../ui/ViewportOverlayHost";
 import { VoiceDictationButton } from "./VoiceDictationButton";
+import { globalVoiceRecorder } from "../../services/globalVoiceRecorder";
 import { CodexVoiceBar, CodexVoiceButton, useCodexVoice } from "./CodexVoice";
 import { useProviderAuthStatus } from "../shared/ModelPicker/useProviderAuthStatus";
 import { ProviderLogo, DevinLogo } from "../shared/ProviderLogos";
@@ -7763,10 +7764,30 @@ function AgentChatComposerImpl({
     if (event.key !== "Enter" || event.shiftKey) return;
     // Enter that confirms an IME candidate is part of typing, not a send.
     if (imeComposingRef.current) return;
+    // Voice input is transcribed only when it finishes, so a send while it
+    // records would go out without the words just spoken. Enter there finishes
+    // the recording into this box and sends nothing, whatever the send key; a
+    // second Enter sends.
+    const dictationPhase = rootAppStoreApi.getState().dictationPhase;
+    if (dictationPhase === "recording" && !event.altKey && !event.repeat) {
+      event.preventDefault();
+      registerAsDictationTarget();
+      void globalVoiceRecorder.finish();
+      return;
+    }
     const commandEnter = commandModified;
     const shouldSend = sendOnEnter ? !commandEnter : commandEnter;
     if (!shouldSend) return;
     event.preventDefault();
+    // Still transcribing: the send waits for the transcript to land.
+    if (dictationPhase === "transcribing") {
+      sendAfterDictationRef.current = true;
+      return;
+    }
+    sendFromEnter();
+  };
+
+  const sendFromEnter = () => {
     // During a Claude or Cursor turn, Enter follows the delivery mode selected
     // from the split send button. Other providers keep queue-on-Enter.
     if (turnActive && activeTurnSendMenuEnabled) {
@@ -8636,6 +8657,22 @@ function AgentChatComposerImpl({
     if (draftInlineSteerHandler) draftInlineSteerHandler();
     else submitComposerDraft();
   }, [draftInlineSteerHandler, effectiveActiveTurnSendMode, onSendSteerInterrupt, submitComposerDraft]);
+
+  // An Enter pressed while voice input was still transcribing sends once the
+  // transcript is in the box: the recorder inserts it and goes idle in the same
+  // tick, so the render that sees `idle` already holds the new draft. A failed
+  // or empty transcription sends nothing; the person sees why and decides.
+  const sendAfterDictationRef = useRef(false);
+  const dictationPhaseNow = useRootAppStore((state) => state.dictationPhase);
+  const sendFromEnterLatest = useLatestCallback(sendFromEnter);
+  useEffect(() => globalVoiceRecorder.onError(() => {
+    sendAfterDictationRef.current = false;
+  }), []);
+  useEffect(() => {
+    if (dictationPhaseNow !== "idle" || !sendAfterDictationRef.current) return;
+    sendAfterDictationRef.current = false;
+    sendFromEnterLatest();
+  }, [dictationPhaseNow, sendFromEnterLatest]);
 
   /**
    * The request behind `askQuestionActive`, narrowed for the card. There is

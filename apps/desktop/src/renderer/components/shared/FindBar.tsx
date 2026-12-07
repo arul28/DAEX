@@ -11,6 +11,27 @@ import type { MutableRefObject } from "react";
 import { CaretDown, CaretUp, MagnifyingGlass, X } from "@phosphor-icons/react";
 import { cn } from "../ui/cn";
 import { isImeComposing } from "../../lib/imeComposition";
+import { bindingChipLabel, eventMatchesBinding, getEffectiveBinding } from "../../lib/keybindings";
+import { KEYBINDING_DEFINITIONS } from "../../../shared/keybindings";
+import type { KeybindingsSnapshot } from "../../../shared/types";
+import { useRootAppStore } from "../../state/appStore";
+
+function findBinding(snapshot: KeybindingsSnapshot | null, id: "find.next" | "find.prev"): string {
+  const fallback = KEYBINDING_DEFINITIONS.find((definition) => definition.id === id)?.defaultBinding ?? "";
+  return getEffectiveBinding(snapshot, id, fallback);
+}
+
+/** 1 / -1 when `event` is the find bar's next / previous match shortcut (⌘G / ⇧⌘G by default). */
+function findStepFromShortcut(event: KeyboardEvent, snapshot: KeybindingsSnapshot | null): 1 | -1 | null {
+  if (eventMatchesBinding(event, findBinding(snapshot, "find.next"))) return 1;
+  if (eventMatchesBinding(event, findBinding(snapshot, "find.prev"))) return -1;
+  return null;
+}
+
+function stepTitle(label: string, enterKeys: string, binding: string): string {
+  const chip = bindingChipLabel(binding);
+  return `${label} (${enterKeys}${chip ? ` or ${chip}` : ""})`;
+}
 
 type FindFieldProps = {
   inputRef: MutableRefObject<HTMLInputElement | null>;
@@ -43,6 +64,7 @@ export function FindField({
   inputClassName,
   buttonClassName,
 }: FindFieldProps) {
+  const keybindings = useRootAppStore((state) => state.keybindings);
   return (
     <>
       <MagnifyingGlass size={13} className="shrink-0 text-muted-fg/55" aria-hidden />
@@ -60,9 +82,17 @@ export function FindField({
           onClose();
         }}
         onKeyDown={(event) => {
-          if (event.key !== "Enter" || isImeComposing(event)) return;
+          if (isImeComposing(event)) return;
+          if (event.key === "Enter") {
+            event.preventDefault();
+            onStep(event.shiftKey ? -1 : 1);
+            return;
+          }
+          const step = findStepFromShortcut(event.nativeEvent, keybindings);
+          if (step === null) return;
           event.preventDefault();
-          onStep(event.shiftKey ? -1 : 1);
+          event.stopPropagation();
+          if (canStep) onStep(step);
         }}
         placeholder={placeholder}
         aria-label={placeholder}
@@ -84,10 +114,10 @@ export function FindField({
       >
         {status}
       </span>
-      <button type="button" onClick={() => onStep(-1)} disabled={!canStep} title="Previous match (⇧↵)" aria-label="Previous match" className={buttonClassName}>
+      <button type="button" onClick={() => onStep(-1)} disabled={!canStep} title={stepTitle("Previous match", "⇧↵", findBinding(keybindings, "find.prev"))} aria-label="Previous match" className={buttonClassName}>
         <CaretUp size={12} />
       </button>
-      <button type="button" onClick={() => onStep(1)} disabled={!canStep} title="Next match (↵)" aria-label="Next match" className={buttonClassName}>
+      <button type="button" onClick={() => onStep(1)} disabled={!canStep} title={stepTitle("Next match", "↵", findBinding(keybindings, "find.next"))} aria-label="Next match" className={buttonClassName}>
         <CaretDown size={12} />
       </button>
       <button type="button" onClick={onClose} title="Close (Esc)" aria-label="Close find bar" className={buttonClassName}>

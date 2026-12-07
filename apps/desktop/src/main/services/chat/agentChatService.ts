@@ -57064,7 +57064,10 @@ export function createAgentChatService(args: {
     // awaited its own cancel (a second one moves the epoch its failure path
     // needs to undo the swap).
     if (!metadata?.scheduledWake) {
-      if (metadata?.usageLimitResume !== "manual") {
+      // Only the person's own message cancels the armed usage-limit resume. A
+      // PR or terminal watch wake, a subagent report, a relay or a CTO message
+      // starts a turn too, but it is not the person taking over the chat.
+      if (isPersonAuthoredUserMessage(metadata)) {
         void autoResume.cancelForSession(sessionId, "user_message");
       }
       // Typing into a chat also cancels a pending update resume, even when the
@@ -74782,14 +74785,18 @@ export function createAgentChatService(args: {
     // here and so can no longer walk past the sweep. A message that was refused
     // upstream never gets here, so it leaves the resume armed.
     //
-    // Two senders are exempt. A scheduled wake must not cancel itself — it IS
-    // the fired resume. And Resume now already cancelled the row and waited for
-    // it: sweeping again here moves the cancel epoch it captured before
-    // dispatching, which would make its own failure path (restore the streak,
-    // re-arm the row, republish the state) read as "someone newer took over"
-    // and leave the chat with a live limit, no state and no schedule.
+    // Only the person's own message cancels it (`isPersonAuthoredUserMessage`).
+    // A PR or terminal watch wake, a subagent report, a relay or a CTO message
+    // starts a turn too, but none is the person taking over the chat, so the
+    // resume stays armed. Two of those exemptions are load-bearing. A scheduled
+    // wake must not cancel itself — it IS the fired resume. And Resume now
+    // already cancelled the row and waited for it: sweeping again here moves
+    // the cancel epoch it captured before dispatching, which would make its own
+    // failure path (restore the streak, re-arm the row, republish the state)
+    // read as "someone newer took over" and leave the chat with a live limit,
+    // no state and no schedule.
     if (!metadata?.scheduledWake) {
-      if (metadata?.usageLimitResume !== "manual") {
+      if (isPersonAuthoredUserMessage(metadata)) {
         void autoResume.cancelForSession(sessionId, "user_message");
       }
       // Typing into a chat also cancels a pending update resume, even when the
