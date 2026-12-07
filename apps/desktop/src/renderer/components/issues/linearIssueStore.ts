@@ -83,6 +83,13 @@ export function loadLinearIssue(
   );
 }
 
+/** Holds an issue Linear just created, so opening it shows it at once. */
+export function noteLinearIssueCreated(projectRoot: string | null | undefined, issue: NormalizedLinearIssue): void {
+  for (const id of [issue.identifier, issue.id]) {
+    issues.write(entryKey(projectRoot, id), { status: "ready", issue, error: null, fetchedAt: Date.now() });
+  }
+}
+
 /** The cached copy only, for hover cards that must not cause a request. */
 export function peekLinearIssue(projectRoot: string | null | undefined, identifier: string): NormalizedLinearIssue | null {
   return issues.peek(entryKey(projectRoot, identifier));
@@ -200,6 +207,17 @@ function loadCatalog(projectRoot: string | null, pin: OpenProjectBinding): Promi
     });
   catalogs.set(key, { data: current?.data ?? null, fetchedAt: current?.fetchedAt ?? 0, promise });
   return promise;
+}
+
+/** Holds a catalog another view read through `pin`, so the create form opens with it. */
+export function noteLinearPickerCatalog(
+  projectRoot: string | null,
+  pin: OpenProjectBinding,
+  data: CtoGetLinearIssuePickerDataResult,
+): void {
+  const key = catalogKey(projectRoot, pin);
+  catalogs.set(key, { data, fetchedAt: Date.now(), promise: catalogs.get(key)?.promise ?? null });
+  notify();
 }
 
 export function useLinearPickerCatalog(): CtoGetLinearIssuePickerDataResult | null {

@@ -11,6 +11,8 @@ import type {
   OpenProjectBinding,
 } from "../../../../shared/types";
 import { isClosedLinearStateType, LINEAR_STATE_TYPE_ORDER } from "../../../../shared/linearIssueNormalize";
+import { subscribeIssueCreated } from "../../../lib/issueCreateRequests";
+import { deleteAccountOwnedKeys, registerAccountOwnedCache } from "../../../state/accountOwnedCaches";
 import {
   LINEAR_SCOPE_ACTIVE_CYCLE,
   LINEAR_SCOPE_ALL,
@@ -102,6 +104,59 @@ export function cachedLinearBrowserIssues(): NormalizedLinearIssue[] {
   return [...byId.values()];
 }
 
+/**
+ * Issues made in this window, newest last, with the reader copy that made them
+ * (its Linear workspace), so a read that began before one still shows it.
+ */
+const createdIssues: Array<{ seq: number; issue: NormalizedLinearIssue; readerKey: string | null }> = [];
+let createdSeq = 0;
+/** The create sequence each list read began at. */
+const readStartSeq = new WeakMap<Promise<CtoSearchLinearIssuesResult>, number>();
+const MAX_CREATED_KEPT = 20;
+
+/** `result` with `issues` added where they surely belong (a first page, a sure match). */
+function withCreatedIssues(
+  result: CtoSearchLinearIssuesResult,
+  args: CtoSearchLinearIssuesArgs,
+  viewerId: string | null,
+  issues: NormalizedLinearIssue[],
+): CtoSearchLinearIssuesResult {
+  if (args.after) return result;
+  const added = issues.filter((issue) => !result.issues.some((listed) => listed.id === issue.id)
+    && issueMatchesSearch(issue, args, viewerId) === true);
+  if (added.length === 0) return result;
+  return {
+    ...result,
+    issues: [...added.reverse(), ...result.issues],
+    totalCount: result.totalCount == null ? result.totalCount : result.totalCount + added.length,
+  };
+}
+
+// A new issue may belong in any list read before it: a first page of the same
+// reader (the same Linear workspace) that it surely belongs in holds it at
+// once, so a list painted from the cache never drops it until Linear answers.
+// Every list is read again the next time it shows.
+subscribeIssueCreated((event) => {
+  if (event.provider !== "linear") return;
+  const { issue } = event;
+  const readerKey = event.readerKey ?? null;
+  createdSeq += 1;
+  createdIssues.push({ seq: createdSeq, issue, readerKey });
+  if (createdIssues.length > MAX_CREATED_KEPT) createdIssues.shift();
+  for (const [cacheKey, entry] of linearIssueBrowserCache) {
+    const sameReader = readerKey != null && readerKeyOfCacheKey(cacheKey) === readerKey;
+    const viewerId = entry.quickView?.viewer?.id ?? null;
+    for (const [key, search] of entry.searches) {
+      search.fetchedAt = 0;
+      // The cache key is the search's own args (`searchCacheKey`).
+      if (sameReader && search.result) {
+        search.result = withCreatedIssues(search.result, JSON.parse(key) as CtoSearchLinearIssuesArgs, viewerId, [issue]);
+      }
+    }
+    entry.counts.clear();
+  }
+});
+
 const ctoCacheScopes = new WeakMap<object, number>();
 let nextCtoCacheScope = 1;
 
@@ -122,6 +177,18 @@ export function browserCacheKey(projectRoot: string | null | undefined, readerKe
   const cto = typeof window === "undefined" ? null : window.ade?.cto;
   return `${root}::reader:${readerKey ?? "none"}::cto:${getCtoCacheScope(cto)}`;
 }
+
+/** The reader machine's pin key inside a `browserCacheKey`. */
+export function readerKeyOfCacheKey(cacheKey: string): string | null {
+  const match = /::reader:(.*)::cto:[^:]*$/.exec(cacheKey);
+  return match?.[1] && match[1] !== "none" ? match[1] : null;
+}
+
+// Reads through another machine's copy belong to the signed-in account. A read
+// in flight keeps writing to its dropped entry, which nothing shows again.
+registerAccountOwnedCache("linear browser: lists", () => {
+  deleteAccountOwnedKeys(linearIssueBrowserCache, readerKeyOfCacheKey);
+});
 
 export function emptyCatalog(): CtoGetLinearIssuePickerDataResult {
   return { projects: [], users: [], states: [], labels: [] };
@@ -247,6 +314,94 @@ export function rememberSearchResult(
 ): void {
   entry.searches.set(key, { result, fetchedAt: Date.now(), promise: null });
   trimMap(entry.searches, LINEAR_BROWSER_CACHE_MAX_SEARCHES);
+}
+
+/**
+ * Reads one page into the cache. A read of the same page already in flight is
+ * shared, so a prefetch and the open that follows it send one request.
+ */
+export function readSearchPage(
+  entry: LinearIssueBrowserCacheEntry,
+  args: CtoSearchLinearIssuesArgs,
+  pin: OpenProjectBinding,
+): Promise<CtoSearchLinearIssuesResult> {
+  const key = searchCacheKey(args);
+  const cached = entry.searches.get(key);
+  // A read that began before an issue was made answers from before it, so a
+  // caller after the create starts its own read instead of joining that one.
+  if (cached?.promise && readStartSeq.get(cached.promise) === createdSeq) return cached.promise;
+  const seqAtStart = createdSeq;
+  const promise: Promise<CtoSearchLinearIssuesResult> = window.ade.cto!.searchLinearIssues(args, pin).then(
+    (answer) => {
+      // Linear may have answered from before an issue this reader made
+      // meanwhile: show the issue, and read the list again the next time.
+      const created = createdIssues
+        .filter((item) => item.seq > seqAtStart && item.readerKey === pin.key)
+        .map((item) => item.issue);
+      const result = created.length > 0 ? withCreatedIssues(answer, args, entry.quickView?.viewer?.id ?? null, created) : answer;
+      // A newer read of the same page owns the cache entry now.
+      if (entry.searches.get(key)?.promise === promise) {
+        rememberSearchResult(entry, key, result);
+        const stored = entry.searches.get(key);
+        if (stored && createdSeq !== seqAtStart) stored.fetchedAt = 0;
+      }
+      return result;
+    },
+    (error: unknown) => {
+      // Only the read ends: what changed meanwhile (an issue made, a stale mark) stays.
+      const latest = entry.searches.get(key);
+      if (latest?.promise === promise) entry.searches.set(key, { ...latest, promise: null });
+      throw error;
+    },
+  );
+  readStartSeq.set(promise, seqAtStart);
+  entry.searches.set(key, { result: cached?.result ?? null, fetchedAt: cached?.fetchedAt ?? 0, promise });
+  return promise;
+}
+
+/**
+ * Whether an issue belongs in a search, or null when only Linear can say (a
+ * text query, a custom view, a label, an initiative, the active cycle).
+ */
+export function issueMatchesSearch(
+  issue: NormalizedLinearIssue,
+  args: CtoSearchLinearIssuesArgs,
+  viewerId: string | null,
+): boolean | null {
+  if (args.query || args.customViewId || args.labelId || args.initiativeId || args.activeCycle) return null;
+  // Filters the browser never sends today; only Linear can match them.
+  if (args.teamKey || args.projectSlug || args.stateIds?.length) return null;
+  if (args.assignedToViewer && !viewerId) return null;
+  const assigneeId = args.assigneeId || (args.assignedToViewer ? viewerId : null);
+  return !issue.archivedAt
+    && (!args.stateTypes?.length || args.stateTypes.includes(issue.stateType))
+    && (!args.projectId || issue.projectId === args.projectId)
+    && (!args.cycleId || issue.cycleId === args.cycleId)
+    && (!assigneeId || issue.assigneeId === assigneeId)
+    && (args.priority == null || issue.priority === args.priority);
+}
+
+/**
+ * The issues already read that belong in a search, to show while Linear
+ * answers; null when only Linear can say. `current` (the list on screen, with
+ * this window's edits) wins over the cached copies.
+ */
+export function knownIssuesForSearch(
+  entry: LinearIssueBrowserCacheEntry,
+  args: CtoSearchLinearIssuesArgs,
+  current: NormalizedLinearIssue[],
+): NormalizedLinearIssue[] | null {
+  const viewerId = entry.quickView?.viewer?.id ?? null;
+  const pool = new Map<string, NormalizedLinearIssue>();
+  for (const search of entry.searches.values()) for (const issue of search.result?.issues ?? []) pool.set(issue.id, issue);
+  for (const issue of current) pool.set(issue.id, issue);
+  const known: NormalizedLinearIssue[] = [];
+  for (const issue of pool.values()) {
+    const matches = issueMatchesSearch(issue, args, viewerId);
+    if (matches === null) return null;
+    if (matches) known.push(issue);
+  }
+  return known;
 }
 
 export function mergeIssuePages(current: NormalizedLinearIssue[], next: NormalizedLinearIssue[]): NormalizedLinearIssue[] {

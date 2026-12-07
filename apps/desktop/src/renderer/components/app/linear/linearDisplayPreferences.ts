@@ -166,6 +166,10 @@ function rebuild(entry: CacheEntry): void {
 
 type ViewTarget = { key: string; pin: OpenProjectBinding; viewType: LinearIssueViewType; customViewId: string | null };
 
+function viewCacheKey(pinKey: string | null, viewType: LinearIssueViewType, customViewId: string | null): string {
+  return `${pinKey ?? "none"}::${viewType}::${customViewId ?? ""}`;
+}
+
 function readView(target: ViewTarget, force = false): void {
   const cto = typeof window === "undefined" ? null : window.ade?.cto;
   if (typeof cto?.getLinearViewPreferences !== "function") return;
@@ -199,6 +203,23 @@ function readView(target: ViewTarget, force = false): void {
     });
 }
 
+/**
+ * Starts the read a view makes when it opens, and answers its settings once
+ * that read settles (the defaults when it fails), so a prefetch asks Linear
+ * for the page in the order the view will show.
+ */
+export async function prefetchLinearDisplayPreferences(
+  pin: OpenProjectBinding,
+  viewType: LinearIssueViewType,
+  customViewId: string | null,
+): Promise<LinearDisplayPreferences> {
+  const key = viewCacheKey(pin.key, viewType, customViewId);
+  readView({ key, pin, viewType, customViewId });
+  // The read catches its own failure, so this never throws.
+  await entryFor(key).promise;
+  return entryFor(key).prefs;
+}
+
 export function useLinearDisplayPreferences({
   pin,
   viewType,
@@ -214,7 +235,7 @@ export function useLinearDisplayPreferences({
   reason: string | null;
 } {
   const pinKey = pin?.key ?? null;
-  const key = `${pinKey ?? "none"}::${viewType}::${customViewId ?? ""}`;
+  const key = viewCacheKey(pinKey, viewType, customViewId);
   const pinRef = useRef(pin);
   pinRef.current = pin;
   // Any entry's change re-renders; a read that lands after switching views and back still shows.

@@ -11,6 +11,7 @@ import {
   LINEAR_BROWSER_CACHE_MAX_DETAILS,
   cacheIsFresh,
   getBrowserCacheEntry,
+  readerKeyOfCacheKey,
   trimMap,
 } from "./linearIssueBrowserData";
 import { browserIsOnline } from "../../../lib/browserOnline";
@@ -35,12 +36,6 @@ type DetailReadState = {
 const detailReadStates = new Map<string, DetailReadState>();
 const PREFETCH_RETRY_AFTER_MS = 60_000;
 const MAX_TRACKED_FAILURES = LINEAR_BROWSER_CACHE_MAX_DETAILS;
-
-/** The reader machine's pin key inside a `browserCacheKey`. */
-function readerKeyOfCacheKey(cacheKey: string): string | null {
-  const match = /::reader:(.*)::cto:[^:]*$/.exec(cacheKey);
-  return match?.[1] && match[1] !== "none" ? match[1] : null;
-}
 
 // Reads through another machine's copy belong to the signed-in account.
 registerAccountOwnedCache("linear browser: issue detail reads", () => {

@@ -118,7 +118,7 @@ export function createLinearClient(args: LinearClientArgs) {
     };
   };
 
-  const request = async <TData = Record<string, unknown>>(params: {
+  const sendRequest = async <TData = Record<string, unknown>>(params: {
     query: string;
     variables?: Record<string, unknown>;
     operationName?: string | null;
@@ -222,6 +222,15 @@ export function createLinearClient(args: LinearClientArgs) {
 
       return payload.data;
     }
+  };
+
+  // A write to an issue moves the counts the search keeps for a minute, so it
+  // drops them: a pane that asks again after a create or an edit sees the change.
+  const ISSUE_WRITE = /^\s*mutation\b[\s\S]*?\bissue(?:Create|Update|Archive|Unarchive|Delete)\s*\(/;
+  const request: typeof sendRequest = async <TData,>(params: Parameters<typeof sendRequest>[0]) => {
+    const data = await sendRequest<TData>(params);
+    if (ISSUE_WRITE.test(params.query)) issueSearch.invalidateCounts();
+    return data;
   };
 
   const issueSearch = createLinearIssueSearch({ request, logger: args.logger, getRateBudget: () => rateBudget });

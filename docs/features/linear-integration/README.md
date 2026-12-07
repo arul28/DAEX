@@ -154,7 +154,8 @@ renewed. `invalid_grant` drops the row; three other failures drop it.
 `linearClient.ts` serves desktop and the headless brain: issue reads, projects,
 paged search (`searchIssues(term:)`; identifier-shaped queries match number and
 team key first; title/description fallback), counts (`countIssues`: 250 ids per
-request, cached 60 s, skipped under 20% hourly budget so the pane shows `+`),
+request, cached 60 s and dropped after any issue create, update, archive or
+delete through the client, skipped under 20% hourly budget so the pane shows `+`),
 custom views, the quick view (parallel queries), comments, labels, users, inbox.
 Writes: `updateIssue` (one `issueUpdate`), comments, labels, webhooks. Blockers
 come from "blocked by" relations. The desktop pane is `LinearIssueBrowser`; one
@@ -184,6 +185,13 @@ documents (`getLinearRailData`, `getLinearDocument`; an older brain shows
 - **Hidden groups** use Linear's ids for the grouping (priority `"0"`–`"4"`;
   "No X" groups use keys such as `assignee:none`), the same on desktop and
   iPhone.
+- **First paint.** A pointer that rests on the Linear button reads the first
+  page (`prefetchLinearPane`; never for DAEX Cloud). A list not read before shows
+  the matching issues other lists hold until Linear answers; meanwhile its
+  counts wait (no total from another list, no partial count as exact). A
+  created issue joins the open list (one Linear alone can match reads again),
+  a read answered from before it still shows it, and other lists read again
+  when they next show.
 - **Completed issues** are off by default and left out on the server (query
   and counts); the list pages until it fills.
 - **DAEX status column**: each issue's lanes, chats and PRs on any machine. A

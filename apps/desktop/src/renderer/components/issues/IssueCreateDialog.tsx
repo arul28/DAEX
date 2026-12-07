@@ -47,7 +47,7 @@ import {
 import { submitGitHubIssue, submitJiraIssue, submitLinearIssue } from "./issueCreateSubmit";
 import type { PickerOption } from "./IssuePickerMenu";
 import { useActiveProjectRoot } from "../../state/appStore";
-import { useLinearPickerCatalog } from "./linearIssueStore";
+import { noteLinearIssueCreated, useLinearPickerCatalog } from "./linearIssueStore";
 import { useActiveRepositoryReader } from "../../state/repositoryScope";
 import { useSimilarIssues } from "./useSimilarIssues";
 import type { JiraCreateMeta, JiraUser } from "../../../shared/types/jira";
@@ -179,17 +179,18 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
     return [...byKey.values()].sort((a, b) => a.key.localeCompare(b.key));
   }, [catalog]);
   const teamKey = linear.teamKey && teams.some((team) => team.key === linear.teamKey) ? linear.teamKey : teams[0]?.key ?? null;
+  const teamId = teams.find((team) => team.key === teamKey)?.id ?? null;
   const [createOptions, setCreateOptions] = useState<LinearIssueCreateOptions | null>(null);
   useEffect(() => {
     const readPin = pinRef.current;
-    if (provider !== "linear" || !teamKey || !readPin) return;
+    if (provider !== "linear" || !teamId || !readPin) return;
     let cancelled = false;
     setCreateOptions(null);
-    void window.ade?.cto?.getLinearIssueCreateOptions?.({ teamKey }, readPin)
+    void window.ade?.cto?.getLinearIssueCreateOptions?.({ teamKey: teamId }, readPin)
       .then((options) => { if (!cancelled) setCreateOptions(options); })
       .catch(() => undefined);
     return () => { cancelled = true; };
-  }, [pinKey, provider, teamKey]);
+  }, [pinKey, provider, teamId]);
   const [milestones, setMilestones] = useState<LinearProjectMilestone[]>([]);
   useEffect(() => {
     const readPin = pinRef.current;
@@ -434,7 +435,7 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
     setError(null);
     try {
       if (provider === "linear") {
-        const issue = await submitLinearIssue({ teamKey, title: trimmed, description: `${body}${contextFooter}`, fields: linear, pin });
+        const issue = await submitLinearIssue({ teamId, title: trimmed, description: `${body}${contextFooter}`, fields: linear, pin });
         showToast({
           tone: "success",
           title: `Created ${issue.identifier}`,
@@ -442,7 +443,8 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
           actions: [{ label: "Start lane", onClick: () => requestLinearIssueLaunch({ issues: [issue], laneOnly: false }) }],
         });
         captureIssueCreated("linear");
-        announceIssueCreated({ provider: "linear", issue });
+        noteLinearIssueCreated(projectRoot, issue);
+        announceIssueCreated({ provider: "linear", issue, readerKey: pin?.key ?? null });
         if (!createMore && request.origin !== "pane") {
           openIssueRef({ ref: { provider: "linear", identifier: issue.identifier, url: issue.url }, source: "issue-viewer" });
         }
