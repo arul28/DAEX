@@ -3,6 +3,7 @@ import {
   SYNC_ROSTER_CHAT_PAGE_MAX,
 } from "../../../../desktop/src/shared/types";
 import type {
+  AgentChatEventEnvelope,
   SyncRosterChat,
   SyncRosterChatsPayload,
   SyncRosterDeltaPayload,
@@ -10,6 +11,7 @@ import type {
   SyncRosterProjectPatch,
   SyncRosterSnapshotPayload,
 } from "../../../../desktop/src/shared/types";
+import { isThreadCommentsOnlyMetaEvent } from "../../../../desktop/src/shared/threadComments";
 import { createHash } from "node:crypto";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 
@@ -32,6 +34,39 @@ export const ROSTER_DIRTYING_COMMAND_ACTIONS: ReadonlySet<string> = new Set<stri
   "lanes.archive",
   "lanes.delete",
 ]);
+
+/**
+ * Streaming chat delta events that carry no roster-visible state change.
+ * Active chat subscribers receive live `seq` directly via `chat_event`;
+ * skipping these keeps a streaming turn from firing 1 Hz full machine-wide
+ * roster rebuilds on every token while turn lifecycle events (`user_message`,
+ * `done`, `error`, `status`, approvals/attention, tool-use start/end) and the
+ * safety poll still update Hub promptly.
+ */
+export const ROSTER_NON_DIRTYING_CHAT_EVENT_TYPES: ReadonlySet<AgentChatEventEnvelope["event"]["type"]> = new Set<AgentChatEventEnvelope["event"]["type"]>([
+  "text",
+  "reasoning",
+  "subagent_progress",
+  "subagent.progress",
+  "mission_progress",
+  "tokens",
+  "context_usage",
+  "turn_diagnostics",
+  "codex_safety_buffering",
+  "codex_moderation_metadata",
+  "api_retry",
+  "step_boundary",
+  "todo_update",
+  "plan",
+  "file_change",
+  "user_message_reaction",
+  "assistant_message_reaction",
+]);
+
+export function shouldMarkRosterDirtyForChatEvent(event: AgentChatEventEnvelope["event"]): boolean {
+  if (isThreadCommentsOnlyMetaEvent(event)) return false;
+  return !ROSTER_NON_DIRTYING_CHAT_EVENT_TYPES.has(event.type);
+}
 
 /**
  * Builds the machine-wide all-projects chat roster (mobile hub). Lives where

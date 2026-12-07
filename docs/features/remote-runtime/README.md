@@ -535,16 +535,22 @@ Each machine connection measures itself; nothing is global.
 - **A silent link is noticed** (`remoteLinkLiveness.ts`). A link can go
   quiet with no close (a machine asleep, a Wi-Fi switch, a NAT that forgot the
   flow). The 30 s maintenance ping waits 8 s, and a miss sends one more ping
-  that waits 6 s. Anything received while a ping waits (a reply, an event, a
-  late answer) proves the link alive, so a busy link is never dropped. Two
-  unanswered pings with nothing received declare the link down; the pool
-  treats that as a closed connection, so replay-safe reads wait for the redial
-  and a write in flight reports an unknown outcome. A call that has waited 8 s
-  with nothing received starts the same check at once, so a view waiting on a
-  silent machine learns it in about 22 s. One check per link runs at a time.
-  The ping uses the open connection only (`pingOpenLink`) and never dials.
-- **One dial per machine.** The 30 s maintenance, a host-return redial and a
-  person's Connect join the dial in flight.
+  that waits 6 s; wake and network-switch probes use tighter deadlines (3 s
+  first ping, 2 s retry) and maintain saved targets concurrently. Anything
+  received while a ping waits (a reply, an event, a late answer) proves the
+  link alive, so a busy link is never dropped. Two unanswered pings with
+  nothing received declare the link down; the pool treats that as a closed
+  connection, so replay-safe reads wait for the redial and a write in flight
+  reports an unknown outcome. A call that has waited 8 s with nothing received
+  starts the same check at once, so a view waiting on a silent machine learns
+  it in about 22 s. One check per link runs at a time. The ping uses the open
+  connection only (`pingOpenLink`) and never dials.
+- **One dial per machine, staggered across routes.** The 30 s maintenance, a
+  host-return redial and a person's Connect join the dial in flight. Paired
+  bootstrap (`pairedRuntimeBootstrap.ts`) uses staggered Happy Eyeballs across
+  LAN, tailnet and Relay so a blackholed LAN route falls back without waiting
+  out its full connect timeout, aborting and closing losing transports before
+  RPC open.
 - **A slow connect says so.** A connect that has not finished in 150 s reads
   "<machine> is taking longer than expected to connect. DAEX is still trying."
   A DAEX Cloud Mac the connect starts gets its own wait (about 11 minutes:
@@ -553,12 +559,18 @@ Each machine connection measures itself; nothing is global.
   start request never reads as a failure. A Mac that never answers still ends
   in its own failure. A late success still turns it connected.
 - **Reads after a reconnect are cheap.** The conditional result cache
-  (`conditionalActionCache.ts`) keeps results with the host's etag across a
-  redial, so the first reads after it can come back "not modified". It is
-  keyed by the paired host's device id and the target's account, and forgotten
-  when the target is removed or its account changes.
-- **A hidden window polls less.** A remote event pump's idle backstop poll is
-  5 s while the window is visible and 30 s while it is hidden; pushes still
+  (`conditionalActionCache.ts`) keeps re-polled list/status/summary results
+  with the host's etag across a redial (skipping one-shot bulk reads like file
+  contents, diffs and full transcripts), so the first reads after it can come
+  back "not modified". It is keyed by the paired host's device id and the
+  target's account, and forgotten when the target is removed or its account
+  changes.
+- **Push-backed remote event pumps stay quiet at idle.** Push notifications
+  advance the pump cursor directly, and while the live push subscription is
+  healthy `remoteRuntimeStreamEvents` renews the subscription locally in main
+  with zero network RPC (network replay runs only on initial subscribe,
+  reconnect, stream end, gap, or explicit resync). The idle backstop poll runs
+  every 45 s while the window is visible and 60 s while hidden; pushes still
   arrive at once, and showing the window polls at once.
 - **Only shown terminals stream** (`ptyDataIds`; see
   [PTY and sessions](../terminals-and-sessions/pty-and-sessions.md)).

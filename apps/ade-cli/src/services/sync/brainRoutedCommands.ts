@@ -16,6 +16,7 @@ import {
   type SyncRemoteCommandExecutionContext,
 } from "./syncRemoteCommandService";
 import { ROSTER_DIRTYING_COMMAND_ACTIONS } from "./syncRosterFanout";
+import { invalidateLaneExistsCache } from "./rosterBuilder";
 import { persistedMobileCommandResult } from "./mobileCommandLedger";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { safeJsonParse, writeTextAtomic } from "../../../../desktop/src/main/services/shared/utils";
@@ -298,7 +299,10 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
           isInteractiveControllerPeer(peer) ? { controller: true } : {},
         );
         result = { commandId, ok: true, result: created };
-        if (ROSTER_DIRTYING_COMMAND_ACTIONS.has(action)) args.onRosterDirty();
+        if (ROSTER_DIRTYING_COMMAND_ACTIONS.has(action)) {
+          if (action.startsWith("lanes.")) invalidateLaneExistsCache();
+          args.onRosterDirty();
+        }
       } catch (error) {
         result = commandErrorResult(commandId, error);
       }

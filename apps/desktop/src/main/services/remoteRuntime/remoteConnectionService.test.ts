@@ -2166,4 +2166,104 @@ describe("uploadChatAttachment", () => {
     expect(attempts).toBe(2);
     expect(answer).toMatchObject({ action: "createThreadComment", result: { id: "comment-1" } });
   });
+
+  it("suppresses snapshot broadcasts on trivial route.latencyMs jitter while keeping on-demand snapshot fresh", async () => {
+    vi.useFakeTimers();
+    try {
+      const machine = target("jitter-target", 1_700_000_000);
+      const registry = {
+        list: vi.fn(() => [machine]),
+        get: vi.fn((id: string) => (id === machine.id ? machine : null)),
+      } as unknown as RemoteTargetRegistry;
+      const pingRtts = [18, 22, 60];
+      let onEntryConnectedCb: ((targetId: string, result: RemoteRuntimeConnectResult) => void) | null = null;
+      const pool = {
+        ...poolConnectStateStubs(),
+        onHostStorageWait: vi.fn(() => () => {}),
+        onHostUpdatingChange: vi.fn(() => () => {}),
+        onEntryConnected: vi.fn((cb: (targetId: string, result: RemoteRuntimeConnectResult) => void) => {
+          onEntryConnectedCb = cb;
+          return () => {};
+        }),
+        onDialFailed: vi.fn(() => () => {}),
+        onEntryEvicted: vi.fn(() => () => {}),
+        connect: vi.fn(async (entry: RemoteRuntimeTarget) => {
+          const result = {
+            ...connectResult(entry),
+            route: { kind: "lan" as const, endpoint: "ws://jitter.local:8787/", latencyMs: 12 },
+          };
+          onEntryConnectedCb?.(entry.id, result);
+          return result;
+        }),
+        disconnect: vi.fn(async () => undefined),
+        dispose: vi.fn(),
+        pingOpenLink: vi.fn(async () => {
+          const rtt = pingRtts.shift() ?? 10;
+          vi.advanceTimersByTime(rtt);
+          return { ok: true };
+        }),
+        lastInboundAt: vi.fn(() => null),
+        shareLinkCheck: vi.fn((_id: string, start: () => Promise<unknown>) => ({ check: start(), started: true })),
+      } as unknown as RemoteConnectionPool;
+      const service = new RemoteConnectionService(registry, pool, { explicitConnectOnly: false }, pairedStoreStub());
+      await service.connect(machine.id, { explicit: true });
+
+      const snapshots: number[] = [];
+      service.onSnapshotChanged((snap) => {
+        snapshots.push(snap.connections[0]?.route?.latencyMs ?? -1);
+      });
+
+      // Trivial +-10 ms jitter must not broadcast, while updating statusById silently.
+      service.probeSavedConnections();
+      await vi.waitFor(() => expect(service.snapshot().connections[0]?.route?.latencyMs).toBe(18));
+      service.probeSavedConnections();
+      await vi.waitFor(() => expect(service.snapshot().connections[0]?.route?.latencyMs).toBe(22));
+      expect(snapshots).toEqual([]);
+
+      // Meaningful jump (> max(25 ms, 25%)) from last broadcast (12 ms -> 60 ms) DOES broadcast.
+      service.probeSavedConnections();
+      await vi.waitFor(() => expect(snapshots).toEqual([60]));
+      service.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("probes multiple saved connections concurrently instead of serially", async () => {
+    const t1 = target("par-1", 1_700_000_000);
+    const t2 = target("par-2", 1_700_000_000);
+    const registry = {
+      list: vi.fn(() => [t1, t2]),
+      get: vi.fn((id: string) => (id === t1.id ? t1 : id === t2.id ? t2 : null)),
+    } as unknown as RemoteTargetRegistry;
+    const resolvers: Array<() => void> = [];
+    const startedPings: string[] = [];
+    const pool = {
+      ...poolConnectStateStubs(),
+      onHostStorageWait: vi.fn(() => () => {}),
+      onHostUpdatingChange: vi.fn(() => () => {}),
+      onEntryConnected: vi.fn(() => () => {}),
+      onDialFailed: vi.fn(() => () => {}),
+      onEntryEvicted: vi.fn(() => () => {}),
+      connect: vi.fn(async (entry: RemoteRuntimeTarget) => connectResult(entry)),
+      disconnect: vi.fn(async () => undefined),
+      dispose: vi.fn(),
+      pingOpenLink: vi.fn(async (targetId: string) => {
+        startedPings.push(targetId);
+        await new Promise<void>((resolve) => resolvers.push(resolve));
+        return { ok: true };
+      }),
+      lastInboundAt: vi.fn(() => null),
+      shareLinkCheck: vi.fn((_id: string, start: () => Promise<unknown>) => ({ check: start(), started: true })),
+    } as unknown as RemoteConnectionPool;
+    const service = new RemoteConnectionService(registry, pool, { explicitConnectOnly: false }, pairedStoreStub());
+    await service.connect(t1.id, { explicit: true });
+    await service.connect(t2.id, { explicit: true });
+
+    service.probeSavedConnections();
+    // Both pings must be in flight concurrently before either resolves.
+    await vi.waitFor(() => expect(startedPings).toEqual([t1.id, t2.id]));
+    for (const resolve of resolvers) resolve();
+    service.dispose();
+  });
 });

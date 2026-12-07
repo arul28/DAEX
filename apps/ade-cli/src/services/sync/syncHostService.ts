@@ -11,7 +11,6 @@ import {
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
 import { isClaudePluginUiOnlyMetaEvent } from "../../../../desktop/src/shared/claudePluginUi";
 import { isCopilotShellAuthOnlyMetaEvent } from "../../../../desktop/src/shared/copilotShellAuth";
-import { isThreadCommentsOnlyMetaEvent } from "../../../../desktop/src/shared/threadComments";
 import fs from "node:fs";
 import http from "node:http";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
@@ -183,9 +182,11 @@ import {
   createSyncRosterFanout,
   rosterResumeIdentity,
   ROSTER_DIRTYING_COMMAND_ACTIONS,
+  shouldMarkRosterDirtyForChatEvent,
   type SyncRosterPeerState,
   type SyncRosterProvider,
 } from "./syncRosterFanout";
+import { invalidateLaneExistsCache } from "./rosterBuilder";
 import {
   readChatTranscriptEventsSince,
   readSubscribedTranscriptHistoryPage,
@@ -6697,8 +6698,9 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     }
     // A chat lifecycle event for the host project updates its roster status
     // live (other booted scopes are covered by the safety poll + live overlay).
-    // A comment-list update changes nothing a roster shows.
-    if (!isThreadCommentsOnlyMetaEvent(event.event)) markRosterDirty();
+    // Per-token streaming deltas and comment-list updates change nothing on the
+    // roster.
+    if (shouldMarkRosterDirtyForChatEvent(event.event)) markRosterDirty();
   }
 
   async function pumpChanges(peer: PeerState, pollGeneration: number): Promise<void> {
@@ -7692,7 +7694,10 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         }
         // Create-in-place (possibly into another project) adds a lane/chat row the
         // hub must see; nudge the roster (coalesced, no-op without subscribers).
-        if (ROSTER_DIRTYING_COMMAND_ACTIONS.has(payload.action)) markRosterDirty();
+        if (ROSTER_DIRTYING_COMMAND_ACTIONS.has(payload.action)) {
+          if (payload.action.startsWith("lanes.")) invalidateLaneExistsCache();
+          markRosterDirty();
+        }
         answer({
           commandId,
           ok: true,

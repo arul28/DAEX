@@ -28,9 +28,10 @@ import {
   decodeStrictBase64,
   encodeSyncEnvelope,
   normalizeChannelId,
-  parseSyncEnvelope,
-  parseSyncEnvelopeChunkPayload,
+  reassembleSyncEnvelopeFrame,
+  resolveOutboundSyncCompression,
   RPC_DATA_CHUNK_BYTES,
+  SYNC_BINARY_ENVELOPES_CAPABILITY,
   SYNC_CHUNKED_ENVELOPES_CAPABILITY,
   SYNC_RUNTIME_ONLY_CAPABILITY,
   wsDataToText,
@@ -127,21 +128,22 @@ export function withSyncRelayCorrelationId(endpoint: string, correlationId?: str
 export function withSyncRelayWaitForHost(
   endpoint: string,
   waitMs?: number,
-): { endpoint: string; waitMs: number } {
-  if (waitMs == null || !Number.isFinite(waitMs) || waitMs <= 0) {
-    return { endpoint, waitMs: 0 };
-  }
+): { endpoint: string; waitMs: number; relayReady: boolean } {
   const url = new URL(endpoint);
   if (!url.pathname.startsWith("/connect/")) {
-    return { endpoint, waitMs: 0 };
+    return { endpoint, waitMs: 0, relayReady: false };
   }
-  const clamped = Math.min(MAX_RELAY_WAIT_FOR_HOST_MS, Math.trunc(waitMs));
-  if (clamped <= 0) {
-    return { endpoint, waitMs: 0 };
-  }
+  // Always negotiate ready=2 on Relay /connect/ URLs (matching webclient's
+  // relayReady.ts) so tunnelDo skips its legacy pre-pipe buffer and extra DO
+  // storage write; add waitMs when waiting for a waking host.
   url.searchParams.set("ready", "2");
-  url.searchParams.set("waitMs", String(clamped));
-  return { endpoint: url.toString(), waitMs: clamped };
+  const clamped = waitMs != null && Number.isFinite(waitMs) && waitMs > 0
+    ? Math.min(MAX_RELAY_WAIT_FOR_HOST_MS, Math.trunc(waitMs))
+    : 0;
+  if (clamped > 0) {
+    url.searchParams.set("waitMs", String(clamped));
+  }
+  return { endpoint: url.toString(), waitMs: clamped, relayReady: true };
 }
 
 export type OpenPairedSyncConnectionOptions = OpenSyncEnvelopeConnectionOptions & {
@@ -152,6 +154,14 @@ export type OpenPairedSyncConnectionOptions = OpenSyncEnvelopeConnectionOptions 
   relayAccountToken?: string | null;
   /** `"probe"`: a connection test (see SyncPeerMetadata.connectionPurpose). */
   purpose?: "probe";
+  /**
+   * Shared identity across concurrent Happy Eyeballs route candidates in one
+   * connect race so a slower losing route cannot evict the winner on the host.
+   */
+  connectionAttempt?: {
+    id: string;
+    startedAtMs: number;
+  };
 };
 
 export type OpenSyncRuntimeTransportOptions = Omit<
@@ -232,14 +242,19 @@ function emitCallbacks<T>(callbacks: Set<(value: T) => void>, value: T): void {
   }
 }
 
+type InternalSyncEnvelopeConnection = SyncEnvelopeConnection & {
+  setNegotiatedCompression: (codec: "deflate" | null) => void;
+};
+
 function createConnection(
   endpoint: string,
   ws: WebSocket,
-): SyncEnvelopeConnection {
+): InternalSyncEnvelopeConnection {
   const envelopeCallbacks = new Set<(envelope: ParsedSyncEnvelope) => void>();
   const errorCallbacks = new Set<(error: Error) => void>();
   const closeCallbacks = new Set<(info?: SyncConnectionCloseInfo) => void>();
   const chunkAssembler = createSyncEnvelopeChunkAssembler();
+  let negotiatedCompression: "deflate" | null = null;
   let closeEmitted = false;
   let closeInfo: SyncConnectionCloseInfo | null = null;
   // Set before `ws.close` so the close event that follows is attributed to
@@ -266,20 +281,11 @@ function createConnection(
       }
     }
   };
-  const acceptText = (text: string): void => {
-    let envelope: ParsedSyncEnvelope;
+  const acceptFrame = (data: RawData): void => {
+    let envelope: ParsedSyncEnvelope | null;
     try {
-      envelope = parseSyncEnvelope(text);
-      if (envelope.type === "envelope_chunk") {
-        const chunk = parseSyncEnvelopeChunkPayload(envelope.payload);
-        if (!chunk) throw new Error("Invalid sync envelope chunk payload.");
-        const assembled = chunkAssembler.add(chunk);
-        if (assembled == null) return;
-        envelope = parseSyncEnvelope(assembled);
-        if (envelope.type === "envelope_chunk") {
-          throw new Error("Nested sync envelope chunks are not supported.");
-        }
-      }
+      envelope = reassembleSyncEnvelopeFrame(data, chunkAssembler);
+      if (!envelope) return;
     } catch (error) {
       emitError(error);
       try {
@@ -292,17 +298,27 @@ function createConnection(
     emitCallbacks(envelopeCallbacks, envelope);
   };
 
-  ws.on("message", (data: RawData) => acceptText(wsDataToText(data)));
+  ws.on("message", (data: RawData) => acceptFrame(data));
   ws.on("error", emitError);
   ws.on("close", (code: number, reason: Buffer) => emitClose(code, reason?.toString("utf8") ?? null));
 
   return {
     endpoint,
+    setNegotiatedCompression(codec) {
+      negotiatedCompression = codec;
+    },
     send(type, payload, requestId) {
       if (ws.readyState !== WebSocket.OPEN) {
         throw new Error("Sync WebSocket is not open.");
       }
-      ws.send(encodeSyncEnvelope({ type, payload, requestId }));
+      // Skip application-level gzip/deflate when permessage-deflate already
+      // compresses the WebSocket stream (LAN/Tailnet) to avoid double-compressing.
+      ws.send(encodeSyncEnvelope({
+        type,
+        payload,
+        requestId,
+        ...resolveOutboundSyncCompression(ws.extensions, negotiatedCompression),
+      }));
     },
     onEnvelope(callback) {
       envelopeCallbacks.add(callback);
@@ -338,15 +354,17 @@ function createConnection(
 }
 
 /**
- * Opens `ws` and, when `relayWaitMs > 0`, completes the relay's ready-v2
- * handshake (`{t:"accepted",v:2}` → `{t:"ready",v:2}`) on the same listener
- * lifecycle so frames coalesced into the HTTP 101 `head` buffer (emitted on
- * `process.nextTick` before Promise microtasks) are never dropped.
+ * Opens `ws` and, when `relayReady` is true (Relay `/connect/` URLs),
+ * completes the relay's ready-v2 handshake (`{t:"accepted",v:2}` →
+ * `{t:"ready",v:2}`) on the same listener lifecycle so frames coalesced into
+ * the HTTP 101 `head` buffer (emitted on `process.nextTick` before Promise
+ * microtasks) are never dropped.
  */
 async function openAndWaitRelay(
   ws: WebSocket,
   timeoutMs: number,
   relayWaitMs: number,
+  relayReady: boolean,
   signal?: AbortSignal,
 ): Promise<void> {
   await new Promise<void>((resolve, reject) => {
@@ -393,7 +411,7 @@ async function openAndWaitRelay(
       acceptedTimer.unref?.();
     };
     const onMessage = (data: RawData) => {
-      if (relayWaitMs <= 0) return;
+      if (!relayReady) return;
       let parsed: { t?: unknown; v?: unknown } | null = null;
       try {
         parsed = JSON.parse(wsDataToText(data)) as { t?: unknown; v?: unknown };
@@ -430,7 +448,7 @@ async function openAndWaitRelay(
         clearTimeout(connectTimer);
         connectTimer = null;
       }
-      if (relayWaitMs <= 0) {
+      if (!relayReady) {
         finish(resolve);
         return;
       }
@@ -467,7 +485,7 @@ async function openAndWaitRelay(
       onClose();
       return;
     }
-    if (relayWaitMs > 0) {
+    if (relayReady) {
       ws.on("message", onMessage);
     }
     ws.once("error", onError);
@@ -475,7 +493,7 @@ async function openAndWaitRelay(
     signal?.addEventListener("abort", onAbort, { once: true });
 
     if (opened) {
-      if (relayWaitMs <= 0) {
+      if (!relayReady) {
         finish(resolve);
         return;
       }
@@ -494,11 +512,11 @@ async function openAndWaitRelay(
   });
 }
 
-export async function openSyncEnvelopeConnection(
+async function openInternalSyncEnvelopeConnection(
   options: OpenSyncEnvelopeConnectionOptions,
-): Promise<SyncEnvelopeConnection> {
+): Promise<InternalSyncEnvelopeConnection> {
   const endpoint = normalizeSyncEndpoint(options.endpoint);
-  const { endpoint: waitEndpoint, waitMs: relayWaitMs } = withSyncRelayWaitForHost(
+  const { endpoint: waitEndpoint, waitMs: relayWaitMs, relayReady } = withSyncRelayWaitForHost(
     endpoint,
     options.relayWaitForHostMs,
   );
@@ -516,12 +534,18 @@ export async function openSyncEnvelopeConnection(
     }
     throw abortError(options.signal);
   }
-  if (ws.readyState !== WebSocket.OPEN || relayWaitMs > 0) {
-    await openAndWaitRelay(ws, timeoutMs, relayWaitMs, options.signal);
+  if (ws.readyState !== WebSocket.OPEN || relayReady) {
+    await openAndWaitRelay(ws, timeoutMs, relayWaitMs, relayReady, options.signal);
   }
   const connection = createConnection(endpoint, ws);
   options.onSocketOpen?.();
   return connection;
+}
+
+export async function openSyncEnvelopeConnection(
+  options: OpenSyncEnvelopeConnectionOptions,
+): Promise<SyncEnvelopeConnection> {
+  return await openInternalSyncEnvelopeConnection(options);
 }
 
 export function createDesktopSyncDpopProof(
@@ -562,9 +586,13 @@ export function buildDesktopPairedHello(
     appVersion?: string;
     relayAccountToken?: string | null;
     purpose?: "probe";
+    connectionAttempt?: {
+      id: string;
+      startedAtMs: number;
+    };
   } = {},
 ): SyncHelloPayload {
-  const { appVersion, relayAccountToken, purpose } = options;
+  const { appVersion, relayAccountToken, purpose, connectionAttempt } = options;
   return {
     peer: {
       deviceId: credentials.deviceId,
@@ -581,11 +609,14 @@ export function buildDesktopPairedHello(
       dbVersion: 0,
       capabilities: [
         SYNC_CHUNKED_ENVELOPES_CAPABILITY,
+        SYNC_BINARY_ENVELOPES_CAPABILITY,
         SYNC_RUNTIME_ONLY_CAPABILITY,
       ],
       ...(appVersion?.trim() ? { appVersion: appVersion.trim() } : {}),
       ...(purpose ? { connectionPurpose: purpose } : {}),
+      ...(connectionAttempt ? { connectionAttempt } : {}),
     },
+    compression: ["deflate"],
     auth: {
       kind: "paired",
       deviceId: credentials.deviceId,
@@ -681,7 +712,7 @@ function helloError(payload: unknown): Error {
 export async function openPairedSyncConnection(
   options: OpenPairedSyncConnectionOptions,
 ): Promise<AuthenticatedSyncConnection> {
-  const connection = await openSyncEnvelopeConnection(options);
+  const connection = await openInternalSyncEnvelopeConnection(options);
   const requestId = `hello-${randomUUID()}`;
   let response: Promise<ParsedSyncEnvelope> | null = null;
   try {
@@ -689,6 +720,7 @@ export async function openPairedSyncConnection(
       appVersion: options.appVersion,
       relayAccountToken: options.relayAccountToken,
       purpose: options.purpose,
+      connectionAttempt: options.connectionAttempt,
     });
     response = waitForSyncEnvelope(
       connection,
@@ -721,6 +753,8 @@ export async function openPairedSyncConnection(
     if (!actualHostId || actualHostId !== expectedHostId) {
       throw new PairedRuntimeHostMismatchError(expectedHostId, actualHostId ?? "");
     }
+    const negotiatedCodec = hello.compression?.codec === "deflate" ? "deflate" : null;
+    connection.setNegotiatedCompression(negotiatedCodec);
     return Object.assign(connection, {
       hello,
       credentials: options.credentials,

@@ -40,8 +40,9 @@ class FakeWebSocket extends EventEmitter {
     this.onSend(data.toString(), this);
   }
 
-  receive(text: string): void {
-    queueMicrotask(() => this.emit("message", Buffer.from(text, "utf8")));
+  receive(data: string | Buffer): void {
+    const payload = Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8");
+    queueMicrotask(() => this.emit("message", payload));
   }
 
   close(): void {
@@ -581,5 +582,56 @@ describe("openSyncRuntimeTransport", () => {
     expect(error).toBeInstanceOf(Error);
     expect(classifyPairedRuntimeFailure(error)).toBe(failure);
     expect(socket.readyState).toBe(3);
+  });
+
+  it("advertises binary envelopes and deflate, decodes ADE1 binary frames, skips app gzip under permessage-deflate, and appends ready=2 on Relay", async () => {
+    const {
+      encodeSyncEnvelopeFrames,
+      SYNC_BINARY_ENVELOPES_CAPABILITY,
+    } = await import("../sync/syncProtocol");
+    const hello = buildDesktopPairedHello(credentials());
+    expect(hello.peer.capabilities).toContain(SYNC_BINARY_ENVELOPES_CAPABILITY);
+    expect(hello.compression).toEqual(["deflate"]);
+
+    let openedEndpoint = "";
+    const sentFrames: unknown[] = [];
+    const socket = new FakeWebSocket((frame) => { sentFrames.push(frame); });
+    (socket as unknown as { extensions: string }).extensions = "permessage-deflate";
+
+    const opening = openSyncEnvelopeConnection({
+      endpoint: "wss://relay.example/connect/machine-1",
+      createWebSocket: (endpoint) => {
+        openedEndpoint = endpoint;
+        return socket as unknown as WebSocket;
+      },
+    });
+    // Relay /connect/ URLs always negotiate ready=2 even without relayWaitForHostMs.
+    expect(openedEndpoint).toBe("wss://relay.example/connect/machine-1?ready=2");
+    socket.receive(JSON.stringify({ t: "accepted", v: 2 }));
+    socket.receive(JSON.stringify({ t: "ready", v: 2 }));
+    const connection = await opening;
+
+    // Outbound send skips app-level gzip when ws.extensions has permessage-deflate.
+    connection.send("rpc_data", { channelId: "c1", data: "A".repeat(4_096) });
+    expect(sentFrames).toHaveLength(1);
+    const parsedOut = JSON.parse(String(sentFrames[0])) as { compression: string; payloadEncoding: string };
+    expect(parsedOut.compression).toBe("none");
+    expect(parsedOut.payloadEncoding).toBe("json");
+
+    // Inbound binary ADE1 compressed envelope decodes cleanly.
+    const received: unknown[] = [];
+    connection.onEnvelope((env) => received.push(env));
+    const binaryFrames = encodeSyncEnvelopeFrames({
+      type: "rpc_data",
+      payload: { channelId: "c1", data: "B".repeat(4_096) },
+      compressionCodec: "deflate",
+      binaryFrames: true,
+    });
+    expect(Buffer.isBuffer(binaryFrames[0])).toBe(true);
+    socket.receive(binaryFrames[0]!);
+    await Promise.resolve();
+    expect(received).toHaveLength(1);
+    expect((received[0] as { type: string; payload: { data: string } }).payload.data).toBe("B".repeat(4_096));
+    connection.close();
   });
 });

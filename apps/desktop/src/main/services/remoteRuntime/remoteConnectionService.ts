@@ -153,7 +153,12 @@ import { isMachineScopeOlderBrainError, MACHINE_SCOPE_PROJECT_ID, machineScopeDo
 import { CLOUD_WAKE_START_MS, WOKEN_MACHINE_STILL_STARTING, wokenMachineConnectWaitMs, type WokeForUse } from "../../../shared/wokenMachine";
 import { BRAND } from "../../../shared/brand";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
-import { checkLinkAlive, LINK_PING_TIMEOUT_MS } from "./remoteLinkLiveness";
+import {
+  checkLinkAlive,
+  LINK_PING_TIMEOUT_MS,
+  WAKE_LINK_PING_RETRY_TIMEOUT_MS,
+  WAKE_LINK_PING_TIMEOUT_MS,
+} from "./remoteLinkLiveness";
 import { REMOTE_FAST_REDIAL_WINDOW_MS } from "../../../shared/remoteConnectionPhase";
 import type { MachineEventRequest } from "../bots/machineEventSubscription";
 
@@ -531,6 +536,77 @@ function errorInfoForCompare(info: unknown): unknown {
 }
 
 /**
+ * Only broadcast a `route.latencyMs` update when RTT moved meaningfully
+ * (> max(25 ms, 25% of the last broadcast RTT)) or any non-latency route
+ * field changed. Routine 30 s ping jitter (+/-1-20 ms) still updates
+ * `statusById` silently so on-demand reads see fresh RTT, and `slowLink`
+ * transitions always broadcast via their own status field.
+ */
+const ROUTE_LATENCY_BROADCAST_MIN_DELTA_MS = 25;
+const ROUTE_LATENCY_BROADCAST_MIN_RATIO = 0.25;
+
+function isMeaningfulLatencyJump(
+  nextLatency: number | null,
+  baseline: number | null,
+): boolean {
+  if (nextLatency === baseline) return false;
+  if (nextLatency === null || baseline === null) return true;
+  const threshold = Math.max(
+    ROUTE_LATENCY_BROADCAST_MIN_DELTA_MS,
+    baseline * ROUTE_LATENCY_BROADCAST_MIN_RATIO,
+  );
+  return Math.abs(nextLatency - baseline) > threshold;
+}
+
+function routeWithoutLatency(route: RemoteRuntimeConnectionStatus["route"] | undefined): unknown {
+  if (!route) return route;
+  const { latencyMs: _latencyMs, ...rest } = route;
+  return rest;
+}
+
+function routeLatencyMs(route: RemoteRuntimeConnectionStatus["route"] | undefined): number | null {
+  if (!route) return null;
+  return typeof route.latencyMs === "number" && Number.isFinite(route.latencyMs) ? route.latencyMs : null;
+}
+
+function isMeaningfulRouteBroadcastChange(
+  previousRoute: RemoteRuntimeConnectionStatus["route"] | undefined,
+  nextRoute: RemoteRuntimeConnectionStatus["route"] | undefined,
+  lastBroadcastLatencyMs: number | null | undefined,
+): boolean {
+  if (!sameStatusValue(routeWithoutLatency(previousRoute), routeWithoutLatency(nextRoute))) {
+    return true;
+  }
+  const nextLatency = routeLatencyMs(nextRoute);
+  const baseline = lastBroadcastLatencyMs !== undefined ? lastBroadcastLatencyMs : routeLatencyMs(previousRoute);
+  return isMeaningfulLatencyJump(nextLatency, baseline);
+}
+
+function slowLinkWithoutRtt(slowLink: RemoteRuntimeConnectionStatus["slowLink"] | undefined): unknown {
+  if (!slowLink) return slowLink;
+  const { rttMs: _rttMs, ...rest } = slowLink;
+  return rest;
+}
+
+function slowLinkRttMs(slowLink: RemoteRuntimeConnectionStatus["slowLink"] | undefined): number | null {
+  if (!slowLink) return null;
+  return typeof slowLink.rttMs === "number" && Number.isFinite(slowLink.rttMs) ? slowLink.rttMs : null;
+}
+
+function isMeaningfulSlowLinkBroadcastChange(
+  previousSlowLink: RemoteRuntimeConnectionStatus["slowLink"] | undefined,
+  nextSlowLink: RemoteRuntimeConnectionStatus["slowLink"] | undefined,
+  lastBroadcastRttMs: number | null | undefined,
+): boolean {
+  if (!sameStatusValue(slowLinkWithoutRtt(previousSlowLink), slowLinkWithoutRtt(nextSlowLink))) {
+    return true;
+  }
+  const nextRtt = slowLinkRttMs(nextSlowLink);
+  const baseline = lastBroadcastRttMs !== undefined ? lastBroadcastRttMs : slowLinkRttMs(previousSlowLink);
+  return isMeaningfulLatencyJump(nextRtt, baseline);
+}
+
+/**
  * After a wake, may this call go out again? Replay-safe actions may. A send may
  * when it carries a client id the brain recognizes a retry of (`isDedupedSend`),
  * so a message caught by a sleep is delivered, and never twice.
@@ -576,7 +652,11 @@ export class RemoteConnectionService {
     CLOUD_ASLEEP_FOLLOW_UP_MS,
   );
   private readonly disconnectGenerationByTargetId = new Map<string, number>();
-  private readonly latencyProbeTargetIds = new Set<string>();
+  /** Per-target re-entrancy guard for concurrent `maintainSavedConnections` passes. */
+  private readonly maintainingTargetIds = new Set<string>();
+  /** Last broadcast `route.latencyMs` and `slowLink.rttMs` per target, to suppress trivial RTT jitter broadcasts. */
+  private readonly lastBroadcastLatencyMsByTargetId = new Map<string, number | null>();
+  private readonly lastBroadcastSlowLinkRttMsByTargetId = new Map<string, number | null>();
   /** Until when a dropped link redials fast (REMOTE_FAST_REDIAL_WINDOW_MS), by target. */
   private readonly fastRedialUntilByTargetId = new Map<string, number>();
   /** Ends a machine's "updating" state when its platform limit passes. */
@@ -890,6 +970,8 @@ export class RemoteConnectionService {
         this.pool.forgetResults(targetId);
         this.clearHostUpdatingExpiry(targetId);
         this.statusById.delete(targetId);
+        this.lastBroadcastLatencyMsByTargetId.delete(targetId);
+        this.lastBroadcastSlowLinkRttMsByTargetId.delete(targetId);
         this.slowLinkMeasures.delete(targetId);
         this.linkSummaries.delete(targetId);
         this.manuallyDisconnectedTargetIds.delete(targetId);
@@ -897,7 +979,6 @@ export class RemoteConnectionService {
         this.clearAutomaticReconnectState(targetId);
         this.endDropRecovery(targetId);
         this.pool.clearConnectFailure(targetId);
-        this.latencyProbeTargetIds.delete(targetId);
         this.pairedFallbackSshTrustByTargetId.delete(targetId);
         this.personFixAccountByTargetId.delete(targetId);
         this.personFixReleasedFailureByTargetId.delete(targetId);
@@ -976,6 +1057,7 @@ export class RemoteConnectionService {
     targetId: string,
     update: (measure: SlowLinkMeasure) => SlowLinkMeasure,
     sample: { rttMs?: number; drop?: boolean } = {},
+    extraPatch?: Partial<RemoteRuntimeConnectionStatus>,
   ): void {
     const target = this.registry.get(targetId);
     if (!target) return;
@@ -993,13 +1075,17 @@ export class RemoteConnectionService {
     if (sample.drop) summary.drops += 1;
     const next = slowLinkStatus(measure, normalizeSlowLinkPreference(target.slowLinkMode));
     const current = this.statusById.get(targetId)?.slowLink;
-    if (
+    const slowLinkUnchanged = Boolean(
       current
       && current.active === next.active
       && current.reason === next.reason
       && current.rttMs === next.rttMs
-      && current.far === next.far
-    ) return;
+      && current.far === next.far,
+    );
+    if (slowLinkUnchanged) {
+      if (extraPatch) this.mergeStatus(targetId, extraPatch);
+      return;
+    }
     if ((current?.active ?? false) !== next.active) {
       // Rare by design (hysteresis): one line per switch.
       summary.switches += 1;
@@ -1011,7 +1097,7 @@ export class RemoteConnectionService {
         recentDrops: measure.dropAt.length,
       });
     }
-    this.mergeStatus(targetId, { slowLink: next });
+    this.mergeStatus(targetId, extraPatch ? { ...extraPatch, slowLink: next } : { slowLink: next });
   }
 
   private linkSummaryFor(targetId: string): LinkSummaryPeriod {
@@ -1350,6 +1436,8 @@ export class RemoteConnectionService {
     this.personFixReleasedFailureByTargetId.delete(targetId);
     this.clearHostUpdatingExpiry(targetId);
     this.statusById.delete(targetId);
+    this.lastBroadcastLatencyMsByTargetId.delete(targetId);
+    this.lastBroadcastSlowLinkRttMsByTargetId.delete(targetId);
     this.latestConnectAttemptById.delete(targetId);
     this.slowLinkMeasures.delete(targetId);
     this.linkSummaries.delete(targetId);
@@ -1787,7 +1875,8 @@ export class RemoteConnectionService {
 
   probeSavedConnections(): void {
     void this.maintainSavedConnections({
-      pingTimeoutMs: this.options.pingTimeoutMs ?? 5_000,
+      pingTimeoutMs: this.options.pingTimeoutMs ?? WAKE_LINK_PING_TIMEOUT_MS,
+      pingRetryTimeoutMs: this.options.pingTimeoutMs ?? WAKE_LINK_PING_RETRY_TIMEOUT_MS,
     });
   }
 
@@ -2698,7 +2787,9 @@ export class RemoteConnectionService {
     for (const timer of this.hostUpdatingExpiryTimers.values()) clearTimeout(timer);
     this.hostUpdatingExpiryTimers.clear();
     this.pool.dispose();
-    this.latencyProbeTargetIds.clear();
+    this.maintainingTargetIds.clear();
+    this.lastBroadcastLatencyMsByTargetId.clear();
+    this.lastBroadcastSlowLinkRttMsByTargetId.clear();
     this.automaticReconnectFailuresByTargetId.clear();
     this.automaticReconnectRetryAtByTargetId.clear();
     this.pairedFallbackSshTrustByTargetId.clear();
@@ -2706,32 +2797,46 @@ export class RemoteConnectionService {
   }
 
   private async maintainSavedConnections(
-    options: { pingTimeoutMs?: number } = {},
+    options: { pingTimeoutMs?: number; pingRetryTimeoutMs?: number } = {},
   ): Promise<void> {
     const { currentOwnerUserId } = await this.reconcileAuthorizedAccountOwnership();
-    for (const target of this.registry.list()) {
-      if (!shouldAutoconnectTarget(target)) continue;
-      if (this.isManuallyDisconnected(target) || this.isHeldForUserAction(target.id)) continue;
-      if (this.waitsForPersonFix(target.id, currentOwnerUserId)) continue;
-      if (!this.automaticReconnectRetryIsDue(target.id)) continue;
+    const targets = this.registry.list();
+    if (targets.length === 0) return;
+    await Promise.allSettled(
+      targets.map((target) =>
+        this.maintainSingleSavedTarget(target, currentOwnerUserId, options),
+      ),
+    );
+  }
+
+  private async maintainSingleSavedTarget(
+    target: RemoteRuntimeTarget,
+    currentOwnerUserId: string | null,
+    options: { pingTimeoutMs?: number; pingRetryTimeoutMs?: number },
+  ): Promise<void> {
+    if (this.maintainingTargetIds.has(target.id)) return;
+    this.maintainingTargetIds.add(target.id);
+    try {
+      if (!shouldAutoconnectTarget(target)) return;
+      if (this.isManuallyDisconnected(target) || this.isHeldForUserAction(target.id)) return;
+      if (this.waitsForPersonFix(target.id, currentOwnerUserId)) return;
+      if (!this.automaticReconnectRetryIsDue(target.id)) return;
       if (this.asleepChecks.isResting(target.id)) {
         // Still asleep: no dial, ask again later. Awake (something else woke
         // it), or no longer a cloud computer: the dial below brings it back.
         const stillAsleep = await this.asleepChecks.stillAsleep(target);
-        if (!this.asleepChecks.isResting(target.id)) continue;
+        if (!this.asleepChecks.isResting(target.id)) return;
         if (stillAsleep) {
           this.automaticReconnectRetryAtByTargetId.set(target.id, Date.now() + CLOUD_ASLEEP_RECHECK_MS);
-          continue;
+          return;
         }
         this.asleepChecks.endRest(target.id);
         // Awake again: a dial that failed while it slept must not hold this one back.
         this.pool.clearRetryConnectFailure(target.id);
       }
       const status = this.statusById.get(target.id);
-      if (status?.state === "connecting") continue;
+      if (status?.state === "connecting") return;
       if (status?.state === "connected") {
-        if (this.latencyProbeTargetIds.has(target.id)) continue;
-        this.latencyProbeTargetIds.add(target.id);
         try {
           // The ping has its own wait and one quick retry: a link that stays
           // silent through both is down (`remoteLinkLiveness.ts`). Both pings
@@ -2747,7 +2852,12 @@ export class RemoteConnectionService {
             },
             // An older machine ignores the report; a newer one logs it.
             { link: this.clientLinkReport(target.id) },
-            { timeoutMs: options.pingTimeoutMs ?? LINK_PING_TIMEOUT_MS },
+            {
+              timeoutMs: options.pingTimeoutMs ?? LINK_PING_TIMEOUT_MS,
+              ...(options.pingRetryTimeoutMs != null
+                ? { retryTimeoutMs: options.pingRetryTimeoutMs }
+                : {}),
+            },
           );
           // A call waiting on this link may have its check out already: join
           // it. When that check finds the link down, it closes the connection
@@ -2755,31 +2865,28 @@ export class RemoteConnectionService {
           // close between this check's two pings.
           const { check, started } = this.pool.shareLinkCheck(target.id, start);
           const verdict = await check;
-          if (!verdict.alive && (!started || this.statusById.get(target.id)?.state !== "connected")) continue;
+          if (!verdict.alive && (!started || this.statusById.get(target.id)?.state !== "connected")) return;
           if (!verdict.alive) throw verdict.error;
           // Only other traffic proved the link: no round trip to sample.
-          if (verdict.rttMs == null) continue;
+          if (verdict.rttMs == null) return;
           const pong = verdict.reply;
           // A machine whose ADE froze answers late, and says so: that round
           // trip measured the freeze, not the network, so it is not a sample.
           const hostFrozenMs = Number((pong as Partial<RuntimePingReply> | null | undefined)?.hostFrozenMs);
-          if (Number.isFinite(hostFrozenMs) && hostFrozenMs > 0) continue;
+          if (Number.isFinite(hostFrozenMs) && hostFrozenMs > 0) return;
           const latencyMs = verdict.rttMs;
           const currentRoute = this.statusById.get(target.id)?.route;
-          if (currentRoute) {
-            this.mergeStatus(target.id, {
-              route: {
-                ...currentRoute,
-                latencyMs,
-              },
-            });
-          }
-          this.noteSlowLink(target.id, (measure) => noteSlowLinkRtt(measure, latencyMs, Date.now()), { rttMs: latencyMs });
+          this.noteSlowLink(
+            target.id,
+            (measure) => noteSlowLinkRtt(measure, latencyMs, Date.now()),
+            { rttMs: latencyMs },
+            currentRoute ? { route: { ...currentRoute, latencyMs } } : undefined,
+          );
           this.maybeLogLinkSummary(target.id);
-          continue;
+          return;
         } catch (error) {
-          if (await this.asleepAfterFailure(target.id, error)) continue;
-          if (!isImplicitConnectionFailure(error)) continue;
+          if (await this.asleepAfterFailure(target.id, error)) return;
+          if (!isImplicitConnectionFailure(error)) return;
           this.pool.disconnect(target.id);
           // Without the 30 s maintenance (a dev app, after a wake) the
           // redials for a dropped link bring it back instead of one dial.
@@ -2789,12 +2896,12 @@ export class RemoteConnectionService {
             ...errorStatusPatch(error, describeHostWentAway(target.name, recovery)),
             recovery,
           });
-          if (watching) continue;
-        } finally {
-          this.latencyProbeTargetIds.delete(target.id);
+          if (watching) return;
         }
       }
       void this.connect(target.id).catch(() => {});
+    } finally {
+      this.maintainingTargetIds.delete(target.id);
     }
   }
 
@@ -3660,12 +3767,28 @@ export class RemoteConnectionService {
     // A failure repeated by a redial (same kind, message and routes, new
     // diagnostic id and timings) is not a change either; the status keeps
     // the newest, and the next broadcast or read carries it.
+    const lastBroadcastLatencyMs = this.lastBroadcastLatencyMsByTargetId.get(targetId);
+    const lastBroadcastSlowLinkRttMs = this.lastBroadcastSlowLinkRttMsByTargetId.get(targetId);
     const meaningful = Object.entries(next).some(([key, value]) => {
       if (key === "lastAttemptedAt") return false;
       if (key === "lastErrorInfo") return !sameStatusValue(errorInfoForCompare(previous[key]), errorInfoForCompare(value));
+      if (key === "route") return isMeaningfulRouteBroadcastChange(current.route, next.route, lastBroadcastLatencyMs);
+      if (key === "slowLink") return isMeaningfulSlowLinkBroadcastChange(current.slowLink, next.slowLink, lastBroadcastSlowLinkRttMs);
       return !sameStatusValue(previous[key], value);
     });
-    if (meaningful) this.emit();
+    if (meaningful) {
+      if (next.route) {
+        this.lastBroadcastLatencyMsByTargetId.set(targetId, routeLatencyMs(next.route));
+      } else {
+        this.lastBroadcastLatencyMsByTargetId.delete(targetId);
+      }
+      if (next.slowLink) {
+        this.lastBroadcastSlowLinkRttMsByTargetId.set(targetId, slowLinkRttMs(next.slowLink));
+      } else {
+        this.lastBroadcastSlowLinkRttMsByTargetId.delete(targetId);
+      }
+      this.emit();
+    }
   }
 
   private getDisconnectGeneration(targetId: string): number {

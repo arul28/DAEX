@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { IPC } from "../shared/ipc";
-import { LOCAL_RUNTIME_EVENT_KEEPALIVE_POLL_MS } from "./pinnedRuntimeEvents";
+import {
+  LOCAL_RUNTIME_EVENT_KEEPALIVE_POLL_MS,
+  REMOTE_RUNTIME_EVENT_IDLE_POLL_MS,
+} from "./pinnedRuntimeEvents";
 
 describe("preload OAuth bridge", () => {
   beforeEach(() => {
@@ -3528,7 +3531,7 @@ describe("per-chat runtime routing", () => {
 
       // Second poll leaves with the epoch-1 cursor and is still in flight when
       // the runtime restarts.
-      await vi.advanceTimersByTimeAsync(5_000);
+      await vi.advanceTimersByTimeAsync(REMOTE_RUNTIME_EVENT_IDLE_POLL_MS);
       expect(streamRequests).toHaveLength(2);
       expect(streamRequests[1]).toMatchObject({ cursor: 10 });
 
@@ -3562,7 +3565,7 @@ describe("per-chat runtime routing", () => {
       });
       // The fixed pump re-polls immediately; without the guard it waits out the
       // idle delay and re-polls from the restored cursor 10.
-      await vi.advanceTimersByTimeAsync(5_000);
+      await vi.advanceTimersByTimeAsync(REMOTE_RUNTIME_EVENT_IDLE_POLL_MS);
 
       expect(streamRequests).toHaveLength(3);
       expect(streamRequests[2]).toMatchObject({ cursor: 0, replay: false });
@@ -3823,8 +3826,8 @@ describe("per-chat runtime routing", () => {
 
       removeData();
       // The exit listener still owns the pump after the last data listener
-      // leaves, so it must poll again.
-      await vi.advanceTimersByTimeAsync(30_000);
+      // leaves, so it must poll again at the remote keepalive cadence.
+      await vi.advanceTimersByTimeAsync(REMOTE_RUNTIME_EVENT_IDLE_POLL_MS);
       expect(streamCalls).toBeGreaterThan(1);
       const callsBeforeLastListenerLeaves = streamCalls;
       removeExit();
@@ -3997,9 +4000,11 @@ describe("per-chat runtime routing", () => {
       expect(callback).toHaveBeenCalledTimes(1);
       expect(callback).toHaveBeenCalledWith(pushed);
 
-      // The next poll brings the same event; it is not delivered twice.
-      await vi.advanceTimersByTimeAsync(5_000);
+      // The next keepalive poll carries the cursor already advanced by the push
+      // (7, not 6), and any duplicate event is not delivered twice.
+      await vi.advanceTimersByTimeAsync(REMOTE_RUNTIME_EVENT_IDLE_POLL_MS);
       expect(streamRequests).toHaveLength(2);
+      expect(streamRequests[1].request).toEqual({ cursor: 7, limit: 200 });
       expect(callback).toHaveBeenCalledTimes(1);
 
       // A push from a restarted runtime is not dispatched; the pump re-polls

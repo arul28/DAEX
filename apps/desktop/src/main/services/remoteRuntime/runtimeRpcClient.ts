@@ -144,7 +144,13 @@ type OversizedLineState = {
 
 export class RuntimeRpcClient {
   private nextId = 1;
-  private buffer = "";
+  /**
+   * Partial-line chunks accumulated since the last newline. Scanning only each
+   * incoming chunk for `\n` and joining once per completed line keeps large
+   * chunked replies O(N) instead of O(N^2) string flattening.
+   */
+  private pendingChunks: string[] = [];
+  private pendingChars = 0;
   private oversizedLine: OversizedLineState | null = null;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly notificationHandlers = new Map<string, Set<(params: unknown) => void>>();
@@ -506,6 +512,7 @@ export class RuntimeRpcClient {
   private onData(chunk: string): void {
     if (this.closedError) return;
     this.lastInboundAtMs = Date.now();
+    let offset = 0;
     if (this.oversizedLine) {
       // An oversized line is being discarded as it streams. Drop chunks until
       // its terminating newline, then resume normal parsing on the remainder.
@@ -518,31 +525,53 @@ export class RuntimeRpcClient {
       this.oversizedLine = null;
       oversized.discardedChars += newline;
       this.rejectOversizedLine(oversized);
-      chunk = chunk.slice(newline + 1);
+      offset = newline + 1;
+      if (this.closedError) return;
     }
-    this.buffer += chunk;
-    while (true) {
-      const newline = this.buffer.indexOf("\n");
-      if (newline < 0) break;
-      const line = this.buffer.slice(0, newline).trim();
-      this.buffer = this.buffer.slice(newline + 1);
+    while (offset < chunk.length) {
+      const newline = chunk.indexOf("\n", offset);
+      if (newline < 0) {
+        const tail = offset === 0 ? chunk : chunk.slice(offset);
+        this.pendingChunks.push(tail);
+        this.pendingChars += tail.length;
+        // The leftover is one partial line. If it has outgrown the buffer cap,
+        // reject only the request it answers and discard the rest of the line as
+        // it streams — a single oversized response must not take down the shared
+        // connection (every project pane multiplexes over it). Note the cap
+        // bounds PARTIAL-LINE ACCUMULATION, not message size: a complete line
+        // delivered within one chunk is parsed regardless of length. Real
+        // transports chunk at ~64 KB, so any >16 MiB line lands here in practice.
+        if (this.pendingChars > MAX_RPC_BUFFER_CHARS) {
+          let prefix = "";
+          for (const part of this.pendingChunks) {
+            const need = OVERSIZED_LINE_PREFIX_CHARS - prefix.length;
+            if (need <= 0) break;
+            prefix += part.length <= need ? part : part.slice(0, need);
+          }
+          this.oversizedLine = {
+            prefix,
+            discardedChars: this.pendingChars,
+          };
+          this.pendingChunks = [];
+          this.pendingChars = 0;
+        }
+        return;
+      }
+      const piece = chunk.slice(offset, newline);
+      let rawLine: string;
+      if (this.pendingChunks.length > 0) {
+        if (piece.length > 0) this.pendingChunks.push(piece);
+        rawLine = this.pendingChunks.join("");
+        this.pendingChunks = [];
+        this.pendingChars = 0;
+      } else {
+        rawLine = piece;
+      }
+      offset = newline + 1;
+      const line = rawLine.trim();
       if (!line) continue;
       this.handleLine(line);
       if (this.closedError) return;
-    }
-    // The leftover is one partial line. If it has outgrown the buffer cap,
-    // reject only the request it answers and discard the rest of the line as
-    // it streams — a single oversized response must not take down the shared
-    // connection (every project pane multiplexes over it). Note the cap
-    // bounds PARTIAL-LINE ACCUMULATION, not message size: a complete line
-    // delivered within one chunk is parsed regardless of length. Real
-    // transports chunk at ~64 KB, so any >16 MiB line lands here in practice.
-    if (this.buffer.length > MAX_RPC_BUFFER_CHARS) {
-      this.oversizedLine = {
-        prefix: this.buffer.slice(0, OVERSIZED_LINE_PREFIX_CHARS),
-        discardedChars: this.buffer.length,
-      };
-      this.buffer = "";
     }
   }
 
@@ -648,6 +677,9 @@ export class RuntimeRpcClient {
   private failConnection(error: Error): void {
     if (this.closedError) return;
     this.closedError = error;
+    this.pendingChunks = [];
+    this.pendingChars = 0;
+    this.oversizedLine = null;
     this.rejectAll(error);
     for (const callback of this.disconnectCallbacks) {
       try {

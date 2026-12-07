@@ -651,4 +651,177 @@ describe("bootstrapPairedRuntime", () => {
       vi.useRealTimers();
     }
   });
+
+  it("races staggered Happy Eyeballs routes, cancels blackholed LAN attempts, and closes late-resolving losers", async () => {
+    initializeMock.mockResolvedValue({
+      runtimeInfo: { version: "1.0.0", multiProject: true },
+      capabilities: { projects: true },
+    });
+    callMock.mockResolvedValue([]);
+    vi.useFakeTimers();
+    try {
+      const multiRouteCredentials: DesktopPairedMachineCredentials = {
+        ...credentials,
+        endpoints: [
+          "ws://192.168.1.50:8787",
+          "ws://192.168.1.51:8787",
+          "wss://relay.example/connect/host-1",
+        ],
+        relayUrl: "wss://relay.example/connect/host-1",
+        endpointStates: [
+          { endpoint: "ws://192.168.1.50:8787/", lastSucceededAt: 1000 },
+          { endpoint: "ws://192.168.1.51:8787/", lastSucceededAt: 900 },
+        ],
+      };
+      const pairedStore = {
+        getForReference: vi.fn(() => multiRouteCredentials),
+        get: vi.fn(() => multiRouteCredentials),
+        save: vi.fn(() => multiRouteCredentials),
+        markEndpointFailed: vi.fn(),
+        forgetEndpoint: vi.fn(),
+        markEndpointSucceeded: vi.fn(() => multiRouteCredentials),
+      };
+      const lanSignals: AbortSignal[] = [];
+      const attemptIds: string[] = [];
+      const lateLoserTransport = transport();
+      let resolveLateLoser: ((t: SyncRuntimeTransport) => void) | null = null;
+      const relayTransport = transport();
+      const dialed: string[] = [];
+
+      const openTransport = vi.fn(async (opts: { endpoint?: string; signal?: AbortSignal; connectionAttempt?: { id: string; startedAtMs: number } }) => {
+        dialed.push(opts.endpoint ?? "");
+        if (opts.connectionAttempt?.id) attemptIds.push(opts.connectionAttempt.id);
+        if (opts.endpoint === "ws://192.168.1.50:8787/") {
+          if (opts.signal) lanSignals.push(opts.signal);
+          // Simulates a blackholed LAN socket that respects abort.
+          return await new Promise<SyncRuntimeTransport>((_resolve, reject) => {
+            opts.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+          });
+        }
+        if (opts.endpoint === "ws://192.168.1.51:8787/") {
+          if (opts.signal) lanSignals.push(opts.signal);
+          // Simulates a second LAN socket that resolves right AFTER Relay wins.
+          return await new Promise<SyncRuntimeTransport>((resolve) => {
+            resolveLateLoser = resolve;
+          });
+        }
+        return relayTransport;
+      });
+
+      const bootstrapPromise = bootstrapPairedRuntime({
+        target,
+        registry: { update: vi.fn(() => target) } as unknown as RemoteTargetRegistry,
+        pairedStore: pairedStore as unknown as DesktopPairedMachineStore,
+        appVersion: "1.0.0",
+        options: {
+          openTransport: openTransport as unknown as typeof import("./syncRuntimeTransport").openSyncRuntimeTransport,
+          getAccountRelayProof: vi.fn(async () => ({ userId: "account-a", token: "tok" })),
+        },
+      });
+
+      // Only the first LAN route launches at t = 0.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(dialed).toEqual(["ws://192.168.1.50:8787/"]);
+
+      // After the LAN head-start (400 ms), the second LAN route joins.
+      await vi.advanceTimersByTimeAsync(400);
+      expect(dialed).toEqual(["ws://192.168.1.50:8787/", "ws://192.168.1.51:8787/"]);
+
+      // After another 400 ms, Relay joins and wins immediately without waiting 3 s per LAN route.
+      await vi.advanceTimersByTimeAsync(400);
+      const result = await bootstrapPromise;
+
+      expect(result.result.route?.kind).toBe("relay");
+      // Every concurrent candidate in the race shares one connectionAttempt id so
+      // host arbitration rejects late losers instead of evicting the winner.
+      expect(attemptIds).toHaveLength(3);
+      expect(new Set(attemptIds).size).toBe(1);
+      expect(lanSignals).toHaveLength(2);
+      expect(lanSignals.every((signal) => signal.aborted)).toBe(true);
+      // Aborted losers must not be recorded as failed routes.
+      expect(pairedStore.markEndpointFailed).not.toHaveBeenCalled();
+
+      // A late-resolving loser transport must be closed cleanly immediately.
+      resolveLateLoser!(lateLoserTransport);
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+      expect(lateLoserTransport.close).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-queues aborted fallback routes with a newer connectionAttempt if the winning transport fails initialize", async () => {
+    initializeMock
+      .mockRejectedValueOnce(new Error("Sync connection closed during initialize."))
+      .mockResolvedValueOnce({
+        runtimeInfo: { version: "1.0.0", multiProject: true },
+        capabilities: { projects: true },
+      });
+    callMock.mockResolvedValue([]);
+    vi.useFakeTimers();
+    try {
+      const twoRouteCredentials: DesktopPairedMachineCredentials = {
+        ...credentials,
+        endpoints: ["ws://192.168.1.50:8787", "wss://relay.example/connect/host-1"],
+        relayUrl: "wss://relay.example/connect/host-1",
+      };
+      const pairedStore = {
+        getForReference: vi.fn(() => twoRouteCredentials),
+        get: vi.fn(() => twoRouteCredentials),
+        save: vi.fn(() => twoRouteCredentials),
+        markEndpointFailed: vi.fn(),
+        forgetEndpoint: vi.fn(),
+        markEndpointSucceeded: vi.fn(() => twoRouteCredentials),
+      };
+      const lanTransport = transport();
+      const relayTransport = transport();
+      let resolveLan!: (value: SyncRuntimeTransport) => void;
+      const relayAttempts: Array<{ id: string; startedAtMs: number }> = [];
+      let relayCalls = 0;
+
+      const openTransport = vi.fn(async (opts: { endpoint?: string; signal?: AbortSignal; connectionAttempt?: { id: string; startedAtMs: number } }) => {
+        if (opts.endpoint === "ws://192.168.1.50:8787/") {
+          return await new Promise<SyncRuntimeTransport>((resolve) => {
+            resolveLan = resolve;
+          });
+        }
+        relayCalls += 1;
+        if (opts.connectionAttempt) relayAttempts.push(opts.connectionAttempt);
+        if (relayCalls === 1) {
+          // First Relay dial is still pending when LAN wins, so it gets aborted.
+          return await new Promise<SyncRuntimeTransport>((_resolve, reject) => {
+            opts.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+          });
+        }
+        return relayTransport;
+      });
+
+      const bootstrapPromise = bootstrapPairedRuntime({
+        target,
+        registry: { update: vi.fn(() => target) } as unknown as RemoteTargetRegistry,
+        pairedStore: pairedStore as unknown as DesktopPairedMachineStore,
+        appVersion: "1.0.0",
+        options: {
+          openTransport: openTransport as unknown as typeof import("./syncRuntimeTransport").openSyncRuntimeTransport,
+          getAccountRelayProof: vi.fn(async () => ({ userId: "account-a", token: "tok" })),
+        },
+      });
+
+      // Let LAN stagger expire so Relay launches in parallel.
+      await vi.advanceTimersByTimeAsync(400);
+      expect(relayCalls).toBe(1);
+      // Now LAN resolves first (aborting Relay #1), then fails `initialize`.
+      // Relay must be re-queued and dialed again with a strictly newer attempt.
+      resolveLan(lanTransport);
+      const result = await bootstrapPromise;
+
+      expect(result.result.route?.kind).toBe("relay");
+      expect(relayCalls).toBe(2);
+      expect(relayAttempts).toHaveLength(2);
+      expect(relayAttempts[1]!.id).not.toBe(relayAttempts[0]!.id);
+      expect(relayAttempts[1]!.startedAtMs).toBeGreaterThan(relayAttempts[0]!.startedAtMs);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
