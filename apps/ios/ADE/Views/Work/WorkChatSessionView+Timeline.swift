@@ -685,7 +685,8 @@ extension WorkChatSessionView {
       },
       onOpenPr: { prNumber in
         Task { await onOpenPr(prNumber) }
-      }
+      },
+      onRunInBackground: onBackgroundCommand
     )
     .equatable()
   }

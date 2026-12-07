@@ -745,6 +745,8 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         return await chat.cancelDispatchedSteer({ ...args, sessionId } as never);
       case "stopTask":
         return await chat.stopTask({ sessionId, taskId: requiredArg(args, "taskId", name) });
+      case "backgroundCommand":
+        return await chat.backgroundCommand({ sessionId, itemId: requiredArg(args, "itemId", name) });
       case "restoreCancelledQueue":
         return await chat.restoreCancelledQueue({ ...args, sessionId } as never);
       case "recoverTurn":

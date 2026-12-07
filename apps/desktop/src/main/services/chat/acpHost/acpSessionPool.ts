@@ -223,6 +223,8 @@ export function createAcpSessionPool(): AcpSessionPool {
       await initializeAcpConnection({
         connection,
         dialect: args.dialect,
+        // Every session on a pooled chat process answers elicitations (`acpSession.ts`).
+        advertiseElicitation: true,
         ...(args.handshakeTimeoutMs !== undefined ? { timeoutMs: args.handshakeTimeoutMs } : {}),
       });
     } catch (error) {

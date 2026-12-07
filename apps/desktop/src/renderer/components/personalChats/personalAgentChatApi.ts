@@ -164,6 +164,7 @@ export function createPersonalAgentChatApi(bridge: PersonalChatsBridge): Machine
     cancelDispatchedSteer: (args: unknown) => call("cancelDispatchedSteer", args),
     interrupt: (args: unknown) => call("interrupt", args),
     stopTask: (args: unknown) => call("stopTask", args),
+    backgroundCommand: (args: unknown) => call("backgroundCommand", args),
     restoreCancelledQueue: (args: unknown) => call("restoreCancelledQueue", args),
     recoverTurn: (args: unknown) => call("recoverTurn", args),
     resolveUnprocessedMessage: (args: unknown) => call("resolveUnprocessedMessage", args),

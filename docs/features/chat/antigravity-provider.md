@@ -233,8 +233,13 @@ before each prompt and reads only the newest new step after it
 - `ask_question` ends the turn; DAEX raises a question card from the tool call
   (`dialect.asyncQuestions`), every question in the call's order, and sends
   the answer as the next message. A multi-select's own answer is the card's
-  free text on the same step. DAEX advertises no ACP elicitation, so agy's
-  elicitation form (`qN` / `qN_other` fields) never reaches it.
+  free text on the same step. DAEX advertises ACP elicitation (form and URL)
+  on chat processes, and agy 1.5.20 then also sends `elicitation/create` for
+  the same call (`toolCallId`, a `qN` field with `oneOf` options and a
+  `qN_other` free-text field; measured live). That form replaces the question
+  card and is answered in the turn (`answerAcpElicitation`); `qN_other` folds
+  into `qN` as its free-text answer. A cancelled form tells agy the question
+  was skipped.
 
 ### Skills, steering and goals
 

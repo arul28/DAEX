@@ -7598,6 +7598,24 @@ export type AgentChatStopTaskResult = {
 };
 
 /**
+ * Move one running foreground command (a Claude Bash or PowerShell call, by
+ * the tool row's `itemId`) to background work. The call returns to Claude at
+ * once, the command keeps running, and Claude is woken with its result when
+ * it exits. Claude only (`providerSupportsCommandBackgrounding`).
+ */
+export type AgentChatBackgroundCommandArgs = {
+  sessionId: string;
+  itemId: string;
+};
+
+export type AgentChatBackgroundCommandResult = {
+  sessionId: string;
+  itemId: string;
+  moved: boolean;
+  reason?: string;
+};
+
+/**
  * Send a note to one subagent (`taskId` as the subagent row names it). A
  * running subagent folds it in; one that already finished takes it as a
  * follow-up task. Runtimes without per-subagent messaging refuse it.

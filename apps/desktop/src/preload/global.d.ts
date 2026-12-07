@@ -451,6 +451,8 @@ import type {
   AgentChatValidateCrossMachineSourceArgs,
   AgentChatInterruptArgs,
   AgentChatInterruptResult,
+  AgentChatBackgroundCommandArgs,
+  AgentChatBackgroundCommandResult,
   AgentChatStopTaskArgs,
   AgentChatStopTaskResult,
   AgentChatMessageSubagentArgs,
@@ -3202,6 +3204,11 @@ declare global {
           args: AgentChatStopTaskArgs,
           pin: OpenProjectBinding,
         ) => Promise<AgentChatStopTaskResult>;
+        /** Move one running Claude command to background work (`chat.backgroundCommand`). */
+        backgroundCommand: (
+          args: AgentChatBackgroundCommandArgs,
+          pin: OpenProjectBinding,
+        ) => Promise<AgentChatBackgroundCommandResult>;
         /** Note or follow-up task to one subagent (Muse: `subagent/sendMessage` / `followupTask`). */
         messageSubagent: (
           args: AgentChatMessageSubagentArgs,

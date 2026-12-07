@@ -7150,6 +7150,18 @@ struct AgentChatStopTaskRequest: Codable, Equatable {
   var taskId: String
 }
 
+/// `chat.backgroundCommand`: move one running Claude command (its tool row's
+/// item id) to background work.
+struct AgentChatBackgroundCommandRequest: Codable, Equatable {
+  var sessionId: String
+  var itemId: String
+}
+
+struct AgentChatBackgroundCommandResult: Decodable, Equatable {
+  var moved: Bool
+  var reason: String?
+}
+
 struct AgentChatHandoffRequest: Codable, Equatable {
   var sourceSessionId: String
   var targetModelId: String

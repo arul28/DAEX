@@ -58,6 +58,24 @@ export function providerSupportsPerTaskStop(provider: string | null | undefined)
   return isSupported(chatProfileFor(provider).stop.perTask);
 }
 
+/**
+ * Providers that can move one running foreground command to background work
+ * (`chat.backgroundCommand`). Only Claude: the Agent SDK's
+ * `Query.backgroundTasks(toolUseId)` is Claude Code's own Ctrl+B. Codex,
+ * Copilot and the others start background commands only when the agent asks.
+ */
+export function providerSupportsCommandBackgrounding(provider: string | null | undefined): boolean {
+  return String(provider ?? "").trim() === "claude";
+}
+
+/** Shell tools whose running call `chat.backgroundCommand` can move (Claude Code's Bash, or PowerShell on Windows). */
+export function isBackgroundableCommandTool(toolName: string | null | undefined): boolean {
+  return toolName === "Bash" || toolName === "PowerShell";
+}
+
+/** How long a command runs before its row offers "Run in background", so quick ones never flash it. */
+export const COMMAND_BACKGROUND_REVEAL_MS = 2_000;
+
 /** What each mode stops besides the active turn. */
 const STOP_MODE_EFFECTS: Record<AgentChatStopMode, { clearsQueue: boolean; stopsBackground: boolean; stopsChildren: boolean }> = {
   stop_only: { clearsQueue: false, stopsBackground: false, stopsChildren: false },

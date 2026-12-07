@@ -138,6 +138,7 @@ import {
   type FoldedMessageSource,
 } from "./userMessageBody";
 import { ChatFindLayer } from "./ChatFindLayer";
+import { ChatCommandBackgroundingProvider } from "./ChatCommandBackgroundAction";
 import { ChipPrOpensInProjectContext } from "./chatPrProjectOpen";
 import type { ChatFindSource, ChatFindSourceSnapshot } from "./useChatFindIndex";
 import type { ChatThreadComment } from "../../../shared/threadComments";
@@ -10789,6 +10790,7 @@ function AgentChatMessageListMain({
     <ProofCitationProvider artifacts={proofArtifacts} allowLocalArtifactProtocol={allowLocalProofArtifactProtocol}>
     <SceneAnswerContext.Provider value={sceneAnswers}>
     <RowEntranceGateContext.Provider value={rowEntranceGate}>
+    <ChatCommandBackgroundingProvider sessionId={sessionId} provider={sessionProvider}>
     <div
       ref={listRootRef}
       data-chat-message-list-root=""
@@ -10930,6 +10932,7 @@ function AgentChatMessageListMain({
         />
       ) : null}
     </div>
+    </ChatCommandBackgroundingProvider>
     </RowEntranceGateContext.Provider>
     </SceneAnswerContext.Provider>
     </ProofCitationProvider>

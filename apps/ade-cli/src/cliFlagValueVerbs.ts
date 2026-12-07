@@ -232,7 +232,7 @@ function buildCommandFamilyVerbs(): ReadonlyMap<string, ReadonlySet<string>> {
     messages model-catalog models move names notify pending pending-inputs promote read recover recovery
     reparent resolve-message resolve-unprocessed respond restart restart-session restore-cancelled-queue
     restore-queue resume resume-now rewind rewind-files rm scheduled-work send set-parent show side side-chat
-    slash status steer stop stop-task subagent subagent-transcript subagents switch-account transcript
+    slash status steer stop stop-task background-command subagent subagent-transcript subagents switch-account transcript
     unarchive undo-stop unprocessed update updateSession wait waits`), ...CHAT_SELF_REPORT_SUBCOMMANDS]);
   add(["chat scheduled-work"], SCHEDULED_WORK_OPERATIONS);
   add(["chat deleted"], words("list ls reopen restore undo remove rm delete"));

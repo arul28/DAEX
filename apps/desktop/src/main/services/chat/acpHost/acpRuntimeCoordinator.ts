@@ -27,7 +27,11 @@ import {
   type OpenAcpSessionArgs,
 } from "./acpSession";
 import type { AcpPendingPermission } from "./acpPermissionBridge";
-import type { AcpSessionConfigOption } from "./acpProtocolTypes";
+import type {
+  AcpCreateElicitationRequest,
+  AcpCreateElicitationResponse,
+  AcpSessionConfigOption,
+} from "./acpProtocolTypes";
 import { behaviorOf, type AcpBackgroundWork, type AcpDialect, type AcpSlashCommand, type AcpSpawnPlan } from "./acpHostTypes";
 import { BRAND } from "../../../../shared/brand";
 
@@ -119,6 +123,12 @@ export type AcpRuntimeCoordinatorCallbacks<TSteer> = {
   /** Never before the runtime exists: an early request waits for it. */
   onPermissionRequested: (runtime: AcpRuntimeState<TSteer>, pending: AcpPendingPermission) => void;
   onPermissionSettled: (runtime: AcpRuntimeState<TSteer> | null, requestId: string) => void;
+  /** Absent: every `elicitation/create` is cancelled. */
+  onElicitationRequested?: (
+    runtime: AcpRuntimeState<TSteer> | null,
+    request: AcpCreateElicitationRequest,
+    signal: AbortSignal,
+  ) => Promise<AcpCreateElicitationResponse>;
   onSlashCommands: (runtime: AcpRuntimeState<TSteer> | null, commands: AcpSlashCommand[]) => void;
   onConfigOptions: (
     runtime: AcpRuntimeState<TSteer> | null,
@@ -584,6 +594,12 @@ export async function createAcpRuntime<TSteer>(
           else earlyPermissions.push(pending);
         },
         onPermissionSettled: (requestId) => args.callbacks.onPermissionSettled(runtime, requestId),
+        ...(args.callbacks.onElicitationRequested
+          ? {
+              onElicitationRequested: (request: AcpCreateElicitationRequest, signal: AbortSignal) =>
+                args.callbacks.onElicitationRequested!(runtime, request, signal),
+            }
+          : {}),
         onSlashCommands: (commands) => {
           if (runtime) args.callbacks.onSlashCommands(runtime, commands);
           else pendingSlashCommands = commands;

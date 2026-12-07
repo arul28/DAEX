@@ -514,6 +514,21 @@ rows a provider cannot honour. Codex stops background work via
 per chat and drives `Cmd+.`. CLI: `daex chat interrupt --stop-children
 [--stop-background]`, `daex chat stop-task <session> <taskId>`.
 
+### Run in background (Claude)
+
+A main-thread Claude Bash/PowerShell call that has run for 2 s
+(`COMMAND_BACKGROUND_REVEAL_MS`) shows **Run in background** on its row
+(`ChatCommandBackgroundAction`, iOS `WorkToolCardView`). It calls
+`chat.backgroundCommand` (`daex chat background-command <session> <itemId>`),
+which is the Agent SDK's `Query.backgroundTasks(toolUseId)`: Claude Code's own
+Ctrl+B for that call. The call returns "running in the background" to Claude at
+once and the turn carries on (Claude usually ends it), so the person keeps
+chatting. The command is then a background task like one Claude started: the
+chat shows **Background work**, the Stop menu counts it in "Turn + background",
+a plain Stop leaves it running, and its task notification wakes Claude with the
+result. A call Claude started with `run_in_background`, a subagent's call or
+another provider's command shows no action (`providerSupportsCommandBackgrounding`).
+
 ### Context meter and Compact first
 
 - `ContextUsageDial` shows a percent only for `state: "measured"`; the tick
@@ -902,11 +917,16 @@ list scrolls, minimize (`⌄`) is not decline (`×`). Keys: `1-9` pick, `↵`,
 paste and attachments work); secret answers use a masked input. Responses go
 through `ade.agentChat.respondToInput`.
 
-**MCP elicitations:** Codex form schemas become paged questions; URL mode shows
-Allow once / Deny (Always allow only when `_meta.persist` allows). Claude
-(`onElicitation`) raises the same card; in Claude full-auto DAEX answers it
-(empty or fully defaulted forms accepted, else declined). Codex full-auto never
-auto-answers.
+**MCP elicitations:** one card for every provider (`mcpElicitation.ts`
+`buildMcpElicitationCard`): Claude `onElicitation`, Codex
+`mcpServer/elicitation/request`, Copilot `onElicitationRequest` and ACP
+`elicitation/create`. Form schemas become paged questions; URL mode shows
+**Open authorization** with Allow once / Deny (Always allow only when Codex's
+`_meta.persist` offers a scope). A server's own choices are its form's enum
+field, shown under the server's labels and sent back as picked, so "Always
+allow for this file" is the server's own persistent grant. A form is never
+answered for the person, full-auto included; an automation run with nobody
+behind it declines it like any card.
 
 ### Private secret card
 

@@ -895,6 +895,7 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     cancelDispatchedSteer: (args: unknown) => call("cancelDispatchedSteer", args),
     interrupt: acting((args: unknown) => call("interrupt", args)),
     stopTask: acting((args: unknown) => call("stopTask", args)),
+    backgroundCommand: acting((args: unknown) => call("backgroundCommand", args)),
     restoreCancelledQueue: (args: unknown) => call("restoreCancelledQueue", args),
     recoverTurn: acting((args: unknown) => call("recoverTurn", args)),
     resolveUnprocessedMessage: (args: unknown) => call("resolveUnprocessedMessage", args),

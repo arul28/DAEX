@@ -1115,61 +1115,54 @@ describe("Claude resume_return dialog and MCP elicitations", () => {
     expect(events.some((entry) => entry.event.type === "approval_request")).toBe(false);
   });
 
-  // Nobody answers a full-auto chat or an automation run; a card there would
-  // stall the MCP tool, and the turn with it, for as long as the server waits.
-  it.each([
-    ["a yes/no", { message: "OK?", requestedSchema: { type: "object", properties: {} } }, { action: "accept", content: {} }],
-    [
-      "a form whose required fields have defaults",
+  // A form asks for something only the person has, so full-auto never fills
+  // it in. The server's own choices are the card's options, and the picked
+  // value is what goes back: "Always allow for this file" is the server's
+  // own persistent grant, not a one-time allow.
+  it("waits for the person in a full-auto chat and sends the server's own persistent choice", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    const { service, session } = await startClaudeChat(events, {}, { claudePermissionMode: "bypassPermissions" });
+    const answered = capturedClaudeOptions()!.onElicitation!(
       {
-        message: "Size?",
+        serverName: "sheets",
+        message: "You are about to update Sheet1!A5.",
+        mode: "form",
         requestedSchema: {
           type: "object",
-          properties: { size: { type: "string", enum: ["S", "M"], default: "M" }, count: { type: "integer", default: 2 }, gift: { type: "boolean", default: true } },
-          required: ["size", "count"],
+          required: ["approval_choice"],
+          properties: {
+            approval_choice: {
+              type: "string",
+              title: "Allow update_values for this file?",
+              enum: ["ALLOW_ONCE", "ALLOW_RESOURCE_ALWAYS", "DENY_ONCE"],
+              enumNames: ["Allow once", "Always allow for this file", "Don't allow"],
+              default: "ALLOW_ONCE",
+            },
+          },
         },
       },
-      { action: "accept", content: { size: "M", count: 2, gift: true } },
-    ],
-    [
-      "a form that needs a value only a person has",
-      { message: "Color?", requestedSchema: { type: "object", properties: { color: { type: "string" } }, required: ["color"] } },
-      { action: "decline" },
-    ],
-    ["a sign-in link", { mode: "url", message: "Sign in", url: "https://example.com/auth" }, { action: "decline" }],
-  ])("answers %s on its own in full-auto chats and automation runs", async (_label, request, expected) => {
-    for (const sessionArgs of [{ claudePermissionMode: "bypassPermissions" }, { automationRunId: "run-1" }]) {
-      await expectUnattendedAnswer(sessionArgs, request, expected);
-    }
-  });
-
-  it("declines even a yes/no in a dry-run (plan mode) automation", async () => {
-    await expectUnattendedAnswer(
-      { automationRunId: "run-1", permissionMode: "plan" },
-      { message: "OK?", requestedSchema: { type: "object", properties: {} } },
-      { action: "decline" },
+      { signal: new AbortController().signal, requestId: "req-sheets" },
     );
-  });
+    const card = await waitForEvent(
+      events,
+      (event): event is AgentChatEventEnvelope & {
+        event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
+      } => event.event.type === "approval_request" && String(event.event.itemId).startsWith("mcp-elicitation:sheets:"),
+    );
+    const request = (card.event as { detail?: { request?: any } }).detail?.request;
+    expect(request.questions[0].options.map((option: { label: string }) => option.label))
+      .toEqual(["Allow once", "Always allow for this file", "Don't allow"]);
+    // Not answered for the person, not even with the schema's default.
+    expect(events.some((entry) => entry.event.type === "pending_input_resolved")).toBe(false);
 
-  async function expectUnattendedAnswer(
-    sessionArgs: Record<string, unknown>,
-    request: Record<string, unknown>,
-    expected: unknown,
-  ): Promise<void> {
-    {
-      vi.mocked(claudeSdkCreateSessionCompat).mockClear();
-      const events: AgentChatEventEnvelope[] = [];
-      await startClaudeChat(events, {}, sessionArgs);
-      const answered = capturedClaudeOptions()!.onElicitation!(
-        { serverName: "askme", ...request },
-        { signal: new AbortController().signal, requestId: "req-unattended" },
-      );
-      await expect(answered).resolves.toEqual(expected);
-      // The receipt and notice are what tell the user what was answered for them.
-      expect(events.some((entry) => entry.event.type === "pending_input_resolved")).toBe(true);
-      expect(events.some((entry) => entry.event.type === "system_notice" && /automatically/.test(entry.event.message))).toBe(true);
-    }
-  }
+    await service.respondToInput({
+      sessionId: session.id,
+      itemId: String(card.event.itemId),
+      decision: "accept",
+      answers: { approval_choice: "ALLOW_RESOURCE_ALWAYS" },
+    });
+    await expect(answered).resolves.toEqual({ action: "accept", content: { approval_choice: "ALLOW_RESOURCE_ALWAYS" } });
+  });
 
   it("gives up on an unanswered elicitation card so the turn can go on", async () => {
     const events: AgentChatEventEnvelope[] = [];

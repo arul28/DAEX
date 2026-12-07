@@ -314,6 +314,7 @@ private struct WorkWebSearchSource: Identifiable {
 struct WorkToolCardView: View, Equatable {
   static func == (lhs: WorkToolCardView, rhs: WorkToolCardView) -> Bool {
     lhs.toolCard == rhs.toolCard && lhs.isExpanded == rhs.isExpanded
+      && (lhs.onRunInBackground == nil) == (rhs.onRunInBackground == nil)
   }
 
   let toolCard: WorkToolCardModel
@@ -325,9 +326,21 @@ struct WorkToolCardView: View, Equatable {
   let onToggle: () -> Void
   let onOpenFile: (String) -> Void
   let onOpenPr: (Int) -> Void
+  /// `chat.backgroundCommand`: set only for a Claude chat whose machine takes it.
+  var onRunInBackground: (@MainActor (String) async -> Void)? = nil
 
   @Environment(\.openURL) private var openURL
   @State private var resultExpanded = false
+  @State private var backgroundRevealed = false
+  @State private var movingToBackground = false
+
+  /// A running Claude Bash/PowerShell call Claude did not already start in the background.
+  private var canRunInBackground: Bool {
+    guard onRunInBackground != nil, toolCard.status == .running,
+          toolCard.toolName == "Bash" || toolCard.toolName == "PowerShell" else { return false }
+    let compactArgs = (toolCard.argsText ?? "").replacingOccurrences(of: " ", with: "")
+    return !compactArgs.contains("\"run_in_background\":true")
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
@@ -339,6 +352,27 @@ struct WorkToolCardView: View, Equatable {
         }
       }
       .buttonStyle(.plain)
+
+      if canRunInBackground && backgroundRevealed, let onRunInBackground {
+        // Desktop's "Run in background": shown after a moment so quick commands never flash it.
+        Button {
+          guard !movingToBackground else { return }
+          movingToBackground = true
+          Task { @MainActor in
+            await onRunInBackground(toolCard.id)
+            movingToBackground = false
+          }
+        } label: {
+          Label(movingToBackground ? "Moving…" : "Run in background", systemImage: "arrow.down.right.circle")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.accent)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(movingToBackground)
+        .accessibilityLabel("Run this command in the background")
+      }
 
       if isExpanded {
         VStack(alignment: .leading, spacing: 10) {
@@ -458,6 +492,11 @@ struct WorkToolCardView: View, Equatable {
     )
     .workCollapsedCardPeek(enabled: !isExpanded && peekText != nil, onExpand: onToggle) {
       WorkStructuredOutputBlock(title: "Result", text: peekText ?? "")
+    }
+    .task(id: canRunInBackground) {
+      guard canRunInBackground, !backgroundRevealed else { return }
+      try? await Task.sleep(nanoseconds: 2_000_000_000)
+      if !Task.isCancelled { backgroundRevealed = true }
     }
   }
 

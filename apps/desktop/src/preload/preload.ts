@@ -870,6 +870,8 @@ import type {
   AgentChatCrossMachineBatchMoveRecord,
   AgentChatInterruptArgs,
   AgentChatInterruptResult,
+  AgentChatBackgroundCommandArgs,
+  AgentChatBackgroundCommandResult,
   AgentChatStopTaskArgs,
   AgentChatStopTaskResult,
   AgentChatMessageSubagentArgs,
@@ -10617,6 +10619,17 @@ const adeBridge = {
       agentChatSummaryCache.clear();
       return result;
     },
+    backgroundCommand: async (
+      args: AgentChatBackgroundCommandArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<AgentChatBackgroundCommandResult> =>
+      callPinnedOrBoundRuntimeActionOr<AgentChatBackgroundCommandResult>(
+        pin,
+        "chat",
+        "backgroundCommand",
+        { args },
+        () => ipcRenderer.invoke(IPC.agentChatBackgroundCommand, args),
+      ),
     restoreCancelledQueue: async (
       args: AgentChatRestoreCancelledQueueArgs,
       pin?: OpenProjectBinding | null,

@@ -32,6 +32,7 @@ import { computerUseActionText } from "../../../shared/computerUseActionPresenta
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { withChatPin } from "./chatMachinePin";
 import { BRAND } from "../../../shared/brand";
+import { ChatCommandBackgroundAction } from "./ChatCommandBackgroundAction";
 
 const NAVIGATION_SURFACES = new Set(["work", "lanes", "cto"]);
 const WORK_LOG_DETAIL_TRUNCATE_LIMIT = 500;
@@ -574,11 +575,12 @@ function ToolCallRow({
 
   return (
     <div className="min-w-0 max-w-full overflow-hidden">
+      <div className="flex w-full min-w-0 max-w-full items-center">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        className="flex w-full min-w-0 max-w-full items-center gap-2.5 rounded-[6px] px-1.5 py-1 text-left transition-colors hover:bg-fg/[0.025]"
+        className="flex w-full min-w-0 max-w-full flex-1 items-center gap-2.5 rounded-[6px] px-1.5 py-1 text-left transition-colors hover:bg-fg/[0.025]"
       >
         {workLogStatusGlyph(entry)}
         {scoutLead ? (
@@ -611,6 +613,8 @@ function ToolCallRow({
           </span>
         ) : null}
       </button>
+      <ChatCommandBackgroundAction entry={entry} />
+      </div>
       {fileTarget ? (
         <div className="mt-1 ml-[18px] flex min-w-0 max-w-full">
           <button

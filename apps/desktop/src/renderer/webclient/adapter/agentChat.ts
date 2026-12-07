@@ -616,6 +616,15 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
         false,
       );
     },
+    backgroundCommand: async (args: unknown, pin?: RuntimePinArg) => {
+      guardPin("backgroundCommand", pin);
+      return await call(
+        "chat.backgroundCommand",
+        args,
+        { sessionId: "", itemId: "", moved: false },
+        false,
+      );
+    },
     restoreCancelledQueue: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("restoreCancelledQueue", pin);
       return await call<AgentChatRestoreCancelledQueueResult>(

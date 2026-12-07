@@ -4500,6 +4500,7 @@ const CHAT_ACTION_SCOPE = new Map<string, "mesh" | "self">([
   ["interrupt", "mesh"],
   ["interruptWithQueueMode", "mesh"],
   ["stopTask", "mesh"],
+  ["backgroundCommand", "mesh"],
   ["messageSubagent", "mesh"],
   ["controlSubagent", "mesh"],
   // Tears down the target's runtime after its turn (or at once with stopFirst).

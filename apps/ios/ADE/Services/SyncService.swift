@@ -18732,6 +18732,21 @@ final class SyncService: ObservableObject {
     )
   }
 
+  /// Moves a running Claude Bash/PowerShell call to background work. Claude
+  /// carries on and is woken with the result when the command exits.
+  func backgroundChatCommand(sessionId: String, itemId: String) async throws -> AgentChatBackgroundCommandResult {
+    let action = chatActionName("chat.backgroundCommand", sessionId: sessionId)
+    try requireInvokableRemoteAction(action)
+    let scope = chatCommandScope(for: sessionId)
+    let raw = try await sendChatCommand(
+      action: action,
+      payload: AgentChatBackgroundCommandRequest(sessionId: sessionId, itemId: itemId),
+      targetProjectId: scope.projectId,
+      targetProjectRootPath: scope.rootPath
+    )
+    return try decode(raw, as: AgentChatBackgroundCommandResult.self)
+  }
+
   func stopChatTask(sessionId: String, taskId: String) async throws {
     let action = chatActionName("chat.stopTask", sessionId: sessionId)
     try requireInvokableRemoteAction(action)

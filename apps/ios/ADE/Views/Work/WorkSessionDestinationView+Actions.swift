@@ -638,6 +638,22 @@ extension WorkSessionDestinationView {
   }
 
   @MainActor
+  func backgroundChatCommand(itemId: String) async {
+    do {
+      let result = try await syncService.backgroundChatCommand(sessionId: sessionId, itemId: itemId)
+      if result.moved {
+        ADEHaptics.success()
+        errorMessage = nil
+      } else {
+        errorMessage = result.reason ?? "The command could not be moved to the background."
+      }
+      await refreshChatStateAfterAction(forceRemote: true)
+    } catch {
+      ADEHaptics.error()
+      errorMessage = error.localizedDescription
+    }
+  }
+
   func stopChatTask(taskId: String) async {
     do {
       try await syncService.stopChatTask(sessionId: sessionId, taskId: taskId)

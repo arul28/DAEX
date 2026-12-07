@@ -60,7 +60,7 @@ files are listed in the provider docs; renderer chat files in
 | `main/services/chat/externalChatHistoryImport.ts` | Import of external Claude and Codex chats. |
 | `main/services/chat/chatTranscriptEntries.ts`, `chatTranscriptHistoryPager.ts`, `chatTextBatching.ts`, `shared/chatEventCompaction.ts`, `shared/markdownUnclosedCode.ts` | Transcript text, paging, batching, compaction, mid-code-span boundary detection ([transcript doc](transcript-and-turns.md)). |
 | `main/services/chat/runtimeEvents.ts`, `contextCompactionEmitter.ts`, `turnDiffSummary.ts`, `turnFileDiff.ts` | Canonical events, compaction events, turn diffs. |
-| `main/services/chat/pendingInputRecovery.ts`, `shared/pendingInputRequest.ts`, `sessionApprovalGrants.ts`, `codexMcpElicitation.ts` | Pending input after restart, untyped reader, session grants, MCP elicitations. |
+| `main/services/chat/pendingInputRecovery.ts`, `shared/pendingInputRequest.ts`, `sessionApprovalGrants.ts`, `mcpElicitation.ts`, `codexMcpToolApproval.ts` | Pending input after restart, untyped reader, session grants, the shared MCP elicitation card, Codex's MCP tool approval. |
 | `main/services/chat/turnEndQuestionCheck.ts`, `turnEndAsk.ts`, `awaitingOwnWorkTracker.ts`, `statusLineStaleCheck.ts`, `settleNudgeSweep.ts` | Jev checks on chats. |
 | `main/services/jev/*`, `shared/jevSettings.ts` | Jev decisions. |
 | `main/services/chat/nextPromptSuggestion.ts` | Next-prompt suggestions. |
@@ -997,7 +997,9 @@ The goal shows first in the actions drawer and as a Work-row glyph
   card. `daex chat waits`, `daex chat wait --cancel <id>`.
 - `daex chat send <B> --after <A>` sends B's prompt once A is idle.
 - Long Claude MCP calls and subagents move to Background after 2 min
-  (`CLAUDE_AUTO_BACKGROUND_TASKS`) and wake the agent when done.
+  (`CLAUDE_AUTO_BACKGROUND_TASKS`) and wake the agent when done. A running
+  Bash/PowerShell call moves on request: **Run in background** /
+  `chat.backgroundCommand` ([composer doc](composer-and-ui.md#run-in-background-claude)).
 - `chat.holdBackgroundWork` / `daex chat wait --background`: rows show
   **Background work ×N**; `daex chat status` reports `WAITING`. Claude and
   OpenCode wake their agent themselves; for Codex DAEX re-reads held terminals
@@ -2226,14 +2228,28 @@ unanswerable dialog, so the list is a capability claim.
 
 Lightweight and embedder-owned personal chats declare none.
 
-### Claude MCP elicitations
+### MCP elicitations, every provider
 
-`buildClaudeElicitationHandler` raises the same card Codex and Copilot raise
-(form → `structured_question`, URL → **Open authorization**), parked on
-`runtime.approvals` so every turn end settles it. In full-auto chats and
-automation runs DAEX answers itself (empty or fully defaulted forms accepted,
-everything else declined) with a notice; elsewhere the card waits 5 min
-(`CLAUDE_MCP_ELICITATION_TIMEOUT_MS`) then cancels. No **Always allow**.
+`mcpElicitation.ts` is the one layer: `buildMcpElicitationCard` turns any
+provider's request into the card (form → `structured_question`, URL →
+**Open authorization**, the link also in the text) and `mcpElicitationAnswer`
+turns the answer into the MCP result (decline is the person's no; a cancel,
+timeout or turn end is `cancel`). Claude (`buildClaudeElicitationHandler`),
+Copilot and ACP agents (`answerAcpElicitation`) wait on the shared card path
+(`askMcpElicitation` → `parkLocalPendingInput`); Codex keeps its JSON-RPC
+request in `runtime.approvals` for restart recovery and uses the same card and
+translation. A deny-by-fallback host policy declines with a receipt. Forms are
+never filled for the person (full-auto included); an automation run declines
+through `refuseCardNobodyCanAnswer`. Claude's card gives up after 5 min
+(`CLAUDE_MCP_ELICITATION_TIMEOUT_MS`). A form's enum is the server's own
+choice list, so a persistent option (`ALLOW_RESOURCE_ALWAYS`) is reachable and
+sent as picked; only Codex adds a session scope (`_meta.persist`).
+
+Providers without host elicitation (checked 2026-12-06): Cursor 1.5.2 has
+none (1.5.5 adds a URL-only `onMcpElicitation`); Droid 0.11.0 exposes only
+its own permission and AskUser elicitations; Pi's MCP client (`pi-mcp` 1.8.0)
+has no `elicitation/create` handler; Muse 1.4.25 has no elicitation API;
+OpenCode 2.4.x forms carry its `question` tool, not MCP elicitation.
 
 ### Refusal fallback follows the model
 

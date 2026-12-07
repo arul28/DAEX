@@ -536,6 +536,7 @@ export const IPC = {
   agentChatCancelDispatchedSteer: "ade.agentChat.cancelDispatchedSteer",
   agentChatInterrupt: "ade.agentChat.interrupt",
   agentChatStopTask: "ade.agentChat.stopTask",
+  agentChatBackgroundCommand: "ade.agentChat.backgroundCommand",
   agentChatMessageSubagent: "ade.agentChat.messageSubagent",
   agentChatControlSubagent: "ade.agentChat.controlSubagent",
   agentChatRestartSession: "ade.agentChat.restartSession",

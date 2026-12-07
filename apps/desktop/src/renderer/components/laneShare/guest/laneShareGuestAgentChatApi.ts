@@ -327,6 +327,7 @@ export function createLaneShareGuestAgentChatApi(
     reactToMessage: boundChatRefusal("Reacting to a message", WHERE),
     recoverTurn: boundChatRefusal("Turn recovery", WHERE),
     stopTask: boundChatRefusal("Stopping a subagent", WHERE),
+    backgroundCommand: boundChatRefusal("Moving a command to the background", WHERE),
     startSideChat: boundChatRefusal("A side chat", WHERE),
     cancelSteer: (args: Record<string, unknown>) => call<void>("chat.cancelSteer", args),
     interrupt: (args: Record<string, unknown>) => call("chat.interrupt", args),

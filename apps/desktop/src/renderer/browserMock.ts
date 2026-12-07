@@ -10753,6 +10753,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         cancelledQueuedCount: 0,
       }),
       stopTask: resolvedArg({ sessionId: "", taskId: "", stopped: false }),
+      backgroundCommand: resolvedArg({ sessionId: "", itemId: "", moved: false }),
       restartSession: resolvedArg({ sessionId: "", restarted: true, stoppedTurn: false, backgroundJobsStopped: 0 }),
       restoreCancelledQueue: resolvedArg<AgentChatRestoreCancelledQueueResult>({
         restored: false,

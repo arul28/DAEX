@@ -280,7 +280,7 @@ function createLineSplitter(onLine: (line: string) => void): {
   };
 }
 
-function buildClientCapabilities(dialect: AcpDialect): AcpClientCapabilities {
+function buildClientCapabilities(dialect: AcpDialect, options: { elicitation?: boolean } = {}): AcpClientCapabilities {
   const capabilities: AcpClientCapabilities = {};
   // Honest by default. ADE does not serve the agent's file reads, so it must
   // not claim it can. An agent that believes the client owns the file system
@@ -289,6 +289,9 @@ function buildClientCapabilities(dialect: AcpDialect): AcpClientCapabilities {
     capabilities.fs = { readTextFile: true, writeTextFile: true };
   }
   if (dialect.advertiseTerminalCapability) capabilities.terminal = true;
+  // Only a connection whose sessions answer `elicitation/create` (a chat's
+  // pooled process) claims it; a probe or one-shot prompt has no card to show.
+  if (options.elicitation) capabilities.elicitation = { form: {}, url: {} };
   if (dialect.clientCapabilityMeta) capabilities._meta = { ...dialect.clientCapabilityMeta };
   return capabilities;
 }
@@ -774,6 +777,8 @@ export async function initializeAcpConnection(args: {
   connection: AcpConnection;
   dialect: AcpDialect;
   timeoutMs?: number;
+  /** Advertise `elicitation` (form and URL): set by chat sessions, which raise the card. */
+  advertiseElicitation?: boolean;
 }): Promise<AcpInitializeResponse> {
   const { connection, dialect } = args;
   try {
@@ -781,7 +786,7 @@ export async function initializeAcpConnection(args: {
       ACP_METHOD.initialize,
       {
         protocolVersion: ACP_PROTOCOL_VERSION,
-        clientCapabilities: buildClientCapabilities(dialect),
+        clientCapabilities: buildClientCapabilities(dialect, { elicitation: args.advertiseElicitation === true }),
         clientInfo: dialect.clientInfo,
         ...(dialect.initializeMeta ? { _meta: { ...dialect.initializeMeta } } : {}),
       },

@@ -604,6 +604,15 @@ export class PersonalChatScope {
         });
         break;
       }
+      case "backgroundCommand": {
+        const sessionId = readSessionId(args);
+        await this.requirePersonalSession(service, sessionId);
+        result = await service.backgroundCommand({
+          sessionId,
+          itemId: requiredString(args.itemId, "itemId"),
+        });
+        break;
+      }
       case "restoreCancelledQueue":
         await this.requirePersonalSession(service, readSessionId(args));
         result = await service.restoreCancelledQueue(args as never);

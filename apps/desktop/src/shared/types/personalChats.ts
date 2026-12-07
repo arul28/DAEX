@@ -11,6 +11,7 @@ import type {
   AgentChatEventHistorySnapshot,
   AgentChatInterruptArgs,
   AgentChatStopTaskArgs,
+  AgentChatBackgroundCommandArgs,
   AgentChatRestoreCancelledQueueArgs,
   AgentChatDispatchSteerArgs,
   AgentChatEditSteerArgs,
@@ -54,6 +55,7 @@ export const PERSONAL_CHAT_ACTIONS = [
   "interrupt",
   "interruptWithQueueMode",
   "stopTask",
+  "backgroundCommand",
   "restoreCancelledQueue",
   "recoverTurn",
   "resolveUnprocessedMessage",
@@ -164,6 +166,7 @@ export type PersonalChatCallArgs =
   | { action: "interrupt"; args: AgentChatInterruptArgs }
   | { action: "interruptWithQueueMode"; args: AgentChatInterruptArgs }
   | { action: "stopTask"; args: AgentChatStopTaskArgs }
+  | { action: "backgroundCommand"; args: AgentChatBackgroundCommandArgs }
   | { action: "restoreCancelledQueue"; args: AgentChatRestoreCancelledQueueArgs }
   | { action: "recoverTurn"; args: AgentChatRecoverTurnArgs }
   | { action: "resolveUnprocessedMessage"; args: AgentChatResolveUnprocessedMessageArgs }
