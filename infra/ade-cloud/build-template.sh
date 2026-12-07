@@ -52,12 +52,14 @@ if [ "${ADE_BAKED_TOOLS+set}" = set ]; then
 fi
 
 echo "Building ADE Cloud template \"$name\" (ADE $ade_version)…" >&2
-# The provider's own build log goes straight through; only the build number is
-# read from it. Its CLI version is pinned because this runs with the key in CI.
+# The provider's own build log streams to stderr so callers capturing stdout
+# (such as `$(sh build-template.sh ... | tail -n 1)` in CI) never swallow build
+# errors; only the final `name@revision` line goes to stdout. Its CLI version
+# is pinned because this runs with the key in CI.
 # `|| status=$?` keeps the CLI's exit code: under `set -e` a bare failing
 # command would end the group before the status file is written.
 { status=0; npx --yes agent37@0.4.1 templates build "$context" --name "$name" 2>&1 || status=$?; echo "$status" > "$work/status"; } \
-  | tee "$work/build.log"
+  | tee "$work/build.log" >&2
 status="$(cat "$work/status" 2>/dev/null || echo unknown)"
 if [ "$status" != 0 ]; then
   echo "build-template: the provider's CLI (agent37@0.4.1 templates build) failed with exit code $status." >&2

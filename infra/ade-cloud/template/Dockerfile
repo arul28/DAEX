@@ -42,9 +42,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # newer) is what fills a cloud lane's partial clone with its history in one
 # pass (`startPartialCloneBackfill` in cloudPartialClone.ts); an older git
 # refetches all of HEAD's history instead. Pinned to a release and its
-# kernel.org SHA-256, built without Perl, Python, Tcl/Tk or translations (none
-# of which ADE or an agent's git needs), installed under /usr/local (and
-# linked as /usr/bin/git), the only git in the image. The
+# kernel.org SHA-256, built without Perl, Python, Tcl/Tk, translations or
+# optional Rust support (Git 2.56 enables Rust by default and needs cargo;
+# none of these are needed by ADE or an agent's git), installed under /usr/local
+# (and linked as /usr/bin/git), the only git in the image. The
 # -dev packages go after the build; the libraries git runs on stay. The build
 # checks the version, that `git backfill` is there, and that HTTPS works.
 ARG GIT_VERSION=2.56.1
@@ -53,10 +54,11 @@ RUN set -eu; \
     apt-get update; \
     apt-get install -y --no-install-recommends libcurl4-openssl-dev libexpat1-dev zlib1g-dev libssl-dev; \
     apt-mark manual libcurl4 libexpat1 zlib1g libssl3 > /dev/null; \
-    curl -fsSL "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.xz" -o /tmp/git.tar.xz; \
+    curl -4fsSL --connect-timeout 20 --retry 3 --retry-delay 2 "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.xz" -o /tmp/git.tar.xz \
+      || curl -4fsSL --connect-timeout 20 --retry 3 --retry-delay 2 "https://www.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.xz" -o /tmp/git.tar.xz; \
     echo "${GIT_SHA256}  /tmp/git.tar.xz" | sha256sum -c -; \
     mkdir /tmp/git-src; tar -xJf /tmp/git.tar.xz -C /tmp/git-src --strip-components=1; \
-    flags="prefix=/usr/local NO_PERL=YesPlease NO_PYTHON=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease INSTALL_SYMLINKS=YesPlease"; \
+    flags="prefix=/usr/local NO_PERL=YesPlease NO_PYTHON=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease NO_RUST=YesPlease INSTALL_SYMLINKS=YesPlease"; \
     for target in all install; do \
       make -C /tmp/git-src -j"$(nproc)" $flags "$target" > /tmp/git-build.log 2>&1 \
         || { tail -n 50 /tmp/git-build.log >&2; exit 1; }; \
