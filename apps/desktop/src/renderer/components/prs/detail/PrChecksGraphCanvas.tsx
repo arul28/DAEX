@@ -46,8 +46,8 @@ import { ArrowsOut, MagnifyingGlassMinus, MagnifyingGlassPlus } from "@phosphor-
 
 import type { PrWorkflowGraph, PrWorkflowGraphNode } from "../../../../shared/types";
 import { COLORS, RADII, SANS_FONT } from "../../lanes/laneDesignTokens";
-import { matrixLegCaption, nodeElapsedMs, stepProgress } from "./prChecksModel";
-import { fmtMs, tint } from "./prChecksVisuals";
+import { matrixLegCaption, stepProgress } from "./prChecksModel";
+import { tint } from "./prChecksVisuals";
 import {
   CHECKS_FIT_VIEW_PADDING,
   checksCanvasHeight,
@@ -109,8 +109,8 @@ function prefersReducedMotion(): boolean {
 
 export type PrChecksGraphCanvasProps = {
   graph: PrWorkflowGraph;
-  /** Live clock, so running jobs keep counting without a re-fetch. */
-  now: number;
+  /** Whether the Checks page is visible (pauses running-job leaf clocks while hidden). */
+  pageShown?: boolean;
   selectedJobId: string | null;
   focusedJobId: string | null;
   /** Toggles: selecting the already-open job closes the drawer. */
@@ -143,7 +143,7 @@ function ZoomButton({
 
 export const PrChecksGraphCanvas = memo(function PrChecksGraphCanvas({
   graph,
-  now,
+  pageShown = true,
   selectedJobId,
   focusedJobId,
   onToggleNode,
@@ -173,14 +173,14 @@ export const PrChecksGraphCanvas = memo(function PrChecksGraphCanvas({
       onCriticalPath: entry.onCriticalPath,
       isSelected: selectedJobId === entry.node.jobId,
       isFocused: focusedJobId === entry.node.jobId,
-      elapsedLabel: fmtMs(nodeElapsedMs(entry.node, now)),
+      pageShown,
       legCaption: matrixLegCaption(entry.node),
       // The layout reserved room for this on exactly the same condition, so the
       // bar can never overflow the card it was measured for.
       progress: checksNodeShowsProgress(entry.node) ? stepProgress(entry.node) : null,
       onToggle: onToggleNode,
     },
-  })), [layout.nodes, selectedJobId, focusedJobId, now, onToggleNode]);
+  })), [layout.nodes, selectedJobId, focusedJobId, pageShown, onToggleNode]);
 
   const reducedMotion = useMemo(prefersReducedMotion, []);
   const edges = useMemo<ChecksGraphFlowEdge[]>(() => layout.edges.map((edge) => ({

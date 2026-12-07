@@ -309,6 +309,8 @@ function createInPlaceExclusive(filePath: string, data: string | Buffer, mode: n
 export type JsonWithPreviousOptions<T> = {
   validate?: (value: unknown) => value is T;
   fsync?: boolean;
+  /** Omit indentation whitespace to reduce stringify CPU and bytes written. */
+  compact?: boolean;
 };
 
 export function writeJsonWithPrevious<T>(
@@ -319,7 +321,7 @@ export function writeJsonWithPrevious<T>(
   if (opts.validate && !opts.validate(payload)) {
     throw new Error(`Refusing to persist invalid JSON payload to '${filePath}'.`);
   }
-  const serialized = JSON.stringify(payload, null, 2);
+  const serialized = opts.compact ? JSON.stringify(payload) : JSON.stringify(payload, null, 2);
   let lkgUpdated = false;
   if (fs.existsSync(filePath)) {
     try {

@@ -10,7 +10,7 @@
  * React Flow canvas, so it must stay free of heavy imports.
  */
 
-import { memo } from "react";
+import { memo, useEffect, useState } from "react";
 import {
   ArrowSquareOut,
   CheckCircle,
@@ -24,6 +24,7 @@ import {
 import type { PrPipelineState } from "../../../../shared/types";
 import { COLORS } from "../../lanes/laneDesignTokens";
 import { formatDurationMs } from "../../../lib/format";
+import { checkElapsedMs } from "../shared/prUnifiedChecks";
 
 /** Every state colour resolves through the semantic palette — no hex literals. */
 export const STATE_COLOR: Record<PrPipelineState, string> = {
@@ -66,6 +67,69 @@ export function fmtMs(ms: number | null | undefined): string | null {
   const label = formatDurationMs(ms);
   return label === "--" ? "0s" : label;
 }
+
+// ---------------------------------------------------------------------------
+// Shared 1 Hz leaf clock — one interval for all running leaves, 0 when idle.
+// ---------------------------------------------------------------------------
+
+const LIVE_TICK_MS = 1_000;
+const liveNowListeners = new Set<() => void>();
+let liveNowIntervalId: number | null = null;
+let sharedNow = Date.now();
+
+function subscribeLiveNow(listener: () => void): () => void {
+  liveNowListeners.add(listener);
+  if (liveNowIntervalId == null) {
+    sharedNow = Date.now();
+    liveNowIntervalId = window.setInterval(() => {
+      sharedNow = Date.now();
+      for (const cb of liveNowListeners) cb();
+    }, LIVE_TICK_MS);
+  }
+  return () => {
+    liveNowListeners.delete(listener);
+    if (liveNowListeners.size === 0 && liveNowIntervalId != null) {
+      window.clearInterval(liveNowIntervalId);
+      liveNowIntervalId = null;
+    }
+  };
+}
+
+export function useLiveNow(active: boolean): number {
+  const [now, setNow] = useState(() => (active ? Date.now() : sharedNow));
+  useEffect(() => {
+    if (!active) return undefined;
+    setNow(Date.now());
+    return subscribeLiveNow(() => setNow(sharedNow));
+  }, [active]);
+  return now;
+}
+
+/**
+ * Memoized leaf elapsed timer. Only subscribes to the 1 Hz clock when a check
+ * is actively running (`startedAt != null && completedAt == null && active`),
+ * keeping parent rows, DAG nodes, and the SVG canvas at 0 re-renders/s.
+ */
+export const ElapsedTime = memo(function ElapsedTime({
+  startedAt,
+  completedAt,
+  durationMs,
+  active = true,
+  fallback,
+}: {
+  startedAt: string | null;
+  completedAt: string | null;
+  durationMs?: number | null;
+  active?: boolean;
+  fallback: string | null;
+}) {
+  const ticking = active && Boolean(startedAt) && completedAt == null;
+  const now = useLiveNow(ticking);
+  const ms = completedAt || !startedAt
+    ? (durationMs ?? checkElapsedMs({ startedAt, completedAt }, now))
+    : checkElapsedMs({ startedAt, completedAt }, now);
+  return <>{fmtMs(ms) ?? fallback}</>;
+});
 
 /**
  * The status glyph. Six visually distinct shapes — tick, cross, spinner ring,

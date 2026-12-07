@@ -208,7 +208,7 @@ describe("searchService", () => {
     expect((await service.query({ query: "nebula" })).results.some((result) => result.kind === "terminal")).toBe(true);
   });
 
-  it("processes a large compressed terminal transcript in bounded passes", async () => {
+  it("streams a large compressed terminal transcript without sync reads and skips unchanged archives on re-index", async () => {
     const terminalPath = path.join(root, "transcripts", "terminal-large.log");
     const terminal = makeSession({
       id: "terminal-large",
@@ -221,13 +221,20 @@ describe("searchService", () => {
     writeTerminalOutput(terminal.id, `${"bounded output ".repeat(80)}\n`.repeat(5_000));
     fs.writeFileSync(`${terminalPath}.gz`, gzipSync(fs.readFileSync(terminalPath)));
     fs.unlinkSync(terminalPath);
-    const readFile = vi.spyOn(fs, "readFileSync");
+    const readFileSync = vi.spyOn(fs, "readFileSync");
+    const createReadStream = vi.spyOn(fs, "createReadStream");
 
     service.notifyTerminalData(terminal.id);
     await service.processPendingNow();
 
-    expect(readFile.mock.calls.filter(([filePath]) => filePath === `${terminalPath}.gz`).length)
-      .toBeGreaterThan(1);
+    expect(readFileSync.mock.calls.filter(([filePath]) => filePath === `${terminalPath}.gz`)).toHaveLength(0);
+    expect(createReadStream.mock.calls.filter(([filePath]) => filePath === `${terminalPath}.gz`)).toHaveLength(1);
+    expect((await service.query({ query: "bounded" })).results.some((result) => result.kind === "terminal")).toBe(true);
+
+    // Re-enqueuing an unchanged archive (as happens on every brain boot) skips decompression via stat check.
+    service.notifyTerminalData(terminal.id);
+    await service.processPendingNow();
+    expect(createReadStream.mock.calls.filter(([filePath]) => filePath === `${terminalPath}.gz`)).toHaveLength(1);
   });
 
   it("uses persisted chat envelope sequence for deep link anchors", async () => {

@@ -8007,6 +8007,56 @@ export function createPrService({
       .slice(0, WORKFLOW_FILE_LIMIT);
     if (paths.length === 0) return null;
 
+    // Read all workflow blobs in a single stateless `git cat-file --batch`
+    // invocation instead of up to 24 serial `git show` spawns (especially
+    // impactful on Windows where each CreateProcess costs ~25-40 ms).
+    const specs = paths.map((filePath) => `${args.headSha}:${filePath}`);
+    const canBatch = specs.every((spec) => !spec.includes("\n") && !spec.includes("\r"));
+    if (canBatch) {
+      const batched = await runGit(["cat-file", "--batch"], {
+        cwd,
+        stdin: `${specs.join("\n")}\n`,
+        rawStdout: true,
+        timeoutMs: 8_000,
+        maxOutputBytes: 4 * 1024 * 1024,
+      });
+      if (batched.exitCode === 0 && !batched.stdoutTruncated && batched.stdoutBuffer) {
+        const buf = batched.stdoutBuffer;
+        const files: WorkflowFileSource[] = [];
+        let offset = 0;
+        let framedOk = true;
+        for (let i = 0; i < specs.length; i += 1) {
+          const spec = specs[i]!;
+          const filePath = paths[i]!;
+          const lineEnd = buf.indexOf(0x0a, offset);
+          if (lineEnd === -1) {
+            framedOk = false;
+            break;
+          }
+          const header = buf.subarray(offset, lineEnd).toString("utf8");
+          offset = lineEnd + 1;
+          if (header === `${spec} missing`) continue;
+          const parts = header.split(" ");
+          if (parts.length !== 3 || parts[1] !== "blob") {
+            framedOk = false;
+            break;
+          }
+          const size = Number(parts[2]);
+          if (!Number.isInteger(size) || size < 0 || offset + size + 1 > buf.length || buf[offset + size] !== 0x0a) {
+            framedOk = false;
+            break;
+          }
+          const content = buf.subarray(offset, offset + size).toString("utf8");
+          offset += size + 1;
+          files.push({ path: filePath, content });
+        }
+        if (framedOk && offset === buf.length) {
+          return files.length ? files : null;
+        }
+      }
+    }
+
+    // Fallback: read individually when paths contain newlines or batch output truncated.
     const files: WorkflowFileSource[] = [];
     for (const filePath of paths) {
       const shown = await runGit(["show", `${args.headSha}:${filePath}`], { cwd, timeoutMs: 8_000 });

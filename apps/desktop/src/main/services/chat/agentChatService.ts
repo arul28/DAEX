@@ -16125,10 +16125,26 @@ export function createAgentChatService(args: {
     state: PersistedChatState;
     hasExplicitSdkSessionId: boolean;
   } | null>({ maxEntries: 2_000 });
+  const lastPersistedContentByPath = new Map<string, {
+    fingerprint: string;
+    fsynced: boolean;
+    lastWriteFailed: boolean;
+  }>();
+  const pendingCoalescedPersists = new Map<string, {
+    managed: ManagedChatSession;
+    payload: PersistedChatState;
+    contentFingerprint: string;
+    generation: number;
+  }>();
+  let coalescedPersistGeneration = 0;
+  const cancelCoalescedPersist = (sessionId: string): void => {
+    pendingCoalescedPersists.delete(sessionId);
+  };
   const forgetPersistedStateCaches = (filePath: string): void => {
     persistedStateFiles.forget(filePath);
     chatLogStateFacts.forget(filePath);
     persistedReadOnlyStateFacts.forget(filePath);
+    lastPersistedContentByPath.delete(filePath);
   };
   const writePersistedStateFile = (
     filePath: string,
@@ -16136,6 +16152,12 @@ export function createAgentChatService(args: {
     options?: Parameters<typeof writeJsonWithPrevious>[2],
   ): boolean => {
     persistedReadOnlyStateFacts.forget(filePath);
+    lastPersistedContentByPath.delete(filePath);
+    for (const [sid, pending] of pendingCoalescedPersists) {
+      if (pending.managed.metadataPath === filePath) {
+        pendingCoalescedPersists.delete(sid);
+      }
+    }
     return writeJsonWithPrevious(filePath, value, options);
   };
   fs.mkdirSync(transcriptsDir, { recursive: true });
@@ -24935,7 +24957,7 @@ export function createAgentChatService(args: {
 
   const persistChatState = (
     managed: ManagedChatSession,
-    options: { fsync?: boolean } = {},
+    options: { fsync?: boolean; sync?: boolean } = {},
   ): boolean => {
     // Tombstoned sessions (deleted while async work was in flight) must not be
     // re-persisted — otherwise the file recreates after deleteSession removed it.
@@ -25403,52 +25425,173 @@ export function createAgentChatService(args: {
       }
     }
     const pointerChanged = currentPointerFingerprint !== previousPointerFingerprint;
-    let lkgUpdated = false;
-    let persisted = false;
-    try {
-      fs.mkdirSync(path.dirname(managed.metadataPath), { recursive: true });
-      lkgUpdated = writePersistedStateFile(managed.metadataPath, payload, {
-        validate: isPersistedChatStateShape,
-        fsync: pointerChanged || options.fsync === true,
-      });
-      persisted = true;
+    const needsFsync = pointerChanged || options.fsync === true;
+    const contentFingerprint = JSON.stringify({ ...payload, updatedAt: "" });
+    const lastPersisted = lastPersistedContentByPath.get(managed.metadataPath);
+
+    // Skip no-op rewrites when serialized state (excluding updatedAt) is identical
+    // and durability requirements are already satisfied.
+    if (
+      !pointerChanged
+      && lastPersisted
+      && !lastPersisted.lastWriteFailed
+      && lastPersisted.fingerprint === contentFingerprint
+      && (!needsFsync || lastPersisted.fsynced)
+    ) {
       pendingRemoteWork.delete(managed.session.id);
-      if (pointerChanged) {
-        lastPersistedPointerFingerprints.set(managed.session.id, currentPointerFingerprint);
-        try {
-          recordThreadPointerChange(chatSessionsDir, {
-            sessionId: managed.session.id,
-            provider: currentPointerState.provider,
-            pointer: currentPointerState.pointer,
-            prevPointer: previousPointerState.pointer,
-            reason: "persist_change",
-            at: payload.updatedAt,
-          });
-        } catch (error) {
-          logger.warn("agent_chat.thread_pointer_ledger_write_failed", {
-            sessionId: managed.session.id,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
-    } catch (error) {
-      try {
-        lkgUpdated = fs.readFileSync(managed.metadataPath).equals(fs.readFileSync(`${managed.metadataPath}.lkg`));
-      } catch {
-        // Leave the last known copy outcome unchanged when either file is unavailable.
-      }
-      logger.warn("agent_chat.persist_failed", {
-        sessionId: managed.session.id,
-        lkgUpdated,
-        error: error instanceof Error ? error.message : String(error)
-      });
+      mirrorClaudeSessionPointer(managed, payload.sdkSessionId);
+      return true;
     }
+
+    const commitToDisk = (
+      targetManaged: ManagedChatSession,
+      targetPayload: PersistedChatState,
+      targetFingerprint: string,
+      fsync: boolean,
+      recordPointerLedger: boolean,
+    ): boolean => {
+      let lkgUpdated = false;
+      let persisted = false;
+      try {
+        fs.mkdirSync(path.dirname(targetManaged.metadataPath), { recursive: true });
+        lkgUpdated = writePersistedStateFile(targetManaged.metadataPath, targetPayload, {
+          validate: isPersistedChatStateShape,
+          fsync,
+          compact: true,
+        });
+        persisted = true;
+        lastPersistedContentByPath.set(targetManaged.metadataPath, {
+          fingerprint: targetFingerprint,
+          fsynced: fsync,
+          lastWriteFailed: false,
+        });
+        pendingRemoteWork.delete(targetManaged.session.id);
+        if (recordPointerLedger) {
+          lastPersistedPointerFingerprints.set(targetManaged.session.id, currentPointerFingerprint);
+          try {
+            recordThreadPointerChange(chatSessionsDir, {
+              sessionId: targetManaged.session.id,
+              provider: currentPointerState.provider,
+              pointer: currentPointerState.pointer,
+              prevPointer: previousPointerState.pointer,
+              reason: "persist_change",
+              at: targetPayload.updatedAt,
+            });
+          } catch (error) {
+            logger.warn("agent_chat.thread_pointer_ledger_write_failed", {
+              sessionId: targetManaged.session.id,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+      } catch (error) {
+        lastPersistedContentByPath.set(targetManaged.metadataPath, {
+          fingerprint: lastPersisted?.fingerprint ?? "",
+          fsynced: false,
+          lastWriteFailed: true,
+        });
+        try {
+          lkgUpdated = fs.readFileSync(targetManaged.metadataPath).equals(fs.readFileSync(`${targetManaged.metadataPath}.lkg`));
+        } catch {
+          // Leave the last known copy outcome unchanged when either file is unavailable.
+        }
+        logger.warn("agent_chat.persist_failed", {
+          sessionId: targetManaged.session.id,
+          lkgUpdated,
+          error: error instanceof Error ? error.message : String(error)
+        });
+      }
+      return persisted;
+    };
+
+    // Coalesce burst non-fsync writes within the same JS turn via microtask so
+    // back-to-back updates collapse into one atomic write while still landing on
+    // disk before any awaited caller resumes. `{ fsync: true }`, `{ sync: true }`,
+    // pointer changes, first writes, and retries after disk failure write synchronously.
+    if (
+      !needsFsync
+      && !options.sync
+      && !serviceDisposed
+      && lastPersisted
+      && !lastPersisted.lastWriteFailed
+    ) {
+      const generation = ++coalescedPersistGeneration;
+      const alreadyQueued = pendingCoalescedPersists.has(managed.session.id);
+      pendingCoalescedPersists.set(managed.session.id, {
+        managed,
+        payload,
+        contentFingerprint,
+        generation,
+      });
+      lastPersistedContentByPath.set(managed.metadataPath, {
+        fingerprint: contentFingerprint,
+        fsynced: false,
+        lastWriteFailed: false,
+      });
+      pendingRemoteWork.delete(managed.session.id);
+      if (!alreadyQueued) {
+        queueMicrotask(() => {
+          const pending = pendingCoalescedPersists.get(managed.session.id);
+          if (pending && pending.generation >= generation) {
+            flushCoalescedPersist(managed.session.id);
+          }
+        });
+      }
+      mirrorClaudeSessionPointer(managed, payload.sdkSessionId);
+      return true;
+    }
+
+    cancelCoalescedPersist(managed.session.id);
+    const persisted = commitToDisk(managed, payload, contentFingerprint, needsFsync, pointerChanged);
     if (pointerChanged) {
       flushQueuedTranscriptWrite(path.join(chatTranscriptsDir, `${managed.session.id}.jsonl`));
     }
 
     mirrorClaudeSessionPointer(managed, payload.sdkSessionId);
     return persisted;
+  };
+
+  const flushCoalescedPersist = (sessionId: string): void => {
+    const pending = pendingCoalescedPersists.get(sessionId);
+    if (!pending) return;
+    pendingCoalescedPersists.delete(sessionId);
+    if (pending.managed.deleted || pending.managed.draftWarm) return;
+    let lkgUpdated = false;
+    try {
+      fs.mkdirSync(path.dirname(pending.managed.metadataPath), { recursive: true });
+      lkgUpdated = writePersistedStateFile(pending.managed.metadataPath, pending.payload, {
+        validate: isPersistedChatStateShape,
+        fsync: false,
+        compact: true,
+      });
+      lastPersistedContentByPath.set(pending.managed.metadataPath, {
+        fingerprint: pending.contentFingerprint,
+        fsynced: false,
+        lastWriteFailed: false,
+      });
+    } catch (error) {
+      lastPersistedContentByPath.set(pending.managed.metadataPath, {
+        fingerprint: "",
+        fsynced: false,
+        lastWriteFailed: true,
+      });
+      try {
+        lkgUpdated = fs.readFileSync(pending.managed.metadataPath).equals(fs.readFileSync(`${pending.managed.metadataPath}.lkg`));
+      } catch {
+        // Leave lkgUpdated unchanged when either file is unavailable.
+      }
+      logger.warn("agent_chat.persist_failed", {
+        sessionId: pending.managed.session.id,
+        lkgUpdated,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  const flushAllCoalescedPersists = (): void => {
+    for (const sessionId of [...pendingCoalescedPersists.keys()]) {
+      flushCoalescedPersist(sessionId);
+    }
   };
 
   const persistUnprocessedMessageResolutionReceipt = (
@@ -26043,6 +26186,7 @@ export function createAgentChatService(args: {
     scope?: SummaryCallScope,
     options?: { cacheText?: boolean },
   ): PersistedChatState | null => {
+    flushCoalescedPersist(sessionId);
     const filePath = metadataPathFor(sessionId);
     const recovered = persistedStateFiles.read(filePath, { remember: options?.cacheText !== false });
     if (recovered.value === null) return null;
@@ -26056,6 +26200,7 @@ export function createAgentChatService(args: {
     sessionId: string,
     scope?: SummaryCallScope,
   ): PersistedChatState | null => {
+    flushCoalescedPersist(sessionId);
     const filePath = metadataPathFor(sessionId);
     const fact = persistedReadOnlyStateFacts.read(filePath, () => {
       // Read the primary file directly so a cache miss costs ONE stat (inside
@@ -87117,7 +87262,7 @@ export function createAgentChatService(args: {
     };
     const queuedBefore = managed.pendingBotAsks;
     managed.pendingBotAsks = [...(queuedBefore ?? []), pending];
-    if (!persistChatState(managed)) {
+    if (!persistChatState(managed, { sync: true })) {
       managed.pendingBotAsks = queuedBefore;
       relay?.forgetAsk(sessionId, requestId);
       return unsaved;
@@ -91001,6 +91146,10 @@ export function createAgentChatService(args: {
     lastTurnIdBySession.delete(trimmedSessionId);
     turnStartStampsBySession.delete(trimmedSessionId);
     remoteDeviceTargetsBySession.delete(trimmedSessionId);
+    if (deleteOptions.remember === true) {
+      flushCoalescedPersist(trimmedSessionId);
+    }
+    cancelCoalescedPersist(trimmedSessionId);
     lastPersistedPointerFingerprints.delete(trimmedSessionId);
     releaseRemoteWorkOfEndedChat(trimmedSessionId, "deleted");
     forgetRemoteWork(trimmedSessionId);
@@ -91189,6 +91338,7 @@ export function createAgentChatService(args: {
   const beginDispose = (): void => {
     // First, before anything in the drain can emit a turn's `done` event:
     // whatever the turn-settled path defers from here on must not run.
+    flushAllCoalescedPersists();
     serviceDisposed = true;
     forgetLiveTurnProject(projectRoot);
     runtimeBudget.unregister(runtimeBudgetParticipant);

@@ -1722,7 +1722,20 @@ export function createSessionService({
         ? normalizeClaudeTags(args.tags ?? [])
         : existing?.tags ?? [];
 
-      if (chatSessionId) {
+      const tagsUnchanged = existing != null
+        && existing.tags.length === tags.length
+        && existing.tags.every((tag, idx) => tag === tags[idx]);
+      if (
+        existing
+        && existing.laneId === laneId
+        && existing.chatSessionId === chatSessionId
+        && existing.title === title
+        && tagsUnchanged
+      ) {
+        return existing;
+      }
+
+      if (chatSessionId && existing?.chatSessionId !== chatSessionId) {
         db.run(
           "update claude_sessions set chat_session_id = null, updated_at = ? where chat_session_id = ? and session_id <> ?",
           [now, chatSessionId, sessionId],
