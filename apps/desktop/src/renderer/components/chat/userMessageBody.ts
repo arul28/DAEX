@@ -135,9 +135,10 @@ function foldedMessage(event: UserMessageEvent): FoldedMessage | null {
   }
   const wake = metadata.scheduledWake;
   if (wake && typeof wake.kind === "string") {
-    // The "Woke on schedule" divider above already names the reason, so the
-    // row previews the prompt itself.
-    return make("schedule", SCHEDULE_SENDER[wake.kind] ?? "Scheduled wake-up", null);
+    // The schedule's title, not its prompt: a CTO's check prompt is often a
+    // raw shell command. The prompt opens below the row.
+    const title = typeof wake.reason === "string" ? wake.reason.trim() : "";
+    return make("schedule", SCHEDULE_SENDER[wake.kind] ?? "Scheduled wake-up", null, title || shown);
   }
   // ADE wrote it (a recovery resume, a status check, a wake): never the
   // reader's bubble. The row says why; the words the agent read open below.

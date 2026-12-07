@@ -1,5 +1,5 @@
 import React from "react";
-import { Alarm, ArrowsClockwise, CaretDown, CaretRight } from "@phosphor-icons/react";
+import { Alarm, ArrowsClockwise, CaretDown, CaretRight, Checks } from "@phosphor-icons/react";
 import { useMinuteClock } from "../../hooks/useMinuteClock";
 import { cn } from "../ui/cn";
 import { describeCron } from "../automations/cronDescribe";
@@ -134,7 +134,10 @@ export function ScheduledWorkLine({
 
 /** `5 earlier checks · 8:53 PM – 9:25 PM`. Pure so the wording is testable. */
 export function describeWakeChainRow(event: WakeChainRenderEvent): { head: string; span: string | null } {
-  const head = `${event.checkCount} earlier ${event.checkCount === 1 ? "check" : "checks"}`;
+  const checks = event.checkCount === 1 ? "check" : "checks";
+  const head = event.quiet
+    ? `${event.checkCount} quiet ${checks}, nothing new`
+    : `${event.checkCount} earlier ${checks}`;
   const first = formatClock(event.firstAt);
   const last = formatClock(event.lastAt);
   const span = first && last ? (first === last ? first : `${first} – ${last}`) : first ?? last;
@@ -143,7 +146,8 @@ export function describeWakeChainRow(event: WakeChainRenderEvent): { head: strin
 
 /**
  * One row for the earlier turns of a self-paced wake-up loop. The latest check
- * stays in the thread below it; opening the row shows the earlier ones.
+ * stays in the thread below it; opening the row shows the earlier ones. A quiet
+ * run (`event.quiet`) stands for every turn in it, the latest too.
  */
 export function WakeChainRow({
   event,
@@ -159,13 +163,15 @@ export function WakeChainRow({
     <button
       type="button"
       aria-expanded={open}
-      aria-label={`${line.head}. ${open ? "Hide" : "Show"} the earlier wake-up checks`}
+      aria-label={`${line.head}. ${open ? "Hide" : "Show"} ${event.quiet ? "them" : "the earlier wake-up checks"}`}
       onClick={() => onToggle?.(event.chainId)}
       data-wake-chain={event.chainId}
       // Same size and tone as the turn fold row (`Worked for …`) it sits beside.
       className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left font-sans text-[length:calc(var(--chat-font-size)*11/14)] tabular-nums text-fg/50 outline-none transition-colors hover:text-fg/80 focus:outline-none focus-visible:ring-1 focus-visible:ring-amber-300/40"
     >
-      <Alarm size={11} weight="bold" className="shrink-0 text-amber-200/55" aria-hidden />
+      {event.quiet
+        ? <Checks size={11} weight="bold" className="shrink-0 text-fg/35" aria-hidden />
+        : <Alarm size={11} weight="bold" className="shrink-0 text-amber-200/55" aria-hidden />}
       <span className="shrink-0">{line.head}</span>
       {line.span ? (
         <span className="min-w-0 truncate text-fg/40">

@@ -18066,7 +18066,10 @@ export function createAgentChatService(args: {
         // any non-person caller, never moves the machine's launch defaults.
         createChat: (createArgs) => createSession({ ...createArgs, runtimeActor: { kind: "cto" } }),
         updateChatSession: (updateArgs) => updateSessionAndRememberDefaults({ ...updateArgs, runtimeActor: { kind: "cto" } }),
-        sendChatMessage: sendMessage,
+        // A chat mid-turn takes the CTO's message as a steer or a queued
+        // message; `sendMessage` refused it ("Turn already active") and the
+        // refusal read to the CTO as a failed child turn.
+        sendChatMessage: (sendArgs) => messageSession({ ...sendArgs, kind: "auto" }),
         interruptChat: async (args) => {
           await stopRequested(args);
         },

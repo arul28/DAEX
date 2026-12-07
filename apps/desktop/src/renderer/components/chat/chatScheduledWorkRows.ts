@@ -5,6 +5,7 @@ import type {
 } from "./chatTranscriptRows";
 import { groupedEnvelopeTurnId } from "./chatTranscriptTurnFolds";
 import { mergeScheduledWorkEvent } from "../../../shared/chatScheduledWork";
+import type { AgentChatEventMetadata } from "../../../shared/types/chat";
 import { isForeignTurnEnd, type TurnFold } from "../../../shared/chatTurnFold";
 
 function itemsChanged(left: readonly ChatActivityBundleItem[], right: readonly ChatActivityBundleItem[]): boolean {
@@ -120,6 +121,10 @@ type TurnSegment = {
   lastTimestamp: string;
   /** A person (not a scheduled wake) started this turn. */
   prompted: boolean;
+  /** Someone other than DAEX (a person, another agent) wrote a message in this turn. */
+  personAuthored: boolean;
+  /** The turn ended telling the person nothing (`done.quiet`, stamped by the brain). */
+  quiet: boolean;
   /** The turn scheduled a one-shot wake-up or loop tick. */
   schedulesWake: boolean;
   /** The turn opened with a delivered-wake header. */
@@ -143,6 +148,12 @@ export type WakeChain = {
   checkCount: number;
   firstAt: string;
   lastAt: string;
+  /**
+   * A run of quiet turns (the CTO's checks and child reports it closed with
+   * nothing to say). It hides every turn of the run, the latest too, behind
+   * one `N quiet checks, nothing new` row.
+   */
+  quiet?: true;
 };
 
 function newSegment(timestamp: string): TurnSegment {
@@ -152,6 +163,8 @@ function newSegment(timestamp: string): TurnSegment {
     firstTimestamp: timestamp,
     lastTimestamp: timestamp,
     prompted: false,
+    personAuthored: false,
+    quiet: false,
     schedulesWake: false,
     wakeDivider: false,
     closed: false,
@@ -201,6 +214,7 @@ function splitTurnSegments(
     if (turnId && row.event.type !== "done") windowTurnIds.add(turnId);
     const event = row.event;
     if (event.type === "user_message" && !event.metadata?.scheduledWake) segment.prompted = true;
+    if (event.type === "user_message" && !isHostAuthoredMessage(event.metadata)) segment.personAuthored = true;
     if (event.type === "scheduled_wake_divider") segment.wakeDivider = true;
     if (
       (event.type === "activity_bundle" && event.items.some(isWakeItem))
@@ -209,6 +223,7 @@ function splitTurnSegments(
       segment.schedulesWake = true;
     }
     if (event.type === "done" && segment === current && !foreignEnd) {
+      current.quiet = event.quiet === true;
       current.closed = true;
       current.doneKey = row.key;
       current = null;
@@ -219,6 +234,25 @@ function splitTurnSegments(
     if (segment.turnId && promptedTurnIds.has(segment.turnId)) segment.prompted = true;
   }
   return segments;
+}
+
+/**
+ * DAEX wrote it: a scheduled wake, a host continuation (a child's report, a
+ * stall nudge), a subagent's completion, a PR or terminal watch wake.
+ */
+function isHostAuthoredMessage(metadata: AgentChatEventMetadata | null | undefined): boolean {
+  return Boolean(
+    metadata?.scheduledWake
+    || metadata?.hostContinuation
+    || metadata?.spawnCompletion
+    || metadata?.prWatchWake
+    || metadata?.terminalWatchWake,
+  );
+}
+
+/** A turn DAEX started that ended telling the person nothing. A person's message answered with a reaction is not one. */
+function isQuietTurn(segment: TurnSegment): boolean {
+  return segment.closed && segment.quiet && !segment.personAuthored;
 }
 
 /** Started by the agent's own wake-up: no person started it, and it follows a wake-up or opens with one. */
@@ -272,8 +306,38 @@ export function deriveWakeTurns(
       lastAt: hidden[hidden.length - 1]!.lastTimestamp,
     });
   };
+  let quietRun: TurnSegment[] = [];
+  const flushQuiet = () => {
+    const hidden = quietRun;
+    quietRun = [];
+    if (!hidden.length) return;
+    const first = hidden[0]!;
+    const hiddenKeys = new Set<string>();
+    const hiddenTurnIds = new Set<string>();
+    for (const segment of hidden) {
+      for (const key of segment.keys) hiddenKeys.add(key);
+      if (segment.turnId) hiddenTurnIds.add(segment.turnId);
+    }
+    chains.push({
+      chainId: `quiet-run:${first.turnId ?? first.keys[0]}`,
+      hiddenKeys,
+      hiddenTurnIds,
+      anchorTurnEndKey: null,
+      checkCount: hidden.length,
+      firstAt: first.firstTimestamp,
+      lastAt: hidden[hidden.length - 1]!.lastTimestamp,
+      quiet: true,
+    });
+  };
   segments.forEach((segment, index) => {
     const previous = index > 0 ? segments[index - 1]! : null;
+    if (isQuietTurn(segment)) {
+      flush();
+      if (segment.turnId) turnIds.add(segment.turnId);
+      quietRun.push(segment);
+      return;
+    }
+    flushQuiet();
     if (!isWakeTriggered(segment, previous)) {
       flush();
       return;
@@ -283,6 +347,7 @@ export function deriveWakeTurns(
     run.push(segment);
   });
   flush();
+  flushQuiet();
   return { turnIds, chains };
 }
 
@@ -346,6 +411,7 @@ export function sameWakeChains(left: readonly WakeChain[], right: readonly WakeC
       && chain.firstAt === other.firstAt
       && chain.lastAt === other.lastAt
       && chain.anchorTurnEndKey === other.anchorTurnEndKey
+      && chain.quiet === other.quiet
       && chain.hiddenKeys.size === other.hiddenKeys.size
       && [...chain.hiddenKeys].every((key) => other.hiddenKeys.has(key));
   });
@@ -361,6 +427,7 @@ function wakeChainRow(
     && reused.event.checkCount === chain.checkCount
     && reused.event.firstAt === chain.firstAt
     && reused.event.lastAt === chain.lastAt
+    && reused.event.quiet === chain.quiet
   ) {
     return reused;
   }
@@ -370,6 +437,7 @@ function wakeChainRow(
     checkCount: chain.checkCount,
     firstAt: chain.firstAt,
     lastAt: chain.lastAt,
+    ...(chain.quiet ? { quiet: true as const } : {}),
   };
   return { key: chain.chainId, timestamp: chain.firstAt, event };
 }

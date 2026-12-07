@@ -572,6 +572,8 @@ export type WakeChainRenderEvent = {
   checkCount: number;
   firstAt: string;
   lastAt: string;
+  /** A run of turns that told the person nothing (`done.quiet`); the row stands for all of them. */
+  quiet?: true;
 };
 
 /** Presentation only: marks where rows that arrived while the reader was away begin. */

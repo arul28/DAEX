@@ -552,6 +552,8 @@ extension WorkChatSessionView {
       WorkScheduledWorkLineView(snapshot: snapshot)
     case .ctoNotes(let notes):
       CtoNotesLine(model: notes, accent: ctoLive?.look.ctoAccent ?? ADEColor.ctoAccent, live: ctoLive)
+    case .ctoQuietRun(let run):
+      CtoQuietRunLine(model: run)
     case .pendingQuestion(let question):
       // When offline, still render the card in a disabled (busy) state so the
       // transcript keeps its full context; the top-right gear icon already

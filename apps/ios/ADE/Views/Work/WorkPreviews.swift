@@ -1870,6 +1870,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   case ctoThread = "cto-thread"
   /// The CTO thread after it started work: task rows and the background tasks row.
   case ctoSpawns = "cto-spawns"
+  /// The CTO thread after a night of quiet checks: each run is one line.
+  case ctoQuietChecks = "cto-quiet-checks"
   case ctoProfile = "cto-profile"
   case ctoProfileLibrary = "cto-profile-library"
   case ctoSettingsLook = "cto-settings-look"
@@ -2298,7 +2300,7 @@ struct ADEPreviewScreenHost: View {
       PasswordsPreviewHost(detail: false)
     case .passwordDetail:
       PasswordsPreviewHost(detail: true)
-    case .ctoAvatar, .ctoWelcome, .ctoThread, .ctoSpawns, .ctoProfile, .ctoProfileLibrary,
+    case .ctoAvatar, .ctoWelcome, .ctoThread, .ctoSpawns, .ctoQuietChecks, .ctoProfile, .ctoProfileLibrary,
          .ctoSettingsLook, .ctoSettingsBrain, .ctoSettingsMemory, .ctoSettingsRoutines, .ctoOffline:
       CtoPreviewHost(screen: screen)
     case .botAvatar:

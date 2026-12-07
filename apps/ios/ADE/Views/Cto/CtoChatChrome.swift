@@ -783,7 +783,168 @@ func ctoThreadEntries(
     run?.notes.learned += notes.learned
   }
   flush()
-  return rows
+  return ctoFoldQuietTurns(rows, source: entries)
+}
+
+// MARK: - Quiet turns
+
+/// One turn the CTO ended telling the person nothing.
+struct CtoQuietTurn: Hashable, Identifiable {
+  let id: String
+  let time: String
+  /// What woke it: a scheduled check, or ADE's line for a host message ("A chat it started reported back").
+  let title: String
+}
+
+/// A run of quiet turns, drawn as one line (desktop `quiet-run` wake chain).
+struct CtoQuietRunModel: Hashable {
+  var turns: [CtoQuietTurn] = []
+
+  var summary: String {
+    "\(turns.count) quiet \(turns.count == 1 ? "check" : "checks"), nothing new"
+  }
+}
+
+/// Each run of quiet turns (the brain stamped their `done` `quiet`, and no
+/// person wrote in them) becomes one `ctoQuietRun` row: a schedule's check or a
+/// child's report the CTO closed with nothing to say is not news. A person's
+/// message the CTO answered with a reaction is quiet too, and stays.
+func ctoFoldQuietTurns(
+  _ rows: [WorkTimelineRenderEntry],
+  source entries: [WorkTimelineRenderEntry]
+) -> [WorkTimelineRenderEntry] {
+  var quietTurnKeys: Set<String> = []
+  var quietTurnOrder: [String] = []
+  var personTurnKeys: Set<String> = []
+  var wakeByTurnKey: [String: WorkChatMessage] = [:]
+  for entry in entries {
+    guard case .entry(let source) = entry.payload else { continue }
+    switch source.payload {
+    case .turnEndMarker(let marker) where marker.quiet:
+      if quietTurnKeys.insert(marker.turnId).inserted { quietTurnOrder.append(marker.turnId) }
+    case .message(let message) where message.role == "user":
+      guard let key = normalizedWorkTurnId(message.turnId ?? source.turnId) else { continue }
+      if message.writtenByAde || message.adeReason != nil {
+        if wakeByTurnKey[key] == nil { wakeByTurnKey[key] = message }
+      } else {
+        personTurnKeys.insert(key)
+      }
+    default:
+      continue
+    }
+  }
+  quietTurnKeys.subtract(personTurnKeys)
+  guard !quietTurnKeys.isEmpty else { return rows }
+  quietTurnOrder.removeAll { !quietTurnKeys.contains($0) }
+  let quietTurnIndex = Dictionary(uniqueKeysWithValues: quietTurnOrder.enumerated().map { ($1, $0) })
+
+  var out: [WorkTimelineRenderEntry] = []
+  var run: (first: WorkTimelineRenderEntry, source: WorkTimelineEntry, turnKeys: [String])?
+  func flush() {
+    guard let open = run else { return }
+    run = nil
+    // A quiet turn with nothing left to draw (a child's report: its notice is
+    // hidden too) between two drawn ones is still part of the run.
+    var keys = open.turnKeys
+    if let first = keys.first.flatMap({ quietTurnIndex[$0] }),
+       let last = keys.last.flatMap({ quietTurnIndex[$0] }),
+       first < last {
+      keys = Array(quietTurnOrder[first...last])
+    }
+    let turns = keys.map { key -> CtoQuietTurn in
+      let wake = wakeByTurnKey[key]
+      let title: String
+      if let reason = wake?.adeReason {
+        let hostLabel = wake?.adeReasonLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        title = hostLabel.isEmpty ? workAdeMessageReasonLabel(reason) : hostLabel
+      } else {
+        title = wake?.scheduledWakeLine ?? "Scheduled check"
+      }
+      return CtoQuietTurn(id: key, time: wake?.timestamp ?? open.source.timestamp, title: title)
+    }
+    let id = "cto-quiet:\(open.first.id)"
+    let entry = WorkTimelineEntry(
+      id: id, timestamp: open.source.timestamp, rank: open.source.rank,
+      payload: .ctoQuietRun(CtoQuietRunModel(turns: turns)), turnId: open.source.turnId
+    )
+    out.append(WorkTimelineRenderEntry(id: id, sourceEntryId: open.first.sourceEntryId, timestamp: open.first.timestamp, payload: .entry(entry)))
+  }
+  func failedNotes(_ source: WorkTimelineEntry) -> Bool {
+    if case .ctoNotes(let notes) = source.payload { return !notes.failed.isEmpty }
+    return false
+  }
+  for row in rows {
+    // What didn't work is news, even in a quiet turn: it keeps its line.
+    guard case .entry(let source) = row.payload,
+          let key = normalizedWorkTurnId(source.turnId),
+          quietTurnKeys.contains(key),
+          !failedNotes(source)
+    else {
+      flush()
+      out.append(row)
+      continue
+    }
+    if run == nil { run = (row, source, []) }
+    if run?.turnKeys.last != key { run?.turnKeys.append(key) }
+  }
+  flush()
+  return out
+}
+
+/// "3 quiet checks, nothing new ›". A tap lists each check.
+struct CtoQuietRunLine: View {
+  let model: CtoQuietRunModel
+
+  @State private var open = false
+
+  var body: some View {
+    Button {
+      open = true
+    } label: {
+      HStack(spacing: 5) {
+        Image(systemName: "checkmark.circle")
+          .font(.system(size: 10, weight: .semibold))
+        Text(model.summary)
+          .lineLimit(1)
+        Image(systemName: "chevron.right")
+          .font(.system(size: 8, weight: .semibold))
+      }
+      .font(.caption)
+      .foregroundStyle(ADEColor.textMuted)
+      .frame(minHeight: 44)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .padding(.vertical, -13)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityLabel(model.summary)
+    .accessibilityHint("Lists each check.")
+    .accessibilityIdentifier("Cto.QuietRun")
+    .sheet(isPresented: $open) {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 12) {
+          Text(model.summary)
+            .font(.headline)
+            .foregroundStyle(ADEColor.textPrimary)
+          ForEach(model.turns) { turn in
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+              Text(workTurnSeparatorTimeLabel(turn.time))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(ADEColor.textMuted)
+              Text(turn.title)
+                .font(.footnote)
+                .foregroundStyle(ADEColor.textPrimary)
+            }
+          }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+      }
+      .presentationDetents([.medium, .large])
+      .presentationDragIndicator(.visible)
+      .presentationBackground(ADEColor.pageBackground)
+    }
+  }
 }
 
 /// A group that started a chat on another machine: its task row, then the rest
