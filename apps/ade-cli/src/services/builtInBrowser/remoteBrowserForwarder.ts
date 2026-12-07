@@ -229,7 +229,7 @@ export function createRemoteBrowserForwarder(args: {
    * phone still gets a browser. Null when this machine has no lane screen;
    * the answer names the screen's windows.
    */
-  openOnOwnScreen?: ((args: { url: string; laneId: string; chatSessionId: string | null }) => Promise<Record<string, unknown> | null>) | null;
+  openOnOwnScreen?: ((args: { url: string; laneId: string | null; chatSessionId: string | null }) => Promise<Record<string, unknown> | null>) | null;
 }): RemoteBrowserForwarder {
   const thisMachineName = (): string => stringOrNull(args.machineName?.()) ?? hostMachineName();
   const pending = new Map<string, PendingRequest>();
@@ -441,7 +441,9 @@ export function createRemoteBrowserForwarder(args: {
   ): Promise<unknown> {
     const laneId = stringOrNull(record.laneId);
     const url = stringOrNull(record.url);
-    if (!args.openOnOwnScreen || !laneId || !url) return notTaken;
+    // No lane is a person's terminal in the project folder: the host uses
+    // the main lane, as `daex screen` does there.
+    if (!args.openOnOwnScreen || !url) return notTaken;
     try {
       const screen = await args.openOnOwnScreen({ url, laneId, chatSessionId });
       if (!screen) return notTaken;

@@ -232,6 +232,58 @@ pub fn atspi_launcher() -> Option<PathBuf> {
     ])
 }
 
+pub fn atspi_registryd() -> Option<PathBuf> {
+    first_existing(&[
+        "/usr/libexec/at-spi2-registryd",
+        "/usr/lib/at-spi2-core/at-spi2-registryd",
+        "/usr/lib/at-spi2/at-spi2-registryd",
+        "/usr/lib/x86_64-linux-gnu/at-spi2-core/at-spi2-registryd",
+        "/usr/lib/aarch64-linux-gnu/at-spi2-core/at-spi2-registryd",
+        "/usr/lib64/at-spi2-core/at-spi2-registryd",
+        "/usr/libexec/at-spi2/at-spi2-registryd",
+        "/usr/lib/at-spi2-registryd",
+    ])
+}
+
+/// Starts the accessibility bus launcher on the lane's session bus and waits
+/// for it to answer with the accessibility bus address.
+fn spawn_a11y_bus(infra: &mut Vec<Spawned>, session_addr: &str, display: &str, xauth: &Path, dir: &Path) -> DResult<String> {
+    let launcher = atspi_launcher().ok_or_else(|| DriverError::new(code::DISPLAY_UNAVAILABLE, "at-spi2-core is not installed"))?;
+    let mut cmd = Command::new(launcher);
+    cmd.arg("--launch-immediately")
+        .env("DISPLAY", display)
+        .env("XAUTHORITY", xauth)
+        .env_remove("WAYLAND_DISPLAY")
+        .env("DBUS_SESSION_BUS_ADDRESS", session_addr);
+    let spawned = procs::spawn(cmd, libc::SIGKILL, Some(&dir.join("a11y.log")))
+        .map_err(|e| DriverError::new(code::DISPLAY_UNAVAILABLE, format!("at-spi-bus-launcher did not start: {e}")))?;
+    infra.push(spawned);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match A11y::bus_address(session_addr) {
+            Ok(addr) => return Ok(addr),
+            Err(e) if Instant::now() >= deadline => return Err(e),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+/// Starts the accessibility registry itself, when the accessibility bus could
+/// not start it (the same SELinux case as `spawn_a11y_bus`).
+fn spawn_a11y_registry(infra: &mut Vec<Spawned>, session_addr: &str, a11y_addr: &str, display: &str, xauth: &Path, dir: &Path) {
+    let Some(registryd) = atspi_registryd() else { return };
+    let mut cmd = Command::new(registryd);
+    cmd.env("DISPLAY", display)
+        .env("XAUTHORITY", xauth)
+        .env_remove("WAYLAND_DISPLAY")
+        .env("DBUS_SESSION_BUS_ADDRESS", session_addr)
+        .env("AT_SPI_BUS_ADDRESS", a11y_addr);
+    match procs::spawn(cmd, libc::SIGKILL, Some(&dir.join("a11y-registry.log"))) {
+        Ok(spawned) => infra.push(spawned),
+        Err(e) => log(&format!("at-spi2-registryd did not start: {e}")),
+    }
+}
+
 impl Lane {
     /// Starts the lane's X server, bus and window manager. Runs on the lane's
     /// own worker thread, which lives as long as the lane.
@@ -337,18 +389,29 @@ impl Lane {
                 a11y_error = Some("dbus-daemon is not installed".to_string());
             }
             let a11y = match dbus_addr.as_ref() {
-                Some(addr) if atspi_launcher().is_some() => match A11y::bus_address(addr) {
-                    Ok(a11y_addr) => {
-                        if let Err(e) = A11y::start_registry(&a11y_addr) {
-                            log(&format!("lane {lane_id}: the accessibility registry did not start early: {}", e.message));
+                Some(addr) if atspi_launcher().is_some() => {
+                    // The bus starts the accessibility services on first use.
+                    // Where it may not (SELinux keeps a session dbus-daemon
+                    // from running at-spi-bus-launcher: Fedora), the driver
+                    // starts them itself, as this lane's children.
+                    let found = A11y::bus_address(addr).or_else(|first| {
+                        log(&format!("lane {lane_id}: the bus did not start accessibility ({}); starting it directly", first.message));
+                        spawn_a11y_bus(infra, addr, &display, &xauth, &dir).map_err(|_| first)
+                    });
+                    match found {
+                        Ok(a11y_addr) => {
+                            if let Err(e) = A11y::start_registry(&a11y_addr) {
+                                log(&format!("lane {lane_id}: the accessibility registry did not start early: {}", e.message));
+                                spawn_a11y_registry(infra, addr, &a11y_addr, &display, &xauth, &dir);
+                            }
+                            Some(A11y::new(addr.clone()))
                         }
-                        Some(A11y::new(addr.clone()))
+                        Err(e) => {
+                            a11y_error = Some(e.message);
+                            None
+                        }
                     }
-                    Err(e) => {
-                        a11y_error = Some(e.message);
-                        None
-                    }
-                },
+                }
                 Some(_) => {
                     a11y_error = Some("at-spi2-core is not installed".to_string());
                     None

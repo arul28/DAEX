@@ -3092,9 +3092,14 @@ export async function createAdeRuntime(args: {
           // A machine driven from the web or the phone has no desktop to take
           // an agent's page; its lane screen does. A scout's screen is the
           // scout's own to start, so it keeps the next step instead.
-          openOnOwnScreen: scoutSeats ? null : async ({ url, laneId, chatSessionId }) => {
+          openOnOwnScreen: scoutSeats ? null : async ({ url, laneId: askedLaneId, chatSessionId }) => {
             const screens = macDesktopService;
             if (!screens?.supportsLaneDisplaySync()) return null;
+            const laneId = askedLaneId
+              ?? (await laneServiceRef?.list({ includeArchived: false, includeStatus: false }).catch(() => []))
+                ?.find((lane) => lane.laneType === "primary")?.id
+              ?? null;
+            if (!laneId) return null;
             const chat = chatSessionId ? { chatSessionId } : {};
             const status = await screens.getStatus({ laneId });
             if (!status.display) await screens.start({ laneId, ...chat });

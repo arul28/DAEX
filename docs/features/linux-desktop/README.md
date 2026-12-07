@@ -162,7 +162,7 @@ lane's Xauthority once to a new `/tmp/daex-xauth-<uid>-<display>-<random>` file
 (mode 0600, removed with the screen), which snap copies into the sandbox. A
 snap's lane profile lives in `~/snap/<name>/common/daex-lanes/<lane>`. The
 accessibility bus stays the lane's, and the driver starts its registry when
-the screen starts, so the first app registers too.
+the screen starts, so the first app registers too. Where the session bus may not start the accessibility services (SELinux on Fedora keeps a session `dbus-daemon` from running `at-spi-bus-launcher`), the driver starts the launcher and the registry itself as the lane's children (`spawn_a11y_bus`, `spawn_a11y_registry`).
 
 Verified end to end on Ubuntu 24.04, Fedora 44, Debian 13 and Arch (x64) and on
 Ubuntu, Fedora and Arch Linux ARM (arm64). `daex connect` also turns on systemd
