@@ -37480,10 +37480,13 @@ export function createAgentChatService(args: {
     if (!runtime.foregroundBashToolUseIds.size || !runtime.activeTurnId) return;
     const control = getClaudeQueryControl(runtime.query);
     if (typeof control.backgroundTasks !== "function") return;
-    // A call another steer is moving, or already moved, is not asked twice.
+    // A call another steer is moving, or already moved, is not asked twice,
+    // and one the person is moving ("Run in background") stays theirs.
+    const personMoving = claudeCommandsMovingToBackground.get(runtime);
     const toolUseIds = [...runtime.foregroundBashToolUseIds].filter((toolUseId) => (
       !runtime.backgroundingBashToolUseIds.has(toolUseId)
       && !runtime.steerBackgroundedBashToolUseIds.has(toolUseId)
+      && !personMoving?.has(toolUseId)
     ));
     await Promise.all(toolUseIds.map(async (toolUseId) => {
       runtime.backgroundingBashToolUseIds.add(toolUseId);
@@ -49504,6 +49507,8 @@ export function createAgentChatService(args: {
         toolUseId: id,
         moved,
       });
+      // The person chose it: a plain Stop leaves it running, even if a steer's move raced this one.
+      if (moved) runtime.steerBackgroundedBashToolUseIds.delete(id);
       // False: the call returned or was moved meanwhile, so nothing is left to move.
       return moved ? { sessionId, itemId: id, moved: true } : refuse("That command is not running in the foreground.");
     } catch (error) {
