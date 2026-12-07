@@ -1925,8 +1925,9 @@ chat actions drawer's footer (desktop, web; iOS: ⋯ → Side chat), or
 `sideChatService.ts`) on the main chat's machine, in the same lane, provider
 and account. It starts on the main chat's model; its own composer's picker
 offers any model of that provider (`modelId`; `updateSession` refuses another
-provider). Copilot's mid-turn quick-question side chat answers through the main
-chat's session, so its picker is locked (`sideChatAsksMain`).
+provider). Its model is fixed when it answers through the main chat's session
+(Copilot opened mid-turn, `sideChatAsksMain`) or runs on a Custom provider
+(`presetId`), which picks the model.
 
 - Linked by `sideChatParentSessionId` / `sideChatSessionId`; not a spawned
   child (never reports or nests). One per chat.
@@ -1947,22 +1948,28 @@ chat's session, so its picker is locked (`sideChatAsksMain`).
   blocks are delivered at turn end (`forwardSideChatSendsToMain`).
 - **Behind the main chat.** The main chat counts its turns that finish (not
   failed) after the fork: `sideChatTurnsBehind` on its state, summary, session
-  row and roster row, reset by a new fork. A side chat that reads the main
-  chat's live session (Copilot mid-turn) never lags.
+  row and roster row, reset by a new fork. Turns that finish while a side chat
+  is being opened count too (`turnsMissedWhileOpening`). A side chat that reads
+  the main chat's live session (Copilot mid-turn) never lags.
 - **Reuse** (`reuse` on `chat.startSideChat`): `continue` (default; older
   clients) uses it as it is; `fresh` ends it and forks again from the latest
   turn, refusing when `expectedSideSessionId` names another side chat; `ask`
   (`/side`, the drawer row and the header mark) sends nothing to one that is
   behind and returns `needsChoice`, and the client holds the question in the
-  side chat panel with **Start fresh from latest** / **Continue**. Starts for
-  one main chat run one at a time (`serializeSideChatStart`). The CLI
+  side chat panel with **Start fresh from latest** / **Continue**. A fresh
+  start forks before it ends the old side chat, so one that cannot fork (the
+  main chat is mid-turn on a provider that forks only between turns) keeps it.
+  Starts for one main chat, with their model switch and send, run one at a
+  time (`serializeSideChatStart`). The CLI
   continues by default and notes "N turns behind; pass --fresh"; it takes
   `--fresh`, `--continue` and `--model`.
 - **Answering**: the side chat's turn start and end push
   `session_meta_updated { sideChatAnswering }` to its main chat
-  (`pushSideChatAnswering`); summaries carry it live-only. The side-chat mark
-  (header, Work row, drawer row; iOS header and row) swaps to a same-size
-  spinner meanwhile.
+  (`noteSideChatStatusChange`); summaries carry it live-only. The side-chat
+  mark (header, Work row, drawer row; iOS header and row) swaps to a same-size
+  spinner meanwhile. These status-only events refresh the session list without
+  moving the main chat up it (`isSideChatStatusOnlyMetaEvent`); a client's
+  heard value beats the row for 30 s only.
 - `endSideChat` deletes it; deleting or archiving the main chat deletes it.
   Closing the Side chat tab (iOS: the X or a swipe) only hides it; **End** in
   the side chat panel's header ends it, after a confirm.

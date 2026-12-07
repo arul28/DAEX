@@ -450,7 +450,8 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "handoff_replay",
   // A side chat (`/side`): opened (`started`), a message it sent to its main
   // chat on the user's request (`delivered`), or one that could not reach it
-  // (`failed`). Never the question, the reply, the message, or the model.
+  // (`failed`); one behind its main chat started fresh (`refreshed`) or kept
+  // (`continued`). Never the question, the reply, the message, or the model.
   "side_chat",
   // How a move of a chat to another machine ended: continued there, failed,
   // cancelled, or unknown (the answer was lost). Never the machine, the reason,
@@ -910,6 +911,9 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // rather than an environment one — a display ADE cannot fit into an
     // attachment even after four halvings.
     "delivered", "too_large",
+    // A side chat behind its main chat started fresh (action "side_chat");
+    // keeping it is the existing `continued`.
+    "refreshed",
     // The five ends of a handoff transcript replay, kept distinct from the
     // generic outcomes on purpose: `completed`/`partial`/`failed` would read the
     // same for a brief handoff, and this funnel is only legible if fitting,

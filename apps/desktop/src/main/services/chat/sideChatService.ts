@@ -519,6 +519,9 @@ export function createSideChatService<
         const turnsBehind = turnsBehindOf(parent, existing);
         const needsChoice = reuse === "ask" && turnsBehind > 0;
         if (!needsChoice) await sendTo(existing, true);
+        if (!needsChoice && turnsBehind > 0) {
+          deps.onSideChatOutcome?.({ sessionId: parentId, outcome: "continued", provider: parent.session.provider });
+        }
         return { side: existing, created: false, turnsBehind, needsChoice, endedSessionId: null };
       }
       if (existing && expected && expected !== existing.session.id) {
@@ -543,6 +546,7 @@ export function createSideChatService<
         }
         const side = await createSideChat(parent, args.runtimeActor, pickedModel, fork);
         opened = true;
+        if (endedSessionId) deps.onSideChatOutcome?.({ sessionId: parentId, outcome: "refreshed", provider: parent.session.provider });
         const missed = turnsMissedWhileOpening.get(parentId) ?? 0;
         if (missed > 0 && !deps.sideChatAsksMain(side)) setTurnsBehind(parent, missed);
         await sendTo(side, false);
