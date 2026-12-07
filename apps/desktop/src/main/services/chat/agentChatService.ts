@@ -71585,6 +71585,12 @@ export function createAgentChatService(args: {
     // that never starts its run gives it back.
     const supersededResumableTurn = managed.cursorResumableTurn;
     if (managed.cursorResumableTurn) delete managed.cursorResumableTurn;
+    /** A resume whose run never started showed nothing: give the turn back and let the caller decide. */
+    const resumeNotStarted = (code: string, message: string): CursorSdkTurnOutcome => {
+      if (runtime.pendingDispatchAck?.turnId === turnId) runtime.pendingDispatchAck = undefined;
+      if (!managed.cursorResumableTurn && supersededResumableTurn) managed.cursorResumableTurn = supersededResumableTurn;
+      return { kind: "resume_refused", code, message, interrupted: runtime.interrupted };
+    };
 
     const turnId = args.turnId ?? randomUUID();
     const turnModel = managed.session.model;
@@ -71841,6 +71847,10 @@ export function createAgentChatService(args: {
         throw error;
       }
       clearCursorSdkSilenceWatch(runtime, turnId);
+      // Stopped before Cursor started the resumed run: the worker started nothing.
+      if (resumeOfTurnId && !resumeStarted) {
+        return resumeNotStarted("resume_failed", "The resume ended before Cursor started it.");
+      }
       // An expired token usually arrives as the run's own terminal error rather
       // than a thrown send: the bridge swallowed the raw card and parked the
       // detail here, and the settled result echoes it. Either way the worker is
@@ -71941,14 +71951,7 @@ export function createAgentChatService(args: {
     } catch (error) {
       // A resume that never started a run showed nothing: the caller falls back.
       if (resumeOfTurnId && !resumeStarted) {
-        if (runtime.pendingDispatchAck?.turnId === turnId) runtime.pendingDispatchAck = undefined;
-        if (!managed.cursorResumableTurn && supersededResumableTurn) managed.cursorResumableTurn = supersededResumableTurn;
-        return {
-          kind: "resume_refused",
-          code: cursorSdkResumeRefusalCode(error) ?? "resume_failed",
-          message: readErrorMessage(error),
-          interrupted: runtime.interrupted,
-        };
+        return resumeNotStarted(cursorSdkResumeRefusalCode(error) ?? "resume_failed", readErrorMessage(error));
       }
       // `args.onBackendDispatched` is cleared the moment the ack is registered,
       // so the second disjunct covers exactly the pre-registration window — a
