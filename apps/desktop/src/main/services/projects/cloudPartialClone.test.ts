@@ -7,6 +7,7 @@ import {
   canSkipJsInstallForWarmSnapshot,
   computeRepoLockfileFingerprint,
   isPureJsInstallCommand,
+  laneSetupPrimaryPaths,
   materializePrimaryPaths,
   revealLeanPrimaryWork,
   seedWorktreeNodeModulesFromSnapshot,
@@ -218,4 +219,91 @@ describe.skipIf(process.platform === "win32")("a DAEX Cloud lane's clone", () =>
     expect(syncedCorrupt).toBe(false);
     expect(git(rootPath, "rev-parse", "HEAD")).toBe(latestSha);
   }, 60_000);
+});
+
+describe("laneSetupPrimaryPaths", () => {
+  it("scopes scriptPath and injectPrimaryPath to the current platform across flat commands and structured steps", () => {
+    // Cross-platform template: macOS clones from $PRIMARY_WORKTREE_PATH or runs macosScriptPath, Linux runs npm ci.
+    expect(laneSetupPrimaryPaths([{
+      envFiles: [{ source: "apps/web/.env.example", dest: "apps/web/.env" }],
+      setupScript: {
+        injectPrimaryPath: true,
+        macosScriptPath: "scripts/mac-setup.sh",
+        windowsScriptPath: "scripts/win-setup.ps1",
+        macosCommands: ["cp -cR \"$PRIMARY_WORKTREE_PATH/scripts/mac.sh\" ."],
+        linuxCommands: ["npm ci"],
+      },
+    }], "linux")).toEqual(["apps/web/.env.example"]);
+
+    // On macOS the same template resolves macosScriptPath -> full materialization.
+    expect(laneSetupPrimaryPaths([{
+      setupScript: {
+        injectPrimaryPath: true,
+        macosScriptPath: "scripts/mac-setup.sh",
+        linuxCommands: ["npm ci"],
+      },
+    }], "darwin")).toEqual(["."]);
+
+    // Structured steps (Lane 2): macOS step uses primary, Linux step runs npm ci -> no full checkout on Linux.
+    expect(laneSetupPrimaryPaths([{
+      setupScript: {
+        injectPrimaryPath: true,
+        steps: [
+          {
+            id: "deps",
+            macosCommands: ["cp -cR \"$PRIMARY_WORKTREE_PATH/apps/desktop/node_modules\" apps/desktop/node_modules"],
+            linuxCommands: ["npm --prefix apps/desktop ci"],
+            phase: "background",
+          },
+        ],
+      },
+    }], "linux")).toEqual([]);
+
+    // Active-platform scriptPath or docker.composePath still materializes the full primary repo.
+    expect(laneSetupPrimaryPaths([{ setupScript: { linuxScriptPath: "scripts/linux.sh" } }], "linux")).toEqual(["."]);
+    expect(laneSetupPrimaryPaths([{ docker: { composePath: "docker-compose.yml" } }], "linux")).toEqual(["."]);
+  });
+
+  it("skips full materialization for Darwin-only guards and ignored dep folders, but preserves real tracked primary reads", () => {
+    // Darwin-only guard in unixCommands does not materialize on Linux, but does on macOS.
+    const darwinGuarded = {
+      setupScript: {
+        injectPrimaryPath: true,
+        unixCommands: ["if [ \"$(uname -s)\" = \"Darwin\" ]; then cp \"$PRIMARY_WORKTREE_PATH/scripts/mac.sh\" .; fi"],
+      },
+    };
+    expect(laneSetupPrimaryPaths([darwinGuarded], "linux")).toEqual([]);
+    expect(laneSetupPrimaryPaths([darwinGuarded], "darwin")).toEqual(["."]);
+
+    // An else branch referencing tracked primary files MUST materialize on Linux.
+    expect(laneSetupPrimaryPaths([{
+      setupScript: {
+        injectPrimaryPath: true,
+        unixCommands: ["if [ \"$(uname -s)\" = \"Darwin\" ]; then cp -cR \"$PRIMARY_WORKTREE_PATH/node_modules\" .; else cp \"$PRIMARY_WORKTREE_PATH/config/linux.json\" .; fi"],
+      },
+    }], "linux")).toEqual(["."]);
+
+    // References strictly to untracked dep folders never need tracked files materialized.
+    expect(laneSetupPrimaryPaths([{
+      setupScript: {
+        injectPrimaryPath: true,
+        linuxCommands: [
+          "cp -a \"$PRIMARY_WORKTREE_PATH/node_modules\" node_modules",
+          "cp -a \"$PRIMARY_WORKTREE_PATH\"/apps/desktop/node_modules apps/desktop/node_modules",
+          "cp -a \"${PRIMARY_WORKTREE_PATH}/.venv\" .venv",
+        ],
+      },
+    }], "linux")).toEqual([]);
+
+    // Tracked path, bare $PRIMARY_WORKTREE_PATH, or parent traversal MUST materialize ".".
+    expect(laneSetupPrimaryPaths([{
+      setupScript: { injectPrimaryPath: true, linuxCommands: ["cp \"$PRIMARY_WORKTREE_PATH/scripts/helper.sh\" ."] },
+    }], "linux")).toEqual(["."]);
+    expect(laneSetupPrimaryPaths([{
+      setupScript: { injectPrimaryPath: true, linuxCommands: ["SRC=\"$PRIMARY_WORKTREE_PATH\"; cp \"$SRC/a\" ."] },
+    }], "linux")).toEqual(["."]);
+    expect(laneSetupPrimaryPaths([{
+      setupScript: { injectPrimaryPath: true, linuxCommands: ["cp \"$PRIMARY_WORKTREE_PATH/node_modules/../scripts/x.sh\" ."] },
+    }], "linux")).toEqual(["."]);
+  });
 });

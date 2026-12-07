@@ -1966,25 +1966,40 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   }
   // Cold eligible Linux launch just finished setup (`state: "done"`): trigger the async
   // background fork -> scrub -> 12 s gate -> snapshot pipeline without blocking the user.
+  // Never enqueue if the `environment` stage ended in a warning/failure (e.g. a failed
+  // `phase: "background"` or `Start now` install) or is still running/pending — the box's
+  // `node_modules` would be missing or half-written.
   if (state === "done" && row.state !== "done" && row.instance_id && row.project_origin && deps.onSnapshotReadyToBuild) {
     const snapInfo = parseJsonColumn<CloudLaunchSnapshotInfo | null>(row.snapshot_info_json ?? null, null, { launchId: row.launch_id, column: "snapshot_info_json" });
     if (snapInfo && snapInfo.eligible && !snapInfo.used && snapInfo.buildQueued) {
-      const parsedReq = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
-      const task = deps.onSnapshotReadyToBuild({
-        userId: row.user_id,
-        instanceId: row.instance_id,
-        repoOrigin: row.project_origin,
-        setupKey: setupKeyOf(parsedReq),
-        now,
-      }).catch((error: unknown) => {
-        reportCloudFailure("cloud.repo_snapshot_enqueue_failed", {
+      const effectiveStages = stages && stages.length > 0
+        ? stages
+        : parseJsonColumn<CloudLaunchStage[]>(row.stages_json, [], { launchId: row.launch_id, column: "stages_json" });
+      const envStage = effectiveStages.find((stage) => stage.id === "environment");
+      if (envStage && envStage.status !== "done" && envStage.status !== "skipped") {
+        logCloud("cloud.repo_snapshot_skipped_unclean_env", {
           launchId: row.launch_id,
           instanceId: row.instance_id,
-          message: error instanceof Error ? error.name : "unknown",
+          envStatus: envStage.status,
         });
-      });
-      if (deps.waitUntil) deps.waitUntil(task);
-      else await task;
+      } else {
+        const parsedReq = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
+        const task = deps.onSnapshotReadyToBuild({
+          userId: row.user_id,
+          instanceId: row.instance_id,
+          repoOrigin: row.project_origin,
+          setupKey: setupKeyOf(parsedReq),
+          now,
+        }).catch((error: unknown) => {
+          reportCloudFailure("cloud.repo_snapshot_enqueue_failed", {
+            launchId: row.launch_id,
+            instanceId: row.instance_id,
+            message: error instanceof Error ? error.name : "unknown",
+          });
+        });
+        if (deps.waitUntil) deps.waitUntil(task);
+        else await task;
+      }
     }
   }
   return json(recordOf((await readLaunch(env, row.launch_id))!, now));

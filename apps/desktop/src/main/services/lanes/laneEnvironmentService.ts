@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import type {
@@ -237,6 +238,26 @@ function laneSetupProcessEnv(overrides: Record<string, string> = {}): NodeJS.Pro
  * budget would fail a setup that is still working. The abort path still stops
  * a run the user cancels.
  */
+/**
+ * Lower OS scheduling priority for a spawned setup or install child so the
+ * DAEX brain, `sync_tunnel`, and active agents stay responsive while `npm ci`
+ * or native builds run. POSIX inherits `nice=10` (`PRIORITY_BELOW_NORMAL`)
+ * across grandchildren; Windows inherits `BELOW_NORMAL_PRIORITY_CLASS`.
+ * Best-effort so restricted sandboxes (`EPERM`/`ENOSYS`) or already-exited
+ * children never break setup.
+ */
+export function lowerSetupChildPriority(
+  pid: number | undefined,
+  setPriority: (pid: number, priority: number) => void = os.setPriority,
+): void {
+  if (!pid) return;
+  try {
+    setPriority(pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
+  } catch {
+    // Best effort: continue at normal priority rather than failing lane setup.
+  }
+}
+
 export const LANE_ENV_COMMAND_TIMEOUT_MS = 20 * 60_000;
 const SETUP_SCRIPT_TIMEOUT_MS = LANE_ENV_COMMAND_TIMEOUT_MS;
 
@@ -505,13 +526,16 @@ export function createLaneEnvironmentService({
    * `guardMemory`: a setup or install command that could take a cloud
    * computer's last memory. Never a teardown (it frees memory) or Docker (its
    * containers run under the daemon, outside the command's process group).
+   * `lowPriority`: lower OS scheduling priority (`PRIORITY_BELOW_NORMAL`) so
+   * heavy installs/builds never starve the DAEX brain, `sync_tunnel`, or an
+   * active agent (including when `Start now` or `phase: "background"` runs).
    */
   function runSpawn(
     invocation: SpawnInvocation,
     cwd: string,
     env: NodeJS.ProcessEnv,
     timeoutMs: number,
-    { guardMemory = false, onLine }: { guardMemory?: boolean; onLine?: (line: string) => void } = {}
+    { guardMemory = false, lowPriority = false, onLine }: { guardMemory?: boolean; lowPriority?: boolean; onLine?: (line: string) => void } = {}
   ): Promise<SpawnResult> {
     return new Promise((resolve) => {
       const child = spawn(invocation.command, invocation.args, {
@@ -525,6 +549,7 @@ export function createLaneEnvironmentService({
         // otherwise leaves the grandchild holding the output pipe open.
         detached: process.platform !== "win32",
       });
+      if (lowPriority) lowerSetupChildPriority(child.pid);
       processes.trackChild(child, cwd);
       // On a cloud computer, a command that takes the last memory is stopped before the provider restarts the computer.
       const memoryGuard = !guardMemory ? null : watchSetupMemory(child.pid, {
@@ -594,7 +619,7 @@ export function createLaneEnvironmentService({
     command: string[],
     cwd: string,
     timeoutMs = 120_000,
-    options: { guardMemory?: boolean; onLine?: (line: string) => void } = {}
+    options: { guardMemory?: boolean; lowPriority?: boolean; onLine?: (line: string) => void } = {}
   ): Promise<SpawnResult> {
     const [cmd, ...args] = command;
     if (!cmd) {
@@ -837,7 +862,7 @@ export function createLaneEnvironmentService({
         }
       }
       const result = await timedCommand(progress, step, dep.command.join(" "), (onLine) =>
-        execCommand(dep.command, cwd, LANE_ENV_COMMAND_TIMEOUT_MS, { guardMemory: true, onLine }));
+        execCommand(dep.command, cwd, LANE_ENV_COMMAND_TIMEOUT_MS, { guardMemory: true, lowPriority: true, onLine }));
       if (result.stoppedForMemory) {
         logger.warn("lane_env_init.dependency_stopped_for_memory", { command: commandLabel(dep.command.join(" ")), ...result.stoppedForMemory });
         failures.push(laneSetupOutOfMemoryError(result.stoppedForMemory.totalMb));
@@ -1004,7 +1029,7 @@ export function createLaneEnvironmentService({
   ): Promise<string | null> {
     for (const command of commands) {
       const result = await timedCommand(progress, step, command.label, (onLine) =>
-        runSpawn(command.invocation, worktreePath, env, timeoutMs, { guardMemory: true, onLine }));
+        runSpawn(command.invocation, worktreePath, env, timeoutMs, { guardMemory: true, lowPriority: true, onLine }));
       if (result.stoppedForMemory) {
         logger.warn("lane_env_init.setup_stopped_for_memory", { laneId, command: commandLabel(command.label), ...result.stoppedForMemory });
         return laneSetupOutOfMemoryError(result.stoppedForMemory.totalMb);
@@ -1347,7 +1372,8 @@ export function createLaneEnvironmentService({
        * few at once. A group's steps all run to their end (their failures are
        * all reported), then the run stops at the first failed group.
        */
-      const runPhase = async (entries: PlannedInitStep[]): Promise<"ok" | "failed" | "cancelled"> => {
+      const runPhase = async (entries: PlannedInitStep[], phase: LaneSetupStepPhase): Promise<"ok" | "failed" | "cancelled"> => {
+        const groupConcurrency = laneSetupGroupConcurrency(undefined, { phase, isCloud: isAdeCloudComputer() });
         for (const batch of groupBatches(entries)) {
           // Cooperative cancellation point: a queued archive/delete must not wait
           // out the rest of a multi-minute sequence for a lane that is going away.
@@ -1358,7 +1384,7 @@ export function createLaneEnvironmentService({
           let allOk = true;
           await runWithConcurrency(
             batch,
-            batch.length > 1 ? laneSetupGroupConcurrency() : 1,
+            batch.length > 1 ? groupConcurrency : 1,
             async (entry) => {
               const step = stepFor.get(entry)!;
               if (!(await runStep(progress, step, () => entry.run(progress, step)))) allOk = false;
@@ -1390,7 +1416,7 @@ export function createLaneEnvironmentService({
         return "ok";
       };
 
-      const blockingOutcome = await runPhase(blocking);
+      const blockingOutcome = await runPhase(blocking, "blocking");
       if (blockingOutcome === "cancelled") return progress;
       if (blockingOutcome === "failed") {
         // The background steps never started: nothing runs behind the lane.
@@ -1413,7 +1439,7 @@ export function createLaneEnvironmentService({
         onBlockingDone?.(snapshotLaneEnvInitProgress(progress));
         backgroundLanes.set(lane.id, lane.worktreePath);
         try {
-          const backgroundOutcome = await runPhase(background);
+          const backgroundOutcome = await runPhase(background, "background");
           if (backgroundOutcome === "cancelled") return progress;
           if (backgroundOutcome === "failed") {
             progress.backgroundStatus = "failed";
