@@ -236,9 +236,18 @@ function Get-BrainProcesses {
 # version and says it could not update.
 function Invoke-PreUpdateCheck([string]$FromVersion, [string]$Phase) {
   $brainPid = [int](Wait-Brain $FromVersion 0 "${Phase}, before the update").pid
-  $supervisorPids = @(Get-ChannelSupervisors | ForEach-Object { [int]$_.ProcessId })
-  if ($supervisorPids.Count -eq 0 -or @(Get-ChannelStartupEntryNames "stable").Count -eq 0) {
-    Fail "${Phase}: the brain was not running as the background service (no supervisor or startup entry), so the update path cannot be tested."
+  # The app may restart the service when it opens, so wait for it to settle.
+  $deadline = [DateTime]::UtcNow.AddSeconds(60)
+  while ($true) {
+    $supervisorPids = @(Get-ChannelSupervisors | ForEach-Object { [int]$_.ProcessId })
+    $entries = @(Get-ChannelStartupEntryNames "stable")
+    if ($supervisorPids.Count -gt 0 -and $entries.Count -gt 0) { break }
+    if ([DateTime]::UtcNow -gt $deadline) {
+      $shells = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue | ForEach-Object { "$($_.ProcessId): $($_.CommandLine)" })
+      $runValues = if (Test-Path -LiteralPath $windowsRunKey) { $key = Get-Item -LiteralPath $windowsRunKey; @($key.GetValueNames() | ForEach-Object { "$_ = $($key.GetValue($_))" }) } else { @() }
+      Fail "${Phase}: brain $brainPid answered, but it did not run as the background service within 60 s (supervisors $($supervisorPids.Count), startup entries $($entries.Count)), so the update path cannot be tested.`nPowerShell processes:`n$($shells -join "`n")`nRun values:`n$($runValues -join "`n")"
+    }
+    Start-Sleep -Seconds 1
   }
   $timer = [Diagnostics.Stopwatch]::StartNew()
   $result = Invoke-Cli @("runtime", "uninstall-service", "--json") $prepareBudgetSeconds
