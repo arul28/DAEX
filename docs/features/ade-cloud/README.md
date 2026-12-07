@@ -1671,15 +1671,20 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   login aside and puts it back when the new sign-in does not finish
   (`agentCliLoginSetAside.ts`); capture does not read that as a sign-out.
   Claude, Copilot and Muse sign in once on each computer: the list queues one
-  sign-in per checked computer (`signInQueue.tsx`). A sign-in from before this choice
+  sign-in per checked computer (`signInQueue.tsx`), except that a Claude account
+  with a verified Claude pass can be carried onto an own computer on opt-in
+  (`providerLogins.cloud.claudePassMachines`, stepping aside automatically when
+  a working native login for the same verified email exists there). A sign-in from before this choice
   stays where it was (`WHERE_AS_BEFORE_KEY`). Extra Codex accounts are copied
   by `providerLoginCodexAccounts.ts`. Deploy migration 0016, then the push
   relay, then the apps.
 - **The gate** (`providerLoginGate.ts`): on a cloud computer a turn or CLI start
   first waits (≤30 s) for the account's sign-ins to be applied; on a person's own
-  computer it waits only when a copied login is about to end and this one can renew it.
+  computer it waits when a copied login is about to end and this one can renew it,
+  or when a turn or CLI launch targets an opted-in Claude pass account.
 - Sign-ins also come down to the person's own computers that have none for that
-  provider, never replacing a local one; Claude's never come down. Copilot has no copy
+  provider, never replacing a local one; Claude OAuth tokens never come down
+  (only an opted-in verified Claude pass). Copilot has no copy
   of its own: on DAEX Cloud it uses the account's GitHub login
   (`integration/github-cli`), which Settings › Integrations manages.
 - **OpenCode** (`providerLoginCarry.ts`, `openCodeCarryWriter.ts`): only the

@@ -298,6 +298,17 @@ describe("provider login capture: stable reads", () => {
       expect(later.change?.result).toBe("later_offline");
       expect(machinesOf(settingValues)).toEqual({ "machine-a": [PASS_KEY], "machine-b": [PASS_KEY] });
       expect(passes).toHaveLength(1);
+
+      // Removing the pass prunes claudePassMachines and reconciles this own computer immediately.
+      await sync.remove({ key: PASS_KEY });
+      expect(machinesOf(settingValues)).toEqual({});
+      expect(passes).toHaveLength(2);
+      expect(passes[1]).toEqual(expect.objectContaining({ accountUserId: USER, cloudComputer: false, providers: ["claude"] }));
+
+      // Account sign-out notifies pass listeners with accountUserId: null so local tokens and accounts drop.
+      sync.forgetAccount();
+      expect(passes).toHaveLength(3);
+      expect(passes[2]).toEqual(expect.objectContaining({ accountUserId: null, providers: ["claude"], captureOff: "signed_out" }));
     });
 
     it("asks before turning off a pass a chat uses here, and turns it off when told to", async () => {

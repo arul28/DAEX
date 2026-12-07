@@ -43,14 +43,19 @@ describe("subagent failure headline and kind", () => {
     expect(resolveSubagentFailureKind({ turnErrorCategory: "unknown" })).toBeUndefined();
   });
 
-  it("reads the turn's error from history after a restart", () => {
+  it("reads the turn's error from history after a restart without bleeding across turns", () => {
     const history = [
       { sessionId: "c", timestamp: "", event: { type: "error", message: "older", turnId: "t1" } },
+      { sessionId: "c", timestamp: "", event: { type: "error", message: "untagged-t1" } },
+      { sessionId: "c", timestamp: "", event: { type: "done", turnId: "t1", status: "failed" } },
       { sessionId: "c", timestamp: "", event: { type: "error", message: "Quota exceeded", turnId: "t2" } },
       { sessionId: "c", timestamp: "", event: { type: "done", turnId: "t2", status: "failed" } },
+      { sessionId: "c", timestamp: "", event: { type: "user_message", text: "retry" } },
+      { sessionId: "c", timestamp: "", event: { type: "done", turnId: "t3", status: "failed" } },
     ] as unknown as AgentChatEventEnvelope[];
     expect(latestTurnErrorMessage(history, "t2")).toBe("Quota exceeded");
     expect(latestTurnErrorMessage(history, "t1")).toBe("older");
+    expect(latestTurnErrorMessage(history, "t3")).toBeNull();
     expect(latestTurnErrorMessage(history, "t9")).toBeNull();
   });
 });
@@ -88,10 +93,11 @@ describe("cross-account quota hint", () => {
     expect(hint).toContain("Another Antigravity account (remote@x.com, 94% left) is signed in on Mac Studio, MacBook — not on this computer.");
   });
 
-  it("skips signed-out logins and copies of the same login, then gives the soonest reset", () => {
+  it("skips signed-out logins and copies of the same login, names the binding exhausted window, and qualifies unpolled alternates", () => {
     const snapshot = {
       windows: [
-        window("claude:claude", "claude", 100, inHours(3), "weekly"),
+        window("claude:claude", "claude", 100, inHours(2), "five_hour"),
+        window("claude:claude", "claude", 100, inHours(6), "weekly"),
         window("claude:copy", "claude", 0, inHours(3)),
         window("claude:gone", "claude", 0, inHours(3)),
         window("claude:full", "claude", 100, inHours(1)),
@@ -106,8 +112,24 @@ describe("cross-account quota hint", () => {
     const hint = formatCrossAccountFailureHint({ provider: "claude", currentInstanceId: "claude", failureKind: "usage_limit", snapshot, nowMs: NOW });
     expect(hint).not.toContain("gone@x.com");
     expect(hint).not.toContain("Another Claude account");
-    expect(hint).toContain("is at its weekly limit");
+    // Weekly resets at +6h (after 5-hour at +2h), so weekly is the binding window named with the +6h reset.
+    expect(hint).toContain("is at its weekly limit; it resets in 6h");
     expect(hint).toContain("No other Claude account has room; the soonest reset is in 1h (2026-12-06 13:00 UTC) (full@x.com).");
+
+    // An unpolled alternate (or one with only non-finite readings) must not trigger "No other account has room".
+    const withUnpolled = {
+      windows: [
+        ...snapshot.windows,
+        { provider: "claude" as const, accountId: "claude:unpolled", windowType: "weekly" as const, percentUsed: Number.NaN },
+      ],
+      accounts: [
+        ...snapshot.accounts,
+        account({ id: "claude:unpolled", provider: "claude", instanceId: "unpolled", email: "unpolled@x.com" }),
+      ],
+    };
+    const qualified = formatCrossAccountFailureHint({ provider: "claude", currentInstanceId: "claude", failureKind: "usage_limit", snapshot: withUnpolled, nowMs: NOW });
+    expect(qualified).not.toContain("No other Claude account has room");
+    expect(qualified).toContain("1 other account has no usage reading yet.");
   });
 
   it("adds nothing for other failures, and never breaks the summary without a snapshot", () => {
