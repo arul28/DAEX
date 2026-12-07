@@ -49,7 +49,8 @@ export type ChatStatusResult = Partial<ChatTurnStatusSnapshot> & {
   reasoningEffort?: string | null;
   fastMode?: boolean | null;
   access?: string | null;
-  usageLimitResume?: { status?: string; resumeAt?: string } | null;
+  /** `AgentChatUsageLimitResume`: `state` armed|resuming (it goes on by itself) or paused|opted_out|no_reset. */
+  usageLimitResume?: { state?: string; fireAt?: string | null; resetAt?: string | null } | null;
   link?: string | null;
 };
 export type ChatWaitResult = {

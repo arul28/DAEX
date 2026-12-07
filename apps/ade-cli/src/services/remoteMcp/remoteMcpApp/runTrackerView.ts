@@ -64,8 +64,19 @@ function fromStatus(st: Partial<ChatStatusResult>, prev: Run): Run {
     ask: isObj(st.ask) ? str(st.ask.title) ?? str(st.ask.description) : null,
     note: prev.note,
     launchId: prev.launchId,
-    waiting: (num(st.queuedMessageCount) ?? 0) > 0 || (isObj(st.usageLimitResume) && !!str(st.usageLimitResume.status)),
+    waiting: (num(st.queuedMessageCount) ?? 0) > 0 || resumesOnItsOwn(st),
   };
+}
+
+/** Usage-limit auto-resume that will send the turn on by itself (`armed`, `resuming`): the job is not over. */
+function resumesOnItsOwn(st: Partial<ChatStatusResult>): boolean {
+  const state = isObj(st.usageLimitResume) ? str(st.usageLimitResume.state) : null;
+  return state === "armed" || state === "resuming";
+}
+/** Stopped at a usage limit with no auto-resume coming (`paused`, `opted_out`, `no_reset`). */
+function stuckAtLimit(st: Partial<ChatStatusResult>): boolean {
+  const state = isObj(st.usageLimitResume) ? str(st.usageLimitResume.state) : null;
+  return state === "paused" || state === "opted_out" || state === "no_reset";
 }
 
 /**
@@ -201,9 +212,14 @@ function renderRow(scope: Scope, initial: Run, opts: RowOpts): HTMLElement {
   /** While the lane is being made: the launch says whether it failed, and which chat starts once it is done. */
   const followLaunch = async () => {
     const res = await callTool("daex", scoped(scope, { args: ["chat", "launch-status", run.launchId!, "--json"] }));
-    const rec = res && !res.isError ? launchRecord(resultText(res)) : null;
-    // Unknown or expired: the chat exists by now or never will; ask the chat itself.
-    if (!rec) { run = { ...run, phase: "running", launchId: null }; return; }
+    const text = res ? resultText(res) : "";
+    const rec = launchRecord(text);
+    if (!rec) {
+      // `launch-status` prints null and exits 1 only for an unknown or expired launch: the chat exists by now or never
+      // will, so ask the chat itself. Anything else (busy, timed out, offline) is temporary: keep following the launch.
+      if (res && /^\s*null\b/.test(text)) { run = { ...run, phase: "running", launchId: null }; return; }
+      throw new Error("launch-status did not answer");
+    }
     const phase = str(rec.phase);
     const err = str(rec.error);
     if (phase === "failed") run = { ...run, phase: "failed", note: "Could not start" + (err ? ": " + err : "") };
@@ -225,6 +241,10 @@ function renderRow(scope: Scope, initial: Run, opts: RowOpts): HTMLElement {
       // It ended between two checks: count the gap up to this one.
       ranMs += Date.now() - ranAt;
       ranAt = 0;
+    }
+    if (phaseMeta(run.phase).kind === "done" && stuckAtLimit(st)) {
+      run = { ...run, phase: "interrupted", note: (run.model ?? "The agent") + " hit its usage limit and won't resume on its own" };
+      return;
     }
     const finished = phaseMeta(run.phase).kind === "done" && !run.waiting;
     const settled = sawActive || !opts.justSent || Date.now() - watchStart >= START_GRACE_MS;

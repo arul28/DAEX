@@ -498,11 +498,15 @@ show a tool result as a small DAEX view; others get the same text and
   needs the person keeps checking, so it moves on once they answer. A row for a message just
   sent does not read idle as Done for 15 s until the turn is seen running.
   Idle is not always success: before a check mark the row reads the turn's
-  outcome in `chat_events` (a failed or stopped turn also ends idle), and a
-  queued message or a usage-limit pause keeps it watching. While a new lane is
-  still being made, `chat_start` returns `launchId` and the row follows
-  `daex chat launch-status` through the run tool, so a failed setup shows
-  "Could not start: …" instead of nothing.
+  outcome in `chat_events` (a failed or stopped turn also ends idle); a
+  queued message or a usage-limit auto-resume (`usageLimitResume.state`
+  armed/resuming) keeps it watching, and a limit with no auto-resume coming
+  (paused/opted_out/no_reset) shows "hit its usage limit and won't resume on
+  its own". While a new lane is still being made, `chat_start` returns
+  `launchId` and the row follows `daex chat launch-status` through the run
+  tool, so a failed setup shows "Could not start: …" instead of nothing. A
+  busy or failed `launch-status` reply keeps following the launch; only its
+  `null` (unknown or expired launch) switches to `chat_status`.
   Drilled into from another view, `chat_status` and `chat_wait` show the same
   row with "working". `chat_read` (opened in place) drops a workflow's own
   progress lines (only the `<skill> · iter N/M · …` shape, never inside code
