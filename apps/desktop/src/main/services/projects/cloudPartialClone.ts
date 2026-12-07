@@ -309,18 +309,27 @@ export async function fetchCloneBranch(rootPath: string, branch: string, logger:
   return false;
 }
 
-/** Untracked/ignored dependency cache directories that never require checking out tracked files in primary. */
-const IGNORED_PRIMARY_DEP_DIRS = new Set([
+/**
+ * Dependency/cache directories that are normally untracked. Literal paths under
+ * `$PRIMARY_WORKTREE_PATH` targeting these (including `Pods`) are passed through
+ * to `materializePrimaryPaths`, which checks the Git index so untracked folders
+ * materialize 0 files while committed ones (e.g. a committed `Pods/` tree) are
+ * still restored on disk.
+ */
+const DYNAMIC_UNTRACKED_DEP_DIRS = new Set([
   "node_modules",
   ".venv",
   "venv",
-  "Pods",
   ".gradle",
   ".pnpm-store",
   ".turbo",
   ".next",
   "DerivedData",
 ]);
+
+const LITERAL_DEP_DIRS = new Set([...DYNAMIC_UNTRACKED_DEP_DIRS, "Pods"]);
+
+const SHELL_PATH_META_RE = /[$`*?[\]{}]/;
 
 /**
  * Strips a leading Darwin-only shell guard when running on a non-macOS host so
@@ -350,15 +359,20 @@ function stripNonDarwinGuardedPrefix(command: string, platform: NodeJS.Platform)
 }
 
 /**
- * True when a setup command on `platform` may read tracked files from
- * `$PRIMARY_WORKTREE_PATH`. Fails closed (returns true) whenever a reference is
- * bare, interpolated outside a known ignored dep folder, or traverses `..`.
+ * Primary-checkout paths a setup command on `platform` may read via
+ * `$PRIMARY_WORKTREE_PATH`. Returns `"all"` (materialize `.`) whenever a
+ * reference is bare, traverses `..`, or points outside a known dependency
+ * folder; returns specific literal dep paths (verified against the Git index
+ * by `materializePrimaryPaths`) so untracked caches cost 0 checkouts while
+ * committed dependency trees (such as a committed `Pods/` folder) are still
+ * restored.
  */
-function commandNeedsPrimaryTrackedFiles(command: string, platform: NodeJS.Platform): boolean {
+function commandPrimaryPaths(command: string, platform: NodeJS.Platform): "all" | string[] {
   const effective = stripNonDarwinGuardedPrefix(command, platform);
-  if (!effective) return false;
+  if (!effective) return [];
+  const literalPaths: string[] = [];
   for (const match of effective.matchAll(/\bPRIMARY_WORKTREE_PATH\b/g)) {
-    const start = match.index;
+    const start = match.index ?? 0;
     let end = start + match[0].length;
     const before = effective.slice(0, start);
     if (/\$\{(?:env:)?$/.test(before) && effective[end] === "}") {
@@ -372,13 +386,18 @@ function commandNeedsPrimaryTrackedFiles(command: string, platform: NodeJS.Platf
     }
     const after = effective.slice(end);
     const pathMatch = /^[/\\]([^\s"'`;|&<>)\r\n]+)/.exec(after);
-    if (!pathMatch) return true;
+    if (!pathMatch) return "all";
     const rel = pathMatch[1]!.replace(/\\/g, "/").replace(/\/+$/, "");
     const segments = rel.split("/").filter(Boolean);
-    if (segments.length === 0 || segments.includes("..")) return true;
-    if (!segments.some((segment) => IGNORED_PRIMARY_DEP_DIRS.has(segment))) return true;
+    if (segments.length === 0 || segments.includes("..")) return "all";
+    if (!segments.some((segment) => LITERAL_DEP_DIRS.has(segment))) return "all";
+    if (SHELL_PATH_META_RE.test(rel)) {
+      if (!segments.some((segment) => DYNAMIC_UNTRACKED_DEP_DIRS.has(segment))) return "all";
+    } else {
+      literalPaths.push(rel);
+    }
   }
-  return false;
+  return literalPaths;
 }
 
 /**
@@ -407,11 +426,14 @@ export function laneSetupPrimaryPaths(
     const resolved = resolveSetupScriptConfig(config.setupScript, platform);
     if (!resolved) continue;
     if (resolved.scriptPath) return ["."];
-    if (
-      resolved.injectPrimaryPath
-      && resolved.steps.some((step) => step.commands.some((command) => commandNeedsPrimaryTrackedFiles(command, platform)))
-    ) {
-      return ["."];
+    if (resolved.injectPrimaryPath) {
+      for (const step of resolved.steps) {
+        for (const command of step.commands) {
+          const needed = commandPrimaryPaths(command, platform);
+          if (needed === "all") return ["."];
+          for (const rel of needed) add(rel);
+        }
+      }
     }
   }
   return [...new Set(paths)];

@@ -1732,8 +1732,10 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   config with a compose file, a setup script file resolved for the current
   platform, or current-platform setup commands that read tracked files via
   `PRIMARY_WORKTREE_PATH` puts the whole repository back, while other-OS
-  scripts, Darwin-guarded blocks on Linux, and ignored dependency-directory
-  references keep the main folder lean). A lane on an existing branch gets that
+  scripts and Darwin-guarded blocks on Linux are ignored and literal dependency
+  paths (`node_modules`, `.venv`, `Pods`, etc.) are checked individually against
+  the Git index so untracked caches stay lean while committed trees still
+  restore). A lane on an existing branch gets that
   branch fetched first (`fetchCloneBranch`). A lane that starts from the
   default branch right after this boot cloned it skips the launch's Fetch
   stage (`ChatLaunchArgs.startFetched`, first attempt only); any other start,

@@ -283,7 +283,8 @@ describe("laneSetupPrimaryPaths", () => {
       },
     }], "linux")).toEqual(["."]);
 
-    // References strictly to untracked dep folders never need tracked files materialized.
+    // Literal dep folder paths are returned directly (NOT ".") so materializePrimaryPaths checks the Git index:
+    // untracked caches materialize 0 files while committed trees like Pods/ are still restored.
     expect(laneSetupPrimaryPaths([{
       setupScript: {
         injectPrimaryPath: true,
@@ -291,9 +292,24 @@ describe("laneSetupPrimaryPaths", () => {
           "cp -a \"$PRIMARY_WORKTREE_PATH/node_modules\" node_modules",
           "cp -a \"$PRIMARY_WORKTREE_PATH\"/apps/desktop/node_modules apps/desktop/node_modules",
           "cp -a \"${PRIMARY_WORKTREE_PATH}/.venv\" .venv",
+          "cp -R \"$PRIMARY_WORKTREE_PATH/Pods\" Pods",
         ],
       },
+    }], "linux")).toEqual(["node_modules", "apps/desktop/node_modules", ".venv", "Pods"]);
+
+    // Dynamic shell-variable dep paths for never-committed caches avoid full ".", while dynamic Pods fails closed.
+    expect(laneSetupPrimaryPaths([{
+      setupScript: {
+        injectPrimaryPath: true,
+        linuxCommands: ["for d in . apps/desktop; do cp -a \"$PRIMARY_WORKTREE_PATH/$d/node_modules\" \"$d/node_modules\"; done"],
+      },
     }], "linux")).toEqual([]);
+    expect(laneSetupPrimaryPaths([{
+      setupScript: {
+        injectPrimaryPath: true,
+        linuxCommands: ["cp -R \"$PRIMARY_WORKTREE_PATH/$dir/Pods\" Pods"],
+      },
+    }], "linux")).toEqual(["."]);
 
     // Tracked path, bare $PRIMARY_WORKTREE_PATH, or parent traversal MUST materialize ".".
     expect(laneSetupPrimaryPaths([{
