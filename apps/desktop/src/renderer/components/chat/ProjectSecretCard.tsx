@@ -27,6 +27,9 @@ import { Banner } from "../ui/notice";
 import { ChatCard, ChatCardRow, ChatCardTitle } from "./chatCardPrimitives";
 import { isImeComposing } from "../../lib/imeComposition";
 import { BRAND } from "../../../shared/brand";
+import { chatSendReach } from "../../state/cloudSavedChats";
+import { savedChatAwareAgentChatApi, sendWithCloudWakeMark } from "../../state/cloudSavedChatsSync";
+import { personErrorText } from "../../lib/format";
 
 /**
  * The private secret card.
@@ -244,6 +247,7 @@ export function ProjectSecretRequestComposer({
   request,
   card,
   responding,
+  error = null,
   onSave,
   onKeepExisting,
   onDecline,
@@ -252,6 +256,8 @@ export function ProjectSecretRequestComposer({
   request: PendingInputRequest;
   card: ProjectSecretRequestCard;
   responding: boolean;
+  /** Wake or save failure from the last submit attempt; the typed secret stays intact for retry. */
+  error?: string | null;
   onSave: (value: string, delivery: ProjectSecretDelivery) => void;
   onKeepExisting: () => void;
   onDecline: () => void;
@@ -275,15 +281,25 @@ export function ProjectSecretRequestComposer({
 
   const { pin, sessionId } = useChatRuntimeScope();
   // A saved secret answers the card on the chat's computer, by id: the value
-  // is read and saved there, never here. A file asks the person to confirm first.
+  // is read and saved there, never here. On a sleeping DAEX Cloud computer,
+  // route through the chat's send reach so the box wakes before delivery.
   const answerWithSaved = useCallback(async ({ item }: SavedValuePick) => {
     if (!sessionId) throw new Error("This card's chat is not known here.");
-    await window.ade.projectSecrets.answerWithSaved({
+    const requiredPin = requireChatPin(pin);
+    const args = {
       sessionId,
       itemId: request.itemId ?? request.requestId,
       savedItemId: item.id,
       ...(fileDeliveryAvailable ? { delivery } : {}),
-    }, requireChatPin(pin));
+    };
+    const reach = window.ade?.agentChat
+      ? chatSendReach(savedChatAwareAgentChatApi(window.ade.agentChat))
+      : null;
+    await sendWithCloudWakeMark(sessionId, pin, () => (
+      reach
+        ? reach(sessionId, requiredPin, (callPin) => window.ade.projectSecrets.answerWithSaved(args, callPin))
+        : window.ade.projectSecrets.answerWithSaved(args, requiredPin)
+    ));
   }, [delivery, fileDeliveryAvailable, pin, request.itemId, request.requestId, sessionId]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -435,6 +451,15 @@ export function ProjectSecretRequestComposer({
           </>
         )}
       </div>
+      {error ? (
+        <div
+          role="alert"
+          data-testid="project-secret-error"
+          className="pt-2 text-[length:calc(var(--chat-font-size)*11.5/14)] leading-[1.45] text-rose-300/85"
+        >
+          {error}
+        </div>
+      ) : null}
       <WhereItGoes className="pt-2" delivery={delivery} />
     </div>
   );
@@ -580,13 +605,22 @@ export function AddProjectSecretDialog({
     setSaving(true);
     setError(null);
     try {
-      await window.ade.projectSecrets.set({ name: trimmedName, value }, requireChatPin(pin));
+      const requiredPin = requireChatPin(pin);
+      const reach = window.ade?.agentChat
+        ? chatSendReach(savedChatAwareAgentChatApi(window.ade.agentChat))
+        : null;
+      if (reach) {
+        await reach("", requiredPin, (callPin) => window.ade.projectSecrets.set({ name: trimmedName, value }, callPin));
+      } else {
+        await window.ade.projectSecrets.set({ name: trimmedName, value }, requiredPin);
+      }
       setValue("");
       onSaved(trimmedName);
       onOpenChange(false);
     } catch (cause) {
       // The service's messages carry the name at most, never the value.
-      setError(cause instanceof Error ? cause.message : "Could not save the secret.");
+      // Preserve `name` and `value` so the user can retry if wake failed.
+      setError(personErrorText(cause) || "Could not save the secret.");
     } finally {
       setSaving(false);
     }

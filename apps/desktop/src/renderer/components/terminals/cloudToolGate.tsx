@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Moon } from "@phosphor-icons/react";
 import { cloudCatalogOf, cloudOutOfHours, cloudSmallUsesHours, type CloudMachine } from "../../../shared/adeCloud";
 import { cloudTierOfMachine, cloudTiers, cloudTierUsesHours } from "../../../shared/cloudTiers";
 import type { OpenProjectBinding } from "../../../shared/types";
@@ -19,6 +18,7 @@ import {
 } from "../settings/cloudDashboard/CloudFreeGithubNotice";
 import { effectiveRuntimeBinding } from "../../lib/chatMachineRouting";
 import { useAppStore } from "../../state/appStore";
+import { wakeAdeCloudLane } from "../../state/adeCloudLaneWake";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { CLOUD_COMPUTER_UNAVAILABLE_LABEL, CLOUD_MAC_PHASE_LABEL, cloudMacPhaseOf, cloudMacSentence } from "../../../shared/cloudMac";
 
@@ -41,6 +41,12 @@ import { CLOUD_COMPUTER_UNAVAILABLE_LABEL, CLOUD_MAC_PHASE_LABEL, cloudMacPhaseO
 const TOOLS_NEEDING_COMPUTER = new Set<string>([
   "terminal", "git", "files", "android", "app-control", "mac-desktop", "windows-desktop", "side-chat", "browser",
 ]);
+
+/**
+ * Tools that already render a saved/account-answered resting view while their
+ * DAEX Cloud computer wakes in the background (`adeCloudRestingReads.ts`).
+ */
+const RESTING_VIEW_TOOLS = new Set<string>(["files", "git"]);
 
 /** How long after a click a tool's mount still counts as that person opening it. */
 const OPENED_BY_PERSON_WINDOW_MS = 4_000;
@@ -146,6 +152,9 @@ export function CloudToolGate({
   const [waking, setWaking] = useState(false);
   const [wakeError, setWakeError] = useState<string | null>(null);
   const wakeTriedFor = useRef<string | null>(null);
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
+  const pinKey = pin?.key ?? null;
 
   // `pressed`: the gate's own Start or Wake button, which Pricing v3 counts as
   // use. A wake on opening the tool is not a press.
@@ -154,6 +163,8 @@ export function CloudToolGate({
     if (!instanceId || !machineAction) return;
     setWaking(true);
     setWakeError(null);
+    // Keep the top-right cloud status indicator and live reconnect in sync.
+    wakeAdeCloudLane(pinRef.current);
     void (pressed ? noteCloudPersonStart(instanceId) : Promise.resolve()).then(() => machineAction({ instanceId, action: "wake" })).then(
       (result) => {
         setWaking(false);
@@ -162,10 +173,10 @@ export function CloudToolGate({
       },
       (error: unknown) => {
         setWaking(false);
-        setWakeError(error instanceof Error ? error.message : `${BRAND.NAME} couldn't wake this computer. Try again.`);
+        setWakeError(error instanceof Error ? error.message : `${BRAND.NAME} couldn't connect to this environment. Try again.`);
       },
     );
-  }, [instanceId, refresh]);
+  }, [instanceId, pinKey, refresh]);
 
   // A click that opened the tool while its device choice (or the computer)
   // was still being read: that click, kept until both are known, so a slow
@@ -235,24 +246,59 @@ export function CloudToolGate({
     });
   }
   const comingUp = waking || box.state === "starting";
+  // Files and Git render their resting/saved view immediately while the
+  // computer wakes silently in the background; only surface a banner if the
+  // wake itself actually failed.
+  if (RESTING_VIEW_TOOLS.has(tool) && !pressWakes) {
+    return (
+      <div className="flex h-full min-h-0 flex-col">
+        {wakeError ? (
+          <div className="shrink-0 px-3 pt-2">
+            <Banner
+              layout="inline"
+              model={{
+                id: "cloud-tool-wake-failed",
+                tone: "error",
+                title: `Couldn't connect to this lane's environment`,
+                detail: wakeError,
+                report: { surface: "cloud_tool_wake" },
+                actions: [{ label: "Try again", onClick: () => wake(true) }],
+              }}
+            />
+          </div>
+        ) : null}
+        <div className="min-h-0 flex-1">{children}</div>
+      </div>
+    );
+  }
   return (
     <div className="flex h-full min-h-0 flex-col justify-center gap-3 px-4">
-      <Banner
-        layout="inline"
-        model={{
-          id: "cloud-tool-asleep",
-          tone: "info",
-          icon: <Moon size={15} />,
-          busy: comingUp,
-          title: box.os === "mac"
-            ? comingUp ? "Starting this lane's Mac…" : "This lane's Mac is stopped"
-            : comingUp ? "Waking this lane's computer…" : "This lane's computer is asleep",
-          // Out of credits, but a Small with ads on still wakes from this button.
-          detail: pressWakes && !comingUp ? "You're out of credits. With ads on, a Small computer still wakes when you wake it." : undefined,
-          actions: comingUp ? undefined : [{ label: box.os === "mac" ? "Start" : "Wake", variant: "solid", onClick: () => wake(true) }],
-        }}
-      />
-      {wakeError ? <Banner layout="inline" model={{ id: "cloud-tool-wake-failed", tone: "error", title: box.os === "mac" ? `${BRAND.NAME} couldn't start this Mac` : `${BRAND.NAME} couldn't wake this computer`, detail: wakeError, report: { surface: "cloud_tool_wake" } }} /> : null}
+      {wakeError ? (
+        <Banner
+          layout="inline"
+          model={{
+            id: "cloud-tool-wake-failed",
+            tone: "error",
+            title: `Couldn't connect to this lane's environment`,
+            detail: wakeError,
+            report: { surface: "cloud_tool_wake" },
+            actions: [{ label: "Try again", onClick: () => wake(true) }],
+          }}
+        />
+      ) : (
+        <Banner
+          layout="inline"
+          model={{
+            id: "cloud-tool-connecting",
+            tone: "info",
+            busy: comingUp,
+            title: comingUp ? "Connecting…" : "Ready to connect",
+            // Out of credits, but a Small with ads on still starts on explicit press.
+            detail: pressWakes && !comingUp ? "You're out of credits. With ads on, a Small computer still starts when you connect." : undefined,
+            actions: comingUp ? undefined : [{ label: "Connect", variant: "solid", onClick: () => wake(true) }],
+          }}
+        />
+      )}
     </div>
   );
 }

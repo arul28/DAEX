@@ -323,6 +323,16 @@ import {
   savedChatAwareAgentChatApi,
   sendWithCloudWakeMark,
 } from "../../state/cloudSavedChatsSync";
+import {
+  cachedModelFromSessionSummary,
+  deleteCloudTranscriptDiskCache,
+  fallbackSessionSummaryFromDiskCache,
+  peekCloudTranscriptDiskCache,
+  touchCloudTranscriptDiskCache,
+  writeCloudTranscriptDiskCache,
+  type CloudTranscriptDiskCacheEntry,
+} from "../../state/cloudTranscriptDiskCache";
+import { isRemoteOrCloudChatSession } from "../../state/cloudTranscriptPrefetch";
 import { ThreadEntityProvider } from "./threadEntities";
 import { useSessionLifecyclePillVisible } from "../work/useSessionLifecycleSnapshot";
 import { listedProjectLanesNow, useForeignSessionLaneId, useLanesForPin, useMachineEntryForBinding } from "../../state/crossMachineLanes";
@@ -2291,6 +2301,25 @@ type AgentChatSessionViewCache = {
 
 const AGENT_CHAT_VIEW_CACHE_ENABLED = import.meta.env.MODE !== "test";
 const agentChatSessionViewCacheBySessionId = new Map<string, AgentChatSessionViewCache>();
+const diskCacheViewByEntry = new WeakMap<CloudTranscriptDiskCacheEntry, AgentChatSessionViewCache>();
+
+function viewCacheFromDiskEntry(entry: CloudTranscriptDiskCacheEntry): AgentChatSessionViewCache {
+  const existing = diskCacheViewByEntry.get(entry);
+  if (existing) return existing;
+  const derived = deriveRuntimeState(entry.events);
+  const view: AgentChatSessionViewCache = {
+    events: entry.events,
+    turnActive: entry.turnActive && derived.turnActive,
+    pendingInputs: derived.pendingInputs,
+    pendingSteers: derived.pendingSteers,
+    historyCursor: entry.historyCursor,
+    headTrimmed: entry.headTrimmed,
+    cachedAtMs: entry.updatedAtMs,
+    estimatedBytes: entry.estimatedBytes,
+  };
+  diskCacheViewByEntry.set(entry, view);
+  return view;
+}
 
 function removeAgentChatSessionViewCache(sessionId: string): void {
   agentChatSessionViewCacheBySessionId.delete(sessionId);
@@ -2310,7 +2339,10 @@ function estimateAgentChatSessionViewBytes(events: AgentChatEventEnvelope[]): nu
 function peekAgentChatSessionViewCache(sessionId: string | null | undefined): AgentChatSessionViewCache | null {
   if (!AGENT_CHAT_VIEW_CACHE_ENABLED) return null;
   if (!sessionId) return null;
-  return agentChatSessionViewCacheBySessionId.get(sessionId) ?? null;
+  const inRam = agentChatSessionViewCacheBySessionId.get(sessionId);
+  if (inRam) return inRam;
+  const onDisk = peekCloudTranscriptDiskCache(sessionId);
+  return onDisk ? viewCacheFromDiskEntry(onDisk) : null;
 }
 
 /**
@@ -2329,11 +2361,25 @@ function markChatHistoryRead(step: "asked" | "answered", detail: { resume: boole
 }
 
 function readAgentChatSessionViewCache(sessionId: string | null | undefined): AgentChatSessionViewCache | null {
-  const cached = peekAgentChatSessionViewCache(sessionId);
-  if (!cached || !sessionId) return null;
-  agentChatSessionViewCacheBySessionId.delete(sessionId);
-  agentChatSessionViewCacheBySessionId.set(sessionId, cached);
-  return cached;
+  if (!AGENT_CHAT_VIEW_CACHE_ENABLED || !sessionId) return null;
+  const inRam = agentChatSessionViewCacheBySessionId.get(sessionId);
+  if (inRam) {
+    agentChatSessionViewCacheBySessionId.delete(sessionId);
+    agentChatSessionViewCacheBySessionId.set(sessionId, inRam);
+    touchCloudTranscriptDiskCache(sessionId);
+    return inRam;
+  }
+  const onDisk = touchCloudTranscriptDiskCache(sessionId);
+  if (!onDisk) return null;
+  const promoted = viewCacheFromDiskEntry(onDisk);
+  agentChatSessionViewCacheBySessionId.set(sessionId, promoted);
+  // Seed the locked summary fallback from disk metadata so the composer shows
+  // the last known model immediately instead of "Loading model…" until RPC lands.
+  if (!lastLockedSessionSummaryById.has(sessionId)) {
+    const summary = fallbackSessionSummaryFromDiskCache(onDisk);
+    if (summary) rememberLockedSessionSummary(summary);
+  }
+  return promoted;
 }
 
 function updateAgentChatSessionViewCacheHistoryCursor(
@@ -2390,6 +2436,17 @@ function writeAgentChatSessionViewCache(
     cachedAtMs: Date.now(),
     estimatedBytes,
   });
+  // Persist remote/cloud chats to the bounded IndexedDB mirror (coalesced async)
+  // so reopening after reload, project switch, or cloud sleep paints in 0 ms.
+  if (events.length > 0 && isRemoteOrCloudChatSession(sessionId)) {
+    writeCloudTranscriptDiskCache(sessionId, {
+      events,
+      turnActive: derived.turnActive,
+      historyCursor,
+      headTrimmed: historyCursor == null && headTrimmed,
+      model: cachedModelFromSessionSummary(lastLockedSessionSummaryById.get(sessionId)),
+    });
+  }
   // Total bytes are recomputed from the live entries on each write (one number
   // per cached chat), so no running counter can drift. The list of entries is
   // built only when the cache is over its limit: this runs on every flush of a
@@ -2448,6 +2505,7 @@ export function shouldCacheAgentChatSessionView(
 function deleteAgentChatSessionViewCache(sessionId: string): void {
   if (!AGENT_CHAT_VIEW_CACHE_ENABLED) return;
   removeAgentChatSessionViewCache(sessionId);
+  deleteCloudTranscriptDiskCache(sessionId);
 }
 
 /**

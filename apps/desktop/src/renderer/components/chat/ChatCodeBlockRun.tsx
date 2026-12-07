@@ -17,6 +17,8 @@ import { withChatPin } from "./chatMachinePin";
 import { BRAND } from "../../../shared/brand";
 import { newClientSendId } from "../../../shared/adeCloud/chatQueue";
 import { noteCloudAdsSentInChat } from "../../state/cloudAdsSent";
+import { chatSendReach } from "../../state/cloudSavedChats";
+import { savedChatAwareAgentChatApi, sendWithCloudWakeMark } from "../../state/cloudSavedChatsSync";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 import { markFoundHere } from "../../onboarding/foundFeatures";
 
@@ -65,6 +67,8 @@ type ShellRun = {
   status: "starting" | "running" | "exited" | "failed";
   exitCode: number | null;
   error: string | null;
+  /** Output captured when the command exited (survives if a cloud box later sleeps before Send). */
+  capturedOutput: string | null;
   send: SendState;
 };
 
@@ -182,6 +186,7 @@ async function startRun(args: {
     status: "starting",
     exitCode: null,
     error: null,
+    capturedOutput: null,
     send: { kind: "idle" },
   });
 
@@ -203,6 +208,15 @@ async function startRun(args: {
     done = true;
     unsubscribe?.();
     updateRun(key, id, { status: "exited", exitCode });
+    // Snapshot output while the computer is still awake so clicking "Send
+    // output to the agent" after an idle sleep doesn't need to wait on a wake
+    // just to read the terminal buffer.
+    const finished = runsByKey.get(key);
+    if (finished?.id === id && finished.terminalId) {
+      void readRunOutput(finished.terminalId, finished.pin)
+        .then((output) => updateRun(key, id, { capturedOutput: output }))
+        .catch(() => undefined);
+    }
   }
 
   try {
@@ -339,20 +353,36 @@ async function sendRunOutput(key: string): Promise<void> {
   if (!run || run.status !== "exited" || !run.terminalId) return;
   if (run.send.kind === "sending" || run.send.kind === "sent") return;
   updateRun(key, run.id, { send: { kind: "sending" } });
+  const chatApi = savedChatAwareAgentChatApi(window.ade.agentChat);
   try {
-    const output = await readRunOutput(run.terminalId, run.pin);
-    const text = shellRunResultMessage({
-      script: run.script,
-      language: run.language,
-      machineName: run.machineName,
-      folder: run.folder,
-      exitCode: run.exitCode,
-      output,
+    const output = await sendWithCloudWakeMark(run.sessionId, run.pin, async () => {
+      let resolvedOutput = run.capturedOutput;
+      if (resolvedOutput === null) {
+        try {
+          resolvedOutput = await readRunOutput(run.terminalId!, run.pin);
+        } catch (readError) {
+          // If the cloud computer fell asleep before output was cached, wake it
+          // through the chat's send reach and read the output once connected.
+          const reach = run.pin ? chatSendReach(chatApi) : null;
+          if (!reach || !run.pin) throw readError;
+          resolvedOutput = await reach(run.sessionId, run.pin, (wokenPin) => readRunOutput(run.terminalId!, wokenPin));
+        }
+        updateRun(key, run.id, { capturedOutput: resolvedOutput });
+      }
+      const text = shellRunResultMessage({
+        script: run.script,
+        language: run.language,
+        machineName: run.machineName,
+        folder: run.folder,
+        exitCode: run.exitCode,
+        output: resolvedOutput,
+      });
+      const clientSendId = newClientSendId();
+      await withChatPin(run.pin, (chatPin) => chatApi.send({ sessionId: run.sessionId, text, clientSendId }, chatPin));
+      noteCloudAdsSentInChat(run.pin, run.sessionId, clientSendId);
+      return resolvedOutput;
     });
-    const clientSendId = newClientSendId();
-    await withChatPin(run.pin, (chatPin) => window.ade.agentChat.send({ sessionId: run.sessionId, text, clientSendId }, chatPin));
-    noteCloudAdsSentInChat(run.pin, run.sessionId, clientSendId);
-    updateRun(key, run.id, { send: { kind: "sent" } });
+    updateRun(key, run.id, { capturedOutput: output, send: { kind: "sent" } });
     captureCodeBlockRunFact("code_block_output_sent");
   } catch (error) {
     const busy = /already active/i.test(errorText(error));
@@ -568,7 +598,13 @@ export function ShellCodeBlockRunStatus({ code, language }: { code: string; lang
             onClick={() => void sendRunOutput(key)}
           >
             <ArrowUp size={10} weight="bold" />
-            <span>{run.send.kind === "sending" ? "Sending…" : "Send output to the agent"}</span>
+            <span>
+              {run.send.kind === "sending"
+                ? "Sending…"
+                : run.send.kind === "error"
+                  ? "Retry sending output"
+                  : "Send output to the agent"}
+            </span>
           </button>
         )
       ) : null}

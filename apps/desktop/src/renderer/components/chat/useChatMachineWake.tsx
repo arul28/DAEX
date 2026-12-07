@@ -258,12 +258,10 @@ export function useChatMachineWake(): ChatMachineWake {
 
 /**
  * The opened chat's line for a failed wake of its ADE Cloud computer (with
- * Try again). Asleep and waking are not problems, so a lane computer shows
- * them on the chat header's cloud button instead (`CloudLaneHeaderButton`),
- * and sending a message still wakes it. Only where that button isn't shown
- * (`headerLaneId` null: no header, or a cloud computer that holds no lane)
- * does this line say asleep (with Wake) and waking. Nothing for a machine
- * that is up or not a cloud computer.
+ * Try again). Asleep and waking states live in the top-right cloud indicator
+ * (`CloudLaneHeaderButton`), never as blocking banners over the chat
+ * transcript, so cloud chats feel active at all times unless a wake actually
+ * fails.
  */
 export function ChatMachineWakeBanner({ style, headerLaneId }: {
   style?: CSSProperties;
@@ -271,35 +269,9 @@ export function ChatMachineWakeBanner({ style, headerLaneId }: {
   headerLaneId: string | null;
 }) {
   const machine = useChatMachineWake();
-  const onHeader = useCloudLaneComputer(headerLaneId) != null;
-  if (machine.gone || !machine.resting) return null;
-  if (machine.waking) {
-    if (onHeader) return null;
-    return (
-      <Banner
-        layout="inline"
-        style={style}
-        model={{ id: "chat-machine-waking", tone: "info", busy: true, title: `Waking your ${BRAND.CLOUD_NAME} computer…`, detail: "You can leave this chat. Your work goes on when it is up." }}
-      />
-    );
-  }
-  if (!machine.error) {
-    if (onHeader) return null;
-    // Asleep, nobody woke it yet, and no header button says so: offer the wake here.
-    return (
-      <Banner
-        layout="inline"
-        style={style}
-        model={{
-          id: "chat-machine-asleep",
-          tone: "info",
-          title: `This ${BRAND.CLOUD_NAME} computer is asleep`,
-          detail: "Wake it to keep working. Sending a message wakes it too.",
-          actions: [{ label: "Wake", onClick: () => void machine.wake({ pressed: true }) }],
-        }}
-      />
-    );
-  }
+  // Keep hook call for subscription consistency with header cloud state.
+  useCloudLaneComputer(headerLaneId);
+  if (machine.gone || !machine.resting || !machine.error) return null;
   return (
     <Banner
       layout="inline"

@@ -8,6 +8,7 @@ import { CLOUD_COMPUTER_SLEEPING_CODE } from "../../../../account-directory/src/
 import { codedError } from "../../shared/codedError";
 import { SAVED_CHATS_MACHINE_PREFIX } from "../../shared/cloudSavedChats";
 import { CLOUD_SEND_ANSWER_WAIT_MS, chatSendReach, clearQueuedChatPicks, isCloudPin, noteQueuedChatPicksSent, peekQueuedChatPicks, queuedSendSettings, replaceCloudConnectionTargets, replaceSavedChatLocations, savedChatSession, savedChatSnapshot, withSavedChatReads } from "./cloudSavedChats";
+import { peekCloudTranscriptDiskCache, resetCloudTranscriptDiskCacheForTests } from "./cloudTranscriptDiskCache";
 
 const PIN = {
   kind: "remote",
@@ -470,5 +471,81 @@ describe("a model change for a chat whose ADE Cloud computer is asleep", () => {
       updatedAt: 1,
     }, true);
     expect(Boolean(unsettled.settledAt), "an unsettled row does not read as settled").toBe(false);
+  });
+
+  it("opens a cloud chat that just fell asleep directly from the saved copy without waiting for wake and seeds the disk cache", async () => {
+    resetCloudTranscriptDiskCacheForTests();
+    const events: AgentChatEventEnvelope[] = [
+      { sessionId: "chat-just-slept", timestamp: "2026-12-07T16:45:00.000Z", sequence: 1, event: { type: "user_message", text: "Fix GitHub issue 2998 workflow" } },
+      { sessionId: "chat-just-slept", timestamp: "2026-12-07T16:45:10.000Z", sequence: 2, event: { type: "text", text: "Updated the workflow." } },
+    ];
+    const read = vi.fn(async (): Promise<CloudSavedChatPage> => ({
+      chat: {
+        chatId: "chat-just-slept",
+        machineKey: "machine-key-1",
+        provider: "codex",
+        model: "gpt-5.4",
+        title: "Fix GitHub issue 2998 workflow",
+        lastSeq: 1,
+      } as CloudSavedChatRow,
+      parts: [{ seq: 1, text: `${events.map((e) => JSON.stringify(e)).join("\n")}\n` }],
+      hasMore: false,
+      nextBefore: null,
+    }));
+    // Stale online state (before crossMachineLanes dims) and empty saved locations
+    // (before refreshCloudSavedChats finishes): live RPC throws a sleep backoff error.
+    const live = {
+      openBundle: vi.fn(async () => { throw RECONNECTING; }),
+      getEventHistory: vi.fn(async () => { throw RECONNECTING; }),
+    };
+    const wakeForSend = vi.fn(async () => null);
+    const api = withSavedChatReads(live as unknown as AgentChatApi, { read } as never, () => true, {
+      pinFor: async () => null,
+      reached: () => {},
+      wakeForSend,
+    });
+
+    const snapshot = await api.getEventHistory({ sessionId: "chat-just-slept" }, PIN);
+    expect(snapshot.events.map((e) => (e.event as { text: string }).text)).toEqual([
+      "Fix GitHub issue 2998 workflow",
+      "Updated the workflow.",
+    ]);
+    expect(wakeForSend).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledWith({ machineKey: "machine-key-1", chatId: "chat-just-slept" });
+    // Subsequent open gets a synchronous disk-cache hit with preserved model metadata.
+    const cached = peekCloudTranscriptDiskCache("chat-just-slept");
+    expect(cached?.events).toHaveLength(2);
+    expect(cached?.model?.model).toBe("gpt-5.4");
+
+    // Once the cloud target reads offline (even before `locations` populates),
+    // `openBundle` returns null immediately without dialing live.
+    const offlineApi = withSavedChatReads(live as unknown as AgentChatApi, { read } as never, () => false, {
+      pinFor: async () => null,
+      reached: () => {},
+      wakeForSend,
+    });
+    await expect(offlineApi.openBundle!({ sessionId: "chat-just-slept" }, PIN)).resolves.toBeNull();
+    expect(live.openBundle).not.toHaveBeenCalled();
+    resetCloudTranscriptDiskCacheForTests();
+  });
+
+  it("wakes a sleeping cloud computer before delivering messageSubagent", async () => {
+    const wokenPin = { ...PIN, key: "env-cloud:woken-subagent" } as OpenProjectBinding;
+    const messageSubagent = vi.fn(async (_args: unknown, pin?: OpenProjectBinding | null) => {
+      if (pin !== wokenPin) throw RECONNECTING;
+      return { delivered: true };
+    });
+    const pinFor = vi.fn(async () => wokenPin);
+    const api = withSavedChatReads(
+      { messageSubagent } as unknown as AgentChatApi,
+      {} as never,
+      () => false,
+      { pinFor, reached: () => {} },
+    );
+
+    const result = await api.messageSubagent({ sessionId: "chat-1", taskId: "task-1", text: "Keep going" }, PIN);
+    expect(result).toEqual({ delivered: true });
+    expect(pinFor).toHaveBeenCalledTimes(1);
+    expect(messageSubagent).toHaveBeenCalledWith({ sessionId: "chat-1", taskId: "task-1", text: "Keep going" }, wokenPin);
   });
 });

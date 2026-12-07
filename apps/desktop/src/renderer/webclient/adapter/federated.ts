@@ -643,18 +643,19 @@ export function createFederatedWebAdapter({
   let restoreFailure: { projectName: string; message: string } | null = null;
 
   /**
-   * Whether this target is an ADE Cloud computer that the account server says
-   * is asleep or stopped, and not connected here. Asks only; never wakes it.
+   * The machine key when this target is an ADE Cloud computer that the account
+   * server says is asleep or stopped and not connected here; null otherwise.
+   * Asks only; never wakes it.
    */
-  const isSleepingCloudTarget = async (targetId: string): Promise<boolean> => {
-    if (manager.getSnapshot().sessions.some((session) => session.targetId === targetId && session.state === "live")) return false;
+  const sleepingCloudTargetMachineKey = async (targetId: string): Promise<string | null> => {
+    if (manager.getSnapshot().sessions.some((session) => session.targetId === targetId && session.state === "live")) return null;
     const deviceId = manager.listEnvironments().find((environment) => environment.envId === targetId)?.hostDeviceId;
     const machine = deviceId ? accountClient.getSnapshot().machines.find((entry) => entry.deviceId === deviceId) : null;
-    if (!machine?.machineKey) return false;
+    if (!machine?.machineKey) return null;
     // A page that just loaded has read no ADE Cloud computer yet (ADE Web keeps
     // no copy), so a miss is no answer: the server says whether it sleeps.
-    if (adeCloudLaneIndexKnown() && !isAdeCloudComputer({ machineKey: machine.machineKey })) return false;
-    return await sleepingServerComputer(machine.machineKey) != null;
+    if (adeCloudLaneIndexKnown() && !isAdeCloudComputer({ machineKey: machine.machineKey })) return null;
+    return await sleepingServerComputer(machine.machineKey) != null ? machine.machineKey : null;
   };
 
   /**
@@ -713,7 +714,12 @@ export function createFederatedWebAdapter({
     return binding;
   };
 
-  const openProject = async (targetId: string, projectId: string, adeCloud?: OpenProjectBinding | null): Promise<RemoteBinding> => {
+  const openProject = async (
+    targetId: string,
+    projectId: string,
+    adeCloud?: OpenProjectBinding | null,
+    options?: { allowWake?: boolean },
+  ): Promise<RemoteBinding> => {
     if (isAdeCloudTargetId(targetId)) return openAdeCloudProject(projectId, adeCloud);
     // A press during an open to a stalled machine replaces it: only the
     // latest open binds the window, and a replaced one's late answer is
@@ -721,17 +727,42 @@ export function createFederatedWebAdapter({
     const seq = ++openSeq;
     activationsInFlight += 1;
     try {
-      // Opening a project reads it, and reading never wakes an ADE Cloud
-      // computer. One that rests opens as its repository's ADE Cloud tab: the
+      // One that rests opens as its repository's ADE Cloud tab immediately: the
       // saved chats, the overview and the Git summary read from the account at
-      // once, a send wakes the computer through the account's queue, and the
-      // tab moves to the copy when the computer is back
-      // (`useAdeCloudTabFollowsCopy`).
-      if (await isSleepingCloudTarget(targetId)) {
+      // once, and the tab moves to the live copy when the computer is back.
+      // When no resting repository copy exists (e.g. a non-repo folder) and the
+      // user intentionally opened it, silently wake through the standard cloud
+      // connect path instead of throwing a raw "computer is asleep" error.
+      const sleepingMachineKey = await sleepingCloudTargetMachineKey(targetId);
+      if (sleepingMachineKey) {
         const resting = await restingCopyAdeCloudTab(targetId, projectId, adeCloud);
-        if (!resting) throw markExpected(new Error(`Your ${BRAND.CLOUD_NAME} computer is asleep. Send a message to one of its chats to wake it.`), "user");
-        if (seq !== openSeq) return resting;
-        return openAdeCloudProject(resting.projectId, resting);
+        if (resting) {
+          if (seq !== openSeq) return resting;
+          return openAdeCloudProject(resting.projectId, resting);
+        }
+        if (options?.allowWake === false) {
+          throw markExpected(new Error(`This project's ${BRAND.CLOUD_NAME} environment isn't ready yet.`), "user");
+        }
+        const woken = await machinesOverrides.connect(sleepingMachineKey);
+        if (!woken.ok) {
+          throw markExpected(new Error(woken.message), "user");
+        }
+        if (seq !== openSeq) {
+          const cancelledProject = manager.getSession(targetId)?.projects.find((entry) => entry.id === projectId);
+          const cancelledInfo = cancelledProject
+            ? projectInfo(cancelledProject)
+            : { rootPath: `remote:${projectId}`, displayName: projectId, baseRef: "main" };
+          return {
+            kind: "remote",
+            key: bindingKey(targetId, projectId),
+            targetId,
+            runtimeName: woken.address.kind === "remote" ? woken.address.name || "Machine" : "Machine",
+            projectId,
+            rootPath: cancelledInfo.rootPath,
+            displayName: cancelledInfo.displayName,
+            gitOriginUrl: cancelledProject ? gitOriginUrl(cancelledProject) : null,
+          };
+        }
       }
       const { project } = await manager.openProject(targetId, projectId);
       const info = projectInfo(project);
@@ -1795,7 +1826,7 @@ export function createFederatedWebAdapter({
       const binding = activeBinding;
       if (!binding) return null;
       try {
-        await openProject(binding.targetId, binding.projectId, binding);
+        await openProject(binding.targetId, binding.projectId, binding, { allowWake: false });
         return "project";
       } catch (error) {
         // The tab falls back to the welcome page; the shell says why.
