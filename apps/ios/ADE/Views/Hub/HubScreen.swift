@@ -1528,6 +1528,9 @@ struct HubScreen: View {
       hubProjectPresentations = nextPresentations
     }
     placeNewProjects(nextPresentations)
+    // Activity reads which chats the shown cards list; while the cards are
+    // held it waits with them, and the window's last rebuild publishes it.
+    guard !holdsRows else { return }
     publishActivityHiddenChats(
       cards: focusedRosters.map { ($0.project.id, merge.mergedRosters[$0.project.id] ?? $0.roster, true) }
         + merge.extraProjects.map { ($0.summary.id, Optional($0.roster), false) },

@@ -1285,7 +1285,12 @@ extension WorkSessionDestinationView {
 
     if let directURL = URL(string: artifact.uri), directURL.scheme?.hasPrefix("http") == true {
       if isVideo {
-        publish(.remoteURL(directURL))
+        // Saved to Photos once: play and share the downloaded copy.
+        if let cached = WorkProofMediaCache.cachedRemoteVideo(directURL, artifactId: artifact.id) {
+          publish(.video(cached))
+        } else {
+          publish(.remoteURL(directURL))
+        }
       } else if let image = try? await ADEImageCache.shared.loadRemoteImage(from: directURL, cacheKey: cacheKey) {
         publish(.image(image))
       } else {

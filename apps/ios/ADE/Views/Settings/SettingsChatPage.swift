@@ -457,7 +457,7 @@ struct SettingsDictationSection: View {
     ) {
       ADESettingsRows {
         ADESettingsRow(title: "Language") {
-          Menu {
+          ADEMenu {
             Picker("Language", selection: $choice) {
               Text(automaticLabel).tag("")
               ForEach(languages, id: \.self) { locale in

@@ -6,8 +6,8 @@ private let proofMediaCacheLog = Logger(subsystem: "com.ade.ios", category: "Pro
 
 /// Downloaded proof videos, kept on disk between chat opens so a stored video
 /// downloads once: reopening its chat, Share and Save to Photos use the same
-/// file. (A video the phone streams from a link is cached only when it is
-/// saved.) Keyed by the artifact and its revision (`revision(of:)`), so a
+/// file. (A video the phone streams from a link is downloaded only when it is
+/// saved; from then on it plays and shares from here too.) Keyed by the artifact and its revision (`revision(of:)`), so a
 /// re-recorded proof is never shown from a stale copy, and held to
 /// `budgetBytes` with the least recently used dropped first. In Caches, so iOS
 /// may also clear it when the phone is short on space; signing out clears it
@@ -80,17 +80,24 @@ enum WorkProofMediaCache {
       guard FileManager.default.fileExists(atPath: url.path) else { throw CocoaError(.fileNoSuchFile) }
       return url
     }
-    let fileExtension = url.pathExtension.isEmpty ? "mp4" : url.pathExtension
-    let revision = url.absoluteString
-    if let cached = cachedFile(artifactId: artifactId, revision: revision, fileExtension: fileExtension) {
-      return cached
-    }
+    if let cached = cachedRemoteVideo(url, artifactId: artifactId) { return cached }
+    let (fileExtension, revision) = remoteKey(url)
     let (downloaded, response) = try await URLSession.shared.download(from: url)
     if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
       try? FileManager.default.removeItem(at: downloaded)
       throw URLError(.badServerResponse)
     }
     return store(downloaded, artifactId: artifactId, revision: revision, fileExtension: fileExtension)
+  }
+
+  /// A video the phone streams from a link, if it was saved (downloaded) once.
+  static func cachedRemoteVideo(_ url: URL, artifactId: String) -> URL? {
+    let (fileExtension, revision) = remoteKey(url)
+    return cachedFile(artifactId: artifactId, revision: revision, fileExtension: fileExtension)
+  }
+
+  private static func remoteKey(_ url: URL) -> (fileExtension: String, revision: String) {
+    (url.pathExtension.isEmpty ? "mp4" : url.pathExtension, url.absoluteString)
   }
 
   static func isCached(_ url: URL) -> Bool {
