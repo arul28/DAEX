@@ -228,6 +228,9 @@ beforeEach(() => {
   // The mocked spawn is the boundary; on Windows the app-server would start
   // on the off-thread spawner instead and skip it.
   vi.stubEnv("ADE_DISABLE_OFF_THREAD_SPAWN", "1");
+  // Same for the Claude `/usage` probe's PTY: the mocked node-pty is the
+  // boundary, not the supervised PTY host it runs in for real.
+  vi.stubEnv("ADE_DISABLE_SUPERVISED_PTY_HOST", "1");
   // Per-account rate-limit memory outlives a poll by design; a test that
   // exercises a 429 must not hand its cooldown to the next one.
   _testing.resetAccountRateLimitsForTest();

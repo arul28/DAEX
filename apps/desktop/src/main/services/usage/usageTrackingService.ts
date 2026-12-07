@@ -131,7 +131,7 @@ import { resolveCodexExecutable } from "../ai/codexExecutable";
 import { requireInstalledPinnedProviderExecutable } from "../ai/pinnedProviderTools";
 import { CODEX_APP_SERVER_STARTUP_ARGS, providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
 import { resolveCliSpawnInvocation, terminateProcessTree } from "../shared/processExecution";
-import { loadNodePty } from "../shared/lazyPackages";
+import { backgroundPtyReady, loadBackgroundPty } from "../pty/backgroundPty";
 import { ensureNodePtySpawnHelperExecutable } from "../pty/nodePtySpawnHelper";
 import { offThreadSpawnEnabled, OffThreadChild, spawnOffThread, terminateOffThreadChildTree } from "../shared/offThreadSpawn";
 import { stripAnsi } from "../../../shared/ansiStrip";
@@ -302,6 +302,9 @@ const COST_REFRESH_RETRY_BASE_MS = 60_000;
 const COST_REFRESH_RETRY_MAX_MS = 15 * 60_000;
 const CODEX_CLI_RPC_TIMEOUT_MS = 10_000;
 const CLAUDE_CLI_USAGE_TIMEOUT_MS = 16_000;
+/** After a `/usage` probe times out, that account's next probe waits 1, 2, 4… minutes, at most 30. */
+const CLAUDE_CLI_PROBE_BACKOFF_BASE_MS = 60_000;
+const CLAUDE_CLI_PROBE_BACKOFF_MAX_MS = 30 * 60_000;
 const QUOTA_REFRESH_RESPONSE_TIMEOUT_MS = 20_000;
 /**
  * A spend sent to the machine that holds the credit: the claim (up to 25 s for
@@ -655,14 +658,66 @@ function parseClaudeCliUsage(text: string): UsageWindow[] {
   ].filter((window): window is UsageWindow => window != null);
 }
 
+class ClaudeCliProbeTimeoutError extends Error {}
+
+/** The probe running for each Claude config home ("" is the default home). */
+const claudeCliProbesInFlight = new Map<string, Promise<string>>();
+/** Accounts whose last probe timed out: no new probe until `untilMs`. */
+const claudeCliProbeBackoff = new Map<string, { untilMs: number; failures: number }>();
+
+/**
+ * Reads `claude /usage` for one account. One probe runs per account at a time,
+ * and after a probe times out (a hung or very slow CLI) the account's next
+ * probes are skipped for a growing while, so a stuck CLI is not respawned on
+ * every poll.
+ */
 async function captureClaudeCliUsage(logger: Logger, configHome?: string): Promise<string> {
+  const key = configHome ?? "";
+  const inFlight = claudeCliProbesInFlight.get(key);
+  if (inFlight) return await inFlight;
+  const backoff = claudeCliProbeBackoff.get(key);
+  if (backoff && Date.now() < backoff.untilMs) {
+    throw new Error(
+      `Claude CLI /usage skipped: the last probe timed out; next try in ${Math.ceil((backoff.untilMs - Date.now()) / 1000)}s`,
+    );
+  }
+  const probe = runClaudeCliUsageProbe(logger, configHome).then(
+    (output) => {
+      claudeCliProbeBackoff.delete(key);
+      return output;
+    },
+    (error: unknown) => {
+      if (error instanceof ClaudeCliProbeTimeoutError) {
+        const failures = (claudeCliProbeBackoff.get(key)?.failures ?? 0) + 1;
+        const waitMs = Math.min(
+          CLAUDE_CLI_PROBE_BACKOFF_MAX_MS,
+          CLAUDE_CLI_PROBE_BACKOFF_BASE_MS * 2 ** Math.min(5, failures - 1),
+        );
+        claudeCliProbeBackoff.set(key, { untilMs: Date.now() + waitMs, failures });
+        logger.warn("usage.claude_cli_probe_timeout", { failures, backoffMs: waitMs });
+      }
+      throw error;
+    },
+  ).finally(() => {
+    claudeCliProbesInFlight.delete(key);
+  });
+  claudeCliProbesInFlight.set(key, probe);
+  return await probe;
+}
+
+/**
+ * Starts the Claude CLI in a PTY, sends `/usage`, and returns what it printed.
+ * The PTY runs in the supervised PTY host process (`loadBackgroundPty`), so a
+ * slow ConPTY or a hung CLI costs this process only IPC; the timeout kills it.
+ */
+async function runClaudeCliUsageProbe(logger: Logger, configHome?: string): Promise<string> {
   const spawnHelperRepair = ensureNodePtySpawnHelperExecutable();
   if (spawnHelperRepair.status === "failed") {
     throw new Error(
       `node-pty spawn-helper (${spawnHelperRepair.path ?? "spawn-helper"}) is not executable: ${spawnHelperRepair.error}`,
     );
   }
-  const nodePty = await loadNodePty();
+  const nodePty = await loadBackgroundPty(logger);
   const resolved = requireInstalledPinnedProviderExecutable("claude", () => resolveClaudeCodeExecutable());
   const env = {
     ...process.env,
@@ -702,7 +757,7 @@ async function captureClaudeCliUsage(logger: Logger, configHome?: string): Promi
       else resolve(output);
     };
     const timeout = setTimeout(() => {
-      finish(new Error(`Claude CLI /usage timed out after ${CLAUDE_CLI_USAGE_TIMEOUT_MS}ms`));
+      finish(new ClaudeCliProbeTimeoutError(`Claude CLI /usage timed out after ${CLAUDE_CLI_USAGE_TIMEOUT_MS}ms`));
     }, CLAUDE_CLI_USAGE_TIMEOUT_MS);
     timeout.unref?.();
     const enterTimer = setInterval(() => {
@@ -739,9 +794,20 @@ async function captureClaudeCliUsage(logger: Logger, configHome?: string): Promi
         settleTimer = setTimeout(() => finish(), 700);
       }
     });
+    // A spawn the PTY host could not make also reports an exit; the spawn's
+    // own error (attached first, so it settles first) says why.
+    const ready = backgroundPtyReady(terminal);
+    ready.catch((error: unknown) => {
+      finish(error instanceof Error ? error : new Error(String(error)));
+    });
     terminal.onExit(({ exitCode }) => {
-      if (parseClaudeCliUsage(output).length > 0) finish();
-      else finish(new Error(`Claude CLI exited before returning usage (${exitCode}).`));
+      void ready.then(
+        () => {
+          if (parseClaudeCliUsage(output).length > 0) finish();
+          else finish(new Error(`Claude CLI exited before returning usage (${exitCode}).`));
+        },
+        () => {},
+      );
     });
 
     setTimeout(() => {
@@ -997,6 +1063,8 @@ function resetAccountRateLimitsForTest(): void {
   lastSeenClaudeTokens.clear();
   claudeBackgroundRefreshAt.clear();
   rejectedClaudeTokens.clear();
+  claudeCliProbesInFlight.clear();
+  claudeCliProbeBackoff.clear();
 }
 
 /**
@@ -7753,6 +7821,7 @@ export const _testing = {
   resetDynamicTokenPricingForTest,
   setDynamicTokenPricingForTest,
   pollCodexViaCliRpc,
+  pollClaudeViaCli,
   noteClaudeCliAuthFailure,
 };
 
