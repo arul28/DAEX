@@ -40,6 +40,7 @@
  */
 
 import { AdeExpectedError } from "../../../shared/expectedError";
+import { pauseAdeToolDeadline } from "../ai/tools/toolDeadline";
 import {
   ADE_CLOUD_APPROVAL_METADATA_KEY,
   CLOUD_ALWAYS_ALLOW_MAX_RULES,
@@ -862,7 +863,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     const impactText = [limitNotice, body.trim()].filter(Boolean).join("\n");
     let response: Awaited<ReturnType<CloudChatApprovals["requestChatInput"]>>;
     try {
-      response = await approvals.requestChatInput({
+      response = await pauseAdeToolDeadline(() => approvals.requestChatInput({
         chatSessionId,
         title: card.title,
         body: impactText || body,
@@ -897,7 +898,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
             })),
           ],
         }],
-      });
+      }));
     } catch (error) {
       // The chat lives on another ADE on this computer, or is gone: there is no card to show.
       throw new CloudDeclined(`${card.title}: ${BRAND.NAME} couldn't ask in this chat (${getErrorMessage(error)}), so nothing was done.`);
@@ -1044,7 +1045,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     recentInstances: () => deps.machines.recentInstances(60_000),
     approve,
     // The delete or free the person said yes to, as one card in the agent's chat.
-    chatCard: deps.approvals?.postCard ?? null,
+    chatCard: (chatSessionId, card) => deps.approvals?.postCard?.(chatSessionId, card) ?? Promise.resolve(),
     laneLaunch: (args: Record<string, unknown>) => actions.lane_launch(args),
     projectOriginUrl: () => deps.projectOriginUrl?.() ?? null,
     analytics: deps.analytics,
@@ -1052,7 +1053,13 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
   });
 
   // An agent's size request and the person's answer to it (`cloudTierRequestActions.ts`).
-  const tierRequests = buildCloudTierRequestActions({ approvals: deps.approvals, resolveMachine, logger });
+  const tierRequests = buildCloudTierRequestActions({
+    get approvals() {
+      return deps.approvals;
+    },
+    resolveMachine,
+    logger,
+  });
 
   const actions = {
     ...laneVerbs.actions,

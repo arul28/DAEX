@@ -75,6 +75,7 @@ import { pickCtoCheckout, pickLiveCheckout, type RegisteredCheckoutRank } from "
 import { stripHostOnlyChatMetadata } from "../../../../desktop/src/shared/chatAutoResume";
 import { stripHostAuthoredMessageProvenance } from "../../../../desktop/src/main/services/chat/spawnMissionOwnership";
 import { USER_ONLY_CONSENT_CARD_REFUSAL } from "../../../../desktop/src/shared/types/macDesktop";
+import { nonUserConsentCardBlockReason, withRespondToInputAttribution } from "../personalChats/chatIngressGuards";
 import { createSyncArtifactReads } from "../sync/syncFileRequests";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { getModelById, resolveChatProviderForDescriptor } from "../../../../desktop/src/shared/modelRegistry";
@@ -284,10 +285,15 @@ function untrustedArgs(args: Record<string, unknown>): Record<string, unknown> {
   return stripped ? { ...rest, metadata: stripped } : rest;
 }
 
-/** A card only the person may answer at the screen (the Mac Desktop lease, the shared seat) is never answered over `bots.call`. */
-function refuseUserOnlyConsentCard(chat: AgentChatService, sessionId: string, args: Record<string, unknown>): void {
-  const itemId = typeof args.itemId === "string" ? args.itemId.trim() : "";
-  if (itemId && chat.isUserOnlyPendingInput?.({ sessionId, itemId })) throw new BotCallError(USER_ONLY_CONSENT_CARD_REFUSAL, "user_only", "policy");
+/**
+ * A card only the person may answer (the Mac Desktop lease, the shared seat,
+ * DAEX Cloud approvals, secrets, integrations, MCP servers, settings) is
+ * answered over `bots.call` only by the person's own client, never an agent.
+ */
+function refuseUserOnlyConsentCard(chat: AgentChatService, sessionId: string, args: Record<string, unknown>, caller: LocalCaller): void {
+  const blocked = nonUserConsentCardBlockReason(chat, sessionId, args, caller.userClient);
+  if (blocked === "missing_item_id") throw new BotCallError("bots.chat card answer needs itemId.", "invalid_params", "params");
+  if (blocked === "user_only") throw new BotCallError(USER_ONLY_CONSENT_CARD_REFUSAL, "user_only", "policy");
 }
 
 export type BotHostRouter = ReturnType<typeof createBotHostRouter>;
@@ -720,11 +726,15 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       case "editSteer":
         return await chat.editSteer({ ...args, sessionId } as never);
       case "approve":
-        refuseUserOnlyConsentCard(chat, sessionId, args);
+        refuseUserOnlyConsentCard(chat, sessionId, args, caller);
         return await chat.approveToolUse({ ...args, sessionId } as never);
-      case "respondToInput":
-        refuseUserOnlyConsentCard(chat, sessionId, args);
-        return await chat.respondToInput({ ...args, sessionId } as never);
+      case "respondToInput": {
+        refuseUserOnlyConsentCard(chat, sessionId, args, caller);
+        return await chat.respondToInput({
+          ...withRespondToInputAttribution(args, caller.userClient),
+          sessionId,
+        } as never);
+      }
       case "updateSession":
         return await chat.updateSession({ ...untrustedArgs(args), sessionId } as never);
       case "moveSteer":
@@ -742,7 +752,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       case "resolveUnprocessedMessage":
         return await chat.resolveUnprocessedMessage({ ...args, sessionId } as never);
       case "dismissPendingInput":
-        refuseUserOnlyConsentCard(chat, sessionId, args);
+        refuseUserOnlyConsentCard(chat, sessionId, args, caller);
         await chat.dismissPendingInput({ sessionId, itemId: requiredArg(args, "itemId", name) });
         return { ok: true };
       case "listScheduledWork":

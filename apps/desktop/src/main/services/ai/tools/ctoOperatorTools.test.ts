@@ -601,6 +601,13 @@ describe("createCtoOperatorTools", () => {
       action: "start",
       callerChatSessionId: "cto-current",
     }));
+    // DAEX Cloud approval verbs get a tool deadline that outlives the 5-minute approval card.
+    expect(tools.runMachineAction!.budgetMs).toBeTypeOf("function");
+    const cloudDeleteBudget = (tools.runMachineAction!.budgetMs as (args: unknown) => number)({
+      domain: "cloud",
+      action: "delete",
+    });
+    expect(cloudDeleteBudget).toBeGreaterThan(5 * 60_000);
 
     // Machine-local cloud actions (`cloud.clear_caches`, `cloud_phone.installApp`) on a remote machine
     // stay on the selected remote machine so they read its files/caches, and confirm once at home.

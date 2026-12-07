@@ -48,7 +48,10 @@ import {
   SYNC_ROSTER_CHAT_PAGES_CAPABILITY,
   SYNC_ROSTER_PRIORITY_SNAPSHOT_CAPABILITY,
 } from "../../../../desktop/src/shared/types";
-import { isPersonalChatActionQueueable } from "../../../../desktop/src/shared/types/personalChats";
+import {
+  isPersonalChatActionQueueable,
+  isPersonalChatActionViewerAllowed,
+} from "../../../../desktop/src/shared/types/personalChats";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import { reportHelloRejected, reportPeerAccepted } from "./syncHelloTelemetry";
 import { nowIso } from "../../../../desktop/src/main/services/shared/utils";
@@ -539,7 +542,7 @@ function personalChatCommandDescriptors(
     action: `personalChats.${action}`,
     scope: "runtime" as const,
     policy: {
-      viewerAllowed: true,
+      viewerAllowed: isPersonalChatActionViewerAllowed(action),
       queueable: isPersonalChatActionQueueable(action),
     },
   }));
@@ -1602,6 +1605,24 @@ export function createBrainProjectActionsSyncHandler(
           : undefined;
         const personalChatScope = args.personalChatScope;
         if (action.startsWith("personalChats.") && personalChatScope && descriptor) {
+          const pairedPeer = { pairingRecord: peer.authKind === "paired" ? peer.pairingRecord : null };
+          const rejection = evaluateRemoteCommandPolicy({
+            action,
+            descriptor,
+            peer: pairedPeer,
+            requestedProjectId: null,
+            hostProjectId: null,
+          });
+          if (rejection) {
+            args.logger.warn("sync_brain.personal_chat_command_refused", {
+              action,
+              code: rejection.code,
+              peerDeviceId: peer.metadata?.deviceId ?? null,
+              peerDeviceType: peer.pairingRecord?.peerDeviceType ?? null,
+            });
+            rejectCommand(rejection.code, rejection.message);
+            break;
+          }
           // Noted before the door, as on the project host: during a DAEX Cloud computer's
           // idle-sleep look the use ends the freeze, so the turn goes ahead.
           args.onRemoteUse?.({ action, args: commandArgs });
@@ -1612,9 +1633,14 @@ export function createBrainProjectActionsSyncHandler(
             rejectCommand(frozen.code ?? "command_failed", frozen.message);
             break;
           }
+          const personalController = isInteractiveControllerPeer(pairedPeer);
           await runAcceptedCommand(async () => action === "personalChats.streamEvents"
             ? await personalChatScope.streamEvents(commandArgs)
-            : (await personalChatScope.call(action.slice("personalChats.".length), commandArgs)).result);
+            : (await personalChatScope.call(
+                action.slice("personalChats.".length),
+                commandArgs,
+                personalController ? { userClient: true } : undefined,
+              )).result);
           break;
         }
         const envelopeProjectId = optionalString(envelope.projectId);

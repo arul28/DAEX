@@ -27,10 +27,13 @@ import {
   type CtoRemoteActionCall,
 } from "./ctoCrossMachine";
 import { BRAND } from "../../../../shared/brand";
-import { CLOUD_SELF_APPROVED_ACTIONS } from "../../../../shared/adeCloud";
-import { CLOUD_PHONE_SPEND_ACTIONS } from "../../../../shared/cloudPhone";
+import {
+  isCloudSelfApprovedAction,
+  isMachineLocalCloudSelfApprovedAction,
+} from "../../../../shared/adeCloud";
 import { executableTool } from "./executableTool";
 import { DEFAULT_ADE_TOOL_BUDGET_MS, REMOTE_CALL_ALLOWANCE_MS } from "./toolDeadline";
+import { remoteMachineLongCallBudgetMs } from "../../localRuntime/localRuntimeTimeoutPolicy";
 
 /** Creating a worktree on a large repository takes a while. */
 export const REMOTE_LANE_CREATE_TIMEOUT_MS = 120_000;
@@ -561,13 +564,19 @@ export function createCtoCrossMachineToolKit(deps: CtoCrossMachineToolDeps) {
       ),
       timeoutSeconds: z.number().int().positive().max(180).optional().describe("Wait this long for the answer. Default 30."),
     }),
-    // The machine's own timeout plus connecting; the approval card, when one
-    // is raised, does not count.
-    budgetMs: ({ timeoutSeconds }) =>
-      Math.max(
+    // The machine's own timeout (or long-running verb budget, such as DAEX
+    // Cloud approvals / builds) plus connecting; any local approval card also
+    // pauses the deadline clock while open.
+    budgetMs: ({ domain, action, timeoutSeconds }) => {
+      const label = domain && action ? `${domain.trim()}.${action.trim()}` : null;
+      const callTimeoutMs =
+        remoteMachineLongCallBudgetMs(label)
+        ?? (timeoutSeconds ?? RUN_MACHINE_ACTION_DEFAULT_TIMEOUT_SECONDS) * 1000;
+      return Math.max(
         DEFAULT_ADE_TOOL_BUDGET_MS,
-        (timeoutSeconds ?? RUN_MACHINE_ACTION_DEFAULT_TIMEOUT_SECONDS) * 1000 + REMOTE_CALL_ALLOWANCE_MS,
-      ),
+        callTimeoutMs + REMOTE_CALL_ALLOWANCE_MS,
+      );
+    },
     execute: async ({ machine, domain, action, args, arg, purpose, timeoutSeconds }) => {
       if (!deps.crossMachine) return { success: false, error: NOT_REACHABLE };
       // Before anything connects: the result would put a secret in the transcript.
@@ -581,43 +590,36 @@ export function createCtoCrossMachineToolKit(deps: CtoCrossMachineToolDeps) {
         const actionKind = classifyAdeActionForScout(domain, action);
         const normalizedDomain = domain.trim();
         const normalizedAction = action.trim();
-        const isMachineLocalCloudAction =
-          (normalizedDomain === "cloud" && (normalizedAction === "clear_caches" || normalizedAction === "grow_disk"))
-          || (normalizedDomain === "cloud_phone" && (normalizedAction === "installApp" || normalizedAction === "launch" || normalizedAction === "runTests"));
+        const missingPurposeError = () => ({
+          success: false,
+          error: actionKind === "sensitive_read"
+            ? `${domain}.${action} reads your personal data, so the user is asked first. Call again with purpose: what it reads and why, in plain words.`
+            : `${domain}.${action} changes something, so the user is asked first. Call again with purpose: what it does and why, in plain words.`,
+        });
         // Cloud and Cloud iPhone spend/delete actions run their own approval
         // gate (saved always-allow rules, limits, or one rich card in this
         // scout's chat), so skip `confirmDestructive` to avoid double-asking.
-        const isCloudSelfApprovedAction =
-          (normalizedDomain === "cloud" && CLOUD_SELF_APPROVED_ACTIONS.has(normalizedAction))
-          || (normalizedDomain === "cloud_phone" && (CLOUD_PHONE_SPEND_ACTIONS as readonly string[]).includes(normalizedAction));
-        const definitelyNeedsApproval = actionKind !== "read" && !isCloudSelfApprovedAction;
+        const selfApprovedCloud = isCloudSelfApprovedAction(normalizedDomain, normalizedAction);
+        const machineLocalCloud = isMachineLocalCloudSelfApprovedAction(normalizedDomain, normalizedAction);
         const readOnly = actionKind !== "write";
         // A person can't decide on an action's name, so the card needs the reason.
-        if (definitelyNeedsApproval && !purpose) {
-          return {
-            success: false,
-            error: actionKind === "sensitive_read"
-              ? `${domain}.${action} reads your personal data, so the user is asked first. Call again with purpose: what it reads and why, in plain words.`
-              : `${domain}.${action} changes something, so the user is asked first. Call again with purpose: what it does and why, in plain words.`,
-          };
+        if (actionKind !== "read" && !selfApprovedCloud && !purpose) {
+          return missingPurposeError();
         }
         const resolvedTarget = await targetFor(deps.crossMachine, machine);
         // Account-wide cloud/cloud_phone actions run on the home brain so the
         // scout's chat receives the approval card; machine-local actions
-        // (`cloud.clear_caches`, `cloud.grow_disk`, and file-based
-        // `cloud_phone` calls `installApp`/`launch`/`runTests`) stay on the
-        // selected computer so they read that computer's files and caches. A
-        // remote computer cannot post a card in this scout's home chat, so
-        // remote machine-local calls confirm once at home via `confirmDestructive`.
-        const delegatesApprovalToCloud = isCloudSelfApprovedAction && (!isMachineLocalCloudAction || resolvedTarget.isThisMachine);
+        // (`cloud.clear_caches`, file-based `cloud_phone` calls `installApp`/
+        // `launch`/`runTests`) stay on the selected computer so they read that
+        // computer's files and caches. A remote computer cannot post a card in
+        // this scout's home chat, so remote machine-local calls confirm once at
+        // home via `confirmDestructive`.
+        const delegatesApprovalToCloud = selfApprovedCloud && (!machineLocalCloud || resolvedTarget.isThisMachine);
         const needsApproval = actionKind !== "read" && !delegatesApprovalToCloud;
         if (needsApproval && !purpose) {
-          return {
-            success: false,
-            error: `${domain}.${action} changes something, so the user is asked first. Call again with purpose: what it does and why, in plain words.`,
-          };
+          return missingPurposeError();
         }
-        const target = delegatesApprovalToCloud && !isMachineLocalCloudAction && !resolvedTarget.isThisMachine
+        const target = delegatesApprovalToCloud && !machineLocalCloud && !resolvedTarget.isThisMachine
           ? deps.crossMachine.homeMachine()
           : resolvedTarget;
         if (needsApproval && purpose) {

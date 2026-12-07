@@ -6303,13 +6303,19 @@ function registerPersonalChatRemoteCommands({ args, register }: RemoteCommandReg
         queueable: isPersonalChatActionQueueable(action),
         ...(observesAbort ? { observesAbort: true } : {}),
       },
-      async (payload, context) => (
-        await (
-          context.signal
-            ? scope.call(action, payload, context.signal)
-            : scope.call(action, payload)
-        )
-      ).result,
+      async (payload, context) => {
+        const ownDevice = context.controller === true && context.readOnly !== true && !context.author;
+        const callOptions = ownDevice
+          ? { ...(context.signal ? { signal: context.signal } : {}), userClient: true }
+          : context.signal;
+        return (
+          await (
+            callOptions
+              ? scope.call(action, payload, callOptions)
+              : scope.call(action, payload)
+          )
+        ).result;
+      },
       "runtime",
     );
   }

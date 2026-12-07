@@ -7,7 +7,7 @@
  * `run_ade_action`, for the actions in `ADE_ACTION_MACHINE_SCOPED`.
  */
 import { JsonRpcError, JsonRpcErrorCode } from "../../jsonrpc";
-import { cloudDomainEnabled } from "../../../../desktop/src/shared/adeCloud";
+import { CLOUD_APPROVED_ACTIONS, cloudDomainEnabled } from "../../../../desktop/src/shared/adeCloud";
 import { callerIdentityIsAgent, type AdeRuntimeRole } from "../../runtimeRoles";
 import {
   adeActionCallerRefusal,
@@ -18,7 +18,9 @@ import {
   type AdeMachineScopedDomain,
 } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
 import { ACTION_NOT_CALLABLE_CODE, encodeCodedErrorMessage } from "../../../../desktop/src/shared/codedError";
-import { DESKTOP_CLIENT_NAMES, isRemoteBrainCallerClientName } from "../../../../desktop/src/shared/runtimeClientNames";
+import { DESKTOP_CLIENT_NAMES, isDesktopClientName, isRemoteBrainCallerClientName } from "../../../../desktop/src/shared/runtimeClientNames";
+import { isSyntheticCallerId } from "../../../../desktop/src/shared/syntheticCallerId";
+import { isVerifiedAdeMcpWriteRunCaller, stampCloudApprovalArgs } from "./cloudApprovalStamp";
 import { thisDesktopOnlyRefusal } from "../../../../desktop/src/shared/adeActionAccess";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
@@ -111,7 +113,25 @@ export async function runMachineAccountAction(
       encodeCodedErrorMessage(ACTION_NOT_CALLABLE_CODE, `${domain}.${action} is unavailable in this runtime.`),
     );
   }
-  const argsList = Array.isArray(params.argsList) ? params.argsList : [isRecord(params.args) ? params.args : {}];
+  let argsList = Array.isArray(params.argsList) ? params.argsList : [isRecord(params.args) ? params.args : {}];
+  if (domain === "cloud" && CLOUD_APPROVED_ACTIONS.has(action)) {
+    if (Array.isArray(params.argsList)) {
+      throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `cloud.${action} requires object arguments.`);
+    }
+    const rawArgs = isRecord(params.args) ? params.args : {};
+    const rawChatSessionId = typeof caller.identity?.chatSessionId === "string"
+      ? caller.identity.chatSessionId.trim()
+      : "";
+    const chatSessionId = rawChatSessionId && !isSyntheticCallerId(rawChatSessionId) ? rawChatSessionId : null;
+    const viaAdeMcp = isVerifiedAdeMcpWriteRunCaller({
+      chatSessionId,
+      role: caller.role,
+      callerId: caller.identity?.callerId,
+      remoteMcpConnectionId: caller.identity?.remoteMcpConnectionId,
+    });
+    const callerIsPerson = userClient && isDesktopClientName(caller.clientName);
+    argsList = [stampCloudApprovalArgs(rawArgs, { callerIsPerson, chatSessionId, viaAdeMcp })];
+  }
   const result = await (callable as (...args: unknown[]) => unknown).apply(service, argsList);
   return { domain, action, result, statusHints: {} };
 }

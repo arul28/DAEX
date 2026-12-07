@@ -4771,7 +4771,13 @@ export function createMultiProjectRpcRequestHandler(
     }
 
     if (method === "personalChats.call") {
-      return await personalChatScope.call(params.action, params.args);
+      const caller = botsCallCaller();
+      const verifiedUserClient = options.runtimeProfile !== "embedded"
+        && caller.userClient
+        && callerHasRoleAtLeast(caller.role, "cto");
+      return verifiedUserClient
+        ? await personalChatScope.call(params.action, params.args, { userClient: true })
+        : await personalChatScope.call(params.action, params.args);
     }
 
     // DAEX Scouts. `bots.call` runs on a scout hosted HERE only (the caller

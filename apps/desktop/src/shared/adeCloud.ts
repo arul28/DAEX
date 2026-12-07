@@ -1,3 +1,4 @@
+import { CLOUD_PHONE_SPEND_ACTIONS } from "./cloudPhone";
 import type {
   CloudAgentAlwaysAllowOs,
   CloudAgentAlwaysAllowRule,
@@ -169,11 +170,52 @@ export const ADE_CLOUD_APPROVAL_METADATA_KEY = "adeCloudApproval" as const;
  * the RPC server and the scout `runMachineAction` tool so neither skips
  * approval and neither asks the person twice for the same action.
  */
+/**
+ * Cloud actions that ask the person in the calling chat (or apply saved
+ * always-allow rules / agent limits) inside the cloud domain itself.
+ */
 export const CLOUD_SELF_APPROVED_ACTIONS: ReadonlySet<string> = new Set([
   "create", "resize", "update", "copy", "move", "delete", "set_limits", "wake",
   "lane_launch", "lane_start", "lane_delete", "lane_free",
   "clear_caches", "saved_chat_delete", "session_delete", "backup_forget", "job_cancel",
 ]);
+
+/**
+ * Every `cloud` action whose `approval` argument is host-stamped by the RPC
+ * server / machine-account dispatcher (stripping any caller-supplied value).
+ */
+export const CLOUD_APPROVED_ACTIONS: ReadonlySet<string> = new Set([
+  ...CLOUD_SELF_APPROVED_ACTIONS,
+  "lane_launch_cancel",
+  // Grows this computer's disk, up to its size's maximum (Pricing v2: no plan disk).
+  "grow_disk",
+  // The card goes to the stamped chat, never one the caller names.
+  "tier_request",
+  // A Sponsored pick goes to the stamped chat too; an unwatched caller gets none.
+  "recommend",
+  // A launch's approval link and starting chat go only to who started it.
+  "lane_launch_status",
+]);
+
+const CLOUD_PHONE_SPEND_ACTION_SET: ReadonlySet<string> = new Set(CLOUD_PHONE_SPEND_ACTIONS);
+const MACHINE_LOCAL_CLOUD_PHONE_ACTIONS: ReadonlySet<string> = new Set(["installApp", "launch", "runTests"]);
+
+/** True when a `cloud` or `cloud_phone` action runs its own cloud approval gate. */
+export function isCloudSelfApprovedAction(domain: string, action: string): boolean {
+  return (domain === "cloud" && CLOUD_SELF_APPROVED_ACTIONS.has(action))
+    || (domain === "cloud_phone" && CLOUD_PHONE_SPEND_ACTION_SET.has(action));
+}
+
+/**
+ * Self-approved cloud actions that act on a selected computer's own files or
+ * caches (`cloud.clear_caches`, file-based `cloud_phone` builds/launches).
+ * A remote scout confirms once at home via `confirmDestructive`, and the target
+ * brain accepts that remote approval when called over `CTO_REMOTE_CLIENT_NAME`.
+ */
+export function isMachineLocalCloudSelfApprovedAction(domain: string, action: string): boolean {
+  return (domain === "cloud" && action === "clear_caches")
+    || (domain === "cloud_phone" && MACHINE_LOCAL_CLOUD_PHONE_ACTIONS.has(action));
+}
 
 /**
  * ADE Cloud: Linux machines ADE runs for the person, each with ADE's brain as
