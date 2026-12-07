@@ -7,7 +7,7 @@ import { createLaneEnvironmentService } from "./laneEnvironmentService";
 
 // Real `/bin/sh` commands: the contracts here are process lifecycle (groups,
 // detach, teardown kills), which a mocked spawn would only echo back.
-const describePosix = process.platform === "win32" ? describe.skip : describe;
+const describePosix = describe.skipIf(process.platform === "win32");
 
 const LANE_ID = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
 const roots: string[] = [];
@@ -39,6 +39,14 @@ function fixture() {
 
 const statuses = (progress: LaneEnvInitProgress) => progress.steps.map((step) => `${step.id}:${step.status}`);
 
+/**
+ * A step that marks itself started, then waits for every file in `waitFor`
+ * (bounded, so a broken run fails instead of hanging). Steps that wait on
+ * each other only finish when they run at the same time: no clock involved.
+ */
+const rendezvous = (name: string, waitFor: string[]) =>
+  `touch ${name}.started; for i in $(seq 1 100); do ok=1; for w in ${waitFor.join(" ")}; do [ -f "$w" ] || ok=0; done; [ "$ok" = 1 ] && echo ${name} > ${name}.txt && exit 0; sleep 0.05; done; exit 7`;
+
 describePosix("laneEnvironmentService setup steps", () => {
   it("runs flat setup commands as the one blocking step they always were", async () => {
     const f = fixture();
@@ -57,13 +65,13 @@ describePosix("laneEnvironmentService setup steps", () => {
   it("detaches at the blocking boundary, runs a group together, and finishes the background steps in the queue", async () => {
     const f = fixture();
     const service = f.make();
-    const startedAt = Date.now();
     const early = await service.initLaneEnvironment(f.lane, {
       setupScript: {
         steps: [
           { id: "first", commands: ["echo ready > ready.txt"] },
-          { id: "a", commands: ["sleep 0.6", "echo a > a.txt"], phase: "background", group: "deps" },
-          { id: "b", commands: ["sleep 0.6", "echo b > b.txt"], phase: "background", group: "deps" },
+          // Each waits for the other to start (and for the test's go): only a parallel group finishes.
+          { id: "a", commands: [rendezvous("a", ["b.started", "go"])], phase: "background", group: "deps" },
+          { id: "b", commands: [rendezvous("b", ["a.started", "go"])], phase: "background", group: "deps" },
         ],
       },
     }, {}, { background: "detach", templateName: "Web" });
@@ -75,15 +83,13 @@ describePosix("laneEnvironmentService setup steps", () => {
     expect(early.templateName).toBe("Web");
     expect(fs.existsSync(path.join(f.worktreePath, "ready.txt"))).toBe(true);
     expect(fs.existsSync(path.join(f.worktreePath, "a.txt"))).toBe(false);
+    fs.writeFileSync(path.join(f.worktreePath, "go"), "");
 
     await vi.waitFor(() => expect(service.getProgress(LANE_ID)?.overallStatus).toBe("completed"), { timeout: 10_000 });
     const done = service.getProgress(LANE_ID)!;
     expect(statuses(done)).toEqual(["setup:first:completed", "setup:a:completed", "setup:b:completed"]);
     expect(done.backgroundStatus).toBe("completed");
-    // Two 0.6 s steps in one group: together, not one after another.
-    const [a, b] = [done.steps[1]!, done.steps[2]!];
-    expect(Math.abs(Date.parse(a.startedAt!) - Date.parse(b.startedAt!))).toBeLessThan(400);
-    expect(Date.now() - startedAt).toBeLessThan(1_150 + 2_000);
+    expect(fs.readFileSync(path.join(f.worktreePath, "b.txt"), "utf8").trim()).toBe("b");
 
     // The last progress is on disk: a restarted brain still answers.
     expect(f.make().getProgress(LANE_ID)?.overallStatus).toBe("completed");
@@ -92,18 +98,21 @@ describePosix("laneEnvironmentService setup steps", () => {
   it("a teardown while background steps run kills them, marks them cancelled, and never waits them out", async () => {
     const f = fixture();
     const service = f.make();
-    const early = await service.initLaneEnvironment(f.lane, {
-      setupScript: { steps: [{ id: "slow", commands: ["sleep 30"], phase: "background" }] },
-    }, {}, { background: "detach" });
+    // More steps in one group than any concurrency cap (4): some wait in the queue.
+    const slow = Array.from({ length: 5 }, (_, index) => ({ id: `slow${index}`, commands: [`touch slow${index}.started; sleep 30`], phase: "background" as const, group: "slow" }));
+    const early = await service.initLaneEnvironment(f.lane, { setupScript: { steps: slow } }, {}, { background: "detach" });
     expect(early.backgroundStatus).toBe("running");
-    await vi.waitFor(() => expect(service.getProgress(LANE_ID)?.steps[0]?.status).toBe("running"), { timeout: 5_000 });
+    await vi.waitFor(() => expect(service.getProgress(LANE_ID)?.steps.some((step) => step.status === "running")).toBe(true), { timeout: 5_000 });
 
-    const cleanupStarted = Date.now();
+    // Resolves only once the run is gone: a queued step started after the
+    // abort would hold it for its whole 30 s (past the test's own timeout).
     await service.cleanupLaneEnvironment(f.lane, undefined);
-    expect(Date.now() - cleanupStarted).toBeLessThan(5_000);
 
     const ended = f.events.map((event) => event.progress).filter((progress) => progress.overallStatus === "failed").at(-1)!;
-    expect(ended.steps[0]).toMatchObject({ status: "skipped", error: "Cancelled: lane is being torn down" });
+    expect(ended.steps.map((step) => step.status)).toEqual(["skipped", "skipped", "skipped", "skipped", "skipped"]);
+    expect(ended.steps.every((step) => step.error === "Cancelled: lane is being torn down")).toBe(true);
+    // A queued step never started after the teardown's abort.
+    expect(fs.readdirSync(f.worktreePath).filter((name) => name.endsWith(".started")).length).toBeLessThan(5);
     expect(ended.backgroundStatus).toBe("failed");
     // Past the blocking boundary the agent has edited the lane: an unarchive
     // must not re-run the whole init over that work.
@@ -131,5 +140,11 @@ describePosix("laneEnvironmentService setup steps", () => {
     expect(read.overallStatus).toBe("failed");
     expect(read.steps[0]!.status).toBe("failed");
     expect(read.steps[0]!.error).toMatch(/^Interrupted/);
+
+    // A live pid in a file silent for over a day is a recycled pid, not the writer.
+    fs.writeFileSync(file, JSON.stringify({ pid: process.ppid, progress: running }));
+    const dayAgo = new Date(Date.now() - 25 * 60 * 60_000);
+    fs.utimesSync(file, dayAgo, dayAgo);
+    expect(f.make().getProgress(LANE_ID)!.overallStatus).toBe("failed");
   });
 });

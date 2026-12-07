@@ -2830,6 +2830,9 @@ describe("daex lanes setup status|wait", () => {
     expect(laneSetupVerdict({ overallStatus: "completed", steps: [] }).state).toBe("done");
     expect(laneSetupVerdict(null).state).toBe("unknown");
     expect(laneSetupVerdict({ overallStatus: "completed", steps: [step("x", "completed")] }, { stepId: "missing" }).state).toBe("unknown");
+    // A run that failed before reaching the step never will: wait --step ends (exit 1), not at its timeout.
+    const stoppedEarly = { overallStatus: "failed", steps: [step("setup:a", "failed", { error: "boom" }), step("setup:b", "pending")] };
+    expect(laneSetupVerdict(stoppedEarly, { stepId: "b" })).toMatchObject({ state: "failed", failedStep: { id: "setup:a" } });
   });
 
   it("defaults --lane to the shell's lane (DAEX_LANE_ID is folded into ADE_LANE_ID at start) and parses --timeout durations", () => {

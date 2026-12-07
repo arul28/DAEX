@@ -568,6 +568,31 @@ describe("chatLaunchService", () => {
     expect(snapshot?.phase).toBe("failed");
     expect(snapshot?.error).toMatch(/interrupted/i);
     reloaded.dispose();
+
+    // An agent already working while background setup ran: only the setup was
+    // cut short. Failed would offer Retry, which reruns setup under its edits.
+    const bg = harness({ hasEnvironment: true, templateName: "Web app" });
+    await bg.service.start(chatArgs());
+    await vi.waitFor(() => expect(bg.laneCreateOptions).toBeDefined());
+    bg.laneCreate.resolve(laneSummary());
+    await vi.waitFor(() => expect(bg.calls).toContain("env.run"));
+    const at = new Date().toISOString();
+    bg.environment.resolve({
+      laneId: LANE_ID,
+      startedAt: at,
+      blockingDoneAt: at,
+      backgroundStatus: "running",
+      overallStatus: "running",
+      steps: [{ kind: "setup-script", id: "setup:deps", label: "Deps", phase: "background", status: "running" }],
+    });
+    await bg.waitFor((launch) => launch.agentStarted);
+    bg.service.dispose();
+    const revived = createChatLaunchService({ ...bg.deps, emit: () => {} });
+    const kept = revived.get({ launchId: LAUNCH_ID });
+    expect(kept?.phase).toBe("completed");
+    expect(kept?.stages.find((stage) => stage.id === "environment")?.status).toBe("warning");
+    expect(kept?.agentStarted).toBe(true);
+    revived.dispose();
   });
 
   /** A launch whose setup filled the disk, the grow asked for, and the brain gone before the disk read bigger. */
