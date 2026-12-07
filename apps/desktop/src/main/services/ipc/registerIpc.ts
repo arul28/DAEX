@@ -1985,6 +1985,8 @@ export function registerIpc({
   accountAttentionClient,
   attemptedProjectRoots,
   onAccountRollupFetcherReady,
+  initialLaunchGateResolved = false,
+  onLaunchGateResolved,
 }: {
   getCtx: () => AppContext;
   getResourceUsageContexts?: () => AppContext[];
@@ -2086,11 +2088,13 @@ export function registerIpc({
     | "renameAttentionDevice"
     | "putAttentionProjectPreferences"
   > | null;
+  initialLaunchGateResolved?: boolean;
+  onLaunchGateResolved?: () => void;
 }) {
   // Process-scoped by design: renderer reloads and additional windows in the
   // same app launch do not repeat the account choice, while a full ADE relaunch
   // creates a fresh IPC registration and shows it again when signed out.
-  let launchGateResolved = false;
+  let launchGateResolved = Boolean(initialLaunchGateResolved);
   const watcherCleanupBoundSenders = new Set<number>();
   let linearOAuthService: LinearOAuthService | null = null;
   let linearOAuthServiceAdeDir: string | null = null;
@@ -3843,6 +3847,7 @@ export function registerIpc({
 
   handle(IPC.appResolveLaunchGate, async () => {
     launchGateResolved = true;
+    onLaunchGateResolved?.();
     return { resolved: true as const };
   });
 

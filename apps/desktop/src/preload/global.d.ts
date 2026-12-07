@@ -1477,6 +1477,10 @@ declare global {
         listOnboardingProjectChats?: (rootPath: string) => Promise<OnboardingProjectChat[]>;
         /** First-run setup: a chosen folder as the project it belongs to, or null outside a git checkout. Desktop only. */
         resolveOnboardingFolder?: (folder: string) => Promise<OnboardingProjectCandidate | null>;
+        /** True when main already verified onboarding + signed-in session before creating the window. */
+        initialLaunchGateResolved?: boolean;
+        /** Tell main that the window's initial interactive surface has painted so it can show. */
+        notifyRendererReady?: () => void;
         getLaunchGateState: () => Promise<{ resolved: boolean }>;
         resolveLaunchGate: () => Promise<{ resolved: true }>;
         setWindowProjectTabs: (

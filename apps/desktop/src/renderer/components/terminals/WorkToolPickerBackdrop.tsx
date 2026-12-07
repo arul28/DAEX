@@ -133,30 +133,46 @@ export function WorkToolPickerBackdrop({
     if (webglRefused || showPicture || still || settling) return;
     const host = canvasHostRef.current;
     if (!host) return;
-    const canvas = acquireBackdropCanvas();
-    host.appendChild(canvas);
-    const renderer = createBackdropRenderer({
-      canvas,
-      theme,
-      palette,
-      override,
-      reduceMotion,
-      playing: playingRef.current,
-      clockOrigin,
-      field,
-      onRefused: () => setWebglRefused(true),
+    let cancelled = false;
+    let canvas: HTMLCanvasElement | null = null;
+    let renderer: BackdropRenderer | null = null;
+    // Let the first frame paint the static CSS gradient + focused composer
+    // before compiling/binding WebGL so ⌘⇧N and cold launch stay instant.
+    const rafId = window.requestAnimationFrame(() => {
+      if (cancelled) return;
+      const acquired = acquireBackdropCanvas();
+      host.appendChild(acquired);
+      const created = createBackdropRenderer({
+        canvas: acquired,
+        theme,
+        palette,
+        override,
+        reduceMotion,
+        playing: playingRef.current,
+        clockOrigin,
+        field,
+        onRefused: () => setWebglRefused(true),
+      });
+      if (!created) {
+        // Refused: the renderer has already released the context. A canvas with
+        // no context is a layer the compositor would carry for nothing.
+        acquired.remove();
+        return;
+      }
+      canvas = acquired;
+      renderer = created;
+      rendererRef.current = created;
     });
-    if (!renderer) {
-      // Refused: the renderer has already released the context. A canvas with
-      // no context is a layer the compositor would carry for nothing.
-      canvas.remove();
-      return;
-    }
-    rendererRef.current = renderer;
     return () => {
-      renderer.dispose({ keepContext: true });
-      returnBackdropCanvas(canvas);
-      if (rendererRef.current === renderer) rendererRef.current = null;
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+      if (renderer) {
+        renderer.dispose({ keepContext: true });
+        if (rendererRef.current === renderer) rendererRef.current = null;
+      }
+      if (canvas) {
+        returnBackdropCanvas(canvas);
+      }
     };
   }, [theme, palette, override, reduceMotion, clockOrigin, field, webglRefused, motionEpoch, showPicture, still, settling]);
 

@@ -276,7 +276,14 @@ import {
   AgentChatMessageList,
   ChatInfoHostContext,
 } from "./AgentChatMessageList";
-import { classifyLiveEventBatch, createChatLiveEventsStore, createComposerDraftStore, type ChatLiveEventsStore, type ComposerDraftStore } from "./chatLiveEvents";
+import {
+  classifyLiveEventBatch,
+  createChatLiveEventsStore,
+  createComposerDraftStore,
+  lastComposerTypingAtMs,
+  type ChatLiveEventsStore,
+  type ComposerDraftStore,
+} from "./chatLiveEvents";
 import { useEarlyComposerHandoff } from "./useEarlyComposerHandoff";
 import { SceneReplyContext } from "./SceneFrame";
 import { ChatTerminalRevealContext } from "./ChatCodeBlockRun";
@@ -1635,7 +1642,7 @@ const MAX_SELECTED_CHAT_SESSION_EVENTS = 20_000;
 // Budgeting below the pane's own resident cap only guaranteed that real chats
 // were never cached at all (every switch paid a full transcript re-read).
 const MAX_AGENT_CHAT_VIEW_CACHE_BYTES_PER_SESSION = MAX_SELECTED_CHAT_SESSION_RESIDENT_BYTES;
-const MAX_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 128 * 1024 * 1024;
+const MAX_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 32 * 1024 * 1024;
 /**
  * The base wait before the active-turn loop re-reads a transcript when NOTHING
  * is arriving; quiet reads back off from it (caps below). The live
@@ -6491,6 +6498,8 @@ export function AgentChatPane({
   const eventFlushFrameRef = useRef<number | null>(null);
   /** When the last queued-event flush ran (document timeline), for STREAM_FLUSH_GAP_MS. */
   const lastEventFlushAtRef = useRef(-Infinity);
+  /** How long the last queued-event flush took synchronously, for stream backpressure. */
+  const lastEventFlushDurationMsRef = useRef(0);
   /**
    * The chat this pane just opened, from the commit that shows it until the
    * frame after its transcript is drawn. Meanwhile the streamed events of
@@ -12787,7 +12796,8 @@ export function AgentChatPane({
       queued = queued.filter((envelope) => envelope.sessionId === openHold.sessionId);
       if (!queued.length) return;
     }
-    lastEventFlushAtRef.current = performance.now();
+    const flushStartMs = performance.now();
+    lastEventFlushAtRef.current = flushStartMs;
 
     // Build the next events map from the ref (latest committed state) so
     // that derived state (turnActive, approvals) can be computed and applied
@@ -12913,6 +12923,7 @@ export function AgentChatPane({
     }
 
     liveEventsStore.notify();
+    lastEventFlushDurationMsRef.current = performance.now() - flushStartMs;
     if (quiet) {
       if (quietNeedsCommit && quietEventsCommitTimerRef.current == null) {
         // On a work beat, so the commit shares a frame with the thinking row.
@@ -12983,8 +12994,19 @@ export function AgentChatPane({
       cancelQueuedEventFlush();
       flushQueuedEvents();
     };
-    if (!nextFrame && performance.now() - lastEventFlushAtRef.current < STREAM_FLUSH_GAP_MS) {
-      eventFlushTimerRef.current = window.setTimeout(flush, msToNextBeat());
+    const nowMs = performance.now();
+    // Yield briefly to live composer typing so keystrokes and accessibility
+    // readbacks never collide with heavy streaming transcript commits.
+    const typingYieldMs = !nextFrame ? Math.max(0, 90 - (nowMs - lastComposerTypingAtMs())) : 0;
+    // Adaptive backpressure: if the previous commit took > 16 ms (heavy tool /
+    // diff burst), space out subsequent stream flushes so the main thread keeps
+    // > 60% idle headroom for input and prevents sustained chat locks.
+    const backpressureMs = !nextFrame && lastEventFlushDurationMsRef.current > 16
+      ? Math.min(250, Math.round(lastEventFlushDurationMsRef.current * 2.5))
+      : 0;
+    if (!nextFrame && (nowMs - lastEventFlushAtRef.current < STREAM_FLUSH_GAP_MS || typingYieldMs > 0 || backpressureMs > 0)) {
+      const delayMs = Math.max(msToNextBeat(), typingYieldMs, backpressureMs);
+      eventFlushTimerRef.current = window.setTimeout(flush, delayMs);
       return;
     }
     eventFlushTimerRef.current = window.setTimeout(flush, 16);
@@ -13383,21 +13405,27 @@ export function AgentChatPane({
         eventsBySessionRef.current[envelope.sessionId],
         detachedLiveEventsBySessionRef.current[envelope.sessionId],
       );
+      const isLifecycleStatusEdge = envelope.event.type === "status" && (
+        envelope.event.turnStatus === "started"
+        || envelope.event.turnStatus === "completed"
+        || envelope.event.turnStatus === "failed"
+        || envelope.event.turnStatus === "interrupted"
+      );
       if (heldForOpen) {
         // Flushed when the hold ends.
       } else if (
         envelope.event.type === "done"
         || envelope.event.type === "user_message"
-        || envelope.event.type === "status"
+        || isLifecycleStatusEdge
+        || firstTextOfTurn
       ) {
+        // The reply's first words replace the draft: settle send animations and
+        // flush immediately on the delivery tick instead of waiting a frame.
+        if (firstTextOfTurn && envelope.sessionId === selectedSessionIdRef.current) settleSendHandoff(envelope.sessionId);
         cancelQueuedEventFlush();
         flushQueuedEvents();
       } else {
-        // The reply's first words replace the draft: this chat's send
-        // animations (draft copies, the Work area's dissolve) end in the
-        // same frame.
-        if (firstTextOfTurn && envelope.sessionId === selectedSessionIdRef.current) settleSendHandoff(envelope.sessionId);
-        scheduleQueuedEventFlush(firstTextOfTurn);
+        scheduleQueuedEventFlush(false);
       }
       // After the flush is scheduled, so its paint mark lands after that frame.
       noteChatSendTimingEvent(envelope);

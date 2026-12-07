@@ -89,6 +89,7 @@ import { AppearanceScheduleHost } from "./AppearanceScheduleHost";
 import { fgTint } from "../lanes/laneDesignTokens";
 import { WorkLoadingFallback } from "./EarlyWorkComposer";
 import { whenEarlyComposerSettled } from "../../lib/earlyComposer";
+import { scheduleDesktopWindowReadyFallback } from "../../lib/windowReady";
 import {
   originUrlForBinding,
   rememberedLocalOrigin,
@@ -2339,6 +2340,11 @@ export function App() {
   // A launch that can reopen a folder's Work view (saved project info) loads
   // the Work page while the launch gate and the window session are read,
   // rather than after them.
+  React.useEffect(() => {
+    if (isWebClientMode()) return undefined;
+    return scheduleDesktopWindowReadyFallback(900);
+  }, []);
+
   React.useEffect(() => {
     if (isWebClientMode() || !hasKnownProjectInfo()) return;
     void preloadTerminalsPage().catch(() => undefined);

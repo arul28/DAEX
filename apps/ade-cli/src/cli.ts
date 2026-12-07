@@ -37680,7 +37680,7 @@ function isPidAlive(pid: number): boolean {
 }
 
 /** How often a bound brain re-checks that it still owns its socket path. */
-const BRAIN_SOCKET_OWNERSHIP_POLL_MS = 5_000;
+const BRAIN_SOCKET_OWNERSHIP_POLL_MS = 15_000;
 
 /** Inode of a socket path, or null when it is gone or unreadable. */
 export function readRuntimeSocketInode(target: string): bigint | null {

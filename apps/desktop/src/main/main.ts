@@ -79,11 +79,13 @@ import type * as NodePty from "node-pty";
 type NodePtyType = typeof NodePty;
 import { isAdeRuntimeNamedPipePath } from "../shared/adeRuntimeIpc";
 import {
+  LAUNCH_GATE_RESOLVED_ARGV,
   PACKAGE_CHANNEL_ARGV_PREFIX,
   appPackageChannelDisplayName,
   normalizeAppPackageChannel,
   resolveReleaseChannel,
 } from "../shared/packageChannel";
+import { ADE_WELCOME_VIDEO_ID, ADE_WELCOME_VIDEO_VERSION } from "../shared/welcomeVideo";
 import {
   areAutomationsEnabledForPackagedState,
 } from "../shared/automationAvailability";
@@ -1200,6 +1202,20 @@ function isAllowedAdeBrowserWebviewNavigation(rawUrl: string): boolean {
  */
 const pageTitledWindows = new WeakSet<BrowserWindow>();
 
+/**
+ * True once onboarding is complete and an account session is signed in (or the
+ * user resolved the gate in this process), so new windows skip the launch
+ * gate's async IPC waterfall on frame 0.
+ */
+let desktopLaunchGateResolved = false;
+
+/**
+ * Per-window reveal callback for windows created with `show: false` so they
+ * appear only once their initial interactive surface has committed and painted
+ * (avoiding blank flashes and OS keystroke buffering before `<textarea>` mounts).
+ */
+const pendingWindowRevealByWebContentsId = new Map<number, () => void>();
+
 /** The web preferences of a window that shows DAEX's own page (project windows and the quick prompt pop-up). */
 function adeWindowWebPreferences(): WebPreferences {
   return {
@@ -1218,6 +1234,7 @@ function adeWindowWebPreferences(): WebPreferences {
       `${UPDATE_TRACK_ARGV_PREFIX}${updateTrackOfVersion(app.getVersion())}`,
       // The boot splash plays its full reveal once per version, decided at first paint.
       `${APP_VERSION_ARGV_PREFIX}${app.getVersion()}`,
+      ...(desktopLaunchGateResolved ? [LAUNCH_GATE_RESOLVED_ARGV] : []),
       ...(isMainSentryStarted() ? [SENTRY_ENABLED_ARGV] : []),
     ],
   };
@@ -1314,10 +1331,20 @@ async function createWindow(args: {
       )
     : null;
 
+  const deferRevealUntilRendererReady = !args.bounds && !args.hidden;
+  const shouldRestoreFullScreen = Boolean(restoredBounds && restoreState?.fullScreen && !args.hidden);
+  const shouldRestoreMaximized = Boolean(
+    restoredBounds && restoreState?.maximized && !restoreState.fullScreen && !args.hidden,
+  );
+
   const win = new BrowserWindow({
     ...(args.bounds ?? restoredBounds ?? defaultWindowBounds),
-    ...(args.bounds || args.hidden ? { show: false } : {}),
-    ...(restoredBounds && restoreState?.fullScreen && !args.hidden ? { fullscreen: true } : {}),
+    // Hold normal windows hidden until the renderer paints its initial
+    // interactive surface (`IPC.appRendererReady`, with a bounded fallback) so
+    // macOS/Windows never reveal an unhydrated shell or buffer early keystrokes
+    // before `<textarea>` mounts.
+    show: false,
+    ...(shouldRestoreFullScreen && !deferRevealUntilRendererReady ? { fullscreen: true } : {}),
     minWidth: MIN_WINDOW_WIDTH,
     ...(process.platform !== "darwin" && icon ? { icon } : {}),
     ...windowChromeOptions(process.platform),
@@ -1328,7 +1355,53 @@ async function createWindow(args: {
 
   markProjectWindow(win);
   markMainBoot("firstBrowserWindowMs");
-  if (restoredBounds && restoreState?.maximized && !restoreState.fullScreen && !args.hidden) win.maximize();
+
+  let revealed = !deferRevealUntilRendererReady;
+  let revealFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  let revealHardCapTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearRevealTimers = (): void => {
+    if (revealFallbackTimer) {
+      clearTimeout(revealFallbackTimer);
+      revealFallbackTimer = null;
+    }
+    if (revealHardCapTimer) {
+      clearTimeout(revealHardCapTimer);
+      revealHardCapTimer = null;
+    }
+  };
+  const showWindowOnce = (): void => {
+    if (revealed) return;
+    revealed = true;
+    clearRevealTimers();
+    pendingWindowRevealByWebContentsId.delete(win.webContents.id);
+    if (win.isDestroyed()) return;
+    if (shouldRestoreFullScreen) {
+      win.setFullScreen(true);
+    } else if (shouldRestoreMaximized) {
+      win.maximize();
+    }
+    if (!win.isVisible()) win.show();
+    if (!win.isFocused()) win.focus();
+  };
+
+  if (deferRevealUntilRendererReady) {
+    const wcId = win.webContents.id;
+    pendingWindowRevealByWebContentsId.set(wcId, showWindowOnce);
+    win.once("ready-to-show", () => {
+      if (revealed || revealFallbackTimer) return;
+      revealFallbackTimer = setTimeout(showWindowOnce, 1_600);
+      revealFallbackTimer.unref?.();
+    });
+    revealHardCapTimer = setTimeout(showWindowOnce, 3_000);
+    revealHardCapTimer.unref?.();
+    win.once("closed", () => {
+      revealed = true;
+      clearRevealTimers();
+      pendingWindowRevealByWebContentsId.delete(wcId);
+    });
+  } else if (shouldRestoreMaximized) {
+    win.maximize();
+  }
   if (args.onWindowStateChange) trackMainWindowState(win, args.onWindowStateChange);
   args.onCreated?.(win);
   if (args.bounds) win.showInactive();
@@ -1800,6 +1873,7 @@ async function createWindow(args: {
         `</body></html>`,
     );
     args.onRendererGaveUp?.("window_load_failed", toErrorMessage(error));
+    showWindowOnce();
     await win.loadURL(`data:text/html;charset=UTF-8,${fallbackHtml}`);
   }
 
@@ -2839,6 +2913,11 @@ app.whenReady().then(async () => {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win || win.isDestroyed()) return;
     windowCommandSubscribers.add(win.id);
+  });
+  ipcMain.on(IPC.appRendererReady, (event) => {
+    if (!isTrustedAdeRendererSender(event)) return;
+    const reveal = pendingWindowRevealByWebContentsId.get(event.sender.id);
+    if (reveal) reveal();
   });
   const windowProjectTabRoots = new Map<number, Set<string>>();
   /**
@@ -12314,8 +12393,27 @@ app.whenReady().then(async () => {
     void migrateLegacyKeepAwakePreference();
   }
 
+  const isWelcomeVideoDone = (value: { videoId?: unknown; version?: unknown; completedAt?: unknown; dismissedAt?: unknown } | null | undefined): boolean => {
+    if (!value || value.videoId !== ADE_WELCOME_VIDEO_ID || value.version !== ADE_WELCOME_VIDEO_VERSION) return false;
+    const validTs = (ts: unknown): boolean =>
+      typeof ts === "string" && ts.trim().length > 0 && !Number.isNaN(Date.parse(ts.trim()));
+    return validTs(value.completedAt) || validTs(value.dismissedAt);
+  };
+  try {
+    const initialAuthSignedIn = getSharedAccountAuthService({
+      secretsDir: machineAdeLayout.secretsDir,
+    }).getStatus().signedIn;
+    desktopLaunchGateResolved = initialAuthSignedIn && isWelcomeVideoDone(saved.welcomeVideo);
+  } catch {
+    desktopLaunchGateResolved = false;
+  }
+
   markMainBoot("registerIpcStartMs");
   ipcBridge = registerIpc({
+    initialLaunchGateResolved: desktopLaunchGateResolved,
+    onLaunchGateResolved: () => {
+      desktopLaunchGateResolved = true;
+    },
     getCtx: () => {
       const ctx = getActiveContext();
       if (!ctx.autoUpdateService) {

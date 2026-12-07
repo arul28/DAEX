@@ -8153,6 +8153,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         writeBrowserMockWelcomeVideoState(next);
         return next;
       },
+      initialLaunchGateResolved: browserMockGateState() === null,
+      notifyRendererReady: () => {},
       getLaunchGateState: async () => ({ resolved: browserMockGateState() === null }),
       resolveLaunchGate: resolved({ resolved: true as const }),
       setWindowProjectTabs: resolved({ openProjectTabs: [MOCK_PROJECT] }),

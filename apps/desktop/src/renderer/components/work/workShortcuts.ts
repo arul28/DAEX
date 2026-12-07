@@ -222,8 +222,8 @@ function promptBoxMayTakeFocus(): boolean {
   if (selection && selection.rangeCount > 0 && !selection.isCollapsed) return false;
   const active = document.activeElement;
   if (!active || active === document.body || active === document.documentElement) return true;
-  // A field in a layer that is leaving (inert) takes no keys: nobody holds the keyboard.
-  if (active.closest("[inert]")) return true;
+  // A field in a layer that is leaving takes no keys: nobody holds the keyboard.
+  if (active.closest("[inert], [data-work-layer-exiting='1']")) return true;
   if (isEditableElement(active)) return false;
   if (active.closest("[role='dialog'], [role='alertdialog'], [role='menu'], [role='listbox'], [aria-modal='true']")) {
     return false;
@@ -240,6 +240,7 @@ function findWorkInputIn(root: ParentNode): HTMLElement | null {
   for (const selector of ["[data-chat-composer-text]", ".xterm textarea"]) {
     for (const element of Array.from(root.querySelectorAll<HTMLElement>(selector))) {
       if (isInParkedSurface(element)) continue;
+      if (element.closest("[inert], [data-work-layer-exiting='1']")) continue;
       if (element.getClientRects().length > 0) return element;
     }
   }

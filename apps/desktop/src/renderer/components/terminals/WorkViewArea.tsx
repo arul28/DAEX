@@ -1,6 +1,6 @@
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import { SponsoredTerminalViewer } from "../chat/sponsored/SponsoredTerminalViewer";
-import { lazy, Suspense, useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties } from "react";
+import { lazy, Suspense, useMemo, useCallback, useEffect, useRef, useState, type ComponentProps, type CSSProperties } from "react";
 import { RemoteMachineUpdateGate } from "../remoteTargets/RemoteMachineUpdateGate";
 import { useNavigate } from "react-router-dom";
 import { AnimatePresence, motion, useIsPresent } from "motion/react";
@@ -1175,53 +1175,41 @@ function SessionSurfaceBody({
   );
 }
 
-const WORK_AREA_MODE_TRANSITION = { duration: 0.3, ease: STANDARD_EASE } as const;
-const WORK_AREA_DOCK_TRANSITION = { duration: 0.14, ease: STANDARD_EASE } as const;
+const WORK_AREA_MODE_TRANSITION = { duration: 0.16, ease: STANDARD_EASE } as const;
+const WORK_AREA_DOCK_TRANSITION = { duration: 0 } as const;
 
 /**
- * `custom` = a quick swap (no blur): a composer dock, or a chat switching to
- * a new draft.
+ * `custom` = a quick swap (instant, no exit overlap): a composer dock, a chat
+ * switching to a new draft (`single -> empty`), or a draft launching into its
+ * new chat (`empty -> single`).
  *
- * At rest the layer has no filter at all (`transitionEnd`), not `blur(0px)`:
- * a filter on the whole Work area that holds a composited child (the usage
- * chart's canvas, a chat's scroller) makes Chromium draw the whole area as
- * one more window-sized layer, about 48 MB of tiles on a large screen. The
- * blur is the same at 0 px, so nothing on screen changes. Motion animates the
- * exit blur up from `none` as from 0 px.
+ * No CSS `filter: blur(...)` is used on mode swaps: even `blur(0px)` forces a
+ * window-sized GPU filter layer (~48 MB of tiles) and stalls virtualized GPUs
+ * by 150-250 ms right on the first-word and new-thread critical path.
  */
 const WORK_AREA_MODE_VARIANTS = {
   enter: (dock: boolean) => (dock
     ? { opacity: 1, scale: 1 }
-    : { opacity: 0, filter: "blur(12px)", scale: 0.992 }),
-  visible: {
-    opacity: 1,
-    filter: "blur(0px)",
-    scale: 1,
-    transition: WORK_AREA_MODE_TRANSITION,
-    transitionEnd: { filter: "none" },
-  },
+    : { opacity: 0, scale: 0.994 }),
+  visible: (dock: boolean) => (dock
+    ? { opacity: 1, scale: 1, transition: WORK_AREA_DOCK_TRANSITION }
+    : { opacity: 1, scale: 1, transition: WORK_AREA_MODE_TRANSITION }),
   exit: (dock: boolean) => (dock
     ? { opacity: 0, scale: 1, transition: WORK_AREA_DOCK_TRANSITION }
-    : { opacity: 0, filter: "blur(12px)", scale: 0.992, transition: WORK_AREA_MODE_TRANSITION }),
+    : { opacity: 0, scale: 0.994, transition: WORK_AREA_MODE_TRANSITION }),
 };
 
 /**
- * One mode layer of the Work area. It is `inert` while it animates out: the
- * leaving layer stays in the page for the exit animation, ahead of the layer
- * that replaces it, so without this a keystroke or a focus helper looking for
- * the first prompt box (`focusWorkInputSoon` after ⌘⇧N) could land in the chat
- * the person just left. React 18 has no `inert` prop, so it is set directly.
+ * One mode layer of the Work area. Marks itself with `data-work-layer-exiting`
+ * and `pointer-events: none` while animating out instead of toggling HTML
+ * `inert`, which forces a full-subtree Blink style recalculation on every
+ * `single <-> empty` switch. Focus helpers (`workShortcuts.ts`) skip exiting
+ * layers by that attribute.
  */
 function WorkAreaModeLayer({ dock, children }: { dock: boolean; children: React.ReactNode }) {
   const isPresent = useIsPresent();
   const ref = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const layer = ref.current;
-    if (!layer) return;
-    if (isPresent) layer.removeAttribute("inert");
-    else layer.setAttribute("inert", "");
-  }, [isPresent]);
-  // A reply that answers before the dissolve ends shows at once, not blurred.
+  // A reply that answers before any dissolve ends shows at once.
   useEffect(() => onSendHandoffSettle((tookOverAtMs) => {
     for (const animation of ref.current?.getAnimations() ?? []) {
       if (animation.playState === "running" && startedWithSendHandoff(animation, tookOverAtMs)) animation.finish();
@@ -1231,6 +1219,8 @@ function WorkAreaModeLayer({ dock, children }: { dock: boolean; children: React.
     <motion.div
       ref={ref}
       className="absolute inset-0"
+      data-work-layer-exiting={isPresent ? undefined : "1"}
+      style={isPresent ? undefined : { pointerEvents: "none" }}
       custom={dock}
       variants={WORK_AREA_MODE_VARIANTS}
       initial="enter"
@@ -1556,9 +1546,11 @@ export function WorkViewArea({
   // layer's exit reads it for as long as it animates.
   const modeSwitchRef = useRef<{ mode: typeof workAreaMode; quick: boolean }>({ mode: workAreaMode, quick: false });
   if (modeSwitchRef.current.mode !== workAreaMode) {
+    const prevMode = modeSwitchRef.current.mode;
     modeSwitchRef.current = {
       mode: workAreaMode,
-      quick: modeSwitchRef.current.mode === "single" && workAreaMode === "empty",
+      quick: (prevMode === "single" && workAreaMode === "empty")
+        || (prevMode === "empty" && workAreaMode === "single"),
     };
   }
   const quickModeSwap = composerDockTransition || modeSwitchRef.current.quick;

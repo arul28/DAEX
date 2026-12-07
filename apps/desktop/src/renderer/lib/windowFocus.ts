@@ -14,15 +14,22 @@ let windowFocused = typeof document === "undefined" ? true : document.hasFocus()
 const listeners = new Set<() => void>();
 let started = false;
 
+function syncWindowBlurAttribute(focused: boolean): void {
+  if (typeof document === "undefined") return;
+  document.documentElement?.toggleAttribute("data-window-blurred", !focused);
+}
+
 function setWindowFocused(next: boolean): void {
   if (next === windowFocused) return;
   windowFocused = next;
+  syncWindowBlurAttribute(next);
   for (const listener of listeners) listener();
 }
 
 function start(): void {
   if (started || typeof window === "undefined") return;
   started = true;
+  syncWindowBlurAttribute(windowFocused);
   // The page taking focus means the window has it, on every host.
   window.addEventListener("focus", () => setWindowFocused(true));
   const onWindowFocusChanged = window.ade?.app?.onWindowFocusChanged;

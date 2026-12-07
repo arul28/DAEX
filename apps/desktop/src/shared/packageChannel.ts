@@ -36,6 +36,13 @@ export function resolveReleaseChannel(args: {
 /** Prefix used to hand the channel to the preload over `additionalArguments`. */
 export const PACKAGE_CHANNEL_ARGV_PREFIX = "--ade-package-channel=";
 
+/**
+ * Handed to the preload over `additionalArguments` when main already knows
+ * onboarding completed and an account session is signed in, so returning users
+ * skip the launch gate's async IPC waterfall on frame 0.
+ */
+export const LAUNCH_GATE_RESOLVED_ARGV = "--ade-launch-gate-resolved=1";
+
 export function normalizeAppPackageChannel(value: unknown): AppPackageChannel {
   const normalized = typeof value === "string" ? value.trim().toLowerCase() : "";
   return normalized === "alpha" ? normalized : "stable";

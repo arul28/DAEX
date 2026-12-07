@@ -1534,6 +1534,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       // health ping behind it. Answer from the state we already have.
       if (windowsLongOperationInFlight > 0) return await buildStatus(args);
       if (!driverLifecycle.hasDriver()) {
+        if (args.startDriver === false) return await buildStatus(args);
         // Bring the helper up on the first read so the health card is real
         // rather than a permanent "starting". A failure to start is health,
         // not an exception.

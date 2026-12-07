@@ -131,7 +131,7 @@ export function useMacDesktopToolStatus(args: {
         ? withMacDesktopTimeout(pendingStop, MAC_DESKTOP_STOP_WAIT_MS).catch(() => undefined)
         : Promise.resolve();
       void settled
-        .then(() => withMacDesktopTimeout(api.getStatus({ laneId }, pinRef.current)))
+        .then(() => withMacDesktopTimeout(api.getStatus({ laneId, startDriver: false }, pinRef.current)))
         .then((status) => {
           if (dropped()) return;
           publishMacDesktopStatus(storeKey, { status, confirmed: true });

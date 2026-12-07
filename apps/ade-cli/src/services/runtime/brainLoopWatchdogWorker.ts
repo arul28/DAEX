@@ -213,6 +213,8 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
     let reportedSyncFsCallSequence = null;
 
     const monotonicMs = () => Number(process.hrtime.bigint() / 1000000n);
+    let checkIntervalMs = workerData.checkIntervalMs;
+    let checkTimer = null;
     let lastHeartbeatWallMs = null;
     let lastHeartbeatMonotonicMs = null;
     let previousCheckWallMs = Date.now();
@@ -360,6 +362,16 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
         projectOpens = message.opens.filter((open) => open && typeof open.projectId === "string");
         return;
       }
+      if (message && message.type === "cadence" && typeof message.intervalMs === "number" && message.intervalMs >= BRAIN_LOOP_WATCHDOG_HEARTBEAT_MS) {
+        const nextInterval = Math.min(Math.floor(message.intervalMs), Math.max(BRAIN_LOOP_WATCHDOG_HEARTBEAT_MS, Math.floor(workerData.thresholdMs / 3)));
+        if (nextInterval !== checkIntervalMs) {
+          checkIntervalMs = nextInterval;
+          previousCheckWallMs = Date.now();
+          previousCheckMonotonicMs = monotonicMs();
+          armCheckTimer();
+        }
+        return;
+      }
       if (!message || message.type !== "heartbeat") return;
       lastHeartbeatWallMs = Date.now();
       lastHeartbeatMonotonicMs = monotonicMs();
@@ -395,7 +407,7 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
       }
     });
 
-    setInterval(() => {
+    const runCheck = () => {
       const nowWallMs = Date.now();
       const nowMonotonicMs = monotonicMs();
       if (lastHeartbeatWallMs == null || lastHeartbeatMonotonicMs == null) {
@@ -413,17 +425,17 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
         previousCheckWallMs,
         previousCheckMonotonicMs,
         thresholdMs: workerData.thresholdMs,
-        checkIntervalMs: workerData.checkIntervalMs,
+        checkIntervalMs,
       });
       previousCheckWallMs = nowWallMs;
       previousCheckMonotonicMs = nowMonotonicMs;
-      // This thread's own 1 s timer ran late, so the whole process was off the CPU
+      // This thread's own timer ran late, so the whole process was off the CPU
       // for the lateness. Nothing on the main thread can observe its own absence,
       // so report it whether or not it is long enough to forgive below. The
       // timer was due at previousCheck + interval and fired now, so the paused
       // interval is [now - lateMs, now]. The main thread matches it against its
       // own lag.
-      const lateMs = monotonicSinceCheck - workerData.checkIntervalMs;
+      const lateMs = monotonicSinceCheck - checkIntervalMs;
       if (lateMs >= BRAIN_LOOP_WORKER_LATE_REPORT_MS) {
         try {
           parentPort.postMessage({
@@ -553,6 +565,11 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
         }
         writeBreadcrumbAndKill(evaluation.blockedMs, cause);
       }
-    }, workerData.checkIntervalMs);
+    };
+    const armCheckTimer = () => {
+      if (checkTimer) clearInterval(checkTimer);
+      checkTimer = setInterval(runCheck, checkIntervalMs);
+    };
+    armCheckTimer();
   `;
 }

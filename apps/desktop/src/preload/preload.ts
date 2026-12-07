@@ -220,7 +220,10 @@ import {
 } from "../shared/types/builtInBrowserRemote";
 import { isSyncServiceUnavailableError } from "../shared/runtimeErrors";
 import { deleteLaneAndFollow } from "../shared/laneDeleteFollow";
-import { resolvePackageChannelFromProcess } from "../shared/packageChannel";
+import {
+  LAUNCH_GATE_RESOLVED_ARGV,
+  resolvePackageChannelFromProcess,
+} from "../shared/packageChannel";
 import { EXTERNAL_FILES_WORKSPACE_ID_PREFIX } from "../shared/types/files";
 import type {
   AgentChatCopyTempAttachmentArgs,
@@ -6305,6 +6308,10 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.appListOnboardingProjectChats, { rootPath }),
     resolveOnboardingFolder: async (folder: string): Promise<OnboardingProjectCandidate | null> =>
       ipcRenderer.invoke(IPC.appResolveOnboardingFolder, { folder }),
+    initialLaunchGateResolved: process.argv.includes(LAUNCH_GATE_RESOLVED_ARGV),
+    notifyRendererReady: (): void => {
+      ipcRenderer.send(IPC.appRendererReady);
+    },
     getLaunchGateState: async (): Promise<{ resolved: boolean }> =>
       ipcRenderer.invoke(IPC.appGetLaunchGateState),
     resolveLaunchGate: async (): Promise<{ resolved: true }> =>

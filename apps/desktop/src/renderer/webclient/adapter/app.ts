@@ -220,6 +220,8 @@ export function createAppNamespace(infra: AdapterInfra): AdeNamespace<"app"> {
       localState.set<AppWelcomeVideoState>("welcomeVideo", next);
       return next;
     },
+    initialLaunchGateResolved: true,
+    notifyRendererReady() {},
     async getLaunchGateState() {
       return { resolved: true };
     },

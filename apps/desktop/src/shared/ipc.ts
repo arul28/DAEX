@@ -82,6 +82,12 @@ export const IPC = {
    * with an app-wide fallback runs the fallback instead of being sent.
    */
   appCommandsReady: "ade.app.commandsReady",
+  /**
+   * The renderer, once per load, saying "my initial interactive surface has
+   * mounted and painted" so main can reveal a hidden-at-boot window without
+   * exposing an empty shell that buffers keystrokes before `<textarea>` exists.
+   */
+  appRendererReady: "ade.app.rendererReady",
   appRequestWindowClose: "ade.app.requestWindowClose",
   appSetTitleBarOverlay: "ade.app.setTitleBarOverlay",
   appProjectChanged: "ade.app.projectChanged",

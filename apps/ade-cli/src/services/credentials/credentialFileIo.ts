@@ -225,7 +225,7 @@ export function isSameCredentialFileStat(
  * the changes a folder watch can miss: a network volume, a folder that was
  * removed and made again, or events the OS merged or dropped.
  */
-export const CREDENTIAL_FILE_WATCH_BACKUP_POLL_MS = 5_000;
+export const CREDENTIAL_FILE_WATCH_BACKUP_POLL_MS = 30_000;
 
 export class CredentialFileStatWatcher {
   private previous: CredentialFileStatSnapshot | undefined;

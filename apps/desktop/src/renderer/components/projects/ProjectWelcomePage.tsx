@@ -73,6 +73,7 @@ import { homeRowRecordScope, withHomeDisplayNames, type HomeWebComputer } from "
 import { useProjectRecords } from "../../lib/useProjectRecords";
 import { useHomeRowRemoval } from "./useHomeRowRemoval";
 import { plainErrorText } from "../../lib/plainError";
+import { notifyDesktopWindowReady } from "../../lib/windowReady";
 import { BRAND } from "../../../shared/brand";
 
 // Edit mode's toolbar, gallery and appearance sliders: loaded the first time
@@ -101,6 +102,9 @@ function isOpenBinding(opened: OpenProjectBinding): boolean {
 }
 
 export function ProjectWelcomePage() {
+  useEffect(() => {
+    notifyDesktopWindowReady();
+  }, []);
   const navigate = useNavigate();
   const workspace = useOptionalWebWorkspace();
   const webMode = isWebClientMode() && workspace != null;

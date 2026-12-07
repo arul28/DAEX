@@ -327,6 +327,7 @@ import {
   shouldKeepPinnedThroughViewportShrink,
   shouldStickToBottomAfterScroll,
   STICK_RESUME_THRESHOLD_PX,
+  STICK_THRESHOLD_PX,
   USER_SCROLL_UP_REPIN_HOLD_MS,
 } from "./chatListScrollAnchoring";
 import { BackgroundJobRunRow } from "./BackgroundJobRunRow";
@@ -6981,7 +6982,7 @@ type TranscriptCollapseCache = {
   context: CollapseTranscriptResult["context"] | null;
 };
 
-const MAX_TRANSCRIPT_COLLAPSE_CACHE_ENTRIES = 8;
+const MAX_TRANSCRIPT_COLLAPSE_CACHE_ENTRIES = 4;
 const transcriptCollapseCacheBySessionId = new Map<string, TranscriptCollapseCache>();
 
 export function resetTranscriptCollapseCacheForTests(): void {
@@ -10199,9 +10200,23 @@ function AgentChatMessageListMain({
     // while the turn is streaming actually breaks free instead of snapping
     // straight back to the bottom.
     const scrolledDown = target.scrollTop > previousScrollTop + 0.5;
+    const userScrolledUp = target.scrollTop < previousScrollTop - 0.5;
     const scrollUpAt = userScrollUpAtRef.current;
     const repinHeld = scrollUpAt != null && performance.now() - scrollUpAt < USER_SCROLL_UP_REPIN_HOLD_MS;
     const stickToBottomBefore = stickToBottomRef.current;
+    // Rapid streamed growth can push `scrollHeight` past `STICK_THRESHOLD_PX`
+    // before the next programmatic pin fires. When the reader never scrolled up,
+    // keep follow mode pinned instead of silently detaching.
+    if (
+      stickToBottomBefore
+      && !repinHeld
+      && !userScrolledUp
+      && !hasNewerHistoryRef.current
+      && distanceFromBottom >= STICK_THRESHOLD_PX
+    ) {
+      pinScrollToBottomNow(target);
+      return;
+    }
     // The end of a window with newer history below is not the tail: page on.
     const nextStick = !hasNewerHistoryRef.current && shouldStickToBottomAfterScroll({
       distanceFromBottom,
