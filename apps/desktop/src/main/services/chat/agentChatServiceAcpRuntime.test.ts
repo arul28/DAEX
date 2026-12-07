@@ -699,8 +699,10 @@ describe("acp chat runtime", () => {
     void harness.service.sendMessage({ sessionId: harness.session.id, text: "first" });
     await vi.waitFor(() => { expect(releaseStart).not.toBeNull(); });
     void harness.service.sendMessage({ sessionId: harness.session.id, text: "second" });
+    // The send waits for the shown turn's start; one that slipped past it
+    // joins the start instead (`agent_chat.acp_runtime_start_joined`).
     await vi.waitFor(() => {
-      expect(harness.logger.info).toHaveBeenCalledWith("agent_chat.acp_runtime_start_joined", expect.anything());
+      expect(harness.logger.info).toHaveBeenCalledWith("agent_chat.send_waits_for_turn_start", expect.anything());
     });
 
     releaseStart!();

@@ -720,6 +720,13 @@ armed for restart.
 - **Accepted sends read Working** at once (`showTurnBeforeRuntime` for cold
   ACP, Muse, Pi, Copilot and OpenCode runtimes); a held send carries
   `turnAcceptedAt` (cleared after `TURN_ACCEPTED_START_TIMEOUT_MS`, 60 s).
+- **A message sent while that turn starts steers into it.** The shown turn's
+  runtime is not busy yet, so a send or steer waits for the start to settle
+  (`waitForTurnShownBeforeRuntime`; after a Stop, until the stopped start has
+  finished cancelling), then takes the provider's steer path. A send that never steers queues behind the
+  turn in the runner (ACP, Muse and Pi on DAEX's queue, Copilot on its own),
+  or is refused back to its sender where an active chat refuses it (Copilot,
+  Muse). It never runs alongside the first turn or loses its text.
 - Every unattended turn starts with a `Woke on schedule` divider.
 
 ### Auto-resume after a usage limit
