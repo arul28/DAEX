@@ -2365,6 +2365,84 @@ describe("createAgentChatService", () => {
       await activeTurn.catch(() => undefined);
     });
 
+    // A steer's move and the person's "Run in background" can race on one call.
+    // Whichever lands last, the person chose it: a plain Stop leaves it running.
+    it("a command the person sent to the background survives a plain Stop when a steer's move raced it", async () => {
+      const send = vi.fn().mockResolvedValue(undefined);
+      const moveReplies: Array<(moved: boolean) => void> = [];
+      let signalBothMovesAsked!: () => void;
+      const bothMovesAsked = new Promise<void>((resolve) => { signalBothMovesAsked = resolve; });
+      const backgroundTasks = vi.fn((_toolUseId: string) => new Promise<boolean>((resolve) => {
+        moveReplies.push(resolve);
+        if (moveReplies.length === 2) signalBothMovesAsked();
+      }));
+      const stopTask = vi.fn().mockResolvedValue(undefined);
+      let streamCall = 0;
+      let signalTurnClosed!: () => void;
+      const turnClosed = new Promise<void>((resolve) => { signalTurnClosed = resolve; });
+      let taskAnnounced = false;
+      const stream = vi.fn(() => (async function* () {
+        streamCall += 1;
+        if (streamCall === 1) {
+          yield { type: "system", subtype: "init", session_id: "sdk-bash-race", slash_commands: [] };
+          yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
+          return;
+        }
+        yield {
+          type: "assistant",
+          message: {
+            content: [{ type: "tool_use", id: "bash-1", name: "Bash", input: { command: "npm test" } }],
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+        };
+        await bothMovesAsked;
+        yield { type: "system", subtype: "task_started", task_id: "bg-1", tool_use_id: "bash-1", task_type: "local_bash", description: "npm test" };
+        taskAnnounced = true;
+        await turnClosed;
+      })());
+      const mockSession = {
+        send,
+        stream,
+        close: vi.fn(() => { signalTurnClosed(); }),
+        sessionId: "sdk-bash-race",
+        setPermissionMode: vi.fn().mockResolvedValue(undefined),
+        interrupt: vi.fn().mockResolvedValue(undefined),
+        stopTask,
+        backgroundTasks,
+      };
+      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue(mockSession as any);
+      vi.mocked(claudeSdkResumeSessionCompat).mockReturnValue(mockSession as any);
+
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (e: AgentChatEventEnvelope) => events.push(e) });
+      const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+      const activeTurn = service.runSessionTurn({ sessionId: session.id, text: "Run the tests", timeoutMs: 15_000 });
+      await vi.waitFor(() => { expect(streamCall).toBe(2); });
+
+      // The steer's move starts first and is still waiting on Claude Code.
+      await service.steer({ sessionId: session.id, text: "look at this instead", sentByUser: true });
+      const queued = await waitForEvent(events, (e): e is AgentChatEventEnvelope =>
+        e.event.type === "user_message" && (e.event as any).deliveryState === "queued");
+      const dispatch = service.dispatchSteer({ sessionId: session.id, steerId: (queued.event as any).steerId, mode: "inline" })
+        .catch(() => undefined);
+      await vi.waitFor(() => { expect(moveReplies).toHaveLength(1); });
+
+      // Then the person sends the same command to the background; theirs lands first.
+      const personMove = service.backgroundCommand({ sessionId: session.id, itemId: "bash-1" });
+      await vi.waitFor(() => { expect(moveReplies).toHaveLength(2); });
+      moveReplies[1]!(true);
+      expect((await personMove).moved).toBe(true);
+      moveReplies[0]!(true);
+      await dispatch;
+      await vi.waitFor(() => { expect(taskAnnounced).toBe(true); });
+
+      await service.interrupt({ sessionId: session.id, mode: "stop_and_clear" });
+
+      expect(backgroundTasks).toHaveBeenCalledTimes(2);
+      expect(stopTask).not.toHaveBeenCalledWith("bg-1");
+      await activeTurn.catch(() => undefined);
+    });
+
     it("dispatchSteer no-ops when the steerId is not in the queue", async () => {
       const send = vi.fn().mockResolvedValue(undefined);
       const setPermissionMode = vi.fn().mockResolvedValue(undefined);
