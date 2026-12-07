@@ -1,31 +1,33 @@
 ---
 title: "Permissions and security"
-description: "How DAEX keeps agent work scoped to a lane, makes shared config trusted before it runs, and keeps secrets local."
+description: "How DAEX scopes agent work to a lane, what agents can change in DAEX settings, and how DAEX keeps secrets local."
 icon: "shield-check"
 ---
 
-DAEX agents edit files and run commands, so permissions matter. The goal is simple: keep each agent's work scoped to the right lane, make shared config trusted before it can run on your machine, and keep secrets off disk in plaintext.
+DAEX agents edit files and run commands, so permissions matter. DAEX starts each agent in the right lane, asks you before an agent makes a risky settings change, and keeps secrets off disk in plaintext.
 
 ## Main controls
 
 <CardGroup cols={2}>
   <Card title="Lane scope" icon="code-branch">
-    Sessions run inside the selected lane's worktree under `.ade/worktrees/`, isolated from your main checkout and from other lanes.
+    Sessions start inside the selected lane's worktree under `.ade/worktrees/`, apart from your main checkout and from other lanes.
   </Card>
   <Card title="Provider permission modes" icon="robot">
     Each provider runtime exposes its own approval modes; DAEX maps them to a common set.
   </Card>
-  <Card title="Shared-config trust" icon="lock">
-    Shared config that can spawn processes requires a trust confirmation before DAEX will run it.
+  <Card title="Settings cards" icon="lock">
+    An agent that changes a risky DAEX setting gets a card in its chat. Nothing changes until you say yes.
   </Card>
   <Card title="Secrets" icon="key">
-    Provider keys and credentials stay in local encrypted stores or gitignored files, never in shared config.
+    Provider keys and credentials stay in local encrypted stores or gitignored files, never in the repository.
   </Card>
 </CardGroup>
 
 ## Lane scope
 
-A lane is a git worktree. Chats, terminals, CLI sessions, and the processes they start are scoped to that worktree, so an agent working a task can't reach into your main checkout or another lane's files. Do agent edits in lanes and keep the main checkout for inspection: it's your real working tree and the safer default to leave alone.
+A lane is a git worktree. Chats, terminals, CLI sessions, and the processes they start begin in that worktree, and DAEX tells each agent to edit only there. This keeps normal agent work out of your main checkout and out of other lanes.
+
+The lane is a working folder, not a sandbox. An agent runs as your user account, so it can read and write any file that your account can, unless its provider's permission mode stops it. Do agent edits in lanes and keep the main checkout for inspection: it's your real working tree and the safer default to leave alone.
 
 ## Per-agent tool control
 
@@ -46,11 +48,43 @@ Each agent runs with a permission mode that governs how freely it can edit files
   Set defaults per provider in **Settings → Providers**, and override per chat or worker as needed.
 </Accordion>
 
-## The trust model for shared config
+## What agents can change in DAEX settings
 
-DAEX splits project configuration into shared, version-controlled `.ade/ade.yaml` and a per-user, gitignored `.ade/local.yaml`. Shared config can introduce new commands (processes, stacks, test suites) that you haven't approved. DAEX treats that as sensitive: when the shared config changes, it must be **trusted** again before DAEX will return an executable config that spawns processes. Cloning a repo and opening it requires confirming trust on its shared config the first time.
+An agent chat can read and change DAEX settings with `daex settings get` and `daex settings set`, the same as you can in **Settings**. A change from an agent and a change you make by hand go through the same code.
 
-Local config isn't trust-gated: you only need to trust your own overrides. Treat a shared-config change the same way you'd review a CI script or Dockerfile.
+### Settings that ask you first
+
+Some settings can share your chats, spend money, change what agents may do, change the computer, or delete work. When an agent changes one of these, DAEX shows a card in that agent's chat. The change happens only if you select **Change it**. If you select **Keep it as it is**, or if nobody answers, nothing changes.
+
+| Reason on the card | Settings |
+|--------------------|----------|
+| It decides who can see your chats. | PR chat transcripts |
+| It can spend more of your money or usage. | Fast mode, Use my OpenCode Zen credit, spend caps (a day and a week), Size of a new DAEX Cloud lane |
+| It decides what agents may do. | Let agents ask you questions, Use your Pi extensions, Pause all scheduled work |
+| It changes the computer itself. | Keep this computer awake, Install updates automatically, Update only when no agent is working, Ask before quitting, Quick prompt and its key, Capture with a key gesture, Browser download folder, Stop a lane's servers and shells when it settles |
+| It can delete your work. | Archive idle lanes, Free up archived lanes (when and how), Delete archived lanes, Also delete the local branch, Remove build output, Settle chats when the lane's PR merges |
+
+An agent also gets a card before it deletes a lane template.
+
+If an agent has no chat that can show the card, DAEX refuses the change. Examples are an agent on another computer and an outside app on DAEX MCP. The agent gets a link to the setting, so it can send you there.
+
+Sign-ins and keys do not go through settings. They have their own cards: `daex secrets request` for a key, `daex integrations connect` for GitHub, Linear and Jira, and `daex mcp servers add` for an MCP server.
+
+### Settings that change with no card
+
+All other settings change at once with no card. These are settings for how DAEX looks and works, for example the chat font size, notifications, the notch, quick slots and model profiles, branch names and the start point for new lanes, the default terminal shell (only a shell that is installed on the computer), and how links open.
+
+To see the full list, and which settings ask first, run `daex settings list`. DAEX does not keep a history of settings changes yet. If a setting is not what you expect, check it in **Settings**.
+
+### What the card can and cannot do
+
+The card is a guard for agents that use DAEX's own commands. It is not a security boundary. An agent runs as your user account, so an agent that tries to get around DAEX can also change files on your computer directly. Choose the agent's permission mode for how much you trust the repository and the task.
+
+## Project config
+
+DAEX keeps your project settings for your account and your computer, not in the repository. DAEX does not take commands, such as test suites, lane setup scripts and automations, from a repository's config. A command that you save can still run a file from the repository, such as a setup script or a test script. That file changes when the repository changes, so read it after you pull changes.
+
+Older versions of DAEX read a shared `.ade/ade.yaml` from the repository. If DAEX finds that file, it moves the settings that cannot run anything into your own `.ade/local.yaml`, drops the rest, and deletes the file.
 
 ## Practical defaults
 
@@ -58,8 +92,8 @@ Local config isn't trust-gated: you only need to trust your own overrides. Treat
 - Keep the main checkout for inspection or manual commands.
 - Review diffs before committing or pushing.
 - Use stricter approval modes for unfamiliar repositories.
-- Keep provider keys and tokens out of shared config and out of Git.
-- Review shared-config changes carefully before confirming trust.
+- Keep provider keys and tokens out of the repository and out of Git.
+- Read the settings card before you select **Change it**.
 
 ## Sensitive actions
 
@@ -72,14 +106,18 @@ Be extra careful with:
 - Networked deployment or release commands.
 
 <Warning>
-DAEX helps enforce boundaries, but agents still run tools on your machine. Review what they ask to do, especially in new repositories and the first time you open a teammate's shared config.
+DAEX helps enforce boundaries, but agents still run tools on your machine. Review what they ask to do, especially in new repositories.
 </Warning>
+
+## Report a security problem
+
+Do not open a public issue for a security problem. Use **Report a vulnerability** on the [Security tab](https://github.com/arul28/DAEX/security) of the DAEX repository. The steps are in [SECURITY.md](https://github.com/arul28/DAEX/blob/main/SECURITY.md).
 
 <CardGroup cols={2}>
   <Card title="AI providers" icon="brain" href="/configuration/ai-providers">
     Connect each agent and set permission presets.
   </Card>
   <Card title="Configuration overview" icon="folder-tree" href="/configuration/overview">
-    The `.ade/` directory, the trust model, and what not to commit.
+    The `.ade/` directory and what not to commit.
   </Card>
 </CardGroup>
