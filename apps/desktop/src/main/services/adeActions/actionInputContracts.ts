@@ -1052,8 +1052,8 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run chat.recoverCodexTurn --input-json '{\"sessionId\":\"chat-123\",\"turnId\":\"turn-456\",\"action\":\"wait\"}'",
     },
     recoverTurn: {
-      description: "Recover a stalled provider turn using DAEX's provider-neutral wait, nudge, same-runtime retry, or restart-and-resume actions.",
-      input: "object { sessionId: string, turnId: string, action: \"wait\" | \"nudge\" | \"retry_same_runtime\" | \"restart_resume\" }",
+      description: "Recover a stalled provider turn using DAEX's provider-neutral wait, nudge, same-runtime retry, or restart-and-resume actions, or continue an interrupted (stopped, failed, crashed) local Cursor turn from its last saved step with resume_turn (turnId is the interrupted turn; when Cursor refuses, the agent is asked to pick up the last request).",
+      input: "object { sessionId: string, turnId: string, action: \"wait\" | \"nudge\" | \"retry_same_runtime\" | \"restart_resume\" | \"resume_turn\" }",
       example: "daex actions run chat.recoverTurn --input-json '{\"sessionId\":\"chat-123\",\"turnId\":\"turn-456\",\"action\":\"restart_resume\"}'",
     },
     resolveUnprocessedMessage: {

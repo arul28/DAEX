@@ -3787,6 +3787,9 @@ export function appendCollapsedChatTranscriptEvent(
           return ["interrupt_retry_same_thread" as const];
         case "restart_resume":
           return ["restart_resume_thread" as const];
+        // The quiet card has no Resume; an interrupted turn's card is its own.
+        case "resume_turn":
+          return [];
       }
     });
     const legacyStall: Extract<AgentChatEvent, { type: "codex_turn_stalled" }> = {

@@ -167,7 +167,7 @@ import {
   captureSessionMetadataRegeneratedAnalytics,
 } from "./services/analytics/agentTurnProductAnalytics";
 import { reportCtoMessageReaction, reportScoutAsk } from "./services/analytics/ctoHomeProductAnalytics";
-import { captureChatAccountSwitchedAnalytics, captureFallbackChainAnalytics, captureFeatureUsedAnalytics, capturePendingInputDismissedAnalytics, captureSessionImportAnalytics } from "./services/analytics/featureProductAnalytics";
+import { captureChatAccountSwitchedAnalytics, captureFallbackChainAnalytics, captureFeatureUsedAnalytics, capturePendingInputDismissedAnalytics, captureSessionImportAnalytics, captureTurnResumedAnalytics } from "./services/analytics/featureProductAnalytics";
 import { initPerfRunFromEnv } from "./services/perf/perfLog";
 import { startMetricsSampler } from "./services/perf/metricsSampler";
 import { registerPerfIpcHandlers } from "./services/perf/perfIpc";
@@ -6199,6 +6199,12 @@ app.whenReady().then(async () => {
         analytics: productAnalyticsService,
         surface: "api",
         action: action === "set" ? "fallback_chain_set" : "fallback_chain_moved",
+        outcome,
+        provider,
+      }),
+      onTurnResumed: ({ provider, outcome }) => captureTurnResumedAnalytics({
+        analytics: productAnalyticsService,
+        surface: "api",
         outcome,
         provider,
       }),

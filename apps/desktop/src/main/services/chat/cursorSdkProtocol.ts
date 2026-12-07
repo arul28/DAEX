@@ -258,6 +258,17 @@ export function readCursorSdkCompactSkipped(result: unknown): CursorSdkCompactSk
   return value === "empty" || value === "cut_off_run" ? value : null;
 }
 
+/**
+ * Set on the result of a local send that a Stop cancelled before it reached
+ * Cursor: no run started and nothing was submitted, so the turn's prompt,
+ * framing and one-shot flags are still undelivered.
+ */
+export const CURSOR_SDK_NOT_SUBMITTED_KEY = "adeNotSubmitted";
+
+export function readCursorSdkNotSubmitted(result: unknown): boolean {
+  return Boolean(result && typeof result === "object" && (result as Record<string, unknown>)[CURSOR_SDK_NOT_SUBMITTED_KEY] === true);
+}
+
 /** Key of the per-turn telemetry the worker attaches to a local run result. */
 export const CURSOR_SDK_TURN_TELEMETRY_KEY = "adeTurnTelemetry";
 
@@ -377,6 +388,15 @@ export type CursorSdkSendPrompt = {
   mode?: CursorSdkAgentMode;
   /** Run `agent.summarize()` instead of sending `promptText` (ADE's `/compact`). */
   summarize?: boolean;
+  /**
+   * Run `agent.resumeTurn()` instead of sending `promptText`: continue the
+   * local agent's last interrupted turn (stopped, failed, or cut off by a dead
+   * worker) from its last saved step, with no prompt. The run streams and
+   * settles like a send. Cursor's refusal comes back as a failed request whose
+   * `errorCode` is one of `CURSOR_SDK_RESUME_REFUSAL_CODES`, before any
+   * `run_started`.
+   */
+  resumeTurn?: boolean;
   /**
    * Start this prompt on a brand-new local agent instead of continuing the
    * worker's current conversation.
@@ -720,6 +740,33 @@ const HTTP_429_PATTERN = /(?:\bhttps?(?:\/[\d.]+)?|\bstatus(?:\s*code)?|\bcode|\
 
 function isHttp429Text(text: string | null | undefined): boolean {
   return Boolean(text) && HTTP_429_PATTERN.test(text ?? "");
+}
+
+/**
+ * Codes `agent.resumeTurn()` refuses with (@cursor/sdk 1.5.4+), before it
+ * starts a run. `agent_busy` is retryable: the stopped run's checkpoint writes
+ * had not settled within the SDK's 5 s wait, or the process that ran it may
+ * still be alive. The rest are final for that turn. `resume_unsupported` is
+ * DAEX's own: the loaded SDK build has no `resumeTurn`.
+ */
+export const CURSOR_SDK_RESUME_REFUSAL_CODES = [
+  "resume_not_interrupted",
+  "resume_nothing_saved",
+  "resume_missing_last_run",
+  "resume_options_missing",
+  "agent_busy",
+  "resume_unsupported",
+] as const;
+
+export type CursorSdkResumeRefusalCode = (typeof CURSOR_SDK_RESUME_REFUSAL_CODES)[number];
+
+/** The refusal code a failed resume request carries (`error.code`), or null for any other failure. */
+export function cursorSdkResumeRefusalCode(error: unknown): CursorSdkResumeRefusalCode | null {
+  const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+  const normalized = typeof code === "string" ? code.trim().toLowerCase() : "";
+  return (CURSOR_SDK_RESUME_REFUSAL_CODES as readonly string[]).includes(normalized)
+    ? normalized as CursorSdkResumeRefusalCode
+    : null;
 }
 
 /**

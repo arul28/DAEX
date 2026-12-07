@@ -3709,12 +3709,17 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat recover <session> --turn <turn-id> --action nudge
     $ daex chat recover <session> --turn <turn-id> --action retry
     $ daex chat recover <session> --turn <turn-id> --action resume
+    $ daex chat recover <session> --turn <turn-id> --action resume-turn
 
   Actions:
     wait    Keep the current turn alive and restart its stalled-turn watchdog.
     nudge   Ask the current provider turn for a short status update.
     retry   Interrupt, then retry on the same provider runtime.
     resume  Restart the provider runtime, resume its thread, then retry.
+    resume-turn
+            Continue a stopped, failed or crashed Cursor turn (local chats)
+            from its last saved step; --turn is that turn. When Cursor can't,
+            the agent is asked to pick up your last request instead.
 `,
   "chat fallback": `${ADE_BANNER}
   Chat fallback chain
@@ -6670,7 +6675,8 @@ type ChatRecoveryCliAction =
   | "wait"
   | "nudge"
   | "retry_same_runtime"
-  | "restart_resume";
+  | "restart_resume"
+  | "resume_turn";
 
 type UnprocessedMessageCliAction = "run_next" | "dismiss";
 
@@ -6717,8 +6723,10 @@ function normalizeChatRecoveryCliAction(value: string | null): ChatRecoveryCliAc
   ) {
     return "restart_resume";
   }
+  // A stopped, failed or crashed Cursor turn, continued where it stopped.
+  if (normalized === "resume_turn" || normalized === "continue") return "resume_turn";
   throw new CliUsageError(
-    "chat recover --action must be wait, nudge, retry, or resume.",
+    "chat recover --action must be wait, nudge, retry, resume, or resume-turn.",
   );
 }
 
@@ -46973,7 +46981,8 @@ async function runChatRecoverCommand(
         action: plan.action,
       });
     } catch (error) {
-      if (!isUnsupportedRecoveryActionError(error)) throw error;
+      // `resume_turn` has no legacy twin: an older host cannot resume a turn.
+      if (!isUnsupportedRecoveryActionError(error) || plan.action === "resume_turn") throw error;
       const legacyResult = await runRecoveryAction("recoverCodexTurn", {
         sessionId: plan.sessionId,
         turnId: plan.turnId,

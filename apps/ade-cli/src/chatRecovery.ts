@@ -8,8 +8,9 @@ export {
   isUnsupportedAgentChatRecoveryActionError as isUnsupportedRecoveryActionError,
 };
 
+/** `resume_turn` has no legacy twin, so it is never sent the legacy way. */
 export const LEGACY_RECOVERY_ACTION_BY_NEUTRAL: Readonly<Record<
-  AgentChatRecoverTurnArgs["action"],
+  Exclude<AgentChatRecoverTurnArgs["action"], "resume_turn">,
   AgentChatRecoverCodexTurnArgs["action"]
 >> = {
   wait: "wait",

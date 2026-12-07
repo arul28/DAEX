@@ -4,6 +4,7 @@ import type {
   AgentChatRecoverCodexTurnResult,
   AgentChatRecoverTurnArgs,
   AgentChatRecoverTurnResult,
+  AgentChatTurnRecoveryAction,
 } from "../../../shared/types";
 import { CODEX_RECOVERY_ACTION_BY_TURN_ACTION } from "../../../shared/types";
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
@@ -66,6 +67,12 @@ export type QuietTurnHandlerDeps<TManaged extends QuietTurnSession> = {
   handleProviderQuiet?: (managed: TManaged, info: QuietInfo) => boolean;
   /** Codex keeps its own restart (`recoverCodexTurn`, the legacy wire call). */
   recoverCodexTurn: (args: AgentChatRecoverCodexTurnArgs) => Promise<AgentChatRecoverCodexTurnResult>;
+  /**
+   * `resume_turn`: continue an interrupted (stopped, failed, crashed) turn.
+   * Not a quiet-card action: the turn is over, so the watchdog has no say.
+   * Absent for a host that cannot resume any provider's turn.
+   */
+  resumeTurn?: (managed: TManaged, args: AgentChatRecoverTurnArgs) => Promise<AgentChatRecoverTurnResult>;
   /** Restart, step by step, the way Restart session does. */
   restart: {
     /** Stop the turn and set the queue aside (restorable). */
@@ -335,21 +342,29 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
   /** A user-started restart's progress, plus the legacy Codex event older Codex clients draw. */
   const emitTurnRecovery = (
     managed: TManaged,
-    args: { turnId: string; state: TurnRecoveryState; message: string; automatic: boolean },
+    args: {
+      turnId: string;
+      state: TurnRecoveryState;
+      message: string;
+      automatic: boolean;
+      /** Restart unless said otherwise; only a restart has a legacy Codex twin. */
+      action?: AgentChatTurnRecoveryAction;
+    },
   ): void => {
     const at = nowIso();
+    const action = args.action ?? "restart_resume";
     deps.emitChatEvent(managed, {
       type: "turn_recovery",
       provider: managed.session.provider,
       turnId: args.turnId,
-      action: "restart_resume",
+      action,
       state: args.state,
       message: args.message,
       automatic: args.automatic,
       at,
       recoveryCount: 1,
     });
-    if (managed.session.provider !== "codex") return;
+    if (managed.session.provider !== "codex" || action !== "restart_resume") return;
     deps.emitChatEvent(managed, {
       type: "codex_turn_recovery",
       turnId: args.turnId,
@@ -415,6 +430,13 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     managed: TManaged,
     args: AgentChatRecoverTurnArgs,
   ): Promise<AgentChatRecoverTurnResult> => {
+    if (args.action === "resume_turn") {
+      if (!deps.resumeTurn) {
+        const name = providerDisplayLabel(managed.session.provider, "The agent");
+        throw new AdeExpectedError(`${name} turns cannot be resumed.`, "user");
+      }
+      return await deps.resumeTurn(managed, args);
+    }
     if (managed.session.provider === "codex") {
       const result = await deps.recoverCodexTurn({
         sessionId: args.sessionId,

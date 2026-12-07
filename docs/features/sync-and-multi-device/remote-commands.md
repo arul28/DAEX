@@ -172,7 +172,7 @@ Selected chat contracts:
 
 | Action | Rules |
 |---|---|
-| `chat.recoverTurn` | Viewer-allowed, live-only; `wait`, `nudge`, `retry_same_runtime`, `restart_resume`. Older hosts have only `chat.recoverCodexTurn`. |
+| `chat.recoverTurn` | Viewer-allowed, live-only; `wait`, `nudge`, `retry_same_runtime`, `restart_resume`, and `resume_turn` (interrupted Cursor turns; no legacy twin). Older hosts have only `chat.recoverCodexTurn`. |
 | `chat.resolveUnprocessedMessage` | Viewer-allowed, live-only, idempotent via a `user_message_resolution` receipt. |
 | `chat.regenerateSessionMetadata` | Viewer-allowed, live-only; `fields` subset of `title`, `laneName`, `statusLine`. |
 | `chat.resolveSmartLinkPreview`, `chat.resolveSourceFavicons` | Viewer-allowed reads through SSRF-guarded fetchers. |
