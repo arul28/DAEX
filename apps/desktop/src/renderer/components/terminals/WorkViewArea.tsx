@@ -1212,7 +1212,9 @@ function WorkAreaModeLayer({ dock, children }: { dock: boolean; children: React.
   const ref = useRef<HTMLDivElement>(null);
   // While exiting, release focus and remove outgoing controls from sequential
   // tab order so neither Tab navigation nor delayed timers can focus an
-  // outgoing surface without toggling HTML `inert`.
+  // outgoing surface without toggling HTML `inert`. For instant `dock` swaps
+  // (`single <-> empty`), `display: none` already hides the outgoing subtree in
+  // O(1) without walking thousands of transcript elements.
   useLayoutEffect(() => {
     if (isPresent) return;
     const layer = ref.current;
@@ -1221,12 +1223,13 @@ function WorkAreaModeLayer({ dock, children }: { dock: boolean; children: React.
     if (active instanceof HTMLElement && layer.contains(active)) {
       active.blur();
     }
+    if (dock) return;
     for (const el of layer.querySelectorAll<HTMLElement>(
       'a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])',
     )) {
       el.tabIndex = -1;
     }
-  }, [isPresent]);
+  }, [dock, isPresent]);
   // A reply that answers before any dissolve ends shows at once.
   useEffect(() => onSendHandoffSettle((tookOverAtMs) => {
     for (const animation of ref.current?.getAnimations() ?? []) {
@@ -1249,7 +1252,7 @@ function WorkAreaModeLayer({ dock, children }: { dock: boolean; children: React.
       ref={ref}
       className="absolute inset-0"
       data-work-layer-exiting={isPresent ? undefined : "1"}
-      style={isPresent ? undefined : { pointerEvents: "none" }}
+      style={isPresent ? undefined : (dock ? { pointerEvents: "none", display: "none" } : { pointerEvents: "none" })}
       onFocusCapture={blockExitingFocus}
       onKeyDownCapture={blockExitingInput}
       onBeforeInputCapture={blockExitingInput}

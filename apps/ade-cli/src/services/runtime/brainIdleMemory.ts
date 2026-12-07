@@ -52,8 +52,11 @@ export type IdleMemorySources = {
   listRuntimes: () => AdeRuntime[];
 };
 
-const RELEASE_DELAY_MS = 15_000;
-const RETRY_WHILE_BUSY_MS = 60_000;
+// Long enough for a window reload or quick reconnect to cancel via
+// `noteUserClientOpened`, short enough that quitting DAEX returns idle caches
+// and V8 heap pages to the OS within ~3 s.
+const RELEASE_DELAY_MS = 3_000;
+const RETRY_WHILE_BUSY_MS = 15_000;
 /**
  * Stage 2 runs at most this often, except the first time after a desktop
  * window left: a phone that opens and closes short channels in the

@@ -123,6 +123,7 @@ import {
 } from "../music/musicTab";
 import { setMusicTabOpener } from "../music/musicStore";
 import { isImeComposing } from "../../lib/imeComposition";
+import { scheduleAfterIdleAndTyping } from "../../lib/composerTypingActivity";
 
 // The worktree prompt's code loads the first time a folder needs it.
 const WorktreeOpenDialog = React.lazy(() =>
@@ -518,6 +519,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const switchProjectToPath = useAppStore((s) => s.switchProjectToPath);
   const closeProject = useAppStore((s) => s.closeProject);
   const [commandOpen, setCommandOpen] = useState(false);
+  // Defer non-critical banner/survey/suggestion lazy chunks until after initial
+  // composer paint & opening keystrokes settle so cold boot stays stutter-free.
+  const [postBootShellReady, setPostBootShellReady] = useState(false);
+  useEffect(() => {
+    return scheduleAfterIdleAndTyping(() => setPostBootShellReady(true), {
+      minDelayMs: 450,
+      idleTimeoutMs: 700,
+      typingQuietMs: 180,
+      maxWaitMs: 2_500,
+    });
+  }, []);
   /**
    * Which mode the palette opens in. `⌃Tab` with one project open asks for
    * `project-browse`, so the key that switches projects also starts the flow
@@ -1495,7 +1507,7 @@ ${githubReaderPin.key}`;
           <CloudSignInEndNotice navigate={navigate} />
         </>
       ) : null}
-      {!isWebClientMode() && import.meta.env.MODE !== "demo" ? (
+      {postBootShellReady && !isWebClientMode() && import.meta.env.MODE !== "demo" ? (
         <React.Suspense fallback={null}>
           <AutoUpdateBanner />
           <AppBundleOwnershipBanner />
@@ -1519,7 +1531,7 @@ ${githubReaderPin.key}`;
           navigate={navigate}
         />
       ) : null}
-      {import.meta.env.MODE !== "demo" && !showWelcome && project?.rootPath ? (
+      {postBootShellReady && import.meta.env.MODE !== "demo" && !showWelcome && project?.rootPath ? (
         <AppShellSituationalSuggestions
           projectRoot={project.rootPath}
           projectBinding={projectBinding}
@@ -1538,7 +1550,7 @@ ${githubReaderPin.key}`;
         navigate={navigate}
       />
       {/* One ask after ten minutes of use; desktop-only (web has no surveys bridge). */}
-      {!isWebClientMode() && import.meta.env.MODE !== "demo" ? (
+      {postBootShellReady && !isWebClientMode() && import.meta.env.MODE !== "demo" ? (
         <React.Suspense fallback={null}>
           <SurveyHost />
         </React.Suspense>
@@ -1591,7 +1603,7 @@ ${githubReaderPin.key}`;
               started, a Settings page); it comes from outside DAEX, so this
               listens at shell level too. */}
           <QuickPromptOpenListener />
-          <QuickPromptKeyBanner />
+          {postBootShellReady ? <QuickPromptKeyBanner /> : null}
           <NotchDesk />
         </React.Suspense>
       ) : null}

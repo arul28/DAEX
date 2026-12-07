@@ -77,4 +77,47 @@ describe("unattended agent release", () => {
     expect(releaseUnattendedRuntimes.mock.calls.length).toBe(passes);
     noteUserClientClosed("desktop", null);
   });
+
+  it("releases idle caches within 3 s after the last desktop window closes unless a window reconnects first", async () => {
+    vi.useFakeTimers();
+    const releaseQuietChatHistory = vi.fn();
+    const releaseRetained = vi.fn();
+    const releaseMemory = vi.fn();
+    const releaseIdleStateCaches = vi.fn();
+    const releaseIdleCaches = vi.fn();
+    const runtime = {
+      agentChatService: {
+        hasActiveWorkloads: () => false,
+        releaseQuietChatHistory,
+        releaseIdleStateCaches,
+        releaseUnattendedRuntimes: vi.fn(() => ({ released: 0, kept: 0 })),
+      },
+      ptyService: { list: () => [] },
+      eventBuffer: { releaseRetained },
+      db: { releaseMemory },
+      fileService: { releaseIdleCaches },
+    } as unknown as AdeRuntime;
+    const sources = { listRuntimes: vi.fn(() => [runtime]) };
+
+    // A quick reload (reconnect before 3 s) cancels idle release completely.
+    noteUserClientOpened("desktop");
+    noteUserClientClosed("desktop", sources);
+    await vi.advanceTimersByTimeAsync(2_000);
+    noteUserClientOpened("desktop");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(releaseQuietChatHistory).not.toHaveBeenCalled();
+    expect(releaseMemory).not.toHaveBeenCalled();
+
+    // A real quit with no reconnect frees history + DB/state/file caches by 3 s.
+    noteUserClientClosed("desktop", sources);
+    await vi.advanceTimersByTimeAsync(3_100);
+    expect(releaseQuietChatHistory).toHaveBeenCalledTimes(1);
+    expect(releaseRetained).toHaveBeenCalledTimes(1);
+    expect(releaseMemory).toHaveBeenCalledTimes(1);
+    expect(releaseIdleStateCaches).toHaveBeenCalledTimes(1);
+    expect(releaseIdleCaches).toHaveBeenCalledTimes(1);
+
+    noteUserClientOpened("desktop");
+    noteUserClientClosed("desktop", null);
+  });
 });

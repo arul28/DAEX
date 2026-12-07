@@ -6377,6 +6377,7 @@ export function AgentChatPane({
   const fastModeUpdateCounterRef = useRef(0);
   const pendingFastModeUpdateRef = useRef<{ sessionId: string; updateId: number; promise: Promise<void> } | null>(null);
   const pendingEventQueueRef = useRef<AgentChatEventEnvelope[]>([]);
+  const oldestQueuedEventAtRef = useRef(0);
   const draftExecutionLanesRef = useRef<readonly RoutedDraftLane[]>([]);
   /**
    * The "still reading that machine's lanes" message, or null when the catalog
@@ -12795,10 +12796,12 @@ export function AgentChatPane({
     let queued = pendingEventQueueRef.current;
     if (!queued.length) return;
     pendingEventQueueRef.current = [];
+    oldestQueuedEventAtRef.current = 0;
     const openHold = openPaintHoldRef.current;
     if (openHold && queued.some((envelope) => envelope.sessionId !== openHold.sessionId)) {
       // A chat just opened: other chats' events wait for its first paint.
       pendingEventQueueRef.current = queued.filter((envelope) => envelope.sessionId !== openHold.sessionId);
+      if (pendingEventQueueRef.current.length > 0) oldestQueuedEventAtRef.current = performance.now();
       queued = queued.filter((envelope) => envelope.sessionId === openHold.sessionId);
       if (!queued.length) return;
     }
@@ -12928,16 +12931,29 @@ export function AgentChatPane({
       pendingSteerPatch[sessionId] = derived.pendingSteers;
     }
 
-    liveEventsStore.notify();
+    const renderedId = renderedSessionIdRef.current;
+    if (!renderedId || touchedSessionIds.has(renderedId)) {
+      liveEventsStore.notify();
+    }
     lastEventFlushDurationMsRef.current = performance.now() - flushStartMs;
     if (quiet) {
       if (quietNeedsCommit && quietEventsCommitTimerRef.current == null) {
-        // On a work beat, so the commit shares a frame with the thinking row.
+        // On a work beat, so the commit shares a frame with the thinking row,
+        // and yield if the user is mid-keystroke so a full pane commit never
+        // lands on a typing frame.
+        const scheduleQuietCommit = (delayMs: number) => {
+          quietEventsCommitTimerRef.current = window.setTimeout(() => {
+            quietEventsCommitTimerRef.current = null;
+            const typingAgeMs = performance.now() - lastComposerTypingAtMs();
+            if (typingAgeMs < 150) {
+              scheduleQuietCommit(Math.max(40, Math.ceil(160 - typingAgeMs)));
+              return;
+            }
+            setEventsBySession(eventsBySessionRef.current);
+          }, delayMs);
+        };
         const delayMs = QUIET_EVENTS_COMMIT_MS + msToNextBeat(undefined, performance.now() + QUIET_EVENTS_COMMIT_MS);
-        quietEventsCommitTimerRef.current = window.setTimeout(() => {
-          quietEventsCommitTimerRef.current = null;
-          setEventsBySession(eventsBySessionRef.current);
-        }, delayMs);
+        scheduleQuietCommit(delayMs);
       }
       return;
     }
@@ -12988,14 +13004,34 @@ export function AgentChatPane({
   // commit exceeded 16 ms — so growing text never starves composer input.
   const scheduleQueuedEventFlush = useCallback(() => {
     if (eventFlushTimerRef.current != null) return;
+    const TYPING_STREAM_YIELD_MS = 120;
+    const MAX_TYPING_STREAM_DEFER_MS = 280;
     const flush = () => {
       cancelQueuedEventFlush();
+      // Re-check live typing at fire time: a flush scheduled 40 ms ago before
+      // the user pressed a key must yield to the keystroke's paint frame
+      // instead of landing right on top of it (bounded so continuous typing
+      // still updates the transcript every ~280 ms).
+      const fireNowMs = performance.now();
+      const typingAgeMs = fireNowMs - lastComposerTypingAtMs();
+      const queuedAgeMs = oldestQueuedEventAtRef.current > 0 ? fireNowMs - oldestQueuedEventAtRef.current : 0;
+      if (typingAgeMs < TYPING_STREAM_YIELD_MS && queuedAgeMs < MAX_TYPING_STREAM_DEFER_MS) {
+        const deferMs = Math.max(
+          16,
+          Math.min(
+            Math.ceil(TYPING_STREAM_YIELD_MS - typingAgeMs),
+            Math.ceil(MAX_TYPING_STREAM_DEFER_MS - queuedAgeMs),
+          ),
+        );
+        eventFlushTimerRef.current = window.setTimeout(flush, deferMs);
+        return;
+      }
       flushQueuedEvents();
     };
     const nowMs = performance.now();
     // Yield briefly to live composer typing so keystrokes and accessibility
     // readbacks never collide with heavy streaming transcript commits.
-    const typingYieldMs = Math.max(0, 90 - (nowMs - lastComposerTypingAtMs()));
+    const typingYieldMs = Math.max(0, TYPING_STREAM_YIELD_MS - (nowMs - lastComposerTypingAtMs()));
     // Adaptive backpressure: if the previous commit took > 16 ms (heavy tool /
     // diff burst), space out subsequent stream flushes so the main thread keeps
     // > 60% idle headroom for input and prevents sustained chat locks.
@@ -13359,6 +13395,9 @@ export function AgentChatPane({
         return;
       }
 
+      if (pendingEventQueueRef.current.length === 0) {
+        oldestQueuedEventAtRef.current = performance.now();
+      }
       pendingEventQueueRef.current.push(envelope);
       // Another chat's event while a chat just opened here waits in the queue;
       // the hold's release schedules the flush (see `openPaintHoldRef`).
@@ -13412,13 +13451,21 @@ export function AgentChatPane({
       if (heldForOpen) {
         // Flushed when the hold ends.
       } else if (
-        envelope.event.type === "done"
-        || envelope.event.type === "user_message"
-        || isLifecycleStatusEdge
-        || firstTextOfTurn
+        (
+          envelope.event.type === "done"
+          || envelope.event.type === "user_message"
+          || isLifecycleStatusEdge
+          || firstTextOfTurn
+        )
+        && (
+          envelope.sessionId === renderedSessionIdRef.current
+          || envelope.sessionId === selectedSessionIdRef.current
+          || performance.now() - lastComposerTypingAtMs() >= 120
+        )
       ) {
         // The reply's first words replace the draft: settle send animations and
         // flush immediately on the delivery tick instead of waiting a frame.
+        // Background chats yield to active composer typing via the queued flush.
         if (firstTextOfTurn && envelope.sessionId === selectedSessionIdRef.current) settleSendHandoff(envelope.sessionId);
         cancelQueuedEventFlush();
         flushQueuedEvents();

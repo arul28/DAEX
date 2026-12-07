@@ -1,4 +1,5 @@
 import { COMPOSER_DRAFT_STORAGE_KEY_PREFIX, storedDraftHasContent } from "../state/composerDraftPresenceStore";
+import { noteComposerTypingActivity } from "./composerTypingActivity";
 
 /*
  * The early prompt box: typing on a cold start before the Work page's code
@@ -688,9 +689,14 @@ export function earlyComposerIsActive(): boolean {
 
 export function noteEarlyComposerText(text: string, selectionStart: number, selectionEnd: number): void {
   if (state.retired) return;
+  const changed = text !== state.text;
   state.text = text;
   state.selectionStart = selectionStart;
   state.selectionEnd = selectionEnd;
+  if (changed && text.length > 0) {
+    lastEarlyTypedAtMs = performance.now();
+    noteComposerTypingActivity();
+  }
 }
 
 export function noteEarlyComposerSelection(selectionStart: number, selectionEnd: number): void {
@@ -707,16 +713,25 @@ export function noteEarlyComposerFocus(focused: boolean): void {
 export function noteEarlyComposerPendingKey(key: EarlyComposerPendingKey): void {
   if (state.retired) return;
   state.pendingKey = key;
+  // Enter submits via the real composer: release any typing-quiet hold at once.
+  if (!state.composing) {
+    for (const resolve of Array.from(settledWaiters)) resolve();
+  }
 }
 
 export function earlyComposerPendingKey(): EarlyComposerPendingKey | null {
   return state.pendingKey;
 }
 
-// ── The IME gate ──────────────────────────────────────────────────────────
+// ── The IME & active-typing handoff gate ──────────────────────────────────
 
 /** A composition left open this long no longer holds the Work page back. */
 const COMPOSITION_WAIT_MAX_MS = 4_000;
+/** Brief quiet pause so mounting the full Work tree never freezes mid-keystroke burst. */
+const EARLY_TYPING_QUIET_MS = 140;
+/** Hard cap so continuous typing still hands over promptly. */
+const EARLY_TYPING_MAX_WAIT_MS = 900;
+let lastEarlyTypedAtMs = -Infinity;
 const settledWaiters = new Set<() => void>();
 
 export function noteEarlyComposerComposing(composing: boolean): void {
@@ -726,21 +741,51 @@ export function noteEarlyComposerComposing(composing: boolean): void {
 }
 
 /**
- * Resolves when no IME composition is open in the early box. The Work route
- * waits on it before it renders, so a word being composed is never split by
- * the hand-over: the composition ends in the early box, then the text moves.
+ * Resolves when no IME composition is open and no active keystroke burst is
+ * mid-flight in the early box. The Work route waits on it before mounting, so
+ * neither an IME composition nor the opening keystrokes of a cold start are
+ * stalled by the synchronous chunk swap. Resolves immediately when idle or
+ * when Enter (`pendingKey`) has been pressed.
  */
 export function whenEarlyComposerSettled(): Promise<void> {
-  if (!state.composing) return Promise.resolve();
+  const typingQuietRemaining = () => {
+    if (state.retired || state.projectRoot == null || state.pendingKey != null || state.text.length === 0) {
+      return 0;
+    }
+    return Math.max(0, EARLY_TYPING_QUIET_MS - (performance.now() - lastEarlyTypedAtMs));
+  };
+  if (!state.composing && typingQuietRemaining() === 0) return Promise.resolve();
   return new Promise((resolve) => {
-    let timer = 0;
+    const startedAt = performance.now();
+    let capTimer = 0;
+    let quietTimer = 0;
     const done = () => {
-      settledWaiters.delete(done);
-      window.clearTimeout(timer);
+      settledWaiters.delete(onSignal);
+      window.clearTimeout(capTimer);
+      window.clearTimeout(quietTimer);
       resolve();
     };
-    settledWaiters.add(done);
-    timer = window.setTimeout(done, COMPOSITION_WAIT_MAX_MS);
+    const check = () => {
+      window.clearTimeout(quietTimer);
+      if (state.composing) return;
+      const remaining = typingQuietRemaining();
+      const elapsed = performance.now() - startedAt;
+      if (remaining <= 0 || elapsed >= EARLY_TYPING_MAX_WAIT_MS) {
+        done();
+        return;
+      }
+      quietTimer = window.setTimeout(check, Math.min(remaining, EARLY_TYPING_MAX_WAIT_MS - elapsed));
+    };
+    const onSignal = () => {
+      if (!state.composing && state.pendingKey != null) {
+        done();
+        return;
+      }
+      check();
+    };
+    settledWaiters.add(onSignal);
+    capTimer = window.setTimeout(done, state.composing ? COMPOSITION_WAIT_MAX_MS : EARLY_TYPING_MAX_WAIT_MS);
+    if (!state.composing) check();
   });
 }
 

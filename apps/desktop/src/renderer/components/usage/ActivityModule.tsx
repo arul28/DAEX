@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { scheduleAfterIdleAndTyping } from "../../lib/composerTypingActivity";
 import {
   CaretDown,
   DeviceMobile,
@@ -1139,13 +1140,17 @@ export function WorkActivityModule() {
   const projectRoot = useAppStore(
     (state) => state.project?.rootPath ?? state.projectBinding?.rootPath ?? "project",
   );
-  // Defer mounting the chart/3D skyline canvas until after the new-chat
-  // composer's first painted frame so ⌘⇧N never constructs canvas/layout work
-  // inside its synchronous focus commit.
+  // Defer mounting the chart/3D skyline canvas and stats read until after the
+  // new-chat composer has painted, focused, and settled past any opening
+  // keystroke burst so cold launch and ⌘⇧N stay responsive on frame 0.
   const [hydrated, setHydrated] = useState(false);
   useEffect(() => {
-    const rafId = window.requestAnimationFrame(() => setHydrated(true));
-    return () => window.cancelAnimationFrame(rafId);
+    return scheduleAfterIdleAndTyping(() => setHydrated(true), {
+      minDelayMs: 380,
+      idleTimeoutMs: 600,
+      typingQuietMs: 180,
+      maxWaitMs: 2_500,
+    });
   }, []);
   const [preset, setPreset] = useState<AdeUsageRangePreset>(() => readActivityPersisted().preset);
   const cacheKey = `${projectRoot}:${preset}`;

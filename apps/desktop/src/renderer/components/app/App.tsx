@@ -90,6 +90,7 @@ import { fgTint } from "../lanes/laneDesignTokens";
 import { WorkLoadingFallback } from "./EarlyWorkComposer";
 import { whenEarlyComposerSettled } from "../../lib/earlyComposer";
 import { notifyDesktopWindowReady, scheduleDesktopWindowReadyFallback } from "../../lib/windowReady";
+import { scheduleAfterIdleAndTyping } from "../../lib/composerTypingActivity";
 import {
   originUrlForBinding,
   rememberedLocalOrigin,
@@ -2334,6 +2335,26 @@ function OnboardingGuidedHelpHosts() {
   );
 }
 
+/**
+ * Defers non-urgent boot overlay hosts (onboarding, tips, clipboard deeplink,
+ * worktree/trust prompts) until after the initial composer paint & opening
+ * keystrokes settle so cold launch never fetches or hydrates secondary lazy
+ * chunks during the first interactive frame.
+ */
+function PostBootIdleOverlays({ children }: { children: React.ReactNode }) {
+  const [ready, setReady] = React.useState(false);
+  React.useEffect(() => {
+    return scheduleAfterIdleAndTyping(() => setReady(true), {
+      minDelayMs: 450,
+      idleTimeoutMs: 700,
+      typingQuietMs: 180,
+      maxWaitMs: 2_500,
+    });
+  }, []);
+  if (!ready) return null;
+  return <>{children}</>;
+}
+
 export function App() {
   const projectRoot = useAppStore(selectActiveProjectRoot);
 
@@ -2353,12 +2374,23 @@ export function App() {
   }, []);
 
   React.useEffect(() => {
-    void getAiStatusCached({ projectRoot: projectRoot ?? null }).catch(() => undefined);
+    // Warm AI provider discovery after initial paint/focus settles so cold
+    // launch never contends with composer mount or opening keystrokes.
+    return scheduleAfterIdleAndTyping(() => {
+      void getAiStatusCached({ projectRoot: projectRoot ?? null }).catch(() => undefined);
+    }, {
+      minDelayMs: 300,
+      idleTimeoutMs: 600,
+      typingQuietMs: 160,
+      maxWaitMs: 2_000,
+    });
   }, [projectRoot]);
 
   React.useEffect(() => {
     if (isWebClientMode()) return undefined;
-    return scheduleDesktopWindowReadyFallback(900);
+    // Give cold-brain launches enough time to mount the interactive composer
+    // before falling back (still bounded below main's 3 s reveal hard cap).
+    return scheduleDesktopWindowReadyFallback(2_400);
   }, []);
 
   // A launch that can reopen a folder's Work view (saved project info) loads
@@ -2388,16 +2420,8 @@ export function App() {
         >
           {/* Switches the whole look at the times set in Appearance › Schedule. */}
           <AppearanceScheduleHost />
-          <React.Suspense fallback={null}>
-            <OnboardingBootstrap />
-          </React.Suspense>
           <AppNavigationBridge />
           <CrossRepoPrBanner />
-          {!isWebClientMode() && import.meta.env.MODE !== "demo" ? (
-            <React.Suspense fallback={null}>
-              <ClipboardDeeplinkBanner />
-            </React.Suspense>
-          ) : null}
           {usesBrowserRouter ? <BrowserHashRouteBridge /> : null}
           <Routes>
             <Route path="/startup" element={<Navigate to="/work" replace />} />
@@ -2407,22 +2431,33 @@ export function App() {
           <DialogHost />
           {/* "What's new" pages: once per computer, inside a project, after onboarding. Suppressed in the public marketing demo. */}
           {import.meta.env.MODE !== "demo" ? <AnnouncementsHostLoader /> : null}
-          {/* Secondary overlays and desktop-only hosts: lazy so initial workspace mount stays small. */}
+          {/* Immediately available modal hosts (Spotlight, Quit, Browser access). */}
           <React.Suspense fallback={null}>
-            {import.meta.env.MODE !== "demo" ? <AdeTipsDialogHost /> : null}
-            {import.meta.env.MODE !== "demo" ? <FoundFeatureToastHost /> : null}
             <SpotlightHost />
-            <LaneShareSheetHost />
-            {import.meta.env.MODE !== "demo" ? <OnboardingGuidedHelpHosts /> : null}
             {!isWebClientMode() ? (
               <>
                 <BrowserAgentAccessPromptHost />
                 <QuitPromptHost />
-                <GitFolderTrustPromptHost />
-                <LeftoverWorktreeDialogHost />
               </>
             ) : null}
           </React.Suspense>
+          {/* Secondary background overlays & onboarding hosts: mount after first paint settles. */}
+          <PostBootIdleOverlays>
+            <React.Suspense fallback={null}>
+              <OnboardingBootstrap />
+              {!isWebClientMode() && import.meta.env.MODE !== "demo" ? <ClipboardDeeplinkBanner /> : null}
+              {import.meta.env.MODE !== "demo" ? <AdeTipsDialogHost /> : null}
+              {import.meta.env.MODE !== "demo" ? <FoundFeatureToastHost /> : null}
+              <LaneShareSheetHost />
+              {import.meta.env.MODE !== "demo" ? <OnboardingGuidedHelpHosts /> : null}
+              {!isWebClientMode() ? (
+                <>
+                  <GitFolderTrustPromptHost />
+                  <LeftoverWorktreeDialogHost />
+                </>
+              ) : null}
+            </React.Suspense>
+          </PostBootIdleOverlays>
         </div>
       </Router>
     </LaunchGate>

@@ -7,6 +7,29 @@ import { useActiveScene } from "../../scene/useScene";
 import { backdropThemeFromScene, type ScenePalette } from "../../scene/scenePalette";
 import { SceneImageLayer } from "../../scene/SceneImageLayer";
 import type { ScenePreferences } from "../../scene/scenePreferences";
+import { scheduleAfterIdleAndTyping } from "../../lib/composerTypingActivity";
+
+/**
+ * Serializes WebGL backdrop initialization across concurrent mounts (e.g. TopBar
+ * + WorkViewArea on cold launch) so two shader compilations never run back-to-back
+ * in the same frame and stall cold-boot or Cmd+Shift+N composer responsiveness.
+ * Static CSS gradients cover the box immediately on frame 0 with zero flash.
+ */
+const BACKDROP_WEBGL_INIT_DELAY_MS = 350;
+const BACKDROP_WEBGL_STAGGER_MS = 140;
+let nextBackdropInitSlotMs = 0;
+
+function scheduleStaggeredBackdropInit(run: () => void): () => void {
+  const now = performance.now();
+  const baseStart = Math.max(now + BACKDROP_WEBGL_INIT_DELAY_MS, nextBackdropInitSlotMs);
+  nextBackdropInitSlotMs = baseStart + BACKDROP_WEBGL_STAGGER_MS;
+  return scheduleAfterIdleAndTyping(run, {
+    minDelayMs: Math.max(BACKDROP_WEBGL_INIT_DELAY_MS, Math.ceil(baseStart - now)),
+    idleTimeoutMs: 500,
+    typingQuietMs: 180,
+    maxWaitMs: 2_500,
+  });
+}
 
 export {
   BACKDROP_FRAME_MS,
@@ -136,9 +159,10 @@ export function WorkToolPickerBackdrop({
     let cancelled = false;
     let canvas: HTMLCanvasElement | null = null;
     let renderer: BackdropRenderer | null = null;
-    // Let the first frame paint the static CSS gradient + focused composer
-    // before compiling/binding WebGL so ⌘⇧N and cold launch stay instant.
-    const rafId = window.requestAnimationFrame(() => {
+    // Let initial paint, composer focus, and opening keystrokes complete on the
+    // static CSS gradient before compiling/linking WebGL shaders; concurrent
+    // backdrops stagger so TopBar + WorkViewArea never compile in the same frame.
+    const cancelScheduled = scheduleStaggeredBackdropInit(() => {
       if (cancelled) return;
       const acquired = acquireBackdropCanvas();
       host.appendChild(acquired);
@@ -165,7 +189,7 @@ export function WorkToolPickerBackdrop({
     });
     return () => {
       cancelled = true;
-      window.cancelAnimationFrame(rafId);
+      cancelScheduled();
       if (renderer) {
         renderer.dispose({ keepContext: true });
         if (rendererRef.current === renderer) rendererRef.current = null;

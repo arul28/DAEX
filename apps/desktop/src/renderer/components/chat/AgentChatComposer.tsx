@@ -4031,8 +4031,9 @@ function AgentChatComposerImpl({
     // how a file reaches an answer: no provider adapter accepts one inline.
   }, [closeCommandMenu, composerInputLocked]);
   useLayoutEffect(() => {
+    if (!useRichComposer && TEXTAREA_FIELD_SIZING_SUPPORTED) return;
     resizeTextarea();
-  }, [draft, resizeTextarea]);
+  }, [draft, resizeTextarea, useRichComposer]);
 
   const attachedPaths = useMemo(() => new Set(attachments.map((a) => a.path)), [attachments]);
   const effectiveSlashCommands = useMemo(
@@ -5077,6 +5078,7 @@ function AgentChatComposerImpl({
     const textarea = textareaRef.current;
     const captureTextareaEdit = () => {
       if (!textarea) return;
+      noteComposerTypingActivity();
       pendingDraftEditIntentRef.current = {
         previousText: textarea.value,
         selectionStart: textarea.selectionStart ?? textarea.value.length,
@@ -5154,7 +5156,9 @@ function AgentChatComposerImpl({
   }, [draft, ultrathinkReadable, useRichComposer]);
   const ultrathinkActive = ultrathinkReadable && (useRichComposer
     ? richUltrathinkActive
-    : hasUltrathinkKeyword(draft, plainUltrathinkExcludedRanges));
+    : draft.length <= MAX_PLAIN_ULTRATHINK_OVERLAY_CHARS
+      ? plainUltrathinkTokens.length > 0
+      : draft.length >= 10 && /ultrathink/i.test(draft) && hasUltrathinkKeyword(draft, plainUltrathinkExcludedRanges));
   const ultrathinkDraftRef = useRef(draft);
   useLayoutEffect(() => {
     ultrathinkDraftRef.current = draft;
@@ -7610,6 +7614,16 @@ function AgentChatComposerImpl({
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+    // Arm the typing-yield shield on keydown before React/input work runs so
+    // an already-scheduled stream flush yields to this keystroke's paint frame.
+    if (
+      !event.metaKey
+      && !event.ctrlKey
+      && !event.altKey
+      && (event.key.length === 1 || event.key === "Backspace" || event.key === "Delete" || event.key === "Process")
+    ) {
+      noteComposerTypingActivity();
+    }
     // While an IME composes, Enter confirms a candidate, arrows move through
     // candidates and Escape cancels: none of them is a send, a menu pick or a
     // draft clear. Cmd/Ctrl shortcuts (drafts, stop the turn) still work.
@@ -10780,7 +10794,9 @@ function AgentChatComposerImpl({
                     // A pasted link (with or without trailing space) promotes right here
                     // so typing immediately after Ctrl+V lands after the chip instead of
                     // racing a deferred frame.
-                    if ((pastedSmartLink || /\s$/.test(val)) && findSmartLinks(val).length > 0) {
+                    const lastCode = val.length > 0 ? val.charCodeAt(val.length - 1) : 0;
+                    const endsWithWhitespace = lastCode === 32 || lastCode === 10 || lastCode === 9 || lastCode === 13;
+                    if ((pastedSmartLink || endsWithWhitespace) && val.includes("://") && findSmartLinks(val).length > 0) {
                       richPromotionCaretRef.current = cursorPos;
                       setSmartLinkEditorEnabled(true);
                     }
@@ -10817,6 +10833,9 @@ function AgentChatComposerImpl({
                     const caret = node.selectionStart ?? node.value.length;
                     lastPlainSelectionRef.current = caret;
                     if (imeComposingRef.current) return;
+                    // `openIfNew` is false here: when no menu is open and no
+                    // dismissed trigger needs clearing, skip per-keystroke scans.
+                    if (commandMenuTrigger === null && dismissedTriggerRef.current === null) return;
                     evaluatePlainTrigger(node, caret, false);
                   }}
                   disabled={parallelLaunchBusy || composerInputLocked}
