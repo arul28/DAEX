@@ -224,7 +224,9 @@ async function runClaudeCliUsageProbe(logger: Logger, configHome?: string): Prom
     terminal.onData((chunk) => {
       lastDataAt = Date.now();
       if (output.length < 120_000) output += chunk.slice(0, 120_000 - output.length);
-      const clean = claudeCliScreenText(output);
+      // The latest screens only: the menus and the panel are the newest
+      // output, and re-reading all 120 KB on every chunk costs this process.
+      const clean = claudeCliScreenText(output.slice(-24_000));
       const lower = clean.toLowerCase();
       // The folder-trust menu ("Quick safety check"). Its default can be
       // "No, exit", so Enter alone would quit: move to "Yes" when the pointer
@@ -297,12 +299,15 @@ async function runClaudeCliUsageProbe(logger: Logger, configHome?: string): Prom
         keyTimer = setInterval(() => {
           if (settled || settleTimer) return;
           const now = Date.now();
+          // No key at all while the trust menu is being answered: an Enter
+          // there picks "No, exit".
           const trustSettled = trustAnsweredAt === 0
             || now - trustAnsweredAt >= CLAUDE_CLI_TRUST_INPUT_DELAY_MS + CLAUDE_CLI_TRUST_CONFIRM_DELAY_MS + 1_000;
+          if (!trustSettled) return;
           const idle = (lastDataAt > 0 && now - lastDataAt >= 400) || now - readyAt >= 5_000;
           let keys: string | null = null;
           if (usageSends === 0) {
-            if (now - readyAt >= 500 && trustSettled && idle) keys = "/usage\r";
+            if (now - readyAt >= 500 && idle) keys = "/usage\r";
           } else if (usageSends < CLAUDE_CLI_USAGE_MAX_SENDS && now - lastUsageAt >= CLAUDE_CLI_USAGE_RESEND_MS && idle) {
             keys = "/usage\r";
           } else if (now - lastEnterAt >= 800) {
