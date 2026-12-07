@@ -1,7 +1,8 @@
 import type * as ptyNs from "node-pty";
 import type { Logger } from "../logging/logger";
 import { loadNodePty } from "../shared/lazyPackages";
-import { createSupervisedPtyLoader } from "./supervisedPtyHost";
+import { killWindowsProcessTreeAsync } from "../shared/processExecution";
+import { createSupervisedPtyLoader, type HostedPty } from "./supervisedPtyHost";
 
 type PtySpawner = Pick<typeof ptyNs, "spawn">;
 
@@ -27,6 +28,40 @@ export async function loadBackgroundPty(logger: Logger): Promise<PtySpawner> {
 
 /** Settles when a PTY from `loadBackgroundPty` has started; at once for an in-process PTY. */
 export function backgroundPtyReady(pty: ptyNs.IPty): Promise<void> {
-  const ready = (pty as { __adePtyHostReady?: Promise<void> }).__adePtyHostReady;
-  return ready ?? Promise.resolve();
+  return (pty as Partial<HostedPty>).__adePtyHostReady ?? Promise.resolve();
+}
+
+/**
+ * Ends a background PTY and what it started. A hosted PTY is ended by its host,
+ * which on Windows runs `taskkill /T` before node-pty's kill() (that kill ends
+ * only the ConPTY leader); a PTY the host has not started yet is ended once it
+ * starts. An in-process PTY on Windows gets the same tree-first order here.
+ */
+export function stopBackgroundPty(pty: ptyNs.IPty, logger: Logger): void {
+  const hosted = pty as Partial<HostedPty>;
+  if (hosted.__adePtyHostReady && hosted.disposeFromParent) {
+    const dispose = hosted.disposeFromParent.bind(pty);
+    hosted.__adePtyHostReady.then(dispose, () => {});
+    return;
+  }
+  const kill = () => {
+    try {
+      pty.kill();
+    } catch {
+      // Already exited.
+    }
+  };
+  if (process.platform !== "win32" || !(pty.pid > 0)) {
+    kill();
+    return;
+  }
+  void killWindowsProcessTreeAsync(pty.pid, (detail) => {
+    logger.warn("pty.background_tree_kill_failed", {
+      pid: detail.pid,
+      status: detail.status,
+      stderr: detail.stderr,
+    });
+  }).then((killed) => {
+    if (!killed) kill();
+  });
 }

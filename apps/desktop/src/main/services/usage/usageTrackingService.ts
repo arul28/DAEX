@@ -125,16 +125,13 @@ import {
   type ClaudeLoginRead,
 } from "../ai/providerCredentialSources";
 import { listLinkedLaneWorktreeRoots } from "../projects/worktreeParent";
-import { resolveClaudeCodeExecutable } from "../ai/claudeCodeExecutable";
 import { isClaudeRuntimeAuthError } from "../ai/claudeRuntimeProbe";
+import { captureClaudeCliUsage, parseClaudeCliUsage, resetClaudeCliUsageProbesForTest } from "./claudeCliUsageProbe";
 import { resolveCodexExecutable } from "../ai/codexExecutable";
 import { requireInstalledPinnedProviderExecutable } from "../ai/pinnedProviderTools";
-import { CODEX_APP_SERVER_STARTUP_ARGS, providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
+import { CODEX_APP_SERVER_STARTUP_ARGS } from "../../../shared/pinnedToolSpawnEnv";
 import { resolveCliSpawnInvocation, terminateProcessTree } from "../shared/processExecution";
-import { backgroundPtyReady, loadBackgroundPty } from "../pty/backgroundPty";
-import { ensureNodePtySpawnHelperExecutable } from "../pty/nodePtySpawnHelper";
 import { offThreadSpawnEnabled, OffThreadChild, spawnOffThread, terminateOffThreadChildTree } from "../shared/offThreadSpawn";
-import { stripAnsi } from "../../../shared/ansiStrip";
 import {
   dynamicTokenPricingUpdatedAt,
   isZeroTokenPrice,
@@ -301,10 +298,6 @@ const COST_CACHE_TTL_MS = 60 * 60_000;        // 1 hour; history scans are inten
 const COST_REFRESH_RETRY_BASE_MS = 60_000;
 const COST_REFRESH_RETRY_MAX_MS = 15 * 60_000;
 const CODEX_CLI_RPC_TIMEOUT_MS = 10_000;
-const CLAUDE_CLI_USAGE_TIMEOUT_MS = 16_000;
-/** After a `/usage` probe times out, that account's next probe waits 1, 2, 4… minutes, at most 30. */
-const CLAUDE_CLI_PROBE_BACKOFF_BASE_MS = 60_000;
-const CLAUDE_CLI_PROBE_BACKOFF_MAX_MS = 30 * 60_000;
 const QUOTA_REFRESH_RESPONSE_TIMEOUT_MS = 20_000;
 /**
  * A spend sent to the machine that holds the credit: the claim (up to 25 s for
@@ -583,250 +576,6 @@ async function measureUsagePhase<T>(
   }
 }
 
-function parseClaudeCliReset(raw: string | null, fallbackDurationMs: number, nowMs = Date.now()): string {
-  if (!raw) return new Date(nowMs + fallbackDurationMs).toISOString();
-  const cleaned = raw
-    .replace(/^\s*resets?\s*(?:at\s*)?/i, "")
-    .replace(/\([^)]*\)/g, "")
-    .replace(/\bat\b/gi, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-
-  const timeOnly = cleaned.match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)$/i);
-  if (timeOnly) {
-    let hour = Number(timeOnly[1]);
-    const minute = Number(timeOnly[2] ?? 0);
-    const suffix = timeOnly[3]?.toLowerCase();
-    if (suffix === "pm" && hour < 12) hour += 12;
-    if (suffix === "am" && hour === 12) hour = 0;
-    const next = new Date(nowMs);
-    next.setHours(hour, minute, 0, 0);
-    if (next.getTime() <= nowMs) next.setDate(next.getDate() + 1);
-    return next.toISOString();
-  }
-
-  const hasYear = /\b\d{4}\b/.test(cleaned);
-  const candidateText = hasYear ? cleaned : `${cleaned} ${new Date(nowMs).getFullYear()}`;
-  let parsed = Date.parse(candidateText);
-  if (Number.isFinite(parsed)) {
-    if (!hasYear && parsed < nowMs - 86_400_000) {
-      parsed = Date.parse(`${cleaned} ${new Date(nowMs).getFullYear() + 1}`);
-    }
-    if (Number.isFinite(parsed) && parsed > nowMs - 86_400_000) return new Date(parsed).toISOString();
-  }
-  return new Date(nowMs + fallbackDurationMs).toISOString();
-}
-
-function parseClaudeCliWindow(
-  text: string,
-  label: RegExp,
-  windowType: UsageWindow["windowType"],
-  durationMs: number,
-): UsageWindow | null {
-  const match = label.exec(text);
-  if (!match || match.index == null) return null;
-  const tail = text.slice(match.index, match.index + 1_400);
-  const boundary = tail.slice(1).search(/current\s+(?:session|week)/i);
-  const block = boundary >= 0 ? tail.slice(0, boundary + 1) : tail;
-  const percentMatch = block.match(/([0-9]{1,3}(?:\.[0-9]+)?)\s*%\s*(used|spent|consumed|left|remaining|available)?/i);
-  if (!percentMatch) return null;
-  const rawPercent = Math.max(0, Math.min(100, Number(percentMatch[1])));
-  if (!Number.isFinite(rawPercent)) return null;
-  const qualifier = percentMatch[2]?.toLowerCase();
-  const percentUsed = qualifier === "used" || qualifier === "spent" || qualifier === "consumed"
-    ? rawPercent
-    : 100 - rawPercent;
-  const resetMatch = block.match(/resets?\s*(?:at\s*)?([^\n\r]+)/i);
-  const resetsAt = parseClaudeCliReset(resetMatch?.[0] ?? null, durationMs);
-  return {
-    provider: "claude",
-    windowType,
-    percentUsed,
-    resetsAt,
-    resetsInMs: computeResetsInMs(resetsAt),
-    windowDurationMs: durationMs,
-  };
-}
-
-function parseClaudeCliUsage(text: string): UsageWindow[] {
-  const clean = stripAnsi(text);
-  const panelStart = clean.toLowerCase().lastIndexOf("settings:");
-  const panel = panelStart >= 0 ? clean.slice(panelStart) : clean;
-  return [
-    parseClaudeCliWindow(panel, /current\s+session/i, "five_hour", 5 * 60 * 60_000),
-    parseClaudeCliWindow(panel, /current\s+week\s*\(all\s+models\)/i, "weekly", 7 * 24 * 60 * 60_000),
-  ].filter((window): window is UsageWindow => window != null);
-}
-
-class ClaudeCliProbeTimeoutError extends Error {}
-
-/** The probe running for each Claude config home ("" is the default home). */
-const claudeCliProbesInFlight = new Map<string, Promise<string>>();
-/** Accounts whose last probe timed out: no new probe until `untilMs`. */
-const claudeCliProbeBackoff = new Map<string, { untilMs: number; failures: number }>();
-
-/**
- * Reads `claude /usage` for one account. One probe runs per account at a time,
- * and after a probe times out (a hung or very slow CLI) the account's next
- * probes are skipped for a growing while, so a stuck CLI is not respawned on
- * every poll.
- */
-async function captureClaudeCliUsage(logger: Logger, configHome?: string): Promise<string> {
-  const key = configHome ?? "";
-  const inFlight = claudeCliProbesInFlight.get(key);
-  if (inFlight) return await inFlight;
-  const backoff = claudeCliProbeBackoff.get(key);
-  if (backoff && Date.now() < backoff.untilMs) {
-    throw new Error(
-      `Claude CLI /usage skipped: the last probe timed out; next try in ${Math.ceil((backoff.untilMs - Date.now()) / 1000)}s`,
-    );
-  }
-  const probe = runClaudeCliUsageProbe(logger, configHome).then(
-    (output) => {
-      claudeCliProbeBackoff.delete(key);
-      return output;
-    },
-    (error: unknown) => {
-      if (error instanceof ClaudeCliProbeTimeoutError) {
-        const failures = (claudeCliProbeBackoff.get(key)?.failures ?? 0) + 1;
-        const waitMs = Math.min(
-          CLAUDE_CLI_PROBE_BACKOFF_MAX_MS,
-          CLAUDE_CLI_PROBE_BACKOFF_BASE_MS * 2 ** Math.min(5, failures - 1),
-        );
-        claudeCliProbeBackoff.set(key, { untilMs: Date.now() + waitMs, failures });
-        logger.warn("usage.claude_cli_probe_timeout", { failures, backoffMs: waitMs });
-      }
-      throw error;
-    },
-  ).finally(() => {
-    claudeCliProbesInFlight.delete(key);
-  });
-  claudeCliProbesInFlight.set(key, probe);
-  return await probe;
-}
-
-/**
- * Starts the Claude CLI in a PTY, sends `/usage`, and returns what it printed.
- * The PTY runs in the supervised PTY host process (`loadBackgroundPty`), so a
- * slow ConPTY or a hung CLI costs this process only IPC; the timeout kills it.
- */
-async function runClaudeCliUsageProbe(logger: Logger, configHome?: string): Promise<string> {
-  const spawnHelperRepair = ensureNodePtySpawnHelperExecutable();
-  if (spawnHelperRepair.status === "failed") {
-    throw new Error(
-      `node-pty spawn-helper (${spawnHelperRepair.path ?? "spawn-helper"}) is not executable: ${spawnHelperRepair.error}`,
-    );
-  }
-  const nodePty = await loadBackgroundPty(logger);
-  const resolved = requireInstalledPinnedProviderExecutable("claude", () => resolveClaudeCodeExecutable());
-  const env = {
-    ...process.env,
-    ...providerSelfUpdateEnv("claude"),
-    TERM: "xterm-256color",
-    ...(configHome ? { [PROVIDER_INSTANCE_ENV_KEY.claude]: configHome } : {}),
-  };
-  const invocation = resolveCliSpawnInvocation(resolved.path, [], env);
-  const ptyArgs = invocation.windowsVerbatimArguments ? invocation.args.join(" ") : invocation.args;
-  const cwd = path.join(resolveDefaultAdeHome(null), "cache", "claude-usage-probe");
-  await fs.promises.mkdir(cwd, { recursive: true });
-
-  return await new Promise<string>((resolve, reject) => {
-    let output = "";
-    let settled = false;
-    let settleTimer: ReturnType<typeof setTimeout> | null = null;
-    const answeredPrompts = new Set<string>();
-    const terminal = nodePty.spawn(invocation.command, ptyArgs, {
-      name: "xterm-256color",
-      cols: 100,
-      rows: 40,
-      cwd,
-      env,
-    });
-    const finish = (error?: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      clearInterval(enterTimer);
-      if (settleTimer) clearTimeout(settleTimer);
-      try {
-        terminal.kill();
-      } catch {
-        // already exited
-      }
-      if (error) reject(error);
-      else resolve(output);
-    };
-    const timeout = setTimeout(() => {
-      finish(new ClaudeCliProbeTimeoutError(`Claude CLI /usage timed out after ${CLAUDE_CLI_USAGE_TIMEOUT_MS}ms`));
-    }, CLAUDE_CLI_USAGE_TIMEOUT_MS);
-    timeout.unref?.();
-    const enterTimer = setInterval(() => {
-      try {
-        terminal.write("\r");
-      } catch {
-        // process is exiting
-      }
-    }, 800);
-    enterTimer.unref?.();
-
-    terminal.onData((chunk) => {
-      if (output.length < 120_000) output += chunk.slice(0, 120_000 - output.length);
-      const clean = stripAnsi(output);
-      const lower = clean.toLowerCase();
-      const promptResponses = [
-        ["do you trust the files in this folder?", "y\r"],
-        ["quick safety check:", "\r"],
-        ["yes, i trust this folder", "\r"],
-        ["ready to code here?", "\r"],
-        ["press enter to continue", "\r"],
-      ] as const;
-      for (const [prompt, response] of promptResponses) {
-        if (lower.includes(prompt) && !answeredPrompts.has(prompt)) {
-          answeredPrompts.add(prompt);
-          terminal.write(response);
-        }
-      }
-      if (lower.includes("login") && (lower.includes("not signed in") || lower.includes("authentication required"))) {
-        finish(new Error("Claude CLI sign-in is required."));
-        return;
-      }
-      if (parseClaudeCliUsage(clean).length > 0 && !settleTimer) {
-        settleTimer = setTimeout(() => finish(), 700);
-      }
-    });
-    // A spawn the PTY host could not make also reports an exit; the spawn's
-    // own error (attached first, so it settles first) says why.
-    const ready = backgroundPtyReady(terminal);
-    ready.catch((error: unknown) => {
-      finish(error instanceof Error ? error : new Error(String(error)));
-    });
-    terminal.onExit(({ exitCode }) => {
-      void ready.then(
-        () => {
-          if (parseClaudeCliUsage(output).length > 0) finish();
-          else finish(new Error(`Claude CLI exited before returning usage (${exitCode}).`));
-        },
-        () => {},
-      );
-    });
-
-    setTimeout(() => {
-      if (settled) return;
-      try {
-        terminal.write("/usage\r");
-      } catch (error) {
-        logger.debug("usage.refresh.phase", {
-          provider: "claude",
-          phase: "cli_write",
-          outcome: "error",
-          errorKind: errorKindForThrown(error),
-        });
-        finish(error instanceof Error ? error : new Error(String(error)));
-      }
-    }, 500).unref?.();
-  });
-}
-
 async function pollClaudeViaCli(
   logger: Logger,
   configHome?: string,
@@ -1063,8 +812,7 @@ function resetAccountRateLimitsForTest(): void {
   lastSeenClaudeTokens.clear();
   claudeBackgroundRefreshAt.clear();
   rejectedClaudeTokens.clear();
-  claudeCliProbesInFlight.clear();
-  claudeCliProbeBackoff.clear();
+  resetClaudeCliUsageProbesForTest();
 }
 
 /**

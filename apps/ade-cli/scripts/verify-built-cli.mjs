@@ -151,6 +151,9 @@ async function assertPackagedResolutionCliHelp() {
     }
     const isolatedCliPath = path.join(appDir, "cli.cjs");
     await fs.copyFile(cliPath, isolatedCliPath);
+    // Shipped beside cli.cjs (resources/ade-cli/ptyHostWorker.cjs): terminals
+    // and the Claude usage probe run their PTYs in it.
+    await fs.copyFile(path.join(path.dirname(cliPath), "ptyHostWorker.cjs"), path.join(appDir, "ptyHostWorker.cjs"));
     let stdout = "";
     try {
       ({ stdout } = await execFileAsync(process.execPath, [isolatedCliPath, "--help"], {
