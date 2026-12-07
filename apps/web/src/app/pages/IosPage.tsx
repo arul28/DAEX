@@ -24,8 +24,9 @@ import { BRAND } from "../../../../desktop/src/shared/brand";
  * site, the docs, the README, the desktop app's QR code). Two choices: the
  * App Store app first, then DAEX Beta on TestFlight.
  *
- * The stable app's old TestFlight link still works for the builds installed
- * from it, but nothing links to it any more: new people get the App Store.
+ * The stable app's old TestFlight link stays open for the installs made from
+ * it (their update prompt opens it). No page links to it: new people get the
+ * App Store.
  */
 export function IosPage() {
   useDocumentTitle(`${BRAND.NAME} for iPhone`);

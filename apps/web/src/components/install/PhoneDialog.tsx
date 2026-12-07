@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef } from "react";
 import { motion, useReducedMotion } from "framer-motion";
-import { Link } from "react-router-dom";
 import { ArrowUpRight, Smartphone, X } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { CopyButton } from "../CopyButton";
@@ -30,7 +29,6 @@ function Choice({
   cta,
   feature,
   icon,
-  onNavigate,
 }: {
   href: string;
   title: string;
@@ -38,33 +36,24 @@ function Choice({
   cta: string;
   feature: string;
   icon: React.ReactNode;
-  /** A page of this site: open it here and close the dialog, instead of a new tab. */
-  onNavigate?: () => void;
 }) {
-  const analytics = {
-    [ANALYTICS_CTA_ATTRIBUTE]: cta,
-    [ANALYTICS_CTA_POSITION_ATTRIBUTE]: MARKETING_CTA_POSITIONS.PHONE_DIALOG,
-    [ANALYTICS_FEATURE_ATTRIBUTE]: feature,
-  };
-  const body = (
-    <>
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      {...{
+        [ANALYTICS_CTA_ATTRIBUTE]: cta,
+        [ANALYTICS_CTA_POSITION_ATTRIBUTE]: MARKETING_CTA_POSITIONS.PHONE_DIALOG,
+        [ANALYTICS_FEATURE_ATTRIBUTE]: feature,
+      }}
+      className={choiceClass}
+    >
       <span className="flex flex-col">
         <span className="text-[14px] font-medium text-[color:var(--color-cream)]">{title}</span>
         <span className="text-[12px] text-[color:var(--color-cream-faint)]">{detail}</span>
       </span>
       {icon}
-    </>
-  );
-  if (onNavigate) {
-    return (
-      <Link to={href} onClick={onNavigate} {...analytics} className={choiceClass}>
-        {body}
-      </Link>
-    );
-  }
-  return (
-    <a href={href} target="_blank" rel="noreferrer" {...analytics} className={choiceClass}>
-      {body}
     </a>
   );
 }
@@ -205,7 +194,6 @@ export function PhoneDialog({ kind, onClose }: { kind: PhoneKind; onClose: () =>
                 href={LINKS.ios}
                 title="Get the iPhone app"
                 detail="Free on the App Store."
-                onNavigate={onClose}
                 cta={MARKETING_CTA_LABELS.DOWNLOAD_IOS}
                 feature={MARKETING_FEATURES.DOWNLOAD_IOS}
                 icon={<Smartphone aria-hidden className="h-4 w-4 shrink-0 text-[color:var(--color-cream-faint)] transition-colors group-hover:text-[color:var(--color-cream)]" />}

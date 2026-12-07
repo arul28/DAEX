@@ -281,12 +281,15 @@ const eventNode = (event, customName, options = {}) => ({
   ...(options.mathHogql ? { math_hogql: options.mathHogql } : {}),
 });
 
-/** Every button that starts a download: the Mac/Windows dialog openers, the dialog's own buttons, and iPhone. */
-// Buttons that start a download (or open TestFlight). download_for_mac,
-// download_for_windows and download_for_linux only open the install dialog,
-// so they are left out.
+/**
+ * Buttons that start a download: the install dialog's own buttons, and the two
+ * store buttons on `/ios` (the App Store, DAEX Beta on TestFlight).
+ * download_for_mac, download_for_windows and download_for_linux only open the
+ * install dialog, and download_for_ios only opens `/ios`, so they are left out.
+ * Before the `/ios` page (December 2026), download_for_ios opened TestFlight.
+ */
 const DOWNLOAD_CTA_LABELS = Object.freeze([
-  "download_for_ios", "download_mac_arm64", "download_mac_x64", "download_windows_x64",
+  "download_ios_app_store", "join_ios_beta", "download_mac_arm64", "download_mac_x64", "download_windows_x64",
   "download_linux_x64_deb", "download_linux_arm64_deb",
   "download_linux_x64_appimage", "download_linux_arm64_appimage",
 ]);
@@ -867,7 +870,7 @@ export const dashboardSpec = Object.freeze({
         insight(
           "homepage-get-started-funnel",
           "Homepage to download funnel",
-          "Public-site visit → homepage view → a button that starts a download, opens TestFlight or opens the web app, within seven days. Marketing identities never enter product-retention metrics.",
+          "Public-site visit → homepage view → a button that starts a download, opens the App Store or TestFlight, or opens the web app, within seven days. Marketing identities never enter product-retention metrics.",
           funnel({
             series: [
               eventNode(EVENTS.MARKETING_APP_OPENED, "Visited the site", { properties: [NOT_LINK_PAGE] }),
@@ -928,7 +931,7 @@ export const dashboardSpec = Object.freeze({
         insight(
           "download-clicks-by-referrer",
           "Download clickers by referring site",
-          "Unique visitors pressing a button that starts a download or opens TestFlight each week, by the site that sent their visit ($direct when none). Installs cannot be tied to one visit, so compare these per source with the installs card below.",
+          "Unique visitors pressing a button that starts a download or opens the App Store or TestFlight each week, by the site that sent their visit ($direct when none). Installs cannot be tied to one visit, so compare these per source with the installs card below.",
           trends({
             series: [eventNode(EVENTS.MARKETING_CTA_CLICKED, "Download clickers", {
               math: "dau",
@@ -941,7 +944,7 @@ export const dashboardSpec = Object.freeze({
         insight(
           "download-clicks-by-campaign",
           "Download clickers by campaign source",
-          "Unique visitors pressing a button that starts a download or opens TestFlight each week, by the utm_source of the link they arrived on. Untagged visits show as none.",
+          "Unique visitors pressing a button that starts a download or opens the App Store or TestFlight each week, by the utm_source of the link they arrived on. Untagged visits show as none.",
           trends({
             series: [eventNode(EVENTS.MARKETING_CTA_CLICKED, "Download clickers", {
               math: "dau",

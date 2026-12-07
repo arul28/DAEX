@@ -40,12 +40,9 @@ struct ClientMinimum: Equatable {
     var betaAppBuild: Int?
   }
 
-  /// Where an install gets its update. Both installs of the DAEX app
-  /// (`com.ade.ios`, from the App Store or from its old TestFlight link) go to
-  /// the App Store; DAEX Beta goes to its TestFlight link. The answer's
-  /// `testFlight` link is for builds older than this one, so it is not read.
   struct Links: Equatable {
     var appStore: URL
+    var testFlight: URL
     var betaAppTestFlight: URL
   }
 
@@ -56,6 +53,7 @@ struct ClientMinimum: Equatable {
   /// `CLIENT_MINIMUM_LINKS`, for an answer that leaves a link out.
   static let defaultLinks = Links(
     appStore: URL(string: "https://apps.apple.com/app/id6762759870")!,
+    testFlight: URL(string: "https://testflight.apple.com/join/ZSdJGKPy")!,
     betaAppTestFlight: URL(string: "https://testflight.apple.com/join/SsxDjqbF")!
   )
 
@@ -96,6 +94,7 @@ struct ClientMinimum: Equatable {
     )
     self.links = Links(
       appStore: link("appStore", Self.defaultLinks.appStore),
+      testFlight: link("testFlight", Self.defaultLinks.testFlight),
       betaAppTestFlight: link("betaAppTestFlight", Self.defaultLinks.betaAppTestFlight)
     )
   }
@@ -201,7 +200,7 @@ struct PhoneUpdateRequirement: Equatable {
   let requiredLabel: String
   let updateURL: URL
 
-  var buttonTitle: String { source == .betaApp ? "Update in TestFlight" : "Update in the App Store" }
+  var buttonTitle: String { source == .appStore ? "Update in the App Store" : "Update in TestFlight" }
 }
 
 /// Nil unless this install is below its minimum and an update that meets it
@@ -235,7 +234,7 @@ func phoneUpdateRequirement(
       source: source,
       currentLabel: "Build \(current)",
       requiredLabel: "Build \(required)",
-      updateURL: source == .testFlight ? minimum.links.appStore : minimum.links.betaAppTestFlight
+      updateURL: source == .testFlight ? minimum.links.testFlight : minimum.links.betaAppTestFlight
     )
   }
 }
