@@ -22,6 +22,8 @@ interface ChatProposedPlanCardProps {
   onImplementInNewChat?: () => void;
   planHandoffResponding?: boolean;
   planHandoffError?: string | null;
+  /** The decision that failed on a previous optimistic close, so Retry repeats it. */
+  failedPlanAction?: "accept" | "decline" | "new_chat" | null;
 }
 
 /* ── Component ── */
@@ -39,6 +41,7 @@ const ChatProposedPlanCard = React.memo(function ChatProposedPlanCard({
   onImplementInNewChat,
   planHandoffResponding = false,
   planHandoffError = null,
+  failedPlanAction = null,
 }: ChatProposedPlanCardProps) {
   const { copy, copied } = useCopyToClipboard();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -204,11 +207,17 @@ const ChatProposedPlanCard = React.memo(function ChatProposedPlanCard({
           model={{
             id: "plan-handoff-error",
             tone: "error",
-            title: "Couldn’t start implementation in a new chat",
+            title: failedPlanAction === "accept" || failedPlanAction === "decline"
+              ? "Couldn’t send your plan decision"
+              : "Couldn’t start implementation in a new chat",
             error: planHandoffError,
-            actions: onImplementInNewChat
-              ? [{ label: "Retry", onClick: implementInNewChat, disabled, busy: planHandoffResponding }]
-              : [],
+            actions: failedPlanAction === "accept"
+              ? [{ label: "Retry", onClick: onApprove, disabled }]
+              : failedPlanAction === "decline"
+                ? [{ label: "Retry", onClick: onReject, disabled }]
+                : onImplementInNewChat
+                  ? [{ label: "Retry", onClick: implementInNewChat, disabled, busy: planHandoffResponding }]
+                  : [],
           }}
         />
       ) : null}

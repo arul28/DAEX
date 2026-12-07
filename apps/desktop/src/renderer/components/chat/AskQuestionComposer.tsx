@@ -19,7 +19,12 @@ import { CtoAvatar } from "../cto/avatar/CtoAvatar";
 import { useCtoLook } from "../cto/ctoLook";
 import { ProviderLogo } from "../shared/ProviderLogos";
 import { cn } from "../ui/cn";
+import { Banner } from "../ui/notice";
 import { useChatPaneScope } from "./agentChatApi";
+import {
+  hydrateAskQuestionDraft,
+  type PendingInputSubmittedDraft,
+} from "./closingPendingInputs";
 import { QuestionOptionPreview } from "./questionOptionPreview";
 import { ADE_CLOUD_APPROVAL_METADATA_KEY } from "../../../shared/adeCloud";
 import { navigateToAppTarget } from "../../lib/openExternal";
@@ -227,6 +232,8 @@ function OptionRow({
 export function AskQuestionComposer({
   request,
   responding = false,
+  error = null,
+  restoredDraft = null,
   onSubmit,
   onDecline,
   renderAnswerEditor,
@@ -240,6 +247,10 @@ export function AskQuestionComposer({
 }: {
   request: PendingInputRequest;
   responding?: boolean;
+  /** Inline retry error when a previous submission (or optimistic close) failed. */
+  error?: string | null;
+  /** Previously submitted draft to pre-fill when an optimistic close fails and reopens the card. */
+  restoredDraft?: PendingInputSubmittedDraft | null;
   /** Answering disables or removes the focused control; this returns focus to the composer. */
   onFocusLost?: () => void;
   onSubmit: (answers: Record<string, string | string[]>) => void;
@@ -292,9 +303,13 @@ export function AskQuestionComposer({
   const questions = request.questions;
   const scoutLook = useCtoLook();
   const scoutName = useChatPaneScope()?.scoutName;
-  const [page, setPage] = useState(0);
-  const [picksById, setPicks] = useState<Record<string, string[]>>({});
-  const [notesById, setNotes] = useState<Record<string, string>>({});
+  const initialHydrated = useMemo(
+    () => hydrateAskQuestionDraft(request, restoredDraft?.answers),
+    [request, restoredDraft?.answers],
+  );
+  const [page, setPage] = useState(() => initialHydrated.initialPage);
+  const [picksById, setPicks] = useState<Record<string, string[]>>(() => initialHydrated.picksById);
+  const [notesById, setNotes] = useState<Record<string, string>>(() => initialHydrated.notesById);
   const [openPreview, setOpenPreview] = useState<string | null>(null);
   const [comparing, setComparing] = useState(false);
   const [folded, setFolded] = useState(false);
@@ -322,6 +337,19 @@ export function AskQuestionComposer({
     [richAnswerAvailable],
   );
   const richAnswerActive = isRichQuestion(question);
+  // When an optimistic close fails and reopens this card, hand the active
+  // page's restored note back into the host's rich editor once (without
+  // clobbering anything the user already started typing).
+  const restoredRichDraftRef = useRef<PendingInputSubmittedDraft | null>(null);
+  useEffect(() => {
+    if (!restoredDraft || restoredRichDraftRef.current === restoredDraft) return;
+    restoredRichDraftRef.current = restoredDraft;
+    if (!question || !richAnswerActive || !onAnswerValueChange) return;
+    const restoredNote = ownQuestionValue(initialHydrated.notesById, question.id) ?? "";
+    if (restoredNote && !(answerValue ?? "")) {
+      onAnswerValueChange(restoredNote);
+    }
+  }, [answerValue, initialHydrated.notesById, onAnswerValueChange, question, restoredDraft, richAnswerActive]);
   const note = question
     ? (richAnswerActive ? answerValue ?? "" : ownQuestionValue(notesById, question.id) ?? "")
     : "";
@@ -658,7 +686,24 @@ export function AskQuestionComposer({
       ) : null}
 
       {answerButtons ? (
-        <div className="flex items-center justify-between gap-2 px-3.5 pb-3 pt-1">
+        <>
+          {error ? (
+            <div className="px-3.5 pb-2.5" data-testid="ask-question-error">
+              <Banner
+                layout="inline"
+                model={{
+                  id: "ask-question-submit-error",
+                  tone: "error",
+                  title: "Couldn’t send your answer",
+                  error,
+                  actions: restoredDraft?.answers
+                    ? [{ label: "Retry", onClick: () => onSubmit(restoredDraft.answers!), disabled: responding }]
+                    : [],
+                }}
+              />
+            </div>
+          ) : null}
+          <div className="flex items-center justify-between gap-2 px-3.5 pb-3 pt-1">
           {request.providerMetadata?.[ADE_CLOUD_APPROVAL_METADATA_KEY] === true ? (
             <button
               type="button"
@@ -688,7 +733,8 @@ export function AskQuestionComposer({
             </button>
           ))}
           </div>
-        </div>
+          </div>
+        </>
       ) : (
         <>
           <div className={cn("border-t", HAIRLINE)}>
@@ -861,6 +907,25 @@ export function AskQuestionComposer({
               </div>
             ) : null}
           </div>
+
+          {error ? (
+            <div className={cn("border-t px-3 py-2.5", HAIRLINE)} data-testid="ask-question-error">
+              <Banner
+                layout="inline"
+                model={{
+                  id: "ask-question-submit-error",
+                  tone: "error",
+                  title: "Couldn’t send your answer",
+                  error,
+                  actions: loneTypedReply
+                    ? [{ label: "Retry", onClick: submitLoneReply, disabled: responding }]
+                    : canSend
+                      ? [{ label: "Retry", onClick: submit, disabled: responding }]
+                      : [],
+                }}
+              />
+            </div>
+          ) : null}
 
           <div className={cn("flex items-center gap-2.5 border-t px-3 py-2.5", HAIRLINE)}>
             <button
