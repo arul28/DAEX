@@ -677,6 +677,10 @@ struct WorkAgentCardStrip: View {
   var prose: String? = nil
   /// The subagent that raised the card, named in the header.
   var subagentName: String? = nil
+  /// The whole request as the host sent it (where a command runs, the extra
+  /// access it asks for, its full text). The card shows a short form; this
+  /// stays one tap away under Details.
+  var requestDetail: String? = nil
   let busy: Bool
   var fallbackProvider: String? = nil
   let onDecision: @MainActor (AgentChatApprovalDecision) async -> Void
@@ -684,6 +688,7 @@ struct WorkAgentCardStrip: View {
   @Environment(\.openURL) private var openURL
   @Environment(\.colorScheme) private var colorScheme
   @State private var opened = false
+  @State private var detailsShown = false
   @State private var tapped: String? = nil
   @State private var status: String? = nil
 
@@ -884,6 +889,18 @@ struct WorkAgentCardStrip: View {
     }
     HStack(spacing: 8) {
       quietButton(WorkAgentCardLabels.deny, id: "decline") { answer("decline", .decline) }
+      if let requestDetail, !requestDetail.isEmpty {
+        Button("Details") { detailsShown = true }
+          .font(.caption.weight(.medium))
+          .foregroundStyle(ADEColor.textSecondary)
+          .buttonStyle(.plain)
+          .accessibilityHint("Shows the whole request: where it runs and what it asks for.")
+          .sheet(isPresented: $detailsShown) {
+            WorkAgentCardDetailSheet(headline: card.headline, detail: requestDetail)
+              .presentationDetents([.medium, .large])
+              .presentationDragIndicator(.visible)
+          }
+      }
       Spacer(minLength: 0)
       if let label = card.allowForChatLabel {
         secondaryButton(label, id: "accept_for_session") { answer("accept_for_session", .acceptForSession) }
@@ -965,5 +982,43 @@ struct WorkAgentCardStrip: View {
     }
     .buttonStyle(.plain)
     .disabled(locked)
+  }
+}
+
+/// The whole request behind an agent card, masked, with every character a
+/// screen would not draw named (`WorkApprovalTextView`). Read only: the answer
+/// stays on the card, so this sheet never offers a choice the card does not.
+private struct WorkAgentCardDetailSheet: View {
+  let headline: String
+  let detail: String
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    NavigationStack {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 8) {
+          WorkOutputBlockHeader(title: "Request detail", copyText: workRedactCommandLine(detail))
+          WorkApprovalTextView(text: workRedactCommandLine(detail), font: .system(.caption, design: .monospaced))
+            .padding(10)
+            .background(ADEColor.recessedBackground.opacity(0.9), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .padding(20)
+      }
+      .background(workChatCanvasBackground.ignoresSafeArea())
+      .navigationTitle(headline)
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .topBarLeading) {
+          Button {
+            dismiss()
+          } label: {
+            Image(systemName: "xmark")
+              .font(.system(size: 13, weight: .semibold))
+              .foregroundStyle(ADEColor.textSecondary)
+          }
+          .accessibilityLabel("Close details")
+        }
+      }
+    }
   }
 }

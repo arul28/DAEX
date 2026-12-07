@@ -1278,6 +1278,7 @@ extension WorkChatSessionView {
           card: card,
           prose: model.description,
           subagentName: timelineSnapshot.pendingInputQueue.subagentByItemId[model.id]?.name,
+          requestDetail: model.detail,
           busy: actionInFlight || !pendingInputAnswerable,
           fallbackProvider: chatSummaryContext.provider,
           onDecision: { decision in
