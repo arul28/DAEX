@@ -369,6 +369,14 @@ Over sync, only the person's own phone or browser (the host's pairing record,
 a chat a scout, watch or stop a scout's screen and send any `bots.call`. Any
 other paired peer only reads and asks, on both sync ingresses.
 
+A card only the person may answer (an MCP app's tool call, a secret, DAEX
+Cloud and MCP server approvals; `isUserOnlyConsentCard`) is answered over
+`bots.call` by the person's own client only (`nonUserConsentCardBlockReason`):
+the desktop's local or paired connection, or the person's own phone or browser.
+Agents get `user_only`. A home older than 1.2.139-beta.14 refused the person
+too; the desktop, web (`botCallRouter.ts`) and iPhone (`SyncService+Bots.swift`)
+turn that refusal into "update DAEX on that computer".
+
 Reading a resting DAEX Cloud scout never wakes it: screens read the account
 copy and the saved chat. Only doing (a send, an ask, a run) wakes it.
 

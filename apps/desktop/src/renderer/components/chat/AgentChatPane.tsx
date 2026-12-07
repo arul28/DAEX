@@ -8124,19 +8124,25 @@ export function AgentChatPane({
    * stale: a summary that moves with no new event still repaints the card.
    * Cheap because it walks summaries, never the transcript.
    */
-  const closingInputs = useSyncExternalStore(subscribeClosingPendingInputs, peekClosingPendingInputs, peekClosingPendingInputs);
-  const resolvedPendingInputsBySession = useMemo(() => {
-    const resolved: Record<string, DerivedPendingInput[]> = {};
+  const openPendingInputsBySession = useMemo(() => {
+    const open: Record<string, DerivedPendingInput[]> = {};
     for (const [sessionId, entries] of Object.entries(pendingInputsBySession)) {
       const summary = sessions.find((entry) => entry.sessionId === sessionId)
         ?? (initialSessionSummary?.sessionId === sessionId ? initialSessionSummary : null);
-      const open = resolvePendingInputs(entries, summary);
-      resolved[sessionId] = closingInputs.size
-        ? open.filter((entry) => !isPendingInputClosing(closingInputs, sessionId, entry.itemId))
-        : open;
+      open[sessionId] = resolvePendingInputs(entries, summary);
+    }
+    return open;
+  }, [pendingInputsBySession, sessions, initialSessionSummary]);
+  // What the chat shows: without the cards whose answer is on its way.
+  const closingInputs = useSyncExternalStore(subscribeClosingPendingInputs, peekClosingPendingInputs, peekClosingPendingInputs);
+  const resolvedPendingInputsBySession = useMemo(() => {
+    if (!closingInputs.size) return openPendingInputsBySession;
+    const resolved: Record<string, DerivedPendingInput[]> = {};
+    for (const [sessionId, open] of Object.entries(openPendingInputsBySession)) {
+      resolved[sessionId] = open.filter((entry) => !isPendingInputClosing(closingInputs, sessionId, entry.itemId));
     }
     return resolved;
-  }, [pendingInputsBySession, sessions, initialSessionSummary, closingInputs]);
+  }, [openPendingInputsBySession, closingInputs]);
 
   // Rows in the subagents panel whose subagent has a card open in this chat.
   const waitingSubagentKeys = useMemo(() => {
@@ -18344,8 +18350,29 @@ export function AgentChatPane({
     });
   }, [isBoundScopePane, preferencesReady, laneId, modelId, selectedSessionId, lockSessionId, initialSessionId, forceDraft, createSession]);
 
-  /** The banner text a failed card answer raised, so its successful retry can clear it. */
-  const approvalErrorRef = useRef<string | null>(null);
+  /**
+   * The banner a failed card answer raised, and the card it is about: a
+   * successful retry clears it, and so does that card closing (answered in
+   * another window, timed out, or cancelled), since nothing waits on it then.
+   */
+  const approvalErrorRef = useRef<{ message: string; sessionId: string; itemId: string } | null>(null);
+  // Open on the host, so a card whose answer is on its way (shown closed for
+  // the moment) still counts: its failure is reported.
+  const openPendingInputsRef = useRef(openPendingInputsBySession);
+  openPendingInputsRef.current = openPendingInputsBySession;
+  const cardIsOpen = useCallback((sessionId: string, itemId: string): boolean =>
+    (openPendingInputsRef.current[sessionId] ?? []).some((entry) => entry.itemId === itemId), []);
+  /** Shows a failed answer's banner, tied to its card. */
+  const raiseCardError = useCallback((message: string, sessionId: string, itemId: string) => {
+    approvalErrorRef.current = { message, sessionId, itemId };
+    setError(message);
+  }, []);
+  useEffect(() => {
+    const stale = approvalErrorRef.current;
+    if (!stale || cardIsOpen(stale.sessionId, stale.itemId)) return;
+    approvalErrorRef.current = null;
+    setError((current) => (current === stale.message ? null : current));
+  }, [cardIsOpen, openPendingInputsBySession]);
   const [inlineApprovalError, setInlineApprovalError] = useState<{ sessionId: string; itemId: string; message: string } | null>(null);
   const approvalActionsInFlightRef = useRef(new Map<string, "new_chat" | null>());
   /** The card whose "Implement in a new chat" is still starting; drives its spinner. */
@@ -18420,6 +18447,7 @@ export function AgentChatPane({
       closePendingInputWhile(selectedSessionId, itemId, new Promise((resolve) => { reportClosed = resolve; }));
     }
     let answered = false;
+    let hostTookAnswer = false;
     try {
       touchSession(selectedSessionId);
       setRespondingApprovalIds((prev) => new Set(prev).add(itemId));
@@ -18431,6 +18459,7 @@ export function AgentChatPane({
         ...(answers ? { answers } : {}),
         ...(planAction ? { planAction } : {}),
       }, chatPin)));
+      hostTookAnswer = true;
       const implementationSessionId = typeof result?.implementationSessionId === "string"
         ? result.implementationSessionId.trim()
         : null;
@@ -18445,7 +18474,7 @@ export function AgentChatPane({
       // A retry that went through clears the banner its own failure raised.
       const staleApprovalError = approvalErrorRef.current;
       approvalErrorRef.current = null;
-      if (staleApprovalError) setError((current) => (current === staleApprovalError ? null : current));
+      if (staleApprovalError) setError((current) => (current === staleApprovalError.message ? null : current));
       if (planAction && implementationSessionId && sourcePin) {
         void completePlanHandoff(
           implementationSessionId,
@@ -18456,14 +18485,17 @@ export function AgentChatPane({
         ).catch((error: unknown) => console.warn("Could not open the implementation chat", error));
       }
     } catch (approvalError) {
+      // The card closed while the answer was on its way (it timed out, or was
+      // answered elsewhere): nothing waits on this answer any more, so the
+      // card shows as closed and there is nothing to report.
+      if (!hostTookAnswer && !cardIsOpen(selectedSessionId, itemId)) return false;
       const message = plainErrorText(approvalError, `${BRAND.NAME} couldn't send your answer.`);
       if (options?.inlineError) {
         // The card shows it itself, beside the fields the person retries.
         setInlineApprovalError({ sessionId: selectedSessionId, itemId, message });
         return false;
       }
-      approvalErrorRef.current = message;
-      setError(message);
+      raiseCardError(message, selectedSessionId, itemId);
       return false;
     } finally {
       reportClosed(answered);
@@ -18475,7 +18507,7 @@ export function AgentChatPane({
     }
     if (!planAction) await refreshSessions().catch(() => {});
     return true;
-  }, [chatScopeLaneId, completePlanHandoff, refreshSessions, selectedSessionId, touchSession]);
+  }, [cardIsOpen, chatScopeLaneId, completePlanHandoff, raiseCardError, refreshSessions, selectedSessionId, touchSession]);
 
   /**
    * Throw a dismissible card away.
@@ -18503,10 +18535,12 @@ export function AgentChatPane({
       return true;
     } catch (dismissError) {
       setRespondingApprovalIds((prev) => { const next = new Set(prev); next.delete(itemId); return next; });
-      setError(plainErrorText(dismissError, `${BRAND.NAME} couldn't dismiss that request.`));
+      // Already closed: the dismiss had nothing left to do.
+      if (!cardIsOpen(selectedSessionId, itemId)) return false;
+      raiseCardError(plainErrorText(dismissError, `${BRAND.NAME} couldn't dismiss that request.`), selectedSessionId, itemId);
       return false;
     }
-  }, [refreshSessions, selectedSessionId, touchSession]);
+  }, [cardIsOpen, raiseCardError, refreshSessions, selectedSessionId, touchSession]);
 
   /**
    * After a move the work lives on the other machine, so a message typed here

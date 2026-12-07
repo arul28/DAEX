@@ -1134,7 +1134,21 @@ extension SyncService {
     return try JSONDecoder().decode(T.self, from: data)
   }
 
+  /// A card answer the scout's home refused as "only the user can answer it".
+  /// Every call from this phone is the person's own, and a current home lets
+  /// the person answer those cards; a home that refuses predates that, so the
+  /// agent-facing words would be wrong here (desktop `botCallRouter.ts`).
+  private static let userOnlyCardRefusal = "so only the user can answer it"
+
   private func sendBotsCall(_ payload: [String: Any], fleetKey: String, timeoutNanoseconds: UInt64?) async throws -> Any {
+    do {
+      return try await sendBotsCallUnmapped(payload, fleetKey: fleetKey, timeoutNanoseconds: timeoutNanoseconds)
+    } catch let error where error.localizedDescription.contains(Self.userOnlyCardRefusal) {
+      throw BotRegistryRefusal(message: "\(Brand.name) on that computer is too old to take your answer to this card. Update it, then answer again.")
+    }
+  }
+
+  private func sendBotsCallUnmapped(_ payload: [String: Any], fleetKey: String, timeoutNanoseconds: UInt64?) async throws -> Any {
     if fleetKey == focusedMachineKey {
       return try await sendCommand(
         action: "bots.call",

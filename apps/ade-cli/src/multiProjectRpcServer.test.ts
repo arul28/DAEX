@@ -1661,6 +1661,11 @@ describe("calls from another machine's agents", () => {
       dispose: vi.fn(async () => undefined),
     };
     const machineAccountDomains = vi.fn(async () => ({ cloud: { access, wake } }));
+    // A scout chat's card answer: the caller the scouts host sees decides
+    // whether a user-only consent card may be answered.
+    const botsCall = vi.fn(async (_params: unknown, _caller: unknown) => ({ ok: true }));
+    const bots = { call: botsCall, list: vi.fn(() => ({ bots: [] })), subscribe: vi.fn(() => () => {}) };
+    const cardAnswer = { botId: "bot_scout", method: "chat.respondToInput", args: { itemId: "item-1", decision: "accept" } };
     const previousRole = process.env.ADE_DEFAULT_ROLE;
     process.env.ADE_DEFAULT_ROLE = "cto";
     try {
@@ -1670,6 +1675,7 @@ describe("calls from another machine's agents", () => {
           projectRegistry: registry,
           machineAccountDomains,
           personalChatScope,
+          bots: bots as never,
           ...(runtimeProfile ? { runtimeProfile } : {}),
         });
         await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: init });
@@ -1706,6 +1712,8 @@ describe("calls from another machine's agents", () => {
         params: { action: "respondToInput", args: { itemId: "item-1" } },
       });
       expect(personalCall).toHaveBeenLastCalledWith("respondToInput", { itemId: "item-1" });
+      await agent({ jsonrpc: "2.0", id: 5, method: "bots.call", params: cardAnswer });
+      expect(botsCall).toHaveBeenLastCalledWith(cardAnswer, expect.objectContaining({ userClient: false }));
       agent.dispose();
 
       const desktop = await connect({
@@ -1729,6 +1737,9 @@ describe("calls from another machine's agents", () => {
         params: { action: "respondToInput", args: { itemId: "item-1" } },
       });
       expect(personalCall).toHaveBeenLastCalledWith("respondToInput", { itemId: "item-1" }, { userClient: true });
+      // The person clicking a scout chat's card in the desktop is the user.
+      await desktop({ jsonrpc: "2.0", id: 4, method: "bots.call", params: cardAnswer });
+      expect(botsCall).toHaveBeenLastCalledWith(cardAnswer, { role: "cto", userClient: true, remoteBrain: false });
       desktop.dispose();
 
       const embedded = await connect({
