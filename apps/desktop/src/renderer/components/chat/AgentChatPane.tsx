@@ -304,6 +304,7 @@ import {
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { ChatMachineWakeBanner, ChatMachineWakeProvider } from "./useChatMachineWake";
 import { ChatSlowLinkChip } from "./ChatSlowLinkChip";
+import { ChatBackgroundSetupChip } from "./ChatBackgroundSetupChip";
 import { useGoTo } from "../onboarding/spotlight/useGoTo";
 import { settingsCardSelector, showSpotlight } from "../onboarding/spotlight/spotlight";
 import { noteFastModeAllowedFromHost, useFastModeEnabled } from "../../lib/fastModePolicy";
@@ -25442,6 +25443,7 @@ export function AgentChatPane({
         {lifecyclePill}
         {usageLimitChip}
         <ChatSlowLinkChip />
+        <ChatBackgroundSetupChip sessionId={composerSessionId} />
         <LaneBranchComposerChip laneId={composerDriftLaneId} />
         {compactFirstChip}
         {mcpRefreshChip}

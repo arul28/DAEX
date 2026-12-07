@@ -32,6 +32,7 @@ import type {
   LaneDependencyInstallConfig,
   LaneMountPointConfig,
   LaneSetupScriptConfig,
+  LaneSetupStep,
 } from "../../../shared/types";
 import { useSettingsMachineScope } from "./SettingsMachineScope";
 import { AccountSettingNotices } from "./AccountSettingNotices";
@@ -154,10 +155,54 @@ type SetupScriptForm = Record<LaneSetupCommandsKey | LaneSetupScriptPathKey, str
    * inherits them.
    */
   noCommands: Partial<Record<LaneSetupCommandsKey, boolean>>;
+  /** Structured steps; when any exist they replace the flat command lists. */
+  steps: SetupStepForm[];
 };
 
+/**
+ * One structured step in the editor. Only the any-OS commands are edited here;
+ * a step's per-OS lists (written by an agent or in local.yaml) are kept as
+ * they are, so a Windows-only step saved on a Mac still reaches Windows.
+ */
+type SetupStepForm = {
+  key: string;
+  original: LaneSetupStep;
+  label: string;
+  commands: string;
+  background: boolean;
+  group: string;
+};
+
+function setupStepFormFrom(step: LaneSetupStep): SetupStepForm {
+  return {
+    key: generateId(),
+    original: step,
+    label: step.label ?? "",
+    commands: (step.commands ?? []).join("\n"),
+    background: step.phase === "background",
+    group: step.group ?? "",
+  };
+}
+
+function setupStepFromForm(form: SetupStepForm): LaneSetupStep | null {
+  const commands = parseLines(form.commands);
+  const step: LaneSetupStep = compact({
+    ...form.original,
+    label: form.label.trim() || undefined,
+    commands: commands.length > 0 ? commands : undefined,
+    phase: form.background ? "background" as const : undefined,
+    group: form.group.trim() || undefined,
+  });
+  const hasCommands = LANE_SETUP_PLATFORM_FIELDS.some((field) => (step[field.commandsKey] ?? []).length > 0);
+  return hasCommands ? step : null;
+}
+
 function setupScriptFormFrom(script: LaneSetupScriptConfig | undefined): SetupScriptForm {
-  const form = { injectPrimaryPath: script?.injectPrimaryPath ?? false, noCommands: {} } as SetupScriptForm;
+  const form = {
+    injectPrimaryPath: script?.injectPrimaryPath ?? false,
+    noCommands: {},
+    steps: (script?.steps ?? []).map(setupStepFormFrom),
+  } as unknown as SetupScriptForm;
   for (const field of LANE_SETUP_PLATFORM_FIELDS) {
     form[field.commandsKey] = script?.[field.commandsKey]?.join("\n") ?? "";
     form[field.scriptKey] = script?.[field.scriptKey] ?? "";
@@ -187,6 +232,8 @@ function setupScriptFromForm(form: SetupScriptForm): LaneSetupScriptConfig | und
     if (scriptPath) script[field.scriptKey] = scriptPath;
   }
   if (form.injectPrimaryPath) script.injectPrimaryPath = true;
+  const steps = form.steps.map(setupStepFromForm).filter((step): step is LaneSetupStep => step != null);
+  if (steps.length > 0) script.steps = steps;
   return laneSetupScriptIsConfigured(script) ? script : undefined;
 }
 
@@ -559,6 +606,14 @@ function SetupScriptPreview({ script }: { script: LaneSetupScriptConfig }) {
     const scriptPath = script[field.scriptKey];
     if (scriptPath) lines.push(labelled(field.label, scriptPath));
   }
+  if (script.steps?.length) {
+    // Steps replace the flat lists, so they are what the preview names.
+    lines.splice(0, lines.length, ...script.steps.map((step) => {
+      const name = step.label || (step.commands ?? step.unixCommands ?? step.macosCommands ?? step.linuxCommands ?? step.windowsCommands ?? [])[0] || "step";
+      const tags = [step.phase === "background" ? "background" : null, step.group ? `group ${step.group}` : null].filter(Boolean);
+      return tags.length ? `${name} (${tags.join(", ")})` : name;
+    }));
+  }
   return (
     <>
       <dt>Setup script</dt>
@@ -924,6 +979,8 @@ function SetupScriptFields({
           />
         </div>
 
+        <SetupStepsFields steps={value.steps} onChange={(steps) => onChange({ steps })} />
+
         {macosTool ? (
           <div style={{ ...hintStyle, marginTop: 0, color: COLORS.warning }}>
             <code style={codeStyle}>{macosTool}</code> only exists on macOS, and these commands also run on Linux,
@@ -977,6 +1034,82 @@ function SetupScriptFields({
         </SettingsDisclosure>
       </div>
     </Field>
+  );
+}
+
+/**
+ * Structured setup steps: each its own commands, run in the background (the
+ * agent starts without waiting) or not, and an optional parallel group.
+ */
+function SetupStepsFields({ steps, onChange }: { steps: SetupStepForm[]; onChange: (steps: SetupStepForm[]) => void }) {
+  const patch = (index: number, next: Partial<SetupStepForm>) => onChange(updateAt(steps, index, next));
+  const otherPlatforms = (step: LaneSetupStep): string[] => LANE_SETUP_PLATFORM_FIELDS
+    .filter((field) => field.key !== "shared" && Array.isArray(step[field.commandsKey]))
+    .map((field) => field.label ?? field.key);
+  return (
+    <SettingsDisclosure summary={steps.length > 0 ? `Steps (${steps.length})` : "Steps"} defaultOpen={steps.length > 0}>
+      <div style={{ ...hintStyle, marginTop: 0 }}>
+        Split setup into steps. Steps replace the commands above (a script file still runs last). Blocking
+        steps run first; background steps run after them while the agent already reads and edits code, and
+        builds or tests wait with <code style={codeStyle}>daex lanes setup wait</code>. Steps next to each
+        other with the same group run at the same time: good for separate package installs, not for copying
+        big folders on one disk.
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        {steps.map((step, index) => {
+          const platforms = otherPlatforms(step.original);
+          return (
+            <div
+              key={step.key}
+              data-testid="lane-template-step"
+              style={{ border: `1px solid ${COLORS.borderMuted}`, borderRadius: 8, padding: "8px 10px", background: COLORS.recessedBg }}
+            >
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <SettingsTextField
+                  value={step.label}
+                  onChange={(next) => patch(index, { label: next })}
+                  placeholder={`Step ${index + 1} name (optional)`}
+                  style={{ flex: 1 }}
+                />
+                <SettingsTextField
+                  value={step.group}
+                  onChange={(next) => patch(index, { group: next })}
+                  placeholder="Parallel group"
+                  mono
+                  style={{ width: 130 }}
+                />
+                <button type="button" style={removeBtn} aria-label={`Remove step ${index + 1}`} onClick={() => onChange(removeAt(steps, index))}>{"×"}</button>
+              </div>
+              <textarea
+                style={{ ...textareaStyle, minHeight: 44, marginTop: 6 }}
+                value={step.commands}
+                onChange={(e) => patch(index, { commands: e.target.value })}
+                placeholder={"npm ci --prefer-offline"}
+                rows={2}
+              />
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 6 }}>
+                <span style={{ ...hintStyle, marginTop: 0 }}>
+                  Run in background (let agent start)
+                  {platforms.length > 0 ? ` · also has ${platforms.join(", ")} commands, kept as they are` : ""}
+                </span>
+                <SettingsToggle
+                  checked={step.background}
+                  onChange={(next) => patch(index, { background: next })}
+                  label={`Run step ${index + 1} in the background`}
+                />
+              </div>
+            </div>
+          );
+        })}
+        <button
+          type="button" className="ade-modern-btn" data-size="sm"
+          style={{ alignSelf: "flex-start" }}
+          onClick={() => onChange([...steps, setupStepFormFrom({})])}
+        >
+          + Add step
+        </button>
+      </div>
+    </SettingsDisclosure>
   );
 }
 

@@ -21,6 +21,8 @@ import { SessionHoverCard, useSessionHoverCard } from "../../terminals/SessionHo
 import { LaneEmojiGlyph } from "../LaneEmojiGlyph";
 import { LaneShareMark } from "../../laneShare/LaneShareMark";
 import type { MachineChipModel } from "../../../state/laneMachineRouting";
+import { useLaneBackgroundSetup } from "../../../state/chatLaunchStore";
+import { LaneBackgroundSetupRowPill } from "../LaneBackgroundSetupPill";
 import {
   laneAgentToolType,
   laneBranchLabel,
@@ -266,8 +268,10 @@ export const LaneSidebarRow = React.memo(function LaneSidebarRow(props: LaneSide
   // The branch is context; when it only repeats the lane name it is noise.
   const showBranch = Boolean(branch) && branch !== lane.name;
   // Nothing left for line two: the row is one line rather than an empty band.
+  // Event-driven (the launch store), no polling: running or failed background setup only.
+  const backgroundSetup = useLaneBackgroundSetup(lane.id);
   const secondLineEmpty = !deleting && !creating && !showBranch && !rebaseLine
-    && !lane.linearIssue && (lane.devicesOpen ?? []).length === 0 && !noteLabel;
+    && !lane.linearIssue && (lane.devicesOpen ?? []).length === 0 && !noteLabel && !backgroundSetup;
   const lastActivityAt = laneLastActivityAt(lane, agents);
   const devicesOpen = lane.devicesOpen ?? [];
   // The lane color lives on the name only, as in the Work list.
@@ -431,6 +435,7 @@ export const LaneSidebarRow = React.memo(function LaneSidebarRow(props: LaneSide
               </span>
             ) : null}
             <span className="min-w-0 flex-1" />
+            {backgroundSetup ? <LaneBackgroundSetupRowPill setup={backgroundSetup} compact /> : null}
             {rebaseLine ? (
               <RebaseLineHint
                 lane={lane}

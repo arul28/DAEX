@@ -1,7 +1,9 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import type {
+  LaneEnvInitCommandTiming,
   LaneEnvInitConfig,
   LaneEnvInitProgress,
   LaneEnvInitStep,
@@ -13,6 +15,7 @@ import type {
   LaneCopyPathConfig,
   LaneDockerConfig,
   LaneOverlayOverrides,
+  LaneSetupStepPhase,
   LaneSummary
 } from "../../../shared/types";
 import { laneSetupScriptIsConfigured } from "../../../shared/types";
@@ -95,6 +98,7 @@ import {
   resolveSetupScriptConfig,
   unsupportedWindowsScriptPathError,
   type ResolvedSetupScript,
+  type ResolvedSetupStep,
 } from "./setupScriptConfig";
 
 /** Resolve a relative path against `root` and throw if it escapes.  Logs a warning on escape. */
@@ -141,7 +145,7 @@ function secureWriteTextFile(
   }
 }
 
-function secureCopyPath(
+async function secureCopyPath(
   sourceRoot: string,
   sourceRelative: string,
   destRoot: string,
@@ -151,13 +155,13 @@ function secureCopyPath(
   sourceLogContext: Record<string, string>,
   destLogTag: string,
   destLogContext: Record<string, string>,
-): void {
+): Promise<void> {
   const sourcePath = resolveCheckedPath(sourceRoot, sourceRelative, logger, sourceLogTag, sourceLogContext, { allowMissing: true });
   if (!fs.existsSync(sourcePath)) {
     return;
   }
   try {
-    secureCopyPathIntoRoot(destRoot, destRelative, sourcePath);
+    await secureCopyPathIntoRoot(destRoot, destRelative, sourcePath);
   } catch (error) {
     if (isPathEscapeError(error)) {
       logger.warn(destLogTag, destLogContext);
@@ -240,7 +244,101 @@ export type LaneEnvInitOptions = {
    * anything that enqueues for the same lane would deadlock.
    */
   precondition?: () => Promise<boolean>;
+  /**
+   * `await` (default): the promise settles when every step, background ones
+   * included, has run. `detach`: it settles as soon as every blocking step has
+   * run (`blockingDoneAt` set, `backgroundStatus: "running"`), while the
+   * background steps keep running inside the lane queue, so an archive, delete
+   * or abort still stops them. Only a new-lane chat launch detaches; CLI lane
+   * create, initEnv, applyTemplate and unarchive keep waiting for everything.
+   */
+  background?: "await" | "detach";
+  /** The lane template the run comes from, carried on its progress for status readers. */
+  templateId?: string | null;
+  templateName?: string | null;
 };
+
+/** How many steps of one parallel group run at once. */
+export function laneSetupGroupConcurrency(cpuCount: number = typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length): number {
+  return Math.min(4, Math.max(2, Math.floor(cpuCount / 2)));
+}
+
+/** How often a running step's last output line is published, at most. */
+const STEP_DETAIL_INTERVAL_MS = 1_000;
+const STEP_DETAIL_MAX_CHARS = 200;
+
+/** Lane ids are uuids; anything else never names a file. */
+const SAFE_LANE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+const INTERRUPTED_STEP_ERROR = "Interrupted: DAEX stopped while this step ran. Run the setup again.";
+
+/** A copy that shares nothing mutable with the live progress, for events and readers. */
+function snapshotProgress(progress: LaneEnvInitProgress): LaneEnvInitProgress {
+  return {
+    ...progress,
+    steps: progress.steps.map((step) => ({
+      ...step,
+      ...(step.commands ? { commands: step.commands.map((command) => ({ ...command })) } : {}),
+    })),
+  };
+}
+
+/** Is a process with this pid still running? A pid we may not signal still runs. */
+function processAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+/** The last non-empty output line of a chunk, without colour codes, capped. */
+function lastOutputLine(text: string): string | null {
+  const lines = text.replace(ANSI, "").split(/\r?\n|\r/);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index]!.trim();
+    if (line) return line.length > STEP_DETAIL_MAX_CHARS ? `${line.slice(0, STEP_DETAIL_MAX_CHARS - 1)}…` : line;
+  }
+  return null;
+}
+
+/** A step planned for one init run, with the work it does. */
+type PlannedInitStep = {
+  id: string;
+  kind: LaneEnvInitStepKind;
+  label: string;
+  phase: LaneSetupStepPhase;
+  group?: string;
+  run: (progress: LaneEnvInitProgress, step: LaneEnvInitStep) => Promise<string | null>;
+};
+
+/** Consecutive entries with the same group form one batch; every other entry is a batch of one. */
+export function groupBatches<T extends { group?: string }>(entries: readonly T[]): T[][] {
+  const batches: T[][] = [];
+  for (const entry of entries) {
+    const last = batches[batches.length - 1];
+    if (entry.group && last && last[0]!.group === entry.group) last.push(entry);
+    else batches.push([entry]);
+  }
+  return batches;
+}
+
+/** Run `work` over `items` with at most `limit` at once; results keep the items' order. */
+async function runWithConcurrency<T, R>(items: readonly T[], limit: number, work: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      results[index] = await work(items[index]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+  return results;
+}
 
 type SpawnResult = { exitCode: number; stdout: string; stderr: string; tail: string; stoppedBySignal?: boolean; stoppedForMemory?: SetupMemoryStop };
 
@@ -343,18 +441,101 @@ export function createLaneEnvironmentService({
     persistIncompleteInitLanes(laneIds);
   }
 
-  function makeStep(kind: LaneEnvInitStepKind, label: string): LaneEnvInitStep {
-    return { kind, label, status: "pending" };
+  /**
+   * The last progress of each lane's latest run, on disk next to the
+   * incomplete-init marker, so a restarted brain (or the other host over the
+   * same `.ade/`) can still say where a lane's setup got to: `progressMap` is
+   * memory-only. One small file per lane, written at status changes (never at
+   * output-line ticks), and removed when the lane is torn down.
+   */
+  const progressDir = path.join(adeDir, "lane-env-init-progress");
+
+  function progressFilePath(laneId: string): string | null {
+    return SAFE_LANE_ID.test(laneId) ? path.join(progressDir, `${laneId}.json`) : null;
+  }
+
+  function persistProgress(progress: LaneEnvInitProgress): void {
+    const file = progressFilePath(progress.laneId);
+    if (!file) return;
+    try {
+      fs.mkdirSync(progressDir, { recursive: true });
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, progress }), "utf8");
+      fs.renameSync(tmp, file);
+    } catch (error) {
+      logger.warn("lane_env_init.progress_write_failed", {
+        laneId: progress.laneId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  function forgetPersistedProgress(laneId: string): void {
+    const file = progressFilePath(laneId);
+    if (!file) return;
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      // Inert if it stays: a torn-down lane is never asked about again.
+    }
+  }
+
+  /**
+   * The persisted progress of a run this process is not running. A run the
+   * file says is still going, written by a process that is gone, was cut off
+   * by a restart: it reads as failed, its running step as interrupted.
+   */
+  function readPersistedProgress(laneId: string): LaneEnvInitProgress | null {
+    const file = progressFilePath(laneId);
+    if (!file || !fs.existsSync(file)) return null;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { pid?: unknown; progress?: LaneEnvInitProgress };
+      const progress = parsed?.progress;
+      if (!progress || progress.laneId !== laneId || !Array.isArray(progress.steps)) return null;
+      const live = progress.overallStatus === "running" || progress.overallStatus === "pending";
+      const writer = typeof parsed.pid === "number" ? parsed.pid : -1;
+      if (!live || (writer !== process.pid && processAlive(writer))) return progress;
+      for (const step of progress.steps) {
+        if (step.status === "running") {
+          step.status = "failed";
+          step.error = INTERRUPTED_STEP_ERROR;
+        } else if (step.status === "pending") {
+          step.status = "skipped";
+        }
+      }
+      progress.overallStatus = "failed";
+      if (progress.backgroundStatus === "running" || progress.backgroundStatus === "pending") progress.backgroundStatus = "failed";
+      return progress;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Tell every reader, and (by default) write the progress down. */
+  function publishProgress(progress: LaneEnvInitProgress, { persist = true }: { persist?: boolean } = {}): void {
+    const snapshot = snapshotProgress(progress);
+    if (persist) persistProgress(snapshot);
+    broadcastEvent({ type: "lane-env-init", progress: snapshot });
+  }
+
+  function makeStep(entry: { id: string; kind: LaneEnvInitStepKind; label: string; phase: LaneSetupStepPhase; group?: string }): LaneEnvInitStep {
+    return {
+      id: entry.id,
+      kind: entry.kind,
+      label: entry.label,
+      status: "pending",
+      ...(entry.phase === "background" ? { phase: "background" as const } : {}),
+      ...(entry.group ? { group: entry.group } : {}),
+    };
   }
 
   function updateStep(
     progress: LaneEnvInitProgress,
-    kind: LaneEnvInitStepKind,
+    step: LaneEnvInitStep,
     update: Partial<LaneEnvInitStep>
   ): void {
-    const step = progress.steps.find((s) => s.kind === kind);
-    if (step) Object.assign(step, update);
-    broadcastEvent({ type: "lane-env-init", progress: { ...progress, steps: [...progress.steps] } });
+    Object.assign(step, update);
+    publishProgress(progress);
   }
 
   function markFailed(progress: LaneEnvInitProgress, laneId: string): void {
@@ -366,7 +547,7 @@ export function createLaneEnvironmentService({
     // it — marking that incomplete would make a later unarchive re-template
     // env files and re-copy paths over whatever the user has since edited.
     if (progress.steps.some((step) => step.status === "pending")) markInitIncomplete(laneId);
-    broadcastEvent({ type: "lane-env-init", progress });
+    publishProgress(progress);
   }
 
   /**
@@ -377,37 +558,72 @@ export function createLaneEnvironmentService({
   class SetupStoppedBySignalError extends Error {}
 
   /**
-   * Run a single init step with timing, status updates, and error handling.
-   * Returns true on success, false on failure (progress already marked failed).
+   * Run a single init step with timing and status updates. Returns true on
+   * success, false on failure; the caller marks the run failed (once, after
+   * every step of a parallel group settled).
    */
   async function runStep(
     progress: LaneEnvInitProgress,
-    laneId: string,
-    kind: LaneEnvInitStepKind,
+    step: LaneEnvInitStep,
     action: () => Promise<string | null>
   ): Promise<boolean> {
     const startTime = Date.now();
-    updateStep(progress, kind, { status: "running" });
+    updateStep(progress, step, { status: "running", startedAt: new Date(startTime).toISOString() });
     try {
       const errorMessage = await action();
       if (errorMessage) {
-        updateStep(progress, kind, { status: "failed", error: setupStepError(errorMessage), durationMs: Date.now() - startTime });
-        markFailed(progress, laneId);
+        updateStep(progress, step, { status: "failed", error: setupStepError(errorMessage), durationMs: Date.now() - startTime });
         return false;
       }
-      updateStep(progress, kind, { status: "completed", durationMs: Date.now() - startTime });
+      updateStep(progress, step, { status: "completed", durationMs: Date.now() - startTime });
       return true;
     } catch (err: any) {
       const message = err?.message ?? String(err);
-      updateStep(progress, kind, {
+      updateStep(progress, step, {
         status: "failed",
         error: setupStepError(message, err?.code),
         ...(err instanceof SetupStoppedBySignalError ? { stoppedBySignal: true } : {}),
         durationMs: Date.now() - startTime
       });
-      markFailed(progress, laneId);
       return false;
+    } finally {
+      if (step.detail) {
+        delete step.detail;
+        publishProgress(progress, { persist: false });
+      }
     }
+  }
+
+  /**
+   * Run one command of a step with its own timing on the step, and the
+   * command's last output line as the step's detail (at most once a second,
+   * never written to disk).
+   */
+  async function timedCommand(
+    progress: LaneEnvInitProgress,
+    step: LaneEnvInitStep,
+    label: string,
+    run: (onLine: (line: string) => void) => Promise<SpawnResult>,
+  ): Promise<SpawnResult> {
+    const startedAt = Date.now();
+    const timing: LaneEnvInitCommandTiming = { label: commandLabel(label), status: "running", startedAt: new Date(startedAt).toISOString() };
+    step.commands = [...(step.commands ?? []), timing];
+    publishProgress(progress, { persist: false });
+    const result = await run((line) => {
+      if (step.status !== "running") return;
+      step.detail = line;
+      publishProgress(progress, { persist: false });
+    });
+    timing.durationMs = Date.now() - startedAt;
+    timing.status = result.exitCode === 0 && !result.stoppedBySignal && !result.stoppedForMemory ? "completed" : "failed";
+    logger.info("lane_env_init.command_done", {
+      laneId: progress.laneId,
+      step: step.id ?? step.kind,
+      command: timing.label,
+      exitCode: result.exitCode,
+      durationMs: timing.durationMs,
+    });
+    return result;
   }
 
   /**
@@ -420,7 +636,7 @@ export function createLaneEnvironmentService({
     cwd: string,
     env: NodeJS.ProcessEnv,
     timeoutMs: number,
-    { guardMemory = false }: { guardMemory?: boolean } = {}
+    { guardMemory = false, onLine }: { guardMemory?: boolean; onLine?: (line: string) => void } = {}
   ): Promise<SpawnResult> {
     return new Promise((resolve) => {
       const child = spawn(invocation.command, invocation.args, {
@@ -459,12 +675,41 @@ export function createLaneEnvironmentService({
         tail += chunk.toString("utf8");
         if (tail.length > OUTPUT_TAIL_CHARS * 2) tail = tail.slice(-OUTPUT_TAIL_CHARS);
       };
-      child.stdout?.on("data", (chunk: Buffer) => { stdout = append(stdout, chunk); keepTail(chunk); });
-      child.stderr?.on("data", (chunk: Buffer) => { stderr = append(stderr, chunk); keepTail(chunk); });
+      // The last line said, published at most once a second (leading and trailing).
+      let pendingLine: string | null = null;
+      let lineEmittedAt = 0;
+      let lineTimer: ReturnType<typeof setTimeout> | null = null;
+      const flushLine = () => {
+        lineTimer = null;
+        if (pendingLine == null || !onLine) return;
+        lineEmittedAt = Date.now();
+        const line = pendingLine;
+        pendingLine = null;
+        try { onLine(line); } catch { /* a status reader never fails the command */ }
+      };
+      const noteLine = (chunk: Buffer) => {
+        if (!onLine) return;
+        const line = lastOutputLine(chunk.toString("utf8"));
+        if (!line) return;
+        pendingLine = line;
+        const wait = STEP_DETAIL_INTERVAL_MS - (Date.now() - lineEmittedAt);
+        if (wait <= 0) flushLine();
+        else if (!lineTimer) {
+          lineTimer = setTimeout(flushLine, wait);
+          lineTimer.unref?.();
+        }
+      };
+      const stopLines = () => {
+        if (lineTimer) clearTimeout(lineTimer);
+        lineTimer = null;
+      };
+      child.stdout?.on("data", (chunk: Buffer) => { stdout = append(stdout, chunk); keepTail(chunk); noteLine(chunk); });
+      child.stderr?.on("data", (chunk: Buffer) => { stderr = append(stderr, chunk); keepTail(chunk); noteLine(chunk); });
       child.on("error", (error) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        stopLines();
         memoryGuard?.dispose();
         resolve({ exitCode: 1, stdout, stderr: error instanceof Error ? error.message : String(error), tail: tail.slice(-OUTPUT_TAIL_CHARS) });
       });
@@ -472,6 +717,7 @@ export function createLaneEnvironmentService({
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        stopLines();
         const finish = () => {
           memoryGuard?.dispose();
           const stoppedForMemory = memoryGuard?.stopped() ?? null;
@@ -497,7 +743,7 @@ export function createLaneEnvironmentService({
     command: string[],
     cwd: string,
     timeoutMs = 120_000,
-    options: { guardMemory?: boolean } = {}
+    options: { guardMemory?: boolean; onLine?: (line: string) => void } = {}
   ): Promise<SpawnResult> {
     const [cmd, ...args] = command;
     if (!cmd) {
@@ -577,7 +823,9 @@ export function createLaneEnvironmentService({
   // only stopped tools it did not list (uv, pod, mise, make, …).
   async function installDependencies(
     worktreePath: string,
-    deps: LaneDependencyInstallConfig[]
+    deps: LaneDependencyInstallConfig[],
+    progress: LaneEnvInitProgress,
+    step: LaneEnvInitStep,
   ): Promise<{ failures: string[] }> {
     const failures: string[] = [];
     for (const dep of deps) {
@@ -586,7 +834,8 @@ export function createLaneEnvironmentService({
         continue;
       }
       const cwd = resolveCheckedPath(worktreePath, dep.cwd ?? ".", logger, "lane_env_init.dependency_cwd_escape", { cwd: dep.cwd ?? ".", worktreePath });
-      const result = await execCommand(dep.command, cwd, LANE_ENV_COMMAND_TIMEOUT_MS, { guardMemory: true });
+      const result = await timedCommand(progress, step, dep.command.join(" "), (onLine) =>
+        execCommand(dep.command, cwd, LANE_ENV_COMMAND_TIMEOUT_MS, { guardMemory: true, onLine }));
       if (result.stoppedForMemory) {
         logger.warn("lane_env_init.dependency_stopped_for_memory", { command: commandLabel(dep.command.join(" ")), ...result.stoppedForMemory });
         failures.push(laneSetupOutOfMemoryError(result.stoppedForMemory.totalMb));
@@ -606,10 +855,10 @@ export function createLaneEnvironmentService({
     return { failures };
   }
 
-  function setupMountPoints(
+  async function setupMountPoints(
     worktreePath: string,
     mountPoints: LaneMountPointConfig[]
-  ): void {
+  ): Promise<void> {
     for (const mp of mountPoints) {
       const sourcePath = resolveCheckedPath(adeDir, mp.source, logger, "lane_env_init.mount_source_path_escape", { source: mp.source, adeDir }, { allowMissing: true });
 
@@ -619,7 +868,7 @@ export function createLaneEnvironmentService({
       }
 
       // Copy file (not symlink, to avoid cross-worktree issues)
-      secureCopyPath(
+      await secureCopyPath(
         adeDir,
         mp.source,
         worktreePath,
@@ -634,10 +883,10 @@ export function createLaneEnvironmentService({
     }
   }
 
-  function setupCopyPaths(
+  async function setupCopyPaths(
     worktreePath: string,
     copyPaths: LaneCopyPathConfig[]
-  ): void {
+  ): Promise<void> {
     for (const cp of copyPaths) {
       const sourcePath = resolveCheckedPath(projectRoot, cp.source, logger, "lane_env_init.copy_source_path_escape", { source: cp.source, projectRoot }, { allowMissing: true });
       const dest = cp.dest ?? cp.source;
@@ -647,7 +896,7 @@ export function createLaneEnvironmentService({
         continue;
       }
 
-      secureCopyPath(
+      await secureCopyPath(
         projectRoot,
         cp.source,
         worktreePath,
@@ -668,73 +917,81 @@ export function createLaneEnvironmentService({
     }
   }
 
-  /**
-   * Run the template's setup script as the final init step: each configured
-   * command in order, then the script file if one is configured. Fail-fast like
-   * every other step — the first non-zero exit returns an error excerpt.
-   *
-   * Takes the already-resolved script: the caller resolved it to decide whether
-   * to emit the step at all, and resolving twice invites the two answers to
-   * disagree.
-   */
-  async function runSetupScript(
-    worktreePath: string,
-    resolved: ResolvedSetupScript,
-    laneVars: Record<string, string>,
-    laneId: string
-  ): Promise<string | null> {
+  /** The env setup commands run in: the lane's variables, and the primary checkout's path when asked for. */
+  function setupScriptEnv(resolved: ResolvedSetupScript, laneVars: Record<string, string>): NodeJS.ProcessEnv {
     const env = laneSetupProcessEnv(laneVars);
     if (resolved.injectPrimaryPath) {
       // The primary lane's root is the project checkout ADE manages lanes from.
       env.PRIMARY_WORKTREE_PATH = projectRoot;
     }
+    return env;
+  }
 
-    const steps: { label: string; invocation: SpawnInvocation }[] = resolved.commands.map(
-      (line) => ({ label: line, invocation: resolveShellInvocation(line, env) }),
-    );
+  type SetupInvocation = { label: string; invocation: SpawnInvocation };
 
-    if (resolved.scriptPath) {
-      const unsupported = unsupportedWindowsScriptPathError(resolved.scriptPath);
-      if (unsupported) {
-        logger.warn("lane_env_init.setup_script_not_runnable_on_windows", {
-          laneId,
-          scriptPath: resolved.scriptPath,
-        });
-        return unsupported;
-      }
-      const scriptPath = resolveCheckedPath(
-        projectRoot,
-        resolved.scriptPath,
-        logger,
-        "lane_env_init.setup_script_path_escape",
-        { scriptPath: resolved.scriptPath, projectRoot },
-        { allowMissing: true },
-      );
-      if (!fs.existsSync(scriptPath)) {
-        logger.warn("lane_env_init.setup_script_missing", { laneId, scriptPath: resolved.scriptPath });
-        return `Setup script not found: ${resolved.scriptPath}`;
-      }
-      // A configured setup SCRIPT FILE is a path, not a command line, so it gets
-      // a real `SpawnInvocation` instead of being pasted into a shell string.
-      // `resolveCliSpawnInvocation` is the repo's one answer for "spawn this
-      // file": `.ps1` goes through an absolutely-resolved PowerShell
-      // (`windows-quirks.md` §3/§8) rather than a PATH-relative
-      // `powershell.exe` that a file at the lane worktree root could shadow,
-      // `.cmd`/`.bat` go through ComSpec, and POSIX keeps invoking the script
-      // path directly — which requires the script to be executable and carry a
-      // shebang.
-      steps.push({ label: scriptPath, invocation: resolveCliSpawnInvocation(scriptPath, [], env) });
+  /**
+   * The configured setup script FILE as an invocation, or the error that stops
+   * the step (not runnable on Windows, missing).
+   */
+  function setupScriptFileInvocation(
+    scriptPathConfig: string,
+    env: NodeJS.ProcessEnv,
+    laneId: string,
+  ): SetupInvocation | string {
+    const unsupported = unsupportedWindowsScriptPathError(scriptPathConfig);
+    if (unsupported) {
+      logger.warn("lane_env_init.setup_script_not_runnable_on_windows", { laneId, scriptPath: scriptPathConfig });
+      return unsupported;
     }
+    const scriptPath = resolveCheckedPath(
+      projectRoot,
+      scriptPathConfig,
+      logger,
+      "lane_env_init.setup_script_path_escape",
+      { scriptPath: scriptPathConfig, projectRoot },
+      { allowMissing: true },
+    );
+    if (!fs.existsSync(scriptPath)) {
+      logger.warn("lane_env_init.setup_script_missing", { laneId, scriptPath: scriptPathConfig });
+      return `Setup script not found: ${scriptPathConfig}`;
+    }
+    // A configured setup SCRIPT FILE is a path, not a command line, so it gets
+    // a real `SpawnInvocation` instead of being pasted into a shell string.
+    // `resolveCliSpawnInvocation` is the repo's one answer for "spawn this
+    // file": `.ps1` goes through an absolutely-resolved PowerShell
+    // (`windows-quirks.md` §3/§8) rather than a PATH-relative
+    // `powershell.exe` that a file at the lane worktree root could shadow,
+    // `.cmd`/`.bat` go through ComSpec, and POSIX keeps invoking the script
+    // path directly — which requires the script to be executable and carry a
+    // shebang.
+    return { label: scriptPath, invocation: resolveCliSpawnInvocation(scriptPath, [], env) };
+  }
 
-    for (const step of steps) {
-      const result = await runSpawn(step.invocation, worktreePath, env, SETUP_SCRIPT_TIMEOUT_MS, { guardMemory: true });
+  /**
+   * Run setup commands in order, each timed on the step. Fail-fast like every
+   * other step — the first non-zero exit returns an error excerpt. Commands in
+   * one step always run one after another (they usually depend on each other);
+   * only separate steps of one group run at the same time.
+   */
+  async function runSetupCommands(
+    progress: LaneEnvInitProgress,
+    step: LaneEnvInitStep,
+    worktreePath: string,
+    commands: SetupInvocation[],
+    env: NodeJS.ProcessEnv,
+    laneId: string,
+    timeoutMs: number,
+  ): Promise<string | null> {
+    for (const command of commands) {
+      const result = await timedCommand(progress, step, command.label, (onLine) =>
+        runSpawn(command.invocation, worktreePath, env, timeoutMs, { guardMemory: true, onLine }));
       if (result.stoppedForMemory) {
-        logger.warn("lane_env_init.setup_stopped_for_memory", { laneId, command: commandLabel(step.label), ...result.stoppedForMemory });
+        logger.warn("lane_env_init.setup_stopped_for_memory", { laneId, command: commandLabel(command.label), ...result.stoppedForMemory });
         return laneSetupOutOfMemoryError(result.stoppedForMemory.totalMb);
       }
       if (result.stoppedBySignal) {
-        logger.warn("lane_env_init.setup_script_stopped_by_signal", { laneId, command: step.label, exitCode: result.exitCode });
-        throw new SetupStoppedBySignalError(`${step.label}: stopped by a signal`);
+        logger.warn("lane_env_init.setup_script_stopped_by_signal", { laneId, command: command.label, exitCode: result.exitCode });
+        throw new SetupStoppedBySignalError(`${command.label}: stopped by a signal`);
       }
       if (result.exitCode !== 0) {
         // npm says why it stopped after pages of warnings: the whole output is read, and the error keeps its end.
@@ -746,15 +1003,58 @@ export function createLaneEnvironmentService({
         const detail = failure.text;
         logger.warn("lane_env_init.setup_script_failed", {
           laneId,
-          command: commandLabel(step.label),
+          command: commandLabel(command.label),
           exitCode: result.exitCode,
           stderr: detail,
         });
-        return `${commandLabel(step.label)}: exited with code ${result.exitCode}${detail ? `: ${detail}` : ""}`;
+        return `${commandLabel(command.label)}: exited with code ${result.exitCode}${detail ? `: ${detail}` : ""}`;
       }
-      logger.debug("lane_env_init.setup_script_command_ok", { laneId, command: step.label });
+      logger.debug("lane_env_init.setup_script_command_ok", { laneId, command: command.label });
     }
     return null;
+  }
+
+  /**
+   * The template's flat setup script as one step: each configured command in
+   * order, then the script file if one is configured.
+   *
+   * Takes the already-resolved script: the caller resolved it to decide whether
+   * to emit the step at all, and resolving twice invites the two answers to
+   * disagree.
+   */
+  async function runSetupScript(
+    progress: LaneEnvInitProgress,
+    step: LaneEnvInitStep,
+    worktreePath: string,
+    resolved: ResolvedSetupScript,
+    laneVars: Record<string, string>,
+    laneId: string
+  ): Promise<string | null> {
+    const env = setupScriptEnv(resolved, laneVars);
+    const commands: SetupInvocation[] = resolved.commands.map(
+      (line) => ({ label: line, invocation: resolveShellInvocation(line, env) }),
+    );
+    if (resolved.scriptPath) {
+      const file = setupScriptFileInvocation(resolved.scriptPath, env, laneId);
+      if (typeof file === "string") return file;
+      commands.push(file);
+    }
+    return runSetupCommands(progress, step, worktreePath, commands, env, laneId, SETUP_SCRIPT_TIMEOUT_MS);
+  }
+
+  /** One structured setup step: its commands for this platform, in order. */
+  function runStructuredSetupStep(
+    progress: LaneEnvInitProgress,
+    step: LaneEnvInitStep,
+    worktreePath: string,
+    resolved: ResolvedSetupScript,
+    declared: ResolvedSetupStep,
+    laneVars: Record<string, string>,
+    laneId: string,
+  ): Promise<string | null> {
+    const env = setupScriptEnv(resolved, laneVars);
+    const commands = declared.commands.map((line) => ({ label: line, invocation: resolveShellInvocation(line, env) }));
+    return runSetupCommands(progress, step, worktreePath, commands, env, laneId, declared.timeoutMs ?? SETUP_SCRIPT_TIMEOUT_MS);
   }
 
   function buildLaneVars(lane: LaneSummary, overrides: LaneOverlayOverrides): Record<string, string> {
@@ -809,6 +1109,9 @@ export function createLaneEnvironmentService({
    */
   const laneQueues = new Map<string, Promise<unknown>>();
 
+  /** Lanes whose init is in its background phase, by worktree path: a teardown kills those commands. */
+  const backgroundLanes = new Map<string, string>();
+
   // Cooperative cancellation flags (cleanupRequested / inFlightInits) live in
   // laneEnvironmentProcesses.ts; see the rationale there.
 
@@ -833,11 +1136,12 @@ export function createLaneEnvironmentService({
     }
     progress.overallStatus = "failed";
     progress.completedAt = new Date().toISOString();
+    if (progress.backgroundStatus === "running" || progress.backgroundStatus === "pending") progress.backgroundStatus = "failed";
     progressMap.set(laneId, progress);
     // Outlives both this progress entry (the teardown deletes it) and the
     // process, so a later unarchive knows the worktree was left half-built.
     markInitIncomplete(laneId);
-    broadcastEvent({ type: "lane-env-init", progress: { ...progress, steps: [...progress.steps] } });
+    publishProgress(progress);
     logger.warn("lane_env_init.cancelled_for_cleanup", {
       laneId,
       skipped: progress.steps.filter((step) => step.status === "skipped").length,
@@ -870,7 +1174,8 @@ export function createLaneEnvironmentService({
       lane: LaneSummary,
       config: LaneEnvInitConfig,
       overrides: LaneOverlayOverrides,
-      options?: LaneEnvInitOptions
+      options?: LaneEnvInitOptions,
+      onBlockingDone?: (progress: LaneEnvInitProgress) => void,
     ): Promise<LaneEnvInitProgress> {
       // Runs inside the lane queue, so this is the first moment that reflects
       // everything queued ahead of this init — a teardown, most importantly.
@@ -896,18 +1201,18 @@ export function createLaneEnvironmentService({
        * the two can't disagree about which steps exist — and so the run loop has
        * exactly one boundary at which to honour a queued cleanup.
        *
-       * Order is the contract: the setup script runs last, after env files,
-       * services, dependencies, mounts and copies are in place.
+       * Order is the contract: env files, services, dependencies, mounts and
+       * copies first, then the setup steps. Every blocking step runs before
+       * any background step.
        */
-      const planned: {
-        kind: LaneEnvInitStepKind;
-        label: string;
-        run: () => Promise<string | null>;
-      }[] = [];
+      const planned: PlannedInitStep[] = [];
+      const plan = (entry: Omit<PlannedInitStep, "phase"> & { phase?: LaneSetupStepPhase }) =>
+        planned.push({ ...entry, phase: entry.phase ?? "blocking" });
 
       const envFiles = config.envFiles;
       if (envFiles && envFiles.length > 0) {
-        planned.push({
+        plan({
+          id: "env-files",
           kind: "env-files",
           label: `Copy ${envFiles.length} env file(s)`,
           run: async () => {
@@ -918,7 +1223,8 @@ export function createLaneEnvironmentService({
       }
       const docker = config.docker;
       if (docker) {
-        planned.push({
+        plan({
+          id: "docker",
           kind: "docker",
           label: "Start Docker services",
           run: async () => {
@@ -931,33 +1237,36 @@ export function createLaneEnvironmentService({
       }
       const dependencies = config.dependencies;
       if (dependencies && dependencies.length > 0) {
-        planned.push({
+        plan({
+          id: "dependencies",
           kind: "dependencies",
           label: `Install dependencies (${dependencies.length} command(s))`,
-          run: async () => {
-            const { failures } = await installDependencies(lane.worktreePath, dependencies);
+          run: async (progress, step) => {
+            const { failures } = await installDependencies(lane.worktreePath, dependencies, progress, step);
             return failures.length > 0 ? failures.join("; ") : null;
           },
         });
       }
       const mountPoints = config.mountPoints;
       if (mountPoints && mountPoints.length > 0) {
-        planned.push({
+        plan({
+          id: "mount-points",
           kind: "mount-points",
           label: `Setup ${mountPoints.length} mount point(s)`,
           run: async () => {
-            setupMountPoints(lane.worktreePath, mountPoints);
+            await setupMountPoints(lane.worktreePath, mountPoints);
             return null;
           },
         });
       }
       const copyPaths = config.copyPaths;
       if (copyPaths && copyPaths.length > 0) {
-        planned.push({
+        plan({
+          id: "copy-paths",
           kind: "copy-paths",
           label: `Copy ${copyPaths.length} path(s)`,
           run: async () => {
-            setupCopyPaths(lane.worktreePath, copyPaths);
+            await setupCopyPaths(lane.worktreePath, copyPaths);
             return null;
           },
         });
@@ -966,50 +1275,157 @@ export function createLaneEnvironmentService({
       // never shows up as an empty step.
       const resolvedSetupScript = resolveSetupScriptConfig(config.setupScript);
       if (resolvedSetupScript) {
-        const commandCount = resolvedSetupScript.commands.length + (resolvedSetupScript.scriptPath ? 1 : 0);
         if (resolvedSetupScript.macosOnlyOnLinux) {
           // Still run: such templates usually fall back on Linux, just slower. The label says how to fix it.
           logger.warn("lane_env_init.setup_script_macos_on_linux", { laneId: lane.id, tool: resolvedSetupScript.macosOnlyOnLinux });
         }
-        planned.push({
-          kind: "setup-script",
-          label: resolvedSetupScript.macosOnlyOnLinux
-            ? `Run setup script (${commandCount} command(s), written for macOS: add Linux commands to the template)`
-            : `Run setup script (${commandCount} command(s))`,
-          run: () => runSetupScript(lane.worktreePath, resolvedSetupScript, laneVars, lane.id),
-        });
+        const macosNote = resolvedSetupScript.macosOnlyOnLinux ? ", written for macOS: add Linux commands to the template" : "";
+        if (resolvedSetupScript.steps) {
+          for (const declared of resolvedSetupScript.steps) {
+            plan({
+              id: declared.id,
+              kind: "setup-script",
+              label: declared.label,
+              phase: declared.phase,
+              ...(declared.group ? { group: declared.group } : {}),
+              run: (progress, step) => runStructuredSetupStep(progress, step, lane.worktreePath, resolvedSetupScript, declared, laneVars, lane.id),
+            });
+          }
+          const scriptPath = resolvedSetupScript.scriptPath;
+          if (scriptPath) {
+            plan({
+              id: "setup:script",
+              kind: "setup-script",
+              label: `Run setup script file${macosNote ? ` (${macosNote.slice(2)})` : ""}`,
+              run: async (progress, step) => {
+                const env = setupScriptEnv(resolvedSetupScript, laneVars);
+                const file = setupScriptFileInvocation(scriptPath, env, lane.id);
+                if (typeof file === "string") return file;
+                return runSetupCommands(progress, step, lane.worktreePath, [file], env, lane.id, SETUP_SCRIPT_TIMEOUT_MS);
+              },
+            });
+          }
+        } else {
+          const commandCount = resolvedSetupScript.commands.length + (resolvedSetupScript.scriptPath ? 1 : 0);
+          plan({
+            id: "setup-script",
+            kind: "setup-script",
+            label: `Run setup script (${commandCount} command(s)${macosNote})`,
+            run: (progress, step) => runSetupScript(progress, step, lane.worktreePath, resolvedSetupScript, laneVars, lane.id),
+          });
+        }
       }
 
-      const steps: LaneEnvInitStep[] = planned.map((entry) => makeStep(entry.kind, entry.label));
+      const templateLabels = {
+        ...(options?.templateId ? { templateId: options.templateId } : {}),
+        ...(options?.templateName ? { templateName: options.templateName } : {}),
+      };
 
-      if (steps.length === 0) {
+      if (planned.length === 0) {
         const progress: LaneEnvInitProgress = {
           laneId: lane.id,
           steps: [],
           startedAt: new Date().toISOString(),
           completedAt: new Date().toISOString(),
-          overallStatus: "completed"
+          overallStatus: "completed",
+          ...templateLabels,
         };
         progressMap.set(lane.id, progress);
         clearInitIncomplete(lane.id);
         return progress;
       }
 
+      const blocking = planned.filter((entry) => entry.phase !== "background");
+      const background = planned.filter((entry) => entry.phase === "background");
+      // Shown in run order: every blocking step, then the background ones.
+      const ordered = [...blocking, ...background];
+      const stepFor = new Map<PlannedInitStep, LaneEnvInitStep>(ordered.map((entry) => [entry, makeStep(entry)]));
+
       const progress: LaneEnvInitProgress = {
         laneId: lane.id,
-        steps,
+        steps: ordered.map((entry) => stepFor.get(entry)!),
         startedAt: new Date().toISOString(),
-        overallStatus: "running"
+        overallStatus: "running",
+        ...(background.length > 0 ? { backgroundStatus: "pending" as const } : {}),
+        ...templateLabels,
       };
       progressMap.set(lane.id, progress);
-      broadcastEvent({ type: "lane-env-init", progress });
+      publishProgress(progress);
 
-      for (const entry of planned) {
-        // Cooperative cancellation point: a queued archive/delete must not wait
-        // out the rest of a multi-minute sequence for a lane that is going away.
-        if (processes.isCleanupRequested(lane.id)) return abortInitForCleanup(progress, lane.id);
-        const ok = await runStep(progress, lane.id, entry.kind, entry.run);
-        if (!ok) return progress;
+      /**
+       * Run steps in order; consecutive steps sharing a group run together, a
+       * few at once. A group's steps all run to their end (their failures are
+       * all reported), then the run stops at the first failed group.
+       */
+      const runPhase = async (entries: PlannedInitStep[]): Promise<"ok" | "failed" | "cancelled"> => {
+        for (const batch of groupBatches(entries)) {
+          // Cooperative cancellation point: a queued archive/delete must not wait
+          // out the rest of a multi-minute sequence for a lane that is going away.
+          if (processes.isCleanupRequested(lane.id)) {
+            abortInitForCleanup(progress, lane.id);
+            return "cancelled";
+          }
+          const results = await runWithConcurrency(batch, batch.length > 1 ? laneSetupGroupConcurrency() : 1, (entry) => {
+            const step = stepFor.get(entry)!;
+            return runStep(progress, step, () => entry.run(progress, step));
+          });
+          if (results.every(Boolean)) continue;
+          if (processes.isCleanupRequested(lane.id)) {
+            // The teardown killed these commands: cancelled, not failed.
+            for (const entry of batch) {
+              const step = stepFor.get(entry)!;
+              if (step.status === "failed" && step.stoppedBySignal) {
+                step.status = "skipped";
+                step.error = CANCELLED_FOR_CLEANUP_MESSAGE;
+                delete step.stoppedBySignal;
+              }
+            }
+            abortInitForCleanup(progress, lane.id);
+            return "cancelled";
+          }
+          return "failed";
+        }
+        return "ok";
+      };
+
+      const blockingOutcome = await runPhase(blocking);
+      if (blockingOutcome === "cancelled") return progress;
+      if (blockingOutcome === "failed") {
+        // The background steps never started: nothing runs behind the lane.
+        delete progress.backgroundStatus;
+        markFailed(progress, lane.id);
+        return progress;
+      }
+
+      progress.blockingDoneAt = new Date().toISOString();
+      if (background.length > 0) {
+        progress.backgroundStatus = "running";
+        publishProgress(progress);
+        logger.info("lane_env_init.blocking_done", {
+          laneId: lane.id,
+          blockingSteps: blocking.length,
+          backgroundSteps: background.length,
+          blockingMs: Date.now() - Date.parse(progress.startedAt),
+        });
+        // A detached caller goes on now (the agent starts); the rest runs here, in the queue.
+        onBlockingDone?.(snapshotProgress(progress));
+        backgroundLanes.set(lane.id, lane.worktreePath);
+        try {
+          const backgroundOutcome = await runPhase(background);
+          if (backgroundOutcome === "cancelled") return progress;
+          if (backgroundOutcome === "failed") {
+            progress.backgroundStatus = "failed";
+            markFailed(progress, lane.id);
+            logger.warn("lane_env_init.background_failed", {
+              laneId: lane.id,
+              failed: progress.steps.filter((step) => step.status === "failed").map((step) => step.id ?? step.kind),
+            });
+            return progress;
+          }
+          progress.backgroundStatus = "completed";
+        } finally {
+          backgroundLanes.delete(lane.id);
+        }
       }
 
       progress.overallStatus = "completed";
@@ -1018,8 +1434,13 @@ export function createLaneEnvironmentService({
       // Every planned step ran: whatever was left half-built by an earlier
       // cancelled or failed init has now been redone.
       clearInitIncomplete(lane.id);
-      broadcastEvent({ type: "lane-env-init", progress });
-      logger.info("lane_env_init.completed", { laneId: lane.id, steps: steps.length });
+      publishProgress(progress);
+      logger.info("lane_env_init.completed", {
+        laneId: lane.id,
+        steps: progress.steps.length,
+        backgroundSteps: background.length,
+        totalMs: Date.now() - Date.parse(progress.startedAt),
+      });
       return progress;
     },
 
@@ -1033,7 +1454,9 @@ export function createLaneEnvironmentService({
      * Get the current or last env init progress for a lane.
      */
     getProgress(laneId: string): LaneEnvInitProgress | null {
-      return progressMap.get(laneId) ?? null;
+      const live = progressMap.get(laneId);
+      // A restart (or the other host over the same `.ade/`) left only the file.
+      return live ? snapshotProgress(live) : readPersistedProgress(laneId);
     },
 
     /**
@@ -1119,6 +1542,7 @@ export function createLaneEnvironmentService({
     dispose(): void {
       progressMap.clear();
       laneQueues.clear();
+      backgroundLanes.clear();
       processes.reset();
       // The on-disk marker is deliberately left alone: it outlives the process.
     }
@@ -1133,9 +1557,16 @@ export function createLaneEnvironmentService({
       options?: LaneEnvInitOptions,
     ): Promise<LaneEnvInitProgress> => {
       processes.noteInitStarted(lane.id);
-      return withLaneQueue(lane.id, () =>
-        service.initLaneEnvironment(lane, config, overrides, options),
+      let releaseEarly: ((progress: LaneEnvInitProgress) => void) | null = null;
+      const early = options?.background === "detach"
+        ? new Promise<LaneEnvInitProgress>((resolve) => { releaseEarly = resolve; })
+        : null;
+      const full = withLaneQueue(lane.id, () =>
+        service.initLaneEnvironment(lane, config, overrides, options, (progress) => releaseEarly?.(progress)),
       ).finally(() => processes.noteInitSettled(lane.id));
+      // Detached: settles at the blocking boundary, or with the whole run when
+      // it has no background steps (or stops before reaching them).
+      return early ? Promise.race([early, full]) : full;
     },
     cleanupLaneEnvironment: (lane: LaneSummary, config: LaneEnvInitConfig | undefined): Promise<void> => {
       // Raised BEFORE enqueuing so an init already running for this lane sees it
@@ -1144,11 +1575,20 @@ export function createLaneEnvironmentService({
         processes.requestCleanup(lane.id);
         logger.warn("lane_env_cleanup.waiting_for_inflight_init", { laneId: lane.id });
       }
-      return withLaneQueue(lane.id, () => {
+      // Background steps run while the lane is in use, often for minutes: a
+      // teardown stops them now instead of waiting out an install for a lane
+      // that is going away. Blocking steps keep the cooperative stop.
+      const backgroundWorktree = backgroundLanes.get(lane.id);
+      if (backgroundWorktree) processes.abortLaneEnvironment(lane.id, backgroundWorktree);
+      return withLaneQueue(lane.id, async () => {
         // Cleared as cleanup starts: a later init for this lane (unarchive,
         // re-init) must not inherit a cancellation meant for this teardown.
         processes.clearCleanupRequest(lane.id);
-        return service.cleanupLaneEnvironment(lane, config);
+        try {
+          return await service.cleanupLaneEnvironment(lane, config);
+        } finally {
+          forgetPersistedProgress(lane.id);
+        }
       });
     },
   };

@@ -22,7 +22,7 @@ the OAuth callback URL all live on the remote host.
 | `laneEnvironmentSetup.ts` | `runLaneEnvironmentSetup` (the one post-create setup path) and `planNewLaneEnvironment`. |
 | `laneEnvInitMerge.ts` | Dependency-free merge kernel for env-init configs and overlay overrides (imports no services, so config parsing can use it without a cycle). |
 | `laneOverlayContext.ts` | `resolveLaneOverlayContext`: lane, overlay overrides with the port lease folded in (`applyLeaseToOverrides`), effective env-init config. Shared by setup and every teardown. |
-| `setupScriptConfig.ts` | `resolveSetupScriptConfig` (platform choice), `unsupportedWindowsScriptPathError`. |
+| `setupScriptConfig.ts` | `resolveSetupScriptConfig` (platform choice), `resolveSetupSteps` (structured steps), `unsupportedWindowsScriptPathError`. |
 | `laneTemplateService.ts` | Template CRUD, default template (`NO_DEFAULT_LANE_TEMPLATE` tells "none set" from "cleared"). |
 | `laneDependencyStatus.ts` | Main checkout lockfiles and install state. |
 | `portAllocationService.ts` | Port range leases, conflicts, orphan recovery. |
@@ -30,6 +30,7 @@ the OAuth callback URL all live on the remote host.
 | `oauthRedirectService.ts` | OAuth callbacks; see [oauth-redirect.md](./oauth-redirect.md). |
 | `runtimeDiagnosticsService.ts` | Per-lane health checks, fallback mode. |
 | `apps/desktop/src/shared/laneSetupPlatform.ts` | `LANE_SETUP_PLATFORM_FIELDS`, `macosOnlyToolOnLinux`. |
+| `apps/desktop/src/shared/laneSetupBackground.ts` | Background setup summary, the agent's `<daex-lane-setup>` notice and failure notice. |
 | `apps/desktop/src/shared/types/config.ts` | `LaneEnvInitConfig` and step types, `LaneSetupScriptConfig`, `laneSetupScriptHasWork`. |
 | `renderer/components/settings/LaneTemplatesSection.tsx`, `NewLaneSettingsSection.tsx` | Templates and start defaults in Settings. |
 | `renderer/components/app/useLaneDependencyBanners.tsx`, `renderer/lib/laneTemplateSetupPrompt.ts` | Main checkout notices and the template setup prompt. |
@@ -69,10 +70,23 @@ the OAuth callback URL all live on the remote host.
 4. **`mount-points`**: runtime mount points for agent profiles and context.
 5. **`copy-paths`**: copy non-template files from the project root.
 6. **`setup-script`**: last, and only when one is configured for this
-   platform.
+   platform. Structured `setupScript.steps` become one step each.
+
+Every **blocking** step runs before any **background** step (below). Steps
+next to each other with the same `group` run together, at most
+`laneSetupGroupConcurrency()` at once (`min(4, max(2, floor(cpus/2)))`, each
+command still under the memory guard); a group's steps all finish, then the
+run stops at the first failed group. Everything else runs one after another.
+`copy-paths` and `mount-points` copy off the event loop
+(`secureCopyPathIntoRoot`, async, `COPYFILE_FICLONE`: an APFS/Btrfs clone,
+a plain copy on NTFS/ext4; never `COPYFILE_FICLONE_FORCE`, which throws
+ENOSYS on Windows). Entries copy one after another: parallel clones on one
+APFS volume serialize on its catalog lock and measured slower.
 
 Each step reports `LaneEnvInitProgress` (`pending | running | completed |
-failed | skipped`) with a duration. `skipped` carries a reason (a cancelled run
+failed | skipped`) with an `id`, `startedAt`, a duration, `phase`/`group` when
+set, `commands` (each command timed on its own) and `detail` (the running
+command's last output line, at most once a second, never persisted). `skipped` carries a reason (a cancelled run
 marks its remaining steps so), shown muted, not red. Each install, setup
 command or script may run 20 minutes (`LANE_ENV_COMMAND_TIMEOUT_MS`); callers
 of `lane.initEnv` and `lane.applyTemplate` wait 45
@@ -94,6 +108,42 @@ port range into the overlay (an existing port range wins) and its env init over
 the project's; without one it runs the project config alone (zero steps →
 `completed`). An unknown template throws `Template not found: <id>`.
 `includeArchived` defaults to true; IPC and sync pass false.
+
+### Background steps and detach
+
+A step with `phase: "background"` runs after every blocking step. When the
+blocking steps finish the run records `blockingDoneAt` and
+`backgroundStatus: "running"`, then `completed` or `failed`.
+`initLaneEnvironment(..., { background })` takes `await` (default: the
+promise settles after every step; CLI create, initEnv, applyTemplate and
+unarchive) or `detach` (it settles at the blocking boundary while the
+background steps keep running inside the lane queue). Only a new-lane chat or
+CLI launch detaches: `chatLaunchService` then starts the agent the way Start
+now does (the environment stage keeps running; a background failure lands as a
+`warning`, and no disk grow restarts the computer under the agent).
+
+- **Agent notice.** A chat's first turn gets a hidden `<daex-lane-setup>`
+  block naming the template and its pending steps, telling the agent to wait
+  with `daex lanes setup wait` before builds or tests
+  (`withLaneSetupNotice`, next to `withBranchNamingDirective`). A CLI launch
+  gets `DAEX_LANE_SETUP=running` in its terminal env.
+- **Failure.** A background step that fails after the agent started sends one
+  concise notice into the chat (steered into a running turn, else the next
+  turn). Success stays quiet.
+- **Teardown.** An archive or delete while background steps run kills their
+  commands at once (`abortLaneEnvironment`) instead of waiting out an install;
+  they read `skipped` ("Cancelled: lane is being torn down").
+- **UI.** The Work row, the chat's composer strip, the lane sidebar row and the
+  lane overview show `Setup 2/5 · <step> · 0:12` while background steps run and
+  an amber `Setup failed` after one fails, from the launch snapshot the
+  renderer already has (event-driven, no polling).
+- **Status.** The last progress of each lane's run is written to
+  `.ade/lane-env-init-progress/<laneId>.json` at status changes, so
+  `lane.getEnvStatus` still answers after a brain restart; a run whose writer
+  is gone reads `failed` with its running step interrupted. The file goes when
+  the lane is torn down. `daex lanes setup status|wait` read it
+  (`wait` exits 0 done or no setup, 1 failed, 124 timeout, 3 unknown, from
+  `lane.getEnvInitIncomplete`).
 
 ### Setup script execution
 
@@ -125,6 +175,14 @@ a lane runs one setup script.
   `local.yaml` fails the step.
 - **Order:** commands, then the script file (resolved against the project root
   with the symlink-aware check). **Cwd:** the worktree root.
+- **Structured steps.** `setupScript.steps: [{ id?, label?, commands?,
+  unixCommands?, macosCommands?, linuxCommands?, windowsCommands?, phase?,
+  group?, timeoutMs? }]` replace the flat lists when present (a script path
+  still runs, as the last blocking step). Each step resolves its own platform
+  list the same way; a step with nothing for this OS drops out. Without
+  `steps`, the flat lists run as one blocking step exactly as before. Parsing
+  keeps every platform's list, so a Windows-only step saved on a Mac reaches
+  Windows.
 - **Environment:** the process environment plus `LANE_ID`, `LANE_NAME`,
   `LANE_SLUG`, `LANE_BRANCH`, `LANE_WORKTREE`, `PORT`, `PORT_RANGE_START`,
   `PORT_RANGE_END`, `HOSTNAME`, `PROXY_HOSTNAME`, overlay `env`, and with

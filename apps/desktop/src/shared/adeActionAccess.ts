@@ -78,7 +78,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     read: [
       "checkBranchName", "cloudStartBranch", "diagnosticsGetLaneHealth", "diagnosticsGetStatus", "getBranchDrift",
       "getDefaultTemplate", "getNewLaneDefaults", "getDeleteRisk", "getDependencyStatus", "getLeftoverWorktree", "getReclaimRisk",
-      "getEnvStatus", "getOverlay", "getSummary", "getTemplate",
+      "getEnvStatus", "getEnvInitIncomplete", "getOverlay", "getSummary", "getTemplate",
       "list", "listDeleteProgress", "listDeletedLanes", "listSnapshots",
       "listTemplates", "listLinearIssuesForLaneSessions",
       "listLinearIssuesForSession", "listGitHubIssuesForLaneSessions",

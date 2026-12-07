@@ -4370,7 +4370,7 @@ export async function createAdeRuntime(args: {
             defaultTemplate: template,
           });
         },
-        runEnvironment: ({ laneId, templateId }) =>
+        runEnvironment: ({ laneId, templateId, background }) =>
           runLaneEnvironmentSetup(
             {
               laneService,
@@ -4379,7 +4379,7 @@ export async function createAdeRuntime(args: {
               laneEnvironmentService,
               laneTemplateService,
             },
-            { laneId, templateId },
+            { laneId, templateId, ...(background ? { background } : {}) },
           ),
         onEnvironmentEvent: (listener) => laneEnvironmentService.onEvent(listener),
         abortEnvironment: ({ laneId, worktreePath }) => {

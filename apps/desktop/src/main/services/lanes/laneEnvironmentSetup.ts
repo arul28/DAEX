@@ -29,6 +29,8 @@ export async function runLaneEnvironmentSetup(
     templateId?: string | null;
     /** Resolve archived lanes too (default true, the action domain's rule; the sync host passes false). */
     includeArchived?: boolean;
+    /** `detach`: settle once blocking steps ran; background steps go on (`LaneEnvInitOptions.background`). */
+    background?: "await" | "detach";
   },
 ): Promise<LaneEnvInitProgress> {
   const context = await resolveLaneOverlayContext(deps, args.laneId, { includeArchived: args.includeArchived ?? true });
@@ -38,7 +40,9 @@ export async function runLaneEnvironmentSetup(
       const now = new Date().toISOString();
       return { laneId: args.laneId, steps: [], startedAt: now, completedAt: now, overallStatus: "completed" };
     }
-    return deps.laneEnvironmentService.initLaneEnvironment(context.lane, context.envInitConfig, context.overrides);
+    return deps.laneEnvironmentService.initLaneEnvironment(context.lane, context.envInitConfig, context.overrides, {
+      ...(args.background ? { background: args.background } : {}),
+    });
   }
   const laneTemplateService = deps.laneTemplateService;
   if (!laneTemplateService) throw new Error("Lane template service not available.");
@@ -51,7 +55,11 @@ export async function runLaneEnvironmentSetup(
     envInit: templateEnvInit,
   });
   const mergedEnvInitConfig = mergeLaneEnvInitConfig(context.envInitConfig, templateEnvInit) ?? templateEnvInit;
-  return deps.laneEnvironmentService.initLaneEnvironment(context.lane, mergedEnvInitConfig, mergedOverrides);
+  return deps.laneEnvironmentService.initLaneEnvironment(context.lane, mergedEnvInitConfig, mergedOverrides, {
+    ...(args.background ? { background: args.background } : {}),
+    templateId: template.id,
+    templateName: template.name?.trim() || template.id,
+  });
 }
 
 /**

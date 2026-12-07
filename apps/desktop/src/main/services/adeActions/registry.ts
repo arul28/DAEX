@@ -3109,6 +3109,10 @@ function buildLaneDomainService(runtime: AdeRuntime): OpaqueService {
     },
     getEnvStatus: (args?: { laneId?: string }) =>
       runtime.laneEnvironmentService?.getProgress(requireNonEmptyString(args?.laneId, "laneId")) ?? null,
+    /** Did the lane's last env init stop before every step ran? For a status reader with no progress to read. */
+    getEnvInitIncomplete: (args?: { laneId?: string }) => ({
+      incomplete: runtime.laneEnvironmentService?.wasLastInitIncomplete(requireNonEmptyString(args?.laneId, "laneId")) ?? false,
+    }),
     getOverlay: async (args?: { laneId?: string }) => {
       const context = await resolveLaneOverlayContextForRuntime(runtime, requireNonEmptyString(args?.laneId, "laneId"));
       return context.overrides;

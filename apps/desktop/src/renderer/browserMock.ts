@@ -152,6 +152,7 @@ import {
   type ExternalSessionProvider,
 } from "../shared/types";
 import type { ChatLaunchEvent, ChatLaunchSnapshot } from "../shared/types/chatLaunch";
+import type { LaneEnvInitStep } from "../shared/types/config";
 import type { AccountSettingRow } from "../shared/types/accountSettings";
 import { THIS_MACHINE_NAME } from "../shared/machineIdentity";
 import { BOT_PINS_SETTING_KEY, BOT_SETTING_SCOPE, botSettingKey, ctoBotIdFor, ctoBotScopeFor, parseBotRows, type BotRegistryRowInput } from "../shared/botRegistry";
@@ -821,12 +822,94 @@ function emitBrowserMockChatLaunch(launch: ChatLaunchSnapshot): ChatLaunchSnapsh
   return next;
 }
 
+/**
+ * Preview-only: `?adeBackgroundSetup=running` (or `failed`) gives mock launches
+ * a template whose blocking step finishes, the agent starts, and two background
+ * steps keep running (the second fails with `failed`), as a detached setup does.
+ */
+function browserMockBackgroundSetupMode(): "running" | "failed" | null {
+  const mode = browserMockOverride("adeBackgroundSetup", "ade.mock.backgroundSetup");
+  return mode === "running" || mode === "failed" ? mode : null;
+}
+
+// Read once at load, while the URL still carries it: the router drops the query.
+browserMockBackgroundSetupMode();
+
+function simulateBrowserMockBackgroundSetup(launchId: string, mode: "running" | "failed"): void {
+  const step = (id: string, label: string, status: LaneEnvInitStep["status"], extra: Partial<LaneEnvInitStep> = {}): LaneEnvInitStep => (
+    { id, kind: id === "dependencies" ? "dependencies" : "setup-script", label, status, ...extra }
+  );
+  const update = (patch: (launch: ChatLaunchSnapshot, now: string) => ChatLaunchSnapshot | null) => {
+    const launch = browserMockChatLaunches.get(launchId);
+    if (!launch || launch.phase === "cancelled") return;
+    const next = patch({ ...launch, stages: launch.stages.map((stage) => ({ ...stage })) }, new Date().toISOString());
+    if (next) emitBrowserMockChatLaunch(next);
+  };
+  const setEnv = (launch: ChatLaunchSnapshot, change: Partial<ChatLaunchSnapshot["stages"][number]>) => {
+    const env = launch.stages.find((stage) => stage.id === "environment");
+    if (env) Object.assign(env, change);
+  };
+  const t0 = new Date().toISOString();
+  update((launch) => {
+    setEnv(launch, { status: "running", startedAt: t0, detail: "Web app", steps: [
+      step("dependencies", "Install dependencies (1 command(s))", "running", { startedAt: t0 }),
+      step("setup:desktop", "Desktop deps", "pending", { phase: "background", group: "deps" }),
+      step("setup:codegen", "Codegen", "pending", { phase: "background" }),
+    ] });
+    return launch;
+  });
+  window.setTimeout(() => update((launch, now) => {
+    setEnv(launch, { detail: "Web app: 2 step(s) continue in the background", steps: [
+      step("dependencies", "Install dependencies (1 command(s))", "completed", { durationMs: 1200 }),
+      step("setup:desktop", "Desktop deps", "running", { phase: "background", group: "deps", startedAt: now }),
+      step("setup:codegen", "Codegen", "pending", { phase: "background" }),
+    ] });
+    // Detached: the agent starts at the blocking boundary (a CLI parks for its client, like the brain).
+    if (launch.kind === "cli") {
+      for (const stage of launch.stages) if (stage.id === "agent") Object.assign(stage, { status: "running", startedAt: now });
+      return { ...launch, phase: "awaiting-client" };
+    }
+    for (const stage of launch.stages) if (stage.id === "agent") Object.assign(stage, { status: "done", startedAt: now, endedAt: now });
+    return { ...launch, sessionCreated: true, agentStarted: true, sessionId: launch.sessionId ?? launch.launchId };
+  }), 1200);
+  window.setTimeout(() => update((launch, now) => {
+    setEnv(launch, { steps: [
+      step("dependencies", "Install dependencies (1 command(s))", "completed", { durationMs: 1200 }),
+      step("setup:desktop", "Desktop deps", "completed", { phase: "background", group: "deps", durationMs: 14_000 }),
+      step("setup:codegen", "Codegen", "running", { phase: "background", startedAt: now }),
+    ] });
+    return launch;
+  }), 15_000);
+  window.setTimeout(() => update((launch, now) => {
+    const failed = mode === "failed";
+    setEnv(launch, {
+      status: failed ? "warning" : "done",
+      endedAt: now,
+      ...(failed ? { error: "Codegen: npm run codegen: exited with code 1: Error: schema.graphql not found", detail: "Codegen: exited with code 1" } : {}),
+      steps: [
+        step("dependencies", "Install dependencies (1 command(s))", "completed", { durationMs: 1200 }),
+        step("setup:desktop", "Desktop deps", "completed", { phase: "background", group: "deps", durationMs: 14_000 }),
+        step("setup:codegen", "Codegen", failed ? "failed" : "completed", { phase: "background", durationMs: 30_000, ...(failed ? { error: "npm run codegen: exited with code 1: Error: schema.graphql not found" } : {}) }),
+      ],
+    });
+    return { ...launch, phase: "completed", endedAt: now, queuedMessages: [] };
+  }), 45_000);
+}
+
 function advanceBrowserMockChatLaunch(launchId: string): void {
   const launch = browserMockChatLaunches.get(launchId);
   if (!launch || launch.phase !== "running") return;
   const now = new Date().toISOString();
   const stages = launch.stages.map((stage) => ({ ...stage }));
   const running = stages.find((stage) => stage.status === "running");
+  const backgroundMode = browserMockBackgroundSetupMode();
+  if (backgroundMode && running?.id === "checkout" && (running.percent ?? 0) >= 100) {
+    running.status = "done";
+    running.endedAt = now;
+    emitBrowserMockChatLaunch({ ...launch, stages, laneCreated: true });
+    simulateBrowserMockBackgroundSetup(launchId, backgroundMode);
+    return;
+  }
   if (running?.id === "checkout" && (running.percent ?? 0) < 100) {
     running.percent = Math.min(100, (running.percent ?? 0) + 25);
     running.detail = "4,917 files";
@@ -873,7 +956,7 @@ function startBrowserMockChatLaunch(args: any = {}): ChatLaunchSnapshot {
     laneId: String(args.laneId ?? `lane-${Date.now()}`),
     laneName: String(args.laneName ?? "New lane"),
     includeFetch: true,
-    includeEnvironment: false,
+    includeEnvironment: browserMockBackgroundSetupMode() != null,
     nowIso: now,
   });
   const launch: ChatLaunchSnapshot = {

@@ -53,6 +53,7 @@ import { runGit } from "../git/git";
 import { parseWorktreeStatusPorcelainV2 } from "../lanes/laneBranchDrift";
 import type { LaneCreateRuntimeOptions } from "../lanes/laneService";
 import type { ChatLaunchEnvironmentPlan } from "../lanes/laneEnvironmentSetup";
+import { buildLaneSetupFailureNotice, buildLaneSetupNotice } from "../../../shared/laneSetupBackground";
 import { createChatLaunchRecordStore, type ChatLaunchRecord as LaunchRecord } from "./chatLaunchRecords";
 import { createQueuedMessageDelivery, type QueuedDeliveryState } from "./chatLaunchDelivery";
 import { cloudLaneRestoreInstalled, prepareCloudLaneBranch, restoreCloudLaneWork } from "../lanes/cloudLaneRestoreHook";
@@ -227,7 +228,11 @@ export type ChatLaunchServiceDeps = {
    * action, sync `chat.startLaunch`) goes through it.
    */
   resolveChatCreate?: (create: ChatLaunchChatArgs["create"]) => Promise<ChatLaunchChatArgs["create"]>;
-  runEnvironment: (args: { laneId: string; templateId: string | null }) => Promise<LaneEnvInitProgress>;
+  /**
+   * `background: "detach"` settles once the blocking steps ran; background
+   * steps go on and report through `onEnvironmentEvent`.
+   */
+  runEnvironment: (args: { laneId: string; templateId: string | null; background?: "await" | "detach" }) => Promise<LaneEnvInitProgress>;
   onEnvironmentEvent: (listener: (event: LaneEnvInitEvent) => void) => () => void;
   /** Stop a lane's in-flight environment setup and kill its running commands (Cancel). */
   abortEnvironment?: (args: { laneId: string; worktreePath: string | null }) => void;
@@ -261,6 +266,15 @@ type LaunchRuntime = LaneSetupCardState & QueuedDeliveryState & {
   startNow: (() => void) | null;
   /** A disk grow is in flight for this launch's setup (its restart may come any moment): Start now waits. */
   growInFlight: boolean;
+  /**
+   * The lane's setup is past its blocking steps and runs background steps
+   * while the agent works: the latest progress, null once they settled.
+   */
+  backgroundSetup: LaneEnvInitProgress | null;
+  /** A background failure that landed before the opening message went: its first turn says so. */
+  backgroundFailure: LaneEnvInitProgress | null;
+  /** The agent already heard about the background failure (first-turn notice or failure notice). */
+  backgroundFailureNoticed: boolean;
   expiryTimer: ReturnType<typeof setTimeout> | null;
   lastProgressEmitAt: number;
   progressTimer: ReturnType<typeof setTimeout> | null;
@@ -418,6 +432,9 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     deliveryTimer: null,
     startNow: null,
     growInFlight: false,
+    backgroundSetup: null,
+    backgroundFailure: null,
+    backgroundFailureNoticed: false,
     cardEmitted: false,
     cardTimer: null,
     unsubscribeChat: null,
@@ -924,16 +941,38 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     });
     // Written down: a restart during this run reads this run, never the grow's "Making room…".
     publish(record);
+    const runtime = runtimeFor(record.snapshot.launchId);
+    // The run's end past its blocking boundary (detached runs): kept even if
+    // it lands before the detached promise is read.
+    let ended: LaneEnvInitProgress | null = null;
+    let settle: ((progress: LaneEnvInitProgress) => void) | null = null;
     const unsubscribe = deps.onEnvironmentEvent((event) => {
       if (event.progress.laneId !== laneId) return;
+      if (event.progress.blockingDoneAt) {
+        if (runtime.backgroundSetup) runtime.backgroundSetup = event.progress;
+        if (event.progress.overallStatus === "completed" || event.progress.overallStatus === "failed") {
+          ended = event.progress;
+          (settle as ((progress: LaneEnvInitProgress) => void) | null)?.(event.progress);
+        }
+      }
       const stage = stageOf(record, "environment");
       if (!stage || stage.status !== "running") return;
       stage.steps = event.progress.steps.map((step) => ({ ...step }));
       publish(record, { persist: false });
     });
     try {
-      const progress = await deps.runEnvironment({ laneId, templateId: record.templateId });
+      // A lane launch starts no agent, so nothing could go on early.
+      const detach = record.snapshot.kind !== "lane";
+      let progress = await deps.runEnvironment({ laneId, templateId: record.templateId, ...(detach ? { background: "detach" as const } : {}) });
       if (record.snapshot.phase === "cancelled") return "failed";
+      if (progress.overallStatus === "running" && progress.backgroundStatus === "running") {
+        progress = await runBackgroundSetup(record, progress, (resolve) => {
+          settle = resolve;
+          if (ended) resolve(ended);
+        });
+        // Cancel may land while the background steps run (the type narrowed before it).
+        if ((record.snapshot.phase as string) === "cancelled") return "failed";
+      }
       if (progress.steps.length === 0) {
         record.snapshot.stages = record.snapshot.stages.filter((stage) => stage.id !== "environment");
         publish(record);
@@ -976,6 +1015,74 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       return "failed";
     } finally {
       unsubscribe();
+    }
+  };
+
+  /**
+   * The blocking steps ran and background steps go on: the agent starts now
+   * (as Start now would), the stage keeps running with the background steps,
+   * and this resolves with the run's end. A background failure then lands as
+   * a warning, and the agent hears about it once.
+   */
+  const runBackgroundSetup = async (
+    record: LaunchRecord,
+    progress: LaneEnvInitProgress,
+    onSettle: (resolve: (progress: LaneEnvInitProgress) => void) => void,
+  ): Promise<LaneEnvInitProgress> => {
+    const launchId = record.snapshot.launchId;
+    const runtime = runtimeFor(launchId);
+    runtime.backgroundSetup = progress;
+    const settled = new Promise<LaneEnvInitProgress>((resolve) => onSettle(resolve));
+    const stage = stageOf(record, "environment");
+    const background = progress.steps.filter((step) => step.phase === "background").length;
+    if (stage) {
+      stage.steps = progress.steps.map((step) => ({ ...step }));
+      stage.detail = `${record.snapshot.templateName ?? "Setup"}: ${background} step(s) continue in the background`;
+    }
+    logger.info("chat_launch.environment_background", { launchId, backgroundSteps: background });
+    // Start now's path: the agent starts, failures read as warnings, and no
+    // disk grow restarts the computer under the running agent.
+    record.startNowRequested = true;
+    publish(record);
+    runtime.startNow?.();
+    const aborted = new Promise<LaneEnvInitProgress>((resolve) => {
+      const signal = runtime.abort.signal;
+      if (signal.aborted) resolve(runtime.backgroundSetup ?? progress);
+      else signal.addEventListener("abort", () => resolve(runtime.backgroundSetup ?? progress), { once: true });
+    });
+    try {
+      const final = await Promise.race([settled, aborted]);
+      if (final.overallStatus === "failed") void noticeBackgroundFailure(record, final);
+      return final;
+    } finally {
+      runtime.backgroundSetup = null;
+    }
+  };
+
+  /** Tell a running chat agent its lane's background setup failed: once, and never for a cancelled launch. */
+  const noticeBackgroundFailure = async (record: LaunchRecord, progress: LaneEnvInitProgress): Promise<void> => {
+    const runtime = runtimeFor(record.snapshot.launchId);
+    const snapshot = record.snapshot;
+    if (runtime.backgroundFailureNoticed || snapshot.phase === "cancelled" || disposed) return;
+    if (snapshot.kind !== "chat") return;
+    if (!record.messageSent) {
+      // Not started yet: its first turn carries the failure instead (`withLaneSetupNotice`).
+      runtime.backgroundFailure = progress;
+      return;
+    }
+    if (!snapshot.sessionId) return;
+    const notice = buildLaneSetupFailureNotice(progress);
+    if (!notice) return;
+    runtime.backgroundFailureNoticed = true;
+    try {
+      // Steered into a running turn at its next boundary, or the next turn.
+      await deps.agentChatService.sendMessage(
+        { sessionId: snapshot.sessionId, text: notice.text, displayText: notice.displayText },
+        { awaitDispatch: false, routeActiveToSteer: true },
+      );
+      logger.info("chat_launch.background_failure_noticed", { launchId: snapshot.launchId });
+    } catch (error) {
+      logger.warn("chat_launch.background_failure_notice_failed", { launchId: snapshot.launchId, error: getErrorMessage(error) });
     }
   };
 
@@ -1222,6 +1329,27 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     }
   };
 
+  /**
+   * The opening message with a hidden lane-setup block in front, when the
+   * agent starts while the lane's background setup steps still run (or one
+   * already failed). Modelled on the branch-naming directive: part of the
+   * first user turn, the person still sees only their prompt.
+   */
+  const withLaneSetupNotice = <T extends Pick<AgentChatSendArgs, "text" | "displayText">>(record: LaunchRecord, message: T): T => {
+    try {
+      const runtime = runtimeFor(record.snapshot.launchId);
+      const progress = runtime.backgroundSetup ?? runtime.backgroundFailure;
+      if (!progress || runtime.backgroundFailureNoticed) return message;
+      const notice = buildLaneSetupNotice(progress);
+      if (!notice) return message;
+      if (progress.steps.some((step) => step.phase === "background" && step.status === "failed")) runtime.backgroundFailureNoticed = true;
+      return { ...message, text: `${notice}\n\n${message.text}`, displayText: message.displayText ?? message.text };
+    } catch (error) {
+      logger.warn("chat_launch.lane_setup_notice_failed", { launchId: record.snapshot.launchId, error: getErrorMessage(error) });
+      return message;
+    }
+  };
+
   /** A CLI launch whose pattern has tool-only variables: say why no agent looks them up. */
   const noteCliBranchNamingSkipped = (record: LaunchRecord): void => {
     try {
@@ -1266,8 +1394,11 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     }
     if (!record.messageSent) {
       transcriptCard.arm(record);
-      await deps.agentChatService.sendMessage({ ...withBranchNamingDirective(record, chat.message), sessionId });
+      await deps.agentChatService.sendMessage({ ...withLaneSetupNotice(record, withBranchNamingDirective(record, chat.message)), sessionId });
       record.messageSent = true;
+      // A background step that failed while the opening message was on its way.
+      const missed = runtimeFor(record.snapshot.launchId).backgroundFailure;
+      if (missed) void noticeBackgroundFailure(record, missed);
     }
     record.snapshot.agentStarted = true;
     setStage(record, "agent", "done");

@@ -371,6 +371,55 @@ describe("chatLaunchService", () => {
     expect(legacyCard.state).toBe("terminal");
   });
 
+  it("detaches background setup: the agent starts at the blocking boundary with a hidden notice, and one failure notice follows", async () => {
+    const h = harness({ hasEnvironment: true, templateName: "Web app" });
+    await h.service.start(chatArgs());
+    await vi.waitFor(() => expect(h.laneCreateOptions).toBeDefined());
+    h.laneCreate.resolve(laneSummary());
+    await vi.waitFor(() => expect(h.calls).toContain("env.run"));
+    expect(h.deps.runEnvironment).toHaveBeenCalledWith(expect.objectContaining({ background: "detach" }));
+
+    const startedAt = new Date().toISOString();
+    const blocking = { kind: "dependencies" as const, id: "dependencies", label: "Install dependencies (1 command(s))", status: "completed" as const };
+    const background = { kind: "setup-script" as const, id: "setup:desktop", label: "Desktop deps", phase: "background" as const };
+    h.environment.resolve({
+      laneId: LANE_ID,
+      startedAt,
+      blockingDoneAt: startedAt,
+      backgroundStatus: "running",
+      templateName: "Web app",
+      overallStatus: "running",
+      steps: [blocking, { ...background, status: "running" }],
+    });
+    await h.waitFor((snapshot) => snapshot.agentStarted);
+    const sends = vi.mocked(h.deps.agentChatService.sendMessage).mock.calls;
+    const opening = sends[0]![0] as { text: string; displayText?: string };
+    expect(opening.text).toContain("<daex-lane-setup>");
+    expect(opening.text).toContain("Lane template 'Web app' is still running background setup steps: Desktop deps (running)");
+    expect(opening.text).toContain("daex lanes setup wait");
+    expect(opening.displayText).toBe("fix the flaky test");
+    expect(h.latest().phase).toBe("running");
+    expect(h.latest().stages.find((stage) => stage.id === "environment")?.status).toBe("running");
+
+    const failed: LaneEnvInitProgress = {
+      laneId: LANE_ID,
+      startedAt,
+      blockingDoneAt: startedAt,
+      backgroundStatus: "failed",
+      templateName: "Web app",
+      overallStatus: "failed",
+      steps: [blocking, { ...background, status: "failed", error: "npm ERR! missing script" }],
+    };
+    for (const listener of h.envListeners) listener({ type: "lane-env-init", progress: failed });
+    await h.waitFor((snapshot) => snapshot.phase === "completed");
+    expect(h.latest().stages.find((stage) => stage.id === "environment")?.status).toBe("warning");
+    await vi.waitFor(() => expect(sends.length).toBe(2));
+    const notice = sends[1]![0] as { text: string; displayText?: string };
+    expect(notice.displayText).toBe("Lane setup failed in the background: Desktop deps");
+    expect(notice.text).toContain("npm ERR! missing script");
+    expect((sends[1] as unknown[])[1]).toEqual(expect.objectContaining({ routeActiveToSteer: true }));
+  });
+
   it("an environment failure while the Start-now send is still in flight never shows a failed stage", async () => {
     const h = harness({ hasEnvironment: true, templateName: "Web app" });
     const send = deferred<void>();

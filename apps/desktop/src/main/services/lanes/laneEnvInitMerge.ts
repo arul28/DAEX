@@ -2,6 +2,7 @@ import type {
   LaneDockerConfig,
   LaneEnvInitConfig,
   LaneOverlayOverrides,
+  LaneSetupScriptConfig,
 } from "../../../shared/types";
 
 /**
@@ -39,6 +40,11 @@ export function mergeLaneDockerConfig(
   };
 }
 
+/** A setup script copy whose structured steps are copies too, so a merge never aliases a template's steps. */
+function cloneSetupScript(script: LaneSetupScriptConfig): LaneSetupScriptConfig {
+  return script.steps ? { ...script, steps: script.steps.map((step) => ({ ...step })) } : { ...script };
+}
+
 export function cloneLaneEnvInitConfig(config: LaneEnvInitConfig): LaneEnvInitConfig {
   const docker = mergeLaneDockerConfig(undefined, config.docker);
   return {
@@ -47,7 +53,7 @@ export function cloneLaneEnvInitConfig(config: LaneEnvInitConfig): LaneEnvInitCo
     ...(config.dependencies ? { dependencies: [...config.dependencies] } : {}),
     ...(config.mountPoints ? { mountPoints: [...config.mountPoints] } : {}),
     ...(config.copyPaths ? { copyPaths: [...config.copyPaths] } : {}),
-    ...(config.setupScript ? { setupScript: { ...config.setupScript } } : {}),
+    ...(config.setupScript ? { setupScript: cloneSetupScript(config.setupScript) } : {}),
   };
 }
 
@@ -67,7 +73,7 @@ export function mergeLaneEnvInitConfig(
     dependencies: [...(current.dependencies ?? []), ...(next.dependencies ?? [])],
     mountPoints: [...(current.mountPoints ?? []), ...(next.mountPoints ?? [])],
     copyPaths: [...(current.copyPaths ?? []), ...(next.copyPaths ?? [])],
-    ...(setupScript ? { setupScript: { ...setupScript } } : {}),
+    ...(setupScript ? { setupScript: cloneSetupScript(setupScript) } : {}),
   };
 }
 

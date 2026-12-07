@@ -832,3 +832,38 @@ describe("projectConfigService - settings that follow the account", () => {
     expect(laptop.service.get().effective.github?.prDeeplinkFooter).toBe(true);
   });
 });
+
+describe("projectConfigService - structured setup steps", () => {
+  it("keeps every platform's step lists through load and save on any OS, and leaves flat setup scripts as they were", () => {
+    const { root, adeDir } = makeProjectFixture("ade-setup-steps-");
+    const localPath = path.join(adeDir, "local.yaml");
+    const steps = [
+      { id: "deps", label: "Install", commands: ["npm ci"], phase: "blocking" },
+      // Only Windows runs this one: a Mac must still save it untouched.
+      { id: "win", windowsCommands: ["powershell -File scripts\\warm.ps1"], phase: "background", group: "warm", timeoutMs: 60_000 },
+      { id: "empty", label: "Nothing to run", commands: ["  "] },
+    ];
+    fs.writeFileSync(localPath, YAML.stringify({
+      version: 1,
+      laneTemplates: [
+        { id: "steps", name: "Steps", setupScript: { steps } },
+        { id: "flat", name: "Flat", setupScript: { unixCommands: ["npm ci"], linuxCommands: [] } },
+      ],
+    }), "utf8");
+    const service = createProjectConfigService({ projectRoot: root, adeDir, projectId: "steps", db: makeDb(), logger: quietLogger() });
+
+    const read = () => service.get().effective.laneTemplates ?? [];
+    const expected = [
+      { id: "deps", label: "Install", commands: ["npm ci"], phase: "blocking" },
+      { id: "win", windowsCommands: ["powershell -File scripts\\warm.ps1"], phase: "background", group: "warm", timeoutMs: 60_000 },
+    ];
+    expect(read().find((template) => template.id === "steps")?.setupScript).toEqual({ steps: expected });
+    expect(read().find((template) => template.id === "flat")?.setupScript).toEqual({ unixCommands: ["npm ci"], linuxCommands: [] });
+
+    const snapshot = service.get();
+    service.save({ shared: snapshot.shared, local: structuredClone(snapshot.local), baseLocalHash: snapshot.trust.localHash });
+    const file = YAML.parse(fs.readFileSync(localPath, "utf8")) as { laneTemplates: Array<{ id: string; setupScript: unknown }> };
+    expect(file.laneTemplates.find((template) => template.id === "steps")?.setupScript).toEqual({ steps: expected });
+    expect(read().find((template) => template.id === "steps")?.setupScript).toEqual({ steps: expected });
+  });
+});
