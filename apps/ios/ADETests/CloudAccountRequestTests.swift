@@ -804,4 +804,51 @@ extension CloudAccountRequestTests {
     XCTAssertFalse(syncIsOpenBundleUnsupportedError(err("Chat session 'abc' was not found")))
     XCTAssertFalse(syncIsOpenBundleUnsupportedError(err("Action is not allowed for viewer")))
   }
+
+  /// Wire contract: `GET /cloud/account` sends `sponsoredCards.timed` with only `everyMinutes`
+  /// (never `gapMinutes`) and `POST /cloud/sponsored/ad` sends `routed` + `proved`.
+  func testSponsoredCardRulesAndRoutedAnswerDecodeServerContract() throws {
+    let accountJson = """
+      {
+        "plan": "paid",
+        "planId": "max",
+        "hours": { "includedMilli": 20000, "leftMilli": 15000, "usedMilli": 5000, "state": "ok" },
+        "sponsoredCards": {
+          "activeMinutes": 5,
+          "timed": { "everyMinutes": 15 },
+          "routed": { "gapMinutes": 5, "parentChats": ["chat-parent-1"] }
+        }
+      }
+      """
+    let account = try JSONDecoder().decode(CloudPhoneAccount.self, from: Data(accountJson.utf8))
+    XCTAssertEqual(account.sponsoredCards?.activeMinutes, 5)
+    XCTAssertEqual(account.sponsoredCards?.timed?.everyMinutes, 15)
+    XCTAssertEqual(account.sponsoredCards?.routed?.gapMinutes, 5)
+    XCTAssertEqual(account.sponsoredCards?.routed?.parentChats, ["chat-parent-1"])
+
+    let routedAnswerJson = """
+      {
+        "ad": {
+          "id": "ad-1",
+          "brand": "Neon",
+          "title": "Serverless Postgres",
+          "text": "Instant branching.",
+          "cta": "Try free",
+          "clickUrl": "https://code.trygravity.ai/clk/1",
+          "impUrl": "https://code.trygravity.ai/imp/1",
+          "test": false
+        },
+        "key": "routed:1700000000000",
+        "routed": { "instanceId": "inst-lane", "laneName": "Primary", "chatId": "chat-lane" },
+        "proved": true
+      }
+      """
+    let answer = try JSONDecoder().decode(CloudSponsoredAdAnswer.self, from: Data(routedAnswerJson.utf8))
+    XCTAssertEqual(answer.proved, true)
+    XCTAssertEqual(answer.key, "routed:1700000000000")
+    XCTAssertEqual(answer.routed?.instanceId, "inst-lane")
+    XCTAssertEqual(answer.routed?.chatId, "chat-lane")
+    XCTAssertEqual(cloudSponsoredLaneDisplayName(answer.routed?.laneName), "Main checkout")
+    XCTAssertNotNil(answer.shownAd)
+  }
 }

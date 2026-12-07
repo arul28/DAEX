@@ -1,5 +1,4 @@
-import { ROUTED_KEY_PREFIX, SIDEBAR_KEY_PREFIX, TIMED_KEY_PREFIX } from "./adPrice";
-import type { CloudSponsoredAd, CloudSponsoredAdAnswer, CloudSponsoredFormat, CloudSponsoredNoAdReason } from "./contract";
+import { ROUTED_KEY_PREFIX, SIDEBAR_KEY_PREFIX, TIMED_KEY_PREFIX, type CloudSponsoredAd, type CloudSponsoredAdAnswer, type CloudSponsoredFormat, type CloudSponsoredNoAdReason } from "./contract";
 import type { GravityEnv } from "./gravity";
 import { reportCloudFailure } from "./store";
 
@@ -228,6 +227,7 @@ export async function readLatestUnshownTurn(
   try {
     ad = JSON.parse(row.ad_json) as CloudSponsoredAd;
   } catch {
+    reportCloudFailure("cloud.sponsored.turn_unreadable", { latest: true });
     return null;
   }
   if (row.placement_id === placementId) return { turnId: row.turn_id, ad };

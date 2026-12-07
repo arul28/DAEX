@@ -106,7 +106,7 @@ function useWarmUnreadCloudChats(enabled: boolean, format: CloudSponsoredFormat)
           ? [{ role: "user", content: prompt }, { role: "assistant", content: reply }]
           : [{ role: "user", content: prompt }];
         warmedUnreadChats.add(warmKey);
-        void prefetchLatestChatAd({ instanceId, chatId, format, messages });
+        void prefetchLatestChatAd({ instanceId, chatId, format, messages, activityKey: item.updatedAt });
       }
     };
 

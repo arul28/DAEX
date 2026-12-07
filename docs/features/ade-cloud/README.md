@@ -81,7 +81,7 @@ Server (`apps/account-directory/src/cloud/`): `routes.ts`, `bootstrap.ts`, `stor
 `planCleanup.ts`, `updates.ts`, `computerStatus.ts`, `automations.ts`,
 `eventWakes.ts`, `limits.ts`, `integrations.ts`, `ctoCopy.ts`, `referrals.ts`,
 `freePlan.ts`, `safety.ts`, `blocks.ts`, `costReport.ts`, `gravity.ts`,
-`adPrice.ts`, `adProof.ts`, `gravityAd.ts` and the `sponsored*.ts` files.
+`gravityCards.ts`, `adPrice.ts`, `adProof.ts`, `gravityAd.ts` and the `sponsored*.ts` files.
 
 Shared: `apps/desktop/src/shared/adeCloud.ts`, `adeCloud/` (binding, chat queue,
 account calls), `cloudApiClient.ts` (typed fetch client), `cloudTiers.ts`,
@@ -91,9 +91,13 @@ account calls), `cloudApiClient.ts` (typed fetch client), `cloudTiers.ts`,
 UI: `renderer/components/settings/cloudDashboard/*`,
 `renderer/components/cloudLane/*` (`CloudLaneHeaderButton.tsx`,
 `CloudLaneComputerPanel.tsx`, `cloudLaneStatus.ts`, `CloudLaneSavedWork.tsx`),
+`renderer/components/chat/sponsored/*` (`SponsoredReplySlot.tsx`,
+`SponsoredRoutedSlot.tsx`, `SponsoredSidebarCard.tsx`, `SponsoredCards.tsx`,
+`SponsoredWhyModal.tsx`, `sponsoredPrefetch.ts`, `sponsoredView.ts`),
 `renderer/components/remoteTargets/cloudBrand.tsx`,
 `renderer/state/adeCloudLaneIndex.ts` (`isAdeCloudComputer`),
-`renderer/state/laneMachineRouting.ts` (`personMachineCount`, `connectedPersonRemoteCount`); iOS `Views/Cloud/`.
+`renderer/state/laneMachineRouting.ts` (`personMachineCount`, `connectedPersonRemoteCount`);
+iOS `Services/CloudSponsored*.swift`, `Views/Cloud/`, `Views/Work/WorkSponsored*.swift`.
 
 Image: `infra/ade-cloud/` (see its README).
 

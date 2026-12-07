@@ -122,8 +122,10 @@ export function prefetchLatestChatAd(input: {
   chatId: string;
   format: CloudSponsoredFormat;
   messages: CloudSponsoredMessage[];
+  /** Activity stamp (e.g. `item.updatedAt`) so later unread turns in the same chat still warm cleanly. */
+  activityKey?: string;
 }): Promise<CloudSponsoredAd | null> {
-  const flightKey = `latest:${input.chatId}:${input.format}`;
+  const flightKey = `latest:${input.chatId}:${input.format}:${input.activityKey ?? ""}`;
   if (warmedLatestChats.has(flightKey)) return Promise.resolve(null);
   const existing = prefetchInFlight.get(flightKey);
   if (existing) return existing;

@@ -11,6 +11,7 @@ import {
   CLOUD_SPONSORED_RENDERERS,
   CLOUD_SPONSORED_SURFACES,
   CLOUD_SPONSORED_TRACKING,
+  TIMED_KEY_PREFIX,
   type CloudSponsoredAdAnswer,
   type CloudSponsoredConsent,
   type CloudSponsoredDevice,
@@ -50,7 +51,7 @@ import { gravitySwitches, inferenceReaches, inferenceSwitch, isTester, pricingV3
 import { adsOnHere, adsOnOf, cloudNetworkOf, isServerRowId, markNoticeShown, toldHere, countAdProof, nextProofDayAt, noteCloudNetworkProof, noteSendCardRequest, noteUnverified, syncAccountPrices, startMeterOverOnce, turnRequestTargets, type ProofAnswer, type ProofTargets } from "./adPrice";
 import { handleSent, handleStarted } from "./adProof";
 import { sendOwnerAlert } from "./blocks";
-import { TIMED_KEY_PREFIX, cardRulesOf, claimCardSlot, isServerCardKey, namedByTurn, releaseCardSlot, serverKeySql, slotRetryInMs, timedTurnOf, type CardSlot } from "./sponsoredCards";
+import { cardRulesOf, claimCardSlot, isServerCardKey, namedByTurn, releaseCardSlot, serverKeySql, slotRetryInMs, timedTurnOf, type CardSlot } from "./sponsoredCards";
 import { freeYesHolds, honorFreeGpc, outsideInferenceCountries, readFreeConsent, readFreeModelChat } from "./freeModelsConsent";
 import {
   loadAccount,

@@ -1,5 +1,7 @@
 import {
   CLOUD_SPONSORED_RENDERERS,
+  ROUTED_KEY_PREFIX,
+  SIDEBAR_KEY_PREFIX,
   type CloudSponsoredAdAnswer,
   type CloudSponsoredDevice,
   type CloudSponsoredMessage,
@@ -13,7 +15,7 @@ import { readCloudSettings, type CloudSettings } from "./settings";
 import { readConsent, requestNetwork, sponsoredRequester, yesHolds, type ConsentRow, type SponsoredRequester } from "./sponsoredConsent";
 import { gravitySwitches, type Switches } from "./sponsoredSwitch";
 import { adsOnHere, adsOnOf, cloudNetworkOf, countAdProof, nextProofDayAt, noteCloudNetworkProof, noteUnverified, type ProofAnswer } from "./adPrice";
-import { ROUTED_AFTER_NO_CARD_MS, ROUTED_KEY_PREFIX, SIDEBAR_KEY_PREFIX, claimCardSlot, owedRoutedCard, owedSidebarCard, releaseCardSlot, slotRetryInMs, slotWaitMs, type CardRules, type CardSlot } from "./sponsoredCards";
+import { ROUTED_AFTER_NO_CARD_MS, claimCardSlot, owedRoutedCard, owedSidebarCard, releaseCardSlot, slotRetryInMs, slotWaitMs, type CardRules, type CardSlot } from "./sponsoredCards";
 import { saveTurn } from "./sponsoredTurns";
 import { loadAccount, reportCloudFailure, type AccountRow, type ComputerRow } from "./store";
 

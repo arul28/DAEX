@@ -290,6 +290,7 @@ struct WorkSponsoredDockSlot: View {
           format: .abovePrompt
         )
       } catch {
+        cloudSponsoredLog.notice("sponsored timed ask failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
         waitSec = 60
         continue
       }
@@ -388,6 +389,7 @@ struct WorkSponsoredDockSlot: View {
           waitSec = max(90, (answer.retryInMs ?? 0) / 1000)
         }
       } catch {
+        cloudSponsoredLog.notice("sponsored routed ask failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
         waitSec = 90
       }
     }

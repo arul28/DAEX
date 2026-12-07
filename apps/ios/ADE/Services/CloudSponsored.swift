@@ -1050,7 +1050,7 @@ final class CloudSponsoredStore: ObservableObject {
         guard resets == resetCount else { return }
         prefetchedTurns.insert(key)
       } catch {
-        // Non-fatal background warm-up.
+        cloudSponsoredLog.notice("sponsored prefetch failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
       }
     }
   }

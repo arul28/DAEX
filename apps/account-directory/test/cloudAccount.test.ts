@@ -12358,9 +12358,7 @@ describe("Pricing v3's ad price", () => {
     });
 
     it("prefetch caches a card without writing proofs, resetting Free Models, or marking shown_by; visible reply-end counts once without re-asking Gravity", async () => {
-      Object.assign(harness.env, { GRAVITY_INFERENCE_KEY: "gr_inf_test", GRAVITY_INFERENCE: "all" });
-      setting("gravity_inference", "all");
-      harness.insert("cloud_free_model_consent", { user_id: OWNER, consent: "granted", email_hash: "f".repeat(64), decided_at: NOW, country: "US", terms_version: CLOUD_FREE_MODELS_TERMS_VERSION });
+      freeModels();
       harness.insert("cloud_free_model_chats", { user_id: OWNER, chat_id: "chat-1", first_at: clock, last_at: clock, requests: 1 });
       harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 200, input_tokens: 0, since_at: clock - HOUR, updated_at: clock });
       // Send got no fill: background turn-end prefetch retries with reply text and caches the fill.
@@ -12393,6 +12391,22 @@ describe("Pricing v3's ad price", () => {
       expect(gravity).toHaveLength(3);
       expect(harness.rows("select turn_id from cloud_ad_proofs where user_id = ? and chat_id = 'chat-unread-warm' and turn_id = 't-real-1'", OWNER)).toHaveLength(1);
       expect(harness.rows("select turn_id from cloud_sponsored_turns where user_id = ? and chat_id = 'chat-unread-warm' and turn_id = 'prefetch:latest'", OWNER)).toEqual([]);
+
+      // Unread warm-up (`prefetch:latest`) also atomically replaces an earlier send's `no_fill_send` row on visible open (zero extra Gravity call).
+      fill = false;
+      expect((await sendAsk({ chatId: "chat-unread-warm", turnId: "t-nofill-promote" })).ad).toBeNull();
+      fill = true;
+      expect((await ask({ chatId: "chat-unread-warm", turnId: "latest", phase: "prefetch" })).ad).toMatchObject({ brand: "Neon" });
+      const callsBeforePromote = gravity.length;
+      expect((await ask({ chatId: "chat-unread-warm", turnId: "t-nofill-promote" })).ad).toMatchObject({ brand: "Neon" });
+      expect(gravity).toHaveLength(callsBeforePromote);
+
+      // Anti-cheese target binding: a card prefetched for local Free Models (`instanceId: null`) never backs a cloud computer proof when later claimed.
+      harness.insert("cloud_free_model_chats", { user_id: OWNER, chat_id: "chat-fm-bound", first_at: clock, last_at: clock, requests: 1 });
+      harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk-1", chat_id: "chat-fm-bound", instance_id: INSTANCE, r2_key: "chats/fmb", updated_at: clock });
+      expect((await ask({ instanceId: null, chatId: "chat-fm-bound", turnId: "t-bound", phase: "prefetch" })).ad).toMatchObject({ brand: "Neon" });
+      expect((await ask({ instanceId: INSTANCE, chatId: "chat-fm-bound", turnId: "t-bound" })).ad).toMatchObject({ brand: "Neon" });
+      expect(harness.rows("select instance_id from cloud_ad_proofs where user_id = ? and chat_id = 'chat-fm-bound' and turn_id = 't-bound' and instance_id = ?", OWNER, INSTANCE)).toEqual([]);
     });
 
     it("stopped turns require server-verified 2-minute age; peer chats and first-turn launches pass while subagents stay blocked; recently ended Cloud iPhone chats keep reply ads without opening dead-phone cheese", async () => {
@@ -12409,13 +12423,25 @@ describe("Pricing v3's ad price", () => {
       expect((await ask({ chatId: "chat-peer", turnId: "t-peer" })).ad).toMatchObject({ brand: "Neon" });
       expect((await ask({ chatId: "chat-sub", turnId: "t-sub" })).reason).toBe("not_cloud");
 
-      // Brand-new launch chat passes before cloud_chat_copies uploads.
+      // Person-started launch chat passes before cloud_chat_copies uploads; agent-started/automation/CLI launches wait for copy verification.
       harness.insert("cloud_launches", {
         launch_id: "launch-first", user_id: OWNER, state: "done", kind: "lane", size_id: "small",
         instance_id: INSTANCE, session_id: "chat-brand-new", request_json: JSON.stringify({}),
         join_salt: "s", join_hash: "h", created_at: clock, updated_at: clock, expires_at: clock + DAY,
       });
+      harness.insert("cloud_launches", {
+        launch_id: "launch-agent", user_id: OWNER, state: "done", kind: "lane", size_id: "small",
+        instance_id: INSTANCE, session_id: "chat-agent-new", request_json: JSON.stringify({ madeBy: { kind: "agent", agent: "chat", chatSessionId: "chat-1" } }),
+        join_salt: "s", join_hash: "h", created_at: clock, updated_at: clock, expires_at: clock + DAY,
+      });
+      harness.insert("cloud_launches", {
+        launch_id: "launch-cli", user_id: OWNER, state: "done", kind: "chat", size_id: "small",
+        instance_id: INSTANCE, session_id: "chat-cli-new", request_json: JSON.stringify({ continueChat: { kind: "cli" } }),
+        join_salt: "s", join_hash: "h", created_at: clock, updated_at: clock, expires_at: clock + DAY,
+      });
       expect((await ask({ chatId: "chat-brand-new", turnId: "t-new" })).ad).toMatchObject({ brand: "Neon" });
+      expect((await ask({ chatId: "chat-agent-new", turnId: "t-agent-new" })).reason).toBe("not_cloud");
+      expect((await ask({ chatId: "chat-cli-new", turnId: "t-cli-new" })).reason).toBe("not_cloud");
 
       // Cloud iPhone ended before reply finished ("Side chat v2"): linked chat within 2h still gets reply card; >2h or unlinked rejected.
       harness.insert("cloud_phones", {
@@ -12432,6 +12458,12 @@ describe("Pricing v3's ad price", () => {
     it("sidebar background cards cover active background compute with one non-backing window proof, cover unread finished cloud chats with zero proofs and without clearing their own reply cards, and enforce the 5-minute gap", async () => {
       setting("gravity_routed_cards", "all");
       const sidebar = (body: Row = {}, send = texas) => ask({ phase: "sidebar", instanceId: null, chatId: "sidebar-host", turnId: "sidebar", format: "above_prompt", ...body }, send);
+      // Legal invariant: when starts-on notice is still due, sidebar refuses with `notice` and NEVER silently stamps `ad_notice_shown_at`.
+      harness.exec("delete from cloud_sponsored_consent where user_id = ?", OWNER);
+      harness.exec("update cloud_accounts set ad_notice_shown_at = null where user_id = ?", OWNER);
+      expect((await sidebar({ exceptInstanceId: INSTANCE })).reason).toBe("notice");
+      expect(harness.row("select ad_notice_shown_at from cloud_accounts where user_id = ?", OWNER).ad_notice_shown_at).toBeNull();
+      harness.exec("update cloud_accounts set ad_notice_shown_at = ? where user_id = ?", clock, OWNER);
       // Step 1: awake background cloud computers (SECOND, CHILD) need coverage; two-step needs_text check first.
       const check = await sidebar({ messages: [], exceptInstanceId: INSTANCE });
       expect(check).toMatchObject({ ad: null, reason: "needs_text", sidebar: { kind: "computer", count: 2 } });
@@ -12441,17 +12473,25 @@ describe("Pricing v3's ad price", () => {
       expect(bgCard.key).toMatch(/^sidebar:/);
       // Account 5-minute gap enforced immediately.
       expect((await sidebar({ exceptInstanceId: INSTANCE })).reason).toBe("too_soon");
-      // Step 2: once all active computers are asleep, sidebar covers recent unread finished cloud chat WITHOUT writing a proof or marking that chat's reply shown.
+      // Step 2: once all active computers are asleep, sidebar covers recent unsettled unread cloud chat WITHOUT writing a proof or marking its reply shown;
+      // settled chats are excluded, and the same unread activity receives at most one sidebar reminder.
       clock += 6 * 60_000;
       harness.exec("update cloud_computers set awake_since = null, status = 'sleeping' where user_id = ?", OWNER);
+      harness.exec("update cloud_chat_copies set settled_at = ? where user_id = ?", clock, OWNER);
+      saveChat("chat-settled-1", CHILD);
+      harness.exec("update cloud_chat_copies set updated_at = ?, last_activity_at = ?, settled_at = ? where chat_id = 'chat-settled-1'", clock, clock, clock);
+      expect((await sidebar({ messages: [], exceptChatId: "chat-local" })).reason).toBe("none_owed");
       saveChat("chat-unread-1", CHILD);
-      harness.exec("update cloud_chat_copies set updated_at = ? where chat_id = 'chat-unread-1'", clock);
+      harness.exec("update cloud_chat_copies set updated_at = ?, last_activity_at = ?, settled_at = null where chat_id = 'chat-unread-1'", clock, clock);
       const unreadCheck = await sidebar({ messages: [], exceptChatId: "chat-local" });
       expect(unreadCheck).toMatchObject({ ad: null, reason: "needs_text", sidebar: { kind: "unread", chatId: "chat-unread-1" } });
       const proofsBefore = harness.rows("select turn_id from cloud_ad_proofs where user_id = ?", OWNER).length;
       const unreadCard = await sidebar({ exceptChatId: "chat-local" });
       expect(unreadCard).toMatchObject({ ad: { brand: "Neon" }, proved: false, sidebar: { kind: "unread", chatId: "chat-unread-1" } });
       expect(harness.rows("select turn_id from cloud_ad_proofs where user_id = ?", OWNER)).toHaveLength(proofsBefore);
+      // Same unread chat does not re-trigger another sidebar reminder after the 5-minute gap without new activity.
+      clock += 6 * 60_000;
+      expect((await sidebar({ messages: [], exceptChatId: "chat-local" })).reason).toBe("none_owed");
       // Opening chat-unread-1 later still gets its own reply card (sidebar never marked it shown!).
       expect((await ask({ instanceId: CHILD, chatId: "chat-unread-1", turnId: "t-unread-reply" })).ad).toMatchObject({ brand: "Neon" });
     });

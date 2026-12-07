@@ -5139,6 +5139,11 @@ export type CloudSponsoredFormat = "below_reply" | "above_prompt" | "inline";
  * The server enforces every spacing with its own clock; these numbers only
  * keep a client from asking when it would be refused.
  */
+/** Server-owned key prefixes for timed, routed, and sidebar cards (defined here in the zero-dependency contract leaf to prevent circular init). */
+export const TIMED_KEY_PREFIX = "timed:";
+export const ROUTED_KEY_PREFIX = "routed:";
+export const SIDEBAR_KEY_PREFIX = "sidebar:";
+
 export type CloudSponsoredCardRules = {
   /**
    * A timed or routed card is asked for only after key or pointer input in

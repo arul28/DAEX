@@ -5,6 +5,9 @@ import { meterResetStatement } from "./freeModelsMeter";
 import {
   CLOUD_FULL_PRICE_WORK,
   CLOUD_PUBLIC_PRICING_PATH,
+  ROUTED_KEY_PREFIX,
+  SIDEBAR_KEY_PREFIX,
+  TIMED_KEY_PREFIX,
   type CloudPublicPricing,
   type CloudAdProofAnswer,
   type CloudAdsState,
@@ -830,10 +833,8 @@ export async function proofDayFull(env: GravityEnv, userId: string, now: number)
 
 type TargetColumn = "instance_id" | "phone_id";
 
-/** Server-owned card key prefixes (`sponsoredCards.ts` re-exports these). */
-export const TIMED_KEY_PREFIX = "timed:";
-export const ROUTED_KEY_PREFIX = "routed:";
-export const SIDEBAR_KEY_PREFIX = "sidebar:";
+/** Re-exported from `contract.ts` (zero-dependency leaf) to avoid circular init. */
+export { TIMED_KEY_PREFIX, ROUTED_KEY_PREFIX, SIDEBAR_KEY_PREFIX };
 
 /**
  * A routed or sidebar background card's proof (`sponsoredCards.ts`, keys

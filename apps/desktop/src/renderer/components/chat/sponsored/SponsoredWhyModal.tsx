@@ -176,7 +176,7 @@ export function SponsoredWhyModalHost() {
 
   if (!context) return null;
 
-  const paidPlan = account?.plan === "paid" && account?.rules === "paid";
+  const paidPlan = account?.plan === "paid" && account?.rules !== "free";
   const discountPct = account?.pricing?.ads.discountPct ?? 0;
   const timedMinutes = Math.max(1, Math.round(account?.sponsoredCards?.timed?.everyMinutes ?? 15));
   const copy = modalCopyFor(context, paidPlan, discountPct, timedMinutes);
