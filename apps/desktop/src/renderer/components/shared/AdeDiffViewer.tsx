@@ -1,20 +1,19 @@
 import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { Copy } from "@phosphor-icons/react";
 import { DEFAULT_VIRTUAL_FILE_METRICS, parsePatchFiles, Virtualizer as PierreVirtualizer } from "@pierre/diffs";
-import { FileDiff as PierreFileDiff, MultiFileDiff, PatchDiff, VirtualizerContext } from "@pierre/diffs/react";
+import { FileDiff as PierreFileDiff, MultiFileDiff, VirtualizerContext } from "@pierre/diffs/react";
 import type { FileContents, FileDiffMetadata, VirtualFileMetrics } from "@pierre/diffs/react";
 import type { FileDiff, FilePatch } from "../../../shared/types";
 import { MonacoDiffView, type MonacoDiffHandle } from "../lanes/MonacoDiffView";
 import { COLORS, MONO_FONT, SANS_FONT, outlineButton } from "../lanes/laneDesignTokens";
 import { useAppearanceStore } from "../../state/appearanceStore";
 import { cn } from "../ui/cn";
-import { isWhitespaceOnlyTextDiff, stripWhitespaceOnlyPatchChanges, type WhitespaceFilteredPatch } from "./diffWhitespace";
+import { isWhitespaceOnlyTextDiff, stripWhitespaceOnlyPatchChanges } from "./diffWhitespace";
 import {
   AdeDiffWorkerPoolProvider,
   DIFF_LINE_DIFF_TYPE,
   DIFF_THEMES,
   hashDiffContent,
-  makeDiffCacheKey,
 } from "./diffWorkerPool";
 import { readPersistedFlag, writePersistedFlag } from "./persistedFlag";
 import { FLOATING_FIND_BAR_RESERVE_PX, FindBar } from "./FindBar";
@@ -132,7 +131,7 @@ function makeFileContents(path: string, contents: string, suffix: string): FileC
   return {
     name: path,
     contents,
-    cacheKey: makeDiffCacheKey(path, suffix, contents),
+    cacheKey: `${path}:${suffix}:${hashDiffContent(contents)}`,
   };
 }
 
@@ -190,14 +189,14 @@ const IGNORE_WHITESPACE_PARSE_OPTIONS = { ignoreWhitespace: true } as const;
 const COMPACT_VIRTUAL_METRICS: VirtualFileMetrics = { ...DEFAULT_VIRTUAL_FILE_METRICS, lineHeight: 18 };
 const DEFAULT_VIRTUAL_METRICS: VirtualFileMetrics = { ...DEFAULT_VIRTUAL_FILE_METRICS, lineHeight: 20 };
 
-type DiffOptions = ComponentProps<typeof PatchDiff>["options"];
+type DiffOptions = ComponentProps<typeof PierreFileDiff>["options"];
 
 /** What the viewer's body draws, decided from its inputs before any JSX. */
 type DiffView =
   | { kind: "none" }
   | { kind: "binary"; path: string }
   | { kind: "whitespace-hidden" }
-  | { kind: "patch"; patch: string; fileDiff: FileDiffMetadata | null }
+  | { kind: "patch"; fileDiff: FileDiffMetadata }
   | { kind: "files"; oldFile: FileContents; newFile: FileContents }
   | { kind: "empty-patch"; path: string }
   | { kind: "no-text"; path: string };
@@ -207,10 +206,8 @@ type DiffViewInput = {
   /** The view is a patch (not two whole files). */
   usesPatch: boolean;
   activePath: string;
-  /** The patch as the renderer draws it; "" when there is none. */
-  normalizedPatch: string;
-  /** The patch with whitespace-only changes removed; null unless Ignore whitespace is on. */
-  filteredPatch: WhitespaceFilteredPatch | null;
+  /** True when Ignore whitespace hid every hunk in the patch. */
+  whitespaceOnlyPatch: boolean;
   /** Pre-parsed patch metadata with a deterministic cache key for Pierre's worker LRU cache. */
   parsedPatchDiff: FileDiffMetadata | null;
   /** The two files a non-patch view draws (possibly a truncated preview). */
@@ -226,17 +223,11 @@ function resolveDiffView(input: DiffViewInput): DiffView {
   if (input.binary) return { kind: "binary", path: input.activePath };
   if (input.usesPatch) {
     // Not while Ignore whitespace hides a whitespace-only patch: the full files would show what the toggle hid.
-    if (input.findExpandAll && input.patchFullFiles && !input.filteredPatch?.whitespaceOnly) {
+    if (input.findExpandAll && input.patchFullFiles && !input.whitespaceOnlyPatch) {
       return { kind: "files", oldFile: input.patchFullFiles.old, newFile: input.patchFullFiles.new };
     }
-    if (input.filteredPatch) {
-      return input.filteredPatch.whitespaceOnly
-        ? { kind: "whitespace-hidden" }
-        : { kind: "patch", patch: input.filteredPatch.patch, fileDiff: input.parsedPatchDiff };
-    }
-    if (input.normalizedPatch) {
-      return { kind: "patch", patch: input.normalizedPatch, fileDiff: input.parsedPatchDiff };
-    }
+    if (input.whitespaceOnlyPatch) return { kind: "whitespace-hidden" };
+    if (input.parsedPatchDiff) return { kind: "patch", fileDiff: input.parsedPatchDiff };
     return { kind: "empty-patch", path: input.activePath };
   }
   if (!input.files) return { kind: "none" };
@@ -259,10 +250,7 @@ function renderDiffView(
     case "whitespace-hidden":
       return <ViewerState title="Whitespace-only changes hidden" detail="Turn off Whitespace to see them." />;
     case "patch":
-      if (view.fileDiff) {
-        return <PierreFileDiff key={diffMountKey} fileDiff={view.fileDiff} options={options} metrics={metrics} />;
-      }
-      return <PatchDiff key={diffMountKey} patch={view.patch} options={options} metrics={metrics} />;
+      return <PierreFileDiff key={diffMountKey} fileDiff={view.fileDiff} options={options} metrics={metrics} />;
     case "files":
       return <MultiFileDiff key={diffMountKey} oldFile={view.oldFile} newFile={view.newFile} options={options} metrics={metrics} />;
     case "empty-patch":
@@ -293,6 +281,8 @@ export const AdeDiffViewer = forwardRef<AdeDiffViewerHandle, AdeDiffViewerProps>
   const findScrollRef = useRef<HTMLDivElement | null>(null);
   const contentContainerRef = useRef<HTMLDivElement | null>(null);
   const lastScrollTopRef = useRef(0);
+  const pendingScrollRestoreRef = useRef<number | null>(null);
+  const findQueryRef = useRef("");
   const hasMountedVirtualToggleRef = useRef(false);
   const [virtualizer] = useState<PierreVirtualizer | undefined>(() => (
     typeof window !== "undefined"
@@ -334,17 +324,18 @@ export const AdeDiffViewer = forwardRef<AdeDiffViewerHandle, AdeDiffViewerProps>
   const diffPath = diff?.path ?? "";
   const originalText = diff?.original.text ?? "";
   const modifiedText = diff?.modified.text ?? "";
+  const whitespaceModeSuffix = ignoreWhitespace ? "iw" : "ws";
   const normalizedPatch = useMemo(
     () => (patch ? normalizePatchForRenderer(patch) : ""),
     [patch],
   );
   const oldFile = useMemo(
-    () => (diff && !hasPatch ? makeFileContents(diffPath, originalText, "old") : null),
-    [diff, diffPath, hasPatch, originalText],
+    () => (diff && !hasPatch ? makeFileContents(diffPath, originalText, `old:${whitespaceModeSuffix}`) : null),
+    [diff, diffPath, hasPatch, originalText, whitespaceModeSuffix],
   );
   const newFile = useMemo(
-    () => (diff && !hasPatch ? makeFileContents(diffPath, modifiedText, "new") : null),
-    [diff, diffPath, hasPatch, modifiedText],
+    () => (diff && !hasPatch ? makeFileContents(diffPath, modifiedText, `new:${whitespaceModeSuffix}`) : null),
+    [diff, diffPath, hasPatch, modifiedText, whitespaceModeSuffix],
   );
   // The caller passed both sides complete: not binary, not truncated.
   const fullFilesAvailable = Boolean(
@@ -360,10 +351,13 @@ export const AdeDiffViewer = forwardRef<AdeDiffViewerHandle, AdeDiffViewerProps>
   const patchFullFiles = useMemo(
     () => (
       hasPatch && fullFilesAvailable && diff
-        ? { old: makeFileContents(diffPath, originalText, "old"), new: makeFileContents(diffPath, modifiedText, "new") }
+        ? {
+            old: makeFileContents(diffPath, originalText, `old:${whitespaceModeSuffix}`),
+            new: makeFileContents(diffPath, modifiedText, `new:${whitespaceModeSuffix}`),
+          }
         : null
     ),
-    [diff, diffPath, fullFilesAvailable, hasPatch, modifiedText, originalText],
+    [diff, diffPath, fullFilesAvailable, hasPatch, modifiedText, originalText, whitespaceModeSuffix],
   );
   // What find compares the drawn lines against: a file-pair view's own text (a
   // truncated preview's drawn lines all come from it), or a patch's full files.
@@ -381,8 +375,10 @@ export const AdeDiffViewer = forwardRef<AdeDiffViewerHandle, AdeDiffViewerProps>
     fullText: findFullText,
   });
   const suspendVirtualization = find.open;
+  findQueryRef.current = find.bar.query;
   useEffect(() => {
     lastScrollTopRef.current = 0;
+    pendingScrollRestoreRef.current = null;
   }, [activePath]);
   useLayoutEffect(() => {
     if (!hasMountedVirtualToggleRef.current) {
@@ -390,9 +386,74 @@ export const AdeDiffViewer = forwardRef<AdeDiffViewerHandle, AdeDiffViewerProps>
       return;
     }
     const scroller = findScrollRef.current;
-    if (scroller && lastScrollTopRef.current > 0) {
-      scroller.scrollTop = lastScrollTopRef.current;
+    const content = contentContainerRef.current;
+    const targetTop = lastScrollTopRef.current;
+    if (!scroller || targetTop <= 0) {
+      pendingScrollRestoreRef.current = null;
+      return;
     }
+    // When find opens with an active query, let useDiffFind drive scrolling to the match.
+    if (suspendVirtualization && findQueryRef.current.length > 0) {
+      pendingScrollRestoreRef.current = null;
+      return;
+    }
+    pendingScrollRestoreRef.current = targetTop;
+    let observer: ResizeObserver | null = null;
+    let settleTimer: ReturnType<typeof setTimeout> | null = null;
+    const cancel = () => {
+      pendingScrollRestoreRef.current = null;
+      observer?.disconnect();
+      observer = null;
+      if (settleTimer !== null) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      scroller.removeEventListener("wheel", cancel);
+      scroller.removeEventListener("pointerdown", cancel);
+      scroller.removeEventListener("touchstart", cancel);
+    };
+    const tryRestore = (): boolean => {
+      const target = pendingScrollRestoreRef.current;
+      if (target === null) return true;
+      if (suspendVirtualization && findQueryRef.current.length > 0) {
+        cancel();
+        return true;
+      }
+      const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      if (maxScroll >= target) {
+        scroller.scrollTop = target;
+        lastScrollTopRef.current = target;
+        cancel();
+        return true;
+      }
+      if (maxScroll > 0) {
+        scroller.scrollTop = maxScroll;
+      }
+      return false;
+    };
+    if (tryRestore()) return;
+    scroller.addEventListener("wheel", cancel, { passive: true });
+    scroller.addEventListener("pointerdown", cancel, { passive: true });
+    scroller.addEventListener("touchstart", cancel, { passive: true });
+    if (content && typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(() => {
+        tryRestore();
+      });
+      observer.observe(content);
+    }
+    settleTimer = setTimeout(() => {
+      const target = pendingScrollRestoreRef.current;
+      if (target !== null && !(suspendVirtualization && findQueryRef.current.length > 0)) {
+        const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        if (maxScroll > 0) {
+          const clamped = Math.min(target, maxScroll);
+          scroller.scrollTop = clamped;
+          lastScrollTopRef.current = clamped;
+        }
+      }
+      cancel();
+    }, 500);
+    return cancel;
   }, [suspendVirtualization]);
   const hasInlineDiffContent = Boolean(
     oldFile
@@ -446,8 +507,7 @@ export const AdeDiffViewer = forwardRef<AdeDiffViewerHandle, AdeDiffViewerProps>
     binary,
     usesPatch: hasPatch,
     activePath,
-    normalizedPatch,
-    filteredPatch,
+    whitespaceOnlyPatch: Boolean(filteredPatch?.whitespaceOnly),
     parsedPatchDiff,
     files: oldFile && newFile ? { old: oldFile, new: newFile } : null,
     patchFullFiles,
@@ -457,7 +517,15 @@ export const AdeDiffViewer = forwardRef<AdeDiffViewerHandle, AdeDiffViewerProps>
   });
   const isDiffRendered = view.kind === "patch" || view.kind === "files";
   const activeVirtualizer = suspendVirtualization ? undefined : virtualizer;
-  const diffMountKey = suspendVirtualization ? "find" : "virtual";
+  // Key on rendered target identity + compact + virtualization mode because
+  // `VirtualizedFileDiff.render()` retains its initial `this.fileDiff` via `??=`
+  // and `useFileDiffInstance` only applies `metrics` on mount.
+  const viewContentKey = view.kind === "patch"
+    ? (view.fileDiff.cacheKey ?? activePath)
+    : view.kind === "files"
+      ? `${view.oldFile.cacheKey ?? ""}:${view.newFile.cacheKey ?? ""}`
+      : "";
+  const diffMountKey = `${suspendVirtualization ? "find" : "virtual"}:${compact ? "c" : "d"}:${viewContentKey}`;
   const virtualMetrics = compact ? COMPACT_VIRTUAL_METRICS : DEFAULT_VIRTUAL_METRICS;
 
   return (
@@ -542,7 +610,12 @@ export const AdeDiffViewer = forwardRef<AdeDiffViewerHandle, AdeDiffViewerProps>
             <div
               ref={setScrollContainerRef}
               onScroll={(event) => {
-                lastScrollTopRef.current = event.currentTarget.scrollTop;
+                if (pendingScrollRestoreRef.current !== null) return;
+                const el = event.currentTarget;
+                if (el.scrollTop === 0 && el.scrollHeight <= el.clientHeight && lastScrollTopRef.current > 0) {
+                  return;
+                }
+                lastScrollTopRef.current = el.scrollTop;
               }}
               className="min-h-0 flex-1 overflow-auto"
               style={{ paddingTop: find.open ? FLOATING_FIND_BAR_RESERVE_PX : undefined }}

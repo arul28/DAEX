@@ -1,4 +1,4 @@
-import React, { useEffect, useState, type ReactNode } from "react";
+import React, { Fragment, useEffect, useState, type ReactNode } from "react";
 import { WorkerPoolContext } from "@pierre/diffs/react";
 import {
   getOrCreateWorkerPoolSingleton,
@@ -18,10 +18,36 @@ export const DIFF_LINE_DIFF_TYPE = "word" as const;
 const MAX_WORKER_POOL_SIZE = 2;
 const TOTAL_AST_LRU_CACHE_SIZE = 100;
 const IDLE_TEARDOWN_MS = 30_000;
+const WORKER_INIT_TIMEOUT_MS = 10_000;
 
 let activeViewers = 0;
 let teardownTimer: ReturnType<typeof setTimeout> | null = null;
+let initTimer: ReturnType<typeof setTimeout> | null = null;
+let workerPoolDisabled = false;
 let reportedWorkerInitFailure = false;
+let activePoolInstance: WorkerPoolManager | undefined;
+let activePoolReady = false;
+const poolFailureListeners = new Set<() => void>();
+
+function clearInitTimer(): void {
+  if (initTimer !== null) {
+    clearTimeout(initTimer);
+    initTimer = null;
+  }
+}
+
+function scheduleIdleTeardown(): void {
+  if (workerPoolDisabled || !activePoolInstance || activeViewers > 0 || teardownTimer !== null) return;
+  teardownTimer = setTimeout(() => {
+    teardownTimer = null;
+    if (activeViewers === 0) {
+      clearInitTimer();
+      activePoolInstance = undefined;
+      activePoolReady = false;
+      terminateWorkerPoolSingleton();
+    }
+  }, IDLE_TEARDOWN_MS);
+}
 
 function reportWorkerInitFailure(error: unknown): void {
   if (reportedWorkerInitFailure) return;
@@ -34,6 +60,23 @@ function reportWorkerInitFailure(error: unknown): void {
   });
 }
 
+function disableWorkerPool(error: unknown): void {
+  if (workerPoolDisabled) return;
+  workerPoolDisabled = true;
+  activePoolInstance = undefined;
+  activePoolReady = false;
+  clearInitTimer();
+  if (teardownTimer !== null) {
+    clearTimeout(teardownTimer);
+    teardownTimer = null;
+  }
+  reportWorkerInitFailure(error);
+  terminateWorkerPoolSingleton();
+  for (const notify of poolFailureListeners) {
+    notify();
+  }
+}
+
 function resolveWorkerPoolSize(): number {
   const cores = typeof navigator !== "undefined" ? navigator.hardwareConcurrency : 0;
   if (!Number.isFinite(cores) || cores <= 0) return MAX_WORKER_POOL_SIZE;
@@ -41,34 +84,77 @@ function resolveWorkerPoolSize(): number {
 }
 
 function createDiffWorker(): Worker {
+  let worker: Worker;
   try {
-    return new PierreDiffWorker();
+    worker = new PierreDiffWorker();
   } catch (error) {
-    reportWorkerInitFailure(error);
+    disableWorkerPool(error);
     throw error;
   }
+  const onPreReadyError = (event: ErrorEvent) => {
+    if (activePoolReady) {
+      worker.removeEventListener("error", onPreReadyError);
+      return;
+    }
+    disableWorkerPool(event.error ?? new Error(event.message || "Diff highlighter worker failed to start"));
+  };
+  worker.addEventListener("error", onPreReadyError);
+  return worker;
 }
 
 function acquireWorkerPool(): WorkerPoolManager | undefined {
-  if (typeof window === "undefined" || typeof Worker === "undefined") {
+  if (workerPoolDisabled || typeof window === "undefined" || typeof Worker === "undefined") {
     return undefined;
   }
-  if (teardownTimer !== null) {
-    clearTimeout(teardownTimer);
-    teardownTimer = null;
+  let pool: WorkerPoolManager;
+  try {
+    pool = getOrCreateWorkerPoolSingleton({
+      poolOptions: {
+        workerFactory: createDiffWorker,
+        poolSize: resolveWorkerPoolSize(),
+        totalASTLRUCacheSize: TOTAL_AST_LRU_CACHE_SIZE,
+      },
+      highlighterOptions: {
+        theme: DIFF_THEMES,
+        lineDiffType: DIFF_LINE_DIFF_TYPE,
+        preferredHighlighter: "shiki-js",
+      },
+    });
+  } catch (error) {
+    disableWorkerPool(error);
+    return undefined;
   }
-  return getOrCreateWorkerPoolSingleton({
-    poolOptions: {
-      workerFactory: createDiffWorker,
-      poolSize: resolveWorkerPoolSize(),
-      totalASTLRUCacheSize: TOTAL_AST_LRU_CACHE_SIZE,
-    },
-    highlighterOptions: {
-      theme: DIFF_THEMES,
-      lineDiffType: DIFF_LINE_DIFF_TYPE,
-      preferredHighlighter: "shiki-js",
-    },
-  });
+  if (pool !== activePoolInstance) {
+    activePoolInstance = pool;
+    activePoolReady = pool.isInitialized();
+    if (!activePoolReady) {
+      clearInitTimer();
+      initTimer = setTimeout(() => {
+        initTimer = null;
+        if (activePoolInstance === pool && !activePoolReady) {
+          disableWorkerPool(new Error("Diff highlighter worker pool timed out during initialization"));
+        }
+      }, WORKER_INIT_TIMEOUT_MS);
+      void pool.initialize().then(
+        () => {
+          if (activePoolInstance !== pool) return;
+          activePoolReady = true;
+          clearInitTimer();
+        },
+        (error) => {
+          if (activePoolInstance !== pool) return;
+          disableWorkerPool(error);
+        },
+      );
+    }
+  }
+  if (workerPoolDisabled) {
+    return undefined;
+  }
+  // Keep an idle teardown armed until a viewer's effect actually commits, so
+  // an aborted render (StrictMode, Suspense, or error boundary) never leaks workers.
+  scheduleIdleTeardown();
+  return pool;
 }
 
 /**
@@ -88,43 +174,48 @@ export function hashDiffContent(text: string): string {
   return `${len}:${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
 }
 
-export function makeDiffCacheKey(path: string, suffix: string, contents: string): string {
-  return `${path}:${suffix}:${hashDiffContent(contents)}`;
-}
-
 /**
  * Lazy singleton `@pierre/diffs` worker pool provider.
  *
  * Workers spawn only when the first diff viewer mounts (zero startup cost) and
  * stay warm for 30 s after the last viewer unmounts so switching files or
  * expanding/collapsing PR files keeps Shiki grammars and the AST LRU cache hot.
+ * If workers fail to initialize (sync error, async Worker error, or timeout),
+ * mounted viewers fall back seamlessly to main-thread highlighting.
  */
 export function AdeDiffWorkerPoolProvider({ children }: { children: ReactNode }) {
-  const [poolManager] = useState<WorkerPoolManager | undefined>(() => acquireWorkerPool());
+  const [poolManager, setPoolManager] = useState<WorkerPoolManager | undefined>(() => acquireWorkerPool());
 
   useEffect(() => {
     if (!poolManager) return;
+    if (workerPoolDisabled) {
+      setPoolManager(undefined);
+      return;
+    }
+    if (poolManager !== activePoolInstance) {
+      const freshPool = acquireWorkerPool();
+      if (freshPool !== poolManager) {
+        setPoolManager(freshPool);
+        return;
+      }
+    }
+    const onPoolDisabled = () => setPoolManager(undefined);
+    poolFailureListeners.add(onPoolDisabled);
     activeViewers += 1;
     if (teardownTimer !== null) {
       clearTimeout(teardownTimer);
       teardownTimer = null;
     }
     return () => {
+      poolFailureListeners.delete(onPoolDisabled);
       activeViewers = Math.max(0, activeViewers - 1);
-      if (activeViewers === 0 && teardownTimer === null) {
-        teardownTimer = setTimeout(() => {
-          teardownTimer = null;
-          if (activeViewers === 0) {
-            terminateWorkerPoolSingleton();
-          }
-        }, IDLE_TEARDOWN_MS);
-      }
+      scheduleIdleTeardown();
     };
   }, [poolManager]);
 
   return (
     <WorkerPoolContext.Provider value={poolManager}>
-      {children}
+      <Fragment key={poolManager ? "worker" : "main"}>{children}</Fragment>
     </WorkerPoolContext.Provider>
   );
 }

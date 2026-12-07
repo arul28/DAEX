@@ -10,6 +10,10 @@ struct WorkThreadEntityLane: Equatable {
   let id: String
   let name: String
   let colorHex: String?
+
+  var facts: WorkThreadEntityFacts {
+    WorkThreadEntityFacts(label: name, colorHex: colorHex, live: nil)
+  }
 }
 
 /// One chat the rules can name, with its title and live state for the dot.
@@ -22,6 +26,10 @@ struct WorkThreadEntitySession: Equatable {
   let id: String
   let title: String?
   let live: Live?
+
+  var facts: WorkThreadEntityFacts {
+    WorkThreadEntityFacts(label: title, colorHex: nil, live: live)
+  }
 }
 
 /// What a chip's lane or chat really is right now. The parse only knows an
@@ -106,33 +114,12 @@ struct WorkThreadEntityLookup {
   /// The live facts for a `"lane:<id>"` or `"chat:<id>"` key.
   func facts(forKey key: String) -> WorkThreadEntityFacts? {
     if key.hasPrefix("lane:") {
-      let id = String(key.dropFirst(5))
-      guard let lane = laneById[id] else { return nil }
-      return WorkThreadEntityFacts(label: lane.name, colorHex: lane.colorHex, live: nil)
+      return laneById[String(key.dropFirst(5))]?.facts
     }
     if key.hasPrefix("chat:") {
-      let id = String(key.dropFirst(5))
-      guard let session = sessionById[id] else { return nil }
-      return WorkThreadEntityFacts(label: session.title, colorHex: nil, live: session.live)
+      return sessionById[String(key.dropFirst(5))]?.facts
     }
     return nil
-  }
-
-  /// Deterministic fingerprint of live facts for a specific set of referenced
-  /// entity keys. Used to validate cached renders without re-parsing when an
-  /// unrelated background session changes state.
-  func factsFingerprint(for keys: Set<String>) -> String {
-    guard !keys.isEmpty else { return "" }
-    return keys.sorted().map { key in
-      guard let facts = facts(forKey: key) else { return "\(key)=\u{0}" }
-      let liveTag: String
-      switch facts.live {
-      case .running: liveTag = "r"
-      case .waiting: liveTag = "w"
-      case nil: liveTag = ""
-      }
-      return "\(key)=\(facts.label ?? "")\u{1}\(facts.colorHex ?? "")\u{1}\(liveTag)"
-    }.joined(separator: "\u{2}")
   }
 
   /// The live facts for a lane or chat chip, from a mention or an `ade://`
@@ -617,18 +604,10 @@ final class WorkThreadEntityDirectory: ObservableObject {
     var nextFactsByKey: [String: WorkThreadEntityFacts] = [:]
     nextFactsByKey.reserveCapacity(lanes.count + sessions.count)
     for lane in lanes {
-      nextFactsByKey["lane:\(lane.id.lowercased())"] = WorkThreadEntityFacts(
-        label: lane.name,
-        colorHex: lane.colorHex,
-        live: nil
-      )
+      nextFactsByKey["lane:\(lane.id.lowercased())"] = lane.facts
     }
     for session in sessions {
-      nextFactsByKey["chat:\(session.id.lowercased())"] = WorkThreadEntityFacts(
-        label: session.title,
-        colorHex: nil,
-        live: session.live
-      )
+      nextFactsByKey["chat:\(session.id.lowercased())"] = session.facts
     }
 
     var changedFactKeys = Set<String>()

@@ -70,13 +70,12 @@ struct WorkInlineMarkdownText: View {
   /// (`structurePublisher`), or when a lane/chat this paragraph actually
   /// references updates its live facts (`factsPublisher`). Avoids holding
   /// `@ObservedObject WorkThreadEntityDirectory.shared` on every leaf paragraph.
-  @State private var structureVersion = 0
-  @State private var factsVersion = 0
+  @State private var entityVersion = 0
   @Environment(\.workMarkdownForeground) private var foregroundOverride
   @Environment(\.workSkillInstructions) private var skillInstructions
 
   var body: some View {
-    let _ = (structureVersion, factsVersion)
+    let _ = entityVersion
     let directory = WorkThreadEntityDirectory.shared
     let rendered = workThreadEntityRenderResult(
       text,
@@ -95,8 +94,7 @@ struct WorkInlineMarkdownText: View {
         if rendered.mayContainEntity {
           WorkThreadEntityObserver(
             referencedEntityKeys: rendered.referencedEntityKeys,
-            structureVersion: $structureVersion,
-            factsVersion: $factsVersion
+            entityVersion: $entityVersion
           )
         }
       }
@@ -122,21 +120,20 @@ struct WorkInlineMarkdownText: View {
 /// without observing ephemeral `session.live` / `title` / `colorHex` churn.
 private struct WorkThreadEntityObserver: View {
   let referencedEntityKeys: Set<String>
-  @Binding var structureVersion: Int
-  @Binding var factsVersion: Int
+  @Binding var entityVersion: Int
 
   var body: some View {
     Color.clear
       .frame(width: 0, height: 0)
       .accessibilityHidden(true)
-      .onReceive(WorkThreadEntityDirectory.shared.structurePublisher) { next in
-        if structureVersion != next { structureVersion = next }
+      .onReceive(WorkThreadEntityDirectory.shared.structurePublisher) { _ in
+        entityVersion &+= 1
       }
       .background {
         if !referencedEntityKeys.isEmpty {
           WorkThreadEntityFactsObserver(
             referencedEntityKeys: referencedEntityKeys,
-            factsVersion: $factsVersion
+            entityVersion: $entityVersion
           )
         }
       }
@@ -147,7 +144,7 @@ private struct WorkThreadEntityObserver: View {
 /// wakes the paragraph ONLY when one of its own referenced keys changes.
 private struct WorkThreadEntityFactsObserver: View {
   let referencedEntityKeys: Set<String>
-  @Binding var factsVersion: Int
+  @Binding var entityVersion: Int
 
   var body: some View {
     Color.clear
@@ -155,7 +152,7 @@ private struct WorkThreadEntityFactsObserver: View {
       .accessibilityHidden(true)
       .onReceive(WorkThreadEntityDirectory.shared.factsPublisher) { changedKeys in
         if !changedKeys.isDisjoint(with: referencedEntityKeys) {
-          factsVersion &+= 1
+          entityVersion &+= 1
         }
       }
   }
@@ -219,13 +216,14 @@ private final class WorkThreadEntityCacheBox {
   /// Lane/chat keys (`"lane:<id>"`, `"chat:<id>"`) referenced in this render.
   /// Empty for negative matches and static chips (PRs, commits, skills, etc.).
   let referencedEntityKeys: Set<String>
-  /// Snapshot of `lookup.factsFingerprint(for: referencedEntityKeys)` when cached.
-  let factsFingerprint: String
+  /// Snapshot of live facts for each referenced key when cached, compared
+  /// directly via `Equatable` on cache hit without allocating strings.
+  let referencedFacts: [String: WorkThreadEntityFacts?]
 
-  init(_ value: AttributedString, referencedEntityKeys: Set<String>, factsFingerprint: String) {
+  init(_ value: AttributedString, referencedFacts: [String: WorkThreadEntityFacts?]) {
     self.value = value
-    self.referencedEntityKeys = referencedEntityKeys
-    self.factsFingerprint = factsFingerprint
+    self.referencedEntityKeys = Set(referencedFacts.keys)
+    self.referencedFacts = referencedFacts
   }
 }
 
@@ -245,33 +243,19 @@ private let workThreadEntityCache: NSCache<NSString, WorkThreadEntityCacheBox> =
   return cache
 }()
 
-/// Counts full cache-miss parses (markdown + entity scan) in
-/// `workThreadEntityRenderResult` so tests and benchmarks can assert zero
-/// redundant parses on cache hits and across unrelated `session.live` changes.
-private(set) var workThreadEntityParseMissCount = 0
-
 func workPurgeThreadEntityCache() {
   workThreadEntityCache.removeAllObjects()
 }
 
+#if DEBUG
+/// Counts full cache-miss parses (markdown + entity scan) in
+/// `workThreadEntityRenderResult` so tests can assert zero redundant parses on
+/// cache hits and across unrelated `session.live` changes.
+private(set) var workThreadEntityParseMissCount = 0
+
 func workResetThreadEntityCacheForTesting() {
   workThreadEntityCache.removeAllObjects()
   workThreadEntityParseMissCount = 0
-}
-
-func workTextMayContainThreadEntity(_ text: String) -> Bool {
-  text.contains("`") || text.contains("-") || text.contains("#") || text.contains("@") || text.contains("ade://") || text.contains("daex://")
-}
-
-private func workThreadEntityCacheKey(
-  _ text: String,
-  lookupRevision: Int,
-  day: Int,
-  tintChips: Bool,
-  revealedTimes: Set<String>
-) -> NSString {
-  let revealed = revealedTimes.isEmpty ? "" : revealedTimes.sorted().joined(separator: "\u{1}")
-  return "\(workStableDigest(text)):\(lookupRevision):\(day):\(tintChips ? 1 : 0):\(revealed)" as NSString
 }
 
 func workThreadEntityCacheHolds(
@@ -280,15 +264,36 @@ func workThreadEntityCacheHolds(
   tintChips: Bool = true,
   revealedTimes: Set<String> = []
 ) -> Bool {
-  let day = Int(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)
   let key = workThreadEntityCacheKey(
     text,
     lookupRevision: lookupRevision,
-    day: day,
     tintChips: tintChips,
     revealedTimes: revealedTimes
   )
   return workThreadEntityCache.object(forKey: key) != nil
+}
+#endif
+
+func workTextMayContainThreadEntity(_ text: String) -> Bool {
+  if text.contains("`") || text.contains("-") || text.contains("#") || text.contains("@") {
+    return true
+  }
+  guard text.contains("://") else { return false }
+  return text.range(of: "ade://", options: .caseInsensitive) != nil
+    || text.range(of: "daex://", options: .caseInsensitive) != nil
+}
+
+private func workThreadEntityCacheKey(
+  _ text: String,
+  lookupRevision: Int,
+  tintChips: Bool,
+  revealedTimes: Set<String>
+) -> NSString {
+  // The local day is part of the key: a timestamp formatted "today" as a bare
+  // time must gain its date after midnight, not stay cached as today's.
+  let day = Int(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)
+  let revealed = revealedTimes.isEmpty ? "" : revealedTimes.sorted().joined(separator: "\u{1}")
+  return "\(workStableDigest(text)):\(lookupRevision):\(day):\(tintChips ? 1 : 0):\(revealed)" as NSString
 }
 
 /// Inline markdown with the ADE things an agent names drawn as chips: the
@@ -298,24 +303,6 @@ func workThreadEntityCacheHolds(
 /// existing links are never rewritten, except an `ade://` link this build
 /// understands, which becomes the same pill. Code blocks never reach here.
 /// "`lane-name` (`lane-id`)" names one lane twice, so the echo is dropped.
-func workThreadEntityAttributedString(
-  _ text: String,
-  intermediate: Bool,
-  lookup: WorkThreadEntityLookup,
-  lookupRevision: Int,
-  revealedTimes: Set<String>,
-  tintChips: Bool = true
-) -> AttributedString {
-  workThreadEntityRenderResult(
-    text,
-    intermediate: intermediate,
-    lookup: lookup,
-    lookupRevision: lookupRevision,
-    revealedTimes: revealedTimes,
-    tintChips: tintChips
-  ).attributed
-}
-
 func workThreadEntityRenderResult(
   _ text: String,
   intermediate: Bool,
@@ -334,19 +321,15 @@ func workThreadEntityRenderResult(
   }
   // Check the decorated entity cache BEFORE parsing inline markdown so cache
   // hits do zero `markdownAttributedString` work and zero regex matching.
-  // The local day is part of the key: a timestamp formatted "today" as a bare
-  // time must gain its date after midnight, not stay cached as today's.
-  let day = Int(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)
   let key = workThreadEntityCacheKey(
     text,
     lookupRevision: lookupRevision,
-    day: day,
     tintChips: tintChips,
     revealedTimes: revealedTimes
   )
   if !intermediate, let cached = workThreadEntityCache.object(forKey: key) {
-    if cached.referencedEntityKeys.isEmpty
-      || lookup.factsFingerprint(for: cached.referencedEntityKeys) == cached.factsFingerprint {
+    if cached.referencedFacts.isEmpty
+      || cached.referencedFacts.allSatisfy({ lookup.facts(forKey: $0.key) == $0.value }) {
       return WorkThreadEntityRenderResult(
         attributed: cached.value,
         referencedEntityKeys: cached.referencedEntityKeys,
@@ -355,7 +338,9 @@ func workThreadEntityRenderResult(
     }
   }
 
+  #if DEBUG
   workThreadEntityParseMissCount &+= 1
+  #endif
   let base = markdownAttributedString(text, intermediate: intermediate)
   let cacheCost = max(1, text.utf8.count * 4)
 
@@ -417,7 +402,7 @@ func workThreadEntityRenderResult(
   guard changed else {
     if !intermediate {
       workThreadEntityCache.setObject(
-        WorkThreadEntityCacheBox(base, referencedEntityKeys: [], factsFingerprint: ""),
+        WorkThreadEntityCacheBox(base, referencedFacts: [:]),
         forKey: key,
         cost: cacheCost
       )
@@ -446,17 +431,21 @@ func workThreadEntityRenderResult(
     pieces.removeSubrange((index + 1)...(index + 2))
   }
 
-  var referencedEntityKeys = Set<String>()
+  var referencedFacts: [String: WorkThreadEntityFacts?] = [:]
   var out = AttributedString()
   for piece in pieces {
     switch piece {
     case .keep(let value):
       out.append(value)
     case .entity(.chip(let chip)):
+      let chipFacts: WorkThreadEntityFacts?
       if let factKey = WorkThreadEntityLookup.entityFactKey(for: chip) {
-        referencedEntityKeys.insert(factKey)
+        let resolved = lookup.facts(forKey: factKey)
+        referencedFacts[factKey] = resolved
+        chipFacts = resolved
+      } else {
+        chipFacts = nil
       }
-      let chipFacts = lookup.facts(for: chip)
       out.append(
         workChipPill(
           chip,
@@ -479,17 +468,17 @@ func workThreadEntityRenderResult(
       out.append(run)
     }
   }
+  let referencedKeys = Set(referencedFacts.keys)
   if !intermediate {
-    let fingerprint = lookup.factsFingerprint(for: referencedEntityKeys)
     workThreadEntityCache.setObject(
-      WorkThreadEntityCacheBox(out, referencedEntityKeys: referencedEntityKeys, factsFingerprint: fingerprint),
+      WorkThreadEntityCacheBox(out, referencedFacts: referencedFacts),
       forKey: key,
       cost: cacheCost
     )
   }
   return WorkThreadEntityRenderResult(
     attributed: out,
-    referencedEntityKeys: referencedEntityKeys,
+    referencedEntityKeys: referencedKeys,
     mayContainEntity: true
   )
 }

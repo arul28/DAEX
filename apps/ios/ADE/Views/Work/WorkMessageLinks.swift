@@ -158,13 +158,13 @@ func workAssistantMarkdownLinks(_ texts: [String], lookup: WorkThreadEntityLooku
   var links: [WorkMessageLink] = []
   var seen: Set<String> = []
   for text in texts where !text.isEmpty {
-    let attributed = workThreadEntityAttributedString(
+    let attributed = workThreadEntityRenderResult(
       text,
       intermediate: false,
       lookup: lookup,
       lookupRevision: lookupRevision,
       revealedTimes: []
-    )
+    ).attributed
     for link in workMessageLinks(in: attributed) where seen.insert(link.id).inserted {
       links.append(link)
       if links.count >= workMessageLinkMenuLimit { return links }
@@ -230,7 +230,7 @@ struct WorkMessageLinkMenuItems: View {
     let links: [WorkMessageLink] = {
       switch source {
       case .assistant(let texts):
-        return workAssistantMarkdownLinks(texts, lookup: directory.lookup, lookupRevision: directory.revision)
+        return workAssistantMarkdownLinks(texts, lookup: directory.lookup, lookupRevision: directory.structureRevision)
       case .user(let text, let attachments):
         return workUserMessageLinks(text, lookup: directory.lookup, attachments: attachments)
       }

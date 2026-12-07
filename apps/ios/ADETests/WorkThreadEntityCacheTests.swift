@@ -98,12 +98,8 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     XCTAssertTrue(first.referencedEntityKeys.isEmpty)
     XCTAssertTrue(workThreadEntityCacheHolds(text, lookupRevision: 1))
 
-    // Purge only the underlying inline markdown cache so any fallthrough to
-    // `markdownAttributedString` would repopulate it, while keeping the
-    // decorated entity cache warm.
-    // Re-seed entity cache by rendering first, then verify a direct cache hit
-    // without touching workMarkdownCache (note workPurgeMarkdownRenderCaches
-    // also purges workThreadEntityCache on memory warnings).
+    // Re-rendering the same paragraph at the same structural revision must hit
+    // `workThreadEntityCache` directly without incrementing parse misses.
     let second = workThreadEntityRenderResult(
       text,
       intermediate: false,
@@ -114,6 +110,11 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     XCTAssertEqual(second.attributed, first.attributed)
     XCTAssertEqual(workThreadEntityParseMissCount, 1, "Cache hit must not re-run markdown or entity parsing")
     XCTAssertTrue(workThreadEntityCacheHolds(text, lookupRevision: 1))
+
+    // Uppercase custom deeplink schemes still enter the entity pass.
+    XCTAssertTrue(workTextMayContainThreadEntity("Open ADE://pr/42 now"))
+    XCTAssertTrue(workTextMayContainThreadEntity("See DAEX://session/abc123"))
+    XCTAssertFalse(workTextMayContainThreadEntity("Plain prose without triggers"))
 
     // Memory-warning purge drops both caches together.
     workPurgeMarkdownRenderCaches()
@@ -314,13 +315,41 @@ final class WorkThreadEntityCacheTests: XCTestCase {
 
   func testNewLaneBumpsStructureRevisionAndMatchesPreviouslyNegativeParagraph() {
     let directory = WorkThreadEntityDirectory()
-    let laneId = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+    let bgLaneId = "aaaaaaaa-0000-0000-0000-000000000001"
+    let bgSessionId = "bbbbbbbb-0000-0000-0000-000000000001"
+    let newLaneId = "ffffffff-ffff-ffff-ffff-ffffffffffff"
     let paragraph = "Working inside `new-feature-lane` right now."
 
     var structureEvents: [Int] = []
     let cancellable = directory.structurePublisher.sink { structureEvents.append($0) }
     defer { cancellable.cancel() }
 
+    // Seed an existing lane + idle session (revision == 1, structureRevision == 1).
+    let bgLane = makeLane(id: bgLaneId, name: "bg-lane")
+    directory.record(
+      lanes: [bgLane],
+      sessions: [makeSession(id: bgSessionId, laneId: bgLaneId, title: "BG", status: "idle", runtimeState: "idle")]
+    )
+    XCTAssertEqual(directory.revision, 1)
+    XCTAssertEqual(directory.structureRevision, 1)
+
+    // A background live-state flip bumps `revision` to 2 while `structureRevision` stays 1.
+    directory.record(
+      lanes: [bgLane],
+      sessions: [makeSession(id: bgSessionId, laneId: bgLaneId, title: "BG", status: "running", runtimeState: "running")]
+    )
+    XCTAssertEqual(directory.revision, 2)
+    XCTAssertEqual(directory.structureRevision, 1)
+
+    // Both `workAssistantMarkdownLinks` (message link menu) and `WorkInlineMarkdownText`
+    // share `workThreadEntityCache` keyed by `structureRevision` (1). Passing `revision` (2)
+    // here would poison revision 2 with a negative match before the new lane is added.
+    let linksBefore = workAssistantMarkdownLinks(
+      [paragraph],
+      lookup: directory.lookup,
+      lookupRevision: directory.structureRevision
+    )
+    XCTAssertTrue(linksBefore.isEmpty)
     let before = workThreadEntityRenderResult(
       paragraph,
       intermediate: false,
@@ -330,8 +359,13 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     )
     XCTAssertTrue(before.referencedEntityKeys.isEmpty)
 
-    directory.record(lanes: [makeLane(id: laneId, name: "new-feature-lane")], sessions: [])
-    XCTAssertEqual(structureEvents, [1])
+    // Adding `new-feature-lane` bumps `structureRevision` to 2.
+    directory.record(
+      lanes: [bgLane, makeLane(id: newLaneId, name: "new-feature-lane")],
+      sessions: [makeSession(id: bgSessionId, laneId: bgLaneId, title: "BG", status: "running", runtimeState: "running")]
+    )
+    XCTAssertEqual(structureEvents, [1, 2])
+    XCTAssertEqual(directory.structureRevision, 2)
 
     let after = workThreadEntityRenderResult(
       paragraph,
@@ -340,7 +374,13 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       lookupRevision: directory.structureRevision,
       revealedTimes: []
     )
-    XCTAssertEqual(after.referencedEntityKeys, ["lane:\(laneId)"])
+    XCTAssertEqual(after.referencedEntityKeys, ["lane:\(newLaneId)"])
+    let linksAfter = workAssistantMarkdownLinks(
+      [paragraph],
+      lookup: directory.lookup,
+      lookupRevision: directory.structureRevision
+    )
+    XCTAssertEqual(linksAfter.count, 1)
   }
 
   func testCacheCapacityHoldsDenseReplyWithoutThrashing() {
