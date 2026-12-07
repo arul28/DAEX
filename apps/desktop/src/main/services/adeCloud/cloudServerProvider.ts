@@ -8,7 +8,7 @@
  * already one plain sentence; that sentence is the error the person sees.
  */
 
-import { getSharedCloudApiEtagCache } from "../../../shared/cloudApiClient";
+import { bumpSharedCloudWriteEpoch, getSharedCloudApiEtagCache } from "../../../shared/cloudApiClient";
 import { cloudClientHeaders } from "../../../shared/cloudClientHeaders";
 import { InFlightGetCoalescer, jwtSubjectScope, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
 import { CLOUD_COMPUTER_LIMIT_CODE, readCloudComputerLimitDetail, readCloudPlanCleanup, readCloudReferralSummary, type CloudAccountState, type CloudComputerLimitDetail, type CloudComputerStatus, type CloudFreeUnlockResult } from "../../../shared/adeCloud";
@@ -207,6 +207,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     } = {},
   ): Promise<unknown> {
     if (method !== "GET") {
+      bumpSharedCloudWriteEpoch();
       coalescer.invalidateWrites();
     }
     const base = deps.baseUrl()?.replace(/\/+$/, "");
@@ -306,6 +307,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
         throw failure;
       }
       if (method !== "GET") {
+        bumpSharedCloudWriteEpoch();
         coalescer.invalidateWrites();
         sharedEtag.clear();
       } else if (etagCache && conditionalSubject && body !== null && startWriteEpoch === coalescer.currentWriteEpoch() && (!init.validate || init.validate(body))) {

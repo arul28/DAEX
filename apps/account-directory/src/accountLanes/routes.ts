@@ -202,7 +202,7 @@ type IndexRow = {
 };
 
 type CloudStatusRow = {
-  machine_key: string;
+  machine_key_lower: string;
   status: string;
 };
 
@@ -232,7 +232,7 @@ async function handleList(url: URL, env: AccountLaneEnv, userId: string, now: nu
       where ${where.join(" and ")} order by l.updated_at desc limit ?
     `).bind(...binds, MAX_LIST),
     env.DB.prepare(`
-      select machine_key, status
+      select lower(machine_key) as machine_key_lower, status
       from cloud_computers
       where user_id = ? and deleted_at is null and machine_key is not null
       order by created_at desc
@@ -241,9 +241,12 @@ async function handleList(url: URL, env: AccountLaneEnv, userId: string, now: nu
   const rows = (lanesResult?.results ?? []) as IndexRow[];
   const cloudStatusByKey = new Map<string, string>();
   for (const computer of (cloudResult?.results ?? []) as CloudStatusRow[]) {
-    const key = computer.machine_key.toLowerCase();
+    // Use SQLite's `lower(machine_key)` directly so non-ASCII characters (e.g.
+    // Kelvin sign U+212A) match SQLite's ASCII-only folding identically.
     // Ordered by `created_at desc`, so the first row per machine key wins.
-    if (!cloudStatusByKey.has(key)) cloudStatusByKey.set(key, computer.status);
+    if (!cloudStatusByKey.has(computer.machine_key_lower)) {
+      cloudStatusByKey.set(computer.machine_key_lower, computer.status);
+    }
   }
   const configured = Number(env.ONLINE_WINDOW_MS);
   const windowMs = Number.isFinite(configured) && configured >= 0 ? Math.trunc(configured) : DEFAULT_ONLINE_WINDOW_MS;

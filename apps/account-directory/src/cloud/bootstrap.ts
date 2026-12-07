@@ -29,7 +29,7 @@ async function loadBootstrapCloudSnapshot(
   now: number,
   options: { account?: AccountRow; includeSpend: boolean },
 ) {
-  const account = options.account ?? await loadAccount(env, userId, now);
+  const initialAccount = options.account ?? await loadAccount(env, userId, now);
   const statements: D1PreparedStatement[] = [...accountSnapshotStatements(env.DB, userId)];
   if (options.includeSpend) {
     statements.push(settledSpendStatement(env.DB, userId));
@@ -44,11 +44,15 @@ async function loadBootstrapCloudSnapshot(
     }),
     readCloudSettings(env).catch(() => undefined),
   ]);
+  // Always pair the response's account fields with the exact same `cloud_accounts`
+  // row from which `liveUsedMilli` was computed in the atomic batch.
+  let account: AccountRow = initialAccount;
   let liveComputers: ComputerRow[];
   let liveUsed: number;
   let settled: Map<string, number> | null = null;
   if (batchResults) {
     const parsed = parseAccountSnapshot(batchResults, now);
+    if (parsed.account) account = parsed.account;
     liveComputers = parsed.computers;
     liveUsed = parsed.liveUsedMilli ?? liveUsedMilli(account, [], now);
     if (options.includeSpend) {
@@ -56,6 +60,7 @@ async function loadBootstrapCloudSnapshot(
     }
   } else {
     const fallback = await accountWithUnsettledPhones(env, userId, now);
+    if (fallback.account) account = fallback.account;
     liveComputers = fallback.computers;
     liveUsed = fallback.liveUsedMilli ?? liveUsedMilli(account, [], now);
   }

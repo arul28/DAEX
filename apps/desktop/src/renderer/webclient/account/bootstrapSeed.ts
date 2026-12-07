@@ -101,6 +101,11 @@ export class BootstrapCloudSeedStore {
     return access ? { ...access } : null;
   }
 
+  hasBundle(context: { userId: string; generation: number; nowMs: number }): boolean {
+    const seed = this.current(context);
+    return Boolean(seed && seed.account !== null);
+  }
+
   consumeAccount(context: { userId: string; generation: number; nowMs: number }): CloudAccountState | null {
     const seed = this.current(context);
     if (!seed || seed.account === null) return null;

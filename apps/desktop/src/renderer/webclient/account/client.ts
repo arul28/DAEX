@@ -433,6 +433,7 @@ export class BrowserAccountClient {
   private session: BrowserAccountSession | null = null;
   private sessionGeneration = 0;
   private machinesApplyEpoch = 0;
+  private cloudWriteEpoch = 0;
   private refreshPromise: Promise<string> | null = null;
   private persistedSessionLoadPromise: Promise<PersistedBrowserAccountSession | null> | null = null;
   private readonly directoryEtagCache = new ConditionalEtagCache<unknown>({ maxEntries: 16 });
@@ -442,6 +443,7 @@ export class BrowserAccountClient {
   private readonly options: BrowserAccountClientOptions;
   private readonly sessionStore: BrowserAccountSessionPersistence;
   private readonly machinesListeners = new Set<() => void>();
+  private readonly profileListeners = new Set<() => void>();
 
   constructor(options: BrowserAccountClientOptions = {}) {
     this.options = options;
@@ -544,6 +546,14 @@ export class BrowserAccountClient {
     this.machinesListeners.add(listener);
     return () => {
       this.machinesListeners.delete(listener);
+    };
+  }
+
+  /** Calls `listener` when background profile refresh updates account metadata (`name`, `email`, `imageUrl`). */
+  onProfileChanged(listener: () => void): () => void {
+    this.profileListeners.add(listener);
+    return () => {
+      this.profileListeners.delete(listener);
     };
   }
 
@@ -757,9 +767,19 @@ export class BrowserAccountClient {
     };
   }
 
+  private invalidateBootstrapCloudSeed(): void {
+    this.cloudWriteEpoch += 1;
+    this.bootstrapSeedStore.clear();
+  }
+
+  /** Monotonic counter bumped whenever any non-GET cloud/directory request or session clear runs. */
+  cloudWriteEpochValue(): number {
+    return this.cloudWriteEpoch;
+  }
+
   private clearSessionCaches(): void {
     this.machinesApplyEpoch += 1;
-    this.bootstrapSeedStore.clear();
+    this.invalidateBootstrapCloudSeed();
     this.directoryEtagCache.clear();
     clearAccountDirectoryEtagCache();
     for (const listener of [...this.sessionClearListeners]) {
@@ -827,6 +847,11 @@ export class BrowserAccountClient {
     return this.bootstrapSeedStore.peekAccess(this.bootstrapSeedContext());
   }
 
+  /** True when a fresh startup `GET /cloud/bootstrap` account/instances bundle is still available. */
+  hasBootstrapCloudBundle(): boolean {
+    return this.bootstrapSeedStore.hasBundle(this.bootstrapSeedContext());
+  }
+
   /** One-shot DAEX Cloud account state seeded by startup `GET /cloud/bootstrap`, or null. */
   consumeBootstrapCloudAccount() {
     return this.bootstrapSeedStore.consumeAccount(this.bootstrapSeedContext());
@@ -841,8 +866,17 @@ export class BrowserAccountClient {
     seed: WebBootstrapCloudSeedData | null,
     expectedSession: BrowserAccountSession | null,
     expectedGeneration: number,
+    expectedWriteEpoch: number,
   ): void {
-    if (!seed || !expectedSession || this.session !== expectedSession || this.sessionGeneration !== expectedGeneration) return;
+    if (
+      !seed
+      || !expectedSession
+      || this.session !== expectedSession
+      || this.sessionGeneration !== expectedGeneration
+      || this.cloudWriteEpoch !== expectedWriteEpoch
+    ) {
+      return;
+    }
     this.bootstrapSeedStore.store(seed, this.bootstrapSeedContext());
   }
 
@@ -884,6 +918,7 @@ export class BrowserAccountClient {
     }
     const activeSession = this.session;
     const activeGeneration = this.sessionGeneration;
+    const writeEpochAtStart = this.cloudWriteEpoch;
     if (!activeSession || (userIdAtStart !== null && activeSession.userId !== userIdAtStart)) {
       return this.getSnapshot();
     }
@@ -893,7 +928,7 @@ export class BrowserAccountClient {
     }
     await this.applyDirectoryResult(result);
     if (result.state === "ok") {
-      this.storeBootstrapSeed(seed, activeSession, activeGeneration);
+      this.storeBootstrapSeed(seed, activeSession, activeGeneration, writeEpochAtStart);
     }
     return this.getSnapshot();
   }
@@ -924,11 +959,7 @@ export class BrowserAccountClient {
         redirect: "error",
         signal: controller.signal,
       });
-      if (response.status === 404) {
-        await response.body?.cancel().catch(() => undefined);
-        return { result: await this.readMachinesWith(config, accessToken), seed: null };
-      }
-      if (response.status === 401 || response.status === 403) {
+      if (response.status === 401) {
         await response.body?.cancel().catch(() => undefined);
         return {
           result: {
@@ -941,36 +972,29 @@ export class BrowserAccountClient {
       }
       if (response.status === 304 && lookup) {
         await response.body?.cancel().catch(() => undefined);
-        return parseBootstrapPayload(this.directoryEtagCache.touch(lookup));
-      }
-      if (!response.ok) {
+        const parsed = parseBootstrapPayload(this.directoryEtagCache.touch(lookup));
+        if (parsed.result.state === "ok") return parsed;
+      } else if (response.ok) {
+        const body = await readBoundedAccountDirectoryJson(response);
+        const parsed = parseBootstrapPayload(body);
+        if (parsed.result.state === "ok") {
+          if (isRecord(body) && isRecord(body.machines)) {
+            this.directoryEtagCache.store(subject, requestUrl, response.headers.get("etag"), body, startEpoch);
+          }
+          return parsed;
+        }
+      } else {
         await response.body?.cancel().catch(() => undefined);
-        return {
-          result: {
-            state: "unavailable",
-            machines: [],
-            message: `The machine directory answered with HTTP ${response.status}.`,
-          },
-          seed: null,
-        };
       }
-      const body = await readBoundedAccountDirectoryJson(response);
-      if (isRecord(body) && isRecord(body.machines)) {
-        this.directoryEtagCache.store(subject, requestUrl, response.headers.get("etag"), body, startEpoch);
-      }
-      return parseBootstrapPayload(body);
     } catch {
-      return {
-        result: {
-          state: "unavailable",
-          machines: [],
-          message: "The machine directory could not be reached.",
-        },
-        seed: null,
-      };
+      // Fall through to `/account/machines` below.
     } finally {
       clearTimeout(timer);
     }
+    // Keep machine discovery available whenever `/cloud/bootstrap` fails or
+    // returns unreadable data, and let `/account/machines` remain the canonical
+    // authority on session validity (`auth_expired`).
+    return { result: await this.readMachinesWith(config, accessToken), seed: null };
   }
 
   private async readMachinesWith(config: BrowserAccountConfig, accessToken: string): Promise<AdeAccountMachinesResult> {
@@ -1229,6 +1253,13 @@ export class BrowserAccountClient {
       ...this.snapshot,
       ...nextProfile,
     };
+    for (const listener of [...this.profileListeners]) {
+      try {
+        listener();
+      } catch {
+        // Profile listeners must never disrupt background refresh.
+      }
+    }
     // Skip persisting while a token refresh is already in flight (that refresh
     // will persist the updated profile alongside its rotated refresh token).
     if (targetSession.refreshToken && !this.refreshPromise && this.session === targetSession) {
@@ -1362,6 +1393,7 @@ export class BrowserAccountClient {
       if (stored) {
         const sessionAtStart = this.session;
         const generationAtStart = this.sessionGeneration;
+        const writeEpochAtStart = this.cloudWriteEpoch;
         const { result, seed } = await this.readStartupBootstrapOrMachines(config, stored.accessToken);
         // The directory turned the stored token down (revoked, or a clock
         // that disagrees): refresh once, as a reload without one would.
@@ -1371,7 +1403,7 @@ export class BrowserAccountClient {
           }
           await this.applyDirectoryResult(result);
           if (result.state === "ok") {
-            this.storeBootstrapSeed(seed, sessionAtStart, generationAtStart);
+            this.storeBootstrapSeed(seed, sessionAtStart, generationAtStart, writeEpochAtStart);
           }
           return this.getSnapshot();
         }
@@ -1506,6 +1538,10 @@ export class BrowserAccountClient {
         }
       },
       fetch: async (input, init) => {
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (method !== "GET") {
+          this.invalidateBootstrapCloudSeed();
+        }
         const send = (headers: Record<string, string> | undefined) => fetchImpl(input, {
           ...init,
           headers: { ...headers, "x-ade-correlation-id": createAccountDirectoryCorrelationId() },
@@ -1545,7 +1581,7 @@ export class BrowserAccountClient {
     }
     const conditionalEligible = request.method === "GET" && request.path === CLOUD_ACCOUNT_PATH;
     if (request.method !== "GET") {
-      this.bootstrapSeedStore.clear();
+      this.invalidateBootstrapCloudSeed();
     }
     const requestUrl = `${config.directoryBaseUrl}${request.path}`;
     const send = async (accessToken: string): Promise<{

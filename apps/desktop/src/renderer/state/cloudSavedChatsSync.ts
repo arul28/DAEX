@@ -234,6 +234,7 @@ async function paginateSavedChats(
   context: SavedChatsContext,
   initialChats: readonly CloudSavedChatRow[],
   initialCursor: string | null,
+  maxContinuationPages: number,
 ): Promise<{ chats: CloudSavedChatRow[]; nextCursor: string | null }> {
   let cursor: string | null = initialCursor;
   if (!cursor) {
@@ -246,7 +247,7 @@ async function paginateSavedChats(
     if (!existing || row.updatedAt > existing.updatedAt) merged.set(key, row);
   };
   for (const row of initialChats) recordRow(row);
-  for (let page = 1; cursor && page < SAVED_CHATS_MAX_PAGES && context.isActive(); page += 1) {
+  for (let page = 0; cursor && page < maxContinuationPages && context.isActive(); page += 1) {
     const next: { chats: CloudSavedChatRow[]; nextCursor: string | null } | null = await bridge.list({ projectKey: context.projectKey, limit: SAVED_CHATS_PAGE, cursor }).catch((error: unknown) => {
       console.warn("[cloud] a later saved chats page failed; the list keeps the pages read", error instanceof Error ? error.message : String(error));
       return null;
@@ -280,10 +281,12 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     if (!context.isActive()) return;
     let list: { chats: CloudSavedChatRow[]; nextCursor: string | null } | null;
     if (overview && Array.isArray(overview.chats)) {
-      list = await paginateSavedChats(bridge, context, overview.chats as CloudSavedChatRow[], overview.nextChatCursor ?? null);
+      // Overview carries a smaller first page (50 rows vs 500), so allow a full
+      // `SAVED_CHATS_MAX_PAGES` continuation budget to preserve 5,000+ chat coverage.
+      list = await paginateSavedChats(bridge, context, overview.chats as CloudSavedChatRow[], overview.nextChatCursor ?? null, SAVED_CHATS_MAX_PAGES);
     } else {
       const first = await bridge.list({ projectKey: context.projectKey, limit: SAVED_CHATS_PAGE });
-      list = first ? await paginateSavedChats(bridge, context, first.chats, first.nextCursor) : null;
+      list = first ? await paginateSavedChats(bridge, context, first.chats, first.nextCursor, SAVED_CHATS_MAX_PAGES - 1) : null;
     }
     if (!list || !context.isActive()) return;
     const store = rootAppStoreApi.getState();

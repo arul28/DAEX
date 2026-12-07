@@ -176,18 +176,19 @@ export class InFlightGetCoalescer {
     this.inFlight.clear();
   }
 
-  async run<T>(
+  peek(key: string, epochs: { etagEpoch: number; writeEpoch: number }): Promise<unknown> | null {
+    const existing = this.inFlight.get(key);
+    if (existing && existing.etagEpoch === epochs.etagEpoch && existing.writeEpoch === epochs.writeEpoch) {
+      return existing.promise;
+    }
+    return null;
+  }
+
+  async start<T>(
     key: string,
     epochs: { etagEpoch: number; writeEpoch: number },
     execute: () => Promise<T>,
-    afterReuse?: () => void,
   ): Promise<T> {
-    const existing = this.inFlight.get(key);
-    if (existing && existing.etagEpoch === epochs.etagEpoch && existing.writeEpoch === epochs.writeEpoch) {
-      const value = await existing.promise;
-      afterReuse?.();
-      return cloneConditionalCacheValue(value) as T;
-    }
     const entry = {
       promise: execute(),
       etagEpoch: epochs.etagEpoch,
@@ -201,5 +202,20 @@ export class InFlightGetCoalescer {
         this.inFlight.delete(key);
       }
     }
+  }
+
+  async run<T>(
+    key: string,
+    epochs: { etagEpoch: number; writeEpoch: number },
+    execute: () => Promise<T>,
+    afterReuse?: () => void,
+  ): Promise<T> {
+    const existing = this.peek(key, epochs);
+    if (existing) {
+      const value = await existing;
+      afterReuse?.();
+      return cloneConditionalCacheValue(value) as T;
+    }
+    return await this.start(key, epochs, execute);
   }
 }

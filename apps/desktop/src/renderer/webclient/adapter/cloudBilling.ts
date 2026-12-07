@@ -145,11 +145,7 @@ export function createWebCloudBilling(accountClient: CloudBillingAccountClient) 
       const kept = accessCache.get(accountClient);
       if (kept && kept.userId === userId && Date.now() - kept.at < ACCESS_CACHE_MS) return await kept.answer;
       const seeded = accountClient.peekBootstrapCloudAccess?.() ?? null;
-      if (seeded) {
-        const answer = Promise.resolve(seeded);
-        accessCache.set(accountClient, { at: Date.now(), userId, answer });
-        return seeded;
-      }
+      if (seeded) return seeded;
       const answer = (async () => accessAnswerOf((await ask("GET", CLOUD_PATHS.access, undefined, null)).body))();
       const entry = { at: Date.now(), userId, answer };
       accessCache.set(accountClient, entry);

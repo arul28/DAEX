@@ -601,7 +601,6 @@ function earlierIso(left: string | null, right: string | null): string | null {
 
 export type LiveActivityPreloaded = {
   headRevision?: number;
-  preferencesRow?: { payload_json: string; updated_at: string } | null;
 };
 
 export async function deliverAccountLiveActivity(
@@ -614,8 +613,9 @@ export async function deliverAccountLiveActivity(
   const activityId = "agent-runs";
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
-  // Read devices, preferences, and head revision in ONE D1 batch so steady-state
-  // 30s presence heartbeats short-circuit with 0 `attention_items` rows read.
+  // Read devices, current preferences, and head revision in ONE D1 batch so
+  // steady-state 30s presence heartbeats short-circuit with 0 `attention_items`
+  // rows read while always honoring the latest `hideDetails` / privacy setting.
   const statements: D1PreparedStatement[] = [
     env.DB.prepare(`
       select device.device_id, device.apns_token, device.push_to_start_token,
@@ -642,15 +642,10 @@ export async function deliverAccountLiveActivity(
         and token.activity_id = ?
       where device.user_id = ? and device.lease_expires_at > ?
     `).bind(activityId, activityId, userId, nowIso),
+    env.DB
+      .prepare("select payload_json, updated_at from attention_preferences where user_id = ? limit 1")
+      .bind(userId),
   ];
-  const prefsIdx = preloaded?.preferencesRow === undefined ? statements.length : -1;
-  if (prefsIdx !== -1) {
-    statements.push(
-      env.DB
-        .prepare("select payload_json, updated_at from attention_preferences where user_id = ? limit 1")
-        .bind(userId),
-    );
-  }
   const revIdx = preloaded?.headRevision === undefined ? statements.length : -1;
   if (revIdx !== -1) {
     statements.push(
@@ -661,9 +656,8 @@ export async function deliverAccountLiveActivity(
   }
   const batchResults = await env.DB.batch(statements);
   const devices = (batchResults[0]?.results ?? []) as LiveActivityDeviceEvalRow[];
-  const preferencesRow = prefsIdx !== -1
-    ? ((batchResults[prefsIdx]?.results?.[0] as { payload_json: string; updated_at: string } | undefined) ?? null)
-    : (preloaded?.preferencesRow ?? null);
+  const preferencesRow =
+    (batchResults[1]?.results?.[0] as { payload_json: string; updated_at: string } | undefined) ?? null;
   const headRevision = revIdx !== -1
     ? Number(((batchResults[revIdx]?.results?.[0] as { revision: number } | undefined)?.revision) ?? 0)
     : (preloaded?.headRevision ?? 0);

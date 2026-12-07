@@ -125,7 +125,7 @@ const DEVICE_KEY_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const NOTIFICATION_DELIVERY_CLAIM_TTL_MS = 60_000;
 const MAX_ALERT_AGE_MS = 15 * 60_000;
 const ALERT_CLOCK_SKEW_BUFFER_MS = 5 * 60_000;
-const MAX_ALERTABLE_ITEMS_PER_MACHINE = MAX_ATTENTION_ITEMS * 2;
+const MAX_ALERTABLE_ITEMS_PER_MACHINE = MAX_ACCOUNT_ATTENTION_ITEMS;
 const D1_IN_CHUNK = 80;
 const ATTENTION_DELIVERY_RECEIPT_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 const ATTENTION_ALERT_LOG_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
@@ -1268,6 +1268,8 @@ async function claimAttentionNotificationDelivery(
     itemId: string;
     deviceId: string;
     receiptState: string;
+    sourceRevision: number;
+    contentFingerprint: string;
     alertFingerprint: string;
   },
 ): Promise<string | null> {
@@ -1277,14 +1279,24 @@ async function claimAttentionNotificationDelivery(
   const staleBefore = new Date(
     claimNowMs - NOTIFICATION_DELIVERY_CLAIM_TTL_MS,
   ).toISOString();
-  // Atomically reject if another overlapping publish already recorded a
-  // completed receipt or alert-log entry after our initial batch prefetch.
+  // Atomically revalidate the item's live revision, fingerprints, and
+  // unacknowledged state alongside receipts and alert logs so a concurrent
+  // acknowledgment or overlapping publish after prefetch cannot emit a duplicate
+  // or already-acknowledged alert.
   const row = await env.DB.prepare(`
     insert into attention_delivery_receipts(
       user_id, item_id, device_id, state, delivered_at
     )
     select ?, ?, ?, ?, ?
-    where not exists (
+    where exists (
+      select 1 from attention_items
+      where user_id = ? and item_id = ?
+        and source_revision = ?
+        and fingerprint = ?
+        and coalesce(alert_fingerprint, fingerprint) = ?
+        and seen_at is null
+        and dismissed_at is null
+    ) and not exists (
       select 1 from attention_delivery_receipts
       where user_id = ? and item_id = ? and device_id = ? and state = ?
     ) and not exists (
@@ -1301,6 +1313,11 @@ async function claimAttentionNotificationDelivery(
     args.deviceId,
     claimState,
     claim,
+    args.userId,
+    args.itemId,
+    args.sourceRevision,
+    args.contentFingerprint,
+    args.alertFingerprint,
     args.userId,
     args.itemId,
     args.deviceId,
@@ -1341,9 +1358,9 @@ async function deliverAttentionNotifications(
   userId: string,
   items: ParsedAttentionItem[],
   sendPush: typeof sendApnsPush = sendApnsPush,
-): Promise<{ preferencesRow?: { payload_json: string; updated_at: string } | null }> {
+): Promise<void> {
   const config = apnsConfig(env);
-  if (!config || items.length === 0) return {};
+  if (!config || items.length === 0) return;
   const nowMs = Date.now();
   // Filter alert-eligible items before querying D1: idle heartbeats carry
   // only idle/stale/aged items and should not incur D1 reads per 30s beat.
@@ -1354,7 +1371,7 @@ async function deliverAttentionNotifications(
     if (nowMs - alertAt > MAX_ALERT_AGE_MS) continue;
     eligibleItems.push({ item, alertAt });
   }
-  if (eligibleItems.length === 0) return {};
+  if (eligibleItems.length === 0) return;
   const nowIso = new Date(nowMs).toISOString();
   const presenceCutoff = new Date(nowMs - DESKTOP_PRESENCE_WINDOW_MS).toISOString();
   // Load active devices, preferences, and recent desktop presence in ONE D1 batch.
@@ -1375,7 +1392,7 @@ async function deliverAttentionNotifications(
   ]);
   const devices = (devicesBatch?.results ?? []) as AttentionDeviceRow[];
   const preferencesRow = (preferencesBatch?.results?.[0] as { payload_json: string; updated_at: string } | undefined) ?? null;
-  if (devices.length === 0) return { preferencesRow };
+  if (devices.length === 0) return;
 
   const preferences = readPreferences(preferencesRow?.payload_json);
   const accountPreferences = isRecord(preferences.account) ? preferences.account : {};
@@ -1451,7 +1468,7 @@ async function deliverAttentionNotifications(
     if (eligibleDevices.length === 0) continue;
     candidates.push({ item, eligibleDevices });
   }
-  if (candidates.length === 0) return { preferencesRow };
+  if (candidates.length === 0) return;
 
   // Batch current item state, delivery receipts, and alert log checks in ONE D1
   // round trip instead of N + (N × D) sequential queries.
@@ -1537,7 +1554,7 @@ async function deliverAttentionNotifications(
 
     const deepLink = deepLinkForItem(item);
     for (const { device, override, apnsToken } of eligibleDevices) {
-      if (notificationAttempts >= MAX_NOTIFICATION_ATTEMPTS_PER_PUBLISH) return { preferencesRow };
+      if (notificationAttempts >= MAX_NOTIFICATION_ATTEMPTS_PER_PUBLISH) return;
       const receiptState = `alert:${item.alertFingerprint.slice(0, 48)}`;
       const receiptKey = `${item.id}\u001f${device.device_id}\u001f${receiptState}`;
       const alertKey = `${item.alertFingerprint}\u001f${device.device_id}`;
@@ -1547,6 +1564,8 @@ async function deliverAttentionNotifications(
         itemId: item.id,
         deviceId: device.device_id,
         receiptState,
+        sourceRevision: item.revision,
+        contentFingerprint: item.contentFingerprint,
         alertFingerprint: item.alertFingerprint,
       });
       if (!deliveryClaim) continue;
@@ -1665,7 +1684,6 @@ async function deliverAttentionNotifications(
       }
     }
   }
-  return { preferencesRow };
 }
 
 /** The longest title or body a push shows. Longer text is cut with "…". */
@@ -2161,13 +2179,22 @@ function attentionRevisionBumpStatement(
   env: AttentionRelayEnv,
   userId: string,
   now: string,
+  options: { preserveTruncation?: boolean } = {},
 ): D1PreparedStatement {
+  const truncationSql = options.preserveTruncation
+    ? `,
+      items_truncated_revision = case
+        when attention_revisions.items_truncated_revision = attention_revisions.revision
+          then attention_revisions.revision + 1
+        else attention_revisions.items_truncated_revision
+      end`
+    : "";
   return env.DB.prepare(`
     insert into attention_revisions(user_id, revision, updated_at)
     values (?, 1, ?)
     on conflict(user_id) do update set
       revision = attention_revisions.revision + 1,
-      updated_at = excluded.updated_at
+      updated_at = excluded.updated_at${truncationSql}
     returning revision
   `).bind(userId, now);
 }
@@ -2178,9 +2205,23 @@ async function commitAttentionRevision(
   statements: D1PreparedStatement[],
   now = new Date().toISOString(),
 ): Promise<number> {
+  const truncationSyncStatement = env.DB.prepare(`
+    update attention_revisions
+    set items_truncated_revision = revision,
+        items_truncated = (
+          select exists (
+            select 1
+            from attention_items
+            where user_id = ?
+            limit 1 offset ?
+          )
+        )
+    where user_id = ?
+  `).bind(userId, MAX_ACCOUNT_ATTENTION_ITEMS, userId);
   const [revisionResult, ...mutationResults] = await env.DB.batch<{ revision: number }>([
     attentionRevisionBumpStatement(env, userId, now),
     ...statements,
+    truncationSyncStatement,
   ]);
   if (
     !revisionResult?.success
@@ -3214,14 +3255,14 @@ export async function handleAttentionMachinePublish(
       machineKey,
       now,
     );
-    const { preferencesRow } = await deliverAttentionNotifications(env, account.userId, storedItems);
+    await deliverAttentionNotifications(env, account.userId, storedItems);
     // The heartbeat is also the retry for Live Activity counts the 5-minute
     // window held back: without it, a Working-to-Waiting change made just
     // after a push would sit unsent until the next real change. When nothing
-    // is pending, this only reads.
-    const { headRevision } = await deliverAccountLiveActivity(env, account.userId, {
-      ...(preferencesRow !== undefined ? { preferencesRow } : {}),
-    });
+    // is pending, this only reads. Always read fresh preferences inside
+    // `deliverAccountLiveActivity` so a concurrent `hideDetails=true` update
+    // during notification APNs waits can never be overwritten with public details.
+    const { headRevision } = await deliverAccountLiveActivity(env, account.userId);
     const [current, acks, accountChanges] = await Promise.all([
       headRevision !== undefined
         ? Promise.resolve({ revision: headRevision })
@@ -3365,28 +3406,24 @@ async function handleSnapshot(
   const pageSize = 512;
   const requestedSince = Math.max(0, Number(url.searchParams.get("since") ?? 0) || 0);
   const requestedStreamId = url.searchParams.get("streamId")?.trim() || null;
-  // Combine revision, machine presence links, and an O(1) truncation probe into
-  // ONE D1 batch so steady-state `since >= headRevision` (`304`) polls cost 1 RTT
-  // and never scan 2,000 rows with `count(*)`.
-  const [revisionBatch, linksBatch, truncatedBatch] = await env.DB.batch([
+  // Read revision (with revision-scoped truncation cache) and machine presence
+  // links in ONE D1 batch so steady-state `since >= headRevision` (`304`) polls
+  // cost 1 D1 RTT and 0 `attention_items` rows scanned.
+  const [revisionBatch, linksBatch] = await env.DB.batch([
     env.DB
-      .prepare("select revision from attention_revisions where user_id = ? limit 1")
+      .prepare("select revision, items_truncated_revision, items_truncated from attention_revisions where user_id = ? limit 1")
       .bind(userId),
     env.DB.prepare(`
       select machine_key, machine_name, last_seen_at
       from attention_machine_links
       where user_id = ?
     `).bind(userId),
-    env.DB.prepare(`
-      select exists (
-        select 1
-        from attention_items
-        where user_id = ?
-        limit 1 offset ?
-      ) as truncated
-    `).bind(userId, MAX_ACCOUNT_ATTENTION_ITEMS),
   ]);
-  const revisionRow = (revisionBatch?.results?.[0] as { revision: number } | undefined) ?? null;
+  const revisionRow = (revisionBatch?.results?.[0] as {
+    revision: number;
+    items_truncated_revision?: number | null;
+    items_truncated?: number | null;
+  } | undefined) ?? null;
   const headRevision = Number(revisionRow?.revision ?? 0);
   // Account cursors are scoped to one verified identity. A desktop that signs
   // out and into another account can legitimately present a cursor larger than
@@ -3404,14 +3441,27 @@ async function handleSnapshot(
     machine_name: string | null;
     last_seen_at: string;
   }>;
-  const itemsTruncated = Number(
-    (truncatedBatch?.results?.[0] as { truncated?: number } | undefined)?.truncated ?? 0,
-  ) === 1;
+  const truncationCached = headRevision === 0
+    || (revisionRow != null
+      && revisionRow.items_truncated_revision != null
+      && Number(revisionRow.items_truncated_revision) === headRevision);
+  let itemsTruncated = headRevision > 0 && truncationCached
+    ? Number(revisionRow?.items_truncated ?? 0) === 1
+    : false;
+  const truncatedProbeStmt = (): D1PreparedStatement =>
+    env.DB.prepare(`
+      select exists (
+        select 1
+        from attention_items
+        where user_id = ?
+        limit 1 offset ?
+      ) as truncated
+    `).bind(userId, MAX_ACCOUNT_ATTENTION_ITEMS);
 
   let itemRowResults: AttentionItemRow[] = [];
   let tombstoneRowResults: AttentionTombstoneRow[] = [];
   if (since < headRevision) {
-    const [itemsBatch, tombstonesBatch] = await env.DB.batch([
+    const statements: D1PreparedStatement[] = [
       env.DB.prepare(`
         select payload_json, seen_at, dismissed_at, account_revision
         from attention_items
@@ -3428,9 +3478,23 @@ async function handleSnapshot(
         order by account_revision asc
         limit ?
       `).bind(userId, since, pageSize),
-    ]);
-    itemRowResults = (itemsBatch?.results ?? []) as AttentionItemRow[];
-    tombstoneRowResults = (tombstonesBatch?.results ?? []) as AttentionTombstoneRow[];
+    ];
+    if (!truncationCached) {
+      statements.push(truncatedProbeStmt());
+    }
+    const batchResults = await env.DB.batch(statements);
+    itemRowResults = (batchResults[0]?.results ?? []) as AttentionItemRow[];
+    tombstoneRowResults = (batchResults[1]?.results ?? []) as AttentionTombstoneRow[];
+    if (!truncationCached) {
+      itemsTruncated = Number(
+        (batchResults[2]?.results?.[0] as { truncated?: number } | undefined)?.truncated ?? 0,
+      ) === 1;
+    }
+  } else if (!truncationCached) {
+    // Read-only fallback for pre-migration rows whose truncation bit was not
+    // yet recorded by `commitAttentionRevision`.
+    const row = await truncatedProbeStmt().first<{ truncated?: number }>();
+    itemsTruncated = Number(row?.truncated ?? 0) === 1;
   }
 
   const itemBoundary = itemRowResults.length === pageSize
@@ -3667,7 +3731,7 @@ async function handleAcknowledgment(
     revision?: number;
     item_id?: string;
   }>([
-    attentionRevisionBumpStatement(env, userId, new Date().toISOString()),
+    attentionRevisionBumpStatement(env, userId, new Date().toISOString(), { preserveTruncation: true }),
     ...statements,
   ]);
   if (!revisionResult?.success || mutationResults.some((result) => !result.success)) {

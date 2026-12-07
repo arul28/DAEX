@@ -93,8 +93,7 @@ export async function buildAccountState(
   const phonesConfigured = phoneAccessConfigured(env);
   const preloadedSnapshot = preloaded?.snapshot;
   // Wave 1: run all independent reads concurrently, reusing one atomic snapshot
-  // for computers + live credits and hoisting phone access + period phones out
-  // of the tail waterfall.
+  // for computers + live credits and hoisting phone access out of the tail waterfall.
   const [
     snapshot,
     deletedInstanceIds,
@@ -103,7 +102,6 @@ export async function buildAccountState(
     freeGithub,
     settings,
     phoneAccessRead,
-    periodPhoneRows,
   ] = await Promise.all([
     preloadedSnapshot
       ? Promise.resolve({ computers: preloadedSnapshot.shownComputers, live: preloadedSnapshot.liveUsedMilli })
@@ -131,12 +129,6 @@ export async function buildAccountState(
       reportCloudFailure("cloud.phone_account_state_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
       return null;
     }),
-    phonesConfigured
-      ? periodPhones(env, account.user_id, account.period_start).catch((error: unknown) => {
-          reportCloudFailure("cloud.phone_account_state_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
-          return null;
-        })
-      : Promise.resolve<PhoneRow[]>([]),
   ]);
   const { computers, live } = snapshot;
   // What the person sees follows the account test tool's plan (`ownerAccounts.ts`); billing below stays the real plan.
@@ -152,9 +144,10 @@ export async function buildAccountState(
   const who = sponsoredRequester(request ?? null);
   // Read before Pricing v3's state below: an older app (no `X-ADE-Pricing: 3`) gets today's Free rule.
   const knowsV3 = request ? knowsPricingV3(request) : false;
-  // Wave 2: all reads that depend on Wave 1 (`growth`, `computers`, `settings`),
-  // including `freeModelsAccountState` and `macReaches` (neither depends on pricing/sponsored).
-  const [referral, sponsoredRead, priced, freeModels, macShown] = await Promise.all([
+  // Wave 2: all reads that depend on Wave 1 (`growth`, `computers`, `settings`,
+  // `phoneAccessRead`), including `freeModelsAccountState`, `macReaches`, and
+  // `periodPhones` (only when phone access is actually `"on"`).
+  const [referral, sponsoredRead, priced, freeModels, macShown, periodPhoneRows] = await Promise.all([
     growth
       ? referralSummary(env, account, now, growth).catch((error: unknown) => {
         reportCloudFailure("cloud.referral.summary_failed", { userId, message: error instanceof Error ? error.message : "unknown" }, "cloud-referrals");
@@ -180,6 +173,12 @@ export async function buildAccountState(
           reportCloudFailure("cloud.mac_switch_read_failed", { message: error instanceof Error ? error.message : "unknown" });
           return false;
         }),
+    phonesConfigured && phoneAccessRead?.access === "on"
+      ? periodPhones(env, account.user_id, account.period_start).catch((error: unknown) => {
+          reportCloudFailure("cloud.phone_account_state_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+          return null;
+        })
+      : Promise.resolve<PhoneRow[]>([]),
   ]);
   const pricing = priced?.state;
   // Credits in the dashboard's sentences, as this app shows them: Pricing v3's scale only where it reads `pricing` below.

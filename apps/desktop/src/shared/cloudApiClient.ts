@@ -14,7 +14,7 @@
  */
 
 import { ACCOUNT_MACHINE_KEY_HEADER } from "./accountDirectory";
-import { ConditionalEtagCache, InFlightGetCoalescer, jwtSubjectScope, type ConditionalEtagLookup } from "./conditionalEtagCache";
+import { ConditionalEtagCache, InFlightGetCoalescer, cloneConditionalCacheValue, jwtSubjectScope, type ConditionalEtagLookup } from "./conditionalEtagCache";
 import { cloudSavedChatLaneUrl } from "./cloudSavedChats";
 import {
   CLOUD_CAPSULE_UPLOAD_HEADER,
@@ -242,6 +242,22 @@ type RequestOptions = {
 };
 
 const sharedCloudApiEtagCache = new ConditionalEtagCache<unknown>({ maxEntries: 32 });
+let sharedCloudWriteEpoch = 0;
+
+/**
+ * Shared monotonic write generation bumped on any `/cloud/*` non-GET mutation
+ * (and on cache resets / account switches) so higher-level coalescers such as
+ * `cloudMachines.list()` never reuse a pre-write in-flight read after a write.
+ */
+export function getSharedCloudWriteEpoch(): number {
+  return sharedCloudWriteEpoch;
+}
+
+/** Advance the shared `/cloud/*` write generation. */
+export function bumpSharedCloudWriteEpoch(): number {
+  sharedCloudWriteEpoch += 1;
+  return sharedCloudWriteEpoch;
+}
 
 /**
  * Shared conditional `ETag` / `If-None-Match` cache for `/cloud/*` GET reads
@@ -255,6 +271,7 @@ export function getSharedCloudApiEtagCache(): ConditionalEtagCache<unknown> {
 
 /** Drop cached conditional `/cloud/*` responses across all clients (call on sign-out or account switch). */
 export function clearCloudApiEtagCache(): void {
+  sharedCloudWriteEpoch += 1;
   sharedCloudApiEtagCache.clear();
 }
 
@@ -267,6 +284,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
 
   async function request<T>(method: string, path: string, init: RequestOptions = {}): Promise<T> {
     if (method !== "GET") {
+      bumpSharedCloudWriteEpoch();
       coalescer.invalidateWrites();
     }
     // One limit for the whole call: the sign-in token's wait counts against it, and the fetch gets what is left.
@@ -383,6 +401,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
         );
       }
       if (method !== "GET") {
+        bumpSharedCloudWriteEpoch();
         coalescer.invalidateWrites();
         etagCache.clear();
       } else if (conditionalSubject && parsed !== null && startWriteEpoch === coalescer.currentWriteEpoch()) {
@@ -396,11 +415,42 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     if (!coalesceKey) {
       return await execute();
     }
-    return await coalescer.run(
-      coalesceKey,
-      { etagEpoch: etagCache.currentEpoch(), writeEpoch: coalescer.currentWriteEpoch() },
-      execute,
-    );
+    const epochs = { etagEpoch: etagCache.currentEpoch(), writeEpoch: coalescer.currentWriteEpoch() };
+    const existing = coalescer.peek(coalesceKey, epochs);
+    if (!existing) {
+      return await coalescer.start(coalesceKey, epochs, execute);
+    }
+    // Preserve each follower's own remaining deadline without aborting the leader:
+    // if the follower's budget expires first it times out on schedule, and if the
+    // leader times out while the follower still has budget it retries with what's left.
+    const leftMs = limitMs - (Date.now() - startedAt);
+    if (leftMs <= 0) throw outOfTime();
+    const followerTimedOut = Symbol("follower_timeout");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<typeof followerTimedOut>((resolve) => {
+      timer = setTimeout(() => resolve(followerTimedOut), leftMs);
+    });
+    const outcome = await Promise.race([
+      existing.then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      ),
+      deadline,
+    ]).finally(() => clearTimeout(timer));
+    if (outcome === followerTimedOut) throw outOfTime();
+    if (outcome.ok) return cloneConditionalCacheValue(outcome.value) as T;
+    if (
+      outcome.error instanceof CloudApiError
+      && outcome.error.code === "timeout"
+      && limitMs - (Date.now() - startedAt) > 0
+    ) {
+      return await coalescer.start(
+        coalesceKey,
+        { etagEpoch: etagCache.currentEpoch(), writeEpoch: coalescer.currentWriteEpoch() },
+        execute,
+      );
+    }
+    throw outcome.error;
   }
 
   const launchPath = (launchId: string) => `${CLOUD_PATHS.launches}/${encodeURIComponent(launchId)}`;

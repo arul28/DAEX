@@ -10,3 +10,6 @@ create index if not exists idx_attention_items_user_machine_ack
 
 alter table attention_devices add column live_activity_eval_key text;
 alter table attention_devices add column live_activity_eval_until text;
+
+alter table attention_revisions add column items_truncated_revision integer;
+alter table attention_revisions add column items_truncated integer;

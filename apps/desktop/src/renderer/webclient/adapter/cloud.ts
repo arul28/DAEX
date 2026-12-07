@@ -227,7 +227,16 @@ export function createWebCloudNamespace(
   infra: Pick<AdapterInfra, "client" | "commands">,
   accountClient: CloudBillingAccountClient
     & WebCloudApiHost
-    & Partial<Pick<BrowserAccountClient, "applyBootstrapMachines" | "captureSessionLease" | "consumeBootstrapCloudBundle" | "directoryMachinesEpoch">>,
+    & Partial<Pick<
+      BrowserAccountClient,
+      | "applyBootstrapMachines"
+      | "captureSessionLease"
+      | "cloudWriteEpochValue"
+      | "consumeBootstrapCloudBundle"
+      | "directoryMachinesEpoch"
+      | "hasBootstrapCloudBundle"
+      | "isSessionLeaseCurrent"
+    >>,
 ): NonNullable<Window["ade"]["cloud"]> {
   const { client, commands } = infra;
   const billing = createWebCloudBilling(accountClient);
@@ -271,6 +280,19 @@ export function createWebCloudNamespace(
 
   /** The computers the last account-only list showed, and for whom (`withUnconfirmed`). */
   let shownComputers: { userId: string | null; byId: Map<string, CloudInstance> } | null = null;
+  /** Whether the connected computer's last list returned browser-scoped `sponsored`/`pricing` for this user. */
+  let lastOnlineAdsCheck: { userId: string | null; needed: boolean } | null = null;
+  type PrefetchedAccountRead = {
+    promise: Promise<CloudMachinesResult["account"] | null>;
+    lease: ReturnType<NonNullable<BrowserAccountClient["captureSessionLease"]>>;
+    writeEpoch: number | null;
+  };
+  const isPrefetchedAccountFresh = (prefetched: PrefetchedAccountRead | undefined): boolean => {
+    if (!prefetched) return false;
+    if (prefetched.lease && accountClient.isSessionLeaseCurrent?.(prefetched.lease) === false) return false;
+    if (prefetched.writeEpoch !== null && accountClient.cloudWriteEpochValue?.() !== prefetched.writeEpoch) return false;
+    return true;
+  };
   /**
    * One list that leaves out a computer the last one showed proves nothing (a
    * kept answer, a server's partial read): it stays until its own read
@@ -316,7 +338,7 @@ export function createWebCloudNamespace(
    * list leaves the computers unread and the plan standing.
    */
   const accountOnly = async (
-    preloadedAccountRead?: Promise<CloudMachinesResult["account"] | null>,
+    preloadedAccountRead?: PrefetchedAccountRead,
   ): Promise<CloudMachinesResult> => {
     const api = webAccountCloudApi(accountClient);
     const seeded = accountClient.consumeBootstrapCloudBundle?.() ?? null;
@@ -359,8 +381,11 @@ export function createWebCloudNamespace(
         account = bootstrap.account;
         instances = await resolveInstances(api, bootstrap.instances?.data ?? null, bootstrap.instancesError);
       } else {
+        const usablePreloaded = isPrefetchedAccountFresh(preloadedAccountRead) ? preloadedAccountRead : undefined;
         const [accountResult, instancesResult] = await Promise.all([
-          (preloadedAccountRead ? preloadedAccountRead.then((value) => value ?? billing.readAccount()) : billing.readAccount()),
+          (usablePreloaded
+            ? usablePreloaded.promise.then((value) => (value && isPrefetchedAccountFresh(usablePreloaded) ? value : billing.readAccount()))
+            : billing.readAccount()),
           api
             ? api.listComputers().then((listed) => withUnconfirmed(api, listed)).catch((error: unknown) => {
               // The page still shows the plan and hours; the computers come on the next read.
@@ -398,11 +423,13 @@ export function createWebCloudNamespace(
    */
   const withOwnAds = async (
     result: CloudMachinesResult,
-    ownAccountRead?: Promise<CloudMachinesResult["account"] | null>,
+    ownAccountRead?: PrefetchedAccountRead,
   ): Promise<CloudMachinesResult> => {
     const account = result.account;
     if (!account?.sponsored && !account?.pricing) return result;
-    const own = await (ownAccountRead ?? billing.readAccount().catch(() => null));
+    const own = isPrefetchedAccountFresh(ownAccountRead)
+      ? await ownAccountRead!.promise.then((value) => (value && isPrefetchedAccountFresh(ownAccountRead) ? value : billing.readAccount().catch(() => null)))
+      : await billing.readAccount().catch(() => null);
     const pricing = own ? own.pricing : account.pricing && { ...account.pricing, ads: { ...account.pricing.ads, available: false, on: false } };
     return { ...result, account: { ...account, sponsored: own?.sponsored, pricing } };
   };
@@ -410,9 +437,21 @@ export function createWebCloudNamespace(
   const listMachines = async (): Promise<CloudMachinesResult | null> => {
     if (!(await access())) return null;
     if (!computerOnline()) return await accountOnly();
-    // Start the browser's own account read (for region/GPC-scoped ads/pricing)
-    // in parallel with the connected computer's `cloud.read` RPC.
-    const ownAccountRead = billing.readAccount().catch(() => null);
+    const userId = accountClient.getSnapshot().userId ?? null;
+    // Only overlap the browser's `/cloud/account` read with the online RPC when
+    // no startup bootstrap bundle is waiting (so a fallback to `accountOnly`
+    // keeps its seeded bundle intact) and this account is known to return
+    // browser-scoped `sponsored`/`pricing` fields.
+    const shouldPrefetchAccount = !(accountClient.hasBootstrapCloudBundle?.())
+      && lastOnlineAdsCheck?.userId === userId
+      && lastOnlineAdsCheck.needed === true;
+    const ownAccountRead: PrefetchedAccountRead | undefined = shouldPrefetchAccount
+      ? {
+          lease: accountClient.captureSessionLease?.() ?? null,
+          writeEpoch: accountClient.cloudWriteEpochValue?.() ?? null,
+          promise: billing.readAccount().catch(() => null),
+        }
+      : undefined;
     let answer: unknown;
     try {
       answer = await commands.call<unknown>(
@@ -427,7 +466,12 @@ export function createWebCloudNamespace(
     }
     // A brain too old to answer still leaves the plan and hours to the server.
     const fromComputer = machinesResultOf(answer);
-    return fromComputer ? await withOwnAds(fromComputer, ownAccountRead) : await accountOnly(ownAccountRead);
+    if (!fromComputer) return await accountOnly(ownAccountRead);
+    lastOnlineAdsCheck = {
+      userId,
+      needed: Boolean(fromComputer.account?.sponsored || fromComputer.account?.pricing),
+    };
+    return await withOwnAds(fromComputer, ownAccountRead);
   };
 
   const getStatus = async (): Promise<CloudStatus | null> => {
