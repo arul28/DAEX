@@ -18,12 +18,20 @@ export type OpenBuiltInBrowserDetail = {
    * `localhost` means.
    */
   runtimePin?: OpenProjectBinding | null;
+  /**
+   * The link came from a card the person still has to answer (an agent's
+   * sign-in link): it must not take them off the chat. On Work it opens in
+   * the side tools pane; anywhere else, in the system browser.
+   */
+  keepChatVisible?: boolean;
 };
 
 /** Where a link was clicked, for the cases where that changes what it means. */
 export type LinkOpenContext = {
   /** The pin of the chat or terminal the link is in. Omit for the window's machine. */
   runtimePin?: OpenProjectBinding | null;
+  /** See `OpenBuiltInBrowserDetail.keepChatVisible`. */
+  keepChatVisible?: boolean;
 };
 
 /**
@@ -195,7 +203,7 @@ export function openUrlInAdeBrowser(
 
   const runtimePin = context?.runtimePin ?? null;
   const openEvent = new CustomEvent<OpenBuiltInBrowserDetail>(ADE_OPEN_BUILT_IN_BROWSER_EVENT, {
-    detail: { url: normalized, runtimePin },
+    detail: { url: normalized, runtimePin, ...(context?.keepChatVisible ? { keepChatVisible: true } : {}) },
     cancelable: true,
   });
   const handledBySurface = !window.dispatchEvent(openEvent);

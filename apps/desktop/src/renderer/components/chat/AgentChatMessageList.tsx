@@ -30,7 +30,6 @@ import {
   Warning,
   Terminal,
   FileCode,
-  Check,
   CheckCircle,
   XCircle,
   Circle,
@@ -166,7 +165,9 @@ import { deriveChatSources, type ChatSource, type ChatSources } from "../../../s
 import { ChatSourceIcon } from "./ChatSourcesPanel";
 import { ClaudeLogo, CodexLogo, CursorAgentLogo } from "../terminals/ToolLogos";
 import { ModelRowLogo, ProviderLogo } from "../shared/ProviderLogos";
-import { pendingInputHeaderLabel, providerDisplayLabel } from "../../../shared/pendingInputLabels";
+import { pendingInputHeaderLabel, providerDisplayLabel, providerDisplayName } from "../../../shared/pendingInputLabels";
+import { AGENT_CARD_LABELS, readAgentCard } from "../../../shared/agentCard";
+import { CardAnswerReceiptLabel } from "./CardAnswerReceipt";
 import {
   describeUserMessageStatus,
   type UserMessageStatus,
@@ -716,7 +717,12 @@ function QuietTurnCard({
     .filter((option) => recoveryOptions.includes(option));
   const secondaryOptions = (["steer", "interrupt_retry_same_thread"] as const)
     .filter((option) => recoveryOptions.includes(option));
-  const title = event.reason === "waiting_on_approval"
+  // The quiet watch's "Still waiting on you" (no actions: the agent is not
+  // stuck, it waits on an open card).
+  const waitingOnYou = event.reason === "waiting_on_input" && recoveryOptions.length === 0;
+  const title = waitingOnYou
+    ? AGENT_CARD_LABELS.stillWaitingOnYou
+    : event.reason === "waiting_on_approval"
     ? `${name} is waiting for approval`
     : event.reason === "waiting_on_input"
       ? `${name} is waiting for your input`
@@ -757,7 +763,7 @@ function QuietTurnCard({
     <div className="w-fit max-w-[var(--chat-content-width,52rem)] rounded-lg border border-amber-300/16 bg-amber-500/[0.055] px-3 py-2.5 font-sans text-[length:calc(var(--chat-font-size)*11/14)] text-amber-100/78">
       <div className="flex items-center gap-2">
         <Warning size={13} weight="duotone" className="shrink-0 text-amber-200/75" />
-        <span className="font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-medium text-amber-200/55">Recovery</span>
+        <span className="font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-medium text-amber-200/55">{waitingOnYou ? "Needs you" : "Recovery"}</span>
         <span className="min-w-0 truncate">{title}</span>
       </div>
       <div className="mt-1.5 text-[length:calc(var(--chat-font-size)*10.5/14)] leading-relaxed text-amber-50/64">
@@ -1092,12 +1098,6 @@ function formatFileAction(kind: Extract<AgentChatEvent, { type: "file_change" }>
     default:
       return "Edited";
   }
-}
-
-function approvalToneClass(state: PendingInputResolution | null): string {
-  if (state === "accepted") return "text-emerald-300/70";
-  if (state === "declined") return "text-red-300/70";
-  return "text-fg/45";
 }
 
 function doneStatusToneClass(status: Extract<AgentChatEvent, { type: "done" }>["status"]): string {
@@ -4981,7 +4981,7 @@ function renderEvent(
     }
     /* Generic approvals stay compact; ask-user requests render as inline chat controls. */
     const resolvedLabel = (() => {
-      if (resolvedState !== "accepted" && resolvedState !== "declined") return "Closed";
+      if (resolvedState !== "accepted" && resolvedState !== "declined") return AGENT_CARD_LABELS.receiptCancelled;
       if (isPlanApproval) return resolvedState === "accepted" ? "Plan approved" : "Plan rejected";
       if (isAskUser) return resolvedState === "accepted" ? "Answered" : "Declined";
       return resolvedState === "accepted" ? "Accepted" : "Declined";
@@ -4993,6 +4993,7 @@ function renderEvent(
        is also where a *queued* second question waits until it becomes the
        composer's primary gate). */
     const nativeCard = readNativeInputCard(pendingRequest);
+    const requestAgentCard = pendingRequest ? readAgentCard(pendingRequest) : null;
     if (nativeCard?.kind === "secret") {
       // The private secret card's record. Its value never reached the event,
       // so the receipt is built from the name and the outcome alone.
@@ -5105,30 +5106,16 @@ function renderEvent(
               <ProviderLogo family={requestSource} size={11} />
             </span>
           ) : null}
-          {isResolved ? (
-            <span
-              className={cn(
-                "inline-flex items-center gap-1.5 font-mono text-[length:calc(var(--chat-font-size)*10/14)] font-medium",
-                approvalToneClass(resolvedState),
-              )}
-            >
-              {resolvedState === "accepted" ? (
-                <Check size={12} weight="bold" />
-              ) : resolvedState === "declined" ? (
-                <XCircle size={12} weight="bold" />
-              ) : (
-                <Circle size={12} weight="bold" />
-              )}
-              {resolvedLabel}
-            </span>
-          ) : (
-            <>
-              <ChatStatusGlyph status="waiting" size={11} />
-              <span className="font-mono text-[length:calc(var(--chat-font-size)*10/14)] text-fg/50">
-                {approvalWaitingLabel({ isPlanApproval, isAskUser, isPermissionRequest })}
-              </span>
-            </>
-          )}
+          <CardAnswerReceiptLabel
+            sessionId={options?.sessionId}
+            itemId={event.itemId}
+            agentName={providerDisplayName(requestSource || "agent")}
+            resolution={isResolved ? resolvedState ?? "cancelled" : null}
+            resolved={isResolved}
+            resolvedLabel={resolvedLabel}
+            waitingLabel={requestAgentCard && !isPlanApproval ? AGENT_CARD_LABELS.receiptWaiting : approvalWaitingLabel({ isPlanApproval, isAskUser, isPermissionRequest })}
+            headline={requestAgentCard && !isPlanApproval ? requestAgentCard.headline : null}
+          />
         </div>
         {isPlanApproval && bodyText.trim().length > 0 ? (
           <div className="mt-2 rounded-lg border border-fg/[0.06] bg-black/15 px-3 py-2 ade-chat-well">

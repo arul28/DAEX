@@ -467,8 +467,13 @@ import {
 } from "./chatTurnState";
 import { clearChatSendStart, noteChatSendAccepted, noteChatSendStarting } from "./chatSendStarts";
 import {
+  beginCardAnswer,
   clearRestoredPendingInputDraft,
   closePendingInputWhile,
+  dropCardAnswer,
+  markCardAnswerAccepted,
+  noteCardAnswerChatEvent,
+  setCardAnswerTimingLog,
   closingPendingInputsOf,
   closingPendingInputStartedAtMs,
   isPendingInputClosing,
@@ -821,6 +826,9 @@ import { recordStartOnLastMachine } from "./startOnLastMachine";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
+
+// Card answer timing breadcrumbs (click → closed → host accepted → first provider event) go to the debug log.
+setCardAnswerTimingLog(logRendererDebugEvent);
 
 const CloneToMachineDialog = lazy(() =>
   import("../projects/CloneToMachineDialog").then((m) => ({ default: m.CloneToMachineDialog })),
@@ -13428,6 +13436,7 @@ export function AgentChatPane({
         || optimisticSessionIdsRef.current.has(envelope.sessionId)
         || pendingSelectedSessionIdRef.current === envelope.sessionId;
       if (!acceptsEvent) return;
+      noteCardAnswerChatEvent(envelope.sessionId, envelope.event.type);
 
       // A move to another machine: the record rides on the session summary,
       // which drives the banner above the composer. The live-only state notice
@@ -18730,6 +18739,7 @@ export function AgentChatPane({
     const targetHasSecretQuestion = Boolean(
       targetEntry?.request.questions.some((question) => question.isSecret === true),
     );
+    beginCardAnswer(selectedSessionId, itemId, decision);
     const closesAtOnce = shouldOptimisticallyClosePendingInput({
       decision,
       planAction,
@@ -18775,6 +18785,7 @@ export function AgentChatPane({
         ? await dispatchApproval()
         : await sendWithCloudWakeMark(selectedSessionId, chatRuntimePinRef.current, dispatchApproval);
       hostTookAnswer = true;
+      markCardAnswerAccepted(selectedSessionId, itemId);
       const implementationSessionId = typeof result?.implementationSessionId === "string"
         ? result.implementationSessionId.trim()
         : null;
@@ -18803,6 +18814,7 @@ export function AgentChatPane({
       // The card closed while the answer was on its way (it timed out, or was
       // answered elsewhere): nothing waits on this answer any more, so the
       // card shows as closed and there is nothing to report.
+      dropCardAnswer(selectedSessionId, itemId);
       if (!hostTookAnswer && !cardIsOpen(selectedSessionId, itemId)) {
         closedRemotely = true;
         return false;

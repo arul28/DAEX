@@ -278,7 +278,8 @@ import {
 import { IntegrationConnectComposer } from "./IntegrationConnectCard";
 import { CloudLaneApprovalComposer } from "./CloudLaneApprovalCard";
 import { ComposioConnectComposer, ConnectionApprovalComposer } from "./ConnectionApprovalCard";
-import { McpServerRequestComposer } from "./LazyMcpServerCard";
+import { AgentCardComposer, McpServerRequestComposer } from "./LazyMcpServerCard";
+import { readAgentCard } from "../../../shared/agentCard";
 import { MachineRemovalComposer } from "./MachineRemovalCard";
 import { readNativeInputCard } from "../../../shared/nativeInputCards";
 import { PasswordLoginRequestComposer, passwordLoginSelfAnswers } from "./PasswordLoginCard";
@@ -9049,6 +9050,14 @@ function AgentChatComposerImpl({
       || claudeApprovalOptionsOfferSession(pendingInput?.questions?.[0]?.options);
   // What the session allow covers: this command, or this tool, for the chat.
   const approvalSessionLabel = isMcpElicitation ? "Always allow" : sessionAllowButtonLabel(pendingInput) ?? "Accept all";
+  // An MCP sign-in link or approval draws on the agent card frame
+  // (`AgentCardComposer`); a host too old to send the descriptor keeps the
+  // generic card below.
+  const mcpAgentCard = (() => {
+    if (!isMcpElicitation || !pendingInput) return null;
+    const card = readAgentCard(pendingInput);
+    return card && (card.body.kind === "link" || card.body.kind === "approve") ? card : null;
+  })();
   const mcpElicitationUrl = typeof pendingInput?.providerMetadata?.url === "string"
     && isHttpAuthorizationUrl(pendingInput.providerMetadata.url)
     && canOpenInAdeBrowser(pendingInput.providerMetadata.url)
@@ -9953,6 +9962,17 @@ function AgentChatComposerImpl({
                   : pendingInputRestoredDraft?.decision === "cancel"
                     ? "cancel"
                     : null}
+          />
+        ) : mcpAgentCard ? (
+          <AgentCardComposer
+            key={pendingInput.itemId ?? pendingInput.requestId}
+            request={pendingInput}
+            card={mcpAgentCard}
+            chatProvider={sessionProvider}
+            runtimePin={chatRuntimePin ?? null}
+            responding={approvalResponding ?? false}
+            error={pendingInputError ?? null}
+            onAnswer={(decision) => { void onApproval(decision); }}
           />
         ) : (
           <div className="px-4 py-3">
