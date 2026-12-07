@@ -234,6 +234,12 @@ export function mcpElicitationContent(
     const property = readRecord(propertyValue);
     const [kept] = routeOther(id, property, [responseText.trim()]);
     if (kept !== undefined) content[id] = coerceMcpElicitationValue(kept, property);
+  } else if (entries.length === 1 && responseText?.trim()) {
+    // A pick in the answers and a typed note beside it (the iPhone card sends
+    // them apart): the note is the field's "Other" text, so neither is lost.
+    const [id] = entries[0]!;
+    const otherId = otherFieldOf.get(id);
+    if (otherId && content[otherId] === undefined) content[otherId] = responseText.trim();
   }
   return content;
 }
