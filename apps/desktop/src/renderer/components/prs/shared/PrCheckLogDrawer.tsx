@@ -136,7 +136,7 @@ export function PrCheckLogDrawer({
   excerpt: PrCheckLogExcerpt | null;
   loading: boolean;
   error: string | null;
-  elapsedLabel: string | null;
+  elapsedLabel: React.ReactNode;
   onCopy: () => void;
   copied: boolean;
   onRerunJob: (() => void) | undefined;

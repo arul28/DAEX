@@ -56,9 +56,16 @@ compares the implementations.
 - **A dropped connection with the page still open:** the bridge marks the entry (`notePageRuntimeDisconnected`) and reopens every held watch on the new connection (`restorePageFileWatches`).
 - **Lane delete:** `stopAllForWorkspace(workspaceId)` runs in the `stop_watchers` step so handles close before `git worktree remove`; `countActiveForWorkspace` feeds the delete preflight.
 
-Events map to `created` / `modified` / `deleted` and are debounced per path
-for 140 ms (`EVENT_DEBOUNCE_MS`). Renames arrive as delete + create; the
-service does not correlate them.
+Events map to `created` / `modified` / `deleted` and are coalesced per
+subscription on a single batch timer (`EVENT_DEBOUNCE_MS` 140 ms, capped at
+`EVENT_MAX_WAIT_MS` 600 ms); bursts exceeding `BURST_COLLAPSE_THRESHOLD` (24
+distinct paths) collapse into one path-less workspace refresh event so large
+builds or checkouts do not flood IPC. Heavy generated-artifact directories
+(`DerivedData`, `target`, `.next`, `.nuxt`, `.turbo`, `.parcel-cache`,
+`.pytest_cache`, `__pycache__`, `.venv`, `Pods`, `coverage`) are ignored on
+workspace-relative paths by the watcher (while remaining readable when opened
+explicitly in the Explorer). Renames arrive as delete + create; the service
+does not correlate them.
 
 **Volatile paths** are filtered even with `includeIgnored`
 (`VOLATILE_ADE_PREFIXES`, `VOLATILE_ADE_EXACT_PATHS`): `.ade/artifacts/`,
@@ -92,7 +99,7 @@ older git exits 129, which counts as `unusable`.
 `FilesWorkbench.tsx` subscribes to `ade.files.change`:
 
 - A clean open tab re-reads the file; a dirty tab keeps its edits.
-- Tree refreshes queue per parent directory; more than 24 queued parents (`MAX_QUEUED_TREE_PARENT_REFRESHES`, e.g. a `git checkout`) forces one full refresh.
+- Tree refreshes queue per parent directory; more than 24 queued parents (`MAX_QUEUED_TREE_PARENT_REFRESHES`, e.g. a `git checkout`) forces a root + expanded-subtree refresh while preserving the user's expanded tree, and throttles git decoration refreshes (`DECORATIONS_REFRESH_MIN_INTERVAL_MS`).
 - Remote windows start their runtime event pump with `replay: false` and resume from the cursor the runtime returns, so a new Files tab sees live changes rather than old events.
 
 The per-project session cache keeps clean text tabs up to 256 KB and dirty

@@ -1741,17 +1741,22 @@ export function createFileService({
         (ev) => {
           invalidateGitStatusCache(workspace.rootPath);
           clearPagedDirectoryEntriesCacheForRoot(workspace.rootPath);
-          if (ev.path === ".gitignore") {
+          if (!ev.path && !ev.oldPath) {
             clearIgnoreCacheForRoot(workspace.rootPath);
+            indexService.invalidateWorkspace(ev.workspaceId);
+          } else {
+            if (ev.path === ".gitignore") {
+              clearIgnoreCacheForRoot(workspace.rootPath);
+            }
+            indexService.onFileChanged({
+              workspaceId: ev.workspaceId,
+              rootPath: workspace.rootPath,
+              type: ev.type,
+              path: ev.path,
+              oldPath: ev.oldPath,
+              shouldIgnore: shouldIgnoreForRoot(workspace.rootPath)
+            });
           }
-          indexService.onFileChanged({
-            workspaceId: ev.workspaceId,
-            rootPath: workspace.rootPath,
-            type: ev.type,
-            path: ev.path,
-            oldPath: ev.oldPath,
-            shouldIgnore: shouldIgnoreForRoot(workspace.rootPath)
-          });
           callback(ev);
         }
       );

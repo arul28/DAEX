@@ -1,6 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
-import { readHistoryFileSync } from "../storage/historyCompression";
+import {
+  MAX_TRANSPARENT_HISTORY_BYTES,
+  openHistoryReadStream,
+  readHistoryFileSize
+} from "../storage/historyCompression";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { ADE_DEEPLINK_SCHEME, buildDeeplink, type DeeplinkEnvelope } from "../../../shared/deeplinks";
@@ -273,15 +277,15 @@ export function createSearchService(deps: SearchServiceDeps) {
   };
 
   const run = (sql: string, params: Array<string | number | null> = []): void => {
-    ensureDb().db.prepare(sql).run(...params);
+    ensureDb().prepare(sql).run(...params);
   };
 
   const all = <T,>(sql: string, params: Array<string | number | null> = []): T[] => {
-    return ensureDb().db.prepare(sql).all(...params) as T[];
+    return ensureDb().prepare(sql).all(...params) as T[];
   };
 
   const getRow = <T,>(sql: string, params: Array<string | number | null> = []): T | null => {
-    return (ensureDb().db.prepare(sql).get(...params) as T | undefined) ?? null;
+    return (ensureDb().prepare(sql).get(...params) as T | undefined) ?? null;
   };
 
   let repoSlugPass: Promise<{ owner: string; name: string } | null> | null = null;
@@ -419,12 +423,16 @@ export function createSearchService(deps: SearchServiceDeps) {
     return workChain;
   };
 
-  const getSource = (sourceId: string): { cursor: number; docSeq: number; state: string | null } => {
+  type SourceRow = { exists: boolean; cursor: number; docSeq: number; state: string | null };
+
+  const getSource = (sourceId: string): SourceRow => {
     const row = getRow<{ cursor: number; doc_seq: number; state: string | null }>(
       "SELECT cursor, doc_seq, state FROM sources WHERE source_id = ?",
       [sourceId]
     );
-    return row ? { cursor: row.cursor, docSeq: row.doc_seq, state: row.state } : { cursor: 0, docSeq: 0, state: null };
+    return row
+      ? { exists: true, cursor: row.cursor, docSeq: row.doc_seq, state: row.state }
+      : { exists: false, cursor: 0, docSeq: 0, state: null };
   };
 
   const putSource = (sourceId: string, kind: string, cursor: number, docSeq: number, state: string | null): void => {
@@ -435,6 +443,20 @@ export function createSearchService(deps: SearchServiceDeps) {
          state = excluded.state, updated_at = excluded.updated_at`,
       [sourceId, kind, cursor, docSeq, state, now().toISOString()]
     );
+  };
+
+  const putSourceIfChanged = (
+    source: SourceRow,
+    sourceId: string,
+    kind: string,
+    cursor: number,
+    docSeq: number,
+    state: string | null
+  ): void => {
+    if (source.exists && source.cursor === cursor && source.docSeq === docSeq && source.state === state) {
+      return;
+    }
+    putSource(sourceId, kind, cursor, docSeq, state);
   };
 
   const upsertDoc = (doc: {
@@ -452,13 +474,13 @@ export function createSearchService(deps: SearchServiceDeps) {
     updatedAt: string;
     body: string;
   }): void => {
-    const db = ensureDb().db;
-    const existing = db.prepare("SELECT id FROM docs WHERE doc_id = ?").get(doc.docId) as
+    const idx = ensureDb();
+    const existing = idx.prepare("SELECT id FROM docs WHERE doc_id = ?").get(doc.docId) as
       | { id: number }
       | undefined;
     if (existing) {
-      db.prepare("DELETE FROM docs_fts WHERE rowid = ?").run(existing.id);
-      db.prepare(
+      idx.prepare("DELETE FROM docs_fts WHERE rowid = ?").run(existing.id);
+      idx.prepare(
         `UPDATE docs SET kind = ?, lane_id = ?, lane_name = ?, session_id = ?, owner_session_id = ?, title = ?, rank_title = ?,
            snippet_source = ?, deep_link = ?, updated_at = ? WHERE id = ?`
       ).run(
@@ -474,14 +496,14 @@ export function createSearchService(deps: SearchServiceDeps) {
         doc.updatedAt,
         existing.id
       );
-      db.prepare("INSERT INTO docs_fts (rowid, rank_title, body) VALUES (?, ?, ?)").run(
+      idx.prepare("INSERT INTO docs_fts (rowid, rank_title, body) VALUES (?, ?, ?)").run(
         existing.id,
         doc.rankTitle ?? "",
         clampBody(doc.body)
       );
       return;
     }
-    db.prepare(
+    const inserted = idx.prepare(
       `INSERT INTO docs (doc_id, kind, lane_id, lane_name, session_id, owner_session_id, title, rank_title, snippet_source, deep_link, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
@@ -497,21 +519,20 @@ export function createSearchService(deps: SearchServiceDeps) {
       doc.deepLink,
       doc.updatedAt
     );
-    const inserted = db.prepare("SELECT id FROM docs WHERE doc_id = ?").get(doc.docId) as { id: number };
-    db.prepare("INSERT INTO docs_fts (rowid, rank_title, body) VALUES (?, ?, ?)").run(
-      inserted.id,
+    idx.prepare("INSERT INTO docs_fts (rowid, rank_title, body) VALUES (?, ?, ?)").run(
+      Number(inserted.lastInsertRowid),
       doc.rankTitle ?? "",
       clampBody(doc.body)
     );
   };
 
   const deleteDocsWhere = (where: string, params: Array<string | number>): void => {
-    const db = ensureDb().db;
-    const rows = db.prepare(`SELECT id FROM docs WHERE ${where}`).all(...params) as Array<{ id: number }>;
+    const idx = ensureDb();
+    const rows = idx.prepare(`SELECT id FROM docs WHERE ${where}`).all(...params) as Array<{ id: number }>;
     if (rows.length === 0) return;
-    const del = db.prepare("DELETE FROM docs_fts WHERE rowid = ?");
+    const del = idx.prepare("DELETE FROM docs_fts WHERE rowid = ?");
     for (const row of rows) del.run(row.id);
-    db.prepare(`DELETE FROM docs WHERE ${where}`).run(...params);
+    idx.prepare(`DELETE FROM docs WHERE ${where}`).run(...params);
   };
 
   const withTransaction = (fn: () => void): void => {
@@ -605,28 +626,399 @@ export function createSearchService(deps: SearchServiceDeps) {
     for (const [sessionId, terms] of next) prTermsByChatSession.set(sessionId, terms);
   };
 
-  const upsertSessionMetaDoc = (session: TerminalSessionSummary, kind: "chat" | "terminal", deepLink: string): void => {
-    const prefix = kind === "chat" ? "chat" : "term";
+  type SessionSourceState = {
+    path?: string;
+    mtimeMs?: number;
+    compressedSize?: number;
+    metaHash?: string;
+    metaUpdatedAt?: string;
+  };
+
+  class CompressedStreamReadError extends Error {
+    constructor(cause: unknown) {
+      super(cause instanceof Error ? cause.message : String(cause));
+      this.name = "CompressedStreamReadError";
+      this.cause = cause;
+    }
+  }
+
+  const parseSessionSourceState = (raw: string | null): SessionSourceState | null => {
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      return parsed && typeof parsed === "object" ? (parsed as SessionSourceState) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const serializeSessionSourceState = (state: SessionSourceState): string => JSON.stringify(state);
+
+  const sessionMetaFields = (session: TerminalSessionSummary, kind: "chat" | "terminal", deepLink: string) => {
     const bodyParts = [
       session.title,
       session.goal ?? "",
       session.summary ?? "",
       ...(kind === "chat" ? prTermsByChatSession.get(session.id) ?? [] : []),
     ].filter(Boolean);
+    const ownerSessionId = kind === "terminal" ? session.chatSessionId ?? null : null;
+    const snippetSource = session.summary || session.lastOutputPreview || session.goal || null;
+    const body = sanitizeIndexedText(bodyParts.join("\n"));
+    const updatedAt = sessionUpdatedAt(session);
+    const metaHash = createHash("sha1")
+      .update(
+        JSON.stringify([
+          kind,
+          session.laneId || null,
+          session.laneName || null,
+          ownerSessionId,
+          session.title,
+          snippetSource,
+          deepLink,
+          body,
+        ])
+      )
+      .digest("base64");
+    return { ownerSessionId, snippetSource, body, metaHash, updatedAt };
+  };
+
+  const upsertSessionMetaDoc = (
+    session: TerminalSessionSummary,
+    kind: "chat" | "terminal",
+    deepLink: string,
+    precomputed?: ReturnType<typeof sessionMetaFields>
+  ): void => {
+    const prefix = kind === "chat" ? "chat" : "term";
+    const fields = precomputed ?? sessionMetaFields(session, kind, deepLink);
     upsertDoc({
       docId: `${prefix}:${session.id}:meta`,
       kind,
       laneId: session.laneId || null,
       laneName: session.laneName || null,
       sessionId: session.id,
-      ownerSessionId: kind === "terminal" ? session.chatSessionId ?? null : null,
+      ownerSessionId: fields.ownerSessionId,
       title: session.title,
       rankTitle: session.title,
-      snippetSource: session.summary || session.lastOutputPreview || session.goal || null,
+      snippetSource: fields.snippetSource,
       deepLink,
-      updatedAt: sessionUpdatedAt(session),
-      body: sanitizeIndexedText(bodyParts.join("\n"))
+      updatedAt: fields.updatedAt,
+      body: fields.body
     });
+  };
+
+  const touchSessionMetaUpdatedAt = (docId: string, updatedAt: string): void => {
+    ensureDb().prepare("UPDATE docs SET updated_at = ? WHERE doc_id = ?").run(updatedAt, docId);
+  };
+
+  /**
+   * Stream a `.gz` transcript asynchronously off the event loop (libuv zlib
+   * threadpool) in bounded passes, yielding between commits so large archives
+   * never block the brain loop or double-buffer in memory.
+   *
+   * Returns `true` only when EOF was reached and every buffered byte was
+   * consumed by `onPass`. Stream/decompression failures are wrapped in
+   * `CompressedStreamReadError` so SQLite errors from `onPass` propagate cleanly.
+   */
+  const activeSessionIngestions = new Map<string, { invalidated: boolean }>();
+
+  const streamCompressedHistory = async (
+    filePath: string,
+    startOffset: number,
+    onPass: (chunk: Buffer, isEof: boolean) => number,
+    isInvalidated: () => boolean
+  ): Promise<boolean> => {
+    let stream: ReturnType<typeof openHistoryReadStream>;
+    try {
+      stream = openHistoryReadStream(filePath);
+    } catch (err) {
+      throw new CompressedStreamReadError(err);
+    }
+    let totalLogicalBytes = 0;
+    let skipped = 0;
+    let pending: Buffer = Buffer.alloc(0);
+
+    try {
+      const iterator = stream[Symbol.asyncIterator]();
+      while (true) {
+        if (isInvalidated()) {
+          stream.destroy();
+          return false;
+        }
+        let step: IteratorResult<unknown>;
+        try {
+          step = await iterator.next();
+        } catch (err) {
+          throw new CompressedStreamReadError(err);
+        }
+        if (step.done) break;
+        if (isInvalidated()) {
+          stream.destroy();
+          return false;
+        }
+        const rawChunk = step.value;
+        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk as Uint8Array);
+        totalLogicalBytes += chunk.length;
+        if (totalLogicalBytes > MAX_TRANSPARENT_HISTORY_BYTES) {
+          stream.destroy();
+          throw new CompressedStreamReadError(new Error("compressed_history_too_large"));
+        }
+        let slice = chunk;
+        if (skipped < startOffset) {
+          const needSkip = startOffset - skipped;
+          if (slice.length <= needSkip) {
+            skipped += slice.length;
+            continue;
+          }
+          slice = slice.subarray(needSkip);
+          skipped = startOffset;
+        }
+        if (slice.length === 0) continue;
+        pending = pending.length === 0 ? slice : Buffer.concat([pending, slice]);
+        while (pending.length >= MAX_READ_BYTES_PER_PASS) {
+          if (isInvalidated()) {
+            stream.destroy();
+            return false;
+          }
+          const consumed = onPass(pending, false);
+          if (consumed > 0) {
+            pending = consumed >= pending.length ? Buffer.alloc(0) : pending.subarray(consumed);
+          }
+          if (isInvalidated()) {
+            stream.destroy();
+            return false;
+          }
+          if (consumed === 0) break;
+          await yieldLoop();
+        }
+      }
+      if (isInvalidated()) return false;
+      if (pending.length > 0) {
+        const consumed = onPass(pending, true);
+        if (consumed > 0) {
+          pending = consumed >= pending.length ? Buffer.alloc(0) : pending.subarray(consumed);
+        }
+      }
+      return !isInvalidated() && pending.length === 0;
+    } finally {
+      if (!stream.destroyed) stream.destroy();
+    }
+  };
+
+  type SessionIndexContext = {
+    filePath: string;
+    metaFields: ReturnType<typeof sessionMetaFields>;
+    getSource: () => SourceRow;
+    setSource: (next: SourceRow) => void;
+    isInvalidated: () => boolean;
+    syncMetaInTx: () => void;
+    flushMetaOnly: (nextStateObj: SessionSourceState) => void;
+    withMetaFields: (extra?: Omit<SessionSourceState, "metaHash" | "metaUpdatedAt">) => SessionSourceState;
+  };
+
+  const indexSessionTranscript = async (params: {
+    session: TerminalSessionSummary;
+    kind: "chat" | "terminal";
+    sourceKind: "chat-session" | "terminal-session";
+    sourceId: string;
+    filePath: string | null;
+    baseLink: string;
+    checkMovedPath: boolean;
+    onCompressedPass: (ctx: SessionIndexContext, buf: Buffer, isEof: boolean) => number;
+    onPlainFile: (ctx: SessionIndexContext, stat: fs.Stats) => Promise<void>;
+  }): Promise<void> => {
+    const { session, kind, sourceKind, sourceId, filePath, baseLink, checkMovedPath, onCompressedPass, onPlainFile } = params;
+    const ingestionToken = { invalidated: false };
+    activeSessionIngestions.set(session.id, ingestionToken);
+    const isInvalidated = (): boolean => disposed || ingestionToken.invalidated;
+
+    try {
+      const prefix = kind === "chat" ? "chat" : "term";
+      const metaDocId = `${prefix}:${session.id}:meta`;
+      const metaFields = sessionMetaFields(session, kind, baseLink);
+
+      let source = getSource(sourceId);
+      const priorState = parseSessionSourceState(source.state);
+      let metaDirty = priorState?.metaHash !== metaFields.metaHash;
+      let metaTimestampDirty = !metaDirty && priorState?.metaUpdatedAt !== metaFields.updatedAt;
+      let pendingResetBeforeFirstWrite = false;
+
+      const withMetaFields = (
+        extra: Omit<SessionSourceState, "metaHash" | "metaUpdatedAt"> = {}
+      ): SessionSourceState => ({
+        ...extra,
+        metaHash: metaFields.metaHash,
+        metaUpdatedAt: metaFields.updatedAt,
+      });
+
+      const syncMetaInTx = (): void => {
+        if (pendingResetBeforeFirstWrite) {
+          deleteDocsWhere("session_id = ? AND kind = ? AND doc_id NOT LIKE '%:meta'", [session.id, kind]);
+          pendingResetBeforeFirstWrite = false;
+        }
+        if (metaDirty) {
+          upsertSessionMetaDoc(session, kind, baseLink, metaFields);
+          metaDirty = false;
+          metaTimestampDirty = false;
+        } else if (metaTimestampDirty) {
+          touchSessionMetaUpdatedAt(metaDocId, metaFields.updatedAt);
+          metaTimestampDirty = false;
+        }
+      };
+
+      const flushMetaOnly = (nextStateObj: SessionSourceState): void => {
+        if (isInvalidated()) return;
+        const nextState = serializeSessionSourceState(nextStateObj);
+        const sourceChanged = !source.exists || source.state !== nextState;
+        if (!metaDirty && !metaTimestampDirty && !sourceChanged) return;
+        withTransaction(() => {
+          syncMetaInTx();
+          putSourceIfChanged(source, sourceId, sourceKind, source.cursor, source.docSeq, nextState);
+        });
+        source = { exists: true, cursor: source.cursor, docSeq: source.docSeq, state: nextState };
+      };
+
+      const priorWithoutMeta = (state: SessionSourceState | null): Omit<SessionSourceState, "metaHash" | "metaUpdatedAt"> => {
+        if (!state) return {};
+        const { metaHash: _h, metaUpdatedAt: _u, ...rest } = state;
+        return rest;
+      };
+
+      if (!filePath) {
+        if (metaDirty || metaTimestampDirty) {
+          flushMetaOnly(withMetaFields(priorWithoutMeta(priorState)));
+        }
+        return;
+      }
+
+      const isGzip = filePath.endsWith(".gz");
+      if (checkMovedPath) {
+        const canonicalFilePath = isGzip ? filePath.slice(0, -3) : filePath;
+        const canonicalPriorPath = priorState?.path?.endsWith(".gz") ? priorState.path.slice(0, -3) : priorState?.path;
+        if (canonicalPriorPath && canonicalPriorPath !== canonicalFilePath) {
+          // Transcript moved (durable file appeared) — reindex from scratch.
+          withTransaction(() => {
+            deleteDocsWhere("session_id = ? AND kind = ? AND doc_id NOT LIKE '%:meta'", [session.id, kind]);
+          });
+          source = { exists: source.exists, cursor: 0, docSeq: 0, state: null };
+        }
+      }
+
+      let stat: fs.Stats;
+      try {
+        stat = await fs.promises.stat(filePath);
+      } catch {
+        if (!isInvalidated() && (metaDirty || metaTimestampDirty)) {
+          flushMetaOnly(withMetaFields(priorWithoutMeta(priorState)));
+        }
+        return;
+      }
+      if (isInvalidated()) return;
+
+      const ctx: SessionIndexContext = {
+        filePath,
+        metaFields,
+        getSource: () => source,
+        setSource: (next) => {
+          source = next;
+        },
+        isInvalidated,
+        syncMetaInTx,
+        flushMetaOnly,
+        withMetaFields,
+      };
+
+      if (isGzip) {
+        // Fast path: unchanged compressed archive already indexed to EOF.
+        // Avoids reading or gunzipping hundreds of MB on every brain boot.
+        if (
+          priorState?.path === filePath &&
+          priorState.mtimeMs === stat.mtimeMs &&
+          priorState.compressedSize === stat.size
+        ) {
+          flushMetaOnly(withMetaFields({ path: filePath, mtimeMs: stat.mtimeMs, compressedSize: stat.size }));
+          return;
+        }
+
+        const sourceBeforeReset = source;
+        if (source.cursor > 0) {
+          let logicalSize: number | null = null;
+          try {
+            logicalSize = await readHistoryFileSize(filePath);
+          } catch {
+            logicalSize = null;
+          }
+          if (isInvalidated()) return;
+          if (logicalSize !== null) {
+            if (logicalSize === source.cursor) {
+              flushMetaOnly(withMetaFields({ path: filePath, mtimeMs: stat.mtimeMs, compressedSize: stat.size }));
+              return;
+            }
+            if (logicalSize < source.cursor) {
+              // Defer deleting existing search hits until the shorter archive
+              // opens and delivers its first replacement write transaction, so
+              // an unreadable archive leaves the previous generation intact.
+              pendingResetBeforeFirstWrite = true;
+              source = { exists: source.exists, cursor: 0, docSeq: 0, state: source.state };
+            }
+          }
+        }
+
+        try {
+          const fullyConsumed = await streamCompressedHistory(
+            filePath,
+            source.cursor,
+            (buf, isEof) => onCompressedPass(ctx, buf, isEof),
+            isInvalidated
+          );
+          if (isInvalidated()) return;
+          if (fullyConsumed) {
+            const doneState = serializeSessionSourceState(
+              withMetaFields({ path: filePath, mtimeMs: stat.mtimeMs, compressedSize: stat.size })
+            );
+            withTransaction(() => {
+              syncMetaInTx();
+              putSourceIfChanged(source, sourceId, sourceKind, source.cursor, source.docSeq, doneState);
+            });
+            source = { exists: true, cursor: source.cursor, docSeq: source.docSeq, state: doneState };
+          }
+        } catch (err) {
+          if (!(err instanceof CompressedStreamReadError)) throw err;
+          if (isInvalidated()) return;
+          logger?.warn("search.compressed_stream_failed", {
+            sourceId,
+            filePath,
+            error: err.message,
+          });
+          if (pendingResetBeforeFirstWrite) {
+            // Archive never became readable — preserve previous hits & cursor.
+            pendingResetBeforeFirstWrite = false;
+            source = sourceBeforeReset;
+          }
+          const currentState = parseSessionSourceState(source.state);
+          const { mtimeMs: _m, compressedSize: _c, ...rest } = priorWithoutMeta(currentState);
+          flushMetaOnly(withMetaFields(rest));
+        }
+        return;
+      }
+
+      if (stat.size < source.cursor) {
+        // Truncated/rewritten (e.g. storage compaction) — reindex from scratch.
+        withTransaction(() => {
+          deleteDocsWhere("session_id = ? AND kind = ? AND doc_id NOT LIKE '%:meta'", [session.id, kind]);
+        });
+        source = { exists: source.exists, cursor: 0, docSeq: 0, state: null };
+      }
+      if (stat.size === source.cursor) {
+        flushMetaOnly(withMetaFields({ path: filePath }));
+        return;
+      }
+
+      await onPlainFile(ctx, stat);
+    } finally {
+      if (activeSessionIngestions.get(session.id) === ingestionToken) {
+        activeSessionIngestions.delete(session.id);
+      }
+    }
   };
 
   const chatTranscriptPathFor = (session: TerminalSessionSummary): string | null => {
@@ -668,128 +1060,145 @@ export function createSearchService(deps: SearchServiceDeps) {
     const sourceId = `chat:${sessionId}`;
     const filePath = chatTranscriptPathFor(session);
     const baseLink = sessionDeepLink(session, await envelopeForLane(session.laneId));
-    withTransaction(() => upsertSessionMetaDoc(session, "chat", baseLink));
-    if (!filePath) return;
-
-    let source = getSource(sourceId);
-    const priorState = source.state ? (JSON.parse(source.state) as { path?: string }) : null;
-    const canonicalFilePath = filePath.endsWith(".gz") ? filePath.slice(0, -3) : filePath;
-    const canonicalPriorPath = priorState?.path?.endsWith(".gz") ? priorState.path.slice(0, -3) : priorState?.path;
-    if (canonicalPriorPath && canonicalPriorPath !== canonicalFilePath) {
-      // Transcript moved (durable file appeared) — reindex from scratch.
-      withTransaction(() => {
-        deleteDocsWhere("session_id = ? AND kind = 'chat' AND doc_id NOT LIKE '%:meta'", [sessionId]);
-      });
-      source = { cursor: 0, docSeq: 0, state: null };
-    }
-
-    let fileSize: number;
-    let compressed: Buffer | null = null;
-    try {
-      if (filePath.endsWith(".gz")) {
-        compressed = readHistoryFileSync(filePath);
-        fileSize = compressed.length;
-      } else {
-        fileSize = (await fs.promises.stat(filePath)).size;
-      }
-    } catch {
-      return;
-    }
-    if (fileSize < source.cursor) {
-      // Truncated/rewritten (e.g. storage compaction) — reindex from scratch.
-      withTransaction(() => {
-        deleteDocsWhere("session_id = ? AND kind = 'chat' AND doc_id NOT LIKE '%:meta'", [sessionId]);
-      });
-      source = { cursor: 0, docSeq: 0, state: null };
-    }
-    if (fileSize === source.cursor) {
-      putSource(sourceId, "chat-session", source.cursor, source.docSeq, JSON.stringify({ path: filePath }));
-      return;
-    }
-
-    const readRange = async (start: number, end: number): Promise<Buffer> => {
-      if (compressed) return compressed.subarray(start, end);
-      const range = Buffer.alloc(end - start);
-      const handle = await fs.promises.open(filePath, "r");
-      try {
-        await handle.read(range, 0, range.length, start);
-      } finally {
-        await handle.close();
-      }
-      return range;
-    };
-    let readEnd = Math.min(fileSize, source.cursor + MAX_READ_BYTES_PER_PASS);
-    const ranges = [await readRange(source.cursor, readEnd)];
-    // One record longer than the pass: read on to its newline, so it is indexed
-    // whole instead of being split across passes. The ranges are joined once.
-    const recordEnd = Math.min(fileSize, source.cursor + MAX_CHAT_RECORD_BYTES);
-    while (ranges[ranges.length - 1].lastIndexOf(0x0a) < 0 && readEnd < recordEnd) {
-      const nextEnd = Math.min(recordEnd, readEnd + MAX_READ_BYTES_PER_PASS);
-      ranges.push(await readRange(readEnd, nextEnd));
-      readEnd = nextEnd;
-    }
-    const buf = ranges.length === 1 ? ranges[0] : Buffer.concat(ranges);
-    const lastNewline = buf.lastIndexOf(0x0a);
-    if (lastNewline < 0 && readEnd < fileSize) {
-      // A single record over MAX_CHAT_RECORD_BYTES; skip past it defensively.
-      putSource(sourceId, "chat-session", readEnd, source.docSeq, JSON.stringify({ path: filePath }));
-      enqueue("chat-session", sessionId, 0);
-      return;
-    }
-    // Never consume an unterminated tail: the writer appends whole
-    // `JSON.stringify(envelope) + "\n"` lines, so a missing trailing newline
-    // means a torn in-progress write — consuming it would advance the cursor
-    // past a half-written event and permanently drop it from the index.
-    const consumed = lastNewline >= 0 ? lastNewline + 1 : 0;
-    if (consumed === 0) return;
-
-    const envelopes = parseAgentChatTranscript(buf.subarray(0, consumed).toString("utf8"));
     const laneId = session.laneId || null;
     const laneName = session.laneName || null;
-    let docSeq = source.docSeq;
 
-    withTransaction(() => {
-      for (const envelope of envelopes) {
-        const seq = docSeq;
-        docSeq += 1;
-        const steerId = chatEventSteerId(envelope);
-        // A steer the turn refused goes back to the staging strip, and its
-        // bubble is hidden until it is sent. Drop its hit until then.
-        if (steerId && (envelope.event as { deliveryState?: unknown }).deliveryState === "queued") {
-          deleteDocsWhere("doc_id = ?", [`chat:${sessionId}:steer:${steerId}`]);
-          continue;
+    const indexChatBuffer = (
+      ctx: SessionIndexContext,
+      buf: Buffer,
+      nextStateObj: SessionSourceState
+    ): { cursor: number; docSeq: number } => {
+      const current = ctx.getSource();
+      const envelopes = parseAgentChatTranscript(buf.toString("utf8"));
+      let docSeq = current.docSeq;
+      const nextCursor = current.cursor + buf.length;
+      const nextState = serializeSessionSourceState(nextStateObj);
+      withTransaction(() => {
+        ctx.syncMetaInTx();
+        for (const envelope of envelopes) {
+          const seq = docSeq;
+          docSeq += 1;
+          const steerId = chatEventSteerId(envelope);
+          // A steer the turn refused goes back to the staging strip, and its
+          // bubble is hidden until it is sent. Drop its hit until then.
+          if (steerId && (envelope.event as { deliveryState?: unknown }).deliveryState === "queued") {
+            deleteDocsWhere("doc_id = ?", [`chat:${sessionId}:steer:${steerId}`]);
+            continue;
+          }
+          const text = chatEventSearchText(envelope);
+          if (!text) continue;
+          const sanitized = sanitizeIndexedText(text);
+          // Anchor by the persisted envelope sequence when present — the
+          // renderer matches loaded envelopes by `sequence`, which a tail-paged
+          // transcript can resolve; the docSeq ordinal only aligns when the
+          // full history is loaded.
+          const anchorSeq =
+            typeof envelope.sequence === "number" && envelope.sequence >= 0
+              ? envelope.sequence
+              : seq;
+          const docId = steerId ? `chat:${sessionId}:steer:${steerId}` : `chat:${sessionId}:${seq}`;
+          if (steerId && getRow("SELECT 1 FROM docs WHERE doc_id = ?", [docId])) continue;
+          upsertDoc({
+            docId,
+            kind: "chat",
+            laneId,
+            laneName,
+            sessionId,
+            title: session.title,
+            rankTitle: null,
+            snippetSource: sanitized.slice(0, 240),
+            deepLink: withQueryParam(baseLink, "event", anchorSeq),
+            updatedAt: envelope.timestamp,
+            body: sanitized
+          });
         }
-        const text = chatEventSearchText(envelope);
-        if (!text) continue;
-        const sanitized = sanitizeIndexedText(text);
-        // Anchor by the persisted envelope sequence when present — the
-        // renderer matches loaded envelopes by `sequence`, which a tail-paged
-        // transcript can resolve; the docSeq ordinal only aligns when the
-        // full history is loaded.
-        const anchorSeq =
-          typeof envelope.sequence === "number" && envelope.sequence >= 0
-            ? envelope.sequence
-            : seq;
-        const docId = steerId ? `chat:${sessionId}:steer:${steerId}` : `chat:${sessionId}:${seq}`;
-        if (steerId && getRow("SELECT 1 FROM docs WHERE doc_id = ?", [docId])) continue;
-        upsertDoc({
-          docId,
-          kind: "chat",
-          laneId,
-          laneName,
-          sessionId,
-          title: session.title,
-          rankTitle: null,
-          snippetSource: sanitized.slice(0, 240),
-          deepLink: withQueryParam(baseLink, "event", anchorSeq),
-          updatedAt: envelope.timestamp,
-          body: sanitized
-        });
-      }
-      putSource(sourceId, "chat-session", source.cursor + consumed, docSeq, JSON.stringify({ path: filePath }));
-    });
+        putSource(sourceId, "chat-session", nextCursor, docSeq, nextState);
+      });
+      ctx.setSource({ exists: true, cursor: nextCursor, docSeq, state: nextState });
+      return { cursor: nextCursor, docSeq };
+    };
 
-    if (source.cursor + consumed < fileSize) enqueue("chat-session", sessionId, 0);
+    await indexSessionTranscript({
+      session,
+      kind: "chat",
+      sourceKind: "chat-session",
+      sourceId,
+      filePath,
+      baseLink,
+      checkMovedPath: true,
+      onCompressedPass: (ctx, buf, isEof) => {
+        const lastNewline = buf.lastIndexOf(0x0a);
+        if (lastNewline < 0) {
+          if (!isEof && buf.length < MAX_CHAT_RECORD_BYTES) return 0;
+          if (!isEof) {
+            // Single record over MAX_CHAT_RECORD_BYTES; skip defensively.
+            const current = ctx.getSource();
+            const nextCursor = current.cursor + buf.length;
+            const midState = serializeSessionSourceState(ctx.withMetaFields({ path: ctx.filePath }));
+            withTransaction(() => {
+              ctx.syncMetaInTx();
+              putSource(sourceId, "chat-session", nextCursor, current.docSeq, midState);
+            });
+            ctx.setSource({ exists: true, cursor: nextCursor, docSeq: current.docSeq, state: midState });
+            return buf.length;
+          }
+        }
+        // Immutable `.gz` archive at EOF: consume the full remaining buffer so
+        // a final JSONL line without a trailing newline is indexed cleanly.
+        const consumed = isEof ? buf.length : lastNewline + 1;
+        indexChatBuffer(ctx, buf.subarray(0, consumed), ctx.withMetaFields({ path: ctx.filePath }));
+        return consumed;
+      },
+      onPlainFile: async (ctx, stat) => {
+        const fileSize = stat.size;
+        const current = ctx.getSource();
+        const readRange = async (start: number, end: number): Promise<Buffer> => {
+          const range = Buffer.alloc(end - start);
+          const handle = await fs.promises.open(ctx.filePath, "r");
+          try {
+            await handle.read(range, 0, range.length, start);
+          } finally {
+            await handle.close();
+          }
+          return range;
+        };
+        let readEnd = Math.min(fileSize, current.cursor + MAX_READ_BYTES_PER_PASS);
+        const ranges = [await readRange(current.cursor, readEnd)];
+        // One record longer than the pass: read on to its newline, so it is indexed
+        // whole instead of being split across passes. The ranges are joined once.
+        const recordEnd = Math.min(fileSize, current.cursor + MAX_CHAT_RECORD_BYTES);
+        while (ranges[ranges.length - 1].lastIndexOf(0x0a) < 0 && readEnd < recordEnd) {
+          const nextEnd = Math.min(recordEnd, readEnd + MAX_READ_BYTES_PER_PASS);
+          ranges.push(await readRange(readEnd, nextEnd));
+          readEnd = nextEnd;
+        }
+        const buf = ranges.length === 1 ? ranges[0] : Buffer.concat(ranges);
+        if (ctx.isInvalidated()) return;
+        const lastNewline = buf.lastIndexOf(0x0a);
+        if (lastNewline < 0 && readEnd < fileSize) {
+          // A single record over MAX_CHAT_RECORD_BYTES; skip past it defensively.
+          const nextState = serializeSessionSourceState(ctx.withMetaFields({ path: ctx.filePath }));
+          withTransaction(() => {
+            ctx.syncMetaInTx();
+            putSource(sourceId, "chat-session", readEnd, current.docSeq, nextState);
+          });
+          ctx.setSource({ exists: true, cursor: readEnd, docSeq: current.docSeq, state: nextState });
+          enqueue("chat-session", sessionId, 0);
+          return;
+        }
+        // Never consume an unterminated tail: the writer appends whole
+        // `JSON.stringify(envelope) + "\n"` lines, so a missing trailing newline
+        // means a torn in-progress write — consuming it would advance the cursor
+        // past a half-written event and permanently drop it from the index.
+        const consumed = lastNewline >= 0 ? lastNewline + 1 : 0;
+        if (consumed === 0) {
+          ctx.flushMetaOnly(ctx.withMetaFields({ path: ctx.filePath }));
+          return;
+        }
+        const updated = indexChatBuffer(ctx, buf.subarray(0, consumed), ctx.withMetaFields({ path: ctx.filePath }));
+        if (updated.cursor < fileSize) enqueue("chat-session", sessionId, 0);
+      },
+    });
   };
 
   const terminalTranscriptPathFor = (session: TerminalSessionSummary): string | null => {
@@ -816,74 +1225,80 @@ export function createSearchService(deps: SearchServiceDeps) {
     if (isChatSession(session)) return;
     const sourceId = `term:${sessionId}`;
     const baseLink = sessionDeepLink(session, await envelopeForLane(session.laneId));
-    withTransaction(() => upsertSessionMetaDoc(session, "terminal", baseLink));
     const filePath = terminalTranscriptPathFor(session);
-    if (!filePath) return;
 
-    let source = getSource(sourceId);
-    let fileSize: number;
-    let compressed: Buffer | null = null;
-    try {
-      if (filePath.endsWith(".gz")) {
-        compressed = readHistoryFileSync(filePath);
-        fileSize = compressed.length;
-      } else {
-        fileSize = (await fs.promises.stat(filePath)).size;
-      }
-    } catch {
-      return;
-    }
-    if (fileSize < source.cursor) {
+    const indexTerminalBuffer = (
+      ctx: SessionIndexContext,
+      buf: Buffer,
+      force: boolean,
+      nextStateObj: SessionSourceState
+    ): { cursor: number; docSeq: number; consumedBytes: number } => {
+      const current = ctx.getSource();
+      const { chunks, consumedBytes } = chunkTerminalTranscript(buf, current.cursor, { force });
+      if (consumedBytes === 0) return { cursor: current.cursor, docSeq: current.docSeq, consumedBytes: 0 };
+      let docSeq = current.docSeq;
+      const nextCursor = current.cursor + consumedBytes;
+      const nextState = serializeSessionSourceState(nextStateObj);
       withTransaction(() => {
-        deleteDocsWhere("session_id = ? AND kind = 'terminal' AND doc_id NOT LIKE '%:meta'", [sessionId]);
+        ctx.syncMetaInTx();
+        for (const chunk of chunks) {
+          const seq = docSeq;
+          docSeq += 1;
+          if (!chunk.text) continue;
+          upsertDoc({
+            docId: `term:${sessionId}:${seq}`,
+            kind: "terminal",
+            laneId: session.laneId || null,
+            laneName: session.laneName || null,
+            sessionId,
+            ownerSessionId: session.chatSessionId ?? null,
+            title: session.title,
+            rankTitle: null,
+            snippetSource: chunk.text.slice(0, 240),
+            deepLink: withQueryParam(baseLink, "offset", chunk.startOffset),
+            updatedAt: ctx.metaFields.updatedAt,
+            body: chunk.text
+          });
+        }
+        putSource(sourceId, "terminal-session", nextCursor, docSeq, nextState);
       });
-      source = { cursor: 0, docSeq: 0, state: null };
-    }
-    if (fileSize === source.cursor) return;
+      ctx.setSource({ exists: true, cursor: nextCursor, docSeq, state: nextState });
+      return { cursor: nextCursor, docSeq, consumedBytes };
+    };
 
-    const readEnd = Math.min(fileSize, source.cursor + MAX_READ_BYTES_PER_PASS);
-    let buf: Buffer;
-    if (compressed) {
-      buf = compressed.subarray(source.cursor, readEnd);
-    } else {
-      buf = Buffer.alloc(readEnd - source.cursor);
-      const handle = await fs.promises.open(filePath, "r");
-      try {
-        await handle.read(buf, 0, buf.length, source.cursor);
-      } finally {
-        await handle.close();
-      }
-    }
-
-    const force = session.status !== "running" && readEnd === fileSize;
-    const { chunks, consumedBytes } = chunkTerminalTranscript(buf, source.cursor, { force });
-    if (consumedBytes === 0) return;
-
-    let docSeq = source.docSeq;
-    withTransaction(() => {
-      for (const chunk of chunks) {
-        const seq = docSeq;
-        docSeq += 1;
-        if (!chunk.text) continue;
-        upsertDoc({
-          docId: `term:${sessionId}:${seq}`,
-          kind: "terminal",
-          laneId: session.laneId || null,
-          laneName: session.laneName || null,
-          sessionId,
-          ownerSessionId: session.chatSessionId ?? null,
-          title: session.title,
-          rankTitle: null,
-          snippetSource: chunk.text.slice(0, 240),
-          deepLink: withQueryParam(baseLink, "offset", chunk.startOffset),
-          updatedAt: sessionUpdatedAt(session),
-          body: chunk.text
-        });
-      }
-      putSource(sourceId, "terminal-session", source.cursor + consumedBytes, docSeq, null);
+    await indexSessionTranscript({
+      session,
+      kind: "terminal",
+      sourceKind: "terminal-session",
+      sourceId,
+      filePath,
+      baseLink,
+      checkMovedPath: false,
+      onCompressedPass: (ctx, buf, isEof) => {
+        const force = isEof && session.status !== "running";
+        return indexTerminalBuffer(ctx, buf, force, ctx.withMetaFields({ path: ctx.filePath })).consumedBytes;
+      },
+      onPlainFile: async (ctx, stat) => {
+        const fileSize = stat.size;
+        const current = ctx.getSource();
+        const readEnd = Math.min(fileSize, current.cursor + MAX_READ_BYTES_PER_PASS);
+        const buf = Buffer.alloc(readEnd - current.cursor);
+        const handle = await fs.promises.open(ctx.filePath, "r");
+        try {
+          await handle.read(buf, 0, buf.length, current.cursor);
+        } finally {
+          await handle.close();
+        }
+        if (ctx.isInvalidated()) return;
+        const force = session.status !== "running" && readEnd === fileSize;
+        const updated = indexTerminalBuffer(ctx, buf, force, ctx.withMetaFields({ path: ctx.filePath }));
+        if (updated.consumedBytes === 0) {
+          ctx.flushMetaOnly(ctx.withMetaFields({ path: ctx.filePath }));
+          return;
+        }
+        if (updated.cursor < fileSize) enqueue("terminal-session", sessionId, 0);
+      },
     });
-
-    if (source.cursor + consumedBytes < fileSize) enqueue("terminal-session", sessionId, 0);
   };
 
   /**
@@ -899,7 +1314,19 @@ export function createSearchService(deps: SearchServiceDeps) {
     if (affected.length === 0) return;
     for (const session of affected) {
       const link = sessionDeepLink(session, await envelopeForLane(session.laneId));
-      withTransaction(() => upsertSessionMetaDoc(session, "chat", link));
+      const metaFields = sessionMetaFields(session, "chat", link);
+      const sourceId = `chat:${session.id}`;
+      const source = getSource(sourceId);
+      const priorState = parseSessionSourceState(source.state);
+      const nextState = serializeSessionSourceState({
+        ...(priorState ?? {}),
+        metaHash: metaFields.metaHash,
+        metaUpdatedAt: metaFields.updatedAt,
+      });
+      withTransaction(() => {
+        upsertSessionMetaDoc(session, "chat", link, metaFields);
+        putSourceIfChanged(source, sourceId, "chat-session", source.cursor, source.docSeq, nextState);
+      });
     }
   };
 
@@ -1120,6 +1547,8 @@ export function createSearchService(deps: SearchServiceDeps) {
   };
 
   const removeSessionDocs = (sessionId: string): void => {
+    const active = activeSessionIngestions.get(sessionId);
+    if (active) active.invalidated = true;
     withTransaction(() => {
       deleteDocsWhere("session_id = ?", [sessionId]);
       run("DELETE FROM sources WHERE source_id IN (?, ?)", [`chat:${sessionId}`, `term:${sessionId}`]);
@@ -1594,6 +2023,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     rebuildIndex(): SearchRebuildResult {
       if (disposed) return { started: false };
       queue.clear();
+      for (const active of activeSessionIngestions.values()) active.invalidated = true;
       // Serialize the clear behind any in-flight source processor: clearing
       // mid-source would let that processor resume, write only its later
       // chunk, and persist an advanced cursor into the freshly cleared index.

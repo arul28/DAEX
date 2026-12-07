@@ -112,6 +112,7 @@ const FILES_AT_REST_READ_ONLY = "Read-only: these are the files on GitHub. Wake 
 // Ceiling for unscoped ("something changed") refreshes: they cost a workspace
 // list + root listing + git status, and arrive as bursts.
 const FULL_REFRESH_MIN_INTERVAL_MS = 5_000;
+const DECORATIONS_REFRESH_MIN_INTERVAL_MS = 1_500;
 
 
 // Stable no-tabs fallback: a fresh object per render would give every derived
@@ -428,6 +429,8 @@ function FilesWorkbenchOnCopy({
   rootPathRef.current = rootPath;
   const dirtyTabIdsRef = useRef(dirtyTabIds);
   dirtyTabIdsRef.current = dirtyTabIds;
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
 
   const store = useEditorGroupsStore();
   const groupsState = store.sessions[sessionKey] ?? EMPTY_GROUPS_STATE;
@@ -995,6 +998,51 @@ function FilesWorkbenchOnCopy({
     let fullRootRefreshQueued = false;
     let decorationsRefreshQueued = false;
     let fullRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let decorationsTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastDecorationsRefreshAt = 0;
+
+    const triggerDecorationsRefresh = (reqId: string) => {
+      const runDecorations = (targetReqId: string) => {
+        lastDecorationsRefreshAt = Date.now();
+        void refreshTreeGitDecorations(targetReqId).catch((err) => {
+          if (workspaceIdRef.current === targetReqId) setError(formatFilesError(err));
+        });
+      };
+      const elapsed = Date.now() - lastDecorationsRefreshAt;
+      if (elapsed >= DECORATIONS_REFRESH_MIN_INTERVAL_MS) {
+        if (decorationsTimer) {
+          clearTimeout(decorationsTimer);
+          decorationsTimer = null;
+        }
+        runDecorations(reqId);
+        return;
+      }
+      if (decorationsTimer) return;
+      decorationsTimer = setTimeout(() => {
+        decorationsTimer = null;
+        const activeReqId = workspaceIdRef.current;
+        if (!activeReqId) return;
+        runDecorations(activeReqId);
+      }, DECORATIONS_REFRESH_MIN_INTERVAL_MS - elapsed);
+    };
+
+    /**
+     * Refresh the root listing while preserving the user's expanded tree, then
+     * re-list any expanded subdirectories so deeper nodes stay fresh after
+     * burst writes without collapsing the Explorer.
+     */
+    const refreshRootAndExpanded = (reqId: string) => {
+      const expandedDirs = [...expandedRef.current].sort((a, b) => a.length - b.length);
+      void refreshRoot({ preserveLoadedChildren: true }).then(() => {
+        if (workspaceIdRef.current !== reqId || expandedDirs.length === 0) return;
+        const refreshes = expandedDirs.map((dirPath) => (
+          refreshLoadedDirectory(dirPath, reqId, { suppressMissingError: true })
+        ));
+        void Promise.allSettled(refreshes).then(() => {
+          if (workspaceIdRef.current === reqId) triggerDecorationsRefresh(reqId);
+        });
+      });
+    };
 
     const scheduleFlush = (delayMs = FILES_REFRESH_DEBOUNCE_MS) => {
       if (timer) clearTimeout(timer);
@@ -1004,7 +1052,7 @@ function FilesWorkbenchOnCopy({
     /**
      * Handle a path-less change hint: the host says something under this
      * workspace moved but not what. Re-list the workspaces and the root level
-     * (which also re-reads decorations) at most once per
+     * (plus any expanded subdirectories) at most once per
      * FULL_REFRESH_MIN_INTERVAL_MS — the hints arrive in bursts, and without a
      * floor each one would cost a full listing plus a git-status sweep.
      */
@@ -1015,9 +1063,10 @@ function FilesWorkbenchOnCopy({
       fullRefreshTimer = setTimeout(() => {
         fullRefreshTimer = null;
         lastFullRefreshAtRef.current = Date.now();
-        if (!workspaceIdRef.current) return;
+        const activeReqId = workspaceIdRef.current;
+        if (!activeReqId) return;
         setWorkspacesRefreshToken((token) => token + 1);
-        void refreshRoot();
+        refreshRootAndExpanded(activeReqId);
       }, delayMs);
     };
 
@@ -1064,8 +1113,9 @@ function FilesWorkbenchOnCopy({
 
       if (!reqId) return;
       if (shouldRefreshFullRoot) {
-        setExpanded(new Set());
-        void refreshRoot({ preserveLoadedChildren: false });
+        // Refresh the root and expanded subdirectories while preserving the
+        // user's expanded tree — burst writes must never collapse the Explorer.
+        refreshRootAndExpanded(reqId);
         return;
       }
       if (shouldRefreshRoot) {
@@ -1077,15 +1127,11 @@ function FilesWorkbenchOnCopy({
             suppressMissingError: shouldRefreshRoot || hasAncestorDirectoryPath(parentPath, parentPaths),
           })
         ));
-        void Promise.allSettled(directoryRefreshes)
-          .then(() => refreshTreeGitDecorations(reqId))
-          .catch((err) => {
-            if (workspaceIdRef.current === reqId) setError(formatFilesError(err));
-          });
-      } else if (shouldRefreshDecorations && !shouldRefreshRoot) {
-        void refreshTreeGitDecorations(reqId).catch((err) => {
-          if (workspaceIdRef.current === reqId) setError(formatFilesError(err));
+        void Promise.allSettled(directoryRefreshes).then(() => {
+          if (workspaceIdRef.current === reqId) triggerDecorationsRefresh(reqId);
         });
+      } else if (shouldRefreshDecorations && !shouldRefreshRoot) {
+        triggerDecorationsRefresh(reqId);
       }
     };
 
@@ -1095,6 +1141,26 @@ function FilesWorkbenchOnCopy({
       // id yet; it still means "this project's files moved".
       const isExplorerWorkspace = ev.workspaceId === workspaceIdRef.current || ev.workspaceId === "*";
       if (!ev.path && !ev.oldPath) {
+        // Path-less burst/hint: refresh non-dirty open tabs in this workspace so
+        // editor reload stays reliable when large bursts collapse.
+        if (ev.origin !== "self") {
+          const matchingTabs = allOpenTabsRef.current.filter(
+            (tab) => ev.workspaceId === "*" || tab.workspaceId === ev.workspaceId,
+          );
+          if (matchingTabs.length > 0) {
+            for (const tab of matchingTabs) {
+              invalidateFileContent(tab.workspaceId, tab.path);
+            }
+            const cleanTabs = matchingTabs.filter((tab) => !dirtyTabIdsRef.current.has(tab.id));
+            if (cleanTabs.length > 0) {
+              setReloadTokensByTabId((prev) => {
+                const next = { ...prev };
+                for (const tab of cleanTabs) next[tab.id] = (next[tab.id] ?? 0) + 1;
+                return next;
+              });
+            }
+          }
+        }
         if (isExplorerWorkspace) queueFullRefresh();
         return;
       }
@@ -1133,12 +1199,13 @@ function FilesWorkbenchOnCopy({
     return () => {
       if (timer) clearTimeout(timer);
       if (fullRefreshTimer) clearTimeout(fullRefreshTimer);
+      if (decorationsTimer) clearTimeout(decorationsTimer);
       unsub();
       for (const watchedId of watchedIds) {
         void files.stopWatching({ workspaceId: watchedId, includeIgnored: true }).catch(() => {});
       }
     };
-  }, [active, files, openWorkspaceIds, refreshLoadedDirectory, refreshRoot, refreshTreeGitDecorations, setExpanded, treeRef, workspaceId]);
+  }, [active, files, openWorkspaceIds, refreshLoadedDirectory, refreshRoot, refreshTreeGitDecorations, treeRef, workspaceId]);
 
   /* ---- Open file ---- */
   const revalidateOpenedFile = useCallback(

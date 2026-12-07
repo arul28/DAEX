@@ -1722,11 +1722,32 @@ export function createSessionService({
         ? normalizeClaudeTags(args.tags ?? [])
         : existing?.tags ?? [];
 
-      if (chatSessionId) {
+      const hasCompetingChatLink = chatSessionId
+        ? Boolean(
+          db.get<{ present: number }>(
+            "select 1 as present from claude_sessions where chat_session_id = ? and session_id <> ? limit 1",
+            [chatSessionId, sessionId],
+          ),
+        )
+        : false;
+      if (hasCompetingChatLink) {
         db.run(
           "update claude_sessions set chat_session_id = null, updated_at = ? where chat_session_id = ? and session_id <> ?",
           [now, chatSessionId, sessionId],
         );
+      }
+
+      const tagsUnchanged = existing != null
+        && existing.tags.length === tags.length
+        && existing.tags.every((tag, idx) => tag === tags[idx]);
+      if (
+        existing
+        && existing.laneId === laneId
+        && existing.chatSessionId === chatSessionId
+        && existing.title === title
+        && tagsUnchanged
+      ) {
+        return existing;
       }
 
       db.run(

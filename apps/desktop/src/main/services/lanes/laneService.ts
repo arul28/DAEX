@@ -4204,6 +4204,18 @@ export function createLaneService({
     }: ListLanesArgs & { statusMaxAgeMs?: number; servedRememberedAt?: { value: number | null } } = {},
     readEpoch?: { value: number },
   ): Promise<LaneSummary[]> => {
+    const cacheKey = `arch:${includeArchived ? 1 : 0}|status:${includeStatus ? 1 : 0}`;
+    // Status-free lane reads (picker, search, PRs, roster) hit the TTL cache
+    // BEFORE running the 7-step repair/worktree-stat gauntlet. Every lane
+    // mutation invalidates `laneListCache`, and TTL expiry re-runs repairs.
+    if (!includeStatus) {
+      const earlyCached = laneListCache.get(cacheKey);
+      if (earlyCached && earlyCached.expiresAt > Date.now()) {
+        if (readEpoch) readEpoch.value = laneListEpoch;
+        return earlyCached.rows.map(cloneLaneSummary);
+      }
+    }
+
     // Best-effort primary lane bootstrap -- failures should not block listing.
     try {
       await ensurePrimaryLane();
@@ -4267,7 +4279,6 @@ export function createLaneService({
     const buildEpoch = laneListEpoch;
     if (readEpoch) readEpoch.value = buildEpoch;
 
-    const cacheKey = `arch:${includeArchived ? 1 : 0}|status:${includeStatus ? 1 : 0}`;
     const cached = laneListCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       return cached.rows.map(cloneLaneSummary);

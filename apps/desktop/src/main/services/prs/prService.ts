@@ -7981,6 +7981,31 @@ export function createPrService({
     }
   };
 
+  /** Parse framed `git cat-file --batch` stdout into workflow sources; null on framing error. */
+  const parseCatFileBatchBlobs = (
+    buf: Buffer,
+    entries: readonly { spec: string; filePath: string }[],
+  ): WorkflowFileSource[] | null => {
+    const files: WorkflowFileSource[] = [];
+    let offset = 0;
+    for (const { spec, filePath } of entries) {
+      const lineEnd = buf.indexOf(0x0a, offset);
+      if (lineEnd === -1) return null;
+      const header = buf.subarray(offset, lineEnd).toString("utf8");
+      offset = lineEnd + 1;
+      if (header === `${spec} missing`) continue;
+      const parts = header.split(" ");
+      if (parts.length !== 3 || parts[1] !== "blob") return null;
+      const size = Number(parts[2]);
+      if (!Number.isInteger(size) || size < 0 || offset + size + 1 > buf.length || buf[offset + size] !== 0x0a) {
+        return null;
+      }
+      files.push({ path: filePath, content: buf.subarray(offset, offset + size).toString("utf8") });
+      offset += size + 1;
+    }
+    return offset === buf.length ? files : null;
+  };
+
   /**
    * Source 1: read the workflow YAML out of the object database at the exact
    * head SHA. Reading `git show <sha>:<path>` rather than the working tree is
@@ -8007,6 +8032,28 @@ export function createPrService({
       .slice(0, WORKFLOW_FILE_LIMIT);
     if (paths.length === 0) return null;
 
+    // Read all workflow blobs in a single stateless `git cat-file --batch`
+    // invocation instead of up to 24 serial `git show` spawns (especially
+    // impactful on Windows where each CreateProcess costs ~25-40 ms).
+    const entries = paths.map((filePath) => ({ filePath, spec: `${args.headSha}:${filePath}` }));
+    const canBatch = entries.every(({ spec }) => !spec.includes("\n") && !spec.includes("\r"));
+    if (canBatch) {
+      const batched = await runGit(["cat-file", "--batch"], {
+        cwd,
+        stdin: `${entries.map((entry) => entry.spec).join("\n")}\n`,
+        rawStdout: true,
+        timeoutMs: 8_000,
+        maxOutputBytes: 4 * 1024 * 1024,
+      });
+      if (batched.exitCode === 0 && !batched.stdoutTruncated && batched.stdoutBuffer) {
+        const parsed = parseCatFileBatchBlobs(batched.stdoutBuffer, entries);
+        if (parsed !== null) {
+          return parsed.length ? parsed : null;
+        }
+      }
+    }
+
+    // Fallback: read individually when paths contain newlines or batch output truncated.
     const files: WorkflowFileSource[] = [];
     for (const filePath of paths) {
       const shown = await runGit(["show", `${args.headSha}:${filePath}`], { cwd, timeoutMs: 8_000 });

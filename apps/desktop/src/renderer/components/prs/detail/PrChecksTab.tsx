@@ -59,7 +59,6 @@ import {
 } from "../shared/PrCheckLogDrawer";
 import {
   buildUnifiedChecks,
-  checkElapsedMs,
   pipelineStateOf,
   type UnifiedCheckItem,
 } from "../shared/prUnifiedChecks";
@@ -89,7 +88,16 @@ import {
 } from "./prChecksGraphCache";
 import { groupChecksForList, rowLabel } from "./prChecksListModel";
 import { PrChecksGraphSkeleton } from "./PrChecksGraphSkeleton";
-import { OpenOnGitHubButton, STATE_COLOR, STATE_LABEL, StateIcon, fmtMs, tint } from "./prChecksVisuals";
+import {
+  ElapsedTime,
+  OpenOnGitHubButton,
+  STATE_COLOR,
+  STATE_LABEL,
+  StateIcon,
+  fmtMs,
+  tint,
+  useLiveNow,
+} from "./prChecksVisuals";
 import { plainErrorText } from "../../../lib/plainError";
 import { BRAND } from "../../../../shared/brand";
 import { useProjectPageShown } from "../../../lib/projectPageShown";
@@ -105,8 +113,6 @@ import { accountReadStamp } from "../../../state/accountScopedStorage";
  * boundary is enforced by the build, not by convention.
  */
 const PrChecksGraphCanvas = React.lazy(() => import("./PrChecksGraphCanvas"));
-
-const LIVE_TICK_MS = 1_000;
 
 /**
  * Automatic graph reads allowed per head SHA before the tab stops asking.
@@ -130,19 +136,19 @@ const LIVE_TICK_MS = 1_000;
 const MAX_AUTO_GRAPH_ATTEMPTS = 2;
 
 // ---------------------------------------------------------------------------
-// Live clock — only ticks while something is actually moving.
+// Leaf live elapsed timer for the header strip — only ticks while CI runs.
 // ---------------------------------------------------------------------------
 
-function useLiveNow(active: boolean): number {
-  const [now, setNow] = React.useState(() => Date.now());
-  React.useEffect(() => {
-    if (!active) return undefined;
-    setNow(Date.now());
-    const id = window.setInterval(() => setNow(Date.now()), LIVE_TICK_MS);
-    return () => window.clearInterval(id);
-  }, [active]);
-  return now;
-}
+const PipelineElapsedTime = React.memo(function PipelineElapsedTime({
+  graph,
+  active,
+}: {
+  graph: PrWorkflowGraph;
+  active: boolean;
+}) {
+  const now = useLiveNow(active);
+  return <>{fmtMs(pipelineElapsedMs(graph, now)) ?? "—"}</>;
+});
 
 // ---------------------------------------------------------------------------
 // Atoms
@@ -271,31 +277,35 @@ function RunHistorySparkline({ runs }: { runs: PrActionRun[] }) {
 // ---------------------------------------------------------------------------
 
 const CheckRow = React.memo(function CheckRow({
-  name, label, state, elapsedMs, detailsUrl, selected, onSelect, badge, divided,
+  name, label, state, startedAt, completedAt, pageShown, detailsUrl, selected, node, onSelectNode, badge, divided,
 }: {
   /** Full, unabbreviated name — the stable identity for tests and tooling. */
   name: string;
   /** What the user reads; the section header already carries the workflow. */
   label: string;
   state: PrPipelineState;
-  elapsedMs: number | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  pageShown: boolean;
   detailsUrl: string | null;
   selected?: boolean;
-  onSelect?: () => void;
+  node?: PrWorkflowGraphNode | null;
+  onSelectNode?: (node: PrWorkflowGraphNode) => void;
   badge?: string | null;
   divided?: boolean;
 }) {
-  const interactive = Boolean(onSelect);
+  const interactive = Boolean(node && onSelectNode);
+  const handleSelect = interactive ? () => onSelectNode!(node!) : undefined;
   return (
     <div
       role={interactive ? "button" : undefined}
       tabIndex={interactive ? 0 : undefined}
       aria-pressed={interactive ? Boolean(selected) : undefined}
-      onClick={onSelect}
+      onClick={handleSelect}
       onKeyDown={interactive ? (event) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
-          onSelect?.();
+          handleSelect?.();
         }
       } : undefined}
       data-testid="pr-checks-row"
@@ -332,7 +342,12 @@ const CheckRow = React.memo(function CheckRow({
           fontFamily: MONO_FONT,
         }}
       >
-        {fmtMs(elapsedMs) ?? STATE_LABEL[state]}
+        <ElapsedTime
+          startedAt={startedAt}
+          completedAt={completedAt}
+          active={pageShown && (state === "running" || state === "queued")}
+          fallback={STATE_LABEL[state]}
+        />
       </span>
     </div>
   );
@@ -702,7 +717,6 @@ export function PrChecksTab({
   // A parked page (another project in front, or CTO over it) neither ticks nor
   // answers keys.
   const pageShown = useProjectPageShown();
-  const now = useLiveNow(anythingRunning && pageShown);
   const failures = React.useMemo(() => failingNodes(graph), [graph]);
 
   // ---- log drawer -------------------------------------------------------
@@ -867,17 +881,17 @@ export function PrChecksTab({
   );
 
   // ---- actions ----------------------------------------------------------
-  const drawerElapsed = drawer ? fmtMs(nodeElapsedMs(drawer.node, now)) : null;
   const handleCopy = React.useCallback(() => {
     if (!excerpt) return;
+    const elapsedLabel = drawer ? fmtMs(nodeElapsedMs(drawer.node, Date.now())) : null;
     const markdown = buildLogExcerptMarkdown({
       excerpt,
-      elapsedLabel: drawerElapsed,
+      elapsedLabel,
       pr,
       fallbackJobName: drawer?.node.displayName ?? null,
     });
     void copy(markdown);
-  }, [copy, excerpt, drawerElapsed, pr, drawer]);
+  }, [copy, excerpt, pr, drawer]);
 
   const rerunFailedVisible = Boolean(onRerunChecks) && buckets.failed > 0;
   const drawerRerun = React.useMemo(() => {
@@ -891,7 +905,6 @@ export function PrChecksTab({
     return undefined;
   }, [drawer, onRerunChecks]);
 
-  const elapsed = fmtMs(pipelineElapsedMs(graph, now));
   const workflowLabel = graph.nodes[0]?.workflowName
     ?? attemptRuns[0]?.name
     ?? "Checks";
@@ -972,12 +985,15 @@ export function PrChecksTab({
                   name={item.displayName}
                   label={rowLabel(item, section.workflowName)}
                   state={pipelineStateOf(item)}
-                  elapsedMs={checkElapsedMs(item, now)}
+                  startedAt={item.startedAt}
+                  completedAt={item.completedAt}
+                  pageShown={pageShown}
                   detailsUrl={item.detailsUrl}
                   badge={item.source === "check" ? "External" : null}
                   divided={itemIndex > 0}
                   selected={node != null && node.jobId === selectedJobId}
-                  onSelect={node ? () => toggleDrawerFor(node) : undefined}
+                  node={node}
+                  onSelectNode={toggleDrawerFor}
                 />
               );
             })}
@@ -1006,7 +1022,11 @@ export function PrChecksTab({
             </small>
           </span>
         </div>
-        <StripSegment label="Elapsed" value={elapsed ?? "—"} color={anythingRunning ? COLORS.warning : undefined} />
+        <StripSegment
+          label="Elapsed"
+          value={<PipelineElapsedTime graph={graph} active={anythingRunning && pageShown} />}
+          color={anythingRunning ? COLORS.warning : undefined}
+        />
         <StripSegment
           label={checksStatus === "not_run" ? "Verified" : "Passed"}
           color={checksStatus === "not_run" ? COLORS.textMuted : COLORS.checkPass}
@@ -1133,7 +1153,7 @@ export function PrChecksTab({
           <React.Suspense fallback={<PrChecksGraphSkeleton jobCount={graph.nodes.length} label="Loading the pipeline view…" />}>
             <PrChecksGraphCanvas
               graph={graph}
-              now={now}
+              pageShown={pageShown}
               selectedJobId={selectedJobId}
               focusedJobId={failures[focusedFailureIdx]?.jobId ?? null}
               onToggleNode={toggleDrawerFor}
@@ -1173,7 +1193,19 @@ export function PrChecksTab({
           excerpt={excerpt}
           loading={logLoading}
           error={logError}
-          elapsedLabel={drawerElapsed}
+          elapsedLabel={
+            drawer.node.startedAt || drawer.node.durationMs != null
+              ? (
+                <ElapsedTime
+                  startedAt={drawer.node.startedAt}
+                  completedAt={drawer.node.completedAt}
+                  durationMs={drawer.node.durationMs}
+                  active={pageShown && (drawer.node.state === "running" || drawer.node.state === "queued")}
+                  fallback={null}
+                />
+              )
+              : null
+          }
           onCopy={handleCopy}
           copied={copied}
           onRerunJob={drawerRerun}
@@ -1201,7 +1233,9 @@ export function PrChecksTab({
                   name={check.name}
                   label={check.name}
                   state={pipelineStateOf(check)}
-                  elapsedMs={checkElapsedMs(check, now)}
+                  startedAt={check.startedAt}
+                  completedAt={check.completedAt}
+                  pageShown={pageShown}
                   detailsUrl={check.detailsUrl}
                   divided={index > 0}
                 />

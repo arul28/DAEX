@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
-import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
+import type { DatabaseSync as DatabaseSyncType, StatementSync } from "node:sqlite";
 import type { MaintenanceStepResult } from "../../../shared/types/storage";
 import { openReadOnlyDatabase } from "../projects/readOnlySqlite";
 
@@ -65,11 +65,45 @@ CREATE TABLE IF NOT EXISTS sources (
 );
 `;
 
+const STATEMENT_CACHE_MAX = 128;
+
 export type SearchIndexDb = {
   db: DatabaseSyncType;
   path: string;
+  prepare: (sql: string) => StatementSync;
   close: () => void;
 };
+
+function wrapSearchIndexDb(db: DatabaseSyncType, dbPath: string): SearchIndexDb {
+  const stmtCache = new Map<string, StatementSync>();
+  return {
+    db,
+    path: dbPath,
+    prepare(sql: string): StatementSync {
+      const cached = stmtCache.get(sql);
+      if (cached) {
+        stmtCache.delete(sql);
+        stmtCache.set(sql, cached);
+        return cached;
+      }
+      const stmt = db.prepare(sql);
+      stmtCache.set(sql, stmt);
+      if (stmtCache.size > STATEMENT_CACHE_MAX) {
+        const oldest = stmtCache.keys().next().value;
+        if (oldest !== undefined) stmtCache.delete(oldest);
+      }
+      return stmt;
+    },
+    close: () => {
+      stmtCache.clear();
+      try {
+        db.close();
+      } catch {
+        // ignore double-close
+      }
+    }
+  };
+}
 
 function tryRemoveDbFiles(dbPath: string): void {
   for (const suffix of ["", "-wal", "-shm"]) {
@@ -200,17 +234,7 @@ export function openSearchIndexDb(cacheDir: string): SearchIndexDb {
     db = create();
   }
 
-  return {
-    db,
-    path: dbPath,
-    close: () => {
-      try {
-        db.close();
-      } catch {
-        // ignore double-close
-      }
-    }
-  };
+  return wrapSearchIndexDb(db, dbPath);
 }
 
 /** What a read-only open found at a project's index path. */
@@ -239,24 +263,18 @@ export function openSearchIndexDbReadOnly(cacheDir: string): SearchIndexReadOpen
     return { status: "unusable" };
   }
   const opened = db;
-  const close = (): void => {
-    try {
-      opened.close();
-    } catch {
-      // ignore double-close
-    }
-  };
+  const wrapped = wrapSearchIndexDb(opened, dbPath);
   try {
     // A WAL reader does not wait on the owner's writes; this only bounds the
     // rare checkpoint or recovery lock, on a thread that must not stall.
     opened.exec("PRAGMA busy_timeout = 250");
     if (readSchemaVersion(opened) === SEARCH_INDEX_SCHEMA_VERSION) {
-      return { status: "open", index: { db: opened, path: dbPath, close } };
+      return { status: "open", index: wrapped };
     }
   } catch {
     // Fall through: a handle that cannot be configured cannot be read.
   }
-  close();
+  wrapped.close();
   return { status: "unusable" };
 }
 

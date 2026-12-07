@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { FileChangeEvent } from "../../../shared/types";
-import { watchTree, type TreeWatcher, type TreeWatcherOptions } from "../shared/treeWatcher";
+import { watchTree, type TreeWatcher, type TreeWatcherEvent, type TreeWatcherOptions } from "../shared/treeWatcher";
 import { normalizeRelative } from "../shared/utils";
 import { ADE_DIR_NAME_PATTERN, isUnderAdeDirRelative, withCurrentAdeDirName } from "../../../shared/adeDirNames";
 import { isVolatileAdeRuntimePath } from "../../../shared/adeLayout";
@@ -27,7 +27,11 @@ type ManagedWatcher = {
 };
 
 const EVENT_DEBOUNCE_MS = 140;
+const EVENT_MAX_WAIT_MS = 600;
+const BURST_COLLAPSE_THRESHOLD = 24;
 const IDLE_WATCHER_CLOSE_MS = 15_000;
+const BUILD_ARTIFACT_DIR_PATTERN =
+  /(^|[/\\])(DerivedData|target|\.next|\.nuxt|\.turbo|\.parcel-cache|\.pytest_cache|__pycache__|\.venv|Pods|coverage)($|[/\\])/;
 function isVolatileAdePath(relPath: string): boolean {
   return isVolatileAdeRuntimePath(relPath, "watcher");
 }
@@ -51,17 +55,21 @@ function mapEventType(kind: "add" | "change" | "unlink" | "addDir" | "unlinkDir"
   return "modified";
 }
 
+type PendingBatch = {
+  timer: NodeJS.Timeout;
+  firstQueuedAt: number;
+  eventsByPath: Map<string, TreeWatcherEvent>;
+};
+
 export function createFileWatcherService() {
   const subscriptions = new Map<string, WatchSubscription>();
-  const pendingBySub = new Map<string, Map<string, NodeJS.Timeout>>();
+  const pendingBySub = new Map<string, PendingBatch>();
   const pendingCloseBySub = new Map<string, NodeJS.Timeout>();
 
   const clearPending = (key: string): void => {
     const pending = pendingBySub.get(key);
     if (pending) {
-      for (const timeout of pending.values()) {
-        clearTimeout(timeout);
-      }
+      clearTimeout(pending.timer);
       pendingBySub.delete(key);
     }
   };
@@ -114,11 +122,6 @@ export function createFileWatcherService() {
     /(^|[/\\])\.git($|[/\\])/,
     /(^|[/\\])node_modules($|[/\\])/,
   ];
-  const VOLATILE_ADE_IGNORED_PATTERNS: RegExp[] = [
-    new RegExp(String.raw`(^|[/\\])${ADE_DIR_NAME_PATTERN}[/\\](artifacts|cache|agent-configs|secrets|transcripts|logs|tmp|runtime|worktrees)($|[/\\])`),
-    new RegExp(String.raw`(^|[/\\])${ADE_DIR_NAME_PATTERN}[/\\]ade\.db($|-)`),
-    new RegExp(String.raw`(^|[/\\])${ADE_DIR_NAME_PATTERN}[/\\]ade\.sock$`),
-  ];
   const DEFAULT_IGNORED_PATTERNS: RegExp[] = [
     ...ALWAYS_IGNORED_PATTERNS,
     new RegExp(String.raw`(^|[/\\])${ADE_DIR_NAME_PATTERN}($|[/\\])`),
@@ -129,6 +132,9 @@ export function createFileWatcherService() {
     (candidatePath: string) => {
       const relPath = normalizeRelative(path.relative(rootPath, candidatePath));
       if (!relPath || relPath.startsWith("../") || path.isAbsolute(relPath)) return false;
+      // Match build-artifact folders on the workspace-relative path so a repo
+      // cloned under an ancestor named `target` or `coverage` is never blinded.
+      if (BUILD_ARTIFACT_DIR_PATTERN.test(relPath)) return true;
       return isVolatileAdePathAtAnyDepth(relPath);
     },
   ];
@@ -157,22 +163,15 @@ export function createFileWatcherService() {
       setImmediate(() => closeManagedWatcher(managed));
     });
 
-    const forward = (kind: "add" | "change" | "unlink" | "addDir" | "unlinkDir", absPath: string) => {
+    const forward = (kind: TreeWatcherEvent, absPath: string) => {
       if (!managed.active || subscription.watcher !== managed) return;
       const relRaw = path.relative(subscription.rootPath, absPath);
       const relPath = normalizeRelative(relRaw);
       if (!relPath || relPath.startsWith(".git/") || relPath === ".git") return;
+      if (BUILD_ARTIFACT_DIR_PATTERN.test(relPath)) return;
       if (!subscription.includeIgnored && isUnderAdeDirRelative(relPath)) return;
       if (isVolatileAdePath(relPath)) return;
-      const fileKey = `${kind}:${relPath}`;
-      emitDebounced(key, fileKey, () => {
-        subscription.callback({
-          workspaceId: subscription.workspaceId,
-          type: mapEventType(kind),
-          path: relPath,
-          ts: new Date().toISOString(),
-        });
-      });
+      enqueueBatched(key, subscription, kind, relPath);
     };
 
     watcher.on("error", (error) => {
@@ -260,20 +259,64 @@ export function createFileWatcherService() {
     return count;
   };
 
-  const emitDebounced = (subKey: string, fileKey: string, emit: () => void) => {
-    let queue = pendingBySub.get(subKey);
-    if (!queue) {
-      queue = new Map();
-      pendingBySub.set(subKey, queue);
+  const flushBatch = (subKey: string, subscription: WatchSubscription): void => {
+    const batch = pendingBySub.get(subKey);
+    if (!batch) return;
+    pendingBySub.delete(subKey);
+    if (subscriptions.get(subKey) !== subscription) return;
+    const ts = new Date().toISOString();
+    // Collapse large bursts (e.g. git checkout, package install, build output)
+    // into a single path-less workspace refresh instead of flooding IPC with
+    // one message per file.
+    if (batch.eventsByPath.size > BURST_COLLAPSE_THRESHOLD) {
+      subscription.callback({
+        workspaceId: subscription.workspaceId,
+        type: "modified",
+        path: "",
+        ts,
+      });
+      return;
     }
-    const prev = queue.get(fileKey);
-    if (prev) clearTimeout(prev);
-    const timeout = setTimeout(() => {
-      queue?.delete(fileKey);
-      if (queue && queue.size === 0) pendingBySub.delete(subKey);
-      emit();
-    }, EVENT_DEBOUNCE_MS);
-    queue.set(fileKey, timeout);
+    for (const [relPath, kind] of batch.eventsByPath) {
+      subscription.callback({
+        workspaceId: subscription.workspaceId,
+        type: mapEventType(kind),
+        path: relPath,
+        ts,
+      });
+    }
+  };
+
+  const enqueueBatched = (
+    subKey: string,
+    subscription: WatchSubscription,
+    kind: TreeWatcherEvent,
+    relPath: string
+  ): void => {
+    const now = Date.now();
+    const existing = pendingBySub.get(subKey);
+    if (existing) {
+      const prevKind = existing.eventsByPath.get(relPath);
+      // Preserve a newly-created file as "add" when an immediate content write follows.
+      if (!(prevKind === "add" && kind === "change")) {
+        existing.eventsByPath.set(relPath, kind);
+      }
+      const remainingCap = EVENT_MAX_WAIT_MS - (now - existing.firstQueuedAt);
+      if (remainingCap <= 0) {
+        clearTimeout(existing.timer);
+        flushBatch(subKey, subscription);
+        return;
+      }
+      clearTimeout(existing.timer);
+      existing.timer = setTimeout(
+        () => flushBatch(subKey, subscription),
+        Math.min(EVENT_DEBOUNCE_MS, remainingCap),
+      );
+      return;
+    }
+    const eventsByPath = new Map<string, TreeWatcherEvent>([[relPath, kind]]);
+    const timer = setTimeout(() => flushBatch(subKey, subscription), EVENT_DEBOUNCE_MS);
+    pendingBySub.set(subKey, { timer, firstQueuedAt: now, eventsByPath });
   };
 
   return {
@@ -334,9 +377,7 @@ export function createFileWatcherService() {
       subscriptions.clear();
 
       for (const pending of pendingBySub.values()) {
-        for (const timeout of pending.values()) {
-          clearTimeout(timeout);
-        }
+        clearTimeout(pending.timer);
       }
       pendingBySub.clear();
     }

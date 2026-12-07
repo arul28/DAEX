@@ -513,6 +513,10 @@ const LIVE_TRANSCRIPT_TAIL_TRIM_SLACK_CHARS = 500_000;
 const TERMINAL_SNAPSHOT_DEBOUNCE_MS = 5_000;
 const TERMINAL_SNAPSHOT_SCROLLBACK = 2_000;
 const TERMINAL_SNAPSHOT_TRANSCRIPT_FALLBACK_BYTES = 220_000;
+/** Coalesce burst PTY output fed into the headless xterm mirror (full bytes stay durable in transcriptPath). */
+const TERMINAL_SNAPSHOT_FEED_BATCH_MS = 50;
+/** Bounded flood cap matching TerminalView.tsx: drop intermediate bulk chunks while preserving the tail. */
+const TERMINAL_SNAPSHOT_FEED_MAX_PENDING_BYTES = 512 * 1024;
 const PTY_SEND_DEFAULT_COLS = 100;
 const PTY_SEND_DEFAULT_ROWS = 30;
 const AGENT_CLI_INPUT_CLEAR_TO_END_KEY = "\x05";
@@ -1596,6 +1600,10 @@ type TerminalSnapshotMirror = {
   terminal: HeadlessTerminalInstance;
   serializeAddon: SerializeAddonInstance;
   flushTimer: ReturnType<typeof setTimeout> | null;
+  feedTimer: ReturnType<typeof setTimeout> | null;
+  lastFeedAt: number;
+  pendingFeedChunks: string[];
+  pendingFeedBytes: number;
   lastErrorAt: number;
   writeDisabled: boolean;
   /** Writes the headless terminal has not parsed yet; it parses on a later tick. */
@@ -1603,6 +1611,10 @@ type TerminalSnapshotMirror = {
   /** Async periodic disk write currently in flight, coalesced with `writeDirty`. */
   writeInFlight: boolean;
   writeDirty: boolean;
+  /** Serialized per-entry async write chain so async renames never race each other. */
+  writeChain: Promise<void>;
+  /** Count of pending tasks on `writeChain` (both periodic async writes and final replays). */
+  writeChainPending: number;
   /** Monotonic generation preventing an older async rename from overwriting a newer sync final snapshot. */
   writeGeneration: number;
 };
@@ -4025,11 +4037,17 @@ export function createPtyService({
         terminal,
         serializeAddon,
         flushTimer: null,
+        feedTimer: null,
+        lastFeedAt: 0,
+        pendingFeedChunks: [],
+        pendingFeedBytes: 0,
         lastErrorAt: 0,
         writeDisabled: false,
         pendingWrites: 0,
         writeInFlight: false,
         writeDirty: false,
+        writeChain: Promise.resolve(),
+        writeChainPending: 0,
         writeGeneration: 0,
       };
     } catch (err) {
@@ -4038,13 +4056,51 @@ export function createPtyService({
     }
   };
 
+  const drainTerminalSnapshotFeed = (entry: PtyEntry): void => {
+    const mirror = entry.terminalSnapshot;
+    if (!mirror) return;
+    if (mirror.feedTimer) {
+      clearTimeout(mirror.feedTimer);
+      mirror.feedTimer = null;
+    }
+    if (mirror.pendingFeedChunks.length === 0) return;
+    const payload = mirror.pendingFeedChunks.length === 1
+      ? mirror.pendingFeedChunks[0]!
+      : mirror.pendingFeedChunks.join("");
+    mirror.pendingFeedChunks = [];
+    mirror.pendingFeedBytes = 0;
+    mirror.lastFeedAt = Date.now();
+    try {
+      mirror.pendingWrites += 1;
+      mirror.terminal.write(payload, () => {
+        mirror.pendingWrites -= 1;
+        scheduleTerminalSnapshotWrite(entry);
+      });
+    } catch (err) {
+      mirror.pendingWrites = Math.max(0, mirror.pendingWrites - 1);
+      const now = Date.now();
+      if (now - mirror.lastErrorAt > 10_000) {
+        mirror.lastErrorAt = now;
+        logger.warn("pty.terminal_snapshot_feed_failed", { sessionId: entry.sessionId, err: String(err) });
+      }
+    }
+  };
+
   const buildTerminalSnapshot = (entry: PtyEntry): TerminalSerializedSnapshot | null => {
     const mirror = entry.terminalSnapshot;
     if (!mirror || !entry.tracked) return null;
+    drainTerminalSnapshotFeed(entry);
     const session = sessionService.get(entry.sessionId);
     const status = session?.status ?? "running";
     const runtimeState = computeRuntimeState(entry.sessionId, status);
     const buffer = mirror.terminal.buffer.active;
+    const serialized = mirror.serializeAddon.serialize({ scrollback: TERMINAL_SNAPSHOT_SCROLLBACK });
+    // When the normal buffer has no scrollback, `serialize({ scrollback: 0 })`
+    // is byte-identical to `serialized`. Otherwise run the exact viewport-only
+    // pass so SGR state and soft-wrap boundaries are never altered.
+    const screenSerialized = buffer.type === "normal" && buffer.baseY === 0
+      ? serialized
+      : mirror.serializeAddon.serialize({ scrollback: 0 });
     return {
       version: 1,
       terminalId: entry.sessionId,
@@ -4058,15 +4114,15 @@ export function createPtyService({
       cursorY: buffer.cursorY,
       baseY: buffer.baseY,
       viewportY: buffer.viewportY,
-      serialized: mirror.serializeAddon.serialize({ scrollback: TERMINAL_SNAPSHOT_SCROLLBACK }),
-      screenSerialized: mirror.serializeAddon.serialize({ scrollback: 0 }),
+      serialized,
+      screenSerialized,
       visibleRows: visibleRowsFromTerminal(mirror.terminal),
     };
   };
 
   const recordSnapshotWriteFailure = (
     entry: PtyEntry,
-    mirror: NonNullable<PtyEntry["terminalSnapshot"]>,
+    mirror: TerminalSnapshotMirror,
     err: unknown,
   ): void => {
     const now = Date.now();
@@ -4079,22 +4135,47 @@ export function createPtyService({
     }
   };
 
+  const writeSnapshotFileAsync = async (
+    mirror: TerminalSnapshotMirror,
+    finalPath: string,
+    serializedJson: string,
+    generation: number,
+    isCancelled: () => boolean,
+  ): Promise<void> => {
+    const tmpPath = `${finalPath}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      await fs.promises.mkdir(terminalSnapshotDir, { recursive: true });
+      await fs.promises.writeFile(tmpPath, serializedJson, "utf8");
+      if (mirror.writeGeneration !== generation || isCancelled()) {
+        await fs.promises.unlink(tmpPath).catch(() => {});
+        return;
+      }
+      await fs.promises.rename(tmpPath, finalPath);
+    } catch (err) {
+      await fs.promises.unlink(tmpPath).catch(() => {});
+      throw err;
+    }
+  };
+
   const writeTerminalSnapshot = (entry: PtyEntry): void => {
     if (!entry.tracked) return;
     const mirror = entry.terminalSnapshot;
-    if (!mirror) return;
-    if (mirror.writeDisabled) return;
-    mirror.writeGeneration += 1;
+    if (!mirror || mirror.writeDisabled) return;
+    const hadChainPending = mirror.writeChainPending > 0;
+    const generation = ++mirror.writeGeneration;
     let tmpPath: string | null = null;
+    let serializedJson: string | null = null;
+    let finalPath = "";
     try {
       // Inside the try: it reads the session row, and a drive that is not
       // answering makes that read throw.
       const snapshot = buildTerminalSnapshot(entry);
       if (!snapshot) return;
+      finalPath = safeTerminalSnapshotPathFor(entry.sessionId);
+      serializedJson = `${JSON.stringify(snapshot)}\n`;
       fs.mkdirSync(terminalSnapshotDir, { recursive: true });
-      const finalPath = safeTerminalSnapshotPathFor(entry.sessionId);
       tmpPath = `${finalPath}.${process.pid}.${randomUUID()}.tmp`;
-      fs.writeFileSync(tmpPath, `${JSON.stringify(snapshot)}\n`, "utf8");
+      fs.writeFileSync(tmpPath, serializedJson, "utf8");
       fs.renameSync(tmpPath, finalPath);
     } catch (err) {
       if (tmpPath) {
@@ -4105,6 +4186,29 @@ export function createPtyService({
         }
       }
       recordSnapshotWriteFailure(entry, mirror, err);
+      // If an async write was already in flight (e.g. Windows EPERM/EBUSY
+      // contention on `finalPath`), fall through to queue the serialized replay
+      // at the tail of `writeChain` so the final snapshot still lands cleanly.
+      if (!hadChainPending || serializedJson === null || mirror.writeDisabled) return;
+    }
+    // If any async write or prior replay was already pending on `writeChain`,
+    // re-establish this snapshot at the tail so an earlier in-flight libuv
+    // rename can never overwrite it.
+    if (hadChainPending && serializedJson !== null && !mirror.writeDisabled) {
+      const replayJson = serializedJson;
+      const replayFinalPath = finalPath;
+      mirror.writeChainPending += 1;
+      mirror.writeChain = mirror.writeChain
+        .then(async () => {
+          if (mirror.writeGeneration !== generation || mirror.writeDisabled) return;
+          await writeSnapshotFileAsync(mirror, replayFinalPath, replayJson, generation, () => mirror.writeDisabled);
+        })
+        .catch((err) => {
+          recordSnapshotWriteFailure(entry, mirror, err);
+        })
+        .finally(() => {
+          mirror.writeChainPending = Math.max(0, mirror.writeChainPending - 1);
+        });
     }
   };
 
@@ -4126,32 +4230,17 @@ export function createPtyService({
     if (!snapshot) return;
     const serializedJson = `${JSON.stringify(snapshot)}\n`;
     const finalPath = safeTerminalSnapshotPathFor(entry.sessionId);
-    const tmpPath = `${finalPath}.${process.pid}.${randomUUID()}.tmp`;
     const generation = ++mirror.writeGeneration;
     mirror.writeInFlight = true;
     mirror.writeDirty = false;
-    void fs.promises
-      .mkdir(terminalSnapshotDir, { recursive: true })
-      .then(() => fs.promises.writeFile(tmpPath, serializedJson, "utf8"))
-      .then(async () => {
-        if (mirror.writeGeneration !== generation || entry.disposed) {
-          await fs.promises.unlink(tmpPath).catch(() => {});
-          return;
-        }
-        // Keep payload writes async off the event loop, but execute the atomic
-        // metadata rename synchronously right after the generation check so a
-        // queued libuv rename can never overtake a synchronous final flush.
-        fs.renameSync(tmpPath, finalPath);
-      })
-      .catch(async (err) => {
-        try {
-          await fs.promises.unlink(tmpPath);
-        } catch {
-          // Best effort; snapshot persistence must never block live terminal output.
-        }
+    mirror.writeChainPending += 1;
+    mirror.writeChain = mirror.writeChain
+      .then(() => writeSnapshotFileAsync(mirror, finalPath, serializedJson, generation, () => entry.disposed))
+      .catch((err) => {
         recordSnapshotWriteFailure(entry, mirror, err);
       })
       .finally(() => {
+        mirror.writeChainPending = Math.max(0, mirror.writeChainPending - 1);
         mirror.writeInFlight = false;
         if (mirror.writeDirty && !entry.disposed && !mirror.writeDisabled) {
           mirror.writeDirty = false;
@@ -4171,22 +4260,94 @@ export function createPtyService({
     mirror.flushTimer.unref?.();
   };
 
+  const TERMINAL_MODE_SEQ_RE = /\x1b(?:\[\?(?:1049|1047|47)[hl]|c)/g;
+
+  /**
+   * Find the last alternate-screen toggle or full reset in bytes discarded
+   * under flood backpressure so the mirror never drifts into the wrong buffer.
+   */
+  const extractLastTerminalModeSeq = (text: string): string => {
+    if (!text.includes("\x1b")) return "";
+    let last = "";
+    TERMINAL_MODE_SEQ_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = TERMINAL_MODE_SEQ_RE.exec(text)) !== null) {
+      last = match[0];
+    }
+    return last;
+  };
+
   const feedTerminalSnapshot = (entry: PtyEntry, data: string): void => {
     const mirror = entry.terminalSnapshot;
     if (!mirror || !entry.tracked || entry.disposed || !data) return;
-    try {
-      mirror.pendingWrites += 1;
-      mirror.terminal.write(data, () => {
-        mirror.pendingWrites -= 1;
-        scheduleTerminalSnapshotWrite(entry);
-      });
-    } catch (err) {
-      mirror.pendingWrites = Math.max(0, mirror.pendingWrites - 1);
-      const now = Date.now();
-      if (now - mirror.lastErrorAt > 10_000) {
-        mirror.lastErrorAt = now;
-        logger.warn("pty.terminal_snapshot_feed_failed", { sessionId: entry.sessionId, err: String(err) });
+    let chunk = data;
+    if (chunk.length > TERMINAL_SNAPSHOT_FEED_MAX_PENDING_BYTES) {
+      // Drop leading bulk bytes during flood bursts while preserving the tail
+      // and any terminal buffer-switch control state; full raw output is
+      // already durable in `entry.transcriptPath`.
+      let start = chunk.length - TERMINAL_SNAPSHOT_FEED_MAX_PENDING_BYTES;
+      const code = chunk.charCodeAt(start);
+      if (code >= 0xdc00 && code <= 0xdfff && start + 1 < chunk.length) {
+        start += 1;
       }
+      // Align past any split ANSI sequence at the slice boundary (bounded scan).
+      if (chunk.charCodeAt(start) !== 0x1b) {
+        const limit = Math.min(chunk.length, start + 256);
+        for (let i = start; i < limit; i += 1) {
+          const ch = chunk.charCodeAt(i);
+          if (ch === 0x0a || ch === 0x0d || ch === 0x1b) {
+            start = ch === 0x1b ? i : i + 1;
+            break;
+          }
+        }
+      }
+      let modeSeq = extractLastTerminalModeSeq(chunk.slice(0, start));
+      if (!modeSeq) {
+        for (let i = mirror.pendingFeedChunks.length - 1; i >= 0; i -= 1) {
+          modeSeq = extractLastTerminalModeSeq(mirror.pendingFeedChunks[i]!);
+          if (modeSeq) break;
+        }
+      }
+      chunk = (modeSeq ? `\x1b[0m${modeSeq}` : "") + chunk.slice(start);
+      mirror.pendingFeedChunks = [chunk];
+      mirror.pendingFeedBytes = chunk.length;
+    } else {
+      mirror.pendingFeedChunks.push(chunk);
+      mirror.pendingFeedBytes += chunk.length;
+      const droppedChunks: string[] = [];
+      while (mirror.pendingFeedBytes > TERMINAL_SNAPSHOT_FEED_MAX_PENDING_BYTES && mirror.pendingFeedChunks.length > 1) {
+        const dropped = mirror.pendingFeedChunks.shift()!;
+        mirror.pendingFeedBytes -= dropped.length;
+        droppedChunks.push(dropped);
+      }
+      if (droppedChunks.length > 0 && mirror.pendingFeedChunks.length > 0) {
+        let modeSeq = "";
+        for (let i = droppedChunks.length - 1; i >= 0; i -= 1) {
+          modeSeq = extractLastTerminalModeSeq(droppedChunks[i]!);
+          if (modeSeq) break;
+        }
+        if (modeSeq) {
+          const prefix = `\x1b[0m${modeSeq}`;
+          mirror.pendingFeedChunks[0] = prefix + mirror.pendingFeedChunks[0]!;
+          mirror.pendingFeedBytes += prefix.length;
+        }
+      }
+    }
+    const now = Date.now();
+    // Leading-edge delivery when idle keeps interactive prompt/paste detection
+    // at 0 ms latency; bursts within TERMINAL_SNAPSHOT_FEED_BATCH_MS coalesce
+    // behind the single trailing timer and stay bounded by the 512 KB flood cap.
+    if (!mirror.feedTimer && mirror.pendingWrites === 0 && now - mirror.lastFeedAt >= TERMINAL_SNAPSHOT_FEED_BATCH_MS) {
+      drainTerminalSnapshotFeed(entry);
+      return;
+    }
+    if (!mirror.feedTimer) {
+      const waitMs = Math.max(0, TERMINAL_SNAPSHOT_FEED_BATCH_MS - (now - mirror.lastFeedAt));
+      mirror.feedTimer = setTimeout(() => {
+        mirror.feedTimer = null;
+        if (!entry.disposed) drainTerminalSnapshotFeed(entry);
+      }, waitMs || TERMINAL_SNAPSHOT_FEED_BATCH_MS);
+      mirror.feedTimer.unref?.();
     }
   };
 
@@ -4197,6 +4358,7 @@ export function createPtyService({
       clearTimeout(mirror.flushTimer);
       mirror.flushTimer = null;
     }
+    drainTerminalSnapshotFeed(entry);
     writeTerminalSnapshot(entry);
   };
 
@@ -4223,6 +4385,7 @@ export function createPtyService({
     try {
       const safe = clampDims(cols, rows);
       if (mirror.terminal.cols === safe.cols && mirror.terminal.rows === safe.rows) return;
+      drainTerminalSnapshotFeed(entry);
       mirror.terminal.resize(safe.cols, safe.rows);
       scheduleTerminalSnapshotWrite(entry, 0);
     } catch (err) {
@@ -4255,6 +4418,14 @@ export function createPtyService({
     // xterm is still current. Mobile hydrate needs that live serialize.
     if (!mirror || !entry.tracked) return null;
     try {
+      // `terminal.write` parses asynchronously; if output is still queued in
+      // the feed batch or pending xterm parse, flush it now and omit `screen`
+      // so the caller hydrates from the authoritative transcript up to
+      // `endOffset` rather than pairing a stale screen with a newer offset.
+      if (mirror.pendingFeedChunks.length > 0 || mirror.pendingWrites > 0) {
+        drainTerminalSnapshotFeed(entry);
+        return null;
+      }
       const serialized = mirror.serializeAddon.serialize({ scrollback: 0 });
       if (typeof serialized !== "string" || serialized.length === 0) return null;
       return {
@@ -13692,6 +13863,12 @@ export function createPtyService({
       if (live) {
         const liveScreen = liveScreenSnapshot(live);
         if (liveScreen) return liveScreen;
+        // When the live mirror is actively parsing newer output, never fall
+        // back to an even older on-disk snapshot — let the caller hydrate from
+        // the authoritative transcript instead.
+        if (live.terminalSnapshot && (live.terminalSnapshot.pendingFeedChunks.length > 0 || live.terminalSnapshot.pendingWrites > 0)) {
+          return null;
+        }
       }
       return storedScreenSnapshot(trimmed);
     },

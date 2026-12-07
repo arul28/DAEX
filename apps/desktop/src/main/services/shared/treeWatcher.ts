@@ -59,6 +59,13 @@ type Listener = (payload?: unknown) => void;
 /** Native events for one burst are handled together, parents first. */
 const EVENT_BATCH_MS = 25;
 const SCAN_CONCURRENCY = 32;
+/**
+ * When at least this many files arrive in a single burst (e.g. build artifacts,
+ * checkout, install), skip per-file awaitWriteFinish stat polling so the
+ * watcher doesn't spawn hundreds of 50 ms stat loops. Normal small edits keep
+ * full write-stability checks for editor reload reliability.
+ */
+const SETTLE_BURST_THRESHOLD = 32;
 
 export function watchTree(rootPath: string, options: TreeWatcherOptions = {}): TreeWatcher {
   if (process.platform !== "darwin" && process.platform !== "win32") {
@@ -96,7 +103,10 @@ function createNativeTreeWatcher(rootPath: string, options: TreeWatcherOptions):
   const aliases = new Map<string, Set<string>>();
   const nativeWatchers = new Map<string, fs.FSWatcher>();
   const pendingEvents = new Set<string>();
-  const settling = new Map<string, { timer: NodeJS.Timeout; size: number; since: number; kind: "add" | "change" }>();
+  const settling = new Map<string, { size: number; mtimeMs: number; since: number; kind: "add" | "change" }>();
+  let settleTimer: NodeJS.Timeout | null = null;
+  let settlePolling = false;
+  let inBurstFlush = false;
   let batchTimer: NodeJS.Timeout | null = null;
   let ready = false;
   let closed = false;
@@ -191,15 +201,70 @@ function createNativeTreeWatcher(rootPath: string, options: TreeWatcherOptions):
   };
 
   function cancelSettle(absPath: string): void {
-    const pending = settling.get(absPath);
-    if (!pending) return;
-    clearTimeout(pending.timer);
     settling.delete(absPath);
+    if (settling.size === 0 && settleTimer) {
+      clearTimeout(settleTimer);
+      settleTimer = null;
+    }
   }
+
+  const flushAllSettlingImmediate = (): void => {
+    if (settleTimer) {
+      clearTimeout(settleTimer);
+      settleTimer = null;
+    }
+    const items = [...settling.entries()];
+    settling.clear();
+    for (const [absPath, pending] of items) {
+      remember(absPath, { dir: false, mtimeMs: pending.mtimeMs, size: pending.size });
+      emit(pending.kind, absPath);
+    }
+  };
+
+  const scheduleSettlePoll = (): void => {
+    if (!settle || closed || settleTimer || settlePolling || settling.size === 0) return;
+    settleTimer = setTimeout(() => {
+      settleTimer = null;
+      void pollSettling();
+    }, settle.pollInterval);
+  };
+
+  const pollSettling = async (): Promise<void> => {
+    if (!settle || closed || settlePolling || settling.size === 0) return;
+    settlePolling = true;
+    try {
+      const snapshot = [...settling.entries()];
+      await Promise.all(snapshot.map(([absPath, pending]) => io(async () => {
+        if (closed || settling.get(absPath) !== pending) return;
+        const current = await statOrNull(absPath);
+        if (closed || settling.get(absPath) !== pending) return;
+        if (!current || current.isDirectory()) {
+          settling.delete(absPath);
+          enqueue(absPath);
+          return;
+        }
+        const now = Date.now();
+        if (current.size !== pending.size) {
+          pending.size = current.size;
+          pending.mtimeMs = current.mtimeMs;
+          pending.since = now;
+        }
+        if (now - pending.since >= settle.stabilityThreshold) {
+          settling.delete(absPath);
+          remember(absPath, { dir: false, mtimeMs: current.mtimeMs, size: current.size });
+          emit(pending.kind, absPath);
+        }
+      })));
+    } finally {
+      settlePolling = false;
+      scheduleSettlePoll();
+    }
+  };
 
   /** Report a new or changed file, after its size holds still when asked to wait. */
   const announceFile = (absPath: string, kind: "add" | "change", stat: fs.Stats): void => {
-    if (!settle) {
+    if (!settle || inBurstFlush || settling.size >= SETTLE_BURST_THRESHOLD) {
+      if (settling.size > 0) flushAllSettlingImmediate();
       remember(absPath, { dir: false, mtimeMs: stat.mtimeMs, size: stat.size });
       emit(kind, absPath);
       return;
@@ -207,36 +272,13 @@ function createNativeTreeWatcher(rootPath: string, options: TreeWatcherOptions):
     const existing = settling.get(absPath);
     // A file that is still being announced as new stays new.
     const pendingKind = existing?.kind === "add" ? "add" : kind;
-    if (existing) clearTimeout(existing.timer);
-    const check = async (): Promise<void> => {
-      const pending = settling.get(absPath);
-      if (!pending || closed) return;
-      const current = await statOrNull(absPath);
-      if (settling.get(absPath) !== pending || closed) return;
-      if (!current || current.isDirectory()) {
-        settling.delete(absPath);
-        enqueue(absPath);
-        return;
-      }
-      const now = Date.now();
-      if (current.size !== pending.size) {
-        pending.size = current.size;
-        pending.since = now;
-      }
-      if (now - pending.since >= settle.stabilityThreshold) {
-        settling.delete(absPath);
-        remember(absPath, { dir: false, mtimeMs: current.mtimeMs, size: current.size });
-        emit(pending.kind, absPath);
-        return;
-      }
-      pending.timer = setTimeout(() => { void check(); }, settle.pollInterval);
-    };
     settling.set(absPath, {
       kind: pendingKind,
       size: stat.size,
+      mtimeMs: stat.mtimeMs,
       since: Date.now(),
-      timer: setTimeout(() => { void check(); }, settle.pollInterval),
     });
+    scheduleSettlePoll();
   };
 
   /** One recursive native watch on `dir`. False when the OS refused it. */
@@ -451,20 +493,25 @@ function createNativeTreeWatcher(rootPath: string, options: TreeWatcherOptions):
     if (rescan) rescanQueued = true;
     work = work.then(async () => {
       if (rescan) rescanQueued = false;
-      if (rescan && entries.has(root)) {
-        try {
-          const linked = new Set([...aliases.values()].flatMap((known) => [...known]));
-          await resyncTree(root, await ancestorsReal(root), linked);
-        } catch (error) {
-          emit("error", error);
+      inBurstFlush = rescan || batch.length >= SETTLE_BURST_THRESHOLD;
+      try {
+        if (rescan && entries.has(root)) {
+          try {
+            const linked = new Set([...aliases.values()].flatMap((known) => [...known]));
+            await resyncTree(root, await ancestorsReal(root), linked);
+          } catch (error) {
+            emit("error", error);
+          }
         }
-      }
-      for (const absPath of batch) {
-        try {
-          await inspect(absPath);
-        } catch (error) {
-          emit("error", error);
+        for (const absPath of batch) {
+          try {
+            await inspect(absPath);
+          } catch (error) {
+            emit("error", error);
+          }
         }
+      } finally {
+        inBurstFlush = false;
       }
     });
   };
@@ -574,7 +621,10 @@ function createNativeTreeWatcher(rootPath: string, options: TreeWatcherOptions):
       if (closed) return;
       closed = true;
       if (batchTimer) clearTimeout(batchTimer);
-      for (const pending of settling.values()) clearTimeout(pending.timer);
+      if (settleTimer) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
       settling.clear();
       for (const watcher of nativeWatchers.values()) {
         try {

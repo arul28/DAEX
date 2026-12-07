@@ -28,20 +28,24 @@ import type { PrPipelineState, PrWorkflowGraphNode } from "../../../../shared/ty
 import type { StepProgress } from "./prChecksModel";
 import { COLORS, MONO_FONT, RADII, SANS_FONT } from "../../lanes/laneDesignTokens";
 import {
+  ElapsedTime,
   OpenOnGitHubButton,
   STATE_BORDER_STYLE,
   STATE_COLOR,
   STATE_LABEL,
   StateIcon,
+  fmtMs,
   tint,
 } from "./prChecksVisuals";
+import { nodeElapsedMs } from "./prChecksModel";
 
 export type ChecksGraphNodeData = {
   node: PrWorkflowGraphNode;
   onCriticalPath: boolean;
   isSelected: boolean;
   isFocused: boolean;
-  elapsedLabel: string | null;
+  /** Whether the Checks page is currently visible (pauses live ticks while hidden). */
+  pageShown: boolean;
   legCaption: string | null;
   /**
    * Step completion, only for a job that is executing. The old node listed
@@ -89,10 +93,11 @@ export function checksGraphNodeLabel(
 export const PrChecksGraphNode = memo(function PrChecksGraphNode({
   data,
 }: NodeProps<ChecksGraphFlowNode>) {
-  const { node, onCriticalPath, isSelected, isFocused, elapsedLabel, legCaption, progress } = data;
+  const { node, onCriticalPath, isSelected, isFocused, pageShown, legCaption, progress } = data;
   const stateColor = STATE_COLOR[node.state];
   const outlined = isSelected || isFocused;
-  const label = checksGraphNodeLabel(node, elapsedLabel, onCriticalPath);
+  const staticElapsedLabel = node.completedAt || !node.startedAt ? fmtMs(nodeElapsedMs(node)) : null;
+  const label = checksGraphNodeLabel(node, staticElapsedLabel, onCriticalPath);
 
   return (
     <div
@@ -159,7 +164,13 @@ export const PrChecksGraphNode = memo(function PrChecksGraphNode({
           }}
           data-testid="pr-checks-node-duration"
         >
-          {elapsedLabel ?? STATE_LABEL[node.state]}
+          <ElapsedTime
+            startedAt={node.startedAt}
+            completedAt={node.completedAt}
+            durationMs={node.durationMs}
+            active={pageShown && (node.state === "running" || node.state === "queued")}
+            fallback={STATE_LABEL[node.state]}
+          />
         </span>
       </div>
 

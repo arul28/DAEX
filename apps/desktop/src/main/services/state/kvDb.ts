@@ -3278,28 +3278,42 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
   } catch {
     // best-effort cleanup
   }
-  // Coalesce any duplicates that older dev builds may have produced — keep
-  // the most recently updated row per (project_id, lane_id, issue_id, role).
-  try {
-    db.run(`
-      delete from lane_linear_issue_links
-      where rowid not in (
-        select rowid from lane_linear_issue_links as keep
-        where keep.id = (
-          select id from lane_linear_issue_links inner_p
-          where inner_p.project_id = keep.project_id
-            and inner_p.lane_id = keep.lane_id
-            and inner_p.issue_id = keep.issue_id
-            and inner_p.role = keep.role
-          order by inner_p.updated_at desc,
-                   inner_p.id asc
-          limit 1
+  // Coalesce duplicate rows for CRR tables that cannot carry secondary UNIQUE
+  // indices: gate behind a cheap GROUP BY ... HAVING count(*) > 1 pre-check so
+  // clean databases skip the DELETE transaction, and use a single-pass
+  // ROW_NUMBER() window CTE instead of an O(N^2) correlated subquery.
+  const coalesceDuplicateRows = (table: string, partitionBy: string, orderBy: string): void => {
+    try {
+      const hasDup = db.get<{ dup: number }>(`
+        select 1 as dup
+        from ${table}
+        group by ${partitionBy}
+        having count(*) > 1
+        limit 1
+      `);
+      if (!hasDup) return;
+      db.run(`
+        with ranked as (
+          select rowid as rid,
+                 row_number() over (
+                   partition by ${partitionBy}
+                   order by ${orderBy}
+                 ) as rn
+          from ${table}
         )
-      )
-    `);
-  } catch {
-    // best-effort migration; duplicates will be coalesced on the next upsert.
-  }
+        delete from ${table}
+        where rowid in (select rid from ranked where rn > 1)
+      `);
+    } catch {
+      // best-effort migration; duplicates will be coalesced on the next upsert.
+    }
+  };
+
+  coalesceDuplicateRows(
+    "lane_linear_issue_links",
+    "project_id, lane_id, issue_id, role",
+    "updated_at desc, id asc",
+  );
 
   // Session-scoped Linear issue links. A chat (`claude_sessions`) or CLI
   // session (`terminal_sessions`) can attach a Linear issue even when it has
@@ -3336,26 +3350,11 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
   // layer inside `upsertSessionLinearIssueLink` (delete-then-insert in a
   // transaction). Coalesce any duplicates older dev builds may have produced —
   // keep the most recently updated row per tuple and delete the rest.
-  try {
-    db.run(`
-      delete from session_linear_issues
-      where rowid not in (
-        select rowid from session_linear_issues as keep
-        where keep.id = (
-          select id from session_linear_issues inner_p
-          where inner_p.project_id = keep.project_id
-            and inner_p.session_id = keep.session_id
-            and inner_p.issue_id = keep.issue_id
-            and inner_p.role = keep.role
-          order by inner_p.updated_at desc,
-                   inner_p.id asc
-          limit 1
-        )
-      )
-    `);
-  } catch {
-    // best-effort migration; duplicates will be coalesced on the next upsert.
-  }
+  coalesceDuplicateRows(
+    "session_linear_issues",
+    "project_id, session_id, issue_id, role",
+    "updated_at desc, id asc",
+  );
 
   db.run(`
     create table if not exists session_github_issues (
@@ -3431,27 +3430,11 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
   // lane, normalized branch) and delete the rest. This runs on every
   // bootstrap so the app-layer check has a clean slate even after a
   // multi-writer race produced extras.
-  try {
-    db.run(`
-      delete from lane_branch_profiles
-      where rowid not in (
-        select rowid from lane_branch_profiles as keep
-        where keep.id = (
-          select id from lane_branch_profiles inner_p
-          where inner_p.project_id = keep.project_id
-            and inner_p.lane_id = keep.lane_id
-            and inner_p.normalized_branch_ref = keep.normalized_branch_ref
-          order by coalesce(inner_p.last_checked_out_at, inner_p.updated_at) desc,
-                   inner_p.updated_at desc,
-                   inner_p.id asc
-          limit 1
-        )
-      )
-    `);
-  } catch {
-    // best-effort migration; duplicates will be coalesced on the next
-    // upsert via the existing check-then-insert path.
-  }
+  coalesceDuplicateRows(
+    "lane_branch_profiles",
+    "project_id, lane_id, normalized_branch_ref",
+    "coalesce(last_checked_out_at, updated_at) desc, updated_at desc, id asc",
+  );
 
   db.run(`
     create table if not exists lane_state_snapshots (
