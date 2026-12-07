@@ -744,17 +744,6 @@ export function parseNameStatusRecords(stdout: string): Array<{ letter: string; 
 const untrackedCacheSupportByParent = new Map<string, Promise<boolean>>();
 
 /**
- * Windows: keep the new worktree's untracked-file cache in its own index.
- * Listing every folder for untracked files is most of a `git status` there;
- * with the cache, git re-lists only folders whose time changed. It lives in
- * this worktree's index, not in any config, and git's default
- * (`core.untrackedCache=keep`) uses a cache the index has, so later reads
- * (which never write the index, `GIT_OPTIONAL_LOCKS=0`) keep using it. A user
- * who turned it off (`core.untrackedCache=false`) keeps it off. One status
- * that may save the index fills it in. Best effort: any failure leaves the
- * index as git made it.
- */
-/**
  * Git's own check (`update-index --test-untracked-cache`) that the volume
  * under `parentDir` updates a folder's time when a file in it changes. Some
  * network and FAT drives do not, and a cache there would hide new files from
@@ -769,15 +758,31 @@ async function volumeKeepsFolderTimes(parentDir: string): Promise<boolean> {
     scratch = await fs.promises.mkdtemp(path.join(parentDir, ".ade-untracked-cache-probe-"));
     const init = await runGit(["init", "-q", scratch], { cwd: parentDir, timeoutMs: 15_000 });
     if (init.exitCode !== 0) return false;
-    const probe = await runGit(["update-index", "--test-untracked-cache"], { cwd: scratch, timeoutMs: 60_000 });
+    // No fsmonitor daemon for a folder that is deleted seconds later (a
+    // personal `core.fsmonitor=true` would start one and hold the folder).
+    const probe = await runGit(
+      ["-c", "core.fsmonitor=false", "update-index", "--test-untracked-cache"],
+      { cwd: scratch, timeoutMs: 60_000 },
+    );
     return probe.exitCode === 0;
   } catch {
     return false;
   } finally {
-    if (scratch) await fs.promises.rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+    if (scratch) await fs.promises.rm(scratch, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => undefined);
   }
 }
 
+/**
+ * Windows: keep the new worktree's untracked-file cache in its own index.
+ * Listing every folder for untracked files is most of a `git status` there;
+ * with the cache, git re-lists only folders whose time changed. It lives in
+ * this worktree's index, not in any config, and git's default
+ * (`core.untrackedCache=keep`) uses a cache the index has, so later reads
+ * (which never write the index, `GIT_OPTIONAL_LOCKS=0`) keep using it. A user
+ * who turned it off (`core.untrackedCache=false`) keeps it off. One status
+ * that may save the index fills it in. Best effort: any failure leaves the
+ * index as git made it.
+ */
 async function enableNewWorktreeUntrackedCache(worktreePath: string): Promise<void> {
   // `keep` (git's default) is not a boolean, so this fails for it and the cache goes on.
   const configured = await runGit(["config", "--type=bool", "--get", "core.untrackedCache"], { cwd: worktreePath, timeoutMs: 10_000 });

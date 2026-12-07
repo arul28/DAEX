@@ -155,12 +155,11 @@ const FOLDER_RELEASE_POLL_MS = 500;
  *
  * On Windows this waits: Windows refuses to rename a folder while any
  * process has a file open in it or works inside it, and the refusal changes
- * nothing. So the rename is both
- * the wait for the lane's chats, terminals and agent CLIs (`claude.exe`,
- * `codex.exe` and their MCP children) to finish exiting after archive stopped
- * them, and the check that nothing outside ADE is using the folder. Deleting
- * in place instead stops partway at the first held file and leaves half a
- * checkout, which git may then stop listing.
+ * nothing. So the rename is both the wait for the lane's chats, terminals and
+ * agent CLIs (`claude.exe`, `codex.exe` and their MCP children) to finish
+ * exiting after archive stopped them, and the check that nothing outside ADE
+ * is using the folder. Deleting in place instead stops partway at the first
+ * held file and leaves half a checkout, which git may then stop listing.
  *
  * Elsewhere a rename succeeds while files are open, so callers pass
  * `waitMs: 0`. Returns the new path, a `.ade-deleting-` name beside the

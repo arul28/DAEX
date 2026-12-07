@@ -8104,8 +8104,8 @@ export function createLaneService({
         }
         // Just checked out, so clean (see FreshCheckoutStatusHint), unless a
         // post-checkout hook ran and may have written files.
-        const hooksRan = !args.disableGitHooks && await hasPostCheckoutHook(worktreePath);
-        const status = await computeServiceLaneStatus(worktreePath, baseRef, branchRef, hooksRan ? {} : { freshCheckout: { headOid: null } });
+        const hasHook = !args.disableGitHooks && await hasPostCheckoutHook(worktreePath);
+        const status = await computeServiceLaneStatus(worktreePath, baseRef, branchRef, hasHook ? {} : { freshCheckout: { headOid: null } });
 
         if (onHeadChanged) {
           try {

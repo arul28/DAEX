@@ -28381,9 +28381,9 @@ function discoverHeadlessWorktreeSocketPaths(projectRoot: string): string[] {
   const socketPaths: string[] = [];
   for (const entry of entries) {
     // Lane folders never start with a dot (`<slug>-<id>`). Dot folders are
-    // DAEX's own: a lane renamed aside for deletion
+    // DAEX's own, such as a lane renamed aside for deletion
     // (`.<name>.ade-deleting-<hex>`, removed in the background; making its
-    // `.ade` again would race it) or a short-lived scratch repository.
+    // `.ade` again would race it).
     if (entry.startsWith(".")) continue;
     const worktreePath = path.join(worktreesDir, entry);
     let stat: fs.Stats;
