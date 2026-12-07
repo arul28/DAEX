@@ -415,42 +415,43 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     if (!coalesceKey) {
       return await execute();
     }
-    const epochs = { etagEpoch: etagCache.currentEpoch(), writeEpoch: coalescer.currentWriteEpoch() };
-    const existing = coalescer.peek(coalesceKey, epochs);
-    if (!existing) {
-      return await coalescer.start(coalesceKey, epochs, execute);
+    // Coalesce concurrent conditional GETs while preserving each follower's
+    // remaining deadline without aborting the leader. If a leader times out
+    // while followers still have budget, loop back through `coalescer.peek` so
+    // remaining followers share one retry instead of stampeding the server.
+    let lastJoined: Promise<unknown> | null = null;
+    for (;;) {
+      const epochs = { etagEpoch: etagCache.currentEpoch(), writeEpoch: coalescer.currentWriteEpoch() };
+      const existing = coalescer.peek(coalesceKey, epochs);
+      if (!existing || existing === lastJoined) {
+        return await coalescer.start(coalesceKey, epochs, execute);
+      }
+      lastJoined = existing;
+      const leftMs = limitMs - (Date.now() - startedAt);
+      if (leftMs <= 0) throw outOfTime();
+      const followerTimedOut = Symbol("follower_timeout");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<typeof followerTimedOut>((resolve) => {
+        timer = setTimeout(() => resolve(followerTimedOut), leftMs);
+      });
+      const outcome = await Promise.race([
+        existing.then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        ),
+        deadline,
+      ]).finally(() => clearTimeout(timer));
+      if (outcome === followerTimedOut) throw outOfTime();
+      if (outcome.ok) return cloneConditionalCacheValue(outcome.value) as T;
+      if (
+        outcome.error instanceof CloudApiError
+        && outcome.error.code === "timeout"
+        && limitMs - (Date.now() - startedAt) > 0
+      ) {
+        continue;
+      }
+      throw outcome.error;
     }
-    // Preserve each follower's own remaining deadline without aborting the leader:
-    // if the follower's budget expires first it times out on schedule, and if the
-    // leader times out while the follower still has budget it retries with what's left.
-    const leftMs = limitMs - (Date.now() - startedAt);
-    if (leftMs <= 0) throw outOfTime();
-    const followerTimedOut = Symbol("follower_timeout");
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<typeof followerTimedOut>((resolve) => {
-      timer = setTimeout(() => resolve(followerTimedOut), leftMs);
-    });
-    const outcome = await Promise.race([
-      existing.then(
-        (value) => ({ ok: true as const, value }),
-        (error: unknown) => ({ ok: false as const, error }),
-      ),
-      deadline,
-    ]).finally(() => clearTimeout(timer));
-    if (outcome === followerTimedOut) throw outOfTime();
-    if (outcome.ok) return cloneConditionalCacheValue(outcome.value) as T;
-    if (
-      outcome.error instanceof CloudApiError
-      && outcome.error.code === "timeout"
-      && limitMs - (Date.now() - startedAt) > 0
-    ) {
-      return await coalescer.start(
-        coalesceKey,
-        { etagEpoch: etagCache.currentEpoch(), writeEpoch: coalescer.currentWriteEpoch() },
-        execute,
-      );
-    }
-    throw outcome.error;
   }
 
   const launchPath = (launchId: string) => `${CLOUD_PATHS.launches}/${encodeURIComponent(launchId)}`;
