@@ -1263,6 +1263,7 @@ export async function startServerLaunch(
   const adProof = parsed.chat && person && options.request
     ? { request: options.request, chatId: parsed.continueChat?.chatId ?? launchId, messageId: parsed.chat.messageId }
     : undefined;
+  const createStartedAt = Date.now();
   const outcome = await deps.createComputer(userId, deps.provider, {
     ...(adProof ? { adProof } : {}),
     // The disk this repository's setup needed before: no fill, restart and setup again.
@@ -1324,7 +1325,17 @@ export async function startServerLaunch(
   const after = (await readLaunch(env, launchId))!;
   // A cancel landed while the computer was being made: it goes now.
   if (after.state === "cancelled" && after.instance_id) await deleteLaunchComputer(env, deps.provider, after, deps.now, CANCEL_DELETE, { owe: true });
-  logCloud("cloud.launch_started", { userId, launchId, instanceId: after.instance_id, launchKind: parsed.kind, replay: outcome.kind === "replayed" });
+  // `createMs`: the provider's create alone (Lane 5's per-repository snapshots measure against it); `msSinceStart`: since the launch began.
+  logCloud("cloud.launch_started", {
+    userId,
+    launchId,
+    instanceId: after.instance_id,
+    launchKind: parsed.kind,
+    os: parsed.os === "mac" ? "mac" : "linux",
+    replay: outcome.kind === "replayed",
+    createMs: Date.now() - createStartedAt,
+    msSinceStart: Number.isFinite(after.created_at) ? Math.max(0, Date.now() - after.created_at) : null,
+  });
   return json(await withMacFacts(env, recordOf(after, now), userId), outcome.kind === "made" ? 201 : 200);
 }
 
@@ -1774,6 +1785,29 @@ export function parseSignIn(value: unknown): CloudLaunchSignIn | null | undefine
   };
 }
 
+/**
+ * One log line per stage a report finishes (`cloud.launch_stage_done`) and
+ * one when the launch ends (`cloud.launch_finished`), each with the time
+ * since the launch's start: `computer`, `join`, `clone`, then the brain's own
+ * (`fetch`, `checkout`, `environment`, `agent`), so a stage's length is the
+ * gap between two lines. Ids, the stage's name and times only: never the
+ * repository, a prompt or an error's text.
+ */
+function logStageTimings(row: LaunchRow, stages: CloudLaunchStage[] | null, state: string | null, now: number): void {
+  const msSinceStart = Number.isFinite(row.created_at) ? Math.max(0, now - row.created_at) : null;
+  if (stages) {
+    const before = new Map(parseJsonColumn<CloudLaunchStage[]>(row.stages_json, [], { launchId: row.launch_id, column: "stages_json" })
+      .map((stage) => [stage.id, stage.status]));
+    for (const stage of stages) {
+      if (stage.status !== "done" || before.get(stage.id) === "done") continue;
+      logCloud("cloud.launch_stage_done", { launchId: row.launch_id, stage: stage.id.slice(0, 40), launchKind: row.kind, msSinceStart });
+    }
+  }
+  if ((state === "done" || state === "failed") && row.state !== state) {
+    logCloud("cloud.launch_finished", { launchId: row.launch_id, state, launchKind: row.kind, msSinceStart });
+  }
+}
+
 async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now: number, deps: Pick<LaunchRouteDeps, "waitUntil"> = {}): Promise<Response> {
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
@@ -1830,6 +1864,7 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   // Only the computer this report was checked against, and never into a Retry
   // that claimed the launch since this request read it.
   if ((written.meta?.changes ?? 0) !== 1) return fail("launch_closed", "This launch isn't running.", 409);
+  logStageTimings(row, stages, state, now);
   // The chat exists: the computer started it with the first message.
   if (sessionId) {
     await env.DB.batch([
@@ -2627,7 +2662,7 @@ export async function handleLaunchJoin(request: Request, env: CloudEnv, path: st
       reportCloudFailure("cloud.computer_join_network_failed", { message: error instanceof Error ? error.message : "unknown" });
     }),
   ]);
-  logCloud("cloud.launch_joined", { launchId, userId: row.user_id, rejoin });
+  logCloud("cloud.launch_joined", { launchId, userId: row.user_id, rejoin, msSinceStart: Number.isFinite(row.created_at) ? Math.max(0, now - row.created_at) : null });
   return json({ url: link.url, joinExpiresAt });
 }
 

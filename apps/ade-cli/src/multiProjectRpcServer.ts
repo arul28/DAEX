@@ -2037,9 +2037,12 @@ type HoldCloudWork = <T>(reason: string, ttlMs: number, run: () => Promise<T>) =
  * computer's busy list sees such a clone, so it is held while it runs; the
  * hold wraps only a real clone. `partialClone`: see `CloneRepositoryOptions`.
  */
-function machineCloneIntoFolder(holdCloudWork: HoldCloudWork | null, partialClone = false) {
-  const whileFirstCloneHeld = <T>(run: () => Promise<T>): Promise<T> =>
-    holdCloudWork ? holdCloudWork("first_clone", 30 * 60_000, run) : run();
+function machineCloneIntoFolder(holdCloudWork: HoldCloudWork | null, partialClone = false, onCloned?: () => void) {
+  const whileFirstCloneHeld = async <T>(run: () => Promise<T>): Promise<T> => {
+    const result = await (holdCloudWork ? holdCloudWork("first_clone", 30 * 60_000, run) : run());
+    onCloned?.();
+    return result;
+  };
   return async (input: CloneProjectInput, beforeClone?: () => Promise<void>): Promise<CloneProjectResult> =>
     await (await createMachineProjectScaffoldService()).cloneRepository(input, {
       reuseExistingCheckout: true,
@@ -2054,15 +2057,22 @@ function machineCloneIntoFolder(holdCloudWork: HoldCloudWork | null, partialClon
  * computer of a server launch sets its lane's repository up at boot, with the
  * same rules (GitHub only, its canonical URL, this machine's own Git
  * sign-in, an existing checkout wins). That launch asks for a partial clone
- * (`partialClone`), which only a DAEX Cloud computer makes.
+ * (`partialClone`), which only a DAEX Cloud computer makes. `freshClone`:
+ * this call ran the clone (not a checkout that was here already).
  */
 export async function setUpRepositoryOnThisMachine(
   projectRegistry: ProjectRegistry,
   originUrl: string,
   holdCloudWork: HoldCloudWork | null,
   options: { partialClone?: boolean } = {},
-): Promise<ProjectRecord> {
-  return await cloneRepositoryForRemoteAgent(projectRegistry, originUrl, machineCloneIntoFolder(holdCloudWork, options.partialClone === true));
+): Promise<ProjectRecord & { freshClone: boolean }> {
+  let freshClone = false;
+  const record = await cloneRepositoryForRemoteAgent(
+    projectRegistry,
+    originUrl,
+    machineCloneIntoFolder(holdCloudWork, options.partialClone === true, () => { freshClone = true; }),
+  );
+  return { ...record, freshClone };
 }
 
 function readEventCategory(value: unknown): RuntimeEventCategory | null {

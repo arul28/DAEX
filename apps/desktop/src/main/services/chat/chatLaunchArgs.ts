@@ -396,6 +396,7 @@ export function parseChatLaunchArgs(value: unknown): ChatLaunchArgs {
     ...(asTrimmedString(record.originClientId) ? { originClientId: asTrimmedString(record.originClientId) } : {}),
     ...(chat ? { chat } : {}),
     ...(priorStages.length ? { priorStages } : {}),
+    ...(record.startFetched === true ? { startFetched: true } : {}),
     ...(setupStartedAt && Number.isFinite(Date.parse(setupStartedAt)) ? { setupStartedAt } : {}),
   };
 }

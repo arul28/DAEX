@@ -18,13 +18,14 @@ import type {
   ListMyGitHubReposResult,
   MyGitHubRepoSummary,
 } from "../../../shared/types/core";
+import type { LaneEnvInitConfig } from "../../../shared/types/config";
 import { codedError } from "../../../shared/codedError";
 import { AdeExpectedError, expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import { isFsAccessRefusal } from "../../../shared/fsAccessRefusal";
 import { GitTimeoutError, gitCommandError, isGitRemoteSignInFailure, resolveGitExecutable, runGit } from "../git/git";
 import { GIT_HEADLESS_PROMPT_ENV, GIT_NO_LAZY_FETCH_ENV } from "../git/gitReadEnv";
 import { terminateProcessTree } from "../shared/processExecution";
-import { githubAuthHeaderGitEnv, githubHttpsRemoteOwner } from "../git/gitTransportAuth";
+import { githubAuthHeaderGitEnv, githubHttpsRemoteOwner, runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import type { Logger } from "../logging/logger";
 import type { createGithubService } from "../github/githubService";
@@ -188,17 +189,230 @@ export type CloneRepositoryOptions = {
 };
 
 /**
- * `git clone`'s arguments. A partial clone (`--filter=blob:none`) downloads
- * commits and trees only; checkout brings the files it needs, and any other
- * file version comes from GitHub when something reads it. It is used only on
- * a DAEX Cloud computer that asked for it and can record `daex git
- * credential` (`credentialLauncher`), so those later fetches sign in, a
- * plain `git` in a terminal too. A person's own computer clones in full.
+ * `git clone`'s arguments. A partial clone is a DAEX Cloud lane's first
+ * setup: commits and trees of the default branch only (`--filter=blob:none
+ * --single-branch --no-tags`), and no checkout (`--no-checkout`). A cloud
+ * computer has one lane, so the lane's worktree is the one checkout; the main
+ * folder gets a lean index after the clone (`finishLeanClone`). Any file
+ * version comes from GitHub when something reads it. It is used only on a
+ * DAEX Cloud computer that asked for it and can record `daex git credential`
+ * (`credentialLauncher`), so those later fetches sign in, a plain `git` in a
+ * terminal too. A person's own computer clones in full.
+ *
+ * Not `--filter=tree:0`: measured on DAEX's own repository, a treeless copy
+ * saves under a second here, but `git backfill` then fetches trees one at a
+ * time (still incomplete after 300 s, against 35 s for a blobless copy), and
+ * so would every diff and merge-tree DAEX runs before the history fill ends.
  */
 export function cloneArgsFor(args: { url: string; rootPath: string; partialClone: boolean; credentialLauncher: string | null }): string[] {
   const partial = args.partialClone && args.credentialLauncher !== null;
   // `--` so a URL that starts with "-" cannot be read as a git option.
-  return ["clone", ...(partial ? ["--filter=blob:none"] : []), "--", args.url, args.rootPath];
+  return ["clone", ...(partial ? [...PARTIAL_CLONE_FLAGS] : []), "--", args.url, args.rootPath];
+}
+
+const PARTIAL_CLONE_FLAGS = ["--filter=blob:none", "--single-branch", "--no-tags", "--no-checkout"] as const;
+
+/**
+ * Marks a main folder whose index came from `finishLeanClone`: every tracked
+ * file outside `isLeanPrimaryPath` is skip-worktree there (in the index, not
+ * on disk). `materializePrimaryPaths` reads it.
+ */
+const LEAN_PRIMARY_KEY = "daex.leanPrimary";
+
+/**
+ * The tracked files a lean main folder keeps on disk: the repository's
+ * top-level files (README, package.json, lockfiles, .gitignore…) and DAEX's
+ * own project folders (`.daex/`, `.ade/`), which project setup reads from the
+ * project root. Everything else is in the lane's worktree.
+ */
+function isLeanPrimaryPath(file: string): boolean {
+  return !file.includes("/") || /^\.(?:daex|ade)\//.test(file);
+}
+
+type LeanGit = (args: string[], options?: { env?: NodeJS.ProcessEnv; stdin?: string; timeoutMs?: number }) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
+
+/** Room for `ls-files` of a very large repository (about 60 bytes and a path per file). */
+const LEAN_GIT_MAX_OUTPUT_BYTES = 512 * 1024 * 1024;
+
+/** A git runner for one folder; a spawn failure reads as a failed command. */
+function leanGitIn(rootPath: string, baseEnv: NodeJS.ProcessEnv = {}): LeanGit {
+  return async (args, options = {}) => await runGit(args, {
+    cwd: rootPath,
+    timeoutMs: options.timeoutMs ?? 60_000,
+    maxOutputBytes: LEAN_GIT_MAX_OUTPUT_BYTES,
+    env: { ...baseEnv, ...(options.env ?? {}) },
+    ...(options.stdin != null ? { stdin: options.stdin } : {}),
+  }).catch((error: unknown) => ({ exitCode: 1, stdout: "", stderr: error instanceof Error ? error.message : String(error) }));
+}
+
+/**
+ * Brings the blobs of `oids` that this partial copy lacks in one fetch (a
+ * checkout of a few files would otherwise ask GitHub once per file). Best
+ * effort: whatever is still missing is fetched lazily by the checkout.
+ */
+async function prefetchMissingBlobs(git: LeanGit, oids: readonly string[]): Promise<void> {
+  const unique = [...new Set(oids)];
+  if (!unique.length) return;
+  const check = await git(["cat-file", "--batch-check=%(objectname)"], { env: GIT_NO_LAZY_FETCH_ENV, stdin: `${unique.join("\n")}\n` });
+  const missing = check.stdout.split("\n").map((line) => line.trim()).filter((line) => / missing$/.test(line)).map((line) => line.split(" ")[0]!);
+  for (let index = 0; index < missing.length; index += 500) {
+    await git(
+      ["-c", "fetch.negotiationAlgorithm=noop", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--filter=blob:none", "origin", ...missing.slice(index, index + 500)],
+      { timeoutMs: 120_000 },
+    );
+  }
+}
+
+/**
+ * After a partial clone (`cloneArgsFor`): the default refspec and tag
+ * following come back, so a later `git fetch` (an agent's, a PR checkout)
+ * sees every branch as in any clone, and the main folder gets its lean index:
+ * HEAD's tree in the index, the files `isLeanPrimaryPath` names on disk,
+ * every other file skip-worktree, so `git status` is clean and nothing is
+ * checked out twice. No sparse-checkout: `git worktree add` copies a
+ * sparse-checkout to the new worktree, and skip-worktree bits stay in this
+ * folder's index. The index is built aside and renamed in, so a folder never
+ * holds half of one. Any failure falls back to a full checkout (the old way).
+ */
+async function finishLeanClone(rootPath: string, authEnv: NodeJS.ProcessEnv, logger: Pick<Logger, "info" | "warn">): Promise<void> {
+  const git = leanGitIn(rootPath, authEnv);
+  await git(["config", "--local", "--replace-all", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+  await git(["config", "--local", "--unset-all", "remote.origin.tagOpt"]);
+  const gitDir = resolveGitMetadataDirectory(rootPath);
+  const startedAt = Date.now();
+  try {
+    if (!gitDir) throw new Error("no git folder");
+    const leanIndex = path.join(gitDir, "index.daex-lean");
+    const indexEnv = { GIT_INDEX_FILE: leanIndex };
+    fs.rmSync(leanIndex, { force: true });
+    const read = await git(["read-tree", "HEAD"], { env: indexEnv });
+    if (read.exitCode !== 0) throw new Error(`read-tree: ${read.stderr.trim()}`);
+    const listed = await git(["ls-files", "-z", "-s"], { env: indexEnv });
+    if (listed.exitCode !== 0) throw new Error(`ls-files: ${listed.stderr.trim()}`);
+    const kept: string[] = [];
+    const keptOids: string[] = [];
+    const skipped: string[] = [];
+    for (const entry of listed.stdout.split("\0")) {
+      // `<mode> <oid> <stage>\t<path>`
+      const tab = entry.indexOf("\t");
+      if (tab < 0) continue;
+      const file = entry.slice(tab + 1);
+      const [mode, oid] = entry.slice(0, tab).split(" ");
+      if (isLeanPrimaryPath(file)) {
+        kept.push(file);
+        // A submodule's commit is not a blob of this repository.
+        if (mode !== "160000" && oid) keptOids.push(oid);
+      } else {
+        skipped.push(file);
+      }
+    }
+    if (skipped.length) {
+      const marked = await git(["update-index", "-z", "--skip-worktree", "--stdin"], { env: indexEnv, stdin: `${skipped.join("\0")}\0` });
+      if (marked.exitCode !== 0) throw new Error(`update-index: ${marked.stderr.trim()}`);
+    }
+    await prefetchMissingBlobs(git, keptOids);
+    fs.renameSync(leanIndex, path.join(gitDir, "index"));
+    // Skip-worktree entries are left alone: only the kept files are written.
+    const written = await git(["checkout-index", "--all", "--force"], { timeoutMs: 5 * 60_000 });
+    if (written.exitCode !== 0) throw new Error(`checkout-index: ${written.stderr.trim()}`);
+    await git(["update-index", "-q", "--refresh"]);
+    await git(["config", "--local", LEAN_PRIMARY_KEY, "true"]);
+    logger.info("project_scaffold.lean_primary", { outcome: "done", kept: kept.length, skipped: skipped.length, ms: Date.now() - startedAt });
+  } catch (error) {
+    logger.warn("project_scaffold.lean_primary", { outcome: "full_checkout", error: redactGitOutput(error instanceof Error ? error.message : String(error)).slice(0, 300) });
+    if (gitDir) fs.rmSync(path.join(gitDir, "index.daex-lean"), { force: true });
+    // The old way: every file checked out here too.
+    const full = await git(["reset", "--hard", "--quiet", "HEAD"], { timeoutMs: 5 * 60_000 });
+    if (full.exitCode !== 0) throw gitCommandError(full.stderr.trim(), `git checkout failed: ${redactGitOutput(full.stderr.trim()) || `exit ${full.exitCode}`}`);
+    await git(["config", "--local", "--unset-all", LEAN_PRIMARY_KEY]);
+  }
+}
+
+/**
+ * Fetches one branch into `origin/<branch>`: a partial clone has its default
+ * branch only, and a lane on an existing branch needs it before the lane is
+ * made. True when the branch is here after it. A branch GitHub doesn't have
+ * is false, never an error (the lane's backup may make it).
+ */
+export async function fetchCloneBranch(rootPath: string, branch: string, logger: Pick<Logger, "info" | "warn">): Promise<boolean> {
+  const name = branch.trim().replace(/^refs\/heads\//, "").replace(/^origin\//, "");
+  const valid = name.length > 0 && !name.startsWith("-")
+    && (await runGit(["check-ref-format", `refs/heads/${name}`], { cwd: rootPath, timeoutMs: 10_000 }).catch(() => null))?.exitCode === 0;
+  if (!valid) return false;
+  const fetched = await runGitWithGithubAuthFallback(
+    ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin", `+refs/heads/${name}:refs/remotes/origin/${name}`],
+    { cwd: rootPath, timeoutMs: 120_000 },
+  ).catch((error: unknown) => ({ exitCode: 1, stderr: error instanceof Error ? error.message : String(error) }));
+  if (fetched.exitCode !== 0) {
+    logger.info("project_scaffold.branch_fetch", { outcome: "missing", error: redactGitOutput(String(fetched.stderr ?? "")).slice(-200) });
+    return false;
+  }
+  return true;
+}
+
+/**
+ * The project-root paths a lane setup reads (`laneEnvironmentService`): env
+ * file sources, copied paths, the compose file and the setup script files.
+ * For `materializePrimaryPaths`, from every config that may run here.
+ */
+export function laneSetupPrimaryPaths(configs: ReadonlyArray<LaneEnvInitConfig | null | undefined>): string[] {
+  const paths: string[] = [];
+  const add = (value: unknown) => {
+    if (typeof value === "string" && value.trim()) paths.push(value.trim());
+  };
+  for (const config of configs) {
+    if (!config) continue;
+    for (const file of config.envFiles ?? []) add(file?.source);
+    for (const entry of config.copyPaths ?? []) add(entry?.source);
+    add(config.docker?.composePath);
+    const script = config.setupScript;
+    if (script) for (const key of ["scriptPath", "unixScriptPath", "macosScriptPath", "linuxScriptPath", "windowsScriptPath"] as const) add(script[key]);
+  }
+  return [...new Set(paths)];
+}
+
+/**
+ * Puts tracked files under `relativePaths` (files or folders, relative to the
+ * root) back on disk in a lean main folder (`finishLeanClone`), for a lane
+ * setup that reads them from the project root: a template's env file
+ * sources, copied paths, setup scripts and compose file. Anywhere else, or
+ * for paths already there or untracked, it does nothing. Best effort: a
+ * failure is logged and the setup reports the missing file itself.
+ */
+export async function materializePrimaryPaths(rootPath: string, relativePaths: readonly string[], logger: Pick<Logger, "info" | "warn">): Promise<number> {
+  const git = leanGitIn(rootPath);
+  const marker = await git(["config", "--local", "--get", LEAN_PRIMARY_KEY], { timeoutMs: 10_000 });
+  if (marker.exitCode !== 0 || marker.stdout.trim() !== "true") return 0;
+  const specs = [...new Set(relativePaths
+    .map((entry) => entry.trim().replace(/\\/g, "/").replace(/^\.\/+/, "").replace(/\/+$/, ""))
+    .filter((entry) => entry.length > 0 && !path.posix.isAbsolute(entry) && !/^[A-Za-z]:/.test(entry) && !entry.split("/").includes("..")))];
+  if (!specs.length) return 0;
+  try {
+    const listed = await git(["ls-files", "-z", "-s", "-v", "--", ...specs.map((spec) => `:(literal)${spec}`)]);
+    if (listed.exitCode !== 0) throw new Error(`ls-files: ${listed.stderr.trim()}`);
+    const files: string[] = [];
+    const oids: string[] = [];
+    for (const entry of listed.stdout.split("\0")) {
+      // `S <mode> <oid> <stage>\t<path>`: `S` is a skip-worktree entry.
+      const tab = entry.indexOf("\t");
+      if (tab < 0 || !entry.startsWith("S ")) continue;
+      const [, mode, oid] = entry.slice(0, tab).split(" ");
+      files.push(entry.slice(tab + 1));
+      if (mode !== "160000" && oid) oids.push(oid);
+    }
+    if (!files.length) return 0;
+    await prefetchMissingBlobs(leanGitIn(rootPath), oids);
+    const stdin = `${files.join("\0")}\0`;
+    const cleared = await git(["update-index", "-z", "--no-skip-worktree", "--stdin"], { stdin });
+    if (cleared.exitCode !== 0) throw new Error(`update-index: ${cleared.stderr.trim()}`);
+    const written = await git(["checkout-index", "-z", "--force", "--stdin"], { stdin, timeoutMs: 120_000 });
+    if (written.exitCode !== 0) throw new Error(`checkout-index: ${written.stderr.trim()}`);
+    logger.info("project_scaffold.lean_primary_paths", { files: files.length });
+    return files.length;
+  } catch (error) {
+    logger.warn("project_scaffold.lean_primary_paths_failed", { error: redactGitOutput(error instanceof Error ? error.message : String(error)).slice(0, 300) });
+    return 0;
+  }
 }
 
 /** The wait before a partial clone's second try at recording its sign-in helper. */
@@ -727,6 +941,9 @@ export function createProjectScaffoldService({
         fs.rmSync(rootPath, { recursive: true, force: true });
         await runClone(cloneArgsFor({ url, rootPath, partialClone: false, credentialLauncher }));
         await recordCloudCredentialHelper(rootPath, credentialLauncher);
+      } else if (partial) {
+        // Cloned with no checkout: the lane's worktree will be the one checkout.
+        await finishLeanClone(rootPath, cloneEnv, logger);
       }
 
       initializeOrRepairAdeProject(rootPath, { logger, mode: "shared" });

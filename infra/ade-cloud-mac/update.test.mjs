@@ -114,3 +114,49 @@ test("an update past its bound is stopped and leaves no status or partial downlo
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// The start no longer waits on the channel's update: only a drive below the
+// server's floor updates before the brain starts. A newer channel build is
+// noted for the brain, which asks for it at an idle moment; the supervisor
+// installs it between two brain runs.
+function runStart(root, { beta, stable, env = {}, asked = null }) {
+  const calls = path.join(root, "calls");
+  const due = path.join(root, ".ade", "runtime", "mac-update-due");
+  const script = [
+    '. "$HOME/drive/.daex/env.sh"; . "$HOME/drive/.daex/update.sh"',
+    'daex_floor_at_start "$HOME/update.log"; daex_pick; started=$daex_running_version',
+    'daex_note_update_target "$HOME/update.log"',
+    asked ? `mkdir -p "$ADE_HOME/runtime"; echo ${asked} > "$ADE_HOME/runtime/mac-update-now"; daex_update_when_asked "$HOME/update.log"` : "true",
+    'daex_pick; echo "$started $daex_running_version"',
+  ].join("\n");
+  const output = execFileSync("/bin/bash", ["-c", script], {
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, HOME: root, FAKE_CALLS: calls, DAEX_BETA_FEED_URL: feed(root, "beta.json", beta), DAEX_STABLE_FEED_URL: feed(root, "stable.json", stable), ...env },
+  }).trim();
+  const [started, running] = output.split(" ");
+  return {
+    started,
+    running,
+    due: existsSync(due) ? readFileSync(due, "utf8").trim() : null,
+    installs: existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : [],
+  };
+}
+
+const startCases = [
+  { name: "a drive at the floor starts its own build and notes the channel's newer one", template: "1.2.150", stable: "v1.2.152", env: { ADE_MIN_VERSION: "1.2.150" }, want: { started: "1.2.150", running: "1.2.150", due: "1.2.152", installs: [] } },
+  { name: "a current drive notes nothing", template: "1.2.152", stable: "v1.2.152", want: { started: "1.2.152", running: "1.2.152", due: null, installs: [] } },
+  { name: "a drive below the floor updates before its brain starts", template: "1.2.149", stable: "v1.2.152", env: { ADE_MIN_VERSION: "1.2.151" }, want: { started: "1.2.152", running: "1.2.152", due: null, installs: ["1.2.152"] } },
+  { name: "the brain's idle ask installs the noted build", template: "1.2.150", stable: "v1.2.152", asked: "1.2.152", want: { started: "1.2.150", running: "1.2.152", due: null, installs: ["1.2.152"] } },
+  { name: "an ask for an older build installs nothing", template: "1.2.152", stable: "v1.2.152", asked: "1.2.150", want: { started: "1.2.152", running: "1.2.152", due: null, installs: [] } },
+];
+
+for (const { name, template, beta, stable, env, asked, want } of startCases) {
+  test(name, () => {
+    const root = setUp({ template });
+    try {
+      assert.deepEqual(runStart(root, { beta, stable, env, asked }), want);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}

@@ -32682,6 +32682,11 @@ async function runServe(
         scopeRegistry: () => scopeRegistry,
         getCloudBrainAccess,
         version: VERSION,
+        adeHome: layout.adeDir,
+        // A Mac's idle update: the drive's supervisor installs it once this brain has stopped (graceful, as any stop).
+        stopForUpdate: () => {
+          setTimeout(() => process.kill(process.pid, "SIGTERM"), 0);
+        },
         logger: headlessProjectLogger,
       })
     : null;
@@ -35313,6 +35318,23 @@ async function runServe(
       waitForChatIdle: waitCloudChatIdle,
       // A continued CLI's queued messages are typed at its prompt; a CLI row takes no chat send.
       typeIntoCli: typeIntoCloudCli,
+      // What a lane setup may read from the main folder, which a partial clone leaves lean.
+      laneSetupPaths: async (projectId) => {
+        const { runtime } = await scopeRegistry.get(projectId);
+        const { laneSetupPrimaryPaths } = await import("../../desktop/src/main/services/projects/projectScaffoldService");
+        let effective: ReturnType<typeof runtime.projectConfigService.getEffective> | null = null;
+        try {
+          effective = runtime.projectConfigService.getEffective();
+        } catch {
+          effective = null;
+        }
+        const templates = runtime.laneTemplateService?.listTemplates() ?? [];
+        return laneSetupPrimaryPaths([
+          effective?.laneEnvInit,
+          ...(effective?.laneOverlayPolicies ?? []).map((policy) => policy.overrides?.envInit),
+          ...templates.map((template) => runtime.laneTemplateService!.resolveTemplateAsEnvInit(template)),
+        ]);
+      },
       // Fork-continue: the chat's old computer is gone; restore it here with the same id.
       continueChat: async (projectId, args) => {
         const chat = (await scopeRegistry.get(projectId)).runtime.agentChatService;

@@ -510,7 +510,8 @@ describe("cloneArgsFor", () => {
     ["a cloud computer's first setup", true, "/opt/ade/bin/ade", true],
   ])("%s: partial=%s", (_label, partialClone, credentialLauncher, partial) => {
     const args = cloneArgsFor({ url: "https://github.com/o/r.git", rootPath: "/p/r", partialClone, credentialLauncher });
-    expect(args).toEqual(["clone", ...(partial ? ["--filter=blob:none"] : []), "--", "https://github.com/o/r.git", "/p/r"]);
+    // The cloud clone is the default branch alone with no checkout: the lane's worktree is its one checkout.
+    expect(args).toEqual(["clone", ...(partial ? ["--filter=blob:none", "--single-branch", "--no-tags", "--no-checkout"] : []), "--", "https://github.com/o/r.git", "/p/r"]);
   });
 });
 

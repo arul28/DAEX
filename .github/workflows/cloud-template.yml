@@ -12,6 +12,8 @@ name: Build the ADE Cloud template
 # which starts no workflow, so beta.yml calls this itself).
 #
 # It never blocks a release: the job is allowed to fail, and nothing waits on it.
+# The DAEX Cloud Mac's template drive for the same channel is rebuilt beside it
+# (`build-mac-template`).
 
 on:
   release:
@@ -73,6 +75,54 @@ jobs:
           echo "Built $build from $TAG"
           echo "build=${build#*@}" >> "$GITHUB_OUTPUT"
           echo "ADE Cloud template: \`$build\` from \`$TAG\`." >> "$GITHUB_STEP_SUMMARY"
+
+  # The DAEX Cloud Mac's template drive for the tag's channel, rebuilt from
+  # the same release beside the Linux image (infra/ade-cloud-mac/build-template.mjs,
+  # one NoMac Mac for about 10 minutes). A new Mac lane copies it, so its first
+  # start already runs this release and its scripts, with no update to wait
+  # for. The drive keeps its name (`adem:template:<channel>`), which the
+  # channel's setting already names. Skipped without NOMAC_API_KEY (forks).
+  build-mac-template:
+    if: ${{ github.event_name != 'release' || !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    # Must never fail the run that called it.
+    continue-on-error: true
+    timeout-minutes: 40
+    concurrency:
+      group: ade-cloud-mac-template
+      cancel-in-progress: false
+    env:
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      # The tag's own scripts go on the drive.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Build the Mac template drive
+        env:
+          NOMAC_API_KEY: ${{ secrets.NOMAC_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$NOMAC_API_KEY" ]; then
+            echo "::warning::NOMAC_API_KEY is not set; skipping the Mac template drive for $TAG."
+            exit 0
+          fi
+          if [ ! -f infra/ade-cloud-mac/build-template.mjs ]; then
+            echo "::warning::$TAG has no Mac template builder; skipping the Mac template drive."
+            exit 0
+          fi
+          # Any prerelease tag (beta, alpha, rc) is Beta; a stable tag is Stable.
+          case "$TAG" in
+            *-*) channel=beta ;;
+            *) channel=stable ;;
+          esac
+          node infra/ade-cloud-mac/build-template.mjs --drive "adem:template:$channel" --version "$TAG"
+          echo "DAEX Cloud Mac template: \`adem:template:$channel\` rebuilt from \`$TAG\`." >> "$GITHUB_STEP_SUMMARY"
 
   # Tests the new build the way a person uses it (a real repository opened as
   # a project, lanes, a terminal, sleep and wake) and moves the channel's image

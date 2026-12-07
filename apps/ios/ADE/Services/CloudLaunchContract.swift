@@ -444,8 +444,9 @@ extension CloudServerClient {
   /// 201 for a new launch; the same `launchId` again answers the same launch.
   func startLaunch(_ body: RemoteJSONValue) async throws -> CloudLaunchRecord {
     let data = try JSONEncoder().encode(body)
-    // A Small start takes 30 to 60 s, a slow provider longer (the web waits 120 s too).
-    return try decode(CloudLaunchRecord.self, from: try await send("POST", "cloud/launches", query: Self.launchQuery(), body: data, timeout: 120, resendOnLostConnection: true))
+    // The server makes the computer before it answers and gives its provider up to 5 minutes;
+    // a client that gives up sooner asks again into `create_in_progress` (the desktop and web wait 6 minutes too).
+    return try decode(CloudLaunchRecord.self, from: try await send("POST", "cloud/launches", query: Self.launchQuery(), body: data, timeout: 360, resendOnLostConnection: true))
   }
 
   /// Stops a launch before its agent starts; the server refuses once it has (`launch_started`).

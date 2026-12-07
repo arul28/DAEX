@@ -1238,20 +1238,68 @@ export async function handleMacWebhook(env: CloudEnv, type: string, data: Record
     return;
   }
   if (type !== "mac.ready" || !session || session.state !== "ready") return;
-  const statements = macReadyStatements(env, row, session, now, reason);
-  if (!statements.length) return;
-  const [move] = await env.DB.batch(statements);
-  if ((move?.meta?.changes ?? 0) !== 1) return;
-  // Moved to running here, not by the tick: put it on its price now (Pricing v3's ad price; nothing while that is
-  // off), so minute one goes at that price. Its stretch began now, so no whole minute is charged at the old rate.
-  // A failed price sync never fails the delivery or the move; the next tick puts it right.
-  await syncComputerPrice(env as GravityEnv, { instance_id: instanceId, user_id: row.user_id }, now).catch((error: unknown) => {
-    reportCloudFailure("cloud.mac_webhook_price_failed", { instanceId, message: error instanceof Error ? error.message : "unknown" }, "cloud-mac");
-  });
+  if (!await moveMacToReady(env, row, session, now, reason)) return;
   // DAEX starts on it after the answer, with the short wait; a longer job, or a worker cut at any line, is the tick's.
   waitUntil?.(bootMac(env, { ...row, mac_state: "running", status: "running" }, session.id, now, MAC_BOOT_READ_WAIT_S).then(() => undefined, (error: unknown) => {
     reportCloudFailure("cloud.mac_boot_from_webhook_failed", { instanceId, message: error instanceof Error ? error.message : "unknown" }, "cloud-mac");
   }));
+}
+
+/**
+ * A ready session the row still starts (`macReadyStatements`): the row moves
+ * to running and onto its price. True when this call moved it. The webhook's
+ * `mac.ready` and the start's own watch (`watchMacReady`) both end here, so a
+ * second one changes nothing.
+ */
+async function moveMacToReady(env: CloudEnv, row: ComputerRow, session: MacSession, now: number, reason: string): Promise<boolean> {
+  const statements = macReadyStatements(env, row, session, now, reason);
+  if (!statements.length) return false;
+  const [move] = await env.DB.batch(statements);
+  if ((move?.meta?.changes ?? 0) !== 1) return false;
+  // Moved to running here, not by the tick: put it on its price now (Pricing v3's ad price; nothing while that is
+  // off), so minute one goes at that price. Its stretch began now, so no whole minute is charged at the old rate.
+  // A failed price sync never fails the delivery or the move; the next tick puts it right.
+  await syncComputerPrice(env as GravityEnv, { instance_id: row.instance_id, user_id: row.user_id }, now).catch((error: unknown) => {
+    reportCloudFailure("cloud.mac_webhook_price_failed", { instanceId: row.instance_id, message: error instanceof Error ? error.message : "unknown" }, "cloud-mac");
+  });
+  return true;
+}
+
+/**
+ * How long a start's own watch holds NoMac's read of the new session
+ * (`?wait=`). A request's `waitUntil` runs about 30 s past its answer, and
+ * the watch's boot needs a few of them, so it is not NoMac's 50.
+ */
+const MAC_READY_WATCH_S = 20;
+/** The watch's boot waits this long on its job; the tick reads a job still running then (`checkBootJob`). */
+const MAC_READY_WATCH_BOOT_S = 2;
+
+/**
+ * After a start that answered `starting` (in its request's `waitUntil`): one
+ * long-polled read of the new session, and a session that turned ready is
+ * moved and booted as `mac.ready` would, so a late or lost webhook doesn't
+ * leave a ready Mac waiting for the minute's tick. A session that isn't ready
+ * by then is the webhook's and the tick's, as before. Never throws.
+ */
+export async function watchMacReady(env: CloudEnv, instanceId: string): Promise<void> {
+  try {
+    const started = await env.DB.prepare(`select mac_session_id from cloud_computers where deleted_at is null and mac_session_id is not null
+      and (instance_id = ? or (instance_id like 'pending:%' and json_extract(mac_metadata_json, '$.ade_mac_instance_id') = ?)) limit 1`)
+      .bind(instanceId, instanceId).first<{ mac_session_id: string | null }>();
+    const sessionId = started?.mac_session_id;
+    if (!sessionId) return;
+    const session = await readSession(env, sessionId, undefined, MAC_READY_WATCH_S);
+    if (session === "unreadable" || !session || session.state !== "ready") return;
+    // Read again: the create's adoption (a pending row taking its id) and any stop happened meanwhile.
+    const row = await macRowOf(env, instanceId);
+    if (!row || row.mac_session_id !== session.id) return;
+    const now = Date.now();
+    if (!await moveMacToReady(env, row, session, now, "start_watch")) return;
+    logCloud("cloud.mac_ready_from_watch", { instanceId });
+    await bootMac(env, { ...row, mac_state: "running", status: "running" }, session.id, now, MAC_READY_WATCH_BOOT_S);
+  } catch (error) {
+    reportCloudFailure("cloud.mac_ready_watch_failed", { instanceId, message: error instanceof Error ? error.message : "unknown" }, "cloud-mac");
+  }
 }
 
 /** The account's Macs, stopped (a tester taken off the list). Their drives stay. */

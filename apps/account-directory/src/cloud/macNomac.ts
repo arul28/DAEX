@@ -133,8 +133,22 @@ export async function macCall(env: CloudEnv, method: string, path: string, body?
 /** What a call that asks NoMac to hold (`?wait=N`) may take: the wait and room for the answer. */
 export const waitTimeoutMs = (waitSeconds: number): number => (waitSeconds + 10) * 1000;
 
-export async function readSession(env: CloudEnv, sessionId: string, timeoutMs?: number): Promise<MacSession | null | "unreadable"> {
-  const answer = await macCall(env, "GET", `/mac/sessions/${encodeURIComponent(sessionId)}`, undefined, undefined, timeoutMs);
+/**
+ * One session's state. `waitSeconds` asks NoMac to hold the answer until the
+ * session changes (`?wait=N`, a long poll) and allows for it
+ * (`waitTimeoutMs`): only for background work, never for a read a client
+ * waits on (`MAC_SESSION_READ_CLIENT_MS`).
+ */
+export async function readSession(env: CloudEnv, sessionId: string, timeoutMs?: number, waitSeconds?: number): Promise<MacSession | null | "unreadable"> {
+  const wait = waitSeconds != null && waitSeconds > 0 ? Math.min(50, Math.floor(waitSeconds)) : null;
+  const answer = await macCall(
+    env,
+    "GET",
+    `/mac/sessions/${encodeURIComponent(sessionId)}${wait ? `?wait=${wait}` : ""}`,
+    undefined,
+    undefined,
+    wait ? waitTimeoutMs(wait) : timeoutMs,
+  );
   if (answer.status === 404) return null;
   const session = macSessionOf(answer.body?.session);
   return answer.status === 200 && session ? session : "unreadable";

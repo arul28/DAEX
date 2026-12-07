@@ -4,7 +4,7 @@ The image every ADE Cloud computer starts from. Each cloud lane gets its own
 computer from it. A computer is a box (a gVisor sandbox) or a VM. The image is
 Debian 12, and its main process is the ADE brain.
 
-- `template/Dockerfile`: `node:24-bookworm-slim`, git/gawk/tini, build-essential
+- `template/Dockerfile`: `node:24-bookworm-slim`, gawk/tini, build-essential
   and pkg-config (node-gyp compiles native npm packages on install), bubblewrap
   behind `template/bwrap-gvisor.sh` as `/usr/bin/bwrap` (Codex's sandbox without
   the network namespace gVisor can't make), the GitHub CLI (`gh`, from
@@ -16,7 +16,14 @@ Debian 12, and its main process is the ADE brain.
   GTK's SVG icon loader (librsvg2-common). Those extras add about 30 MB
   installed: xterm 2.7, thunar 14.7, fonts-liberation 2.0,
   fonts-noto-color-emoji 10.5, librsvg2-common 0.1 (Debian 12 sizes, computed
-  from the package index with `--no-install-recommends`). Then the **released**
+  from the package index with `--no-install-recommends`). Git is built from
+  a pinned kernel.org release (`GIT_VERSION`, checked against its SHA-256;
+  Debian 12 ships 2.39) into `/usr/local`, the image's only git: `git
+  backfill` (2.49 and newer) fills a lane's partial clone with its history in
+  one pass. The build checks the version, `git backfill` and HTTPS. pnpm and
+  Yarn come through corepack (`COREPACK_HOME` on the system layer, no
+  download prompt), Bun and uv (with uvx) from their own pinned installers.
+  Then the **released**
   ADE installed under `/opt/ade` with
   `daex.dev/install.sh`. `ADE_HOME` is `/home/node/.ade`, on the box's
   persistent disk (ADE Cloud masks `/home/node` with it, so nothing of ADE's own
@@ -41,18 +48,21 @@ Debian 12, and its main process is the ADE brain.
   `node`. A box has no `/dev/kvm` and never uses it.
 - The agents the baked ADE pins, read-only in `/opt/ade-tools` (the tools
   cache's own layout), installed by that ADE's `ade tools ensure`: by default
-  `codex claude-code opencode` (build arg `ADE_BAKED_TOOLS`, or the
-  `ADE_BAKED_TOOLS` env of `build-template.sh`). Each installs alone first; one
-  that would take the image's files past `ADE_IMAGE_MAX_BYTES` (7.5 GB, under
-  the 8 GB image cap) or fails to download is left out with a line in the
-  build log, and downloads on first use instead. The brain uses a baked copy
+  `codex claude-code opencode copilot cursor-cli droid` (build arg
+  `ADE_BAKED_TOOLS`, or the `ADE_BAKED_TOOLS` env of `build-template.sh`). Each installs alone first;
+  one that would take the image's files past `ADE_IMAGE_MAX_BYTES` (13.5 GB,
+  under the provider's 15 GB image cap) or fails to download is left out with
+  a line in the build log, and downloads on first use instead. A bigger image
+  also takes longer to pull the first time a host starts it. The brain uses a baked copy
   only while its version is the pin (`ADE_TOOLS_BAKED_ROOTS`).
 - `/var/cache/ade` (owned by `node`) on the system layer for what ADE can
   rebuild: agents downloaded later (`ADE_SYSTEM_CACHE_ROOT`, about 7 GB
   budget `ADE_SYSTEM_CACHE_BUDGET_BYTES` checked with the layer's free space
   each time an agent installs: old agent versions out first, then the package
-  caches; overflow to `/home/node/.ade/tools`) and the npm, pip and yarn caches
-  (`npm_config_cache`, `PIP_CACHE_DIR`, `YARN_CACHE_FOLDER`).
+  caches; overflow to `/home/node/.ade/tools`) and the npm, pip, yarn,
+  corepack, uv and bun caches (`npm_config_cache`, `PIP_CACHE_DIR`,
+  `YARN_CACHE_FOLDER`, `COREPACK_HOME`, `UV_CACHE_DIR`,
+  `BUN_INSTALL_CACHE_DIR`).
   `ADE_TOOLS_PREFETCH=used` keeps the brain's startup fetch to agents this
   computer ran. An image update resets the folder to empty, and each agent
   downloads again on its first use, so there is no `post-image-update.sh`.
@@ -114,7 +124,9 @@ setting and the fallback). Bare `ade` means newest and is never sent.
 release's tag once that release's files are public: on stable publish (the
 `release` trigger, when the release skill undrafts it) and from `beta.yml`
 beside the feed job. Previews do not build one. Each build gets the next build
-number, `ade@N`, written to the run's summary.
+number, `ade@N`, written to the run's summary. A job beside it,
+`build-mac-template`, rebuilds the DAEX Cloud Mac's template drive for the
+tag's channel (`infra/ade-cloud-mac/README.md`).
 
 A second job, `promote-template`, then tests that build with
 `promote-template.mjs` (below) and, only on a pass, moves the image of the

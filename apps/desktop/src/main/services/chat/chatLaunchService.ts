@@ -1316,7 +1316,8 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       record.snapshot.error = null;
       if (!record.snapshot.laneCreated) {
         activeStage = "fetch";
-        const startFetch = await runFetchStage(record);
+        // A fresh cloud clone fetched the start branch seconds ago: the lane create resolves it without a second fetch.
+        const startFetch: StartFetchResult = record.startFetched === true ? { fetched: true, start: null } : await runFetchStage(record);
         assertActive(record);
         activeStage = "checkout";
         await runCheckoutStage(record, startFetch);
@@ -1432,7 +1433,8 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       launch: { ...args, launchId, kind, ...(chat ? { chat } : {}) },
       laneId,
       laneName,
-      includeFetch: start?.on === "remote",
+      // A fresh cloud clone fetched the start branch seconds ago: no second fetch.
+      includeFetch: start?.on === "remote" && args.startFetched !== true,
       includeEnvironment: environment.hasEnvironment,
       ...(priorStages.length ? { priorStages } : {}),
       templateName: environment.templateName,
@@ -1446,6 +1448,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       provider: args.provider ?? chat?.create.provider ?? null,
       createdBy: args.createdBy ?? null,
       templateId: environment.templateId,
+      startFetched: start?.on === "remote" && args.startFetched === true,
       messageSent: false,
       startNowRequested: false,
       checkoutAttempted: false,

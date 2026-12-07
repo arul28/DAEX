@@ -135,3 +135,62 @@ daex_update_at_start() {
   fi
   return 1
 }
+
+# The start's own update, off the brain's path: a drive at or above the
+# server's floor starts its brain at once on the build it has, and the
+# channel's newer build is installed later, at the brain's first idle moment
+# (`daex_note_update_target`, `daex_update_when_asked`). Only a drive below the
+# floor (a build the server no longer speaks to) updates before the brain
+# starts, as `daex_update_at_start` does. Returns as that does; 0 otherwise.
+daex_floor_at_start() {
+  local log="$1"
+  if [ -z "${daex_bin:-}" ] || [ -z "${daex_running_version:-}" ]; then
+    daex_pick
+  fi
+  if daex_is_newer "$daex_running_version" "${ADE_MIN_VERSION:-}"; then
+    echo "$(date -u +%FT%TZ) DAEX ${daex_running_version:-none} is below the server's floor ${ADE_MIN_VERSION}; updating before the brain starts" >> "$log"
+    daex_update_at_start "$log"
+    return
+  fi
+  return 0
+}
+
+# Run in the background once the brain starts: the newer of the channel's
+# newest build and the server's floor, when it is newer than the drive's,
+# goes to $ADE_HOME/runtime/mac-update-due. The brain reads it at an idle
+# moment (no chat turn, launch or terminal work) and then stops itself for
+# `daex_update_when_asked` (`cloudComputerReports.ts`). No newer build: the
+# file goes.
+daex_note_update_target() {
+  local log="$1" newest target due="$ADE_HOME/runtime/mac-update-due"
+  newest=$(daex_channel_newest "$daex_running_version")
+  target=$newest
+  if daex_is_newer "$target" "${ADE_MIN_VERSION:-}"; then target=$ADE_MIN_VERSION; fi
+  mkdir -p "$ADE_HOME/runtime"
+  if [ -n "$target" ] && daex_is_newer "$daex_running_version" "$target"; then
+    printf '%s\n' "$target" > "$due.tmp" && mv -f "$due.tmp" "$due"
+    echo "$(date -u +%FT%TZ) DAEX ${target} is out (this drive runs ${daex_running_version:-none}); the brain updates at its first idle moment" >> "$log"
+  else
+    rm -f "$due"
+  fi
+}
+
+# Between two brain runs: the brain stopped itself for an update at an idle
+# moment and left the version in $ADE_HOME/runtime/mac-update-now. Installed
+# with the same bounds as at start (the brain isn't running, so nothing is
+# swapped under it); any failure keeps the drive's build. Forward only.
+daex_update_when_asked() {
+  local log="$1" asked="$ADE_HOME/runtime/mac-update-now" target
+  [ -f "$asked" ] || return 0
+  target=$(head -n 1 "$asked" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$')
+  rm -f "$asked" "$ADE_HOME/runtime/mac-update-due"
+  daex_pick
+  if [ -z "$target" ] || ! daex_is_newer "$daex_running_version" "$target"; then
+    return 0
+  fi
+  echo "$(date -u +%FT%TZ) updating DAEX ${daex_running_version:-none} to ${target} (the brain was idle)" >> "$log"
+  daex_install_bounded "$target" "$log" \
+    || echo "$(date -u +%FT%TZ) the update to ${target} did not finish; keeping ${daex_running_version:-the DAEX on this drive}" >> "$log"
+  daex_pick
+  return 0
+}
