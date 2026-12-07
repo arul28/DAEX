@@ -2867,9 +2867,10 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
   stand in). --project-root <dir>, before or after the subcommand, names
   another one; then the shell's DAEX_LANE_ID and DAEX_WORKSPACE_ROOT are ignored.
 
-  "lanes create" pushes the new branch to origin with upstream tracking right
-  away (best effort; the lane still works locally if the push fails), so the
-  branch is ready for a PR.
+  "lanes create" pushes the new branch to origin with upstream tracking in the
+  background once the lane is made (best effort; a one-shot headless run waits
+  only a few seconds for it, and the lane still works locally if the push does
+  not land). "prs create" pushes the branch itself.
 
   Branch patterns: {slug} (the lane name, required once), {user} (git user.name),
   and your own {variables} (lower-case letters, digits, - and _). Each variable
@@ -28379,6 +28380,11 @@ function discoverHeadlessWorktreeSocketPaths(projectRoot: string): string[] {
   }
   const socketPaths: string[] = [];
   for (const entry of entries) {
+    // Lane folders never start with a dot (`<slug>-<id>`). Dot folders are
+    // DAEX's own, such as a lane renamed aside for deletion
+    // (`.<name>.ade-deleting-<hex>`, removed in the background; making its
+    // `.ade` again would race it).
+    if (entry.startsWith(".")) continue;
     const worktreePath = path.join(worktreesDir, entry);
     let stat: fs.Stats;
     try {

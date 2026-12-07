@@ -9,6 +9,7 @@ import {
   runGit,
   type GitRunResult,
 } from "../git/git";
+import { isGitObjectId } from "../git/gitHeadFs";
 import { fetchRemoteTrackingBranch } from "../shared/remoteTrackingBranch";
 import {
   laneStartRefLabel,
@@ -104,6 +105,8 @@ export async function resolveLaneStart(args: {
   folders: LaneStartFolder[];
   /** The caller already fetched (the chat launch's own fetch stage). */
   skipFetch?: boolean;
+  /** With `skipFetch`: the remote-tracking ref the caller read (`origin/main`) and its commit. */
+  fetchedRemote?: { ref: string; sha: string } | null;
 }): Promise<ResolvedLaneStart> {
   const { start, projectRoot } = args;
   const sourceBranch = laneStartSourceBranch(start, {
@@ -125,7 +128,10 @@ export async function resolveLaneStart(args: {
       const fetched = await fetchRemoteTrackingBranch({ projectRoot, targetBranch: sourceBranch }).catch(() => false);
       if (!fetched) notes.push(`Couldn't fetch ${remoteRef}; used the last fetched copy.`);
     }
-    const remoteSha = await verifyCommit(`refs/remotes/${remoteRef}`, projectRoot);
+    const known = args.skipFetch && args.fetchedRemote?.ref === remoteRef && isGitObjectId(args.fetchedRemote.sha)
+      ? args.fetchedRemote.sha
+      : null;
+    const remoteSha = known ?? await verifyCommit(`refs/remotes/${remoteRef}`, projectRoot);
     if (remoteSha) {
       return { start, sourceBranch, startRef: remoteRef, startSha: remoteSha, copyFrom: null, notes };
     }

@@ -145,8 +145,7 @@ function createHarness(options: {
         branchRef: "ade/fix-flaky-login-test",
       })),
     },
-    fetchStartBranch: vi.fn(async () => ({ baseRef: "origin/main", fetch: "ok" as const })),
-    resolveCommit: vi.fn(async () => "807fb2cac0ffee"),
+    fetchStartBranch: vi.fn(async () => ({ baseRef: "origin/main", baseSha: "807fb2cac0ffee", fetch: "ok" as const })),
     planEnvironment: vi.fn((templateId?: string | null) => ({
       hasEnvironment: options.hasEnvironment === true,
       templateId: templateId ?? (options.templateName ? "tpl-1" : null),

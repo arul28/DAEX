@@ -3,6 +3,7 @@ import path from "node:path";
 import type { Logger } from "../logging/logger";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { nonAsarFs } from "../shared/nonAsarFs";
+import { pathsEqual } from "../shared/pathCompare";
 import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
 import {
   deletingTrashName,
@@ -14,9 +15,9 @@ import { BRAND } from "../../../shared/brand";
 
 /**
  * Removing lane folders: the delete-with-recovery every lane removal uses,
- * and the Windows steps lane delete and Archive & Reclaim share (wait for the
- * folder to be let go, move it aside, have git drop its record, remove the
- * trash in the background).
+ * and the rename-aside steps lane delete (every platform) and Archive &
+ * Reclaim (Windows) share: wait for the folder to be let go, move it aside,
+ * have git drop its record, remove the trash in the background.
  */
 
 function isPermissionError(error: unknown): boolean {
@@ -151,18 +152,19 @@ const FOLDER_RELEASE_WAIT_MS = 20_000;
 const FOLDER_RELEASE_POLL_MS = 500;
 
 /**
- * Windows: move a lane folder out of its place once nothing holds it.
+ * Move a lane folder out of its place once nothing holds it.
  *
- * Windows refuses to rename a folder while any process has a file open in it
- * or works inside it, and the refusal changes nothing. So the rename is both
- * the wait for the lane's chats, terminals and agent CLIs (`claude.exe`,
- * `codex.exe` and their MCP children) to finish exiting after archive stopped
- * them, and the check that nothing outside ADE is using the folder. Deleting
- * in place instead stops partway at the first held file and leaves half a
- * checkout, which git may then stop listing.
+ * On Windows this waits: Windows refuses to rename a folder while any
+ * process has a file open in it or works inside it, and the refusal changes
+ * nothing. So the rename is both the wait for the lane's chats, terminals and
+ * agent CLIs (`claude.exe`, `codex.exe` and their MCP children) to finish
+ * exiting after archive stopped them, and the check that nothing outside ADE
+ * is using the folder. Deleting in place instead stops partway at the first
+ * held file and leaves half a checkout, which git may then stop listing.
  *
- * Returns the new path, a `.ade-deleting-` name beside the original that the
- * trash sweeps finish if this process stops first. Throws
+ * Elsewhere a rename succeeds while files are open, so callers pass
+ * `waitMs: 0`. Returns the new path, a `.ade-deleting-` name beside the
+ * original that the trash sweeps finish if this process stops first. Throws
  * {@link LaneFolderBusyError} when the folder is still held at the deadline.
  */
 export async function moveLaneFolderAsideWhenReleased(
@@ -184,7 +186,7 @@ export async function moveLaneFolderAsideWhenReleased(
 }
 
 /**
- * Windows: turn a rename aside into a removal. Moves the worktree folder
+ * Turn a rename aside into a removal. Moves the worktree folder
  * aside (`moveAside`; null when it could not, with nothing changed), has git
  * prune its now-missing record, and confirms git no longer lists it. When git
  * kept the record (a locked worktree, a failed prune, or no way to tell), the
@@ -228,6 +230,63 @@ export async function moveWorktreeAsideAndPrune(
     );
   }
   return { trashPath: null, keptReason };
+}
+
+/** The git common dir of the repository whose work tree is `projectRoot`, read from disk; null when not laid out as git lays it out. */
+function projectGitCommonDir(projectRoot: string): string | null {
+  const dotGit = path.join(projectRoot, ".git");
+  try {
+    if (fs.statSync(dotGit).isDirectory()) return dotGit;
+    // The project is itself a linked worktree: its record names the common dir.
+    const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotGit, "utf8"))?.[1];
+    if (!gitdir) return null;
+    const adminDir = path.resolve(projectRoot, gitdir);
+    return path.resolve(adminDir, fs.readFileSync(path.join(adminDir, "commondir"), "utf8").trim());
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Git's record of one linked worktree of this project (`<common dir>/worktrees/<id>`),
+ * found from the folder's own `.git` pointer. It must sit under the
+ * project's own common dir and point back at `folder`: the pointer is a file
+ * anyone in the lane can rewrite, and it must never lead to another
+ * repository's record. Null when the folder is not laid out that way.
+ */
+export function findOwnWorktreeRecord(folder: string, projectRoot: string): string | null {
+  try {
+    const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(path.join(folder, ".git"), "utf8"))?.[1];
+    if (!gitdir) return null;
+    const adminDir = path.resolve(folder, gitdir);
+    const commonDir = projectGitCommonDir(projectRoot);
+    if (!commonDir || !pathsEqual(fs.realpathSync.native(path.dirname(adminDir)), fs.realpathSync.native(path.join(commonDir, "worktrees")))) {
+      return null;
+    }
+    const recorded = fs.readFileSync(path.join(adminDir, "gitdir"), "utf8").trim();
+    const recordedFolder = path.dirname(path.resolve(adminDir, recorded));
+    return pathsEqual(fs.realpathSync.native(recordedFolder), fs.realpathSync.native(folder)) ? adminDir : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Drop one worktree's record (from `findOwnWorktreeRecord`) after its folder
+ * was moved aside: what `git worktree prune` does for it alone. A whole
+ * `git worktree prune` also drops every other worktree whose folder is
+ * missing at that moment (one the user is moving, an unplugged drive), and
+ * the lane reconcile then drops those lanes. Null when the record is gone,
+ * else why it was kept (locked, or it could not be removed).
+ */
+export async function removeWorktreeRecord(adminDir: string): Promise<string | null> {
+  if (fs.existsSync(path.join(adminDir, "locked"))) return "Git has this worktree locked.";
+  try {
+    await fs.promises.rm(adminDir, { recursive: true, force: true });
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
 }
 
 /**

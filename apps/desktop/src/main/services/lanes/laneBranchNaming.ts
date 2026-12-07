@@ -138,6 +138,8 @@ export function createLaneBranchNaming(deps: {
   /** One branch mutation per lane at a time; shared with the lane service. */
   autoLaneIdentityInFlight: Set<string>;
   renameLane: (args: { laneId: string; name: string }) => void;
+  /** Waits for a new lane's background upstream push, so "never pushed" is read after it. */
+  settleUpstreamPush: (laneId: string) => Promise<void>;
   updateBranchRef: (laneId: string, branchRef: string) => void;
   invalidateLaneListCache: () => void;
   broadcastLifecycleEvent: (event: LaneLifecycleEvent) => void;
@@ -756,6 +758,7 @@ export function createLaneBranchNaming(deps: {
       if (lane.lane_type === "primary") return blockedResult("The primary lane is your main checkout. Rename its branch with git.");
       if (lane.lane_type !== "worktree" || !lane.worktree_path) return blockedResult("Only a lane with its own folder can rename its branch.");
       if (autoLaneIdentityInFlight.has(args.laneId)) return blockedResult(`${BRAND.NAME} is naming this lane right now. Try again in a moment.`);
+      await deps.settleUpstreamPush(args.laneId);
       const { blocked } = await branchRenameBlocker(lane, current);
       if (blocked) return blockedResult(blocked.message);
       if (args.dryRun) return { branchRef: current, renamed: false, blocked: null };

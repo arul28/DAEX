@@ -96,6 +96,8 @@ type LaneServiceLike = {
   ) => Promise<LaneSummary>;
   /** The project's new-lane defaults, plus its default and primary branches. */
   getNewLaneDefaults?: () => NewLaneDefaultsSnapshot;
+  /** Catches the main checkout's branch up with HEAD (`laneService.syncPrimaryLaneBranch`). */
+  syncPrimaryLaneBranch?: () => Promise<void>;
   /** existing-branch launches work on that branch instead of cutting a new one. */
   importBranch?: (
     args: { branchRef: string; name: string; publishUpstream?: boolean; createdBy?: LaneCreator | null },
@@ -128,6 +130,8 @@ type AgentChatServiceLike = {
 export type ChatLaunchBaseResolution = {
   /** `origin/<branch>` once it resolves, or null when the remote has no such branch. */
   baseRef: string | null;
+  /** The commit `baseRef` named when the fetch stage read it (null with no `baseRef`); the lane starts there. */
+  baseSha: string | null;
   /**
    * Remote fetch outcome: "ok"; "timeout" (still running when the launch
    * stopped waiting) or "failed" (git reported an error) — both branch from
@@ -145,6 +149,9 @@ export type ChatLaunchBaseResolution = {
   /** The base still looks stale after the fetch attempt. */
   stale?: boolean;
 };
+
+/** What the fetch stage hands the checkout stage. */
+type StartFetchResult = { fetched: boolean; start: LaneCreateRuntimeOptions["fetchedStart"] };
 
 /** Progress the start-branch fetch reports while the fetch stage runs. */
 export type ChatLaunchBaseProgress = {
@@ -218,8 +225,6 @@ export type ChatLaunchServiceDeps = {
    * report `origin/<branch>` and how fresh it is (`fetchLaneStartBranch`).
    */
   fetchStartBranch: (args: ChatLaunchBaseProgress & { branch: string }) => Promise<ChatLaunchBaseResolution>;
-  /** Resolve a ref to its commit sha in the project checkout (for the stage detail). */
-  resolveCommit: (ref: string) => Promise<string | null>;
   planEnvironment: (templateId?: string | null) => ChatLaunchEnvironmentPlan;
   /**
    * Fill an empty chat `model` with the host's first available one — the same
@@ -584,13 +589,22 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       : record.start ?? laneDefaults()?.defaults.start ?? DEFAULT_LANE_START;
 
   /**
-   * Fetch the branch the lane starts from. Returns true when the fetch ran,
-   * so the lane create skips its own fetch.
+   * The fetch stage: fetch the branch the lane starts from. `fetched` once it
+   * ran, so the lane create does not fetch again; `start` is the ref and the
+   * commit it read, so the create does not read them again.
    */
-  const runFetchStage = async (record: LaunchRecord): Promise<boolean> => {
+  const runFetchStage = async (record: LaunchRecord): Promise<StartFetchResult> => {
+    const notFetched: StartFetchResult = { fetched: false, start: null };
     const stage = stageOf(record, "fetch");
-    if (!stage) return false;
+    if (!stage) return notFetched;
     const start = launchStart(record);
+    // A start from the main checkout's branch must see a branch switched
+    // outside DAEX before it picks what to fetch.
+    if (start?.from === "primary" && start.on === "remote") {
+      await deps.laneService.syncPrimaryLaneBranch?.().catch((error: unknown) => {
+        logger.warn("chat_launch.sync_primary_branch_failed", { error: getErrorMessage(error) });
+      });
+    }
     const defaults = laneDefaults();
     const branch = start
       ? laneStartSourceBranch(start, { defaultBranch: defaults?.defaultBranch, primaryBranch: defaults?.primaryBranch })
@@ -599,7 +613,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       // Nothing to fetch here; the lane create resolves (or explains) the start itself.
       setStage(record, "fetch", "skipped");
       publish(record);
-      return false;
+      return notFetched;
     }
     setStage(record, "fetch", "running");
     publish(record, { persist: false });
@@ -618,9 +632,9 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     if (resolution.fetch === "skipped") {
       setStage(record, "fetch", "skipped");
       publish(record);
-      return false;
+      return notFetched;
     }
-    const sha = resolution.baseRef ? await deps.resolveCommit(resolution.baseRef).catch(() => null) : null;
+    const sha = resolution.baseSha;
     // A remote ref that does not resolve must not fail the checkout: the lane
     // create falls back to the local branch and says so.
     const baseRef = sha ? resolution.baseRef : null;
@@ -641,7 +655,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       setStage(record, "fetch", "done", { detail: `${baseRef}${at}` });
     }
     publish(record);
-    return true;
+    return { fetched: true, start: baseRef && sha ? { ref: baseRef, sha } : null };
   };
 
   const startLaneNaming = (record: LaunchRecord, lane: Pick<LaneSummary, "id" | "name" | "branchRef">): void => {
@@ -741,7 +755,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     });
   };
 
-  const runCheckoutStage = async (record: LaunchRecord, startFetched: boolean): Promise<void> => {
+  const runCheckoutStage = async (record: LaunchRecord, startFetch: StartFetchResult): Promise<void> => {
     const runtime = runtimeFor(record.snapshot.launchId);
     const interrupted = findInterruptedLane(record);
     if (interrupted) {
@@ -831,8 +845,10 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
           ...(config?.jiraIssue ? { jiraIssue: config.jiraIssue } : {}),
           ...(record.createdBy ? { createdBy: record.createdBy } : {}),
         },
-        // The fetch stage already fetched the start branch.
-        startFetched ? { ...runtimeOptions, skipStartFetch: true } : runtimeOptions,
+        // The fetch stage already fetched the start branch and read its commit.
+        startFetch.fetched
+          ? { ...runtimeOptions, skipStartFetch: true, ...(startFetch.start ? { fetchedStart: startFetch.start } : {}) }
+          : runtimeOptions,
       );
     }
     adoptLane(record, lane);
@@ -1300,10 +1316,10 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       record.snapshot.error = null;
       if (!record.snapshot.laneCreated) {
         activeStage = "fetch";
-        const startFetched = await runFetchStage(record);
+        const startFetch = await runFetchStage(record);
         assertActive(record);
         activeStage = "checkout";
-        await runCheckoutStage(record, startFetched);
+        await runCheckoutStage(record, startFetch);
       }
       assertActive(record);
 

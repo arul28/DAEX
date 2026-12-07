@@ -35,7 +35,11 @@ The main checkout's `worktree_path` is the repo root.
 3. `git worktree add -b <branch> <path> <baseRef>`. See
    [Reserved ids, checkout progress, cancellation](./README.md#reserved-ids-checkout-progress-cancellation).
 4. Insert the `lanes` row (`lane_type = 'worktree'`, `is_edit_protected = 0`,
-   `status = 'active'`), compute status, return `LaneSummary`.
+   `status = 'active'`), build the status of a clean checkout at its start
+   commit (no `git status`; see
+   [Reserved ids, checkout progress, cancellation](./README.md#reserved-ids-checkout-progress-cancellation)),
+   return `LaneSummary`, then push the branch upstream in the background
+   (best effort; not for an auto-named lane's placeholder branch).
 
 Failures: a failed `worktree add` inserts no row, and removes the branch it
 made unless git refused because the branch or folder already existed. A failed

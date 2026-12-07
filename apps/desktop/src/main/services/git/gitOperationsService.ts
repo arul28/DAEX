@@ -51,6 +51,7 @@ import type {
 import { normalizeSyncStatusLaneIds, settleLaneSyncStatuses } from "../../../shared/gitSyncStatuses";
 import { ensureLinearCommitReference } from "../../../shared/linearMagicWords";
 import { GIT_FETCH_TIMEOUT_MS } from "../../../shared/defaultRemoteLaneBase";
+import { cleanGitBranchName } from "../../../shared/laneBranchName";
 import type { Logger } from "../logging/logger";
 import type { createLaneService } from "../lanes/laneService";
 import { assertLaneIdArg } from "../lanes/laneIdArg";
@@ -1502,16 +1503,41 @@ export function createGitOperationsService({
      * branch deleted on GitHub loses its tracking ref, so its commits read as
      * unsaved unless they are already in the base (`readUnsavedWork`).
      */
-    async fetch(args: { laneId: string; signal?: AbortSignal; allRemotes?: boolean }): Promise<GitActionResult> {
+    async fetch(args: { laneId: string; signal?: AbortSignal; allRemotes?: boolean; branch?: string | null }): Promise<GitActionResult> {
       const fetchArgs = args.allRemotes ? ["fetch", "--all", "--prune"] : ["fetch", "--prune"];
+      // `branch`: only that branch (the one a new lane starts from); a name
+      // that cannot go in a refspec fetches everything.
+      const branch = args.allRemotes ? null : cleanGitBranchName(args.branch);
       const { action } = await runLaneOperation({
         laneId: args.laneId,
         kind: "git_fetch",
         reason: "fetch",
+        ...(branch ? { metadata: { branch } } : {}),
         fn: async (lane) => {
+          const deadline = Date.now() + GIT_FETCH_TIMEOUT_MS;
+          if (branch) {
+            try {
+              // Every other ref waits for a full fetch, which can take many
+              // times longer on a repository with thousands of branches.
+              // FETCH_HEAD then names only this branch, which is how a
+              // launch's freshness check tells it from a full fetch.
+              await runGitWithGithubAuthFallbackOrThrow(
+                ["fetch", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`],
+                { cwd: lane.worktreePath, timeoutMs: GIT_FETCH_TIMEOUT_MS, signal: args.signal },
+              );
+              return;
+            } catch (error) {
+              // Only a branch gone from the remote gets the full fetch, which
+              // prunes its stale tracking ref as before. A sign-in or network
+              // failure would fail the same way twice. (Git's messages are
+              // English here: runGitWithGithubAuthFallback sets that.)
+              const message = error instanceof Error ? error.message : String(error);
+              if (args.signal?.aborted || deadline - Date.now() <= 0 || !/couldn't find remote ref/i.test(message)) throw error;
+            }
+          }
           await runGitWithGithubAuthFallbackOrThrow(fetchArgs, {
             cwd: lane.worktreePath,
-            timeoutMs: GIT_FETCH_TIMEOUT_MS,
+            timeoutMs: deadline - Date.now(),
             signal: args.signal,
           });
         }
