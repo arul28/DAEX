@@ -57,6 +57,10 @@
                 document.head.appendChild(meta);
               }
               leave("https://daex.dev" + location.pathname + "?" + query + location.hash);
+            } else if (location.pathname === "/") {
+              // vercel.json 301s "/" to daex.dev except for a signed-in browser or `?from=daex.dev`;
+              // a signed-in "/" that isn't bare (`?home`, a section #hash) still belongs on daex.dev.
+              leave("https://daex.dev/" + location.search + location.hash);
             }
             return;
           }
