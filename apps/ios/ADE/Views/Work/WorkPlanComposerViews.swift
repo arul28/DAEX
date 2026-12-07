@@ -682,11 +682,17 @@ struct WorkAgentCardStrip: View {
   let onDecision: @MainActor (AgentChatApprovalDecision) async -> Void
 
   @Environment(\.openURL) private var openURL
+  @Environment(\.colorScheme) private var colorScheme
   @State private var opened = false
   @State private var tapped: String? = nil
   @State private var status: String? = nil
 
   private var accent: Color { ADEColor.providerChatAccent(for: fallbackProvider) }
+  /// The accent as a fill the card can show, with a label that reads on it
+  /// (Codex's warm white on a light card, Cursor's near-black on a dark one).
+  private var ink: (fill: Color, label: Color) {
+    ADEColor.readableAccentFill(accent, dark: colorScheme == .dark)
+  }
   private var locked: Bool { busy || tapped != nil }
 
   var body: some View {
@@ -713,7 +719,7 @@ struct WorkAgentCardStrip: View {
       if let status {
         Text(status)
           .font(.caption2)
-          .foregroundStyle(accent)
+          .foregroundStyle(ADEColor.textSecondary)
           .accessibilityAddTraits(.updatesFrequently)
       }
     }
@@ -722,7 +728,7 @@ struct WorkAgentCardStrip: View {
     .background(ADEColor.cardBackground.opacity(0.82), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     .overlay(
       RoundedRectangle(cornerRadius: 14, style: .continuous)
-        .stroke(accent.opacity(0.28), lineWidth: 1)
+        .stroke(ink.fill.opacity(0.28), lineWidth: 1)
     )
     .accessibilityElement(children: .contain)
     .accessibilityLabel(card.headline)
@@ -737,9 +743,9 @@ struct WorkAgentCardStrip: View {
     HStack(alignment: .top, spacing: 9) {
       Image(systemName: card.kind == .approve && card.serverName == nil ? "checkmark.shield.fill" : "powerplug.fill")
         .font(.system(size: 13, weight: .semibold))
-        .foregroundStyle(.white)
+        .foregroundStyle(ink.label)
         .frame(width: 28, height: 28)
-        .background(accent.opacity(0.7), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(ink.fill.opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 2) {
         HStack(spacing: 5) {
@@ -907,7 +913,7 @@ struct WorkAgentCardStrip: View {
     Button(action: action) {
       HStack(spacing: 5) {
         if tapped == id {
-          ProgressView().controlSize(.mini).tint(.white)
+          ProgressView().controlSize(.mini).tint(ink.label)
         } else {
           Image(systemName: icon).font(.system(size: 11, weight: .bold))
         }
@@ -915,10 +921,10 @@ struct WorkAgentCardStrip: View {
           .font(.footnote.weight(.semibold))
           .lineLimit(1)
       }
-      .foregroundStyle(.white)
+      .foregroundStyle(ink.label)
       .padding(.horizontal, 12)
       .padding(.vertical, 8)
-      .background(accent.opacity(locked ? 0.45 : 0.9), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+      .background(ink.fill.opacity(locked ? 0.45 : 1), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
     .buttonStyle(.plain)
     .disabled(locked)
@@ -935,7 +941,7 @@ struct WorkAgentCardStrip: View {
       .foregroundStyle(ADEColor.textPrimary)
       .padding(.horizontal, 10)
       .padding(.vertical, 8)
-      .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(accent.opacity(0.45), lineWidth: 1))
+      .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(ink.fill.opacity(0.55), lineWidth: 1))
     }
     .buttonStyle(.plain)
     .disabled(locked)

@@ -563,6 +563,48 @@ enum ADEColor {
     return 0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b
   }
 
+  /// A filled button in a provider's colour that stays readable on a card.
+  ///
+  /// Provider accents are fixed colours: Codex's warm white vanishes on a
+  /// light card and Cursor's, Pi's and Kimi's near-black on a dark one, and
+  /// white words on a pale fill cannot be read in either. The fill keeps the
+  /// accent while the card can tell it apart (WCAG contrast ≥ 1.6 against the
+  /// card), and otherwise becomes the mode's ink (near-black on light,
+  /// near-white on dark). The label is whichever of black or white reads
+  /// better on that fill.
+  static func readableAccentFill(_ accent: Color, dark: Bool) -> (fill: Color, label: Color) {
+    let card: (r: Double, g: Double, b: Double) = dark ? (0x1a / 255.0, 0x18 / 255.0, 0x30 / 255.0) : (1, 1, 1)
+    let shown = accentComponents(accent, dark: dark)
+    let fill: (r: Double, g: Double, b: Double)
+    let fillColor: Color
+    if wcagContrast(shown, card) >= 1.6 {
+      fill = shown
+      fillColor = accent
+    } else {
+      fill = dark ? (0xE7 / 255.0, 0xE5 / 255.0, 0xE4 / 255.0) : (0x1a / 255.0, 0x1a / 255.0, 0x1e / 255.0)
+      fillColor = Color(red: fill.r, green: fill.g, blue: fill.b)
+    }
+    let onWhite = wcagContrast(fill, (1, 1, 1))
+    let onBlack = wcagContrast(fill, (0, 0, 0))
+    return (fillColor, onWhite >= onBlack ? .white : .black)
+  }
+
+  private static func accentComponents(_ color: Color, dark: Bool) -> (r: Double, g: Double, b: Double) {
+    let resolved = UIColor(color).resolvedColor(with: UITraitCollection(userInterfaceStyle: dark ? .dark : .light))
+    var (r, g, b, a): (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
+    resolved.getRed(&r, green: &g, blue: &b, alpha: &a)
+    return (Double(r), Double(g), Double(b))
+  }
+
+  private static func wcagContrast(_ x: (r: Double, g: Double, b: Double), _ y: (r: Double, g: Double, b: Double)) -> Double {
+    func channel(_ c: Double) -> Double { c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
+    func luminance(_ c: (r: Double, g: Double, b: Double)) -> Double {
+      0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+    }
+    let (a, b) = (luminance(x), luminance(y))
+    return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+  }
+
   /// Dark enough that shading it further would erase the bubble's edges — the
   /// near-black runtime accents (Cursor, Pi). Mirrors desktop `isDeepChatAccent`.
   static func isDeepChatAccent(_ color: Color) -> Bool {

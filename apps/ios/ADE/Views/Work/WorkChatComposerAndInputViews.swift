@@ -1341,6 +1341,10 @@ struct WorkStructuredQuestionCard: View {
   }
 
   private var providerAccent: Color { ADEColor.providerChatAccent(for: resolvedProvider) }
+  @Environment(\.colorScheme) private var colorScheme
+  private var submitInk: (fill: Color, label: Color) {
+    ADEColor.readableAccentFill(providerAccent, dark: colorScheme == .dark)
+  }
 
   @State private var currentPage: Int = 0
   @State private var singleQuestionFreeformText: String = ""
@@ -1908,7 +1912,10 @@ struct WorkStructuredQuestionCard: View {
         Task { await submitAll() }
       }
       .buttonStyle(.glassProminent)
-      .tint(providerAccent)
+      // A pale accent (Codex) on a light card, or a near-black one on a dark
+      // card, gets a fill and label that read (`readableAccentFill`).
+      .tint(submitInk.fill)
+      .foregroundStyle(submitInk.label)
       .disabled(busy || !canSubmit)
     }
     .animation(.smooth(duration: 0.18), value: freeformFocused)
