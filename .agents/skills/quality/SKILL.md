@@ -357,12 +357,17 @@ in `AGENTS.md`). The stored name "Primary" and the name match in
    applied.
    **Capability-claim check.** Treat prose about permissions, timing, provider
    support, lifecycle, or automatic notifications as a claim to verify, not as
-   evidence. Find the implementation path and the test that pins it. If the
-   behavior is on a critical path (see **Writing tests** in `AGENTS.md`) and
-   no test pins it, list it for `/test` as a coverage gap. Otherwise validate
-   it by hand or with an agent and list no gap. Do not add the test in
-   `/quality`. `/test` adds one only when it can name the critical path, the
-   failure that turns the test red, and why no existing test catches that.
+   evidence. Find the implementation path and confirm it works. Only if the
+   behavior sits on an allowed critical path (**Tests** in `AGENTS.md` and
+   **Test value rules** in `.agents/skills/test/SKILL.md` — security/privacy,
+   data loss/sync, billing/limits, concurrency/lifecycle races, wire/IPC/OS
+   seams, or CI gates) and no existing test covers that contract, list it for
+   `/test` as a coverage gap. Never ask `/test` for UI/DOM/React/SwiftUI
+   presentation tests, copy/formatting pins, pure-helper unit tests, or
+   type-checkable assertions — validate those in the running app/CLI and list
+   no gap. Do not add tests in `/quality`. `/test` adds one only when it can
+   name the critical path, the silent failure that turns the test red, and why
+   no existing test catches it.
 5. **Sweep the bug class.** When an accepted finding is a repeated pattern, scan
    the diff scope for sibling instances and fix them together — stop at touched
    surfaces and owner boundaries; no refactor beyond the class.
@@ -440,7 +445,8 @@ in `AGENTS.md`). The stored name "Primary" and the name match in
    this run already fixed. Verify each remaining comment like a Track A/B
    finding (step 4), then fix it (step 6) and re-review the fix delta (step 7).
    Rerun each failed CI test file locally. Fix the failures the code causes, and
-   pass the failures the test itself causes to `/test`.
+   pass any failure caused by a brittle/UI/copy/flaky test to `/test` to delete
+   (or fix setup only if it guards an allowed critical path).
 10. **Commit and apply the push rule.** Commit the reviewed tree
     (`quality: apply review fixes`) and record its SHA as `qualityReviewedSha`
     in the ship state — but only when every change in that commit passed a

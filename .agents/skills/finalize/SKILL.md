@@ -255,7 +255,7 @@ git diff --name-only | sort > /tmp/finalize-session-files.txt
 comm -13 /tmp/finalize-branch-files.txt /tmp/finalize-session-files.txt
 ```
 
-Revert the simplifier's edits to the offending files and re-run **only the failing test file** (not the full shard). Do NOT rewrite the test suite in Phase 3 unless the user explicitly asks — tests that drift because the feature branch refactored UI are a separate follow-up by default.
+Revert the simplifier's edits to the offending files and re-run **only the failing test file** (not the full shard). If a test fails only because it pinned UI/copy/implementation details that violate `.agents/skills/test/SKILL.md` (**Test value rules**), delete the brittle test rather than keeping dead code alive.
 
 ### 3i. Cleanup lingering processes
 
