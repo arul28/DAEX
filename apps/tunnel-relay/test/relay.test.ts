@@ -1,7 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildHostSignatureBase,
   buildPipeSignatureBase,
+  clearMcpAccountCacheForTests,
   CONNECTION_ID_PATTERN,
   generateConnectionId,
   handleRequest,
@@ -430,6 +431,9 @@ describe("mcpAccountKeyForSecret", () => {
 // The account address tries each computer on the account in turn, and only
 // while the machine object proves the brain never saw the request.
 describe("ADE MCP account failover", () => {
+  afterEach(() => {
+    clearMcpAccountCacheForTests();
+  });
   const ACCOUNT_KEY = "c".repeat(40);
   const M1 = "1".repeat(48);
   const M2 = "2".repeat(48);

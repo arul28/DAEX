@@ -45,10 +45,11 @@ import {
   availableBrowserSyncApplicationCompressionCodecs,
   createEnvelopeChunkAssembler,
   createProjectCatalogChunkAssembler,
-  decodeEnvelopeText,
+  decodeEnvelopeTextSyncOrAsync,
   encodeEnvelopeText,
   encodeEnvelopeFrames,
   parseEnvelopeChunkPayload,
+  tryEncodeEnvelopeSync,
   type EncodeEnvelopeInput,
 } from "./wireProtocol";
 import { BRAND } from "../../../shared/brand";
@@ -64,6 +65,16 @@ const DEFAULT_TRANSPORT_OPEN_TIMEOUT_MS = 8_000;
  * timeout before the working route gets its turn.
  */
 const SPECULATIVE_TRANSPORT_OPEN_TIMEOUT_MS = 3_000;
+/**
+ * Staggered Happy Eyeballs delay before launching the next route candidate
+ * (e.g., ADE Relay behind a direct LAN/Tailscale candidate) when the primary
+ * candidate has not completed `hello_ok` yet. Healthy direct routes finish well
+ * under 300 ms without ever dialing Relay; off-LAN browsers fall over to Relay
+ * in <1 s instead of waiting out the full 3–8 s direct open timeout.
+ */
+const HAPPY_EYEBALLS_STAGGER_MS = 300;
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 const DEFAULT_AUTHENTICATED_HELLO_TIMEOUT_MS = 12_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
 const INBOUND_STALE_MS = 75_000;
@@ -113,7 +124,6 @@ function invalidationTables(payload: SyncInvalidationBatchPayload): Set<string> 
   ) {
     return new Set(FULL_INVALIDATION_TABLES);
   }
-  const encoder = new TextEncoder();
   const tables = new Set<string>();
   for (const table of payload.tables) {
     if (
@@ -121,7 +131,7 @@ function invalidationTables(payload: SyncInvalidationBatchPayload): Set<string> 
       || !table
       || table.trim() !== table
       || table.includes("\0")
-      || encoder.encode(table).byteLength > SYNC_INVALIDATION_TABLE_MAX_BYTES
+      || textEncoder.encode(table).byteLength > SYNC_INVALIDATION_TABLE_MAX_BYTES
     ) {
       return new Set(FULL_INVALIDATION_TABLES);
     }
@@ -252,8 +262,8 @@ function visible(documentRef: Document | null): boolean {
 
 function dataToText(data: unknown): string {
   if (typeof data === "string") return data;
-  if (data instanceof ArrayBuffer) return new TextDecoder().decode(data);
-  if (ArrayBuffer.isView(data)) return new TextDecoder().decode(data);
+  if (data instanceof ArrayBuffer) return textDecoder.decode(data);
+  if (ArrayBuffer.isView(data)) return textDecoder.decode(data);
   return String(data);
 }
 
@@ -261,8 +271,8 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
-function asMessageEvent(data: unknown): MessageEvent<string> {
-  return { data: dataToText(data) } as MessageEvent<string>;
+function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
+  return typeof value === "object" && value !== null && "then" in value && typeof (value as Promise<T>).then === "function";
 }
 
 export class SyncConnection {
@@ -281,6 +291,8 @@ export class SyncConnection {
   private lastConnectedEndpoint: string | null = null;
   private consecutiveAuthFailures = 0;
   private lastDialStartedAtMs = 0;
+  private lastConnectionAttemptStartedAtMs = 0;
+  private lastInboundAtMs: number | null = null;
   private intentionalClose = false;
   private latestHello: SyncHelloOkPayload | null = null;
   private relayAccountTokenProvider: (() => Promise<string>) | null = null;
@@ -295,6 +307,7 @@ export class SyncConnection {
   private relayLastRefreshStartedAtMs: number | null = null;
   private relayAuthorizationTerminalError: string | null = null;
   private outboundSendQueue: Promise<void> = Promise.resolve();
+  private outboundSendPending = 0;
   private readonly envelopeChunks = createEnvelopeChunkAssembler();
   private readonly listeners: ListenerMap = {
     statusChanged: new Set(),
@@ -354,7 +367,28 @@ export class SyncConnection {
   }
 
   getStatus(): SyncConnectionStatus {
-    return { ...this.status };
+    return {
+      ...this.status,
+      lastSeenAt: this.lastInboundAtMs !== null
+        ? new Date(this.lastInboundAtMs).toISOString()
+        : this.status.lastSeenAt,
+    };
+  }
+
+  private snapshotLastInboundIntoStatus(): void {
+    if (this.lastInboundAtMs !== null) {
+      this.status.lastSeenAt = new Date(this.lastInboundAtMs).toISOString();
+      this.lastInboundAtMs = null;
+    }
+  }
+
+  private nextConnectionAttempt(): NonNullable<SyncPeerMetadata["connectionAttempt"]> {
+    const startedAtMs = Math.max(Date.now(), this.lastConnectionAttemptStartedAtMs + 1);
+    this.lastConnectionAttemptStartedAtMs = startedAtMs;
+    return {
+      id: randomHex(8),
+      startedAtMs,
+    };
   }
 
   /** False once a refusal or a disconnect stopped the dialing. */
@@ -432,10 +466,17 @@ export class SyncConnection {
     const maxFrameBytes = this.latestHello?.features.chunkedEnvelopes?.enabled === true
       ? Math.max(1_025, Math.floor(this.latestHello.features.chunkedEnvelopes.maxFrameBytes))
       : null;
-    if (!negotiated && !maxFrameBytes) {
-      socket.send(encodeEnvelopeText(input));
-      return;
+    if (this.outboundSendPending === 0) {
+      const syncFrame = tryEncodeEnvelopeSync(input, {
+        compression: negotiated,
+        maxFrameBytes,
+      });
+      if (syncFrame !== null) {
+        socket.send(syncFrame);
+        return;
+      }
     }
+    this.outboundSendPending += 1;
     this.outboundSendQueue = this.outboundSendQueue
       .then(async () => {
         const frames = await encodeEnvelopeFrames(input, {
@@ -448,6 +489,11 @@ export class SyncConnection {
       .catch((error) => {
         if (!this.isCurrentSocket(socket, generation)) return;
         this.emit("error", error instanceof Error ? error : new Error(String(error)));
+      })
+      .finally(() => {
+        if (this.connectionGeneration === generation && this.outboundSendPending > 0) {
+          this.outboundSendPending -= 1;
+        }
       });
   }
 
@@ -456,6 +502,8 @@ export class SyncConnection {
     this.pendingAttemptCancel?.();
     this.pendingAttemptCancel = null;
     this.connectionGeneration += 1;
+    this.outboundSendPending = 0;
+    this.snapshotLastInboundIntoStatus();
     this.shouldReconnect = options.reconnect ?? false;
     this.relayAccountTokenProvider = null;
     this.relayAuthorizationTerminalError = null;
@@ -507,31 +555,47 @@ export class SyncConnection {
       error: null,
     });
     const correlationId = browserConnectionCorrelationId();
-    let lastError: Error | null = null;
+    const connectionAttempt = this.nextConnectionAttempt();
     // The route this connection last used, when it has one: the stored record
     // can still name an older route.
     const lastGood = dialable.some((candidate) => candidate.url === this.lastConnectedEndpoint)
       ? this.lastConnectedEndpoint
       : environment.lastGoodEndpoint;
     const lastGoodIndex = dialable.findIndex((candidate) => candidate.url === lastGood);
-    for (const [index, candidate] of dialable.entries()) {
+
+    const openTimeoutFor = (candidate: BrowserDialCandidate, index: number): number => {
       // Only a direct route is a guess. ADE Relay can take longer than that to
       // open, and it is the live route a project switch dials first.
       const speculative = index < lastGoodIndex && browserDialCandidateRouteKind(candidate) !== "relay";
-      const openTimeoutMs = speculative
+      return speculative
         ? Math.min(this.transportOpenTimeoutMs, SPECULATIVE_TRANSPORT_OPEN_TIMEOUT_MS)
         : this.transportOpenTimeoutMs;
-      try {
-        await this.connectEndpoint(environment, candidate, correlationId, openTimeoutMs);
+    };
+
+    let lastError: Error | null = null;
+    try {
+      if (dialable.length === 1) {
+        await this.connectEndpoint(
+          environment,
+          dialable[0]!,
+          correlationId,
+          openTimeoutFor(dialable[0]!, 0),
+          connectionAttempt,
+        );
         return;
-      } catch (error) {
-        lastError = error instanceof Error ? error : new Error(String(error));
-        if (lastError instanceof StaleSocketAttemptError) throw lastError;
-        this.cleanupSocket();
-        if (this.isTerminalConnectionError(lastError)) {
-          break;
-        }
       }
+      await this.raceConnectCandidates(
+        environment,
+        dialable,
+        correlationId,
+        openTimeoutFor,
+        connectionAttempt,
+      );
+      return;
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error));
+      if (lastError instanceof StaleSocketAttemptError) throw lastError;
+      this.cleanupSocket();
     }
     const message = lastError?.message ?? `Failed to connect to ${BRAND.NAME} machine.`;
     if (this.isTerminalConnectionError(lastError)) {
@@ -544,18 +608,464 @@ export class SyncConnection {
     throw lastError ?? new Error(message);
   }
 
+  /**
+   * Staggered Happy Eyeballs dialing across multiple candidates: starts the
+   * primary (direct) candidate immediately and launches subsequent candidates
+   * (e.g. ADE Relay) after `HAPPY_EYEBALLS_STAGGER_MS` (or immediately on an
+   * earlier non-terminal failure). The first candidate to complete `hello_ok`
+   * claims `this.ws` and cancels/closes all losing attempts cleanly.
+   */
+  private async raceConnectCandidates(
+    environment: WebClientEnvironmentRecord,
+    dialable: BrowserDialCandidate[],
+    correlationId: string,
+    openTimeoutFor: (candidate: BrowserDialCandidate, index: number) => number,
+    connectionAttempt: NonNullable<SyncPeerMetadata["connectionAttempt"]>,
+  ): Promise<void> {
+    const operationGeneration = this.operationGeneration;
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let nextIndex = 0;
+      let completedCount = 0;
+      let lastError: Error | null = null;
+      let staggerTimer: ReturnType<typeof setTimeout> | null = null;
+      const inFlight = new Set<{ cancel: (reason: string) => void }>();
+
+      const clearStagger = () => {
+        if (staggerTimer !== null) {
+          clearTimeout(staggerTimer);
+          staggerTimer = null;
+        }
+      };
+
+      const cancelAll = (reason: string, except?: { cancel: (reason: string) => void }) => {
+        clearStagger();
+        for (const handle of [...inFlight]) {
+          if (handle === except) continue;
+          inFlight.delete(handle);
+          handle.cancel(reason);
+        }
+      };
+
+      const cancelRace = () => {
+        if (settled) return;
+        settled = true;
+        cancelAll("Connection attempt superseded");
+        if (this.pendingAttemptCancel === cancelRace) this.pendingAttemptCancel = null;
+        reject(new StaleSocketAttemptError());
+      };
+      this.pendingAttemptCancel = cancelRace;
+
+      const scheduleNextStagger = () => {
+        clearStagger();
+        if (settled || nextIndex >= dialable.length) return;
+        staggerTimer = setTimeout(() => {
+          staggerTimer = null;
+          launchNext();
+        }, HAPPY_EYEBALLS_STAGGER_MS);
+      };
+
+      const launchNext = () => {
+        if (settled || operationGeneration !== this.operationGeneration) return;
+        if (nextIndex >= dialable.length) return;
+        const index = nextIndex;
+        nextIndex += 1;
+        const candidate = dialable[index]!;
+        const openTimeoutMs = openTimeoutFor(candidate, index);
+        if (index === 0) {
+          this.status.endpoint = candidate.url;
+          this.emit("statusChanged", this.getStatus());
+          if (settled || operationGeneration !== this.operationGeneration) {
+            cancelRace();
+            return;
+          }
+        }
+        const handle = this.startRaceCandidate(
+          environment,
+          candidate,
+          correlationId,
+          openTimeoutMs,
+          connectionAttempt,
+          operationGeneration,
+          {
+            onWin: (socket, payload, bindLiveHandlers) => {
+              if (settled || operationGeneration !== this.operationGeneration) {
+                return false;
+              }
+              settled = true;
+              inFlight.delete(handle);
+              cancelAll("Lost Happy Eyeballs race", handle);
+              if (this.pendingAttemptCancel === cancelRace) this.pendingAttemptCancel = null;
+              const generation = ++this.connectionGeneration;
+              this.outboundSendPending = 0;
+              this.ws = socket;
+              this.envelopeChunks.reset();
+              bindLiveHandlers(generation);
+              if (!this.finishConnected(socket, environment, candidate.url, payload, generation)) {
+                reject(new StaleSocketAttemptError());
+                return false;
+              }
+              resolve();
+              return true;
+            },
+            onFail: (error) => {
+              inFlight.delete(handle);
+              if (settled) return;
+              if (operationGeneration !== this.operationGeneration || error instanceof StaleSocketAttemptError) {
+                cancelRace();
+                return;
+              }
+              lastError = error;
+              if (this.isTerminalConnectionError(error)) {
+                settled = true;
+                cancelAll("Terminal connection error");
+                if (this.pendingAttemptCancel === cancelRace) this.pendingAttemptCancel = null;
+                reject(error);
+                return;
+              }
+              completedCount += 1;
+              if (completedCount >= dialable.length) {
+                settled = true;
+                clearStagger();
+                if (this.pendingAttemptCancel === cancelRace) this.pendingAttemptCancel = null;
+                reject(lastError ?? new Error(`Failed to connect to ${BRAND.NAME} machine.`));
+                return;
+              }
+              if (nextIndex < dialable.length) {
+                // Failed before stagger expired: immediately dial the next route.
+                clearStagger();
+                launchNext();
+              }
+            },
+          },
+        );
+        inFlight.add(handle);
+        scheduleNextStagger();
+      };
+
+      launchNext();
+    });
+  }
+
+  private startRaceCandidate(
+    environment: WebClientEnvironmentRecord,
+    candidate: BrowserDialCandidate,
+    correlationId: string,
+    openTimeoutMs: number,
+    connectionAttempt: NonNullable<SyncPeerMetadata["connectionAttempt"]>,
+    operationGeneration: number,
+    callbacks: {
+      onWin: (
+        socket: WebSocketLike,
+        payload: SyncHelloOkPayload,
+        bindLiveHandlers: (generation: number) => void,
+      ) => boolean;
+      onFail: (error: Error) => void;
+    },
+  ): { cancel: (reason: string) => void } {
+    const throughRelay = browserEndpointRequiresRelayAccess(candidate);
+    let cancelled = false;
+    let currentCancel: ((reason: string) => void) | null = null;
+
+    const runAttempt = (useRelayReadyV2: boolean) => {
+      if (cancelled || operationGeneration !== this.operationGeneration) return;
+      const endpoint = candidate.url;
+      const preparedAuth = this.preparePairedHelloAuth(environment, throughRelay);
+      void preparedAuth.catch(() => undefined);
+      const relayEndpoint = throughRelay
+        ? withRelayCorrelationId(endpoint, correlationId)
+        : endpoint;
+      const socket = this.socketFactory(
+        useRelayReadyV2 ? withRelayReadyNegotiation(relayEndpoint) : relayEndpoint,
+      );
+      let attemptSettled = false;
+      let won = false;
+      let liveGeneration = -1;
+      let helloTimeout: ReturnType<typeof setTimeout> | null = null;
+      let relayNegotiationTimeout: ReturnType<typeof setTimeout> | null = null;
+      let helloStarted = false;
+      let relayAccepted = false;
+      let inboundMessages = Promise.resolve();
+      let inboundPending = 0;
+      const localChunks = createEnvelopeChunkAssembler();
+
+      const clearDeadlines = () => {
+        clearTimeout(openTimeout);
+        if (helloTimeout) clearTimeout(helloTimeout);
+        if (relayNegotiationTimeout) clearTimeout(relayNegotiationTimeout);
+      };
+
+      const closeSocketQuietly = (reason: string) => {
+        socket.onopen = null;
+        socket.onmessage = null;
+        socket.onclose = null;
+        socket.onerror = null;
+        localChunks.reset();
+        try {
+          socket.close(4000, reason);
+        } catch {
+          // Ignore close failures while abandoning a losing candidate.
+        }
+      };
+
+      const failAttempt = (error: Error, closeReason?: string) => {
+        if (attemptSettled) return;
+        attemptSettled = true;
+        clearDeadlines();
+        if (closeReason) closeSocketQuietly(closeReason);
+        else {
+          socket.onopen = null;
+          socket.onmessage = null;
+          socket.onclose = null;
+          socket.onerror = null;
+          localChunks.reset();
+        }
+        if (throughRelay && useRelayReadyV2 && error instanceof RelayReadyNegotiationTimeoutError && !cancelled) {
+          runAttempt(false);
+          return;
+        }
+        callbacks.onFail(error);
+      };
+
+      currentCancel = (reason: string) => {
+        if (attemptSettled || won) return;
+        attemptSettled = true;
+        clearDeadlines();
+        closeSocketQuietly(reason);
+      };
+
+      const openTimeout = setTimeout(() => {
+        failAttempt(markExpected(new Error(`Timed out opening ${endpoint}.`), "network"), "Transport open timeout");
+      }, openTimeoutMs);
+
+      const startHello = () => {
+        if (attemptSettled || cancelled || helloStarted || operationGeneration !== this.operationGeneration) return;
+        helloStarted = true;
+        if (relayNegotiationTimeout) clearTimeout(relayNegotiationTimeout);
+        relayNegotiationTimeout = null;
+        void this.sendHelloForSocket(
+          socket,
+          () => !attemptSettled && !cancelled && operationGeneration === this.operationGeneration,
+          environment,
+          preparedAuth,
+          connectionAttempt,
+        ).catch((error) => {
+          if (attemptSettled || cancelled) return;
+          failAttempt(error instanceof Error ? error : new Error(String(error)), "Hello preparation failed");
+        });
+      };
+
+      const handleDecoded = (envelope: SyncEnvelope): void | Promise<void> => {
+        if (won) {
+          return this.handleDecodedEnvelope(envelope, socket, liveGeneration, {});
+        }
+        if (attemptSettled || cancelled || operationGeneration !== this.operationGeneration) return;
+        if (envelope.type === "envelope_chunk") {
+          const chunk = parseEnvelopeChunkPayload(envelope.payload);
+          if (!chunk) throw new Error("Invalid envelope_chunk payload.");
+          const reassembled = localChunks.add(chunk);
+          if (!reassembled) return;
+          const nested = decodeEnvelopeTextSyncOrAsync(reassembled);
+          if (isPromiseLike(nested)) {
+            return nested.then((inner) => {
+              if (inner.type === "envelope_chunk") {
+                throw new Error("Nested envelope_chunk frames are not allowed.");
+              }
+              return handleDecoded(inner);
+            });
+          }
+          if (nested.type === "envelope_chunk") {
+            throw new Error("Nested envelope_chunk frames are not allowed.");
+          }
+          return handleDecoded(nested);
+        }
+        if (envelope.type === "hello_ok") {
+          const payload = envelope.payload as SyncHelloOkPayload;
+          if (payload.brain?.deviceId?.trim() !== environment.hostDeviceId) {
+            failAttempt(new Error("Connected machine identity did not match the stored pairing."), "Identity mismatch");
+            return;
+          }
+          const compatibilityError = this.requireInvalidationOnlyV1(payload);
+          if (compatibilityError) {
+            failAttempt(compatibilityError, `Incompatible ${BRAND.NAME} host`);
+            return;
+          }
+          clearDeadlines();
+          localChunks.reset();
+          this.lastInboundAtMs = Date.now();
+          const accepted = callbacks.onWin(socket, payload, (generation) => {
+            won = true;
+            attemptSettled = true;
+            liveGeneration = generation;
+          });
+          if (!accepted) {
+            closeSocketQuietly("Connection attempt superseded");
+            return;
+          }
+          if (!this.isCurrentSocket(socket, liveGeneration)) return;
+          this.routeEnvelope(envelope, socket, liveGeneration);
+          if (!this.isCurrentSocket(socket, liveGeneration)) return;
+          if (this.isConnected()) {
+            this.beginRelayAuthorizationRefreshIfDue(liveGeneration);
+          }
+          return;
+        }
+        if (envelope.type === "hello_error") {
+          const payload = envelope.payload as SyncHelloErrorPayload;
+          if (payload.code === "connection_attempt_superseded") {
+            failAttempt(new Error(payload.message || "Connection attempt superseded."));
+            return;
+          }
+          const error = this.handleAuthFailure(environment, payload);
+          failAttempt(error);
+          if (error.code === "attributed_auth_failed") {
+            this.emit("pairingRejected", {
+              envId: environment.envId,
+              hostDeviceId: environment.hostDeviceId,
+            });
+          }
+        }
+      };
+
+      const enqueueAsyncDecode = (rawData: unknown) => {
+        inboundPending += 1;
+        inboundMessages = inboundMessages
+          .then(() => {
+            if (won ? !this.isCurrentSocket(socket, liveGeneration) : (attemptSettled || cancelled)) return;
+            const decoded = decodeEnvelopeTextSyncOrAsync(dataToText(rawData));
+            if (isPromiseLike(decoded)) {
+              return decoded.then((env) => handleDecoded(env));
+            }
+            return handleDecoded(decoded);
+          })
+          .catch((error) => {
+            if (won) return;
+            if (!attemptSettled && !cancelled) {
+              failAttempt(error instanceof Error ? error : new Error(String(error)));
+            }
+          })
+          .finally(() => {
+            inboundPending -= 1;
+          });
+      };
+
+      socket.onopen = () => {
+        if (attemptSettled || cancelled || operationGeneration !== this.operationGeneration) return;
+        clearTimeout(openTimeout);
+        helloTimeout = setTimeout(() => {
+          failAttempt(markExpected(new Error(`Timed out authenticating with ${endpoint}.`), "network"), "Authenticated hello timeout");
+        }, this.authenticatedHelloTimeoutMs);
+        if (!useRelayReadyV2) {
+          startHello();
+          return;
+        }
+        relayNegotiationTimeout = setTimeout(() => {
+          relayNegotiationTimeout = null;
+          failAttempt(new RelayReadyNegotiationTimeoutError(), "Relay readiness negotiation timeout");
+        }, RELAY_READY_NEGOTIATION_WINDOW_MS);
+      };
+
+      socket.onmessage = (event) => {
+        if (won) {
+          if (!this.isCurrentSocket(socket, liveGeneration)) return;
+        } else {
+          if (attemptSettled || cancelled || operationGeneration !== this.operationGeneration) return;
+          if (throughRelay && !helloStarted) {
+            const transport = relayTransportFrame(event.data);
+            if (transport) {
+              if (relayNegotiationTimeout) clearTimeout(relayNegotiationTimeout);
+              relayNegotiationTimeout = null;
+              if (transport.t === "accepted") {
+                relayAccepted = true;
+              } else if (relayAccepted) {
+                startHello();
+              }
+              return;
+            }
+          }
+        }
+        if (inboundPending > 0) {
+          enqueueAsyncDecode(event.data);
+          return;
+        }
+        try {
+          const decoded = decodeEnvelopeTextSyncOrAsync(dataToText(event.data));
+          if (isPromiseLike(decoded)) {
+            inboundPending += 1;
+            inboundMessages = inboundMessages
+              .then(() => decoded.then((env) => handleDecoded(env)))
+              .catch((error) => {
+                if (won) return;
+                if (!attemptSettled && !cancelled) {
+                  failAttempt(error instanceof Error ? error : new Error(String(error)));
+                }
+              })
+              .finally(() => {
+                inboundPending -= 1;
+              });
+            return;
+          }
+          const result = handleDecoded(decoded);
+          if (result && isPromiseLike(result)) {
+            inboundPending += 1;
+            inboundMessages = inboundMessages
+              .then(() => result)
+              .catch((error) => {
+                if (won) return;
+                if (!attemptSettled && !cancelled) {
+                  failAttempt(error instanceof Error ? error : new Error(String(error)));
+                }
+              })
+              .finally(() => {
+                inboundPending -= 1;
+              });
+          }
+        } catch (error) {
+          if (!won && !attemptSettled && !cancelled) {
+            failAttempt(error instanceof Error ? error : new Error(String(error)));
+          }
+        }
+      };
+
+      socket.onerror = () => {
+        if (won) return;
+        if (attemptSettled || cancelled) return;
+        failAttempt(new Error(`WebSocket failed for ${endpoint}.`));
+      };
+
+      socket.onclose = (event) => {
+        if (won) {
+          if (!this.isCurrentSocket(socket, liveGeneration)) return;
+          this.handleClose(event, false, socket, liveGeneration);
+          return;
+        }
+        if (attemptSettled || cancelled) return;
+        failAttempt(this.errorForClose(event));
+      };
+    };
+
+    runAttempt(throughRelay);
+    return {
+      cancel: (reason: string) => {
+        cancelled = true;
+        currentCancel?.(reason);
+      },
+    };
+  }
+
   private async connectEndpoint(
     environment: WebClientEnvironmentRecord,
     candidate: BrowserDialCandidate,
     correlationId: string,
     openTimeoutMs: number,
+    connectionAttempt: NonNullable<SyncPeerMetadata["connectionAttempt"]>,
   ): Promise<void> {
     const throughRelay = browserEndpointRequiresRelayAccess(candidate);
     try {
-      await this.connectEndpointAttempt(environment, candidate, throughRelay, correlationId, openTimeoutMs);
+      await this.connectEndpointAttempt(environment, candidate, throughRelay, correlationId, openTimeoutMs, connectionAttempt);
     } catch (error) {
       if (!throughRelay || !(error instanceof RelayReadyNegotiationTimeoutError)) throw error;
-      await this.connectEndpointAttempt(environment, candidate, false, correlationId, openTimeoutMs);
+      await this.connectEndpointAttempt(environment, candidate, false, correlationId, openTimeoutMs, connectionAttempt);
     }
   }
 
@@ -565,8 +1075,10 @@ export class SyncConnection {
     useRelayReadyV2: boolean,
     correlationId: string,
     openTimeoutMs: number,
+    connectionAttempt: NonNullable<SyncPeerMetadata["connectionAttempt"]>,
   ): Promise<void> {
     const generation = ++this.connectionGeneration;
+    this.outboundSendPending = 0;
     const endpoint = candidate.url;
     const throughRelay = browserEndpointRequiresRelayAccess(candidate);
     const preparedAuth = this.preparePairedHelloAuth(
@@ -594,6 +1106,7 @@ export class SyncConnection {
       let helloStarted = false;
       let relayAccepted = false;
       let inboundMessages = Promise.resolve();
+      let inboundPending = 0;
       let cancelAttempt: () => void = () => {};
       const clearDeadlines = () => {
         clearTimeout(openTimeout);
@@ -605,7 +1118,7 @@ export class SyncConnection {
         helloStarted = true;
         if (relayNegotiationTimeout) clearTimeout(relayNegotiationTimeout);
         relayNegotiationTimeout = null;
-        void this.sendHello(socket, generation, environment, preparedAuth).catch((error) => {
+        void this.sendHello(socket, generation, environment, preparedAuth, connectionAttempt).catch((error) => {
           if (!this.isCurrentSocket(socket, generation)) return;
           fail(error instanceof Error ? error : new Error(String(error)), "Hello preparation failed");
         });
@@ -631,6 +1144,60 @@ export class SyncConnection {
         fail(markExpected(new Error(`Timed out opening ${endpoint}.`), "network"), "Transport open timeout");
       }, openTimeoutMs);
 
+      const callbacks = {
+        onHelloOk: (payload: SyncHelloOkPayload) => {
+          if (settled || !this.isCurrentSocket(socket, generation)) return;
+          if (payload.brain?.deviceId?.trim() !== environment.hostDeviceId) {
+            fail(new Error("Connected machine identity did not match the stored pairing."));
+            return;
+          }
+          const compatibilityError = this.requireInvalidationOnlyV1(payload);
+          if (compatibilityError) {
+            fail(compatibilityError, `Incompatible ${BRAND.NAME} host`);
+            return;
+          }
+          if (!this.finishConnected(socket, environment, endpoint, payload, generation)) {
+            fail(new StaleSocketAttemptError(), "Connection attempt superseded");
+            return;
+          }
+          settled = true;
+          clearDeadlines();
+          if (this.pendingAttemptCancel === cancelAttempt) this.pendingAttemptCancel = null;
+          resolve();
+        },
+        onHelloError: (payload: SyncHelloErrorPayload) => {
+          if (settled || !this.isCurrentSocket(socket, generation)) return;
+          const error = this.handleAuthFailure(environment, payload);
+          fail(error);
+          if (error.code === "attributed_auth_failed") {
+            this.emit("pairingRejected", {
+              envId: environment.envId,
+              hostDeviceId: environment.hostDeviceId,
+            });
+          }
+        },
+      };
+
+      const enqueueAsyncInbound = (rawData: unknown) => {
+        inboundPending += 1;
+        inboundMessages = inboundMessages
+          .then(() => {
+            if (!this.isCurrentSocket(socket, generation)) return;
+            const decoded = decodeEnvelopeTextSyncOrAsync(dataToText(rawData));
+            if (isPromiseLike(decoded)) {
+              return decoded.then((env) => this.handleDecodedEnvelope(env, socket, generation, callbacks));
+            }
+            return this.handleDecodedEnvelope(decoded, socket, generation, callbacks);
+          })
+          .catch((error) => {
+            if (!this.isCurrentSocket(socket, generation)) return;
+            fail(error instanceof Error ? error : new Error(String(error)));
+          })
+          .finally(() => {
+            inboundPending -= 1;
+          });
+      };
+
       socket.onopen = () => {
         if (settled || !this.isCurrentSocket(socket, generation)) return;
         clearTimeout(openTimeout);
@@ -653,58 +1220,57 @@ export class SyncConnection {
       };
       socket.onmessage = (event) => {
         if (!this.isCurrentSocket(socket, generation)) return;
-        const transport = throughRelay ? relayTransportFrame(event.data) : null;
-        if (transport) {
-          if (relayNegotiationTimeout) clearTimeout(relayNegotiationTimeout);
-          relayNegotiationTimeout = null;
-          if (transport.t === "accepted") {
-            relayAccepted = true;
-          } else if (relayAccepted) {
-            startHello();
+        if (throughRelay && !helloStarted) {
+          const transport = relayTransportFrame(event.data);
+          if (transport) {
+            if (relayNegotiationTimeout) clearTimeout(relayNegotiationTimeout);
+            relayNegotiationTimeout = null;
+            if (transport.t === "accepted") {
+              relayAccepted = true;
+            } else if (relayAccepted) {
+              startHello();
+            }
+            // accepted means this Worker enforces readiness. Keep waiting for
+            // final ready within the existing overall authenticated-hello budget.
+            return;
           }
-          // accepted means this Worker enforces readiness. Keep waiting for
-          // final ready within the existing overall authenticated-hello budget.
+        }
+        if (inboundPending > 0) {
+          enqueueAsyncInbound(event.data);
           return;
         }
-        inboundMessages = inboundMessages.then(() => {
-          if (!this.isCurrentSocket(socket, generation)) return;
-          return this.handleMessage(asMessageEvent(event.data), socket, generation, {
-            onHelloOk: (payload) => {
-              if (settled || !this.isCurrentSocket(socket, generation)) return;
-              if (payload.brain?.deviceId?.trim() !== environment.hostDeviceId) {
-                fail(new Error("Connected machine identity did not match the stored pairing."));
-                return;
-              }
-              const compatibilityError = this.requireInvalidationOnlyV1(payload);
-              if (compatibilityError) {
-                fail(compatibilityError, `Incompatible ${BRAND.NAME} host`);
-                return;
-              }
-              if (!this.finishConnected(socket, environment, endpoint, payload, generation)) {
-                fail(new StaleSocketAttemptError(), "Connection attempt superseded");
-                return;
-              }
-              settled = true;
-              clearDeadlines();
-              if (this.pendingAttemptCancel === cancelAttempt) this.pendingAttemptCancel = null;
-              resolve();
-            },
-            onHelloError: (payload) => {
-              if (settled || !this.isCurrentSocket(socket, generation)) return;
-              const error = this.handleAuthFailure(environment, payload);
-              fail(error);
-              if (error.code === "attributed_auth_failed") {
-                this.emit("pairingRejected", {
-                  envId: environment.envId,
-                  hostDeviceId: environment.hostDeviceId,
-                });
-              }
-            },
-          });
-        }).catch((error) => {
+        try {
+          const decoded = decodeEnvelopeTextSyncOrAsync(dataToText(event.data));
+          if (isPromiseLike(decoded)) {
+            inboundPending += 1;
+            inboundMessages = inboundMessages
+              .then(() => decoded.then((env) => this.handleDecodedEnvelope(env, socket, generation, callbacks)))
+              .catch((error) => {
+                if (!this.isCurrentSocket(socket, generation)) return;
+                fail(error instanceof Error ? error : new Error(String(error)));
+              })
+              .finally(() => {
+                inboundPending -= 1;
+              });
+            return;
+          }
+          const result = this.handleDecodedEnvelope(decoded, socket, generation, callbacks);
+          if (result && isPromiseLike(result)) {
+            inboundPending += 1;
+            inboundMessages = inboundMessages
+              .then(() => result)
+              .catch((error) => {
+                if (!this.isCurrentSocket(socket, generation)) return;
+                fail(error instanceof Error ? error : new Error(String(error)));
+              })
+              .finally(() => {
+                inboundPending -= 1;
+              });
+          }
+        } catch (error) {
           if (!this.isCurrentSocket(socket, generation)) return;
           fail(error instanceof Error ? error : new Error(String(error)));
-        });
+        }
       };
       socket.onerror = () => {
         if (!this.isCurrentSocket(socket, generation)) return;
@@ -744,6 +1310,7 @@ export class SyncConnection {
     correlationId: string,
   ): Promise<{ environment: WebClientEnvironmentRecord; helloOk: SyncHelloOkPayload; endpoint: string }> {
     const generation = ++this.connectionGeneration;
+    this.outboundSendPending = 0;
     const endpoint = candidate.url;
     const throughRelay = browserEndpointRequiresRelayAccess(candidate);
     const relayEndpoint = throughRelay
@@ -763,6 +1330,7 @@ export class SyncConnection {
       let helloStarted = false;
       let relayAccepted = false;
       let inboundMessages = Promise.resolve();
+      let inboundPending = 0;
       let cancelAttempt: () => void = () => {};
       const clearDeadlines = () => {
         clearTimeout(openTimeout);
@@ -843,74 +1411,127 @@ export class SyncConnection {
           fail(new RelayReadyNegotiationTimeoutError(), "Relay readiness negotiation timeout");
         }, RELAY_READY_NEGOTIATION_WINDOW_MS);
       };
+      const accountCallbacks = {
+        onHelloOk: (payload: SyncHelloOkPayload) => {
+          if (settled || !this.isCurrentSocket(socket, generation)) return;
+          const hostDeviceId = payload.brain?.deviceId?.trim();
+          const pairing = resolveAccountHelloPairing({
+            accountPairing: payload.accountPairing,
+            existingPairing: args.existingPairing,
+            expectedDeviceId: args.peer.deviceId,
+          });
+          if (
+            hostDeviceId !== args.expectedHostDeviceId
+            || !pairing
+          ) {
+            fail(new Error("Account machine identity did not match the verified directory record."));
+            return;
+          }
+          const compatibilityError = this.requireInvalidationOnlyV1(payload);
+          if (compatibilityError) {
+            fail(compatibilityError, `Incompatible ${BRAND.NAME} host`);
+            return;
+          }
+          let environment: WebClientEnvironmentRecord;
+          try {
+            environment = args.buildEnvironment(payload, endpoint, pairing);
+          } catch (error) {
+            fail(error instanceof Error ? error : new Error(String(error)));
+            return;
+          }
+          if (!this.finishConnected(socket, environment, endpoint, payload, generation)) {
+            fail(new StaleSocketAttemptError(), "Connection attempt superseded");
+            return;
+          }
+          settled = true;
+          clearDeadlines();
+          if (this.pendingAttemptCancel === cancelAttempt) this.pendingAttemptCancel = null;
+          this.shouldReconnect = true;
+          resolve({ environment, helloOk: payload, endpoint });
+        },
+        onHelloError: (payload: SyncHelloErrorPayload) => {
+          if (settled || !this.isCurrentSocket(socket, generation)) return;
+          fail(payload.code === "protocol_version_mismatch"
+            ? new SyncConnectionError(
+                protocolVersionMismatchMessage(payload),
+                payload.code,
+                payload,
+              )
+            : new Error(payload.message || "Account authentication was rejected."));
+        },
+      };
+
+      const enqueueAsyncInbound = (rawData: unknown) => {
+        inboundPending += 1;
+        inboundMessages = inboundMessages
+          .then(() => {
+            if (!this.isCurrentSocket(socket, generation)) return;
+            const decoded = decodeEnvelopeTextSyncOrAsync(dataToText(rawData));
+            if (isPromiseLike(decoded)) {
+              return decoded.then((env) => this.handleDecodedEnvelope(env, socket, generation, accountCallbacks));
+            }
+            return this.handleDecodedEnvelope(decoded, socket, generation, accountCallbacks);
+          })
+          .catch((error) => {
+            if (!this.isCurrentSocket(socket, generation)) return;
+            fail(error instanceof Error ? error : new Error(String(error)));
+          })
+          .finally(() => {
+            inboundPending -= 1;
+          });
+      };
+
       socket.onmessage = (event) => {
         if (!this.isCurrentSocket(socket, generation)) return;
-        const transport = throughRelay ? relayTransportFrame(event.data) : null;
-        if (transport) {
-          if (relayNegotiationTimeout) clearTimeout(relayNegotiationTimeout);
-          relayNegotiationTimeout = null;
-          if (transport.t === "accepted") {
-            relayAccepted = true;
-          } else if (relayAccepted) {
-            startHello();
+        if (throughRelay && !helloStarted) {
+          const transport = relayTransportFrame(event.data);
+          if (transport) {
+            if (relayNegotiationTimeout) clearTimeout(relayNegotiationTimeout);
+            relayNegotiationTimeout = null;
+            if (transport.t === "accepted") {
+              relayAccepted = true;
+            } else if (relayAccepted) {
+              startHello();
+            }
+            return;
           }
+        }
+        if (inboundPending > 0) {
+          enqueueAsyncInbound(event.data);
           return;
         }
-        inboundMessages = inboundMessages.then(() => {
-          if (!this.isCurrentSocket(socket, generation)) return;
-          return this.handleMessage(asMessageEvent(event.data), socket, generation, {
-            onHelloOk: (payload) => {
-              if (settled || !this.isCurrentSocket(socket, generation)) return;
-              const hostDeviceId = payload.brain?.deviceId?.trim();
-              const pairing = resolveAccountHelloPairing({
-                accountPairing: payload.accountPairing,
-                existingPairing: args.existingPairing,
-                expectedDeviceId: args.peer.deviceId,
-              });
-              if (
-                hostDeviceId !== args.expectedHostDeviceId
-                || !pairing
-              ) {
-                fail(new Error("Account machine identity did not match the verified directory record."));
-                return;
-              }
-              const compatibilityError = this.requireInvalidationOnlyV1(payload);
-              if (compatibilityError) {
-                fail(compatibilityError, `Incompatible ${BRAND.NAME} host`);
-                return;
-              }
-              let environment: WebClientEnvironmentRecord;
-              try {
-                environment = args.buildEnvironment(payload, endpoint, pairing);
-              } catch (error) {
+        try {
+          const decoded = decodeEnvelopeTextSyncOrAsync(dataToText(event.data));
+          if (isPromiseLike(decoded)) {
+            inboundPending += 1;
+            inboundMessages = inboundMessages
+              .then(() => decoded.then((env) => this.handleDecodedEnvelope(env, socket, generation, accountCallbacks)))
+              .catch((error) => {
+                if (!this.isCurrentSocket(socket, generation)) return;
                 fail(error instanceof Error ? error : new Error(String(error)));
-                return;
-              }
-              if (!this.finishConnected(socket, environment, endpoint, payload, generation)) {
-                fail(new StaleSocketAttemptError(), "Connection attempt superseded");
-                return;
-              }
-              settled = true;
-              clearDeadlines();
-              if (this.pendingAttemptCancel === cancelAttempt) this.pendingAttemptCancel = null;
-              this.shouldReconnect = true;
-              resolve({ environment, helloOk: payload, endpoint });
-            },
-            onHelloError: (payload) => {
-              if (settled || !this.isCurrentSocket(socket, generation)) return;
-              fail(payload.code === "protocol_version_mismatch"
-                ? new SyncConnectionError(
-                    protocolVersionMismatchMessage(payload),
-                    payload.code,
-                    payload,
-                  )
-                : new Error(payload.message || "Account authentication was rejected."));
-            },
-          });
-        }).catch((error) => {
+              })
+              .finally(() => {
+                inboundPending -= 1;
+              });
+            return;
+          }
+          const result = this.handleDecodedEnvelope(decoded, socket, generation, accountCallbacks);
+          if (result && isPromiseLike(result)) {
+            inboundPending += 1;
+            inboundMessages = inboundMessages
+              .then(() => result)
+              .catch((error) => {
+                if (!this.isCurrentSocket(socket, generation)) return;
+                fail(error instanceof Error ? error : new Error(String(error)));
+              })
+              .finally(() => {
+                inboundPending -= 1;
+              });
+          }
+        } catch (error) {
           if (!this.isCurrentSocket(socket, generation)) return;
           fail(error instanceof Error ? error : new Error(String(error)));
-        });
+        }
       };
       socket.onerror = () => {
         if (!this.isCurrentSocket(socket, generation)) return;
@@ -951,9 +1572,26 @@ export class SyncConnection {
     generation: number,
     environment: WebClientEnvironmentRecord,
     preparedAuth: PreparedPairedHelloAuth,
+    connectionAttempt: NonNullable<SyncPeerMetadata["connectionAttempt"]>,
+  ): Promise<void> {
+    await this.sendHelloForSocket(
+      socket,
+      () => this.isCurrentSocket(socket, generation),
+      environment,
+      preparedAuth,
+      connectionAttempt,
+    );
+  }
+
+  private async sendHelloForSocket(
+    socket: WebSocketLike,
+    isStillActive: () => boolean,
+    environment: WebClientEnvironmentRecord,
+    preparedAuth: PreparedPairedHelloAuth,
+    connectionAttempt: NonNullable<SyncPeerMetadata["connectionAttempt"]>,
   ): Promise<void> {
     const { dpop, relayAccountToken } = await preparedAuth;
-    if (!this.isCurrentSocket(socket, generation) || socket.readyState !== SOCKET_OPEN) return;
+    if (!isStillActive() || socket.readyState !== SOCKET_OPEN) return;
     const payload: SyncHelloPayload = {
       peer: {
         deviceId: environment.localDeviceId,
@@ -962,6 +1600,7 @@ export class SyncConnection {
         deviceType: "browser" as SyncPeerMetadata["deviceType"],
         siteId: environment.siteId,
         dbVersion: 0,
+        connectionAttempt,
         capabilities: [
           SYNC_RELAY_REAUTHORIZE_V1_CAPABILITY,
           SYNC_INVALIDATION_ONLY_V1_CAPABILITY,
@@ -988,29 +1627,55 @@ export class SyncConnection {
     return token;
   }
 
-  private async handleMessage(
-    event: MessageEvent<string>,
+  private handleDecodedEnvelope(
+    envelope: SyncEnvelope,
     socket: WebSocketLike,
     generation: number,
     callbacks: {
       onHelloOk?: (payload: SyncHelloOkPayload) => void;
       onHelloError?: (payload: SyncHelloErrorPayload) => void;
     } = {},
-  ): Promise<void> {
-    let envelope = await decodeEnvelopeText(event.data);
+  ): void | Promise<void> {
     if (!this.isCurrentSocket(socket, generation)) return;
-    this.setStatus({ lastSeenAt: nowIso() });
+    // Update inbound liveness timestamp without emitting `statusChanged` on
+    // every frame (otherwise streaming frames trigger full-app React re-renders
+    // and federated snapshot rebuilds at 60-200 Hz). `getStatus()` derives
+    // `lastSeenAt` lazily from `lastInboundAtMs`.
+    this.lastInboundAtMs = Date.now();
     if (envelope.type === "envelope_chunk") {
       const chunk = parseEnvelopeChunkPayload(envelope.payload);
       if (!chunk) throw new Error("Invalid envelope_chunk payload.");
       const reassembled = this.envelopeChunks.add(chunk);
       if (!reassembled) return;
-      envelope = await decodeEnvelopeText(reassembled);
-      if (envelope.type === "envelope_chunk") {
+      const nested = decodeEnvelopeTextSyncOrAsync(reassembled);
+      if (isPromiseLike(nested)) {
+        return nested.then((inner) => {
+          if (inner.type === "envelope_chunk") {
+            throw new Error("Nested envelope_chunk frames are not allowed.");
+          }
+          if (!this.isCurrentSocket(socket, generation)) return;
+          this.dispatchDecodedEnvelope(inner, socket, generation, callbacks);
+        });
+      }
+      if (nested.type === "envelope_chunk") {
         throw new Error("Nested envelope_chunk frames are not allowed.");
       }
       if (!this.isCurrentSocket(socket, generation)) return;
+      this.dispatchDecodedEnvelope(nested, socket, generation, callbacks);
+      return;
     }
+    this.dispatchDecodedEnvelope(envelope, socket, generation, callbacks);
+  }
+
+  private dispatchDecodedEnvelope(
+    envelope: SyncEnvelope,
+    socket: WebSocketLike,
+    generation: number,
+    callbacks: {
+      onHelloOk?: (payload: SyncHelloOkPayload) => void;
+      onHelloError?: (payload: SyncHelloErrorPayload) => void;
+    },
+  ): void {
     if (envelope.type === "hello_ok") {
       callbacks.onHelloOk?.(envelope.payload as SyncHelloOkPayload);
     } else if (envelope.type === "hello_error") {
@@ -1020,7 +1685,7 @@ export class SyncConnection {
     this.routeEnvelope(envelope, socket, generation);
     if (!this.isCurrentSocket(socket, generation)) return;
     if (this.isConnected()) {
-      this.scheduleHeartbeatFallback();
+      if (!this.heartbeatTimer) this.scheduleHeartbeatFallback();
       this.beginRelayAuthorizationRefreshIfDue(generation);
     }
   }
@@ -1431,14 +2096,32 @@ export class SyncConnection {
       5_000,
       Math.floor(intervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS),
     );
-    this.scheduleHeartbeatFallback();
+    if (this.heartbeatTimer) {
+      clearTimeout(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    this.scheduleHeartbeatFallback(this.heartbeatIntervalMs * 2);
   }
 
-  private scheduleHeartbeatFallback(): void {
+  /**
+   * Single periodic fallback timer: instead of tearing down and reallocating a
+   * `setTimeout` on every inbound frame, compare `Date.now() - lastInboundAtMs`
+   * when the timer fires and reschedule only for the remaining delta if traffic
+   * arrived in the meantime.
+   */
+  private scheduleHeartbeatFallback(delayMs = this.heartbeatIntervalMs * 2): void {
     if (this.heartbeatTimer) clearTimeout(this.heartbeatTimer);
     this.heartbeatTimer = setTimeout(() => {
       this.heartbeatTimer = null;
       if (!this.isConnected()) return;
+      const fallbackIntervalMs = this.heartbeatIntervalMs * 2;
+      const elapsedMs = this.lastInboundAtMs !== null
+        ? Date.now() - this.lastInboundAtMs
+        : fallbackIntervalMs;
+      if (elapsedMs < fallbackIntervalMs) {
+        this.scheduleHeartbeatFallback(Math.max(1, fallbackIntervalMs - elapsedMs));
+        return;
+      }
       this.send({
         type: "heartbeat",
         payload: {
@@ -1447,8 +2130,8 @@ export class SyncConnection {
           dbVersion: 0,
         } satisfies SyncHeartbeatPayload,
       });
-      this.scheduleHeartbeatFallback();
-    }, this.heartbeatIntervalMs * 2);
+      this.scheduleHeartbeatFallback(fallbackIntervalMs);
+    }, delayMs);
   }
 
   private startInboundStaleWatchdog(): void {
@@ -1460,7 +2143,8 @@ export class SyncConnection {
 
   private closeIfInboundStale(bypassBackoff: boolean): boolean {
     if (!this.isConnected() || !visible(this.documentRef)) return false;
-    const lastSeenAtMs = this.status.lastSeenAt ? Date.parse(this.status.lastSeenAt) : Number.NaN;
+    const lastSeenAtMs = this.lastInboundAtMs
+      ?? (this.status.lastSeenAt ? Date.parse(this.status.lastSeenAt) : Number.NaN);
     if (!Number.isFinite(lastSeenAtMs) || Date.now() - lastSeenAtMs < INBOUND_STALE_MS) return false;
     const socket = this.ws;
     if (!socket) return false;
@@ -1530,6 +2214,8 @@ export class SyncConnection {
     if (!socket || !this.isCurrentSocket(socket, generation)) return;
     const terminalError = this.relayAuthorizationTerminalError;
     const closeGeneration = ++this.connectionGeneration;
+    this.outboundSendPending = 0;
+    this.snapshotLastInboundIntoStatus();
     this.stopTimers();
     this.envelopeChunks.reset();
     this.ws = null;
@@ -1608,6 +2294,8 @@ export class SyncConnection {
 
   private cleanupSocket(): void {
     this.connectionGeneration += 1;
+    this.outboundSendPending = 0;
+    this.snapshotLastInboundIntoStatus();
     this.stopTimers();
     this.envelopeChunks.reset();
     if (this.ws) {

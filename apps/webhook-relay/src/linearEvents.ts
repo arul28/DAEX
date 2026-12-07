@@ -38,6 +38,7 @@ type LinearEventRow = {
 
 type LinearOrganizationRow = {
   webhook_secret: string;
+  account_id?: string | null;
 };
 
 const MAX_LINEAR_WEBHOOK_BODY_BYTES = 1024 * 1024;
@@ -259,7 +260,7 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
   const organizationId = readString(payload, "organizationId");
   if (!organizationId) return json({ ok: false, error: "organizationId is required" }, { status: 400 });
   const organization = await env.DB
-    .prepare("select webhook_secret from linear_organizations where org_id = ? limit 1")
+    .prepare("select webhook_secret, account_id from linear_organizations where org_id = ? limit 1")
     .bind(organizationId)
     .first<LinearOrganizationRow>();
 
@@ -324,12 +325,6 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
     .first<{ event_id: string }>();
   if (existing) return json({ ok: true, duplicate: true, eventId });
 
-  const accountMapping = organization
-    ? await env.DB
-      .prepare("select account_id from linear_organizations where org_id = ? limit 1")
-      .bind(organizationId)
-      .first<AccountMappingRow>()
-    : null;
   const receivedAt = new Date().toISOString();
 
   // Agent sessions belong to the person who started them, not to whichever
@@ -339,7 +334,7 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
     : null;
   const storedAccountId = agentRoute
     ? (agentRoute.routed ? agentRoute.accountId : null)
-    : accountMapping?.account_id ?? null;
+    : organization?.account_id ?? null;
   await env.DB
     .prepare(`
       insert or ignore into linear_events(org_id, event_id, event_type, action, received_at, body, account_id, routed_account_id)
@@ -418,29 +413,35 @@ async function authorizeLinearEventsRead(
   organizationId: string,
   allowAgentMembers: boolean,
 ): Promise<LinearEventsReadAuthorization> {
-  const auth = await verifyLinearViewerOrganization(request, env);
-  let legacyError: Response | null = null;
-  if (!auth.authorized) {
-    legacyError = auth.response;
-  } else if (auth.organizationId !== organizationId) {
-    legacyError = json({ ok: false, error: "forbidden" }, { status: 403 });
-  } else {
-    // Membership alone must not expose the org-wide backlog: app-delivered
-    // events can include private-team payloads a plain member cannot see in
-    // Linear. Reads require the same webhook authority as registration.
-    const authority = await verifyLinearWebhookAuthority(request, env);
-    if (!authority.authorized) legacyError = authority.response;
-  }
-  if (!legacyError) return { authorized: true, accountId: null, routedOnly: false };
-
+  // Signed-in ADE clients already have a verified account identity mapped to
+  // the organization (or registered as a Linear agent member). Check that
+  // first (mirroring `authorizeRepoEventRead`) to avoid redundant RS256
+  // verification and 2 external Linear GraphQL calls on every poll/subscribe.
   const accountId = await authenticateAccount(request, env);
-  if (accountId && await linearOrganizationAccountMatches(env, organizationId, accountId)) {
-    return { authorized: true, accountId, routedOnly: false };
+  if (accountId) {
+    if (await linearOrganizationAccountMatches(env, organizationId, accountId)) {
+      return { authorized: true, accountId, routedOnly: false };
+    }
+    if (allowAgentMembers && await linearAgentMemberAccountMatches(env, organizationId, accountId)) {
+      return { authorized: true, accountId, routedOnly: true };
+    }
   }
-  if (accountId && allowAgentMembers && await linearAgentMemberAccountMatches(env, organizationId, accountId)) {
-    return { authorized: true, accountId, routedOnly: true };
+
+  const auth = await verifyLinearViewerOrganization(request, env);
+  if (!auth.authorized) {
+    return { authorized: false, response: auth.response };
   }
-  return { authorized: false, response: legacyError };
+  if (auth.organizationId !== organizationId) {
+    return { authorized: false, response: json({ ok: false, error: "forbidden" }, { status: 403 }) };
+  }
+  // Membership alone must not expose the org-wide backlog: app-delivered
+  // events can include private-team payloads a plain member cannot see in
+  // Linear. Reads require the same webhook authority as registration.
+  const authority = await verifyLinearWebhookAuthority(request, env);
+  if (!authority.authorized) {
+    return { authorized: false, response: authority.response };
+  }
+  return { authorized: true, accountId: null, routedOnly: false };
 }
 
 export async function handleListLinearEvents(

@@ -10166,9 +10166,10 @@ final class SyncService: ObservableObject {
       // installs its own winner.
       teardownSocket(closeCode: .goingAway)
       socket = winner.task
-      if syncIsFullWebSocketRoute(route.endpoint.address) {
-        relayTransportNegotiations[winner.task.taskIdentifier] = SyncRelayReadyNegotiation(budget: connectAttemptBudget)
-      }
+      // `winner.task` already finished relay readiness + `hello_ok` inside the
+      // adoption race, so do not re-register a `relayTransportNegotiations`
+      // entry that would otherwise trigger `@MainActor` JSON parsing on every
+      // subsequent frame for the life of this session.
       receiveLoop(for: winner.task)
       _ = try await performAuthorizedAccountPairingCommit(
         authorization: authorization,
@@ -22805,9 +22806,9 @@ final class SyncService: ObservableObject {
     let connectedEndpoint = connectedCandidate.scheduled.endpoint
     teardownSocket(closeCode: .goingAway)
     socket = connectedCandidate.task
-    if syncIsFullWebSocketRoute(connectedEndpoint.address) {
-      relayTransportNegotiations[connectedCandidate.task.taskIdentifier] = SyncRelayReadyNegotiation(budget: connectAttemptBudget)
-    }
+    // `connectedCandidate.task` already completed relay readiness + `hello_ok`
+    // inside the connection race; leave `relayTransportNegotiations` empty so
+    // `receiveLoop` does not re-parse every text frame on `@MainActor`.
     receiveLoop(for: connectedCandidate.task)
     connectionHandshakeSeconds = connectedCandidate.handshakeSeconds
     syncConnectLog.info("connect_handshake ms=\(Int(((connectedCandidate.handshakeSeconds ?? -0.001) * 1_000).rounded()), privacy: .public) weak=\(self.chatFirstPageIsReducedForWeakLink, privacy: .public)")
@@ -25891,11 +25892,23 @@ final class SyncService: ObservableObject {
     case "relay_reauthorize_result":
       resolve(requestId: requestId, result: .success(payload))
     case "project_catalog":
-      let catalog = try decode(payload, as: MobileProjectCatalogPayload.self)
+      let catalog = try await decodeHydrationPayloadOffMain(
+        payload,
+        as: MobileProjectCatalogPayload.self,
+        domainLabel: "project catalog",
+        decoder: decoder
+      )
+      guard isCurrentConnectionGeneration(generation) else { return }
       applyRemoteProjectCatalog(catalog)
       resolve(requestId: requestId, result: .success(payload))
     case "project_catalog_chunk":
-      let chunk = try decode(payload, as: MobileProjectCatalogChunkPayload.self)
+      let chunk = try await decodeHydrationPayloadOffMain(
+        payload,
+        as: MobileProjectCatalogChunkPayload.self,
+        domainLabel: "project catalog chunk",
+        decoder: decoder
+      )
+      guard isCurrentConnectionGeneration(generation) else { return }
       applyRemoteProjectCatalogChunk(chunk, requestId: requestId)
     case "project_switch_result", "roster_chats":
       resolve(requestId: requestId, result: .success(payload))
@@ -26981,6 +26994,7 @@ final class SyncService: ObservableObject {
   ) -> Bool {
     let taskIdentifier = task.taskIdentifier
     guard var negotiation = relayTransportNegotiations[taskIdentifier],
+          syncMightBeRelayTransportControl(text),
           let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)),
           let control = syncRelayTransportControl(from: object) else { return false }
     let decision = negotiation.receive(control)
@@ -26997,9 +27011,10 @@ final class SyncService: ObservableObject {
   ) {
     relayTransportNegotiationTimeoutTasks.removeValue(forKey: taskIdentifier)?.cancel()
     relayTransportOverallTimeoutTasks.removeValue(forKey: taskIdentifier)?.cancel()
-    if case .failure = result {
-      relayTransportNegotiations.removeValue(forKey: taskIdentifier)
-    }
+    // Clear negotiation state on both `.success` and `.failure` so a completed
+    // relay handshake never keeps triggering control-frame checks on every
+    // subsequent frame of the session.
+    relayTransportNegotiations.removeValue(forKey: taskIdentifier)
     pendingRelayTransportReady.removeValue(forKey: taskIdentifier)?.resume(with: result)
   }
 
@@ -30873,10 +30888,15 @@ extension SyncService {
     let accountGeneration = accountDataGeneration
     rosterPersistTask = Task { @MainActor [weak self] in
       try? await Task.sleep(nanoseconds: 600_000_000)
-      // An account change purges the roster caches; a save that captured the
-      // old roster must not write it back.
       guard let self, !Task.isCancelled, accountGeneration == self.accountDataGeneration else { return }
-      self.persistRoster(snapshot, cacheKey: cacheKey)
+      // Encode off `@MainActor` so large multi-project rosters never hitch UI scrolling.
+      let encoded = await Task.detached(priority: .utility) {
+        try? JSONEncoder().encode(snapshot)
+      }.value
+      guard !Task.isCancelled,
+            accountGeneration == self.accountDataGeneration,
+            let data = encoded else { return }
+      ADESharedContainer.defaults.set(data, forKey: cacheKey)
     }
   }
 

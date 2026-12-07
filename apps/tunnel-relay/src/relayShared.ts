@@ -63,6 +63,16 @@ export function constantTimeEqual(left: string, right: string): boolean {
   return diff === 0;
 }
 
+export function importHmacKey(secret: string): Promise<CryptoKey> {
+  return crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+}
+
 const HMAC_KEY_CACHE_MAX = 32;
 const hmacKeyCache = new Map<string, Promise<CryptoKey>>();
 
@@ -73,8 +83,7 @@ function cachedHmacKey(secret: string): Promise<CryptoKey> {
     hmacKeyCache.set(secret, cached);
     return cached;
   }
-  const imported = crypto.subtle
-    .importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"])
+  const imported = importHmacKey(secret)
     .catch((error) => {
       if (hmacKeyCache.get(secret) === imported) hmacKeyCache.delete(secret);
       throw error;
@@ -87,9 +96,13 @@ function cachedHmacKey(secret: string): Promise<CryptoKey> {
   return imported;
 }
 
+export async function hmacSha256HexWithKey(key: CryptoKey, message: string): Promise<string> {
+  return toHex(await crypto.subtle.sign("HMAC", key, encoder.encode(message)));
+}
+
 export async function hmacSha256Hex(secret: string, message: string): Promise<string> {
   const key = await cachedHmacKey(secret);
-  return toHex(await crypto.subtle.sign("HMAC", key, encoder.encode(message)));
+  return hmacSha256HexWithKey(key, message);
 }
 
 /**
@@ -131,10 +144,11 @@ export async function verifySignedQuery(args: {
   base: string;
   timestamp: string;
   signature: string;
+  hmacKey?: CryptoKey;
   nowSeconds?: number;
   skewSeconds?: number;
 }): Promise<SignedQueryResult> {
-  const { secret, base, timestamp, signature } = args;
+  const { secret, base, timestamp, signature, hmacKey } = args;
   if (!timestamp || !signature) return { ok: false, reason: "missing ts or sig" };
   const timestampSeconds = parseTimestampSeconds(timestamp);
   const nowSeconds = args.nowSeconds ?? Math.floor(Date.now() / 1000);
@@ -142,7 +156,9 @@ export async function verifySignedQuery(args: {
   if (timestampSeconds == null || Math.abs(nowSeconds - timestampSeconds) > skew) {
     return { ok: false, reason: "stale or invalid timestamp" };
   }
-  const expected = await hmacSha256Hex(secret, base);
+  const expected = hmacKey
+    ? await hmacSha256HexWithKey(hmacKey, base)
+    : await hmacSha256Hex(secret, base);
   if (!constantTimeEqual(expected, signature)) return { ok: false, reason: "bad signature" };
   return { ok: true };
 }

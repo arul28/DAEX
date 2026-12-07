@@ -55,9 +55,9 @@ class FakeLinearD1Database {
   }
 
   first<T>(sql: string, values: unknown[]): T | null {
-    if (sql.includes("select webhook_secret from linear_organizations")) {
+    if (sql.includes("select webhook_secret") && sql.includes("from linear_organizations")) {
       const row = this.organizations.find((entry) => entry.org_id === values[0]);
-      return row ? ({ webhook_secret: row.webhook_secret } as T) : null;
+      return row ? ({ webhook_secret: row.webhook_secret, account_id: null } as T) : null;
     }
     if (sql.includes("select event_id from linear_events")) {
       const [organizationId, eventId] = values;

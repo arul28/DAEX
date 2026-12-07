@@ -31,6 +31,38 @@ const LEFT_OFF_KEY = "mcpAccountLeftOff";
 /** Account object storage: machines that left because ADE MCP is off there. */
 const OFF_MEMBERS_KEY = "off";
 
+type CachedMcpAccountState = {
+  members: string[];
+  front: string | null;
+  off: string[];
+};
+
+/**
+ * In-memory cache of the 3 account-membership storage keys scoped to each DO's
+ * `DurableObjectStorage` instance. Cleared automatically on DO eviction or
+ * hibernation, and updated/invalidated on every `PUT`/`POST` write.
+ */
+const mcpAccountStateCache = new WeakMap<DurableObjectStorage, CachedMcpAccountState>();
+
+async function readMcpAccountStorage(storage: DurableObjectStorage): Promise<CachedMcpAccountState> {
+  const stored = await storage.get<string[] | string | null>(["members", "front", OFF_MEMBERS_KEY]);
+  const rawMembers = stored.get("members");
+  const rawOff = stored.get(OFF_MEMBERS_KEY);
+  const state: CachedMcpAccountState = {
+    members: rawMembers === undefined ? [] : [...(rawMembers as string[])],
+    front: (stored.get("front") as string | null | undefined) ?? null,
+    off: rawOff === undefined ? [] : [...(rawOff as string[])],
+  };
+  mcpAccountStateCache.set(storage, state);
+  return state;
+}
+
+async function loadMcpAccountState(storage: DurableObjectStorage): Promise<CachedMcpAccountState> {
+  const cached = mcpAccountStateCache.get(storage);
+  if (cached) return cached;
+  return readMcpAccountStorage(storage);
+}
+
 /**
  * The `mcp-account:<accountKey>` object: the machines (relay keys) serving an
  * account, most recent registration last, and the one that last answered.
@@ -40,11 +72,8 @@ export async function handleMcpAccount(
   request: Request,
   pathname: string,
 ): Promise<Response> {
-  const stored = await storage.get<string[] | string | null>(["members", "front", OFF_MEMBERS_KEY]);
-  const members = (stored.get("members") as string[] | undefined) ?? [];
-  const front = (stored.get("front") as string | null | undefined) ?? null;
-  const off = (stored.get(OFF_MEMBERS_KEY) as string[] | undefined) ?? [];
   if (pathname === MCP_ACCOUNT_PATH && request.method === "GET") {
+    const { members, front, off } = await loadMcpAccountState(storage);
     return jsonResponse(
       { members, front, ...(off.length ? { off } : {}) } satisfies McpAccountState,
       { headers: { "cache-control": "no-store" } },
@@ -62,18 +91,39 @@ export async function handleMcpAccount(
   if (!MACHINE_KEY_PATTERN.test(machineKey)) return new Response("bad machine key", { status: 400 });
 
   if (pathname === MCP_ACCOUNT_FRONT_PATH) {
-    if (!members.includes(machineKey)) return new Response("not a member", { status: 409 });
-    if (front !== machineKey) await storage.put("front", machineKey);
+    const state = await loadMcpAccountState(storage);
+    if (!state.members.includes(machineKey)) return new Response("not a member", { status: 409 });
+    if (state.front !== machineKey) {
+      try {
+        await storage.put("front", machineKey);
+        state.front = machineKey;
+      } catch (error) {
+        mcpAccountStateCache.delete(storage);
+        throw error;
+      }
+    }
     return new Response(null, { status: 204 });
   }
   if (parsed.op !== "add" && parsed.op !== "remove") return new Response("bad op", { status: 400 });
+  // Membership mutations are rare (machine join/leave): read authoritative
+  // storage before writing and refresh/invalidate the in-memory cache.
+  let members: string[];
+  let front: string | null;
+  let off: string[];
+  try {
+    ({ members, front, off } = await readMcpAccountStorage(storage));
+  } catch (error) {
+    mcpAccountStateCache.delete(storage);
+    throw error;
+  }
   let next = members.filter((key) => key !== machineKey);
   if (parsed.op === "add") {
     next.push(machineKey);
     if (next.length > MCP_ACCOUNT_MAX_MEMBERS) next = next.slice(next.length - MCP_ACCOUNT_MAX_MEMBERS);
   }
+  const nextFront = front && !next.includes(front) ? null : front;
   const writes: Record<string, unknown> = { members: next };
-  if (front && !next.includes(front)) writes.front = null;
+  if (nextFront !== front) writes.front = nextFront;
   // A machine that left because ADE MCP is off there is remembered as off;
   // joining again, or leaving for any other reason, forgets it.
   let nextOff = off.filter((key) => key !== machineKey);
@@ -84,7 +134,13 @@ export async function handleMcpAccount(
   if (nextOff.length !== off.length || nextOff.some((key, index) => key !== off[index])) {
     writes[OFF_MEMBERS_KEY] = nextOff;
   }
-  await storage.put(writes);
+  try {
+    await storage.put(writes);
+    mcpAccountStateCache.set(storage, { members: next, front: nextFront, off: nextOff });
+  } catch (error) {
+    mcpAccountStateCache.delete(storage);
+    throw error;
+  }
   return new Response(null, { status: 204 });
 }
 

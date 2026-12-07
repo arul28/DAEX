@@ -23,6 +23,7 @@ import {
 } from "./shared";
 import { authenticateAccount, readBearerToken } from "./auth";
 import { logCloudflareTransient } from "./cloudflareTransient";
+import { runAfterResponse } from "./linearAgentCore";
 
 type CursorCloudEventRow = {
   event_seq: number;
@@ -396,6 +397,8 @@ export async function handleCursorRegister(request: Request, env: RelayEnv): Pro
 }
 
 async function pruneOldCursorEvents(env: RelayEnv): Promise<void> {
+  // Retention is measured in days; sweeping on every webhook only adds D1 reads/writes.
+  if (!claimPeriodicRun(env.DB, "prune-cursor-events", 10 * 60 * 1000)) return;
   const days = Number(env.EVENT_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS);
   const retentionDays = Number.isFinite(days) ? Math.max(1, Math.trunc(days)) : DEFAULT_RETENTION_DAYS;
   const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000).toISOString();
@@ -405,7 +408,7 @@ async function pruneOldCursorEvents(env: RelayEnv): Promise<void> {
     .run();
 }
 
-export async function handleCursorWebhook(request: Request, env: RelayEnv): Promise<Response> {
+export async function handleCursorWebhook(request: Request, env: RelayEnv, ctx?: ExecutionContext): Promise<Response> {
   if (request.method !== "POST") return text("method not allowed", 405);
   if (contentLengthExceedsLimit(request.headers, MAX_CURSOR_WEBHOOK_BODY_BYTES)) {
     return json({ ok: false, error: "payload too large" }, { status: 413 });
@@ -483,21 +486,24 @@ export async function handleCursorWebhook(request: Request, env: RelayEnv): Prom
       matchedSecret.id,
     )
     .run();
-  // One secret keeps its newest events only, so a single key cannot grow without bound.
-  await env.DB
-    .prepare(`
-      delete from cursor_events
-       where secret_id = ?
-         and event_id not in (
-           select event_id from cursor_events
-            where secret_id = ?
-            order by received_at desc, rowid desc
-            limit ?
-         )
-    `)
-    .bind(matchedSecret.id, matchedSecret.id, MAX_CURSOR_STORED_EVENTS_PER_SECRET)
-    .run();
-  await pruneOldCursorEvents(env);
+  // Once the event is durably inserted, trim per-secret cap and run periodic
+  // retention pruning after the response when the runtime offers waitUntil.
+  await runAfterResponse(ctx, async () => {
+    await env.DB
+      .prepare(`
+        delete from cursor_events
+         where secret_id = ?
+           and event_id not in (
+             select event_id from cursor_events
+              where secret_id = ?
+              order by received_at desc, rowid desc
+              limit ?
+           )
+      `)
+      .bind(matchedSecret.id, matchedSecret.id, MAX_CURSOR_STORED_EVENTS_PER_SECRET)
+      .run();
+    await pruneOldCursorEvents(env);
+  });
   return json({ ok: true, duplicate: false, eventId });
 }
 

@@ -139,6 +139,16 @@ type AppRepositoryRow = {
   account_id: string | null;
 };
 
+type GitHubAppRepoWebhookRow = {
+  account_id: string | null;
+  installed?: number;
+  installation_id?: number | null;
+  removed_at?: string | null;
+  last_seen_at?: string | null;
+};
+
+const APP_REPO_LAST_SEEN_REFRESH_MS = 60 * 60 * 1000;
+
 type LatestHookConfigRow = {
   hook_events_json: string | null;
   received_at: string;
@@ -1278,6 +1288,7 @@ async function updateAppRepositoryStatus(
   githubEvent: string,
   payload: Record<string, unknown>,
   seenAt: string,
+  existingAppRepo?: GitHubAppRepoWebhookRow | null,
 ): Promise<void> {
   const installId = installationId(payload);
   const selection = repositorySelection(payload);
@@ -1331,6 +1342,21 @@ async function updateAppRepositoryStatus(
 
   const repo = repositoryRefFromPayload(payload);
   if (repo && installId != null) {
+    // Skip redundant D1 upserts on every non-installation webhook when the
+    // repository is already recorded as installed under the same installation
+    // and its `last_seen_at` timestamp was refreshed within the last 60 min.
+    if (
+      existingAppRepo
+      && existingAppRepo.installed === 1
+      && !existingAppRepo.removed_at
+      && existingAppRepo.installation_id === installId
+      && existingAppRepo.last_seen_at
+    ) {
+      const lastSeenMs = Date.parse(existingAppRepo.last_seen_at);
+      if (Number.isFinite(lastSeenMs) && Date.now() - lastSeenMs < APP_REPO_LAST_SEEN_REFRESH_MS) {
+        return;
+      }
+    }
     await upsertAppRepository(env, repo, {
       installationId: installId,
       repositorySelection: selection,
@@ -1456,20 +1482,21 @@ async function handleGitHubWebhook(request: Request, env: RelayEnv, projectId: s
   }
   if (!isRecord(payload)) return json({ ok: false, error: "payload must be an object" }, { status: 400 });
 
-  const rawPayloadJson = JSON.stringify(payload);
   const payloadJson = JSON.stringify(slimGitHubPayloadForStorage(githubEvent, payload));
   const repoFullName = repositoryFullName(payload);
-  const eventId = githubDelivery || `sha256:${(await sha256Hex(`${githubEvent}:${rawPayloadJson}`)).slice(0, 32)}`;
-  const [existing, accountMapping] = await Promise.all([
+  // Compute full-payload JSON lazily only when x-github-delivery is missing.
+  const eventId = githubDelivery
+    || `sha256:${(await sha256Hex(`${githubEvent}:${JSON.stringify(payload)}`)).slice(0, 32)}`;
+  const [existing, appRepo] = await Promise.all([
     env.DB
       .prepare("select event_id from github_events where project_id = ? and event_id = ? limit 1")
       .bind(projectId, eventId)
       .first<{ event_id: string }>(),
     repoFullName
       ? env.DB
-        .prepare("select account_id from github_app_repositories where repository_key = ? limit 1")
+        .prepare("select account_id, installed, installation_id, removed_at, last_seen_at from github_app_repositories where repository_key = ? limit 1")
         .bind(repoFullName.toLowerCase())
-        .first<AccountMappingRow>()
+        .first<GitHubAppRepoWebhookRow>()
       : Promise.resolve(null),
   ]);
   if (existing) return json({ ok: true, duplicate: true, eventId }, { status: 202 });
@@ -1491,34 +1518,36 @@ async function handleGitHubWebhook(request: Request, env: RelayEnv, projectId: s
       summarizeGitHubEvent(githubEvent, payload),
       payloadJson,
       receivedAt,
-      accountMapping?.account_id ?? null,
+      appRepo?.account_id ?? null,
     )
     .run();
 
-  if (repoFullName) {
-    try {
-      await notifyRepoEvents(env, repoFullName);
-    } catch (error) {
-      // D1 is the source of truth and the caller's safety poll recovers a
-      // dropped wake-up. Never turn a committed delivery into a GitHub retry.
-      console.warn(JSON.stringify({
-        kind: "github_repo_notify_failed",
-        repoHash: (await sha256Hex(repoFullName)).slice(0, 12),
-        error: error instanceof Error ? error.message : String(error),
-      }));
-    }
-  }
-
-  await updateAppRepositoryStatus(env, githubEvent, payload, receivedAt);
-
-  await pruneOldEvents(env);
-
-  // A resting cloud computer listening to this repository holds no socket: the account directory wakes it,
-  // only when one of its routines wants these facts. After the response: GitHub waits 10 s at most.
+  // Once the durable event insert commits, run wake-ups, throttled repo status
+  // bookkeeping, retention pruning, and cloud computer wakes after the 202
+  // response (matching Linear and custom webhooks).
   const repoTopic = githubRepoTopic(repoFullName);
-  if (repoTopic) {
-    await runAfterResponse(ctx, () => wakeCloudComputersForTopics(env, [{ topic: repoTopic, facts: githubEventFacts(githubEvent, payload) }]));
-  }
+  await runAfterResponse(ctx, async () => {
+    const tasks: Promise<unknown>[] = [];
+    if (repoFullName) {
+      tasks.push(
+        notifyRepoEvents(env, repoFullName).catch(async (error) => {
+          // D1 is the source of truth and the caller's safety poll recovers a
+          // dropped wake-up. Never turn a committed delivery into a GitHub retry.
+          console.warn(JSON.stringify({
+            kind: "github_repo_notify_failed",
+            repoHash: (await sha256Hex(repoFullName)).slice(0, 12),
+            error: error instanceof Error ? error.message : String(error),
+          }));
+        }),
+      );
+    }
+    tasks.push(updateAppRepositoryStatus(env, githubEvent, payload, receivedAt, appRepo));
+    tasks.push(pruneOldEvents(env));
+    if (repoTopic) {
+      tasks.push(wakeCloudComputersForTopics(env, [{ topic: repoTopic, facts: githubEventFacts(githubEvent, payload) }]));
+    }
+    await Promise.all(tasks);
+  });
 
   return json({ ok: true, duplicate: false, eventId }, { status: 202 });
 }
@@ -2134,7 +2163,7 @@ export async function handleRequest(request: Request, env: RelayEnv, ctx?: Execu
   const customHook = routeCustomHookDelivery(url.pathname);
   if (customHook) return await handleCustomHookDelivery(request, env, customHook, ctx);
   if (url.pathname === "/cursor/register") return await handleCursorRegister(request, env);
-  if (url.pathname === "/cursor/webhook") return await handleCursorWebhook(request, env);
+  if (url.pathname === "/cursor/webhook") return await handleCursorWebhook(request, env, ctx);
   if (url.pathname === "/cursor/events") return await handleListCursorEvents(request, env);
   if (url.pathname === "/linear/orgs/register") return await handleLinearOrganizationRegister(request, env);
   if (url.pathname === "/linear/webhook") return await handleLinearWebhook(request, env, ctx);

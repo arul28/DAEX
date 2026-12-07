@@ -27,12 +27,32 @@ enum CloudInstanceOwnRead: Equatable {
 func cloudInstancesAfterList(
   previous: [CloudServerInstance],
   listed: [CloudServerInstance],
-  ownRead: (String) async -> CloudInstanceOwnRead
+  ownRead: @escaping @Sendable (String) async -> CloudInstanceOwnRead
 ) async -> [CloudServerInstance] {
   var kept = listed.filter { !$0.isGone }
   let named = Set(listed.map(\.id))
-  for old in previous where !named.contains(old.id) {
-    switch await ownRead(old.id) {
+  let missing = previous.filter { !named.contains($0.id) }
+  guard !missing.isEmpty else { return kept }
+  if missing.count == 1, let only = missing.first {
+    switch await ownRead(only.id) {
+    case .found(let fresh): if !fresh.isGone { kept.append(fresh) }
+    case .gone: break
+    case .unknown: kept.append(only)
+    }
+    return kept
+  }
+  let outcomes = await withTaskGroup(of: (Int, CloudInstanceOwnRead).self) { group in
+    for (index, old) in missing.enumerated() {
+      group.addTask { (index, await ownRead(old.id)) }
+    }
+    var results = Array<CloudInstanceOwnRead?>(repeating: nil, count: missing.count)
+    for await (index, outcome) in group {
+      results[index] = outcome
+    }
+    return results
+  }
+  for (index, old) in missing.enumerated() {
+    switch outcomes[index] ?? .unknown {
     case .found(let fresh): if !fresh.isGone { kept.append(fresh) }
     case .gone: continue
     case .unknown: kept.append(old)
@@ -1167,58 +1187,75 @@ extension SyncService {
     ].compactMap { $0 }.max()
   }
 
+  private nonisolated static func fetchCloudInstances(client: CloudServerClient) async -> [CloudServerInstance]? {
+    do {
+      return try await client.instances()
+    } catch CloudServerClient.Failure.noAccess {
+      return []
+    } catch {
+      // No answer (a server with no provider, the network): the saved chats
+      // still list; the last list stays for a wake.
+      cloudServerLog.error("cloud_server read=instances failed error=\(String(describing: error), privacy: .public)")
+      return nil
+    }
+  }
+
+  private nonisolated static func fetchCloudSavedChats(client: CloudServerClient) async -> [CloudSavedChatRow]? {
+    do {
+      return try await client.savedChats()
+    } catch CloudServerClient.Failure.noAccess {
+      return []
+    } catch {
+      cloudServerLog.error("cloud_server read=chats failed error=\(String(describing: error), privacy: .public)")
+      return nil
+    }
+  }
+
   private func readCloudServer(force: Bool) async {
     guard let client = await cloudServerClient(),
           let owner = AccountService.shared.currentPairingAuthorization else { return }
     // Lanes deleted after this tick are newer than this read's answer.
     let startTick = cloudLaneDeleteTick
-    // The account's state (hours, deleting soon, lanes without a computer)
-    // reads beside the computers, on the same trigger.
     let instancesReadStartedAt = Date()
-    async let accountState: Void = AccountCloudStore.shared.refresh(client: client, owner: owner, force: force)
-    let instances: [CloudServerInstance]?
+    let seededInstances: [CloudServerInstance]?
     if !force,
        let seeded = bootstrappedCloudInstances,
        let seededAt = bootstrappedCloudInstancesAt,
        Date().timeIntervalSince(seededAt) < 10 {
-      instances = seeded
+      seededInstances = seeded
       bootstrappedCloudInstances = nil
       bootstrappedCloudInstancesAt = nil
     } else {
+      seededInstances = nil
       if force {
         bootstrappedCloudInstances = nil
         bootstrappedCloudInstancesAt = nil
       }
-      do {
-        instances = try await client.instances()
-        if let seededAt = bootstrappedCloudInstancesAt, seededAt <= instancesReadStartedAt {
-          bootstrappedCloudInstances = nil
-          bootstrappedCloudInstancesAt = nil
-        }
-      } catch CloudServerClient.Failure.noAccess {
-        instances = []
-      } catch {
-        // No answer (a server with no provider, the network): the saved chats
-        // still list; the last list stays for a wake.
-        cloudServerLog.error("cloud_server read=instances failed error=\(String(describing: error), privacy: .public)")
-        instances = nil
+    }
+    let origin = cloudProjectOrigin
+    // Run all independent cloud reads in parallel (1 wave instead of 3 serial waves):
+    // account state (access/account/lanesWithoutComputer), instances (when not
+    // already seeded by `/cloud/bootstrap`), saved chats, and the open project's
+    // at-rest overview.
+    async let accountState: Void = AccountCloudStore.shared.refresh(client: client, owner: owner, force: force)
+    async let instancesTask: [CloudServerInstance]? = {
+      if let seededInstances { return seededInstances }
+      return await Self.fetchCloudInstances(client: client)
+    }()
+    async let chatsTask: [CloudSavedChatRow]? = Self.fetchCloudSavedChats(client: client)
+    async let overviewTask: Void = {
+      if let origin {
+        await CloudAtRestStore.shared.refreshOverview(origin: origin, client: client)
       }
+    }()
+    let (instances, chats, _, _) = await (instancesTask, chatsTask, overviewTask, accountState)
+    if seededInstances == nil,
+       instances != nil,
+       let seededAt = bootstrappedCloudInstancesAt,
+       seededAt <= instancesReadStartedAt {
+      bootstrappedCloudInstances = nil
+      bootstrappedCloudInstancesAt = nil
     }
-    let chats: [CloudSavedChatRow]?
-    do {
-      chats = try await client.savedChats()
-    } catch CloudServerClient.Failure.noAccess {
-      chats = []
-    } catch {
-      cloudServerLog.error("cloud_server read=chats failed error=\(String(describing: error), privacy: .public)")
-      chats = nil
-    }
-    // The open project's at-rest view (its CLI and shell copies, Git counts)
-    // in one read. An older server answers 404 and today's rows stay.
-    if let origin = cloudProjectOrigin {
-      await CloudAtRestStore.shared.refreshOverview(origin: origin, client: client)
-    }
-    await accountState
     // An account switch while it read: the answer is the old account's.
     guard !Task.isCancelled, AccountService.shared.isPairingCommitAuthorized(owner) else { return }
     cloudServerLastReadFailed = instances == nil

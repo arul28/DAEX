@@ -6,6 +6,7 @@ import {
   constantTimeEqual,
   DEFAULT_MAX_TUNNELS_PER_MACHINE,
   generateConnectionId,
+  importHmacKey,
   jsonResponse,
   MACHINE_KEY_PATTERN,
   logTunnel,
@@ -412,6 +413,16 @@ export class TunnelDurableObject implements DurableObject {
     if (response.ok) this.writeAttachment(ws, { ...(this.normalizedAttachment(ws) ?? att), mcpEndpointKey: endpointKey });
   }
 
+  /** Read-only attachment lookup (no migration write) for `/prewarm`. */
+  private readAttachmentReadOnly(ws: WebSocket): SocketAttachment | null {
+    const cached = this.cachedAttachments.get(ws);
+    if (cached) return cached;
+    const attachment = ws.deserializeAttachment() as SocketAttachment | null;
+    if (!attachment?.role) return null;
+    if (attachment.epoch) this.cachedAttachments.set(ws, attachment);
+    return attachment;
+  }
+
   /**
    * Cheapest possible probe: simply reaching this object is what un-hibernates
    * it, so a client that expects to connect shortly can pay the wake cost up
@@ -425,7 +436,7 @@ export class TunnelDurableObject implements DurableObject {
       return new Response("method not allowed", { status: 405 });
     }
     const control = this.state.getWebSockets("control").some((ws) => (
-      this.isOpen(ws) && (ws.deserializeAttachment() as SocketAttachment | null)?.role === "control"
+      this.isOpen(ws) && this.readAttachmentReadOnly(ws)?.role === "control"
     ));
     return jsonResponse({ ok: true, control }, { headers: { "cache-control": "no-store" } });
   }
@@ -462,12 +473,20 @@ export class TunnelDurableObject implements DurableObject {
   }
 
   private cachedSecret: string | null = null;
+  private cachedHmacKey: { secret: string; key: CryptoKey } | null = null;
 
   private async loadSecret(): Promise<string | null> {
     if (this.cachedSecret !== null) return this.cachedSecret;
     const secret = (await this.state.storage.get<string>("secret")) ?? null;
     if (secret !== null) this.cachedSecret = secret;
     return secret;
+  }
+
+  private async loadHmacKey(secret: string): Promise<CryptoKey> {
+    if (this.cachedHmacKey?.secret === secret) return this.cachedHmacKey.key;
+    const key = await importHmacKey(secret);
+    this.cachedHmacKey = { secret, key };
+    return key;
   }
 
   private async handleHost(request: Request, url: URL, machineKey: string): Promise<Response> {
@@ -485,8 +504,10 @@ export class TunnelDurableObject implements DurableObject {
       return new Response("invalid epoch", { status: 401 });
     }
     const epoch = requestedEpoch || LEGACY_CONTROL_EPOCH;
+    const hmacKey = await this.loadHmacKey(secret);
     const verified = await verifySignedQuery({
       secret,
+      hmacKey,
       base: requestedEpoch
         ? buildHostSignatureBase(machineKey, requestedEpoch, ts)
         : buildHostSignatureBase(machineKey, ts),
@@ -654,8 +675,10 @@ export class TunnelDurableObject implements DurableObject {
       return new Response("invalid epoch", { status: 401 });
     }
     const epoch = requestedEpoch || LEGACY_CONTROL_EPOCH;
+    const hmacKey = await this.loadHmacKey(secret);
     const verified = await verifySignedQuery({
       secret,
+      hmacKey,
       base: requestedEpoch
         ? buildPipeSignatureBase(machineKey, id, requestedEpoch, ts)
         : buildPipeSignatureBase(machineKey, id, ts),
@@ -981,7 +1004,7 @@ export class TunnelDurableObject implements DurableObject {
             const epoch = this.epochOf(att) ?? LEGACY_CONTROL_EPOCH;
             const client = this.clientForId(parsed.id, epoch);
             if (!client) return;
-            const clientAttachment = client.deserializeAttachment() as SocketAttachment | null;
+            const clientAttachment = this.normalizedAttachment(client);
             if (clientAttachment?.established) return;
             const code = applicationCloseCode(parsed.code, CLOSE_BRIDGE_REJECTED);
             const reason = sanitizedCloseReason(parsed.reason, "bridge rejected");
@@ -1249,10 +1272,10 @@ export class TunnelDurableObject implements DurableObject {
     const pipe = this.pipeForId(id, epoch);
     if (!client || !pipe) {
       if (client) {
-        const clientAttachment = client.deserializeAttachment() as SocketAttachment | null;
+        const clientAttachment = this.normalizedAttachment(client);
         this.closePair(client, clientAttachment, CLOSE_BRIDGE_REJECTED, "relay pipe unavailable");
       } else if (pipe) {
-        const pipeAttachment = pipe.deserializeAttachment() as SocketAttachment | null;
+        const pipeAttachment = this.normalizedAttachment(pipe);
         this.closePair(pipe, pipeAttachment, CLOSE_BRIDGE_REJECTED, "relay client unavailable");
       }
       return;
