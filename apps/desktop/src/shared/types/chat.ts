@@ -2182,6 +2182,12 @@ export type AgentChatEvent =
       message?: string;
       /** True while a silent background wake (e.g. reaction) has not yet produced visible output or work. */
       silentTurn?: boolean;
+      /**
+       * On `started` only: this turn continues that earlier, interrupted turn
+       * from its last saved step (Cursor's `resumeTurn`, `chat.recoverTurn`
+       * `resume_turn`). It sends no prompt, so it has no user message of its own.
+       */
+      resumedFromTurnId?: string;
     }
   | {
       type: "delegation_state";
@@ -7704,6 +7710,12 @@ export const AGENT_CHAT_TURN_RECOVERY_ACTIONS = [
   "nudge",
   "retry_same_runtime",
   "restart_resume",
+  /**
+   * Continue a stopped, failed or crashed turn from its last saved step
+   * (Cursor local chats only). `turnId` is the interrupted turn. Falls back to
+   * asking the agent to pick up the last request when the provider refuses.
+   */
+  "resume_turn",
 ] as const;
 
 export type AgentChatTurnRecoveryAction =
@@ -7728,7 +7740,8 @@ export const TURN_RECOVERY_ACTION_BY_CODEX_ACTION: Readonly<Record<AgentChatCode
   restart_resume_thread: "restart_resume",
 };
 
-export const CODEX_RECOVERY_ACTION_BY_TURN_ACTION: Readonly<Record<AgentChatTurnRecoveryAction, AgentChatCodexRecoveryAction>> = {
+/** Codex has no `resume_turn`: it never reaches the legacy call. */
+export const CODEX_RECOVERY_ACTION_BY_TURN_ACTION: Readonly<Record<Exclude<AgentChatTurnRecoveryAction, "resume_turn">, AgentChatCodexRecoveryAction>> = {
   wait: "wait",
   nudge: "steer",
   retry_same_runtime: "interrupt_retry_same_thread",
@@ -7755,7 +7768,20 @@ export type AgentChatRecoverTurnResult = {
   action: AgentChatTurnRecoveryAction;
   turnId: string;
   status: "waiting" | "nudged" | "retrying" | "resumed";
+  /** `resume_turn` only: how the turn went on. */
+  resume?: AgentChatTurnResumeOutcome;
 };
+
+/**
+ * What `resume_turn` did. `continued`: the provider picked the interrupted turn
+ * up from its last saved step, as the new turn `turnId`. `re_asked`: the
+ * provider refused (`refusal`, e.g. Cursor's `resume_nothing_saved`), so DAEX
+ * asked the agent to pick up the user's last request instead
+ * (`hostContinuation` `interrupted_turn_recovery`).
+ */
+export type AgentChatTurnResumeOutcome =
+  | { mode: "continued"; turnId: string }
+  | { mode: "re_asked"; refusal: string };
 
 /**
  * The legacy `recoverCodexTurn` wire contract. Its name and action vocabulary

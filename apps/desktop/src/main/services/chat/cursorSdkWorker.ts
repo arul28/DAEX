@@ -34,6 +34,7 @@ import {
   type CursorSdkShellOutputWireEvent,
   cursorSdkOmittedInlineMcpPromptNote,
   sendCursorSdkSkippingBlockedInlineMcp,
+  withoutCursorSdkInlineMcpServers,
   type CursorSdkGoalReading,
   cursorSdkGoalFromCheckpoint,
   isCursorSdkBusyErrorText,
@@ -135,6 +136,14 @@ let lastLocalPermissionFingerprint: string | null = null;
  * so the first one-shot on a fresh worker skips the close/create round trip.
  */
 let localAgentPrompted = false;
+/**
+ * A local send, resume or compaction is starting its run: `currentRun` is not
+ * set yet. Starting can take minutes (the SDK loads plugins first), and a
+ * cancel in that window found no run and was lost, so the turn ran on.
+ */
+let localRunStarting = false;
+/** A cancel arrived while `localRunStarting`: the run is cancelled once it exists. */
+let cancelBeforeRunStart = false;
 /** The local agent last told which inline MCP servers were left out. */
 let omittedInlineMcpNoteAgentId: string | null = null;
 /** Compaction and account facts for the local run in flight. */
@@ -350,6 +359,33 @@ async function sendWithInlineMcpServers(
     servers: newlyBlocked,
   };
   post({ type: "sdk_event", event, runtime: "local" });
+}
+
+/**
+ * `agent.resumeTurn()`: continue the last interrupted turn from its last saved
+ * step, sending no prompt. The SDK refuses when the run was sent with inline
+ * MCP servers and this call passes none (`resume_options_missing`), so it gets
+ * the same set a send would get now: the configured servers minus the ones the
+ * team policy blocks, or an empty set when every one is blocked. The turn's
+ * mode is the SDK's to keep, and `local.force` does not apply to a resume.
+ */
+async function resumeInterruptedTurn(
+  target: SdkAgent,
+  options: SendOptionsWithAdeMode,
+  skipFromHost: readonly string[] | undefined,
+): Promise<void> {
+  if (typeof target.resumeTurn !== "function") {
+    throw Object.assign(new Error("This Cursor SDK build cannot resume a turn."), { code: "resume_unsupported" });
+  }
+  const configured = initState?.mcpServers;
+  const servers = configured
+    ? withoutCursorSdkInlineMcpServers(configured, skipFromHost ?? []) ?? {}
+    : undefined;
+  const { mode: _mode, local: _local, ...rest } = options;
+  currentRun = await target.resumeTurn({
+    ...rest,
+    ...(servers ? { mcpServers: servers as SendOptions["mcpServers"] } : {}),
+  });
 }
 
 function isCursorSdkBackoffError(error: unknown): boolean {
@@ -938,7 +974,8 @@ async function sendPrompt(payload: CursorSdkSendPrompt): Promise<unknown> {
       : new Error("Cursor SDK worker is not initialized.");
   }
   const summarize = payload.summarize === true;
-  const message = summarize ? null : await cursorSdkSendMessage(payload.promptText, payload.images);
+  const resume = !summarize && payload.resumeTurn === true;
+  const message = summarize || resume ? null : await cursorSdkSendMessage(payload.promptText, payload.images);
   const mode = payload.mode ?? cursorSdkLocalAgentMode(initState.policy);
   const idempotencyKey = trimIdempotencyKey(payload.idempotencyKey);
   // A running shell call's output, live. The run is known once `send` returns;
@@ -967,13 +1004,28 @@ async function sendPrompt(payload: CursorSdkSendPrompt): Promise<unknown> {
   };
   startAccountEmailLookup();
   runTelemetry.beginRun(payload.modelSdkId ?? initState.modelSdkId, summarize ? "manual" : "auto");
-  if (message === null) {
-    const skipped = await summarizeOrSkip(agent);
-    if (skipped) return { status: "finished", [CURSOR_SDK_COMPACT_SKIPPED_KEY]: skipped };
-  } else {
-    await sendWithInlineMcpServers(agent, message, sendOptions, payload.skipInlineMcpServers);
+  localRunStarting = true;
+  cancelBeforeRunStart = false;
+  try {
+    if (summarize) {
+      const skipped = await summarizeOrSkip(agent);
+      if (skipped) return { status: "finished", [CURSOR_SDK_COMPACT_SKIPPED_KEY]: skipped };
+    } else if (resume) {
+      await resumeInterruptedTurn(agent, sendOptions, payload.skipInlineMcpServers);
+    } else if (message !== null) {
+      await sendWithInlineMcpServers(agent, message, sendOptions, payload.skipInlineMcpServers);
+    }
+  } finally {
+    localRunStarting = false;
   }
   if (!currentRun) throw new Error("Cursor SDK run did not start.");
+  if (cancelBeforeRunStart) {
+    cancelBeforeRunStart = false;
+    post({ type: "log", level: "info", message: "Cursor SDK run cancelled as it started: the cancel came first." });
+    await currentRun.cancel().catch((error: unknown) => {
+      post({ type: "log", level: "warn", message: "Cursor SDK run could not be cancelled as it started.", detail: { error: errorMessage(error) } });
+    });
+  }
   localAgentPrompted = true;
   const runModelParams = normalizeCursorModelParams(payload.modelParams ?? initState.modelParams);
   const sdkRequestId = cursorRunRequestId(currentRun);
@@ -1162,6 +1214,7 @@ async function cancelRun(): Promise<void> {
   }
   hookWaiters.clear();
   abandonMcpElicitations();
+  if (localRunStarting) cancelBeforeRunStart = true;
   await currentRun?.cancel();
 }
 

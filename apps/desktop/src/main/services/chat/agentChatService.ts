@@ -2174,6 +2174,8 @@ import {
   cursorSdkRateLimitResetText,
   presentCursorSdkInlineMcpBlocked,
   presentCursorSdkWorkerExit,
+  isCursorSdkWorkerExitText,
+  cursorSdkResumeRefusalCode,
   readCursorSdkCompactSkipped,
   type CursorSdkCompactSkipped,
   type CursorSdkErrorDetail,
@@ -3039,6 +3041,31 @@ function normalizePendingBotAsks(value: unknown): PendingBotAsk[] {
   return out;
 }
 
+/** DAEX's words when it asks an agent to pick up the user's last request after an interruption. */
+const INTERRUPTED_TURN_REASK_TEXT = "Resume the interrupted work from the user's last request. Re-check the current workspace state, continue safely, and report progress.";
+
+/**
+ * A local Cursor turn that ended stopped, failed or with its worker gone, after
+ * Cursor started its run: the turn `chat.recoverTurn` `resume_turn` continues
+ * with `agent.resumeTurn()`. Any later turn supersedes it, and it belongs to
+ * the agent it ran on (a rotation leaves nothing to resume).
+ */
+type CursorResumableTurn = {
+  turnId: string;
+  agentId: string;
+  reason: "stopped" | "failed" | "worker_exit";
+  at: string;
+};
+
+function readCursorResumableTurn(value: unknown): CursorResumableTurn | undefined {
+  const record = value && typeof value === "object" ? value as Record<string, unknown> : null;
+  const turnId = typeof record?.turnId === "string" ? record.turnId.trim() : "";
+  const agentId = typeof record?.agentId === "string" ? record.agentId.trim() : "";
+  const reason = record?.reason;
+  if (!turnId || !agentId || (reason !== "stopped" && reason !== "failed" && reason !== "worker_exit")) return undefined;
+  return { turnId, agentId, reason, at: typeof record?.at === "string" ? record.at : "" };
+}
+
 type PersistedChatState = {
   version: 1 | 2;
   sessionId: string;
@@ -3227,6 +3254,8 @@ type PersistedChatState = {
    * `cursorSdkAgentId` survives and resumes the very agent holding the run.
    */
   cursorSdkForceExpireNextSend?: boolean;
+  /** The interrupted local Cursor turn `resume_turn` can continue; see `CursorResumableTurn`. */
+  cursorResumableTurn?: CursorResumableTurn;
   /**
    * One-shot: ADE decided this session's Cursor agent is unusable and the next
    * runtime must open a fresh one. Durable for the same reason as the expiry
@@ -6955,6 +6984,11 @@ type ManagedChatSession = {
    * agent rotation, which by definition produces an agent with no stale run.
    */
   cursorSdkForceExpireNextSend?: boolean;
+  /**
+   * The interrupted local Cursor turn `resume_turn` can continue. Persisted, so
+   * a turn cut off by a crash or an app restart can still be resumed.
+   */
+  cursorResumableTurn?: CursorResumableTurn;
   /**
    * Inline MCP servers this chat's Cursor team policy blocks, learned once a
    * turn started without them. Each send asks the worker to skip them, so a
@@ -15630,6 +15664,7 @@ export function createAgentChatService(args: {
     delete managed.rewindPointIds;
     delete managed.copilotRewindEventIds;
     managed.cursorSdkForceExpireNextSend = false;
+    delete managed.cursorResumableTurn;
     // Zeroed in place: a message being built may hold this object.
     if (managed.claudeRetainedMedia) {
       Object.assign(managed.claudeRetainedMedia, emptyClaudeRetainedMedia());
@@ -15666,6 +15701,7 @@ export function createAgentChatService(args: {
       delete next.cursorSdkAgentId;
       delete next.cursorSdkRunId;
       delete next.cursorSdkForceExpireNextSend;
+      delete next.cursorResumableTurn;
       delete next.cursorSdkPendingRotationPreviousAgentId;
       delete next.droidSdkSessionId;
       delete next.copilotSdkSessionId;
@@ -17171,6 +17207,7 @@ export function createAgentChatService(args: {
     },
     handleProviderQuiet: (managed, info) => handleCodexQuietTurn(managed, info),
     recoverCodexTurn: (args) => recoverCodexTurn(args),
+    resumeTurn: (managed, args) => resumeInterruptedCursorTurn(managed, args),
     restart: {
       stopTurn: async (managed) => {
         await interrupt({ sessionId: managed.session.id, mode: DEFAULT_AGENT_CHAT_STOP_MODE });
@@ -17191,7 +17228,7 @@ export function createAgentChatService(args: {
       resumeLastRequest: async (managed) => {
         await sendMessage({
           sessionId: managed.session.id,
-          text: "Resume the interrupted work from the user's last request. Re-check the current workspace state, continue safely, and report progress.",
+          text: INTERRUPTED_TURN_REASK_TEXT,
           // ADE's words on the user's click: an ADE row, not their bubble.
           metadata: { hostContinuation: { reason: "interrupted_turn_recovery" } },
         }, { awaitDispatch: true });
@@ -25383,6 +25420,7 @@ export function createAgentChatService(args: {
         ? { cursorSdkRunId: managed.runtime.sdkRunId }
         : prevPersisted?.cursorSdkRunId ? { cursorSdkRunId: prevPersisted.cursorSdkRunId } : {}),
       ...(managed.cursorSdkForceExpireNextSend ? { cursorSdkForceExpireNextSend: true } : {}),
+      ...(managed.cursorResumableTurn ? { cursorResumableTurn: managed.cursorResumableTurn } : {}),
       ...(managed.cursorSdkPendingRotationPreviousAgentId
         ? { cursorSdkPendingRotationPreviousAgentId: managed.cursorSdkPendingRotationPreviousAgentId }
         : {}),
@@ -25943,6 +25981,7 @@ export function createAgentChatService(args: {
         ? record.cursorSdkAgentId.trim()
         : undefined;
       const cursorSdkForceExpireNextSend = record.cursorSdkForceExpireNextSend === true;
+      const cursorResumableTurn = readCursorResumableTurn(record.cursorResumableTurn);
       const cursorSdkPendingRotationPreviousAgentId =
         typeof record.cursorSdkPendingRotationPreviousAgentId === "string"
           && record.cursorSdkPendingRotationPreviousAgentId.trim().length
@@ -26138,6 +26177,7 @@ export function createAgentChatService(args: {
         ...(cursorSdkAgentId ? { cursorSdkAgentId } : {}),
         ...(cursorSdkRunId ? { cursorSdkRunId } : {}),
         ...(cursorSdkForceExpireNextSend ? { cursorSdkForceExpireNextSend: true } : {}),
+        ...(cursorResumableTurn ? { cursorResumableTurn } : {}),
         ...(cursorSdkPendingRotationPreviousAgentId
           ? { cursorSdkPendingRotationPreviousAgentId }
           : {}),
@@ -36309,6 +36349,7 @@ export function createAgentChatService(args: {
       manuallyNamed: persisted?.manuallyNamed === true || row.manuallyNamed === true,
       summaryInFlight: false,
       ...(persisted?.cursorSdkForceExpireNextSend === true ? { cursorSdkForceExpireNextSend: true } : {}),
+      ...(persisted?.cursorResumableTurn ? { cursorResumableTurn: persisted.cursorResumableTurn } : {}),
       ...(persisted?.cursorCloudPendingRequest !== undefined
         ? { cursorCloudPendingRequest: persisted.cursorCloudPendingRequest }
         : {}),
@@ -71391,6 +71432,15 @@ export function createAgentChatService(args: {
     optimisticCursorTurnStart?: boolean;
     onDispatched?: () => void;
     onBackendDispatched?: () => void;
+    /**
+     * `resume_turn`: continue this interrupted turn with `agent.resumeTurn()`
+     * instead of sending `promptText`, on the agent `resumeAgentId` only. The
+     * turn's start (no user message, `resumedFromTurnId` on its `started`) is
+     * emitted once Cursor starts the run; until then nothing is shown, so a
+     * refusal settles as `resume_refused` with no trace in the chat.
+     */
+    resumeOfTurnId?: string;
+    resumeAgentId?: string;
   };
 
   /**
@@ -71401,6 +71451,8 @@ export function createAgentChatService(args: {
    */
   type CursorSdkTurnOutcome =
     | { kind: "settled" }
+    /** A resume Cursor refused, or that failed before its run started. Nothing was emitted. */
+    | { kind: "resume_refused"; code: string; message: string }
     | {
         kind: "recover";
         reason: CursorSdkRecycleReason;
@@ -71511,6 +71563,23 @@ export function createAgentChatService(args: {
       throw new Error(validation.reason);
     }
 
+    const resumeOfTurnId = args.resumeOfTurnId?.trim() || null;
+    // A turn that started while this runtime was being opened came first.
+    if (resumeOfTurnId && (runtime.busy || managed.cursorResumableTurn?.turnId !== resumeOfTurnId)) {
+      return { kind: "resume_refused", code: "resume_superseded", message: "Another Cursor turn started first." };
+    }
+    // A rotation (a recycle, a forced new agent) left the interrupted turn on
+    // an agent this chat no longer runs: there is nothing here to resume.
+    if (resumeOfTurnId && (!runtime.sdkAgentId || runtime.sdkAgentId !== args.resumeAgentId)) {
+      return {
+        kind: "resume_refused",
+        code: "resume_agent_changed",
+        message: "This chat moved to a new Cursor agent since the turn stopped.",
+      };
+    }
+    // Every turn supersedes the interrupted one it would have resumed.
+    if (managed.cursorResumableTurn) delete managed.cursorResumableTurn;
+
     const turnId = args.turnId ?? randomUUID();
     const turnModel = managed.session.model;
     const turnModelId = managed.session.modelId;
@@ -71524,7 +71593,11 @@ export function createAgentChatService(args: {
 
     const displayText = args.displayText.trim();
     const userText = args.userText?.trim().length ? args.userText.trim() : displayText;
-    if (!args.optimisticCursorTurnStart) {
+    /** A resume's run started, and with it the turn's visible start. */
+    let resumeStarted = false;
+    if (resumeOfTurnId) {
+      // The resume sends no message; its start waits for Cursor's run below.
+    } else if (!args.optimisticCursorTurnStart) {
       emitPreparedUserMessage(managed, {
         text: userText,
         displayText,
@@ -71558,6 +71631,18 @@ export function createAgentChatService(args: {
     let promptSent = false;
     let cursorLaneGuidance: string | null = null;
     const compactOnly = args.compactOnly === true;
+    /** The run id before the send; set only once the send is made. */
+    let runIdBeforeSend: string | null | undefined;
+    /**
+     * Remember this turn for `resume_turn` once Cursor started its run (it may
+     * then have saved a step). A compaction is Cursor's summarize, which
+     * `resumeTurn` refuses.
+     */
+    const noteResumableTurn = (reason: CursorResumableTurn["reason"]): void => {
+      if (compactOnly || runIdBeforeSend === undefined || managed.runtime !== runtime) return;
+      if (!runtime.sdkAgentId || !runtime.sdkRunId || runtime.sdkRunId === runIdBeforeSend) return;
+      managed.cursorResumableTurn = { turnId, agentId: runtime.sdkAgentId, reason, at: nowIso() };
+    };
     try {
       // The model params do not depend on the prompt, so their catalog lookup
       // runs while the prompt is built below.
@@ -71568,8 +71653,9 @@ export function createAgentChatService(args: {
       // bucket rather than losing them with the abandoned prompt.
       const policy = runtime.sdkPolicy ?? resolveCursorSdkPolicy(managed.session);
       // A compaction sends no prompt, so all of its framing waits for the next
-      // real turn.
-      if (!compactOnly) {
+      // real turn. Neither does a resume: the framing stays staged for the next
+      // turn that sends one.
+      if (!compactOnly && !resumeOfTurnId) {
         const pendingTurnContext = consumePendingTurnContextPrefix(managed, false);
         consumedTurnContext = pendingTurnContext;
         if (pendingTurnContext?.composed) {
@@ -71638,7 +71724,22 @@ export function createAgentChatService(args: {
         args.onDispatched();
         args.onDispatched = undefined;
       }
-      if (args.onBackendDispatched) {
+      if (resumeOfTurnId) {
+        // Cursor's `run_started` (the bridge resolves this ack) is the resume
+        // taking: only now does the turn show, ahead of the run's first event.
+        const notify = args.onBackendDispatched;
+        args.onBackendDispatched = undefined;
+        runtime.pendingDispatchAck = {
+          turnId,
+          resolve: () => {
+            resumeStarted = true;
+            emitChatEvent(managed, { type: "status", turnStatus: "started", turnId, resumedFromTurnId: resumeOfTurnId });
+            captureTurnBeforeSha(managed);
+            emitChatEvent(managed, { type: "activity", ...initialTurnActivity(managed.session), turnId });
+            notify?.();
+          },
+        };
+      } else if (args.onBackendDispatched) {
         runtime.pendingDispatchAck = { turnId, resolve: args.onBackendDispatched };
         args.onBackendDispatched = undefined;
       }
@@ -71647,6 +71748,8 @@ export function createAgentChatService(args: {
       // flag set, so a second failure surfaces to the user.
       const canRecoverCursorThread = (reason: CursorSdkRecycleReason): boolean =>
         args.cursorRecoveryAttempt !== true
+        // A resume has no prompt to re-send; its failure leaves it resumable.
+        && !resumeOfTurnId
         // The other recoveries rotate to a new agent, which has nothing to compact.
         && (!compactOnly || reason === "stale_token")
         && !managed.closed
@@ -71673,6 +71776,7 @@ export function createAgentChatService(args: {
       // failed send into the turn after it. The durable copy is cleared with it.
       // A compaction cannot expire a run, so it leaves the flag for the next send.
       const forceExpireActiveRun = !compactOnly
+        && !resumeOfTurnId
         && (args.cursorRecoveryAttempt === true || managed.cursorSdkForceExpireNextSend === true);
       if (forceExpireActiveRun && managed.cursorSdkForceExpireNextSend) {
         managed.cursorSdkForceExpireNextSend = false;
@@ -71681,6 +71785,7 @@ export function createAgentChatService(args: {
 
       const silenceWatch = armCursorSdkSilenceWatch(runtime, turnId);
       promptSent = true;
+      runIdBeforeSend = runtime.sdkRunId;
       const sendPromise = runtime.sdk.sendPrompt({
         promptText,
         ...(images.length ? { images } : {}),
@@ -71691,6 +71796,7 @@ export function createAgentChatService(args: {
         // never do this — it would discard a turn still genuinely working.
         ...(forceExpireActiveRun ? { forceExpireActiveRun: true } : {}),
         ...(compactOnly ? { summarize: true } : {}),
+        ...(resumeOfTurnId ? { resumeTurn: true } : {}),
         // The recovery re-send is a distinct message to Cursor: a mid-turn
         // stale-token "continue" lands on the *same* resumed agent, where
         // reusing the first attempt's key could be deduped away into a silent
@@ -71795,6 +71901,7 @@ export function createAgentChatService(args: {
         if (managed.runtime !== runtime) return { kind: "settled" };
       }
       if (runtime.interrupted || resultStatus === "cancelled") {
+        noteResumableTurn("stopped");
         markSessionIdleWithFreshCache(managed);
         cancelQueuedSteers(managed, runtime, "interrupted");
         // A Stop that kept the queue runs it next (`keepQueueThroughStop`).
@@ -71802,6 +71909,7 @@ export function createAgentChatService(args: {
         emitChatEvent(managed, { type: "status", turnStatus: "interrupted", turnId });
         emitChatEvent(managed, { ...doneEvent, status: "interrupted" });
       } else if (resultStatus === "error" || doneEvent.status === "failed") {
+        noteResumableTurn("failed");
         markSessionIdleWithFreshCache(managed);
         // A failed compaction says nothing about the messages queued behind it,
         // so they still go, with the full chat.
@@ -71818,6 +71926,15 @@ export function createAgentChatService(args: {
 
       persistChatState(managed);
     } catch (error) {
+      // A resume that never started a run showed nothing: the caller falls back.
+      if (resumeOfTurnId && !resumeStarted) {
+        if (runtime.pendingDispatchAck?.turnId === turnId) runtime.pendingDispatchAck = undefined;
+        return {
+          kind: "resume_refused",
+          code: cursorSdkResumeRefusalCode(error) ?? "resume_failed",
+          message: readErrorMessage(error),
+        };
+      }
       // `args.onBackendDispatched` is cleared the moment the ack is registered,
       // so the second disjunct covers exactly the pre-registration window — a
       // throw from prompt composition or the send call itself.
@@ -71842,6 +71959,11 @@ export function createAgentChatService(args: {
       });
       if (ownsChat) {
         const classified = runtime.interrupted ? null : classifyCursorTurnFailure(managed, error);
+        noteResumableTurn(
+          runtime.interrupted
+            ? "stopped"
+            : isCursorSdkWorkerExitText(readErrorMessage(error)) ? "worker_exit" : "failed",
+        );
         if (classified) holdQueueIfUsageLimitFailure(managed, classified);
         cancelQueuedSteers(managed, runtime, runtime.interrupted ? "interrupted" : "failed");
         // A Stop that kept the queue runs it next (`keepQueueThroughStop`).
@@ -71916,7 +72038,7 @@ export function createAgentChatService(args: {
     args: CursorSdkTurnArgs,
   ): Promise<void> => {
     const first = await runCursorSdkTurnOnce(managed, args);
-    if (first.kind === "settled") return;
+    if (first.kind !== "recover") return;
 
     const { runtime, turn } = first;
     const { turnId } = turn;
@@ -83172,6 +83294,121 @@ export function createAgentChatService(args: {
       } finally {
         codexQueueStartHolds.delete(sessionId);
       }
+    });
+  };
+
+  /**
+   * `resume_turn` (ADE-350): continue an interrupted local Cursor turn (Stop, a
+   * failed run, a dead worker) from its last saved step with
+   * `agent.resumeTurn()`, as a new turn linked to it (`resumedFromTurnId`). The
+   * interrupted turn's transcript is left as it is. When Cursor refuses (it
+   * saved nothing, the turn finished, the run was sent with options the resume
+   * lacks, the agent is busy or changed), DAEX asks the agent to pick up the
+   * user's last request instead, as the quiet card's Restart does, on the same
+   * agent. Returns once the resumed run or the re-ask has started.
+   *
+   * The resumed turn is an ordinary turn from there: messages sent meanwhile
+   * queue or steer into it, the quiet watchdog watches it, its own Stop or
+   * failure makes it resumable in turn.
+   */
+  const resumeInterruptedCursorTurn = async (
+    managed: ManagedChatSession,
+    { sessionId, turnId, action }: AgentChatRecoverTurnArgs,
+  ): Promise<AgentChatRecoverTurnResult> => {
+    const interruptedTurnId = turnId.trim();
+    if (!interruptedTurnId) throw new Error("Resuming a turn requires a turn id.");
+    if (managed.session.provider !== "cursor") {
+      throw new AdeExpectedError(`${providerDisplayLabel(managed.session.provider, "The agent")} turns cannot be resumed.`, "user");
+    }
+    if (effectiveCursorRuntime(managed, null) === "cloud") {
+      throw new AdeExpectedError("Cursor Cloud turns cannot be resumed.", "user");
+    }
+    const resumable = managed.cursorResumableTurn;
+    if (!resumable || resumable.turnId !== interruptedTurnId) {
+      // A later turn started, or this one never reached Cursor: a stale card, not a fault.
+      throw new AdeExpectedError("This Cursor turn can no longer be resumed.", "user");
+    }
+    if (sessionTurnRunning(managed)) {
+      throw new AdeExpectedError("Cursor is working on another turn.", "user");
+    }
+    return await quietTurnHandler.runRecovery(sessionId, interruptedTurnId, "This Cursor turn is already being resumed.", async () => {
+      const emit = (state: TurnRecoveryState, message: string): void => {
+        quietTurnHandler.emitTurnRecovery(managed, { turnId: interruptedTurnId, state, message, automatic: false, action: "resume_turn" });
+        persistChatState(managed);
+      };
+      emit("recovering", "Resuming Cursor's interrupted turn.");
+      const resumedTurnId = randomUUID();
+      let markStarted!: () => void;
+      const started = new Promise<"started">((resolve) => {
+        markStarted = () => resolve("started");
+      });
+      const turn = runCursorSdkTurnOnce(managed, {
+        resumeOfTurnId: interruptedTurnId,
+        resumeAgentId: resumable.agentId,
+        promptText: "",
+        displayText: "",
+        attachments: [],
+        contextAttachments: [],
+        resolvedAttachments: [],
+        turnId: resumedTurnId,
+        onBackendDispatched: () => markStarted(),
+      });
+      let first: "started" | CursorSdkTurnOutcome;
+      try {
+        first = await Promise.race([started, turn]);
+      } catch (error) {
+        emit("failed", error instanceof Error ? error.message : String(error));
+        throw error;
+      }
+      if (first === "started") {
+        // The turn runs on; its own end settles it.
+        void turn.catch((error) => {
+          logger.warn("agent_chat.cursor_resume_turn_failed", {
+            sessionId,
+            turnId: resumedTurnId,
+            resumedFromTurnId: interruptedTurnId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+        logger.info("agent_chat.cursor_resume_turn_started", {
+          sessionId,
+          turnId: resumedTurnId,
+          resumedFromTurnId: interruptedTurnId,
+          reason: resumable.reason,
+        });
+        emit("recovered", "Cursor picked the turn up where it stopped.");
+        return {
+          action,
+          turnId: interruptedTurnId,
+          status: "resumed",
+          resume: { mode: "continued", turnId: resumedTurnId },
+        };
+      }
+      const refusal = first.kind === "resume_refused" ? first.code : "resume_failed";
+      if (refusal === "resume_superseded") {
+        emit("failed", "Another Cursor turn started first.");
+        throw new AdeExpectedError("This Cursor turn can no longer be resumed.", "user");
+      }
+      logger.info("agent_chat.cursor_resume_turn_refused", {
+        sessionId,
+        turnId: interruptedTurnId,
+        reason: resumable.reason,
+        refusal,
+        ...(first.kind === "resume_refused" ? { message: first.message } : {}),
+      });
+      try {
+        await sendMessage({
+          sessionId,
+          text: INTERRUPTED_TURN_REASK_TEXT,
+          // ADE's words on the user's click: an ADE row, not their bubble.
+          metadata: { hostContinuation: { reason: "interrupted_turn_recovery" } },
+        }, { awaitDispatch: true });
+      } catch (error) {
+        emit("failed", error instanceof Error ? error.message : String(error));
+        throw error;
+      }
+      emit("recovered", "Cursor couldn't continue the turn where it stopped, so it was asked to pick up your last request.");
+      return { action, turnId: interruptedTurnId, status: "resumed", resume: { mode: "re_asked", refusal } };
     });
   };
 

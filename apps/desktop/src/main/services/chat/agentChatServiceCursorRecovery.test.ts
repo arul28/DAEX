@@ -2430,6 +2430,69 @@ describe("createAgentChatService", () => {
       expect(laneGuidanceCount(nextRotatedPrompt)).toBe(0);
     });
 
+    it("resumes a stopped Cursor turn without its prompt, and asks again only when Cursor refuses", async () => {
+      process.env.CURSOR_API_KEY = "cursor-test-key";
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({
+        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+      });
+      const session = await service.createSession({
+        laneId: "lane-1",
+        provider: "cursor",
+        model: "composer-2",
+        modelId: "cursor/composer-2",
+      });
+      const refusal = Object.assign(new Error("Cursor SDK send failed: saved nothing of its turn"), { code: "resume_nothing_saved" });
+      let refuseResume = false;
+      let runs = 0;
+      // The worker's `run_started` for every send Cursor accepts; a refused
+      // resume never starts a run.
+      mockState.onCursorSendPrompt = (pooled) => {
+        const resume = mockState.cursorSdkSendCalls.at(-1)?.resumeTurn === true;
+        mockState.cursorSendPromptError = resume && refuseResume ? refusal : null;
+        if (mockState.cursorSendPromptError) return;
+        runs += 1;
+        pooled.bridge.onRunStarted?.({ agentId: pooled.agentId, runId: `cursor-run-${runs}` }, { runtime: "local" });
+      };
+      mockState.cursorSendPromptResult = { status: "cancelled" };
+      const statuses = (turnStatus: string) => events
+        .map((envelope) => envelope.event)
+        .filter((event): event is Extract<AgentChatEventEnvelope["event"], { type: "status" }> =>
+          event.type === "status" && event.turnStatus === turnStatus);
+      const userMessages = () => events.filter((envelope) => envelope.event.type === "user_message").length;
+
+      await service.sendMessage({ sessionId: session.id, text: "Write the eight step files." }, { awaitDispatch: true });
+      await vi.waitFor(() => expect(statuses("interrupted")).toHaveLength(1));
+      await vi.waitFor(() => expect(service.hasActiveWorkloads()).toBe(false));
+      const stoppedTurnId = statuses("interrupted")[0]!.turnId!;
+      const userMessagesBeforeResume = userMessages();
+
+      const resumed = await service.recoverTurn({ sessionId: session.id, turnId: stoppedTurnId, action: "resume_turn" });
+      expect(mockState.cursorSdkSendCalls[1]).toMatchObject({ resumeTurn: true, promptText: "" });
+      expect(resumed.resume?.mode).toBe("continued");
+      const resumedTurnId = resumed.resume?.mode === "continued" ? resumed.resume.turnId : "";
+      expect(statuses("started").find((event) => event.turnId === resumedTurnId)?.resumedFromTurnId).toBe(stoppedTurnId);
+      // The interrupted turn's transcript stays as it was: nothing is re-sent as the user.
+      expect(userMessages()).toBe(userMessagesBeforeResume);
+      await vi.waitFor(() => expect(statuses("interrupted")).toHaveLength(2));
+      await vi.waitFor(() => expect(service.hasActiveWorkloads()).toBe(false));
+
+      // The resumed turn superseded the first one.
+      await expect(service.recoverTurn({ sessionId: session.id, turnId: stoppedTurnId, action: "resume_turn" }))
+        .rejects.toThrow("can no longer be resumed");
+      expect(mockState.cursorSdkSendCalls).toHaveLength(2);
+
+      // Cursor refuses: one re-ask of the last request, in DAEX's words.
+      refuseResume = true;
+      mockState.cursorSendPromptResult = null;
+      const reasked = await service.recoverTurn({ sessionId: session.id, turnId: resumedTurnId, action: "resume_turn" });
+      expect(reasked.resume).toEqual({ mode: "re_asked", refusal: "resume_nothing_saved" });
+      expect(mockState.cursorSdkSendCalls).toHaveLength(4);
+      expect(mockState.cursorSdkSendCalls[2]).toMatchObject({ resumeTurn: true });
+      expect(mockState.cursorSdkSendCalls[3]).not.toHaveProperty("resumeTurn");
+      expect(String(mockState.cursorSdkSendCalls[3]?.promptText)).toContain("Resume the interrupted work from the user's last request.");
+    });
+
     it("recreates the Cursor SDK agent with recovery context when resume state is missing", async () => {
       process.env.CURSOR_API_KEY = "cursor-test-key";
       const { service } = createService();
