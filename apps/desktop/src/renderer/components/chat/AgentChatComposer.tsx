@@ -4675,13 +4675,17 @@ function AgentChatComposerImpl({
       retryPending?: ChatAttachmentPendingImage;
     } = {},
   ) => {
+    // Copy the list before the first await. The upload picker's FileList is
+    // live: clearing the input (so the same file can be picked again) empties
+    // it in Chromium, and the paperclip then attached nothing.
+    const pickedFiles = files ? Array.from(files) : [];
     const retryPending = options.retryPending ?? null;
     const ownerEpoch = attachmentSessionEpochRef.current;
     const sessionSwitched = () => attachmentSessionEpochRef.current !== ownerEpoch;
     // A retry that cannot start stays failed, with the reason, rather than "Saving" forever.
     const failRetry = (message: string | AttachmentError) => {
       if (sessionSwitched()) return;
-      if (retryPending) failPendingImageAttachment(retryPending.id, message, () => void addFileAttachmentsRef.current(files, options));
+      if (retryPending) failPendingImageAttachment(retryPending.id, message, () => void addFileAttachmentsRef.current(pickedFiles, options));
     };
     if (attachmentPersistenceUnavailableReason) {
       setAttachError(attachmentPersistenceUnavailableReason);
@@ -4693,7 +4697,7 @@ function AgentChatComposerImpl({
       failRetry(attachBlockedReason ?? "Attachments are unavailable right now.");
       return;
     }
-    if (!files?.length) return;
+    if (!pickedFiles.length) return;
     // A retry already holds its slot, and runs beside a batch still in flight.
     if (!retryPending) {
       if (parallelChatMode && attachmentSlotsUsed >= PARALLEL_CHAT_MAX_ATTACHMENTS) return;
@@ -4715,7 +4719,7 @@ function AgentChatComposerImpl({
       // machine, and asking again mid-batch would only widen the window in
       // which half the files were staged under a different contract.
       const stagingMode = await readAttachmentStagingMode(attachmentApiPin, attachmentApi);
-      for (const file of Array.from(files)) {
+      for (const file of pickedFiles) {
         if (sessionSwitched()) break;
         if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
           setAttachError("Files were not attached because the selected project or machine changed. Attach them again.");
