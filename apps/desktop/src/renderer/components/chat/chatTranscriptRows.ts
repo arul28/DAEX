@@ -3689,14 +3689,16 @@ export function appendCollapsedChatTranscriptEvent(
 
   if (event.type === "pending_input_resolved") {
     context?.resolvedInputItemIds.add(event.itemId);
-    // "Still waiting on you" is about one open card: it goes when that card closes.
+    // "Still waiting on you" is about one open card: it goes when that card
+    // closes, from every turn that reminded about it. Each removal shifts the
+    // rows after it, so the indexes are read again after each one.
     if (context) {
-      for (const stalledIndex of [...context.stalledRowIndexByTurn.values()]) {
-        const stalled = rows[stalledIndex]?.event;
-        if (stalled?.type === "codex_turn_stalled" && stalled.pendingItemId === event.itemId) {
-          removeCollapsedTranscriptRow(rows, context, stalledIndex);
-          break;
-        }
+      const reminderIndex = (): number | undefined => [...context.stalledRowIndexByTurn.values()].find((index) => {
+        const stalled = rows[index]?.event;
+        return stalled?.type === "codex_turn_stalled" && stalled.pendingItemId === event.itemId;
+      });
+      for (let index = reminderIndex(); index !== undefined; index = reminderIndex()) {
+        removeCollapsedTranscriptRow(rows, context, index);
       }
     }
     return;

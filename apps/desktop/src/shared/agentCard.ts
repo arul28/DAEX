@@ -19,6 +19,7 @@
 import { BRAND } from "./brand";
 import { claudeApprovalOptionsOfferSession } from "./claudePermissionDialog";
 import { readNativeInputCard } from "./nativeInputCards";
+import { sessionAllowButtonLabel } from "./sessionAllowLabel";
 import { providerDisplayName } from "./pendingInputLabels";
 import { redactCommandLine } from "./secretRedaction";
 import type { PendingInputOption, PendingInputQuestion, PendingInputRequest, PendingInputSource, PendingInputSubagent } from "./types/chat";
@@ -406,11 +407,14 @@ export function buildToolApprovalAgentCard(input: ToolApprovalAgentCardInput): A
       : tool
         ? { label: tool, verbatim: null }
         : null;
+  // The grant code's own words for what it remembers (`sessionAllowButtonLabel`),
+  // so the card never claims less than "Allow for this chat" allows.
+  const grantLabel = sessionAllowButtonLabel(input.request);
   const allowForChat = !input.offersAllowForChat
     ? null
     : command
-      ? { label: AGENT_CARD_LABELS.allowCommandForChat, scope: "command" as const }
-      : { label: tool ? AGENT_CARD_LABELS.allowToolForChat(tool) : AGENT_CARD_LABELS.allowServerForChat, scope: "tool" as const };
+      ? { label: grantLabel ?? AGENT_CARD_LABELS.allowCommandForChat, scope: "command" as const }
+      : { label: grantLabel ?? (tool ? AGENT_CARD_LABELS.allowToolForChat(tool) : AGENT_CARD_LABELS.allowServerForChat), scope: "tool" as const };
   const headline = readText(input.request.title)
     ?? (subject ? AGENT_CARD_LABELS.approveHeadline(tool ?? (command ? "this command" : subject.label)) : "Approval needed");
   return {

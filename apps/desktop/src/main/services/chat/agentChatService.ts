@@ -35338,11 +35338,14 @@ export function createAgentChatService(args: {
         if (runtime?.kind === "cursor") {
           settleCursorPermissionWaiters(managed, runtime, providerReason(CURSOR_PERMISSION_WAITER_CLOSED_REASON));
         }
+        // With no live runtime its own cards still close; and DAEX's own with them.
+        closeLocal("cursor", "ade");
         break;
       case "droid":
         if (runtime?.kind === "droid") {
           settleDroidPermissionWaiters(managed, runtime, providerReason("Droid tool approval was cancelled because the session closed."));
         }
+        closeLocal("droid", "ade");
         break;
       case "copilot":
         closeLocal("copilot", "ade");
