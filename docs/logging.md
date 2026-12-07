@@ -323,7 +323,8 @@ account (so retries dedupe):
 - `ade_lifecycle_email_sent` for a lifecycle email campaign
   (`src/lifecycleEmail/engine.ts`), at most one per account, campaign and
   occurrence: `campaign_id`, `category` and `variant` (`sent`, or `held_out`
-  for the campaign's ~10% holdout that gets no email). Never the address.
+  for the campaign's ~10% holdout that gets no email; the one-time
+  `launch_live` letter has no holdout). Never the address.
 - DAEX Cloud product facts (creates, grows, refusals, plan changes) from
   `src/cloud/analytics.ts`, because the server decides them for every client.
 
