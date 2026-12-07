@@ -7,6 +7,8 @@ import { spawnSync } from "node:child_process";
 
 const cleanupScript = path.resolve("scripts", "windows-uninstall-cleanup.ps1");
 const installedProductSmokeScript = path.resolve("scripts", "windows-installed-product-smoke.ps1");
+const updateOverStableSmokeScript = path.resolve("scripts", "windows-update-over-stable-smoke.ps1");
+const smokeHelpersScript = path.resolve("scripts", "windows-smoke-helpers.ps1");
 const cliWrapperScript = path.resolve("scripts", "ade-cli-windows-wrapper.cmd");
 const installSetupScript = path.resolve("scripts", "windows-install-setup.ps1");
 const standaloneInstallerScript = path.resolve("..", "ade-cli", "scripts", "install-runtime.ps1");
@@ -113,18 +115,18 @@ test("Windows standalone installer path normalizer is executable PowerShell", {
 });
 
 /**
- * The two desktop-owned PowerShell scripts, parsed on a real host.
+ * The desktop-owned PowerShell scripts, parsed on a real host.
  *
- * Neither has a harness anywhere else: the uninstall cleanup only runs from an
- * NSIS uninstaller and the installed-product smoke only runs on a packaging
- * runner, so a syntax error in either surfaces during an uninstall or a release
- * rather than in CI. Parsing is not execution, so this costs a process and
+ * None has a harness anywhere else: the uninstall cleanup only runs from an
+ * NSIS uninstaller and the smokes only run on a packaging runner, so a syntax
+ * error in any of them surfaces during an uninstall or a release rather than
+ * in CI. Parsing is not execution, so this costs a process and
  * proves the file is at least PowerShell.
  */
 test("Windows desktop PowerShell scripts parse", {
   skip: process.platform !== "win32",
 }, () => {
-  for (const script of [cleanupScript, installedProductSmokeScript]) {
+  for (const script of [cleanupScript, installedProductSmokeScript, updateOverStableSmokeScript, smokeHelpersScript]) {
     const probe = [
       "$tokens = $null",
       "$errors = $null",

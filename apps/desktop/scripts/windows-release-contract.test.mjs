@@ -722,15 +722,15 @@ test("CI runs Windows tests but never builds installers -- packaging belongs to 
   assert.match(ciWorkflow, /windows-foundation:/);
   const ciPass = jobBlock(ciWorkflow, "ci-pass", null);
   assert.match(ciPass, /- windows-foundation/);
-  // The signed release path carries the packaging + installed-product smoke.
+  // The signed release path carries the packaging, the installed-product
+  // smoke and the update over the last stable.
   assert.match(releaseWorkflow, /dist:win:signed/);
   assert.match(releaseWorkflow, /windows-installed-product-smoke\.ps1/);
-  const installedSmoke = fs.readFileSync(
-    path.join(desktopRoot, "scripts", "windows-installed-product-smoke.ps1"),
-    "utf8",
-  );
+  assert.match(releaseWorkflow, /windows-update-over-stable-smoke\.ps1/);
+  const readScript = (name) => fs.readFileSync(path.join(desktopRoot, "scripts", name), "utf8");
+  const installedSmoke = readScript("windows-installed-product-smoke.ps1");
   assert.match(installedSmoke, /Stop-InstalledProductProcesses/);
-  assert.match(installedSmoke, /ExecutablePath/);
+  assert.match(readScript("windows-smoke-helpers.ps1"), /ExecutablePath/);
   assert.match(installedSmoke, /missing-executable repair/);
 });
 

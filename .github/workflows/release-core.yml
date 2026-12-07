@@ -871,6 +871,24 @@ jobs:
           $repeat = if ("${{ inputs.windows_proof }}" -eq "true") { 10 } else { 0 }
           & apps/desktop/scripts/windows-installed-product-smoke.ps1 -InstallerPath $installers[0].FullName -FreshInstallRepeat $repeat
 
+      # People update in place, not from a fresh install: the app stops its
+      # brain with uninstallRuntimeService, then electron-updater starts this
+      # installer with --updated /S --force-run. This installs the last public
+      # stable, adds a project and a chat, and takes that path twice (stable to
+      # this build, then this build to itself, which is the next release's
+      # update). It fails when the pre-update check refuses, the brain does
+      # not come back on this version, or the project or chat is lost.
+      - name: Update the last stable release to this build
+        shell: pwsh
+        timeout-minutes: 20
+        env:
+          # Only raises the API rate limit; the script sets DO_NOT_TRACK itself.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $installers = @(Get-ChildItem "apps/desktop/release/DAEX-[0-9]*-win-x64.exe" -File)
+          if ($installers.Count -ne 1) { throw "Expected exactly one signed Windows installer, found $($installers.Count)." }
+          & apps/desktop/scripts/windows-update-over-stable-smoke.ps1 -InstallerPath $installers[0].FullName
+
       # The same check as the old-database one in smoke-mac-x64's validation.
       - name: Open the last stable release's database
         env:
