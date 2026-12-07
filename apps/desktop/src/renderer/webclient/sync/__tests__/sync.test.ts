@@ -1093,7 +1093,7 @@ describe("browser sync connection and client", () => {
     const connection = new SyncConnection({ socketFactory: factory, document: null });
 
     const connectPromise = connection.connect(environment, [
-      { url: "wss://direct.example:8787#bad-fragment", kind: "explicit", dialable: true },
+      { url: "wss://direct.example:8787#bad-fragment", kind: "explicitWss", dialable: true },
       { url: "ws://127.0.0.1:8788", kind: "loopback", dialable: true },
     ]);
     await vi.advanceTimersByTimeAsync(0);

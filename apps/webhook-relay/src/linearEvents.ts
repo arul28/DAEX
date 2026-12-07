@@ -331,16 +331,17 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
 
   // Agent sessions belong to the person who started them, not to whichever
   // account owns the org mapping: route first, then store under that account.
+  // Resolve the org's current account mapping inside the INSERT so a concurrent
+  // registration during signature verification cannot leave the row unowned.
   const agentRoute = eventType === "AgentSessionEvent"
     ? await routeLinearAgentSessionEvent(env, organizationId, action, payload, receivedAt)
     : null;
-  const storedAccountId = agentRoute
-    ? (agentRoute.routed ? agentRoute.accountId : null)
-    : organization?.account_id ?? null;
   await env.DB
     .prepare(`
       insert or ignore into linear_events(org_id, event_id, event_type, action, received_at, body, account_id, routed_account_id)
-      values (?, ?, ?, ?, ?, ?, ?, ?)
+      values (?, ?, ?, ?, ?, ?,
+        case when ? = 1 then ? else (select account_id from linear_organizations where org_id = ? limit 1) end,
+        ?)
     `)
     .bind(
       organizationId,
@@ -349,7 +350,9 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
       action,
       receivedAt,
       rawBody,
-      storedAccountId,
+      agentRoute ? 1 : 0,
+      agentRoute?.routed ? agentRoute.accountId : null,
+      organizationId,
       agentRoute?.routed ? agentRoute.accountId : null,
     )
     .run();

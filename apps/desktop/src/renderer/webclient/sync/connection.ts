@@ -212,6 +212,13 @@ class RelayReadyNegotiationTimeoutError extends Error {
   }
 }
 
+class RetryWithoutConnectionAttemptError extends Error {
+  constructor(readonly payload: SyncHelloErrorPayload) {
+    super(payload.message || "Retrying sync handshake without connectionAttempt metadata.");
+    this.name = "RetryWithoutConnectionAttemptError";
+  }
+}
+
 export type AccountPairAndConnectArgs = {
   endpoints: BrowserDialCandidate[];
   peer: SyncPeerMetadata;
@@ -676,7 +683,11 @@ export class SyncConnection {
       error: null,
     });
     const correlationId = browserConnectionCorrelationId();
-    const connectionAttempt = this.nextConnectionAttempt();
+    // Only attach `connectionAttempt` arbitration metadata when multiple routes
+    // actually race (Happy Eyeballs). Single-route dials omit it so a skewed
+    // browser clock cannot trigger an `invalid_hello` rejection on keyless
+    // direct pairings.
+    const connectionAttempt = dialable.length > 1 ? this.nextConnectionAttempt() : undefined;
     // The route this connection last used, when it has one: the stored record
     // can still name an older route.
     const lastGood = dialable.some((candidate) => candidate.url === this.lastConnectedEndpoint)
@@ -704,9 +715,34 @@ export class SyncConnection {
       );
       return;
     } catch (error) {
-      lastError = error instanceof Error ? error : new Error(String(error));
-      if (lastError instanceof StaleSocketAttemptError) throw lastError;
-      this.cleanupSocket();
+      if (error instanceof RetryWithoutConnectionAttemptError) {
+        // The host rejected `hello` while `connectionAttempt` was present (for
+        // example, a browser clock skewed beyond the host's timestamp window).
+        // Fall back to serial dialing without `connectionAttempt` so late
+        // routes cannot replace each other and valid pairings stay intact.
+        for (let index = 0; index < dialable.length; index += 1) {
+          const candidate = dialable[index]!;
+          try {
+            await this.raceConnectCandidates(
+              environment,
+              [candidate],
+              correlationId,
+              () => openTimeoutFor(candidate, index),
+              undefined,
+            );
+            return;
+          } catch (serialError) {
+            lastError = serialError instanceof Error ? serialError : new Error(String(serialError));
+            if (lastError instanceof StaleSocketAttemptError) throw lastError;
+            this.cleanupSocket();
+            if (this.isTerminalConnectionError(lastError)) break;
+          }
+        }
+      } else {
+        lastError = error instanceof Error ? error : new Error(String(error));
+        if (lastError instanceof StaleSocketAttemptError) throw lastError;
+        this.cleanupSocket();
+      }
     }
     const message = lastError?.message ?? `Failed to connect to ${BRAND.NAME} machine.`;
     if (this.isTerminalConnectionError(lastError)) {
@@ -731,7 +767,7 @@ export class SyncConnection {
     dialable: BrowserDialCandidate[],
     correlationId: string,
     openTimeoutFor: (candidate: BrowserDialCandidate, index: number) => number,
-    connectionAttempt: NonNullable<SyncPeerMetadata["connectionAttempt"]>,
+    connectionAttempt: NonNullable<SyncPeerMetadata["connectionAttempt"]> | undefined,
   ): Promise<void> {
     const operationGeneration = this.operationGeneration;
     await new Promise<void>((resolve, reject) => {
@@ -739,8 +775,9 @@ export class SyncConnection {
       let nextIndex = 0;
       let completedCount = 0;
       let lastError: Error | null = null;
+      let deferredRelayAccountError: SyncConnectionError | null = null;
       let staggerTimer: ReturnType<typeof setTimeout> | null = null;
-      const inFlight = new Set<{ cancel: (reason: string) => void }>();
+      const inFlight = new Set<{ cancel: (reason: string) => void; throughRelay: boolean }>();
 
       const clearStagger = () => {
         if (staggerTimer !== null) {
@@ -766,6 +803,16 @@ export class SyncConnection {
         reject(new StaleSocketAttemptError());
       };
       this.pendingAttemptCancel = cancelRace;
+
+      const hasViableDirectCandidate = (excluding?: { cancel: (reason: string) => void }) => {
+        for (const handle of inFlight) {
+          if (handle !== excluding && !handle.throughRelay) return true;
+        }
+        for (let i = nextIndex; i < dialable.length; i += 1) {
+          if (!browserEndpointRequiresRelayAccess(dialable[i]!)) return true;
+        }
+        return false;
+      };
 
       const scheduleNextStagger = () => {
         clearStagger();
@@ -800,22 +847,39 @@ export class SyncConnection {
           operationGeneration,
           {
             hasOtherCandidates: () => inFlight.size > 1 || nextIndex < dialable.length,
+            hasViableDirect: () => hasViableDirectCandidate(handle),
             onWin: (socket, payload, bindLiveHandlers) => {
-              if (settled || operationGeneration !== this.operationGeneration) {
+              if (
+                settled
+                || operationGeneration !== this.operationGeneration
+                || this.pendingAttemptCancel !== cancelRace
+              ) {
                 return false;
               }
               settled = true;
               inFlight.delete(handle);
               cancelAll("Lost Happy Eyeballs race", handle);
-              if (this.pendingAttemptCancel === cancelRace) this.pendingAttemptCancel = null;
+              this.pendingAttemptCancel = null;
+              if (this.reconnectTimer) {
+                clearTimeout(this.reconnectTimer);
+                this.reconnectTimer = null;
+              }
               const generation = ++this.connectionGeneration;
               this.outboundSendPending = 0;
               this.ws = socket;
               this.lastInboundAtMs = Date.now();
               this.envelopeChunks.reset();
               bindLiveHandlers(generation);
-              if (!this.finishConnected(socket, environment, candidate.url, payload, generation)) {
-                reject(new StaleSocketAttemptError());
+              try {
+                if (!this.finishConnected(socket, environment, candidate.url, payload, generation)) {
+                  reject(new StaleSocketAttemptError());
+                  return false;
+                }
+              } catch (error) {
+                if (this.isCurrentSocket(socket, generation)) {
+                  this.cleanupSocket();
+                }
+                reject(error instanceof Error ? error : new Error(String(error)));
                 return false;
               }
               resolve();
@@ -828,19 +892,45 @@ export class SyncConnection {
                 cancelRace();
                 return;
               }
-              lastError = error;
-              if (this.isTerminalConnectionError(error)) {
+              if (error instanceof RetryWithoutConnectionAttemptError) {
                 settled = true;
-                cancelAll("Terminal connection error");
+                cancelAll("Retrying without connectionAttempt metadata");
                 if (this.pendingAttemptCancel === cancelRace) this.pendingAttemptCancel = null;
                 reject(error);
                 return;
+              }
+              // Keep `relay_account_required` scoped to the Relay candidate
+              // while a direct route is still viable; only fail terminally if
+              // no direct route succeeds.
+              if (
+                handle.throughRelay
+                && error instanceof SyncConnectionError
+                && error.code === "relay_account_required"
+                && hasViableDirectCandidate()
+              ) {
+                deferredRelayAccountError = error;
+                lastError = error;
+              } else {
+                lastError = error;
+                if (this.isTerminalConnectionError(error)) {
+                  settled = true;
+                  cancelAll("Terminal connection error");
+                  if (this.pendingAttemptCancel === cancelRace) this.pendingAttemptCancel = null;
+                  reject(error);
+                  return;
+                }
               }
               completedCount += 1;
               if (completedCount >= dialable.length) {
                 settled = true;
                 clearStagger();
                 if (this.pendingAttemptCancel === cancelRace) this.pendingAttemptCancel = null;
+                if (deferredRelayAccountError) {
+                  this.shouldReconnect = false;
+                  this.setStatus({ state: "error", error: deferredRelayAccountError.message });
+                  reject(deferredRelayAccountError);
+                  return;
+                }
                 reject(lastError ?? new Error(`Failed to connect to ${BRAND.NAME} machine.`));
                 return;
               }
@@ -866,10 +956,11 @@ export class SyncConnection {
     candidate: BrowserDialCandidate,
     correlationId: string,
     openTimeoutMs: number,
-    connectionAttempt: NonNullable<SyncPeerMetadata["connectionAttempt"]>,
+    connectionAttempt: NonNullable<SyncPeerMetadata["connectionAttempt"]> | undefined,
     operationGeneration: number,
     callbacks: {
       hasOtherCandidates: () => boolean;
+      hasViableDirect: () => boolean;
       onWin: (
         socket: WebSocketLike,
         payload: SyncHelloOkPayload,
@@ -877,7 +968,7 @@ export class SyncConnection {
       ) => boolean;
       onFail: (error: Error) => void;
     },
-  ): { cancel: (reason: string) => void; start: () => void } {
+  ): { cancel: (reason: string) => void; start: () => void; throughRelay: boolean } {
     const throughRelay = browserEndpointRequiresRelayAccess(candidate);
     let cancelled = false;
     let currentCancel: ((reason: string) => void) | null = null;
@@ -1025,8 +1116,17 @@ export class SyncConnection {
         }
         if (envelope.type === "hello_error") {
           const payload = envelope.payload as SyncHelloErrorPayload;
+          if (connectionAttempt && payload.code === "invalid_hello") {
+            failAttempt(new RetryWithoutConnectionAttemptError(payload), "Retry without connectionAttempt");
+            return;
+          }
+          const deferRelayAccountRequired =
+            throughRelay
+            && payload.code === "relay_account_required"
+            && callbacks.hasViableDirect();
           const error = this.handleAuthFailure(environment, payload, {
             suppressNonTerminalErrorStatus: callbacks.hasOtherCandidates(),
+            deferRelayAccountRequired,
           });
           failAttempt(error, "Authentication rejected");
           if (error.code === "attributed_auth_failed") {
@@ -1110,6 +1210,7 @@ export class SyncConnection {
         currentCancel?.(reason);
       },
       start: () => runAttempt(throughRelay),
+      throughRelay,
     };
   }
 
@@ -1346,7 +1447,7 @@ export class SyncConnection {
     isStillActive: () => boolean,
     environment: WebClientEnvironmentRecord,
     preparedAuth: PreparedPairedHelloAuth,
-    connectionAttempt: NonNullable<SyncPeerMetadata["connectionAttempt"]>,
+    connectionAttempt: NonNullable<SyncPeerMetadata["connectionAttempt"]> | undefined,
   ): Promise<void> {
     const { dpop, relayAccountToken } = await preparedAuth;
     if (!isStillActive() || socket.readyState !== SOCKET_OPEN) return;
@@ -1358,7 +1459,7 @@ export class SyncConnection {
         deviceType: "browser" as SyncPeerMetadata["deviceType"],
         siteId: environment.siteId,
         dbVersion: 0,
-        connectionAttempt,
+        ...(connectionAttempt ? { connectionAttempt } : {}),
         capabilities: [
           SYNC_RELAY_REAUTHORIZE_V1_CAPABILITY,
           SYNC_INVALIDATION_ONLY_V1_CAPABILITY,
@@ -1749,7 +1850,10 @@ export class SyncConnection {
   private handleAuthFailure(
     environment: WebClientEnvironmentRecord,
     payload: SyncHelloErrorPayload,
-    options: { suppressNonTerminalErrorStatus?: boolean } = {},
+    options: {
+      suppressNonTerminalErrorStatus?: boolean;
+      deferRelayAccountRequired?: boolean;
+    } = {},
   ): SyncConnectionError {
     if (payload.code === "connection_attempt_superseded") {
       return new SyncConnectionError(
@@ -1765,8 +1869,10 @@ export class SyncConnection {
       return new SyncConnectionError(message, payload.code, payload);
     }
     if (payload.code === "relay_account_required") {
-      this.shouldReconnect = false;
-      this.setStatus({ state: "error", error: payload.message });
+      if (!options.deferRelayAccountRequired) {
+        this.shouldReconnect = false;
+        this.setStatus({ state: "error", error: payload.message });
+      }
       return new SyncConnectionError(payload.message, "relay_account_required", payload);
     }
     // These account/host states are not a reason to destroy a saved pairing, so they must not
@@ -2011,7 +2117,15 @@ export class SyncConnection {
     if (this.connectionGeneration !== generation || this.ws !== socket) return;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (!this.environment || !this.shouldReconnect || !visible(this.documentRef)) return;
+      if (
+        !this.environment
+        || !this.shouldReconnect
+        || !visible(this.documentRef)
+        || this.isConnected()
+        || this.pendingAttemptCancel !== null
+      ) {
+        return;
+      }
       void this.connectWithCandidates(this.environment, this.endpoints).catch(() => {
         if (this.shouldReconnect) this.scheduleReconnect();
       });
@@ -2049,7 +2163,14 @@ export class SyncConnection {
       return;
     }
     if (!this.environment || !this.shouldReconnect) return;
-    if (this.reconnectTimer || this.status.state === "connecting" || this.status.state === "reconnecting") return;
+    if (
+      this.reconnectTimer
+      || this.pendingAttemptCancel !== null
+      || this.status.state === "connecting"
+      || this.status.state === "reconnecting"
+    ) {
+      return;
+    }
     this.scheduleReconnect(this.visibilityReconnectDelayMs());
   };
 

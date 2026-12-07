@@ -1241,6 +1241,12 @@ extension SyncService {
       }
     }()
     let (instances, chats, _, _) = await (instancesTask, chatsTask, overviewTask, accountState)
+    if !Task.isCancelled,
+       AccountService.shared.isPairingCommitAuthorized(owner),
+       let currentOrigin = cloudProjectOrigin,
+       currentOrigin != origin {
+      await CloudAtRestStore.shared.refreshOverview(origin: currentOrigin, client: client)
+    }
     if seededInstances == nil,
        instances != nil,
        let seededAt = bootstrappedCloudInstancesAt,

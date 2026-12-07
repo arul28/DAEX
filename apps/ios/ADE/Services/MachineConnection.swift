@@ -220,6 +220,7 @@ final class MachineConnection {
     generation &+= 1
     runTask?.cancel()
     runTask = nil
+    discardPendingRosterSave()
     waitingToRetry = false
     closeSocket(reason: reason)
     if clearAttention {
