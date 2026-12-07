@@ -288,6 +288,8 @@ private let workUserSegmentsCache: NSCache<NSString, WorkUserSegmentsCacheBox> =
 func workUserMessageSegments(_ message: WorkChatMessage) -> [WorkUserBubbleSegment]? {
   // ADE's own message is one folded row, never pieces of a bubble.
   guard message.adeReason == nil else { return nil }
+  // A scheduled prompt is one expandable row too; that row ignores segments.
+  guard message.scheduledWakeLine == nil else { return nil }
   let text = message.markdown
   guard text.utf8.count >= workUserSplitCharacterThreshold else { return nil }
   // A comment card or a quote is drawn whole: cutting at a blank line would

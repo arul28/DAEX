@@ -43,6 +43,7 @@ import type {
   AgentChatScheduledWorkItem,
   CtoHistoryPage,
   CtoReadHistoryArgs,
+  AgentChatMessageSessionResult,
   AgentChatSendArgs,
   AgentChatSession,
   AgentChatSessionSummary,
@@ -292,7 +293,12 @@ export interface CtoOperatorToolDeps {
     sessionId: string;
     title?: string | null;
   }) => Promise<AgentChatSession>;
-  sendChatMessage: (args: AgentChatSendArgs) => Promise<void>;
+  /**
+   * Delivers like `chat.messageSession` with kind `auto`: an idle chat starts a
+   * turn, a chat mid-turn takes it as a steer or a queued message instead of
+   * refusing it ("Turn already active").
+   */
+  sendChatMessage: (args: Pick<AgentChatSendArgs, "sessionId" | "text" | "metadata">) => Promise<{ delivery?: AgentChatMessageSessionResult["delivery"] } | void>;
   interruptChat: (args: AgentChatInterruptArgs) => Promise<void>;
   ensureCtoSession: (args: {
     laneId: string;
@@ -878,6 +884,12 @@ function cloudChatAccessFields(provider: string, permissionMode: string): Record
     ? undefined
     : (Object.keys(GENERIC_BY_LEVEL) as PermissionLevel[]).find((candidate) => GENERIC_BY_LEVEL[candidate] === permissionMode);
   return level ? { permissionMode, ...permissionFieldsForLevel(provider, level) } : { permissionMode };
+}
+
+/** `queued` tells the CTO its message waits for the running turn to end. */
+function deliveryField(result: unknown): { delivery?: string } {
+  const delivery = result && typeof result === "object" ? (result as { delivery?: unknown }).delivery : undefined;
+  return typeof delivery === "string" ? { delivery } : {};
 }
 
 /**
@@ -1497,11 +1509,17 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       try {
         const target = await remoteMachineForChat(sessionId, machine, project);
         if (target) {
-          await runRemote(target, { domain: "chat", action: "sendMessage", args: { sessionId, text, metadata: sentByCto } });
-          return { success: true, ...onMachine(target), sessionId };
+          // messageSession, not sendMessage: a chat mid-turn takes the message
+          // as a steer or a queued message instead of refusing it.
+          const remote = await runRemote(target, {
+            domain: "chat",
+            action: "messageSession",
+            args: { sessionId, text, kind: "auto", metadata: sentByCto },
+          });
+          return { success: true, ...onMachine(target), sessionId, ...deliveryField(remote) };
         }
-        await deps.sendChatMessage({ sessionId, text, metadata: sentByCto });
-        return { success: true, sessionId };
+        const sent = await deps.sendChatMessage({ sessionId, text, metadata: sentByCto });
+        return { success: true, sessionId, ...deliveryField(sent) };
       } catch (error) {
         return { success: false, error: getErrorMessage(error) };
       }

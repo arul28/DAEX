@@ -4555,6 +4555,16 @@ const CHAT_ACTION_SCOPE = new Map<string, "mesh" | "self">([
 const SCOPED_CHAT_ACTIONS: ReadonlySet<string> = new Set(CHAT_ACTION_SCOPE.keys());
 
 /**
+ * `self` actions the CTO thread (and a scout) may also aim at a chat it
+ * started: continuing a child's usage-limited turn is supervising it, and the
+ * CTO's own `runMachineAction` already reaches the same actions.
+ */
+const CTO_CHILD_USAGE_LIMIT_ACTIONS: ReadonlySet<string> = new Set([
+  "resumeUsageLimitNow",
+  "continueUsageLimitOnAlternate",
+]);
+
+/**
  * Chat actions whose caller the runtime stamps as `runtimeActor`: everything
  * an agent can use to create a chat, change its permissions, or start a CLI
  * agent. `startLaunch` carries its create fields under `chat.create`.
@@ -4639,6 +4649,7 @@ function scopeChatAdeActionArgs(
   action: string,
   chatArgs: Record<string, unknown>,
   domain: "chat" | "session" = "chat",
+  options: { callerIsCtoThread?: boolean } = {},
 ): Record<string, unknown> {
   const method = `run_ade_action:${domain}.${action}`;
   if (action === "armWait") {
@@ -4721,15 +4732,26 @@ function scopeChatAdeActionArgs(
   // agent may take the subagent's hand back down; otherwise it stays raised
   // (and holds the lane out of Focus) until the person opens the subagent.
   // The service only lowers a hand an agent raised, never a person's.
-  const requestedDescendantAsk = action === "clearAsk"
-    && requestedSessionId != null
+  const requestedDescendant = (): boolean => requestedSessionId != null
     && crossMachineMoveRelation(callerChatSessionId, requestedSessionId, (sessionId) =>
       runtime.agentChatService?.getChatParentSessionId?.(sessionId)
         ?? runtime.sessionService.get(sessionId)?.orchestrationParentSessionId
         ?? null) === "descendant";
+  const requestedDescendantAsk = action === "clearAsk" && requestedDescendant();
+  // The CTO (or a scout) continues a usage-limited chat it started, from its
+  // shell, as its own `runMachineAction` already can: only its descendants.
+  const requestedCtoChildUsageLimit = options.callerIsCtoThread === true
+    && CTO_CHILD_USAGE_LIMIT_ACTIONS.has(action)
+    && requestedDescendant();
   if (
     !callerChatSessionId
-    || (requestedSessionId && requestedSessionId !== callerChatSessionId && !requestedOwnedTerminal && !requestedDescendantAsk)
+    || (
+      requestedSessionId
+      && requestedSessionId !== callerChatSessionId
+      && !requestedOwnedTerminal
+      && !requestedDescendantAsk
+      && !requestedCtoChildUsageLimit
+    )
   ) {
     chatAccessDenied(method, { callerChatSessionId, requestedSessionId });
   }
@@ -6203,7 +6225,7 @@ async function runCtoOperatorBridgeTool(
     getChatTranscriptPage: agentChatService.getChatTranscriptPage,
     createChat: async (args) => agentChatService.createSession({ ...args, runtimeActor: await bridgeActor() }),
     updateChatSession: async (args) => agentChatService.updateSession({ ...args, runtimeActor: await bridgeActor() }),
-    sendChatMessage: agentChatService.sendMessage,
+    sendChatMessage: (args) => agentChatService.messageSession({ ...args, kind: "auto" }),
     interruptChat: async (args) => {
       await agentChatService.interrupt(args);
     },
@@ -6297,6 +6319,11 @@ async function callerIsTrustedCto(runtime: AdeRuntime, session: SessionState): P
   if (!callerHasRoleAtLeast(session.identity.role, "cto")) return false;
   const chatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
   if (!chatSessionId) return !session.identity.runId && !session.identity.stepId && !session.identity.attemptId;
+  return chatIsTrustedCtoThread(runtime, chatSessionId);
+}
+
+/** The chat is the CTO thread, or a scout's (a CTO identity chat with a scout id). */
+async function chatIsTrustedCtoThread(runtime: AdeRuntime, chatSessionId: string): Promise<boolean> {
   try {
     const summary = await runtime.agentChatService?.getSessionSummary?.(chatSessionId);
     if (summary?.identityKey !== "cto") return false;
@@ -7761,11 +7788,16 @@ async function runTool(args: {
           kind: "auto",
         };
       } else {
+        const callerIsCtoThread = CTO_CHILD_USAGE_LIMIT_ACTIONS.has(action)
+          && callerSessionId != null
+          && await chatIsTrustedCtoThread(runtime, callerSessionId);
         scopedObjectArgs = scopeChatAdeActionArgs(
           runtime,
           session,
           action,
           chatArgs,
+          "chat",
+          { callerIsCtoThread },
         );
       }
     } else if (

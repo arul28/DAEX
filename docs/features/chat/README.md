@@ -745,7 +745,10 @@ Antigravity names in its turn outcome, `antigravityTurnOutcome.ts`),
   `usageLimitParkedUntil` is a deprecated mirror for old iOS builds.
 - Actions (`chat.*`): `updateSession {autoContinueAtUsageLimit}`,
   `resumeUsageLimitNow` (refuses `no_live_usage_limit` / `resume_in_flight`;
-  restores the row if dispatch fails), `continueUsageLimitOnAlternate`.
+  restores the row if dispatch fails), `continueUsageLimitOnAlternate`. A
+  chat-bound agent may aim both only at its own chat; the CTO thread (and a
+  scout) may also aim them at a chat it started, so `daex chat
+  continue-on-account <child>` works from the CTO's shell.
 - **Another account:** with `alternateAccount` set (another signed-in Claude or
   Codex account with room), Continue on (or Smart balance) copies the provider
   thread to that account's config home (`providerThreadMove.ts`) and continues

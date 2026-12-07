@@ -4695,6 +4695,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   var userMessageAdeReasonLabel: String?
   /// True on a `status` event for a silent background wake (e.g. reaction) before visible work starts.
   var statusSilentTurn: Bool?
+  /// True on a `done` the brain stamped `quiet`: the turn told the person nothing.
+  var doneQuiet: Bool = false
   /// The name of the other person who wrote a `user_message` on a shared lane
   /// (`metadata.author.kind == "guest"`): the bubble says "From <name>", so a
   /// guest's message never reads as the owner's own. Empty when the guest has
@@ -4713,6 +4715,10 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// Never a bubble: the restart notice already says the agent continues.
   /// Same rule as desktop `isRestartResumeScheduleId`.
   var userMessageIsRestartResume: Bool = false
+  /// The row a scheduled wake's message draws as (`metadata.scheduledWake`):
+  /// "Scheduled task · <its title>". Never the reader's bubble, and never the
+  /// prompt (often a raw shell command). Same rule as desktop `userMessageBody`.
+  var userMessageScheduledWakeLine: String?
   /// The send id (`clientSendId`) of the send that wrote this `user_message`;
   /// nil from an older host, a send with no id, or a message ADE wrote. A
   /// message ADE Cloud held for the chat carries its held message's id, so
@@ -4809,6 +4815,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     var metadataHostContinuationLabel: String?
     var metadataMarksRecoveryHandOff = false
     var metadataMarksRestartResume = false
+    var metadataScheduledWakeLine: String?
     var metadataGuestAuthorName: String?
     var metadataBotAuthor: WorkBotAuthor?
     var clientSendId: String?
@@ -4816,6 +4823,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     var steerId: String?
     var turnId: String?
     var silentTurn: Bool?
+    var quiet: Bool?
 
     private struct MessageAuthor: Decodable {
       var kind: String?
@@ -4837,6 +4845,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
 
     private struct ScheduledWake: Decodable {
       var scheduleId: String?
+      var kind: String?
+      var reason: String?
     }
 
     private struct HostContinuation: Decodable {
@@ -4871,6 +4881,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       case steerId
       case turnId
       case silentTurn
+      case quiet
     }
 
     /// Each field is decoded on its own tolerant path, never a shared throwing
@@ -4898,6 +4909,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       messageId = (try? container.decodeIfPresent(String.self, forKey: .messageId)).flatMap { $0 }
       steerId = (try? container.decodeIfPresent(String.self, forKey: .steerId)).flatMap { $0 }
       silentTurn = try? container.decodeIfPresent(Bool.self, forKey: .silentTurn)
+      quiet = try? container.decodeIfPresent(Bool.self, forKey: .quiet)
       turnId = (try? container.decodeIfPresent(String.self, forKey: .turnId)).flatMap { $0 }
       if let metadata = try? container.nestedContainer(keyedBy: MetadataKey.self, forKey: .metadata) {
         metadataMarksAdeAuthor = agentChatAdeAuthoredMetadataKeys.contains { name in
@@ -4911,6 +4923,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
           (try? metadata.decodeIfPresent(String.self, forKey: MetadataKey("kind"))) == "continuity_recovery"
         if let wake = try? metadata.decodeIfPresent(ScheduledWake.self, forKey: MetadataKey("scheduledWake")) {
           metadataMarksRestartResume = workIsRestartResumeScheduleId(wake.scheduleId)
+          metadataScheduledWakeLine = workScheduledWakeLine(kind: wake.kind, reason: wake.reason)
         }
         if let continuation = try? metadata.decodeIfPresent(HostContinuation.self, forKey: MetadataKey("hostContinuation")) {
           metadataHostContinuationReason = continuation.reason ?? ""
@@ -4998,10 +5011,12 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     userMessageAdeReason = rawEvent?.type == "user_message" ? rawEvent?.metadataHostContinuationReason : nil
     userMessageAdeReasonLabel = rawEvent?.type == "user_message" ? rawEvent?.metadataHostContinuationLabel : nil
     statusSilentTurn = rawEvent?.type == "status" ? rawEvent?.silentTurn : nil
+    doneQuiet = rawEvent?.type == "done" && rawEvent?.quiet == true
     userMessageGuestAuthorName = rawEvent?.type == "user_message" ? rawEvent?.metadataGuestAuthorName : nil
     userMessageBotAuthor = rawEvent?.type == "user_message" ? rawEvent?.metadataBotAuthor : nil
     userMessageIsRecoveryHandOff = rawEvent?.type == "user_message" && rawEvent?.metadataMarksRecoveryHandOff == true
     userMessageIsRestartResume = rawEvent?.type == "user_message" && rawEvent?.metadataMarksRestartResume == true
+    userMessageScheduledWakeLine = rawEvent?.type == "user_message" ? rawEvent?.metadataScheduledWakeLine : nil
     userMessageClientSendId = rawEvent?.type == "user_message" ? rawEvent?.clientSendId.flatMap { nonEmptyTrimmed($0) } : nil
     userMessageReactionKey = rawEvent?.type == "user_message"
       ? workUserMessageReactionKey(steerId: rawEvent?.steerId, messageId: rawEvent?.messageId, turnId: rawEvent?.turnId)

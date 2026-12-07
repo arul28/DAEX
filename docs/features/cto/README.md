@@ -495,6 +495,12 @@ check-in tells the person only a result they have not heard or what they must
 do, and otherwise ends with `noReply`. Nothing cancels it when the chat finishes
 early. A finished child reports as one line (title, provider, outcome, PR).
 
+`sendChatMessage` delivers like `chat.messageSession` with kind `auto`: an idle
+chat starts a turn, and a chat mid-turn takes the message as a steer (or queues
+it where the provider cannot steer) instead of refusing it, so a busy child no
+longer reads as a failed turn. The result's `delivery` says which (`sent`,
+`delivered`, `queued`).
+
 A message the CTO sends to a chat (`sendChatMessage`, `steerChat`, the first
 message of `spawnChat`, on any machine) carries `metadata.sentBy = { kind:
 "cto", sessionId }`. The chat's agent reads one line above it ("DAEX note: the

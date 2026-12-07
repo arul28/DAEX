@@ -1541,6 +1541,19 @@ func mergeManagedWorkScheduledWorkSnapshots(
   }
 }
 
+/// A scheduled wake's message as one line: the kind of schedule, then its
+/// title. Desktop `userMessageBody` (`SCHEDULE_SENDER` + the wake's reason).
+func workScheduledWakeLine(kind: String?, reason: String?) -> String {
+  let sender: String
+  switch kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+  case "cron": sender = "Scheduled task"
+  case "loop": sender = "Loop"
+  default: sender = "Scheduled wake-up"
+  }
+  let title = reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  return title.isEmpty ? sender : "\(sender) · \(title)"
+}
+
 private func workScheduledWorkDefaultTitle(kind: String) -> String {
   switch kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
   case "wakeup":
@@ -2554,7 +2567,7 @@ private func workTurnFoldRow(for entry: WorkTimelineEntry) -> WorkTurnFoldFacts 
     return WorkTurnFoldFacts(role: .keepIfLive(liveKeys: [job.id]), turnId: turnId, trivial: false)
   case .backgroundJobRun(let run):
     return WorkTurnFoldFacts(role: .keepIfLive(liveKeys: run.jobs.map(\.id)), turnId: turnId, trivial: false)
-  case .scheduledWork, .ctoNotes:
+  case .scheduledWork, .ctoNotes, .ctoQuietRun:
     return WorkTurnFoldFacts(role: .keepIfLive(liveKeys: [entry.id]), turnId: turnId, trivial: false)
   case .adeCard(let card):
     // A new-lane setup record folds once setup finished; every other card stays.
@@ -5775,6 +5788,7 @@ struct WorkTurnEndMarkerFold {
         modelLabel: metadata.modelLabel,
         modelId: metadata.modelId,
         usageLimitPaused: usageLimitPaused,
+        quiet: envelope.doneQuiet,
         liveEntryIds: liveIds,
         usage: usage
       ))

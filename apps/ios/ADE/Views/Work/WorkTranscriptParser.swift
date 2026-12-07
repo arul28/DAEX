@@ -1308,13 +1308,18 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
         if (metadata["kind"] as? String) == "continuity_recovery" {
           parsed.userMessageIsRecoveryHandOff = true
         }
-        if let wake = metadata["scheduledWake"] as? [String: Any],
-           workIsRestartResumeScheduleId(wake["scheduleId"] as? String) {
-          parsed.userMessageIsRestartResume = true
+        if let wake = metadata["scheduledWake"] as? [String: Any] {
+          if workIsRestartResumeScheduleId(wake["scheduleId"] as? String) {
+            parsed.userMessageIsRestartResume = true
+          }
+          parsed.userMessageScheduledWakeLine = workScheduledWakeLine(kind: wake["kind"] as? String, reason: wake["reason"] as? String)
         }
       }
       if type == "status" {
         parsed.statusSilentTurn = eventDict["silentTurn"] as? Bool
+      }
+      if type == "done" {
+        parsed.doneQuiet = (eventDict["quiet"] as? Bool) == true
       }
       if type == "system_notice" {
         parsed.continuityNotice = workContinuityNotice(from: remoteJSONValue(from: eventDict["detail"]))

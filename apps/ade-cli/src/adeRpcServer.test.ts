@@ -2571,6 +2571,36 @@ describe("adeRpcServer", () => {
     }
   });
 
+  it.each([
+    { callerIdentityKey: "cto", childAllowed: true },
+    { callerIdentityKey: null, childAllowed: false },
+  ])("lets the CTO's shell continue its own child on another account (caller $callerIdentityKey)", async ({ callerIdentityKey, childAllowed }) => {
+    const fixture = createRuntime();
+    const continueUsageLimitOnAlternate = vi.fn(async (args: { sessionId: string }) => ({ sessionId: args.sessionId, continued: true }));
+    const chat = fixture.runtime.agentChatService as any;
+    chat.continueUsageLimitOnAlternate = continueUsageLimitOnAlternate;
+    chat.getChatParentSessionId = vi.fn((sessionId: string) => (sessionId === "child-1" ? "cto-chat" : null));
+    chat.getSessionSummary = vi.fn(async (id: string) => ({ id, identityKey: id === "cto-chat" ? callerIdentityKey : null }));
+    const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+    // The CTO's Bash runs `daex` as a chat-bound agent, not as a CTO client.
+    await initialize(handler, { callerId: "agent-1", role: "agent", chatSessionId: "cto-chat" });
+
+    const child = await callTool(handler, "run_ade_action", {
+      domain: "chat",
+      action: "continueUsageLimitOnAlternate",
+      args: { sessionId: "child-1" },
+    });
+    const unrelated = await callTool(handler, "run_ade_action", {
+      domain: "chat",
+      action: "continueUsageLimitOnAlternate",
+      args: { sessionId: "other-chat" },
+    });
+
+    expect(child?.isError).toBe(childAllowed ? undefined : true);
+    expect(unrelated?.isError).toBe(true);
+    expect(continueUsageLimitOnAlternate.mock.calls.map(([args]) => args.sessionId)).toEqual(childAllowed ? ["child-1"] : []);
+  });
+
   it("scopes PTY and terminal writes to the caller's lane or chat, and lets it read any terminal", async () => {
     const fixture = createRuntime();
     const clearAsk = vi.fn((sessionId: string) => ({ cleared: sessionId === "chat-2" }));
