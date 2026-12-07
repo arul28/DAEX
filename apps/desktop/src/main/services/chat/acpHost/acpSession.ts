@@ -494,6 +494,8 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     releaseSessionIdHold();
     releaseSessionIdHold = holdAcpSessionId(connection, id, sessionIdHolder);
   };
+  /** The stored id while `session/resume` or `session/load` runs for it. */
+  let rejoiningSessionId = "";
   let suppressUpdates = false;
   let closed = false;
   let cancelRequested = false;
@@ -701,7 +703,10 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         matches: (params) => {
           if (!params || typeof params !== "object" || Array.isArray(params)) return false;
           const requestSessionId = (params as { sessionId?: unknown }).sessionId;
-          return typeof requestSessionId === "string" && requestSessionId === sessionId;
+          // While it rejoins, the stored id is already this session's: a
+          // request for it then waits for the runtime (the coordinator holds
+          // it) instead of being refused as unhandled.
+          return typeof requestSessionId === "string" && requestSessionId === (sessionId || rejoiningSessionId);
         },
       },
     ),
@@ -768,7 +773,10 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     let mode = entryPlan.mode;
     // Held while rejoining, so a replaced runtime closing meanwhile leaves
     // the session this one is about to take alone.
-    if (mode !== "new" && args.existingSessionId) holdSessionId(args.existingSessionId);
+    if (mode !== "new" && args.existingSessionId) {
+      holdSessionId(args.existingSessionId);
+      rejoiningSessionId = args.existingSessionId;
+    }
     /** The last rejoin method tried on this process, when it fell back to `session/new`. */
     let rejoinMode: AcpSessionEntryMode | null = null;
     while (mode !== "new") {
@@ -863,12 +871,14 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
       }
     }
   } catch (error) {
+    rejoiningSessionId = "";
     releaseSessionIdHold();
     for (const unsubscribe of unsubscribers) unsubscribe();
     permissionBridge.rejectAll("the session could not be opened");
     leased.release();
     throw error;
   }
+  rejoiningSessionId = "";
   holdSessionId(sessionId);
 
   noteAgentConfigOptions(initialConfigOptions);

@@ -99,6 +99,13 @@ type Child = {
    * the child went on.
    */
   stoppedTail: { refusedTool: string | null } | null;
+  /**
+   * The first step read while still in progress (running, generating, or
+   * waiting for approval), and `stoppedTail` as it stood before it. agy
+   * settles a step in place, so the next read starts there again: a call
+   * refused after its card waited is read as refused, not as pending forever.
+   */
+  unsettled: { idx: number; tailBefore: Child["stoppedTail"] } | null;
 };
 
 type ToolStep = Extract<AntigravityStep, { kind: "tool" }>;
@@ -194,6 +201,7 @@ export function createAntigravityBackgroundWork(args: {
         endedOnReply: false,
         result: null,
         stoppedTail: null,
+        unsettled: null,
       });
       const label = ids.length > 1 ? `${info.role} ${index + 1}` : info.role;
       events.push({
@@ -261,14 +269,20 @@ export function createAntigravityBackgroundWork(args: {
   const readChild = (child: Child, events: AcpBackgroundEvent[]) => {
     const signature = logSignature(child.file);
     const changed = signature !== child.signature;
-    const steps = changed && child.file ? readAntigravitySteps(child.file, child.cursor, READ_BATCH) : undefined;
+    const from = child.unsettled ? child.unsettled.idx - 1 : child.cursor;
+    const steps = changed && child.file ? readAntigravitySteps(child.file, from, READ_BATCH) : undefined;
     // A failed read keeps the old signature, so the next tick tries again; so
     // does a full batch, so the next tick reads on to the log's end.
     if (steps) {
       const caughtUp = steps.length < READ_BATCH;
       if (caughtUp) child.signature = signature;
       let lastTool = child.lastTool;
+      if (child.unsettled) child.stoppedTail = child.unsettled.tailBefore;
+      child.unsettled = null;
       for (const step of steps) {
+        if (!child.unsettled && (step.kind === "tool" || step.kind === "reply") && (step.status === "running" || step.status === "waiting")) {
+          child.unsettled = { idx: step.idx, tailBefore: child.stoppedTail };
+        }
         child.cursor = Math.max(child.cursor, step.idx);
         child.lastActivityAt = now();
         child.endedOnReply = step.kind === "reply"
@@ -288,8 +302,12 @@ export function createAntigravityBackgroundWork(args: {
           child.stoppedTail = null;
         }
       }
-      // A reply partway through the log is not its end.
-      if (!caughtUp) child.endedOnReply = false;
+      // A reply partway through the log is not its end. A batch that did not
+      // reach the end reads on from the cursor, never back from a step.
+      if (!caughtUp) {
+        child.endedOnReply = false;
+        child.unsettled = null;
+      }
       if (lastTool && lastTool !== child.lastTool && !child.result) {
         child.lastTool = lastTool;
         events.push({ kind: "subagent_progress", taskId: child.taskId, summary: `Running ${lastTool}`, lastToolName: lastTool });

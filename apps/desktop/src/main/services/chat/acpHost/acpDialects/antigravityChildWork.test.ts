@@ -24,6 +24,7 @@ const RUNNING = 2;
 const DONE = 3;
 const CANCELLED = 6;
 const FAILED = 7;
+const WAITING = 9;
 const RUN_COMMAND = 132;
 
 /** A length-delimited protobuf field. */
@@ -175,7 +176,7 @@ describe("antigravityChildWork", () => {
     expect(work.hasOpenWork()).toBe(false);
   });
 
-  it("settles a child agy stopped after a refused call at once, instead of after the silence bound", () => {
+  it("settles a child agy stopped after a refused call at once, also when the refusal lands on a step already read as waiting", () => {
     // The shape agy 1.5.20 left on a refused subagent: the refused call
     // (status 7, "user denied permission" in error_details), its siblings
     // cancelled (6), and no result for the parent, ever.
@@ -187,6 +188,8 @@ describe("antigravityChildWork", () => {
     const child = openLog(path.join(dir, "conversations", `${childId}.db`), { errorDetails: true });
     child.insert(0, MESSAGE, DONE, messagePayload(sessionId, "Find the permission bug"));
     child.insert(1, REPLY, DONE, replyPayload("Searching.", "", [callBytes("c1", "run_command", { CommandLine: "rg permission" })]));
+    // The call waits on its approval card while DAEX polls.
+    child.insert(2, RUN_COMMAND, WAITING, toolPayload("c1", "run_command", { CommandLine: "rg permission" }));
 
     const events: AcpBackgroundEvent[] = [];
     const work = createAntigravityBackgroundWork({ sessionId, emit: (batch) => events.push(...batch), cliDir: dir });
@@ -197,8 +200,11 @@ describe("antigravityChildWork", () => {
     vi.advanceTimersByTime(2_000);
     expect(work.hasOpenWork()).toBe(true);
 
-    child.insert(2, RUN_COMMAND, FAILED, toolPayload("c1", "run_command", { CommandLine: "rg permission" }),
-      utf8("\u0012permission check failed for unsandboxed \"rg permission\": user denied permission to run command:\nrg permission"));
+    // Refused: agy settles that same step in place, then cancels the rest.
+    child.db.prepare("UPDATE steps SET status = ?, error_details = ? WHERE idx = 2").run(
+      FAILED,
+      utf8("\u0012permission check failed for unsandboxed \"rg permission\": user denied permission to run command:\nrg permission"),
+    );
     child.insert(3, RUN_COMMAND, CANCELLED, toolPayload("c2", "run_command", { CommandLine: "ls" }));
     child.touch();
     vi.advanceTimersByTime(2_000);

@@ -318,7 +318,9 @@ So DAEX reads the logs for subagent cards only (`dialect.backgroundWork`,
   (status 7 with "user denied permission" in `error_details`, then any
   cancelled siblings), saying which call was refused; after 10 s unchanged
   when it ends on cancelled calls with no refusal. A child silent for 30 min,
-  or every open child when agy exits, is reported stopped too.
+  or every open child when agy exits, is reported stopped too. agy settles a
+  step in place, so the poll reads a child again from its first step that was
+  still running or waiting for approval.
 - A card's transcript is the child's own log (`dialect.storedSubagentTranscript`,
   `antigravitySubagentTranscript.ts`): the parent's task and later messages,
   its thinking, replies, tool calls and results (a tool still running shows

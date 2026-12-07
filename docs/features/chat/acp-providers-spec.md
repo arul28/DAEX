@@ -76,9 +76,11 @@ pinned CLI when a pin moves.
     is rejoining the same session id.
   - A permission request that reaches a runtime the chat no longer runs goes
     to the live runtime when that one carries the same session on the same
-    process. Otherwise it is cancelled. Both cases log
-    `agent_chat.acp_permission_stale_runtime`. A request in the same chunk as
-    the entry call's answer waits for the runtime instead of being cancelled.
+    process. While the chat has no runtime (a newer start is still opening)
+    it waits for the next one. Otherwise it is cancelled. Every case logs
+    `agent_chat.acp_permission_stale_runtime`. A request for the stored id while
+    a session rejoins it, or in the same chunk as the entry call's answer,
+    waits for the runtime instead of being refused.
 - **`session/cancel` is a notification** on every one of these CLIs; the request
   form answers `-32601`.
 - **Never inject the Codex-signed computer-use MCP** into ACP providers; MCP at

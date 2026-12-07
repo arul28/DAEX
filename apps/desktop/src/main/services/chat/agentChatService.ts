@@ -42843,6 +42843,23 @@ export function createAgentChatService(args: {
   const ACP_SIDE_CHAT_REFUSED_KINDS: ReadonlySet<string> = new Set(["edit", "delete", "move", "switch_mode"]);
 
   /**
+   * Permission requests that reached a superseded runtime while the chat had
+   * none: they wait for the chat's next runtime (`settleParkedAcpPermissions`).
+   */
+  const parkedAcpPermissions = new WeakMap<ManagedChatSession, Array<{ from: AcpRuntime; pending: AcpPendingPermission }>>();
+
+  /** Hand parked requests to the chat's new runtime, or cancel them when the start failed. */
+  const settleParkedAcpPermissions = (managed: ManagedChatSession, runtime: AcpRuntime | null): void => {
+    const waiting = parkedAcpPermissions.get(managed);
+    if (!waiting?.length) return;
+    parkedAcpPermissions.delete(managed);
+    for (const { from, pending } of waiting) {
+      if (runtime) presentAcpPermissionRequest(managed, from, pending);
+      else pending.cancel();
+    }
+  };
+
+  /**
    * Raise one ACP permission request as an ADE pending-input card.
    *
    * The host is blocked on `pending.select` / `pending.cancel` until something
@@ -42862,11 +42879,13 @@ export function createAgentChatService(args: {
       // A request on a runtime the chat no longer runs. When the live runtime
       // carries the same agent session on the same process, the request is
       // its own: it gets the live runtime's policy (Full access answers it).
-      // Anything else is cancelled, which the agent reads as a refusal, so it
-      // is never silent.
+      // With no runtime yet (a newer start is still opening), it waits for the
+      // next one. Anything else is cancelled, which the agent reads as a
+      // refusal, so it is never silent.
       const forwarded = live !== null
         && live.session.sessionId === pending.sessionId
         && live.session.connection === from.session.connection;
+      const parked = !live && managed.runtime === null && managedSessions.get(managed.session.id) === managed;
       logger.warn("agent_chat.acp_permission_stale_runtime", {
         sessionId: managed.session.id,
         provider: managed.session.provider,
@@ -42876,7 +42895,14 @@ export function createAgentChatService(args: {
         liveAcpSessionId: live?.session.sessionId ?? null,
         liveRuntimeKind: managed.runtime?.kind ?? null,
         forwarded,
+        parked,
       });
+      if (parked) {
+        const waiting = parkedAcpPermissions.get(managed) ?? [];
+        waiting.push({ from, pending });
+        parkedAcpPermissions.set(managed, waiting);
+        return;
+      }
       if (!forwarded) {
         pending.cancel();
         return;
@@ -43421,9 +43447,11 @@ export function createAgentChatService(args: {
               acpSessionId: runtime.session.sessionId,
             });
             if (stray.kind === "acp") {
+              // Its open cards stay: they answer the agent's requests through
+              // their own pending objects. Its close ends nothing the new
+              // runtime holds (`AcpSession.close`).
               stray.backgroundWork?.dispose();
               stray.backgroundWork = null;
-              cancelPendingInputsFrom(managed, "acp", "ade");
               void stray.session.close("replaced by a newer runtime").catch(() => undefined);
             }
           }
@@ -43489,6 +43517,7 @@ export function createAgentChatService(args: {
           // A live runtime means the previous exit's stderr no longer explains
           // this chat; drop it so it cannot headline a later failure.
           managed.acpLastExitStderrTail = undefined;
+          settleParkedAcpPermissions(managed, runtime);
         },
         onRuntimeSetupFailed: (runtime) => {
           if (managed.runtime !== runtime) return;
@@ -43499,6 +43528,7 @@ export function createAgentChatService(args: {
         },
         onOpenFailed: (error) => {
           closeHttpMcpServers(managed);
+          settleParkedAcpPermissions(managed, null);
           // An agent build that cannot take ADE's mode works otherwise; the chat says why.
           if (error instanceof AcpModeUnsupportedError) return;
           const message = error instanceof Error ? error.message : String(error);
