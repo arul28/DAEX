@@ -121,9 +121,3 @@ export function createComposerDraftStore(initial: string): ComposerDraftStore {
     },
   };
 }
-
-export {
-  isComposerTypingRecently,
-  lastComposerTypingAtMs,
-  noteComposerTypingActivity,
-} from "../../lib/composerTypingActivity";

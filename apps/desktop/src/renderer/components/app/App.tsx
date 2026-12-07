@@ -91,6 +91,8 @@ import { WorkLoadingFallback } from "./EarlyWorkComposer";
 import { whenEarlyComposerSettled } from "../../lib/earlyComposer";
 import { notifyDesktopWindowReady, scheduleDesktopWindowReadyFallback } from "../../lib/windowReady";
 import { scheduleAfterIdleAndTyping } from "../../lib/composerTypingActivity";
+import { POST_BOOT_IDLE_OPTIONS, useAfterIdleAndTyping } from "../../hooks/useAfterIdleAndTyping";
+import { ADE_WELCOME_VIDEO_REPLAY_EVENT } from "../../../shared/welcomeVideo";
 import {
   originUrlForBinding,
   rememberedLocalOrigin,
@@ -2336,23 +2338,24 @@ function OnboardingGuidedHelpHosts() {
 }
 
 /**
- * Defers non-urgent boot overlay hosts (onboarding, tips, clipboard deeplink,
- * worktree/trust prompts) until after the initial composer paint & opening
+ * Defers non-urgent boot overlay hosts (onboarding, clipboard deeplink,
+ * tips/toasts, trust prompts) until after the initial composer paint & opening
  * keystrokes settle so cold launch never fetches or hydrates secondary lazy
- * chunks during the first interactive frame.
+ * chunks during the first interactive frame. Immediately flushes if a user
+ * triggers an early onboarding replay before the idle window completes.
  */
-function PostBootIdleOverlays({ children }: { children: React.ReactNode }) {
-  const [ready, setReady] = React.useState(false);
+function PostBootIdleOverlays({ children }: { children: (autoReplayOnboarding: boolean) => React.ReactNode }) {
+  const idleReady = useAfterIdleAndTyping(POST_BOOT_IDLE_OPTIONS);
+  const [replayRequested, setReplayRequested] = React.useState(false);
+  const ready = idleReady || replayRequested;
   React.useEffect(() => {
-    return scheduleAfterIdleAndTyping(() => setReady(true), {
-      minDelayMs: 450,
-      idleTimeoutMs: 700,
-      typingQuietMs: 180,
-      maxWaitMs: 2_500,
-    });
-  }, []);
+    if (ready) return undefined;
+    const onReplay = () => setReplayRequested(true);
+    window.addEventListener(ADE_WELCOME_VIDEO_REPLAY_EVENT, onReplay);
+    return () => window.removeEventListener(ADE_WELCOME_VIDEO_REPLAY_EVENT, onReplay);
+  }, [ready]);
   if (!ready) return null;
-  return <>{children}</>;
+  return <>{children(replayRequested)}</>;
 }
 
 export function App() {
@@ -2381,7 +2384,6 @@ export function App() {
     }, {
       minDelayMs: 300,
       idleTimeoutMs: 600,
-      typingQuietMs: 160,
       maxWaitMs: 2_000,
     });
   }, [projectRoot]);
@@ -2431,32 +2433,30 @@ export function App() {
           <DialogHost />
           {/* "What's new" pages: once per computer, inside a project, after onboarding. Suppressed in the public marketing demo. */}
           {import.meta.env.MODE !== "demo" ? <AnnouncementsHostLoader /> : null}
-          {/* Immediately available modal hosts (Spotlight, Quit, Browser access). */}
+          {/* Immediately available modal & event-listener hosts (Spotlight, Quit, Tips, Shares, Delete events). */}
           <React.Suspense fallback={null}>
+            {import.meta.env.MODE !== "demo" ? <AdeTipsDialogHost /> : null}
             <SpotlightHost />
+            <LaneShareSheetHost />
             {!isWebClientMode() ? (
               <>
                 <BrowserAgentAccessPromptHost />
                 <QuitPromptHost />
+                <LeftoverWorktreeDialogHost />
               </>
             ) : null}
           </React.Suspense>
           {/* Secondary background overlays & onboarding hosts: mount after first paint settles. */}
           <PostBootIdleOverlays>
-            <React.Suspense fallback={null}>
-              <OnboardingBootstrap />
-              {!isWebClientMode() && import.meta.env.MODE !== "demo" ? <ClipboardDeeplinkBanner /> : null}
-              {import.meta.env.MODE !== "demo" ? <AdeTipsDialogHost /> : null}
-              {import.meta.env.MODE !== "demo" ? <FoundFeatureToastHost /> : null}
-              <LaneShareSheetHost />
-              {import.meta.env.MODE !== "demo" ? <OnboardingGuidedHelpHosts /> : null}
-              {!isWebClientMode() ? (
-                <>
-                  <GitFolderTrustPromptHost />
-                  <LeftoverWorktreeDialogHost />
-                </>
-              ) : null}
-            </React.Suspense>
+            {(autoReplayOnboarding) => (
+              <React.Suspense fallback={null}>
+                <OnboardingBootstrap autoReplay={autoReplayOnboarding} />
+                {!isWebClientMode() && import.meta.env.MODE !== "demo" ? <ClipboardDeeplinkBanner /> : null}
+                {import.meta.env.MODE !== "demo" ? <FoundFeatureToastHost /> : null}
+                {import.meta.env.MODE !== "demo" ? <OnboardingGuidedHelpHosts /> : null}
+                {!isWebClientMode() ? <GitFolderTrustPromptHost /> : null}
+              </React.Suspense>
+            )}
           </PostBootIdleOverlays>
         </div>
       </Router>

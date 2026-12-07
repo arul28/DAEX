@@ -123,7 +123,7 @@ import {
 } from "../music/musicTab";
 import { setMusicTabOpener } from "../music/musicStore";
 import { isImeComposing } from "../../lib/imeComposition";
-import { scheduleAfterIdleAndTyping } from "../../lib/composerTypingActivity";
+import { POST_BOOT_IDLE_OPTIONS, useAfterIdleAndTyping } from "../../hooks/useAfterIdleAndTyping";
 
 // The worktree prompt's code loads the first time a folder needs it.
 const WorktreeOpenDialog = React.lazy(() =>
@@ -521,15 +521,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [commandOpen, setCommandOpen] = useState(false);
   // Defer non-critical banner/survey/suggestion lazy chunks until after initial
   // composer paint & opening keystrokes settle so cold boot stays stutter-free.
-  const [postBootShellReady, setPostBootShellReady] = useState(false);
-  useEffect(() => {
-    return scheduleAfterIdleAndTyping(() => setPostBootShellReady(true), {
-      minDelayMs: 450,
-      idleTimeoutMs: 700,
-      typingQuietMs: 180,
-      maxWaitMs: 2_500,
-    });
-  }, []);
+  const postBootShellReady = useAfterIdleAndTyping(POST_BOOT_IDLE_OPTIONS);
   /**
    * Which mode the palette opens in. `⌃Tab` with one project open asks for
    * `project-browse`, so the key that switches projects also starts the flow

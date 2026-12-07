@@ -17,18 +17,62 @@ import { scheduleAfterIdleAndTyping } from "../../lib/composerTypingActivity";
  */
 const BACKDROP_WEBGL_INIT_DELAY_MS = 350;
 const BACKDROP_WEBGL_STAGGER_MS = 140;
-let nextBackdropInitSlotMs = 0;
+
+type QueuedBackdropInit = {
+  run: () => void;
+  enqueuedAt: number;
+};
+
+const backdropInitQueue: QueuedBackdropInit[] = [];
+let activeBackdropInit: QueuedBackdropInit | null = null;
+let cancelActiveBackdropInit: (() => void) | null = null;
+let lastBackdropInitCompletedAt = -Infinity;
+
+function pumpBackdropInitQueue(): void {
+  if (activeBackdropInit) return;
+  const next = backdropInitQueue.shift();
+  if (!next) return;
+  activeBackdropInit = next;
+  const now = performance.now();
+  const sinceEnqueued = Math.max(0, now - next.enqueuedAt);
+  const initialRemaining = Math.max(0, BACKDROP_WEBGL_INIT_DELAY_MS - sinceEnqueued);
+  const sinceLast = now - lastBackdropInitCompletedAt;
+  const staggerRemaining = sinceLast >= 0 && sinceLast < BACKDROP_WEBGL_STAGGER_MS
+    ? BACKDROP_WEBGL_STAGGER_MS - sinceLast
+    : 0;
+  cancelActiveBackdropInit = scheduleAfterIdleAndTyping(() => {
+    cancelActiveBackdropInit = null;
+    activeBackdropInit = null;
+    try {
+      next.run();
+    } finally {
+      lastBackdropInitCompletedAt = performance.now();
+      pumpBackdropInitQueue();
+    }
+  }, {
+    minDelayMs: Math.ceil(Math.max(initialRemaining, staggerRemaining)),
+    typingQuietMs: 180,
+  });
+}
 
 function scheduleStaggeredBackdropInit(run: () => void): () => void {
-  const now = performance.now();
-  const baseStart = Math.max(now + BACKDROP_WEBGL_INIT_DELAY_MS, nextBackdropInitSlotMs);
-  nextBackdropInitSlotMs = baseStart + BACKDROP_WEBGL_STAGGER_MS;
-  return scheduleAfterIdleAndTyping(run, {
-    minDelayMs: Math.max(BACKDROP_WEBGL_INIT_DELAY_MS, Math.ceil(baseStart - now)),
-    idleTimeoutMs: 500,
-    typingQuietMs: 180,
-    maxWaitMs: 2_500,
-  });
+  const entry: QueuedBackdropInit = { run, enqueuedAt: performance.now() };
+  backdropInitQueue.push(entry);
+  pumpBackdropInitQueue();
+  return () => {
+    const idx = backdropInitQueue.indexOf(entry);
+    if (idx !== -1) {
+      backdropInitQueue.splice(idx, 1);
+      return;
+    }
+    if (activeBackdropInit === entry) {
+      activeBackdropInit = null;
+      const cancel = cancelActiveBackdropInit;
+      cancelActiveBackdropInit = null;
+      cancel?.();
+      pumpBackdropInitQueue();
+    }
+  };
 }
 
 export {

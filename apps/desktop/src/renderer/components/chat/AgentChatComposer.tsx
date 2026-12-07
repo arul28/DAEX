@@ -3,7 +3,8 @@ import { describeMachineUpdatingDetail, type MachineUpdatingVerdict } from "../.
 import { machineUpdatingVerdictForTargetNow } from "../remoteTargets/useMachineUpdatingState";
 import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
-import { noteComposerTypingActivity, type ComposerDraftStore } from "./chatLiveEvents";
+import type { ComposerDraftStore } from "./chatLiveEvents";
+import { noteComposerTypingActivity } from "../../lib/composerTypingActivity";
 import { ISSUE_CONTEXT_DND_MIME, readIssueContextDrag } from "../../lib/issueDrag";
 import { openIssueRef } from "../../lib/issueNavigation";
 import { isImeComposing } from "../../lib/imeComposition";
@@ -4030,10 +4031,11 @@ function AgentChatComposerImpl({
     // something. The files stay staged and ride the next turn, which is also
     // how a file reaches an answer: no provider adapter accepts one inline.
   }, [closeCommandMenu, composerInputLocked]);
+  const fallbackResizeDraft = useRichComposer || TEXTAREA_FIELD_SIZING_SUPPORTED ? null : draft;
   useLayoutEffect(() => {
-    if (!useRichComposer && TEXTAREA_FIELD_SIZING_SUPPORTED) return;
+    if (fallbackResizeDraft === null) return;
     resizeTextarea();
-  }, [draft, resizeTextarea, useRichComposer]);
+  }, [fallbackResizeDraft, resizeTextarea]);
 
   const attachedPaths = useMemo(() => new Set(attachments.map((a) => a.path)), [attachments]);
   const effectiveSlashCommands = useMemo(
@@ -5090,6 +5092,7 @@ function AgentChatComposerImpl({
     const editor = richEditorRef.current;
     const captureRichEdit = () => {
       if (!editor) return;
+      noteComposerTypingActivity();
       const selection = window.getSelection();
       const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
       if (
@@ -5154,11 +5157,10 @@ function AgentChatComposerImpl({
       setRichUltrathinkActive(hasUltrathinkKeywordInEditableText(richEditorRef.current));
     }
   }, [draft, ultrathinkReadable, useRichComposer]);
-  const ultrathinkActive = ultrathinkReadable && (useRichComposer
-    ? richUltrathinkActive
-    : draft.length <= MAX_PLAIN_ULTRATHINK_OVERLAY_CHARS
-      ? plainUltrathinkTokens.length > 0
-      : draft.length >= 10 && /ultrathink/i.test(draft) && hasUltrathinkKeyword(draft, plainUltrathinkExcludedRanges));
+  const plainUltrathinkActive = draft.length <= MAX_PLAIN_ULTRATHINK_OVERLAY_CHARS
+    ? plainUltrathinkTokens.length > 0
+    : /ultrathink/i.test(draft) && hasUltrathinkKeyword(draft, plainUltrathinkExcludedRanges);
+  const ultrathinkActive = ultrathinkReadable && (useRichComposer ? richUltrathinkActive : plainUltrathinkActive);
   const ultrathinkDraftRef = useRef(draft);
   useLayoutEffect(() => {
     ultrathinkDraftRef.current = draft;
@@ -10794,8 +10796,7 @@ function AgentChatComposerImpl({
                     // A pasted link (with or without trailing space) promotes right here
                     // so typing immediately after Ctrl+V lands after the chip instead of
                     // racing a deferred frame.
-                    const lastCode = val.length > 0 ? val.charCodeAt(val.length - 1) : 0;
-                    const endsWithWhitespace = lastCode === 32 || lastCode === 10 || lastCode === 9 || lastCode === 13;
+                    const endsWithWhitespace = val.length > 0 && /\s/.test(val[val.length - 1]);
                     if ((pastedSmartLink || endsWithWhitespace) && val.includes("://") && findSmartLinks(val).length > 0) {
                       richPromotionCaretRef.current = cursorPos;
                       setSmartLinkEditorEnabled(true);
@@ -10814,7 +10815,7 @@ function AgentChatComposerImpl({
                     evaluatePlainTrigger(event.currentTarget, cursorPos, true);
                   }}
                   rows={1}
-                  onInput={resizeTextarea}
+                  onInput={TEXTAREA_FIELD_SIZING_SUPPORTED ? undefined : resizeTextarea}
                   onScroll={(event) => {
                     if (plainOverlayTokenCount || plainUserShellChipRange) {
                       setPlainOverlayScrollTop(event.currentTarget.scrollTop);

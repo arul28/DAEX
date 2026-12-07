@@ -10168,11 +10168,11 @@ app.whenReady().then(async () => {
       );
 
       // Deliver any staged board move before teardown starts, overlapping with
-      // the independent built-in browser storage flush (bounded so a slow
-      // browser partition cannot stall quit). `staged.dispatch()` sends a chat
-      // message, so it needs a live `agentChatService` and an unflushed db —
-      // both gone by the time `closeAllProjectContexts` /
-      // `runImmediateProcessCleanup` have run.
+      // the independent built-in browser storage flush so both complete before
+      // `builtInBrowserService.dispose()` runs (the force timer still bounds
+      // the whole sequence). `staged.dispatch()` sends a chat message, so it
+      // needs a live `agentChatService` and an unflushed db — both gone by the
+      // time `closeAllProjectContexts` / `runImmediateProcessCleanup` have run.
       enterShutdownStep("staged_board_moves_and_browser_flush");
       await Promise.all([
         flushStagedBoardMoves().catch((error: unknown) => {
@@ -10185,7 +10185,7 @@ app.whenReady().then(async () => {
             errorText: error instanceof Error ? error.message : String(error),
           });
         }),
-        settledWithin(builtInBrowserService.flushStorage(), 600, undefined).catch((error: unknown) => {
+        builtInBrowserService.flushStorage().catch((error: unknown) => {
           shutdownLogger.error("app.browser_storage_flush_failed", {
             reason: args.reason,
             error,
@@ -10248,10 +10248,10 @@ app.whenReady().then(async () => {
         // quit past the force timer.
         enterShutdownStep("destroy_windows");
         destroyWindowsForExit();
-        // Overlap independent network flushes (analytics, Sentry) with the
-        // runtime pool drain -> cooperative owned-brain stop so quit stays
-        // fast without losing crash reports, telemetry, or Windows brain
-        // shutdown hooks.
+        // Overlap independent analytics shutdown with runtime pool drain ->
+        // cooperative owned-brain stop, then flush Sentry immediately after so
+        // any error/warning emitted during drain or shutdown is not dropped
+        // (and resolves in ~1 ms when no Sentry events are queued).
         enterShutdownStep("final_flush");
         const finalPart = <T,>(name: string, run: () => Promise<T>): Promise<T> => {
           pendingFinalParts.add(name);
@@ -10259,12 +10259,12 @@ app.whenReady().then(async () => {
         };
         await Promise.all([
           finalPart("analytics", () => settledWithin(productAnalyticsService.shutdown(), 1_000, undefined)),
-          finalPart("sentry", () => flushSentry(1_000)),
           finalPart("runtime_drain_and_stop", async () => {
             await localRuntimePool.drain({ timeoutMs: 1_000 });
             await localRuntimePool.stopOwnedRuntimeCooperatively();
           }),
         ]);
+        await finalPart("sentry", () => flushSentry(1_000));
         enterShutdownStep("process_cleanup");
         runImmediateProcessCleanup(`complete:${args.reason}`);
       }

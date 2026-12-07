@@ -4,10 +4,10 @@
  * and hydration work without colliding with cold-boot focus frames or active
  * typing.
  *
- * Kept dependency-free so both the boot shell (`earlyComposer`, `App`) and
- * lazy Work/Chat surfaces (`WorkToolPickerBackdrop`, `ActivityModule`,
- * `AgentChatComposer`, `AgentChatPane`) can read it without pulling chat code
- * into the shell bundle.
+ * Kept dependency-free (no React) so both the boot shell (`earlyComposer`,
+ * `App`) and lazy Work/Chat surfaces (`WorkToolPickerBackdrop`,
+ * `ActivityModule`, `AgentChatComposer`, `AgentChatPane`) can read it without
+ * pulling chat code into the shell bundle.
  */
 
 let lastTypingActivityAtMs = -Infinity;
@@ -16,12 +16,14 @@ export function noteComposerTypingActivity(): void {
   lastTypingActivityAtMs = performance.now();
 }
 
-export function lastComposerTypingAtMs(): number {
-  return lastTypingActivityAtMs;
-}
-
-export function isComposerTypingRecently(windowMs = 160): boolean {
-  return performance.now() - lastTypingActivityAtMs < windowMs;
+/**
+ * Milliseconds remaining until `quietMs` has elapsed since the latest composer
+ * keystroke, or `0` when idle (or if a test fake clock stepped backward).
+ */
+export function composerTypingQuietRemainingMs(quietMs: number, nowMs = performance.now()): number {
+  const ageMs = nowMs - lastTypingActivityAtMs;
+  if (ageMs < 0 || ageMs >= quietMs) return 0;
+  return quietMs - ageMs;
 }
 
 export type ScheduleAfterIdleOptions = {
@@ -51,11 +53,6 @@ export function scheduleAfterIdleAndTyping(
   const maxWaitMs = options.maxWaitMs ?? 2_500;
   const startedAt = performance.now();
 
-  const idleWin = window as Window & {
-    requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
-    cancelIdleCallback?: (handle: number) => void;
-  };
-
   let cancelled = false;
   let timerId: number | null = null;
   let idleId: number | null = null;
@@ -66,7 +63,7 @@ export function scheduleAfterIdleAndTyping(
       timerId = null;
     }
     if (idleId != null) {
-      idleWin.cancelIdleCallback?.(idleId);
+      window.cancelIdleCallback?.(idleId);
       idleId = null;
     }
   };
@@ -74,10 +71,10 @@ export function scheduleAfterIdleAndTyping(
   const tryRun = () => {
     if (cancelled) return;
     const now = performance.now();
-    const typingAge = now - lastTypingActivityAtMs;
+    const quietRemaining = composerTypingQuietRemainingMs(typingQuietMs, now);
     const elapsed = now - startedAt;
-    if (typingAge < typingQuietMs && elapsed < maxWaitMs) {
-      const waitMs = Math.max(40, Math.min(Math.ceil(typingQuietMs - typingAge), maxWaitMs - elapsed));
+    if (quietRemaining > 0 && elapsed < maxWaitMs) {
+      const waitMs = Math.max(40, Math.min(Math.ceil(quietRemaining), maxWaitMs - elapsed));
       timerId = window.setTimeout(() => {
         timerId = null;
         scheduleIdle();
@@ -89,8 +86,8 @@ export function scheduleAfterIdleAndTyping(
 
   const scheduleIdle = () => {
     if (cancelled) return;
-    if (typeof idleWin.requestIdleCallback === "function") {
-      idleId = idleWin.requestIdleCallback(() => {
+    if (typeof window.requestIdleCallback === "function") {
+      idleId = window.requestIdleCallback(() => {
         idleId = null;
         tryRun();
       }, { timeout: idleTimeoutMs });

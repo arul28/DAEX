@@ -1,5 +1,5 @@
 import { COMPOSER_DRAFT_STORAGE_KEY_PREFIX, storedDraftHasContent } from "../state/composerDraftPresenceStore";
-import { noteComposerTypingActivity } from "./composerTypingActivity";
+import { composerTypingQuietRemainingMs, noteComposerTypingActivity } from "./composerTypingActivity";
 
 /*
  * The early prompt box: typing on a cold start before the Work page's code
@@ -694,7 +694,6 @@ export function noteEarlyComposerText(text: string, selectionStart: number, sele
   state.selectionStart = selectionStart;
   state.selectionEnd = selectionEnd;
   if (changed && text.length > 0) {
-    lastEarlyTypedAtMs = performance.now();
     noteComposerTypingActivity();
   }
 }
@@ -715,7 +714,7 @@ export function noteEarlyComposerPendingKey(key: EarlyComposerPendingKey): void 
   state.pendingKey = key;
   // Enter submits via the real composer: release any typing-quiet hold at once.
   if (!state.composing) {
-    for (const resolve of Array.from(settledWaiters)) resolve();
+    notifySettledWaiters();
   }
 }
 
@@ -731,13 +730,16 @@ const COMPOSITION_WAIT_MAX_MS = 4_000;
 const EARLY_TYPING_QUIET_MS = 140;
 /** Hard cap so continuous typing still hands over promptly. */
 const EARLY_TYPING_MAX_WAIT_MS = 900;
-let lastEarlyTypedAtMs = -Infinity;
 const settledWaiters = new Set<() => void>();
+
+function notifySettledWaiters(): void {
+  for (const waiter of Array.from(settledWaiters)) waiter();
+}
 
 export function noteEarlyComposerComposing(composing: boolean): void {
   state.composing = composing && !state.retired;
-  if (state.composing) return;
-  for (const resolve of Array.from(settledWaiters)) resolve();
+  // Notify both on composition end (may settle now) and start (extends cap).
+  notifySettledWaiters();
 }
 
 /**
@@ -752,22 +754,43 @@ export function whenEarlyComposerSettled(): Promise<void> {
     if (state.retired || state.projectRoot == null || state.pendingKey != null || state.text.length === 0) {
       return 0;
     }
-    return Math.max(0, EARLY_TYPING_QUIET_MS - (performance.now() - lastEarlyTypedAtMs));
+    return composerTypingQuietRemainingMs(EARLY_TYPING_QUIET_MS);
   };
   if (!state.composing && typingQuietRemaining() === 0) return Promise.resolve();
   return new Promise((resolve) => {
     const startedAt = performance.now();
     let capTimer = 0;
     let quietTimer = 0;
+    let capTargetMs = 0;
     const done = () => {
-      settledWaiters.delete(onSignal);
+      settledWaiters.delete(check);
       window.clearTimeout(capTimer);
       window.clearTimeout(quietTimer);
       resolve();
     };
+    const ensureCap = (targetMs: number) => {
+      const clampedTarget = Math.min(targetMs, EARLY_TYPING_MAX_WAIT_MS + COMPOSITION_WAIT_MAX_MS);
+      if (clampedTarget <= capTargetMs) return;
+      capTargetMs = clampedTarget;
+      window.clearTimeout(capTimer);
+      const remainingCap = Math.max(0, clampedTarget - (performance.now() - startedAt));
+      capTimer = window.setTimeout(() => {
+        // If IME composition opened right before the typing cap fired, grant it
+        // a bounded composition window before tearing down the early box.
+        if (state.composing && capTargetMs < COMPOSITION_WAIT_MAX_MS) {
+          ensureCap((performance.now() - startedAt) + COMPOSITION_WAIT_MAX_MS);
+          return;
+        }
+        done();
+      }, remainingCap);
+    };
     const check = () => {
       window.clearTimeout(quietTimer);
-      if (state.composing) return;
+      if (state.composing) {
+        // Composition started mid-typing: grant its own bounded IME budget.
+        ensureCap((performance.now() - startedAt) + COMPOSITION_WAIT_MAX_MS);
+        return;
+      }
       const remaining = typingQuietRemaining();
       const elapsed = performance.now() - startedAt;
       if (remaining <= 0 || elapsed >= EARLY_TYPING_MAX_WAIT_MS) {
@@ -776,15 +799,8 @@ export function whenEarlyComposerSettled(): Promise<void> {
       }
       quietTimer = window.setTimeout(check, Math.min(remaining, EARLY_TYPING_MAX_WAIT_MS - elapsed));
     };
-    const onSignal = () => {
-      if (!state.composing && state.pendingKey != null) {
-        done();
-        return;
-      }
-      check();
-    };
-    settledWaiters.add(onSignal);
-    capTimer = window.setTimeout(done, state.composing ? COMPOSITION_WAIT_MAX_MS : EARLY_TYPING_MAX_WAIT_MS);
+    settledWaiters.add(check);
+    ensureCap(state.composing ? COMPOSITION_WAIT_MAX_MS : EARLY_TYPING_MAX_WAIT_MS);
     if (!state.composing) check();
   });
 }

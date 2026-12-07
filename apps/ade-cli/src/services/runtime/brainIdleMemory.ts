@@ -43,7 +43,7 @@ import { summarizeRuntimeActivity } from "./runtimeWorkSummary";
  * PR polling, automations, Linear ingress, push and sync host keep working),
  * and every dropped piece rebuilds on its next use. Stage 2 waits while a
  * chat runs, so a running turn never pays for rebuilt caches; it checks again
- * each minute until it runs or a client returns. It runs at most every ten
+ * every 15 s until it runs or a client returns. It runs at most every ten
  * minutes, apart from the first time after a window left.
  */
 

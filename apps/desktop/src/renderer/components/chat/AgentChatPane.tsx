@@ -280,10 +280,10 @@ import {
   classifyLiveEventBatch,
   createChatLiveEventsStore,
   createComposerDraftStore,
-  lastComposerTypingAtMs,
   type ChatLiveEventsStore,
   type ComposerDraftStore,
 } from "./chatLiveEvents";
+import { composerTypingQuietRemainingMs } from "../../lib/composerTypingActivity";
 import { useEarlyComposerHandoff } from "./useEarlyComposerHandoff";
 import { SceneReplyContext } from "./SceneFrame";
 import { ChatTerminalRevealContext } from "./ChatCodeBlockRun";
@@ -1532,6 +1532,15 @@ function useOpenedOnce(open: boolean): boolean {
  * other event commits the whole reply at once.
  */
 const QUIET_EVENTS_COMMIT_MS = 1_000;
+/**
+ * Quiet pause after the latest composer keystroke before a queued stream flush
+ * or pane-level quiet commit lands, with hard upper bounds so continuous typing
+ * never starves transcript or pane state updates.
+ */
+const TYPING_STREAM_YIELD_MS = 120;
+const MAX_TYPING_STREAM_DEFER_MS = 280;
+const QUIET_COMMIT_TYPING_YIELD_MS = 150;
+const QUIET_COMMIT_MAX_WAIT_MS = 2_500;
 /**
  * A flush less than this long after the last one is part of a running stream:
  * it waits for the next work beat (`lib/workBeat.ts`) instead of the next
@@ -12941,12 +12950,15 @@ export function AgentChatPane({
         // On a work beat, so the commit shares a frame with the thinking row,
         // and yield if the user is mid-keystroke so a full pane commit never
         // lands on a typing frame.
+        const scheduledAt = performance.now();
         const scheduleQuietCommit = (delayMs: number) => {
           quietEventsCommitTimerRef.current = window.setTimeout(() => {
             quietEventsCommitTimerRef.current = null;
-            const typingAgeMs = performance.now() - lastComposerTypingAtMs();
-            if (typingAgeMs < 150) {
-              scheduleQuietCommit(Math.max(40, Math.ceil(160 - typingAgeMs)));
+            const now = performance.now();
+            const quietRemaining = composerTypingQuietRemainingMs(QUIET_COMMIT_TYPING_YIELD_MS, now);
+            const remainingCap = QUIET_COMMIT_MAX_WAIT_MS - (now - scheduledAt);
+            if (quietRemaining > 0 && remainingCap > 0) {
+              scheduleQuietCommit(Math.max(40, Math.min(Math.ceil(quietRemaining + 10), Math.ceil(remainingCap))));
               return;
             }
             setEventsBySession(eventsBySessionRef.current);
@@ -13004,8 +13016,6 @@ export function AgentChatPane({
   // commit exceeded 16 ms — so growing text never starves composer input.
   const scheduleQueuedEventFlush = useCallback(() => {
     if (eventFlushTimerRef.current != null) return;
-    const TYPING_STREAM_YIELD_MS = 120;
-    const MAX_TYPING_STREAM_DEFER_MS = 280;
     const flush = () => {
       cancelQueuedEventFlush();
       // Re-check live typing at fire time: a flush scheduled 40 ms ago before
@@ -13013,13 +13023,13 @@ export function AgentChatPane({
       // instead of landing right on top of it (bounded so continuous typing
       // still updates the transcript every ~280 ms).
       const fireNowMs = performance.now();
-      const typingAgeMs = fireNowMs - lastComposerTypingAtMs();
+      const quietRemaining = composerTypingQuietRemainingMs(TYPING_STREAM_YIELD_MS, fireNowMs);
       const queuedAgeMs = oldestQueuedEventAtRef.current > 0 ? fireNowMs - oldestQueuedEventAtRef.current : 0;
-      if (typingAgeMs < TYPING_STREAM_YIELD_MS && queuedAgeMs < MAX_TYPING_STREAM_DEFER_MS) {
+      if (quietRemaining > 0 && queuedAgeMs < MAX_TYPING_STREAM_DEFER_MS) {
         const deferMs = Math.max(
           16,
           Math.min(
-            Math.ceil(TYPING_STREAM_YIELD_MS - typingAgeMs),
+            Math.ceil(quietRemaining),
             Math.ceil(MAX_TYPING_STREAM_DEFER_MS - queuedAgeMs),
           ),
         );
@@ -13031,14 +13041,16 @@ export function AgentChatPane({
     const nowMs = performance.now();
     // Yield briefly to live composer typing so keystrokes and accessibility
     // readbacks never collide with heavy streaming transcript commits.
-    const typingYieldMs = Math.max(0, TYPING_STREAM_YIELD_MS - (nowMs - lastComposerTypingAtMs()));
+    const typingYieldMs = composerTypingQuietRemainingMs(TYPING_STREAM_YIELD_MS, nowMs);
     // Adaptive backpressure: if the previous commit took > 16 ms (heavy tool /
     // diff burst), space out subsequent stream flushes so the main thread keeps
-    // > 60% idle headroom for input and prevents sustained chat locks.
-    const backpressureMs = lastEventFlushDurationMsRef.current > 16
+    // > 60% idle headroom for input, decaying cleanly across idle pauses.
+    const elapsedSinceFlushMs = Math.max(0, nowMs - lastEventFlushAtRef.current);
+    const targetCooldownMs = lastEventFlushDurationMsRef.current > 16
       ? Math.min(250, Math.round(lastEventFlushDurationMsRef.current * 2.5))
       : 0;
-    if (nowMs - lastEventFlushAtRef.current < STREAM_FLUSH_GAP_MS || typingYieldMs > 0 || backpressureMs > 0) {
+    const backpressureMs = Math.max(0, targetCooldownMs - elapsedSinceFlushMs);
+    if (elapsedSinceFlushMs < STREAM_FLUSH_GAP_MS || typingYieldMs > 0 || backpressureMs > 0) {
       const delayMs = Math.max(msToNextBeat(), typingYieldMs, backpressureMs);
       eventFlushTimerRef.current = window.setTimeout(flush, delayMs);
       return;
@@ -13460,7 +13472,7 @@ export function AgentChatPane({
         && (
           envelope.sessionId === renderedSessionIdRef.current
           || envelope.sessionId === selectedSessionIdRef.current
-          || performance.now() - lastComposerTypingAtMs() >= 120
+          || composerTypingQuietRemainingMs(TYPING_STREAM_YIELD_MS) === 0
         )
       ) {
         // The reply's first words replace the draft: settle send animations and

@@ -1207,6 +1207,11 @@ const WORK_AREA_MODE_VARIANTS = {
  * `single <-> empty` switch. Focus helpers (`workShortcuts.ts`) skip exiting
  * layers by that attribute.
  */
+const EXITING_LAYER_STYLE = { pointerEvents: "none" } as const;
+const EXITING_DOCK_LAYER_STYLE = { pointerEvents: "none", display: "none" } as const;
+const EXITING_FOCUSABLE_SELECTOR =
+  'a[href], button, input, select, textarea, [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"])';
+
 function WorkAreaModeLayer({ dock, children }: { dock: boolean; children: React.ReactNode }) {
   const isPresent = useIsPresent();
   const ref = useRef<HTMLDivElement>(null);
@@ -1224,11 +1229,17 @@ function WorkAreaModeLayer({ dock, children }: { dock: boolean; children: React.
       active.blur();
     }
     if (dock) return;
-    for (const el of layer.querySelectorAll<HTMLElement>(
-      'a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])',
-    )) {
+    const savedTabIndexes: Array<[HTMLElement, string | null]> = [];
+    for (const el of layer.querySelectorAll<HTMLElement>(EXITING_FOCUSABLE_SELECTOR)) {
+      savedTabIndexes.push([el, el.getAttribute("tabindex")]);
       el.tabIndex = -1;
     }
+    return () => {
+      for (const [el, prev] of savedTabIndexes) {
+        if (prev === null) el.removeAttribute("tabindex");
+        else el.setAttribute("tabindex", prev);
+      }
+    };
   }, [dock, isPresent]);
   // A reply that answers before any dissolve ends shows at once.
   useEffect(() => onSendHandoffSettle((tookOverAtMs) => {
@@ -1247,12 +1258,13 @@ function WorkAreaModeLayer({ dock, children }: { dock: boolean; children: React.
         if (event.target instanceof HTMLElement) event.target.blur();
       }
     : undefined;
+  const exitingStyle = dock ? EXITING_DOCK_LAYER_STYLE : EXITING_LAYER_STYLE;
   return (
     <motion.div
       ref={ref}
       className="absolute inset-0"
       data-work-layer-exiting={isPresent ? undefined : "1"}
-      style={isPresent ? undefined : (dock ? { pointerEvents: "none", display: "none" } : { pointerEvents: "none" })}
+      style={isPresent ? undefined : exitingStyle}
       onFocusCapture={blockExitingFocus}
       onKeyDownCapture={blockExitingInput}
       onBeforeInputCapture={blockExitingInput}
