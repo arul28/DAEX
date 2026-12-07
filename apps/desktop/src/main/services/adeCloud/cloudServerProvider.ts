@@ -8,7 +8,7 @@
  * already one plain sentence; that sentence is the error the person sees.
  */
 
-import { bumpSharedCloudWriteEpoch, getSharedCloudApiEtagCache } from "../../../shared/cloudApiClient";
+import { bumpSharedCloudWriteEpoch, getSharedCloudApiEtagCache, getSharedCloudWriteEpoch } from "../../../shared/cloudApiClient";
 import { cloudClientHeaders } from "../../../shared/cloudClientHeaders";
 import { InFlightGetCoalescer, jwtSubjectScope, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
 import { CLOUD_COMPUTER_LIMIT_CODE, readCloudComputerLimitDetail, readCloudPlanCleanup, readCloudReferralSummary, type CloudAccountState, type CloudComputerLimitDetail, type CloudComputerStatus, type CloudFreeUnlockResult } from "../../../shared/adeCloud";
@@ -216,7 +216,8 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     const sharedEtag = getSharedCloudApiEtagCache();
     const etagCache = init.conditional && method === "GET" ? sharedEtag : null;
     const conditionalStartEpoch = sharedEtag.currentEpoch();
-    const startWriteEpoch = coalescer.currentWriteEpoch();
+    const combinedWriteEpoch = () => coalescer.currentWriteEpoch() + getSharedCloudWriteEpoch();
+    const startWriteEpoch = combinedWriteEpoch();
     const token = await accountToken();
     const conditionalSubject = etagCache ? jwtSubjectScope(token) : null;
     const conditionalLookup: ConditionalEtagLookup<unknown> | null = etagCache && conditionalSubject
@@ -310,7 +311,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
         bumpSharedCloudWriteEpoch();
         coalescer.invalidateWrites();
         sharedEtag.clear();
-      } else if (etagCache && conditionalSubject && body !== null && startWriteEpoch === coalescer.currentWriteEpoch() && (!init.validate || init.validate(body))) {
+      } else if (etagCache && conditionalSubject && body !== null && startWriteEpoch === combinedWriteEpoch() && (!init.validate || init.validate(body))) {
         etagCache.store(conditionalSubject, url, response.headers?.get?.("etag"), body, conditionalStartEpoch);
       }
       return body;
@@ -319,11 +320,19 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       ? `${deps.account}\0${url}`
       : null;
     if (!coalesceKey) {
+      if (method !== "GET") {
+        try {
+          return await execute();
+        } finally {
+          bumpSharedCloudWriteEpoch();
+          coalescer.invalidateWrites();
+        }
+      }
       return await execute();
     }
     return await coalescer.run(
       coalesceKey,
-      { etagEpoch: sharedEtag.currentEpoch(), writeEpoch: coalescer.currentWriteEpoch() },
+      { etagEpoch: sharedEtag.currentEpoch(), writeEpoch: combinedWriteEpoch() },
       execute,
       assertSameAccount,
     );

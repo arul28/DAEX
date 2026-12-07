@@ -1539,7 +1539,8 @@ export class BrowserAccountClient {
       },
       fetch: async (input, init) => {
         const method = (init?.method ?? "GET").toUpperCase();
-        if (method !== "GET") {
+        const isMutation = method !== "GET";
+        if (isMutation) {
           this.invalidateBootstrapCloudSeed();
         }
         const send = (headers: Record<string, string> | undefined) => fetchImpl(input, {
@@ -1552,13 +1553,21 @@ export class BrowserAccountClient {
         });
         const headers = init?.headers as Record<string, string> | undefined;
         const sentFor = this.sessionUserId();
-        const response = await send(headers);
-        if (response.status !== 401 || !headers?.authorization) return response;
-        // The directory refused a token that has not expired here: refresh it once, as the directory reads do.
-        const fresh = await this.getAccessToken({ forceRefresh: true }).catch(() => null);
-        // Another account signed in meanwhile: its token never carries this account's request.
-        if (!fresh || this.sessionUserId() !== sentFor) return response;
-        return await send({ ...headers, authorization: `Bearer ${fresh}` });
+        try {
+          const response = await send(headers);
+          if (response.status !== 401 || !headers?.authorization) return response;
+          // The directory refused a token that has not expired here: refresh it once, as the directory reads do.
+          const fresh = await this.getAccessToken({ forceRefresh: true }).catch(() => null);
+          // Another account signed in meanwhile: its token never carries this account's request.
+          if (!fresh || this.sessionUserId() !== sentFor) return response;
+          return await send({ ...headers, authorization: `Bearer ${fresh}` });
+        } finally {
+          // Advance the write epoch again on settlement (success or failure) so
+          // any read started while the mutation was in flight is rejected too.
+          if (isMutation) {
+            this.invalidateBootstrapCloudSeed();
+          }
+        }
       },
       timeoutMs: CLOUD_REQUEST_TIMEOUT_MS,
     };
@@ -1580,7 +1589,8 @@ export class BrowserAccountClient {
       throw signedOut();
     }
     const conditionalEligible = request.method === "GET" && request.path === CLOUD_ACCOUNT_PATH;
-    if (request.method !== "GET") {
+    const isMutation = request.method !== "GET";
+    if (isMutation) {
       this.invalidateBootstrapCloudSeed();
     }
     const requestUrl = `${config.directoryBaseUrl}${request.path}`;
@@ -1622,46 +1632,52 @@ export class BrowserAccountClient {
       }
     };
     const sentFor = this.sessionUserId();
-    let attempt: {
-      response: Response;
-      subject: string | null;
-      startEpoch: number;
-      lookup: ConditionalEtagLookup<unknown> | null;
-    };
     try {
-      attempt = await send(token);
-      if (attempt.response.status === 401) {
-        await attempt.response.body?.cancel().catch(() => undefined);
-        let refreshed: string;
-        try {
-          refreshed = await this.getAccessToken({ forceRefresh: true });
-        } catch {
-          throw signedOut();
+      let attempt: {
+        response: Response;
+        subject: string | null;
+        startEpoch: number;
+        lookup: ConditionalEtagLookup<unknown> | null;
+      };
+      try {
+        attempt = await send(token);
+        if (attempt.response.status === 401) {
+          await attempt.response.body?.cancel().catch(() => undefined);
+          let refreshed: string;
+          try {
+            refreshed = await this.getAccessToken({ forceRefresh: true });
+          } catch {
+            throw signedOut();
+          }
+          // Another account signed in meanwhile: its token never carries this account's request.
+          if (this.sessionUserId() !== sentFor) throw signedOut();
+          attempt = await send(refreshed);
         }
-        // Another account signed in meanwhile: its token never carries this account's request.
-        if (this.sessionUserId() !== sentFor) throw signedOut();
-        attempt = await send(refreshed);
+      } catch (cause) {
+        if (parseCodedErrorMessage(cause).code === "signed_out") throw cause;
+        throw new Error(encodeCodedErrorMessage("unavailable", "The account directory could not be reached."));
       }
-    } catch (cause) {
-      if (parseCodedErrorMessage(cause).code === "signed_out") throw cause;
-      throw new Error(encodeCodedErrorMessage("unavailable", "The account directory could not be reached."));
+      const { response, subject, startEpoch, lookup } = attempt;
+      if (response.status === 304 && lookup) {
+        await response.body?.cancel().catch(() => undefined);
+        return { status: 200, body: this.directoryEtagCache.touch(lookup) };
+      }
+      let body: unknown;
+      try {
+        body = await readBoundedAccountDirectoryJson(response);
+      } catch {
+        body = undefined;
+        await response.body?.cancel().catch(() => undefined);
+      }
+      if (response.ok && body !== undefined) {
+        this.directoryEtagCache.store(subject, requestUrl, response.headers.get("etag"), body, startEpoch);
+      }
+      return { status: response.status, body };
+    } finally {
+      if (isMutation) {
+        this.invalidateBootstrapCloudSeed();
+      }
     }
-    const { response, subject, startEpoch, lookup } = attempt;
-    if (response.status === 304 && lookup) {
-      await response.body?.cancel().catch(() => undefined);
-      return { status: 200, body: this.directoryEtagCache.touch(lookup) };
-    }
-    let body: unknown;
-    try {
-      body = await readBoundedAccountDirectoryJson(response);
-    } catch {
-      body = undefined;
-      await response.body?.cancel().catch(() => undefined);
-    }
-    if (response.ok && body !== undefined) {
-      this.directoryEtagCache.store(subject, requestUrl, response.headers.get("etag"), body, startEpoch);
-    }
-    return { status: response.status, body };
   }
 
   /**

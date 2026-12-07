@@ -299,7 +299,8 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     const conditionalRead = Boolean(init.conditional && method === "GET" && !init.rawResponse);
     let conditionalSubject: string | null = null;
     const conditionalStartEpoch = conditionalRead ? etagCache.currentEpoch() : 0;
-    const startWriteEpoch = coalescer.currentWriteEpoch();
+    const combinedWriteEpoch = () => coalescer.currentWriteEpoch() + getSharedCloudWriteEpoch();
+    const startWriteEpoch = combinedWriteEpoch();
     let conditionalLookup: ConditionalEtagLookup<unknown> | null = null;
     if (!init.anonymous) {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -404,7 +405,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
         bumpSharedCloudWriteEpoch();
         coalescer.invalidateWrites();
         etagCache.clear();
-      } else if (conditionalSubject && parsed !== null && startWriteEpoch === coalescer.currentWriteEpoch()) {
+      } else if (conditionalSubject && parsed !== null && startWriteEpoch === combinedWriteEpoch()) {
         etagCache.store(conditionalSubject, requestUrl, response.headers.get("etag"), parsed, conditionalStartEpoch);
       }
       return parsed as T;
@@ -413,6 +414,14 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       ? `${conditionalSubject}\0${requestUrl}`
       : null;
     if (!coalesceKey) {
+      if (method !== "GET") {
+        try {
+          return await execute();
+        } finally {
+          bumpSharedCloudWriteEpoch();
+          coalescer.invalidateWrites();
+        }
+      }
       return await execute();
     }
     // Coalesce concurrent conditional GETs while preserving each follower's
@@ -421,7 +430,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     // remaining followers share one retry instead of stampeding the server.
     let lastJoined: Promise<unknown> | null = null;
     for (;;) {
-      const epochs = { etagEpoch: etagCache.currentEpoch(), writeEpoch: coalescer.currentWriteEpoch() };
+      const epochs = { etagEpoch: etagCache.currentEpoch(), writeEpoch: combinedWriteEpoch() };
       const existing = coalescer.peek(coalesceKey, epochs);
       if (!existing || existing === lastJoined) {
         return await coalescer.start(coalesceKey, epochs, execute);
