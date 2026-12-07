@@ -80,8 +80,10 @@ function installGitStub(args: {
    */
   onWorktreeMutation?: () => Promise<void> | void;
   onAdd?: (target: string) => Promise<void> | void;
-  /** Another worktree git lists whose folder is gone (`prunable`). */
+  /** Another worktree git lists whose folder is gone. */
   prunableWorktree?: string;
+  /** Git prints `prunable` for it (2.31+); older git lists it unmarked. */
+  prunableMarked?: boolean;
 } = {}) {
   let statusCall = 0;
   let mutationSignalled = false;
@@ -128,7 +130,9 @@ function installGitStub(args: {
       const names = fs.existsSync(worktreesDir) ? fs.readdirSync(worktreesDir) : [];
       const stdout = names
         .map((name) => `worktree ${path.join(worktreesDir, name)}\nbranch refs/heads/feature/storage\n`)
-        .concat(args.prunableWorktree ? [`worktree ${args.prunableWorktree}\nbranch refs/heads/moved\nprunable gitdir file points to non-existent location\n`] : [])
+        .concat(args.prunableWorktree
+          ? [`worktree ${args.prunableWorktree}\nbranch refs/heads/moved\n${args.prunableMarked === false ? "" : "prunable gitdir file points to non-existent location\n"}`]
+          : [])
         .join("\n");
       return stdout as never;
     }
@@ -770,13 +774,16 @@ describe("lane storage lifecycle", () => {
     db.close();
   });
 
-  it.skipIf(process.platform === "win32")("keeps another lane's missing worktree entry: no prune while one is listed", async () => {
+  it.skipIf(process.platform === "win32").each([
+    { git: "2.31+ (marks it prunable)", prunableMarked: true },
+    { git: "older (lists it unmarked)", prunableMarked: false },
+  ])("keeps another lane's missing worktree entry: no prune while one is listed, git $git", async ({ prunableMarked }) => {
     // `git worktree prune` drops every entry whose folder is gone. A lane
     // whose folder the user moved would lose its entry, and the reconcile
     // would then drop the lane, so the delete removes through git instead.
     const { root, db, service, worktreePath } = await fixture();
     fs.mkdirSync(worktreePath, { recursive: true });
-    installGitStub({ prunableWorktree: path.join(root, "moved-elsewhere") });
+    installGitStub({ prunableWorktree: path.join(root, "moved-elsewhere"), prunableMarked });
 
     await service.delete({ laneId: "12345678-lane", deleteBranch: false });
 

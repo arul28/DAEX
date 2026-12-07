@@ -1622,7 +1622,9 @@ picker's `+`) passes a recipe in `ChatLaunchArgs.laneConfig` (`root` / `child` /
 
 Stages:
 
-1. **Fetch base branch** (omitted when lanes come from the local base).
+1. **Fetch base branch** (omitted when lanes come from the local base): only
+   that branch (`chatLaunchStartFetch.ts`); the commit it read is the one the
+   lane starts from. See [Lanes](../lanes/README.md#reserved-ids-checkout-progress-cancellation).
 2. **Check out files:** `laneService.create` with the reserved id, streaming
    git's progress. Retries clean leftovers (`cleanupReservedWorktree`) and adopt
    an existing lane row (`findLaneIdentity`).

@@ -31,7 +31,8 @@ uses them only where no runtime is bound.
 | `laneBranchDrift.ts`, `laneBranchHistory.ts` | Drift detection; HEAD-reflog branch history for PR matching. |
 | `laneBuiltOnMerged.ts` | Replay boundary for a lane built on squash-merged work. |
 | `defaultBranchAutoPull.ts` | Fast-forwards the main checkout's default branch. |
-| `laneFolderRemoval.ts`, `worktreeResidualCleanup.ts`, `laneWorktreeNaming.ts` | Safe folder removal (Windows move-aside), residual retries, managed folder names (`<slug≤40>-<laneId[0:8]>`). |
+| `laneFolderRemoval.ts`, `worktreeResidualCleanup.ts`, `laneWorktreeNaming.ts` | Safe folder removal (move-aside on delete everywhere, on reclaim on Windows), residual retries, managed folder names (`<slug≤40>-<laneId[0:8]>`). |
+| `laneUpstreamPush.ts` | A new lane's best-effort `git push -u`, in the background; delete stops it, rename and reclaim wait for it. |
 | `laneWorktreeLockService.ts` | Database lease for worktree-mutating operations. |
 | `deletedLaneSnapshots.ts` | What a delete or discard would lose, kept as git refs for 30 days. |
 | `laneUsageTombstone.ts` | Counters a deleted lane leaves for lifetime stats. |
