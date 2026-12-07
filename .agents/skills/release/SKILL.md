@@ -214,19 +214,32 @@ The script passes `MARKETING_VERSION=<mv>` to the app, widgets and App Clip,
 so the build does not wait for the version bump in the Xcode project. Upload
 once; never upload a second build of the same release.
 
-When the build is processed, send that same build to App Store review, with
-the release settings, screenshots and review details of the previous version:
+When the build is processed, send that same build to App Store review.
+`release stage` makes the version, copies the previous version's text and
+URLs and attaches the build. App Store Connect carries the screenshots, the
+review details and the release setting over by itself; check them. A new
+version also needs its own App Clip default experience, or the submit fails
+with "You must provide a value for the relationship
+'appClipDefaultExperience'". Copy the previous one's action, subtitle and
+header image (`header-images view` gives the image URL). Put `asc`'s
+checkpoint file outside the repository.
 
 ```bash
 asc release stage --app 6762759870 --version <mv> --build <build id> \
-  --copy-metadata-from <previous mv> --exclude-fields whatsNew --confirm
-asc localizations list --version <version id> --output json   # set whatsNew per locale from the iOS release notes
-asc review submit --app 6762759870 --version <mv> --build <build id> --confirm
+  --copy-metadata-from <previous mv> --exclude-fields whatsNew --confirm \
+  --checkpoint-file <scratch folder>/asc-stage.json
+asc localizations list --version <version id> --output json   # its locales
+asc localizations update --version <version id> --locale <locale> --whats-new "<the iOS release notes>"
+asc app-clips default-experiences create --app-clip-id <clip id> --action OPEN --release-version-id <version id>
+asc app-clips default-experiences localizations create --experience-id <new experience id> --locale en-US --subtitle "<previous subtitle>"
+asc app-clips header-images create --localization-id <new localization id> --file <previous header image>.png
+asc review submit --app 6762759870 --version-id <version id> --build <build id> --confirm   # prints the submission id
 ```
 
 Then bump the version in a small PR (`/quality`, `/test`, `/ship`): set every
 `MARKETING_VERSION` in `apps/ios/ADE.xcodeproj/project.pbxproj` to `<mv>`
-(the app, widgets and App Clip configurations). Betas after the stable build
+(the project's Debug, Release and Beta, which the app and widgets inherit,
+and the App Clip's own three). Betas after the stable build
 that new version on the separate DAEX Beta app, which never goes to App
 Review, so a version is always open for them.
 
