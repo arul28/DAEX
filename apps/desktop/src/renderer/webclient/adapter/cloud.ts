@@ -416,22 +416,33 @@ export function createWebCloudNamespace(
   /**
    * Ads follow where this browser is (its country, its Global Privacy
    * Control), so the page reads them itself: a computer's answer says where
-   * that computer is, and would tell a person ads are on (or ask) by the
-   * wrong country. So `sponsored` and Pricing v3's `pricing` (its `ads` is
-   * that country's) are the browser's own. A failed read shows no ads: no
-   * `sponsored`, and the computer's prices with ads not offered.
+   * that computer is, and an older computer's brain may omit `pricing`,
+   * `sponsoredCards`, or `freeModels` altogether. Always read the browser's
+   * own `/cloud/account` so `sponsored`, `pricing`, `sponsoredCards`, and
+   * `freeModels` stay fresh and accurate for this browser's country.
+   * A failed read shows no ads: no `sponsored`, no `sponsoredCards`, and the
+   * computer's prices with ads not offered.
    */
   const withOwnAds = async (
     result: CloudMachinesResult,
     ownAccountRead?: PrefetchedAccountRead,
   ): Promise<CloudMachinesResult> => {
     const account = result.account;
-    if (!account?.sponsored && !account?.pricing) return result;
+    if (!account) return result;
     const own = isPrefetchedAccountFresh(ownAccountRead)
       ? await ownAccountRead!.promise.then((value) => (value && isPrefetchedAccountFresh(ownAccountRead) ? value : billing.readAccount().catch(() => null)))
       : await billing.readAccount().catch(() => null);
     const pricing = own ? own.pricing : account.pricing && { ...account.pricing, ads: { ...account.pricing.ads, available: false, on: false } };
-    return { ...result, account: { ...account, sponsored: own?.sponsored, pricing } };
+    return {
+      ...result,
+      account: {
+        ...account,
+        sponsored: own?.sponsored,
+        pricing,
+        sponsoredCards: own?.sponsoredCards,
+        freeModels: own?.freeModels ?? account.freeModels,
+      },
+    };
   };
 
   const listMachines = async (): Promise<CloudMachinesResult | null> => {
@@ -469,7 +480,7 @@ export function createWebCloudNamespace(
     if (!fromComputer) return await accountOnly(ownAccountRead);
     lastOnlineAdsCheck = {
       userId,
-      needed: Boolean(fromComputer.account?.sponsored || fromComputer.account?.pricing),
+      needed: true,
     };
     return await withOwnAds(fromComputer, ownAccountRead);
   };

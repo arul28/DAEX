@@ -206,7 +206,9 @@ export async function buildAccountState(
   const timedAllowed = Boolean(pricing && knowsV3 && (sponsored || freeModels));
   const sponsoredCards = !cardRules ? undefined
     : timedAllowed ? cardRules
-    : cardRules.routed ? { activeMinutes: cardRules.activeMinutes, routed: cardRules.routed } : undefined;
+    : cardRules.routed || cardRules.sidebar
+      ? { activeMinutes: cardRules.activeMinutes, ...(cardRules.routed ? { routed: cardRules.routed } : {}), ...(cardRules.sidebar ? { sidebar: cardRules.sidebar } : {}) }
+      : undefined;
   // D1 only: assembled synchronously from Wave 1's preloaded phone access + period rows.
   const phone = phoneAccessRead && (phoneAccessRead.access !== "on" || periodPhoneRows !== null)
     ? phoneAccountStateFrom(

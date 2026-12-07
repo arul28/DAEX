@@ -5,6 +5,7 @@ import type * as GravityUi from "@gravity-ai/ui";
 import { isGravityUrl, type CloudSponsoredGravityAd } from "../../../../shared/adeCloud";
 import { captureError } from "../../../../shared/sentry/capture";
 import { openExternalUrl } from "../../../lib/openExternal";
+import { SponsoredWhyButton, type SponsoredWhyContext } from "./SponsoredWhyModal";
 
 /**
  * A sponsored card drawn by Gravity's own renderer (`@gravity-ai/ui`), as
@@ -43,9 +44,10 @@ type Props = {
   place: SponsoredGravityPlace;
   brand: string;
   onHide: () => void;
+  whyContext?: SponsoredWhyContext;
 };
 
-export function SponsoredGravityCard({ ad, place, brand, onHide }: Props) {
+export function SponsoredGravityCard({ ad, place, brand, onHide, whyContext }: Props) {
   const ref = useRef<HTMLElement | null>(null);
   const theme = useGravityTheme(ref);
   const viewedBefore = useMemo(() => Boolean(ad.impUrl && viewedImpressions.has(ad.impUrl)), [ad.impUrl]);
@@ -59,7 +61,7 @@ export function SponsoredGravityCard({ ad, place, brand, onHide }: Props) {
   // windows: a click (or a middle click) on the card opens Gravity's tracked link in the browser.
   const onClickCapture = (event: React.MouseEvent<HTMLElement>) => {
     const target = event.target as Element;
-    if (event.button > 1 || target.closest(".ade-sponsored-gravity-hide")) return;
+    if (event.button > 1 || target.closest(".ade-sponsored-gravity-hide, .ade-sponsored-gravity-why")) return;
     event.preventDefault();
     event.stopPropagation();
     const href = target.closest("a[href]")?.getAttribute("href");
@@ -80,6 +82,7 @@ export function SponsoredGravityCard({ ad, place, brand, onHide }: Props) {
           <GravityAdOnce ad={data} place={place} impUrl={viewedBefore ? undefined : ad.impUrl} />
         </Suspense>
       </GravityAdBoundary>
+      {whyContext ? <SponsoredWhyButton context={whyContext} className="ade-sponsored-gravity-why" /> : null}
       <button type="button" className="ade-sponsored-gravity-hide" aria-label="Hide this sponsored card" title="Hide" onClick={onHide}>
         <X size={10} weight="bold" />
       </button>

@@ -2,7 +2,8 @@ import { peekLocalSyncStatus } from "../../lib/localSyncStatusReader";
 import { describeMachineUpdatingDetail } from "../../../shared/machineUpdating";
 import { machineUpdatingVerdictForTargetNow } from "../remoteTargets/useMachineUpdatingState";
 import { SponsoredReplySlot } from "./sponsored/SponsoredReplySlot";
-import { compactSponsoredTailEvents } from "./sponsored/sponsoredTurn";
+import { clearActiveSponsoredChatContext, setActiveSponsoredChatContext } from "./sponsored/sponsoredPrefetch";
+import { compactSponsoredTailEvents, lastFinishedTurn, lastUserMessage } from "./sponsored/sponsoredTurn";
 import { SponsoredDockOutlet, SponsoredOutletsContext, useNewSponsoredOutlets } from "./sponsored/sponsoredOutlets";
 import { noteFreeModelChatSend, useFreeModelViewer } from "./sponsored/useSponsoredViewer";
 import { ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE, chatReportsToParent, isAdeFreeModelId } from "../../../shared/adeFreeModels";
@@ -574,7 +575,7 @@ import { useAdeCloudSignInNeed } from "./useAdeCloudSignInNeed";
 import { CloudLaneChatStatus, CloudTierRequestsAboveComposer, useCloudTierRequestCards } from "../cloudLane/CloudLaneChatCards";
 import { CloudLaneComputerDeletedBanner, cloudLaneComputerDeletedFacts } from "../cloudLane/CloudLaneComputerDeletedBanner";
 import { cloudAccountNow, useCloudAccount, useCloudAccountPhonePriced } from "../../state/cloudAccountStore";
-import { readCloudPhoneStatus, useCloudPhoneHeldBy } from "../../state/cloudPhoneLive";
+import { readCloudPhoneStatus, useCloudPhoneForAd, useCloudPhoneHeldBy } from "../../state/cloudPhoneLive";
 import { noteCloudAdsSent, noteCloudAdsSentInChat, type CloudAdsProofTarget } from "../../state/cloudAdsSent";
 import { askCloudCliStart } from "../cloudLane/cloudCliStartNotice";
 import { useFollowLaneMoves } from "../cloudLane/useFollowLaneMoves";
@@ -643,7 +644,7 @@ import { chatMentionMenu } from "./chatMentionClientRows";
 import { restingMentionSnapshot } from "./cloudMentionSnapshotCache";
 import { cloudMentionSnapshotFiles } from "../../../shared/cloudMentionSnapshot";
 import { CloudQueueSendCard, type CloudQueueSend } from "./CloudQueueSendCard";
-import { isAdeCloudComputer, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
+import { isAdeCloudComputer, useAdeCloudInstanceIdForBinding, useAdeCloudInstanceIdForMachine, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
 import {
   LAUNCH_PROFILE_TITLE,
   type CliProvider,
@@ -8367,8 +8368,9 @@ export function AgentChatPane({
   // A sponsored card under the last finished reply, only on a Free-plan chat on
   // an ADE Cloud computer (the slot and the server both check); never in a
   // subagent view. Memoized so the transcript list keeps its memo.
-  // A subagent's transcript, or a chat ADE started under another one: nobody's to show a card in.
-  const isSubagentView = subagentView != null || Boolean(selectedSession?.orchestrationParentSessionId) || selectedSession?.spawnKind === "subagent";
+  // A subagent's inline transcript, or a chat reporting to a parent (`spawnKind: "subagent"` / `"native_subagent"`):
+  // nobody's to show a card in. Standalone Work chats spawned by CTO or another chat (`spawnKind: "peer"`) get cards.
+  const isSubagentView = subagentView != null || chatReportsToParent(selectedSession) || (selectedSession?.spawnKind as string | null | undefined) === "native_subagent";
   // An ADE Free Models chat (`shared/adeFreeModels.ts`), on any machine: it
   // runs only while someone has it open, so the open pane tells the account
   // server (account level, by chat id), and its replies get sponsored cards.
@@ -8395,20 +8397,21 @@ export function AgentChatPane({
   // keeps the subagent rule above. A send's proof and timed-card presence
   // follow the slot.
   const sponsoredSlotHidden = subagentView != null || (isSubagentView && !freeModelChat);
-  const chatCloudInstanceId = chatCloudLane?.instanceId ?? null;
+  // Resolve cloud computer id across Work lanes, bare cloud boxes (CTO/Scouts), and scoped personal/bot chats.
+  const boundCloudInstanceId = useAdeCloudInstanceIdForBinding(chatScope ? null : (renderedChatRuntimePin ?? chatRuntimePin ?? projectBinding));
+  const scopedCloudInstanceId = useAdeCloudInstanceIdForMachine(chatScope?.cloudMachine);
+  const chatCloudInstanceId = chatCloudLane?.instanceId ?? boundCloudInstanceId ?? scopedCloudInstanceId;
   // Pricing v3: the account's cloud iPhone when this chat holds it (the brain
   // that drives it names the chat that started it or made its latest call).
-  // Ads and the proof below follow it, on any machine, in every chat that
-  // shows the card. A boolean and a string from the two stores, so the pane
-  // re-renders only when the answer changes.
+  // `heldPhoneId` is live-only (for `/sent`); `adPhoneId` also remembers a
+  // phone that closed shortly before the reply finished ("Side chat v2").
   const phonePriced = useCloudAccountPhonePriced(!sponsoredSlotHidden && renderedSessionId != null);
   const heldPhoneId = useCloudPhoneHeldBy(sponsoredSlotHidden ? null : renderedSessionId, phonePriced);
+  const adPhoneId = useCloudPhoneForAd(sponsoredSlotHidden ? null : renderedSessionId, phonePriced);
   // Only the brain that drives the phone names its chat. The chat reads the
-  // phone through its own machine when it opens and when each turn ends (its
-  // agent starts and drives the phone in turns), also on the tab's machine:
-  // the top bar's 30 s read is too late for the message sent right after. One
-  // read per turn end, only for an account with the phone; nothing while a
-  // turn runs, no timer.
+  // phone through its own machine when it opens, when each turn ends, and
+  // lightly while a turn runs if no phone is held yet (catches mid-turn Cloud
+  // iPhone starts like "Side chat v2" so timed/reply cards fire right away).
   const renderedChatPinRef = useRef(renderedChatRuntimePin);
   renderedChatPinRef.current = renderedChatRuntimePin;
   const phoneReadAtTurnEnd = phonePriced
@@ -8418,9 +8421,27 @@ export function AgentChatPane({
     // ADE Cloud as a machine has no brain to ask (a computer's own pin does).
     && !isAdeCloudBinding(renderedChatRuntimePin);
   useEffect(() => {
-    if (!phoneReadAtTurnEnd || turnActive) return;
-    void readCloudPhoneStatus(renderedChatPinRef.current).catch(() => undefined);
-  }, [phoneReadAtTurnEnd, renderedSessionId, renderedChatPinKey, turnActive]);
+    if (!phoneReadAtTurnEnd) return;
+    if (!turnActive) {
+      void readCloudPhoneStatus(renderedChatPinRef.current).catch(() => undefined);
+      return;
+    }
+    if (heldPhoneId != null) return;
+    let live = true;
+    let intervalId: number | null = null;
+    const poll = () => {
+      if (live) void readCloudPhoneStatus(renderedChatPinRef.current).catch(() => undefined);
+    };
+    const firstTimer = window.setTimeout(() => {
+      poll();
+      intervalId = window.setInterval(poll, 25_000);
+    }, 12_000);
+    return () => {
+      live = false;
+      window.clearTimeout(firstTimer);
+      if (intervalId != null) window.clearInterval(intervalId);
+    };
+  }, [phoneReadAtTurnEnd, renderedSessionId, renderedChatPinKey, turnActive, heldPhoneId]);
   const cloudAdsProofRef = useRef<CloudAdsProofTarget>({ sessionId: null, instanceId: null, phoneId: null });
   cloudAdsProofRef.current = sponsoredSlotHidden
     ? { sessionId: null, instanceId: null, phoneId: null }
@@ -8435,6 +8456,21 @@ export function AgentChatPane({
     void detachedSponsoredTailVersion;
     return detachedSponsoredTailBySessionRef.current[renderedSessionId] ?? NO_CHAT_EVENTS;
   }, [selectedDetachedFromTail, renderedSessionId, selectedEventsForDisplay, detachedSponsoredTailVersion]);
+  const sponsoredChatTitle = selectedSession?.title ?? renderedSession?.title ?? null;
+  // Share the visible open chat context with the bottom-left sidebar card so it only covers background cloud work.
+  useEffect(() => {
+    if (!isTileVisible || !renderedSessionId) return;
+    const finished = lastFinishedTurn(sponsoredEvents);
+    const messages = finished ? finished.messages : lastUserMessage(sponsoredEvents);
+    setActiveSponsoredChatContext({
+      chatId: renderedSessionId,
+      instanceId: chatCloudInstanceId,
+      phoneId: heldPhoneId,
+      title: sponsoredChatTitle,
+      messages,
+    });
+    return () => clearActiveSponsoredChatContext(renderedSessionId);
+  }, [isTileVisible, renderedSessionId, chatCloudInstanceId, heldPhoneId, sponsoredChatTitle, sponsoredEvents]);
   const sponsoredSlot = useMemo(
     () => (sponsoredSlotHidden ? null : (
       <SponsoredReplySlot
@@ -8446,10 +8482,11 @@ export function AgentChatPane({
         paneVisible={isTileVisible}
         tailDetached={selectedDetachedFromTail}
         freeModelChat={freeModelChat}
-        phoneId={heldPhoneId}
+        phoneId={adPhoneId}
+        chatTitle={sponsoredChatTitle}
       />
     )),
-    [sponsoredSlotHidden, chatCloudInstanceId, renderedSessionId, sponsoredEvents, turnActive, isTileVisible, selectedDetachedFromTail, freeModelChat, heldPhoneId],
+    [sponsoredSlotHidden, chatCloudInstanceId, renderedSessionId, sponsoredEvents, turnActive, isTileVisible, selectedDetachedFromTail, freeModelChat, adPhoneId, sponsoredChatTitle],
   );
   // A live turn that has gone quiet is worth saying out loud (see
   // `turnStallSilenceMs`). The tick runs only while a turn is active, so a

@@ -767,8 +767,8 @@ struct WorkSessionDestinationView: View {
   /// Its own machine's key, never the tab's unless the chat lives there; nil
   /// on the person's own machines and for a deleted computer's saved copy.
   var sponsoredInstanceId: String? {
-    // Pricing v3: every plan, while ads exist here and are on or the notice is due (`cloudChatAdsMayShow`).
-    guard cloudChatAdsMayShow(), !personalChat, providerSignInIsAdeCloud else { return nil }
+    // Pricing v3: every plan, including projectless/personal cloud computers, while ads are on or notice is due.
+    guard cloudChatAdsMayShow(), providerSignInIsAdeCloud else { return nil }
     return syncService.cloudServerInstance(fleetKey: sessionCloudMachineKey)?.id
   }
 
@@ -2329,10 +2329,10 @@ struct WorkSessionDestinationView: View {
       // The lane's share mark in the header: its machine's list, read at
       // most once a minute.
       .laneShareStatusRefresh(laneId: chatLaneShareLaneId, sync: syncService)
-      // Pricing v3: whether this chat holds the account's live cloud iPhone (one
-      // read per phone and per finished turn; none while the account has no live phone).
-      .task(id: "\(sessionId)|\(accountCloud.account?.pricing?.phone?.phoneId ?? "")|\(sponsoredTurnsEnded)") {
-        sponsoredHeldPhoneId = await cloudHeldPhoneId(sessionId: sessionId)
+      // Pricing v3: whether this chat holds the account's live cloud iPhone (checked on open,
+      // after each finished turn, and periodically mid-turn if an agent launches Cloud iPhone during a turn).
+      .task(id: sponsoredHeldPhoneTaskKey) {
+        await syncSponsoredHeldPhone()
       }
       .task(id: headerMenuPrLookupKey) {
         // PR + lane presence lookups read the active project's caches; skip
@@ -3128,7 +3128,8 @@ struct WorkSessionDestinationView: View {
     chatView.cloudHeld = cloudHeldThread(frame: thread.frame)
     chatView.sponsoredInstanceId = sponsoredInstanceId
     chatView.sponsoredFreeModels = sponsoredFreeModels
-    chatView.sponsoredHoldsPhone = sponsoredHeldPhoneId != nil
+    chatView.sponsoredHoldsPhone = sponsoredHeldPhoneId != nil || CloudSponsoredStore.shared.recentPhoneId(chatId: sessionId) != nil
+    chatView.sponsoredChatTitle = composerChatSummary?.title ?? session.title
     chatView.modelPickerCloudCatalog = restingCloudModelCatalog
     chatView.loadModelUpgradeCandidates = modelUpgradeCandidatesLoader
     chatView.sendBlockedReason = cloudNewComputerBlockedReason
@@ -3149,6 +3150,29 @@ struct WorkSessionDestinationView: View {
     // `refreshSubagentSnapshots` reads each child's live summary cache first.
     refreshSubagentSnapshots()
     Task { await refreshRemoteSubagentSnapshots() }
+  }
+
+  private var sponsoredHeldPhoneTaskKey: String {
+    let phoneId = accountCloud.account?.pricing?.phone?.phoneId ?? ""
+    let active = normalizedWorkChatSessionStatus(session: session, summary: chatSummary) == "active"
+    return "\(sessionId)|\(phoneId)|\(sponsoredTurnsEnded)|\(active)"
+  }
+
+  @MainActor
+  private func syncSponsoredHeldPhone() async {
+    let found = await cloudHeldPhoneId(sessionId: sessionId)
+    sponsoredHeldPhoneId = found
+    guard found == nil,
+          normalizedWorkChatSessionStatus(session: session, summary: chatSummary) == "active",
+          accountCloud.account?.phoneOn == true else { return }
+    try? await Task.sleep(for: .seconds(12))
+    while !Task.isCancelled, sponsoredHeldPhoneId == nil {
+      if let midTurn = await cloudHeldPhoneId(sessionId: sessionId) {
+        sponsoredHeldPhoneId = midTurn
+        return
+      }
+      try? await Task.sleep(for: .seconds(25))
+    }
   }
 
   var pollingKey: String {

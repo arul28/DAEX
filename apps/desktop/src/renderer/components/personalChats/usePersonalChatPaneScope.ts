@@ -105,6 +105,7 @@ export function usePersonalChatPaneScope(
         }),
     modelCatalogScopeKey: personalCatalogScopeKey,
     machineName,
+    cloudMachine: machineId ? { machineKey: machineId, targetId: machineId } : null,
   }), [machineId, machineName, personalCatalogScopeKey]);
 
   /** The request id of the pane's own load while it runs; null once it settled. */

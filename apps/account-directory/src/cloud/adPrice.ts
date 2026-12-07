@@ -831,11 +831,12 @@ export async function proofDayFull(env: GravityEnv, userId: string, now: number)
 type TargetColumn = "instance_id" | "phone_id";
 
 /**
- * A routed card's proof (`sponsoredCards.ts`, its key `routed:<ms>`, matched case-exactly): one window for its
- * lane's computer and nothing more. Nobody looked at that lane, so it is no card request there: it backs no
- * message and clears no opening.
+ * A routed or sidebar background card's proof (`sponsoredCards.ts`, keys
+ * `routed:<ms>` and `sidebar:<ms>`, matched case-exactly): one window for its
+ * background computer or phone and nothing more. Nobody looked at that lane,
+ * so it is no card request there: it backs no message and clears no opening.
  */
-const NOT_ROUTED = "substr(turn_id, 1, 7) <> 'routed:'";
+const NOT_ROUTED = "(substr(turn_id, 1, 7) <> 'routed:' and substr(turn_id, 1, 8) <> 'sidebar:')";
 
 /** The newest card request (kind `reply`: a reply's proof, a timed card's, or a send's mark; never a routed card's) on computer `id`, or on any of the account's phone sessions; 0 with none. */
 const lastCardSql = (userId: string, column: TargetColumn, id: string | null): Sql => (column === "instance_id"
@@ -1651,6 +1652,28 @@ export async function adTimesOf(env: GravityEnv, account: AccountRow, computers:
     const target = withStoredFirstProof(targets.get(computer.instance_id) ?? null, computer);
     const awake = computer.awake_since != null && isMeteredStatus(computer.status) ? computer.awake_since : null;
     return { computer, decision: decidePrice(target, ctx, awake, now, { smallLook }), until: adWindow(target, ctx, smallLook).until, twoPrices: rates.fullMilli !== rates.adMilli };
+  });
+}
+
+/**
+ * Sidebar background cards (`sponsoredCards.ts`): for each of these live v3
+ * Cloud iPhones of the account, when its ad time ends (null: it has none) and
+ * whether it has two prices at all. Reads only; moves nothing.
+ */
+export async function phoneAdTimesOf(
+  env: GravityEnv,
+  account: AccountRow,
+  phones: ReadonlyArray<{ phone_id: string; rate_milli: number | null }>,
+  now: number,
+): Promise<Array<{ phoneId: string; until: number | null; twoPrices: boolean }>> {
+  if (phones.length === 0) return [];
+  const { ctx } = await adContextFor(env, account);
+  if (!ctx.v3) return [];
+  const targets = await targetsOf(env, phones.map((phone) => phoneTarget(phone.phone_id)));
+  return phones.map((phone) => {
+    const rates = phoneRatesMilli(phone.rate_milli, ctx.discountPct);
+    const target = targets.get(phoneTarget(phone.phone_id)) ?? null;
+    return { phoneId: phone.phone_id, until: adWindow(target, ctx, false).until, twoPrices: rates.fullMilli !== rates.adMilli };
   });
 }
 

@@ -1,5 +1,5 @@
-import { adTimesOf, notMarkerSql, type ProofTargets } from "./adPrice";
-import type { CloudSponsoredCardRules } from "./contract";
+import { adTimesOf, notMarkerSql, phoneAdTimesOf, type ProofTargets } from "./adPrice";
+import type { CloudSponsoredCardRules, CloudSponsoredSidebarContext } from "./contract";
 import type { GravityEnv } from "./gravity";
 import { isMeteredStatus } from "./plans";
 import { heldUnder, isCloudSettingValue, readCloudSettings, type CloudSettings } from "./settings";
@@ -54,16 +54,17 @@ import type { AccountRow, ComputerRow } from "./store";
 
 export const TIMED_KEY_PREFIX = "timed:";
 export const ROUTED_KEY_PREFIX = "routed:";
+export const SIDEBAR_KEY_PREFIX = "sidebar:";
 
 /** Whether a turn id is one only this server makes, in any letter case: a client naming one gets no card. */
 export const isServerCardKey = (turnId: string): boolean => {
   const lower = turnId.toLowerCase();
-  return lower.startsWith(TIMED_KEY_PREFIX) || lower.startsWith(ROUTED_KEY_PREFIX);
+  return lower.startsWith(TIMED_KEY_PREFIX) || lower.startsWith(ROUTED_KEY_PREFIX) || lower.startsWith(SIDEBAR_KEY_PREFIX);
 };
 
-/** SQL: the row (`table`: its alias's prefix) is a timed or routed card's, by its key's exact prefix. */
+/** SQL: the row (`table`: its alias's prefix) is a timed, routed, or sidebar card's, by its key's exact prefix. */
 export const serverKeySql = (table = ""): string =>
-  `(substr(${table}turn_id, 1, ${TIMED_KEY_PREFIX.length}) = '${TIMED_KEY_PREFIX}' or substr(${table}turn_id, 1, ${ROUTED_KEY_PREFIX.length}) = '${ROUTED_KEY_PREFIX}')`;
+  `(substr(${table}turn_id, 1, ${TIMED_KEY_PREFIX.length}) = '${TIMED_KEY_PREFIX}' or substr(${table}turn_id, 1, ${ROUTED_KEY_PREFIX.length}) = '${ROUTED_KEY_PREFIX}' or substr(${table}turn_id, 1, ${SIDEBAR_KEY_PREFIX.length}) = '${SIDEBAR_KEY_PREFIX}')`;
 
 /** SQL: the row is a timed card's proof, by its key's exact prefix. */
 const timedKeySql = (table = ""): string => `substr(${table}turn_id, 1, ${TIMED_KEY_PREFIX.length}) = '${TIMED_KEY_PREFIX}'`;
@@ -124,7 +125,7 @@ export async function cardRulesAccountState(
   return {
     activeMinutes: rules.activeMinutes,
     ...(timed ? { timed: { everyMinutes: rules.everyMs / 60_000 } } : {}),
-    ...(routed ? { routed: { gapMinutes: rules.gapMs / 60_000, parentChats: await routedParentChats(env, userId) } } : {}),
+    ...(routed ? { routed: { gapMinutes: rules.gapMs / 60_000, parentChats: await routedParentChats(env, userId) }, sidebar: { gapMinutes: rules.gapMs / 60_000 } } : {}),
   };
 }
 
@@ -363,6 +364,13 @@ type LinkRow = { launch_id: string; instance_id: string; session_id: string; lan
  * computer that holds a copy of the parent chat, nor a lane whose own chat is
  * the parent.
  */
+/** SQL: a `cloud_chat_copies` row is a person's chat (root or standalone peer), never an inline/native subagent. */
+const NOT_SUBAGENT_COPY_SQL = (alias: string): string =>
+  `not (${alias}.parent_chat_id is not null and coalesce(${alias}.spawn_kind, 'subagent') <> 'peer')`;
+
+/** Recent window for unread finished cloud chats eligible for the sidebar background slot. */
+const SIDEBAR_UNREAD_WINDOW_MS = 24 * 60 * 60_000;
+
 export async function owedRoutedCard(
   env: GravityEnv,
   account: AccountRow,
@@ -371,7 +379,8 @@ export async function owedRoutedCard(
   leadMs: number,
   now: number,
 ): Promise<{ owed: OwedRouted } | { retryInMs: number }> {
-  // The lane's own chat, saved by the lane's own computer, as a person's chat: never the parent's own computer.
+  // The lane's own chat, saved by the lane's own computer, as a person's chat (root or standalone peer):
+  // never the parent's own computer, and never a launch whose computer hasn't reported and saved its chat.
   const links = await env.DB.prepare(`
     select l.launch_id, l.instance_id, l.session_id, coalesce(c.lane_name, l.lane_name) as lane_name
     from cloud_launches l
@@ -379,7 +388,7 @@ export async function owedRoutedCard(
     where l.user_id = ?1 and l.instance_id is not null and l.state not in ('cancelled', 'retrying')
       and l.session_id is not null and l.session_id <> ?2 and l.launch_id <> ?2
       and ${madeByChatSql("l")} = ?2
-      and exists (select 1 from cloud_chat_copies k where k.user_id = l.user_id and k.chat_id = l.session_id and k.instance_id = l.instance_id and k.parent_chat_id is null)
+      and exists (select 1 from cloud_chat_copies k where k.user_id = l.user_id and k.chat_id = l.session_id and k.instance_id = l.instance_id and ${NOT_SUBAGENT_COPY_SQL("k")})
       and not exists (select 1 from cloud_chat_copies p where p.user_id = l.user_id and p.chat_id = ?2 and p.instance_id = l.instance_id)
     order by l.created_at desc limit 20
   `).bind(account.user_id, parentChatId).all<LinkRow>();
@@ -406,5 +415,116 @@ export async function owedRoutedCard(
     return { owed: { instanceId: first.computer.instance_id, chatId: link.session_id, laneName: link.lane_name } };
   }
   const soonest = Math.min(...priced.map(({ until }) => (until ?? now) - leadMs - now));
+  return { retryInMs: Number.isFinite(soonest) ? Math.min(ROUTED_MAX_RETRY_MS, Math.max(60_000, Math.ceil(soonest))) : ROUTED_IDLE_RETRY_MS };
+}
+
+/**
+ * The one background target a bottom-left sidebar card (`phase: "sidebar"`)
+ * should cover right now, or when to check again:
+ * 1. Any awake, non-deleted, non-full-price DAEX Cloud computer (not currently
+ *    watched on a screen) or live v3 Cloud iPhone whose ad window ended or ends
+ *    within `leadMs`, excluding the open chat's own target. Soonest-expiring
+ *    wins and gets one ad-price window proof when the request goes.
+ * 2. Otherwise, any recent (24 h) unread finished cloud chat (not the currently
+ *    open chat, not a subagent) with no shown reply card since its last update.
+ *    This writes NO billing proof and never marks that chat's own reply card
+ *    shown, so opening that chat later still paints its reply card instantly.
+ */
+export async function owedSidebarCard(
+  env: GravityEnv,
+  account: AccountRow,
+  exclude: { instanceId: string | null; phoneId: string | null; chatId: string | null },
+  leadMs: number,
+  now: number,
+): Promise<{ owed: CloudSponsoredSidebarContext } | { retryInMs: number }> {
+  const userId = account.user_id;
+  const [computersRes, viewersRes, phonesRes] = await Promise.all([
+    env.DB.prepare("select * from cloud_computers where user_id = ? and deleted_at is null and awake_since is not null").bind(userId).all<ComputerRow>(),
+    env.DB.prepare("select instance_id from cloud_sponsored_viewers where user_id = ? and seen_at > ?").bind(userId, now - ROUTED_WATCHED_MS).all<{ instance_id: string }>(),
+    env.DB.prepare("select phone_id, rate_milli from cloud_phones where user_id = ? and state = 'live' and credits = 1 and ready_at is not null").bind(userId).all<{ phone_id: string; rate_milli: number | null }>(),
+  ]);
+  const watched = new Set((viewersRes.results ?? []).map((row) => row.instance_id));
+  const awake = (computersRes.results ?? []).filter(
+    (computer) => computer.instance_id !== exclude.instanceId && isMeteredStatus(computer.status) && !watched.has(computer.instance_id),
+  );
+  const phones = (phonesRes.results ?? []).filter((phone) => phone.phone_id !== exclude.phoneId);
+  const [pricedComputers, pricedPhones] = await Promise.all([
+    adTimesOf(env, account, awake, now),
+    phoneAdTimesOf(env, account, phones, now),
+  ]);
+  const eligibleComputers = pricedComputers.filter(({ decision, twoPrices }) =>
+    twoPrices && decision.reason !== "cli_session" && decision.reason !== "automation" && decision.reason !== "outside_agent");
+  const eligiblePhones = pricedPhones.filter(({ twoPrices }) => twoPrices);
+  type DueCandidate = { kind: "computer"; computer: ComputerRow; until: number | null } | { kind: "phone"; phoneId: string; until: number | null };
+  const dueCandidates: DueCandidate[] = [
+    ...eligibleComputers.filter(({ until }) => until == null || until - now <= leadMs).map(({ computer, until }) => ({ kind: "computer" as const, computer, until })),
+    ...eligiblePhones.filter(({ until }) => until == null || until - now <= leadMs).map(({ phoneId, until }) => ({ kind: "phone" as const, phoneId, until })),
+  ].sort((a, b) => (a.until ?? -Infinity) - (b.until ?? -Infinity));
+  const winner = dueCandidates[0];
+  if (winner) {
+    if (winner.kind === "computer") {
+      const chatRow = await env.DB.prepare(`
+        select chat_id from cloud_chat_copies
+        where user_id = ? and instance_id = ? and ${NOT_SUBAGENT_COPY_SQL("cloud_chat_copies")}
+        order by updated_at desc limit 1
+      `).bind(userId, winner.computer.instance_id).first<{ chat_id: string }>();
+      return {
+        owed: {
+          kind: "computer",
+          instanceId: winner.computer.instance_id,
+          phoneId: null,
+          chatId: chatRow?.chat_id ?? `sidebar:${winner.computer.instance_id}`,
+          laneName: winner.computer.lane_name ?? null,
+          count: dueCandidates.length,
+        },
+      };
+    }
+    const phoneChat = await env.DB.prepare("select chat_id from cloud_phone_chats where user_id = ? and phone_id = ? order by created_at desc limit 1")
+      .bind(userId, winner.phoneId).first<{ chat_id: string }>();
+    return {
+      owed: {
+        kind: "phone",
+        instanceId: null,
+        phoneId: winner.phoneId,
+        chatId: phoneChat?.chat_id ?? `sidebar:${winner.phoneId}`,
+        laneName: null,
+        count: dueCandidates.length,
+      },
+    };
+  }
+  // Priority 2: recent unread finished cloud chats sitting in the sidebar (excluding the currently open chat).
+  const unreadRows = await env.DB.prepare(`
+    select k.chat_id, k.instance_id, c.lane_name
+    from cloud_chat_copies k
+    left join cloud_computers c on c.instance_id = k.instance_id and c.user_id = k.user_id
+    where k.user_id = ?1 and k.updated_at >= ?2
+      and (?3 is null or k.chat_id <> ?3)
+      and ${NOT_SUBAGENT_COPY_SQL("k")}
+      and not exists (
+        select 1 from cloud_sponsored_turns t
+        where t.user_id = k.user_id and t.chat_id = k.chat_id
+          and t.shown_by is not null and t.shown_by <> ''
+          and t.created_at >= k.updated_at - 60000
+      )
+    order by k.updated_at desc limit 10
+  `).bind(userId, now - SIDEBAR_UNREAD_WINDOW_MS, exclude.chatId).all<{ chat_id: string; instance_id: string; lane_name: string | null }>();
+  const unread = unreadRows.results ?? [];
+  if (unread.length > 0) {
+    const newest = unread[0]!;
+    return {
+      owed: {
+        kind: "unread",
+        instanceId: newest.instance_id,
+        phoneId: null,
+        chatId: newest.chat_id,
+        laneName: newest.lane_name ?? null,
+        count: unread.length,
+      },
+    };
+  }
+  const soonest = Math.min(
+    ...eligibleComputers.map(({ until }) => (until ?? now) - leadMs - now),
+    ...eligiblePhones.map(({ until }) => (until ?? now) - leadMs - now),
+  );
   return { retryInMs: Number.isFinite(soonest) ? Math.min(ROUTED_MAX_RETRY_MS, Math.max(60_000, Math.ceil(soonest))) : ROUTED_IDLE_RETRY_MS };
 }

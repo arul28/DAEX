@@ -372,25 +372,105 @@ struct CloudSponsoredAd: Decodable, Equatable {
   }
 }
 
+/// Timed, routed, and sidebar card rules from `GET /cloud/account` (`CloudSponsoredCardRules`).
+struct CloudSponsoredCardRules: Decodable, Equatable {
+  struct Timed: Decodable, Equatable {
+    let everyMinutes: Int
+    let gapMinutes: Int
+  }
+
+  struct Routed: Decodable, Equatable {
+    let gapMinutes: Int
+    let parentChats: [String]
+  }
+
+  let timed: Timed?
+  let routed: Routed?
+  let activeMinutes: Int
+
+  init(timed: Timed? = nil, routed: Routed? = nil, activeMinutes: Int = 5) {
+    self.timed = timed
+    self.routed = routed
+    self.activeMinutes = activeMinutes
+  }
+
+  private enum CodingKeys: String, CodingKey { case timed, routed, activeMinutes }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    timed = c.lenient(Timed.self, forKey: .timed)
+    routed = c.lenient(Routed.self, forKey: .routed)
+    activeMinutes = max(1, c.lenient(Int.self, forKey: .activeMinutes) ?? 5)
+  }
+}
+
+/// Which cloud lane a routed card backs (`CloudSponsoredRouted`).
+struct CloudSponsoredRouted: Decodable, Equatable {
+  let instanceId: String
+  let laneName: String?
+  let chatId: String
+  let count: Int
+
+  private enum CodingKeys: String, CodingKey { case instanceId, laneName, chatId, count }
+
+  init(instanceId: String, laneName: String?, chatId: String, count: Int) {
+    self.instanceId = instanceId
+    self.laneName = laneName
+    self.chatId = chatId
+    self.count = count
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    instanceId = try c.decode(String.self, forKey: .instanceId)
+    laneName = c.lenient(String.self, forKey: .laneName)
+    chatId = c.lenient(String.self, forKey: .chatId) ?? ""
+    count = max(1, c.lenient(Int.self, forKey: .count) ?? 1)
+  }
+}
+
 /// `POST /cloud/sponsored/ad`'s answer: a card, or why none (still a 200).
 struct CloudSponsoredAdAnswer: Decodable, Equatable {
   let ad: CloudSponsoredAd?
-  /// `off`, `plan`, `country`, `consent`, `not_cloud`, `limit`, `no_fill`, `unavailable`.
+  /// `off`, `plan`, `country`, `consent`, `not_cloud`, `limit`, `no_fill`, `unavailable`, `notice`, `no_turn`, `too_soon`, `needs_text`, `unverified`.
   let reason: String?
+  /// Server-minted key for `phase: "timed"` or `phase: "routed"` cards.
+  let key: String?
+  /// How long to wait before asking again (ms).
+  let retryInMs: Double?
+  /// Routed lane metadata when `phase: "routed"` answered a card or `needs_text`.
+  let routed: CloudSponsoredRouted?
+  /// True when a `phase: "routed"` request delivered the starts-on notice.
+  let noticeDelivered: Bool?
 
   static let unavailable = CloudSponsoredAdAnswer(ad: nil, reason: "unavailable")
 
-  init(ad: CloudSponsoredAd?, reason: String?) {
+  init(
+    ad: CloudSponsoredAd?,
+    reason: String?,
+    key: String? = nil,
+    retryInMs: Double? = nil,
+    routed: CloudSponsoredRouted? = nil,
+    noticeDelivered: Bool? = nil
+  ) {
     self.ad = ad
     self.reason = reason
+    self.key = key
+    self.retryInMs = retryInMs
+    self.routed = routed
+    self.noticeDelivered = noticeDelivered
   }
 
-  private enum CodingKeys: String, CodingKey { case ad, reason }
+  private enum CodingKeys: String, CodingKey { case ad, reason, key, retryInMs, routed, noticeDelivered }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     ad = c.lenient(CloudSponsoredAd.self, forKey: .ad)
     reason = c.lenient(String.self, forKey: .reason)
+    key = c.lenient(String.self, forKey: .key)
+    retryInMs = c.lenient(Double.self, forKey: .retryInMs)
+    routed = c.lenient(CloudSponsoredRouted.self, forKey: .routed)
+    noticeDelivered = c.lenient(Bool.self, forKey: .noticeDelivered)
   }
 
   /// The card to show: only one whose click link is Gravity's own.
@@ -506,6 +586,9 @@ extension CloudServerClient {
     let phoneId: String?
     let chatId: String
     let turnId: String
+    let phase: String?
+    let stopped: Bool?
+    let cacheOnly: Bool?
     let messages: [CloudSponsoredMessage]
     let device: CloudSponsoredDevice
     /// The format the card is drawn in (the fallback when the account's place isn't on screen).
@@ -514,7 +597,7 @@ extension CloudServerClient {
     /// Gravity's renderer the card is drawn with: the answer carries Gravity's own ad.
     let renderer: String
 
-    private enum CodingKeys: String, CodingKey { case instanceId, phoneId, chatId, turnId, messages, device, format, surface, renderer }
+    private enum CodingKeys: String, CodingKey { case instanceId, phoneId, chatId, turnId, phase, stopped, cacheOnly, messages, device, format, surface, renderer }
 
     /// `instanceId` is sent as an explicit null, not left out.
     func encode(to encoder: Encoder) throws {
@@ -523,6 +606,9 @@ extension CloudServerClient {
       try c.encodeIfPresent(phoneId, forKey: .phoneId)
       try c.encode(chatId, forKey: .chatId)
       try c.encode(turnId, forKey: .turnId)
+      try c.encodeIfPresent(phase, forKey: .phase)
+      try c.encodeIfPresent(stopped, forKey: .stopped)
+      try c.encodeIfPresent(cacheOnly, forKey: .cacheOnly)
       try c.encode(messages, forKey: .messages)
       try c.encode(device, forKey: .device)
       try c.encode(format, forKey: .format)
@@ -551,14 +637,51 @@ extension CloudServerClient {
     _ = try await send("POST", "cloud/sponsored/hide", body: try JSONEncoder().encode(HideBody(chatId: chatId, turnId: turnId)))
   }
 
+  /// `POST /cloud/sponsored/ad`: one card for a turn (at send, prefetch, reply end, timed, or routed).
+  func sponsoredAd(
+    instanceId: String?,
+    phoneId: String? = nil,
+    chatId: String,
+    turnId: String,
+    phase: String? = nil,
+    stopped: Bool = false,
+    cacheOnly: Bool = false,
+    messages: [CloudSponsoredMessage],
+    device: CloudSponsoredDevice,
+    format: CloudSponsoredFormat
+  ) async throws -> CloudSponsoredAdAnswer {
+    let body = try JSONEncoder().encode(AdBody(
+      instanceId: instanceId,
+      phoneId: phoneId,
+      chatId: chatId,
+      turnId: turnId,
+      phase: phase,
+      stopped: stopped ? true : nil,
+      cacheOnly: cacheOnly ? true : nil,
+      messages: messages,
+      device: device,
+      format: format.rawValue,
+      surface: cloudSponsoredSurface,
+      renderer: cloudSponsoredRenderer
+    ))
+    return try decode(CloudSponsoredAdAnswer.self, from: try await send("POST", "cloud/sponsored/ad", body: body))
+  }
+
   /// `POST /cloud/sponsored/ad`: one card for a finished reply, in the
   /// format it will be drawn in. Asking again for the same turn answers the same card.
   func sponsoredAd(instanceId: String?, phoneId: String? = nil, chatId: String, turn: CloudSponsoredTurn, device: CloudSponsoredDevice, format: CloudSponsoredFormat) async throws -> CloudSponsoredAdAnswer {
-    let body = try JSONEncoder().encode(AdBody(
-      instanceId: instanceId, phoneId: phoneId, chatId: chatId, turnId: turn.turnId, messages: turn.messages, device: device,
-      format: format.rawValue, surface: cloudSponsoredSurface, renderer: cloudSponsoredRenderer
-    ))
-    return try decode(CloudSponsoredAdAnswer.self, from: try await send("POST", "cloud/sponsored/ad", body: body))
+    try await sponsoredAd(
+      instanceId: instanceId,
+      phoneId: phoneId,
+      chatId: chatId,
+      turnId: turn.turnId,
+      phase: nil,
+      stopped: turn.stopped,
+      cacheOnly: false,
+      messages: turn.messages,
+      device: device,
+      format: format
+    )
   }
 
   /// `POST /cloud/sponsored/sent`: a person sent a message in a chat that uses
@@ -697,13 +820,24 @@ struct CloudSponsoredSaveFailure: Error {
 
 /// A card is asked for only under a reply this recent: an old chat opened later gets none.
 let cloudSponsoredTurnFreshSeconds: TimeInterval = 24 * 60 * 60
+/// Stopped or failed long runs only count after 2 minutes (server enforces the same guard on its clock).
+let cloudSponsoredMinStoppedTurnSeconds: TimeInterval = 2 * 60
 
-/// The chat's last turn when it finished well and nothing came after it.
+/// The chat's last turn when it finished well (or ran 2+ min before stopping) and nothing came after it.
 struct CloudSponsoredTurn: Equatable {
   let turnId: String
   let finishedAt: Date?
   /// The person's request and the agent's reply, the only text an ad request sends.
   let messages: [CloudSponsoredMessage]
+  /// True when the turn was stopped/failed after >= 2 min of cloud work.
+  let stopped: Bool
+
+  init(turnId: String, finishedAt: Date?, messages: [CloudSponsoredMessage], stopped: Bool = false) {
+    self.turnId = turnId
+    self.finishedAt = finishedAt
+    self.messages = messages
+    self.stopped = stopped
+  }
 
   func isFresh(now: Date = Date()) -> Bool {
     guard let finishedAt else { return false }
@@ -711,35 +845,117 @@ struct CloudSponsoredTurn: Equatable {
   }
 }
 
+/// An in-flight turn whose first user message carries a `turnId`: used for `phase: "send"` and `phase: "timed"`.
+struct CloudSponsoredSentTurn: Equatable {
+  let turnId: String
+  let startedAt: Date?
+  let messages: [CloudSponsoredMessage]
+}
+
 /// The variant of the card an agent's `cloud.recommend` posts (`SPONSORED_PICK_CARD_VARIANT`).
 let cloudSponsoredPickVariant = "sponsored_pick"
 
-/// The chat's last turn when it finished well (`done`, `completed`) and
-/// nothing came after it: its id, when it ended, and its request and reply.
-/// Nil while a turn runs, after a failed or stopped turn, when the person
-/// already wrote again, or when the reply carries a Sponsored pick (one
-/// Gravity card is enough). Mirrors `lastFinishedTurn`.
-/// `pausedRecovery` (a DAEX Free Models chat): a turn the account server
-/// refused because no ad showed for a long time (`free_models_no_cards`)
-/// still gets its ad, under the person's request alone. That ad request is
-/// what lets the models run again (the desktop's `lastFinishedTurn` does the same).
-/// `historyBefore`: `events` is the newest window of a longer chat (a sleeping
-/// computer's saved copy reads its newest part first; a long turn's tool output
-/// fills the phone's window). A turn whose request lies before that window
-/// still gets its card, under the agent's reply alone: the phone never reads
-/// older history only to ask for an ad.
-func cloudSponsoredLastFinishedTurn(_ events: [WorkChatEnvelope], pausedRecovery: Bool = false, historyBefore: Bool = false) -> CloudSponsoredTurn? {
+/// Finds the currently running turn's first user message when it carries a `turnId` (mirrors `sentTurn` on desktop).
+func cloudSponsoredSentTurn(_ events: [WorkChatEnvelope]) -> CloudSponsoredSentTurn? {
+  var firstIndex: Int?
+  var foundTurnId = ""
+  var text = ""
+  scan: for index in events.indices.reversed() {
+    switch events[index].event {
+    case .done:
+      break scan
+    case .userMessage(let body, _, let turnId, _, _, _):
+      let tid = turnId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      if !tid.isEmpty {
+        firstIndex = index
+        foundTurnId = tid
+        text = body
+      }
+    default:
+      continue
+    }
+  }
+  guard let firstIndex, !foundTurnId.isEmpty else { return nil }
+  let asked = cloudSponsoredTail(text)
+  guard !asked.isEmpty else { return nil }
+  return CloudSponsoredSentTurn(
+    turnId: foundTurnId,
+    startedAt: workActivityTimestamp(events[firstIndex].timestamp),
+    messages: [CloudSponsoredMessage(role: "user", content: asked)]
+  )
+}
+
+/// Messages from the currently running turn (user prompt + partial reply so far) for `phase: "timed"`.
+func cloudSponsoredRunningTurnMessages(_ events: [WorkChatEnvelope], turnId: String) -> [CloudSponsoredMessage] {
+  var request = ""
+  var reply: [String] = []
+  scan: for index in events.indices.reversed() {
+    switch events[index].event {
+    case .done:
+      break scan
+    case .userMessage(let text, _, _, _, _, _):
+      if request.isEmpty { request = text }
+    case .assistantText(let text, let ownTurnId, _):
+      let own = ownTurnId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      if own.isEmpty || own == turnId { reply.append(text) }
+    default:
+      continue
+    }
+  }
+  let asked = cloudSponsoredTail(request)
+  let partial = cloudSponsoredTail(reply.reversed().joined())
+  var result: [CloudSponsoredMessage] = []
+  if !asked.isEmpty { result.append(CloudSponsoredMessage(role: "user", content: asked)) }
+  if !partial.isEmpty { result.append(CloudSponsoredMessage(role: "assistant", content: partial)) }
+  return result
+}
+
+/// Last user prompt + assistant reply in `events` for `phase: "routed"` context.
+func cloudSponsoredLastContextMessages(_ events: [WorkChatEnvelope]) -> [CloudSponsoredMessage] {
+  var userText = ""
+  var replyText = ""
+  for index in events.indices.reversed() {
+    switch events[index].event {
+    case .userMessage(let text, _, _, _, _, _):
+      if userText.isEmpty { userText = cloudSponsoredTail(text) }
+    case .assistantText(let text, _, _):
+      if replyText.isEmpty { replyText = cloudSponsoredTail(text) }
+    default:
+      continue
+    }
+    if !userText.isEmpty && !replyText.isEmpty { break }
+  }
+  var result: [CloudSponsoredMessage] = []
+  if !userText.isEmpty { result.append(CloudSponsoredMessage(role: "user", content: userText)) }
+  if !replyText.isEmpty { result.append(CloudSponsoredMessage(role: "assistant", content: replyText)) }
+  return result
+}
+
+/// The chat's last turn when it finished well (`done`, `completed`) — or ran 2+ min before
+/// stopping/failing (`allowStoppedLongTurn`) — and nothing came after it. Mirrors `lastFinishedTurn`.
+func cloudSponsoredLastFinishedTurn(
+  _ events: [WorkChatEnvelope],
+  pausedRecovery: Bool = false,
+  historyBefore: Bool = false,
+  allowStoppedLongTurn: Bool = false
+) -> CloudSponsoredTurn? {
   var doneIndex: Int?
   var doneTurnId = ""
   var refusedForAds = false
+  var stoppedTurn = false
   scan: for index in events.indices.reversed() {
     switch events[index].event {
     case .userMessage:
       return nil
     case .done(let status, _, _, let turnId, _, _, _):
       if status != "completed" {
-        guard pausedRecovery, cloudSponsoredTurnRefusedForAds(events, doneIndex: index, turnId: turnId) else { return nil }
-        refusedForAds = true
+        if pausedRecovery, cloudSponsoredTurnRefusedForAds(events, doneIndex: index, turnId: turnId) {
+          refusedForAds = true
+        } else if allowStoppedLongTurn {
+          stoppedTurn = true
+        } else {
+          return nil
+        }
       }
       doneIndex = index
       doneTurnId = turnId
@@ -751,12 +967,14 @@ func cloudSponsoredLastFinishedTurn(_ events: [WorkChatEnvelope], pausedRecovery
   guard let doneIndex, !doneTurnId.isEmpty else { return nil }
   var reply: [String] = []
   var request = ""
+  var requestTimestamp: Date?
   var reachedRequest = false
   var index = doneIndex - 1
   back: while index >= 0 {
     switch events[index].event {
     case .userMessage(let text, _, _, _, _, _):
       request = text
+      requestTimestamp = workActivityTimestamp(events[index].timestamp)
       reachedRequest = true
       break back
     case .assistantText(let text, let turnId, _):
@@ -772,17 +990,22 @@ func cloudSponsoredLastFinishedTurn(_ events: [WorkChatEnvelope], pausedRecovery
   let answer = cloudSponsoredTail(reply.reversed().joined())
   let asked = cloudSponsoredTail(request)
   let finishedAt = workActivityTimestamp(events[doneIndex].timestamp)
+  if stoppedTurn {
+    guard let finishedAt, let startedAt = requestTimestamp,
+          finishedAt.timeIntervalSince(startedAt) >= cloudSponsoredMinStoppedTurnSeconds else { return nil }
+  }
   // The request is older than the window this phone holds: the reply alone.
   if !reachedRequest, historyBefore, !answer.isEmpty {
-    return CloudSponsoredTurn(turnId: doneTurnId, finishedAt: finishedAt, messages: [CloudSponsoredMessage(role: "assistant", content: answer)])
+    return CloudSponsoredTurn(turnId: doneTurnId, finishedAt: finishedAt, messages: [CloudSponsoredMessage(role: "assistant", content: answer)], stopped: stoppedTurn)
   }
-  guard !asked.isEmpty, !answer.isEmpty || refusedForAds else { return nil }
+  guard !asked.isEmpty, !answer.isEmpty || refusedForAds || stoppedTurn else { return nil }
   return CloudSponsoredTurn(
     turnId: doneTurnId,
     finishedAt: finishedAt,
     messages: answer.isEmpty
       ? [CloudSponsoredMessage(role: "user", content: asked)]
-      : [CloudSponsoredMessage(role: "user", content: asked), CloudSponsoredMessage(role: "assistant", content: answer)]
+      : [CloudSponsoredMessage(role: "user", content: asked), CloudSponsoredMessage(role: "assistant", content: answer)],
+    stopped: stoppedTurn
   )
 }
 
@@ -868,10 +1091,28 @@ final class CloudSponsoredStore: ObservableObject {
   }
 
   private static let answerLimit = 50
+  private static let readyCacheLimit = 80
+  private static let readyCacheTTL: TimeInterval = 23 * 60 * 60
+  private static let recentPhoneTTL: TimeInterval = 2 * 60 * 60
   private static let seenEvery: TimeInterval = 4 * 60
+  private static let notCloudRetryDelays: [Duration] = [.seconds(2), .seconds(6), .seconds(12)]
   private var answers: [String: Task<CloudSponsoredAdAnswer, Never>] = [:]
   private var answerOrder: [String] = []
-  private var retriedNotCloud: Set<String> = []
+  private var notCloudRetryCounts: [String: Int] = [:]
+  /// Synchronous ready-card cache filled by `phase: "send"` and `phase: "prefetch"` so opening paints at 0 ms.
+  @Published private(set) var readyAds: [String: (ad: CloudSponsoredAd, format: CloudSponsoredFormat, cachedAt: Date)] = [:]
+  private var readyOrder: [String] = []
+  /// Turns whose `phase: "send"` request already ran (or is in flight).
+  private var sentAsks: Set<String> = []
+  @Published private(set) var sendInFlight: Set<String> = []
+  /// Background `phase: "prefetch"` tasks deduplicated per turnKey.
+  private var prefetchInFlight: Set<String> = []
+  /// Recent live Cloud iPhone held per chat (2h TTL) so "Side chat v2" keeps its reply card if the phone ended just before reply completion.
+  private var recentPhoneByChat: [String: (phoneId: String, at: Date)] = [:]
+  /// Yielding holder (e.g., routed card): yields immediately when any primary chat card claims the window's one spot.
+  private var holderYields = false
+  /// Last user activity timestamp (for `activeMinutes` guard on timed/routed cards).
+  private var lastActiveAt = Date()
   private var viewedAds: Set<String> = []
   private var lastSeenAt: [String: Date] = [:]
   /// The tracking answer each computer's viewer row last got: a changed
@@ -910,6 +1151,157 @@ final class CloudSponsoredStore: ObservableObject {
 
   private func setAppActive(_ active: Bool) {
     if appActive != active { appActive = active }
+    if active { lastActiveAt = Date() }
+  }
+
+  /// Notes user activity (chat open, scroll, message send, foregrounding) for `activeMinutes` checks.
+  func noteUserActive() {
+    lastActiveAt = Date()
+  }
+
+  func personActiveWithin(seconds: TimeInterval) -> Bool {
+    appActive && Date().timeIntervalSince(lastActiveAt) <= seconds
+  }
+
+  func noteRecentPhone(chatId: String, phoneId: String) {
+    recentPhoneByChat[chatId] = (phoneId, Date())
+  }
+
+  func recentPhoneId(chatId: String) -> String? {
+    guard let entry = recentPhoneByChat[chatId] else { return nil }
+    if Date().timeIntervalSince(entry.at) > Self.recentPhoneTTL {
+      recentPhoneByChat[chatId] = nil
+      return nil
+    }
+    return entry.phoneId
+  }
+
+  /// Stores a pre-fetched ad synchronously so opening or finishing its turn paints on Frame 1 (0 ms).
+  func rememberReadyAd(turnKey: String, format: CloudSponsoredFormat, ad: CloudSponsoredAd) {
+    guard cloudGravityURL(ad.clickUrl) != nil else { return }
+    readyAds[turnKey] = (ad, format, Date())
+    readyOrder.removeAll { $0 == turnKey }
+    readyOrder.append(turnKey)
+    if readyOrder.count > Self.readyCacheLimit {
+      let oldest = readyOrder.removeFirst()
+      readyAds[oldest] = nil
+    }
+  }
+
+  /// True once the visible reply-end confirmation ask has already been sent for `turnKey` this run.
+  func hasConfirmedTurn(_ turnKey: String) -> Bool {
+    answers[turnKey] != nil
+  }
+
+  /// The card to draw immediately for `turnKey`: confirmed reply-end ad, else pre-fetched ready ad (0 ms).
+  func displayAd(for turnKey: String, format: CloudSponsoredFormat) -> CloudSponsoredAd? {
+    if let confirmed = ads[turnKey], shows(turnKey: turnKey, in: format) { return confirmed }
+    return readyAd(for: turnKey, format: format)
+  }
+
+  /// Reads a non-expired ready ad synchronously (0 ms) for `turnKey` and `format`.
+  func readyAd(for turnKey: String, format: CloudSponsoredFormat) -> CloudSponsoredAd? {
+    guard let hit = readyAds[turnKey] else { return nil }
+    if Date().timeIntervalSince(hit.cachedAt) > Self.readyCacheTTL {
+      readyAds[turnKey] = nil
+      return nil
+    }
+    guard hit.format == format else { return nil }
+    return hit.ad
+  }
+
+  func forgetReadyAd(turnKey: String) {
+    readyAds[turnKey] = nil
+    readyOrder.removeAll { $0 == turnKey }
+  }
+
+  /// Fires `phase: "send"` once per turn as soon as a turn starts, warming D1 and `readyAds` in parallel with the model.
+  func sendTurnAdIfNeeded(
+    instanceId: String?,
+    sessionId: String,
+    turnId: String,
+    messages: [CloudSponsoredMessage],
+    format: CloudSponsoredFormat,
+    pausedRecovery: Bool = false
+  ) {
+    let key = Self.turnKey(chatId: sessionId, turnId: turnId)
+    guard !messages.isEmpty, sentAsks.insert(key).inserted else { return }
+    noteAsked(turnKey: key, format: format)
+    let resolvedFormat = askedFormats[key] ?? format
+    sendInFlight.insert(key)
+    let resets = resetCount
+    Task { @MainActor in
+      defer { sendInFlight.remove(key) }
+      guard let client = await SyncMenuSafePublisher.shared.service.cloudServerClient() else { return }
+      let phoneId = await cloudPhoneIdForAd(sessionId: sessionId)
+      let answer: CloudSponsoredAdAnswer
+      do {
+        answer = try await client.sponsoredAd(
+          instanceId: instanceId,
+          phoneId: phoneId,
+          chatId: sessionId,
+          turnId: turnId,
+          phase: "send",
+          messages: messages,
+          device: .current,
+          format: resolvedFormat
+        )
+      } catch {
+        cloudSponsoredLog.notice("sponsored send ask failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+        return
+      }
+      guard resets == resetCount else { return }
+      if let ad = answer.shownAd {
+        rememberReadyAd(turnKey: key, format: resolvedFormat, ad: ad)
+      }
+      if pausedRecovery, AccountCloudStore.shared.account?.freeModels?.throttle != nil {
+        SyncMenuSafePublisher.shared.service.refreshCloudServerIfStale(force: true)
+      }
+    }
+  }
+
+  /// Quiet background turn-end pre-fetch (`phase: "prefetch"`): caches the ad without writing proofs or marking `shown_by`.
+  func prefetchTurnAdIfNeeded(
+    instanceId: String?,
+    sessionId: String,
+    turn: CloudSponsoredTurn,
+    format: CloudSponsoredFormat
+  ) {
+    let key = Self.turnKey(chatId: sessionId, turnId: turn.turnId)
+    let resolvedFormat = askedFormats[key] ?? format
+    guard !turn.messages.isEmpty, readyAd(for: key, format: resolvedFormat) == nil,
+          !hiddenTurns.contains(key), prefetchInFlight.insert(key).inserted else { return }
+    let resets = resetCount
+    Task { @MainActor in
+      defer { prefetchInFlight.remove(key) }
+      guard let client = await SyncMenuSafePublisher.shared.service.cloudServerClient() else { return }
+      let phoneId = await cloudPhoneIdForAd(sessionId: sessionId)
+      do {
+        let answer = try await client.sponsoredAd(
+          instanceId: instanceId,
+          phoneId: phoneId,
+          chatId: sessionId,
+          turnId: turn.turnId,
+          phase: "prefetch",
+          stopped: turn.stopped,
+          messages: turn.messages,
+          device: .current,
+          format: resolvedFormat
+        )
+        guard resets == resetCount else { return }
+        if let ad = answer.shownAd {
+          rememberReadyAd(turnKey: key, format: resolvedFormat, ad: ad)
+        }
+      } catch {
+        // Non-fatal background warm-up.
+      }
+    }
+  }
+
+  /// Clears a turn's cached ad if the server says another device showed it or consent changed.
+  func clearOptimisticAd(turnKey: String) {
+    forgetReadyAd(turnKey: turnKey)
+    ads[turnKey] = nil
   }
 
   static func turnKey(chatId: String, turnId: String) -> String { "\(chatId):\(turnId)" }
@@ -933,19 +1325,26 @@ final class CloudSponsoredStore: ObservableObject {
     let answer = await task.value
     // Another account signed in while this ask ran: its card is not theirs.
     guard resets == resetCount else { return .unavailable }
-    if let ad = answer.shownAd, ads[turnKey] != ad { ads[turnKey] = ad }
+    if let ad = answer.shownAd {
+      let fmt = askedFormats[turnKey] ?? .belowReply
+      if ads[turnKey] != ad { ads[turnKey] = ad }
+      rememberReadyAd(turnKey: turnKey, format: fmt, ad: ad)
+    } else if let reason = answer.reason, reason != "unavailable" && reason != "not_cloud" {
+      // Another device already showed this turn's card, or consent/notice changed: drop any optimistic pre-fetch.
+      clearOptimisticAd(turnKey: turnKey)
+    }
     // A failed ask (Gravity down, offline) is not the turn's answer: the
     // server freed the turn, so the next look asks again.
     if answer.reason == "unavailable", answers[turnKey] == task { forgetAnswer(turnKey: turnKey) }
     return answer
   }
 
-  /// A chat's first reply can be asked about before its computer saved the
-  /// chat's copy (`not_cloud`): one more ask a little later, never more.
-  /// True the first time for a turn; the answer is then forgotten.
-  func takeNotCloudRetry(turnKey: String) -> Bool {
-    guard retriedNotCloud.insert(turnKey).inserted else { return false }
-    return true
+  /// Progressive retry delays for a brand-new cloud chat whose copy is still uploading (`not_cloud`).
+  func nextNotCloudRetryDelay(turnKey: String) -> Duration? {
+    let count = notCloudRetryCounts[turnKey] ?? 0
+    guard count < Self.notCloudRetryDelays.count else { return nil }
+    notCloudRetryCounts[turnKey] = count + 1
+    return Self.notCloudRetryDelays[count]
   }
 
   /// The format a turn's first ask uses; a later ask for that turn keeps it.
@@ -1014,17 +1413,24 @@ final class CloudSponsoredStore: ObservableObject {
     if folded { foldedPicks.insert(cardId) } else { foldedPicks.remove(cardId) }
   }
 
-  /// Takes the one place for `slotId`; false while another chat holds it.
+  /// Takes the one place for `slotId`; yields immediately if a primary card replaces a yielding holder (routed card).
   @discardableResult
-  func hold(_ slotId: String) -> Bool {
-    if holder == slotId { return true }
-    guard holder == nil else { return false }
+  func hold(_ slotId: String, yields: Bool = false) -> Bool {
+    if holder == slotId {
+      holderYields = yields
+      return true
+    }
+    if holder != nil, !(holderYields && !yields) { return false }
     holder = slotId
+    holderYields = yields
     return true
   }
 
   func release(_ slotId: String) {
-    if holder == slotId { holder = nil }
+    if holder == slotId {
+      holder = nil
+      holderYields = false
+    }
   }
 
   /// The place id of a chat's card drawn away from its slot (the dock above
@@ -1034,10 +1440,12 @@ final class CloudSponsoredStore: ObservableObject {
     format == .belowReply ? sessionId : "\(sessionId)#\(format.rawValue)"
   }
 
-  /// The one place is free for this chat: nobody holds it, or one of the chat's own cards does.
-  func placeFree(forChat sessionId: String) -> Bool {
+  /// The one place is free for this chat: nobody holds it, one of the chat's own cards does,
+  /// or (for non-yielding callers) the current holder yields.
+  func placeFree(forChat sessionId: String, yields: Bool = false) -> Bool {
     guard let holder else { return true }
-    return holder == sessionId || holder.hasPrefix("\(sessionId)#")
+    if holder == sessionId || holder.hasPrefix("\(sessionId)#") { return true }
+    return !yields && holderYields
   }
 
   /// Gravity's view link and its `ev=measured` link, once per card per run,
@@ -1199,7 +1607,13 @@ final class CloudSponsoredStore: ObservableObject {
     for task in answers.values { task.cancel() }
     answers = [:]
     answerOrder = []
-    retriedNotCloud = []
+    notCloudRetryCounts = [:]
+    readyAds = [:]
+    readyOrder = []
+    sentAsks = []
+    sendInFlight = []
+    prefetchInFlight = []
+    recentPhoneByChat = [:]
     ads = [:]
     askedFormats = [:]
     hiddenTurns = []
@@ -1208,6 +1622,7 @@ final class CloudSponsoredStore: ObservableObject {
     adsNoticeAnswered = false
     adsNoticeTurn = nil
     holder = nil
+    holderYields = false
     lastSeenAt = [:]
     lastSeenTracking = [:]
     seenInFlight = [:]

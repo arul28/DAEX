@@ -1221,9 +1221,11 @@ struct WorkChatSessionView: View {
   /// Model the person agreed to (on any machine). Nil otherwise, and wherever
   /// the host doesn't set it. Read through `sponsoredChatFreeModels`.
   var sponsoredFreeModels: CloudFreeModelsState? = nil
-  /// Pricing v3: this chat holds the live cloud iPhone (`cloudHeldPhoneId`), so
+  /// Pricing v3: this chat holds (or recently held) the live cloud iPhone (`cloudHeldPhoneId`), so
   /// it shows ads on any machine. False wherever the host doesn't set it.
   var sponsoredHoldsPhone = false
+  /// Human-readable title for the "Why am I seeing this?" sheet.
+  var sponsoredChatTitle: String? = nil
   /// Where the place under the last reply sits on screen. `@State`, not
   /// observed: only the slot redraws when it moves.
   @State var sponsoredSlot = WorkSponsoredSlotModel()
@@ -2350,7 +2352,14 @@ struct WorkChatSessionView: View {
               streamingAssistantMessageId: streamingAssistantMessageId,
               maxUserBubbleWidth: maxUserBubbleWidth
             )
-            WorkSponsoredInlineOutlet(sessionId: session.id, turnId: host.turnId, slot: sponsoredSlot, freeModels: sponsoredChatFreeModels)
+            WorkSponsoredInlineOutlet(
+              sessionId: session.id,
+              turnId: host.turnId,
+              slot: sponsoredSlot,
+              freeModels: sponsoredChatFreeModels,
+              holdsPhone: sponsoredChatHoldsPhone,
+              chatTitle: sponsoredChatTitle
+            )
           }
         } else {
           timelineRenderEntryView(
@@ -2368,16 +2377,18 @@ struct WorkChatSessionView: View {
       streamingStatusSection
     case .sponsored:
       if sponsoredChatShowsCards, let turn = sponsoredSlotTurn {
-        // An ADE Free Models chat asks on its own state and names no computer.
+        // Keep `sponsoredChatInstanceId` on Free Models chats running on a cloud computer so Pricing v3 gets the proof.
         let freeModels = sponsoredChatFreeModels
         WorkSponsoredReplySlot(
-          instanceId: freeModels == nil ? sponsoredChatInstanceId : nil,
+          instanceId: sponsoredChatInstanceId,
           sessionId: session.id,
           turn: turn,
           slot: sponsoredSlot,
           dockAvailable: sponsoredDockAvailable,
           inlineHostRowId: sponsoredSlot.inlineHost?.rowId,
-          freeModels: freeModels
+          freeModels: freeModels,
+          holdsPhone: sponsoredChatHoldsPhone,
+          chatTitle: sponsoredChatTitle
         )
       }
     case .tail:
@@ -2387,12 +2398,16 @@ struct WorkChatSessionView: View {
     }
   }
 
-  /// The ADE Cloud computer of a chat that may show a sponsored card: never
-  /// a subagent's view or a personal chat.
+  /// The ADE Cloud computer of a chat that may show a sponsored card: includes
+  /// projectless/personal cloud chats and `peer` spawned Work chats, while
+  /// keeping subagents that report to a parent blocked.
   var sponsoredChatInstanceId: String? {
     // Until the chat's summary is read, its lineage is unknown: no card yet.
-    guard let sponsoredInstanceId, !isPersonalChat, chatSummaryContext.isAvailable,
-          chatSummaryContext.spawnKind != .subagent, chatSummaryContext.orchestrationParentSessionId == nil else { return nil }
+    guard let sponsoredInstanceId, chatSummaryContext.isAvailable,
+          !workChatReportsToParent(
+            spawnKind: chatSummaryContext.spawnKind,
+            parentSessionId: chatSummaryContext.orchestrationParentSessionId
+          ) else { return nil }
     return sponsoredInstanceId
   }
 
@@ -2410,19 +2425,28 @@ struct WorkChatSessionView: View {
     return sponsoredFreeModels
   }
 
-  /// A chat that may show sponsored cards: an ADE Cloud Free chat, or one
-  /// running an ADE Free Model.
+  /// A chat that may show sponsored cards: an ADE Cloud chat, a Free Models chat, or one holding Cloud iPhone.
   var sponsoredChatShowsCards: Bool { sponsoredChatFreeModels != nil || sponsoredChatInstanceId != nil || sponsoredChatHoldsPhone }
 
-  /// A chat on any machine holding the cloud iPhone shows ads (Pricing v3): never a subagent's view.
+  /// A chat on any machine holding (or recently holding) the cloud iPhone shows ads (Pricing v3): never a subagent's view.
   var sponsoredChatHoldsPhone: Bool {
-    sponsoredHoldsPhone && chatSummaryContext.isAvailable && chatSummaryContext.spawnKind != .subagent
-      && chatSummaryContext.orchestrationParentSessionId == nil && cloudPricing() != nil && cloudChatAdsMayShow()
+    sponsoredHoldsPhone && chatSummaryContext.isAvailable
+      && !workChatReportsToParent(
+        spawnKind: chatSummaryContext.spawnKind,
+        parentSessionId: chatSummaryContext.orchestrationParentSessionId
+      )
+      && cloudPricing() != nil && cloudChatAdsMayShow()
   }
 
   /// The prompt box is on screen (no sign-in card stands in for it), so a
   /// sponsored card can dock above it.
   var sponsoredDockAvailable: Bool { shownProviderSignIn == nil }
+
+  /// The currently running turn with `turnId`, used for parallel `phase: "send"` warming and `phase: "timed"` cards.
+  var sponsoredSentTurn: CloudSponsoredSentTurn? {
+    guard sponsoredChatShowsCards, showsStreamingStatus else { return nil }
+    return cloudSponsoredSentTurn(transcript)
+  }
 
   /// The transcript row whose reply ends the finished turn: the inline
   /// sponsored line goes at its end. Scans back from the last row only to
@@ -2461,7 +2485,8 @@ struct WorkChatSessionView: View {
           let turn = cloudSponsoredLastFinishedTurn(
             transcript,
             pausedRecovery: sponsoredFreeModels != nil,
-            historyBefore: frame?.hasOlderHistory == true
+            historyBefore: frame?.hasOlderHistory == true,
+            allowStoppedLongTurn: sponsoredChatInstanceId != nil || sponsoredChatHoldsPhone
           ), turn.isFresh() else { return nil }
     return turn
   }
@@ -2976,16 +3001,19 @@ struct WorkChatSessionView: View {
         .id(signIn.key)
       } else {
         VStack(spacing: 0) {
-          // An ADE Cloud chat's sponsored card docked above the prompt box
-          // (the `above_prompt` format); takes no room otherwise.
+          // An ADE Cloud / Cloud iPhone / Free Models / routed chat's sponsored card docked above the prompt box; takes no room otherwise.
           WorkSponsoredDockSlot(
-            instanceId: sponsoredChatFreeModels == nil ? sponsoredChatInstanceId : nil,
+            instanceId: sponsoredChatInstanceId,
             sessionId: session.id,
             turnActive: showsStreamingStatus,
             waitingOnPerson: !pendingInputs.isEmpty,
             turn: sponsoredSlotTurn,
             slot: sponsoredSlot,
-            freeModels: sponsoredChatFreeModels
+            freeModels: sponsoredChatFreeModels,
+            holdsPhone: sponsoredChatHoldsPhone,
+            chatTitle: sponsoredChatTitle,
+            events: transcript,
+            sentTurn: sponsoredSentTurn
           )
           // An ADE Free Models chat whose account is locked or throttled: one calm line.
           if let freeModels = sponsoredChatFreeModels {
@@ -3971,11 +3999,17 @@ struct WorkChatSessionView: View {
       .modifier(laneToolsPresenter)
       .environment(\.workChatAttachIssue, onAttachIssue.map(WorkChatAttachIssueAction.init))
       .environment(\.workChatAttachGitHubIssue, onAttachGitHubIssue.map(WorkChatAttachIssueAction.init))
-      // Someone watches this ADE Cloud chat: the Index may answer its agent.
+      // Someone watches this ADE Cloud chat + parallel `send` / background `prefetch` warming.
       .background(WorkSponsoredViewerBeacon(
         instanceId: sponsoredChatInstanceId,
         slot: sponsoredSlot,
-        freeModelsChatId: sponsoredChatFreeModels == nil ? nil : session.id
+        freeModelsChatId: sponsoredChatFreeModels == nil ? nil : session.id,
+        chatId: sponsoredChatShowsCards ? session.id : nil,
+        holdsPhone: sponsoredChatHoldsPhone,
+        sentTurn: sponsoredSentTurn,
+        finishedTurn: sponsoredSlotTurn,
+        freeModels: sponsoredChatFreeModels,
+        dockAvailable: sponsoredDockAvailable
       ))
       .onReceive(sponsoredSlot.$placed) { placed in
         let key = placed?.key

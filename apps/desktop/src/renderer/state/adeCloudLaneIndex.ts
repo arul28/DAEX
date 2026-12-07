@@ -284,6 +284,26 @@ export function useAdeCloudLaneForBinding(binding: OpenProjectBinding | null | u
   return adeCloudLaneForBinding(binding, computers);
 }
 
+/**
+ * The DAEX Cloud `instanceId` for any binding — lane cloud computers AND bare
+ * cloud computers (CTO, Scouts, personal cloud boxes) — or null. Follows the
+ * index as reads arrive.
+ */
+export function useAdeCloudInstanceIdForBinding(binding: OpenProjectBinding | null | undefined): string | null {
+  const index = useAdeCloudLaneComputers();
+  if (!binding) return null;
+  const laneId = adeCloudLaneForBinding(binding, index.computers)?.instanceId ?? null;
+  if (laneId) return laneId;
+  if (binding.kind !== "remote") return null;
+  return adeCloudInstanceIdForMachine({ targetId: binding.targetId, machineKey: binding.targetId }, index);
+}
+
+/** The DAEX Cloud `instanceId` for a machine reference (`ChatPaneScope.cloudMachine`), or null. */
+export function useAdeCloudInstanceIdForMachine(machine: AdeCloudMachineRef | null | undefined): string | null {
+  const index = useAdeCloudLaneComputers();
+  return machine ? adeCloudInstanceIdForMachine(machine, index) : null;
+}
+
 /** Identifying fields any machine list or binding can pass to match an ADE Cloud computer. */
 export type AdeCloudMachineRef = {
   hostname?: string | null;

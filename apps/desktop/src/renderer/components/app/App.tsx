@@ -33,6 +33,7 @@ import type {
   InboundDeeplinkTarget,
 } from "./InboundDeeplinkModal";
 import { DialogHost } from "../ui/dialog/confirm";
+import { SponsoredWhyModalHost } from "../chat/sponsored/SponsoredWhyModal";
 import { CrossRepoPrBanner } from "./CrossRepoPrBanner";
 const ProjectRecoveryScreen = React.lazy(() => import("./ProjectRecoveryScreen").then((module) => ({ default: module.ProjectRecoveryScreen })));
 const ProjectHostRecoveryScreen = React.lazy(() => import("./ProjectHostRecoveryScreen").then((module) => ({ default: module.ProjectHostRecoveryScreen })));
@@ -2446,6 +2447,7 @@ export function App() {
           </Routes>
           {/* The one host for confirmDialog / promptDialog (ui/dialog). */}
           <DialogHost />
+          <SponsoredWhyModalHost />
           {/* "What's new" pages: once per computer, inside a project, after onboarding. Suppressed in the public marketing demo. */}
           {import.meta.env.MODE !== "demo" ? <AnnouncementsHostLoader /> : null}
           {/* Immediately available modal & event-listener hosts (Spotlight, Quit, Tips, Shares, Delete events). */}

@@ -139,7 +139,7 @@ final class WorkSponsoredSlotModel: ObservableObject {
 /// last day), and the card's place is on screen; once per turn per app run.
 /// At most one card in the whole app (`CloudSponsoredStore.holder`).
 struct WorkSponsoredReplySlot: View {
-  /// The chat's ADE Cloud lane computer (Free-plan cards); nil in an ADE Free Models chat.
+  /// The chat's ADE Cloud lane computer (also kept on Free Models chats running on a cloud computer for Pricing v3 proof).
   let instanceId: String?
   let sessionId: String
   let turn: CloudSponsoredTurn
@@ -148,10 +148,12 @@ struct WorkSponsoredReplySlot: View {
   var dockAvailable = false
   /// The transcript row whose reply ends this turn, so an inline line has its place.
   var inlineHostRowId: String? = nil
-  /// Set in an ADE Free Models chat, on any machine, once the person agreed:
-  /// the cards follow that state (its format and test flag), the Free plan's
-  /// question and notice never show, and the ask names no computer.
+  /// Set in an ADE Free Models chat, on any machine, once the person agreed.
   var freeModels: CloudFreeModelsState? = nil
+  /// Pricing v3: this chat holds (or recently held) the live cloud iPhone.
+  var holdsPhone = false
+  /// Human-readable title for the "Why am I seeing this?" explanation sheet.
+  var chatTitle: String? = nil
   @ObservedObject private var store = CloudSponsoredStore.shared
   @ObservedObject private var accountStore = AccountCloudStore.shared
 
@@ -163,6 +165,11 @@ struct WorkSponsoredReplySlot: View {
 
   private var turnKey: String { CloudSponsoredStore.turnKey(chatId: sessionId, turnId: turn.turnId) }
   private var sponsored: CloudSponsoredState? { accountStore.account?.sponsored }
+  private var whyContext: WorkSponsoredWhyContext {
+    if freeModels != nil { return .freeModels }
+    if holdsPhone && instanceId == nil { return .phone(chatTitle: chatTitle) }
+    return .cloud(chatTitle: chatTitle)
+  }
   /// The person said yes to the cards of this chat's kind (Pricing v3: or
   /// this reply's ad request delivers the starts-on notice).
   private var cardsGranted: Bool { freeModels != nil ? freeModels?.granted == true : cloudChatAdsAsk() }
@@ -208,9 +215,10 @@ struct WorkSponsoredReplySlot: View {
   private var placeTaken: Bool { !store.placeFree(forChat: sessionId) }
 
   private var showing: Showing? {
+    let shownAd = store.displayAd(for: turnKey, format: shownFormat)
     if freeModels != nil {
       // The sheet before the model's first use was the question: only cards show here.
-      guard wanted, cardsGranted, shownFormat == .belowReply, slot.onScreen, let ad = store.ads[turnKey] else { return nil }
+      guard wanted, cardsGranted, shownFormat == .belowReply, slot.onScreen, let ad = shownAd else { return nil }
       return .ad(ad)
     }
     // Pricing v3: the ads notice once for the account (before any ad, on every
@@ -221,7 +229,7 @@ struct WorkSponsoredReplySlot: View {
       if let told = pricing.ads.replyNotice(turnKey: turnKey, deliveryTurn: store.adsNoticeTurn, answeredHere: store.adsNoticeAnswered) {
         return .consent(notice: told)
       }
-      if pricing.ads.on, shownFormat == .belowReply, slot.onScreen, let ad = store.ads[turnKey] { return .ad(ad) }
+      if pricing.ads.on, shownFormat == .belowReply, slot.onScreen, let ad = shownAd { return .ad(ad) }
       return nil
     }
     guard wanted, let sponsored else { return nil }
@@ -233,13 +241,14 @@ struct WorkSponsoredReplySlot: View {
     if noticeShowing { return .consent(notice: true) }
     if sponsored.consent == nil, !sponsored.startsOn, notice != true { return .consent(notice: false) }
     // A card shows, and holds the place, only while its spot is on screen.
-    if sponsored.granted, shownFormat == .belowReply, slot.onScreen, let ad = store.ads[turnKey] { return .ad(ad) }
+    if sponsored.granted, shownFormat == .belowReply, slot.onScreen, let ad = shownAd { return .ad(ad) }
     return nil
   }
 
   var body: some View {
     let showing = showing
     let format = shownFormat
+    let currentAd = store.displayAd(for: turnKey, format: format)
     VStack(alignment: .leading, spacing: 0) {
       if store.holder == sessionId {
         switch showing {
@@ -252,11 +261,11 @@ struct WorkSponsoredReplySlot: View {
           )
         case .ad(let ad):
           if let gravity = ad.gravity {
-            WorkSponsoredGravityCard(ad: ad, gravity: gravity, sessionId: sessionId) {
+            WorkSponsoredGravityCard(ad: ad, gravity: gravity, sessionId: sessionId, whyContext: whyContext) {
               store.hide(chatId: sessionId, turnId: turn.turnId)
             }
           } else {
-            WorkSponsoredAdCard(ad: ad, test: workSponsoredTest(freeModels: freeModels, account: accountStore), slot: slot) {
+            WorkSponsoredAdCard(ad: ad, test: workSponsoredTest(freeModels: freeModels, account: accountStore), slot: slot, whyContext: whyContext) {
               store.hide(chatId: sessionId, turnId: turn.turnId)
             }
           }
@@ -282,9 +291,9 @@ struct WorkSponsoredReplySlot: View {
     .task(id: Self.shownKey(showing, holds: store.holder == sessionId)) {
       slot.setShownKey(Self.shownKey(showing, holds: store.holder == sessionId))
     }
-    // The reply's end draws this turn's inline card.
-    .task(id: "\(turnKey)|\(format.rawValue)|\(store.ads[turnKey]?.id ?? "")") {
-      guard format == .inline, let ad = store.ads[turnKey] else { return }
+    // The reply's end draws this turn's inline card (synchronously from ready cache or confirmed answer).
+    .task(id: "\(turnKey)|\(format.rawValue)|\(currentAd?.id ?? "")") {
+      guard format == .inline, let ad = currentAd else { return }
       slot.place(WorkSponsoredPlacedAd(turnKey: turnKey, turnId: turn.turnId, ad: ad, format: format))
     }
     .onDisappear { store.release(sessionId) }
@@ -304,10 +313,10 @@ struct WorkSponsoredReplySlot: View {
     // The reply that showed the notice asks for no card.
     // The request that delivers the starts-on notice goes from here in any format.
     let delivers = deliversNotice
-    guard cardsGranted, wanted, seen, !placeTaken, shownFormat != .abovePrompt || delivers, store.ads[turnKey] == nil,
+    guard cardsGranted, wanted, seen, !placeTaken, shownFormat != .abovePrompt || delivers, !store.hasConfirmedTurn(turnKey),
           store.noticeTurns[turnKey] == nil else { return }
     if delivers { store.noteAdsNoticeTurn(turnKey) }
-    await workSponsoredAsk(instanceId: instanceId, sessionId: sessionId, turn: turn, format: delivers ? .belowReply : shownFormat, store: store)
+    await workSponsoredAsk(instanceId: instanceId, sessionId: sessionId, turn: turn, format: delivers ? .belowReply : shownFormat, freeModels: freeModels, store: store)
     // The notice went out with this request (or it failed): read the account so the
     // price and the ads that follow it show.
     if delivers, store.adsNoticeTurn == turnKey {
@@ -316,11 +325,17 @@ struct WorkSponsoredReplySlot: View {
   }
 }
 
-/// One ask per turn (`CloudSponsoredStore.askAd`); a `not_cloud` answer (the
-/// computer hadn't saved the chat's copy yet) is asked once more ~12 s later,
-/// never more.
+/// One visible reply-end ask per turn (`CloudSponsoredStore.askAd`); a `not_cloud` answer
+/// (a brand-new cloud chat's copy is still uploading) retries progressively (`2s, 6s, 12s`).
 @MainActor
-private func workSponsoredAsk(instanceId: String?, sessionId: String, turn: CloudSponsoredTurn, format: CloudSponsoredFormat, store: CloudSponsoredStore) async {
+private func workSponsoredAsk(
+  instanceId: String?,
+  sessionId: String,
+  turn: CloudSponsoredTurn,
+  format: CloudSponsoredFormat,
+  freeModels: CloudFreeModelsState? = nil,
+  store: CloudSponsoredStore
+) async {
   let key = CloudSponsoredStore.turnKey(chatId: sessionId, turnId: turn.turnId)
   store.noteAsked(turnKey: key, format: format)
   // A turn asked before keeps that format: the card is drawn only in the format it was asked in.
@@ -329,8 +344,8 @@ private func workSponsoredAsk(instanceId: String?, sessionId: String, turn: Clou
     guard let client = await SyncMenuSafePublisher.shared.service.cloudServerClient() else { return .unavailable }
     // Apple's tracking prompt, once, before the first card; the card is asked for whatever the answer.
     _ = await CloudSponsoredTracking.askOnce()
-    // Pricing v3: name the cloud iPhone this chat holds, so the request is its proof too.
-    let phoneId = await cloudHeldPhoneId(sessionId: sessionId)
+    // Pricing v3: name the live or recently-held cloud iPhone so the request counts as its proof too.
+    let phoneId = await cloudPhoneIdForAd(sessionId: sessionId)
     do {
       return try await client.sponsoredAd(instanceId: instanceId, phoneId: phoneId, chatId: sessionId, turn: turn, device: .current, format: format)
     } catch {
@@ -343,37 +358,33 @@ private func workSponsoredAsk(instanceId: String?, sessionId: String, turn: Clou
     // In a throttled ADE Free Models chat this ask is the card event that
     // lifts the throttle on the server: read the account again (once per
     // turn, only while throttled) so the chat's notice goes.
-    if instanceId == nil, AccountCloudStore.shared.account?.freeModels?.throttle != nil,
+    if freeModels != nil, AccountCloudStore.shared.account?.freeModels?.throttle != nil,
        workSponsoredThrottleReads.insert(key).inserted {
       SyncMenuSafePublisher.shared.service.refreshCloudServerIfStale(force: true)
     }
     guard answer.shownAd == nil, answer.reason == "not_cloud" else { return }
-    try? await Task.sleep(for: workSponsoredNotCloudRetry)
-    guard !Task.isCancelled, store.takeNotCloudRetry(turnKey: key) else { return }
+    guard let delay = store.nextNotCloudRetryDelay(turnKey: key) else { return }
+    try? await Task.sleep(for: delay)
+    guard !Task.isCancelled else { return }
     store.forgetAnswer(turnKey: key)
   }
 }
-
-private let workSponsoredNotCloudRetry: Duration = .seconds(12)
 
 /// Turns whose ask already read the account again for a throttle: an answer
 /// asked again (scrolled back, no card) doesn't read it again.
 @MainActor private var workSponsoredThrottleReads: Set<String> = []
 
 /// Whether a card drawn away from the slot may show now: the store still
-/// holds it (an account change clears the store, so another account's card
-/// never draws), the account still shows cards in that format and said yes,
-/// the app is in front, the chat is on screen, and the person didn't hide
-/// that turn's card.
-/// In an ADE Free Models chat (`freeModels`) the same rules read that state.
+/// holds it (confirmed or pre-fetched ready), the account still shows cards in
+/// that format and said yes, the app is in front, the chat is on screen, and
+/// the person didn't hide that turn's card.
 @MainActor
 private func workSponsoredPlacedAllowed(_ placed: WorkSponsoredPlacedAd, slot: WorkSponsoredSlotModel, store: CloudSponsoredStore, account: AccountCloudStore, freeModels: CloudFreeModelsState? = nil) -> Bool {
+  let held = store.displayAd(for: placed.turnKey, format: placed.format)
   if let freeModels {
-    guard freeModels.granted, freeModels.format == placed.format,
-          store.ads[placed.turnKey]?.id == placed.ad.id else { return false }
+    guard freeModels.granted, freeModels.format == placed.format, held?.id == placed.ad.id else { return false }
   } else {
-    guard cloudChatAdsOn(), cloudChatAdsFormat() == placed.format,
-          store.ads[placed.turnKey]?.id == placed.ad.id else { return false }
+    guard cloudChatAdsOn(), cloudChatAdsFormat() == placed.format, held?.id == placed.ad.id else { return false }
   }
   return store.appActive && slot.chatVisible && !store.hiddenTurns.contains(placed.turnKey)
 }
@@ -386,40 +397,53 @@ private func workSponsoredTest(freeModels: CloudFreeModelsState?, account: Accou
 
 // MARK: - The dock above the prompt box
 
-/// Directly above the prompt box: the latest finished reply's card, as one
-/// row as wide as the prompt box. It asks for that card itself (the dock is
-/// on screen whenever the chat is, even scrolled back), stays while the next
-/// turn runs, and gives way to that reply's own card, or to nothing when it
-/// gets none. Draws nothing (and takes no room) otherwise, and outside ADE
-/// Cloud chats.
+private let workSponsoredCardStops: Set<String> = ["off", "plan", "country", "consent", "not_cloud", "notice", "unverified"]
+
+/// Directly above the prompt box: shows
+/// 1. a running turn's mid-turn timed card (`phase: "timed"`), OR
+/// 2. the latest finished reply's docked card (`above_prompt`, hydrated on Frame 1 from `readyAds`), OR
+/// 3. a local chat's routed card (`phase: "routed"`, yielding to any primary card) when its agent spun up a DAEX Cloud lane.
 struct WorkSponsoredDockSlot: View {
   /// The ADE Cloud lane computer of a chat that may show cards; nil elsewhere.
   let instanceId: String?
   let sessionId: String
-  /// A turn runs now: the previous reply's card stays.
+  /// A turn runs now: the previous reply's card stays, and a long turn polls `phase: "timed"`.
   let turnActive: Bool
-  /// A question, approval or permission waits on the person: no card, not
-  /// even the one a running turn keeps from the previous reply.
+  /// A question, approval or permission waits on the person: no card.
   var waitingOnPerson = false
   /// The latest finished turn (fresh), or nil while one runs.
   let turn: CloudSponsoredTurn?
   @ObservedObject var slot: WorkSponsoredSlotModel
-  /// Set in an ADE Free Models chat that may show cards, on any machine
-  /// (`WorkSponsoredReplySlot.freeModels`); `instanceId` is then nil.
+  /// Set in an ADE Free Models chat that may show cards, on any machine.
   var freeModels: CloudFreeModelsState? = nil
+  /// Pricing v3: this chat holds (or recently held) the live cloud iPhone.
+  var holdsPhone = false
+  /// Human-readable title for the "Why am I seeing this?" sheet.
+  var chatTitle: String? = nil
+  /// Transcript events for `phase: "timed"` / `phase: "routed"` context messages.
+  var events: [WorkChatEnvelope] = []
+  /// Running turn with `turnId` for `phase: "timed"`.
+  var sentTurn: CloudSponsoredSentTurn? = nil
   @ObservedObject private var store = CloudSponsoredStore.shared
   @ObservedObject private var accountStore = AccountCloudStore.shared
   /// The latest finished reply's card, kept while the next turn runs.
   @State private var kept: WorkSponsoredPlacedAd?
+  /// A mid-turn timed card (`phase: "timed"`), cleared when hidden or when the turn ends.
+  @State private var timedCard: (key: String, ad: CloudSponsoredAd)?
+  /// A routed card (`phase: "routed"`) for a local chat whose agent spun up a DAEX Cloud lane.
+  @State private var routedCard: (key: String, ad: CloudSponsoredAd, routed: CloudSponsoredRouted, receivedAt: Date)?
 
   private var placeId: String { CloudSponsoredStore.placeId(sessionId: sessionId, format: .abovePrompt) }
+  private var routedPlaceId: String { "\(sessionId)#routed" }
   private var turnKey: String? { turn.map { CloudSponsoredStore.turnKey(chatId: sessionId, turnId: $0.turnId) } }
   private var sponsored: CloudSponsoredState? { accountStore.account?.sponsored }
+  private var cardRules: CloudSponsoredCardRules? { accountStore.account?.sponsoredCards }
+  private var hasPrimaryTarget: Bool { instanceId != nil || holdsPhone || freeModels != nil }
 
-  /// The account shows docked cards here: its yes, in the docked format.
+  /// The account shows docked reply cards here: its yes, in the docked format.
   private var docked: Bool {
     if let freeModels { return freeModels.granted && freeModels.format == .abovePrompt }
-    guard instanceId != nil else { return false }
+    guard instanceId != nil || holdsPhone else { return false }
     return cloudChatAdsOn() && cloudChatAdsFormat() == .abovePrompt
   }
 
@@ -428,52 +452,308 @@ struct WorkSponsoredDockSlot: View {
     return turn.isFresh() && !store.hiddenTurns.contains(turnKey) && store.appActive && slot.chatVisible
   }
 
-  private var shown: WorkSponsoredPlacedAd? {
-    guard !waitingOnPerson, instanceId != nil || freeModels != nil, let kept, kept.turnId == turn?.turnId || turnActive,
-          workSponsoredPlacedAllowed(kept, slot: slot, store: store, account: accountStore, freeModels: freeModels) else { return nil }
-    return kept
+  private var replyWhyContext: WorkSponsoredWhyContext {
+    if freeModels != nil { return .freeModels }
+    if holdsPhone && instanceId == nil { return .phone(chatTitle: chatTitle) }
+    return .cloud(chatTitle: chatTitle)
+  }
+
+  private var shownTimed: (key: String, ad: CloudSponsoredAd)? {
+    guard !waitingOnPerson, turnActive, hasPrimaryTarget, store.appActive, slot.chatVisible,
+          let timedCard, !store.hiddenTurns.contains(CloudSponsoredStore.turnKey(chatId: sessionId, turnId: timedCard.key)),
+          freeModels?.granted == true || cloudChatAdsOn() else { return nil }
+    return timedCard
+  }
+
+  private var shownReply: WorkSponsoredPlacedAd? {
+    guard !waitingOnPerson, hasPrimaryTarget, shownTimed == nil else { return nil }
+    // Hydrate synchronously on Frame 1 from readyAds if `kept` hasn't been populated yet.
+    let candidate: WorkSponsoredPlacedAd?
+    if let kept, kept.turnId == turn?.turnId || turnActive {
+      candidate = kept
+    } else if docked, let turn, let turnKey, let ad = store.displayAd(for: turnKey, format: .abovePrompt) {
+      candidate = WorkSponsoredPlacedAd(turnKey: turnKey, turnId: turn.turnId, ad: ad, format: .abovePrompt)
+    } else {
+      candidate = nil
+    }
+    guard let candidate,
+          workSponsoredPlacedAllowed(candidate, slot: slot, store: store, account: accountStore, freeModels: freeModels) else { return nil }
+    return candidate
+  }
+
+  private var isRoutedParent: Bool {
+    guard !hasPrimaryTarget, let routed = cardRules?.routed else { return false }
+    return routed.parentChats.contains(sessionId)
+  }
+
+  private var shownRouted: (key: String, ad: CloudSponsoredAd, routed: CloudSponsoredRouted)? {
+    guard !waitingOnPerson, isRoutedParent, shownTimed == nil, shownReply == nil,
+          store.appActive, slot.chatVisible, cloudChatAdsMayShow(),
+          let routedCard,
+          !store.hiddenTurns.contains(CloudSponsoredStore.turnKey(chatId: routedCard.routed.chatId.isEmpty ? sessionId : routedCard.routed.chatId, turnId: routedCard.key)) else { return nil }
+    let windowSec = Double(max(1, accountStore.account?.pricing?.ads.windowMinutes ?? 60)) * 60
+    guard Date().timeIntervalSince(routedCard.receivedAt) < windowSec else { return nil }
+    return (routedCard.key, routedCard.ad, routedCard.routed)
+  }
+
+  private var activeCardId: String? {
+    if let timed = shownTimed { return "timed:\(timed.key)" }
+    if let reply = shownReply { return "reply:\(reply.turnKey)" }
+    if let routed = shownRouted { return "routed:\(routed.key)" }
+    return nil
+  }
+
+  private var routedLabel: String? {
+    guard let routed = shownRouted?.routed else { return nil }
+    let name = routed.laneName?.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let name, !name.isEmpty {
+      return routed.count > 1 ? "For \(name) + \(routed.count - 1) more on \(Brand.cloudName)" : "For \(name) on \(Brand.cloudName)"
+    }
+    return routed.count > 1 ? "For \(routed.count) \(Brand.cloudName) lanes" : "For your \(Brand.cloudName) lane"
   }
 
   var body: some View {
-    let shown = shown
+    let timed = shownTimed
+    let reply = shownReply
+    let routed = shownRouted
     let wanted = wanted
+    let testFlag = workSponsoredTest(freeModels: freeModels, account: accountStore)
     VStack(spacing: 0) {
-      // Drawn at once (the hold below follows): the chat's own units never show together.
-      if let shown, store.placeFree(forChat: sessionId) {
-        Group {
-          if let gravity = shown.ad.gravity {
-            WorkSponsoredGravityCard(ad: shown.ad, gravity: gravity, sessionId: sessionId, place: .dock) {
-              store.hide(chatId: sessionId, turnId: shown.turnId)
-            }
-          } else {
-            WorkSponsoredDockCard(ad: shown.ad, test: workSponsoredTest(freeModels: freeModels, account: accountStore)) {
-              store.hide(chatId: sessionId, turnId: shown.turnId)
-            }
+      if let timed, store.placeFree(forChat: sessionId) {
+        dockCardView(
+          ad: timed.ad,
+          test: testFlag,
+          whyContext: .timed(chatTitle: chatTitle),
+          caption: nil,
+          onHide: {
+            timedCard = nil
+            store.hide(chatId: sessionId, turnId: timed.key)
           }
-        }
-        .padding(.bottom, 8)
-        .transition(.opacity)
+        )
+      } else if let reply, store.placeFree(forChat: sessionId) {
+        dockCardView(
+          ad: reply.ad,
+          test: testFlag,
+          whyContext: replyWhyContext,
+          caption: nil,
+          onHide: { store.hide(chatId: sessionId, turnId: reply.turnId) }
+        )
+      } else if let routed, store.placeFree(forChat: sessionId, yields: true), store.holder == routedPlaceId || store.holder == nil {
+        dockCardView(
+          ad: routed.ad,
+          test: testFlag,
+          whyContext: .routed(routed.routed),
+          caption: routedLabel,
+          onHide: {
+            routedCard = nil
+            store.hide(chatId: routed.routed.chatId.isEmpty ? sessionId : routed.routed.chatId, turnId: routed.key)
+          }
+        )
       }
     }
     .frame(maxWidth: .infinity)
-    .animation(.easeInOut(duration: 0.18), value: shown?.turnKey)
-    .task(id: "\(shown?.turnKey ?? "")|\(store.holder ?? "")") {
-      if shown != nil { store.hold(placeId) } else { store.release(placeId) }
+    .animation(.easeInOut(duration: 0.18), value: activeCardId)
+    .task(id: "\(activeCardId ?? "")|\(store.holder ?? "")") {
+      if timed != nil || reply != nil {
+        store.release(routedPlaceId)
+        store.hold(placeId, yields: false)
+      } else if routed != nil {
+        store.release(placeId)
+        store.hold(routedPlaceId, yields: true)
+      } else {
+        store.release(placeId)
+        store.release(routedPlaceId)
+      }
+    }
+    // Clear any mid-turn timed card once the turn finishes.
+    .onChange(of: turnActive) { _, active in
+      if !active { timedCard = nil }
     }
     // A newly finished reply replaces the kept card with its own, or with none.
-    .task(id: "\(turnKey ?? "")|\(turnKey.flatMap { store.ads[$0]?.id } ?? "")") {
+    .task(id: "\(turnKey ?? "")|\(turnKey.flatMap { store.displayAd(for: $0, format: .abovePrompt)?.id } ?? "")") {
       guard let turn, let turnKey else { return }
-      if let ad = store.ads[turnKey], store.shows(turnKey: turnKey, in: .abovePrompt) {
+      if let ad = store.displayAd(for: turnKey, format: .abovePrompt) {
         kept = WorkSponsoredPlacedAd(turnKey: turnKey, turnId: turn.turnId, ad: ad, format: .abovePrompt)
       } else if kept?.turnKey != turnKey {
         kept = nil
       }
     }
+    // Confirm the reply-end docked card on screen (writes proof & marks `shown_by`, 0 ms paint if pre-fetched).
     .task(id: "\(turnKey ?? "")|\(wanted)|\(store.placeFree(forChat: sessionId))") {
-      guard wanted, let turn, let turnKey, store.placeFree(forChat: sessionId), store.ads[turnKey] == nil else { return }
-      await workSponsoredAsk(instanceId: instanceId, sessionId: sessionId, turn: turn, format: .abovePrompt, store: store)
+      guard wanted, let turn, let turnKey, store.placeFree(forChat: sessionId), !store.hasConfirmedTurn(turnKey) else { return }
+      await workSponsoredAsk(instanceId: instanceId, sessionId: sessionId, turn: turn, format: .abovePrompt, freeModels: freeModels, store: store)
     }
-    .onDisappear { store.release(placeId) }
+    // Mid-turn timed card polling while a long cloud / Cloud iPhone / Free Models turn runs.
+    .task(id: "\(sessionId)|\(turnActive)|\(sentTurn?.turnId ?? "")|\(cardRules?.timed?.everyMinutes ?? 0)|\(waitingOnPerson)|\(slot.chatVisible)|\(store.appActive)") {
+      await pollTimedCards()
+    }
+    // Routed card polling for a local chat whose agent started a DAEX Cloud lane.
+    .task(id: "\(sessionId)|\(isRoutedParent)|\(cardRules?.routed?.gapMinutes ?? 0)|\(waitingOnPerson)|\(slot.chatVisible)|\(store.appActive)") {
+      await pollRoutedCards()
+    }
+    .onDisappear {
+      store.release(placeId)
+      store.release(routedPlaceId)
+    }
+  }
+
+  @ViewBuilder
+  private func dockCardView(
+    ad: CloudSponsoredAd,
+    test: Bool,
+    whyContext: WorkSponsoredWhyContext,
+    caption: String?,
+    onHide: @escaping () -> Void
+  ) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      if let caption {
+        Text(caption)
+          .font(.system(size: 11, weight: .medium))
+          .foregroundStyle(ADEColor.textMuted)
+          .padding(.horizontal, 6)
+      }
+      if let gravity = ad.gravity {
+        WorkSponsoredGravityCard(ad: ad, gravity: gravity, sessionId: sessionId, place: .dock, whyContext: whyContext, onHide: onHide)
+      } else {
+        WorkSponsoredDockCard(ad: ad, test: test, whyContext: whyContext, onHide: onHide)
+      }
+    }
+    .padding(.bottom, 8)
+    .transition(.opacity)
+  }
+
+  private func pollTimedCards() async {
+    guard turnActive, !waitingOnPerson, hasPrimaryTarget, store.appActive, slot.chatVisible,
+          let rules = cardRules, let timed = rules.timed, let sent = sentTurn,
+          freeModels?.granted == true || cloudChatAdsOn() else { return }
+    let everySec = Double(max(1, timed.everyMinutes)) * 60
+    let activeSec = Double(max(1, rules.activeMinutes)) * 60
+    // Wait until `everyMinutes` have elapsed since the turn started.
+    let elapsed = sent.startedAt.map { max(0, Date().timeIntervalSince($0)) } ?? 0
+    var waitSec = max(5, everySec - elapsed)
+    var noTurnCount = 0
+    while !Task.isCancelled {
+      try? await Task.sleep(for: .seconds(waitSec))
+      guard !Task.isCancelled, turnActive, !waitingOnPerson, store.appActive, slot.chatVisible else { return }
+      guard store.personActiveWithin(seconds: activeSec) else {
+        waitSec = 30
+        continue
+      }
+      guard store.placeFree(forChat: sessionId) else {
+        waitSec = 60
+        continue
+      }
+      guard let client = await SyncMenuSafePublisher.shared.service.cloudServerClient() else {
+        waitSec = 60
+        continue
+      }
+      let messages = cloudSponsoredRunningTurnMessages(events, turnId: sent.turnId)
+      guard !messages.isEmpty else {
+        waitSec = 30
+        continue
+      }
+      let phoneId = await cloudPhoneIdForAd(sessionId: sessionId)
+      let answer: CloudSponsoredAdAnswer
+      do {
+        answer = try await client.sponsoredAd(
+          instanceId: instanceId,
+          phoneId: phoneId,
+          chatId: sessionId,
+          turnId: sent.turnId,
+          phase: "timed",
+          messages: messages,
+          device: .current,
+          format: .abovePrompt
+        )
+      } catch {
+        waitSec = 60
+        continue
+      }
+      guard !Task.isCancelled else { return }
+      if let ad = answer.shownAd, let key = answer.key {
+        timedCard = (key, ad)
+        if freeModels != nil, AccountCloudStore.shared.account?.freeModels?.throttle != nil {
+          SyncMenuSafePublisher.shared.service.refreshCloudServerIfStale(force: true)
+        }
+        waitSec = max(everySec, (answer.retryInMs ?? 0) / 1000)
+      } else if answer.reason == "no_turn" {
+        noTurnCount += 1
+        if noTurnCount >= 3 { return }
+        waitSec = 60
+      } else if let reason = answer.reason, workSponsoredCardStops.contains(reason) {
+        return
+      } else {
+        waitSec = max(60, (answer.retryInMs ?? 0) / 1000)
+      }
+    }
+  }
+
+  private func pollRoutedCards() async {
+    guard isRoutedParent, !waitingOnPerson, store.appActive, slot.chatVisible, cloudChatAdsMayShow(),
+          let rules = cardRules, let routed = rules.routed else { return }
+    let gapSec = Double(max(1, routed.gapMinutes)) * 60
+    let activeSec = Double(max(1, rules.activeMinutes)) * 60
+    var waitSec: TimeInterval = 5
+    while !Task.isCancelled {
+      try? await Task.sleep(for: .seconds(waitSec))
+      guard !Task.isCancelled, isRoutedParent, !waitingOnPerson, store.appActive, slot.chatVisible else { return }
+      guard store.personActiveWithin(seconds: activeSec) else {
+        waitSec = 30
+        continue
+      }
+      guard store.placeFree(forChat: sessionId, yields: true) else {
+        waitSec = 60
+        continue
+      }
+      guard let client = await SyncMenuSafePublisher.shared.service.cloudServerClient() else {
+        waitSec = 60
+        continue
+      }
+      do {
+        var answer = try await client.sponsoredAd(
+          instanceId: nil,
+          phoneId: nil,
+          chatId: sessionId,
+          turnId: "routed",
+          phase: "routed",
+          messages: [],
+          device: .current,
+          format: .abovePrompt
+        )
+        if answer.noticeDelivered == true {
+          SyncMenuSafePublisher.shared.service.refreshCloudServerIfStale(force: true)
+          waitSec = 25
+          continue
+        }
+        if answer.reason == "needs_text" {
+          let context = cloudSponsoredLastContextMessages(events)
+          let fallback = context.isEmpty
+            ? [CloudSponsoredMessage(role: "user", content: "Working on \(chatTitle ?? "DAEX Cloud lane")")]
+            : context
+          answer = try await client.sponsoredAd(
+            instanceId: nil,
+            phoneId: nil,
+            chatId: sessionId,
+            turnId: "routed",
+            phase: "routed",
+            messages: fallback,
+            device: .current,
+            format: .abovePrompt
+          )
+        }
+        guard !Task.isCancelled else { return }
+        if let ad = answer.shownAd, let key = answer.key, let info = answer.routed {
+          routedCard = (key, ad, info, Date())
+          waitSec = max(gapSec, (answer.retryInMs ?? 0) / 1000)
+        } else if let reason = answer.reason, workSponsoredCardStops.contains(reason) {
+          return
+        } else {
+          waitSec = max(90, (answer.retryInMs ?? 0) / 1000)
+        }
+      } catch {
+        waitSec = 90
+      }
+    }
   }
 }
 
@@ -491,10 +771,18 @@ struct WorkSponsoredInlineOutlet: View {
   @ObservedObject var slot: WorkSponsoredSlotModel
   /// Set in an ADE Free Models chat (`WorkSponsoredReplySlot.freeModels`).
   var freeModels: CloudFreeModelsState? = nil
+  var holdsPhone = false
+  var chatTitle: String? = nil
   @ObservedObject private var store = CloudSponsoredStore.shared
   @ObservedObject private var accountStore = AccountCloudStore.shared
 
   private var placeId: String { CloudSponsoredStore.placeId(sessionId: sessionId, format: .inline) }
+
+  private var whyContext: WorkSponsoredWhyContext {
+    if freeModels != nil { return .freeModels }
+    if holdsPhone { return .phone(chatTitle: chatTitle) }
+    return .cloud(chatTitle: chatTitle)
+  }
 
   private var shown: WorkSponsoredPlacedAd? {
     guard let placed = slot.placed, placed.format == .inline, placed.turnId == turnId,
@@ -510,7 +798,12 @@ struct WorkSponsoredInlineOutlet: View {
       // Drawn at once, so the row measures with it (the hold below follows).
       if let shown, draws {
         // ADE's own linked sentence, never a card (Gravity's design is a card).
-        WorkSponsoredInlineLine(ad: shown.ad, test: workSponsoredTest(freeModels: freeModels, account: accountStore), slot: slot) {
+        WorkSponsoredInlineLine(
+          ad: shown.ad,
+          test: workSponsoredTest(freeModels: freeModels, account: accountStore),
+          slot: slot,
+          whyContext: whyContext
+        ) {
           store.hide(chatId: sessionId, turnId: shown.turnId)
         }
         .padding(.top, 8)
@@ -811,13 +1104,237 @@ struct WorkSponsoredConsentCard: View {
   }
 }
 
+// MARK: - "Why am I seeing this?" modal
+
+/// Context describing why a specific sponsored card is shown so the `?` sheet
+/// gives a friendly, accurate consumer-facing explanation for each scenario.
+enum WorkSponsoredWhyContext: Equatable {
+  case cloud(chatTitle: String?)
+  case freeModels
+  case phone(chatTitle: String?)
+  case timed(chatTitle: String?)
+  case routed(CloudSponsoredRouted)
+}
+
+/// Tiny `?` button placed beside the hide button on every sponsored card.
+struct WorkSponsoredWhyButton: View {
+  let context: WorkSponsoredWhyContext
+  /// Compact circular badge style (used beside the corner `×` badge on Gravity cards).
+  var badge = false
+  @State private var open = false
+
+  var body: some View {
+    Button { open = true } label: {
+      if badge {
+        Text("?")
+          .font(.system(size: 9.5, weight: .bold))
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(width: 22, height: 22)
+          .background(ADEColor.raisedBackground, in: Circle())
+          .overlay(Circle().strokeBorder(ADEColor.border, lineWidth: 0.75))
+      } else {
+        Image(systemName: "questionmark.circle")
+          .font(.system(size: 12, weight: .medium))
+          .foregroundStyle(ADEColor.textMuted)
+          .frame(width: 26, height: 28)
+          .contentShape(Rectangle())
+      }
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("Why am I seeing this ad?")
+    .sheet(isPresented: $open) {
+      WorkSponsoredWhySheet(context: context)
+    }
+  }
+}
+
+/// Tailored, friendly explanation sheet explaining why this ad is shown, how
+/// ad-supported pricing keeps DAEX affordable, and how to turn ads off anytime.
+struct WorkSponsoredWhySheet: View {
+  let context: WorkSponsoredWhyContext
+  @Environment(\.dismiss) private var dismiss
+  @ObservedObject private var accountStore = AccountCloudStore.shared
+
+  private var isFreePlan: Bool { accountStore.account?.freeRulesApply == true }
+  private var discountPct: Int { accountStore.account?.pricing?.ads.discountPct ?? 0 }
+
+  private var heading: String {
+    switch context {
+    case .freeModels: return "Why you're seeing ads with \(Brand.name) Free Models"
+    case .phone: return "Why you're seeing ads with \(Brand.cloudName) iPhone"
+    case .timed: return "Why you're seeing a card during this run"
+    case .routed: return "Why you're seeing a card for your cloud lane"
+    case .cloud: return "Why you're seeing ads on \(Brand.cloudName)"
+    }
+  }
+
+  private var scenarioLine: String {
+    switch context {
+    case .freeModels:
+      return "This chat is using \(Brand.name) Free Models. Sponsored cards pay for the model calls so you can use them at no cost."
+    case .phone(let title):
+      let name = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      return name.isEmpty
+        ? "This chat is running an iOS simulator on a \(Brand.cloudName) iPhone with ad-supported pricing turned on."
+        : "“\(name)” is using a \(Brand.cloudName) iPhone with ad-supported pricing turned on."
+    case .timed(let title):
+      let name = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      return name.isEmpty
+        ? "This chat has been running on \(Brand.cloudName) for a while, so we show a quiet card here periodically while your agent works."
+        : "“\(name)” has been running on \(Brand.cloudName) for a while, so we show a quiet card periodically while your agent works."
+    case .routed(let routed):
+      let lane = routed.laneName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      if !lane.isEmpty {
+        return routed.count > 1
+          ? "Your agent started “\(lane)” and \(routed.count - 1) other \(Brand.cloudName) lanes from this chat. Showing a card here keeps those cloud computers on ad-supported pricing while you work."
+          : "Your agent started “\(lane)” on \(Brand.cloudName) from this chat. Showing a card here keeps that cloud computer on ad-supported pricing while you work."
+      }
+      return "Your agent started work on \(Brand.cloudName) from this chat. Showing a card here keeps that cloud computer on ad-supported pricing."
+    case .cloud(let title):
+      let name = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      return name.isEmpty
+        ? "This chat is running on a \(Brand.cloudName) computer with ad-supported pricing turned on."
+        : "“\(name)” is running on a \(Brand.cloudName) computer with ad-supported pricing turned on."
+    }
+  }
+
+  private var valueLine: String {
+    if case .freeModels = context {
+      return "Ads cover the AI model cost so you can chat for free on any computer."
+    }
+    if discountPct > 0 {
+      return "Keeping ads on saves you \(discountPct)% on \(Brand.cloudName) computers and Cloud iPhone — it's how we keep cloud compute so affordable."
+    }
+    if isFreePlan {
+      return "Ads help pay for the cloud servers so we can keep \(Brand.cloudName) Free available at no cost."
+    }
+    return "Keeping ads on lowers your \(Brand.cloudName) credit rate so your included cloud hours stretch much further."
+  }
+
+  private var optOutLine: String {
+    if case .freeModels = context {
+      return "You can turn off \(Brand.name) Free Models anytime in Settings › \(Brand.cloudName), or pick any other model in the model picker — local chats never show ads."
+    }
+    if isFreePlan {
+      return "You can turn ads off anytime in Settings › \(Brand.cloudName). You can always keep using \(Brand.name) on your own computers for free with zero ads, or use your credits for ad-free cloud time."
+    }
+    return "You can turn ads off anytime in Settings › \(Brand.cloudName). Everything still works the same — your cloud computers and Cloud iPhone simply use the standard (non-ad) credit rate instead, and local chats never show ads."
+  }
+
+  var body: some View {
+    NavigationStack {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 14) {
+          HStack(spacing: 10) {
+            Image(systemName: "megaphone.fill")
+              .font(.system(size: 14, weight: .semibold))
+              .foregroundStyle(ADEColor.accent)
+              .frame(width: 34, height: 34)
+              .background(ADEColor.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+              .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+              Text(heading)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(ADEColor.textPrimary)
+              Text("Sponsored cards help keep \(Brand.name) affordable")
+                .font(.system(size: 12.5))
+                .foregroundStyle(ADEColor.textMuted)
+            }
+          }
+
+          VStack(alignment: .leading, spacing: 11) {
+            row("sparkles", title: "Why this card is here", detail: scenarioLine)
+            row("tag", title: "What it pays for", detail: valueLine)
+            row("slider.horizontal.3", title: "How to turn ads off", detail: optOutLine)
+            row("hand.raised", title: "Privacy", detail: CloudAdPriceWords.dataLine, fine: true)
+          }
+          .padding(13)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(ADEColor.textPrimary.opacity(0.03), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+          .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(ADEKit.edge, lineWidth: 0.75))
+
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 10)
+        .padding(.bottom, 16)
+      }
+      .safeAreaInset(edge: .bottom) {
+        VStack(spacing: 8) {
+          WorkSponsoredCTA(title: "Manage ads in Settings", primary: true, fill: true) {
+            dismiss()
+            if let url = URL(string: "ade://settings/integrations.ade-cloud") {
+              DeepLinkRouter.shared.handle(url)
+            }
+          }
+          HStack {
+            Button {
+              if let url = URL(string: "https://daex.dev/privacy#sponsored") { UIApplication.shared.open(url) }
+            } label: {
+              HStack(spacing: 3) {
+                Text("How ads work")
+                Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .bold))
+              }
+              .font(.system(size: 12.5))
+              .foregroundStyle(ADEColor.textMuted)
+            }
+            .buttonStyle(.plain)
+            Spacer()
+            Button("Got it") { dismiss() }
+              .font(.system(size: 13, weight: .medium))
+              .foregroundStyle(ADEColor.textSecondary)
+          }
+          .padding(.top, 2)
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 10)
+        .padding(.bottom, 12)
+        .background(.ultraThinMaterial)
+      }
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button { dismiss() } label: {
+            Image(systemName: "xmark")
+              .font(.system(size: 12, weight: .semibold))
+              .foregroundStyle(ADEColor.textSecondary)
+          }
+          .accessibilityLabel("Close")
+        }
+      }
+    }
+    .presentationDetents([.fraction(0.78), .large])
+    .presentationDragIndicator(.visible)
+  }
+
+  private func row(_ symbol: String, title: String, detail: String, fine: Bool = false) -> some View {
+    HStack(alignment: .top, spacing: 9) {
+      Image(systemName: symbol)
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(ADEColor.textMuted)
+        .frame(width: 16, height: 18)
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(title)
+          .font(.system(size: 12.5, weight: .semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+        Text(detail)
+          .font(.system(size: fine ? 11.5 : 12.5))
+          .foregroundStyle(fine ? ADEColor.textMuted : ADEColor.textSecondary)
+          .lineSpacing(1.5)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+  }
+}
+
 /// The head row both cards share: the brand's mark, the brand, "Sponsored",
-/// then Learn more and hide at the top right, so the ad's own text below gets
+/// then Learn more, `?` ("Why am I seeing this?"), and hide at the top right, so the ad's own text below gets
 /// the card's whole width. When the row does not fit (a narrow phone, a long
-/// brand), Learn more moves under the text and hide stays top right.
+/// brand), Learn more moves under the text and `?` / hide stay top right.
 private struct WorkSponsoredCardLayout<Copy: View>: View {
   let ad: CloudSponsoredAd
   let test: Bool
+  let whyContext: WorkSponsoredWhyContext
   let onHide: () -> Void
   @ViewBuilder var copy: () -> Copy
 
@@ -897,6 +1414,9 @@ private struct WorkSponsoredCardLayout<Copy: View>: View {
       case .tight, .tightest: linkCTA
       case .noCTA: EmptyView()
       }
+      WorkSponsoredWhyButton(context: whyContext)
+        .padding(.vertical, -4)
+        .padding(.horizontal, -3)
       Button(action: onHide) {
         Image(systemName: "xmark")
           .font(.system(size: 10, weight: .bold))
@@ -919,12 +1439,13 @@ struct WorkSponsoredAdCard: View {
   let ad: CloudSponsoredAd
   let test: Bool
   @ObservedObject var slot: WorkSponsoredSlotModel
+  var whyContext: WorkSponsoredWhyContext = .cloud(chatTitle: nil)
   @ObservedObject private var store = CloudSponsoredStore.shared
   let onHide: () -> Void
 
   var body: some View {
     WorkSponsoredFrame {
-      WorkSponsoredCardLayout(ad: ad, test: test, onHide: onHide) {
+      WorkSponsoredCardLayout(ad: ad, test: test, whyContext: whyContext, onHide: onHide) {
         VStack(alignment: .leading, spacing: 3) {
           Button { workSponsoredOpen(ad.clickUrl) } label: {
             Text(ad.title)
@@ -964,11 +1485,12 @@ struct WorkSponsoredAdCard: View {
 struct WorkSponsoredDockCard: View {
   let ad: CloudSponsoredAd
   let test: Bool
+  var whyContext: WorkSponsoredWhyContext = .cloud(chatTitle: nil)
   @ObservedObject private var store = CloudSponsoredStore.shared
   let onHide: () -> Void
 
   var body: some View {
-    WorkSponsoredCardLayout(ad: ad, test: test, onHide: onHide) {
+    WorkSponsoredCardLayout(ad: ad, test: test, whyContext: whyContext, onHide: onHide) {
       Button { workSponsoredOpen(ad.clickUrl) } label: {
         (Text(ad.title).fontWeight(.semibold).foregroundStyle(ADEColor.textPrimary)
           + Text(ad.text.isEmpty ? "" : " — \(ad.text)").foregroundStyle(ADEColor.textSecondary))
@@ -1000,20 +1522,22 @@ struct WorkSponsoredDockCard: View {
 
 /// The inline format: one linked sentence at the end of the reply, in the
 /// reply's own flow and size, quieter. A small "Sponsored · brand" tag, the
-/// ad's text as an underlined link to Gravity's tracked link, then hide. Its
-/// view counts once half of it is on screen.
+/// ad's text as an underlined link to Gravity's tracked link, then `?` and hide.
 struct WorkSponsoredInlineLine: View {
   let ad: CloudSponsoredAd
   let test: Bool
   @ObservedObject var slot: WorkSponsoredSlotModel
+  var whyContext: WorkSponsoredWhyContext = .cloud(chatTitle: nil)
   @ObservedObject private var store = CloudSponsoredStore.shared
+  @State private var whyOpen = false
   let onHide: () -> Void
 
-  /// The hide mark's link: handled here, never opened.
+  /// The hide and `?` marks' links: handled here, never opened.
   private static let hideURL = URL(string: "ade-sponsored:hide")!
+  private static let whyURL = URL(string: "ade-sponsored:why")!
 
   /// One run of text, so it wraps as the reply's own last sentence does: the
-  /// tag, the ad's text as an underlined link (with its arrow), then hide.
+  /// tag, the ad's text as an underlined link (with its arrow), then `?` and hide.
   private var sentence: AttributedString {
     var tag = AttributedString("\(workSponsoredLabel(test: test, ad: ad)) · \(ad.brand)\u{2002}")
     tag.font = .caption
@@ -1028,11 +1552,15 @@ struct WorkSponsoredInlineLine: View {
     arrow.foregroundColor = ADEColor.textMuted
     var gap = AttributedString("\u{2002}")
     gap.font = .caption
+    var why = AttributedString("\u{2009}?\u{2009}")
+    why.link = Self.whyURL
+    why.font = .caption.weight(.semibold)
+    why.foregroundColor = ADEColor.textMuted
     var hide = AttributedString("\u{2009}\u{2715}\u{2009}")
     hide.link = Self.hideURL
     hide.font = .caption.weight(.semibold)
     hide.foregroundColor = ADEColor.textMuted
-    return tag + link + arrow + gap + hide
+    return tag + link + arrow + gap + why + hide
   }
 
   var body: some View {
@@ -1043,12 +1571,18 @@ struct WorkSponsoredInlineLine: View {
       .fixedSize(horizontal: false, vertical: true)
       .frame(maxWidth: .infinity, alignment: .leading)
       .environment(\.openURL, OpenURLAction { url in
-        if url == Self.hideURL { onHide() } else { workSponsoredOpen(url.absoluteString) }
+        if url == Self.hideURL { onHide() }
+        else if url == Self.whyURL { whyOpen = true }
+        else { workSponsoredOpen(url.absoluteString) }
         return .handled
       })
+      .sheet(isPresented: $whyOpen) {
+        WorkSponsoredWhySheet(context: whyContext)
+      }
       .accessibilityLabel("Sponsored, \(ad.brand): \(ad.text)")
       .accessibilityAddTraits(.isLink)
       .accessibilityAction { workSponsoredOpen(ad.clickUrl) }
+      .accessibilityAction(named: "Why am I seeing this ad?") { whyOpen = true }
       .accessibilityAction(named: "Hide this sponsored line", onHide)
       .task(id: "\(ad.id)|\(slot.inlineHalfOnScreen)|\(store.appActive)") {
         guard slot.inlineHalfOnScreen, store.appActive else { return }
@@ -1109,18 +1643,18 @@ private enum WorkSponsoredGravityTheme {
 /// sentence, `WorkSponsoredInlineLine`). The renderer sends the card's view link once half of it is on
 /// screen, and its measured and viewable links, and opens Gravity's tracked
 /// link on a tap; so nothing here calls `noteViewed` (that would count the
-/// view twice). ADE keeps the rest: the place, the one card on screen, and
-/// hide, a small round badge on the card's top right corner, outside the
-/// design so it never covers the design's own "Sponsored" or its copy.
+/// view twice). ADE keeps the rest: the place, the one card on screen, `?`, and
+/// hide, as small round badges on the card's top right corner.
 struct WorkSponsoredGravityCard: View {
   let ad: CloudSponsoredAd
   let gravity: AdResponse
   /// The chat: the renderer's session (it only labels feedback, which ADE leaves off).
   let sessionId: String
   var place: WorkSponsoredGravityPlace = .transcript
+  var whyContext: WorkSponsoredWhyContext = .cloud(chatTitle: nil)
   let onHide: () -> Void
 
-  /// The hide badge's size, and how far it reaches past the card's top and
+  /// The badge's size, and how far it reaches past the card's top and
   /// right edges (its center sits on the corner). The card keeps that much
   /// room above it, so its slot's frame holds the whole badge.
   private static let badge: CGFloat = 22
@@ -1128,7 +1662,7 @@ struct WorkSponsoredGravityCard: View {
 
   var body: some View {
     card
-      .overlay(alignment: .topTrailing) { hideBadge }
+      .overlay(alignment: .topTrailing) { cornerBadges }
       .padding(.top, Self.overhang)
       .frame(maxWidth: .infinity, alignment: .leading)
       // No label of its own: the design's link already reads as the whole
@@ -1147,52 +1681,51 @@ struct WorkSponsoredGravityCard: View {
     }
   }
 
-  /// A 44 pt target around the badge, reaching out past the corner more than
-  /// into the card: inside the card it stays within the design's padding,
-  /// clear of its "Sponsored" label.
-  private var hideBadge: some View {
-    let target: CGFloat = 44
-    let inside: CGFloat = 14
-    let shift = target - inside
-    return Button(action: onHide) {
-      Image(systemName: "xmark")
-        .font(.system(size: 8.5, weight: .bold))
-        .foregroundStyle(ADEColor.textSecondary)
-        .frame(width: Self.badge, height: Self.badge)
-        .background(ADEColor.raisedBackground, in: Circle())
-        .overlay(Circle().strokeBorder(ADEColor.border, lineWidth: 0.75))
-        .padding(.leading, inside - Self.overhang)
-        .padding(.bottom, inside - Self.overhang)
-        .frame(width: target, height: target, alignment: .bottomLeading)
-        .contentShape(Rectangle())
+  /// Compact `?` and `×` corner badges sitting outside the Gravity design.
+  private var cornerBadges: some View {
+    HStack(spacing: 6) {
+      WorkSponsoredWhyButton(context: whyContext, badge: true)
+      Button(action: onHide) {
+        Image(systemName: "xmark")
+          .font(.system(size: 8.5, weight: .bold))
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(width: Self.badge, height: Self.badge)
+          .background(ADEColor.raisedBackground, in: Circle())
+          .overlay(Circle().strokeBorder(ADEColor.border, lineWidth: 0.75))
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Hide this card")
+      .accessibilitySortPriority(-1)
     }
-    .buttonStyle(.plain)
-    .offset(x: shift, y: -shift)
-    .accessibilityLabel("Hide this card")
-    // Read after the card it hides.
-    .accessibilitySortPriority(-1)
+    .offset(x: Self.overhang, y: -Self.overhang)
   }
 }
 
-// MARK: - Someone is watching (`useSponsoredViewer`)
+// MARK: - Someone is watching (`useSponsoredViewer`) + background pre-warm (`send` / `prefetch`)
 
-/// Draws nothing. While a chat or terminal of an ADE Cloud computer is on
-/// screen and the account hasn't said no, tells the account server so at
-/// most every few minutes, and at once when the answer changes (`POST
-/// /cloud/sponsored/seen`): the Index answers an agent there only while
-/// someone watches, and only while their yes holds where they are. A yes
-/// that doesn't hold here reads as unanswered, and this look clears the
-/// earlier one on the server (`useSponsoredViewer`). Its own view, so the screen that
-/// carries it doesn't redraw for the account or the app's state.
+/// Draws nothing. Reports chat viewer presence (`/cloud/sponsored/seen` and
+/// `/cloud/free-models/seen`) AND pre-warms sponsored cards at turn start
+/// (`phase: "send"`) and background turn end (`phase: "prefetch"`) so opening
+/// or scrolling to a finished reply paints on Frame 1 (0 ms wait).
 struct WorkSponsoredViewerBeacon: View {
   /// The ADE Cloud lane computer on screen; nil on the person's own machine.
   let instanceId: String?
   /// The chat's slot, told whether the chat screen is on screen; nil for a terminal.
   var slot: WorkSponsoredSlotModel? = nil
-  /// The chat on screen when it runs an ADE Free Models model, on any machine
-  /// (`WorkSponsoredReplySlot.freeModels`): the account server is told it is
-  /// watched (`POST /cloud/free-models/seen`), since the model runs only then.
+  /// The chat on screen when it runs an ADE Free Models model, on any machine.
   var freeModelsChatId: String? = nil
+  /// Chat id for turn pre-warming (`send` / `prefetch`); nil for terminals.
+  var chatId: String? = nil
+  /// Pricing v3: this chat holds (or recently held) the live cloud iPhone.
+  var holdsPhone = false
+  /// Running turn with `turnId` for parallel `phase: "send"` warming.
+  var sentTurn: CloudSponsoredSentTurn? = nil
+  /// Latest finished turn for quiet `phase: "prefetch"` warming when scrolled away.
+  var finishedTurn: CloudSponsoredTurn? = nil
+  /// True when the chat uses DAEX Free Models.
+  var freeModels: CloudFreeModelsState? = nil
+  /// Whether the dock is available (determines resolved format for `send` / `prefetch`).
+  var dockAvailable = false
   @ObservedObject private var store = CloudSponsoredStore.shared
   @ObservedObject private var accountStore = AccountCloudStore.shared
   /// The screen that carries this is on screen (appeared and not covered).
@@ -1206,6 +1739,22 @@ struct WorkSponsoredViewerBeacon: View {
     return state.available && state.granted
   }
 
+  private var prewarmAllowed: Bool {
+    guard chatId != nil, instanceId != nil || holdsPhone || freeModels != nil else { return false }
+    if let freeModels { return freeModels.granted }
+    // Never fire send/prefetch while the starts-on notice is still due for delivery.
+    if let ads = accountStore.account?.pricing?.ads, ads.serverDeliversNotice, ads.noticeDue == true { return false }
+    return cloudChatAdsOn()
+  }
+
+  private var prewarmFormat: CloudSponsoredFormat {
+    switch freeModels?.format ?? accountStore.account?.sponsored?.format ?? .belowReply {
+    case .belowReply: return .belowReply
+    case .abovePrompt: return dockAvailable ? .abovePrompt : .belowReply
+    case .inline: return .inline
+    }
+  }
+
   var body: some View {
     Color.clear
       .frame(width: 0, height: 0)
@@ -1213,6 +1762,7 @@ struct WorkSponsoredViewerBeacon: View {
       .onAppear {
         visible = true
         slot?.setChatVisible(true)
+        store.noteUserActive()
       }
       .onDisappear {
         visible = false
@@ -1235,6 +1785,31 @@ struct WorkSponsoredViewerBeacon: View {
           await store.noteFreeModelsSeen(chatId: chatId)
           try? await Task.sleep(for: .seconds(CloudSponsoredStore.seenInterval))
         }
+      }
+      // Parallel `phase: "send"` warm-up as soon as a turn starts streaming.
+      .task(id: "\(chatId ?? "")|\(sentTurn?.turnId ?? "")|\(prewarmAllowed)|\(store.appActive)|\(visible)") {
+        guard prewarmAllowed, store.appActive, visible, let chatId, let sent = sentTurn else { return }
+        store.noteUserActive()
+        store.sendTurnAdIfNeeded(
+          instanceId: instanceId,
+          sessionId: chatId,
+          turnId: sent.turnId,
+          messages: sent.messages,
+          format: prewarmFormat,
+          pausedRecovery: freeModels != nil
+        )
+      }
+      // Quiet background turn-end `phase: "prefetch"` warm-up when finished while scrolled up or after a send `no_fill`.
+      .task(id: "\(chatId ?? "")|\(finishedTurn?.turnId ?? "")|\(prewarmAllowed)|\(store.appActive)|\(visible)|\(store.sendInFlight.count)") {
+        guard prewarmAllowed, store.appActive, visible, let chatId, let finished = finishedTurn, finished.isFresh() else { return }
+        let key = CloudSponsoredStore.turnKey(chatId: chatId, turnId: finished.turnId)
+        guard !store.sendInFlight.contains(key), !store.hasConfirmedTurn(key) else { return }
+        store.prefetchTurnAdIfNeeded(
+          instanceId: instanceId,
+          sessionId: chatId,
+          turn: finished,
+          format: prewarmFormat
+        )
       }
   }
 }

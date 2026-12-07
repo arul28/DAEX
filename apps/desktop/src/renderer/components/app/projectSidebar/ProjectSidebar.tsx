@@ -18,6 +18,7 @@ import {
 import { useProjectSidebarSlotTarget } from "./ProjectSidebarSlot";
 import { StarRepoPill } from "./StarRepoPill";
 import { InviteFriendsPill } from "./InviteFriendsPill";
+import { SponsoredSidebarCard } from "../../chat/sponsored/SponsoredSidebarCard";
 import { lastSettingsRoute, rememberProjectRoute, settingsReturnRoute } from "./settingsReturnRoute";
 import {
   isCtoPathname,
@@ -292,6 +293,7 @@ export function ProjectSidebar({ route, heldRoute = null }: { route: string; hel
 
       {starPillSlotActive ? <StarRepoPill /> : null}
       {starPillSlotActive ? <InviteFriendsPill /> : null}
+      <SponsoredSidebarCard visible={!hidden && !drawer} />
 
       <div ref={footerRef} className="ade-project-sidebar-footer shrink-0" data-ph-unmask="" data-compact={compactFooter ? "true" : undefined}>
         {visibleProjectSidebarTabs(PROJECT_SIDEBAR_FOOTER_TABS).map((item) => {

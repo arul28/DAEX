@@ -12356,6 +12356,109 @@ describe("Pricing v3's ad price", () => {
       expect((await routed()).ad).toMatchObject({ brand: "Neon" });
       expect(harness.row("select calls from cloud_free_model_meters where user_id = ?", OWNER).calls).toBe(300);
     });
+
+    it("prefetch caches a card without writing proofs, resetting Free Models, or marking shown_by; cacheOnly skips Gravity; visible reply-end counts once without re-asking Gravity", async () => {
+      Object.assign(harness.env, { GRAVITY_INFERENCE_KEY: "gr_inf_test", GRAVITY_INFERENCE: "all" });
+      setting("gravity_inference", "all");
+      harness.insert("cloud_free_model_consent", { user_id: OWNER, consent: "granted", email_hash: "f".repeat(64), decided_at: NOW, country: "US", terms_version: CLOUD_FREE_MODELS_TERMS_VERSION });
+      harness.insert("cloud_free_model_chats", { user_id: OWNER, chat_id: "chat-1", first_at: clock, last_at: clock, requests: 1 });
+      harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 200, input_tokens: 0, since_at: clock - HOUR, updated_at: clock });
+      // Send got no fill: background turn-end prefetch retries with reply text and caches the fill.
+      fill = false;
+      expect((await sendAsk({ turnId: "t-pf" })).ad).toBeNull();
+      fill = true;
+      const prefetched = await ask({ turnId: "t-pf", phase: "prefetch" });
+      expect(prefetched.ad).toMatchObject({ brand: "Neon" });
+      expect(gravity).toHaveLength(2);
+      // Anti-cheese: prefetch wrote NO reply proof, did NOT reset the Free Models meter, and left shown_by empty.
+      expect(harness.rows("select turn_id from cloud_ad_proofs where user_id = ? and turn_id = 't-pf'", OWNER)).toEqual([]);
+      expect(harness.row("select shown_by from cloud_sponsored_turns where user_id = ? and turn_id = 't-pf'", OWNER).shown_by).toBe("");
+      // cacheOnly returns the cached card with empty messages and zero Gravity calls.
+      const cached = await ask({ turnId: "t-pf", phase: "prefetch", cacheOnly: true, messages: [] });
+      expect(cached.ad).toMatchObject({ brand: "Neon" });
+      expect(gravity).toHaveLength(2);
+      // Visible reply-end serves the cached card (still 2 Gravity calls), marks shown_by, and counts ONE proof.
+      const shown = await ask({ turnId: "t-pf" });
+      expect(shown.ad).toMatchObject({ brand: "Neon" });
+      expect(gravity).toHaveLength(2);
+      expect(harness.rows("select turn_id from cloud_ad_proofs where user_id = ? and turn_id = 't-pf'", OWNER)).toHaveLength(1);
+      expect(harness.row("select shown_by from cloud_sponsored_turns where user_id = ? and turn_id = 't-pf'", OWNER).shown_by).toBe("ade-desktop-below");
+
+      // Unread-chat warm-up (`phase: "prefetch", turnId: "latest"`): stores under `prefetch:latest` with zero proofs,
+      // promotes atomically onto the real turnId on first visible open with zero second Gravity call, and never spoofs.
+      expect((await ask({ turnId: "prefetch:latest" })).reason).toBe("no_fill");
+      harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk-1", chat_id: "chat-unread-warm", instance_id: INSTANCE, r2_key: "chats/uw", updated_at: clock });
+      const latestWarmed = await ask({ chatId: "chat-unread-warm", turnId: "latest", phase: "prefetch" });
+      expect(latestWarmed.ad).toMatchObject({ brand: "Neon" });
+      expect(gravity).toHaveLength(3);
+      expect(harness.rows("select turn_id from cloud_ad_proofs where user_id = ? and chat_id = 'chat-unread-warm'", OWNER)).toEqual([]);
+      const promoted = await ask({ chatId: "chat-unread-warm", turnId: "t-real-1" });
+      expect(promoted.ad).toMatchObject({ brand: "Neon" });
+      expect(gravity).toHaveLength(3);
+      expect(harness.rows("select turn_id from cloud_ad_proofs where user_id = ? and chat_id = 'chat-unread-warm' and turn_id = 't-real-1'", OWNER)).toHaveLength(1);
+      expect(harness.rows("select turn_id from cloud_sponsored_turns where user_id = ? and chat_id = 'chat-unread-warm' and turn_id = 'prefetch:latest'", OWNER)).toEqual([]);
+    });
+
+    it("stopped turns require server-verified 2-minute age; peer chats and first-turn launches pass while subagents stay blocked; recently ended Cloud iPhone chats keep reply ads without opening dead-phone cheese", async () => {
+      // Stopped turn anti-cheese: < 2 min rejected even if client sets stopped: true.
+      await sendAsk({ turnId: "t-stop" });
+      clock += 60_000;
+      expect((await ask({ turnId: "t-stop", stopped: true })).reason).toBe("no_turn");
+      clock += 90_000;
+      expect((await ask({ turnId: "t-stop", stopped: true })).ad).toMatchObject({ brand: "Neon" });
+
+      // Peer spawned chat passes; subagent stays blocked.
+      harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk-1", chat_id: "chat-peer", instance_id: INSTANCE, r2_key: "chats/p", updated_at: clock, parent_chat_id: "chat-1", spawn_kind: "peer" });
+      harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk-1", chat_id: "chat-sub", instance_id: INSTANCE, r2_key: "chats/s", updated_at: clock, parent_chat_id: "chat-1", spawn_kind: "subagent" });
+      expect((await ask({ chatId: "chat-peer", turnId: "t-peer" })).ad).toMatchObject({ brand: "Neon" });
+      expect((await ask({ chatId: "chat-sub", turnId: "t-sub" })).reason).toBe("not_cloud");
+
+      // Brand-new launch chat passes before cloud_chat_copies uploads.
+      harness.insert("cloud_launches", {
+        launch_id: "launch-first", user_id: OWNER, state: "done", kind: "lane", size_id: "small",
+        instance_id: INSTANCE, session_id: "chat-brand-new", request_json: JSON.stringify({}),
+        join_salt: "s", join_hash: "h", created_at: clock, updated_at: clock, expires_at: clock + DAY,
+      });
+      expect((await ask({ chatId: "chat-brand-new", turnId: "t-new" })).ad).toMatchObject({ brand: "Neon" });
+
+      // Cloud iPhone ended before reply finished ("Side chat v2"): linked chat within 2h still gets reply card; >2h or unlinked rejected.
+      harness.insert("cloud_phones", {
+        phone_id: "phone-recent", user_id: OWNER, state: "ended", credits: 1, rate_milli: 500,
+        created_at: clock - 10 * 60_000, ready_at: clock - 9 * 60_000, ended_at: clock - 2 * 60_000, updated_at: clock - 2 * 60_000,
+      });
+      harness.insert("cloud_phone_chats", { phone_id: "phone-recent", user_id: OWNER, chat_id: "chat-side-v2", created_at: clock - 9 * 60_000 });
+      expect((await ask({ instanceId: null, phoneId: null, chatId: "chat-side-v2", turnId: "t-phone-1" })).ad).toMatchObject({ brand: "Neon" });
+      expect((await ask({ instanceId: null, phoneId: "phone-recent", chatId: "chat-unlinked", turnId: "t-phone-2" })).reason).toBe("not_cloud");
+      clock += 3 * HOUR;
+      expect((await ask({ instanceId: null, phoneId: "phone-recent", chatId: "chat-side-v2", turnId: "t-phone-3" })).reason).toBe("not_cloud");
+    });
+
+    it("sidebar background cards cover active background compute with one non-backing window proof, cover unread finished cloud chats with zero proofs and without clearing their own reply cards, and enforce the 5-minute gap", async () => {
+      setting("gravity_routed_cards", "all");
+      const sidebar = (body: Row = {}, send = texas) => ask({ phase: "sidebar", instanceId: null, chatId: "sidebar-host", turnId: "sidebar", format: "above_prompt", ...body }, send);
+      // Step 1: awake background cloud computers (SECOND, CHILD) need coverage; two-step needs_text check first.
+      const check = await sidebar({ messages: [], exceptInstanceId: INSTANCE });
+      expect(check).toMatchObject({ ad: null, reason: "needs_text", sidebar: { kind: "computer", count: 2 } });
+      const expectedTarget = (check as { sidebar?: { instanceId?: string } }).sidebar?.instanceId;
+      const bgCard = await sidebar({ exceptInstanceId: INSTANCE });
+      expect(bgCard).toMatchObject({ ad: { brand: "Neon" }, proved: true, sidebar: { kind: "computer", instanceId: expectedTarget } });
+      expect(bgCard.key).toMatch(/^sidebar:/);
+      // Account 5-minute gap enforced immediately.
+      expect((await sidebar({ exceptInstanceId: INSTANCE })).reason).toBe("too_soon");
+      // Step 2: once all active computers are asleep, sidebar covers recent unread finished cloud chat WITHOUT writing a proof or marking that chat's reply shown.
+      clock += 6 * 60_000;
+      harness.exec("update cloud_computers set awake_since = null, status = 'sleeping' where user_id = ?", OWNER);
+      saveChat("chat-unread-1", CHILD);
+      harness.exec("update cloud_chat_copies set updated_at = ? where chat_id = 'chat-unread-1'", clock);
+      const unreadCheck = await sidebar({ messages: [], exceptChatId: "chat-local" });
+      expect(unreadCheck).toMatchObject({ ad: null, reason: "needs_text", sidebar: { kind: "unread", chatId: "chat-unread-1" } });
+      const proofsBefore = harness.rows("select turn_id from cloud_ad_proofs where user_id = ?", OWNER).length;
+      const unreadCard = await sidebar({ exceptChatId: "chat-local" });
+      expect(unreadCard).toMatchObject({ ad: { brand: "Neon" }, proved: false, sidebar: { kind: "unread", chatId: "chat-unread-1" } });
+      expect(harness.rows("select turn_id from cloud_ad_proofs where user_id = ?", OWNER)).toHaveLength(proofsBefore);
+      // Opening chat-unread-1 later still gets its own reply card (sidebar never marked it shown!).
+      expect((await ask({ instanceId: CHILD, chatId: "chat-unread-1", turnId: "t-unread-reply" })).ad).toMatchObject({ brand: "Neon" });
+    });
   });
 
   it("where ads start on, before a reply delivered the notice, proofs count for 24 hours from the first one; past that the price is full and the notice still due, until the next reply delivers it", async () => {

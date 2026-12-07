@@ -23,6 +23,15 @@ const PENDING_RETRY = "pending_retry";
  * reader takes it as no card.
  */
 const SEND_NO_FILL = "no_fill_send";
+/**
+ * A card saved by a quiet background pre-fetch (`phase: "prefetch"`): `ad_json`
+ * is present and `shown_by = ''`, and ZERO ad-price proof or `ask:<turn>` mark
+ * was written yet. On the visible reply-end ask, `handleAd` writes the proof
+ * against its server-verified targets and clears this marker via `markTurnShown`.
+ */
+const PREFETCHED_AD = "prefetched";
+/** Reserved turn id used when a client pre-warms a finished chat before opening its transcript (`phase: "prefetch", turnId: "latest"`). */
+export const PREFETCH_LATEST_TURN_ID = "prefetch:latest";
 /** A claim older than this was never answered (its Worker stopped): the turn may be asked once more. */
 export const STALE_CLAIM_MS = 15_000;
 
@@ -30,11 +39,14 @@ export const STALE_CLAIM_MS = 15_000;
  * A reply's kept row: its answer, or that a request for it is still out
  * (`pending`: the first, `retrying`: the second), or that the send's request
  * answered no card (`send_no_fill`). `claimedAt`: when the open request began.
+ * `prefetched`: true when the stored ad came from `phase: "prefetch"` (no
+ * `ask:<turn>` mark written yet).
  */
 export type StoredTurn = {
   answer: CloudSponsoredAdAnswer;
   state: "answer" | "pending" | "retrying" | "send_no_fill";
   claimedAt: number;
+  prefetched?: boolean;
 };
 
 /**
@@ -74,9 +86,10 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
     reportCloudFailure("cloud.sponsored.turn_unreadable", {});
     return { answer: noFill, state: "answer", claimedAt };
   }
-  if (!elsewhere) return { answer: { ad }, state: "answer", claimedAt };
+  const prefetched = row.reason === PREFETCHED_AD;
+  if (!elsewhere) return { answer: { ad }, state: "answer", claimedAt, ...(prefetched ? { prefetched: true } : {}) };
   const { gravity: _design, ...plain } = ad;
-  return { answer: { ad: plain }, state: "answer", claimedAt };
+  return { answer: { ad: plain }, state: "answer", claimedAt, ...(prefetched ? { prefetched: true } : {}) };
 }
 
 /**
@@ -89,10 +102,10 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
  */
 export async function markTurnShown(env: GravityEnv, userId: string, chatId: string, turnId: string, placementId: string): Promise<boolean> {
   const marked = await env.DB.prepare(`
-    update cloud_sponsored_turns set shown_by = ?
+    update cloud_sponsored_turns set shown_by = ?, reason = case when reason = ? then null else reason end
     where user_id = ? and chat_id = ? and turn_id = ? and ad_json is not null
       and (shown_by = '' or shown_by = ? or (shown_by is null and placement_id = ?))
-  `).bind(placementId, userId, chatId, turnId, placementId, placementId).run();
+  `).bind(placementId, PREFETCHED_AD, userId, chatId, turnId, placementId, placementId).run();
   return (marked.meta?.changes ?? 0) === 1;
 }
 
@@ -118,8 +131,10 @@ export async function claimTurn(env: GravityEnv, userId: string, chatId: string,
  * newer one. False when it didn't save. `fromSend`: the ask sent with the
  * message, whose no card the reply's end may ask about once more.
  */
-export async function saveTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, answer: CloudSponsoredAdAnswer, { fromSend = false }: { fromSend?: boolean } = {}): Promise<boolean> {
-  const reason = answer.ad ? null : fromSend && (answer.reason ?? "no_fill") === "no_fill" ? SEND_NO_FILL : answer.reason ?? "no_fill";
+export async function saveTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, answer: CloudSponsoredAdAnswer, { fromSend = false, fromPrefetch = false }: { fromSend?: boolean; fromPrefetch?: boolean } = {}): Promise<boolean> {
+  const reason = answer.ad
+    ? (fromPrefetch ? PREFETCHED_AD : null)
+    : fromSend && (answer.reason ?? "no_fill") === "no_fill" ? SEND_NO_FILL : answer.reason ?? "no_fill";
   const saved = await env.DB.prepare(`
     update cloud_sponsored_turns set ad_json = ?, reason = ?
     where user_id = ? and chat_id = ? and turn_id = ? and created_at = ? and ad_json is null and reason in (?, ?)
@@ -160,4 +175,68 @@ export async function claimRetry(env: GravityEnv, userId: string, chatId: string
 export async function releaseTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, { retry = false }: { retry?: boolean } = {}): Promise<void> {
   await env.DB.prepare("delete from cloud_sponsored_turns where user_id = ? and chat_id = ? and turn_id = ? and reason = ? and created_at = ?")
     .bind(userId, chatId, turnId, retry ? PENDING_RETRY : PENDING_TURN, claimedAt).run();
+}
+
+/**
+ * Finds the newest unshown stored card for `chatId` (from a prior `send` or
+ * `prefetch:latest`) so an unread-chat background warm-up never asks Gravity
+ * twice for a chat that already has a ready card waiting in D1.
+ */
+export async function readLatestUnshownTurn(
+  env: GravityEnv,
+  userId: string,
+  chatId: string,
+  placementId: string,
+  format: CloudSponsoredFormat,
+  now: number,
+): Promise<{ turnId: string; ad: CloudSponsoredAd } | null> {
+  const row = await env.DB.prepare(`
+    select turn_id, ad_json, placement_id, format from cloud_sponsored_turns
+    where user_id = ? and chat_id = ? and ad_json is not null and shown_by = '' and hidden_at is null and created_at >= ?
+      and coalesce(format, 'below_reply') = ?
+    order by created_at desc limit 1
+  `).bind(userId, chatId, now - TURN_TTL_MS, format).first<{ turn_id: string; ad_json: string; placement_id: string | null; format: string | null }>();
+  if (!row) return null;
+  let ad: CloudSponsoredAd;
+  try {
+    ad = JSON.parse(row.ad_json) as CloudSponsoredAd;
+  } catch {
+    return null;
+  }
+  if (row.placement_id === placementId) return { turnId: row.turn_id, ad };
+  const { gravity: _design, ...plain } = ad;
+  return { turnId: row.turn_id, ad: plain };
+}
+
+/**
+ * Atomically promotes a chat-level pre-warmed card (`prefetch:latest`) onto a
+ * real `turnId` on first visible open so the reply-end ask confirms the exact
+ * same ad that painted on Frame 1, writes its single billing proof, and never
+ * leaves `prefetch:latest` around for a second turn.
+ */
+export async function claimPrefetchedLatest(
+  env: GravityEnv,
+  userId: string,
+  chatId: string,
+  turnId: string,
+  placementId: string,
+  format: CloudSponsoredFormat,
+  now: number,
+): Promise<StoredTurn | null> {
+  if (turnId === PREFETCH_LATEST_TURN_ID) return null;
+  const promoted = await env.DB.prepare(`
+    update cloud_sponsored_turns set turn_id = ?
+    where user_id = ? and chat_id = ? and turn_id = ?
+      and ad_json is not null and reason = ? and shown_by = '' and hidden_at is null
+      and created_at >= ? and coalesce(format, 'below_reply') = ?
+      and not exists (select 1 from cloud_sponsored_turns where user_id = ? and chat_id = ? and turn_id = ?)
+  `).bind(
+    turnId,
+    userId, chatId, PREFETCH_LATEST_TURN_ID,
+    PREFETCHED_AD,
+    now - TURN_TTL_MS, format,
+    userId, chatId, turnId,
+  ).run();
+  if ((promoted.meta?.changes ?? 0) !== 1) return null;
+  return readTurn(env, userId, chatId, turnId, placementId, format, now);
 }

@@ -94,6 +94,7 @@ export type {
   CloudSponsoredRenderer,
   CloudSponsoredRouted,
   CloudSponsoredSeenRequest,
+  CloudSponsoredSidebarContext,
   CloudSponsoredState,
   CloudSponsoredSurface,
 } from "../../../account-directory/src/cloud/contract";

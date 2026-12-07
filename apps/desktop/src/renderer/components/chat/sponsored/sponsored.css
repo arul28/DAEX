@@ -255,5 +255,225 @@
   color: var(--kit-text-2, var(--color-fg));
   cursor: pointer;
 }
-.ade-sponsored-gravity-hide:hover { color: var(--color-fg); border-color: var(--kit-text-3); }
-.ade-sponsored-gravity-hide:focus-visible { outline: 2px solid var(--adec-400); outline-offset: 1px; }
+.ade-sponsored-gravity-hide:hover,
+.ade-sponsored-gravity-why:hover { color: var(--color-fg); border-color: var(--kit-text-3); }
+.ade-sponsored-gravity-hide:focus-visible,
+.ade-sponsored-gravity-why:focus-visible,
+.ade-sponsored-why:focus-visible { outline: 2px solid var(--adec-400); outline-offset: 1px; }
+.ade-sponsored-gravity-why {
+  position: absolute;
+  top: -8px;
+  right: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  border: 1px solid var(--kit-rule);
+  background: var(--color-bg, var(--kit-surface, #111));
+  color: var(--kit-text-2, var(--color-fg));
+  cursor: pointer;
+}
+.ade-sponsored-why {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  border: 0;
+  background: transparent;
+  color: var(--kit-text-3);
+  cursor: pointer;
+}
+.ade-sponsored-why:hover { background: var(--kit-hover); color: var(--color-fg); }
+.ade-sponsored-head .ade-sponsored-cta + .ade-sponsored-why { margin-left: 0; }
+.ade-sponsored-head .ade-sponsored-why + .ade-sponsored-hide { margin-left: 0; }
+.ade-sponsored-inline .ade-sponsored-why { display: inline-flex; width: 18px; height: 18px; margin-left: 6px; vertical-align: middle; }
+.ade-sponsored-inline .ade-sponsored-why + .ade-sponsored-hide { margin-left: 2px; }
+
+/* Bottom-left sidebar sponsored card (`SponsoredSidebarCard.tsx`): quiet, compact, native to the sidebar. */
+.ade-sponsored-sidebar-wrap {
+  padding: 6px 8px 4px;
+  flex-shrink: 0;
+}
+.ade-sponsored--sidebar {
+  margin-top: 0;
+  padding: 8px 9px;
+  gap: 3px;
+  border-radius: 9px;
+  font-size: 11.5px;
+}
+.ade-sponsored-sidebar-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 10.5px;
+  color: var(--kit-text-3);
+}
+.ade-sponsored-sidebar-ctrls {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  margin-left: auto;
+  flex: none;
+}
+.ade-sponsored-sidebar-ctrls .ade-sponsored-hide,
+.ade-sponsored-sidebar-ctrls .ade-sponsored-why {
+  margin-left: 0;
+  width: 18px;
+  height: 18px;
+}
+.ade-sponsored-sidebar-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  width: 100%;
+}
+.ade-sponsored-sidebar-body:focus-visible { outline: 2px solid var(--adec-400); outline-offset: 2px; border-radius: 4px; }
+.ade-sponsored-sidebar-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--color-fg);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.ade-sponsored-sidebar-body:hover .ade-sponsored-sidebar-title { text-decoration: underline; text-underline-offset: 2px; }
+.ade-sponsored-sidebar-text {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--kit-text-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.ade-sponsored-sidebar-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-top: 2px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--kit-text-2);
+}
+
+/* Consumer-facing "Why am I seeing this?" modal (`SponsoredWhyModal.tsx`). */
+.ade-sponsored-why-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: color-mix(in srgb, #000 52%, transparent);
+  backdrop-filter: blur(4px);
+}
+.ade-sponsored-why-modal {
+  width: min(460px, 100%);
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 18px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--kit-rule);
+  background: var(--color-bg, var(--kit-surface));
+  color: var(--color-fg);
+  box-shadow: 0 20px 56px color-mix(in srgb, #000 38%, transparent);
+}
+.ade-sponsored-why-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.ade-sponsored-why-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--adec-400) 14%, transparent);
+  color: var(--adec-400);
+}
+.ade-sponsored-why-head-text { min-width: 0; flex: 1; }
+.ade-sponsored-why-kicker {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--adec-400);
+}
+.ade-sponsored-why-title {
+  margin: 2px 0 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--color-fg);
+}
+.ade-sponsored-why-lead {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--kit-text-2);
+}
+.ade-sponsored-why-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--kit-rule);
+  background: color-mix(in srgb, var(--color-fg) 2.5%, transparent);
+}
+.ade-sponsored-why-box-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--kit-text-3);
+}
+.ade-sponsored-why-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+}
+.ade-sponsored-why-row-name { font-weight: 500; color: var(--color-fg); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ade-sponsored-why-row-meta { font-size: 11px; color: var(--kit-text-3); flex: none; }
+.ade-sponsored-why-turnoff {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--kit-rule) 85%, transparent);
+  background: color-mix(in srgb, var(--color-fg) 3.5%, transparent);
+}
+.ade-sponsored-why-turnoff-title { font-size: 12px; font-weight: 600; color: var(--color-fg); }
+.ade-sponsored-why-turnoff-copy { margin: 0; font-size: 11.5px; line-height: 1.48; color: var(--kit-text-2); }
+.ade-sponsored-why-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
+}
+.ade-sponsored-why-btns { display: flex; flex-wrap: wrap; gap: 8px; }

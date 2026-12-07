@@ -47,7 +47,7 @@ async function v3ForSent(env: GravityEnv, userId: string, now: number): Promise<
  */
 async function chatPlace(env: GravityEnv, userId: string, chatId: string, instanceId: string | null): Promise<"here" | "unsaved" | "elsewhere"> {
   const copies = await env.DB.prepare(`
-    select count(*) as total, coalesce(max(parent_chat_id is not null), 0) as child, coalesce(max(? is null or instance_id = ?), 0) as here
+    select count(*) as total, coalesce(max(parent_chat_id is not null and coalesce(spawn_kind, 'subagent') <> 'peer'), 0) as child, coalesce(max(? is null or instance_id = ?), 0) as here
     from cloud_chat_copies where user_id = ? and chat_id = ?
   `).bind(instanceId, instanceId, userId, chatId).first<{ total: number; child: number; here: number }>();
   if (!copies || copies.total === 0) return "unsaved";

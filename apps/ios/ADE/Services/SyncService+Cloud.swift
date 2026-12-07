@@ -634,10 +634,12 @@ struct CloudPhoneAccount: Decodable, Equatable {
   /// screen is today's. Only the phone's own read has it for this phone's
   /// country; a consent answer is followed by a new read.
   var pricing: CloudPricingState?
+  /// Timed, routed, and sidebar sponsored card rules (`CloudSponsoredCardRules`).
+  var sponsoredCards: CloudSponsoredCardRules?
 
   private enum CodingKeys: String, CodingKey {
     case plan, rules, planId, hours, extraHours, disk, computers, recentUse, billing, catalog
-    case earnedHours, freePlan, planCleanup, planCleanupDone, timedWakesCancelled, dueForDeletion, referral, phone, credits, sponsored, freeModels, pricing
+    case earnedHours, freePlan, planCleanup, planCleanupDone, timedWakesCancelled, dueForDeletion, referral, phone, credits, sponsored, freeModels, pricing, sponsoredCards
   }
 
   init(from decoder: Decoder) throws {
@@ -665,6 +667,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
     sponsored = c.lenient(CloudSponsoredState.self, forKey: .sponsored)
     freeModels = c.lenient(CloudFreeModelsState.self, forKey: .freeModels)
     pricing = c.lenient(CloudPricingState.self, forKey: .pricing)
+    sponsoredCards = c.lenient(CloudSponsoredCardRules.self, forKey: .sponsoredCards)
   }
 
   /// The free plan's rules apply now: its holds and its pause at run-out.

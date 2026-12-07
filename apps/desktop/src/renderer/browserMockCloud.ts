@@ -881,13 +881,16 @@ export function applyBrowserMockCloud(ade: any): void {
   // 1 minute here so a running turn's card comes soon. A routed ask answers a card for the lane "pricing-page";
   // only the chats named in `&mockRoutedParents=<chat id>,<chat id>` ask (the server's `parentChats`).
   const cardsParam = param("mockSponsoredCards");
-  if (cardsParam === "timed" || cardsParam === "routed" || cardsParam === "both") {
+  if (cardsParam === "timed" || cardsParam === "routed" || cardsParam === "both" || cardsParam === "sidebar") {
     state = {
       ...state,
       sponsoredCards: {
         activeMinutes: 5,
-        ...(cardsParam !== "routed" ? { timed: { everyMinutes: 1 } } : {}),
-        ...(cardsParam !== "timed" ? { routed: { gapMinutes: 5, parentChats: (param("mockRoutedParents") ?? "").split(",").filter(Boolean) } } : {}),
+        ...(cardsParam !== "routed" && cardsParam !== "sidebar" ? { timed: { everyMinutes: 1 } } : {}),
+        ...(cardsParam !== "timed" ? {
+          routed: { gapMinutes: 5, parentChats: (param("mockRoutedParents") ?? "").split(",").filter(Boolean) },
+          sidebar: { gapMinutes: 5 },
+        } : {}),
       },
     };
   }
@@ -1023,19 +1026,27 @@ export function applyBrowserMockCloud(ade: any): void {
     freeModelsSeen: async () => true,
     sponsoredHide: async () => undefined,
     sponsoredViewed: async () => true,
-    sponsoredAd: async (input?: { instanceId: string | null; phase?: string }) => {
-      await new Promise((resolve) => window.setTimeout(resolve, 600));
-      // A routed card (`mockSponsoredCards`): for the lane "pricing-page", whatever this chat's own answer.
+    sponsoredAd: async (input?: { instanceId: string | null; phase?: string; messages?: Array<{ role: string; content: string }> }) => {
+      await new Promise((resolve) => window.setTimeout(resolve, input?.phase === "prefetch" ? 80 : 300));
       const routed = input?.phase === "routed";
+      const sidebar = input?.phase === "sidebar";
       if (routed && !state.sponsoredCards?.routed) return { ad: null, reason: "off" as const };
+      if (sidebar && !state.sponsoredCards?.sidebar) return { ad: null, reason: "off" as const };
       if (input?.phase === "timed" && !state.sponsoredCards?.timed) return { ad: null, reason: "off" as const };
-      // An ADE Free Models chat (no computer) shows cards on the free-models answer.
-      const consented = routed || (input?.instanceId === null ? state.freeModels?.consent === "granted" : state.sponsored?.consent === "granted");
+      const consented = routed || sidebar || (input?.instanceId === null ? state.freeModels?.consent === "granted" : state.sponsored?.consent === "granted");
       if (!consented) return { ad: null, reason: "consent" as const };
-      const key = routed ? `routed:${Date.now()}` : input?.phase === "timed" ? `timed:${Date.now()}` : undefined;
+      if (sidebar && (!input?.messages || input.messages.length === 0)) {
+        return {
+          ad: null,
+          reason: "needs_text" as const,
+          sidebar: { kind: "computer" as const, instanceId: "i9d1l2e3", laneName: "pricing-page", chatId: "mock-lane-chat", count: 2 },
+        };
+      }
+      const key = sidebar ? `sidebar:${Date.now()}` : routed ? `routed:${Date.now()}` : input?.phase === "timed" ? `timed:${Date.now()}` : undefined;
       return {
         ...(key ? { key } : {}),
         ...(routed ? { routed: { chatId: "mock-lane-chat", instanceId: "i9d1l2e3", laneName: "pricing-page" }, proved: true } : {}),
+        ...(sidebar ? { sidebar: { kind: "computer" as const, instanceId: "i9d1l2e3", laneName: "pricing-page", chatId: "mock-lane-chat", count: 2 }, proved: true } : {}),
         ad: {
           id: "mock-ad-1",
           brand: "Northwind Postgres",

@@ -5162,6 +5162,14 @@ export type CloudSponsoredCardRules = {
    * still has (at most 20, latest first).
    */
   routed?: { gapMinutes: number; parentChats: string[] };
+  /**
+   * Present while background sidebar cards reach the account: one compact card
+   * at the bottom of the left sidebar whenever active background cloud work
+   * (running cloud computers or Cloud iPhone with expiring ad coverage) or
+   * recent unread finished cloud chats owe a card and no card is visible in
+   * the main pane (`phase: "sidebar"`). Shares the account's `gapMinutes`.
+   */
+  sidebar?: { gapMinutes: number };
 };
 export const CLOUD_SPONSORED_FORMATS = ["below_reply", "above_prompt", "inline"] as const satisfies readonly CloudSponsoredFormat[];
 /** The app a card shows in: each surface and format is its own Gravity placement. */
@@ -5363,8 +5371,34 @@ export type CloudSponsoredAdRequest = {
    * `proved` in the answer). `none_owed` when none is. Ask first with no
    * `messages`: `needs_text` says a card is owed, and only then does the
    * chat's text go.
+   * `prefetch`: quiet background pre-fetch when a turn finishes (or when
+   * warming recent unread cloud chats). Fetches and caches the ad in
+   * `cloud_sponsored_turns` without writing any ad-price proof, without
+   * resetting a DAEX Free Models meter, without delivering the notice, and
+   * without marking `shown_by` — so opening the chat draws on frame 1 while
+   * billing and viewability stay strictly gated on actual on-screen display.
+   * With `cacheOnly: true`, reads only an already-stored unshown card without
+   * calling Gravity.
+   *
+   * `sidebar`: account-wide background card for the bottom-left sidebar when
+   * no card is visible in the main pane. Covers active background cloud
+   * computers / Cloud iPhones with expiring ad coverage (writing one window
+   * proof for that target) or recent unread finished cloud chats (writing no
+   * billing proof and never marking those chats' own reply cards shown).
    */
-  phase?: "send" | "timed" | "routed";
+  phase?: "send" | "prefetch" | "timed" | "routed" | "sidebar";
+  /** `prefetch` only: read an already-cached unshown card without calling Gravity. */
+  cacheOnly?: boolean;
+  /**
+   * Reply-end or `prefetch` only: the turn ended early (stopped or failed)
+   * after running at least 2 minutes. The server independently verifies the
+   * 2-minute duration against its own clock before accepting.
+   */
+  stopped?: boolean;
+  /** `sidebar` only: currently open chat/computer/phone to exclude so the sidebar only covers background work. */
+  exceptInstanceId?: string | null;
+  exceptPhoneId?: string | null;
+  exceptChatId?: string | null;
   /** The latest request and reply; at the send, the turn's newest message (after the previous reply, if any). */
   messages: CloudSponsoredMessage[];
   device: CloudSponsoredDevice;
@@ -5477,6 +5511,10 @@ export type CloudSponsoredAdAnswer = {
   retryInMs?: number;
   /** `routed`: the lane whose computer the card is for. */
   routed?: CloudSponsoredRouted;
+  /** `sidebar`: the background cloud work or unread cloud chat(s) this sidebar card covers (also powers the "Why am I seeing this?" modal). */
+  sidebar?: CloudSponsoredSidebarContext;
+  /** True when a `routed` or `sidebar` request delivered the account's one-time starts-on notice. */
+  noticeDelivered?: boolean;
   /**
    * `routed`, once its request went: whether its proof counted for the lane's computer (it keeps that
    * computer at the price with ads), whatever the partner answered. False: no such effect known (the day's
@@ -5491,6 +5529,16 @@ export type CloudSponsoredRouted = {
   chatId: string;
   instanceId: string;
   laneName: string | null;
+};
+export type CloudSponsoredSidebarContext = {
+  kind: "computer" | "phone" | "unread";
+  /** The chat id the card is kept under (used for hide). */
+  chatId: string;
+  instanceId: string | null;
+  phoneId?: string | null;
+  laneName: string | null;
+  /** Total background computers/phones due or unread cloud chats waiting. */
+  count?: number;
 };
 
 /** `POST /cloud/sponsored/index`: an agent on an ADE Cloud computer asks for a service the person needs. */

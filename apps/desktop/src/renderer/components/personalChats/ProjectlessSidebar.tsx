@@ -10,6 +10,7 @@ import type { PersonalChatRow } from "./personalChatMachines";
 import { cn } from "../ui/cn";
 import { ToolLogo } from "../terminals/ToolLogos";
 import { providerChatAccent } from "../chat/chatSurfaceTheme";
+import { SponsoredSidebarCard } from "../chat/sponsored/SponsoredSidebarCard";
 import { providerToolType, relativeTime, sessionRowDetail, sessionRowStatus, sessionTitle } from "./sessionHelpers";
 import type { SessionStatusTone } from "../../../shared/sessionStatusPresentation";
 import { isImeComposing } from "../../lib/imeComposition";
@@ -385,6 +386,7 @@ export function ProjectlessSidebar({
             },
           ]}
         />
+        {!showArchived ? <SponsoredSidebarCard visible /> : null}
         {unreadMachines.length ? (
           <div
             role="status"
