@@ -1030,12 +1030,12 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
     const projectRoot = deps.projectRoot?.trim() || null;
     // Fast short-circuit before spawning `xcrun simctl list devices --json`:
     // when this project has no bound lane devices, no extra devices, and no
-    // marked ADE devices exist in CoreSimulator, there is nothing to reconcile.
-    const initialRows = readAll();
-    const initialExtras = readExtras(null);
-    const markers = projectRoot ? await listAppleDeviceMarkersAsync(root) : [];
-    if (initialRows.length === 0 && initialExtras.length === 0 && markers.length === 0) {
-      return result;
+    // actionable marked ADE devices in CoreSimulator, there is nothing to reconcile.
+    if (readAll().length === 0 && readExtras(null).length === 0) {
+      const initialMarkers = projectRoot ? await listAppleDeviceMarkersAsync(root) : [];
+      if (!initialMarkers.some(({ marker }) => !marker.keptAt)) {
+        return result;
+      }
     }
     let all: Map<string, SimctlListedDevice>;
     try {
@@ -1048,6 +1048,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
       return result;
     }
 
+    const deletedUdids = new Set<string>();
     for (const row of readAll()) {
       if (!all.has(row.udid)) {
         // Deleted outside ADE (Xcode, `simctl delete`). The row is all that is left.
@@ -1077,7 +1078,10 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
             result.errors.push({ udid: row.udid, message: `The device of ended lane ${row.laneId} could not be deleted yet.` });
           } else if (ended) {
             result.released.push({ laneId: row.laneId, udid: row.udid });
-            if (ended.deleted) result.deleted.push({ udid: row.udid, name: row.name, reason: "lane ended" });
+            if (ended.deleted) {
+              deletedUdids.add(row.udid);
+              result.deleted.push({ udid: row.udid, name: row.name, reason: "lane ended" });
+            }
           }
         } catch (error) {
           result.errors.push({ udid: row.udid, message: errorText(error) });
@@ -1110,6 +1114,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
         }
         await deps.releaseDeviceHolds?.(extra.udid).catch(() => undefined);
         await deleteAppleSimulator(extra.udid, { run: deps.run, powerOff: deps.powerOffDevice });
+        deletedUdids.add(extra.udid);
         forgetExtra(extra.laneId, extra.udid);
         result.released.push({ laneId: extra.laneId, udid: extra.udid });
         result.deleted.push({ udid: extra.udid, name: extra.name, reason: "lane ended" });
@@ -1130,11 +1135,18 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
      *   matters; its lane gets a new device on its next ask.
      */
     const nowMs = now().getTime();
-    for (const { udid, marker } of markers) {
+    // Re-read markers after awaiting `simctl`: a user may have detached a
+    // device with `keep: true` (adding `keptAt`) while `simctl` was running.
+    const freshMarkers = projectRoot ? await listAppleDeviceMarkersAsync(root) : [];
+    for (const { udid } of freshMarkers) {
+      if (deletedUdids.has(udid)) continue;
       const listed = all.get(udid);
       if (!listed || heldNow(udid)) continue;
+      // Re-read this marker immediately before acting in case an earlier
+      // iteration's awaited delete let a concurrent `detach({ keep: true })` land.
+      const marker = readAppleDeviceMarker(root, udid);
       // Released and kept by the person: a free simulator, not a leftover.
-      if (marker.keptAt) continue;
+      if (!marker || marker.keptAt) continue;
       const since = Date.parse(marker.detachedAt || marker.createdAt);
       if (Number.isFinite(since) && nowMs - since < APPLE_RELEASED_DEVICE_GRACE_MS) continue;
       // A marker that still names the folder this project moved from is ours:
@@ -1181,10 +1193,11 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
         continue;
       }
       try {
-        // Checked again right before the delete: a re-adopt or an attach in
-        // another process may have bound it while this pass awaited.
-        if (heldNow(udid)) continue;
+        // Checked again right before the delete: a re-adopt, attach, or
+        // `detach({ keep: true })` may have landed while this pass awaited.
+        if (heldNow(udid) || readAppleDeviceMarker(root, udid)?.keptAt) continue;
         await deps.releaseDeviceHolds?.(udid).catch(() => undefined);
+        if (heldNow(udid) || readAppleDeviceMarker(root, udid)?.keptAt) continue;
         await deleteAppleSimulator(udid, { run: deps.run, powerOff: deps.powerOffDevice });
         let reason = marker.detachedAt ? "detached from its lane" : "no live lane holds it";
         if (foreign === "gone") reason = "its project no longer exists";

@@ -33,48 +33,56 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { pathKey } from "../shared/pathCompare";
+import { scanTextLinesAsync } from "./jsonlLineStream";
 
 const MAX_CLEAN_TRANSCRIPT_CACHE_ENTRIES = 512;
-const STREAM_YIELD_LINE_INTERVAL = 1_024;
-const STREAM_YIELD_BUDGET_MS = 8;
+const RACILY_CLEAN_WINDOW_MS = 1_000;
 
 type CleanTranscriptCacheEntry = {
   size: number;
   mtimeMs: number;
   ctimeMs: number;
+  ino: number;
 };
 
 /**
  * Bounded LRU cache of Claude SDK transcripts already verified free of reused
- * assistant `message.id` collisions, keyed by file path and validated against
- * `(size, mtimeMs, ctimeMs)`. Avoids re-reading multi-MB healthy transcripts on
- * every resume/prewarm while immediately invalidating on any append or rewrite.
+ * assistant `message.id` collisions, keyed by normalized path and validated
+ * against `(size, mtimeMs, ctimeMs, ino)`. Skips caching freshly modified files
+ * within `RACILY_CLEAN_WINDOW_MS` to guard against coarse-mtime filesystems.
  */
 const cleanTranscriptCache = new Map<string, CleanTranscriptCacheEntry>();
 
 function isCleanTranscriptCached(filePath: string, stat: fs.Stats): boolean {
-  const cached = cleanTranscriptCache.get(filePath);
+  const key = pathKey(path.resolve(filePath));
+  const cached = cleanTranscriptCache.get(key);
   if (!cached) return false;
   if (
     cached.size !== stat.size
     || cached.mtimeMs !== stat.mtimeMs
     || cached.ctimeMs !== stat.ctimeMs
+    || cached.ino !== stat.ino
   ) {
-    cleanTranscriptCache.delete(filePath);
+    cleanTranscriptCache.delete(key);
     return false;
   }
-  // Refresh LRU order.
-  cleanTranscriptCache.delete(filePath);
-  cleanTranscriptCache.set(filePath, cached);
+  cleanTranscriptCache.delete(key);
+  cleanTranscriptCache.set(key, cached);
   return true;
 }
 
-function rememberCleanTranscript(filePath: string, stat: fs.Stats): void {
-  cleanTranscriptCache.delete(filePath);
-  cleanTranscriptCache.set(filePath, {
+function rememberCleanTranscript(filePath: string, stat: fs.Stats, nowMs = Date.now()): void {
+  if (Math.abs(nowMs - stat.mtimeMs) < RACILY_CLEAN_WINDOW_MS) {
+    return;
+  }
+  const key = pathKey(path.resolve(filePath));
+  cleanTranscriptCache.delete(key);
+  cleanTranscriptCache.set(key, {
     size: stat.size,
     mtimeMs: stat.mtimeMs,
     ctimeMs: stat.ctimeMs,
+    ino: stat.ino,
   });
   if (cleanTranscriptCache.size > MAX_CLEAN_TRANSCRIPT_CACHE_ENTRIES) {
     const oldest = cleanTranscriptCache.keys().next();
@@ -84,10 +92,6 @@ function rememberCleanTranscript(filePath: string, stat: fs.Stats): void {
 
 export function clearClaudeTranscriptRepairCacheForTests(): void {
   cleanTranscriptCache.clear();
-}
-
-function yieldToEventLoop(): Promise<void> {
-  return new Promise((resolve) => setImmediate(resolve));
 }
 
 export interface ClaudeTranscriptRepairResult {
@@ -106,6 +110,43 @@ const NO_OP: ClaudeTranscriptRepairResult = {
 };
 
 const defaultMakeId = (): string => `msg_${randomUUID().replace(/-/g, "")}`;
+
+type ParsedTranscriptMessageLine = {
+  obj: Record<string, unknown>;
+  message: Record<string, unknown>;
+  role: "user" | "assistant";
+  msgId: string | null;
+};
+
+function parseTranscriptMessageLine(rawLine: string): ParsedTranscriptMessageLine | null {
+  if (!rawLine || !rawLine.includes('"role"')) return null;
+  const text = rawLine.trim();
+  if (!text) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null; // non-JSON line — leave untouched
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  const rawMessage = obj.message;
+  if (!rawMessage || typeof rawMessage !== "object" || Array.isArray(rawMessage)) return null;
+  const message = rawMessage as Record<string, unknown>;
+  const role = message.role;
+  // Only user/assistant message entries participate in turn structure.
+  // Metadata lines (attachments, snapshots, queue ops, titles…) are ignored
+  // and must not break or join an assistant run.
+  if (role !== "assistant" && role !== "user") return null;
+
+  return {
+    obj,
+    message,
+    role,
+    msgId: typeof message.id === "string" ? message.id : null,
+  };
+}
 
 /**
  * Pure transform over the raw JSONL lines of a Claude SDK transcript.
@@ -136,33 +177,16 @@ export function repairClaudeTranscriptLines(
   let runReplacementId: string | null = null;
 
   for (let i = 0; i < lines.length; i += 1) {
-    const rawLine = lines[i];
-    if (!rawLine || !rawLine.includes('"role"')) continue;
-    const text = rawLine.trim();
-    if (!text) continue;
+    const parsed = parseTranscriptMessageLine(lines[i] ?? "");
+    if (!parsed) continue;
 
-    let obj: any;
-    try {
-      obj = JSON.parse(text);
-    } catch {
-      continue; // non-JSON line — leave untouched
-    }
-
-    const role: unknown = obj?.message?.role;
-    // Only user/assistant message entries participate in turn structure.
-    // Metadata lines (attachments, snapshots, queue ops, titles…) are ignored
-    // and must not break or join an assistant run.
-    if (role !== "assistant" && role !== "user") continue;
-
-    if (role === "user") {
+    if (parsed.role === "user") {
       insideAssistantRun = false;
       runReplacementId = null;
       continue;
     }
 
-    // role === "assistant"
-    const msgId: string | null = typeof obj.message?.id === "string" ? obj.message.id : null;
-
+    const { obj, message, msgId } = parsed;
     if (!insideAssistantRun) {
       // First entry of a new model response.
       insideAssistantRun = true;
@@ -179,8 +203,8 @@ export function repairClaudeTranscriptLines(
       }
     }
 
-    if (runReplacementId && obj.message && msgId !== runReplacementId) {
-      obj.message.id = runReplacementId;
+    if (runReplacementId && msgId !== runReplacementId) {
+      message.id = runReplacementId;
       out ??= lines.slice();
       out[i] = JSON.stringify(obj);
       changed = true;
@@ -194,49 +218,34 @@ export function repairClaudeTranscriptLines(
   };
 }
 
-/**
- * Best-effort, synchronous repair of a transcript file on disk. Never throws;
- * returns a no-op result on any failure. Only writes when the content actually
- * changes, and keeps a one-time `<file>.corrupt.bak` snapshot of the first
- * corrupted state for forensics. Writes atomically via a temp file + rename.
- */
-export function repairClaudeTranscriptFileSync(
-  filePath: string,
-  makeId: () => string = defaultMakeId,
-): ClaudeTranscriptRepairResult {
-  try {
-    if (!filePath || !fs.existsSync(filePath)) return NO_OP;
-    const raw = fs.readFileSync(filePath, "utf8");
-    // Symmetric split/join preserves the exact line count and trailing newline.
-    const { changed, lines, result } = repairClaudeTranscriptLines(raw.split("\n"), makeId);
-    if (!changed) return NO_OP;
+type ClaudeTranscriptTargets = {
+  id: string;
+  projectsDir: string;
+  directPath: string | null;
+};
 
-    const backup = `${filePath}.corrupt.bak`;
-    if (!fs.existsSync(backup)) {
-      try {
-        fs.copyFileSync(filePath, backup);
-      } catch {
-        /* backup is best-effort */
-      }
-    }
+function resolveClaudeTranscriptTargets(
+  sessionId: string | null | undefined,
+  cwd: string | null | undefined,
+  configHome?: string | null,
+): ClaudeTranscriptTargets | null {
+  const id = typeof sessionId === "string" ? sessionId.trim() : "";
+  if (!id) return null;
+  // Session ids are UUID-like. Reject anything else so a malformed id can never
+  // be interpolated into a path (e.g. "../") and target an unrelated file.
+  if (!/^[A-Za-z0-9_-]+$/.test(id)) return null;
 
-    const tmp = `${filePath}.repair-${process.pid}-${randomUUID()}.tmp`;
-    try {
-      fs.writeFileSync(tmp, lines.join("\n"), "utf8");
-      fs.renameSync(tmp, filePath);
-    } catch (writeError) {
-      // Don't leave a half-written temp file behind on failure.
-      try {
-        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-      } catch {
-        /* ignore */
-      }
-      throw writeError;
-    }
-    return result;
-  } catch {
-    return NO_OP;
-  }
+  // A chat on another Claude account resumes from that account's config home,
+  // not this process's, so the caller names it.
+  const configDir = configHome?.trim()
+    || (process.env.CLAUDE_CONFIG_DIR?.trim().length
+      ? process.env.CLAUDE_CONFIG_DIR.trim()
+      : path.join(os.homedir(), ".claude"));
+  const projectsDir = path.join(configDir, "projects");
+  const directPath = cwd && cwd.trim().length
+    ? path.join(projectsDir, cwd.replace(/[^a-zA-Z0-9]/g, "-"), `${id}.jsonl`)
+    : null;
+  return { id, projectsDir, directPath };
 }
 
 /**
@@ -253,29 +262,13 @@ export function resolveClaudeSdkTranscriptPath(
   cwd: string | null | undefined,
   configHome?: string | null,
 ): string | null {
-  const id = typeof sessionId === "string" ? sessionId.trim() : "";
-  if (!id) return null;
-  // Session ids are UUID-like. Reject anything else so a malformed id can never
-  // be interpolated into a path (e.g. "../") and target an unrelated file.
-  if (!/^[A-Za-z0-9_-]+$/.test(id)) return null;
-
-  // A chat on another Claude account resumes from that account's config home,
-  // not this process's, so the caller names it.
-  const configDir = configHome?.trim()
-    || (process.env.CLAUDE_CONFIG_DIR?.trim().length
-      ? process.env.CLAUDE_CONFIG_DIR.trim()
-      : path.join(os.homedir(), ".claude"));
-  const projectsDir = path.join(configDir, "projects");
-
-  if (cwd && cwd.trim().length) {
-    const slug = cwd.replace(/[^a-zA-Z0-9]/g, "-");
-    const direct = path.join(projectsDir, slug, `${id}.jsonl`);
-    if (fs.existsSync(direct)) return direct;
-  }
+  const targets = resolveClaudeTranscriptTargets(sessionId, cwd, configHome);
+  if (!targets) return null;
+  if (targets.directPath && fs.existsSync(targets.directPath)) return targets.directPath;
 
   try {
-    for (const entry of fs.readdirSync(projectsDir)) {
-      const candidate = path.join(projectsDir, entry, `${id}.jsonl`);
+    for (const entry of fs.readdirSync(targets.projectsDir)) {
+      const candidate = path.join(targets.projectsDir, entry, `${targets.id}.jsonl`);
       if (fs.existsSync(candidate)) return candidate;
     }
   } catch {
@@ -284,51 +277,28 @@ export function resolveClaudeSdkTranscriptPath(
   return null;
 }
 
-/** Resolve + repair a resume target. Best-effort; never throws. */
-export function repairClaudeResumeTranscript(
-  sessionId: string | null | undefined,
-  cwd: string | null | undefined,
-  configHome?: string | null,
-  makeId: () => string = defaultMakeId,
-): ClaudeTranscriptRepairResult {
-  const filePath = resolveClaudeSdkTranscriptPath(sessionId, cwd, configHome);
-  if (!filePath) return NO_OP;
-  return repairClaudeTranscriptFileSync(filePath, makeId);
-}
-
-/**
- * Non-blocking counterpart to `resolveClaudeSdkTranscriptPath`.
- */
+/** Non-blocking counterpart to `resolveClaudeSdkTranscriptPath`. */
 export async function resolveClaudeSdkTranscriptPathAsync(
   sessionId: string | null | undefined,
   cwd: string | null | undefined,
   configHome?: string | null,
 ): Promise<string | null> {
-  const id = typeof sessionId === "string" ? sessionId.trim() : "";
-  if (!id) return null;
-  if (!/^[A-Za-z0-9_-]+$/.test(id)) return null;
+  const targets = resolveClaudeTranscriptTargets(sessionId, cwd, configHome);
+  if (!targets) return null;
 
-  const configDir = configHome?.trim()
-    || (process.env.CLAUDE_CONFIG_DIR?.trim().length
-      ? process.env.CLAUDE_CONFIG_DIR.trim()
-      : path.join(os.homedir(), ".claude"));
-  const projectsDir = path.join(configDir, "projects");
-
-  if (cwd && cwd.trim().length) {
-    const slug = cwd.replace(/[^a-zA-Z0-9]/g, "-");
-    const direct = path.join(projectsDir, slug, `${id}.jsonl`);
+  if (targets.directPath) {
     try {
-      await fs.promises.access(direct);
-      return direct;
+      await fs.promises.access(targets.directPath);
+      return targets.directPath;
     } catch {
       // Fall through to projectsDir scan.
     }
   }
 
   try {
-    const entries = await fs.promises.readdir(projectsDir);
+    const entries = await fs.promises.readdir(targets.projectsDir);
     for (const entry of entries) {
-      const candidate = path.join(projectsDir, entry, `${id}.jsonl`);
+      const candidate = path.join(targets.projectsDir, entry, `${targets.id}.jsonl`);
       try {
         await fs.promises.access(candidate);
         return candidate;
@@ -349,74 +319,23 @@ export async function resolveClaudeSdkTranscriptPathAsync(
 async function hasDuplicateAssistantMessageIdAsync(filePath: string): Promise<boolean> {
   const claimedIds = new Set<string>();
   let insideAssistantRun = false;
-  let linesSinceYield = 0;
-  let lastYieldAt = Date.now();
 
-  const inspectLine = (rawLine: string): boolean => {
-    if (!rawLine || !rawLine.includes('"role"')) return false;
-    const text = rawLine.trim();
-    if (!text) return false;
-
-    let obj: any;
-    try {
-      obj = JSON.parse(text);
-    } catch {
-      return false;
-    }
-
-    const role: unknown = obj?.message?.role;
-    if (role !== "assistant" && role !== "user") return false;
-
-    if (role === "user") {
+  return await scanTextLinesAsync(filePath, (rawLine) => {
+    const parsed = parseTranscriptMessageLine(rawLine);
+    if (!parsed) return false;
+    if (parsed.role === "user") {
       insideAssistantRun = false;
       return false;
     }
-
-    const msgId: string | null = typeof obj.message?.id === "string" ? obj.message.id : null;
     if (!insideAssistantRun) {
       insideAssistantRun = true;
-      if (msgId && claimedIds.has(msgId)) {
+      if (parsed.msgId && claimedIds.has(parsed.msgId)) {
         return true;
       }
-      if (msgId) claimedIds.add(msgId);
+      if (parsed.msgId) claimedIds.add(parsed.msgId);
     }
     return false;
-  };
-
-  const stream = fs.createReadStream(filePath, { encoding: "utf8", highWaterMark: 64 * 1024 });
-  let carry = "";
-  try {
-    for await (const chunk of stream) {
-      const data = carry + (typeof chunk === "string" ? chunk : chunk.toString("utf8"));
-      let start = 0;
-      let newlineIndex = data.indexOf("\n", start);
-      while (newlineIndex !== -1) {
-        const lineEnd = newlineIndex > start && data.charCodeAt(newlineIndex - 1) === 13
-          ? newlineIndex - 1
-          : newlineIndex;
-        if (inspectLine(data.slice(start, lineEnd))) return true;
-        start = newlineIndex + 1;
-        linesSinceYield += 1;
-        if (linesSinceYield >= STREAM_YIELD_LINE_INTERVAL) {
-          linesSinceYield = 0;
-          const now = Date.now();
-          if (now - lastYieldAt >= STREAM_YIELD_BUDGET_MS) {
-            await yieldToEventLoop();
-            lastYieldAt = Date.now();
-          }
-        }
-        newlineIndex = data.indexOf("\n", start);
-      }
-      carry = data.slice(start);
-    }
-    if (carry.length > 0) {
-      const finalLine = carry.endsWith("\r") ? carry.slice(0, -1) : carry;
-      if (inspectLine(finalLine)) return true;
-    }
-    return false;
-  } finally {
-    stream.destroy();
-  }
+  });
 }
 
 /**

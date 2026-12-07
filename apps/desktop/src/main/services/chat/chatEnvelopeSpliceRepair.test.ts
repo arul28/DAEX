@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   hasSplicedEnvelopeRunAsync,
   repairSplicedEnvelopeFileAsync,
-  repairSplicedEnvelopeFileSync,
   repairSplicedEnvelopeLines,
 } from "./chatEnvelopeSpliceRepair";
 
@@ -205,7 +204,7 @@ describe("repairSplicedEnvelopeLines", () => {
   });
 });
 
-describe("repairSplicedEnvelopeFileSync", () => {
+describe("repairSplicedEnvelopeFileAsync", () => {
   let directory: string;
 
   beforeEach(() => {
@@ -216,12 +215,12 @@ describe("repairSplicedEnvelopeFileSync", () => {
     fs.rmSync(directory, { recursive: true, force: true });
   });
 
-  it("atomically rewrites and keeps the original one-time backup", () => {
+  it("atomically rewrites and keeps the original one-time backup", async () => {
     const filePath = path.join(directory, "chat.jsonl");
     const original = `${splicedRun().join("\n")}\n`;
     fs.writeFileSync(filePath, original, "utf8");
 
-    expect(repairSplicedEnvelopeFileSync(filePath, [assistantMessage("msg-stable", "Hello from the SDK")]))
+    expect(await repairSplicedEnvelopeFileAsync(filePath, [assistantMessage("msg-stable", "Hello from the SDK")]))
       .toEqual({ changed: true, repairedTurns: 1 });
     expect(fs.readFileSync(`${filePath}.splice.bak`, "utf8")).toBe(original);
     expect(fs.readFileSync(filePath, "utf8").endsWith("\n")).toBe(true);
@@ -229,23 +228,23 @@ describe("repairSplicedEnvelopeFileSync", () => {
 
     const firstBackup = fs.readFileSync(`${filePath}.splice.bak`, "utf8");
     fs.writeFileSync(filePath, original.replaceAll("wire-", "again-"), "utf8");
-    expect(repairSplicedEnvelopeFileSync(filePath, [])).toEqual({ changed: true, repairedTurns: 1 });
+    expect(await repairSplicedEnvelopeFileAsync(filePath, [])).toEqual({ changed: true, repairedTurns: 1 });
     expect(fs.readFileSync(`${filePath}.splice.bak`, "utf8")).toBe(firstBackup);
   });
 
-  it("skips a file larger than 64 MB", () => {
+  it("skips a file larger than 64 MB", async () => {
     const filePath = path.join(directory, "oversize.jsonl");
     fs.writeFileSync(filePath, "", "utf8");
     fs.truncateSync(filePath, 64 * 1024 * 1024 + 1);
     const skips: string[] = [];
-    expect(repairSplicedEnvelopeFileSync(filePath, [], { onSkip: (reason) => skips.push(reason) }))
+    expect(await repairSplicedEnvelopeFileAsync(filePath, [], { onSkip: (reason) => skips.push(reason) }))
       .toEqual({ changed: false, repairedTurns: 0 });
     expect(skips).toEqual(["oversize"]);
     expect(fs.existsSync(`${filePath}.splice.bak`)).toBe(false);
   });
 
-  it("returns a no-op for a missing file", () => {
-    expect(repairSplicedEnvelopeFileSync(path.join(directory, "missing.jsonl"), []))
+  it("returns a no-op for a missing file", async () => {
+    expect(await repairSplicedEnvelopeFileAsync(path.join(directory, "missing.jsonl"), []))
       .toEqual({ changed: false, repairedTurns: 0 });
   });
 

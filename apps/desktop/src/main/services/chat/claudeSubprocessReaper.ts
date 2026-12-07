@@ -33,7 +33,7 @@ async function readLiveCommandLinesAsync(dir: string, platform: NodeJS.Platform)
     execFile(
       "ps",
       ["-axww", "-o", "args="],
-      { encoding: "utf8", timeout: 3_000, maxBuffer: 32 * 1024 * 1024 },
+      { encoding: "utf8", timeout: 3_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true },
       (error, stdout) => {
         resolve(!error && typeof stdout === "string" ? stdout : null);
       },
@@ -41,14 +41,19 @@ async function readLiveCommandLinesAsync(dir: string, platform: NodeJS.Platform)
   });
 }
 
-function scheduleStaleClaudeMcpConfigPrune(platform: NodeJS.Platform): void {
+function scheduleStaleClaudeMcpConfigPrune(
+  platform: NodeJS.Platform,
+  logger: Pick<Logger, "debug" | "warn">,
+): void {
   const dir = claudeMcpConfigDir();
   const timer = setImmediate(() => {
     void (async () => {
       const liveCommandLines = await readLiveCommandLinesAsync(dir, platform);
       await pruneStaleClaudeMcpConfigFilesAsync(dir, CLAUDE_MCP_CONFIG_MAX_AGE_MS, liveCommandLines);
-    })().catch(() => {
-      // Best-effort startup cleanup; never surface as an unhandled rejection.
+    })().catch((error) => {
+      logger.warn("agent_chat.claude_mcp_config_prune_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
     });
   });
   timer.unref?.();
@@ -278,7 +283,7 @@ export function createClaudeSubprocessReaper(args: {
   const platform = args.platform ?? process.platform;
   const isWindows = platform === "win32";
   const killGraceMs = args.killGraceMs ?? 5_000;
-  scheduleStaleClaudeMcpConfigPrune(platform);
+  scheduleStaleClaudeMcpConfigPrune(platform, logger);
   const spawnProcess = args.spawnProcess ?? spawn;
   const setTimer = args.setTimer ?? setTimeout;
   const clearTimer = args.clearTimer ?? clearTimeout;

@@ -343,6 +343,7 @@ export function createLaneDeviceMaintenance(deps: LaneDeviceMaintenanceDeps) {
   let stopped = false;
   let refreshInFlight: Promise<void> | null = null;
   let refreshQueued = false;
+  let refreshGeneration = 0;
   let cleanupRunning: Promise<AppleDeviceCleanupResult> | null = null;
 
   const activityFile = (udid: string) => path.join(root(), udid, APPLE_DEVICE_ACTIVITY_FILE);
@@ -563,6 +564,9 @@ export function createLaneDeviceMaintenance(deps: LaneDeviceMaintenanceDeps) {
     const projectRoot = deps.projectRoot?.trim();
     if (!projectRoot) return false;
     const markers = await listAppleDeviceMarkersAsync(root());
+    // Re-check bound rows after the async marker scan so a device added while
+    // scanning never evaluates to false.
+    if (deps.laneDevices.list().length > 0) return true;
     return markers.some(({ marker }) => (
       !marker.keptAt
       && (appleMarkerIsProject(marker, projectRoot) || appleMarkerMovedToProject(marker, projectRoot))
@@ -601,6 +605,7 @@ export function createLaneDeviceMaintenance(deps: LaneDeviceMaintenanceDeps) {
    */
   const refresh = (): void => {
     if (!started || stopped) return;
+    const generation = ++refreshGeneration;
     // Fast synchronous path: if this project holds any bound lane or extra
     // device row, arm immediately without touching CoreSimulator on disk.
     try {
@@ -621,7 +626,9 @@ export function createLaneDeviceMaintenance(deps: LaneDeviceMaintenanceDeps) {
     refreshInFlight = (async () => {
       try {
         const want = await wantedAsync();
-        applyArmed(want);
+        if (generation === refreshGeneration) {
+          applyArmed(want);
+        }
       } catch (error) {
         deps.logger.warn("apple.lane_device_maintenance_check_failed", {
           error: error instanceof Error ? error.message : String(error),
@@ -644,6 +651,7 @@ export function createLaneDeviceMaintenance(deps: LaneDeviceMaintenanceDeps) {
 
   const stop = (): void => {
     stopped = true;
+    refreshGeneration += 1;
     refreshQueued = false;
     stopTimers?.();
     stopTimers = null;

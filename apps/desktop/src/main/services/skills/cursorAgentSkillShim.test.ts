@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { symlinksSupported } from "../../../test/symlinks";
 import { cursorSdkSettingSources } from "../chat/cursorSdkPolicy";
 import {
@@ -290,26 +290,48 @@ describe("resolveCursorAgentSkillDirs", () => {
     expect(decision.reason).not.toBe("no_existing_roots");
   });
 
-  it("async path materializes, hits stat-signature cache for aged files, and refreshes on change", async () => {
+  it("async path materializes, skips reading cached aged skill files, refreshes on change, and serializes concurrent builds", async () => {
     clearCursorAgentSkillShimCacheForTests();
     const skillFile = path.join(bundled, "ade-browser", "SKILL.md");
     const past = new Date(Date.now() - 10_000);
     fs.utimesSync(skillFile, past, past);
 
-    const first = await resolveCursorAgentSkillDirsAsync({
-      personalSession: false,
-      settingSources: NORMAL_SOURCES,
-      skillRoots: [bundled],
-      shimRoot,
-    });
-    expect(first).toMatchObject({ delivered: true, dirs: [shimRoot], skillCount: 1, refreshed: true });
+    const readSpy = vi.spyOn(fs.promises, "readFile");
+    try {
+      const [first, concurrent] = await Promise.all([
+        resolveCursorAgentSkillDirsAsync({
+          personalSession: false,
+          settingSources: NORMAL_SOURCES,
+          skillRoots: [bundled],
+          shimRoot,
+        }),
+        resolveCursorAgentSkillDirsAsync({
+          personalSession: false,
+          settingSources: NORMAL_SOURCES,
+          skillRoots: [bundled],
+          shimRoot,
+        }),
+      ]);
+      expect(first.delivered).toBe(true);
+      expect(concurrent.delivered).toBe(true);
+      // Serialized per shimRoot: exactly one rebuilds and the second sees the matching stamp.
+      expect([first.refreshed, concurrent.refreshed].sort()).toEqual([false, true]);
 
-    const second = await prepareCursorAgentSkillShimAsync({ skillRoots: [bundled], shimRoot });
-    expect(second).toMatchObject({ ok: true, refreshed: false });
+      readSpy.mockClear();
+      const second = await prepareCursorAgentSkillShimAsync({ skillRoots: [bundled], shimRoot });
+      expect(second).toMatchObject({ ok: true, refreshed: false });
+      const skillReadsOnWarmHit = readSpy.mock.calls.filter(([filePath]) => String(filePath) === skillFile);
+      expect(skillReadsOnWarmHit).toHaveLength(0);
 
-    fs.writeFileSync(skillFile, "v2\n");
-    const third = await prepareCursorAgentSkillShimAsync({ skillRoots: [bundled], shimRoot });
-    expect(third).toMatchObject({ ok: true, refreshed: true });
-    expect(fs.readFileSync(path.join(cursorAgentSkillShimSkillsDir(shimRoot), "ade-browser", "SKILL.md"), "utf8")).toBe("v2\n");
+      fs.writeFileSync(skillFile, "v2\n");
+      readSpy.mockClear();
+      const third = await prepareCursorAgentSkillShimAsync({ skillRoots: [bundled], shimRoot });
+      expect(third).toMatchObject({ ok: true, refreshed: true });
+      const skillReadsAfterEdit = readSpy.mock.calls.filter(([filePath]) => String(filePath) === skillFile);
+      expect(skillReadsAfterEdit.length).toBeGreaterThanOrEqual(1);
+      expect(fs.readFileSync(path.join(cursorAgentSkillShimSkillsDir(shimRoot), "ade-browser", "SKILL.md"), "utf8")).toBe("v2\n");
+    } finally {
+      readSpy.mockRestore();
+    }
   });
 });

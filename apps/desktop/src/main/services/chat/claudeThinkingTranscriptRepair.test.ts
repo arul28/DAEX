@@ -1,12 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearClaudeTranscriptRepairCacheForTests,
   isCorruptThinkingTranscriptError,
   repairClaudeTranscriptFileAsync,
-  repairClaudeTranscriptFileSync,
   repairClaudeTranscriptLines,
   resolveClaudeSdkTranscriptPath,
 } from "./claudeThinkingTranscriptRepair";
@@ -146,16 +145,18 @@ describe("repairClaudeTranscriptLines", () => {
   });
 });
 
-describe("repairClaudeTranscriptFileSync", () => {
+describe("repairClaudeTranscriptFileAsync", () => {
   let dir: string;
   beforeEach(() => {
+    clearClaudeTranscriptRepairCacheForTests();
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-repair-"));
   });
   afterEach(() => {
+    vi.restoreAllMocks();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("rewrites a corrupted file, keeps a backup, and no-ops on rerun", () => {
+  it("rewrites a corrupted file, keeps a backup, and no-ops on rerun", async () => {
     const file = path.join(dir, "session.jsonl");
     const corrupt = [
       JSON.stringify({ type: "user", uuid: "u0", message: { role: "user", content: [{ type: "text", text: "go" }] } }),
@@ -166,7 +167,7 @@ describe("repairClaudeTranscriptFileSync", () => {
     ].join("\n");
     fs.writeFileSync(file, corrupt, "utf8");
 
-    const result = repairClaudeTranscriptFileSync(file, makeCounter());
+    const result = await repairClaudeTranscriptFileAsync(file, makeCounter());
     expect(result.repaired).toBe(true);
     expect(fs.existsSync(`${file}.corrupt.bak`)).toBe(true);
     expect(fs.readFileSync(`${file}.corrupt.bak`, "utf8")).toBe(corrupt);
@@ -177,17 +178,16 @@ describe("repairClaudeTranscriptFileSync", () => {
     expect(idOf(lines[3])).not.toBe("msg_DUP");
 
     // Re-running does nothing and does not throw.
-    const second = repairClaudeTranscriptFileSync(file, makeCounter());
+    const second = await repairClaudeTranscriptFileAsync(file, makeCounter());
     expect(second.repaired).toBe(false);
   });
 
-  it("returns a no-op result for a missing file", () => {
-    const result = repairClaudeTranscriptFileSync(path.join(dir, "nope.jsonl"));
+  it("returns a no-op result for a missing file", async () => {
+    const result = await repairClaudeTranscriptFileAsync(path.join(dir, "nope.jsonl"));
     expect(result.repaired).toBe(false);
   });
 
-  it("streams async repair, caches clean files by stat, and invalidates on subsequent corruption", async () => {
-    clearClaudeTranscriptRepairCacheForTests();
+  it("skips re-reading aged clean transcripts from the stat cache and invalidates on subsequent corruption", async () => {
     const file = path.join(dir, "async-session.jsonl");
     const healthy = [
       JSON.stringify({ type: "user", uuid: "u0", message: { role: "user", content: [{ type: "text", text: "go" }] } }),
@@ -195,10 +195,17 @@ describe("repairClaudeTranscriptFileSync", () => {
       "",
     ].join("\n");
     fs.writeFileSync(file, healthy, "utf8");
+    const past = new Date(Date.now() - 10_000);
+    fs.utimesSync(file, past, past);
+
+    const readStreamSpy = vi.spyOn(fs, "createReadStream");
 
     expect((await repairClaudeTranscriptFileAsync(file, makeCounter())).repaired).toBe(false);
-    // Warm cache hit on unchanged file
+    expect(readStreamSpy).toHaveBeenCalledTimes(1);
+
+    // Warm cache hit on unchanged aged file must skip streaming altogether.
     expect((await repairClaudeTranscriptFileAsync(file, makeCounter())).repaired).toBe(false);
+    expect(readStreamSpy).toHaveBeenCalledTimes(1);
 
     // Append a corrupt duplicate-id response — size/mtime changes, so cache must invalidate and repair.
     const corrupt = [
@@ -210,6 +217,7 @@ describe("repairClaudeTranscriptFileSync", () => {
     fs.writeFileSync(file, corrupt, "utf8");
 
     const repaired = await repairClaudeTranscriptFileAsync(file, makeCounter());
+    expect(readStreamSpy).toHaveBeenCalledTimes(2);
     expect(repaired.repaired).toBe(true);
     expect(repaired.responsesRekeyed).toBe(1);
     expect(fs.existsSync(`${file}.corrupt.bak`)).toBe(true);

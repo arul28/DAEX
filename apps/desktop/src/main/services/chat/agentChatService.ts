@@ -7879,6 +7879,39 @@ function flushQueuedTranscriptWrite(
 }
 
 /**
+ * Serialize a whole-file transcript operation (such as splice repair) on the
+ * same per-file chain as `flushQueuedTranscriptWrite` so concurrent appends
+ * wait for the atomic read-and-replace to finish instead of being overwritten.
+ */
+async function runWithTranscriptFileLock<T>(
+  filePath: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const normalizedPath = normalizeTranscriptWritePath(filePath);
+  await flushQueuedTranscriptWrite(normalizedPath);
+  const prior = transcriptWriteFlushInFlight.get(normalizedPath) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prior.catch(() => {}).then(() => gate);
+  transcriptWriteFlushInFlight.set(normalizedPath, chained);
+  const clearInFlight = () => {
+    if (transcriptWriteFlushInFlight.get(normalizedPath) === chained) {
+      transcriptWriteFlushInFlight.delete(normalizedPath);
+    }
+  };
+  void chained.then(clearInFlight, clearInFlight);
+  try {
+    await prior.catch(() => {});
+    return await operation();
+  } finally {
+    checkedTranscriptTails.delete(normalizedPath);
+    release();
+  }
+}
+
+/**
  * Await every queued and in-flight transcript append. This is the real
  * completion signal for transcript persistence: it clears the debounce timers
  * that `queueTranscriptWrite` set and waits for the underlying `fs.appendFile`
@@ -57179,20 +57212,25 @@ export function createAgentChatService(args: {
     envelopeSpliceRepairAttemptedSessionIds.add(sessionId);
 
     const transcriptPaths = sessionTranscriptPaths(managed);
+    const logSpliceSkip = (
+      transcriptPath: string,
+      reason: "oversize" | "read_failed" | "write_failed",
+      detail?: unknown,
+    ): void => {
+      logger.debug("agent_chat.envelope_splice_repair_skipped", {
+        sessionId,
+        sdkSessionId,
+        transcriptPath,
+        reason,
+        ...(reason === "oversize" && typeof detail === "number" ? { fileBytes: detail } : {}),
+      });
+    };
     const splicedPaths: string[] = [];
     let hadScanSkip = false;
     for (const transcriptPath of transcriptPaths) {
       await flushQueuedTranscriptWrite(transcriptPath);
       const scan = await hasSplicedEnvelopeRunAsync(transcriptPath, {
-        onSkip: (reason, detail) => {
-          logger.debug("agent_chat.envelope_splice_repair_skipped", {
-            sessionId,
-            sdkSessionId,
-            transcriptPath,
-            reason,
-            ...(reason === "oversize" && typeof detail === "number" ? { fileBytes: detail } : {}),
-          });
-        },
+        onSkip: (reason, detail) => logSpliceSkip(transcriptPath, reason, detail),
       });
       if (scan.skipped) hadScanSkip = true;
       if (scan.detected) splicedPaths.push(transcriptPath);
@@ -57230,19 +57268,14 @@ export function createAgentChatService(args: {
     let filesChanged = 0;
     let hadRepairSkip = false;
     for (const transcriptPath of splicedPaths) {
-      await flushQueuedTranscriptWrite(transcriptPath);
-      const result = await repairSplicedEnvelopeFileAsync(transcriptPath, sdkMessages, {
-        onSkip: (reason, detail) => {
-          hadRepairSkip = true;
-          logger.debug("agent_chat.envelope_splice_repair_skipped", {
-            sessionId,
-            sdkSessionId,
-            transcriptPath,
-            reason,
-            ...(reason === "oversize" && typeof detail === "number" ? { fileBytes: detail } : {}),
-          });
-        },
-      });
+      const result = await runWithTranscriptFileLock(transcriptPath, () =>
+        repairSplicedEnvelopeFileAsync(transcriptPath, sdkMessages, {
+          onSkip: (reason, detail) => {
+            hadRepairSkip = true;
+            logSpliceSkip(transcriptPath, reason, detail);
+          },
+        }),
+      );
       if (result.changed) {
         filesChanged += 1;
         // The dedicated and legacy files mirror the same turns. Report the
@@ -70412,6 +70445,7 @@ export function createAgentChatService(args: {
       skillRoots: existingAgentSkillRoots(cursorRuntimeEnv),
       shimRoot: cursorAgentSkillShimRoot({ laneWorktreePath: managed.laneWorktreePath }),
     });
+    throwIfCursorSetupInterrupted();
     logSkillDelivery(managed, {
       mechanism: "cursor-workspace-dirs",
       rootCount: cursorAgentSkills.rootCount,

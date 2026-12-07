@@ -1390,7 +1390,7 @@ describe("automation ingress storage bounds", () => {
 
     let legacyScanQueries = 0;
     const origGet = db.get.bind(db);
-    db.get = ((sql: string, params?: any) => {
+    db.get = ((sql: string, params?: Parameters<typeof db.get>[1]) => {
       if (sql.includes("raw_payload_json is not null")) legacyScanQueries += 1;
       return origGet(sql, params);
     }) as typeof db.get;

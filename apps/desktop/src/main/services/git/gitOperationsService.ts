@@ -183,6 +183,8 @@ async function readRepoSyncConfigInfo(commonDir: string): Promise<RepoSyncConfig
     if (section === "extensions" && key === "worktreeconfig") {
       if (eqIdx < 0 || value === "true" || value === "yes" || value === "on" || value === "1") {
         worktreeConfigEnabled = true;
+      } else if (value === "false" || value === "no" || value === "off" || value === "0") {
+        worktreeConfigEnabled = false;
       }
     } else if (section === "branch" && currentBranch) {
       if (key === "remote" || key === "merge") {
@@ -205,6 +207,40 @@ async function readRepoSyncConfigInfo(commonDir: string): Promise<RepoSyncConfig
   }
 
   return { worktreeConfigEnabled, hasIncludes, branchesWithConfiguredUpstream };
+}
+
+const SYNC_STATUS_CACHE_TTL_MS = 2_000;
+
+function noUpstreamSyncStatus(upstreamRef: string | null): GitUpstreamSyncStatus {
+  return {
+    hasUpstream: false,
+    upstreamState: upstreamRef ? "missing" : "none",
+    upstreamRef,
+    ahead: 0,
+    behind: 0,
+    diverged: false,
+    recommendedAction: "push",
+  };
+}
+
+function trackingSyncStatus(
+  upstreamRef: string,
+  ahead: number,
+  behind: number,
+  recommendedAction?: GitRecommendedAction,
+): GitUpstreamSyncStatus {
+  const diverged = ahead > 0 && behind > 0;
+  const resolvedAction: GitRecommendedAction = recommendedAction
+    ?? (behind > 0 ? "pull" : ahead > 0 ? "push" : "none");
+  return {
+    hasUpstream: true,
+    upstreamState: "tracking",
+    upstreamRef,
+    ahead,
+    behind,
+    diverged,
+    recommendedAction: resolvedAction,
+  };
 }
 
 function parseForEachRefTrackCounts(track: string): { ahead: number; behind: number } | null {
@@ -399,6 +435,7 @@ export function createGitOperationsService({
   }) => void;
 }) {
   const laneReadCache = new Map<string, CachedReadEntry<unknown>>();
+  const laneCacheEpochs = new Map<string, number>();
   const pullTails = new Map<string, Promise<void>>();
 
   async function serializePull<T>(laneId: string, pull: () => Promise<T>): Promise<T> {
@@ -420,6 +457,7 @@ export function createGitOperationsService({
   }
 
   function invalidateLaneReadCache(laneId: string): void {
+    laneCacheEpochs.set(laneId, (laneCacheEpochs.get(laneId) ?? 0) + 1);
     const needle = `:${laneId}:`;
     for (const key of laneReadCache.keys()) {
       if (key.includes(needle)) laneReadCache.delete(key);
@@ -1300,7 +1338,7 @@ export function createGitOperationsService({
     async getSyncStatus(args: GitGetSyncStatusArgs): Promise<GitUpstreamSyncStatus> {
       const laneId = args.laneId.trim();
       const skipRecommendation = args.skipRecommendation === true;
-      return readLaneCached(`sync-status:${laneId}:${skipRecommendation ? "counts" : "default"}`, 2_000, async () => {
+      return readLaneCached(`sync-status:${laneId}:${skipRecommendation ? "counts" : "default"}`, SYNC_STATUS_CACHE_TTL_MS, async () => {
         const lane = laneService.getLaneBaseAndBranch(laneId);
         await assertLaneWorktreeRoot(lane);
         const readConfiguredUpstream = async (): Promise<string | null> => {
@@ -1324,31 +1362,9 @@ export function createGitOperationsService({
           timeoutMs: 10_000
         });
 
-        if (upstreamRes.exitCode !== 0) {
-          const configuredRef = await readConfiguredUpstream();
-          return {
-            hasUpstream: false,
-            upstreamState: configuredRef ? "missing" : "none",
-            upstreamRef: configuredRef,
-            ahead: 0,
-            behind: 0,
-            diverged: false,
-            recommendedAction: "push"
-          };
-        }
-
-        const upstreamRef = upstreamRes.stdout.trim();
+        const upstreamRef = upstreamRes.exitCode === 0 ? upstreamRes.stdout.trim() : "";
         if (!upstreamRef.length) {
-          const configuredRef = await readConfiguredUpstream();
-          return {
-            hasUpstream: false,
-            upstreamState: configuredRef ? "missing" : "none",
-            upstreamRef: configuredRef,
-            ahead: 0,
-            behind: 0,
-            diverged: false,
-            recommendedAction: "push"
-          };
+          return noUpstreamSyncStatus(await readConfiguredUpstream());
         }
 
         const countRes = await runGit(["rev-list", "--left-right", "--count", `${upstreamRef}...HEAD`], {
@@ -1356,15 +1372,7 @@ export function createGitOperationsService({
           timeoutMs: 10_000
         });
         if (countRes.exitCode !== 0) {
-          return {
-            hasUpstream: true,
-            upstreamState: "tracking",
-            upstreamRef,
-            ahead: 0,
-            behind: 0,
-            diverged: false,
-            recommendedAction: "none"
-          };
+          return trackingSyncStatus(upstreamRef, 0, 0, "none");
         }
 
         const parts = countRes.stdout.trim().split(/\s+/).filter(Boolean);
@@ -1373,27 +1381,10 @@ export function createGitOperationsService({
         const normalizedBehind = Number.isFinite(behind) && behind > 0 ? behind : 0;
         const normalizedAhead = Number.isFinite(ahead) && ahead > 0 ? ahead : 0;
         const diverged = normalizedAhead > 0 && normalizedBehind > 0;
-
-        let recommendedAction: GitRecommendedAction = "none";
-        if (normalizedAhead > 0 && normalizedBehind === 0) {
-          recommendedAction = "push";
-        } else if (normalizedBehind > 0 && normalizedAhead === 0) {
-          recommendedAction = "pull";
-        } else if (diverged) {
-          recommendedAction = skipRecommendation
-            ? "pull"
-            : await recommendDivergedAction(lane.worktreePath, upstreamRef);
-        }
-
-        return {
-          hasUpstream: true,
-          upstreamState: "tracking",
-          upstreamRef,
-          ahead: normalizedAhead,
-          behind: normalizedBehind,
-          diverged,
-          recommendedAction
-        };
+        const recommendedAction = diverged && !skipRecommendation
+          ? await recommendDivergedAction(lane.worktreePath, upstreamRef)
+          : undefined;
+        return trackingSyncStatus(upstreamRef, normalizedAhead, normalizedBehind, recommendedAction);
       });
     },
 
@@ -1419,12 +1410,8 @@ export function createGitOperationsService({
         if (cached?.promise) {
           cachedPromises.push(
             cached.promise.then(
-              (value) => {
-                results[laneId] = value;
-              },
-              () => {
-                results[laneId] = null;
-              },
+              (value) => { results[laneId] = value; },
+              () => { results[laneId] = null; },
             ),
           );
         } else if (cached && cached.value !== undefined && cached.expiresAt > now) {
@@ -1435,7 +1422,7 @@ export function createGitOperationsService({
       }
 
       if (uncachedLaneIds.length <= 1) {
-        const settled = await Promise.all([
+        await Promise.all([
           ...cachedPromises,
           ...uncachedLaneIds.map(async (laneId) => {
             try {
@@ -1445,17 +1432,18 @@ export function createGitOperationsService({
             }
           }),
         ]);
-        void settled;
         return Object.fromEntries(laneIds.map((laneId) => [laneId, results[laneId] ?? null]));
       }
 
-      type BatchLaneCandidate = {
-        laneId: string;
-        lane: LaneInfo;
-        branch: string;
-      };
+      type BatchLaneCandidate = { laneId: string; lane: LaneInfo; branch: string; epoch: number };
       const groupsByCommonDir = new Map<string, { commonDir: string; lanes: BatchLaneCandidate[] }>();
       const fallbackLaneIds: string[] = [];
+      const recordSyncStatus = (candidate: BatchLaneCandidate, status: GitUpstreamSyncStatus, expiresAt: number): void => {
+        results[candidate.laneId] = status;
+        if ((laneCacheEpochs.get(candidate.laneId) ?? 0) === candidate.epoch) {
+          laneReadCache.set(cacheKeyFor(candidate.laneId), { value: status, expiresAt });
+        }
+      };
 
       await Promise.all(
         uncachedLaneIds.map(async (laneId) => {
@@ -1466,6 +1454,7 @@ export function createGitOperationsService({
             results[laneId] = null;
             return;
           }
+          const epoch = laneCacheEpochs.get(laneId) ?? 0;
           const head = await readHeadSymbolicRefAndCommonDirViaFs(lane.worktreePath);
           if (head.status !== "ok" || !head.ref.startsWith("refs/heads/")) {
             fallbackLaneIds.push(laneId);
@@ -1478,142 +1467,91 @@ export function createGitOperationsService({
             group = { commonDir: head.commonDir, lanes: [] };
             groupsByCommonDir.set(groupKey, group);
           }
-          group.lanes.push({ laneId, lane, branch });
+          group.lanes.push({ laneId, lane, branch, epoch });
         }),
       );
 
-      await Promise.all(
-        Array.from(groupsByCommonDir.values()).map(async (group) => {
-          if (group.lanes.length <= 1) {
-            for (const item of group.lanes) fallbackLaneIds.push(item.laneId);
-            return;
-          }
-          const configInfo = await readRepoSyncConfigInfo(group.commonDir);
-          if (!configInfo || configInfo.worktreeConfigEnabled) {
-            for (const item of group.lanes) fallbackLaneIds.push(item.laneId);
-            return;
-          }
-          const forEachRes = await runGit(
-            [
-              "for-each-ref",
-              "--format=%(refname:short)%1f%(upstream:short)%1f%(upstream:track)%1f%(upstream:remotename)%1f%(upstream:remoteref)",
-              "refs/heads",
-            ],
-            {
-              cwd: group.lanes[0]!.lane.worktreePath,
-              timeoutMs: 10_000,
-              env: GIT_ENGLISH_MESSAGES_ENV,
-            },
-          );
-          if (forEachRes.exitCode !== 0) {
-            for (const item of group.lanes) fallbackLaneIds.push(item.laneId);
-            return;
-          }
-          const refMap = parseForEachRefUpstreamOutput(forEachRes.stdout);
-          const divergedWork: Array<{
-            candidate: BatchLaneCandidate;
-            upstreamRef: string;
-            ahead: number;
-            behind: number;
-          }> = [];
-          const cacheExpiresAt = Date.now() + 2_000;
+      const resolveRepoGroup = async (group: { commonDir: string; lanes: BatchLaneCandidate[] }): Promise<void> => {
+        if (group.lanes.length <= 1) {
+          for (const item of group.lanes) fallbackLaneIds.push(item.laneId);
+          return;
+        }
+        const configInfo = await readRepoSyncConfigInfo(group.commonDir);
+        if (!configInfo || configInfo.worktreeConfigEnabled || configInfo.hasIncludes) {
+          for (const item of group.lanes) fallbackLaneIds.push(item.laneId);
+          return;
+        }
+        const forEachRes = await runGit(
+          [
+            "for-each-ref",
+            "--format=%(refname:lstrip=2)%1f%(upstream:short)%1f%(upstream:track)%1f%(upstream:remotename)%1f%(upstream:remoteref)",
+            "refs/heads",
+          ],
+          {
+            cwd: group.lanes[0]!.lane.worktreePath,
+            timeoutMs: 10_000,
+            env: GIT_ENGLISH_MESSAGES_ENV,
+          },
+        );
+        if (forEachRes.exitCode !== 0) {
+          for (const item of group.lanes) fallbackLaneIds.push(item.laneId);
+          return;
+        }
+        const refMap = parseForEachRefUpstreamOutput(forEachRes.stdout);
+        const divergedWork: Array<{ candidate: BatchLaneCandidate; upstreamRef: string; ahead: number; behind: number }> = [];
+        const cacheExpiresAt = Date.now() + SYNC_STATUS_CACHE_TTL_MS;
 
-          for (const candidate of group.lanes) {
-            const row = refMap.get(candidate.branch);
-            if (!row) {
-              // Unborn branch or ref not materialized under refs/heads yet.
+        for (const candidate of group.lanes) {
+          const row = refMap.get(candidate.branch);
+          if (!row) {
+            // Unborn branch or ref not materialized under refs/heads yet.
+            fallbackLaneIds.push(candidate.laneId);
+            continue;
+          }
+          if (row.track === "[gone]") {
+            const upstreamRef = configuredUpstreamRef(row.remoteName, row.remoteRef) ?? (row.upstreamShort || null);
+            recordSyncStatus(candidate, noUpstreamSyncStatus(upstreamRef), cacheExpiresAt);
+            continue;
+          }
+          if (!row.upstreamShort) {
+            if (configInfo.branchesWithConfiguredUpstream.has(candidate.branch)) {
               fallbackLaneIds.push(candidate.laneId);
               continue;
             }
-            if (row.track === "[gone]") {
-              const upstreamRef = configuredUpstreamRef(row.remoteName, row.remoteRef) ?? (row.upstreamShort || null);
-              const status: GitUpstreamSyncStatus = {
-                hasUpstream: false,
-                upstreamState: upstreamRef ? "missing" : "none",
-                upstreamRef,
-                ahead: 0,
-                behind: 0,
-                diverged: false,
-                recommendedAction: "push",
-              };
-              results[candidate.laneId] = status;
-              laneReadCache.set(cacheKeyFor(candidate.laneId), { value: status, expiresAt: cacheExpiresAt });
-              continue;
-            }
-            if (!row.upstreamShort) {
-              if (configInfo.hasIncludes || configInfo.branchesWithConfiguredUpstream.has(candidate.branch)) {
-                fallbackLaneIds.push(candidate.laneId);
-                continue;
+            recordSyncStatus(candidate, noUpstreamSyncStatus(null), cacheExpiresAt);
+            continue;
+          }
+          const counts = parseForEachRefTrackCounts(row.track);
+          if (!counts) {
+            fallbackLaneIds.push(candidate.laneId);
+            continue;
+          }
+          if (counts.ahead > 0 && counts.behind > 0 && !skipRecommendation) {
+            divergedWork.push({ candidate, upstreamRef: row.upstreamShort, ahead: counts.ahead, behind: counts.behind });
+            continue;
+          }
+          recordSyncStatus(candidate, trackingSyncStatus(row.upstreamShort, counts.ahead, counts.behind), cacheExpiresAt);
+        }
+
+        if (divergedWork.length > 0) {
+          await Promise.all(
+            divergedWork.map(async ({ candidate, upstreamRef, ahead, behind }) => {
+              try {
+                const recommendedAction = await recommendDivergedAction(candidate.lane.worktreePath, upstreamRef);
+                recordSyncStatus(
+                  candidate,
+                  trackingSyncStatus(upstreamRef, ahead, behind, recommendedAction),
+                  Date.now() + SYNC_STATUS_CACHE_TTL_MS,
+                );
+              } catch {
+                results[candidate.laneId] = null;
               }
-              const status: GitUpstreamSyncStatus = {
-                hasUpstream: false,
-                upstreamState: "none",
-                upstreamRef: null,
-                ahead: 0,
-                behind: 0,
-                diverged: false,
-                recommendedAction: "push",
-              };
-              results[candidate.laneId] = status;
-              laneReadCache.set(cacheKeyFor(candidate.laneId), { value: status, expiresAt: cacheExpiresAt });
-              continue;
-            }
-            const counts = parseForEachRefTrackCounts(row.track);
-            if (!counts) {
-              fallbackLaneIds.push(candidate.laneId);
-              continue;
-            }
-            const { ahead, behind } = counts;
-            const diverged = ahead > 0 && behind > 0;
-            if (diverged && !skipRecommendation) {
-              divergedWork.push({ candidate, upstreamRef: row.upstreamShort, ahead, behind });
-              continue;
-            }
-            const recommendedAction: GitRecommendedAction =
-              ahead > 0 && behind === 0
-                ? "push"
-                : behind > 0 && ahead === 0
-                  ? "pull"
-                  : diverged
-                    ? "pull"
-                    : "none";
-            const status: GitUpstreamSyncStatus = {
-              hasUpstream: true,
-              upstreamState: "tracking",
-              upstreamRef: row.upstreamShort,
-              ahead,
-              behind,
-              diverged,
-              recommendedAction,
-            };
-            results[candidate.laneId] = status;
-            laneReadCache.set(cacheKeyFor(candidate.laneId), { value: status, expiresAt: cacheExpiresAt });
-          }
+            }),
+          );
+        }
+      };
 
-          if (divergedWork.length > 0) {
-            await Promise.all(
-              divergedWork.map(async ({ candidate, upstreamRef, ahead, behind }) => {
-                try {
-                  const recommendedAction = await recommendDivergedAction(candidate.lane.worktreePath, upstreamRef);
-                  const status: GitUpstreamSyncStatus = {
-                    hasUpstream: true,
-                    upstreamState: "tracking",
-                    upstreamRef,
-                    ahead,
-                    behind,
-                    diverged: true,
-                    recommendedAction,
-                  };
-                  results[candidate.laneId] = status;
-                  laneReadCache.set(cacheKeyFor(candidate.laneId), { value: status, expiresAt: Date.now() + 2_000 });
-                } catch {
-                  results[candidate.laneId] = null;
-                }
-              }),
-            );
-          }
-        }),
-      );
+      await Promise.all(Array.from(groupsByCommonDir.values()).map(resolveRepoGroup));
 
       if (fallbackLaneIds.length > 0) {
         const fallbackResults = await settleLaneSyncStatuses(fallbackLaneIds, getOne);

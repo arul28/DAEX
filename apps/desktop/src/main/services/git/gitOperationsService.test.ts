@@ -720,6 +720,34 @@ describe("gitOperationsService.getSyncStatuses batched for-each-ref", () => {
     return { repo, addWorktree };
   }
 
+  function createBatchSyncService(
+    laneMap: Map<string, { baseRef: string; branchRef: string; worktreePath: string; laneType: "primary" | "worktree" }>,
+  ) {
+    return createGitOperationsService({
+      laneService: {
+        getLaneBaseAndBranch: (id: string) => {
+          const lane = laneMap.get(id);
+          if (!lane) throw new Error(`Missing lane ${id}`);
+          return lane;
+        },
+        invalidateListCache: vi.fn(),
+        listBranchOwners: () => [],
+      } as unknown as Parameters<typeof createGitOperationsService>[0]["laneService"],
+      operationService: {
+        start: vi.fn(),
+        finish: vi.fn(),
+        list: vi.fn(),
+        listHeadChanges: vi.fn(),
+      } as unknown as Parameters<typeof createGitOperationsService>[0]["operationService"],
+      logger: {
+        info: vi.fn(),
+        warn: vi.fn(),
+        debug: vi.fn(),
+        error: vi.fn(),
+      } as unknown as Parameters<typeof createGitOperationsService>[0]["logger"],
+    });
+  }
+
   it("resolves all worktree lanes with a single git for-each-ref and falls back only for detached HEAD", async () => {
     const { repo, addWorktree } = makeRepoWithWorktrees();
     const wtAhead = addWorktree("wt-ahead", "ref: refs/heads/feat/ahead");
@@ -757,19 +785,7 @@ describe("gitOperationsService.getSyncStatuses batched for-each-ref", () => {
       return { exitCode: 1, stdout: "", stderr: "" };
     });
 
-    const service = createGitOperationsService({
-      laneService: {
-        getLaneBaseAndBranch: (id: string) => {
-          const lane = laneMap.get(id);
-          if (!lane) throw new Error(`Missing lane ${id}`);
-          return lane;
-        },
-        invalidateListCache: vi.fn(),
-        listBranchOwners: () => [],
-      } as any,
-      operationService: { start: vi.fn(), finish: vi.fn(), list: vi.fn(), listHeadChanges: vi.fn() } as any,
-      logger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() } as any,
-    });
+    const service = createBatchSyncService(laneMap);
 
     const statuses = await service.getSyncStatuses({
       laneIds: ["lane-main", "lane-ahead", "lane-gone", "lane-none", "lane-detached"],
@@ -799,6 +815,7 @@ describe("gitOperationsService.getSyncStatuses batched for-each-ref", () => {
 
     const forEachCalls = mockGit.runGit.mock.calls.filter((call) => (call[0] as string[])[0] === "for-each-ref");
     expect(forEachCalls).toHaveLength(1);
+    expect((forEachCalls[0]![0] as string[])[1]).toContain("%(refname:lstrip=2)");
     const upstreamCalls = mockGit.runGit.mock.calls.filter((call) => (call[0] as string[]).includes("@{upstream}"));
     // Only detached HEAD fell back to per-lane rev-parse @{upstream}.
     expect(upstreamCalls).toHaveLength(1);
@@ -825,15 +842,7 @@ describe("gitOperationsService.getSyncStatuses batched for-each-ref", () => {
       return { exitCode: 1, stdout: "", stderr: "" };
     });
 
-    const service = createGitOperationsService({
-      laneService: {
-        getLaneBaseAndBranch: (id: string) => laneMap.get(id)!,
-        invalidateListCache: vi.fn(),
-        listBranchOwners: () => [],
-      } as any,
-      operationService: { start: vi.fn(), finish: vi.fn(), list: vi.fn(), listHeadChanges: vi.fn() } as any,
-      logger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() } as any,
-    });
+    const service = createBatchSyncService(laneMap);
 
     const statuses = await service.getSyncStatuses({ laneIds: ["lane-main", "lane-1"], skipRecommendation: true });
     expect(statuses["lane-main"]?.ahead).toBe(1);
