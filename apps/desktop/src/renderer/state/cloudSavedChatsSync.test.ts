@@ -249,7 +249,7 @@ describe("the server's answer for a saved chat's computer", () => {
     };
     window.ade = {
       cloud: { savedChats: { list: async () => ({ nextCursor: null, chats: [told("chat-1", 2, null)] }) } },
-      adeCloud: { projectOverview: async () => ({ origin: "repo-key", lanes: [], truncated: false, chats: [], nextChatCursor: null, sessions: [cli], git: [], deletingSoon: [], checkedAt: 2 }) },
+      adeCloud: { projectOverview: async () => ({ origin: "repo-key", lanes: [], truncated: false, chats: [told("chat-1", 2, null)], nextChatCursor: null, sessions: [cli], git: [], deletingSoon: [], checkedAt: 2 }) },
     } as unknown as typeof window.ade;
 
     await refreshCloudSavedChats({ projectKey: "repo-key", isActive: () => true, connections: [] as never });

@@ -250,6 +250,41 @@ async function listAllSavedChats(
   return { chats, nextCursor: cursor };
 }
 
+/**
+ * Reuse the first page of saved chats returned by `GET /cloud/projects/overview`
+ * so the common case (`nextChatCursor == null`) avoids a duplicate `GET /cloud/chats`
+ * request altogether. When more pages exist, paginate from `nextChatCursor` and
+ * deduplicate by `(machineKey, chatId)` keeping the newer copy.
+ */
+async function listSavedChatsFromOverview(
+  bridge: NonNullable<NonNullable<Window["ade"]["cloud"]>["savedChats"]>,
+  context: SavedChatsContext,
+  overview: CloudProjectOverview,
+): Promise<{ chats: CloudSavedChatRow[]; nextCursor: string | null }> {
+  const initialChats = overview.chats as CloudSavedChatRow[];
+  let cursor: string | null = overview.nextChatCursor ?? null;
+  if (!cursor) {
+    return { chats: initialChats, nextCursor: null };
+  }
+  const merged = new Map<string, CloudSavedChatRow>();
+  const recordRow = (row: CloudSavedChatRow): void => {
+    const key = `${row.machineKey.toLowerCase()}\u0000${row.chatId}`;
+    const existing = merged.get(key);
+    if (!existing || row.updatedAt > existing.updatedAt) merged.set(key, row);
+  };
+  for (const row of initialChats) recordRow(row);
+  for (let page = 1; cursor && page < SAVED_CHATS_MAX_PAGES && context.isActive(); page += 1) {
+    const next: { chats: CloudSavedChatRow[]; nextCursor: string | null } | null = await bridge.list({ projectKey: context.projectKey, limit: SAVED_CHATS_PAGE, cursor }).catch((error: unknown) => {
+      console.warn("[cloud] a later saved chats page failed; the list keeps the pages read", error instanceof Error ? error.message : String(error));
+      return null;
+    });
+    if (!next) break;
+    for (const row of next.chats) recordRow(row);
+    cursor = next.nextCursor;
+  }
+  return { chats: [...merged.values()], nextCursor: cursor };
+}
+
 export async function refreshCloudSavedChats(context: SavedChatsContext): Promise<void> {
   const bridge = window.ade?.cloud?.savedChats;
   if (inFlight) {
@@ -264,13 +299,15 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
   // Deletes confirmed after this tick are newer than this read's answer.
   const startTick = deleteTick;
   try {
-    // The project's ADE Cloud lanes from the account, read with the chats:
-    // a lane with no chat, or with no computer, lists from it (null from an
-    // older server or ADE: those lanes then show as before).
-    const [list, overview] = await Promise.all([
-      listAllSavedChats(bridge, context),
-      readProjectOverview(context.projectKey),
-    ]);
+    // Read the project's DAEX Cloud overview first: it already includes the
+    // first page of saved chats alongside lanes, sessions, and Git summaries.
+    // When all chats fit in the overview (`nextChatCursor == null`), reuse them
+    // directly instead of making a second `GET /cloud/chats` round trip.
+    const overview = await readProjectOverview(context.projectKey);
+    if (!context.isActive()) return;
+    const list = overview && Array.isArray(overview.chats)
+      ? await listSavedChatsFromOverview(bridge, context, overview)
+      : await listAllSavedChats(bridge, context);
     if (!list || !context.isActive()) return;
     const store = rootAppStoreApi.getState();
     // Live here: connected, and its rows not dimmed. A connection can stay up

@@ -246,6 +246,7 @@ async function sha256Hex(value: string): Promise<string> {
 async function accountActivityContentState(
   env: AttentionRelayEnv,
   userId: string,
+  nowIso = new Date().toISOString(),
 ): Promise<{
   contentState: Record<string, unknown>;
   /**
@@ -256,19 +257,28 @@ async function accountActivityContentState(
   /** The exact four column counts. A change here pushes, but rate-limited. */
   countsFingerprint: string;
   count: number;
+  /** Earliest future `expires_at` among active rows, so cached evals expire on time. */
+  earliestExpiresAt: string | null;
 }> {
   const rows = await env.DB.prepare(`
-    select payload_json, seen_at, dismissed_at
+    select payload_json, seen_at, dismissed_at, expires_at
     from attention_items
     where user_id = ?
       and dismissed_at is null
       and (expires_at is null or expires_at > ?)
     limit 512
-  `).bind(userId, new Date().toISOString()).all<{
+  `).bind(userId, nowIso).all<{
     payload_json: string;
     seen_at: string | null;
     dismissed_at: string | null;
+    expires_at: string | null;
   }>();
+  let earliestExpiresAt: string | null = null;
+  for (const row of rows.results) {
+    if (row.expires_at && (earliestExpiresAt === null || row.expires_at < earliestExpiresAt)) {
+      earliestExpiresAt = row.expires_at;
+    }
+  }
   const items = rows.results.flatMap((row) => {
     try {
       const item = JSON.parse(row.payload_json) as ParsedAttentionItem;
@@ -370,6 +380,7 @@ async function accountActivityContentState(
     // The activity lives while any agent needs you, works, or waits. Done
     // alone is not a reason to hold the Lock Screen.
     count: columns.needsYou + columns.working + columns.waiting,
+    earliestExpiresAt,
   };
 }
 
@@ -540,20 +551,79 @@ async function releaseAccountLiveActivityStart(
     .run();
 }
 
+type LiveActivityDeviceEvalRow = OwnedAttentionDeviceRow & {
+  device_updated_at: string;
+  live_activity_eval_key: string | null;
+  live_activity_eval_until: string | null;
+  activity_started: number | null;
+  activity_fingerprint: string | null;
+  activity_updated_at: string | null;
+  activity_token: string | null;
+};
+
+type LiveActivityDeviceEvalKeyInput = {
+  generation: string;
+  device_updated_at: string;
+  ownership_epoch: number;
+  push_to_start_token: string | null;
+  activity_started: number | null;
+  activity_fingerprint: string | null;
+  activity_updated_at: string | null;
+  activity_token: string | null;
+  liveActivitiesEnabled: boolean;
+  hideDetails: boolean;
+};
+
+function liveActivityDeviceEvalKey(
+  headRevision: number,
+  device: LiveActivityDeviceEvalKeyInput,
+): string {
+  return [
+    headRevision,
+    device.generation,
+    device.device_updated_at,
+    device.ownership_epoch,
+    device.liveActivitiesEnabled ? 1 : 0,
+    device.hideDetails ? 1 : 0,
+    device.push_to_start_token ?? "",
+    device.activity_started ?? "",
+    device.activity_fingerprint ?? "",
+    device.activity_updated_at ?? "",
+    device.activity_token ?? "",
+  ].join("\u001f");
+}
+
+function earlierIso(left: string | null, right: string | null): string | null {
+  if (!left) return right;
+  if (!right) return left;
+  return left < right ? left : right;
+}
+
+export type LiveActivityPreloaded = {
+  headRevision?: number;
+  preferencesRow?: { payload_json: string; updated_at: string } | null;
+  onHeadRevision?: (revision: number) => void;
+};
+
 export async function deliverAccountLiveActivity(
   env: AttentionRelayEnv,
   userId: string,
+  preloaded?: LiveActivityPreloaded,
 ): Promise<void> {
   const config = apnsConfig(env);
   if (!config) return;
   const activityId = "agent-runs";
-  // Check whether any active iOS Live Activity device is registered before
-  // scanning up to 512 rows of `attention_items` on every 30s machine heartbeat.
-  const [devicesResult, preferencesRow] = await Promise.all([
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  // Read devices, preferences, and head revision in ONE D1 batch so steady-state
+  // 30s presence heartbeats short-circuit with 0 `attention_items` rows read.
+  const statements: D1PreparedStatement[] = [
     env.DB.prepare(`
       select device.device_id, device.apns_token, device.push_to_start_token,
         device.bundle_id, device.aps_environment, device.preferences_json,
-        device.generation, ownership.ownership_epoch,
+        device.generation, device.updated_at as device_updated_at,
+        device.live_activity_eval_key, device.live_activity_eval_until,
+        ownership.ownership_epoch,
         state.started as activity_started,
         state.fingerprint as activity_fingerprint,
         state.updated_at as activity_updated_at,
@@ -572,31 +642,39 @@ export async function deliverAccountLiveActivity(
         and token.device_id = device.device_id
         and token.activity_id = ?
       where device.user_id = ? and device.lease_expires_at > ?
-    `).bind(activityId, activityId, userId, new Date().toISOString()).all<OwnedAttentionDeviceRow & {
-      activity_started: number | null;
-      activity_fingerprint: string | null;
-      activity_updated_at: string | null;
-      activity_token: string | null;
-    }>(),
-    env.DB
-      .prepare("select payload_json from attention_preferences where user_id = ? limit 1")
-      .bind(userId)
-      .first<{ payload_json: string }>(),
-  ]);
-  const devices = devicesResult.results;
+    `).bind(activityId, activityId, userId, nowIso),
+  ];
+  const prefsIdx = preloaded?.preferencesRow === undefined ? statements.length : -1;
+  if (prefsIdx !== -1) {
+    statements.push(
+      env.DB
+        .prepare("select payload_json, updated_at from attention_preferences where user_id = ? limit 1")
+        .bind(userId),
+    );
+  }
+  const revIdx = preloaded?.headRevision === undefined ? statements.length : -1;
+  if (revIdx !== -1) {
+    statements.push(
+      env.DB
+        .prepare("select revision from attention_revisions where user_id = ? limit 1")
+        .bind(userId),
+    );
+  }
+  const batchResults = await env.DB.batch(statements);
+  const devices = (batchResults[0]?.results ?? []) as LiveActivityDeviceEvalRow[];
+  const preferencesRow = prefsIdx !== -1
+    ? ((batchResults[prefsIdx]?.results?.[0] as { payload_json: string; updated_at: string } | undefined) ?? null)
+    : (preloaded?.preferencesRow ?? null);
+  const headRevision = revIdx !== -1
+    ? Number(((batchResults[revIdx]?.results?.[0] as { revision: number } | undefined)?.revision) ?? 0)
+    : (preloaded?.headRevision ?? 0);
+  preloaded?.onHeadRevision?.(headRevision);
   if (devices.length === 0) return;
-  const { contentState, transitionFingerprint, countsFingerprint, count } = await accountActivityContentState(env, userId);
+
   const preferences = readPreferences(preferencesRow?.payload_json);
   const accountPreferences = isRecord(preferences.account) ? preferences.account : {};
-  const nowSeconds = Math.floor(Date.now() / 1_000);
-
-  for (const device of devices) {
-    const ownershipEpoch = Number(device.ownership_epoch);
-    // Account-wide ActivityKit delivery fails closed unless the current
-    // registered device row is still owned by this exact account epoch.
-    if (!Number.isSafeInteger(ownershipEpoch) || ownershipEpoch <= 0) continue;
+  const devicePrefs = devices.map((device) => {
     const override = resolveActivityDevicePreferences(device, preferences);
-    const started = device.activity_started === 1;
     const liveActivitiesEnabled = preferenceBoolean(
       override,
       accountPreferences,
@@ -609,6 +687,66 @@ export async function deliverAccountLiveActivity(
       "hideDetails",
       false,
     );
+    return {
+      device,
+      liveActivitiesEnabled,
+      hideDetails,
+      evalKey: liveActivityDeviceEvalKey(headRevision, {
+        ...device,
+        liveActivitiesEnabled,
+        hideDetails,
+      }),
+    };
+  });
+  // Skip scanning & JSON-parsing up to 512 `attention_items` rows when an
+  // account revision exists (`headRevision > 0`), every active device already
+  // evaluated this exact (revision, device prefs, device state), and neither a
+  // deferred count push nor an item expiry is due.
+  const allDevicesFresh = headRevision > 0 && devicePrefs.every(({ device, evalKey }) => {
+    if (device.activity_started === 0) return false;
+    if (device.live_activity_eval_key !== evalKey) return false;
+    if (device.live_activity_eval_until && device.live_activity_eval_until <= nowIso) return false;
+    return true;
+  });
+  if (allDevicesFresh) return;
+
+  const {
+    contentState,
+    transitionFingerprint,
+    countsFingerprint,
+    count,
+    earliestExpiresAt,
+  } = await accountActivityContentState(env, userId, nowIso);
+  const nowSeconds = Math.floor(nowMs / 1_000);
+  const evalUpdates: Array<{
+    deviceId: string;
+    generation: string;
+    evalKey: string;
+    evalUntil: string | null;
+  }> = [];
+  const queueEvalUpdate = (
+    device: LiveActivityDeviceEvalRow,
+    evalKey: string,
+    evalUntil: string | null,
+  ): void => {
+    if (headRevision <= 0) return;
+    if (device.live_activity_eval_key === evalKey && (device.live_activity_eval_until ?? null) === evalUntil) {
+      return;
+    }
+    evalUpdates.push({
+      deviceId: device.device_id,
+      generation: device.generation,
+      evalKey,
+      evalUntil,
+    });
+  };
+
+  for (const { device, liveActivitiesEnabled, hideDetails, evalKey: currentEvalKey } of devicePrefs) {
+    const ownershipEpoch = Number(device.ownership_epoch);
+    // Account-wide ActivityKit delivery fails closed unless the current
+    // registered device row is still owned by this exact account epoch.
+    if (!Number.isSafeInteger(ownershipEpoch) || ownershipEpoch <= 0) continue;
+    const started = device.activity_started === 1;
     const deviceCount = liveActivitiesEnabled ? count : 0;
     const visibleContentState = liveActivitiesEnabled
       ? hideDetails
@@ -630,16 +768,27 @@ export async function deliverAccountLiveActivity(
     const urgentFingerprint =
       `${transitionFingerprint}:${hideDetails ? "private" : "public"}:owner:${ownershipEpoch}`;
     const deviceFingerprint = `${urgentFingerprint}|${countsFingerprint}`;
-    if (deviceCount === 0 && !started) continue;
-    if (deviceCount > 0 && started && device.activity_fingerprint === deviceFingerprint) continue;
+    if (deviceCount === 0 && !started) {
+      if (device.activity_started !== 0) queueEvalUpdate(device, currentEvalKey, earliestExpiresAt);
+      continue;
+    }
+    if (deviceCount > 0 && started && device.activity_fingerprint === deviceFingerprint) {
+      queueEvalUpdate(device, currentEvalKey, earliestExpiresAt);
+      continue;
+    }
+    const lastActivityUpdatedMs = Date.parse(device.activity_updated_at ?? "");
     if (
       deviceCount > 0
       && started
       && device.activity_fingerprint?.split("|")[0] === urgentFingerprint
-      && Date.now() - Date.parse(device.activity_updated_at ?? "") < LIVE_ACTIVITY_COUNT_REFRESH_MS
+      && nowMs - lastActivityUpdatedMs < LIVE_ACTIVITY_COUNT_REFRESH_MS
     ) {
       // Only the working, waiting or done counts moved, and the last push was
       // recent. The next publish after the window sends the settled numbers.
+      const deferredUntil = Number.isFinite(lastActivityUpdatedMs)
+        ? new Date(lastActivityUpdatedMs + LIVE_ACTIVITY_COUNT_REFRESH_MS).toISOString()
+        : nowIso;
+      queueEvalUpdate(device, currentEvalKey, earlierIso(earliestExpiresAt, deferredUntil));
       continue;
     }
 
@@ -676,6 +825,20 @@ export async function deliverAccountLiveActivity(
             device.generation,
           )
           .run();
+        queueEvalUpdate(
+          device,
+          liveActivityDeviceEvalKey(headRevision, {
+            ...device,
+            liveActivitiesEnabled,
+            hideDetails,
+            activity_started: null,
+            activity_fingerprint: null,
+            activity_updated_at: null,
+          }),
+          earliestExpiresAt,
+        );
+      } else if (device.activity_started !== 0) {
+        queueEvalUpdate(device, currentEvalKey, earliestExpiresAt);
       }
       continue;
     }
@@ -775,7 +938,21 @@ export async function deliverAccountLiveActivity(
             device.generation,
           ),
         ]);
+        queueEvalUpdate(
+          device,
+          liveActivityDeviceEvalKey(headRevision, {
+            ...device,
+            liveActivitiesEnabled,
+            hideDetails,
+            activity_started: null,
+            activity_fingerprint: null,
+            activity_updated_at: null,
+            activity_token: null,
+          }),
+          earliestExpiresAt,
+        );
       } else if (event === "start" && startClaim) {
+        const stateUpdatedAt = new Date().toISOString();
         await env.DB
           .prepare(`
             update attention_activity_state
@@ -790,7 +967,7 @@ export async function deliverAccountLiveActivity(
           `)
           .bind(
             deviceFingerprint,
-            new Date().toISOString(),
+            stateUpdatedAt,
             userId,
             device.device_id,
             activityId,
@@ -800,7 +977,20 @@ export async function deliverAccountLiveActivity(
             device.generation,
           )
           .run();
+        queueEvalUpdate(
+          device,
+          liveActivityDeviceEvalKey(headRevision, {
+            ...device,
+            liveActivitiesEnabled,
+            hideDetails,
+            activity_started: 1,
+            activity_fingerprint: deviceFingerprint,
+            activity_updated_at: stateUpdatedAt,
+          }),
+          earliestExpiresAt,
+        );
       } else {
+        const stateUpdatedAt = new Date().toISOString();
         await env.DB.prepare(`
           insert into attention_activity_state(
             user_id, device_id, activity_id, started, fingerprint, updated_at
@@ -820,11 +1010,23 @@ export async function deliverAccountLiveActivity(
           device.device_id,
           activityId,
           deviceFingerprint,
-          new Date().toISOString(),
+          stateUpdatedAt,
           userId,
           device.device_id,
           device.generation,
         ).run();
+        queueEvalUpdate(
+          device,
+          liveActivityDeviceEvalKey(headRevision, {
+            ...device,
+            liveActivitiesEnabled,
+            hideDetails,
+            activity_started: 1,
+            activity_fingerprint: deviceFingerprint,
+            activity_updated_at: stateUpdatedAt,
+          }),
+          earliestExpiresAt,
+        );
       }
     } else {
       if (startClaim) {
@@ -883,6 +1085,18 @@ export async function deliverAccountLiveActivity(
         ]);
       }
     }
+  }
+  if (evalUpdates.length > 0) {
+    await env.DB.batch(
+      evalUpdates.map((entry) =>
+        env.DB
+          .prepare(`
+            update attention_devices
+            set live_activity_eval_key = ?, live_activity_eval_until = ?
+            where user_id = ? and device_id = ? and generation = ?
+          `)
+          .bind(entry.evalKey, entry.evalUntil, userId, entry.deviceId, entry.generation)),
+    );
   }
 }
 

@@ -1,9 +1,9 @@
 import { adsOnHere, countStoredFirstProof, firstMessageRoom, freeSmallWayOut, messageTurnIds, nextProofDayAt, noRoomOf, noteActivityReport, noteOutsideAgentWork, proofDayFull, readWakePrice, syncComputerPrice, wakeRateMilli, type ProofAnswer } from "./adPrice";
 import { firstMessageRate, proofIds, proveWakeMessage } from "./adProof";
 import { authenticate } from "../callerToken";
-import { buildAccountMachineListPayload } from "../directory";
+import { buildAccountMachineListPayload, cloudComputerTruthFromRows } from "../directory";
 import { accountTokenStaleResponse, refuseSignedOutMachine } from "../machineGrants";
-import { accountWithUnsettledPhones, liveUsedWithPhones } from "./credits";
+import { accountWithUnsettledPhones, liveCreditPhonesRead, liveUsedWithPhones, unsettledPhoneMilliOfRead } from "./credits";
 import { handleCloudWakeRequest, isCloudWakeRequest, type MacTimedWake } from "../cloudWake";
 import { readBoundedJson } from "../sinkUtils";
 import { captureCloudAction, cloudActionTracker, type CloudActionOrigin, type CloudRefusal, type CloudRefusedAction, type CloudWaitUntil } from "./analytics";
@@ -171,11 +171,13 @@ import {
   SAVED_DELETE_CLAIM_STALE_MS,
   takeFromDeletes,
   takeRequest,
+  withBotLinks,
   type AccountRow,
   type CloudEnv,
   type CloudRequestBucket,
   type ComputerRow,
 } from "./store";
+import { readCloudSettings, type CloudSettings } from "./settings";
 import {
   CloudUpdateInProgressError,
   MAC_TEMPLATE_VERSION,
@@ -2070,14 +2072,25 @@ async function handleTemplate(env: CloudEnv, provider: CloudProvider): Promise<R
   return json({ exists: await provider.hasTemplate(templateVersion) });
 }
 
-async function buildInstancesPayload(env: CloudEnv, userId: string, provider: CloudProvider): Promise<{ data: unknown[] }> {
+async function buildInstancesPayload(
+  env: CloudEnv,
+  userId: string,
+  provider: CloudProvider,
+  preloaded?: {
+    shownWithSpend?: { rows: ComputerRow[]; settled: Map<string, number> | null };
+    settings?: CloudSettings;
+    macShown?: boolean;
+  },
+): Promise<{ data: unknown[] }> {
   // The rows and each computer's settled spend this period, from one snapshot.
   const [{ rows, settled: spent }, targets] = await Promise.all([
-    listShownComputersWithSpend(env, userId),
+    preloaded?.shownWithSpend !== undefined
+      ? Promise.resolve(preloaded.shownWithSpend)
+      : listShownComputersWithSpend(env, userId),
     readUpdateTargets(env),
   ]);
   // A Mac the switch doesn't reach reads as a plain stopped computer whose wake answers one sentence (`hiddenMacInstance`).
-  const macHidden = rows.some(isMacRow) && !await macReaches(env, userId);
+  const macHidden = rows.some(isMacRow) && !(preloaded?.macShown ?? await macReaches(env, userId, preloaded?.settings));
   // Agent 37's list is kept a few seconds (`instanceListCache.ts`), except right after this account's rows changed.
   const changedSince = Date.now() - INSTANCE_LIST_TTL_S * 1000;
   const fresh = rows.some((row) => isPendingId(row.instance_id) || row.created_at > changedSince || row.status_changed_at > changedSince);
@@ -2928,6 +2941,81 @@ function holdsAccountSecrets(path: string): boolean {
     || path === CLOUD_EDGE_PATHS.jiraIssue;
 }
 
+/**
+ * Shared atomic snapshot for `GET /cloud/bootstrap`: loads `cloud_accounts`,
+ * live `cloud_computers`, live credit `cloud_phones`, per-computer settled
+ * spend, and `cloud_settings` in ONE D1 batch so `buildAccountMachineListPayload`,
+ * `buildAccountState`, and `buildInstancesPayload` never re-query `cloud_computers`
+ * or `cloud_settings`.
+ */
+async function loadBootstrapCloudSnapshot(
+  env: CloudEnv,
+  userId: string,
+  now: number,
+  options: { account?: AccountRow; includeSpend: boolean },
+) {
+  const account = options.account ?? await loadAccount(env, userId, now);
+  const statements: D1PreparedStatement[] = [
+    env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId),
+    env.DB.prepare("select * from cloud_computers where user_id = ? and deleted_at is null").bind(userId),
+    liveCreditPhonesRead(env.DB, userId),
+  ];
+  if (options.includeSpend) {
+    statements.push(
+      env.DB.prepare(`
+        select d.instance_id, coalesce(sum(d.metered_milli + coalesce(d.corrected_milli, 0)), 0) as used
+        from cloud_computer_days d join cloud_accounts a on a.user_id = d.user_id
+        where d.user_id = ? and d.day >= strftime('%Y-%m-%d', a.period_start / 1000, 'unixepoch')
+        group by d.instance_id
+      `).bind(userId),
+    );
+  }
+  const [batchResults, settings] = await Promise.all([
+    env.DB.batch(statements).catch((error: unknown) => {
+      if (options.includeSpend) {
+        reportCloudFailure("cloud.instance_spend_read_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+      }
+      return null;
+    }),
+    readCloudSettings(env).catch(() => undefined),
+  ]);
+  let liveComputers: ComputerRow[];
+  let liveUsed: number;
+  let settled: Map<string, number> | null = null;
+  if (batchResults) {
+    const batchAccount = (batchResults[0]?.results?.[0] as AccountRow | undefined) ?? null;
+    liveComputers = (batchResults[1]?.results ?? []) as ComputerRow[];
+    liveUsed = batchAccount
+      ? liveUsedMilli(batchAccount, liveComputers, now) + unsettledPhoneMilliOfRead(batchResults[2], batchAccount, now)
+      : liveUsedMilli(account, [], now);
+    if (options.includeSpend) {
+      const used = (batchResults[3]?.results ?? []) as Array<{ instance_id: string; used: number }>;
+      settled = new Map(used.map((row) => [row.instance_id, Math.max(0, Math.round(row.used))]));
+    }
+  } else {
+    const fallback = await accountWithUnsettledPhones(env, userId, now);
+    liveComputers = fallback.computers;
+    liveUsed = fallback.liveUsedMilli ?? liveUsedMilli(account, [], now);
+  }
+  const shownRaw = liveComputers.filter((computer) => computer.mac_delete_after_save_at == null);
+  const [shownComputers, macShown] = await Promise.all([
+    withBotLinks(env, shownRaw),
+    macReaches(env, userId, settings).catch((error: unknown) => {
+      reportCloudFailure("cloud.mac_switch_read_failed", { message: error instanceof Error ? error.message : "unknown" });
+      return false;
+    }),
+  ]);
+  return {
+    account,
+    shownComputers,
+    liveUsedMilli: liveUsed,
+    settled,
+    settings,
+    macShown,
+    cloudTruth: cloudComputerTruthFromRows(liveComputers),
+  };
+}
+
 async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, path: string, userId: string, waitUntil?: CloudWaitUntil): Promise<Response> {
   const caller = { userId };
   // Every account may use ADE Cloud, except one the owner blocked (`safety.ts`).
@@ -2944,9 +3032,16 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   }
   if (blocked && path === CLOUD_PATHS.bootstrap) {
     const nowBlocked = Date.now();
+    const shared = await loadBootstrapCloudSnapshot(env, caller.userId, nowBlocked, { includeSpend: false });
     const [machines, accountState] = await Promise.all([
-      buildAccountMachineListPayload(env, caller.userId, nowBlocked),
-      buildAccountState(env, caller.userId, nowBlocked, request),
+      buildAccountMachineListPayload(env, caller.userId, nowBlocked, { cloudTruth: shared.cloudTruth }),
+      buildAccountState(env, caller.userId, nowBlocked, request, {
+        account: shared.account,
+        shownComputers: shared.shownComputers,
+        liveUsedMilli: shared.liveUsedMilli,
+        settings: shared.settings,
+        macShown: shared.macShown,
+      }),
     ]);
     return await jsonWithEtag(request, {
       machines,
@@ -2999,11 +3094,25 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   if (path === CLOUD_PATHS.bootstrap) {
     if (request.method !== "GET") return notFound();
     const includeInstances = url.searchParams.get("instances") !== "0";
+    const shared = await loadBootstrapCloudSnapshot(env, caller.userId, now, {
+      account: preloadedAccount,
+      includeSpend: Boolean(includeInstances && provider),
+    });
     const [machines, accountState, instancesResult] = await Promise.all([
-      buildAccountMachineListPayload(env, caller.userId, now),
-      buildAccountState(env, caller.userId, now, request, { account: preloadedAccount }),
+      buildAccountMachineListPayload(env, caller.userId, now, { cloudTruth: shared.cloudTruth }),
+      buildAccountState(env, caller.userId, now, request, {
+        account: shared.account,
+        shownComputers: shared.shownComputers,
+        liveUsedMilli: shared.liveUsedMilli,
+        settings: shared.settings,
+        macShown: shared.macShown,
+      }),
       includeInstances && provider
-        ? buildInstancesPayload(env, caller.userId, provider)
+        ? buildInstancesPayload(env, caller.userId, provider, {
+            shownWithSpend: { rows: shared.shownComputers, settled: shared.settled },
+            settings: shared.settings,
+            macShown: shared.macShown,
+          })
             .then((value) => ({ ok: true as const, value }))
             .catch((error: unknown) => {
               if (error instanceof CloudProviderError) {

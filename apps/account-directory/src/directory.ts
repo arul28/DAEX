@@ -1493,6 +1493,7 @@ export async function buildAccountMachineListPayload(
   env: MachineListEnv,
   userId: string,
   now: number,
+  preloaded?: { cloudTruth?: Map<string, CloudTruthRow> },
 ): Promise<{
   machines: Array<Record<string, unknown>>;
   forgotten: Array<{ machineKey: string; deviceId: string | null; name: string | null; forgottenAt: number }>;
@@ -1500,7 +1501,7 @@ export async function buildAccountMachineListPayload(
   wipes?: Awaited<ReturnType<typeof listMachineWipes>>;
 }> {
   const windowMs = onlineWindowMs(env);
-  // Issue all five independent reads concurrently (1 D1 RTT instead of sequential).
+  // Issue all independent reads concurrently (1 D1 RTT instead of sequential).
   const [machineResult, cloud, forgotten, removed, wipes] = await Promise.all([
     env.DB.prepare(`
       select ${MACHINE_ROW_COLUMNS}
@@ -1510,7 +1511,7 @@ export async function buildAccountMachineListPayload(
        order by last_seen_at desc
        limit 500
     `).bind(userId).all<MachineRow>(),
-    cloudComputerTruth(env, userId),
+    preloaded?.cloudTruth !== undefined ? Promise.resolve(preloaded.cloudTruth) : cloudComputerTruth(env, userId),
     forgottenMachines(env, userId),
     removedMachines(env, userId),
     listMachineWipes(env.DB, userId, now).catch((error: unknown) => {
@@ -2019,7 +2020,34 @@ async function handleRename(
   }, await cloudComputerTruth(env, userId)));
 }
 
-type CloudTruthRow = { machine_key: string; status: string; status_changed_at: number; idle_deleting_at: number | null };
+export type CloudTruthRow = { machine_key: string; status: string; status_changed_at: number; idle_deleting_at: number | null };
+
+/** Build the cloud-computer truth map synchronously from already-loaded live `cloud_computers` rows. */
+export function cloudComputerTruthFromRows(
+  rows: ReadonlyArray<{
+    machine_key: string | null;
+    status: string;
+    status_changed_at: number;
+    idle_deleting_at?: number | null;
+    created_at: number;
+    deleted_at: number | null;
+  }>,
+): Map<string, CloudTruthRow> {
+  const live = rows
+    .filter((row) => row.deleted_at == null && row.machine_key != null)
+    .sort((left, right) => left.created_at - right.created_at);
+  return new Map(
+    live.map((row) => [
+      row.machine_key!.toLowerCase(),
+      {
+        machine_key: row.machine_key!,
+        status: row.status,
+        status_changed_at: row.status_changed_at,
+        idle_deleting_at: row.idle_deleting_at ?? null,
+      },
+    ]),
+  );
+}
 
 /**
  * The account's ADE Cloud computers by machine key, from their own rows (one

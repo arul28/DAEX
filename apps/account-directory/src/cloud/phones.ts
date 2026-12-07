@@ -412,12 +412,22 @@ const anyProviderConfigured = (env: CloudEnv): boolean => CLOUD_PHONE_PROVIDERS.
 /** Some provider's key is set: phones already running there are still read, held to their minutes and stopped. */
 const anyProviderKey = (env: CloudEnv): boolean => CLOUD_PHONE_PROVIDERS.some((provider) => PHONE_PROVIDERS[provider].hasKey(env));
 
+/** Whether the environment has phone provider keys configured and the switch is not `off`. */
+export function phoneAccessConfigured(env: CloudEnv): boolean {
+  return anyProviderKey(env) && phoneAccessSetting(env) !== "off";
+}
+
+export type PhoneAccessResult = {
+  access: CloudPhoneAccess;
+  choice: { provider: CloudPhoneProviderChoice; picked: CloudPhoneProvider | null } | null;
+};
+
 /**
  * Who may use the phone, and for a tester (on the beta list) the provider
  * they picked for their phones (`choice`, `auto` for the fixed order). One
  * read of the beta row, which says both.
  */
-export async function phoneAccess(env: CloudEnv, userId: string): Promise<{ access: CloudPhoneAccess; choice: { provider: CloudPhoneProviderChoice; picked: CloudPhoneProvider | null } | null }> {
+export async function phoneAccess(env: CloudEnv, userId: string): Promise<PhoneAccessResult> {
   // A key, not a start: a provider switched off for new phones (Revyl's) keeps its running ones usable.
   if (!anyProviderKey(env)) return { access: "off", choice: null };
   const setting = phoneAccessSetting(env);
@@ -510,10 +520,16 @@ const minutesOf = (usage: PhoneUsage): CloudPhoneMinutes => ({ included: usage.u
 /** Kept for desktop builds before 1.2.135, which read `phone.extra.available` unguarded; remove after. */
 const LEGACY_PHONE_EXTRA: CloudAccountPhone["extra"] = { available: false, enabled: false, centsPerMinute: null, monthlyLimitCents: null, usedMinutes: 0, usedCents: 0 };
 
-/** `CloudAccountState.phone`, from D1 alone (no call to a provider): the account read is polled. */
-export async function phoneAccountState(env: CloudEnv, account: AccountRow, now: number, credits: PhoneCredits): Promise<CloudAccountPhone> {
-  const { access, choice } = await phoneAccess(env, account.user_id);
-  const rows = access === "on" ? await periodPhones(env, account.user_id, account.period_start) : [];
+/** Synchronous assembly of `CloudAccountState.phone` from preloaded `phoneAccess` + `periodPhones`. */
+export function phoneAccountStateFrom(
+  account: AccountRow,
+  now: number,
+  credits: PhoneCredits,
+  accessResult: PhoneAccessResult,
+  periodRows: readonly PhoneRow[],
+): CloudAccountPhone {
+  const { access, choice } = accessResult;
+  const rows = access === "on" ? periodRows : [];
   // A running phone's minutes left follow the rate it bills at (`rate_milli`, null: 1,000), not a new phone's.
   const liveRow = rows.find((row) => row.state === "live" && row.credits === 1);
   const rated = liveRow ? { ...credits, phoneRateMilli: liveRow.rate_milli ?? PHONE_CREDIT_MILLI_PER_MINUTE } : credits;
@@ -525,6 +541,13 @@ export async function phoneAccountState(env: CloudEnv, account: AccountRow, now:
     ...(access === "on" ? { minutes: minutesOf(phoneUsageOf(account, rows, now, rated)) } : {}),
     extra: LEGACY_PHONE_EXTRA,
   };
+}
+
+/** `CloudAccountState.phone`, from D1 alone (no call to a provider): the account read is polled. */
+export async function phoneAccountState(env: CloudEnv, account: AccountRow, now: number, credits: PhoneCredits): Promise<CloudAccountPhone> {
+  const accessResult = await phoneAccess(env, account.user_id);
+  const rows = accessResult.access === "on" ? await periodPhones(env, account.user_id, account.period_start) : [];
+  return phoneAccountStateFrom(account, now, credits, accessResult, rows);
 }
 
 /* ---- The phone as ADE shows it ---- */

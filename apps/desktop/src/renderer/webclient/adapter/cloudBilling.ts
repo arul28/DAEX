@@ -29,7 +29,8 @@ import { BRAND } from "../../../shared/brand";
  * comes back to the page (a checkout to its plan's checkout).
  */
 
-export type CloudBillingAccountClient = Pick<BrowserAccountClient, "cloudRequest" | "startSignIn" | "getSnapshot">;
+export type CloudBillingAccountClient = Pick<BrowserAccountClient, "cloudRequest" | "startSignIn" | "getSnapshot">
+  & Partial<Pick<BrowserAccountClient, "peekBootstrapCloudAccess" | "consumeBootstrapCloudAccount">>;
 
 /**
  * The server's access answer, kept a minute per browser account: every
@@ -143,6 +144,12 @@ export function createWebCloudBilling(accountClient: CloudBillingAccountClient) 
       const userId = accountClient.getSnapshot().userId;
       const kept = accessCache.get(accountClient);
       if (kept && kept.userId === userId && Date.now() - kept.at < ACCESS_CACHE_MS) return await kept.answer;
+      const seeded = accountClient.peekBootstrapCloudAccess?.() ?? null;
+      if (seeded) {
+        const answer = Promise.resolve(seeded);
+        accessCache.set(accountClient, { at: Date.now(), userId, answer });
+        return seeded;
+      }
       const answer = (async () => accessAnswerOf((await ask("GET", CLOUD_PATHS.access, undefined, null)).body))();
       const entry = { at: Date.now(), userId, answer };
       accessCache.set(accountClient, entry);
@@ -154,6 +161,10 @@ export function createWebCloudBilling(accountClient: CloudBillingAccountClient) 
 
     /** The account's plan and hours, from the server itself. */
     async readAccount(): Promise<CloudAccountState> {
+      const seeded = accountClient.consumeBootstrapCloudAccount?.();
+      if (seeded !== undefined && seeded !== null) {
+        return accountState(seeded);
+      }
       return accountState((await ask("GET", CLOUD_PATHS.account, undefined, null)).body);
     },
 

@@ -124,6 +124,9 @@ const MAX_OWNERSHIP_EPOCH_FUTURE_MS = 5 * 60 * 1_000;
 const DEVICE_KEY_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const NOTIFICATION_DELIVERY_CLAIM_TTL_MS = 60_000;
 const MAX_ALERT_AGE_MS = 15 * 60_000;
+const ALERT_CLOCK_SKEW_BUFFER_MS = 5 * 60_000;
+const MAX_ALERTABLE_ITEMS_PER_MACHINE = MAX_ATTENTION_ITEMS * 2;
+const D1_IN_CHUNK = 80;
 const ATTENTION_DELIVERY_RECEIPT_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 const ATTENTION_ALERT_LOG_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 // A machine that has not published for this long is treated as gone: its rows
@@ -1237,21 +1240,13 @@ function stringListIncludes(value: unknown, target: string | null): boolean {
  * attended even with ADE in front. Older desktops and the web client send no
  * `userActive` and keep the timed hold.
  */
-async function recentDesktopAttention(
-  env: AttentionRelayEnv,
-  userId: string,
-  nowMs: number,
-): Promise<{ visibleItemIds: Set<string>; attended: boolean; userActive: boolean }> {
-  const cutoff = new Date(nowMs - DESKTOP_PRESENCE_WINDOW_MS).toISOString();
-  const rows = await env.DB.prepare(`
-    select payload_json
-    from attention_presence
-    where user_id = ? and observed_at >= ?
-  `).bind(userId, cutoff).all<{ payload_json: string }>();
+function parseRecentDesktopAttention(
+  rows: ReadonlyArray<{ payload_json: string }>,
+): { visibleItemIds: Set<string>; attended: boolean; userActive: boolean } {
   const visibleItemIds = new Set<string>();
   let attended = false;
   let userActive = false;
-  for (const row of rows.results) {
+  for (const row of rows) {
     const presence = readPreferences(row.payload_json);
     if (presence.platform === "iOS") continue;
     if (presence.userActive === false) continue;
@@ -1328,12 +1323,12 @@ async function deliverAttentionNotifications(
   userId: string,
   items: ParsedAttentionItem[],
   sendPush: typeof sendApnsPush = sendApnsPush,
-): Promise<void> {
+): Promise<{ preferencesRow?: { payload_json: string; updated_at: string } | null }> {
   const config = apnsConfig(env);
-  if (!config || items.length === 0) return;
+  if (!config || items.length === 0) return {};
   const nowMs = Date.now();
   // Filter alert-eligible items before querying D1: idle heartbeats carry
-  // only idle/stale/aged items and should not incur 3 D1 reads per 30s beat.
+  // only idle/stale/aged items and should not incur D1 reads per 30s beat.
   const eligibleItems: Array<{ item: ParsedAttentionItem; alertAt: number }> = [];
   for (const item of items) {
     if (item.activityTier === "idle" || item.phase === "stale") continue;
@@ -1341,25 +1336,33 @@ async function deliverAttentionNotifications(
     if (nowMs - alertAt > MAX_ALERT_AGE_MS) continue;
     eligibleItems.push({ item, alertAt });
   }
-  if (eligibleItems.length === 0) return;
-  const [devicesResult, preferencesRow] = await Promise.all([
+  if (eligibleItems.length === 0) return {};
+  const nowIso = new Date(nowMs).toISOString();
+  const presenceCutoff = new Date(nowMs - DESKTOP_PRESENCE_WINDOW_MS).toISOString();
+  // Load active devices, preferences, and recent desktop presence in ONE D1 batch.
+  const [devicesBatch, preferencesBatch, presenceBatch] = await env.DB.batch([
     env.DB.prepare(`
       select device_id, apns_token, bundle_id, aps_environment, preferences_json
       from attention_devices
       where user_id = ? and apns_token is not null and lease_expires_at > ?
-    `).bind(userId, new Date(nowMs).toISOString()).all<AttentionDeviceRow>(),
+    `).bind(userId, nowIso),
     env.DB
-      .prepare("select payload_json from attention_preferences where user_id = ? limit 1")
-      .bind(userId)
-      .first<{ payload_json: string }>(),
+      .prepare("select payload_json, updated_at from attention_preferences where user_id = ? limit 1")
+      .bind(userId),
+    env.DB.prepare(`
+      select payload_json
+      from attention_presence
+      where user_id = ? and observed_at >= ?
+    `).bind(userId, presenceCutoff),
   ]);
-  const devices = devicesResult.results;
-  if (devices.length === 0) return;
+  const devices = (devicesBatch?.results ?? []) as AttentionDeviceRow[];
+  const preferencesRow = (preferencesBatch?.results?.[0] as { payload_json: string; updated_at: string } | undefined) ?? null;
+  if (devices.length === 0) return { preferencesRow };
 
   const preferences = readPreferences(preferencesRow?.payload_json);
   const accountPreferences = isRecord(preferences.account) ? preferences.account : {};
   const devicePreferences = isRecord(preferences.devices) ? preferences.devices : {};
-  const desktop = await recentDesktopAttention(env, userId, nowMs);
+  const desktop = parseRecentDesktopAttention((presenceBatch?.results ?? []) as Array<{ payload_json: string }>);
   const desktopFirstEnabled = preferenceBoolean(
     {},
     accountPreferences,
@@ -1367,8 +1370,13 @@ async function deliverAttentionNotifications(
     true,
   );
   const desktopFirstDelayMs = desktopEscalationDelayMs(accountPreferences);
-  let notificationAttempts = 0;
 
+  type EligibleDevice = {
+    device: AttentionDeviceRow;
+    override: ReturnType<typeof resolveActivityDeliveryPreferences>;
+    apnsToken: string;
+  };
+  const candidates: Array<{ item: ParsedAttentionItem; eligibleDevices: EligibleDevice[] }> = [];
   for (const { item, alertAt } of eligibleItems) {
     // Preview updates must not turn an old ambient event into a new alert.
     // Give the computer the first chance: while someone is using one of the
@@ -1423,23 +1431,81 @@ async function deliverAttentionNotifications(
       return [{ device, override, apnsToken: device.apns_token }];
     });
     if (eligibleDevices.length === 0) continue;
-    const current = await env.DB
-      .prepare(`
-        select source_revision, fingerprint,
+    candidates.push({ item, eligibleDevices });
+  }
+  if (candidates.length === 0) return { preferencesRow };
+
+  // Batch current item state, delivery receipts, and alert log checks in ONE D1
+  // round trip instead of N + (N × D) sequential queries.
+  const uniqueItemIds = [...new Set(candidates.map((c) => c.item.id))];
+  const uniqueFingerprints = [...new Set(candidates.map((c) => c.item.alertFingerprint))];
+  const lookupStatements: D1PreparedStatement[] = [];
+  const itemChunkCount = Math.ceil(uniqueItemIds.length / D1_IN_CHUNK);
+  for (let start = 0; start < uniqueItemIds.length; start += D1_IN_CHUNK) {
+    const chunk = uniqueItemIds.slice(start, start + D1_IN_CHUNK);
+    lookupStatements.push(
+      env.DB.prepare(`
+        select item_id, source_revision, fingerprint,
           coalesce(alert_fingerprint, fingerprint) as alert_fingerprint,
           seen_at, dismissed_at
         from attention_items
-        where user_id = ? and item_id = ?
-        limit 1
-      `)
-      .bind(userId, item.id)
-      .first<{
-        source_revision: number;
-        fingerprint: string;
-        alert_fingerprint: string;
-        seen_at: string | null;
-        dismissed_at: string | null;
-      }>();
+        where user_id = ? and item_id in (${chunk.map(() => "?").join(", ")})
+      `).bind(userId, ...chunk),
+    );
+  }
+  const receiptChunkStart = lookupStatements.length;
+  for (let start = 0; start < uniqueItemIds.length; start += D1_IN_CHUNK) {
+    const chunk = uniqueItemIds.slice(start, start + D1_IN_CHUNK);
+    lookupStatements.push(
+      env.DB.prepare(`
+        select item_id, device_id, state
+        from attention_delivery_receipts
+        where user_id = ? and item_id in (${chunk.map(() => "?").join(", ")})
+      `).bind(userId, ...chunk),
+    );
+  }
+  const alertLogChunkStart = lookupStatements.length;
+  for (let start = 0; start < uniqueFingerprints.length; start += D1_IN_CHUNK) {
+    const chunk = uniqueFingerprints.slice(start, start + D1_IN_CHUNK);
+    lookupStatements.push(
+      env.DB.prepare(`
+        select alert_fingerprint, device_id
+        from attention_alert_log
+        where user_id = ? and alert_fingerprint in (${chunk.map(() => "?").join(", ")})
+      `).bind(userId, ...chunk),
+    );
+  }
+  const lookupResults = await env.DB.batch(lookupStatements);
+  type CurrentItemState = {
+    item_id: string;
+    source_revision: number;
+    fingerprint: string;
+    alert_fingerprint: string;
+    seen_at: string | null;
+    dismissed_at: string | null;
+  };
+  const currentById = new Map<string, CurrentItemState>();
+  for (let i = 0; i < itemChunkCount; i += 1) {
+    for (const row of (lookupResults[i]?.results ?? []) as CurrentItemState[]) {
+      currentById.set(row.item_id, row);
+    }
+  }
+  const deliveredReceipts = new Set<string>();
+  for (let i = receiptChunkStart; i < alertLogChunkStart; i += 1) {
+    for (const row of (lookupResults[i]?.results ?? []) as Array<{ item_id: string; device_id: string; state: string }>) {
+      deliveredReceipts.add(`${row.item_id}\u001f${row.device_id}\u001f${row.state}`);
+    }
+  }
+  const deliveredAlerts = new Set<string>();
+  for (let i = alertLogChunkStart; i < lookupResults.length; i += 1) {
+    for (const row of (lookupResults[i]?.results ?? []) as Array<{ alert_fingerprint: string; device_id: string }>) {
+      deliveredAlerts.add(`${row.alert_fingerprint}\u001f${row.device_id}`);
+    }
+  }
+
+  let notificationAttempts = 0;
+  for (const { item, eligibleDevices } of candidates) {
+    const current = currentById.get(item.id);
     // The atomic publish may intentionally reject a stale item or an item
     // blocked by a sealed tombstone. Only the exact row that committed is
     // eligible to notify; otherwise an ignored inbound payload could still
@@ -1457,29 +1523,11 @@ async function deliverAttentionNotifications(
 
     const deepLink = deepLinkForItem(item);
     for (const { device, override, apnsToken } of eligibleDevices) {
-      if (notificationAttempts >= MAX_NOTIFICATION_ATTEMPTS_PER_PUBLISH) return;
+      if (notificationAttempts >= MAX_NOTIFICATION_ATTEMPTS_PER_PUBLISH) return { preferencesRow };
       const receiptState = `alert:${item.alertFingerprint.slice(0, 48)}`;
-      const existing = await env.DB.prepare(`
-        select 1 as found from (
-          select 1
-          from attention_delivery_receipts
-          where user_id = ? and item_id = ? and device_id = ? and state = ?
-          union all
-          select 1
-          from attention_alert_log
-          where user_id = ? and alert_fingerprint = ? and device_id = ?
-        )
-        limit 1
-      `).bind(
-        userId,
-        item.id,
-        device.device_id,
-        receiptState,
-        userId,
-        item.alertFingerprint,
-        device.device_id,
-      ).first<{ found: number }>();
-      if (existing?.found) continue;
+      const receiptKey = `${item.id}\u001f${device.device_id}\u001f${receiptState}`;
+      const alertKey = `${item.alertFingerprint}\u001f${device.device_id}`;
+      if (deliveredReceipts.has(receiptKey) || deliveredAlerts.has(alertKey)) continue;
       const deliveryClaim = await claimAttentionNotificationDelivery(env, {
         userId,
         itemId: item.id,
@@ -1540,6 +1588,8 @@ async function deliverAttentionNotifications(
       }
       notificationAttempts += 1;
       if (result.ok) {
+        deliveredReceipts.add(receiptKey);
+        deliveredAlerts.add(alertKey);
         await env.DB.batch([
           env.DB.prepare(`
             insert into attention_delivery_receipts(
@@ -1552,7 +1602,7 @@ async function deliverAttentionNotifications(
             item.id,
             device.device_id,
             receiptState,
-            new Date(nowMs).toISOString(),
+            nowIso,
           ),
           env.DB.prepare(`
             insert into attention_alert_log(
@@ -1563,7 +1613,7 @@ async function deliverAttentionNotifications(
             userId,
             item.alertFingerprint,
             device.device_id,
-            new Date(nowMs).toISOString(),
+            nowIso,
           ),
           env.DB.prepare(`
             delete from attention_delivery_receipts
@@ -1592,7 +1642,7 @@ async function deliverAttentionNotifications(
           set apns_token = null, updated_at = ?
           where user_id = ? and device_id = ? and apns_token = ?
         `).bind(
-          new Date(nowMs).toISOString(),
+          nowIso,
           userId,
           device.device_id,
           device.apns_token,
@@ -1600,6 +1650,7 @@ async function deliverAttentionNotifications(
       }
     }
   }
+  return { preferencesRow };
 }
 
 /** The longest title or body a push shows. Longer text is cut with "…". */
@@ -2872,19 +2923,27 @@ async function activityItemsForMachine(
   machineKey: string,
   now: string,
 ): Promise<ParsedAttentionItem[]> {
+  const nowMs = Date.parse(now);
+  const alertCutoff = new Date(
+    (Number.isFinite(nowMs) ? nowMs : Date.now()) - MAX_ALERT_AGE_MS - ALERT_CLOCK_SKEW_BUFFER_MS,
+  ).toISOString();
   const rows = await env.DB.prepare(`
     select payload_json
     from attention_items
     where user_id = ? and machine_key = ?
       and seen_at is null and dismissed_at is null
+      and coalesce(activity_tier, '') <> 'idle'
+      and phase <> 'stale'
+      and updated_at >= ?
       and (expires_at is null or expires_at > ?)
     order by updated_at desc
     limit ?
   `).bind(
     userId,
     machineKey,
+    alertCutoff,
     now,
-    MAX_ACCOUNT_ATTENTION_ITEMS,
+    MAX_ALERTABLE_ITEMS_PER_MACHINE,
   ).all<{ payload_json: string }>();
   return rows.results.flatMap((row) => {
     try {
@@ -3140,17 +3199,25 @@ export async function handleAttentionMachinePublish(
       machineKey,
       now,
     );
-    await deliverAttentionNotifications(env, account.userId, storedItems);
+    const { preferencesRow } = await deliverAttentionNotifications(env, account.userId, storedItems);
     // The heartbeat is also the retry for Live Activity counts the 5-minute
     // window held back: without it, a Working-to-Waiting change made just
     // after a push would sit unsent until the next real change. When nothing
     // is pending, this only reads.
-    await deliverAccountLiveActivity(env, account.userId);
+    let headRevision: number | undefined;
+    await deliverAccountLiveActivity(env, account.userId, {
+      ...(preferencesRow !== undefined ? { preferencesRow } : {}),
+      onHeadRevision: (revision) => {
+        headRevision = revision;
+      },
+    });
     const [current, acks, accountChanges] = await Promise.all([
-      env.DB
-        .prepare("select revision from attention_revisions where user_id = ? limit 1")
-        .bind(account.userId)
-        .first<{ revision: number }>(),
+      headRevision !== undefined
+        ? Promise.resolve({ revision: headRevision })
+        : env.DB
+            .prepare("select revision from attention_revisions where user_id = ? limit 1")
+            .bind(account.userId)
+            .first<{ revision: number }>(),
       activityPublishAcknowledgments(env, {
         userId: account.userId,
         machineKey,
@@ -3287,10 +3354,28 @@ async function handleSnapshot(
   const pageSize = 512;
   const requestedSince = Math.max(0, Number(url.searchParams.get("since") ?? 0) || 0);
   const requestedStreamId = url.searchParams.get("streamId")?.trim() || null;
-  const revisionRow = await env.DB
-    .prepare("select revision from attention_revisions where user_id = ? limit 1")
-    .bind(userId)
-    .first<{ revision: number }>();
+  // Combine revision, machine presence links, and an O(1) truncation probe into
+  // ONE D1 batch so steady-state `since >= headRevision` (`304`) polls cost 1 RTT
+  // and never scan 2,000 rows with `count(*)`.
+  const [revisionBatch, linksBatch, truncatedBatch] = await env.DB.batch([
+    env.DB
+      .prepare("select revision from attention_revisions where user_id = ? limit 1")
+      .bind(userId),
+    env.DB.prepare(`
+      select machine_key, machine_name, last_seen_at
+      from attention_machine_links
+      where user_id = ?
+    `).bind(userId),
+    env.DB.prepare(`
+      select exists (
+        select 1
+        from attention_items
+        where user_id = ?
+        limit 1 offset ?
+      ) as truncated
+    `).bind(userId, MAX_ACCOUNT_ATTENTION_ITEMS),
+  ]);
+  const revisionRow = (revisionBatch?.results?.[0] as { revision: number } | undefined) ?? null;
   const headRevision = Number(revisionRow?.revision ?? 0);
   // Account cursors are scoped to one verified identity. A desktop that signs
   // out and into another account can legitimately present a cursor larger than
@@ -3303,41 +3388,19 @@ async function handleSnapshot(
   );
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
-  const countStmt = env.DB.prepare(`
-    select count(*) as count
-    from attention_items
-    where user_id = ?
-  `).bind(userId);
-  const linksStmt = env.DB.prepare(`
-    select machine_key, machine_name, last_seen_at
-    from attention_machine_links
-    where user_id = ?
-  `).bind(userId);
-
-  let itemRowResults: AttentionItemRow[] = [];
-  let tombstoneRowResults: AttentionTombstoneRow[] = [];
-  let accountItemCountRow: { count: number } | undefined;
-  let linkResults: Array<{
+  const linkResults = (linksBatch?.results ?? []) as Array<{
     machine_key: string;
     machine_name: string | null;
     last_seen_at: string;
-  }> = [];
+  }>;
+  const itemsTruncated = Number(
+    (truncatedBatch?.results?.[0] as { truncated?: number } | undefined)?.truncated ?? 0,
+  ) === 1;
 
-  if (since >= headRevision) {
-    // At head revision, no item or tombstone can have account_revision > since.
-    // Run the two metadata reads in parallel (1 D1 RTT instead of 4 sequential).
-    const [countRes, linksRes] = await Promise.all([
-      countStmt.first<{ count: number }>(),
-      linksStmt.all<{
-        machine_key: string;
-        machine_name: string | null;
-        last_seen_at: string;
-      }>(),
-    ]);
-    accountItemCountRow = countRes ?? undefined;
-    linkResults = linksRes.results ?? [];
-  } else {
-    const [itemsRes, tombstonesRes, countRes, linksRes] = await Promise.all([
+  let itemRowResults: AttentionItemRow[] = [];
+  let tombstoneRowResults: AttentionTombstoneRow[] = [];
+  if (since < headRevision) {
+    const [itemsBatch, tombstonesBatch] = await env.DB.batch([
       env.DB.prepare(`
         select payload_json, seen_at, dismissed_at, account_revision
         from attention_items
@@ -3346,25 +3409,17 @@ async function handleSnapshot(
           and (expires_at is null or expires_at > ?)
         order by account_revision asc
         limit ?
-      `).bind(userId, since, nowIso, pageSize).all<AttentionItemRow>(),
+      `).bind(userId, since, nowIso, pageSize),
       env.DB.prepare(`
         select item_id, source_revision, account_revision, deleted_at
         from attention_tombstones
         where user_id = ? and account_revision > ?
         order by account_revision asc
         limit ?
-      `).bind(userId, since, pageSize).all<AttentionTombstoneRow>(),
-      countStmt.first<{ count: number }>(),
-      linksStmt.all<{
-        machine_key: string;
-        machine_name: string | null;
-        last_seen_at: string;
-      }>(),
+      `).bind(userId, since, pageSize),
     ]);
-    itemRowResults = itemsRes.results ?? [];
-    tombstoneRowResults = tombstonesRes.results ?? [];
-    accountItemCountRow = countRes ?? undefined;
-    linkResults = linksRes.results ?? [];
+    itemRowResults = (itemsBatch?.results ?? []) as AttentionItemRow[];
+    tombstoneRowResults = (tombstonesBatch?.results ?? []) as AttentionTombstoneRow[];
   }
 
   const itemBoundary = itemRowResults.length === pageSize
@@ -3383,8 +3438,6 @@ async function handleSnapshot(
   const responseTombstoneRows = tombstoneRowResults.filter(
     (row) => row.account_revision <= responseRevision,
   );
-  const itemsTruncated = Number(accountItemCountRow?.count ?? 0)
-    > MAX_ACCOUNT_ATTENTION_ITEMS;
   const machines = linkResults.map((row) => ({
     machineKey: row.machine_key,
     name: row.machine_name?.trim() || "DAEX machine",

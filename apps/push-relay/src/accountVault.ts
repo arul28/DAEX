@@ -65,11 +65,16 @@ import { WHERE_AS_BEFORE_KEY, whereAllowsMachine, type WhereScope } from "../../
  */
 type VaultEnv = AttentionRelayEnv & { VAULT_ENCRYPTION_KEY?: string };
 
-const VAULT_AAD = new TextEncoder().encode("ade.account.vault.v1");
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const VAULT_AAD = encoder.encode("ade.account.vault.v1");
+
+let cachedVaultKey: { raw: string; key: CryptoKey } | null = null;
 
 async function vaultKey(env: VaultEnv): Promise<CryptoKey | null> {
   const raw = env.VAULT_ENCRYPTION_KEY?.trim();
   if (!raw) return null;
+  if (cachedVaultKey && cachedVaultKey.raw === raw) return cachedVaultKey.key;
   // A 32-byte key, base64. Hashing whatever is configured would accept a weak
   // secret silently; requiring the right shape makes a misconfiguration loud.
   let bytes: Uint8Array<ArrayBuffer>;
@@ -79,10 +84,12 @@ async function vaultKey(env: VaultEnv): Promise<CryptoKey | null> {
     return null;
   }
   if (bytes.length !== 32) return null;
-  return await crypto.subtle.importKey("raw", bytes, { name: "AES-GCM" }, false, [
+  const key = await crypto.subtle.importKey("raw", bytes, { name: "AES-GCM" }, false, [
     "encrypt",
     "decrypt",
   ]);
+  cachedVaultKey = { raw, key };
+  return key;
 }
 
 function toBase64(bytes: Uint8Array): string {
@@ -104,7 +111,7 @@ async function sealValue(key: CryptoKey, value: string): Promise<string> {
   const sealed = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv, additionalData: VAULT_AAD },
     key,
-    new TextEncoder().encode(value) as Uint8Array<ArrayBuffer>,
+    encoder.encode(value) as Uint8Array<ArrayBuffer>,
   );
   return `v1.${toBase64(iv)}.${toBase64(new Uint8Array(sealed))}`;
 }
@@ -118,7 +125,7 @@ async function openValue(key: CryptoKey, stored: string): Promise<string | null>
       key,
       fromBase64(parts[2]!),
     );
-    return new TextDecoder().decode(opened);
+    return decoder.decode(opened);
   } catch {
     // A row this key cannot open is reported as unreadable rather than dropped:
     // a rotated key must look like "ADE cannot read this", never like "you
@@ -444,8 +451,7 @@ async function handleRead(
     keyColumns: VAULT_KEY_COLUMNS,
     cursor,
   });
-  const items: AccountVaultRow[] = [];
-  for (const row of paged.page) items.push(await rowToVaultItem(key, row, caller));
+  const items = await Promise.all(paged.page.map((row) => rowToVaultItem(key, row, caller)));
   return json({
     ok: true,
     items,

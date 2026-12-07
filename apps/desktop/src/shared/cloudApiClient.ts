@@ -14,7 +14,7 @@
  */
 
 import { ACCOUNT_MACHINE_KEY_HEADER } from "./accountDirectory";
-import { ConditionalEtagCache, jwtSubjectScope, type ConditionalEtagLookup } from "./conditionalEtagCache";
+import { ConditionalEtagCache, cloneConditionalCacheValue, jwtSubjectScope, type ConditionalEtagLookup } from "./conditionalEtagCache";
 import { cloudSavedChatLaneUrl } from "./cloudSavedChats";
 import {
   CLOUD_CAPSULE_UPLOAD_HEADER,
@@ -273,8 +273,18 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
   const base = options.baseUrl.replace(/\/+$/, "");
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const etagCache = sharedCloudApiEtagCache;
+  let writeEpoch = 0;
+  const inFlightConditionalGets = new Map<string, {
+    promise: Promise<unknown>;
+    etagEpoch: number;
+    writeEpoch: number;
+  }>();
 
   async function request<T>(method: string, path: string, init: RequestOptions = {}): Promise<T> {
+    if (method !== "GET") {
+      writeEpoch += 1;
+      inFlightConditionalGets.clear();
+    }
     // One limit for the whole call: the sign-in token's wait counts against it, and the fetch gets what is left.
     const limitMs = init.timeoutMs ?? timeoutMs;
     const startedAt = Date.now();
@@ -287,6 +297,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     const conditionalRead = Boolean(init.conditional && method === "GET" && !init.rawResponse);
     let conditionalSubject: string | null = null;
     const conditionalStartEpoch = conditionalRead ? etagCache.currentEpoch() : 0;
+    const startWriteEpoch = writeEpoch;
     let conditionalLookup: ConditionalEtagLookup<unknown> | null = null;
     if (!init.anonymous) {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -315,80 +326,111 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       }
       if (machineKey) headers[ACCOUNT_MACHINE_KEY_HEADER] = machineKey;
     }
-    const leftMs = limitMs - (Date.now() - startedAt);
-    if (leftMs <= 0) throw outOfTime();
-    let body: BodyInit | undefined;
-    if (init.raw) {
-      body = init.raw.bytes;
-      headers["content-type"] = init.raw.contentType;
-    } else if (init.body !== undefined) {
-      body = JSON.stringify(init.body);
-      headers["content-type"] = "application/json";
-    }
-    const noAnswer = (error: unknown): CloudApiError => {
-      const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
-      return markExpected(new CloudApiError(timedOut ? `${BRAND.CLOUD_NAME} did not answer in time. Try again.` : `${BRAND.CLOUD_NAME} can't be reached. Check your connection.`, timedOut ? "timeout" : "network", 0), "network");
-    };
-    let response: Response;
-    try {
-      response = await fetcher(requestUrl, { method, headers, body, signal: AbortSignal.timeout(leftMs) });
-    } catch (error) {
-      throw noAnswer(error);
-    }
-    if (response.status === 304 && conditionalLookup) {
-      return etagCache.touch(conditionalLookup) as T;
-    }
-    if (response.ok && init.rawResponse) return response as unknown as T;
-    // A success whose body never arrived is no answer, not an empty one (an
-    // empty success reads as "older server" to callers). A failure keeps its
-    // status either way.
-    const text = await response.text().catch((error: unknown) => {
-      if (response.ok) throw noAnswer(error);
-      return "";
-    });
-    let parsed: unknown = null;
-    try {
-      parsed = text ? JSON.parse(text) : null;
-    } catch {
-      parsed = null;
-    }
-    if (!response.ok) {
-      // A token issued before the account's latest computer removal, on a route
-      // that holds secrets: once, with a renewed token (never a streamed upload).
-      if (
-        response.status === 401 && !init.anonymous && !init.raw && !init.renewedToken
-        && parsed && typeof parsed === "object" && (parsed as { code?: unknown }).code === "account_token_stale"
-      ) {
-        return await request<T>(method, path, { ...init, renewedToken: true });
+    const coalesceKey = conditionalRead && conditionalSubject && !init.headers && !init.renewedToken
+      ? `${conditionalSubject}\0${requestUrl}`
+      : null;
+    if (coalesceKey) {
+      const existing = inFlightConditionalGets.get(coalesceKey);
+      if (existing && existing.etagEpoch === etagCache.currentEpoch() && existing.writeEpoch === writeEpoch) {
+        return cloneConditionalCacheValue(await existing.promise) as T;
       }
-      if (response.status === 401 && parsed && typeof parsed === "object" && (parsed as { code?: unknown }).code === "account_token_stale") {
-        throw new CloudApiError(`A computer was removed from your account, so ${BRAND.NAME} has to refresh your sign-in. Try again in a few minutes.`, "account_token_stale", 401);
+    }
+    const execute = async (): Promise<T> => {
+      const leftMs = limitMs - (Date.now() - startedAt);
+      if (leftMs <= 0) throw outOfTime();
+      let body: BodyInit | undefined;
+      if (init.raw) {
+        body = init.raw.bytes;
+        headers["content-type"] = init.raw.contentType;
+      } else if (init.body !== undefined) {
+        body = JSON.stringify(init.body);
+        headers["content-type"] = "application/json";
       }
-      if (response.status === 403 && parsed && typeof parsed === "object" && (parsed as { code?: unknown }).code === "machine_signed_out") {
-        etagCache.clear();
-        const revokedAt = (parsed as { revokedAt?: unknown }).revokedAt;
-        try {
-          processMachineIdentity?.onMachineSignedOut?.({
-            revokedAt: typeof revokedAt === "number" && Number.isFinite(revokedAt) ? new Date(revokedAt).toISOString() : null,
-          });
-        } catch {
-          // The refusal below is still the caller's answer.
+      const noAnswer = (error: unknown): CloudApiError => {
+        const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+        return markExpected(new CloudApiError(timedOut ? `${BRAND.CLOUD_NAME} did not answer in time. Try again.` : `${BRAND.CLOUD_NAME} can't be reached. Check your connection.`, timedOut ? "timeout" : "network", 0), "network");
+      };
+      let response: Response;
+      try {
+        response = await fetcher(requestUrl, { method, headers, body, signal: AbortSignal.timeout(leftMs) });
+      } catch (error) {
+        throw noAnswer(error);
+      }
+      if (response.status === 304 && conditionalLookup) {
+        return etagCache.touch(conditionalLookup) as T;
+      }
+      if (response.ok && init.rawResponse) return response as unknown as T;
+      // A success whose body never arrived is no answer, not an empty one (an
+      // empty success reads as "older server" to callers). A failure keeps its
+      // status either way.
+      const text = await response.text().catch((error: unknown) => {
+        if (response.ok) throw noAnswer(error);
+        return "";
+      });
+      let parsed: unknown = null;
+      try {
+        parsed = text ? JSON.parse(text) : null;
+      } catch {
+        parsed = null;
+      }
+      if (!response.ok) {
+        // A token issued before the account's latest computer removal, on a route
+        // that holds secrets: once, with a renewed token (never a streamed upload).
+        if (
+          response.status === 401 && !init.anonymous && !init.raw && !init.renewedToken
+          && parsed && typeof parsed === "object" && (parsed as { code?: unknown }).code === "account_token_stale"
+        ) {
+          return await request<T>(method, path, { ...init, renewedToken: true });
         }
-        throw new CloudApiError(`This computer was removed from your ${BRAND.NAME} account and signed out.`, "machine_signed_out", 403);
+        if (response.status === 401 && parsed && typeof parsed === "object" && (parsed as { code?: unknown }).code === "account_token_stale") {
+          throw new CloudApiError(`A computer was removed from your account, so ${BRAND.NAME} has to refresh your sign-in. Try again in a few minutes.`, "account_token_stale", 401);
+        }
+        if (response.status === 403 && parsed && typeof parsed === "object" && (parsed as { code?: unknown }).code === "machine_signed_out") {
+          etagCache.clear();
+          inFlightConditionalGets.clear();
+          const revokedAt = (parsed as { revokedAt?: unknown }).revokedAt;
+          try {
+            processMachineIdentity?.onMachineSignedOut?.({
+              revokedAt: typeof revokedAt === "number" && Number.isFinite(revokedAt) ? new Date(revokedAt).toISOString() : null,
+            });
+          } catch {
+            // The refusal below is still the caller's answer.
+          }
+          throw new CloudApiError(`This computer was removed from your ${BRAND.NAME} account and signed out.`, "machine_signed_out", 403);
+        }
+        const error = parsed && typeof parsed === "object" ? (parsed as { error?: { code?: unknown; message?: unknown; reason?: unknown } }).error : undefined;
+        throw new CloudApiError(
+          typeof error?.message === "string" ? error.message : `${BRAND.CLOUD_NAME} answered ${response.status}.`,
+          typeof error?.code === "string" ? error.code : "http_error",
+          response.status,
+          typeof error?.reason === "string" ? error.reason : null,
+          error && typeof error === "object" ? error as Record<string, unknown> : null,
+        );
       }
-      const error = parsed && typeof parsed === "object" ? (parsed as { error?: { code?: unknown; message?: unknown; reason?: unknown } }).error : undefined;
-      throw new CloudApiError(
-        typeof error?.message === "string" ? error.message : `${BRAND.CLOUD_NAME} answered ${response.status}.`,
-        typeof error?.code === "string" ? error.code : "http_error",
-        response.status,
-        typeof error?.reason === "string" ? error.reason : null,
-        error && typeof error === "object" ? error as Record<string, unknown> : null,
-      );
+      if (method !== "GET") {
+        writeEpoch += 1;
+        inFlightConditionalGets.clear();
+      } else if (conditionalSubject && parsed !== null && startWriteEpoch === writeEpoch) {
+        etagCache.store(conditionalSubject, requestUrl, response.headers.get("etag"), parsed, conditionalStartEpoch);
+      }
+      return parsed as T;
+    };
+    if (!coalesceKey) {
+      return await execute();
     }
-    if (conditionalSubject && parsed !== null) {
-      etagCache.store(conditionalSubject, requestUrl, response.headers.get("etag"), parsed, conditionalStartEpoch);
+    const entry = {
+      promise: execute(),
+      etagEpoch: conditionalStartEpoch,
+      writeEpoch: startWriteEpoch,
+    };
+    inFlightConditionalGets.set(coalesceKey, entry);
+    try {
+      return await entry.promise;
+    } finally {
+      if (inFlightConditionalGets.get(coalesceKey) === entry) {
+        inFlightConditionalGets.delete(coalesceKey);
+      }
     }
-    return parsed as T;
   }
 
   const launchPath = (launchId: string) => `${CLOUD_PATHS.launches}/${encodeURIComponent(launchId)}`;
@@ -416,6 +458,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** Clear conditional ETag responses (call on sign-out or account switch). */
     clearEtagCache: () => {
       etagCache.clear();
+      inFlightConditionalGets.clear();
     },
     /* ---- List ---- */
     /** `enabled` false with `readOnly` true: blocked, but reading works (`reason` is the server's sentence). */

@@ -86,8 +86,9 @@ export function createComputerProvider(env: CloudEnv, fetcher: typeof fetch = fe
       // A missing key with live computers of its kind is a failed read: an empty part would hide them, and a client
       // or the tick would take them for gone.
       if ((!linux && await hasLive(false, scope?.rows)) || (!hasMac && await hasLive(true, scope?.rows))) noLinux();
+      const needsLinux = scope ? scope.rows.some((row) => row.deleted_at == null && !isMacRow(row)) : true;
       const macs = !hasMac ? Promise.resolve([]) : scope ? Promise.resolve(macInstancesOf(scope.rows)) : listMacInstances(env);
-      const [linuxList, macList] = await Promise.all([linux ? linux.listInstances(keep) : Promise.resolve([]), macs]);
+      const [linuxList, macList] = await Promise.all([linux && needsLinux ? linux.listInstances(keep) : Promise.resolve([]), macs]);
       return [...linuxList, ...macList];
     },
     async getInstance(id) {
