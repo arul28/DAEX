@@ -1030,9 +1030,15 @@ async function sendPrompt(payload: CursorSdkSendPrompt): Promise<unknown> {
     });
   }
   shellOutput.flush();
-  const settled: SdkRunResult = cursorSdkResultWithStreamFailure(await run.wait(), streamErrorDetail, "local");
-  // The run is over: a link request it left open has no tool call to retry.
-  abandonMcpElicitations();
+  let waited: SdkRunResult;
+  try {
+    waited = await run.wait();
+  } finally {
+    // The run is over (or `wait()` failed): a link request it left open has no
+    // tool call to retry.
+    abandonMcpElicitations();
+  }
+  const settled: SdkRunResult = cursorSdkResultWithStreamFailure(waited, streamErrorDetail, "local");
   // `wait()` can settle after a last delta the stream no longer carried.
   shellOutput.flush();
   const settledStatus = settled && typeof settled === "object" ? (settled as { status?: unknown }).status : undefined;
@@ -1251,6 +1257,9 @@ async function updatePolicy(policy: CursorSdkPermissionPolicy): Promise<void> {
 }
 
 async function dispose(): Promise<void> {
+  // First, as in `cancelRun`: the SDK awaits an open link request with no
+  // abort signal, so the cancel below could wait on it.
+  abandonMcpElicitations();
   try {
     await currentRun?.cancel();
   } catch {
@@ -1269,7 +1278,6 @@ async function dispose(): Promise<void> {
     resolve(denyCursorHook("Cursor SDK worker disposed before tool approval completed."));
   }
   hookWaiters.clear();
-  abandonMcpElicitations();
   await closeSdkAgent(agent);
   agent = null;
   localAgentPlatform = null;
