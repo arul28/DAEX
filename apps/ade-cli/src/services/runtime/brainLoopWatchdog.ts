@@ -392,6 +392,9 @@ export function brainLoopPauseExplainsLag(
   workerPausedMs: number,
   heartbeatIntervalMs = BRAIN_LOOP_WATCHDOG_HEARTBEAT_MS,
 ): boolean {
+  // Never excuse a lag as sleep unless the worker actually observed a pause
+  // (during 5 s calm cadence, `lagMs - heartbeatIntervalMs` can be <= 0).
+  if (workerPausedMs <= 0) return false;
   const unexplainedMs = Math.max(
     heartbeatIntervalMs,
     lagMs * BRAIN_LOOP_PAUSE_UNEXPLAINED_FRACTION,
