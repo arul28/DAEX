@@ -60,6 +60,12 @@ struct HubScreen: View {
   // only overlay the local roster when it still matches the project being rendered.
   @State private var activeRosterProjectId: String?
   @State var hubProjectPresentations: [HubProjectPresentation] = []
+  /// Holds chat-row reorders for a moment after the app comes back while
+  /// several computers reconnect (`HubResumeSettle`).
+  @State private var resumeSettle = HubResumeSettle()
+  @State private var resumeSettleTask: Task<Void, Never>?
+  /// The app went to the background since it was last in front.
+  @State private var wasInBackground = false
   @State private var personalChatsPresented = false
   // Brief success checkmark shown after a quick-connect from the no-machine
   // home (haptic fires at the same moment).
@@ -222,7 +228,8 @@ struct HubScreen: View {
         .hubAccountPageDetents()
     }
     .task(id: hiddenListScope) { hiddenList.use(scope: hiddenListScope) }
-    .onChange(of: hiddenList.keys) { _, _ in rebuildHubProjectPresentations() }
+    .onChange(of: hiddenList.keys) { _, _ in rebuildHubProjectPresentationsNow() }
+    .onChange(of: scenePhase) { _, phase in handleScenePhaseForResumeSettle(phase) }
     .hubChatCover(target: $openChatTarget)
     // Here, not on the project list: the list leaves the tree while a chat is
     // open, and every change of the open chat must cancel a waiting open.
@@ -482,7 +489,7 @@ struct HubScreen: View {
     .task(id: machineFleet.machines) { rebuildHubProjectPresentations() }
     .onChange(of: machineFleet.restingCloudMachines) { _, _ in rebuildHubProjectPresentations() }
     .onChange(of: syncService.focusedMachineListsWork) { _, _ in rebuildHubProjectPresentations() }
-    .onChange(of: switchingRemoteProjectId) { _, _ in rebuildHubProjectPresentations() }
+    .onChange(of: switchingRemoteProjectId) { _, _ in rebuildHubProjectPresentationsNow() }
     .task(id: accountRebuildKey) {
       guard accountRebuildKey != nil else { return }
       rebuildHubProjectPresentations()
@@ -1082,7 +1089,7 @@ struct HubScreen: View {
     ADEHaptics.light()
     withAnimation(.easeInOut(duration: 0.22)) {
       projectOrder = order
-      rebuildHubProjectPresentations()
+      rebuildHubProjectPresentationsNow()
     }
     persistHubLayout()
   }
@@ -1307,6 +1314,46 @@ struct HubScreen: View {
     return hubMergedRoster(remote: remoteRoster, local: activeRoster)
   }
 
+  /// The computers whose work the Hub lists: the connected set and the open
+  /// project's, and every DAEX Cloud computer.
+  private var hubListedMachines: [MachineFleet.Machine] {
+    machineFleet.machines.filter { $0.isWanted || $0.isCloud }
+  }
+
+  /// Coming back with two or more computers opens the settle window; its end
+  /// publishes whatever the reconnects changed in one update.
+  private func handleScenePhaseForResumeSettle(_ phase: ScenePhase) {
+    switch phase {
+    case .background:
+      wasInBackground = true
+    case .active:
+      guard wasInBackground else { return }
+      wasInBackground = false
+      guard HubResumeSettle.applies(computerCount: hubListedMachines.count) else { return }
+      resumeSettle.begin()
+      resumeSettleTask?.cancel()
+      resumeSettleTask = Task { @MainActor in
+        try? await Task.sleep(nanoseconds: UInt64(HubResumeSettle.window * 1_000_000_000))
+        guard !Task.isCancelled else { return }
+        resumeSettle.end()
+        withAnimation(.easeInOut(duration: 0.25)) { rebuildHubProjectPresentations() }
+      }
+    default:
+      break
+    }
+  }
+
+  /// A rebuild the person caused (a reorder, hiding a project, switching
+  /// one): it shows at once, and ends any settle window.
+  private func rebuildHubProjectPresentationsNow() {
+    if resumeSettle.deadline != nil {
+      resumeSettle.end()
+      resumeSettleTask?.cancel()
+      resumeSettleTask = nil
+    }
+    rebuildHubProjectPresentations()
+  }
+
   private func rebuildHubProjectPresentations() {
     let focusedProjects = hubProjects
     // A machine whose work is not listed (offline past its reconnect window,
@@ -1339,7 +1386,7 @@ struct HubScreen: View {
       // An asleep ADE Cloud computer lists its saved work too, also when this
       // phone never connected to it, when no other computer is connected, and
       // when it was paired for a project that is no longer open.
-      machines: (machineFleet.machines.filter { $0.isWanted || $0.isCloud } + machineFleet.restingCloudMachines)
+      machines: (hubListedMachines + machineFleet.restingCloudMachines)
         .map(hubMachineWithListedWork),
       resolver: resolver,
       focusedMachineKey: syncService.focusedMachineKey
@@ -1437,20 +1484,30 @@ struct HubScreen: View {
         return false
       }
     }
-    if join != accountJoin { accountJoin = join }
-    if duplicates != duplicatePresentations { duplicatePresentations = duplicates }
+    let sections = hubLocalSections(local, merge: merge)
+    // Right after the app comes back, computers reconnecting one by one would
+    // each re-sort the rows; the cards, and what taps and selection resolve
+    // them through, wait until the window ends, unless a chat newly needs the
+    // person (`HubResumeSettle`).
+    let holdsRows = resumeSettle.holds(
+      shown: hubProjectPresentations + duplicatePresentations + localSections.flatMap(\.presentations),
+      next: nextPresentations + duplicates + sections.flatMap(\.presentations)
+    )
+    if !holdsRows {
+      if join != accountJoin { accountJoin = join }
+      if accountOnly != accountOnlyProjects { accountOnlyProjects = accountOnly }
+      if duplicates != duplicatePresentations { duplicatePresentations = duplicates }
+      if sections != localSections { localSections = sections }
+      // A ticked card that left the list is no longer selected.
+      let selectable = Set(nextPresentations.map(\.project.id) + sections.flatMap { $0.presentations.map(\.project.id) })
+      if !selectedIds.isSubset(of: selectable) { selectedIds.formIntersection(selectable) }
+    }
     hiddenMatched.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     if hiddenMatched != hiddenEntries { hiddenEntries = hiddenMatched }
-    let sections = hubLocalSections(local, merge: merge)
-    if sections != localSections { localSections = sections }
-    // A ticked card that left the list is no longer selected.
-    let selectable = Set(nextPresentations.map(\.project.id) + sections.flatMap { $0.presentations.map(\.project.id) })
-    if !selectedIds.isSubset(of: selectable) { selectedIds.formIntersection(selectable) }
     let byId = accountProjects.governsHub
       ? Dictionary(accountProjects.liveProjects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
       : [:]
     if byId != accountProjectById { accountProjectById = byId }
-    if accountOnly != accountOnlyProjects { accountOnlyProjects = accountOnly }
     // A project merged into another on the account keeps its place as the
     // project it became.
     if let redirected = hubRedirectedOrder(projectOrder, through: accountProjects.mergedTargets) {
@@ -1467,10 +1524,13 @@ struct HubScreen: View {
     nextPresentations = hubOrderedPresentations(nextPresentations, order: projectOrder) { cardId in
       join.accountIdByCardId[cardId] ?? cardId
     }
-    if nextPresentations != hubProjectPresentations {
+    if !holdsRows, nextPresentations != hubProjectPresentations {
       hubProjectPresentations = nextPresentations
     }
     placeNewProjects(nextPresentations)
+    // Activity reads which chats the shown cards list; while the cards are
+    // held it waits with them, and the window's last rebuild publishes it.
+    guard !holdsRows else { return }
     publishActivityHiddenChats(
       cards: focusedRosters.map { ($0.project.id, merge.mergedRosters[$0.project.id] ?? $0.roster, true) }
         + merge.extraProjects.map { ($0.summary.id, Optional($0.roster), false) },

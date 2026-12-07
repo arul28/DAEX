@@ -1,3 +1,4 @@
+import Speech
 import SwiftUI
 
 /// Settings › Chat: the chat settings that live on the connected machine, in
@@ -7,6 +8,7 @@ import SwiftUI
 /// machine, read with `projectConfig.get` and written with `ai.updateConfig`
 /// like the desktop, so a change here shows there. The transcript and
 /// composer looks are how the desktop draws, so they stay on the desktop.
+/// Dictation is this phone's own and shows connected or not.
 struct SettingsChatPage: View {
   let syncService: SyncService
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -42,6 +44,9 @@ struct SettingsChatPage: View {
 
   var body: some View {
     ADESettingsPage(route: .chat) {
+      if SpeechDictationService.isAvailable {
+        SettingsDictationSection()
+      }
       if !connected {
         ADESettingsNotice(message: SettingsPageCopy.connectMachine)
       } else {
@@ -427,3 +432,90 @@ private enum SettingsChatTopic: CaseIterable {
     }
   }
 }
+
+// MARK: - Dictation
+
+/// The language dictation listens for. Automatic follows the phone's own
+/// languages (`DictationLanguage`); the list is every language the on-device
+/// transcriber knows. Saved on this phone.
+struct SettingsDictationSection: View {
+  #if DEBUG
+  /// Fixture languages for the preview screen; the simulator's transcriber
+  /// supports none.
+  var previewLanguages: [Locale]?
+  #endif
+  @AppStorage(DictationLanguage.storageKey) private var choice = ""
+  @State private var languages: [Locale] = []
+  @State private var automatic: Locale?
+
+  var body: some View {
+    ADESettingsSection(
+      "Dictation",
+      hint: "Saved on this phone. Speech is turned into text on the phone and never uploaded; a language used for the first time downloads once.",
+      symbol: "mic.fill",
+      tint: .teal
+    ) {
+      ADESettingsRows {
+        ADESettingsRow(title: "Language") {
+          ADEMenu {
+            Picker("Language", selection: $choice) {
+              Text(automaticLabel).tag("")
+              ForEach(languages, id: \.self) { locale in
+                Text(DictationLanguage.displayName(locale)).tag(locale.identifier(.bcp47))
+              }
+            }
+          } label: {
+            ADESettingsMenuLabel(text: currentLabel)
+          }
+          .disabled(languages.isEmpty)
+          .accessibilityLabel("Dictation language")
+          .accessibilityValue(choice.isEmpty ? automaticLabel : currentLabel)
+        }
+      }
+    }
+    .task { await load() }
+  }
+
+  private var automaticLabel: String {
+    automatic.map { "Automatic (\(DictationLanguage.displayName($0)))" } ?? "Automatic"
+  }
+
+  /// The row's value: the menu's own "Automatic (English (United States))"
+  /// would crowd the title, so the row says just "Automatic".
+  private var currentLabel: String {
+    guard !choice.isEmpty else { return "Automatic" }
+    let picked = languages.first { $0.identifier(.bcp47) == choice } ?? Locale(identifier: choice)
+    return DictationLanguage.displayName(picked)
+  }
+
+  private func load() async {
+    var supported = await SpeechTranscriber.supportedLocales
+    #if DEBUG
+    if let previewLanguages { supported = previewLanguages }
+    #endif
+    languages = supported.sorted {
+      DictationLanguage.displayName($0).localizedCaseInsensitiveCompare(DictationLanguage.displayName($1)) == .orderedAscending
+    }
+    automatic = DictationLanguage.bestLocale(choice: "", preferredLanguages: Locale.preferredLanguages, supported: supported)
+  }
+}
+
+#if DEBUG
+/// `-adePreviewScreen settings-chat`: Settings › Chat with no machine, which
+/// leaves the phone's own Dictation section (over fixture languages) and the
+/// connect notice.
+struct SettingsChatPreviewHost: View {
+  @EnvironmentObject private var syncService: SyncService
+
+  var body: some View {
+    NavigationStack {
+      ADESettingsPage(route: .chat) {
+        SettingsDictationSection(
+          previewLanguages: ["en-US", "en-GB", "de-DE", "es-ES", "es-MX", "fr-FR", "ja-JP", "zh-CN"].map(Locale.init(identifier:))
+        )
+        ADESettingsNotice(message: SettingsPageCopy.connectMachine)
+      }
+    }
+  }
+}
+#endif

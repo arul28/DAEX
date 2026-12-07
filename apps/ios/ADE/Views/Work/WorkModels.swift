@@ -2569,12 +2569,15 @@ final class WorkArtifactLoadScope {
   func end() { isActive = false }
 }
 
+/// Lets go of a loaded video: deletes a one-load temp file, and unpins a file
+/// played from the proof media cache so it can be evicted again.
 func workRemoveLoadedArtifactTempFile(_ content: WorkLoadedArtifactContent?) {
-  guard case .video(let url) = content,
-        url.isFileURL,
-        url.lastPathComponent.hasPrefix("ade-work-artifact-") else {
+  guard case .video(let url) = content, url.isFileURL else { return }
+  if WorkProofMediaCache.isCached(url) {
+    WorkProofMediaCache.unpin(url)
     return
   }
+  guard url.lastPathComponent.hasPrefix("ade-work-artifact-") else { return }
   try? FileManager.default.removeItem(at: url)
 }
 

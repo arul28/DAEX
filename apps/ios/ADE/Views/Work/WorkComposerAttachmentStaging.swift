@@ -737,12 +737,15 @@ enum WorkComposerDraftAttachmentCache {
 
 /// Which attachment picker a composer currently has open.
 ///
-/// One mode, not three booleans. The three are mutually exclusive — a composer
-/// cannot present a photo sheet, a document browser, and a video sheet at once
-/// — and three sibling `Bool`s are that invariant with nothing enforcing it,
-/// threaded through five files as six separate props.
+/// One mode, not four booleans. They are mutually exclusive — a composer
+/// cannot present a photo sheet, the camera, a document browser, and a video
+/// sheet at once — and sibling `Bool`s are that invariant with nothing
+/// enforcing it, threaded through five files as separate props.
 enum WorkComposerPicker: Equatable {
   case photos
+  /// Take a photo with the camera; offered only where there is one
+  /// (`workComposerCameraAvailable`).
+  case camera
   case files
   case videos
 }
@@ -767,9 +770,9 @@ extension Binding where Value == WorkComposerPicker? {
   }
 }
 
-/// Adds "Attach file…" and "Attach video…" to a composer. The photo picker's
-/// `.images` filter lives in `workChatAttachmentPicker`; these are the two
-/// routes it cannot serve.
+/// Adds "Take Photo", "Attach file…" and "Attach video…" to a composer. The
+/// photo picker's `.images` filter lives in `workChatAttachmentPicker`; these
+/// are the routes it cannot serve.
 private struct WorkChatFileAttachmentPickerModifier: ViewModifier {
   @Binding var presentedPicker: WorkComposerPicker?
   @Binding var attachments: [WorkChatInputAttachment]
@@ -808,8 +811,29 @@ private struct WorkChatFileAttachmentPickerModifier: ViewModifier {
         videoItems = []
         Task { await appendVideos(newItems) }
       }
+      .fullScreenCover(isPresented: Binding(
+        get: { presentedPicker == .camera && !workComposerCameraAccessDenied },
+        set: { if !$0, presentedPicker == .camera { presentedPicker = nil } }
+      )) {
+        WorkComposerCameraView(
+          onCapture: { image in
+            presentedPicker = nil
+            Task { await workChatAppendCapturedPhoto(image, to: $attachments) }
+          },
+          onCancel: { presentedPicker = nil }
+        )
+        .ignoresSafeArea()
+      }
       .onChange(of: presentedPicker) { previous, current in
+        if current == .camera, workComposerCameraAccessDenied {
+          // The camera would open to a blank "no access" screen; say what to
+          // change instead.
+          presentedPicker = nil
+          appendFailure("Camera access is off for \(Brand.name). Turn it on in Settings to take a photo.")
+          return
+        }
         if previous == .videos && current != .videos { onDismiss() }
+        if previous == .camera && current != .camera { onDismiss() }
       }
   }
 

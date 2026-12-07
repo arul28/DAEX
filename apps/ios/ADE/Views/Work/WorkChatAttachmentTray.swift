@@ -821,13 +821,7 @@ private struct WorkChatAttachmentPickerModifier: ViewModifier {
           markAttachment(id: id, failed: "This image could not be read.")
           continue
         }
-        // Decoding a full camera photo and re-encoding it as JPEG (up to five
-        // qualities per size) takes seconds; keep it off the main thread.
-        let encoded = await Task.detached(priority: .userInitiated) { () -> WorkChatEncodedPickedImage in
-          guard let image = UIImage(data: data) else { return .unreadable }
-          guard let encoded = workChatJPEGDataForUpload(image) else { return .tooLarge }
-          return .ready(image: encoded.image, data: encoded.data)
-        }.value
+        let encoded = await workChatEncodePhotoForUpload { UIImage(data: data) }
         switch encoded {
         case .unreadable:
           markAttachment(id: id, failed: "This image could not be read.")
@@ -866,10 +860,45 @@ private struct WorkChatAttachmentPickerModifier: ViewModifier {
   }
 }
 
-private enum WorkChatEncodedPickedImage: Sendable {
+private enum WorkChatEncodedImage: Sendable {
   case unreadable
   case tooLarge
   case ready(image: UIImage, data: Data)
+}
+
+/// Decodes a photo and renders its upload JPEG off the main thread: a full
+/// camera photo re-encoded (up to five qualities per size) takes seconds.
+private func workChatEncodePhotoForUpload(_ decode: @escaping @Sendable () -> UIImage?) async -> WorkChatEncodedImage {
+  await Task.detached(priority: .userInitiated) { () -> WorkChatEncodedImage in
+    guard let image = decode() else { return .unreadable }
+    guard let encoded = workChatJPEGDataForUpload(image) else { return .tooLarge }
+    return .ready(image: encoded.image, data: encoded.data)
+  }.value
+}
+
+/// A photo taken with the composer's camera, attached exactly as a picked one
+/// is: a loading tile at once, then the same downscale and JPEG steps off the
+/// main thread, under the same size cap and attachment limit.
+@MainActor
+func workChatAppendCapturedPhoto(_ photo: UIImage, to attachments: Binding<[WorkChatInputAttachment]>) async {
+  guard attachments.wrappedValue.count < workChatInputAttachmentLimit else { return }
+  let id = UUID()
+  let filename = "photo-\(id.uuidString.prefix(8)).jpg"
+  attachments.wrappedValue.append(WorkChatInputAttachment(id: id, filename: filename, state: .loading))
+  let encoded = await workChatEncodePhotoForUpload { photo }
+  guard let index = attachments.wrappedValue.firstIndex(where: { $0.id == id }) else { return }
+  switch encoded {
+  case .ready(let image, let data):
+    attachments.wrappedValue[index] = WorkChatInputAttachment(
+      id: id,
+      image: image,
+      uploadData: data,
+      filename: filename,
+      state: .ready
+    )
+  case .tooLarge, .unreadable:
+    attachments.wrappedValue[index].state = .failed("This photo could not be prepared for upload.")
+  }
 }
 
 extension View {

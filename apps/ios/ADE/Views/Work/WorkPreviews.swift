@@ -1789,6 +1789,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// Settings › Agents with three spend caps and spend so far. See
   /// `SpendCapPreviewHost` (`SettingsSpendCapPage.swift`).
   case settingsSpendCap = "settings-spend-cap"
+  /// Settings › Chat with no machine: the phone's own Dictation language row.
+  /// See `SettingsChatPreviewHost`.
+  case settingsChat = "settings-chat"
   /// The Work list's slim "Couldn't load your chats" notice. See
   /// `WorkLoadNoticePreviewHost`.
   case workLoadNotice = "work-load-notice"
@@ -2024,6 +2027,8 @@ struct ADEPreviewScreenHost: View {
       SettingsIntegrationsPreviewHost()
     case .settingsSpendCap:
       SpendCapPreviewHost()
+    case .settingsChat:
+      SettingsChatPreviewHost()
     case .settingsMachinePage:
       SettingsMachinesPreviewHost(showsPage: true)
     case .settingsMachinePageFailing:

@@ -330,8 +330,11 @@ final class SpeechDictationService: ObservableObject {
     let box = self.box
     box.finalizedTranscript = ""
 
+    let locale = await DictationLanguage.resolvedLocale()
+    try checkStartStillCurrent(generation)
+    DictationLanguage.noteActiveLocale(locale)
     let transcriber = SpeechTranscriber(
-      locale: Self.preferredLocale,
+      locale: locale,
       transcriptionOptions: [],
       reportingOptions: [.volatileResults],
       attributeOptions: []
@@ -345,7 +348,7 @@ final class SpeechDictationService: ObservableObject {
     // here surface as `transcriptionUnavailable` so the UI can degrade.
     do {
       isPreparing = true
-      try await ensureModel(transcriber: transcriber, locale: Self.preferredLocale)
+      try await ensureModel(transcriber: transcriber, locale: locale)
       isPreparing = false
       try checkStartStillCurrent(generation)
     } catch is CancellationError {
@@ -490,13 +493,6 @@ final class SpeechDictationService: ObservableObject {
 
   // MARK: - Locale / asset management
 
-  /// Preferred dictation locale — US English, the locale the ADE glossary is
-  /// tuned for. The current device locale is tried as a fallback.
-  @available(iOS 26.0, *)
-  private static var preferredLocale: Locale {
-    Locale(identifier: "en-US")
-  }
-
   /// Ensure the transcriber's locale assets are installed, downloading and
   /// reserving them if needed. Mirrors Apple's documented `AssetInventory`
   /// flow.
@@ -516,6 +512,11 @@ final class SpeechDictationService: ObservableObject {
     // Reserve the locale if it isn't already reserved.
     let reserved = await AssetInventory.reservedLocales
     if !reserved.contains(where: { $0.identifier(.bcp47) == locale.identifier(.bcp47) }) {
+      // An app may hold only a few reserved languages. Picking another one in
+      // Settings must not run out of them, so free one first.
+      if reserved.count >= AssetInventory.maximumReservedLocales, let freed = reserved.first {
+        _ = await AssetInventory.release(reservedLocale: freed)
+      }
       try await AssetInventory.reserve(locale: locale)
     }
   }
@@ -571,5 +572,84 @@ final class DictationBufferConverter: @unchecked Sendable {
 
     guard status != .error else { throw ConversionError.conversionFailed(nsError) }
     return outputBuffer
+  }
+}
+
+// MARK: - Dictation language
+
+/// Which language dictation listens for. Automatic, the default, follows the
+/// phone's preferred languages and takes the first one the on-device
+/// transcriber supports; Settings › Chat › Dictation can pick one instead.
+/// Saved on this phone only, like Appearance.
+enum DictationLanguage {
+  /// `UserDefaults` key: empty is Automatic, otherwise a BCP 47 identifier.
+  static let storageKey = "ade.dictation.locale.v1"
+  /// The language of the last recording, so cleanup knows whether the English
+  /// fillers apply to its transcript.
+  private static let activeLanguageKey = "ade.dictation.activeLanguage.v1"
+  /// Used when none of the phone's languages can be transcribed.
+  static let fallbackIdentifier = "en-US"
+
+  static var savedChoice: String {
+    UserDefaults.standard.string(forKey: storageKey) ?? ""
+  }
+
+  /// The language code ("en", "de") of the last recording; nil before the
+  /// first one.
+  static var activeLanguageCode: String? {
+    UserDefaults.standard.string(forKey: activeLanguageKey)
+  }
+
+  static func noteActiveLocale(_ locale: Locale) {
+    UserDefaults.standard.set(locale.language.languageCode?.identifier, forKey: activeLanguageKey)
+  }
+
+  /// The locale the next recording uses.
+  @available(iOS 26.0, *)
+  static func resolvedLocale() async -> Locale {
+    let supported = await SpeechTranscriber.supportedLocales
+    return bestLocale(choice: savedChoice, preferredLanguages: Locale.preferredLanguages, supported: supported)
+      ?? Locale(identifier: fallbackIdentifier)
+  }
+
+  /// The saved choice when it can still be transcribed, else the first of the
+  /// phone's preferred languages that can, else US English.
+  static func bestLocale(choice: String, preferredLanguages: [String], supported: [Locale]) -> Locale? {
+    if !choice.isEmpty, let saved = match(choice, in: supported) { return saved }
+    for preferred in preferredLanguages {
+      if let found = match(preferred, in: supported) { return found }
+    }
+    return match(fallbackIdentifier, in: supported)
+  }
+
+  /// "es-MX" finds es-MX; failing that, the same language (and script) in its
+  /// likeliest region ("zh-Hant" → zh-TW, "fr" → fr-FR), then in the phone's
+  /// region, then any locale of that language.
+  static func match(_ identifier: String, in supported: [Locale]) -> Locale? {
+    let wanted = Locale(identifier: identifier)
+    let wantedTag = wanted.identifier(.bcp47)
+    if let exact = supported.first(where: { $0.identifier(.bcp47) == wantedTag }) { return exact }
+    guard let language = wanted.language.languageCode else { return nil }
+    let languageMatches = supported
+      .filter { $0.language.languageCode == language }
+      .sorted { $0.identifier(.bcp47) < $1.identifier(.bcp47) }
+    guard !languageMatches.isEmpty else { return nil }
+    // Traditional Chinese stays Traditional (zh-Hant-HK never lands on zh-CN).
+    func script(_ locale: Locale) -> Locale.Script? {
+      Locale.Language(identifier: locale.language.maximalIdentifier).script
+    }
+    let wantedScript = script(wanted)
+    let sameScript = languageMatches.filter { script($0) == wantedScript }
+    let sameLanguage = sameScript.isEmpty ? languageMatches : sameScript
+    let likelyRegion = Locale.Language(identifier: wanted.language.maximalIdentifier).region
+    for region in [wanted.region, likelyRegion, Locale.current.region].compactMap({ $0 }) {
+      if let found = sameLanguage.first(where: { $0.region == region }) { return found }
+    }
+    return sameLanguage.first
+  }
+
+  /// "German (Germany)", in the phone's own language.
+  static func displayName(_ locale: Locale) -> String {
+    Locale.current.localizedString(forIdentifier: locale.identifier) ?? locale.identifier(.bcp47)
   }
 }

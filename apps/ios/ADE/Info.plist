@@ -95,7 +95,7 @@
     <string>_ade-sync._tcp</string>
   </array>
   <key>NSCameraUsageDescription</key>
-  <string>DAEX scans your computer's pairing code to connect.</string>
+  <string>DAEX uses the camera to scan your computer's pairing code and to take photos you attach to a chat.</string>
   <key>NSFaceIDUsageDescription</key>
   <string>DAEX uses Face ID before it shows or copies a saved password.</string>
   <key>NSLocalNetworkUsageDescription</key>
@@ -104,6 +104,8 @@
   <string>DAEX uses the microphone to dictate prompts. Audio is transcribed on your device and is never uploaded.</string>
   <key>NSUserTrackingUsageDescription</key>
   <string>DAEX shares a one-way hash of your account email with Gravity, its ad partner, to show more relevant ads in DAEX Cloud chats. Ads still show if you say no.</string>
+  <key>NSPhotoLibraryAddUsageDescription</key>
+  <string>DAEX saves the proof videos you choose to your photo library. It only adds them and never reads your photos.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>DAEX transcribes your dictated prompts on device so you can speak instead of type. Speech is processed locally.</string>
   <key>UIApplicationSceneManifest</key>

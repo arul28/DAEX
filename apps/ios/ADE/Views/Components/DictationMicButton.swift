@@ -210,7 +210,7 @@ struct DictationMicButton: View {
     guard !trimmedRaw.isEmpty else { return }
 
     // 1. Deterministic clean (instant).
-    let cleaned = DictationCleanup.clean(trimmedRaw, glossary: .shared)
+    let cleaned = DictationCleanup.clean(trimmedRaw, glossary: .forActiveDictation)
     guard !cleaned.isEmpty else { return }
 
     // 2. Append at end with smart spacing, recording the inserted span so we

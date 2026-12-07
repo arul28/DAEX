@@ -1,3 +1,4 @@
+import Photos
 import SwiftUI
 import UIKit
 
@@ -627,7 +628,7 @@ private struct WorkProofPage: View {
         WorkProofZoomableImage(image: image)
           .accessibilityLabel(WorkProofRowModel(artifact: artifact).accessibilityLabel)
       case .video(let url), .remoteURL(let url):
-        WorkProofVideoPage(url: url, isVideo: workArtifactIsVideo(artifact))
+        WorkProofVideoPage(url: url, isVideo: workArtifactIsVideo(artifact), artifact: artifact)
       case .videoOnDemand(let sizeBytes):
         WorkArtifactPlayPlaceholder(sizeBytes: sizeBytes, tint: Color.white.opacity(0.72), onPlay: onPlay)
       case .text(let text):
@@ -663,14 +664,22 @@ private struct WorkProofPage: View {
 }
 
 /// Videos use AVKit's full-screen player, which brings its own play
-/// control. Anything else at a media URL just says what it is.
+/// control, with Save to Photos under it. Anything else at a media URL just
+/// says what it is.
 private struct WorkProofVideoPage: View {
   let url: URL
   let isVideo: Bool
+  let artifact: ComputerUseArtifactSummary
 
   var body: some View {
     if isVideo {
-      WorkArtifactVideoPlayerView(url: url)
+      VStack(spacing: 12) {
+        WorkArtifactVideoPlayerView(url: url)
+        WorkProofSaveToPhotosPill(url: url, artifact: artifact)
+          .id(url)
+          // Clear of the page dots the viewer draws along the bottom.
+          .padding(.bottom, 36)
+      }
     } else {
       VStack(spacing: 12) {
         Image(systemName: "play.rectangle")
@@ -679,6 +688,113 @@ private struct WorkProofVideoPage: View {
         Text("Video")
           .font(.subheadline)
           .foregroundStyle(Color.white.opacity(0.72))
+      }
+    }
+  }
+}
+
+// MARK: - Save to Photos
+
+/// One tap saves the proof video to the photo library: Save, Saving…, Saved,
+/// or what went wrong (tap again to retry). Asks for add-only access, so
+/// DAEX can put videos in the library but never read it. The file comes from
+/// `WorkProofMediaCache.localVideo`.
+private struct WorkProofSaveToPhotosPill: View {
+  let url: URL
+  let artifact: ComputerUseArtifactSummary
+
+  private enum Phase: Equatable {
+    case idle
+    case saving
+    case saved
+    case notAllowed
+    case failed
+  }
+
+  @State private var phase: Phase = .idle
+
+  var body: some View {
+    Button(action: save) {
+      HStack(spacing: 6) {
+        icon
+        Text(title)
+          .lineLimit(1)
+      }
+      .font(.system(size: 14, weight: .semibold))
+      .foregroundStyle(foreground)
+      .padding(.horizontal, 16)
+      .frame(minHeight: 36)
+      .background(Color.white.opacity(phase == .saved ? 0.10 : 0.18), in: Capsule())
+      .contentShape(Capsule())
+    }
+    .buttonStyle(.plain)
+    .disabled(phase == .saving || phase == .saved)
+    .animation(.snappy(duration: 0.2), value: phase)
+    .accessibilityLabel(accessibilityTitle)
+  }
+
+  @ViewBuilder
+  private var icon: some View {
+    switch phase {
+    case .saving:
+      ProgressView().controlSize(.small).tint(Color.white)
+    case .saved:
+      Image(systemName: "checkmark.circle.fill")
+    case .notAllowed, .failed:
+      Image(systemName: "exclamationmark.triangle.fill")
+    case .idle:
+      Image(systemName: "square.and.arrow.down")
+    }
+  }
+
+  private var title: String {
+    switch phase {
+    case .idle: return "Save to Photos"
+    case .saving: return "Saving…"
+    case .saved: return "Saved to Photos"
+    case .notAllowed: return "Allow Photos in Settings"
+    case .failed: return "Couldn't save · Retry"
+    }
+  }
+
+  private var accessibilityTitle: String {
+    switch phase {
+    case .notAllowed: return "\(Brand.name) can't add to Photos. Allow it in Settings, then try again."
+    case .failed: return "Couldn't save the video. Retry."
+    default: return title
+    }
+  }
+
+  private var foreground: Color {
+    switch phase {
+    case .notAllowed, .failed: return Color(red: 1, green: 0.78, blue: 0.42)
+    default: return Color.white
+    }
+  }
+
+  private func save() {
+    phase = .saving
+    Task { @MainActor in
+      do {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+          phase = .notAllowed
+          ADEHaptics.error()
+          return
+        }
+        let file = try await WorkProofMediaCache.localVideo(for: url, artifactId: artifact.id)
+        // A streamed video's cached copy is pinned for this save only; the
+        // chat holds the link, not the file, so nothing else lets it go.
+        defer { if !url.isFileURL { WorkProofMediaCache.unpin(file) } }
+        try await PHPhotoLibrary.shared().performChanges {
+          _ = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: file)
+        }
+        phase = .saved
+        ADEHaptics.success()
+      } catch {
+        CrashReporting.capture(error, context: ["area": "proof_save_to_photos"])
+        phase = .failed
+        ADEHaptics.error()
       }
     }
   }

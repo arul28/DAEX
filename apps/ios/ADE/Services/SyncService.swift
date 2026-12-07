@@ -11936,6 +11936,7 @@ final class SyncService: ObservableObject {
     if let dir = Self.workSessionsCacheDirectory {
       try? FileManager.default.removeItem(at: dir)
     }
+    WorkProofMediaCache.removeAll()
     URLCache.shared.removeAllCachedResponses()
     MobileUsageQuotaStore.shared.purgeAll()
     removeSavedListMarks()
@@ -12181,6 +12182,8 @@ final class SyncService: ObservableObject {
     if let dir = Self.workSessionsCacheDirectory {
       try? FileManager.default.removeItem(at: dir)
     }
+    // Downloaded proof videos: recordings of the account's computers.
+    WorkProofMediaCache.removeAll()
     // Answers the URL loading system kept on disk (`Cache.db`; account
     // requests use `URLSession.adeAccount` and keep none, older builds did),
     // and each computer's usage limits, which name its provider sign-ins.
