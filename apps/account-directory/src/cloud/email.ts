@@ -5,7 +5,7 @@
  */
 
 export const RESEND_URL = "https://api.resend.com/emails";
-const CLERK_USERS_URL = "https://api.clerk.com/v1/users";
+export const CLERK_USERS_URL = "https://api.clerk.com/v1/users";
 export const FROM_ADDRESS = "DAEX <notifications@daex.dev>";
 export const REQUEST_TIMEOUT_MS = 10_000;
 export const LOGO_URL = "https://daex.dev/logo.png";

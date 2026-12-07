@@ -235,11 +235,16 @@ starts off; `LIFECYCLE_EMAILS=0` (a Worker var) stops every send.
 | `lifecycle-status` | Each campaign, on or off, and its send log by outcome |
 | `lifecycle-set <campaign> on\|off` | Turns a campaign on or off. The cron (minute 7 of every ten) runs the `cron` campaigns that are on |
 | `winback <recipients.csv> [--confirm]` | The win-back email for the CSV's `user_id` column, 50 accounts a request. Without `--confirm` it is a dry run: what each account would get, nothing written or sent. `--confirm` needs `lifecycle-set winback on` |
+| `launch-live [--ph-link <url>] [--confirm] [--offset N]` | The one-time launch letter (`launch_live`, category `product_news`, no holdout) to every eligible Clerk account, 50 a request, oldest first. Without `--confirm` it is a dry run: the email and the counts, nothing written or sent. `--confirm` needs `--ph-link` (the Product Hunt link that replaces `[PH_LINK]`; the server refuses a missing link or the placeholder) and `lifecycle-set launch_live on`. Sends are spaced about half a second apart (Resend's rate limit). A `--confirm` run ends with a catch-up pass from the start (an account deleted mid-run shifts the pages) and exits non-zero while any account is still failed or waiting. `--offset` resumes a stopped run; a re-run never emails anyone twice and retries a failed send after 10 minutes |
 
 Every send re-checks the account (deleted, internal, opted out of all tips or
 of the campaign's category, already sent, the cap of 1 email in 3 days and 2
 in 7 days, the day-2 welcome email included) and holds out a fixed ~10% per
-campaign (logged `held_out`, no email). The CSV stays outside the repo.
+campaign (logged `held_out`, no email), except `launch_live`, which has no
+holdout. `launch_live` also skips anyone in the 2026-12-04 win-back (sent or
+held out), anyone with a lifecycle email in the last 7 days, and anyone with
+the welcome email in the last 7 days or still to come. The CSV stays outside
+the repo.
 
 ## Testing ads end to end
 

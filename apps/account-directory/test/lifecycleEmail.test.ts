@@ -34,19 +34,21 @@ const ownerCall = (env: ReturnType<typeof environment>, body: unknown, token = O
   }), env);
 
 /** Fixture accounts, picked once: the first ids the campaign holds out and sends to. */
-async function pickIds(prefix: string, heldOut: boolean, count: number): Promise<string[]> {
+async function pickIds(prefix: string, heldOut: boolean, count: number, campaign = "winback"): Promise<string[]> {
   const ids: string[] = [];
   for (let index = 0; ids.length < count; index += 1) {
     const id = `user_${prefix}${index}`;
-    if (await isHeldOut("winback", id) === heldOut) ids.push(id);
+    if (await isHeldOut(campaign, id) === heldOut) ids.push(id);
   }
   return ids;
 }
 
 describe("lifecycle email guards", () => {
-  let resendCalls: Array<{ to: string; from: string; html: string }>;
+  let resendCalls: Array<{ to: string; from: string; html: string; subject: string; text: string; headers: Record<string, string> }>;
   let events: Array<{ event: string; variant: string }>;
   let clerk: Record<string, { status?: number; internal?: boolean }>;
+  /** Every Clerk account, oldest first, for the list call. */
+  let clerkList: string[];
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -54,7 +56,14 @@ describe("lifecycle email guards", () => {
     resendCalls = [];
     events = [];
     clerk = {};
+    clerkList = [];
     vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit = {}) => {
+      if (String(url).startsWith("https://api.clerk.com/v1/users?")) {
+        const query = new URL(String(url)).searchParams;
+        expect(query.get("order_by")).toBe("+created_at");
+        const offset = Number(query.get("offset"));
+        return Response.json(clerkList.slice(offset, offset + Number(query.get("limit"))).map((id) => ({ id })));
+      }
       if (String(url).startsWith("https://api.clerk.com/v1/users/")) {
         const account = decodeURIComponent(String(url).split("/").pop()!);
         if (clerk[account]?.status) return new Response("{}", { status: clerk[account]!.status });
@@ -70,6 +79,9 @@ describe("lifecycle email guards", () => {
           to: String(body.to[0]).split("@")[0]!,
           from: String(body.from),
           html: String(body.html),
+          subject: String(body.subject),
+          text: String(body.text),
+          headers: body.headers,
         });
         return new Response("{}", { status: 200 });
       }
@@ -178,5 +190,104 @@ describe("lifecycle email guards", () => {
     const answer = await (await ownerCall(env, { action: "send", campaign: "winback", userIds: [first, second], confirm: true })).json() as { recipients: Array<{ result: string; reason?: string }> };
     expect(answer.recipients.map((entry) => entry.reason)).toEqual(["category_opted_out", "opted_out"]);
     expect(resendCalls.map((call) => call.to)).toEqual([third]);
+  });
+
+  it("launch_live: every eligible Clerk account, no holdout, the launch exclusions, a log row per send, and no send without the Product Hunt link", async () => {
+    const data = sqliteD1();
+    const env = environment(data.DB);
+    const [ok, optedOut, newsOut, team, winbackSent, winbackHeld, recentLifecycle, oldLifecycle, recentWelcome, pendingWelcome, oldWelcome] = await pickIds("l", false, 11, "launch_live");
+    // In the 10% every other campaign holds out: this one has no holdout, so it gets the email.
+    const [held] = await pickIds("lh", true, 1, "launch_live");
+    const named = [ok, held, optedOut, newsOut, team, winbackSent, winbackHeld, recentLifecycle, oldLifecycle, recentWelcome, pendingWelcome, oldWelcome] as string[];
+    const filler = Array.from({ length: 45 }, (_, index) => `user_fill${index}`);
+    clerkList = [...named, ...filler];
+    data.exec("insert into email_opt_outs (user_id, opted_out_at) values (?, ?)", optedOut, NOW - 30 * DAY);
+    data.exec("insert into email_category_opt_outs (user_id, category, opted_out_at) values (?, 'product_news', ?)", newsOut, NOW - 30 * DAY);
+    clerk[team!] = { internal: true };
+    const logRow = "insert into lifecycle_email_log (user_id, campaign_id, occurrence, outcome, claimed_at, sent_at) values (?, ?, ?, ?, ?, ?)";
+    data.exec(logRow, winbackSent, "winback", "", "sent", NOW - 9 * DAY, NOW - 9 * DAY);
+    data.exec(logRow, winbackHeld, "winback", "", "held_out", NOW - 9 * DAY, null);
+    data.exec(logRow, recentLifecycle, "weekly_digest", "2026-W48", "sent", NOW - 5 * DAY, NOW - 5 * DAY);
+    data.exec(logRow, oldLifecycle, "weekly_digest", "2026-W46", "sent", NOW - 10 * DAY, NOW - 10 * DAY);
+    const welcomeRow = "insert into welcome_emails (user_id, signed_up_at, due_at, finished_at, outcome) values (?, ?, ?, ?, ?)";
+    data.exec(welcomeRow, recentWelcome, NOW - 5 * DAY, NOW - 4 * DAY, NOW - 4 * DAY, "sent");
+    data.exec(welcomeRow, pendingWelcome, NOW - 60_000, NOW + DAY, null, null);
+    data.exec(welcomeRow, oldWelcome, NOW - 20 * DAY, NOW - 19 * DAY, NOW - 19 * DAY, "sent");
+    const logBefore = data.rows("select * from lifecycle_email_log order by user_id, campaign_id");
+    const expected = {
+      [ok!]: "sent",
+      [held!]: "sent",
+      [oldLifecycle!]: "sent",
+      [oldWelcome!]: "sent",
+      [optedOut!]: "skipped:opted_out",
+      [newsOut!]: "skipped:category_opted_out",
+      [team!]: "skipped:internal",
+      [winbackSent!]: "skipped:winback_recipient",
+      [winbackHeld!]: "skipped:winback_held_out",
+      [recentLifecycle!]: "skipped:recent_lifecycle_email",
+      [recentWelcome!]: "skipped:recent_welcome_email",
+      [pendingWelcome!]: "skipped:welcome_pending",
+    };
+    type Page = { dryRun: boolean; listed: number; nextOffset: number | null; from: string; holdout: boolean; preview?: { subject: string; text: string }; recipients: Array<{ userId: string; result: string; reason?: string }> };
+    const outcome = (list: Page["recipients"]) => Object.fromEntries(list.map((entry) => [entry.userId, entry.reason ? `${entry.result}:${entry.reason}` : entry.result]));
+    const run = async (extra: Record<string, unknown>) => {
+      const pages: Page[] = [];
+      for (let offset: number | null = 0; offset !== null; offset = pages.at(-1)!.nextOffset) {
+        // A real send spaces its emails (Resend's rate limit): move the fake clock until the page answers.
+        let done = false;
+        const pending = ownerCall(env, { action: "send", campaign: "launch_live", offset, ...extra }).finally(() => { done = true; });
+        while (!done) await vi.advanceTimersByTimeAsync(600);
+        const response = await pending;
+        expect(response.status).toBe(200);
+        pages.push(await response.json() as Page);
+      }
+      return pages;
+    };
+
+    // The dry run: every page read, what each account would get, and nothing happens.
+    const dry = await run({});
+    expect(dry.map((page) => [page.listed, page.nextOffset])).toEqual([[50, 50], [7, null]]);
+    expect(dry[0]!).toMatchObject({ dryRun: true, holdout: false, from: "DAEX Support <support@daex.dev>" });
+    expect(dry[0]!.preview!.subject).toBe("DAEX is now fully public at daex.dev");
+    expect(dry[0]!.preview!.text).toContain("we're live on Product Hunt today:\n[PH_LINK]\n");
+    expect(dry[0]!.preview!.text).toContain("/email/unsubscribe?u=<account id>&t=<signature>&c=product_news");
+    const dryOutcomes = outcome(dry.flatMap((page) => page.recipients));
+    expect(dryOutcomes).toEqual({
+      ...Object.fromEntries(Object.entries(expected).map(([id, value]) => [id, value === "sent" ? "would_send" : value])),
+      ...Object.fromEntries(filler.map((id) => [id, "would_send"])),
+    });
+    expect(resendCalls).toEqual([]);
+    expect(events).toEqual([]);
+    expect(data.rows("select * from lifecycle_email_log order by user_id, campaign_id")).toEqual(logBefore);
+
+    // No real send without the link, or with the placeholder, even with the campaign on.
+    await ownerCall(env, { action: "set", campaign: "launch_live", enabled: true });
+    expect((await ownerCall(env, { action: "send", campaign: "launch_live", confirm: true })).status).toBe(400);
+    expect((await ownerCall(env, { action: "send", campaign: "launch_live", confirm: true, phLink: "[PH_LINK]" })).status).toBe(400);
+    expect((await ownerCall(env, { action: "send", campaign: "launch_live", confirm: true, phLink: "https://daex.dev/" })).status).toBe(400);
+    expect(resendCalls).toEqual([]);
+    expect(data.rows("select * from lifecycle_email_log order by user_id, campaign_id")).toEqual(logBefore);
+
+    const phLink = "https://www.producthunt.com/products/daex";
+    const sent = await run({ confirm: true, phLink });
+    expect(outcome(sent.flatMap((page) => page.recipients))).toEqual({ ...expected, ...Object.fromEntries(filler.map((id) => [id, "sent"])) });
+    const sentTo = [ok, held, oldLifecycle, oldWelcome, ...filler].sort();
+    expect(resendCalls.map((call) => call.to).sort()).toEqual(sentTo);
+    // Every send is a normal log row, so the shared cap and the unsubscribe page see it.
+    expect(data.rows("select user_id from lifecycle_email_log where campaign_id = 'launch_live' and outcome = 'sent' order by user_id").map((row) => row.user_id)).toEqual(sentTo);
+    const email = resendCalls.find((call) => call.to === ok)!;
+    expect(email.from).toBe("DAEX Support <support@daex.dev>");
+    expect(email.subject).toBe("DAEX is now fully public at daex.dev");
+    expect(email.text).toContain(`we're live on Product Hunt today:\n${phLink}\n`);
+    expect(email.text).not.toContain("PH_LINK");
+    expect(email.html).toContain(`href="${phLink}"`);
+    expect(email.headers["List-Unsubscribe"]).toMatch(/^<https:\/\/account\.ade-app\.dev\/email\/unsubscribe\?u=.+&c=product_news>$/);
+    expect(email.headers["List-Unsubscribe-Post"]).toBe("List-Unsubscribe=One-Click");
+    expect(events.every((event) => event.variant === "sent")).toBe(true);
+
+    // A second run emails nobody twice.
+    const again = await run({ confirm: true, phLink });
+    expect(again.flatMap((page) => page.recipients).filter((entry) => entry.result === "sent")).toEqual([]);
+    expect(resendCalls).toHaveLength(sentTo.length);
   });
 });

@@ -92,7 +92,7 @@ const BATCH_LIMIT = 20;
 /** The minute of every ten the cron works on. */
 const RUN_MINUTE = 4;
 const UNSUBSCRIBE_KEY_LABEL = "ade-email-unsubscribe-v1";
-const UNSUBSCRIBE_PATH = "/email/unsubscribe";
+export const UNSUBSCRIBE_PATH = "/email/unsubscribe";
 const UTM = "utm_source=email&utm_medium=lifecycle&utm_campaign=welcome_day2";
 const DOWNLOAD_URL = `${SITE_URL}/?${UTM}`;
 const WEB_APP_URL = `https://app.ade-app.dev/?${UTM}`;
@@ -450,7 +450,8 @@ ${button(choice.label, choice.url, choice.primary)}
 }
 
 /** The welcome email's page; a lifecycle email passes its own `homeUrl` (the logo's link, with its UTM). */
-export function renderHtml(email: { subject: string; heading: string; intro: string; body: string; footer: string; unsubscribeUrl: string; homeUrl?: string }): string {
+/** Without a `heading` (a plain letter), `intro` is only the inbox preview. */
+export function renderHtml(email: { subject: string; heading?: string; intro: string; body: string; footer: string; unsubscribeUrl: string; homeUrl?: string }): string {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark"><meta name="supported-color-schemes" content="dark"><title>${escapeHtml(email.subject)}</title></head>
@@ -460,9 +461,9 @@ export function renderHtml(email: { subject: string; heading: string; intro: str
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:480px;">
 <tr><td style="padding:0 4px 20px;"><a href="${escapeHtml(email.homeUrl ?? `${SITE_URL}/?${UTM}`)}" style="text-decoration:none;"><img src="${LOGO_URL}" width="72" height="35" alt="DAEX" style="display:block;border:0;font:700 24px ${FONT};color:${COLORS.heading};"></a></td></tr>
 <tr><td bgcolor="${COLORS.card}" style="background:${COLORS.card};border:1px solid ${COLORS.border};border-radius:14px;padding:32px;">
-<h1 style="margin:0 0 8px;font:700 24px/31px ${FONT};color:${COLORS.heading};">${escapeHtml(email.heading)}</h1>
+${email.heading ? `<h1 style="margin:0 0 8px;font:700 24px/31px ${FONT};color:${COLORS.heading};">${escapeHtml(email.heading)}</h1>
 <p style="margin:0 0 24px;font:16px/24px ${FONT};color:${COLORS.muted};">${escapeHtml(email.intro)}</p>
-${email.body}
+` : ""}${email.body}
 </td></tr>
 <tr><td style="padding:20px 4px 0;font:12px/18px ${FONT};color:${COLORS.faint};">${escapeHtml(email.footer)}
 <a href="${escapeHtml(email.unsubscribeUrl)}" style="color:${COLORS.muted};text-decoration:underline;">Unsubscribe</a></td></tr>

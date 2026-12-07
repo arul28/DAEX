@@ -1,7 +1,8 @@
 /**
  * The lifecycle email campaigns. Adding one is adding an entry here: its id,
- * category (what "Stop these" stops), how it starts (the owner's list, or the
- * minute cron with its own eligibility SQL), what it re-checks at send time
+ * category (what "Stop these" stops), how it starts (the owner's list, every
+ * Clerk account from the owner's route, or the minute cron with its own
+ * eligibility SQL), what it re-checks at send time
  * and its copy. The engine (`engine.ts`) does everything they share: the
  * on/off switch (every campaign starts off), suppression (deleted, internal,
  * opted out, the category opted out), the frequency cap, the holdout, the send
@@ -13,8 +14,9 @@
  * while DAEX runs, so it says "DAEX was running", not "the person used it"),
  * DAEX Cloud computers and their metered days, saved chat copies of DAEX
  * Cloud chats (`cloud_chat_copies`) and the lane index (`account_lane_index`).
- * The one exception is `winback`'s recipient list, imported once from PostHog
- * by the owner (`scripts/cloud-owner.mjs lifecycle-send`).
+ * The exceptions: `winback`'s recipient list, imported once from PostHog by
+ * the owner (`scripts/cloud-owner.mjs winback`), and `launch_live`, which
+ * pages through every Clerk account (`scripts/cloud-owner.mjs launch-live`).
  *
  * Not campaigns, on purpose:
  * - `idle_cloud_computer_cleanup_notice`: `cloud/idleCleanup.ts` already emails
@@ -26,9 +28,9 @@
 import { SITE_URL } from "../cloud/email";
 import { uuidFromSeed } from "../sinkUtils";
 import type { LifecycleCategory } from "./categories";
-import type { LifecycleEmailContent } from "./render";
+import type { LifecycleEmailContent, LifecycleLetterContent } from "./render";
 
-export const LIFECYCLE_CAMPAIGN_IDS = ["winback", "no_computer_day3", "weekly_digest", "first_success_next_step", "winback_whats_new"] as const;
+export const LIFECYCLE_CAMPAIGN_IDS = ["winback", "no_computer_day3", "weekly_digest", "first_success_next_step", "winback_whats_new", "launch_live"] as const;
 export type LifecycleCampaignId = (typeof LIFECYCLE_CAMPAIGN_IDS)[number];
 
 const DAY_MS = 24 * 60 * 60_000;
@@ -51,18 +53,29 @@ export type LifecycleSendContext = {
   /** Clerk's first name, cut to one word, or null. */
   firstName: string | null;
   now: number;
+  /** `launch_live`: the owner's Product Hunt link for this run (`phLinkOf`), or null (a dry run without one). */
+  phLink: string | null;
 };
 
 /** The campaign's own copy (the engine adds the footer's link and the logo's link). */
-export type CampaignContent = Omit<LifecycleEmailContent, "unsubscribeUrl" | "homeUrl">;
+export type CampaignContent = Omit<LifecycleEmailContent, "unsubscribeUrl" | "homeUrl"> | Omit<LifecycleLetterContent, "unsubscribeUrl" | "homeUrl">;
 
 export type PreparedSend = { kind: "send"; content: CampaignContent } | { kind: "skip"; reason: string };
 
 export type LifecycleCampaign = {
   id: LifecycleCampaignId;
   category: LifecycleCategory;
-  /** `owner_list`: only `POST /cloud/owner/lifecycle` with a list of accounts. `cron`: the minute cron finds them. */
-  trigger: "owner_list" | "cron";
+  /**
+   * `owner_list`: only `POST /cloud/owner/lifecycle` with a list of accounts.
+   * `owner_all`: only that route, over every Clerk account, a page a request
+   * (the recipients are worked out at send time, never stored).
+   * `cron`: the minute cron finds them.
+   */
+  trigger: "owner_list" | "owner_all" | "cron";
+  /** `false`: no holdout, every eligible account gets the email (a one-time announcement). Default: the ~10% holdout. */
+  holdout?: false;
+  /** A real send refuses to start without the owner's Product Hunt link (`phLinkOf`). */
+  needsPhLink?: true;
   utmCampaign: string;
   from: string;
   /** Resend's idempotency key for one account's occurrence. */
@@ -434,12 +447,98 @@ const winbackWhatsNew: LifecycleCampaign = {
   },
 };
 
+// ---------------------------------------------------------------------------
+// launch_live: the one-time "DAEX is now fully public" letter, Monday
+// 2026-12-07, from the owner's route over every Clerk account (owner,
+// 2026-12-06). No holdout. Beyond the engine's guards (internal, opted out of
+// all tips or product news, the cap) it skips: anyone in the 2026-12-04
+// win-back (sent or held out), anyone who got a lifecycle email in the last 7
+// days, and anyone who got the welcome email in the last 7 days or still has
+// it coming. The Product Hunt link is the owner's at send time (`phLink`):
+// the copy carries `[PH_LINK]` until then, and a real send refuses without it.
+
+export const PH_LINK_PLACEHOLDER = "[PH_LINK]";
+const LAUNCH_UTM = "launch_live";
+const LAUNCH_SITE_URL = `${SITE_URL}?utm_source=email&utm_campaign=${LAUNCH_UTM}`;
+const RECENT_EMAIL_MS = 7 * DAY_MS;
+
+/**
+ * The owner's Product Hunt link, or null: an https link on producthunt.com,
+ * never the placeholder. A typo'd or pasted-wrong link is refused, not sent
+ * to every account.
+ */
+export function phLinkOf(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const link = value.trim();
+  if (!link || link.length > 500 || /\s|\[|\]|PH_LINK/i.test(link)) return null;
+  let url: URL;
+  try {
+    url = new URL(link);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || url.username || url.password) return null;
+  if (url.hostname !== "producthunt.com" && !url.hostname.endsWith(".producthunt.com")) return null;
+  return link;
+}
+
+/** The letter, word for word as the owner wrote it. */
+export function launchLiveLetter(phLink: string | null): Omit<LifecycleLetterContent, "unsubscribeUrl" | "homeUrl"> {
+  return {
+    kind: "letter",
+    subject: "DAEX is now fully public at daex.dev",
+    preheader: "We're live on Product Hunt today.",
+    paragraphs: [
+      "Hi,",
+      `DAEX is now fully public at daex.dev, and we're live on Product Hunt today:\n${phLink ?? PH_LINK_PLACEHOLDER}`,
+      "If you've been using the app, it's the same product, now at daex.dev.",
+      "Every account gets unlimited free Small cloud computers for coding agents. DAEX runs Claude Code, Codex and 11 more coding agents, with your own plans or free models. Close your laptop and follow along on your iPhone. Cloud Macs and iPhone simulators are there too, along with Scouts, and it works on desktop, web and iPhone.",
+      `If you have a few minutes, try it and tell me what you think:\n${LAUNCH_SITE_URL}`,
+      "It's free and open source:\nhttps://github.com/arul28/DAEX",
+      "Thanks for being here.",
+    ],
+    signature: ["Arul", "Founder, DAEX"],
+    footer: "You have a DAEX account. This is a one-time email about DAEX's public launch.",
+  };
+}
+
+const launchLive: LifecycleCampaign = {
+  id: "launch_live",
+  category: "product_news",
+  trigger: "owner_all",
+  holdout: false,
+  needsPhLink: true,
+  utmCampaign: LAUNCH_UTM,
+  from: SUPPORT_FROM,
+  // One per account, ever.
+  idempotencyKey: idempotencyFor("lifecycle-launch-live-2026-12", "launch_live"),
+  // A failed or capped try can run again the same morning (a re-run of the owner's command).
+  retryAfterMs: 10 * 60_000,
+  async prepare({ db, userId, now, phLink }) {
+    const row = await db.prepare(`
+      select
+        (select outcome from lifecycle_email_log where user_id = ?1 and campaign_id = 'winback' and outcome in ('sending', 'sent', 'held_out') limit 1) as winback,
+        exists (select 1 from lifecycle_email_log where user_id = ?1 and campaign_id <> 'launch_live'
+          and outcome in ('sending', 'sent') and claimed_at > ?2) as recent_lifecycle,
+        exists (select 1 from welcome_emails where user_id = ?1 and outcome = 'sent' and finished_at > ?2) as recent_welcome,
+        exists (select 1 from welcome_emails where user_id = ?1 and finished_at is null) as welcome_pending
+    `).bind(userId, now - RECENT_EMAIL_MS).first<{ winback: string | null; recent_lifecycle: number; recent_welcome: number; welcome_pending: number }>();
+    if (row?.winback === "held_out") return { kind: "skip", reason: "winback_held_out" };
+    if (row?.winback) return { kind: "skip", reason: "winback_recipient" };
+    if (row?.recent_lifecycle) return { kind: "skip", reason: "recent_lifecycle_email" };
+    if (row?.recent_welcome) return { kind: "skip", reason: "recent_welcome_email" };
+    if (row?.welcome_pending) return { kind: "skip", reason: "welcome_pending" };
+    return { kind: "send", content: launchLiveLetter(phLink) };
+  },
+};
+
 export const LIFECYCLE_CAMPAIGNS: Readonly<Record<LifecycleCampaignId, LifecycleCampaign>> = {
   winback,
   no_computer_day3: noComputerDay3,
   weekly_digest: weeklyDigest,
   first_success_next_step: firstSuccessNextStep,
   winback_whats_new: winbackWhatsNew,
+  launch_live: launchLive,
 };
 
 export function lifecycleCampaignOf(value: unknown): LifecycleCampaign | null {

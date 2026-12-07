@@ -13,7 +13,8 @@
  * 2. The campaign's own re-check and copy (`prepare`).
  * 3. The holdout: a fixed ~10% of accounts per campaign (a hash of campaign and
  *    account) get no email and a `held_out` row, so PostHog can compare who
- *    came back (`ade_lifecycle_email_sent`, `variant` sent or held_out).
+ *    came back (`ade_lifecycle_email_sent`, `variant` sent or held_out). A
+ *    campaign with `holdout: false` (the one-time launch letter) has none.
  * 4. The claim, which is also the frequency cap: one statement inserts the
  *    row only while the account had no lifecycle or welcome email in 3 days
  *    and fewer than 2 in 7 days, so two campaigns or two ticks never both send.
@@ -23,25 +24,27 @@
  * Every campaign is off until the owner turns it on (`lifecycle_email_switches`,
  * `POST /cloud/owner/lifecycle`); `LIFECYCLE_EMAILS=0` (a Worker var) stops
  * every send. The cron (minute 7 of every ten) runs the enabled `cron`
- * campaigns; `owner_list` campaigns (the win-back) run only from the owner's
- * route, as a dry run unless the request says `confirm: true`.
+ * campaigns; `owner_list` campaigns (the win-back) and `owner_all` campaigns
+ * (the launch letter, every Clerk account a page at a time) run only from the
+ * owner's route, as a dry run unless the request says `confirm: true`.
  *
  * Log lines name the campaign and the outcome, never the address, the name or
  * the account id.
  */
 
 import { sendAnalyticsEvent } from "../cloud/analytics";
-import { lookupClerkUser, REQUEST_TIMEOUT_MS, RESEND_URL, SITE_URL } from "../cloud/email";
+import { CLERK_USERS_URL, lookupClerkUser, REQUEST_TIMEOUT_MS, RESEND_URL, SITE_URL } from "../cloud/email";
 import { logCloud, reportCloudFailure, warnCloud } from "../cloud/store";
 import { constantTimeEqual } from "../githubApp/seal";
 import { accountDistinctId, sha256Hex, uuidFromSeed } from "../sinkUtils";
-import { publicOrigin, retryableResendStatus, unsubscribeUrl, type WelcomeEmailEnv } from "../welcomeEmail";
+import { publicOrigin, retryableResendStatus, UNSUBSCRIBE_PATH, unsubscribeUrl, type WelcomeEmailEnv } from "../welcomeEmail";
 import {
   campaignUrl,
   CLAIM_TIMEOUT_MS,
   LIFECYCLE_CAMPAIGN_IDS,
   LIFECYCLE_CAMPAIGNS,
   lifecycleCampaignOf,
+  phLinkOf,
   retryAfterOf,
   type LifecycleCampaign,
   type LifecycleCandidate,
@@ -64,6 +67,8 @@ const RUN_MINUTE = 7;
 const CRON_BATCH = 20;
 const CRON_TICK_MAX = 40;
 const OWNER_MAX_USERS = 50;
+/** An `owner_all` send's spacing between emails: under Resend's default 2 requests a second. */
+const OWNER_ALL_SEND_GAP_MS = 550;
 export const OWNER_LIFECYCLE_PATH = "/cloud/owner/lifecycle";
 
 export type RecipientResult = {
@@ -202,7 +207,7 @@ export async function processRecipient(
   db: D1Database,
   campaign: LifecycleCampaign,
   candidate: LifecycleCandidate,
-  options: { dryRun: boolean; sender: Sender | null; now: number },
+  options: { dryRun: boolean; sender: Sender | null; now: number; phLink?: string | null },
 ): Promise<RecipientResult> {
   const { dryRun, now } = options;
   const userId = candidate.userId;
@@ -236,9 +241,10 @@ export async function processRecipient(
   if (user.internal) return skip("internal");
   if (!user.email) return skip("no_address");
 
-  const prepared = await campaign.prepare({ db, userId, occurrence: candidate.occurrence, firstName: user.firstName?.trim() || null, now });
+  const phLink = options.phLink ?? null;
+  const prepared = await campaign.prepare({ db, userId, occurrence: candidate.occurrence, firstName: user.firstName?.trim() || null, now, phLink });
   if (prepared.kind === "skip") return skip(prepared.reason);
-  const heldOut = await isHeldOut(campaign.id, userId);
+  const heldOut = campaign.holdout !== false && await isHeldOut(campaign.id, userId);
 
   if (dryRun) {
     if (!(await capAllows(db, campaign, candidate, now))) return { userId, result: "skipped", reason: "frequency_cap" };
@@ -246,6 +252,8 @@ export async function processRecipient(
   }
   const sender = options.sender;
   if (!sender) return { userId, result: "retry_later", reason: "sender_not_ready" };
+  // The route refuses first; this keeps "[PH_LINK]" out of every inbox whoever calls.
+  if (campaign.needsPhLink && !phLinkOf(phLink)) return { userId, result: "retry_later", reason: "no_ph_link" };
 
   if (!(await claim(db, campaign, candidate, heldOut ? "held_out" : "sending", now))) {
     const raced = await settledOutcome(db, campaign, candidate, now);
@@ -356,6 +364,41 @@ async function ownerTokenMatches(env: LifecycleEmailEnv, request: Request): Prom
 }
 
 const USER_ID = /^user_[A-Za-z0-9]{1,64}$/;
+/** Clerk accounts an `owner_all` request reads (one Clerk list call, then one lookup per account, as `owner_list`). */
+const OWNER_ALL_PAGE = OWNER_MAX_USERS;
+
+/**
+ * One page of every Clerk account's id, oldest first, so an account that
+ * signs up mid-run lands on a later page instead of shifting this one.
+ * Null when Clerk can't be read.
+ */
+async function listClerkUserIds(env: LifecycleEmailEnv, offset: number, limit: number): Promise<string[] | null> {
+  const secretKey = env.CLERK_SECRET_KEY?.trim();
+  if (!secretKey) return null;
+  try {
+    const query = new URLSearchParams({ limit: String(limit), offset: String(offset), order_by: "+created_at" });
+    const response = await fetch(`${CLERK_USERS_URL}?${query.toString()}`, {
+      headers: { authorization: `Bearer ${secretKey}`, accept: "application/json" },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      warnCloud("lifecycle_email.clerk_list_failed", { status: response.status });
+      return null;
+    }
+    const users = await response.json() as unknown;
+    if (!Array.isArray(users)) {
+      warnCloud("lifecycle_email.clerk_list_failed", { status: "not_a_list" });
+      return null;
+    }
+    return users.flatMap((user) => {
+      const id = (user as { id?: unknown } | null)?.id;
+      return typeof id === "string" && USER_ID.test(id) ? [id] : [];
+    });
+  } catch {
+    warnCloud("lifecycle_email.clerk_list_failed", { status: "unreachable" });
+    return null;
+  }
+}
 
 async function ownerLog(db: D1Database, action: string, detail: unknown): Promise<void> {
   await db.prepare("insert into cloud_owner_log (at, action, user_id, detail) values (?, ?, null, ?)")
@@ -370,6 +413,12 @@ async function ownerLog(db: D1Database, action: string, detail: unknown): Promis
  *   campaign for up to 50 accounts. A dry run unless `confirm` is `true`: it
  *   reads, writes nothing and answers what each account would get. A real
  *   send needs the campaign on.
+ * - `{ action: "send", campaign, offset?, phLink?, confirm? }`: an
+ *   `owner_all` campaign for the next 50 Clerk accounts from `offset`; the
+ *   answer's `nextOffset` is the next page (null at the end). Same dry run
+ *   rule; a real send of a `needsPhLink` campaign also needs `phLink`. The
+ *   first page's answer carries a `preview` of the email. The answer lists
+ *   account ids only, never an address.
  */
 export async function handleOwnerLifecycleRequest(request: Request, env: LifecycleEmailEnv): Promise<Response> {
   if (request.method !== "POST") return refuse("not_found", "No such route.", 404);
@@ -416,27 +465,74 @@ export async function handleOwnerLifecycleRequest(request: Request, env: Lifecyc
   }
 
   if (body.action !== "send") return refuse("bad_request", "action is status, set or send.", 400);
-  if (campaign.trigger !== "owner_list") return refuse("bad_request", "That campaign runs from the cron, not from a list.", 400);
-  const ids = Array.isArray(body.userIds) ? [...new Set(body.userIds)] : [];
-  if (!ids.length || ids.length > OWNER_MAX_USERS) return refuse("bad_request", `userIds is a list of 1 to ${OWNER_MAX_USERS} Clerk user ids.`, 400);
-  if (!ids.every((id): id is string => typeof id === "string" && USER_ID.test(id))) return refuse("bad_request", "Every userId is a Clerk user id (user_...).", 400);
+  if (campaign.trigger === "cron") return refuse("bad_request", "That campaign runs from the cron, not from a list.", 400);
   const dryRun = body.confirm !== true;
+  const phLink = body.phLink === undefined ? null : phLinkOf(body.phLink);
+  if (body.phLink !== undefined && !phLink) return refuse("bad_request", "phLink is the Product Hunt https link (https://www.producthunt.com/...), not the [PH_LINK] placeholder.", 400);
+  if (!dryRun && campaign.needsPhLink && !phLink) return refuse("needs_ph_link", `${campaign.id} needs phLink, the Product Hunt link, to send.`, 400);
+  const offset = body.offset === undefined ? 0 : typeof body.offset === "number" ? body.offset : Number.NaN;
+  if (campaign.trigger === "owner_all" && !(Number.isInteger(offset) && offset >= 0)) return refuse("bad_request", "offset is a whole number, 0 or more.", 400);
   const enabled = (await readSwitches(db)).has(campaign.id);
   const settings = readSender(env);
   if (!dryRun) {
     if (!enabled) return refuse("campaign_off", `${campaign.id} is off. Turn it on first (lifecycle-set ${campaign.id} on).`, 409);
     if (settings.kind === "blocked") return refuse("unavailable", `No email can go out yet: ${settings.reason}.`, 503);
   }
+  let ids: string[];
+  let nextOffset: number | null = null;
+  if (campaign.trigger === "owner_all") {
+    const page = await listClerkUserIds(env, offset, OWNER_ALL_PAGE);
+    if (!page) return refuse("unavailable", "Clerk's account list couldn't be read. Try again.", 503);
+    ids = [...new Set(page)];
+    nextOffset = page.length === OWNER_ALL_PAGE ? offset + OWNER_ALL_PAGE : null;
+  } else {
+    const listed = Array.isArray(body.userIds) ? [...new Set(body.userIds)] : [];
+    if (!listed.length || listed.length > OWNER_MAX_USERS) return refuse("bad_request", `userIds is a list of 1 to ${OWNER_MAX_USERS} Clerk user ids.`, 400);
+    if (!listed.every((id): id is string => typeof id === "string" && USER_ID.test(id))) return refuse("bad_request", "Every userId is a Clerk user id (user_...).", 400);
+    ids = listed;
+  }
   const sender = settings.kind === "ready" ? settings.sender : null;
   const recipients: RecipientResult[] = [];
+  const paced = !dryRun && campaign.trigger === "owner_all";
+  let lastSendAt = 0;
   for (const userId of ids) {
-    recipients.push(await processRecipient(env, db, campaign, { userId, occurrence: "" }, { dryRun, sender, now: Date.now() }));
+    const wait = paced ? lastSendAt + OWNER_ALL_SEND_GAP_MS - Date.now() : 0;
+    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+    const result = await processRecipient(env, db, campaign, { userId, occurrence: "" }, { dryRun, sender, now: Date.now(), phLink });
+    if (result.result === "sent" || result.result === "failed") lastSendAt = Date.now();
+    recipients.push(result);
   }
   const summary: Record<string, number> = {};
   for (const recipient of recipients) {
     const key = recipient.reason ? `${recipient.result}:${recipient.reason}` : recipient.result;
     summary[key] = (summary[key] ?? 0) + 1;
   }
-  if (!dryRun) await ownerLog(db, "lifecycle_send", { campaign: campaign.id, summary });
-  return json({ ok: true, campaign: campaign.id, dryRun, enabled, sender: settings.kind === "ready" ? "ready" : settings.reason, summary, recipients });
+  if (!dryRun) await ownerLog(db, "lifecycle_send", { campaign: campaign.id, summary, ...(campaign.trigger === "owner_all" ? { offset } : {}) });
+  const answer = { ok: true, campaign: campaign.id, dryRun, enabled, sender: settings.kind === "ready" ? "ready" : settings.reason, summary, recipients };
+  if (campaign.trigger !== "owner_all") return json(answer);
+  return json({
+    ...answer,
+    from: campaign.from,
+    holdout: campaign.holdout !== false,
+    listed: ids.length,
+    nextOffset,
+    ...(offset === 0 ? { preview: await previewOf(env, campaign, phLink) } : {}),
+  });
+}
+
+/**
+ * The email as an account would get it, with the unsubscribe link's shape in
+ * place of one account's signed link. Nothing is sent or written.
+ */
+async function previewOf(env: LifecycleEmailEnv, campaign: LifecycleCampaign, phLink: string | null): Promise<{ subject: string; text: string } | null> {
+  if (!env.DB) return null;
+  const prepared = await campaign.prepare({ db: env.DB, userId: "user_preview", occurrence: "", firstName: null, now: Date.now(), phLink });
+  if (prepared.kind === "skip") return null;
+  const origin = publicOrigin(env) ?? "https://<public origin>";
+  const email = renderLifecycleEmail({
+    ...prepared.content,
+    unsubscribeUrl: `${origin}${UNSUBSCRIBE_PATH}?u=<account id>&t=<signature>&c=${campaign.category}`,
+    homeUrl: campaignUrl(`${SITE_URL}/`, campaign.utmCampaign),
+  });
+  return { subject: email.subject, text: email.text };
 }
