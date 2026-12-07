@@ -626,6 +626,7 @@ function readShellPath(
   shellFlag: "-lc" | "-ic",
   timeoutMs: number,
   env?: NodeJS.ProcessEnv,
+  nonBlocking = false,
 ): string | null {
   const source = env ?? process.env;
   // Keyed on the shell and HOME (where its rc files live), not on PATH: callers
@@ -657,6 +658,18 @@ function readShellPath(
     if (Date.now() - failedAt >= SHELL_PATH_RETRY_GAP_MS) {
       refreshShellPathInBackground(key, shellPath, shellFlag, timeoutMs, env);
     }
+    return null;
+  }
+  if (nonBlocking) {
+    // Cold startup: kick off the shell probe asynchronously off the main thread
+    // so launch never blocks on login/interactive rc files before the window
+    // opens. `onShellPathRefreshed` applies the answer as soon as it arrives.
+    refreshShellPathInBackground(key, shellPath, shellFlag, timeoutMs, env);
+    return null;
+  }
+  // If a cold non-blocking startup probe for this exact shell key is already
+  // in flight, don't block the event loop by spawning a duplicate sync probe.
+  if (shellPathRefreshesInFlight.has(key)) {
     return null;
   }
   const resolved = readShellPathUncached(shellPath, shellFlag, timeoutMs, env);
@@ -806,9 +819,15 @@ function refreshShellPathInBackground(
           rememberProbe(shellPathCache, key, resolved);
           shellPathFailedAt.delete(key);
         } else if (entry) entry.at = Date.now();
-        // A shell that never answers keeps its retries in the background
-        // instead of earning a synchronous probe again after each window.
-        else if (shellPathFailedAt.has(key)) shellPathFailedAt.set(key, Date.now());
+        // A shell that never answers (including a cold non-blocking startup
+        // probe) records its failure timestamp so retries stay on backoff
+        // instead of respawning on every call.
+        else {
+          if (shellPathFailedAt.size >= ENVIRONMENT_PROBE_CACHE_MAX && !shellPathFailedAt.has(key)) {
+            shellPathFailedAt.clear();
+          }
+          shellPathFailedAt.set(key, Date.now());
+        }
         if (resolved !== null && !sameShellProbeAnswer(resolved, entry?.value)) {
           for (const listener of shellPathRefreshListeners) {
             try {
@@ -919,6 +938,12 @@ export function augmentProcessPathWithShellAndKnownCliDirs(args?: {
    * version manager's Node. Ignored on Windows.
    */
   preferShellOrder?: boolean;
+  /**
+   * Never block the calling thread with synchronous shell spawns on a cold
+   * cache miss: return the inherited PATH + known CLI dirs immediately and
+   * kick off background probes that fire `onShellPathRefreshed` when done.
+   */
+  nonBlocking?: boolean;
 }): string {
   const env = args?.env ?? process.env;
 
@@ -941,9 +966,10 @@ export function augmentProcessPathWithShellAndKnownCliDirs(args?: {
 
   const shellPath = env.SHELL?.trim() || "/bin/sh";
   const timeoutMs = args?.timeoutMs ?? 1_000;
-  const loginPath = readShellPath(shellPath, "-lc", timeoutMs, env);
+  const nonBlocking = args?.nonBlocking === true;
+  const loginPath = readShellPath(shellPath, "-lc", timeoutMs, env, nonBlocking);
   const interactivePath = args?.includeInteractiveShell
-    ? readShellPath(shellPath, "-ic", timeoutMs, env)
+    ? readShellPath(shellPath, "-ic", timeoutMs, env, nonBlocking)
     : null;
 
   return augmentPathWithKnownCliDirs(

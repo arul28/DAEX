@@ -198,18 +198,19 @@ function readTextFileSafe(absPath: string, maxBytes: number): {
   }
 }
 
-async function gitShowText(
-  cwd: string,
-  spec: string,
-  maxBytes: number
-): Promise<{ exists: boolean; text: string; isBinary?: boolean; isTruncated?: boolean; size?: number }> {
-  const res = await runGit(["show", spec], {
-    cwd,
-    timeoutMs: 10_000,
-    maxOutputBytes: maxBytes + 64 * 1024
-  });
-  if (res.exitCode !== 0) return { exists: false, text: "" };
-  const buf = Buffer.from(res.stdout, "utf8");
+type GitShowTextResult = {
+  exists: boolean;
+  text: string;
+  isBinary?: boolean;
+  isTruncated?: boolean;
+  size?: number;
+  /** True when git failed for a transient/non-missing reason (timeout, I/O), so callers skip caching. */
+  failed?: boolean;
+};
+
+const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
+
+function formatBlobBytes(buf: Buffer, maxBytes: number): GitShowTextResult {
   if (detectBinary(buf)) return { exists: true, text: "", isBinary: true };
   if (buf.length > maxBytes) {
     return {
@@ -219,7 +220,91 @@ async function gitShowText(
       size: buf.length,
     };
   }
-  return { exists: true, text: res.stdout, size: buf.length };
+  return { exists: true, text: buf.toString("utf8"), size: buf.length };
+}
+
+async function gitShowText(
+  cwd: string,
+  spec: string,
+  maxBytes: number
+): Promise<GitShowTextResult> {
+  const res = await runGit(["show", spec], {
+    cwd,
+    timeoutMs: 10_000,
+    maxOutputBytes: maxBytes + 64 * 1024
+  });
+  if (res.exitCode !== 0) {
+    const confirmedMissing = !res.timedOut && !res.cancelled
+      && /does not exist|exists on disk, but not in|invalid object name/i.test(res.stderr);
+    return { exists: false, text: "", ...(confirmedMissing ? {} : { failed: true }) };
+  }
+  return formatBlobBytes(Buffer.from(res.stdout, "utf8"), maxBytes);
+}
+
+/**
+ * Read two Git blobs in a single stateless `git cat-file --batch` invocation
+ * instead of two `git show` spawns. Cuts process spawns in half (especially
+ * impactful on Windows, where CreateProcess is ~25-40 ms). Exits immediately
+ * when stdin closes (no persistent process or open worktree handles). Falls
+ * back to `gitShowText` for oversized blobs, non-blob objects (submodules/trees),
+ * specs containing newlines, or unexpected output.
+ */
+async function gitShowTwoTexts(
+  cwd: string,
+  spec1: string,
+  spec2: string,
+  maxBytes: number,
+): Promise<[GitShowTextResult, GitShowTextResult]> {
+  const fallback = () => Promise.all([
+    gitShowText(cwd, spec1, maxBytes),
+    gitShowText(cwd, spec2, maxBytes),
+  ]);
+  if (
+    spec1.includes("\n") || spec1.includes("\r")
+    || spec2.includes("\n") || spec2.includes("\r")
+  ) {
+    return await fallback();
+  }
+  const res = await runGit(["cat-file", "--batch"], {
+    cwd,
+    stdin: `${spec1}\n${spec2}\n`,
+    rawStdout: true,
+    timeoutMs: 10_000,
+    maxOutputBytes: (maxBytes + 64 * 1024) * 2,
+  });
+  if (res.exitCode !== 0 || res.stdoutTruncated || !res.stdoutBuffer) {
+    return await fallback();
+  }
+  const buf = res.stdoutBuffer;
+  const specs = [spec1, spec2] as const;
+  const results: GitShowTextResult[] = [];
+  let offset = 0;
+  for (const spec of specs) {
+    const lineEnd = buf.indexOf(0x0a, offset);
+    if (lineEnd === -1) return await fallback();
+    const header = buf.subarray(offset, lineEnd).toString("utf8");
+    offset = lineEnd + 1;
+    if (header === `${spec} missing`) {
+      results.push({ exists: false, text: "" });
+      continue;
+    }
+    const parts = header.split(" ");
+    if (parts.length !== 3 || parts[1] !== "blob") {
+      return await fallback();
+    }
+    const size = Number(parts[2]);
+    if (!Number.isInteger(size) || size < 0 || offset + size + 1 > buf.length || buf[offset + size] !== 0x0a) {
+      return await fallback();
+    }
+    const body = buf.subarray(offset, offset + size);
+    offset += size + 1;
+    results.push(formatBlobBytes(body, maxBytes));
+  }
+  const [first, second] = results;
+  if (offset !== buf.length || !first || !second || results.length !== 2) {
+    return await fallback();
+  }
+  return [first, second];
 }
 
 function parsePatchSummary(patch: string, fallbackPath: string): Pick<FilePatch, "oldPath" | "path" | "status" | "isBinary" | "additions" | "deletions"> {
@@ -387,13 +472,39 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
     renameByPath: Map<string, string> | null;
   };
   const branchCompareCache = new Map<string, BranchCompareCacheEntry>();
-  const putBranchCompareCache = (cacheKey: string, entry: BranchCompareCacheEntry): void => {
-    if (branchCompareCache.size >= 32 && !branchCompareCache.has(cacheKey)) {
-      const oldest = branchCompareCache.keys().next().value;
-      if (oldest !== undefined) branchCompareCache.delete(oldest);
+  const BRANCH_COMPARE_CACHE_MAX = 32;
+  const BRANCH_FILE_CONTENT_CACHE_MAX = 64;
+  const branchFileDiffCache = new Map<string, FileDiff>();
+  const branchFilePatchCache = new Map<string, FilePatch>();
+  const getLru = <T,>(cache: Map<string, T>, key: string): T | undefined => {
+    const hit = cache.get(key);
+    if (hit !== undefined) {
+      cache.delete(key);
+      cache.set(key, hit);
     }
-    branchCompareCache.set(cacheKey, entry);
+    return hit;
   };
+  const putLru = <T,>(cache: Map<string, T>, key: string, value: T, maxSize: number): void => {
+    if (cache.has(key)) {
+      cache.delete(key);
+    } else if (cache.size >= maxSize) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(key, value);
+  };
+  const putBranchCompareCache = (cacheKey: string, entry: BranchCompareCacheEntry): void => {
+    putLru(branchCompareCache, cacheKey, entry, BRANCH_COMPARE_CACHE_MAX);
+  };
+  const immutableBranchCacheKey = (
+    worktreePath: string,
+    mergeBase: string,
+    headRef: string,
+    gitPath: string,
+  ): string | null =>
+    FULL_COMMIT_SHA_RE.test(mergeBase) && FULL_COMMIT_SHA_RE.test(headRef)
+      ? `${worktreePath}\0${mergeBase}\0${headRef}\0${gitPath}`
+      : null;
   const readBranchRefPair = async (
     worktreePath: string,
     baseRef: string,
@@ -675,25 +786,38 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
       if (mode === "branch") {
         // The file at the lane's starting point against its last commit.
         const { mergeBase, headRef } = await resolveBranchCompareCached(worktreePath, baseRef, branchRef);
-        const [original, head] = await Promise.all([
-          gitShowText(worktreePath, `${mergeBase}:${gitPath}`, MAX_DIFF_SIDE_TEXT_BYTES),
-          gitShowText(worktreePath, `${headRef}:${gitPath}`, MAX_DIFF_SIDE_TEXT_BYTES),
-        ]);
+        const immutableKey = immutableBranchCacheKey(worktreePath, mergeBase, headRef, gitPath);
+        if (immutableKey) {
+          const cached = getLru(branchFileDiffCache, immutableKey);
+          if (cached) return cached;
+        }
+        const [original, head] = await gitShowTwoTexts(
+          worktreePath,
+          `${mergeBase}:${gitPath}`,
+          `${headRef}:${gitPath}`,
+          MAX_DIFF_SIDE_TEXT_BYTES,
+        );
         const isBinary = Boolean(original.isBinary || head.isBinary);
-        return {
+        const result: FileDiff = {
           path: gitPath,
           mode,
           original: { exists: original.exists, text: original.text, size: original.size, isTruncated: original.isTruncated },
           modified: { exists: head.exists, text: head.text, size: head.size, isTruncated: head.isTruncated },
           ...(isBinary ? { isBinary: true } : {})
         };
+        if (immutableKey && !original.failed && !head.failed && (original.exists || head.exists)) {
+          putLru(branchFileDiffCache, immutableKey, result, BRANCH_FILE_CONTENT_CACHE_MAX);
+        }
+        return result;
       }
 
       if (mode === "staged") {
-        const [head, idx] = await Promise.all([
-          gitShowText(worktreePath, `HEAD:${gitPath}`, MAX_DIFF_SIDE_TEXT_BYTES),
-          gitShowText(worktreePath, `:${gitPath}`, MAX_DIFF_SIDE_TEXT_BYTES),
-        ]);
+        const [head, idx] = await gitShowTwoTexts(
+          worktreePath,
+          `HEAD:${gitPath}`,
+          `:${gitPath}`,
+          MAX_DIFF_SIDE_TEXT_BYTES,
+        );
         const isBinary = Boolean(head.isBinary || idx.isBinary);
         return {
           path: gitPath,
@@ -710,12 +834,17 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
 
         if (target === "parent") {
           const parentRef = await getCommitParentRef(worktreePath, ref);
-          const [parentSide, commitSide] = await Promise.all([
-            parentRef
-              ? gitShowText(worktreePath, `${parentRef}:${gitPath}`, MAX_DIFF_SIDE_TEXT_BYTES)
-              : Promise.resolve({ exists: false, text: "", size: undefined, isTruncated: undefined, isBinary: false }),
-            gitShowText(worktreePath, `${ref}:${gitPath}`, MAX_DIFF_SIDE_TEXT_BYTES),
-          ]);
+          const [parentSide, commitSide] = parentRef
+            ? await gitShowTwoTexts(
+                worktreePath,
+                `${parentRef}:${gitPath}`,
+                `${ref}:${gitPath}`,
+                MAX_DIFF_SIDE_TEXT_BYTES,
+              )
+            : [
+                { exists: false, text: "", size: undefined, isTruncated: undefined, isBinary: false },
+                await gitShowText(worktreePath, `${ref}:${gitPath}`, MAX_DIFF_SIDE_TEXT_BYTES),
+              ];
           const isBinary = Boolean(parentSide.isBinary || commitSide.isBinary);
           return {
             path: gitPath,
@@ -780,13 +909,18 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
         // reused across file clicks instead of re-running full-branch rename
         // detection on every click.
         const { label, mergeBase, headRef, renameByPath, cacheKey, refPair } = await resolveBranchCompareCached(worktreePath, baseRef, branchRef);
+        const immutableKey = immutableBranchCacheKey(worktreePath, mergeBase, headRef, gitPath);
+        if (immutableKey) {
+          const cached = getLru(branchFilePatchCache, immutableKey);
+          if (cached) return cached;
+        }
         let resolvedRenames = renameByPath;
         if (!resolvedRenames) {
           const names = await runGit(
             ["diff", "--name-status", "-z", "--find-renames", mergeBase, headRef],
             { cwd: worktreePath, timeoutMs: 20_000 },
           );
-          if (names.exitCode === 0) {
+          if (names.exitCode === 0 && !names.stdoutTruncated) {
             resolvedRenames = new Map<string, string>();
             for (const record of parseNameStatusRecords(names.stdout)) {
               if (record.oldPath) resolvedRenames.set(record.path, record.oldPath);
@@ -795,18 +929,23 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
           }
         }
         const oldPath = resolvedRenames?.get(gitPath) ?? null;
+        const renameFlag = resolvedRenames && !oldPath ? "--no-renames" : "--find-renames";
         const res = await runGit(
-          ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--patch", mergeBase, headRef, "--", ...(oldPath ? [oldPath] : []), gitPath],
+          ["diff", "--no-ext-diff", "--no-textconv", "--no-color", renameFlag, "--patch", mergeBase, headRef, "--", ...(oldPath ? [oldPath] : []), gitPath],
           { cwd: worktreePath, timeoutMs: 20_000, maxOutputBytes: MAX_DIFF_PATCH_BYTES },
         );
         if (res.exitCode !== 0) throw new Error(res.stderr.trim() || "git diff failed");
-        return {
+        const result: FilePatch = {
           mode,
           patch: res.stdout,
           size: Buffer.byteLength(res.stdout, "utf8"),
           isTruncated: res.stdoutTruncated || undefined,
           ...parsePatchSummary(res.stdout, gitPath)
         };
+        if (immutableKey && resolvedRenames) {
+          putLru(branchFilePatchCache, immutableKey, result, BRANCH_FILE_CONTENT_CACHE_MAX);
+        }
+        return result;
       }
 
       if (mode === "staged") {
