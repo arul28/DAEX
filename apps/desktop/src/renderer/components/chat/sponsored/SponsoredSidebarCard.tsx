@@ -53,13 +53,16 @@ registerAccountOwnedCache("sponsored: sidebar card state", () => {
 });
 
 function sidebarMessages(withText: boolean, sidebar: CloudSponsoredSidebarContext | null): CloudSponsoredMessage[] {
-  if (!withText) return [];
+  if (!withText || !sidebar) return [];
   const active = getActiveSponsoredChatContext();
-  const activeMessages = active.getMessages();
-  if (activeMessages.length > 0) return activeMessages;
-  if (!sidebar) return [];
+  // Privacy: send transcript text ONLY when the visible chat IS the background cloud chat that owns this card.
+  // Never send an unrelated visible chat's transcript or local chat title for background work.
+  if (active.chatId && active.chatId === sidebar.chatId) {
+    const activeMessages = active.getMessages();
+    if (activeMessages.length > 0) return activeMessages;
+  }
   const lane = sidebar.laneName ? laneDisplayName({ name: sidebar.laneName }) : null;
-  const topic = lane ?? active.title ?? (sidebar.kind === "phone" ? "iOS app testing on cloud iPhone" : "Software engineering workspace");
+  const topic = lane ?? (sidebar.kind === "phone" ? "iOS app testing on cloud iPhone" : "Software engineering workspace");
   return [{ role: "user", content: `Working on ${topic}` }];
 }
 

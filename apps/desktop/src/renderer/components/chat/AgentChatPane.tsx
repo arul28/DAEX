@@ -8467,25 +8467,41 @@ export function AgentChatPane({
     void detachedSponsoredTailVersion;
     return detachedSponsoredTailBySessionRef.current[renderedSessionId] ?? NO_CHAT_EVENTS;
   }, [selectedDetachedFromTail, renderedSessionId, selectedEventsForDisplay, detachedSponsoredTailVersion]);
-  const sponsoredEventsRef = useRef(sponsoredEvents);
-  sponsoredEventsRef.current = sponsoredEvents;
+  const sponsoredEventsRef = useRef<{ chatId: string | null; events: readonly AgentChatEventEnvelope[] }>({
+    chatId: null,
+    events: NO_CHAT_EVENTS,
+  });
   const sponsoredChatTitle = selectedSession?.title ?? renderedSession?.title ?? null;
-  // Share the visible open chat context lazily with the bottom-left sidebar card (zero per-token transcript scanning).
+  const sponsoredContextDisclosed = !sponsoredSlotHidden && Boolean(chatCloudInstanceId || adPhoneId || freeModelChat);
+  // Publish the visible open chat context and its transcript source atomically in the same commit
+  // (never mutate refs during render; never expose plain local chat titles or transcripts to Gravity).
   useEffect(() => {
     if (!isTileVisible || !renderedSessionId) return;
+    const committedChatId = renderedSessionId;
+    sponsoredEventsRef.current = {
+      chatId: committedChatId,
+      events: sponsoredContextDisclosed ? sponsoredEvents : NO_CHAT_EVENTS,
+    };
     setActiveSponsoredChatContext({
-      chatId: renderedSessionId,
-      instanceId: chatCloudInstanceId,
-      phoneId: heldPhoneId,
-      title: sponsoredChatTitle,
+      chatId: committedChatId,
+      instanceId: sponsoredContextDisclosed ? chatCloudInstanceId : null,
+      phoneId: sponsoredContextDisclosed ? adPhoneId : null,
+      title: sponsoredContextDisclosed ? sponsoredChatTitle : null,
       getMessages: () => {
+        if (!sponsoredContextDisclosed) return [];
         const latest = sponsoredEventsRef.current;
-        const finished = lastFinishedTurn(latest);
-        return finished ? finished.messages : lastUserMessage(latest);
+        if (latest.chatId !== committedChatId) return [];
+        const finished = lastFinishedTurn(latest.events);
+        return finished ? finished.messages : lastUserMessage(latest.events);
       },
     });
-    return () => clearActiveSponsoredChatContext(renderedSessionId);
-  }, [isTileVisible, renderedSessionId, chatCloudInstanceId, heldPhoneId, sponsoredChatTitle]);
+    return () => {
+      if (sponsoredEventsRef.current.chatId === committedChatId) {
+        sponsoredEventsRef.current = { chatId: null, events: NO_CHAT_EVENTS };
+      }
+      clearActiveSponsoredChatContext(committedChatId);
+    };
+  }, [isTileVisible, renderedSessionId, sponsoredContextDisclosed, sponsoredEvents, chatCloudInstanceId, adPhoneId, sponsoredChatTitle]);
   const sponsoredSlot = useMemo(
     () => (sponsoredSlotHidden ? null : (
       <SponsoredReplySlot

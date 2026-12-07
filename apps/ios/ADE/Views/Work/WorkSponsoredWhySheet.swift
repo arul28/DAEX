@@ -133,6 +133,11 @@ struct WorkSponsoredWhySheet: View {
     return "You can turn ads off anytime in Settings › \(Brand.cloudName). Everything still works the same — your cloud computers and Cloud iPhone simply use the standard (non-ad) credit rate instead, and local chats never show ads."
   }
 
+  private var privacyLine: String {
+    if case .freeModels = context { return CloudFreeModelsState.sheetReceives }
+    return CloudAdPriceWords.dataLine
+  }
+
   var body: some View {
     NavigationStack {
       ScrollView {
@@ -158,7 +163,7 @@ struct WorkSponsoredWhySheet: View {
             row("sparkles", title: "Why this card is here", detail: scenarioLine)
             row("tag", title: "What it pays for", detail: valueLine)
             row("slider.horizontal.3", title: "How to turn ads off", detail: optOutLine)
-            row("hand.raised", title: "Privacy", detail: CloudAdPriceWords.dataLine, fine: true)
+            row("hand.raised", title: "Privacy", detail: privacyLine, fine: true)
           }
           .padding(13)
           .frame(maxWidth: .infinity, alignment: .leading)

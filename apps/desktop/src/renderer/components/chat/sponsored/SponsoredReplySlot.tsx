@@ -4,6 +4,7 @@ import type { AgentChatEventEnvelope } from "../../../../shared/types";
 import { isGravityUrl, type CloudAccountState, type CloudSponsoredAd, type CloudSponsoredAdAnswer, type CloudSponsoredCardRules, type CloudSponsoredConsent, type CloudSponsoredFormat } from "../../../../shared/adeCloud";
 import { cloudAdsViewOf, type CloudAdsView } from "../../../../shared/cloudAdPriceWords";
 import { TIMED_NO_TURN_TRIES, TIMED_RETRY_MS, chatCardAnchor, noteChatCardAnchor, onNextInput, personActiveWithin, timedDueIn, timedNext } from "../../../state/sponsoredPresence";
+import { registerAccountOwnedCache } from "../../../state/accountOwnedCaches";
 import { cloudAccountGeneration, cloudAccountNow, noteSponsoredNoticeShown, refreshCloudAccount, useCloudAccount, useCloudRoutedParent } from "../../../state/cloudAccountStore";
 import { CloudAdsNoticeCard, GRAVITY_PLACE, SponsoredAdCard, SponsoredConsentCard, SponsoredDockCard, SponsoredInlineLine, turnOnSponsoredCards } from "./SponsoredCards";
 import { SponsoredGravityCard, preloadGravityRenderer } from "./SponsoredGravityCard";
@@ -146,6 +147,19 @@ function useSentAskVersion(): number {
 
 /** Replies whose reply's end mounted at least once: an inline card waits for it to scroll back in, never falls back. */
 const inlineHostSeen = new Set<string>();
+
+registerAccountOwnedCache("sponsored: reply slot state", () => {
+  answers.clear();
+  noticeDelivery = null;
+  noticeTurns.clear();
+  belowReplyTurns.clear();
+  askedFormats.clear();
+  sentAsks.clear();
+  timedNoTurn.clear();
+  inlineHostSeen.clear();
+  sentAskVersion += 1;
+  for (const listener of sentAskListeners) listener();
+});
 
 function askOnce(key: string, ask: () => Promise<CloudSponsoredAdAnswer>): Promise<CloudSponsoredAdAnswer> {
   const known = answers.get(key);

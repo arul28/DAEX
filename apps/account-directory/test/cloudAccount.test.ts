@@ -12407,14 +12407,30 @@ describe("Pricing v3's ad price", () => {
       expect((await ask({ instanceId: null, chatId: "chat-fm-bound", turnId: "t-bound", phase: "prefetch" })).ad).toMatchObject({ brand: "Neon" });
       expect((await ask({ instanceId: INSTANCE, chatId: "chat-fm-bound", turnId: "t-bound" })).ad).toMatchObject({ brand: "Neon" });
       expect(harness.rows("select instance_id from cloud_ad_proofs where user_id = ? and chat_id = 'chat-fm-bound' and turn_id = 't-bound' and instance_id = ?", OWNER, INSTANCE)).toEqual([]);
+
+      // Anti-cheese: a quiet prefetch retry that gets no fill restores `no_fill_send` so the visible open still gets its retry.
+      fill = false;
+      expect((await sendAsk({ turnId: "t-retry-keep" })).ad).toBeNull();
+      expect((await ask({ turnId: "t-retry-keep", phase: "prefetch" })).ad).toBeNull();
+      fill = true;
+      expect((await ask({ turnId: "t-retry-keep" })).ad).toMatchObject({ brand: "Neon" });
     });
 
     it("stopped turns require server-verified 2-minute age; peer chats and first-turn launches pass while subagents stay blocked; recently ended Cloud iPhone chats keep reply ads without opening dead-phone cheese", async () => {
-      // Stopped turn anti-cheese: < 2 min rejected even if client sets stopped: true.
+      // Stopped turn anti-cheese: < 2 min rejected even if client sets stopped: true, AND stopping at 30s then opening at 150s is rejected using server-recorded upload time.
+      const stopStart = clock;
+      await sendAsk({ turnId: "t-stop-short" });
+      harness.exec("update cloud_chat_copies set updated_at = ?, last_activity_at = ? where user_id = ? and chat_id = 'chat-1'", stopStart + 30_000, stopStart + 30_000, OWNER);
+      clock = stopStart + 150_000;
+      expect((await ask({ turnId: "t-stop-short", stopped: true })).reason).toBe("no_turn");
+
+      // Genuine >= 2 min stopped turn whose server-recorded stop upload landed at >= 2 min passes.
+      const longStart = clock;
       await sendAsk({ turnId: "t-stop" });
-      clock += 60_000;
+      clock = longStart + 60_000;
       expect((await ask({ turnId: "t-stop", stopped: true })).reason).toBe("no_turn");
-      clock += 90_000;
+      clock = longStart + 150_000;
+      harness.exec("update cloud_chat_copies set updated_at = ?, last_activity_at = ? where user_id = ? and chat_id = 'chat-1'", clock, clock, OWNER);
       expect((await ask({ turnId: "t-stop", stopped: true })).ad).toMatchObject({ brand: "Neon" });
 
       // Peer spawned chat passes; subagent stays blocked.

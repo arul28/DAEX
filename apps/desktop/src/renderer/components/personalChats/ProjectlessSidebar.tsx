@@ -1,4 +1,4 @@
-import { memo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { memo, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { Archive, ChatCircle, Desktop, DotsThree, House, MagnifyingGlass, Plus, PushPin, SpinnerGap, WarningCircle } from "@phosphor-icons/react";
 import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
@@ -26,6 +26,25 @@ const STATUS_TONE_CLASS: Record<SessionStatusTone, string> = {
 };
 
 const EMPTY_IDS: ReadonlySet<string> = new Set();
+
+const WIDE_RAIL_MEDIA_QUERY = "(min-width: 768px)";
+
+function useIsWideSidebarRail(): boolean {
+  const [wide, setWide] = useState(() => (
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia(WIDE_RAIL_MEDIA_QUERY).matches
+      : true
+  ));
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mql = window.matchMedia(WIDE_RAIL_MEDIA_QUERY);
+    setWide(mql.matches);
+    const onChange = (event: MediaQueryListEvent) => setWide(event.matches);
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
+  }, []);
+  return wide;
+}
 
 /** A machine whose chats could not be read. */
 export type UnreadMachine = { id: string; name: string; message: string | null };
@@ -329,6 +348,7 @@ export function ProjectlessSidebar({
       </div>
     </>
   );
+  const isWideRail = useIsWideSidebarRail();
   const unreadNames = unreadMachines.map((machine) => (machine.name === THIS_MACHINE_NAME ? "this computer" : machine.name)).join(", ");
   return (
     <aside className={cn(
@@ -386,7 +406,7 @@ export function ProjectlessSidebar({
             },
           ]}
         />
-        {!showArchived ? <SponsoredSidebarCard visible /> : null}
+        {!showArchived ? <SponsoredSidebarCard visible={isWideRail || mobileListOpen} /> : null}
         {unreadMachines.length ? (
           <div
             role="status"

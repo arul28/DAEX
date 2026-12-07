@@ -215,12 +215,13 @@ export function lastFinishedTurn(
     const envelope = events[index]!;
     const event = envelope.event;
     if (event.type === "user_message") {
+      if (!reachesModel(event)) continue;
       request = event.displayText ?? event.text;
       const at = Date.parse(envelope.timestamp);
       if (Number.isFinite(at)) startedAt = Math.min(startedAt, at);
       break;
     }
-    if (event.type === "status" && event.turnStatus === "started") {
+    if (event.type === "status" && event.turnStatus === "started" && (!event.turnId || event.turnId === turnId)) {
       const at = Date.parse(envelope.timestamp);
       if (Number.isFinite(at)) startedAt = Math.min(startedAt, at);
     }

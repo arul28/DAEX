@@ -5489,21 +5489,21 @@ export type CloudSponsoredHideRequest = { chatId: string; turnId: string };
  * account's own cloud computers: it doesn't count, `CloudFullPriceReason`).
  */
 export type CloudSponsoredNoAdReason = "off" | "plan" | "country" | "consent" | "not_cloud" | "limit" | "no_fill" | "unavailable" | "notice" | "unverified"
-  /** `timed`/`routed` only: asked sooner than the spacing allows (`retryInMs`). */
+  /** `timed`, `routed`, or `sidebar`: asked sooner than the spacing allows (`retryInMs`). */
   | "too_soon"
-  /** `routed` only: no lane of this chat needs a card now. */
+  /** `routed` or `sidebar`: no background lane, phone, or unread cloud chat needs a card now. */
   | "none_owed"
   /**
-   * `timed` only: the server kept no card request of this turn's own (its ask at the send) in the last 12
-   * hours, or the turn's reply already proved. No timed card for this turn.
+   * `timed`, or a `stopped` reply/prefetch: the server kept no verified turn start (or the stopped turn ran under
+   * 2 minutes before stopping), or the turn's reply already proved. No card for this turn.
    */
   | "no_turn"
-  /** `routed` only: a card is owed (`routed` names its lane); ask again at once with the chat's text. */
+  /** `routed` or `sidebar`: a card is owed (`routed` / `sidebar` names its target); ask again at once with text. */
   | "needs_text";
 export type CloudSponsoredAdAnswer = {
   ad: CloudSponsoredAd | null;
   reason?: CloudSponsoredNoAdReason;
-  /** `timed`/`routed`: the server's key for the card: hide it with this as `turnId` (and `routed.chatId` for a routed one). */
+  /** `timed`/`routed`/`sidebar`: the server's key for the card: hide it with this as `turnId` (and `routed.chatId` or `sidebar.chatId` as `chatId`). */
   key?: string;
   /**
    * `too_soon`, `none_owed`, `limit` (the next UTC day), `unavailable` (the server ran out of time, or could

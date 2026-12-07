@@ -979,7 +979,7 @@ final class CloudSponsoredStore: ObservableObject {
   ) {
     let key = Self.turnKey(chatId: sessionId, turnId: turnId)
     guard !messages.isEmpty, sentAsks.insert(key).inserted else { return }
-    noteAsked(turnKey: key, format: format)
+    // Keep warm-up format separate from `askedFormats` so a stopped `.inline` turn with no reply row can fall back to `.belowReply`.
     let resolvedFormat = askedFormats[key] ?? format
     sendInFlight.insert(key)
     let resets = resetCount
@@ -990,8 +990,9 @@ final class CloudSponsoredStore: ObservableObject {
           sendTasks[key] = nil
         }
       }
-      guard let client = await SyncMenuSafePublisher.shared.service.cloudServerClient() else { return }
+      guard let client = await SyncMenuSafePublisher.shared.service.cloudServerClient(), resets == resetCount else { return }
       let phoneId = await cloudPhoneIdForAd(sessionId: sessionId)
+      guard resets == resetCount else { return }
       do {
         _ = try await client.sponsoredAd(
           instanceId: instanceId,
@@ -1033,8 +1034,9 @@ final class CloudSponsoredStore: ObservableObject {
           prefetchInFlight.remove(key)
         }
       }
-      guard let client = await SyncMenuSafePublisher.shared.service.cloudServerClient() else { return }
+      guard let client = await SyncMenuSafePublisher.shared.service.cloudServerClient(), resets == resetCount else { return }
       let phoneId = await cloudPhoneIdForAd(sessionId: sessionId)
+      guard resets == resetCount else { return }
       do {
         _ = try await client.sponsoredAd(
           instanceId: instanceId,

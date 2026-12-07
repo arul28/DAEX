@@ -267,15 +267,20 @@ func cloudSponsoredLastFinishedTurn(
   var index = doneIndex - 1
   back: while index >= 0 {
     switch events[index].event {
-    case .userMessage(let text, _, _, _, _, _):
+    case .userMessage(let text, _, _, _, let deliveryState, _):
+      guard cloudSponsoredReachesModel(deliveryState: deliveryState) else {
+        index -= 1
+        continue back
+      }
       request = text
       if let at = workActivityTimestamp(events[index].timestamp) {
         startedAt = startedAt.map { min($0, at) } ?? at
       }
       reachedRequest = true
       break back
-    case .status(let turnStatus, _, _) where turnStatus == "started":
-      if let at = workActivityTimestamp(events[index].timestamp) {
+    case .status(let turnStatus, _, let statusTurnId) where turnStatus == "started":
+      let own = statusTurnId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      if (own.isEmpty || own == doneTurnId), let at = workActivityTimestamp(events[index].timestamp) {
         startedAt = startedAt.map { min($0, at) } ?? at
       }
     case .assistantText(let text, let turnId, _):
