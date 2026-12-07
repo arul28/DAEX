@@ -516,18 +516,27 @@ export const GENERIC_BY_LEVEL: Record<PermissionLevel, GenericPermissionWord> = 
   "full-auto": "full-auto",
 };
 
+const has = (value: string | null | undefined): boolean => typeof value === "string" && value.trim().length > 0;
+
 /**
- * Whether the provider's own fields set the chat's access by themselves: one
- * of them is present (not the generic word, not `interactionMode` alone) and
- * the provider reads a level from it without falling back to a default. A
- * field another provider owns does not count.
+ * Whether the provider's own fields set the chat's access by themselves: the
+ * fields `sessionPermissionLevel` reads for that provider, complete (Codex
+ * needs both its sandbox and approval policy). The generic word, an
+ * interaction mode, and a field another provider owns do not count.
  */
 export function providerFieldsNameAccess(fields: SessionPermissionFields): boolean {
-  if (!SESSION_PERMISSION_FIELDS.some((field) => field !== "permissionMode" && field !== "interactionMode" && fields[field] != null)) {
-    return false;
+  const provider = fields.provider ?? "";
+  switch (provider) {
+    case "claude": return has(fields.claudePermissionMode);
+    case "codex": return has(fields.codexSandbox) && has(fields.codexApprovalPolicy) && fields.codexConfigSource !== "config-toml";
+    case "cursor": return has(fields.cursorModeId);
+    case "droid": return has(fields.droidPermissionMode);
+    case "copilot": return has(fields.copilotPermissionMode);
+    case "opencode": return has(fields.opencodePermissionMode) && fields.opencodePermissionMode !== "config-toml";
+    case "devin": return has(fields.devinPermissionMode) || has(fields.acpPermissionMode);
+    case "muse": return has(fields.musePermissionMode);
+    default: return ACP_LADDER_PROVIDERS.has(provider) && has(fields.acpPermissionMode);
   }
-  const own = { ...fields, permissionMode: undefined };
-  return sessionPermissionLevel(own, "plan") === sessionPermissionLevel(own, "full-auto");
 }
 
 /**

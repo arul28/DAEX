@@ -699,13 +699,13 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
         if (deps.isChatMovedAway?.(record.sessionId)) continue;
         const pr = prs.get(record.prId);
         if (!pr) continue;
+        const mem = memory.get(record.id);
+        if ((mem?.deliveryFailures ?? 0) >= PR_WATCH_REST_DEADLINE_FAILURE_LIMIT) continue;
         // A `gh:` PR no read has answered for yet: try again next tick.
         if (isUnmappedPrId(record.prId) && !unmappedPrs.has(record.prId)) {
           if (minAt == null || retryAt >= minAt) soonest = soonest === null ? retryAt : Math.min(soonest, retryAt);
           continue;
         }
-        const mem = memory.get(record.id);
-        if ((mem?.deliveryFailures ?? 0) >= PR_WATCH_REST_DEADLINE_FAILURE_LIMIT) continue;
         let at: number | null;
         if (pr.state === "merged" || pr.state === "closed") {
           // Still live on a merged or closed PR: its last wake has not been delivered.

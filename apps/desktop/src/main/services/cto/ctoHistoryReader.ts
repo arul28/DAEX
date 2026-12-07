@@ -84,16 +84,25 @@ const readCtoTranscriptBack = async (
 const searchTextOf = (text: string): string =>
   text.replace(/\s+/g, " ").trim().slice(0, CTO_HISTORY_SEARCH_MAX_CHARS).toLowerCase();
 
+/**
+ * The transcript rows as history rows, oldest first. `mergedOut`, when given,
+ * gets each row's offset mapped to the offsets of the later fragments merged
+ * into it, so an id naming a fragment finds its message.
+ */
 const ctoHistoryRowsFrom = (
   sessionId: string,
   rows: Array<{ envelope: AgentChatEventEnvelope; offset: number }>,
+  mergedOut?: Map<number, readonly number[]>,
 ): CtoHistoryRow[] => {
   const offsetByEnvelope = new WeakMap<AgentChatEventEnvelope, number>();
   for (const row of rows) offsetByEnvelope.set(row.envelope, row.offset);
   const offsets: Array<number | null> = [];
   const entries = transcriptEntriesFromEnvelopes(sessionId, rows.map((row) => row.envelope), {
     sourceOffsetForEnvelope: (envelope) => offsetByEnvelope.get(envelope) ?? null,
-    onEntrySourceOffset: (offset) => offsets.push(offset),
+    onEntrySourceOffset: (offset, merged) => {
+      offsets.push(offset);
+      if (mergedOut && offset != null && merged.length > 0) mergedOut.set(offset, merged);
+    },
   });
   const fallbackOffset = rows[0]?.offset ?? 0;
   return entries
@@ -136,6 +145,8 @@ const readCtoHistoryRowAt = async (
   offset: number,
   fileEnd: number,
 ): Promise<CtoHistoryRow | null> => {
+  // An offset past the file's end names nothing (a live transcript can shrink).
+  if (offset < 0 || offset >= fileEnd) return null;
   for (let window = CTO_HISTORY_ROW_WINDOW_BYTES; ; window *= 4) {
     const before = Math.min(fileEnd, offset + window);
     const read = await readCtoTranscriptBack(sessionId, transcriptPath, before, (rows, startOffset) =>
@@ -148,8 +159,13 @@ const readCtoHistoryRowAt = async (
     const closer = read.rows.find((row) => row.offset > offset && isFreshTranscriptStart(row.envelope));
     if (closer || before >= fileEnd) {
       const chunk = read.rows.filter((row) => row.offset >= (opener?.offset ?? 0) && (!closer || row.offset < closer.offset));
-      const rows = ctoHistoryRowsFrom(sessionId, chunk);
-      return [...rows].reverse().find((row) => row.offset <= offset) ?? null;
+      const merged = new Map<number, readonly number[]>();
+      const rows = ctoHistoryRowsFrom(sessionId, chunk, merged);
+      // The message that holds the envelope at `offset`, by identity: streamed
+      // messages can interleave, so the nearest earlier row may be another one.
+      return rows.find((row) => row.offset === offset || merged.get(row.offset)?.includes(offset))
+        ?? [...rows].reverse().find((row) => row.offset <= offset)
+        ?? null;
     }
     if (window >= CTO_HISTORY_ROW_WINDOW_MAX_BYTES) return null;
   }
@@ -284,8 +300,13 @@ export function createCtoHistoryReader({ listCtoSessions, resolveTranscriptPath 
       const state = await loadCtoHistoryState(session.sessionId, session.status !== "ended");
       if (!state) return { entries: [], nextBefore: null };
       const row = await readCtoHistoryRowAt(session.sessionId, state.path, target.offset, state.end);
-      if (!row) return { entries: [], nextBefore: null };
-      return { entries: [{ ...ctoHistoryEntryOf(row), text: row.fullText, truncated: false }], nextBefore: null };
+      if (row) return { entries: [{ ...ctoHistoryEntryOf(row), text: row.fullText, truncated: false }], nextBefore: null };
+      // Too far from its turn's end to rebuild: the cached row, which may be
+      // only part of the message, says so.
+      const cached = target.offset < state.end ? state.rows.find((candidate) => candidate.offset === target.offset) : undefined;
+      return cached
+        ? { entries: [{ ...ctoHistoryEntryOf(cached), text: cached.fullText, truncated: true }], nextBefore: null }
+        : { entries: [], nextBefore: null };
     }
     const before = args.before?.trim() || null;
     let startIndex = 0;

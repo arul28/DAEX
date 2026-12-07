@@ -9667,6 +9667,13 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
       await service.addComment({ prId: ghId, body: "On it." });
       expect(service.chatWatchStore.adeCommentIds(ghId).has("5501")).toBe(true);
 
+      // What the gh: watch already told the chat.
+      const told = service.chatWatchStore.getForPair(ghId, "chat-1")!;
+      db.run(
+        "update pull_request_chat_watches set state_json = ?, started_at = ?, last_told_at = ?, last_told_summary = ? where id = ?",
+        [JSON.stringify({ ...told.state, passed: true, failedChecks: ["lint"] }), "2026-12-06T00:00:30.000Z", "2026-12-06T00:02:00.000Z", "checks passed", told.id],
+      );
+
       // The PR gets a lane here: re-arming by number moves the watch to the row, never a second one.
       db.run(
         "insert into pull_requests(id, project_id, lane_id, repo_owner, repo_name, github_pr_number, github_url, state, base_branch, head_branch, created_at, updated_at) values ('pr-77', 'proj-1', 'lane-1', ?, ?, 77, ?, 'open', 'main', 'feat/77', ?, ?)",
@@ -9677,6 +9684,13 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
       expect((await service.getChatWatches({ sessionId: "chat-1" })).map((watch) => watch.prId)).toEqual(["pr-77"]);
       // DAEX's comment from before the move is still its own under the row.
       expect(service.chatWatchStore.adeCommentIds("pr-77").has("5501")).toBe(true);
+      // ...and the row watch starts from what the gh: watch had told, so nothing is news twice.
+      expect(service.chatWatchStore.getForPair("pr-77", "chat-1")).toMatchObject({
+        startedAt: "2026-12-06T00:00:30.000Z",
+        lastToldAt: "2026-12-06T00:02:00.000Z",
+        lastToldSummary: "checks passed",
+        state: { passed: true, failedChecks: ["lint"] },
+      });
 
       // The gh: id the first answer returned still stops it.
       const stopped = await service.setChatWatch({ prId: ghId, sessionId: "chat-1", mode: null });
