@@ -53,6 +53,7 @@ import type {
   LaneSetupScriptConfig,
   LaneSetupStep,
   LaneCleanupConfig,
+  LaneHotSparesConfig,
   LaneTemplate,
   LaneType,
   ProjectConfigCandidate,
@@ -1410,6 +1411,25 @@ function coerceLaneCleanupConfig(value: unknown): LaneCleanupConfig | undefined 
   return Object.keys(out).length ? out : undefined;
 }
 
+function coerceLaneHotSparesConfig(value: unknown): LaneHotSparesConfig | undefined {
+  if (!isRecord(value)) return undefined;
+  const out: LaneHotSparesConfig = {};
+  if (typeof value.enabled === "boolean") out.enabled = value.enabled;
+  const targetCount = asNumber(value.targetCount);
+  if (targetCount != null && Number.isFinite(targetCount)) {
+    out.targetCount = Math.max(0, Math.min(4, Math.floor(targetCount)));
+  }
+  const maxIdleDays = asNumber(value.maxIdleDays);
+  if (maxIdleDays != null && Number.isFinite(maxIdleDays) && maxIdleDays > 0) {
+    out.maxIdleDays = Math.floor(maxIdleDays);
+  }
+  const minFreeDiskGb = asNumber(value.minFreeDiskGb);
+  if (minFreeDiskGb != null && Number.isFinite(minFreeDiskGb) && minFreeDiskGb >= 0) {
+    out.minFreeDiskGb = Math.floor(minFreeDiskGb);
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 const AI_TASK_KEYS: AiTaskRoutingKey[] = [
   "planning",
   "implementation",
@@ -2258,6 +2278,7 @@ function coerceConfigFile(value: unknown): ProjectConfigFile {
     : undefined;
   const defaultLaneTemplate = typeof value.defaultLaneTemplate === "string" ? value.defaultLaneTemplate.trim() || undefined : undefined;
   const laneCleanup = coerceLaneCleanupConfig(value.laneCleanup);
+  const laneHotSpares = coerceLaneHotSparesConfig(value.laneHotSpares);
 
   const github = coerceGithubConfig(value.github);
   const issueTrackers = coerceIssueTrackers(value.issueTrackers);
@@ -2298,6 +2319,7 @@ function coerceConfigFile(value: unknown): ProjectConfigFile {
     ...(laneTemplates?.length ? { laneTemplates } : {}),
     ...(defaultLaneTemplate ? { defaultLaneTemplate } : {}),
     ...(laneCleanup ? { laneCleanup } : {}),
+    ...(laneHotSpares ? { laneHotSpares } : {}),
     ...(environments.length ? { environments } : {}),
     ...(github ? { github } : {}),
     ...(issueTrackers ? { issueTrackers } : {}),
@@ -2353,6 +2375,7 @@ function toCanonicalYaml(config: ProjectConfigFile): string {
     ...(config.laneTemplates?.length ? { laneTemplates: config.laneTemplates } : {}),
     ...(config.defaultLaneTemplate ? { defaultLaneTemplate: config.defaultLaneTemplate } : {}),
     ...(config.laneCleanup ? { laneCleanup: config.laneCleanup } : {}),
+    ...(config.laneHotSpares ? { laneHotSpares: config.laneHotSpares } : {}),
     ...(config.environments ? { environments: config.environments } : {}),
     ...(config.github ? { github: config.github } : {}),
     ...(config.issueTrackers ? { issueTrackers: config.issueTrackers } : {}),
@@ -2703,6 +2726,8 @@ function resolveEffectiveConfig(shared: ProjectConfigFile, local: ProjectConfigF
       : {}),
     ...(defaultLaneTemplate ? { defaultLaneTemplate } : {}),
     ...(mergedLaneCleanup ? { laneCleanup: mergedLaneCleanup } : {}),
+    // Machine-local only: a repo's shared config must not force local disk usage.
+    ...(local.laneHotSpares ? { laneHotSpares: local.laneHotSpares } : {}),
     ...(environments.length ? { environments } : {}),
     providerMode,
     ...(mergedGithub ? { github: mergedGithub } : {}),

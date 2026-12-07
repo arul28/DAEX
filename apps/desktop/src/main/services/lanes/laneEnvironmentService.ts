@@ -96,6 +96,7 @@ import { assignBatchKeys, groupBatches, laneSetupGroupConcurrency, lastOutputLin
 import { runWithConcurrency } from "../../../shared/concurrency";
 import { createLaneEnvironmentProcesses } from "./laneEnvironmentProcesses";
 import { watchSetupMemory, type SetupMemoryStop } from "./laneSetupMemoryGuard";
+import type { LaneHotSparePool } from "./hotSparePool";
 import {
   resolveSetupScriptConfig,
   unsupportedWindowsScriptPathError,
@@ -279,11 +280,13 @@ export function createLaneEnvironmentService({
   adeDir,
   logger,
   broadcastEvent: broadcastToRuntime,
+  hotSparePool,
 }: {
   projectRoot: string;
   adeDir: string;
   logger: Logger;
   broadcastEvent: (ev: LaneEnvInitEvent) => void;
+  hotSparePool?: LaneHotSparePool | null;
 }) {
   const processes = createLaneEnvironmentProcesses({ logger, broadcastToRuntime });
   const broadcastEvent = processes.broadcastEvent;
@@ -660,11 +663,28 @@ export function createLaneEnvironmentService({
   // from this machine's `.ade/local.yaml` (a lane template or the project's
   // lane config), never from the repo, so an allowlist guarded nothing and
   // only stopped tools it did not list (uv, pod, mise, make, …).
+  function isPureLockfileNodeInstallCommand(command: string[]): boolean {
+    if (command.length === 0) return false;
+    const bin = path.basename(command[0]!).toLowerCase().replace(/\.(?:cmd|exe|bat)$/i, "");
+    const args = command.slice(1);
+    if (bin === "npm" && args.length === 1 && (args[0] === "ci" || args[0] === "install")) return true;
+    if (
+      (bin === "pnpm" || bin === "yarn" || bin === "bun") &&
+      args.length === 2 &&
+      args[0] === "install" &&
+      args[1] === "--frozen-lockfile"
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   async function installDependencies(
     worktreePath: string,
     deps: LaneDependencyInstallConfig[],
     progress: LaneEnvInitProgress,
     step: LaneEnvInitStep,
+    laneId: string,
   ): Promise<{ failures: string[] }> {
     const failures: string[] = [];
     for (const dep of deps) {
@@ -673,6 +693,18 @@ export function createLaneEnvironmentService({
         continue;
       }
       const cwd = resolveCheckedPath(worktreePath, dep.cwd ?? ".", logger, "lane_env_init.dependency_cwd_escape", { cwd: dep.cwd ?? ".", worktreePath });
+      if (hotSparePool && isPureLockfileNodeInstallCommand(dep.command)) {
+        const relCwd = path.relative(worktreePath, cwd).split(path.sep).join("/");
+        const nodeModulesRel = relCwd && relCwd !== "." ? `${relCwd}/node_modules` : "node_modules";
+        if (await hotSparePool.canReuseClaimedDepRoot(laneId, worktreePath, nodeModulesRel)) {
+          logger.info("lane_env_init.dependency_reused_from_spare", {
+            laneId,
+            command: commandLabel(dep.command.join(" ")),
+            depRoot: nodeModulesRel,
+          });
+          continue;
+        }
+      }
       const result = await timedCommand(progress, step, dep.command.join(" "), (onLine) =>
         execCommand(dep.command, cwd, LANE_ENV_COMMAND_TIMEOUT_MS, { guardMemory: true, onLine }));
       if (result.stoppedForMemory) {
@@ -724,11 +756,18 @@ export function createLaneEnvironmentService({
 
   async function setupCopyPaths(
     worktreePath: string,
-    copyPaths: LaneCopyPathConfig[]
+    copyPaths: LaneCopyPathConfig[],
+    laneId: string,
   ): Promise<void> {
+    const copiedDepRoots: string[] = [];
     for (const cp of copyPaths) {
       const sourcePath = resolveCheckedPath(projectRoot, cp.source, logger, "lane_env_init.copy_source_path_escape", { source: cp.source, projectRoot }, { allowMissing: true });
       const dest = cp.dest ?? cp.source;
+
+      if (hotSparePool && (await hotSparePool.canReuseClaimedDepRoot(laneId, worktreePath, dest))) {
+        logger.info("lane_env_init.copy_path_reused_from_spare", { laneId, source: cp.source, dest });
+        continue;
+      }
 
       if (!fs.existsSync(sourcePath)) {
         logger.warn("lane_env_init.copy_path_missing", { source: cp.source });
@@ -752,7 +791,18 @@ export function createLaneEnvironmentService({
       } catch {
         sourceIsDirectory = false;
       }
+      if (sourceIsDirectory && path.posix.basename(dest.replace(/\\/g, "/")) === "node_modules") {
+        copiedDepRoots.push(dest);
+      }
       logger.debug(sourceIsDirectory ? "lane_env_init.copy_path_dir" : "lane_env_init.copy_path_file", { source: cp.source, dest });
+    }
+    if (hotSparePool && copiedDepRoots.length > 0) {
+      void hotSparePool.recordLaneDepManifest(laneId, worktreePath, copiedDepRoots).catch((error) => {
+        logger.warn("lane.hot_spare.record_dep_manifest_failed", {
+          laneId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
     }
   }
 
@@ -1071,7 +1121,7 @@ export function createLaneEnvironmentService({
           kind: "dependencies",
           label: `Install dependencies (${dependencies.length} command(s))`,
           run: async (progress, step) => {
-            const { failures } = await installDependencies(lane.worktreePath, dependencies, progress, step);
+            const { failures } = await installDependencies(lane.worktreePath, dependencies, progress, step, lane.id);
             return failures.length > 0 ? failures.join("; ") : null;
           },
         });
@@ -1095,7 +1145,7 @@ export function createLaneEnvironmentService({
           kind: "copy-paths",
           label: `Copy ${copyPaths.length} path(s)`,
           run: async () => {
-            await setupCopyPaths(lane.worktreePath, copyPaths);
+            await setupCopyPaths(lane.worktreePath, copyPaths, lane.id);
             return null;
           },
         });

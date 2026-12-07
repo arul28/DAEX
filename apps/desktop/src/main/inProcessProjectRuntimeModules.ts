@@ -19,6 +19,11 @@ export {
 export { createSyncService } from "./services/sync/syncService";
 export { openKvDb } from "./services/state/kvDb";
 export { createLaneService } from "./services/lanes/laneService";
+export {
+  createLaneHotSparePool,
+  hotSpareConfigFromProjectConfig,
+  configuredDepRootsFromProjectConfig,
+} from "./services/lanes/hotSparePool";
 export { createLaneEnvironmentService } from "./services/lanes/laneEnvironmentService";
 export { createLaneTemplateService } from "./services/lanes/laneTemplateService";
 export { createProjectNewLaneSettings } from "./services/lanes/newLaneSettingsStore";

@@ -105,6 +105,7 @@ daex lanes deps [--refresh] --text
 daex lanes create --name <name> --template <id>   # waits for setup; --no-template skips it
 daex lanes setup status [--lane <lane>] --text    # the lane's setup, background steps included
 daex lanes setup wait [--lane <lane>] [--timeout 15m] [--step <id>] [--blocking-only]
+daex lanes pool status --text                     # local hot-spare worktree pool status and eligibility
 ```
 
 ### Background setup

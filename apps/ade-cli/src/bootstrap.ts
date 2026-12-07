@@ -65,6 +65,11 @@ import {
 import { createConfigReloadService } from "../../desktop/src/main/services/projects/configReloadService";
 import { createOperationService } from "../../desktop/src/main/services/history/operationService";
 import { createLaneService, type LaneDeleteTeardownDeps } from "../../desktop/src/main/services/lanes/laneService";
+import {
+  configuredDepRootsFromProjectConfig,
+  createLaneHotSparePool,
+  hotSpareConfigFromProjectConfig,
+} from "../../desktop/src/main/services/lanes/hotSparePool";
 import { brainStartIsInRestartLoop } from "./sentry/brainRestartLoop";
 import {
   createSessionService,
@@ -1496,17 +1501,37 @@ export async function createAdeRuntime(args: {
       log: (event, fields) => logger.warn(event, fields),
     });
     const laneTeardownDeps: LaneDeleteTeardownDeps = {};
+    const isBotsScope = typeof args !== "string" && Boolean(args.scouts?.botsScope);
+    let projectConfigServiceRef: ReturnType<typeof createProjectConfigService> | null = null;
+    const hotSparePool = !isBotsScope && !isAdeCloudComputer()
+      ? createLaneHotSparePool({
+          projectRoot,
+          worktreesDir: paths.worktreesDir,
+          defaultBaseRef: baseRef,
+          logger,
+          getConfig: () => hotSpareConfigFromProjectConfig(projectConfigServiceRef?.getEffective().laneHotSpares),
+          getConfiguredDepRoots: () => configuredDepRootsFromProjectConfig(projectConfigServiceRef?.getEffective()),
+          listActiveLaneIds: () => new Set(
+            db.all<{ id: string }>("select id from lanes where project_id = ?", [projectId]).map((r) => r.id),
+          ),
+        })
+      : null;
+    if (hotSparePool) {
+      hotSparePool.start();
+      teardown.push(() => hotSparePool.stop());
+    }
 
     const laneService = createLaneService({
       db,
       projectRoot,
       primaryWorktreePath,
       // The DAEX Scouts bots scope's root is a state folder, never a repository.
-      ...(typeof args !== "string" && args.scouts?.botsScope ? { noRepository: true } : {}),
+      ...(isBotsScope ? { noRepository: true } : {}),
       projectId,
       defaultBaseRef: baseRef,
       worktreesDir: paths.worktreesDir,
       operationService,
+      hotSparePool,
       onHeadChanged: (event) => {
         pushEvent("runtime", { type: "lane_head_changed", ...event });
       },
@@ -1729,6 +1754,7 @@ export async function createAdeRuntime(args: {
       // A key a config write offers goes to the key store, never the file.
       storeOfferedApiKey: saveOfferedApiKey,
     });
+    projectConfigServiceRef = projectConfigService;
     registerAccountConfigProjectRoot(projectRoot);
     const accountAuthService = getSharedAccountAuthService({
       projectRoots: () => [projectRoot],
@@ -1892,6 +1918,7 @@ export async function createAdeRuntime(args: {
       adeDir: paths.adeDir,
       logger,
       broadcastEvent: (event) => pushEvent("runtime", { type: "lane_env_event", event }),
+      hotSparePool,
     });
 
     // New-lane defaults and templates follow the account, per repository
