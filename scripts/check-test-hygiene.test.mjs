@@ -100,6 +100,42 @@ describe("check-test-hygiene", () => {
       });
     `;
     assert.deepEqual(analyzeTestSource(mixed), { "no-wall-clock-sleep": 1 });
+
+    const siblingSuites = `
+      describe("real-timer suite", () => {
+        it("sleeps on real clock", async () => {
+          await new Promise((r) => setTimeout(r, 50));
+          expect(1).toBe(1);
+        });
+      });
+      describe("fake-timer suite", () => {
+        beforeEach(() => {
+          vi.useFakeTimers();
+        });
+        afterEach(() => {
+          vi.useRealTimers();
+        });
+        it("waits under fake timers", async () => {
+          const p = new Promise((r) => setTimeout(r, 100));
+          await vi.advanceTimersByTimeAsync(100);
+          await p;
+          expect(1).toBe(1);
+        });
+        it("restores real timers and sleeps", async () => {
+          vi.useRealTimers();
+          await new Promise((r) => setTimeout(r, 20));
+          expect(1).toBe(1);
+        });
+      });
+      describe("after fake-timer suite", () => {
+        it("sleeps on real clock again even after a regex with a quote", async () => {
+          expect("don't").toMatch(/don't/);
+          await new Promise((r) => setTimeout(r, 50));
+          expect(1).toBe(1);
+        });
+      });
+    `;
+    assert.deepEqual(analyzeTestSource(siblingSuites), { "no-wall-clock-sleep": 3 });
   });
 
   it("flags focused and skipped parameterized tables while allowing skipIf and runIf", () => {

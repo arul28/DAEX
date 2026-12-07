@@ -41,28 +41,159 @@ const DOM_RENDER_RE =
 const SKIPPED_TEST_RE =
   /\b(?:it|test|describe)(?:\.(?:concurrent|sequential|fails|each\s*\([^)\n]*\)))*\.(?:skip|todo|only)(?:\.(?:each|concurrent|sequential|fails))*\s*(?:\(|`)/g;
 
-const SUITE_FAKE_TIMERS_RE =
-  /\b(?:beforeEach|beforeAll)\s*\([^)]*\)\s*=>\s*\{[\s\S]{0,600}?\bvi\.useFakeTimers\s*\(/;
+const WALL_CLOCK_SLEEP_AT_RE =
+  /^new\s+Promise\s*(?:<[^>\n]+>)?\s*\(\s*(?:\(\s*\w+\s*\)|\w+)\s*=>\s*setTimeout\s*\(/;
 
-const SLEEP_CONTEXT_TOKEN_RE =
-  /\bvi\.useFakeTimers\s*\(|\bvi\.useRealTimers\s*\(|(?:^|\n)[ \t]*(?:it|test)\b|new\s+Promise\s*(?:<[^>\n]+>)?\s*\(\s*(?:\(\s*\w+\s*\)|\w+)\s*=>\s*setTimeout\s*\(/g;
+const BEFORE_HOOK_BRACE_RE = /\b(?:beforeEach|beforeAll)\s*\(\s*(?:async\s*)?(?:\([^)]*\)\s*=>|function\b[^{]*)\s*$/;
+const AFTER_HOOK_BRACE_RE = /\b(?:afterEach|afterAll)\s*\(\s*(?:async\s*)?(?:\([^)]*\)\s*=>|function\b[^{]*)\s*$/;
+const TEST_CALLBACK_BRACE_RE = /\b(?:it|test)(?:\.\w+(?:\([^)\n]*\))?)*\s*\([\s\S]{0,240}?(?:=>|function\b[^{]*)\s*$/;
+const INLINE_BEFORE_FAKE_RE = /\b(?:beforeEach|beforeAll)\s*\(\s*(?:async\s*)?\([^)]*\)\s*=>\s*$/;
+const INLINE_AFTER_REAL_RE = /\b(?:afterEach|afterAll)\s*\(\s*(?:async\s*)?\([^)]*\)\s*=>\s*$/;
 
+/**
+ * Counts wall-clock `new Promise((r) => setTimeout(r, ...))` waits while
+ * honoring suite-scoped `beforeEach`/`beforeAll` `vi.useFakeTimers()` hooks
+ * and per-test `vi.useFakeTimers()` / `vi.useRealTimers()` transitions.
+ */
 function countWallClockSleeps(source) {
-  if (SUITE_FAKE_TIMERS_RE.test(source)) {
-    return 0;
-  }
-  let fakeTimersActive = false;
+  let depth = 0;
+  const blockStack = [];
+  const suiteFakeTimerDepths = new Set();
+  let testTimerOverride = null;
   let count = 0;
-  for (const match of source.matchAll(SLEEP_CONTEXT_TOKEN_RE)) {
-    const token = match[0];
-    if (token.includes("vi.useFakeTimers")) {
-      fakeTimersActive = true;
-    } else if (token.includes("vi.useRealTimers") || /^(?:\r?\n)?[ \t]*(?:it|test)\b/.test(token)) {
-      fakeTimersActive = false;
-    } else if (!fakeTimersActive) {
-      count += 1;
+
+  const isInHook = (kind) => blockStack.some((b) => b.kind === kind);
+
+  for (let i = 0; i < source.length; ) {
+    const ch = source[i];
+    const next = source[i + 1];
+
+    // Skip comments and string literals so braces/tokens inside them are ignored.
+    if (ch === "/" && next === "/") {
+      const nl = source.indexOf("\n", i + 2);
+      i = nl === -1 ? source.length : nl + 1;
+      continue;
     }
+    if (ch === "/" && next === "*") {
+      const end = source.indexOf("*/", i + 2);
+      i = end === -1 ? source.length : end + 2;
+      continue;
+    }
+    if (ch === "/" && next !== "/" && next !== "*") {
+      const before = source.slice(Math.max(0, i - 32), i).trimEnd();
+      const prevChar = before.at(-1) ?? "";
+      const isRegexStart =
+        !prevChar ||
+        "([{,;:!?=+-*%&|^~<>".includes(prevChar) ||
+        /\b(?:return|throw|case|in|of|typeof|void|delete|await|yield)$/.test(before);
+      if (isRegexStart) {
+        i += 1;
+        let inClass = false;
+        while (i < source.length && source[i] !== "\n") {
+          if (source[i] === "\\") {
+            i += 2;
+            continue;
+          }
+          if (source[i] === "[") inClass = true;
+          else if (source[i] === "]") inClass = false;
+          else if (source[i] === "/" && !inClass) {
+            i += 1;
+            break;
+          }
+          i += 1;
+        }
+        continue;
+      }
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      i += 1;
+      while (i < source.length) {
+        if (source[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (source[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === "{") {
+      const prefix = source.slice(Math.max(0, i - 260), i);
+      let kind = "other";
+      if (BEFORE_HOOK_BRACE_RE.test(prefix)) kind = "before";
+      else if (AFTER_HOOK_BRACE_RE.test(prefix)) kind = "after";
+      else if (TEST_CALLBACK_BRACE_RE.test(prefix)) kind = "test";
+      depth += 1;
+      blockStack.push({ depth, kind });
+      i += 1;
+      continue;
+    }
+
+    if (ch === "}") {
+      while (blockStack.length > 0 && blockStack[blockStack.length - 1].depth >= depth) {
+        const popped = blockStack.pop();
+        if (popped.kind === "test") {
+          testTimerOverride = null;
+        }
+      }
+      depth = Math.max(0, depth - 1);
+      for (const d of suiteFakeTimerDepths) {
+        if (d > depth) suiteFakeTimerDepths.delete(d);
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === "v" && source.startsWith("vi.useFakeTimers", i)) {
+      const after = source.slice(i + "vi.useFakeTimers".length);
+      if (/^\s*\(/.test(after)) {
+        const beforeHook = blockStack.findLast((b) => b.kind === "before");
+        if (beforeHook) {
+          suiteFakeTimerDepths.add(beforeHook.depth - 1);
+        } else if (INLINE_BEFORE_FAKE_RE.test(source.slice(Math.max(0, i - 80), i))) {
+          suiteFakeTimerDepths.add(depth);
+        } else {
+          testTimerOverride = "fake";
+        }
+        i += "vi.useFakeTimers".length;
+        continue;
+      }
+    }
+
+    if (ch === "v" && source.startsWith("vi.useRealTimers", i)) {
+      const after = source.slice(i + "vi.useRealTimers".length);
+      if (/^\s*\(/.test(after)) {
+        const beforeHook = blockStack.findLast((b) => b.kind === "before");
+        if (beforeHook) {
+          suiteFakeTimerDepths.delete(beforeHook.depth - 1);
+        } else if (!isInHook("after") && !INLINE_AFTER_REAL_RE.test(source.slice(Math.max(0, i - 80), i))) {
+          testTimerOverride = "real";
+        }
+        i += "vi.useRealTimers".length;
+        continue;
+      }
+    }
+
+    if (ch === "n" && source.startsWith("new", i)) {
+      const match = WALL_CLOCK_SLEEP_AT_RE.exec(source.slice(i, i + 120));
+      if (match) {
+        const fakeActive = testTimerOverride !== null ? testTimerOverride === "fake" : suiteFakeTimerDepths.size > 0;
+        if (!fakeActive) {
+          count += 1;
+        }
+        i += match[0].length;
+        continue;
+      }
+    }
+
+    i += 1;
   }
+
   return count;
 }
 
