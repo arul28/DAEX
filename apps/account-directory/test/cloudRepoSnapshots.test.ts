@@ -217,7 +217,7 @@ async function setupHarness() {
     nextId: 0,
   };
   installFakeAgent37Fetch(state);
-  const env: CloudEnv = {
+  const env = {
     DB,
     CLERK_ISSUER: ISSUER,
     CLERK_JWKS_URL: jwksEndpoint(),
@@ -225,10 +225,10 @@ async function setupHarness() {
     CLOUD_ENVIRONMENT: "production",
     AGENT37_API_KEY: "test-key",
     CLOUD_LAUNCH_JOIN_KEY: "test-launch-join-key",
-    ACTIVITY_RELAY: { fetch: async () => new Response(null, { status: 204 }) } as unknown as Fetcher,
+    ACTIVITY_RELAY: { fetch: async () => new Response(null, { status: 204 }) },
     PUSH_RELAY_URL: "https://relay.daex.test",
     DIRECTORY_AUTH_SECRET: "test-relay-secret",
-  };
+  } as unknown as CloudEnv;
   const provider = createCloudProvider("test-key");
 
   exec("insert or replace into cloud_settings (key, value, updated_at) values (?, ?, ?)", "template_version", "ade@170", NOW);
@@ -276,6 +276,7 @@ async function setupHarness() {
 describe("Agent37 per-repo cloud snapshots", () => {
   it("enforces strict cross-account isolation and ignores client-supplied template names", async () => {
     const h = await setupHarness();
+    const snapIdA = "aaaa1111-1111-4111-8111-111111111111";
     const snapNameA = "ade-rs-aaaaaaaaaaaaaaaaaaaaaaaa";
     h.exec(
       `insert into cloud_repo_snapshots (
@@ -283,7 +284,7 @@ describe("Agent37 per-repo cloud snapshots", () => {
         snapshot_name, revision, base_template_version, commit_sha, lockfile_fingerprint,
         disk_gb, size_bytes, status, last_used_at, created_at, updated_at
       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      "snap_a_1",
+      snapIdA,
       OWNER_A,
       "github.com/acme/webapp",
       "",
@@ -321,7 +322,7 @@ describe("Agent37 per-repo cloud snapshots", () => {
     expect(listB.status).toBe(200);
     expect((await listB.json() as CloudRepoSnapshotList).snapshots).toEqual([]);
 
-    const delB = await h.req(OWNER_B, "DELETE", `${CLOUD_PATHS.snapshots}/snap_a_1`);
+    const delB = await h.req(OWNER_B, "DELETE", `${CLOUD_PATHS.snapshots}/${snapIdA}`);
     expect(delB.status).toBe(404);
     expect(h.state.deletedTemplates).toEqual([]);
 
@@ -330,7 +331,7 @@ describe("Agent37 per-repo cloud snapshots", () => {
     expect(listA.status).toBe(200);
     const snapsA = (await listA.json() as CloudRepoSnapshotList).snapshots;
     expect(snapsA).toHaveLength(1);
-    expect(snapsA[0]!.id).toBe("snap_a_1");
+    expect(snapsA[0]!.id).toBe(snapIdA);
     expect(JSON.stringify(snapsA)).not.toContain(snapNameA);
   });
 
@@ -436,7 +437,7 @@ describe("Agent37 per-repo cloud snapshots", () => {
     expect(readyRow?.size_bytes).toBe(2_100_000_000);
 
     // Negative gate test on refresh: failed clean-room gate MUST delete fork, NEVER call snapshot,
-    // and preserve the prior ready snapshot!
+    // and preserve the prior ready snapshot's status, revision, base_template_version, and disk_gb!
     h.state.execResult = { exit_code: 1, stdout: "scrub: GATE FAILED: ~/.ade leaked machine-id", stderr: "" };
     tick += 2 * 60 * 60_000;
     const refresh = await enqueueRepoSnapshotBuild(h.env, {
@@ -446,8 +447,8 @@ describe("Agent37 per-repo cloud snapshots", () => {
       instanceType: "default",
       region: "us-west",
       channel: "stable",
-      baseTemplateVersion: "ade@170",
-      diskGb: 8,
+      baseTemplateVersion: "ade@171",
+      diskGb: 16,
       now: tick,
     });
     expect(refresh.queued).toBe(true);
@@ -458,9 +459,14 @@ describe("Agent37 per-repo cloud snapshots", () => {
     expect(h.state.forks).toHaveLength(2);
     expect(h.state.deletedInstances).toContain(h.state.forks[1]!.id);
     expect(h.state.snapshots).toHaveLength(1);
-    const preserved = h.rows("select status, revision from cloud_repo_snapshots where id = ?", queued.snapshotId)[0];
+    const preserved = h.rows(
+      "select status, revision, base_template_version, disk_gb from cloud_repo_snapshots where id = ?",
+      queued.snapshotId,
+    )[0];
     expect(preserved?.status).toBe("ready");
     expect(preserved?.revision).toBe(1);
+    expect(preserved?.base_template_version).toBe("ade@170");
+    expect(preserved?.disk_gb).toBe(8);
 
     // Account deletion cleans up all snapshots for OWNER_A.
     await deleteCloudAccount(h.env, OWNER_A);

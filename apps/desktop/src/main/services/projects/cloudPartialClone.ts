@@ -11,11 +11,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { SNAPSHOT_LOCKFILE_NAMES } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_SNAPSHOT_ENV, SNAPSHOT_LOCKFILE_NAMES } from "../../../../../account-directory/src/cloud/contract";
 import type { LaneEnvInitConfig } from "../../../shared/types/config";
 import { gitCommandError, resolveGitExecutable, runGit } from "../git/git";
 import { GIT_HEADLESS_PROMPT_ENV, GIT_NO_LAZY_FETCH_ENV } from "../git/gitReadEnv";
 import { runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
+import { pathKey, pathsEqual } from "../shared/pathCompare";
 import { terminateProcessTree } from "../shared/processExecution";
 import type { Logger } from "../logging/logger";
 import { redactGitOutput } from "../../utils/redaction";
@@ -147,6 +148,47 @@ async function writeLocalConfig(git: LeanGit, args: string[]): Promise<boolean> 
  * (`isCompleteCheckoutOf`). Any failure falls back to a full checkout (the
  * old way). An empty repository has nothing to check out.
  */
+/**
+ * Builds a fresh lean primary index for `HEAD` aside at `index.daex-lean`, marks
+ * non-`isLeanPrimaryPath` entries skip-worktree, prefetches and checks out the kept
+ * entries, refreshes stats, runs optional `beforeRename` (e.g. writing `daex.leanPrimary`),
+ * and atomically renames the index into place.
+ */
+async function rebuildLeanPrimaryIndex(
+  git: LeanGit,
+  gitDir: string,
+  logger: Pick<Logger, "warn">,
+  options: { checkoutTimeoutMs: number; beforeRename?: () => Promise<void> },
+): Promise<{ kept: IndexEntry[]; skipped: string[] }> {
+  const leanIndex = path.join(gitDir, "index.daex-lean");
+  const indexEnv = { GIT_INDEX_FILE: leanIndex };
+  fs.rmSync(leanIndex, { force: true });
+  try {
+    const read = await git(["read-tree", "HEAD"], { env: indexEnv });
+    if (read.exitCode !== 0) throw new Error(`read-tree: ${read.stderr.trim()}`);
+    const listed = await git(["ls-files", "-z", "-s"], { env: indexEnv });
+    if (listed.exitCode !== 0) throw new Error(`ls-files: ${listed.stderr.trim()}`);
+    const entries = parseIndexEntries(listed.stdout, false);
+    const kept = entries.filter((entry) => isLeanPrimaryPath(entry.file));
+    const skipped = entries.filter((entry) => !isLeanPrimaryPath(entry.file)).map((entry) => entry.file);
+    if (skipped.length) {
+      const marked = await git(["update-index", "-z", "--skip-worktree", "--stdin"], { env: indexEnv, stdin: `${skipped.join("\0")}\0` });
+      if (marked.exitCode !== 0) throw new Error(`update-index: ${marked.stderr.trim()}`);
+    }
+    await prefetchMissingBlobs(git, kept.flatMap((entry) => (entry.blob ? [entry.blob] : [])), logger);
+    // Skip-worktree entries are left alone: only the kept files are written.
+    const written = await git(["checkout-index", "--all", "--force"], { env: indexEnv, timeoutMs: options.checkoutTimeoutMs });
+    if (written.exitCode !== 0) throw new Error(`checkout-index: ${written.stderr.trim()}`);
+    await git(["update-index", "-q", "--refresh"], { env: indexEnv });
+    await options.beforeRename?.();
+    fs.renameSync(leanIndex, path.join(gitDir, "index"));
+    return { kept, skipped };
+  } catch (error) {
+    fs.rmSync(leanIndex, { force: true });
+    throw error;
+  }
+}
+
 export async function finishLeanClone(rootPath: string, authEnv: NodeJS.ProcessEnv, logger: Pick<Logger, "info" | "warn">): Promise<void> {
   const git = leanGitIn(rootPath, authEnv);
   // `--unset-all` of a key that isn't there exits 5: only a refspec that stayed single-branch matters.
@@ -162,27 +204,12 @@ export async function finishLeanClone(rootPath: string, authEnv: NodeJS.ProcessE
     if (head.exitCode === 1 && !head.stderr.trim()) return;
     if (head.exitCode !== 0) throw new Error(`rev-parse HEAD: ${head.stderr.trim()}`);
     if (!gitDir) throw new Error("no git folder");
-    const leanIndex = path.join(gitDir, "index.daex-lean");
-    const indexEnv = { GIT_INDEX_FILE: leanIndex };
-    fs.rmSync(leanIndex, { force: true });
-    const read = await git(["read-tree", "HEAD"], { env: indexEnv });
-    if (read.exitCode !== 0) throw new Error(`read-tree: ${read.stderr.trim()}`);
-    const listed = await git(["ls-files", "-z", "-s"], { env: indexEnv });
-    if (listed.exitCode !== 0) throw new Error(`ls-files: ${listed.stderr.trim()}`);
-    const entries = parseIndexEntries(listed.stdout, false);
-    const kept = entries.filter((entry) => isLeanPrimaryPath(entry.file));
-    const skipped = entries.filter((entry) => !isLeanPrimaryPath(entry.file)).map((entry) => entry.file);
-    if (skipped.length) {
-      const marked = await git(["update-index", "-z", "--skip-worktree", "--stdin"], { env: indexEnv, stdin: `${skipped.join("\0")}\0` });
-      if (marked.exitCode !== 0) throw new Error(`update-index: ${marked.stderr.trim()}`);
-    }
-    await prefetchMissingBlobs(git, kept.flatMap((entry) => (entry.blob ? [entry.blob] : [])), logger);
-    // Skip-worktree entries are left alone: only the kept files are written.
-    const written = await git(["checkout-index", "--all", "--force"], { env: indexEnv, timeoutMs: 5 * 60_000 });
-    if (written.exitCode !== 0) throw new Error(`checkout-index: ${written.stderr.trim()}`);
-    await git(["update-index", "-q", "--refresh"], { env: indexEnv });
-    if (!await writeLocalConfig(git, [LEAN_PRIMARY_KEY, "true"])) throw new Error("the lean folder's mark wasn't written");
-    fs.renameSync(leanIndex, path.join(gitDir, "index"));
+    const { kept, skipped } = await rebuildLeanPrimaryIndex(git, gitDir, logger, {
+      checkoutTimeoutMs: 5 * 60_000,
+      beforeRename: async () => {
+        if (!await writeLocalConfig(git, [LEAN_PRIMARY_KEY, "true"])) throw new Error("the lean folder's mark wasn't written");
+      },
+    });
     logger.info("project_scaffold.lean_primary", { outcome: "done", kept: kept.length, skipped: skipped.length, ms: Date.now() - startedAt });
   } catch (error) {
     logger.warn("project_scaffold.lean_primary", { outcome: "full_checkout", error: redactGitOutput(error instanceof Error ? error.message : String(error)).slice(0, 300) });
@@ -555,6 +582,20 @@ export function startPartialCloneBackfill(rootPath: string, logger: Pick<Logger,
 
 /* ---- Snapshot-Born Delta Catch-Up & node_modules Seeding ---- */
 
+export type SnapshotSyncInput = {
+  commitSha?: string | null;
+  lockfileFingerprint?: string | null;
+};
+
+/** Reads snapshot-born metadata injected by the server via `CLOUD_SNAPSHOT_ENV`, or null on non-snapshot boots. */
+export function readCloudSnapshotEnv(env: NodeJS.ProcessEnv = process.env): SnapshotSyncInput | null {
+  if (env[CLOUD_SNAPSHOT_ENV.used] !== "1") return null;
+  return {
+    commitSha: env[CLOUD_SNAPSHOT_ENV.commitSha]?.trim() || null,
+    lockfileFingerprint: env[CLOUD_SNAPSHOT_ENV.lockfileFingerprint]?.trim() || null,
+  };
+}
+
 /**
  * Computes the exact SHA-256 lockfile fingerprint used by `repoSnapshotScrub.ts`.
  * Returns `null` when none of the tracked lockfiles exist at the repository root.
@@ -671,27 +712,9 @@ export async function syncSnapshotCheckout(
       return fail("failed to advance HEAD on lean primary");
     }
 
-    const leanIndex = path.join(gitDir, "index.daex-lean");
-    const indexEnv = { GIT_INDEX_FILE: leanIndex };
-    fs.rmSync(leanIndex, { force: true });
     try {
-      const read = await git(["read-tree", "HEAD"], { env: indexEnv });
-      if (read.exitCode !== 0) throw new Error(`read-tree: ${read.stderr.trim()}`);
-      const listed = await git(["ls-files", "-z", "-s"], { env: indexEnv });
-      if (listed.exitCode !== 0) throw new Error(`ls-files: ${listed.stderr.trim()}`);
-      const entries = parseIndexEntries(listed.stdout, false);
-      const kept = entries.filter((entry) => isLeanPrimaryPath(entry.file));
+      const { kept } = await rebuildLeanPrimaryIndex(git, gitDir, logger, { checkoutTimeoutMs: 2 * 60_000 });
       const keptSet = new Set(kept.map((entry) => entry.file));
-      const skipped = entries.filter((entry) => !isLeanPrimaryPath(entry.file)).map((entry) => entry.file);
-      if (skipped.length) {
-        const marked = await git(["update-index", "-z", "--skip-worktree", "--stdin"], { env: indexEnv, stdin: `${skipped.join("\0")}\0` });
-        if (marked.exitCode !== 0) throw new Error(`update-index: ${marked.stderr.trim()}`);
-      }
-      await prefetchMissingBlobs(git, kept.flatMap((entry) => (entry.blob ? [entry.blob] : [])), logger);
-      const written = await git(["checkout-index", "--all", "--force"], { env: indexEnv, timeoutMs: 2 * 60_000 });
-      if (written.exitCode !== 0) throw new Error(`checkout-index: ${written.stderr.trim()}`);
-      await git(["update-index", "-q", "--refresh"], { env: indexEnv });
-      fs.renameSync(leanIndex, path.join(gitDir, "index"));
       // Remove top-level tracked files that were deleted upstream (never touching node_modules).
       for (const oldFile of prevKept) {
         if (!keptSet.has(oldFile) && oldFile !== "node_modules" && !oldFile.startsWith("node_modules/")) {
@@ -699,7 +722,6 @@ export async function syncSnapshotCheckout(
         }
       }
     } catch (error) {
-      fs.rmSync(leanIndex, { force: true });
       const msg = redactGitOutput(error instanceof Error ? error.message : String(error)).slice(0, 240);
       logger.warn("project_scaffold.snapshot_delta_lean_failed", { rootPath, error: msg });
       return fail(msg);
@@ -758,7 +780,7 @@ const seededSnapshotWorktrees = new Set<string>();
 
 /** True if `seedWorktreeNodeModulesFromSnapshot` already moved a warm snapshot's `node_modules` into `worktreePath`. */
 export function wasWorktreeSeededFromSnapshot(worktreePath: string): boolean {
-  return seededSnapshotWorktrees.has(path.resolve(worktreePath));
+  return seededSnapshotWorktrees.has(pathKey(path.resolve(worktreePath)));
 }
 
 /**
@@ -773,12 +795,12 @@ export function seedWorktreeNodeModulesFromSnapshot(
 ): boolean {
   const source = path.join(primaryRoot, "node_modules");
   const dest = path.join(worktreePath, "node_modules");
-  if (path.resolve(source) === path.resolve(dest)) return false;
+  if (pathsEqual(source, dest)) return false;
   try {
     if (!fs.existsSync(source) || !fs.statSync(source).isDirectory()) return false;
     if (fs.existsSync(dest)) return false;
     fs.renameSync(source, dest);
-    seededSnapshotWorktrees.add(path.resolve(worktreePath));
+    seededSnapshotWorktrees.add(pathKey(path.resolve(worktreePath)));
     logger?.info("lane_env_init.snapshot_node_modules_seeded", { primaryRoot, worktreePath });
     return true;
   } catch (error) {
@@ -787,6 +809,36 @@ export function seedWorktreeNodeModulesFromSnapshot(
       worktreePath,
       error: error instanceof Error ? error.message : String(error),
     });
+    return false;
+  }
+}
+
+/**
+ * Whether it is safe to skip a root JS package-manager install when root `node_modules`
+ * was seeded from a warm snapshot with a byte-identical lockfile.
+ *
+ * Returns `false` for workspace monorepos (`pnpm-workspace.yaml` or `package.json#workspaces`)
+ * and repos declaring root `postinstall`/`prepare` lifecycle scripts, because the snapshot
+ * harvests only root `node_modules` (not nested workspace `packages/*\/node_modules` or
+ * generated lifecycle artifacts). Those repos still benefit from seeded root `node_modules`
+ * and warm `/home/node/.npm/_cacache`.
+ */
+export function canSkipJsInstallForWarmSnapshot(worktreePath: string): boolean {
+  if (fs.existsSync(path.join(worktreePath, "pnpm-workspace.yaml"))) return false;
+  try {
+    const pkgPath = path.join(worktreePath, "package.json");
+    if (!fs.existsSync(pkgPath)) return true;
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
+      workspaces?: unknown;
+      scripts?: Record<string, unknown>;
+    };
+    if (pkg.workspaces != null) return false;
+    const scripts = pkg.scripts && typeof pkg.scripts === "object" ? pkg.scripts : null;
+    if (scripts && (typeof scripts.postinstall === "string" || typeof scripts.prepare === "string")) {
+      return false;
+    }
+    return true;
+  } catch {
     return false;
   }
 }
@@ -814,7 +866,7 @@ const SAFE_JS_INSTALL_FLAGS = new Set([
  */
 export function isPureJsInstallCommand(command: readonly string[]): boolean {
   if (command.length === 0) return false;
-  const bin = path.basename(command[0]!.trim()).toLowerCase();
+  const bin = path.basename(command[0]!.trim()).toLowerCase().replace(/\.(?:cmd|exe|bat)$/, "");
   if (!PURE_JS_INSTALL_MANAGERS.has(bin)) return false;
   const rest = command.slice(1).map((arg) => arg.trim()).filter(Boolean);
   if (rest.length === 0) return bin === "yarn";

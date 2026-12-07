@@ -170,12 +170,20 @@ function parseSnapshotTemplate(raw: unknown, fallbackName: string): CloudSnapsho
   const record = raw && typeof raw === "object" ? raw as Record<string, unknown> : null;
   if (!record) return null;
   const name = str(record.name) ?? fallbackName;
-  const revisions = Array.isArray(record.revisions) ? record.revisions : [];
-  const latestRev = revisions[0] && typeof revisions[0] === "object" ? revisions[0] as Record<string, unknown> : null;
+  const topRevision = num(record.revision);
+  const revisions = (Array.isArray(record.revisions) ? record.revisions : [])
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object"));
+  let latestRev: Record<string, unknown> | null = null;
+  if (topRevision != null) {
+    latestRev = revisions.find((entry) => num(entry.revision) === topRevision) ?? null;
+  }
+  if (!latestRev && revisions.length > 0) {
+    latestRev = revisions.reduce((best, entry) => ((num(entry.revision) ?? -1) > (num(best.revision) ?? -1) ? entry : best), revisions[0]!);
+  }
   return {
     name,
     status: str(record.status) ?? "saving",
-    revision: num(record.revision) ?? num(latestRev?.revision),
+    revision: topRevision ?? num(latestRev?.revision),
     snapshotId: str(record.snapshot_id) ?? str(latestRev?.snapshot_id),
     sizeBytes: num(record.size_bytes) ?? num(latestRev?.size_bytes),
     created: num(record.created),

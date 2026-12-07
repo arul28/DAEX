@@ -19,11 +19,12 @@ import type {
 } from "../../../shared/types";
 import { laneSetupScriptIsConfigured } from "../../../shared/types";
 import { diskFullLine, LANE_SETUP_DISK_FULL_ERROR, laneSetupDiskFullError, laneSetupOutOfMemoryError } from "../../../shared/types/storage";
-import { CLOUD_SNAPSHOT_ENV } from "../../../../../account-directory/src/cloud/contract";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import {
+  canSkipJsInstallForWarmSnapshot,
   computeRepoLockfileFingerprint,
   isPureJsInstallCommand,
+  readCloudSnapshotEnv,
   seedWorktreeNodeModulesFromSnapshot,
   wasWorktreeSeededFromSnapshot,
 } from "../projects/cloudPartialClone";
@@ -783,7 +784,7 @@ export function createLaneEnvironmentService({
   }
 
   function seedSnapshotWorktree(worktreePath: string): boolean {
-    if (!isAdeCloudComputer() || process.env[CLOUD_SNAPSHOT_ENV.used] !== "1") return false;
+    if (!isAdeCloudComputer() || !readCloudSnapshotEnv()) return false;
     return seedWorktreeNodeModulesFromSnapshot(projectRoot, worktreePath, logger);
   }
 
@@ -796,13 +797,12 @@ export function createLaneEnvironmentService({
   ): Promise<{ failures: string[] }> {
     const failures: string[] = [];
     seedSnapshotWorktree(worktreePath);
-    const snapshotLockHash = process.env[CLOUD_SNAPSHOT_ENV.used] === "1"
-      ? process.env[CLOUD_SNAPSHOT_ENV.lockfileFingerprint]?.trim() || null
-      : null;
+    const snapshotLockHash = readCloudSnapshotEnv()?.lockfileFingerprint ?? null;
     const warmNodeModulesUpToDate = Boolean(
       isAdeCloudComputer()
       && snapshotLockHash
       && wasWorktreeSeededFromSnapshot(worktreePath)
+      && canSkipJsInstallForWarmSnapshot(worktreePath)
       && computeRepoLockfileFingerprint(worktreePath) === snapshotLockHash,
     );
     for (const dep of deps) {

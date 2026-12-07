@@ -592,7 +592,7 @@ struct WorkCloudLaunchSetupCard: View {
           steps.computer,
           detail: record?.state == "needs_approval"
             ? "Waiting for you"
-            : (record?.snapshot?.used == true ? "Warm snapshot" : nil)
+            : (record?.snapshot?.used == true ? cloudWarmSnapshotLabel : nil)
         )
         // A Mac waits for a free one, then starts: the server's sentence while it does.
         if record?.state == "making", record?.os == "mac", let message = nonEmptyTrimmed(record?.mac?.message) {

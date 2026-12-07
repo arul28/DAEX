@@ -67,7 +67,8 @@ import {
   cloudLaneColorOf,
   cloudRemoteSignInOf,
 } from "./contract";
-import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, json, readJson, shortString } from "./http";
+import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, githubOriginOf, json, readJson, shortString } from "./http";
+export { githubOriginOf };
 import { projectKeysOf } from "./repositoryAddresses";
 import { WAKE_PORT, cloudSizeFor, cloudSizeForTier, isMeteredStatus, type CloudSize } from "./plans";
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
@@ -104,7 +105,7 @@ import {
 } from "./store";
 import { createAnswerOf, type CreateComputerExtras, type CreateComputerOutcome } from "./createOutcome";
 import { accountOnBeta, channelTemplate, launchChannel, readUpdateChannel, readUpdateTargets } from "./updates";
-import { launchSnapshotInfoFor, resolveLaunchSnapshot } from "./repoSnapshots";
+import { repoSnapshotsEnabled, resolveLaunchSnapshot, snapshotInfoFor } from "./repoSnapshots";
 import { MAC_DELETE_FAILED_CODE, MAC_SIZE, isMacRow, macStateForClient, macStoppedForDelete, macsStoppedByPerson, markMacDeleteAfterSave } from "./macProvider";
 import { afterComputerDeleted, afterDeleteOptionsFor, type AfterDeleteOptions } from "./computerDeleteAfter";
 import { macReaches } from "./macSwitch";
@@ -340,15 +341,6 @@ async function joinCodeOf(env: CloudEnv, launchId: string, salt: string): Promis
   if (!secret) return null;
   const key = await cachedHmacSha256Key(secret);
   return base64Url(new Uint8Array(await crypto.subtle.sign("HMAC", key, joinKeyEncoder.encode(`ade-cloud-launch-join:v1:${launchId}:${salt}`))));
-}
-
-/** `github.com/owner/repo` from any spelling a git remote has, or null for anything that isn't GitHub. */
-export function githubOriginOf(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const text = raw.trim().replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/i, "");
-  const match = /^(?:(?:https?|ssh|git):\/\/(?:[^@/]+@)?|git@)?github\.com[:/]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/i.exec(text);
-  if (!match) return null;
-  return `github.com/${match[1]!.toLowerCase()}/${match[2]!.toLowerCase()}`;
 }
 
 /** A new lane's name from the first message: its first line, a few words. The computer renames it (`autoName`). */
@@ -1284,23 +1276,22 @@ export async function startServerLaunch(
   const effectiveChannel = requestedChannel === "beta" || (!isMac && await accountOnBeta(env, userId, now)) ? "beta" : "stable";
   const activeTemplateVersion = isMac ? null : channelTemplate(targets, effectiveChannel);
   // Strictly server-side snapshot lookup scoped to authenticated `userId`. Clients NEVER pass a snapshot name.
-  const resolvedSnapshot = !isMac && (size.type === "default" || size.type === "vm")
+  const snapshotsEligible = !isMac
+    && (parsed.kind === "chat" || parsed.kind === "lane")
+    && (size.type === "default" || size.type === "vm")
+    && await repoSnapshotsEnabled(env);
+  const resolvedSnapshot = snapshotsEligible
     ? await resolveLaunchSnapshot(env, {
       userId,
       repoOrigin: parsed.project.origin,
       setupKey: setupKeyOf(parsed),
-      instanceType: size.type,
+      instanceType: size.type as "default" | "vm",
       channel: effectiveChannel,
       activeTemplateVersion,
       maxDiskGb: size.diskMaxGb,
-      now,
+      enabled: true,
     })
     : null;
-  const plannedSnapshotInfo = await launchSnapshotInfoFor(env, {
-    os: isMac ? "mac" : "linux",
-    kind: parsed.kind,
-    resolved: resolvedSnapshot,
-  });
   const serverEnv: Record<string, string> = {
     [CLOUD_LAUNCH_ENV.launchId]: launchId,
     [CLOUD_LAUNCH_ENV.join]: joinCode,
@@ -1345,10 +1336,8 @@ export async function startServerLaunch(
     // the new key); a replay keeps the hash the first attempt wrote.
     onMade: (instance) => {
       const actuallyUsedSnapshot = Boolean(resolvedSnapshot && instance.metadata[CLOUD_REPO_SNAPSHOT_METADATA] === "1");
-      const finalSnapshotInfo: CloudLaunchSnapshotInfo | null = plannedSnapshotInfo
-        ? actuallyUsedSnapshot
-          ? { used: true, eligible: true, buildQueued: false }
-          : { used: false, eligible: true, buildQueued: true }
+      const finalSnapshotInfo: CloudLaunchSnapshotInfo | null = snapshotsEligible
+        ? snapshotInfoFor(actuallyUsedSnapshot)
         : null;
       return [
         env.DB.prepare(`

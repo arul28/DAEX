@@ -177,7 +177,7 @@ export const ADE_CLOUD_APPROVAL_METADATA_KEY = "adeCloudApproval" as const;
 export const CLOUD_SELF_APPROVED_ACTIONS: ReadonlySet<string> = new Set([
   "create", "resize", "update", "copy", "move", "delete", "set_limits", "wake",
   "lane_launch", "lane_start", "lane_delete", "lane_free",
-  "clear_caches", "saved_chat_delete", "session_delete", "backup_forget", "job_cancel",
+  "clear_caches", "saved_chat_delete", "session_delete", "backup_forget", "snapshot_delete", "job_cancel",
 ]);
 
 /**

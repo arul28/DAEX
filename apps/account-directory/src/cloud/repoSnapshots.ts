@@ -2,76 +2,70 @@ import { sha256Hex } from "../sinkUtils";
 import type { CloudWaitUntil } from "./analytics";
 import {
   CLOUD_PATHS,
+  SNAPSHOT_REFRESH_COMMIT_DRIFT,
   type CloudLaunchSnapshotInfo,
   type CloudRepoSnapshot,
+  type CloudRepoSnapshotDeleteResult,
   type CloudRepoSnapshotList,
+  type CloudRepoSnapshotRefreshResult,
   type CloudRepoSnapshotStatus,
   type CloudUpdateChannel,
 } from "./contract";
-import { badRequest, fail, json, readJson, shortString, UNREADABLE_REQUEST_MESSAGE } from "./http";
+import { badRequest, fail, githubOriginOf, json, readJson, shortString, UNREADABLE_REQUEST_MESSAGE } from "./http";
 import {
   JOB_RECORD_TTL_MS,
-  registerJobKind,
+  requestJobCancel,
   runJob,
   type CloudJobDeps,
-  type JobContext,
-  type JobRow,
-  type StepResult,
 } from "./jobs";
 import { isMacRow } from "./macProvider";
-import { CloudProviderError, type CloudProvider } from "./provider";
-import { buildSnapshotScrubScript, parseSnapshotScrubResult } from "./repoSnapshotScrub";
+import type { CloudProvider } from "./provider";
+import {
+  REPO_SNAPSHOT_JOB_KIND,
+  SNAPSHOT_SAVING_MAX_MS,
+  deleteTemporaryFork,
+  type SnapshotJobParams,
+} from "./repoSnapshotJob";
 import {
   CLOUD_ENV_METADATA,
   cloudEnvironmentOf,
   logCloud,
   ownedComputer,
   readSetting,
-  reportCloudFailure,
   type CloudEnv,
 } from "./store";
+import { LAUNCH_BOOT_MIN_BUILD, channelTemplate, readUpdateTargets } from "./updates";
+
+export { REPO_SNAPSHOT_JOB_KIND } from "./repoSnapshotJob";
 
 /**
  * Per-repo warm snapshots on Agent 37, strictly scoped to each DAEX account.
  *
- * Security invariants:
- * - Agent 37 runs a single workspace shared by all DAEX accounts. Clients NEVER
- *   supply a snapshot/template name on create or launch.
+ * Security & correctness invariants:
+ * - Agent 37 uses one shared workspace across all DAEX accounts. Clients NEVER
+ *   supply a snapshot or template name on create/launch.
  * - `resolveLaunchSnapshot` ALWAYS scopes by authenticated `user_id` AND
  *   `(repo_key, setup_fingerprint, instance_type[, region])` and verifies
  *   `disk_gb <= maxDiskGb` and `base_template_version` compatibility.
  * - Snapshot names (`ade-rs-<hex>`) are opaque server-generated IDs that are
  *   never returned to clients.
- * - Snapshots are built ONLY from a temporary fork of the user's computer,
- *   scrubbed via `buildSnapshotScrubScript` + mandatory 12 s clean-room gate.
- *   A failed gate aborts immediately, deletes the fork, and NEVER calls `/snapshot`.
- * - Temporary forks are NEVER inserted into `cloud_computers`, NEVER count
- *   against the user's computer limit or credits, and are ALWAYS deleted in
- *   `finally`, job `undo`, and the periodic orphan-fork sweep.
+ * - Delete paths (`DELETE /cloud/snapshots/:id`, `deleteAccountRepoSnapshots`)
+ *   cancel active builds and only delete D1 rows after both temporary fork and
+ *   Agent 37 template deletions succeed.
  */
-
-export const REPO_SNAPSHOT_JOB_KIND = "repo_snapshot";
 
 /** Maximum active snapshots retained per account; oldest unused are evicted LRU. */
 export const SNAPSHOT_MAX_PER_ACCOUNT = 10;
+/** Maximum concurrent in-flight snapshot builds per account (protects workspace fork budget). */
+export const SNAPSHOT_MAX_CONCURRENT_BUILDS = 2;
 /** Unused snapshots older than this are deleted automatically by the cleanup sweep. */
 export const SNAPSHOT_STALE_DAYS = 14;
 export const SNAPSHOT_STALE_MS = SNAPSHOT_STALE_DAYS * 24 * 60 * 60_000;
 /** Maximum `ade@N` build drift still allowed to boot from a warm snapshot before falling back. */
 export const SNAPSHOT_MAX_TEMPLATE_DRIFT = 10;
-/** Minimum `ade@N` build that supports server launches (matches `updates.ts`). */
-const SNAPSHOT_MIN_TEMPLATE_BUILD = 53;
 /** Minimum interval between background refreshes of the same ready snapshot. */
 export const SNAPSHOT_REFRESH_MIN_INTERVAL_MS = 60 * 60_000;
-/** Commit drift threshold triggering an async refresh after delta catch-up. */
-export const SNAPSHOT_REFRESH_COMMIT_DRIFT = 20;
 
-const FORK_READY_POLL_MS = 5_000;
-const FORK_READY_MAX_MS = 5 * 60_000;
-const SCRUB_EXEC_TIMEOUT_MS = 180_000;
-const SNAPSHOT_POLL_DELAY_MS = 15_000;
-const SNAPSHOT_POLL_RETRY_MS = 20_000;
-const SNAPSHOT_SAVING_MAX_MS = 15 * 60_000;
 const ORPHAN_FORK_MAX_AGE_MS = 15 * 60_000;
 const STUCK_BUILDING_MAX_AGE_MS = 20 * 60_000;
 const SWEEP_BATCH_LIMIT = 20;
@@ -82,19 +76,18 @@ export type RepoSnapshotRow = {
   user_id: string;
   repo_key: string;
   setup_fingerprint: string;
-  instance_type: "default" | "vm";
+  instance_type: string;
   region: string;
+  channel: string;
   snapshot_name: string;
-  snapshot_id: string | null;
   revision: number;
   base_template_version: string;
-  channel: string;
+  snapshot_id: string | null;
   commit_sha: string | null;
   lockfile_fingerprint: string | null;
   disk_gb: number;
   size_bytes: number | null;
   status: CloudRepoSnapshotStatus;
-  source_instance_id: string | null;
   fork_instance_id: string | null;
   build_job_id: string | null;
   error: string | null;
@@ -107,76 +100,56 @@ export type ResolvedLaunchSnapshot = {
   id: string;
   snapshotName: string;
   baseTemplateVersion: string;
-  diskGb: number;
-  region: string | null;
   commitSha: string | null;
   lockfileFingerprint: string | null;
-  status: "ready" | "saving";
-  /** True when the snapshot's base template is behind the channel's active template and should refresh. */
-  needsRefresh: boolean;
-};
-
-type SnapshotJobParams = {
-  snapshotId: string;
-  snapshotName: string;
-  sourceInstanceId: string;
-  repoKey: string;
-  setupFingerprint: string;
-  instanceType: "default" | "vm";
-  region: string;
-  channel: CloudUpdateChannel;
-  baseTemplateVersion: string;
   diskGb: number;
-  hadPriorReady: boolean;
+  region: string;
+  revision: number;
 };
 
-type SnapshotJobFacts = {
-  forkId?: string | null;
-  commitSha?: string | null;
-  lockfileFingerprint?: string | null;
-  region?: string | null;
-  diskGb?: number | null;
-  snapshotCreatedAt?: number | null;
-};
-
-/** Parses the numeric build from `ade@N`; null for anything else. */
+/** Parses `ade@170` -> `170`. Returns null for non-`ade@N` template names. */
 export function parseAdeTemplateBuild(template: string | null | undefined): number | null {
   const match = template ? /^ade@(\d+)$/.exec(template.trim()) : null;
   return match ? Number(match[1]) : null;
 }
 
 /**
- * Whether a snapshot built from `snapshotBase` is compatible with the channel's
- * `activeTemplate` (exact match, or within `SNAPSHOT_MAX_TEMPLATE_DRIFT` older builds
- * and still above the server-launch floor). Never boots a snapshot from a newer build.
+ * Whether a snapshot built from `snapshotBase` is still compatible with the
+ * active channel's `activeTemplate` (within `SNAPSHOT_MAX_TEMPLATE_DRIFT` builds
+ * and never below `LAUNCH_BOOT_MIN_BUILD`).
  */
-export function isSnapshotTemplateCompatible(
+export function isSnapshotBaseCompatible(
   snapshotBase: string | null | undefined,
   activeTemplate: string | null | undefined,
 ): boolean {
-  if (!snapshotBase || !activeTemplate) return false;
-  if (snapshotBase.trim() === activeTemplate.trim()) return true;
   const snapBuild = parseAdeTemplateBuild(snapshotBase);
   const activeBuild = parseAdeTemplateBuild(activeTemplate);
   if (snapBuild == null || activeBuild == null) return false;
-  return snapBuild >= SNAPSHOT_MIN_TEMPLATE_BUILD
-    && snapBuild <= activeBuild
-    && activeBuild - snapBuild <= SNAPSHOT_MAX_TEMPLATE_DRIFT;
+  if (snapBuild < LAUNCH_BOOT_MIN_BUILD) return false;
+  if (snapBuild > activeBuild) return true;
+  return activeBuild - snapBuild <= SNAPSHOT_MAX_TEMPLATE_DRIFT;
 }
 
-/** Normalizes a repository origin key (`github.com/owner/repo`, lowercase). */
-export function normalizeRepoKey(raw: string | null | undefined): string | null {
-  if (typeof raw !== "string") return null;
-  const text = raw.trim().replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/i, "");
-  const match = /^(?:(?:https?|ssh|git):\/\/(?:[^@/]+@)?|git@)?github\.com[:/]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/i.exec(text);
-  return match ? `github.com/${match[1]!.toLowerCase()}/${match[2]!.toLowerCase()}` : null;
-}
-
-/** Whether per-repo snapshots are enabled in this Worker's config/settings. */
+/**
+ * Whether per-repo snapshots are enabled in this Worker's config/settings.
+ * Fails closed on D1 setting read error so an operator's `off` switch is respected.
+ */
 export async function repoSnapshotsEnabled(env: CloudEnv): Promise<boolean> {
   if (env.CLOUD_REPO_SNAPSHOTS_DISABLED?.trim() === "1") return false;
-  const setting = await readSetting(env, "repo_snapshots").catch(() => null);
-  return setting?.trim().toLowerCase() !== "off";
+  try {
+    const setting = await readSetting(env, "repo_snapshots");
+    return setting?.trim().toLowerCase() !== "off";
+  } catch (error) {
+    logCloud("cloud.repo_snapshots_setting_read_failed", {
+      error: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
+    });
+    return false;
+  }
+}
+
+/** Pure launch snapshot status metadata for eligible Linux chat/lane launches. */
+export function snapshotInfoFor(used: boolean): CloudLaunchSnapshotInfo {
+  return { used, eligible: true, buildQueued: !used };
 }
 
 /**
@@ -233,84 +206,51 @@ export async function resolveLaunchSnapshot(
     activeTemplateVersion: string | null;
     maxDiskGb: number;
     region?: string | null;
-    now: number;
+    enabled?: boolean;
   },
 ): Promise<ResolvedLaunchSnapshot | null> {
   if (!args.activeTemplateVersion) return null;
-  if (!await repoSnapshotsEnabled(env)) return null;
-  const repoKey = normalizeRepoKey(args.repoOrigin);
+  if (args.enabled === false) return null;
+  if (args.enabled === undefined && !await repoSnapshotsEnabled(env)) return null;
+  const repoKey = githubOriginOf(args.repoOrigin);
   if (!repoKey) return null;
   const setupFingerprint = args.setupKey.trim().slice(0, 120);
   const regionFilter = args.region?.trim() || null;
 
-  const rows = regionFilter
-    ? (await env.DB.prepare(`
-        select * from cloud_repo_snapshots
-        where user_id = ? and repo_key = ? and setup_fingerprint = ? and instance_type = ? and region = ?
-          and status in ('ready', 'saving')
-        order by case when status = 'ready' then 0 else 1 end, last_used_at desc
-        limit 5
-      `).bind(args.userId, repoKey, setupFingerprint, args.instanceType, regionFilter).all<RepoSnapshotRow>()).results ?? []
-    : (await env.DB.prepare(`
-        select * from cloud_repo_snapshots
-        where user_id = ? and repo_key = ? and setup_fingerprint = ? and instance_type = ?
-          and status in ('ready', 'saving')
-        order by case when status = 'ready' then 0 else 1 end, last_used_at desc
-        limit 5
-      `).bind(args.userId, repoKey, setupFingerprint, args.instanceType).all<RepoSnapshotRow>()).results ?? [];
+  const rows = (await env.DB.prepare(`
+    select * from cloud_repo_snapshots
+    where user_id = ? and repo_key = ? and setup_fingerprint = ? and instance_type = ?
+      and (? is null or region = ?)
+      and status in ('ready', 'saving')
+    order by case when status = 'ready' then 0 else 1 end, last_used_at desc
+    limit 5
+  `).bind(args.userId, repoKey, setupFingerprint, args.instanceType, regionFilter, regionFilter).all<RepoSnapshotRow>()).results ?? [];
 
   for (const row of rows) {
-    // Defense in depth: re-assert ownership in application logic too.
-    if (row.user_id !== args.userId) continue;
     if (row.channel !== args.channel) continue;
-    // Shape lock: child disk must be >= snapshot.disk_gb and <= chosen size's diskMaxGb.
     if (row.disk_gb > args.maxDiskGb) continue;
-    if (!isSnapshotTemplateCompatible(row.base_template_version, args.activeTemplateVersion)) continue;
-    if (row.status !== "ready" && row.status !== "saving") continue;
+    if (!isSnapshotBaseCompatible(row.base_template_version, args.activeTemplateVersion)) continue;
     return {
       id: row.id,
       snapshotName: row.snapshot_name,
       baseTemplateVersion: row.base_template_version,
-      diskGb: row.disk_gb,
-      region: row.region || null,
       commitSha: row.commit_sha,
       lockfileFingerprint: row.lockfile_fingerprint,
-      status: row.status,
-      needsRefresh: row.base_template_version !== args.activeTemplateVersion,
+      diskGb: row.disk_gb,
+      region: row.region,
+      revision: row.revision,
     };
   }
   return null;
 }
 
-/**
- * Computes the `CloudLaunchSnapshotInfo` recorded on a new launch.
- * Cold eligible launches set `used: false, eligible: true, buildQueued: true`
- * so the UI shows the first-launch free-snapshot notice; warm launches set
- * `used: true, eligible: true, buildQueued: false` so the notice is never shown.
- */
-export async function launchSnapshotInfoFor(
-  env: CloudEnv,
-  args: {
-    os: "linux" | "mac";
-    kind: string;
-    resolved: ResolvedLaunchSnapshot | null;
-  },
-): Promise<CloudLaunchSnapshotInfo | null> {
-  if (args.os === "mac" || (args.kind !== "chat" && args.kind !== "lane")) return null;
-  if (!await repoSnapshotsEnabled(env)) return null;
-  if (args.resolved) {
-    return { used: true, eligible: true, buildQueued: false };
-  }
-  return { used: false, eligible: true, buildQueued: true };
+/** D1 statement that updates `last_used_at` when a snapshot-born launch adopts its computer. */
+export function touchSnapshotUsedStatement(env: CloudEnv, userId: string, snapshotId: string, now: number): D1PreparedStatement {
+  return env.DB.prepare("update cloud_repo_snapshots set last_used_at = ?, updated_at = ? where id = ? and user_id = ?")
+    .bind(now, now, snapshotId, userId);
 }
 
-/** Statement bumping `last_used_at` in `createComputer`'s adoption batch. */
-export function touchSnapshotUsedStatement(env: Pick<CloudEnv, "DB">, snapshotId: string, now: number): D1PreparedStatement {
-  return env.DB.prepare("update cloud_repo_snapshots set last_used_at = ?, updated_at = ? where id = ?")
-    .bind(now, now, snapshotId);
-}
-
-/** Marks a snapshot unusable after Agent 37 reports it missing (`not_found`), so future launches rebuild cleanly. */
+/** Marks a snapshot missing on provider fallback (e.g. deleted externally) so next cold launch rebuilds it. */
 export async function markSnapshotMissing(env: CloudEnv, snapshotId: string, now: number): Promise<void> {
   await env.DB.prepare(`
     update cloud_repo_snapshots set status = 'failed', error = 'Snapshot template missing on provider.', updated_at = ?
@@ -319,48 +259,92 @@ export async function markSnapshotMissing(env: CloudEnv, snapshotId: string, now
 }
 
 /**
- * Enforces the per-account snapshot cap (`SNAPSHOT_MAX_PER_ACCOUNT`) by marking
- * the oldest unused snapshot(s) `deleting` (best-effort immediate provider delete;
- * any transient failure is finished by `sweepRepoSnapshots`).
+ * Safely deletes a snapshot's active job (if any), temporary fork (if any),
+ * Agent 37 template, and D1 row. The D1 row is ONLY deleted once both fork
+ * and template are confirmed gone on Agent 37 — otherwise it remains marked
+ * `deleting` so `sweepRepoSnapshots` or account-deletion retry finishes it.
+ */
+async function deleteSnapshotTemplateAndRow(
+  env: Pick<CloudEnv, "DB">,
+  provider: Pick<CloudProvider, "deleteInstance" | "deleteTemplate"> | null,
+  row: Pick<RepoSnapshotRow, "id" | "user_id" | "snapshot_name" | "fork_instance_id" | "build_job_id">,
+  now: number,
+  logEvent: string,
+): Promise<{ deleted: boolean; error?: unknown }> {
+  await env.DB.prepare("update cloud_repo_snapshots set status = 'deleting', updated_at = ? where id = ? and user_id = ?")
+    .bind(now, row.id, row.user_id).run();
+  if (row.build_job_id) {
+    await requestJobCancel(env as CloudEnv, row.build_job_id, now).catch((error) => {
+      logCloud("cloud.repo_snapshot_job_cancel_failed", {
+        snapshotId: row.id,
+        jobId: row.build_job_id,
+        error: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
+      });
+    });
+  }
+  if (!provider) return { deleted: false, error: new Error("no_provider_key") };
+
+  if (row.fork_instance_id) {
+    const forkDeleted = await deleteTemporaryFork(provider, row.fork_instance_id, { snapshotId: row.id, reason: logEvent });
+    if (!forkDeleted) {
+      return { deleted: false, error: new Error(`fork_delete_failed:${row.fork_instance_id}`) };
+    }
+    await env.DB.prepare("update cloud_repo_snapshots set fork_instance_id = null, updated_at = ? where id = ? and user_id = ?")
+      .bind(now, row.id, row.user_id).run();
+  }
+
+  try {
+    await provider.deleteTemplate(row.snapshot_name);
+    await env.DB.prepare("delete from cloud_repo_snapshots where id = ? and user_id = ? and status = 'deleting'")
+      .bind(row.id, row.user_id).run();
+    return { deleted: true };
+  } catch (error) {
+    logCloud(logEvent, {
+      snapshotId: row.id,
+      userId: row.user_id,
+      error: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
+    });
+    return { deleted: false, error };
+  }
+}
+
+/**
+ * Enforces the per-account snapshot cap (`SNAPSHOT_MAX_PER_ACCOUNT`) by evicting
+ * the oldest unused snapshot(s) LRU.
  */
 async function evictExcessAccountSnapshots(
   env: CloudEnv,
-  provider: Pick<CloudProvider, "deleteTemplate"> | null,
+  provider: Pick<CloudProvider, "deleteInstance" | "deleteTemplate"> | null,
   userId: string,
   keepId: string,
   now: number,
 ): Promise<void> {
   const rows = (await env.DB.prepare(`
-    select id, snapshot_name from cloud_repo_snapshots
+    select id, user_id, snapshot_name, fork_instance_id, build_job_id from cloud_repo_snapshots
     where user_id = ? and id <> ? and status <> 'deleting'
     order by last_used_at asc, created_at asc
-  `).bind(userId, keepId).all<{ id: string; snapshot_name: string }>()).results ?? [];
+  `).bind(userId, keepId).all<Pick<RepoSnapshotRow, "id" | "user_id" | "snapshot_name" | "fork_instance_id" | "build_job_id">>()).results ?? [];
   const excess = rows.length + 1 - SNAPSHOT_MAX_PER_ACCOUNT;
   if (excess <= 0) return;
   for (const row of rows.slice(0, excess)) {
-    await env.DB.prepare("update cloud_repo_snapshots set status = 'deleting', updated_at = ? where id = ? and user_id = ?")
-      .bind(now, row.id, userId).run();
-    if (provider) {
-      try {
-        await provider.deleteTemplate(row.snapshot_name);
-        await env.DB.prepare("delete from cloud_repo_snapshots where id = ? and user_id = ? and status = 'deleting'")
-          .bind(row.id, userId).run();
-      } catch (error) {
-        logCloud("cloud.repo_snapshot_evict_deferred", {
-          snapshotId: row.id,
-          code: error instanceof CloudProviderError ? error.code : "unknown",
-        });
-      }
-    }
+    await deleteSnapshotTemplateAndRow(env, provider, row, now, "cloud.repo_snapshot_evict_delete_failed");
   }
 }
 
+export type EnqueueSnapshotDeps = {
+  provider?: Pick<CloudProvider, "deleteInstance" | "deleteTemplate"> | null;
+  jobDeps?: CloudJobDeps;
+  waitUntil?: CloudWaitUntil;
+};
+
 /**
- * Queues an asynchronous background snapshot build (or refresh) for a warm Linux
- * computer after its repo clone + dependency setup completed.
+ * Enqueues a background `repo_snapshot` job in `cloud_jobs` to fork the user's
+ * live computer, scrub it under `brain.snapshot-hold`, verify the 12 s clean-room
+ * gate, save the Agent 37 snapshot, and delete the temporary fork.
  *
- * Debounced to at most 1 in-flight build per `(user_id, repo_key, setup_fingerprint,
- * instance_type, region)` and respects `SNAPSHOT_REFRESH_MIN_INTERVAL_MS` for refreshes.
+ * Idempotent: returns `{ queued: false }` if a build is already in flight, the
+ * account hit its concurrent build cap, snapshots are disabled, or a recent ready
+ * snapshot exists without `forceRefresh`.
  */
 export async function enqueueRepoSnapshotBuild(
   env: CloudEnv,
@@ -377,64 +361,111 @@ export async function enqueueRepoSnapshotBuild(
     now: number;
     forceRefresh?: boolean;
   },
-  deps?: { provider: CloudProvider | null; jobDeps?: CloudJobDeps; waitUntil?: CloudWaitUntil },
-): Promise<{ queued: boolean; snapshotId?: string; jobId?: string; reason?: string }> {
+  deps?: EnqueueSnapshotDeps,
+): Promise<CloudRepoSnapshotRefreshResult> {
   if (!await repoSnapshotsEnabled(env)) return { queued: false, reason: "disabled" };
-  const repoKey = normalizeRepoKey(args.repoOrigin);
+  const repoKey = githubOriginOf(args.repoOrigin);
   if (!repoKey) return { queued: false, reason: "invalid_repo" };
-  const setupFingerprint = (args.setupKey ?? "").trim().slice(0, 120);
-  const region = (args.region ?? "").trim();
-  const { userId, sourceInstanceId, instanceType, channel, baseTemplateVersion, diskGb, now } = args;
+  if (!parseAdeTemplateBuild(args.baseTemplateVersion)) return { queued: false, reason: "unsupported_base_template" };
 
-  const existing = await env.DB.prepare(`
-    select * from cloud_repo_snapshots
-    where user_id = ? and repo_key = ? and setup_fingerprint = ? and instance_type = ? and region = ?
-  `).bind(userId, repoKey, setupFingerprint, instanceType, region).first<RepoSnapshotRow>();
+  const setupFingerprint = (args.setupKey ?? "").trim().slice(0, 120);
+  const requestedRegion = (args.region ?? "").trim();
+  const { userId, sourceInstanceId, instanceType, channel, baseTemplateVersion, now } = args;
+  const diskGb = Math.max(4, Math.round(args.diskGb));
+
+  // Enforce per-account concurrent in-flight build cap so refreshes cannot spawn unbounded forks.
+  const activeCountRow = await env.DB.prepare(`
+    select count(*) as cnt from cloud_repo_snapshots
+    where user_id = ? and (build_job_id is not null or status in ('building', 'saving'))
+  `).bind(userId).first<{ cnt: number }>();
+  if ((activeCountRow?.cnt ?? 0) >= SNAPSHOT_MAX_CONCURRENT_BUILDS) {
+    return { queued: false, reason: "too_many_in_flight" };
+  }
+
+  // When region isn't known up front (e.g. launch completion / brain refresh), match any existing row
+  // for this (user, repo, setup, instance_type) so we refresh rev N -> rev N+1 instead of duplicating!
+  const existing = requestedRegion
+    ? await env.DB.prepare(`
+        select * from cloud_repo_snapshots
+        where user_id = ? and repo_key = ? and setup_fingerprint = ? and instance_type = ? and region = ?
+          and status <> 'deleting'
+        limit 1
+      `).bind(userId, repoKey, setupFingerprint, instanceType, requestedRegion).first<RepoSnapshotRow>()
+    : await env.DB.prepare(`
+        select * from cloud_repo_snapshots
+        where user_id = ? and repo_key = ? and setup_fingerprint = ? and instance_type = ?
+          and status <> 'deleting'
+        order by case when status = 'ready' then 0 else 1 end, last_used_at desc
+        limit 1
+      `).bind(userId, repoKey, setupFingerprint, instanceType).first<RepoSnapshotRow>();
 
   if (existing) {
-    if (existing.status === "building" || existing.status === "deleting") {
+    if (existing.build_job_id || existing.status === "building" || existing.status === "saving") {
       return { queued: false, snapshotId: existing.id, reason: "already_in_flight" };
     }
-    if (
-      existing.status === "ready"
-      && !args.forceRefresh
-      && existing.base_template_version === baseTemplateVersion
-      && now - existing.updated_at < SNAPSHOT_REFRESH_MIN_INTERVAL_MS
-    ) {
-      return { queued: false, snapshotId: existing.id, reason: "cooldown" };
+    if (existing.status === "ready" && !args.forceRefresh && now - existing.updated_at < SNAPSHOT_REFRESH_MIN_INTERVAL_MS) {
+      return { queued: false, snapshotId: existing.id, reason: "recently_built" };
     }
   }
 
-  const snapshotId = existing?.id ?? crypto.randomUUID();
-  const snapshotName = existing?.snapshot_name ?? await generateOpaqueSnapshotName(env, userId, repoKey, setupFingerprint, instanceType, region);
-  const hadPriorReady = existing?.status === "ready" && (existing.revision ?? 0) > 0;
+  const effectiveRegion = existing?.region || requestedRegion;
   const jobId = crypto.randomUUID();
+  let snapshotId: string;
+  let snapshotName: string;
+  const hadPriorReady = existing?.status === "ready";
 
   if (existing) {
-    const claimed = await env.DB.prepare(`
-      update cloud_repo_snapshots
-      set status = 'building', source_instance_id = ?, build_job_id = ?, base_template_version = ?, channel = ?, disk_gb = ?, error = null, updated_at = ?
-      where id = ? and user_id = ? and status not in ('building', 'deleting')
-    `).bind(sourceInstanceId, jobId, baseTemplateVersion, channel, diskGb, now, snapshotId, userId).run();
-    if ((claimed.meta?.changes ?? 0) !== 1) {
-      return { queued: false, snapshotId, reason: "already_in_flight" };
+    snapshotId = existing.id;
+    snapshotName = existing.snapshot_name;
+    if (hadPriorReady) {
+      // Keep status='ready' and existing base_template_version/channel/disk_gb intact while refreshing
+      // so concurrent launches stay warm and a failed refresh leaves rev N's metadata uncorrupted!
+      await env.DB.prepare(`
+        update cloud_repo_snapshots
+        set build_job_id = ?, error = null, updated_at = ?
+        where id = ? and user_id = ?
+      `).bind(jobId, now, snapshotId, userId).run();
+    } else {
+      await env.DB.prepare(`
+        update cloud_repo_snapshots
+        set status = 'building', build_job_id = ?, base_template_version = ?, channel = ?, disk_gb = ?, error = null, updated_at = ?
+        where id = ? and user_id = ?
+      `).bind(jobId, baseTemplateVersion, channel, diskGb, now, snapshotId, userId).run();
     }
   } else {
-    await evictExcessAccountSnapshots(env, deps?.provider ?? null, userId, snapshotId, now);
-    const inserted = await env.DB.prepare(`
-      insert into cloud_repo_snapshots (
-        id, user_id, repo_key, setup_fingerprint, instance_type, region, snapshot_name,
-        revision, base_template_version, channel, disk_gb, status,
-        source_instance_id, build_job_id, last_used_at, created_at, updated_at
-      ) values (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'building', ?, ?, ?, ?, ?)
-      on conflict (user_id, repo_key, setup_fingerprint, instance_type, region) do nothing
-    `).bind(
-      snapshotId, userId, repoKey, setupFingerprint, instanceType, region, snapshotName,
-      baseTemplateVersion, channel, diskGb, sourceInstanceId, jobId, now, now, now,
-    ).run();
-    if ((inserted.meta?.changes ?? 0) !== 1) {
-      return { queued: false, reason: "already_in_flight" };
+    snapshotId = crypto.randomUUID();
+    snapshotName = await generateOpaqueSnapshotName(env, userId, repoKey, setupFingerprint, instanceType, effectiveRegion);
+    try {
+      await env.DB.prepare(`
+        insert into cloud_repo_snapshots (
+          id, user_id, repo_key, setup_fingerprint, instance_type, region, channel,
+          snapshot_name, revision, base_template_version, disk_gb, status, build_job_id,
+          last_used_at, created_at, updated_at
+        ) values (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'building', ?, ?, ?, ?)
+      `).bind(
+        snapshotId,
+        userId,
+        repoKey,
+        setupFingerprint,
+        instanceType,
+        effectiveRegion,
+        channel,
+        snapshotName,
+        baseTemplateVersion,
+        diskGb,
+        jobId,
+        now,
+        now,
+        now,
+      ).run();
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (!/unique|constraint/i.test(msg)) {
+        logCloud("cloud.repo_snapshot_insert_failed", { userId, repoKey, error: msg.slice(0, 160) });
+      }
+      return { queued: false, reason: "concurrent_insert" };
     }
+    await evictExcessAccountSnapshots(env, deps?.provider ?? null, userId, snapshotId, now);
   }
 
   const params: SnapshotJobParams = {
@@ -444,7 +475,7 @@ export async function enqueueRepoSnapshotBuild(
     repoKey,
     setupFingerprint,
     instanceType,
-    region,
+    region: effectiveRegion,
     channel,
     baseTemplateVersion,
     diskGb,
@@ -472,381 +503,78 @@ export async function enqueueRepoSnapshotBuild(
 
   logCloud("cloud.repo_snapshot_queued", { userId, snapshotId, jobId, sourceInstanceId, instanceType, hadPriorReady });
   if (deps?.jobDeps?.provider && deps.waitUntil) {
-    deps.waitUntil(runJob(env, jobId, deps.jobDeps, { fromRequest: true }).catch(() => undefined));
+    deps.waitUntil(runJob(env, jobId, deps.jobDeps, { fromRequest: true }).catch((error) => {
+      logCloud("cloud.repo_snapshot_nudge_failed", {
+        snapshotId,
+        jobId,
+        error: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
+      });
+    }));
   }
   return { queued: true, snapshotId, jobId };
 }
 
-/* ---- Background Job Steps (`cloud_jobs`, kind = "repo_snapshot") ---- */
-
-function paramsOf(job: JobRow): SnapshotJobParams {
-  try {
-    return JSON.parse(job.params_json ?? "{}") as SnapshotJobParams;
-  } catch {
-    return {
-      snapshotId: "",
-      snapshotName: "",
-      sourceInstanceId: "",
-      repoKey: "",
-      setupFingerprint: "",
-      instanceType: "default",
-      region: "",
-      channel: "stable",
-      baseTemplateVersion: "",
-      diskGb: 4,
-      hadPriorReady: false,
-    };
-  }
-}
-
-function factsOf(job: JobRow): SnapshotJobFacts {
-  try {
-    return (job.facts_json ? JSON.parse(job.facts_json) : {}) as SnapshotJobFacts;
-  } catch {
-    return {};
-  }
-}
-
-const withFacts = (job: JobRow, patch: Partial<SnapshotJobFacts>): string => JSON.stringify({ ...factsOf(job), ...patch });
-
-/** Deletes a temporary fork instance, treating 404 as already deleted. True once confirmed gone. */
-async function deleteTemporaryFork(provider: Pick<CloudProvider, "deleteInstance">, forkId: string): Promise<boolean> {
-  try {
-    await provider.deleteInstance(forkId);
-    return true;
-  } catch (error) {
-    if (error instanceof CloudProviderError && error.status === 404) return true;
-    logCloud("cloud.repo_snapshot_fork_delete_failed", {
-      forkId,
-      code: error instanceof CloudProviderError ? error.code : "unknown",
-    });
-    return false;
-  }
-}
-
-async function stepFork(env: CloudEnv, job: JobRow, ctx: JobContext, params: SnapshotJobParams): Promise<StepResult> {
-  const existingFork = factsOf(job).forkId ?? job.target_instance_id;
-  if (existingFork) {
-    return { kind: "next", step: "wait_fork" };
-  }
-  const source = await ownedComputer(env, job.user_id, params.sourceInstanceId);
-  if (!source || isMacRow(source)) {
-    return { kind: "fail", error: "Source computer is no longer available for snapshotting.", refused: true, code: "source_gone" };
-  }
-  const sourceInstance = await ctx.provider.getInstance(source.instance_id);
-  if (!["running", "sleeping", "stopped"].includes(sourceInstance.status)) {
-    return { kind: "fail", error: `Source computer is ${sourceInstance.status} and cannot be forked.`, refused: true, code: "source_state" };
-  }
-  const region = sourceInstance.region?.trim() || params.region;
-  const diskGb = Math.max(4, sourceInstance.resources?.disk ?? source.disk_gb ?? params.diskGb);
-
-  // Fork directly at the provider — NOT inserted into `cloud_computers`, so it
-  // never counts against the user's computer limit or bills their credits.
-  const fork = await ctx.provider.forkInstance(source.instance_id, {
-    name: `snap-${params.snapshotId.slice(0, 8)}`,
-    metadata: {
-      [CLOUD_ENV_METADATA]: cloudEnvironmentOf(env),
-      created_by: "ade",
-      ade_snapshot_fork: "1",
-      ade_snapshot_id: params.snapshotId,
+/**
+ * Shared helper for triggering a snapshot build/refresh from an owned Linux cloud
+ * computer (used by both launch completion in `routes.ts` and `POST /cloud/snapshots/refresh`).
+ */
+export async function enqueueRepoSnapshotForComputer(
+  env: CloudEnv,
+  args: {
+    userId: string;
+    instanceId: string;
+    repoOrigin: string;
+    setupKey?: string;
+    now: number;
+    forceRefresh?: boolean;
+  },
+  deps?: EnqueueSnapshotDeps,
+): Promise<CloudRepoSnapshotRefreshResult> {
+  const computer = await ownedComputer(env, args.userId, args.instanceId);
+  if (!computer) return { queued: false, reason: "computer_not_found" };
+  if (isMacRow(computer)) return { queued: false, reason: "mac_unsupported" };
+  const targets = await readUpdateTargets(env);
+  const channel: CloudUpdateChannel = computer.channel === "beta" ? "beta" : "stable";
+  const baseTemplateVersion = computer.template_version || channelTemplate(targets, channel);
+  if (!baseTemplateVersion) return { queued: false, reason: "no_template_version" };
+  return await enqueueRepoSnapshotBuild(
+    env,
+    {
+      userId: args.userId,
+      sourceInstanceId: computer.instance_id,
+      repoOrigin: args.repoOrigin,
+      setupKey: args.setupKey,
+      instanceType: computer.type === "vm" ? "vm" : "default",
+      channel,
+      baseTemplateVersion,
+      diskGb: computer.disk_gb,
+      now: args.now,
+      forceRefresh: args.forceRefresh,
     },
-  });
-
-  const facts = withFacts(job, { forkId: fork.id, region, diskGb });
-  // Persist fork_instance_id immediately so even an abrupt crash guarantees cleanup.
-  await env.DB.prepare(`
-    update cloud_repo_snapshots set fork_instance_id = ?, disk_gb = ?, updated_at = ?
-    where id = ? and user_id = ?
-  `).bind(fork.id, diskGb, ctx.now, params.snapshotId, job.user_id).run();
-  await ctx.save({ target_instance_id: fork.id, facts_json: facts });
-
-  logCloud("cloud.repo_snapshot_forked", { snapshotId: params.snapshotId, sourceInstanceId: source.instance_id, forkId: fork.id, region, diskGb });
-  if (fork.status === "running") {
-    return { kind: "next", step: "scrub", patch: { target_instance_id: fork.id, facts_json: facts } };
-  }
-  return { kind: "next", step: "wait_fork", delayMs: FORK_READY_POLL_MS, patch: { target_instance_id: fork.id, facts_json: facts } };
+    deps,
+  );
 }
 
-async function stepWaitFork(job: JobRow, ctx: JobContext): Promise<StepResult> {
-  const forkId = factsOf(job).forkId ?? job.target_instance_id;
-  if (!forkId) return { kind: "fail", error: "Temporary snapshot fork was lost.", code: "fork_missing" };
-  let instance;
-  try {
-    instance = await ctx.provider.getInstance(forkId);
-  } catch (error) {
-    if (error instanceof CloudProviderError && error.status === 404) {
-      return { kind: "fail", error: "Temporary snapshot fork disappeared.", code: "fork_gone" };
-    }
-    throw error;
-  }
-  if (instance.status === "running") {
-    const facts = withFacts(job, {
-      region: instance.region?.trim() || factsOf(job).region || "",
-      diskGb: instance.resources?.disk ?? factsOf(job).diskGb ?? null,
-    });
-    return { kind: "next", step: "scrub", patch: { facts_json: facts } };
-  }
-  if (instance.status === "failed") {
-    return { kind: "fail", error: "Temporary snapshot fork failed to boot.", code: "fork_failed" };
-  }
-  if (ctx.now - (job.step_started_at ?? job.created_at) > FORK_READY_MAX_MS) {
-    return { kind: "fail", error: "Temporary snapshot fork did not boot in time.", code: "fork_timeout" };
-  }
-  return { kind: "wait", delayMs: FORK_READY_POLL_MS };
-}
-
-async function stepScrub(job: JobRow, ctx: JobContext, params: SnapshotJobParams): Promise<StepResult> {
-  const forkId = factsOf(job).forkId ?? job.target_instance_id;
-  if (!forkId) return { kind: "fail", error: "Temporary snapshot fork was lost.", code: "fork_missing" };
-  const script = buildSnapshotScrubScript();
-  const execResult = await ctx.provider.exec(forkId, script, SCRUB_EXEC_TIMEOUT_MS);
-  const parsed = parseSnapshotScrubResult(execResult);
-  if (!parsed.gateOk) {
-    logCloud("cloud.repo_snapshot_scrub_gate_failed", {
-      snapshotId: params.snapshotId,
-      forkId,
-      exitCode: execResult.exitCode,
-      reason: parsed.reason,
-    });
-    // CRITICAL SECURITY INVARIANT: gate failure aborts immediately -> undo deletes fork, NEVER calls /snapshot.
-    return {
-      kind: "fail",
-      error: parsed.reason ?? "Clean-room verification gate failed.",
-      code: execResult.exitCode === 4 ? "image_predates_snapshot_hold" : "scrub_gate_failed",
-    };
-  }
-  const facts = withFacts(job, {
-    commitSha: parsed.commitSha,
-    lockfileFingerprint: parsed.lockfileFingerprint,
-  });
-  logCloud("cloud.repo_snapshot_scrub_ok", {
-    snapshotId: params.snapshotId,
-    forkId,
-    commitSha: parsed.commitSha,
-    leanPrimary: parsed.leanPrimary,
-  });
-  return { kind: "next", step: "snapshot", patch: { facts_json: facts } };
-}
-
-async function stepSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, params: SnapshotJobParams): Promise<StepResult> {
-  const facts = factsOf(job);
-  const forkId = facts.forkId ?? job.target_instance_id;
-  if (!forkId) return { kind: "fail", error: "Temporary snapshot fork was lost.", code: "fork_missing" };
-
-  let snap;
-  let forkDeleted = false;
-  try {
-    snap = await ctx.provider.snapshotInstance(forkId, {
-      name: params.snapshotName,
-      description: `DAEX per-repo warm snapshot (${params.baseTemplateVersion})`,
-    });
-  } finally {
-    // Guaranteed cleanup in `finally` on both success and failure (Lab 1 verified
-    // deleting the fork immediately after 201 still lets the snapshot reach `ready`).
-    forkDeleted = await deleteTemporaryFork(ctx.provider, forkId);
-  }
-
-  const nextStatus: CloudRepoSnapshotStatus = snap.status === "ready" ? "ready" : "saving";
-  const diskGb = facts.diskGb ?? params.diskGb;
-  const resolvedRegion = (facts.region ?? params.region) || "";
-  // Only update region if no conflicting row exists under the new region key.
-  await env.DB.prepare(`
-    update cloud_repo_snapshots
-    set status = ?,
-        revision = coalesce(?, revision + 1),
-        snapshot_id = coalesce(?, snapshot_id),
-        size_bytes = coalesce(?, size_bytes),
-        commit_sha = ?,
-        lockfile_fingerprint = ?,
-        disk_gb = ?,
-        fork_instance_id = ?,
-        build_job_id = ?,
-        error = null,
-        updated_at = ?
-    where id = ? and user_id = ?
-  `).bind(
-    nextStatus,
-    snap.revision,
-    snap.snapshotId,
-    snap.sizeBytes,
-    facts.commitSha ?? null,
-    facts.lockfileFingerprint ?? null,
-    diskGb,
-    forkDeleted ? null : forkId,
-    nextStatus === "ready" && forkDeleted ? null : job.job_id,
-    ctx.now,
-    params.snapshotId,
-    job.user_id,
-  ).run();
-
-  if (resolvedRegion && resolvedRegion !== params.region) {
-    await env.DB.prepare(`
-      update cloud_repo_snapshots set region = ?
-      where id = ? and user_id = ?
-        and not exists (
-          select 1 from cloud_repo_snapshots
-          where user_id = ? and repo_key = ? and setup_fingerprint = ? and instance_type = ? and region = ? and id <> ?
-        )
-    `).bind(
-      resolvedRegion, params.snapshotId, job.user_id,
-      job.user_id, params.repoKey, params.setupFingerprint, params.instanceType, resolvedRegion, params.snapshotId,
-    ).run();
-  }
-
-  logCloud("cloud.repo_snapshot_created", {
-    snapshotId: params.snapshotId,
-    status: nextStatus,
-    revision: snap.revision,
-    forkDeleted,
-  });
-
-  const nextFacts = withFacts(job, {
-    forkId: forkDeleted ? null : forkId,
-    snapshotCreatedAt: ctx.now,
-  });
-
-  if (nextStatus === "ready" && forkDeleted) {
-    return { kind: "end", patch: { state: "done", target_instance_id: null, facts_json: nextFacts, message: "Warm snapshot ready." } };
-  }
-  return {
-    kind: "next",
-    step: "poll",
-    delayMs: SNAPSHOT_POLL_DELAY_MS,
-    patch: { target_instance_id: forkDeleted ? null : forkId, facts_json: nextFacts },
-  };
-}
-
-async function stepPoll(env: CloudEnv, job: JobRow, ctx: JobContext, params: SnapshotJobParams): Promise<StepResult> {
-  const facts = factsOf(job);
-  let remainingFork = facts.forkId ?? job.target_instance_id;
-  if (remainingFork) {
-    const deleted = await deleteTemporaryFork(ctx.provider, remainingFork);
-    if (deleted) {
-      remainingFork = null;
-      await env.DB.prepare("update cloud_repo_snapshots set fork_instance_id = null, updated_at = ? where id = ? and user_id = ?")
-        .bind(ctx.now, params.snapshotId, job.user_id).run();
-    }
-  }
-
-  const template = await ctx.provider.getTemplate(params.snapshotName);
-  if (!template) {
-    return { kind: "fail", error: "Snapshot template disappeared while saving.", code: "snapshot_missing" };
-  }
-  if (template.status === "ready") {
-    await env.DB.prepare(`
-      update cloud_repo_snapshots
-      set status = 'ready',
-          revision = coalesce(?, revision),
-          snapshot_id = coalesce(?, snapshot_id),
-          size_bytes = coalesce(?, size_bytes),
-          fork_instance_id = ?,
-          build_job_id = null,
-          error = null,
-          updated_at = ?
-      where id = ? and user_id = ?
-    `).bind(
-      template.revision,
-      template.snapshotId,
-      template.sizeBytes,
-      remainingFork,
-      ctx.now,
-      params.snapshotId,
-      job.user_id,
-    ).run();
-    logCloud("cloud.repo_snapshot_ready", {
-      snapshotId: params.snapshotId,
-      revision: template.revision,
-      sizeBytes: template.sizeBytes,
-    });
-    if (remainingFork) {
-      return { kind: "wait", delayMs: SNAPSHOT_POLL_RETRY_MS, patch: { target_instance_id: remainingFork } };
-    }
-    return { kind: "end", patch: { state: "done", target_instance_id: null, message: "Warm snapshot ready." } };
-  }
-  if (template.status === "failed") {
-    return { kind: "fail", error: "Snapshot saving failed on provider.", code: "snapshot_failed" };
-  }
-  const since = facts.snapshotCreatedAt ?? job.step_started_at ?? job.created_at;
-  if (ctx.now - since > SNAPSHOT_SAVING_MAX_MS) {
-    return { kind: "fail", error: "Snapshot did not reach ready in time.", code: "snapshot_timeout" };
-  }
-  return {
-    kind: "wait",
-    delayMs: SNAPSHOT_POLL_RETRY_MS,
-    patch: { target_instance_id: remainingFork, facts_json: withFacts(job, { forkId: remainingFork }) },
-  };
-}
-
-async function runRepoSnapshotStep(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<StepResult> {
-  const params = paramsOf(job);
-  switch (job.step) {
-    case "fork":
-      return await stepFork(env, job, ctx, params);
-    case "wait_fork":
-      return await stepWaitFork(job, ctx);
-    case "scrub":
-      return await stepScrub(job, ctx, params);
-    case "snapshot":
-      return await stepSnapshot(env, job, ctx, params);
-    case "poll":
-      return await stepPoll(env, job, ctx, params);
-    default:
-      return { kind: "fail", error: `Unknown snapshot step: ${job.step}` };
-  }
-}
-
-async function undoRepoSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, why: "failed" | "cancelled"): Promise<boolean> {
-  const params = paramsOf(job);
-  const forkId = factsOf(job).forkId ?? job.target_instance_id;
-  if (forkId) {
-    const deleted = await deleteTemporaryFork(ctx.provider, forkId);
-    if (!deleted) return false;
-  }
-  const restoreReady = params.hadPriorReady;
-  await env.DB.prepare(`
-    update cloud_repo_snapshots
-    set status = ?,
-        fork_instance_id = null,
-        build_job_id = null,
-        error = ?,
-        updated_at = ?
-    where id = ? and user_id = ? and status in ('building', 'saving')
-  `).bind(
-    restoreReady ? "ready" : "failed",
-    restoreReady ? null : (job.error ?? (why === "cancelled" ? "Snapshot build cancelled." : "Snapshot build failed.")),
-    ctx.now,
-    params.snapshotId,
-    job.user_id,
-  ).run();
-  return true;
-}
-
-registerJobKind(REPO_SNAPSHOT_JOB_KIND, {
-  run: runRepoSnapshotStep,
-  failed: (_job, error) => ({ state: "failed", error, message: "Warm snapshot build failed." }),
-  undo: undoRepoSnapshot,
-  cancellable: (step) => step === "fork" || step === "wait_fork" || step === "scrub",
-  cancelled: () => ({ state: "cancelled", message: "Warm snapshot build cancelled." }),
-});
-
-/* ---- Periodic Hygiene & Account Deletion ---- */
+/* ---- Cron Hygiene & Account Deletion Cleanup ---- */
 
 /**
- * Minute/periodic cleanup for per-repo snapshots:
- * 1. Deletes any orphaned temporary forks (e.g. Worker died mid-step).
- * 2. Reconciles stuck `building` / `saving` rows without an active job.
- * 3. Deletes snapshots unused for > `SNAPSHOT_STALE_DAYS` (14 days) and `deleting` rows.
+ * Periodic maintenance sweep (called by minute cron):
+ * 1. Deletes orphaned temporary forks tracked in D1 AND any leaked provider forks
+ *    tagged `ade_snapshot_fork === "1"` older than `ORPHAN_FORK_MAX_AGE_MS`.
+ * 2. Recovers snapshots stuck in `building` without an active job.
+ * 3. Reconciles `saving` snapshots whose job finished/disappeared.
+ * 4. Prunes stale snapshots unused for >14 days AND finishes `deleting` rows.
  */
 export async function sweepRepoSnapshots(
   env: CloudEnv,
-  provider: Pick<CloudProvider, "deleteInstance" | "getTemplate" | "deleteTemplate">,
+  provider: Pick<CloudProvider, "listInstances" | "deleteInstance" | "getTemplate" | "deleteTemplate">,
   now: number,
 ): Promise<{ forksDeleted: number; staleDeleted: number; reconciled: number }> {
   let forksDeleted = 0;
   let staleDeleted = 0;
   let reconciled = 0;
 
-  // 1. Orphaned temporary forks whose job ended or disappeared.
+  // 1a. Orphaned temporary forks tracked in D1 whose job ended or disappeared.
   const orphanForks = (await env.DB.prepare(`
     select s.id, s.user_id, s.fork_instance_id
     from cloud_repo_snapshots s
@@ -857,228 +585,214 @@ export async function sweepRepoSnapshots(
       )
     limit ?
   `).bind(now - ORPHAN_FORK_MAX_AGE_MS, SWEEP_BATCH_LIMIT).all<{ id: string; user_id: string; fork_instance_id: string }>()).results ?? [];
-
   for (const row of orphanForks) {
-    if (await deleteTemporaryFork(provider, row.fork_instance_id)) {
-      await env.DB.prepare("update cloud_repo_snapshots set fork_instance_id = null, updated_at = ? where id = ?")
-        .bind(now, row.id).run();
+    if (await deleteTemporaryFork(provider, row.fork_instance_id, { snapshotId: row.id, reason: "orphan_sweep" })) {
+      await env.DB.prepare("update cloud_repo_snapshots set fork_instance_id = null, updated_at = ? where id = ? and user_id = ?")
+        .bind(now, row.id, row.user_id).run();
       forksDeleted += 1;
     }
   }
 
-  // 2. Stuck `building` rows with no active job -> restore prior ready or mark failed.
+  // 1b. Provider-side scan for leaked temporary forks (e.g. if a Worker died mid-forkInstance before persisting fork_instance_id).
+  try {
+    const deployEnv = cloudEnvironmentOf(env);
+    const activeRows = (await env.DB.prepare(`
+      select id, fork_instance_id from cloud_repo_snapshots
+      where build_job_id is not null or status in ('building', 'saving')
+    `).all<{ id: string; fork_instance_id: string | null }>()).results ?? [];
+    const activeSnapshotIds = new Set(activeRows.map((r) => r.id));
+    const activeForkIds = new Set(activeRows.map((r) => r.fork_instance_id).filter((id): id is string => Boolean(id)));
+    const instances = await provider.listInstances();
+    for (const inst of instances) {
+      if (inst.metadata.ade_snapshot_fork !== "1") continue;
+      if ((inst.metadata[CLOUD_ENV_METADATA] ?? "production") !== deployEnv) continue;
+      if (inst.status === "deleting" || inst.status === "deleted") continue;
+      const createdMs = inst.created ? inst.created * 1000 : 0;
+      if (createdMs && now - createdMs < ORPHAN_FORK_MAX_AGE_MS) continue;
+      const snapId = inst.metadata.ade_snapshot_id ?? "";
+      if (activeForkIds.has(inst.id) || (snapId && activeSnapshotIds.has(snapId))) continue;
+      if (await deleteTemporaryFork(provider, inst.id, { snapshotId: snapId || "unknown", reason: "provider_orphan_sweep" })) {
+        forksDeleted += 1;
+      }
+    }
+  } catch (error) {
+    logCloud("cloud.repo_snapshot_provider_orphan_scan_failed", {
+      error: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
+    });
+  }
+
+  // 2. Stuck `building` rows (or stale `build_job_id` on `ready` rows) whose job ended/expired.
   const stuckBuilding = (await env.DB.prepare(`
-    select s.id, s.revision from cloud_repo_snapshots s
-    where s.status = 'building' and s.updated_at < ? and s.fork_instance_id is null
+    select id, user_id, revision, status from cloud_repo_snapshots s
+    where (s.status = 'building' or s.build_job_id is not null) and s.updated_at < ?
       and not exists (
         select 1 from cloud_jobs j
         where j.job_id = s.build_job_id and j.state not in ('done', 'failed', 'cancelled')
       )
     limit ?
-  `).bind(now - STUCK_BUILDING_MAX_AGE_MS, SWEEP_BATCH_LIMIT).all<{ id: string; revision: number }>()).results ?? [];
-
+  `).bind(now - STUCK_BUILDING_MAX_AGE_MS, SWEEP_BATCH_LIMIT).all<{ id: string; user_id: string; revision: number; status: string }>()).results ?? [];
   for (const row of stuckBuilding) {
-    await env.DB.prepare("update cloud_repo_snapshots set status = ?, build_job_id = null, updated_at = ? where id = ? and status = 'building'")
-      .bind(row.revision > 0 ? "ready" : "failed", now, row.id).run();
+    const nextStatus = row.revision > 0 ? "ready" : "failed";
+    await env.DB.prepare(`
+      update cloud_repo_snapshots
+      set status = ?, build_job_id = null, error = case when ? = 'failed' then 'Snapshot build timed out.' else error end, updated_at = ?
+      where id = ? and user_id = ? and status <> 'deleting'
+    `).bind(nextStatus, nextStatus, now, row.id, row.user_id).run();
     reconciled += 1;
   }
 
-  // 3. Reconcile `saving` rows whose job ended before reaching `ready`.
+  // 3. `saving` snapshots whose poll job finished or vanished: check provider template status directly.
   const savingRows = (await env.DB.prepare(`
-    select s.id, s.snapshot_name, s.updated_at from cloud_repo_snapshots s
-    where s.status = 'saving'
+    select id, user_id, snapshot_name, updated_at from cloud_repo_snapshots s
+    where s.status = 'saving' and s.updated_at < ?
       and not exists (
         select 1 from cloud_jobs j
         where j.job_id = s.build_job_id and j.state not in ('done', 'failed', 'cancelled')
       )
     limit ?
-  `).bind(SWEEP_BATCH_LIMIT).all<{ id: string; snapshot_name: string; updated_at: number }>()).results ?? [];
-
+  `).bind(now - 60_000, SWEEP_BATCH_LIMIT).all<{ id: string; user_id: string; snapshot_name: string; updated_at: number }>()).results ?? [];
   for (const row of savingRows) {
     try {
-      const tmpl = await provider.getTemplate(row.snapshot_name);
-      if (tmpl?.status === "ready") {
+      const tpl = await provider.getTemplate(row.snapshot_name);
+      if (tpl?.status === "ready") {
         await env.DB.prepare(`
           update cloud_repo_snapshots
           set status = 'ready', revision = coalesce(?, revision), snapshot_id = coalesce(?, snapshot_id),
               size_bytes = coalesce(?, size_bytes), build_job_id = null, updated_at = ?
-          where id = ?
-        `).bind(tmpl.revision, tmpl.snapshotId, tmpl.sizeBytes, now, row.id).run();
+          where id = ? and user_id = ?
+        `).bind(tpl.revision, tpl.snapshotId, tpl.sizeBytes, now, row.id, row.user_id).run();
         reconciled += 1;
-      } else if (!tmpl || tmpl.status === "failed" || now - row.updated_at > SNAPSHOT_SAVING_MAX_MS) {
-        await env.DB.prepare("update cloud_repo_snapshots set status = 'failed', build_job_id = null, updated_at = ? where id = ?")
-          .bind(now, row.id).run();
+      } else if (!tpl || tpl.status === "failed" || tpl.status === "error" || now - row.updated_at > SNAPSHOT_SAVING_MAX_MS) {
+        await env.DB.prepare("update cloud_repo_snapshots set status = 'failed', build_job_id = null, error = 'Snapshot failed to finalize.', updated_at = ? where id = ? and user_id = ?")
+          .bind(now, row.id, row.user_id).run();
         reconciled += 1;
       }
     } catch (error) {
-      reportCloudFailure("cloud.repo_snapshot_reconcile_failed", {
+      logCloud("cloud.repo_snapshot_reconcile_failed", {
         snapshotId: row.id,
-        code: error instanceof CloudProviderError ? error.code : "unknown",
+        error: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
       });
     }
   }
 
-  // 4. Delete stale snapshots unused for > SNAPSHOT_STALE_DAYS, plus explicit `deleting` rows.
+  // 4. Stale (>14 days unused) and pending `deleting` snapshots: remove template on Agent 37, then delete D1 row.
+  const staleCutoff = now - SNAPSHOT_STALE_MS;
   const toDelete = (await env.DB.prepare(`
-    select id, user_id, snapshot_name, fork_instance_id, status
-    from cloud_repo_snapshots
-    where status = 'deleting'
-       or (status in ('ready', 'failed') and last_used_at < ?)
-    order by last_used_at asc
+    select id, user_id, snapshot_name, fork_instance_id, build_job_id from cloud_repo_snapshots
+    where status = 'deleting' or (status in ('ready', 'failed') and last_used_at < ?)
     limit ?
-  `).bind(now - SNAPSHOT_STALE_MS, SWEEP_BATCH_LIMIT).all<{
-    id: string;
-    user_id: string;
-    snapshot_name: string;
-    fork_instance_id: string | null;
-    status: string;
-  }>()).results ?? [];
-
+  `).bind(staleCutoff, SWEEP_BATCH_LIMIT).all<Pick<RepoSnapshotRow, "id" | "user_id" | "snapshot_name" | "fork_instance_id" | "build_job_id">>()).results ?? [];
   for (const row of toDelete) {
-    try {
-      if (row.fork_instance_id) {
-        const gone = await deleteTemporaryFork(provider, row.fork_instance_id);
-        if (!gone) continue;
-      }
-      await provider.deleteTemplate(row.snapshot_name);
-      await env.DB.prepare("delete from cloud_repo_snapshots where id = ? and user_id = ?").bind(row.id, row.user_id).run();
-      staleDeleted += 1;
-    } catch (error) {
-      logCloud("cloud.repo_snapshot_prune_failed", {
-        snapshotId: row.id,
-        code: error instanceof CloudProviderError ? error.code : "unknown",
-      });
-    }
+    const res = await deleteSnapshotTemplateAndRow(env, provider, row, now, "cloud.repo_snapshot_sweep_delete_failed");
+    if (res.deleted) staleDeleted += 1;
   }
 
   return { forksDeleted, staleDeleted, reconciled };
 }
 
-/** Deletes all per-repo snapshots (templates, forks, and D1 rows) owned by a deleted account. */
+/**
+ * Deletes every per-repo snapshot template, lingering fork, and D1 row owned by
+ * a deleted account (`accountDeletion.ts`).
+ * Throws if `rows.length > 0 && !provider` or if any Agent 37 deletion fails,
+ * leaving only the failed D1 row(s) marked `deleting` so Clerk's retry finishes them.
+ */
 export async function deleteAccountRepoSnapshots(
   env: Pick<CloudEnv, "DB">,
   provider: Pick<CloudProvider, "deleteInstance" | "deleteTemplate"> | null,
   userId: string,
-): Promise<void> {
-  const rows = (await env.DB.prepare("select id, snapshot_name, fork_instance_id from cloud_repo_snapshots where user_id = ?")
-    .bind(userId).all<{ id: string; snapshot_name: string; fork_instance_id: string | null }>()).results ?? [];
-  if (provider) {
-    for (const row of rows) {
-      if (row.fork_instance_id) {
-        await deleteTemporaryFork(provider, row.fork_instance_id);
-      }
-      await provider.deleteTemplate(row.snapshot_name).catch((error: unknown) => {
-        logCloud("cloud.repo_snapshot_account_delete_failed", {
-          userId,
-          snapshotId: row.id,
-          code: error instanceof CloudProviderError ? error.code : "unknown",
-        });
-      });
-    }
+  now = Date.now(),
+): Promise<number> {
+  const rows = (await env.DB.prepare(
+    "select id, user_id, snapshot_name, fork_instance_id, build_job_id from cloud_repo_snapshots where user_id = ?",
+  ).bind(userId).all<Pick<RepoSnapshotRow, "id" | "user_id" | "snapshot_name" | "fork_instance_id" | "build_job_id">>()).results ?? [];
+  if (!rows.length) return 0;
+  if (!provider) throw new Error("no_provider_key");
+
+  let deletedCount = 0;
+  let firstError: unknown = null;
+  for (const row of rows) {
+    const res = await deleteSnapshotTemplateAndRow(env, provider, row, now, "cloud.repo_snapshot_account_delete_failed");
+    if (res.deleted) deletedCount += 1;
+    else if (!firstError) firstError = res.error ?? new Error("snapshot_delete_failed");
   }
-  await env.DB.prepare("delete from cloud_repo_snapshots where user_id = ?").bind(userId).run();
+  if (firstError) throw firstError;
+  return deletedCount;
 }
 
-/* ---- Account-Scoped HTTP Routes (`/cloud/snapshots`) ---- */
+/* ---- HTTP Route Handler (`/cloud/snapshots*`) ---- */
 
+/**
+ * Handles account-scoped snapshot routes:
+ * - `GET /cloud/snapshots` — list this account's snapshots (never exposes template names).
+ * - `POST /cloud/snapshots/refresh` — request async refresh from a live owned cloud computer after delta drift.
+ * - `DELETE /cloud/snapshots/:id` — delete one snapshot owned by this account (safe while children run).
+ */
 export async function routeRepoSnapshots(
   request: Request,
-  path: string,
   env: CloudEnv,
   userId: string,
+  path: string,
   deps: {
-    provider: CloudProvider | null;
+    provider: Pick<CloudProvider, "deleteInstance" | "deleteTemplate"> | null;
     now: number;
-    waitUntil?: CloudWaitUntil;
     jobDeps?: CloudJobDeps;
-    activeTemplateFor: (channel: CloudUpdateChannel) => Promise<string | null>;
+    waitUntil?: CloudWaitUntil;
   },
-): Promise<Response> {
-  // GET /cloud/snapshots
-  if (path === CLOUD_PATHS.snapshots) {
-    if (request.method !== "GET") return fail("not_found", "DAEX Cloud has no such endpoint.", 404);
+): Promise<Response | null> {
+  if (path !== CLOUD_PATHS.snapshots && !path.startsWith(`${CLOUD_PATHS.snapshots}/`)) return null;
+
+  if (path === CLOUD_PATHS.snapshots && request.method === "GET") {
     const rows = (await env.DB.prepare(`
       select * from cloud_repo_snapshots
       where user_id = ? and status <> 'deleting'
-      order by last_used_at desc, updated_at desc
+      order by last_used_at desc, created_at desc
       limit 50
     `).bind(userId).all<RepoSnapshotRow>()).results ?? [];
     return json({ snapshots: rows.map(snapshotSummaryOf) } satisfies CloudRepoSnapshotList);
   }
 
-  // POST /cloud/snapshots/refresh (called by a cloud computer's brain after delta catch-up)
   if (path === `${CLOUD_PATHS.snapshots}/refresh` && request.method === "POST") {
     const body = await readJson(request);
     if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
-    const instanceId = shortString(body.instanceId, 60);
-    const repoKey = normalizeRepoKey(typeof body.repoOrigin === "string" ? body.repoOrigin : null);
-    if (!instanceId || !repoKey) return badRequest("A snapshot refresh needs the computer id and GitHub repository.");
-    const computer = await ownedComputer(env, userId, instanceId);
-    if (!computer || isMacRow(computer)) return fail("not_found", "DAEX Cloud has no such computer.", 404);
-
+    const instanceId = shortString(body.instanceId, 80);
+    const repoOrigin = githubOriginOf(body.repoOrigin);
+    if (!instanceId || !repoOrigin) return badRequest("instanceId and a valid GitHub repoOrigin are required.");
+    const setupKey = shortString(body.setupKey, 120) ?? "";
     const commitsBehind = typeof body.commitsBehind === "number" && Number.isFinite(body.commitsBehind) ? body.commitsBehind : 0;
     const lockfileChanged = body.lockfileChanged === true;
-    const channel: CloudUpdateChannel = computer.channel === "beta" ? "beta" : "stable";
-    const activeTemplate = await deps.activeTemplateFor(channel);
-    const templateDrifted = Boolean(activeTemplate && computer.template_version && computer.template_version !== activeTemplate);
-
-    if (!lockfileChanged && commitsBehind < SNAPSHOT_REFRESH_COMMIT_DRIFT && !templateDrifted) {
-      return json({ queued: false, reason: "fresh" });
-    }
-    const baseTemplateVersion = computer.template_version || activeTemplate;
-    if (!baseTemplateVersion) return json({ queued: false, reason: "no_template" });
-
-    const setupKey = shortString(body.setupKey, 120) ?? "";
-    const instanceType: "default" | "vm" = computer.type === "vm" ? "vm" : "default";
-    const result = await enqueueRepoSnapshotBuild(
+    const forceRefresh = lockfileChanged || commitsBehind >= SNAPSHOT_REFRESH_COMMIT_DRIFT;
+    const result = await enqueueRepoSnapshotForComputer(
       env,
       {
         userId,
-        sourceInstanceId: computer.instance_id,
-        repoOrigin: repoKey,
+        instanceId,
+        repoOrigin,
         setupKey,
-        instanceType,
-        channel,
-        baseTemplateVersion,
-        diskGb: computer.disk_gb,
         now: deps.now,
-        forceRefresh: lockfileChanged || templateDrifted,
+        forceRefresh,
       },
       { provider: deps.provider, jobDeps: deps.jobDeps, waitUntil: deps.waitUntil },
     );
-    return json(result, result.queued ? 202 : 200);
-  }
-
-  // DELETE /cloud/snapshots/:id
-  const prefix = `${CLOUD_PATHS.snapshots}/`;
-  if (path.startsWith(prefix) && request.method === "DELETE") {
-    const id = decodeURIComponent(path.slice(prefix.length));
-    if (!SNAPSHOT_ID_PATTERN.test(id)) return fail("not_found", "DAEX Cloud has no such snapshot.", 404);
-    const row = await env.DB.prepare("select * from cloud_repo_snapshots where id = ? and user_id = ?")
-      .bind(id, userId).first<RepoSnapshotRow>();
-    if (!row) return fail("not_found", "DAEX Cloud has no such snapshot.", 404);
-    await env.DB.prepare("update cloud_repo_snapshots set status = 'deleting', updated_at = ? where id = ? and user_id = ?")
-      .bind(deps.now, row.id, userId).run();
-    if (deps.provider) {
-      if (row.fork_instance_id) {
-        await deleteTemporaryFork(deps.provider, row.fork_instance_id);
-      }
-      try {
-        await deps.provider.deleteTemplate(row.snapshot_name);
-        await env.DB.prepare("delete from cloud_repo_snapshots where id = ? and user_id = ?")
-          .bind(row.id, userId).run();
-      } catch (error) {
-        logCloud("cloud.repo_snapshot_delete_deferred", {
-          snapshotId: row.id,
-          code: error instanceof CloudProviderError ? error.code : "unknown",
-        });
-      }
-    } else {
-      await env.DB.prepare("delete from cloud_repo_snapshots where id = ? and user_id = ?")
-        .bind(row.id, userId).run();
+    if (result.reason === "computer_not_found") {
+      return fail("not_found", "That cloud computer was not found on this account.", 404);
     }
-    return json({ deleted: true, id: row.id });
+    return json(result satisfies CloudRepoSnapshotRefreshResult, result.queued ? 202 : 200);
   }
 
-  return fail("not_found", "DAEX Cloud has no such snapshot endpoint.", 404);
+  const deleteMatch = /^\/cloud\/snapshots\/([^/]+)$/.exec(path);
+  if (deleteMatch && request.method === "DELETE") {
+    const snapshotId = decodeURIComponent(deleteMatch[1]!);
+    if (!SNAPSHOT_ID_PATTERN.test(snapshotId)) return badRequest("Invalid snapshot id.");
+    const row = await env.DB.prepare(
+      "select id, user_id, snapshot_name, fork_instance_id, build_job_id from cloud_repo_snapshots where id = ? and user_id = ?",
+    ).bind(snapshotId, userId).first<Pick<RepoSnapshotRow, "id" | "user_id" | "snapshot_name" | "fork_instance_id" | "build_job_id">>();
+    if (!row) return fail("not_found", "Snapshot not found.", 404);
+
+    // Marks deleting + cancels active job; deletes D1 row only once provider fork & template are confirmed gone.
+    // Any transient provider failure leaves `status = 'deleting'` for `sweepRepoSnapshots` to finish cleanly.
+    await deleteSnapshotTemplateAndRow(env, deps.provider, row, deps.now, "cloud.repo_snapshot_user_delete_failed");
+    return json({ deleted: true, id: snapshotId } satisfies CloudRepoSnapshotDeleteResult);
+  }
+
+  return fail("method_not_allowed", "Method not allowed.", 405);
 }

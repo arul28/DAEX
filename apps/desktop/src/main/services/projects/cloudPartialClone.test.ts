@@ -4,11 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  canSkipJsInstallForWarmSnapshot,
   computeRepoLockfileFingerprint,
   isPureJsInstallCommand,
   materializePrimaryPaths,
   revealLeanPrimaryWork,
   seedWorktreeNodeModulesFromSnapshot,
+  type SnapshotDeltaSyncResult,
   wasWorktreeSeededFromSnapshot,
 } from "./cloudPartialClone";
 import { createProjectScaffoldService } from "./projectScaffoldService";
@@ -158,16 +160,17 @@ describe.skipIf(process.platform === "win32")("a DAEX Cloud lane's clone", () =>
     git(src, "commit", "-qm", "v3");
     const latestSha = git(src, "rev-parse", "HEAD");
 
-    let synced: Awaited<ReturnType<typeof import("./cloudPartialClone").syncSnapshotCheckout>> | null = null;
+    const syncedDeltas: SnapshotDeltaSyncResult[] = [];
     await service.cloneRepository(
       { url: "https://github.com/o/demo.git", parentDir: projectsDir },
       {
         reuseExistingCheckout: true,
         partialClone: true,
         snapshotSync: { commitSha: bakedSha, lockfileFingerprint: bakedLock },
-        onSnapshotSync: (delta) => { synced = delta; },
+        onSnapshotSync: (delta) => { syncedDeltas.push(delta); },
       },
     );
+    const synced = syncedDeltas[0];
 
     expect(synced?.ok).toBe(true);
     expect(synced?.commitSha).toBe(latestSha);
@@ -186,9 +189,13 @@ describe.skipIf(process.platform === "win32")("a DAEX Cloud lane's clone", () =>
     expect(seedWorktreeNodeModulesFromSnapshot(rootPath, worktree, logger)).toBe(true);
     expect(wasWorktreeSeededFromSnapshot(worktree)).toBe(true);
     expect(fs.readFileSync(path.join(worktree, "node_modules", "pkg", "index.js"), "utf8")).toBe("module.exports = 'warm';\n");
+    expect(canSkipJsInstallForWarmSnapshot(worktree)).toBe(true);
+    fs.writeFileSync(path.join(worktree, "package.json"), '{"name":"mono","workspaces":["packages/*"]}\n');
+    expect(canSkipJsInstallForWarmSnapshot(worktree)).toBe(false);
 
-    // Pure JS install detector matches plain installs and rejects custom scripts/filters.
+    // Pure JS install detector matches plain installs (including Windows .cmd) and rejects custom scripts/filters.
     expect(isPureJsInstallCommand(["npm", "ci"])).toBe(true);
+    expect(isPureJsInstallCommand(["npm.cmd", "ci"])).toBe(true);
     expect(isPureJsInstallCommand(["pnpm", "install", "--frozen-lockfile"])).toBe(true);
     expect(isPureJsInstallCommand(["yarn"])).toBe(true);
     expect(isPureJsInstallCommand(["npm", "run", "build"])).toBe(false);

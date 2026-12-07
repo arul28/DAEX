@@ -29,7 +29,7 @@ import { createAnswerOf, createInProgress, type CreateComputerExtras, type Creat
 import { handleMoveStart, routeMoves, type MoveRouteDeps } from "./moves";
 import { handleFreeStart, routeFrees } from "./frees";
 import { handleCopyStart, routeCopies, type CopyRouteDeps } from "./copies";
-import { enqueueRepoSnapshotBuild, markSnapshotMissing, routeRepoSnapshots, touchSnapshotUsedStatement } from "./repoSnapshots";
+import { enqueueRepoSnapshotForComputer, markSnapshotMissing, routeRepoSnapshots, touchSnapshotUsedStatement } from "./repoSnapshots";
 import { relayCallerOf, serverGitCheck, type RelayEnv } from "./accountVault";
 import { routeAccountSignIns } from "./accountSignIns";
 import { routeAccountSecrets } from "./accountSecrets";
@@ -1203,9 +1203,9 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
 
   try {
     let usedSnapshot = Boolean(repoSnapshot);
-    let instance: CloudInstance;
+    let instance: CloudInstance | null = null;
+    let createEnv = clientEnv;
     if (repoSnapshot) {
-      const snapMetadata = { ...metadata, [CLOUD_REPO_SNAPSHOT_METADATA]: "1" };
       try {
         instance = await provider.createInstance({
           template: repoSnapshot.snapshotName,
@@ -1214,56 +1214,55 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
           ...(repoSnapshot.region ? { region: repoSnapshot.region } : {}),
           resources: { cpu: size.cpu, memory: size.memoryGb, disk: diskGb },
           ...(Object.keys(clientEnv).length ? { env: clientEnv } : {}),
-          metadata: snapMetadata,
+          metadata: { ...metadata, [CLOUD_REPO_SNAPSHOT_METADATA]: "1" },
           ...(publicPorts.length ? { publicPorts } : {}),
         });
       } catch (snapError) {
-        if (snapError instanceof CloudProviderError && (snapError.code === "not_found" || snapError.code === "invalid_request" || snapError.code === TRY_AGAIN_CODE)) {
-          logCloud("cloud.repo_snapshot_create_fallback", { userId, snapshotId: repoSnapshot.id, code: snapError.code });
-          if (snapError.code === "not_found") {
-            await markSnapshotMissing(env, repoSnapshot.id, now).catch(() => undefined);
-          }
-          usedSnapshot = false;
-          recordedTemplateVersion = templateVersion;
-          const fallbackEnv = { ...clientEnv };
-          delete fallbackEnv[CLOUD_SNAPSHOT_ENV.used];
-          delete fallbackEnv[CLOUD_SNAPSHOT_ENV.commitSha];
-          delete fallbackEnv[CLOUD_SNAPSHOT_ENV.lockfileFingerprint];
-          if (recordedTemplateVersion !== repoSnapshot.baseTemplateVersion) {
-            await env.DB.prepare("update cloud_computers set template_version = ? where instance_id = ?")
-              .bind(recordedTemplateVersion, reservation.pendingId).run().catch(() => undefined);
-          }
-          instance = await provider.createInstance({
-            template: templateVersion,
-            name,
-            type: size.type,
-            resources: { cpu: size.cpu, memory: size.memoryGb, disk: diskGb },
-            ...(Object.keys(fallbackEnv).length ? { env: fallbackEnv } : {}),
-            metadata,
-            ...(publicPorts.length ? { publicPorts } : {}),
-          });
-        } else {
+        if (!(snapError instanceof CloudProviderError) || (snapError.code !== "not_found" && snapError.code !== "invalid_request" && snapError.code !== TRY_AGAIN_CODE)) {
           throw snapError;
         }
+        logCloud("cloud.repo_snapshot_create_fallback", { userId, snapshotId: repoSnapshot.id, code: snapError.code });
+        if (snapError.code === "not_found") {
+          await markSnapshotMissing(env, repoSnapshot.id, now).catch((err) => {
+            logCloud("cloud.repo_snapshot_mark_missing_failed", {
+              snapshotId: repoSnapshot.id,
+              error: err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160),
+            });
+          });
+        }
+        usedSnapshot = false;
+        recordedTemplateVersion = templateVersion;
+        createEnv = { ...clientEnv };
+        delete createEnv[CLOUD_SNAPSHOT_ENV.used];
+        delete createEnv[CLOUD_SNAPSHOT_ENV.commitSha];
+        delete createEnv[CLOUD_SNAPSHOT_ENV.lockfileFingerprint];
+        if (recordedTemplateVersion !== repoSnapshot.baseTemplateVersion) {
+          await env.DB.prepare("update cloud_computers set template_version = ? where instance_id = ?")
+            .bind(recordedTemplateVersion, reservation.pendingId).run().catch((err) => {
+              logCloud("cloud.repo_snapshot_fallback_template_update_failed", {
+                pendingId: reservation.pendingId,
+                error: err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160),
+              });
+            });
+        }
       }
-    } else {
-      instance = await provider.createInstance({
-        template: templateVersion,
-        name,
-        type: size.type,
-        resources: { cpu: size.cpu, memory: size.memoryGb, disk: diskGb },
-        ...(Object.keys(clientEnv).length ? { env: clientEnv } : {}),
-        metadata,
-        ...(publicPorts.length ? { publicPorts } : {}),
-      });
     }
+    instance ??= await provider.createInstance({
+      template: templateVersion,
+      name,
+      type: size.type,
+      resources: { cpu: size.cpu, memory: size.memoryGb, disk: diskGb },
+      ...(Object.keys(createEnv).length ? { env: createEnv } : {}),
+      metadata,
+      ...(publicPorts.length ? { publicPorts } : {}),
+    });
     // Billed disk only once the provider made it (a move's source stays out while the move runs).
     // The adoption also ends the lane's row in "Lanes without a computer", in this one batch.
     const adoptedAt = Date.now();
     await env.DB.batch([
       ...adoptionStatements(env, { pendingId: reservation.pendingId, instance, machineKey: metadata.ade_machine_key ?? null, now: adoptedAt, reason: "create" }),
       diskDayStatement(env, account, now),
-      ...(usedSnapshot && repoSnapshot ? [touchSnapshotUsedStatement(env, repoSnapshot.id, adoptedAt)] : []),
+      ...(usedSnapshot && repoSnapshot ? [touchSnapshotUsedStatement(env, userId, repoSnapshot.id, adoptedAt)] : []),
       ...(extras.onMade?.(instance) ?? []),
     ]);
     // A block that landed while the provider made it (a launch mid-create), an outside agent's work, its first message.
@@ -2652,7 +2651,7 @@ function writeBucketOf(path: string, method: string): CloudRequestBucket | null 
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") return null;
   if ([CLOUD_PATHS.sessions, CLOUD_PATHS.git, CLOUD_PATHS.mentions, CLOUD_PATHS.capsules, CLOUD_PATHS.backups].some((route) => path.startsWith(`${route}/`))) return "uploads";
   if (path === CLOUD_PATHS.prProof || LAUNCH_FILE_ROUTE.test(path) || CHAT_PROOF_ROUTE.test(path)) return "uploads";
-  if (path === CLOUD_EDGE_PATHS.limits || EVENT_WAKES_ROUTE.test(path) || PR_WAKES_ROUTE.test(path)) return "settings";
+  if (path === CLOUD_EDGE_PATHS.limits || EVENT_WAKES_ROUTE.test(path) || PR_WAKES_ROUTE.test(path) || path.startsWith(`${CLOUD_PATHS.snapshots}/`)) return "settings";
   return null;
 }
 
@@ -2685,23 +2684,13 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
     onProgress: (record) => noteAutomationLaunchProgress(env, record, { now: ctx.now }),
     waitUntil: ctx.waitUntil,
     onSnapshotReadyToBuild: async (args) => {
-      const computer = await ownedComputer(env, args.userId, args.instanceId);
-      if (!computer || isMacRow(computer)) return;
-      const targets = await readUpdateTargets(env);
-      const channel = computer.channel === "beta" ? "beta" : "stable";
-      const baseTemplateVersion = computer.template_version || channelTemplate(targets, channel);
-      if (!baseTemplateVersion) return;
-      await enqueueRepoSnapshotBuild(
+      await enqueueRepoSnapshotForComputer(
         env,
         {
           userId: args.userId,
-          sourceInstanceId: computer.instance_id,
+          instanceId: args.instanceId,
           repoOrigin: args.repoOrigin,
           setupKey: args.setupKey,
-          instanceType: computer.type === "vm" ? "vm" : "default",
-          channel,
-          baseTemplateVersion,
-          diskGb: computer.disk_gb,
           now: args.now,
         },
         { provider, jobDeps: moveDepsFor(env, provider, ctx), waitUntil: ctx.waitUntil },
@@ -3149,13 +3138,12 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   if (path === CLOUD_PATHS.backups || path.startsWith(`${CLOUD_PATHS.backups}/`)) return routeLaneBackups(request, url, path, env, caller.userId, now);
   // Per-repo warm snapshots: strictly scoped to the authenticated account.
   if (path === CLOUD_PATHS.snapshots || path.startsWith(`${CLOUD_PATHS.snapshots}/`)) {
-    return providerCall(() => routeRepoSnapshots(request, path, env, caller.userId, {
+    return providerCall(async () => (await routeRepoSnapshots(request, env, caller.userId, path, {
       provider,
       now,
       waitUntil,
       jobDeps: moveDepsFor(env, provider, ctx),
-      activeTemplateFor: async (channel) => channelTemplate(await readUpdateTargets(env), channel),
-    }));
+    })) ?? notFound());
   }
   const chatMessages = chatMessagesRouteOf(path);
   if (chatMessages) {

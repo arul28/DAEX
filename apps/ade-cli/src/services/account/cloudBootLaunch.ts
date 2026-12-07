@@ -55,9 +55,9 @@ import {
   CLOUD_LAUNCH_ENV,
   CLOUD_LAUNCH_JOIN_FILE,
   CLOUD_LAUNCH_MAX_STAGES,
-  CLOUD_SNAPSHOT_ENV,
+  SNAPSHOT_REFRESH_COMMIT_DRIFT,
 } from "../../../../account-directory/src/cloud/contract";
-import type { SnapshotDeltaSyncResult } from "../../../../desktop/src/main/services/projects/cloudPartialClone";
+import { readCloudSnapshotEnv, type SnapshotDeltaSyncResult } from "../../../../desktop/src/main/services/projects/cloudPartialClone";
 import type { CloudProvider } from "../../../../desktop/src/main/services/adeCloud/cloudProvider";
 import { parseChatLaunchArgs } from "../../../../desktop/src/main/services/chat/chatLaunchArgs";
 import { HOST_INSTANCE_ENV } from "../sync/hostInstanceGuard";
@@ -628,6 +628,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
   let setUpRoot = null as string | null;
   let snapshotDelta = null as SnapshotDeltaSyncResult | null;
   let launchRepoOrigin = null as string | null;
+  let launchSetupKey = "" as string;
   await hold(async () => {
     // Before the join, so a restart mid-sign-in finds a launch in progress here.
     writeState(deps.stateFile, { launchId, phase: "joining" });
@@ -707,6 +708,10 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     setUpRoot = project.rootPath;
     snapshotDelta = project.snapshotSync ?? null;
     launchRepoOrigin = request.project.origin;
+    const reqLaneCfg = request.launch && typeof request.launch === "object"
+      ? (request.launch as { laneConfig?: { templateId?: unknown } }).laneConfig
+      : null;
+    launchSetupKey = typeof reqLaneCfg?.templateId === "string" ? reqLaneCfg.templateId.trim().slice(0, 120) : "";
     // The clone's length on the computer (the server's `cloud.launch_stage_done` times it from the launch's start).
     logger.info("cloud_boot_launch.clone_done", {
       launchId,
@@ -825,7 +830,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
 
   const after = readState(deps.stateFile, logger);
   if (after?.launchId === launchId && after.phase === "handed_off" && after.projectId) {
-    await follow(deps, after.projectId, report, after.reported ?? "");
+    const followedPhase = await follow(deps, after.projectId, report, after.reported ?? "");
     // The lane is set up and its chat started, so the fill never slows the first turn's setup.
     if (setUpRoot) {
       try {
@@ -834,16 +839,19 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
         logger.warn("cloud_boot_launch.clone_history_fill_failed", { launchId, error: errorText(error) });
       }
     }
-    // If a warm snapshot had drifted (lockfile changed or >=20 commits behind), ask the server
-    // to refresh the snapshot asynchronously in the background from this live computer.
-    if (snapshotDelta?.ok && launchRepoOrigin && (snapshotDelta.lockfileChanged || snapshotDelta.commitsBehind >= 20)) {
+    // Only refresh after a completed launch (never after a failed/cancelled setup with broken node_modules).
+    if (
+      followedPhase === "completed"
+      && snapshotDelta?.ok
+      && launchRepoOrigin
+      && (snapshotDelta.lockfileChanged || snapshotDelta.commitsBehind >= SNAPSHOT_REFRESH_COMMIT_DRIFT)
+    ) {
       const refreshApi = deps.api();
       if (refreshApi) {
         void refreshApi.refreshRepoSnapshot({
           instanceId: deps.instanceId,
           repoOrigin: launchRepoOrigin,
-          ...(snapshotDelta.commitSha ? { commitSha: snapshotDelta.commitSha } : {}),
-          ...(snapshotDelta.lockfileFingerprint ? { lockfileFingerprint: snapshotDelta.lockfileFingerprint } : {}),
+          ...(launchSetupKey ? { setupKey: launchSetupKey } : {}),
           commitsBehind: snapshotDelta.commitsBehind,
           lockfileChanged: snapshotDelta.lockfileChanged,
         }).catch((error: unknown) => {
@@ -1080,7 +1088,7 @@ async function follow(
   projectId: string,
   report: ReportStages,
   reported: string,
-): Promise<void> {
+): Promise<ChatLaunchPhase | null> {
   const { launchId, logger } = deps;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const launches = await deps.launches(projectId);
@@ -1255,6 +1263,7 @@ async function follow(
     savedFailure = false;
     return true;
   };
+  let finalPhase: ChatLaunchPhase | null = null;
   await new Promise<void>((resolve) => {
     let ended = false;
     let unsubscribe: (() => void) | null = null;
@@ -1281,7 +1290,10 @@ async function follow(
     const onSnapshot = (snapshot: ChatLaunchSnapshot) => {
       queue = queue.then(() => send(snapshot)).then(
         (terminal) => {
-          if (terminal && snapshot.phase !== "failed") end();
+          if (terminal && snapshot.phase !== "failed") {
+            finalPhase = snapshot.phase;
+            end();
+          }
         },
         (error: unknown) => logger.warn("cloud_boot_launch.follow_report_failed", { launchId, error: errorText(error) }),
       );
@@ -1301,6 +1313,7 @@ async function follow(
       },
     );
   });
+  return finalPhase;
 }
 
 type HoldCloudWork = <T>(reason: string, ttlMs: number, run: () => Promise<T>) => Promise<T>;
@@ -1436,12 +1449,7 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
         logger,
       }),
       setUpProject: async (originUrl) => {
-        const snapshotSync = process.env[CLOUD_SNAPSHOT_ENV.used] === "1"
-          ? {
-              commitSha: process.env[CLOUD_SNAPSHOT_ENV.commitSha]?.trim() || null,
-              lockfileFingerprint: process.env[CLOUD_SNAPSHOT_ENV.lockfileFingerprint]?.trim() || null,
-            }
-          : null;
+        const snapshotSync = readCloudSnapshotEnv();
         return await setUpRepositoryOnThisMachine(host.projectRegistry, originUrl, host.holdCloudWork, {
           partialClone: true,
           ...(snapshotSync ? { snapshotSync } : {}),

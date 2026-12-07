@@ -3153,15 +3153,30 @@ export type CloudRepoSnapshot = {
 
 export type CloudRepoSnapshotList = { snapshots: CloudRepoSnapshot[] };
 
+/** Commit drift threshold triggering an async snapshot refresh after delta catch-up. */
+export const SNAPSHOT_REFRESH_COMMIT_DRIFT = 20;
+
 /** Sent by a cloud computer's brain after delta catch-up detects lockfile or commit drift (`POST /cloud/snapshots/refresh`). */
 export type CloudRepoSnapshotRefreshRequest = {
   instanceId: string;
   repoOrigin: string;
   setupKey?: string | null;
-  commitSha?: string | null;
-  lockfileFingerprint?: string | null;
   commitsBehind?: number | null;
   lockfileChanged?: boolean;
+};
+
+/** Response of `POST /cloud/snapshots/refresh`. */
+export type CloudRepoSnapshotRefreshResult = {
+  queued: boolean;
+  snapshotId?: string;
+  jobId?: string;
+  reason?: string;
+};
+
+/** Response of `DELETE /cloud/snapshots/:id`. */
+export type CloudRepoSnapshotDeleteResult = {
+  deleted: true;
+  id: string;
 };
 /**
  * The same two values for a computer that can't be given env: a server copy's

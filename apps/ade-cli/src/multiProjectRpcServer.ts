@@ -237,6 +237,7 @@ import { readInstalledDesktopAppVersion } from "../../desktop/src/main/services/
 import { brainStartedAgoMs, readMachineUpdateBlock } from "./lib/hostUpdateFacts";
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
+import type { SnapshotDeltaSyncResult, SnapshotSyncInput } from "../../desktop/src/main/services/projects/cloudPartialClone";
 
 type HandlerEntry = {
   handler: JsonRpcHandler & { dispose?: () => void };
@@ -2042,8 +2043,8 @@ function machineCloneIntoFolder(
   partialClone = false,
   onCloned?: () => void,
   snapshotOptions?: {
-    snapshotSync?: { commitSha?: string | null; lockfileFingerprint?: string | null } | null;
-    onSnapshotSync?: (result: import("../../desktop/src/main/services/projects/cloudPartialClone").SnapshotDeltaSyncResult) => void;
+    snapshotSync?: SnapshotSyncInput | null;
+    onSnapshotSync?: (result: SnapshotDeltaSyncResult) => void;
   },
 ) {
   const whileFirstCloneHeld = async <T>(run: () => Promise<T>): Promise<T> => {
@@ -2076,11 +2077,11 @@ export async function setUpRepositoryOnThisMachine(
   holdCloudWork: HoldCloudWork | null,
   options: {
     partialClone?: boolean;
-    snapshotSync?: { commitSha?: string | null; lockfileFingerprint?: string | null } | null;
+    snapshotSync?: SnapshotSyncInput | null;
   } = {},
-): Promise<ProjectRecord & { freshClone: boolean; snapshotSync?: import("../../desktop/src/main/services/projects/cloudPartialClone").SnapshotDeltaSyncResult | null }> {
+): Promise<ProjectRecord & { freshClone: boolean; snapshotSync?: SnapshotDeltaSyncResult | null }> {
   let freshClone = false;
-  let snapshotSyncResult: import("../../desktop/src/main/services/projects/cloudPartialClone").SnapshotDeltaSyncResult | null = null;
+  let snapshotSyncResult: SnapshotDeltaSyncResult | null = null;
   const record = await cloneRepositoryForRemoteAgent(
     projectRegistry,
     originUrl,

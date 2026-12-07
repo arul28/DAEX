@@ -34,7 +34,7 @@ import { initializeOrRepairAdeProject } from "./adeProjectService";
 import { ensureProjectLocalDatabase } from "./projectLocalDatabase";
 import { redactGitOutput } from "../../utils/redaction";
 import { BRAND } from "../../../shared/brand";
-import { cloneArgsFor, finishLeanClone, PARTIAL_CLONE_FILTER, syncSnapshotCheckout, type SnapshotDeltaSyncResult } from "./cloudPartialClone";
+import { cloneArgsFor, finishLeanClone, PARTIAL_CLONE_FILTER, syncSnapshotCheckout, type SnapshotDeltaSyncResult, type SnapshotSyncInput } from "./cloudPartialClone";
 
 type GithubService = ReturnType<typeof createGithubService>;
 
@@ -189,10 +189,7 @@ export type CloneRepositoryOptions = {
    * onto `origin/<default>`, re-initializes `.ade/`, and falls back to a fresh
    * clone if anything looks inconsistent.
    */
-  snapshotSync?: {
-    commitSha?: string | null;
-    lockfileFingerprint?: string | null;
-  } | null;
+  snapshotSync?: SnapshotSyncInput | null;
   /** Called with delta sync metrics when a pre-warmed snapshot checkout was reused. */
   onSnapshotSync?: (result: SnapshotDeltaSyncResult) => void;
 };

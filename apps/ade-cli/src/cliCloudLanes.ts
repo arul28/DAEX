@@ -239,7 +239,7 @@ export function formatCloudSnapshots(value: unknown): string {
       str(snap.repoOrigin).replace(/^github\.com\//i, ""),
       str(snap.status),
       `rev ${Number(snap.revision ?? 1)}`,
-      `${str(snap.instanceType)} · ${str(snap.region)}`,
+      [str(snap.instanceType), str(snap.region)].filter(Boolean).join(" · "),
       formatSize(snap.sizeBytes),
       snap.lastUsedAt != null ? `used ${day(snap.lastUsedAt)}` : `saved ${day(snap.createdAt)}`,
       str(snap.id),
