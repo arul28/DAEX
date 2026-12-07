@@ -922,7 +922,9 @@ keeps `OpenQuestionReceipt` / `AnsweredQuestionReceipt`. The pane draws
    `QUESTION_SKIPPED_FOR_REPLY_ANSWER`.
 
 - Decline sends `QUESTION_DECLINED_MODEL_MESSAGE` (stop and ask in plain text)
-  for Claude, DAEX `ask_user`, Codex and Cursor; Pi sends
+  for Claude, DAEX `ask_user`, Codex and Cursor. Copilot's `ask_user` answer
+  has no refusal field, so DAEX sends that text as the answer
+  (`copilotUserInputReply`), never an empty one; Pi sends
   `QUESTION_UNANSWERED_MODEL_MESSAGE`; a live Codex question gets
   `LIVE_QUESTION_DECLINED_MODEL_MESSAGE`.
 - A typed reply with no pick is marked as talking back (`answersForModel`), so
@@ -933,7 +935,8 @@ keeps `OpenQuestionReceipt` / `AnsweredQuestionReceipt`. The pane draws
 
 Select marks, `Next`/`Enter` advances, hover changes nothing, only the option
 list scrolls, minimize (`⌄`) is not decline (`×`). Keys: `1-9` pick, `↵`,
-`←→`, `esc` declines. The free-text answer **is** the composer's editor (chips,
+`←→`, `esc` declines. The first `esc` in an answer field only leaves the field
+(declining clears the draft); `esc` again declines. The free-text answer **is** the composer's editor (chips,
 paste and attachments work); secret answers use a masked input. Responses go
 through `ade.agentChat.respondToInput`.
 
@@ -994,6 +997,9 @@ chat, with the parent's pin. DAEX child chats keep their own cards.
   **needs you**.
 - **Accept all covers the chat.** For Codex and OpenCode DAEX remembers exact
   grants per chat (`sessionApprovalGrants.ts`) and answers matches itself.
+  Claude, Cursor and Pi remember a shell call by its exact command and any
+  other tool by name (`toolSessionApprovalKey`); their button says so ("Allow
+  this command for this chat", "Allow `<tool>` for this chat").
 - A subagent ending closes its cards; an answer after a restart is not sent but
   held in a `subagent_answer_unsent` notice.
 

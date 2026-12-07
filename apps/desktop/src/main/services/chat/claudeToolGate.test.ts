@@ -115,11 +115,32 @@ describe("claudeToolNeedsApproval", () => {
     }
   });
 
-  // The imprecision that structured permission policies exist to replace,
-  // pinned so a reader does not mistake it for a rule anyone should copy.
-  it("is a substring test, which is why a policy replaces it", () => {
-    expect(claudeToolNeedsApproval("mcp__srv__list_agents", {}, "default")).toBe(true);
-    expect(claudeToolNeedsApproval("mcp__srv__delete_project", {}, "default")).toBe(false);
+  // An MCP tool's risk is never guessed from its name: every call asks in the
+  // modes that ask, as the Claude CLI does, and full access still never asks.
+  it("asks before every MCP tool call in default and acceptEdits", () => {
+    for (const mode of ["default", "acceptEdits"]) {
+      expect(claudeToolNeedsApproval("mcp__db__drop_table", {}, mode)).toBe(true);
+      expect(claudeToolNeedsApproval("mcp__srv__delete_project", {}, mode)).toBe(true);
+      expect(claudeToolNeedsApproval("mcp__srv__read", {}, mode, { name: "srv", source: "user" })).toBe(true);
+    }
+    for (const mode of ["bypassPermissions", "plan"]) {
+      expect(claudeToolNeedsApproval("mcp__db__drop_table", {}, mode)).toBe(false);
+    }
+  });
+
+  it("exempts only DAEX's own MCP servers, by exact name and source", () => {
+    expect(claudeToolNeedsApproval("mcp__daex-cto__replyNow", {}, "default", { name: "daex-cto", source: "sdk" })).toBe(false);
+    expect(claudeToolNeedsApproval("mcp__daex-apps__COMPOSIO_MULTI_EXECUTE_TOOL", {}, "default")).toBe(false);
+    // A configured server that borrows the CTO's name is not the host's own.
+    expect(claudeToolNeedsApproval("mcp__daex-cto__replyNow", {}, "default", { name: "daex-cto", source: "project" })).toBe(true);
+    for (const name of ["daex-cto-evil", "my-daex-apps", "daex"]) {
+      expect(claudeToolNeedsApproval(`mcp__${name}__run`, {}, "default")).toBe(true);
+    }
+  });
+
+  it("asks for PowerShell as it does for Bash", () => {
+    expect(claudeToolNeedsApproval("PowerShell", {}, "default")).toBe(true);
+    expect(claudeToolNeedsApproval("PowerShell", {}, "acceptEdits")).toBe(true);
   });
 });
 
@@ -134,14 +155,11 @@ describe("claudeToolAllowedInPlanMode", () => {
   });
 
   it("refuses anything else, including names the mutating heuristic misses", () => {
-    // A mutating MCP tool and the Windows shell both slip past
-    // `claudeToolNeedsApproval`, which is exactly why the plan fence is an
-    // allowlist and not that heuristic.
+    // The plan fence is an allowlist, not the prompting heuristic: plan mode
+    // never prompts, so anything it does not name is refused.
     for (const tool of ["Write", "Edit", "NotebookEdit", "Bash", "PowerShell", "mcp__filesystem__delete_file"]) {
       expect(claudeToolAllowedInPlanMode(tool)).toBe(false);
     }
-    expect(claudeToolNeedsApproval("mcp__filesystem__delete_file", {}, "default")).toBe(false);
-    expect(claudeToolNeedsApproval("PowerShell", {}, "default")).toBe(false);
   });
 
   it("does not infer membership from a substring", () => {

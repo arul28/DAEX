@@ -377,8 +377,11 @@ Checks:
   own TUI) are also silent.
 - Permission option ids vary by tool (write: `allow-edits-session`,
   `allow-once`, `reject-once`; execute: `always-allow`, `allow-once`,
-  `reject-once`, `reject-always`). The bridge derives a kind from the id, so an
-  unknown id lands on a safe kind.
+  `reject-once`, `reject-always`). The bridge derives a kind from the id and
+  name by whole words, the first allow or reject word deciding
+  (`normalizePermissionOption`): "Allow and never ask again" is an always-allow,
+  "Allow for now" a one-time allow, "No" and "Another time" a one-time reject.
+  An unknown option lands on a one-time allow, which a decline never picks.
 - Re-checked on 1.0.92 (2026-11-28, Windows, signed in): with
   `defaultMode: "bypassPermissions"` in a scratch `USERPROFILE`'s
   `.claude/settings.json`, `grok inspect` lists that file as a source without

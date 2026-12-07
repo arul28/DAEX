@@ -2462,7 +2462,7 @@ struct WorkPermissionCard: View {
         .tint(ADEColor.success)
         .disabled(busy)
 
-        Button("Allow for session") {
+        Button("Allow for this chat") {
           Task { await onDecision(.acceptForSession) }
         }
         .buttonStyle(.glass)

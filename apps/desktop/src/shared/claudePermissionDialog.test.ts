@@ -48,10 +48,10 @@ describe("claude permission dialog options", () => {
     ]);
   });
 
-  it("keeps Allow recommended plus Allow for Session on ordinary asks", () => {
-    expect(buildClaudeToolApprovalOptions({ defaultToNo: false, suppressAlwaysAllowRule: false })).toEqual([
+  it("keeps Allow recommended plus the session allow on ordinary asks", () => {
+    expect(buildClaudeToolApprovalOptions({ defaultToNo: false, suppressAlwaysAllowRule: false }, "Allow this command for this chat")).toEqual([
       { label: "Allow", value: "allow", recommended: true },
-      { label: "Allow for Session", value: "allow_session" },
+      { label: "Allow this command for this chat", value: "allow_session" },
       { label: "Deny", value: "deny" },
     ]);
   });

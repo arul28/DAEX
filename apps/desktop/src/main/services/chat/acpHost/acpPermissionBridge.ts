@@ -42,30 +42,79 @@ const WIRE_KINDS: ReadonlySet<string> = new Set<AcpPermissionOptionKind>([
   "reject_always",
 ]);
 
+const ALLOW_WORDS: ReadonlySet<string> = new Set([
+  "allow", "approve", "accept", "yes", "proceed", "continue", "ok", "okay", "enable", "grant",
+]);
+const REJECT_WORDS: ReadonlySet<string> = new Set([
+  "reject", "deny", "disallow", "decline", "cancel", "no", "never", "refuse", "block",
+]);
+const PERSIST_WORDS: ReadonlySet<string> = new Set([
+  "always", "persist", "persistent", "remember", "session", "forever", "permanently",
+]);
+/** Words that only put a decision off: still a refusal of this call. */
+const DEFER_PHRASES: ReadonlyArray<readonly string[]> = [["not", "now"], ["another", "time"], ["later"]];
+/** "Never ask again", "don't ask", "do not prompt": a remembered answer, not a refusal. */
+const STOP_ASKING_WORDS: ReadonlySet<string> = new Set(["ask", "asking", "prompt", "show"]);
+
+/** The option's id and name as whole lowercase words, with "don't" read as "not". */
+function permissionOptionWords(text: string): string[] {
+  return text
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .replace(/\b(?:don['’]?t|do not)\b/g, "not")
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+function hasPhrase(words: readonly string[], phrase: readonly string[]): boolean {
+  for (let index = 0; index + phrase.length <= words.length; index += 1) {
+    if (phrase.every((word, offset) => words[index + offset] === word)) return true;
+  }
+  return false;
+}
+
 /**
- * Ordered id and name patterns, most specific first.
+ * Derive an option's kind from its words when the wire sends none.
  *
- * "always" must be tested before the bare allow and reject words, or
- * `enable-always-approve` matches "approve" and loses its "always" meaning.
+ * Whole words only, so "no" never matches inside "now", "another" or "know".
+ * The first decision word wins, so "Allow and never ask again" is an allow:
+ * the "never" there is about the asking, not the call. "Not" (or "don't")
+ * right before an allow word turns it into a refusal. Any "always",
+ * "session", "remember", a bare "never", or "never/don't ask" makes the kind
+ * an "always" one, so `enable-always-approve` stays an always-allow.
  */
-const KIND_PATTERNS: ReadonlyArray<{ kind: AcpPermissionOptionKind; pattern: RegExp }> = [
-  { kind: "reject_always", pattern: /(reject|deny|disallow|never|no)[-_ ]?.*always|always[-_ ]?.*(reject|deny|disallow)|never/i },
-  { kind: "allow_always", pattern: /always|persist|remember|session|enable[-_ ]?always/i },
-  { kind: "reject_once", pattern: /reject|deny|disallow|decline|cancel|no/i },
-  { kind: "allow_once", pattern: /allow|approve|accept|yes|proceed|continue|ok/i },
-];
+function classifyPermissionOption(text: string): AcpPermissionOptionKind | null {
+  const words = permissionOptionWords(text);
+  let family: "allow" | "reject" | null = null;
+  let stopAsking = false;
+  for (let index = 0; index < words.length; index += 1) {
+    const word = words[index]!;
+    const next = words[index + 1];
+    if ((word === "never" || word === "not") && next && STOP_ASKING_WORDS.has(next)) {
+      stopAsking = true;
+      index += 1;
+      continue;
+    }
+    if (family) continue;
+    if (ALLOW_WORDS.has(word)) family = words[index - 1] === "not" ? "reject" : "allow";
+    else if (REJECT_WORDS.has(word)) family = "reject";
+  }
+  if (!family && DEFER_PHRASES.some((phrase) => hasPhrase(words, phrase))) return "reject_once";
+  const persistent = stopAsking
+    || words.some((word) => PERSIST_WORDS.has(word))
+    || (family === "reject" && words.includes("never"));
+  if (!family) return null;
+  if (family === "allow") return persistent ? "allow_always" : "allow_once";
+  return persistent ? "reject_always" : "reject_once";
+}
 
 /** Derive a permission option kind when the agent did not send one. */
 export function normalizePermissionOption(option: AcpPermissionOption): AcpNormalizedPermissionOption {
   if (option.kind && WIRE_KINDS.has(option.kind)) {
     return { optionId: option.optionId, name: option.name, kind: option.kind, kindFromWire: true };
   }
-  const haystack = `${option.optionId} ${option.name}`;
-  for (const entry of KIND_PATTERNS) {
-    if (entry.pattern.test(haystack)) {
-      return { optionId: option.optionId, name: option.name, kind: entry.kind, kindFromWire: false };
-    }
-  }
+  const kind = classifyPermissionOption(`${option.optionId} ${option.name}`);
+  if (kind) return { optionId: option.optionId, name: option.name, kind, kindFromWire: false };
   // An option ADE cannot classify is treated as a one-time allow, because the
   // agent only offers options it is willing to act on and the user still reads
   // the label. Never silently treat it as an "always".

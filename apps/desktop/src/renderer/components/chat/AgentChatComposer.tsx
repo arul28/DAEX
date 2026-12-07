@@ -92,6 +92,7 @@ import {
 } from "../../../shared/modelRegistry";
 import { codexDaybreakBlocked, codexDaybreakProgram } from "../../../shared/codexDaybreak";
 import { claudeApprovalOptionsOfferSession } from "../../../shared/claudePermissionDialog";
+import { sessionAllowButtonLabel } from "../../../shared/sessionAllowLabel";
 import {
   composerTriggerForSelection,
   composerTriggerHasConfirmedPrefix,
@@ -9046,6 +9047,8 @@ function AgentChatComposerImpl({
     ? mcpElicitationSupportsPersistence
     : pendingInput?.source !== "claude"
       || claudeApprovalOptionsOfferSession(pendingInput?.questions?.[0]?.options);
+  // What the session allow covers: this command, or this tool, for the chat.
+  const approvalSessionLabel = isMcpElicitation ? "Always allow" : sessionAllowButtonLabel(pendingInput) ?? "Accept all";
   const mcpElicitationUrl = typeof pendingInput?.providerMetadata?.url === "string"
     && isHttpAuthorizationUrl(pendingInput.providerMetadata.url)
     && canOpenInAdeBrowser(pendingInput.providerMetadata.url)
@@ -9983,7 +9986,7 @@ function AgentChatComposerImpl({
                   ) : null}
                   <button type="button" disabled={approvalResponding} className="rounded-[var(--chat-radius-pill)] border border-accent/30 bg-accent/12 px-3 py-1 font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-medium text-fg/80 transition-colors hover:bg-accent/20 disabled:opacity-40 disabled:pointer-events-none" onClick={() => onApproval("accept")}>{approvalResponding ? "Processing…" : isMcpElicitation ? "Allow once" : "Accept"}</button>
                   {approvalOffersSessionChoice ? (
-                    <button type="button" disabled={approvalResponding} className="rounded-[var(--chat-radius-pill)] border border-border/20 px-3 py-1 font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-medium text-fg/50 transition-colors hover:bg-border/10 disabled:opacity-40 disabled:pointer-events-none" onClick={() => onApproval("accept_for_session")}>{isMcpElicitation ? "Always allow" : "Accept all"}</button>
+                    <button type="button" disabled={approvalResponding} className="rounded-[var(--chat-radius-pill)] border border-border/20 px-3 py-1 font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-medium text-fg/50 transition-colors hover:bg-border/10 disabled:opacity-40 disabled:pointer-events-none" onClick={() => onApproval("accept_for_session")}>{approvalSessionLabel}</button>
                   ) : null}
                   {/* Copilot's whole-site URL approval ("Allow *.example.com for this session"). */}
                   {(() => {
@@ -9997,7 +10000,7 @@ function AgentChatComposerImpl({
                 </div>
                 {pendingInput.subagent && approvalOffersSessionChoice ? (
                   <div className="mt-1.5 font-sans text-[length:calc(var(--chat-font-size)*10/14)] text-fg/45">
-                    {isMcpElicitation ? "Always allow" : "Accept all"} covers this whole chat: the main agent and all its subagents.
+                    “{approvalSessionLabel}” covers the main agent and all its subagents.
                   </div>
                 ) : null}
                 {pendingInputError ? (

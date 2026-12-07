@@ -13,6 +13,8 @@
 import { waitingOnYouDescription } from "../../../shared/types/chat";
 import { QUESTION_UNANSWERED_MODEL_MESSAGE, withTypedReplyNote } from "../../../shared/pendingInputAnswers";
 import { PI_APPROVAL_ALLOW, PI_APPROVAL_ALLOW_SESSION } from "./piSdkEventMapper";
+import { toolSessionApprovalKey } from "./sessionApprovalGrants";
+import { PI_SHELL_TOOLS } from "../../../shared/piTools";
 import {
   PI_SDK_PROTOCOL_VERSION,
   type PiSdkUiNoticePayload,
@@ -611,6 +613,8 @@ export function createPiAskUserTool(bridge: PiUiBridge): PiToolDefinitionLike {
   };
 }
 
+const PI_SHELL_TOOL_NAMES: ReadonlySet<string> = new Set(PI_SHELL_TOOLS);
+
 export type PiApprovalGate = {
   /** Resolves true when the call may proceed. */
   check: (toolName: string, args: unknown, signal: AbortSignal | undefined) => Promise<boolean>;
@@ -618,16 +622,17 @@ export type PiApprovalGate = {
 
 /**
  * Ask before each call to a gated tool, remembering an "allow for this chat"
- * answer so the user is not asked about the same tool repeatedly.
+ * answer: for a shell, that exact command; for any other tool, the tool.
  */
 export function createPiApprovalGate(bridge: PiUiBridge): PiApprovalGate {
   const alwaysAllow = new Set<string>();
   return {
     check: async (toolName, args, signal) => {
-      if (alwaysAllow.has(toolName)) return true;
+      const grantKey = toolSessionApprovalKey(toolName, args, PI_SHELL_TOOL_NAMES.has(toolName));
+      if (grantKey && alwaysAllow.has(grantKey)) return true;
       const answer = await bridge.request(piApprovalRequest(toolName, args), { ...(signal ? { signal } : {}) });
       if (answer === PI_APPROVAL_ALLOW_SESSION) {
-        alwaysAllow.add(toolName);
+        if (grantKey) alwaysAllow.add(grantKey);
         return true;
       }
       // A dismissed card or an aborted turn denies the call.

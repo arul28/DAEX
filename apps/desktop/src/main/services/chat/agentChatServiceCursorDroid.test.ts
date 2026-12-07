@@ -453,6 +453,55 @@ describe("createAgentChatService", () => {
     expect(events.some((event) => event.event.type === "user_message" && event.event.text.includes(followup))).toBe(false);
   });
 
+  // A Stop ends the turn the card belongs to. Left open, the card kept the chat
+  // "Needs you", and a later Decline on it queued a whole new turn.
+  it("closes an open Cursor control question on Stop without starting a turn", async () => {
+    process.env.CURSOR_API_KEY = "cursor-test-key";
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({
+      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+    });
+    const session = await service.createSession({
+      laneId: "lane-1",
+      provider: "cursor",
+      model: "composer-2",
+      modelId: "cursor/composer-2",
+      cursorModeId: "plan",
+    });
+    await service.sendMessage({ sessionId: session.id, text: "Make a plan." }, { awaitDispatch: true });
+    mockState.cursorSdkPooled.bridge.onEvent({
+      type: "assistant",
+      message: {
+        content: [{
+          type: "text",
+          text: [
+            "```ade_request_user_input",
+            "{\"title\":\"Plan question\",\"questions\":[{\"id\":\"scope\",\"question\":\"Which scope?\",\"options\":[{\"label\":\"UI\"},{\"label\":\"API\"}]}]}",
+            "```",
+          ].join("\n"),
+        }],
+      },
+    });
+    const questionEvent = await waitForEvent(
+      events,
+      (event): event is AgentChatEventEnvelope & {
+        event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
+      } => event.event.type === "approval_request"
+        && (event.event.detail as { request?: { title?: string } } | undefined)?.request?.title === "Plan question",
+    );
+    expect(service.listPendingInputs({ sessionId: session.id }).requests).toHaveLength(1);
+    const sendsBeforeStop = mockState.cursorSdkSendCalls.length;
+
+    await service.interrupt({ sessionId: session.id });
+
+    expect(service.listPendingInputs({ sessionId: session.id }).requests).toEqual([]);
+    expect(events).toContainEqual(expect.objectContaining({
+      event: expect.objectContaining({ type: "pending_input_resolved", itemId: questionEvent.event.itemId, resolution: "cancelled" }),
+    }));
+    await Promise.resolve();
+    expect(mockState.cursorSdkSendCalls.length).toBe(sendsBeforeStop);
+  });
+
   it("keeps Cursor SDK approvals live when preview persistence fails", async () => {
     process.env.CURSOR_API_KEY = "cursor-test-key";
     const events: AgentChatEventEnvelope[] = [];
@@ -1050,6 +1099,46 @@ describe("createAgentChatService", () => {
     expect(updated?.modelId).toBe("droid/custom:claude-sonnet-5-thinking-32000");
     expect(doneEvent.event.model).toBe("custom:claude-sonnet-5-thinking-32000");
     expect(doneEvent.event.modelId).toBe("droid/custom:claude-sonnet-5-thinking-32000");
+  });
+
+  // Droid's AskUser card waits in the chat's own card map, not the permission
+  // waiters, so a Stop that settled only those left it open and Droid waiting.
+  it("closes an open Droid AskUser card on Stop and tells Droid it was cancelled", async () => {
+    let finishTurn = () => {};
+    mockState.droidPromptGate = new Promise<void>((resolve) => { finishTurn = resolve; });
+    const { service } = createService();
+    const session = await service.createSession({
+      laneId: "lane-1",
+      provider: "droid",
+      model: "custom:claude-sonnet-5-thinking-32000",
+      modelId: "droid/custom:claude-sonnet-5-thinking-32000",
+    });
+    try {
+      const turnPromise = service.sendMessage({ sessionId: session.id, text: "Ask me something." }, { awaitDispatch: true });
+      await vi.waitFor(() => {
+        expect(mockState.droidPromptCalls.length).toBeGreaterThan(0);
+        expect(typeof mockState.droidPooled?.bridge.onAskUserRequest).toBe("function");
+      });
+      const askResponse = mockState.droidPooled.bridge.onAskUserRequest({
+        id: "droid-ask-1",
+        toolCallId: "tool-ask-1",
+        title: "Pick one",
+        questions: [{ id: "q1", question: "Which database?", options: [{ label: "Postgres", value: "Postgres" }] }],
+        raw: {},
+      });
+      await vi.waitFor(() => {
+        expect(service.listPendingInputs({ sessionId: session.id }).requests).toHaveLength(1);
+      });
+
+      await service.interrupt({ sessionId: session.id });
+
+      expect(service.listPendingInputs({ sessionId: session.id }).requests).toEqual([]);
+      await expect(askResponse).resolves.toEqual(expect.objectContaining({ cancelled: true }));
+      finishTurn();
+      await turnPromise.catch(() => undefined);
+    } finally {
+      finishTurn();
+    }
   });
 
   // A decline with an allow option beside it (`--deny --answers-json`) still cancels.

@@ -214,7 +214,9 @@ describe("approval gating", () => {
     expect(execute).not.toHaveBeenCalled();
   });
 
-  it("stops asking after the user allows the tool for the session", async () => {
+  // A shell's "allow for this chat" is that command: allowing `ls` must not
+  // let `rm -rf` run without a card. Any other tool is allowed as a whole.
+  it("remembers a shell's session allow for that exact command only", async () => {
     const { bridge, requests } = harness();
     const execute = vi.fn().mockResolvedValue({ content: [], details: null });
     const wrapped = withPiApproval(definition(execute), createPiApprovalGate(bridge));
@@ -223,7 +225,27 @@ describe("approval gating", () => {
     bridge.resolve(requests()[0]!.requestId, { ok: true, value: PI_APPROVAL_ALLOW_SESSION });
     await first;
 
-    await wrapped.execute("call-2", { command: "pwd" }, undefined, undefined, {});
+    await wrapped.execute("call-2", { command: "ls" }, undefined, undefined, {});
+    expect(requests()).toHaveLength(1);
+    expect(execute).toHaveBeenCalledTimes(2);
+
+    const other = wrapped.execute("call-3", { command: "rm -rf /" }, undefined, undefined, {});
+    expect(requests()).toHaveLength(2);
+    bridge.resolve(requests()[1]!.requestId, { ok: false });
+    await expect(other).rejects.toThrow(/denied this bash call/iu);
+    expect(execute).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops asking about a non-shell tool after the user allows it for the session", async () => {
+    const { bridge, requests } = harness();
+    const execute = vi.fn().mockResolvedValue({ content: [], details: null });
+    const wrapped = withPiApproval({ ...definition(execute), name: "write", label: "Write" }, createPiApprovalGate(bridge));
+
+    const first = wrapped.execute("call-1", { filePath: "a.txt" }, undefined, undefined, {});
+    bridge.resolve(requests()[0]!.requestId, { ok: true, value: PI_APPROVAL_ALLOW_SESSION });
+    await first;
+
+    await wrapped.execute("call-2", { filePath: "b.txt" }, undefined, undefined, {});
     expect(requests()).toHaveLength(1);
     expect(execute).toHaveBeenCalledTimes(2);
   });

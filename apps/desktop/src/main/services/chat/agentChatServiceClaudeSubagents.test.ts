@@ -3576,7 +3576,7 @@ describe("createAgentChatService", () => {
 
       const suppressed = opts!.canUseTool!(
         "Bash",
-        { command: "rm -rf ./build" },
+        { command: "ls" },
         {
           signal: new AbortController().signal,
           toolUseID: "tool-override-2",
@@ -3593,12 +3593,55 @@ describe("createAgentChatService", () => {
       });
       await expect(suppressed).resolves.toMatchObject({ behavior: "allow" });
 
-      // The override itself survives: an ordinary ask for the same tool after
-      // the suppressed one is still answered from it, without a card.
+      // The override itself survives: an ordinary ask for the same command
+      // after the suppressed one is still answered from it, without a card.
       await expect(
-        opts!.canUseTool!("Bash", { command: "pwd" }, { signal: new AbortController().signal, toolUseID: "tool-override-3" }),
+        opts!.canUseTool!("Bash", { command: "ls" }, { signal: new AbortController().signal, toolUseID: "tool-override-3" }),
       ).resolves.toMatchObject({ behavior: "allow" });
       expect(raisedCards()).toHaveLength(2);
+    });
+
+    it("remembers a shell's session allow for that exact command only", async () => {
+      // "Allow for this chat" on `npm test` must not let `rm -rf` run without
+      // a card: a shell grant is the command, as Codex and Copilot keep theirs.
+      const { service, session, events, opts } = await openClaudeApprovalHarness("sdk-session-override-command");
+      const raisedCards = () => events.filter((event) => event.event.type === "approval_request");
+      const suggestions = [{ type: "addRules", rules: [{ toolName: "Bash", ruleContent: "npm:*" }], behavior: "allow", destination: "localSettings" }];
+
+      const first = opts!.canUseTool!(
+        "Bash",
+        { command: "npm test" },
+        { signal: new AbortController().signal, toolUseID: "tool-command-1", suggestions } as never,
+      );
+      const firstCard = await waitForEvent(
+        events,
+        (event): event is AgentChatEventEnvelope & {
+          event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
+        } => event.event.type === "approval_request",
+      );
+      expect((firstCard.event.detail as { request: PendingInputRequest }).request.questions[0]?.options?.map((option) => option.label))
+        .toContain("Allow this command for this chat");
+      await service.respondToInput({ sessionId: session.id, itemId: firstCard.event.itemId, decision: "accept_for_session" });
+      // Claude's own suggestion (a whole `npm` prefix, saved to disk) is not
+      // passed on for a shell: DAEX's exact-command grant answers repeats.
+      const firstResult = await first;
+      expect(firstResult).toMatchObject({ behavior: "allow" });
+      expect(firstResult).not.toHaveProperty("updatedPermissions");
+
+      await expect(
+        opts!.canUseTool!("Bash", { command: "npm test" }, { signal: new AbortController().signal, toolUseID: "tool-command-2" }),
+      ).resolves.toMatchObject({ behavior: "allow" });
+      expect(raisedCards()).toHaveLength(1);
+
+      const other = opts!.canUseTool!(
+        "Bash",
+        { command: "rm -rf ./build" },
+        { signal: new AbortController().signal, toolUseID: "tool-command-3" },
+      );
+      await waitForCondition(() => raisedCards().length >= 2, "a card for a different command");
+      const otherCard = raisedCards()[1]!.event as Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
+      await service.respondToInput({ sessionId: session.id, itemId: otherCard.itemId, decision: "decline" });
+      await expect(other).resolves.toMatchObject({ behavior: "deny" });
     });
 
     it("persists a session-wide override before the next provider event", async () => {
@@ -3631,10 +3674,10 @@ describe("createAgentChatService", () => {
         decision: "accept_for_session",
       });
       await expect(ask).resolves.toMatchObject({ behavior: "allow" });
-      // The override stores the normalized tool name, which is what the gate
+      // A shell's override stores the exact command, which is what the gate
       // reads back on the next ask.
-      await waitFor(() => persistedOverrides().includes("bash"));
-      expect(persistedOverrides()).toContain("bash");
+      await waitFor(() => persistedOverrides().includes('bash:command:"ls"'));
+      expect(persistedOverrides()).toEqual(['bash:command:"ls"']);
     });
 
     it("reads a question-card option answer as the approval decision", async () => {
@@ -3690,7 +3733,7 @@ describe("createAgentChatService", () => {
       expect(raisedCards()).toHaveLength(2);
 
       // The session-wide chip persists the same override the desktop button
-      // would: the next ask for the tool is answered without a card.
+      // would: the next ask for the same command is answered without a card.
       const sessionWide = opts!.canUseTool!(
         "Bash",
         { command: "echo still asking" },
@@ -3706,7 +3749,7 @@ describe("createAgentChatService", () => {
       });
       await expect(sessionWide).resolves.toMatchObject({ behavior: "allow" });
       await expect(
-        opts!.canUseTool!("Bash", { command: "pwd" }, { signal: new AbortController().signal, toolUseID: "tool-option-answer-3" }),
+        opts!.canUseTool!("Bash", { command: "echo still asking" }, { signal: new AbortController().signal, toolUseID: "tool-option-answer-3" }),
       ).resolves.toMatchObject({ behavior: "allow" });
       expect(raisedCards()).toHaveLength(3);
     });

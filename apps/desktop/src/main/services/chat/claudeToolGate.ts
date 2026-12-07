@@ -14,11 +14,9 @@ import { shellCommandIsReadOnly, type ReadOnlyShellDialect } from "./readOnlyShe
  * difference between cards a user reads and cards a user learns to click
  * through.
  *
- * `claudeToolNeedsApproval` is the pre-policy heuristic and is deliberately
- * left as it was, substring tests included. It is the thing a structured
- * permission policy REPLACES; a policy session never calls it. Rewriting it
- * here would change behavior for every session that has no policy, which is
- * every ADE chat.
+ * `claudeToolNeedsApproval` is the pre-policy heuristic, substring tests
+ * included for the built-ins. It is the thing a structured permission policy
+ * REPLACES; a policy session never calls it.
  */
 
 /**
@@ -206,21 +204,58 @@ export function claudeToolInputPaths(input: Record<string, unknown>): string[] {
 }
 
 /**
+ * MCP servers DAEX itself registers whose calls never get a Claude tool card,
+ * by exact server name. `daex-cto` is the CTO's in-process operator server
+ * (reply, react, memory), and must also be the host's own (`source: "sdk"`)
+ * when the CLI says where the server came from. `daex-apps` is the connected
+ * apps bridge, which raises its own approval card for each action that
+ * changes something, so a second card here would only ask twice.
+ */
+const DAEX_OWN_CLAUDE_MCP_SERVERS: ReadonlyMap<string, string | null> = new Map([
+  ["daex-cto", "sdk"],
+  ["daex-apps", null],
+]);
+
+/** Where the CLI says an MCP tool came from (`canUseTool`'s `mcpServer`). */
+export type ClaudeMcpServerInfo = { name: string; source: string } | null | undefined;
+
+/**
+ * The MCP server a Claude tool call belongs to, or null for any other tool.
+ * Read from the CLI's own `mcpServer` when it sends one; otherwise from the
+ * `mcp__<server>__<tool>` name.
+ */
+export function claudeMcpServerOfTool(toolName: string, mcpServer?: ClaudeMcpServerInfo): string | null {
+  const fromCli = mcpServer?.name?.trim();
+  if (fromCli) return fromCli;
+  const match = /^mcp__(.+?)__./.exec(toolName.trim());
+  return match ? match[1]! : null;
+}
+
+function isDaexOwnClaudeMcpServer(server: string, mcpServer: ClaudeMcpServerInfo): boolean {
+  if (!DAEX_OWN_CLAUDE_MCP_SERVERS.has(server)) return false;
+  const requiredSource = DAEX_OWN_CLAUDE_MCP_SERVERS.get(server);
+  return !requiredSource || !mcpServer?.source || mcpServer.source === requiredSource;
+}
+
+/**
  * ADE's own pre-policy prompting heuristic.
  *
- * Substring tests on a normalized name, which is exactly as coarse as it looks:
- * it prompts for a read-only `list_agents` because the name contains "agent",
- * and stays silent for a destructive `delete_project` because it does not.
- * That imprecision is the reason structured permission policies exist.
+ * Substring tests on a normalized name for the built-ins, which is exactly as
+ * coarse as it looks: it prompts for a read-only `list_agents` because the
+ * name contains "agent". That imprecision is the reason structured permission
+ * policies exist. A session WITH a policy never reaches it — `canUseTool`
+ * answers from the policy instead.
  *
- * It is kept verbatim because it is the behavior of every chat that supplies no
- * policy, which is every ADE chat outside the SDK surface. A session WITH a
- * policy never reaches it — `canUseTool` answers from the policy instead.
+ * Two cases are not guessed from a name. An MCP tool always asks in default and
+ * acceptEdits, as the Claude CLI does (the user's own allow rules answer before
+ * `canUseTool` is ever called), except DAEX's own servers above. Both shells,
+ * `Bash` and `PowerShell`, ask in both modes.
  */
 export function claudeToolNeedsApproval(
   toolName: string,
   _input: Record<string, unknown>,
   permissionMode: string,
+  mcpServer?: ClaudeMcpServerInfo,
 ): boolean {
   const normalized = normalizeToolNameForApproval(toolName);
   // bypassPermissions → never prompt
@@ -229,13 +264,16 @@ export function claudeToolNeedsApproval(
   if (permissionMode === "plan") return false;
   // Read-only tools never need approval
   if (CLAUDE_READ_ONLY_TOOLS.has(normalized)) return false;
-  // acceptEdits → only prompt for Bash
+  const server = claudeMcpServerOfTool(toolName, mcpServer);
+  if (server !== null) return !isDaexOwnClaudeMcpServer(server, mcpServer);
+  // acceptEdits → only prompt for the shells
   if (permissionMode === "acceptEdits") {
-    return normalized.includes("bash");
+    return normalized.includes("bash") || claudeShellDialect(toolName) !== null;
   }
-  // default → prompt for mutating tools (Bash, Write, Edit, NotebookEdit, Agent, etc.)
+  // default → prompt for mutating tools (Bash, PowerShell, Write, Edit, NotebookEdit, Agent, etc.)
   if (normalized.includes("bash") || normalized.includes("write") || normalized.includes("edit")
-    || normalized.includes("agent") || normalized.includes("notebookedit")) {
+    || normalized.includes("agent") || normalized.includes("notebookedit")
+    || claudeShellDialect(toolName) !== null) {
     return true;
   }
   return false;

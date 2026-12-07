@@ -8,6 +8,7 @@ import {
   cursorProjectSlugForPath,
   CURSOR_SDK_ONESHOT_POLICY,
   denyCursorHook,
+  cursorSdkSessionApprovalKey,
   evaluateCursorSdkHook,
   resolveCursorSdkPolicy,
   summarizeCursorHook,
@@ -95,6 +96,18 @@ describe("Cursor SDK policy", () => {
     });
     expect(local.tools).toEqual(READONLY_TOOLS);
     expect(local.disallowedTools).toEqual(["shell", "edit", "task"]);
+  });
+
+  // "Allow for this chat" on one command must not let a different command run
+  // without a card; any other tool is allowed as a whole.
+  it("answers a session allow for a shell only for the exact command", () => {
+    const grant = (toolName: string, toolInput: unknown) =>
+      new Set([cursorSdkSessionApprovalKey(summarizeCursorHook({ toolName, toolInput }, LANE))!]);
+    const allowedNpmTest = { sessionAllowedTools: grant("shell", { command: "npm test" }) };
+    expect(decide("agent", "shell", { command: "npm test" }, allowedNpmTest).decision).toBe("allow");
+    expect(decide("agent", "shell", { command: "rm -rf build" }, allowedNpmTest).decision).toBe("ask");
+    const allowedWrite = { sessionAllowedTools: grant("write", { path: "src/a.ts" }) };
+    expect(decide("agent", "write", { path: "src/b.ts" }, allowedWrite).decision).toBe("allow");
   });
 
   it("formats hook decisions for Cursor hooks", () => {
