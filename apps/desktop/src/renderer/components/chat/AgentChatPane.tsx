@@ -21441,8 +21441,14 @@ export function AgentChatPane({
     if (!selectedSessionId) return false;
     // A card names itself, so a click lands on that card even when another
     // took focus while the click was on its way (several cards at once).
+    // The card names itself by its request's id; the open list is keyed by
+    // the event's, and the two can differ, so either one finds it.
     const target = targetItemId
-      ? selectedPendingInputs.find((entry) => entry.itemId === targetItemId) ?? null
+      ? selectedPendingInputs.find((entry) => (
+        entry.itemId === targetItemId
+        || entry.request.itemId === targetItemId
+        || entry.request.requestId === targetItemId
+      )) ?? null
       : pendingInput;
     if (!target) return false;
     // An answer typed in the composer may still hold an uploading image's

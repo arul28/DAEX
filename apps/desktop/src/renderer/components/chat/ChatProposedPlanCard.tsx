@@ -24,8 +24,9 @@ interface ChatProposedPlanCardProps {
   description: string | null;
   question: string | null;
   disabled: boolean;
-  onApprove: () => void;
-  onReject: () => void;
+  /** Resolves false when the answer did not go out: the buttons come back. */
+  onApprove: () => void | Promise<boolean | void>;
+  onReject: () => void | Promise<boolean | void>;
   onCancel?: () => void;
   onImplementInNewChat?: () => void;
   planHandoffResponding?: boolean;
@@ -69,10 +70,11 @@ const ChatProposedPlanCard = React.memo(function ChatProposedPlanCard({
   const busyId = planHandoffResponding ? "new_chat" : clicked;
   const locked = disabled || busyId != null;
 
-  const run = (id: PlanActionId, action: (() => void) | undefined) => {
+  const run = (id: PlanActionId, action: (() => void | Promise<boolean | void>) | undefined) => {
     if (locked || !action) return;
     setClicked(id);
-    action();
+    const release = () => setClicked((current) => (current === id ? null : current));
+    void Promise.resolve(action()).then((sent) => { if (sent === false) release(); }, release);
   };
   const keepPlanning = () => run("decline", onReject);
 

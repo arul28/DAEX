@@ -694,6 +694,16 @@ struct WorkAgentCardStrip: View {
     ADEColor.readableAccentFill(accent, dark: colorScheme == .dark)
   }
   private var locked: Bool { busy || tapped != nil }
+  /// The subagent and the MCP server, once each: a subagent named like its
+  /// server would otherwise give `ForEach` two rows with one identity.
+  private var viaNames: [String] {
+    var names: [String] = []
+    for name in [subagentName, card.serverName] {
+      guard let name, !name.isEmpty, !names.contains(name) else { continue }
+      names.append(name)
+    }
+    return names
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 9) {
@@ -758,7 +768,7 @@ struct WorkAgentCardStrip: View {
           Text(workChatSurfaceProviderName(fallbackProvider))
             .font(.caption2)
             .foregroundStyle(ADEColor.textSecondary)
-          ForEach([subagentName, card.serverName].compactMap { $0?.isEmpty == false ? $0 : nil }, id: \.self) { server in
+          ForEach(viaNames, id: \.self) { server in
             Text(server)
               .font(.caption2.monospaced())
               .foregroundStyle(ADEColor.textSecondary)

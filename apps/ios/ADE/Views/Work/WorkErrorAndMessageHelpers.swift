@@ -2202,8 +2202,15 @@ func pendingWorkQuestionFromApproval(
     let rawQuestions = request["questions"] as? [[String: Any]] ?? []
     // An approval that carries its agent card (any provider's, Claude's
     // Allow / Allow for this chat / Deny included) draws on the agent card
-    // frame, not as a question; the host reads the decision itself.
+    // frame, not as a question; the host reads the decision itself. The
+    // exception is an ask with a choice the strip cannot send as a decision:
+    // Copilot's whole-site allow (`approve-parent-domain`), which stays a
+    // question so its option can still be picked.
+    let offersSiteAllow = rawQuestions.contains { question in
+      (question["options"] as? [[String: Any]])?.contains { optionalString($0["value"]) == "approve-parent-domain" } == true
+    }
     if kind == "approval" || kind == "permissions" || kind == "permission",
+       !offersSiteAllow,
        workReadApproveAgentCard(detail: detail) != nil {
       return nil
     }

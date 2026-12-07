@@ -49,7 +49,7 @@ export function AgentCardComposer({
   responding: boolean;
   error: string | null;
   /** `answers` carries a provider option the card picked (Copilot's whole-site allow). */
-  onAnswer: (decision: AgentChatApprovalDecision, answers?: Record<string, string[]>) => void;
+  onAnswer: (decision: AgentChatApprovalDecision, answers?: Record<string, string[]>) => void | Promise<boolean>;
 }) {
   const itemId = request.itemId ?? request.requestId;
   const [clicked, setClicked] = useState<string | null>(null);
@@ -69,7 +69,11 @@ export function AgentCardComposer({
   const answer = useCallback((id: string, decision: AgentChatApprovalDecision, answers?: Record<string, string[]>) => {
     if (busyId) return;
     setClicked(id);
-    onAnswer(decision, answers);
+    // An answer that did not go out (the card closed, or it failed without a
+    // reason to show) gives the buttons back instead of spinning for ever.
+    void Promise.resolve(onAnswer(decision, answers)).then((sent) => {
+      if (sent === false) setClicked((current) => (current === id ? null : current));
+    }, () => setClicked((current) => (current === id ? null : current)));
   }, [busyId, onAnswer]);
   const decline = useCallback(() => answer("decline", "decline"), [answer]);
 
@@ -210,15 +214,17 @@ export function AgentCardComposer({
  */
 function ApproveSubject({ request, card }: { request: PendingInputRequest; card: AgentCardV1 }) {
   const subject = card.body.kind === "approve" ? card.body.subject : null;
-  const rawProse = request.description ?? request.questions[0]?.question ?? null;
-  const prose = approvalDescriptionText(card.detail ?? rawProse);
+  const rawProse = card.detail ?? request.description ?? request.questions[0]?.question ?? null;
+  const prose = approvalDescriptionText(rawProse);
   const showProse = Boolean(prose && prose.trim() !== card.headline.trim());
   // The request's own arguments first: they keep every character as sent
   // (the descriptor's copy is trimmed); the descriptor covers a provider
   // that put the subject elsewhere.
   const detail = approvalRequestDetail(request)
     ?? (subject?.verbatim ? { text: redactCommandLine(subject.verbatim), kind: "command" as const } : null);
-  const showDetail = detail != null && !approvalDetailIsRedundant(detail, showProse ? rawProse : card.headline);
+  // Skipped only when the prose on this card spells it out in full; the
+  // headline is one cut-off line, so it never counts.
+  const showDetail = detail != null && !(showProse && approvalDetailIsRedundant(detail, rawProse));
   return (
     <>
       {showProse && prose ? (
