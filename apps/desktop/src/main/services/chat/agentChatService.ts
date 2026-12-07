@@ -4908,7 +4908,7 @@ type ShownTurnBeforeRuntime = {
   turnId: string;
   /** A Stop (or a delete) ended the turn during the start. */
   stopped: boolean;
-  /** Resolves once the start settles or a Stop ends the turn. */
+  /** Resolves once the start settles (`settleTurnShownBeforeRuntime`), stopped or not. */
   settled: Promise<void>;
   release: () => void;
 };
@@ -5399,7 +5399,7 @@ function validateSessionReadyForTurn(managed: ManagedChatSession): { ready: true
   const rt = managed.runtime;
   if (
     (rt.kind === "opencode" || rt.kind === "claude" || rt.kind === "cursor" || rt.kind === "droid" || rt.kind === "copilot"
-      || rt.kind === "pi" || rt.kind === "acp")
+      || rt.kind === "pi" || rt.kind === "acp" || rt.kind === "muse")
     && rt.busy
   ) {
     return { ready: false, reason: TURN_ALREADY_ACTIVE_REASON };
@@ -17108,7 +17108,7 @@ export function createAgentChatService(args: {
   /**
    * Turns shown before their provider process was ready (`showTurnBeforeRuntime`),
    * by session id: the turn id, whether a Stop ended it during the start, and
-   * `settled`, which resolves once the start settles or a Stop ends the turn
+   * `settled`, which resolves once the start settles
    * (`waitForTurnShownBeforeRuntime`).
    */
   const turnsShownBeforeRuntime = new Map<string, ShownTurnBeforeRuntime>();
@@ -26912,12 +26912,14 @@ export function createAgentChatService(args: {
    * lost (Muse, Pi). Once the start settles, the shown turn holds the runtime
    * and the message takes the provider's own steer path; a start that failed
    * or was stopped leaves the chat idle, and the message runs as its own turn.
-   * Holds nothing the start needs.
+   * A stopped start is waited out too: until it finishes cancelling, a new
+   * start would meet its cancel (Pi's setup interrupt). Holds nothing the
+   * start needs; only the settle, which removes the entry, releases it.
    */
   const waitForTurnShownBeforeRuntime = async (sessionId: string): Promise<void> => {
     for (
       let entry = turnsShownBeforeRuntime.get(sessionId);
-      entry && !entry.stopped;
+      entry;
       entry = turnsShownBeforeRuntime.get(sessionId)
     ) {
       logger.info("agent_chat.send_waits_for_turn_start", { sessionId, turnId: entry.turnId });
@@ -26933,7 +26935,6 @@ export function createAgentChatService(args: {
     const entry = turnsShownBeforeRuntime.get(managed.session.id);
     if (!entry || entry.stopped) return;
     entry.stopped = true;
-    entry.release();
     // A stopped turn starts no hidden review: drop its correction before the
     // idle mark, which is where the review is scheduled.
     if (managed.ctoTurn) managed.ctoTurn.correction = null;
@@ -45837,7 +45838,12 @@ export function createAgentChatService(args: {
         }
       }
     } catch (error) {
-      if (shownEarly && settleTurnShownBeforeRuntime(managed, setupTurnId)) return;
+      if (shownEarly && settleTurnShownBeforeRuntime(managed, setupTurnId)) {
+        // The Stop's setup interrupt belonged to this start: one it failed
+        // before reading must not cancel the next send's start.
+        piRuntimeSetupInterruptRequested.delete(managed);
+        return;
+      }
       // Refused behind another turn, with no row of its own: the send fails
       // back to its sender. A failed status or `done` here would read as the
       // running turn ending, and drop its Stop.
@@ -90134,10 +90140,7 @@ export function createAgentChatService(args: {
     // that start's settle to remove. Removing it here would turn the Stop into
     // a send when the start resolves.
     const shownBeforeDelete = turnsShownBeforeRuntime.get(trimmedSessionId);
-    if (shownBeforeDelete) {
-      shownBeforeDelete.stopped = true;
-      shownBeforeDelete.release();
-    }
+    if (shownBeforeDelete) shownBeforeDelete.stopped = true;
     const deletedManaged = managedSessions.get(trimmedSessionId);
     if (deletedManaged) settlePendingClaudeKeychainRetry(deletedManaged, { silent: true });
     automaticContinuityRecoveryAt.delete(trimmedSessionId);
