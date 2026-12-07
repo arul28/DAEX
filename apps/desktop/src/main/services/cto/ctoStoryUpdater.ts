@@ -6,9 +6,9 @@
  * messages outside the tail, each with one call to the helper model, and only
  * ever moves the story's cursor forward. An unusable answer (a refusal, an
  * echoed prompt, a fragment) is asked for once more; a failed call or a
- * second unusable answer keeps the story as it was and waits before trying again (a fresh thread, `force`,
- * still tries now). The story file is re-read before each write: a move that
- * replaced it meanwhile wins.
+ * second unusable answer keeps the story as it was and waits before trying
+ * again (a fresh thread, `force`, still tries now). The story file is
+ * re-read before each write: a move that replaced it meanwhile wins.
  *
  * `agentChatService` owns the chat: it hands each run a `CtoStorySession`
  * that reads the transcript, picks the helper model and runs the prompt on

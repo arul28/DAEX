@@ -2364,7 +2364,13 @@ export function createPrService({
     };
   };
 
-  const resolveUnmappedWatchTarget = async (target: string): Promise<PrSummary | null> => {
+  /**
+   * The coordinates of a PR of this project's repository that no live row
+   * here owns, named by a `gh:` id, a URL or a number. Null when the target is
+   * none of these, a row answers for it, or this project has no GitHub
+   * repository. Reads no PR, so stopping a watch never waits on GitHub.
+   */
+  const unmappedWatchCoords = async (target: string): Promise<PrGithubCoords | null> => {
     // Any repository the GitHub credential can read is out of bounds: a watch
     // hands the PR's comments to the chat, so only this project's PRs qualify,
     // whichever form (`gh:` id, URL, number) names them.
@@ -2379,13 +2385,23 @@ export function createPrService({
         return null;
       }
     }
-    const projectRepo = canonicalRepoFor(await githubService.getRepoOrThrow());
+    let projectRepo: GitHubRepoRef;
+    try {
+      projectRepo = canonicalRepoFor(await githubService.getRepoOrThrow());
+    } catch (error) {
+      logger.debug("prs.watch_project_repo_unavailable", { target, error: getErrorMessage(error) });
+      return null;
+    }
     if (named.owner && named.repo && repoRefKey(canonicalRepoFor({ owner: named.owner, name: named.repo })) !== repoRefKey(projectRepo)) {
       throw new Error(`PR ${target} is not on this project's repository (${projectRepo.owner}/${projectRepo.name}).`);
     }
     const coords: PrGithubCoords = { repoOwner: projectRepo.owner, repoName: projectRepo.name, githubPrNumber: named.number };
     // A row (its lane is here) answers through the row, never twice.
-    if (getLiveRowForRepoPr(coords.repoOwner, coords.repoName, coords.githubPrNumber)) return null;
+    return getLiveRowForRepoPr(coords.repoOwner, coords.repoName, coords.githubPrNumber) ? null : coords;
+  };
+
+  /** The PR at `coords` read from GitHub; null when GitHub has no such PR. */
+  const readUnmappedWatchPr = async (coords: PrGithubCoords): Promise<PrSummary | null> => {
     try {
       return await readUnmappedPrSummary(syntheticGithubPrId(coords));
     } catch (error) {
@@ -12151,13 +12167,16 @@ export function createPrService({
         if (!pr) ambiguity = error;
       }
       if (!pr && ambiguity) throw ambiguity;
-      const unmapped = !pr && target && sessionId ? await resolveUnmappedWatchTarget(target) : null;
-      if ((!pr && !unmapped) || !sessionId) {
+      // No row here: an open PR of this project's repository is watched by its
+      // `gh:` id. Stopping needs only the id; arming reads the PR first.
+      const unmappedCoords = !pr && target && sessionId ? await unmappedWatchCoords(target) : null;
+      const unmapped = unmappedCoords && mode !== null ? await readUnmappedWatchPr(unmappedCoords) : null;
+      if ((!pr && !unmappedCoords) || (!pr && mode !== null && !unmapped) || !sessionId) {
         if (mode === null) return null;
         throw new Error(`No pull request "${target}" is open on this project's repository. Use a DAEX PR id, a PR number, or a PR URL.`);
       }
-      const prId = pr ? pr.id : unmapped!.id;
-      const githubPrNumber = pr ? pr.github_pr_number : unmapped!.githubPrNumber;
+      const prId = pr ? pr.id : syntheticGithubPrId(unmappedCoords!);
+      const githubPrNumber = pr ? pr.github_pr_number : unmappedCoords!.githubPrNumber;
       let record: PrChatWatchRecord | null;
       if (mode === null) {
         const existing = chatWatchStore.getForPair(prId, canonicalSessionId);

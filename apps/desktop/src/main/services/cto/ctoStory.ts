@@ -465,6 +465,12 @@ const PROMPT_ECHO = /<\/?(?:previous_story|new_messages|story_so_far|conversatio
 const REFUSAL_OPENING = /^\s*(?:i(?:'|’)?m sorry|i am sorry|sorry\b|i (?:can(?:'|’)?t|cannot|won(?:'|’)?t|will not|am unable|am not able|must decline)|i(?:'|’)?m (?:unable|not able)|unfortunately\b|as an ai\b)/i;
 /** A lead-in that talks about a blocked or withheld answer. */
 const REFUSAL_NOTE = /\bsafety (?:classifier|filter|system|policy)\b|\b(?:can(?:'|’)?t|cannot|won(?:'|’)?t) (?:reproduce|help|comply|provide|summari[sz]e)\b/i;
+/**
+ * A story line that is a refusal, not news: an apology, or "I can't" with what
+ * a refusal withholds. Narrower than `REFUSAL_OPENING`, so a story line such
+ * as "Unfortunately CI is still red" stays.
+ */
+const REFUSAL_LINE = /^\s*(?:i(?:'|’)?m sorry|i am sorry|as an ai\b|i (?:can(?:'|’)?t|cannot|won(?:'|’)?t) (?:reproduce|help|comply|provide|summari[sz]e)\b)/i;
 /** The longest lead-in ("Here is the updated story:") dropped in front of the first heading. */
 const STORY_PREAMBLE_MAX_CHARS = 160;
 
@@ -488,7 +494,7 @@ export function acceptCtoStoryAnswer(answer: string | null, previousSummary: str
   if (PROMPT_ECHO.test(story)) return null;
   // A refusal tucked under a heading ("## Where things stand\nI can't help with that.").
   const firstBodyLine = story.split("\n").slice(1).find((line) => line.trim().length > 0) ?? "";
-  if (REFUSAL_OPENING.test(firstBodyLine)) return null;
+  if (REFUSAL_LINE.test(firstBodyLine)) return null;
   if (story.length < 40) return null;
   const previous = previousSummary?.trim().length ?? 0;
   if (previous > 0 && story.length < previous * 0.35) return null;

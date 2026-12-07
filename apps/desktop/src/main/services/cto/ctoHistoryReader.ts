@@ -254,7 +254,6 @@ export function createCtoHistoryReader({ listCtoSessions, resolveTranscriptPath 
       if (!cursor || startIndex < 0) return { entries: [], nextBefore: null };
       bound = cursor.offset;
     }
-    const strip = ctoHistoryEntryOf;
     const countBefore = (rows: CtoHistoryRow[], limitOffset: number): number => {
       let count = 0;
       while (count < rows.length && rows[count]!.offset < limitOffset) count += 1;
@@ -277,20 +276,20 @@ export function createCtoHistoryReader({ listCtoSessions, resolveTranscriptPath 
         out.push(...state.rows.slice(available - take, available).reverse());
         if (out.length >= limit) {
           const more = available > take || state.start > 0 || index < sessions.length - 1;
-          return { entries: out.map(strip), nextBefore: more ? ctoHistoryCursor(session.sessionId, out[out.length - 1]!.offset) : null };
+          return { entries: out.map(ctoHistoryEntryOf), nextBefore: more ? ctoHistoryCursor(session.sessionId, out[out.length - 1]!.offset) : null };
         }
         if (state.start > 0) {
           // Out of budget before this session's head: go on from here next call.
           const oldest = out[out.length - 1];
           return {
-            entries: out.map(strip),
+            entries: out.map(ctoHistoryEntryOf),
             nextBefore: oldest && oldest.sessionId === session.sessionId
               ? ctoHistoryCursor(session.sessionId, oldest.offset)
               : ctoHistoryCursor(session.sessionId, state.start),
           };
         }
       }
-      return { entries: out.map(strip), nextBefore: null };
+      return { entries: out.map(ctoHistoryEntryOf), nextBefore: null };
     }
 
     const out: CtoHistoryEntry[] = [];
@@ -322,7 +321,7 @@ export function createCtoHistoryReader({ listCtoSessions, resolveTranscriptPath 
             const key = ctoHistoryCursor(session.sessionId, neighbour.offset);
             if (shown.has(key)) continue;
             shown.add(key);
-            out.push({ ...strip(neighbour), match: near === at });
+            out.push({ ...ctoHistoryEntryOf(neighbour), match: near === at });
           }
         }
         at -= 1;

@@ -880,6 +880,15 @@ function cloudChatAccessFields(provider: string, permissionMode: string): Record
   return level ? { permissionMode, ...permissionFieldsForLevel(provider, level) } : { permissionMode };
 }
 
+/**
+ * A first transcript page with no entries and nothing older: the chat has no
+ * paged transcript yet, and the plain read answers from what it keeps in
+ * memory. An empty page with a cursor is a run of tool calls; it pages on.
+ */
+function isEmptyLastTranscriptPage(page: { entries?: unknown; nextCursor?: unknown } | null): boolean {
+  return (!Array.isArray(page?.entries) || page.entries.length === 0) && typeof page?.nextCursor !== "number";
+}
+
 export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorToolMap {
   const tools: CtoOperatorToolMap = {};
 
@@ -1792,18 +1801,20 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         const target = await remoteMachineForChat(sessionId, machine, project);
         if (target) {
           const asRecord = (raw: unknown) => raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
-          let raw: unknown;
-          let paged = true;
+          let raw: unknown = null;
+          let paged = false;
           try {
             raw = await runRemote(target, {
               domain: "chat",
               action: "readTranscriptPage",
               args: { sessionId, limit, maxChars, ...(before !== undefined ? { beforeOffset: before } : {}) },
             });
+            paged = before !== undefined || !isEmptyLastTranscriptPage(asRecord(raw));
           } catch (error) {
             // A CLI terminal or an older runtime has no paged read: the newest turns still answer the first page.
             if (before !== undefined) throw error;
-            paged = false;
+          }
+          if (!paged) {
             raw = await runRemote(target, { domain: "chat", action: "readTranscript", args: { sessionId, limit, maxChars } });
           }
           const record = asRecord(raw);
@@ -1828,7 +1839,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
               maxChars,
               ...(before !== undefined ? { beforeOffset: before } : {}),
             });
-            if (page.entries.length > 0 || before !== undefined) {
+            if (before !== undefined || !isEmptyLastTranscriptPage(page)) {
               const { nextCursor, ...rest } = page;
               return { success: true, ...rest, count: page.entries.length, nextBefore: nextCursor };
             }
