@@ -149,23 +149,31 @@ function Invoke-CliOk([string[]]$Arguments, [int]$TimeoutSeconds = 120) {
   return $result
 }
 
-# The app's own processes: the installed exe, not the brain (`ADE.exe
-# ...\cli.cjs serve`) and not a process the brain started.
-function Get-AppMainProcesses {
+# The app's own processes (the Electron main process and its helpers): the
+# installed exe, not the brain (`ADE.exe ...\cli.cjs serve`) and not a process
+# the brain started. -MainOnly leaves out the helpers.
+function Get-AppProcesses([switch]$MainOnly) {
   $imageProcesses = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { Test-IsInstalledAppProcess $_ $normalizedAppExe })
+  $brainPids = @($imageProcesses | Where-Object { [string]$_.CommandLine -match 'cli\.cjs' } | ForEach-Object { [int]$_.ProcessId })
   $imagePids = @($imageProcesses | ForEach-Object { [int]$_.ProcessId })
   return @($imageProcesses | Where-Object {
     $commandLine = [string]$_.CommandLine
-    $commandLine -notmatch 'cli\.cjs' -and $commandLine -notmatch '--type=' -and $imagePids -notcontains [int]$_.ParentProcessId
+    $parent = [int]$_.ParentProcessId
+    $isApp = $commandLine -notmatch 'cli\.cjs' -and $brainPids -notcontains $parent
+    $isMain = $commandLine -notmatch '--type=' -and $imagePids -notcontains $parent
+    $isApp -and (-not $MainOnly -or $isMain)
   })
 }
 
-# Stands in for the app quitting after it started the installer. The brain
-# lives under a supervisor that WMI created, outside the app's process tree,
-# so /T on the app stops only the app and its own children. -BestEffort is for
-# cleanup: it throws without an annotation on a run that may have passed.
+function Get-AppMainProcesses { return @(Get-AppProcesses -MainOnly) }
+
+# Stands in for the app quitting after it started the installer. It stops each
+# app process by its own pid, never with `taskkill /T`: /T follows parent pids,
+# and Windows reuses a pid, so a supervisor whose parent pid the app now holds
+# would go too. -BestEffort is for cleanup: it throws without an annotation on
+# a run that may have passed.
 function Stop-App([switch]$BestEffort) {
-  foreach ($main in @(Get-AppMainProcesses)) { [void](Invoke-TaskKill ([string]$main.ProcessId)) }
+  foreach ($process in @(Get-AppProcesses)) { Stop-Process -Id ([int]$process.ProcessId) -Force -ErrorAction SilentlyContinue }
   $deadline = [DateTime]::UtcNow.AddSeconds(20)
   while ([DateTime]::UtcNow -lt $deadline) {
     if (@(Get-AppMainProcesses).Count -eq 0) { return }
@@ -234,7 +242,7 @@ function Get-BrainProcesses {
 # The check the app runs before it starts the installer. A refusal, or a check
 # slower than the app's budget, is a refused update: the app keeps the old
 # version and says it could not update.
-function Invoke-PreUpdateCheck([string]$FromVersion, [string]$Phase) {
+function Invoke-PreUpdateCheck([string]$FromVersion, [string]$Phase, [int]$SupervisorsBeforeClose) {
   $brainPid = [int](Wait-Brain $FromVersion 0 "${Phase}, before the update").pid
   # The app may restart the service when it opens, so wait for it to settle.
   $deadline = [DateTime]::UtcNow.AddSeconds(60)
@@ -245,7 +253,7 @@ function Invoke-PreUpdateCheck([string]$FromVersion, [string]$Phase) {
     if ([DateTime]::UtcNow -gt $deadline) {
       $shells = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue | ForEach-Object { "$($_.ProcessId): $($_.CommandLine)" })
       $runValues = if (Test-Path -LiteralPath $windowsRunKey) { $key = Get-Item -LiteralPath $windowsRunKey; @($key.GetValueNames() | ForEach-Object { "$_ = $($key.GetValue($_))" }) } else { @() }
-      Fail "${Phase}: brain $brainPid answered, but it did not run as the background service within 60 s (supervisors $($supervisorPids.Count), startup entries $($entries.Count)), so the update path cannot be tested.`nPowerShell processes:`n$($shells -join "`n")`nRun values:`n$($runValues -join "`n")"
+      Fail "${Phase}: brain $brainPid answered, but it did not run as the background service within 60 s (supervisors $($supervisorPids.Count), $SupervisorsBeforeClose before the app closed; startup entries $($entries.Count)), so the update path cannot be tested.`nPowerShell processes:`n$($shells -join "`n")`nRun values:`n$($runValues -join "`n")"
     }
     Start-Sleep -Seconds 1
   }
@@ -381,8 +389,9 @@ try {
   foreach ($update in $updates) {
     $updateName = $update.Name
     $phaseTimer = [Diagnostics.Stopwatch]::StartNew()
+    $supervisorsBeforeClose = @(Get-ChannelSupervisors).Count
     Stop-App
-    $oldBrainPid = Invoke-PreUpdateCheck $update.From $updateName
+    $oldBrainPid = Invoke-PreUpdateCheck $update.From $updateName $supervisorsBeforeClose
     Invoke-Installer $newInstaller @("--updated", "/S", "--force-run") "${updateName}: the update installer"
     Write-Step "${updateName}: the installer finished."
     Wait-AppRunning $updateName
