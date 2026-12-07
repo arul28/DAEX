@@ -59424,6 +59424,7 @@ export function createAgentChatService(args: {
               type: "subagent_result",
               taskId: `chat:${childSessionId}`,
               agentId: childSessionId,
+              ...(childTurnId ? { childTurnId } : {}),
               provider: delivery.childProvider,
               agentType: delivery.childProvider,
               parentToolUseId: null,

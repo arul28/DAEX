@@ -308,13 +308,36 @@ function isUnhappySpawnWakeDivider(row: ChatTranscriptRenderEnvelope): row is Sp
   return isSpawnWakeDividerRow(row) && (row.event.status === "failed" || row.event.status === "stopped");
 }
 
+function firstNonEmptyLine(text: string | null | undefined): string {
+  return (text?.trim().split(/\r?\n/, 1)[0] ?? "").trim();
+}
+
+function cardCoversWakeDivider(
+  card: SubagentResultCardRenderEvent,
+  divider: SpawnWakeDividerRenderEvent,
+): boolean {
+  if (card.status !== divider.status) return false;
+  const cardTurnId = card.childTurnId?.trim() || null;
+  const dividerTurnId = divider.childTurnId?.trim() || null;
+  if (cardTurnId || dividerTurnId) {
+    // Only prove equivalence when both sides name the same child turn; if one
+    // side lacks a turn id (mixed/older data), match the first line too.
+    if (cardTurnId && dividerTurnId) return cardTurnId === dividerTurnId;
+  }
+  const cardLine = firstNonEmptyLine(card.error || card.summaryPreview);
+  const dividerLine = firstNonEmptyLine(divider.summary);
+  return !cardLine || !dividerLine || cardLine === dividerLine;
+}
+
 /**
  * Drop a failed or stopped child's wake divider when that child's own settled
  * card (failed or stopped too) sits in the same burst — no reader message or
- * agent prose between them. The card already says the child failed; the
- * divider repeated it, so a fan-out that failed showed every agent twice and
- * split the card grid. A divider with no card beside it (an older page, a
- * direct wake) keeps its row. Returns `rows` itself when nothing drops.
+ * agent prose between them — and represents the same child turn. The card
+ * already says the child failed; the divider repeated it, so a fan-out that
+ * failed showed every agent twice and split the card grid. A divider with no
+ * matching card beside it (an older page, a direct wake, or an earlier failed
+ * turn replaced by a newer turn on the card) keeps its row. Returns `rows`
+ * itself when nothing drops.
  */
 export function dropRedundantSpawnWakeDividers(rows: ChatTranscriptRenderEnvelope[]): ChatTranscriptRenderEnvelope[] {
   if (!rows.some(isUnhappySpawnWakeDivider)) return rows;
@@ -322,18 +345,23 @@ export function dropRedundantSpawnWakeDividers(rows: ChatTranscriptRenderEnvelop
   let start = 0;
   for (let end = 0; end <= rows.length; end += 1) {
     if (end < rows.length && !isSpawnWakeBurstBoundary(rows[end]!)) continue;
-    let settledChildren: Set<string> | null = null;
+    let settledCards: Map<string, SubagentResultCardRenderEvent[]> | null = null;
     for (let index = start; index < end; index += 1) {
       const { event } = rows[index]!;
       if (event.type !== "subagent_result_card") continue;
       if (event.status !== "failed" && event.status !== "stopped") continue;
       const childSessionId = event.childSessionId?.trim();
-      if (childSessionId) (settledChildren ??= new Set()).add(childSessionId);
+      if (!childSessionId) continue;
+      const list = (settledCards ??= new Map()).get(childSessionId);
+      if (list) list.push(event);
+      else settledCards.set(childSessionId, [event]);
     }
-    if (settledChildren) {
+    if (settledCards) {
       for (let index = start; index < end; index += 1) {
         const row = rows[index]!;
-        if (isUnhappySpawnWakeDivider(row) && settledChildren.has(row.event.childSessionId)) {
+        if (!isUnhappySpawnWakeDivider(row)) continue;
+        const cards = settledCards.get(row.event.childSessionId);
+        if (cards?.some((card) => cardCoversWakeDivider(card, row.event))) {
           (dropped ??= new Set()).add(row);
         }
       }

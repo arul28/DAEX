@@ -99,9 +99,12 @@ export function resolveSubagentFailureKind(input: SubagentFailureKindInput): str
   if (input.usageLimitTurn || input.usageLimitByText || isUsageLimitFailureText(input.failureMessage)) {
     return "usage_limit";
   }
+  const kind = input.turnErrorKind?.trim() || null;
+  // `turnFailureKind` deliberately refines a plan/credit refusal out of `"auth"`
+  // because signing in again does not fix it. Keep that refinement.
+  if (kind === "plan" || kind === "budget") return kind;
   const category = input.turnErrorCategory?.trim() || null;
   if (category && AUTH_ERROR_CATEGORIES.has(category)) return "auth";
-  const kind = input.turnErrorKind?.trim();
   if (kind) return kind;
   if (category && category !== "unknown") return category;
   return undefined;
@@ -199,7 +202,12 @@ function accountRoom(windows: readonly UsageWindow[], nowMs: number): AccountRoo
   const backAtMs = exhausted.length > 0 && resets.every((ms): ms is number => ms !== null)
     ? Math.max(...resets)
     : null;
-  return { leftPercent: Math.round(leftPercent), exhausted, backAtMs, fullest };
+  return { leftPercent, exhausted, backAtMs, fullest };
+}
+
+function formatLeftPercent(leftPercent: number): string {
+  if (leftPercent > 0 && leftPercent < 1) return "<1%";
+  return `${Math.round(leftPercent)}%`;
 }
 
 function accountName(account: UsageAccount): string {
@@ -280,6 +288,7 @@ export function formatCrossAccountFailureHint(args: CrossAccountFailureHintArgs)
   const localWithRoom: Array<{ account: UsageAccount; room: AccountRoom }> = [];
   const remoteWithRoom: Array<{ account: UsageAccount; room: AccountRoom }> = [];
   let soonest: { account: UsageAccount; atMs: number } | null = null;
+  let otherExhaustedWithoutReset = false;
   let otherAccountsWithReading = 0;
   let otherAccountsUnknown = 0;
   for (const account of accounts) {
@@ -298,8 +307,10 @@ export function formatCrossAccountFailureHint(args: CrossAccountFailureHintArgs)
     otherAccountsWithReading += 1;
     if (room.exhausted.length === 0 && room.leftPercent > 0) {
       (account.notSignedInHere ? remoteWithRoom : localWithRoom).push({ account, room });
-    } else if (room.backAtMs != null && (!soonest || room.backAtMs < soonest.atMs)) {
-      soonest = { account, atMs: room.backAtMs };
+    } else if (room.backAtMs != null) {
+      if (!soonest || room.backAtMs < soonest.atMs) soonest = { account, atMs: room.backAtMs };
+    } else {
+      otherExhaustedWithoutReset = true;
     }
   }
   const byMostRoom = (a: { room: AccountRoom }, b: { room: AccountRoom }) => b.room.leftPercent - a.room.leftPercent;
@@ -308,24 +319,29 @@ export function formatCrossAccountFailureHint(args: CrossAccountFailureHintArgs)
 
   for (const { account, room } of localWithRoom.slice(0, MAX_ALTERNATES_LISTED)) {
     const instance = account.instanceId && account.instanceId !== account.email ? `, account id ${account.instanceId}` : "";
-    lines.push(`Another ${providerName} account (${accountName(account)}, ${room.leftPercent}% left${instance}) is signed in on this computer and has room.`);
+    lines.push(`Another ${providerName} account (${accountName(account)}, ${formatLeftPercent(room.leftPercent)} left${instance}) is signed in on this computer and has room.`);
   }
   for (const { account, room } of remoteWithRoom.slice(0, MAX_ALTERNATES_LISTED)) {
-    lines.push(`Another ${providerName} account (${accountName(account)}, ${room.leftPercent}% left) is signed in on ${machinesOf(account)} — not on this computer.`);
+    lines.push(`Another ${providerName} account (${accountName(account)}, ${formatLeftPercent(room.leftPercent)} left) is signed in on ${machinesOf(account)} — not on this computer.`);
   }
 
   if (usageLimit && localWithRoom.length === 0 && remoteWithRoom.length === 0) {
     if (otherAccountsWithReading > 0 && otherAccountsUnknown === 0) {
-      // Every other account has a reading and none has room: the soonest reset is when a retry can work.
+      // Every other account has a reading and none has room. Only claim a
+      // definite "soonest reset / retrying before then will fail" when every
+      // exhausted account (including the current one) has a known reset.
       const currentBack = currentRoom?.backAtMs ?? null;
+      const allResetsKnown = currentBack !== null && !otherExhaustedWithoutReset;
       let next: { label: string; atMs: number } | null = null;
       if (currentBack !== null && (!soonest || currentBack <= soonest.atMs)) {
         next = { label: current ? accountName(current) : "this account", atMs: currentBack };
       } else if (soonest) {
         next = { label: accountName(soonest.account), atMs: soonest.atMs };
       }
-      if (next) {
+      if (next && allResetsKnown) {
         lines.push(`No other ${providerName} account has room; the soonest reset is ${formatResetAt(next.atMs, nowMs)} (${next.label}). Retrying before then will fail the same way.`);
+      } else if (next) {
+        lines.push(`No other ${providerName} account has room; the earliest known reset is ${formatResetAt(next.atMs, nowMs)} (${next.label}).`);
       } else {
         lines.push(`No other ${providerName} account has room. Retrying now will fail the same way.`);
       }
@@ -342,7 +358,9 @@ export function formatCrossAccountFailureHint(args: CrossAccountFailureHintArgs)
 
 /**
  * The child's own account row: its instance's row, else the row with its
- * instance's email, else the only row signed in here.
+ * instance's email, else (only when no instance id was supplied) the sole
+ * local row. When `currentInstanceId` is set and absent from the snapshot,
+ * return null rather than misattributing the failure to another local account.
  */
 function findCurrentAccount(
   provider: string,
@@ -352,7 +370,9 @@ function findCurrentAccount(
 ): UsageAccount | null {
   if (currentInstanceId) {
     const byInstance = accounts.find((account) => (
-      account.instanceId === currentInstanceId || account.id === `${provider}:${currentInstanceId}`
+      account.instanceId === currentInstanceId
+      || account.id === `${provider}:${currentInstanceId}`
+      || (!account.notSignedInHere && currentInstanceId === provider && !account.instanceId && account.id === provider)
     ));
     if (byInstance) return byInstance;
     const email = instances.find((instance) => instance.id === currentInstanceId)?.account?.email?.trim().toLowerCase();
@@ -360,6 +380,7 @@ function findCurrentAccount(
       const byEmail = accounts.find((account) => !account.notSignedInHere && account.email?.trim().toLowerCase() === email);
       if (byEmail) return byEmail;
     }
+    return null;
   }
   const local = accounts.filter((account) => !account.notSignedInHere);
   return local.length === 1 ? local[0] ?? null : null;

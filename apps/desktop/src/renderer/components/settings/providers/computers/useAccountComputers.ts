@@ -10,7 +10,7 @@
  * unchecking it stops the pass there; the pass itself stays in the account.
  */
 import { useEffect, useRef, useState } from "react";
-import { isClaudePassKey, type ProviderLoginChange, type ProviderLoginSignIn } from "../../../../../shared/types/providerLogins";
+import { isClaudePassAccountId, isClaudePassKey, type ProviderLoginChange, type ProviderLoginSignIn } from "../../../../../shared/types/providerLogins";
 import { DAEX_CLOUD_WHERE_KEY } from "../../../../../shared/whereScope";
 import { isUnsupportedAdeActionError } from "../../../../../shared/codedError";
 import { isProviderInstanceProvider, type ProviderInstance } from "../../../../../shared/types/providerInstances";
@@ -250,7 +250,10 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
     const read = signIns.reads.get(computer.id);
     const reach = signIns.reach(computer.id);
     const instance: ProviderInstance | undefined = read?.state === "ok"
-      ? read.instances?.find((entry) => entry.provider === provider && accountOfInstance(where.accounts, entry, computer.id) === account)
+      ? read.instances?.find((entry) =>
+          entry.provider === provider
+          && !isClaudePassAccountId(entry.id)
+          && accountOfInstance(where.accounts, entry, computer.id) === account)
       : undefined;
     const api = reach ? pinnedProviderInstances(reach.pin) : null;
     if (!instance || !api) throw new Error(`Open ${computerLabel(computer)} to sign out there.`);
@@ -268,10 +271,26 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
       const passOptedIn = claudePassKey && (!computer.machineKey || !passMachines || passMachines.includes(computer.machineKey));
       const bridge = window.ade?.providerLogins;
       if (passOptedIn && bridge?.setOnComputer) {
-        await bridge.setOnComputer(
-          { provider: "claude", key: claudePassKey, on: false, machineKey: null, evenIfInUse: true },
-          reach?.pin ?? null,
-        ).catch(() => undefined);
+        let optOutError: string | null = null;
+        try {
+          const optOut = (await bridge.setOnComputer(
+            { provider: "claude", key: claudePassKey, on: false, machineKey: null, evenIfInUse: true },
+            reach?.pin ?? null,
+          )).change;
+          if (!optOut) {
+            optOutError = `Update ${BRAND.NAME} on ${computerLabel(computer)} to change this.`;
+          } else if (optOut.result === "failed" || optOut.result === "in_use" || optOut.result === "other_account") {
+            optOutError = onComputer(optOut.message, computer);
+          }
+        } catch (error) {
+          optOutError = isUnsupportedAdeActionError(error)
+            ? `Update ${BRAND.NAME} on ${computerLabel(computer)} to change this.`
+            : ipcErrorMessage(error) || "Try again.";
+        }
+        if (optOutError) {
+          await signIns.askAgain([computer.id, ...(here ? [here.id] : [])]).catch(() => undefined);
+          throw new Error(`Signed out on ${computerLabel(computer)}, but couldn't turn off your Claude pass there: ${optOutError}`);
+        }
       }
     }
     return ok;

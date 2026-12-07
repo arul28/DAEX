@@ -5082,18 +5082,23 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     // A named account wins; otherwise a new CLI session starts where a new
     // chat would. A preset or a stored key brings its own sign-in.
     const namedInstanceId = parsed.instanceId?.trim() || null;
-    const pickedInstanceId = provider !== "shell" && !namedInstanceId && !parsed.presetId && !parsed.credentialId
-      ? args.agentChatService?.pickNewCliSessionAccount(provider, trackedPreset?.model || parsed.modelId || parsed.model || null) ?? null
-      : null;
-    const resolvedInstance = provider === "shell"
+    const pickLaunchInstanceId = (): string | null =>
+      namedInstanceId
+        || (provider !== "shell" && !parsed.presetId && !parsed.credentialId
+          ? args.agentChatService?.pickNewCliSessionAccount(provider, trackedPreset?.model || parsed.modelId || parsed.model || null) ?? null
+          : null);
+    let resolvedInstance = provider === "shell"
       ? null
-      : resolveProviderInstanceForLaunch(provider, namedInstanceId || pickedInstanceId);
+      : resolveProviderInstanceForLaunch(provider, pickLaunchInstanceId());
     if (resolvedInstance?.id && resolvedInstance.id !== provider) {
       await awaitCliProviderLogin(provider, {
         event: "sync_remote.start_cli.provider_login",
         logger: args.logger,
         instanceId: resolvedInstance.id,
       });
+      // The gate can remove a local pass once a working native login for the
+      // same email is seen; re-resolve so this launch does not keep its home.
+      resolvedInstance = resolveProviderInstanceForLaunch(provider, pickLaunchInstanceId());
     }
     const userMcp = provider === "shell"
       ? null

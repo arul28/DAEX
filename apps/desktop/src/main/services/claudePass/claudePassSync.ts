@@ -344,8 +344,10 @@ export function createClaudePassSync(deps: ClaudePassSyncDeps) {
     const desired = passes.filter((entry) => {
       if (!optedInKeys.has(entry.key)) return false;
       const email = claudePassVerifiedEmail(entry.pass.account);
+      // Own-computer pass carry requires a verified email so one-card-per-email holds.
+      if (!email) return false;
       // A login made here for the same email wins: one card per email on a computer.
-      if (email && nativeEmails.some((native) => sameClaudeEmail(native, email))) {
+      if (nativeEmails.some((native) => sameClaudeEmail(native, email))) {
         steppedAside.add(entry.key);
         return false;
       }

@@ -558,11 +558,20 @@ export function providerAccounts({
   }
   // Every copy in the account, from a listed computer or not, is one of these accounts.
   for (const signIn of signInsOf(account, provider)) add(heldSignIn(signIn, null), null);
-  // A Claude account with a verified pass can use it on any of the person's computers.
+  // A Claude account with a verified pass can use it on any of the person's
+  // computers — even before any listed computer has a native login for it.
   if (provider === "claude") {
     for (const pass of usableVerifiedClaudePasses(account)) {
-      const known = accounts.get(accountId(accountIdIn(provider, "", { email: pass.email, id: null })));
-      if (known && !known.keys.includes(pass.key)) known.keys.push(pass.key);
+      add({
+        id: accountIdIn(provider, "", { email: pass.email, id: null }),
+        kind: "account",
+        name: pass.email,
+        group: null,
+        keys: [pass.key],
+        how: "Uses your Claude pass",
+        own: false,
+        note: null,
+      }, null);
     }
   }
 

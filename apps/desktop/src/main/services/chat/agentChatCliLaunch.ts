@@ -136,16 +136,21 @@ export async function launchAgentChatCli(
   // A harness preset or a stored key brings its own sign-in, so no account is
   // picked for it.
   const namedInstanceId = typeof arg.instanceId === "string" ? arg.instanceId.trim() : "";
-  const pickedInstanceId = !namedInstanceId && !presetPlan && !arg.credentialId
-    ? deps.pickAccount?.(providerKey, trackedPreset?.model || arg.model || null) ?? null
-    : null;
-  const instance = resolveProviderInstanceForLaunch(providerKey, namedInstanceId || pickedInstanceId);
+  const pickLaunchInstanceId = (): string | null =>
+    namedInstanceId
+      || (!presetPlan && !arg.credentialId
+        ? deps.pickAccount?.(providerKey, trackedPreset?.model || arg.model || null) ?? null
+        : null);
+  let instance = resolveProviderInstanceForLaunch(providerKey, pickLaunchInstanceId());
   if (instance?.id && instance.id !== providerKey && !isAdeCloudComputer()) {
     await awaitCliProviderLogin(providerKey, {
       event: "agentChat.launchCli.provider_login",
       logger: deps.logger,
       instanceId: instance.id,
     });
+    // The gate can remove a local pass once a working native login for the
+    // same email is seen; re-resolve so this launch does not keep its home.
+    instance = resolveProviderInstanceForLaunch(providerKey, pickLaunchInstanceId());
   }
   const presetTarget = arg.presetId
     ? readPresetLaunchTarget(arg.presetId, resolveMachineAdeDir())

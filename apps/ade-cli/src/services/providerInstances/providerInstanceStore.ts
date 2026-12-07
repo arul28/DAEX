@@ -753,7 +753,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     "This account uses your Claude pass. Stop using the pass in Settings › Providers, or add a new account to sign in directly.";
 
   function loginCommandFor(instance: ProviderInstance): ProviderInstanceLoginCommand {
-    if (isClaudePassAccountId(instance.id)) throw new Error(CLAUDE_PASS_ACCOUNT_MANAGED_MESSAGE);
+    if (cloudPassOf(instance.id)) throw new Error(CLAUDE_PASS_ACCOUNT_MANAGED_MESSAGE);
     return {
       command: resolveBinary(instance.provider),
       args: instance.provider === "claude" ? ["auth", "login"] : ["login"],
@@ -770,7 +770,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
   function logoutCommandFor(id: string): { instance: ProviderInstance; command: ProviderInstanceLoginCommand } {
     const instance = get(id);
     if (!instance) throw missingAccountError(String(id ?? "").trim());
-    if (isClaudePassAccountId(instance.id)) throw new Error(CLAUDE_PASS_ACCOUNT_MANAGED_MESSAGE);
+    if (cloudPassOf(instance.id)) throw new Error(CLAUDE_PASS_ACCOUNT_MANAGED_MESSAGE);
     if (instance.isDefault) throw new Error("This account is the default. Make another account the default first.");
     const args = instance.provider === "claude" ? ["auth", "logout"] : ["logout"];
     return { instance, command: { ...loginCommandFor(instance), args } };
@@ -782,9 +782,12 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       ...file.instances.map((instance) => instance.id),
     ]);
     // A removed account's config home stays on disk with its old login and
-    // history, so its id is never handed to a new account.
+    // history, so its id is never handed to a new account. Pass-shaped ids
+    // (`pass-*`) are reserved for managed Claude passes.
     const free = (candidate: string): boolean =>
-      !taken.has(candidate) && !fs.existsSync(path.join(options.adeDir, INSTANCE_HOMES_DIR, provider, candidate));
+      !taken.has(candidate)
+      && !isClaudePassAccountId(candidate)
+      && !fs.existsSync(path.join(options.adeDir, INSTANCE_HOMES_DIR, provider, candidate));
     // No name: the next short id an agent can type (`claude-2`, `claude-3`).
     if (!label) {
       for (let index = 2; index < 1000; index += 1) {
@@ -793,7 +796,10 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       }
       return `${provider}-${randomBytes(8).toString("hex")}`;
     }
-    const base = slugForLabel(label);
+    const rawBase = slugForLabel(label);
+    const base = isClaudePassAccountId(rawBase)
+      ? `${provider}-${rawBase}`.slice(0, 24).replace(/-+$/, "")
+      : rawBase;
     for (let attempt = 0; attempt < 50; attempt += 1) {
       const candidate = attempt === 0 ? base : `${base}-${randomBytes(3).toString("hex")}`;
       // The same rule as an unnamed account: a removed account's home stays on
@@ -928,7 +934,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     if (isDefaultProviderInstanceId(trimmed)) {
       throw new Error("The machine's own provider login cannot be removed; it is where the provider reads its config.");
     }
-    if (isClaudePassAccountId(trimmed)) {
+    if (record.cloudPass) {
       throw new Error(CLAUDE_PASS_ACCOUNT_MANAGED_MESSAGE);
     }
     if (defaultIdFor(record.provider, file) === trimmed) {

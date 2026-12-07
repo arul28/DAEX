@@ -646,7 +646,14 @@ export function ProviderAccountsPanel({
           ))}
         </div>
 
-        {where ? <AccountRows provider={provider} accounts={elsewhereRows} where={where} /> : null}
+        {where ? (
+          <AccountRows
+            provider={provider}
+            accounts={elsewhereRows}
+            where={where}
+            choose={choosing ? { where, onSignIn: signInOn(null) } : null}
+          />
+        ) : null}
       </ProviderPanel>
 
       {/* Outside the panel: a folded panel must still open its own sheet. */}

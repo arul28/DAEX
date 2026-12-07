@@ -27,6 +27,7 @@ import {
   CHAT_STOP_REASON_FOREIGN_BRAIN,
   LEGACY_CHAT_STOP_REASON_BRAIN_RESTARTED,
   LEGACY_CHAT_STOP_REASON_FOREIGN_BRAIN,
+  type OpenProjectBinding,
 } from "../../../shared/types";
 import { formatContextTokens } from "./usage/contextUsageModel";
 import {
@@ -801,9 +802,13 @@ export function stoppedResultOutcome(resultLanded: boolean): string {
 export function SubagentStoppedGroupCard({
   event,
   laneId = null,
+  runtimePin = null,
+  onOpenTranscript,
 }: {
   event: SubagentStoppedGroupEvent;
   laneId?: string | null;
+  runtimePin?: OpenProjectBinding | null;
+  onOpenTranscript?: (agentKey: string) => void;
 }) {
   const count = event.count;
   const failed = event.cause === "failed";
@@ -841,6 +846,11 @@ export function SubagentStoppedGroupCard({
         <ChatCardDetail>
           {event.items.map((item) => {
             const childSessionId = item.childSessionId?.trim() || null;
+            const onOpen = childSessionId
+              ? () => navigateToSpawnedChat(childSessionId, laneId, runtimePin)
+              : onOpenTranscript
+                ? () => onOpenTranscript(item.agentKey)
+                : undefined;
             return (
               <ChatCardDetailRow
                 key={item.agentKey}
@@ -848,7 +858,7 @@ export function SubagentStoppedGroupCard({
                 label={stoppedGroupItemLabel(item)}
                 value={failed ? "failed" : stoppedGroupItemOutcome(item)}
                 title={stoppedGroupItemLabel(item, " — ")}
-                onClick={childSessionId ? () => navigateToSpawnedChat(childSessionId, laneId) : undefined}
+                onClick={onOpen}
               />
             );
           })}

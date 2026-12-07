@@ -2471,6 +2471,8 @@ export type AgentChatEvent =
       type: "subagent_result";
       taskId: string;
       agentId?: string;
+      /** Child turn id when this lifecycle row settles a spawned DAEX chat turn. */
+      childTurnId?: string;
       /** Explicit child provider when this lifecycle row belongs to an ADE chat. */
       provider?: string;
       parentAgentId?: string | null;

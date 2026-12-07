@@ -339,6 +339,8 @@ export type SubagentResultCardRenderEvent = {
    * settled child chat stays openable. Null for runtime-native subagents.
    */
   childSessionId: string | null;
+  /** Child turn id that produced this settled card, when known. */
+  childTurnId?: string | null;
   /** Cosmetic relationship; null for runtime-native subagents. */
   spawnKind: AgentChatSpawnKind | null;
   /** A spawned ADE chat that started read-only: a background helper. */
@@ -515,6 +517,8 @@ export type ScheduledWakeDividerRenderEvent = {
 export type SpawnWakeDividerRenderEvent = {
   type: "spawn_wake_divider";
   childSessionId: string;
+  /** Child turn id that produced this wake divider, when known. */
+  childTurnId?: string | null;
   childTitle: string;
   spawnKind: AgentChatSpawnKind;
   status: "completed" | "failed" | "stopped";
@@ -3283,6 +3287,7 @@ function handleSubagentLifecycleEvent(
   if (sweepStop && state.endedAt != null && state.status !== "running") return true;
 
   // Real subagent terminal: the agent's card settles in place.
+  const previousStatus = state.status;
   state.status = terminalStatus;
   if (event.type === "subagent_result") {
     if (typeof event.totalTokens === "number") state.totalTokens = event.totalTokens;
@@ -3294,13 +3299,19 @@ function handleSubagentLifecycleEvent(
   }
   state.endedAt = timestamp;
   // Read BEFORE the merge: once the stop summary lands, "had a report already"
-  // and "only has the stop sentence" are indistinguishable.
-  const resultLandedBeforeStop = !isSubagentPlaceholderSummary(state.resultSummary);
+  // and "only has the stop sentence" are indistinguishable. An earlier failed
+  // or stopped headline is not a landed report.
+  const resultLandedBeforeStop =
+    previousStatus !== "failed"
+    && previousStatus !== "stopped"
+    && state.resultSummary !== state.error
+    && !isSubagentPlaceholderSummary(state.resultSummary);
   state.resultSummary = preferSubagentSummary(state.resultSummary, incomingSummary);
   if (terminalStatus === "failed") {
     state.error = state.resultSummary ?? state.error;
   }
 
+  const childTurnId = event.type === "subagent_result" ? subagentText(event.childTurnId) : null;
   const resultEvent: SubagentResultCardRenderEvent = {
     type: "subagent_result_card",
     agentKey: state.renderKeyBase,
@@ -3332,6 +3343,7 @@ function handleSubagentLifecycleEvent(
     })(),
     resultLanded: resultLandedBeforeStop,
     childSessionId: state.childSessionId,
+    ...(childTurnId ? { childTurnId } : {}),
     spawnKind: state.spawnKind,
     ...(state.readOnly ? { readOnly: true } : {}),
     ...(state.startNotLoaded ? { startNotLoaded: true } : {}),
@@ -3593,7 +3605,8 @@ export function appendCollapsedChatTranscriptEvent(
       // re-delivered message on the same `steerId`. The `rows.some` scan covers
       // older transcripts that already hold the same child turn's report twice,
       // under different steerIds: the second would repeat this key.
-      const deliveryId = completion.childTurnId?.trim() || steerId || event.turnId || rowKey;
+      const childTurnId = completion.childTurnId?.trim() || null;
+      const deliveryId = childTurnId || steerId || event.turnId || rowKey;
       const key = `spawn-wake:${childSessionId}:${deliveryId}`;
       if (childSessionId && spawnKind && status && !rows.some((row) => row.key === key)) {
         rows.push({
@@ -3602,6 +3615,7 @@ export function appendCollapsedChatTranscriptEvent(
           event: {
             type: "spawn_wake_divider",
             childSessionId,
+            ...(childTurnId ? { childTurnId } : {}),
             childTitle: completion.childTitle?.trim() || "spawned chat",
             spawnKind,
             status,

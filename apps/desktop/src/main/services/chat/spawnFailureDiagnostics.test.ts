@@ -35,9 +35,10 @@ describe("subagent failure headline and kind", () => {
     expect(subagentFailureHeadline(undefined, "")).toBe("Turn failed.");
   });
 
-  it("classifies a usage limit above its rate-limit kind, and sign-in categories as auth", () => {
+  it("classifies a usage limit above its rate-limit kind, preserves plan refusals, and maps sign-in categories to auth", () => {
     expect(resolveSubagentFailureKind({ turnErrorKind: "rate_limit", failureMessage: "You've hit your 5-hour limit" })).toBe("usage_limit");
     expect(resolveSubagentFailureKind({ turnErrorKind: "other", usageLimitTurn: true })).toBe("usage_limit");
+    expect(resolveSubagentFailureKind({ turnErrorKind: "plan", turnErrorCategory: "auth" })).toBe("plan");
     expect(resolveSubagentFailureKind({ turnErrorKind: "permission", turnErrorCategory: "agent_cli_auth" })).toBe("auth");
     expect(resolveSubagentFailureKind({ turnErrorCategory: "network" })).toBe("network");
     expect(resolveSubagentFailureKind({ turnErrorCategory: "unknown" })).toBeUndefined();
@@ -130,6 +131,42 @@ describe("cross-account quota hint", () => {
     const qualified = formatCrossAccountFailureHint({ provider: "claude", currentInstanceId: "claude", failureKind: "usage_limit", snapshot: withUnpolled, nowMs: NOW });
     expect(qualified).not.toContain("No other Claude account has room");
     expect(qualified).toContain("1 other account has no usage reading yet.");
+  });
+
+  it("does not misattribute an unmatched instance id to another local account, preserves sub-1% room, and qualifies unknown resets", () => {
+    // Child ran on absent account `missing`; local account `other` has 0.4% left and must appear as an alternate.
+    const hint = formatCrossAccountFailureHint({
+      provider: "claude",
+      currentInstanceId: "missing",
+      failureKind: "usage_limit",
+      snapshot: {
+        windows: [window("claude:other", "claude", 99.6, inHours(2))],
+        accounts: [account({ id: "claude:other", provider: "claude", instanceId: "other", email: "other@x.com" })],
+      },
+      nowMs: NOW,
+    });
+    expect(hint).not.toContain("This Claude account (other@x.com)");
+    expect(hint).toContain("Another Claude account (other@x.com, <1% left, account id other) is signed in on this computer and has room.");
+
+    // Current account has no known reset while another exhausted account resets in 2h: must not forbid earlier retries.
+    const unknownResetHint = formatCrossAccountFailureHint({
+      provider: "claude",
+      currentInstanceId: "claude",
+      failureKind: "usage_limit",
+      snapshot: {
+        windows: [
+          { provider: "claude", accountId: "claude:claude", windowType: "five_hour", percentUsed: 100, resetsAt: "", resetsInMs: Number.NaN },
+          window("claude:full", "claude", 100, inHours(2)),
+        ],
+        accounts: [
+          account({ id: "claude:claude", provider: "claude", instanceId: "claude", email: "me@x.com" }),
+          account({ id: "claude:full", provider: "claude", instanceId: "full", email: "full@x.com" }),
+        ],
+      },
+      nowMs: NOW,
+    });
+    expect(unknownResetHint).toContain("earliest known reset is in 2h");
+    expect(unknownResetHint).not.toContain("Retrying before then will fail");
   });
 
   it("adds nothing for other failures, and never breaks the summary without a snapshot", () => {

@@ -22,6 +22,7 @@ import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { setProviderOffHere } from "../ai/providerOffHere";
 import { isRecord } from "../shared/utils";
 import { parseClaudePass } from "../adeCloud/claudePassStore";
+import { claudePassVerifiedEmail } from "../claudePass/claudePassUse";
 import { carryRow } from "./providerLoginCarry";
 import { isCodexAccountKey } from "./providerLoginCodexAccounts";
 import type { ProviderOwnSignOut } from "../ai/providerOwnSignOut";
@@ -289,6 +290,9 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       const pass = parseClaudePass(vault.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND, key));
       if (!pass || pass.endedAt != null) {
         return { result: "sign_in_there", message: "That Claude pass is no longer active. Sign in on this computer instead." };
+      }
+      if (!claudePassVerifiedEmail(pass.account)) {
+        return { result: "sign_in_there", message: "That Claude pass isn't verified for this account yet. Sign in on this computer instead." };
       }
     } else if (!elsewhere && !evenIfInUse) {
       const chats = countProviderLoginInUse("claude", [claudePassAccountId(key)]);
