@@ -223,9 +223,12 @@ function Wait-Brain([string]$Version, [int]$PreviousPid, [string]$Phase) {
   Fail "${Phase}: no $Version brain answered within $brainTimeoutSeconds s. Last status:`n$(Format-CliResult $last)"
 }
 
-function Test-ProcessIsBrain([int]$ProcessId) {
-  $process = Get-CimInstance Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction Stop | Select-Object -First 1
-  return [bool]($process -and (Test-IsInstalledAppProcess $process $normalizedAppExe) -and ([string]$process.CommandLine -match 'cli\.cjs'))
+# Every brain of this install (`ADE.exe ...\cli.cjs serve`), whichever pid a
+# record or `runtime status` names.
+function Get-BrainProcesses {
+  return @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+    (Test-IsInstalledAppProcess $_ $normalizedAppExe) -and ([string]$_.CommandLine -match 'cli\.cjs')
+  })
 }
 
 # The check the app runs before it starts the installer. A refusal, or a check
@@ -249,16 +252,16 @@ function Invoke-PreUpdateCheck([string]$FromVersion, [string]$Phase) {
   }
   $deadline = [DateTime]::UtcNow.AddSeconds(30)
   while ($true) {
-    $brainLeft = Test-ProcessIsBrain $brainPid
+    $brainsLeft = @(Get-BrainProcesses)
     $supervisorsLeft = @(Get-ChannelSupervisors | Where-Object { $supervisorPids -contains [int]$_.ProcessId })
     $entriesLeft = @(Get-ChannelStartupEntryNames "stable")
-    if (-not $brainLeft -and $supervisorsLeft.Count -eq 0 -and $entriesLeft.Count -eq 0) { break }
+    if ($brainsLeft.Count -eq 0 -and $supervisorsLeft.Count -eq 0 -and $entriesLeft.Count -eq 0) { break }
     if ([DateTime]::UtcNow -gt $deadline) {
-      Fail "${Phase}: the pre-update check answered ok, but 30 s later brain $brainPid running=$brainLeft, supervisors left=$($supervisorsLeft.Count), startup entries left=$($entriesLeft.Count)."
+      Fail "${Phase}: the pre-update check answered ok, but 30 s later brains left=$($brainsLeft.Count) (pids $(@($brainsLeft | ForEach-Object { $_.ProcessId }) -join ', ')), supervisors left=$($supervisorsLeft.Count), startup entries left=$($entriesLeft.Count)."
     }
     Start-Sleep -Milliseconds 500
   }
-  Write-Step "${Phase}: pre-update check stopped brain $brainPid and its supervisor in $elapsed s."
+  Write-Step "${Phase}: pre-update check stopped the brain ($brainPid answered before it), its supervisor and its startup entry in $elapsed s."
   return $brainPid
 }
 
