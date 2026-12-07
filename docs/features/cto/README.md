@@ -276,7 +276,8 @@ and Settings › Memory › Archive. Every UI call carries the home's pin.
 project: paged newest first, or every-word search with neighbouring messages.
 Limit 20 (max 50). Page entries are cut to about 600 characters; each carries an
 `id` (`<session>@<byte offset>`) and `truncated: true` when cut, and
-`readHistory({ id })` returns that one message in full (up to 200,000 chars).
+`readHistory({ id })` returns that one message in full (up to 200,000 chars),
+read where it lies when it is older than the call's 8 MB budget reaches.
 
 `getChatTranscript` pages a chat back to its first message: each answer carries
 `nextBefore` (a byte cursor; null at the start), passed back as `before`. A

@@ -2297,17 +2297,31 @@ export function createPrService({
 
   /**
    * Remember a comment ADE posted so PR Watch never wakes a chat over it. Keyed
-   * by the canonical row id the watch reads; a PR ADE has no row for has no
-   * watch, so there is nothing to record.
+   * by the ids a watch reads: the row id, and the canonical `gh:` id a watch
+   * on a PR with no row here carries (also after the PR gets a row, until the
+   * watch is re-armed).
    */
   const recordAdeCommentForPr = (prIdOrLocator: string, commentId: string | null | undefined): void => {
+    const synthetic = parseSyntheticGithubPrId(prIdOrLocator);
     let row: PullRequestRow | null = null;
     try {
-      row = getRow(prIdOrLocator);
+      row = synthetic
+        ? getLiveRowForRepoPr(synthetic.repoOwner, synthetic.repoName, synthetic.githubPrNumber)
+        : getRow(prIdOrLocator);
     } catch {
       return;
     }
-    if (row) chatWatchStore.recordAdeComment(row.id, commentId);
+    if (row) {
+      chatWatchStore.recordAdeComment(row.id, commentId);
+      const ghId = watchGhIdForRow(row);
+      if (chatWatchStore.list({ prId: ghId, activeOnly: true }).length > 0) chatWatchStore.recordAdeComment(ghId, commentId);
+    } else if (synthetic) {
+      const repo = canonicalRepoFor({ owner: synthetic.repoOwner, name: synthetic.repoName });
+      chatWatchStore.recordAdeComment(
+        syntheticGithubPrId({ repoOwner: repo.owner, repoName: repo.name, githubPrNumber: synthetic.githubPrNumber }),
+        commentId,
+      );
+    }
   };
 
   /**
@@ -2365,12 +2379,12 @@ export function createPrService({
   };
 
   /**
-   * The coordinates of a PR of this project's repository that no live row
-   * here owns, named by a `gh:` id, a URL or a number. Null when the target is
-   * none of these, a row answers for it, or this project has no GitHub
-   * repository. Reads no PR, so stopping a watch never waits on GitHub.
+   * The coordinates of a PR of this project's repository, named by a `gh:` id,
+   * a URL or a number. Null when the target is none of these or this project
+   * has no GitHub repository. Reads no PR, so stopping a watch never waits on
+   * GitHub.
    */
-  const unmappedWatchCoords = async (target: string): Promise<PrGithubCoords | null> => {
+  const projectWatchCoords = async (target: string): Promise<PrGithubCoords | null> => {
     // Any repository the GitHub credential can read is out of bounds: a watch
     // hands the PR's comments to the chat, so only this project's PRs qualify,
     // whichever form (`gh:` id, URL, number) names them.
@@ -2395,9 +2409,13 @@ export function createPrService({
     if (named.owner && named.repo && repoRefKey(canonicalRepoFor({ owner: named.owner, name: named.repo })) !== repoRefKey(projectRepo)) {
       throw new Error(`PR ${target} is not on this project's repository (${projectRepo.owner}/${projectRepo.name}).`);
     }
-    const coords: PrGithubCoords = { repoOwner: projectRepo.owner, repoName: projectRepo.name, githubPrNumber: named.number };
-    // A row (its lane is here) answers through the row, never twice.
-    return getLiveRowForRepoPr(coords.repoOwner, coords.repoName, coords.githubPrNumber) ? null : coords;
+    return { repoOwner: projectRepo.owner, repoName: projectRepo.name, githubPrNumber: named.number };
+  };
+
+  /** The `gh:` id a watch armed before this PR had a row here carries. */
+  const watchGhIdForRow = (row: PullRequestRow): string => {
+    const repo = canonicalRepoFor({ owner: row.repo_owner, name: row.repo_name });
+    return syntheticGithubPrId({ repoOwner: repo.owner, repoName: repo.name, githubPrNumber: Number(row.github_pr_number) });
   };
 
   /** The PR at `coords` read from GitHub; null when GitHub has no such PR. */
@@ -12168,19 +12186,32 @@ export function createPrService({
       }
       if (!pr && ambiguity) throw ambiguity;
       // No row here: an open PR of this project's repository is watched by its
-      // `gh:` id. Stopping needs only the id; arming reads the PR first.
-      const unmappedCoords = !pr && target && sessionId ? await unmappedWatchCoords(target) : null;
-      const unmapped = unmappedCoords && mode !== null ? await readUnmappedWatchPr(unmappedCoords) : null;
-      if ((!pr && !unmappedCoords) || (!pr && mode !== null && !unmapped) || !sessionId) {
+      // `gh:` id, and a `gh:` id whose PR has a row now names the row.
+      // Stopping needs only the ids; arming an unmapped PR reads it first.
+      const coords = !pr && target && sessionId ? await projectWatchCoords(target) : null;
+      if (!pr && coords) pr = getLiveRowForRepoPr(coords.repoOwner, coords.repoName, coords.githubPrNumber);
+      const unmapped = !pr && coords && mode !== null ? await readUnmappedWatchPr(coords) : null;
+      if ((!pr && !coords) || (!pr && mode !== null && !unmapped) || !sessionId) {
         if (mode === null) return null;
         throw new Error(`No pull request "${target}" is open on this project's repository. Use a DAEX PR id, a PR number, or a PR URL.`);
       }
-      const prId = pr ? pr.id : syntheticGithubPrId(unmappedCoords!);
-      const githubPrNumber = pr ? pr.github_pr_number : unmappedCoords!.githubPrNumber;
+      const prId = pr ? pr.id : syntheticGithubPrId(coords!);
+      const githubPrNumber = pr ? pr.github_pr_number : coords!.githubPrNumber;
+      // A watch armed by `gh:` id before the PR got a row here is the same
+      // watch: stopping or arming by the row ends it, so one PR never wakes a
+      // chat twice.
+      const endEarlierGhWatch = (): PrChatWatchRecord | null => {
+        const earlier = pr ? chatWatchStore.getForPair(watchGhIdForRow(pr), canonicalSessionId) : null;
+        if (!earlier || earlier.stoppedAt) return null;
+        const stopped = chatWatchStore.stop(earlier.id, "unwatched");
+        emitPrEvent?.({ type: "pr-chat-watch-changed", sessionId: canonicalSessionId, prId: earlier.prId, watch: null });
+        return stopped;
+      };
       let record: PrChatWatchRecord | null;
       if (mode === null) {
+        const earlier = endEarlierGhWatch();
         const existing = chatWatchStore.getForPair(prId, canonicalSessionId);
-        record = existing && !existing.stoppedAt ? chatWatchStore.stop(existing.id, "unwatched") : existing;
+        record = (existing && !existing.stoppedAt ? chatWatchStore.stop(existing.id, "unwatched") : existing) ?? earlier;
       } else {
         // The watch wakes the chat through a chat turn; a terminal (a tracked
         // agent CLI's own session) can never take one.
@@ -12202,6 +12233,7 @@ export function createPrService({
         if (pr && linkPrToChatFamily({ prId: pr.id, laneId: pr.lane_id, sessionId: canonicalSessionId, allowCrossLane: true }).ok) {
           emitPrsUpdated();
         }
+        endEarlierGhWatch();
         record = chatWatchStore.arm({
           prId,
           sessionId: canonicalSessionId,

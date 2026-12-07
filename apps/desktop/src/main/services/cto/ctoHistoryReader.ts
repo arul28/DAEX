@@ -109,6 +109,37 @@ const ctoHistoryRowsFrom = (
     .sort((a, b) => a.offset - b.offset);
 };
 
+/** The first window `readCtoHistoryRowAt` reads past a message, and the most it grows to. */
+const CTO_HISTORY_ROW_WINDOW_BYTES = 1024 * 1024;
+const CTO_HISTORY_ROW_WINDOW_MAX_BYTES = 64 * 1024 * 1024;
+
+/**
+ * The message at `offset`, read where it lies, for an id the cached state does
+ * not reach (an old message after a restart). It parses from the person
+ * message at or before `offset`, as a cached chunk does, through windows that
+ * grow past it until the next person message closes it or the file ends.
+ * Leaves the cache alone.
+ */
+const readCtoHistoryRowAt = async (
+  sessionId: string,
+  transcriptPath: string,
+  offset: number,
+  fileEnd: number,
+): Promise<CtoHistoryRow | null> => {
+  for (let window = CTO_HISTORY_ROW_WINDOW_BYTES; ; window *= 4) {
+    const before = Math.min(fileEnd, offset + window);
+    const read = await readCtoTranscriptBack(sessionId, transcriptPath, before, (rows, startOffset) =>
+      startOffset === 0 || rows.some((row) => row.offset <= offset && isFreshTranscriptStart(row.envelope)));
+    const opener = [...read.rows].reverse().find((row) => row.offset <= offset && isFreshTranscriptStart(row.envelope));
+    const closer = read.rows.find((row) => row.offset > offset && isFreshTranscriptStart(row.envelope));
+    if (closer || before >= fileEnd) {
+      const chunk = read.rows.filter((row) => row.offset >= (opener?.offset ?? 0) && (!closer || row.offset < closer.offset));
+      return ctoHistoryRowsFrom(sessionId, chunk).find((row) => row.offset === offset) ?? null;
+    }
+    if (window >= CTO_HISTORY_ROW_WINDOW_MAX_BYTES) return null;
+  }
+};
+
 /**
  * Parses the chunk before `state.start`, back to the nearest person message
  * (or the file's head, or the budget), and puts its rows in front. Returns
@@ -241,7 +272,10 @@ export function createCtoHistoryReader({ listCtoSessions, resolveTranscriptPath 
       while (state.start > target.offset && budget.bytes > 0) {
         await extendCtoHistoryBack(session.sessionId, state, budget);
       }
-      const row = state.rows.find((candidate) => candidate.offset === target.offset);
+      // Past the call's budget the message is read where it lies.
+      const row = state.start <= target.offset
+        ? state.rows.find((candidate) => candidate.offset === target.offset)
+        : await readCtoHistoryRowAt(session.sessionId, state.path, target.offset, state.end);
       if (!row) return { entries: [], nextBefore: null };
       return { entries: [{ ...ctoHistoryEntryOf(row), text: row.fullText, truncated: false }], nextBefore: null };
     }
