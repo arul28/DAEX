@@ -14469,6 +14469,10 @@ export function createAgentChatService(args: {
    * notice is written once per restart rather than once per provider launch.
    * Cleared when the host replaces the servers.
    */
+  /** Sessions whose current turn stopped on the provider's missing sign-in. */
+  const turnsBlockedOnSignIn = new Set<string>();
+  /** Sessions whose needs-you marker a missing sign-in raised (cleared by the next turn). */
+  const signInAttentionRaised = new Set<string>();
   const callerMcpMissingHeadersNoticeBySession = new Map<string, string>();
   /** The last Antigravity workspace-MCP notice each chat showed, so a respawn does not repeat it. */
   const antigravityWorkspaceMcpNoticeBySession = new Map<string, string>();
@@ -31287,6 +31291,24 @@ export function createAgentChatService(args: {
         managed.turnFailureMarked = false;
         sessionService.clearLastTurnFailed(managed.session.id, { wakeSnoozed: false });
       }
+      // A new turn is the sign-in working (or the person moving on).
+      turnsBlockedOnSignIn.delete(managed.session.id);
+      if (signInAttentionRaised.delete(managed.session.id)) {
+        sessionService.clearAttentionRequest(managed.session.id, "provider_structured");
+      }
+    }
+    // The turn stopped on the chat provider's missing sign-in. Its end raises
+    // "Needs you" instead of a red "Failed": nothing is broken, the person has
+    // one thing to do, and the chat sends again once they do it.
+    if (
+      (normalizedEvent.type === "error"
+        && typeof normalizedEvent.errorInfo === "object"
+        && normalizedEvent.errorInfo?.agentCli?.category === "unauthenticated")
+      || (normalizedEvent.type === "system_notice"
+        && normalizedEvent.noticeKind === "auth"
+        && normalizedEvent.message === CLAUDE_AUTH_STOPPED_NOTICE)
+    ) {
+      turnsBlockedOnSignIn.add(managed.session.id);
     }
     if (
       (normalizedEvent.type === "status" && normalizedEvent.turnStatus === "started")
@@ -31403,6 +31425,14 @@ export function createAgentChatService(args: {
       if (normalizedEvent.status === "failed") {
         managed.turnFailureMarked = true;
         writeTurnVerdict(() => sessionService.markLastTurnFailed(managed.session.id));
+        if (turnsBlockedOnSignIn.delete(managed.session.id) && !hasLivePendingInput(managed)) {
+          signInAttentionRaised.add(managed.session.id);
+          writeTurnVerdict(() => sessionService.requestAttention(
+            managed.session.id,
+            "Sign in to continue: this computer isn't signed in to the chat's model provider.",
+            "provider_structured",
+          ));
+        }
       } else {
         // ANY non-failed end supersedes an earlier failure — not just
         // `completed`. A turn the user interrupted (or a restart cut short) is

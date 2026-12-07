@@ -322,6 +322,29 @@ async function copyLinuxDesktopDriver(bundleRoot, target) {
 }
 
 /**
+ * The Windows lane-screen helper. Built by
+ * apps/desktop/scripts/build-windows-desktop-driver.mjs (MSVC) into
+ * apps/desktop/resources/native. A Windows brain with no DAEX app installed
+ * finds it in <ADE_RUNTIME_ROOT>/native (nativeHelperPaths
+ * .resolveWindowsDesktopDriverBinary); before this copy such a machine had no
+ * `daex screen` at all. The release sets ADE_REQUIRE_WINDOWS_DESKTOP_DRIVER=1.
+ */
+async function copyWindowsDesktopDriver(bundleRoot, target) {
+  if (target !== "win32-x64") return false;
+  const source = path.join(packageRoot, "..", "desktop", "resources", "native", "ade-desktop-driver.exe");
+  if (!(await exists(source))) {
+    const message = `no Windows desktop driver built (${source}); run node apps/desktop/scripts/build-windows-desktop-driver.mjs on Windows`;
+    if (process.env.ADE_REQUIRE_WINDOWS_DESKTOP_DRIVER === "1") throw new Error(message);
+    process.stderr.write(`[package-native-deps] warning: ${message}. A standalone Windows brain will use the installed ADE app's copy.\n`);
+    return false;
+  }
+  const destination = path.join(bundleRoot, "native", "ade-desktop-driver.exe");
+  await fs.mkdir(path.dirname(destination), { recursive: true });
+  await fs.copyFile(source, destination);
+  return true;
+}
+
+/**
  * The macOS helpers a standalone brain spawns itself: the simulator helper
  * (iOS simulators, the phone viewer), the demo engine and the lane-screen
  * driver. Built by apps/desktop/scripts/build-sim-helper.mjs,
@@ -508,6 +531,7 @@ async function main() {
   await copyAgentSkills(bundleRoot);
   await copyCrsqliteExtension(bundleRoot, args.target);
   await copyLinuxDesktopDriver(bundleRoot, args.target);
+  await copyWindowsDesktopDriver(bundleRoot, args.target);
   await copyDarwinNativeHelpers(bundleRoot, args.target);
   await copyCloudMacDriveScripts(bundleRoot, args.target);
   await copyAndroidScrcpyServer(bundleRoot);
