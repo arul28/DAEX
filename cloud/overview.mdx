@@ -57,6 +57,10 @@ You can also make the lane first: in **Lanes**, click **+**, and set **Machine**
 `daex cloud status` shows your plan, the credits left, your cloud computers, every cloud lane, and whether a new lane can start right now.
 </Tip>
 
+### Faster lanes in the same repository
+
+After the first DAEX Cloud lane in a repository starts, DAEX saves a warm copy of that computer to your account, free. The copy has the repository and its installed packages, with no keys, passwords, `.env` files or sign-ins. The setup card says when DAEX saves one. Your next lanes in that repository, at the same size, start from the copy and fetch only the new commits. DAEX keeps up to 10 copies and removes a copy after 14 days without use. `daex cloud snapshots` lists them, and `daex cloud snapshots delete <id>` removes one. Cloud Macs do not use warm copies.
+
 ## Reading and doing
 
 - **Reading never wakes a computer.** Saved chats, CLI sessions and shells (the last 5,000 lines), the lane's branch and changed files, files and history from GitHub, pull requests, the CTO, automations, Linear and Jira come from your account or from GitHub.
