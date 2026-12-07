@@ -18,7 +18,8 @@ import { computeResetsInMs } from "./providerQuotaParsers";
 // falls back to it when the OAuth usage endpoint cannot answer.
 
 const CLAUDE_CLI_USAGE_TIMEOUT_MS = 16_000;
-const CLAUDE_CLI_TRUST_INPUT_DELAY_MS = 400;
+/** Output silence that means the CLI finished drawing a screen. */
+const CLAUDE_CLI_QUIET_MS = 400;
 const CLAUDE_CLI_TRUST_CONFIRM_DELAY_MS = 600;
 /** `/usage` is typed again when a menu that opened in its way swallowed it. */
 const CLAUDE_CLI_USAGE_RESEND_MS = 3_000;
@@ -219,7 +220,15 @@ async function runClaudeCliUsageProbe(logger: Logger, configHome?: string): Prom
       else resolve(output);
     };
 
+    // Its default can be "No, exit", so Enter alone would quit. A key sent
+    // while the menu is still drawing is lost or read as Esc ("Esc to cancel",
+    // the CLI quits), and an Enter within 600 ms of Down still picks "No"
+    // (both measured on Windows), so each key waits for the screen to go
+    // quiet. The probe runs in DAEX's own empty cache folder.
+    let trust: "none" | "seen" | "down" | "answered" = "none";
+    let trustDownAt = 0;
     let trustAnsweredAt = 0;
+    let latestScreen = "";
     let lastDataAt = 0;
     terminal.onData((chunk) => {
       lastDataAt = Date.now();
@@ -228,27 +237,10 @@ async function runClaudeCliUsageProbe(logger: Logger, configHome?: string): Prom
       // output, and re-reading all 120 KB on every chunk costs this process.
       const clean = claudeCliScreenText(output.slice(-24_000));
       const lower = clean.toLowerCase();
-      // The folder-trust menu ("Quick safety check"). Its default can be
-      // "No, exit", so Enter alone would quit: move to "Yes" when the pointer
-      // sits on "No". Keys wait for the menu to take input: a Down sent as it
-      // first draws reads as Esc ("Esc to cancel", the CLI quits), and an
-      // Enter sooner than 600 ms after Down still picks "No" (both measured on
-      // Windows). The probe runs in DAEX's own empty cache folder.
-      if (trustAnsweredAt === 0 && lower.includes("yes, i trust this folder")) {
-        trustAnsweredAt = Date.now();
-        const pointerOnNo = /❯\s*no, exit/.test(lower.slice(-4_000));
-        setTimeout(() => {
-          if (settled) return;
-          if (!pointerOnNo) {
-            terminal.write("\r");
-            return;
-          }
-          terminal.write("\x1b[B");
-          setTimeout(() => {
-            if (!settled) terminal.write("\r");
-          }, CLAUDE_CLI_TRUST_CONFIRM_DELAY_MS).unref?.();
-        }, CLAUDE_CLI_TRUST_INPUT_DELAY_MS).unref?.();
-      }
+      latestScreen = lower;
+      // The folder-trust menu ("Quick safety check") is answered from the key
+      // timer below once it has drawn and gone quiet.
+      if (trust === "none" && lower.includes("yes, i trust this folder")) trust = "seen";
       const promptResponses = [
         ["do you trust the files in this folder?", "y\r"],
         ["ready to code here?", "\r"],
@@ -283,13 +275,20 @@ async function runClaudeCliUsageProbe(logger: Logger, configHome?: string): Prom
       () => {
         if (settled) return;
         const readyAt = Date.now();
+        const write = (keys: string) => {
+          try {
+            terminal.write(keys);
+          } catch (error) {
+            finish(error instanceof Error ? error : new Error(String(error)));
+          }
+        };
         timeout = setTimeout(() => {
           finish(new ClaudeCliProbeTimeoutError(`Claude CLI /usage timed out after ${CLAUDE_CLI_USAGE_TIMEOUT_MS}ms`));
         }, CLAUDE_CLI_USAGE_TIMEOUT_MS);
         timeout.unref?.();
         // `/usage` goes in once the CLI has drawn and gone idle at its prompt
-        // (quiet for 400 ms, or 5 s after start), never into the trust menu or
-        // within 1 s of confirming it. Then Enter every 800 ms clears a
+        // (quiet, or 5 s after start), never into the trust menu or within 1 s
+        // of answering it. Then Enter every 800 ms clears a
         // "continue" screen or takes a menu's default ("No, keep browser tools
         // off"); a menu like that swallows the `/usage` typed into it, so it is
         // typed again after 3 s without a reading.
@@ -299,12 +298,36 @@ async function runClaudeCliUsageProbe(logger: Logger, configHome?: string): Prom
         keyTimer = setInterval(() => {
           if (settled || settleTimer) return;
           const now = Date.now();
-          // No key at all while the trust menu is being answered: an Enter
-          // there picks "No, exit".
-          const trustSettled = trustAnsweredAt === 0
-            || now - trustAnsweredAt >= CLAUDE_CLI_TRUST_INPUT_DELAY_MS + CLAUDE_CLI_TRUST_CONFIRM_DELAY_MS + 1_000;
-          if (!trustSettled) return;
-          const idle = (lastDataAt > 0 && now - lastDataAt >= 400) || now - readyAt >= 5_000;
+          const quiet = lastDataAt > 0 && now - lastDataAt >= CLAUDE_CLI_QUIET_MS;
+          if (trust === "seen") {
+            if (!quiet) return;
+            const pointer = latestScreen.slice(latestScreen.lastIndexOf("❯"));
+            if (/^❯\s*no, exit/.test(pointer)) {
+              trust = "down";
+              trustDownAt = now;
+              write("\x1b[B");
+            } else {
+              trust = "answered";
+              trustAnsweredAt = now;
+              write("\r");
+            }
+            return;
+          }
+          if (trust === "down") {
+            const pointer = latestScreen.slice(latestScreen.lastIndexOf("❯"));
+            // Enter once the redraw shows the pointer on "Yes", or after
+            // 2.5 s if no redraw this probe can read came.
+            const onYes = /^❯\s*yes, i trust/.test(pointer) || now - trustDownAt >= 2_500;
+            if (!quiet || now - trustDownAt < CLAUDE_CLI_TRUST_CONFIRM_DELAY_MS || !onYes) return;
+            trust = "answered";
+            trustAnsweredAt = now;
+            write("\r");
+            return;
+          }
+          // No other key until the trust answer has landed: an Enter on the
+          // menu picks "No, exit".
+          if (trust === "answered" && now - trustAnsweredAt < 1_000) return;
+          const idle = quiet || now - readyAt >= 5_000;
           let keys: string | null = null;
           if (usageSends === 0) {
             if (now - readyAt >= 500 && idle) keys = "/usage\r";
@@ -321,12 +344,8 @@ async function runClaudeCliUsageProbe(logger: Logger, configHome?: string): Prom
             lastUsageAt = now;
             lastEnterAt = now;
           }
-          try {
-            terminal.write(keys);
-          } catch (error) {
-            finish(error instanceof Error ? error : new Error(String(error)));
-          }
-        }, 200);
+          write(keys);
+        }, 100);
         keyTimer.unref?.();
       },
       (error: unknown) => {

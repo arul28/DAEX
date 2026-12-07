@@ -839,6 +839,10 @@ describe("Claude CLI /usage probe", () => {
     await vi.waitFor(() => expect(terminals).toHaveLength(1));
     const tui = terminals[0]!;
     tui.onWrite = (chunk) => {
+      if (chunk === "\x1b[B") {
+        tui.print("\x1b[15;2H  No,\x1b[1Cexit\x1b[16;2H❯\x1b[1CYes,\x1b[1CI\x1b[1Ctrust\x1b[1Cthis\x1b[1Cfolder");
+        return;
+      }
       if (chunk !== "/usage\r") return;
       // macOS/Linux style: a jump to each word's column.
       tui.print(
@@ -849,11 +853,15 @@ describe("Claude CLI /usage probe", () => {
     tui.print(
       "\x1b[7;2HQuick\x1b[1Csafety\x1b[1Ccheck:\x1b[15;2H❯\x1b[1CNo,\x1b[1Cexit\x1b[16;4HYes,\x1b[1CI\x1b[1Ctrust\x1b[1Cthis\x1b[1Cfolder",
     );
-    await vi.advanceTimersByTimeAsync(399);
+    // Down once the menu has gone quiet, never Enter on the default.
+    await vi.advanceTimersByTimeAsync(300);
     expect(tui.writes).toEqual([]);
-    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(200);
     expect(tui.writes).toEqual(["\x1b[B"]);
-    await vi.advanceTimersByTimeAsync(600);
+    // Enter only after the pointer reached "Yes" and 600 ms passed.
+    await vi.advanceTimersByTimeAsync(400);
+    expect(tui.writes).toEqual(["\x1b[B"]);
+    await vi.advanceTimersByTimeAsync(300);
     expect(tui.writes).toEqual(["\x1b[B", "\r"]);
 
     await vi.advanceTimersByTimeAsync(5_000);
