@@ -1,0 +1,476 @@
+/**
+ * agentCard v1: the one descriptor for a card a provider raises when the agent
+ * needs the person (approve, answer, link, plan; turn_health is reserved).
+ *
+ * It travels as `providerMetadata.agentCard` on the unchanged
+ * `PendingInputRequest` envelope, because `readPendingInputRequest` keeps
+ * `providerMetadata` whole while it drops unknown top-level fields, and the
+ * iPhone reads `providerMetadata` as a dictionary. Old clients ignore it; new
+ * clients fall back to today's behaviour when it is absent (an old host), so
+ * both directions keep working.
+ *
+ * The builders here are the only place a card's words are decided. The label
+ * table (`AGENT_CARD_LABELS`) is mirrored in docs/features/chat/agent-cards.md,
+ * which the iPhone follows because Swift cannot import these constants.
+ *
+ * DAEX's own cards (secret, connect, mcp-server, ...) stay in
+ * `nativeInputCards.ts`; agentCard covers provider-raised cards only.
+ */
+import { BRAND } from "./brand";
+import { claudeApprovalOptionsOfferSession } from "./claudePermissionDialog";
+import { readNativeInputCard } from "./nativeInputCards";
+import { sessionAllowButtonLabel } from "./sessionAllowLabel";
+import { providerDisplayName } from "./pendingInputLabels";
+import { redactCommandLine } from "./secretRedaction";
+import type { PendingInputOption, PendingInputQuestion, PendingInputRequest, PendingInputSource, PendingInputSubagent } from "./types/chat";
+
+export const AGENT_CARD_METADATA_KEY = "agentCard";
+
+export type AgentCardAllowScope = "command" | "tool" | "server_session" | "server_always";
+
+export type AgentCardBody =
+  | {
+      kind: "approve";
+      subject?: { label: string; verbatim?: string | null } | null;
+      allowForChat?: { label: string; scope: AgentCardAllowScope } | null;
+    }
+  /** The fields are `request.questions`, unchanged. */
+  | { kind: "answer" }
+  | {
+      kind: "link";
+      url: string;
+      /** What the card shows instead of the raw URL. */
+      host: string;
+      /** False for a non-http(s) link: no Open button, the reason is shown. */
+      openable: boolean;
+      /** Cursor: an accept retries the tool at once. */
+      retriesOnAccept: boolean;
+    }
+  | { kind: "plan"; handoffSupported: boolean }
+  /** Reserved: turn health stays an event (`turn_health`). */
+  | { kind: "turn_health" };
+
+export type AgentCardKind = AgentCardBody["kind"];
+
+export type AgentCardV1 = {
+  v: 1;
+  body: AgentCardBody;
+  /** Who is asking, beyond request.source / request.subagent. */
+  asker?: { serverName?: string | null; toolName?: string | null };
+  /** One line, plain text: "linktest wants you to sign in". Never the raw URL. */
+  headline: string;
+  /** The server's or agent's own words, plain text (never rendered as markdown/HTML). */
+  detail?: string | null;
+};
+
+/**
+ * Every word a card says that is not the asker's own. Mirrored in
+ * docs/features/chat/agent-cards.md (the iPhone's copy of the contract).
+ */
+export const AGENT_CARD_LABELS = {
+  linkOpen: (host: string) => `Open ${host}`,
+  linkOpening: "Opening…",
+  linkContinue: "I've signed in — continue",
+  linkOpenAgain: "Open again",
+  linkCopy: "Copy link",
+  linkNotOpenable: "This link can't be opened from here. Copy it and open it yourself.",
+  linkRetriesOnAccept: "The agent retries the tool as soon as you continue, so finish on that page first.",
+  linkHeadline: (asker: string) => `${asker} wants you to sign in`,
+  notNow: "Not now",
+  deny: "Deny",
+  allow: "Allow",
+  allowCommandForChat: "Allow this command for this chat",
+  allowToolForChat: (tool: string) => `Allow ${tool} for this chat`,
+  allowServerForChat: "Allow for this chat",
+  allowServerAlways: "Always allow",
+  submit: "Send",
+  planImplement: "Implement",
+  planKeepPlanning: "Keep planning",
+  planHeadline: "Plan ready for review",
+  answerHeadline: (asker: string) => `${asker} needs your input`,
+  approveHeadline: (subject: string) => `Allow ${subject}?`,
+  sending: "Sending…",
+  restarting: "Restarting…",
+  receiptWaiting: "Waiting on you",
+  receiptSent: "Sent",
+  receiptContinuing: (agent: string) => `${agent} continuing`,
+  receiptDone: "Done",
+  receiptDeclined: "Declined",
+  receiptCancelled: "Cancelled",
+  receiptFailed: "Failed",
+  answeredOn: (device: string) => `Answered on ${device}`,
+  answeredElsewhere: "Answered elsewhere",
+  waking: (machine: string) => `Waking ${machine}…`,
+  endedOnRestart: `This request ended when ${BRAND.NAME} restarted`,
+  stillWaitingOnYou: "Still waiting on you",
+} as const;
+
+function readRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function readText(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length ? value.trim() : null;
+}
+
+const ALLOW_SCOPES: ReadonlySet<string> = new Set(["command", "tool", "server_session", "server_always"]);
+
+function readBody(value: unknown): AgentCardBody | null {
+  const record = readRecord(value);
+  switch (record?.kind) {
+    case "approve": {
+      const subject = readRecord(record.subject);
+      const subjectLabel = readText(subject?.label);
+      const allow = readRecord(record.allowForChat);
+      const allowLabel = readText(allow?.label);
+      const allowScope = typeof allow?.scope === "string" && ALLOW_SCOPES.has(allow.scope) ? allow.scope as AgentCardAllowScope : null;
+      return {
+        kind: "approve",
+        subject: subjectLabel ? { label: subjectLabel, verbatim: readText(subject?.verbatim) } : null,
+        allowForChat: allowLabel && allowScope ? { label: allowLabel, scope: allowScope } : null,
+      };
+    }
+    case "answer":
+      return { kind: "answer" };
+    case "link": {
+      const url = readText(record.url);
+      if (!url) return null;
+      return {
+        kind: "link",
+        url,
+        host: readText(record.host) ?? linkHost(url),
+        // Re-derived, never trusted: a peer cannot make a non-http(s) link openable.
+        openable: record.openable === true && isOpenableLink(url),
+        retriesOnAccept: record.retriesOnAccept === true,
+      };
+    }
+    case "plan":
+      return { kind: "plan", handoffSupported: record.handoffSupported === true };
+    case "turn_health":
+      return { kind: "turn_health" };
+    default:
+      return null;
+  }
+}
+
+/**
+ * The card descriptor on a request, read defensively: anything malformed,
+ * from a newer version, or absent (an old host) is null, and the caller falls
+ * back to today's behaviour for that request kind.
+ */
+export function readAgentCard(
+  request: Pick<PendingInputRequest, "providerMetadata"> | null | undefined,
+): AgentCardV1 | null {
+  const record = readRecord(request?.providerMetadata?.[AGENT_CARD_METADATA_KEY]);
+  if (!record || record.v !== 1) return null;
+  const body = readBody(record.body);
+  const headline = readText(record.headline);
+  if (!body || !headline) return null;
+  const asker = readRecord(record.asker);
+  const serverName = readText(asker?.serverName);
+  const toolName = readText(asker?.toolName);
+  return {
+    v: 1,
+    body,
+    ...(serverName || toolName ? { asker: { serverName, toolName } } : {}),
+    headline,
+    detail: readText(record.detail),
+  };
+}
+
+/** Puts the descriptor on the request (in place, so every stored copy carries it). */
+export function attachAgentCard<T extends Pick<PendingInputRequest, "providerMetadata">>(request: T, card: AgentCardV1): T {
+  request.providerMetadata = { ...(request.providerMetadata ?? {}), [AGENT_CARD_METADATA_KEY]: card };
+  return request;
+}
+
+/** An http(s) URL: the only kind a card offers to open. */
+export function isOpenableLink(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+/** The host a link card shows in place of the URL; the full URL stays reachable via Copy. */
+export function linkHost(url: string): string {
+  try {
+    const parsed = new URL(url);
+    if (parsed.host) return parsed.host;
+    return parsed.protocol.replace(/:$/, "") || url;
+  } catch {
+    return url.length > 60 ? `${url.slice(0, 57)}…` : url;
+  }
+}
+
+export function buildLinkCardBody(url: string, options: { retriesOnAccept?: boolean } = {}): Extract<AgentCardBody, { kind: "link" }> {
+  return {
+    kind: "link",
+    url,
+    host: linkHost(url),
+    openable: isOpenableLink(url),
+    retriesOnAccept: options.retriesOnAccept === true,
+  };
+}
+
+export type McpElicitationAgentCardInput = {
+  serverName: string;
+  /** A tool the server is running, when known. */
+  toolName?: string | null;
+  mode: "link" | "answer" | "approve";
+  url?: string | null;
+  /** The server's own words. */
+  message?: string | null;
+  persistScope?: "session" | "always" | null;
+  retriesOnAccept?: boolean;
+};
+
+/** The descriptor for an MCP elicitation: link, answer (a form), or approve (approvalOnly). */
+export function buildMcpElicitationAgentCard(input: McpElicitationAgentCardInput): AgentCardV1 {
+  const asker = { serverName: input.serverName, ...(input.toolName ? { toolName: input.toolName } : {}) };
+  const detail = readText(input.message);
+  if (input.mode === "link" && input.url) {
+    return {
+      v: 1,
+      body: buildLinkCardBody(input.url, { retriesOnAccept: input.retriesOnAccept }),
+      asker,
+      headline: AGENT_CARD_LABELS.linkHeadline(input.serverName),
+      detail,
+    };
+  }
+  if (input.mode === "approve") {
+    const subject = input.toolName ? { label: input.toolName, verbatim: null } : { label: input.serverName, verbatim: null };
+    return {
+      v: 1,
+      body: {
+        kind: "approve",
+        subject,
+        allowForChat: input.persistScope === "session"
+          ? { label: AGENT_CARD_LABELS.allowServerForChat, scope: "server_session" }
+          : input.persistScope === "always"
+            ? { label: AGENT_CARD_LABELS.allowServerAlways, scope: "server_always" }
+            : null,
+      },
+      asker,
+      headline: AGENT_CARD_LABELS.approveHeadline(subject.label),
+      detail,
+    };
+  }
+  return {
+    v: 1,
+    body: { kind: "answer" },
+    asker,
+    headline: AGENT_CARD_LABELS.answerHeadline(input.serverName),
+    detail,
+  };
+}
+
+export type PlanApprovalRequestInput = {
+  itemId: string;
+  source: PendingInputSource;
+  planText: string;
+  turnId: string | null;
+  /** Whether the plan can be implemented in a chat of its own. */
+  handoffSupported?: boolean;
+  /** The provider's own metadata (`tool`, `planContent`, ...). */
+  providerMetadata?: Record<string, unknown>;
+  subagent?: PendingInputSubagent | null;
+};
+
+/** The decision question every plan card carries; its values are what each provider reads back. */
+export const PLAN_DECISION_QUESTION_ID = "plan_decision";
+export const PLAN_APPROVE_VALUE = "approve";
+export const PLAN_REJECT_VALUE = "reject";
+
+/**
+ * The one plan card, for Claude (ExitPlanMode), Codex (its plan item or plan
+ * text) and Copilot (exit plan mode). Each provider reads the same answer:
+ * accept with `plan_decision: approve`, or a decline / `reject`.
+ */
+export function buildPlanApprovalRequest(input: PlanApprovalRequestInput): PendingInputRequest {
+  const options: PendingInputOption[] = [
+    { label: AGENT_CARD_LABELS.planImplement, value: PLAN_APPROVE_VALUE, recommended: true },
+    { label: AGENT_CARD_LABELS.planKeepPlanning, value: PLAN_REJECT_VALUE },
+  ];
+  const question: PendingInputQuestion = {
+    id: PLAN_DECISION_QUESTION_ID,
+    header: "Implementation Plan",
+    question: input.planText,
+    options,
+    allowsFreeform: true,
+  };
+  const handoffSupported = input.handoffSupported === true;
+  const request: PendingInputRequest = {
+    requestId: input.itemId,
+    itemId: input.itemId,
+    source: input.source,
+    kind: "plan_approval",
+    title: "Plan Ready for Review",
+    description: input.planText,
+    questions: [question],
+    allowsFreeform: true,
+    blocking: true,
+    canProceedWithoutAnswer: false,
+    providerMetadata: {
+      ...(input.providerMetadata ?? {}),
+      ...(handoffSupported ? { planHandoffSupported: true } : {}),
+    },
+    turnId: input.turnId,
+    ...(input.subagent ? { subagent: input.subagent } : {}),
+  };
+  return attachAgentCard(request, {
+    v: 1,
+    body: { kind: "plan", handoffSupported },
+    headline: AGENT_CARD_LABELS.planHeadline,
+    detail: null,
+  });
+}
+
+/** True when a plan card's answer approves the plan. */
+export function planAnswerApproves(response: {
+  decision?: string | null;
+  answers?: Record<string, string | string[] | undefined>;
+}): boolean {
+  if (response.decision !== "accept" && response.decision !== "accept_for_session") return false;
+  const picked = response.answers?.[PLAN_DECISION_QUESTION_ID];
+  const choice = Array.isArray(picked) ? picked[0] : picked;
+  return choice !== PLAN_REJECT_VALUE;
+}
+
+function shortCommand(command: string): string {
+  const oneLine = command.replace(/\s+/g, " ").trim();
+  return oneLine.length > 80 ? `${oneLine.slice(0, 77)}…` : oneLine;
+}
+
+function commandOf(meta: Record<string, unknown> | undefined): string | null {
+  const direct = readText(meta?.command);
+  if (direct) return direct;
+  const commandArray = Array.isArray(meta?.command) ? (meta!.command as unknown[]).filter((part): part is string => typeof part === "string") : [];
+  if (commandArray.length) return commandArray.join(" ");
+  const input = readRecord(meta?.input);
+  return readText(input?.command);
+}
+
+function pathsOf(meta: Record<string, unknown> | undefined): string[] {
+  const paths = Array.isArray(meta?.paths) ? (meta!.paths as unknown[]).filter((entry): entry is string => typeof entry === "string") : [];
+  const input = readRecord(meta?.input);
+  const single = readText(input?.file_path) ?? readText(input?.path) ?? readText(meta?.blockedPath);
+  return paths.length ? paths : single ? [single] : [];
+}
+
+function toolOf(meta: Record<string, unknown> | undefined): string | null {
+  return readText(meta?.tool) ?? readText(meta?.toolName);
+}
+
+export type ToolApprovalAgentCardInput = {
+  request: Pick<PendingInputRequest, "source" | "title" | "description" | "providerMetadata" | "questions">;
+  /**
+   * Whether this card offers "Allow for this chat". Only modes that ask show
+   * an approve card at all (full access answers it), so this says whether the
+   * provider can honour a chat-wide answer for this ask.
+   */
+  offersAllowForChat: boolean;
+  /**
+   * The asker's own words, when they are not already the request's
+   * description (the card reads that itself). Null by default, so a long
+   * description is not carried twice on every synced event.
+   */
+  detail?: string | null;
+  /** The provider's own words for its chat-wide option, when it names one. */
+  allowForChatLabel?: string | null;
+};
+
+/** The verbatim subject is for Copy and a scrolling body; cap what rides every event. */
+const VERBATIM_SUBJECT_MAX_CHARS = 4_000;
+
+function capVerbatim(text: string): string {
+  return text.length > VERBATIM_SUBJECT_MAX_CHARS ? `${text.slice(0, VERBATIM_SUBJECT_MAX_CHARS - 1)}…` : text;
+}
+
+/**
+ * The approve descriptor for a provider's tool approval: the subject (the
+ * exact command, the file, or the tool) and, when offered, "Allow for this
+ * chat" labelled for what it really covers. This lane only draws the label;
+ * the grant semantics belong to the session-grant code.
+ */
+export function buildToolApprovalAgentCard(input: ToolApprovalAgentCardInput): AgentCardV1 {
+  const meta = input.request.providerMetadata;
+  const command = commandOf(meta);
+  const tool = toolOf(meta);
+  const paths = pathsOf(meta);
+  const subject = command
+    // What the card shows is masked, as every approval headline is; the
+    // exact command is what "Allow this command" covers.
+    ? { label: shortCommand(redactCommandLine(command)), verbatim: capVerbatim(command) }
+    : paths.length
+      ? { label: paths.length === 1 ? paths[0]! : `${paths.length} files`, verbatim: capVerbatim(paths.join("\n")) }
+      : tool
+        ? { label: tool, verbatim: null }
+        : null;
+  // The grant code's own words for what it remembers (`sessionAllowButtonLabel`),
+  // so the card never claims less than "Allow for this chat" allows.
+  const grantLabel = input.allowForChatLabel ?? sessionAllowButtonLabel(input.request);
+  const allowForChat = !input.offersAllowForChat
+    ? null
+    : command
+      ? { label: grantLabel ?? AGENT_CARD_LABELS.allowCommandForChat, scope: "command" as const }
+      : { label: grantLabel ?? (tool ? AGENT_CARD_LABELS.allowToolForChat(tool) : AGENT_CARD_LABELS.allowServerForChat), scope: "tool" as const };
+  const headline = readText(input.request.title)
+    ?? (subject ? AGENT_CARD_LABELS.approveHeadline(tool ?? (command ? "this command" : subject.label)) : "Approval needed");
+  return {
+    v: 1,
+    body: { kind: "approve", subject, allowForChat },
+    ...(tool ? { asker: { toolName: tool } } : {}),
+    headline,
+    detail: readText(input.detail),
+  };
+}
+
+/**
+ * The descriptor for a provider-raised card that no builder described: a
+ * provider's tool approval, its question, or a plan. Applied once where every
+ * card is emitted, so each provider's card carries one. Null for DAEX's own
+ * native cards (`nativeInputCards.ts`), which keep their own frames, and for a
+ * request that already has one.
+ */
+export function deriveAgentCard(request: PendingInputRequest): AgentCardV1 | null {
+  if (readAgentCard(request)) return null;
+  if (readNativeInputCard(request)) return null;
+  const meta = request.providerMetadata;
+  const asker = providerDisplayName(request.source);
+  switch (request.kind) {
+    case "plan_approval":
+      return {
+        v: 1,
+        body: { kind: "plan", handoffSupported: meta?.planHandoffSupported === true },
+        headline: AGENT_CARD_LABELS.planHeadline,
+        detail: null,
+      };
+    case "approval":
+    case "permissions": {
+      // Parity with the controls every client drew before the descriptor:
+      // Claude offers the chat-wide answer only when its ask does; Copilot
+      // only when it can remember the answer (its `approve-for-session`
+      // option); an MCP approval only when the provider honours a scope; the
+      // rest always.
+      const copilotSessionOption = request.source === "copilot"
+        ? request.questions[0]?.options?.find((option) => option.value === "approve-for-session") ?? null
+        : null;
+      const offersAllowForChat = meta?.mcpElicitation === true
+        ? meta.persistenceSupported === true
+        : request.source === "copilot"
+          ? copilotSessionOption !== null
+          : request.source !== "claude" || claudeApprovalOptionsOfferSession(request.questions[0]?.options);
+      return buildToolApprovalAgentCard({ request, offersAllowForChat, allowForChatLabel: copilotSessionOption?.label ?? null });
+    }
+    default:
+      return {
+        v: 1,
+        body: { kind: "answer" },
+        headline: readText(request.title) ?? AGENT_CARD_LABELS.answerHeadline(asker),
+        detail: null,
+      };
+  }
+}

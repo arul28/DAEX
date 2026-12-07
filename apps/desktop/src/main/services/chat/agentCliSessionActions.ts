@@ -68,7 +68,7 @@ const CLI_APPROVAL_KEYS: Partial<Record<TerminalResumeProvider, { accept: string
   cursor: { accept: "y", acceptForSession: null, decline: "n" },
 };
 
-const PENDING_INPUT_SOURCES: ReadonlySet<string> = new Set(["claude", "codex", "cursor", "droid", "opencode", "pi", "muse"]);
+const PENDING_INPUT_SOURCES: ReadonlySet<string> = new Set(["claude", "codex", "cursor", "droid", "opencode", "pi", "muse", "copilot"]);
 
 export type AgentCliSessionActionDeps = {
   logger: Logger;

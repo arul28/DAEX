@@ -23,7 +23,7 @@ function text(value: unknown): string | null {
  * session grant DAEX keys itself (Claude, Cursor, Pi) and Codex's command
  * grant. Null for any other card, which keeps its generic label.
  */
-export function sessionAllowButtonLabel(request: PendingInputRequest | null | undefined): string | null {
+export function sessionAllowButtonLabel(request: Pick<PendingInputRequest, "source" | "providerMetadata"> | null | undefined): string | null {
   const meta = request?.providerMetadata;
   if (!request || !meta) return null;
   switch (request.source) {

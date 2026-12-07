@@ -1164,21 +1164,4 @@ describe("Claude resume_return dialog and MCP elicitations", () => {
     await expect(answered).resolves.toEqual({ action: "accept", content: { approval_choice: "ALLOW_RESOURCE_ALWAYS" } });
   });
 
-  it("gives up on an unanswered elicitation card so the turn can go on", async () => {
-    const events: AgentChatEventEnvelope[] = [];
-    await startClaudeChat(events);
-    vi.useFakeTimers();
-    try {
-      const answered = capturedClaudeOptions()!.onElicitation!(
-        { serverName: "askme", message: "OK?", requestedSchema: { type: "object", properties: {} } },
-        { signal: new AbortController().signal, requestId: "req-timeout" },
-      );
-      expect(events.some((entry) => entry.event.type === "approval_request")).toBe(true);
-      await vi.advanceTimersByTimeAsync(5 * 60_000);
-      await expect(answered).resolves.toEqual({ action: "cancel" });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
 });

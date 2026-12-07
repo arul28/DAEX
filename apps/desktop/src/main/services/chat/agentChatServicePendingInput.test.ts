@@ -171,6 +171,9 @@ describe("createAgentChatService", () => {
       });
 
       await sendPromise;
+      // The answer reaches canUseTool through the shared card path a few
+      // microtasks after the send settles.
+      await vi.waitFor(() => expect(permissionResult).not.toBeNull());
 
       if (response.decision === "decline") {
         expect(permissionResult).toEqual({ behavior: "deny", message: QUESTION_DECLINED_MODEL_MESSAGE });
@@ -606,9 +609,11 @@ describe("createAgentChatService", () => {
     );
 
     // The card outlives the process, its waiter does not: a DAEX Cloud Mac stops
-    // while an approval waits, and a brain can crash on any computer.
+    // while an approval waits, and a brain can crash on any computer. The
+    // allowed command never ran, so its receipt is honest: the request ended
+    // (cancelled), never an "accepted" for something that did not happen.
     it.each([
-      { decision: "accept" as const, resolution: "accepted" },
+      { decision: "accept" as const, resolution: "cancelled" },
       { decision: "decline" as const, resolution: "declined" },
     ])("continues a chat whose card a restart cut off, once, on $decision", async ({ decision, resolution }) => {
       const events: AgentChatEventEnvelope[] = [];

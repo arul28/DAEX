@@ -55,6 +55,11 @@ export type QuietTurnHandlerDeps<TManaged extends QuietTurnSession> = {
   /** The user owes an answer (an approval, a question). */
   pendingInputItemId: (managed: TManaged) => string | null;
   /**
+   * Raise the chat's Needs-you attention (and its notification) once, for a
+   * turn that has waited on the person past the quiet threshold.
+   */
+  raiseWaitingAttention?: (managed: TManaged, message: string) => void;
+  /**
    * A provider with its own reading of the silence (Codex's app-server).
    * Returns true when it handled the silence itself.
    */
@@ -90,11 +95,81 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     onActivityAfterQuiet: (sessionId, turnId) => dropCard(sessionId, turnId),
   });
 
+  /** The key a card's "Still waiting on you" is posted under, apart from its turn's quiet card; once per card. */
+  const waitingKey = (turnId: string, pendingItemId: string): string => `${turnId}#waiting_on_you#${pendingItemId}`;
+
   const dropCard = (sessionId: string, turnId: string): void => {
     const posted = cardTurnIds.get(sessionId);
     if (!posted) return;
-    posted.delete(turnId);
+    for (const key of [...posted]) {
+      if (key === turnId || key.startsWith(`${turnId}#waiting_on_you#`)) posted.delete(key);
+    }
     if (posted.size === 0) cardTurnIds.delete(sessionId);
+  };
+
+  /** Remember a posted key for this chat; false when it was already posted. */
+  const markPosted = (sessionId: string, key: string): boolean => {
+    const posted = cardTurnIds.get(sessionId) ?? new Set<string>();
+    if (posted.has(key)) return false;
+    posted.add(key);
+    while (posted.size > 64) {
+      const [oldest] = posted;
+      if (!oldest) break;
+      posted.delete(oldest);
+    }
+    cardTurnIds.set(sessionId, posted);
+    return true;
+  };
+
+  /**
+   * The turn is quiet because the agent waits on the person (an open card).
+   * The agent is not stuck, so this offers no Restart: it says "Still waiting
+   * on you", points at the open card, and raises the chat's Needs-you
+   * attention once. Posted once per silence; an answer that brings the agent
+   * back clears it, so a later real silence still gets the quiet card.
+   */
+  const postWaitingOnYou = (
+    managed: TManaged,
+    args: { turnId: string; pendingItemId: string; turnStartedAt: number; lastProgressAt: number; silentMs: number },
+  ): void => {
+    const sessionId = managed.session.id;
+    if (!markPosted(sessionId, waitingKey(args.turnId, args.pendingItemId))) return;
+    const provider = managed.session.provider;
+    const name = providerDisplayLabel(provider, "The agent");
+    const message = `Still waiting on you. ${name} is paused until you answer the open card.`;
+    logger.info("agent_chat.turn_waiting_on_you", {
+      sessionId,
+      provider,
+      turnId: args.turnId,
+      silentMs: args.silentMs,
+    });
+    deps.emitChatEvent(managed, {
+      type: "turn_health",
+      provider,
+      turnId: args.turnId,
+      state: "stalled",
+      reason: "waiting_on_input",
+      message,
+      turnStartedAt: new Date(args.turnStartedAt).toISOString(),
+      lastProgressAt: new Date(args.lastProgressAt).toISOString(),
+      detectedAt: nowIso(),
+      recoveryCount: 0,
+      // Nothing to recover: the agent is waiting on the person, not stuck.
+      supportedActions: [],
+      automaticRecoveryAttempted: false,
+      sourceSessionId: sessionId,
+      pendingItemId: args.pendingItemId,
+    });
+    deps.persistChatState(managed);
+    try {
+      deps.raiseWaitingAttention?.(managed, message);
+    } catch (error) {
+      // The reminder is posted; a failed Needs-you flag must not stop the watch.
+      logger.warn("agent_chat.turn_waiting_attention_failed", {
+        sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   };
 
   /** Post the quiet card (once per silence), mirrored into an orchestration parent. */
@@ -109,15 +184,7 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     },
   ): void => {
     const sessionId = managed.session.id;
-    const posted = cardTurnIds.get(sessionId) ?? new Set<string>();
-    if (posted.has(args.turnId)) return;
-    posted.add(args.turnId);
-    while (posted.size > 64) {
-      const [oldest] = posted;
-      if (!oldest) break;
-      posted.delete(oldest);
-    }
-    cardTurnIds.set(sessionId, posted);
+    if (!markPosted(sessionId, args.turnId)) return;
     const provider = managed.session.provider;
     const name = providerDisplayLabel(provider, "The agent");
     const message = `${name} hasn't answered in ${formatQuietMinutes(args.silentMs)}. Restart ${name}, or keep waiting.`;
@@ -196,15 +263,28 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       watchdog.clear(info.sessionId);
       return;
     }
-    if (deps.handleProviderQuiet?.(managed, info)) return;
+    // An open card explains the silence for every provider, so it is read
+    // before a provider's own quiet handling (Codex's claims every live
+    // runtime and would swallow the reminder). A dropped compaction end is
+    // still the provider's to repair.
+    const pendingItemId = info.phase !== "compaction" && deps.turnRunning(managed) ? deps.pendingInputItemId(managed) : null;
+    if (!pendingItemId && deps.handleProviderQuiet?.(managed, info)) return;
     // The watch is this turn's (a terminal event clears it), so a chat that
     // is still mid-turn is still in the turn that went quiet.
     if (!deps.turnRunning(managed)) {
       watchdog.clear(info.sessionId, info.turnId);
       return;
     }
-    if (deps.pendingInputItemId(managed)) {
-      logger.info("agent_chat.quiet_watch_suspended", { sessionId: info.sessionId, turnId: info.turnId, reason: "waiting_on_input" });
+    if (pendingItemId) {
+      // Not a stall: say so, once, and keep watching. The card waits for the
+      // person with no cutoff.
+      postWaitingOnYou(managed, {
+        turnId: info.turnId,
+        pendingItemId,
+        turnStartedAt: info.startedAt,
+        lastProgressAt: info.lastActivityAt,
+        silentMs: info.silentMs,
+      });
       watchdog.keepWaiting(info.sessionId, info.turnId);
       return;
     }
