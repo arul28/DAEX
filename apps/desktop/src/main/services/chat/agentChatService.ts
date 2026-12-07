@@ -69247,6 +69247,9 @@ export function createAgentChatService(args: {
         answers?: Record<string, string | string[]>;
         responseText?: string | null;
       }) => {
+        // A cancel is a Stop, a failed turn or a teardown closing the card,
+        // not a rejection: it must not queue a "rejected the plan" turn.
+        if (response.decision === "cancel") return;
         const approved = response.decision === "accept" || response.decision === "accept_for_session";
         const feedback = typeof response.responseText === "string" && response.responseText.trim().length
           ? response.responseText.trim()

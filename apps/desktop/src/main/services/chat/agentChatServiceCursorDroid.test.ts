@@ -454,8 +454,19 @@ describe("createAgentChatService", () => {
   });
 
   // A Stop ends the turn the card belongs to. Left open, the card kept the chat
-  // "Needs you", and a later Decline on it queued a whole new turn.
-  it("closes an open Cursor control question on Stop without starting a turn", async () => {
+  // "Needs you", and a later Decline on it queued a whole new turn. Closing it
+  // must not read as a decline or a rejection either.
+  it.each([
+    {
+      card: "question",
+      block: [
+        "```ade_request_user_input",
+        "{\"title\":\"Plan question\",\"questions\":[{\"id\":\"scope\",\"question\":\"Which scope?\",\"options\":[{\"label\":\"UI\"},{\"label\":\"API\"}]}]}",
+        "```",
+      ].join("\n"),
+    },
+    { card: "plan", block: "```ade_plan_approval{\"planDescription\":\"1. Inspect\\n2. Patch\"}```" },
+  ])("closes an open Cursor $card card on Stop without starting a turn", async ({ block }) => {
     process.env.CURSOR_API_KEY = "cursor-test-key";
     const events: AgentChatEventEnvelope[] = [];
     const { service } = createService({
@@ -474,11 +485,7 @@ describe("createAgentChatService", () => {
       message: {
         content: [{
           type: "text",
-          text: [
-            "```ade_request_user_input",
-            "{\"title\":\"Plan question\",\"questions\":[{\"id\":\"scope\",\"question\":\"Which scope?\",\"options\":[{\"label\":\"UI\"},{\"label\":\"API\"}]}]}",
-            "```",
-          ].join("\n"),
+          text: block,
         }],
       },
     });
@@ -487,7 +494,7 @@ describe("createAgentChatService", () => {
       (event): event is AgentChatEventEnvelope & {
         event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
       } => event.event.type === "approval_request"
-        && (event.event.detail as { request?: { title?: string } } | undefined)?.request?.title === "Plan question",
+        && typeof (event.event.detail as { control?: unknown } | undefined)?.control === "string",
     );
     expect(service.listPendingInputs({ sessionId: session.id }).requests).toHaveLength(1);
     const sendsBeforeStop = mockState.cursorSdkSendCalls.length;
@@ -498,8 +505,13 @@ describe("createAgentChatService", () => {
     expect(events).toContainEqual(expect.objectContaining({
       event: expect.objectContaining({ type: "pending_input_resolved", itemId: questionEvent.event.itemId, resolution: "cancelled" }),
     }));
-    await Promise.resolve();
-    expect(mockState.cursorSdkSendCalls.length).toBe(sendsBeforeStop);
+    // The next turn is the person's own message, and no turn ever carried a
+    // decline or a rejection the person never gave.
+    await service.sendMessage({ sessionId: session.id, text: "Go on." }, { awaitDispatch: true });
+    await vi.waitFor(() => expect(mockState.cursorSdkSendCalls.length).toBeGreaterThan(sendsBeforeStop));
+    const laterPrompts = mockState.cursorSdkSendCalls.slice(sendsBeforeStop).map((call) => String(call.promptText));
+    expect(laterPrompts.some((prompt) => prompt.includes("Go on."))).toBe(true);
+    expect(laterPrompts.some((prompt) => prompt.includes(QUESTION_DECLINED_MODEL_MESSAGE) || prompt.includes("rejected the plan"))).toBe(false);
   });
 
   it("keeps Cursor SDK approvals live when preview persistence fails", async () => {
