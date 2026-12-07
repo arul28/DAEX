@@ -815,21 +815,32 @@ func ctoFoldQuietTurns(
   source entries: [WorkTimelineRenderEntry]
 ) -> [WorkTimelineRenderEntry] {
   var quietTurnKeys: Set<String> = []
-  var quietTurnOrder: [String] = []
-  /// Turns that stay drawn: a person wrote in them, or something in them failed.
+  /// Every ended turn, in order, and when it ended: a child's report has no
+  /// message left to read these from (it is dropped before the thread).
+  var turnOrder: [String] = []
+  var endTimeByTurnKey: [String: String] = [:]
+  /// Turns that stay drawn: a person wrote in them, the CTO replied in words,
+  /// or something in them failed.
   var keptTurnKeys: Set<String> = []
   var wakeByTurnKey: [String: WorkChatMessage] = [:]
   for entry in entries {
     guard case .entry(let source) = entry.payload else { continue }
     switch source.payload {
-    case .turnEndMarker(let marker) where marker.quiet && marker.status == "completed":
-      if quietTurnKeys.insert(marker.turnId).inserted { quietTurnOrder.append(marker.turnId) }
-    case .message(let message) where message.role == "user":
+    case .turnEndMarker(let marker):
+      guard let key = normalizedWorkTurnId(marker.turnId), endTimeByTurnKey[key] == nil else { continue }
+      turnOrder.append(key)
+      endTimeByTurnKey[key] = marker.time
+      if marker.quiet && marker.status == "completed" { quietTurnKeys.insert(key) }
+    case .message(let message):
       guard let key = normalizedWorkTurnId(message.turnId ?? source.turnId) else { continue }
-      if message.writtenByAde || message.adeReason != nil {
-        if wakeByTurnKey[key] == nil { wakeByTurnKey[key] = message }
-      } else {
-        keptTurnKeys.insert(key)
+      if message.role == "assistant" {
+        if !message.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { keptTurnKeys.insert(key) }
+      } else if message.role == "user" {
+        if message.writtenByAde || message.adeReason != nil {
+          if wakeByTurnKey[key] == nil { wakeByTurnKey[key] = message }
+        } else {
+          keptTurnKeys.insert(key)
+        }
       }
     default:
       continue
@@ -845,32 +856,46 @@ func ctoFoldQuietTurns(
   }
   quietTurnKeys.subtract(keptTurnKeys)
   guard !quietTurnKeys.isEmpty else { return rows }
-  quietTurnOrder.removeAll { !quietTurnKeys.contains($0) }
-  let quietTurnIndex = Dictionary(uniqueKeysWithValues: quietTurnOrder.enumerated().map { ($1, $0) })
+  let turnIndex = Dictionary(uniqueKeysWithValues: turnOrder.enumerated().map { ($1, $0) })
+  var drawnTurnKeys: Set<String> = []
+  for row in rows {
+    if case .entry(let source) = row.payload, let key = normalizedWorkTurnId(source.turnId) { drawnTurnKeys.insert(key) }
+  }
+  /// A quiet turn with nothing left to draw (a child's report) joins the run beside it, once.
+  var claimedTurnKeys: Set<String> = []
+  func joinsRun(_ index: Int) -> Bool {
+    guard turnOrder.indices.contains(index) else { return false }
+    let key = turnOrder[index]
+    return quietTurnKeys.contains(key) && !drawnTurnKeys.contains(key) && !claimedTurnKeys.contains(key)
+  }
 
   var out: [WorkTimelineRenderEntry] = []
   var run: (first: WorkTimelineRenderEntry, source: WorkTimelineEntry, turnKeys: [String])?
   func flush() {
     guard let open = run else { return }
     run = nil
-    // A quiet turn with nothing left to draw (a child's report: its notice is
-    // hidden too) between two drawn ones is still part of the run.
     var keys = open.turnKeys
-    if let first = keys.first.flatMap({ quietTurnIndex[$0] }),
-       let last = keys.last.flatMap({ quietTurnIndex[$0] }),
-       first < last {
-      keys = Array(quietTurnOrder[first...last])
+    if var low = keys.first.flatMap({ turnIndex[$0] }), var high = keys.last.flatMap({ turnIndex[$0] }) {
+      while joinsRun(low - 1) { low -= 1 }
+      while joinsRun(high + 1) { high += 1 }
+      keys = turnOrder[low...high].filter { quietTurnKeys.contains($0) && !claimedTurnKeys.contains($0) }
     }
+    // Rows of a turn an earlier line already counted (split by a row with no turn) fold into it.
+    guard !keys.isEmpty else { return }
+    claimedTurnKeys.formUnion(keys)
     let turns = keys.map { key -> CtoQuietTurn in
       let wake = wakeByTurnKey[key]
       let title: String
       if let reason = wake?.adeReason {
         let hostLabel = wake?.adeReasonLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         title = hostLabel.isEmpty ? workAdeMessageReasonLabel(reason) : hostLabel
+      } else if let wake {
+        title = wake.scheduledWakeLine ?? "Scheduled check"
       } else {
-        title = wake?.scheduledWakeLine ?? "Scheduled check"
+        // No message left: the thread drops a child's report (its notice shows it).
+        title = workAdeMessageReasonLabel("cto_child_report")
       }
-      return CtoQuietTurn(id: key, time: wake?.timestamp ?? open.source.timestamp, title: title)
+      return CtoQuietTurn(id: key, time: wake?.timestamp ?? endTimeByTurnKey[key] ?? open.source.timestamp, title: title)
     }
     let id = "cto-quiet:\(open.first.id)"
     let entry = WorkTimelineEntry(

@@ -127,6 +127,8 @@ type TurnSegment = {
   quiet: boolean;
   /** Something in the turn failed: an error, or a tool that did not do what it was asked. */
   failed: boolean;
+  /** The agent wrote words in the turn (a `noReply` may follow a reply). */
+  replied: boolean;
   /** The turn scheduled a one-shot wake-up or loop tick. */
   schedulesWake: boolean;
   /** The turn opened with a delivered-wake header. */
@@ -168,6 +170,7 @@ function newSegment(timestamp: string): TurnSegment {
     personAuthored: false,
     quiet: false,
     failed: false,
+    replied: false,
     schedulesWake: false,
     wakeDivider: false,
     closed: false,
@@ -186,11 +189,13 @@ function splitTurnSegments(
   // A queued message keeps its place in the earlier turn when it is delivered,
   // so "a person started this turn" is read by turn id, not by row position.
   const promptedTurnIds = new Set<string>();
+  const personTurnIds = new Set<string>();
   for (const row of rows) {
-    if (row.event.type === "user_message" && !row.event.metadata?.scheduledWake) {
-      const turnId = groupedEnvelopeTurnId(row);
-      if (turnId) promptedTurnIds.add(turnId);
-    }
+    if (row.event.type !== "user_message") continue;
+    const turnId = groupedEnvelopeTurnId(row);
+    if (!turnId) continue;
+    if (!row.event.metadata?.scheduledWake) promptedTurnIds.add(turnId);
+    if (!isHostAuthoredMessage(row.event.metadata)) personTurnIds.add(turnId);
   }
   const segments: TurnSegment[] = [];
   let current: TurnSegment | null = null;
@@ -219,6 +224,7 @@ function splitTurnSegments(
     if (event.type === "user_message" && !event.metadata?.scheduledWake) segment.prompted = true;
     if (event.type === "user_message" && !isHostAuthoredMessage(event.metadata)) segment.personAuthored = true;
     if (event.type === "scheduled_wake_divider") segment.wakeDivider = true;
+    if (event.type === "text" && event.text.trim()) segment.replied = true;
     if (
       event.type === "error"
       || (event.type === "work_log_group" && event.entries.some((entry) => toolFailed(entry.status, entry.result)))
@@ -241,6 +247,7 @@ function splitTurnSegments(
   }
   for (const segment of segments) {
     if (segment.turnId && promptedTurnIds.has(segment.turnId)) segment.prompted = true;
+    if (segment.turnId && personTurnIds.has(segment.turnId)) segment.personAuthored = true;
   }
   return segments;
 }
@@ -268,11 +275,12 @@ function toolFailed(status: string | undefined, result: unknown): boolean {
 
 /**
  * A turn DAEX started that completed telling the person nothing. A person's
- * message answered with a reaction is not one, and neither is a turn where
- * something failed: what didn't work is news.
+ * message answered with a reaction is not one, nor a turn where the agent
+ * replied in words before `noReply`, nor one where something failed: what
+ * didn't work is news. iOS `ctoFoldQuietTurns`.
  */
 function isQuietTurn(segment: TurnSegment): boolean {
-  return segment.closed && segment.quiet && !segment.personAuthored && !segment.failed;
+  return segment.closed && segment.quiet && !segment.personAuthored && !segment.replied && !segment.failed;
 }
 
 /** Started by the agent's own wake-up: no person started it, and it follows a wake-up or opens with one. */

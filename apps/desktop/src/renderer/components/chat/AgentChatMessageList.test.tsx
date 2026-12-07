@@ -434,6 +434,10 @@ describe("AgentChatMessageList — the CTO's quiet turns", () => {
       cronWake(11, "w-4"),
       at(12, { type: "error", message: "Couldn't reach the build server", turnId: "w-4" }),
       ...quietEnd(13, "w-4"),
+      // Nor a turn where the CTO replied in words before ending quietly.
+      cronWake(14, "w-5"),
+      at(15, { type: "text", text: "The release build went green.", turnId: "w-5" }),
+      ...quietEnd(16, "w-5"),
     ], { sessionId: "cto-1" });
 
     const runs = view.container.querySelectorAll("[data-wake-chain]");
@@ -442,8 +446,9 @@ describe("AgentChatMessageList — the CTO's quiet turns", () => {
       expect.stringContaining("1 quiet check, nothing new"),
     ]);
     expect(view.container.textContent).toContain("thanks!");
-    // The failed wake (w-4) is the only one drawn.
+    // The failed wake (w-4) and the replied one (w-5) stay drawn.
     expect(view.container.textContent?.split("Watch main").length).toBeGreaterThan(1);
+    expect(view.container.textContent).toContain("The release build went green.");
 
     const shownWakes = view.container.textContent?.split("Watch main").length;
     fireEvent.click(runs[0]!);
