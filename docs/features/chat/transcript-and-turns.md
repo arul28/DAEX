@@ -581,7 +581,10 @@ still names `.ade/transcripts/<sessionId>.chat.jsonl` (that column syncs);
   stops tasks.
 - **Codex staged messages:** a rejected steer goes to `thread/queue/add`;
   an inline one rejected only by an automatic compaction is steered into the
-  same turn once the compaction ends (`steerAfterCompactionIds`);
+  same turn once the compaction ends (`steerAfterCompactionIds`), in queue
+  order. While a message comes off the queue to be steered, edit and cancel
+  are refused; a refused steer goes back in its place, a queue-clearing Stop
+  cancels it, and a failed requeue says "no longer queued";
   `cancelSteer` re-reads the server queue (`clientUserMessageId` = `steerId`).
   Failed deletes or unreadable queues keep the chip. `moveSteer` sends the
   whole queue in its new order to `thread/queue/reorder`; submissions DAEX has

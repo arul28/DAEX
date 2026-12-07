@@ -3724,12 +3724,16 @@ type CodexRuntime = {
    */
   queuedSteerRowsBySteerId: Map<string, Omit<AcceptedCodexSteer, "turnId" | "acceptedAt">>;
   /**
-   * Of those, the ones sent to go into the running turn that Codex staged only
-   * because a compaction was running (it refuses `turn/steer` then). When an
-   * automatic compaction ends and the turn keeps going they join it
-   * (`steerCodexMessagesHeldByCompaction`); the turn's end clears the set.
+   * Queued steer ids meant for the running turn, staged only because an
+   * automatic compaction refused `turn/steer`. They join the turn when the
+   * compaction ends (`steerCodexMessagesHeldByCompaction`); the turn's end
+   * clears the set.
    */
   steerAfterCompactionIds: Set<string>;
+  /** Steer ids coming off Codex's queue into the running turn right now; an edit or a cancel waits. */
+  steersBeingSent: Set<string>;
+  /** Of those, the ones a queue-clearing Stop took: cancelled, not requeued, when their steer fails. */
+  cancelAfterSendIds: Set<string>;
   backgroundTerminalsByProcessId: Map<string, { command: string; cwd: string | null; itemId: string | null }>;
   userShellItemIds: Set<string>;
   memoryMode: "enabled" | "disabled" | null;
@@ -8501,10 +8505,9 @@ function codexTurnRejectsSteer(runtime: CodexRuntime): boolean {
 }
 
 /**
- * Codex refuses `turn/steer` only because automatic compactions are running in
- * a turn that keeps going after them. A manual compaction is a turn of its
- * own, and a review refuses steers until it ends; both send their queue at the
- * turn's end anyway.
+ * True when the only reason Codex refuses `turn/steer` is automatic compaction
+ * in a turn that continues after it. A manual `/compact` (a turn of its own)
+ * or a review returns false: both send their queue at the turn's end anyway.
  */
 function codexAutoCompactionHoldsSteer(runtime: CodexRuntime): boolean {
   if (!isCodexCompactionActive(runtime) || isCodexReviewTurnActive(runtime)) return false;
@@ -52396,6 +52399,8 @@ export function createAgentChatService(args: {
       // compaction phase and watches the turn mid-turn from here.
       failOpenCodexCompactions(managed, runtime, "timed_out");
       quietTurns.compaction(info.sessionId, "closed", null, info.turnId);
+      // What the compaction held back joins the turn, as at a compaction's end.
+      void steerCodexMessagesHeldByCompaction(managed, runtime);
       return true;
     }
     void reconcileCodexSilentTurn(
@@ -54389,6 +54394,8 @@ export function createAgentChatService(args: {
       queuedSubmissionBySteerId: new Map<string, string>(),
       queuedSteerRowsBySteerId: new Map(),
       steerAfterCompactionIds: new Set<string>(),
+      steersBeingSent: new Set<string>(),
+      cancelAfterSendIds: new Set<string>(),
       backgroundTerminalsByProcessId: new Map(),
       userShellItemIds: new Set<string>(),
       memoryMode: null,
@@ -78395,11 +78402,14 @@ export function createAgentChatService(args: {
         }
         // Meant for this turn and staged only because an automatic compaction
         // is running: it joins the turn once the compaction ends. Read before
-        // the request, which the compaction's end can overtake.
+        // the request, which the compaction's end can overtake. A person's
+        // message to a busy CTO stays a turn of its own, as it was: joining
+        // the turn unwrapped it would get no quick reply.
         const heldByCompaction = dispatchMode === "inline"
-          && Boolean(managed.session.threadId && deliveredTurnId)
+          && deliveredTurnId != null
           && codexAutoCompactionHoldsSteer(runtime)
-          && !isCodexGoalSlashInput(trimmed);
+          && !isCodexGoalSlashInput(trimmed)
+          && !ctoMidTaskEligible;
         // Recorded before the request: when the turn has just ended, Codex can
         // start the queued message (its `turn/started`) before this resolves.
         runtime.queuedSteerRowsBySteerId.set(steerId, {
@@ -78443,8 +78453,8 @@ export function createAgentChatService(args: {
         persistChatState(managed);
         if (heldByCompaction && runtime.activeTurnId === deliveredTurnId) {
           runtime.steerAfterCompactionIds.add(steerId);
-          // The compaction ended while the request was out: no end is left to send it.
-          if (!codexTurnRejectsSteer(runtime)) void steerCodexMessagesHeldByCompaction(managed, runtime);
+          // The compaction may have ended while the request was out, with no end left to send it.
+          void steerCodexMessagesHeldByCompaction(managed, runtime);
         }
         return { steerId, queued: true };
       }
@@ -79241,17 +79251,21 @@ export function createAgentChatService(args: {
    * queue on every client and in the saved transcript; without it the queued
    * row rebuilds the chip on every load and the next click is refused again.
    */
-  const steerNoLongerQueued = (managed: ManagedChatSession, steerId: string): Error => {
+  const steerNoLongerQueued = (
+    managed: ManagedChatSession,
+    steerId: string,
+    notice: { kind: "info" | "warning"; message: string } = { kind: "info", message: STEER_NO_LONGER_QUEUED_MESSAGE },
+  ): Error => {
     claimSteerSettlement(managed, steerId);
     emitChatEvent(managed, {
       type: "system_notice",
-      noticeKind: "info",
+      noticeKind: notice.kind,
       steerId,
-      message: STEER_NO_LONGER_QUEUED_MESSAGE,
+      message: notice.message,
       turnId: managed.runtime?.activeTurnId ?? undefined,
     });
     persistChatState(managed);
-    return new Error(STEER_NO_LONGER_QUEUED_MESSAGE);
+    return new Error(notice.message);
   };
 
   const cancelSteer = async (args: AgentChatCancelSteerArgs): Promise<void> => {
@@ -79280,6 +79294,7 @@ export function createAgentChatService(args: {
       removed = true;
       persistChatState(managed);
     } else if (runtime?.kind === "codex") {
+      assertCodexSteerNotBeingSent(runtime, steerId);
       const submissionId = runtime.queuedSubmissionBySteerId.get(steerId)
         ?? await recoverCodexQueueSubmissionId(managed, runtime, steerId);
       const threadId = managed.session.threadId;
@@ -79413,6 +79428,7 @@ export function createAgentChatService(args: {
       return;
     }
     if (runtime?.kind === "codex") {
+      assertCodexSteerNotBeingSent(runtime, steerId);
       // Same lost-mapping case as cancelSteer: recover from the server queue
       // before deciding the message is gone, or an edit after a restart is a
       // silent no-op.
@@ -79587,33 +79603,24 @@ export function createAgentChatService(args: {
     }
   };
 
-  /**
-   * "Send during turn" on a message waiting on Codex's own queue. With a turn
-   * running, the submission comes off the queue and joins that turn as a
-   * `turn/steer` (put back on the queue if the steer is refused). With none,
-   * `thread/queue/start` runs that submission now as its own turn.
-   *
-   * `intoRunningTurnOnly` (DAEX's own delivery after a compaction, nobody
-   * clicked): with no turn running it leaves the message to the queue's own
-   * start, and a message no longer on the queue is `{ dispatchedAt: null }`
-   * with no notice, since that message was sent or removed already.
-   */
-  const dispatchCodexQueuedSubmission = async (
-    managed: ManagedChatSession,
+  /** A message on Codex's queue as DAEX reads it there, with the submissions queued after it. */
+  type ResolvedCodexQueueSubmission = {
+    submissionId: string;
+    input: unknown[];
+    row: Omit<AcceptedCodexSteer, "turnId" | "acceptedAt">;
+    /** The submissions queued after it, in order: a refused steer goes back in front of them. */
+    followingSubmissionIds: string[];
+  };
+
+  const resolveCodexQueueSubmission = (
     runtime: CodexRuntime,
-    steerId: string,
-    options?: { intoRunningTurnOnly?: boolean },
-  ): Promise<AgentChatDispatchSteerResult> => {
-    const automatic = options?.intoRunningTurnOnly === true;
-    const threadId = managed.session.threadId;
-    if (!threadId || !codexServerSupportsThreadQueue(runtime.serverVersion)) return { dispatchedAt: null };
-    const submission = (await listCodexQueueSubmissions(runtime, threadId))
-      .find((entry) => String(entry.clientUserMessageId ?? "").trim() === steerId);
+    submissions: CodexQueueSubmission[],
+    index: number,
+  ): ResolvedCodexQueueSubmission | null => {
+    const submission = submissions[index];
     const submissionId = String(submission?.id ?? "").trim();
-    if (!submission || !submissionId) {
-      if (automatic) return { dispatchedAt: null };
-      throw steerNoLongerQueued(managed, steerId);
-    }
+    const steerId = String(submission?.clientUserMessageId ?? "").trim();
+    if (!submission || !submissionId || !steerId) return null;
     const input = Array.isArray(submission.input) ? submission.input : [];
     const inputText = input
       .flatMap((entry) => {
@@ -79629,122 +79636,257 @@ export function createAgentChatService(args: {
       attachments: [],
       contextAttachments: [],
     };
-    if (!runtime.activeTurnId) {
-      if (automatic) return { dispatchedAt: null };
-      runtime.queuedSteerRowsBySteerId.set(steerId, row);
-      await runtime.request("thread/queue/start", { threadId, queuedSubmissionId: submissionId });
-      return { dispatchedAt: Date.now() };
-    }
-    // A compaction or review that started while the queue was listed refuses
-    // the steer; left on the queue, the message keeps its place.
-    if (automatic && codexTurnRejectsSteer(runtime)) return { dispatchedAt: null };
-    const deleted = await runtime.request<{ deleted?: boolean }>("thread/queue/delete", {
-      threadId,
-      queuedSubmissionId: submissionId,
+    const followingSubmissionIds = submissions.slice(index + 1).flatMap((entry) => {
+      const id = String(entry.id ?? "").trim();
+      return id ? [id] : [];
     });
-    // Already taken off the queue (it started) between the list and the delete.
-    if (deleted?.deleted === false) {
-      if (automatic) return { dispatchedAt: null };
-      throw steerNoLongerQueued(managed, steerId);
-    }
-    runtime.queuedSubmissionBySteerId.delete(steerId);
-    let deliveredTurnId = runtime.activeTurnId;
-    const steer = (expectedTurnId: string) => runtime.request("turn/steer", {
-      threadId,
-      expectedTurnId,
-      input,
-      clientUserMessageId: steerId,
-    });
+    return { submissionId, input, row, followingSubmissionIds };
+  };
+
+  /** The message DAEX queued under `steerId`, as Codex's queue holds it now; null once it is gone. */
+  const findCodexQueueSubmission = async (
+    runtime: CodexRuntime,
+    threadId: string,
+    steerId: string,
+  ): Promise<ResolvedCodexQueueSubmission | null> => {
+    const submissions = await listCodexQueueSubmissions(runtime, threadId);
+    const index = submissions.findIndex((entry) => String(entry.clientUserMessageId ?? "").trim() === steerId);
+    return index === -1 ? null : resolveCodexQueueSubmission(runtime, submissions, index);
+  };
+
+  /** Refuses an edit or a cancel while the message is coming off Codex's queue to be steered. */
+  const assertCodexSteerNotBeingSent = (runtime: CodexRuntime, steerId: string): void => {
+    if (runtime.steersBeingSent.has(steerId)) throw new Error("This message is being sent right now.");
+  };
+
+  /**
+   * Puts a message whose steer did not happen back on Codex's queue, in front
+   * of the submissions that followed it, and starts the queue when its turn
+   * already ended (that end started the queue without it). When even that
+   * fails the message is gone from Codex: its row says so instead of reading
+   * "Queued" forever.
+   */
+  const requeueCodexSubmission = async (
+    managed: ManagedChatSession,
+    runtime: CodexRuntime,
+    threadId: string,
+    queued: ResolvedCodexQueueSubmission,
+    turnId: string,
+  ): Promise<void> => {
+    const steerId = queued.row.steerId;
+    let requeuedId: string | null;
     try {
-      try {
-        await steer(deliveredTurnId);
-      } catch (error) {
-        const mismatch = parseCodexActiveTurnMismatch(error);
-        if (!mismatch || mismatch.expectedTurnId !== deliveredTurnId) throw error;
-        adoptCodexActiveTurnId(managed, runtime, logger, mismatch.foundTurnId, "turn_steer_mismatch");
-        deliveredTurnId = mismatch.foundTurnId;
-        await steer(deliveredTurnId);
+      const requeued = await runtime.request("thread/queue/add", { threadId, input: queued.input, clientUserMessageId: steerId });
+      requeuedId = readCodexQueueSubmissionId(requeued);
+    } catch (error) {
+      logger.warn("codex.queue.requeue_failed", { sessionId: managed.session.id, steerId, error: getErrorMessage(error) });
+      runtime.queuedSteerRowsBySteerId.delete(steerId);
+      runtime.steerAfterCompactionIds.delete(steerId);
+      steerNoLongerQueued(managed, steerId, { kind: "warning", message: "This message could not be sent and is no longer queued." });
+      return;
+    }
+    if (requeuedId) await restoreCodexQueuePosition(managed, runtime, threadId, queued, requeuedId);
+    if (!isInterruptedCodexTurn(runtime, turnId)) void startCodexQueuedFollowUp(managed, runtime);
+  };
+
+  /** Moves a requeued submission back in front of the ones that followed it. Best effort. */
+  const restoreCodexQueuePosition = async (
+    managed: ManagedChatSession,
+    runtime: CodexRuntime,
+    threadId: string,
+    queued: ResolvedCodexQueueSubmission,
+    requeuedId: string,
+  ): Promise<void> => {
+    const steerId = queued.row.steerId;
+    runtime.queuedSubmissionBySteerId.set(steerId, requeuedId);
+    try {
+      const ids = (await listCodexQueueSubmissions(runtime, threadId))
+        .flatMap((entry) => {
+          const id = String(entry.id ?? "").trim();
+          return id && id !== requeuedId ? [id] : [];
+        });
+      const next = queued.followingSubmissionIds.map((id) => ids.indexOf(id)).find((index) => index !== -1);
+      if (next !== undefined) {
+        ids.splice(next, 0, requeuedId);
+        await runtime.request("thread/queue/reorder", { threadId, queuedSubmissionIds: ids });
       }
     } catch (error) {
-      // Refused: back on Codex's queue, so the message still runs after the turn.
-      const requeued = await runtime.request("thread/queue/add", { threadId, input, clientUserMessageId: steerId })
-        .catch(() => null);
-      const requeuedId = readCodexQueueSubmissionId(requeued);
-      if (requeuedId) runtime.queuedSubmissionBySteerId.set(steerId, requeuedId);
-      throw error;
+      logger.warn("codex.queue.requeue_reorder_failed", { sessionId: managed.session.id, steerId, error: getErrorMessage(error) });
     }
-    runtime.queuedSteerRowsBySteerId.delete(steerId);
-    claimSteerSettlement(managed, steerId);
-    const accepted: AcceptedCodexSteer = { ...row, turnId: deliveredTurnId, acceptedAt: nowIso() };
-    const acceptedForTurn = runtime.acceptedSteersByTurnId.get(deliveredTurnId) ?? new Map<string, AcceptedCodexSteer>();
-    acceptedForTurn.set(steerId, accepted);
-    runtime.acceptedSteersByTurnId.set(deliveredTurnId, acceptedForTurn);
-    evictOldestEntries(runtime.acceptedSteersByTurnId, 64);
-    emitAcceptedCodexSteerState(managed, accepted, "accepted");
-    persistChatState(managed);
+  };
+
+  /**
+   * Takes a queued message off Codex's queue and steers it into the running
+   * turn. Returns the turn it joined, or null when Codex started it first. A
+   * refused steer, or a Stop that landed while the message was taken off the
+   * queue, puts it back in its place (`requeueCodexSubmission`) and throws;
+   * one a queue-clearing Stop took meanwhile is cancelled instead. An edit or
+   * a cancel during the send is refused (`assertCodexSteerNotBeingSent`).
+   */
+  const steerCodexSubmissionIntoTurn = async (
+    managed: ManagedChatSession,
+    runtime: CodexRuntime,
+    threadId: string,
+    queued: ResolvedCodexQueueSubmission,
+    turnId: string,
+  ): Promise<string | null> => {
+    const { submissionId, input, row } = queued;
+    const steerId = row.steerId;
+    // A person's "Send during turn" and the compaction drain can reach the same message.
+    assertCodexSteerNotBeingSent(runtime, steerId);
+    runtime.steersBeingSent.add(steerId);
+    try {
+      const deleted = await runtime.request<{ deleted?: boolean }>("thread/queue/delete", {
+        threadId,
+        queuedSubmissionId: submissionId,
+      });
+      // Already taken off the queue (it started) between the list and the delete.
+      if (deleted?.deleted === false) return null;
+      runtime.queuedSubmissionBySteerId.delete(steerId);
+      let deliveredTurnId = turnId;
+      const steer = (expectedTurnId: string) => runtime.request("turn/steer", {
+        threadId,
+        expectedTurnId,
+        input,
+        clientUserMessageId: steerId,
+      });
+      try {
+        if (isInterruptedCodexTurn(runtime, turnId)) throw new Error("The turn was stopped before this message was sent.");
+        try {
+          await steer(deliveredTurnId);
+        } catch (error) {
+          const mismatch = parseCodexActiveTurnMismatch(error);
+          if (!mismatch || mismatch.expectedTurnId !== deliveredTurnId) throw error;
+          adoptCodexActiveTurnId(managed, runtime, logger, mismatch.foundTurnId, "turn_steer_mismatch");
+          deliveredTurnId = mismatch.foundTurnId;
+          await steer(deliveredTurnId);
+        }
+      } catch (error) {
+        if (runtime.cancelAfterSendIds.has(steerId)) {
+          // A queue-clearing Stop took it mid-steer.
+          runtime.queuedSteerRowsBySteerId.delete(steerId);
+          runtime.steerAfterCompactionIds.delete(steerId);
+          finalizeCancelledSteer(managed, steerId, deliveredTurnId);
+        } else {
+          // Not delivered: back on Codex's queue, so the message still runs after the turn.
+          await requeueCodexSubmission(managed, runtime, threadId, queued, deliveredTurnId);
+        }
+        throw error;
+      }
+      runtime.queuedSteerRowsBySteerId.delete(steerId);
+      claimSteerSettlement(managed, steerId);
+      const accepted: AcceptedCodexSteer = { ...row, turnId: deliveredTurnId, acceptedAt: nowIso() };
+      const acceptedForTurn = runtime.acceptedSteersByTurnId.get(deliveredTurnId) ?? new Map<string, AcceptedCodexSteer>();
+      acceptedForTurn.set(steerId, accepted);
+      runtime.acceptedSteersByTurnId.set(deliveredTurnId, acceptedForTurn);
+      evictOldestEntries(runtime.acceptedSteersByTurnId, 64);
+      emitAcceptedCodexSteerState(managed, accepted, "accepted");
+      persistChatState(managed);
+      return deliveredTurnId;
+    } finally {
+      runtime.steersBeingSent.delete(steerId);
+      runtime.cancelAfterSendIds.delete(steerId);
+    }
+  };
+
+  /**
+   * "Send during turn" on a message waiting on Codex's own queue. With a turn
+   * running, the submission comes off the queue and joins that turn as a
+   * `turn/steer` (put back on the queue if the steer is refused). With none,
+   * `thread/queue/start` runs that submission now as its own turn.
+   */
+  const dispatchCodexQueuedSubmission = async (
+    managed: ManagedChatSession,
+    runtime: CodexRuntime,
+    steerId: string,
+  ): Promise<AgentChatDispatchSteerResult> => {
+    const threadId = managed.session.threadId;
+    if (!threadId || !codexServerSupportsThreadQueue(runtime.serverVersion)) return { dispatchedAt: null };
+    const queued = await findCodexQueueSubmission(runtime, threadId, steerId);
+    if (!queued) throw steerNoLongerQueued(managed, steerId);
+    if (!runtime.activeTurnId) {
+      runtime.queuedSteerRowsBySteerId.set(steerId, queued.row);
+      await runtime.request("thread/queue/start", { threadId, queuedSubmissionId: queued.submissionId });
+      return { dispatchedAt: Date.now() };
+    }
+    const deliveredTurnId = await steerCodexSubmissionIntoTurn(managed, runtime, threadId, queued, runtime.activeTurnId);
+    if (!deliveredTurnId) throw steerNoLongerQueued(managed, steerId);
     return { dispatchedAt: Date.now() };
   };
 
   /**
-   * Sends the messages Codex staged only because a compaction was running
-   * (`steerAfterCompactionIds`) into the turn that kept going after it, oldest
-   * first, through the same path as "Send during turn". It stops when the turn
-   * ends (the queue's own start sends the rest), another compaction starts (its
-   * end calls this again), a usage limit holds the queue, or Codex refuses a
-   * steer (that message is put back on the queue and waits as before). One
-   * pass per runtime at a time; a message marked during a pass is still sent
-   * by that pass.
+   * The running Codex turn that may take the messages an automatic compaction
+   * held back, or null: a live turn that is not a `/compact` turn (it ends
+   * right after its compaction), not being stopped, not compacting or in a
+   * review, and not held by a usage limit.
+   */
+  const codexTurnTakingHeldSteers = (managed: ManagedChatSession, runtime: CodexRuntime): string | null => {
+    const turnId = runtime.activeTurnId;
+    if (
+      !turnId
+      || managed.closed
+      || managed.runtime !== runtime
+      || compactOnlyTurns.has(turnId)
+      || isInterruptedCodexTurn(runtime, turnId)
+      || codexTurnRejectsSteer(runtime)
+      || usageLimitHoldsQueue(managed)
+    ) return null;
+    return turnId;
+  };
+
+  /**
+   * Sends the messages an automatic compaction held on Codex's queue
+   * (`steerAfterCompactionIds`) into the turn that kept going after it, in the
+   * queue's current order. It stops when that turn can no longer take them
+   * (`codexTurnTakingHeldSteers`: the turn's end sends the rest, a new
+   * compaction's end calls this again) or a steer fails (that message is back
+   * in its place and waits for the turn's end). One pass per runtime at a
+   * time; a message marked during a pass is sent by that pass.
    */
   const codexCompactionSteerDrains = new WeakSet<CodexRuntime>();
   const steerCodexMessagesHeldByCompaction = async (
     managed: ManagedChatSession,
     runtime: CodexRuntime,
   ): Promise<void> => {
-    if (!runtime.steerAfterCompactionIds.size || codexCompactionSteerDrains.has(runtime)) return;
+    const threadId = managed.session.threadId;
+    if (!threadId || !runtime.steerAfterCompactionIds.size || codexCompactionSteerDrains.has(runtime)) return;
     codexCompactionSteerDrains.add(runtime);
     try {
-      for (;;) {
-        const steerId = runtime.steerAfterCompactionIds.values().next().value;
-        if (steerId === undefined) return;
-        if (
-          managed.closed
-          || managed.runtime !== runtime
-          || !runtime.activeTurnId
-          // A `/compact` turn ends right after its compaction; nothing joins it.
-          || compactOnlyTurns.has(runtime.activeTurnId)
-          || codexTurnRejectsSteer(runtime)
-          || usageLimitHoldsQueue(managed)
-        ) return;
+      while (runtime.steerAfterCompactionIds.size) {
+        const turnId = codexTurnTakingHeldSteers(managed, runtime);
+        if (!turnId) return;
         // Removed, or already taken into a turn.
-        if (!runtime.queuedSteerRowsBySteerId.has(steerId)) {
-          runtime.steerAfterCompactionIds.delete(steerId);
-          continue;
+        for (const steerId of runtime.steerAfterCompactionIds) {
+          if (!runtime.queuedSteerRowsBySteerId.has(steerId)) runtime.steerAfterCompactionIds.delete(steerId);
         }
-        const turnId = runtime.activeTurnId;
-        let result: AgentChatDispatchSteerResult;
+        let steerId: string | undefined;
         try {
-          result = await dispatchCodexQueuedSubmission(managed, runtime, steerId, { intoRunningTurnOnly: true });
+          const submissions = await listCodexQueueSubmissions(runtime, threadId);
+          // Read again after the await: the turn may have ended, been stopped or started compacting.
+          if (codexTurnTakingHeldSteers(managed, runtime) !== turnId) return;
+          const index = submissions.findIndex((entry) => (
+            runtime.steerAfterCompactionIds.has(String(entry.clientUserMessageId ?? "").trim())
+          ));
+          const queued = index === -1 ? null : resolveCodexQueueSubmission(runtime, submissions, index);
+          // None of them is on the queue any more: sent, or removed.
+          if (!queued) {
+            runtime.steerAfterCompactionIds.clear();
+            return;
+          }
+          steerId = queued.row.steerId;
+          const deliveredTurnId = await steerCodexSubmissionIntoTurn(managed, runtime, threadId, queued, turnId);
+          runtime.steerAfterCompactionIds.delete(steerId);
+          if (deliveredTurnId) {
+            logger.info("codex.steer_after_compaction", { sessionId: managed.session.id, steerId, turnId: deliveredTurnId });
+          }
         } catch (error) {
           logger.warn("codex.steer_after_compaction_failed", {
             sessionId: managed.session.id,
-            steerId,
+            ...(steerId ? { steerId } : {}),
             error: getErrorMessage(error),
           });
-          // The turn ended under the steer, after its end started the queue:
-          // the message went back on a queue nothing would start until the next turn.
-          if (!runtime.activeTurnId) void startCodexQueuedFollowUp(managed, runtime);
           return;
         }
-        if (result.dispatchedAt == null) {
-          // Gone from Codex's queue: sent, or removed. Otherwise the turn
-          // ended or a compaction started, and the loop's checks stop here.
-          if (!runtime.queuedSteerRowsBySteerId.has(steerId) || (runtime.activeTurnId === turnId && !codexTurnRejectsSteer(runtime))) {
-            runtime.steerAfterCompactionIds.delete(steerId);
-          }
-          continue;
-        }
-        runtime.steerAfterCompactionIds.delete(steerId);
-        logger.info("codex.steer_after_compaction", { sessionId: managed.session.id, steerId, turnId: runtime.activeTurnId });
       }
     } finally {
       codexCompactionSteerDrains.delete(runtime);
@@ -81286,6 +81428,12 @@ export function createAgentChatService(args: {
         if (internalOptions.keepProviderQueue || !stopModeClearsQueue(mode)) return;
         const queuedSteerIds = new Set([...runtime.queuedSubmissionBySteerId.keys(), ...runtime.queuedSteerRowsBySteerId.keys()]);
         for (const steerId of queuedSteerIds) {
+          // Mid-steer: the Stop ends its turn, so the steer fails and the message is cancelled then.
+          if (runtime.steersBeingSent.has(steerId)) {
+            runtime.cancelAfterSendIds.add(steerId);
+            result.cancelledQueuedCount += 1;
+            continue;
+          }
           try {
             if (await cancelSteerWithoutReview({ sessionId, steerId })) result.cancelledQueuedCount += 1;
           } catch (error) {

@@ -529,18 +529,21 @@ describe("createAgentChatService", () => {
       )).toBe(true);
     });
 
-    it("sends a message an automatic compaction staged into the turn once the compaction ends", async () => {
+    it("sends the messages an automatic compaction staged into the turn once it ends, in queue order", async () => {
       // Codex refuses turn/steer while it compacts, so a message meant for the
       // running turn (a child's report, another agent's note) went on Codex's
       // queue and waited for the whole turn to end. A CTO never queues, so its
       // reports read "Queued" for as long as that turn ran.
       const { service, session } = await setupQueuedCodexTurn();
-      const { steerId: inlineId } = await service.steer({ sessionId: session.id, text: "child finished", dispatchMode: "inline" });
+      const { steerId: firstId } = await service.steer({ sessionId: session.id, text: "first report", dispatchMode: "inline" });
       const { steerId: afterTurnId } = await service.steer({ sessionId: session.id, text: "after the turn" });
+      const { steerId: secondId } = await service.steer({ sessionId: session.id, text: "second report", dispatchMode: "inline" });
+      // The person moved the second report to the top of the queue.
       mockState.codexResponseOverrides.set("thread/queue/list", {
         data: [
-          { id: "sub-inline", clientUserMessageId: inlineId, input: [{ type: "text", text: "child finished" }] },
+          { id: "sub-second", clientUserMessageId: secondId, input: [{ type: "text", text: "second report" }] },
           { id: "sub-after", clientUserMessageId: afterTurnId, input: [{ type: "text", text: "after the turn" }] },
+          { id: "sub-first", clientUserMessageId: firstId, input: [{ type: "text", text: "first report" }] },
         ],
         nextCursor: null,
       });
@@ -554,13 +557,14 @@ describe("createAgentChatService", () => {
       });
 
       await vi.waitFor(() => {
-        expect(steers().map((payload) => (payload.params as { clientUserMessageId?: string }).clientUserMessageId)).toEqual([inlineId]);
+        expect(steers().map((payload) => (payload.params as { clientUserMessageId?: string }).clientUserMessageId))
+          .toEqual([secondId, firstId]);
       });
       const deleted = mockState.codexRequestPayloads
         .filter((payload) => payload.method === "thread/queue/delete")
         .map((payload) => (payload.params as { queuedSubmissionId?: string }).queuedSubmissionId);
       // "Send after turn" keeps its place on Codex's queue.
-      expect(deleted).toEqual(["sub-inline"]);
+      expect(deleted).toEqual(["sub-second", "sub-first"]);
     });
 
     it("runs the turn Codex starts from its own queue as the queued message's turn", async () => {
