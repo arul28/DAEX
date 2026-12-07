@@ -7310,16 +7310,28 @@ export function AgentChatPane({
   // model string stand in. An existing chat must never fall back to an empty
   // model: the composer would show "Select model" for a chat that already ran,
   // and a pick made there would be dropped on send.
-  const selectedSessionModelId = useMemo(() => {
+  const selectedSessionKnownModelId = useMemo(() => {
     if (!selectedSessionId) return null;
     const fromSummary = selectedSession ? resolveSessionComposerModelId(selectedSession, harnessPresets) : null;
     if (fromSummary) return fromSummary;
     const fromTranscript = renderedSessionId === selectedSessionId
       ? resolveTranscriptComposerModelId(selectedEvents)
       : null;
-    return fromTranscript ?? rawSessionComposerModelId(selectedSession) ?? chatLaunch?.modelId ?? null;
-  }, [chatLaunch?.modelId, harnessPresets, renderedSessionId, selectedEvents, selectedSession, selectedSessionId]);
-  /** The model above and the chat it belongs to, for callbacks that read it later. */
+    return fromTranscript ?? rawSessionComposerModelId(selectedSession);
+  }, [harnessPresets, renderedSessionId, selectedEvents, selectedSession, selectedSessionId]);
+  // Only fall back to the launch's initial model/settings when no summary or
+  // transcript model is known yet — and never for a completed launch whose
+  // visible transcript already exists (which may have switched models later).
+  const launchProvidesComposerFallback = Boolean(
+    !selectedSession
+    && !selectedSessionKnownModelId
+    && chatLaunch?.modelId
+    && (chatLaunch.phase !== "completed" || !hasVisibleChatThreadEvents(selectedEvents)),
+  );
+  const selectedSessionModelId = selectedSessionKnownModelId ?? (launchProvidesComposerFallback ? chatLaunch?.modelId ?? null : null);
+  /** The model above (strictly from summary/transcript) and with launch fallback, for callbacks that read it later. */
+  const selectedKnownSessionModelRef = useRef<SessionModelRef>({ sessionId: selectedSessionId, modelId: selectedSessionKnownModelId });
+  selectedKnownSessionModelRef.current = { sessionId: selectedSessionId, modelId: selectedSessionKnownModelId };
   const selectedSessionModelRef = useRef<SessionModelRef>({ sessionId: selectedSessionId, modelId: selectedSessionModelId });
   selectedSessionModelRef.current = { sessionId: selectedSessionId, modelId: selectedSessionModelId };
   // Messages the account's queue holds for this ADE Cloud chat while its
@@ -8236,10 +8248,11 @@ export function AgentChatPane({
     events: selectedEvents,
     selectedSession,
     turnActive,
+    rowTurnEnded: rowEndedChatSessionId === selectedSessionId || rowSaysTurnEnded(selectedEvents, selectedChatRow),
     awaitingInput: selectedSessionAwaitingInput,
     computerResting: chatComputerResting,
     computerGone: chatComputerGone,
-  }), [chatComputerGone, chatComputerResting, chatLaunch, selectedEvents, selectedSession, selectedSessionAwaitingInput, turnActive]);
+  }), [chatComputerGone, chatComputerResting, chatLaunch, rowEndedChatSessionId, selectedChatRow, selectedEvents, selectedSession, selectedSessionAwaitingInput, selectedSessionId, turnActive]);
   const launchFirstTurnStartedAtMs = useMemo(
     () => (launchStartingFirstTurn ? chatLaunchFirstTurnStartedAtMs(chatLaunch) : null),
     [chatLaunch, launchStartingFirstTurn],
@@ -9157,6 +9170,7 @@ export function AgentChatPane({
   /** The chat whose summary last set the composer's effort; null for a draft. */
   const composerEffortSessionIdRef = useRef<string | null>(null);
   const seedComposerFromLaunchRef = useRef<((launch: ChatLaunchSnapshot) => boolean) | null>(null);
+  const lastLayoutSeededLaunchKeyRef = useRef<string | null>(null);
   const syncComposerToSession = useCallback((session: AgentChatSessionSummary | null) => {
     if (!session) {
       // A chat whose summary is still loading (or failing). Locked Work chats
@@ -9166,27 +9180,49 @@ export function AgentChatPane({
       // before the switch, or the last launch, any of which a send would then
       // apply.
       const loadingSessionId = lockSessionId ?? selectedSessionModelRef.current.sessionId;
+      const transcriptModelId = loadingSessionId
+        ? knownSessionModelId(selectedKnownSessionModelRef.current, loadingSessionId)
+        : null;
       const activeLaunch = loadingSessionId && chatLaunchRef.current
         && (chatLaunchRef.current.sessionId === loadingSessionId || chatLaunchRef.current.launchId === loadingSessionId)
         ? chatLaunchRef.current
         : null;
-      if (
+      const canSeedFromLaunch = Boolean(
         loadingSessionId
+        && !transcriptModelId
         && activeLaunch?.modelId
-        && deferredComposerSessionIdRef.current !== loadingSessionId
-      ) {
+        && (
+          activeLaunch.phase !== "completed"
+          || !hasVisibleChatThreadEvents(eventsBySessionRef.current[loadingSessionId] ?? [])
+        )
+        && deferredComposerSessionIdRef.current !== loadingSessionId,
+      );
+      if (!canSeedFromLaunch) {
+        lastLayoutSeededLaunchKeyRef.current = null;
+      }
+      if (canSeedFromLaunch && activeLaunch?.modelId) {
         // Pin composer model, effort, and permissions to the launch before
-        // paint so switching away and back (or crossing `sessionCreated`)
-        // never flashes another chat's model or "Loading model…".
-        if (!seedComposerFromLaunchRef.current?.(activeLaunch)) {
-          setModelId(activeLaunch.modelId);
+        // paint once per visit so switching away and back (or crossing
+        // `sessionCreated`) never flashes another chat's model or
+        // "Loading model…", while still preferring any newer transcript model
+        // and letting the user edit controls.
+        const seedKey = `${activeLaunch.launchId}\n${activeLaunch.modelId}`;
+        if (lastLayoutSeededLaunchKeyRef.current !== seedKey) {
+          lastLayoutSeededLaunchKeyRef.current = seedKey;
+          const seeded = Boolean(seedComposerFromLaunchRef.current?.(activeLaunch));
+          if (seeded) {
+            composerEffortSessionIdRef.current = loadingSessionId;
+          } else {
+            setModelId(activeLaunch.modelId);
+            const effortOwner = composerEffortSessionIdRef.current;
+            if (effortOwner && effortOwner !== loadingSessionId) {
+              composerEffortSessionIdRef.current = loadingSessionId;
+              setReasoningEffort(null);
+            }
+          }
         }
-        composerEffortSessionIdRef.current = loadingSessionId;
         return;
       }
-      const transcriptModelId = loadingSessionId
-        ? knownSessionModelId(selectedSessionModelRef.current, loadingSessionId)
-        : null;
       if (
         loadingSessionId
         && transcriptModelId
@@ -9202,7 +9238,7 @@ export function AgentChatPane({
         lockSessionId
         && !transcriptModelId
         && !launchAwaitingSessionRef.current
-        && !activeLaunch?.modelId
+        && !canSeedFromLaunch
         && deferredComposerSessionIdRef.current !== lockSessionId
       ) {
         // Nothing names this chat's model yet: show "Loading model…", not
@@ -9253,6 +9289,7 @@ export function AgentChatPane({
       setCursorCloudServiceTier(null);
       return;
     }
+    lastLayoutSeededLaunchKeyRef.current = null;
     if (
       deferredComposerSessionIdRef.current
       && deferredComposerSessionIdRef.current !== session.sessionId
@@ -11843,7 +11880,7 @@ export function AgentChatPane({
     // So does a launch whose chat has not hydrated its summary yet (or failed):
     // it keeps the model it launched with instead of falling back to the local
     // draft/default model during cloud handoff.
-    if (launchAwaitingSession || (chatLaunch && !selectedSession)) return;
+    if (launchAwaitingSession || launchProvidesComposerFallback) return;
     // A model the person picked in this chat (a Custom preset's model this
     // catalog does not list) is kept until Send applies it.
     if (selectedSessionId && deferredComposerSessionIdRef.current === selectedSessionId) return;
@@ -11855,7 +11892,7 @@ export function AgentChatPane({
       return;
     }
     setModelId(pickFallbackChatModelId(selectableModelIds));
-  }, [loading, availableModelIds, chatLaunch, effectiveAvailableModelIds, launchAwaitingSession, modelId, modelSelectionConstrained, modelCatalogScopeKey, selectedEvents.length, selectedSession, selectedSessionId, selectedSessionModelId]);
+  }, [loading, availableModelIds, effectiveAvailableModelIds, launchAwaitingSession, launchProvidesComposerFallback, modelId, modelSelectionConstrained, modelCatalogScopeKey, selectedEvents.length, selectedSessionId, selectedSessionModelId]);
 
   useEffect(() => {
     selectedSessionIdRef.current = selectedSessionId;
@@ -12551,7 +12588,7 @@ export function AgentChatPane({
   useChatLaunchPaneLifecycle({
     chatLaunch,
     launchAwaitingSession,
-    hasSelectedSession: selectedSession != null,
+    hasSelectedSession: !launchProvidesComposerFallback,
     refreshSessions,
     setModelId,
     seedComposer: seedComposerFromLaunch,
@@ -25143,7 +25180,7 @@ export function AgentChatPane({
             isActive={isTileActive}
             shouldAutofocus={layoutVariant === "grid-tile" ? shouldAutofocusComposer : false}
             sdkSlashCommands={sdkSlashCommands}
-            modelId={subagentComposerModel?.modelId ?? (modelId || (!selectedSession && chatLaunch?.modelId ? chatLaunch.modelId : ""))}
+            modelId={subagentComposerModel?.modelId ?? (modelId || (launchProvidesComposerFallback && chatLaunch?.modelId ? chatLaunch.modelId : ""))}
             // Only a new draft asks for a pick; an existing chat's model is still being read.
             modelEmptyLabel={renderedSessionId ? "Loading model…" : undefined}
             fastModeAllowed={fastModeAllowedForComposer}

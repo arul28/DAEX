@@ -39,6 +39,7 @@ describe("chatLaunchSynthetic handoff contracts", () => {
     const silentOnly = [
       envelope({ type: "status", turnStatus: "started", turnId: "t1" }),
       envelope({ type: "session_meta_updated", model: "claude-opus-5-5" }),
+      envelope({ type: "turn_diagnostics", turnId: "t1" }),
     ];
     expect(hasVisibleChatThreadEvents(silentOnly)).toBe(false);
     expect(shouldSynthesizeChatLaunchThread(started, silentOnly)).toBe(true);
@@ -80,10 +81,33 @@ describe("chatLaunchSynthetic handoff contracts", () => {
       computerGone: false,
     })).toBe(true);
 
-    // Drops as soon as a terminal event lands.
+    // Transient error events do not end a turn, and a newer status:started outranks an older done.
     expect(isChatLaunchStartingFirstTurn({
       chatLaunch: started,
-      events: [envelope({ type: "done", status: "completed", turnId: "t1" } as AgentChatEventEnvelope["event"])],
+      events: [envelope({ type: "error", message: "transient retry", turnId: "t1" })],
+      selectedSession: null,
+      turnActive: false,
+      awaitingInput: false,
+      computerResting: false,
+      computerGone: false,
+    })).toBe(true);
+    expect(isChatLaunchStartingFirstTurn({
+      chatLaunch: started,
+      events: [
+        envelope({ type: "done", status: "completed", turnId: "t1" }),
+        envelope({ type: "status", turnStatus: "started", turnId: "t2" }),
+      ],
+      selectedSession: null,
+      turnActive: false,
+      awaitingInput: false,
+      computerResting: false,
+      computerGone: false,
+    })).toBe(true);
+
+    // Drops as soon as the latest turn reaches a terminal event.
+    expect(isChatLaunchStartingFirstTurn({
+      chatLaunch: started,
+      events: [envelope({ type: "done", status: "completed", turnId: "t1" })],
       selectedSession: null,
       turnActive: false,
       awaitingInput: false,
@@ -91,7 +115,17 @@ describe("chatLaunchSynthetic handoff contracts", () => {
       computerGone: false,
     })).toBe(false);
 
-    // Drops when awaiting user input or computer rests.
+    // Drops when awaiting user input, Work row proves turn ended, or computer rests.
+    expect(isChatLaunchStartingFirstTurn({
+      chatLaunch: started,
+      events: [],
+      selectedSession: null,
+      turnActive: false,
+      rowTurnEnded: true,
+      awaitingInput: false,
+      computerResting: false,
+      computerGone: false,
+    })).toBe(false);
     expect(isChatLaunchStartingFirstTurn({
       chatLaunch: started,
       events: [],

@@ -57,7 +57,7 @@ export function findUserMessageForTurn(
 }
 
 /** Terminal transcript evidence outranks an eventually-consistent summary. */
-export function transcriptLatestTurnIsTerminal(events: AgentChatEventEnvelope[]): boolean {
+export function transcriptLatestTurnIsTerminal(events: readonly AgentChatEventEnvelope[]): boolean {
   let terminalIndex = -1;
   let terminalTurnId: string | null = null;
   for (let index = events.length - 1; index >= 0; index -= 1) {

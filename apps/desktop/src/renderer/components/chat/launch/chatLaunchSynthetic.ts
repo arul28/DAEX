@@ -1,4 +1,5 @@
 import type {
+  AgentChatEvent,
   AgentChatEventEnvelope,
   AgentChatSessionSummary,
   ChatLaunchSnapshot,
@@ -8,6 +9,7 @@ import { LAUNCH_DELIVERY_ERROR_METADATA_KEY } from "../../../../shared/chatUserM
 import type { AdeCardPayload } from "../../../../shared/adeCard";
 import { getModelById, resolveProviderGroupForModel } from "../../../../shared/modelRegistry";
 import { buildLaneSetupCard, isChatLaunchPending, laneSetupCardId } from "../../../../shared/chatLaunch";
+import { transcriptLatestTurnIsTerminal } from "../chatTurnState";
 import { chatToolTypeForProvider } from "../../../lib/sessions";
 import {
   chatLaunchAwaitsHostRow,
@@ -179,35 +181,57 @@ function visibleQueuedMessages(snapshot: ChatLaunchSnapshot): ChatLaunchSnapshot
 }
 
 /**
- * Event types that do not draw a visible message/card row on their own.
- * If a remote/cloud session has only received these while its initial history
- * read is still in flight or reconnecting, the thread would otherwise look
- * completely blank.
+ * Event types that visibly render a message, card, or tool row in the chat
+ * transcript. Typed against `AgentChatEvent["type"]` so any new control or
+ * telemetry event type stays treated as non-visual and cannot blank out a
+ * reconnecting launch thread before real transcript rows arrive.
  */
-const SILENT_THREAD_EVENT_TYPES = new Set<string>([
-  "status",
-  "session_meta_updated",
-  "tokens",
-  "usage",
-  "activity",
-  "heartbeat",
-  "turn_start",
-  "model_info",
-  "rate_limit",
-  "prompt_cache",
-  "context_usage",
-  "tool_progress",
-  "user_message_resolution",
+const VISIBLE_THREAD_EVENT_TYPES: ReadonlySet<AgentChatEvent["type"]> = new Set<AgentChatEvent["type"]>([
+  "user_message",
+  "text",
+  "reasoning",
+  "tool_call",
+  "tool_result",
+  "file_change",
+  "command",
+  "plan",
+  "approval_request",
+  "structured_question",
+  "error",
+  "ade_card",
+  "cloud_artifact",
+  "subagent_started",
+  "subagent_progress",
+  "subagent_result",
+  "tool_use_summary",
+  "scheduled_work_update",
+  "context_compact",
+  "codex_context_compaction",
+  "codex_sleep",
+  "conversation_reset",
+  "queue_recovery",
+  "api_retry",
+  "system_notice",
+  "model_handoff",
+  "completion_report",
+  "web_search",
+  "auto_approval_review",
+  "codex_image_generation",
+  "codex_image_view",
+  "generated_media",
+  "codex_turn_stalled",
+  "turn_health",
+  "codex_turn_recovery",
+  "turn_recovery",
+  "cto_learned",
+  "mission_state",
+  "mission_features",
+  "mission_progress",
 ]);
 
 /** Whether `events` contains at least one row that visibly renders in the transcript. */
 export function hasVisibleChatThreadEvents(events: readonly AgentChatEventEnvelope[]): boolean {
-  return events.some((envelope) => {
-    const type = envelope.event.type;
-    if (SILENT_THREAD_EVENT_TYPES.has(type)) return false;
-    if (type.startsWith("subagent.")) return false;
-    return true;
-  });
+  return events.some((envelope) => VISIBLE_THREAD_EVENT_TYPES.has(envelope.event.type));
 }
 
 /**
@@ -249,22 +273,20 @@ export function isChatLaunchStartingFirstTurn(args: {
   events: readonly AgentChatEventEnvelope[];
   selectedSession: Pick<AgentChatSessionSummary, "status" | "awaitingInput" | "currentTurnStartedAt" | "lastActivityAt"> | null | undefined;
   turnActive: boolean;
+  rowTurnEnded?: boolean;
   awaitingInput: boolean;
   computerResting: boolean;
   computerGone: boolean;
 }): boolean {
-  const { chatLaunch, events, selectedSession, turnActive, awaitingInput, computerResting, computerGone } = args;
+  const { chatLaunch, events, selectedSession, turnActive, rowTurnEnded = false, awaitingInput, computerResting, computerGone } = args;
   if (!chatLaunch || chatLaunch.kind !== "chat" || !chatLaunch.agentStarted) return false;
   if (chatLaunch.phase === "failed" || chatLaunch.phase === "cancelled") return false;
-  if (turnActive || awaitingInput || computerResting || computerGone) return false;
+  if (turnActive || rowTurnEnded || awaitingInput || computerResting || computerGone) return false;
   if (selectedSession?.status === "ended" || selectedSession?.awaitingInput === true) return false;
-  // If the transcript already carries a terminal turn mark, the opening turn
-  // has completed (or errored) — never hold a stale working indicator.
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index]!.event;
-    if (event.type === "done" || event.type === "error") return false;
-    if (event.type === "status" && event.turnStatus !== "started") return false;
-  }
+  // If the latest turn in the transcript already reached a terminal mark
+  // (`done` or non-`started` `status` with no newer turn after it), never hold
+  // a stale working indicator. Transient `error` events do not end a turn.
+  if (transcriptLatestTurnIsTerminal(events)) return false;
   // If the hydrated session summary already reports idle (with no active turn)
   // and real assistant/tool output has landed, the opening turn is over.
   if (selectedSession && selectedSession.status === "idle" && !selectedSession.currentTurnStartedAt) {

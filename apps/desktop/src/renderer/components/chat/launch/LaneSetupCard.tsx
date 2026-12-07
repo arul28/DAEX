@@ -993,10 +993,11 @@ function LaneSetupCardFromPayload({
     </ul>
   );
   if (card.state === "live" && agentDone && !hardFailed) {
+    const envDetail = rows.find((row) => stageIdForCardRow(row) === "environment")?.detail?.trim() || null;
     return (
       <CollapsedSummary
         title="Lane ready"
-        detail="Setup running in background…"
+        detail={envDetail ? `Setup running in background · ${envDetail}` : "Setup running in background…"}
         running
         failed={failed}
         expanded={expanded}
