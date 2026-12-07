@@ -737,7 +737,7 @@
       ],
       "owner": "apps/web/src/lib/marketingAnalytics.ts",
       "source": "marketing",
-      "purpose": "A call to action was clicked (downloads, get started). cloud_signup is the home page's primary button (hero, footer: the last screen) to sign-up in the web app, from the first site deploy after 2026-11-30; download_on_iphone and download_on_android are the Download button on a phone, which opens the phone dialog (position phone_dialog for its choices).",
+      "purpose": "A call to action was clicked (downloads, get started). cloud_signup is the home page's primary button (hero, footer: the last screen) to sign-up in the web app, from the first site deploy after 2026-11-30; download_on_iphone and download_on_android are the Download button on a phone, which opens the phone dialog (position phone_dialog for its choices). download_for_ios opens the /ios page (from the first site deploy after 2026-12-07; before, it opened TestFlight); on that page (position ios_page), download_ios_app_store opens the App Store and join_ios_beta opens DAEX Beta on TestFlight.",
       "properties": [
         "action",
         "cta_label",

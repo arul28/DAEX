@@ -25,6 +25,10 @@ npm run build
 npm run preview
 ```
 
+## iPhone app page
+
+`/ios` (`src/app/pages/IosPage.tsx`) is the one page for the iPhone app: the App Store app first, then DAEX Beta on TestFlight. Every "get the iPhone app" link (this site, the docs, the README, the desktop app's QR code) points to `https://daex.dev/ios`, never to a store. The store addresses live only in `LINKS.iosAppStore` and `LINKS.iosBetaTestFlight` (`src/lib/links.ts`).
+
 ## Cloud prices
 
 `/pricing` and the home page's cloud section show today's prices, or Pricing v3's when the account server says so. One request per page load reads `GET /public/pricing` (`src/lib/siteOffer.ts`); on `/` and `/pricing` a script in `index.html` starts it beside the site's code (`siteOfferEarlyScript` in `vite.config.ts`). A missing, slow (over 4 s) or unreadable answer shows today's prices, and `/pricing` holds its prices for at most 600 ms so they don't change under the reader.
