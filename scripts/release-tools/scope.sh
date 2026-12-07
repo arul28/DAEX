@@ -28,10 +28,15 @@ IOS_LAST_TAG="$(git tag --list 'ios-v*-build*' --sort=-creatordate | head -n 1)"
 # to ship, so it does not count.
 ios_files="$(git diff --name-only "$IOS_LAST_TAG..origin/main" -- apps/ios)"
 PBXPROJ=apps/ios/ADE.xcodeproj/project.pbxproj
-if grep -qxF "$PBXPROJ" <<< "$ios_files" \
-  && ! git diff -U0 "$IOS_LAST_TAG..origin/main" -- "$PBXPROJ" \
-    | grep -E '^[-+]' | grep -vE '^(\+\+\+|---) ' | grep -qv 'MARKETING_VERSION = '; then
-  ios_files="$(grep -vxF "$PBXPROJ" <<< "$ios_files")"
+# Capture the whole diff first: under pipefail, an early `grep -q` exit can
+# SIGPIPE the writer, and the negated pipeline would read that as "version
+# only". An empty or failed diff keeps the project counted.
+if grep -qxF "$PBXPROJ" <<< "$ios_files"; then
+  pbx_lines="$(git diff -U0 "$IOS_LAST_TAG..origin/main" -- "$PBXPROJ" \
+    | grep -E '^[-+]' | grep -vE '^(\+\+\+|---) ')"
+  if [ -n "$pbx_lines" ] && ! grep -qv 'MARKETING_VERSION = ' <<< "$pbx_lines"; then
+    ios_files="$(grep -vxF "$PBXPROJ" <<< "$ios_files")"
+  fi
 fi
 ios_changes="$(grep -c . <<< "$ios_files")"
 
