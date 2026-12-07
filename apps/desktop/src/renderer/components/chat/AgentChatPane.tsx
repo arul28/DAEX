@@ -22947,7 +22947,11 @@ export function AgentChatPane({
   const composerConstrainModelSelection = modelSelectionConstrained || cursorCloudSessionActive || adeCloudDraftAuthStatus != null
     || modelProviderLock != null;
   // The composer's model controls are locked (the same rule its picker uses).
-  const composerModelLocked = modelSelectionLocked || selectedSession?.sideChatAsksMain === true
+  // A side chat keeps the model when it asks the main chat's session or runs
+  // on a Custom provider (which picks the model).
+  const sideChatModelFixed = selectedSession?.sideChatAsksMain === true
+    || Boolean(selectedSession?.sideChatParentSessionId && selectedSession.presetId);
+  const composerModelLocked = modelSelectionLocked || sideChatModelFixed
     || sessionMutationKind === "model" || turnActive
     || projectTransitionBlocksChat || Boolean(subagentView);
   // A newer version of the composer's model (ADE-300): offered, never applied

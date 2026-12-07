@@ -18,6 +18,7 @@ import type { AccountRollupFetcher } from "../../desktop/src/main/services/usage
 import type { AccountResetCreditSpender } from "../../desktop/src/main/services/usage/accountUsageLiveRefresh";
 import { DELETED_LANE_KEEP_DAYS } from "../../desktop/src/shared/laneCleanup";
 import { normalizeLaneCreator } from "../../desktop/src/shared/laneCreator";
+import { sideChatBehindLabel } from "../../desktop/src/shared/sideChat";
 import { COPILOT_AUTO_TIER_INPUT_VALUES, normalizeCopilotAutoTier } from "../../desktop/src/shared/copilotAutoTier";
 import { stripAnsiWithOptions } from "../../desktop/src/shared/ansiStrip";
 import {
@@ -45365,12 +45366,9 @@ function summarizeExecution(args: {
   if (plan.label === "chat side") {
     const raw = unwrapActionEnvelope(values.result);
     if (!isRecord(raw)) return raw;
-    const behind = typeof raw.turnsBehind === "number" ? raw.turnsBehind : 0;
-    return !raw.created && behind > 0
-      ? {
-          ...raw,
-          note: `The side chat is ${behind === 1 ? "1 turn" : `${behind} turns`} behind the main chat; pass --fresh to start from the latest turn.`,
-        }
+    const behind = raw.created ? null : sideChatBehindLabel(typeof raw.turnsBehind === "number" ? raw.turnsBehind : 0);
+    return behind
+      ? { ...raw, note: `The side chat is ${behind} the main chat; pass --fresh to start from the latest turn.` }
       : raw;
   }
 

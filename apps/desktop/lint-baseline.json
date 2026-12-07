@@ -224,8 +224,7 @@
       "ade-ui/no-cross-app-relative-import": 1
     },
     "apps/desktop/src/main/services/chat/claudeSubprocessReaper.ts": {
-      "ade-ui/no-cross-app-relative-import": 2,
-      "ade-ui/no-missing-windows-hide": 1
+      "ade-ui/no-cross-app-relative-import": 2
     },
     "apps/desktop/src/main/services/chat/cloudAgents/cursorCloudAgents.ts": {
       "ade-ui/no-cross-app-relative-import": 1
@@ -886,9 +885,6 @@
     "apps/desktop/src/renderer/components/prs/CreatePrModal.tsx": {
       "ade-ui/no-raw-lane-name": 1
     },
-    "apps/desktop/src/renderer/components/prs/detail/PrDetailPane.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 2
-    },
     "apps/desktop/src/renderer/components/prs/detail/usePrDescriptionTaskToggle.ts": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
@@ -1070,9 +1066,6 @@
     },
     "apps/desktop/src/renderer/lib/workToolShowRequests.ts": {
       "ade-ui/no-pin-object-effect-dep": 1
-    },
-    "apps/desktop/src/renderer/state/crossMachineLanes.ts": {
-      "ade-ui/no-pin-object-effect-dep": 3
     },
     "apps/desktop/src/renderer/state/repositoryScope.ts": {
       "ade-ui/no-pin-object-effect-dep": 1

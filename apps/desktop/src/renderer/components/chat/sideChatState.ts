@@ -37,7 +37,8 @@ const entries = new Map<string, SideChatEntry>();
  * answering or not, and how far behind (`session_meta_updated`). Newer than
  * the row, which catches up at the next list refresh.
  */
-const liveStatus = new Map<string, { answering?: boolean; turnsBehind?: number }>();
+type HeardSideChatStatus = { answering?: boolean; turnsBehind?: number };
+const liveStatus = new Map<string, HeardSideChatStatus>();
 
 /**
  * A side chat that is behind its main chat, waiting for the person to pick
@@ -88,14 +89,15 @@ function useEntry<T>(map: Map<string, T>, key: string | null | undefined): T | u
 export function noteSideChat(mainSessionId: string, sideSessionId: string | null): void {
   const previous = entries.get(mainSessionId);
   // Another side chat (or none): what was heard of the last one is moot.
-  const previousId = previous?.kind === "open" ? previous.sideSessionId : previous?.kind === "ended" ? null : undefined;
-  if (previousId !== undefined && previousId !== sideSessionId) liveStatus.delete(mainSessionId);
+  if (previous?.kind === "open" && previous.sideSessionId !== sideSessionId) liveStatus.delete(mainSessionId);
+  if (previous?.kind !== "open" && sideSessionId) liveStatus.delete(mainSessionId);
   const choice = choices.get(mainSessionId);
   if (choice && choice.sideSessionId !== sideSessionId) choices.delete(mainSessionId);
   if (!sideSessionId) {
     // A fresh start ends the old side chat before it forks the new one: the
     // start in flight stays on screen, not "none" (which would close its tab).
     if (previous?.kind === "starting") {
+      liveStatus.delete(mainSessionId);
       emit();
       return;
     }
@@ -115,7 +117,7 @@ export function noteSideChatEnded(mainSessionId: string, endedSessionId: string 
 }
 
 /** The main chat's side chat started or stopped answering, or fell further behind. */
-export function noteSideChatStatus(mainSessionId: string, patch: { answering?: boolean; turnsBehind?: number }): void {
+export function noteSideChatStatus(mainSessionId: string, patch: HeardSideChatStatus): void {
   const current = liveStatus.get(mainSessionId) ?? {};
   const next = { ...current, ...patch };
   if (next.answering === current.answering && next.turnsBehind === current.turnsBehind) return;
@@ -125,24 +127,22 @@ export function noteSideChatStatus(mainSessionId: string, patch: { answering?: b
 
 export type SideChatStatus = { answering: boolean; turnsBehind: number };
 
-type SideChatRowStatus = { answering?: boolean | null; turnsBehind?: number | null } | null | undefined;
+/** What a main chat's row says of its side chat (`TerminalSessionSummary.sideChatAnswering` / `sideChatTurnsBehind`). */
+export type SideChatRowStatus = { answering?: boolean | null; turnsBehind?: number | null };
 
 /** Answering and lag of the main chat's side chat: this window's newer answer, else the row's. */
-export function sideChatStatusNow(mainSessionId: string | null | undefined, row: SideChatRowStatus): SideChatStatus {
+export function sideChatStatusNow(mainSessionId: string | null | undefined, row: SideChatRowStatus | null | undefined): SideChatStatus {
   return sideChatStatusFrom(mainSessionId ? liveStatus.get(mainSessionId) : undefined, row);
 }
 
-function sideChatStatusFrom(
-  heard: { answering?: boolean; turnsBehind?: number } | undefined,
-  row: SideChatRowStatus,
-): SideChatStatus {
+function sideChatStatusFrom(heard: HeardSideChatStatus | undefined, row: SideChatRowStatus | null | undefined): SideChatStatus {
   return {
     answering: heard?.answering ?? row?.answering === true,
     turnsBehind: Math.max(0, heard?.turnsBehind ?? row?.turnsBehind ?? 0),
   };
 }
 
-export function useSideChatStatus(mainSessionId: string | null | undefined, row: SideChatRowStatus): SideChatStatus {
+export function useSideChatStatus(mainSessionId: string | null | undefined, row: SideChatRowStatus | null | undefined): SideChatStatus {
   return sideChatStatusFrom(useEntry(liveStatus, mainSessionId), row);
 }
 
@@ -173,6 +173,7 @@ export async function requestSideChat(args: {
 }): Promise<AgentChatStartSideChatResult> {
   const { mainSessionId, prompt, runtimePin, reuse, shownSideSessionId } = args;
   const startsNew = !shownSideSessionId || reuse === "fresh";
+  const previousChoice = choices.get(mainSessionId);
   const hadChoice = choices.delete(mainSessionId);
   if (startsNew) noteSideChatStarting(mainSessionId, prompt);
   else if (hadChoice) emit();
@@ -192,18 +193,24 @@ export async function requestSideChat(args: {
     return result;
   } catch (error) {
     if (startsNew) noteSideChatStartFailed(mainSessionId, prompt, plainErrorText(error, `${BRAND.NAME} couldn't open the side chat.`));
+    // A Continue that failed puts the choice back, with its question, so the
+    // card can say why instead of the question vanishing.
+    else if (previousChoice && !choices.has(mainSessionId)) {
+      choices.set(mainSessionId, previousChoice);
+      emit();
+    }
     throw error;
   }
 }
 
 /** A start in flight for `prompt`. */
-export function noteSideChatStarting(mainSessionId: string, prompt: string): void {
+function noteSideChatStarting(mainSessionId: string, prompt: string): void {
   entries.set(mainSessionId, { kind: "starting", prompt });
   emit();
 }
 
 /** The start for `prompt` failed; the panel shows `error` beside it. */
-export function noteSideChatStartFailed(mainSessionId: string, prompt: string, error: string): void {
+function noteSideChatStartFailed(mainSessionId: string, prompt: string, error: string): void {
   entries.set(mainSessionId, { kind: "starting", prompt, error });
   emit();
 }

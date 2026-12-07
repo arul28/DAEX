@@ -1151,7 +1151,8 @@ async function buildRosterProject(
       };
     }
     const sideChatSessionId = live ? live.sideChatSessionId : sidecar?.sideChatSessionId;
-    const sideChatTurnsBehind = sideChatSessionId ? (live ? live.sideChatTurnsBehind : sidecar?.sideChatTurnsBehind) ?? 0 : 0;
+    const knownTurnsBehind = live ? live.sideChatTurnsBehind : sidecar?.sideChatTurnsBehind;
+    const sideChatTurnsBehind = sideChatSessionId ? knownTurnsBehind ?? 0 : 0;
     const sideChatAnswering = Boolean(sideChatSessionId && live?.sideChatAnswering);
     // Spawn lineage: the live summary first (a demote or promote updates it
     // before the sidecar is rewritten), then the chat's sidecar, then a tracked

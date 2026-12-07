@@ -1,16 +1,14 @@
 import { CaretRight, ChatsCircle, CircleNotch } from "@phosphor-icons/react";
-import { sideChatBehindLabel } from "../../../shared/sideChat";
+import { sideChatMenuStatus } from "../../../shared/sideChat";
 import { cn } from "../ui/cn";
 import { WORK_HEADER_ICON_BUTTON_CLASS } from "../work/WorkHeaderPaneToggles";
 import { SIDE_CHAT_TOOL_COLOR } from "../terminals/workTools";
-import { useSideChatStatus, useSideChatView } from "./sideChatState";
+import { ChatActionsFooterRow } from "./ChatActionsDrawerPanel";
+import { useSideChatStatus, useSideChatView, type SideChatRowStatus } from "./sideChatState";
 
 /** One sentence, everywhere the mark appears. */
 export const SIDE_CHAT_PRESENCE_LABEL = "Has a side chat";
-export const SIDE_CHAT_ANSWERING_LABEL = "Side chat is answering";
-
-/** What a main chat's row says of its side chat: live while it answers. */
-type SideChatRowStatus = { answering?: boolean | null; turnsBehind?: number | null };
+const SIDE_CHAT_ANSWERING_LABEL = "Side chat is answering";
 
 /** The side-chat glyph, or a spinner of the same size while it answers. */
 function SideChatGlyph({ answering, size }: { answering: boolean; size: number }) {
@@ -105,30 +103,23 @@ export function SideChatDrawerRow({
   const view = useSideChatView(mainSessionId, rowSideChatSessionId);
   const { answering, turnsBehind } = useSideChatStatus(mainSessionId, rowStatus);
   const exists = view.kind !== "none";
-  const behind = exists ? sideChatBehindLabel(turnsBehind) : null;
-  const status = !exists
-    ? "Ask a quick question"
-    : view.kind === "starting"
-      ? view.error ? "Couldn't open" : "Opening…"
-      : answering
-        ? behind ? `Answering · ${behind}` : "Answering"
-        : behind ?? "Open";
+  let status = sideChatMenuStatus({ exists, answering, turnsBehind });
+  if (view.kind === "starting") status = view.error ? "Couldn't open" : "Opening…";
   return (
-    <button
-      type="button"
+    <ChatActionsFooterRow
       onClick={onOpen}
-      data-testid="side-chat-drawer-row"
+      testId="side-chat-drawer-row"
       title={exists
         ? "Open the side chat: a read-only helper that knows this conversation."
         : "Open a side chat: a read-only helper that knows this conversation. Same as /side."}
-      className="group flex h-[30px] w-full min-w-0 items-center gap-2 px-4 text-left font-sans text-[11px] leading-4 outline-none transition-colors hover:bg-fg/[0.03] focus-visible:bg-fg/[0.05]"
-    >
-      <span className="inline-flex shrink-0" style={{ color: SIDE_CHAT_TOOL_COLOR }}>
-        <SideChatGlyph answering={exists && answering} size={12} />
-      </span>
-      <span className="min-w-0 flex-1 truncate text-fg/75">Side chat</span>
-      <span className="shrink-0 truncate text-fg/45 group-hover:text-fg/70">{status}</span>
-      <CaretRight size={10} weight="bold" className="shrink-0 text-fg/30 group-hover:text-fg/60" aria-hidden />
-    </button>
+      icon={(
+        <span className="inline-flex shrink-0" style={{ color: SIDE_CHAT_TOOL_COLOR }}>
+          <SideChatGlyph answering={exists && answering} size={12} />
+        </span>
+      )}
+      label="Side chat"
+      status={status}
+      trailing={<CaretRight size={10} weight="bold" className="shrink-0 text-fg/30 group-hover:text-fg/60" aria-hidden />}
+    />
   );
 }

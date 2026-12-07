@@ -785,7 +785,7 @@ struct WorkComposerChipStrip: View {
           fastModeAllowed: chatSummary.fastModeAllowed,
           onOpenModelPicker: onOpenModelPicker,
           onSelectMode: onSelectRuntimeMode,
-          showsAccessControl: chatSummary.accessModeKnown
+          showsAccessControl: chatSummary.accessModeKnown && !chatSummary.isSideChat
         )
       }
     }

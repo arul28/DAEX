@@ -5602,10 +5602,6 @@ export type AgentChatHandoffResult = {
 };
 
 /**
- * Open the chat's side chat with a first message, or send the message to the
- * side chat it already has (a chat has at most one). See `shared/sideChat.ts`.
- */
-/**
  * What to do when the main chat already has a side chat. `continue` (the
  * default, and what older clients get) uses it as it is. `fresh` ends it and
  * forks the main chat again from its latest finished turn. `ask` continues a
@@ -5613,6 +5609,11 @@ export type AgentChatHandoffResult = {
  * caller can ask the person which they want (`needsChoice`).
  */
 export type AgentChatSideChatReuse = "ask" | "continue" | "fresh";
+
+/**
+ * Open the chat's side chat with a first message, or send the message to the
+ * side chat it already has (a chat has at most one). See `shared/sideChat.ts`.
+ */
 
 export type AgentChatStartSideChatArgs = {
   /** The main chat. */

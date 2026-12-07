@@ -47,7 +47,8 @@ func workSideChatBehindLabel(_ turnsBehind: Int?) -> String? {
 }
 
 /// What the chat's Side chat menu item says of it: an offer before one
-/// exists, then whether it is answering and how far behind it is.
+/// exists, then whether it is answering and how far behind it is. Mirrors
+/// `sideChatMenuStatus`.
 func workSideChatMenuStatus(exists: Bool, answering: Bool, turnsBehind: Int) -> String {
   guard exists else { return "Ask a quick question" }
   let behind = workSideChatBehindLabel(turnsBehind)

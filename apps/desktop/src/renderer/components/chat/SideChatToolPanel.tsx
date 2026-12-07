@@ -35,10 +35,10 @@ function HeldQuestion({ text }: { text: string }) {
  * whichever the person picks.
  */
 function SideChatChoiceCard({ mainSessionId, choice }: { mainSessionId: string; choice: SideChatChoice }) {
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<"continue" | "fresh" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const pick = (reuse: "continue" | "fresh") => {
-    setBusy(true);
+    setBusy(reuse);
     setError(null);
     void requestSideChat({
       mainSessionId,
@@ -48,43 +48,34 @@ function SideChatChoiceCard({ mainSessionId, choice }: { mainSessionId: string; 
       shownSideSessionId: choice.sideSessionId,
     }).catch((pickError: unknown) => {
       setError(plainErrorText(pickError, `${BRAND.NAME} couldn't open the side chat.`));
-      setBusy(false);
+      setBusy(null);
     });
   };
   const behind = sideChatBehindLabel(choice.turnsBehind) ?? "behind";
   return (
     <div data-testid="side-chat-choice" className="flex h-full min-h-0 flex-col justify-end gap-3 px-4 pb-4">
       {choice.prompt ? <HeldQuestion text={choice.prompt} /> : null}
-      <div className="rounded-xl border border-border/60 bg-fg/[0.02] px-3.5 py-3 font-sans">
-        <div className="text-[12.5px] text-fg/85">This side chat is {behind} the main chat.</div>
-        <div className="mt-0.5 text-[11.5px] text-fg/50">
-          Start fresh to give it the latest turns. That ends the old side chat.
-        </div>
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          <Button variant="primary" size="sm" casing="sentence" disabled={busy} onClick={() => pick("fresh")}>
-            Start fresh from latest
-          </Button>
-          <Button variant="outline" size="sm" casing="sentence" disabled={busy} onClick={() => pick("continue")}>
-            Continue
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            casing="sentence"
-            disabled={busy}
-            className="ml-auto"
-            title={choice.prompt ? "Drop the question and show the side chat as it is" : "Show the side chat as it is"}
-            onClick={() => dismissSideChatChoice(mainSessionId)}
-          >
-            Cancel
-          </Button>
-        </div>
-        {error ? (
-          <div className="mt-2">
-            <Banner layout="inline" model={{ id: "side-chat-choice-failed", tone: "error", title: "Couldn't open the side chat", detail: error }} />
-          </div>
-        ) : null}
-      </div>
+      <Banner
+        layout="inline"
+        model={{
+          id: "side-chat-choice",
+          tone: error ? "error" : "info",
+          title: `This side chat is ${behind} the main chat.`,
+          detail: error ?? "Start fresh to give it the latest turns. That ends the old side chat.",
+          ...(error ? { report: false as const } : {}),
+          actions: [
+            { label: "Start fresh from latest", variant: "solid", busy: busy === "fresh", disabled: busy != null, onClick: () => pick("fresh") },
+            { label: "Continue", variant: "secondary", busy: busy === "continue", disabled: busy != null, onClick: () => pick("continue") },
+            {
+              label: "Cancel",
+              variant: "link",
+              disabled: busy != null,
+              title: choice.prompt ? "Drop the question and show the side chat as it is" : "Show the side chat as it is",
+              onClick: () => dismissSideChatChoice(mainSessionId),
+            },
+          ],
+        }}
+      />
     </div>
   );
 }
@@ -128,15 +119,17 @@ export function SideChatToolPanel({
           Knows this conversation. Ask it to send something to the main chat.
         </span>
         {view.kind === "open" ? (
-          <button
-            type="button"
+          <Button
+            variant="ghost"
+            size="sm"
+            casing="sentence"
             data-testid="side-chat-end"
-            className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-fg/45 outline-none transition-colors hover:bg-fg/[0.05] hover:text-fg/80 focus-visible:bg-fg/[0.06]"
+            className="h-6 shrink-0 px-1.5 text-[11px]"
             title="End the side chat for good"
             onClick={() => void endSideChatWithConfirm({ mainSessionId, runtimePin })}
           >
             End
-          </button>
+          </Button>
         ) : null}
       </div>
       <div className="min-h-0 flex-1">

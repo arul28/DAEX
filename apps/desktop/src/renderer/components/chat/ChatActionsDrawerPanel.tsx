@@ -17,6 +17,45 @@ export type ChatActionsDrawerSection = {
   priority?: boolean;
 };
 
+/**
+ * One line pinned in the drawer's footer (the side chat, the fallback chain):
+ * an icon, a label, and a quiet status on the right. The whole row is the
+ * button.
+ */
+export function ChatActionsFooterRow({
+  icon,
+  label,
+  status,
+  trailing,
+  title,
+  testId,
+  onClick,
+}: {
+  icon: ReactNode;
+  label: string;
+  status: ReactNode;
+  /** After the status (a chevron). */
+  trailing?: ReactNode;
+  title: string;
+  testId: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      data-testid={testId}
+      title={title}
+      className="group flex h-[30px] w-full min-w-0 items-center gap-2 px-4 text-left font-sans text-[11px] leading-4 outline-none transition-colors hover:bg-fg/[0.03] focus-visible:bg-fg/[0.05]"
+    >
+      {icon}
+      <span className="min-w-0 flex-1 truncate text-fg/75">{label}</span>
+      <span className="shrink-0 truncate text-fg/45 group-hover:text-fg/70">{status}</span>
+      {trailing}
+    </button>
+  );
+}
+
 export const CHAT_ACTIONS_DRAWER_EMPTY_COPY =
   "Nothing here yet. Agents, tasks, proof and sources show up as the chat runs.";
 

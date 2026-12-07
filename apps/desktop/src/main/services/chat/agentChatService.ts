@@ -275,6 +275,7 @@ import { accountMachineDisplayName } from "../../../shared/accountDirectory";
 import { ancestorConfigRoots, mergeSlashCommands } from "./markdownSlashCommandDiscovery";
 import {
   SIDE_CHAT_MAIN_MODEL_ONLY_MESSAGE,
+  SIDE_CHAT_PRESET_MODEL_MESSAGE,
   SIDE_CHAT_READ_ONLY_MESSAGE,
   SIDE_CHAT_SAME_PROVIDER_MESSAGE,
   buildSideChatFirstPrompt,
@@ -27151,29 +27152,6 @@ export function createAgentChatService(args: {
     clearAcceptedStartWatch(managed.session.id);
   };
 
-  /** Side chats whose main chat last heard "answering". */
-  const sideChatsAnswering = new Set<string>();
-
-  /** A main chat's side chat is answering now (`AgentChatSessionSummary.sideChatAnswering`). */
-  const sideChatAnsweringOf = (sideSessionId: string | null | undefined): boolean => {
-    const id = sideSessionId?.trim();
-    return Boolean(id && managedSessions.get(id)?.session.status === "active");
-  };
-
-  /**
-   * A side chat started or stopped answering: tell its main chat, whose mark
-   * shows a spinner meanwhile. Sent only on a change.
-   */
-  const pushSideChatAnswering = (managed: ManagedChatSession): void => {
-    const parentId = managed.session.sideChatParentSessionId?.trim();
-    if (!parentId) return;
-    const answering = managed.session.status === "active";
-    if (sideChatsAnswering.has(managed.session.id) === answering) return;
-    if (answering) sideChatsAnswering.add(managed.session.id);
-    else sideChatsAnswering.delete(managed.session.id);
-    emitTransientChatEnvelope(parentId, { type: "session_meta_updated", sideChatAnswering: answering });
-  };
-
   const setSessionActive = (managed: ManagedChatSession): void => {
     if (managed.session.status !== "active") {
       // A turn starting from anything (a scheduled wake, a cron, a background
@@ -27210,7 +27188,7 @@ export function createAgentChatService(args: {
     }
     managed.session.status = "active";
     managed.session.idleSinceAt = null;
-    pushSideChatAnswering(managed);
+    noteSideChatStatusChange(managed);
     // The accepted turn has started, so it no longer waits on a provider start.
     clearTurnAccepted(managed);
     // The next brain opens this project at once if this one crashes mid-turn.
@@ -27326,7 +27304,7 @@ export function createAgentChatService(args: {
     managed.session.status = "idle";
     managed.session.currentTurnStartedAt = null;
     managed.turnReasoningEffort = undefined;
-    pushSideChatAnswering(managed);
+    noteSideChatStatusChange(managed);
     clearTurnAccepted(managed);
     noteLiveTurn(projectRoot, `chat:${managed.session.id}`, false);
     if (options && "idleSinceAt" in options) {
@@ -28062,7 +28040,7 @@ export function createAgentChatService(args: {
     managed.session.status = "ended";
     managed.session.currentTurnStartedAt = null;
     managed.session.idleSinceAt = null;
-    pushSideChatAnswering(managed);
+    noteSideChatStatusChange(managed);
   };
 
   const clipText = (value: string, maxChars: number): string => {
@@ -31420,7 +31398,9 @@ export function createAgentChatService(args: {
       if (managed.session.sideChatParentSessionId && normalizedEvent.status === "completed") {
         forwardSideChatSendsToMain(managed, normalizedEvent.turnId);
       }
-      if (managed.session.sideChatSessionId && normalizedEvent.status !== "failed") {
+      // A main chat's finished turn is one its side chat (or the one being
+      // opened) did not see.
+      if (!managed.session.sideChatParentSessionId && normalizedEvent.status !== "failed") {
         noteMainTurnFinished(managed);
       }
       // The row's failed mark is a database write. A project folder that stops
@@ -62623,6 +62603,8 @@ export function createAgentChatService(args: {
     forgetForwardedTurnsOf: forgetSideChatForwardedTurnsOf,
     forwardSideChatSendsToMain,
     noteMainTurnFinished,
+    noteSideChatStatusChange,
+    sideChatAnsweringFor,
   } = createSideChatService({
     logger,
     loadedSession: (sessionId: string) => managedSessions.get(sessionId),
@@ -62651,6 +62633,7 @@ export function createAgentChatService(args: {
     hasLivePendingInput: (managed) => hasLivePendingInput(managed),
     instanceIdOf: (managed) => resolveSessionInstance(managed)?.id,
     resolveSideChatModel: async (parent, modelId) => {
+      if (parent.session.presetId) throw unsupportedError(SIDE_CHAT_PRESET_MODEL_MESSAGE);
       const { descriptor, nextProvider, nextModel } = await resolveRequestedModelSwitch(modelId);
       if (nextProvider !== parent.session.provider) throw unsupportedError(SIDE_CHAT_SAME_PROVIDER_MESSAGE);
       return { model: nextModel, modelId: descriptor.id };
@@ -62658,7 +62641,7 @@ export function createAgentChatService(args: {
     switchSideChatModel: async (side, modelId) => {
       await updateSession({ sessionId: side.session.id, modelId });
     },
-    sideReadsLiveMain: (side) => copilotQuickQuestionMainId(side) != null,
+    sideChatAsksMain: (side) => copilotQuickQuestionMainId(side) != null,
     createSession: (createArgs) => createSessionInternal(createArgs),
     deleteSession: (deleteArgs) => deleteSession(deleteArgs),
     sendMessage: (sendArgs, options) => sendMessage(sendArgs, options),
@@ -84027,7 +84010,7 @@ export function createAgentChatService(args: {
       // with `awaitingInput` / `pendingInputItemId`.
       ...((liveManaged?.asyncQuestions.size ?? 0) > 0 ? { asyncQuestion: true } : {}),
       // Live-only too: the side chat answering now (its mark's spinner).
-      ...(sideChatAnsweringOf(liveSession?.sideChatSessionId ?? persisted?.sideChatSessionId) ? { sideChatAnswering: true } : {}),
+      ...(sideChatAnsweringFor(liveSession?.sideChatSessionId ?? persisted?.sideChatSessionId) ? { sideChatAnswering: true } : {}),
       ...(liveManaged && copilotQuickQuestionMainId(liveManaged) ? { sideChatAsksMain: true } : {}),
       ...(liveSession?.threadId || persisted?.threadId
         ? { threadId: liveSession?.threadId ?? persisted?.threadId }
@@ -91279,7 +91262,6 @@ export function createAgentChatService(args: {
     const sideLineage = sideChatLineageOf(trimmedSessionId);
     await deleteSideChatOf(trimmedSessionId);
     forgetSideChatForwardedTurnsOf(trimmedSessionId);
-    sideChatsAnswering.delete(trimmedSessionId);
     const sideParentId = sideLineage?.sideChatParentSessionId?.trim();
     if (sideParentId && sessionService.get(sideParentId)) {
       try {
@@ -92849,14 +92831,10 @@ export function createAgentChatService(args: {
       const switchesModel = modelId !== undefined && modelId !== managed.session.modelId;
       const movesPreset = requestedPresetIdArg !== undefined && (requestedPresetIdArg ?? null) !== (managed.session.presetId ?? null);
       if (raisesAccess || movesPreset) throw new Error(SIDE_CHAT_READ_ONLY_MESSAGE);
-      if (switchesModel) {
-        // Copilot's quick-question side chat asks the main chat's session.
-        if (copilotQuickQuestionMainId(managed)) throw new Error(SIDE_CHAT_MAIN_MODEL_ONLY_MESSAGE);
-        const descriptor = modelId ? getModelById(modelId) ?? resolveModelAlias(modelId) : null;
-        if (!descriptor || resolveProviderGroupForModel(descriptor) !== managed.session.provider) {
-          throw new Error(SIDE_CHAT_SAME_PROVIDER_MESSAGE);
-        }
-      }
+      // Copilot's quick-question side chat asks the main chat's session. The
+      // provider stays put: checked below, once the model is resolved.
+      if (switchesModel && copilotQuickQuestionMainId(managed)) throw new Error(SIDE_CHAT_MAIN_MODEL_ONLY_MESSAGE);
+      if (switchesModel && managed.session.presetId) throw new Error(SIDE_CHAT_PRESET_MODEL_MESSAGE);
     }
     // Devin's own mode means nothing to another provider's chat; say so rather
     // than drop it. A model switch onto Devin may carry it.
@@ -92972,6 +92950,9 @@ export function createAgentChatService(args: {
       };
     } else if (modelId !== undefined) {
       requestedModel = await resolveRequestedModelSwitch(modelId);
+    }
+    if (requestedModel && managed.session.sideChatParentSessionId && requestedModel.nextProvider !== managed.session.provider) {
+      throw new Error(SIDE_CHAT_SAME_PROVIDER_MESSAGE);
     }
     // The CTO steers its own running turns, so it may only move to a provider
     // that can take a message mid-turn (the same rule its thread starts with).
