@@ -290,6 +290,14 @@ each failure.
 - The packaged launch check with an old database:
   `apps/desktop/scripts/old-database-launch-check.mjs` runs in
   `smoke-mac-x64` and `build-win-release` (`release-core.yml`).
+- The Windows update over the last stable:
+  `apps/desktop/scripts/windows-update-over-stable-smoke.ps1` runs in
+  `build-win-release` on every beta and stable. It installs the latest public
+  stable, adds a project and a chat, then updates it to the build the way the
+  app does (its pre-update brain check, then the installer with
+  `--updated /S --force-run`), twice: stable to the build, then the build to
+  itself. It fails when the check refuses, the brain does not come back on the
+  new version, or the project or chat is lost.
 - Sentry: a beta is its own release (`ade@1.2.128-beta.3`); the `track` tag
   comes from the app.
 

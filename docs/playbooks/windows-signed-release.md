@@ -134,7 +134,8 @@ gh workflow run prepare-release.yml --repo arul28/DAEX --ref main \
 
 The run checks out the SHA, confirms it is on `main` with a successful
 `ci-pass`, builds and signs without creating a release, runs the
-installed-product lifecycle smoke, and uploads `ade-win-proof-v<VERSION>` (kept
+installed-product lifecycle smoke and the update over the last stable
+(`windows-update-over-stable-smoke.ps1`), and uploads `ade-win-proof-v<VERSION>` (kept
 90 days) plus `ade-win-release-v<VERSION>` (installer, `.blockmap`,
 `latest.yml`). Record the run id. Then follow
 [windows-release-proof.md](../development/windows-release-proof.md): lay out the
