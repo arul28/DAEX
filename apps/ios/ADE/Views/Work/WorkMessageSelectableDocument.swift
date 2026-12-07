@@ -242,7 +242,7 @@ func workInlineCodeNamesWorkspacePath(_ value: String) -> Bool {
         text.rangeOfCharacter(from: workInlineCodeNonPathCharacters) == nil,
         !text.contains("://"),
         !text.hasPrefix("-"), !text.hasPrefix("@") else { return false }
-  let leadingHost = #"^(?:localhost(?::\d+)?|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:com|org|net|io|ai|dev|gov|edu|co|me|so|xyz)(?::\d+)?)/"#
+  let leadingHost = #"^(?:localhost(?::\d+)?|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:com|org|net|io|ai|dev|gov|edu|app|co|sh|me|so|xyz)(?::\d+)?)/(?!Contents/)"#
   if text.range(of: leadingHost, options: [.regularExpression, .caseInsensitive]) != nil { return false }
   guard let path = workInlineCodePath(text) else { return false }
   // `npm:pkg`, `origin:main`: a colon left after the line suffix is not a path.

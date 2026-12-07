@@ -185,8 +185,11 @@ export function looksLikeWorkspacePath(value: string): boolean {
 
 /** Characters a shell command, glob, option or expression has and a file path does not. */
 const INLINE_CODE_NON_PATH_CHAR = /[\s|;&$<>*?`"'=,!{}]/;
-/** A host at the front (`mcp.example.com/mcp`, `localhost:3000/x`) makes it an address, not a file. */
-const LEADING_HOST = /^(?:localhost(?::\d+)?|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:com|org|net|io|ai|dev|gov|edu|co|me|so|xyz)(?::\d+)?)\//i;
+/**
+ * A host at the front (`mcp.example.com/mcp`, `localhost:3000/x`) makes it an
+ * address, not a file. A macOS bundle (`DAEX.app/Contents/…`) is a path.
+ */
+const LEADING_HOST = /^(?:localhost(?::\d+)?|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:com|org|net|io|ai|dev|gov|edu|app|co|sh|me|so|xyz)(?::\d+)?)\/(?!Contents\/)/i;
 /** Where an absolute path on a dev machine starts. `/api/v1/users` is a route, not a file. */
 const KNOWN_ABSOLUTE_ROOT = /^\/(?:Users|home|tmp|private|var|Volumes|opt|usr|etc|mnt|srv|root|workspace|workspaces)\//;
 /** Files people name without an extension. */
