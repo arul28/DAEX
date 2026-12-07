@@ -1393,9 +1393,18 @@ async function createWindow(args: {
   if (deferRevealUntilRendererReady) {
     pendingWindowRevealByWebContentsId.set(wcId, showWindowOnce);
     win.once("show", () => {
+      if (revealed) return;
       revealed = true;
       clearRevealTimers();
       pendingWindowRevealByWebContentsId.delete(wcId);
+      if (win.isDestroyed()) return;
+      // An external path (e.g. deeplink / capture / second-instance) showed
+      // the window before `IPC.appRendererReady`: still restore saved state.
+      if (shouldRestoreFullScreen) {
+        win.setFullScreen(true);
+      } else if (shouldRestoreMaximized) {
+        win.maximize();
+      }
     });
     win.once("ready-to-show", () => {
       if (revealed || revealFallbackTimer) return;

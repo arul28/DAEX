@@ -1394,7 +1394,7 @@ function ProjectTabHost() {
       return;
     }
     if (waitingForInitialProjectHydration) return;
-    if (location.pathname !== "/work" && location.pathname !== "/") {
+    if (!isWorkRoutePath(location.pathname) && location.pathname !== "/") {
       notifyDesktopWindowReady();
     }
   }, [hasProjectRecoveryError, location.pathname, waitingForInitialProjectHydration, webMode]);

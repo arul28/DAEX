@@ -3334,12 +3334,14 @@ function AgentChatComposerImpl({
   // An upload still out when the composer goes away belongs to nothing on
   // screen: the bump makes it drop its result instead of reaching the pane.
   useEffect(() => {
-    notifyDesktopWindowReady();
     const epoch = attachmentSessionEpochRef;
     return () => {
       epoch.current += 1;
     };
   }, []);
+  useEffect(() => {
+    if (isActive) notifyDesktopWindowReady();
+  }, [isActive]);
   const pastedTextLineCountsRef = useRef<Map<string, number>>(new Map());
   const pastedTextFilesRef = useRef<WeakMap<File, number>>(new WeakMap());
   const armedAttachmentChipRef = useRef<HTMLElement | null>(null);

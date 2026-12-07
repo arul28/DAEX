@@ -37,7 +37,7 @@ import { isStallCapablePath } from "../runtime/syncFsCallTracker";
  * microseconds; the sooner a prompt is seen, the less likely a timer's
  * synchronous call walks into it first.
  */
-export const PROJECT_ROOT_PROBE_INTERVAL_MS = 15_000;
+export const PROJECT_ROOT_PROBE_INTERVAL_MS = 5_000;
 /** A healthy folder answers in milliseconds; a waiting one never does. */
 export const PROJECT_ROOT_PROBE_TIMEOUT_MS = 3_000;
 

@@ -1109,9 +1109,13 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
     let supported = false;
     try {
       supported = Boolean(driverPath) && fs.statSync(driverPath as string).isFile();
-      // The +x bit is a macOS/Linux concept; on Windows a real file is enough.
-      if (supported && !isWindowsSeat) {
+      // macOS copies the driver binary to a private directory and applies mode
+      // 0755 before launch (`macDesktopDriverClient.ts`), so only Linux needs
+      // the execute bit directly on the resolved source path.
+      if (supported && isLinuxSeat) {
         fs.accessSync(driverPath as string, fs.constants.X_OK);
+      } else if (supported && isMacSeat) {
+        fs.accessSync(driverPath as string, fs.constants.R_OK);
       }
     } catch {
       supported = false;

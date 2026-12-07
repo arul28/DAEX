@@ -90989,7 +90989,7 @@ export function createAgentChatService(args: {
       if (managed?.session.status === "active") continue;
       // After a failed append, the ring is the only copy of those events.
       if (!transcriptWritesSettled(path.join(chatTranscriptsDir, `${sessionId}.jsonl`))) continue;
-      const isCtoSession = managed?.session.identityKey === "cto";
+      const isCtoSession = (managed?.session.identityKey ?? readPersistedState(sessionId)?.identityKey) === "cto";
       const effectiveIdleMs = isCtoSession && idleMs > 0
         ? Math.max(idleMs, CTO_EVENT_HISTORY_IDLE_RELEASE_MS)
         : idleMs;

@@ -1210,14 +1210,21 @@ const WORK_AREA_MODE_VARIANTS = {
 function WorkAreaModeLayer({ dock, children }: { dock: boolean; children: React.ReactNode }) {
   const isPresent = useIsPresent();
   const ref = useRef<HTMLDivElement>(null);
-  // While exiting, release focus from any input inside this layer so keys
-  // cannot keep typing into the outgoing composer without toggling HTML `inert`.
+  // While exiting, release focus and remove outgoing controls from sequential
+  // tab order so neither Tab navigation nor delayed timers can focus an
+  // outgoing surface without toggling HTML `inert`.
   useLayoutEffect(() => {
     if (isPresent) return;
     const layer = ref.current;
+    if (!layer) return;
     const active = document.activeElement;
-    if (layer && active instanceof HTMLElement && layer.contains(active)) {
+    if (active instanceof HTMLElement && layer.contains(active)) {
       active.blur();
+    }
+    for (const el of layer.querySelectorAll<HTMLElement>(
+      'a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])',
+    )) {
+      el.tabIndex = -1;
     }
   }, [isPresent]);
   // A reply that answers before any dissolve ends shows at once.
@@ -1232,12 +1239,18 @@ function WorkAreaModeLayer({ dock, children }: { dock: boolean; children: React.
         event.stopPropagation();
       }
     : undefined;
+  const blockExitingFocus = !isPresent
+    ? (event: React.FocusEvent) => {
+        if (event.target instanceof HTMLElement) event.target.blur();
+      }
+    : undefined;
   return (
     <motion.div
       ref={ref}
       className="absolute inset-0"
       data-work-layer-exiting={isPresent ? undefined : "1"}
       style={isPresent ? undefined : { pointerEvents: "none" }}
+      onFocusCapture={blockExitingFocus}
       onKeyDownCapture={blockExitingInput}
       onBeforeInputCapture={blockExitingInput}
       custom={dock}
@@ -1458,11 +1471,20 @@ export function WorkViewArea({
     : activeSession
       ? "single"
       : "empty";
-  // Chat drafts and chats call `notifyDesktopWindowReady` from their composer;
-  // a launch restored onto a terminal session or grid reveals immediately here.
+  // Chat drafts and chats call `notifyDesktopWindowReady` from their composer,
+  // and lazy saved terminal copies signal when loaded; a launch restored onto a
+  // live terminal session or grid reveals immediately here.
   useEffect(() => {
     if (!pageActive) return;
-    if (workAreaMode === "grid" || (workAreaMode === "single" && activeSession && !isChatToolType(activeSession.toolType))) {
+    if (
+      workAreaMode === "grid"
+      || (
+        workAreaMode === "single"
+        && activeSession
+        && !isChatToolType(activeSession.toolType)
+        && !isSavedTerminalSession(activeSession)
+      )
+    ) {
       notifyDesktopWindowReady();
     }
   }, [activeSession, pageActive, workAreaMode]);

@@ -6,7 +6,6 @@ import {
   type EarlyComposerClaim,
 } from "../../lib/earlyComposer";
 import { logRendererDebugEvent, markBoot } from "../../lib/debugLog";
-import { notifyDesktopWindowReady } from "../../lib/windowReady";
 
 /*
  * The real Work draft composer's side of the early prompt box
@@ -129,7 +128,6 @@ let firstComposerNoted = false;
 function noteFirstDraftComposer(): void {
   if (firstComposerNoted) return;
   firstComposerNoted = true;
-  notifyDesktopWindowReady();
   try {
     const isLaunchMark = (name: string) => name.startsWith("ade:boot:") || name.startsWith("ade:early-composer:");
     if (!performance.getEntriesByType("mark").some((mark) => mark.name.startsWith("ade:early-composer:"))) {
