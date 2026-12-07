@@ -262,9 +262,13 @@ function openLog(file: string, options: { errorDetails?: boolean } = {}) {
   log.exec(`CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB${options.errorDetails ? ", error_details BLOB" : ""})`);
   return {
     db: log,
-    insert: (idx: number, type: number, status: number, payload: Uint8Array, errorDetails: Uint8Array | null = null) => options.errorDetails
-      ? log.prepare("INSERT INTO steps (idx, step_type, status, step_payload, error_details) VALUES (?, ?, ?, ?, ?)").run(idx, type, status, payload, errorDetails)
-      : log.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)").run(idx, type, status, payload),
+    insert: (idx: number, type: number, status: number, payload: Uint8Array, errorDetails: Uint8Array | null = null) => {
+      if (!options.errorDetails) {
+        return log.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)").run(idx, type, status, payload);
+      }
+      return log.prepare("INSERT INTO steps (idx, step_type, status, step_payload, error_details) VALUES (?, ?, ?, ?, ?)")
+        .run(idx, type, status, payload, errorDetails);
+    },
     touch: () => {
       // A distinct mtime, so the change is seen whatever the file system's clock resolution.
       const at = new Date(Date.now() + 1_000);

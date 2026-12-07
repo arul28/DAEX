@@ -42853,8 +42853,8 @@ export function createAgentChatService(args: {
    */
   const presentAcpPermissionRequest = (
     managed: ManagedChatSession,
-    /** The runtime whose session the request came in on; null while it opens. */
-    from: AcpRuntime | null,
+    /** The runtime whose session the request came in on. */
+    from: AcpRuntime,
     pending: AcpPendingPermission,
   ): void => {
     const live = managed.runtime?.kind === "acp" ? managed.runtime : null;
@@ -42866,13 +42866,13 @@ export function createAgentChatService(args: {
       // is never silent.
       const forwarded = live !== null
         && live.session.sessionId === pending.sessionId
-        && (from === null || live.session.connection === from.session.connection);
+        && live.session.connection === from.session.connection;
       logger.warn("agent_chat.acp_permission_stale_runtime", {
         sessionId: managed.session.id,
         provider: managed.session.provider,
         acpSessionId: pending.sessionId,
         toolCallId: pending.toolCall.toolCallId,
-        fromAcpSessionId: from?.session.sessionId ?? null,
+        fromAcpSessionId: from.session.sessionId,
         liveAcpSessionId: live?.session.sessionId ?? null,
         liveRuntimeKind: managed.runtime?.kind ?? null,
         forwarded,
@@ -43074,8 +43074,8 @@ export function createAgentChatService(args: {
     let ownStart: Promise<AcpRuntime> | null = null;
     // Read only after this start's first await, by when `ownStart` is set.
     const isOwnStart = () => ownStart !== null && acpRuntimeStarts.get(managed)?.promise === ownStart;
-    // Still the start the chat's runtime comes from: no teardown and no newer
-    // start since. Before its first await it runs inside `joinRuntimeStart`,
+    // Still the start the chat's runtime comes from: `isOwnStart`, and no
+    // teardown since (its epoch still current). Before its first await it runs inside `joinRuntimeStart`,
     // so it is the current one by definition.
     const isCurrentStart = () => {
       if (ownStart === null) return true;

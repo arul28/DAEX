@@ -116,7 +116,8 @@ export type AcpRuntimeOwner = {
 
 export type AcpRuntimeCoordinatorCallbacks<TSteer> = {
   onEvents: (runtime: AcpRuntimeState<TSteer> | null, events: AgentChatEvent[]) => void;
-  onPermissionRequested: (runtime: AcpRuntimeState<TSteer> | null, pending: AcpPendingPermission) => void;
+  /** Never before the runtime exists: an early request waits for it. */
+  onPermissionRequested: (runtime: AcpRuntimeState<TSteer>, pending: AcpPendingPermission) => void;
   onPermissionSettled: (runtime: AcpRuntimeState<TSteer> | null, requestId: string) => void;
   onSlashCommands: (runtime: AcpRuntimeState<TSteer> | null, commands: AcpSlashCommand[]) => void;
   onConfigOptions: (
@@ -622,8 +623,10 @@ export async function createAcpRuntime<TSteer>(
   for (const pending of earlyPermissions.splice(0)) args.callbacks.onPermissionRequested(runtime, pending);
   if (!adopted) {
     // Never left open: its permission handler would keep answering the
-    // agent's requests for this session after the chat moved on.
-    await session.close("superseded by a newer start", { keepAgentSession: true });
+    // agent's requests for this session after the chat moved on. A rejoined
+    // session is the chat's own, which a newer start may be about to take
+    // back, so only a session this start opened fresh is ended.
+    await session.close("superseded by a newer start", { keepAgentSession: session.entryPlan.mode !== "new" });
     throw new AcpRuntimeSupersededError(args.dialect.displayName);
   }
   const createdRuntime = runtime as AcpRuntimeState<TSteer>;

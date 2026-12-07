@@ -63,8 +63,9 @@ pinned CLI when a pin moves.
 - **A replaced runtime never keeps answering.** A start that a teardown or a
   newer start superseded while it opened is refused, not adopted: it checks
   before opening and again when its runtime exists, and its session is
-  released (`close(…, { keepAgentSession: true })`) while its senders take the
-  chat's current start (`AcpRuntimeSupersededError`). Left registered, its
+  closed while its senders take the chat's current start
+  (`AcpRuntimeSupersededError`). A session it rejoined is only released
+  (`keepAgentSession`), since a newer start may be taking it back. Left registered, its
   permission handler answered the chat's requests on the pooled process, the
   chat cancelled them as not its runtime, and the agent read every cancel as
   "user denied permission". Two more guards stand behind it, for every ACP
