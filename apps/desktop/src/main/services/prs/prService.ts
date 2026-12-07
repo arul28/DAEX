@@ -2316,11 +2316,7 @@ export function createPrService({
       const ghId = watchGhIdForRow(row);
       if (chatWatchStore.list({ prId: ghId, activeOnly: true }).length > 0) chatWatchStore.recordAdeComment(ghId, commentId);
     } else if (synthetic) {
-      const repo = canonicalRepoFor({ owner: synthetic.repoOwner, name: synthetic.repoName });
-      chatWatchStore.recordAdeComment(
-        syntheticGithubPrId({ repoOwner: repo.owner, repoName: repo.name, githubPrNumber: synthetic.githubPrNumber }),
-        commentId,
-      );
+      chatWatchStore.recordAdeComment(watchGhId(synthetic.repoOwner, synthetic.repoName, synthetic.githubPrNumber), commentId);
     }
   };
 
@@ -2341,12 +2337,21 @@ export function createPrService({
       draft: Boolean(raw?.draft),
       mergedAt: asString(raw?.merged_at) || null,
     });
-    const status = isActivePrState(state)
-      ? await getStatusByCoords(coords).catch((error: unknown) => {
+    const headSha = asString(raw?.head?.sha) || null;
+    // Not the 5 s shared status read: that one names no head, so it could
+    // pair the last head's verdict with this one. A verdict computed for
+    // another head (the PR moved between the two reads) counts as pending.
+    const computed = isActivePrState(state)
+      ? await computeMergeStatus(repo, prNumber, syntheticGithubPrId(coords)).catch((error: unknown) => {
         logger.debug("prs.unmapped_status_read_failed", { prId, error: getErrorMessage(error) });
         return null;
       })
       : null;
+    const status: PrStatus | null = !computed
+      ? null
+      : (asString(computed.pr?.head?.sha) || null) === headSha
+        ? computed.status
+        : { ...computed.status, checksStatus: "pending", checksReason: null };
     const updatedAt = asString(raw?.updated_at) || nowIso();
     return {
       id: syntheticGithubPrId(coords),
@@ -2370,7 +2375,7 @@ export function createPrService({
       deletions: Number(raw?.deletions ?? 0) || 0,
       mergeConflicts: isActivePrState(state) ? status?.mergeConflicts ?? mergeConflictsFromPull(raw) : null,
       behindBaseBy: status?.behindBaseBy ?? null,
-      headSha: asString(raw?.head?.sha) || null,
+      headSha,
       lastSyncedAt: nowIso(),
       createdAt: asString(raw?.created_at) || updatedAt,
       updatedAt,
@@ -2412,11 +2417,19 @@ export function createPrService({
     return { repoOwner: projectRepo.owner, repoName: projectRepo.name, githubPrNumber: named.number };
   };
 
-  /** The `gh:` id a watch armed before this PR had a row here carries. */
-  const watchGhIdForRow = (row: PullRequestRow): string => {
-    const repo = canonicalRepoFor({ owner: row.repo_owner, name: row.repo_name });
-    return syntheticGithubPrId({ repoOwner: repo.owner, repoName: repo.name, githubPrNumber: Number(row.github_pr_number) });
+  /**
+   * The `gh:` id a watch on a PR with no row here carries. GitHub ignores the
+   * case of owner and repository names, so the id is lower case: a URL, a
+   * number and the PR's later row all name the one watch.
+   */
+  const watchGhId = (owner: string, name: string, githubPrNumber: number): string => {
+    const repo = canonicalRepoFor({ owner, name });
+    return syntheticGithubPrId({ repoOwner: repo.owner.toLowerCase(), repoName: repo.name.toLowerCase(), githubPrNumber });
   };
+
+  /** The `gh:` id a watch armed before this PR had a row here carries. */
+  const watchGhIdForRow = (row: PullRequestRow): string =>
+    watchGhId(row.repo_owner, row.repo_name, Number(row.github_pr_number));
 
   /** The PR at `coords` read from GitHub; null when GitHub has no such PR. */
   const readUnmappedWatchPr = async (coords: PrGithubCoords): Promise<PrSummary | null> => {
@@ -12195,7 +12208,7 @@ export function createPrService({
         if (mode === null) return null;
         throw new Error(`No pull request "${target}" is open on this project's repository. Use a DAEX PR id, a PR number, or a PR URL.`);
       }
-      const prId = pr ? pr.id : syntheticGithubPrId(coords!);
+      const prId = pr ? pr.id : watchGhId(coords!.repoOwner, coords!.repoName, coords!.githubPrNumber);
       const githubPrNumber = pr ? pr.github_pr_number : coords!.githubPrNumber;
       // A watch armed by `gh:` id before the PR got a row here is the same
       // watch: stopping or arming by the row ends it, so one PR never wakes a
@@ -12233,13 +12246,14 @@ export function createPrService({
         if (pr && linkPrToChatFamily({ prId: pr.id, laneId: pr.lane_id, sessionId: canonicalSessionId, allowCrossLane: true }).ok) {
           emitPrsUpdated();
         }
-        endEarlierGhWatch();
         record = chatWatchStore.arm({
           prId,
           sessionId: canonicalSessionId,
           mode,
           armedBy: args.armedBy === "agent" ? "agent" : "user",
           headSha: (pr ? pr.head_sha : unmapped!.headSha) ?? null,
+          // What the `gh:` watch already told is not news under the row.
+          carry: endEarlierGhWatch(),
         });
         if (pr) markHotRefresh([pr.id]);
         markFeatureFound("pr-watch");

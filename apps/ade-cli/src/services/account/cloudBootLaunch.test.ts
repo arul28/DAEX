@@ -188,7 +188,9 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
     // for a pick made in the provider's own fields: that word must not turn the
     // chat's full access into asking.
     { name: "Claude full access with an older app's word", provider: "claude", modelId: "anthropic/claude-sonnet-5", permissions: "default", create: { interactionMode: "default", claudePermissionMode: "bypassPermissions" } },
-  ])("$name reaches the chat's create", async ({ provider, modelId, permissions, create }) => {
+    // An interaction mode alone names no access: the server's "default" stays, so Copilot still asks.
+    { name: "Copilot with only an interaction mode", provider: "copilot", modelId: "github-copilot/auto", permissions: "default", create: { interactionMode: "default" }, keepsWord: true },
+  ])("$name reaches the chat's create", async ({ provider, modelId, permissions, create, keepsWord }) => {
     const request = {
       launchId: LAUNCH,
       kind: "chat",
@@ -232,7 +234,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
 
     expect(started).toHaveLength(1);
     // The word is the pick, except the fallback "default" beside the provider's own fields.
-    const word = permissions === "default" ? {} : { permissionMode: permissions };
+    const word = permissions === "default" && !keepsWord ? {} : { permissionMode: permissions };
     expect(started[0]!.chat.create).toEqual({ provider, model: modelId, modelId, ...word, ...create });
   });
 

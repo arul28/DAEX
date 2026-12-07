@@ -204,7 +204,9 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
 
   /**
    * Start, switch, or restart a watch. Switching Watch ↔ Ship keeps what the
-   * agent was already told, so the switch itself is not news.
+   * agent was already told, so the switch itself is not news. `carry` is the
+   * same chat's watch on the same PR under another id (a `gh:` watch the PR's
+   * new row replaces): the new record starts from what that one had told.
    */
   const arm = (input: {
     prId: string;
@@ -212,6 +214,7 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
     mode: PrWatchMode;
     armedBy: PrWatchArmedBy;
     headSha: string | null;
+    carry?: PrChatWatchRecord | null;
   }): PrChatWatchRecord => {
     const now = nowIso();
     const existing = getForPair(input.prId, input.sessionId);
@@ -225,22 +228,26 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
       return get(existing.id) ?? existing;
     }
     const id = existing?.id ?? randomUUID();
-    const state = initialPrWatchState(now, input.headSha);
+    const carry = input.carry && input.carry.sessionId === input.sessionId ? input.carry : null;
+    const state = carry?.state ?? initialPrWatchState(now, input.headSha);
+    const startedAt = carry?.startedAt ?? now;
+    const lastToldAt = carry?.lastToldAt ?? null;
+    const lastToldSummary = carry?.lastToldSummary ?? null;
     if (existing) {
       db.run(
         `update pull_request_chat_watches
             set mode = ?, armed_by = ?, state_json = ?, started_at = ?, stopped_at = null,
-                stop_reason = null, last_told_at = null, last_told_summary = null, updated_at = ?
+                stop_reason = null, last_told_at = ?, last_told_summary = ?, updated_at = ?
           where id = ? and project_id = ?`,
-        [input.mode, input.armedBy, JSON.stringify(state), now, now, id, projectId],
+        [input.mode, input.armedBy, JSON.stringify(state), startedAt, lastToldAt, lastToldSummary, now, id, projectId],
       );
     } else {
       db.run(
         `insert into pull_request_chat_watches(
            id, project_id, pr_id, session_id, mode, armed_by, state_json, started_at,
            stopped_at, stop_reason, last_told_at, last_told_summary, updated_at
-         ) values (?, ?, ?, ?, ?, ?, ?, ?, null, null, null, null, ?)`,
-        [id, projectId, input.prId, input.sessionId, input.mode, input.armedBy, JSON.stringify(state), now, now],
+         ) values (?, ?, ?, ?, ?, ?, ?, ?, null, null, ?, ?, ?)`,
+        [id, projectId, input.prId, input.sessionId, input.mode, input.armedBy, JSON.stringify(state), startedAt, lastToldAt, lastToldSummary, now],
       );
     }
     return get(id)!;

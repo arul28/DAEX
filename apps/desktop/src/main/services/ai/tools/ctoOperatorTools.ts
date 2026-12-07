@@ -1787,7 +1787,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
     description:
       "Read a DAEX chat's user and assistant turns without focusing the UI, newest first in pages: pass the "
       + "`nextBefore` it returns as `before` for the older turns, back to the chat's first message (nextBefore null). "
-      + "For a child's whole final reply use limit 1 and a large maxChars. Pass machine for a chat on another machine.",
+      + "For a child's whole final turn use limit 10 and a large maxChars. Pass machine for a chat on another machine.",
     inputSchema: z.object({
       sessionId: z.string(),
       limit: z.number().int().positive().max(100).optional().default(20),
@@ -1848,6 +1848,8 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
             if (before !== undefined) throw error;
           }
         }
+        // The plain read has no cursor: answering `before` with the newest turns would pass them off as older ones.
+        if (before !== undefined) return { success: false, error: "This runtime cannot page a chat's transcript; read it without before." };
         const transcript = await deps.getChatTranscript({ sessionId, limit, maxChars });
         return {
           success: true,

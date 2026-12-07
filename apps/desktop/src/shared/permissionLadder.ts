@@ -517,21 +517,35 @@ export const GENERIC_BY_LEVEL: Record<PermissionLevel, GenericPermissionWord> = 
 };
 
 /**
+ * Whether the provider's own fields set the chat's access by themselves: one
+ * of them is present (not the generic word, not `interactionMode` alone) and
+ * the provider reads a level from it without falling back to a default. A
+ * field another provider owns does not count.
+ */
+export function providerFieldsNameAccess(fields: SessionPermissionFields): boolean {
+  if (!SESSION_PERMISSION_FIELDS.some((field) => field !== "permissionMode" && field !== "interactionMode" && fields[field] != null)) {
+    return false;
+  }
+  const own = { ...fields, permissionMode: undefined };
+  return sessionPermissionLevel(own, "plan") === sessionPermissionLevel(own, "full-auto");
+}
+
+/**
  * The one generic word for a chat's access across every field that sets it:
  * what a DAEX Cloud launch tells the server (`chat.permissions`), which the
  * new computer then writes as the chat's `permissionMode`. Read from the
- * provider's own fields when any is set, so a launch that named Claude's or
+ * provider's own fields when they set it, so a launch that named Claude's or
  * Codex's mode (and no generic word) is not sent as `default`, which Claude
- * then reads as ask. `config-toml` (Codex reading its own file) stays as it is.
+ * then reads as ask. A generic `plan` stays `plan`: the runtime narrows a
+ * looser provider mode under it (Droid to read-only), except Droid's `agi`.
+ * `config-toml` (Codex reading its own file) stays as it is.
  */
 export function launchPermissionWord(fields: SessionPermissionFields): GenericPermissionWord | "config-toml" {
   if (fields.permissionMode === "config-toml" || fields.codexConfigSource === "config-toml") return "config-toml";
-  const named = SESSION_PERMISSION_FIELDS.some((field) => field !== "permissionMode" && fields[field] != null);
-  if (!named) {
-    const generic = fields.permissionMode?.trim();
-    return generic === "plan" || generic === "edit" || generic === "auto" || generic === "full-auto" ? generic : "default";
-  }
-  return GENERIC_BY_LEVEL[sessionPermissionLevel(fields, "ask")];
+  const generic = fields.permissionMode?.trim();
+  if (generic === "plan" && !(fields.provider === "droid" && fields.droidPermissionMode === "agi")) return "plan";
+  if (providerFieldsNameAccess(fields)) return GENERIC_BY_LEVEL[sessionPermissionLevel(fields, "ask")];
+  return generic === "edit" || generic === "auto" || generic === "full-auto" ? generic : "default";
 }
 
 /** Concrete fields a ceiling writes; each is a value the provider accepts. */

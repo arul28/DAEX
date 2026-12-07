@@ -8,14 +8,15 @@
 export const CHILD_REPORT_MAX_CHARS = 3_500;
 
 /**
- * The line in front of a cut report. The read it names returns only the
- * child's final message, with a cap high enough for the whole of it: a plain
- * `chat read` stops at 8,000 characters across the newest entries and would
- * cut the same reply again.
+ * The line in front of a cut report. The report joins every assistant message
+ * of the child's last turn (text before and after its tool calls), which the
+ * transcript keeps as separate entries, so the read it names takes the newest
+ * entries with a cap high enough for all of them: a plain `chat read` stops at
+ * 8,000 characters and would cut the same reply again.
  */
 export function childReportCutNote(childSessionId: string): string {
-  return `[The start of this reply was cut. Read all of it with: daex chat read ${childSessionId} --limit 1 --max-chars 120000`
-    + ` (or getChatTranscript with sessionId ${childSessionId}, limit 1, maxChars 120000)]`;
+  return `[The start of this reply was cut. Read all of it (its turn's newest messages) with: daex chat read ${childSessionId} --limit 10 --max-chars 120000`
+    + ` (or getChatTranscript with sessionId ${childSessionId}, limit 10, maxChars 120000)]`;
 }
 
 const FENCE_LINE = /^\s{0,3}(`{3,}|~{3,})(.*)$/;

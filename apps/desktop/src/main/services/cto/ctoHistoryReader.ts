@@ -80,6 +80,10 @@ const readCtoTranscriptBack = async (
   return { rows, startOffset: cursor };
 };
 
+/** What a search reads of a message: its first `CTO_HISTORY_SEARCH_MAX_CHARS`, whitespace collapsed, lower case. */
+const searchTextOf = (text: string): string =>
+  text.replace(/\s+/g, " ").trim().slice(0, CTO_HISTORY_SEARCH_MAX_CHARS).toLowerCase();
+
 const ctoHistoryRowsFrom = (
   sessionId: string,
   rows: Array<{ envelope: AgentChatEventEnvelope; offset: number }>,
@@ -100,9 +104,13 @@ const ctoHistoryRowsFrom = (
         at: entry.timestamp,
         sessionId,
         offset: offsets[index] ?? fallbackOffset,
-        fullText: raw.length > CTO_HISTORY_FULL_MAX_CHARS
-          ? `${raw.slice(0, CTO_HISTORY_FULL_MAX_CHARS)}\n… (the rest of this ${raw.length.toLocaleString("en-US")}-character message is not shown)`
-          : raw,
+        ...(raw.length > CTO_HISTORY_FULL_MAX_CHARS
+          ? {
+            fullText: `${raw.slice(0, CTO_HISTORY_FULL_MAX_CHARS)}\n… (the rest of this ${raw.length.toLocaleString("en-US")}-character message is not shown)`,
+            // Built from the whole message: the cut above must not hide a word a search reaches.
+            searchText: searchTextOf(raw),
+          }
+          : { fullText: raw }),
       };
     })
     .filter((entry) => entry.fullText.length > 0)
@@ -114,11 +122,13 @@ const CTO_HISTORY_ROW_WINDOW_BYTES = 1024 * 1024;
 const CTO_HISTORY_ROW_WINDOW_MAX_BYTES = 64 * 1024 * 1024;
 
 /**
- * The message at `offset`, read where it lies, for an id the cached state does
- * not reach (an old message after a restart). It parses from the person
- * message at or before `offset`, as a cached chunk does, through windows that
- * grow past it until the next person message closes it or the file ends.
- * Leaves the cache alone.
+ * The whole message at `offset`, read where it lies, so a by-id read is never
+ * a fragment the cache split at a budget edge. A person's message is one row
+ * and comes back as it is. Any other parses from the person message at or
+ * before `offset`, as a cached chunk does, through windows that grow past it
+ * until the next person message closes it or the file ends. An `offset` inside
+ * a message (a cached fragment's id) names the message that holds it. Leaves
+ * the cache alone.
  */
 const readCtoHistoryRowAt = async (
   sessionId: string,
@@ -130,11 +140,16 @@ const readCtoHistoryRowAt = async (
     const before = Math.min(fileEnd, offset + window);
     const read = await readCtoTranscriptBack(sessionId, transcriptPath, before, (rows, startOffset) =>
       startOffset === 0 || rows.some((row) => row.offset <= offset && isFreshTranscriptStart(row.envelope)));
+    const at = read.rows.find((row) => row.offset === offset);
+    if (at && isFreshTranscriptStart(at.envelope)) {
+      return ctoHistoryRowsFrom(sessionId, [at]).find((row) => row.offset === offset) ?? null;
+    }
     const opener = [...read.rows].reverse().find((row) => row.offset <= offset && isFreshTranscriptStart(row.envelope));
     const closer = read.rows.find((row) => row.offset > offset && isFreshTranscriptStart(row.envelope));
     if (closer || before >= fileEnd) {
       const chunk = read.rows.filter((row) => row.offset >= (opener?.offset ?? 0) && (!closer || row.offset < closer.offset));
-      return ctoHistoryRowsFrom(sessionId, chunk).find((row) => row.offset === offset) ?? null;
+      const rows = ctoHistoryRowsFrom(sessionId, chunk);
+      return [...rows].reverse().find((row) => row.offset <= offset) ?? null;
     }
     if (window >= CTO_HISTORY_ROW_WINDOW_MAX_BYTES) return null;
   }
@@ -184,8 +199,7 @@ const parseCtoHistoryCursor = (cursor: string): { sessionId: string; offset: num
 
 const collapsedText = (row: CtoHistoryRow): string => row.fullText.replace(/\s+/g, " ").trim();
 
-const ctoHistorySearchText = (row: CtoHistoryRow): string =>
-  (row.searchText ??= collapsedText(row).slice(0, CTO_HISTORY_SEARCH_MAX_CHARS).toLowerCase());
+const ctoHistorySearchText = (row: CtoHistoryRow): string => (row.searchText ??= searchTextOf(row.fullText));
 
 /** A page entry: the excerpt, plus the id that reads the whole message when it was cut. */
 const ctoHistoryEntryOf = (row: CtoHistoryRow): CtoHistoryEntry => {
@@ -269,13 +283,7 @@ export function createCtoHistoryReader({ listCtoSessions, resolveTranscriptPath 
       if (!target || !session) return { entries: [], nextBefore: null };
       const state = await loadCtoHistoryState(session.sessionId, session.status !== "ended");
       if (!state) return { entries: [], nextBefore: null };
-      while (state.start > target.offset && budget.bytes > 0) {
-        await extendCtoHistoryBack(session.sessionId, state, budget);
-      }
-      // Past the call's budget the message is read where it lies.
-      const row = state.start <= target.offset
-        ? state.rows.find((candidate) => candidate.offset === target.offset)
-        : await readCtoHistoryRowAt(session.sessionId, state.path, target.offset, state.end);
+      const row = await readCtoHistoryRowAt(session.sessionId, state.path, target.offset, state.end);
       if (!row) return { entries: [], nextBefore: null };
       return { entries: [{ ...ctoHistoryEntryOf(row), text: row.fullText, truncated: false }], nextBefore: null };
     }

@@ -282,8 +282,8 @@ read where it lies when it is older than the call's 8 MB budget reaches.
 `getChatTranscript` pages a chat back to its first message: each answer carries
 `nextBefore` (a byte cursor; null at the start), passed back as `before`. A
 child's report cut at 3,500 characters names the read that returns its whole
-final reply (`daex chat read <id> --limit 1 --max-chars 120000`, or
-`getChatTranscript` with limit 1 and maxChars 120000).
+final turn (`daex chat read <id> --limit 10 --max-chars 120000`, or
+`getChatTranscript` with limit 10 and maxChars 120000).
 
 `watchPullRequest` takes any open PR of this project's repository by number or
 URL, including one whose lane is on another machine; that watch reads GitHub by

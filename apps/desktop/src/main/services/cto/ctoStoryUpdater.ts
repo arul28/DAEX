@@ -136,6 +136,8 @@ export function createCtoStoryUpdater(args: CtoStoryUpdaterArgs) {
       // record of what the story covers, and the cursor never goes back: ask
       // once more, then keep the old story and wait.
       for (let attempt = 0; attempt < CTO_STORY_ATTEMPTS_PER_BATCH && !summary; attempt += 1) {
+        // A chat that closed during the first ask gets no second one.
+        if (attempt > 0 && session.isGone()) return;
         try {
           answer = await session.runPrompt({ modelId, systemPrompt: CTO_STORY_SYSTEM_PROMPT, prompt, timeoutMs: CTO_STORY_TIMEOUT_MS });
         } catch (error) {
