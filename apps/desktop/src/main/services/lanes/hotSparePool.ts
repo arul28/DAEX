@@ -3,9 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Logger } from "../logging/logger";
 import { refreshNewWorktreeIndexSoon, resolveGitCommit, runGit } from "../git/git";
+import { GIT_ENGLISH_MESSAGES_ENV } from "../git/gitReadEnv";
 import { nonAsarFs } from "../shared/nonAsarFs";
 import { execFileOffThread } from "../shared/offThreadSpawn";
-import { isPathInside, pathsEqual } from "../shared/pathCompare";
+import { pathsEqual } from "../shared/pathCompare";
 import { writeFileAtomic } from "../state/durableFile";
 import type { EffectiveProjectConfig, LaneHotSparesConfig } from "../../../shared/types/config";
 import {
@@ -22,7 +23,41 @@ import {
   isHotSpareEnvDisabled,
   type HotSpareEligibilityResult,
 } from "./hotSpareEligibility";
-import { findOwnWorktreeRecord, removeLaneTrashInBackground } from "./laneFolderRemoval";
+import {
+  acquireExclusiveLockFile,
+  cloneEntryPreservingSymlinks,
+  cloneWorktreeTreeCow,
+  defaultGetFreeDiskBytes,
+  defaultSleep,
+  gitPathSlash,
+  HOT_SPARE_POOL_DIR_NAME,
+  isAlreadyExistsBranchError,
+  isLockFileStale,
+  isPathInsideHotSparePool,
+  lockfileHashesMatch,
+  quarantineAndRemoveDir,
+  readJsonFileSafe,
+  removeGitAdminDirSafe,
+  renameWithWindowsRetry,
+  safeRealpathSync,
+  STALE_CLAIM_LOCK_MS,
+  stopWorktreeFsmonitorBestEffort,
+  writeDotGitFileSafe,
+} from "./hotSpareFs";
+import {
+  runHotSpareRecoveryAndMaintenance,
+  type HotSpareMaintenanceResult,
+} from "./hotSpareMaintenance";
+import { findOwnWorktreeRecord } from "./laneFolderRemoval";
+
+export {
+  gitPathSlash,
+  HOT_SPARE_POOL_DIR_NAME,
+  isPathInsideHotSparePool,
+  renameWithWindowsRetry,
+  writeDotGitFileSafe,
+};
+export type { HotSpareMaintenanceResult };
 
 /**
  * Hot-spare local lane pool, atomic multi-process claimer, and integrity-gated
@@ -33,16 +68,10 @@ import { findOwnWorktreeRecord, removeLaneTrashInBackground } from "./laneFolder
  * `git worktree prune` never drops them and `laneService` never adopts them.
  */
 
-export const HOT_SPARE_POOL_DIR_NAME = ".spare-pool";
-
 export const DEFAULT_HOT_SPARE_TARGET_COUNT = 1;
 export const DEFAULT_HOT_SPARE_MAX_IDLE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 export const DEFAULT_HOT_SPARE_MIN_FREE_DISK_BYTES = 10 * 1024 * 1024 * 1024; // 10 GB
-const STALE_CLAIM_LOCK_MS = 5 * 60 * 1000;
 const MAINTENANCE_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
-const WINDOWS_RENAME_INITIAL_DELAY_MS = 25;
-const WINDOWS_RENAME_MAX_DELAY_MS = 500;
-const WINDOWS_RENAME_MAX_TOTAL_MS = 2_000;
 const SPARE_LOCK_REASON = "DAEX hot spare pool\n";
 const SPARE_RECYCLE_LOCK_REASON = "DAEX hot spare pool (recycling)\n";
 
@@ -217,310 +246,6 @@ export type CreateLaneHotSparePoolDeps = {
   defaultRacyWaitMs?: number | "auto";
 };
 
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-export function gitPathSlash(filePath: string): string {
-  return filePath.replace(/\\/g, "/");
-}
-
-function safeRealpathSync(filePath: string): string {
-  try {
-    return fs.realpathSync.native(filePath);
-  } catch {
-    return path.resolve(filePath);
-  }
-}
-
-/**
- * True if `candidatePath` is `.spare-pool` itself or any path nested inside it
- * under either the raw or canonical spelling of `worktreesDir`.
- */
-export function isPathInsideHotSparePool(
-  candidatePath: string,
-  worktreesDir: string,
-  canonicalWorktreesDir?: string,
-): boolean {
-  const normCandidate = path.resolve(candidatePath);
-  const canonCandidate = safeRealpathSync(normCandidate);
-  const poolRoots = Array.from(
-    new Set(
-      [
-        path.join(path.resolve(worktreesDir), HOT_SPARE_POOL_DIR_NAME),
-        canonicalWorktreesDir
-          ? path.join(path.resolve(canonicalWorktreesDir), HOT_SPARE_POOL_DIR_NAME)
-          : path.join(safeRealpathSync(worktreesDir), HOT_SPARE_POOL_DIR_NAME),
-      ].map((p) => path.resolve(p)),
-    ),
-  );
-
-  for (const poolRoot of poolRoots) {
-    if (
-      pathsEqual(normCandidate, poolRoot) ||
-      pathsEqual(canonCandidate, poolRoot) ||
-      isPathInside(normCandidate, poolRoot) ||
-      isPathInside(canonCandidate, poolRoot)
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Windows-Hidden-file-safe `.git` pointer writer.
- *
- * Git for Windows sets the Hidden attribute on worktree `.git` files
- * (`core.hideDotFiles = dotGitOnly`), causing `fs.writeFileSync` (O_CREAT|O_TRUNC)
- * to fail with EPERM. Opening with `'r+'`, calling `ftruncateSync(fd, 0)`, and
- * writing at offset 0 succeeds cleanly on Hidden files across all platforms.
- */
-export function writeDotGitFileSafe(dotGitPath: string, content: string): void {
-  let fd: number | null = null;
-  try {
-    fd = fs.openSync(dotGitPath, "r+");
-    fs.ftruncateSync(fd, 0);
-    const bytes = Buffer.from(content, "utf8");
-    let offset = 0;
-    while (offset < bytes.length) {
-      offset += fs.writeSync(fd, bytes, offset, bytes.length - offset, offset);
-    }
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (code === "ENOENT") {
-      fs.writeFileSync(dotGitPath, content, "utf8");
-      return;
-    }
-    throw error;
-  } finally {
-    if (fd !== null) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // ignore close errors
-      }
-    }
-  }
-}
-
-function isRetryableWindowsRenameError(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException | undefined)?.code;
-  return code === "EPERM" || code === "EBUSY" || code === "EACCES";
-}
-
-/**
- * Rename `src` to `dst` using atomic `fs.renameSync` (NEVER PowerShell
- * `Move-Item`). On Windows, retries transient `EPERM`/`EBUSY`/`EACCES` with
- * exponential backoff (25 ms -> 500 ms, capped at 2 s total).
- */
-export async function renameWithWindowsRetry(
-  src: string,
-  dst: string,
-  options: {
-    platform?: NodeJS.Platform;
-    maxTotalMs?: number;
-    initialDelayMs?: number;
-    maxDelayMs?: number;
-    renameSyncFn?: (s: string, d: string) => void;
-    sleepFn?: (ms: number) => Promise<void>;
-  } = {},
-): Promise<void> {
-  const isWin = (options.platform ?? process.platform) === "win32";
-  const renameFn = options.renameSyncFn ?? fs.renameSync;
-  const sleepFn = options.sleepFn ?? defaultSleep;
-  const maxTotalMs = options.maxTotalMs ?? WINDOWS_RENAME_MAX_TOTAL_MS;
-  const maxDelayMs = options.maxDelayMs ?? WINDOWS_RENAME_MAX_DELAY_MS;
-  let delayMs = options.initialDelayMs ?? WINDOWS_RENAME_INITIAL_DELAY_MS;
-  let elapsedMs = 0;
-
-  for (;;) {
-    try {
-      renameFn(src, dst);
-      return;
-    } catch (error) {
-      if (!isWin || !isRetryableWindowsRenameError(error)) {
-        throw error;
-      }
-      if (elapsedMs >= maxTotalMs) {
-        throw error;
-      }
-      const waitMs = Math.min(delayMs, maxTotalMs - elapsedMs);
-      await sleepFn(waitMs);
-      elapsedMs += waitMs;
-      delayMs = Math.min(delayMs * 2, maxDelayMs);
-    }
-  }
-}
-
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    return code === "EPERM";
-  }
-}
-
-function acquireExclusiveLockFile(
-  lockPath: string,
-  payload: Record<string, unknown>,
-  platform: NodeJS.Platform = process.platform,
-): boolean {
-  let fd: number | null = null;
-  try {
-    fd = fs.openSync(lockPath, "wx");
-    fs.writeSync(fd, JSON.stringify(payload));
-    return true;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    // On Windows, a concurrent `open(lockPath, "wx")` against a delete-pending
-    // lock name can report EBUSY/EPERM/EACCES instead of EEXIST.
-    if (code === "EEXIST" || (platform === "win32" && (code === "EBUSY" || code === "EPERM" || code === "EACCES"))) {
-      return false;
-    }
-    throw error;
-  } finally {
-    if (fd !== null) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // ignore
-      }
-    }
-  }
-}
-
-function isLockFileStale(lockPath: string, maxAgeMs: number): boolean {
-  try {
-    const stat = fs.statSync(lockPath);
-    if (Date.now() - stat.mtimeMs > maxAgeMs) return true;
-    const raw = fs.readFileSync(lockPath, "utf8");
-    const parsed = JSON.parse(raw) as { pid?: unknown; claimedAt?: unknown };
-    if (typeof parsed.pid === "number" && !isPidAlive(parsed.pid)) {
-      return true;
-    }
-    if (typeof parsed.claimedAt === "string") {
-      const ts = Date.parse(parsed.claimedAt);
-      if (Number.isFinite(ts) && Date.now() - ts > maxAgeMs) return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-async function defaultGetFreeDiskBytes(dirPath: string): Promise<number | null> {
-  try {
-    let probeDir = dirPath;
-    while (!fs.existsSync(probeDir)) {
-      const parent = path.dirname(probeDir);
-      if (parent === probeDir) break;
-      probeDir = parent;
-    }
-    const stat = await fs.promises.statfs(probeDir);
-    return Number(stat.bavail) * Number(stat.bsize);
-  } catch {
-    return null;
-  }
-}
-
-async function stopWorktreeFsmonitorBestEffort(worktreePath: string, platform: NodeJS.Platform): Promise<void> {
-  if (platform !== "win32") return;
-  if (!fs.existsSync(worktreePath)) return;
-  try {
-    await runGit(["-c", "core.fsmonitor=false", "fsmonitor--daemon", "stop"], {
-      cwd: worktreePath,
-      timeoutMs: 3_000,
-    });
-  } catch {
-    // Best-effort: daemon may not be running.
-  }
-}
-
-function readJsonFileSafe<T>(filePath: string): T | null {
-  try {
-    return JSON.parse(fs.readFileSync(filePath, "utf8")) as T;
-  } catch {
-    return null;
-  }
-}
-
-function isAlreadyExistsBranchError(error: unknown): boolean {
-  const msg = error instanceof Error ? error.message : String(error);
-  return /branch named ['"].+['"] already exists/i.test(msg);
-}
-
-function lockfileHashesMatch(
-  expected: Record<string, string>,
-  actual: Record<string, string>,
-): boolean {
-  const expectedKeys = Object.keys(expected);
-  const actualKeys = Object.keys(actual);
-  if (expectedKeys.length === 0 || expectedKeys.length !== actualKeys.length) return false;
-  for (const key of expectedKeys) {
-    if (expected[key] !== actual[key]) return false;
-  }
-  return true;
-}
-
-async function cloneEntryPreservingSymlinks(srcPath: string, dstPath: string): Promise<void> {
-  const stat = await nonAsarFs.promises.lstat(srcPath);
-  if (stat.isSymbolicLink()) {
-    const linkTarget = await nonAsarFs.promises.readlink(srcPath);
-    await nonAsarFs.promises.symlink(linkTarget, dstPath);
-    return;
-  }
-  if (stat.isDirectory()) {
-    await nonAsarFs.promises.mkdir(dstPath, { recursive: true });
-    for (const entry of await nonAsarFs.promises.readdir(srcPath)) {
-      await cloneEntryPreservingSymlinks(path.join(srcPath, entry), path.join(dstPath, entry));
-    }
-    return;
-  }
-  await nonAsarFs.promises.copyFile(srcPath, dstPath, fs.constants.COPYFILE_FICLONE);
-  if (process.platform !== "win32") {
-    await nonAsarFs.promises.chmod(dstPath, stat.mode & 0o777);
-  }
-}
-
-async function cloneWorktreeTreeCow(srcRoot: string, dstRoot: string, platform: NodeJS.Platform): Promise<void> {
-  await nonAsarFs.promises.mkdir(dstRoot, { recursive: true });
-  const entries = await nonAsarFs.promises.readdir(srcRoot);
-  for (const entry of entries) {
-    if (entry === ".git" || entry === ".ade") continue;
-    const srcEntry = path.join(srcRoot, entry);
-    const dstEntry = path.join(dstRoot, entry);
-    if (platform === "darwin") {
-      const res = await execFileOffThread("/bin/cp", ["-cRp", srcEntry, dstEntry], {
-        timeoutMs: 120_000,
-      });
-      if (res.exitCode === 0) continue;
-    }
-    await cloneEntryPreservingSymlinks(srcEntry, dstEntry);
-  }
-  // Copy ONLY git-tracked files under `.ade/` (e.g. `.ade/.gitignore`,
-  // `.ade/config.yaml`) so tracked files stay clean while local runtime state
-  // (`.ade/worktrees/`, `.ade/ade.db`, `.ade/local.yaml`) is never cloned.
-  if (fs.existsSync(path.join(srcRoot, ".ade"))) {
-    const trackedAde = await runGit(["ls-files", "-z", "--", ".ade"], {
-      cwd: srcRoot,
-      timeoutMs: 10_000,
-    });
-    if (trackedAde.exitCode === 0) {
-      for (const rel of trackedAde.stdout.split("\0")) {
-        if (!rel) continue;
-        const srcFile = path.join(srcRoot, ...rel.split("/"));
-        const dstFile = path.join(dstRoot, ...rel.split("/"));
-        await nonAsarFs.promises.mkdir(path.dirname(dstFile), { recursive: true });
-        await cloneEntryPreservingSymlinks(srcFile, dstFile);
-      }
-    }
-  }
-}
-
 export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
   const {
     projectRoot,
@@ -578,30 +303,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
   const recycleIndexPath = (laneId: string) => path.join(recycleIndexDir, `${laneId}.index`);
 
   const quarantineAndRemoveInBackground = (dirToRemove: string, label: string): void => {
-    if (!fs.existsSync(dirToRemove)) return;
-    try {
-      fs.mkdirSync(quarantineDir, { recursive: true });
-      const target = path.join(
-        quarantineDir,
-        `${label}-${randomBytes(4).toString("hex")}`,
-      );
-      renameSyncFn(dirToRemove, target);
-      removeLaneTrashInBackground(target, logger);
-    } catch {
-      removeLaneTrashInBackground(dirToRemove, logger);
-    }
-  };
-
-  const removeGitAdminDirSafe = (commonGitDir: string, adminId: string): void => {
-    if (!adminId || adminId.includes("/") || adminId.includes("\\") || adminId === "." || adminId === "..") {
-      return;
-    }
-    const adminDir = path.join(commonGitDir, "worktrees", adminId);
-    try {
-      fs.rmSync(adminDir, { recursive: true, force: true });
-    } catch {
-      // Best-effort cleanup.
-    }
+    quarantineAndRemoveDir(dirToRemove, quarantineDir, label, renameSyncFn, logger);
   };
 
   const listSlotMetas = (): SpareSlotMeta[] => {
@@ -712,11 +414,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     return { depRoots: manifest.roots, manifest };
   };
 
-  /**
-   * Warm a new hot spare in `.ade/worktrees/.spare-pool/slots/<slotId>`.
-   * Always safe to call in the background; serialized via in-process promise
-   * and cross-process `warm.lock`.
-   */
+  /** Warm a new hot spare in `.ade/worktrees/.spare-pool/slots/<slotId>`. */
   const warmSpare = async (options: WarmSpareOptions = {}): Promise<WarmSpareResult> => {
     if (stopped) return { warmed: false, reason: "stopped" };
     if (warmingInFlight) return warmingInFlight;
@@ -769,38 +467,45 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         let method: "worktree-add" | "cow-clone-patched" = "worktree-add";
 
         if (options.cloneFromWorktree && platform !== "win32") {
-          // Optional APFS/CoW worktree clone + strict `.git/index` stat patcher.
           const cloneSrc = options.cloneFromWorktree;
           let clonedOk = false;
           try {
-            const adminCandidate = `ade-${slotId}`;
-            const adminDir = path.join(eligibility.commonGitDir, "worktrees", adminCandidate);
-            await cloneWorktreeTreeCow(cloneSrc.root, dir, platform);
-            fs.mkdirSync(adminDir, { recursive: true });
-            adminId = adminCandidate;
-            const canonDir = safeRealpathSync(dir);
-            const canonAdmin = safeRealpathSync(adminDir);
-            fs.writeFileSync(path.join(adminDir, "commondir"), "../..\n", "utf8");
-            fs.writeFileSync(path.join(adminDir, "gitdir"), `${gitPathSlash(path.join(canonDir, ".git"))}\n`, "utf8");
-            fs.writeFileSync(path.join(adminDir, "HEAD"), `${cloneSrc.baseSha}\n`, "utf8");
-            fs.writeFileSync(path.join(adminDir, "locked"), SPARE_LOCK_REASON, "utf8");
-            writeDotGitFileSafe(path.join(dir, ".git"), `gitdir: ${gitPathSlash(canonAdmin)}\n`);
+            // Verify source checkout has no untracked/dirty files before CoW cloning
+            // so untracked workspace files never leak into a spare.
+            const cleanProbe = await runGit(
+              ["-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=normal"],
+              { cwd: cloneSrc.root, timeoutMs: 15_000 },
+            );
+            if (cleanProbe.exitCode === 0 && cleanProbe.stdout.trim().length === 0) {
+              const adminCandidate = `ade-${slotId}`;
+              const adminDir = path.join(eligibility.commonGitDir, "worktrees", adminCandidate);
+              await cloneWorktreeTreeCow(cloneSrc.root, dir, platform);
+              fs.mkdirSync(adminDir, { recursive: true });
+              adminId = adminCandidate;
+              const canonDir = safeRealpathSync(dir);
+              const canonAdmin = safeRealpathSync(adminDir);
+              fs.writeFileSync(path.join(adminDir, "commondir"), "../..\n", "utf8");
+              fs.writeFileSync(path.join(adminDir, "gitdir"), `${gitPathSlash(path.join(canonDir, ".git"))}\n`, "utf8");
+              fs.writeFileSync(path.join(adminDir, "HEAD"), `${cloneSrc.baseSha}\n`, "utf8");
+              fs.writeFileSync(path.join(adminDir, "locked"), SPARE_LOCK_REASON, "utf8");
+              writeDotGitFileSafe(path.join(dir, ".git"), `gitdir: ${gitPathSlash(canonAdmin)}\n`);
 
-            const patchResult = patchGitIndexStats({
-              sourceIndexPath: cloneSrc.indexPath,
-              targetIndexPath: path.join(adminDir, "index"),
-              targetWorktreeRoot: dir,
-              strictBaseRoot: cloneSrc.root,
-            });
-            if (patchResult.ok) {
-              clonedOk = true;
-              method = "cow-clone-patched";
-            } else {
-              logger.info("lane.hot_spare.cow_clone_rejected_strict", {
-                reason: patchResult.reason,
-                detail: patchResult.detail,
-                entryPath: patchResult.entryPath,
+              const patchResult = patchGitIndexStats({
+                sourceIndexPath: cloneSrc.indexPath,
+                targetIndexPath: path.join(adminDir, "index"),
+                targetWorktreeRoot: dir,
+                strictBaseRoot: cloneSrc.root,
               });
+              if (patchResult.ok) {
+                clonedOk = true;
+                method = "cow-clone-patched";
+              } else {
+                logger.info("lane.hot_spare.cow_clone_rejected_strict", {
+                  reason: patchResult.reason,
+                  detail: patchResult.detail,
+                  entryPath: patchResult.entryPath,
+                });
+              }
             }
           } catch (cloneErr) {
             logger.info("lane.hot_spare.cow_clone_failed_fallback", {
@@ -904,18 +609,12 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
   /**
    * Atomically claim a ready spare, move & rewire it to `targetWorktreePath`,
    * advance to `startPoint` on new branch `branchRef`, and refresh racy index.
-   *
-   * On any failure at any step, performs full atomic rollback (removing any
-   * staged admin dir, quarantining broken slot, removing newly created branch)
-   * and returns `{ hit: false, fallbackReason }` so the caller transparently
-   * falls back to stock `git worktree add`.
+   * Any failure rolls back atomically so the caller falls back cleanly.
    */
   const claimSpare = async (args: ClaimSpareArgs): Promise<ClaimSpareResult> => {
     const totalT0 = performance.now();
     const cfg = effectiveConfig();
-    if (!cfg.enabled) {
-      return { hit: false, fallbackReason: "disabled" };
-    }
+    if (!cfg.enabled) return { hit: false, fallbackReason: "disabled" };
 
     const readyMetas = listSlotMetas().filter((m) => m.state === "ready");
     if (readyMetas.length === 0) {
@@ -945,7 +644,6 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       return { hit: false, fallbackReason: "unresolved-start-point" };
     }
 
-    // Prefer a spare already sitting at targetSha, then newest.
     readyMetas.sort((a, b) => {
       const aExact = a.baseSha === targetSha ? 1 : 0;
       const bExact = b.baseSha === targetSha ? 1 : 0;
@@ -964,10 +662,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         laneId: args.laneId,
         targetWorktreePath: args.targetWorktreePath,
       };
-      if (!acquireExclusiveLockFile(lockPath, claimPayload, platform)) {
-        // Another concurrent process/caller atomically claimed this slot.
-        continue;
-      }
+      if (!acquireExclusiveLockFile(lockPath, claimPayload, platform)) continue;
 
       const dir = slotDirPath(slotId);
       const metaFile = slotMetaPath(slotId);
@@ -977,7 +672,6 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         : null;
 
       if (!freshMeta || freshMeta.state !== "ready" || !fs.existsSync(dir) || !oldAdminDir || !fs.existsSync(oldAdminDir)) {
-        // Stale or half-removed slot: clean up and try next slot.
         if (freshMeta) removeGitAdminDirSafe(eligibility.commonGitDir, freshMeta.gitWorktreeId);
         quarantineAndRemoveInBackground(dir, slotId);
         fs.rmSync(metaFile, { force: true });
@@ -994,20 +688,15 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       try {
         const claimT0 = performance.now();
 
-        // Step A: validate target
         await args.onClaimStep?.("validate_target");
-        if (args.signal?.aborted) {
-          throw new Error("Lane creation aborted.");
-        }
+        if (args.signal?.aborted) throw new Error("Lane creation aborted.");
         if (fs.existsSync(args.targetWorktreePath)) {
           throw new Error(`Target worktree path already exists: ${args.targetWorktreePath}`);
         }
         fs.mkdirSync(path.dirname(args.targetWorktreePath), { recursive: true });
 
-        // Step B: stop any fsmonitor daemon on Windows before moving
         await stopWorktreeFsmonitorBestEffort(dir, platform);
 
-        // Step C: atomic folder move (NEVER PowerShell Move-Item)
         await args.onClaimStep?.("move_folder");
         await renameWithWindowsRetry(dir, args.targetWorktreePath, {
           platform,
@@ -1016,7 +705,6 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         });
         movedFolder = true;
 
-        // Step D: rewire `.git/worktrees/<newAdminId>` and `<target>/.git`
         await args.onClaimStep?.("rewire_git_admin");
         const canonicalTarget = safeRealpathSync(args.targetWorktreePath);
         const canonicalCommonGitDir = safeRealpathSync(eligibility.commonGitDir);
@@ -1037,7 +725,6 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         });
         movedAdmin = true;
 
-        // Unlock the worktree now that it belongs to a live lane.
         fs.rmSync(path.join(newAdminDir, "locked"), { force: true });
 
         const canonicalNewAdmin = safeRealpathSync(newAdminDir);
@@ -1056,11 +743,8 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
         const claimMs = Math.round((performance.now() - claimT0) * 100) / 100;
 
-        // Step E: create branch and advance to targetSha
         await args.onClaimStep?.("advance_branch");
-        if (args.signal?.aborted) {
-          throw new Error("Lane creation aborted.");
-        }
+        if (args.signal?.aborted) throw new Error("Lane creation aborted.");
         const advanceT0 = performance.now();
         const checkoutRes = await runGit(
           [
@@ -1076,6 +760,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           {
             cwd: canonicalTarget,
             timeoutMs: 15 * 60 * 1000,
+            env: GIT_ENGLISH_MESSAGES_ENV,
             ...(args.signal ? { signal: args.signal } : {}),
           },
         );
@@ -1085,7 +770,6 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         }
         const advanceMs = Math.round((performance.now() - advanceT0) * 100) / 100;
 
-        // Step F: post-advance racy-index refresh
         await args.onClaimStep?.("post_advance_refresh");
         if (freshMeta.baseSha !== targetSha) {
           await runGit(["-c", "core.fsmonitor=false", "update-index", "-q", "--refresh"], {
@@ -1094,17 +778,36 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           });
           refreshNewWorktreeIndexSoon(canonicalTarget);
         } else {
-          // If the spare was warmed within the same second, schedule a refresh.
           const warmedAgeMs = Date.now() - Date.parse(freshMeta.lastUsedAt);
           if (!Number.isFinite(warmedAgeMs) || warmedAgeMs < 1_200) {
             refreshNewWorktreeIndexSoon(canonicalTarget);
           }
         }
 
-        // Step G: transfer dep manifest & record lane spare provenance
+        // If the target commit changed lockfiles relative to the spare's cached
+        // dep dirs, move stale dep dirs aside (~1 ms) so setup starts clean and
+        // never merges new packages on top of stale ones.
         ensurePoolDirs();
+        let activeDepRoots = freshMeta.depRoots;
+        let activeLockfileHashes = freshMeta.lockfileHashes;
         let laneManifestFileName: string | undefined;
-        if (freshMeta.depManifestFile) {
+
+        if (freshMeta.depRoots.length > 0 && freshMeta.baseSha !== targetSha) {
+          const currentHashes = await computeLockfileHashes(canonicalTarget, freshMeta.depRoots);
+          if (!lockfileHashesMatch(freshMeta.lockfileHashes, currentHashes)) {
+            for (const staleDep of freshMeta.depRoots) {
+              const stalePath = path.join(canonicalTarget, ...staleDep.split("/"));
+              quarantineAndRemoveInBackground(stalePath, `${slotId}-stale-dep`);
+            }
+            if (freshMeta.depManifestFile) {
+              fs.rmSync(path.join(manifestsDir, freshMeta.depManifestFile), { force: true });
+            }
+            activeDepRoots = [];
+            activeLockfileHashes = {};
+          }
+        }
+
+        if (activeDepRoots.length > 0 && freshMeta.depManifestFile) {
           const srcManifest = path.join(manifestsDir, freshMeta.depManifestFile);
           if (fs.existsSync(srcManifest)) {
             laneManifestFileName = `${args.laneId}.dep-manifest.json`;
@@ -1123,13 +826,12 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           worktreePath: canonicalTarget,
           claimedFromSpare: true,
           claimedAt: new Date().toISOString(),
-          depRoots: freshMeta.depRoots,
-          lockfileHashes: freshMeta.lockfileHashes,
+          depRoots: activeDepRoots,
+          lockfileHashes: activeLockfileHashes,
           ...(laneManifestFileName ? { depManifestFile: laneManifestFileName } : {}),
         };
         writeFileAtomic(laneMetaPath(args.laneId), JSON.stringify(provenance, null, 2));
 
-        // Clean up consumed slot metadata & lock.
         fs.rmSync(metaFile, { force: true });
         fs.rmSync(lockPath, { force: true });
 
@@ -1142,7 +844,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           spare_advance_ms: advanceMs,
           totalMs,
           sameSha: freshMeta.baseSha === targetSha,
-          depRootsCount: freshMeta.depRoots.length,
+          depRootsCount: activeDepRoots.length,
         });
 
         return {
@@ -1153,14 +855,11 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           totalMs,
           baseSha: freshMeta.baseSha,
           targetSha,
-          depRoots: freshMeta.depRoots,
-          lockfileHashes: freshMeta.lockfileHashes,
+          depRoots: activeDepRoots,
+          lockfileHashes: activeLockfileHashes,
         };
       } catch (error) {
-        // FULL ATOMIC ROLLBACK: zero orphan worktree entries, zero shared admin dirs.
-        if (movedAdmin && newAdminId) {
-          removeGitAdminDirSafe(eligibility.commonGitDir, newAdminId);
-        }
+        if (movedAdmin && newAdminId) removeGitAdminDirSafe(eligibility.commonGitDir, newAdminId);
         removeGitAdminDirSafe(eligibility.commonGitDir, freshMeta.gitWorktreeId);
 
         if (movedFolder && fs.existsSync(args.targetWorktreePath)) {
@@ -1174,19 +873,20 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           await runGit(["branch", "-D", args.branchRef], {
             cwd: projectRoot,
             timeoutMs: 10_000,
-          }).catch(() => {});
+          }).catch((branchErr) => {
+            logger.warn("lane.hot_spare.rollback_branch_delete_failed", {
+              branchRef: args.branchRef,
+              error: branchErr instanceof Error ? branchErr.message : String(branchErr),
+            });
+          });
         }
 
         fs.rmSync(metaFile, { force: true });
         fs.rmSync(slotManifestPath(slotId), { force: true });
         fs.rmSync(lockPath, { force: true });
 
-        if (args.signal?.aborted) {
-          throw error;
-        }
-        if (isAlreadyExistsBranchError(error)) {
-          throw error;
-        }
+        if (args.signal?.aborted) throw error;
+        if (isAlreadyExistsBranchError(error)) throw error;
 
         lastFailureReason = error instanceof Error ? error.message : String(error);
         logger.warn("lane.hot_spare.claim_rollback", {
@@ -1207,22 +907,12 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     return { hit: false, fallbackReason: lastFailureReason };
   };
 
-  /**
-   * Read the spare provenance for a lane (if it was claimed from a spare or
-   * had a verified dependency manifest recorded).
-   */
   const getLaneProvenance = (laneId: string): LaneSpareProvenance | null => {
     const meta = readJsonFileSafe<LaneSpareProvenance>(laneMetaPath(laneId));
     if (!meta || meta.version !== 1 || meta.laneId !== laneId) return null;
     return meta;
   };
 
-  /**
-   * Check whether a `copy-paths` destination (e.g. `node_modules`) inside a
-   * freshly claimed spare lane is already present AND matches the target
-   * commit's lockfile hashes, so `laneEnvironmentService` can skip a redundant
-   * full clone/copy.
-   */
   const canReuseClaimedDepRoot = async (
     laneId: string,
     worktreePath: string,
@@ -1243,7 +933,6 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     }
 
     const currentHashes = await computeLockfileHashes(worktreePath, [norm]);
-    // Check lockfiles relevant to this dep root (its parent dir and repo root).
     const relevantExpected: Record<string, string> = {};
     for (const key of Object.keys(currentHashes)) {
       if (key in provenance.lockfileHashes) {
@@ -1254,11 +943,6 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     return lockfileHashesMatch(relevantExpected, currentHashes);
   };
 
-  /**
-   * Record a verified dependency manifest for a lane after setup completes
-   * (e.g., when a cold-created lane populated `node_modules` cleanly) so that
-   * it becomes eligible for integrity-verified recycling when later deleted.
-   */
   const recordLaneDepManifest = async (
     laneId: string,
     worktreePath: string,
@@ -1297,11 +981,6 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     writeFileAtomic(laneMetaPath(laneId), JSON.stringify(provenance, null, 2));
   };
 
-  /**
-   * Fast (~1 ms) snapshot of a deleting lane's `.git/index` before its old
-   * worktree record is removed so background recycling's `git reset --hard`
-   * only touches changed files instead of rewriting the whole tree.
-   */
   const captureIndexForRecycle = (laneId: string, adminDir: string | null): void => {
     if (!adminDir) return;
     const cfg = effectiveConfig();
@@ -1328,17 +1007,15 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
   /**
    * Attempt to safely recycle a renamed-aside deleted lane back into
-   * `.ade/worktrees/.spare-pool/`. If ANY condition or 100% integrity proof
-   * fails, immediately aborts and hands `trashPath` to `fallbackRemove`.
+   * `.ade/worktrees/.spare-pool/`. Fails closed on ANY integrity mismatch or
+   * git error and delegates to `fallbackRemove`.
    */
   const recycleOrRemoveTrash = async (args: RecycleLaneArgs): Promise<RecycleLaneResult> => {
     const t0 = performance.now();
     const { laneId, trashPath, fallbackRemove } = args;
     const reject = (reason: string, extra: Record<string, unknown> = {}): RecycleLaneResult => {
       cleanupLaneRecycleArtifacts(laneId);
-      if (fs.existsSync(trashPath)) {
-        fallbackRemove(trashPath);
-      }
+      if (fs.existsSync(trashPath)) fallbackRemove(trashPath);
       logger.info("lane.hot_spare.recycle_rejected", {
         laneId,
         spare_recycle_hit: false,
@@ -1353,9 +1030,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     if (!cfg.enabled) return reject("disabled");
 
     const readyCount = listSlotMetas().filter((m) => m.state === "ready").length;
-    if (readyCount + recyclingCount >= cfg.targetCount) {
-      return reject("pool-full");
-    }
+    if (readyCount + recyclingCount >= cfg.targetCount) return reject("pool-full");
 
     const freeBytes = await getFreeDiskBytesFn(worktreesDir);
     if (freeBytes !== null && freeBytes < cfg.minFreeDiskBytes) {
@@ -1363,14 +1038,10 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     }
 
     const provenance = getLaneProvenance(laneId);
-    if (!provenance) {
-      return reject("no-provenance");
-    }
+    if (!provenance) return reject("no-provenance");
 
     const eligibility = await checkHotSpareEligibility(projectRoot, { enabled: cfg.enabled });
-    if (!eligibility.eligible) {
-      return reject(`ineligible:${eligibility.reason}`);
-    }
+    if (!eligibility.eligible) return reject(`ineligible:${eligibility.reason}`);
 
     recyclingCount += 1;
     const newSlotId = `spare-${randomBytes(4).toString("hex")}`;
@@ -1381,21 +1052,15 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     let createdAdmin = false;
 
     try {
-      // Stop any fsmonitor daemon before verifying or moving.
       await stopWorktreeFsmonitorBestEffort(trashPath, platform);
 
-      // 100% recursive integrity verification for every preserved dependency root.
       let verifiedManifest: DepTreeManifest | null = null;
       let verifiedDepRoots: string[] = [];
       if (provenance.depRoots.length > 0) {
-        if (!provenance.depManifestFile) {
-          return reject("missing-dep-manifest");
-        }
+        if (!provenance.depManifestFile) return reject("missing-dep-manifest");
         const manifestFilePath = path.join(laneManifestsDir, provenance.depManifestFile);
         const manifest = readJsonFileSafe<DepTreeManifest>(manifestFilePath);
-        if (!manifest) {
-          return reject("unreadable-dep-manifest");
-        }
+        if (!manifest) return reject("unreadable-dep-manifest");
         const verify = await verifyDepTreeManifest(trashPath, manifest);
         if (!verify.ok) {
           return reject(`dep-integrity:${verify.reason}`, {
@@ -1409,19 +1074,12 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       }
 
       const baseSha = await resolveDefaultBaseSha();
-      if (!baseSha) {
-        return reject("no-base-sha");
-      }
+      if (!baseSha) return reject("no-base-sha");
 
       ensurePoolDirs();
 
-      // Move trash folder into `.spare-pool/slots/<newSlotId>`.
       try {
-        await renameWithWindowsRetry(trashPath, newSlotDir, {
-          platform,
-          renameSyncFn,
-          sleepFn,
-        });
+        await renameWithWindowsRetry(trashPath, newSlotDir, { platform, renameSyncFn, sleepFn });
         movedToSlot = true;
       } catch (renameErr) {
         return reject("rename-in-use", {
@@ -1429,17 +1087,12 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         });
       }
 
-      // Re-attach as a locked detached worktree.
       fs.mkdirSync(newAdminDir, { recursive: true });
       createdAdmin = true;
       const canonSlot = safeRealpathSync(newSlotDir);
       const canonAdmin = safeRealpathSync(newAdminDir);
       fs.writeFileSync(path.join(newAdminDir, "commondir"), "../..\n", "utf8");
-      fs.writeFileSync(
-        path.join(newAdminDir, "gitdir"),
-        `${gitPathSlash(path.join(canonSlot, ".git"))}\n`,
-        "utf8",
-      );
+      fs.writeFileSync(path.join(newAdminDir, "gitdir"), `${gitPathSlash(path.join(canonSlot, ".git"))}\n`, "utf8");
       fs.writeFileSync(path.join(newAdminDir, "HEAD"), `${baseSha}\n`, "utf8");
       fs.writeFileSync(path.join(newAdminDir, "locked"), SPARE_RECYCLE_LOCK_REASON, "utf8");
 
@@ -1454,7 +1107,6 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
       writeDotGitFileSafe(path.join(canonSlot, ".git"), `gitdir: ${gitPathSlash(canonAdmin)}\n`);
 
-      // Reset tracked files to baseSha.
       const resetRes = await runGit(
         ["-c", "checkout.workers=0", "-c", "core.fsmonitor=false", "reset", "--hard", baseSha],
         { cwd: canonSlot, timeoutMs: 10 * 60 * 1000 },
@@ -1463,21 +1115,15 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         throw new Error(`git reset --hard failed: ${(resetRes.stderr || resetRes.stdout).trim()}`);
       }
 
-      // Clean ALL untracked & ignored files, excluding ONLY manifest-verified dep roots
-      // (anchored with leading `/` so unverified nested dirs are never preserved).
       const cleanArgs = ["-c", "core.fsmonitor=false", "clean", "-ffdx"];
-      for (const depRoot of verifiedDepRoots) {
-        cleanArgs.push("-e", `/${depRoot}`);
-      }
+      for (const depRoot of verifiedDepRoots) cleanArgs.push("-e", `/${depRoot}`);
       const cleanRes = await runGit(cleanArgs, { cwd: canonSlot, timeoutMs: 10 * 60 * 1000 });
       if (cleanRes.exitCode !== 0) {
         throw new Error(`git clean -ffdx failed: ${(cleanRes.stderr || cleanRes.stdout).trim()}`);
       }
 
-      // Refresh index so future `git status` is instant.
       await primeWorktreeIndex(canonSlot, args.racyWaitMs);
 
-      // Verify working tree is 100% clean.
       const statusRes = await runGit(
         ["-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=all"],
         { cwd: canonSlot, timeoutMs: 60_000 },
@@ -1486,21 +1132,16 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         throw new Error(`Recycled worktree not clean after reset+clean: ${statusRes.stdout.trim().slice(0, 200)}`);
       }
 
-      // Confirm every preserved dep root survived clean and lockfile hashes are refreshed.
       let newManifestFile: string | undefined;
       let lockfileHashes: Record<string, string> = {};
       if (verifiedManifest && verifiedDepRoots.length > 0) {
         for (const depRoot of verifiedDepRoots) {
-          const full = path.join(canonSlot, ...depRoot.split("/"));
-          if (!fs.existsSync(full)) {
+          if (!fs.existsSync(path.join(canonSlot, ...depRoot.split("/")))) {
             throw new Error(`Preserved dep root missing after git clean: ${depRoot}`);
           }
         }
         lockfileHashes = await computeLockfileHashes(canonSlot, verifiedDepRoots);
-        const updatedManifest: DepTreeManifest = {
-          ...verifiedManifest,
-          lockfileHashes,
-        };
+        const updatedManifest: DepTreeManifest = { ...verifiedManifest, lockfileHashes };
         newManifestFile = `${newSlotId}.dep-manifest.json`;
         writeFileAtomic(slotManifestPath(newSlotId), JSON.stringify(updatedManifest));
       }
@@ -1556,217 +1197,23 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     }
   };
 
-  /**
-   * Startup recovery sweep & maintenance:
-   * - Cleans stale `.claim.lock` and `warm.lock` files from crashed processes.
-   * - Removes orphaned/half-moved slots and orphaned `<commonGitDir>/worktrees/ade-spare-*` records.
-   * - Sweeps `.spare-pool/quarantine/`.
-   * - Evicts idle spares older than `maxIdleMs`, spares when disk is below
-   *   `minFreeDiskBytes`, or excess spares beyond `targetCount`.
-   * - Prunes stale lane-manifests for deleted lanes.
-   */
-  const recoverAndMaintain = async (): Promise<{
-    cleanedLocks: number;
-    cleanedOrphanSlots: number;
-    cleanedOrphanAdminDirs: number;
-    evictedSpares: number;
-  }> => {
-    const result = {
-      cleanedLocks: 0,
-      cleanedOrphanSlots: 0,
-      cleanedOrphanAdminDirs: 0,
-      evictedSpares: 0,
-    };
-
-    if (!fs.existsSync(poolRoot)) return result;
-
-    // Resolve commonGitDir even if repo is currently ineligible (e.g. disabled) so
-    // we can always clean up orphaned admin dirs cleanly.
-    let commonGitDir: string | null = null;
-    try {
-      const probe = await runGit(["rev-parse", "--path-format=absolute", "--git-common-dir"], {
-        cwd: projectRoot,
-        timeoutMs: 8_000,
-      });
-      if (probe.exitCode === 0) {
-        const trimmed = probe.stdout.trim();
-        if (trimmed) commonGitDir = path.resolve(trimmed);
-      }
-    } catch {
-      commonGitDir = null;
-    }
-
-    // 1. Clean stale warm.lock.
-    if (fs.existsSync(warmLockPath) && isLockFileStale(warmLockPath, STALE_CLAIM_LOCK_MS)) {
-      fs.rmSync(warmLockPath, { force: true });
-      result.cleanedLocks += 1;
-    }
-
-    // 2. Clean stale claim locks and inspect slot entries.
-    const validAdminIds = new Set<string>();
-    const readySlots: SpareSlotMeta[] = [];
-
-    if (fs.existsSync(slotsDir)) {
-      let entries: fs.Dirent[] = [];
-      try {
-        entries = fs.readdirSync(slotsDir, { withFileTypes: true });
-      } catch {
-        entries = [];
-      }
-
-      // First pass: clean stale `.claim.lock` files.
-      const activeLockedSlotIds = new Set<string>();
-      for (const entry of entries) {
-        if (entry.isFile() && entry.name.endsWith(".claim.lock")) {
-          const lockPath = path.join(slotsDir, entry.name);
-          if (isLockFileStale(lockPath, STALE_CLAIM_LOCK_MS)) {
-            fs.rmSync(lockPath, { force: true });
-            result.cleanedLocks += 1;
-          } else {
-            activeLockedSlotIds.add(entry.name.slice(0, -".claim.lock".length));
-          }
-        }
-      }
-
-      // Second pass: validate `.meta.json` entries.
-      const knownSlotDirs = new Set<string>();
-      for (const entry of entries) {
-        if (!entry.isFile() || !entry.name.endsWith(".meta.json")) continue;
-        const slotId = entry.name.slice(0, -".meta.json".length);
-        if (activeLockedSlotIds.has(slotId)) {
-          knownSlotDirs.add(slotId);
-          continue;
-        }
-        const metaPath = path.join(slotsDir, entry.name);
-        const meta = readJsonFileSafe<SpareSlotMeta>(metaPath);
-        const dir = slotDirPath(slotId);
-        const adminExists = Boolean(
-          meta && commonGitDir && fs.existsSync(path.join(commonGitDir, "worktrees", meta.gitWorktreeId)),
-        );
-        if (!meta || meta.state !== "ready" || !fs.existsSync(dir) || (commonGitDir && !adminExists)) {
-          if (meta && commonGitDir) removeGitAdminDirSafe(commonGitDir, meta.gitWorktreeId);
-          quarantineAndRemoveInBackground(dir, `${slotId}-orphan`);
-          fs.rmSync(metaPath, { force: true });
-          fs.rmSync(slotManifestPath(slotId), { force: true });
-          result.cleanedOrphanSlots += 1;
-          continue;
-        }
-        knownSlotDirs.add(slotId);
-        validAdminIds.add(meta.gitWorktreeId);
-        readySlots.push(meta);
-      }
-
-      // Third pass: orphan directories under `slots/` with no `.meta.json`.
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        if (knownSlotDirs.has(entry.name) || activeLockedSlotIds.has(entry.name)) continue;
-        const orphanDir = path.join(slotsDir, entry.name);
-        if (commonGitDir) {
-          const ownRecord = findOwnWorktreeRecord(orphanDir, projectRoot);
-          if (ownRecord) fs.rmSync(ownRecord, { recursive: true, force: true });
-        }
-        quarantineAndRemoveInBackground(orphanDir, `${entry.name}-orphan-dir`);
-        result.cleanedOrphanSlots += 1;
-      }
-    }
-
-    // 3. Clean orphaned `<commonGitDir>/worktrees/*` admin dirs whose gitdir points inside `.spare-pool/`.
-    if (commonGitDir) {
-      const wtAdminRoot = path.join(commonGitDir, "worktrees");
-      if (fs.existsSync(wtAdminRoot)) {
-        try {
-          for (const entry of fs.readdirSync(wtAdminRoot, { withFileTypes: true })) {
-            if (!entry.isDirectory()) continue;
-            if (validAdminIds.has(entry.name)) continue;
-            const adminDir = path.join(wtAdminRoot, entry.name);
-            const gitdirFile = path.join(adminDir, "gitdir");
-            try {
-              const recorded = fs.readFileSync(gitdirFile, "utf8").trim();
-              const recordedFolder = path.dirname(path.resolve(adminDir, recorded));
-              if (!isPathInsideHotSparePool(recordedFolder, worktreesDir)) continue;
-              // Never delete an admin dir whose slot still has an active claim lock.
-              const maybeSlotId = path.basename(recordedFolder);
-              if (fs.existsSync(slotClaimLockPath(maybeSlotId))) continue;
-              fs.rmSync(adminDir, { recursive: true, force: true });
-              result.cleanedOrphanAdminDirs += 1;
-            } catch {
-              // Ignore unreadable or non-spare worktree records.
-            }
-          }
-        } catch {
-          // Ignore readdir failure.
-        }
-      }
-    }
-
-    // 4. Evict idle, low-disk, or excess spares.
-    const cfg = effectiveConfig();
-    const freeBytes = await getFreeDiskBytesFn(worktreesDir);
-    const lowDisk = freeBytes !== null && freeBytes < cfg.minFreeDiskBytes;
-    const nowMs = Date.now();
-
-    // Sort oldest first so we evict stalest spares first.
-    readySlots.sort((a, b) => a.lastUsedAt.localeCompare(b.lastUsedAt));
-    let remainingReady = readySlots.length;
-
-    for (const slot of readySlots) {
-      const lastMs = Date.parse(slot.lastUsedAt);
-      const isIdleExpired = Number.isFinite(lastMs) && nowMs - lastMs > cfg.maxIdleMs;
-      const isExcess = !cfg.enabled || remainingReady > cfg.targetCount;
-      if (!isIdleExpired && !lowDisk && !isExcess) continue;
-
-      const lockPath = slotClaimLockPath(slot.slotId);
-      if (!acquireExclusiveLockFile(lockPath, { pid: process.pid, claimedAt: new Date().toISOString(), laneId: "evict", targetWorktreePath: "" }, platform)) {
-        continue;
-      }
-      try {
-        if (commonGitDir) removeGitAdminDirSafe(commonGitDir, slot.gitWorktreeId);
-        quarantineAndRemoveInBackground(slotDirPath(slot.slotId), `${slot.slotId}-evict`);
-        fs.rmSync(slotMetaPath(slot.slotId), { force: true });
-        fs.rmSync(slotManifestPath(slot.slotId), { force: true });
-        remainingReady -= 1;
-        result.evictedSpares += 1;
-        logger.info("lane.hot_spare.evicted", {
-          slotId: slot.slotId,
-          reason: !cfg.enabled ? "disabled" : lowDisk ? "low-disk" : isIdleExpired ? "idle-expired" : "excess",
-        });
-      } finally {
-        fs.rmSync(lockPath, { force: true });
-      }
-    }
-
-    // 5. Sweep quarantine directory.
-    if (fs.existsSync(quarantineDir)) {
-      try {
-        for (const entry of fs.readdirSync(quarantineDir, { withFileTypes: true })) {
-          removeLaneTrashInBackground(path.join(quarantineDir, entry.name), logger);
-        }
-      } catch {
-        // Ignore sweep error.
-      }
-    }
-
-    // 6. Prune stale lane-manifests for lanes no longer in DB.
-    if (listActiveLaneIds && fs.existsSync(laneManifestsDir)) {
-      try {
-        const activeIds = listActiveLaneIds();
-        for (const name of fs.readdirSync(laneManifestsDir)) {
-          const laneId = name.endsWith(".meta.json")
-            ? name.slice(0, -".meta.json".length)
-            : name.endsWith(".dep-manifest.json")
-              ? name.slice(0, -".dep-manifest.json".length)
-              : null;
-          if (laneId && !activeIds.has(laneId)) {
-            fs.rmSync(path.join(laneManifestsDir, name), { force: true });
-          }
-        }
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
-
-    return result;
-  };
+  const recoverAndMaintain = (): Promise<HotSpareMaintenanceResult> =>
+    runHotSpareRecoveryAndMaintenance({
+      projectRoot,
+      worktreesDir,
+      poolRoot,
+      slotsDir,
+      manifestsDir,
+      laneManifestsDir,
+      quarantineDir,
+      warmLockPath,
+      config: effectiveConfig(),
+      platform,
+      renameSyncFn,
+      getFreeDiskBytesFn,
+      listActiveLaneIds,
+      logger,
+    });
 
   const getStatus = async (): Promise<HotSparePoolStatus> => {
     const cfg = effectiveConfig();

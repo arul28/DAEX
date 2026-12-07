@@ -1,0 +1,266 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { Logger } from "../logging/logger";
+import { runGit } from "../git/git";
+import {
+  acquireExclusiveLockFile,
+  isLockFileStale,
+  isPathInsideHotSparePool,
+  quarantineAndRemoveDir,
+  readJsonFileSafe,
+  removeGitAdminDirSafe,
+  STALE_CLAIM_LOCK_MS,
+} from "./hotSpareFs";
+import { findOwnWorktreeRecord, removeLaneTrashInBackground } from "./laneFolderRemoval";
+import type { HotSparePoolConfig, SpareSlotMeta } from "./hotSparePool";
+
+/**
+ * Startup recovery sweep and periodic maintenance for the hot-spare pool:
+ * - Cleans stale `.claim.lock` and `warm.lock` files from crashed processes.
+ * - Removes orphaned/half-moved slots and orphaned `<commonGitDir>/worktrees/*` records
+ *   whose `gitdir` points into `.spare-pool/`.
+ * - Sweeps `.spare-pool/quarantine/`.
+ * - Evicts idle spares older than `maxIdleMs`, spares when free disk drops below
+ *   `minFreeDiskBytes`, or excess spares beyond `targetCount`.
+ * - Prunes stale lane-manifests for deleted lanes.
+ */
+
+export type HotSpareMaintenanceResult = {
+  cleanedLocks: number;
+  cleanedOrphanSlots: number;
+  cleanedOrphanAdminDirs: number;
+  evictedSpares: number;
+};
+
+export async function runHotSpareRecoveryAndMaintenance(args: {
+  projectRoot: string;
+  worktreesDir: string;
+  poolRoot: string;
+  slotsDir: string;
+  manifestsDir: string;
+  laneManifestsDir: string;
+  quarantineDir: string;
+  warmLockPath: string;
+  config: Required<HotSparePoolConfig>;
+  platform: NodeJS.Platform;
+  renameSyncFn: (src: string, dst: string) => void;
+  getFreeDiskBytesFn: (dirPath: string) => Promise<number | null>;
+  listActiveLaneIds?: () => Set<string>;
+  logger: Logger;
+}): Promise<HotSpareMaintenanceResult> {
+  const {
+    projectRoot,
+    worktreesDir,
+    poolRoot,
+    slotsDir,
+    manifestsDir,
+    laneManifestsDir,
+    quarantineDir,
+    warmLockPath,
+    config,
+    platform,
+    renameSyncFn,
+    getFreeDiskBytesFn,
+    listActiveLaneIds,
+    logger,
+  } = args;
+
+  const result: HotSpareMaintenanceResult = {
+    cleanedLocks: 0,
+    cleanedOrphanSlots: 0,
+    cleanedOrphanAdminDirs: 0,
+    evictedSpares: 0,
+  };
+
+  if (!fs.existsSync(poolRoot)) return result;
+
+  const slotDirPath = (slotId: string) => path.join(slotsDir, slotId);
+  const slotMetaPath = (slotId: string) => path.join(slotsDir, `${slotId}.meta.json`);
+  const slotClaimLockPath = (slotId: string) => path.join(slotsDir, `${slotId}.claim.lock`);
+  const slotManifestPath = (slotId: string) => path.join(manifestsDir, `${slotId}.dep-manifest.json`);
+
+  let commonGitDir: string | null = null;
+  try {
+    const probe = await runGit(["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+      cwd: projectRoot,
+      timeoutMs: 8_000,
+    });
+    if (probe.exitCode === 0) {
+      const trimmed = probe.stdout.trim();
+      if (trimmed) commonGitDir = path.resolve(trimmed);
+    }
+  } catch {
+    commonGitDir = null;
+  }
+
+  // 1. Clean stale warm.lock.
+  if (fs.existsSync(warmLockPath) && isLockFileStale(warmLockPath, STALE_CLAIM_LOCK_MS)) {
+    fs.rmSync(warmLockPath, { force: true });
+    result.cleanedLocks += 1;
+  }
+
+  // 2. Clean stale claim locks and inspect slot entries.
+  const validAdminIds = new Set<string>();
+  const readySlots: SpareSlotMeta[] = [];
+
+  if (fs.existsSync(slotsDir)) {
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(slotsDir, { withFileTypes: true });
+    } catch {
+      entries = [];
+    }
+
+    const activeLockedSlotIds = new Set<string>();
+    for (const entry of entries) {
+      if (entry.isFile() && entry.name.endsWith(".claim.lock")) {
+        const lockPath = path.join(slotsDir, entry.name);
+        if (isLockFileStale(lockPath, STALE_CLAIM_LOCK_MS)) {
+          fs.rmSync(lockPath, { force: true });
+          result.cleanedLocks += 1;
+        } else {
+          activeLockedSlotIds.add(entry.name.slice(0, -".claim.lock".length));
+        }
+      }
+    }
+
+    const knownSlotDirs = new Set<string>();
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".meta.json")) continue;
+      const slotId = entry.name.slice(0, -".meta.json".length);
+      if (activeLockedSlotIds.has(slotId)) {
+        knownSlotDirs.add(slotId);
+        continue;
+      }
+      const metaPath = path.join(slotsDir, entry.name);
+      const meta = readJsonFileSafe<SpareSlotMeta>(metaPath);
+      const dir = slotDirPath(slotId);
+      const adminExists = Boolean(
+        meta && commonGitDir && fs.existsSync(path.join(commonGitDir, "worktrees", meta.gitWorktreeId)),
+      );
+      if (!meta || meta.state !== "ready" || !fs.existsSync(dir) || (commonGitDir && !adminExists)) {
+        if (meta && commonGitDir) removeGitAdminDirSafe(commonGitDir, meta.gitWorktreeId);
+        quarantineAndRemoveDir(dir, quarantineDir, `${slotId}-orphan`, renameSyncFn, logger);
+        fs.rmSync(metaPath, { force: true });
+        fs.rmSync(slotManifestPath(slotId), { force: true });
+        result.cleanedOrphanSlots += 1;
+        continue;
+      }
+      knownSlotDirs.add(slotId);
+      validAdminIds.add(meta.gitWorktreeId);
+      readySlots.push(meta);
+    }
+
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (knownSlotDirs.has(entry.name) || activeLockedSlotIds.has(entry.name)) continue;
+      const orphanDir = path.join(slotsDir, entry.name);
+      if (commonGitDir) {
+        const ownRecord = findOwnWorktreeRecord(orphanDir, projectRoot);
+        if (ownRecord) fs.rmSync(ownRecord, { recursive: true, force: true });
+      }
+      quarantineAndRemoveDir(orphanDir, quarantineDir, `${entry.name}-orphan-dir`, renameSyncFn, logger);
+      result.cleanedOrphanSlots += 1;
+    }
+  }
+
+  // 3. Clean orphaned `<commonGitDir>/worktrees/*` admin dirs pointing into `.spare-pool/`.
+  if (commonGitDir) {
+    const wtAdminRoot = path.join(commonGitDir, "worktrees");
+    if (fs.existsSync(wtAdminRoot)) {
+      try {
+        for (const entry of fs.readdirSync(wtAdminRoot, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          if (validAdminIds.has(entry.name)) continue;
+          const adminDir = path.join(wtAdminRoot, entry.name);
+          const gitdirFile = path.join(adminDir, "gitdir");
+          try {
+            const recorded = fs.readFileSync(gitdirFile, "utf8").trim();
+            const recordedFolder = path.dirname(path.resolve(adminDir, recorded));
+            if (!isPathInsideHotSparePool(recordedFolder, worktreesDir)) continue;
+            const maybeSlotId = path.basename(recordedFolder);
+            if (fs.existsSync(slotClaimLockPath(maybeSlotId))) continue;
+            fs.rmSync(adminDir, { recursive: true, force: true });
+            result.cleanedOrphanAdminDirs += 1;
+          } catch {
+            // Ignore unreadable or non-spare worktree records.
+          }
+        }
+      } catch {
+        // Ignore readdir failure.
+      }
+    }
+  }
+
+  // 4. Evict idle, low-disk, or excess spares.
+  const freeBytes = await getFreeDiskBytesFn(worktreesDir);
+  const lowDisk = freeBytes !== null && freeBytes < config.minFreeDiskBytes;
+  const nowMs = Date.now();
+
+  readySlots.sort((a, b) => a.lastUsedAt.localeCompare(b.lastUsedAt));
+  let remainingReady = readySlots.length;
+
+  for (const slot of readySlots) {
+    const lastMs = Date.parse(slot.lastUsedAt);
+    const isIdleExpired = Number.isFinite(lastMs) && nowMs - lastMs > config.maxIdleMs;
+    const isExcess = !config.enabled || remainingReady > config.targetCount;
+    if (!isIdleExpired && !lowDisk && !isExcess) continue;
+
+    const lockPath = slotClaimLockPath(slot.slotId);
+    if (
+      !acquireExclusiveLockFile(
+        lockPath,
+        { pid: process.pid, claimedAt: new Date().toISOString(), laneId: "evict", targetWorktreePath: "" },
+        platform,
+      )
+    ) {
+      continue;
+    }
+    try {
+      if (commonGitDir) removeGitAdminDirSafe(commonGitDir, slot.gitWorktreeId);
+      quarantineAndRemoveDir(slotDirPath(slot.slotId), quarantineDir, `${slot.slotId}-evict`, renameSyncFn, logger);
+      fs.rmSync(slotMetaPath(slot.slotId), { force: true });
+      fs.rmSync(slotManifestPath(slot.slotId), { force: true });
+      remainingReady -= 1;
+      result.evictedSpares += 1;
+      logger.info("lane.hot_spare.evicted", {
+        slotId: slot.slotId,
+        reason: !config.enabled ? "disabled" : lowDisk ? "low-disk" : isIdleExpired ? "idle-expired" : "excess",
+      });
+    } finally {
+      fs.rmSync(lockPath, { force: true });
+    }
+  }
+
+  // 5. Sweep quarantine directory.
+  if (fs.existsSync(quarantineDir)) {
+    try {
+      for (const entry of fs.readdirSync(quarantineDir, { withFileTypes: true })) {
+        removeLaneTrashInBackground(path.join(quarantineDir, entry.name), logger);
+      }
+    } catch {
+      // Ignore sweep error.
+    }
+  }
+
+  // 6. Prune stale lane-manifests for lanes no longer in DB.
+  if (listActiveLaneIds && fs.existsSync(laneManifestsDir)) {
+    try {
+      const activeIds = listActiveLaneIds();
+      for (const name of fs.readdirSync(laneManifestsDir)) {
+        const laneId = name.endsWith(".meta.json")
+          ? name.slice(0, -".meta.json".length)
+          : name.endsWith(".dep-manifest.json")
+            ? name.slice(0, -".dep-manifest.json".length)
+            : null;
+        if (laneId && !activeIds.has(laneId)) {
+          fs.rmSync(path.join(laneManifestsDir, name), { force: true });
+        }
+      }
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
+
+  return result;
+}

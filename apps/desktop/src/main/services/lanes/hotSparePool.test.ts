@@ -919,6 +919,35 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
     }
     expect(fallbackCalled2).toBe(true);
 
+    // When target commit changes package-lock.json vs spare's baseSha, stale node_modules
+    // is quarantined away on claim so setup never merges new packages onto stale ones.
+    const oldBaseSha = gitSync(repoRoot, ["rev-parse", "HEAD"]).trim();
+    const warmedOld = await pool.warmSpare({
+      baseSha: oldBaseSha,
+      depSourceRoot: repoRoot,
+      depRootsToClone: ["node_modules"],
+      racyWaitMs: 0,
+    });
+    expect(warmedOld.warmed).toBe(true);
+    fs.writeFileSync(path.join(repoRoot, "package-lock.json"), '{"lockfileVersion":3,"name":"demo","v":2}\n', "utf8");
+    gitSync(repoRoot, ["add", "package-lock.json"]);
+    gitSync(repoRoot, ["commit", "-m", "bump lockfile"]);
+    const bumpedSha = gitSync(repoRoot, ["rev-parse", "HEAD"]).trim();
+
+    const bumpedLanePath = path.join(worktreesDir, "bumped-lock-99999999");
+    const bumpedClaim = await pool.claimSpare({
+      laneId: "99999999-9999-4999-8999-999999999999",
+      branchRef: "daex/bumped-lock",
+      startPoint: bumpedSha,
+      targetWorktreePath: bumpedLanePath,
+      branchPreexisted: false,
+    });
+    expect(bumpedClaim.hit).toBe(true);
+    if (bumpedClaim.hit) {
+      expect(bumpedClaim.depRoots).toEqual([]);
+      expect(fs.existsSync(path.join(bumpedLanePath, "node_modules"))).toBe(false);
+    }
+
     pool.stop();
     db.close();
   });

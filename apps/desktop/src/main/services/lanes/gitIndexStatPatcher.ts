@@ -519,9 +519,9 @@ export function patchGitIndexStats(options: PatchGitIndexStatsOptions): PatchGit
         return fail("base-entry-drifted", `Base entry drifted from index: ${entry.entryPath}`, entry.entryPath);
       }
 
-      // Racily-clean or assume-valid entries cannot rely on stat equality alone:
-      // verify exact Git blob SHA-1 against the 20-byte OID in the index.
-      const isRacy = entry.mtimeSec >= baseIndexMtimeSec;
+      // Racily-clean, zero-ctime, or assume-valid entries cannot rely on stat
+      // equality alone: verify exact Git blob SHA-1 against the 20-byte OID.
+      const isRacy = entry.mtimeSec >= baseIndexMtimeSec || entry.ctimeSec === 0;
       if (isRacy || entry.assumeValid) {
         const expectedOid = sourceBuf.subarray(entry.oidOffset, entry.oidOffset + OID_SIZE);
         let actualOid: Buffer;

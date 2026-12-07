@@ -218,11 +218,15 @@ export async function checkHotSpareEligibility(
   }
 
   // Check attributes files for active `filter=<name>` rules (root, info/attributes,
-  // and any tracked nested `.gitattributes` files).
+  // repo-local `core.attributesFile`, and any tracked nested `.gitattributes` files).
   const attrFilesToCheck = new Set<string>([
     path.join(projectRoot, ".gitattributes"),
     path.join(commonGitDir, "info", "attributes"),
   ]);
+  const localAttrsFile = lastConfigValue(localConfig.get("core.attributesfile"));
+  if (localAttrsFile) {
+    attrFilesToCheck.add(path.resolve(projectRoot, localAttrsFile));
+  }
   const trackedAttrsRes = await runGit(["ls-files", "-z", "--", ".gitattributes", "**/.gitattributes"], {
     cwd: projectRoot,
     timeoutMs: 8_000,
