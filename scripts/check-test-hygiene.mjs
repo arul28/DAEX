@@ -42,7 +42,7 @@ const SKIPPED_TEST_RE =
   /\b(?:it|test|describe)(?:\.(?:concurrent|sequential|fails|each\s*\([^)\n]*\)))*\.(?:skip|todo|only)(?:\.(?:each|concurrent|sequential|fails))*\s*(?:\(|`)/g;
 
 const WALL_CLOCK_SLEEP_AT_RE =
-  /^new\s+Promise\s*(?:<[^>\n]+>)?\s*\(\s*(?:\(\s*\w+\s*\)|\w+)\s*=>\s*setTimeout\s*\(/;
+  /^new\s+Promise\s*(?:<[^>\n]+>)?\s*\(\s*(?:(?:\(\s*\w+(?:\s*:\s*[^)\n]+)?\s*\)|\w+)\s*=>|function\s*(?:\w+\s*)?\(\s*\w+(?:\s*:\s*[^)\n]+)?\s*\))\s*(?:\{\s*(?:return\s+)?)?(?:(?:globalThis|window)\.)?setTimeout\s*\(/;
 
 const BEFORE_HOOK_BRACE_RE = /\b(?:beforeEach|beforeAll)\s*\(\s*(?:async\s*)?(?:\([^)]*\)\s*=>|function\b[^{]*)\s*$/;
 const AFTER_HOOK_BRACE_RE = /\b(?:afterEach|afterAll)\s*\(\s*(?:async\s*)?(?:\([^)]*\)\s*=>|function\b[^{]*)\s*$/;
@@ -180,13 +180,14 @@ function countWallClockSleeps(source) {
     }
 
     if (ch === "n" && source.startsWith("new", i)) {
-      const match = WALL_CLOCK_SLEEP_AT_RE.exec(source.slice(i, i + 120));
+      const match = WALL_CLOCK_SLEEP_AT_RE.exec(source.slice(i, i + 200));
       if (match) {
         const fakeActive = testTimerOverride !== null ? testTimerOverride === "fake" : suiteFakeTimerDepths.size > 0;
         if (!fakeActive) {
           count += 1;
         }
-        i += match[0].length;
+        // Advance only past `new` so any `{` inside a braced callback is still tracked.
+        i += 3;
         continue;
       }
     }

@@ -131,11 +131,17 @@ describe("check-test-hygiene", () => {
         it("sleeps on real clock again even after a regex with a quote", async () => {
           expect("don't").toMatch(/don't/);
           await new Promise((r) => setTimeout(r, 50));
+          await new Promise((resolve) => {
+            setTimeout(resolve, 100);
+          });
+          await new Promise(function (resolve) {
+            globalThis.setTimeout(resolve, 50);
+          });
           expect(1).toBe(1);
         });
       });
     `;
-    assert.deepEqual(analyzeTestSource(siblingSuites), { "no-wall-clock-sleep": 3 });
+    assert.deepEqual(analyzeTestSource(siblingSuites), { "no-wall-clock-sleep": 5 });
   });
 
   it("flags focused and skipped parameterized tables while allowing skipIf and runIf", () => {

@@ -49,6 +49,9 @@
     "apps/ade-cli/src/stdioRpcDaemon.test.ts": {
       "no-wall-clock-sleep": 1
     },
+    "apps/desktop/src/main/services/adeCloud/cloudLaneLaunchService.test.ts": {
+      "no-wall-clock-sleep": 3
+    },
     "apps/desktop/src/main/services/adeCloud/cloudPhoneService.test.ts": {
       "no-wall-clock-sleep": 1
     },
@@ -145,6 +148,9 @@
     "apps/desktop/src/main/services/github/githubService.test.ts": {
       "no-wall-clock-sleep": 1
     },
+    "apps/desktop/src/main/services/ios/appleStreamRelay.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
     "apps/desktop/src/main/services/lanes/laneService.test.ts": {
       "no-wall-clock-sleep": 1
     },
@@ -170,6 +176,9 @@
       "no-wall-clock-sleep": 3
     },
     "apps/desktop/src/main/services/search/searchService.test.ts": {
+      "no-wall-clock-sleep": 1
+    },
+    "apps/desktop/src/main/services/sessions/sessionSettle.test.ts": {
       "no-wall-clock-sleep": 1
     },
     "apps/desktop/src/main/services/sync/syncHostService.test.ts": {
