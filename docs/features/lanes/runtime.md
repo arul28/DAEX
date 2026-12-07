@@ -19,10 +19,12 @@ the OAuth callback URL all live on the remote host.
 |------|----------------|
 | `laneEnvironmentService.ts` | Env files, Docker, dependency installs, mount points, copy paths, setup script; Docker teardown; the per-lane init/cleanup queue; the incomplete-init marker; `onEvent`, `abortLaneEnvironment`. |
 | `laneEnvironmentProcesses.ts` | Event fan-out, running setup children per working directory, cooperative cancel flags. |
+| `laneEnvInitProgressStore.ts` | The last progress of each lane's run on disk (`.ade/lane-env-init-progress/`), read back after a restart. |
+| `laneSetupSteps.ts` | Batch keys for parallel groups, group concurrency, the last output line of a command. |
 | `laneEnvironmentSetup.ts` | `runLaneEnvironmentSetup` (the one post-create setup path) and `planNewLaneEnvironment`. |
 | `laneEnvInitMerge.ts` | Dependency-free merge kernel for env-init configs and overlay overrides (imports no services, so config parsing can use it without a cycle). |
 | `laneOverlayContext.ts` | `resolveLaneOverlayContext`: lane, overlay overrides with the port lease folded in (`applyLeaseToOverrides`), effective env-init config. Shared by setup and every teardown. |
-| `setupScriptConfig.ts` | `resolveSetupScriptConfig` (platform choice), `resolveSetupSteps` (structured steps), `unsupportedWindowsScriptPathError`. |
+| `setupScriptConfig.ts` | `resolveSetupScriptConfig` (platform choice; flat lists or declared steps, as run steps), `unsupportedWindowsScriptPathError`. |
 | `laneTemplateService.ts` | Template CRUD, default template (`NO_DEFAULT_LANE_TEMPLATE` tells "none set" from "cleared"). |
 | `laneDependencyStatus.ts` | Main checkout lockfiles and install state. |
 | `portAllocationService.ts` | Port range leases, conflicts, orphan recovery. |
@@ -86,7 +88,7 @@ APFS volume serialize on its catalog lock and measured slower.
 Each step reports `LaneEnvInitProgress` (`pending | running | completed |
 failed | skipped`) with an `id`, `startedAt`, a duration, `phase`/`group` when
 set, `commands` (each command timed on its own) and `detail` (the running
-command's last output line, at most once a second, never persisted). `skipped` carries a reason (a cancelled run
+command's last output line; never an event of its own, never persisted). `skipped` carries a reason (a cancelled run
 marks its remaining steps so), shown muted, not red. Each install, setup
 command or script may run 20 minutes (`LANE_ENV_COMMAND_TIMEOUT_MS`); callers
 of `lane.initEnv` and `lane.applyTemplate` wait 45

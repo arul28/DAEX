@@ -1,7 +1,7 @@
 import { CircleNotch, WarningCircle } from "@phosphor-icons/react";
 import { useTicker } from "../../lib/ticker";
-import type { LaneBackgroundSetupState } from "../../state/chatLaunchStore";
-import { StatusChip } from "../ui/notice";
+import { useLaneBackgroundSetup, type LaneBackgroundSetupState } from "../../state/chatLaunchStore";
+import { Banner, StatusChip } from "../ui/notice";
 import { cn } from "../ui/cn";
 
 /** `Setup 2/5 · Desktop deps · 0:12`, from the background setup state and a clock reading. */
@@ -19,7 +19,7 @@ function backgroundSetupTooltip(setup: LaneBackgroundSetupState): string {
     return [
       `A background setup step failed${setup.failedLabel ? `: ${setup.failedLabel}` : ""}.`,
       setup.error ? setup.error.slice(0, 400) : null,
-      "The agent was told. `daex lanes setup status` shows every step.",
+      "`daex lanes setup status` shows every step.",
     ].filter(Boolean).join(" ");
   }
   return `The lane template is still running ${setup.total - setup.done} background step(s). The agent works meanwhile and waits before builds or tests.`;
@@ -69,6 +69,35 @@ export function LaneBackgroundSetupChip({ setup }: { setup: LaneBackgroundSetupS
       tooltip={backgroundSetupTooltip(setup)}
       testId="lane-background-setup-chip"
       dataAttributes={{ "data-background-setup": setup.state }}
+    />
+  );
+}
+
+/**
+ * A lane overview's word on its template's background setup: the chip while
+ * steps run, an inline banner once one failed (a state of this pane, like the
+ * build-output and catch-up notices beside it). Mount it only while the page
+ * is active.
+ */
+export function LaneBackgroundSetupNotice({ laneId }: { laneId: string }) {
+  const setup = useLaneBackgroundSetup(laneId);
+  if (!setup) return null;
+  if (setup.state === "running") return <div className="mt-1.5 flex"><LaneBackgroundSetupChip setup={setup} /></div>;
+  return (
+    <Banner
+      layout="inline"
+      testId="lane-background-setup-failed"
+      style={{ margin: "0 -8px" }}
+      model={{
+        id: `lane-background-setup-failed:${laneId}`,
+        tone: "warning",
+        title: `Setup failed${setup.failedLabel ? `: ${setup.failedLabel}` : ""}`,
+        // The command's own output stays out of the banner (it is the
+        // template's tool talking, not a DAEX error to report): the chat's
+        // setup card and daex lanes setup status show it.
+        detail: "The lane works, but a background setup step did not finish. Builds or tests that need it may fail.",
+        report: false,
+      }}
     />
   );
 }

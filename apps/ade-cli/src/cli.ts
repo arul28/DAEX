@@ -167,6 +167,7 @@ import {
 import { redactDiagnosticText } from "./services/diagnostics/diagnosticReport";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { CLOUD_LAUNCH_IN_USE_CANCEL_NOTE } from "../../desktop/src/shared/chatLaunch";
+import { blockingSetupDone } from "../../desktop/src/shared/laneSetupBackground";
 export { readInstalledDesktopVersion };
 import {
   MAX_STATUS_NOTE_CHARACTERS,
@@ -8154,6 +8155,10 @@ export function laneSetupVerdict(
     const status = asString(wanted.status);
     if (status === "completed") return { state: "done", failedStep: null };
     if (status === "failed" || status === "skipped") return { state: "failed", failedStep: wanted };
+    // The run ended before reaching it (an earlier step failed): it never will.
+    const overall = asString(progress.overallStatus);
+    if (overall === "failed") return { state: "failed", failedStep: steps.find((step) => asString(step.status) === "failed") ?? wanted };
+    if (overall === "completed") return { state: "unknown", failedStep: null };
     return { state: "running", failedStep: null };
   }
   const firstFailed = steps.find((step) => asString(step.status) === "failed") ?? null;
@@ -8161,7 +8166,7 @@ export function laneSetupVerdict(
     const blocking = steps.filter((step) => asString(step.phase) !== "background");
     const failed = blocking.find((step) => asString(step.status) === "failed" || asString(step.status) === "skipped");
     if (failed) return { state: "failed", failedStep: failed };
-    if (asString(progress.blockingDoneAt) || blocking.every((step) => asString(step.status) === "completed")) return { state: "done", failedStep: null };
+    if (blockingSetupDone(steps, asString(progress.blockingDoneAt))) return { state: "done", failedStep: null };
     if (asString(progress.overallStatus) === "failed") return { state: "failed", failedStep: firstFailed };
     return { state: "running", failedStep: null };
   }
@@ -8220,8 +8225,9 @@ async function runLaneSetupCommand(
       const base: JsonObject = { laneId: plan.laneId, state: verdict.state, progress: isRecord(progress) ? progress : null };
       if (verdict.state === "unknown") {
         // No progress to read (an older brain, or a run from before it kept one): the incomplete marker still says whether the last setup finished.
+        // Unreadable (an older brain without the action) is unknown, never "no setup".
         const marker = await callLane("getEnvInitIncomplete").catch(() => null);
-        const incomplete = isRecord(marker) && marker.incomplete === true;
+        const incomplete = !isRecord(marker) || marker.incomplete === true;
         if (!incomplete && !plan.stepId) {
           return finish({ ...base, ok: true, state: "done", note: "no_setup" }, progress, LANE_SETUP_EXIT.done, `Lane ${plan.laneId}: no setup is running.`);
         }
@@ -8229,7 +8235,9 @@ async function runLaneSetupCommand(
           { ...base, ok: false, incomplete },
           progress,
           LANE_SETUP_EXIT.unknown,
-          incomplete ? "The lane's last setup did not finish; its status is unknown here." : `Step ${plan.stepId} is not part of this lane's setup.`,
+          !isRecord(marker)
+            ? "This lane's setup status can't be read here."
+            : incomplete ? "The lane's last setup did not finish; its status is unknown here." : `Step ${plan.stepId} is not part of this lane's setup.`,
         );
       }
       if (verdict.state === "done") return finish({ ...base, ok: true }, progress, LANE_SETUP_EXIT.done);
@@ -8654,7 +8662,8 @@ function buildLanePlan(args: string[]): CliPlan {
     const timeoutMs = readTimeoutMsOption(args, LANE_SETUP_WAIT_DEFAULT_TIMEOUT_MS);
     const stepId = readValue(args, ["--step"])?.trim() || null;
     const blockingOnly = readFlag(args, ["--blocking-only"]);
-    const laneId = readLaneId(args) ?? firstPositional(args) ?? (process.env.DAEX_LANE_ID?.trim() || null) ?? envLaneIdForLaneCommand();
+    // DAEX_LANE_ID was folded into ADE_LANE_ID at start (shared/envAliases.ts).
+    const laneId = readLaneId(args) ?? firstPositional(args) ?? envLaneIdForLaneCommand();
     if (!laneId) throw new CliUsageError("lanes setup needs --lane <lane-id> (or run it inside a lane, where DAEX_LANE_ID is set).");
     return { kind: "lane-setup", action: operation, laneId, timeoutMs, stepId, blockingOnly };
   }

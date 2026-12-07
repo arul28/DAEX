@@ -1147,6 +1147,7 @@ function coerceLaneSetupStep(
   const group = asString(value.group)?.trim();
   if (group) step.group = group;
   if (typeof value.timeoutMs === "number" && Number.isFinite(value.timeoutMs) && value.timeoutMs > 0) {
+    // Kept as written; the run clamps it to what a timer can wait (`setupScriptConfig.ts`).
     step.timeoutMs = Math.floor(value.timeoutMs);
   }
   return laneSetupStepHasWork(step) ? step : null;

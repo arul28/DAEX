@@ -2832,20 +2832,17 @@ describe("daex lanes setup status|wait", () => {
     expect(laneSetupVerdict({ overallStatus: "completed", steps: [step("x", "completed")] }, { stepId: "missing" }).state).toBe("unknown");
   });
 
-  it("defaults --lane to DAEX_LANE_ID, then ADE_LANE_ID, and parses --timeout durations", () => {
-    const saved = { daex: process.env.DAEX_LANE_ID, ade: process.env.ADE_LANE_ID };
+  it("defaults --lane to the shell's lane (DAEX_LANE_ID is folded into ADE_LANE_ID at start) and parses --timeout durations", () => {
+    const saved = process.env.ADE_LANE_ID;
     try {
-      process.env.DAEX_LANE_ID = "lane-daex";
-      process.env.ADE_LANE_ID = "lane-ade";
+      process.env.ADE_LANE_ID = "lane-env";
       expect(buildCliPlan(["lanes", "setup", "wait", "--timeout", "2m", "--blocking-only"])).toMatchObject({
-        kind: "lane-setup", action: "wait", laneId: "lane-daex", timeoutMs: 120_000, blockingOnly: true, stepId: null,
+        kind: "lane-setup", action: "wait", laneId: "lane-env", timeoutMs: 120_000, blockingOnly: true, stepId: null,
       });
-      delete process.env.DAEX_LANE_ID;
-      expect(buildCliPlan(["lanes", "setup", "status"])).toMatchObject({ kind: "lane-setup", action: "status", laneId: "lane-ade" });
+      expect(buildCliPlan(["lanes", "setup", "status"])).toMatchObject({ kind: "lane-setup", action: "status", laneId: "lane-env" });
       expect(buildCliPlan(["lanes", "setup", "wait", "--lane", "lane-flag", "--step", "deps"])).toMatchObject({ laneId: "lane-flag", stepId: "deps" });
     } finally {
-      if (saved.daex === undefined) delete process.env.DAEX_LANE_ID; else process.env.DAEX_LANE_ID = saved.daex;
-      if (saved.ade === undefined) delete process.env.ADE_LANE_ID; else process.env.ADE_LANE_ID = saved.ade;
+      if (saved === undefined) delete process.env.ADE_LANE_ID; else process.env.ADE_LANE_ID = saved;
     }
   });
 });

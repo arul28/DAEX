@@ -316,6 +316,10 @@ Lanes
     $ daex lanes templates default [<id>] [--clear]  Read or change the default lane template
     $ daex lanes templates apply <id> --lane <lane>  Apply a template to an existing lane
     $ daex lanes templates delete <id>               Delete a lane template
+    $ daex lanes setup status [--lane <lane>] --text  A lane's template setup, background steps included
+    $ daex lanes setup wait [--lane <lane>] [--timeout 15m] [--step <id>] [--blocking-only]
+                                                    Wait for setup (exit 0 done/no setup, 1 failed, 124 timeout, 3 unknown);
+                                                    --lane defaults to DAEX_LANE_ID / ADE_LANE_ID
     $ daex lanes deps [--refresh] --text             Check lockfiles and installed dependencies in the main
                                                     checkout (not a lane's worktree)
     $ daex lanes templates list --machine "<name>" --text

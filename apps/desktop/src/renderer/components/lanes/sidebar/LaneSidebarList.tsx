@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import type { LaneBackgroundSetupState } from "../../../state/chatLaunchStore";
 import { Funnel, ListBullets, MagnifyingGlass, Plus, Rows, X } from "@phosphor-icons/react";
 import type { LaneDeleteProgress, LaneListSnapshot, OpenProjectBinding } from "../../../../shared/types";
 import type { LaneRebaseLine } from "../laneRebaseNeeds";
@@ -50,6 +51,8 @@ export type LaneSidebarListProps = {
   onGroupBulkAction: (action: LaneGroupBulkAction, laneIds: string[]) => void;
   colorIndexByLaneId: ReadonlyMap<string, number>;
   needsYouReasonByLaneId: ReadonlyMap<string, string>;
+  /** Lanes whose template still runs background steps (or failed one); empty while the page is parked. */
+  backgroundSetupByLaneId: ReadonlyMap<string, LaneBackgroundSetupState>;
   selectedLaneId: string | null;
   multiSelectedLaneIds: ReadonlySet<string>;
   filter: string;
@@ -136,6 +139,7 @@ export function LaneSidebarList(props: LaneSidebarListProps) {
     onGroupBulkAction,
     colorIndexByLaneId,
     needsYouReasonByLaneId,
+    backgroundSetupByLaneId,
     selectedLaneId,
     multiSelectedLaneIds,
     filter,
@@ -259,6 +263,7 @@ export function LaneSidebarList(props: LaneSidebarListProps) {
           : null}
         creating={!deleting && settingUpLaneIds.has(laneId)}
         needsYouReason={needsYouReasonByLaneId.get(laneId) ?? null}
+        backgroundSetup={backgroundSetupByLaneId.get(laneId) ?? null}
         machine={machineByLaneId?.get(laneId) ?? null}
         showMachine={machineShownLaneIds.has(laneId)}
         shareTarget={shareTargetByLaneId?.get(laneId) ?? null}

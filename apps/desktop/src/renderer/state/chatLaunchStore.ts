@@ -1122,7 +1122,7 @@ export function launchBackgroundSetup(snapshot: ChatLaunchSnapshot): LaneBackgro
   if (snapshot.phase === "cancelled") return null;
   const stage = snapshot.stages.find((entry) => entry.id === "environment");
   if (!stage?.steps?.length) return null;
-  const summary = summarizeBackgroundSetup({ steps: stage.steps });
+  const summary = summarizeBackgroundSetup(stage.steps);
   if (!summary || summary.state === "completed") return null;
   // The stage ended without a failed background step (cancelled, interrupted): nothing runs.
   if (summary.state === "running" && stage.status !== "running") return null;
@@ -1139,31 +1139,73 @@ export function launchBackgroundSetup(snapshot: ChatLaunchSnapshot): LaneBackgro
   };
 }
 
+/**
+ * Background setup of every launch whose agent runs, by session id and by lane
+ * id: built once per store change (keyed on the entries' identity), so each
+ * row's hook is a lookup instead of a scan of every launch.
+ */
+type BackgroundSetupIndex = {
+  bySession: ReadonlyMap<string, LaneBackgroundSetupState>;
+  byLane: ReadonlyMap<string, LaneBackgroundSetupState>;
+};
+const EMPTY_BACKGROUND_SETUP_INDEX: BackgroundSetupIndex = { bySession: new Map(), byLane: new Map() };
+let cachedBackgroundSetupEntries: Record<string, ChatLaunchEntry> | null = null;
+let cachedBackgroundSetupIndex: BackgroundSetupIndex = EMPTY_BACKGROUND_SETUP_INDEX;
+
+function backgroundSetupIndexOf(entries: Record<string, ChatLaunchEntry>): BackgroundSetupIndex {
+  if (entries === cachedBackgroundSetupEntries) return cachedBackgroundSetupIndex;
+  const bySession = new Map<string, LaneBackgroundSetupState>();
+  const byLane = new Map<string, LaneBackgroundSetupState>();
+  for (const entry of Object.values(entries)) {
+    const setup = launchBackgroundSetup(entry.snapshot);
+    if (!setup) continue;
+    // A chat's session id is its launch id; a CLI's is the session it reported.
+    bySession.set(entry.launchId, setup);
+    if (entry.snapshot.sessionId) bySession.set(entry.snapshot.sessionId, setup);
+    if (!byLane.has(setup.laneId)) byLane.set(setup.laneId, setup);
+  }
+  cachedBackgroundSetupEntries = entries;
+  cachedBackgroundSetupIndex = bySession.size ? { bySession, byLane } : EMPTY_BACKGROUND_SETUP_INDEX;
+  return cachedBackgroundSetupIndex;
+}
+
 /** The background setup of the launch behind a Work row or chat (by its session id). */
 export function useSessionBackgroundSetup(sessionId: string | null | undefined): LaneBackgroundSetupState | null {
-  return useChatLaunchSelector((state) => {
-    if (!sessionId) return null;
-    const direct = state.entries[sessionId]?.snapshot;
-    if (direct) return launchBackgroundSetup(direct);
-    // A CLI launch's session id is not its launch id.
-    for (const entry of Object.values(state.entries)) {
-      if (entry.snapshot.sessionId === sessionId) return launchBackgroundSetup(entry.snapshot);
-    }
-    return null;
-  }, sameBackgroundSetup);
+  return useChatLaunchSelector(
+    (state) => (sessionId ? backgroundSetupIndexOf(state.entries).bySession.get(sessionId) ?? null : null),
+    sameBackgroundSetup,
+  );
+}
+
+function sameBackgroundSetupMap(
+  a: ReadonlyMap<string, LaneBackgroundSetupState>,
+  b: ReadonlyMap<string, LaneBackgroundSetupState>,
+): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const [laneId, setup] of a) {
+    if (!sameBackgroundSetup(setup, b.get(laneId) ?? null)) return false;
+  }
+  return true;
+}
+
+/**
+ * Every lane's background setup, for the Lanes sidebar. Empty while `enabled`
+ * is false, so a parked Lanes page renders no pill and runs no ticker.
+ */
+export function useLaneBackgroundSetups(enabled: boolean): ReadonlyMap<string, LaneBackgroundSetupState> {
+  return useChatLaunchSelector(
+    (state) => (enabled ? backgroundSetupIndexOf(state.entries).byLane : EMPTY_BACKGROUND_SETUP_INDEX.byLane),
+    sameBackgroundSetupMap,
+  );
 }
 
 /** The background setup of a lane, from the launch that made it, for the Lanes tab. */
 export function useLaneBackgroundSetup(laneId: string | null | undefined): LaneBackgroundSetupState | null {
-  return useChatLaunchSelector((state) => {
-    if (!laneId) return null;
-    for (const entry of Object.values(state.entries)) {
-      if (entry.snapshot.laneId !== laneId) continue;
-      const found = launchBackgroundSetup(entry.snapshot);
-      if (found) return found;
-    }
-    return null;
-  }, sameBackgroundSetup);
+  return useChatLaunchSelector(
+    (state) => (laneId ? backgroundSetupIndexOf(state.entries).byLane.get(laneId) ?? null : null),
+    sameBackgroundSetup,
+  );
 }
 
 export type ChatLaunchQueuedState = {

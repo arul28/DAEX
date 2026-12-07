@@ -855,9 +855,6 @@
     "apps/desktop/src/renderer/components/lanes/LaneGitActionsPane.tsx": {
       "ade-ui/no-pin-object-effect-dep": 6
     },
-    "apps/desktop/src/renderer/components/lanes/LanesPage.tsx": {
-      "ade-ui/no-raw-lane-name": 2
-    },
     "apps/desktop/src/renderer/components/lanes/ManageLaneDialog.tsx": {
       "ade-ui/no-raw-lane-name": 1
     },
@@ -922,9 +919,6 @@
     },
     "apps/desktop/src/renderer/components/settings/GitHubSection.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
-    },
-    "apps/desktop/src/renderer/components/settings/LaneTemplatesSection.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 5
     },
     "apps/desktop/src/renderer/components/settings/LinearAgentSection.tsx": {
       "ade-ui/no-pin-object-effect-dep": 4

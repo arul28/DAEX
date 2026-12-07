@@ -1,7 +1,7 @@
 /**
- * Background lane setup, read the same way everywhere: the Work row and chat
- * header pills, the Lanes tab, the agent's first-turn notice, the failure
- * notice and `daex lanes setup status`.
+ * Background lane setup, read the same way everywhere: the Work row, composer
+ * and Lanes tab pills, the agent's first-turn notice, the failure notice and
+ * `daex lanes setup wait --blocking-only`.
  */
 
 import type { LaneEnvInitProgress, LaneEnvInitStep } from "./types/config";
@@ -15,9 +15,8 @@ export type LaneBackgroundSetupSummary = {
   current: LaneEnvInitStep | null;
   /** The first background step that failed. */
   failed: LaneEnvInitStep | null;
-  /** When the background phase began (the blocking boundary), ISO. */
+  /** When the first background step began, ISO. */
   startedAt: string | null;
-  templateName: string | null;
 };
 
 const FINISHED = new Set<LaneEnvInitStep["status"]>(["completed", "failed", "skipped"]);
@@ -27,34 +26,33 @@ export function backgroundSetupSteps(steps: readonly LaneEnvInitStep[] | null | 
 }
 
 /**
- * Where a lane's background setup is, from its steps; null when the run has no
- * background steps or they have not started (blocking steps still run).
+ * Every blocking step ran: the lane is usable and an agent may start. The run
+ * records the moment (`blockingDoneAt`); a launch card's steps carry no run
+ * fields, so without it every non-background step completed is the boundary.
  */
-export function summarizeBackgroundSetup(
-  progress: Pick<LaneEnvInitProgress, "steps"> & Partial<Pick<LaneEnvInitProgress, "backgroundStatus" | "blockingDoneAt" | "templateName">> | null | undefined,
-): LaneBackgroundSetupSummary | null {
-  if (!progress) return null;
-  const steps = backgroundSetupSteps(progress.steps);
-  if (steps.length === 0) return null;
-  // A launch card's steps carry no run fields: every blocking step done is the boundary.
-  const blockingDone = Boolean(progress.blockingDoneAt)
-    || (progress.steps ?? []).every((step) => step.phase === "background" || step.status === "completed");
-  if (!blockingDone) return null;
-  const failed = steps.find((step) => step.status === "failed") ?? null;
-  const status = progress.backgroundStatus;
-  const state: LaneBackgroundSetupSummary["state"] = failed || status === "failed"
-    ? "failed"
-    : status === "completed" || steps.every((step) => step.status === "completed")
-      ? "completed"
-      : "running";
+export function blockingSetupDone(
+  steps: ReadonlyArray<{ phase?: unknown; status?: unknown }> | null | undefined,
+  blockingDoneAt?: string | null,
+): boolean {
+  if (blockingDoneAt) return true;
+  return (steps ?? []).every((step) => step.phase === "background" || step.status === "completed");
+}
+
+/**
+ * Where a lane's background setup is, from its steps; null when there are no
+ * background steps or the blocking steps still run.
+ */
+export function summarizeBackgroundSetup(steps: readonly LaneEnvInitStep[] | null | undefined): LaneBackgroundSetupSummary | null {
+  const background = backgroundSetupSteps(steps);
+  if (background.length === 0 || !blockingSetupDone(steps)) return null;
+  const failed = background.find((step) => step.status === "failed") ?? null;
   return {
-    state,
-    done: steps.filter((step) => FINISHED.has(step.status)).length,
-    total: steps.length,
-    current: steps.find((step) => step.status === "running") ?? null,
+    state: failed ? "failed" : background.every((step) => step.status === "completed") ? "completed" : "running",
+    done: background.filter((step) => FINISHED.has(step.status)).length,
+    total: background.length,
+    current: background.find((step) => step.status === "running") ?? null,
     failed,
-    startedAt: progress.blockingDoneAt ?? steps.find((step) => step.startedAt)?.startedAt ?? null,
-    templateName: progress.templateName?.trim() || null,
+    startedAt: background.find((step) => step.startedAt)?.startedAt ?? null,
   };
 }
 

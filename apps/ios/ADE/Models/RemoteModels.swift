@@ -7628,12 +7628,19 @@ struct LaneNotModifiedEnvelope: Codable, Equatable {
 }
 
 struct LaneEnvInitStep: Codable, Equatable, Identifiable {
-  var id: String { "\(kind):\(label)" }
+  /// The host's step id when it sends one: several setup steps share a kind, and labels can repeat.
+  var id: String { stepId ?? "\(kind):\(label)" }
   var kind: String
   var label: String
   var status: String
   var error: String?
   var durationMs: Int?
+  var stepId: String? = nil
+
+  enum CodingKeys: String, CodingKey {
+    case kind, label, status, error, durationMs
+    case stepId = "id"
+  }
 }
 
 struct LaneEnvInitProgress: Codable, Equatable {

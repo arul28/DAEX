@@ -105,7 +105,9 @@ describePosix("laneEnvironmentService setup steps", () => {
     const ended = f.events.map((event) => event.progress).filter((progress) => progress.overallStatus === "failed").at(-1)!;
     expect(ended.steps[0]).toMatchObject({ status: "skipped", error: "Cancelled: lane is being torn down" });
     expect(ended.backgroundStatus).toBe("failed");
-    expect(service.wasLastInitIncomplete(LANE_ID)).toBe(true);
+    // Past the blocking boundary the agent has edited the lane: an unarchive
+    // must not re-run the whole init over that work.
+    expect(service.wasLastInitIncomplete(LANE_ID)).toBe(false);
     // The teardown also forgets the lane's persisted status.
     expect(fs.existsSync(path.join(f.adeDir, "lane-env-init-progress", `${LANE_ID}.json`))).toBe(false);
   });

@@ -942,18 +942,15 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     // Written down: a restart during this run reads this run, never the grow's "Making room…".
     publish(record);
     const runtime = runtimeFor(record.snapshot.launchId);
-    // The run's end past its blocking boundary (detached runs): kept even if
-    // it lands before the detached promise is read.
-    let ended: LaneEnvInitProgress | null = null;
-    let settle: ((progress: LaneEnvInitProgress) => void) | null = null;
+    // The run's end past its blocking boundary (detached runs), resolved even
+    // when it lands before the detached promise is read.
+    let resolveEnded!: (progress: LaneEnvInitProgress) => void;
+    const ended = new Promise<LaneEnvInitProgress>((resolve) => { resolveEnded = resolve; });
     const unsubscribe = deps.onEnvironmentEvent((event) => {
       if (event.progress.laneId !== laneId) return;
       if (event.progress.blockingDoneAt) {
         if (runtime.backgroundSetup) runtime.backgroundSetup = event.progress;
-        if (event.progress.overallStatus === "completed" || event.progress.overallStatus === "failed") {
-          ended = event.progress;
-          (settle as ((progress: LaneEnvInitProgress) => void) | null)?.(event.progress);
-        }
+        if (event.progress.overallStatus === "completed" || event.progress.overallStatus === "failed") resolveEnded(event.progress);
       }
       const stage = stageOf(record, "environment");
       if (!stage || stage.status !== "running") return;
@@ -966,12 +963,11 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       let progress = await deps.runEnvironment({ laneId, templateId: record.templateId, ...(detach ? { background: "detach" as const } : {}) });
       if (record.snapshot.phase === "cancelled") return "failed";
       if (progress.overallStatus === "running" && progress.backgroundStatus === "running") {
-        progress = await runBackgroundSetup(record, progress, (resolve) => {
-          settle = resolve;
-          if (ended) resolve(ended);
-        });
+        progress = await runBackgroundSetup(record, progress, ended);
         // Cancel may land while the background steps run (the type narrowed before it).
         if ((record.snapshot.phase as string) === "cancelled") return "failed";
+        // Stopped waiting without an end (an abort): never record the setup as done.
+        if (progress.overallStatus === "running") return "failed";
       }
       if (progress.steps.length === 0) {
         record.snapshot.stages = record.snapshot.stages.filter((stage) => stage.id !== "environment");
@@ -1027,12 +1023,11 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
   const runBackgroundSetup = async (
     record: LaunchRecord,
     progress: LaneEnvInitProgress,
-    onSettle: (resolve: (progress: LaneEnvInitProgress) => void) => void,
+    ended: Promise<LaneEnvInitProgress>,
   ): Promise<LaneEnvInitProgress> => {
     const launchId = record.snapshot.launchId;
     const runtime = runtimeFor(launchId);
     runtime.backgroundSetup = progress;
-    const settled = new Promise<LaneEnvInitProgress>((resolve) => onSettle(resolve));
     const stage = stageOf(record, "environment");
     const background = progress.steps.filter((step) => step.phase === "background").length;
     if (stage) {
@@ -1045,16 +1040,24 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     record.startNowRequested = true;
     publish(record);
     runtime.startNow?.();
+    // A cancel stops waiting (its abort kills the commands; the run's end may never be heard).
+    const signal = runtime.abort.signal;
+    let onAbort!: () => void;
     const aborted = new Promise<LaneEnvInitProgress>((resolve) => {
-      const signal = runtime.abort.signal;
-      if (signal.aborted) resolve(runtime.backgroundSetup ?? progress);
-      else signal.addEventListener("abort", () => resolve(runtime.backgroundSetup ?? progress), { once: true });
+      onAbort = () => resolve(runtime.backgroundSetup ?? progress);
     });
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
     try {
-      const final = await Promise.race([settled, aborted]);
-      if (final.overallStatus === "failed") void noticeBackgroundFailure(record, final);
+      const final = await Promise.race([ended, aborted]);
+      if (final.overallStatus === "failed") {
+        // A service stop (a brain restart) signals every process at once: not the template's failure.
+        const failedStep = final.steps.find((step) => step.status === "failed");
+        if (!(failedStep?.stoppedBySignal && await shutDownSoon())) void noticeBackgroundFailure(record, final);
+      }
       return final;
     } finally {
+      signal.removeEventListener("abort", onAbort);
       runtime.backgroundSetup = null;
     }
   };
@@ -1082,6 +1085,8 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       );
       logger.info("chat_launch.background_failure_noticed", { launchId: snapshot.launchId });
     } catch (error) {
+      // Not heard: nothing may claim the agent was told.
+      runtime.backgroundFailureNoticed = false;
       logger.warn("chat_launch.background_failure_notice_failed", { launchId: snapshot.launchId, error: getErrorMessage(error) });
     }
   };

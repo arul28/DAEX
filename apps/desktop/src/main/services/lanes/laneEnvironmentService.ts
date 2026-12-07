@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import type {
@@ -92,6 +91,9 @@ import {
   type SpawnInvocation,
 } from "../shared/processExecution";
 import { mergeLaneEnvInitConfig } from "./laneEnvInitMerge";
+import { createLaneEnvInitProgressStore, snapshotLaneEnvInitProgress } from "./laneEnvInitProgressStore";
+import { assignBatchKeys, groupBatches, laneSetupGroupConcurrency, lastOutputLine } from "./laneSetupSteps";
+import { runWithConcurrency } from "../../../shared/concurrency";
 import { createLaneEnvironmentProcesses } from "./laneEnvironmentProcesses";
 import { watchSetupMemory, type SetupMemoryStop } from "./laneSetupMemoryGuard";
 import {
@@ -258,52 +260,6 @@ export type LaneEnvInitOptions = {
   templateName?: string | null;
 };
 
-/** How many steps of one parallel group run at once. */
-export function laneSetupGroupConcurrency(cpuCount: number = typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length): number {
-  return Math.min(4, Math.max(2, Math.floor(cpuCount / 2)));
-}
-
-/** How often a running step's last output line is published, at most. */
-const STEP_DETAIL_INTERVAL_MS = 1_000;
-const STEP_DETAIL_MAX_CHARS = 200;
-
-/** Lane ids are uuids; anything else never names a file. */
-const SAFE_LANE_ID = /^[A-Za-z0-9_-]{1,128}$/;
-
-const INTERRUPTED_STEP_ERROR = "Interrupted: DAEX stopped while this step ran. Run the setup again.";
-
-/** A copy that shares nothing mutable with the live progress, for events and readers. */
-function snapshotProgress(progress: LaneEnvInitProgress): LaneEnvInitProgress {
-  return {
-    ...progress,
-    steps: progress.steps.map((step) => ({
-      ...step,
-      ...(step.commands ? { commands: step.commands.map((command) => ({ ...command })) } : {}),
-    })),
-  };
-}
-
-/** Is a process with this pid still running? A pid we may not signal still runs. */
-function processAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException)?.code === "EPERM";
-  }
-}
-
-/** The last non-empty output line of a chunk, without colour codes, capped. */
-function lastOutputLine(text: string): string | null {
-  const lines = text.replace(ANSI, "").split(/\r?\n|\r/);
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const line = lines[index]!.trim();
-    if (line) return line.length > STEP_DETAIL_MAX_CHARS ? `${line.slice(0, STEP_DETAIL_MAX_CHARS - 1)}…` : line;
-  }
-  return null;
-}
-
 /** A step planned for one init run, with the work it does. */
 type PlannedInitStep = {
   id: string;
@@ -311,34 +267,10 @@ type PlannedInitStep = {
   label: string;
   phase: LaneSetupStepPhase;
   group?: string;
+  /** Steps with the same key run together (`assignBatchKeys`). */
+  batchKey?: string;
   run: (progress: LaneEnvInitProgress, step: LaneEnvInitStep) => Promise<string | null>;
 };
-
-/** Consecutive entries with the same group form one batch; every other entry is a batch of one. */
-export function groupBatches<T extends { group?: string }>(entries: readonly T[]): T[][] {
-  const batches: T[][] = [];
-  for (const entry of entries) {
-    const last = batches[batches.length - 1];
-    if (entry.group && last && last[0]!.group === entry.group) last.push(entry);
-    else batches.push([entry]);
-  }
-  return batches;
-}
-
-/** Run `work` over `items` with at most `limit` at once; results keep the items' order. */
-async function runWithConcurrency<T, R>(items: readonly T[], limit: number, work: (item: T) => Promise<R>): Promise<R[]> {
-  const results: R[] = new Array(items.length);
-  let next = 0;
-  const worker = async () => {
-    while (next < items.length) {
-      const index = next;
-      next += 1;
-      results[index] = await work(items[index]!);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
-  return results;
-}
 
 type SpawnResult = { exitCode: number; stdout: string; stderr: string; tail: string; stoppedBySignal?: boolean; stoppedForMemory?: SetupMemoryStop };
 
@@ -441,80 +373,16 @@ export function createLaneEnvironmentService({
     persistIncompleteInitLanes(laneIds);
   }
 
-  /**
-   * The last progress of each lane's latest run, on disk next to the
-   * incomplete-init marker, so a restarted brain (or the other host over the
-   * same `.ade/`) can still say where a lane's setup got to: `progressMap` is
-   * memory-only. One small file per lane, written at status changes (never at
-   * output-line ticks), and removed when the lane is torn down.
-   */
-  const progressDir = path.join(adeDir, "lane-env-init-progress");
-
-  function progressFilePath(laneId: string): string | null {
-    return SAFE_LANE_ID.test(laneId) ? path.join(progressDir, `${laneId}.json`) : null;
-  }
-
-  function persistProgress(progress: LaneEnvInitProgress): void {
-    const file = progressFilePath(progress.laneId);
-    if (!file) return;
-    try {
-      fs.mkdirSync(progressDir, { recursive: true });
-      const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, progress }), "utf8");
-      fs.renameSync(tmp, file);
-    } catch (error) {
-      logger.warn("lane_env_init.progress_write_failed", {
-        laneId: progress.laneId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
-
-  function forgetPersistedProgress(laneId: string): void {
-    const file = progressFilePath(laneId);
-    if (!file) return;
-    try {
-      fs.rmSync(file, { force: true });
-    } catch {
-      // Inert if it stays: a torn-down lane is never asked about again.
-    }
-  }
+  const progressStore = createLaneEnvInitProgressStore({ adeDir, logger });
 
   /**
-   * The persisted progress of a run this process is not running. A run the
-   * file says is still going, written by a process that is gone, was cut off
-   * by a restart: it reads as failed, its running step as interrupted.
+   * Tell every reader and write the progress down: at status changes only.
+   * Output-line ticks and command timings update the live step without an
+   * event; `getProgress` reads them from there.
    */
-  function readPersistedProgress(laneId: string): LaneEnvInitProgress | null {
-    const file = progressFilePath(laneId);
-    if (!file || !fs.existsSync(file)) return null;
-    try {
-      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { pid?: unknown; progress?: LaneEnvInitProgress };
-      const progress = parsed?.progress;
-      if (!progress || progress.laneId !== laneId || !Array.isArray(progress.steps)) return null;
-      const live = progress.overallStatus === "running" || progress.overallStatus === "pending";
-      const writer = typeof parsed.pid === "number" ? parsed.pid : -1;
-      if (!live || (writer !== process.pid && processAlive(writer))) return progress;
-      for (const step of progress.steps) {
-        if (step.status === "running") {
-          step.status = "failed";
-          step.error = INTERRUPTED_STEP_ERROR;
-        } else if (step.status === "pending") {
-          step.status = "skipped";
-        }
-      }
-      progress.overallStatus = "failed";
-      if (progress.backgroundStatus === "running" || progress.backgroundStatus === "pending") progress.backgroundStatus = "failed";
-      return progress;
-    } catch {
-      return null;
-    }
-  }
-
-  /** Tell every reader, and (by default) write the progress down. */
-  function publishProgress(progress: LaneEnvInitProgress, { persist = true }: { persist?: boolean } = {}): void {
-    const snapshot = snapshotProgress(progress);
-    if (persist) persistProgress(snapshot);
+  function publishProgress(progress: LaneEnvInitProgress): void {
+    const snapshot = snapshotLaneEnvInitProgress(progress);
+    progressStore.write(snapshot);
     broadcastEvent({ type: "lane-env-init", progress: snapshot });
   }
 
@@ -546,7 +414,7 @@ export function createLaneEnvironmentService({
     // half-built. A failure on the LAST step still wrote everything before
     // it — marking that incomplete would make a later unarchive re-template
     // env files and re-copy paths over whatever the user has since edited.
-    if (progress.steps.some((step) => step.status === "pending")) markInitIncomplete(laneId);
+    if (progress.steps.some((step) => step.status === "pending") && !progress.blockingDoneAt) markInitIncomplete(laneId);
     publishProgress(progress);
   }
 
@@ -587,17 +455,15 @@ export function createLaneEnvironmentService({
       });
       return false;
     } finally {
-      if (step.detail) {
-        delete step.detail;
-        publishProgress(progress, { persist: false });
-      }
+      delete step.detail;
     }
   }
 
   /**
    * Run one command of a step with its own timing on the step, and the
-   * command's last output line as the step's detail (at most once a second,
-   * never written to disk).
+   * command's last output line as the step's detail. Neither is an event of
+   * its own; readers see them on the next status change or through
+   * `getProgress`.
    */
   async function timedCommand(
     progress: LaneEnvInitProgress,
@@ -608,11 +474,8 @@ export function createLaneEnvironmentService({
     const startedAt = Date.now();
     const timing: LaneEnvInitCommandTiming = { label: commandLabel(label), status: "running", startedAt: new Date(startedAt).toISOString() };
     step.commands = [...(step.commands ?? []), timing];
-    publishProgress(progress, { persist: false });
     const result = await run((line) => {
-      if (step.status !== "running") return;
-      step.detail = line;
-      publishProgress(progress, { persist: false });
+      if (step.status === "running") step.detail = line;
     });
     timing.durationMs = Date.now() - startedAt;
     timing.status = result.exitCode === 0 && !result.stoppedBySignal && !result.stoppedForMemory ? "completed" : "failed";
@@ -675,33 +538,11 @@ export function createLaneEnvironmentService({
         tail += chunk.toString("utf8");
         if (tail.length > OUTPUT_TAIL_CHARS * 2) tail = tail.slice(-OUTPUT_TAIL_CHARS);
       };
-      // The last line said, published at most once a second (leading and trailing).
-      let pendingLine: string | null = null;
-      let lineEmittedAt = 0;
-      let lineTimer: ReturnType<typeof setTimeout> | null = null;
-      const flushLine = () => {
-        lineTimer = null;
-        if (pendingLine == null || !onLine) return;
-        lineEmittedAt = Date.now();
-        const line = pendingLine;
-        pendingLine = null;
-        try { onLine(line); } catch { /* a status reader never fails the command */ }
-      };
+      // The last line said, for a status reader (a field write, no event).
       const noteLine = (chunk: Buffer) => {
         if (!onLine) return;
         const line = lastOutputLine(chunk.toString("utf8"));
-        if (!line) return;
-        pendingLine = line;
-        const wait = STEP_DETAIL_INTERVAL_MS - (Date.now() - lineEmittedAt);
-        if (wait <= 0) flushLine();
-        else if (!lineTimer) {
-          lineTimer = setTimeout(flushLine, wait);
-          lineTimer.unref?.();
-        }
-      };
-      const stopLines = () => {
-        if (lineTimer) clearTimeout(lineTimer);
-        lineTimer = null;
+        if (line) onLine(line);
       };
       child.stdout?.on("data", (chunk: Buffer) => { stdout = append(stdout, chunk); keepTail(chunk); noteLine(chunk); });
       child.stderr?.on("data", (chunk: Buffer) => { stderr = append(stderr, chunk); keepTail(chunk); noteLine(chunk); });
@@ -709,7 +550,6 @@ export function createLaneEnvironmentService({
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        stopLines();
         memoryGuard?.dispose();
         resolve({ exitCode: 1, stdout, stderr: error instanceof Error ? error.message : String(error), tail: tail.slice(-OUTPUT_TAIL_CHARS) });
       });
@@ -717,7 +557,6 @@ export function createLaneEnvironmentService({
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        stopLines();
         const finish = () => {
           memoryGuard?.dispose();
           const stoppedForMemory = memoryGuard?.stopped() ?? null;
@@ -1015,35 +854,14 @@ export function createLaneEnvironmentService({
   }
 
   /**
-   * The template's flat setup script as one step: each configured command in
-   * order, then the script file if one is configured.
+   * One setup step: its commands in order, then the script file when the step
+   * runs it (the flat lists' step, or the last step after declared steps).
    *
-   * Takes the already-resolved script: the caller resolved it to decide whether
-   * to emit the step at all, and resolving twice invites the two answers to
+   * Takes the already-resolved step: the caller resolved the script to decide
+   * which steps to emit at all, and resolving twice invites the two answers to
    * disagree.
    */
-  async function runSetupScript(
-    progress: LaneEnvInitProgress,
-    step: LaneEnvInitStep,
-    worktreePath: string,
-    resolved: ResolvedSetupScript,
-    laneVars: Record<string, string>,
-    laneId: string
-  ): Promise<string | null> {
-    const env = setupScriptEnv(resolved, laneVars);
-    const commands: SetupInvocation[] = resolved.commands.map(
-      (line) => ({ label: line, invocation: resolveShellInvocation(line, env) }),
-    );
-    if (resolved.scriptPath) {
-      const file = setupScriptFileInvocation(resolved.scriptPath, env, laneId);
-      if (typeof file === "string") return file;
-      commands.push(file);
-    }
-    return runSetupCommands(progress, step, worktreePath, commands, env, laneId, SETUP_SCRIPT_TIMEOUT_MS);
-  }
-
-  /** One structured setup step: its commands for this platform, in order. */
-  function runStructuredSetupStep(
+  async function runSetupStep(
     progress: LaneEnvInitProgress,
     step: LaneEnvInitStep,
     worktreePath: string,
@@ -1053,7 +871,14 @@ export function createLaneEnvironmentService({
     laneId: string,
   ): Promise<string | null> {
     const env = setupScriptEnv(resolved, laneVars);
-    const commands = declared.commands.map((line) => ({ label: line, invocation: resolveShellInvocation(line, env) }));
+    const commands: SetupInvocation[] = declared.commands.map(
+      (line) => ({ label: line, invocation: resolveShellInvocation(line, env) }),
+    );
+    if (declared.runsScriptFile && resolved.scriptPath) {
+      const file = setupScriptFileInvocation(resolved.scriptPath, env, laneId);
+      if (typeof file === "string") return file;
+      commands.push(file);
+    }
     return runSetupCommands(progress, step, worktreePath, commands, env, laneId, declared.timeoutMs ?? SETUP_SCRIPT_TIMEOUT_MS);
   }
 
@@ -1140,7 +965,11 @@ export function createLaneEnvironmentService({
     progressMap.set(laneId, progress);
     // Outlives both this progress entry (the teardown deletes it) and the
     // process, so a later unarchive knows the worktree was left half-built.
-    markInitIncomplete(laneId);
+    // Not past the blocking boundary: the agent and the person have worked in
+    // the lane since, and a full re-init on unarchive would re-template env
+    // files and re-copy paths over their edits. Only background steps were
+    // cut short; their status says so.
+    if (!progress.blockingDoneAt) markInitIncomplete(laneId);
     publishProgress(progress);
     logger.warn("lane_env_init.cancelled_for_cleanup", {
       laneId,
@@ -1279,39 +1108,14 @@ export function createLaneEnvironmentService({
           // Still run: such templates usually fall back on Linux, just slower. The label says how to fix it.
           logger.warn("lane_env_init.setup_script_macos_on_linux", { laneId: lane.id, tool: resolvedSetupScript.macosOnlyOnLinux });
         }
-        const macosNote = resolvedSetupScript.macosOnlyOnLinux ? ", written for macOS: add Linux commands to the template" : "";
-        if (resolvedSetupScript.steps) {
-          for (const declared of resolvedSetupScript.steps) {
-            plan({
-              id: declared.id,
-              kind: "setup-script",
-              label: declared.label,
-              phase: declared.phase,
-              ...(declared.group ? { group: declared.group } : {}),
-              run: (progress, step) => runStructuredSetupStep(progress, step, lane.worktreePath, resolvedSetupScript, declared, laneVars, lane.id),
-            });
-          }
-          const scriptPath = resolvedSetupScript.scriptPath;
-          if (scriptPath) {
-            plan({
-              id: "setup:script",
-              kind: "setup-script",
-              label: `Run setup script file${macosNote ? ` (${macosNote.slice(2)})` : ""}`,
-              run: async (progress, step) => {
-                const env = setupScriptEnv(resolvedSetupScript, laneVars);
-                const file = setupScriptFileInvocation(scriptPath, env, lane.id);
-                if (typeof file === "string") return file;
-                return runSetupCommands(progress, step, lane.worktreePath, [file], env, lane.id, SETUP_SCRIPT_TIMEOUT_MS);
-              },
-            });
-          }
-        } else {
-          const commandCount = resolvedSetupScript.commands.length + (resolvedSetupScript.scriptPath ? 1 : 0);
+        for (const declared of resolvedSetupScript.steps) {
           plan({
-            id: "setup-script",
+            id: declared.id,
             kind: "setup-script",
-            label: `Run setup script (${commandCount} command(s)${macosNote})`,
-            run: (progress, step) => runSetupScript(progress, step, lane.worktreePath, resolvedSetupScript, laneVars, lane.id),
+            label: declared.label,
+            phase: declared.phase,
+            ...(declared.group ? { group: declared.group } : {}),
+            run: (progress, step) => runSetupStep(progress, step, lane.worktreePath, resolvedSetupScript, declared, laneVars, lane.id),
           });
         }
       }
@@ -1331,12 +1135,15 @@ export function createLaneEnvironmentService({
           ...templateLabels,
         };
         progressMap.set(lane.id, progress);
+        // Written too: a restart must read this run, not an older failed one.
+        progressStore.write(progress);
         clearInitIncomplete(lane.id);
         return progress;
       }
 
-      const blocking = planned.filter((entry) => entry.phase !== "background");
-      const background = planned.filter((entry) => entry.phase === "background");
+      const keyed = assignBatchKeys(planned);
+      const blocking = keyed.filter((entry) => entry.phase !== "background");
+      const background = keyed.filter((entry) => entry.phase === "background");
       // Shown in run order: every blocking step, then the background ones.
       const ordered = [...blocking, ...background];
       const stepFor = new Map<PlannedInitStep, LaneEnvInitStep>(ordered.map((entry) => [entry, makeStep(entry)]));
@@ -1365,16 +1172,25 @@ export function createLaneEnvironmentService({
             abortInitForCleanup(progress, lane.id);
             return "cancelled";
           }
-          const results = await runWithConcurrency(batch, batch.length > 1 ? laneSetupGroupConcurrency() : 1, (entry) => {
-            const step = stepFor.get(entry)!;
-            return runStep(progress, step, () => entry.run(progress, step));
-          });
-          if (results.every(Boolean)) continue;
+          let allOk = true;
+          await runWithConcurrency(
+            batch,
+            batch.length > 1 ? laneSetupGroupConcurrency() : 1,
+            async (entry) => {
+              const step = stepFor.get(entry)!;
+              if (!(await runStep(progress, step, () => entry.run(progress, step)))) allOk = false;
+            },
+            // A teardown's abort kills only the commands running then: a queued
+            // step of the group must not start after it, unkillable.
+            () => processes.isCleanupRequested(lane.id),
+          );
           if (processes.isCleanupRequested(lane.id)) {
-            // The teardown killed these commands: cancelled, not failed.
+            // The teardown killed these commands: cancelled, not failed. Every
+            // failure counts, not only a signalled one: on Windows `taskkill`
+            // ends a tree with exit code 1 and no signal.
             for (const entry of batch) {
               const step = stepFor.get(entry)!;
-              if (step.status === "failed" && step.stoppedBySignal) {
+              if (step.status === "failed") {
                 step.status = "skipped";
                 step.error = CANCELLED_FOR_CLEANUP_MESSAGE;
                 delete step.stoppedBySignal;
@@ -1383,7 +1199,7 @@ export function createLaneEnvironmentService({
             abortInitForCleanup(progress, lane.id);
             return "cancelled";
           }
-          return "failed";
+          if (!allOk) return "failed";
         }
         return "ok";
       };
@@ -1408,7 +1224,7 @@ export function createLaneEnvironmentService({
           blockingMs: Date.now() - Date.parse(progress.startedAt),
         });
         // A detached caller goes on now (the agent starts); the rest runs here, in the queue.
-        onBlockingDone?.(snapshotProgress(progress));
+        onBlockingDone?.(snapshotLaneEnvInitProgress(progress));
         backgroundLanes.set(lane.id, lane.worktreePath);
         try {
           const backgroundOutcome = await runPhase(background);
@@ -1456,7 +1272,7 @@ export function createLaneEnvironmentService({
     getProgress(laneId: string): LaneEnvInitProgress | null {
       const live = progressMap.get(laneId);
       // A restart (or the other host over the same `.ade/`) left only the file.
-      return live ? snapshotProgress(live) : readPersistedProgress(laneId);
+      return live ? snapshotLaneEnvInitProgress(live) : progressStore.read(laneId);
     },
 
     /**
@@ -1558,15 +1374,29 @@ export function createLaneEnvironmentService({
     ): Promise<LaneEnvInitProgress> => {
       processes.noteInitStarted(lane.id);
       let releaseEarly: ((progress: LaneEnvInitProgress) => void) | null = null;
+      // This run's start, once it reached the blocking boundary: a later run queued on the lane is not this one.
+      let detachedStartedAt: string | null = null;
       const early = options?.background === "detach"
         ? new Promise<LaneEnvInitProgress>((resolve) => { releaseEarly = resolve; })
         : null;
       const full = withLaneQueue(lane.id, () =>
-        service.initLaneEnvironment(lane, config, overrides, options, (progress) => releaseEarly?.(progress)),
+        service.initLaneEnvironment(lane, config, overrides, options, (progress) => {
+          detachedStartedAt = progress.startedAt;
+          releaseEarly?.(progress);
+        }),
       ).finally(() => processes.noteInitSettled(lane.id));
-      // Detached: settles at the blocking boundary, or with the whole run when
-      // it has no background steps (or stops before reaching them).
-      return early ? Promise.race([early, full]) : full;
+      if (!early) return full;
+      // Detached: the caller may already be gone when the background part
+      // throws, so the run still ends as failed for every reader instead of
+      // staying "running" forever.
+      full.catch((error) => {
+        logger.warn("lane_env_init.detached_run_failed", { laneId: lane.id, error: error instanceof Error ? error.message : String(error) });
+        const progress = progressMap.get(lane.id);
+        if (progress?.overallStatus === "running" && detachedStartedAt && progress.startedAt === detachedStartedAt) markFailed(progress, lane.id);
+      });
+      // Settles at the blocking boundary, or with the whole run when it has no
+      // background steps (or stops before reaching them).
+      return Promise.race([early, full]);
     },
     cleanupLaneEnvironment: (lane: LaneSummary, config: LaneEnvInitConfig | undefined): Promise<void> => {
       // Raised BEFORE enqueuing so an init already running for this lane sees it
@@ -1587,7 +1417,7 @@ export function createLaneEnvironmentService({
         try {
           return await service.cleanupLaneEnvironment(lane, config);
         } finally {
-          forgetPersistedProgress(lane.id);
+          progressStore.forget(lane.id);
         }
       });
     },

@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useLaneBackgroundSetups } from "../../state/chatLaunchStore";
+import { laneDisplayName } from "../../../shared/laneDisplayName";
 import type { LaneDiffMode, OpenProjectBinding } from "../../../shared/types";
 import { useLocation, useNavigate } from "react-router-dom";
 import {
@@ -610,6 +612,8 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
   // Rows are on screen, so their agents are too. The page unmounts off-tab,
   // and `active` gates the roster while it is hidden.
   const agentsByLaneId = useLaneAgents(localFilteredLaneIds, tabLanePin, active);
+  // From the launch store (event-driven); empty while the page is parked, so no row ticks then.
+  const backgroundSetupByLaneId = useLaneBackgroundSetups(active);
 
   // Rebase needs of every online machine's lanes: one scan of each after the
   // tab shows, then pushed updates. Keyed by row key.
@@ -2447,6 +2451,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
       onGroupBulkAction={handleGroupBulkAction}
       colorIndexByLaneId={colorIndexByLaneId}
       needsYouReasonByLaneId={needsYouReasonByLaneId}
+      backgroundSetupByLaneId={backgroundSetupByLaneId}
       selectedLaneId={detailLaneId}
       multiSelectedLaneIds={multiSelectedLaneIds}
       filter={laneFilter}
@@ -2563,7 +2568,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
                   className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center"
                   data-testid="lane-detail-machine-unavailable"
                 >
-                  <div className="text-[13px] font-medium" style={{ color: COLORS.textPrimary }}>{detailForeignRow.lane.name}</div>
+                  <div className="text-[13px] font-medium" style={{ color: COLORS.textPrimary }}>{laneDisplayName(detailForeignRow.lane)}</div>
                   <div className="text-[12px]" style={{ color: COLORS.textMuted }}>
                     {machineBlockedReason(detailForeignRow)}. Its lane is shown as last reported and cannot be acted on.
                   </div>
@@ -2621,7 +2626,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
                 className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center"
                 data-testid="lane-detail-machine-unavailable"
               >
-                <div className="text-[13px] font-medium" style={{ color: COLORS.textPrimary }}>{detailLane.name}</div>
+                <div className="text-[13px] font-medium" style={{ color: COLORS.textPrimary }}>{laneDisplayName(detailLane)}</div>
                 <div className="text-[12px]" style={{ color: COLORS.textMuted }}>
                   {machineBlockedReason(allMachineLanes.machines[0]) ?? "This lane's computer is not connected"}. Its lane is shown as last reported and cannot be acted on.
                 </div>

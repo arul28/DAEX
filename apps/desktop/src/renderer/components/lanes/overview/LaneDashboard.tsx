@@ -9,14 +9,7 @@ import type { LaneAgent } from "../laneAgents";
 import { lanePrTagRoutePath } from "../lanePageModel";
 import { laneCompareBase, type LaneRebaseLine } from "../laneRebaseNeeds";
 import { LaneBuildOutputNotice } from "./LaneBuildOutputNotice";
-import { useLaneBackgroundSetup } from "../../../state/chatLaunchStore";
-import { LaneBackgroundSetupChip } from "../LaneBackgroundSetupPill";
-
-/** The lane template's background steps (running or failed) under the lane's identity; inert while the page is parked. */
-function LaneDashboardBackgroundSetup({ laneId }: { laneId: string }) {
-  const setup = useLaneBackgroundSetup(laneId);
-  return setup ? <div className="mt-1.5 flex"><LaneBackgroundSetupChip setup={setup} /></div> : null;
-}
+import { LaneBackgroundSetupNotice } from "../LaneBackgroundSetupPill";
 import { LaneCatchUpFailureBanner } from "../LaneCatchUpMenu";
 import { LaneChangesSection } from "./LaneChangesSection";
 import { LaneChatsSection } from "./LaneChatsSection";
@@ -354,7 +347,7 @@ function LaneDashboardOnMachine({
             statusStale={!machine && boundLaneStatusStale}
           />
           <LaneBuildOutputNotice laneId={laneId} pin={pin} active={active} />
-          {active ? <LaneDashboardBackgroundSetup laneId={laneId} /> : null}
+          {active ? <LaneBackgroundSetupNotice laneId={laneId} /> : null}
           <LaneCatchUpFailureBanner laneId={lane.id} pin={pin} />
         </div>
 

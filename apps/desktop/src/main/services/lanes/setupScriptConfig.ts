@@ -4,22 +4,26 @@ import type { LaneSetupScriptConfig, LaneSetupStep, LaneSetupStepPhase } from ".
 import { laneSetupScriptHasWork } from "../../../shared/types";
 import { macosOnlyToolOnLinux } from "../../../shared/laneSetupPlatform";
 
-/** One structured setup step as it runs on this platform. */
+/** One setup step as it runs on this platform. */
 export type ResolvedSetupStep = {
-  /** `setup:<id>`; unique within the run. */
+  /** `setup-script` for the flat lists, `setup:<id>` for a declared step; unique within the run. */
   id: string;
   label: string;
   commands: string[];
   phase: LaneSetupStepPhase;
   group?: string;
   timeoutMs?: number;
+  /** The configured script file runs after this step's commands. */
+  runsScriptFile?: boolean;
 };
 
 export type ResolvedSetupScript = {
-  /** The flat command list (empty when structured `steps` replace it). */
-  commands: string[];
-  /** Structured steps for this platform, when the config declares any. */
-  steps?: ResolvedSetupStep[];
+  /**
+   * The steps to run, in order. Flat command lists are one blocking step
+   * (`setup-script`, the label it always had) that also runs the script file;
+   * declared `steps` replace them, with the script file as a last blocking step.
+   */
+  steps: ResolvedSetupStep[];
   scriptPath?: string;
   injectPrimaryPath: boolean;
   /**
@@ -30,8 +34,10 @@ export type ResolvedSetupScript = {
   macosOnlyOnLinux?: string;
 };
 
+const MACOS_ON_LINUX_NOTE = "written for macOS: add Linux commands to the template";
+
 /**
- * Pick the platform-appropriate setup commands / script path out of a setup
+ * Pick the platform-appropriate setup steps / script path out of a setup
  * script config. Returns null when nothing is configured for this platform, so
  * callers can skip the step entirely instead of emitting an empty one.
  *
@@ -49,27 +55,52 @@ export function resolveSetupScriptConfig(
   const isMac = platform === "darwin";
   const isLinux = platform === "linux";
 
-  const structured = Array.isArray(cfg.steps) && cfg.steps.length > 0;
-  const steps = structured ? resolveSetupSteps(cfg.steps!, platform) : undefined;
-  // Structured steps replace the flat lists; a script path still runs after them.
-  const commands = structured ? [] : platformCommandList(cfg, platform);
-
   const scriptPath = (isWindows
     ? (cfg.windowsScriptPath ?? cfg.scriptPath)
     : ((isMac ? cfg.macosScriptPath : isLinux ? cfg.linuxScriptPath : undefined) ?? cfg.unixScriptPath ?? cfg.scriptPath)
-  )?.trim();
-
-  if (commands.length === 0 && !scriptPath && !steps?.length) return null;
-
+  )?.trim() || undefined;
   const macosTool = isLinux ? macosOnlyToolOnLinux(cfg) : null;
 
+  const steps: ResolvedSetupStep[] = [];
+  if (Array.isArray(cfg.steps) && cfg.steps.length > 0) {
+    steps.push(...resolveSetupSteps(cfg.steps, platform));
+    if (scriptPath) {
+      steps.push({
+        // Not a declared step's id (`script`, `script-file`, …).
+        id: uniqueStepId("setup:script", steps),
+        label: macosTool ? `Run setup script file (${MACOS_ON_LINUX_NOTE})` : "Run setup script file",
+        commands: [],
+        phase: "blocking",
+        runsScriptFile: true,
+      });
+    }
+  } else {
+    const commands = platformCommandList(cfg, platform);
+    if (commands.length > 0 || scriptPath) {
+      const count = commands.length + (scriptPath ? 1 : 0);
+      steps.push({
+        id: "setup-script",
+        label: `Run setup script (${count} command(s)${macosTool ? `, ${MACOS_ON_LINUX_NOTE}` : ""})`,
+        commands,
+        phase: "blocking",
+        runsScriptFile: Boolean(scriptPath),
+      });
+    }
+  }
+  if (steps.length === 0) return null;
+
   return {
-    commands,
-    ...(steps?.length ? { steps } : {}),
+    steps,
     ...(scriptPath ? { scriptPath } : {}),
     injectPrimaryPath: cfg.injectPrimaryPath ?? false,
     ...(macosTool ? { macosOnlyOnLinux: macosTool } : {}),
   };
+}
+
+function uniqueStepId(base: string, steps: readonly ResolvedSetupStep[]): string {
+  let id = base;
+  for (let suffix = 2; steps.some((step) => step.id === id); suffix += 1) id = `${base}-${suffix}`;
+  return id;
 }
 
 type CommandLists = Pick<LaneSetupStep, "commands" | "unixCommands" | "macosCommands" | "linuxCommands" | "windowsCommands">;
@@ -96,27 +127,23 @@ function stepLabel(step: LaneSetupStep, commands: string[]): string {
  * A template's structured steps as they run here: steps with nothing to run on
  * this platform drop out, the rest keep their declared order, phase and group.
  */
-export function resolveSetupSteps(
-  steps: readonly LaneSetupStep[],
-  platform: NodeJS.Platform = process.platform,
-): ResolvedSetupStep[] {
-  const seen = new Set<string>();
+/** The longest a Node timer waits: above it, it fires at once and would kill every command. */
+const MAX_TIMER_MS = 2_147_483_647;
+
+function resolveSetupSteps(steps: readonly LaneSetupStep[], platform: NodeJS.Platform): ResolvedSetupStep[] {
   const resolved: ResolvedSetupStep[] = [];
   steps.forEach((step, index) => {
     if (!step || typeof step !== "object") return;
     const commands = platformCommandList(step, platform);
     if (commands.length === 0) return;
-    let id = `setup:${step.id?.trim() || String(index + 1)}`;
-    if (seen.has(id)) id = `${id}-${index + 1}`;
-    seen.add(id);
     const group = step.group?.trim();
     resolved.push({
-      id,
+      id: uniqueStepId(`setup:${step.id?.trim() || String(index + 1)}`, resolved),
       label: stepLabel(step, commands),
       commands,
       phase: step.phase === "background" ? "background" : "blocking",
       ...(group ? { group } : {}),
-      ...(typeof step.timeoutMs === "number" && step.timeoutMs > 0 ? { timeoutMs: step.timeoutMs } : {}),
+      ...(typeof step.timeoutMs === "number" && step.timeoutMs > 0 ? { timeoutMs: Math.min(step.timeoutMs, MAX_TIMER_MS) } : {}),
     });
   });
   return resolved;

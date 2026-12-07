@@ -123,7 +123,20 @@ function reviveChatLaunchRecord(record: ChatLaunchRecord, nowIso: string): ChatL
   const room = chatLaunchRoomVerdict(record, Date.parse(nowIso));
   record.roomMark = room?.kind === "resume" ? room.mark : null;
   delete record.awaitingRoom;
-  if (room?.kind !== "resume" && (snapshot.phase === "running" || snapshot.phase === "awaiting-client")) {
+  const openStages = snapshot.stages.filter((stage) => stage.status === "running" || stage.status === "pending");
+  if (room?.kind !== "resume" && snapshot.agentStarted && openStages.length > 0 && openStages.every((stage) => stage.id === "environment")) {
+    // The agent already worked in the lane while setup ran on (background
+    // steps, or Start now): only the setup was cut short. A failed launch
+    // would offer Retry, which reruns the whole setup under the agent's edits.
+    for (const stage of openStages) {
+      stage.status = "warning";
+      stage.endedAt = nowIso;
+      stage.error = `Setup was interrupted when ${BRAND.NAME} restarted. The agent kept working; run the lane's setup again if a build needs it.`;
+    }
+    snapshot.phase = "completed";
+    snapshot.endedAt = snapshot.endedAt ?? nowIso;
+    snapshot.updatedAt = nowIso;
+  } else if (room?.kind !== "resume" && (snapshot.phase === "running" || snapshot.phase === "awaiting-client")) {
     // The process that ran it is gone. Say so instead of spinning forever.
     const refused = room ? roomRefused(room.kind, room.mark) : null;
     const running = snapshot.stages.find((stage) => stage.status === "running");
