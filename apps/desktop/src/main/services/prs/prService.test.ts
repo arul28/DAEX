@@ -9675,6 +9675,8 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
       const moved = await service.setChatWatch({ prId: "77", sessionId: "chat-1", mode: "watch" });
       expect(moved).toMatchObject({ prId: "pr-77", status: "active" });
       expect((await service.getChatWatches({ sessionId: "chat-1" })).map((watch) => watch.prId)).toEqual(["pr-77"]);
+      // DAEX's comment from before the move is still its own under the row.
+      expect(service.chatWatchStore.adeCommentIds("pr-77").has("5501")).toBe(true);
 
       // The gh: id the first answer returned still stops it.
       const stopped = await service.setChatWatch({ prId: ghId, sessionId: "chat-1", mode: null });
