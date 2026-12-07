@@ -450,6 +450,12 @@ export function deriveAgentCard(request: PendingInputRequest): AgentCardV1 | nul
       };
     case "approval":
     case "permissions": {
+      // An MCP sign-in link from a host that sent no descriptor.
+      const mcpUrl = meta?.mcpElicitation === true ? readText(meta.url) : null;
+      if (mcpUrl) {
+        const serverName = readText(meta?.serverName) ?? asker;
+        return buildMcpElicitationAgentCard({ serverName, mode: "link", url: mcpUrl, message: request.description ?? null });
+      }
       // Parity with the controls every client drew before the descriptor:
       // Claude offers the chat-wide answer only when its ask does; Copilot
       // only when it can remember the answer (its `approve-for-session`
@@ -473,4 +479,15 @@ export function deriveAgentCard(request: PendingInputRequest): AgentCardV1 | nul
         detail: null,
       };
   }
+}
+
+/**
+ * The card a client draws for a provider-raised request: the host's
+ * descriptor, or, from a host too old to send one, the same descriptor
+ * derived here, so an old host's card still gets the shared frame. Null for
+ * DAEX's own native cards.
+ */
+export function agentCardForRequest(request: PendingInputRequest | null | undefined): AgentCardV1 | null {
+  if (!request) return null;
+  return readAgentCard(request) ?? deriveAgentCard(request);
 }

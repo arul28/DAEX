@@ -16,6 +16,7 @@ import { isImeComposing } from "../../lib/imeComposition";
 import { ProviderLogo } from "../shared/ProviderLogos";
 import { Banner } from "../ui/notice";
 import { ApprovalText } from "./ApprovalText";
+import { AGENT_CARD_LABELS } from "../../../shared/agentCard";
 import { ChatCard, ChatCardRow, ChatCardSub, ChatCardTitle } from "./chatCardPrimitives";
 import "./integrationConnectCard.css";
 import "./mcpServerCard.css";
@@ -221,7 +222,7 @@ export function CardReceipt({
     <ChatCard skin="line" data-testid={testId}>
       <ChatCardRow
         tone={state === "open" ? "running" : state === "done" ? "ok" : "idle"}
-        {...(state === "open" ? { meta: "awaiting you" } : { icon: state === "done" ? CheckCircle : Prohibit })}
+        {...(state === "open" ? { meta: AGENT_CARD_LABELS.receiptWaiting } : { icon: state === "done" ? CheckCircle : Prohibit })}
       >
         <ChatCardTitle>
           <span className="inline-flex items-center gap-1.5 align-middle">
@@ -321,6 +322,7 @@ export function AgentCardFrame({
   via,
   headline,
   brand,
+  tile,
   onDecline,
   responding,
   onKeyDown,
@@ -333,6 +335,8 @@ export function AgentCardFrame({
   via?: readonly string[];
   headline: string;
   brand?: { accent: string; inkDark: boolean; banner: CSSProperties; mark: (size: number) => ReactNode } | null;
+  /** The tile's glyph when no catalogue brand applies (an MCP plug by default). */
+  tile?: ReactNode;
   onDecline: () => void;
   responding: boolean;
   onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
@@ -358,7 +362,7 @@ export function AgentCardFrame({
           {brand ? (
             <span className="ade-acf-brand-tile" style={{ color: "#fff" }} aria-hidden>{brand.mark(17)}</span>
           ) : (
-            <span className="ade-mcpc-tile" aria-hidden><Plugs size={17} weight="duotone" /></span>
+            <span className="ade-mcpc-tile" aria-hidden>{tile ?? <Plugs size={17} weight="duotone" />}</span>
           )}
         </span>
         <span className="ade-icc-heading ade-acf-heading">

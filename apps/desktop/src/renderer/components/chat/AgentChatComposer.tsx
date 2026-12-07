@@ -91,8 +91,6 @@ import {
   type FastTier,
 } from "../../../shared/modelRegistry";
 import { codexDaybreakBlocked, codexDaybreakProgram } from "../../../shared/codexDaybreak";
-import { claudeApprovalOptionsOfferSession } from "../../../shared/claudePermissionDialog";
-import { sessionAllowButtonLabel } from "../../../shared/sessionAllowLabel";
 import {
   composerTriggerForSelection,
   composerTriggerHasConfirmedPrefix,
@@ -279,7 +277,7 @@ import { IntegrationConnectComposer } from "./IntegrationConnectCard";
 import { CloudLaneApprovalComposer } from "./CloudLaneApprovalCard";
 import { ComposioConnectComposer, ConnectionApprovalComposer } from "./ConnectionApprovalCard";
 import { AgentCardComposer, McpServerRequestComposer } from "./LazyMcpServerCard";
-import { readAgentCard } from "../../../shared/agentCard";
+import { agentCardForRequest, type AgentCardV1 } from "../../../shared/agentCard";
 import { MachineRemovalComposer } from "./MachineRemovalCard";
 import { readNativeInputCard } from "../../../shared/nativeInputCards";
 import { PasswordLoginRequestComposer, passwordLoginSelfAnswers } from "./PasswordLoginCard";
@@ -288,14 +286,12 @@ import {
   isRedirectablePendingRequest,
   pendingInputRedirectPlaceholder,
 } from "../../../shared/pendingInputAnswers";
-import { approvalDescriptionText, approvalDetailIsRedundant, approvalRequestDetail } from "./approvalRequestDetail";
-import { ApprovalText } from "./ApprovalText";
 import { formatCursorModeLabel } from "../../../shared/cursorModes";
 import { ChatProposedPlanCard } from "./ChatProposedPlanCard";
 import { ChatCommandMenu, type ChatCommandMenuItem, type ChatCommandMenuHandle, type ComposerPrSuggestion } from "./ChatCommandMenu";
 import { isMacPlatform, modifierKeyLabel } from "../../lib/platform";
 import { eventKeyCandidates, type LayoutKeyEvent } from "../../lib/keybindings";
-import { canOpenInAdeBrowser, openUrlInAdeBrowser, openLinkFromUi } from "../../lib/openExternal";
+import { openLinkFromUi } from "../../lib/openExternal";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { fixedMenuAboveAnchorStyle } from "../../lib/fixedMenuPlacement";
 import {
@@ -667,17 +663,6 @@ function ensureVoiceShimmerStyles(): void {
   document.head.appendChild(sheet);
 }
 
-function isHttpAuthorizationUrl(value: string): boolean {
-  const trimmed = value.trim();
-  if (!trimmed) return false;
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
 type PasteShortcutEvent = LayoutKeyEvent & {
   metaKey: boolean;
   ctrlKey: boolean;
@@ -892,47 +877,16 @@ export type ParallelComposerControlSlot = {
 };
 
 /**
- * The command (or path) an approval is about, under the card's prose.
- *
- * Renders nothing when the prose already spells it out — a card that says
- * "Run command: npm test" does not need "npm test" again underneath.
+ * A card with no descriptor and none to derive (a DAEX card whose own fields
+ * did not parse): the asker's words and a way out, never a dead composer.
  */
-function PendingApprovalDetail({
-  request,
-  description,
-}: {
-  request: PendingInputRequest;
-  description: string | null;
-}) {
-  const detail = approvalRequestDetail(request);
-  if (approvalDetailIsRedundant(detail, description) || !detail) return null;
-  return (
-    <div className="mb-2 overflow-hidden rounded-[var(--chat-radius-md,8px)] border border-fg/[0.07] bg-black/25">
-      <div className="border-b border-fg/[0.05] px-2 py-1 font-mono text-[length:calc(var(--chat-font-size)*8/14)] uppercase tracking-widest text-fg/35">
-        {detail.kind === "command" ? "Command" : "Path"}
-      </div>
-      <ApprovalText
-        text={detail.text}
-        label={detail.kind === "command" ? "Command" : "Path"}
-        className="max-h-24 overflow-auto break-words px-2 py-1.5 font-mono text-[length:calc(var(--chat-font-size)*11/14)] leading-relaxed text-fg/80"
-      />
-    </div>
-  );
-}
-
-/**
- * The card's prose, masked, with each character a screen would not draw named.
- */
-function PendingInputProse({ request }: { request: PendingInputRequest }) {
-  return (
-    <div className="mb-2 font-mono text-[length:calc(var(--chat-font-size)*11/14)] leading-relaxed text-fg/68">
-      <ApprovalText
-        as="div"
-        text={approvalDescriptionText(request.description ?? request.questions[0]?.question) ?? "The agent is waiting for input."}
-        className="max-h-40 overflow-auto"
-      />
-    </div>
-  );
+function fallbackAgentCard(request: PendingInputRequest): AgentCardV1 {
+  return {
+    v: 1,
+    body: { kind: "answer" },
+    headline: request.title?.trim() || pendingInputHeaderLabel(request.source, request.kind),
+    detail: null,
+  };
 }
 
 /**
@@ -3068,6 +3022,12 @@ function AgentChatComposerImpl({
     responseText?: string | null,
     answers?: Record<string, string | string[]>,
     askQuestionState?: AskQuestionDraftState,
+    /**
+     * The card this answer is for. A card passes its own id, so a second
+     * card that takes focus while the click is on its way is never the one
+     * answered; without it the focused card is.
+     */
+    targetItemId?: string,
   ) => void | Promise<boolean>;
   onImplementPlanInNewChat?: () => void;
   planHandoffResponding?: boolean;
@@ -9037,32 +8997,11 @@ function AgentChatComposerImpl({
       attachment.type === "jira_issue"
     ),
   )?.issue ?? null;
-  const isMcpElicitation = pendingInput?.providerMetadata?.mcpElicitation === true;
-  const mcpElicitationSupportsPersistence = pendingInput?.providerMetadata?.persistenceSupported === true;
-  // Claude builds its approval options per ask: an elevated ask
-  // (`defaultToNo`/`suppressAlwaysAllowRule`) arrives without the
-  // session-wide choice, and the card must not offer what the ask refuses.
-  // The option list is the contract every client reads; other providers keep
-  // their existing controls.
-  const approvalOffersSessionChoice = isMcpElicitation
-    ? mcpElicitationSupportsPersistence
-    : pendingInput?.source !== "claude"
-      || claudeApprovalOptionsOfferSession(pendingInput?.questions?.[0]?.options);
-  // What the session allow covers: this command, or this tool, for the chat.
-  const approvalSessionLabel = isMcpElicitation ? "Always allow" : sessionAllowButtonLabel(pendingInput) ?? "Accept all";
-  // An MCP sign-in link or approval draws on the agent card frame
-  // (`AgentCardComposer`); a host too old to send the descriptor keeps the
-  // generic card below.
-  const mcpAgentCard = (() => {
-    if (!isMcpElicitation || !pendingInput) return null;
-    const card = readAgentCard(pendingInput);
-    return card && (card.body.kind === "link" || card.body.kind === "approve") ? card : null;
-  })();
-  const mcpElicitationUrl = typeof pendingInput?.providerMetadata?.url === "string"
-    && isHttpAuthorizationUrl(pendingInput.providerMetadata.url)
-    && canOpenInAdeBrowser(pendingInput.providerMetadata.url)
-    ? pendingInput.providerMetadata.url
-    : null;
+  // The provider's ask on the agent card frame: the host's descriptor, or
+  // the same one derived here for a host too old to send it.
+  const pendingAgentCard = !pendingInput || pendingInput.kind === "plan_approval"
+    ? null
+    : agentCardForRequest(pendingInput) ?? fallbackAgentCard(pendingInput);
 
   // The composer renders on every keystroke (the draft is a prop). Everything
   // below reads no draft text, or only a fact about it, so each block keeps its
@@ -9944,12 +9883,14 @@ function AgentChatComposerImpl({
           <ChatProposedPlanCard
             key={pendingInput.itemId ?? pendingInput.requestId}
             source={pendingInput.source}
+            chatProvider={sessionProvider}
+            subagent={pendingInput.subagent ?? null}
             description={pendingInput.description ?? null}
             question={pendingInput.questions[0]?.question ?? null}
             disabled={approvalResponding ?? false}
-            onApprove={() => onApproval("accept")}
-            onReject={() => onApproval("decline")}
-            onCancel={() => onApproval("cancel")}
+            onApprove={() => onApproval("accept", null, undefined, undefined, pendingInput.itemId ?? pendingInput.requestId)}
+            onReject={() => onApproval("decline", null, undefined, undefined, pendingInput.itemId ?? pendingInput.requestId)}
+            onCancel={() => onApproval("cancel", null, undefined, undefined, pendingInput.itemId ?? pendingInput.requestId)}
             onImplementInNewChat={onImplementPlanInNewChat}
             planHandoffResponding={planHandoffResponding}
             planHandoffError={pendingInputError}
@@ -9963,135 +9904,22 @@ function AgentChatComposerImpl({
                     ? "cancel"
                     : null}
           />
-        ) : mcpAgentCard ? (
+        ) : pendingAgentCard ? (
+          // Every provider's tool, command and file approval, an MCP sign-in
+          // link or approval, and an ask whose fields did not parse, on the
+          // one agent card frame. An old host's card gets the descriptor
+          // derived here (`agentCardForRequest`).
           <AgentCardComposer
             key={pendingInput.itemId ?? pendingInput.requestId}
             request={pendingInput}
-            card={mcpAgentCard}
+            card={pendingAgentCard}
             chatProvider={sessionProvider}
             runtimePin={chatRuntimePin ?? null}
             responding={approvalResponding ?? false}
             error={pendingInputError ?? null}
-            onAnswer={(decision) => { void onApproval(decision); }}
+            onAnswer={(decision, answers) => { void onApproval(decision, null, answers, undefined, pendingInput.itemId ?? pendingInput.requestId); }}
           />
-        ) : (
-          <div className="px-4 py-3">
-            <div className="mb-2 flex items-center gap-2">
-              <span className="inline-flex h-6 w-6 items-center justify-center rounded-[var(--chat-radius-pill)] border border-[color:color-mix(in_srgb,var(--chat-accent)_22%,transparent)] bg-black/20">
-                <ProviderLogo family={pendingInput.source} size={12} />
-              </span>
-              <span className="font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-bold uppercase tracking-widest text-[color:color-mix(in_srgb,var(--chat-accent)_82%,white_18%)]">
-                {pendingInputHeaderLabel(pendingInput.source, pendingInput.kind)}
-              </span>
-              {pendingInput.subagent ? (
-                <span className="min-w-0 truncate font-sans text-[length:calc(var(--chat-font-size)*11/14)] font-semibold text-fg/75" data-testid="pending-input-subagent">
-                  {pendingInput.subagent.name} asks
-                </span>
-              ) : null}
-            </div>
-            {pendingInput.kind === "approval" || pendingInput.kind === "permissions" ? (
-              <>
-                <PendingInputProse request={pendingInput} />
-                {/* The card's prose can be a policy's reason ("This command
-                    requires approval"), which names no command. You cannot
-                    approve what you cannot read, so the argument itself is
-                    shown verbatim — scrollable, never truncated. */}
-                <PendingApprovalDetail
-                  request={pendingInput}
-                  description={pendingInput.description ?? pendingInput.questions[0]?.question ?? null}
-                />
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {isMcpElicitation && mcpElicitationUrl ? (
-                    <button type="button" disabled={approvalResponding} className="rounded-[var(--chat-radius-pill)] border border-sky-300/25 bg-sky-400/[0.08] px-3 py-1 font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-medium text-sky-100/80 transition-colors hover:bg-sky-400/[0.14] disabled:pointer-events-none disabled:opacity-40" onClick={() => openUrlInAdeBrowser(mcpElicitationUrl)}>Open authorization</button>
-                  ) : null}
-                  <button type="button" disabled={approvalResponding} className="rounded-[var(--chat-radius-pill)] border border-accent/30 bg-accent/12 px-3 py-1 font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-medium text-fg/80 transition-colors hover:bg-accent/20 disabled:opacity-40 disabled:pointer-events-none" onClick={() => onApproval("accept")}>{approvalResponding ? "Processing…" : isMcpElicitation ? "Allow once" : "Accept"}</button>
-                  {approvalOffersSessionChoice ? (
-                    <button type="button" disabled={approvalResponding} className="rounded-[var(--chat-radius-pill)] border border-border/20 px-3 py-1 font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-medium text-fg/50 transition-colors hover:bg-border/10 disabled:opacity-40 disabled:pointer-events-none" onClick={() => onApproval("accept_for_session")}>{approvalSessionLabel}</button>
-                  ) : null}
-                  {/* Copilot's whole-site URL approval ("Allow *.example.com for this session"). */}
-                  {(() => {
-                    const question = pendingInput.questions[0];
-                    const siteOption = question?.options?.find((option) => option.value === "approve-parent-domain");
-                    return question && siteOption ? (
-                      <button type="button" disabled={approvalResponding} className="rounded-[var(--chat-radius-pill)] border border-border/20 px-3 py-1 font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-medium text-fg/50 transition-colors hover:bg-border/10 disabled:opacity-40 disabled:pointer-events-none" onClick={() => onApproval("accept_for_session", null, { [question.id]: [siteOption.value] })}>{siteOption.label}</button>
-                    ) : null;
-                  })()}
-                  <button type="button" disabled={approvalResponding} className="rounded-[var(--chat-radius-pill)] border border-border/20 px-3 py-1 font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-medium text-fg/40 transition-colors hover:bg-border/10 disabled:opacity-40 disabled:pointer-events-none" onClick={() => onApproval("decline")}>{isMcpElicitation ? "Deny" : "Decline"}</button>
-                </div>
-                {pendingInput.subagent && approvalOffersSessionChoice ? (
-                  <div className="mt-1.5 font-sans text-[length:calc(var(--chat-font-size)*10/14)] text-fg/45">
-                    “{approvalSessionLabel}” covers the main agent and all its subagents.
-                  </div>
-                ) : null}
-                {pendingInputError ? (
-                  <Banner
-                    layout="inline"
-                    style={{ marginTop: 8 }}
-                    model={{
-                      id: "approval-submit-error",
-                      tone: "error",
-                      title: "Couldn’t send your decision",
-                      error: pendingInputError,
-                      actions: pendingInputRestoredDraft
-                        ? [{
-                            label: "Retry",
-                            disabled: approvalResponding,
-                            onClick: () => {
-                              onApproval(
-                                pendingInputRestoredDraft.decision,
-                                pendingInputRestoredDraft.responseText ?? null,
-                                pendingInputRestoredDraft.answers,
-                              );
-                            },
-                          }]
-                        : [],
-                    }}
-                  />
-                ) : null}
-              </>
-            ) : (
-              /* Escape hatch for a gate that renders no controls of its own —
-                 in practice a question kind whose questions all failed to parse
-                 (`readPendingInputQuestion` drops empty text, so a whitespace
-                 -only askUser lands here). `composerInputLocked` is already
-                 true, so without a Decline this is a dead composer with no way
-                 out: exactly the failure this redesign exists to remove. The
-                 "answer in the card above" copy is what we wanted gone, not the
-                 button. */
-              <>
-                <PendingInputProse request={pendingInput} />
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={approvalResponding}
-                    data-testid="pending-input-fallback-decline"
-                    className="rounded-[var(--chat-radius-pill)] border border-border/20 px-3 py-1 font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-medium text-fg/40 transition-colors hover:bg-border/10 disabled:opacity-40 disabled:pointer-events-none"
-                    onClick={() => onApproval("decline")}
-                  >
-                    Decline
-                  </button>
-                </div>
-                {pendingInputError ? (
-                  <Banner
-                    layout="inline"
-                    style={{ marginTop: 8 }}
-                    model={{
-                      id: "approval-fallback-submit-error",
-                      tone: "error",
-                      title: "Couldn’t send your decision",
-                      error: pendingInputError,
-                      actions: [{
-                        label: "Retry",
-                        disabled: approvalResponding,
-                        onClick: () => onApproval("decline"),
-                      }],
-                    }}
-                  />
-                ) : null}
-              </>
-            )}
-          </div>
-        )}
+        ) : null}
         </>
       ) : undefined}
       trays={
@@ -11006,6 +10834,7 @@ function AgentChatComposerImpl({
               error={pendingInputError ?? null}
               // A runtime that cannot write temporary files asks no "where" question.
               fileDeliveryAvailable={askQuestionRequest.questions.some((question) => question.id === PROJECT_SECRET_DELIVERY_QUESTION_ID)}
+              chatProvider={sessionProvider}
               onSave={(value, delivery) => { void onApproval("accept", null, projectSecretSaveAnswers(secretRequestCard, value, delivery)); }}
               onKeepExisting={() => { void onApproval("accept", null, projectSecretKeepAnswers()); }}
               onDecline={() => { void onApproval("decline"); }}
@@ -11137,6 +10966,7 @@ function AgentChatComposerImpl({
             <AskQuestionComposer
               key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
               request={askQuestionRequest}
+              chatProvider={sessionProvider}
               responding={approvalResponding ?? false}
               error={pendingInputError ?? null}
               restoredDraft={pendingInputRestoredDraft ?? null}
@@ -11156,7 +10986,7 @@ function AgentChatComposerImpl({
                 const submitted = draft;
                 const itemId = askQuestionRequest.itemId ?? askQuestionRequest.requestId;
                 clearAnswerDraft();
-                void Promise.resolve(onApproval("accept", null, answers, draftState)).then((delivered) => {
+                void Promise.resolve(onApproval("accept", null, answers, draftState, itemId ?? undefined)).then((delivered) => {
                   if (delivered !== false || !submitted) return;
                   const hasRestoredDraft = Boolean(
                     sessionId && itemId && restoredPendingInputDraft(peekClosingPendingInputs(), sessionId, itemId),
@@ -11168,7 +10998,7 @@ function AgentChatComposerImpl({
               }}
               onDecline={() => {
                 clearAnswerDraft();
-                onApproval("decline");
+                onApproval("decline", null, undefined, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId);
               }}
               answerValue={draft}
               onAnswerValueChange={writeAnswerDraft}

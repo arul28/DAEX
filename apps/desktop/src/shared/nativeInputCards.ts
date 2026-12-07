@@ -60,7 +60,8 @@ export function readNativeInputCard(
  * failed save) itself, so the chat does not show that error a second time.
  */
 export function cardShowsOwnError(card: NativeInputCard | null): boolean {
-  return card?.kind === "connect"
+  return card?.kind === "secret"
+    || card?.kind === "connect"
     || card?.kind === "mcp-server"
     || card?.kind === "machine-removal"
     || card?.kind === "login"

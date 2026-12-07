@@ -166,8 +166,8 @@ import { ChatSourceIcon } from "./ChatSourcesPanel";
 import { ClaudeLogo, CodexLogo, CursorAgentLogo } from "../terminals/ToolLogos";
 import { ModelRowLogo, ProviderLogo } from "../shared/ProviderLogos";
 import { pendingInputHeaderLabel, providerDisplayLabel, providerDisplayName } from "../../../shared/pendingInputLabels";
-import { AGENT_CARD_LABELS, readAgentCard } from "../../../shared/agentCard";
-import { CardAnswerReceiptLabel } from "./CardAnswerReceipt";
+import { AGENT_CARD_LABELS, agentCardForRequest, readAgentCard } from "../../../shared/agentCard";
+import { AgentCardReceipt } from "./CardAnswerReceipt";
 import {
   describeUserMessageStatus,
   type UserMessageStatus,
@@ -5085,6 +5085,8 @@ function renderEvent(
           <OpenQuestionReceipt
             request={pendingRequest}
             headerLabel={pendingInputHeaderLabel(requestSource || "agent", pendingRequest.kind)}
+            sessionId={options?.sessionId}
+            itemId={event.itemId}
           />
         );
       }
@@ -5094,35 +5096,37 @@ function renderEvent(
           resolution={resolvedState ?? "cancelled"}
           answers={options?.resolvedInputAnswers?.get(event.itemId)}
           headerLabel={pendingInputHeaderLabel(requestSource || "agent", pendingRequest.kind)}
+          sessionId={options?.sessionId}
+          itemId={event.itemId}
         />
       );
     }
 
+    // Every other provider card (a tool, command or file approval, an MCP
+    // link, a plan) keeps one live row: what it asked and where its answer is.
+    const receiptCard = requestAgentCard ?? (pendingRequest ? agentCardForRequest(pendingRequest) : null);
+    const receiptHeadline = receiptCard?.headline
+      ?? (isPlanApproval ? AGENT_CARD_LABELS.planHeadline : bodyText.split(/\r?\n/)[0]?.trim() || approvalWaitingLabel({ isPlanApproval, isAskUser, isPermissionRequest }));
+    const receiptVia = [pendingRequest?.subagent?.name, receiptCard?.asker?.serverName]
+      .filter((name): name is string => Boolean(name));
     return (
-      <div className={cn(GLASS_CARD_CLASS, "px-4 py-2.5")} style={SURFACE_INLINE_CARD_STYLE}>
-        <div className="flex items-center gap-2">
-          {requestSource ? (
-            <span className={cn("inline-flex h-5 w-5 items-center justify-center rounded-[var(--chat-radius-pill)] border border-[color:color-mix(in_srgb,var(--chat-accent)_22%,transparent)] bg-black/20 ade-chat-well")}>
-              <ProviderLogo family={requestSource} size={11} />
-            </span>
-          ) : null}
-          <CardAnswerReceiptLabel
-            sessionId={options?.sessionId}
-            itemId={event.itemId}
-            agentName={providerDisplayName(requestSource || "agent")}
-            resolution={isResolved ? resolvedState ?? "cancelled" : null}
-            resolved={isResolved}
-            resolvedLabel={resolvedLabel}
-            waitingLabel={requestAgentCard && !isPlanApproval ? AGENT_CARD_LABELS.receiptWaiting : approvalWaitingLabel({ isPlanApproval, isAskUser, isPermissionRequest })}
-            headline={requestAgentCard && !isPlanApproval ? requestAgentCard.headline : null}
-          />
-        </div>
+      <AgentCardReceipt
+        sessionId={options?.sessionId}
+        itemId={event.itemId}
+        family={requestSource || "agent"}
+        agentName={providerDisplayName(requestSource || "agent")}
+        headline={receiptHeadline}
+        via={receiptVia}
+        resolution={isResolved ? resolvedState ?? "cancelled" : null}
+        resolved={isResolved}
+        resolvedLabel={resolvedLabel}
+      >
         {isPlanApproval && bodyText.trim().length > 0 ? (
-          <div className="mt-2 rounded-lg border border-fg/[0.06] bg-black/15 px-3 py-2 ade-chat-well">
+          <div className="mb-1 ml-6 mt-1 max-h-[320px] overflow-auto rounded-lg border border-fg/[0.06] bg-black/15 px-3 py-2 ade-chat-well">
             <MarkdownBlock markdown={bodyText} onOpenWorkspacePath={options?.onOpenWorkspacePath} />
           </div>
         ) : null}
-      </div>
+      </AgentCardReceipt>
     );
   }
 

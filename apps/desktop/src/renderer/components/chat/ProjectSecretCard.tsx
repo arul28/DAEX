@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { flushSync } from "react-dom";
-import { Check, Copy, Eye, EyeSlash, FileLock, LockKey, Prohibit, Sparkle, X } from "@phosphor-icons/react";
+import { Check, Copy, Eye, EyeSlash, FileLock, LockKey, Prohibit, Sparkle, SpinnerGap, X } from "@phosphor-icons/react";
 import type { OpenProjectBinding, PendingInputRequest } from "../../../shared/types";
 import { requireChatPin } from "./chatMachinePin";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
@@ -18,9 +18,11 @@ import {
   type ProjectSecretRequestCard,
 } from "../../../shared/projectSecretRequest";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
-import { pendingInputHeaderLabel } from "../../../shared/pendingInputLabels";
+import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
+import { AGENT_CARD_LABELS } from "../../../shared/agentCard";
+import { integrationThemeVars } from "../settings/integrations/integrationBrand";
+import { CardError, CardHeading } from "./composerCardParts";
 import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
-import { ProviderLogo } from "../shared/ProviderLogos";
 import { Dialog } from "../ui/dialog";
 import { cn } from "../ui/cn";
 import { Banner } from "../ui/notice";
@@ -48,16 +50,11 @@ import { personErrorText } from "../../lib/format";
  * state until Save.
  */
 
+/** The secret card's accent (the frame's `--ig-accent`). */
+const SECRETS_ACCENT = "#a78bfa";
 const ACCENT_TEXT = "text-[color:color-mix(in_srgb,var(--chat-accent)_78%,white_22%)]";
 const HAIRLINE = "border-[color:color-mix(in_srgb,white_6.5%,transparent)]";
 const ICON_BUTTON = "inline-flex h-6 w-6 flex-none items-center justify-center rounded-md text-fg/40 transition-colors hover:bg-fg/[0.05] hover:text-fg/72 disabled:opacity-40";
-const ROW_BUTTON = "inline-flex h-8 flex-none items-center justify-center rounded-lg px-3 text-[length:calc(var(--chat-font-size)*12/14)] font-medium transition-colors disabled:pointer-events-none";
-const QUIET_BUTTON = cn(ROW_BUTTON, "text-fg/55 hover:bg-fg/[0.05] hover:text-fg/80 disabled:opacity-40");
-const PRIMARY_BUTTON = cn(
-  ROW_BUTTON,
-  "bg-[color:color-mix(in_srgb,var(--chat-accent)_92%,black_8%)] text-black hover:bg-[color:var(--chat-accent)]",
-  "disabled:bg-fg/[0.055] disabled:text-fg/26",
-);
 
 /**
  * The value field: one row with the password input and its tools (generate,
@@ -252,6 +249,7 @@ export function ProjectSecretRequestComposer({
   onKeepExisting,
   onDecline,
   fileDeliveryAvailable = true,
+  chatProvider,
 }: {
   request: PendingInputRequest;
   card: ProjectSecretRequestCard;
@@ -263,6 +261,8 @@ export function ProjectSecretRequestComposer({
   onDecline: () => void;
   /** This chat's runtime can write temporary files (it says so by asking where). */
   fileDeliveryAvailable?: boolean;
+  /** The chat's provider: the asker's logo when the card's source is DAEX's own tools. */
+  chatProvider?: string | null;
 }) {
   const [value, setValue] = useState("");
   const [chosenDelivery, setDelivery] = useState<ProjectSecretDelivery>(card.delivery);
@@ -318,12 +318,17 @@ export function ProjectSecretRequestComposer({
     }
   };
 
-  const label = pendingInputHeaderLabel(request.source, request.kind, { blocking: request.blocking });
+  const askerFamily = cardAskerFamily(request.source, chatProvider);
+  const asker = providerDisplayName(askerFamily);
+  const keepLabel = responding ? "Sending…" : "Keep existing";
 
+  // The card frame DAEX's own cards share (`composerCardParts.tsx`): who
+  // asks and for what in the banner, then the reason, one row with the field
+  // and its buttons, the error, and where the value goes.
   return (
     <div
       role="group"
-      aria-label={`${label}: secret ${card.name}`}
+      aria-label={`${asker} asks for the secret ${card.name}`}
       data-testid="project-secret-request-composer"
       onKeyDown={onKeyDown}
       tabIndex={-1}
@@ -332,135 +337,120 @@ export function ProjectSecretRequestComposer({
         if (!target || target.closest("button, a, input, textarea, select")) return;
         event.currentTarget.focus({ preventScroll: true });
       }}
-      className="border-t-[1.5px] border-[color:color-mix(in_srgb,var(--chat-accent)_30%,transparent)] px-3.5 pb-2 pt-2.5 outline-none"
+      className="ade-icc outline-none"
+      style={integrationThemeVars(SECRETS_ACCENT)}
     >
-      <div className="flex min-w-0 items-center gap-2">
-        <span className="inline-flex h-[17px] w-[17px] flex-none items-center justify-center rounded-full bg-[color:color-mix(in_srgb,var(--chat-accent)_16%,transparent)]">
-          <ProviderLogo family={request.source} size={10} />
+      <div className="ade-icc-banner">
+        <span className="ade-icc-logo" aria-hidden><LockKey size={20} weight="duotone" /></span>
+        <span data-testid="project-secret-name" title={card.name} className="min-w-0">
+          <CardHeading askerFamily={askerFamily} asker={asker} verb="asks for the secret" title={card.name} mono />
         </span>
-        <span className={cn("flex-none font-mono text-[length:calc(var(--chat-font-size)*10/14)] font-bold uppercase tracking-[0.15em]", ACCENT_TEXT)}>
-          Secret needed
-        </span>
-        <span
-          data-testid="project-secret-name"
-          title={card.name}
-          className="min-w-0 truncate font-mono text-[length:calc(var(--chat-font-size)*12.5/14)] font-semibold text-fg/90"
-        >
-          {card.name}
-        </span>
-        <span className="flex-1" />
-        {fileDeliveryAvailable ? (
-          <DeliveryChoice value={delivery} onChange={setDelivery} disabled={responding} suggested={card.delivery} />
-        ) : null}
-        <button
-          type="button"
-          disabled={responding}
-          title="Decline (Esc)"
-          aria-label="Decline"
-          data-testid="project-secret-decline"
-          onClick={onDecline}
-          className="flex-none rounded px-1 py-0.5 text-fg/26 transition-colors hover:bg-fg/[0.05] hover:text-fg/62 disabled:pointer-events-none disabled:opacity-40"
-        >
-          <X size={13} weight="bold" />
-        </button>
-      </div>
-      {card.reason ? (
-        <div className="pt-1.5 text-[length:calc(var(--chat-font-size)*12.5/14)] leading-[1.5] text-fg/65">
-          {card.reason}
-        </div>
-      ) : null}
-
-      <div className="flex items-center gap-1.5 pt-2.5">
-        {replacing ? (
-          <div className="min-w-0 flex-1">
-            <SecretValueField
-              value={value}
-              onChange={setValue}
-              onSubmit={save}
-              disabled={responding}
-              suggestGenerate={card.generate}
-              inputRef={inputRef}
-              tools={(mask) => (
-                <SavedValueKeyButton
-                  pin={pin}
-                  mode="secret"
-                  disabled={responding}
-                  fieldRef={inputRef}
-                  ensureMasked={mask}
-                  onPick={answerWithSaved}
-                  className={ICON_BUTTON}
-                  testIdPrefix="project-secret"
-                />
-              )}
-            />
-          </div>
-        ) : (
-          <div
-            data-testid="project-secret-exists"
-            className="min-w-0 flex-1 truncate text-[length:calc(var(--chat-font-size)*12/14)] text-fg/62"
+        <span className="ade-icc-banner-tools">
+          {fileDeliveryAvailable ? (
+            <DeliveryChoice value={delivery} onChange={setDelivery} disabled={responding} suggested={card.delivery} />
+          ) : null}
+          <button
+            type="button"
+            className="ade-icc-close"
+            disabled={responding}
+            title="Not now (Esc)"
+            aria-label="Not now"
+            data-testid="project-secret-decline"
+            onClick={onDecline}
           >
-            {card.name} already has a value in this project.
-          </div>
-        )}
-        {card.exists && !replacing ? (
-          <>
-            <button
-              type="button"
-              disabled={responding}
-              data-testid="project-secret-replace"
-              onClick={() => {
-                setReplacing(true);
-                requestAnimationFrame(() => inputRef.current?.focus());
-              }}
-              className={QUIET_BUTTON}
+            <X size={13} weight="bold" />
+          </button>
+        </span>
+      </div>
+
+      <div className="ade-icc-body">
+        {card.reason ? <p className="ade-icc-reason">{card.reason}</p> : null}
+        <div className="ade-icc-row">
+          {replacing ? (
+            <div className="min-w-0 flex-1">
+              <SecretValueField
+                value={value}
+                onChange={setValue}
+                onSubmit={save}
+                disabled={responding}
+                suggestGenerate={card.generate}
+                inputRef={inputRef}
+                tools={(mask) => (
+                  <SavedValueKeyButton
+                    pin={pin}
+                    mode="secret"
+                    disabled={responding}
+                    fieldRef={inputRef}
+                    ensureMasked={mask}
+                    onPick={answerWithSaved}
+                    className={ICON_BUTTON}
+                    testIdPrefix="project-secret"
+                  />
+                )}
+              />
+            </div>
+          ) : (
+            <div
+              data-testid="project-secret-exists"
+              className="min-w-0 flex-1 truncate text-[length:calc(var(--chat-font-size)*12/14)] text-fg/62"
             >
-              Replace
-            </button>
-            <button
-              type="button"
-              disabled={responding}
-              data-testid="project-secret-keep"
-              onClick={onKeepExisting}
-              className={PRIMARY_BUTTON}
-            >
-              {responding ? "Sending…" : "Keep existing"}
-            </button>
-          </>
-        ) : (
-          <>
-            {card.exists && delivery !== "file" ? (
+              {card.name} already has a value in this project.
+            </div>
+          )}
+          {card.exists && !replacing ? (
+            <>
+              <button
+                type="button"
+                disabled={responding}
+                data-testid="project-secret-replace"
+                onClick={() => {
+                  setReplacing(true);
+                  requestAnimationFrame(() => inputRef.current?.focus());
+                }}
+                className="ade-icc-link ade-icc-link-dim"
+              >
+                Replace
+              </button>
               <button
                 type="button"
                 disabled={responding}
                 data-testid="project-secret-keep"
                 onClick={onKeepExisting}
-                className={QUIET_BUTTON}
+                className="ade-icc-primary"
               >
-                Keep existing
+                {responding ? <SpinnerGap size={12} weight="bold" className="motion-safe:animate-spin" /> : null}
+                {keepLabel}
               </button>
-            ) : null}
-            <button
-              type="button"
-              disabled={!canSave}
-              data-testid="project-secret-save"
-              onClick={save}
-              className={PRIMARY_BUTTON}
-            >
-              {saveLabel(responding, delivery, card.exists)}
-            </button>
-          </>
-        )}
-      </div>
-      {error ? (
-        <div
-          role="alert"
-          data-testid="project-secret-error"
-          className="pt-2 text-[length:calc(var(--chat-font-size)*11.5/14)] leading-[1.45] text-rose-300/85"
-        >
-          {error}
+            </>
+          ) : (
+            <>
+              {card.exists && delivery !== "file" ? (
+                <button
+                  type="button"
+                  disabled={responding}
+                  data-testid="project-secret-keep"
+                  onClick={onKeepExisting}
+                  className="ade-icc-link ade-icc-link-dim"
+                >
+                  Keep existing
+                </button>
+              ) : null}
+              <button
+                type="button"
+                disabled={!canSave}
+                data-testid="project-secret-save"
+                onClick={save}
+                className="ade-icc-primary"
+              >
+                {responding ? <SpinnerGap size={12} weight="bold" className="motion-safe:animate-spin" /> : <LockKey size={12} weight="bold" />}
+                {saveLabel(responding, delivery, card.exists)}
+              </button>
+            </>
+          )}
         </div>
-      ) : null}
-      <WhereItGoes className="pt-2" delivery={delivery} />
+        {error ? <CardError id="project-secret-error" message={error} /> : null}
+        <WhereItGoes delivery={delivery} />
+      </div>
     </div>
   );
 }
@@ -499,7 +489,7 @@ export function ProjectSecretRequestReceipt({
   if (resolution === null) {
     return (
       <ChatCard skin="line" data-testid="project-secret-receipt-open">
-        <ChatCardRow tone="running" icon={LockKey} meta="awaiting you">
+        <ChatCardRow tone="running" icon={LockKey} meta={AGENT_CARD_LABELS.receiptWaiting}>
           <ChatCardTitle>
             <span className="font-normal text-fg/55">Secret needed · </span>
             <span className="font-mono">{card.name}</span>

@@ -37,7 +37,7 @@ const AgentCardComposerInner = lazy(() =>
 );
 type AgentCardComposerProps = React.ComponentPropsWithoutRef<typeof AgentCardComposerType>;
 
-/** The MCP sign-in and approval card (`AgentCardComposer`); it reads the MCP catalogue for the server's brand. */
+/** The agent card (`AgentCardComposer`): approvals, MCP sign-in links, and asks with no fields; it reads the MCP catalogue for a server's brand. */
 export function AgentCardComposer(props: AgentCardComposerProps) {
   return (
     <Suspense fallback={null}>

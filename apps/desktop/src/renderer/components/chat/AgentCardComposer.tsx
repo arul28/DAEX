@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { ChatCircleDots, ShieldCheck } from "@phosphor-icons/react";
 import type { AgentChatApprovalDecision, OpenProjectBinding, PendingInputRequest } from "../../../shared/types";
 import { AGENT_CARD_LABELS, type AgentCardV1 } from "../../../shared/agentCard";
 import { mcpCatalogueEntry } from "../../../shared/mcpCatalogue";
@@ -7,6 +8,7 @@ import { redactCommandLine } from "../../../shared/secretRedaction";
 import { openUrlInAdeBrowser } from "../../lib/openExternal";
 import { mcpCatalogueBrand } from "../settings/mcp/mcpCatalogueBrand";
 import { ApprovalText } from "./ApprovalText";
+import { approvalDescriptionText, approvalDetailIsRedundant, approvalRequestDetail } from "./approvalRequestDetail";
 import {
   AgentCardFrame,
   CardActionRow,
@@ -16,10 +18,14 @@ import {
   type CardAction,
 } from "./composerCardParts";
 
+/** Copilot's whole-site URL approval ("Allow *.example.com for this session"). */
+const COPILOT_SITE_OPTION_VALUE = "approve-parent-domain";
+
 /**
  * An agent's ask in the composer's place, drawn from its agentCard
- * descriptor (`shared/agentCard.ts`): an MCP server's sign-in link or an MCP
- * approval. The frame says who asks; the body names what the answer does.
+ * descriptor (`shared/agentCard.ts`): an MCP server's sign-in link, a tool,
+ * command or file approval from any provider, or an ask with no fields left
+ * to answer. The frame says who asks; the body names what the answer does.
  *
  * A click changes the card at once: the clicked button shows its spinner and
  * in-progress words and the others disable (`CardActionRow`). Most answers
@@ -42,7 +48,8 @@ export function AgentCardComposer({
   runtimePin?: OpenProjectBinding | null;
   responding: boolean;
   error: string | null;
-  onAnswer: (decision: AgentChatApprovalDecision) => void;
+  /** `answers` carries a provider option the card picked (Copilot's whole-site allow). */
+  onAnswer: (decision: AgentChatApprovalDecision, answers?: Record<string, string[]>) => void;
 }) {
   const itemId = request.itemId ?? request.requestId;
   const [clicked, setClicked] = useState<string | null>(null);
@@ -59,10 +66,10 @@ export function AgentCardComposer({
   }, [error]);
 
   const busyId = opening ? "open" : clicked;
-  const answer = useCallback((id: string, decision: AgentChatApprovalDecision) => {
+  const answer = useCallback((id: string, decision: AgentChatApprovalDecision, answers?: Record<string, string[]>) => {
     if (busyId) return;
     setClicked(id);
-    onAnswer(decision);
+    onAnswer(decision, answers);
   }, [busyId, onAnswer]);
   const decline = useCallback(() => answer("decline", "decline"), [answer]);
 
@@ -116,8 +123,20 @@ export function AgentCardComposer({
     );
   } else if (card.body.kind === "approve") {
     const approve = card.body;
+    const question = request.questions[0];
+    const siteOption = question?.options?.find((option) => option.value === COPILOT_SITE_OPTION_VALUE) ?? null;
     const actions: CardAction[] = [
       { id: "decline", label: AGENT_CARD_LABELS.deny, busyLabel: AGENT_CARD_LABELS.sending, tone: "quiet", onClick: decline, testId: "agent-card-deny" },
+      ...(question && siteOption
+        ? [{
+            id: "site",
+            label: siteOption.label,
+            busyLabel: AGENT_CARD_LABELS.sending,
+            tone: "secondary" as const,
+            onClick: () => answer("site", "accept_for_session", { [question.id]: [siteOption.value] }),
+            testId: "agent-card-allow-site",
+          }]
+        : []),
       ...(approve.allowForChat
         ? [{
             id: "accept_for_session",
@@ -132,19 +151,28 @@ export function AgentCardComposer({
     ];
     body = (
       <>
-        {approve.subject?.verbatim ? (
-          // Masked, with each character a screen would not draw named, as
-          // every approval shows what it runs.
-          <div data-testid="agent-card-subject">
-            <ApprovalText text={redactCommandLine(approve.subject.verbatim)} className="ade-acf-subject" />
-          </div>
-        ) : null}
+        <ApproveSubject request={request} card={card} />
         <CardActionRow actions={actions} busyId={busyId} />
         {request.subagent && approve.allowForChat ? (
           <p className="ade-icc-reason ade-acf-note">
             {approve.allowForChat.label} covers this whole chat: the main agent and all its subagents.
           </p>
         ) : null}
+      </>
+    );
+  } else {
+    // An ask with no fields left to answer (its questions did not parse):
+    // the agent's words, and a way out, so the composer is never dead.
+    const prose = approvalDescriptionText(request.description ?? request.questions[0]?.question);
+    body = (
+      <>
+        {prose && prose !== card.headline ? (
+          <ApprovalText as="div" text={prose} className="ade-acf-detail" />
+        ) : null}
+        <CardActionRow
+          actions={[{ id: "decline", label: AGENT_CARD_LABELS.notNow, busyLabel: AGENT_CARD_LABELS.sending, tone: "primary", onClick: decline, testId: "agent-card-not-now", autoFocus: true }]}
+          busyId={busyId}
+        />
       </>
     );
   }
@@ -156,12 +184,13 @@ export function AgentCardComposer({
       via={via}
       headline={card.headline}
       brand={brand}
+      tile={card.body.kind === "approve" ? <ShieldCheck size={17} weight="duotone" /> : card.body.kind === "answer" ? <ChatCircleDots size={17} weight="duotone" /> : undefined}
       onDecline={decline}
       responding={busyId != null || responding}
       onKeyDown={onKeyDown}
       testId={`agent-card-${card.body.kind}`}
     >
-      {card.detail ? (
+      {card.detail && card.body.kind !== "approve" ? (
         <div className="ade-acf-detail" data-testid="agent-card-detail">
           <ApprovalText as="div" text={redactCommandLine(card.detail)} />
         </div>
@@ -169,5 +198,41 @@ export function AgentCardComposer({
       {body}
       {error ? <CardError id="agent-card-error" message={error} /> : null}
     </AgentCardFrame>
+  );
+}
+
+/**
+ * What an approval is about, as it will run: the provider's words, then the
+ * exact command or path, masked, with every character a screen would not
+ * draw named (`ApprovalText`). Long text scrolls in place; nothing is cut
+ * silently. The prose is skipped when it only repeats the headline, and the
+ * subject when the prose already spells it out.
+ */
+function ApproveSubject({ request, card }: { request: PendingInputRequest; card: AgentCardV1 }) {
+  const subject = card.body.kind === "approve" ? card.body.subject : null;
+  const rawProse = request.description ?? request.questions[0]?.question ?? null;
+  const prose = approvalDescriptionText(card.detail ?? rawProse);
+  const showProse = Boolean(prose && prose.trim() !== card.headline.trim());
+  // The request's own arguments first: they keep every character as sent
+  // (the descriptor's copy is trimmed); the descriptor covers a provider
+  // that put the subject elsewhere.
+  const detail = approvalRequestDetail(request)
+    ?? (subject?.verbatim ? { text: redactCommandLine(subject.verbatim), kind: "command" as const } : null);
+  const showDetail = detail != null && !approvalDetailIsRedundant(detail, showProse ? rawProse : card.headline);
+  return (
+    <>
+      {showProse && prose ? (
+        <ApprovalText as="div" text={prose} className="ade-acf-detail" />
+      ) : null}
+      {showDetail && detail ? (
+        <div data-testid="agent-card-subject">
+          <ApprovalText
+            text={detail.text}
+            label={detail.kind === "command" ? "Command" : "Path"}
+            className="ade-acf-subject"
+          />
+        </div>
+      ) : null}
+    </>
   );
 }
