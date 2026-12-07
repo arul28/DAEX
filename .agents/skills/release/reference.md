@@ -49,9 +49,11 @@ without burning a notarization, TestFlight upload, or build number.
   desktop changed; release iOS without desktop when only iOS changed.
 - **Desktop version bumps the patch segment only** unless the user explicitly
   asks otherwise: `v1.2.14 -> v1.2.15`.
-- **iOS marketing version does not change** unless the user explicitly asks.
-  Only bump the TestFlight build number by one, using App Store Connect as the
-  source of truth.
+- **Each stable that ships iOS takes the next iPhone marketing version**
+  (the patch above the newest version on App Store Connect), with no owner
+  sign-off: Apple closes an approved version to new builds. The build number
+  is App Store Connect's next one. One build goes to every TestFlight group
+  and to App Store review (SKILL.md, step 3).
 - **Do not omit App Clip in normal releases.** The v1.1.10 build 16 omission was
   an emergency unblock. Normal mobile releases must include the app, widgets,
   and App Clip after signing is fixed.
@@ -429,8 +431,10 @@ v1.2.14 -> v1.2.15
 
 If iOS is in scope:
 
-1. Read the current marketing version from the Xcode project or latest ASC
-   pre-release version. Do not change it.
+1. The marketing version is the patch above the newest DAEX version on App
+   Store Connect (`asc versions list --app 6762759870 --platform IOS --limit 1`).
+   If that version is still waiting for review or in review, keep it and do
+   not submit (SKILL.md, step 1).
 2. Ask ASC for the next build number:
 
    ```bash
@@ -916,7 +920,8 @@ asc testflight groups list --app 6762759870 --paginate
 
 Normal build rule:
 
-- Use current `MARKETING_VERSION`.
+- Use the next marketing version (Phase 2); the script passes it to every
+  target, so the Xcode project's value does not matter for this build.
 - Use ASC next build number.
 - Include app, widgets, and App Clip.
 - Do not omit App Clip unless the user explicitly accepts an emergency build.

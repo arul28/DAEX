@@ -23,7 +23,22 @@ next_desktop="$(echo "${DESKTOP_LAST_TAG#v}" | awk -F. '{printf "v%d.%d.%d", $1,
 
 # iOS: files changed since the newest ios-v*-build* tag.
 IOS_LAST_TAG="$(git tag --list 'ios-v*-build*' --sort=-creatordate | head -n 1)"
-ios_changes="$(git diff --name-only "$IOS_LAST_TAG..origin/main" -- apps/ios | wc -l | tr -d ' ')"
+# A change to the Xcode project that only sets MARKETING_VERSION is the
+# version bump each stable makes after its build: bookkeeping, not a change
+# to ship, so it does not count.
+ios_files="$(git diff --name-only "$IOS_LAST_TAG..origin/main" -- apps/ios)"
+PBXPROJ=apps/ios/ADE.xcodeproj/project.pbxproj
+# Capture the whole diff first: under pipefail, an early `grep -q` exit can
+# SIGPIPE the writer, and the negated pipeline would read that as "version
+# only". An empty or failed diff keeps the project counted.
+if grep -qxF "$PBXPROJ" <<< "$ios_files"; then
+  pbx_lines="$(git diff -U0 "$IOS_LAST_TAG..origin/main" -- "$PBXPROJ" \
+    | grep -E '^[-+]' | grep -vE '^(\+\+\+|---) ')"
+  if [ -n "$pbx_lines" ] && ! grep -qv 'MARKETING_VERSION = ' <<< "$pbx_lines"; then
+    ios_files="$(grep -vxF "$PBXPROJ" <<< "$ios_files")"
+  fi
+fi
+ios_changes="$(grep -c . <<< "$ios_files")"
 
 echo "desktop: changed_files=$desktop_changes since=$DESKTOP_LAST_TAG next=$next_desktop"
 echo "ios:     changed_files=$ios_changes since=$IOS_LAST_TAG"
