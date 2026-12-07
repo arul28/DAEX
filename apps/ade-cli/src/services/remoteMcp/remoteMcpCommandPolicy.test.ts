@@ -160,6 +160,8 @@ describe("checkRemoteAdeCommand", () => {
     ["write", ["chat", "launch-status", "l1", "--machine", "cloud"], ["chat", "launch-status", "l1", "--machine", "cloud"]],
     ["write", ["action", "run", "lane.create", "--arg", "name=x"], ["action", "run", "lane.create", "--arg", "name=x"]],
     ["read", ["scouts", "list", "--json"], ["scouts", "list", "--json"]],
+    ["read", ["lanes", "setup", "status", "--lane", "l", "--text"], ["lanes", "setup", "status", "--lane", "l", "--text"]],
+    ["read", ["lanes", "setup", "wait", "--lane", "l", "--timeout", "5m"], ["lanes", "setup", "wait", "--lane", "l", "--timeout", "5m"]],
     ["write", ["scouts", "ask", "Research", "--text=hi", "--wait", "--json"], ["scouts", "ask", "Research", "--text=hi", "--wait", "--json"]],
   ] as const)("%s access runs %j", (scope, input, expected) => {
     const verdict = checkRemoteAdeCommand([...input], scope);

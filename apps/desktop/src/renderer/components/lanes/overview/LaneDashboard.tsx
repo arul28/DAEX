@@ -9,6 +9,7 @@ import type { LaneAgent } from "../laneAgents";
 import { lanePrTagRoutePath } from "../lanePageModel";
 import { laneCompareBase, type LaneRebaseLine } from "../laneRebaseNeeds";
 import { LaneBuildOutputNotice } from "./LaneBuildOutputNotice";
+import { LaneBackgroundSetupNotice } from "../LaneBackgroundSetupPill";
 import { LaneCatchUpFailureBanner } from "../LaneCatchUpMenu";
 import { LaneChangesSection } from "./LaneChangesSection";
 import { LaneChatsSection } from "./LaneChatsSection";
@@ -346,6 +347,7 @@ function LaneDashboardOnMachine({
             statusStale={!machine && boundLaneStatusStale}
           />
           <LaneBuildOutputNotice laneId={laneId} pin={pin} active={active} />
+          {active ? <LaneBackgroundSetupNotice laneId={laneId} /> : null}
           <LaneCatchUpFailureBanner laneId={lane.id} pin={pin} />
         </div>
 

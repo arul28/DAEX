@@ -7,6 +7,8 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildCliPlan,
+  LANE_SETUP_EXIT,
+  laneSetupVerdict,
   detectAccountLoginMode,
   formatDiagnosticError,
   formatOutput,
@@ -2800,3 +2802,50 @@ describe("--custom-provider and --credential thread a harness brain into chat la
 
 });
 
+
+describe("daex lanes setup status|wait", () => {
+  const step = (id: string, status: string, extra: Record<string, unknown> = {}) => ({ id, label: id, kind: "setup-script", status, ...extra });
+
+  it("exit codes stay what agents script against", () => {
+    expect(LANE_SETUP_EXIT).toEqual({ done: 0, failed: 1, unknown: 3, timedOut: 124 });
+  });
+
+  it("reads done, failed, running and unknown from a run, for the whole run, the blocking part or one step", () => {
+    const backgroundRunning = {
+      overallStatus: "running",
+      blockingDoneAt: "2026-12-06T10:00:00.000Z",
+      steps: [step("dependencies", "completed"), step("setup:a", "running", { phase: "background" }), step("setup:b", "pending", { phase: "background" })],
+    };
+    expect(laneSetupVerdict(backgroundRunning).state).toBe("running");
+    expect(laneSetupVerdict(backgroundRunning, { blockingOnly: true }).state).toBe("done");
+    expect(laneSetupVerdict(backgroundRunning, { stepId: "dependencies" }).state).toBe("done");
+    expect(laneSetupVerdict(backgroundRunning, { stepId: "a" }).state).toBe("running");
+
+    const failed = { ...backgroundRunning, overallStatus: "failed", steps: [step("dependencies", "completed"), step("setup:a", "failed", { phase: "background", error: "npm ERR!" })] };
+    const verdict = laneSetupVerdict(failed);
+    expect(verdict.state).toBe("failed");
+    expect(verdict.failedStep).toMatchObject({ id: "setup:a", error: "npm ERR!" });
+    expect(laneSetupVerdict(failed, { blockingOnly: true }).state).toBe("done");
+
+    expect(laneSetupVerdict({ overallStatus: "completed", steps: [] }).state).toBe("done");
+    expect(laneSetupVerdict(null).state).toBe("unknown");
+    expect(laneSetupVerdict({ overallStatus: "completed", steps: [step("x", "completed")] }, { stepId: "missing" }).state).toBe("unknown");
+    // A run that failed before reaching the step never will: wait --step ends (exit 1), not at its timeout.
+    const stoppedEarly = { overallStatus: "failed", steps: [step("setup:a", "failed", { error: "boom" }), step("setup:b", "pending")] };
+    expect(laneSetupVerdict(stoppedEarly, { stepId: "b" })).toMatchObject({ state: "failed", failedStep: { id: "setup:a" } });
+  });
+
+  it("defaults --lane to the shell's lane (DAEX_LANE_ID is folded into ADE_LANE_ID at start) and parses --timeout durations", () => {
+    const saved = process.env.ADE_LANE_ID;
+    try {
+      process.env.ADE_LANE_ID = "lane-env";
+      expect(buildCliPlan(["lanes", "setup", "wait", "--timeout", "2m", "--blocking-only"])).toMatchObject({
+        kind: "lane-setup", action: "wait", laneId: "lane-env", timeoutMs: 120_000, blockingOnly: true, stepId: null,
+      });
+      expect(buildCliPlan(["lanes", "setup", "status"])).toMatchObject({ kind: "lane-setup", action: "status", laneId: "lane-env" });
+      expect(buildCliPlan(["lanes", "setup", "wait", "--lane", "lane-flag", "--step", "deps"])).toMatchObject({ laneId: "lane-flag", stepId: "deps" });
+    } finally {
+      if (saved === undefined) delete process.env.ADE_LANE_ID; else process.env.ADE_LANE_ID = saved;
+    }
+  });
+});

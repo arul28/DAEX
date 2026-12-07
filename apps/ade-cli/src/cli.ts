@@ -167,6 +167,7 @@ import {
 import { redactDiagnosticText } from "./services/diagnostics/diagnosticReport";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { CLOUD_LAUNCH_IN_USE_CANCEL_NOTE } from "../../desktop/src/shared/chatLaunch";
+import { blockingSetupDone } from "../../desktop/src/shared/laneSetupBackground";
 export { readInstalledDesktopVersion };
 import {
   MAX_STATUS_NOTE_CHARACTERS,
@@ -1522,6 +1523,15 @@ export type CliPlan =
       wait: boolean;
       timeoutMs: number;
       pollIntervalMs: number;
+    }
+  | {
+      /** `daex lanes setup status|wait`: a lane's template setup, background steps included. */
+      kind: "lane-setup";
+      action: "status" | "wait";
+      laneId: string;
+      timeoutMs: number;
+      stepId: string | null;
+      blockingOnly: boolean;
     }
   | {
       kind: "chat-recover";
@@ -2903,6 +2913,10 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex lanes templates default [<id>] [--clear]  Read or change the default lane template
     $ daex lanes templates apply <id> --lane <lane>  Apply a template to an existing lane
     $ daex lanes templates delete <id>               Delete a lane template
+    $ daex lanes setup status [--lane <lane>] --text  A lane's template setup, background steps included
+    $ daex lanes setup wait [--lane <lane>] [--timeout 15m] [--step <id>] [--blocking-only]
+                                                    Wait for setup (exit 0 done/no setup, 1 failed, 124 timeout, 3 unknown);
+                                                    --lane defaults to DAEX_LANE_ID / ADE_LANE_ID
     $ daex lanes deps [--refresh] --text             Check lockfiles and installed dependencies in the main
                                                     checkout (not a lane's worktree)
     $ daex lanes templates list --machine "<name>" --text
@@ -8111,6 +8125,148 @@ function watchLaneSetupProgress(
   };
 }
 
+const LANE_SETUP_WAIT_DEFAULT_TIMEOUT_MS = 15 * 60_000;
+const LANE_SETUP_WAIT_POLL_MS = 1_500;
+
+/** `daex lanes setup wait` exit codes. */
+export const LANE_SETUP_EXIT = { done: 0, failed: 1, unknown: 3, timedOut: 124 } as const;
+
+type LaneSetupVerdict = { state: "done" | "failed" | "running" | "unknown"; failedStep: JsonObject | null };
+
+/**
+ * What a wait reads from a lane's setup progress: done, failed, still running,
+ * or unknown (no progress at all). `stepId` narrows it to one step,
+ * `blockingOnly` to the blocking steps (the agent may start once they ran).
+ */
+export function laneSetupVerdict(
+  progress: unknown,
+  options: { stepId?: string | null; blockingOnly?: boolean } = {},
+): LaneSetupVerdict {
+  if (!isRecord(progress) || !Array.isArray(progress.steps)) return { state: "unknown", failedStep: null };
+  const steps = progress.steps.filter(isRecord);
+  const stepId = options.stepId?.trim() || null;
+  if (stepId) {
+    const wanted = steps.find((step) => {
+      const id = asString(step.id);
+      return id === stepId || id === `setup:${stepId}` || asString(step.label) === stepId;
+    });
+    if (!wanted) {
+      // Not in this run: once the run ended, the step will never come.
+      const overall = asString(progress.overallStatus);
+      return overall === "completed" || overall === "failed" ? { state: "unknown", failedStep: null } : { state: "running", failedStep: null };
+    }
+    const status = asString(wanted.status);
+    if (status === "completed") return { state: "done", failedStep: null };
+    if (status === "failed" || status === "skipped") return { state: "failed", failedStep: wanted };
+    // The run ended before reaching it (an earlier step failed): it never will.
+    const overall = asString(progress.overallStatus);
+    if (overall === "failed") return { state: "failed", failedStep: steps.find((step) => asString(step.status) === "failed") ?? wanted };
+    if (overall === "completed") return { state: "unknown", failedStep: null };
+    return { state: "running", failedStep: null };
+  }
+  const firstFailed = steps.find((step) => asString(step.status) === "failed") ?? null;
+  if (options.blockingOnly) {
+    const blocking = steps.filter((step) => asString(step.phase) !== "background");
+    const failed = blocking.find((step) => asString(step.status) === "failed" || asString(step.status) === "skipped");
+    if (failed) return { state: "failed", failedStep: failed };
+    if (blockingSetupDone(steps, asString(progress.blockingDoneAt))) return { state: "done", failedStep: null };
+    if (asString(progress.overallStatus) === "failed") return { state: "failed", failedStep: firstFailed };
+    return { state: "running", failedStep: null };
+  }
+  const overall = asString(progress.overallStatus);
+  if (overall === "completed") return { state: "done", failedStep: null };
+  if (overall === "failed") return { state: "failed", failedStep: firstFailed ?? steps.find((step) => asString(step.status) === "skipped") ?? null };
+  return { state: "running", failedStep: null };
+}
+
+function formatLaneSetupStatusText(laneId: string, progress: unknown, note: string | null): string {
+  if (!isRecord(progress) || !Array.isArray(progress.steps)) {
+    return note ?? `Lane ${laneId}: no setup has run here.`;
+  }
+  const template = asString(progress.templateName);
+  const lines = [`Lane setup${template ? ` (${template})` : ""}: ${asString(progress.overallStatus) ?? "unknown"}${asString(progress.backgroundStatus) ? ` · background ${asString(progress.backgroundStatus)}` : ""}`];
+  for (const step of progress.steps.filter(isRecord)) {
+    const duration = typeof step.durationMs === "number" ? ` ${(step.durationMs / 1000).toFixed(1)}s` : "";
+    const tags = [asString(step.phase) === "background" ? "background" : null, asString(step.group) ? `group ${asString(step.group)}` : null].filter(Boolean);
+    lines.push(`  ${asString(step.status) ?? "?"} ${asString(step.label) ?? asString(step.kind) ?? "step"}${tags.length ? ` [${tags.join(", ")}]` : ""}${duration}`);
+    if (asString(step.status) === "running" && asString(step.detail)) lines.push(`      ${asString(step.detail)}`);
+    if (asString(step.error)) lines.push(`      ${asString(step.error)}`);
+  }
+  if (note) lines.push(note);
+  return lines.join("\n");
+}
+
+async function runLaneSetupCommand(
+  plan: CliPlan & { kind: "lane-setup" },
+  options: GlobalOptions,
+): Promise<{ output: string; exitCode: number }> {
+  let connection: CliConnection;
+  try {
+    connection = await createConnection(options, { autoRegisterProject: true });
+  } catch (error) {
+    throw new CliExecutionError(`Failed to initialize ${BRAND.NAME} CLI connection for lane setup.`, {
+      cause: error instanceof Error ? error.message : String(error),
+      nextAction: `Verify --project-root points at a ${BRAND.NAME} project and run daex doctor --json.`,
+    });
+  }
+  const callLane = async (action: string): Promise<unknown> => {
+    const raw = await connection.request("ade/actions/call", {
+      name: "run_ade_action",
+      arguments: { domain: "lane", action, args: { laneId: plan.laneId } },
+    });
+    return unwrapActionEnvelope(unwrapToolResult(raw));
+  };
+  const finish = (result: JsonObject, progress: unknown, exitCode: number, note: string | null = null) => ({
+    output: options.text ? formatLaneSetupStatusText(plan.laneId, progress, note) : formatOutput(result, options, undefined),
+    exitCode,
+  });
+  try {
+    const startedAt = Date.now();
+    for (;;) {
+      const progress = await callLane("getEnvStatus");
+      const verdict = laneSetupVerdict(progress, { stepId: plan.stepId, blockingOnly: plan.blockingOnly });
+      const base: JsonObject = { laneId: plan.laneId, state: verdict.state, progress: isRecord(progress) ? progress : null };
+      if (verdict.state === "unknown") {
+        // No progress to read (an older brain, or a run from before it kept one): the incomplete marker still says whether the last setup finished.
+        // Unreadable (an older brain without the action) is unknown, never "no setup".
+        const marker = await callLane("getEnvInitIncomplete").catch(() => null);
+        const incomplete = isRecord(marker) ? marker.incomplete === true : null;
+        if (incomplete === false && !plan.stepId) {
+          return finish({ ...base, ok: true, state: "done", note: "no_setup" }, progress, LANE_SETUP_EXIT.done, `Lane ${plan.laneId}: no setup is running.`);
+        }
+        return finish(
+          { ...base, ok: false, incomplete },
+          progress,
+          LANE_SETUP_EXIT.unknown,
+          !isRecord(marker)
+            ? "This lane's setup status can't be read here."
+            : incomplete ? "The lane's last setup did not finish; its status is unknown here." : `Step ${plan.stepId} is not part of this lane's setup.`,
+        );
+      }
+      if (verdict.state === "done") return finish({ ...base, ok: true }, progress, LANE_SETUP_EXIT.done);
+      if (verdict.state === "failed") {
+        const step = verdict.failedStep;
+        const name = step ? asString(step.label) ?? asString(step.id) ?? "a step" : "a step";
+        return finish(
+          { ...base, ok: false, failedStep: step ? { id: asString(step.id), label: name, error: asString(step.error) } : null },
+          progress,
+          LANE_SETUP_EXIT.failed,
+          `Setup failed at ${name}${step && asString(step.error) ? `:\n${asString(step.error)}` : "."}`,
+        );
+      }
+      // Running: status answers now; wait polls until it settles.
+      if (plan.action === "status") return finish({ ...base, ok: true }, progress, LANE_SETUP_EXIT.done);
+      const elapsedMs = Date.now() - startedAt;
+      if (elapsedMs >= plan.timeoutMs) {
+        return finish({ ...base, ok: false, error: "timed_out", timeoutMs: plan.timeoutMs }, progress, LANE_SETUP_EXIT.timedOut, `Still running after ${Math.round(plan.timeoutMs / 1000)}s.`);
+      }
+      await sleep(Math.min(LANE_SETUP_WAIT_POLL_MS, Math.max(1, plan.timeoutMs - elapsedMs)));
+    }
+  } finally {
+    await connection.close();
+  }
+}
+
 function newLaneSetupFailed(result: unknown): boolean {
   if (!isRecord(result) || !isRecord(result.setup)) return false;
   const setup = result.setup;
@@ -8499,6 +8655,20 @@ function buildLanePlan(args: string[]): CliPlan {
       label: "lane action",
       steps: [buildActionRunStep(["lane", ...args])],
     };
+  }
+  if (sub === "setup") {
+    const operation = firstPositional(args) ?? "status";
+    if (operation !== "status" && operation !== "wait") {
+      throw new CliUsageError(`Unknown lanes setup command '${operation}'. Use status or wait.`);
+    }
+    // Flags first: `firstPositional` would otherwise take a flag's value (`--timeout 2m`) as the lane.
+    const timeoutMs = readTimeoutMsOption(args, LANE_SETUP_WAIT_DEFAULT_TIMEOUT_MS);
+    const stepId = readValue(args, ["--step"])?.trim() || null;
+    const blockingOnly = readFlag(args, ["--blocking-only"]);
+    // DAEX_LANE_ID was folded into ADE_LANE_ID at start (shared/envAliases.ts).
+    const laneId = readLaneId(args) ?? firstPositional(args) ?? envLaneIdForLaneCommand();
+    if (!laneId) throw new CliUsageError("lanes setup needs --lane <lane-id> (or run it inside a lane, where DAEX_LANE_ID is set).");
+    return { kind: "lane-setup", action: operation, laneId, timeoutMs, stepId, blockingOnly };
   }
   if (sub === "templates") {
     const operation = firstPositional(args) ?? "list";
@@ -47679,6 +47849,9 @@ async function runParsedCli(
     }
     if (plan.kind === "chat-launch") {
       return await runChatLaunchCommand(plan, parsed.options);
+    }
+    if (plan.kind === "lane-setup") {
+      return await runLaneSetupCommand(plan, parsed.options);
     }
     if (plan.kind === "chat-recover") {
       return await runChatRecoverCommand(plan, parsed.options);

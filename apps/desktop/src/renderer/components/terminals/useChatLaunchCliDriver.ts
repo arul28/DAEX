@@ -82,8 +82,12 @@ export function useChatLaunchCliDriver(
       const snapshot = entry.snapshot;
       // The lane lives where the launch set it up: on ADE Cloud, the new computer.
       const ptyPin = snapshot.cloud?.binding ?? record.pin;
+      // The lane template's background steps still run: the CLI agent can read
+      // it from its env and wait with `daex lanes setup wait` before builds.
+      const setupRunning = snapshot.stages.some((stage) => stage.id === "environment" && stage.status === "running");
       void launchRef.current({
         ...record.cli,
+        ...(setupRunning ? { env: { ...(record.cli.env ?? {}), DAEX_LANE_SETUP: "running" } } : {}),
         laneId: snapshot.laneId,
         disposition: snapshot.mode,
         pin: ptyPin,

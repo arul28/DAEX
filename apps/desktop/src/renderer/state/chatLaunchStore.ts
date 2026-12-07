@@ -10,6 +10,7 @@ import type {
   OpenProjectBinding,
 } from "../../shared/types";
 import { chatLaunchErrorMessage, chatLaunchStatusLine, createChatLaunchSnapshot, isChatLaunchPending, isChatLaunchSucceeded, mergeChatLaunchSnapshot } from "../../shared/chatLaunch";
+import { summarizeBackgroundSetup } from "../../shared/laneSetupBackground";
 import type { DraftLaunchSnapshot, NewDraftRequestMark } from "../lib/draftLaunchJobs";
 import type { WorkPtyLaunchArgs } from "../components/terminals/cliLaunch";
 import { announceChatLaunchClosed } from "../components/chat/launch/chatLaunchDraftRestore";
@@ -1089,6 +1090,122 @@ export function useChatLaunchRowState(sessionId: string | null | undefined): Cha
     const pending = snapshot.kind === "chat" && isChatLaunchPending(snapshot);
     return { startedAt: snapshot.startedAt, pending, failed: pending && snapshot.phase === "failed" };
   }, sameRowState);
+}
+
+export type LaneBackgroundSetupState = {
+  launchId: string;
+  laneId: string;
+  state: "running" | "failed";
+  done: number;
+  total: number;
+  currentLabel: string | null;
+  /** When the step running now (else the background phase) began, ISO; the pill ticks from it. */
+  since: string | null;
+  failedLabel: string | null;
+  error: string | null;
+};
+
+function sameBackgroundSetup(a: LaneBackgroundSetupState | null, b: LaneBackgroundSetupState | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.launchId === b.launchId && a.state === b.state && a.done === b.done && a.total === b.total
+    && a.currentLabel === b.currentLabel && a.since === b.since && a.failedLabel === b.failedLabel && a.error === b.error;
+}
+
+/**
+ * A launch's background setup once its agent runs: still running, or failed.
+ * Null before the agent starts (the row's own "Setting up" covers that), with
+ * no background steps, and once they all completed (success stays quiet).
+ */
+export function launchBackgroundSetup(snapshot: ChatLaunchSnapshot): LaneBackgroundSetupState | null {
+  if (!snapshot.agentStarted && snapshot.phase !== "awaiting-client") return null;
+  if (snapshot.phase === "cancelled") return null;
+  const stage = snapshot.stages.find((entry) => entry.id === "environment");
+  if (!stage?.steps?.length) return null;
+  const summary = summarizeBackgroundSetup(stage.steps);
+  if (!summary || summary.state === "completed") return null;
+  // The stage ended without a failed background step (cancelled, interrupted): nothing runs.
+  if (summary.state === "running" && stage.status !== "running") return null;
+  return {
+    launchId: snapshot.launchId,
+    laneId: snapshot.laneId,
+    state: summary.state,
+    done: summary.done,
+    total: summary.total,
+    currentLabel: summary.current?.label ?? null,
+    since: summary.current?.startedAt ?? summary.startedAt,
+    failedLabel: summary.failed?.label ?? null,
+    error: summary.failed?.error ?? null,
+  };
+}
+
+/**
+ * Background setup of every launch whose agent runs, by session id and by lane
+ * id: built once per store change (keyed on the entries' identity), so each
+ * row's hook is a lookup instead of a scan of every launch.
+ */
+type BackgroundSetupIndex = {
+  bySession: ReadonlyMap<string, LaneBackgroundSetupState>;
+  byLane: ReadonlyMap<string, LaneBackgroundSetupState>;
+};
+const EMPTY_BACKGROUND_SETUP_INDEX: BackgroundSetupIndex = { bySession: new Map(), byLane: new Map() };
+let cachedBackgroundSetupEntries: Record<string, ChatLaunchEntry> | null = null;
+let cachedBackgroundSetupIndex: BackgroundSetupIndex = EMPTY_BACKGROUND_SETUP_INDEX;
+
+function backgroundSetupIndexOf(entries: Record<string, ChatLaunchEntry>): BackgroundSetupIndex {
+  if (entries === cachedBackgroundSetupEntries) return cachedBackgroundSetupIndex;
+  const bySession = new Map<string, LaneBackgroundSetupState>();
+  const byLane = new Map<string, LaneBackgroundSetupState>();
+  for (const entry of Object.values(entries)) {
+    const setup = launchBackgroundSetup(entry.snapshot);
+    if (!setup) continue;
+    // A chat's session id is its launch id; a CLI's is the session it reported.
+    bySession.set(entry.launchId, setup);
+    if (entry.snapshot.sessionId) bySession.set(entry.snapshot.sessionId, setup);
+    if (!byLane.has(setup.laneId)) byLane.set(setup.laneId, setup);
+  }
+  cachedBackgroundSetupEntries = entries;
+  cachedBackgroundSetupIndex = bySession.size ? { bySession, byLane } : EMPTY_BACKGROUND_SETUP_INDEX;
+  return cachedBackgroundSetupIndex;
+}
+
+/** The background setup of the launch behind a Work row or chat (by its session id). */
+export function useSessionBackgroundSetup(sessionId: string | null | undefined): LaneBackgroundSetupState | null {
+  return useChatLaunchSelector(
+    (state) => (sessionId ? backgroundSetupIndexOf(state.entries).bySession.get(sessionId) ?? null : null),
+    sameBackgroundSetup,
+  );
+}
+
+function sameBackgroundSetupMap(
+  a: ReadonlyMap<string, LaneBackgroundSetupState>,
+  b: ReadonlyMap<string, LaneBackgroundSetupState>,
+): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const [laneId, setup] of a) {
+    if (!sameBackgroundSetup(setup, b.get(laneId) ?? null)) return false;
+  }
+  return true;
+}
+
+/**
+ * Every lane's background setup, for the Lanes sidebar. Empty while `enabled`
+ * is false, so a parked Lanes page renders no pill and runs no ticker.
+ */
+export function useLaneBackgroundSetups(enabled: boolean): ReadonlyMap<string, LaneBackgroundSetupState> {
+  return useChatLaunchSelector(
+    (state) => (enabled ? backgroundSetupIndexOf(state.entries).byLane : EMPTY_BACKGROUND_SETUP_INDEX.byLane),
+    sameBackgroundSetupMap,
+  );
+}
+
+/** The background setup of a lane, from the launch that made it, for the Lanes tab. */
+export function useLaneBackgroundSetup(laneId: string | null | undefined): LaneBackgroundSetupState | null {
+  return useChatLaunchSelector(
+    (state) => (laneId ? backgroundSetupIndexOf(state.entries).byLane.get(laneId) ?? null : null),
+    sameBackgroundSetup,
+  );
 }
 
 export type ChatLaunchQueuedState = {

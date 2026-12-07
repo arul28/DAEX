@@ -1025,16 +1025,41 @@ export function secureCopyFileIntoRoot(root: string, candidate: string, sourcePa
   }
 }
 
-export function secureCopyPathIntoRoot(root: string, candidate: string, sourcePath: string): string {
-  const stat = nonAsarFs.statSync(sourcePath);
+/**
+ * Copy a file or folder into `root`, off the event loop.
+ *
+ * Every entry is checked (symlink-aware) against `root` before it is written,
+ * as the sync copy did. The copy asks for a clone (`COPYFILE_FICLONE`): APFS
+ * and Btrfs share the blocks until either side changes, and a filesystem
+ * without clones (NTFS, ext4) falls back to a plain copy by itself. Never
+ * `COPYFILE_FICLONE_FORCE`, which throws ENOSYS on Windows. Entries copy one
+ * after another on purpose: parallel clones on one APFS volume serialize on its
+ * catalog lock and measured slower than serial.
+ */
+export async function secureCopyPathIntoRoot(root: string, candidate: string, sourcePath: string): Promise<string> {
+  const stat = await nonAsarFs.promises.stat(sourcePath);
   if (stat.isDirectory()) {
     const targetPath = secureMkdirWithinRoot(root, candidate);
-    for (const entry of nonAsarFs.readdirSync(sourcePath, { withFileTypes: true })) {
-      secureCopyPathIntoRoot(root, path.join(candidate, entry.name), path.join(sourcePath, entry.name));
+    for (const entry of await nonAsarFs.promises.readdir(sourcePath, { withFileTypes: true })) {
+      await secureCopyPathIntoRoot(root, path.join(candidate, entry.name), path.join(sourcePath, entry.name));
     }
     return targetPath;
   }
-  return secureCopyFileIntoRoot(root, candidate, sourcePath);
+  const initialTarget = prepareMutationTargetWithinRoot(root, candidate);
+  const tmpPath = path.join(
+    initialTarget.parentPath,
+    `.${path.basename(initialTarget.targetPath) || "tmp"}.${randomUUID()}.tmp`,
+  );
+  await nonAsarFs.promises.copyFile(sourcePath, tmpPath, nonAsarFs.constants.COPYFILE_FICLONE);
+  try {
+    // Checked again after the await: the parent chain may have changed meanwhile.
+    const { targetPath } = prepareMutationTargetWithinRoot(root, candidate);
+    await nonAsarFs.promises.rename(tmpPath, targetPath);
+    return targetPath;
+  } catch (error) {
+    await nonAsarFs.promises.unlink(tmpPath).catch(() => undefined);
+    throw error;
+  }
 }
 
 export function secureRenameWithinRoot(root: string, sourceCandidate: string, targetCandidate: string): {

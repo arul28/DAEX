@@ -54,6 +54,15 @@ function macosOnlyToolIn(commands: readonly string[]): string | null {
  * once Linux has its own commands nothing macOS-only reaches it.
  */
 export function macosOnlyToolOnLinux(cfg: LaneSetupScriptConfig): string | null {
+  // Structured steps replace the flat lists; each step falls back on its own.
+  if (Array.isArray(cfg.steps) && cfg.steps.length > 0) {
+    for (const step of cfg.steps) {
+      if (!step || step.linuxCommands) continue;
+      const tool = macosOnlyToolIn((step.unixCommands ?? step.commands ?? []).map((command) => command.trim()).filter(Boolean));
+      if (tool) return tool;
+    }
+    return null;
+  }
   // Any list of its own (even an empty one) is what Linux runs, as in `setupScriptConfig.ts`.
   if (cfg.linuxCommands) return null;
   const commands = cfg.unixCommands ?? cfg.commands ?? [];

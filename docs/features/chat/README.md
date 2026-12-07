@@ -1645,7 +1645,16 @@ Stages:
    git's progress. Retries clean leftovers (`cleanupReservedWorktree`) and adopt
    an existing lane row (`findLaneIdentity`).
 3. **Apply lane template / set up environment** (`runLaneEnvironmentSetup`),
-   only when configured.
+   only when configured. A chat or CLI launch runs it with `background:
+   "detach"`: once the template's blocking steps ran, the agent starts the way
+   Start now does while background steps keep running (the stage stays
+   running; a background failure ends it as a warning). The opening message
+   carries a hidden `<daex-lane-setup>` block, a CLI terminal gets
+   `DAEX_LANE_SETUP=running`, and a background failure after the agent started
+   sends one notice into the chat. A restart while background steps run keeps
+   the launch completed with the environment stage as a warning, so Retry never
+   reruns setup under the agent's edits. See
+   [Lanes › Background steps](../lanes/runtime.md#background-steps-and-detach).
 4. **Start agent:** `createSession` with `sessionId = launchId`, the opening
    message, then messages queued during setup (`chat.queueLaunchMessage`; a
    failed delivery stays listed and retries). A CLI launch stops at

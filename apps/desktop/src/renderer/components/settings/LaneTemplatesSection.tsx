@@ -1,10 +1,6 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { CaretDown, ChatCircleText, Plus, Stack } from "@phosphor-icons/react";
-import {
-  COLORS,
-  MONO_FONT,
-  SANS_FONT,
-} from "../lanes/laneDesignTokens";
+import { COLORS } from "../lanes/laneDesignTokens";
 import {
   ModernRow,
   ModernRows,
@@ -32,6 +28,7 @@ import type {
   LaneDependencyInstallConfig,
   LaneMountPointConfig,
   LaneSetupScriptConfig,
+  LaneSetupStep,
 } from "../../../shared/types";
 import { useSettingsMachineScope } from "./SettingsMachineScope";
 import { AccountSettingNotices } from "./AccountSettingNotices";
@@ -41,104 +38,27 @@ import { selectActiveProjectRoot, useAppStore } from "../../state/appStore";
 import { requirePin } from "../../state/repositoryScope";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
-
-function generateId(): string {
-  return `tpl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-}
+import {
+  codeStyle,
+  compact,
+  fieldLabelStyle,
+  generateId,
+  hintStyle,
+  parseLines,
+  removeAt,
+  removeBtn,
+  subLabelStyle,
+  textareaStyle,
+  updateAt,
+} from "./laneTemplateEditorParts";
+import { SetupStepsFields, setupStepFormFrom, setupStepFromForm, type SetupStepForm } from "./LaneTemplateStepsFields";
 
 function emptyTemplate(): LaneTemplate {
   return { id: generateId(), name: "" };
 }
 
-// ---------------------------------------------------------------------------
-// Shared inline styles
-// ---------------------------------------------------------------------------
-
-const inputStyle: React.CSSProperties = {
-  height: 36,
-  width: "100%",
-  background: COLORS.recessedBg,
-  border: `1px solid ${COLORS.outlineBorder}`,
-  padding: "0 12px",
-  fontSize: 12,
-  color: COLORS.textPrimary,
-  fontFamily: SANS_FONT,
-  borderRadius: 8,
-  outline: "none",
-  transition: "border-color 150ms ease",
-};
-
-/** Paths and commands stay monospaced — everything else is sans. */
-const monoInputStyle: React.CSSProperties = { ...inputStyle, fontFamily: MONO_FONT, fontSize: 11 };
-
-const textareaStyle: React.CSSProperties = {
-  ...monoInputStyle,
-  height: "auto",
-  minHeight: 64,
-  padding: "8px 12px",
-  resize: "vertical" as const,
-  lineHeight: 1.5,
-};
-
-const fieldLabelStyle: React.CSSProperties = {
-  fontSize: 12,
-  fontWeight: 600,
-  fontFamily: SANS_FONT,
-  color: COLORS.textPrimary,
-};
-
-const hintStyle: React.CSSProperties = {
-  fontSize: 11,
-  fontFamily: SANS_FONT,
-  color: COLORS.textDim,
-  lineHeight: 1.5,
-  marginTop: 2,
-};
-
-const subLabelStyle: React.CSSProperties = {
-  fontSize: 11,
-  fontWeight: 500,
-  fontFamily: SANS_FONT,
-  color: COLORS.textMuted,
-  marginBottom: 6,
-};
-
-const removeBtn: React.CSSProperties = {
-  background: "none",
-  border: "none",
-  color: COLORS.textDim,
-  cursor: "pointer",
-  fontSize: 16,
-  padding: "0 4px",
-  lineHeight: 1,
-  transition: "color 150ms ease",
-};
-
-const codeStyle: React.CSSProperties = {
-  fontFamily: MONO_FONT,
-  fontSize: 10.5,
-  color: COLORS.textPrimary,
-  background: "color-mix(in srgb, var(--color-fg) 7%, transparent)",
-  padding: "1px 4px",
-  borderRadius: 3,
-};
-
 function pluralize(count: number, noun: string): string {
   return `${count} ${noun}${count > 1 ? "s" : ""}`;
-}
-
-function parseLines(text: string): string[] {
-  return text.split("\n").map((s) => s.trim()).filter(Boolean);
-}
-
-/**
- * Drops members that are `undefined` so a saved template carries no empty keys.
- * The `as T` cast holds because every caller passes an object literal whose
- * `undefined`-valued members are optional in the target type, so dropping them
- * still produces a valid `T`.
- */
-function compact<T extends Record<string, unknown>>(obj: T): T {
-  return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as T;
 }
 
 /**
@@ -154,10 +74,16 @@ type SetupScriptForm = Record<LaneSetupCommandsKey | LaneSetupScriptPathKey, str
    * inherits them.
    */
   noCommands: Partial<Record<LaneSetupCommandsKey, boolean>>;
+  /** Structured steps; when any exist they replace the flat command lists. */
+  steps: SetupStepForm[];
 };
 
 function setupScriptFormFrom(script: LaneSetupScriptConfig | undefined): SetupScriptForm {
-  const form = { injectPrimaryPath: script?.injectPrimaryPath ?? false, noCommands: {} } as SetupScriptForm;
+  const form = {
+    injectPrimaryPath: script?.injectPrimaryPath ?? false,
+    noCommands: {},
+    steps: (script?.steps ?? []).map(setupStepFormFrom),
+  } as SetupScriptForm;
   for (const field of LANE_SETUP_PLATFORM_FIELDS) {
     form[field.commandsKey] = script?.[field.commandsKey]?.join("\n") ?? "";
     form[field.scriptKey] = script?.[field.scriptKey] ?? "";
@@ -187,6 +113,8 @@ function setupScriptFromForm(form: SetupScriptForm): LaneSetupScriptConfig | und
     if (scriptPath) script[field.scriptKey] = scriptPath;
   }
   if (form.injectPrimaryPath) script.injectPrimaryPath = true;
+  const steps = form.steps.map(setupStepFromForm).filter((step): step is LaneSetupStep => step != null);
+  if (steps.length > 0) script.steps = steps;
   return laneSetupScriptIsConfigured(script) ? script : undefined;
 }
 
@@ -209,14 +137,6 @@ function advancedFormFrom(template: LaneTemplate): AdvancedForm {
     mountPoints: template.mountPoints ?? [],
     envVars: Object.entries(template.envVars ?? {}).map(([key, value]) => ({ key, value })),
   };
-}
-
-function updateAt<T>(items: T[], index: number, patch: Partial<T>): T[] {
-  return items.map((item, i) => (i === index ? { ...item, ...patch } : item));
-}
-
-function removeAt<T>(items: T[], index: number): T[] {
-  return items.filter((_, i) => i !== index);
 }
 
 // ---------------------------------------------------------------------------
@@ -250,17 +170,21 @@ export function LaneTemplatesSection() {
   const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState<LaneTemplate | null>(null);
   const projectRoot = useAppStore(selectActiveProjectRoot);
+  // Read at call time: a pin rebuilt with the same key must not refetch.
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
+  const pinKey = pin?.key ?? null;
   // The default template is part of the new-lane defaults every surface
   // shares; re-read them after a change here so none keeps a stale copy.
   const refreshNewLaneDefaults = useCallback(() => {
-    void getNewLaneDefaultsCached({ projectRoot, pin, force: true });
-  }, [pin, projectRoot]);
+    void getNewLaneDefaultsCached({ projectRoot, pin: pinRef.current, force: true });
+  }, [projectRoot]);
 
   const refresh = useCallback(async () => {
     try {
       const [tpls, defId] = await Promise.all([
-        window.ade.lanes.listTemplates(requirePin(pin)),
-        window.ade.lanes.getDefaultTemplate(requirePin(pin)),
+        window.ade.lanes.listTemplates(requirePin(pinRef.current)),
+        window.ade.lanes.getDefaultTemplate(requirePin(pinRef.current)),
       ]);
       setTemplates(tpls);
       setDefaultId(defId);
@@ -270,41 +194,42 @@ export function LaneTemplatesSection() {
     } finally {
       setLoading(false);
     }
-  }, [pin]);
+  }, []);
 
-  useEffect(() => { refresh(); }, [refresh]);
+  // Again for another machine (another pin key).
+  useEffect(() => { refresh(); }, [refresh, pinKey]);
 
   const handleSetDefault = useCallback(async (templateId: string) => {
     const newId = templateId || null;
     try {
-      await window.ade.lanes.setDefaultTemplate({ templateId: newId }, requirePin(pin));
+      await window.ade.lanes.setDefaultTemplate({ templateId: newId }, requirePin(pinRef.current));
       setDefaultId(newId);
     } catch {
       await refresh();
     }
     refreshNewLaneDefaults();
-  }, [pin, refresh, refreshNewLaneDefaults]);
+  }, [refresh, refreshNewLaneDefaults]);
 
   const handleSave = useCallback(async (template: LaneTemplate) => {
     try {
-      await window.ade.lanes.saveTemplate({ template }, requirePin(pin));
+      await window.ade.lanes.saveTemplate({ template }, requirePin(pinRef.current));
       setEditing(null);
       await refresh();
       refreshNewLaneDefaults();
     } catch (err: unknown) {
       showToast({ title: "Failed to save template", message: plainErrorText(err, `${BRAND.NAME} couldn't save the template.`), tone: "error" });
     }
-  }, [pin, refresh, refreshNewLaneDefaults]);
+  }, [refresh, refreshNewLaneDefaults]);
 
   const handleDelete = useCallback(async (templateId: string) => {
     try {
-      await window.ade.lanes.deleteTemplate({ templateId }, requirePin(pin));
+      await window.ade.lanes.deleteTemplate({ templateId }, requirePin(pinRef.current));
       await refresh();
       refreshNewLaneDefaults();
     } catch (err: unknown) {
       showToast({ title: "Failed to delete template", message: plainErrorText(err, `${BRAND.NAME} couldn't delete the template.`), tone: "error" });
     }
-  }, [pin, refresh, refreshNewLaneDefaults]);
+  }, [refresh, refreshNewLaneDefaults]);
 
   const newTemplateButton = (
     <button type="button" className="ade-modern-btn" onClick={() => setEditing(emptyTemplate())}>
@@ -548,6 +473,15 @@ function ConfigRow({ label, items }: { label: string; items: string[] }) {
 }
 
 function SetupScriptPreview({ script }: { script: LaneSetupScriptConfig }) {
+  return (
+    <>
+      <dt>Setup script</dt>
+      <dd className="ade-modern-path">{(script.steps?.length ? setupStepsPreviewLines(script) : setupScriptPreviewLines(script)).join(" | ")}</dd>
+    </>
+  );
+}
+
+function setupScriptPreviewLines(script: LaneSetupScriptConfig): string[] {
   const labelled = (label: string | null, text: string) => (label ? `${label}: ${text}` : text);
   const lines: string[] = [];
   for (const field of LANE_SETUP_PLATFORM_FIELDS) {
@@ -559,12 +493,16 @@ function SetupScriptPreview({ script }: { script: LaneSetupScriptConfig }) {
     const scriptPath = script[field.scriptKey];
     if (scriptPath) lines.push(labelled(field.label, scriptPath));
   }
-  return (
-    <>
-      <dt>Setup script</dt>
-      <dd className="ade-modern-path">{lines.join(" | ")}</dd>
-    </>
-  );
+  return lines;
+}
+
+/** Steps replace the flat lists, so they are what the preview names. */
+function setupStepsPreviewLines(script: LaneSetupScriptConfig): string[] {
+  return (script.steps ?? []).map((step) => {
+    const name = step.label || LANE_SETUP_PLATFORM_FIELDS.map((field) => step[field.commandsKey]?.[0]).find(Boolean) || "step";
+    const tags = [step.phase === "background" ? "background" : null, step.group ? `group ${step.group}` : null].filter(Boolean);
+    return tags.length ? `${name} (${tags.join(", ")})` : name;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -923,6 +861,8 @@ function SetupScriptFields({
             label="Pass the main folder path"
           />
         </div>
+
+        <SetupStepsFields steps={value.steps} onChange={(steps) => onChange({ steps })} />
 
         {macosTool ? (
           <div style={{ ...hintStyle, marginTop: 0, color: COLORS.warning }}>

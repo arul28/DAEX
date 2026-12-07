@@ -21,6 +21,8 @@ import { SessionHoverCard, useSessionHoverCard } from "../../terminals/SessionHo
 import { LaneEmojiGlyph } from "../LaneEmojiGlyph";
 import { LaneShareMark } from "../../laneShare/LaneShareMark";
 import type { MachineChipModel } from "../../../state/laneMachineRouting";
+import type { LaneBackgroundSetupState } from "../../../state/chatLaunchStore";
+import { LaneBackgroundSetupRowPill } from "../LaneBackgroundSetupPill";
 import {
   laneAgentToolType,
   laneBranchLabel,
@@ -58,6 +60,8 @@ export type LaneSidebarRowProps = {
   creating: boolean;
   /** Why the lane needs the user (an agent waiting, a failing PR…), or null. */
   needsYouReason?: string | null;
+  /** The lane template's background steps still running, or one failed (null while the page is parked). */
+  backgroundSetup?: LaneBackgroundSetupState | null;
   /**
    * The lane's machine, set when the project has lanes on more than one
    * machine. The hover card names it.
@@ -246,6 +250,7 @@ export const LaneSidebarRow = React.memo(function LaneSidebarRow(props: LaneSide
     onStopDelete = null,
     creating,
     needsYouReason = null,
+    backgroundSetup = null,
     machine = null,
     showMachine = false,
     disabledReason = null,
@@ -267,7 +272,7 @@ export const LaneSidebarRow = React.memo(function LaneSidebarRow(props: LaneSide
   const showBranch = Boolean(branch) && branch !== lane.name;
   // Nothing left for line two: the row is one line rather than an empty band.
   const secondLineEmpty = !deleting && !creating && !showBranch && !rebaseLine
-    && !lane.linearIssue && (lane.devicesOpen ?? []).length === 0 && !noteLabel;
+    && !lane.linearIssue && (lane.devicesOpen ?? []).length === 0 && !noteLabel && !backgroundSetup;
   const lastActivityAt = laneLastActivityAt(lane, agents);
   const devicesOpen = lane.devicesOpen ?? [];
   // The lane color lives on the name only, as in the Work list.
@@ -431,6 +436,7 @@ export const LaneSidebarRow = React.memo(function LaneSidebarRow(props: LaneSide
               </span>
             ) : null}
             <span className="min-w-0 flex-1" />
+            {backgroundSetup ? <LaneBackgroundSetupRowPill setup={backgroundSetup} compact /> : null}
             {rebaseLine ? (
               <RebaseLineHint
                 lane={lane}

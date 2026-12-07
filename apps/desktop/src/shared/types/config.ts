@@ -62,7 +62,21 @@ export type LaneEnvInitStepKind = "env-files" | "docker" | "dependencies" | "mou
 
 export type LaneEnvInitStepStatus = "pending" | "running" | "completed" | "failed" | "skipped";
 
+/** One command inside a setup step, timed on its own. */
+export type LaneEnvInitCommandTiming = {
+  label: string;
+  status: LaneEnvInitStepStatus;
+  startedAt?: string;
+  durationMs?: number;
+};
+
 export type LaneEnvInitStep = {
+  /**
+   * Stable within one run: the step kind, or `setup:<id>` for a template's
+   * structured setup step (several of those share the kind `setup-script`).
+   * Optional for older hosts, which sent one step per kind.
+   */
+  id?: string;
   kind: LaneEnvInitStepKind;
   label: string;
   status: LaneEnvInitStepStatus;
@@ -72,8 +86,20 @@ export type LaneEnvInitStep = {
    * the brain's whole service on a restart, say), not because the command failed.
    */
   stoppedBySignal?: boolean;
+  /** `background` steps run after every blocking step, while the agent may already work. Absent = blocking. */
+  phase?: LaneSetupStepPhase;
+  /** Consecutive steps with the same group ran together. */
+  group?: string;
+  startedAt?: string;
   durationMs?: number;
+  /** The running command's last output line: read with the progress, never an event of its own, never written to disk. */
+  detail?: string;
+  /** Each command of the step with its own time. */
+  commands?: LaneEnvInitCommandTiming[];
 };
+
+/** Where a run's background steps are; absent when it has none. */
+export type LaneEnvInitBackgroundStatus = "pending" | "running" | "completed" | "failed";
 
 export type LaneEnvInitProgress = {
   laneId: string;
@@ -81,6 +107,12 @@ export type LaneEnvInitProgress = {
   startedAt: string;
   completedAt?: string;
   overallStatus: "pending" | "running" | "completed" | "failed";
+  /** Every blocking step finished: the lane is usable and an agent may start. */
+  blockingDoneAt?: string;
+  backgroundStatus?: LaneEnvInitBackgroundStatus;
+  /** The lane template the run came from, when one did. */
+  templateId?: string;
+  templateName?: string;
 };
 
 export type LaneEnvInitEvent = {
@@ -164,6 +196,34 @@ export type ConfigLaneOverlayPolicy = {
 
 // --- Lane Setup Script types ---
 
+/**
+ * `blocking` (default): the lane waits for the step before an agent starts.
+ * `background`: runs after every blocking step while the agent already reads
+ * and edits code; builds and tests wait with `daex lanes setup wait`.
+ */
+export type LaneSetupStepPhase = "blocking" | "background";
+
+/**
+ * One declared setup step. Commands resolve per platform exactly like the
+ * flat setup-script lists (this OS's own list, then macOS/Linux, then any OS).
+ * Consecutive steps with the same `group` (and phase) run at the same time,
+ * a few at once; everything else runs in order. Kept declarative (`id`,
+ * `phase`, `group`) so another runner can pre-run the same steps.
+ */
+export type LaneSetupStep = {
+  id?: string;
+  label?: string;
+  commands?: string[];
+  unixCommands?: string[];
+  macosCommands?: string[];
+  linuxCommands?: string[];
+  windowsCommands?: string[];
+  phase?: LaneSetupStepPhase;
+  group?: string;
+  /** Per command; default 20 minutes. */
+  timeoutMs?: number;
+};
+
 /** Platform-specific setup script configuration for lane initialization. */
 export type LaneSetupScriptConfig = {
   /** Generic setup commands (fallback for all platforms) */
@@ -191,7 +251,22 @@ export type LaneSetupScriptConfig = {
    * in commands/scripts, referencing the primary lane's worktree root.
    */
   injectPrimaryPath?: boolean;
+  /**
+   * Structured steps. When present they replace the flat command lists above
+   * (a script path still runs, as the last blocking step). Absent: the flat
+   * lists run as one blocking step, exactly as before.
+   */
+  steps?: LaneSetupStep[];
 };
+
+/** Does one structured step run any command on some platform? */
+export function laneSetupStepHasWork(step: LaneSetupStep | undefined | null): boolean {
+  if (!step || typeof step !== "object") return false;
+  return LANE_SETUP_PLATFORM_FIELDS.some((field) => {
+    const list = step[field.commandsKey];
+    return Array.isArray(list) && list.some((entry) => typeof entry === "string" && entry.trim().length > 0);
+  });
+}
 
 /**
  * Does this setup script actually run anything?
@@ -216,7 +291,7 @@ export function laneSetupScriptHasWork(
     typeof value === "string" && value.trim().length > 0;
   return LANE_SETUP_PLATFORM_FIELDS.some(
     (field) => hasCommand(script[field.commandsKey]) || hasPath(script[field.scriptKey]),
-  );
+  ) || (Array.isArray(script.steps) && script.steps.some(laneSetupStepHasWork));
 }
 
 /**
@@ -231,6 +306,8 @@ export function laneSetupScriptIsConfigured(
   script: LaneSetupScriptConfig | undefined | null,
 ): script is LaneSetupScriptConfig {
   if (laneSetupScriptHasWork(script)) return true;
+  const steps = (script as LaneSetupScriptConfig | null | undefined)?.steps;
+  if (Array.isArray(steps) && steps.length > 0) return true;
   return Boolean(script) && LANE_SETUP_PLATFORM_FIELDS.some(
     (field) => field.key !== "shared" && Array.isArray(script![field.commandsKey]),
   );

@@ -103,7 +103,27 @@ daex lanes templates apply <id> --lane <lane>
 daex lanes templates delete <id>
 daex lanes deps [--refresh] --text
 daex lanes create --name <name> --template <id>   # waits for setup; --no-template skips it
+daex lanes setup status [--lane <lane>] --text    # the lane's setup, background steps included
+daex lanes setup wait [--lane <lane>] [--timeout 15m] [--step <id>] [--blocking-only]
 ```
+
+### Background setup
+
+A template can split its setup script into `setupScript.steps`, each
+`{ id, label, commands (or unixCommands/macosCommands/linuxCommands/windowsCommands), phase, group, timeoutMs }`.
+`phase: "background"` steps run after the blocking ones while the agent of a
+new-lane launch already works; steps next to each other with the same `group`
+run at the same time (good for separate package installs, not for big folder
+clones on one macOS disk). Key caches on a lockfile's content hash, never on
+file times against the main checkout. In an npm/pnpm/Yarn workspace, install
+once at the root; never `npm ci` in a child folder without its own lockfile.
+
+When your first message carries a `<daex-lane-setup>` block, or the shell has
+`DAEX_LANE_SETUP=running`, the lane's template is still setting up. Read and
+edit code freely; before builds, tests or typechecks run
+`daex lanes setup wait` (exit 0 done or no setup, 1 failed with the step and
+its error, 124 timed out, 3 unknown). `--lane` defaults to `DAEX_LANE_ID`, then
+`ADE_LANE_ID`.
 
 A dependency command runs directly, without a shell, so pipes, `&&` and `$VARS`
 need `setupScript`. Each dependency command and each setup command can run for

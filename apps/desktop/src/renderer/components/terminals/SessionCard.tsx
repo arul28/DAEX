@@ -103,7 +103,8 @@ import { linearIssueRef } from "../../../shared/issueRefs";
 import { openIssueRef } from "../../lib/issueNavigation";
 import { isSessionSnoozed, sessionWokeMarker, snoozeWakeLabel } from "../../lib/sessionSnooze";
 import { SessionStatusSlot } from "./SessionStatusSlot";
-import { useChatLaunchQueuedState, useChatLaunchRowState, useChatLaunchStatusLine } from "../../state/chatLaunchStore";
+import { useChatLaunchQueuedState, useChatLaunchRowState, useChatLaunchStatusLine, useSessionBackgroundSetup } from "../../state/chatLaunchStore";
+import { LaneBackgroundSetupRowPill } from "../lanes/LaneBackgroundSetupPill";
 import { useComposerDraftPresence } from "../../state/composerDraftPresenceStore";
 import { deriveSessionRowIndicators } from "../../../shared/sessionDraftIndicators";
 import { SessionToolUseMarks } from "./SessionToolUseMarks";
@@ -519,6 +520,16 @@ const SUBAGENT_MARK_STATUS_GLYPH: Record<NestedSubagentStatus, React.ReactNode> 
 function ChatLaunchStatusText({ launchId }: { launchId: string }) {
   const text = useChatLaunchStatusLine(launchId);
   return <span className="min-w-0 truncate">{text ?? ""}</span>;
+}
+
+/**
+ * The lane template's background steps while this row's agent already works
+ * (`Setup 2/5 · Desktop deps · 0:12`), or `Setup failed`. Its own subscriber,
+ * so the setup's ticks never re-render the row.
+ */
+function SessionBackgroundSetup({ sessionId, compact }: { sessionId: string; compact?: boolean }) {
+  const setup = useSessionBackgroundSetup(sessionId);
+  return setup ? <LaneBackgroundSetupRowPill setup={setup} compact={compact} /> : null;
 }
 
 const EMPTY_LANE_PRS: PrSummary[] = [];
@@ -1722,6 +1733,7 @@ function SessionCardInner({
           {cloudGlyph}
           {gridIndicator}
           {indicatorGlyph}
+          {!launchPending ? <SessionBackgroundSetup sessionId={session.id} compact /> : null}
           {statusSlot}
         </div>
       ) : (
@@ -1796,6 +1808,8 @@ function SessionCardInner({
             ) : (
               <span className="flex-1" />
             )}
+
+            {!launchPending ? <SessionBackgroundSetup sessionId={session.id} /> : null}
 
             {showClaudeCacheTimer ? (
               <ClaudeCacheTtlBadge idleSinceAt={session.chatIdleSinceAt} cache={session.chatPromptCache} />

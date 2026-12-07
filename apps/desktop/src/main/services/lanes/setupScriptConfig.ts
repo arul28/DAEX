@@ -1,11 +1,29 @@
 import path from "node:path";
 
-import type { LaneSetupScriptConfig } from "../../../shared/types";
+import type { LaneSetupScriptConfig, LaneSetupStep, LaneSetupStepPhase } from "../../../shared/types";
 import { laneSetupScriptHasWork } from "../../../shared/types";
 import { macosOnlyToolOnLinux } from "../../../shared/laneSetupPlatform";
 
-export type ResolvedSetupScript = {
+/** One setup step as it runs on this platform. */
+export type ResolvedSetupStep = {
+  /** `setup-script` for the flat lists, `setup:<id>` for a declared step; unique within the run. */
+  id: string;
+  label: string;
   commands: string[];
+  phase: LaneSetupStepPhase;
+  group?: string;
+  timeoutMs?: number;
+  /** The configured script file runs after this step's commands. */
+  runsScriptFile?: boolean;
+};
+
+export type ResolvedSetupScript = {
+  /**
+   * The steps to run, in order. Flat command lists are one blocking step
+   * (`setup-script`, the label it always had) that also runs the script file;
+   * declared `steps` replace them, with the script file as a last blocking step.
+   */
+  steps: ResolvedSetupStep[];
   scriptPath?: string;
   injectPrimaryPath: boolean;
   /**
@@ -16,8 +34,10 @@ export type ResolvedSetupScript = {
   macosOnlyOnLinux?: string;
 };
 
+const MACOS_ON_LINUX_NOTE = "written for macOS: add Linux commands to the template";
+
 /**
- * Pick the platform-appropriate setup commands / script path out of a setup
+ * Pick the platform-appropriate setup steps / script path out of a setup
  * script config. Returns null when nothing is configured for this platform, so
  * callers can skip the step entirely instead of emitting an empty one.
  *
@@ -35,29 +55,98 @@ export function resolveSetupScriptConfig(
   const isMac = platform === "darwin";
   const isLinux = platform === "linux";
 
-  // The most specific list wins: this OS's own, then macOS/Linux, then any OS.
-  const platformCommands = isWindows
-    ? cfg.windowsCommands
-    : (isMac ? cfg.macosCommands : isLinux ? cfg.linuxCommands : undefined) ?? cfg.unixCommands;
-  const commands = (platformCommands ?? cfg.commands ?? [])
-    .map((command) => command.trim())
-    .filter((command) => command.length > 0);
-
   const scriptPath = (isWindows
     ? (cfg.windowsScriptPath ?? cfg.scriptPath)
     : ((isMac ? cfg.macosScriptPath : isLinux ? cfg.linuxScriptPath : undefined) ?? cfg.unixScriptPath ?? cfg.scriptPath)
-  )?.trim();
-
-  if (commands.length === 0 && !scriptPath) return null;
-
+  )?.trim() || undefined;
   const macosTool = isLinux ? macosOnlyToolOnLinux(cfg) : null;
 
+  const steps: ResolvedSetupStep[] = [];
+  if (Array.isArray(cfg.steps) && cfg.steps.length > 0) {
+    steps.push(...resolveSetupSteps(cfg.steps, platform));
+    if (scriptPath) {
+      steps.push({
+        // Not a declared step's id (`script`, `script-file`, …).
+        id: uniqueStepId("setup:script", steps),
+        label: macosTool ? `Run setup script file (${MACOS_ON_LINUX_NOTE})` : "Run setup script file",
+        commands: [],
+        phase: "blocking",
+        runsScriptFile: true,
+      });
+    }
+  } else {
+    const commands = platformCommandList(cfg, platform);
+    if (commands.length > 0 || scriptPath) {
+      const count = commands.length + (scriptPath ? 1 : 0);
+      steps.push({
+        id: "setup-script",
+        label: `Run setup script (${count} command(s)${macosTool ? `, ${MACOS_ON_LINUX_NOTE}` : ""})`,
+        commands,
+        phase: "blocking",
+        runsScriptFile: Boolean(scriptPath),
+      });
+    }
+  }
+  if (steps.length === 0) return null;
+
   return {
-    commands,
+    steps,
     ...(scriptPath ? { scriptPath } : {}),
     injectPrimaryPath: cfg.injectPrimaryPath ?? false,
     ...(macosTool ? { macosOnlyOnLinux: macosTool } : {}),
   };
+}
+
+function uniqueStepId(base: string, steps: readonly ResolvedSetupStep[]): string {
+  let id = base;
+  for (let suffix = 2; steps.some((step) => step.id === id); suffix += 1) id = `${base}-${suffix}`;
+  return id;
+}
+
+type CommandLists = Pick<LaneSetupStep, "commands" | "unixCommands" | "macosCommands" | "linuxCommands" | "windowsCommands">;
+
+/** The most specific list wins: this OS's own, then macOS/Linux, then any OS. Trimmed, blanks dropped. */
+function platformCommandList(lists: CommandLists, platform: NodeJS.Platform): string[] {
+  const own = platform === "win32"
+    ? lists.windowsCommands
+    : (platform === "darwin" ? lists.macosCommands : platform === "linux" ? lists.linuxCommands : undefined) ?? lists.unixCommands;
+  return (own ?? lists.commands ?? [])
+    .map((command) => command.trim())
+    .filter((command) => command.length > 0);
+}
+
+function stepLabel(step: LaneSetupStep, commands: string[]): string {
+  const label = step.label?.trim();
+  if (label) return label;
+  const first = commands[0]!.replace(/\s+/g, " ");
+  const short = first.length > 80 ? `${first.slice(0, 79)}…` : first;
+  return commands.length > 1 ? `${short} (+${commands.length - 1})` : short;
+}
+
+/** The longest a Node timer waits: above it, it fires at once and would kill every command. */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/**
+ * A template's structured steps as they run here: steps with nothing to run on
+ * this platform drop out, the rest keep their declared order, phase and group.
+ */
+function resolveSetupSteps(steps: readonly LaneSetupStep[], platform: NodeJS.Platform): ResolvedSetupStep[] {
+  const resolved: ResolvedSetupStep[] = [];
+  steps.forEach((step, index) => {
+    if (!step || typeof step !== "object") return;
+    const commands = platformCommandList(step, platform);
+    if (commands.length === 0) return;
+    const group = step.group?.trim();
+    resolved.push({
+      id: uniqueStepId(`setup:${step.id?.trim() || String(index + 1)}`, resolved),
+      label: stepLabel(step, commands),
+      commands,
+      phase: step.phase === "background" ? "background" : "blocking",
+      ...(group ? { group } : {}),
+      ...(typeof step.timeoutMs === "number" && step.timeoutMs > 0 ? { timeoutMs: Math.min(step.timeoutMs, MAX_TIMER_MS) } : {}),
+    });
+  });
+  return resolved;
 }
 
 /** Extensions Windows can actually launch a script file with. */

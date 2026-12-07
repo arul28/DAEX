@@ -51,6 +51,7 @@ import type {
   LaneMountPointConfig,
   LaneCopyPathConfig,
   LaneSetupScriptConfig,
+  LaneSetupStep,
   LaneCleanupConfig,
   LaneTemplate,
   LaneType,
@@ -72,6 +73,7 @@ import type {
 import { AUTOMATION_TRIGGER_TYPES, NO_DEFAULT_LANE_TEMPLATE, isPullRequestTriggerType } from "../../../shared/types";
 import {
   laneSetupScriptIsConfigured,
+  laneSetupStepHasWork,
   PROJECT_CONFIG_CHANGED_ON_DISK,
 } from "../../../shared/types/config";
 import { mergeLaneEnvInitConfig } from "../lanes/laneEnvInitMerge";
@@ -1127,6 +1129,30 @@ function coerceLaneCopyPath(value: unknown): LaneCopyPathConfig | null {
   return { source, ...(dest ? { dest } : {}) };
 }
 
+function coerceLaneSetupStep(
+  value: unknown,
+  readCommands: (candidate: unknown) => string[] | undefined,
+): LaneSetupStep | null {
+  if (!isRecord(value)) return null;
+  const step: LaneSetupStep = {};
+  const id = asString(value.id)?.trim();
+  if (id) step.id = id;
+  const label = asString(value.label)?.trim();
+  if (label) step.label = label;
+  for (const field of LANE_SETUP_PLATFORM_FIELDS) {
+    const commands = readCommands(value[field.commandsKey]);
+    if (commands) step[field.commandsKey] = commands;
+  }
+  if (value.phase === "background" || value.phase === "blocking") step.phase = value.phase;
+  const group = asString(value.group)?.trim();
+  if (group) step.group = group;
+  if (typeof value.timeoutMs === "number" && Number.isFinite(value.timeoutMs) && value.timeoutMs > 0) {
+    // Kept as written; the run clamps it to what a timer can wait (`setupScriptConfig.ts`).
+    step.timeoutMs = Math.floor(value.timeoutMs);
+  }
+  return laneSetupStepHasWork(step) ? step : null;
+}
+
 /**
  * Setup scripts round-trip through config, so every field the template editor
  * writes has to survive parsing — dropping one here is why a configured setup
@@ -1155,6 +1181,14 @@ function coerceLaneSetupScript(value: unknown): LaneSetupScriptConfig | undefine
     if (scriptPath) parsed[field.scriptKey] = scriptPath;
   }
   if (asBool(value.injectPrimaryPath) === true) parsed.injectPrimaryPath = true;
+  // Structured steps keep every platform's list (a Windows-only step saved on
+  // a Mac must still reach Windows), and drop only steps with nothing to run.
+  if (Array.isArray(value.steps)) {
+    const steps = value.steps
+      .map((entry) => coerceLaneSetupStep(entry, readCommands))
+      .filter((entry): entry is LaneSetupStep => entry != null);
+    if (steps.length > 0) parsed.steps = steps;
+  }
 
   // `injectPrimaryPath` on its own configures nothing to run, so a config with
   // only that key is not a setup script — returning one would emit an empty

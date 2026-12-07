@@ -1,0 +1,150 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { LaneEnvInitEvent, LaneEnvInitProgress, LaneSummary } from "../../../shared/types";
+import { createLaneEnvironmentService } from "./laneEnvironmentService";
+
+// Real `/bin/sh` commands: the contracts here are process lifecycle (groups,
+// detach, teardown kills), which a mocked spawn would only echo back.
+const describePosix = describe.skipIf(process.platform === "win32");
+
+const LANE_ID = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+const roots: string[] = [];
+const services: Array<ReturnType<typeof createLaneEnvironmentService>> = [];
+
+afterEach(() => {
+  for (const service of services.splice(0)) service.dispose();
+  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+});
+
+function fixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-lane-env-"));
+  roots.push(root);
+  const projectRoot = path.join(root, "project");
+  const adeDir = path.join(projectRoot, ".ade");
+  const worktreePath = path.join(root, "lane");
+  fs.mkdirSync(adeDir, { recursive: true });
+  fs.mkdirSync(worktreePath, { recursive: true });
+  const events: LaneEnvInitEvent[] = [];
+  const logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as never;
+  const make = () => {
+    const service = createLaneEnvironmentService({ projectRoot, adeDir, logger, broadcastEvent: (event) => events.push(event) });
+    services.push(service);
+    return service;
+  };
+  const lane = { id: LANE_ID, name: "steps", branchRef: "ade/steps", worktreePath } as LaneSummary;
+  return { projectRoot, adeDir, worktreePath, events, make, lane };
+}
+
+const statuses = (progress: LaneEnvInitProgress) => progress.steps.map((step) => `${step.id}:${step.status}`);
+
+/**
+ * A step that marks itself started, then waits for every file in `waitFor`
+ * (bounded, so a broken run fails instead of hanging). Steps that wait on
+ * each other only finish when they run at the same time: no clock involved.
+ */
+const rendezvous = (name: string, waitFor: string[]) =>
+  `touch ${name}.started; for i in $(seq 1 100); do ok=1; for w in ${waitFor.join(" ")}; do [ -f "$w" ] || ok=0; done; [ "$ok" = 1 ] && echo ${name} > ${name}.txt && exit 0; sleep 0.05; done; exit 7`;
+
+describePosix("laneEnvironmentService setup steps", () => {
+  it("runs flat setup commands as the one blocking step they always were", async () => {
+    const f = fixture();
+    const progress = await f.make().initLaneEnvironment(f.lane, {
+      setupScript: { commands: ["echo one > a.txt", "echo two > b.txt"] },
+    }, {});
+    expect(progress.overallStatus).toBe("completed");
+    expect(progress.steps).toHaveLength(1);
+    expect(progress.steps[0]).toMatchObject({ id: "setup-script", kind: "setup-script", label: "Run setup script (2 command(s))", status: "completed" });
+    expect(progress.steps[0]!.phase).toBeUndefined();
+    expect(progress.steps[0]!.commands?.map((command) => command.status)).toEqual(["completed", "completed"]);
+    expect(progress.backgroundStatus).toBeUndefined();
+    expect(fs.readFileSync(path.join(f.worktreePath, "b.txt"), "utf8").trim()).toBe("two");
+  });
+
+  it("detaches at the blocking boundary, runs a group together, and finishes the background steps in the queue", async () => {
+    const f = fixture();
+    const service = f.make();
+    const early = await service.initLaneEnvironment(f.lane, {
+      setupScript: {
+        steps: [
+          { id: "first", commands: ["echo ready > ready.txt"] },
+          // Each waits for the other to start (and for the test's go): only a parallel group finishes.
+          { id: "a", commands: [rendezvous("a", ["b.started", "go"])], phase: "background", group: "deps" },
+          { id: "b", commands: [rendezvous("b", ["a.started", "go"])], phase: "background", group: "deps" },
+        ],
+      },
+    }, {}, { background: "detach", templateName: "Web" });
+
+    // Settled once the blocking step ran: the background steps still go on.
+    expect(early.overallStatus).toBe("running");
+    expect(early.backgroundStatus).toBe("running");
+    expect(early.blockingDoneAt).toBeTruthy();
+    expect(early.templateName).toBe("Web");
+    expect(fs.existsSync(path.join(f.worktreePath, "ready.txt"))).toBe(true);
+    expect(fs.existsSync(path.join(f.worktreePath, "a.txt"))).toBe(false);
+    fs.writeFileSync(path.join(f.worktreePath, "go"), "");
+
+    await vi.waitFor(() => expect(service.getProgress(LANE_ID)?.overallStatus).toBe("completed"), { timeout: 10_000 });
+    const done = service.getProgress(LANE_ID)!;
+    expect(statuses(done)).toEqual(["setup:first:completed", "setup:a:completed", "setup:b:completed"]);
+    expect(done.backgroundStatus).toBe("completed");
+    expect(fs.readFileSync(path.join(f.worktreePath, "b.txt"), "utf8").trim()).toBe("b");
+
+    // The last progress is on disk: a restarted brain still answers.
+    expect(f.make().getProgress(LANE_ID)?.overallStatus).toBe("completed");
+  });
+
+  it("a teardown while background steps run kills them, marks them cancelled, and never waits them out", async () => {
+    const f = fixture();
+    const service = f.make();
+    // More steps in one group than any concurrency cap (4): some wait in the queue.
+    const slow = Array.from({ length: 5 }, (_, index) => ({ id: `slow${index}`, commands: [`touch slow${index}.started; sleep 30`], phase: "background" as const, group: "slow" }));
+    const early = await service.initLaneEnvironment(f.lane, { setupScript: { steps: slow } }, {}, { background: "detach" });
+    expect(early.backgroundStatus).toBe("running");
+    await vi.waitFor(() => expect(service.getProgress(LANE_ID)?.steps.some((step) => step.status === "running")).toBe(true), { timeout: 5_000 });
+
+    // Resolves only once the run is gone: a queued step started after the
+    // abort would hold it for its whole 30 s (past the test's own timeout).
+    await service.cleanupLaneEnvironment(f.lane, undefined);
+
+    const ended = f.events.map((event) => event.progress).filter((progress) => progress.overallStatus === "failed").at(-1)!;
+    expect(ended.steps.map((step) => step.status)).toEqual(["skipped", "skipped", "skipped", "skipped", "skipped"]);
+    expect(ended.steps.every((step) => step.error === "Cancelled: lane is being torn down")).toBe(true);
+    // A queued step never started after the teardown's abort.
+    expect(fs.readdirSync(f.worktreePath).filter((name) => name.endsWith(".started")).length).toBeLessThan(5);
+    expect(ended.backgroundStatus).toBe("failed");
+    // Past the blocking boundary the agent has edited the lane: an unarchive
+    // must not re-run the whole init over that work.
+    expect(service.wasLastInitIncomplete(LANE_ID)).toBe(false);
+    // The teardown also forgets the lane's persisted status.
+    expect(fs.existsSync(path.join(f.adeDir, "lane-env-init-progress", `${LANE_ID}.json`))).toBe(false);
+  });
+
+  it("a background failure fails the run after the blocking boundary, and a run cut off by a restart reads as interrupted", async () => {
+    const f = fixture();
+    const service = f.make();
+    await service.initLaneEnvironment(f.lane, {
+      setupScript: { steps: [{ id: "bad", label: "Bad step", commands: ["echo nope >&2; exit 3"], phase: "background" }] },
+    }, {}, { background: "detach" });
+    await vi.waitFor(() => expect(service.getProgress(LANE_ID)?.overallStatus).toBe("failed"), { timeout: 5_000 });
+    const failed = service.getProgress(LANE_ID)!;
+    expect(failed.backgroundStatus).toBe("failed");
+    expect(failed.steps[0]!.error).toContain("exited with code 3");
+
+    // A file a dead brain left mid-run.
+    const file = path.join(f.adeDir, "lane-env-init-progress", `${LANE_ID}.json`);
+    const running = { ...failed, overallStatus: "running", backgroundStatus: "running", steps: [{ ...failed.steps[0]!, status: "running" }] };
+    fs.writeFileSync(file, JSON.stringify({ pid: 2 ** 22 + 7, progress: running }));
+    const read = f.make().getProgress(LANE_ID)!;
+    expect(read.overallStatus).toBe("failed");
+    expect(read.steps[0]!.status).toBe("failed");
+    expect(read.steps[0]!.error).toMatch(/^Interrupted/);
+
+    // A live pid in a file silent for over a day is a recycled pid, not the writer.
+    fs.writeFileSync(file, JSON.stringify({ pid: process.ppid, progress: running }));
+    const dayAgo = new Date(Date.now() - 25 * 60 * 60_000);
+    fs.utimesSync(file, dayAgo, dayAgo);
+    expect(f.make().getProgress(LANE_ID)!.overallStatus).toBe("failed");
+  });
+});
