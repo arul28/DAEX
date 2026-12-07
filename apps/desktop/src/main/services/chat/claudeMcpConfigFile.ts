@@ -113,3 +113,34 @@ export function pruneStaleClaudeMcpConfigFiles(
     }
   }
 }
+
+/**
+ * Non-blocking counterpart to `pruneStaleClaudeMcpConfigFiles` for startup
+ * sweeps off the constructor critical path.
+ */
+export async function pruneStaleClaudeMcpConfigFilesAsync(
+  dir: string,
+  maxAgeMs: number,
+  liveCommandLines: string | null,
+  now = Date.now(),
+): Promise<void> {
+  let names: string[];
+  try {
+    names = await fs.promises.readdir(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    const file = path.join(dir, name);
+    try {
+      const stat = await fs.promises.stat(file);
+      const age = now - stat.mtimeMs;
+      if (age < 60_000) continue;
+      const unused = liveCommandLines != null ? !liveCommandLines.includes(name) : age > maxAgeMs;
+      if (unused) await fs.promises.rm(file, { force: true });
+    } catch {
+      // Another brain removed it first.
+    }
+  }
+}

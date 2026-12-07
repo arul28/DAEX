@@ -3,6 +3,11 @@ import path from "node:path";
 import type { AppleDeviceCleanupResult, AppleLaneDevice } from "../../../shared/types/iosSimulator";
 import { APPLE_DEVICE_CLEANUP_INTERVAL_MS, isAdeOwnedLaneDevice } from "../../../shared/types/iosSimulator";
 import { appleDeviceDataRoot, parseSimctlDevices } from "./appleSimulatorCatalog";
+import {
+  appleMarkerIsProject,
+  appleMarkerMovedToProject,
+  listAppleDeviceMarkersAsync,
+} from "./appleDeviceMarker";
 import type { LaneDeviceRegistry } from "./laneDeviceRegistry";
 import { createPerKeyThrottle, deviceIdleMsFromEnv, startDeviceMaintenanceTimers } from "../device/deviceMaintenance";
 import {
@@ -315,6 +320,8 @@ export type LaneDeviceMaintenanceDeps = {
    * With `onlyWatchedStreams`, a stream nobody is viewing does not count.
    */
   isBusyHere: (udid: string, options?: { onlyWatchedStreams?: boolean }) => boolean;
+  /** Project root used to detect marked leftover simulators belonging to this project. */
+  projectRoot?: string | null;
   deviceDataRoot?: string | null;
   idleMs?: number;
   now?: () => number;
@@ -332,6 +339,10 @@ export function createLaneDeviceMaintenance(deps: LaneDeviceMaintenanceDeps) {
   const startedAt = now();
   const touchThrottle = createPerKeyThrottle(TOUCH_THROTTLE_MS, now);
   let stopTimers: (() => void) | null = null;
+  let started = false;
+  let stopped = false;
+  let refreshInFlight: Promise<void> | null = null;
+  let refreshQueued = false;
   let cleanupRunning: Promise<AppleDeviceCleanupResult> | null = null;
 
   const activityFile = (udid: string) => path.join(root(), udid, APPLE_DEVICE_ACTIVITY_FILE);
@@ -541,19 +552,99 @@ export function createLaneDeviceMaintenance(deps: LaneDeviceMaintenanceDeps) {
     return result;
   };
 
-  const start = (): void => {
-    if (stopTimers) return;
-    stopTimers = startDeviceMaintenanceTimers([
-      { firstMs: CLEANUP_FIRST_MS, everyMs: CLEANUP_TICK_MS, run: () => runCleanup() },
-      ...(idleMs > 0 ? [{ everyMs: IDLE_TICK_MS, run: () => runIdlePass() }] : []),
-    ], (error) => {
-      deps.logger.warn("apple.lane_device_maintenance_failed", {
+  /**
+   * Whether this project actually has any iOS simulator maintenance work:
+   * bound lane/extra rows, or an active (non-kept) marker pointing to this
+   * project root. Mirrors Android's `androidLaneMaintenance.ts` so non-iOS
+   * projects arm zero background timers and never spawn `xcrun simctl`.
+   */
+  const wantedAsync = async (): Promise<boolean> => {
+    if (deps.laneDevices.list().length > 0) return true;
+    const projectRoot = deps.projectRoot?.trim();
+    if (!projectRoot) return false;
+    const markers = await listAppleDeviceMarkersAsync(root());
+    return markers.some(({ marker }) => (
+      !marker.keptAt
+      && (appleMarkerIsProject(marker, projectRoot) || appleMarkerMovedToProject(marker, projectRoot))
+    ));
+  };
+
+  const applyArmed = (want: boolean): void => {
+    if (!started || stopped) return;
+    if (want && !stopTimers) {
+      stopTimers = startDeviceMaintenanceTimers([
+        {
+          firstMs: CLEANUP_FIRST_MS,
+          everyMs: CLEANUP_TICK_MS,
+          run: () => runCleanup().finally(() => refresh()),
+        },
+        ...(idleMs > 0
+          ? [{ everyMs: IDLE_TICK_MS, run: () => runIdlePass().finally(() => refresh()) }]
+          : []),
+      ], (error) => {
+        deps.logger.warn("apple.lane_device_maintenance_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+      deps.logger.info("apple.lane_device_maintenance_armed", { armed: true });
+    } else if (!want && stopTimers) {
+      stopTimers();
+      stopTimers = null;
+      deps.logger.info("apple.lane_device_maintenance_armed", { armed: false });
+    }
+  };
+
+  /**
+   * Re-evaluates whether background maintenance timers should be armed.
+   * Called on startup, on every device create/attach/detach/delete, and after
+   * each pass so timers arm dynamically and stop once the last device goes.
+   */
+  const refresh = (): void => {
+    if (!started || stopped) return;
+    // Fast synchronous path: if this project holds any bound lane or extra
+    // device row, arm immediately without touching CoreSimulator on disk.
+    try {
+      if (deps.laneDevices.list().length > 0) {
+        applyArmed(true);
+        return;
+      }
+    } catch (error) {
+      deps.logger.warn("apple.lane_device_maintenance_check_failed", {
         error: error instanceof Error ? error.message : String(error),
       });
-    });
+      return;
+    }
+    if (refreshInFlight) {
+      refreshQueued = true;
+      return;
+    }
+    refreshInFlight = (async () => {
+      try {
+        const want = await wantedAsync();
+        applyArmed(want);
+      } catch (error) {
+        deps.logger.warn("apple.lane_device_maintenance_check_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        refreshInFlight = null;
+        if (refreshQueued && started && !stopped) {
+          refreshQueued = false;
+          refresh();
+        }
+      }
+    })();
+  };
+
+  const start = (): void => {
+    if (started || stopped) return;
+    started = true;
+    refresh();
   };
 
   const stop = (): void => {
+    stopped = true;
+    refreshQueued = false;
     stopTimers?.();
     stopTimers = null;
   };
@@ -581,6 +672,7 @@ export function createLaneDeviceMaintenance(deps: LaneDeviceMaintenanceDeps) {
     runCleanup,
     powerOffForMemory,
     files,
+    refresh,
     start,
     stop,
   };

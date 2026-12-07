@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type ChildProcessByStdio } from "node:child_process";
+import { execFile, spawn, spawnSync, type ChildProcessByStdio } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,22 +10,48 @@ import { signalProcessGroup } from "../shared/utils";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { createPrivateKeyStreamFilter, scrubOutputTail } from "../../../shared/sentry/scrub";
 import { withClaudePassEnv } from "../claudePass/claudePassLaunch";
-import { moveClaudeMcpConfigOffArgv, pruneStaleClaudeMcpConfigFiles, removeClaudeMcpConfigFiles } from "./claudeMcpConfigFile";
+import {
+  moveClaudeMcpConfigOffArgv,
+  pruneStaleClaudeMcpConfigFilesAsync,
+  removeClaudeMcpConfigFiles,
+} from "./claudeMcpConfigFile";
 import { holdToolInstallsWhileRunning } from "../../../../../ade-cli/src/services/tools/inUse";
 
 /**
  * Every process's command line, for the MCP config sweep; null on Windows or
  * when `ps` fails. Skipped when the folder holds nothing to sweep.
  */
-function readLiveCommandLines(platform: NodeJS.Platform): string | null {
+async function readLiveCommandLinesAsync(dir: string, platform: NodeJS.Platform): Promise<string | null> {
   if (platform === "win32") return null;
   try {
-    if (!fs.readdirSync(claudeMcpConfigDir()).length) return null;
+    const entries = await fs.promises.readdir(dir);
+    if (!entries.some((name) => name.endsWith(".json"))) return null;
   } catch {
     return null;
   }
-  const result = spawnSync("ps", ["-axww", "-o", "args="], { encoding: "utf8", timeout: 3_000, maxBuffer: 32 * 1024 * 1024 });
-  return result.status === 0 && typeof result.stdout === "string" ? result.stdout : null;
+  return await new Promise<string | null>((resolve) => {
+    execFile(
+      "ps",
+      ["-axww", "-o", "args="],
+      { encoding: "utf8", timeout: 3_000, maxBuffer: 32 * 1024 * 1024 },
+      (error, stdout) => {
+        resolve(!error && typeof stdout === "string" ? stdout : null);
+      },
+    );
+  });
+}
+
+function scheduleStaleClaudeMcpConfigPrune(platform: NodeJS.Platform): void {
+  const dir = claudeMcpConfigDir();
+  const timer = setImmediate(() => {
+    void (async () => {
+      const liveCommandLines = await readLiveCommandLinesAsync(dir, platform);
+      await pruneStaleClaudeMcpConfigFilesAsync(dir, CLAUDE_MCP_CONFIG_MAX_AGE_MS, liveCommandLines);
+    })().catch(() => {
+      // Best-effort startup cleanup; never surface as an unhandled rejection.
+    });
+  });
+  timer.unref?.();
 }
 
 /**
@@ -252,7 +278,7 @@ export function createClaudeSubprocessReaper(args: {
   const platform = args.platform ?? process.platform;
   const isWindows = platform === "win32";
   const killGraceMs = args.killGraceMs ?? 5_000;
-  pruneStaleClaudeMcpConfigFiles(claudeMcpConfigDir(), CLAUDE_MCP_CONFIG_MAX_AGE_MS, readLiveCommandLines(platform));
+  scheduleStaleClaudeMcpConfigPrune(platform);
   const spawnProcess = args.spawnProcess ?? spawn;
   const setTimer = args.setTimer ?? setTimeout;
   const clearTimer = args.clearTimer ?? clearTimeout;

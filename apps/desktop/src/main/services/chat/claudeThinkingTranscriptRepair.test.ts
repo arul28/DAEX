@@ -3,7 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  clearClaudeTranscriptRepairCacheForTests,
   isCorruptThinkingTranscriptError,
+  repairClaudeTranscriptFileAsync,
   repairClaudeTranscriptFileSync,
   repairClaudeTranscriptLines,
   resolveClaudeSdkTranscriptPath,
@@ -182,6 +184,36 @@ describe("repairClaudeTranscriptFileSync", () => {
   it("returns a no-op result for a missing file", () => {
     const result = repairClaudeTranscriptFileSync(path.join(dir, "nope.jsonl"));
     expect(result.repaired).toBe(false);
+  });
+
+  it("streams async repair, caches clean files by stat, and invalidates on subsequent corruption", async () => {
+    clearClaudeTranscriptRepairCacheForTests();
+    const file = path.join(dir, "async-session.jsonl");
+    const healthy = [
+      JSON.stringify({ type: "user", uuid: "u0", message: { role: "user", content: [{ type: "text", text: "go" }] } }),
+      assistant("msg_1", "a1", thinking("SIG-A")),
+      "",
+    ].join("\n");
+    fs.writeFileSync(file, healthy, "utf8");
+
+    expect((await repairClaudeTranscriptFileAsync(file, makeCounter())).repaired).toBe(false);
+    // Warm cache hit on unchanged file
+    expect((await repairClaudeTranscriptFileAsync(file, makeCounter())).repaired).toBe(false);
+
+    // Append a corrupt duplicate-id response — size/mtime changes, so cache must invalidate and repair.
+    const corrupt = [
+      healthy.trimEnd(),
+      toolResult("u1", "toolu_1"),
+      assistant("msg_1", "a2", toolUse("toolu_2", "Bash")),
+      "",
+    ].join("\n");
+    fs.writeFileSync(file, corrupt, "utf8");
+
+    const repaired = await repairClaudeTranscriptFileAsync(file, makeCounter());
+    expect(repaired.repaired).toBe(true);
+    expect(repaired.responsesRekeyed).toBe(1);
+    expect(fs.existsSync(`${file}.corrupt.bak`)).toBe(true);
+    expect((await repairClaudeTranscriptFileAsync(file, makeCounter())).repaired).toBe(false);
   });
 });
 

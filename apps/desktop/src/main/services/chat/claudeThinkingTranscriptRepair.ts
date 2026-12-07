@@ -34,6 +34,62 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 
+const MAX_CLEAN_TRANSCRIPT_CACHE_ENTRIES = 512;
+const STREAM_YIELD_LINE_INTERVAL = 1_024;
+const STREAM_YIELD_BUDGET_MS = 8;
+
+type CleanTranscriptCacheEntry = {
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+};
+
+/**
+ * Bounded LRU cache of Claude SDK transcripts already verified free of reused
+ * assistant `message.id` collisions, keyed by file path and validated against
+ * `(size, mtimeMs, ctimeMs)`. Avoids re-reading multi-MB healthy transcripts on
+ * every resume/prewarm while immediately invalidating on any append or rewrite.
+ */
+const cleanTranscriptCache = new Map<string, CleanTranscriptCacheEntry>();
+
+function isCleanTranscriptCached(filePath: string, stat: fs.Stats): boolean {
+  const cached = cleanTranscriptCache.get(filePath);
+  if (!cached) return false;
+  if (
+    cached.size !== stat.size
+    || cached.mtimeMs !== stat.mtimeMs
+    || cached.ctimeMs !== stat.ctimeMs
+  ) {
+    cleanTranscriptCache.delete(filePath);
+    return false;
+  }
+  // Refresh LRU order.
+  cleanTranscriptCache.delete(filePath);
+  cleanTranscriptCache.set(filePath, cached);
+  return true;
+}
+
+function rememberCleanTranscript(filePath: string, stat: fs.Stats): void {
+  cleanTranscriptCache.delete(filePath);
+  cleanTranscriptCache.set(filePath, {
+    size: stat.size,
+    mtimeMs: stat.mtimeMs,
+    ctimeMs: stat.ctimeMs,
+  });
+  if (cleanTranscriptCache.size > MAX_CLEAN_TRANSCRIPT_CACHE_ENTRIES) {
+    const oldest = cleanTranscriptCache.keys().next();
+    if (!oldest.done) cleanTranscriptCache.delete(oldest.value);
+  }
+}
+
+export function clearClaudeTranscriptRepairCacheForTests(): void {
+  cleanTranscriptCache.clear();
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
 export interface ClaudeTranscriptRepairResult {
   /** True when at least one reused message id was un-merged and the file rewritten. */
   repaired: boolean;
@@ -68,7 +124,7 @@ export function repairClaudeTranscriptLines(
   lines: string[],
   makeId: () => string = defaultMakeId,
 ): { changed: boolean; lines: string[]; result: ClaudeTranscriptRepairResult } {
-  const out = lines.slice();
+  let out: string[] | null = null;
 
   // Message ids already claimed by a response we've fully entered.
   const claimedIds = new Set<string>();
@@ -80,7 +136,9 @@ export function repairClaudeTranscriptLines(
   let runReplacementId: string | null = null;
 
   for (let i = 0; i < lines.length; i += 1) {
-    const text = lines[i]?.trim();
+    const rawLine = lines[i];
+    if (!rawLine || !rawLine.includes('"role"')) continue;
+    const text = rawLine.trim();
     if (!text) continue;
 
     let obj: any;
@@ -123,6 +181,7 @@ export function repairClaudeTranscriptLines(
 
     if (runReplacementId && obj.message && msgId !== runReplacementId) {
       obj.message.id = runReplacementId;
+      out ??= lines.slice();
       out[i] = JSON.stringify(obj);
       changed = true;
     }
@@ -130,7 +189,7 @@ export function repairClaudeTranscriptLines(
 
   return {
     changed,
-    lines: out,
+    lines: out ?? lines,
     result: { repaired: changed, responsesRekeyed, reusedMessageIds: reusedIds.size },
   };
 }
@@ -235,6 +294,207 @@ export function repairClaudeResumeTranscript(
   const filePath = resolveClaudeSdkTranscriptPath(sessionId, cwd, configHome);
   if (!filePath) return NO_OP;
   return repairClaudeTranscriptFileSync(filePath, makeId);
+}
+
+/**
+ * Non-blocking counterpart to `resolveClaudeSdkTranscriptPath`.
+ */
+export async function resolveClaudeSdkTranscriptPathAsync(
+  sessionId: string | null | undefined,
+  cwd: string | null | undefined,
+  configHome?: string | null,
+): Promise<string | null> {
+  const id = typeof sessionId === "string" ? sessionId.trim() : "";
+  if (!id) return null;
+  if (!/^[A-Za-z0-9_-]+$/.test(id)) return null;
+
+  const configDir = configHome?.trim()
+    || (process.env.CLAUDE_CONFIG_DIR?.trim().length
+      ? process.env.CLAUDE_CONFIG_DIR.trim()
+      : path.join(os.homedir(), ".claude"));
+  const projectsDir = path.join(configDir, "projects");
+
+  if (cwd && cwd.trim().length) {
+    const slug = cwd.replace(/[^a-zA-Z0-9]/g, "-");
+    const direct = path.join(projectsDir, slug, `${id}.jsonl`);
+    try {
+      await fs.promises.access(direct);
+      return direct;
+    } catch {
+      // Fall through to projectsDir scan.
+    }
+  }
+
+  try {
+    const entries = await fs.promises.readdir(projectsDir);
+    for (const entry of entries) {
+      const candidate = path.join(projectsDir, entry, `${id}.jsonl`);
+      try {
+        await fs.promises.access(candidate);
+        return candidate;
+      } catch {
+        // Continue scanning.
+      }
+    }
+  } catch {
+    /* projects dir missing — nothing to repair */
+  }
+  return null;
+}
+
+/**
+ * Stream-scan a Claude SDK transcript file for reused assistant `message.id`
+ * collisions without buffering lines in memory or blocking the event loop.
+ */
+async function hasDuplicateAssistantMessageIdAsync(filePath: string): Promise<boolean> {
+  const claimedIds = new Set<string>();
+  let insideAssistantRun = false;
+  let linesSinceYield = 0;
+  let lastYieldAt = Date.now();
+
+  const inspectLine = (rawLine: string): boolean => {
+    if (!rawLine || !rawLine.includes('"role"')) return false;
+    const text = rawLine.trim();
+    if (!text) return false;
+
+    let obj: any;
+    try {
+      obj = JSON.parse(text);
+    } catch {
+      return false;
+    }
+
+    const role: unknown = obj?.message?.role;
+    if (role !== "assistant" && role !== "user") return false;
+
+    if (role === "user") {
+      insideAssistantRun = false;
+      return false;
+    }
+
+    const msgId: string | null = typeof obj.message?.id === "string" ? obj.message.id : null;
+    if (!insideAssistantRun) {
+      insideAssistantRun = true;
+      if (msgId && claimedIds.has(msgId)) {
+        return true;
+      }
+      if (msgId) claimedIds.add(msgId);
+    }
+    return false;
+  };
+
+  const stream = fs.createReadStream(filePath, { encoding: "utf8", highWaterMark: 64 * 1024 });
+  let carry = "";
+  try {
+    for await (const chunk of stream) {
+      const data = carry + (typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+      let start = 0;
+      let newlineIndex = data.indexOf("\n", start);
+      while (newlineIndex !== -1) {
+        const lineEnd = newlineIndex > start && data.charCodeAt(newlineIndex - 1) === 13
+          ? newlineIndex - 1
+          : newlineIndex;
+        if (inspectLine(data.slice(start, lineEnd))) return true;
+        start = newlineIndex + 1;
+        linesSinceYield += 1;
+        if (linesSinceYield >= STREAM_YIELD_LINE_INTERVAL) {
+          linesSinceYield = 0;
+          const now = Date.now();
+          if (now - lastYieldAt >= STREAM_YIELD_BUDGET_MS) {
+            await yieldToEventLoop();
+            lastYieldAt = Date.now();
+          }
+        }
+        newlineIndex = data.indexOf("\n", start);
+      }
+      carry = data.slice(start);
+    }
+    if (carry.length > 0) {
+      const finalLine = carry.endsWith("\r") ? carry.slice(0, -1) : carry;
+      if (inspectLine(finalLine)) return true;
+    }
+    return false;
+  } finally {
+    stream.destroy();
+  }
+}
+
+/**
+ * Best-effort, async streaming repair of a transcript file on disk.
+ *
+ * Uses a bounded `(filePath, size, mtimeMs, ctimeMs)` clean-file cache so
+ * healthy transcripts already verified clean cost a single `stat()` call.
+ * On cache miss, streams the JSONL file with periodic event-loop yields and
+ * only loads/rewrites the file when an actual reused assistant `message.id`
+ * collision is detected. Never throws.
+ */
+export async function repairClaudeTranscriptFileAsync(
+  filePath: string,
+  makeId: () => string = defaultMakeId,
+): Promise<ClaudeTranscriptRepairResult> {
+  try {
+    if (!filePath) return NO_OP;
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(filePath);
+    } catch {
+      return NO_OP;
+    }
+    if (!stat.isFile()) return NO_OP;
+    if (isCleanTranscriptCached(filePath, stat)) return NO_OP;
+
+    const needsRepair = await hasDuplicateAssistantMessageIdAsync(filePath);
+    if (!needsRepair) {
+      rememberCleanTranscript(filePath, stat);
+      return NO_OP;
+    }
+
+    const raw = await fs.promises.readFile(filePath, "utf8");
+    const { changed, lines, result } = repairClaudeTranscriptLines(raw.split("\n"), makeId);
+    if (!changed) {
+      const latestStat = await fs.promises.stat(filePath).catch(() => stat);
+      rememberCleanTranscript(filePath, latestStat);
+      return NO_OP;
+    }
+
+    const backup = `${filePath}.corrupt.bak`;
+    try {
+      await fs.promises.copyFile(filePath, backup, fs.constants.COPYFILE_EXCL);
+    } catch {
+      /* backup already exists or is best-effort */
+    }
+
+    const tmp = `${filePath}.repair-${process.pid}-${randomUUID()}.tmp`;
+    try {
+      await fs.promises.writeFile(tmp, lines.join("\n"), "utf8");
+      await fs.promises.rename(tmp, filePath);
+    } catch (writeError) {
+      try {
+        await fs.promises.unlink(tmp);
+      } catch {
+        /* ignore */
+      }
+      throw writeError;
+    }
+
+    const repairedStat = await fs.promises.stat(filePath).catch(() => null);
+    if (repairedStat) rememberCleanTranscript(filePath, repairedStat);
+    return result;
+  } catch {
+    return NO_OP;
+  }
+}
+
+/** Async streaming resolve + repair of a resume target. Best-effort; never throws. */
+export async function repairClaudeResumeTranscriptAsync(
+  sessionId: string | null | undefined,
+  cwd: string | null | undefined,
+  configHome?: string | null,
+  makeId: () => string = defaultMakeId,
+): Promise<ClaudeTranscriptRepairResult> {
+  const filePath = await resolveClaudeSdkTranscriptPathAsync(sessionId, cwd, configHome);
+  if (!filePath) return NO_OP;
+  return repairClaudeTranscriptFileAsync(filePath, makeId);
 }
 
 /**

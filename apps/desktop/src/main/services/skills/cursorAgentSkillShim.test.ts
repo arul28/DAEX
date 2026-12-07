@@ -5,11 +5,14 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { symlinksSupported } from "../../../test/symlinks";
 import { cursorSdkSettingSources } from "../chat/cursorSdkPolicy";
 import {
+  clearCursorAgentSkillShimCacheForTests,
   cursorAgentSkillShimRoot,
   cursorAgentSkillShimSkillsDir,
   cursorLoadsProjectSkills,
   prepareCursorAgentSkillShim,
+  prepareCursorAgentSkillShimAsync,
   resolveCursorAgentSkillDirs,
+  resolveCursorAgentSkillDirsAsync,
 } from "./cursorAgentSkillShim";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 
@@ -285,5 +288,28 @@ describe("resolveCursorAgentSkillDirs", () => {
     expect(decision.dirs).toEqual([]);
     expect(decision.reason).toBeTruthy();
     expect(decision.reason).not.toBe("no_existing_roots");
+  });
+
+  it("async path materializes, hits stat-signature cache for aged files, and refreshes on change", async () => {
+    clearCursorAgentSkillShimCacheForTests();
+    const skillFile = path.join(bundled, "ade-browser", "SKILL.md");
+    const past = new Date(Date.now() - 10_000);
+    fs.utimesSync(skillFile, past, past);
+
+    const first = await resolveCursorAgentSkillDirsAsync({
+      personalSession: false,
+      settingSources: NORMAL_SOURCES,
+      skillRoots: [bundled],
+      shimRoot,
+    });
+    expect(first).toMatchObject({ delivered: true, dirs: [shimRoot], skillCount: 1, refreshed: true });
+
+    const second = await prepareCursorAgentSkillShimAsync({ skillRoots: [bundled], shimRoot });
+    expect(second).toMatchObject({ ok: true, refreshed: false });
+
+    fs.writeFileSync(skillFile, "v2\n");
+    const third = await prepareCursorAgentSkillShimAsync({ skillRoots: [bundled], shimRoot });
+    expect(third).toMatchObject({ ok: true, refreshed: true });
+    expect(fs.readFileSync(path.join(cursorAgentSkillShimSkillsDir(shimRoot), "ade-browser", "SKILL.md"), "utf8")).toBe("v2\n");
   });
 });

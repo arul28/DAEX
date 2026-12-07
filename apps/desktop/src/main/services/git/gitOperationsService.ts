@@ -1,9 +1,12 @@
+import fs from "node:fs";
 import path from "node:path";
 import { lookupOpenPrForBranch } from "./ghOpenPrLookup";
 import { resolveGithubSshAliasUrl } from "../github/githubSshAlias";
 import { runGitPushOrThrow } from "./gitPushFailure";
 import { branchNameFromHeadRef, getHeadSha, gitBranchRefsIdentity, gitStdoutOrThrow, resolveGitCommit, runGit, runGitOrThrow, runGitRepoCached } from "./git";
-import { readHeadSymbolicRefViaFs, resolveGitDirViaFs } from "./gitHeadFs";
+import { readHeadSymbolicRefAndCommonDirViaFs, readHeadSymbolicRefViaFs, resolveGitDirViaFs } from "./gitHeadFs";
+import { GIT_ENGLISH_MESSAGES_ENV } from "./gitReadEnv";
+import { pathKey } from "../shared/pathCompare";
 import { isGitWorktreeRoot } from "./gitWorktreeRoot";
 import { detectConflictKind } from "./gitConflictState";
 import { runGitWithGithubAuthFallbackOrThrow } from "./gitTransportAuth";
@@ -111,6 +114,124 @@ function configuredUpstreamRef(remote: string, mergeRef: string): string | null 
   const branch = mergeRef.trim().replace(/^refs\/heads\//, "");
   if (!normalizedRemote || !branch) return null;
   return normalizedRemote === "." ? branch : `${normalizedRemote}/${branch}`;
+}
+
+type ForEachRefUpstreamEntry = {
+  upstreamShort: string;
+  track: string;
+  remoteName: string;
+  remoteRef: string;
+};
+
+type RepoSyncConfigInfo = {
+  worktreeConfigEnabled: boolean;
+  hasIncludes: boolean;
+  branchesWithConfiguredUpstream: Set<string>;
+};
+
+/**
+ * Inspect `<commonDir>/config` with zero git spawns to detect:
+ * - `extensions.worktreeConfig = true` (per-worktree config overrides require per-lane fallback)
+ * - `[include]` / `[includeIf ...]` directives
+ * - branches with explicit `remote` + `merge` entries (so broken/unfetched remotes
+ *   where `for-each-ref` emits an empty upstream still resolve `upstreamState: "missing"`).
+ */
+async function readRepoSyncConfigInfo(commonDir: string): Promise<RepoSyncConfigInfo | null> {
+  let raw: string;
+  try {
+    raw = await fs.promises.readFile(path.join(commonDir, "config"), "utf8");
+  } catch {
+    return null;
+  }
+  let worktreeConfigEnabled = false;
+  let hasIncludes = false;
+  let section: "other" | "extensions" | "branch" = "other";
+  let currentBranch: string | null = null;
+  const branchKeys = new Map<string, { hasRemote: boolean; hasMerge: boolean }>();
+
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith(";")) continue;
+    if (line.startsWith("[")) {
+      const headerMatch = /^\[([A-Za-z0-9-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\]/.exec(line);
+      if (!headerMatch) {
+        section = "other";
+        currentBranch = null;
+        continue;
+      }
+      const sectionName = (headerMatch[1] ?? "").toLowerCase();
+      if (sectionName === "extensions") {
+        section = "extensions";
+        currentBranch = null;
+      } else if (sectionName === "branch" && typeof headerMatch[2] === "string") {
+        section = "branch";
+        currentBranch = headerMatch[2].replace(/\\(.)/g, "$1");
+      } else {
+        if (sectionName === "include" || sectionName === "includeif") {
+          hasIncludes = true;
+        }
+        section = "other";
+        currentBranch = null;
+      }
+      continue;
+    }
+
+    const eqIdx = line.indexOf("=");
+    const key = (eqIdx >= 0 ? line.slice(0, eqIdx) : line).trim().toLowerCase();
+    const value = eqIdx >= 0 ? line.slice(eqIdx + 1).replace(/\s*[#;].*$/, "").trim().toLowerCase() : "";
+
+    if (section === "extensions" && key === "worktreeconfig") {
+      if (eqIdx < 0 || value === "true" || value === "yes" || value === "on" || value === "1") {
+        worktreeConfigEnabled = true;
+      }
+    } else if (section === "branch" && currentBranch) {
+      if (key === "remote" || key === "merge") {
+        let entry = branchKeys.get(currentBranch);
+        if (!entry) {
+          entry = { hasRemote: false, hasMerge: false };
+          branchKeys.set(currentBranch, entry);
+        }
+        if (key === "remote") entry.hasRemote = true;
+        if (key === "merge") entry.hasMerge = true;
+      }
+    }
+  }
+
+  const branchesWithConfiguredUpstream = new Set<string>();
+  for (const [branch, state] of branchKeys) {
+    if (state.hasRemote && state.hasMerge) {
+      branchesWithConfiguredUpstream.add(branch);
+    }
+  }
+
+  return { worktreeConfigEnabled, hasIncludes, branchesWithConfiguredUpstream };
+}
+
+function parseForEachRefTrackCounts(track: string): { ahead: number; behind: number } | null {
+  const trimmed = track.trim();
+  if (!trimmed) return { ahead: 0, behind: 0 };
+  const match = /^\[(?:ahead (\d+))?(?:,\s*)?(?:behind (\d+))?\]$/.exec(trimmed);
+  if (!match || (!match[1] && !match[2])) return null;
+  const ahead = match[1] ? Number.parseInt(match[1], 10) : 0;
+  const behind = match[2] ? Number.parseInt(match[2], 10) : 0;
+  if (!Number.isFinite(ahead) || !Number.isFinite(behind)) return null;
+  return { ahead: Math.max(0, ahead), behind: Math.max(0, behind) };
+}
+
+function parseForEachRefUpstreamOutput(stdout: string): Map<string, ForEachRefUpstreamEntry> {
+  const map = new Map<string, ForEachRefUpstreamEntry>();
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    if (!rawLine) continue;
+    const [branch, upstreamShort = "", track = "", remoteName = "", remoteRef = ""] = rawLine.split("\u001f");
+    if (!branch) continue;
+    map.set(branch, {
+      upstreamShort: upstreamShort.trim(),
+      track: track.trim(),
+      remoteName: remoteName.trim(),
+      remoteRef: remoteRef.trim(),
+    });
+  }
+  return map;
 }
 
 function ensureRelativeRepoPath(relPath: string): string {
@@ -1279,8 +1400,232 @@ export function createGitOperationsService({
     async getSyncStatuses(args: GitSyncStatusesArgs): Promise<GitSyncStatuses> {
       const laneIds = normalizeSyncStatusLaneIds(args);
       const skipRecommendation = args.skipRecommendation === true;
-      return settleLaneSyncStatuses(laneIds, async (laneId) =>
-        service.getSyncStatus(skipRecommendation ? { laneId, skipRecommendation: true } : { laneId }));
+      const getOne = (laneId: string) =>
+        service.getSyncStatus(skipRecommendation ? { laneId, skipRecommendation: true } : { laneId });
+
+      if (laneIds.length <= 1) {
+        return settleLaneSyncStatuses(laneIds, getOne);
+      }
+
+      const cacheMode = skipRecommendation ? "counts" : "default";
+      const cacheKeyFor = (laneId: string) => `sync-status:${laneId}:${cacheMode}`;
+      const results: GitSyncStatuses = {};
+      const cachedPromises: Array<Promise<void>> = [];
+      const uncachedLaneIds: string[] = [];
+      const now = Date.now();
+
+      for (const laneId of laneIds) {
+        const cached = laneReadCache.get(cacheKeyFor(laneId)) as CachedReadEntry<GitUpstreamSyncStatus> | undefined;
+        if (cached?.promise) {
+          cachedPromises.push(
+            cached.promise.then(
+              (value) => {
+                results[laneId] = value;
+              },
+              () => {
+                results[laneId] = null;
+              },
+            ),
+          );
+        } else if (cached && cached.value !== undefined && cached.expiresAt > now) {
+          results[laneId] = cached.value;
+        } else {
+          uncachedLaneIds.push(laneId);
+        }
+      }
+
+      if (uncachedLaneIds.length <= 1) {
+        const settled = await Promise.all([
+          ...cachedPromises,
+          ...uncachedLaneIds.map(async (laneId) => {
+            try {
+              results[laneId] = await getOne(laneId);
+            } catch {
+              results[laneId] = null;
+            }
+          }),
+        ]);
+        void settled;
+        return Object.fromEntries(laneIds.map((laneId) => [laneId, results[laneId] ?? null]));
+      }
+
+      type BatchLaneCandidate = {
+        laneId: string;
+        lane: LaneInfo;
+        branch: string;
+      };
+      const groupsByCommonDir = new Map<string, { commonDir: string; lanes: BatchLaneCandidate[] }>();
+      const fallbackLaneIds: string[] = [];
+
+      await Promise.all(
+        uncachedLaneIds.map(async (laneId) => {
+          let lane: LaneInfo;
+          try {
+            lane = laneService.getLaneBaseAndBranch(laneId);
+          } catch {
+            results[laneId] = null;
+            return;
+          }
+          const head = await readHeadSymbolicRefAndCommonDirViaFs(lane.worktreePath);
+          if (head.status !== "ok" || !head.ref.startsWith("refs/heads/")) {
+            fallbackLaneIds.push(laneId);
+            return;
+          }
+          const branch = head.ref.slice("refs/heads/".length);
+          const groupKey = pathKey(head.commonDir);
+          let group = groupsByCommonDir.get(groupKey);
+          if (!group) {
+            group = { commonDir: head.commonDir, lanes: [] };
+            groupsByCommonDir.set(groupKey, group);
+          }
+          group.lanes.push({ laneId, lane, branch });
+        }),
+      );
+
+      await Promise.all(
+        Array.from(groupsByCommonDir.values()).map(async (group) => {
+          if (group.lanes.length <= 1) {
+            for (const item of group.lanes) fallbackLaneIds.push(item.laneId);
+            return;
+          }
+          const configInfo = await readRepoSyncConfigInfo(group.commonDir);
+          if (!configInfo || configInfo.worktreeConfigEnabled) {
+            for (const item of group.lanes) fallbackLaneIds.push(item.laneId);
+            return;
+          }
+          const forEachRes = await runGit(
+            [
+              "for-each-ref",
+              "--format=%(refname:short)%1f%(upstream:short)%1f%(upstream:track)%1f%(upstream:remotename)%1f%(upstream:remoteref)",
+              "refs/heads",
+            ],
+            {
+              cwd: group.lanes[0]!.lane.worktreePath,
+              timeoutMs: 10_000,
+              env: GIT_ENGLISH_MESSAGES_ENV,
+            },
+          );
+          if (forEachRes.exitCode !== 0) {
+            for (const item of group.lanes) fallbackLaneIds.push(item.laneId);
+            return;
+          }
+          const refMap = parseForEachRefUpstreamOutput(forEachRes.stdout);
+          const divergedWork: Array<{
+            candidate: BatchLaneCandidate;
+            upstreamRef: string;
+            ahead: number;
+            behind: number;
+          }> = [];
+          const cacheExpiresAt = Date.now() + 2_000;
+
+          for (const candidate of group.lanes) {
+            const row = refMap.get(candidate.branch);
+            if (!row) {
+              // Unborn branch or ref not materialized under refs/heads yet.
+              fallbackLaneIds.push(candidate.laneId);
+              continue;
+            }
+            if (row.track === "[gone]") {
+              const upstreamRef = configuredUpstreamRef(row.remoteName, row.remoteRef) ?? (row.upstreamShort || null);
+              const status: GitUpstreamSyncStatus = {
+                hasUpstream: false,
+                upstreamState: upstreamRef ? "missing" : "none",
+                upstreamRef,
+                ahead: 0,
+                behind: 0,
+                diverged: false,
+                recommendedAction: "push",
+              };
+              results[candidate.laneId] = status;
+              laneReadCache.set(cacheKeyFor(candidate.laneId), { value: status, expiresAt: cacheExpiresAt });
+              continue;
+            }
+            if (!row.upstreamShort) {
+              if (configInfo.hasIncludes || configInfo.branchesWithConfiguredUpstream.has(candidate.branch)) {
+                fallbackLaneIds.push(candidate.laneId);
+                continue;
+              }
+              const status: GitUpstreamSyncStatus = {
+                hasUpstream: false,
+                upstreamState: "none",
+                upstreamRef: null,
+                ahead: 0,
+                behind: 0,
+                diverged: false,
+                recommendedAction: "push",
+              };
+              results[candidate.laneId] = status;
+              laneReadCache.set(cacheKeyFor(candidate.laneId), { value: status, expiresAt: cacheExpiresAt });
+              continue;
+            }
+            const counts = parseForEachRefTrackCounts(row.track);
+            if (!counts) {
+              fallbackLaneIds.push(candidate.laneId);
+              continue;
+            }
+            const { ahead, behind } = counts;
+            const diverged = ahead > 0 && behind > 0;
+            if (diverged && !skipRecommendation) {
+              divergedWork.push({ candidate, upstreamRef: row.upstreamShort, ahead, behind });
+              continue;
+            }
+            const recommendedAction: GitRecommendedAction =
+              ahead > 0 && behind === 0
+                ? "push"
+                : behind > 0 && ahead === 0
+                  ? "pull"
+                  : diverged
+                    ? "pull"
+                    : "none";
+            const status: GitUpstreamSyncStatus = {
+              hasUpstream: true,
+              upstreamState: "tracking",
+              upstreamRef: row.upstreamShort,
+              ahead,
+              behind,
+              diverged,
+              recommendedAction,
+            };
+            results[candidate.laneId] = status;
+            laneReadCache.set(cacheKeyFor(candidate.laneId), { value: status, expiresAt: cacheExpiresAt });
+          }
+
+          if (divergedWork.length > 0) {
+            await Promise.all(
+              divergedWork.map(async ({ candidate, upstreamRef, ahead, behind }) => {
+                try {
+                  const recommendedAction = await recommendDivergedAction(candidate.lane.worktreePath, upstreamRef);
+                  const status: GitUpstreamSyncStatus = {
+                    hasUpstream: true,
+                    upstreamState: "tracking",
+                    upstreamRef,
+                    ahead,
+                    behind,
+                    diverged: true,
+                    recommendedAction,
+                  };
+                  results[candidate.laneId] = status;
+                  laneReadCache.set(cacheKeyFor(candidate.laneId), { value: status, expiresAt: Date.now() + 2_000 });
+                } catch {
+                  results[candidate.laneId] = null;
+                }
+              }),
+            );
+          }
+        }),
+      );
+
+      if (fallbackLaneIds.length > 0) {
+        const fallbackResults = await settleLaneSyncStatuses(fallbackLaneIds, getOne);
+        for (const [laneId, status] of Object.entries(fallbackResults)) {
+          results[laneId] = status;
+        }
+      }
+      if (cachedPromises.length > 0) {
+        await Promise.all(cachedPromises);
+      }
+
+      return Object.fromEntries(laneIds.map((laneId) => [laneId, results[laneId] ?? null]));
     },
 
     async listCommitFiles(args: GitListCommitFilesArgs): Promise<string[]> {

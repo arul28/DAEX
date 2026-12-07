@@ -716,7 +716,7 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
 
     async listLaneDiffStats(args: { laneIds?: string[] } = {}): Promise<Record<string, DiffLineStats>> {
       const requested = new Set((args.laneIds ?? []).map((id) => id.trim()).filter(Boolean));
-      const lanes = await laneService.list({ includeArchived: false });
+      const lanes = await laneService.list({ includeArchived: false, includeStatus: false });
       const eligible = lanes.filter((lane) => requested.size === 0 || requested.has(lane.id));
       const entries = await Promise.all(eligible.map(async (lane) => {
         try {

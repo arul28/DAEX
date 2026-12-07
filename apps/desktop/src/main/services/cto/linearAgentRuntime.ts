@@ -31,7 +31,7 @@ export function createLinearAgentRuntime(args: {
   laneService: {
     create(args: { name: string; linearIssue?: LaneLinearIssue | null; branchName?: string }): Promise<{ id: string; name: string }>;
     attachLinearIssueToSession(args: { chatSessionId: string; issues: LaneLinearIssue[]; source?: "chat_attach" }): unknown;
-    list: (args?: { includeArchived?: boolean }) => Promise<Array<{ id: string; name: string }>>;
+    list: (args?: { includeArchived?: boolean; includeStatus?: boolean }) => Promise<Array<{ id: string; name: string }>>;
   };
   fetchIssue: (issueId: string) => Promise<NormalizedLinearIssue | null>;
 }): {
@@ -89,7 +89,7 @@ export function createLinearAgentRuntime(args: {
       getLaneName: async (laneId) => {
         const known = laneNames.get(laneId);
         if (known) return known;
-        const lanes = await args.laneService.list({ includeArchived: false }).catch(() => []);
+        const lanes = await args.laneService.list({ includeArchived: false, includeStatus: false }).catch(() => []);
         const lane = lanes.find((entry) => entry.id === laneId);
         if (lane) laneNames.set(lane.id, lane.name);
         return lane?.name ?? null;

@@ -56,9 +56,9 @@ export function appleDeviceMarkerPath(dataRoot: string, udid: string): string {
   return path.join(dataRoot, udid, APPLE_DEVICE_MARKER_FILE);
 }
 
-export function readAppleDeviceMarker(dataRoot: string, udid: string): AppleDeviceMarker | null {
+function parseAppleDeviceMarkerText(rawText: string): AppleDeviceMarker | null {
   try {
-    const raw = JSON.parse(fs.readFileSync(appleDeviceMarkerPath(dataRoot, udid), "utf8")) as Partial<AppleDeviceMarker>;
+    const raw = JSON.parse(rawText) as Partial<AppleDeviceMarker>;
     if (typeof raw.projectRoot !== "string" || typeof raw.laneId !== "string") return null;
     return {
       version: 1,
@@ -70,6 +70,22 @@ export function readAppleDeviceMarker(dataRoot: string, udid: string): AppleDevi
       ...(typeof raw.keptAt === "string" ? { keptAt: raw.keptAt } : {}),
       ...(raw.extra === true ? { extra: true } : {}),
     };
+  } catch {
+    return null;
+  }
+}
+
+export function readAppleDeviceMarker(dataRoot: string, udid: string): AppleDeviceMarker | null {
+  try {
+    return parseAppleDeviceMarkerText(fs.readFileSync(appleDeviceMarkerPath(dataRoot, udid), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+export async function readAppleDeviceMarkerAsync(dataRoot: string, udid: string): Promise<AppleDeviceMarker | null> {
+  try {
+    return parseAppleDeviceMarkerText(await fs.promises.readFile(appleDeviceMarkerPath(dataRoot, udid), "utf8"));
   } catch {
     return null;
   }
@@ -99,6 +115,34 @@ export function listAppleDeviceMarkers(dataRoot: string): Array<{ udid: string; 
     if (!/^[0-9A-F-]{20,}$/iu.test(udid)) continue;
     const marker = readAppleDeviceMarker(dataRoot, udid);
     if (marker) found.push({ udid, marker });
+  }
+  return found;
+}
+
+const MARKER_SCAN_CONCURRENCY = 16;
+
+/** Non-blocking counterpart to `listAppleDeviceMarkers`. Unreadable entries are skipped. */
+export async function listAppleDeviceMarkersAsync(dataRoot: string): Promise<Array<{ udid: string; marker: AppleDeviceMarker }>> {
+  let entries: string[] = [];
+  try {
+    entries = await fs.promises.readdir(dataRoot);
+  } catch {
+    return [];
+  }
+  const udids = entries.filter((udid) => /^[0-9A-F-]{20,}$/iu.test(udid));
+  if (udids.length === 0) return [];
+  const found: Array<{ udid: string; marker: AppleDeviceMarker }> = [];
+  for (let index = 0; index < udids.length; index += MARKER_SCAN_CONCURRENCY) {
+    const batch = udids.slice(index, index + MARKER_SCAN_CONCURRENCY);
+    const markers = await Promise.all(
+      batch.map(async (udid) => {
+        const marker = await readAppleDeviceMarkerAsync(dataRoot, udid);
+        return marker ? { udid, marker } : null;
+      }),
+    );
+    for (const item of markers) {
+      if (item) found.push(item);
+    }
   }
   return found;
 }

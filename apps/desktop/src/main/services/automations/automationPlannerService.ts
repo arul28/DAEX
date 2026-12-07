@@ -1319,7 +1319,7 @@ export function createAutomationPlannerService({
       }
 
       const suites = readSuites();
-      const laneBranches = await laneService.list({ includeArchived: false }).then((lanes) => lanes.map((l) => l.branchRef)).catch(() => []);
+      const laneBranches = await laneService.list({ includeArchived: false, includeStatus: false }).then((lanes) => lanes.map((l) => l.branchRef)).catch(() => []);
 
       const schema = buildPlannerSchema();
       const prompt = buildPlannerPrompt({ intent, suites, laneBranches });

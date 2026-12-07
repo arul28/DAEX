@@ -308,6 +308,29 @@ describe("laneDeviceRegistry device lifecycle", () => {
     expect(run).toHaveBeenCalledTimes(1);
   });
 
+  it("short-circuits reconcile without spawning xcrun simctl when no rows, extras, or markers exist", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-apple-empty-reconcile-"));
+    const dataRoot = path.join(root, "CoreSimulator", "Devices");
+    fs.mkdirSync(path.join(dataRoot, "00000000-0000-4000-8000-000000000099"), { recursive: true });
+    const run = vi.fn(async () => ({ stdout: JSON.stringify({ devices: {} }), stderr: "" }));
+    const registry = createLaneDeviceRegistry({
+      run: run as never,
+      powerOffDevice: bareSimulatorPowerOff(run as never),
+      listInstalledSimulators: async () => [],
+      projectRoot: path.join(root, "non-ios-project"),
+      deviceDataRoot: dataRoot,
+      store: memoryStore(),
+      logger: noopLogger,
+    });
+    try {
+      const result = await registry.reconcile();
+      expect(result).toEqual({ deleted: [], poweredOff: [], forgottenRows: [], released: [], errors: [] });
+      expect(run).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("keeps another project's held device, refuses attach, and removes a device whose project is gone", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-apple-markers-"));
     const dataRoot = path.join(root, "devices");

@@ -4,6 +4,16 @@ import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 
 const MAX_ENVELOPE_REPAIR_BYTES = 64 * 1024 * 1024;
+const SPLICE_SCAN_YIELD_LINE_INTERVAL = 1_024;
+const SPLICE_SCAN_YIELD_BUDGET_MS = 8;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function lineMayContainTextEnvelope(line: string): boolean {
+  return line.includes('"type":"text"') || line.includes('"type": "text"');
+}
 
 export type ChatEnvelopeSpliceRepairResult = {
   changed: boolean;
@@ -26,6 +36,7 @@ type SdkAssistantMessage = {
 };
 
 function parseTextEnvelope(line: string): ParsedTextEnvelope | null {
+  if (!line || !lineMayContainTextEnvelope(line)) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
@@ -215,6 +226,170 @@ export function repairSplicedEnvelopeFileSync(
     } catch (error) {
       try {
         if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+      } catch {
+        // Ignore cleanup failure.
+      }
+      options?.onSkip?.("write_failed", error);
+      return NO_REPAIR;
+    }
+    return { changed: true, repairedTurns: repaired.repairedTurns };
+  } catch (error) {
+    options?.onSkip?.("read_failed", error);
+    return NO_REPAIR;
+  }
+}
+
+export type SplicedEnvelopeScanResult = {
+  detected: boolean;
+  skipped: boolean;
+};
+
+/**
+ * Async streaming pre-scan of a DAEX JSONL transcript to check whether any
+ * maximal consecutive same-turn text run matches the splice signature
+ * (`run.length >= 3 && distinctIds.size === run.length`).
+ *
+ * Pre-filters lines before `JSON.parse`, yields periodically to keep the brain
+ * event loop responsive, and lets callers skip `claudeSdk.getSessionMessages()`
+ * completely for healthy transcripts. Never throws.
+ */
+export async function hasSplicedEnvelopeRunAsync(
+  filePath: string,
+  options?: { onSkip?: (reason: "oversize" | "read_failed", detail?: unknown) => void },
+): Promise<SplicedEnvelopeScanResult> {
+  try {
+    if (!filePath) return { detected: false, skipped: false };
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(filePath);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT") return { detected: false, skipped: false };
+      options?.onSkip?.("read_failed", error);
+      return { detected: false, skipped: true };
+    }
+    if (!stat.isFile()) return { detected: false, skipped: false };
+    if (stat.size > MAX_ENVELOPE_REPAIR_BYTES) {
+      options?.onSkip?.("oversize", stat.size);
+      return { detected: false, skipped: true };
+    }
+    if (stat.size === 0) return { detected: false, skipped: false };
+
+    let activeTurnId: string | null = null;
+    let runLength = 0;
+    const distinctIds = new Set<string>();
+    const flushRunIsSpliced = (): boolean => {
+      const detected = runLength >= 3 && distinctIds.size === runLength;
+      activeTurnId = null;
+      runLength = 0;
+      distinctIds.clear();
+      return detected;
+    };
+
+    const processLine = (line: string): boolean => {
+      const parsed = parseTextEnvelope(line);
+      if (!parsed) {
+        return runLength > 0 && flushRunIsSpliced();
+      }
+      if (activeTurnId === null) {
+        activeTurnId = parsed.turnId;
+        runLength = 1;
+        distinctIds.add(parsed.messageId);
+      } else if (parsed.turnId === activeTurnId) {
+        runLength += 1;
+        distinctIds.add(parsed.messageId);
+      } else {
+        if (flushRunIsSpliced()) return true;
+        activeTurnId = parsed.turnId;
+        runLength = 1;
+        distinctIds.add(parsed.messageId);
+      }
+      return false;
+    };
+
+    let linesSinceYield = 0;
+    let lastYieldAt = Date.now();
+    const stream = fs.createReadStream(filePath, { encoding: "utf8", highWaterMark: 64 * 1024 });
+    let carry = "";
+    try {
+      for await (const chunk of stream) {
+        const data = carry + (typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+        let start = 0;
+        let newlineIndex = data.indexOf("\n", start);
+        while (newlineIndex !== -1) {
+          const lineEnd = newlineIndex > start && data.charCodeAt(newlineIndex - 1) === 13
+            ? newlineIndex - 1
+            : newlineIndex;
+          if (processLine(data.slice(start, lineEnd))) return { detected: true, skipped: false };
+          start = newlineIndex + 1;
+          linesSinceYield += 1;
+          if (linesSinceYield >= SPLICE_SCAN_YIELD_LINE_INTERVAL) {
+            linesSinceYield = 0;
+            const now = Date.now();
+            if (now - lastYieldAt >= SPLICE_SCAN_YIELD_BUDGET_MS) {
+              await yieldToEventLoop();
+              lastYieldAt = Date.now();
+            }
+          }
+          newlineIndex = data.indexOf("\n", start);
+        }
+        carry = data.slice(start);
+      }
+      if (carry.length > 0) {
+        const finalLine = carry.endsWith("\r") ? carry.slice(0, -1) : carry;
+        if (processLine(finalLine)) return { detected: true, skipped: false };
+      }
+      if (runLength > 0 && flushRunIsSpliced()) return { detected: true, skipped: false };
+      return { detected: false, skipped: false };
+    } finally {
+      stream.destroy();
+    }
+  } catch (error) {
+    options?.onSkip?.("read_failed", error);
+    return { detected: false, skipped: true };
+  }
+}
+
+/** Bounded, best-effort, async atomic file repair wrapper. Never throws. */
+export async function repairSplicedEnvelopeFileAsync(
+  filePath: string,
+  sdkMessages: SessionMessage[],
+  options?: { onSkip?: (reason: "oversize" | "read_failed" | "write_failed", detail?: unknown) => void },
+): Promise<ChatEnvelopeSpliceRepairResult> {
+  try {
+    if (!filePath) return NO_REPAIR;
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(filePath);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT") return NO_REPAIR;
+      options?.onSkip?.("read_failed", error);
+      return NO_REPAIR;
+    }
+    if (!stat.isFile()) return NO_REPAIR;
+    if (stat.size > MAX_ENVELOPE_REPAIR_BYTES) {
+      options?.onSkip?.("oversize", stat.size);
+      return NO_REPAIR;
+    }
+    const raw = await fs.promises.readFile(filePath, "utf8");
+    const repaired = repairSplicedEnvelopeLines(raw.split("\n"), sdkMessages);
+    if (!repaired.changed) return NO_REPAIR;
+
+    const backupPath = `${filePath}.splice.bak`;
+    try {
+      await fs.promises.copyFile(filePath, backupPath, fs.constants.COPYFILE_EXCL);
+    } catch {
+      // Backup already exists or is best-effort; atomic replacement remains safe.
+    }
+
+    const tempPath = `${filePath}.splice-${process.pid}-${randomUUID()}.tmp`;
+    try {
+      await fs.promises.writeFile(tempPath, repaired.lines.join("\n"), "utf8");
+      await fs.promises.rename(tempPath, filePath);
+    } catch (error) {
+      try {
+        await fs.promises.unlink(tempPath);
       } catch {
         // Ignore cleanup failure.
       }

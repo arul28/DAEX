@@ -29,7 +29,7 @@ import {
   appleMarkerIsProject,
   appleMarkerMovedToProject,
   appleSimulatorOwnership,
-  listAppleDeviceMarkers,
+  listAppleDeviceMarkersAsync,
   appleMarkerProjectHolds,
   readAppleDeviceMarker,
   writeAppleDeviceMarker,
@@ -157,6 +157,8 @@ export type LaneDeviceRegistryDeps = {
    * the test's answer depending on whose machine ran it.
    */
   deviceDataRoot?: string | null;
+  /** Invoked whenever this project's bound lane devices change (create, attach, detach, delete, promote). */
+  onDevicesChanged?: (() => void) | null;
   logger: {
     info: (event: string, data?: Record<string, unknown>) => void;
     debug: (event: string, data?: Record<string, unknown>) => void;
@@ -365,10 +367,19 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
    */
   const releasedByLane = new Map<string, AppleLaneDeviceRelease>();
 
+  const notifyDevicesChanged = (): void => {
+    try {
+      deps.onDevicesChanged?.();
+    } catch {
+      // Lifecycle notifications must never fail a registry mutation.
+    }
+  };
+
   const write = (device: AppleLaneDevice): void => {
     releasedByLane.delete(device.laneId);
     if (!deps.store) {
       memory.set(device.laneId, device);
+      notifyDevicesChanged();
       return;
     }
     deps.store.run(
@@ -392,6 +403,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
         device.createdAt,
       ],
     );
+    notifyDevicesChanged();
   };
 
   /**
@@ -411,6 +423,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
     if (!deps.store) {
       memory.delete(previous.laneId);
       memory.set(device.laneId, device);
+      notifyDevicesChanged();
       return;
     }
     deps.store.run(
@@ -427,14 +440,17 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
         previous.udid,
       ],
     );
+    notifyDevicesChanged();
   };
 
   const forget = (laneId: string): void => {
     if (!deps.store) {
       memory.delete(laneId);
+      notifyDevicesChanged();
       return;
     }
     deps.store.run(`delete from ${LANE_APPLE_DEVICES_TABLE} where lane_id = ?`, [laneId]);
+    notifyDevicesChanged();
   };
 
   /** Extra devices by udid, when there is no store. */
@@ -456,10 +472,12 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
   const writeExtra = (device: AppleLaneDevice): void => {
     if (!deps.store) memoryExtras.set(device.udid, { ...device, extra: true });
     else writeLaneAppleExtraDevice(deps.store, device);
+    notifyDevicesChanged();
   };
   const forgetExtra = (laneId: string, udid: string): void => {
     if (!deps.store) memoryExtras.delete(udid);
     else forgetLaneAppleExtraDevice(deps.store, laneId, udid);
+    notifyDevicesChanged();
   };
   /** Every held device: each lane's own, then the extras. */
   const readAllHeld = (): AppleLaneDevice[] => [...readAll(), ...readExtras(null)];
@@ -1008,6 +1026,17 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
   const reconcile = async (): Promise<AppleDeviceCleanupResult> => {
     const result: AppleDeviceCleanupResult = { deleted: [], poweredOff: [], forgottenRows: [], released: [], errors: [] };
     const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+    const root = dataRoot();
+    const projectRoot = deps.projectRoot?.trim() || null;
+    // Fast short-circuit before spawning `xcrun simctl list devices --json`:
+    // when this project has no bound lane devices, no extra devices, and no
+    // marked ADE devices exist in CoreSimulator, there is nothing to reconcile.
+    const initialRows = readAll();
+    const initialExtras = readExtras(null);
+    const markers = projectRoot ? await listAppleDeviceMarkersAsync(root) : [];
+    if (initialRows.length === 0 && initialExtras.length === 0 && markers.length === 0) {
+      return result;
+    }
     let all: Map<string, SimctlListedDevice>;
     try {
       const { stdout } = await deps.run("xcrun", ["simctl", "list", "devices", "--json"], { timeoutMs: 30_000 });
@@ -1018,7 +1047,6 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
       result.errors.push({ udid: null, message: `Could not read the simulator list: ${errorText(error)}` });
       return result;
     }
-    const root = dataRoot();
 
     for (const row of readAll()) {
       if (!all.has(row.udid)) {
@@ -1101,9 +1129,8 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
      *   to make again, so a project that was only moved loses nothing that
      *   matters; its lane gets a new device on its next ask.
      */
-    const projectRoot = deps.projectRoot?.trim() || null;
     const nowMs = now().getTime();
-    for (const { udid, marker } of projectRoot ? listAppleDeviceMarkers(root) : []) {
+    for (const { udid, marker } of markers) {
       const listed = all.get(udid);
       if (!listed || heldNow(udid)) continue;
       // Released and kept by the person: a free simulator, not a leftover.
@@ -1261,6 +1288,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
           ...(kept ? { keptAt: at.toISOString() } : {}),
         });
         if (!kept) deletesAfter = new Date(at.getTime() + APPLE_RELEASED_DEVICE_GRACE_MS).toISOString();
+        notifyDevicesChanged();
       }
       const by = args.by ?? "user";
       // `laneGone`: the lane itself went (a deleted work copy), so this release is not kept.

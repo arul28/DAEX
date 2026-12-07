@@ -1959,7 +1959,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
 async function resolvePrimaryLaneId(runtime: AdeRuntime): Promise<string> {
   const laneService = requireService(runtime.laneService, "Lane service not available.");
   await laneService.ensurePrimaryLane();
-  const lanes = await laneService.list();
+  const lanes = await laneService.list({ includeStatus: false });
   const primary = lanes.find((lane) => lane.laneType === "primary");
   if (!primary?.id) {
     throw new Error("No primary lane is available to host the identity chat session.");

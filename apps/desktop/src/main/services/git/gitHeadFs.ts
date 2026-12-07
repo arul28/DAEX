@@ -204,6 +204,12 @@ export type HeadSymbolicRefFsResult =
   | { status: "missing" }
   | { status: "fallback"; reason: string };
 
+export type HeadSymbolicRefWithCommonDirFsResult =
+  | { status: "ok"; ref: string; commonDir: string }
+  | { status: "detached" }
+  | { status: "missing" }
+  | { status: "fallback"; reason: string };
+
 type HeadFileFsResult =
   | { status: "ref"; ref: string; dirs: GitDirs }
   | { status: "detached"; sha: string }
@@ -249,6 +255,19 @@ async function readHeadFileViaFs(worktreePath: string): Promise<HeadFileFsResult
  * `GIT_DIR` override, or unexpected layout).
  */
 export async function readHeadSymbolicRefViaFs(worktreePath: string): Promise<HeadSymbolicRefFsResult> {
+  const result = await readHeadSymbolicRefAndCommonDirViaFs(worktreePath);
+  return result.status === "ok" ? { status: "ok", ref: result.ref } : result;
+}
+
+/**
+ * Same as {@link readHeadSymbolicRefViaFs}, also returning the resolved
+ * repository `commonDir` so callers batching worktrees in one repo (such as
+ * repo-wide `git for-each-ref`) can group worktrees and inspect shared config
+ * with zero git spawns.
+ */
+export async function readHeadSymbolicRefAndCommonDirViaFs(
+  worktreePath: string,
+): Promise<HeadSymbolicRefWithCommonDirFsResult> {
   try {
     const head = await readHeadFileViaFs(worktreePath);
     if (head.status === "detached") return { status: "detached" };
@@ -261,7 +280,9 @@ export async function readHeadSymbolicRefViaFs(worktreePath: string): Promise<He
         value = await readLooseRef(path.join(head.dirs.commonDir, ref));
       }
       // Packed refs and unborn branches are never symbolic; an OID ends the chain.
-      if (value === null || OID_RE.test(value)) return { status: "ok", ref };
+      if (value === null || OID_RE.test(value)) {
+        return { status: "ok", ref, commonDir: head.dirs.commonDir };
+      }
       if (!value.startsWith("ref:")) return { status: "fallback", reason: "loose_ref_odd" };
       ref = value.slice(4).trim();
     }

@@ -258,7 +258,7 @@ export function createAutomationTestRuns({
     const laneId = trimToNull(event.laneId);
     let laneName: string | null = null;
     if (laneId) {
-      const lane = (await laneService.list({ includeArchived: false })).find((entry) => entry.id === laneId);
+      const lane = (await laneService.list({ includeArchived: false, includeStatus: false })).find((entry) => entry.id === laneId);
       if (!lane) throw new Error(`Lane not found: ${laneId}`);
       laneName = lane.name;
       trigger.laneId = lane.id;

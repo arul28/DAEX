@@ -4,6 +4,8 @@ import path from "node:path";
 import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  hasSplicedEnvelopeRunAsync,
+  repairSplicedEnvelopeFileAsync,
   repairSplicedEnvelopeFileSync,
   repairSplicedEnvelopeLines,
 } from "./chatEnvelopeSpliceRepair";
@@ -245,5 +247,29 @@ describe("repairSplicedEnvelopeFileSync", () => {
   it("returns a no-op for a missing file", () => {
     expect(repairSplicedEnvelopeFileSync(path.join(directory, "missing.jsonl"), []))
       .toEqual({ changed: false, repairedTurns: 0 });
+  });
+
+  it("async streaming pre-scan matches splice detection semantics and repairs atomically", async () => {
+    const healthyPath = path.join(directory, "healthy.jsonl");
+    // 4 consecutive text envelopes where two share a messageId: NOT a splice run.
+    fs.writeFileSync(
+      healthyPath,
+      `${[
+        textEnvelope("a", "m1", { sequence: 1 }),
+        textEnvelope("b", "m2", { sequence: 2 }),
+        textEnvelope("c", "m3", { sequence: 3 }),
+        textEnvelope("d", "m1", { sequence: 4 }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+    expect(await hasSplicedEnvelopeRunAsync(healthyPath)).toEqual({ detected: false, skipped: false });
+
+    const splicedPath = path.join(directory, "spliced.jsonl");
+    fs.writeFileSync(splicedPath, `${splicedRun().join("\n")}\n`, "utf8");
+    expect(await hasSplicedEnvelopeRunAsync(splicedPath)).toEqual({ detected: true, skipped: false });
+
+    expect(await repairSplicedEnvelopeFileAsync(splicedPath, [assistantMessage("msg-stable", "Hello from the SDK")]))
+      .toEqual({ changed: true, repairedTurns: 1 });
+    expect(await hasSplicedEnvelopeRunAsync(splicedPath)).toEqual({ detected: false, skipped: false });
   });
 });

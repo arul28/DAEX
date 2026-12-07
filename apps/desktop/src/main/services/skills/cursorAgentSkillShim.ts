@@ -44,6 +44,69 @@ const SHIM_SKILLS_SEGMENTS = [".agents", "skills"] as const;
  */
 const SHIM_STAMP_FILE = ".ade-cursor-skill-shim.json";
 const SHIM_STAMP_VERSION = 2;
+/**
+ * Files modified within this window are treated as "racily clean" (same guard
+ * as Git's index): on coarse-mtime filesystems like Linux ext4 (~4 ms jiffy),
+ * back-to-back writes of equal length can share `(size, mtime, ctime, ino)`.
+ * Re-hashing freshly written files avoids stale hits while unchanged bundled
+ * and worktree skills (> 1 s old) skip `readFile` completely.
+ */
+const RACILY_CLEAN_WINDOW_MS = 1_000;
+const MAX_SKILL_DIR_HASH_CACHE_ENTRIES = 512;
+const MAX_BUNDLED_ROOT_CACHE_ENTRIES = 32;
+
+type CachedSkillDirHash = {
+  statSignature: string;
+  digest: string;
+};
+
+type CachedBundledRoot = {
+  skills: ReadonlyArray<{ name: string; dir: string; root: string; digest: string }>;
+};
+
+const skillDirHashCache = new Map<string, CachedSkillDirHash>();
+const bundledRootCache = new Map<string, CachedBundledRoot>();
+
+export function clearCursorAgentSkillShimCacheForTests(): void {
+  skillDirHashCache.clear();
+  bundledRootCache.clear();
+}
+
+function getCachedSkillDirDigest(cacheKey: string, statSignature: string): string | null {
+  const cached = skillDirHashCache.get(cacheKey);
+  if (!cached || cached.statSignature !== statSignature) return null;
+  skillDirHashCache.delete(cacheKey);
+  skillDirHashCache.set(cacheKey, cached);
+  return cached.digest;
+}
+
+function setCachedSkillDirDigest(cacheKey: string, statSignature: string, digest: string): void {
+  skillDirHashCache.delete(cacheKey);
+  skillDirHashCache.set(cacheKey, { statSignature, digest });
+  if (skillDirHashCache.size > MAX_SKILL_DIR_HASH_CACHE_ENTRIES) {
+    const oldest = skillDirHashCache.keys().next();
+    if (!oldest.done) skillDirHashCache.delete(oldest.value);
+  }
+}
+
+function isImmutableBundledSkillRoot(root: string): boolean {
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  if (typeof resourcesPath !== "string" || !resourcesPath.trim()) return false;
+  try {
+    return isPathInside(path.resolve(root), path.resolve(resourcesPath));
+  } catch {
+    return false;
+  }
+}
+
+function statSignatureToken(stat: fs.Stats): string {
+  return `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.ino}`;
+}
+
+function isRacilyClean(stat: fs.Stats, nowMs: number): boolean {
+  return Math.abs(nowMs - stat.mtimeMs) < RACILY_CLEAN_WINDOW_MS
+    || Math.abs(nowMs - stat.ctimeMs) < RACILY_CLEAN_WINDOW_MS;
+}
 
 export type CursorAgentSkillShim = {
   /** Workspace root to pass in `LocalAgentOptions.dirs`. */
@@ -169,12 +232,25 @@ function copySkillTree(sourceDir: string, destDir: string, rootRealPath: string)
   }
 }
 
-function hashSkillDir(hash: crypto.Hash, dir: string, relative: string): void {
+type SkillStatEntry =
+  | { kind: "dir"; rel: string }
+  | { kind: "file"; rel: string; full: string; sig: string }
+  | { kind: "missing"; rel: string }
+  | { kind: "unreadable"; rel: string };
+
+function collectSkillStatEntriesSync(
+  dir: string,
+  relative: string,
+  nowMs: number,
+  out: SkillStatEntry[],
+  state: { cacheable: boolean },
+): void {
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
   } catch {
-    hash.update(`unreadable\0${relative}\0`);
+    state.cacheable = false;
+    out.push({ kind: "unreadable", rel: relative });
     return;
   }
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
@@ -186,33 +262,295 @@ function hashSkillDir(hash: crypto.Hash, dir: string, relative: string): void {
       // describe what lands in the shim, not the link that produced it.
       stat = fs.statSync(full);
     } catch {
-      hash.update(`missing\0${childRelative}\0`);
+      state.cacheable = false;
+      out.push({ kind: "missing", rel: childRelative });
       continue;
     }
     if (stat.isDirectory()) {
-      hash.update(`dir\0${childRelative}\0`);
-      hashSkillDir(hash, full, childRelative);
+      out.push({ kind: "dir", rel: childRelative });
+      collectSkillStatEntriesSync(full, childRelative, nowMs, out, state);
       continue;
     }
     if (!stat.isFile()) continue;
-    hash.update(`file\0${childRelative}\0`);
-    try {
-      hash.update(fs.readFileSync(full));
-    } catch {
-      hash.update("unreadable");
-    }
-    hash.update("\0");
+    if (isRacilyClean(stat, nowMs)) state.cacheable = false;
+    out.push({ kind: "file", rel: childRelative, full, sig: statSignatureToken(stat) });
   }
 }
 
-function hashSkills(skills: readonly DiscoveredSkill[]): string {
+async function collectSkillStatEntriesAsync(
+  dir: string,
+  relative: string,
+  nowMs: number,
+  out: SkillStatEntry[],
+  state: { cacheable: boolean },
+): Promise<void> {
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch {
+    state.cacheable = false;
+    out.push({ kind: "unreadable", rel: relative });
+    return;
+  }
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    const childRelative = relative ? `${relative}/${entry.name}` : entry.name;
+    const full = path.join(dir, entry.name);
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(full);
+    } catch {
+      state.cacheable = false;
+      out.push({ kind: "missing", rel: childRelative });
+      continue;
+    }
+    if (stat.isDirectory()) {
+      out.push({ kind: "dir", rel: childRelative });
+      await collectSkillStatEntriesAsync(full, childRelative, nowMs, out, state);
+      continue;
+    }
+    if (!stat.isFile()) continue;
+    if (isRacilyClean(stat, nowMs)) state.cacheable = false;
+    out.push({ kind: "file", rel: childRelative, full, sig: statSignatureToken(stat) });
+  }
+}
+
+function buildStatSignature(entries: readonly SkillStatEntry[]): string {
+  return entries
+    .map((entry) => (entry.kind === "file" ? `f:${entry.rel}:${entry.sig}` : `${entry.kind}:${entry.rel}`))
+    .join("\n");
+}
+
+function computeSkillDirDigestSync(skillDir: string, nowMs: number): string {
+  const entries: SkillStatEntry[] = [];
+  const state = { cacheable: true };
+  collectSkillStatEntriesSync(skillDir, "", nowMs, entries, state);
+  const cacheKey = pathKey(path.resolve(skillDir));
+  const statSignature = state.cacheable ? buildStatSignature(entries) : "";
+  if (state.cacheable) {
+    const cached = getCachedSkillDirDigest(cacheKey, statSignature);
+    if (cached) return cached;
+  }
+  const hash = crypto.createHash("sha256");
+  for (const entry of entries) {
+    if (entry.kind === "unreadable") {
+      hash.update(`unreadable\0${entry.rel}\0`);
+    } else if (entry.kind === "missing") {
+      hash.update(`missing\0${entry.rel}\0`);
+    } else if (entry.kind === "dir") {
+      hash.update(`dir\0${entry.rel}\0`);
+    } else {
+      hash.update(`file\0${entry.rel}\0`);
+      try {
+        hash.update(fs.readFileSync(entry.full));
+      } catch {
+        hash.update("unreadable");
+        state.cacheable = false;
+      }
+      hash.update("\0");
+    }
+  }
+  const digest = hash.digest("hex");
+  if (state.cacheable) setCachedSkillDirDigest(cacheKey, statSignature, digest);
+  return digest;
+}
+
+async function computeSkillDirDigestAsync(skillDir: string, nowMs: number): Promise<string> {
+  const entries: SkillStatEntry[] = [];
+  const state = { cacheable: true };
+  await collectSkillStatEntriesAsync(skillDir, "", nowMs, entries, state);
+  const cacheKey = pathKey(path.resolve(skillDir));
+  const statSignature = state.cacheable ? buildStatSignature(entries) : "";
+  if (state.cacheable) {
+    const cached = getCachedSkillDirDigest(cacheKey, statSignature);
+    if (cached) return cached;
+  }
+  const hash = crypto.createHash("sha256");
+  for (const entry of entries) {
+    if (entry.kind === "unreadable") {
+      hash.update(`unreadable\0${entry.rel}\0`);
+    } else if (entry.kind === "missing") {
+      hash.update(`missing\0${entry.rel}\0`);
+    } else if (entry.kind === "dir") {
+      hash.update(`dir\0${entry.rel}\0`);
+    } else {
+      hash.update(`file\0${entry.rel}\0`);
+      try {
+        hash.update(await fs.promises.readFile(entry.full));
+      } catch {
+        hash.update("unreadable");
+        state.cacheable = false;
+      }
+      hash.update("\0");
+    }
+  }
+  const digest = hash.digest("hex");
+  if (state.cacheable) setCachedSkillDirDigest(cacheKey, statSignature, digest);
+  return digest;
+}
+
+function discoverAndHashSkillsSync(roots: readonly string[]): { skills: DiscoveredSkill[]; hash: string } {
+  const nowMs = Date.now();
+  const byName = new Map<string, DiscoveredSkill & { digest?: string }>();
+  for (const root of roots) {
+    const rootKey = pathKey(path.resolve(root));
+    if (isImmutableBundledSkillRoot(root)) {
+      let cachedRoot = bundledRootCache.get(rootKey);
+      if (!cachedRoot) {
+        const discovered = discoverSkills([root]);
+        const withDigests = discovered.map((skill) => ({
+          ...skill,
+          digest: computeSkillDirDigestSync(skill.dir, nowMs),
+        }));
+        cachedRoot = { skills: withDigests };
+        if (bundledRootCache.size >= MAX_BUNDLED_ROOT_CACHE_ENTRIES) {
+          const oldest = bundledRootCache.keys().next();
+          if (!oldest.done) bundledRootCache.delete(oldest.value);
+        }
+        bundledRootCache.set(rootKey, cachedRoot);
+      }
+      for (const skill of cachedRoot.skills) {
+        if (!byName.has(skill.name)) byName.set(skill.name, skill);
+      }
+      continue;
+    }
+    for (const skill of discoverSkills([root])) {
+      if (!byName.has(skill.name)) byName.set(skill.name, skill);
+    }
+  }
+  const skills = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
   const hash = crypto.createHash("sha256");
   hash.update(`v${SHIM_STAMP_VERSION}\0`);
   for (const skill of skills) {
-    hash.update(`skill\0${skill.name}\0`);
-    hashSkillDir(hash, skill.dir, "");
+    const digest = skill.digest ?? computeSkillDirDigestSync(skill.dir, nowMs);
+    hash.update(`skill\0${skill.name}\0${digest}\0`);
   }
-  return hash.digest("hex");
+  return { skills, hash: hash.digest("hex") };
+}
+
+async function discoverSkillsAsync(root: string): Promise<DiscoveredSkill[]> {
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const found: DiscoveredSkill[] = [];
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    const name = entry.name;
+    if (name.startsWith(".")) continue;
+    const dir = path.join(root, name);
+    try {
+      const [dirStat, skillStat] = await Promise.all([
+        fs.promises.stat(dir),
+        fs.promises.stat(path.join(dir, "SKILL.md")),
+      ]);
+      if (!dirStat.isDirectory() || !skillStat.isFile()) continue;
+    } catch {
+      continue;
+    }
+    found.push({ name, dir, root });
+  }
+  return found;
+}
+
+async function discoverAndHashSkillsAsync(roots: readonly string[]): Promise<{ skills: DiscoveredSkill[]; hash: string }> {
+  const nowMs = Date.now();
+  const byName = new Map<string, DiscoveredSkill & { digest?: string }>();
+  for (const root of roots) {
+    const rootKey = pathKey(path.resolve(root));
+    if (isImmutableBundledSkillRoot(root)) {
+      let cachedRoot = bundledRootCache.get(rootKey);
+      if (!cachedRoot) {
+        const discovered = await discoverSkillsAsync(root);
+        const withDigests = await Promise.all(
+          discovered.map(async (skill) => ({
+            ...skill,
+            digest: await computeSkillDirDigestAsync(skill.dir, nowMs),
+          })),
+        );
+        cachedRoot = { skills: withDigests };
+        if (bundledRootCache.size >= MAX_BUNDLED_ROOT_CACHE_ENTRIES) {
+          const oldest = bundledRootCache.keys().next();
+          if (!oldest.done) bundledRootCache.delete(oldest.value);
+        }
+        bundledRootCache.set(rootKey, cachedRoot);
+      }
+      for (const skill of cachedRoot.skills) {
+        if (!byName.has(skill.name)) byName.set(skill.name, skill);
+      }
+      continue;
+    }
+    for (const skill of await discoverSkillsAsync(root)) {
+      if (!byName.has(skill.name)) byName.set(skill.name, skill);
+    }
+  }
+  const skills = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const digests = await Promise.all(
+    skills.map(async (skill) => skill.digest ?? computeSkillDirDigestAsync(skill.dir, nowMs)),
+  );
+  const hash = crypto.createHash("sha256");
+  hash.update(`v${SHIM_STAMP_VERSION}\0`);
+  for (let i = 0; i < skills.length; i += 1) {
+    hash.update(`skill\0${skills[i]!.name}\0${digests[i]!}\0`);
+  }
+  return { skills, hash: hash.digest("hex") };
+}
+
+async function copySkillTreeAsync(sourceDir: string, destDir: string, rootRealPath: string): Promise<void> {
+  const sourceReal = await fs.promises.realpath(sourceDir);
+  if (!isPathInside(sourceReal, rootRealPath)) {
+    throw new Error(`skill '${path.basename(sourceDir)}' resolves outside its skill root`);
+  }
+  await fs.promises.mkdir(destDir, { recursive: true });
+  for (const entry of await fs.promises.readdir(sourceDir, { withFileTypes: true })) {
+    const source = path.join(sourceDir, entry.name);
+    const dest = path.join(destDir, entry.name);
+    let real: string;
+    try {
+      real = await fs.promises.realpath(source);
+    } catch {
+      throw new Error(`skill '${path.basename(sourceDir)}' has an unresolvable link at '${entry.name}'`);
+    }
+    if (!isPathInside(real, rootRealPath)) {
+      throw new Error(`skill '${path.basename(sourceDir)}' links '${entry.name}' outside its skill root`);
+    }
+    const stat = await fs.promises.stat(source);
+    if (stat.isDirectory()) {
+      await copySkillTreeAsync(source, dest, rootRealPath);
+      continue;
+    }
+    if (stat.isFile()) await fs.promises.copyFile(source, dest);
+  }
+}
+
+async function readStampAsync(stampPath: string): Promise<StampFile | null> {
+  try {
+    const parsed = JSON.parse(await fs.promises.readFile(stampPath, "utf8")) as StampFile;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function stampMatchesAsync(
+  stamp: StampFile | null,
+  hash: string,
+  skills: readonly DiscoveredSkill[],
+  skillsDir: string,
+): Promise<boolean> {
+  if (!stamp || stamp.version !== SHIM_STAMP_VERSION || stamp.hash !== hash) return false;
+  const names = Array.isArray(stamp.names) ? stamp.names : null;
+  if (!names || names.length !== skills.length) return false;
+  for (const skill of skills) {
+    if (!names.includes(skill.name)) return false;
+    try {
+      const stat = await fs.promises.stat(path.join(skillsDir, skill.name, "SKILL.md"));
+      if (!stat.isFile()) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 function readStamp(stampPath: string): StampFile | null {
@@ -254,12 +592,11 @@ export function prepareCursorAgentSkillShim(args: {
   shimRoot: string;
 }): CursorAgentSkillShimOutcome {
   try {
-    const skills = discoverSkills(args.skillRoots);
+    const { skills, hash } = discoverAndHashSkillsSync(args.skillRoots);
     if (!skills.length) return { ok: false, reason: "no_bundled_skills" };
 
     const skillsDir = cursorAgentSkillShimSkillsDir(args.shimRoot);
     const stampPath = path.join(args.shimRoot, SHIM_STAMP_FILE);
-    const hash = hashSkills(skills);
     const skillNames = skills.map((skill) => skill.name);
 
     if (stampMatches(readStamp(stampPath), hash, skills, skillsDir)) {
@@ -280,6 +617,42 @@ export function prepareCursorAgentSkillShim(args: {
       copySkillTree(skill.dir, path.join(skillsDir, skill.name), fs.realpathSync(skill.root));
     }
     fs.writeFileSync(
+      stampPath,
+      `${JSON.stringify({ version: SHIM_STAMP_VERSION, hash, names: skillNames }, null, 2)}\n`,
+    );
+    return { ok: true, root: args.shimRoot, skillNames, refreshed: true };
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * Non-blocking counterpart to `prepareCursorAgentSkillShim` for async agent
+ * launch paths (Cursor SDK, Antigravity, Devin). Never throws.
+ */
+export async function prepareCursorAgentSkillShimAsync(args: {
+  skillRoots: readonly string[];
+  shimRoot: string;
+}): Promise<CursorAgentSkillShimOutcome> {
+  try {
+    const { skills, hash } = await discoverAndHashSkillsAsync(args.skillRoots);
+    if (!skills.length) return { ok: false, reason: "no_bundled_skills" };
+
+    const skillsDir = cursorAgentSkillShimSkillsDir(args.shimRoot);
+    const stampPath = path.join(args.shimRoot, SHIM_STAMP_FILE);
+    const skillNames = skills.map((skill) => skill.name);
+
+    if (await stampMatchesAsync(await readStampAsync(stampPath), hash, skills, skillsDir)) {
+      return { ok: true, root: args.shimRoot, skillNames, refreshed: false };
+    }
+
+    await fs.promises.rm(stampPath, { force: true });
+    await fs.promises.rm(skillsDir, { recursive: true, force: true });
+    await fs.promises.mkdir(skillsDir, { recursive: true });
+    for (const skill of skills) {
+      await copySkillTreeAsync(skill.dir, path.join(skillsDir, skill.name), await fs.promises.realpath(skill.root));
+    }
+    await fs.promises.writeFile(
       stampPath,
       `${JSON.stringify({ version: SHIM_STAMP_VERSION, hash, names: skillNames }, null, 2)}\n`,
     );
@@ -337,6 +710,34 @@ export function resolveCursorAgentSkillDirs(args: {
   if (!args.skillRoots.length) return { ...base, reason: "no_existing_roots" };
 
   const outcome = prepareCursorAgentSkillShim({ skillRoots: args.skillRoots, shimRoot: args.shimRoot });
+  if (!outcome.ok) return { ...base, reason: outcome.reason };
+  return {
+    dirs: [outcome.root],
+    delivered: true,
+    rootCount: args.skillRoots.length,
+    skillCount: outcome.skillNames.length,
+    refreshed: outcome.refreshed,
+  };
+}
+
+/**
+ * Async counterpart to `resolveCursorAgentSkillDirs` for non-blocking chat
+ * launches (Cursor SDK, Antigravity, Devin). Never throws.
+ */
+export async function resolveCursorAgentSkillDirsAsync(args: {
+  personalSession: boolean;
+  settingSources: readonly string[];
+  skillRoots: readonly string[];
+  shimRoot: string;
+}): Promise<CursorAgentSkillDirsDecision> {
+  const base = { dirs: [] as string[], delivered: false, rootCount: args.skillRoots.length, skillCount: 0, refreshed: false };
+  if (args.personalSession) return { ...base, reason: "personal_session" };
+  if (!cursorLoadsProjectSkills(args.settingSources)) {
+    return { ...base, reason: "project_setting_source_disabled" };
+  }
+  if (!args.skillRoots.length) return { ...base, reason: "no_existing_roots" };
+
+  const outcome = await prepareCursorAgentSkillShimAsync({ skillRoots: args.skillRoots, shimRoot: args.shimRoot });
   if (!outcome.ok) return { ...base, reason: outcome.reason };
   return {
     dirs: [outcome.root],
