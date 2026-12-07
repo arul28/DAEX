@@ -2491,6 +2491,17 @@ describe("createAgentChatService", () => {
       expect(mockState.cursorSdkSendCalls[2]).toMatchObject({ resumeTurn: true });
       expect(mockState.cursorSdkSendCalls[3]).not.toHaveProperty("resumeTurn");
       expect(String(mockState.cursorSdkSendCalls[3]?.promptText)).toContain("Resume the interrupted work from the user's last request.");
+      await vi.waitFor(() => expect(service.hasActiveWorkloads()).toBe(false));
+
+      // A usage-limit failure offers no Resume: it would fail the same way.
+      refuseResume = false;
+      mockState.cursorSendPromptResult = { status: "error", error: { message: "You're out of usage. Upgrade your plan." } };
+      await service.sendMessage({ sessionId: session.id, text: "One more." }, { awaitDispatch: true });
+      await vi.waitFor(() => expect(statuses("failed").length).toBeGreaterThan(0));
+      await vi.waitFor(() => expect(service.hasActiveWorkloads()).toBe(false));
+      const limitedTurnId = statuses("failed").at(-1)!.turnId!;
+      await expect(service.recoverTurn({ sessionId: session.id, turnId: limitedTurnId, action: "resume_turn" }))
+        .rejects.toThrow("can no longer be resumed");
     });
 
     it("recreates the Cursor SDK agent with recovery context when resume state is missing", async () => {

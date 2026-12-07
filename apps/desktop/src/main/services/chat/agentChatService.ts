@@ -3057,6 +3057,20 @@ type CursorResumableTurn = {
   at: string;
 };
 
+/**
+ * Whether a failed Cursor turn offers `resume_turn`. Not after an auth or
+ * usage-limit failure: a resume fails the same way, and the sign-in and
+ * usage-limit cards are the next step.
+ */
+function cursorFailureOffersResume(failure: {
+  message?: string | null;
+  errorInfo?: string | { category?: string | null } | null;
+}): boolean {
+  const category = typeof failure.errorInfo === "object" && failure.errorInfo ? failure.errorInfo.category : null;
+  if (category === "auth" || category === "agent_cli_auth") return false;
+  return !isUsageLimitChatError(failure);
+}
+
 function readCursorResumableTurn(value: unknown): CursorResumableTurn | undefined {
   const record = value && typeof value === "object" ? value as Record<string, unknown> : null;
   const turnId = typeof record?.turnId === "string" ? record.turnId.trim() : "";
@@ -4794,6 +4808,11 @@ type CursorRuntime = {
   kind: "cursor";
   /** When the last rate limit lifts (`cursorSdkRateLimitResetAtMs`), for auto-continue. */
   usageLimitResetAt?: string | null;
+  /**
+   * The turn whose run reported an auth or usage-limit error: resuming it
+   * would fail the same way, so it is not offered (`cursorFailureOffersResume`).
+   */
+  failureWithoutResumeTurnId?: string | null;
   poolKey: string;
   poolGeneration: number;
   sdk: CursorSdkPooled;
@@ -70336,6 +70355,9 @@ export function createAgentChatService(args: {
           runtime.eventMapperState.contextWindow = ev.usage.maxTokens;
           runtime.eventMapperState.lastContextTokens = ev.usage.totalTokens;
         }
+        if (!isCloud && turnId && ev.type === "error" && !cursorFailureOffersResume(ev)) {
+          runtime.failureWithoutResumeTurnId = turnId;
+        }
         if (!isCloud && turnId) noteCursorSdkVisibleOutput(runtime, turnId, meta?.runId ?? null, ev.type);
         emitCursorSdkMappedEvent(managed, runtime, ev);
       }
@@ -71640,6 +71662,7 @@ export function createAgentChatService(args: {
      */
     const noteResumableTurn = (reason: CursorResumableTurn["reason"]): void => {
       if (compactOnly || runIdBeforeSend === undefined || managed.runtime !== runtime) return;
+      if (reason === "failed" && runtime.failureWithoutResumeTurnId === turnId) return;
       if (!runtime.sdkAgentId || !runtime.sdkRunId || runtime.sdkRunId === runIdBeforeSend) return;
       managed.cursorResumableTurn = { turnId, agentId: runtime.sdkAgentId, reason, at: nowIso() };
     };
@@ -71909,6 +71932,10 @@ export function createAgentChatService(args: {
         emitChatEvent(managed, { type: "status", turnStatus: "interrupted", turnId });
         emitChatEvent(managed, { ...doneEvent, status: "interrupted" });
       } else if (resultStatus === "error" || doneEvent.status === "failed") {
+        // The run's own error, beside the one its stream reported (onEvent).
+        if (!cursorFailureOffersResume({ message: readErrorMessage(resultRecord?.error) })) {
+          runtime.failureWithoutResumeTurnId = turnId;
+        }
         noteResumableTurn("failed");
         markSessionIdleWithFreshCache(managed);
         // A failed compaction says nothing about the messages queued behind it,
@@ -71959,6 +71986,7 @@ export function createAgentChatService(args: {
       });
       if (ownsChat) {
         const classified = runtime.interrupted ? null : classifyCursorTurnFailure(managed, error);
+        if (classified && !cursorFailureOffersResume(classified)) runtime.failureWithoutResumeTurnId = turnId;
         noteResumableTurn(
           runtime.interrupted
             ? "stopped"
