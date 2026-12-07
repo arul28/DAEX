@@ -263,7 +263,9 @@ export type ChatLaunchServiceDeps = {
     backgroundSetup: BackgroundSetupAnalyticsValue;
     cloudSnapshot: CloudSnapshotAnalyticsValue;
   }) => void;
-  /** Override cloud snapshot state for unit tests; defaults from `ADE_CLOUD_LAUNCH_ID` / `ADE_REPO_SNAPSHOT` for the matching cloud boot launch. */
+  /** Saved boot launch ID from `takeCloudLaunch` (since `takeCloudLaunch` deletes `ADE_LAUNCH_ID` from `process.env`). */
+  cloudBootLaunchId?: () => string | null;
+  /** Override cloud snapshot state for unit tests; defaults from `cloudBootLaunchId` / `ADE_REPO_SNAPSHOT` for the matching cloud boot launch. */
   cloudSnapshotState?: (launchId: string) => CloudSnapshotAnalyticsValue;
   emit: (event: ChatLaunchEvent) => void;
   now?: () => Date;
@@ -500,8 +502,8 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
   };
 
   const defaultCloudSnapshotState = (launchId: string): CloudSnapshotAnalyticsValue => {
-    const bootLaunchId = process.env[CLOUD_LAUNCH_ENV.launchId]?.trim();
-    if (!bootLaunchId || bootLaunchId !== launchId) return "none";
+    const bootLaunchId = deps.cloudBootLaunchId?.()?.trim() || process.env[CLOUD_LAUNCH_ENV.launchId]?.trim();
+    if (!bootLaunchId || bootLaunchId.toLowerCase() !== launchId.trim().toLowerCase()) return "none";
     return process.env[CLOUD_SNAPSHOT_ENV.used] === "1" ? "warm" : "cold";
   };
 

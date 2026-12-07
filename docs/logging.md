@@ -306,8 +306,8 @@ hour, under the existing `ade_feature_used` daily budget.
 `new_lane_launch` carries three closed-enum dimensions (zero extra events):
 `hot_spare` (`hit` | `miss` | `fallback` | `off`), `background_setup` (`steps` |
 `start_now` | `none`), and `cloud_snapshot` (`warm` | `cold` | `none`, scoped to
-the cloud boot launch matching `ADE_CLOUD_LAUNCH_ID` so later local lanes on the
-same computer emit `none`). When fast-path dimensions are supplied, the 1-hour
+the cloud boot launch ID captured by `takeCloudLaunch` so later local lanes on
+the same computer emit `none`). When fast-path dimensions are supplied, the 1-hour
 dedupe key includes them so a later `hit` in the same hour is not dropped behind
 an earlier `miss`, while still remaining under the existing `ade_feature_used`
 daily budget. `connections` / `cloud_lane_launch` and server-side
