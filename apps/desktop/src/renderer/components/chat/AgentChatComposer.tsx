@@ -257,7 +257,12 @@ import { LinearMark, LINEAR_BRAND } from "../lanes/linearBrand";
 import { LinearPaneModal } from "../app/LinearPaneModal";
 import { Banner } from "../ui/notice";
 import { AskQuestionComposer } from "./AskQuestionComposer";
-import type { PendingInputSubmittedDraft } from "./closingPendingInputs";
+import {
+  peekClosingPendingInputs,
+  restoredPendingInputDraft,
+  type AskQuestionDraftState,
+  type PendingInputSubmittedDraft,
+} from "./closingPendingInputs";
 import { showToast } from "../app/toast/toastStore";
 import {
   AddProjectSecretDialog,
@@ -3060,6 +3065,7 @@ function AgentChatComposerImpl({
     decision: AgentChatApprovalDecision,
     responseText?: string | null,
     answers?: Record<string, string | string[]>,
+    askQuestionState?: AskQuestionDraftState,
   ) => void | Promise<boolean>;
   onImplementPlanInNewChat?: () => void;
   planHandoffResponding?: boolean;
@@ -9931,6 +9937,7 @@ function AgentChatComposerImpl({
             disabled={approvalResponding ?? false}
             onApprove={() => onApproval("accept")}
             onReject={() => onApproval("decline")}
+            onCancel={() => onApproval("cancel")}
             onImplementInNewChat={onImplementPlanInNewChat}
             planHandoffResponding={planHandoffResponding}
             planHandoffError={pendingInputError}
@@ -9940,7 +9947,9 @@ function AgentChatComposerImpl({
                 ? "accept"
                 : pendingInputRestoredDraft?.decision === "decline"
                   ? "decline"
-                  : null}
+                  : pendingInputRestoredDraft?.decision === "cancel"
+                    ? "cancel"
+                    : null}
           />
         ) : (
           <div className="px-4 py-3">
@@ -10000,7 +10009,19 @@ function AgentChatComposerImpl({
                       tone: "error",
                       title: "Couldn’t send your decision",
                       error: pendingInputError,
-                      actions: [],
+                      actions: pendingInputRestoredDraft
+                        ? [{
+                            label: "Retry",
+                            disabled: approvalResponding,
+                            onClick: () => {
+                              onApproval(
+                                pendingInputRestoredDraft.decision,
+                                pendingInputRestoredDraft.responseText ?? null,
+                                pendingInputRestoredDraft.answers,
+                              );
+                            },
+                          }]
+                        : [],
                     }}
                   />
                 ) : null}
@@ -10027,6 +10048,23 @@ function AgentChatComposerImpl({
                     Decline
                   </button>
                 </div>
+                {pendingInputError ? (
+                  <Banner
+                    layout="inline"
+                    style={{ marginTop: 8 }}
+                    model={{
+                      id: "approval-fallback-submit-error",
+                      tone: "error",
+                      title: "Couldn’t send your decision",
+                      error: pendingInputError,
+                      actions: [{
+                        label: "Retry",
+                        disabled: approvalResponding,
+                        onClick: () => onApproval("decline"),
+                      }],
+                    }}
+                  />
+                ) : null}
               </>
             )}
           </div>
@@ -11080,7 +11118,7 @@ function AgentChatComposerImpl({
               restoredDraft={pendingInputRestoredDraft ?? null}
               // Through the ref: the editor kind can change in the render that removes the card.
               onFocusLost={() => focusComposerInputRef.current()}
-              onSubmit={(answers) => {
+              onSubmit={(answers, draftState) => {
                 // The draft WAS the answer; it must not survive into the next
                 // turn as a half-sent duplicate. Staged attachments deliberately
                 // do survive — no adapter carries a file inside an answer, so
@@ -11089,13 +11127,17 @@ function AgentChatComposerImpl({
                 // When the card closes optimistically at 0 ms and delivery fails,
                 // `AskQuestionComposer` remounts with `restoredDraft` and restores
                 // the active page's note itself (so multi-question notes never
-                // cross pages). Only fall back to restoring `submitted` directly
-                // when the host does not use optimistic draft restoration.
+                // cross pages). When the card stayed mounted (e.g. a form with an
+                // `isSecret` question), put `submitted` back directly if empty.
                 const submitted = draft;
-                const hadMultipleQuestions = askQuestionRequest.questions.length > 1;
+                const itemId = askQuestionRequest.itemId ?? askQuestionRequest.requestId;
                 clearAnswerDraft();
-                void Promise.resolve(onApproval("accept", null, answers)).then((delivered) => {
-                  if (delivered === false && !hadMultipleQuestions && submitted) {
+                void Promise.resolve(onApproval("accept", null, answers, draftState)).then((delivered) => {
+                  if (delivered !== false || !submitted) return;
+                  const hasRestoredDraft = Boolean(
+                    sessionId && itemId && restoredPendingInputDraft(peekClosingPendingInputs(), sessionId, itemId),
+                  );
+                  if (!hasRestoredDraft && !getComposerDraft()) {
                     writeAnswerDraft(submitted);
                   }
                 });

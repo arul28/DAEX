@@ -465,6 +465,7 @@ import {
   restoredPendingInputDraft,
   shouldOptimisticallyClosePendingInput,
   subscribeClosingPendingInputs,
+  type AskQuestionDraftState,
 } from "./closingPendingInputs";
 import { useComposerSendStart } from "./useComposerSendStart";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
@@ -18591,7 +18592,7 @@ export function AgentChatPane({
     decision: AgentChatApprovalDecision,
     responseText?: string | null,
     answers?: Record<string, string | string[]>,
-    options?: { inlineError?: boolean; planAction?: "new_chat" },
+    options?: { inlineError?: boolean; planAction?: "new_chat"; askQuestionState?: AskQuestionDraftState },
   ): Promise<boolean> => {
     if (!selectedSessionId) return false;
     const approvalKey = `${selectedSessionId}\u0000${itemId}`;
@@ -18635,6 +18636,7 @@ export function AgentChatPane({
           draft: {
             decision,
             ...(answers ? { answers } : {}),
+            ...(options?.askQuestionState ? { askQuestionState: options.askQuestionState } : {}),
             ...(responseText != null ? { responseText } : {}),
             ...(planAction ? { planAction } : {}),
           },
@@ -21265,6 +21267,7 @@ export function AgentChatPane({
     decision: AgentChatApprovalDecision,
     responseText?: string | null,
     answers?: Record<string, string | string[]>,
+    askQuestionState?: AskQuestionDraftState,
   ) => {
     // The boolean matters: the answer composer clears its draft to send it and
     // restores it when delivery failed, because a failed response leaves the
@@ -21281,6 +21284,7 @@ export function AgentChatPane({
     const cleanResponseText = typeof responseText === "string" ? stripPendingAttachmentTokens(responseText) : responseText;
     return await handleApproval(pendingInput.itemId, decision, cleanResponseText, cleanAnswers, {
       inlineError: cardShowsOwnError(readNativeInputCard(pendingInput.request)),
+      ...(askQuestionState ? { askQuestionState } : {}),
     });
   }, [handleApproval, pendingInput, selectedSessionId]);
 
@@ -25213,6 +25217,11 @@ export function AgentChatPane({
       nativeControlsRef.current,
     ));
   };
+  const pendingInputInlineErrorFor = (itemId: string): string | null => (
+    inlineApprovalError?.sessionId === composerSessionId && inlineApprovalError.itemId === itemId
+      ? inlineApprovalError.message
+      : restoredPendingInputDraft(closingInputs, composerSessionId, itemId)?.errorMessage ?? null
+  );
   const composerElement = (
       <LiveDraftComposer
             draftStore={draftStore}
@@ -25311,14 +25320,7 @@ export function AgentChatPane({
             pendingInputQueue={pendingInputQueue}
             onSelectPendingInput={setFocusedPendingItemId}
             approvalResponding={pendingInput ? respondingApprovalIds.has(pendingInput.itemId) : false}
-            pendingInputError={pendingInput
-              ? (
-                inlineApprovalError?.sessionId === composerSessionId
-                && inlineApprovalError.itemId === pendingInput.itemId
-                  ? inlineApprovalError.message
-                  : restoredPendingInputDraft(closingInputs, composerSessionId, pendingInput.itemId)?.errorMessage ?? null
-              )
-              : null}
+            pendingInputError={pendingInput ? pendingInputInlineErrorFor(pendingInput.itemId) : null}
             pendingInputRestoredDraft={pendingInput
               ? restoredPendingInputDraft(closingInputs, composerSessionId, pendingInput.itemId)
               : null}
@@ -25445,7 +25447,7 @@ export function AgentChatPane({
             }}
             backgroundJobCount={selectedSession?.activeBackgroundTaskCount ?? 0}
             childChatCount={activeChildChatCount}
-            onApproval={(decision, responseText, answers) => approve(decision, responseText, answers)}
+            onApproval={(decision, responseText, answers, askQuestionState) => approve(decision, responseText, answers, askQuestionState)}
             onImplementPlanInNewChat={planHandoffAvailable ? implementPlanInNewChat : undefined}
             planHandoffResponding={planHandoffStartingFor === `${selectedSessionId}\u0000${pendingInput?.itemId}`}
             onAddAttachment={addComposerAttachment}
@@ -25954,16 +25956,17 @@ export function AgentChatPane({
             key={steeringPendingInput.itemId}
             request={steeringPendingInput.request}
             responding={respondingApprovalIds.has(steeringPendingInput.itemId)}
-            error={
-              inlineApprovalError?.sessionId === composerSessionId
-              && inlineApprovalError.itemId === steeringPendingInput.itemId
-                ? inlineApprovalError.message
-                : restoredPendingInputDraft(closingInputs, composerSessionId, steeringPendingInput.itemId)?.errorMessage ?? null
-            }
+            error={pendingInputInlineErrorFor(steeringPendingInput.itemId)}
             restoredDraft={restoredPendingInputDraft(closingInputs, composerSessionId, steeringPendingInput.itemId)}
             onFocusLost={() => setComposerFocusRequest((current) => current + 1)}
-            onSubmit={(answers) => {
-              void handleApproval(steeringPendingInput.itemId, "accept", null, answers);
+            onSubmit={(answers, askQuestionState) => {
+              void handleApproval(
+                steeringPendingInput.itemId,
+                "accept",
+                null,
+                answers,
+                askQuestionState ? { askQuestionState } : undefined,
+              );
             }}
             onDecline={() => {
               void handleApproval(steeringPendingInput.itemId, "decline");

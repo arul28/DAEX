@@ -19,11 +19,12 @@ interface ChatProposedPlanCardProps {
   disabled: boolean;
   onApprove: () => void;
   onReject: () => void;
+  onCancel?: () => void;
   onImplementInNewChat?: () => void;
   planHandoffResponding?: boolean;
   planHandoffError?: string | null;
   /** The decision that failed on a previous optimistic close, so Retry repeats it. */
-  failedPlanAction?: "accept" | "decline" | "new_chat" | null;
+  failedPlanAction?: "accept" | "decline" | "cancel" | "new_chat" | null;
 }
 
 /* ── Component ── */
@@ -38,6 +39,7 @@ const ChatProposedPlanCard = React.memo(function ChatProposedPlanCard({
   disabled,
   onApprove,
   onReject,
+  onCancel,
   onImplementInNewChat,
   planHandoffResponding = false,
   planHandoffError = null,
@@ -207,17 +209,19 @@ const ChatProposedPlanCard = React.memo(function ChatProposedPlanCard({
           model={{
             id: "plan-handoff-error",
             tone: "error",
-            title: failedPlanAction === "accept" || failedPlanAction === "decline"
-              ? "Couldn’t send your plan decision"
-              : "Couldn’t start implementation in a new chat",
+            title: failedPlanAction === "new_chat"
+              ? "Couldn’t start implementation in a new chat"
+              : "Couldn’t send your plan decision",
             error: planHandoffError,
             actions: failedPlanAction === "accept"
               ? [{ label: "Retry", onClick: onApprove, disabled }]
               : failedPlanAction === "decline"
                 ? [{ label: "Retry", onClick: onReject, disabled }]
-                : onImplementInNewChat
-                  ? [{ label: "Retry", onClick: implementInNewChat, disabled, busy: planHandoffResponding }]
-                  : [],
+                : failedPlanAction === "cancel"
+                  ? [{ label: "Retry", onClick: onCancel ?? onReject, disabled }]
+                  : failedPlanAction === "new_chat" && onImplementInNewChat
+                    ? [{ label: "Retry", onClick: implementInNewChat, disabled, busy: planHandoffResponding }]
+                    : [],
           }}
         />
       ) : null}

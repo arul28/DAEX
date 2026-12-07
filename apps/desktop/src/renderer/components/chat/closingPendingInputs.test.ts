@@ -160,6 +160,21 @@ describe("closingPendingInputs optimistic close & draft restore contracts", () =
       initialPage: 1,
     });
 
+    // Exact pre-serialization askQuestionState preserves picks vs notes even when a note matches another option value.
+    const exactHydrated = hydrateAskQuestionDraft(request, {
+      answers: { db: ["postgres", "sqlite"] },
+      askQuestionState: {
+        picksById: { db: ["postgres"] },
+        notesById: { db: "sqlite" },
+        page: 0,
+      },
+    });
+    expect(exactHydrated).toEqual({
+      picksById: { db: ["postgres"] },
+      notesById: { db: "sqlite" },
+      initialPage: 0,
+    });
+
     // Lone typed reply skips the synthetic skip markers on unanswered pages.
     const loneAnswers = loneTypedReplyAnswers(request.questions, "db", "explain the trade-offs first");
     expect(hydrateAskQuestionDraft(request, loneAnswers)).toEqual({
@@ -183,6 +198,11 @@ describe("closingPendingInputs optimistic close & draft restore contracts", () =
       planAction: "new_chat",
       errorMessage: "Network disconnected.",
     });
+
+    // Pruning only touches sessions present in openBySession (never another pane's sessions).
+    pruneRestoredPendingInputDrafts({ "sess-other-pane": [] });
+    expect(restoredPendingInputDraft(peekClosingPendingInputs(), "sess-cloud", "item-plan")).not.toBeNull();
+    expect(restoredPendingInputDraft(peekClosingPendingInputs(), "sess-cloud", "item-q1")).not.toBeNull();
 
     // Pruning drops drafts for cards no longer open on the host; explicit clear drops one.
     pruneRestoredPendingInputDrafts({ "sess-cloud": [{ itemId: "item-q1" }] });

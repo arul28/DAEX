@@ -7,6 +7,17 @@ import {
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 
 /**
+ * Exact pre-serialization `AskQuestionComposer` UI state captured at submit
+ * time so a failed optimistic close restores exact picks, notes, and active
+ * page even when a typed note matches another option's value.
+ */
+export type AskQuestionDraftState = {
+  picksById: Record<string, string[]>;
+  notesById: Record<string, string>;
+  page: number;
+};
+
+/**
  * The user's submitted decision and draft payload for a pending-input card
  * closed optimistically at 0 ms. Held alongside the in-flight promise so that
  * if waking the computer or delivering the response fails, the card reopens
@@ -16,6 +27,7 @@ import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 export type PendingInputSubmittedDraft = {
   decision: AgentChatApprovalDecision;
   answers?: Record<string, string | string[]>;
+  askQuestionState?: AskQuestionDraftState | null;
   responseText?: string | null;
   planAction?: "new_chat" | null;
   errorMessage?: string | null;
@@ -211,7 +223,7 @@ export function clearRestoredPendingInputDraft(sessionId: string, itemId: string
   publish({ closing: snapshot.closing, restored: nextRestored });
 }
 
-/** Drops restored drafts for cards no longer open on the host. */
+/** Drops restored drafts for cards no longer open on sessions owned by `openBySession`. */
 export function pruneRestoredPendingInputDrafts(
   openBySession: Readonly<Record<string, readonly { itemId: string }[]>>,
 ): void {
@@ -222,6 +234,7 @@ export function pruneRestoredPendingInputDrafts(
     const sep = key.indexOf("\u0000");
     if (sep < 0) continue;
     const sessionId = key.slice(0, sep);
+    if (!Object.prototype.hasOwnProperty.call(openBySession, sessionId)) continue;
     const itemId = key.slice(sep + 1);
     const stillOpen = (openBySession[sessionId] ?? []).some((entry) => entry.itemId === itemId);
     if (!stillOpen) {
@@ -241,19 +254,45 @@ export function subscribeClosingPendingInputs(listener: () => void): () => void 
 
 /**
  * Reconstruct `AskQuestionComposer` state (`picksById`, `notesById`, and the
- * active page) from a previously submitted `answers` payload after an
- * optimistic close fails. Skips synthetic lone-reply skip markers so unanswered
- * questions stay blank, and lands on the last answered page so the user can
- * immediately retry without stepping through earlier pages again.
+ * active page) from a restored draft (preferring exact pre-serialization
+ * `askQuestionState` so a typed note that happens to match another option value
+ * never turns into a selection) or from a serialized `answers` payload.
  */
 export function hydrateAskQuestionDraft(
   request: Pick<PendingInputRequest, "questions" | "options">,
-  answers: Readonly<Record<string, string | string[]>> | null | undefined,
+  restored:
+    | Pick<PendingInputSubmittedDraft, "answers" | "askQuestionState">
+    | Readonly<Record<string, string | string[]>>
+    | null
+    | undefined,
 ): {
   picksById: Record<string, string[]>;
   notesById: Record<string, string>;
   initialPage: number;
 } {
+  if (!restored) return { picksById: {}, notesById: {}, initialPage: 0 };
+  const maxPage = Math.max(request.questions.length - 1, 0);
+  const askState = "askQuestionState" in restored
+    ? (restored as Pick<PendingInputSubmittedDraft, "askQuestionState">).askQuestionState
+    : null;
+  if (askState) {
+    const picksById: Record<string, string[]> = {};
+    const notesById: Record<string, string> = {};
+    for (const question of request.questions) {
+      const picks = ownQuestionValue(askState.picksById, question.id);
+      if (Array.isArray(picks) && picks.length > 0) picksById[question.id] = [...picks];
+      const note = ownQuestionValue(askState.notesById, question.id);
+      if (typeof note === "string" && note.length > 0) notesById[question.id] = note;
+    }
+    return {
+      picksById,
+      notesById,
+      initialPage: Math.min(Math.max(askState.page, 0), maxPage),
+    };
+  }
+  const answers = "answers" in restored
+    ? (restored as Pick<PendingInputSubmittedDraft, "answers">).answers
+    : (restored as Readonly<Record<string, string | string[]>>);
   if (!answers) return { picksById: {}, notesById: {}, initialPage: 0 };
   const picksById: Record<string, string[]> = {};
   const notesById: Record<string, string> = {};
