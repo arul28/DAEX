@@ -153,16 +153,16 @@ export function writeFileAtomic(
 }
 
 /**
- * Async counterpart to {@link writeFileAtomic} so credential writes on the
- * brain or desktop event loop never freeze during Windows antivirus/indexer
- * rename contention (`ADE-BRAIN-AB`).
+ * Writes and fsyncs `contents` to a unique sibling temp file off the event loop
+ * so callers can publish it with a single atomic `fs.renameSync` under a short
+ * synchronous lock without running `writeFileSync`/`fsyncSync` on the main loop.
  */
-export async function writeFileAtomicAsync(
+export async function stageFileAtomicAsync(
   filePath: string,
   contents: string | Buffer,
-): Promise<void> {
+): Promise<string> {
   await ensureDirMode700Async(path.dirname(filePath));
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   const handle = await fs.promises.open(tmpPath, "w", 0o600);
   try {
     await handle.writeFile(contents);
@@ -183,14 +183,32 @@ export async function writeFileAtomicAsync(
     throw error;
   }
   await ensureMode600Async(tmpPath);
+  return tmpPath;
+}
+
+/** Post-rename durability and mode tightening off the event loop. */
+export async function finishFileAtomicAsync(filePath: string): Promise<void> {
+  await ensureMode600Async(filePath);
+  await syncParentDirectoryAsync(path.dirname(filePath));
+}
+
+/**
+ * Async counterpart to {@link writeFileAtomic} so credential writes on the
+ * brain or desktop event loop never freeze during Windows antivirus/indexer
+ * rename contention (`ADE-BRAIN-AB`).
+ */
+export async function writeFileAtomicAsync(
+  filePath: string,
+  contents: string | Buffer,
+): Promise<void> {
+  const tmpPath = await stageFileAtomicAsync(filePath, contents);
   try {
     await renameRetryingOnWindowsAsync(tmpPath, filePath);
   } catch (error) {
     await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
     throw error;
   }
-  await ensureMode600Async(filePath);
-  await syncParentDirectoryAsync(path.dirname(filePath));
+  await finishFileAtomicAsync(filePath);
 }
 
 /**

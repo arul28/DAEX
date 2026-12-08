@@ -789,9 +789,21 @@ export class ProjectRegistry {
     }
     await fs.promises.mkdir(path.dirname(identityPath), { recursive: true });
     if (isStale()) return;
-    await fs.promises.writeFile(identityPath, JSON.stringify(identity));
-    if (!isStale()) {
+    const tmpPath = `${identityPath}.${process.pid}.${genAtStart}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    let published = false;
+    try {
+      await fs.promises.writeFile(tmpPath, JSON.stringify(identity));
+      if (isStale()) return;
+      // Publish atomically in the same synchronous turn as `isStale()` so
+      // `forgetDatabaseIdentity` cannot interleave and have a stale async write
+      // recreate the deleted identity file.
+      fs.renameSync(tmpPath, identityPath);
+      published = true;
       this.databaseIdentityCache.set(projectId, identity);
+    } finally {
+      if (!published) {
+        await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
+      }
     }
   }
 
