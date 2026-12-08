@@ -438,7 +438,7 @@ function hasUnquotedShellChaining(cmd: string, dialect: AgentLedgerShellDialect)
 
 function inferDialectFromToolName(normalizedTool: string): AgentLedgerShellDialect {
   if (normalizedTool.includes("powershell") || normalizedTool.includes("pwsh")) return "powershell";
-  if (normalizedTool === "cmd" || normalizedTool.endsWith("_cmd") || normalizedTool.includes("cmd.exe")) return "cmd";
+  if (normalizedTool.includes("cmd.exe")) return "cmd";
   if (normalizedTool === "bash" || normalizedTool.endsWith("bash") || normalizedTool === "sh" || normalizedTool === "zsh") {
     return "posix";
   }

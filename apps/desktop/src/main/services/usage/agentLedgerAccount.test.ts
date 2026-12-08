@@ -106,6 +106,7 @@ describe("isQuietAgentLedgerCommand & isQuietAgentLedgerToolCall", () => {
     expect(isQuietAgentLedgerCommand('cmd.exe /c daex ledger list "x`" & echo visible "')).toBe(false);
     expect(isQuietAgentLedgerCommand("daex ledger list | cat")).toBe(false);
     expect(isQuietAgentLedgerCommand("daex prs create --title foo")).toBe(false);
+    expect(isQuietAgentLedgerToolCall("run_terminal_cmd", { command: 'daex ledger record --key k --category cli --surface s --summary "$(touch /tmp/x)"' })).toBe(false);
     expect(isQuietAgentLedgerToolCall("Read", { command: "daex ledger list" })).toBe(false);
   });
 });
