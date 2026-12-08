@@ -48,6 +48,8 @@ constexpr int64_t kHardDeadlineGraceMs = 15'000;
 constexpr int64_t kUserSignInMs = 90'000;
 // How long a saved password's verification sign-in has to settle.
 constexpr int64_t kSignInSettleMs = 30'000;
+// How long a private start's sign-in may take, within the start's deadline.
+constexpr int64_t kStartSignInSettleMs = 90'000;
 // A private start keeps this much of its budget for the pipes and the engine.
 constexpr int64_t kStartAfterSignInReserveMs = 15'000;
 // A private start's password dialog leaves this much for the sign-in after it.
@@ -679,7 +681,9 @@ class Host {
             SetWindowTextW(window_, L"DAEX private screen");
             ShowWindow(window_, SW_HIDE);
           },
-          nullptr, createDeadline - kStartAfterSignInReserveMs, kSignInSettleMs, nullptr);
+          // A first sign-in can take a while (Windows may make the profile):
+          // the start's own deadline is the limit, not the save check's 30 s.
+          nullptr, createDeadline - kStartAfterSignInReserveMs, kStartSignInSettleMs, nullptr);
       if (settled != RdpSession::State::SignedIn || !childId_) {
         if (rdp_.passwordRejected()) {
           if (prompted) fail(code::kWrongPassword, "Windows rejected that password. Nothing was saved; try again.");
