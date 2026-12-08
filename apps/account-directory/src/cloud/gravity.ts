@@ -1445,6 +1445,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     if (!(await claimTurn(env, userId, chatId, storedTurnId, format, placementId, firstAt))) {
       // Another ask claimed the turn between the read above and this claim (the send's, or another
       // screen's): its answer, once in. After a send's no card, the reply's end asks once more, as above.
+      let claimed = false;
       let found = await whenAnswered();
       // If a card-format prefetch won the race against a visible inline request, atomically replace it if time remains.
       if (!atSend && !isPrefetch && found?.state === "replace_prefetch") {
@@ -1452,6 +1453,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
         if (await releaseIncompatiblePrefetch(env, userId, chatId, turnId, found.claimedAt)) {
           firstAt = Date.now();
           if (await claimTurn(env, userId, chatId, storedTurnId, format, placementId, firstAt)) {
+            claimed = true;
             found = null;
           } else {
             found = await whenAnswered();
@@ -1460,8 +1462,18 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
           found = await readTurn(env, userId, chatId, storedTurnId, placementId, format, now);
         }
       }
-      if (found) {
-        if (!mayRetry(found)) return keptOf(found);
+      // If a competing prefetch released its row after getting no ad (`found == null`), reclaim cleanly if time remains.
+      if (!claimed && !found) {
+        if (late()) return none("unavailable");
+        firstAt = Date.now();
+        if (await claimTurn(env, userId, chatId, storedTurnId, format, placementId, firstAt)) {
+          claimed = true;
+        } else {
+          found = await whenAnswered();
+        }
+      }
+      if (!claimed) {
+        if (!found || !mayRetry(found)) return keptOf(found);
         const taken = await takeRetry(found);
         if ("late" in taken) return none("unavailable");
         if (!("took" in taken)) {
