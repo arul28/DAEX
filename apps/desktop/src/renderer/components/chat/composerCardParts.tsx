@@ -369,7 +369,7 @@ export function AgentCardFrame({
           <span className="ade-acf-asker">
             <span className="ade-icc-asker" title={askerName}><ProviderLogo family={askerFamily} size={11} /></span>
             <span className="ade-icc-heading-dim">{askerName}</span>
-            {via?.map((name) => <span key={name} className="ade-acf-via">{name}</span>)}
+            {via?.map((name, index) => <span key={`${index}:${name}`} className="ade-acf-via">{name}</span>)}
           </span>
           <span className="ade-icc-title ade-acf-headline">{headline}</span>
         </span>

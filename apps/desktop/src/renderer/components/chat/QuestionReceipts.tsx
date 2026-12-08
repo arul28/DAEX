@@ -74,7 +74,7 @@ export function AnsweredQuestionReceipt({
 }) {
   const [open, setOpen] = useState(false);
   const phase = useCardAnswerPhase(sessionId, itemId);
-  const live = resolution === "accepted" && (phase === "sent" || phase === "continuing");
+  const live = resolution === "accepted" && (phase === "sending" || phase === "sent" || phase === "continuing");
   const questions = request.questions;
   const scoutName = useChatPaneScope()?.scoutName;
   const provider = scoutName ?? providerDisplayName(request.source);

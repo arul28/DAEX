@@ -1675,7 +1675,7 @@ struct WorkStructuredQuestionCard: View {
           }
           Text(headline)
             .font(.caption.weight(.semibold))
-            .foregroundStyle(providerAccent)
+            .foregroundStyle(ADEColor.textPrimary)
             .lineLimit(2)
         }
       } else {

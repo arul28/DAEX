@@ -273,9 +273,19 @@ export function ProjectSecretRequestComposer({
   const replacing = replacingExisting || delivery === "file";
   const inputRef = useRef<HTMLInputElement | null>(null);
   const canSave = value.trim().length > 0 && !responding;
+  // Which button sent the answer, so only that one shows its progress.
+  const [pressed, setPressed] = useState<"save" | "keep" | null>(null);
+  useEffect(() => {
+    if (!responding) setPressed(null);
+  }, [responding]);
+  const keepExisting = useCallback(() => {
+    setPressed("keep");
+    onKeepExisting();
+  }, [onKeepExisting]);
 
   const save = useCallback(() => {
     if (!canSave) return;
+    setPressed("save");
     onSave(value, delivery);
   }, [canSave, delivery, onSave, value]);
 
@@ -314,13 +324,14 @@ export function ProjectSecretRequestComposer({
       const target = event.target as HTMLElement | null;
       if (target?.closest("button")) return;
       event.preventDefault();
-      if (!responding) onKeepExisting();
+      if (!responding) keepExisting();
     }
   };
 
   const askerFamily = cardAskerFamily(request.source, chatProvider);
   const asker = providerDisplayName(askerFamily);
-  const keepLabel = responding ? "Sending…" : "Keep existing";
+  const keeping = responding && pressed !== "save";
+  const saving = responding && pressed === "save";
 
   // The card frame DAEX's own cards share (`composerCardParts.tsx`): who
   // asks and for what in the banner, then the reason, one row with the field
@@ -364,7 +375,8 @@ export function ProjectSecretRequestComposer({
       </div>
 
       <div className="ade-icc-body">
-        {card.reason ? <p className="ade-icc-reason">{card.reason}</p> : null}
+        {/* The whole reason (up to 500 characters): the person decides on it. */}
+        {card.reason ? <p className="ade-icc-reason ade-acf-note">{card.reason}</p> : null}
         <div className="ade-icc-row">
           {replacing ? (
             <div className="min-w-0 flex-1">
@@ -415,11 +427,11 @@ export function ProjectSecretRequestComposer({
                 type="button"
                 disabled={responding}
                 data-testid="project-secret-keep"
-                onClick={onKeepExisting}
+                onClick={keepExisting}
                 className="ade-icc-primary"
               >
-                {responding ? <SpinnerGap size={12} weight="bold" className="motion-safe:animate-spin" /> : null}
-                {keepLabel}
+                {keeping ? <SpinnerGap size={12} weight="bold" className="motion-safe:animate-spin" /> : null}
+                {keeping ? "Sending…" : "Keep existing"}
               </button>
             </>
           ) : (
@@ -429,10 +441,10 @@ export function ProjectSecretRequestComposer({
                   type="button"
                   disabled={responding}
                   data-testid="project-secret-keep"
-                  onClick={onKeepExisting}
+                  onClick={keepExisting}
                   className="ade-icc-link ade-icc-link-dim"
                 >
-                  Keep existing
+                  {keeping ? "Sending…" : "Keep existing"}
                 </button>
               ) : null}
               <button
@@ -442,8 +454,8 @@ export function ProjectSecretRequestComposer({
                 onClick={save}
                 className="ade-icc-primary"
               >
-                {responding ? <SpinnerGap size={12} weight="bold" className="motion-safe:animate-spin" /> : <LockKey size={12} weight="bold" />}
-                {saveLabel(responding, delivery, card.exists)}
+                {saving ? <SpinnerGap size={12} weight="bold" className="motion-safe:animate-spin" /> : <LockKey size={12} weight="bold" />}
+                {saveLabel(saving, delivery, card.exists)}
               </button>
             </>
           )}

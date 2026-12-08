@@ -99,10 +99,12 @@ type AgentCardBody =
   questions use it; an answered question keeps its expandable answers and
   goes live (Sent, `<agent>` continuing) while the agent picks the answer
   up. DAEX's own cards keep their own receipts.
-- **iPhone** (`WorkAgentCardStrip`): any provider's approval or permission
-  with an `approve` or `link` descriptor, Claude's included (iOS used to draw
-  those as a question card). An older host keeps `WorkApprovalComposerStrip`
-  and `WorkPermissionCard`. The question card's header shows the headline and
+- **iPhone** (`WorkAgentCardStrip`): any provider's choice-less approval or
+  permission with an `approve` or `link` descriptor; Details opens the whole
+  request. An approval that offers its own choices (Claude's Deny with
+  feedback, ACP's reject always, Copilot's whole-site allow) stays on the
+  question card, because the strip sends only a decision. An older host keeps
+  `WorkApprovalComposerStrip` and `WorkPermissionCard`. The question card's header shows the headline and
   the server, its decline says Not now, and the plan strip says Implement /
   Keep planning under "Plan ready for review". `WorkAgentCardLabels` copies
   the label table.

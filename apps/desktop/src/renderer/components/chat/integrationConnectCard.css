@@ -22,6 +22,15 @@
   animation: ade-icc-in 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
   font-size: calc(var(--chat-font-size, 14px) * 12.5 / 14);
 }
+/* The card is dark in both themes, so it carries the dark theme's ink: on a
+   light page the inherited foreground would be dark text on a dark card. */
+.ade-icc {
+  --color-fg: #F0F0F2;
+  --color-card-fg: #F0F0F2;
+  --color-muted-fg: #908FA0;
+  --color-secondary-fg: #A8A8B4;
+  color: var(--color-fg);
+}
 @keyframes ade-icc-in {
   from { opacity: 0; transform: translateY(6px) scale(0.99); }
   to { opacity: 1; transform: none; }

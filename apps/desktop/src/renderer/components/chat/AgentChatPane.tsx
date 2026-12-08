@@ -21444,7 +21444,7 @@ export function AgentChatPane({
     // names itself by its request's id while the open list is keyed by the
     // event's; the two can differ, so either one finds it.
     const target = targetItemId
-      ? selectedPendingInputs.find((entry) => (
+      ? (openPendingInputsRef.current[selectedSessionId] ?? []).find((entry) => (
         entry.itemId === targetItemId
         || entry.request.itemId === targetItemId
         || entry.request.requestId === targetItemId
@@ -21464,7 +21464,7 @@ export function AgentChatPane({
       inlineError: cardShowsOwnError(readNativeInputCard(target.request)),
       ...(askQuestionState ? { askQuestionState } : {}),
     });
-  }, [handleApproval, pendingInput, selectedPendingInputs, selectedSessionId]);
+  }, [handleApproval, pendingInput, selectedSessionId]);
 
   const planHandoffAvailable = !isBoundScopePane
     && Boolean(chatRuntimePin)
@@ -21475,7 +21475,7 @@ export function AgentChatPane({
     && pendingInput.request.providerMetadata?.planHandoffSupported === true
     && isAdeAvailable(agentChatApiRef.current?.respondToInput);
   const implementPlanInNewChat = useLatestCallback(() => {
-    if (!planHandoffAvailable || !pendingInput) return;
+    if (!planHandoffAvailable || !pendingInput) return false;
     void handleApproval(pendingInput.itemId, "accept", null, undefined, { inlineError: true, planAction: "new_chat" });
   });
 

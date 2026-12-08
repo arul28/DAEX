@@ -868,17 +868,24 @@ struct WorkAgentCardStrip: View {
     // The provider's words, then the exact subject: masked first, then every
     // character a screen would not draw named in place (`WorkApprovalTextView`).
     // Both scroll when long; nothing is cut silently.
-    let shownProse = (card.detail ?? prose).map { workRedactCommandLine($0) }
-      .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || $0.trimmingCharacters(in: .whitespacesAndNewlines) == card.headline ? nil : $0 }
-    if let shownProse {
+    // The request's own words and the descriptor's extra words, once each.
+    let proseLines = approveProseLines
+    let shownProse = proseLines.joined(separator: "\n")
+    if !proseLines.isEmpty {
       ScrollView {
         WorkApprovalTextView(text: shownProse, font: .footnote, foreground: ADEColor.textSecondary)
       }
       .frame(maxHeight: 96)
       .fixedSize(horizontal: false, vertical: true)
     }
-    if let subject = card.subjectVerbatim, !subject.isEmpty,
-       !(shownProse?.contains(workRedactCommandLine(subject)) ?? false) || workHasHiddenApprovalChars(subject) {
+    // The exact subject; a tool-only ask shows the tool's name unless the
+    // headline or the prose already says it.
+    let subject = (card.subjectVerbatim?.isEmpty == false ? card.subjectVerbatim : nil)
+      ?? (card.subjectLabel.flatMap { label in
+        card.headline.contains(label) || shownProse.contains(label) ? nil : label
+      })
+    if let subject, !subject.isEmpty,
+       !shownProse.contains(workRedactCommandLine(subject)) || workHasHiddenApprovalChars(subject) {
       ScrollView {
         WorkApprovalTextView(text: workRedactCommandLine(subject), font: .caption.monospaced())
       }
@@ -912,6 +919,20 @@ struct WorkAgentCardStrip: View {
         .font(.caption2)
         .foregroundStyle(ADEColor.textSecondary)
     }
+  }
+
+  /// The approval's words to show: the request's and the descriptor's,
+  /// masked, without blanks, repeats or a copy of the headline.
+  private var approveProseLines: [String] {
+    var lines: [String] = []
+    for text in [prose, card.detail] {
+      guard let text else { continue }
+      let shown = workRedactCommandLine(text)
+      let trimmed = shown.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty, trimmed != card.headline, !lines.contains(shown) else { continue }
+      lines.append(shown)
+    }
+    return lines
   }
 
   private func open(_ url: String) {

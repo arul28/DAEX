@@ -74,7 +74,14 @@ const ChatProposedPlanCard = React.memo(function ChatProposedPlanCard({
     if (locked || !action) return;
     setClicked(id);
     const release = () => setClicked((current) => (current === id ? null : current));
-    void Promise.resolve(action()).then((sent) => { if (sent === false) release(); }, release);
+    let sent: ReturnType<typeof action>;
+    try {
+      sent = action();
+    } catch {
+      release();
+      return;
+    }
+    void Promise.resolve(sent).then((result) => { if (result === false) release(); }, release);
   };
   const keepPlanning = () => run("decline", onReject);
 
@@ -92,13 +99,6 @@ const ChatProposedPlanCard = React.memo(function ChatProposedPlanCard({
           : undefined;
 
   const actions: CardAction[] = [
-    {
-      id: "copy",
-      label: copied ? "Copied" : "Copy plan",
-      tone: "quiet",
-      onClick: () => void copy(bodyText),
-      testId: "plan-card-copy",
-    },
     {
       id: "decline",
       label: AGENT_CARD_LABELS.planKeepPlanning,
@@ -150,12 +150,24 @@ const ChatProposedPlanCard = React.memo(function ChatProposedPlanCard({
       >
         <ChatMarkdown tone="neutral">{bodyText}</ChatMarkdown>
       </div>
-      {/* Copy is local: it never locks the card's answer buttons. */}
+      {/* Copy is local: it stays usable while the decisions are locked. */}
       <CardActionRow
         actions={actions}
         busyId={busyId}
         disabled={disabled}
-        lead={<CardStatus text={planHandoffResponding ? "Starting implementation in a new chat…" : null} />}
+        lead={(
+          <span className="ade-acf-host">
+            <button
+              type="button"
+              className="ade-icc-link ade-icc-link-dim"
+              data-testid="plan-card-copy"
+              onClick={() => void copy(bodyText)}
+            >
+              {copied ? "Copied" : "Copy plan"}
+            </button>
+            <CardStatus text={planHandoffResponding ? "Starting implementation in a new chat…" : null} />
+          </span>
+        )}
       />
       {planHandoffError ? (
         <>

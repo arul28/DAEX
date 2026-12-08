@@ -560,8 +560,14 @@ export function AskQuestionComposer({
     ? <CtoAvatar look={scoutLook} state="idle" size={22} />
     : <ProviderLogo family={askerFamily} size={10} />;
   const answerCard = agentCardForRequest(request);
-  const via = [request.subagent?.name, answerCard?.asker?.serverName]
-    .filter((name): name is string => Boolean(name));
+  // An older host's MCP form names its server only in its metadata.
+  const metadataServer = request.providerMetadata?.mcpElicitation === true && typeof request.providerMetadata.serverName === "string"
+    ? request.providerMetadata.serverName.trim()
+    : "";
+  const via = [
+    { role: "subagent", name: request.subagent?.name },
+    { role: "server", name: answerCard?.asker?.serverName ?? (metadataServer || null) },
+  ].filter((entry): entry is { role: string; name: string } => Boolean(entry.name));
   const askerLabel = scoutName
     ? `${scoutName} ${request.blocking === false ? "has a question" : "asks"}`
     : answerCard?.headline ?? pendingInputHeaderLabel(request.source, request.kind, { blocking: request.blocking });
@@ -636,8 +642,8 @@ export function AskQuestionComposer({
           <span className="flex min-w-0 flex-col gap-0.5" data-testid="ask-question-asker">
             <span className="flex min-w-0 items-center gap-1.5 text-[length:calc(var(--chat-font-size)*11/14)] text-fg/50">
               <span className="flex-none">{providerDisplayName(askerFamily)}</span>
-              {via.map((name) => (
-                <span key={name} className="min-w-0 truncate rounded-[5px] bg-black/25 px-1.5 py-px font-mono text-[length:calc(var(--chat-font-size)*10.5/14)]">
+              {via.map(({ role, name }) => (
+                <span key={role} className="min-w-0 truncate rounded-[5px] bg-black/25 px-1.5 py-px font-mono text-[length:calc(var(--chat-font-size)*10.5/14)]">
                   {name}
                 </span>
               ))}
