@@ -1933,6 +1933,9 @@ extension WorkAgentCardLabels {
   static func healthQuietShort(_ minutes: Int) -> String { "Quiet for \(minutes) min" }
   static func healthNotRespondingShort(_ minutes: Int) -> String { "Not responding for \(minutes) min" }
   static let healthStuckWaitingShort = "Stuck waiting on a card that never came"
+  static let healthNoReplyNoTime = "No reply"
+  static let healthQuietNoTime = "Gone quiet"
+  static let healthNotRespondingNoTime = "Not responding"
   static let resumeStoppedShort = "Stopped mid-turn"
   static let resumeFailedShort = "Turn failed"
   static let resumeWorkerExitShort = "Quit mid-turn"
@@ -1989,7 +1992,11 @@ struct WorkTurnHealthCardView: View {
   /// Offered by the host, plus the one under way (the host withdraws a
   /// Resume offer the moment the resume takes the chat).
   private func offered(_ action: String) -> Bool {
-    card.recoveryOptions.contains(action) || busyAction == action
+    if busyAction == action { return true }
+    // A quiet card whose turn ended (a failed restart may have stopped it):
+    // its actions no longer apply; a failure still says why.
+    if card.recoveryTurnEnded && busyAction == nil { return false }
+    return card.recoveryOptions.contains(action)
   }
 
   /// In the row, secondary first and the main button last.
@@ -2019,19 +2026,22 @@ struct WorkTurnHealthCardView: View {
       default: return WorkAgentCardLabels.resumeStoppedShort
       }
     }
-    let minutes = silentMinutes
     switch card.recoveryContext?.reason {
     case "waiting_on_approval", "waiting_on_input": return WorkAgentCardLabels.healthStuckWaitingShort
-    case "runtime_state_unknown", "app_server_state_unknown": return WorkAgentCardLabels.healthNotRespondingShort(minutes)
-    case "no_progress": return WorkAgentCardLabels.healthQuietShort(minutes)
-    default: return WorkAgentCardLabels.healthNoReplyShort(minutes)
+    case "runtime_state_unknown", "app_server_state_unknown":
+      return silentMinutes.map(WorkAgentCardLabels.healthNotRespondingShort) ?? WorkAgentCardLabels.healthNotRespondingNoTime
+    case "no_progress":
+      return silentMinutes.map(WorkAgentCardLabels.healthQuietShort) ?? WorkAgentCardLabels.healthQuietNoTime
+    default:
+      return silentMinutes.map(WorkAgentCardLabels.healthNoReplyShort) ?? WorkAgentCardLabels.healthNoReplyNoTime
     }
   }
 
-  private var silentMinutes: Int {
+  /// Nil when the event carries no timing (older Codex events): the summary then says no number.
+  private var silentMinutes: Int? {
     guard let context = card.recoveryContext,
           let detected = context.detectedAt.flatMap(workActivityTimestamp),
-          let last = context.lastProgressAt.flatMap(workActivityTimestamp) else { return 1 }
+          let last = context.lastProgressAt.flatMap(workActivityTimestamp) else { return nil }
     return max(1, Int((detected.timeIntervalSince(last) / 60).rounded()))
   }
 

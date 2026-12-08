@@ -4036,6 +4036,12 @@ func buildWorkEventCards(
       signInRecovered: signInRecoveredIds.contains(envelope.id)
     ) else { continue }
     card.turnId = card.turnId ?? workTurnId(for: envelope.event)
+    if card.kind == "codexRecovery", card.recoveryContext?.resumableReason == nil,
+       let turnId = normalizedWorkTurnId(card.recoveryTurnId) {
+      // Its own turn's end, from this transcript; a subagent's turn never
+      // ends here, so its mirrored card keeps its actions.
+      card.recoveryTurnEnded = terminalDoneTurnIds.contains(turnId)
+    }
     if let existing = byId[card.id], let merged = mergedWorkEventCard(existing, with: card) {
       var merged = merged
       merged.turnId = merged.turnId ?? card.turnId ?? existing.turnId

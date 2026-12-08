@@ -388,6 +388,9 @@ Rules:
 | `healthQuietShort` | Quiet for `<n>` min |
 | `healthNotRespondingShort` | Not responding for `<n>` min |
 | `healthStuckWaitingShort` | Stuck waiting on a card that never came |
+| `healthNoReplyNoTime` | No reply (iPhone, an older event with no timing) |
+| `healthQuietNoTime` | Gone quiet (iPhone, as above) |
+| `healthNotRespondingNoTime` | Not responding (iPhone, as above) |
 | `resumeStoppedShort` | Stopped mid-turn |
 | `resumeFailedShort` | Turn failed |
 | `resumeWorkerExitShort` | Quit mid-turn |

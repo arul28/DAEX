@@ -53637,6 +53637,10 @@ export function createAgentChatService(args: {
       // answer) is itself the stall: a frozen one never reports its open work
       // ending either, so DAEX's own record of open work cannot hold the card
       // off (it did, and a frozen Codex said Working forever).
+      // Output that landed while the probes waited means the turn moved: the
+      // watchdog already re-armed on it, and this silence is over.
+      const watchNow = quietTurns.get(managed.session.id);
+      if (unansweredProbes >= 2 && watchNow?.turnId === turnId && watchNow.lastActivityAt > lastProgressAt) return;
       const appServerSilent = unansweredProbes >= 2;
       const hasOpenWork = currentTurn ? openWorkItem != null : !appServerSilent && (managed.turnOpenWork?.size ?? 0) > 0;
       if (stallReason === "no_progress" && hasOpenWork) {

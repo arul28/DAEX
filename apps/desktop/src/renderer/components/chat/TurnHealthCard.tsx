@@ -19,6 +19,7 @@ import {
   turnRecoveryClick,
 } from "./closingPendingInputs";
 import { CardReceipt } from "./composerCardParts";
+import { InlineErrorNotice } from "../ui/notice/InlineErrorNotice";
 import "./turnHealthCard.css";
 
 /**
@@ -223,7 +224,11 @@ export function TurnHealthCard({
       {(moreOpen || (busyAction != null && moreActions.includes(busyAction))) && moreActions.length
         ? <div className="ade-thc-more">{moreActions.map(button)}</div>
         : null}
-      {errorText ? <div className="ade-thc-note ade-thc-error" role="alert">{errorText}</div> : null}
+      {errorText ? (
+        <div className="ade-thc-note">
+          <InlineErrorNotice id={`turn-health-recovery-${card.turnId}`} message={errorText} />
+        </div>
+      ) : null}
       {note ? <div className="ade-thc-note">{note}</div> : null}
     </div>
   );
