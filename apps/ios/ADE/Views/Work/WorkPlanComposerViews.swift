@@ -112,7 +112,7 @@ struct WorkPlanApprovalActionRow: View {
           let feedback = feedbackText.trimmingCharacters(in: .whitespacesAndNewlines)
           Task { await onDecision(.decline, feedback.isEmpty ? nil : feedback) }
         } label: {
-          Text("Send Rejection")
+          Text(WorkAgentCardLabels.planKeepPlanning)
             .font(.caption.weight(.semibold))
             .foregroundStyle(.white)
             .frame(maxWidth: .infinity)
@@ -121,7 +121,7 @@ struct WorkPlanApprovalActionRow: View {
         }
         .buttonStyle(.plain)
         .disabled(busy)
-        .accessibilityLabel("Send plan rejection")
+        .accessibilityLabel("Keep planning, with this feedback")
 
         Button {
           withAnimation(.smooth(duration: 0.2)) {
@@ -224,11 +224,11 @@ struct WorkPlanComposerStrip: View {
 
       if !rejectFlowVisible {
         compactActionButton(
-          title: "Approve",
+          title: WorkAgentCardLabels.planImplement,
           icon: "checkmark",
           tint: ADEColor.success,
           filled: true,
-          accessibilityLabel: "Approve plan and begin implementation"
+          accessibilityLabel: "Implement this plan"
         ) {
           Task { await onDecision(.accept, nil) }
         }
@@ -259,16 +259,16 @@ struct WorkPlanComposerStrip: View {
           }
           .menuOrder(.fixed)
           .disabled(busy)
-          .accessibilityLabel("More ways to approve this plan")
+          .accessibilityLabel("More ways to implement this plan")
           .accessibilityHint("Opens a menu with Implement in a new chat.")
         }
 
         compactActionButton(
-          title: "Reject",
-          icon: "xmark",
-          tint: ADEColor.danger,
+          title: WorkAgentCardLabels.planKeepPlanning,
+          icon: "arrow.uturn.backward",
+          tint: ADEColor.textSecondary,
           filled: false,
-          accessibilityLabel: "Reject plan and request revisions"
+          accessibilityLabel: "Keep planning and say what to change"
         ) {
           withAnimation(.smooth(duration: 0.2)) {
             rejectFlowVisible = true
@@ -642,7 +642,7 @@ struct WorkPlanFullScreenView: View {
       }
       .scrollIndicators(.hidden)
       .background(workChatCanvasBackground.ignoresSafeArea())
-      .navigationTitle("Plan ready")
+      .navigationTitle(WorkAgentCardLabels.planHeadline)
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .topBarLeading) {
@@ -663,30 +663,57 @@ struct WorkPlanFullScreenView: View {
   }
 }
 
-/// An agent's ask on the agent card frame (`providerMetadata.agentCard`): an
-/// MCP server's sign-in link or an MCP approval. The header says who asks (the
-/// provider, then the server); the buttons name what the answer does. A tap
-/// shows at once: the tapped button spins and says "Sending…", the others
-/// disable. The desktop twin is `AgentCardComposer.tsx`.
+/// An agent's ask on the agent card frame (`providerMetadata.agentCard`): any
+/// provider's tool, command or file approval, or an MCP server's sign-in link.
+/// The header says who asks (the provider, then the subagent and the server);
+/// the buttons name what the answer does. A tap shows at once: the tapped
+/// button spins and says "Sending…", the others disable. The desktop twin is
+/// `AgentCardComposer.tsx`.
 struct WorkAgentCardStrip: View {
-  let approval: WorkPendingApprovalModel
+  /// The card's item id: a new card starts fresh.
+  let itemId: String
   let card: WorkAgentCardModel
+  /// The provider's own words about the ask (the request's description).
+  var prose: String? = nil
+  /// The subagent that raised the card, named in the header.
+  var subagentName: String? = nil
+  /// The whole request as the host sent it (where a command runs, the extra
+  /// access it asks for, its full text). The card shows a short form; this
+  /// stays one tap away under Details.
+  var requestDetail: String? = nil
   let busy: Bool
   var fallbackProvider: String? = nil
   let onDecision: @MainActor (AgentChatApprovalDecision) async -> Void
 
   @Environment(\.openURL) private var openURL
+  @Environment(\.colorScheme) private var colorScheme
   @State private var opened = false
+  @State private var detailsShown = false
   @State private var tapped: String? = nil
   @State private var status: String? = nil
 
   private var accent: Color { ADEColor.providerChatAccent(for: fallbackProvider) }
+  /// The accent as a fill the card can show, with a label that reads on it
+  /// (Codex's warm white on a light card, Cursor's near-black on a dark one).
+  private var ink: (fill: Color, label: Color) {
+    ADEColor.readableAccentFill(accent, dark: colorScheme == .dark)
+  }
   private var locked: Bool { busy || tapped != nil }
+  /// The subagent and the MCP server, once each: a subagent named like its
+  /// server would otherwise give `ForEach` two rows with one identity.
+  private var viaNames: [String] {
+    var names: [String] = []
+    for name in [subagentName, card.serverName] {
+      guard let name, !name.isEmpty, !names.contains(name) else { continue }
+      names.append(name)
+    }
+    return names
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 9) {
       header
-      if let detail = card.detail, !detail.isEmpty {
+      if card.kind != .approve, let detail = card.detail, !detail.isEmpty {
         // Masked, with each character a screen would not draw named, as every
         // approval shows its text.
         ScrollView {
@@ -707,7 +734,7 @@ struct WorkAgentCardStrip: View {
       if let status {
         Text(status)
           .font(.caption2)
-          .foregroundStyle(accent)
+          .foregroundStyle(ADEColor.textSecondary)
           .accessibilityAddTraits(.updatesFrequently)
       }
     }
@@ -716,11 +743,11 @@ struct WorkAgentCardStrip: View {
     .background(ADEColor.cardBackground.opacity(0.82), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     .overlay(
       RoundedRectangle(cornerRadius: 14, style: .continuous)
-        .stroke(accent.opacity(0.28), lineWidth: 1)
+        .stroke(ink.fill.opacity(0.28), lineWidth: 1)
     )
     .accessibilityElement(children: .contain)
     .accessibilityLabel(card.headline)
-    .onChange(of: approval.id) { _, _ in
+    .onChange(of: itemId) { _, _ in
       opened = false
       tapped = nil
       status = nil
@@ -729,11 +756,11 @@ struct WorkAgentCardStrip: View {
 
   private var header: some View {
     HStack(alignment: .top, spacing: 9) {
-      Image(systemName: "powerplug.fill")
+      Image(systemName: card.kind == .approve && card.serverName == nil ? "checkmark.shield.fill" : "powerplug.fill")
         .font(.system(size: 13, weight: .semibold))
-        .foregroundStyle(.white)
+        .foregroundStyle(ink.label)
         .frame(width: 28, height: 28)
-        .background(accent.opacity(0.7), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(ink.fill.opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 2) {
         HStack(spacing: 5) {
@@ -746,7 +773,7 @@ struct WorkAgentCardStrip: View {
           Text(workChatSurfaceProviderName(fallbackProvider))
             .font(.caption2)
             .foregroundStyle(ADEColor.textSecondary)
-          if let server = card.serverName, !server.isEmpty {
+          ForEach(viaNames, id: \.self) { server in
             Text(server)
               .font(.caption2.monospaced())
               .foregroundStyle(ADEColor.textSecondary)
@@ -838,7 +865,27 @@ struct WorkAgentCardStrip: View {
 
   @ViewBuilder
   private var approveBody: some View {
-    if let subject = card.subjectVerbatim, !subject.isEmpty {
+    // The provider's words, then the exact subject: masked first, then every
+    // character a screen would not draw named in place (`WorkApprovalTextView`).
+    // Both scroll when long; nothing is cut silently.
+    // The request's own words and the descriptor's extra words, once each.
+    let proseLines = approveProseLines
+    let shownProse = proseLines.joined(separator: "\n")
+    if !proseLines.isEmpty {
+      ScrollView {
+        WorkApprovalTextView(text: shownProse, font: .footnote, foreground: ADEColor.textSecondary)
+      }
+      .frame(maxHeight: 96)
+      .fixedSize(horizontal: false, vertical: true)
+    }
+    // The exact subject; a tool-only ask shows the tool's name unless the
+    // headline or the prose already says it.
+    let subject = (card.subjectVerbatim?.isEmpty == false ? card.subjectVerbatim : nil)
+      ?? (card.subjectLabel.flatMap { label in
+        card.headline.contains(label) || shownProse.contains(label) ? nil : label
+      })
+    if let subject, !subject.isEmpty,
+       !shownProse.contains(workRedactCommandLine(subject)) || workHasHiddenApprovalChars(subject) {
       ScrollView {
         WorkApprovalTextView(text: workRedactCommandLine(subject), font: .caption.monospaced())
       }
@@ -849,12 +896,43 @@ struct WorkAgentCardStrip: View {
     }
     HStack(spacing: 8) {
       quietButton(WorkAgentCardLabels.deny, id: "decline") { answer("decline", .decline) }
+      if let requestDetail, !requestDetail.isEmpty {
+        Button("Details") { detailsShown = true }
+          .font(.caption.weight(.medium))
+          .foregroundStyle(ADEColor.textSecondary)
+          .buttonStyle(.plain)
+          .accessibilityHint("Shows the whole request: where it runs and what it asks for.")
+          .sheet(isPresented: $detailsShown) {
+            WorkAgentCardDetailSheet(headline: card.headline, detail: requestDetail)
+              .presentationDetents([.medium, .large])
+              .presentationDragIndicator(.visible)
+          }
+      }
       Spacer(minLength: 0)
       if let label = card.allowForChatLabel {
         secondaryButton(label, id: "accept_for_session") { answer("accept_for_session", .acceptForSession) }
       }
       primaryButton(WorkAgentCardLabels.allow, icon: "checkmark", id: "accept") { answer("accept", .accept) }
     }
+    if subagentName != nil, let label = card.allowForChatLabel {
+      Text("\(label) covers this whole chat: the main agent and all its subagents.")
+        .font(.caption2)
+        .foregroundStyle(ADEColor.textSecondary)
+    }
+  }
+
+  /// The approval's words to show: the request's and the descriptor's,
+  /// masked, without blanks, repeats or a copy of the headline.
+  private var approveProseLines: [String] {
+    var lines: [String] = []
+    for text in [prose, card.detail] {
+      guard let text else { continue }
+      let shown = workRedactCommandLine(text)
+      let trimmed = shown.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty, trimmed != card.headline, !lines.contains(shown) else { continue }
+      lines.append(shown)
+    }
+    return lines
   }
 
   private func open(_ url: String) {
@@ -883,7 +961,7 @@ struct WorkAgentCardStrip: View {
     Button(action: action) {
       HStack(spacing: 5) {
         if tapped == id {
-          ProgressView().controlSize(.mini).tint(.white)
+          ProgressView().controlSize(.mini).tint(ink.label)
         } else {
           Image(systemName: icon).font(.system(size: 11, weight: .bold))
         }
@@ -891,10 +969,10 @@ struct WorkAgentCardStrip: View {
           .font(.footnote.weight(.semibold))
           .lineLimit(1)
       }
-      .foregroundStyle(.white)
+      .foregroundStyle(ink.label)
       .padding(.horizontal, 12)
       .padding(.vertical, 8)
-      .background(accent.opacity(locked ? 0.45 : 0.9), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+      .background(ink.fill.opacity(locked ? 0.45 : 1), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
     .buttonStyle(.plain)
     .disabled(locked)
@@ -911,7 +989,7 @@ struct WorkAgentCardStrip: View {
       .foregroundStyle(ADEColor.textPrimary)
       .padding(.horizontal, 10)
       .padding(.vertical, 8)
-      .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(accent.opacity(0.45), lineWidth: 1))
+      .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(ink.fill.opacity(0.55), lineWidth: 1))
     }
     .buttonStyle(.plain)
     .disabled(locked)
@@ -925,5 +1003,43 @@ struct WorkAgentCardStrip: View {
     }
     .buttonStyle(.plain)
     .disabled(locked)
+  }
+}
+
+/// The whole request behind an agent card, masked, with every character a
+/// screen would not draw named (`WorkApprovalTextView`). Read only: the answer
+/// stays on the card, so this sheet never offers a choice the card does not.
+private struct WorkAgentCardDetailSheet: View {
+  let headline: String
+  let detail: String
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    NavigationStack {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 8) {
+          WorkOutputBlockHeader(title: "Request detail", copyText: workRedactCommandLine(detail))
+          WorkApprovalTextView(text: workRedactCommandLine(detail), font: .system(.caption, design: .monospaced))
+            .padding(10)
+            .background(ADEColor.recessedBackground.opacity(0.9), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .padding(20)
+      }
+      .background(workChatCanvasBackground.ignoresSafeArea())
+      .navigationTitle(headline)
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .topBarLeading) {
+          Button {
+            dismiss()
+          } label: {
+            Image(systemName: "xmark")
+              .font(.system(size: 13, weight: .semibold))
+              .foregroundStyle(ADEColor.textSecondary)
+          }
+          .accessibilityLabel("Close details")
+        }
+      }
+    }
   }
 }

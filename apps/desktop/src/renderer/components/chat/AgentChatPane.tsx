@@ -21433,11 +21433,24 @@ export function AgentChatPane({
     responseText?: string | null,
     answers?: Record<string, string | string[]>,
     askQuestionState?: AskQuestionDraftState,
+    targetItemId?: string,
   ) => {
     // The boolean matters: the answer composer clears its draft to send it and
     // restores it when delivery failed, because a failed response leaves the
     // card open and still asking.
-    if (!selectedSessionId || !pendingInput) return false;
+    if (!selectedSessionId) return false;
+    // A card names itself, so a click lands on that card even when another
+    // took focus while the click was on its way (several cards at once). It
+    // names itself by its request's id while the open list is keyed by the
+    // event's; the two can differ, so either one finds it.
+    const target = targetItemId
+      ? (openPendingInputsRef.current[selectedSessionId] ?? []).find((entry) => (
+        entry.itemId === targetItemId
+        || entry.request.itemId === targetItemId
+        || entry.request.requestId === targetItemId
+      )) ?? null
+      : pendingInput;
+    if (!target) return false;
     // An answer typed in the composer may still hold an uploading image's
     // placeholder; it names nothing the agent can read, so it never goes out.
     const cleanAnswers = answers
@@ -21447,8 +21460,8 @@ export function AgentChatPane({
       ]))
       : answers;
     const cleanResponseText = typeof responseText === "string" ? stripPendingAttachmentTokens(responseText) : responseText;
-    return await handleApproval(pendingInput.itemId, decision, cleanResponseText, cleanAnswers, {
-      inlineError: cardShowsOwnError(readNativeInputCard(pendingInput.request)),
+    return await handleApproval(target.itemId, decision, cleanResponseText, cleanAnswers, {
+      inlineError: cardShowsOwnError(readNativeInputCard(target.request)),
       ...(askQuestionState ? { askQuestionState } : {}),
     });
   }, [handleApproval, pendingInput, selectedSessionId]);
@@ -21462,7 +21475,7 @@ export function AgentChatPane({
     && pendingInput.request.providerMetadata?.planHandoffSupported === true
     && isAdeAvailable(agentChatApiRef.current?.respondToInput);
   const implementPlanInNewChat = useLatestCallback(() => {
-    if (!planHandoffAvailable || !pendingInput) return;
+    if (!planHandoffAvailable || !pendingInput) return false;
     void handleApproval(pendingInput.itemId, "accept", null, undefined, { inlineError: true, planAction: "new_chat" });
   });
 
@@ -25631,7 +25644,7 @@ export function AgentChatPane({
             }}
             backgroundJobCount={selectedSession?.activeBackgroundTaskCount ?? 0}
             childChatCount={activeChildChatCount}
-            onApproval={(decision, responseText, answers, askQuestionState) => approve(decision, responseText, answers, askQuestionState)}
+            onApproval={(decision, responseText, answers, askQuestionState, targetItemId) => approve(decision, responseText, answers, askQuestionState, targetItemId)}
             onImplementPlanInNewChat={planHandoffAvailable ? implementPlanInNewChat : undefined}
             planHandoffResponding={planHandoffStartingFor === `${selectedSessionId}\u0000${pendingInput?.itemId}`}
             onAddAttachment={addComposerAttachment}

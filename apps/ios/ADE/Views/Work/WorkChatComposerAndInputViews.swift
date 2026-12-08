@@ -1341,6 +1341,10 @@ struct WorkStructuredQuestionCard: View {
   }
 
   private var providerAccent: Color { ADEColor.providerChatAccent(for: resolvedProvider) }
+  @Environment(\.colorScheme) private var colorScheme
+  private var submitInk: (fill: Color, label: Color) {
+    ADEColor.readableAccentFill(providerAccent, dark: colorScheme == .dark)
+  }
 
   @State private var currentPage: Int = 0
   @State private var singleQuestionFreeformText: String = ""
@@ -1651,9 +1655,34 @@ struct WorkStructuredQuestionCard: View {
           size: 18
         )
       }
-      Text(askerLine)
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(scoutAvatar == nil ? providerAccent : ADEColor.textPrimary)
+      if scoutAvatar == nil, let headline = question.cardHeadline, !headline.isEmpty {
+        // The agent card frame's header: who asks, small (the provider, then
+        // the MCP server), then what they ask.
+        VStack(alignment: .leading, spacing: 1) {
+          HStack(spacing: 5) {
+            Text(workChatSurfaceProviderName(resolvedProvider))
+              .font(.caption2)
+              .foregroundStyle(ADEColor.textSecondary)
+            if let server = question.serverName, !server.isEmpty {
+              Text(server)
+                .font(.caption2.monospaced())
+                .foregroundStyle(ADEColor.textSecondary)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(ADEColor.textSecondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .lineLimit(1)
+            }
+          }
+          Text(headline)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+            .lineLimit(2)
+        }
+      } else {
+        Text(askerLine)
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(scoutAvatar == nil ? providerAccent : ADEColor.textPrimary)
+      }
       Spacer(minLength: 0)
     }
     .accessibilityHidden(true)
@@ -1860,7 +1889,7 @@ struct WorkStructuredQuestionCard: View {
         .transition(.opacity)
       }
 
-      Button("Decline") {
+      Button(WorkAgentCardLabels.notNow) {
         Task { await declineQuestion() }
       }
       .buttonStyle(.glass)
@@ -1883,7 +1912,10 @@ struct WorkStructuredQuestionCard: View {
         Task { await submitAll() }
       }
       .buttonStyle(.glassProminent)
-      .tint(providerAccent)
+      // A pale accent (Codex) on a light card, or a near-black one on a dark
+      // card, gets a fill and label that read (`readableAccentFill`).
+      .tint(submitInk.fill)
+      .foregroundStyle(submitInk.label)
       .disabled(busy || !canSubmit)
     }
     .animation(.smooth(duration: 0.18), value: freeformFocused)

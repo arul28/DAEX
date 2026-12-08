@@ -417,7 +417,10 @@ export function buildToolApprovalAgentCard(input: ToolApprovalAgentCardInput): A
     : command
       ? { label: grantLabel ?? AGENT_CARD_LABELS.allowCommandForChat, scope: "command" as const }
       : { label: grantLabel ?? (tool ? AGENT_CARD_LABELS.allowToolForChat(tool) : AGENT_CARD_LABELS.allowServerForChat), scope: "tool" as const };
-  const headline = readText(input.request.title)
+  // A provider's own title can quote what it runs (a Pi extension's confirm
+  // sets any title): masked like every approval line on screen.
+  const title = readText(input.request.title);
+  const headline = (title ? redactCommandLine(title) : null)
     ?? (subject ? AGENT_CARD_LABELS.approveHeadline(tool ?? (command ? "this command" : subject.label)) : "Approval needed");
   return {
     v: 1,
@@ -450,6 +453,12 @@ export function deriveAgentCard(request: PendingInputRequest): AgentCardV1 | nul
       };
     case "approval":
     case "permissions": {
+      // An MCP sign-in link from a host that sent no descriptor.
+      const mcpUrl = meta?.mcpElicitation === true ? readText(meta.url) : null;
+      if (mcpUrl) {
+        const serverName = readText(meta?.serverName) ?? asker;
+        return buildMcpElicitationAgentCard({ serverName, mode: "link", url: mcpUrl, message: request.description ?? null });
+      }
       // Parity with the controls every client drew before the descriptor:
       // Claude offers the chat-wide answer only when its ask does; Copilot
       // only when it can remember the answer (its `approve-for-session`
@@ -473,4 +482,15 @@ export function deriveAgentCard(request: PendingInputRequest): AgentCardV1 | nul
         detail: null,
       };
   }
+}
+
+/**
+ * The card a client draws for a provider-raised request: the host's
+ * descriptor, or, from a host too old to send one, the same descriptor
+ * derived here, so an old host's card still gets the shared frame. Null for
+ * DAEX's own native cards.
+ */
+export function agentCardForRequest(request: PendingInputRequest | null | undefined): AgentCardV1 | null {
+  if (!request) return null;
+  return readAgentCard(request) ?? deriveAgentCard(request);
 }

@@ -273,15 +273,16 @@ struct WorkPendingApprovalModel: Identifiable, Equatable {
   /// Pi's "Run bash?" above a description that is only the command. Without it
   /// an `edit` and a `write` gate on the same file look identical.
   var title: String? = nil
-  /// An MCP server's sign-in link or approval (`providerMetadata.agentCard`),
-  /// drawn on the agent card frame. Nil on an older host: the strip above.
+  /// The agent card descriptor (`providerMetadata.agentCard`): any provider's
+  /// tool, command or file approval, or an MCP sign-in link, drawn on the
+  /// agent card frame. Nil on an older host: the strip above.
   var agentCard: WorkAgentCardModel? = nil
 }
 
 /// The agent card descriptor (`providerMetadata.agentCard`, v1), the shape
 /// `apps/desktop/src/shared/agentCard.ts` writes. See
 /// `docs/features/chat/agent-cards.md`; the labels below copy its label table.
-struct WorkAgentCardModel: Equatable {
+struct WorkAgentCardModel: Hashable {
   enum Kind: String { case approve, answer, link, plan }
   let kind: Kind
   let headline: String
@@ -295,6 +296,8 @@ struct WorkAgentCardModel: Equatable {
   /// `approve`: the exact subject (a command, a file) and the chat-wide answer, when offered.
   var subjectVerbatim: String? = nil
   var allowForChatLabel: String? = nil
+  /// `approve`: the subject's short form (the masked command, the file, the tool).
+  var subjectLabel: String? = nil
 }
 
 /// `AGENT_CARD_LABELS` in `apps/desktop/src/shared/agentCard.ts`.
@@ -306,10 +309,34 @@ enum WorkAgentCardLabels {
   static let linkCopy = "Copy link"
   static let linkNotOpenable = "This link can't be opened from here. Copy it and open it yourself."
   static let linkRetriesOnAccept = "The agent retries the tool as soon as you continue, so finish on that page first."
+  static func linkHeadline(_ asker: String) -> String { "\(asker) wants you to sign in" }
   static let notNow = "Not now"
   static let deny = "Deny"
   static let allow = "Allow"
+  static let allowCommandForChat = "Allow this command for this chat"
+  static func allowToolForChat(_ tool: String) -> String { "Allow \(tool) for this chat" }
+  static let allowServerForChat = "Allow for this chat"
+  static let allowServerAlways = "Always allow"
+  static let submit = "Send"
+  static let planImplement = "Implement"
+  static let planKeepPlanning = "Keep planning"
+  static let planHeadline = "Plan ready for review"
+  static func answerHeadline(_ asker: String) -> String { "\(asker) needs your input" }
+  static func approveHeadline(_ subject: String) -> String { "Allow \(subject)?" }
   static let sending = "Sending…"
+  static let restarting = "Restarting…"
+  static let receiptWaiting = "Waiting on you"
+  static let receiptSent = "Sent"
+  static func receiptContinuing(_ agent: String) -> String { "\(agent) continuing" }
+  static let receiptDone = "Done"
+  static let receiptDeclined = "Declined"
+  static let receiptCancelled = "Cancelled"
+  static let receiptFailed = "Failed"
+  static func answeredOn(_ device: String) -> String { "Answered on \(device)" }
+  static let answeredElsewhere = "Answered elsewhere"
+  static func waking(_ machine: String) -> String { "Waking \(machine)…" }
+  static let endedOnRestart = "This request ended when \(Brand.name) restarted"
+  static let stillWaitingOnYou = "Still waiting on you"
 }
 
 struct WorkPendingQuestionOption: Hashable {
@@ -362,6 +389,10 @@ struct WorkPendingQuestionModel: Identifiable, Hashable {
   let id: String
   let questions: [WorkPendingQuestion]
   var title: String? = nil
+  /// What the agent card says it asks (agentCard's `answer` headline), and
+  /// the MCP server that asks, for the frame's header. Nil from an older host.
+  var cardHeadline: String? = nil
+  var serverName: String? = nil
   var body: String? = nil
   /// Provider/source that asked the question ("claude", "codex", "cursor"…),
   /// threaded through from the approval/tool-call detail so the card header can
@@ -532,7 +563,7 @@ func workChatPendingInputHeaderVerb(
   let rawSource = source?.trimmingCharacters(in: .whitespacesAndNewlines)
   let provider = rawSource?.isEmpty == false ? rawSource : fallbackProvider
   let name = workChatSurfaceProviderName(provider)
-  if kind == "plan_approval" { return "\(name) · Plan ready" }
+  if kind == "plan_approval" { return "\(name) · \(WorkAgentCardLabels.planHeadline)" }
   if !blocking { return "\(name) has a question" }
   return "\(name) asks"
 }
@@ -561,8 +592,8 @@ extension WorkPendingQuestionModel {
 }
 
 extension WorkPendingPlanApprovalModel {
-  /// Header verb shown beside the provider logo: "{Provider} · Plan ready".
-  var providerHeaderVerb: String { "\(workChatSurfaceProviderName(source)) · Plan ready" }
+  /// Header verb shown beside the provider logo: "{Provider} · Plan ready for review".
+  var providerHeaderVerb: String { "\(workChatSurfaceProviderName(source)) · \(WorkAgentCardLabels.planHeadline)" }
 
   func providerHeaderVerb(fallbackProvider: String?) -> String {
     workChatPendingInputHeaderVerb(source: source, fallbackProvider: fallbackProvider, kind: "plan_approval")
@@ -574,6 +605,10 @@ struct WorkPendingPermissionModel: Identifiable, Hashable {
   let tool: String
   let description: String
   let detail: String?
+  /// The agent card descriptor (`providerMetadata.agentCard`), when the host
+  /// sent one: the permission draws on the agent card frame. Nil on an older
+  /// host, which keeps `WorkPermissionCard`.
+  var agentCard: WorkAgentCardModel? = nil
 }
 
 /// Plan-approval pending input. The agent has emitted an `approval_request`

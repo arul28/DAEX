@@ -563,6 +563,74 @@ enum ADEColor {
     return 0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b
   }
 
+  /// A filled button in a provider's colour that stays readable on a card.
+  ///
+  /// Provider accents are fixed colours: Codex's warm white vanishes on a
+  /// light card and Cursor's, Pi's and Kimi's near-black on a dark one, and
+  /// white words on a pale fill cannot be read in either. The fill keeps the
+  /// accent while the card can tell it apart (WCAG contrast ≥ 1.6 against the
+  /// card), and otherwise becomes the mode's ink (near-black on light,
+  /// near-white on dark). The label is whichever of black or white reads
+  /// better on that fill.
+  static func readableAccentFill(_ accent: Color, dark: Bool) -> (fill: Color, label: Color) {
+    let card: RGB = dark ? cardDarkRGB : cardLightRGB
+    let shown = accentComponents(accent, dark: dark)
+    let fill: RGB
+    let fillColor: Color
+    if wcagContrast(shown, card) >= 1.6 {
+      fill = shown
+      fillColor = accent
+    } else {
+      fill = dark ? inkDarkRGB : inkLightRGB
+      fillColor = Color(red: fill.r, green: fill.g, blue: fill.b)
+    }
+    let onWhite = wcagContrast(fill, whiteRGB)
+    let onBlack = wcagContrast(fill, blackRGB)
+    return (fillColor, onWhite >= onBlack ? .white : .black)
+  }
+
+  private typealias RGB = (r: Double, g: Double, b: Double)
+  private static func rgb(_ packed: UInt32) -> RGB {
+    let r = Double((packed >> 16) & 0xFF) / 255
+    let g = Double((packed >> 8) & 0xFF) / 255
+    let b = Double(packed & 0xFF) / 255
+    return (r, g, b)
+  }
+  /// `cardBackground` in each mode, and the ink a too-faint accent becomes.
+  private static let cardLightRGB: RGB = rgb(0xFFFFFF)
+  private static let cardDarkRGB: RGB = rgb(0x1A1830)
+  private static let inkLightRGB: RGB = rgb(0x1A1A1E)
+  private static let inkDarkRGB: RGB = rgb(0xE7E5E4)
+  private static let whiteRGB: RGB = rgb(0xFFFFFF)
+  private static let blackRGB: RGB = rgb(0x000000)
+
+  private static func accentComponents(_ color: Color, dark: Bool) -> RGB {
+    let resolved = UIColor(color).resolvedColor(with: UITraitCollection(userInterfaceStyle: dark ? .dark : .light))
+    var (r, g, b, a): (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
+    resolved.getRed(&r, green: &g, blue: &b, alpha: &a)
+    return (Double(r), Double(g), Double(b))
+  }
+
+  private static func wcagContrast(_ x: RGB, _ y: RGB) -> Double {
+    let a = relativeLuminance(x)
+    let b = relativeLuminance(y)
+    let lighter: Double = max(a, b) + 0.05
+    let darker: Double = min(a, b) + 0.05
+    return lighter / darker
+  }
+
+  private static func relativeLuminance(_ c: RGB) -> Double {
+    let r: Double = linearChannel(c.r)
+    let g: Double = linearChannel(c.g)
+    let b: Double = linearChannel(c.b)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+  }
+
+  private static func linearChannel(_ c: Double) -> Double {
+    if c <= 0.03928 { return c / 12.92 }
+    return pow((c + 0.055) / 1.055, 2.4)
+  }
+
   /// Dark enough that shading it further would erase the bubble's edges — the
   /// near-black runtime accents (Cursor, Pi). Mirrors desktop `isDeepChatAccent`.
   static func isDeepChatAccent(_ color: Color) -> Bool {

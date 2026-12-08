@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildMcpElicitationCard } from "../main/services/chat/mcpElicitation";
-import { readAgentCard } from "./agentCard";
+import { agentCardForRequest, readAgentCard } from "./agentCard";
 import { readPendingInputRequest } from "./pendingInputRequest";
 
 /**
@@ -31,7 +31,14 @@ describe("agentCard wire compatibility", () => {
     expect(card?.headline).not.toContain("https://");
 
     const { agentCard: _dropped, ...oldMetadata } = request.providerMetadata ?? {};
-    expect(readAgentCard(overTheWire({ ...request, providerMetadata: oldMetadata }))).toBeNull();
+    const fromOldHost = overTheWire({ ...request, providerMetadata: oldMetadata });
+    expect(readAgentCard(fromOldHost)).toBeNull();
+    // The client derives the same card for an old host, so its sign-in link
+    // keeps an Open button now that the generic block is gone.
+    expect(agentCardForRequest(fromOldHost)).toMatchObject({
+      body: { kind: "link", host: "auth.example.com", openable: true },
+      asker: { serverName: "linktest" },
+    });
   });
 
   it("refuses a descriptor it cannot trust: a newer version, or a non-http link a peer marked openable", () => {

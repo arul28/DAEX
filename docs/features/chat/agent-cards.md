@@ -68,6 +68,47 @@ type AgentCardBody =
     provider-raised card carries a descriptor even when no specific builder
     ran.
 
+## Clients: which card draws what
+
+- **Desktop** (`AgentCardComposer.tsx` on the frame in `composerCardParts.tsx`):
+  every provider's tool, command and file approval (`approve`), every MCP
+  sign-in link (`link`), and an ask whose fields did not parse (`answer`,
+  with only Not now). The old generic approval block is gone.
+  - **An old host** sends no descriptor: the client derives the same one
+    (`agentCardForRequest` = `readAgentCard ?? deriveAgentCard`, an MCP
+    elicitation URL included), so every card still gets the frame.
+  - The approve body shows the provider's words, then the exact subject,
+    masked, with every character a screen would not draw named
+    (`ApprovalText`); both scroll. Copilot's whole-site option ("Allow
+    `*.example.com` for this session") stays a second choice.
+  - **A card answers its own item id** (`onApproval(..., targetItemId)`), so
+    a second card that takes focus while a click is on its way is never the
+    one answered.
+  - Questions (`AskQuestionComposer`) keep their editor and pages and wear
+    the frame's header: the provider, the subagent and the MCP server, then
+    the headline. Their decline says **Not now**; Esc in a field only leaves
+    the field.
+  - The plan card (`ChatProposedPlanCard`) is the `plan` body: **Implement**,
+    **Keep planning**, **Implement in a new chat** when offered, and Copy
+    plan; the plan scrolls in place.
+  - DAEX's secret card uses the same `ade-icc` frame as the other native
+    cards and shows its own error (`cardShowsOwnError`).
+- **Transcript:** one row per card (`AgentCardReceipt` in
+  `CardAnswerReceipt.tsx`), in the line look of `CardReceipt`: the asker's
+  logo, the headline, and the live state. Approvals, plans and open
+  questions use it; an answered question keeps its expandable answers and
+  goes live (Sent, `<agent>` continuing) while the agent picks the answer
+  up. DAEX's own cards keep their own receipts.
+- **iPhone** (`WorkAgentCardStrip`): any provider's choice-less approval or
+  permission with an `approve` or `link` descriptor; Details opens the whole
+  request. An approval that offers its own choices (Claude's Deny with
+  feedback, ACP's reject always, Copilot's whole-site allow) stays on the
+  question card, because the strip sends only a decision. An older host keeps
+  `WorkApprovalComposerStrip` and `WorkPermissionCard`. The question card's header shows the headline and
+  the server, its decline says Not now, and the plan strip says Implement /
+  Keep planning under "Plan ready for review". `WorkAgentCardLabels` copies
+  the label table.
+
 ## Answers (unchanged wire)
 
 - `decision: accept | accept_for_session | decline | cancel`, plus `answers` /

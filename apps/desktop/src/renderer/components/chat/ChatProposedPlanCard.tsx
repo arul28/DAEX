@@ -1,24 +1,32 @@
-import React, { useEffect, useId, useRef, useState } from "react";
-import { CaretDown, CopySimple } from "@phosphor-icons/react";
-import { AnchoredMenu } from "../ui/AnchoredMenu";
-import { cn } from "../ui/cn";
-import { Banner } from "../ui/notice";
-import { MENU_ITEM_CLASS, MENU_SURFACE_CLASS } from "../ui/paneMenuTokens";
-import { Z_LAYERS } from "../ui/zLayers";
+import React, { useEffect, useState } from "react";
+import { CheckCircle, ListChecks } from "@phosphor-icons/react";
+import type { PendingInputSubagent } from "../../../shared/types";
+import { AGENT_CARD_LABELS } from "../../../shared/agentCard";
+import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { ChatMarkdown } from "./chatMarkdown";
-import { ProviderLogo } from "../shared/ProviderLogos";
-import { pendingInputHeaderLabel } from "../../../shared/pendingInputLabels";
+import {
+  AgentCardFrame,
+  CardActionRow,
+  CardError,
+  CardStatus,
+  cardEscapeHandler,
+  type CardAction,
+} from "./composerCardParts";
 
 /* ── Types ── */
 
 interface ChatProposedPlanCardProps {
   source: string;
+  /** The chat's provider, for the asker's logo when the card's source is DAEX's own. */
+  chatProvider?: string | null;
+  subagent?: PendingInputSubagent | null;
   description: string | null;
   question: string | null;
   disabled: boolean;
-  onApprove: () => void;
-  onReject: () => void;
+  /** Resolves false when the answer did not go out: the buttons come back. */
+  onApprove: () => void | Promise<boolean | void>;
+  onReject: () => void | Promise<boolean | void>;
   onCancel?: () => void;
   onImplementInNewChat?: () => void;
   planHandoffResponding?: boolean;
@@ -27,13 +35,21 @@ interface ChatProposedPlanCardProps {
   failedPlanAction?: "accept" | "decline" | "cancel" | "new_chat" | null;
 }
 
+type PlanActionId = "accept" | "decline" | "new_chat";
+
 /* ── Component ── */
 
-const PLAN_PRIMARY_BUTTON_CLASS =
-  "inline-flex min-h-8 items-center border border-[color:color-mix(in_srgb,var(--chat-accent)_45%,transparent)] bg-[color:color-mix(in_srgb,var(--chat-accent)_14%,transparent)] text-[color:color-mix(in_srgb,var(--chat-accent)_82%,var(--color-fg))] transition-colors hover:bg-[color:color-mix(in_srgb,var(--chat-accent)_22%,transparent)] focus-visible:z-10 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-fg/80 disabled:pointer-events-none disabled:opacity-40";
-
+/**
+ * The plan card on the agent card frame (agentCard's `plan` body): who
+ * planned it, "Plan ready for review", the plan itself (whole, scrolling in
+ * place so the buttons never leave the screen), then Implement, Keep
+ * planning, and, when the plan can move to a chat of its own, Implement in a
+ * new chat. The clicked button shows its in-progress words at once.
+ */
 const ChatProposedPlanCard = React.memo(function ChatProposedPlanCard({
   source,
+  chatProvider,
+  subagent,
   description,
   question,
   disabled,
@@ -46,186 +62,131 @@ const ChatProposedPlanCard = React.memo(function ChatProposedPlanCard({
   failedPlanAction = null,
 }: ChatProposedPlanCardProps) {
   const { copy, copied } = useCopyToClipboard();
-  const [menuOpen, setMenuOpen] = useState(false);
-  const menuId = useId();
-  const primaryRef = useRef<HTMLButtonElement>(null);
-  const caretRef = useRef<HTMLButtonElement>(null);
-  const menuItemRef = useRef<HTMLButtonElement>(null);
-  const keepPlanningRef = useRef<HTMLButtonElement>(null);
-  const showMenu = menuOpen && Boolean(onImplementInNewChat) && !disabled;
-  // Focus the item as soon as the menu is offered. `AnchoredMenu` mounts hidden
-  // and becomes visible in its own layout-effect pass, so a browser may refuse
-  // the immediate focus; the frame after covers that without moving the caret's
-  // own focus anywhere in the meantime.
+  const [clicked, setClicked] = useState<PlanActionId | null>(null);
+  // A failed answer reopens the card with the reason: the buttons come back.
   useEffect(() => {
-    if (!showMenu) return;
-    menuItemRef.current?.focus();
-    if (document.activeElement === menuItemRef.current) return;
-    const frame = requestAnimationFrame(() => menuItemRef.current?.focus());
-    return () => cancelAnimationFrame(frame);
-  }, [showMenu]);
+    if (planHandoffError) setClicked(null);
+  }, [planHandoffError]);
+  const busyId = planHandoffResponding ? "new_chat" : clicked;
+  const locked = disabled || busyId != null;
 
-  const implementInNewChat = () => {
-    if (disabled) return;
-    setMenuOpen(false);
-    caretRef.current?.focus();
-    onImplementInNewChat?.();
+  const run = (id: PlanActionId, action: (() => void | Promise<boolean | void>) | undefined) => {
+    if (locked || !action) return;
+    setClicked(id);
+    const release = () => setClicked((current) => (current === id ? null : current));
+    let sent: ReturnType<typeof action>;
+    try {
+      sent = action();
+    } catch {
+      release();
+      return;
+    }
+    void Promise.resolve(sent).then((result) => { if (result === false) release(); }, release);
   };
+  const keepPlanning = () => run("decline", onReject);
+
   const bodyText = description?.trim() || question?.trim() || "The agent has prepared a plan.";
-  // Provider-identified header — "{Provider} · Plan ready" — matching the
-  // question card. The card chrome inherits the per-provider `--chat-accent`.
-  const headerLabel = pendingInputHeaderLabel(source, "plan_approval");
+  const askerFamily = cardAskerFamily(source, chatProvider);
+  const askerName = providerDisplayName(askerFamily);
+  const retry = failedPlanAction === "accept"
+    ? onApprove
+    : failedPlanAction === "decline"
+      ? onReject
+      : failedPlanAction === "cancel"
+        ? onCancel ?? onReject
+        : failedPlanAction === "new_chat"
+          ? onImplementInNewChat
+          : undefined;
+
+  const actions: CardAction[] = [
+    {
+      id: "decline",
+      label: AGENT_CARD_LABELS.planKeepPlanning,
+      busyLabel: AGENT_CARD_LABELS.sending,
+      tone: "secondary",
+      onClick: keepPlanning,
+      testId: "plan-card-keep-planning",
+    },
+    ...(onImplementInNewChat
+      ? [{
+          id: "new_chat",
+          label: "Implement in a new chat",
+          busyLabel: "Starting a new chat…",
+          tone: "secondary" as const,
+          onClick: () => run("new_chat", onImplementInNewChat),
+          testId: "plan-card-new-chat",
+        }]
+      : []),
+    {
+      id: "accept",
+      label: AGENT_CARD_LABELS.planImplement,
+      busyLabel: AGENT_CARD_LABELS.sending,
+      tone: "primary",
+      onClick: () => run("accept", onApprove),
+      testId: "plan-card-implement",
+      icon: <CheckCircle size={12} weight="bold" />,
+    },
+  ];
 
   return (
-    <div className="relative overflow-hidden rounded-xl border border-[color:color-mix(in_srgb,var(--chat-accent)_22%,transparent)] bg-(color:--color-popup-bg) p-4">
-      <div className="absolute inset-x-0 top-0 h-px bg-[color:color-mix(in_srgb,var(--chat-accent)_30%,transparent)]" />
-
-      <div className="mb-2 flex items-center gap-2">
-        <span className="inline-flex h-5 w-5 items-center justify-center rounded-[var(--chat-radius-pill)] border border-[color:color-mix(in_srgb,var(--chat-accent)_22%,transparent)] bg-black/20">
-          <ProviderLogo family={source} size={11} />
-        </span>
-        <span className="font-mono text-[9px] uppercase tracking-[0.16em] text-[color:color-mix(in_srgb,var(--chat-accent)_82%,white_18%)]">
-          {headerLabel}
-        </span>
-      </div>
-
+    <AgentCardFrame
+      askerFamily={askerFamily}
+      askerName={askerName}
+      via={subagent?.name ? [subagent.name] : undefined}
+      headline={AGENT_CARD_LABELS.planHeadline}
+      tile={<ListChecks size={17} weight="duotone" />}
+      onDecline={keepPlanning}
+      responding={locked}
+      onKeyDown={cardEscapeHandler({ responding: locked, onDecline: keepPlanning })}
+      testId="agent-card-plan"
+    >
       {/* Not a clamp: the plan text is whole and nothing is hidden behind a
-          disclosure. This card is pinned above the composer, outside the
-          transcript’s scroller, so an unbounded body grows the composer shell
-          until Implement / Keep planning leave the viewport with no way to
-          scroll to them. The cap is generous — ordinary plans never reach it —
-          and a long one scrolls in place instead of evicting its own buttons. */}
-      <div className="mb-3 max-h-[min(52vh,560px)] overflow-y-auto rounded-lg border border-fg/[0.06] bg-black/15 px-3 py-2 text-[12px] leading-relaxed text-fg/75">
+          disclosure. The card is pinned above the composer, outside the
+          transcript's scroller, so an unbounded body would push Implement /
+          Keep planning off the screen; a long plan scrolls in place. */}
+      <div
+        data-testid="plan-card-body"
+        className="max-h-[min(52vh,560px)] overflow-y-auto rounded-lg border border-fg/[0.06] bg-black/15 px-3 py-2 text-[12px] leading-relaxed text-fg/75"
+      >
         <ChatMarkdown tone="neutral">{bodyText}</ChatMarkdown>
       </div>
-
-      <div className="flex flex-wrap items-center gap-1.5">
-        <div className="inline-flex max-w-full items-stretch">
-          <button
-            ref={primaryRef}
-            type="button"
-            disabled={disabled}
-            className={cn(
-              PLAN_PRIMARY_BUTTON_CLASS,
-              "min-w-0 px-3 py-1.5 text-left text-[11px] font-medium",
-              onImplementInNewChat ? "rounded-l-lg" : "rounded-lg",
-            )}
-            onClick={onApprove}
-          >
-            {onImplementInNewChat ? "Implement here" : "Implement"}
-          </button>
-          {onImplementInNewChat ? (
+      {/* Copy is local: it stays usable while the decisions are locked. */}
+      <CardActionRow
+        actions={actions}
+        busyId={busyId}
+        disabled={disabled}
+        lead={(
+          <span className="ade-acf-host">
             <button
-              ref={caretRef}
               type="button"
-              aria-label="Implementation options"
-              aria-haspopup="menu"
-              aria-expanded={showMenu}
-              aria-controls={showMenu ? menuId : undefined}
-              aria-disabled={disabled}
-              title="Implementation options"
-              className={cn(
-                PLAN_PRIMARY_BUTTON_CLASS,
-                "-ml-px min-w-8 shrink-0 justify-center rounded-r-lg aria-disabled:cursor-default aria-disabled:opacity-40",
-              )}
-              onClick={() => { if (!disabled) setMenuOpen(!showMenu); }}
-              onKeyDown={(event) => {
-                if (disabled || (event.key !== "ArrowDown" && event.key !== "ArrowUp")) return;
-                event.preventDefault();
-                if (showMenu) menuItemRef.current?.focus();
-                else setMenuOpen(true);
-              }}
+              className="ade-icc-link ade-icc-link-dim"
+              data-testid="plan-card-copy"
+              onClick={() => void copy(bodyText)}
             >
-              <CaretDown size={12} weight="bold" aria-hidden="true" />
+              {copied ? "Copied" : "Copy plan"}
             </button>
-          ) : null}
-        </div>
-        {showMenu ? (
-          <AnchoredMenu
-            id={menuId}
-            role="menu"
-            aria-label="Implementation options"
-            open={showMenu}
-            anchorRef={caretRef}
-            placement="top-start"
-            zIndex={Z_LAYERS.popover}
-            className={cn(MENU_SURFACE_CLASS, "max-w-[calc(100vw-16px)]")}
-            onClose={() => setMenuOpen(false)}
-            onKeyDown={(event) => {
-              if (event.key === "Escape" || event.key === "Tab") {
-                event.preventDefault();
-                event.stopPropagation();
-                setMenuOpen(false);
-                const tabTarget = event.shiftKey ? primaryRef : keepPlanningRef;
-                (event.key === "Escape" ? caretRef : tabTarget).current?.focus();
-              } else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
-                event.preventDefault();
-                menuItemRef.current?.focus();
-              }
-            }}
-          >
-            <button
-              ref={menuItemRef}
-              type="button"
-              role="menuitem"
-              tabIndex={-1}
-              className={cn(MENU_ITEM_CLASS, "w-full text-left hover:bg-fg/[0.07] focus-visible:bg-fg/[0.09] focus-visible:text-fg")}
-              onClick={implementInNewChat}
-            >
-              Implement in a new chat
-            </button>
-          </AnchoredMenu>
-        ) : null}
-        <button
-          ref={keepPlanningRef}
-          type="button"
-          disabled={disabled}
-          className={cn(
-            "min-h-8 rounded-lg border border-fg/[0.06] px-3 py-1.5 text-[11px] text-fg/60 transition-colors",
-            "hover:bg-fg/[0.04] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-fg/80 disabled:pointer-events-none disabled:opacity-40",
-          )}
-          onClick={onReject}
-        >
-          Keep planning
-        </button>
-        <button
-          type="button"
-          className="ml-auto flex min-h-7 items-center gap-1 rounded-[var(--chat-radius-pill)] border border-fg/[0.06] px-2 py-1 font-mono text-[9px] uppercase tracking-[0.12em] text-fg/60 transition-colors hover:bg-fg/[0.04] hover:text-fg/80 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-fg/80"
-          onClick={() => void copy(bodyText)}
-        >
-          <CopySimple size={10} weight="bold" aria-hidden="true" />
-          {copied ? "Copied" : "Copy plan"}
-        </button>
-      </div>
-      {planHandoffResponding ? (
-        <div role="status" className="mt-2 text-xs text-fg/70">
-          Starting implementation in a new chat…
-        </div>
-      ) : null}
+            <CardStatus text={planHandoffResponding ? "Starting implementation in a new chat…" : null} />
+          </span>
+        )}
+      />
       {planHandoffError ? (
-        <Banner
-          layout="inline"
-          style={{ marginTop: 8 }}
-          model={{
-            id: "plan-handoff-error",
-            tone: "error",
-            title: failedPlanAction === "new_chat"
-              ? "Couldn’t start implementation in a new chat"
-              : "Couldn’t send your plan decision",
-            error: planHandoffError,
-            actions: failedPlanAction === "accept"
-              ? [{ label: "Retry", onClick: onApprove, disabled }]
-              : failedPlanAction === "decline"
-                ? [{ label: "Retry", onClick: onReject, disabled }]
-                : failedPlanAction === "cancel"
-                  ? [{ label: "Retry", onClick: onCancel ?? onReject, disabled }]
-                  : failedPlanAction === "new_chat" && onImplementInNewChat
-                    ? [{ label: "Retry", onClick: implementInNewChat, disabled, busy: planHandoffResponding }]
-                    : [],
-          }}
-        />
+        <>
+          <CardError
+            id="plan-handoff-error"
+            message={failedPlanAction === "new_chat"
+              ? `Couldn't start implementation in a new chat. ${planHandoffError}`
+              : `Couldn't send your plan decision. ${planHandoffError}`}
+          />
+          {retry ? (
+            <CardActionRow
+              actions={[{ id: "retry", label: "Retry", tone: "quiet", onClick: () => retry(), testId: "plan-card-retry" }]}
+              busyId={null}
+              disabled={locked}
+            />
+          ) : null}
+        </>
       ) : null}
-    </div>
+    </AgentCardFrame>
   );
 });
 

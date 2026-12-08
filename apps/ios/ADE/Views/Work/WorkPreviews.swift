@@ -1698,6 +1698,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// MCP agent cards (`providerMetadata.agentCard`): a sign-in link before and
   /// after Open, a link that can't be opened, and an approval with its subject.
   case agentCards = "agent-cards"
+  /// The agent card's buttons in light and dark for the palest (Codex) and
+  /// darkest (Cursor) provider accents beside Claude's.
+  case agentCardsContrast = "agent-cards-contrast"
   /// The real Work tab list seeded with lanes, subagents, CLI rows and PR
   /// badges. See `WorkListPreviewHost`.
   case workList = "work-list"
@@ -1988,6 +1991,8 @@ struct ADEPreviewScreenHost: View {
       )
     case .agentCards:
       WorkAgentCardPreviewGallery()
+    case .agentCardsContrast:
+      WorkAgentCardContrastGallery()
     case .proofAnswer:
       // Hosted the way the transcript hosts a row, so anything a
       // `UIHostingConfiguration` cell cannot draw shows up here too.
@@ -4854,10 +4859,6 @@ struct WorkCardAnswerErrorPreview: View {
 #if DEBUG
 /// `-adePreviewScreen agent-cards`: the MCP agent cards over fixtures.
 private struct WorkAgentCardPreviewGallery: View {
-  private static func approval(_ id: String) -> WorkPendingApprovalModel {
-    WorkPendingApprovalModel(id: id, description: "", detail: nil)
-  }
-
   private let link = WorkAgentCardModel(
     kind: .link,
     headline: "linear wants you to sign in",
@@ -4886,16 +4887,72 @@ private struct WorkAgentCardPreviewGallery: View {
     allowForChatLabel: "Allow for this chat"
   )
 
+  private let command = WorkAgentCardModel(
+    kind: .approve,
+    headline: "Allow Bash?",
+    detail: nil,
+    serverName: nil,
+    subjectVerbatim: "npm test -- --watch=false\rrm -rf build",
+    allowForChatLabel: "Allow this command for this chat",
+    subjectLabel: "npm test -- --watch=false rm -rf build"
+  )
+
   var body: some View {
     ScrollView {
       VStack(spacing: 14) {
-        WorkAgentCardStrip(approval: Self.approval("link"), card: link, busy: false, fallbackProvider: "claude") { _ in }
-        WorkAgentCardStrip(approval: Self.approval("blocked"), card: blocked, busy: false, fallbackProvider: "codex") { _ in }
-        WorkAgentCardStrip(approval: Self.approval("approve"), card: approve, busy: false, fallbackProvider: "codex") { _ in }
+        WorkAgentCardStrip(itemId: "link", card: link, busy: false, fallbackProvider: "claude") { _ in }
+        WorkAgentCardStrip(itemId: "blocked", card: blocked, busy: false, fallbackProvider: "codex") { _ in }
+        WorkAgentCardStrip(itemId: "approve", card: approve, busy: false, fallbackProvider: "codex") { _ in }
+        WorkAgentCardStrip(
+          itemId: "command",
+          card: command,
+          prose: "Run the test suite once.",
+          subagentName: "Reviewer",
+          busy: false,
+          fallbackProvider: "claude"
+        ) { _ in }
       }
       .padding(16)
     }
     .background(ADEColor.pageBackground.ignoresSafeArea())
+  }
+}
+#endif
+
+#if DEBUG
+/// `-adePreviewScreen agent-cards-contrast`: one approve card per provider
+/// accent, in light then dark, so a pale or near-black accent's buttons are
+/// checked in both (`ADEColor.readableAccentFill`).
+private struct WorkAgentCardContrastGallery: View {
+  private let card = WorkAgentCardModel(
+    kind: .approve,
+    headline: "Allow Bash?",
+    detail: nil,
+    serverName: nil,
+    subjectVerbatim: "npm test",
+    allowForChatLabel: "Allow this command for this chat",
+    subjectLabel: "npm test"
+  )
+
+  private func cards(_ scheme: ColorScheme) -> some View {
+    VStack(spacing: 8) {
+      ForEach(["codex", "cursor", "claude"], id: \.self) { provider in
+        WorkAgentCardStrip(itemId: provider, card: card, busy: false, fallbackProvider: provider) { _ in }
+      }
+    }
+    .padding(10)
+    .background(ADEColor.pageBackground)
+    .environment(\.colorScheme, scheme)
+  }
+
+  var body: some View {
+    ScrollView {
+      VStack(spacing: 0) {
+        cards(.light)
+        cards(.dark)
+      }
+    }
+    .ignoresSafeArea(edges: .bottom)
   }
 }
 #endif

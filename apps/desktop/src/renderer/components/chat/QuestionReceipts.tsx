@@ -2,9 +2,11 @@ import { useState } from "react";
 import { Chat, ChatCircleDots, Check, Prohibit } from "@phosphor-icons/react";
 import type { PendingInputRequest } from "../../../shared/types";
 import { pendingInputHeaderLabel, providerDisplayName } from "../../../shared/pendingInputLabels";
+import { AGENT_CARD_LABELS } from "../../../shared/agentCard";
 import { ownQuestionValue, splitAnswerForQuestion } from "../../../shared/pendingInputAnswers";
 import { cn } from "../ui/cn";
 import { useChatPaneScope } from "./agentChatApi";
+import { AgentCardReceipt, CardAnswerReceiptLabel, useCardAnswerPhase } from "./CardAnswerReceipt";
 import {
   CHAT_CARD_MICRO_TEXT,
   ChatCard,
@@ -59,13 +61,20 @@ export function AnsweredQuestionReceipt({
   resolution,
   answers,
   headerLabel,
+  sessionId,
+  itemId,
 }: {
   request: PendingInputRequest;
   resolution: "accepted" | "declined" | "cancelled";
   answers?: Record<string, string | string[]> | undefined;
   headerLabel?: string;
+  /** The card's chat and id: while the agent picks the answer up, the row says so live. */
+  sessionId?: string | null;
+  itemId?: string;
 }) {
   const [open, setOpen] = useState(false);
+  const phase = useCardAnswerPhase(sessionId, itemId);
+  const live = resolution === "accepted" && (phase === "sending" || phase === "sent" || phase === "continuing");
   const questions = request.questions;
   const scoutName = useChatPaneScope()?.scoutName;
   const provider = scoutName ?? providerDisplayName(request.source);
@@ -88,7 +97,17 @@ export function AnsweredQuestionReceipt({
         <ChatCardRow
           tone={resolution === "accepted" ? "ok" : "idle"}
           icon={resolution === "accepted" ? Check : resolution === "declined" ? Prohibit : ChatCircleDots}
-          meta={meta}
+          meta={live && itemId ? (
+            <CardAnswerReceiptLabel
+              sessionId={sessionId}
+              itemId={itemId}
+              agentName={provider}
+              resolution={resolution}
+              resolved
+              resolvedLabel={meta}
+              waitingLabel={meta}
+            />
+          ) : meta}
         >
           {resolution === "accepted" ? (
             <ChatCardTitle>
@@ -164,19 +183,43 @@ export function AnsweredQuestionReceipt({
 export function OpenQuestionReceipt({
   request,
   headerLabel,
+  sessionId,
+  itemId,
 }: {
   request: PendingInputRequest;
   headerLabel?: string;
+  sessionId?: string | null;
+  itemId?: string;
 }) {
   const scoutName = useChatPaneScope()?.scoutName;
   const label = scoutName ? `${scoutName} asks` : headerLabel ?? pendingInputHeaderLabel(request.source, request.kind);
   const first = request.questions[0];
+  const asked = first?.header?.trim() || first?.question || request.description || "Waiting for your answer";
+  if (itemId) {
+    // The shared live row: Waiting on you, then Sending… and Sent the moment
+    // the answer leaves, before the host's record of it arrives.
+    return (
+      <div data-testid="open-question-receipt">
+        <AgentCardReceipt
+          sessionId={sessionId}
+          itemId={itemId}
+          family={request.source}
+          agentName={scoutName ?? providerDisplayName(request.source)}
+          headline={`${label} · ${asked}`}
+          via={request.subagent?.name ? [request.subagent.name] : undefined}
+          resolution={null}
+          resolved={false}
+          resolvedLabel=""
+        />
+      </div>
+    );
+  }
   return (
     <ChatCard skin="line" data-testid="open-question-receipt">
-      <ChatCardRow tone="running" icon={ChatCircleDots} meta="awaiting you">
+      <ChatCardRow tone="running" icon={ChatCircleDots} meta={AGENT_CARD_LABELS.receiptWaiting}>
         <ChatCardTitle>
           <span className="font-normal text-fg/55">{label} · </span>
-          {first?.header?.trim() || first?.question || request.description || "Waiting for your answer"}
+          {asked}
         </ChatCardTitle>
       </ChatCardRow>
     </ChatCard>

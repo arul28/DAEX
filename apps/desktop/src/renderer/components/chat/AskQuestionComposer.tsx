@@ -14,8 +14,8 @@ import {
   ownQuestionValue,
   sendLabel,
 } from "../../../shared/pendingInputAnswers";
-import { pendingInputHeaderLabel } from "../../../shared/pendingInputLabels";
-import { readAgentCard } from "../../../shared/agentCard";
+import { cardAskerFamily, pendingInputHeaderLabel, providerDisplayName } from "../../../shared/pendingInputLabels";
+import { AGENT_CARD_LABELS, agentCardForRequest } from "../../../shared/agentCard";
 import { CtoAvatar } from "../cto/avatar/CtoAvatar";
 import { useCtoLook } from "../cto/ctoLook";
 import { ProviderLogo } from "../shared/ProviderLogos";
@@ -246,8 +246,11 @@ export function AskQuestionComposer({
   attachDisabled = false,
   attachBlockedReason,
   onFocusLost,
+  chatProvider,
 }: {
   request: PendingInputRequest;
+  /** The chat's provider: the asker's logo when the card's source is DAEX's own tools. */
+  chatProvider?: string | null;
   responding?: boolean;
   /** Inline retry error when a previous submission (or optimistic close) failed. */
   error?: string | null;
@@ -549,17 +552,25 @@ export function AskQuestionComposer({
 
   if (!question) return null;
 
-  // A scout's own card wears its face and name, not the app's.
+  // The agent card frame's header (agentCard's `answer` body): who asks (the
+  // provider's logo and name, then the subagent and the MCP server), then
+  // what they ask. A scout's own card wears its face and name, not the app's.
+  const askerFamily = cardAskerFamily(request.source, chatProvider);
   const askerMark = scoutName
     ? <CtoAvatar look={scoutLook} state="idle" size={22} />
-    : <ProviderLogo family={request.source} size={10} />;
-  // An MCP server's form says which server asks (agentCard's headline).
-  const mcpAnswerCard = request.providerMetadata?.mcpElicitation === true ? readAgentCard(request) : null;
+    : <ProviderLogo family={askerFamily} size={10} />;
+  const answerCard = agentCardForRequest(request);
+  // An older host's MCP form names its server only in its metadata.
+  const metadataServer = request.providerMetadata?.mcpElicitation === true && typeof request.providerMetadata.serverName === "string"
+    ? request.providerMetadata.serverName.trim()
+    : "";
+  const via = [
+    { role: "subagent", name: request.subagent?.name },
+    { role: "server", name: answerCard?.asker?.serverName ?? (metadataServer || null) },
+  ].filter((entry): entry is { role: string; name: string } => Boolean(entry.name));
   const askerLabel = scoutName
     ? `${scoutName} ${request.blocking === false ? "has a question" : "asks"}`
-    : mcpAnswerCard?.body.kind === "answer"
-      ? mcpAnswerCard.headline
-      : pendingInputHeaderLabel(request.source, request.kind, { blocking: request.blocking });
+    : answerCard?.headline ?? pendingInputHeaderLabel(request.source, request.kind, { blocking: request.blocking });
 
   /* FOLDED. The gate is still open and still blocking — it has just collapsed
      to one line so the transcript gets the screen back. Deliberately NOT a
@@ -623,11 +634,25 @@ export function AskQuestionComposer({
         <span className={cn("inline-flex flex-none items-center justify-center rounded-full", scoutName ? "h-[22px] w-[22px]" : "h-[17px] w-[17px] bg-[color:color-mix(in_srgb,var(--chat-accent)_16%,transparent)]")}>
           {askerMark}
         </span>
-        <span className={scoutName || mcpAnswerCard?.body.kind === "answer"
-          ? "min-w-0 truncate text-[length:calc(var(--chat-font-size)*12.5/14)] font-medium text-fg/75"
-          : cn("font-mono text-[length:calc(var(--chat-font-size)*10/14)] font-bold uppercase tracking-[0.15em]", ACCENT_TEXT)}>
-          {askerLabel}
-        </span>
+        {scoutName ? (
+          <span className="min-w-0 truncate text-[length:calc(var(--chat-font-size)*12.5/14)] font-medium text-fg/75">
+            {askerLabel}
+          </span>
+        ) : (
+          <span className="flex min-w-0 flex-col gap-0.5" data-testid="ask-question-asker">
+            <span className="flex min-w-0 items-center gap-1.5 text-[length:calc(var(--chat-font-size)*11/14)] text-fg/50">
+              <span className="flex-none">{providerDisplayName(askerFamily)}</span>
+              {via.map(({ role, name }) => (
+                <span key={role} className="min-w-0 truncate rounded-[5px] bg-black/25 px-1.5 py-px font-mono text-[length:calc(var(--chat-font-size)*10.5/14)]">
+                  {name}
+                </span>
+              ))}
+            </span>
+            <span className="min-w-0 truncate text-[length:calc(var(--chat-font-size)*12.5/14)] font-medium text-fg/80">
+              {askerLabel}
+            </span>
+          </span>
+        )}
         <span className="flex-1" />
         {questions.length > 1 ? (
           <span role="tablist" aria-label="Questions" className="flex items-center gap-1.5">
@@ -671,8 +696,8 @@ export function AskQuestionComposer({
         </button>
         <button
           type="button"
-          title={onDismiss ? "Dismiss without answering" : "Decline"}
-          aria-label={onDismiss ? "Dismiss question" : "Decline question"}
+          title={onDismiss ? "Dismiss without answering" : `${AGENT_CARD_LABELS.notNow} (Esc)`}
+          aria-label={onDismiss ? "Dismiss question" : AGENT_CARD_LABELS.notNow}
           disabled={responding}
           data-testid={onDismiss ? "ask-question-dismiss-x" : "ask-question-decline-x"}
           onClick={onDismiss ?? onDecline}
@@ -972,7 +997,7 @@ export function AskQuestionComposer({
               onClick={onDecline}
               className="rounded-lg px-3 py-1.5 font-mono text-[length:calc(var(--chat-font-size)*10/14)] font-bold uppercase tracking-[0.11em] text-fg/40 transition-colors hover:bg-fg/[0.05] hover:text-fg/62 disabled:pointer-events-none disabled:opacity-40"
             >
-              Decline
+              {AGENT_CARD_LABELS.notNow}
             </button>
             {canCompare ? (
               <button
@@ -997,7 +1022,7 @@ export function AskQuestionComposer({
             ) : null}
             <span className="flex-1" />
             <span className="hidden font-mono text-[length:calc(var(--chat-font-size)*10/14)] tracking-[0.04em] text-fg/26 sm:inline">
-              <kbd className="text-fg/40">1-9</kbd> pick · <kbd className="text-fg/40">↵</kbd> {isLast ? "send" : "next"} · <kbd className="text-fg/40">esc</kbd> decline
+              <kbd className="text-fg/40">1-9</kbd> pick · <kbd className="text-fg/40">↵</kbd> {isLast ? "send" : "next"} · <kbd className="text-fg/40">esc</kbd> not now
             </span>
             {questions.length > 1 ? (
               <span className="font-mono text-[length:calc(var(--chat-font-size)*10/14)] tracking-[0.1em] text-fg/26">
@@ -1028,7 +1053,7 @@ export function AskQuestionComposer({
                 "disabled:pointer-events-none disabled:bg-fg/[0.055] disabled:text-fg/26",
               )}
             >
-              {responding ? "Sending…" : sendLabel({
+              {responding ? AGENT_CARD_LABELS.sending : sendLabel({
                 picks,
                 note,
                 isLast,
