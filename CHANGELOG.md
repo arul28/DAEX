@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.141] - 2026-12-08
+
+GitHub Copilot tool pre-approvals, unified agent card frame, faster brain and iOS responsiveness, stronger CTO and plan-mode security, and fixes for Windows SSH, web crashes, and onboarding.
+
+### Desktop and web
+
+- Copilot chats honor persistent tool pre-approval rules while preserving plan mode and organization gates (#3116).
+- Unified agent card frame across providers for approvals, questions, plans, secrets, MCP sign-in receipts, and turn health (#3088, #3096, #3100, #3102, #3106, #3107, #3109, #3111).
+- Side chats with find, refresh, and model switching; Cursor interrupted-turn resume; Claude safe-tool gating in Manual and Accept edits; opt-in friction ledger (#3084, #3090, #3095, #3110).
+- Performance: fixed brain event-loop stalls, Cursor plugin clone waits, and slow IPC timeout mismatches (#3113).
+- Security and reliability: person-only CTO and scout identity settings, plan-mode recursive `.ade/secrets` read guard, Windows `.daex` SSH junction attach, SSH key detection, brain repair, updater fixes, and Windows private screen password prompt (#3112, #3104, #3097).
+- Web, DAEX Cloud, and onboarding: fixed Lanes git pane, Cloud meter, and stale machine pin crashes; +5 free DAEX Cloud hours survey reward; one-step Skip setup; bot-proof analytics and OpenCode source telemetry; headless Linux screen and browser; renamed repo origin canonicalization; daex.dev/ios (#3114, #3116, #3087, #3085, #3105, #3099, #3103).
+
+### iOS
+
+- Fixed main-thread startup and sync hangs, added dSYM uploads for symbolicated crash reports, and matched desktop agent card frame and DAEX Cloud card updates (#3113, #3087, #3096, #3106, #3109, #3111).
+
 ## [1.2.140] - 2026-12-07
 
 Faster almost everywhere, warm DAEX Cloud repository copies, safer approval cards, and no Windows freeze at provider sign-in.
@@ -3031,7 +3048,8 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.140...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.141...HEAD
+[1.2.141]: https://github.com/arul28/DAEX/compare/v1.2.140...v1.2.141
 [1.2.140]: https://github.com/arul28/DAEX/compare/v1.2.139...v1.2.140
 [1.2.139]: https://github.com/arul28/DAEX/compare/v1.2.138...v1.2.139
 [1.2.138]: https://github.com/arul28/DAEX/compare/v1.2.137...v1.2.138
