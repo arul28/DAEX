@@ -648,25 +648,37 @@ class Host {
       if (uiWedged_) fail(code::kDriverUnavailable, "Windows Desktop is restarting its native host. Try again in a few seconds.");
       int width = static_cast<int>(std::clamp<int64_t>(req["width"].asInt(2560), 640, 3840));
       int height = static_cast<int>(std::clamp<int64_t>(req["height"].asInt(1440), 480, 2160));
-      setSignInWaiting(!credential);
-      setPhase(credential ? "verifying" : "prompt_open");
-      const bool hasCredential = credential != nullptr;
+      // No saved password: DAEX's own dialog asks first, in front of every
+      // window, with the account filled in and "Remember" ticked. Remote
+      // Desktop then gets the password and never prompts itself. Its own
+      // prompt opened behind this host's window, first tried a sign-in with
+      // no password (Windows logged it as a failed logon, and the dialog
+      // opened reading "Your credentials did not work"), and could not
+      // remember the password.
+      const bool prompted = credential == nullptr;
+      bool remember = false;
+      if (prompted) {
+        static const CredentialPrompt kStartPrompt{
+            L"Sign in to your DAEX private screen",
+            L"Enter your Windows password, not your PIN. It opens a private Windows screen for your agent.",
+            true};
+        setSignInWaiting(true);
+        setPhase("prompt_open");
+        credential = promptCredential(stopping_, std::min<int64_t>(createDeadline - kStartAfterSignInReserveMs, nowMs() + kUserSignInMs),
+            &kStartPrompt, &remember);
+        setSignInWaiting(false);
+      }
+      setPhase("verifying");
       const auto settled = signInChild("start", width, height, credential,
-          [this, width, height, hasCredential] {
+          [this, width, height] {
             unparkHostWindow(window_, width, height);
-            SetWindowTextW(window_, L"Sign in to your DAEX private screen");
-            ShowWindow(window_, hasCredential ? SW_HIDE : SW_SHOWNORMAL);
-            // Topmost while the user signs in: it must not open behind ADE.
-            if (!hasCredential) bringToFront(window_, true);
+            SetWindowTextW(window_, L"DAEX private screen");
+            ShowWindow(window_, SW_HIDE);
           },
-          [this, hasCredential](bool connected) { setSignInWaiting(!hasCredential && connected); },
-          createDeadline - kStartAfterSignInReserveMs, kUserSignInMs,
-          [this, hasCredential] {
-            setSignInWaiting(false);
-            if (!hasCredential) uiWithin([this] { SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }, kUiCosmeticBudgetMs, "start: drop topmost", false);
-          });
+          nullptr, createDeadline - kStartAfterSignInReserveMs, kSignInSettleMs, nullptr);
       if (settled != RdpSession::State::SignedIn || !childId_) {
-        if (credential && rdp_.passwordRejected()) {
+        if (rdp_.passwordRejected()) {
+          if (prompted) fail(code::kWrongPassword, "Windows rejected that password. Nothing was saved; try again.");
           forgetCredential(credentialTarget(home_));
           fail(code::kWrongPassword, "Windows rejected the saved password. It was forgotten; save your current password in Windows Desktop.");
         }
@@ -675,6 +687,16 @@ class Host {
         fail(code::kSignInFailed, "Windows sign-in did not complete (state " + std::to_string(static_cast<int>(settled)) +
             ", reason " + std::to_string(rdp_.disconnectReason()) + "/" + std::to_string(rdp_.extendedDisconnectReason()) +
             "). Try again from Windows Desktop.");
+      }
+      // Windows accepted it: keep it when the person ticked Remember. A save
+      // that fails costs only the next prompt, never this screen.
+      if (prompted && remember) {
+        try {
+          saveCredential(credentialTarget(home_), *credential);
+          logLine("start: password verified and saved (value omitted)");
+        } catch (const DriverError& e) {
+          logLine("start: password not saved: " + e.message);
+        }
       }
       credential.reset();
       setPhase("starting");
