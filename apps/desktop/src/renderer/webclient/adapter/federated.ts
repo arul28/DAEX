@@ -516,9 +516,24 @@ export function createFederatedWebAdapter({
     return adapter;
   };
 
+  /**
+   * Returns a connected client for `targetId` only while it is still bound to
+   * that environment. During a machine switch or disconnect, `selectedEnvId`
+   * can clear before the session entry is removed; handing that client to an
+   * adapter would trip `assertWebRuntimePinRoutable` with a misleading
+   * cross-machine error instead of the expected "not connected" answer.
+   */
+  const routableClientFor = (targetId: string): AdeSyncClient | null => {
+    const client = manager.getClient(targetId);
+    if (!client) return null;
+    if (typeof client.getStatus !== "function") return client;
+    const envId = client.getStatus()?.selectedEnvId;
+    return envId === undefined || envId === targetId ? client : null;
+  };
+
   const adapterForBinding = (binding: RemoteBinding): AdeWebAdapter => {
     if (isAccountAnsweredPin(binding)) return accountAnsweredAdapterFor(binding);
-    const client = manager.getClient(binding.targetId);
+    const client = routableClientFor(binding.targetId);
     if (!client) throw markExpected(new Error("The machine is not connected."), "network");
     const existing = adaptersByBinding.get(binding.key);
     if (existing?.client === client) return existing.adapter;
@@ -1571,7 +1586,7 @@ export function createFederatedWebAdapter({
         const pinned = bindingFromArgs(args);
         let pinnedAdapter: AdeWebAdapter | null = null;
         if (pinned) {
-          if (!isAccountAnsweredPin(pinned) && !manager.getClient(pinned.targetId)) {
+          if (!isAccountAnsweredPin(pinned) && !routableClientFor(pinned.targetId)) {
             // A pin names the machine the call is for (S14): a machine that is
             // saved but not connected (parked at the session limit, or never
             // dialed in this tab) is connected first, then the call runs on
@@ -1595,7 +1610,7 @@ export function createFederatedWebAdapter({
               return () => {};
             }
             return connectPinned().then(
-              (): unknown => (manager.getClient(pinned.targetId) ? callDynamic(...args) : Promise.reject(notConnected())),
+              (): unknown => (routableClientFor(pinned.targetId) ? callDynamic(...args) : Promise.reject(notConnected())),
               (error: unknown) => Promise.reject(error instanceof WebMachineConnectSkipped ? notConnected() : error),
             );
           }

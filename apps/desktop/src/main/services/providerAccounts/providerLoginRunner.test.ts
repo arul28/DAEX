@@ -293,4 +293,11 @@ describe("providerLoginRunner", () => {
     expect(output).not.toContain("abc12345");
     expect(output).toContain("[code]");
   });
+
+  it("treats cancel on an already-ended or unknown login id as a no-op instead of throwing", () => {
+    const { runner } = makeRunner();
+    const result = runner.cancel("already-ended-login");
+    expect(result.state).toBe("cancelled");
+    expect(result.loginId).toBe("already-ended-login");
+  });
 });

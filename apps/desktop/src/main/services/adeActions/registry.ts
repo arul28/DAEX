@@ -3969,6 +3969,45 @@ function buildPrDomainService(runtime: AdeRuntime): OpaqueService | null {
 
   return {
     ...(prService as unknown as OpaqueService),
+    // Accept both positional `(prId, baseBranch)` from preload/IPC and object
+    // `{ prId, baseBranch }` from `daex actions run pr.retargetBase`.
+    retargetBase(prIdOrArgs?: unknown, baseBranchArg?: unknown) {
+      if (prIdOrArgs && typeof prIdOrArgs === "object" && !Array.isArray(prIdOrArgs)) {
+        const record = prIdOrArgs as Record<string, unknown>;
+        return prService.retargetBase(
+          requireNonEmptyString(record.prId, "prId"),
+          requireNonEmptyString(record.baseBranch, "baseBranch"),
+        );
+      }
+      return prService.retargetBase(
+        requireNonEmptyString(prIdOrArgs, "prId"),
+        requireNonEmptyString(baseBranchArg, "baseBranch"),
+      );
+    },
+    rerunChecks(args?: unknown) {
+      const actionArgs = asActionRecord(args);
+      const prId = requireNonEmptyString(actionArgs.prId, "prId");
+      return prService.rerunChecks({
+        ...actionArgs,
+        prId,
+      });
+    },
+    getWorkflowGraph(args?: unknown) {
+      const actionArgs = asActionRecord(args);
+      const prId = requireNonEmptyString(actionArgs.prId, "prId");
+      return prService.getWorkflowGraph({
+        ...actionArgs,
+        prId,
+      });
+    },
+    getCheckLog(args?: unknown) {
+      const actionArgs = asActionRecord(args);
+      const prId = requireNonEmptyString(actionArgs.prId, "prId");
+      return prService.getCheckLog({
+        ...(actionArgs as unknown as Parameters<typeof prService.getCheckLog>[0]),
+        prId,
+      });
+    },
     // `conditional: true` (newer desktops): `{ prs, signature, notModified }`,
     // so a chat switch whose machine's PR list did not change downloads a
     // signature instead of every PR (half a megabyte on a busy project). Other

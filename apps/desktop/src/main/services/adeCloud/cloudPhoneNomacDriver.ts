@@ -81,7 +81,20 @@ const LIVE_STATES = new Set(["queued", "provisioning", "ready"]);
 
 /** Answers to a phone tool call that mean the phone is gone (ended, its token no longer good). */
 const PHONE_GONE = new Set([401, 404, 409, 410]);
-const isGone = (status: number): boolean => PHONE_GONE.has(status);
+const PHONE_STOPPING_PATTERN = /\b(?:this )?phone is stopping\b|\b(?:phone|session)_stopping\b/i;
+
+function isPhoneStoppingAnswer(answer: NomacAnswer): boolean {
+  if (answer.status === 200) return false;
+  const error = answer.body?.error as { code?: unknown; message?: unknown } | string | undefined;
+  const candidates = [
+    answer.body?.message,
+    typeof error === "string" ? error : error?.code,
+    typeof error === "object" ? error?.message : undefined,
+  ];
+  return candidates.some((value) => typeof value === "string" && PHONE_STOPPING_PATTERN.test(value));
+}
+
+const isGone = (answer: NomacAnswer): boolean => PHONE_GONE.has(answer.status) || isPhoneStoppingAnswer(answer);
 
 /** Why and when a NoMac session ended, as it answers it. */
 function endOf(session: Record<string, unknown>): CloudPhoneRunEnd {
@@ -214,9 +227,10 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   async function tool(phone: CloudPhoneHeld, name: string, args: Record<string, unknown>, doing: string): Promise<CloudPhoneToolAnswer> {
     const by = Date.now() + TOOL_WAIT_MS;
     let answer = await nomac(phone, "POST", `/tools/${name}`, args, newKey());
-    if (isGone(answer.status)) throw new CloudPhoneGoneError();
+    if (isGone(answer)) throw new CloudPhoneGoneError();
     if (answer.status === 200) ctx.touched(phone);
     answer = await calledThrough(phone, answer, doing, by);
+    if (isGone(answer)) throw new CloudPhoneGoneError();
     if (answer.status !== 200 || !answer.body?.result) throw failureOf(answer, doing);
     let result = answerOf(answer.body);
     // A long build answers with a job; job_status waits up to 40 s a call.
@@ -225,6 +239,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       if (Date.now() >= by) throw new CloudPhoneError(`${doing} is still running after 15 minutes.`, "tool_timeout");
       // job_status is a tool call too: one that runs past 45 s is read back like any other.
       const next = await calledThrough(phone, await nomac(phone, "POST", "/tools/job_status", { job_id: job }, newKey()), doing, by);
+      if (isGone(next)) throw new CloudPhoneGoneError();
       if (next.status !== 200 || !next.body?.result) throw failureOf(next, doing);
       ctx.touched(phone);
       result = answerOf(next.body);
@@ -236,6 +251,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   /** Uploads a packed archive with the closed link, then has the phone unpack it under `name`. */
   async function uploadPacked(phone: CloudPhoneHeld, packed: CloudPhonePacked, name: string, what: string): Promise<{ root: string; app: string | null }> {
     const link = await nomac(phone, "POST", "/sync/upload", { size: packed.size, sha256: packed.sha256 });
+    if (isGone(link)) throw new CloudPhoneGoneError();
     const uploadUrl = link.body?.upload_url;
     if (link.status !== 200 || typeof uploadUrl !== "string" || !uploadUrl.startsWith("https://")) throw failureOf(link, `Uploading ${what}`);
     // Streamed from disk with its length: up to 2 GB is never held in memory.
@@ -252,6 +268,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     for (let attempt = 0; attempt < 600; attempt += 1) {
       const response = await nomac(phone, "POST", "/sync/fetch", { sha256: packed.sha256, name }, key);
       const body = response.body;
+      if (isGone(response)) throw new CloudPhoneGoneError();
       if (response.status !== 200) throw failureOf(response, `Unpacking ${what}`);
       if (body?.state === "failed") throw new CloudPhoneError(`Unpacking ${what} failed: ${String(body.error ?? "unknown")}.`, "fetch_failed");
       if (body?.state !== "running" && typeof body?.root === "string") {
@@ -277,7 +294,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     async keepAlive(phone) {
       const answer = await nomac(phone, "POST", "/tools/ui_look", {}, newKey());
       if (answer.status === 200) return "alive";
-      if (isGone(answer.status)) return "gone";
+      if (isGone(answer)) return "gone";
       throw failureOf(answer, "Keeping the cloud iPhone awake");
     },
 

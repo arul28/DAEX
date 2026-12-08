@@ -37,12 +37,21 @@ open is `source: renderer_startup` and only fires once a computer answers, so
 count web opens on `web_client_boot`), the sign-in card, the sign-in, an
 account with no computer yet, the first computer picked, and a DAEX Cloud chat
 started from the web. It honors the web client's opt-out, Do Not Track and
-automated browsers, sends `surface: web`, `client: web`, `is_internal` (a
-development build, or a browser marked with `?ade_internal=1`), at most 20
-events per browser a day with a dedupe window per step, signed out under an
-anonymous browser id with no person profile, signed in under the account hash.
-It is production-only (`app.ade-app.dev`, `VITE_POSTHOG_PROJECT_TOKEN` from
-deploy-web.yml).
+automated browsers, holds signed-out `web_client_boot` and `web_gate_viewed`
+events in memory until the page sees human interaction (three trusted
+`pointermove` events, touch, `keydown`, `wheel`, or an explicit sign-in click)
+before touching storage or flushing, and its edge proxy (`/_t/batch/` in
+`webclient/public/_worker.js`) enforces same-origin `Origin`,
+`Sec-Fetch-Site: same-origin`, `Sec-Fetch-Mode`, `Content-Type: application/json`,
+bot/impossible user-agent checks, and Cloudflare bot signals. It sends
+`surface: web`, `client: web`, `is_internal` (a development build, or a browser
+marked with `?ade_internal=1`), at most 20 events per browser a day with a
+dedupe window per step, signed out under an anonymous browser id with no person
+profile, signed in under the account hash. It is production-only
+(`app.ade-app.dev` / `app.daex.dev`, `VITE_POSTHOG_PROJECT_TOKEN` from
+deploy-web.yml). Signed-out `web_client_boot` / `web_pre_connect` landings stay
+in the web onboarding funnel and are excluded from product active-user
+MAU/WAU/DAU charts.
 
 `ade_signed_up` carries `signup_surface` (`desktop`, `ios`, `web_client`,
 `site`, `cli`, `unknown`) and `signup_source` (the first touch: `google`,
@@ -296,7 +305,13 @@ them in PostHog and update this list in the same branch.
 - **Hosted web client opens before a computer connects** are counted from the
   first web client deploy after 2026-11-30 (`ade_app_opened` with `source:
   web_client_boot`, and the `web_*` onboarding steps). Before it, a web
-  visitor who never connected a computer sent nothing.
+  visitor who never connected a computer sent nothing. From 2026-12-08,
+  signed-out `web_client_boot` and `web_gate_viewed` events wait for a
+  human-interaction gate in `preConnectAnalytics.ts` and edge bot/origin checks
+  in `webclient/public/_worker.js`, and product active-user MAU/WAU/DAU and
+  open charts leave out signed-out `web_client_boot` / `web_pre_connect`
+  landings (keeping them in the hosted web onboarding funnel only) so crawlers
+  and sign-in-card bounces do not inflate product active users.
 - **iPhone machine actions** are counted from the first iOS build after
   2026-11-30: `ade_mobile_feature_used` with `feature: machines` and `action`
   `removed_from_account` (signs the computer out), `forgotten` (hides it from

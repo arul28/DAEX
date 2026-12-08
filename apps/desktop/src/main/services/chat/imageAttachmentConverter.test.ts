@@ -75,4 +75,14 @@ describe("convertImageBufferToJpeg", () => {
     expect(runSips).toHaveBeenCalledOnce();
     await expect(fs.promises.readdir(tempRoot)).resolves.toEqual([]);
   });
+
+  it("marks oversized images as expected user errors in readImageFile", async () => {
+    const { readImageFile } = await import("./imageAttachmentConverter");
+    const { expectedErrorKind } = await import("../../../shared/expectedError");
+    const bigFile = path.join(tempRoot, "big.png");
+    await fs.promises.writeFile(bigFile, Buffer.alloc(64, 0));
+    const err = await readImageFile(bigFile, 16).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(expectedErrorKind(err)).toBe("user");
+  });
 });

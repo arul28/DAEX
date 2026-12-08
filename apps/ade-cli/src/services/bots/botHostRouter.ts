@@ -33,6 +33,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { AdeRuntime, BufferedEvent } from "../../bootstrap";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { markExpected } from "../../../../desktop/src/shared/expectedError";
 import { accountRepoScopeKey } from "../../../../desktop/src/shared/accountSettingsScope";
 import { BOT_SETTING_SCOPE, botSettingKey, botLookToLegacyAvatar, ctoBotIdFor } from "../../../../desktop/src/shared/botRegistry";
 import {
@@ -123,6 +124,9 @@ export class BotCallError extends Error {
   constructor(message: string, readonly code: string, readonly kind: "policy" | "role" | "params" | "route" = "route") {
     super(message);
     this.name = "BotCallError";
+    if (code === "no_session") {
+      markExpected(this, "user");
+    }
   }
 }
 

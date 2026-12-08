@@ -1121,8 +1121,19 @@ export const CLOUD_OUT_OF_HOURS_MESSAGE = `You're out of ${BRAND.CLOUD_NAME} cre
 export const CLOUD_HOURS_UNKNOWN_MESSAGE =
   `${BRAND.NAME} couldn't read your ${BRAND.CLOUD_NAME} credits, so it didn't start or change a computer. Try again in a minute.`;
 
+export function hasCloudAccountHours(account: unknown): account is CloudAccountState {
+  if (!account || typeof account !== "object") return false;
+  const hours = (account as { hours?: unknown }).hours;
+  if (!hours || typeof hours !== "object") return false;
+  const record = hours as Record<string, unknown>;
+  return typeof record.leftMilli === "number"
+    && Number.isFinite(record.leftMilli)
+    && typeof record.includedMilli === "number"
+    && Number.isFinite(record.includedMilli);
+}
+
 export function cloudOutOfHours(account: Pick<CloudAccountState, "hours"> | null | undefined): boolean {
-  return account?.hours.state === "zero";
+  return account?.hours?.state === "zero";
 }
 
 /*
@@ -1143,8 +1154,8 @@ export function cloudEarnedHoursOf(account: Pick<CloudAccountState, "earnedHours
  * (used after the plan's). The one rule the header ring, the dashboard's
  * forecast, the sizes and the composer read.
  */
-export function cloudHoursLeftMilli(account: Pick<CloudAccountState, "hours" | "earnedHours">): number {
-  return account.hours.leftMilli + Math.max(0, cloudEarnedHoursOf(account).leftMilli);
+export function cloudHoursLeftMilli(account: Pick<CloudAccountState, "hours" | "earnedHours"> | null | undefined): number {
+  return finite(account?.hours?.leftMilli) + Math.max(0, cloudEarnedHoursOf(account).leftMilli);
 }
 
 /** The name DAEX shows for a computer it made with no lane name (`cloudMachineCreator`). */

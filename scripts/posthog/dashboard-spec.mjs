@@ -114,6 +114,7 @@ export const PROPERTIES = Object.freeze({
   FIRST_OPEN: "first_open",
   POSITION: "position",
   SOURCE: "source",
+  SIGNED_IN: "signed_in",
   CLIENT: "client",
   INTERACTIVE: "interactive",
   MODE: "mode",
@@ -236,10 +237,25 @@ const AUTOMATION_RUN_EVENTS = Object.freeze([EVENTS.WORK_SESSION_STARTED, EVENTS
 const hogqlList = (values) => values.map((value) => `'${value}'`).join(", ");
 
 /**
+ * Signed-out hosted web landings (`web_client_boot` and `web_pre_connect`,
+ * including `web_gate_viewed`) belong in the web onboarding funnel only — not
+ * in product active-user MAU/WAU/DAU or install counts. Leaving them in let
+ * unauthenticated crawlers and sign-in-card bounces inflate WAU/MAU.
+ */
+const EXCLUDE_SIGNED_OUT_WEB_LANDING_EXPR =
+  `not (ifNull(toString(properties.${PROPERTIES.SOURCE}), '') in ('web_client_boot', 'web_pre_connect') and ifNull(toString(properties.${PROPERTIES.SIGNED_IN}), '') != 'true')`;
+const EXCLUDE_SIGNED_OUT_WEB_LANDING = Object.freeze({
+  type: "hogql",
+  key: EXCLUDE_SIGNED_OUT_WEB_LANDING_EXPR,
+  value: null,
+});
+
+/**
  * Something a person did. A storage sweep, a regenerated chat title or a
  * daily rollup is sent by an install nobody opened, so counting it made
  * idle installs look active (208 "feature-active" installs in the week to
- * 2026-11-05, 104 of them from a person).
+ * 2026-11-05, 104 of them from a person). Signed-out hosted web landings
+ * (`web_client_boot` / `web_pre_connect`) stay in the web onboarding funnel.
  */
 const PERSON_ACTIVITY = Object.freeze({
   type: "hogql",
@@ -249,6 +265,7 @@ const PERSON_ACTIVITY = Object.freeze({
     `not (event = '${EVENTS.FEATURE_USED}' and (ifNull(properties.${PROPERTIES.MODE}, '') = 'automatic' or (ifNull(properties.${PROPERTIES.MODE}, '') = '' and properties.${PROPERTIES.ACTION} in (${hogqlList(AUTOMATIC_FEATURE_ACTIONS)}))))`,
     // An automation's own sessions and model turns, as the policy's `automationRun`.
     `not (ifNull(properties.${PROPERTIES.FEATURE}, '') = 'automations' and event in (${hogqlList(AUTOMATION_RUN_EVENTS)}))`,
+    EXCLUDE_SIGNED_OUT_WEB_LANDING_EXPR,
   ].join(" and "),
   value: null,
 });
@@ -710,9 +727,9 @@ export const dashboardSpec = Object.freeze({
         insight(
           "runtime-mode-adoption",
           "Runtime mode adoption",
-          "Weekly app opens split by packaged, development, web, project-runtime, or other coarse runtime mode.",
+          "Weekly app opens split by packaged, development, web, project-runtime, or other coarse runtime mode. Signed-out hosted web landings stay in the web onboarding funnel.",
           trends({
-            series: [eventNode(EVENTS.APP_OPENED, "Active installations", { math: "dau" })],
+            series: [eventNode(EVENTS.APP_OPENED, "Active installations", { math: "dau", properties: [EXCLUDE_SIGNED_OUT_WEB_LANDING] })],
             breakdown: PROPERTIES.RUNTIME_MODE,
           }),
         ),
@@ -1264,6 +1281,46 @@ export const dashboardSpec = Object.freeze({
           }),
         ),
         insight(
+          "web-onboarding-funnel",
+          "Hosted web onboarding stages (weekly)",
+          "Weekly unique browsers/accounts at each hosted web onboarding stage: human-verified landing (web_client_boot), sign-in gate viewed, signed in, and computer picked or cloud started. Signed-out steps use anonymous browser IDs (`adeweb_`) and signed-in steps use account hashes (`ade_user_`), so stages are compared side by side here rather than in MAU/WAU/DAU charts.",
+          trends({
+            series: [
+              eventNode(EVENTS.APP_OPENED, "Opened DAEX Web", {
+                math: "dau",
+                properties: [eventProperty(PROPERTIES.SOURCE, "web_client_boot")],
+              }),
+              eventNode(EVENTS.FEATURE_USED, "Viewed sign-in gate", {
+                math: "dau",
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "onboarding"),
+                  eventProperty(PROPERTIES.ACTION, "web_gate_viewed"),
+                  eventProperty(PROPERTIES.SOURCE, "web_pre_connect"),
+                ],
+              }),
+              eventNode(EVENTS.FEATURE_USED, "Signed in on web", {
+                math: "dau",
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "onboarding"),
+                  eventProperty(PROPERTIES.ACTION, "web_signed_in"),
+                  eventProperty(PROPERTIES.SOURCE, "web_pre_connect"),
+                ],
+              }),
+              eventNode(EVENTS.FEATURE_USED, "Picked computer or started cloud", {
+                math: "dau",
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "onboarding"),
+                  eventProperty(PROPERTIES.ACTION, ["web_machine_picked", "web_cloud_started"]),
+                  eventProperty(PROPERTIES.SOURCE, "web_pre_connect"),
+                ],
+              }),
+            ],
+            interval: "week",
+            dateFrom: "-90d",
+            display: "ActionsBar",
+          }),
+        ),
+        insight(
           "desktop-sign-in-outcomes",
           "Desktop sign-in outcomes",
           "How each account sign-in attempt ended: completed, failed or cancelled (started is the denominator).",
@@ -1305,9 +1362,9 @@ export const dashboardSpec = Object.freeze({
         insight(
           "weekly-active-installs",
           "Weekly installs that opened ADE",
-          "Installs (machines, by `machine_id`) that opened ADE in each week. PostHog's lifecycle chart cannot be used here: it needs person profiles, and ADE's ordinary events have person processing off. Pair this with the retention card above; the in-app `[ade:returning]` survey asks people who come back what pulled them away.",
+          "Installs (machines, by `machine_id`) that opened ADE in each week, leaving out signed-out hosted web landings. PostHog's lifecycle chart cannot be used here: it needs person profiles, and ADE's ordinary events have person processing off. Pair this with the retention card above; the in-app `[ade:returning]` survey asks people who come back what pulled them away.",
           trends({
-            series: [eventNode(EVENTS.APP_OPENED, "Active installs", MACHINES)],
+            series: [eventNode(EVENTS.APP_OPENED, "Active installs", { ...MACHINES, properties: [EXCLUDE_SIGNED_OUT_WEB_LANDING] })],
             interval: "week",
           }),
         ),

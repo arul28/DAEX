@@ -78,8 +78,9 @@ export function noteTipMoment(moment: TipMoment, now = Date.now()): void {
 
 function creditsLow(): boolean {
   const account = cloudAccountNow();
-  if (!account || account.hours.includedMilli <= 0) return false;
-  return cloudHoursLeftMilli(account) <= account.hours.includedMilli * CREDITS_LOW_SHARE;
+  const includedMilli = account?.hours?.includedMilli ?? 0;
+  if (!account || includedMilli <= 0) return false;
+  return cloudHoursLeftMilli(account) <= includedMilli * CREDITS_LOW_SHARE;
 }
 
 /** The last day of a month and the first two of the next: when a month is worth looking back on. */

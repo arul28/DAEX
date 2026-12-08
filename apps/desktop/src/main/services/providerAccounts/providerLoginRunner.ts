@@ -283,7 +283,22 @@ export function createProviderLoginRunner(deps: ProviderLoginRunnerDeps) {
       return snapshot(record);
     },
     cancel(loginId: string): ProviderLoginStatus {
-      const record = requireLogin(loginId);
+      const id = typeof loginId === "string" ? loginId.trim() : "";
+      const record = id ? logins.get(id) : undefined;
+      if (!record) {
+        const timestamp = now().toISOString();
+        return {
+          loginId: id,
+          instanceId: "",
+          provider: "claude",
+          state: "cancelled",
+          url: null,
+          awaitingCode: false,
+          output: "",
+          startedAt: timestamp,
+          endedAt: timestamp,
+        };
+      }
       if (isLive(record)) finish(record, { state: "cancelled" });
       return snapshot(record);
     },

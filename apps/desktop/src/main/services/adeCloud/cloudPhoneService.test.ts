@@ -340,4 +340,95 @@ describe("ADE Cloud iPhone: the phone keeps its cloud computer awake", () => {
     expect(gate).toHaveBeenCalledTimes(1);
     expect(starts).toBe(1);
   });
+
+  it("retries once on a fresh phone when NoMac answers 'This phone is stopping' and marks phone_lacks expected", async () => {
+    const { expectedErrorKind } = await import("../../../shared/expectedError");
+    const { CloudPhoneError } = await import("./cloudPhoneDriver");
+    expect(expectedErrorKind(new CloudPhoneError("missing ability", "phone_lacks"))).toBe("environment");
+
+    let starts = 0;
+    const phoneFor = (n: number): CloudPhoneStart["phone"] => ({
+      id: `nomac-phone-${n}`,
+      state: "ready",
+      device: "iphone",
+      readyAt: Date.now(),
+      queueUntil: null,
+      endReason: null,
+      stopNotice: null,
+      provider: "nomac",
+    });
+    const client = {
+      account: "account-1",
+      async phoneState(): Promise<CloudPhoneState> {
+        return { access: "on", minutes: { included: 100, used: 0, left: 100 }, phone: starts > 0 ? phoneFor(starts) : null, toolchains: [] };
+      },
+      async phoneStart(): Promise<CloudPhoneStart> {
+        starts += 1;
+        return {
+          phone: phoneFor(starts),
+          reused: false,
+          token: { token: `tok-${starts}`, expiresAt: Date.now() + 3_600_000 },
+          minutes: { included: 100, used: 0, left: 100 },
+          apiBase: "https://nomac.example/api/v1/simulator",
+          provider: "nomac",
+        };
+      },
+    } as unknown as CloudProvider;
+
+    let toolCalls = 0;
+    const fakeFetch = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith("/tools/ui_look")) {
+        toolCalls += 1;
+        if (toolCalls === 1) {
+          return new Response(JSON.stringify({ error: { code: "bad_request", message: "This phone is stopping" } }), { status: 400 });
+        }
+        return new Response(JSON.stringify({ result: { content: [{ type: "text", text: "Home screen" }], isError: false } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ session: { state: "ready" } }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const service = createCloudPhoneService({
+      provider: async () => client,
+      whyNoProvider: async () => null,
+      fetch: fakeFetch,
+    });
+    const answer = await service.look({});
+    expect(answer.text).toContain("Home screen");
+    expect(starts).toBe(2);
+    expect(toolCalls).toBe(2);
+
+    // Also retries when NoMac returns "This phone is stopping" on a follow-up job_status call.
+    let jobCalls = 0;
+    let controlCalls = 0;
+    const jobFetch = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith("/tools/app_control")) {
+        controlCalls += 1;
+        return new Response(JSON.stringify({
+          result: { content: [{ type: "text", text: "Next: job_status {job_id: \"job-1\"}" }], isError: false },
+        }), { status: 200 });
+      }
+      if (url.endsWith("/tools/job_status")) {
+        jobCalls += 1;
+        if (jobCalls === 1) {
+          return new Response(JSON.stringify({ error: { code: "bad_request", message: "This phone is stopping" } }), { status: 400 });
+        }
+        return new Response(JSON.stringify({
+          result: { content: [{ type: "text", text: "Launched app" }], isError: false },
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ session: { state: "ready" } }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const jobService = createCloudPhoneService({
+      provider: async () => client,
+      whyNoProvider: async () => null,
+      fetch: jobFetch,
+    });
+    const launched = await jobService.control({ action: "launch", app: "dev.example.App" });
+    expect(launched.text).toContain("Launched app");
+    expect(controlCalls).toBe(2);
+    expect(jobCalls).toBe(2);
+  });
 });

@@ -849,4 +849,19 @@ describe("gitOperationsService.getSyncStatuses batched for-each-ref", () => {
     expect(statuses["lane-1"]?.ahead).toBe(1);
     expect(mockGit.runGit.mock.calls.some((call) => (call[0] as string[])[0] === "for-each-ref")).toBe(false);
   });
+
+  it("rejects missing laneId or args in getCommit with an expected user error instead of TypeError", async () => {
+    const { expectedErrorKind } = await import("../../../shared/expectedError");
+    const service = createBatchSyncService(new Map());
+    const missingArgsErr = await service.getCommit(undefined as never).catch((e: unknown) => e);
+    expect(missingArgsErr).toBeInstanceOf(Error);
+    expect((missingArgsErr as Error).name).not.toBe("TypeError");
+    expect(expectedErrorKind(missingArgsErr)).toBe("user");
+
+    const missingLaneErr = await service.getCommit({ laneId: undefined as never, commitSha: "abc1234" }).catch((e: unknown) => e);
+    expect(expectedErrorKind(missingLaneErr)).toBe("user");
+
+    const missingShaErr = await service.getCommit({ laneId: "lane-1", commitSha: undefined as never }).catch((e: unknown) => e);
+    expect(expectedErrorKind(missingShaErr)).toBe("user");
+  });
 });

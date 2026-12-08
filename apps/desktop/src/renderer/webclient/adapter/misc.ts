@@ -1049,7 +1049,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
   const rebase: Record<string, unknown> = {
     scanNeeds: () => call("rebase.scanNeeds", {}, []),
     // No offline answer: "no need" would read as "no conflicts".
-    getNeed: (laneId: string, pin?: RuntimePinArg) => {
+    getNeed: async (laneId: string, pin?: RuntimePinArg) => {
       assertWebRuntimePinRoutable("rebase.getNeed", pin, infra);
       return call("rebase.getNeed", { laneId }, () => {
         throw new Error("Couldn't check for conflicts.");

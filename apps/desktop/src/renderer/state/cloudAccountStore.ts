@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore } from "react";
-import type { CloudAccountState, CloudFreeModelsState, CloudMachinesResult, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredState } from "../../shared/adeCloud";
+import { hasCloudAccountHours, type CloudAccountState, type CloudFreeModelsState, type CloudMachinesResult, type CloudSponsoredChoice, type CloudSponsoredConsent, type CloudSponsoredState } from "../../shared/adeCloud";
 import { adeCloudEnabled, useAdeCloudEnabled } from "./cloudAccess";
 import { BRAND } from "../../shared/brand";
 import { AdeExpectedError } from "../../shared/expectedError";
@@ -97,7 +97,7 @@ function take(result: CloudMachinesResult | null | undefined): void {
     return;
   }
   if (result.state === "not_connected" || result.state === "access_refused") publish(null);
-  else if (result.state === "ok" && result.account) publish(result.account);
+  else if (result.state === "ok" && hasCloudAccountHours(result.account)) publish(result.account);
   setReadFailed(account == null);
 }
 
