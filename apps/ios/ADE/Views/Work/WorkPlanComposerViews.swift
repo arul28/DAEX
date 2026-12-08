@@ -683,6 +683,9 @@ struct WorkAgentCardStrip: View {
   var requestDetail: String? = nil
   let busy: Bool
   var fallbackProvider: String? = nil
+  /// Sends a picked choice (`answers`) or a Deny's typed reason. Without it the
+  /// strip offers only the plain decisions.
+  var onAnswer: (@MainActor (AgentChatApprovalDecision, [String: AgentChatInputAnswerValue]?, String?) async -> Void)? = nil
   let onDecision: @MainActor (AgentChatApprovalDecision) async -> Void
 
   @Environment(\.openURL) private var openURL
@@ -691,6 +694,9 @@ struct WorkAgentCardStrip: View {
   @State private var detailsShown = false
   @State private var tapped: String? = nil
   @State private var status: String? = nil
+  @State private var noteOpen = false
+  @State private var note = ""
+  @FocusState private var noteFocused: Bool
 
   private var accent: Color { ADEColor.providerChatAccent(for: fallbackProvider) }
   /// The accent as a fill the card can show, with a label that reads on it
@@ -751,7 +757,16 @@ struct WorkAgentCardStrip: View {
       opened = false
       tapped = nil
       status = nil
+      noteOpen = false
+      note = ""
     }
+  }
+
+  /// The typed reason, when Deny takes one and something was typed.
+  private var typedNote: String? {
+    guard card.denyNote, onAnswer != nil else { return nil }
+    let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
   }
 
   private var header: some View {
@@ -894,8 +909,41 @@ struct WorkAgentCardStrip: View {
       .padding(8)
       .background(Color.black.opacity(0.2), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
+    if card.denyNote, onAnswer != nil {
+      if noteOpen {
+        TextField(WorkAgentCardLabels.denyNotePlaceholder, text: $note, axis: .vertical)
+          .font(.footnote)
+          .lineLimit(1...4)
+          .focused($noteFocused)
+          .disabled(locked)
+          .padding(8)
+          .background(ADEColor.recessedBackground.opacity(0.9), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+          .accessibilityLabel(WorkAgentCardLabels.denyNotePlaceholder)
+      } else {
+        Button(WorkAgentCardLabels.denyWithNote) {
+          noteOpen = true
+          noteFocused = true
+        }
+        .font(.caption)
+        .foregroundStyle(ADEColor.textSecondary)
+        .buttonStyle(.plain)
+        .disabled(locked)
+      }
+    }
+    // The provider's own extra choices, each sent by its value.
+    if let choices = card.choices, !choices.isEmpty, onAnswer != nil {
+      ScrollView(.horizontal, showsIndicators: false) {
+        HStack(spacing: 8) {
+          ForEach(Array(choices.enumerated()), id: \.offset) { index, choice in
+            secondaryButton(choice.label, id: "choice:\(index)") {
+              answerChoice("choice:\(index)", choice)
+            }
+          }
+        }
+      }
+    }
     HStack(spacing: 8) {
-      quietButton(WorkAgentCardLabels.deny, id: "decline") { answer("decline", .decline) }
+      quietButton(WorkAgentCardLabels.deny, id: "decline") { answer("decline", .decline, note: typedNote) }
       if let requestDetail, !requestDetail.isEmpty {
         Button("Details") { detailsShown = true }
           .font(.caption.weight(.medium))
@@ -947,12 +995,27 @@ struct WorkAgentCardStrip: View {
     status = "Link copied"
   }
 
-  private func answer(_ id: String, _ decision: AgentChatApprovalDecision) {
+  private func answer(_ id: String, _ decision: AgentChatApprovalDecision, note: String? = nil) {
     guard !locked else { return }
     tapped = id
     Task {
-      await onDecision(decision)
+      if let note, let onAnswer {
+        await onAnswer(decision, nil, note)
+      } else {
+        await onDecision(decision)
+      }
       // A failed answer leaves the card up: let it be tapped again.
+      tapped = nil
+    }
+  }
+
+  private func answerChoice(_ id: String, _ choice: WorkAgentCardChoice) {
+    guard !locked, let onAnswer else { return }
+    tapped = id
+    let questionId = card.choiceQuestionId ?? "decision"
+    let reason = choice.decision == .decline ? typedNote : nil
+    Task {
+      await onAnswer(choice.decision, [questionId: .strings([choice.value])], reason)
       tapped = nil
     }
   }

@@ -1017,6 +1017,8 @@ struct WorkChatSessionView: View {
   /// that cannot dismiss, which is why the card hides the button when it is nil.
   var onDismissQuestion: (@MainActor (String) async -> Void)? = nil
   let onRespondToPermission: @MainActor (String, AgentChatApprovalDecision) async -> Void
+  /// An agent card's answer with a picked choice and/or a Deny's typed reason.
+  var onAnswerAgentCard: (@MainActor (String, AgentChatApprovalDecision, [String: AgentChatInputAnswerValue]?, String?) async -> Void)? = nil
   let onRetryLoad: @MainActor () async -> Void
   let onOpenFile: @MainActor (String) async -> Void
   let onOpenPr: @MainActor (Int) async -> Void

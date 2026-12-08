@@ -4897,9 +4897,49 @@ private struct WorkAgentCardPreviewGallery: View {
     subjectLabel: "npm test -- --watch=false rm -rf build"
   )
 
+  /// Claude's approval: Deny takes a typed reason.
+  private let claudeDeny = WorkAgentCardModel(
+    kind: .approve,
+    headline: "Allow Bash?",
+    detail: nil,
+    serverName: nil,
+    subjectVerbatim: "rm -rf build",
+    allowForChatLabel: "Allow this command for this chat",
+    subjectLabel: "rm -rf build",
+    choices: [],
+    denyNote: true
+  )
+
+  /// An ACP agent's own extra choice (Reject always) beside the plain answers.
+  private let acpChoices = WorkAgentCardModel(
+    kind: .approve,
+    headline: "Allow Write src/index.ts?",
+    detail: nil,
+    serverName: nil,
+    subjectVerbatim: "src/index.ts",
+    allowForChatLabel: "Allow edit for this chat",
+    subjectLabel: "src/index.ts",
+    choices: [WorkAgentCardChoice(label: "Reject always", value: "reject-always", decision: .decline)],
+    choiceQuestionId: "decision"
+  )
+
   var body: some View {
     ScrollView {
       VStack(spacing: 14) {
+        WorkAgentCardStrip(
+          itemId: "claude-deny",
+          card: claudeDeny,
+          busy: false,
+          fallbackProvider: "claude",
+          onAnswer: { _, _, _ in }
+        ) { _ in }
+        WorkAgentCardStrip(
+          itemId: "acp-choices",
+          card: acpChoices,
+          busy: false,
+          fallbackProvider: "grok",
+          onAnswer: { _, _, _ in }
+        ) { _ in }
         WorkAgentCardStrip(itemId: "link", card: link, busy: false, fallbackProvider: "claude") { _ in }
         WorkAgentCardStrip(itemId: "blocked", card: blocked, busy: false, fallbackProvider: "codex") { _ in }
         WorkAgentCardStrip(itemId: "approve", card: approve, busy: false, fallbackProvider: "codex") { _ in }

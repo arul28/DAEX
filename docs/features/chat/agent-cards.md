@@ -38,7 +38,10 @@ type AgentCardV1 = {
 };
 type AgentCardBody =
   | { kind: "approve"; subject?: { label: string; verbatim?: string | null } | null;
-      allowForChat?: { label: string; scope: "command" | "tool" | "server_session" | "server_always" } | null }
+      allowForChat?: { label: string; scope: "command" | "tool" | "server_session" | "server_always" } | null;
+      choices?: Array<{ label: string; value: string; decision: "accept" | "accept_for_session" | "decline" }>;
+      choiceQuestionId?: string | null; // where a choice's value goes back
+      denyNote?: boolean }              // Deny can carry a typed reason
   | { kind: "answer" }     // fields = request.questions (unchanged)
   | { kind: "link"; url: string; host: string; openable: boolean; retriesOnAccept: boolean }
   | { kind: "plan"; handoffSupported: boolean }
@@ -62,8 +65,14 @@ type AgentCardBody =
     Codex (plan item and plan text) and Copilot (exit plan mode). Every
     provider reads `plan_decision: approve | reject` (`planAnswerApproves`).
   - `buildToolApprovalAgentCard`: `approve` with the subject (the exact
-    command, the file, or the tool) and `allowForChat` only when the provider
-    can honour a chat-wide answer for this ask.
+    command, the file, or the tool), `allowForChat` only when the provider
+    can honour a chat-wide answer for this ask, and `approveChoicesFor`: the
+    provider's other options (`choices`, read through the shared chooser, so
+    an option Allow, Allow for this chat or Deny already sends is never
+    repeated) and whether Deny takes a typed reason (`denyNote`: Claude,
+    Copilot, Cursor, and Muse when a choice accepts feedback). A host that
+    knows the choices always sends `choices`, even empty; its absence marks
+    an older host.
   - `deriveAgentCard`: applied once in `emitPendingInputRequest`, so every
     provider-raised card carries a descriptor even when no specific builder
     ran.
@@ -79,8 +88,12 @@ type AgentCardBody =
     elicitation URL included), so every card still gets the frame.
   - The approve body shows the provider's words, then the exact subject,
     masked, with every character a screen would not draw named
-    (`ApprovalText`); both scroll. Copilot's whole-site option ("Allow
-    `*.example.com` for this session") stays a second choice.
+    (`ApprovalText`); both scroll. The provider's own `choices` are extra
+    buttons (ACP's "Reject always", Copilot's whole-site "Allow
+    `*.example.com` for this session", Droid's and Muse's own), and
+    "Add a reason to Deny" opens a field when `denyNote` is set. An old
+    host's descriptor without `choices` gets them read from the request
+    (`agentCardForRequest`).
   - **A card answers its own item id** (`onApproval(..., targetItemId)`), so
     a second card that takes focus while a click is on its way is never the
     one answered.
@@ -99,11 +112,15 @@ type AgentCardBody =
   questions use it; an answered question keeps its expandable answers and
   goes live (Sent, `<agent>` continuing) while the agent picks the answer
   up. DAEX's own cards keep their own receipts.
-- **iPhone** (`WorkAgentCardStrip`): any provider's choice-less approval or
-  permission with an `approve` or `link` descriptor; Details opens the whole
-  request. An approval that offers its own choices (Claude's Deny with
-  feedback, ACP's reject always, Copilot's whole-site allow) stays on the
-  question card, because the strip sends only a decision. An older host keeps
+- **iPhone** (`WorkAgentCardStrip`): any provider's approval or permission
+  with an `approve` or `link` descriptor; Details opens the whole request.
+  The strip draws the descriptor's `choices` and, with `denyNote`, "Add a
+  reason to Deny"; a choice or a reason goes out on `chat.respondToInput`
+  (`answers[choiceQuestionId]` / `responseText`), a plain decision as
+  before. So Claude's approvals (Deny with a reason included), ACP's reject
+  always and Copilot's whole-site allow are on the strip. From an older host
+  (no `choices`), an approval that offers its own choices stays on the
+  question card, and one with no descriptor keeps
   `WorkApprovalComposerStrip` and `WorkPermissionCard`. The question card's header shows the headline and
   the server, its decline says Not now, and the plan strip says Implement /
   Keep planning under "Plan ready for review". `WorkAgentCardLabels` copies
@@ -121,6 +138,50 @@ type AgentCardBody =
   - Other tools: the tool, labelled honestly, "Allow `<tool>` for this chat".
   - The grant semantics belong to the session-grant code; the card only draws
     `allowForChat.label`.
+
+## Which option an answer sends (`shared/providerOptionChooser.ts`)
+
+Every provider that answers an approval with one of its own options goes
+through one chooser: ACP agents, Muse, Droid, Pi, OpenCode, Cursor, Copilot
+and Claude. Each provider's options are normalized to `allow_once`,
+`allow_always`, `reject_once` and `reject_always`, in the order the provider
+prefers them (`*ProviderOptions`, or `optionKinds` on the ACP and Muse cards),
+then `chooseProviderOption(options, decision, picked)`:
+
+- An explicit pick of an offered option wins, but a decline never selects an
+  allow, and a reject pick beside an accept refuses (a contradiction fails
+  closed).
+- Otherwise `accept_for_session` prefers an "always" allow, `accept` a "once"
+  allow, `decline` a "once" reject.
+- Nothing fits: null, and the caller cancels or denies. Never a silent
+  approve, and never an allow the provider did not offer.
+- `explicitOnly` options (Copilot's whole-site allow, Droid's spec choices,
+  Muse's abort) are sent only when picked.
+
+The receipt and the chat-wide grant follow the option chosen, so a "Reject
+once" sent with an accept reads Declined and grants nothing.
+
+**Full access** is one gate (`fullAccessAutoAllow` → `chatRunsAtFullAccess` +
+`fullAccessAllowOption`): DAEX answers a tool approval itself only with an
+allow option (a "once" allow first), never a reject or the first option
+blindly; a request with no allow option shows its card. For an ACP agent the
+chat's mode now and the mode its runtime opened with must both be full access
+(Devin's own `bypass` included), so lowering access takes effect on the next
+request. Each provider's native full-access setting (OpenCode's `"*": allow`,
+Pi's empty `approvalTools`, Claude's bypass, Copilot's full-auto) stays the
+provider's own.
+
+## Answers the provider refuses
+
+A card whose answer has to reach a provider that can refuse it delivers first
+and closes after (`localPendingInputs[].deliver`, OpenCode's permission
+reply): Muse's `approval/decide` and `userInput/answer`/`cancel`, OpenCode's
+question replies and permission replies. A refusal keeps the card open and
+fails the answer call with the reason ("Muse didn't take this answer: …"), so
+the client shows the card's error (desktop) or `reportCardAnswerError` (iPhone)
+and the person can answer again; nothing closes over an agent that is still
+parked. A decision the provider settled meanwhile closes the card on its own
+event.
 
 ## Link flow (every provider that sends links)
 
@@ -218,6 +279,8 @@ waiting and "Still waiting on you" use the same frame and receipt.
 | `linkHeadline` | `<asker>` wants you to sign in |
 | `notNow` | Not now |
 | `deny` | Deny |
+| `denyWithNote` | Add a reason to Deny |
+| `denyNotePlaceholder` | Why not? The agent reads this. |
 | `allow` | Allow |
 | `allowCommandForChat` | Allow this command for this chat |
 | `allowToolForChat` | Allow `<tool>` for this chat |

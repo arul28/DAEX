@@ -640,6 +640,11 @@ vi.mock("@opencode/client", () => ({
           remove: vi.fn(async ({ sessionID }: any) => { sessions.delete(sessionID); return {}; }),
           fork: vi.fn(async ({ sessionID }: any) => createSession({ ...findSession(sessionID) })),
           move: vi.fn(async () => ({})),
+          form: {
+            list: vi.fn(async () => []),
+            reply: vi.fn(async () => ({})),
+            cancel: vi.fn(async () => ({})),
+          },
           prompt: vi.fn(async (args: any) => {
             if (!args.delivery) mockState.openCodePromptCalls.push(args);
             if (mockState.openCodePromptError) throw mockState.openCodePromptError;

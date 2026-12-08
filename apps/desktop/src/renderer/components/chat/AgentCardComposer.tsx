@@ -18,9 +18,6 @@ import {
   type CardAction,
 } from "./composerCardParts";
 
-/** Copilot's whole-site URL approval ("Allow *.example.com for this session"). */
-const COPILOT_SITE_OPTION_VALUE = "approve-parent-domain";
-
 /**
  * An agent's ask in the composer's place, drawn from its agentCard
  * descriptor (`shared/agentCard.ts`): an MCP server's sign-in link, a tool,
@@ -48,25 +45,33 @@ export function AgentCardComposer({
   runtimePin?: OpenProjectBinding | null;
   responding: boolean;
   error: string | null;
-  /** `answers` carries a provider option the card picked (Copilot's whole-site allow). */
-  onAnswer: (decision: AgentChatApprovalDecision, answers?: Record<string, string[]>) => void | Promise<boolean>;
+  /**
+   * `answers` carries a provider option the card picked (ACP's reject always,
+   * Copilot's whole-site allow); `note` is a Deny's typed reason.
+   */
+  onAnswer: (decision: AgentChatApprovalDecision, answers?: Record<string, string[]>, note?: string | null) => void | Promise<boolean>;
 }) {
   const itemId = request.itemId ?? request.requestId;
   const [clicked, setClicked] = useState<string | null>(null);
   const [opened, setOpened] = useState(false);
   const [opening, setOpening] = useState(false);
+  // A Deny's reason: kept while the card is up (Esc never wipes it).
+  const [noteOpen, setNoteOpen] = useState(false);
+  const [note, setNote] = useState("");
   // A new card (or an answer that failed and reopened it) starts fresh.
   useEffect(() => {
     setClicked(null);
     setOpened(false);
     setOpening(false);
+    setNoteOpen(false);
+    setNote("");
   }, [itemId]);
   useEffect(() => {
     if (error) setClicked(null);
   }, [error]);
 
   const busyId = opening ? "open" : clicked;
-  const answer = useCallback((id: string, decision: AgentChatApprovalDecision, answers?: Record<string, string[]>) => {
+  const answer = useCallback((id: string, decision: AgentChatApprovalDecision, answers?: Record<string, string[]>, typedNote?: string | null) => {
     if (busyId) return;
     setClicked(id);
     // An answer that did not go out (the card closed, or it failed without a
@@ -74,7 +79,7 @@ export function AgentCardComposer({
     const release = () => setClicked((current) => (current === id ? null : current));
     let sent: ReturnType<typeof onAnswer>;
     try {
-      sent = onAnswer(decision, answers);
+      sent = onAnswer(decision, answers, typedNote);
     } catch {
       release();
       return;
@@ -133,20 +138,26 @@ export function AgentCardComposer({
     );
   } else if (card.body.kind === "approve") {
     const approve = card.body;
-    const question = request.questions[0];
-    const siteOption = question?.options?.find((option) => option.value === COPILOT_SITE_OPTION_VALUE) ?? null;
+    const typedNote = note.trim();
+    const deny = () => answer("decline", "decline", undefined, approve.denyNote && typedNote ? typedNote : null);
+    // The provider's own extra choices (ACP's "Reject always", Copilot's
+    // whole-site allow, Droid's and Muse's own), each sent by its value.
+    const choiceActions: CardAction[] = (approve.choices ?? []).map((choice, index) => ({
+      id: `choice:${index}`,
+      label: choice.label,
+      busyLabel: AGENT_CARD_LABELS.sending,
+      tone: choice.decision === "decline" ? "quiet" as const : "secondary" as const,
+      onClick: () => answer(
+        `choice:${index}`,
+        choice.decision,
+        { [approve.choiceQuestionId ?? "decision"]: [choice.value] },
+        choice.decision === "decline" && approve.denyNote && typedNote ? typedNote : null,
+      ),
+      testId: "agent-card-choice",
+    }));
     const actions: CardAction[] = [
-      { id: "decline", label: AGENT_CARD_LABELS.deny, busyLabel: AGENT_CARD_LABELS.sending, tone: "quiet", onClick: decline, testId: "agent-card-deny" },
-      ...(question && siteOption
-        ? [{
-            id: "site",
-            label: siteOption.label,
-            busyLabel: AGENT_CARD_LABELS.sending,
-            tone: "secondary" as const,
-            onClick: () => answer("site", "accept_for_session", { [question.id]: [siteOption.value] }),
-            testId: "agent-card-allow-site",
-          }]
-        : []),
+      { id: "decline", label: AGENT_CARD_LABELS.deny, busyLabel: AGENT_CARD_LABELS.sending, tone: "quiet", onClick: deny, testId: "agent-card-deny" },
+      ...choiceActions,
       ...(approve.allowForChat
         ? [{
             id: "accept_for_session",
@@ -162,6 +173,38 @@ export function AgentCardComposer({
     body = (
       <>
         <ApproveSubject request={request} card={card} />
+        {approve.denyNote ? (
+          noteOpen ? (
+            <textarea
+              className="ade-acf-note-input"
+              data-testid="agent-card-deny-note"
+              aria-label={AGENT_CARD_LABELS.denyNotePlaceholder}
+              placeholder={AGENT_CARD_LABELS.denyNotePlaceholder}
+              value={note}
+              rows={2}
+              autoFocus
+              disabled={busyId != null}
+              onChange={(event) => setNote(event.target.value)}
+              onKeyDown={(event) => {
+                // Esc leaves the field only; the typed reason stays.
+                if (event.key === "Escape") {
+                  event.stopPropagation();
+                  (event.target as HTMLTextAreaElement).blur();
+                }
+              }}
+            />
+          ) : (
+            <button
+              type="button"
+              className="ade-icc-reason ade-acf-note-toggle"
+              data-testid="agent-card-deny-note-toggle"
+              disabled={busyId != null}
+              onClick={() => setNoteOpen(true)}
+            >
+              {AGENT_CARD_LABELS.denyWithNote}
+            </button>
+          )
+        ) : null}
         <CardActionRow actions={actions} busyId={busyId} />
         {request.subagent && approve.allowForChat ? (
           <p className="ade-icc-reason ade-acf-note">

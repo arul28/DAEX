@@ -611,6 +611,61 @@ describe("createAgentChatService", () => {
     }
   });
 
+  it("honours a Cursor card's picked option: an accept carrying Reject once denies, with the typed reason", async () => {
+    process.env.CURSOR_API_KEY = "cursor-test-key";
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({
+      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+    });
+    const session = await service.createSession({
+      laneId: "lane-1",
+      provider: "cursor",
+      model: "composer-2",
+      modelId: "cursor/composer-2",
+      cursorModeId: "agent",
+    });
+    const releaseGate = parkCursorSend();
+    const pendingTurn = service.sendMessage({ sessionId: session.id, text: "Clean the build." }, { awaitDispatch: true });
+    try {
+      await vi.waitFor(() => {
+        expect(mockState.cursorSdkSendCalls.length).toBe(1);
+      });
+      const hookResponse = mockState.cursorSdkPooled.bridge.onHookRequest({
+        id: "cursor-hook-reject-pick",
+        toolName: "shell",
+        title: "Run shell command",
+        summary: "Run rm -rf build",
+        cwd: tmpRoot,
+        raw: { command: "rm -rf build" },
+        toolInput: { command: "rm -rf build" },
+        risk: "shell",
+      });
+      await waitForEvent(
+        events,
+        (event) => event.event.type === "approval_request" && event.event.itemId === "cursor-hook-reject-pick",
+      );
+
+      await service.respondToInput({
+        sessionId: session.id,
+        itemId: "cursor-hook-reject-pick",
+        decision: "accept",
+        answers: { decision: ["reject_once"] },
+        responseText: "Not the build folder",
+      });
+
+      await expect(hookResponse).resolves.toMatchObject({
+        permission: "deny",
+        agent_message: expect.stringContaining("Not the build folder"),
+      });
+      const resolved = events.find((event) =>
+        event.event.type === "pending_input_resolved" && event.event.itemId === "cursor-hook-reject-pick");
+      expect(resolved?.event).toMatchObject({ resolution: "declined" });
+    } finally {
+      releaseGate();
+      await pendingTurn;
+    }
+  });
+
   it("retires a Cursor SDK approval card when its hook stops waiting", async () => {
     process.env.CURSOR_API_KEY = "cursor-test-key";
     const events: AgentChatEventEnvelope[] = [];

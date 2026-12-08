@@ -22,17 +22,39 @@ import { readNativeInputCard } from "./nativeInputCards";
 import { sessionAllowButtonLabel } from "./sessionAllowLabel";
 import { providerDisplayName } from "./pendingInputLabels";
 import { redactCommandLine } from "./secretRedaction";
+import { chooseProviderOption, decisionForOptionKind, requestProviderOptions } from "./providerOptionChooser";
 import type { PendingInputOption, PendingInputQuestion, PendingInputRequest, PendingInputSource, PendingInputSubagent } from "./types/chat";
 
 export const AGENT_CARD_METADATA_KEY = "agentCard";
 
 export type AgentCardAllowScope = "command" | "tool" | "server_session" | "server_always";
 
+/**
+ * One of the provider's own options beyond Allow / Allow for this chat / Deny
+ * (ACP's "Reject always", Copilot's whole-site allow, Droid's and Muse's own).
+ * Sent back as `answers[choiceQuestionId] = [value]` with `decision`.
+ */
+export type AgentCardApproveChoice = {
+  label: string;
+  value: string;
+  decision: "accept" | "accept_for_session" | "decline";
+};
+
 export type AgentCardBody =
   | {
       kind: "approve";
       subject?: { label: string; verbatim?: string | null } | null;
       allowForChat?: { label: string; scope: AgentCardAllowScope } | null;
+      /**
+       * The provider's other choices. Always an array from a host that knows
+       * them (maybe empty); absent from an older host, whose clients keep
+       * drawing an approval with choices as a question.
+       */
+      choices?: AgentCardApproveChoice[];
+      /** Where a choice's value goes back (`answers[choiceQuestionId]`). */
+      choiceQuestionId?: string | null;
+      /** Deny can carry the person's reason, sent as `responseText`. */
+      denyNote?: boolean;
     }
   /** The fields are `request.questions`, unchanged. */
   | { kind: "answer" }
@@ -78,6 +100,8 @@ export const AGENT_CARD_LABELS = {
   linkHeadline: (asker: string) => `${asker} wants you to sign in`,
   notNow: "Not now",
   deny: "Deny",
+  denyWithNote: "Add a reason to Deny",
+  denyNotePlaceholder: "Why not? The agent reads this.",
   allow: "Allow",
   allowCommandForChat: "Allow this command for this chat",
   allowToolForChat: (tool: string) => `Allow ${tool} for this chat`,
@@ -124,10 +148,23 @@ function readBody(value: unknown): AgentCardBody | null {
       const allow = readRecord(record.allowForChat);
       const allowLabel = readText(allow?.label);
       const allowScope = typeof allow?.scope === "string" && ALLOW_SCOPES.has(allow.scope) ? allow.scope as AgentCardAllowScope : null;
+      const choices = Array.isArray(record.choices)
+        ? record.choices.flatMap((entry): AgentCardApproveChoice[] => {
+            const choice = readRecord(entry);
+            const label = readText(choice?.label);
+            const value = typeof choice?.value === "string" && choice.value.length ? choice.value : null;
+            const decision = choice?.decision === "accept" || choice?.decision === "accept_for_session" || choice?.decision === "decline"
+              ? choice.decision
+              : null;
+            return label && value && decision ? [{ label, value, decision }] : [];
+          })
+        : undefined;
       return {
         kind: "approve",
         subject: subjectLabel ? { label: subjectLabel, verbatim: readText(subject?.verbatim) } : null,
         allowForChat: allowLabel && allowScope ? { label: allowLabel, scope: allowScope } : null,
+        ...(choices ? { choices, choiceQuestionId: readText(record.choiceQuestionId) } : {}),
+        ...(record.denyNote === true ? { denyNote: true } : {}),
       };
     }
     case "answer":
@@ -365,7 +402,7 @@ function toolOf(meta: Record<string, unknown> | undefined): string | null {
 }
 
 export type ToolApprovalAgentCardInput = {
-  request: Pick<PendingInputRequest, "source" | "title" | "description" | "providerMetadata" | "questions">;
+  request: Pick<PendingInputRequest, "source" | "title" | "description" | "providerMetadata" | "questions" | "options" | "allowsFreeform">;
   /**
    * Whether this card offers "Allow for this chat". Only modes that ask show
    * an approve card at all (full access answers it), so this says whether the
@@ -424,10 +461,52 @@ export function buildToolApprovalAgentCard(input: ToolApprovalAgentCardInput): A
     ?? (subject ? AGENT_CARD_LABELS.approveHeadline(tool ?? (command ? "this command" : subject.label)) : "Approval needed");
   return {
     v: 1,
-    body: { kind: "approve", subject, allowForChat },
+    body: { kind: "approve", subject, allowForChat, ...approveChoicesFor(input.request, allowForChat !== null) },
     ...(tool ? { asker: { toolName: tool } } : {}),
     headline,
     detail: readText(input.detail),
+  };
+}
+
+/** Providers that hand a Deny's typed reason to the agent. */
+function takesDenyNote(request: Pick<PendingInputRequest, "source" | "questions" | "allowsFreeform">): boolean {
+  switch (request.source) {
+    case "claude":
+      return request.questions[0]?.allowsFreeform === true;
+    case "copilot":
+    case "cursor":
+      return true;
+    case "muse":
+      return request.allowsFreeform === true;
+    default:
+      return false;
+  }
+}
+
+/**
+ * The approve body's own choices: every option the provider offers that the
+ * card's Allow, Allow for this chat and Deny do not already send (the shared
+ * chooser decides what those send), and whether Deny takes a note.
+ */
+export function approveChoicesFor(
+  request: Pick<PendingInputRequest, "source" | "options" | "questions" | "providerMetadata" | "allowsFreeform">,
+  offersAllowForChat: boolean,
+): { choices: AgentCardApproveChoice[]; choiceQuestionId: string | null; denyNote?: true } {
+  const { questionId, options } = requestProviderOptions(request);
+  const covered = new Set(
+    [
+      chooseProviderOption(options, "accept"),
+      offersAllowForChat ? chooseProviderOption(options, "accept_for_session") : null,
+      chooseProviderOption(options, "decline"),
+    ].flatMap((option) => (option ? [option.id] : [])),
+  );
+  const choices = options
+    .filter((option) => !covered.has(option.id))
+    .map((option) => ({ label: option.label, value: option.id, decision: decisionForOptionKind(option.kind) as AgentCardApproveChoice["decision"] }));
+  return {
+    choices,
+    choiceQuestionId: choices.length ? questionId : null,
+    ...(takesDenyNote(request) ? { denyNote: true as const } : {}),
   };
 }
 
@@ -492,5 +571,11 @@ export function deriveAgentCard(request: PendingInputRequest): AgentCardV1 | nul
  */
 export function agentCardForRequest(request: PendingInputRequest | null | undefined): AgentCardV1 | null {
   if (!request) return null;
-  return readAgentCard(request) ?? deriveAgentCard(request);
+  const card = readAgentCard(request) ?? deriveAgentCard(request);
+  // An older host's approve descriptor names no choices: they are read from
+  // the request here, so every choice it offers is still on the card.
+  if (card?.body.kind === "approve" && card.body.choices === undefined && request.providerMetadata?.mcpElicitation !== true) {
+    return { ...card, body: { ...card.body, ...approveChoicesFor(request, card.body.allowForChat != null) } };
+  }
+  return card;
 }

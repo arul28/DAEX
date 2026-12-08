@@ -9918,7 +9918,7 @@ function AgentChatComposerImpl({
             runtimePin={chatRuntimePin ?? null}
             responding={approvalResponding ?? false}
             error={pendingInputError ?? null}
-            onAnswer={(decision, answers) => onApproval(decision, null, answers, undefined, pendingInput.itemId ?? pendingInput.requestId)}
+            onAnswer={(decision, answers, note) => onApproval(decision, note ?? null, answers, undefined, pendingInput.itemId ?? pendingInput.requestId)}
           />
         ) : null}
         </>
