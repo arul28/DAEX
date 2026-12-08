@@ -2038,7 +2038,9 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
       model.choices = rawChoices.compactMap { entry -> WorkAgentCardChoice? in
         guard let choice = entry as? [String: Any],
               let label = optionalString(choice["label"]),
-              let value = choice["value"] as? String, !value.isEmpty
+              let value = choice["value"] as? String, !value.isEmpty,
+              // A mode switch an older host still offered is no answer (desktop `isModeSwitchOption`).
+              !workIsModeSwitchOption(value: value, label: label)
         else { return nil }
         let decision: AgentChatApprovalDecision
         switch optionalString(choice["decision"]) {
@@ -2060,6 +2062,17 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
     break
   }
   return model
+}
+
+/// An option that switches the agent's mode instead of answering this call
+/// (Devin's `switch_bypass`, "Yes, switch to bypass mode"). Mirrors desktop
+/// `isModeSwitchOption`: modes change in the picker, never from a card.
+func workIsModeSwitchOption(value: String, label: String) -> Bool {
+  let words = "\(value) \(label)".lowercased()
+    .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+    .map(String.init)
+  if words.contains("bypass") || words.contains("yolo") { return true }
+  return (words.contains("switch") || words.contains("change")) && words.contains("mode")
 }
 
 /// The descriptor on an MCP card only (`providerMetadata.mcpElicitation`).

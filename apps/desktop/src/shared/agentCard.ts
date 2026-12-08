@@ -22,7 +22,7 @@ import { readNativeInputCard } from "./nativeInputCards";
 import { sessionAllowButtonLabel } from "./sessionAllowLabel";
 import { cardAskerFamily, providerDisplayName } from "./pendingInputLabels";
 import { redactCommandLine } from "./secretRedaction";
-import { chooseProviderOption, decisionForOptionKind, requestProviderOptions } from "./providerOptionChooser";
+import { chooseProviderOption, decisionForOptionKind, isModeSwitchOption, requestProviderOptions } from "./providerOptionChooser";
 import type { PendingInputOption, PendingInputQuestion, PendingInputRequest, PendingInputSource, PendingInputSubagent } from "./types/chat";
 
 export const AGENT_CARD_METADATA_KEY = "agentCard";
@@ -526,8 +526,9 @@ export function approveChoicesFor(
       chooseProviderOption(options, "decline"),
     ].flatMap((option) => (option ? [option.id] : [])),
   );
+  // A mode switch from an older host that still offered it is no answer.
   const choices = options
-    .filter((option) => !covered.has(option.id))
+    .filter((option) => !covered.has(option.id) && !isModeSwitchOption(option.id, option.label))
     .map((option) => ({ label: option.label, value: option.id, decision: decisionForOptionKind(option.kind) as AgentCardApproveChoice["decision"] }));
   return {
     choices,

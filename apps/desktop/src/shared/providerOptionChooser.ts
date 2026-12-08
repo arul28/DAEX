@@ -34,6 +34,22 @@ export type ProviderOption = {
   explicitOnly?: boolean;
 };
 
+/**
+ * An option that switches the agent's mode instead of answering this call
+ * (Devin's `switch_bypass`, "Yes, switch to bypass mode"). No card offers it:
+ * an approval allows or denies the one call, and modes change in the picker.
+ * Read from the option's id and label together.
+ */
+export function isModeSwitchOption(id: string, label: string): boolean {
+  const words = `${id} ${label}`
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  if (words.includes("bypass") || words.includes("yolo")) return true;
+  return (words.includes("switch") || words.includes("change")) && words.includes("mode");
+}
+
 export function isAllowOptionKind(kind: ProviderOptionKind): boolean {
   return kind === "allow_once" || kind === "allow_always";
 }

@@ -94,7 +94,7 @@ type AgentCardBody =
     masked, with every character a screen would not draw named
     (`ApprovalText`); both scroll. The provider's own `choices` are extra
     buttons (ACP's "Reject always", Copilot's whole-site "Allow
-    `*.example.com` for this session", Droid's and Muse's own), and
+    `*.example.com` for this chat", Droid's and Muse's own), and
     "Add a reason to Deny" opens a field when `denyNote` is set. An old
     host's descriptor without `choices` gets them read from the request
     (`agentCardForRequest`).
