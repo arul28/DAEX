@@ -11,6 +11,7 @@ import {
   AGENT_LEDGER_RETENTION_DAYS,
   AGENT_LEDGER_SENTIMENT_MAX,
   AGENT_LEDGER_SESSION_ID_MAX,
+  AGENT_LEDGER_SESSION_ID_PATTERN,
   AGENT_LEDGER_SUMMARY_MAX,
   AGENT_LEDGER_SURFACE_MAX,
   AGENT_LEDGER_WISH_MAX,
@@ -85,7 +86,7 @@ function parseEntry(value: unknown, now: number): ParsedEntry | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const raw = value as Record<string, unknown>;
   const sessionId = typeof raw.sessionId === "string" ? raw.sessionId.trim() : "";
-  if (!sessionId || sessionId.length > AGENT_LEDGER_SESSION_ID_MAX || !ROW_ID.test(sessionId)) return null;
+  if (!sessionId || sessionId.length > AGENT_LEDGER_SESSION_ID_MAX || !AGENT_LEDGER_SESSION_ID_PATTERN.test(sessionId)) return null;
   const keyRaw = typeof raw.key === "string" ? normalizeAgentLedgerKey(raw.key) : "";
   if (!keyRaw || !AGENT_LEDGER_KEY_PATTERN.test(keyRaw)) return null;
   if (!isAgentLedgerCategory(raw.category)) return null;
@@ -199,12 +200,17 @@ function rowToStoredEntry(row: StoredRow): AgentLedgerStoredEntry {
 async function readAccountLedgerAccess(
   db: D1Database,
   userId: string,
-): Promise<{ enabled: boolean; updatedAt: number | null; note: string | null }> {
-  const row = await db.prepare("select enabled, note, updated_at from account_ledger_access where user_id = ?")
+): Promise<{ enabled: boolean; updatedAt: number | null; note: string | null; clearGeneration: number }> {
+  const row = await db.prepare("select enabled, note, updated_at, clear_generation from account_ledger_access where user_id = ?")
     .bind(userId)
-    .first<{ enabled: number; note: string | null; updated_at: number }>();
-  if (!row) return { enabled: false, updatedAt: null, note: null };
-  return { enabled: row.enabled === 1, updatedAt: row.updated_at, note: row.note };
+    .first<{ enabled: number; note: string | null; updated_at: number; clear_generation: number | null }>();
+  if (!row) return { enabled: false, updatedAt: null, note: null, clearGeneration: 0 };
+  return {
+    enabled: row.enabled === 1,
+    updatedAt: row.updated_at,
+    note: row.note,
+    clearGeneration: typeof row.clear_generation === "number" && Number.isFinite(row.clear_generation) ? row.clear_generation : 0,
+  };
 }
 
 async function claimDailyWrites(
@@ -272,9 +278,22 @@ async function handleReportEntries(
     return fail("account_mismatch", "Upload belongs to a different DAEX account.", 409);
   }
   if (!Array.isArray(body.entries)) return badRequest("entries must be an array.");
+  const clientClearGeneration =
+    typeof body.clearGeneration === "number" && Number.isSafeInteger(body.clearGeneration) && body.clearGeneration >= 0
+      ? body.clearGeneration
+      : 0;
   if (body.entries.length === 0) {
     const { remaining } = await claimDailyWrites(env.DB, userId, utcDay(now), 0);
-    return json({ ok: true, accepted: 0, ignored: 0, deferredByQuota: 0, rejected: 0, remainingToday: remaining });
+    return json({
+      ok: true,
+      accepted: 0,
+      ignored: 0,
+      deferredByQuota: 0,
+      deferredKeys: [],
+      rejected: 0,
+      remainingToday: remaining,
+      clearGeneration: access.clearGeneration,
+    });
   }
   if (body.entries.length > AGENT_LEDGER_MAX_BATCH) {
     return badRequest(`At most ${AGENT_LEDGER_MAX_BATCH} ledger entries per request.`);
@@ -301,16 +320,27 @@ async function handleReportEntries(
   const day = utcDay(now);
   const { claimed, remaining } = await claimDailyWrites(env.DB, userId, day, validEntries.length);
   if (claimed <= 0 && validEntries.length > 0) {
-    return json({ ok: true, accepted: 0, ignored: 0, deferredByQuota: validEntries.length, rejected, remainingToday: 0 });
+    return json({
+      ok: true,
+      accepted: 0,
+      ignored: 0,
+      deferredByQuota: validEntries.length,
+      deferredKeys: validEntries.map((entry) => ({ sessionId: entry.sessionId, key: entry.key })),
+      rejected,
+      remainingToday: 0,
+      clearGeneration: access.clearGeneration,
+    });
   }
 
   const toProcess = validEntries.slice(0, claimed);
-  const deferredByQuota = validEntries.length - toProcess.length;
+  const deferredEntries = validEntries.slice(claimed);
+  const deferredByQuota = deferredEntries.length;
+  const deferredKeys = deferredEntries.map((entry) => ({ sessionId: entry.sessionId, key: entry.key }));
 
-  // Enforce opt-in access, post-clear watermark (`cleared_at`), and per-session
-  // distinct-key cap atomically inside SQL, and guard conflict updates by
-  // `excluded.updated_at >= agent_feedback_ledger.updated_at` so delayed
-  // out-of-order retries never overwrite newer state.
+  // Enforce opt-in access, server-issued `clear_generation` (clock-skew safe),
+  // and per-session distinct-key cap atomically inside SQL, and guard conflict
+  // updates by `excluded.updated_at >= agent_feedback_ledger.updated_at` so
+  // delayed out-of-order retries never overwrite newer state.
   const statements: D1PreparedStatement[] = toProcess.map((entry) =>
     env.DB.prepare(`
       insert into agent_feedback_ledger (
@@ -324,7 +354,7 @@ async function handleReportEntries(
       select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       where exists (
         select 1 from account_ledger_access
-        where user_id = ? and enabled = 1 and coalesce(cleared_at, 0) < ?
+        where user_id = ? and enabled = 1 and clear_generation <= ?
       )
       and (
         exists (
@@ -387,7 +417,7 @@ async function handleReportEntries(
       entry.firstSeenAt,
       entry.updatedAt,
       userId,
-      entry.updatedAt,
+      clientClearGeneration,
       userId,
       entry.sessionId,
       entry.key,
@@ -416,10 +446,11 @@ async function handleReportEntries(
   if (ignoredBySqlGuard > 0) {
     await refundDailyWrites(env.DB, userId, day, ignoredBySqlGuard);
   }
-  // If nothing wrote because access was revoked mid-request, return ledger_disabled.
-  if (accepted === 0 && toProcess.length > 0) {
-    const stillEnabled = await readAccountLedgerAccess(env.DB, userId);
-    if (!stillEnabled.enabled) {
+  let responseClearGeneration = access.clearGeneration;
+  if (ignoredBySqlGuard > 0) {
+    const latestAccess = await readAccountLedgerAccess(env.DB, userId);
+    responseClearGeneration = latestAccess.clearGeneration;
+    if (accepted === 0 && !latestAccess.enabled) {
       return fail("ledger_disabled", "Agent feedback ledger is not enabled for this account.", 403);
     }
   }
@@ -429,8 +460,10 @@ async function handleReportEntries(
     accepted,
     ignored: ignoredBySqlGuard,
     deferredByQuota,
+    deferredKeys,
     rejected,
     remainingToday: remaining + ignoredBySqlGuard,
+    clearGeneration: responseClearGeneration,
   });
 }
 
@@ -459,7 +492,7 @@ export async function handleAccountLedgerRequest(
   if (path === STATUS_PATH) {
     if (request.method !== "GET") return fail("method_not_allowed", "Use GET for ledger status.", 405);
     const access = await readAccountLedgerAccess(env.DB, userId);
-    return json({ ok: true, enabled: access.enabled, updatedAt: access.updatedAt });
+    return json({ ok: true, enabled: access.enabled, updatedAt: access.updatedAt, clearGeneration: access.clearGeneration });
   }
 
   if (path === ENTRIES_PATH) {
@@ -470,9 +503,9 @@ export async function handleAccountLedgerRequest(
       }
       const allowed = await takeRequest(env, userId, "agent_ledger_write", now);
       if (!allowed) return tooManyRequests();
-      const deleted = await deleteAgentLedgerEntriesOnly(env.DB, userId, now);
-      logCloud("agent_ledger.user_deleted_entries", { userId, deleted });
-      return json({ ok: true, deleted });
+      const { deleted, clearGeneration } = await deleteAgentLedgerEntriesOnly(env.DB, userId, now);
+      logCloud("agent_ledger.user_deleted_entries", { userId, deleted, clearGeneration });
+      return json({ ok: true, deleted, clearGeneration });
     }
     if (request.method !== "POST") return fail("method_not_allowed", "Use POST or DELETE for ledger entries.", 405);
     return handleReportEntries(request, env, userId, now);
@@ -679,21 +712,27 @@ export async function handleOwnerLedger(
 /* ---- Account erasure & scheduled retention cleanup ---- */
 
 /**
- * Deletes the user's ledger entries and records a `cleared_at` watermark so
- * offline machines reconnecting later cannot re-insert pre-clear entries.
+ * Deletes the user's ledger entries and advances the server-issued
+ * `clear_generation` counter so offline machines reconnecting later cannot
+ * re-insert pre-clear entries regardless of clock skew.
  * Never resets daily write quota counters.
  */
-async function deleteAgentLedgerEntriesOnly(db: D1Database, userId: string, now: number): Promise<number> {
+async function deleteAgentLedgerEntriesOnly(
+  db: D1Database,
+  userId: string,
+  now: number,
+): Promise<{ deleted: number; clearGeneration: number }> {
   const [deletedEntries] = await db.batch([
     db.prepare("delete from agent_feedback_ledger where user_id = ?").bind(userId),
     db.prepare(`
-      insert into account_ledger_access (user_id, enabled, cleared_at, updated_at)
-      values (?, 0, ?, ?)
+      insert into account_ledger_access (user_id, enabled, clear_generation, updated_at)
+      values (?, 0, 1, ?)
       on conflict (user_id) do update set
-        cleared_at = max(coalesce(account_ledger_access.cleared_at, 0), excluded.cleared_at)
-    `).bind(userId, now, now),
+        clear_generation = account_ledger_access.clear_generation + 1
+    `).bind(userId, now),
   ]);
-  return deletedEntries?.meta?.changes ?? 0;
+  const access = await readAccountLedgerAccess(db, userId);
+  return { deleted: deletedEntries?.meta?.changes ?? 0, clearGeneration: access.clearGeneration };
 }
 
 /** Full account erasure step (`accountErasure.ts`): wipes ledger rows, day counters, and opt-in flag. */

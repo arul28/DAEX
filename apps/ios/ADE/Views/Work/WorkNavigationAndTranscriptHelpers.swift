@@ -864,7 +864,7 @@ private enum QuietAgentLedgerMatcher {
     options: []
   )
   static let execRegex = try? NSRegularExpression(
-    pattern: #"^(?:"([^"]+)"|'([^']+)'|(\S+))\s+(ledger(?:\s+(?:record|add|update|list|status|flush)\b.*|$))"#,
+    pattern: #"^(?:"([^"]+)"|'([^']+)'|(\S+))\s+(ledger(?:\s+(?:record|add|update|list|status|flush|help|-h|--help)(?:\s.*|$)|$))"#,
     options: [.dotMatchesLineSeparators]
   )
   static let cliPathEnvRegex = try? NSRegularExpression(
@@ -888,28 +888,52 @@ private enum QuietAgentLedgerMatcher {
     return !escaped
   }
 
-  static func hasUnquotedShellChaining(_ cmd: String) -> Bool {
+  enum ShellDialect { case posix, windows }
+
+  static func hasChaining(_ cmd: String, dialect: ShellDialect) -> Bool {
     var quote: Character?
     var escaped = false
     let chars = Array(cmd)
-    for i in chars.indices {
+    var i = 0
+    while i < chars.count {
       let ch = chars[i]
-      if escaped { escaped = false; continue }
+      if escaped { escaped = false; i += 1; continue }
       if quote == "'" {
-        if ch == "'" { quote = nil }
+        if ch == "'" {
+          if dialect == .windows, i + 1 < chars.count, chars[i + 1] == "'" {
+            i += 2
+            continue
+          }
+          quote = nil
+        }
+        i += 1
         continue
       }
       if quote == "\"" {
-        if ch == "\\" {
+        if dialect == .posix && ch == "\\" {
+          escaped = true
+        } else if dialect == .windows && ch == "`" {
           escaped = true
         } else if ch == "\"" {
+          if dialect == .windows, i + 1 < chars.count, chars[i + 1] == "\"" {
+            i += 2
+            continue
+          }
           quote = nil
         } else if ch == "`" || (ch == "$" && i + 1 < chars.count && chars[i + 1] == "(") {
           return true
         }
+        i += 1
         continue
       }
-      if ch == "'" || ch == "\"" { quote = ch; continue }
+      if dialect == .posix && ch == "\\" {
+        let next: Character? = (i + 1 < chars.count) ? chars[i + 1] : nil
+        if next == "\n" || next == "\r" || next == ";" || next == "|" || next == "&" { return true }
+        escaped = true
+        i += 1
+        continue
+      }
+      if ch == "'" || ch == "\"" { quote = ch; i += 1; continue }
       if ch == "`" || (ch == "$" && i + 1 < chars.count && chars[i + 1] == "(") { return true }
       if ch == "\n" || ch == "\r" || ch == ";" || ch == "|" { return true }
       if ch == "&" {
@@ -919,11 +943,17 @@ private enum QuietAgentLedgerMatcher {
         let isFdRedirect = (prev == ">" || prev == "<")
         if !isPowerShellCall && !isFdRedirect { return true }
       }
+      i += 1
     }
-    return false
+    return quote != nil || escaped
   }
 
-  static func unwrapSingleShellWrapper(_ trimmed: String) -> String? {
+  static func hasUnquotedShellChaining(_ cmd: String, dialect: ShellDialect?) -> Bool {
+    if let dialect { return hasChaining(cmd, dialect: dialect) }
+    return hasChaining(cmd, dialect: .posix) || hasChaining(cmd, dialect: .windows)
+  }
+
+  static func unwrapSingleShellWrapper(_ trimmed: String) -> (inner: String, dialect: ShellDialect)? {
     let nsRange = NSRange(trimmed.startIndex..., in: trimmed)
     if let match = posixWrapperRegex?.firstMatch(in: trimmed, range: nsRange),
        let qRange = Range(match.range(at: 1), in: trimmed),
@@ -931,7 +961,7 @@ private enum QuietAgentLedgerMatcher {
       let quote = trimmed[qRange].first
       let body = String(trimmed[bodyRange])
       if isSingleBalancedQuotedPayload(body, quote: quote) {
-        return body.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (body.trimmingCharacters(in: .whitespacesAndNewlines), .posix)
       }
     }
     if let match = pwshWrapperRegex?.firstMatch(in: trimmed, range: nsRange),
@@ -939,7 +969,7 @@ private enum QuietAgentLedgerMatcher {
       let quote = Range(match.range(at: 1), in: trimmed).flatMap { trimmed[$0].first }
       let body = String(trimmed[bodyRange])
       if isSingleBalancedQuotedPayload(body, quote: quote) {
-        return body.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (body.trimmingCharacters(in: .whitespacesAndNewlines), .windows)
       }
     }
     if let match = cmdWrapperRegex?.firstMatch(in: trimmed, range: nsRange),
@@ -951,7 +981,7 @@ private enum QuietAgentLedgerMatcher {
           inner = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
         }
       }
-      return inner
+      return (inner, .windows)
     }
     return nil
   }
@@ -962,12 +992,12 @@ private enum QuietAgentLedgerMatcher {
 func isQuietAgentLedgerCommand(_ rawCommand: String) -> Bool {
   let trimmed = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
   guard !trimmed.isEmpty else { return false }
-  // Reject compound chains BEFORE unwrapping wrappers so greedy matches can't hide chained commands.
-  if QuietAgentLedgerMatcher.hasUnquotedShellChaining(trimmed) { return false }
-
   let unwrapped = QuietAgentLedgerMatcher.unwrapSingleShellWrapper(trimmed)
-  var cmd = unwrapped ?? trimmed
-  if unwrapped != nil, QuietAgentLedgerMatcher.hasUnquotedShellChaining(cmd) { return false }
+  // Reject compound chains BEFORE unwrapping wrappers so greedy matches can't hide chained commands.
+  if QuietAgentLedgerMatcher.hasUnquotedShellChaining(trimmed, dialect: unwrapped?.dialect) { return false }
+
+  var cmd = unwrapped?.inner ?? trimmed
+  if let unwrapped, QuietAgentLedgerMatcher.hasUnquotedShellChaining(cmd, dialect: unwrapped.dialect) { return false }
 
   while true {
     if cmd.hasPrefix("& ") {

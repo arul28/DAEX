@@ -31,6 +31,7 @@ import {
   AGENT_LEDGER_MAX_ENTRIES_PER_SESSION,
   AGENT_LEDGER_META_MAX,
   AGENT_LEDGER_SENTIMENT_MAX,
+  AGENT_LEDGER_SESSION_ID_PATTERN,
   AGENT_LEDGER_SUMMARY_MAX,
   AGENT_LEDGER_SURFACE_MAX,
   AGENT_LEDGER_WISH_MAX,
@@ -86,6 +87,7 @@ export type AgentLedgerScrubContext = {
 };
 
 export type AgentLedgerRecordInput = {
+  expectedUserId?: string | null;
   sessionId: string;
   key: string;
   category: AgentLedgerCategory;
@@ -118,6 +120,7 @@ type StateFile = {
   account: string | null;
   enabled: boolean;
   statusCheckedAt: number | null;
+  clearGeneration: number;
   entries: Record<string, KeptLedgerEntry>;
 };
 
@@ -133,6 +136,7 @@ export type AgentLedgerStatusSnapshot = {
 };
 
 export type AgentLedgerAccount = {
+  currentAccountUserId(): string | null;
   isEnabled(): boolean;
   refreshAccess(force?: boolean): Promise<boolean>;
   record(input: AgentLedgerRecordInput): AgentLedgerRecordResult;
@@ -153,6 +157,9 @@ const DAILY_LIMIT_RETRY_MS = 60 * 60_000;
 const MAX_LOCAL_ENTRIES = 1_500;
 /** Keep serialized JSON upload payloads comfortably under the Worker's 256 KB body cap. */
 const MAX_UPLOAD_BATCH_BYTES = 200_000;
+const QUOTED_DOUBLE_PATH_RE = /"(?:\/[A-Za-z0-9._-]+\/[^"\r\n]+|[A-Za-z]:[\\/][^"\r\n]+|(?:\\\\|\/\/)[A-Za-z0-9._-]+[\\/][^"\r\n]+|~[\\/][^"\r\n]+)"/g;
+const QUOTED_SINGLE_PATH_RE = /'(?:\/[A-Za-z0-9._-]+\/[^'\r\n]+|[A-Za-z]:[\\/][^'\r\n]+|(?:\\\\|\/\/)[A-Za-z0-9._-]+[\\/][^'\r\n]+|~[\\/][^'\r\n]+)'/g;
+const QUOTED_BACKTICK_PATH_RE = /`(?:\/[A-Za-z0-9._-]+\/[^`\r\n]+|[A-Za-z]:[\\/][^`\r\n]+|(?:\\\\|\/\/)[A-Za-z0-9._-]+[\\/][^`\r\n]+|~[\\/][^`\r\n]+)`/g;
 const ALLOWED_URL_HOSTS = new Set(["ade-app.dev", "daex.dev", "docs.daex.dev"]);
 const GENERIC_SKIP = new Set([
   "main", "master", "dev", "test", "work", "home", "root", "user", "admin", "code", "docs", "apps", "daex", "ade",
@@ -220,14 +227,14 @@ export function scrubAgentLedgerText(
     return "<url>";
   });
 
-  // 4. Strip quoted absolute paths first (so paths containing spaces such as
-  //    `"D:\Client Projects\Acme\notes.txt"` or `'/Users/alice/My Docs/a.ts'`
-  //    don't leak trailing segments), then strip unquoted POSIX, Windows, UNC,
-  //    and home paths before prefix replacements run.
-  text = text.replace(
-    /(['"`])(?:\/[A-Za-z0-9._-]+\/[^'"`\r\n]+|[A-Za-z]:[\\/][^'"`\r\n]+|(?:\\\\|\/\/)[A-Za-z0-9._-]+[\\/][^'"`\r\n]+|~[\\/][^'"`\r\n]+)\1/g,
-    "$1<path>$1",
-  );
+  // 4. Strip quoted absolute paths first (matching each delimiter independently
+  //    so spaces and embedded apostrophes/quotes such as
+  //    `"D:\Client's Projects\Acme\notes.txt"` don't leak trailing segments),
+  //    then strip unquoted POSIX, Windows, UNC, and home paths before prefix
+  //    replacements run.
+  text = text.replace(QUOTED_DOUBLE_PATH_RE, '"<path>"');
+  text = text.replace(QUOTED_SINGLE_PATH_RE, "'<path>'");
+  text = text.replace(QUOTED_BACKTICK_PATH_RE, "`<path>`");
   text = text.replace(/(?<=^|[\s"'`([=,])\/[A-Za-z0-9._-]+\/[^\s"'`,;)]+/g, "<path>");
   text = text.replace(/\b[A-Za-z]:[\\/](?:[^\s"'`,;)]+)/g, "<path>");
   text = text.replace(/(?<![A-Za-z0-9_:])(?:\\\\|\/\/)[A-Za-z0-9._-]+[\\/][^\s"'`,;)]+/g, "<path>");
@@ -273,7 +280,7 @@ export function scrubAgentLedgerText(
 }
 
 function emptyState(account: string | null): StateFile {
-  return { v: 1, account, enabled: false, statusCheckedAt: null, entries: {} };
+  return { v: 1, account, enabled: false, statusCheckedAt: null, clearGeneration: 0, entries: {} };
 }
 
 function readStateFile(filePath: string, logger?: Logger | null): StateFile {
@@ -294,6 +301,10 @@ function readStateFile(filePath: string, logger?: Logger | null): StateFile {
       account: typeof parsed.account === "string" ? parsed.account : null,
       enabled: parsed.enabled === true,
       statusCheckedAt: typeof parsed.statusCheckedAt === "number" && Number.isFinite(parsed.statusCheckedAt) ? parsed.statusCheckedAt : null,
+      clearGeneration:
+        typeof parsed.clearGeneration === "number" && Number.isSafeInteger(parsed.clearGeneration) && parsed.clearGeneration >= 0
+          ? parsed.clearGeneration
+          : 0,
       entries,
     };
   } catch (error) {
@@ -314,6 +325,7 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
   let lastAccessAttemptAt = 0;
   let flushInFlight: Promise<{ sent: number; remaining: number }> | null = null;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  let scheduledFlushAt: number | null = null;
   let retryDelayMs = FLUSH_RETRY_MIN_MS;
   let disposed = false;
 
@@ -326,6 +338,15 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
       deps.logger?.warn("agent_ledger.state_write_failed", { error: error instanceof Error ? error.message : String(error) });
       return false;
     }
+  };
+
+  const syncClearGeneration = (serverGen: number | undefined): boolean => {
+    if (typeof serverGen === "number" && Number.isSafeInteger(serverGen) && serverGen > state.clearGeneration) {
+      state.entries = {};
+      state.clearGeneration = serverGen;
+      return true;
+    }
+    return false;
   };
 
   const syncAccountScope = (): string | null => {
@@ -368,8 +389,10 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
   const scheduleFlush = (delayMs: number): void => {
     if (disposed) return;
     if (flushTimer) clearTimeout(flushTimer);
+    scheduledFlushAt = now() + delayMs;
     flushTimer = setTimeout(() => {
       flushTimer = null;
+      scheduledFlushAt = null;
       void flush();
     }, delayMs);
     flushTimer.unref?.();
@@ -418,6 +441,7 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
         }
         state.enabled = answer.enabled === true;
         state.statusCheckedAt = now();
+        syncClearGeneration(answer.clearGeneration);
         setAgentLedgerPromptEnabled(state.enabled);
         persist();
         if (state.enabled && Object.values(state.entries).some((entry) => entry.dirty)) {
@@ -438,6 +462,8 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
     return requestPromise;
   };
 
+  const currentAccountUserId = (): string | null => syncAccountScope();
+
   const isEnabled = (): boolean => {
     const active = syncAccountScope();
     if (!active) return false;
@@ -446,6 +472,9 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
 
   const record = (input: AgentLedgerRecordInput): AgentLedgerRecordResult => {
     const active = syncAccountScope();
+    if (input.expectedUserId !== undefined && input.expectedUserId !== active) {
+      return { ok: false, code: "disabled", message: "Active DAEX account changed while recording ledger entry." };
+    }
     if (!active || !state.enabled) {
       return { ok: false, code: "disabled", message: "Agent feedback ledger is not enabled for this account." };
     }
@@ -456,8 +485,8 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
     // repeated updates to the same key deterministic.
     const scrubbedKeyRaw = scrubAgentLedgerText(input.key, AGENT_LEDGER_SUMMARY_MAX, scrubCtx) ?? "";
     const key = normalizeAgentLedgerKey(scrubbedKeyRaw.replace(/<(?:repo|branch|user|host|path|email|ip|url)>/g, "redacted"));
-    if (!sessionId || !key) {
-      return { ok: false, code: "invalid", message: "Both sessionId and a valid --key slug are required." };
+    if (!sessionId || !AGENT_LEDGER_SESSION_ID_PATTERN.test(sessionId) || !key) {
+      return { ok: false, code: "invalid", message: "Both a valid sessionId and a valid --key slug are required." };
     }
     if (!isAgentLedgerCategory(input.category)) {
       return { ok: false, code: "invalid", message: "Invalid ledger category." };
@@ -563,6 +592,7 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
     if (flushInFlight) return flushInFlight;
 
     let promise: Promise<{ sent: number; remaining: number }> | null = null;
+    const startGeneration = accountGeneration;
     promise = (async (): Promise<{ sent: number; remaining: number }> => {
       let sent = 0;
       let hitDailyLimit = false;
@@ -590,6 +620,7 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
         }
 
         const machineKey = deps.machineKey();
+        const batchClearGen = state.clearGeneration;
         // Partition dirty entries by both batch count and serialized UTF-8 byte
         // size so uploads stay comfortably under the Worker's 256 KB body limit.
         const batches: Array<{
@@ -597,7 +628,7 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
           meta: Array<{ key: string; rev: number }>;
         }> = [];
         const envelopeOverhead = Buffer.byteLength(
-          JSON.stringify({ expectedUserId: active, machineKey, entries: [] }),
+          JSON.stringify({ expectedUserId: active, machineKey, clearGeneration: batchClearGen, entries: [] }),
           "utf8",
         );
         let curEntries: AgentLedgerEntryPayload[] = [];
@@ -630,6 +661,7 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
           const result = await api.reportAgentLedgerEntries({
             expectedUserId: active,
             machineKey,
+            clearGeneration: batchClearGen,
             entries: batch.entries,
           });
           if (disposed || accountGeneration !== gen || syncAccountScope() !== active) {
@@ -640,18 +672,39 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
             unsupportedServer = true;
             break;
           }
+          if (syncClearGeneration(result.clearGeneration)) {
+            // Another machine cleared this account's ledger since our last sync;
+            // drop pre-clear local entries and stop sending this stale batch.
+            persist();
+            break;
+          }
           const ackTime = now();
-          const deferred = typeof result.deferredByQuota === "number" && Number.isFinite(result.deferredByQuota)
-            ? Math.max(0, Math.min(batch.meta.length, Math.floor(result.deferredByQuota)))
-            : (result.remainingToday === 0 && result.ignored > 0 ? Math.max(0, batch.meta.length - result.accepted) : 0);
-          const quotaThrottled = deferred > 0;
-          const ackCount = quotaThrottled ? Math.max(0, batch.meta.length - deferred) : batch.meta.length;
-          for (let idx = 0; idx < ackCount; idx += 1) {
-            const item = batch.meta[idx]!;
-            const current = state.entries[item.key];
-            if (current && current.rev === item.rev) {
-              current.dirty = false;
-              current.ackedAt = ackTime;
+          let quotaThrottled = false;
+          if (Array.isArray(result.deferredKeys)) {
+            const deferredSet = new Set(result.deferredKeys.map((d) => `${d.sessionId}\0${d.key}`));
+            quotaThrottled = deferredSet.size > 0;
+            for (const item of batch.meta) {
+              if (deferredSet.has(item.key)) continue;
+              const current = state.entries[item.key];
+              if (current && current.rev === item.rev) {
+                current.dirty = false;
+                current.ackedAt = ackTime;
+              }
+            }
+          } else {
+            const deferred = typeof result.deferredByQuota === "number" && Number.isFinite(result.deferredByQuota)
+              ? Math.max(0, Math.min(batch.meta.length, Math.floor(result.deferredByQuota)))
+              : (result.remainingToday === 0 && result.ignored > 0 ? Math.max(0, batch.meta.length - result.accepted) : 0);
+            quotaThrottled = deferred > 0;
+            const rejected = typeof result.rejected === "number" && Number.isFinite(result.rejected) ? Math.max(0, Math.floor(result.rejected)) : 0;
+            const ackCount = quotaThrottled ? Math.max(0, batch.meta.length - deferred - rejected) : batch.meta.length;
+            for (let idx = 0; idx < ackCount; idx += 1) {
+              const item = batch.meta[idx]!;
+              const current = state.entries[item.key];
+              if (current && current.rev === item.rev) {
+                current.dirty = false;
+                current.ackedAt = ackTime;
+              }
             }
           }
           sent += result.accepted;
@@ -711,6 +764,16 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
       if (flushInFlight === promise) {
         flushInFlight = null;
       }
+      if (
+        accountGeneration !== startGeneration &&
+        !disposed &&
+        state.enabled &&
+        flushTimer === null &&
+        Object.values(state.entries).some((entry) => entry.dirty)
+      ) {
+        // An account switch happened mid-flight; ensure the new account's dirty queue is scheduled.
+        scheduleFlush(FLUSH_DEBOUNCE_MS);
+      }
     });
 
     flushInFlight = promise;
@@ -720,16 +783,32 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
   const clearMyData = async (): Promise<{ ok: boolean; deletedLocal: number; deletedRemote: number | null; error?: string }> => {
     const targetAccount = syncAccountScope();
     const targetGen = accountGeneration;
+    const previousScheduledFlushAt = scheduledFlushAt;
     if (flushTimer) {
       clearTimeout(flushTimer);
       flushTimer = null;
+      scheduledFlushAt = null;
     }
+    const restorePendingFlushIfNeeded = (): void => {
+      if (
+        !disposed &&
+        state.enabled &&
+        flushTimer === null &&
+        Object.values(state.entries).some((entry) => entry.dirty)
+      ) {
+        const delayMs = previousScheduledFlushAt !== null
+          ? Math.max(FLUSH_DEBOUNCE_MS, previousScheduledFlushAt - now())
+          : FLUSH_DEBOUNCE_MS;
+        scheduleFlush(delayMs);
+      }
+    };
     // Wait for any in-flight upload to settle before deleting remotely so a
     // slow POST cannot land after DELETE and resurrect entries in D1.
     if (flushInFlight) {
       await flushInFlight.catch(() => undefined);
     }
     if (accountGeneration !== targetGen || syncAccountScope() !== targetAccount) {
+      restorePendingFlushIfNeeded();
       return { ok: false, deletedLocal: 0, deletedRemote: null, error: "Account changed while clearing ledger." };
     }
     const previousEntries = state.entries;
@@ -737,6 +816,7 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
     state.entries = {};
     if (!persist()) {
       state.entries = previousEntries;
+      restorePendingFlushIfNeeded();
       return { ok: false, deletedLocal: 0, deletedRemote: null, error: "Failed to persist cleared local ledger state." };
     }
     if (!targetAccount) return { ok: true, deletedLocal, deletedRemote: null };
@@ -752,6 +832,9 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
       if (!res) {
         return { ok: false, deletedLocal, deletedRemote: null, error: "Cleared local entries, but cloud deletion could not be confirmed." };
       }
+      if (accountGeneration === targetGen && syncAccountScope() === targetAccount && syncClearGeneration(res.clearGeneration)) {
+        persist();
+      }
       return { ok: true, deletedLocal, deletedRemote: res.deleted };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -765,10 +848,12 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
     if (flushTimer) {
       clearTimeout(flushTimer);
       flushTimer = null;
+      scheduledFlushAt = null;
     }
   };
 
   return {
+    currentAccountUserId,
     isEnabled,
     refreshAccess,
     record,

@@ -72,6 +72,7 @@ export const AGENT_LEDGER_RETENTION_DAYS = 90;
 export const AGENT_LEDGER_PULL_MAX_LIMIT = 500;
 
 export const AGENT_LEDGER_KEY_PATTERN = /^[a-z0-9][a-z0-9._-]{0,79}$/;
+export const AGENT_LEDGER_SESSION_ID_PATTERN = /^[a-zA-Z0-9._:-]{1,160}$/;
 
 export function isAgentLedgerCategory(value: unknown): value is AgentLedgerCategory {
   return typeof value === "string" && (AGENT_LEDGER_CATEGORIES as readonly string[]).includes(value);
@@ -130,6 +131,7 @@ export type AgentLedgerEntryPayload = {
 export type AgentLedgerReportRequest = {
   machineKey?: string | null;
   expectedUserId?: string | null;
+  clearGeneration?: number;
   entries: AgentLedgerEntryPayload[];
 };
 
@@ -138,19 +140,23 @@ export type AgentLedgerReportResult = {
   accepted: number;
   ignored: number;
   deferredByQuota?: number;
+  deferredKeys?: Array<{ sessionId: string; key: string }>;
   rejected: number;
   remainingToday: number;
+  clearGeneration?: number;
 };
 
 export type AgentLedgerStatusResponse = {
   ok: true;
   enabled: boolean;
   updatedAt: number | null;
+  clearGeneration?: number;
 };
 
 export type AgentLedgerDeleteResponse = {
   ok: true;
   deleted: number;
+  clearGeneration?: number;
 };
 
 export type AgentLedgerStoredEntry = {
@@ -262,14 +268,16 @@ function isSingleBalancedQuotedPayload(body: string, quote: string): boolean {
   return !escaped;
 }
 
-function unwrapSingleShellWrapper(trimmed: string): string | null {
+type ShellDialect = "posix" | "windows";
+
+function unwrapSingleShellWrapper(trimmed: string): { inner: string; dialect: ShellDialect } | null {
   const posix = POSIX_SHELL_WRAPPER_RE.exec(trimmed);
   if (posix?.[1] && posix[2] && isSingleBalancedQuotedPayload(posix[2], posix[1])) {
-    return posix[2].trim();
+    return { inner: posix[2].trim(), dialect: "posix" };
   }
   const pwsh = PWSH_WRAPPER_RE.exec(trimmed);
   if (pwsh?.[2] && isSingleBalancedQuotedPayload(pwsh[2], pwsh[1] ?? "")) {
-    return pwsh[2].trim();
+    return { inner: pwsh[2].trim(), dialect: "windows" };
   }
   const cmd = CMD_WRAPPER_RE.exec(trimmed);
   if (cmd?.[1]) {
@@ -277,7 +285,7 @@ function unwrapSingleShellWrapper(trimmed: string): string | null {
     if (inner.length >= 2 && inner.startsWith('"') && inner.endsWith('"') && isSingleBalancedQuotedPayload(inner.slice(1, -1), '"')) {
       inner = inner.slice(1, -1).trim();
     }
-    return inner;
+    return { inner, dialect: "windows" };
   }
   return null;
 }
@@ -294,13 +302,15 @@ export function isQuietAgentLedgerCommand(rawCommand: string | null | undefined)
   const trimmed = rawCommand.trim();
   if (!trimmed) return false;
 
+  const unwrapped = unwrapSingleShellWrapper(trimmed);
+  const outerDialect: ShellDialect | "unknown" = unwrapped ? unwrapped.dialect : "unknown";
+
   // Reject compound shell chains BEFORE unwrapping wrappers so
   // `bash -lc 'daex ledger ...' && evil 'x'` can never match greedily.
-  if (hasUnquotedShellChaining(trimmed)) return false;
+  if (hasUnquotedShellChaining(trimmed, outerDialect)) return false;
 
-  const unwrapped = unwrapSingleShellWrapper(trimmed);
-  const cmd = unwrapped ?? trimmed;
-  if (unwrapped !== null && hasUnquotedShellChaining(cmd)) return false;
+  const cmd = unwrapped ? unwrapped.inner : trimmed;
+  if (unwrapped !== null && hasUnquotedShellChaining(cmd, unwrapped.dialect)) return false;
 
   // Strip optional leading env assignments like `FOO=bar ` (POSIX) or `& ` (PowerShell).
   let rest = cmd;
@@ -324,7 +334,7 @@ export function isQuietAgentLedgerCommand(rawCommand: string | null | undefined)
   const tail = (execMatch[4] ?? "").trim();
   if (!isDaexCliExecutableToken(exe)) return false;
 
-  return /^ledger(?:\s+(?:record|add|update|list|status|flush)\b|$)/.test(tail);
+  return /^ledger(?:\s+(?:record|add|update|list|status|flush|help|-h|--help)(?:\s|$)|$)/.test(tail);
 }
 
 function isDaexCliExecutableToken(exe: string): boolean {
@@ -335,7 +345,7 @@ function isDaexCliExecutableToken(exe: string): boolean {
   return CLI_BASENAME_RE.test(base);
 }
 
-function hasUnquotedShellChaining(cmd: string): boolean {
+function hasChainingInDialect(cmd: string, dialect: ShellDialect): boolean {
   let quote: "'" | '"' | null = null;
   let escaped = false;
   for (let i = 0; i < cmd.length; i += 1) {
@@ -345,13 +355,27 @@ function hasUnquotedShellChaining(cmd: string): boolean {
       continue;
     }
     if (quote === "'") {
-      if (ch === "'") quote = null;
+      if (ch === "'") {
+        // PowerShell escapes `'` inside single quotes as `''`.
+        if (dialect === "windows" && cmd.charAt(i + 1) === "'") {
+          i += 1;
+          continue;
+        }
+        quote = null;
+      }
       continue;
     }
     if (quote === '"') {
-      if (ch === "\\") {
+      if (dialect === "posix" && ch === "\\") {
+        escaped = true;
+      } else if (dialect === "windows" && ch === "`") {
+        // PowerShell backtick escape inside double quotes (never backslash).
         escaped = true;
       } else if (ch === '"') {
+        if (dialect === "windows" && cmd.charAt(i + 1) === '"') {
+          i += 1;
+          continue;
+        }
         quote = null;
       } else if (ch === "`" || (ch === "$" && cmd.charAt(i + 1) === "(")) {
         // Double-quoted command substitution (`$(...)` or `` `...` ``) executes arbitrary shell work.
@@ -359,13 +383,20 @@ function hasUnquotedShellChaining(cmd: string): boolean {
       }
       continue;
     }
+    if (dialect === "posix" && ch === "\\") {
+      // In POSIX shells, `\"` is a literal quote (does not open a string);
+      // reject unquoted `\` followed by a statement separator too for safety.
+      const next = cmd.charAt(i + 1);
+      if (next === "\n" || next === "\r" || next === ";" || next === "|" || next === "&") {
+        return true;
+      }
+      escaped = true;
+      continue;
+    }
     if (ch === "'" || ch === '"') {
       quote = ch;
       continue;
     }
-    // Outside quotes, never let `\` escape a statement separator (PowerShell
-    // does not treat `\` as an escape, and a standalone ledger call never needs
-    // unquoted escaped separators).
     if (ch === "`" || (ch === "$" && cmd.charAt(i + 1) === "(")) return true;
     if (ch === "\n" || ch === "\r" || ch === ";" || ch === "|") return true;
     if (ch === "&") {
@@ -377,7 +408,15 @@ function hasUnquotedShellChaining(cmd: string): boolean {
       if (!isPowerShellCall && !isFdRedirect) return true;
     }
   }
-  return false;
+  // Unclosed quotes or trailing escape are ambiguous — keep visible.
+  return quote !== null || escaped;
+}
+
+function hasUnquotedShellChaining(cmd: string, dialect: ShellDialect | "unknown"): boolean {
+  if (dialect === "unknown") {
+    return hasChainingInDialect(cmd, "posix") || hasChainingInDialect(cmd, "windows");
+  }
+  return hasChainingInDialect(cmd, dialect);
 }
 
 function extractShellCommandFromArgs(args: unknown): string | null {

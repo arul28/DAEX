@@ -69,7 +69,7 @@ describe("agent feedback ledger Worker routes", () => {
       NOW,
     );
     expect(statusOff.status).toBe(200);
-    expect(await statusOff.json()).toEqual({ ok: true, enabled: false, updatedAt: null });
+    expect(await statusOff.json()).toEqual({ ok: true, enabled: false, updatedAt: null, clearGeneration: 0 });
 
     const refused = await handleAccountLedgerRequest(
       await authedRequest("/account/ledger/entries", userA, {
@@ -104,7 +104,7 @@ describe("agent feedback ledger Worker routes", () => {
       env,
       NOW,
     );
-    expect(await statusOn.json()).toEqual({ ok: true, enabled: true, updatedAt: NOW });
+    expect(await statusOn.json()).toEqual({ ok: true, enabled: true, updatedAt: NOW, clearGeneration: 0 });
 
     // Initial write + upsert update on same (sessionId, key)
     const firstWrite = await handleAccountLedgerRequest(
@@ -290,31 +290,49 @@ describe("agent feedback ledger Worker routes", () => {
     expect(mismatchDelete.status).toBe(409);
 
     // Self-service delete wipes entries, preserves access row + daily write counter,
-    // and records `cleared_at` so offline pre-clear retries cannot resurrect wiped entries.
+    // and advances `clear_generation` so offline pre-clear retries cannot resurrect wiped entries
+    // while clock-skewed post-clear machines can still upload cleanly.
     const delRes = await handleAccountLedgerRequest(
       await authedRequest(`/account/ledger/entries?expectedUserId=${userId}`, userId, { method: "DELETE" }),
       env,
       NOW,
     );
-    expect((await delRes.json() as { deleted: number }).deleted).toBe(AGENT_LEDGER_MAX_ENTRIES_PER_SESSION);
+    expect(await delRes.json()).toEqual({ ok: true, deleted: AGENT_LEDGER_MAX_ENTRIES_PER_SESSION, clearGeneration: 1 });
     expect(sqlite.rows("select * from account_ledger_access where user_id = ?", userId)).toHaveLength(1);
     expect(sqlite.rows("select count from agent_feedback_ledger_days where user_id = ?", userId)[0]?.count).toBe(AGENT_LEDGER_MAX_ENTRIES_PER_SESSION);
 
-    const resurrectRes = await handleAccountLedgerRequest(
+    const staleGenRes = await handleAccountLedgerRequest(
       await authedRequest("/account/ledger/entries", userId, {
         method: "POST",
         body: {
           expectedUserId: userId,
+          clearGeneration: 0,
           entries: [
-            { sessionId: "s-pre", key: "stale-after-clear", category: "cli", source: "agent_friction", status: "open", severity: "papercut", surface: "daex", summary: "stale", updatedAt: NOW - 1_000, firstSeenAt: NOW - 1_000 },
-            { sessionId: "s-post", key: "fresh-after-clear", category: "cli", source: "agent_friction", status: "open", severity: "papercut", surface: "daex", summary: "fresh", updatedAt: NOW + 1_000, firstSeenAt: NOW + 1_000 },
+            { sessionId: "s-pre", key: "stale-after-clear", category: "cli", source: "agent_friction", status: "open", severity: "papercut", surface: "daex", summary: "stale", updatedAt: NOW + 60_000, firstSeenAt: NOW + 60_000 },
           ],
         },
       }),
       env,
       NOW + 1_000,
     );
-    expect(await resurrectRes.json()).toMatchObject({ accepted: 1, ignored: 1, deferredByQuota: 0 });
+    expect(await staleGenRes.json()).toMatchObject({ accepted: 0, ignored: 1, deferredByQuota: 0, clearGeneration: 1 });
+
+    // Even a machine whose clock lags behind the server succeeds once it uses clearGeneration: 1.
+    const postClearSkewedRes = await handleAccountLedgerRequest(
+      await authedRequest("/account/ledger/entries", userId, {
+        method: "POST",
+        body: {
+          expectedUserId: userId,
+          clearGeneration: 1,
+          entries: [
+            { sessionId: "s-post", key: "fresh-after-clear", category: "cli", source: "agent_friction", status: "open", severity: "papercut", surface: "daex", summary: "fresh", updatedAt: NOW - 60_000, firstSeenAt: NOW - 60_000 },
+          ],
+        },
+      }),
+      env,
+      NOW + 1_000,
+    );
+    expect(await postClearSkewedRes.json()).toMatchObject({ accepted: 1, ignored: 0, deferredByQuota: 0, clearGeneration: 1 });
     expect(sqlite.rows("select entry_key from agent_feedback_ledger where user_id = ?", userId).map((r) => r.entry_key)).toEqual(["fresh-after-clear"]);
 
     // Retention cleanup deletes entries past 90 days and keeps fresh entries (using a separate account without a recent cleared_at)

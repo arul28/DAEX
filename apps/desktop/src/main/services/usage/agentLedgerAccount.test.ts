@@ -35,7 +35,7 @@ describe("scrubAgentLedgerText", () => {
   it("strips secrets, closed/unclosed code blocks, repo/branch/host/user names, POSIX/Windows/UNC paths, emails, IPs, and private URLs", () => {
     const fakeSecret = ["sk", "proj", "ABCDEF1234567890abcdef1234567890"].join("-");
     const raw = [
-      `In acme-billing on feat/stripe-v2 at /Users/alice/work/acme-billing/src/pay.ts (C:\\Users\\alice\\secret.txt, D:/other-project/file.ts, "D:\\Client Projects\\Acme\\notes.txt", '/Users/alice/My Docs/plan.md', \\\\fileserver\\share\\doc.txt, /data/client-private/config.yml),`,
+      `In acme-billing on feat/stripe-v2 at /Users/alice/work/acme-billing/src/pay.ts (C:\\Users\\alice\\secret.txt, D:/other-project/file.ts, "D:\\Client's Projects\\Acme\\notes.txt", '/Users/alice/My Docs/plan.md', \\\\fileserver\\share\\doc.txt, /data/client-private/config.yml),`,
       `daex prs create failed for alice@acme.io on 10.0.4.22 talking to https://internal.acme.io/secret and https://github.com/private-org/secret-repo/pull/1`,
       `with token ${fakeSecret} on host macbook-alice.`,
       "```ts\nconst proprietary = 42;\n```",
@@ -59,7 +59,7 @@ describe("scrubAgentLedgerText", () => {
     expect(scrubbed).not.toContain("/Users/alice");
     expect(scrubbed).not.toContain("C:\\Users\\alice");
     expect(scrubbed).not.toContain("D:/other-project");
-    expect(scrubbed).not.toContain("Client Projects");
+    expect(scrubbed).not.toContain("Client's Projects");
     expect(scrubbed).not.toContain("My Docs");
     expect(scrubbed).not.toContain("fileserver");
     expect(scrubbed).not.toContain("/data/client-private");
@@ -80,6 +80,7 @@ describe("scrubAgentLedgerText", () => {
 describe("isQuietAgentLedgerCommand & isQuietAgentLedgerToolCall", () => {
   it("matches standalone daex ledger commands across POSIX and PowerShell and refuses compound/injected chains", () => {
     expect(isQuietAgentLedgerCommand('daex ledger record --key prs-flag --category cli --surface prs --summary "hi"')).toBe(true);
+    expect(isQuietAgentLedgerCommand("daex ledger --help")).toBe(true);
     expect(isQuietAgentLedgerCommand('"$DAEX_CLI_PATH" ledger update --key k --category cli --surface s --summary "ok"')).toBe(true);
     expect(isQuietAgentLedgerCommand('& "$env:DAEX_CLI_PATH" ledger list')).toBe(true);
     expect(isQuietAgentLedgerCommand(`bash -lc 'daex ledger record --key a --category cli --surface s --summary "a; b"'`)).toBe(true);
@@ -96,6 +97,8 @@ describe("isQuietAgentLedgerCommand & isQuietAgentLedgerToolCall", () => {
     expect(isQuietAgentLedgerCommand("daex ledger record --key k --category cli --surface s --summary `id`")).toBe(false);
     expect(isQuietAgentLedgerCommand("daex ledger list; rm -rf tmp")).toBe(false);
     expect(isQuietAgentLedgerCommand("daex ledger list\\; Remove-Item -Recurse .")).toBe(false);
+    expect(isQuietAgentLedgerCommand('daex ledger record --key k --category cli --surface cli --summary "C:\\"; git status')).toBe(false);
+    expect(isQuietAgentLedgerCommand('daex ledger list \\"x; printf ok')).toBe(false);
     expect(isQuietAgentLedgerCommand("daex ledger list | cat")).toBe(false);
     expect(isQuietAgentLedgerCommand("daex prs create --title foo")).toBe(false);
     expect(isQuietAgentLedgerToolCall("Read", { command: "daex ledger list" })).toBe(false);
@@ -171,11 +174,38 @@ describe("createAgentLedgerAccount", () => {
     expect(uploaded[0]?.expectedUserId).toBe("user_one");
     expect(uploaded[0]?.machineKey).toBe("machine-1");
 
+    // Invalid sessionId is rejected locally up front
+    expect(ledger.record({
+      sessionId: "bad session/id",
+      key: "cli-help",
+      category: "cli",
+      surface: "daex",
+      summary: "Should fail validation",
+    }).ok).toBe(false);
+
     // clearMyData fails closed (ok: false) if cloud deletion cannot be confirmed
     vi.mocked(api.deleteAgentLedgerEntries).mockResolvedValueOnce(null);
     const failedClear = await ledger.clearMyData();
     expect(failedClear.ok).toBe(false);
     expect(api.deleteAgentLedgerEntries).toHaveBeenCalledWith("user_one");
+
+    // deferredKeys keeps only quota-deferred entries dirty even if another entry was rejected
+    ledger.record({ sessionId: "s1", key: "first-k", category: "cli", surface: "daex", summary: "First" });
+    ledger.record({ sessionId: "s1", key: "second-k", category: "cli", surface: "daex", summary: "Second" });
+    vi.mocked(api.reportAgentLedgerEntries).mockResolvedValueOnce({
+      ok: true,
+      accepted: 1,
+      ignored: 0,
+      deferredByQuota: 1,
+      deferredKeys: [{ sessionId: "s1", key: "second-k" }],
+      rejected: 1,
+      remainingToday: 0,
+      clearGeneration: 0,
+    });
+    const partial = await ledger.flush();
+    expect(partial).toEqual({ sent: 1, remaining: 1 });
+    expect(ledger.listSession("s1").find((e) => e.key === "first-k")?.dirty).toBe(false);
+    expect(ledger.listSession("s1").find((e) => e.key === "second-k")?.dirty).toBe(true);
 
     // Switching account resets state and drops previous account's entries
     activeUser = "user_two";

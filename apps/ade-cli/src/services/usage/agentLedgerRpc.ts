@@ -133,6 +133,10 @@ export async function handleAgentLedgerRpc(deps: AgentLedgerRpcDeps): Promise<un
       throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Invalid ledger --severity.");
     }
 
+    // Capture the active account before awaiting project/session lookup so an
+    // account switch mid-RPC can never attribute this entry to the new account.
+    const expectedUserId = ledger.currentAccountUserId();
+
     // Best-effort metadata & local scrub context enrichment (never boots a cold project).
     const callerRoot = typeof params.projectRoot === "string" ? params.projectRoot.trim() : "";
     const callerProject = callerRoot ? deps.findProjectByRootPath(callerRoot) : null;
@@ -178,6 +182,7 @@ export async function handleAgentLedgerRpc(deps: AgentLedgerRpcDeps): Promise<un
     }
 
     const recorded = ledger.record({
+      expectedUserId,
       sessionId: resolvedSessionId,
       key,
       category,
