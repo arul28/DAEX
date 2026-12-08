@@ -69,7 +69,7 @@ import {
 } from "./contract";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, githubOriginOf, json, readJson, shortString } from "./http";
 export { githubOriginOf };
-import { projectKeysOf } from "./repositoryAddresses";
+import { cloneOriginOf, projectKeysOf } from "./repositoryAddresses";
 import { WAKE_PORT, cloudSizeFor, cloudSizeForTier, isMeteredStatus, type CloudSize } from "./plans";
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
 import { requestNetwork } from "./sponsoredConsent";
@@ -960,11 +960,21 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
   if (project?.accountProjectId != null) {
     const origin = await accountProjectOrigin(env, userId, project.accountProjectId);
     if (!origin) return badRequest("That project isn't one of your GitHub projects.");
-    if (project.origin != null && githubOriginOf(project.origin) !== origin) return badRequest("The project and its origin don't match.");
+    if (project.origin != null) {
+      const askedOrigin = githubOriginOf(project.origin);
+      const known = await projectKeysOf(env.DB, userId, origin);
+      if (!askedOrigin || !known.includes(askedOrigin)) return badRequest("The project and its origin don't match.");
+    }
     body.project = { origin };
   }
   const parsed = parseLaunchRequest(body);
   if (typeof parsed === "string") return badRequest(parsed);
+  // A renamed repository's old remote URL (e.g. another machine's tab binding) still clones, loads
+  // templates for, and hits warm snapshots under its current canonical GitHub address.
+  const canonicalOrigin = await cloneOriginOf(env.DB, userId, parsed.project.origin);
+  if (canonicalOrigin && canonicalOrigin !== parsed.project.origin) {
+    parsed.project = { origin: canonicalOrigin };
+  }
   // A person's chat on an ADE Free Model: the launch says they watch it until the chat reports itself (`freeModels.ts`).
   if (parsed.chat && isAdeFreeModelId(parsed.chat.modelId) && (!parsed.madeBy || parsed.madeBy.kind === "person")) {
     await noteFreeModelLaunch(env, userId, request, parsed.launchId, deps.now).catch((error: unknown) => {
@@ -1617,8 +1627,11 @@ async function handleBotStart(env: CloudEnv, userId: string, body: Record<string
   const bot = body.bot && typeof body.bot === "object" ? body.bot as Record<string, unknown> : null;
   const botId = typeof bot?.botId === "string" ? bot.botId : "";
   if (!isBotId(botId)) return badRequest(`A ${BRAND.BOT_NOUN}'s computer needs its id.`);
-  const projectOrigin = botProjectOriginOf(bot?.projectOrigin);
-  if (projectOrigin === undefined) return badRequest("That project isn't a repository DAEX can read.");
+  const rawProjectOrigin = botProjectOriginOf(bot?.projectOrigin);
+  if (rawProjectOrigin === undefined) return badRequest("That project isn't a repository DAEX can read.");
+  const projectOrigin = rawProjectOrigin
+    ? (await cloneOriginOf(env.DB, userId, rawProjectOrigin)) ?? rawProjectOrigin
+    : null;
   if (bot?.name != null && !shortString(bot.name, 60)) return badRequest("That name isn't valid.");
   const name = shortString(bot?.name, 60) ?? BRAND.BOT_NOUN;
   const size = body.sizeId == null ? cloudSizeForTier("small") : cloudSizeForTier(body.sizeId);

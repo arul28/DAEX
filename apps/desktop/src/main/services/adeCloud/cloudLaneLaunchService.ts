@@ -1,4 +1,4 @@
-import { sameRepositoryHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { currentRepositoryAddressHere, sameRepositoryHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import { randomUUID } from "node:crypto";
 import {
   CHAT_LAUNCH_CLOUD_STAGE_IDS,
@@ -928,15 +928,21 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
       throw new Error(CANT_CARRY_FILES);
     }
     // The refusal above already asked for both; this narrows them.
-    const project = githubClone(input.originUrl);
+    // A renamed repository's old remote URL (e.g. a remote tab bound to another machine's checkout)
+    // still launches under the repository's current canonical GitHub address so templates & snapshots stay unified.
+    const rawProject = githubClone(input.originUrl);
+    const currentAddress = rawProject ? currentRepositoryAddressHere(rawProject.identity) : null;
+    const project = (currentAddress && currentAddress !== rawProject?.identity
+      ? githubClone(`https://${currentAddress}.git`)
+      : null) ?? rawProject;
     const cloud = args.cloud;
     if (!project || !cloud) throw new Error(`${BRAND.CLOUD_NAME} can't start this launch.`);
     // C4: a private repository needs a GitHub sign-in that follows the
     // account, checked before any computer is made (and hours spent).
     // No answer from GitHub goes on, and the card says what may happen.
     let gitWarning: string | null = null;
-    if (deps.gitPreflight && input.originUrl) {
-      const git = await deps.gitPreflight(input.originUrl);
+    if (deps.gitPreflight && project.cloneUrl) {
+      const git = await deps.gitPreflight(project.cloneUrl);
       if (!git.ok) {
         logger.info("cloud_lane_launch.git_refused", { launchId, reason: git.reason });
         throw new AdeExpectedError(git.message, "user");
@@ -1036,7 +1042,9 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
   const list = (filter: { originUrl?: string | null } = {}): ChatLaunchSnapshot[] => {
     const identity = filter.originUrl ? normalizeGitRemoteIdentity(filter.originUrl) : null;
     return [...records.values()]
-      .filter((record) => !identity || sameRepositoryHere(record.project.identity, identity))
+      .filter((record) => !identity
+        || sameRepositoryHere(record.project.identity, identity)
+        || (record.originalProjectIdentity ? sameRepositoryHere(record.originalProjectIdentity, identity) : false))
       .map(served)
       .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
   };
