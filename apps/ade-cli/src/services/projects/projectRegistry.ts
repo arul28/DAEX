@@ -395,6 +395,8 @@ export class ProjectRegistry {
   private readCache: { identity: string; at: number; raw: string | null; file: ProjectRegistryFile } | null = null;
   /** Memoized per-project database `(dev, ino)` so repeated touches avoid sync reads/writes (`ADE-BRAIN-B2`). */
   private readonly databaseIdentityCache = new Map<ProjectId, ProjectDatabaseIdentity>();
+  /** Monotonic per-project counter bumped in `forgetDatabaseIdentity` so background writes cannot resurrect deleted identity files. */
+  private readonly databaseIdentityGeneration = new Map<ProjectId, number>();
   /** Projects whose folder `list()` must not read (refused as too slow to open). */
   private folderReadSkip: (projectId: ProjectId, rootPath: string) => boolean = () => false;
 
@@ -757,12 +759,15 @@ export class ProjectRegistry {
 
   /** Async counterpart to {@link recordDatabaseIfPresent} off the event loop (`ADE-BRAIN-B2`). */
   private async recordDatabaseIfPresentAsync(projectId: ProjectId, rootPath: string): Promise<void> {
+    const genAtStart = this.databaseIdentityGeneration.get(projectId) ?? 0;
+    const isStale = (): boolean => (this.databaseIdentityGeneration.get(projectId) ?? 0) !== genAtStart;
     let stat: fs.BigIntStats;
     try {
       stat = await fs.promises.stat(path.join(resolveProjectAdeDir(rootPath), "ade.db"), { bigint: true });
     } catch {
       return;
     }
+    if (isStale()) return;
     const identity: ProjectDatabaseIdentity = { dev: stat.dev.toString(), ino: stat.ino.toString() };
     const identityPath = this.databaseIdentityPath(projectId);
     const cached = this.databaseIdentityCache.get(projectId);
@@ -775,14 +780,19 @@ export class ProjectRegistry {
         this.databaseIdentityCache.delete(projectId);
       }
     }
+    if (isStale()) return;
     const known = await this.readDatabaseIdentityAsync(projectId);
+    if (isStale()) return;
     if (known?.dev === identity.dev && known.ino === identity.ino) {
       this.databaseIdentityCache.set(projectId, identity);
       return;
     }
     await fs.promises.mkdir(path.dirname(identityPath), { recursive: true });
+    if (isStale()) return;
     await fs.promises.writeFile(identityPath, JSON.stringify(identity));
-    this.databaseIdentityCache.set(projectId, identity);
+    if (!isStale()) {
+      this.databaseIdentityCache.set(projectId, identity);
+    }
   }
 
   /** The device and inode of the database this machine last opened for the project. */
@@ -798,11 +808,11 @@ export class ProjectRegistry {
   }
 
   private async readDatabaseIdentityAsync(projectId: ProjectId): Promise<ProjectDatabaseIdentity | null> {
+    const genAtStart = this.databaseIdentityGeneration.get(projectId) ?? 0;
     try {
-      return this.parseAndCacheDatabaseIdentity(
-        projectId,
-        await fs.promises.readFile(this.databaseIdentityPath(projectId), "utf8"),
-      );
+      const raw = await fs.promises.readFile(this.databaseIdentityPath(projectId), "utf8");
+      if ((this.databaseIdentityGeneration.get(projectId) ?? 0) !== genAtStart) return null;
+      return this.parseAndCacheDatabaseIdentity(projectId, raw);
     } catch {
       return null;
     }
@@ -813,6 +823,7 @@ export class ProjectRegistry {
    * Only for an explicit "start fresh" or removing the project from ADE.
    */
   forgetDatabaseIdentity(projectId: ProjectId): void {
+    this.databaseIdentityGeneration.set(projectId, (this.databaseIdentityGeneration.get(projectId) ?? 0) + 1);
     this.databaseIdentityCache.delete(projectId);
     fs.rmSync(this.databaseIdentityPath(projectId), { force: true });
   }

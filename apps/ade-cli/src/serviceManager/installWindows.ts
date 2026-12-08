@@ -162,10 +162,17 @@ function resolvedServiceName(
 }
 
 let cachedWindowsUserSid: string | undefined;
+let cachedWindowsUserSidFailedUntil = 0;
 let inFlightWindowsUserSid: Promise<string | null> | null = null;
 
 const WINDOWS_SID_LOOKUP_ASYNC_TIMEOUT_MS = 15_000;
 const WINDOWS_SID_LOOKUP_SYNC_TIMEOUT_MS = 5_000;
+/**
+ * Short cooldown after a failed SID lookup so a transient cold-boot/Defender
+ * timeout does not immediately trigger a blocking synchronous PowerShell spawn
+ * on the very next call, while still remaining retryable for long-lived brains.
+ */
+const WINDOWS_SID_NEGATIVE_CACHE_TTL_MS = 60_000;
 const WINDOWS_SID_POWERSHELL_ARGS = [
   "-NoProfile",
   "-NonInteractive",
@@ -221,6 +228,7 @@ export async function resolveWindowsUserSidAsync(
   if (platform !== "win32") return null;
   const useDefaultCache = runAsync === defaultExecWindowsSidAsync && platform === process.platform;
   if (useDefaultCache && cachedWindowsUserSid !== undefined) return cachedWindowsUserSid;
+  if (useDefaultCache && Date.now() < cachedWindowsUserSidFailedUntil) return null;
   if (useDefaultCache && inFlightWindowsUserSid) return await inFlightWindowsUserSid;
 
   const lookup = (async (): Promise<string | null> => {
@@ -235,10 +243,14 @@ export async function resolveWindowsUserSidAsync(
     } catch {
       sid = null;
     }
-    // Only permanently memoize a resolved SID; transient cold-boot/Defender
-    // timeouts must remain retryable instead of pinning a null fallback for the
-    // lifetime of the process.
-    if (useDefaultCache && sid !== null) cachedWindowsUserSid = sid;
+    if (useDefaultCache) {
+      if (sid !== null) {
+        cachedWindowsUserSid = sid;
+        cachedWindowsUserSidFailedUntil = 0;
+      } else if (cachedWindowsUserSid === undefined) {
+        cachedWindowsUserSidFailedUntil = Date.now() + WINDOWS_SID_NEGATIVE_CACHE_TTL_MS;
+      }
+    }
     return sid;
   })();
 
@@ -273,6 +285,7 @@ export function resolveWindowsUserSid(run: ServiceManagerSpawnSync = spawnSync):
   if (process.platform !== "win32") return null;
   const useDefaultCache = run === spawnSync;
   if (useDefaultCache && cachedWindowsUserSid !== undefined) return cachedWindowsUserSid;
+  if (useDefaultCache && Date.now() < cachedWindowsUserSidFailedUntil) return null;
   let sid: string | null = null;
   try {
     const result = run(
@@ -286,19 +299,29 @@ export function resolveWindowsUserSid(run: ServiceManagerSpawnSync = spawnSync):
     // failed outright, is a fallback case, not a failure of the install.
     sid = null;
   }
-  if (useDefaultCache && sid !== null) cachedWindowsUserSid = sid;
+  if (useDefaultCache) {
+    if (sid !== null) {
+      cachedWindowsUserSid = sid;
+      cachedWindowsUserSidFailedUntil = 0;
+    } else if (cachedWindowsUserSid === undefined) {
+      cachedWindowsUserSidFailedUntil = Date.now() + WINDOWS_SID_NEGATIVE_CACHE_TTL_MS;
+    }
+  }
   return sid;
 }
 
 export async function resolveWindowsTaskUserAsync(env: NodeJS.ProcessEnv = process.env): Promise<string> {
-  await resolveWindowsUserSidAsync();
-  return resolveWindowsTaskUser(env);
+  const sid = await resolveWindowsUserSidAsync();
+  return resolveWindowsTaskUser(env, sid);
 }
 
-export function resolveWindowsTaskUser(env: NodeJS.ProcessEnv = process.env): string {
+export function resolveWindowsTaskUser(
+  env: NodeJS.ProcessEnv = process.env,
+  resolvedSid?: string | null,
+): string {
   // Stable, session-independent identity for the Run value name and the
   // cross-session supervisor mutex.
-  const sid = resolveWindowsUserSid();
+  const sid = resolvedSid !== undefined ? resolvedSid : resolveWindowsUserSid();
   if (sid) return sid;
   // Fallback when the SID cannot be read. Deliberately NOT `USERDOMAIN`: that
   // is exactly the value that made an SSH install and a desktop install

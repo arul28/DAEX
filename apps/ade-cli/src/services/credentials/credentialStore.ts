@@ -989,7 +989,6 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
       const values = this.readAll({ forWrite: true });
       values[normalized] = nextValue;
       this.writeAll(values, { machineKey, retryOnWindows: false });
-      this.rememberSettledRead(values);
     }));
   }
 
@@ -1002,7 +1001,6 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
       if (!(normalized in values)) return;
       delete values[normalized];
       this.writeAll(values, { machineKey, retryOnWindows: false });
-      this.rememberSettledRead(values);
     }));
   }
 
@@ -1794,7 +1792,6 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
         );
         if (!attempt.ok || attempt.sealedBinding === "machine") return;
         this.writeAll(attempt.values, { machineKey, retryOnWindows: false });
-        this.rememberSettledRead(attempt.values);
       }, { timeoutMs: REBIND_LOCK_TIMEOUT_MS }));
     } catch {
       // A peer holds the lock, or the rebind failed: the ciphertext still reads

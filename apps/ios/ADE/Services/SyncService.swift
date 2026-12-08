@@ -8208,6 +8208,7 @@ final class SyncService: ObservableObject {
         ? launchKeychain.readDeviceId()
         : nil
 
+      let keychainGenBeforeSecretRead = launchKeychain.cacheGeneration
       var warmedSecret: String?
       var warmedSecretReadFailed = false
       var needsLegacyMigration = false
@@ -8241,6 +8242,7 @@ final class SyncService: ObservableObject {
       await MainActor.run { [weak self] in
         guard let self else { return }
         self.launchCredentialWarmupPending = false
+        let secretReadStillCurrent = self.keychain.cacheGeneration == keychainGenBeforeSecretRead
 
         if let storedDeviceId {
           let previousDeviceId = self.deviceId
@@ -8272,8 +8274,10 @@ final class SyncService: ObservableObject {
         }
 
         guard let profile = launchProfile,
+              secretReadStillCurrent,
               self.pairingSignOutGeneration == signOutGenerationAtStart,
               (self.activeHostProfile ?? self.loadProfile(migrateToken: false)) == profile else {
+          self.objectWillChange.send()
           return
         }
         if needsLegacyMigration {
@@ -28366,7 +28370,7 @@ final class SyncService: ObservableObject {
     }
     cachedPairedHostCredentialState = (
       profile: profile,
-      keychainGeneration: currentGen,
+      keychainGeneration: keychain.cacheGeneration,
       state: state
     )
     return state
