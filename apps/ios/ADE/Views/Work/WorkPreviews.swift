@@ -3845,6 +3845,8 @@ enum WorkRestartResumePreviewData {
       (12, #"{"type":"scheduled_work_update","id":"wake-ci","kind":"wakeup","status":"fired","reason":"Check CI","prompt":"Check whether CI passed.","firedAt":"\#(at(12))","turnId":"t-3"}"#),
       (12, #"{"type":"user_message","text":"Check whether CI passed.","metadata":{"scheduledWake":{"scheduleId":"wake-ci","kind":"wakeup","firedAt":"\#(at(12))","reason":"Check CI"}},"turnId":"t-3"}"#),
       (11, #"{"type":"text","text":"CI passed on all shards.","turnId":"t-3","itemId":"a-3"}"#),
+      // An older brain's "Still waiting on you": both paths skip it.
+      (11, #"{"type":"turn_health","provider":"claude","turnId":"t-3","state":"stalled","reason":"waiting_on_input","message":"Still waiting on you. Claude is paused until you answer the open card.","turnStartedAt":"\#(at(12))","lastProgressAt":"\#(at(12))","detectedAt":"\#(at(11))","recoveryCount":0,"supportedActions":[],"automaticRecoveryAttempted":false,"pendingItemId":"q-1"}"#),
       (11, #"{"type":"done","turnId":"t-3","status":"completed"}"#),
     ]
     return events.enumerated().map { index, entry in

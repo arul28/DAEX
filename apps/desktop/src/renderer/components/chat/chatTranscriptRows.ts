@@ -2839,6 +2839,21 @@ function removeTurnHealthCardRow(
   else rows.splice(index, 1);
 }
 
+/**
+ * An open card (a question or an approval) means the agent is not stuck: a
+ * quiet card of the same turn that nobody acted on goes, so its Restart
+ * cannot end a turn that only waits on the person.
+ */
+function dropUnansweredQuietCard(
+  rows: ChatTranscriptRenderEnvelope[],
+  context: CollapseTranscriptContext | undefined,
+  turnId: string,
+): void {
+  const index = findTurnHealthCardIndex(rows, context, `health:${turnId}`, (card) =>
+    card.turnId === turnId && card.health.type === "turn_health" && (!card.recovery || card.recovery.state === "failed"));
+  if (index != null) removeTurnHealthCardRow(rows, context, index);
+}
+
 function removeCollapsedTranscriptRow(
   rows: ChatTranscriptRenderEnvelope[],
   context: CollapseTranscriptContext,
@@ -3548,6 +3563,7 @@ export function appendCollapsedChatTranscriptEvent(
   // those stopped being written): a bare "Accepted" card per tool call, with
   // the tool's own row already beside it (ADE-303).
   if (event.type === "approval_request" && readRecord(event.detail)?.autoApproved === true) return;
+  if (event.type === "approval_request" && event.turnId?.trim()) dropUnansweredQuietCard(rows, context, event.turnId.trim());
 
   if (event.type === "user_message") {
     const steerId = event.steerId?.trim();
@@ -3807,7 +3823,10 @@ export function appendCollapsedChatTranscriptEvent(
     // An older brain's "Still waiting on you" (an open card, nothing to
     // recover): the open card already says it waits and the chat row says
     // Needs you, so it is not drawn again.
-    if (event.reason === "waiting_on_input" && event.supportedActions.length === 0) return;
+    if (event.reason === "waiting_on_input" && event.supportedActions.length === 0) {
+      dropUnansweredQuietCard(rows, context, event.turnId.trim());
+      return;
+    }
     const turnKey = event.turnId.trim();
     const lookup = `health:${turnKey}`;
     // A card not yet acted on (or whose action failed) takes the newer

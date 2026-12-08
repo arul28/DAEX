@@ -3898,6 +3898,12 @@ func buildWorkEventCards(
   // its receipt; a card the turn raised after that (Keep waiting, then quiet
   // again) is a new one and stays.
   var lastRecoveredIndexByTurn: [String: Int] = [:]
+  // An open card (a question or an approval) after a quiet card of its turn:
+  // the agent is not stuck, so a quiet card nobody acted on goes and its
+  // Restart cannot end a turn that only waits on the person (desktop
+  // `dropUnansweredQuietCard`). An action under way or done keeps it.
+  var lastOpenCardIndexByTurn: [String: Int] = [:]
+  var lastActedRecoveryIndexByTurn: [String: Int] = [:]
   // The chat's one live Resume offer (`turn_resumable`): a newer offer
   // replaces it, a withdrawal ends it.
   var liveResumableTurnId: String? = nil
@@ -3914,6 +3920,17 @@ func buildWorkEventCards(
        receipt.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "recovered",
        let turnId = normalizedWorkTurnId(turnId) {
       lastRecoveredIndexByTurn[turnId] = index
+    }
+    if case .codexTurnRecovery(_, let receipt, let turnId) = envelope.event,
+       receipt.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "failed",
+       let turnId = normalizedWorkTurnId(turnId) {
+      lastActedRecoveryIndexByTurn[turnId] = index
+    }
+    switch envelope.event {
+    case .approvalRequest(_, _, _, let turnId), .structuredQuestion(_, _, _, let turnId):
+      if let turnId = normalizedWorkTurnId(turnId) { lastOpenCardIndexByTurn[turnId] = index }
+    default:
+      break
     }
     if case .codexTurnStalled(_, let recoveryOptions, let turnId, _, let context) = envelope.event,
        context.resumableReason != nil,
@@ -3990,6 +4007,9 @@ func buildWorkEventCards(
     if case .codexTurnStalled(_, _, let turnId, _, let context) = envelope.event,
        let turnId = normalizedWorkTurnId(turnId) {
       if let recoveredAt = lastRecoveredIndexByTurn[turnId], recoveredAt > envelopeIndex { continue }
+      if context.resumableReason == nil,
+         let openAt = lastOpenCardIndexByTurn[turnId], openAt > envelopeIndex,
+         (lastActedRecoveryIndexByTurn[turnId] ?? -1) < envelopeIndex { continue }
       if context.resumableReason != nil, turnId != liveResumableTurnId,
          resumeProgressByTurn[turnId] != "recovering", resumeProgressByTurn[turnId] != "failed" { continue }
     }
