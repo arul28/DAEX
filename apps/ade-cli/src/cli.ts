@@ -32177,6 +32177,28 @@ function reportBrainCredentialStoreHealth(secretsDir: string, logger: Logger): v
   }
 }
 
+/** Remove `dev-account-stores/<pid>` folders whose process is gone. */
+function removeDeadDevAccountStores(root: string): void {
+  let names: string[];
+  try {
+    names = fs.readdirSync(root);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const pid = Number(name);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+    try {
+      process.kill(pid, 0);
+      continue;
+    } catch (error) {
+      // EPERM: alive, but another user's.
+      if ((error as NodeJS.ErrnoException).code === "EPERM") continue;
+    }
+    fs.rmSync(path.join(root, name), { recursive: true, force: true });
+  }
+}
+
 async function runServe(
   rest: string[],
   options: GlobalOptions,
@@ -32728,6 +32750,14 @@ async function runServe(
   ]);
   let projectRecordAccountStores: ReturnType<typeof getMachineAccountStores> | null = null;
   const machineAccountStoresForRecords = () => (projectRecordAccountStores ??= getMachineAccountStores(headlessProjectLogger));
+  // A dev brain with sync off opens the account stores only with
+  // `ADE_DEV_ACCOUNT_STORES=1`, in its own folder (as its project runtimes do).
+  const devAccountStoresDir = !syncEnabled && process.env.ADE_DEV_ACCOUNT_STORES === "1"
+    ? path.join(layout.adeDir, "dev-account-stores", String(process.pid))
+    : null;
+  // Each folder holds a copy of the vault and goes when its brain stops, but a
+  // killed brain never runs that teardown: clear the copies of dead brains.
+  if (devAccountStoresDir) removeDeadDevAccountStores(path.dirname(devAccountStoresDir));
   const projectRecords = createMachineProjectRecords({
     accountStore: () => (syncEnabled ? machineAccountStoresForRecords().settings : null),
     isSignedIn: () => machineAccountStoresForRecords().accountUserId() !== null,
@@ -34564,11 +34594,6 @@ async function runServe(
       import("./services/sync/machineIdFile"),
       import("./services/projects/machineLayout"),
     ]);
-    // A dev brain with sync off opens the account stores only with
-    // `ADE_DEV_ACCOUNT_STORES=1`, in its own folder (as its project runtimes do).
-    const devAccountStoresDir = !syncEnabled && process.env.ADE_DEV_ACCOUNT_STORES === "1"
-      ? path.join(layout.adeDir, "dev-account-stores", String(process.pid))
-      : null;
     let devAccountStores: ReturnType<typeof getMachineAccountStores> | null = null;
     const accountStores = () => (syncEnabled
       ? machineAccountStoresForRecords()
@@ -35406,7 +35431,13 @@ async function runServe(
   const getMachineAccountRuntime = (): Promise<AccountDomainRuntime> => {
     machineAccountRuntime ??= (async () => {
       const { getMachineAccountStores } = await import("./services/account/machineAccountStores");
-      const stores = syncEnabled ? getMachineAccountStores(headlessProjectLogger) : null;
+      // A dev brain's ADE_DEV_ACCOUNT_STORES folder answers too, so the
+      // built-in browser's sign-in (Passwords) works in a dev app.
+      const stores = syncEnabled
+        ? getMachineAccountStores(headlessProjectLogger)
+        : devAccountStoresDir
+          ? getMachineAccountStores(headlessProjectLogger, { adeDir: devAccountStoresDir })
+          : null;
       const vault = stores?.vault ?? null;
       if (vault) {
         // With no project open, no project runtime keeps the vault in step
@@ -36224,11 +36255,15 @@ async function runServe(
       keepAwakeService,
       machineAccountDomains,
       // The machine route's account stores, as a project runtime of this
-      // brain has them: only with sync on. Passwords keeps in step with the
-      // account while it is lent, as `accountVault.call`'s copy does.
-      machineScopeAccountStores: syncEnabled
+      // brain has them: with sync on, or a dev brain's ADE_DEV_ACCOUNT_STORES
+      // folder (the built-in browser's sign-in asks Passwords here). Passwords
+      // keeps in step with the account while it is lent, as
+      // `accountVault.call`'s copy does.
+      machineScopeAccountStores: syncEnabled || devAccountStoresDir
         ? () => {
-            const stores = machineAccountStoresForRecords();
+            const stores = devAccountStoresDir
+              ? getMachineAccountStores(headlessProjectLogger, { adeDir: devAccountStoresDir })
+              : machineAccountStoresForRecords();
             stores.passwords.startPeriodicSync();
             return { settings: stores.settings, passwords: stores.passwords };
           }
@@ -36602,7 +36637,7 @@ async function runServe(
     await scouts?.botsScope.dispose().catch(() => undefined);
     scouts?.registry.dispose();
     // The dev stores' folder holds a copy of the vault: it goes with the brain.
-    if (scouts?.devAccountStoresDir) fs.rmSync(scouts.devAccountStoresDir, { recursive: true, force: true });
+    if (devAccountStoresDir) fs.rmSync(devAccountStoresDir, { recursive: true, force: true });
     try {
       // Scope disposal ends chat sessions, but the shared Cursor one-shot
       // workers belong to no session, so release them here.

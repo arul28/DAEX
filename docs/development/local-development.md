@@ -128,7 +128,9 @@ Rules (`AGENTS.md` and the context skill link here):
 - **Testing something saved to the account.** With sync off, a dev brain has no
   account stores. Start the app with `ADE_DEV_ACCOUNT_STORES=1` to open your
   real account's settings and vault in a folder of the dev brain's own
-  (`~/.ade/dev-account-stores/<pid>`, deleted when it stops). Sync stays off.
+  (`~/.ade/dev-account-stores/<pid>`, deleted when it stops; a killed brain's
+  folder goes when the next one starts). Sync stays off. Passwords works too,
+  so the built-in browser's sign-in card can be tested.
   The report's `account` line says which mode you are in. What you save reaches
   all your machines, so remove test entries when you finish.
 - **`--no-sync` protects the sync lease only.** A dev brain still opens the same
