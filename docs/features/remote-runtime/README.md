@@ -431,9 +431,10 @@ and Windows Server are not.
 
 A headless machine is reachable as an SSH target, or published to the account
 with `daex connect` (`--headless` over SSH); no project is needed. It updates with
-`daex update`, on the machine or as `daex update --machine <name>` from another
-computer: the same `machine.updateAndRestart` as the phone's button, with
-`updateOnly` so nothing newer restarts nothing. `daex brain update --text` is the
+`daex update` on the machine: the same `machine.updateAndRestart` as the
+phone's button, with `updateOnly` so nothing newer restarts nothing. `daex
+update --machine` is refused, because the agent bridge cannot run a `cto`
+method on another machine. `daex brain update --text` is the
 fallback with no brain (staged under `$ADE_HOME/runtime/updates/`, verified,
 promoted, service restarted).
 

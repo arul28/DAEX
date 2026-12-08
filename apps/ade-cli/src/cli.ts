@@ -1916,7 +1916,7 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
     $ daex settings find <words>                    Where a ${BRAND.NAME} setting or page is, as a link the chat shows as a chip
-    $ daex update [--machine <name>]                Update ${BRAND.NAME} on this machine (or another one) and restart its brain
+    $ daex update                                   Update ${BRAND.NAME} on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
     $ daex actions list | describe | run | status | wait  Escape hatch for every ${BRAND.NAME} service action
     $ daex cursor cloud agents | runs | artifacts | repos | models | me
@@ -5890,16 +5890,19 @@ ${CURSOR_CLOUD_HELP.cloud}`,
   update: `${ADE_BANNER}
   Update
 
-  Update ${BRAND.NAME} on this machine, or on another machine of your account.
-  It is the "Update & restart" the phone and the desktop offer: an open
-  ${BRAND.NAME} app installs its own update; a machine with no app (a server, a
-  CLI-only install) updates its runtime. The brain then restarts, and the
-  chats it was running continue after the restart. With nothing newer on the
-  machine's track (Stable or Beta), nothing installs and nothing restarts.
+  Update ${BRAND.NAME} on this machine. It is the "Update & restart" the phone
+  and the desktop offer: an open ${BRAND.NAME} app installs its own update; a
+  machine with no app (a server, a CLI-only install) updates its runtime. The
+  brain then restarts, and the chats it was running continue after the
+  restart. With nothing newer on the machine's track (Stable or Beta), nothing
+  installs and nothing restarts.
 
     $ daex update                                   Update this machine
-    $ daex update --machine <name>                  Update another machine of your account
     $ daex update --version v1.2.140                Install that release (on the machine's own track)
+    $ daex update status | check                    This machine's last update, or whether the release is there
+
+  To update another machine, run \`daex update\` on it, or press Update &
+  restart for it in the ${BRAND.NAME} app or on the phone.
 
   If the brain on this machine does not start, run \`daex brain update\`: it
   updates the runtime without the brain. Agents: update a machine only when the
@@ -25954,8 +25957,7 @@ function buildLinearPlan(args: string[]): CliPlan {
 }
 
 /**
- * `daex update`: update DAEX on this machine, or on `--machine <name>`. It is
- * the "Update & restart" the phone and the desktop offer
+ * `daex update`: update DAEX on this machine. It is the "Update & restart" the phone and the desktop offer
  * (`machine.updateAndRestart`): the open app installs its own update, a
  * machine with no app updates its standalone runtime, and the brain restarts.
  * `updateOnly` makes "nothing newer" a no-op instead of a restart.
@@ -26006,10 +26008,15 @@ function buildUpdatePlan(args: string[], options: Partial<Pick<GlobalOptions, "r
   // The verb, with the value of `--version v1.2.140` not read as one.
   const typed = firstPositional(args.filter((arg, index) =>
     arg !== "--version" && arg !== "--to" && args[index - 1] !== "--version" && args[index - 1] !== "--to"));
-  // Without --socket, `daex update` is this machine's update. The desktop
-  // app's updater (status, check, install, dismiss) answers only on its socket.
-  if (!options.requireSocket && (typed == null || typed === "now" || typed === "install" || typed === "apply")) {
-    return buildMachineUpdatePlan(args);
+  // `--machine` never reaches here: `update` is not machine-targetable
+  // (`cliMachineTargeting.ts`); updating another machine stays with the person.
+  if (!options.requireSocket) {
+    // Without --socket, `daex update` is this machine's update.
+    if (typed == null || typed === "now" || typed === "install" || typed === "apply") {
+      return buildMachineUpdatePlan(args);
+    }
+    // This machine's update state, with or without a brain.
+    if (typed === "status" || typed === "check") return { kind: "brain", rest: ["update", ...args] };
   }
   const sub = typed ?? "status";
   if (sub === "actions")
@@ -31812,6 +31819,8 @@ async function runBrainCommand(
       if (error instanceof BrainUpdateUsageError) {
         throw new CliUsageError(error.message);
       }
+      // A failed download or a track that is not settled reads as one line, not a stack.
+      if (error instanceof Error) throw new CliToolError(error.message, undefined);
       throw error;
     }
   }
