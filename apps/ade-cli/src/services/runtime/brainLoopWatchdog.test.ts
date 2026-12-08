@@ -21,7 +21,11 @@ import {
   trackBrainMemoryPressure,
   startBrainLoopWatchdog,
 } from "./brainLoopWatchdog";
-import { BRAIN_LOOP_FREEZE_LIMITS, brainLoopFreezeCause as brainLoopFreezeCauseSource } from "./brainLoopWatchdogWorker";
+import {
+  BRAIN_LOOP_FREEZE_LIMITS,
+  BRAIN_LOOP_POST_WAKE_GRACE_MS,
+  brainLoopFreezeCause as brainLoopFreezeCauseSource,
+} from "./brainLoopWatchdogWorker";
 
 /**
  * A function as the watchdog worker runs it: recompiled from its source text
@@ -568,6 +572,125 @@ describe("brainLoopWatchdog", () => {
       stop();
       expect(onRecovered).toHaveBeenCalledTimes(1);
       expect(onRecovered).toHaveBeenCalledWith(breadcrumb);
+    } finally {
+      fs.rmSync(runtimeDir, { recursive: true, force: true });
+    }
+  });
+
+  it("grants post-wake thaw grace after sleep, clears it on heartbeat, and kills once expired", () => {
+    const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-loop-watchdog-grace-"));
+    try {
+      const runHarness = () => {
+        let nowMs = 1_000_000;
+        let cpuMicros = 0;
+        let onMessage: ((message: unknown) => void) | null = null;
+        let onTick: (() => void) | null = null;
+        const kills: string[] = [];
+        const FakeDate = class extends Date {
+          constructor(...args: unknown[]) {
+            if (args.length === 0) super(nowMs);
+            else super(...(args as [number]));
+          }
+          static override now() {
+            return nowMs;
+          }
+        };
+        const fakeProcess = {
+          pid: process.pid,
+          platform: "linux",
+          hrtime: { bigint: () => BigInt(nowMs) * 1_000_000n },
+          resourceUsage: () => ({
+            majorPageFault: 0,
+            minorPageFault: 0,
+            userCPUTime: cpuMicros,
+            systemCPUTime: 0,
+          }),
+          kill: (_pid: number, signal: string) => { kills.push(signal); },
+        };
+        const fakeRequire = (specifier: string) => {
+          if (specifier === "node:fs") return { ...fs, writeSync: () => 0 };
+          if (specifier === "node:path") return path;
+          if (specifier === "node:worker_threads") {
+            return {
+              parentPort: {
+                on: (event: string, listener: (message: unknown) => void) => {
+                  if (event === "message") onMessage = listener;
+                },
+                postMessage: () => {},
+              },
+              workerData: {
+                runtimeDir,
+                breadcrumbFile: BRAIN_LOOP_WATCHDOG_BREADCRUMB_FILE,
+                heartbeatFile: "brain-heartbeat.json",
+                heartbeatRefreshMs: 15_000,
+                thresholdMs: 30_000,
+                checkIntervalMs: 1_000,
+                nearMissMs: 2_000,
+                reportEnabled: false,
+                reportPath: path.join(runtimeDir, BRAIN_LOOP_WATCHDOG_REPORT_FILE),
+                reportSignal: "SIGUSR2",
+                reportGraceMs: 0,
+                sampleEnabled: false,
+                samplePath: path.join(runtimeDir, "sample.txt"),
+                sampleSeconds: 1,
+                sampleTimeoutMs: 1_000,
+              },
+            };
+          }
+          throw new Error(`unexpected require: ${specifier}`);
+        };
+        const run = new Function(
+          "require", "process", "Date", "setInterval", "clearInterval", "setTimeout",
+          buildBrainLoopWatchdogWorkerSource(),
+        );
+        run(
+          fakeRequire,
+          fakeProcess,
+          FakeDate,
+          (fn: () => void) => { onTick = fn; return 1; },
+          () => {},
+          (fn: () => void) => { fn(); return 1; },
+        );
+        return {
+          advance: (ms: number, addedCpuMs = 0) => {
+            nowMs += ms;
+            cpuMicros += addedCpuMs * 1_000;
+            onTick?.();
+          },
+          heartbeat: (sentAtMonotonicMs?: number) => onMessage?.({
+            type: "heartbeat",
+            lastCommand: "account.machine_publish",
+            ...(typeof sentAtMonotonicMs === "number" ? { sentAtMonotonicMs } : { sentAtMonotonicMs: nowMs }),
+          }),
+          now: () => nowMs,
+          kills,
+        };
+      };
+
+      // Case 1: sleep arms grace, a queued pre-sleep heartbeat does not clear
+      // it, a stall inside grace waits without killing, and a fresh post-wake
+      // heartbeat clears grace so a subsequent self-freeze kills.
+      const recovered = runHarness();
+      const preSleepSentAt = recovered.now();
+      recovered.heartbeat(preSleepSentAt);
+      recovered.advance(60_000, 50_000); // VM sleeps 60s (pre-sleep CPU baseline reset)
+      recovered.heartbeat(preSleepSentAt); // stale heartbeat queued before suspend
+      for (let i = 0; i < 35; i += 1) recovered.advance(1_000, 1_000); // 35s post-wake stall
+      expect(recovered.kills).toEqual([]);
+      recovered.heartbeat(); // fresh post-wake beat -> grace cleared
+      for (let i = 0; i < 31; i += 1) recovered.advance(1_000, 1_000); // real self-freeze
+      expect(recovered.kills).toContain("SIGKILL");
+
+      // Case 2: stuck brain that never beats past the 90s grace window is killed.
+      const stuck = runHarness();
+      stuck.heartbeat();
+      stuck.advance(60_000); // VM sleeps 60s -> arms 90s grace
+      for (let i = 0; i < Math.floor(BRAIN_LOOP_POST_WAKE_GRACE_MS / 1_000) - 1; i += 1) {
+        stuck.advance(1_000, 1_000);
+      }
+      expect(stuck.kills).toEqual([]);
+      stuck.advance(2_000, 2_000); // past 90s grace with no heartbeat
+      expect(stuck.kills).toContain("SIGKILL");
     } finally {
       fs.rmSync(runtimeDir, { recursive: true, force: true });
     }

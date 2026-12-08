@@ -23,6 +23,7 @@ import {
 } from "./serviceHandover";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { resolveDefaultAdeHome } from "../../../desktop/src/shared/adeDirNames";
+import { canonicalizePosixPath, pathsEqual } from "../../../desktop/src/main/services/shared/pathCompare";
 
 /**
  * A brain whose supervisor is the machine's own entrypoint: ADE's cloud
@@ -140,17 +141,8 @@ function hasSupervisorMark(procRoot: string, pid: number): boolean {
   return readProcessEnvVar(procRoot, pid, ENTRYPOINT_SUPERVISOR_ENV) === "entrypoint";
 }
 
-function normalizePathForCompare(target: string): string {
-  const resolved = path.resolve(target);
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    return resolved;
-  }
-}
-
 function isSameAdeHomePath(a: string, b: string): boolean {
-  return normalizePathForCompare(a) === normalizePathForCompare(b);
+  return pathsEqual(canonicalizePosixPath(a), canonicalizePosixPath(b));
 }
 
 function resolveSupervisorAdeHome(args: {

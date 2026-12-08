@@ -30252,13 +30252,10 @@ async function useSkewedBrainOrNull(args: {
 }
 
 function isMachineDefaultRuntimeSocket(socketPath: string): boolean {
-  const defaultSocketPath = normalizeRuntimeSocketPath(resolveMachineAdeLayout().socketPath);
   const candidate = normalizeRuntimeSocketPath(socketPath);
-  if (isAdeRuntimeNamedPipePath(candidate) || isAdeRuntimeNamedPipePath(defaultSocketPath)) {
-    // Any name the machine brain answers on, older Windows names included.
-    return isMachineEndpointName(candidate, resolveMachineEndpointNames().runtime);
-  }
-  return candidate === defaultSocketPath;
+  // Matches both older Windows pipe spellings and symlinked POSIX homes
+  // (e.g. `~/.ade/sock/ade.sock` when `~/.ade -> .daex`).
+  return isMachineEndpointName(candidate, resolveMachineEndpointNames().runtime);
 }
 
 function prepareMachineRuntimeDaemonCommand(serviceCommand: AdeServiceCommand): {
@@ -30513,7 +30510,7 @@ export function shouldProbeBrainStartupState(args: {
 }): boolean {
   const env = args.env ?? process.env;
   if (env.ADE_DISABLE_RUNTIME_SERVICE_INSTALL === "1") return false;
-  return !args.socketOverride || args.socketPath === args.machineSocketPath;
+  return !args.socketOverride || isMachineEndpointName(args.socketPath, [args.machineSocketPath]);
 }
 
 export function shouldBlockManualMachineRuntimeSpawn(
@@ -46412,10 +46409,7 @@ function chatOwnerSocketWarning(value: unknown, connection: Pick<CliConnection, 
   if (owner.socketPath && cliSocketPath) {
     const ownerSocket = normalizeRuntimeSocketPath(owner.socketPath);
     const cliSocket = normalizeRuntimeSocketPath(cliSocketPath);
-    const same = process.platform === "win32"
-      ? ownerSocket.toLowerCase() === cliSocket.toLowerCase()
-      : ownerSocket === cliSocket;
-    if (same) return null;
+    if (isMachineEndpointName(ownerSocket, [cliSocket])) return null;
   }
   return [
     `${BRAND.NAME}: this chat runs under another ${BRAND.NAME} brain (pid ${owner.pid}${owner.socketPath ? `, socket ${owner.socketPath}` : ""}),`,

@@ -9,6 +9,7 @@ import {
 import { readValidJson, writeFileAtomic } from "../state/durableFile";
 import { BRAND } from "../../../shared/brand";
 import { resolveDefaultAdeHome, resolveProjectAdeDir } from "../../../shared/adeDirNames";
+import { sameSocketEndpoint } from "../shared/pathCompare";
 
 const MESSAGE_MAX_BYTES = 2 * 1024;
 const DETAIL_MAX_BYTES = 8 * 1024;
@@ -184,7 +185,7 @@ export function computeStartupBackoffMs(
   scope?: { socketPath: string; primarySocketPath: string },
 ): number {
   if (!report || report.count < 3) return 0;
-  if (scope && (report.socketPath ?? scope.primarySocketPath) !== scope.socketPath) return 0;
+  if (scope && !sameSocketEndpoint(report.socketPath ?? scope.primarySocketPath, scope.socketPath)) return 0;
   const nowMs = now instanceof Date ? now.getTime() : now;
   const firstAtMs = Date.parse(report.firstAt);
   if (!Number.isFinite(firstAtMs) || nowMs - firstAtMs < 0 || nowMs - firstAtMs > LAST_FAILURE_CRASH_LOOP_WINDOW_MS) {

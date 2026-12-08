@@ -6,10 +6,12 @@ import { describe, expect, it } from "vitest";
 import {
   isChannelRuntimePipeName,
   isMachineAdeHome,
+  isMachineEndpointName,
   isSyncCapableAdeHome,
   resolveMachineAdeLayout,
   resolveMachineEndpointNames,
 } from "./machineLayout";
+import { isSameServeSocketPath } from "../../serviceManager/common";
 
 describe("isChannelRuntimePipeName", () => {
   it.each([
@@ -251,4 +253,34 @@ describe("resolveMachineAdeLayout", () => {
     expect(stable.desktopBridgeSocketPath).toContain("ade-desktop-bridge-stable-");
     expect(alpha.desktopBridgeSocketPath).toContain("ade-desktop-bridge-alpha-");
   });
+
+  it.skipIf(process.platform === "win32")(
+    "matches a symlinked legacy .ade home socket to the migrated .daex machine endpoint",
+    () => {
+      // Migrated Linux cloud containers link ~/.ade -> .daex while the
+      // entrypoint still starts `ade serve --socket ~/.ade/sock/ade.sock`.
+      // Endpoint checks must agree both before and after the socket file exists
+      // so keep-awake, heartbeat, and entrypoint-supervisor guards stay active.
+      const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-symlink-sock-"));
+      try {
+        const daexHome = path.join(tempRoot, ".daex");
+        const adeLink = path.join(tempRoot, ".ade");
+        fs.mkdirSync(path.join(daexHome, "sock"), { recursive: true });
+        fs.symlinkSync(".daex", adeLink);
+        const daexSocket = path.join(daexHome, "sock", "ade.sock");
+        const legacySocket = path.join(adeLink, "sock", "ade.sock");
+        const otherSocket = path.join(daexHome, "sock", "other.sock");
+
+        expect(isMachineEndpointName(legacySocket, [daexSocket])).toBe(true);
+        expect(isSameServeSocketPath(legacySocket, daexSocket)).toBe(true);
+        expect(isMachineEndpointName(otherSocket, [daexSocket])).toBe(false);
+
+        fs.writeFileSync(daexSocket, "");
+        expect(isMachineEndpointName(legacySocket, [daexSocket])).toBe(true);
+        expect(isSameServeSocketPath(legacySocket, daexSocket)).toBe(true);
+      } finally {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+      }
+    },
+  );
 });

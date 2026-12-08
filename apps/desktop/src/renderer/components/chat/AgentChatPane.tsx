@@ -219,6 +219,7 @@ import {
   type ParallelComposerControlSlot,
 } from "./AgentChatComposer";
 import {
+  countCommentsForNextSend,
   countThreadCommentsReadyToSend,
   currentThreadComments,
   guestCommentsForNextSend,
@@ -466,6 +467,7 @@ import {
   parentUserMessageAt,
   resolveTurnActive,
   rowSaysTurnEnded,
+  transcriptHasUnfinishedTurn,
 } from "./chatTurnState";
 import { clearChatSendStart, noteChatSendAccepted, noteChatSendStarting } from "./chatSendStarts";
 import {
@@ -591,7 +593,7 @@ import { chatAccountQueueRoute } from "./chatAccountQueueRoute";
 import { CloudLaneHeaderButton } from "../cloudLane/CloudLaneHeaderButton";
 import { CloudLaneDeletingSoonBand } from "../cloudLane/CloudLaneDeletingSoonBand";
 import { newerLaunchDefaults, publishLaunchDefaults, readAccountLaunchDefaults } from "./accountLaunchDefaults";
-import { AdeCloudTray, CloudSizeButton, useCloudLaneWithoutComputerForChat } from "./AdeCloudComposerParts";
+import { AdeCloudTray, CloudSizeButton, CloudTurnCutShortStrip, useCloudLaneWithoutComputerForChat } from "./AdeCloudComposerParts";
 import { useChatLaneMoveSource } from "../laneMove/useChatLaneMoveSource";
 import { cloudLaneRestartBranchRef, cloudLaneRestartOs, cloudLaneRestartProblem, cloudLaneRestartTier } from "../cloudLane/CloudLaneWithoutComputer";
 import type { CloudAccountState } from "../../../shared/adeCloud";
@@ -6265,6 +6267,7 @@ export function AgentChatPane({
   const [optimisticOutgoingMessage, setOptimisticOutgoingMessage] = useState<{
     sessionId: string;
     envelope: AgentChatEventEnvelope;
+    preSend?: boolean;
   } | null>(() => {
     // A launch that opened this chat after creating it hands over its first
     // message, so the bubble is on the first frame (see `chatLaunchDock`).
@@ -6475,7 +6478,7 @@ export function AgentChatPane({
   // The chats this pane is sending to, each with its send's bubble. One pane
   // shows many chats, and a send that wakes a cloud computer can take minutes:
   // only its own chat waits for it, and shows its bubble again on return.
-  const sendingByChatRef = useRef(new Map<string, { sessionId: string; envelope: AgentChatEventEnvelope } | null>());
+  const sendingByChatRef = useRef(new Map<string, { sessionId: string; envelope: AgentChatEventEnvelope; preSend?: boolean } | null>());
   const [sendingChatIds, setSendingChatIds] = useState<ReadonlySet<string>>(() => new Set());
   const setChatSending = useCallback((sessionId: string, sending: boolean) => {
     if (sending) sendingByChatRef.current.set(sessionId, null);
@@ -7578,7 +7581,7 @@ export function AgentChatPane({
     const shouldRenderOptimistic =
       optimisticOutgoingMessage
       && optimisticOutgoingMessage.sessionId === renderedSessionId
-      && !hasMatchingCommittedUserMessage(events, optimisticOutgoingMessage.envelope)
+      && (optimisticOutgoingMessage.preSend === true || !hasMatchingCommittedUserMessage(events, optimisticOutgoingMessage.envelope))
       && !queued.some((envelope) => envelope.timestamp === optimisticOutgoingMessage.envelope.timestamp);
     const baseEvents = shouldRenderOptimistic
       ? [...withQueued, optimisticOutgoingMessage.envelope]
@@ -12966,7 +12969,7 @@ export function AgentChatPane({
   // a stale (null) ref when the backend's real `user_message` envelope arrives
   // in the same microtask as the send IPC resolving — producing a duplicate
   // bubble that only clears on tab unmount.
-  const setOptimisticOutgoingMessageSynced = useCallback((next: { sessionId: string; envelope: AgentChatEventEnvelope } | null) => {
+  const setOptimisticOutgoingMessageSynced = useCallback((next: { sessionId: string; envelope: AgentChatEventEnvelope; preSend?: boolean } | null) => {
     optimisticOutgoingMessageRef.current = next;
     setOptimisticOutgoingMessage(next);
   }, []);
@@ -12979,7 +12982,7 @@ export function AgentChatPane({
 
   useEffect(() => {
     const optimistic = optimisticOutgoingMessageRef.current;
-    if (!optimistic) return;
+    if (!optimistic || optimistic.preSend === true) return;
     const committedEvents = eventsBySession[optimistic.sessionId] ?? [];
     if (!hasMatchingCommittedUserMessage(committedEvents, optimistic.envelope)) return;
     setOptimisticOutgoingMessageSynced(null);
@@ -20115,7 +20118,49 @@ export function AgentChatPane({
         || box.builtInBrowserContextItems !== builtInBrowserContextItems
       ));
     };
+    const resolveOptimisticDisplayText = (
+      nextAttachments: typeof attachments,
+      nextContextAttachments: typeof contextAttachmentsSnapshot,
+      nextThreadCommentCount: number,
+    ): string => {
+      if (composedWithVisualContext.displayText != null) return composedWithVisualContext.displayText;
+      if (nextAttachments.length) {
+        return hasPastedTextPromptAttachment(nextAttachments) ? text : DEFAULT_PARALLEL_ATTACHMENT_REQUEST;
+      }
+      if (nextContextAttachments.length) return ISSUE_CONTEXT_ONLY_DISPLAY_TEXT;
+      if (!text.length && nextThreadCommentCount > 0) return threadReviewCountLabel(nextThreadCommentCount);
+      return text;
+    };
+    const buildOptimisticUserEnvelope = (
+      targetSessionId: string,
+      displayText: string,
+      nextAttachments: typeof attachments,
+      nextContextAttachments: typeof contextAttachmentsSnapshot,
+      timestamp: string = new Date().toISOString(),
+    ): AgentChatEventEnvelope => ({
+      sessionId: targetSessionId,
+      timestamp,
+      event: {
+        type: "user_message",
+        text: displayText,
+        ...(nextAttachments.length ? { attachments: nextAttachments } : {}),
+        ...(nextContextAttachments.length ? { contextAttachments: nextContextAttachments } : {}),
+        deliveryState: "queued",
+      },
+    });
     let waitedForThreadCommentSaves = false;
+    let preWaitOptimistic: { sessionId: string; envelope: AgentChatEventEnvelope; preSend?: boolean } | null = null;
+    const clearPreWaitOptimistic = () => {
+      if (!preWaitOptimistic || !threadCommentsSessionAtSend) return;
+      const target = preWaitOptimistic;
+      preWaitOptimistic = null;
+      if (sendingByChatRef.current.get(threadCommentsSessionAtSend) === target) {
+        sendingByChatRef.current.set(threadCommentsSessionAtSend, null);
+      }
+      if (optimisticOutgoingMessageRef.current?.sessionId === threadCommentsSessionAtSend) {
+        setOptimisticOutgoingMessageSynced(null);
+      }
+    };
     if (
       threadCommentsSessionAtSend
       && !isWorkCliLaunchDraft
@@ -20124,7 +20169,26 @@ export function AgentChatPane({
     ) {
       waitedForThreadCommentSaves = true;
       setChatSending(threadCommentsSessionAtSend, true);
+      // Paint the outgoing bubble immediately before awaiting comment saves
+      // (which can wait on waking a sleeping cloud computer) so comment-only
+      // sends give instant visual confirmation instead of looking dropped.
+      if (!turnActiveBySession[threadCommentsSessionAtSend] && !(sessionProvider === "codex" && isCodexGoalSlashInput(text))) {
+        const pendingCommentCount = countCommentsForNextSend(currentThreadComments(threadCommentsSessionAtSend));
+        const preWaitDisplayText = resolveOptimisticDisplayText(attachments, contextAttachmentsSnapshot, pendingCommentCount);
+        if (preWaitDisplayText.length > 0 || attachments.length > 0 || contextAttachmentsSnapshot.length > 0) {
+          preWaitOptimistic = {
+            sessionId: threadCommentsSessionAtSend,
+            envelope: buildOptimisticUserEnvelope(threadCommentsSessionAtSend, preWaitDisplayText, attachments, contextAttachmentsSnapshot),
+            preSend: true,
+          };
+          sendingByChatRef.current.set(threadCommentsSessionAtSend, preWaitOptimistic);
+          if (renderSelectedSessionIdRef.current === threadCommentsSessionAtSend) {
+            setOptimisticOutgoingMessageSynced(preWaitOptimistic);
+          }
+        }
+      }
       const commentWakeMark = isCloudSendTarget ? markCloudWakeForSend(threadCommentsSessionAtSend, chatPinAtSend) : null;
+      let preWaitCompleted = false;
       try {
         await waitForThreadCommentSaves(
           threadCommentsSessionAtSend,
@@ -20132,14 +20196,17 @@ export function AgentChatPane({
             ? wokenMachineConnectWaitMs(isCloudMacSendTarget) + CLOUD_THREAD_COMMENT_SAVE_SEND_MARGIN_MS
             : THREAD_COMMENT_SAVE_SEND_WAIT_MS,
         );
+        preWaitCompleted = true;
       } finally {
         commentWakeMark?.settle();
         setChatSending(threadCommentsSessionAtSend, false);
+        if (!preWaitCompleted) clearPreWaitOptimistic();
       }
       if (
         renderSelectedSessionIdRef.current === selectedSessionId
         && (stripPendingAttachmentTokens(liveDraftRef.current) !== draft || composerAttachmentsOrContextChanged())
       ) {
+        clearPreWaitOptimistic();
         setError({ message: "Your message changed while a comment was saving, so nothing was sent. Send it again.", kind: "status", sessionId: selectedSessionId });
         return;
       }
@@ -20160,6 +20227,7 @@ export function AgentChatPane({
       || attachments.some((attachment) => attachment.type === "file"),
     );
     if (!hasSendablePayload || (!laneId && !isBoundScopePane)) {
+      clearPreWaitOptimistic();
       if (!hasSendablePayload && waitedForThreadCommentSaves && selectedSessionId) {
         if (renderSelectedSessionIdRef.current === selectedSessionId) {
           setError({
@@ -20180,15 +20248,20 @@ export function AgentChatPane({
     if (selectedSessionId && settingsUpdates.length) {
       // Held, so a second Enter during the wait does not send the same text twice.
       setChatSending(selectedSessionId, true);
+      if (preWaitOptimistic?.sessionId === selectedSessionId) {
+        sendingByChatRef.current.set(selectedSessionId, preWaitOptimistic);
+      }
       try {
         for (const update of settingsUpdates) await update;
       } catch {
+        clearPreWaitOptimistic();
         return;
       } finally {
         setChatSending(selectedSessionId, false);
       }
       // Something attached during the wait is not in this send, and the clear below would drop it.
       if (renderSelectedSessionIdRef.current === selectedSessionId && composerAttachmentsOrContextChanged()) {
+        clearPreWaitOptimistic();
         setError({ message: "Your message changed while a setting was saving, so nothing was sent. Send it again.", kind: "status", sessionId: selectedSessionId });
         return;
       }
@@ -20202,6 +20275,7 @@ export function AgentChatPane({
       hasExtras: attachments.length > 0 || contextAttachmentsSnapshot.length > 0 || visualContextPrefix.length > 0,
     });
     if (localCommand === "claude-usage" && selectedSessionId) {
+      clearPreWaitOptimistic();
       // Claude Code's usage report as a sheet; nothing reaches the transcript.
       setError(null);
       setDraft("");
@@ -20210,6 +20284,7 @@ export function AgentChatPane({
       return;
     }
     if (localCommand === "claude-context" && selectedSessionId) {
+      clearPreWaitOptimistic();
       setBusy(true);
       setError(null);
       setDraft("");
@@ -20233,6 +20308,7 @@ export function AgentChatPane({
       && !contextAttachmentsSnapshot.length
       && !visualContextPrefix.length
     ) {
+      clearPreWaitOptimistic();
       setBusy(true);
       setError(null);
       setDraft("");
@@ -20254,6 +20330,7 @@ export function AgentChatPane({
       return;
     }
     if (localCommand === "codex-memory-reset" && selectedSessionId) {
+      clearPreWaitOptimistic();
       const ok = await confirmDialog({
         title: "Reset Codex memory?",
         message: "Deletes every memory file under this Codex home, not just this chat.",
@@ -20286,31 +20363,36 @@ export function AgentChatPane({
       submitInFlightRef.current = true;
       setBusy(true);
       setError(null);
+      let declineChecksCompleted = false;
       try {
-        if ((await Promise.all(closingAnswers)).includes(false)) return;
+        if ((await Promise.all(closingAnswers)).includes(false)) {
+          clearPreWaitOptimistic();
+          return;
+        }
         for (const entry of pendingToDecline) {
           // Each answer goes to the open chat's machine: stop once that is another chat.
           if (renderSelectedSessionIdRef.current !== selectedSessionId) break;
-          if (!(await handleApproval(entry.itemId, "decline"))) return;
+          if (!(await handleApproval(entry.itemId, "decline"))) {
+            clearPreWaitOptimistic();
+            return;
+          }
         }
+        declineChecksCompleted = true;
       } finally {
         submitInFlightRef.current = false;
         setBusy(false);
+        if (!declineChecksCompleted) clearPreWaitOptimistic();
       }
       // The user may have switched chats, edited the text, or changed the
       // attachments while the declines were in flight: send nothing then.
       if (renderSelectedSessionIdRef.current !== selectedSessionId) {
+        clearPreWaitOptimistic();
         noteUnsentElsewhere();
         return;
       }
       // Context added meanwhile is not in this send either, and the clear below would drop it.
-      const box = latestComposerDraftSnapshotRef.current?.snapshot;
-      if (stripPendingAttachmentTokens(liveDraftRef.current) !== draft || attachmentsRef.current !== attachments || (box && (
-        box.contextAttachments !== contextAttachments
-        || box.iosContextItems !== iosElementContextItems
-        || box.appControlContextItems !== appControlContextItems
-        || box.builtInBrowserContextItems !== builtInBrowserContextItems
-      ))) {
+      if (stripPendingAttachmentTokens(liveDraftRef.current) !== draft || composerAttachmentsOrContextChanged()) {
+        clearPreWaitOptimistic();
         setError({ message: "Your message changed while your answer to the card was sending, so the message wasn't sent. Send it again.", kind: "status" });
         return;
       }
@@ -20394,18 +20476,11 @@ export function AgentChatPane({
     // message does, so the two match and the bubble gives way to it.
     let selectedAttachmentsForOptimistic = isLiteralSlashCommand ? [] : attachmentsSnapshot;
     const selectedContextAttachmentsForOptimistic = isLiteralSlashCommand ? [] : contextAttachmentsSnapshot;
-    let optimisticDisplayText = composedWithVisualContext.displayText;
-    if (optimisticDisplayText == null) {
-      if (attachmentsSnapshot.length) {
-        optimisticDisplayText = hasPastedPrompt ? text : DEFAULT_PARALLEL_ATTACHMENT_REQUEST;
-      } else if (contextAttachmentsSnapshot.length) {
-        optimisticDisplayText = ISSUE_CONTEXT_ONLY_DISPLAY_TEXT;
-      } else if (!text.length && includeThreadComments) {
-        optimisticDisplayText = threadReviewCountLabel(threadCommentCountForSend);
-      } else {
-        optimisticDisplayText = text;
-      }
-    }
+    const optimisticDisplayText = resolveOptimisticDisplayText(
+      attachmentsSnapshot,
+      contextAttachmentsSnapshot,
+      includeThreadComments ? threadCommentCountForSend : 0,
+    );
     // Kept for the queued bubble that may take this bubble's place (`useCloudQueuedBubbles`).
     let optimisticTimestamp: string | null = null;
     if (selectedSessionId && !turnActiveBySession[selectedSessionId] && !suppressOptimisticOutgoing) {
@@ -20414,18 +20489,17 @@ export function AgentChatPane({
       optimisticTimestamp = new Date().toISOString();
       showOutgoing({
         sessionId: selectedSessionId,
-        envelope: {
-          sessionId: selectedSessionId,
-          timestamp: optimisticTimestamp,
-          event: {
-            type: "user_message",
-            text: optimisticDisplayText,
-            ...(selectedAttachmentsForOptimistic.length ? { attachments: selectedAttachmentsForOptimistic } : {}),
-            ...(selectedContextAttachmentsForOptimistic.length ? { contextAttachments: selectedContextAttachmentsForOptimistic } : {}),
-            deliveryState: "queued",
-          },
-        },
+        envelope: buildOptimisticUserEnvelope(
+          selectedSessionId,
+          optimisticDisplayText,
+          selectedAttachmentsForOptimistic,
+          selectedContextAttachmentsForOptimistic,
+          optimisticTimestamp,
+        ),
       });
+      preWaitOptimistic = null;
+    } else {
+      clearPreWaitOptimistic();
     }
 
     // Set once the message is handed to the chat, so a transport timeout can
@@ -20505,17 +20579,8 @@ export function AgentChatPane({
       const selectedReasoningChanged = deferredUpdate?.reasoningChanged === true;
       const selectedAttachments = isLiteralSlashCommand ? [] : attachmentsSnapshot;
       const selectedContextAttachments = isLiteralSlashCommand ? [] : contextAttachmentsSnapshot;
-      const optimisticEnvelope = (nextSessionId: string): AgentChatEventEnvelope => ({
-        sessionId: nextSessionId,
-        timestamp: new Date().toISOString(),
-        event: {
-          type: "user_message",
-          text: optimisticDisplayText,
-          ...(selectedAttachmentsForOptimistic.length ? { attachments: selectedAttachmentsForOptimistic } : {}),
-          ...(selectedContextAttachments.length ? { contextAttachments: selectedContextAttachments } : {}),
-          deliveryState: "queued",
-        },
-      });
+      const optimisticEnvelope = (nextSessionId: string): AgentChatEventEnvelope =>
+        buildOptimisticUserEnvelope(nextSessionId, optimisticDisplayText, selectedAttachmentsForOptimistic, selectedContextAttachments);
       const setOptimisticIfAllowed = (nextSessionId: string) => {
         if (suppressOptimisticOutgoing) return;
         sendTiming.attach(nextSessionId);
@@ -23398,26 +23463,79 @@ export function AgentChatPane({
     person?: (modelId: string, options?: ModelPickerSelection) => boolean;
     picker?: (modelId: string, options?: ModelPickerSelection) => boolean | "pending";
   }>({});
+  // A cloud chat whose transcript ended mid-turn without a terminal event
+  // (e.g. its cloud computer went to sleep or restarted mid-reply): surface a
+  // calm strip inside `ComposerNoticeStack` so a cut-short reply never reads as finished.
+  const cloudTurnCutShort = useMemo(() => {
+    if (
+      !selectedSessionId
+      || renderedSessionId !== selectedSessionId
+      || subagentView
+      || turnActive
+      || sendStarting
+      || launchStartingFirstTurn
+      || cloudWakingSince
+      || cloudQueueWait
+      || selectedSessionAwaitingInput
+      || chatComputerGone
+      || selectedChatCold
+      || selectedDetachedFromTail
+      || cloudConversationPending
+      || sendingChatIds.has(selectedSessionId)
+      || optimisticOutgoingMessage?.sessionId === selectedSessionId
+      || selectedEvents.length === 0
+    ) {
+      return null;
+    }
+    if (!chatComputerResting && !chatCloudComputer && !chatCloudInstanceId && !isCloudChatPin(chatRuntimePin)) return null;
+    if (!transcriptHasUnfinishedTurn(selectedEvents)) return null;
+    return chatComputerResting ? "slept" : "stopped";
+  }, [
+    chatCloudComputer,
+    chatCloudInstanceId,
+    chatComputerGone,
+    chatComputerResting,
+    chatRuntimePin,
+    cloudConversationPending,
+    cloudQueueWait,
+    cloudWakingSince,
+    launchStartingFirstTurn,
+    optimisticOutgoingMessage?.sessionId,
+    renderedSessionId,
+    selectedChatCold,
+    selectedDetachedFromTail,
+    selectedEvents,
+    selectedSessionAwaitingInput,
+    selectedSessionId,
+    sendStarting,
+    sendingChatIds,
+    subagentView,
+    turnActive,
+  ]);
   // Sits above the prompt box, which stays mounted: typed text never hides.
   const providerSignInSlot = useMemo(() => {
+    const cutShortStrip = cloudTurnCutShort ? <CloudTurnCutShortStrip key="cut-short" kind={cloudTurnCutShort} /> : null;
     if (!providerSignInShown && accountSwitchShown) {
       const { notice, eventKey } = accountSwitchShown;
       return (
-        <ProviderSignInCardHolder key={`switch:${eventKey}`} openedFromStrip={false} onReturnFocus={returnFocusToComposer}>
-          <AccountSwitchRecoveryCard
-            provider={notice.provider}
-            fromLabel={notice.from?.label ?? "the old account"}
-            toLabel={notice.to.label}
-            canChangeBack={notice.place === "chat" && Boolean(notice.from?.instanceId)}
-            onNewThread={continueSwitchInNewThread}
-            onChangeBack={changeSwitchBack}
-            onDismiss={() => setDismissedSwitchKey(eventKey)}
-          />
-        </ProviderSignInCardHolder>
+        <>
+          <ProviderSignInCardHolder key={`switch:${eventKey}`} openedFromStrip={false} onReturnFocus={returnFocusToComposer}>
+            <AccountSwitchRecoveryCard
+              provider={notice.provider}
+              fromLabel={notice.from?.label ?? "the old account"}
+              toLabel={notice.to.label}
+              canChangeBack={notice.place === "chat" && Boolean(notice.from?.instanceId)}
+              onNewThread={continueSwitchInNewThread}
+              onChangeBack={changeSwitchBack}
+              onDismiss={() => setDismissedSwitchKey(eventKey)}
+            />
+          </ProviderSignInCardHolder>
+          {cutShortStrip ? <ComposerNoticeStack>{cutShortStrip}</ComposerNoticeStack> : null}
+        </>
       );
     }
     if (!providerSignInShown) {
-      if (!adeCloudSignInNeed && !modelUpgradeStrip) return null;
+      if (!adeCloudSignInNeed && !modelUpgradeStrip && !cutShortStrip) return null;
       return (
         <ComposerNoticeStack>
           {adeCloudSignInNeed ? (
@@ -23431,12 +23549,13 @@ export function AgentChatPane({
             />
           ) : null}
           {modelUpgradeStrip}
+          {cutShortStrip}
         </ComposerNoticeStack>
       );
     }
     const openedFromStrip = providerSignInShown.key === signInCardKey;
     if (providerSignInShown.reason === "no-login" && !openedFromStrip) {
-      // The sign-in first (it blocks the send), then a newer version, as one tab.
+      // The sign-in first (it blocks the send), then a newer version / cut-short notice, as one tab.
       return (
         <ComposerNoticeStack>
           <ProviderSignInStrip
@@ -23449,32 +23568,37 @@ export function AgentChatPane({
             {...(offerFreeModel ? { onUseFreeModel: handleUseFreeModel } : {})}
           />
           {modelUpgradeStrip}
+          {cutShortStrip}
         </ComposerNoticeStack>
       );
     }
     return (
-      <ProviderSignInCardHolder
-        key={providerSignInShown.key}
-        openedFromStrip={openedFromStrip}
-        onReturnFocus={returnFocusToComposer}
-      >
-        <ChatSignInCard
-          need={providerSignInShown}
-          pin={composerRuntimePin}
-          runsHere={signInRunsHere}
-          machineName={signInMachineName}
-          instanceId={selectedSession?.instanceId ?? null}
-          accountEmail={signInAccountEmail}
-          onSignedIn={handleProviderSignedIn}
-          onDismiss={() => setDismissedSignInKey(providerSignInShown.key)}
-          onOpenSettings={openSignInSettings}
-        />
-      </ProviderSignInCardHolder>
+      <>
+        <ProviderSignInCardHolder
+          key={providerSignInShown.key}
+          openedFromStrip={openedFromStrip}
+          onReturnFocus={returnFocusToComposer}
+        >
+          <ChatSignInCard
+            need={providerSignInShown}
+            pin={composerRuntimePin}
+            runsHere={signInRunsHere}
+            machineName={signInMachineName}
+            instanceId={selectedSession?.instanceId ?? null}
+            accountEmail={signInAccountEmail}
+            onSignedIn={handleProviderSignedIn}
+            onDismiss={() => setDismissedSignInKey(providerSignInShown.key)}
+            onOpenSettings={openSignInSettings}
+          />
+        </ProviderSignInCardHolder>
+        {cutShortStrip ? <ComposerNoticeStack>{cutShortStrip}</ComposerNoticeStack> : null}
+      </>
     );
   }, [
     accountSwitchShown,
     adeCloudSignInNeed,
     changeSwitchBack,
+    cloudTurnCutShort,
     composerCloudInstanceId,
     composerRuntimePin,
     continueSwitchInNewThread,

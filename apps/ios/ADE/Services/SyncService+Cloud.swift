@@ -2000,6 +2000,8 @@ extension SyncService {
         // computer took that card with it: the turn was stopped.
         let waiting = row.status == "waiting"
         let computerExists = row.computer?.isDeleted != true
+        let instance = box ?? cloudServerInstances.first { $0.machineKey == row.machineKey }
+        let computerResting = !computerExists || (instance != nil && instance?.status != "running")
         // A subagent chat files under its parent chat, as on the computer.
         let parent = nonEmptyTrimmed(row.parentChatId)
         entry.chats.append(RemoteRosterChat(
@@ -2019,7 +2021,7 @@ extension SyncService {
           // that died on an error reads Failed.
           attentionRequestedAt: waiting && computerExists ? activity : nil,
           lastTurnFailedAt: row.status == "failed" ? activity : nil,
-          stoppedForRest: row.status == "interrupted" || (waiting && !computerExists) ? true : nil,
+          stoppedForRest: row.status == "interrupted" || (row.status == "active" && computerResting) || (waiting && !computerExists) ? true : nil,
           savedSettings: row.settings
         ))
       }
