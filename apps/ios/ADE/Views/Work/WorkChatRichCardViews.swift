@@ -2189,7 +2189,12 @@ struct WorkTurnHealthCardView: View {
 /// The chat's model for a turn-health card, when the card is about this
 /// chat's provider; nil (the card shows the provider's name) otherwise, as for
 /// a subagent's card mirrored into its parent.
-func workTurnHealthModelLabel(card: WorkEventCardModel, chat: WorkChatSummaryRenderContext) -> String? {
+func workTurnHealthModelLabel(card: WorkEventCardModel, chat: WorkChatSummaryRenderContext, sessionId: String) -> String? {
+  // A subagent's card mirrored into this chat names its own chat's session.
+  if let owner = card.recoverySessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+     !owner.isEmpty, owner != sessionId {
+    return nil
+  }
   let context = card.recoveryContext
   let cardProvider = (context?.providerNeutral == true ? context?.provider : "codex") ?? ""
   guard !chat.model.isEmpty,

@@ -19,8 +19,9 @@
 }
 .ade-thc-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 6px 10px;
   min-width: 0;
 }
 .ade-thc-logo {
@@ -30,13 +31,17 @@
 }
 .ade-thc-text {
   display: flex;
+  flex: 1 1 auto;
   align-items: baseline;
   gap: 8px;
   min-width: 0;
   white-space: nowrap;
 }
 .ade-thc-model {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-weight: 600;
   color: var(--color-fg);
 }
@@ -51,7 +56,9 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  margin-left: 14px;
+  /* On a narrow column the buttons wrap under the text, right-aligned. */
+  margin-left: auto;
+  padding-left: 4px;
 }
 .ade-thc-btn {
   display: inline-flex;

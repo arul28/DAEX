@@ -128,7 +128,9 @@ export function TurnHealthCard({
   const errorText = click?.errorMessage ?? (recovery?.state === "failed" ? recovery.message : null);
   // The host withdraws a Resume offer the moment the resume takes the chat;
   // the action under way keeps its busy button until it settles.
-  const ended = health.type === "turn_health" && turnEnded && busyAction == null && !recovery;
+  // A quiet card's turn is over (a failed Restart may have stopped it): its
+  // actions no longer apply, though a failure still says why.
+  const ended = health.type === "turn_health" && turnEnded && busyAction == null;
   const actionsLive = (health.supportedActions.length > 0 || busyAction != null) && !ended;
 
   const recover = useCallback((action: AgentChatTurnRecoveryAction) => {

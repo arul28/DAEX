@@ -26678,6 +26678,7 @@ export function AgentChatPane({
                           : selectedChatCold}
                         emptyTranscript={subagentView ? null : emptyTranscript}
                         sessionEnded={selectedSession?.status === "ended"}
+                        sessionModelLabel={subagentView ? null : selectedModelDesc?.displayName ?? selectedSession?.model ?? null}
                         sessionProvider={transcriptSessionProvider}
                         resolveSpawnedChatProvider={resolveSpawnedChatProvider}
                         runtimePin={chatRuntimePin}

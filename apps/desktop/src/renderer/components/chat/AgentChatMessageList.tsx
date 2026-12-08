@@ -6955,6 +6955,7 @@ function AgentChatMessageListMain({
   trailing = null,
   turnDiffSummaries,
   sessionEnded = false,
+  sessionModelLabel = null,
   sessionProvider = null,
   resolveSpawnedChatProvider,
   hasOlderHistory = false,
@@ -7090,6 +7091,8 @@ function AgentChatMessageListMain({
   /** Stable identity for collapse warm-cache isolation when rendering a nested transcript. */
   transcriptCollapseCacheKey?: string | null;
   sessionEnded?: boolean;
+  /** The chat's current model ("Claude Haiku 5.5"), for a turn-health card whose turn has no recorded model yet. */
+  sessionModelLabel?: string | null;
   /** True when older transcript pages exist above the loaded events. */
   hasOlderHistory?: boolean;
   /** True while an older transcript page is being fetched. */
@@ -8682,6 +8685,7 @@ function AgentChatMessageListMain({
   }, [navigate]);
 
   const turnModelStateRef = useRef<DerivedTurnModelState | null>(null);
+  const sessionModelDescriptor = useMemo(() => (sessionModelLabel ? { label: sessionModelLabel } : null), [sessionModelLabel]);
   const turnModelState = useMemo(() => {
     const nextState = deriveTurnModelState(events, turnModelStateRef.current);
     turnModelStateRef.current = nextState;
@@ -10340,7 +10344,10 @@ function AgentChatMessageListMain({
     const turnModel = currentTurn
       // A turn-health card is often about a turn still running, which has no
       // model recorded yet: the chat's latest model names it.
-      ? (turnModelState.map.get(currentTurn) ?? (envelope.event.type === "turn_health_card" ? turnModelState.lastModel : null))
+      ? (turnModelState.map.get(currentTurn)
+        // A turn-health card is often about a turn still running, which has
+        // no recorded model yet: the chat's current model names it.
+        ?? (envelope.event.type === "turn_health_card" ? sessionModelDescriptor : null))
       : turnModelState.lastModel;
 
     // A turn that moved HEAD emits its own checkpoint-backed `turn_diff_summary`
@@ -10551,7 +10558,7 @@ function AgentChatMessageListMain({
         turnWorkInFold={turnWorkInFold}
       />
     );
-  }, [activeTurnId, foldedTurnEndKeys, openTurnFolds, toggleTurnFold, anchoredRowKey, assistantLabel, assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys, checkpointDiffTurnIds, surfaceMode, surfaceProfile, turnModelState, handleApproval, rowMeasure, openWorkspacePath, handleNavigateSuggestion, handleReviewChanges, onQuietTurnRecovery, onRecoverContinuity, isScoutContinuity, onRetryProviderFailure, onChooseProviderFailureModel, onRunUnprocessedMessage, onEditUnprocessedMessage, onDismissUnprocessedMessage, onReactToMessage, handleOpenReactionMenu, handleJumpToReplyTarget, replyToShownRowKeys, replyToJumpPending, replyToUnavailableRowKey, ctoTurnTrackedSpawns, ctoStallNudgeOutcomes, onInsertDraft, onRevealChatTerminal, onRewindFiles, turnDiffSummaries, respondingApprovalIds, pendingApprovalIds, resolvedInputStates, resolvedInputAnswers, laneId, sessionId, sessionProvider, resolveSpawnedChatProvider, sessionTurnActive, sessionEnded, usageLimitResumeActive, usageLimitResumeTurnId, usageLimitResumeResetAtMs, runtimeName, runtimePin, jiraIssueSnapshotsById, rowScrollToRowKey, forkHistoryDividerRowKey, staleInterruptReceipts, settledQueueRecoveryIds, sentSubagentAnswers, onCancelQueuedMessage, onRestoreCancelledQueue, onStopSubagent, transcriptToolActivity, turnEndDurationByRowKey, turnProofByRowKey, scheduledWorkByTurnEndKey, wakeTurnFoldIdByTurnEndKey, wakeChainByAnchorKey, inlineProofByRowKey, onOpenProofDrawer, turnSourcesByTurnId, onOpenTurnSources, onForkFromTurn, pacedTextRowKey, liveThinkingDrawnKey, compactOnlyTurnIds]);
+  }, [activeTurnId, foldedTurnEndKeys, openTurnFolds, toggleTurnFold, anchoredRowKey, assistantLabel, assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys, checkpointDiffTurnIds, surfaceMode, surfaceProfile, turnModelState, handleApproval, rowMeasure, openWorkspacePath, handleNavigateSuggestion, handleReviewChanges, sessionModelDescriptor, onQuietTurnRecovery, onRecoverContinuity, isScoutContinuity, onRetryProviderFailure, onChooseProviderFailureModel, onRunUnprocessedMessage, onEditUnprocessedMessage, onDismissUnprocessedMessage, onReactToMessage, handleOpenReactionMenu, handleJumpToReplyTarget, replyToShownRowKeys, replyToJumpPending, replyToUnavailableRowKey, ctoTurnTrackedSpawns, ctoStallNudgeOutcomes, onInsertDraft, onRevealChatTerminal, onRewindFiles, turnDiffSummaries, respondingApprovalIds, pendingApprovalIds, resolvedInputStates, resolvedInputAnswers, laneId, sessionId, sessionProvider, resolveSpawnedChatProvider, sessionTurnActive, sessionEnded, usageLimitResumeActive, usageLimitResumeTurnId, usageLimitResumeResetAtMs, runtimeName, runtimePin, jiraIssueSnapshotsById, rowScrollToRowKey, forkHistoryDividerRowKey, staleInterruptReceipts, settledQueueRecoveryIds, sentSubagentAnswers, onCancelQueuedMessage, onRestoreCancelledQueue, onStopSubagent, transcriptToolActivity, turnEndDurationByRowKey, turnProofByRowKey, scheduledWorkByTurnEndKey, wakeTurnFoldIdByTurnEndKey, wakeChainByAnchorKey, inlineProofByRowKey, onOpenProofDrawer, turnSourcesByTurnId, onOpenTurnSources, onForkFromTurn, pacedTextRowKey, liveThinkingDrawnKey, compactOnlyTurnIds]);
 
   // Compute the bottom spacer height for virtualized mode.
   const bottomSpacerHeight = useMemo(() => {
