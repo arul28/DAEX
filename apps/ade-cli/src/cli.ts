@@ -25993,7 +25993,8 @@ function buildUpdatePlan(args: string[]): CliPlan {
     return buildMachineUpdatePlan(args);
   }
   // This machine's update state (and its open app's updater), with or without a brain.
-  if (typed === "status" || typed === "check") return { kind: "brain", rest: ["update", ...args] };
+  if (typed === "status" || typed === "show") return { kind: "brain", rest: ["update", "status"] };
+  if (typed === "check") return { kind: "brain", rest: ["update", ...args] };
   throw new CliUsageError(`Unknown update command '${typed}'. Supported: daex update, daex update status, daex update check.`);
 }
 
@@ -40016,13 +40017,13 @@ function formatMachineUpdateStatus(value: unknown): string {
     ["error", asString(runtime.error)],
   ]);
   const app = isRecord(result.desktopApp) ? result.desktopApp : null;
-  if (app) return `${head}\n${formatUpdateStatus(app).replace(`${BRAND.NAME} update`, `${BRAND.NAME} app updater`)}`;
+  if (app) return `${head}\n${formatUpdateStatus(app, `${BRAND.NAME} app updater`)}`;
   return result.desktopAppState === "unavailable"
     ? `${head}\nThe ${BRAND.NAME} app on this machine does not report its updater (an older or development build).`
     : `${head}\nNo ${BRAND.NAME} app is open on this machine.`;
 }
 
-function formatUpdateStatus(value: unknown): string {
+function formatUpdateStatus(value: unknown, title = `${BRAND.NAME} update`): string {
   if (!isRecord(value)) return JSON.stringify(value, null, 2);
   const errorDetails = isRecord(value.errorDetails) ? value.errorDetails : null;
   const recentlyInstalled = isRecord(value.recentlyInstalled) ? value.recentlyInstalled : null;
@@ -40084,7 +40085,7 @@ function formatUpdateStatus(value: unknown): string {
     ? `${asString(checkFailure.kind) ?? "unknown"}${checkFailureAt ? ` at ${checkFailureAt}` : ""}`
     : null;
 
-  return renderKeyValues(`${BRAND.NAME} update`, [
+  return renderKeyValues(title, [
     ["status", value.status],
     ["current version", value.currentVersion],
     ["latest known", value.latestKnownVersion],

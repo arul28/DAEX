@@ -123,7 +123,7 @@ export type BrainUpdateDeps = {
   fetchBetaManifest?: () => Promise<unknown | null>;
   /** Reads the newest Stable release's `release-manifest.json` (null for a 404). Injected in tests. */
   fetchStableManifest?: () => Promise<unknown | null>;
-  /** The open app's updater snapshot (null with no app). Injected in tests. */
+  /** What the open app says about its updater (`none` with no app). Injected in tests. */
   readDesktopAppUpdateStatus?: () => Promise<DesktopAppUpdateStatusRead>;
   /**
    * Tells the local brain an install is about to stop it, or that one was
