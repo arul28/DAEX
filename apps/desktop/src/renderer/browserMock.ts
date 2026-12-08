@@ -1897,6 +1897,12 @@ function browserMockFlag(name: string): boolean {
 }
 
 /**
+ * `?mockConnectableMachine`, read once at load: the hash route bridge drops
+ * the query on its first navigation, and build-box must stay listed after it.
+ */
+const MOCK_CONNECTABLE_MACHINE = browserMockFlag("mockConnectableMachine");
+
+/**
  * `?mockCopilotModels`: a Copilot model list with Copilot's own GPT-5.5 and
  * an organization's custom model of the same name, so the picker's
  * custom-model source can be seen in the preview.
@@ -2206,7 +2212,7 @@ async function browserMockConnectMachine(machineKey: string): Promise<any> {
   // `?mockConnectableMachine`: build-box answers like a machine that connects.
   // The preview lists no connection for it after, so the picker then says it
   // is not ready yet; `?mockRemoteConnect=hang` holds the "Connecting…" state.
-  if (machineKey === "mk_build_box" && browserMockFlag("mockConnectableMachine")) {
+  if (machineKey === "mk_build_box" && MOCK_CONNECTABLE_MACHINE) {
     return { ok: true, address: { kind: "remote", machineKey, targetId: "mock-build-box", name: "build-box" } };
   }
   return { ok: false, reason: "not_in_account", machineKey, message: "That machine is not on this account." };
@@ -7651,7 +7657,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
               ...browserMockOfflineMacAccountMachines(),
               // `?mockConnectableMachine`: a Linux box online on the account
               // and not connected here, so "Run on" and Add project offer it.
-              ...(browserMockFlag("mockConnectableMachine") ? [{
+              ...(MOCK_CONNECTABLE_MACHINE ? [{
                 machineKey: "mk_build_box",
                 deviceId: "dev_build_box",
                 name: "build-box",

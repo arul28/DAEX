@@ -515,6 +515,20 @@ function ensurePrivateDir(dir: string, platform: NodeJS.Platform): boolean {
  * Write the shims for this runtime (`execPath` runs the Node form). Null, with
  * no partial result, when the folder is unsafe or a file cannot be written.
  */
+/** Whether `curl` is an executable on this PATH (the shims' token fetch). */
+function curlOnPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): boolean {
+  const pathValue = env[getPathEnvKey(env, platform)] ?? "";
+  return pathValue.split(platform === "win32" ? ";" : ":").some((dir) => {
+    if (!dir) return false;
+    try {
+      fs.accessSync(path.join(dir, "curl"), fs.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
 export function installGithubShellShim(args: {
   shimsRoot: string;
   execPath: string;
@@ -786,13 +800,17 @@ export function configureGithubShellShim(args: {
   // shims always run the script: off there, and agents keep the real gh with
   // the token their session started with.
   const platform = args.platform ?? process.platform;
+  const env = args.env ?? process.env;
   const standalone = !args.execPath && isEmbeddedAdeRuntime();
-  if (standalone && platform === "win32") {
-    disabledReason = "the standalone runtime (one Node SEA executable) cannot run the shim script";
+  // With no curl either, the shims could fetch no token at all: off, so
+  // sessions get GH_TOKEN as before.
+  if (standalone && (platform === "win32" || !curlOnPath(env, platform))) {
+    disabledReason = platform === "win32"
+      ? "the standalone runtime (one Node SEA executable) cannot run the shim script"
+      : "the standalone runtime cannot run the shim script, and curl is not on PATH";
     args.logger?.warn("github.shell_shim_unavailable", { reason: disabledReason });
     return disabledReason;
   }
-  const env = args.env ?? process.env;
   const layout = resolveMachineAdeLayout(env, platform);
   const installed = installGithubShellShim({
     shimsRoot: args.shimsRoot ?? defaultCliShimsRoot(platform),
