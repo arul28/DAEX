@@ -100,6 +100,12 @@ export class StripeRequestError extends Error {
   }
 }
 
+/** Redact Stripe object/customer IDs and secrets before sending Stripe error text to Sentry. */
+const sanitizeStripeDetail = (message: string): string =>
+  scrubString(message)
+    .replace(/\b(?:cus|sub|cs|seti|pm|in|pi|ch|si|price|prod)_[A-Za-z0-9_]+\b/g, "[stripe_id]")
+    .slice(0, 200);
+
 export type StripeObject = Record<string, unknown>;
 
 export async function stripeRequest(
@@ -285,7 +291,7 @@ export async function createCheckoutUrl(
         "cloud.checkout_failed",
         { status: error.status, message: error.stripeMessage },
         "cloud",
-        { status: error.status, stripeMessage: scrubString(error.stripeMessage).slice(0, 200) },
+        { status: error.status, stripeMessage: sanitizeStripeDetail(error.stripeMessage) },
       );
       throw unavailable();
     }
@@ -414,7 +420,7 @@ export async function createFreeUnlockUrl(env: CloudEnv, userId: string, back: B
         "cloud.free_unlock_checkout_failed",
         { status: error.status, message: error.stripeMessage },
         "cloud",
-        { status: error.status, stripeMessage: scrubString(error.stripeMessage).slice(0, 200) },
+        { status: error.status, stripeMessage: sanitizeStripeDetail(error.stripeMessage) },
       );
       throw unavailable();
     }
