@@ -4293,8 +4293,32 @@ function browserMockQuestionEvents(sessionId: string): any[] {
         },
       },
     },
+    // What an older brain posts 10 minutes into the wait. The open card
+    // already waits, so the transcript skips it (no second card above it).
+    {
+      sessionId,
+      timestamp: at,
+      sequence: 990_003,
+      event: {
+        type: "turn_health",
+        provider: "codex",
+        turnId: "mock-question-turn",
+        state: "stalled",
+        reason: "waiting_on_input",
+        message: "Still waiting on you. Codex is paused until you answer the open card.",
+        turnStartedAt: at,
+        lastProgressAt: at,
+        detectedAt: at,
+        recoveryCount: 0,
+        supportedActions: [],
+        automaticRecoveryAttempted: false,
+        sourceSessionId: sessionId,
+        pendingItemId: "mock-question-blocking",
+      },
+    },
   ];
-  return previewMode ? events.slice(0, 2) : events;
+  // The preview modes keep the diff row, the blocking card and its reminder.
+  return previewMode ? [...events.slice(0, 2), events[events.length - 1]] : events;
 }
 
 function getMockChatTranscriptEvents(sessionId: string): any[] {
