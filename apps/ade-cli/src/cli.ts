@@ -308,6 +308,7 @@ import { resolveOpenCodeBinaryPath } from "../../desktop/src/main/services/openc
 import type { SyncHostStartupLoopDeps } from "./services/sync/syncHostStartupLoop";
 import type { ProjectSecretStorage } from "../../desktop/src/shared/types/projectSecrets";
 import type { SyncHostReadinessSnapshot } from "../../desktop/src/shared/types/syncHostRecovery";
+import type { LaneScreenOpenResult } from "../../desktop/src/shared/types/macDesktop";
 import type { SyncHostSingletonConflict } from "./services/sync/syncHostSingleton";
 import { legacyPermissionModeFromDevinPermissionMode } from "../../desktop/src/shared/modelPermissions";
 import {
@@ -31332,6 +31333,8 @@ async function runSetupCli(
         return { ok: true, detail: names.join(", ") };
       },
       getAccountStatus: () => readSetupAccountStatus(options),
+      ensureGit: async (args) => (await import("./commands/setupGit")).ensureGit(args),
+      setupLaneScreen: async (args) => (await import("./commands/setupLaneScreen")).setupLaneScreen(args),
       // The installer has just registered the brain service. A brain that is
       // registered and alive but not answering yet is *starting*, not broken,
       // so this waits for its endpoint instead of letting the account step run
@@ -31644,6 +31647,12 @@ async function runBrainCommand(
     const { serviceHomeMismatch } = await import("./serviceManager");
     const refused = serviceHomeMismatch(sub);
     if (refused) return refused;
+    // These wait for the service manager (up to a minute or two on Windows)
+    // and print only when done; one line on a terminal says it is working.
+    if (process.stderr.isTTY) {
+      const doing = ({ start: "Starting", stop: "Stopping", restart: "Restarting" } as const)[sub];
+      process.stderr.write(`${doing} ${BRAND.NAME}'s background service… this can take a minute.\n`);
+    }
   }
 
   if (sub === "start") {
@@ -42479,7 +42488,21 @@ function formatBrowserStatus(value: unknown): string {
       ],
       ["request", status.requestId],
       ["note", reason],
+      ["screen", asString(status.screenError) ? `could not open it on this lane's screen: ${asString(status.screenError)}` : null],
       ...(status.acknowledged === true ? [] : [["next", nextStep] as [string, unknown]]),
+    ], ["next"]);
+  }
+  // No desktop took the page, so the brain opened it on the lane's own screen
+  // (a virtual display on this machine, which the person watches from the web
+  // app, the phone or the desktop app). Page work continues with `screen`.
+  if (status.status === "opened_on_lane_screen") {
+    const opened = status as Partial<LaneScreenOpenResult>;
+    const windows = Array.isArray(opened.windows) ? opened.windows.filter(isRecord) : [];
+    return renderKeyValues(`${BRAND.NAME} browser`, [
+      ["url", status.url],
+      ["opened", `on this lane's own screen (${asString(opened.appName) ?? "browser"}); no ${BRAND.NAME} Desktop took the page`],
+      ["windows", windows.map((window) => asString(window.title) ?? `#${String(window.id)}`).join(", ") || null],
+      ["next", `${BRAND.CLI} screen observe --text, then ${BRAND.CLI} screen click / type / press on what it lists`],
     ], ["next"]);
   }
   const ownTabs = Array.isArray(status.tabs) ? status.tabs.filter(isRecord) : [];

@@ -333,7 +333,7 @@ export async function runConnectCommand(
     return step;
   };
 
-  write(options.statusOnly ? "\nADE connect — status\n\n" : "\nADE connect\n\n");
+  write(options.statusOnly ? `\n${BRAND.NAME} connect — status\n\n` : `\n${BRAND.NAME} connect\n\n`);
 
   const machineKey = deps.getMachineKey();
 

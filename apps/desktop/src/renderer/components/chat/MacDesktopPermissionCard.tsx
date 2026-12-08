@@ -130,7 +130,7 @@ export function MacDesktopPermissionCard({
   const pronoun = missing.length > 1 ? "these" : "it";
   const subtitle = hostIsLocal
     ? `Turn ${pronoun} on for ${appName} in System Settings.`
-    : `Turn ${pronoun} on for ${appName} on ${where}.`;
+    : `Turn ${pronoun} on for ${appName} on ${where}. No screen there? Reach it with macOS Screen Sharing.`;
 
   const checkResult = lastCheck && !checking ? checkResultText(lastCheck) : null;
 

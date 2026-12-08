@@ -12,7 +12,7 @@ use crate::atspi::{A11y, Element};
 use crate::fail;
 use crate::launch;
 use crate::media::{self, MediaCtx, MediaState, Recorder, StreamServer};
-use crate::procs::{self, first_existing, which, Spawned};
+use crate::procs::{self, which, Spawned};
 use crate::protocol::{code, internal, iso_now, log, now_ms, DResult, DriverError, Output, Req};
 use crate::wallpaper;
 use crate::xconn::{WinInfo, XConn};
@@ -46,6 +46,8 @@ pub struct Lane {
     pub a11y: Option<A11y>,
     pub a11y_error: Option<String>,
     pub has_wm: bool,
+    /// The copy of the Xauthority file that snap apps read (see `snap_env`).
+    snap_xauth: Mutex<Option<PathBuf>>,
     infra: Mutex<Vec<Spawned>>,
     pub apps: Mutex<Vec<App>>,
     pub x: Mutex<XConn>,
@@ -108,6 +110,18 @@ fn write_xauth(path: &Path, num: u32, cookie: &[u8]) -> DResult<()> {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     Ok(())
+}
+
+/// The user's own session bus: the one the driver inherited (systemd sets it
+/// for a user service), else the standard socket in `$XDG_RUNTIME_DIR`.
+fn user_session_bus() -> Option<String> {
+    if let Some(addr) = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().filter(|a| !a.is_empty()) {
+        return Some(addr);
+    }
+    let bus = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join("bus");
+    use std::os::unix::fs::FileTypeExt;
+    let is_socket = std::fs::metadata(&bus).map(|m| m.file_type().is_socket()).unwrap_or(false);
+    is_socket.then(|| format!("unix:path={}", bus.display()))
 }
 
 fn display_free(n: u32) -> bool {
@@ -204,18 +218,72 @@ pub fn dbus_path() -> Option<PathBuf> {
     which("dbus-daemon")
 }
 
+/// Where distributions keep the at-spi2-core helpers, in the order looked in.
+const ATSPI_DIRS: [&str; 8] = [
+    "/usr/libexec",
+    "/usr/lib/at-spi2-core",
+    "/usr/lib/at-spi2",
+    "/usr/lib/x86_64-linux-gnu/at-spi2-core",
+    "/usr/lib/aarch64-linux-gnu/at-spi2-core",
+    "/usr/lib64/at-spi2-core",
+    "/usr/libexec/at-spi2",
+    // Arch keeps its helpers directly under /usr/lib.
+    "/usr/lib",
+];
+
+fn atspi_helper(name: &str) -> Option<PathBuf> {
+    ATSPI_DIRS.iter().map(|dir| Path::new(dir).join(name)).find(|path| procs::is_executable(path))
+}
+
 pub fn atspi_launcher() -> Option<PathBuf> {
-    first_existing(&[
-        "/usr/libexec/at-spi-bus-launcher",
-        "/usr/lib/at-spi2-core/at-spi-bus-launcher",
-        "/usr/lib/at-spi2/at-spi-bus-launcher",
-        "/usr/lib/x86_64-linux-gnu/at-spi2-core/at-spi-bus-launcher",
-        "/usr/lib/aarch64-linux-gnu/at-spi2-core/at-spi-bus-launcher",
-        "/usr/lib64/at-spi2-core/at-spi-bus-launcher",
-        "/usr/libexec/at-spi2/at-spi-bus-launcher",
-        // Arch keeps its helpers directly under /usr/lib.
-        "/usr/lib/at-spi-bus-launcher",
-    ])
+    atspi_helper("at-spi-bus-launcher")
+}
+
+pub fn atspi_registryd() -> Option<PathBuf> {
+    atspi_helper("at-spi2-registryd")
+}
+
+/// A helper the lane starts (its session bus, the accessibility bus launcher
+/// and registry) runs on the lane's display and the lane's session bus, never
+/// on the user's own Wayland session.
+fn lane_session_env(cmd: &mut Command, display: &str, xauth: &Path, session_addr: &str) {
+    cmd.env("DISPLAY", display)
+        .env("XAUTHORITY", xauth)
+        .env_remove("WAYLAND_DISPLAY")
+        .env("DBUS_SESSION_BUS_ADDRESS", session_addr);
+}
+
+/// Starts the accessibility bus launcher on the lane's session bus and waits
+/// for it to answer with the accessibility bus address.
+fn spawn_a11y_bus(infra: &mut Vec<Spawned>, session_addr: &str, display: &str, xauth: &Path, dir: &Path) -> DResult<String> {
+    let launcher = atspi_launcher().ok_or_else(|| DriverError::new(code::DISPLAY_UNAVAILABLE, "at-spi2-core is not installed"))?;
+    let mut cmd = Command::new(launcher);
+    cmd.arg("--launch-immediately");
+    lane_session_env(&mut cmd, display, xauth, session_addr);
+    let spawned = procs::spawn(cmd, libc::SIGKILL, Some(&dir.join("a11y.log")))
+        .map_err(|e| DriverError::new(code::DISPLAY_UNAVAILABLE, format!("at-spi-bus-launcher did not start: {e}")))?;
+    infra.push(spawned);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match A11y::bus_address(session_addr) {
+            Ok(addr) => return Ok(addr),
+            Err(e) if Instant::now() >= deadline => return Err(e),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+/// Starts the accessibility registry itself, when the accessibility bus could
+/// not start it (the same SELinux case as `spawn_a11y_bus`).
+fn spawn_a11y_registry(infra: &mut Vec<Spawned>, session_addr: &str, a11y_addr: &str, display: &str, xauth: &Path, dir: &Path) {
+    let Some(registryd) = atspi_registryd() else { return };
+    let mut cmd = Command::new(registryd);
+    lane_session_env(&mut cmd, display, xauth, session_addr);
+    cmd.env("AT_SPI_BUS_ADDRESS", a11y_addr);
+    match procs::spawn(cmd, libc::SIGKILL, Some(&dir.join("a11y-registry.log"))) {
+        Ok(spawned) => infra.push(spawned),
+        Err(e) => log(&format!("at-spi2-registryd did not start: {e}")),
+    }
 }
 
 impl Lane {
@@ -225,7 +293,7 @@ impl Lane {
         let Some(xvfb) = xvfb_path() else {
             fail!(
                 code::DISPLAY_UNAVAILABLE,
-                "Xvfb is not installed on this Linux machine, so ADE cannot start a lane screen. Run: ade screen setup"
+                "Xvfb is not installed on this Linux machine, so DAEX cannot start a lane screen. Set up the screen from the Screen pane, or run: daex screen setup --allow-prompt"
             );
         };
         // Even sizes: the H.264 encoder works in 2x2 blocks.
@@ -298,12 +366,8 @@ impl Lane {
                 let sock = runtime_dir.join("bus");
                 let addr = format!("unix:path={}", sock.display());
                 let mut cmd = Command::new(dbus);
-                cmd.args(["--session", "--nofork", "--nopidfile"])
-                    .arg(format!("--address={addr}"))
-                    .env("DISPLAY", &display)
-                    .env("XAUTHORITY", &xauth)
-                    .env_remove("WAYLAND_DISPLAY")
-                    .env("DBUS_SESSION_BUS_ADDRESS", &addr);
+                cmd.args(["--session", "--nofork", "--nopidfile"]).arg(format!("--address={addr}"));
+                lane_session_env(&mut cmd, &display, &xauth, &addr);
                 match procs::spawn(cmd, libc::SIGKILL, Some(&dir.join("dbus.log"))) {
                     Ok(s) => {
                         infra.push(s);
@@ -323,13 +387,29 @@ impl Lane {
                 a11y_error = Some("dbus-daemon is not installed".to_string());
             }
             let a11y = match dbus_addr.as_ref() {
-                Some(addr) if atspi_launcher().is_some() => match A11y::bus_address(addr) {
-                    Ok(_) => Some(A11y::new(addr.clone())),
-                    Err(e) => {
-                        a11y_error = Some(e.message);
-                        None
+                Some(addr) if atspi_launcher().is_some() => {
+                    // The bus starts the accessibility services on first use.
+                    // Where it may not (SELinux keeps a session dbus-daemon
+                    // from running at-spi-bus-launcher: Fedora), the driver
+                    // starts them itself, as this lane's children.
+                    let found = A11y::bus_address(addr).or_else(|first| {
+                        log(&format!("lane {lane_id}: the bus did not start accessibility ({}); starting it directly", first.message));
+                        spawn_a11y_bus(infra, addr, &display, &xauth, &dir).map_err(|_| first)
+                    });
+                    match found {
+                        Ok(a11y_addr) => {
+                            if let Err(e) = A11y::start_registry(&a11y_addr) {
+                                log(&format!("lane {lane_id}: the accessibility registry did not start early: {}", e.message));
+                                spawn_a11y_registry(infra, addr, &a11y_addr, &display, &xauth, &dir);
+                            }
+                            Some(A11y::new(addr.clone()))
+                        }
+                        Err(e) => {
+                            a11y_error = Some(e.message);
+                            None
+                        }
                     }
-                },
+                }
                 Some(_) => {
                     a11y_error = Some("at-spi2-core is not installed".to_string());
                     None
@@ -379,6 +459,7 @@ impl Lane {
                 a11y,
                 a11y_error,
                 has_wm,
+                snap_xauth: Mutex::new(None),
                 infra: Mutex::new(std::mem::take(infra)),
                 apps: Mutex::new(Vec::new()),
                 x: Mutex::new(x),
@@ -475,6 +556,49 @@ impl Lane {
         }
     }
 
+    /// What a snap app needs on top of `app_env`. `snap run` asks the user's
+    /// systemd, over the user's own session bus, to track the app, and on the
+    /// lane's private bus it stops with "cannot track application process".
+    /// The snap's sandbox also cannot read the lane's Xauthority under the
+    /// hidden DAEX folder; snap copies an Xauthority file from /tmp into the
+    /// sandbox, so the app gets a private copy there. The accessibility bus
+    /// stays the lane's, so `observe` still sees the app.
+    fn snap_env(&self, cmd: &mut Command) {
+        if let Some(addr) = user_session_bus() {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
+        }
+        match self.snap_xauth() {
+            Ok(path) => {
+                cmd.env("XAUTHORITY", path);
+            }
+            Err(e) => log(&format!("lane {}: no Xauthority copy for a snap app: {}", self.lane_id, e.message)),
+        }
+    }
+
+    /// The lane's Xauthority, copied once to a new file in /tmp that only
+    /// this user can read. `create_new` refuses a file or link that another
+    /// user planted there first.
+    fn snap_xauth(&self) -> DResult<PathBuf> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut slot = self.snap_xauth.lock().unwrap();
+        if let Some(path) = slot.as_ref().filter(|p| p.is_file()) {
+            return Ok(path.clone());
+        }
+        let data = std::fs::read(&self.xauth).map_err(internal("xauthority"))?;
+        let uid = unsafe { libc::getuid() };
+        let path = PathBuf::from(format!("/tmp/daex-xauth-{uid}-{}-{}", self.display_num, hex(&random_bytes(8))));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(internal("snap xauthority"))?;
+        file.write_all(&data).map_err(internal("snap xauthority"))?;
+        *slot = Some(path.clone());
+        Ok(path)
+    }
+
     // -----------------------------------------------------------------------
     // Apps
     // -----------------------------------------------------------------------
@@ -491,6 +615,9 @@ impl Lane {
         let mut cmd = Command::new(&plan.program);
         cmd.args(&plan.args);
         self.app_env(&mut cmd);
+        if plan.snap.is_some() {
+            self.snap_env(&mut cmd);
+        }
         for (k, v) in &plan.env {
             cmd.env(k, v);
         }
@@ -551,7 +678,7 @@ impl Lane {
             "windows": fresh.iter().map(|w| self.window_json(w)).collect::<Vec<_>>(),
             "watching": fresh.is_empty(),
             "handedOff": false,
-            "message": if fresh.is_empty() { json!("The app started but has not opened a window yet. Run ade screen windows in a moment.") } else { Value::Null },
+            "message": if fresh.is_empty() { json!("The app started but has not opened a window yet. Run daex screen windows in a moment.") } else { Value::Null },
             "profileDir": plan.profile_dir.map(|p| p.display().to_string()),
             "resolvedPath": plan.program.display().to_string(),
         }))
@@ -596,6 +723,9 @@ impl Lane {
         stop_infra(&mut infra);
         let _ = std::fs::remove_dir_all(&self.runtime_dir);
         let _ = std::fs::remove_file(&self.xauth);
+        if let Some(copy) = self.snap_xauth.lock().unwrap().take() {
+            let _ = std::fs::remove_file(copy);
+        }
         json!({"destroyed": true, "releasedWindows": 0, "quitApps": quit, "appsLeftOpen": []})
     }
 

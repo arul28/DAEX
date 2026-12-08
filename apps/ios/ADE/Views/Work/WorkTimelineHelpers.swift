@@ -5311,7 +5311,7 @@ func eventCard(
         return WorkEventCardModel(
           id: envelope.id,
           kind: "notice",
-          title: "\(name) signed in again",
+          title: "\(name) signed in",
           icon: "checkmark.circle",
           tint: .success,
           timestamp: envelope.timestamp,
@@ -5325,11 +5325,11 @@ func eventCard(
         id: envelope.id,
         kind: "error",
         // The card below fixes it: a sign-in on the computer, or on ADE Cloud the account's Claude pass.
-        title: "\(name) couldn't sign in",
+        title: "\(name) isn't signed in",
         icon: "person.crop.circle.badge.exclamationmark",
         tint: .warning,
         timestamp: envelope.timestamp,
-        body: "Fix the sign-in below, and your message sends again.",
+        body: "Sign in below, and your message sends.",
         bullets: [],
         metadata: [],
         technicalDetail: detail ?? message,

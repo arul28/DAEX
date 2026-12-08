@@ -4,7 +4,7 @@ import type {
   AdeAccountMachinePairingRepairResult,
   AdeAccountMachinesResult,
 } from "../../shared/types";
-import { invalidateAccountMachines, publishAccountMachines } from "./account";
+import { accountMachinesGeneration, invalidateAccountMachines, publishAccountMachines } from "./account";
 import { runAccountDeviceLogin, type AccountDeviceLoginPrompt } from "./accountLogin";
 import {
   describeReconnectOutcome,
@@ -101,8 +101,9 @@ export function readReconnectFlow(): ReconnectFlowState {
 async function defaultReloadMachines(): Promise<AdeAccountMachinesResult | null> {
   const api = reconnectBridge();
   if (!api?.listMachines) return null;
+  const startedFor = accountMachinesGeneration();
   const next = await api.listMachines();
-  publishAccountMachines(next);
+  publishAccountMachines(next, startedFor);
   return next;
 }
 

@@ -175,7 +175,9 @@ the change.
 - Connection UI: `renderer/components/app/ConnectionsPanel.tsx`,
   `TopBar.tsx`, `IntegrationBanners.tsx`;
   `renderer/components/remoteTargets/RemoteTargetList.tsx`,
-  `remoteMachineModel.ts`, `machineSectionFold.ts`;
+  `remoteMachineModel.ts`, `machineSectionFold.ts` (the Not connected list:
+  awake computers first, then by last seen; a computer unseen for 7 days folds
+  under "Older", closed by default);
   `renderer/components/settings/SyncDevicesSection.tsx`,
   `useSyncConnections.ts`, `accountDirectorySummary.ts`,
   `BrainRepairButton.tsx`; `renderer/components/account/YourMacsCard.tsx`;

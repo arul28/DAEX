@@ -373,6 +373,9 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   // not advertise them.
   "macDesktop.stopPrivate",
   "macDesktop.stopSeat",
+  // A Linux lane screen's one-time setup, for the web client. Controller-only;
+  // the phone never calls it.
+  "macDesktop.setup",
   // Web takeover. Controller-only (never viewer-allowed), and advertised as
   // optional so a phone on an older build — or the phone at all, which is
   // view-only by product decision — simply never calls them. A host with no

@@ -18,6 +18,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { standaloneNativeHelperCandidates } from "../native/nativeHelperPaths";
 
 export const WINDOWS_CLI_LAUNCHER_BINARY = "ade-cli-launcher.exe";
 /** The env var `ade.cmd` sets so the CLI can warn about cmd.exe's line cut. */
@@ -152,6 +153,12 @@ export function resolveWindowsCliLauncherSource(input: {
     candidates.push(win.join(entryDir, "..", "native", WINDOWS_CLI_LAUNCHER_BINARY));
     candidates.push(win.join(entryDir, "..", "..", "desktop", "resources", "native", WINDOWS_CLI_LAUNCHER_BINARY));
   }
+  // A CLI-only install (`install.ps1`): the runtime archive's own native
+  // folder, then an installed DAEX app's. A brain on that runtime is one Node
+  // SEA executable, which cannot be a launcher's `exe` for a script, so it
+  // keeps the gh shim off (configureGithubShellShim); a launcher whose
+  // command is a real Node or Electron finds its exe here.
+  candidates.push(...standaloneNativeHelperCandidates({ binaryName: WINDOWS_CLI_LAUNCHER_BINARY, prefer: "runtime", platform: "win32" }));
   return candidates.map((candidate) => win.normalize(candidate)).find(exists) ?? null;
 }
 

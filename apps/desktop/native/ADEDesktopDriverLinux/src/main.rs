@@ -116,6 +116,9 @@ impl Driver {
                 "ffmpeg": ff.path.as_ref().map(|p| p.display().to_string()),
                 "encoder": ff.codec.map(|c| format!("{c:?}").to_lowercase()),
                 "missing": missing,
+                // `LINUX_BROWSER_BINARIES` in the desktop's linuxDesktopSetup.ts
+                // lists the same names (scripts/check-repo-invariants.mjs).
+                "browserMissing": launch::browser_missing(),
             },
         })
     }

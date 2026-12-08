@@ -6221,6 +6221,8 @@ describe("CTO-gated Linear sync commands", () => {
         // what `controllerAllowed` is for.
         "macDesktop.start",
         "macDesktop.stop",
+        // Setting up a Linux lane screen installs system packages.
+        "macDesktop.setup",
         "macDesktop.takeControl",
         "macDesktop.returnControl",
         "macDesktop.renewLease",

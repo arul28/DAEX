@@ -587,16 +587,16 @@ export function ProviderSignInComposer({
   const onKeyDown = cardEscapeHandler({ signingIn, cancelSignIn: cancel, responding: false, onDecline: onDismiss });
   const host = linkHost(flow.url);
   const target = need.reason === "failed-turn" ? need.signInTarget?.trim() || null : null;
-  const heading = target
-    ? `Sign in to ${target} again`
-    : need.reason === "failed-turn" ? `Sign in to ${spec.label} again` : `Sign in to ${spec.label}`;
+  // "Again" only where a sign-in is known to have expired (a named target).
+  // A failed turn is also what a computer that was never signed in reports.
+  const heading = target ? `Sign in to ${target} again` : `Sign in to ${spec.label}`;
   const startLabel = spec.via ? `Continue with ${spec.via}` : `Sign in to ${spec.label}`;
   const reason = target
     ? `${spec.label}'s sign-in to ${target} expired or was revoked on ${where}. Sign in to ${target} again in ${spec.label}'s settings, then send your message again.`
     : need.reason === "failed-turn"
     ? need.ownerLabel
       ? `${need.ownerLabel} didn't renew the ${spec.label} sign-in in time. Sign in on ${where}, or pick another model. Your message sends again as soon as you're back in.`
-      : `${spec.label} is signed out on ${where}. Your message sends again as soon as you're back in.`
+      : `${spec.label} isn't signed in on ${where}. Your message sends as soon as you sign in.`
     : spec.kind === "settings"
       ? `${spec.label} has no sign-in on ${where} yet. Set it up there, then send.`
       : `${spec.label} isn't signed in on ${where} yet.`;
@@ -795,7 +795,7 @@ export function ProviderSignInReceipt({
       logo={logo}
       state={recovered ? "done" : "not-done"}
       name={SPECS[provider]?.label ?? displayName}
-      after={recovered ? `signed in again on ${where}` : `was signed out on ${where}`}
+      after={recovered ? `signed in on ${where}` : `isn't signed in on ${where}`}
       sub={details}
     />
   );

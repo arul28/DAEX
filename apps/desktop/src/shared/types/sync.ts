@@ -3724,6 +3724,8 @@ export type SyncRemoteCommandAction =
   | "macDesktop.getStatus"
   | "macDesktop.start"
   | "macDesktop.stop"
+  // A Linux lane screen's setup (packages and a browser), from the web client.
+  | "macDesktop.setup"
   | "macDesktop.stopPrivate"
   // One accessibility observation of the lane's screen plus a phone-sized
   // element list, for a viewer's frozen "Inspect" mode. Read-only; the PNG is

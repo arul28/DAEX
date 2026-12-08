@@ -217,6 +217,26 @@ impl A11y {
         reply.body().deserialize::<String>().map_err(internal("a11y address"))
     }
 
+    /// Starts the accessibility registry on the lane's accessibility bus now.
+    /// The bus starts it on first use, and the first use is usually the
+    /// first `observe`: an app opened before that registers with no registry
+    /// and stays out of every element map until it restarts.
+    pub fn start_registry(a11y_addr: &str) -> DResult<()> {
+        let bus = zbus::blocking::connection::Builder::address(a11y_addr)
+            .map_err(internal("a11y bus address"))?
+            .build()
+            .map_err(internal("a11y bus"))?;
+        bus.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "StartServiceByName",
+            &("org.a11y.atspi.Registry", 0u32),
+        )
+        .map_err(internal("a11y registry"))?;
+        Ok(())
+    }
+
     fn connection(&self) -> DResult<zbus::blocking::Connection> {
         let mut guard = self.conn.lock().unwrap();
         if let Some(c) = guard.as_ref() {

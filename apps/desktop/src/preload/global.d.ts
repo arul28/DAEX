@@ -224,7 +224,7 @@ import type {
   MacDesktopWaitResult,
   MacDesktopWindow,
   WindowsDesktopSetupArgs,
-  WindowsDesktopSetupResult,
+  DesktopSetupResult,
   WindowsDesktopTakeoverArgs,
 } from "../shared/types/macDesktop";
 import type {
@@ -4121,7 +4121,12 @@ declare global {
         setupWindows: (
           args: WindowsDesktopSetupArgs,
           pin?: OpenProjectBinding | null,
-        ) => Promise<WindowsDesktopSetupResult>;
+        ) => Promise<DesktopSetupResult>;
+        /**
+         * ADE Web only: whether the host serves `macDesktop.setup`. The
+         * desktop leaves it out, because it can always run the setup.
+         */
+        supportsSetup?: (pin?: OpenProjectBinding | null) => boolean;
         takeoverWindows: (
           args: WindowsDesktopTakeoverArgs,
           pin?: OpenProjectBinding | null,

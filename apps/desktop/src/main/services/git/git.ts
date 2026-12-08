@@ -53,6 +53,14 @@ export { gitOwnershipReason, gitSafeDirectorySpec, parseGitOwnershipError, type 
 // and reuse it so spawn never throws ENOENT.
 let cachedGitExecutable: string | null = null;
 let gitExecutableResolution: Promise<string> | null = null;
+/**
+ * No git was found: the bare name is answered until then without a new
+ * search, and never cached. A brain started before git was installed (`daex
+ * setup` runs winget while it is up) finds it on the next search instead of
+ * failing until restart.
+ */
+let bareGitFallbackUntilMs = 0;
+const BARE_GIT_FALLBACK_RECHECK_MS = 30_000;
 const execFileAsync = promisify(execFile);
 export function selectGitExecutable(
   candidates: readonly ResolvedExecutable[],
@@ -101,6 +109,7 @@ export function shouldProbeLoginShellForGit(
 
 export async function resolveGitExecutable(): Promise<string> {
   if (cachedGitExecutable) return cachedGitExecutable;
+  if (Date.now() < bareGitFallbackUntilMs) return bareGitName();
   if (gitExecutableResolution) return await gitExecutableResolution;
   gitExecutableResolution = resolveGitExecutableUncached();
   try {
@@ -151,9 +160,14 @@ async function resolveGitExecutableUncached(): Promise<string> {
     return cachedGitExecutable;
   }
   // Fall back to bare "git" — spawn will surface the original ENOENT with a
-  // clearer pre-check error message wrapped around it.
-  cachedGitExecutable = process.platform === "win32" ? "git.exe" : "git";
-  return cachedGitExecutable;
+  // clearer pre-check error message wrapped around it. Not cached: see
+  // `bareGitFallbackUntilMs`.
+  bareGitFallbackUntilMs = Date.now() + BARE_GIT_FALLBACK_RECHECK_MS;
+  return bareGitName();
+}
+
+function bareGitName(): string {
+  return process.platform === "win32" ? "git.exe" : "git";
 }
 
 /**

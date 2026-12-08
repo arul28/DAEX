@@ -301,10 +301,21 @@ func settingsMachines(
     }
 }
 
-/// Connected first (primary, then the rest by name), then available (online
-/// first, then by name). "By name" is what the row shows: the computer, then
-/// the install line under it, so installs on one computer sit together.
-func settingsMachineSections(_ machines: [SettingsMachine]) -> (connected: [SettingsMachine], available: [SettingsMachine]) {
+/// A not-connected computer not seen for longer than this lists under "Older"
+/// (desktop `OLDER_MACHINE_AFTER_MS`).
+let settingsMachineOlderAfter: TimeInterval = 7 * 24 * 60 * 60
+
+/// Connected first (primary, then the rest by name), then available the way
+/// desktop orders it: online first, then most recently seen (never seen last),
+/// then by name. A computer not seen for `settingsMachineOlderAfter` goes to
+/// `older`, folded under one line, unless `needsAttention` keeps it in view (a
+/// connect running or failed). "By name" is what the row shows: the computer,
+/// then the install line under it, so installs on one computer sit together.
+func settingsMachineSections(
+  _ machines: [SettingsMachine],
+  now: Date = Date(),
+  needsAttention: (SettingsMachine) -> Bool = { _ in false }
+) -> (connected: [SettingsMachine], available: [SettingsMachine], older: [SettingsMachine]) {
   func byVisibleName(_ lhs: SettingsMachine, _ rhs: SettingsMachine) -> Bool {
     let titleOrder = lhs.title.localizedCaseInsensitiveCompare(rhs.title)
     if titleOrder != .orderedSame { return titleOrder == .orderedAscending }
@@ -314,11 +325,24 @@ func settingsMachineSections(_ machines: [SettingsMachine]) -> (connected: [Sett
     if lhs.isPrimary != rhs.isPrimary { return lhs.isPrimary }
     return byVisibleName(lhs, rhs)
   }
-  let available = machines.filter { !$0.isConnectedSet }.sorted { lhs, rhs in
+  let notConnected = machines.filter { !$0.isConnectedSet }.sorted { lhs, rhs in
     if lhs.online != rhs.online { return lhs.online }
+    let lhsSeen = lhs.lastSeenAt ?? .distantPast
+    let rhsSeen = rhs.lastSeenAt ?? .distantPast
+    if lhsSeen != rhsSeen { return lhsSeen > rhsSeen }
     return byVisibleName(lhs, rhs)
   }
-  return (connected, available)
+  var available: [SettingsMachine] = []
+  var older: [SettingsMachine] = []
+  for machine in notConnected {
+    let stale = !machine.online
+      && !machine.isWaking
+      && machine.updating == nil
+      && (machine.lastSeenAt.map { now.timeIntervalSince($0) > settingsMachineOlderAfter } ?? false)
+      && !needsAttention(machine)
+    if stale { older.append(machine) } else { available.append(machine) }
+  }
+  return (connected, available, older)
 }
 
 // MARK: - Actions
@@ -695,6 +719,31 @@ final class SettingsMachineController: ObservableObject {
 
 // MARK: - List
 
+/// The "Older · N" fold under Available: computers not seen for a week,
+/// folded as on desktop. The Settings list and its preview both use it.
+struct SettingsMachineOlderGroup<Row: View>: View {
+  let older: [SettingsMachine]
+  @ViewBuilder let row: (SettingsMachine) -> Row
+
+  var body: some View {
+    DisclosureGroup {
+      VStack(spacing: 0) {
+        ForEach(older) { machine in
+          ADESettingsHairline()
+          row(machine)
+        }
+      }
+    } label: {
+      Text("Older · \(older.count)")
+        .font(.subheadline)
+        .foregroundStyle(ADEColor.textSecondary)
+    }
+    .tint(ADEColor.textMuted)
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 10)
+  }
+}
+
 /// The Connected and Available sections of the Settings list.
 struct SettingsMachineSections: View {
   let syncService: SyncService
@@ -707,7 +756,9 @@ struct SettingsMachineSections: View {
 
   var body: some View {
     let machines = settingsMachines(syncService: syncService, account: account, fleet: fleet, hidden: hidden)
-    let sections = settingsMachineSections(machines)
+    let sections = settingsMachineSections(machines) { machine in
+      controller.busyMachineIds.contains(machine.id) || controller.errors[machine.id] != nil
+    }
     VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
       ADESettingsSection(
         "Connected",
@@ -730,11 +781,14 @@ struct SettingsMachineSections: View {
           }
         }
       }
-      if !sections.available.isEmpty {
+      if !sections.available.isEmpty || !sections.older.isEmpty {
         ADESettingsSection("Available", symbol: "desktopcomputer", tint: .slate) {
           ADESettingsRows {
             ForEach(sections.available) { machine in
               row(machine)
+            }
+            if !sections.older.isEmpty {
+              SettingsMachineOlderGroup(older: sections.older) { machine in row(machine) }
             }
           }
         }

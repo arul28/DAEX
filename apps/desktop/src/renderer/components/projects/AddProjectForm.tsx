@@ -5,7 +5,10 @@ import { extractError } from "../../lib/format";
 import { captureError } from "../../../shared/sentry/capture";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
-import { useAccountStatus } from "../../lib/account";
+import { useAccountMachines, useAccountStatus } from "../../lib/account";
+import { useThisMachineKey } from "../../state/accountProjectListStore";
+import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
+import { useAccountMachineConnects } from "../remoteTargets/useAccountMachineConnects";
 import { useAppStore } from "../../state/appStore";
 import { showToast } from "../app/toast/toastStore";
 import { Banner } from "../ui/notice";
@@ -22,6 +25,7 @@ import { RepoField, inputStyle, sectionLabelStyle } from "./AddProjectRepoField"
 import {
   copyMachines,
   existingCopiesForRepo,
+  existingCopyInProjects,
   expandRepoInput,
   isGitHubRepoUrl,
   joinMachinePath,
@@ -78,7 +82,49 @@ export type AddProjectFormProps = {
 type RowState =
   | { kind: "job"; job: CopyJob }
   | { kind: "existing"; copy: ExistingCopy }
-  | { kind: "available" };
+  /** A chosen machine that was not connected, connecting now. */
+  | { kind: "connecting" }
+  /** `connectError`: the last connect of this machine failed, and why. */
+  | { kind: "available"; connectError: string | null };
+
+/**
+ * The key each row's tick and folder are kept under: the machine's account
+ * key, which stays the same when its row turns from the account's entry
+ * (`account:<key>`) into its connection (the target id) — the snapshot can
+ * list the connection before the connect answers. Else (no account key, or
+ * two saved connections of one machine) the row's id. `initialMachineIds` are
+ * row ids, so a lookup also tries `machineId`.
+ */
+function rowKeysOf(machines: readonly CopyMachine[]): (machine: CopyMachine) => string {
+  const counts = new Map<string, number>();
+  for (const machine of machines) {
+    if (machine.machineKey) counts.set(machine.machineKey, (counts.get(machine.machineKey) ?? 0) + 1);
+  }
+  return (machine) => (machine.machineKey && counts.get(machine.machineKey) === 1 ? `key:${machine.machineKey}` : machine.machineId);
+}
+
+/**
+ * What Add needs from a computer it just connected, before cloning there: a
+ * copy it already has (its project list may not have reached the snapshot
+ * yet, and a clone over it fails), and its default folder (a clone with no
+ * folder fails on ADE Web).
+ */
+async function readConnectedMachine(
+  repoKey: string,
+  machine: CopyMachine,
+): Promise<{ copy: ExistingCopy | null; defaultParentDir: string | null }> {
+  const targetId = machine.targetId;
+  if (!targetId) return { copy: null, defaultParentDir: null };
+  const [projects, defaultParentDir] = await Promise.all([
+    Promise.resolve(window.ade?.remoteRuntime?.listProjects?.(targetId) ?? []).catch((error: unknown) => {
+      // Unknown: the clone itself then says when a copy is there.
+      captureError(error, { fingerprint: ["add-project", "list-projects-after-connect"], level: "warning", handled: true });
+      return [];
+    }),
+    readMachineDefaultParentDir(targetId),
+  ]);
+  return { copy: existingCopyInProjects(repoKey, targetId, projects), defaultParentDir };
+}
 
 /** "A", "A and B", "A, B and C". */
 function listNames(names: readonly string[]): string {
@@ -136,8 +182,12 @@ function addOutcomeLine(state: {
  * (`useAdeCloudTabFollowsCopy`). A computer with no copy can still be picked
  * later, when work starts on it.
  *
- * Only connected computers are listed: the form never connects to or wakes
- * one. Signed out (or an address only the cloning computer can read), and
+ * Connected computers are listed, and so is every computer the account sees
+ * awake that is not connected here (`copyMachines` with the account list).
+ * Choosing one of those connects it (`window.ade.machines.connect`, which
+ * pairs through the account like the Connections panel's Connect); Add waits
+ * for a connect still running. The form never wakes a computer that is
+ * asleep or off. Signed out (or an address only the cloning computer can read), and
  * when adding a copy of an open project (`opensCopy`), the form opens a copy
  * instead: the first ticked one once its clone ends, else one already there.
  */
@@ -155,13 +205,23 @@ export function AddProjectForm({
   const { status: accountStatus, loading: accountLoading } = useAccountStatus();
   const [recents, setRecents] = useState<RecentProjectSummary[] | null>(null);
   const [urlInput, setUrlInput] = useState(initialUrl ?? "");
+  /** By `rowKey` (or a row id from `initialMachineIds`). */
   const [ticked, setTicked] = useState<Set<string>>(() => new Set(initialMachineIds ?? []));
+  /** The parent folder of each row's copy, by `rowKey`. */
   const [parentByMachine, setParentByMachine] = useState<Record<string, string>>({});
-  const [editingMachineId, setEditingMachineId] = useState<string | null>(null);
+  /** The `rowKey` of the row whose folder field is open. */
+  const [editingRowKey, setEditingRowKey] = useState<string | null>(null);
   const [submitted, setSubmitted] = useState(false);
   /** The machine whose copy opens once its clone ends (no project tab to open). */
   const [waitingOnId, setWaitingOnId] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
+  /** Connects of chosen machines that were not connected, by account key. */
+  const { states: connectStates, connect: connectKey } = useAccountMachineConnects();
+  /** Add waits for chosen machines to connect. */
+  const [connectingForAdd, setConnectingForAdd] = useState(false);
+  const thisMachineKey = useThisMachineKey(!webMode);
+  const accountMachines = useAccountMachines(true).machines;
+  const cloudIndex = useAdeCloudLaneComputers();
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -211,14 +271,87 @@ export function AddProjectForm({
     () => existingCopiesForRepo(repoKey, { recents: recents ?? [], snapshot }),
     [recents, repoKey, snapshot],
   );
-  // This computer first, then the connected computers as saved. A computer
-  // that is not connected is not listed, unless a clone this window started
+  // This computer first, then the connected computers as saved, then the
+  // computers the account sees awake that are not connected here. One that is
+  // neither is not listed, unless a clone or a connect this window started
   // there still has something to say.
-  const machines = useMemo(
-    () => copyMachines(snapshot, { includeLocal: !webMode })
-      .filter((machine) => machine.online || jobByMachine.has(machine.machineId)),
-    [jobByMachine, snapshot, webMode],
-  );
+  const machines = useMemo(() => {
+    // The desktop lists its own account entry only once it knows its key, so
+    // this computer never shows twice. ADE Cloud computers are not the person's own.
+    const account = webMode || thisMachineKey
+      ? { machines: accountMachines, thisMachineKey, cloudIndex }
+      : null;
+    const listed: CopyMachine[] = [];
+    const seen = new Set<string>();
+    for (const machine of copyMachines(snapshot, { includeLocal: !webMode, account })) {
+      // Connected by this form, before the snapshot lists the connection.
+      const connect = machine.machineKey ? connectStates[machine.machineKey] : undefined;
+      const targetId = machine.targetId == null && connect?.status === "connected" ? connect.targetId : null;
+      const row: CopyMachine = targetId ? { ...machine, machineId: targetId, targetId, online: true } : machine;
+      if (seen.has(row.machineId)) continue;
+      seen.add(row.machineId);
+      if (row.online || row.accountOnline || jobByMachine.has(row.machineId) || connect) {
+        listed.push(row);
+      }
+    }
+    return listed;
+  }, [accountMachines, cloudIndex, connectStates, jobByMachine, snapshot, thisMachineKey, webMode]);
+
+  const rowKey = useMemo(() => rowKeysOf(machines), [machines]);
+  // A row's key changes when a second saved connection of its machine comes
+  // or goes: its tick and folder move with it, by the row's own id.
+  const lastKeyByRow = useRef(new Map<string, string>());
+  useEffect(() => {
+    const moves: Array<[string, string]> = [];
+    for (const machine of machines) {
+      const key = rowKey(machine);
+      const previous = lastKeyByRow.current.get(machine.machineId);
+      if (previous && previous !== key) moves.push([previous, key]);
+      lastKeyByRow.current.set(machine.machineId, key);
+    }
+    if (!moves.length) return;
+    setTicked((current) => {
+      let next: Set<string> | null = null;
+      for (const [from, to] of moves) {
+        if (!current.has(from)) continue;
+        next ??= new Set(current);
+        next.delete(from);
+        next.add(to);
+      }
+      return next ?? current;
+    });
+    setParentByMachine((current) => {
+      let next: Record<string, string> | null = null;
+      for (const [from, to] of moves) {
+        if (current[from] === undefined || current[to] !== undefined) continue;
+        next ??= { ...current };
+        next[to] = current[from];
+        delete next[from];
+      }
+      return next ?? current;
+    });
+  }, [machines, rowKey]);
+  const isTicked = (machine: CopyMachine) => ticked.has(rowKey(machine)) || ticked.has(machine.machineId);
+  const folderOf = (machine: CopyMachine): string | undefined =>
+    parentByMachine[rowKey(machine)] ?? parentByMachine[machine.machineId];
+  const setFolder = (machine: CopyMachine, value: string) => {
+    const key = rowKey(machine);
+    setParentByMachine((current) => {
+      const next = { ...current, [key]: value };
+      if (machine.machineId !== key) delete next[machine.machineId];
+      return next;
+    });
+  };
+  const setTick = (machine: CopyMachine, next: boolean) => {
+    const key = rowKey(machine);
+    setTicked((current) => {
+      const updated = new Set(current);
+      updated.delete(key);
+      updated.delete(machine.machineId);
+      if (next) updated.add(key);
+      return updated;
+    });
+  };
 
   const rowState = useCallback(
     (machine: CopyMachine): RowState => {
@@ -226,13 +359,33 @@ export function AddProjectForm({
       if (job) return { kind: "job", job };
       const copy = existing.get(machine.machineId);
       if (copy) return { kind: "existing", copy };
-      return { kind: "available" };
+      if (!machine.isLocal && !machine.online && !machine.machineKey) {
+        return { kind: "available", connectError: "Connect it from Connections first." };
+      }
+      const connect = machine.machineKey ? connectStates[machine.machineKey] : undefined;
+      if (connect?.status === "connecting") return { kind: "connecting" };
+      return { kind: "available", connectError: connect?.status === "failed" ? connect.reason : null };
     },
-    [existing, jobByMachine],
+    [connectStates, existing, jobByMachine],
   );
 
+  /**
+   * Connects a chosen machine that is not connected; answers it as connected,
+   * or null when the connect failed (its row then says why, and its tick
+   * goes). One connect per machine at a time.
+   */
+  const connectRow = async (machine: CopyMachine): Promise<CopyMachine | null> => {
+    if (!machine.machineKey) return null;
+    const targetId = await connectKey(machine.machineKey, machine.name).done;
+    if (!targetId) {
+      if (mountedRef.current) setTick(machine, false);
+      return null;
+    }
+    return { ...machine, machineId: targetId, targetId, online: true };
+  };
+
   // The default folder of each machine, read once per machine, and only from
-  // a machine that is connected: this form never connects to or wakes one.
+  // a machine that is connected: this form never dials one just to read it.
   const fetchedDefaultsRef = useRef(new Set<string>());
   const onlineTargetsKey = machines
     .filter((machine) => machine.online && !machine.isLocal)
@@ -245,10 +398,11 @@ export function AddProjectForm({
       && (machine.isLocal || machine.targetId != null));
     for (const machine of wanted) {
       fetchedDefaultsRef.current.add(machine.machineId);
+      const key = rowKey(machine);
       // A machine that cannot say uses its own default when it clones.
       void readMachineDefaultParentDir(machine.targetId).then((value) => {
         if (!mountedRef.current || !value) return;
-        setParentByMachine((current) => (current[machine.machineId] ? current : { ...current, [machine.machineId]: value }));
+        setParentByMachine((current) => (current[key] || current[machine.machineId] ? current : { ...current, [key]: value }));
       });
     }
     // Keyed on the connected machines, not the list object: a snapshot tick
@@ -256,12 +410,15 @@ export function AddProjectForm({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [onlineTargetsKey]);
 
-  // An offline machine is listed only with a job, so a ticked available row is online.
-  const cloneableTicked = machines.filter(
-    (machine) => ticked.has(machine.machineId) && rowState(machine).kind === "available",
-  );
+  // A ticked row that is not connected (awake per the account, or still
+  // connecting) is connected before its clone starts.
+  const cloneableTicked = machines.filter((machine) => {
+    if (!isTicked(machine)) return false;
+    const kind = rowState(machine).kind;
+    return kind === "available" || kind === "connecting";
+  });
   const tickedNames = cloneableTicked.map(machineLabel);
-  const localNeedsFolder = cloneableTicked.some((machine) => machine.isLocal && !parentByMachine[machine.machineId]);
+  const localNeedsFolder = cloneableTicked.some((machine) => machine.isLocal && !folderOf(machine));
 
   /** A copy that is there now, on a connected computer. */
   const openNowTarget = (() => {
@@ -281,7 +438,7 @@ export function AddProjectForm({
   // can change before Retry. The ready callback still opens a retried copy.
   const waitingOnMachine = waitingOnId ? machines.find((machine) => machine.machineId === waitingOnId) ?? null : null;
   const waiting = waitingOnId != null && jobByMachine.get(waitingOnId)?.status !== "failed";
-  const busy = addingToAccount || waiting;
+  const busy = addingToAccount || waiting || connectingForAdd;
   const canAdd = Boolean(repoKey)
     && folderName.length > 0
     && !localNeedsFolder
@@ -338,7 +495,7 @@ export function AddProjectForm({
    * No project tab to open: open a copy. The first ticked one once its clone
    * ends (what the line under the list promised), else one already there.
    */
-  const openCopyFallback = (started: readonly CopyMachine[], notice?: () => void) => {
+  const openCopyFallback = (started: readonly CopyMachine[], thereNow: CopyOpenTarget | null, notice?: () => void) => {
     const first = started[0];
     if (first && repoKey) {
       setWaitingOnId(first.machineId);
@@ -348,19 +505,53 @@ export function AddProjectForm({
       });
       return;
     }
-    if (openNowTarget) void openTarget(openNowTarget, notice);
+    if (thereNow) void openTarget(thereNow, notice);
   };
 
   const handleAdd = async () => {
     if (!repoKey || !canAdd) return;
     setOpenError(null);
-    const started = [...cloneableTicked];
-    for (const machine of started) {
+    // The folders as chosen now, by the row the person ticked.
+    let chosen = cloneableTicked.map((machine) => ({ machine, parentDir: folderOf(machine) ?? null }));
+    // A copy that is there now: on a connected computer, or found on one this add connected.
+    let thereNow = openNowTarget;
+    // Computers not connected yet, and ones this form connected (whose
+    // project list and folder may not have arrived yet).
+    const connectedByForm = (machine: CopyMachine) =>
+      machine.machineKey != null && connectStates[machine.machineKey]?.status === "connected";
+    const unconnected = chosen.filter(({ machine }) => !machine.isLocal && (!machine.online || connectedByForm(machine)));
+    if (unconnected.length > 0) {
+      setConnectingForAdd(true);
+      const connected = await Promise.all(unconnected.map(async ({ machine }) => {
+        const done = machine.online ? machine : await connectRow(machine);
+        return done ? { machine: done, ...(await readConnectedMachine(repoKey, done)) } : null;
+      }));
+      if (!mountedRef.current) return;
+      setConnectingForAdd(false);
+      // A computer that did not connect says why on its row, and nothing is
+      // added yet: the person sees it before choosing again.
+      if (connected.some((entry) => entry == null)) return;
+      const byChosenId = new Map(unconnected.map(({ machine }, index) => [machine.machineId, connected[index]!] as const));
+      chosen = chosen.flatMap((entry) => {
+        const done = byChosenId.get(entry.machine.machineId);
+        if (!done) return [entry];
+        // Its project list had not arrived when the person chose it: a copy
+        // already there is opened, not cloned over.
+        if (done.copy) {
+          thereNow ??= existingTarget(done.machine, done.copy);
+          return [];
+        }
+        // Its folder was not known before it connected: its default now.
+        return [{ machine: done.machine, parentDir: entry.parentDir ?? done.defaultParentDir }];
+      });
+    }
+    const started = chosen.map(({ machine }) => machine);
+    for (const { machine, parentDir } of chosen) {
       startCopyJob({
         repoKey,
         url: repoUrl,
         name: folderName,
-        parentDir: parentByMachine[machine.machineId] ?? null,
+        parentDir,
         displayName: folderName,
         machine: { machineId: machine.machineId, name: machine.name, targetId: machine.targetId },
       });
@@ -374,7 +565,7 @@ export function AddProjectForm({
       const added = await addToAccount(repoUrl, {
         openTab: true,
         // Signed out: the copies still open, as before the account kept projects.
-        quietIfNoAccount: started.length > 0 || openNowTarget != null,
+        quietIfNoAccount: started.length > 0 || thereNow != null,
         ...(started.length > 0 ? { successMessage: `Cloning on ${listNames(started.map(machineLabel))}.` } : {}),
       });
       // Added: the tab is open and the form closed. Closed: another account
@@ -393,7 +584,7 @@ export function AddProjectForm({
       // The account lists the project too; the copy does not wait for it.
       void addToAccount(repoUrl, { openTab: false });
     }
-    openCopyFallback(started, notice);
+    openCopyFallback(started, thereNow, notice);
   };
 
   const chooseLocalFolder = async (machine: CopyMachine) => {
@@ -402,9 +593,9 @@ export function AddProjectForm({
     try {
       const picked = await choose({
         title: "Choose where the copy goes",
-        defaultPath: parentByMachine[machine.machineId] || undefined,
+        defaultPath: folderOf(machine) || undefined,
       });
-      if (picked) setParentByMachine((current) => ({ ...current, [machine.machineId]: picked }));
+      if (picked) setFolder(machine, picked);
     } catch (error) {
       // The picker closing with an error leaves the folder as it was.
       captureError(error, { fingerprint: ["add-project", "choose-folder"], level: "warning", handled: true });
@@ -423,7 +614,8 @@ export function AddProjectForm({
   // The add was handed off, or a clone still runs: the form only closes now.
   const handedOff = submitted || jobs.some((job) => job.status === "cloning");
   let addLabel = opensCopy ? "Add copy" : "Add project";
-  if (addingToAccount) addLabel = "Adding…";
+  if (connectingForAdd) addLabel = "Connecting…";
+  else if (addingToAccount) addLabel = "Adding…";
   else if (waiting) addLabel = "Cloning…";
   else if (opensOnly) addLabel = "Open";
 
@@ -463,33 +655,28 @@ export function AddProjectForm({
                 machine={machine}
                 first={index === 0}
                 state={rowState(machine)}
-                ticked={ticked.has(machine.machineId)}
+                ticked={isTicked(machine)}
                 repoName={folderName}
-                folder={parentByMachine[machine.machineId] ?? ""}
-                editing={editingMachineId === machine.machineId}
+                folder={folderOf(machine) ?? ""}
+                editing={editingRowKey === rowKey(machine)}
                 locked={busy}
-                onToggle={(next) =>
-                  setTicked((current) => {
-                    const updated = new Set(current);
-                    if (next) updated.add(machine.machineId);
-                    else updated.delete(machine.machineId);
-                    return updated;
-                  })
-                }
+                onToggle={(next) => {
+                  setTick(machine, next);
+                  // Choosing a computer that is not connected connects it now.
+                  if (next && !machine.isLocal && !machine.online) void connectRow(machine);
+                }}
                 onEditFolder={() => {
                   if (machine.isLocal) {
                     void chooseLocalFolder(machine);
                     return;
                   }
-                  setEditingMachineId((current) => (current === machine.machineId ? null : machine.machineId));
+                  setEditingRowKey((current) => (current === rowKey(machine) ? null : rowKey(machine)));
                 }}
-                onFolderChange={(value) =>
-                  setParentByMachine((current) => ({ ...current, [machine.machineId]: value }))
-                }
+                onFolderChange={(value) => setFolder(machine, value)}
                 onRetry={(job) => {
                   // The folder the row shows now, which the person may have changed after the failure.
-                  const folder = parentByMachine[machine.machineId]?.trim();
-                  setEditingMachineId((current) => (current === machine.machineId ? null : current));
+                  const folder = folderOf(machine)?.trim();
+                  setEditingRowKey((current) => (current === rowKey(machine) ? null : current));
                   retryCopyJob(job.key, folder ? { parentDir: folder } : {});
                 }}
               />
@@ -669,8 +856,8 @@ function MachineRow({
           </span>
         );
         // A retry calls the machine, so it waits until the machine is
-        // connected again: this form never connects to or wakes one. The
-        // folder can change first (a folder that does not exist, no access).
+        // connected again: only choosing a computer connects it. The folder
+        // can change first (a folder that does not exist, no access).
         trailing = machine.online ? (
           <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
             {changeFolderButton}
@@ -688,6 +875,10 @@ function MachineRow({
       }
       break;
     }
+    case "connecting":
+      lead = glyph(<CircleNotch size={13} weight="bold" className="animate-spin" />);
+      detail = <span style={detailStyle}>Connecting…</span>;
+      break;
     case "existing":
       lead = glyph(<CheckCircle size={14} weight="regular" color={COLORS.textMuted} />);
       detail = (
@@ -707,7 +898,11 @@ function MachineRow({
           style={{ width: 14, height: 14, margin: 1, flexShrink: 0, accentColor: "var(--color-accent)", cursor: locked ? "default" : "pointer" }}
         />
       );
-      detail = (
+      detail = state.connectError ? (
+        <span style={{ ...detailStyle, color: COLORS.danger }} title={state.connectError}>
+          {state.connectError}
+        </span>
+      ) : (
         <span style={{ ...pathStyle, opacity: ticked ? 1 : 0.75 }} title={destination || undefined}>
           {destination || "Default folder"}
         </span>
@@ -731,7 +926,7 @@ function MachineRow({
       {trailing}
     </label>
   ) : (
-    <div style={rowStyle} aria-live={state.kind === "job" ? "polite" : undefined}>
+    <div style={rowStyle} aria-live={state.kind === "job" || state.kind === "connecting" ? "polite" : undefined}>
       {lead}
       {name}
       {detail}

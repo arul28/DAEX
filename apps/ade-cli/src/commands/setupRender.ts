@@ -20,6 +20,8 @@ export type SetupStepId =
   | "native"
   | "tools"
   | "account"
+  | "git"
+  | "screen"
   | "desktop";
 
 /** `ok`/`skipped`/`failed` deliberately mirror ConnectStepState in ./connect. */
@@ -276,6 +278,8 @@ const NEXT_ACTION_PURPOSE: Record<SetupStepId, string> = {
   native: `reinstall the ${BRAND.NAME} runtime`,
   tools: "fetch the agent CLIs",
   account: "link this machine to your account",
+  git: "install git, which cloning a project needs",
+  screen: "set up the lane screen (a virtual display and a browser)",
   desktop: "install the desktop app",
 };
 

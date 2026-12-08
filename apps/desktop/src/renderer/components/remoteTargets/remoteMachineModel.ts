@@ -44,6 +44,8 @@ import {
   type AccountMachineRefusalCode,
 } from "../../../shared/accountMachineRefusal";
 import { BRAND } from "../../../shared/brand";
+import { accountMachinePresence } from "../../../shared/machinePresence";
+import { isAdeCloudComputer, type AdeCloudIndexState } from "../../state/adeCloudLaneIndex";
 import { REMOTE_SERVICE_PATTERN } from "../../../shared/runtimeErrors";
 
 // ---------------------------------------------------------------------------
@@ -992,6 +994,42 @@ export function accountMachineForTarget(
   if (paired) return paired;
   if (target.pairedMachine?.machineKey?.trim()) return null;
   return machines.find((machine) => accountMachineMatchesTarget(machine, target)) ?? null;
+}
+
+/**
+ * The account's computers a surface offers to connect when picked: every one
+ * the directory sees awake that has no live connection here (connected or
+ * connecting), never this computer (`thisMachineKey`, when known) and never an
+ * ADE Cloud computer. One per machine key, in the directory's order. Add
+ * project and the Run on menu both list these, so they cannot disagree.
+ */
+export function unconnectedAwakeAccountMachines(
+  machines: readonly AdeAccountMachine[],
+  snapshot: RemoteRuntimeConnectionSnapshot | null | undefined,
+  opts: {
+    thisMachineKey: string | null;
+    cloudIndex: Pick<AdeCloudIndexState, "computers" | "cloudComputers">;
+  },
+): AdeAccountMachine[] {
+  const live = new Set<AdeAccountMachine>();
+  for (const connection of snapshot?.connections ?? []) {
+    if (connection.state !== "connected" && connection.state !== "connecting") continue;
+    const machine = accountMachineForTarget(machines, connection.target);
+    if (machine) live.add(machine);
+  }
+  const ownKey = opts.thisMachineKey?.trim().toLowerCase() || null;
+  const seen = new Set<string>();
+  const out: AdeAccountMachine[] = [];
+  for (const machine of machines) {
+    const key = machine.machineKey.trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    if (live.has(machine) || accountMachinePresence(machine) !== "online") continue;
+    if (ownKey && key.toLowerCase() === ownKey) continue;
+    if (isAdeCloudComputer({ machineKey: key }, opts.cloudIndex)) continue;
+    out.push(machine);
+  }
+  return out;
 }
 
 /** True when an account machine is the same host as a locally-discovered machine. */

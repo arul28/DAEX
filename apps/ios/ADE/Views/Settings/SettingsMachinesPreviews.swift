@@ -117,6 +117,13 @@ struct SettingsMachinesPreviewHost: View {
       lastSeenAt: Date().addingTimeInterval(-19 * 3600), hiddenIdentity: "windows", detail: nil, projects: [],
       computerName: "windows", install: "ADE"
     ),
+    // Not seen for 12 days: folds under "Older · 1" in Available.
+    SettingsMachine(
+      id: "old-air", name: "Old MacBook Air · ADE", symbol: "laptopcomputer", machineKey: nil,
+      account: nil, link: .available, online: false, isAsleep: false,
+      lastSeenAt: Date().addingTimeInterval(-12 * 24 * 3600), hiddenIdentity: "old-air", detail: nil, projects: [],
+      computerName: "Old MacBook Air", install: "ADE"
+    ),
   ]
 
   private func row(_ machine: SettingsMachine) -> some View {
@@ -194,6 +201,9 @@ struct SettingsMachinesPreviewHost: View {
           ADESettingsSection("Available") {
             ADESettingsRows {
               ForEach(sections.available) { row($0) }
+              if !sections.older.isEmpty {
+                SettingsMachineOlderGroup(older: sections.older) { row($0) }
+              }
             }
           }
           ADESettingsSection("App") {

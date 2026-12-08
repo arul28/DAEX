@@ -3092,6 +3092,21 @@ export async function createAdeRuntime(args: {
               ? `No ${BRAND.NAME} Desktop is attached to this computer. Open the page on your own screen instead: daex screen start --text, then daex screen open ${url} --text (then daex screen observe --text).`
               : `Or open the page on this lane's own screen: daex screen open ${url} --text (then daex screen observe --text).`
             : null),
+          // A machine driven from the web or the phone has no desktop to take
+          // an agent's page; its lane screen does. A scout's screen is the
+          // scout's own to start, so it keeps the next step instead. The
+          // forwarder calls this only for a chat with its own lane.
+          openOnOwnScreen: scoutSeats ? null : async ({ url, laneId, chatSessionId }) => {
+            if (!macDesktopService?.supportsLaneDisplaySync()) return null;
+            const opened = await macDesktopService.openOnLaneScreen({ laneId, url, chatSessionId });
+            // Null: a Windows private screen that would wait for a sign-in at
+            // the PC. The main desktop is the person's to give, on a card.
+            return opened ?? {
+              nextStep: `This lane's own screen on this PC cannot start with nobody at the PC (no saved password, setup not finished, or the PC is locked or busy). `
+                + `Ask the user for the main desktop instead, with a card in this chat: ${BRAND.CLI} screen start --shared --reason "<what for>" --text, `
+                + `then ${BRAND.CLI} screen open ${url} --text (then ${BRAND.CLI} screen observe --text).`,
+            };
+          },
           machineName: resolveBrowserMachineName,
           describeOwners: async ({ chatSessionIds, laneIds }) => {
             const chats: Record<string, string> = {};

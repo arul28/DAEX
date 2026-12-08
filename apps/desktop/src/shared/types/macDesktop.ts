@@ -390,6 +390,17 @@ export type MacDesktopOpenResult = {
   resolvedPath?: string | null;
 };
 
+/**
+ * A web page an agent's `browser open` put on its lane's own screen, because
+ * no DAEX Desktop took it (`openOnLaneScreen`). The browser answer and the
+ * CLI's `opened_on_lane_screen` line read this shape.
+ */
+export type LaneScreenOpenResult = {
+  laneId: string;
+  appName: string | null;
+  windows: Array<{ id: number; title: string | null }>;
+};
+
 /** `ade screen focus|minimize|close --window <id>`. Windows hosts only. */
 export type MacDesktopWindowAction = "focus" | "minimize" | "close";
 
@@ -1569,6 +1580,12 @@ export type LinuxDesktopHostReport = {
   missing: string[];
   /** `x264` or `openh264`: the H.264 encoder the system ffmpeg offers. */
   encoder: string | null;
+  /**
+   * No browser is installed, so the screen cannot open a page. Setup installs
+   * Chromium with the packages. In a status always set (from the helper when
+   * it says, else the brain's own check); absent from an older host.
+   */
+  browserMissing?: boolean;
 };
 
 /**
