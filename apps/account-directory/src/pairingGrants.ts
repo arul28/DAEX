@@ -104,12 +104,16 @@ export async function mintPairingGrant(
  */
 async function reservePairingGrant(
   env: PairingGrantEnv,
-  args: { userId: string; machineKey: string; grant: string; nowMs: number },
+  args: { userId: string; machineKey: string; grant: string; nowMs: number; minIssuedAtMs?: number | null },
 ): Promise<boolean> {
+  const minIssuedAtMs = typeof args.minIssuedAtMs === "number" && Number.isFinite(args.minIssuedAtMs)
+    ? args.minIssuedAtMs
+    : 0;
   const result = await env.DB.prepare(`
     update machine_pairing_grants
        set reserved_at = ?
      where grant_hash = ? and user_id = ? and machine_key = ? and expires_at > ?
+       and created_at >= ?
        and (reserved_at is null or reserved_at <= ?)
   `).bind(
     args.nowMs,
@@ -117,6 +121,7 @@ async function reservePairingGrant(
     args.userId,
     args.machineKey,
     args.nowMs,
+    minIssuedAtMs,
     args.nowMs - PAIRING_GRANT_RESERVATION_MS,
   ).run();
   return (result.meta.changes ?? 0) === 1;
@@ -201,14 +206,21 @@ export type PairingProof =
 async function acquirePairingProof(
   env: PairingGrantEnv,
   args: PairingProofArgs,
+  options?: { minIssuedAtMs?: number | null },
 ): Promise<PairingProof> {
-  if (args.freshInteractiveAuthentication) return { kind: "claim" };
+  const minIssuedAtMs = typeof options?.minIssuedAtMs === "number" && Number.isFinite(options.minIssuedAtMs)
+    ? options.minIssuedAtMs
+    : null;
+  const claimFreshEnough = args.freshInteractiveAuthentication
+    && (minIssuedAtMs == null || (args.authenticatedAtMs != null && args.authenticatedAtMs >= minIssuedAtMs));
+  if (claimFreshEnough) return { kind: "claim" };
   if (!args.pairing || !args.pairingGrant) return { kind: "none" };
   const reserved = await reservePairingGrant(env, {
     userId: args.userId,
     machineKey: args.machineKey,
     grant: args.pairingGrant,
     nowMs: args.nowMs,
+    minIssuedAtMs,
   });
   return reserved
     ? { kind: "grant", grant: args.pairingGrant, reservedAt: args.nowMs }
@@ -222,6 +234,8 @@ export type PairingProofArgs = {
   pairing: boolean;
   pairingGrant: string | null;
   freshInteractiveAuthentication: boolean;
+  /** Lower-bound epoch ms of interactive authentication from `auth_time`/`fva`, when present. */
+  authenticatedAtMs?: number | null;
   nowMs: number;
 };
 
@@ -238,7 +252,7 @@ export type PairingProofArgs = {
  */
 export type PairingProofBroker = {
   /** Establish the proof, at most once per request. Cheap on every later call. */
-  prove(): Promise<PairingProof>;
+  prove(options?: { minIssuedAtMs?: number | null }): Promise<PairingProof>;
   /** Spend a reserved grant for good. Still proof afterwards, never spendable again. */
   consume(): Promise<void>;
   /** Put a reserved grant back byte for byte; nothing is proven any more. */
@@ -255,8 +269,8 @@ export function createPairingProofBroker(
   // supersedes duplicates in the same breath must not pay for the proof twice.
   let proof: PairingProof | null = null;
   return {
-    async prove(): Promise<PairingProof> {
-      proof ??= await acquirePairingProof(env, args);
+    async prove(options?: { minIssuedAtMs?: number | null }): Promise<PairingProof> {
+      proof ??= await acquirePairingProof(env, args, options);
       return proof;
     },
     async consume(): Promise<void> {

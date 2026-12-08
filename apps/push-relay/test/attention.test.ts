@@ -241,6 +241,7 @@ class SqliteD1Database {
         "../migrations/0015_machine_sign_out.sql",
         "../migrations/0016_vault_where.sql",
         "../migrations/0017_attention_perf_indexes.sql",
+        "../migrations/0018_machine_restore_timestamps.sql",
       ]) {
         this.native.exec(readFileSync(new URL(migration, import.meta.url), "utf8"));
       }
@@ -8184,7 +8185,7 @@ describe("account deletion purge", () => {
       expect(count(database, "attention_revoked_machines", secondaryKey)).toBe(0);
 
       // Owned machine key gets upserted with sign_out = 1.
-      const upsertReq = new Request(`https://push.example/directory/accounts/${CLERK_USER}/machines/machine-active?upsert=1`, { method: "DELETE", headers });
+      const upsertReq = new Request(`https://push.example/directory/accounts/${CLERK_USER}/machines/machine-active?upsert=1&at=${Date.parse("2026-12-08T12:05:00.000Z")}`, { method: "DELETE", headers });
       expect((await handleDirectoryAccountPurge(upsertReq, env, new URL(upsertReq.url)))?.status).toBe(200);
       for (const key of [primaryKey, secondaryKey]) {
         const revoked = row<{ sign_out: number }>(
@@ -8195,6 +8196,14 @@ describe("account deletion purge", () => {
         );
         expect(revoked?.sign_out).toBe(1);
       }
+
+      // After a newer restore, a delayed sign-out with an older ?at= must not re-block the machine.
+      await database.prepare("delete from attention_revoked_machines where machine_key = ?").bind("machine-active").run();
+      await database.prepare("insert into attention_machine_restores (user_id, machine_key, restored_at) values (?, ?, ?)").bind(primaryKey, "machine-active", "2026-12-08T12:10:00.000Z").run();
+      const staleUpsertReq = new Request(`https://push.example/directory/accounts/${CLERK_USER}/machines/machine-active?upsert=1&at=${Date.parse("2026-12-08T12:05:00.000Z")}`, { method: "DELETE", headers });
+      expect((await handleDirectoryAccountPurge(staleUpsertReq, env, new URL(staleUpsertReq.url)))?.status).toBe(200);
+      expect(count(database, "attention_revoked_machines", primaryKey)).toBe(0);
+      expect(count(database, "attention_revoked_machines", secondaryKey)).toBe(0);
     } finally {
       database.close();
     }

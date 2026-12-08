@@ -88,6 +88,7 @@ export type StoredRevocation = {
   user_id: string;
   machine_key: string;
   device_id: string | null;
+  reason?: string | null;
   revoked_at: number;
 };
 
@@ -514,6 +515,7 @@ export class FakeD1Database {
         machine_key: revocation?.machine_key ?? null,
         device_id: revocation?.device_id ?? null,
         revoked_at: revocation?.revoked_at ?? null,
+        reason: revocation?.reason ?? null,
         // No deletion here: the gate's deleted-account half runs on real SQL in cloudAccount.test.ts.
         account_deleted_at: null,
       } as T;
@@ -705,12 +707,13 @@ export class FakeD1Database {
       // User, machine, and expiry are all in the WHERE clause, plus "not held
       // by another in-flight registration", so a worker that loosens any of
       // them fails here instead of being absorbed.
-      const [reservedAt, grantHash, userId, machineKey, nowMs, staleBefore] = values;
+      const [reservedAt, grantHash, userId, machineKey, nowMs, minIssuedAtMs, staleBefore] = values;
       const row = this.pairingGrants.find((entry) =>
         entry.grant_hash === grantHash
         && entry.user_id === userId
         && entry.machine_key === machineKey
         && entry.expires_at > Number(nowMs)
+        && entry.created_at >= Number(minIssuedAtMs)
         && (entry.reserved_at === null || entry.reserved_at <= Number(staleBefore))
       );
       if (!row) return 0;
@@ -763,6 +766,9 @@ export class FakeD1Database {
         revoked_at: Number(revokedAt),
       });
       return 1;
+    }
+    if (normalized.includes("delete from pending_relay_sign_outs")) {
+      return 0;
     }
     if (normalized.includes("delete from revoked_machines")) {
       const [userId, machineKey] = values;

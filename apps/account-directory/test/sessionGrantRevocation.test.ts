@@ -209,7 +209,9 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
     expect(db.rows("select user_id, machine_key, device_id, reason, sign_out from revoked_machines")).toEqual([
       { user_id: "user_1", machine_key: "machine-1", device_id: "dev-1", reason: "session_revoked", sign_out: 1 },
     ]);
-    expect(relayDeletes).toEqual(["https://relay.test/directory/accounts/user_1/machines/machine-1?upsert=1"]);
+    expect(relayDeletes).toHaveLength(1);
+    expect(relayDeletes[0]).toMatch(/^https:\/\/relay\.test\/directory\/accounts\/user_1\/machines\/machine-1\?upsert=1&at=\d+$/);
+    expect(db.rows("select * from pending_relay_sign_outs")).toEqual([]);
   });
 
   it("ignores id_token sid when subject disagrees or aud lacks CLERK_OAUTH_CLIENT_ID", async () => {
@@ -338,19 +340,24 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
       env,
     );
     expect(first.status).toBe(502);
+    expect(revokedAtClerk.sort()).toEqual(["rt_b", "rt_first", "rt_old"]);
+    expect(db.rows("select machine_key from pending_relay_sign_outs order by machine_key")).toEqual([
+      { machine_key: "machine-b" },
+      { machine_key: "machine-first-time" },
+    ]);
     expect(db.rows("select machine_key from revoked_machines order by machine_key")).toEqual([
       { machine_key: "machine-b" },
       { machine_key: "machine-first-time" },
     ]);
 
-    // Relay recovers -> webhook retry succeeds, revokes all three old grants, spares machine-a.
+    // Relay recovers -> webhook retry drains pending_relay_sign_outs independently of grant rows, spares machine-a.
     relayOk = true;
     const second = await handleSignupAnalyticsRequest(
       signedWebhook({ type: "session.removed", data: { id: "sess_old", user_id: "user_1" } }),
       env,
     );
     expect(second.status).toBe(200);
-    expect(revokedAtClerk.sort()).toEqual(["rt_b", "rt_first", "rt_old"]);
+    expect(db.rows("select * from pending_relay_sign_outs")).toEqual([]);
     expect(db.rows("select machine_key, clerk_session_id from machine_grants")).toEqual([
       { machine_key: "machine-a", clerk_session_id: "sess_new" },
     ]);

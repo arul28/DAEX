@@ -138,6 +138,27 @@ function interactiveAuthenticationAgeMs(payload: JWTPayload, nowMs: number): num
   return null;
 }
 
+function interactiveAuthenticationTimeMs(payload: JWTPayload, nowMs: number): number | null {
+  const authTime = (payload as { auth_time?: unknown }).auth_time;
+  if (typeof authTime === "number" && Number.isFinite(authTime) && authTime > 0) {
+    return authTime * 1_000;
+  }
+  const factorVerificationAge = (payload as { fva?: unknown }).fva;
+  if (Array.isArray(factorVerificationAge)) {
+    const firstFactorMinutes = factorVerificationAge[0];
+    if (
+      typeof firstFactorMinutes === "number"
+      && Number.isFinite(firstFactorMinutes)
+      && firstFactorMinutes >= 0
+    ) {
+      // `fva[0]` is rounded down to whole minutes, so the earliest instant the
+      // factor could have been verified is `(fva[0] + 1)` minutes ago.
+      return nowMs - (firstFactorMinutes + 1) * 60_000;
+    }
+  }
+  return null;
+}
+
 /**
  * Did this token prove an interactive authentication inside the freshness
  * bound? Fails closed: a token with no authentication-time claim is treated as
@@ -228,6 +249,8 @@ export type CallerAuthenticationResult =
     userId: string;
     /** Proven-recent interactive sign-in; the only thing `pairing` is honored on. */
     freshInteractiveAuthentication: boolean;
+    /** Lower-bound epoch ms of interactive authentication from `auth_time`/`fva`, or null. */
+    authenticatedAtMs: number | null;
     /** When this access token was issued (`iat`, epoch ms); null when it names none. */
     tokenIssuedAtMs: number | null;
   }
@@ -241,10 +264,12 @@ export async function authenticate(
   if (!token) return { ok: false, reason: "missing bearer token" };
   try {
     const payload = await verifyCallerTokenPayload(token, env);
+    const nowMs = Date.now();
     return {
       ok: true,
       userId: payload.sub as string,
-      freshInteractiveAuthentication: hasFreshInteractiveAuthentication(payload, Date.now()),
+      freshInteractiveAuthentication: hasFreshInteractiveAuthentication(payload, nowMs),
+      authenticatedAtMs: interactiveAuthenticationTimeMs(payload, nowMs),
       tokenIssuedAtMs: typeof payload.iat === "number" && Number.isFinite(payload.iat) ? payload.iat * 1_000 : null,
     };
   } catch (error) {

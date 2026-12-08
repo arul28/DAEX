@@ -259,17 +259,16 @@ export async function handleSignupAnalyticsRequest(
         userId: sessionUserId,
         sessionId: rawSessionId,
         nowMs: Date.now(),
-        onMachinesSignedOut: relayConfigured
-          ? async (machineKeys) => {
-            let allOk = true;
-            for (const machineKey of machineKeys) {
-              const relay = await signOutRelayMachine(env, sessionUserId, machineKey, { upsert: true });
-              if (!relay.ok) {
-                allOk = false;
-                reportCloudFailure("directory.session_revoke_relay_failed", { userId: sessionUserId, message: relay.reason }, "directory");
-              }
+        syncRelaySignOut: relayConfigured
+          ? async (entry) => {
+            const relay = await signOutRelayMachine(env, entry.userId, entry.machineKey, {
+              upsert: true,
+              revokedAtMs: entry.revokedAtMs,
+            });
+            if (!relay.ok) {
+              reportCloudFailure("directory.session_revoke_relay_failed", { userId: entry.userId, message: relay.reason }, "directory");
             }
-            return allOk;
+            return relay.ok;
           }
           : undefined,
       });

@@ -93,7 +93,7 @@ export type DeviceAuthorizationRequestOptions = {
     sessionId: string;
     machineKey: string | null;
     refreshToken: string;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
 };
 
 export type DeviceAuthorizationRow = {
@@ -319,15 +319,30 @@ export async function cleanupExpiredDeviceAuthorizations(
   env: DeviceAuthorizationEnv,
   now = Date.now(),
 ): Promise<number> {
+  // Expire codes past their deadline so clients can never redeem them, while
+  // keeping any refresh_token + clerk_session_id belonging to an already-ended
+  // session until session cleanup or cron finishes revoking it at Clerk.
   const expired = await env.DB.prepare(`
     update device_authorizations
        set status = 'expired', code_verifier = null, oauth_state_hash = null,
-           access_token = null, refresh_token = null, clerk_session_id = null
+           access_token = null,
+           refresh_token = case
+             when clerk_session_id is not null
+               and exists (select 1 from revoked_sessions where clerk_session_id = device_authorizations.clerk_session_id)
+             then refresh_token
+             else null
+           end,
+           clerk_session_id = case
+             when clerk_session_id is not null
+               and exists (select 1 from revoked_sessions where clerk_session_id = device_authorizations.clerk_session_id)
+             then clerk_session_id
+             else null
+           end
      where expires_at <= ? and status in ('pending', 'approved')
   `).bind(now).run();
   const deletedAuthorizations = await env.DB.prepare(`
     delete from device_authorizations
-     where expires_at <= ? and status in ('expired', 'consumed', 'error')
+     where expires_at <= ? and status in ('expired', 'consumed', 'error') and refresh_token is null
   `).bind(now - DEVICE_AUTHORIZATION_RETENTION_MS).run();
   const deletedRateLimits = await env.DB.prepare(`
     delete from device_approval_rate_limits where window_started_at <= ?
@@ -726,43 +741,91 @@ async function handleDeviceCallback(
     : null;
   const clerkSessionId = verifiedSession?.sessionId ?? null;
 
+  const cancelRevokedSession = async (session: { userId: string; sessionId: string }): Promise<Response> => {
+    let handled = !refreshToken;
+    if (refreshToken && options.revokeEarlySessionGrant) {
+      handled = await options.revokeEarlySessionGrant({
+        userId: session.userId,
+        sessionId: session.sessionId,
+        machineKey: row.machine_key,
+        refreshToken,
+      }).catch(() => false);
+    }
+    // Keep the exchanged refresh token and session id on the non-redeemable
+    // `error` row when both escrow and direct revoke failed so webhook retry
+    // or the minute cron can still revoke it at Clerk.
+    await env.DB.prepare(`
+      update device_authorizations
+         set status = 'error', error_message = ?, code_verifier = null, oauth_state_hash = null,
+             access_token = null, refresh_token = ?, clerk_session_id = ?
+       where device_code = ? and status = 'pending'
+    `).bind(
+      "This sign-in session was ended before approval completed.",
+      handled ? null : refreshToken,
+      handled ? null : session.sessionId,
+      row.device_code,
+    ).run();
+    return approvalMessage("Sign-in cancelled", "That sign-in session ended. Return to DAEX and try again.", 400);
+  };
+
   if (verifiedSession) {
     const alreadyRevoked = await env.DB.prepare(
       "select 1 as hit from revoked_sessions where user_id = ? and clerk_session_id = ?",
     ).bind(verifiedSession.userId, verifiedSession.sessionId).first<{ hit: number }>().catch(() => null);
     if (alreadyRevoked) {
-      if (refreshToken && options.revokeEarlySessionGrant) {
-        await options.revokeEarlySessionGrant({
-          userId: verifiedSession.userId,
-          sessionId: verifiedSession.sessionId,
-          machineKey: row.machine_key,
-          refreshToken,
-        }).catch(() => {});
-      }
-      await env.DB.prepare("update device_authorizations set status = 'error', error_message = ? where device_code = ? and status = 'pending'")
-        .bind("This sign-in session was ended before approval completed.", row.device_code)
-        .run();
-      return approvalMessage("Sign-in cancelled", "That sign-in session ended. Return to DAEX and try again.", 400);
+      return await cancelRevokedSession(verifiedSession);
     }
   }
 
-  const approved = await env.DB.prepare(`
-    update device_authorizations
-       set status = 'approved', access_token = ?, refresh_token = ?, token_type = ?,
-           expires_in = ?, approved_at = ?, clerk_session_id = ?,
-           code_verifier = null, oauth_state_hash = null
-     where device_code = ? and status = 'pending' and expires_at > ?
-  `).bind(
-    accessToken,
-    refreshToken,
-    nonEmptyString(tokenBody.token_type) ?? "Bearer",
-    expiresIn,
-    now,
-    clerkSessionId,
-    row.device_code,
-    now,
-  ).run();
-  if (changes(approved) < 1) return approvalMessage("Code unavailable", "Return to DAEX and start sign-in again.", 409);
+  // Enforce the tombstone check atomically inside the approval transition so a
+  // concurrent session webhook cannot be raced between the read above and write.
+  const approved = verifiedSession
+    ? await env.DB.prepare(`
+        update device_authorizations
+           set status = 'approved', access_token = ?, refresh_token = ?, token_type = ?,
+               expires_in = ?, approved_at = ?, clerk_session_id = ?,
+               code_verifier = null, oauth_state_hash = null
+         where device_code = ? and status = 'pending' and expires_at > ?
+           and not exists (select 1 from revoked_sessions where user_id = ? and clerk_session_id = ?)
+      `).bind(
+        accessToken,
+        refreshToken,
+        nonEmptyString(tokenBody.token_type) ?? "Bearer",
+        expiresIn,
+        now,
+        clerkSessionId,
+        row.device_code,
+        now,
+        verifiedSession.userId,
+        verifiedSession.sessionId,
+      ).run()
+    : await env.DB.prepare(`
+        update device_authorizations
+           set status = 'approved', access_token = ?, refresh_token = ?, token_type = ?,
+               expires_in = ?, approved_at = ?, clerk_session_id = ?,
+               code_verifier = null, oauth_state_hash = null
+         where device_code = ? and status = 'pending' and expires_at > ?
+      `).bind(
+        accessToken,
+        refreshToken,
+        nonEmptyString(tokenBody.token_type) ?? "Bearer",
+        expiresIn,
+        now,
+        clerkSessionId,
+        row.device_code,
+        now,
+      ).run();
+  if (changes(approved) < 1) {
+    if (verifiedSession) {
+      const racedRevoked = await env.DB.prepare(
+        "select 1 as hit from revoked_sessions where user_id = ? and clerk_session_id = ?",
+      ).bind(verifiedSession.userId, verifiedSession.sessionId).first<{ hit: number }>().catch(() => null);
+      if (racedRevoked) {
+        return await cancelRevokedSession(verifiedSession);
+      }
+    }
+    return approvalMessage("Code unavailable", "Return to DAEX and start sign-in again.", 409);
+  }
   return approvalMessage("You're signed in", "Go back to DAEX.");
 }
 
@@ -791,7 +854,19 @@ async function handleDeviceToken(
     await env.DB.prepare(`
       update device_authorizations
          set status = 'expired', code_verifier = null, oauth_state_hash = null,
-             access_token = null, refresh_token = null, clerk_session_id = null
+             access_token = null,
+             refresh_token = case
+               when clerk_session_id is not null
+                 and exists (select 1 from revoked_sessions where clerk_session_id = device_authorizations.clerk_session_id)
+               then refresh_token
+               else null
+             end,
+             clerk_session_id = case
+               when clerk_session_id is not null
+                 and exists (select 1 from revoked_sessions where clerk_session_id = device_authorizations.clerk_session_id)
+               then clerk_session_id
+               else null
+             end
        where device_code = ? and status in ('pending', 'approved')
     `).bind(deviceCode).run();
     return json({ error: "expired" }, { status: 400 });
@@ -834,10 +909,14 @@ async function handleDeviceToken(
     oauth_client_id: oauth.clientId,
   };
 
+  // Refuse redemption atomically when the approving Clerk session already has
+  // a tombstone in `revoked_sessions`, even if the webhook sweep has not yet
+  // expired this row.
   const consumed = await env.DB.prepare(`
     update device_authorizations
        set status = 'consumed', consumed_at = ?, access_token = null, refresh_token = null, clerk_session_id = null
      where device_code = ? and device_secret_hash = ? and status = 'approved'
+       and (clerk_session_id is null or not exists (select 1 from revoked_sessions where clerk_session_id = device_authorizations.clerk_session_id))
   `).bind(now, deviceCode, suppliedSecretHash).run();
   if (changes(consumed) < 1) return json({ error: "invalid_grant" }, { status: 401 });
 

@@ -23,3 +23,19 @@ create table if not exists revoked_sessions (
 
 create index if not exists idx_revoked_sessions_revoked_at
   on revoked_sessions (revoked_at);
+
+create index if not exists idx_revoked_sessions_session
+  on revoked_sessions (clerk_session_id);
+
+-- Pending push-relay sign-out notifications tracked independently of
+-- `machine_grants` so Clerk grant revocation and relay retry never block or
+-- erase each other.
+create table if not exists pending_relay_sign_outs (
+  user_id text not null,
+  machine_key text not null,
+  revoked_at integer not null,
+  primary key (user_id, machine_key)
+);
+
+create index if not exists idx_pending_relay_sign_outs_revoked_at
+  on pending_relay_sign_outs (revoked_at);
