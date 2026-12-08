@@ -73,6 +73,8 @@ export function legacyCodexStallFor(
   };
 }
 export type TurnRecoveryState = "recovering" | "recovered" | "failed";
+/** A turn-health card's actions other than Resume (which reports on its own). */
+export type TurnHealthCardAction = Exclude<AgentChatTurnRecoveryAction, "resume_turn">;
 
 /** The part of the chat service's session this module reads. */
 export type QuietTurnSession = {
@@ -104,6 +106,12 @@ export type QuietTurnHandlerDeps<TManaged extends QuietTurnSession> = {
    * turn that has waited on the person past the quiet threshold.
    */
   raiseWaitingAttention?: (managed: TManaged, message: string) => void;
+  /**
+   * A person's action on a turn-health card went through or failed (never
+   * Resume, never the parent's mirrored copy). For product analytics: no
+   * chat, turn, or message.
+   */
+  onRecoveryOutcome?: (managed: TManaged, event: { action: TurnHealthCardAction; outcome: "completed" | "failed" }) => void;
   /**
    * A provider with its own reading of the silence (Codex's app-server).
    * Returns true when it handled the silence itself.
@@ -396,6 +404,9 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       });
     };
     emitTo(managed);
+    if (args.state !== "recovering" && action !== "resume_turn" && !args.automatic) {
+      deps.onRecoveryOutcome?.(managed, { action, outcome: args.state === "recovered" ? "completed" : "failed" });
+    }
     // A quiet card is mirrored into the orchestration parent (`postCard`), so
     // its progress is too: the parent's copy shows "Restarting…" and becomes
     // its receipt like the child's. A Resume card lives only in the child.

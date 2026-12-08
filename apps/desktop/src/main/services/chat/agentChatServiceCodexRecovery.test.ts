@@ -99,7 +99,9 @@ describe("createAgentChatService", () => {
       mockState.codexInitializeResult = { userAgent: "codex_app_server/0.162.1" };
       // The card's progress, and how many interrupts Codex had been sent when each step was said.
       const progress: Array<{ state: string; interruptsSent: number }> = [];
+      const recovered: unknown[] = [];
       const { service } = createService({
+        onTurnRecovered: (event: unknown) => recovered.push(event),
         onEvent: (envelope: AgentChatEventEnvelope) => {
           if (envelope.event.type !== "turn_recovery") return;
           progress.push({
@@ -121,6 +123,8 @@ describe("createAgentChatService", () => {
       // Every client draws "Restarting…" before Codex is touched, then the outcome.
       expect(progress.map((step) => step.state)).toEqual(["recovering", "recovered"]);
       expect(progress[0]?.interruptsSent).toBe(0);
+      // One content-free analytics outcome per click, with the provider only.
+      expect(recovered).toEqual([{ provider: "codex", action: "restart_resume", outcome: "completed" }]);
       expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/interrupt")).toBe(true);
       expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/resume"
         && (payload.params as any)?.threadId === "thread-1")).toBe(true);

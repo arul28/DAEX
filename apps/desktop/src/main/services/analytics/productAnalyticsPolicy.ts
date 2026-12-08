@@ -509,6 +509,13 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // A user resumed an interrupted turn (outcome completed | re_asked). Never
   // the chat, the turn, or why it stopped.
   "turn_resumed",
+  // A user acted on a quiet or stalled turn's card (outcome completed |
+  // failed): Restart, Keep waiting, or Codex's nudge or same-server retry.
+  // Never the chat, the turn, or the message.
+  "turn_restarted",
+  "turn_kept_waiting",
+  "turn_nudged",
+  "turn_retried",
   "new_lane_launch",
   // One event after Codex realtime answers a chat's voice offer. It is scoped
   // to a chat session locally; no audio, transcript, or voice preferences.

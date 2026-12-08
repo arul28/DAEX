@@ -165,6 +165,26 @@ export function chatAccentContrast(accentColor?: string | null): string {
   return trimmed && isLightChatAccent(trimmed) ? "#1c1917" : "#ffffff";
 }
 
+/** The agent card's surface (dark in both themes), and the ink a too-faint accent becomes. */
+const AGENT_CARD_SURFACE: Rgb = { r: 0x17, g: 0x18, b: 0x1d };
+const AGENT_CARD_INK = "#E7E5E4";
+
+/**
+ * A provider's colour as a filled button on the dark agent card, readable:
+ * the brand colour while the card can tell it apart (WCAG contrast at least
+ * 1.6), otherwise the card's ink, as Cursor's and Pi's near-black would vanish.
+ * `ink` is whichever of black or white reads better on that fill. The desktop
+ * twin of the iPhone's `ADEColor.readableAccentFill`.
+ */
+export function readableAccentOnAgentCard(accent: string | null | undefined): { fill: string; ink: string } {
+  const parsed = parseColor(accent ?? "") ?? parseColor(NEUTRAL_CHAT_ACCENT)!;
+  const fill = contrastRatio(parsed, AGENT_CARD_SURFACE) >= 1.6 ? toHex(parsed) : AGENT_CARD_INK;
+  const fillRgb = parseColor(fill)!;
+  const white = { r: 255, g: 255, b: 255 };
+  const black = { r: 0, g: 0, b: 0 };
+  return { fill, ink: contrastRatio(white, fillRgb) >= contrastRatio(black, fillRgb) ? "#ffffff" : "#1c1917" };
+}
+
 /**
  * The accent the surface actually paints for a given chrome tint — neutral
  * tint swaps `--chat-accent` to gray, so contrast for content on that fill

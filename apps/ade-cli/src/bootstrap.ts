@@ -277,6 +277,7 @@ import {
   captureChatAccountSwitchedAnalytics,
   captureFallbackChainAnalytics,
   captureTurnResumedAnalytics,
+  captureTurnRecoveryAnalytics,
   captureNewLaneLaunchAnalytics,
   capturePendingInputDismissedAnalytics,
   captureSessionImportAnalytics,
@@ -3967,6 +3968,13 @@ export async function createAdeRuntime(args: {
         onTurnResumed: ({ provider, outcome }) => captureTurnResumedAnalytics({
           analytics: productAnalyticsService,
           surface: "api",
+          outcome,
+          provider,
+        }),
+        onTurnRecovered: ({ provider, action, outcome }) => captureTurnRecoveryAnalytics({
+          analytics: productAnalyticsService,
+          surface: "api",
+          action,
           outcome,
           provider,
         }),

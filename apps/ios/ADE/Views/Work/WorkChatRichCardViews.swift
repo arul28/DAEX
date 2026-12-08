@@ -1945,9 +1945,15 @@ struct WorkTurnHealthCardView: View {
 
   @State private var pendingAction: String?
   @State private var errorMessage: String?
+  @Environment(\.colorScheme) private var colorScheme
 
   private var isResume: Bool { card.recoveryContext?.resumableReason != nil }
-  private var accent: Color { isResume ? ADEColor.accent : ADEColor.warning }
+  /// The provider's own colour, as on desktop; filled buttons use the
+  /// readable version (Cursor's near-black and Codex's warm white would vanish).
+  private var accent: Color { ADEColor.providerChatAccent(for: provider) }
+  private var primaryFill: (fill: Color, label: Color) {
+    ADEColor.readableAccentFill(accent, dark: colorScheme == .dark)
+  }
 
   private var providerName: String {
     guard card.recoveryContext?.providerNeutral == true else { return "Codex" }
@@ -2065,10 +2071,10 @@ struct WorkTurnHealthCardView: View {
     }
     .padding(12)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(ADEColor.cardBackground.opacity(0.82), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    .background(ADEColor.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     .overlay(
       RoundedRectangle(cornerRadius: 14, style: .continuous)
-        .stroke(accent.opacity(0.28), lineWidth: 1)
+        .stroke(ADEColor.glassBorder, lineWidth: 1)
     )
     .accessibilityElement(children: .contain)
     .accessibilityLabel(headline)
@@ -2076,28 +2082,30 @@ struct WorkTurnHealthCardView: View {
 
   private var header: some View {
     HStack(alignment: .top, spacing: 9) {
-      Image(systemName: isResume ? "arrow.clockwise" : "hourglass")
-        .font(.system(size: 13, weight: .semibold))
-        .foregroundStyle(.white)
-        .frame(width: 28, height: 28)
-        .background(accent.opacity(0.7), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .accessibilityHidden(true)
+      // The provider's real logo is the tile; the state is a small glyph by the headline.
+      WorkProviderBareLogo(
+        provider: provider,
+        fallbackSymbol: providerIcon(provider ?? ""),
+        tint: accent,
+        size: 17
+      )
+      .frame(width: 28, height: 28)
+      .background(ADEColor.textSecondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+      .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 2) {
-        HStack(spacing: 5) {
-          WorkProviderBareLogo(
-            provider: provider,
-            fallbackSymbol: providerIcon(provider ?? ""),
-            tint: accent,
-            size: 12
-          )
-          Text(providerName)
-            .font(.caption2)
-            .foregroundStyle(ADEColor.textSecondary)
+        Text(providerName)
+          .font(.caption2)
+          .foregroundStyle(ADEColor.textSecondary)
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+          Image(systemName: isResume ? "arrow.clockwise" : "hourglass")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.textMuted)
+            .accessibilityHidden(true)
+          Text(headline)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+            .lineLimit(2)
         }
-        Text(headline)
-          .font(.subheadline.weight(.semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(2)
       }
       Spacer(minLength: 0)
     }
@@ -2139,25 +2147,25 @@ struct WorkTurnHealthCardView: View {
     } label: {
       HStack(spacing: 5) {
         if busy {
-          ProgressView().controlSize(.mini).tint(primary ? .white : accent)
+          ProgressView().controlSize(.mini).tint(primary ? primaryFill.label : ADEColor.textSecondary)
         }
         Text(busy ? text.busy : text.label)
           .font(.footnote.weight(.semibold))
           .lineLimit(1)
       }
-      .foregroundStyle(primary ? Color.white : quiet ? ADEColor.textSecondary : accent)
+      .foregroundStyle(primary ? primaryFill.label : quiet ? ADEColor.textSecondary : ADEColor.textPrimary)
       .padding(.horizontal, 12)
       .frame(minHeight: 44)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .background(
-      primary ? accent : quiet ? Color.clear : accent.opacity(0.08),
+      primary ? primaryFill.fill.opacity(busy ? 0.6 : 1) : Color.clear,
       in: RoundedRectangle(cornerRadius: 10, style: .continuous)
     )
     .overlay(
       RoundedRectangle(cornerRadius: 10, style: .continuous)
-        .stroke(quiet ? Color.clear : accent.opacity(primary ? 0.4 : 0.22), lineWidth: 1)
+        .stroke(primary || quiet ? Color.clear : ADEColor.glassBorder, lineWidth: 1)
     )
     .disabled(!canRecover || busyAction != nil)
     .accessibilityLabel(text.label)
