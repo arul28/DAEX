@@ -74954,8 +74954,14 @@ export function createAgentChatService(args: {
           ? evaluateCopilotPermissionPolicy(hostPermissionPolicy, request, prompt, {
               planMode: mode === "plan",
               resolvePath: (root, candidate) => {
+                // Relative targets run from Copilot's lane worktree cwd, never from
+                // an arbitrary subfolder sandboxRoot.
+                if (!path.isAbsolute(candidate) && !target.laneWorktreePath) return null;
+                const absoluteTarget = path.isAbsolute(candidate)
+                  ? candidate
+                  : path.resolve(target.laneWorktreePath, candidate);
                 try {
-                  return resolvePathWithinRoot(root, candidate, { allowMissing: true });
+                  return resolvePathWithinRoot(root, absoluteTarget, { allowMissing: true });
                 } catch {
                   return null;
                 }

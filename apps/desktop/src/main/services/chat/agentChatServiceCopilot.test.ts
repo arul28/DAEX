@@ -219,8 +219,32 @@ describe("copilot chat runtime", () => {
       decision: "decline",
     } as never);
     await expect(bypassAsk).resolves.toMatchObject({ copilotPersonAnswer: true, answer: { kind: "reject" } });
+    // Relative file without `resolvedPath` is resolved from the lane worktree,
+    // not from a subfolder `sandboxRoot`, so `config.json` outside `sandboxDir` still prompts.
+    const relativeOutside = strictChat.ask({ kind: "write", fileName: "config.json" });
+    await waitFor(() => strictChat.cards().length === 3);
+    const relativeCard = strictChat.cards()[2]!.event as { itemId: string };
+    await strictChat.harness.service.respondToInput({
+      sessionId: strictChat.session.id,
+      itemId: relativeCard.itemId,
+      decision: "decline",
+    } as never);
+    await expect(relativeOutside).resolves.toMatchObject({ copilotPersonAnswer: true, answer: { kind: "reject" } });
     // Capability report for Copilot reports `best-effort` rather than `unsupported`.
     expect(strictChat.session.permissionCapability?.level).toBe("best-effort");
+
+    // Under `fallback: "deny"`, an explicit allow on `toolName` (`bash`) is not
+    // rejected just because `kind` (`shell`) didn't match `allowedTools`.
+    const denyFallbackChat = await openCopilotChat("ask", {
+      permissionPolicy: { allowedTools: ["bash"], fallback: "deny" },
+    });
+    await expect(denyFallbackChat.ask({ kind: "shell", toolName: "bash", fullCommandText: "echo hi" })).resolves.toEqual({
+      kind: "approve-once",
+      approvedInteractively: false,
+    });
+    await expect(denyFallbackChat.ask({ kind: "shell", toolName: "zsh", fullCommandText: "echo hi" })).resolves.toMatchObject({
+      kind: "reject",
+    });
   });
 
   // Who answered decides whether Copilot records the decision as the

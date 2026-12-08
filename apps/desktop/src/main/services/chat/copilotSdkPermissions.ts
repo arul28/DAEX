@@ -252,12 +252,13 @@ export function evaluateCopilotPermissionPolicy(
       paths = resolved;
     }
   }
-  const evalOne = (toolName: string): PermissionPolicyDecision => evaluatePermissionPolicy(effectivePolicy, {
-    toolName,
-    provider: "copilot",
-    paths,
-    ...(options.platform ? { platform: options.platform } : {}),
-  });
+  const evalOne = (toolName: string, activePolicy: AgentChatPermissionPolicy = effectivePolicy): PermissionPolicyDecision =>
+    evaluatePermissionPolicy(activePolicy, {
+      toolName,
+      provider: "copilot",
+      paths,
+      ...(options.platform ? { platform: options.platform } : {}),
+    });
 
   let decision: PermissionPolicyDecision;
   if (kind === "mcp") {
@@ -265,12 +266,18 @@ export function evaluateCopilotPermissionPolicy(
     decision = serverName
       ? (rawToolName ? evalOne(`mcp:${serverName}:${rawToolName}`) : evaluateMcpToolApprovalPolicy(effectivePolicy, serverName, null))
       : evalOne(rawToolName ?? "mcp");
+  } else if (rawToolName && rawToolName.toLowerCase() !== kind.toLowerCase()) {
+    // Evaluate explicit deny/allow rules across both `toolName` and `kind`
+    // without letting `fallback: "deny"` on the secondary alias reject a tool
+    // explicitly allowed under the primary name; apply `fallback` only when
+    // neither name matched an explicit rule.
+    const explicitPolicy: AgentChatPermissionPolicy = { ...effectivePolicy, fallback: "ask" };
+    const verdicts = [rawToolName, kind].map((name) => evalOne(name, explicitPolicy));
+    if (verdicts.includes("deny")) decision = "deny";
+    else if (verdicts.includes("allow")) decision = "allow";
+    else decision = effectivePolicy.fallback === "deny" ? "deny" : "ask";
   } else {
-    const candidates = rawToolName && rawToolName.toLowerCase() !== kind.toLowerCase()
-      ? [rawToolName, kind]
-      : [rawToolName ?? kind];
-    const verdicts = candidates.map(evalOne);
-    decision = verdicts.includes("deny") ? "deny" : verdicts.includes("allow") ? "allow" : "ask";
+    decision = evalOne(rawToolName ?? kind);
   }
 
   if (decision === "allow" && (request.requestSandboxBypass === true || prompt?.requestSandboxBypass === true)) {
