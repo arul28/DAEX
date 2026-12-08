@@ -1912,8 +1912,6 @@ struct WorkEventCardView: View, Equatable {
 /// Turn-health labels: `AGENT_CARD_LABELS` in
 /// `apps/desktop/src/shared/agentCard.ts` (docs/features/chat/agent-cards.md).
 extension WorkAgentCardLabels {
-  static let restarting = "Restarting…"
-  static let stillWaitingOnYou = "Still waiting on you"
   static func healthRestart(_ agent: String) -> String { "Restart \(agent)" }
   static let healthKeepWaiting = "Keep waiting"
   static let healthNudge = "Send nudge"
