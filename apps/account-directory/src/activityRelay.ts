@@ -186,8 +186,15 @@ export async function signOutRelayMachine(
   env: RelayAccountPurgeEnv,
   userId: string,
   machineKey: string,
+  options?: { upsert?: boolean; revokedAtMs?: number },
 ): Promise<ActivityRelayOutcome> {
-  return await sendDirectoryDelete(env, `/directory/accounts/${encodeURIComponent(userId)}/machines/${encodeURIComponent(machineKey)}`);
+  const params = new URLSearchParams();
+  if (options?.upsert) params.set("upsert", "1");
+  if (typeof options?.revokedAtMs === "number" && Number.isFinite(options.revokedAtMs) && options.revokedAtMs > 0) {
+    params.set("at", String(Math.floor(options.revokedAtMs)));
+  }
+  const query = params.size > 0 ? `?${params.toString()}` : "";
+  return await sendDirectoryDelete(env, `/directory/accounts/${encodeURIComponent(userId)}/machines/${encodeURIComponent(machineKey)}${query}`);
 }
 
 /** The slice of the env an account purge needs. The binding may be missing; the purge then fails closed. */

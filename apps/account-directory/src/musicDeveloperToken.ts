@@ -2,6 +2,7 @@ import { importPKCS8, SignJWT } from "jose";
 
 import { authenticate, type CallerTokenEnv } from "./callerToken";
 import { logMusicDeveloperTokenRequest } from "./logging";
+import { refuseSignedOutMachine } from "./machineGrants";
 
 /**
  * `GET /music/developer-token`: an Apple Music developer token for a signed-in
@@ -28,6 +29,7 @@ const MAX_TTL_SECONDS = 15_777_000;
 const reissueMarginSeconds = (ttl: number): number => Math.min(7 * 24 * 60 * 60, Math.floor(ttl / 2));
 
 export type MusicDeveloperTokenEnv = CallerTokenEnv & {
+  DB?: D1Database;
   /** PKCS#8 PEM of the MusicKit `.p8` key. A secret. */
   MUSICKIT_PRIVATE_KEY?: string;
   MUSICKIT_KEY_ID?: string;
@@ -107,6 +109,10 @@ export async function handleMusicDeveloperTokenRequest(
     const status = authentication.reason === "authentication unavailable" ? 503 : 401;
     return finish(json({ error: authentication.reason }, status), authentication.reason);
   }
+  const signedOut = env.DB
+    ? await refuseSignedOutMachine(request, authentication.userId, { DB: env.DB }, { tokenIssuedAtMs: authentication.tokenIssuedAtMs })
+    : null;
+  if (signedOut) return finish(signedOut, signedOut.status === 401 ? "account_token_stale" : "machine_signed_out");
   try {
     const minted = await mintMusicDeveloperToken(env);
     if (!minted) return finish(json({ error: MUSIC_DEVELOPER_TOKEN_ERRORS.unavailable }, 503), "not_configured");

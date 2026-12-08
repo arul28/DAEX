@@ -169,7 +169,7 @@ describe("device authorization bridge", () => {
     const env = makeEnv();
     const now = Date.parse("2026-07-14T12:00:00.000Z");
     const deviceSecret = "daemon-device-secret-with-at-least-32-bytes";
-    const escrowGrant = vi.fn(async (_args: { accessToken: string; refreshToken: string; machineKey: string }) => store());
+    const escrowGrant = vi.fn(async (_args: { accessToken: string; refreshToken: string; machineKey: string | null; clerkSessionId?: string | null }) => store());
     const created = await handleRequest(
       request("POST", "/device/code", undefined, { device_secret: deviceSecret, machine_key: "machine-a" }),
       env,

@@ -3,6 +3,7 @@ import { authenticate, type CallerTokenEnv } from "./callerToken";
 import { fail, json } from "./cloud/http";
 import { reportCloudFailure } from "./cloud/store";
 import { ACCOUNT_DELETE_PATH, type AccountDeleteResponse } from "./clientMinimumContract";
+import { refuseSignedOutMachine } from "./machineGrants";
 import { readBoundedBody } from "./sinkUtils";
 import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "./trustedOrigin";
 
@@ -66,6 +67,8 @@ export async function handleAccountSelfDeleteRequest(
 
   const caller = await authenticate(request, env);
   if (!caller.ok) return withCors(fail("unauthorized", "Sign in to DAEX to delete your account.", 401));
+  const signedOut = await refuseSignedOutMachine(request, caller.userId, env, { tokenIssuedAtMs: caller.tokenIssuedAtMs });
+  if (signedOut) return withCors(signedOut);
 
   let confirm: unknown = null;
   try {

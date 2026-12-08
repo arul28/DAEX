@@ -2,6 +2,7 @@ import { authenticate } from "../callerToken";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
 import { boundedDisplayText } from "../displayText";
 import { logLaneShare } from "../logging";
+import { refuseSignedOutMachine } from "../machineGrants";
 import { utcDayKey } from "../sinkUtils";
 import { matchTrustedWebClientOrigin } from "../trustedOrigin";
 import { clerkAccount, type ClerkAccount } from "./clerkAccount";
@@ -177,6 +178,8 @@ async function routeRequest(request: Request, env: LaneShareEnv, route: Route | 
       : fail("unauthorized", "Sign in to DAEX to share lanes.", 401);
   }
   const userId = caller.userId;
+  const signedOut = await refuseSignedOutMachine(request, userId, env);
+  if (signedOut) return signedOut;
   const now = Date.now();
   switch (route.kind) {
     case "invite":

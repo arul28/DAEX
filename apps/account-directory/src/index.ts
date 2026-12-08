@@ -29,6 +29,7 @@ import { reportJobFailure, reportRequest, type PostHogLogsEnv } from "./posthogL
 import { sentryOptions, type SentryEnv } from "./sentry";
 import { scrubString } from "./sentryScrub";
 import { cleanupExpiredPairingGrants } from "./pairingGrants";
+import { signOutRelayMachine } from "./activityRelay";
 import { runMachineGrantRevokes, type MachineGrantEnv } from "./machineGrants";
 import { cleanupExpiredDeviceAuthorizations } from "./deviceAuthorization";
 import {
@@ -236,7 +237,19 @@ export default Sentry.withSentry(sentryOptions, {
         // Sign-in grants of removed computers whose revoke at Clerk is due (a
         // failed call's retry, a deleted DAEX Cloud computer's, a re-sign-in's
         // old grant). One indexed read when none is due (`machineGrants.ts`).
-        settle("machine_grants", () => runMachineGrantRevokes(env, Date.now())),
+        settle("machine_grants", () => runMachineGrantRevokes(env, Date.now(), {
+          ...(env.ACTIVITY_RELAY && env.DIRECTORY_AUTH_SECRET?.trim() && env.PUSH_RELAY_URL?.trim()
+            ? {
+              syncRelaySignOut: async (entry) => {
+                const relay = await signOutRelayMachine(env, entry.userId, entry.machineKey, {
+                  upsert: true,
+                  revokedAtMs: entry.revokedAtMs,
+                });
+                return relay.ok;
+              },
+            }
+            : {}),
+        })),
         // Only today's budget row is ever read; the rest is kept for a week so a
         // support question about a fleet-wide refusal still has a row to point at.
         settle("diagnostics_upload_days", () => cleanupDiagnosticsUploadDays(env)),

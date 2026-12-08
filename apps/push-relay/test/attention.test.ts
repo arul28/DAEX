@@ -241,6 +241,7 @@ class SqliteD1Database {
         "../migrations/0015_machine_sign_out.sql",
         "../migrations/0016_vault_where.sql",
         "../migrations/0017_attention_perf_indexes.sql",
+        "../migrations/0018_machine_restore_timestamps.sql",
       ]) {
         this.native.exec(readFileSync(new URL(migration, import.meta.url), "utf8"));
       }
@@ -8154,6 +8155,55 @@ describe("account deletion purge", () => {
       expect(legacyRows(database, "machine-a")).toEqual([0, 0, 0]);
       expect(legacyRows(database, "machine-kept")).toEqual([1, 1, 1]);
       expect(row<{ account_user_id: string | null }>(database, "select account_user_id from machines where machine_key = ?", "machine-a")?.account_user_id).toBeNull();
+    } finally {
+      database.close();
+    }
+  });
+
+  it("inserts signed-out revocation rows on directory machine sign-out only for owned machines when ?upsert=1 is set, and never blocks foreign machines", async () => {
+    const database = new SqliteD1Database();
+    try {
+      const primaryKey = await attentionAccountId(PRIMARY, CLERK_USER);
+      const secondaryKey = await attentionAccountId(SECONDARY, CLERK_USER);
+      const foreignKey = await attentionAccountId(PRIMARY, "user_other");
+      const env = makeAttentionEnv(database, { DIRECTORY_AUTH_SECRET, ...issuers });
+      const headers = { "x-ade-directory-auth": DIRECTORY_AUTH_SECRET };
+      const at = "2026-12-08T12:00:00.000Z";
+      // Seed machine-active owned by CLERK_USER (primary + secondary link) and machine-foreign owned by user_other.
+      await database.prepare("insert into machines (machine_key, secret, created_at, last_seen_at, account_user_id) values (?, 'secret', ?, ?, ?)").bind("machine-active", at, at, primaryKey).run();
+      await database.prepare("insert into attention_machine_links (machine_key, user_id, machine_name, last_seen_at, linked_at) values (?, ?, 'Mac', ?, ?)").bind("machine-active", secondaryKey, at, at).run();
+      await database.prepare("insert into machines (machine_key, secret, created_at, last_seen_at, account_user_id) values (?, 'secret', ?, ?, ?)").bind("machine-foreign", at, at, foreignKey).run();
+
+      const updateOnlyReq = new Request(`https://push.example/directory/accounts/${CLERK_USER}/machines/machine-active`, { method: "DELETE", headers });
+      expect((await handleDirectoryAccountPurge(updateOnlyReq, env, new URL(updateOnlyReq.url)))?.status).toBe(200);
+      expect(count(database, "attention_revoked_machines", primaryKey)).toBe(0);
+
+      // Unowned/foreign machine key must never get an attention_revoked_machines row under CLERK_USER.
+      const foreignReq = new Request(`https://push.example/directory/accounts/${CLERK_USER}/machines/machine-foreign?upsert=1`, { method: "DELETE", headers });
+      expect((await handleDirectoryAccountPurge(foreignReq, env, new URL(foreignReq.url)))?.status).toBe(200);
+      expect(count(database, "attention_revoked_machines", primaryKey)).toBe(0);
+      expect(count(database, "attention_revoked_machines", secondaryKey)).toBe(0);
+
+      // Owned machine key gets upserted with sign_out = 1.
+      const upsertReq = new Request(`https://push.example/directory/accounts/${CLERK_USER}/machines/machine-active?upsert=1&at=${Date.parse("2026-12-08T12:05:00.000Z")}`, { method: "DELETE", headers });
+      expect((await handleDirectoryAccountPurge(upsertReq, env, new URL(upsertReq.url)))?.status).toBe(200);
+      for (const key of [primaryKey, secondaryKey]) {
+        const revoked = row<{ sign_out: number }>(
+          database,
+          "select sign_out from attention_revoked_machines where user_id = ? and machine_key = ?",
+          key,
+          "machine-active",
+        );
+        expect(revoked?.sign_out).toBe(1);
+      }
+
+      // After a newer restore, a delayed sign-out with an older ?at= must not re-block the machine.
+      await database.prepare("delete from attention_revoked_machines where machine_key = ?").bind("machine-active").run();
+      await database.prepare("insert into attention_machine_restores (user_id, machine_key, restored_at) values (?, ?, ?)").bind(primaryKey, "machine-active", "2026-12-08T12:10:00.000Z").run();
+      const staleUpsertReq = new Request(`https://push.example/directory/accounts/${CLERK_USER}/machines/machine-active?upsert=1&at=${Date.parse("2026-12-08T12:05:00.000Z")}`, { method: "DELETE", headers });
+      expect((await handleDirectoryAccountPurge(staleUpsertReq, env, new URL(staleUpsertReq.url)))?.status).toBe(200);
+      expect(count(database, "attention_revoked_machines", primaryKey)).toBe(0);
+      expect(count(database, "attention_revoked_machines", secondaryKey)).toBe(0);
     } finally {
       database.close();
     }

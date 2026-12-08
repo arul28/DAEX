@@ -13,7 +13,7 @@
  *   forwarding to Composio, and records daily spend rollups silently.
  */
 
-import { authenticate, isAuthenticationUnavailableError } from "../callerToken";
+import { authenticate } from "../callerToken";
 import { badRequest, fail, json, readJson, shortString } from "../cloud/http";
 import { reportCloudFailure } from "../cloud/store";
 import { refuseSignedOutMachine } from "../machineGrants";
@@ -199,21 +199,16 @@ export async function handleComposioRequest(request: Request, env: ComposioEnv):
     return fail("origin_not_allowed", "This origin cannot call DAEX app connections.", 403);
   }
 
-  let userId: string;
-  try {
-    const verified = await authenticate(request, env);
-    if (!verified.ok) {
-      return withCors(fail("unauthorized", "Sign in to DAEX first.", 401), corsOrigin);
-    }
-    userId = verified.userId;
-  } catch (error) {
-    if (isAuthenticationUnavailableError(error)) {
-      return withCors(fail("auth_unavailable", "Account verification is unavailable right now.", 503), corsOrigin);
-    }
-    return withCors(fail("unauthorized", "Sign in to DAEX first.", 401), corsOrigin);
+  const verified = await authenticate(request, env);
+  if (!verified.ok) {
+    return verified.reason === "authentication unavailable"
+      ? withCors(fail("auth_unavailable", "Account verification is unavailable right now.", 503), corsOrigin)
+      : withCors(fail("unauthorized", "Sign in to DAEX first.", 401), corsOrigin);
   }
+  const userId = verified.userId;
+  const tokenIssuedAtMs = verified.tokenIssuedAtMs;
 
-  const signedOut = await refuseSignedOutMachine(request, userId, env);
+  const signedOut = await refuseSignedOutMachine(request, userId, env, { tokenIssuedAtMs });
   if (signedOut) return withCors(signedOut, corsOrigin);
 
   try {
