@@ -744,7 +744,7 @@ async function eventWakeComputer(env: CloudEnv, computer: ComputerRow, now: numb
   if (await awakeRoom(env, computer, now)) return "refused:too_many_awake";
   // A delete holds it (an idle cleanup's, or a move from its saved copy): a wake now would put work after the save.
   if (!await takeFromDeletes(env, computer.instance_id, now)) return "refused:computer_deleting";
-  const status = await provider.startInstance(computer.instance_id, reason);
+  const status = await startInstanceResilient(provider, computer.instance_id, reason);
   await recordStatus(env, computer, status, now, reason);
   return "woken";
 }
@@ -1016,6 +1016,43 @@ async function replayRequest(env: CloudEnv, provider: CloudProvider, userId: str
 const providerMadeNothing = (error: unknown): boolean =>
   error instanceof CloudProviderError && error.status >= 400 && error.status < 500;
 
+/** Upstream proxy or client timeout (`HTTP 524` from Cloudflare in front of Agent 37, or abort timeout) where the provider may still finish booting or waking the computer seconds later. */
+const isOriginTimeoutError = (error: unknown): error is CloudProviderError =>
+  error instanceof CloudProviderError && (error.status === 524 || error.code === "timeout");
+
+const AWAKE_OR_WAKING_STATUSES = new Set(["running", "starting", "waking"]);
+
+/**
+ * Starts or wakes a computer, reconciling Cloudflare `524` / request timeouts
+ * against `getInstance` before surfacing a failure. If the provider already
+ * transitioned the computer to `running`/`starting`/`waking`, return that
+ * status cleanly; otherwise surface a retryable `try_again` (503) so clients
+ * retry instead of hard-failing with `http_524`.
+ */
+async function startInstanceResilient(
+  provider: CloudProvider,
+  instanceId: string,
+  reason: string,
+): Promise<string> {
+  try {
+    return await provider.startInstance(instanceId, reason);
+  } catch (error) {
+    if (!isOriginTimeoutError(error)) throw error;
+    const seen = await provider.getInstance(instanceId).catch(() => null);
+    logCloud("cloud.start_origin_timeout_checked", {
+      instanceId,
+      reason,
+      code: error.code,
+      status: error.status,
+      providerStatus: seen?.status ?? null,
+    });
+    if (seen && AWAKE_OR_WAKING_STATUSES.has(seen.status)) {
+      return seen.status;
+    }
+    throw new CloudProviderError(cloudErrorMessage(TRY_AGAIN_CODE, 503), TRY_AGAIN_CODE, 503);
+  }
+}
+
 /** The create's tags: its request id (the client's, or a new one) and this server's environment, which no client sets. */
 const withRequestId = (env: CloudEnv, metadata: Record<string, string>): { metadata: Record<string, string>; requestId: string } => {
   const requestId = metadata.ade_request_id || crypto.randomUUID();
@@ -1280,6 +1317,17 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     track({ action, tier: tierOf(size), ...(action === "create" ? { cloudSnapshot } : {}) });
     return { kind: "made", instance, answer: withUpdateFacts(instance, { channel, template_version: recordedTemplateVersion, update_state: null, updated_at: null, update_error: null, provider: size.type === "mac" ? "nomac" : null }, targets) };
   } catch (error) {
+    if (isOriginTimeoutError(error)) {
+      // Cloudflare in front of Agent 37 cuts synchronous creates at ~120 s with
+      // HTTP 524 even while the VM finishes provisioning seconds later. Probe
+      // once for immediate adoption; otherwise keep the `pending:` reservation
+      // and answer `create_in_progress` (409) so desktop, iOS, and web clients
+      // keep following the same launch instead of creating a duplicate VM.
+      const replayed = await replayAndFinish(env, provider, userId, requestId, Date.now()).catch(() => null);
+      if (replayed?.kind === "replayed") return replayed;
+      logCloud("cloud.create_origin_timeout_in_progress", { userId, requestId, code: error.code, status: error.status });
+      return { kind: "in_progress" };
+    }
     if (providerMadeNothing(error)) await releasePending(env, reservation.pendingId);
     if (error instanceof CloudProviderError && (error.code === "not_found" || error.code === "invalid_request")) {
       reportCloudFailure("cloud.create_refused_template", { userId, templateVersion, code: error.code });
@@ -1760,7 +1808,7 @@ async function handleStart(request: Request, env: CloudEnv, computer: ComputerRo
   const reason = body.cause === "machine_call" ? "machine_call" : "user";
   let status: string;
   try {
-    status = await provider.startInstance(computer.instance_id, reason);
+    status = await startInstanceResilient(provider, computer.instance_id, reason);
   } catch (error) {
     // The provider holds a computer whose plan payment failed: the server's sentence (CONTRACTS 5), not the provider's.
     if (error instanceof CloudProviderError && error.code === "instance_suspended") return fail("plan_past_due", CLOUD_PLAN_PAST_DUE_SENTENCE, 402);
@@ -2703,6 +2751,15 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
     provider,
     now: ctx.now,
     createComputer: (launchUserId, launchProvider, extras) => createComputer(env, launchUserId, launchProvider, extras, ctx),
+    // When a create hit an upstream timeout and left a `pending:` reservation,
+    // a launch status poll adopts the computer immediately instead of waiting
+    // for the next minute cron tick.
+    adoptMakingLaunch: provider
+      ? async (launchId) => {
+        const replayed = await replayAndFinish(env, provider, userId, launchId, ctx.now).catch(() => null);
+        return replayed?.kind === "replayed" ? replayed.instance.id : null;
+      }
+      : undefined,
     gitCheck: (origin) => serverGitCheck(env, authorization, origin, userId),
     // A new launch makes a computer: the owner's kill switch and the hourly limit (never a replay of one).
     refuseNewLaunch: () => newWorkRefusal(env, userId, "launch", ctx.now, ctx.waitUntil),
@@ -2842,7 +2899,7 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
       }
       const wasAwake = isMeteredStatus(computer.status) && computer.idle_claimed_at == null;
       if (!wasAwake) {
-        await recordStatus(env, computer, await provider.startInstance(computer.instance_id, "chat_message"), now, "chat_message");
+        await recordStatus(env, computer, await startInstanceResilient(provider, computer.instance_id, "chat_message"), now, "chat_message");
       }
       // A Mac that just started (`starting`/`waking`) drains the queue when its brain boots;
       // calling exec while NoMac is still booting fails with `try_again`. A Mac that is already

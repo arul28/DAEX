@@ -117,6 +117,56 @@ describe("decideChatRuntimeOwnership", () => {
       }),
     ).toEqual({ adoptable: true, verdict: "dead-owner" });
   });
+
+  it("treats default .ade and .daex as the same home across rename on POSIX and Windows, while keeping explicit scratch homes distinct", () => {
+    expect(
+      decideChatRuntimeOwnership({
+        owner: owner({ adeHome: "/home/node/.ade" }),
+        self: { ...SELF, adeHome: "/home/node/.daex" },
+        platform: "linux",
+        homeDir: "/home/node",
+        isProcessIdentityLive: () => false,
+      }),
+    ).toEqual({ adoptable: true, verdict: "dead-owner" });
+    expect(
+      decideChatRuntimeOwnership({
+        owner: owner({ adeHome: "C:\\Users\\Alice\\.ade" }),
+        self: { ...SELF, adeHome: "c:\\users\\alice\\.daex" },
+        platform: "win32",
+        homeDir: "C:\\Users\\Alice",
+        isProcessIdentityLive: () => false,
+      }),
+    ).toEqual({ adoptable: true, verdict: "dead-owner" });
+    // Explicit non-default homes and alpha vs stable remain foreign homes.
+    expect(
+      decideChatRuntimeOwnership({
+        owner: owner({ adeHome: "/scratch/.ade" }),
+        self: { ...SELF, adeHome: "/scratch/.daex" },
+        platform: "linux",
+        homeDir: "/home/node",
+        isProcessIdentityLive: () => false,
+      }),
+    ).toEqual({ adoptable: true, verdict: "foreign-home" });
+    expect(
+      decideChatRuntimeOwnership({
+        owner: owner({ adeHome: "/home/node/.ade-alpha" }),
+        self: { ...SELF, adeHome: "/home/node/.daex" },
+        platform: "linux",
+        homeDir: "/home/node",
+        isProcessIdentityLive: () => false,
+      }),
+    ).toEqual({ adoptable: true, verdict: "foreign-home" });
+    // Linux stays case-sensitive: /home/node/.DAEX is not the default .daex home.
+    expect(
+      decideChatRuntimeOwnership({
+        owner: owner({ adeHome: "/home/node/.ade" }),
+        self: { ...SELF, adeHome: "/home/node/.DAEX" },
+        platform: "linux",
+        homeDir: "/home/node",
+        isProcessIdentityLive: () => false,
+      }),
+    ).toEqual({ adoptable: true, verdict: "foreign-home" });
+  });
 });
 
 describe("normalizeChatRuntimeOwner", () => {

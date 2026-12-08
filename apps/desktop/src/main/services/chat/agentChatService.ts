@@ -215,6 +215,7 @@ import {
   nextBrainInstanceId,
   normalizeChatRuntimeOwner,
   resolveAdeHomeForOwnership,
+  sameAdeHome,
   type ChatRuntimeOwner,
   type ChatRuntimeOwnershipDecision,
 } from "./chatRuntimeOwnership";
@@ -26782,7 +26783,7 @@ export function createAgentChatService(args: {
     const instanceId = state?.instanceId?.trim();
     const ownerHome = state?.runtimeOwner?.adeHome;
     if (!instanceId || !ownerHome || !isProviderInstanceProvider(state.provider)) return false;
-    if (pathsEqual(ownerHome, brainAdeHome)) return false;
+    if (sameAdeHome(ownerHome, brainAdeHome)) return false;
     try {
       return getMachineProviderInstanceStore().get(instanceId) === null;
     } catch (error) {
