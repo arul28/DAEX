@@ -202,9 +202,7 @@ struct SettingsMachinesPreviewHost: View {
             ADESettingsRows {
               ForEach(sections.available) { row($0) }
               if !sections.older.isEmpty {
-                DisclosureGroup("Older · \(sections.older.count)") {
-                  ForEach(sections.older) { row($0) }
-                }
+                SettingsMachineOlderGroup(older: sections.older) { row($0) }
               }
             }
           }

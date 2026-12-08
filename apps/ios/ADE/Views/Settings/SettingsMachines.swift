@@ -719,6 +719,31 @@ final class SettingsMachineController: ObservableObject {
 
 // MARK: - List
 
+/// The "Older · N" fold under Available: computers not seen for a week,
+/// folded as on desktop. The Settings list and its preview both use it.
+struct SettingsMachineOlderGroup<Row: View>: View {
+  let older: [SettingsMachine]
+  @ViewBuilder let row: (SettingsMachine) -> Row
+
+  var body: some View {
+    DisclosureGroup {
+      VStack(spacing: 0) {
+        ForEach(older) { machine in
+          ADESettingsHairline()
+          row(machine)
+        }
+      }
+    } label: {
+      Text("Older · \(older.count)")
+        .font(.subheadline)
+        .foregroundStyle(ADEColor.textSecondary)
+    }
+    .tint(ADEColor.textMuted)
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 10)
+  }
+}
+
 /// The Connected and Available sections of the Settings list.
 struct SettingsMachineSections: View {
   let syncService: SyncService
@@ -763,22 +788,7 @@ struct SettingsMachineSections: View {
               row(machine)
             }
             if !sections.older.isEmpty {
-              // Not seen for a week: folded, as on desktop.
-              DisclosureGroup {
-                VStack(spacing: 0) {
-                  ForEach(sections.older) { machine in
-                    ADESettingsHairline()
-                    row(machine)
-                  }
-                }
-              } label: {
-                Text("Older · \(sections.older.count)")
-                  .font(.subheadline)
-                  .foregroundStyle(ADEColor.textSecondary)
-              }
-              .tint(ADEColor.textMuted)
-              .padding(.horizontal, ADEKit.inset)
-              .padding(.vertical, 10)
+              SettingsMachineOlderGroup(older: sections.older) { machine in row(machine) }
             }
           }
         }
