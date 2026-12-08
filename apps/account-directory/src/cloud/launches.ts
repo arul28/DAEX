@@ -212,8 +212,8 @@ export type LaunchRouteDeps = {
   provider: CloudProvider | null;
   now: number;
   createComputer: (userId: string, provider: CloudProvider, extras: CreateComputerExtras) => Promise<CreateComputerOutcome>;
-  /** Best-effort adoption of a `making` launch whose create timed out at the upstream proxy. */
-  adoptMakingLaunch?: (launchId: string) => Promise<void>;
+  /** Best-effort adoption of a `making` launch whose create timed out at the upstream proxy. Returns the adopted instance id, if any. */
+  adoptMakingLaunch?: (launchId: string) => Promise<string | null>;
   /**
    * C4 on the server: refuses a start for a repository a new computer couldn't
    * clone (`serverGitCheck`). Left out, nothing is checked (an automation's run
@@ -2580,7 +2580,19 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
     if (request.method === "GET") {
       let current = row;
       if (current.state === "making" && !current.instance_id && deps.now - current.updated_at >= 10_000 && deps.adoptMakingLaunch) {
-        await deps.adoptMakingLaunch(current.launch_id);
+        const adoptedInstanceId = await deps.adoptMakingLaunch(current.launch_id);
+        if (adoptedInstanceId) {
+          // `lostStartLinkStatement` links `chat`/`lane` launches inside the adoption batch;
+          // also link `machine`/`bot` launches that hit an upstream create timeout.
+          await env.DB.prepare(`
+            update cloud_launches
+               set instance_id = coalesce(instance_id, ?),
+                   join_expires_at = coalesce(join_expires_at, ?),
+                   state = case when state = 'making' then 'joining' else state end,
+                   updated_at = ?
+             where launch_id = ? and state = 'making' and instance_id is null
+          `).bind(adoptedInstanceId, deps.now + CLOUD_LAUNCH_JOIN_TTL_MS, deps.now, current.launch_id).run();
+        }
         current = (await ownLaunch(env, userId, launchId)) ?? current;
       }
       const record = recordOf(current, deps.now);

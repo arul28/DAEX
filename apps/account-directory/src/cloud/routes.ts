@@ -2756,7 +2756,8 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
     // for the next minute cron tick.
     adoptMakingLaunch: provider
       ? async (launchId) => {
-        await replayAndFinish(env, provider, userId, launchId, ctx.now).catch(() => null);
+        const replayed = await replayAndFinish(env, provider, userId, launchId, ctx.now).catch(() => null);
+        return replayed?.kind === "replayed" ? replayed.instance.id : null;
       }
       : undefined,
     gitCheck: (origin) => serverGitCheck(env, authorization, origin, userId),
