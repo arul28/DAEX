@@ -16,7 +16,13 @@ import { markExpected } from "../../../shared/expectedError";
 import { RemoteRuntimeConnectError } from "../../../shared/types/remoteRuntime";
 import type { RuntimeRpcTransport, RuntimeRpcTransportCloseInfo } from "./runtimeRpcClient";
 import { routeKey } from "./routeUtils";
-import { expandUserPath, isFile, privateKeyForPublicKeyPath, readSshPrivateKey } from "./sshKeyPaths";
+import {
+  expandUserPath,
+  isUnlockedSshPrivateKey,
+  privateKeyForPublicKeyPath,
+  readSshPrivateKey,
+  sshPrivateKeyNeedsPassphrase,
+} from "./sshKeyPaths";
 import { BRAND } from "../../../shared/brand";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 
@@ -60,6 +66,11 @@ export type BuildSshConfigOptions = {
   knownHostsPath?: string | null;
   homeDir?: string;
   usernameOverride?: string;
+  /**
+   * Read no private key: the host-key scan only needs the handshake, so a key
+   * it cannot open (one with a passphrase) must not stop it.
+   */
+  withoutPrivateKey?: boolean;
 };
 
 export type ConnectSshWithRouteOptions = BuildSshConfigOptions & {
@@ -174,10 +185,15 @@ function expandSshPath(
   return expandUserPath(expanded, { homeDir: args.homeDir, env: args.env });
 }
 
+/**
+ * The first default key (`~/.ssh/id_ed25519`, …) that can sign without a
+ * passphrase. A key with a passphrase is skipped: ssh2 cannot open it, and
+ * ssh-agent (which usually holds it) signs instead.
+ */
 function firstReadableDefaultIdentity(homeDir: string): string | null {
   for (const fileName of DEFAULT_IDENTITY_FILES) {
     const candidate = path.join(homeDir, ".ssh", fileName);
-    if (isFile(candidate)) return candidate;
+    if (isUnlockedSshPrivateKey(candidate)) return candidate;
   }
   return null;
 }
@@ -508,6 +524,7 @@ export async function scanSshHostKeyForTarget(
     let scannedKey: Buffer | null = null;
     const config = buildSshConfig(routeTarget, {
       ...options,
+      withoutPrivateKey: true,
       usernameOverride:
         routeTarget.sshUser?.trim() || endpoint.username || os.userInfo().username,
     });
@@ -622,16 +639,47 @@ export function buildSshConfig(target: RemoteRuntimeTarget, options: BuildSshCon
     keepaliveInterval: 0,
     keepaliveCountMax: 3,
   };
-  if (endpoint.identityFile) {
-    config.privateKey = readSshPrivateKey(endpoint.identityFile);
+  const agent = resolveSshAgent(env);
+  if (endpoint.identityFile && !options.withoutPrivateKey) {
+    const privateKey = readSshPrivateKey(endpoint.identityFile);
+    if (!sshPrivateKeyNeedsPassphrase(privateKey)) {
+      config.privateKey = privateKey;
+    } else if (!agent) {
+      // ssh2 cannot ask for the passphrase; without an agent this key cannot sign.
+      throw markExpected(new RemoteRuntimeConnectError({
+        kind: "ssh_auth",
+        message:
+          `The SSH key ${endpoint.identityFile} has a passphrase, and ${BRAND.NAME} cannot ask for it. ` +
+          (process.platform === "win32"
+            ? "Start the OpenSSH Authentication Agent service and run ssh-add, or choose a key without a passphrase for this machine."
+            : "Add the key to ssh-agent (ssh-add), or choose a key without a passphrase for this machine."),
+      }), "user");
+    }
+    // With an agent, the key is left to it: ssh-add usually holds this key.
   }
   const knownHostEntries = readKnownHostEntries(endpoint.knownHostsPath);
   const candidates = knownHostCandidates(endpoint.hostAliases, endpoint.port);
   config.hostVerifier = (key: Buffer) => knownHostsAllowKey(knownHostEntries, candidates, key);
-  if (env.SSH_AUTH_SOCK) {
-    config.agent = env.SSH_AUTH_SOCK;
-  }
+  if (agent) config.agent = agent;
   return config;
+}
+
+/** Windows OpenSSH's agent, which sets no `SSH_AUTH_SOCK`: its named pipe, when the service runs. */
+const WINDOWS_OPENSSH_AGENT_PIPE = "\\\\.\\pipe\\openssh-ssh-agent";
+
+/**
+ * The ssh-agent to sign with: `SSH_AUTH_SOCK`, or on Windows the OpenSSH
+ * Authentication Agent's pipe when that service is running (a key with a
+ * passphrase is usually held there, added with ssh-add).
+ */
+function resolveSshAgent(env: NodeJS.ProcessEnv): string | null {
+  if (env.SSH_AUTH_SOCK) return env.SSH_AUTH_SOCK;
+  if (process.platform !== "win32") return null;
+  try {
+    return fs.existsSync(WINDOWS_OPENSSH_AGENT_PIPE) ? WINDOWS_OPENSSH_AGENT_PIPE : null;
+  } catch {
+    return null;
+  }
 }
 
 function sshConnectAttemptTimeoutMs(env: NodeJS.ProcessEnv): number {

@@ -1005,3 +1005,19 @@ export function chatWriteDedupeId(
   const value = (args as Record<string, unknown>)[field];
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
+
+/**
+ * The CTO identity fields only the person may set (a scout's too): the
+ * cross-machine switch, and the instructions, persona and voice that reach
+ * every CTO prompt. An agent that could write them would steer the CTO with
+ * no one asked. Checked on every route an agent can reach
+ * (`cto_state.updateIdentity`, `bots.call updateIdentity`).
+ */
+export const CTO_IDENTITY_PERSON_ONLY_FIELDS = ["crossMachineEnabled", "systemPromptExtension", "persona", "personality"] as const;
+export type CtoIdentityPersonOnlyField = (typeof CTO_IDENTITY_PERSON_ONLY_FIELDS)[number];
+
+/** The person-only fields an identity patch names. */
+export function ctoIdentityPatchPersonOnlyFields(patch: unknown): CtoIdentityPersonOnlyField[] {
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) return [];
+  return CTO_IDENTITY_PERSON_ONLY_FIELDS.filter((key) => Object.prototype.hasOwnProperty.call(patch, key));
+}

@@ -268,8 +268,18 @@ restart exclude each other.
   (2 minutes).
 - **That launch waits for the transaction** (up to 30 s) before opening
   projects, since the pool refuses them meanwhile.
-- **Failures**: the first failed step stops the sequence (later ones
-  `skipped`). A failed `swap` is a warning in `AutoUpdateBanner`; any other
+- **A service that is starting gets time.** When the reinstall leaves the
+  service `starting`, the restart step re-checks for up to 30 s while nothing
+  answers, before it restarts anything.
+- **A failed reinstall goes on to the restart**, which reinstalls the service
+  itself (a Windows reinstall that failed for a moment: a lock, a file an
+  antivirus held). After a failed reinstall the restart is never skipped. When
+  the restart and health then pass, the service step reads "Recovered by the
+  restart"; when they do not, `service` stays the reported step.
+- **Failures**: any other failed step stops the sequence (later ones
+  `skipped`). Step details in `autoUpdate.transaction_*` logs are scrubbed of
+  home paths (`scrubbedTransactionSteps`); the service step's detail starts with
+  the installer's `failureStep`. A failed `swap` is a warning in `AutoUpdateBanner`; any other
   failed step means the service is down and `BrainDownNotice` owns it
   ([the brain-down notice](../storage-and-recovery/README.md#the-recovery-screen-and-the-brain-down-notice)).
 

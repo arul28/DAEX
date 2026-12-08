@@ -121,7 +121,7 @@ import { runGit } from "../../desktop/src/main/services/git/git";
 import { parseDiffNameOnly, resolvePathWithinRoot } from "../../desktop/src/main/services/shared/utils";
 import { buildAdeCliInlineGuidance } from "../../desktop/src/shared/adeCliGuidance";
 import { cloudMacCliGuidance } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
-import { thisDesktopOnlyRefusal } from "../../desktop/src/shared/adeActionAccess";
+import { ctoIdentityPatchPersonOnlyFields, thisDesktopOnlyRefusal } from "../../desktop/src/shared/adeActionAccess";
 import { isSceneParseFailure, parseSceneFence } from "../../desktop/src/shared/chatScene";
 import {
   SCENE_PREVIEW_MAX_SOURCE_BYTES,
@@ -4753,10 +4753,6 @@ const HOST_STAMPED_CHAT_ACTIONS = new Set(["messageSession", "sendMessage", "ste
 /** The same, for an action whose message rides under `message` (a new chat's first send). */
 const HOST_STAMPED_OPENING_MESSAGE_CHAT_ACTIONS = new Set(["createSessionAndSend"]);
 
-/** Does a `cto_state.updateIdentity` patch set the cross-machine switch? */
-function ctoIdentityPatchTouchesCrossMachineAccess(patch: unknown): boolean {
-  return isRecord(patch) && Object.prototype.hasOwnProperty.call(patch, "crossMachineEnabled");
-}
 
 /**
  * A session's direct parent. ADE chats keep it in their own lineage (the chat
@@ -7231,18 +7227,34 @@ async function runTool(args: {
         keptMissingModels: savedRule.missingModels,
       });
     }
-    if (
-      domain === "cto_state"
-      && action === "updateIdentity"
-      && !mayUseUserOnlyActions(session)
-      && ctoIdentityPatchTouchesCrossMachineAccess(argsList?.[0] ?? (hasScalarArg ? toolArgs.arg : toolArgs.args))
-    ) {
-      // The switch that keeps the CTO off the user's other machines is the
-      // user's alone: an agent, or the CTO itself, must not turn it back on.
-      throw new JsonRpcError(
-        JsonRpcErrorCode.policyDenied,
-        "Only the user can change whether the CTO reaches other machines (Settings › CTO).",
-      );
+    if (domain === "cto_state" && action === "updateIdentity" && !mayUseUserOnlyActions(session)) {
+      const patch = argsList?.[0] ?? (hasScalarArg ? toolArgs.arg : toolArgs.args);
+      const personOnly = ctoIdentityPatchPersonOnlyFields(patch);
+      if (personOnly.includes("crossMachineEnabled")) {
+        // The switch that keeps the CTO off the user's other machines is the
+        // user's alone: an agent, or the CTO itself, must not turn it back on.
+        throw new JsonRpcError(
+          JsonRpcErrorCode.policyDenied,
+          "Only the user can change whether the CTO reaches other machines (Settings › CTO).",
+        );
+      }
+      if (personOnly.length) {
+        // The CTO's instructions, persona and voice reach every CTO prompt: an
+        // agent that could write them would steer the CTO with no one asked.
+        throw new JsonRpcError(
+          JsonRpcErrorCode.policyDenied,
+          `Only the user can change the CTO's ${personOnly.join(", ")} (Settings › CTO).`,
+        );
+      }
+      if (isRecord(patch)) {
+        // An agent may still change the rest (a model pick, the time zone…):
+        // keep a record of who did it.
+        runtime.logger.info("cto.identity_changed_by_agent", {
+          fields: Object.keys(patch).sort(),
+          callerChatId: session.identity.chatSessionId ?? null,
+          clientName: session.clientName ?? null,
+        });
+      }
     }
     const settingRefusal = mayUseUserOnlyActions(session) ? null : personOnlyAccountSettingRefusal(domain, action, argsList);
     if (settingRefusal) {

@@ -202,6 +202,7 @@ export function createBotServices(args: CreateBotServicesArgs): BotServiceSet {
     projectId: args.projectId,
     adeDir: args.adeDir,
     ctoMemoryService: memory,
+    onIdentityFileDrift: ({ changedFields }) => args.logger.warn("cto.identity_file_drift_ignored", { changedFields, projectId: args.projectId }),
     onIdentityChanged: () => {
       accountCopyRef.current?.noteTurnEnded();
       args.onIdentityChanged?.();

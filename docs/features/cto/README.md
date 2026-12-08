@@ -295,9 +295,15 @@ the PR's `gh:` id ([PR Watch](../pull-requests/README.md#pr-watch--ship-waking-t
 
 ### Where the identity is stored
 
-`.ade/cto/identity.yaml` plus the synced `cto_identity_state` row (newer
-`updatedAt` wins, ties to the file): name, persona, standing instructions,
-`modelPreferences`, onboarding, cross-machine switch. `avatar` and `personality`
+The synced `cto_identity_state` row is the identity: name, persona, standing
+instructions, `modelPreferences`, onboarding, cross-machine switch.
+`.ade/cto/identity.yaml` is a copy for people to read. It seeds the row once
+when the row is missing; after that a hand edit of the file is not used, even
+with a newer `updatedAt`, and the brain logs `cto.identity_file_drift_ignored`.
+`getIdentity()` writes nothing. Only the person may change `persona`,
+`systemPromptExtension`, `personality` and `crossMachineEnabled`
+(`CTO_IDENTITY_PERSON_ONLY_FIELDS`), on `cto_state.updateIdentity` and on
+`bots.call updateIdentity`. `avatar` and `personality`
 live in the per-machine sidecar `.ade/cto/preferences.json`; `getIdentity()` lays
 it over the record. `normalizeIdentity` keeps unknown keys; `updateIdentity`
 accepts only known ones, and refuses `fallbackModels` (an older phone's backup

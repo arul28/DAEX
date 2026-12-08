@@ -282,7 +282,10 @@ the tab back to another checkout; only a repo that lives nowhere else closes.
 4. **SSH fallback** happens only for a paired target that came from an Advanced
    SSH route; Nearby routes are never reinterpreted as SSH.
 5. **SSH (Advanced)**: host, user, port, optional key (else ssh-agent and
-   `~/.ssh/config`). Unknown host keys need **Trust & connect**. Each alternate
+   `~/.ssh/config`). A default `~/.ssh` key with a passphrase is skipped, so
+   ssh-agent (on Windows the OpenSSH Authentication Agent pipe) signs; a chosen
+   one with no agent gets a message, not an ssh2 parse error. The host-key scan
+   reads no private key. Unknown host keys need **Trust & connect**. Each alternate
    route goes as `-o HostName=<route>` so the saved `Host` alias still applies;
    `StrictHostKeyChecking=yes` always. One 45-second startup deadline covers
    account resolution, paired dials and the SSH probe matrix.
@@ -290,7 +293,13 @@ the tab back to another checkout; only a repo that lives nowhere else closes.
    native deps, PTY worker and agent skills into the channel home when missing
    or stale, then asks the runtime to authorize this desktop as a paired device
    and upgrades the target to paired-first. Windows clients need the OpenSSH
-   Client (`Add-WindowsCapability` is named when missing).
+   Client (`Add-WindowsCapability` is named when missing). On a Windows host
+   the platform probe reports each machine-home name (folder, link, file,
+   missing, holds state), and the bootstrap uses `.daex` (`.daex-alpha`), or
+   the old `.ade` only when that is the real folder
+   (`chooseWindowsRemoteHomeName`). It never names the `.ade` junction the
+   folder move leaves: Windows refuses to create folders through it over SSH
+   ("untrusted mount point").
 7. Pick or register a remote project (`projects.add { rootPath }`).
 
 Targets persist `autoConnect` (Connect turns it on, Disconnect off) and this

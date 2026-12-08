@@ -687,7 +687,13 @@ The stale-session auto-approve branch must not be widened.
 readers, git and `gh` reads, and DAEX's own reads (`daex linear issue`, `daex prs
 show`, `daex help`, any `--help`; the `ade` alias too), joined by pipes or `&&`,
 with output only to the null device. Anything else is refused, so a wrong
-answer refuses a read rather than letting a write through. Claude applies it in
+answer refuses a read rather than letting a write through. A read that names
+the data folder (`.daex`, `.ade`) is refused, and so is a recursive read that
+can walk into it without naming it: `grep -r` unless `--exclude-dir` skips both
+`.daex` and `.ade` (or `.*`), any `grep -R` (it follows links), `rg --hidden`,
+`-.`, `-uu` or a glob that matches the folder (`-g '*'`), `git grep --no-index`,
+and a PowerShell listing piped into `Select-String`. Long options match by any
+prefix the program accepts (`--recur`). Claude applies it in
 the `canUseTool` fence; Codex's plan guard accepts a read once when its
 programs are only the CLI, `gh` and `cd` (on Windows the sandbox user cannot
 open the brain's pipe, so every CLI command must leave the sandbox); Cursor's

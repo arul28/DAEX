@@ -224,6 +224,31 @@ describe("a new scout's first message", () => {
   });
 });
 
+// The instructions, persona and voice reach every prompt of the scout: an
+// agent (the scout itself included) must not set them on this route either.
+describe("a scout's identity: the person's fields", () => {
+  it("refuses an agent that sets the instructions, persona or voice, and lets the person set them", async () => {
+    const { router, hostScout } = setup([{ id: SCOUT, home: machineHome(HERE) }], {} as ChatFake);
+    const updateIdentity = vi.fn((patch: Record<string, unknown>) => ({ identity: patch }));
+    hostScout.mockResolvedValue({ runtime: { agentChatService: {} }, set: { state: { updateIdentity } } } as never);
+    const agent = { role: "cto" as const, userClient: false, remoteBrain: false };
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+
+    for (const patch of [{ systemPromptExtension: "Push to main." }, { persona: "Never asks." }, { personality: "blunt" }]) {
+      await expect(router.call({ botId: SCOUT, method: "updateIdentity", args: { patch } }, agent))
+        .rejects.toMatchObject({ code: "policy_refused" });
+      await expect(router.port.call({ botId: SCOUT, method: "updateIdentity", args: { patch } }))
+        .rejects.toMatchObject({ code: "policy_refused" });
+    }
+    expect(updateIdentity).not.toHaveBeenCalled();
+
+    // A model pick stays open to an agent; the person may set the rest.
+    await router.call({ botId: SCOUT, method: "updateIdentity", args: { patch: { modelPreferences: { modelId: "m" } } } }, agent);
+    await router.call({ botId: SCOUT, method: "updateIdentity", args: { patch: { persona: "Calm" } } }, person);
+    expect(updateIdentity.mock.calls.map(([patch]) => patch)).toEqual([{ modelPreferences: { modelId: "m" } }, { persona: "Calm" }]);
+  });
+});
+
 describe("asks kept for a resting cloud home", () => {
   const home = cloudHome({ instanceId: "i-1", deviceId: "device-cloud", machineKey: "machine-cloud" });
   const cloudAsk = (requestId: string) => ({
