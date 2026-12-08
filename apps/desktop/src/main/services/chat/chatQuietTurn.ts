@@ -146,8 +146,19 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
   const cardTurnIds = new Map<string, Set<string>>();
   /** Card actions running, keyed `sessionId:turnId`, for every provider. */
   const recoveriesInFlight = new Set<string>();
-  /** Clicks whose analytics outcome was already reported, keyed `sessionId:turnId`, while `recoverTurn` runs. */
+  /**
+   * Clicks running through `recoverTurn`, keyed `sessionId:turnId`, and those
+   * among them whose analytics outcome their progress already reported. Both
+   * hold an entry only while that call runs.
+   */
+  const clicksInFlight = new Set<string>();
   const outcomesRecorded = new Set<string>();
+
+  /** A person's click the host refused before it ran: one `failed` outcome. */
+  const noteRefusedClick = (managed: TManaged, action: AgentChatTurnRecoveryAction): void => {
+    if (action === "resume_turn") return;
+    deps.onRecoveryOutcome?.(managed, { action, outcome: "failed" });
+  };
 
   const watchdog: ChatQuietWatchdog = createChatQuietWatchdog({
     onQuiet: (info) => handleQuiet(info),
@@ -407,7 +418,8 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     };
     emitTo(managed);
     if (args.state !== "recovering" && action !== "resume_turn" && !args.automatic) {
-      outcomesRecorded.add(`${managed.session.id}:${args.turnId}`);
+      const clickKey = `${managed.session.id}:${args.turnId.trim()}`;
+      if (clicksInFlight.has(clickKey)) outcomesRecorded.add(clickKey);
       deps.onRecoveryOutcome?.(managed, { action, outcome: args.state === "recovered" ? "completed" : "failed" });
     }
     // A quiet card is mirrored into the orchestration parent (`postCard`), so
@@ -495,6 +507,7 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     // action runs) is still one click: counted as failed, once.
     const clickKey = `${managed.session.id}:${args.turnId.trim()}`;
     outcomesRecorded.delete(clickKey);
+    clicksInFlight.add(clickKey);
     try {
       if (managed.session.provider === "codex") {
         const result = await deps.recoverCodexTurn({
@@ -506,9 +519,10 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       }
       return await recoverQuietTurn(managed, args);
     } catch (error) {
-      if (!outcomesRecorded.has(clickKey)) deps.onRecoveryOutcome?.(managed, { action, outcome: "failed" });
+      if (!outcomesRecorded.has(clickKey)) noteRefusedClick(managed, action);
       throw error;
     } finally {
+      clicksInFlight.delete(clickKey);
       outcomesRecorded.delete(clickKey);
     }
   };
@@ -521,6 +535,7 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     waitAgain,
     emitTurnRecovery,
     recoverTurn,
+    noteRefusedClick,
     /** The chat is gone: drop its watch and its card bookkeeping. */
     forget: (sessionId: string): void => {
       watchdog.clear(sessionId);
@@ -530,6 +545,8 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       watchdog.dispose();
       cardTurnIds.clear();
       recoveriesInFlight.clear();
+      clicksInFlight.clear();
+      outcomesRecorded.clear();
     },
   };
 }

@@ -83926,6 +83926,19 @@ export function createAgentChatService(args: {
     return await quietTurnHandler.recoverTurn(ensureManagedSession(args.sessionId), args);
   };
 
+  /**
+   * A turn-health click the IPC boundary refused before `recoverTurn` (the
+   * turn ended, or is not this chat's): counted once as failed.
+   */
+  const noteRefusedTurnRecovery = (args: AgentChatRecoverTurnArgs): void => {
+    try {
+      const managed = managedSessions.get(args.sessionId);
+      if (managed) quietTurnHandler.noteRefusedClick(managed, args.action);
+    } catch (error) {
+      logger.warn("agent_chat.turn_recovery_analytics_failed", { error: error instanceof Error ? error.message : String(error) });
+    }
+  };
+
   const assertRecoveryTargetOwned = async (args: {
     sessionId: string;
     turnId?: string;
@@ -101261,6 +101274,7 @@ ${schedule.prompt}`
     recoverTurn,
     recoverCodexTurn,
     assertRecoveryTargetOwned,
+    noteRefusedTurnRecovery,
     resolveUnprocessedMessage,
     reactToMessage,
     recoverContinuity,
