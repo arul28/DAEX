@@ -289,7 +289,8 @@
   cursor: pointer;
 }
 .ade-icc-link:hover { text-decoration: underline; text-underline-offset: 2px; }
-.ade-icc-link-dim { color: color-mix(in srgb, var(--color-fg) 50%, transparent); }
+/* A quiet text button (Deny, Not now): 4.5:1 on the card in both themes. */
+.ade-icc-link-dim { color: color-mix(in srgb, var(--color-fg) 58%, transparent); }
 
 .ade-icc-primary {
   flex: none;
