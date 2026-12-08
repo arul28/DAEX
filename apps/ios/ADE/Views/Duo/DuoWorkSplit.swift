@@ -201,7 +201,10 @@ extension WorkRootListScreen {
   /// Selecting in the column replaces the thread in place instead of pushing:
   /// the list stays where the user left it.
   func duoSelectSession(_ session: TerminalSessionSummary) {
-    guard !workIsPendingChatCreationSession(session) else { return }
+    if workIsPendingChatCreationSession(session) {
+      pendingSyncPromptTarget = session
+      return
+    }
     // The saved copy of an ADE Cloud CLI or shell opens read-only, as on the phone.
     if let copy = CloudAtRestStore.shared.session(rowId: session.id) {
       cloudSessionCopyRow = copy

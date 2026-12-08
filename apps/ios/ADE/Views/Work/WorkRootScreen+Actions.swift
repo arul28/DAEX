@@ -135,9 +135,11 @@ extension WorkRootListScreen {
     let githubPrsSnapshot = localProjectionIsCurrent ? syncService.laneGithubPrItems : []
     // Fold offline "Pending sync" chat-creation rows into the optimistic set so
     // they render through the same machinery; committed rows win on id collision.
-    let optimisticSessionsSnapshot = localProjectionIsCurrent && focusedListed
-      ? optimisticSessions.merging(pendingChatCreationOptimisticSessions) { current, _ in current }
-      : [:]
+    // Keep pending creations visible even when the focused machine is offline so
+    // the user can always view, copy, or discard queued prompts.
+    let pendingCreationsSnapshot = pendingChatCreationOptimisticSessions
+    let baseOptimistic = localProjectionIsCurrent && focusedListed ? optimisticSessions : [:]
+    let optimisticSessionsSnapshot = baseOptimistic.merging(pendingCreationsSnapshot) { current, _ in current }
     let archivedSessionIdsSnapshot = resolvedWorkArchivedSessionIds(
       localStorage: archivedSessionIdsStorage,
       chatSummaries: chatSummariesSnapshot,
@@ -841,8 +843,12 @@ extension WorkRootListScreen {
   func openSession(_ session: TerminalSessionSummary) {
     // A chat replaces a pushed launch page: the list pauses again under it.
     cloudLaunchPageOpen = false
-    // A pending-sync row has no synced session to open yet.
-    guard !workIsPendingChatCreationSession(session) else { return }
+    // A pending-sync row has no synced session yet: open the prompt recovery
+    // sheet so the user can read, copy, or discard their saved prompt.
+    if workIsPendingChatCreationSession(session) {
+      pendingSyncPromptTarget = session
+      return
+    }
     // The saved copy of an ADE Cloud CLI or shell: read-only, never a terminal.
     if let copy = CloudAtRestStore.shared.session(rowId: session.id) {
       cloudSessionCopyRow = copy

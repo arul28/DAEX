@@ -5245,6 +5245,8 @@ final class SyncService: ObservableObject {
   /// front): the start of its reconnect window. Nil while connected.
   private var focusedNotLiveSince: Date? = Date()
   private var focusedListWindowTask: Task<Void, Never>?
+  private var offlineFailoverTask: Task<Void, Never>?
+  private var lastOfflineFailoverAt: Date?
   /// False once the focused machine has been off past the reconnect window,
   /// or the user disconnected it: its chats, sessions and lanes leave the
   /// project's lists until it is back (`fleetMachineListsWork`).
@@ -15920,7 +15922,7 @@ final class SyncService: ObservableObject {
   /// when supplied). Newer hosts return the real registry; callers must keep a
   /// static fallback for an older host or an offline failure.
   func getSlashCommands(provider: String, laneId: String? = nil) async throws -> [HostSlashCommand] {
-    try requireInvokableRemoteAction("chat.getSlashCommands")
+    try requireInvokableRemoteAction("chat.getSlashCommands", laneId: laneId)
     var args: [String: Any] = ["provider": provider]
     if let laneId, !laneId.isEmpty {
       args["laneId"] = laneId
@@ -17887,8 +17889,15 @@ final class SyncService: ObservableObject {
     // so the Work list shows a "Pending sync" row until the queued command
     // drains after reconnect. `chat.create` is not queued by the generic
     // offline path (it's not host-advertised as queueable while disconnected),
-    // so enqueue it explicitly here.
-    if !canSendLiveRequests() {
+    // so enqueue it explicitly here. Commands targeting a non-focused fleet
+    // machine check that machine's liveness and never enqueue into the focused
+    // machine's offline queue.
+    if !canSendLiveCommand(targetProjectId: targetProjectId, laneId: laneId),
+       syncFleetTargetMachineKey(
+         targetProjectId: targetProjectId,
+         laneId: laneId,
+         focusedMachineKey: focusedMachineKey
+       ) == nil {
       let commandId = requestedCommandId ?? makeRequestId()
       try enqueueOperation(
         kind: "command",
@@ -17988,7 +17997,12 @@ final class SyncService: ObservableObject {
     )
     args["kickoffText"] = kickoffText
 
-    if !canSendLiveRequests() {
+    if !canSendLiveCommand(targetProjectId: targetProjectId, laneId: laneId),
+       syncFleetTargetMachineKey(
+         targetProjectId: targetProjectId,
+         laneId: laneId,
+         focusedMachineKey: focusedMachineKey
+       ) == nil {
       let commandId = makeRequestId()
       try enqueueOperation(
         kind: "command",
@@ -18167,8 +18181,8 @@ final class SyncService: ObservableObject {
   /// The app a tool call produced: its page, already bounded by the machine,
   /// and the policy the machine built for it.
   func fetchMcpApp(sessionId: String, itemId: String) async throws -> WorkMcpAppFetch {
-    try requireInvokableRemoteAction("chat.getMcpApp")
     let scope = chatCommandScope(for: sessionId)
+    try requireInvokableRemoteAction("chat.getMcpApp", targetProjectId: scope.projectId)
     let response = try await sendCommand(
       action: "chat.getMcpApp",
       args: ["sessionId": sessionId, "itemId": itemId],
@@ -18192,15 +18206,15 @@ final class SyncService: ObservableObject {
     userActivated: Bool
   ) async -> Result<Any, WorkMcpAppRefusal> {
     do {
-      try requireInvokableRemoteAction("chat.mcpAppRequest")
-      guard canSendLiveRequests() else {
+      let scope = chatCommandScope(for: sessionId)
+      try requireInvokableRemoteAction("chat.mcpAppRequest", targetProjectId: scope.projectId)
+      guard canSendLiveCommand(targetProjectId: scope.projectId, laneId: nil) else {
         return .failure(WorkMcpAppRefusal(message: "This phone is not connected to the machine right now."))
       }
       // Never send a call with its arguments dropped: a tool that changes data would run on nothing.
       guard JSONSerialization.isValidJSONObject(params) else {
         return .failure(WorkMcpAppRefusal(message: "The app sent a request that could not be encoded."))
       }
-      let scope = chatCommandScope(for: sessionId)
       let response = try await sendCommand(
         action: "chat.mcpAppRequest",
         args: [
@@ -19261,7 +19275,7 @@ final class SyncService: ObservableObject {
     // A chat's own computer (an ADE Cloud chat's) may not be the focused one:
     // its live link decides, else the focused machine's.
     if chatSessionId.map({ botChatId(for: $0) == nil && !canInvokeChatRemoteAction("chat.saveTempAttachment", sessionId: $0) }) ?? true {
-      try requireInvokableRemoteAction("chat.saveTempAttachment")
+      try requireInvokableRemoteAction("chat.saveTempAttachment", targetProjectId: targetProjectId)
     }
     var args: [String: Any] = ["dataUrl": dataUrl]
     let trimmedFilename = filename.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -19311,7 +19325,7 @@ final class SyncService: ObservableObject {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil
   ) async throws -> String {
-    try requireInvokableRemoteAction("chat.getImageDataUrl")
+    try requireInvokableRemoteAction("chat.getImageDataUrl", targetProjectId: targetProjectId)
     let payload = try await sendDecodableCommand(
       action: "chat.getImageDataUrl",
       args: ["path": path],
@@ -19331,13 +19345,13 @@ final class SyncService: ObservableObject {
     excludeSessionId: String?
   ) async throws -> [ChatMentionSuggestionRow] {
     let action = "chat.listMentionSuggestions"
-    try requireInvokableRemoteAction(action)
     var args: [String: Any] = ["query": query]
     var scope: (projectId: String?, rootPath: String?) = (nil, nil)
     if let excludeSessionId, !excludeSessionId.isEmpty {
       args["excludeSessionId"] = excludeSessionId
       scope = chatCommandScope(for: excludeSessionId)
     }
+    try requireInvokableRemoteAction(action, targetProjectId: scope.projectId)
     let result = try await sendDecodableCommand(
       action: action,
       args: args,
@@ -19352,7 +19366,7 @@ final class SyncService: ObservableObject {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil
   ) async throws -> [DraftEntry] {
-    try requireInvokableRemoteAction("chat.listDrafts")
+    try requireInvokableRemoteAction("chat.listDrafts", targetProjectId: targetProjectId)
     return try await sendDecodableCommand(
       action: "chat.listDrafts",
       args: [:],
@@ -19372,7 +19386,7 @@ final class SyncService: ObservableObject {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil
   ) async throws -> DraftEntry {
-    try requireInvokableRemoteAction("chat.createDraft")
+    try requireInvokableRemoteAction("chat.createDraft", targetProjectId: targetProjectId)
     var args: [String: Any] = ["text": text]
     if !attachments.isEmpty {
       args["attachments"] = chatAttachmentArgs(attachments)
@@ -19395,7 +19409,7 @@ final class SyncService: ObservableObject {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil
   ) async throws -> Bool {
-    try requireInvokableRemoteAction("chat.deleteDraft")
+    try requireInvokableRemoteAction("chat.deleteDraft", targetProjectId: targetProjectId)
     return try await sendDecodableCommand(
       action: "chat.deleteDraft",
       args: ["id": id],
@@ -19415,7 +19429,7 @@ final class SyncService: ObservableObject {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil
   ) async throws -> DraftEntry? {
-    try requireInvokableRemoteAction("chat.updateDraft")
+    try requireInvokableRemoteAction("chat.updateDraft", targetProjectId: targetProjectId)
     var args: [String: Any] = ["id": id]
     if let text { args["text"] = text }
     if unschedule {
@@ -19441,7 +19455,7 @@ final class SyncService: ObservableObject {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil
   ) async throws -> DraftEntry? {
-    try requireInvokableRemoteAction("chat.claimDraft")
+    try requireInvokableRemoteAction("chat.claimDraft", targetProjectId: targetProjectId)
     return try await sendDecodableCommand(
       action: "chat.claimDraft",
       args: ["id": id],
@@ -19899,8 +19913,8 @@ final class SyncService: ObservableObject {
     sessionId: String,
     itemId: String
   ) async throws {
-    try requireInvokableRemoteAction("chat.dismissPendingInput")
     let scope = chatCommandScope(for: sessionId)
+    try requireInvokableRemoteAction("chat.dismissPendingInput", targetProjectId: scope.projectId)
     _ = try await sendChatCommand(
       action: chatActionName("chat.dismissPendingInput", sessionId: sessionId),
       payload: AgentChatDismissPendingInputRequest(sessionId: sessionId, itemId: itemId),
@@ -22180,7 +22194,47 @@ final class SyncService: ObservableObject {
     return canSendLiveRequests() || isRemoteActionQueueable(action)
   }
 
-  func requireInvokableRemoteAction(_ action: String) throws {
+  func requireInvokableRemoteAction(
+    _ action: String,
+    targetProjectId: String? = nil,
+    laneId: String? = nil
+  ) throws {
+    if let machineKey = syncFleetTargetMachineKey(
+      targetProjectId: targetProjectId,
+      laneId: laneId,
+      focusedMachineKey: focusedMachineKey
+    ) {
+      guard let connection = machineFleet?.connection(for: machineKey) else {
+        throw NSError(
+          domain: "ADE",
+          code: 14,
+          userInfo: [NSLocalizedDescriptionKey: "That machine is not paired with this phone any more."]
+        )
+      }
+      guard connection.isLive else {
+        let name = connection.hostName ?? "That machine"
+        throw NSError(
+          domain: "ADE",
+          code: 14,
+          userInfo: [NSLocalizedDescriptionKey: "Can’t reach \(name) right now."]
+        )
+      }
+      guard connection.supportsAction(action) else {
+        throw NSError(
+          domain: "ADE",
+          code: 15,
+          userInfo: [NSLocalizedDescriptionKey: "This action is not available for \(connection.hostName ?? "that machine"). Reconnect to refresh capabilities."]
+        )
+      }
+      if let descriptor = connection.commandDescriptor(for: action), !descriptor.policy.allowsPhone {
+        throw NSError(
+          domain: "ADE",
+          code: 15,
+          userInfo: [NSLocalizedDescriptionKey: "This action is not available from a viewer device."]
+        )
+      }
+      return
+    }
     guard supportsRemoteAction(action) else {
       throw NSError(
         domain: "ADE",
@@ -25879,6 +25933,18 @@ final class SyncService: ObservableObject {
 
   func canSendLiveRequests() -> Bool {
     socket != nil && (connectionState == .connected)
+  }
+
+  /// Fleet-aware live check for commands that may route to another paired
+  /// machine via a fleet-marked `targetProjectId` or remote-namespaced `laneId`.
+  func canSendLiveCommand(targetProjectId: String?, laneId: String?) -> Bool {
+    syncCanSendLiveCommand(
+      targetProjectId: targetProjectId,
+      laneId: laneId,
+      focusedMachineKey: focusedMachineKey,
+      focusedCanSendLive: canSendLiveRequests(),
+      isFleetMachineLive: { self.machineFleet?.isLive($0) == true }
+    )
   }
 
   private func receiveLoop(for task: URLSessionWebSocketTask) {
@@ -32898,7 +32964,7 @@ extension SyncService {
 
   /// Open a project that lives on another machine: focus that machine, then
   /// select the project from its catalog.
-  func openProject(_ project: MobileProjectSummary, onMachine machineKey: String) async {
+  func openProject(_ project: MobileProjectSummary, onMachine machineKey: String, accountProjectId: String? = nil) async {
     // The machine being left stays connected, like a Settings switch: its
     // projects stay on the hub and opening one again needs no new pairing.
     guard await switchFocusKeepingPrevious(toMachineKey: machineKey) else { return }
@@ -32907,7 +32973,7 @@ extension SyncService {
       candidate.id == project.id
         || (root != nil && normalizedProjectRoot(candidate.rootPath) == root)
     }
-    selectProject(match ?? project)
+    selectProject(match ?? project, accountProjectId: accountProjectId)
   }
 
   /// Focus another machine, open a project there, and wait until it is ready
@@ -33303,6 +33369,8 @@ extension SyncService {
     let isLive = connectionState == .connected
     if isLive {
       focusedNotLiveSince = nil
+      offlineFailoverTask?.cancel()
+      offlineFailoverTask = nil
     } else if focusedNotLiveSince == nil {
       focusedNotLiveSince = now
     }
@@ -33319,6 +33387,7 @@ extension SyncService {
       now: now,
       window: MachineFleet.workListReconnectWindow
     )
+    let stoppedListing = focusedMachineListsWork && !lists
     if lists != focusedMachineListsWork {
       focusedMachineListsWork = lists
       // Activity, the widgets and the Live Activity follow the lists.
@@ -33326,12 +33395,69 @@ extension SyncService {
     }
     focusedListWindowTask?.cancel()
     focusedListWindowTask = nil
+    if stoppedListing {
+      attemptOfflineFailoverIfNeeded(now: now)
+    }
     guard lists, !isLive, !isCloud, let since = focusedNotLiveSince else { return }
     let delay = max(0.1, since.addingTimeInterval(MachineFleet.workListReconnectWindow).timeIntervalSince(now) + 0.1)
     focusedListWindowTask = Task { @MainActor [weak self] in
       try? await Task.sleep(for: .seconds(delay))
       guard !Task.isCancelled else { return }
       self?.updateFocusedMachineListing()
+    }
+  }
+
+  /// Automatically shifts focus to a live fleet machine holding the same
+  /// repository/project when the focused machine drops offline past its
+  /// reconnect window (or is disconnected) while the user is inside a project.
+  private func attemptOfflineFailoverIfNeeded(now: Date) {
+    guard offlineFailoverTask == nil, let activeProject else { return }
+    let target = syncOfflineFailoverTarget(
+      inActiveProject: !shouldShowProjectHub,
+      isAccountProjectScope: isAccountProjectScope,
+      isProjectSwitching: isProjectSwitching,
+      focusedMachineListsWork: focusedMachineListsWork,
+      focusedMachineKey: focusedMachineKey,
+      candidateRepos: remoteReposForActiveProject(),
+      isLive: { self.machineFleet?.isLive($0) == true },
+      isCloud: { self.isCloudFleetKey($0) },
+      displayName: { repo in
+        self.machineFleet?.machine(for: repo.machineKey)?.projects
+          .first(where: { $0.projectId == repo.projectId })?.displayName
+          ?? activeProject.displayName
+      },
+      lastFailoverAt: lastOfflineFailoverAt,
+      now: now
+    )
+    guard let target else { return }
+    let rosterSummary = machineFleet?.machine(for: target.machineKey)?.projects
+      .first(where: { $0.projectId == target.projectId })?
+      .asRemoteMachineProjectSummary
+    let summary = rosterSummary ?? MobileProjectSummary(
+      id: target.projectId,
+      displayName: target.displayName,
+      rootPath: target.rootPath,
+      lastOpenedAt: nil,
+      laneCount: 0,
+      isAvailable: true,
+      isCached: false
+    )
+    let accountProjectId = activeAccountProjectId ?? accountProjectForActiveProject()?.id
+    let fromMachineKey = focusedMachineKey
+    let selectionGeneration = projectSelectionGeneration
+    lastOfflineFailoverAt = now
+    offlineFailoverTask = Task { @MainActor [weak self] in
+      defer { self?.offlineFailoverTask = nil }
+      guard let self,
+            !Task.isCancelled,
+            !self.shouldShowProjectHub,
+            self.projectSelectionGeneration == selectionGeneration,
+            self.focusedMachineKey == fromMachineKey,
+            !self.focusedMachineListsWork,
+            self.connectionState != .connected,
+            self.machineFleet?.isLive(target.machineKey) == true
+      else { return }
+      await self.openProject(summary, onMachine: target.machineKey, accountProjectId: accountProjectId)
     }
   }
 

@@ -108,8 +108,12 @@ func workPendingChatCreationMatchesProject(
 ) -> Bool {
   let creationId = creation.projectId?.trimmingCharacters(in: .whitespacesAndNewlines)
   let activeId = projectId?.trimmingCharacters(in: .whitespacesAndNewlines)
-  if let creationId, !creationId.isEmpty, let activeId, !activeId.isEmpty, creationId == activeId {
-    return true
+  let plainCreationId = syncFleetParseMarkedProjectId(creationId)?.projectId ?? creationId
+  let plainActiveId = syncFleetParseMarkedProjectId(activeId)?.projectId ?? activeId
+  if let creationId, !creationId.isEmpty, let activeId, !activeId.isEmpty {
+    if creationId == activeId || plainCreationId == plainActiveId {
+      return true
+    }
   }
   let creationRoot = syncNormalizedProjectRootScope(creation.projectRootPath)
   let activeRoot = syncNormalizedProjectRootScope(projectRootPath)
@@ -561,6 +565,7 @@ struct WorkRootListScreen: View, Equatable {
   @State var cloudRestingMoveTarget: WorkCloudRestingMoveTarget?
   /// The saved copy of an ADE Cloud CLI or shell session, opened read-only.
   @State var cloudSessionCopyRow: CloudSessionRow?
+  @State var pendingSyncPromptTarget: TerminalSessionSummary?
   /// Auto-handoff rule ids scoped to each chat, read once per list load so the
   /// menu can say "Edit auto handoff…" / "Remove auto handoff" without
   /// waiting on the host when it opens. Absent key = unknown.
@@ -798,7 +803,11 @@ struct WorkRootListScreen: View, Equatable {
       projectId: syncService.activeProjectId,
       projectRootPath: syncService.activeProjectRootPath
     ) {
+      let plainLaneId = workParseRemoteLaneId(creation.laneId)?.laneId
       let lane = lanes.first(where: { $0.id == creation.laneId })
+        ?? plainLaneId.flatMap { plain in
+          lanes.first(where: { $0.id == plain || workParseRemoteLaneId($0.id)?.laneId == plain })
+        }
       let session = workPendingChatCreationOptimisticSession(creation, lane: lane)
       result[session.id] = session
     }
@@ -2760,6 +2769,22 @@ struct WorkRootListScreen: View, Equatable {
       }
       .sheet(item: $cloudSessionCopyRow) { row in
         CloudSessionCopyScreen(row: row, fleetKey: syncService.cloudFleetKey(accountMachineKey: row.machineKey))
+      }
+      .sheet(item: $pendingSyncPromptTarget) { session in
+        let commandId = workPendingChatCreationCommandId(session)
+        let creation = syncService.pendingChatCreations.first(where: { $0.id == commandId })
+        WorkPendingSyncPromptSheet(
+          promptText: creation?.name ?? session.title,
+          laneName: laneById[session.laneId]?.displayName
+            ?? workSanitizedOrphanLaneLabel(session.laneName, fallback: session.laneId),
+          provider: creation?.provider ?? session.toolType ?? "",
+          model: creation?.model,
+          queuedAt: creation?.queuedAt ?? session.startedAt,
+          onDiscard: {
+            syncService.cancelPendingChatCreation(id: commandId)
+            pendingSyncPromptTarget = nil
+          }
+        )
       }
       // Once per project (and when the host starts advertising the rules): the
       // menu only needs "does this chat have rules", and the editor re-reads.

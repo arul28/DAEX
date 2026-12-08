@@ -208,15 +208,6 @@ struct HubScreen: View {
     .overlay {
       if showConnectBeat { ConnectSuccessBeat() }
     }
-    // A project opened on an ADE Cloud computer that is asleep opens once the
-    // computer is awake; the Hub says so meanwhile.
-    .overlay(alignment: .top) {
-      if openChatTarget == nil, let name = syncService.anyWakingCloudMachineName {
-        CloudComputerWakeBanner(machineName: name)
-          .padding(.top, 52)
-          .transition(.move(edge: .top).combined(with: .opacity))
-      }
-    }
     .sheet(isPresented: $addProjectSheetPresented) {
       RemoteProjectAddSheet().environmentObject(syncService)
     }
@@ -658,9 +649,12 @@ struct HubScreen: View {
     // switching row carries its own spinner and the others disable, so the list
     // never blanks to a full-screen connecting swap (M12).
     let statusInputs = accountStatusInputs
-    // A failed wake of an ADE Cloud computer stays until it is closed, so it
-    // sits in the list and covers nothing (the wake itself is the overlay).
-    if syncService.anyWakingCloudMachineName == nil, let failure = syncService.anyCloudWakeFailure {
+    // Inline at the top of the list so waking/failed cloud notices push the
+    // Projects header and Select button down cleanly on both phone and wide
+    // layouts without ever overlapping controls.
+    if let name = syncService.anyWakingCloudMachineName {
+      CloudComputerWakeBanner(machineName: name, insetsFromEdges: false)
+    } else if let failure = syncService.anyCloudWakeFailure {
       CloudComputerWakeFailedBanner(
         message: failure.message,
         action: .dismiss { syncService.clearCloudWakeFailure(fleetKey: failure.fleetKey) },
@@ -834,6 +828,16 @@ struct HubScreen: View {
           openFleetCopy(copy.project, onMachine: copy.machineKey, cardId: project.id)
           return
         }
+      }
+      if let live = hubFocusedCardLiveFailoverCopy(
+        focusedConnected: syncService.connectionState == .connected,
+        focusedMachineKey: syncService.focusedMachineKey,
+        locations: fleetMerge.projectLocations[project.id] ?? [],
+        isLive: { machineFleet.machine(for: $0)?.state == .live },
+        isCloud: { syncService.isCloudFleetKey($0) }
+      ) {
+        openFleetCopy(live.project, onMachine: live.machineKey, cardId: project.id)
+        return
       }
       syncService.selectProject(project, accountProjectId: accountJoin.accountIdByCardId[project.id])
       return

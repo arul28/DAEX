@@ -122,7 +122,7 @@ struct WorkSessionGroup: Identifiable, Equatable {
   /// at all and the lone row carries the lane identity instead. Orthogonal to
   /// `isQuiet` — a quiet lane still has a header to fold, and the two rules are
   /// derived independently (see `workHeaderlessLaneIds`).
-  let isHeaderless: Bool
+  var isHeaderless: Bool
   /// A trailing quiet-zone shelf (Snoozed / Settled) rather than a lane section.
   /// Shelves are always quiet, so they reuse the quiet header form and the
   /// inverted collapse marker, but their marker is keyed by section id instead
@@ -151,6 +151,8 @@ struct WorkSessionGroup: Identifiable, Equatable {
     case settled
     /// The Working shelf: a dashed circle in Working's colour.
     case working
+    /// Unmatched offline chat creations waiting to sync.
+    case pendingSync
     case none
   }
 
@@ -413,7 +415,7 @@ func buildWorkRootSessionPresentation(
   )
   let headerlessLaneIds = workHeaderlessLaneIds(
     workHeaderlessLaneInputs(
-      lanes: orderedLanes,
+      lanes: orderedLanes + archivedLanes,
       sessions: mergedSessions,
       pinnedLaneIds: pinnedLaneIds,
       chatSummaries: chatSummaries,
@@ -832,6 +834,11 @@ func workSessionGroups(
         archivedSessionIds: archivedSessionIds,
         now: now
       )
+      // A quiet lane folds behind its thin collapsed header rather than
+      // rendering expanded as a headerless singleton card.
+      if group.isQuiet {
+        group.isHeaderless = false
+      }
       if let laneId = group.laneId, !group.isOrphaned {
         let rows = focusRowsByLaneId[laneId] ?? []
         group.laneStatus = workRollUpLaneFocus(rows)
@@ -920,6 +927,9 @@ func workQuietShelf(
   let canonical = workCanonicalSessionState(session: session, summary: summary, now: now)
   return canonical.phase == .settled ? .settled : nil
 }
+
+/// Stable id for the unmatched pending-sync chat creations section.
+let workPendingSyncSectionId = "status:pending-sync"
 
 /// Stable id for the snoozed tail so its collapse state persists like any other
 /// section, independent of the active organization.
@@ -1190,12 +1200,31 @@ func workSessionGroupsByLane(
   archivedLanes: [LaneSummary] = []
 ) -> [WorkSessionGroup] {
   var byLaneId: [String: [TerminalSessionSummary]] = [:]
+  var knownLaneIdByPlain: [String: String] = [:]
+  for lane in orderedLanes + archivedLanes {
+    let plain = workParseRemoteLaneId(lane.id)?.laneId ?? lane.id
+    if knownLaneIdByPlain[plain] == nil {
+      knownLaneIdByPlain[plain] = lane.id
+    }
+  }
+  let knownLaneIds = Set(orderedLanes.map(\.id)).union(archivedLanes.map(\.id))
+  var unmatchedPendingSessions: [TerminalSessionSummary] = []
   for session in sessions {
-    byLaneId[session.laneId, default: []].append(session)
+    if knownLaneIds.contains(session.laneId) {
+      byLaneId[session.laneId, default: []].append(session)
+    } else if workIsPendingChatCreationSession(session) {
+      let plain = workParseRemoteLaneId(session.laneId)?.laneId ?? session.laneId
+      if let matchedLaneId = knownLaneIdByPlain[plain] {
+        byLaneId[matchedLaneId, default: []].append(session)
+      } else {
+        unmatchedPendingSessions.append(session)
+      }
+    } else {
+      byLaneId[session.laneId, default: []].append(session)
+    }
   }
 
   var groups: [WorkSessionGroup] = []
-  let knownLaneIds = Set(orderedLanes.map(\.id)).union(archivedLanes.map(\.id))
   for lane in orderedLanes {
     guard let list = byLaneId[lane.id], !list.isEmpty else { continue }
     groups.append(WorkSessionGroup(
@@ -1223,7 +1252,18 @@ func workSessionGroupsByLane(
       sessions: list,
       laneColor: lane.color,
       laneIcon: lane.icon,
-      laneEmoji: lane.emoji
+      laneEmoji: lane.emoji,
+      isHeaderless: headerlessLaneIds.contains(lane.id)
+    ))
+  }
+  if !unmatchedPendingSessions.isEmpty {
+    groups.append(WorkSessionGroup(
+      id: workPendingSyncSectionId,
+      label: "Pending sync",
+      icon: .pendingSync,
+      tint: ADEColor.textMuted,
+      sessions: unmatchedPendingSessions,
+      isOrphaned: false
     ))
   }
   // Surface any sessions whose lane isn't in the ordered list (e.g., soft-deleted lanes)
@@ -1234,24 +1274,20 @@ func workSessionGroupsByLane(
       return parsed > acc ? parsed : acc
     }
   }
-  func orphanLabel(_ name: String?, fallback: String) -> String {
-    let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    return trimmed.isEmpty ? fallback : trimmed
-  }
   let orphanEntries = byLaneId
     .filter { laneId, list in !knownLaneIds.contains(laneId) && !list.isEmpty }
     .sorted { left, right in
       let leftLatest = latestStartedAt(left.value)
       let rightLatest = latestStartedAt(right.value)
       if leftLatest != rightLatest { return leftLatest > rightLatest }
-      let leftName = orphanLabel(left.value.first?.laneName, fallback: left.key)
-      let rightName = orphanLabel(right.value.first?.laneName, fallback: right.key)
+      let leftName = workSanitizedOrphanLaneLabel(left.value.first?.laneName, fallback: left.key)
+      let rightName = workSanitizedOrphanLaneLabel(right.value.first?.laneName, fallback: right.key)
       return leftName.localizedCaseInsensitiveCompare(rightName) == .orderedAscending
     }
   for (laneId, list) in orphanEntries {
     let label = deletingLaneIds.contains(laneId)
       ? "Updating lane…"
-      : orphanLabel(list.first?.laneName, fallback: laneId)
+      : workSanitizedOrphanLaneLabel(list.first?.laneName, fallback: laneId)
     groups.append(WorkSessionGroup(
       id: "lane:\(laneId)",
       label: label,

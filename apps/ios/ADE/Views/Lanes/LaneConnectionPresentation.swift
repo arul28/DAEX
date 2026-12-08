@@ -18,6 +18,21 @@ func laneAllowsLiveActions(connectionState: RemoteConnectionState, laneStatus: S
   connectionState == .connected && laneStatus.phase == .ready
 }
 
+/// Fleet-aware live-action check for a specific lane id. A remote lane on a
+/// live fleet machine stays actionable even while the focused machine is offline.
+func laneAllowsLiveActions(
+  laneId: String,
+  focusedConnectionState: RemoteConnectionState,
+  focusedLaneStatus: SyncDomainStatus,
+  focusedMachineKey: String?,
+  isFleetMachineLive: (String) -> Bool
+) -> Bool {
+  if let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey {
+    return isFleetMachineLive(remote.machineKey)
+  }
+  return laneAllowsLiveActions(connectionState: focusedConnectionState, laneStatus: focusedLaneStatus)
+}
+
 func laneAllowsDiffInspection(
   connectionState: RemoteConnectionState,
   laneStatus: SyncDomainStatus,
@@ -29,8 +44,13 @@ func laneAllowsDiffInspection(
 func laneRootEmptyState(
   connectionState: RemoteConnectionState,
   laneStatus: SyncDomainStatus,
-  hasHostProfile: Bool
+  hasHostProfile: Bool,
+  hasLiveFleetMachines: Bool = false
 ) -> LaneEmptyStatePresentation? {
+  if hasLiveFleetMachines {
+    return nil
+  }
+
   if laneStatus.phase == .failed {
     return LaneEmptyStatePresentation(
       symbol: "exclamationmark.triangle.fill",
@@ -60,8 +80,13 @@ func laneRootEmptyState(
 func laneDetailEmptyState(
   connectionState: RemoteConnectionState,
   laneStatus: SyncDomainStatus,
-  hasHostProfile: Bool
+  hasHostProfile: Bool,
+  hasLiveFleetMachine: Bool = false
 ) -> LaneEmptyStatePresentation? {
+  if hasLiveFleetMachine {
+    return nil
+  }
+
   if laneStatus.phase == .failed {
     return LaneEmptyStatePresentation(
       symbol: "exclamationmark.triangle.fill",
@@ -91,8 +116,13 @@ func laneDetailEmptyState(
 func laneLiveActionNotice(
   connectionState: RemoteConnectionState,
   laneStatus: SyncDomainStatus,
-  hasHostProfile: Bool
+  hasHostProfile: Bool,
+  hasLiveFleetMachines: Bool = false
 ) -> LaneEmptyStatePresentation? {
+  if hasLiveFleetMachines {
+    return nil
+  }
+
   if laneStatus.phase == .failed {
     return nil
   }

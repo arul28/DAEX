@@ -68,14 +68,30 @@ struct LaneManageSheet: View {
 
   private var canArchive: Bool { !isPrimary }
 
+  private var isLiveRemoteFleetLane: Bool {
+    guard let remote = workParseRemoteLaneId(snapshot.lane.id),
+          remote.machineKey != syncService.focusedMachineKey
+    else { return false }
+    return syncService.machineFleet?.isLive(remote.machineKey) == true
+  }
+
   private var canRunLiveActions: Bool {
-    laneAllowsLiveActions(connectionState: syncService.connectionState, laneStatus: syncService.status(for: .lanes))
+    laneAllowsLiveActions(
+      laneId: snapshot.lane.id,
+      focusedConnectionState: syncService.connectionState,
+      focusedLaneStatus: syncService.status(for: .lanes),
+      focusedMachineKey: syncService.focusedMachineKey,
+      isFleetMachineLive: { syncService.machineFleet?.isLive($0) == true }
+    )
   }
 
   private var showsRenameControl: Bool {
     !restsOnCloud && LaneManageRename.showsRenameControl(
       laneType: snapshot.lane.laneType,
-      hostSupportsRename: syncService.canInvokeRemoteAction("lanes.rename")
+      hostSupportsRename: isLiveRemoteFleetLane
+        ? (workParseRemoteLaneId(snapshot.lane.id)
+          .flatMap { syncService.machineFleet?.connection(for: $0.machineKey)?.supportsAction("lanes.rename") } ?? false)
+        : syncService.canInvokeRemoteAction("lanes.rename")
     )
   }
 
@@ -83,7 +99,8 @@ struct LaneManageSheet: View {
     laneLiveActionNotice(
       connectionState: syncService.connectionState,
       laneStatus: syncService.status(for: .lanes),
-      hasHostProfile: syncService.activeHostProfile != nil
+      hasHostProfile: syncService.activeHostProfile != nil,
+      hasLiveFleetMachines: isLiveRemoteFleetLane
     )
   }
 
