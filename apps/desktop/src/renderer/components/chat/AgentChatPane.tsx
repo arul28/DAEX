@@ -651,7 +651,7 @@ import { chatMentionMenu } from "./chatMentionClientRows";
 import { restingMentionSnapshot } from "./cloudMentionSnapshotCache";
 import { cloudMentionSnapshotFiles } from "../../../shared/cloudMentionSnapshot";
 import { CloudQueueSendCard, type CloudQueueSend } from "./CloudQueueSendCard";
-import { isAdeCloudComputer, useAdeCloudInstanceIdForBinding, useAdeCloudInstanceIdForMachine, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useCloudLaneComputer, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
+import { isAdeCloudComputer, useAdeCloudInstanceIdForBinding, useAdeCloudInstanceIdForMachine, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
 import {
   LAUNCH_PROFILE_TITLE,
   type CliProvider,
@@ -12704,7 +12704,11 @@ export function AgentChatPane({
   const chatConnectionMark = useRemoteConnectionMark(chatRuntimePin?.kind === "remote" ? chatRuntimePin.targetId : null);
   // Same cloud-computer record the header's cloud button reads, so the chat's
   // wake line never says "Waking the computer…" while the header already says "Awake".
-  const chatCloudComputer = useCloudLaneComputer(selectedSession?.laneId ?? laneId ?? null);
+  const chatCloudLaneId = selectedSession?.laneId ?? laneId ?? null;
+  const chatCloudComputer = useMemo(
+    () => (chatCloudLaneId ? chatCloudLaneComputers.find((entry) => entry.laneId === chatCloudLaneId) ?? null : null),
+    [chatCloudLaneComputers, chatCloudLaneId],
+  );
   const chatCloudComputerAwake = chatCloudComputer?.state === "running";
   // While queued messages wait, the working line under the chat says for what.
   const cloudQueueWait = useMemo(() => (scopeComputerResting ? null : cloudQueueWaitLine(cloudQueuedBubbles.open, {
@@ -23230,6 +23234,7 @@ export function AgentChatPane({
   const signInMachineName = selectedSessionId ? chatMachineName : draftMachineDisplayName;
   const signInRunsHere = !isWebClientMode()
     && machineIdForBinding(activeComposerRuntimeBinding ?? projectBinding ?? null) === THIS_MACHINE_ID;
+  const composerCloudInstanceId = useAdeCloudInstanceIdForBinding(activeComposerRuntimeBinding);
   const handleProviderSignedIn = useCallback(() => {
     const need = providerSignInShown;
     if (!need) return;
@@ -23439,7 +23444,7 @@ export function AgentChatPane({
             provider={providerSignInShown.provider}
             machineName={signInMachineName}
             runsHere={signInRunsHere}
-            adeCloudPass={providerSignInShown.provider === "claude" && Boolean(chatCloudComputer)}
+            adeCloudPass={providerSignInShown.provider === "claude" && !signInRunsHere && !isWebClientMode() && Boolean(composerCloudInstanceId)}
             onSignIn={() => setSignInCardKey(providerSignInShown.key)}
             {...(offerFreeModel ? { onUseFreeModel: handleUseFreeModel } : {})}
           />
@@ -23470,7 +23475,7 @@ export function AgentChatPane({
     accountSwitchShown,
     adeCloudSignInNeed,
     changeSwitchBack,
-    chatCloudComputer,
+    composerCloudInstanceId,
     composerRuntimePin,
     continueSwitchInNewThread,
     handleProviderSignedIn,

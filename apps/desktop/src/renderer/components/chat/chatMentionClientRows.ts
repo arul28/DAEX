@@ -96,6 +96,32 @@ function botMentionRows(excludeSessionId: string | null): ChatMentionSuggestion[
   return rows;
 }
 
+function sliceChatMentions(
+  entry: Pick<CrossMachineMachineLanes, "sessions" | "lanes">,
+  excludeSessionId: string | null,
+  machineLabel: string | null,
+): { laneNames: Map<string, string>; chats: ChatMentionSuggestion[] } {
+  const laneNames = new Map(entry.lanes.map((lane) => [lane.id, laneDisplayName(lane)]));
+  const chats: ChatMentionSuggestion[] = [];
+  for (const session of entry.sessions) {
+    if (!isChatToolType(session.toolType) || session.archivedAt || session.id === excludeSessionId) continue;
+    chats.push({
+      kind: "chat",
+      id: session.id,
+      title: chatMentionTitle(session),
+      // As the brain writes it: lane · [machine] · provider · status.
+      subtitle: [
+        laneNames.get(session.laneId) ?? sessionLaneDisplayName(session),
+        machineLabel,
+        chatToolProvider(session.toolType),
+        session.status,
+      ].filter(Boolean).join(" · "),
+      lastActivityAt: mentionEpoch(session.lastActivityAt) ?? mentionEpoch(session.startedAt),
+    });
+  }
+  return { laneNames, chats };
+}
+
 /**
  * A resting computer's chats, lanes and open PRs as its saved Work slice
  * shows them: the same ids its own menu gives, so a sent chip resolves on
@@ -106,34 +132,24 @@ function restingMachineMentionRows(
   entry: Pick<CrossMachineMachineLanes, "sessions" | "lanes" | "prs">,
   excludeSessionId: string | null,
 ): ChatMentionSuggestion[][] {
-  const laneNames = new Map(entry.lanes.map((lane) => [lane.id, laneDisplayName(lane)]));
-  const chats: ChatMentionSuggestion[] = entry.sessions
-    .filter((session) => isChatToolType(session.toolType) && !session.archivedAt && session.id !== excludeSessionId)
-    .map((session) => ({
-      kind: "chat",
-      id: session.id,
-      title: chatMentionTitle(session),
-      // As the brain writes it: lane · provider · status.
-      subtitle: [laneNames.get(session.laneId) ?? sessionLaneDisplayName(session), chatToolProvider(session.toolType), session.status].filter(Boolean).join(" · "),
-      lastActivityAt: mentionEpoch(session.lastActivityAt) ?? mentionEpoch(session.startedAt),
-    }));
+  const { laneNames, chats } = sliceChatMentions(entry, excludeSessionId, null);
   const lanes = entry.lanes.filter((lane) => !lane.archivedAt).map(laneMentionSuggestion);
   const prs = entry.prs.filter(isMentionablePr).map((pr) => prMentionSuggestion(pr, laneNames.get(pr.laneId)));
   return [chats, lanes, prs];
 }
 
 /**
- * Chats and lanes from other machines (including DAEX Cloud — awake, asleep,
- * or saved-copy) in the active project's cross-machine union. Tagged with
- * their machine name so a person can `@`-mention a cloud or remote chat from
- * any local chat without hunting for its session id.
+ * Chats from other machines (including DAEX Cloud — awake, asleep, or
+ * saved-copy) in the active project's cross-machine union. Chat ids are
+ * globally unique UUIDs (unlike lane ids, which can collide across machines),
+ * so tagging them with their machine lets a person `@`-mention any cloud or
+ * remote chat from any local chat without hunting for its session id.
  */
 function crossMachineMentionRows(
   entries: readonly CrossMachineMachineLanes[],
   excludeSessionId: string | null,
 ): ChatMentionSuggestion[][] {
   const chats: ChatMentionSuggestion[] = [];
-  const lanes: ChatMentionSuggestion[] = [];
   for (const entry of entries) {
     const machineLabel = machineLabelForMachine({
       machineKey: entry.targetId ?? entry.machineId,
@@ -141,32 +157,10 @@ function crossMachineMentionRows(
       hostname: entry.binding?.kind === "remote" ? entry.binding.hostname : null,
       name: entry.machineName,
     });
-    const laneNames = new Map(entry.lanes.map((lane) => [lane.id, laneDisplayName(lane)]));
-    for (const session of entry.sessions) {
-      if (!isChatToolType(session.toolType) || session.archivedAt || session.id === excludeSessionId) continue;
-      chats.push({
-        kind: "chat",
-        id: session.id,
-        title: chatMentionTitle(session),
-        subtitle: [
-          laneNames.get(session.laneId) ?? sessionLaneDisplayName(session),
-          machineLabel,
-          chatToolProvider(session.toolType),
-          session.status,
-        ].filter(Boolean).join(" · "),
-        lastActivityAt: mentionEpoch(session.lastActivityAt) ?? mentionEpoch(session.startedAt),
-      });
-    }
-    for (const lane of entry.lanes) {
-      if (lane.archivedAt) continue;
-      const base = laneMentionSuggestion(lane);
-      lanes.push({
-        ...base,
-        subtitle: [base.subtitle, machineLabel].filter(Boolean).join(" · "),
-      });
-    }
+    const slice = sliceChatMentions(entry, excludeSessionId, machineLabel);
+    chats.push(...slice.chats);
   }
-  return [chats, lanes];
+  return chats.length ? [chats] : [];
 }
 
 /**
@@ -183,14 +177,30 @@ function mergeMentionRows(
   additiveRows: ChatMentionSuggestion[][] = [],
 ): ChatMentionSuggestion[] {
   const answered = new Set(machineRows.map((row) => row.kind));
-  const fill = windowRows.flat().filter((row) => !answered.has(row.kind));
-  const extra = additiveRows.flat();
-  if (fill.length === 0 && extra.length === 0) return machineRows;
+  const hasFill = windowRows.some((group) => group.some((row) => !answered.has(row.kind)));
+  const hasExtra = additiveRows.some((group) => group.length > 0);
+  if (!hasFill && !hasExtra) return machineRows;
   const byKind = new Map<string, ChatMentionSuggestion[]>();
-  for (const row of [...machineRows, ...fill, ...extra]) {
-    const list = byKind.get(row.kind) ?? [];
-    if (!list.some((other) => other.id === row.id)) list.push(row);
-    byKind.set(row.kind, list);
+  const seen = new Set<string>();
+  const addRow = (row: ChatMentionSuggestion) => {
+    const key = `${row.kind}:${row.id}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    let list = byKind.get(row.kind);
+    if (!list) {
+      list = [];
+      byKind.set(row.kind, list);
+    }
+    list.push(row);
+  };
+  for (const row of machineRows) addRow(row);
+  for (const group of windowRows) {
+    for (const row of group) {
+      if (!answered.has(row.kind)) addRow(row);
+    }
+  }
+  for (const group of additiveRows) {
+    for (const row of group) addRow(row);
   }
   return rankChatMentionMenu([...byKind.values()], rawQuery);
 }
@@ -223,7 +233,7 @@ export async function chatMentionMenu(args: {
   const accountRead = kind == null || kind === "machine" ? accountMachineMentionRows(args.localMachineKey) : null;
   const saved = args.away && args.restingSnapshot ? await args.restingSnapshot().catch(() => null) : null;
   const bots = kind == null || kind === "bot" ? botMentionRows(args.excludeSessionId) : [];
-  const additive = (kind == null || kind === "chat" || kind === "lane") && args.otherMachines?.length
+  const additive = (kind == null || kind === "chat") && args.otherMachines?.length
     ? crossMachineMentionRows(args.otherMachines, args.excludeSessionId)
     : [];
   if (saved) {

@@ -30651,7 +30651,7 @@ async function spawnMachineRuntimeDaemon(
   // a 60s CPU-burning crash loop. Return true so the caller waits for the loop.
   if (isMachineDefaultRuntimeSocket(socketPath)) {
     const { isEntrypointSupervisedMachine } = await import("./serviceManager/entrypointSupervisor");
-    if (isEntrypointSupervisedMachine()) return true;
+    if (isEntrypointSupervisedMachine({ socketPath })) return true;
   }
 
   // Every failing `ade` command lands here, and the child is detached and

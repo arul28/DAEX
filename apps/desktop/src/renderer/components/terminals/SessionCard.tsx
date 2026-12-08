@@ -118,11 +118,9 @@ import {
   SESSION_TONE_TEXT_CLASS,
   formatFutureDuration,
   sessionElapsedAnchor,
-  CONNECTING_STATUS_PRESENTATION,
-  STARTING_STATUS_PRESENTATION,
-  WAKING_STATUS_PRESENTATION,
   sessionTurnLive,
   wakingSessionView,
+  wakingStatusPresentation,
 } from "../../../shared/sessionStatusPresentation";
 import { LaneNamingLabel, NamingPendingLabel } from "./LaneNamingLabel";
 import { PinnedMark } from "./PinnedMark";
@@ -848,11 +846,7 @@ function SessionCardInner({
   const wakingCloudComputer = useCloudLaneComputerWhen(session.laneId, Boolean(wakingSince));
   const wakingCloudOs = wakingCloudComputer?.os ?? (wakingSince ? adeCloudLaneForBinding(runtimePin)?.os : undefined);
   const presentation = wakingSince
-    ? wakingCloudComputer?.state === "running"
-      ? CONNECTING_STATUS_PRESENTATION
-      : wakingCloudOs === "mac"
-        ? STARTING_STATUS_PRESENTATION
-        : WAKING_STATUS_PRESENTATION
+    ? wakingStatusPresentation(wakingCloudComputer?.state, wakingCloudOs)
     : sessionStatusDisplay(sessionAttentionInput, {
     snoozed,
     woke: !snoozed && Boolean(wokeMarker),

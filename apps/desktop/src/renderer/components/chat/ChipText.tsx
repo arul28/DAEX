@@ -59,7 +59,8 @@ import { useChatMachineWake } from "./useChatMachineWake";
 import { useMachineFacts } from "./useMachineFacts";
 import { isComputerSettingsEntry, settingsEntryById, settingsEntryLabelPath, settingUnavailableReason } from "../settings/settingsManifest";
 import { settingIsProtected } from "../../../shared/settingsAgentAccess";
-import { useCrossMachineLaneById, useCrossMachineSessionById } from "../../state/crossMachineLanes";
+import { laneDisplayName } from "../../../shared/laneDisplayName";
+import { useCrossMachineSessionById } from "../../state/crossMachineLanes";
 import "./chipStyles.css";
 
 type SettingChipFacts = {
@@ -233,20 +234,18 @@ const NO_FACTS: ChipFacts = { label: null, color: null, live: null };
  */
 function useChipFacts(chip: Chip, { lanes, sessions }: ChipScopeSources): ChipFacts {
   const target = chipEntityTarget(chip);
-  const localLane = target?.kind === "lane"
+  const lane = target?.kind === "lane"
     ? lanes?.find((candidate) => candidate.id.toLowerCase() === target.id) ?? null
     : null;
   const localSession = target?.kind === "chat"
     ? sessions?.find((candidate) => candidate.id.toLowerCase() === target.id) ?? null
     : null;
-  // Cross-machine / DAEX Cloud fallback: only searches the union when the
-  // entity is not on the chat's own machine.
-  const foreignLane = useCrossMachineLaneById(target?.kind === "lane" && !localLane ? target.id : null);
+  // Cross-machine / DAEX Cloud fallback for chats (globally unique UUIDs):
+  // only searches the union when the chat is not on this machine.
   const foreignSession = useCrossMachineSessionById(target?.kind === "chat" && !localSession ? target.id : null);
-  const lane = localLane ?? foreignLane;
   const session = localSession ?? foreignSession;
   return useMemo(() => {
-    if (lane) return { label: lane.name, color: lane.color?.trim() || null, live: null };
+    if (lane) return { label: laneDisplayName(lane), color: lane.color?.trim() || null, live: null };
     if (session) {
       const live = session.runtimeState === "waiting-input" || session.attentionRequestedAt
         ? "waiting" as const
@@ -314,7 +313,7 @@ export function TranscriptChip({ chip }: { chip: Chip }) {
   const setting = useMemo(() => settingChipFacts(chip, chatScope.machineName), [chip, chatScope.machineName]);
   const label = setting
     ? setting.parts.join(" › ")
-    : terminalLabel ?? mention.label ?? facts.label ?? chipDisplayLabel(preview?.title ? { ...chip, title: preview.title } : chip);
+    : terminalLabel ?? facts.label ?? mention.label ?? chipDisplayLabel(preview?.title ? { ...chip, title: preview.title } : chip);
   const actionContext: ChipActionContext = {
     scope: chatScope,
     lanes: scoped.lanes,

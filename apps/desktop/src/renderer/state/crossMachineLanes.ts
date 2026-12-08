@@ -26,7 +26,7 @@
  * the local list.
  */
 
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { remoteProjectBindingKey } from "../../shared/projectIdentity";
 import { decorateLifecycleSlices, useLifecycleRowDecorator } from "./sessionLifecycleOptimism";
 import { forwardSignalToSentry } from "../../shared/sentry/logBridge";
@@ -951,18 +951,7 @@ export function useSessionsForPin(
   return entrySessions ?? cachedSessions ?? EMPTY_SESSIONS;
 }
 
-/** Look up a lane by id across all cross-machine / DAEX Cloud project slices. */
-export function findCrossMachineLaneById(
-  laneId: string,
-  byMachineId: Record<string, CrossMachineMachineLanes> = rootAppStoreApi.getState().crossMachineLanesByMachineId,
-): LaneSummary | null {
-  const target = laneId.toLowerCase();
-  for (const entry of Object.values(byMachineId)) {
-    const match = entry.lanes.find((candidate) => candidate.id.toLowerCase() === target);
-    if (match) return match;
-  }
-  return null;
-}
+const NOOP_STORE_SUBSCRIBE = () => () => {};
 
 /** Look up a session by id across all cross-machine / DAEX Cloud project slices. */
 export function findCrossMachineSessionById(
@@ -970,25 +959,36 @@ export function findCrossMachineSessionById(
   byMachineId: Record<string, CrossMachineMachineLanes> = rootAppStoreApi.getState().crossMachineLanesByMachineId,
 ): TerminalSessionSummary | null {
   const target = sessionId.toLowerCase();
-  for (const entry of Object.values(byMachineId)) {
-    const match = entry.sessions.find((candidate) => candidate.id.toLowerCase() === target);
+  for (const machineId in byMachineId) {
+    const entry = byMachineId[machineId];
+    const match = entry?.sessions.find((candidate) => candidate.id.toLowerCase() === target);
     if (match) return match;
   }
   return null;
 }
 
-/** Subscribe to a single cross-machine / cloud lane by id (null when disabled or absent). */
-export function useCrossMachineLaneById(laneId: string | null): LaneSummary | null {
-  return useRootAppStore((state) => (
-    laneId ? findCrossMachineLaneById(laneId, state.crossMachineLanesByMachineId) : null
-  ));
-}
-
-/** Subscribe to a single cross-machine / cloud session by id (null when disabled or absent). */
+/** Subscribe to a single cross-machine / cloud session by id (zero subscriptions when null). */
 export function useCrossMachineSessionById(sessionId: string | null): TerminalSessionSummary | null {
-  return useRootAppStore((state) => (
-    sessionId ? findCrossMachineSessionById(sessionId, state.crossMachineLanesByMachineId) : null
-  ));
+  const cacheRef = useRef<{
+    id: string | null;
+    byMachineId: Record<string, CrossMachineMachineLanes> | null;
+    value: TerminalSessionSummary | null;
+  }>({ id: null, byMachineId: null, value: null });
+  const subscribe = useCallback(
+    (listener: () => void) => (sessionId && rootAppStoreApi?.subscribe ? rootAppStoreApi.subscribe(listener) : NOOP_STORE_SUBSCRIBE()),
+    [sessionId],
+  );
+  const getSnapshot = useCallback((): TerminalSessionSummary | null => {
+    if (!sessionId || !rootAppStoreApi?.getState) return null;
+    const byMachineId = rootAppStoreApi.getState().crossMachineLanesByMachineId;
+    if (cacheRef.current.id === sessionId && cacheRef.current.byMachineId === byMachineId) {
+      return cacheRef.current.value;
+    }
+    const value = findCrossMachineSessionById(sessionId, byMachineId);
+    cacheRef.current = { id: sessionId, byMachineId, value };
+    return value;
+  }, [sessionId]);
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
 /**

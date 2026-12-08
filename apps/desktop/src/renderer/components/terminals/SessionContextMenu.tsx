@@ -162,6 +162,8 @@ export type SessionContextMenuState = {
   session: TerminalSessionSummary;
   binding?: OpenProjectBinding | null;
   machineName?: string | null;
+  /** Owning foreign machine slot id when opened from another machine's slice. */
+  machineId?: string | null;
   openIn?: SessionContextMenuOpenIn | null;
   laneType?: LaneType | null;
   /** Why the board files this row under Waiting, when the opening surface knows it. */
@@ -815,6 +817,10 @@ function SessionContextMenuPanel({
   }
 
   if (readOnlyReason) {
+    // Pin writes to the owning runtime (`sessions.updateMeta`), so omit it while
+    // the computer is asleep/offline/reconnecting; keep only local/read-only actions.
+    const inGrid = Boolean(onRemoveFromGrid && (gridSessionIds ?? []).includes(session.id));
+    const hasTopItems = inGrid || Boolean(onOpenSessionInWeb);
     return (
       <ContextMenuSurface
         menuRef={menuRef}
@@ -825,7 +831,16 @@ function SessionContextMenuPanel({
         className="min-w-[180px]"
       >
         <MenuSectionLabel>{readOnlyReason}</MenuSectionLabel>
-        {pinAndGridItems}
+        {inGrid && onRemoveFromGrid ? (
+          <button
+            type="button"
+            className={MENU_ITEM_CLASS}
+            onClick={() => { onRemoveFromGrid(session); onClose(); }}
+          >
+            <MenuRowIcon icon={SquaresFour} />
+            Remove from grid
+          </button>
+        ) : null}
         {onOpenSessionInWeb ? (
           <button
             type="button"
@@ -836,7 +851,7 @@ function SessionContextMenuPanel({
             Open in web
           </button>
         ) : null}
-        <MenuSeparator />
+        {hasTopItems ? <MenuSeparator /> : null}
         <button
           type="button"
           data-testid="session-menu-copy-id"

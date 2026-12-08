@@ -42,6 +42,7 @@ import {
 } from "../../../shared/accountMachineSnapshot";
 import type { AdeAccountMachine, AdeAccountMachinesResult } from "../../../shared/types/account";
 import type { AttentionSnapshot } from "../../../shared/types/attention";
+import type { CloudSavedChatRow } from "../../../shared/cloudSavedChats";
 import {
   buildModelMentionDetail,
   parseModelMentions,
@@ -62,6 +63,8 @@ import type { ChatTerminalPreviewResult, ChatTerminalSession } from "../../../sh
 import type { McpRegistryServer, McpRegistryState } from "../../../shared/mcpRegistry";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { BRAND } from "../../../shared/brand";
+import { accountMachineDisplayName } from "../../../shared/accountDirectory";
+import { isCloudMacInstanceId } from "../../../shared/cloudMac";
 import type { BotRegistryParse, BotSummary } from "../../../shared/types/bots";
 
 /** Transcript entries pulled for one chat preview. Kept tiny on purpose. */
@@ -138,8 +141,10 @@ export type ChatMentionServiceDeps = {
    * caller can mention a machine without being granted that action.
    */
   listAccountMachines?: (() => Promise<AdeAccountMachinesResult>) | null;
-  /** Optional: account-wide Activity, the only cross-machine source of projects, lanes and chats. */
+  /** Optional: account-wide Activity, cross-machine source of recent chats. */
   getAccountActivity?: (() => Promise<AttentionSnapshot | null>) | null;
+  /** Optional: saved DAEX Cloud chats (covers asleep, older, or deleted cloud computers). */
+  listSavedCloudChats?: (() => Promise<CloudSavedChatRow[]>) | null;
   /** Optional: this machine's directory key, so its row reads "this machine". */
   getLocalMachineKey?: (() => string | null) | null;
   logger?: { warn?: (message: string, meta?: Record<string, unknown>) => void } | null;
@@ -341,6 +346,24 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
     return promise;
   };
 
+  let savedCloudChatsCache: { at: number; promise: Promise<CloudSavedChatRow[]> } | null = null;
+
+  const loadSavedCloudChats = (fresh = false): Promise<CloudSavedChatRow[]> => {
+    const list = deps.listSavedCloudChats;
+    if (!list) return Promise.resolve([]);
+    const now = Date.now();
+    if (!fresh && savedCloudChatsCache && now - savedCloudChatsCache.at < MACHINE_CACHE_TTL_MS) {
+      return savedCloudChatsCache.promise;
+    }
+    const promise = withTimeout(list(), "saved cloud chats read").catch((error: unknown): CloudSavedChatRow[] => {
+      deps.logger?.warn?.("chat mention saved cloud chats read failed", { error });
+      if (savedCloudChatsCache?.promise === promise) savedCloudChatsCache = null;
+      return [];
+    });
+    savedCloudChatsCache = { at: now, promise };
+    return promise;
+  };
+
   const localMachineKey = (): string | null => {
     try {
       return deps.getLocalMachineKey?.()?.trim() || null;
@@ -349,8 +372,54 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
     }
   };
 
+  const withinMenuBudget = async <T,>(promise: Promise<T>): Promise<T | null> => {
+    let budgetTimer: ReturnType<typeof setTimeout> | null = null;
+    return await Promise.race([
+      promise,
+      new Promise<null>((resolve) => {
+        budgetTimer = setTimeout(() => resolve(null), MACHINE_MENU_WAIT_MS);
+      }),
+    ]).finally(() => {
+      if (budgetTimer) clearTimeout(budgetTimer);
+    });
+  };
+
+  const activityMachineKey = (item: { machine: { accountMachineKey?: string | null; machineKey?: string | null } }): string => (
+    item.machine.accountMachineKey?.trim() || item.machine.machineKey?.trim() || ""
+  );
+
+  const isLocalActivityItem = (
+    item: { machine: { accountMachineKey?: string | null; machineKey?: string | null } },
+    localKey: string | null,
+  ): boolean => {
+    if (!localKey) return false;
+    const accountKey = item.machine.accountMachineKey?.trim() || null;
+    const sourceKey = item.machine.machineKey?.trim() || null;
+    return accountKey === localKey || sourceKey === localKey;
+  };
+
+  const isCloudInstanceName = (name: string): boolean => (
+    /^[a-z0-9]{10}$/.test(name) || isCloudMacInstanceId(name)
+  );
+
+  const describeActivityMachine = (
+    item: { machine: { accountMachineKey?: string | null; machineKey?: string | null; name?: string | null } },
+    roster: MachineRoster,
+  ): { machineKey: string; displayName: string; isCloud: boolean } => {
+    const machineKey = activityMachineKey(item);
+    const directoryMachine = machineKey
+      ? roster.machines.find((candidate) => candidate.machineKey === machineKey) ?? null
+      : null;
+    const rawName = (directoryMachine ? accountMachineDisplayName(directoryMachine) : item.machine.name?.trim()) || "";
+    const hostCandidate = directoryMachine?.name?.trim() || item.machine.name?.trim() || "";
+    const isCloud = isCloudInstanceName(hostCandidate) || rawName === BRAND.CLOUD_NAME;
+    const displayName = isCloud ? BRAND.CLOUD_NAME : (rawName || machineKey || "another machine");
+    return { machineKey, displayName, isCloud };
+  };
+
   const buildChatCandidates = async (
     excludeSessionId?: string,
+    includeForeign = true,
   ): Promise<ChatMentionSuggestion[]> => {
     const roster = await loadRoster();
     if (roster.sessionsError) throw roster.sessionsError;
@@ -368,34 +437,30 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
           lastActivityAt: mentionEpoch(session.lastActivityAt) ?? mentionEpoch(session.startedAt),
         };
       });
-    // Cross-machine / DAEX Cloud chats from account Activity so every client
-    // (desktop, web, iOS) can `@`-mention a cloud or remote chat. Bounded by
-    // MACHINE_MENU_WAIT_MS so a slow network never holds back local rows.
-    if (!deps.getAccountActivity || !deps.listAccountMachines) return localRows;
-    let budgetTimer: ReturnType<typeof setTimeout> | null = null;
-    const machineRoster = await Promise.race([
-      loadMachineRoster(),
-      new Promise<null>((resolve) => {
-        budgetTimer = setTimeout(() => resolve(null), MACHINE_MENU_WAIT_MS);
-      }),
-    ]).finally(() => {
-      if (budgetTimer) clearTimeout(budgetTimer);
-    });
-    const activityItems = machineRoster?.activity ?? [];
-    if (!activityItems.length) return localRows;
+    // Cross-machine / DAEX Cloud chats from account Activity and saved cloud
+    // chats so every client (desktop, web, iOS) can `@`-mention an awake or
+    // sleeping cloud or remote chat. Skipped when building a resting cloud
+    // computer's local snapshot (`includeForeign = false`), and bounded by
+    // MACHINE_MENU_WAIT_MS so a slow network never delays local rows.
+    const canReadActivity = Boolean(deps.getAccountActivity && deps.listAccountMachines);
+    const canReadSavedCloud = Boolean(deps.listSavedCloudChats);
+    if (!includeForeign || (!canReadActivity && !canReadSavedCloud)) return localRows;
+    const [machineRoster, savedCloudChats] = await Promise.all([
+      canReadActivity ? withinMenuBudget(loadMachineRoster()) : Promise.resolve(null),
+      canReadSavedCloud ? withinMenuBudget(loadSavedCloudChats()) : Promise.resolve(null),
+    ]);
     const seen = new Set(localRows.map((row) => row.id));
     if (excludeSessionId) seen.add(excludeSessionId);
     const localKey = localMachineKey();
-    for (const item of activityItems) {
+    for (const item of machineRoster?.activity ?? []) {
       if (item.kind !== "agent") continue;
-      const sessionId = "sessionId" in item.destination ? item.destination.sessionId : null;
-      if (!sessionId || seen.has(sessionId)) continue;
-      const itemMachineKey = item.machine.accountMachineKey?.trim() || item.machine.machineKey?.trim() || null;
-      if (localKey && itemMachineKey === localKey) continue;
+      const sessionId = item.destination?.kind === "session" ? item.destination.sessionId : null;
+      if (!sessionId || seen.has(sessionId) || isLocalActivityItem(item, localKey)) continue;
       seen.add(sessionId);
+      const { displayName } = describeActivityMachine(item, machineRoster!);
       const subtitle = [
         item.laneName?.trim() || null,
-        item.machine.name?.trim() || null,
+        displayName,
         item.provider?.trim() || null,
         item.phase,
       ].filter(Boolean).join(" · ");
@@ -405,6 +470,25 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
         title: mentionFirstLine(item.title) ?? `Chat ${sessionId.slice(0, 8)}`,
         subtitle,
         lastActivityAt: mentionEpoch(item.updatedAt) ?? mentionEpoch(item.occurredAt),
+      });
+    }
+    for (const saved of savedCloudChats ?? []) {
+      const sessionId = saved.chatId?.trim();
+      if (!sessionId || seen.has(sessionId)) continue;
+      if (localKey && saved.machineKey?.trim() === localKey) continue;
+      seen.add(sessionId);
+      const subtitle = [
+        saved.laneName?.trim() || null,
+        BRAND.CLOUD_NAME,
+        saved.provider?.trim() || null,
+        saved.status?.trim() || null,
+      ].filter(Boolean).join(" · ");
+      localRows.push({
+        kind: "chat",
+        id: sessionId,
+        title: mentionFirstLine(saved.title) ?? `Chat ${sessionId.slice(0, 8)}`,
+        subtitle,
+        lastActivityAt: mentionEpoch(saved.lastActivityAt) ?? (Number.isFinite(saved.updatedAt) ? saved.updatedAt : null),
       });
     }
     return localRows;
@@ -450,15 +534,7 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
     // The menu waits only briefly for a cold network read: the read keeps
     // going and fills the cache, so the machine rows join on the next
     // keystroke instead of holding the chat and lane rows back.
-    let budgetTimer: ReturnType<typeof setTimeout> | null = null;
-    const roster = await Promise.race([
-      loadMachineRoster(),
-      new Promise<null>((resolve) => {
-        budgetTimer = setTimeout(() => resolve(null), MACHINE_MENU_WAIT_MS);
-      }),
-    ]).finally(() => {
-      if (budgetTimer) clearTimeout(budgetTimer);
-    });
+    const roster = await withinMenuBudget(loadMachineRoster());
     if (!roster || roster.state !== "ok") return [];
     const localKey = localMachineKey();
     const nowMs = Date.now();
@@ -546,15 +622,7 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
     const fullRead = full || Boolean(args.ids?.length) || (args.query ?? "").trim().length > 0;
     const reads = await Promise.all(sources.map(async ([source, read]) => {
       if (fullRead) return await loadPeople(source, read);
-      let budgetTimer: ReturnType<typeof setTimeout> | null = null;
-      return await Promise.race([
-        loadPeople(source, read),
-        new Promise<null>((resolve) => {
-          budgetTimer = setTimeout(() => resolve(null), MACHINE_MENU_WAIT_MS);
-        }),
-      ]).finally(() => {
-        if (budgetTimer) clearTimeout(budgetTimer);
-      });
+      return await withinMenuBudget(loadPeople(source, read));
     }));
     return reads.flatMap((read) => (read?.ok ? read.people : []))
       .map(personSuggestion)
@@ -609,15 +677,7 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
   const buildBotCandidates = async (): Promise<ChatMentionSuggestion[]> => {
     if (!deps.listBots) return [];
     // Like machines: a cold read gets a short wait, then joins on the next keystroke.
-    let budgetTimer: ReturnType<typeof setTimeout> | null = null;
-    const roster = await Promise.race([
-      loadBotRoster(),
-      new Promise<null>((resolve) => {
-        budgetTimer = setTimeout(() => resolve(null), MACHINE_MENU_WAIT_MS);
-      }),
-    ]).finally(() => {
-      if (budgetTimer) clearTimeout(budgetTimer);
-    });
+    const roster = await withinMenuBudget(loadBotRoster());
     if (!roster || roster.state !== "ok") return [];
     return roster.bots.map((bot) => ({
       kind: "bot" as const,
@@ -697,7 +757,11 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
     let complete = true;
     const perKind = await Promise.all(kinds.map(async (kind) => {
       try {
-        return kind === "person" ? await buildPersonCandidates({}, true) : await candidateBuildersByKind[kind]({});
+        return kind === "person"
+          ? await buildPersonCandidates({}, true)
+          : kind === "chat"
+            ? await buildChatCandidates(undefined, false)
+            : await candidateBuildersByKind[kind]({});
       } catch (error) {
         complete = false;
         deps.logger?.warn?.("chat mention snapshot rows failed for kind", { kind, error });
@@ -1100,71 +1164,87 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
     };
   };
 
+  const safeProjectFlag = (projectSelector: string | null | undefined): string => {
+    const clean = projectSelector?.trim() ?? "";
+    if (!clean || /[\s"'`$&|;<>\\]/.test(clean)) return "";
+    return ` --project ${clean}`;
+  };
+
   const resolveForeignChatDetail = (
     sessionId: string,
     machines: MachineRoster,
+    savedCloudChats: readonly CloudSavedChatRow[],
   ): ChatMentionDetail | null => {
     const items = machines.activity ?? [];
-    const item = items.find((entry) => (
-      ("sessionId" in entry.destination && entry.destination.sessionId === sessionId)
-      || (entry.kind === "agent" && entry.id === sessionId)
-    ));
-    if (!item) return null;
-    const machineKey = item.machine.accountMachineKey?.trim() || item.machine.machineKey?.trim() || "";
-    const machineName = item.machine.name?.trim() || machineKey || "another machine";
-    const title = mentionFirstLine(item.title) ?? `Chat ${sessionId.slice(0, 8)}`;
-    const readCommand = machineKey
-      ? `\`daex chat read ${sessionId} --machine ${machineKey} --limit 20 --max-chars 8000 --text\``
-      : `\`daex chat read ${sessionId} --limit 20 --max-chars 8000 --text\``;
-    const preview = (item.preview || item.detail || "").trim();
+    const localKey = localMachineKey();
+    const item = items.find(
+      (entry) =>
+        entry.kind === "agent"
+        && !isLocalActivityItem(entry, localKey)
+        && (
+          (entry.destination?.kind === "session" && entry.destination.sessionId === sessionId)
+          || entry.id === sessionId
+        ),
+    );
+    if (item) {
+      const { machineKey, displayName, isCloud } = describeActivityMachine(item, machines);
+      const title = mentionFirstLine(item.title) ?? `Chat ${sessionId.slice(0, 8)}`;
+      const projectFlag = safeProjectFlag(item.project.projectId || item.project.canonicalId);
+      const readCommand = machineKey
+        ? `\`daex chat read ${sessionId} --machine ${machineKey}${projectFlag} --limit 20 --max-chars 8000 --text\``
+        : `\`daex chat read ${sessionId}${projectFlag} --limit 20 --max-chars 8000 --text\``;
+      const cloudNote = isCloud
+        ? ` If the computer is asleep or deleted, read its saved copy without waking it via \`daex cloud chats read ${sessionId}\`.`
+        : "";
+      const preview = (item.preview || item.detail || "").trim();
+      return {
+        kind: "chat",
+        id: sessionId,
+        title,
+        attributes: [
+          ["machine", displayName],
+          ["machineKey", machineKey],
+          ["lane", item.laneName ?? item.laneId ?? ""],
+          ["provider", item.provider ?? ""],
+          ["model", item.model ?? ""],
+          ["state", item.phase],
+          ["lastActivity", item.updatedAt],
+        ].filter((pair): pair is [string, string] => typeof pair[1] === "string" && pair[1].length > 0),
+        hint:
+          `Pointer to a ${BRAND.NAME} chat on another machine (${displayName}). Read its transcript with the daex CLI `
+          + `(silent and bounded): ${readCommand}.${cloudNote} `
+          + "Do not assume anything beyond the preview below.",
+        previewLabel: preview ? "Latest activity preview:" : null,
+        preview: preview || null,
+      };
+    }
+
+    const saved = savedCloudChats.find(
+      (row) => row.chatId === sessionId && (!localKey || row.machineKey?.trim() !== localKey),
+    );
+    if (!saved) return null;
+    const machineKey = saved.machineKey?.trim() || "";
+    const projectFlag = safeProjectFlag(saved.projectId);
+    const title = mentionFirstLine(saved.title) ?? `Chat ${sessionId.slice(0, 8)}`;
+    const computerDeleted = saved.computer?.state === "deleted";
+    const readHint = computerDeleted || !machineKey
+      ? `Read its saved transcript without waking a computer: \`daex cloud chats read ${sessionId}\`.`
+      : `Read its saved transcript without waking the computer via \`daex cloud chats read ${sessionId}\` `
+        + `(or if awake, \`daex chat read ${sessionId} --machine ${machineKey}${projectFlag} --limit 20 --max-chars 8000 --text\`).`;
     return {
       kind: "chat",
       id: sessionId,
       title,
       attributes: [
-        ["machine", machineName],
+        ["machine", BRAND.CLOUD_NAME],
         ["machineKey", machineKey],
-        ["lane", item.laneName ?? item.laneId ?? ""],
-        ["provider", item.provider ?? ""],
-        ["model", item.model ?? ""],
-        ["state", item.phase],
-        ["lastActivity", item.updatedAt],
+        ["lane", saved.laneName ?? saved.laneId ?? ""],
+        ["provider", saved.provider ?? ""],
+        ["model", saved.model ?? ""],
+        ["state", saved.status ?? ""],
+        ["lastActivity", saved.lastActivityAt ?? (Number.isFinite(saved.updatedAt) ? new Date(saved.updatedAt).toISOString() : "")],
       ].filter((pair): pair is [string, string] => typeof pair[1] === "string" && pair[1].length > 0),
-      hint:
-        `Pointer to a DAEX chat on another machine (${machineName}). Read its transcript with the daex CLI `
-        + `(silent and bounded): ${readCommand}. `
-        + "Do not assume anything beyond the preview below.",
-      previewLabel: preview ? "Latest activity preview:" : null,
-      preview: preview || null,
-    };
-  };
-
-  const resolveForeignLaneDetail = (
-    laneId: string,
-    machines: MachineRoster,
-  ): ChatMentionDetail | null => {
-    const items = machines.activity ?? [];
-    const item = items.find((entry) => entry.laneId === laneId);
-    if (!item) return null;
-    const machineKey = item.machine.accountMachineKey?.trim() || item.machine.machineKey?.trim() || "";
-    const machineName = item.machine.name?.trim() || machineKey || "another machine";
-    const laneName = item.laneName?.trim() || laneId;
-    return {
-      kind: "lane",
-      id: laneId,
-      title: laneName,
-      attributes: [
-        ["machine", machineName],
-        ["machineKey", machineKey],
-        ["project", item.project.name ?? ""],
-        ["lastActivity", item.updatedAt],
-      ].filter((pair): pair is [string, string] => typeof pair[1] === "string" && pair[1].length > 0),
-      hint:
-        `Pointer to a DAEX lane on another machine (${machineName}). `
-        + (machineKey
-          ? `List its chats with \`daex chat list --machine ${machineKey} --lane ${laneId} --text\`, `
-          : "")
-        + `or inspect its cloud lane with \`daex cloud lanes show ${JSON.stringify(laneName)} --json\`.`,
+      hint: `Pointer to a ${BRAND.NAME} chat on ${BRAND.CLOUD_NAME}. ${readHint}`,
     };
   };
 
@@ -1212,8 +1292,13 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
       }));
       return machines;
     };
-    // Read once, fresh, and only when the message names a scout.
+    // Read once, fresh, and only when the message names a scout or foreign chat.
     let bots: Promise<BotRoster> | null = null;
+    let savedCloudChats: Promise<CloudSavedChatRow[]> | null = null;
+    const ensureSavedCloudChats = (): Promise<CloudSavedChatRow[]> => {
+      savedCloudChats ??= loadSavedCloudChats(true);
+      return savedCloudChats;
+    };
     for (const target of targets) {
       const key = `${target.kind}:${target.id}`;
       try {
@@ -1228,14 +1313,12 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
           out.set(key, await resolveBotDetail(target.id, await bots, reasons));
         } else {
           let detail = await detailResolversByKind[target.kind](target.id, roster);
-          // A chat or lane on DAEX Cloud / another machine isn't in this
-          // machine's local roster; resolve it from account Activity so the
-          // agent gets the owning machineKey and `daex chat read --machine`.
-          if (!detail && (target.kind === "chat" || target.kind === "lane")) {
-            const machineRoster = await ensureMachines();
-            detail = target.kind === "chat"
-              ? resolveForeignChatDetail(target.id, machineRoster)
-              : resolveForeignLaneDetail(target.id, machineRoster);
+          // A chat on DAEX Cloud / another machine isn't in this machine's
+          // local roster; resolve it from account Activity and saved cloud
+          // chats so the agent gets the owning machineKey and read command.
+          if (!detail && target.kind === "chat") {
+            const [machineRoster, saved] = await Promise.all([ensureMachines(), ensureSavedCloudChats()]);
+            detail = resolveForeignChatDetail(target.id, machineRoster, saved);
           }
           out.set(key, detail);
         }

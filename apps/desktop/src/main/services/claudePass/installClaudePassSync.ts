@@ -31,7 +31,6 @@ export async function installClaudePassSync(args: {
     { createClaudePassSync },
     { getMachineAccountStores },
     { getMachineProviderInstanceStore },
-    { isAdeCloudComputer },
     { cloudComputerLaneRuleApplies },
     { noteProviderLoginChanged, onProviderLoginChanged },
     { configureClaudePassUse },
@@ -43,7 +42,6 @@ export async function installClaudePassSync(args: {
     import("./claudePassSync"),
     import("../../../../../ade-cli/src/services/account/machineAccountStores"),
     import("../../../../../ade-cli/src/services/providerInstances/providerInstanceStore"),
-    import("../adeCloud/cloudComputerRules"),
     import("../adeCloud/cloudComputerLaneHold"),
     import("../ai/providerLoginChanged"),
     import("./claudePassUse"),
@@ -54,11 +52,11 @@ export async function installClaudePassSync(args: {
   // Last use of each pass, from the file the brain wrote before (keys and numbers only).
   configureClaudePassUse({ adeDir: args.adeDir });
   const stores = getMachineAccountStores(args.logger);
-  // Defense-in-depth: a DAEX Cloud computer (Linux template marker or
-  // entrypoint-supervised Cloud Mac) must never fall into `reconcileOwnComputer`,
-  // which removes every cloud pass from `provider-instances.json`.
-  const cloudComputer = isAdeCloudComputer()
-    || cloudComputerLaneRuleApplies()
+  // Defense-in-depth: `cloudComputerLaneRuleApplies()` checks `isAdeCloudComputer()`
+  // first and falls back to the Linux template marker; entrypoint supervision
+  // covers Cloud Macs too. A cloud computer must never fall into
+  // `reconcileOwnComputer`, which removes every cloud pass from `provider-instances.json`.
+  const cloudComputer = cloudComputerLaneRuleApplies()
     || process.env.ADE_BRAIN_SUPERVISOR?.trim() === "entrypoint";
   let machineKey: string | null = null;
   const sync = createClaudePassSync({

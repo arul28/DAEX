@@ -3903,7 +3903,44 @@ export async function createAdeRuntime(args: {
             appVersion: process.env.ADE_CLI_VERSION?.trim() || BUNDLED_ADE_VERSION || "0.0.0",
             directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }),
           }).listMachines({ timeoutMs: 4_000 }),
-          getAccountActivity: () => pushPublisherService.getAttentionSnapshot(0),
+          getAccountActivity: async () => {
+            const first = await pushPublisherService.getAttentionSnapshot(0);
+            if (!first || !first.itemsTruncated) return first;
+            const byId = new Map(first.items.map((item) => [item.id, item]));
+            let latest = first;
+            let since = first.revision;
+            for (let page = 0; page < 7 && latest.itemsTruncated; page += 1) {
+              const next = await pushPublisherService.getAttentionSnapshot(since, first.streamId ?? null);
+              if (!next || next.streamId !== first.streamId) break;
+              for (const item of next.items) byId.set(item.id, item);
+              latest = next;
+              if (next.revision <= since) break;
+              since = next.revision;
+            }
+            return { ...latest, items: [...byId.values()], itemsTruncated: latest.itemsTruncated };
+          },
+          listSavedCloudChats: async () => {
+            const baseUrl = () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null;
+            const userId = accountAuthService.getStatus().userId ?? null;
+            if (!userId) return [];
+            const token = await getAccountAccessToken().catch(() => null);
+            if (!token) return [];
+            const client = createCloudServerProvider({
+              accessToken: async () => token,
+              baseUrl,
+              account: cloudAccessKey(baseUrl(), userId),
+              logger,
+            });
+            const chats: Awaited<ReturnType<typeof client.listSavedChats>>["chats"] = [];
+            let cursor: string | undefined;
+            for (let page = 0; page < 3; page += 1) {
+              const listed = await client.listSavedChats({ limit: 200, cursor });
+              chats.push(...listed.chats);
+              if (!listed.nextCursor) break;
+              cursor = listed.nextCursor;
+            }
+            return chats;
+          },
           getLocalMachineKey: () => cloudRelayStore.getMachineIdentity().machineKey,
         },
         onSessionMetadataRegenerated: (event) => captureSessionMetadataRegeneratedAnalytics({

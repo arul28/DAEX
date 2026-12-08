@@ -32,7 +32,6 @@ import { hostStallFromHello, hostStorageWaitFromHealth } from "../../../shared/c
 import { hostUpdatingChangeKey, hostUpdatingFromHealth } from "../../../shared/machineUpdating";
 import type { RemoteRuntimeHostUpdating } from "../../../shared/types/remoteRuntime";
 import { announceHostStall, announceHostStorageWait } from "../../lib/hostStallToast";
-import { machineLabelForMachine } from "../../state/adeCloudLaneIndex";
 import type { AdeAccountMachine } from "../../../shared/types/account";
 import type { ChatLaunchEvent } from "../../../shared/types/chatLaunch";
 import { isBotId, type BotEvent } from "../../../shared/types/bots";
@@ -439,23 +438,22 @@ export class AdeSyncClient {
       // A brain that answers a hello is back: only an install it still reports stays.
       this.setHostUpdating(hostUpdatingFromHealth(payload.hostHealth, Date.now()));
       applyProjectHostHello(payload.projectHost ?? null, this);
-      const stallMachineName = machineLabelForMachine({
+      const hostIdentity = {
         machineKey: payload.brain?.deviceId,
-        targetId: payload.brain?.deviceId,
-        name: payload.brain?.deviceName ?? "",
-      });
+        targetId: this.selectedEnvId ?? payload.brain?.deviceId,
+        hostname: payload.brain?.deviceName,
+        machineName: payload.brain?.deviceName,
+      };
       // The host froze just before this reconnect: say so, or the drop reads
       // as this browser's network.
       announceHostStall({
         stall: hostStallFromHello(payload, Date.now()),
-        machineKey: payload.brain?.deviceId,
-        machineName: stallMachineName,
+        ...hostIdentity,
       });
       // A project folder there is waiting on a permission prompt: say where.
       announceHostStorageWait({
         wait: hostStorageWaitFromHealth(payload.hostHealth, Date.now()),
-        machineKey: payload.brain?.deviceId,
-        machineName: stallMachineName,
+        ...hostIdentity,
       });
       this.beginRestoration(payload);
     });
@@ -484,6 +482,8 @@ export class AdeSyncClient {
       announceHostStorageWait({
         wait: hostStorageWaitFromHealth(payload, Date.now()),
         machineKey: this.hostIdentity?.deviceId,
+        targetId: this.selectedEnvId ?? this.hostIdentity?.deviceId,
+        hostname: this.hostIdentity?.deviceName,
         machineName: this.hostIdentity?.deviceName,
       });
     });
