@@ -53638,7 +53638,9 @@ export function createAgentChatService(args: {
       // ending either, so DAEX's own record of open work cannot hold the card
       // off (it did, and a frozen Codex said Working forever).
       // Output that landed while the probes waited means the turn moved: the
-      // watchdog already re-armed on it, and this silence is over.
+      // watchdog already re-armed on it, and this silence is over. Command
+      // output still held in the short output buffer counts too.
+      if (unansweredProbes >= 2) flushBufferedCommandOutput(managed);
       const watchNow = quietTurns.get(managed.session.id);
       if (unansweredProbes >= 2 && watchNow?.turnId === turnId && watchNow.lastActivityAt > lastProgressAt) return;
       const appServerSilent = unansweredProbes >= 2;
