@@ -134,6 +134,25 @@ export const AGENT_CARD_LABELS = {
   waking: (machine: string) => `Waking ${machine}…`,
   endedOnRestart: `This request ended when ${BRAND.NAME} restarted`,
   stillWaitingOnYou: "Still waiting on you",
+  // Turn health (`turn_health`, `turn_resumable`).
+  healthRestart: (agent: string) => `Restart ${agent}`,
+  healthKeepWaiting: "Keep waiting",
+  healthNudge: "Send nudge",
+  healthNudging: "Nudging…",
+  healthRetry: "Retry same server",
+  healthRetrying: "Retrying…",
+  healthResume: "Resume",
+  healthResuming: "Resuming…",
+  healthSlowHeadline: (agent: string) => `${agent} is slow to answer`,
+  healthQuietHeadline: (agent: string) => `${agent} has gone quiet`,
+  healthWaitingApprovalHeadline: (agent: string) => `${agent} is waiting for approval`,
+  healthWaitingInputHeadline: (agent: string) => `${agent} is waiting for your input`,
+  healthWaitingOnYouDetail: "Answer the open card to let the agent go on.",
+  healthTurnEnded: "This turn ended.",
+  resumeStoppedHeadline: (agent: string) => `${agent} stopped mid-turn`,
+  resumeFailedHeadline: (agent: string) => `${agent}'s turn failed`,
+  resumeWorkerExitHeadline: (agent: string) => `${agent} quit mid-turn`,
+  resumeDetail: "Resume picks the turn up from its last saved step.",
 } as const;
 
 function readRecord(value: unknown): Record<string, unknown> | null {

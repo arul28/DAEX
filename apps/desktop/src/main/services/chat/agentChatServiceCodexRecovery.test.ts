@@ -38,7 +38,9 @@ describe("createAgentChatService", () => {
         });
 
         expect(result).toEqual({ action: "wait", turnId: "turn-1", status: "waiting" });
-        expect(events.some((event) => event.event.type === "system_notice"
+        expect(events.some((event) => event.event.type === "turn_recovery"
+          && event.event.action === "wait"
+          && event.event.state === "recovered"
           && event.event.message === "Continuing to wait for Codex output.")).toBe(true);
         expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/interrupt")).toBe(false);
 
@@ -167,7 +169,7 @@ describe("createAgentChatService", () => {
         const card = events.find((event) => event.event.type === "turn_health")?.event;
         expect(card).toMatchObject({
           state: "stalled",
-          supportedActions: ["wait", "restart_resume"],
+          supportedActions: ["wait", "restart_resume", "nudge", "retry_same_runtime"],
           automaticRecoveryAttempted: false,
         });
         expect(card?.type === "turn_health" ? card.message : "").toContain("2 minutes");

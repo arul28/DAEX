@@ -2993,6 +2993,23 @@ export type AgentChatEvent =
       pendingItemId?: string;
     }
   | {
+      /**
+       * An interrupted turn (stopped, failed, its worker gone) can be resumed
+       * from its last saved step with `recoverTurn` `resume_turn` (ADE-350,
+       * local Cursor chats). The same event with no `supportedActions`
+       * withdraws it: a later turn started, or there is nothing left to
+       * resume. A newer offer replaces an older one; a chat has at most one.
+       * Not a `turn_health`: older clients would draw it as a quiet card.
+       */
+      type: "turn_resumable";
+      provider: string;
+      turnId: string;
+      reason: "stopped" | "failed" | "worker_exit";
+      /** `["resume_turn"]` while offered; empty once withdrawn. */
+      supportedActions: AgentChatTurnRecoveryAction[];
+      at: string;
+    }
+  | {
       type: "codex_turn_recovery";
       turnId: string;
       action: "restart_resume_thread";

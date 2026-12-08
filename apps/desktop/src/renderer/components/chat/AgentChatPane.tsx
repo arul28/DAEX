@@ -51,7 +51,8 @@ import {
   type AgentChatCodexApprovalPolicy,
   type AgentChatCodexConfigSource,
   type AgentChatCodexSandbox,
-  type AgentChatRecoverCodexTurnArgs,
+  type AgentChatRecoverTurnArgs,
+  type AgentChatRecoverTurnResult,
   type AgentChatRecoverContinuityArgs,
   type AgentChatCursorConfigValue,
   type AgentChatDroidPermissionMode,
@@ -115,7 +116,7 @@ import {
   DEFAULT_ATTACHMENT_ONLY_PROMPT,
   hasPastedTextPromptAttachment,
   isUnsupportedAgentChatRecoveryActionError,
-  TURN_RECOVERY_ACTION_BY_CODEX_ACTION,
+  CODEX_RECOVERY_ACTION_BY_TURN_ACTION,
   providerForkReplaysTranscript,
   supportsActiveTurnDispatchMode,
   cursorSessionRunsInCloud,
@@ -21300,22 +21301,25 @@ export function AgentChatPane({
     },
     [handleApproval],
   );
+  /**
+   * A turn-health card's action (Restart, Keep waiting, Codex's nudge and
+   * retry, Resume), for project and scoped chats alike: a scope's adapter
+   * routes `recoverTurn` to where the chat runs, or refuses with the reason,
+   * which the card shows. A project host too old for `recoverTurn` answers
+   * the quiet card's actions through the legacy Codex call.
+   */
   const handleQuietTurnRecovery = useCallback(
-    async (args: AgentChatRecoverCodexTurnArgs) => {
-      const action = TURN_RECOVERY_ACTION_BY_CODEX_ACTION[args.action];
+    async (args: AgentChatRecoverTurnArgs): Promise<AgentChatRecoverTurnResult> => {
+      const pin = chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current);
       try {
-        const result = await withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.recoverTurn({
-          sessionId: args.sessionId,
-          turnId: args.turnId,
-          action,
-        }, chatPin));
-        return {
-          ...result,
-          action: args.action,
-        };
+        return await withChatPin(pin, (chatPin) => agentChatApiRef.current.recoverTurn(args, chatPin));
       } catch (error) {
-        if (!isUnsupportedAgentChatRecoveryActionError(error)) throw error;
-        return withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.recoverCodexTurn(args, chatPin));
+        const legacy = args.action === "resume_turn" || isBoundScopePaneRef.current
+          ? null
+          : CODEX_RECOVERY_ACTION_BY_TURN_ACTION[args.action];
+        if (!legacy || !isUnsupportedAgentChatRecoveryActionError(error)) throw error;
+        const result = await withChatPin(pin, (chatPin) => agentChatApiRef.current.recoverCodexTurn({ ...args, action: legacy }, chatPin));
+        return { action: args.action, turnId: result.turnId, status: result.status };
       }
     },
     [],
@@ -26746,7 +26750,7 @@ export function AgentChatPane({
                         onCancelQueuedMessage={!subagentView && selectedSessionId ? listCancelQueuedMessage : undefined}
                         onRestoreCancelledQueue={!subagentView && selectedSessionId ? listRestoreCancelledQueue : undefined}
                         onApproval={handleListApproval}
-                        onQuietTurnRecovery={chatScope ? undefined : handleQuietTurnRecovery}
+                        onQuietTurnRecovery={handleQuietTurnRecovery}
                         onRecoverContinuity={chatScope ? undefined : recoverContinuity}
                         isScoutContinuity={isScoutContinuity}
                         onRunUnprocessedMessage={handleRunUnprocessedMessage}

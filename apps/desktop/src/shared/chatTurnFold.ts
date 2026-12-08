@@ -164,6 +164,7 @@ export type TurnFoldEventProjection =
   | { type: "subagent_started"; agentId?: string; taskId?: string }
   | { type: "subagent_spawn_anchor" | "subagent_result_card"; agentKey?: string }
   | { type: "task_list" }
+  | { type: "turn_health_card"; resumable: boolean }
   | { type: "auto_approval_review"; blocked: boolean }
   | { type: HistoryEventType }
   | { type: "unknown" };
@@ -295,6 +296,8 @@ function projectTurnFoldEvent(input: TurnFoldEventInput): TurnFoldEventProjectio
       return { type: input.type, agentKey: string("agentKey") };
     case "task_list":
       return { type: "task_list" };
+    case "turn_health_card":
+      return { type: "turn_health_card", resumable: readRecord(record.health)?.type === "turn_resumable" };
     case "auto_approval_review":
       // A blocked action is what the person acts on ("Approve anyway").
       return { type: "auto_approval_review", blocked: string("reviewStatus") === "completed" && string("verdict") === "denied" };
@@ -393,6 +396,10 @@ function classifyTurnFoldProjection(event: TurnFoldEventProjection): TurnFoldRow
       return "keep";
     case "system_notice":
       return classifySystemNotice(event);
+    case "turn_health_card":
+      // A quiet card is about its turn and folds with it; a Resume offer is
+      // what the person does after the turn, so it stays.
+      return event.resumable ? "keep" : "history";
     case "auto_approval_review":
       return event.blocked ? "keep" : "history";
     case "ade_card": {

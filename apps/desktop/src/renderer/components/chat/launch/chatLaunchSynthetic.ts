@@ -221,6 +221,7 @@ const VISIBLE_THREAD_EVENT_TYPES: ReadonlySet<AgentChatEvent["type"]> = new Set<
   "generated_media",
   "codex_turn_stalled",
   "turn_health",
+  "turn_resumable",
   "codex_turn_recovery",
   "turn_recovery",
   "cto_learned",

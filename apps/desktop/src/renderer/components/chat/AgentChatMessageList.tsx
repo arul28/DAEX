@@ -62,8 +62,8 @@ import type {
   AgentChatEvent,
   AgentChatEventEnvelope,
   AgentChatNoticeDetail,
-  AgentChatRecoverCodexTurnArgs,
-  AgentChatRecoverCodexTurnResult,
+  AgentChatRecoverTurnArgs,
+  AgentChatRecoverTurnResult,
   AgentChatRecoverContinuityArgs,
   AgentChatContinuityRecoveryResult,
   ChatSurfaceChipTone,
@@ -232,6 +232,7 @@ import {
   type TaskListRenderEvent,
   type TurnDetailsRenderEvent,
   type TurnFoldRenderEvent,
+  type TurnHealthCardRenderEvent,
   type ChatTranscriptGroupedEnvelope as TranscriptGroupedEnvelope,
   type ChatTranscriptRenderEnvelope as TranscriptRenderEnvelope,
   type ChatWorkLogEntry,
@@ -269,6 +270,7 @@ import { buildDrawnRowKeyIndex, resolveDrawnRowKey } from "./chatDrawnRowIndex";
 import { AgentCliAuthCard, type AgentCliAuthCardInfo } from "./AgentCliAuthCard";
 import { ProviderSignInReceipt } from "./ProviderSignInCard";
 import { ChatContinuityRecoveryCard } from "./ChatContinuityRecoveryCard";
+import { TurnHealthCard, turnHealthTiming } from "./TurnHealthCard";
 import { VoiceSessionCard } from "./VoiceSessionCard";
 import { TurnFailureLine } from "./TurnFailureLine";
 import { adeFreeModelsRefusalOf, adeFreeModelsRefusalPresentation } from "./adeFreeModelsRefusal";
@@ -460,7 +462,6 @@ const EMPTY_WORK_LOG_ENTRIES: ChatWorkLogEntry[] = [];
 const NAVIGATION_SURFACES = new Set(["work", "lanes", "cto"]);
 
 type PendingInputResolution = Extract<AgentChatEvent, { type: "pending_input_resolved" }>["resolution"];
-type CodexTurnStalledEvent = Extract<AgentChatEvent, { type: "codex_turn_stalled" }>;
 type CodexTurnRecoveryEvent = Extract<
   AgentChatEvent,
   { type: "codex_turn_recovery" | "turn_recovery" }
@@ -671,180 +672,10 @@ function SubagentAnswerUnsentNoticeRow({
   );
 }
 
-function quietTurnCardIsOwnSession(event: CodexTurnStalledEvent, sessionId: string | null | undefined): boolean {
-  const source = event.sourceSessionId?.trim();
+/** A card about another chat's turn (a subagent's) cannot be judged by this chat's turn. */
+function turnHealthCardIsOwnSession(event: TurnHealthCardRenderEvent, sessionId: string | null | undefined): boolean {
+  const source = event.health.type === "turn_health" ? event.health.sourceSessionId?.trim() : "";
   return !source || source === sessionId?.trim();
-}
-
-function QuietTurnCard({
-  event,
-  sessionId,
-  turnEnded,
-  onRecover,
-}: {
-  event: CodexTurnStalledEvent;
-  sessionId: string | null | undefined;
-  /** The turn this card is about is over: its recovery actions no longer apply. */
-  turnEnded: boolean;
-  onRecover?: (args: AgentChatRecoverCodexTurnArgs) => Promise<AgentChatRecoverCodexTurnResult>;
-}) {
-  const [pendingAction, setPendingAction] = useState<AgentChatRecoverCodexTurnArgs["action"] | null>(null);
-  const [resultMessage, setResultMessage] = useState<string | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [moreOpen, setMoreOpen] = useState(false);
-  const targetSessionId = event.sourceSessionId?.trim() || sessionId?.trim() || "";
-  // One card for every provider (`turn_health`); a legacy Codex event names none.
-  const name = providerDisplayLabel(event.provider ?? "codex", "The agent");
-  const optionLabels: Record<AgentChatRecoverCodexTurnArgs["action"], string> = {
-    wait: "Keep waiting",
-    steer: "Send nudge",
-    interrupt_retry_same_thread: "Retry same server",
-    restart_resume_thread: `Restart ${name}`,
-  };
-  const resultLabels = useMemo<Record<AgentChatRecoverCodexTurnResult["status"], string>>(() => ({
-    waiting: `Waiting for ${name}…`,
-    nudged: "Status nudge sent.",
-    retrying: "Retry started in this thread.",
-    resumed: `${name} restarted and picked up your last request.`,
-  }), [name]);
-  const recoveryOptions = event.recoveryOptions ?? [
-    "restart_resume_thread",
-    "wait",
-    "steer",
-    "interrupt_retry_same_thread",
-  ];
-  const primaryOptions = (["restart_resume_thread", "wait"] as const)
-    .filter((option) => recoveryOptions.includes(option));
-  const secondaryOptions = (["steer", "interrupt_retry_same_thread"] as const)
-    .filter((option) => recoveryOptions.includes(option));
-  // The quiet watch's "Still waiting on you" (no actions: the agent is not
-  // stuck, it waits on an open card).
-  const waitingOnYou = event.reason === "waiting_on_input" && recoveryOptions.length === 0;
-  const title = waitingOnYou
-    ? AGENT_CARD_LABELS.stillWaitingOnYou
-    : event.reason === "waiting_on_approval"
-    ? `${name} is waiting for approval`
-    : event.reason === "waiting_on_input"
-      ? `${name} is waiting for your input`
-      : event.reason === "no_progress"
-        ? `${name} has gone quiet`
-        : `${name} is slow to answer`;
-  const timing = (() => {
-    const detectedAt = event.detectedAt ? Date.parse(event.detectedAt) : Number.NaN;
-    const turnStartedAt = event.turnStartedAt ? Date.parse(event.turnStartedAt) : Number.NaN;
-    const lastProgressAt = event.lastProgressAt ? Date.parse(event.lastProgressAt) : Number.NaN;
-    const parts: string[] = [];
-    if (Number.isFinite(detectedAt) && Number.isFinite(turnStartedAt) && detectedAt > turnStartedAt) {
-      parts.push(`Elapsed ${formatTurnDuration(detectedAt - turnStartedAt)}`);
-    }
-    if (Number.isFinite(detectedAt) && Number.isFinite(lastProgressAt) && detectedAt > lastProgressAt) {
-      parts.push(`inactive ${formatTurnDuration(detectedAt - lastProgressAt)}`);
-    }
-    return parts.join(" · ");
-  })();
-
-  const actionsDisabled = !targetSessionId || !onRecover || pendingAction != null || turnEnded;
-  const recover = useCallback(async (action: AgentChatRecoverCodexTurnArgs["action"]) => {
-    if (!targetSessionId || !onRecover || pendingAction || turnEnded) return;
-    setPendingAction(action);
-    setErrorMessage(null);
-    setResultMessage(null);
-    try {
-      const result = await onRecover({ sessionId: targetSessionId, turnId: event.turnId, action });
-      setResultMessage(resultLabels[result.status]);
-    } catch (error) {
-      setErrorMessage(plainErrorText(error, `${BRAND.NAME} couldn't recover the chat.`));
-    } finally {
-      setPendingAction(null);
-    }
-  }, [event.turnId, onRecover, pendingAction, resultLabels, targetSessionId, turnEnded]);
-
-  return (
-    <div className="w-fit max-w-[var(--chat-content-width,52rem)] rounded-lg border border-amber-300/16 bg-amber-500/[0.055] px-3 py-2.5 font-sans text-[length:calc(var(--chat-font-size)*11/14)] text-amber-100/78">
-      <div className="flex items-center gap-2">
-        <Warning size={13} weight="duotone" className="shrink-0 text-amber-200/75" />
-        <span className="font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-medium text-amber-200/55">{waitingOnYou ? "Needs you" : "Recovery"}</span>
-        <span className="min-w-0 truncate">{title}</span>
-      </div>
-      <div className="mt-1.5 text-[length:calc(var(--chat-font-size)*10.5/14)] leading-relaxed text-amber-50/64">
-        {event.message}
-      </div>
-      {event.automaticRecoveryAttempted ? (
-        // Only on cards from older brains, which restarted Codex once on their own.
-        <div className="mt-1 text-[length:calc(var(--chat-font-size)*9.5/14)] text-amber-100/48">
-          {BRAND.NAME} already tried one automatic restart. It will not restart again without you.
-        </div>
-      ) : null}
-      {timing ? (
-        <div className="mt-1 font-mono text-[length:calc(var(--chat-font-size)*9/14)] text-amber-100/42">
-          {timing}
-        </div>
-      ) : null}
-      {primaryOptions.length ? (
-        <div className="mt-2 flex flex-wrap gap-1.5">
-          {primaryOptions.map((option) => (
-            <button
-              key={option}
-              type="button"
-              disabled={actionsDisabled}
-              className={cn(
-                "rounded-md border px-2.5 py-1 font-sans text-[length:calc(var(--chat-font-size)*10/14)] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-300/45 disabled:pointer-events-none disabled:opacity-45",
-                option === "restart_resume_thread"
-                  ? "border-amber-200/24 bg-amber-300/[0.14] text-amber-50 hover:border-amber-100/40 hover:bg-amber-300/[0.2]"
-                  : "border-amber-200/12 bg-transparent text-amber-100/68 hover:border-amber-200/25 hover:bg-amber-300/[0.08]",
-              )}
-              onClick={() => void recover(option)}
-            >
-              {pendingAction === option ? `${optionLabels[option]}…` : optionLabels[option]}
-            </button>
-          ))}
-        </div>
-      ) : null}
-      {secondaryOptions.length ? (
-        <div className="mt-1.5">
-          <button
-            type="button"
-            aria-expanded={moreOpen}
-            className="inline-flex items-center gap-1 rounded-md px-1 py-0.5 font-sans text-[length:calc(var(--chat-font-size)*9.5/14)] text-amber-100/48 transition-colors hover:bg-amber-300/[0.07] hover:text-amber-50/75 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-300/45"
-            onClick={() => setMoreOpen((open) => !open)}
-          >
-            More
-            {moreOpen ? <CaretDown size={10} weight="bold" /> : <CaretRight size={10} weight="bold" />}
-          </button>
-          {moreOpen ? (
-            <div className="mt-1 flex flex-wrap gap-1.5">
-              {secondaryOptions.map((option) => (
-                <button
-                  key={option}
-                  type="button"
-                  disabled={actionsDisabled}
-                  className="rounded-md border border-amber-200/10 bg-transparent px-2 py-0.5 font-sans text-[length:calc(var(--chat-font-size)*9.5/14)] text-amber-100/55 transition-colors hover:border-amber-200/22 hover:bg-amber-300/[0.07] hover:text-amber-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-300/45 disabled:pointer-events-none disabled:opacity-45"
-                  onClick={() => void recover(option)}
-                >
-                  {pendingAction === option ? `${optionLabels[option]}…` : optionLabels[option]}
-                </button>
-              ))}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-      {turnEnded && !resultMessage ? (
-        <div className="mt-2 text-[length:calc(var(--chat-font-size)*10/14)] text-amber-100/48" role="status">
-          This turn ended.
-        </div>
-      ) : null}
-      {resultMessage ? (
-        <div className="mt-2 text-[length:calc(var(--chat-font-size)*10/14)] text-emerald-200/70" role="status">
-          {resultMessage}
-        </div>
-      ) : null}
-      {errorMessage ? (
-        <div className="mt-2 text-[length:calc(var(--chat-font-size)*10/14)] text-red-200/75" role="alert">
-          {errorMessage}
-        </div>
-      ) : null}
-    </div>
-  );
 }
 
 function turnRecoveryLabel(event: CodexTurnRecoveryEvent): string {
@@ -1532,6 +1363,7 @@ type RenderEnvelope = {
   | ScheduledWakeDividerRenderEvent
   | SpawnWakeDividerRenderEvent
   | TurnDetailsRenderEvent
+  | TurnHealthCardRenderEvent
   | TaskListRenderEvent
   | WorkflowScriptRenderEvent;
   /** Folded-row count from the transcript collapse; see ChatTranscriptRenderEnvelope. */
@@ -3341,7 +3173,7 @@ function renderEvent(
   envelope: RenderEnvelope,
   options?: SpawnedChatProviderProps & {
     onApproval?: (itemId: string, decision: AgentChatApprovalDecision, responseText?: string | null, answers?: Record<string, string | string[]>) => void;
-    onQuietTurnRecovery?: (args: AgentChatRecoverCodexTurnArgs) => Promise<AgentChatRecoverCodexTurnResult>;
+    onQuietTurnRecovery?: (args: AgentChatRecoverTurnArgs) => Promise<AgentChatRecoverTurnResult>;
     onRecoverContinuity?: (args: AgentChatRecoverContinuityArgs) => Promise<AgentChatContinuityRecoveryResult>;
     isScoutContinuity?: boolean;
     onRetryProviderFailure?: (turnId: string | null) => Promise<string | null>;
@@ -4301,14 +4133,16 @@ function renderEvent(
     );
   }
 
-  if (event.type === "codex_turn_stalled") {
+  if (event.type === "turn_health_card") {
     return (
-      <QuietTurnCard
-        event={event}
+      <TurnHealthCard
+        card={event}
+        cardKey={envelope.key}
         sessionId={options?.sessionId}
         // `turnActive` is scoped to this row's turn. A card about another
         // chat's turn (a subagent's) cannot be judged by this chat's turn.
-        turnEnded={!options?.turnActive && quietTurnCardIsOwnSession(event, options?.sessionId)}
+        turnEnded={!options?.turnActive && turnHealthCardIsOwnSession(event, options?.sessionId)}
+        timing={turnHealthTiming(event, formatTurnDuration)}
         onRecover={options?.onQuietTurnRecovery}
       />
     );
@@ -6094,7 +5928,7 @@ type EventRowProps = SpawnedChatProviderProps & {
   turnEndDurationMs?: number | null;
   turnToolEntries?: ChatWorkLogEntry[];
   onApproval?: (itemId: string, decision: AgentChatApprovalDecision, responseText?: string | null, answers?: Record<string, string | string[]>) => void;
-  onQuietTurnRecovery?: (args: AgentChatRecoverCodexTurnArgs) => Promise<AgentChatRecoverCodexTurnResult>;
+  onQuietTurnRecovery?: (args: AgentChatRecoverTurnArgs) => Promise<AgentChatRecoverTurnResult>;
   onRecoverContinuity?: (args: AgentChatRecoverContinuityArgs) => Promise<AgentChatContinuityRecoveryResult>;
   isScoutContinuity?: boolean;
   onRetryProviderFailure?: (turnId: string | null) => Promise<string | null>;
@@ -6594,6 +6428,9 @@ export function estimateTranscriptRowHeight(
     case "task_list":
       // Collapsed by default: one line in a bordered card.
       return 38;
+    case "turn_health_card":
+      // The card frame: banner, a line or two, the buttons. A receipt is one line.
+      return event.recovery?.state === "recovered" ? 34 : 128;
     case "user_message": {
       const text = event.displayText ?? event.text ?? "";
       const charsPerLine = Math.max(16, Math.floor((width * 0.75) / 7.6));
@@ -7164,7 +7001,7 @@ function AgentChatMessageListMain({
   emptyTranscript?: React.ReactNode;
   className?: string;
   onApproval?: (itemId: string, decision: AgentChatApprovalDecision, responseText?: string | null, answers?: Record<string, string | string[]>) => void;
-  onQuietTurnRecovery?: (args: AgentChatRecoverCodexTurnArgs) => Promise<AgentChatRecoverCodexTurnResult>;
+  onQuietTurnRecovery?: (args: AgentChatRecoverTurnArgs) => Promise<AgentChatRecoverTurnResult>;
   onRecoverContinuity?: (args: AgentChatRecoverContinuityArgs) => Promise<AgentChatContinuityRecoveryResult>;
   isScoutContinuity?: boolean;
   onRetryProviderFailure?: (turnId: string | null) => Promise<string | null>;

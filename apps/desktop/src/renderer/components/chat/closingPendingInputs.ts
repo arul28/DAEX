@@ -1,4 +1,9 @@
-import type { AgentChatApprovalDecision, AgentChatEventEnvelope, PendingInputRequest } from "../../../shared/types";
+import type {
+  AgentChatApprovalDecision,
+  AgentChatEventEnvelope,
+  AgentChatTurnRecoveryAction,
+  PendingInputRequest,
+} from "../../../shared/types";
 import {
   ownQuestionValue,
   QUESTION_SKIPPED_FOR_REPLY_ANSWER,
@@ -54,12 +59,15 @@ export type ClosingInputsSnapshot = {
   readonly restored: ReadonlyMap<string, PendingInputSubmittedDraft>;
   /** Answers the host took, until the agent's turn ends: the transcript receipt's live half. */
   readonly answers: ReadonlyMap<string, CardAnswerEntry>;
+  /** Clicks on turn-health cards (Restart, Keep waiting, Resume), keyed by card. */
+  readonly recoveries: ReadonlyMap<string, TurnRecoveryClick>;
 };
 
 const EMPTY_SNAPSHOT: ClosingInputsSnapshot = {
   closing: new Map(),
   restored: new Map(),
   answers: new Map(),
+  recoveries: new Map(),
 };
 
 let snapshot: ClosingInputsSnapshot = EMPTY_SNAPSHOT;
@@ -521,6 +529,109 @@ export function hydrateAskQuestionDraft(
     notesById,
     initialPage: lastAnsweredPage >= 0 ? lastAnsweredPage : 0,
   };
+}
+
+/**
+ * One click on a turn-health card (agentCard `turn_health`): from the click
+ * until the host answers, and why it failed if it did. Held here, not in the
+ * card, so the busy label and the error survive the card scrolling out of
+ * view or remounting. The progress after the host took it is the chat's own
+ * `turn_recovery` events, which every device sees.
+ */
+export type TurnRecoveryClick = {
+  sessionId: string;
+  turnId: string;
+  action: AgentChatTurnRecoveryAction;
+  /** The card reading the click answered; a newer reading starts clean. */
+  healthKey: string;
+  clickedAtMs: number;
+  /** The next frame after the click: when the card showed it. */
+  shownAtMs: number | null;
+  /** The host answered (either way). */
+  settledAtMs: number | null;
+  errorMessage: string | null;
+};
+
+const MAX_TURN_RECOVERY_CLICKS = 64;
+
+const turnRecoveryKey = (sessionId: string, cardKey: string): string => `${sessionId}\u0000${cardKey}`;
+
+function putTurnRecovery(key: string, entry: TurnRecoveryClick): void {
+  const recoveries = new Map(snapshot.recoveries);
+  recoveries.delete(key);
+  recoveries.set(key, entry);
+  while (recoveries.size > MAX_TURN_RECOVERY_CLICKS) {
+    const [oldest] = recoveries.keys();
+    if (oldest === undefined) break;
+    recoveries.delete(oldest);
+  }
+  publish({ ...snapshot, recoveries });
+}
+
+/**
+ * Runs one turn-health action: the card shows its in-progress label on this
+ * render, an error stays on the card, and the timing breadcrumb
+ * (`agent_chat.turn_recovery_timing`: click → shown → host answered) is
+ * written once the host answers.
+ */
+export async function runTurnRecoveryClick<T>(
+  args: { sessionId: string; cardKey: string; turnId: string; action: AgentChatTurnRecoveryAction; healthKey: string },
+  run: () => Promise<T>,
+  failureText: (error: unknown) => string,
+): Promise<T | null> {
+  const key = turnRecoveryKey(args.sessionId, args.cardKey);
+  const current = snapshot.recoveries.get(key);
+  if (current && current.settledAtMs == null) return null;
+  const entry: TurnRecoveryClick = {
+    sessionId: args.sessionId,
+    turnId: args.turnId,
+    action: args.action,
+    healthKey: args.healthKey,
+    clickedAtMs: nowMs(),
+    shownAtMs: null,
+    settledAtMs: null,
+    errorMessage: null,
+  };
+  putTurnRecovery(key, entry);
+  const markShown = () => {
+    const live = snapshot.recoveries.get(key);
+    if (!live || live.clickedAtMs !== entry.clickedAtMs || live.shownAtMs != null) return;
+    putTurnRecovery(key, { ...live, shownAtMs: nowMs() });
+  };
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(markShown);
+  else markShown();
+  const settle = (errorMessage: string | null) => {
+    const live = snapshot.recoveries.get(key);
+    if (!live || live.clickedAtMs !== entry.clickedAtMs) return;
+    const settledAtMs = nowMs();
+    logCardAnswerTiming("agent_chat.turn_recovery_timing", {
+      sessionId: live.sessionId,
+      turnId: live.turnId,
+      action: live.action,
+      ok: errorMessage == null,
+      clickToShownMs: live.shownAtMs == null ? null : Math.round(live.shownAtMs - live.clickedAtMs),
+      clickToHostAnsweredMs: Math.round(settledAtMs - live.clickedAtMs),
+    });
+    putTurnRecovery(key, { ...live, settledAtMs, errorMessage });
+  };
+  try {
+    const result = await run();
+    settle(null);
+    return result;
+  } catch (error) {
+    settle(failureText(error));
+    return null;
+  }
+}
+
+/** The last click on one turn-health card, or null. */
+export function turnRecoveryClick(
+  inputs: ClosingInputsSnapshot,
+  sessionId: string | null | undefined,
+  cardKey: string,
+): TurnRecoveryClick | null {
+  if (!sessionId) return null;
+  return inputs.recoveries.get(turnRecoveryKey(sessionId, cardKey)) ?? null;
 }
 
 /** Test-only helper to clear module state between deterministic contract tests. */
