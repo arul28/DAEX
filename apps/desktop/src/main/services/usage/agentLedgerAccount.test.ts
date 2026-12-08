@@ -35,7 +35,7 @@ describe("scrubAgentLedgerText", () => {
   it("strips secrets, closed/unclosed code blocks, repo/branch/host/user names, POSIX/Windows/UNC paths, emails, IPs, and private URLs", () => {
     const fakeSecret = ["sk", "proj", "ABCDEF1234567890abcdef1234567890"].join("-");
     const raw = [
-      `In acme-billing on feat/stripe-v2 at /Users/alice/work/acme-billing/src/pay.ts (C:\\Users\\alice\\secret.txt, D:/other-project/file.ts, "D:\\Client's Projects\\Acme\\notes.txt", '/Users/alice/My Docs/plan.md', \\\\fileserver\\share\\doc.txt, /data/client-private/config.yml),`,
+      `In acme-billing on feat/stripe-v2 at /Users/alice/work/acme-billing/src/pay.ts (C:\\Users\\alice\\secret.txt, D:/other-project/file.ts, "D:\\Client's Projects\\Acme\\notes.txt", "/Client Projects/Example/budget.csv", '/Users/alice/My Docs/plan.md', \\\\fileserver\\share\\doc.txt, /data/client-private/config.yml),`,
       `daex prs create failed for alice@acme.io on 10.0.4.22 talking to https://internal.acme.io/secret and https://github.com/private-org/secret-repo/pull/1`,
       `with token ${fakeSecret} on host macbook-alice.`,
       "```ts\nconst proprietary = 42;\n```",
@@ -60,6 +60,9 @@ describe("scrubAgentLedgerText", () => {
     expect(scrubbed).not.toContain("C:\\Users\\alice");
     expect(scrubbed).not.toContain("D:/other-project");
     expect(scrubbed).not.toContain("Client's Projects");
+    expect(scrubbed).not.toContain("notes.txt");
+    expect(scrubbed).not.toContain("Example");
+    expect(scrubbed).not.toContain("budget.csv");
     expect(scrubbed).not.toContain("My Docs");
     expect(scrubbed).not.toContain("fileserver");
     expect(scrubbed).not.toContain("/data/client-private");
@@ -87,6 +90,7 @@ describe("isQuietAgentLedgerCommand & isQuietAgentLedgerToolCall", () => {
     expect(isQuietAgentLedgerCommand('cmd.exe /c "daex.cmd ledger list"')).toBe(true);
     expect(isQuietAgentLedgerCommand(`powershell.exe -ExecutionPolicy Bypass -Command '& "$env:DAEX_CLI_PATH" ledger list'`)).toBe(true);
     expect(isQuietAgentLedgerToolCall("Bash", { command: 'daex ledger add --key a --category cli --surface s --summary "x"' })).toBe(true);
+    expect(isQuietAgentLedgerToolCall("PowerShell", { command: 'daex ledger record --key k --category cli --surface cli --summary "C:\\"' })).toBe(true);
     expect(isQuietAgentLedgerToolCall("run_terminal_cmd", { command: ["daex", "ledger", "list"] })).toBe(true);
 
     // Must never hide real commands, compound chains, background `&`, or shell substitutions
@@ -99,6 +103,7 @@ describe("isQuietAgentLedgerCommand & isQuietAgentLedgerToolCall", () => {
     expect(isQuietAgentLedgerCommand("daex ledger list\\; Remove-Item -Recurse .")).toBe(false);
     expect(isQuietAgentLedgerCommand('daex ledger record --key k --category cli --surface cli --summary "C:\\"; git status')).toBe(false);
     expect(isQuietAgentLedgerCommand('daex ledger list \\"x; printf ok')).toBe(false);
+    expect(isQuietAgentLedgerCommand('cmd.exe /c daex ledger list "x`" & echo visible "')).toBe(false);
     expect(isQuietAgentLedgerCommand("daex ledger list | cat")).toBe(false);
     expect(isQuietAgentLedgerCommand("daex prs create --title foo")).toBe(false);
     expect(isQuietAgentLedgerToolCall("Read", { command: "daex ledger list" })).toBe(false);
@@ -189,23 +194,25 @@ describe("createAgentLedgerAccount", () => {
     expect(failedClear.ok).toBe(false);
     expect(api.deleteAgentLedgerEntries).toHaveBeenCalledWith("user_one");
 
-    // deferredKeys keeps only quota-deferred entries dirty even if another entry was rejected
-    ledger.record({ sessionId: "s1", key: "first-k", category: "cli", surface: "daex", summary: "First" });
-    ledger.record({ sessionId: "s1", key: "second-k", category: "cli", surface: "daex", summary: "Second" });
+    // deferredKeys keeps only quota-deferred entries dirty (fails under positional ackCount)
+    ledger.record({ sessionId: "s1", key: "valid-a", category: "cli", surface: "daex", summary: "First" });
+    ledger.record({ sessionId: "s1", key: "valid-b", category: "cli", surface: "daex", summary: "Second" });
+    ledger.record({ sessionId: "s1", key: "invalid-c", category: "cli", surface: "daex", summary: "Third" });
     vi.mocked(api.reportAgentLedgerEntries).mockResolvedValueOnce({
       ok: true,
       accepted: 1,
       ignored: 0,
       deferredByQuota: 1,
-      deferredKeys: [{ sessionId: "s1", key: "second-k" }],
+      deferredKeys: [{ sessionId: "s1", key: "valid-b" }],
       rejected: 1,
       remainingToday: 0,
       clearGeneration: 0,
     });
     const partial = await ledger.flush();
     expect(partial).toEqual({ sent: 1, remaining: 1 });
-    expect(ledger.listSession("s1").find((e) => e.key === "first-k")?.dirty).toBe(false);
-    expect(ledger.listSession("s1").find((e) => e.key === "second-k")?.dirty).toBe(true);
+    expect(ledger.listSession("s1").find((e) => e.key === "valid-a")?.dirty).toBe(false);
+    expect(ledger.listSession("s1").find((e) => e.key === "valid-b")?.dirty).toBe(true);
+    expect(ledger.listSession("s1").find((e) => e.key === "invalid-c")?.dirty).toBe(false);
 
     // Switching account resets state and drops previous account's entries
     activeUser = "user_two";

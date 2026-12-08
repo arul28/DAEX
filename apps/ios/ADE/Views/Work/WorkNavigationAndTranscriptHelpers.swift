@@ -888,7 +888,7 @@ private enum QuietAgentLedgerMatcher {
     return !escaped
   }
 
-  enum ShellDialect { case posix, windows }
+  enum ShellDialect { case posix, powershell, cmd }
 
   static func hasChaining(_ cmd: String, dialect: ShellDialect) -> Bool {
     var quote: Character?
@@ -900,7 +900,7 @@ private enum QuietAgentLedgerMatcher {
       if escaped { escaped = false; i += 1; continue }
       if quote == "'" {
         if ch == "'" {
-          if dialect == .windows, i + 1 < chars.count, chars[i + 1] == "'" {
+          if dialect == .powershell, i + 1 < chars.count, chars[i + 1] == "'" {
             i += 2
             continue
           }
@@ -912,15 +912,15 @@ private enum QuietAgentLedgerMatcher {
       if quote == "\"" {
         if dialect == .posix && ch == "\\" {
           escaped = true
-        } else if dialect == .windows && ch == "`" {
+        } else if dialect == .powershell && ch == "`" {
           escaped = true
         } else if ch == "\"" {
-          if dialect == .windows, i + 1 < chars.count, chars[i + 1] == "\"" {
+          if dialect == .powershell, i + 1 < chars.count, chars[i + 1] == "\"" {
             i += 2
             continue
           }
           quote = nil
-        } else if ch == "`" || (ch == "$" && i + 1 < chars.count && chars[i + 1] == "(") {
+        } else if dialect != .cmd && (ch == "`" || (ch == "$" && i + 1 < chars.count && chars[i + 1] == "(")) {
           return true
         }
         i += 1
@@ -933,7 +933,14 @@ private enum QuietAgentLedgerMatcher {
         i += 1
         continue
       }
-      if ch == "'" || ch == "\"" { quote = ch; i += 1; continue }
+      if dialect == .cmd && ch == "^" {
+        let next: Character? = (i + 1 < chars.count) ? chars[i + 1] : nil
+        if next == nil || next == "\n" || next == "\r" || next == ";" || next == "|" || next == "&" || next == "\"" { return true }
+        escaped = true
+        i += 1
+        continue
+      }
+      if ch == "\"" || (ch == "'" && dialect != .cmd) { quote = ch; i += 1; continue }
       if ch == "`" || (ch == "$" && i + 1 < chars.count && chars[i + 1] == "(") { return true }
       if ch == "\n" || ch == "\r" || ch == ";" || ch == "|" { return true }
       if ch == "&" {
@@ -950,7 +957,9 @@ private enum QuietAgentLedgerMatcher {
 
   static func hasUnquotedShellChaining(_ cmd: String, dialect: ShellDialect?) -> Bool {
     if let dialect { return hasChaining(cmd, dialect: dialect) }
-    return hasChaining(cmd, dialect: .posix) || hasChaining(cmd, dialect: .windows)
+    return hasChaining(cmd, dialect: .posix)
+      || hasChaining(cmd, dialect: .powershell)
+      || hasChaining(cmd, dialect: .cmd)
   }
 
   static func unwrapSingleShellWrapper(_ trimmed: String) -> (inner: String, dialect: ShellDialect)? {
@@ -969,7 +978,7 @@ private enum QuietAgentLedgerMatcher {
       let quote = Range(match.range(at: 1), in: trimmed).flatMap { trimmed[$0].first }
       let body = String(trimmed[bodyRange])
       if isSingleBalancedQuotedPayload(body, quote: quote) {
-        return (body.trimmingCharacters(in: .whitespacesAndNewlines), .windows)
+        return (body.trimmingCharacters(in: .whitespacesAndNewlines), .powershell)
       }
     }
     if let match = cmdWrapperRegex?.firstMatch(in: trimmed, range: nsRange),
@@ -981,7 +990,7 @@ private enum QuietAgentLedgerMatcher {
           inner = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
         }
       }
-      return (inner, .windows)
+      return (inner, .cmd)
     }
     return nil
   }

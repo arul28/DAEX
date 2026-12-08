@@ -157,9 +157,9 @@ const DAILY_LIMIT_RETRY_MS = 60 * 60_000;
 const MAX_LOCAL_ENTRIES = 1_500;
 /** Keep serialized JSON upload payloads comfortably under the Worker's 256 KB body cap. */
 const MAX_UPLOAD_BATCH_BYTES = 200_000;
-const QUOTED_DOUBLE_PATH_RE = /"(?:\/[A-Za-z0-9._-]+\/[^"\r\n]+|[A-Za-z]:[\\/][^"\r\n]+|(?:\\\\|\/\/)[A-Za-z0-9._-]+[\\/][^"\r\n]+|~[\\/][^"\r\n]+)"/g;
-const QUOTED_SINGLE_PATH_RE = /'(?:\/[A-Za-z0-9._-]+\/[^'\r\n]+|[A-Za-z]:[\\/][^'\r\n]+|(?:\\\\|\/\/)[A-Za-z0-9._-]+[\\/][^'\r\n]+|~[\\/][^'\r\n]+)'/g;
-const QUOTED_BACKTICK_PATH_RE = /`(?:\/[A-Za-z0-9._-]+\/[^`\r\n]+|[A-Za-z]:[\\/][^`\r\n]+|(?:\\\\|\/\/)[A-Za-z0-9._-]+[\\/][^`\r\n]+|~[\\/][^`\r\n]+)`/g;
+const QUOTED_DOUBLE_PATH_RE = /"(?:\/[^"\r\n/]+\/[^"\r\n]+|[A-Za-z]:[\\/][^"\r\n]+|(?:\\\\|\/\/)[A-Za-z0-9._-]+[\\/][^"\r\n]+|~[\\/][^"\r\n]+)"/g;
+const QUOTED_SINGLE_PATH_RE = /'(?:\/[^'\r\n/]+\/[^'\r\n]+|[A-Za-z]:[\\/][^'\r\n]+|(?:\\\\|\/\/)[A-Za-z0-9._-]+[\\/][^'\r\n]+|~[\\/][^'\r\n]+)'/g;
+const QUOTED_BACKTICK_PATH_RE = /`(?:\/[^`\r\n/]+\/[^`\r\n]+|[A-Za-z]:[\\/][^`\r\n]+|(?:\\\\|\/\/)[A-Za-z0-9._-]+[\\/][^`\r\n]+|~[\\/][^`\r\n]+)`/g;
 const ALLOWED_URL_HOSTS = new Set(["ade-app.dev", "daex.dev", "docs.daex.dev"]);
 const GENERIC_SKIP = new Set([
   "main", "master", "dev", "test", "work", "home", "root", "user", "admin", "code", "docs", "apps", "daex", "ade",
@@ -321,7 +321,8 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
   const statePath = path.join(stateDir, STATE_FILE);
   let state = readStateFile(statePath, deps.logger);
   let accountGeneration = 0;
-  let accessInFlight: { account: string; generation: number; promise: Promise<boolean> } | null = null;
+  let accessEpoch = 0;
+  let accessInFlight: { account: string; generation: number; epoch: number; promise: Promise<boolean> } | null = null;
   let lastAccessAttemptAt = 0;
   let flushInFlight: Promise<{ sent: number; remaining: number }> | null = null;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -353,6 +354,7 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
     const active = deps.accountUserId();
     if (active !== state.account) {
       accountGeneration += 1;
+      accessEpoch += 1;
       state = emptyState(active);
       lastAccessAttemptAt = 0;
       setAgentLedgerPromptEnabled(false);
@@ -413,24 +415,30 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
     if (!force && ts - lastAccessAttemptAt < STATUS_RETRY_MS) {
       return state.enabled;
     }
-    if (accessInFlight && accessInFlight.account === active && accessInFlight.generation === accountGeneration) {
+    if (
+      accessInFlight &&
+      accessInFlight.account === active &&
+      accessInFlight.generation === accountGeneration &&
+      accessInFlight.epoch === accessEpoch
+    ) {
       return accessInFlight.promise;
     }
 
     const gen = accountGeneration;
+    const epoch = accessEpoch;
     lastAccessAttemptAt = ts;
     let requestPromise: Promise<boolean> | null = null;
     requestPromise = (async () => {
       try {
         const api = await deps.api();
         if (!api) {
-          if (accountGeneration === gen && syncAccountScope() === active) {
+          if (accountGeneration === gen && accessEpoch === epoch && syncAccountScope() === active) {
             setAgentLedgerPromptEnabled(false);
           }
           return false;
         }
         const answer = await api.agentLedgerStatus();
-        if (accountGeneration !== gen || syncAccountScope() !== active) return false;
+        if (accountGeneration !== gen || accessEpoch !== epoch || syncAccountScope() !== active) return false;
         if (!answer) {
           // Server doesn't serve ledger routes yet (404): stay disabled cleanly.
           state.enabled = false;
@@ -458,7 +466,7 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
       }
     });
 
-    accessInFlight = { account: active, generation: gen, promise: requestPromise };
+    accessInFlight = { account: active, generation: gen, epoch, promise: requestPromise };
     return requestPromise;
   };
 
@@ -657,7 +665,15 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
         }
 
         for (const batch of batches) {
-          if (disposed || accountGeneration !== gen || syncAccountScope() !== active || !state.enabled) break;
+          if (
+            disposed ||
+            accountGeneration !== gen ||
+            syncAccountScope() !== active ||
+            !state.enabled ||
+            state.clearGeneration !== batchClearGen
+          ) {
+            break;
+          }
           const result = await api.reportAgentLedgerEntries({
             expectedUserId: active,
             machineKey,
@@ -676,6 +692,11 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
             // Another machine cleared this account's ledger since our last sync;
             // drop pre-clear local entries and stop sending this stale batch.
             persist();
+            break;
+          }
+          if (state.clearGeneration !== batchClearGen) {
+            // Local clearGeneration advanced while this upload was in flight
+            // (e.g. via refreshAccess); do not apply stale acks to newer entries.
             break;
           }
           const ackTime = now();
@@ -728,6 +749,7 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
         }
         if (code === "ledger_disabled") {
           if (accountGeneration === gen && syncAccountScope() === active) {
+            accessEpoch += 1;
             state.enabled = false;
             state.statusCheckedAt = now();
             for (const entry of Object.values(state.entries)) entry.dirty = false;

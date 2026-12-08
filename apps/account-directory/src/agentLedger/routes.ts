@@ -598,9 +598,9 @@ async function ownerSetAccount(env: CloudEnv, body: Record<string, unknown>, now
 async function ownerDeleteAccount(env: CloudEnv, body: Record<string, unknown>, now: number): Promise<Response> {
   const userId = typeof body.userId === "string" ? body.userId.trim() : "";
   if (!CLERK_USER_ID_PATTERN.test(userId)) return badRequest("userId must be a Clerk user id (user_...).");
-  const deleted = await deleteAgentLedgerEntriesOnly(env.DB, userId, now);
-  logCloud("agent_ledger.owner_deleted_entries", { userId, deleted });
-  return json({ ok: true, userId, deleted });
+  const { deleted, clearGeneration } = await deleteAgentLedgerEntriesOnly(env.DB, userId, now);
+  logCloud("agent_ledger.owner_deleted_entries", { userId, deleted, clearGeneration });
+  return json({ ok: true, userId, deleted, clearGeneration });
 }
 
 async function ownerPullEntries(env: CloudEnv, body: Record<string, unknown>, now: number): Promise<Response> {

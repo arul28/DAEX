@@ -87,10 +87,10 @@ export async function handleAgentLedgerRpc(deps: AgentLedgerRpcDeps): Promise<un
     return await ledger.flush();
   }
 
-  // An agent's own session id always wins over `--session` so one chat cannot
-  // write into or read another chat's ledger.
+  // An agent's own session id always wins over `--session`, and run-scoped
+  // agents without a chat binding cannot pass `--session` to access another chat.
   const resolvedSessionId = deps.callerChatSessionId()
-    ?? (typeof args.sessionId === "string" ? args.sessionId.trim() : "");
+    ?? (!deps.callerIsAgentIdentity() && typeof args.sessionId === "string" ? args.sessionId.trim() : "");
 
   if (method === "ledger.list") {
     if (!resolvedSessionId) {
