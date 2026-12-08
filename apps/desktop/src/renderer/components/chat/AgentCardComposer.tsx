@@ -168,7 +168,11 @@ export function AgentCardComposer({
             testId: "agent-card-allow-for-chat",
           }]
         : []),
-      { id: "accept", label: AGENT_CARD_LABELS.allow, busyLabel: AGENT_CARD_LABELS.sending, tone: "primary", onClick: () => answer("accept", "accept"), testId: "agent-card-allow", autoFocus: true },
+      // No option fits a plain Allow (`allow: false`): only the provider's own
+      // choices can approve, so no Allow is drawn that would go out as a cancel.
+      ...(approve.allow === false
+        ? []
+        : [{ id: "accept", label: AGENT_CARD_LABELS.allow, busyLabel: AGENT_CARD_LABELS.sending, tone: "primary" as const, onClick: () => answer("accept", "accept"), testId: "agent-card-allow", autoFocus: true }]),
     ];
     body = (
       <>

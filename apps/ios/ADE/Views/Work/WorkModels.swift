@@ -306,6 +306,9 @@ struct WorkAgentCardModel: Hashable {
   var choiceQuestionId: String? = nil
   /// `approve`: Deny can carry a typed reason (sent as `responseText`).
   var denyNote: Bool = false
+  /// `false` when no provider option fits a plain Allow (Droid's spec
+  /// choices): the strip draws only the choices and Deny.
+  var allow: Bool = true
 }
 
 /// One of an approval's own choices (`AgentCardApproveChoice` in agentCard.ts).

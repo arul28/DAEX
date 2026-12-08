@@ -55,6 +55,13 @@ export type AgentCardBody =
       choiceQuestionId?: string | null;
       /** Deny can carry the person's reason, sent as `responseText`. */
       denyNote?: boolean;
+      /**
+       * `false` when no option the provider offers fits a plain Allow (Droid's
+       * spec choices, an ACP request offering only refusals): the card draws
+       * only the provider's own choices and Deny, never an Allow that would
+       * be sent as a cancel.
+       */
+      allow?: false;
     }
   /** The fields are `request.questions`, unchanged. */
   | { kind: "answer" }
@@ -165,6 +172,7 @@ function readBody(value: unknown): AgentCardBody | null {
         allowForChat: allowLabel && allowScope ? { label: allowLabel, scope: allowScope } : null,
         ...(choices ? { choices, choiceQuestionId: readText(record.choiceQuestionId) } : {}),
         ...(record.denyNote === true ? { denyNote: true } : {}),
+        ...(record.allow === false ? { allow: false as const } : {}),
       };
     }
     case "answer":
@@ -461,7 +469,7 @@ export function buildToolApprovalAgentCard(input: ToolApprovalAgentCardInput): A
     ?? (subject ? AGENT_CARD_LABELS.approveHeadline(tool ?? (command ? "this command" : subject.label)) : "Approval needed");
   return {
     v: 1,
-    body: { kind: "approve", subject, allowForChat, ...approveChoicesFor(input.request, allowForChat !== null) },
+    body: withApproveChoices({ kind: "approve", subject, allowForChat }, input.request),
     ...(tool ? { asker: { toolName: tool } } : {}),
     headline,
     detail: readText(input.detail),
@@ -491,11 +499,12 @@ function takesDenyNote(request: Pick<PendingInputRequest, "source" | "questions"
 export function approveChoicesFor(
   request: Pick<PendingInputRequest, "source" | "options" | "questions" | "providerMetadata" | "allowsFreeform">,
   offersAllowForChat: boolean,
-): { choices: AgentCardApproveChoice[]; choiceQuestionId: string | null; denyNote?: true } {
+): { choices: AgentCardApproveChoice[]; choiceQuestionId: string | null; denyNote?: true; allow?: false } {
   const { questionId, options } = requestProviderOptions(request);
+  const accept = chooseProviderOption(options, "accept");
   const covered = new Set(
     [
-      chooseProviderOption(options, "accept"),
+      accept,
       offersAllowForChat ? chooseProviderOption(options, "accept_for_session") : null,
       chooseProviderOption(options, "decline"),
     ].flatMap((option) => (option ? [option.id] : [])),
@@ -507,7 +516,22 @@ export function approveChoicesFor(
     choices,
     choiceQuestionId: choices.length ? questionId : null,
     ...(takesDenyNote(request) ? { denyNote: true as const } : {}),
+    ...(options.length && !accept ? { allow: false as const } : {}),
   };
+}
+
+type ApproveBody = Extract<AgentCardBody, { kind: "approve" }>;
+
+/**
+ * An approve body with the request's own choices. With no option that fits a
+ * plain Allow, Allow and Allow for this chat are dropped (`allow: false`).
+ */
+function withApproveChoices(
+  body: ApproveBody,
+  request: Parameters<typeof approveChoicesFor>[0],
+): ApproveBody {
+  const extra = approveChoicesFor(request, body.allowForChat != null);
+  return { ...body, ...extra, ...(extra.allow === false ? { allowForChat: null } : {}) };
 }
 
 /**
@@ -575,7 +599,7 @@ export function agentCardForRequest(request: PendingInputRequest | null | undefi
   // An older host's approve descriptor names no choices: they are read from
   // the request here, so every choice it offers is still on the card.
   if (card?.body.kind === "approve" && card.body.choices === undefined && request.providerMetadata?.mcpElicitation !== true) {
-    return { ...card, body: { ...card.body, ...approveChoicesFor(request, card.body.allowForChat != null) } };
+    return { ...card, body: withApproveChoices(card.body, request) };
   }
   return card;
 }

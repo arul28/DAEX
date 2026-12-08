@@ -2039,6 +2039,10 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
       model.choiceQuestionId = optionalString(body["choiceQuestionId"])
     }
     model.denyNote = workBoolValue(body["denyNote"]) == true
+    if workBoolValue(body["allow"]) == false {
+      model.allow = false
+      model.allowForChatLabel = nil
+    }
   case .answer, .plan:
     break
   }

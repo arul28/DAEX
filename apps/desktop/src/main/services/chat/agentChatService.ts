@@ -89767,14 +89767,15 @@ export function createAgentChatService(args: {
         return;
       }
       managed.runtime.permissionWaiters.delete(itemId);
-      pending.resolve(mapChatDecisionToDroidPermission(
-        resolvedDecision,
-        pending.request,
-        answers,
-      ));
+      const droidAnswer = mapChatDecisionToDroidPermission(resolvedDecision, pending.request, answers);
+      pending.resolve(droidAnswer);
+      // The receipt says what Droid was sent: an Allow that fit no offered
+      // option went out as `cancel`.
+      const sent = droidProviderOptions(pending.request.options.map((option) => option.value))
+        .find((option) => option.id === droidAnswer.selectedOption);
       emitPendingInputResolved(managed, {
         itemId,
-        decision: resolvedDecision,
+        decision: resolvedDecision === "cancel" ? "cancel" : sent ? decisionForOptionKind(sent.kind) : "decline",
         turnId: managed.runtime.activeTurnId ?? null,
         questions: [],
       });

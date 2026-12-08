@@ -960,7 +960,11 @@ struct WorkAgentCardStrip: View {
       if let label = card.allowForChatLabel {
         secondaryButton(label, id: "accept_for_session") { answer("accept_for_session", .acceptForSession) }
       }
-      primaryButton(WorkAgentCardLabels.allow, icon: "checkmark", id: "accept") { answer("accept", .accept) }
+      // No option fits a plain Allow (`allow: false`): only the provider's
+      // own choices above can approve, so no Allow goes out as a cancel.
+      if !(card.allow == false && onAnswer != nil) {
+        primaryButton(WorkAgentCardLabels.allow, icon: "checkmark", id: "accept") { answer("accept", .accept) }
+      }
     }
     if subagentName != nil, let label = card.allowForChatLabel {
       Text("\(label) covers this whole chat: the main agent and all its subagents.")

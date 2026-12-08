@@ -41,7 +41,8 @@ type AgentCardBody =
       allowForChat?: { label: string; scope: "command" | "tool" | "server_session" | "server_always" } | null;
       choices?: Array<{ label: string; value: string; decision: "accept" | "accept_for_session" | "decline" }>;
       choiceQuestionId?: string | null; // where a choice's value goes back
-      denyNote?: boolean }              // Deny can carry a typed reason
+      denyNote?: boolean;               // Deny can carry a typed reason
+      allow?: false }                   // no option fits a plain Allow: none is drawn
   | { kind: "answer" }     // fields = request.questions (unchanged)
   | { kind: "link"; url: string; host: string; openable: boolean; retriesOnAccept: boolean }
   | { kind: "plan"; handoffSupported: boolean }
@@ -70,9 +71,12 @@ type AgentCardBody =
     provider's other options (`choices`, read through the shared chooser, so
     an option Allow, Allow for this chat or Deny already sends is never
     repeated) and whether Deny takes a typed reason (`denyNote`: Claude,
-    Copilot, Cursor, and Muse when a choice accepts feedback). A host that
-    knows the choices always sends `choices`, even empty; its absence marks
-    an older host.
+    Copilot, Cursor, and Muse when a choice accepts feedback). When no option
+    the provider offers fits a plain Allow (Droid's spec choices, an ACP
+    request offering only refusals), the body says `allow: false` and drops
+    `allowForChat`: desktop and the iPhone strip draw only the choices and
+    Deny, so no Allow goes out as a cancel. A host that knows the choices
+    always sends `choices`, even empty; its absence marks an older host.
   - `deriveAgentCard`: applied once in `emitPendingInputRequest`, so every
     provider-raised card carries a descriptor even when no specific builder
     ran.
