@@ -174,7 +174,7 @@ import {
   repairSplicedEnvelopeFileAsync,
 } from "./chatEnvelopeSpliceRepair";
 import { createClientSendLedger, heldSendSentAt } from "./chatClientSendLedger";
-import { createQuietTurnHandler, type TurnRecoveryState } from "./chatQuietTurn";
+import { createQuietTurnHandler, type TurnHealthCardAction, type TurnRecoveryState } from "./chatQuietTurn";
 import {
   INTERRUPTED_TURN_REASK_TEXT,
   cursorFailureOffersResume,
@@ -14407,6 +14407,12 @@ export function createAgentChatService(args: {
   }) => void;
   /** Content-free hook: the user resumed an interrupted turn; the provider continued it or DAEX re-asked. */
   onTurnResumed?: (event: { provider: AgentChatProvider; outcome: "completed" | "re_asked" }) => void;
+  /**
+   * Content-free hook: a turn-health card's action (Restart, Keep waiting,
+   * Codex's nudge or retry) went through or failed. Resume reports through
+   * `onTurnResumed` instead.
+   */
+  onTurnRecovered?: (event: { provider: AgentChatProvider; action: TurnHealthCardAction; outcome: "completed" | "failed" }) => void;
   onUsageLimitAutoResumed?: (args: { sessionId: string; title?: string | null }) => void;
   /** A chat's goal finished (`reached`) or got stuck (`blocked`); the host may alert the user. */
   onGoalEnded?: (args: {
@@ -14534,6 +14540,7 @@ export function createAgentChatService(args: {
     onAccountSwitched,
     onFallbackChainOutcome,
     onTurnResumed,
+    onTurnRecovered,
     onUsageLimitAutoResumed,
     onGoalEnded,
     onSessionEnded,
@@ -17284,6 +17291,13 @@ export function createAgentChatService(args: {
       if (waitingOnYouAttention.has(managed.session.id)) return;
       if (requestSessionAttention({ sessionId: managed.session.id, message, source: "provider_structured" })) {
         waitingOnYouAttention.add(managed.session.id);
+      }
+    },
+    onRecoveryOutcome: (managed, event) => {
+      try {
+        onTurnRecovered?.({ provider: managed.session.provider as AgentChatProvider, ...event });
+      } catch (error) {
+        logger.warn("agent_chat.turn_recovery_analytics_failed", { error: error instanceof Error ? error.message : String(error) });
       }
     },
     handleProviderQuiet: (managed, info) => handleCodexQuietTurn(managed, info),
@@ -83912,6 +83926,19 @@ export function createAgentChatService(args: {
     return await quietTurnHandler.recoverTurn(ensureManagedSession(args.sessionId), args);
   };
 
+  /**
+   * A turn-health click the IPC boundary refused before `recoverTurn` (the
+   * turn ended, or is not this chat's): counted once as failed.
+   */
+  const noteRefusedTurnRecovery = (args: AgentChatRecoverTurnArgs): void => {
+    try {
+      const managed = managedSessions.get(args.sessionId);
+      if (managed) quietTurnHandler.noteRefusedClick(managed, args.action);
+    } catch (error) {
+      logger.warn("agent_chat.turn_recovery_analytics_failed", { error: error instanceof Error ? error.message : String(error) });
+    }
+  };
+
   const assertRecoveryTargetOwned = async (args: {
     sessionId: string;
     turnId?: string;
@@ -101247,6 +101274,7 @@ ${schedule.prompt}`
     recoverTurn,
     recoverCodexTurn,
     assertRecoveryTargetOwned,
+    noteRefusedTurnRecovery,
     resolveUnprocessedMessage,
     reactToMessage,
     recoverContinuity,

@@ -67,6 +67,25 @@ describe("createAgentChatService", () => {
       expect(JSON.stringify(steerRequest?.params)).toContain("briefly report your current progress");
     });
 
+    it("counts a click refused as busy and the failing action it raced, once each", async () => {
+      const recovered: Array<{ outcome: string }> = [];
+      const { service } = createService({ onTurnRecovered: (event: { outcome: string }) => recovered.push(event) });
+      const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.6-sol" });
+      await service.sendMessage({ sessionId: session.id, text: "Keep working." }, { awaitDispatch: true });
+      mockState.codexResponseOverrides.set("turn/steer", () => ({ error: { code: -32000, message: "steer refused" } }));
+
+      // Two devices nudge the same stalled turn at once: the second is refused
+      // as busy while the first is still running, and then the first fails.
+      const [first, second] = await Promise.allSettled([
+        service.recoverTurn({ sessionId: session.id, turnId: "turn-1", action: "nudge" }),
+        service.recoverTurn({ sessionId: session.id, turnId: "turn-1", action: "nudge" }),
+      ]);
+
+      expect(first.status).toBe("rejected");
+      expect(second.status).toBe("rejected");
+      expect(recovered.map((event) => event.outcome)).toEqual(["failed", "failed"]);
+    });
+
     it("finalizes the adopted Codex turn before retrying recovery", async () => {
       const { service } = createService();
       const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.6-sol" });
@@ -99,7 +118,9 @@ describe("createAgentChatService", () => {
       mockState.codexInitializeResult = { userAgent: "codex_app_server/0.162.1" };
       // The card's progress, and how many interrupts Codex had been sent when each step was said.
       const progress: Array<{ state: string; interruptsSent: number }> = [];
+      const recovered: unknown[] = [];
       const { service } = createService({
+        onTurnRecovered: (event: unknown) => recovered.push(event),
         onEvent: (envelope: AgentChatEventEnvelope) => {
           if (envelope.event.type !== "turn_recovery") return;
           progress.push({
@@ -121,6 +142,12 @@ describe("createAgentChatService", () => {
       // Every client draws "Restarting…" before Codex is touched, then the outcome.
       expect(progress.map((step) => step.state)).toEqual(["recovering", "recovered"]);
       expect(progress[0]?.interruptsSent).toBe(0);
+      // One content-free analytics outcome per click, with the provider only.
+      expect(recovered).toEqual([{ provider: "codex", action: "restart_resume", outcome: "completed" }]);
+      // A click the host refuses before any progress (the turn is over) still counts, as failed.
+      await expect(service.recoverTurn({ sessionId: session.id, turnId: "turn-1", action: "restart_resume" })).rejects.toThrow();
+      expect(recovered.at(-1)).toEqual({ provider: "codex", action: "restart_resume", outcome: "failed" });
+      expect(recovered).toHaveLength(2);
       expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/interrupt")).toBe(true);
       expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/resume"
         && (payload.params as any)?.threadId === "thread-1")).toBe(true);

@@ -331,6 +331,8 @@ export function AgentCardFrame({
   onKeyDown,
   testId,
   className,
+  headlineIcon,
+  vars,
   children,
 }: {
   askerFamily: string;
@@ -349,6 +351,10 @@ export function AgentCardFrame({
   onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
   testId: string;
   className?: string;
+  /** A small glyph before the headline that says the card's state. */
+  headlineIcon?: ReactNode;
+  /** Extra CSS custom properties for the card (`--acf-fill`, `--acf-ink`). */
+  vars?: Readonly<Record<`--${string}`, string>>;
   children: ReactNode;
 }) {
   const cardAccent = brand?.accent ?? accent ?? "#8b7cf6";
@@ -362,6 +368,7 @@ export function AgentCardFrame({
       style={{
         ["--ig-accent" as string]: cardAccent,
         ["--color-accent" as string]: cardAccent,
+        ...vars,
       }}
       onKeyDown={onKeyDown}
       tabIndex={-1}
@@ -380,7 +387,10 @@ export function AgentCardFrame({
             <span className="ade-icc-heading-dim">{askerName}</span>
             {via?.map((name, index) => <span key={`${index}:${name}`} className="ade-acf-via">{name}</span>)}
           </span>
-          <span className="ade-icc-title ade-acf-headline">{headline}</span>
+          <span className="ade-icc-title ade-acf-headline">
+            {headlineIcon ? <span className="ade-acf-state" aria-hidden>{headlineIcon}</span> : null}
+            {headline}
+          </span>
         </span>
         {onDecline ? (
           <span className="ade-icc-banner-tools">

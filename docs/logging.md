@@ -323,6 +323,16 @@ the chat, the turn or why it stopped. One event per resume (a local-only
 per-attempt dedupe key), so the continued-to-re-asked ratio is real; each is a
 person's click, under the existing `ade_feature_used` daily budget.
 
+**Turn-health actions.** A user acting on a quiet or stalled turn's card is
+`ade_feature_used` with `feature: "chat"` and `action` `turn_restarted`
+(Restart), `turn_kept_waiting` (Keep waiting), `turn_nudged` or
+`turn_retried` (Codex's Send nudge and Retry same server), with `outcome`
+`completed` or `failed`. Captured once per click in the quiet-turn handler
+(`chatQuietTurn.ts`, through `onTurnRecovered`) when the action ends, with the
+coarse provider family only, never the chat, the turn or the message; Resume
+reports as `turn_resumed` instead. The card shows at most once per silence, so
+the volume stays far under the `ade_feature_used` daily budget.
+
 **Fast-path launch dimensions.** `ade_feature_used` for `chat` /
 `new_lane_launch` carries three closed-enum dimensions (zero extra events):
 `hot_spare` (`hit` | `miss` | `fallback` | `off`), `background_setup` (`steps` |

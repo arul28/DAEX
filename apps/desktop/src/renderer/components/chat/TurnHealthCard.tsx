@@ -1,5 +1,6 @@
 import { useCallback, useSyncExternalStore } from "react";
 import { ArrowClockwise, Hourglass } from "@phosphor-icons/react";
+import { NEUTRAL_CHAT_ACCENT, providerChatAccent, readableAccentOnAgentCard } from "./chatSurfaceTheme";
 import type {
   AgentChatRecoverTurnArgs,
   AgentChatRecoverTurnResult,
@@ -177,9 +178,12 @@ export function TurnHealthCard({
       : actionsLive && cantAct
         ? "This chat can't send recovery actions from here."
         : null;
-  const tile = health.type === "turn_resumable"
-    ? <ArrowClockwise size={17} weight="bold" />
-    : <Hourglass size={17} weight="duotone" />;
+  // The provider's own logo and colour; the state is a small glyph by the headline.
+  const stateIcon = health.type === "turn_resumable"
+    ? <ArrowClockwise size={12} weight="bold" />
+    : <Hourglass size={12} weight="bold" />;
+  const accent = providerChatAccent(provider) ?? NEUTRAL_CHAT_ACCENT;
+  const readable = readableAccentOnAgentCard(accent);
   const status = busyAction && recovery?.state === "recovering" ? recovery.message : null;
 
   return (
@@ -188,11 +192,13 @@ export function TurnHealthCard({
         askerFamily={provider}
         askerName={agent}
         headline={headlineFor(card, agent)}
-        tile={tile}
-        accent={health.type === "turn_resumable" ? "#38bdf8" : "#f59e0b"}
+        tile={<ProviderLogo family={provider} size={18} />}
+        headlineIcon={stateIcon}
+        accent={accent}
+        vars={{ "--acf-fill": readable.fill, "--acf-ink": readable.ink }}
         responding={busyAction != null}
         testId={`turn-health-${health.type === "turn_resumable" ? "resume" : "quiet"}`}
-        className="ade-acf-inline"
+        className="ade-acf-calm"
       >
         <p className="ade-acf-detail">{detail}</p>
         {health.type === "turn_health" && health.automaticRecoveryAttempted ? (

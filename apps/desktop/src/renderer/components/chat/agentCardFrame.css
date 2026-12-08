@@ -158,3 +158,61 @@
 .ade-acf-secondary:disabled { cursor: default; opacity: 0.45; }
 .ade-acf-secondary:focus-visible { outline: 2px solid var(--ig-accent); outline-offset: 2px; }
 .ade-acf .ade-icc-link:disabled { opacity: 0.4; cursor: default; text-decoration: none; }
+
+
+/*
+ * The calm frame (turn-health cards in the transcript): flat, no gradient,
+ * glow, gloss or entrance motion. The provider's own logo is the tile and its
+ * own colour (`--acf-fill`, made readable on the dark card) fills the main
+ * button; everything else stays neutral.
+ */
+.ade-icc.ade-acf-calm {
+  margin: 4px 0;
+  background: #17181d;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.07);
+  animation: none;
+}
+.ade-acf-calm .ade-mcpc-banner {
+  background: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.ade-acf-calm .ade-mcpc-tile {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  color: inherit;
+  background: rgba(255, 255, 255, 0.05);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+}
+.ade-acf-calm .ade-acf-asker .ade-icc-asker { display: none; }
+.ade-acf-calm .ade-acf-state {
+  display: inline-flex;
+  margin-right: 5px;
+  vertical-align: -1px;
+  color: color-mix(in srgb, var(--color-fg) 55%, transparent);
+}
+.ade-acf-calm .ade-icc-primary {
+  background: var(--acf-fill, var(--ig-accent));
+  color: var(--acf-ink, #fff);
+  box-shadow: none;
+}
+.ade-acf-calm .ade-icc-primary:hover:not(:disabled) { filter: brightness(1.06); }
+/* Disabled (this chat cannot act here): faded, as on every other card. */
+.ade-acf-calm .ade-icc-primary:disabled:not([aria-busy="true"]) {
+  background: rgba(255, 255, 255, 0.07);
+  color: color-mix(in srgb, var(--color-fg) 32%, transparent);
+}
+.ade-acf-calm .ade-icc-primary:disabled[aria-busy="true"] {
+  background: color-mix(in srgb, var(--acf-fill, var(--ig-accent)) 55%, #17181d);
+  color: color-mix(in srgb, var(--acf-ink, #fff) 80%, transparent);
+}
+.ade-acf-calm .ade-acf-secondary {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+  color: color-mix(in srgb, var(--color-fg) 82%, transparent);
+}
+.ade-acf-calm .ade-acf-secondary:hover:not(:disabled) { background: rgba(255, 255, 255, 0.05); }
+.ade-acf-calm .ade-acf-status { color: color-mix(in srgb, var(--color-fg) 50%, transparent); }
+.ade-acf-calm :is(.ade-icc-primary, .ade-acf-secondary):focus-visible {
+  outline-color: color-mix(in srgb, var(--acf-fill, var(--ig-accent)) 70%, white);
+}

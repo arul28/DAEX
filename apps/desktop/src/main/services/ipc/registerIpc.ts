@@ -10269,10 +10269,27 @@ export function registerIpc({
   ): Promise<AgentChatRecoverTurnResult> => {
     const ctx = ensureAgentChatContext();
     const request = parseAgentChatRecoverTurnArgs(arg);
-    await ctx.agentChatService.assertRecoveryTargetOwned({
-      sessionId: request.sessionId,
-      turnId: request.turnId,
-    });
+    // Resume continues a turn that already ended, so it is never the running
+    // turn; its own checks (this brain owns the chat, the turn is still
+    // resumable) decide.
+    if (request.action !== "resume_turn") {
+      try {
+        await ctx.agentChatService.assertRecoveryTargetOwned({
+          sessionId: request.sessionId,
+          turnId: request.turnId,
+        });
+      } catch (error) {
+        // Counting the refused click must never replace the refusal itself.
+        try {
+          ctx.agentChatService.noteRefusedTurnRecovery?.(request);
+        } catch (analyticsError) {
+          ctx.logger.warn("agent_chat.turn_recovery_analytics_failed", {
+            error: analyticsError instanceof Error ? analyticsError.message : String(analyticsError),
+          });
+        }
+        throw error;
+      }
+    }
     return await ctx.agentChatService.recoverTurn(request);
   });
 

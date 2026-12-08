@@ -256,7 +256,12 @@ tools pane when the chat is on Work, otherwise in the system browser.
 ## Turn health
 
 One card body, `turn_health`, on the same frame as every other card
-(`TurnHealthCard.tsx`, the iPhone's `WorkTurnHealthCardView`). It draws two
+(`TurnHealthCard.tsx`, the iPhone's `WorkTurnHealthCardView`), in its calm
+form (`ade-acf-calm`): flat, with no gradient, glow or entrance motion; the
+provider's own logo as the tile; the provider's own colour on the main button
+(`readableAccentOnAgentCard` / `ADEColor.readableAccentFill`, which fall back
+to the card's ink when a brand colour such as Cursor's near-black cannot be
+seen); and the card's state as a small glyph by the headline. It draws two
 things:
 
 - **The quiet card** (`turn_health`): Restart / Keep waiting for every
