@@ -7990,11 +7990,12 @@ final class SyncService: ObservableObject {
       .trimmingCharacters(in: .whitespacesAndNewlines)
     let reconcileDeviceIdOffMain: Bool
     if let savedDeviceId, !savedDeviceId.isEmpty {
-      // Keep provisional until the background Keychain read confirms the
-      // authoritative device id so an early auth error never invalidates a
-      // saved pairing and a changed Keychain id triggers a clean reconnect.
+      // `syncResolveDeviceId` always treats a non-empty saved UserDefaults
+      // device id as non-provisional across all Keychain outcomes (.value,
+      // .absent, .failed). Background reconciliation still confirms with
+      // Keychain and reconnects if the Keychain copy differs.
       deviceId = savedDeviceId
-      deviceIdIsProvisional = true
+      deviceIdIsProvisional = false
       reconcileDeviceIdOffMain = true
     } else {
       reconcileDeviceIdOffMain = false
