@@ -2,8 +2,11 @@ import os from "node:os";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
+import { canonicalizePosixPath, pathsEqual, sameSocketEndpoint } from "../../../../desktop/src/main/services/shared/pathCompare";
+import { isAdeRuntimeNamedPipePath } from "../../../../desktop/src/shared/adeRuntimeIpc";
 import { ADE_ALPHA_HOME_NAME, ADE_DIR_NAME, defaultHomeSpellings, isRealDirectory, isSameHomeAcrossRename, LEGACY_ADE_ALPHA_HOME_NAME, LEGACY_ADE_DIR_NAME, onForgetResolvedAdeDirs, resolveDefaultAdeHome } from "../../../../desktop/src/shared/adeDirNames";
+
+export { canonicalizePosixPath };
 
 export type MachineAdeLayout = {
   adeDir: string;
@@ -435,34 +438,6 @@ function windowsPipeKey(value: string): string {
   return value.trim().replace(/\//g, "\\").toLowerCase();
 }
 
-function isWindowsNamedPipeSpelling(value: string): boolean {
-  return /^[\\/]{2}[.?][\\/]pipe[\\/]/i.test(value.trim());
-}
-
-/**
- * Canonicalizes a POSIX path through any symlinks in its existing ancestor
- * directories (such as `~/.ade -> .daex` after the DAEX home migration), even
- * before the leaf socket file exists. On Windows, returns `path.resolve`.
- */
-export function canonicalizeUnixSocketPath(socketPath: string): string {
-  const resolved = path.resolve(socketPath);
-  if (process.platform === "win32") return resolved;
-  const realpath = fs.realpathSync.native ?? fs.realpathSync;
-  const trailing: string[] = [];
-  let current = resolved;
-  for (;;) {
-    try {
-      const canonical = realpath(current);
-      return trailing.length > 0 ? path.join(canonical, ...trailing.reverse()) : canonical;
-    } catch {
-      const parent = path.dirname(current);
-      if (parent === current) return resolved;
-      trailing.push(path.basename(current));
-      current = parent;
-    }
-  }
-}
-
 /**
  * Whether `socketPath` is one of `names` (a `resolveMachineEndpointNames`
  * list). A socket path is compared as a canonicalized file path (resolving
@@ -470,12 +445,11 @@ export function canonicalizeUnixSocketPath(socketPath: string): string {
  * named pipe has no file to resolve and is compared by name.
  */
 export function isMachineEndpointName(socketPath: string, names: readonly string[]): boolean {
-  if (!isWindowsNamedPipeSpelling(socketPath)) {
-    const resolved = canonicalizeUnixSocketPath(socketPath);
-    return names.some((name) => !isWindowsNamedPipeSpelling(name) && pathsEqual(canonicalizeUnixSocketPath(name), resolved));
+  if (!isAdeRuntimeNamedPipePath(socketPath)) {
+    const resolved = canonicalizePosixPath(socketPath);
+    return names.some((name) => !isAdeRuntimeNamedPipePath(name) && pathsEqual(canonicalizePosixPath(name), resolved));
   }
-  const key = windowsPipeKey(socketPath);
-  return names.some((name) => isWindowsNamedPipeSpelling(name) && windowsPipeKey(name) === key);
+  return names.some((name) => sameSocketEndpoint(socketPath, name));
 }
 
 /**

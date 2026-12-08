@@ -30605,7 +30605,7 @@ export function shouldProbeBrainStartupState(args: {
 }): boolean {
   const env = args.env ?? process.env;
   if (env.ADE_DISABLE_RUNTIME_SERVICE_INSTALL === "1") return false;
-  return !args.socketOverride || args.socketPath === args.machineSocketPath;
+  return !args.socketOverride || isMachineEndpointName(args.socketPath, [args.machineSocketPath]);
 }
 
 export function shouldBlockManualMachineRuntimeSpawn(
@@ -46473,10 +46473,7 @@ function chatOwnerSocketWarning(value: unknown, connection: Pick<CliConnection, 
   if (owner.socketPath && cliSocketPath) {
     const ownerSocket = normalizeRuntimeSocketPath(owner.socketPath);
     const cliSocket = normalizeRuntimeSocketPath(cliSocketPath);
-    const same = process.platform === "win32"
-      ? ownerSocket.toLowerCase() === cliSocket.toLowerCase()
-      : ownerSocket === cliSocket;
-    if (same) return null;
+    if (isMachineEndpointName(ownerSocket, [cliSocket])) return null;
   }
   return [
     `${BRAND.NAME}: this chat runs under another ${BRAND.NAME} brain (pid ${owner.pid}${owner.socketPath ? `, socket ${owner.socketPath}` : ""}),`,

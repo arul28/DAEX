@@ -15,7 +15,7 @@ import { useServeRemoteBrowserCalls } from "../../lib/remoteBrowserCallHost";
 import { MUSE_LOGIN_COMMAND, PROVIDER_DISPLAY_NAME } from "../../../shared/providers";
 import { captureError } from "../../../shared/sentry/capture";
 import { unwrapCtoMidTaskText } from "../../../shared/chatOutputContext";
-import { Suspense, lazy, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ComponentProps, type CSSProperties } from "react";
+import { Suspense, lazy, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { compactFirstOffer } from "../../../shared/compactFirst";
 import { isSteerNoLongerQueuedError } from "../../../shared/steerOrder";
 import { latestCompactionKeyOf, useCompactFirst } from "./useCompactFirst";
@@ -593,7 +593,7 @@ import { chatAccountQueueRoute } from "./chatAccountQueueRoute";
 import { CloudLaneHeaderButton } from "../cloudLane/CloudLaneHeaderButton";
 import { CloudLaneDeletingSoonBand } from "../cloudLane/CloudLaneDeletingSoonBand";
 import { newerLaunchDefaults, publishLaunchDefaults, readAccountLaunchDefaults } from "./accountLaunchDefaults";
-import { AdeCloudTray, CloudSizeButton, useCloudLaneWithoutComputerForChat } from "./AdeCloudComposerParts";
+import { AdeCloudTray, CloudSizeButton, CloudTurnCutShortStrip, useCloudLaneWithoutComputerForChat } from "./AdeCloudComposerParts";
 import { useChatLaneMoveSource } from "../laneMove/useChatLaneMoveSource";
 import { cloudLaneRestartBranchRef, cloudLaneRestartOs, cloudLaneRestartProblem, cloudLaneRestartTier } from "../cloudLane/CloudLaneWithoutComputer";
 import type { CloudAccountState } from "../../../shared/adeCloud";
@@ -20117,11 +20117,45 @@ export function AgentChatPane({
         || box.builtInBrowserContextItems !== builtInBrowserContextItems
       ));
     };
+    const resolveOptimisticDisplayText = (
+      nextAttachments: typeof attachments,
+      nextContextAttachments: typeof contextAttachmentsSnapshot,
+      nextThreadCommentCount: number,
+    ): string => {
+      if (composedWithVisualContext.displayText != null) return composedWithVisualContext.displayText;
+      if (nextAttachments.length) {
+        return hasPastedTextPromptAttachment(nextAttachments) ? text : DEFAULT_PARALLEL_ATTACHMENT_REQUEST;
+      }
+      if (nextContextAttachments.length) return ISSUE_CONTEXT_ONLY_DISPLAY_TEXT;
+      if (!text.length && nextThreadCommentCount > 0) return threadReviewCountLabel(nextThreadCommentCount);
+      return text;
+    };
+    const buildOptimisticUserEnvelope = (
+      targetSessionId: string,
+      displayText: string,
+      nextAttachments: typeof attachments,
+      nextContextAttachments: typeof contextAttachmentsSnapshot,
+      timestamp: string = new Date().toISOString(),
+    ): AgentChatEventEnvelope => ({
+      sessionId: targetSessionId,
+      timestamp,
+      event: {
+        type: "user_message",
+        text: displayText,
+        ...(nextAttachments.length ? { attachments: nextAttachments } : {}),
+        ...(nextContextAttachments.length ? { contextAttachments: nextContextAttachments } : {}),
+        deliveryState: "queued",
+      },
+    });
     let waitedForThreadCommentSaves = false;
-    let shownPreWaitOptimistic = false;
+    let preWaitOptimistic: { sessionId: string; envelope: AgentChatEventEnvelope } | null = null;
     const clearPreWaitOptimistic = () => {
-      if (!shownPreWaitOptimistic || !threadCommentsSessionAtSend) return;
-      shownPreWaitOptimistic = false;
+      if (!preWaitOptimistic || !threadCommentsSessionAtSend) return;
+      const target = preWaitOptimistic;
+      preWaitOptimistic = null;
+      if (sendingByChatRef.current.get(threadCommentsSessionAtSend) === target) {
+        sendingByChatRef.current.set(threadCommentsSessionAtSend, null);
+      }
       if (optimisticOutgoingMessageRef.current?.sessionId === threadCommentsSessionAtSend) {
         setOptimisticOutgoingMessageSynced(null);
       }
@@ -20139,36 +20173,16 @@ export function AgentChatPane({
       // sends give instant visual confirmation instead of looking dropped.
       if (!turnActiveBySession[threadCommentsSessionAtSend] && !(sessionProvider === "codex" && isCodexGoalSlashInput(text))) {
         const pendingCommentCount = countCommentsForNextSend(currentThreadComments(threadCommentsSessionAtSend));
-        const preWaitDisplayText = composedWithVisualContext.displayText
-          ?? (attachments.length
-            ? (hasPastedTextPromptAttachment(attachments) ? text : DEFAULT_PARALLEL_ATTACHMENT_REQUEST)
-            : contextAttachmentsSnapshot.length
-              ? ISSUE_CONTEXT_ONLY_DISPLAY_TEXT
-              : text.length
-                ? text
-                : pendingCommentCount > 0
-                  ? threadReviewCountLabel(pendingCommentCount)
-                  : "");
+        const preWaitDisplayText = resolveOptimisticDisplayText(attachments, contextAttachmentsSnapshot, pendingCommentCount);
         if (preWaitDisplayText.length > 0 || attachments.length > 0 || contextAttachmentsSnapshot.length > 0) {
-          const preWaitEnvelope: { sessionId: string; envelope: AgentChatEventEnvelope } = {
+          preWaitOptimistic = {
             sessionId: threadCommentsSessionAtSend,
-            envelope: {
-              sessionId: threadCommentsSessionAtSend,
-              timestamp: new Date().toISOString(),
-              event: {
-                type: "user_message",
-                text: preWaitDisplayText,
-                ...(attachments.length ? { attachments } : {}),
-                ...(contextAttachmentsSnapshot.length ? { contextAttachments: contextAttachmentsSnapshot } : {}),
-                deliveryState: "queued",
-              },
-            },
+            envelope: buildOptimisticUserEnvelope(threadCommentsSessionAtSend, preWaitDisplayText, attachments, contextAttachmentsSnapshot),
           };
-          sendingByChatRef.current.set(threadCommentsSessionAtSend, preWaitEnvelope);
+          sendingByChatRef.current.set(threadCommentsSessionAtSend, preWaitOptimistic);
           if (renderSelectedSessionIdRef.current === threadCommentsSessionAtSend) {
-            setOptimisticOutgoingMessageSynced(preWaitEnvelope);
+            setOptimisticOutgoingMessageSynced(preWaitOptimistic);
           }
-          shownPreWaitOptimistic = true;
         }
       }
       const commentWakeMark = isCloudSendTarget ? markCloudWakeForSend(threadCommentsSessionAtSend, chatPinAtSend) : null;
@@ -20232,6 +20246,9 @@ export function AgentChatPane({
     if (selectedSessionId && settingsUpdates.length) {
       // Held, so a second Enter during the wait does not send the same text twice.
       setChatSending(selectedSessionId, true);
+      if (preWaitOptimistic?.sessionId === selectedSessionId) {
+        sendingByChatRef.current.set(selectedSessionId, preWaitOptimistic);
+      }
       try {
         for (const update of settingsUpdates) await update;
       } catch {
@@ -20340,6 +20357,7 @@ export function AgentChatPane({
       submitInFlightRef.current = true;
       setBusy(true);
       setError(null);
+      let declineChecksCompleted = false;
       try {
         if ((await Promise.all(closingAnswers)).includes(false)) {
           clearPreWaitOptimistic();
@@ -20353,9 +20371,11 @@ export function AgentChatPane({
             return;
           }
         }
+        declineChecksCompleted = true;
       } finally {
         submitInFlightRef.current = false;
         setBusy(false);
+        if (!declineChecksCompleted) clearPreWaitOptimistic();
       }
       // The user may have switched chats, edited the text, or changed the
       // attachments while the declines were in flight: send nothing then.
@@ -20365,13 +20385,7 @@ export function AgentChatPane({
         return;
       }
       // Context added meanwhile is not in this send either, and the clear below would drop it.
-      const box = latestComposerDraftSnapshotRef.current?.snapshot;
-      if (stripPendingAttachmentTokens(liveDraftRef.current) !== draft || attachmentsRef.current !== attachments || (box && (
-        box.contextAttachments !== contextAttachments
-        || box.iosContextItems !== iosElementContextItems
-        || box.appControlContextItems !== appControlContextItems
-        || box.builtInBrowserContextItems !== builtInBrowserContextItems
-      ))) {
+      if (stripPendingAttachmentTokens(liveDraftRef.current) !== draft || composerAttachmentsOrContextChanged()) {
         clearPreWaitOptimistic();
         setError({ message: "Your message changed while your answer to the card was sending, so the message wasn't sent. Send it again.", kind: "status" });
         return;
@@ -20456,18 +20470,11 @@ export function AgentChatPane({
     // message does, so the two match and the bubble gives way to it.
     let selectedAttachmentsForOptimistic = isLiteralSlashCommand ? [] : attachmentsSnapshot;
     const selectedContextAttachmentsForOptimistic = isLiteralSlashCommand ? [] : contextAttachmentsSnapshot;
-    let optimisticDisplayText = composedWithVisualContext.displayText;
-    if (optimisticDisplayText == null) {
-      if (attachmentsSnapshot.length) {
-        optimisticDisplayText = hasPastedPrompt ? text : DEFAULT_PARALLEL_ATTACHMENT_REQUEST;
-      } else if (contextAttachmentsSnapshot.length) {
-        optimisticDisplayText = ISSUE_CONTEXT_ONLY_DISPLAY_TEXT;
-      } else if (!text.length && includeThreadComments) {
-        optimisticDisplayText = threadReviewCountLabel(threadCommentCountForSend);
-      } else {
-        optimisticDisplayText = text;
-      }
-    }
+    const optimisticDisplayText = resolveOptimisticDisplayText(
+      attachmentsSnapshot,
+      contextAttachmentsSnapshot,
+      includeThreadComments ? threadCommentCountForSend : 0,
+    );
     // Kept for the queued bubble that may take this bubble's place (`useCloudQueuedBubbles`).
     let optimisticTimestamp: string | null = null;
     if (selectedSessionId && !turnActiveBySession[selectedSessionId] && !suppressOptimisticOutgoing) {
@@ -20476,19 +20483,15 @@ export function AgentChatPane({
       optimisticTimestamp = new Date().toISOString();
       showOutgoing({
         sessionId: selectedSessionId,
-        envelope: {
-          sessionId: selectedSessionId,
-          timestamp: optimisticTimestamp,
-          event: {
-            type: "user_message",
-            text: optimisticDisplayText,
-            ...(selectedAttachmentsForOptimistic.length ? { attachments: selectedAttachmentsForOptimistic } : {}),
-            ...(selectedContextAttachmentsForOptimistic.length ? { contextAttachments: selectedContextAttachmentsForOptimistic } : {}),
-            deliveryState: "queued",
-          },
-        },
+        envelope: buildOptimisticUserEnvelope(
+          selectedSessionId,
+          optimisticDisplayText,
+          selectedAttachmentsForOptimistic,
+          selectedContextAttachmentsForOptimistic,
+          optimisticTimestamp,
+        ),
       });
-      shownPreWaitOptimistic = false;
+      preWaitOptimistic = null;
     } else {
       clearPreWaitOptimistic();
     }
@@ -20570,17 +20573,8 @@ export function AgentChatPane({
       const selectedReasoningChanged = deferredUpdate?.reasoningChanged === true;
       const selectedAttachments = isLiteralSlashCommand ? [] : attachmentsSnapshot;
       const selectedContextAttachments = isLiteralSlashCommand ? [] : contextAttachmentsSnapshot;
-      const optimisticEnvelope = (nextSessionId: string): AgentChatEventEnvelope => ({
-        sessionId: nextSessionId,
-        timestamp: new Date().toISOString(),
-        event: {
-          type: "user_message",
-          text: optimisticDisplayText,
-          ...(selectedAttachmentsForOptimistic.length ? { attachments: selectedAttachmentsForOptimistic } : {}),
-          ...(selectedContextAttachments.length ? { contextAttachments: selectedContextAttachments } : {}),
-          deliveryState: "queued",
-        },
-      });
+      const optimisticEnvelope = (nextSessionId: string): AgentChatEventEnvelope =>
+        buildOptimisticUserEnvelope(nextSessionId, optimisticDisplayText, selectedAttachmentsForOptimistic, selectedContextAttachments);
       const setOptimisticIfAllowed = (nextSessionId: string) => {
         if (suppressOptimisticOutgoing) return;
         sendTiming.attach(nextSessionId);
@@ -23463,115 +23457,9 @@ export function AgentChatPane({
     person?: (modelId: string, options?: ModelPickerSelection) => boolean;
     picker?: (modelId: string, options?: ModelPickerSelection) => boolean | "pending";
   }>({});
-  // Sits above the prompt box, which stays mounted: typed text never hides.
-  const providerSignInSlot = useMemo(() => {
-    if (!providerSignInShown && accountSwitchShown) {
-      const { notice, eventKey } = accountSwitchShown;
-      return (
-        <ProviderSignInCardHolder key={`switch:${eventKey}`} openedFromStrip={false} onReturnFocus={returnFocusToComposer}>
-          <AccountSwitchRecoveryCard
-            provider={notice.provider}
-            fromLabel={notice.from?.label ?? "the old account"}
-            toLabel={notice.to.label}
-            canChangeBack={notice.place === "chat" && Boolean(notice.from?.instanceId)}
-            onNewThread={continueSwitchInNewThread}
-            onChangeBack={changeSwitchBack}
-            onDismiss={() => setDismissedSwitchKey(eventKey)}
-          />
-        </ProviderSignInCardHolder>
-      );
-    }
-    if (!providerSignInShown) {
-      if (!adeCloudSignInNeed && !modelUpgradeStrip) return null;
-      return (
-        <ComposerNoticeStack>
-          {adeCloudSignInNeed ? (
-            <ProviderSignInStrip
-              key={adeCloudSignInNeed.key}
-              provider={adeCloudSignInNeed.provider}
-              machineName={BRAND.CLOUD_NAME}
-              runsHere={false}
-              adeCloudPass={adeCloudSignInNeed.kind === "claude-pass"}
-              onSignIn={openAdeCloudSignIn}
-            />
-          ) : null}
-          {modelUpgradeStrip}
-        </ComposerNoticeStack>
-      );
-    }
-    const openedFromStrip = providerSignInShown.key === signInCardKey;
-    if (providerSignInShown.reason === "no-login" && !openedFromStrip) {
-      // The sign-in first (it blocks the send), then a newer version, as one tab.
-      return (
-        <ComposerNoticeStack>
-          <ProviderSignInStrip
-            key={providerSignInShown.key}
-            provider={providerSignInShown.provider}
-            machineName={signInMachineName}
-            runsHere={signInRunsHere}
-            adeCloudPass={providerSignInShown.provider === "claude" && !signInRunsHere && !isWebClientMode() && Boolean(composerCloudInstanceId)}
-            onSignIn={() => setSignInCardKey(providerSignInShown.key)}
-            {...(offerFreeModel ? { onUseFreeModel: handleUseFreeModel } : {})}
-          />
-          {modelUpgradeStrip}
-        </ComposerNoticeStack>
-      );
-    }
-    return (
-      <ProviderSignInCardHolder
-        key={providerSignInShown.key}
-        openedFromStrip={openedFromStrip}
-        onReturnFocus={returnFocusToComposer}
-      >
-        <ChatSignInCard
-          need={providerSignInShown}
-          pin={composerRuntimePin}
-          runsHere={signInRunsHere}
-          machineName={signInMachineName}
-          instanceId={selectedSession?.instanceId ?? null}
-          accountEmail={signInAccountEmail}
-          onSignedIn={handleProviderSignedIn}
-          onDismiss={() => setDismissedSignInKey(providerSignInShown.key)}
-          onOpenSettings={openSignInSettings}
-        />
-      </ProviderSignInCardHolder>
-    );
-  }, [
-    accountSwitchShown,
-    adeCloudSignInNeed,
-    changeSwitchBack,
-    composerCloudInstanceId,
-    composerRuntimePin,
-    continueSwitchInNewThread,
-    handleProviderSignedIn,
-    handleUseFreeModel,
-    modelUpgradeStrip,
-    offerFreeModel,
-    openAdeCloudSignIn,
-    openSignInSettings,
-    providerSignInShown,
-    returnFocusToComposer,
-    selectedSession?.instanceId,
-    signInAccountEmail,
-    signInCardKey,
-    signInMachineName,
-    signInRunsHere,
-  ]);
-  /**
-   * Above the box, stacked, never one in place of another: the sign-in or
-   * recovery card first (it blocks the send), then the ADE Cloud label, then
-   * a cloud lane's card. The first two rarely meet (a draft that runs in a
-   * cloud has no local sign-in to ask for, `draftSkipsLocalSignIn`), but a
-   * chat on a cloud lane can need a sign-in while its tier change runs.
-   */
-  // An agent's size requests in this chat: the open one is pinned above the
-  // box, and the agent hears the answer. The same array while they don't change.
-  const cloudTierRequestCards = useCloudTierRequestCards(
-    selectedSessionId && renderedSessionId === selectedSessionId ? selectedEvents : EMPTY_CHAT_EVENTS,
-  );
   // A cloud chat whose transcript ended mid-turn without a terminal event
   // (e.g. its cloud computer went to sleep or restarted mid-reply): surface a
-  // calm notice above the composer so a cut-short reply never reads as finished.
+  // calm strip inside `ComposerNoticeStack` so a cut-short reply never reads as finished.
   const cloudTurnCutShort = useMemo(() => {
     if (
       !selectedSessionId
@@ -23615,6 +23503,122 @@ export function AgentChatPane({
     subagentView,
     turnActive,
   ]);
+  // Sits above the prompt box, which stays mounted: typed text never hides.
+  const providerSignInSlot = useMemo(() => {
+    const cutShortStrip = cloudTurnCutShort ? <CloudTurnCutShortStrip key="cut-short" kind={cloudTurnCutShort} /> : null;
+    if (!providerSignInShown && accountSwitchShown) {
+      const { notice, eventKey } = accountSwitchShown;
+      return (
+        <>
+          <ProviderSignInCardHolder key={`switch:${eventKey}`} openedFromStrip={false} onReturnFocus={returnFocusToComposer}>
+            <AccountSwitchRecoveryCard
+              provider={notice.provider}
+              fromLabel={notice.from?.label ?? "the old account"}
+              toLabel={notice.to.label}
+              canChangeBack={notice.place === "chat" && Boolean(notice.from?.instanceId)}
+              onNewThread={continueSwitchInNewThread}
+              onChangeBack={changeSwitchBack}
+              onDismiss={() => setDismissedSwitchKey(eventKey)}
+            />
+          </ProviderSignInCardHolder>
+          {cutShortStrip ? <ComposerNoticeStack>{cutShortStrip}</ComposerNoticeStack> : null}
+        </>
+      );
+    }
+    if (!providerSignInShown) {
+      if (!adeCloudSignInNeed && !modelUpgradeStrip && !cutShortStrip) return null;
+      return (
+        <ComposerNoticeStack>
+          {adeCloudSignInNeed ? (
+            <ProviderSignInStrip
+              key={adeCloudSignInNeed.key}
+              provider={adeCloudSignInNeed.provider}
+              machineName={BRAND.CLOUD_NAME}
+              runsHere={false}
+              adeCloudPass={adeCloudSignInNeed.kind === "claude-pass"}
+              onSignIn={openAdeCloudSignIn}
+            />
+          ) : null}
+          {modelUpgradeStrip}
+          {cutShortStrip}
+        </ComposerNoticeStack>
+      );
+    }
+    const openedFromStrip = providerSignInShown.key === signInCardKey;
+    if (providerSignInShown.reason === "no-login" && !openedFromStrip) {
+      // The sign-in first (it blocks the send), then a newer version / cut-short notice, as one tab.
+      return (
+        <ComposerNoticeStack>
+          <ProviderSignInStrip
+            key={providerSignInShown.key}
+            provider={providerSignInShown.provider}
+            machineName={signInMachineName}
+            runsHere={signInRunsHere}
+            adeCloudPass={providerSignInShown.provider === "claude" && !signInRunsHere && !isWebClientMode() && Boolean(composerCloudInstanceId)}
+            onSignIn={() => setSignInCardKey(providerSignInShown.key)}
+            {...(offerFreeModel ? { onUseFreeModel: handleUseFreeModel } : {})}
+          />
+          {modelUpgradeStrip}
+          {cutShortStrip}
+        </ComposerNoticeStack>
+      );
+    }
+    return (
+      <>
+        <ProviderSignInCardHolder
+          key={providerSignInShown.key}
+          openedFromStrip={openedFromStrip}
+          onReturnFocus={returnFocusToComposer}
+        >
+          <ChatSignInCard
+            need={providerSignInShown}
+            pin={composerRuntimePin}
+            runsHere={signInRunsHere}
+            machineName={signInMachineName}
+            instanceId={selectedSession?.instanceId ?? null}
+            accountEmail={signInAccountEmail}
+            onSignedIn={handleProviderSignedIn}
+            onDismiss={() => setDismissedSignInKey(providerSignInShown.key)}
+            onOpenSettings={openSignInSettings}
+          />
+        </ProviderSignInCardHolder>
+        {cutShortStrip ? <ComposerNoticeStack>{cutShortStrip}</ComposerNoticeStack> : null}
+      </>
+    );
+  }, [
+    accountSwitchShown,
+    adeCloudSignInNeed,
+    changeSwitchBack,
+    cloudTurnCutShort,
+    composerCloudInstanceId,
+    composerRuntimePin,
+    continueSwitchInNewThread,
+    handleProviderSignedIn,
+    handleUseFreeModel,
+    modelUpgradeStrip,
+    offerFreeModel,
+    openAdeCloudSignIn,
+    openSignInSettings,
+    providerSignInShown,
+    returnFocusToComposer,
+    selectedSession?.instanceId,
+    signInAccountEmail,
+    signInCardKey,
+    signInMachineName,
+    signInRunsHere,
+  ]);
+  /**
+   * Above the box, stacked, never one in place of another: the sign-in or
+   * recovery card first (it blocks the send), then the ADE Cloud label, then
+   * a cloud lane's card. The first two rarely meet (a draft that runs in a
+   * cloud has no local sign-in to ask for, `draftSkipsLocalSignIn`), but a
+   * chat on a cloud lane can need a sign-in while its tier change runs.
+   */
+  // An agent's size requests in this chat: the open one is pinned above the
+  // box, and the agent hears the answer. The same array while they don't change.
+  const cloudTierRequestCards = useCloudTierRequestCards(
+    selectedSessionId && renderedSessionId === selectedSessionId ? selectedEvents : EMPTY_CHAT_EVENTS,
+  );
   const composerAboveSlot = useMemo(() => {
     const cloudTray = adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} onAction={openAdeCloudSettings} /> : null;
     // The chat's ADE Cloud lane job (`chatLaneJob`, from the chat's own binding and lane), the one its Send reads too.
@@ -23624,33 +23628,7 @@ export function AgentChatPane({
       : null;
     // An ADE Free Models chat (or a draft on one) that the account locked, slowed or paused: one calm line (it renders nothing otherwise).
     const freeModelsNote = freeModelChat || isAdeFreeModelId(modelId) ? <AdeFreeModelsComposerNote active={isTileVisible} /> : null;
-    const cutShortNote = cloudTurnCutShort ? (
-      <div
-        className="ade-psi-strip"
-        role="status"
-        data-testid="cloud-turn-cut-short-note"
-        style={{ "--psi-accent": "#f59e0b" } as CSSProperties}
-      >
-        <span className="ade-psi-logo" aria-hidden>
-          <Warning size={13} weight="fill" style={{ color: "var(--color-amber-400, #fbbf24)" }} />
-        </span>
-        <span className="ade-psi-text ade-psi-long">
-          <span className="ade-psi-lead">
-            {cloudTurnCutShort === "slept"
-              ? "This computer went to sleep before the last reply finished. Send a message to continue."
-              : "The last reply stopped before finishing. Send a message to continue."}
-          </span>
-        </span>
-        <span className="ade-psi-text ade-psi-short">
-          <span className="ade-psi-lead">
-            {cloudTurnCutShort === "slept"
-              ? "Computer slept mid-reply. Send a message to continue."
-              : "Last reply stopped early. Send a message to continue."}
-          </span>
-        </span>
-      </div>
-    ) : null;
-    if (!cloudTray && !laneStatus && !tierRequests && !aboveComposer && !freeModelsNote && !cutShortNote) return providerSignInSlot;
+    if (!cloudTray && !laneStatus && !tierRequests && !aboveComposer && !freeModelsNote) return providerSignInSlot;
     return (
       <>
         {providerSignInSlot}
@@ -23658,11 +23636,10 @@ export function AgentChatPane({
         {cloudTray}
         {laneStatus}
         {freeModelsNote}
-        {cutShortNote}
         {aboveComposer}
       </>
     );
-  }, [aboveComposer, adeCloudNotice, chatLaneJob, cloudTierRequestCards, cloudTurnCutShort, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, providerSignInSlot, selectedSessionId]);
+  }, [aboveComposer, adeCloudNotice, chatLaneJob, cloudTierRequestCards, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, providerSignInSlot, selectedSessionId]);
   // Layout effect, not effect: this publishes the machine the model memos above
   // read from, so running it after paint would show one frame of the previous
   // machine's model list when the composer switches machines. Setting the same

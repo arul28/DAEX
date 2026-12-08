@@ -82,25 +82,39 @@ export function transcriptLatestTurnIsTerminal(events: readonly AgentChatEventEn
 /**
  * Whether the transcript ends inside a turn that never wrote a terminal event
  * (`done` or terminal `status`) — e.g. its cloud computer slept or its brain
- * restarted mid-reply.
+ * restarted mid-reply. Ignores silent turns, inline steers appended to an
+ * earlier turn, and failed/unprocessed/queued steer rows.
  */
 export function transcriptHasUnfinishedTurn(events: readonly AgentChatEventEnvelope[]): boolean {
+  let sawWork = false;
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index]!.event;
-    if (chatEventEndsTurn(event)) return false;
+    if (chatEventEndsTurn(event)) return sawWork;
+    if (event.type === "status" && event.turnStatus === "started") {
+      return event.silentTurn !== true;
+    }
+    if (event.type === "user_message") {
+      if (
+        event.deliveryState === "failed"
+        || event.deliveryState === "unprocessed"
+        || event.deliveryState === "queued"
+      ) {
+        continue;
+      }
+      if (userMessageOpensOwnTurn(events, index)) sawWork = true;
+      continue;
+    }
     if (
-      (event.type === "status" && event.turnStatus === "started")
-      || event.type === "user_message"
-      || event.type === "text"
+      event.type === "text"
       || event.type === "reasoning"
       || event.type === "command"
       || event.type === "tool_result"
       || event.type === "file_change"
     ) {
-      return true;
+      sawWork = true;
     }
   }
-  return false;
+  return sawWork;
 }
 
 /**

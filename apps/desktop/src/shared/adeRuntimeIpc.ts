@@ -4,10 +4,7 @@ import path from "node:path";
 import { resolveProjectAdeDir } from "./adeDirNames";
 
 export function isAdeRuntimeNamedPipePath(socketPath: string): boolean {
-  const p = socketPath.trim();
-  if (!p) return false;
-  const lower = p.toLowerCase();
-  return lower.startsWith("\\\\.\\pipe\\") || lower.startsWith("//./pipe/");
+  return /^[\\/]{2}[.?][\\/]pipe[\\/]/i.test(socketPath.trim());
 }
 
 export function resolveAdeRuntimeIpcPath(projectRoot: string): string {

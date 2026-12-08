@@ -4,6 +4,7 @@ import type { CloudSavedChatPage, CloudSavedChatRow } from "../../shared/cloudSa
 import type { AgentChatEventEnvelope, OpenProjectBinding } from "../../shared/types";
 import type { AgentChatApi } from "../components/chat/agentChatApi";
 import { prependOlderChatHistoryPage, readOlderHistoryBatch, resolveMergedSnapshotHistoryCursor, resolveSnapshotHistoryCursor } from "../components/chat/chatHistoryWindow";
+import { transcriptHasUnfinishedTurn } from "../components/chat/chatTurnState";
 import { CLOUD_COMPUTER_SLEEPING_CODE } from "../../../../account-directory/src/cloud/contract";
 import { codedError } from "../../shared/codedError";
 import { SAVED_CHATS_MACHINE_PREFIX } from "../../shared/cloudSavedChats";
@@ -430,7 +431,7 @@ describe("a model change for a chat whose ADE Cloud computer is asleep", () => {
   });
 
   it("carries settledAt from a saved cloud chat row onto the Work session summary", () => {
-    const settled = savedChatSession({
+    const settledRowBase: CloudSavedChatRow = {
       machineKey: "mk-1",
       chatId: "chat-settled",
       instanceId: null,
@@ -448,7 +449,8 @@ describe("a model change for a chat whose ADE Cloud computer is asleep", () => {
       settledAt: "2026-12-03T13:00:00.000Z",
       lastSeq: 1,
       updatedAt: 1,
-    }, true);
+    };
+    const settled = savedChatSession(settledRowBase, true);
     expect(settled.settledAt).toBe("2026-12-03T13:00:00.000Z");
 
     const unsettled = savedChatSession({
@@ -471,6 +473,39 @@ describe("a model change for a chat whose ADE Cloud computer is asleep", () => {
       updatedAt: 1,
     }, true);
     expect(Boolean(unsettled.settledAt), "an unsettled row does not read as settled").toBe(false);
+
+    // A saved row still marked "active" slept mid-turn -> Stopped ("disposed");
+    // "running" is terminal_sessions' idle-chat status and stays Done ("completed").
+    expect(savedChatSession({ ...settledRowBase, status: "active" }, false).status).toBe("disposed");
+    expect(savedChatSession({ ...settledRowBase, status: "running" }, false).status).toBe("completed");
+  });
+
+  it("detects an unfinished turn without flagging inline steers, failed steers, or silent turns", () => {
+    const env = (event: AgentChatEventEnvelope["event"]): AgentChatEventEnvelope => ({
+      sessionId: "chat-1",
+      timestamp: "2026-12-08T16:00:00.000Z",
+      event,
+    });
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "user_message", text: "Fix it" }),
+      env({ type: "status", turnStatus: "started", turnId: "t1" }),
+      env({ type: "text", text: "Looking into both now:", turnId: "t1" }),
+    ])).toBe(true);
+    // Inline steer appended after the turn ended stays part of the earlier turn.
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "user_message", text: "Fix it", turnId: "t1" }),
+      env({ type: "done", status: "completed", turnId: "t1" }),
+      env({ type: "user_message", text: "Also check tests", steerId: "s1", turnId: "t1", deliveryState: "delivered" }),
+    ])).toBe(false);
+    // Failed / queued steers after done and silent turns are not cut-short replies.
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "done", status: "completed", turnId: "t1" }),
+      env({ type: "user_message", text: "dropped", deliveryState: "failed" }),
+    ])).toBe(false);
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "status", turnStatus: "started", turnId: "t2", silentTurn: true }),
+      env({ type: "text", text: "background note", turnId: "t2" }),
+    ])).toBe(false);
   });
 
   it("opens a cloud chat that just fell asleep directly from the saved copy without waiting for wake and seeds the disk cache", async () => {

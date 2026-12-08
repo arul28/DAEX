@@ -40,8 +40,8 @@ export function ComposerStrip({
 }: {
   accent: string;
   logo: ReactNode;
-  /** The sentence: lead text, then the emphasized name, then its end. */
-  long: { lead: string; strong: string; end: string };
+  /** The sentence: plain string, or lead text, emphasized name, and end. */
+  long: string | { lead: string; strong: string; end: string };
   /** The narrowest box: this replaces the sentence before a button is cut. */
   short: string;
   title?: string;
@@ -49,7 +49,7 @@ export function ComposerStrip({
   dataAttributes?: Record<`data-${string}`, string>;
   /** Read out politely when it appears: a strip that shows up while the person types. */
   announce?: boolean;
-  children: ReactNode;
+  children?: ReactNode;
 }) {
   return (
     <div
@@ -62,12 +62,18 @@ export function ComposerStrip({
     >
       <span className="ade-psi-logo" aria-hidden>{logo}</span>
       <span className="ade-psi-text ade-psi-long">
-        <span className="ade-psi-lead">{long.lead}</span>
-        <span className="ade-psi-machine" title={long.strong}>{long.strong}</span>
-        <span className="ade-psi-end">{long.end}</span>
+        {typeof long === "string" ? (
+          <span className="ade-psi-lead" title={long}>{long}</span>
+        ) : (
+          <>
+            <span className="ade-psi-lead">{long.lead}</span>
+            <span className="ade-psi-machine" title={long.strong}>{long.strong}</span>
+            <span className="ade-psi-end">{long.end}</span>
+          </>
+        )}
       </span>
       <span className="ade-psi-text ade-psi-short">
-        <span className="ade-psi-lead">{short}</span>
+        <span className="ade-psi-lead" title={typeof long === "string" ? long : title}>{short}</span>
       </span>
       {children}
     </div>

@@ -6,6 +6,7 @@ import type { RestartCause } from "../../../shared/restartCause";
 import { captureError } from "../../../shared/sentry/capture";
 import { sanitizeUpdateRequestedBy, type UpdateRequestedBy } from "../../../shared/types/remoteRuntime";
 import { computerBootedAtMs } from "../processes/processStartTime";
+import { canonicalizeSocketEndpoint } from "../shared/pathCompare";
 import { writeTextAtomic } from "../shared/utils";
 import { deriveBrainRestartCause, type BrainRestartCauseFacts, type BrainStartFacts } from "./brainRestartCause";
 import type { BrainStopIntent } from "./liveTurnProjects";
@@ -91,7 +92,7 @@ function holder(): Holder {
 }
 
 export function brainRunEndpointKey(socketPath: string): string {
-  return createHash("sha256").update(path.resolve(socketPath)).digest("hex").slice(0, 16);
+  return createHash("sha256").update(canonicalizeSocketEndpoint(socketPath)).digest("hex").slice(0, 16);
 }
 
 function recordPath(runtimeDir: string, socketPath: string): string {
