@@ -221,6 +221,19 @@ describe("createAgentChatService", () => {
         expect(events.some((event) => event.event.type === "user_message"
           && event.event.metadata?.hostContinuation)).toBe(false);
         expect(events.some((event) => event.event.type === "turn_recovery" || event.event.type === "codex_turn_recovery")).toBe(false);
+
+        // The agent answers again: the card nobody clicked becomes a receipt,
+        // so it stops offering Restart on a working turn.
+        mockState.emitCodexPayload({ method: "item/agentMessage/delta", params: { turnId: "turn-1", itemId: "late-1", delta: "Back." } });
+        await waitForFakeTimers(() => {
+          expect(events.map((event) => event.event)).toContainEqual(expect.objectContaining({
+            type: "turn_recovery",
+            turnId: "turn-1",
+            action: "wait",
+            state: "recovered",
+            automatic: true,
+          }));
+        });
       } finally {
         vi.useRealTimers();
       }
@@ -294,7 +307,7 @@ describe("createAgentChatService", () => {
       }
     });
 
-    it("waits on open work, then warns without killing a Codex turn after ten silent minutes", async () => {
+    it("waits on open work, then warns without killing a silent Codex turn", async () => {
       vi.useFakeTimers();
       try {
         const events: AgentChatEventEnvelope[] = [];

@@ -5,10 +5,12 @@ import { CODEX_COMPACTION_STALL_MS } from "./codexAppServerFeatures";
  *
  * It watches a running turn and says when the agent has produced nothing for
  * too long: no first event after the turn started, or no activity for a long
- * stretch mid-turn. What it does then is only `onQuiet` — in the chat service
- * that posts the "<Provider> hasn't answered in N minutes — Restart / Keep
- * waiting" card. The watchdog itself never resends, never restarts, and never
- * starts a provider's queue: every way out is the user's.
+ * stretch mid-turn. It then calls `onQuiet` — in the chat service that posts
+ * the "<Provider> hasn't answered in N minutes — Restart / Keep waiting" card —
+ * and `onQuietResolved` once that silence is over (the agent did something, or
+ * the turn ended). A deadline the machine slept through starts the wait again
+ * instead. The watchdog itself never resends, never restarts, and never starts
+ * a provider's queue: every way out is the user's.
  *
  * Fed by the chat's own event stream (`observe` from `emitChatEvent`), so a
  * provider gets it by emitting the events every provider already emits:
@@ -40,7 +42,7 @@ export type QuietThresholds = {
 /** Every provider's budget unless it has a genuine reason for its own. */
 export const DEFAULT_QUIET_THRESHOLDS: QuietThresholds = {
   firstEventMs: 120_000,
-  midTurnMs: 10 * 60_000,
+  midTurnMs: 5 * 60_000,
   compactionMs: 10 * 60_000,
 };
 
@@ -67,7 +69,7 @@ export type QuietWatch = {
   phase: QuietPhase;
   /** When the turn started (or the watch was armed). */
   startedAt: number;
-  /** The last activity (or arm / Keep waiting). */
+  /** Start of the current wait: the last activity, arm, Keep waiting, or a wake. */
   lastActivityAt: number;
   /** True once the agent produced anything this turn. */
   sawActivity: boolean;
@@ -130,13 +132,28 @@ const AGENT_ACTIVITY: ReadonlySet<string> = new Set([
 
 const COMPACTION_EVENTS: ReadonlySet<string> = new Set(["context_compact", "codex_context_compaction"]);
 
+/**
+ * A timer this late was not running: the machine slept. The same bar as the
+ * brain's suspend gap detector (`SUSPEND_GAP_THRESHOLD_MS`), which this app
+ * cannot import.
+ */
+const SUSPENDED_LATENESS_MS = 60_000;
+
+/** How a silence `onQuiet` reported ended. */
+export type QuietResolution = "activity" | "ended";
+
 export type ChatQuietWatchdog = ReturnType<typeof createChatQuietWatchdog>;
 
 export function createChatQuietWatchdog(options: {
   /** The watch went quiet past its budget. The watch is disarmed first; call `keepWaiting` to watch again. */
   onQuiet: (info: QuietInfo) => void;
-  /** The agent did something again after `onQuiet` fired for this turn. */
-  onActivityAfterQuiet?: (sessionId: string, turnId: string) => void;
+  /**
+   * The silence `onQuiet` reported for this turn is over: the agent did
+   * something again (`activity`), or the turn ended (`ended`).
+   */
+  onQuietResolved?: (sessionId: string, turnId: string, how: QuietResolution) => void;
+  /** A deadline the machine slept through: the wait started again instead of `onQuiet`. */
+  onSleptThrough?: (sessionId: string, turnId: string, lateMs: number) => void;
   thresholdsFor?: (provider: string) => QuietThresholds;
   now?: () => number;
   /** Re-arming on activity is throttled to this (ms). */
@@ -183,6 +200,15 @@ export function createChatQuietWatchdog(options: {
       schedule(sessionId);
       return;
     }
+    // The machine slept through the deadline, so the silence was the
+    // machine's, not the agent's: watch again from the wake.
+    if (at - watch.dueAt > SUSPENDED_LATENESS_MS) {
+      const lateMs = at - watch.dueAt;
+      watch.lastActivityAt = at;
+      schedule(sessionId);
+      options.onSleptThrough?.(sessionId, watch.turnId, lateMs);
+      return;
+    }
     watch.quiet = true;
     options.onQuiet(snapshotOf(watch, at));
   };
@@ -198,13 +224,15 @@ export function createChatQuietWatchdog(options: {
     watch.lastActivityAt = now();
     if (!watch.quiet) return;
     watch.quiet = false;
-    options.onActivityAfterQuiet?.(watch.sessionId, watch.turnId);
+    options.onQuietResolved?.(watch.sessionId, watch.turnId, "activity");
   };
 
   const arm = (args: { sessionId: string; provider: string; turnId: string; startedAt?: number }): void => {
     const existing = watches.get(args.sessionId);
     if (existing?.turnId === args.turnId) return;
     if (existing?.timer) clearTimeout(existing.timer);
+    // A new turn means the old one is over, and so is any silence it reported.
+    if (existing?.quiet) options.onQuietResolved?.(existing.sessionId, existing.turnId, "ended");
     const at = args.startedAt ?? now();
     watches.set(args.sessionId, {
       sessionId: args.sessionId,
@@ -241,12 +269,18 @@ export function createChatQuietWatchdog(options: {
     schedule(sessionId);
   };
 
-  /** The turn ended (or is no longer watched). With a turn id, only that turn's watch. */
-  const clear = (sessionId: string, turnId?: string | null): void => {
+  /** Stop watching; the watch removed, or null. With a turn id, only that turn's watch. */
+  const remove = (sessionId: string, turnId?: string | null): Watch | null => {
     const watch = watches.get(sessionId);
-    if (!watch || (turnId && turnId !== watch.turnId)) return;
+    if (!watch || (turnId && turnId !== watch.turnId)) return null;
     if (watch.timer) clearTimeout(watch.timer);
     watches.delete(sessionId);
+    return watch;
+  };
+
+  /** The turn ended (or is no longer watched). With a turn id, only that turn's watch. */
+  const clear = (sessionId: string, turnId?: string | null): void => {
+    remove(sessionId, turnId);
   };
 
   /**
@@ -264,6 +298,12 @@ export function createChatQuietWatchdog(options: {
     return true;
   };
 
+  /** The turn ended: a silence still on record is over. With a turn id, only that turn's watch. */
+  const end = (sessionId: string, turnId?: string | null): void => {
+    const watch = remove(sessionId, turnId);
+    if (watch?.quiet) options.onQuietResolved?.(sessionId, watch.turnId, "ended");
+  };
+
   /** Feed one chat event. Returns nothing; the watchdog decides from the event alone. */
   const observe = (sessionId: string, provider: string, event: QuietObservedEvent): void => {
     const turnId = typeof event.turnId === "string" && event.turnId.length ? event.turnId : null;
@@ -271,12 +311,12 @@ export function createChatQuietWatchdog(options: {
       if (event.turnStatus === "started") {
         if (turnId) arm({ sessionId, provider, turnId });
       } else {
-        clear(sessionId, turnId);
+        end(sessionId, turnId);
       }
       return;
     }
     if (event.type === "done") {
-      clear(sessionId, turnId);
+      end(sessionId, turnId);
       return;
     }
     if (COMPACTION_EVENTS.has(event.type)) {
@@ -301,6 +341,7 @@ export function createChatQuietWatchdog(options: {
     activity,
     compaction,
     clear,
+    end,
     keepWaiting,
     observe,
     get: (sessionId: string): QuietInfo | null => {

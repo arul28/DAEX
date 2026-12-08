@@ -321,6 +321,10 @@ Rules:
 - **Scoped chats** (personal chats, scouts) act on the card through their
   scope's `recoverTurn`; a lane-share guest's adapter refuses with its
   reason, which the card shows.
+- A quiet card nobody clicked becomes a receipt (in the chat and in an
+  orchestration parent's copy) once the agent answers again or its turn
+  ends, so it stops offering Restart on a working turn. A deadline the machine
+  slept through starts the wait again instead of posting a card.
 - The quiet card folds with its turn; a Resume card stays visible after it.
 
 ## Edge cases

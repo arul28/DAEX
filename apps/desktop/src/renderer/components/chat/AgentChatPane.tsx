@@ -110,8 +110,6 @@ import {
 import type { CursorCloudServiceTier } from "../../../shared/types/config";
 import type { LaneJiraIssue } from "../../../shared/types/jira";
 import { mergeReasoningFragment } from "../../../shared/chatActivityPhase";
-import { formatWorkingDuration, turnStallSilenceMs } from "../../../shared/sessionStatusPresentation";
-import { latestTurnProgressAt, turnHasOpenWork } from "../../../shared/turnInFlight";
 import {
   DEFAULT_ATTACHMENT_ONLY_PROMPT,
   hasPastedTextPromptAttachment,
@@ -6555,12 +6553,9 @@ export function AgentChatPane({
   const detachedSponsoredTailBySessionRef = useRef<Record<string, AgentChatEventEnvelope[]>>({});
   const [detachedSponsoredTailVersion, setDetachedSponsoredTailVersion] = useState(0);
   /**
-   * Reactive mirror of `detachedHistorySessionsRef`, read only by the stall
-   * banner. A detached view's resident window is a historical slice, and live
-   * events buffer in `detachedLiveEventsBySessionRef` instead — so the window's
-   * newest progress timestamp stops moving and the banner would report silence
-   * over work that is still running. The ref stays the hot-path source; this
-   * state exists so the suppression re-renders when detachment changes.
+   * Reactive mirror of `detachedHistorySessionsRef`, so the sponsored slot and
+   * newer-history paging re-render when a chat detaches from the live tail.
+   * The ref stays the hot-path source.
    */
   const [detachedHistorySessionIds, setDetachedHistorySessionIds] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -8536,65 +8531,6 @@ export function AgentChatPane({
     )),
     [sponsoredSlotHidden, chatCloudInstanceId, renderedSessionId, sponsoredEvents, turnActive, isTileVisible, selectedDetachedFromTail, freeModelChat, adPhoneId, sponsoredChatTitle],
   );
-  // A live turn that has gone quiet is worth saying out loud (see
-  // `turnStallSilenceMs`). The tick runs only while a turn is active, so a
-  // silent stream still re-renders and surfaces the stall — there may never be
-  // another provider event to re-render on.
-  const [stallNowMs, setStallNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    if (!turnActive || !isTileVisible || !documentVisible) return;
-    setStallNowMs(Date.now());
-    const intervalId = window.setInterval(() => setStallNowMs(Date.now()), 15_000);
-    return () => window.clearInterval(intervalId);
-  }, [documentVisible, isTileVisible, turnActive]);
-  // A quiet turn is only a STALL when it owns no work. A command, tool or
-  // subagent still running is the agent deliberately waiting, and saying "stuck"
-  // there would be a false alarm on every long build — the exact failure the
-  // removed wall-clock watchdog died of. `turnHasOpenWork` folds the same events
-  // the main-process watchdogs use, so the two cannot disagree.
-  //
-  // Ask only once the turn is already past the silence bar. The fold walks the
-  // session's whole resident event window (up to 60k events), and an actively
-  // streaming turn — the hot render path — is never past it. Gating here keeps
-  // that fold off every streamed event and runs it only when a turn looks quiet.
-  //
-  // Silence is measured from the transcript's newest progress event, not the
-  // session summary alone: the summary only refreshes on lifecycle edges, so
-  // its `lastActivityAt` freezes through a whole turn of thinking and tool
-  // calls. `latestTurnProgressAt` stops at the first hit from the end, so on a
-  // streaming turn it costs one step. A turn waiting on the user is not silent.
-  // The live list: streamed text can be ahead of `eventsBySession` (see flushQueuedEvents).
-  const selectedSessionEvents = composerSessionId
-    ? (eventsBySessionRef.current[composerSessionId] ?? eventsBySession[composerSessionId])
-    : undefined;
-  // A detached view (older-history paging hit the resident cap) shows a
-  // historical window; its newest progress event predates the live tail, so the
-  // banner would report silence while a live tool still runs. Stay quiet until
-  // the tail is restored, and fold the same detached state the flush path uses.
-  const selectedSessionHistoryDetached = composerSessionId
-    ? detachedHistorySessionIds.has(composerSessionId)
-    : false;
-  const turnSilenceMs = turnActive && selectedSession && !selectedSessionAwaitingInput
-    && !selectedSessionHistoryDetached
-    ? turnStallSilenceMs(
-        selectedSession,
-        stallNowMs,
-        selectedSessionEvents ? latestTurnProgressAt(selectedSessionEvents) : null,
-      )
-    : null;
-  const selectedTurnHasOpenWork = turnSilenceMs !== null && selectedSessionEvents
-    ? turnHasOpenWork(selectedSessionEvents.map((envelope) => envelope.event))
-    : false;
-  const stalledTurnSilenceMs = turnSilenceMs !== null && !selectedTurnHasOpenWork
-    ? turnSilenceMs
-    : null;
-  // Dismissal is per turn: the next turn must be able to raise the alarm again,
-  // and dismissing one chat's turn must not hide another chat's. The key carries
-  // both so a session switch always re-evaluates against the new chat.
-  const [stalledTurnDismissedKey, setStalledTurnDismissedKey] = useState<string | null>(null);
-  const stalledTurnKey = `${composerSessionId ?? ""}\u0000${selectedSession?.currentTurnStartedAt ?? ""}`;
-  const stalledTurnVisible = stalledTurnSilenceMs !== null
-    && stalledTurnDismissedKey !== stalledTurnKey;
   const selectedGoalPending = composerSessionId ? (goalPendingBySession[composerSessionId] === true) : false;
   const settleGoalPending = useCallback((sessionId: string) => setGoalPendingBySession((prev) => {
     if (!prev[sessionId]) return prev;
@@ -26187,33 +26123,8 @@ export function AgentChatPane({
   const restorableErrorDraftLaunchJob = error
     ? visibleDraftLaunchJobs.find((job) => job.status === "failed" && job.error === error) ?? null
     : null;
-  // The stall banner sits directly above the composer — where the user is
-  // looking while a turn runs — and is dismissable, so a quiet stretch the user
-  // has already judged is not a nag. Dismissal is per turn, so the next turn can
-  // still raise the alarm.
-  const stalledTurnBanner = stalledTurnVisible && stalledTurnSilenceMs !== null ? (
-    <Banner
-      layout="inline"
-      // Same width rule as the composer (see the takeover banner), so the two
-      // share an edge instead of the banner spanning the whole pane.
-      style={layoutVariant === "grid-tile"
-        ? { width: "100%", marginBottom: 6 }
-        : { width: "100%", maxWidth: "var(--chat-column,52rem)", margin: "0 auto 6px" }}
-      model={{
-        id: "chat-turn-stalled",
-        tone: "warning",
-        title: `No new activity for ${formatWorkingDuration(stalledTurnSilenceMs)}`,
-        detail: "No thinking, tool use or reply from this turn, and nothing is running. Interrupt to stop it, or dismiss and keep waiting.",
-        actions: [{ label: "Interrupt", onClick: () => { void interrupt("stop_and_clear"); } }],
-        dismiss: {
-          onDismiss: () => setStalledTurnDismissedKey(stalledTurnKey),
-          label: "Dismiss",
-        },
-      }}
-    />
-  ) : null;
   // This chat's move to another machine (source side), and where it came from
-  // (destination side). Same column and spacing as the stall banner.
+  // (destination side), in the composer's column.
   const composerBannerStyle = layoutVariant === "grid-tile"
     ? { width: "100%", marginBottom: 6 }
     : { width: "100%", maxWidth: "var(--chat-column,52rem)", margin: "0 auto 6px" };
@@ -26359,7 +26270,6 @@ export function AgentChatPane({
       })}
       {composerStatusStrip}
       {takeoverBanner}
-      {stalledTurnBanner}
       {crossMachineMoveBanner}
       {laneShareMoveCard}
       {crossMachineBatchApprovalBanner}
@@ -26941,7 +26851,6 @@ export function AgentChatPane({
                       <div className="shrink-0 border-t border-fg/[0.06]">
                         {composerStatusStrip}
                         {takeoverBanner}
-                        {stalledTurnBanner}
                         {crossMachineMoveBanner}
                         {laneShareMoveCard}
                         {crossMachineBatchApprovalBanner}

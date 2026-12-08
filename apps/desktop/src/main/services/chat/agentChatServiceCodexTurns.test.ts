@@ -18,7 +18,7 @@ import {
 } from "./agentChatService.testHarness";
 import { createHash } from "node:crypto";
 import { describe, expect, it, test, vi } from "vitest";
-import { turnHasOpenWork } from "../../../shared/turnInFlight";
+import { trackTurnInFlight } from "./sessionTurnLimits";
 
 function codexTurnStartText(payload: Record<string, unknown> | undefined): string {
   const params = payload?.params as { input?: Array<{ text?: unknown }> } | undefined;
@@ -166,6 +166,11 @@ describe("createAgentChatService", () => {
     });
 
     it("keeps a Codex sleep open as one tool row until it completes", async () => {
+      const hasOpenWork = (all: AgentChatEventEnvelope["event"][]): boolean => {
+        const open = new Set<string>();
+        for (const event of all) trackTurnInFlight(open, event);
+        return open.size > 0;
+      };
       const events: AgentChatEventEnvelope["event"][] = [];
       const { service } = createService({ onEvent: (envelope: AgentChatEventEnvelope) => events.push(envelope.event) });
       const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
@@ -173,7 +178,7 @@ describe("createAgentChatService", () => {
       const sleepItem = { id: "sleep-1", type: "sleep", durationMs: 30_000 };
 
       mockState.emitCodexPayload({ jsonrpc: "2.0", method: "item/started", params: { turnId: "turn-1", item: sleepItem } });
-      expect(turnHasOpenWork(events)).toBe(true);
+      expect(hasOpenWork(events)).toBe(true);
       expect(events).toContainEqual(expect.objectContaining({
         type: "tool_call",
         tool: "sleep",
@@ -182,7 +187,7 @@ describe("createAgentChatService", () => {
       }));
 
       mockState.emitCodexPayload({ jsonrpc: "2.0", method: "item/completed", params: { turnId: "turn-1", item: sleepItem } });
-      expect(turnHasOpenWork(events)).toBe(false);
+      expect(hasOpenWork(events)).toBe(false);
       expect(events).toContainEqual(expect.objectContaining({
         type: "tool_result",
         tool: "sleep",

@@ -34172,8 +34172,9 @@ export function createAgentChatService(args: {
    * progress signal than the chat events it emits, so they feed the watchdog
    * too. What happens when the turn goes quiet is `chatQuietTurn.ts`.
    */
+  /** The Codex turn ended here (a local interrupt, a teardown): its quiet card becomes a receipt. */
   const clearCodexNoFirstEventWatchdog = (managed: ManagedChatSession): void => {
-    quietTurns.clear(managed.session.id);
+    quietTurns.end(managed.session.id);
   };
 
   const scheduleCodexNoFirstEventWatchdog = (
@@ -34319,13 +34320,12 @@ export function createAgentChatService(args: {
     if (method === "item/commandExecution/outputDelta" || method === "item/fileChange/outputDelta") {
       return typeof params.delta === "string" && params.delta.length > 0;
     }
+    // A turn ending is not the agent answering again: its terminal events end
+    // the watch, so a quiet card becomes an "ended" receipt.
     return method === "item/started"
       || method === "item/completed"
       || method === "codex/event/item_started"
       || method === "codex/event/item_completed"
-      || method === "turn/completed"
-      || method === "turn/aborted"
-      || method === "codex/event/turn_aborted"
       || method === "turn/plan/updated"
       || method === "item/plan/delta"
       || method === "codex/event/web_search_begin"
@@ -53643,7 +53643,7 @@ export function createAgentChatService(args: {
       // output still held in the short output buffer counts too.
       if (unansweredProbes >= 2) flushBufferedCommandOutput(managed);
       const watchNow = quietTurns.get(managed.session.id);
-      if (unansweredProbes >= 2 && watchNow?.turnId === turnId && watchNow.lastActivityAt > lastProgressAt) return;
+      if (watchNow?.turnId === turnId && watchNow.lastActivityAt > lastProgressAt) return;
       const appServerSilent = unansweredProbes >= 2;
       const hasOpenWork = currentTurn ? openWorkItem != null : !appServerSilent && (managed.turnOpenWork?.size ?? 0) > 0;
       if (stallReason === "no_progress" && hasOpenWork) {
