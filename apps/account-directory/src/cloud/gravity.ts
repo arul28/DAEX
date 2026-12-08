@@ -1503,18 +1503,14 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
    * only when nothing of the turn did (`meterStartsOver`).
    */
   const cardRequest = !retry || tookOver;
-  // Reserve the last 20% of daily retry quota strictly for visible retries so quiet background prefetches cannot exhaust it.
-  if (isPrefetch && retry && !tookOver) {
-    const retryKind = free ? "free_model_ad_retry" : "ad_retry";
-    const used = await env.DB.prepare("select count from cloud_sponsored_days where day = ? and user_id = ? and kind = ?")
-      .bind(utcDay(now), userId, DAILY_REQUESTS[retryKind].kind).first<{ count: number }>();
-    if ((used?.count ?? 0) >= Math.floor(DAILY_REQUESTS[retryKind].limit * 0.8)) {
-      if (sendAt != null) await restoreSendNoFill(env, userId, chatId, storedTurnId, claimedAt, sendAt);
-      return none("limit");
-    }
-  }
   // The second request counts under its own kind (`ad_retry`): refused, the send's no card stands as the turn's.
-  if (!(await reserveRequest(env, now, userId, retry ? (free ? "free_model_ad_retry" : "ad_retry") : free ? "free_model_ad" : "ad", live))) {
+  // Quiet prefetch retries cap atomically at 80% of daily retry quota so the last 20% stays reserved for visible retries.
+  const reserveKind: keyof typeof DAILY_REQUESTS | DailyRequest = (() => {
+    if (!retry) return free ? "free_model_ad" : "ad";
+    const base = DAILY_REQUESTS[free ? "free_model_ad_retry" : "ad_retry"];
+    return isPrefetch && !tookOver ? { kind: base.kind, limit: Math.floor(base.limit * 0.8) } : base;
+  })();
+  if (!(await reserveRequest(env, now, userId, reserveKind, live))) {
     // A card request the limit refused counts as one only a day's first requests' worth of times (`DAILY_LIMITED`).
     // Never burn daily-limited quota on a background prefetch that writes no proof or meter reset.
     const limited = !isPrefetch && cardRequest && await countUnder(env, utcDay(now), userId, DAILY_LIMITED[free ? "free_model_ad" : "ad"].kind, DAILY_LIMITED[free ? "free_model_ad" : "ad"].limit);

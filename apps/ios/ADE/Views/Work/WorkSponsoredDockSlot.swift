@@ -56,6 +56,8 @@ struct WorkSponsoredDockSlot: View {
   @State private var routedCard: (key: String, ad: CloudSponsoredAd, routed: CloudSponsoredRouted, proved: Bool, receivedAt: Date)?
   /// Latest live view inputs for async polling tasks (`pollTimedCards` / `pollRoutedCards`).
   @State private var liveContext = WorkSponsoredDockLiveContext()
+  /// True only while a primary reply-end ask is actively in flight (clears on `unavailable` so routed cards are never stuck).
+  @State private var primaryAskInFlight = false
 
   private var placeId: String { CloudSponsoredStore.placeId(sessionId: sessionId, format: .abovePrompt) }
   private var routedPlaceId: String { "\(sessionId)#routed" }
@@ -156,8 +158,7 @@ struct WorkSponsoredDockSlot: View {
     let routed = shownRouted
     let wanted = wanted
     let testFlag = workSponsoredTest(freeModels: freeModels, account: accountStore)
-    let primaryReplyPending = wanted && turnKey.map { !store.hasConfirmedTurn($0) } == true
-    let _ = syncLiveContext(hasPrimaryCard: timed != nil || reply != nil, primaryReplyPending: primaryReplyPending)
+    let _ = syncLiveContext(hasPrimaryCard: timed != nil || reply != nil, primaryReplyPending: primaryAskInFlight)
     VStack(spacing: 0) {
       if let timed, store.placeFree(forChat: sessionId) {
         dockCardView(
@@ -221,6 +222,12 @@ struct WorkSponsoredDockSlot: View {
     // Confirm the reply-end docked card on screen (writes proof & marks `shown_by`, 0 ms paint if pre-fetched).
     .task(id: "\(turnKey ?? "")|\(wanted)|\(store.placeFree(forChat: sessionId))") {
       guard wanted, let turn, let turnKey, store.placeFree(forChat: sessionId), !store.hasConfirmedTurn(turnKey) else { return }
+      primaryAskInFlight = true
+      liveContext.primaryReplyPending = true
+      defer {
+        primaryAskInFlight = false
+        liveContext.primaryReplyPending = false
+      }
       await workSponsoredAsk(instanceId: instanceId, sessionId: sessionId, turn: turn, format: .abovePrompt, freeModels: freeModels, store: store)
     }
     // Mid-turn timed card polling while a long cloud / Cloud iPhone / Free Models turn runs.
