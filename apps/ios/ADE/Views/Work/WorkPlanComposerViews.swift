@@ -2,8 +2,7 @@ import SwiftUI
 import UIKit
 
 func workPlanResolvedProvider(source: String, fallbackProvider: String?) -> String? {
-  let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
-  return trimmed.isEmpty ? fallbackProvider : trimmed
+  workCardAskerProvider(source: source, fallbackProvider: fallbackProvider)
 }
 
 struct WorkPlanAccentGradient: View {

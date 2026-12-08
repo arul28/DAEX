@@ -165,7 +165,7 @@ import { deriveChatSources, type ChatSource, type ChatSources } from "../../../s
 import { ChatSourceIcon } from "./ChatSourcesPanel";
 import { ClaudeLogo, CodexLogo, CursorAgentLogo } from "../terminals/ToolLogos";
 import { ModelRowLogo, ProviderLogo } from "../shared/ProviderLogos";
-import { pendingInputHeaderLabel, providerDisplayLabel, providerDisplayName } from "../../../shared/pendingInputLabels";
+import { cardAskerFamily, pendingInputHeaderLabel, providerDisplayLabel, providerDisplayName } from "../../../shared/pendingInputLabels";
 import { AGENT_CARD_LABELS, agentCardForRequest, readAgentCard } from "../../../shared/agentCard";
 import { AgentCardReceipt } from "./CardAnswerReceipt";
 import {
@@ -4794,6 +4794,8 @@ function renderEvent(
     const requestSource = typeof pendingRequest?.source === "string"
       ? pendingRequest.source
       : typeof request?.source === "string" ? request.source.trim() : "";
+    // The agent the card names: an ACP agent's or a DAEX command's card is the chat's own provider.
+    const askerFamily = cardAskerFamily(requestSource, options?.sessionProvider) || "agent";
     const primaryQuestion = pendingRequest?.questions?.[0] ?? null;
     const primaryQuestionText = primaryQuestion?.question ?? "";
     const detailTool = typeof detail?.tool === "string" ? detail.tool.trim() : "";
@@ -4918,7 +4920,8 @@ function renderEvent(
         return (
           <OpenQuestionReceipt
             request={pendingRequest}
-            headerLabel={pendingInputHeaderLabel(requestSource || "agent", pendingRequest.kind)}
+            headerLabel={pendingInputHeaderLabel(askerFamily, pendingRequest.kind)}
+            askerFamily={askerFamily}
             sessionId={options?.sessionId}
             itemId={event.itemId}
           />
@@ -4929,7 +4932,8 @@ function renderEvent(
           request={pendingRequest}
           resolution={resolvedState ?? "cancelled"}
           answers={options?.resolvedInputAnswers?.get(event.itemId)}
-          headerLabel={pendingInputHeaderLabel(requestSource || "agent", pendingRequest.kind)}
+          headerLabel={pendingInputHeaderLabel(askerFamily, pendingRequest.kind)}
+          askerFamily={askerFamily}
           sessionId={options?.sessionId}
           itemId={event.itemId}
         />
@@ -4938,7 +4942,7 @@ function renderEvent(
 
     // Every other provider card (a tool, command or file approval, an MCP
     // link, a plan) keeps one live row: what it asked and where its answer is.
-    const receiptCard = requestAgentCard ?? (pendingRequest ? agentCardForRequest(pendingRequest) : null);
+    const receiptCard = requestAgentCard ?? (pendingRequest ? agentCardForRequest(pendingRequest, options?.sessionProvider) : null);
     const receiptHeadline = receiptCard?.headline
       // The provider's own line, masked like every approval line on screen.
       ?? (isPlanApproval ? AGENT_CARD_LABELS.planHeadline : redactCommandLine(bodyText.split(/\r?\n/)[0]?.trim() ?? "") || approvalWaitingLabel({ isPlanApproval, isAskUser, isPermissionRequest }));
@@ -4948,8 +4952,8 @@ function renderEvent(
       <AgentCardReceipt
         sessionId={options?.sessionId}
         itemId={event.itemId}
-        family={requestSource || "agent"}
-        agentName={providerDisplayName(requestSource || "agent")}
+        family={askerFamily}
+        agentName={providerDisplayName(askerFamily)}
         headline={receiptHeadline}
         via={receiptVia}
         resolution={isResolved ? resolvedState ?? "cancelled" : null}

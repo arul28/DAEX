@@ -520,10 +520,23 @@ enum WorkQuestionAnswerBuilder {
 ///   droid/factory → "Droid", opencode → "OpenCode", pi → "Pi", else Title-case the source.
 /// Distinct from `providerLabel(_:)` (which says "Anthropic" / "Cursor Composer"
 /// / "OpenAI") so the question/plan header verbs read with the short brand name.
+/// The provider a card names (desktop `cardAskerFamily`). Every ACP agent
+/// (Grok, Qwen, Kimi, Devin, Antigravity) raises its cards under the one
+/// source "acp", so for those the chat's own provider is the agent that asked.
+func workCardAskerProvider(source: String?, fallbackProvider: String?) -> String? {
+  let raw = source?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  let fallback = fallbackProvider?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  if raw.isEmpty || (raw.lowercased() == "acp" && !fallback.isEmpty) {
+    return fallback.isEmpty ? nil : fallback
+  }
+  return raw
+}
+
 func workChatSurfaceProviderName(_ source: String?) -> String {
   let raw = (source ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
   guard !raw.isEmpty else { return "Agent" }
   switch raw {
+  case "acp": return "Agent"
   case "claude", "anthropic": return "Claude"
   case "codex", "openai": return "Codex"
   case "cursor": return "Cursor"
@@ -579,9 +592,7 @@ func workChatPendingInputHeaderVerb(
   kind: String,
   blocking: Bool = true
 ) -> String {
-  let rawSource = source?.trimmingCharacters(in: .whitespacesAndNewlines)
-  let provider = rawSource?.isEmpty == false ? rawSource : fallbackProvider
-  let name = workChatSurfaceProviderName(provider)
+  let name = workChatSurfaceProviderName(workCardAskerProvider(source: source, fallbackProvider: fallbackProvider))
   if kind == "plan_approval" { return "\(name) · \(WorkAgentCardLabels.planHeadline)" }
   if !blocking { return "\(name) has a question" }
   return "\(name) asks"

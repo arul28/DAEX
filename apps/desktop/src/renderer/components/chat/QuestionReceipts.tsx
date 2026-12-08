@@ -61,6 +61,7 @@ export function AnsweredQuestionReceipt({
   resolution,
   answers,
   headerLabel,
+  askerFamily,
   sessionId,
   itemId,
 }: {
@@ -68,6 +69,8 @@ export function AnsweredQuestionReceipt({
   resolution: "accepted" | "declined" | "cancelled";
   answers?: Record<string, string | string[]> | undefined;
   headerLabel?: string;
+  /** The agent that asked (`cardAskerFamily`); the request's source when absent. */
+  askerFamily?: string;
   /** The card's chat and id: while the agent picks the answer up, the row says so live. */
   sessionId?: string | null;
   itemId?: string;
@@ -77,8 +80,8 @@ export function AnsweredQuestionReceipt({
   const live = resolution === "accepted" && (phase === "sending" || phase === "sent" || phase === "continuing");
   const questions = request.questions;
   const scoutName = useChatPaneScope()?.scoutName;
-  const provider = scoutName ?? providerDisplayName(request.source);
-  const label = scoutName ? `${scoutName} asked` : headerLabel ?? pendingInputHeaderLabel(request.source, request.kind);
+  const provider = scoutName ?? providerDisplayName(askerFamily ?? request.source);
+  const label = scoutName ? `${scoutName} asked` : headerLabel ?? pendingInputHeaderLabel(askerFamily ?? request.source, request.kind);
   const summary = resolution === "accepted" ? answerSummary(request, answers) : "";
 
   const meta = resolution === "accepted"
@@ -183,16 +186,19 @@ export function AnsweredQuestionReceipt({
 export function OpenQuestionReceipt({
   request,
   headerLabel,
+  askerFamily,
   sessionId,
   itemId,
 }: {
   request: PendingInputRequest;
   headerLabel?: string;
+  /** The agent that asked (`cardAskerFamily`); the request's source when absent. */
+  askerFamily?: string;
   sessionId?: string | null;
   itemId?: string;
 }) {
   const scoutName = useChatPaneScope()?.scoutName;
-  const label = scoutName ? `${scoutName} asks` : headerLabel ?? pendingInputHeaderLabel(request.source, request.kind);
+  const label = scoutName ? `${scoutName} asks` : headerLabel ?? pendingInputHeaderLabel(askerFamily ?? request.source, request.kind);
   const first = request.questions[0];
   const asked = first?.header?.trim() || first?.question || request.description || "Waiting for your answer";
   if (itemId) {
@@ -203,8 +209,8 @@ export function OpenQuestionReceipt({
         <AgentCardReceipt
           sessionId={sessionId}
           itemId={itemId}
-          family={request.source}
-          agentName={scoutName ?? providerDisplayName(request.source)}
+          family={askerFamily ?? request.source}
+          agentName={scoutName ?? providerDisplayName(askerFamily ?? request.source)}
           headline={`${label} · ${asked}`}
           via={request.subagent?.name ? [request.subagent.name] : undefined}
           resolution={null}

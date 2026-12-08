@@ -20,7 +20,7 @@ import { BRAND } from "./brand";
 import { claudeApprovalOptionsOfferSession } from "./claudePermissionDialog";
 import { readNativeInputCard } from "./nativeInputCards";
 import { sessionAllowButtonLabel } from "./sessionAllowLabel";
-import { providerDisplayName } from "./pendingInputLabels";
+import { cardAskerFamily, providerDisplayName } from "./pendingInputLabels";
 import { redactCommandLine } from "./secretRedaction";
 import { chooseProviderOption, decisionForOptionKind, requestProviderOptions } from "./providerOptionChooser";
 import type { PendingInputOption, PendingInputQuestion, PendingInputRequest, PendingInputSource, PendingInputSubagent } from "./types/chat";
@@ -558,11 +558,11 @@ function withApproveChoices(
  * native cards (`nativeInputCards.ts`), which keep their own frames, and for a
  * request that already has one.
  */
-export function deriveAgentCard(request: PendingInputRequest): AgentCardV1 | null {
+export function deriveAgentCard(request: PendingInputRequest, chatProvider?: string | null): AgentCardV1 | null {
   if (readAgentCard(request)) return null;
   if (readNativeInputCard(request)) return null;
   const meta = request.providerMetadata;
-  const asker = providerDisplayName(request.source);
+  const asker = providerDisplayName(cardAskerFamily(request.source, chatProvider));
   switch (request.kind) {
     case "plan_approval":
       return {
@@ -610,9 +610,12 @@ export function deriveAgentCard(request: PendingInputRequest): AgentCardV1 | nul
  * derived here, so an old host's card still gets the shared frame. Null for
  * DAEX's own native cards.
  */
-export function agentCardForRequest(request: PendingInputRequest | null | undefined): AgentCardV1 | null {
+export function agentCardForRequest(
+  request: PendingInputRequest | null | undefined,
+  chatProvider?: string | null,
+): AgentCardV1 | null {
   if (!request) return null;
-  const card = readAgentCard(request) ?? deriveAgentCard(request);
+  const card = readAgentCard(request) ?? deriveAgentCard(request, chatProvider);
   // An older host's approve descriptor names no choices: they are read from
   // the request here, so every choice it offers is still on the card.
   if (card?.body.kind === "approve" && card.body.choices === undefined && request.providerMetadata?.mcpElicitation !== true) {

@@ -44,13 +44,14 @@ export function providerDisplayName(source: string | null | undefined): string {
 }
 
 /**
- * The agent a command-raised card names. A card an agent raises through an
- * `ade` command reaches the chat with the source "ade", so the chat's own
- * provider is the agent that asked.
+ * The agent a card names. A card an agent raises through an `ade` command
+ * reaches the chat with the source "ade", and every ACP agent (Grok, Qwen,
+ * Kimi, Devin, Antigravity) raises its cards under the one source "acp", so
+ * for both the chat's own provider is the agent that asked.
  */
 export function cardAskerFamily(source: string | null | undefined, chatProvider: string | null | undefined): string {
   const key = (source ?? "").trim().toLowerCase();
-  if ((!key || key === "ade") && chatProvider?.trim()) return chatProvider.trim();
+  if ((!key || key === "ade" || key === "acp") && chatProvider?.trim()) return chatProvider.trim();
   return source ?? "";
 }
 
