@@ -1595,7 +1595,7 @@ describe("permission round trip", () => {
     ).resolves.toMatchObject({ outcome: { outcome: "cancelled" } });
   });
 
-  it("never offers a mode switch as an answer, and refuses one picked anyway", async () => {
+  it("never offers a mode switch as an answer, and refuses one picked anyway (a quoted command is not one)", async () => {
     const raised: AcpPendingPermission[] = [];
     const bridge = createAcpPermissionBridge({
       callbacks: { onPermissionRequested: (pending) => { raised.push(pending); }, onPermissionSettled: () => undefined },
@@ -1606,7 +1606,7 @@ describe("permission round trip", () => {
       toolCall: { toolCallId: "t" },
       options: [
         { optionId: "allow_once", name: "Allow" },
-        { optionId: "allow_session", name: "Yes, allow `mkdir a` commands (this session)" },
+        { optionId: "allow_session", name: "Yes, allow `mkdir bypass-mode` commands (this session)" },
         { optionId: "switch_bypass", name: "Yes, switch to bypass mode" },
         { optionId: "reject_once", name: "Reject" },
       ],

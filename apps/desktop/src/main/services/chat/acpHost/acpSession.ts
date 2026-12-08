@@ -770,7 +770,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
           matches: (params) => {
             if (!params || typeof params !== "object" || Array.isArray(params)) return false;
             const { sessionId: requestSessionId, toolCallId } = params as { sessionId?: unknown; toolCallId?: unknown };
-            if (typeof requestSessionId === "string") return requestSessionId === sessionId;
+            if (typeof requestSessionId === "string") return requestSessionId === (sessionId || rejoiningSessionId);
             // No session named (a pooled process carries several): the
             // session whose tool call is asking is the one that answers.
             return typeof toolCallId === "string" && seenToolCallIds.has(toolCallId);

@@ -60,7 +60,11 @@ export function grokQuestionsToElicitation(params: unknown): AcpCreateElicitatio
   questions.forEach((question, index) => {
     const id = fieldId(index);
     const title = questions.length > 1 ? `Question ${index + 1}` : "Question";
-    const choices = question.options.map((option) => ({ const: option.label, title: option.label }));
+    const choices = question.options.map((option) => ({
+      const: option.label,
+      title: option.label,
+      ...(option.description ? { description: option.description } : {}),
+    }));
     if (!choices.length) {
       properties[id] = { type: "string", title, description: question.question };
       return;

@@ -20,6 +20,8 @@ describe("Grok's ask_user_question on the shared answer card", () => {
     const questions = mcpElicitationQuestions(form!.requestedSchema, { foldOtherFields: true });
     expect(questions.map((question) => [question.id, question.question, question.options?.map((option) => option.label), question.multiSelect ?? false]))
       .toEqual([["q1", "Which color: red or blue?", ["Red", "Blue"], false], ["q2", "Which sizes?", ["S", "M", "L"], true]]);
+    // Grok's explanation of each choice reaches the card.
+    expect(questions[0]!.options?.map((option) => option.description)).toEqual(["Choose red.", "Choose blue."]);
 
     // A pick on the first, two picks and the person's own words on the second.
     const content = mcpElicitationContent(form!.requestedSchema, { q1: "Blue", q2: ["S", "L", "XL please"] }, null, { foldOtherFields: true });

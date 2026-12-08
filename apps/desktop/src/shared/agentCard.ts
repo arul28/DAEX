@@ -622,5 +622,9 @@ export function agentCardForRequest(
   if (card?.body.kind === "approve" && card.body.choices === undefined && request.providerMetadata?.mcpElicitation !== true) {
     return { ...card, body: withApproveChoices(card.body, request) };
   }
+  // A mode switch an older host already put on the card is never drawn.
+  if (card?.body.kind === "approve" && card.body.choices?.some((choice) => isModeSwitchOption(choice.value, choice.label))) {
+    return { ...card, body: { ...card.body, choices: card.body.choices.filter((choice) => !isModeSwitchOption(choice.value, choice.label)) } };
+  }
   return card;
 }

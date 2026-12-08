@@ -26,7 +26,7 @@ function readString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length ? value.trim() : null;
 }
 
-function enumOptions(property: Record<string, unknown>): Array<{ label: string; value: string }> {
+function enumOptions(property: Record<string, unknown>): Array<{ label: string; value: string; description?: string }> {
   const directValues = Array.isArray(property.enum) ? property.enum : [];
   const directLabels = Array.isArray(property.enumNames) ? property.enumNames : [];
   if (directValues.length) {
@@ -52,7 +52,8 @@ function enumOptions(property: Record<string, unknown>): Array<{ label: string; 
       const option = readRecord(entry);
       const value = option?.const;
       if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") return [];
-      return [{ label: readString(option?.title) ?? String(value), value: String(value) }];
+      const description = readString(option?.description);
+      return [{ label: readString(option?.title) ?? String(value), value: String(value), ...(description ? { description } : {}) }];
     });
   }
 

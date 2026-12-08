@@ -2066,13 +2066,20 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
 
 /// An option that switches the agent's mode instead of answering this call
 /// (Devin's `switch_bypass`, "Yes, switch to bypass mode"). Mirrors desktop
-/// `isModeSwitchOption`: modes change in the picker, never from a card.
+/// `isModeSwitchOption`: modes change in the picker, never from a card. A
+/// command the label quotes in backticks is the call, so it never counts.
 func workIsModeSwitchOption(value: String, label: String) -> Bool {
-  let words = "\(value) \(label)".lowercased()
-    .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-    .map(String.init)
-  if words.contains("bypass") || words.contains("yolo") { return true }
-  return (words.contains("switch") || words.contains("change")) && words.contains("mode")
+  func words(_ text: String) -> [String] {
+    text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+  }
+  let idWords = words(value)
+  if idWords.first == "switch" || idWords.first == "change" || idWords.contains("bypass") || idWords.contains("yolo") {
+    return true
+  }
+  let unquoted = label.replacingOccurrences(of: "`[^`]*`", with: " ", options: .regularExpression)
+  let labelWords = words(unquoted)
+  guard labelWords.contains("mode") else { return false }
+  return labelWords.contains { ["switch", "change", "bypass", "yolo"].contains($0) }
 }
 
 /// The descriptor on an MCP card only (`providerMetadata.mcpElicitation`).

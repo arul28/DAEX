@@ -38,16 +38,22 @@ export type ProviderOption = {
  * An option that switches the agent's mode instead of answering this call
  * (Devin's `switch_bypass`, "Yes, switch to bypass mode"). No card offers it:
  * an approval allows or denies the one call, and modes change in the picker.
- * Read from the option's id and label together.
+ * An id names it (`switch_*`, `change_*`, or one naming bypass/yolo); a label
+ * says it in its own words ("switch to … mode", "bypass mode"). A command the
+ * label quotes in backticks (Devin's "Yes, allow `mkdir bypass` commands")
+ * is the call, not the option, so it never counts.
  */
 export function isModeSwitchOption(id: string, label: string): boolean {
-  const words = `${id} ${label}`
+  const words = (value: string) => value
     .replace(/([a-z])([A-Z])/g, "$1 $2")
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
-  if (words.includes("bypass") || words.includes("yolo")) return true;
-  return (words.includes("switch") || words.includes("change")) && words.includes("mode");
+  const idWords = words(id);
+  if (idWords[0] === "switch" || idWords[0] === "change" || idWords.includes("bypass") || idWords.includes("yolo")) return true;
+  const labelWords = words(label.replace(/`[^`]*`/g, " "));
+  if (!labelWords.includes("mode")) return false;
+  return labelWords.some((word) => word === "switch" || word === "change" || word === "bypass" || word === "yolo");
 }
 
 export function isAllowOptionKind(kind: ProviderOptionKind): boolean {
