@@ -173,9 +173,10 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
       };
     };
     let usageAtHeartbeat = usageNow();
-    // Bounded thaw grace after a detected suspend/resume gap; cleared on the
-    // first fresh post-wake heartbeat.
+    // Bounded thaw grace after a detected suspend/resume gap; cleared only on
+    // a fresh heartbeat sent after the resume (ignoring pre-sleep queued beats).
     let postWakeGraceUntilMonotonicMs = null;
+    let postWakeResumedAtMonotonicMs = null;
     // The freeze the watchdog is waiting out instead of killing, if any.
     let machineWait = null;
     // While it waits, it keeps the machine heartbeat fresh so the outside
@@ -388,7 +389,14 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
       if (!message || message.type !== "heartbeat") return;
       lastHeartbeatWallMs = Date.now();
       lastHeartbeatMonotonicMs = monotonicMs();
-      postWakeGraceUntilMonotonicMs = null;
+      if (
+        postWakeResumedAtMonotonicMs === null
+        || typeof message.sentAtMonotonicMs !== "number"
+        || message.sentAtMonotonicMs >= postWakeResumedAtMonotonicMs
+      ) {
+        postWakeGraceUntilMonotonicMs = null;
+        postWakeResumedAtMonotonicMs = null;
+      }
       projectOpenStallReported = false;
       if (machineWait) {
         // The machine let go: the wait was right, so no wedge is left to report.
@@ -468,6 +476,7 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
         // contaminate post-wake freeze classification, and arm a bounded thaw
         // grace window while checkpointed pages fault back in.
         usageAtHeartbeat = usageNow();
+        postWakeResumedAtMonotonicMs = nowMonotonicMs;
         postWakeGraceUntilMonotonicMs = nowMonotonicMs + BRAIN_LOOP_POST_WAKE_GRACE_MS;
         // A suspended process resumes with a stale heartbeat. Forgive that gap so
         // the resume is not read as a block; the pause report above labels it.

@@ -474,10 +474,12 @@ describe("a model change for a chat whose ADE Cloud computer is asleep", () => {
     }, true);
     expect(Boolean(unsettled.settledAt), "an unsettled row does not read as settled").toBe(false);
 
-    // A saved row still marked "active" slept mid-turn -> Stopped ("disposed");
-    // "running" is terminal_sessions' idle-chat status and stays Done ("completed").
-    expect(savedChatSession({ ...settledRowBase, status: "active" }, false).status).toBe("disposed");
-    expect(savedChatSession({ ...settledRowBase, status: "running" }, false).status).toBe("completed");
+    // A saved row still marked "active" when its computer rests/was deleted slept
+    // mid-turn -> Stopped ("disposed"), whereas an awake computer's "active" row
+    // or terminal_sessions' idle "running" status stays "completed".
+    expect(savedChatSession({ ...settledRowBase, status: "active" }, false, true).status).toBe("disposed");
+    expect(savedChatSession({ ...settledRowBase, status: "active" }, false, false).status).toBe("completed");
+    expect(savedChatSession({ ...settledRowBase, status: "running" }, false, true).status).toBe("completed");
   });
 
   it("detects an unfinished turn without flagging inline steers, failed steers, or silent turns", () => {

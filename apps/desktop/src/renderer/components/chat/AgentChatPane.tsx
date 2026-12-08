@@ -6267,6 +6267,7 @@ export function AgentChatPane({
   const [optimisticOutgoingMessage, setOptimisticOutgoingMessage] = useState<{
     sessionId: string;
     envelope: AgentChatEventEnvelope;
+    preSend?: boolean;
   } | null>(() => {
     // A launch that opened this chat after creating it hands over its first
     // message, so the bubble is on the first frame (see `chatLaunchDock`).
@@ -6477,7 +6478,7 @@ export function AgentChatPane({
   // The chats this pane is sending to, each with its send's bubble. One pane
   // shows many chats, and a send that wakes a cloud computer can take minutes:
   // only its own chat waits for it, and shows its bubble again on return.
-  const sendingByChatRef = useRef(new Map<string, { sessionId: string; envelope: AgentChatEventEnvelope } | null>());
+  const sendingByChatRef = useRef(new Map<string, { sessionId: string; envelope: AgentChatEventEnvelope; preSend?: boolean } | null>());
   const [sendingChatIds, setSendingChatIds] = useState<ReadonlySet<string>>(() => new Set());
   const setChatSending = useCallback((sessionId: string, sending: boolean) => {
     if (sending) sendingByChatRef.current.set(sessionId, null);
@@ -7580,7 +7581,7 @@ export function AgentChatPane({
     const shouldRenderOptimistic =
       optimisticOutgoingMessage
       && optimisticOutgoingMessage.sessionId === renderedSessionId
-      && !hasMatchingCommittedUserMessage(events, optimisticOutgoingMessage.envelope)
+      && (optimisticOutgoingMessage.preSend === true || !hasMatchingCommittedUserMessage(events, optimisticOutgoingMessage.envelope))
       && !queued.some((envelope) => envelope.timestamp === optimisticOutgoingMessage.envelope.timestamp);
     const baseEvents = shouldRenderOptimistic
       ? [...withQueued, optimisticOutgoingMessage.envelope]
@@ -12968,7 +12969,7 @@ export function AgentChatPane({
   // a stale (null) ref when the backend's real `user_message` envelope arrives
   // in the same microtask as the send IPC resolving — producing a duplicate
   // bubble that only clears on tab unmount.
-  const setOptimisticOutgoingMessageSynced = useCallback((next: { sessionId: string; envelope: AgentChatEventEnvelope } | null) => {
+  const setOptimisticOutgoingMessageSynced = useCallback((next: { sessionId: string; envelope: AgentChatEventEnvelope; preSend?: boolean } | null) => {
     optimisticOutgoingMessageRef.current = next;
     setOptimisticOutgoingMessage(next);
   }, []);
@@ -12981,7 +12982,7 @@ export function AgentChatPane({
 
   useEffect(() => {
     const optimistic = optimisticOutgoingMessageRef.current;
-    if (!optimistic) return;
+    if (!optimistic || optimistic.preSend === true) return;
     const committedEvents = eventsBySession[optimistic.sessionId] ?? [];
     if (!hasMatchingCommittedUserMessage(committedEvents, optimistic.envelope)) return;
     setOptimisticOutgoingMessageSynced(null);
@@ -20148,7 +20149,7 @@ export function AgentChatPane({
       },
     });
     let waitedForThreadCommentSaves = false;
-    let preWaitOptimistic: { sessionId: string; envelope: AgentChatEventEnvelope } | null = null;
+    let preWaitOptimistic: { sessionId: string; envelope: AgentChatEventEnvelope; preSend?: boolean } | null = null;
     const clearPreWaitOptimistic = () => {
       if (!preWaitOptimistic || !threadCommentsSessionAtSend) return;
       const target = preWaitOptimistic;
@@ -20178,6 +20179,7 @@ export function AgentChatPane({
           preWaitOptimistic = {
             sessionId: threadCommentsSessionAtSend,
             envelope: buildOptimisticUserEnvelope(threadCommentsSessionAtSend, preWaitDisplayText, attachments, contextAttachmentsSnapshot),
+            preSend: true,
           };
           sendingByChatRef.current.set(threadCommentsSessionAtSend, preWaitOptimistic);
           if (renderSelectedSessionIdRef.current === threadCommentsSessionAtSend) {
@@ -23473,6 +23475,7 @@ export function AgentChatPane({
       || selectedSessionAwaitingInput
       || chatComputerGone
       || selectedChatCold
+      || selectedDetachedFromTail
       || cloudConversationPending
       || sendingChatIds.has(selectedSessionId)
       || optimisticOutgoingMessage?.sessionId === selectedSessionId
@@ -23495,6 +23498,7 @@ export function AgentChatPane({
     optimisticOutgoingMessage?.sessionId,
     renderedSessionId,
     selectedChatCold,
+    selectedDetachedFromTail,
     selectedEvents,
     selectedSessionAwaitingInput,
     selectedSessionId,

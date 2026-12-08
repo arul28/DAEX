@@ -657,19 +657,27 @@ describe("brainLoopWatchdog", () => {
             cpuMicros += addedCpuMs * 1_000;
             onTick?.();
           },
-          heartbeat: () => onMessage?.({ type: "heartbeat", lastCommand: "account.machine_publish" }),
+          heartbeat: (sentAtMonotonicMs?: number) => onMessage?.({
+            type: "heartbeat",
+            lastCommand: "account.machine_publish",
+            ...(typeof sentAtMonotonicMs === "number" ? { sentAtMonotonicMs } : { sentAtMonotonicMs: nowMs }),
+          }),
+          now: () => nowMs,
           kills,
         };
       };
 
-      // Case 1: sleep arms grace, stall inside grace waits without killing,
-      // fresh heartbeat clears grace so a subsequent self-freeze kills.
+      // Case 1: sleep arms grace, a queued pre-sleep heartbeat does not clear
+      // it, a stall inside grace waits without killing, and a fresh post-wake
+      // heartbeat clears grace so a subsequent self-freeze kills.
       const recovered = runHarness();
-      recovered.heartbeat();
+      const preSleepSentAt = recovered.now();
+      recovered.heartbeat(preSleepSentAt);
       recovered.advance(60_000, 50_000); // VM sleeps 60s (pre-sleep CPU baseline reset)
+      recovered.heartbeat(preSleepSentAt); // stale heartbeat queued before suspend
       for (let i = 0; i < 35; i += 1) recovered.advance(1_000, 1_000); // 35s post-wake stall
       expect(recovered.kills).toEqual([]);
-      recovered.heartbeat(); // main thread recovers -> grace cleared
+      recovered.heartbeat(); // fresh post-wake beat -> grace cleared
       for (let i = 0; i < 31; i += 1) recovered.advance(1_000, 1_000); // real self-freeze
       expect(recovered.kills).toContain("SIGKILL");
 
