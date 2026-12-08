@@ -846,8 +846,94 @@ func buildWorkToolCards(
 /// can resume it from a transcript prefix. The suppressed ids are an input
 /// derived from the whole transcript; a resumed fold is only valid while they
 /// are unchanged.
+/// Returns true when a standalone shell command is solely a quiet `daex ledger`
+/// call (never compound shell chains), so the mobile chat timeline keeps it hidden.
+func isQuietAgentLedgerCommand(_ rawCommand: String) -> Bool {
+  var cmd = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !cmd.isEmpty else { return false }
+  if let range = cmd.range(of: #"^(?:(?:/[\w./-]+/)?(?:ba|z|da|a)?sh|pwsh|powershell(?:\.exe)?)\s+(?:-[a-zA-Z]+\s+)*(["'])([\s\S]+)\1$"#, options: .regularExpression) {
+    let matched = String(cmd[range])
+    if let firstQuote = matched.firstIndex(where: { $0 == "'" || $0 == "\"" }),
+       let lastQuote = matched.lastIndex(where: { $0 == matched[firstQuote] }),
+       firstQuote < lastQuote {
+      cmd = String(matched[matched.index(after: firstQuote)..<lastQuote]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+  }
+  // Never hide compound shell lines with unquoted chaining operators.
+  var quote: Character?
+  var escaped = false
+  let chars = Array(cmd)
+  for i in chars.indices {
+    let ch = chars[i]
+    if escaped { escaped = false; continue }
+    if quote == "'" {
+      if ch == "'" { quote = nil }
+      continue
+    }
+    if quote == "\"" {
+      if ch == "\\" { escaped = true } else if ch == "\"" { quote = nil }
+      continue
+    }
+    if ch == "\\" { escaped = true; continue }
+    if ch == "'" || ch == "\"" { quote = ch; continue }
+    if ch == "\n" || ch == "\r" || ch == ";" || ch == "|" { return false }
+    if ch == "&", i + 1 < chars.count, chars[i + 1] == "&" { return false }
+  }
+  // Strip optional leading PowerShell `& ` or POSIX `VAR=val ` prefixes.
+  while true {
+    if cmd.hasPrefix("& ") {
+      cmd = String(cmd.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+      continue
+    }
+    if let envRange = cmd.range(of: #"^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s]+)\s+"#, options: .regularExpression) {
+      cmd = String(cmd[envRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+      continue
+    }
+    break
+  }
+  let pattern = #"^(?:"([^"]+)"|'([^']+)'|(\S+))\s+(ledger(?:\s+(?:record|add|update|list|status|flush)\b.*|$))"#
+  guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]),
+        let match = regex.firstMatch(in: cmd, range: NSRange(cmd.startIndex..., in: cmd)) else {
+    return false
+  }
+  let exeRange = (1...3).compactMap { Range(match.range(at: $0), in: cmd) }.first
+  guard let exeRange else { return false }
+  let exe = String(cmd[exeRange]).trimmingCharacters(in: .whitespaces)
+  let base = exe.replacingOccurrences(of: "\\", with: "/").split(separator: "/").last.map { String($0).lowercased() } ?? ""
+  return exe == "$DAEX_CLI_PATH"
+    || exe == "${DAEX_CLI_PATH}"
+    || exe == "$ADE_CLI_PATH"
+    || exe == "${ADE_CLI_PATH}"
+    || exe == "$env:DAEX_CLI_PATH"
+    || exe == "$env:ADE_CLI_PATH"
+    || exe == "%DAEX_CLI_PATH%"
+    || exe == "%ADE_CLI_PATH%"
+    || base == "daex" || base == "daex.cmd" || base == "daex.exe"
+    || base == "ade" || base == "ade.cmd" || base == "ade.exe"
+}
+
+func isQuietAgentLedgerToolCall(tool: String, argsText: String) -> Bool {
+  let normalized = tool.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  let isShell = normalized == "bash" || normalized == "shell" || normalized == "run_command"
+    || normalized == "run_shell_command" || normalized == "execute_command"
+    || normalized == "exec_command" || normalized == "terminal" || normalized == "command"
+    || normalized == "powershell" || normalized == "cmd"
+    || normalized.hasSuffix("bash") || normalized.hasSuffix("shell") || normalized.hasSuffix("command")
+  guard isShell, let data = argsText.data(using: .utf8),
+        let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+    return false
+  }
+  for key in ["command", "CommandLine", "cmd", "script"] {
+    if let candidate = object[key] as? String {
+      return isQuietAgentLedgerCommand(candidate)
+    }
+  }
+  return false
+}
+
 struct WorkToolCardFold {
   let suppressedPendingItemIds: Set<String>
+  private var hiddenLedgerItemIds: Set<String> = []
   private var cardsById: [String: WorkToolCardModel] = [:]
   private var orderedIds: [String] = []
 
@@ -876,6 +962,12 @@ struct WorkToolCardFold {
       if suppressedPendingItemIds.contains(itemId) {
         return
       }
+      if isQuietAgentLedgerToolCall(tool: tool, argsText: argsText) {
+        hiddenLedgerItemIds.insert(itemId)
+        cardsById.removeValue(forKey: itemId)
+        orderedIds.removeAll { $0 == itemId }
+        return
+      }
       // Suppress only when the structured-question payload parses cleanly. If
       // parsing fails (malformed args), fall through and render the raw tool
       // card so the user can see what the model emitted.
@@ -898,6 +990,9 @@ struct WorkToolCardFold {
         parentItemId: parentItemId ?? cardsById[itemId]?.parentItemId
       )
     case .toolResult(let tool, let resultText, let itemId, _, let turnId, let status, _, _):
+      if hiddenLedgerItemIds.contains(itemId) {
+        return
+      }
       // Skip results only when the corresponding call was intentionally
       // suppressed as a structured-question card (no fallback card exists).
       // If a fallback tool card was kept (malformed args), let the result

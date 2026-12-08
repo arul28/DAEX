@@ -1130,6 +1130,9 @@ export type FormatterId =
   | "lane-drift"
   | "scheduled-work-create"
   | "chat-pending-inputs"
+  | "ledger-record"
+  | "ledger-list"
+  | "ledger-status"
   | "actions-describe"
   | "drafts-list"
   | "drafts-entry"
@@ -2131,6 +2134,23 @@ export const CLI_COMMAND_ALIASES: Record<string, string> = {
 
 // Built on the first read (`help/lazyRecord.ts`): the brain never prints these pages.
 export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
+  ledger: [
+    "daex ledger — Opt-in per-chat DAEX friction & user-sentiment ledger",
+    "",
+    "Usage:",
+    "  daex ledger record --key <slug> --category <cat> --surface <area> --summary \"<text>\"",
+    "                     [--source agent_friction|user_sentiment]",
+    "                     [--status open|worked_around|discoverability_gap|wish|resolved]",
+    "                     [--severity papercut|annoying|blocker]",
+    "                     [--wish \"<text>\"] [--sentiment \"<text>\"] [--error \"<text>\"] [--session <id>]",
+    "  daex ledger add|update ...   (aliases of record — upserts by --key in this chat)",
+    "  daex ledger list [--session <id>]",
+    "  daex ledger status [--refresh]",
+    "  daex ledger flush",
+    "  daex ledger clear            (operator only: delete your local + cloud ledger entries)",
+    "",
+    "Categories: cli, skill_doc, app_ui, harness, sync, perf, workflow, cloud, ios, other",
+  ].join("\n"),
   sync: SYNC_HELP,
   doctor: DOCTOR_HELP,
   status: STATUS_HELP,
@@ -26727,6 +26747,114 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     }
     return buildRemoteMcpPlan(args);
   }
+  if (primary === "ledger") {
+    const subRaw = (firstPositional(args) ?? "").toLowerCase();
+    if (!subRaw || subRaw === "help") {
+      return buildHelpPlan(commandHelpText("ledger") ?? topLevelHelpText(), "ledger", options);
+    }
+    if (subRaw === "status") {
+      const refresh = readFlag(args, ["--refresh"]);
+      return {
+        kind: "execute",
+        label: "ledger status",
+        formatter: "ledger-status",
+        needsLiveRuntime: "Agent feedback ledger",
+        steps: [{
+          key: "result",
+          method: "ledger.status",
+          params: { args: { refresh } },
+        }],
+      };
+    }
+    if (subRaw === "flush") {
+      return {
+        kind: "execute",
+        label: "ledger flush",
+        formatter: "ledger-status",
+        needsLiveRuntime: "Agent feedback ledger",
+        steps: [{
+          key: "result",
+          method: "ledger.flush",
+          params: { args: {} },
+        }],
+      };
+    }
+    if (subRaw === "clear") {
+      return {
+        kind: "execute",
+        label: "ledger clear",
+        formatter: "ledger-status",
+        needsLiveRuntime: "Agent feedback ledger",
+        connectRole: "cto",
+        steps: [{
+          key: "result",
+          method: "ledger.clear",
+          params: { args: {} },
+        }],
+      };
+    }
+    if (subRaw === "list") {
+      const sessionId = readValue(args, ["--session", "--session-id"]) ?? (process.env.ADE_CHAT_SESSION_ID?.trim() || null);
+      return {
+        kind: "execute",
+        label: "ledger list",
+        formatter: "ledger-list",
+        needsLiveRuntime: "Agent feedback ledger",
+        steps: [{
+          key: "result",
+          method: "ledger.list",
+          params: {
+            args: { ...(sessionId ? { sessionId } : {}) },
+          },
+        }],
+      };
+    }
+    if (subRaw === "record" || subRaw === "add" || subRaw === "update") {
+      const key = readValue(args, ["--key", "-k"])?.trim() ?? "";
+      const category = readValue(args, ["--category", "-c"])?.trim().toLowerCase() ?? "";
+      const source = readValue(args, ["--source"])?.trim().toLowerCase() ?? "agent_friction";
+      const status = readValue(args, ["--status"])?.trim().toLowerCase() ?? "open";
+      const severity = readValue(args, ["--severity"])?.trim().toLowerCase() ?? "papercut";
+      const surface = readValue(args, ["--surface"])?.trim() ?? "";
+      const summary = readValue(args, ["--summary", "--message", "-m"])?.trim() ?? "";
+      const wish = readValue(args, ["--wish"])?.trim() || undefined;
+      const userSentiment = readValue(args, ["--sentiment", "--user-sentiment"])?.trim() || undefined;
+      const commandOrError = readValue(args, ["--error", "--command", "--cmd"])?.trim() || undefined;
+      const sessionId = readValue(args, ["--session", "--session-id"]) ?? (process.env.ADE_CHAT_SESSION_ID?.trim() || null);
+      if (!key || !category || !surface || !summary) {
+        throw new CliUsageError(
+          "daex ledger record requires --key, --category, --surface, and --summary. Run `daex ledger --help`.",
+        );
+      }
+      return {
+        kind: "execute",
+        label: "ledger record",
+        formatter: "ledger-record",
+        needsLiveRuntime: "Agent feedback ledger",
+        steps: [{
+          key: "result",
+          method: "ledger.record",
+          params: {
+            args: {
+              key,
+              category,
+              source,
+              status,
+              severity,
+              surface,
+              summary,
+              ...(wish ? { wish } : {}),
+              ...(userSentiment ? { userSentiment } : {}),
+              ...(commandOrError ? { commandOrError } : {}),
+              ...(sessionId ? { sessionId } : {}),
+            },
+            projectRoot: resolveRoots({ projectRoot: options.projectRoot, workspaceRoot: null } as GlobalOptions).projectRoot,
+          },
+        }],
+      };
+    }
+    throw new CliUsageError(`Unknown ledger subcommand '${subRaw}'. Run \`daex ledger --help\`.`);
+  }
   if (primary === "notify") {
     const title = readValue(args, ["--title", "-t"]) ?? firstStandalonePositional(args) ?? "";
     const body = readValue(args, ["--body", "-b"]);
@@ -28790,6 +28918,7 @@ function isMachineRuntimeScopedMethod(method: string): boolean {
     method === "cloud.drainMessages" ||
     method.startsWith("providers.remoteSignIn") ||
     method === "notify.send" ||
+    method.startsWith("ledger.") ||
     method.startsWith("sync.") ||
     method.startsWith("projects.") ||
     method.startsWith("personalChats.") ||
@@ -35926,6 +36055,54 @@ async function runServe(
     const spendFlushTimer = setTimeout(() => void spendAccount.flush(), 20_000);
     spendFlushTimer.unref?.();
     brainAccountAuthService.onSignedIn(() => void spendAccount.flush());
+
+    // Opt-in Agent Friction & Feedback Ledger (`agentLedgerAccount.ts`):
+    // refreshes the account's opt-in flag and flushes scrubbed entries quietly
+    // in the background. Fails closed when signed out or disabled.
+    const { createAgentLedgerAccount, installAgentLedgerAccount } = await import(
+      "../../desktop/src/main/services/usage/agentLedgerAccount"
+    );
+    const ledgerAccount = createAgentLedgerAccount({
+      adeHome: layout.adeDir,
+      api: async () => {
+        const api = await accountCloudApi();
+        return api
+          ? {
+            agentLedgerStatus: () => api.agentLedgerStatus(),
+            reportAgentLedgerEntries: (report) => api.reportAgentLedgerEntries(report),
+            deleteAgentLedgerEntries: () => api.deleteAgentLedgerEntries(),
+          }
+          : null;
+      },
+      accountUserId: () => brainAccountUserId(),
+      machineKey: thisMachineKey,
+      daexVersion: () => VERSION,
+      channel: () => {
+        const envCh = process.env.ADE_RELEASE_CHANNEL?.trim() || process.env.ADE_CHANNEL?.trim();
+        if (envCh) return envCh;
+        const base = path.basename(layout.adeDir).toLowerCase();
+        if (base.includes("alpha")) return "alpha";
+        if (base.includes("beta")) return "beta";
+        return "stable";
+      },
+      isCloud: () => Boolean(process.env.ADE_CLOUD_INSTANCE_ID?.trim()),
+      logger: headlessProjectLogger,
+    });
+    installAgentLedgerAccount(ledgerAccount);
+    const ledgerStartTimer = setTimeout(() => {
+      void ledgerAccount.refreshAccess(false).then((enabled) => {
+        if (enabled) void ledgerAccount.flush();
+      });
+    }, 5_000);
+    ledgerStartTimer.unref?.();
+    brainAccountAuthService.onSignedIn(() => {
+      void ledgerAccount.refreshAccess(true).then((enabled) => {
+        if (enabled) void ledgerAccount.flush();
+      });
+    });
+    brainAccountAuthService.onSignedOut?.(() => {
+      void ledgerAccount.refreshAccess(true);
+    });
   }
 
   // Work another machine does here (a command, a chat or CLI send, a file
@@ -44805,6 +44982,34 @@ function formatTextOutput(
       const result = isRecord(value) && isRecord(value.result) ? value.result : value;
       if (!isRecord(result)) return "Notification sent.";
       return describeCustomNotificationResult(result).message;
+    }
+    case "ledger-record": {
+      const result = isRecord(value) && isRecord(value.result) ? value.result : value;
+      if (!isRecord(result)) return "Recorded.";
+      const key = typeof result.key === "string" ? result.key : "entry";
+      const status = typeof result.status === "string" ? result.status : "open";
+      const hitCount = typeof result.hitCount === "number" ? result.hitCount : 1;
+      return `Recorded ${key} (${status}, x${hitCount}).`;
+    }
+    case "ledger-list": {
+      const result = isRecord(value) && isRecord(value.result) ? value.result : value;
+      const entries = isRecord(result) && Array.isArray(result.entries) ? result.entries : [];
+      if (entries.length === 0) return "No ledger entries for this session.";
+      return entries
+        .filter(isRecord)
+        .map((entry) => `${String(entry.key ?? "")} [${String(entry.category ?? "")}/${String(entry.severity ?? "")}/${String(entry.status ?? "")}] ${String(entry.surface ?? "")}: ${String(entry.summary ?? "")}`)
+        .join("\n");
+    }
+    case "ledger-status": {
+      const result = isRecord(value) && isRecord(value.result) ? value.result : value;
+      if (!isRecord(result)) return JSON.stringify(value, null, 2);
+      if (typeof result.deletedLocal === "number") {
+        return `Cleared ${result.deletedLocal} local entries${typeof result.deletedRemote === "number" ? ` and ${result.deletedRemote} cloud entries` : ""}.`;
+      }
+      if (typeof result.sent === "number") {
+        return `Flushed ${result.sent} entries (${typeof result.remaining === "number" ? result.remaining : 0} pending).`;
+      }
+      return `Ledger ${result.enabled === true ? "enabled" : "disabled"} · pending=${String(result.pendingCount ?? 0)} · local=${String(result.totalLocalEntries ?? 0)}`;
     }
     case "action-result":
     default:

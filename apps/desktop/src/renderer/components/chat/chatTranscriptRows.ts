@@ -1,4 +1,5 @@
 import { isRestartResumeScheduleId } from "../../../shared/chatAutoResume";
+import { isQuietAgentLedgerCommand, isQuietAgentLedgerToolCall } from "../../../shared/agentLedger";
 import {
   collapseActivityPhaseRows,
   mergeReasoningFragment,
@@ -931,6 +932,11 @@ type CollapseTranscriptContext = {
    * the call and its result do not also render as generic tool rows.
    */
   workflowScriptItemIds: Set<string>;
+  /**
+   * Item ids of quiet `daex ledger` tool calls hidden from the visible
+   * transcript so background ledger writes never clutter the conversation.
+   */
+  hiddenLedgerItemIds: Set<string>;
   /** Durable user-message lifecycle rows keyed by ADE steer id. */
   userMessageRowIndexBySteer: Map<string, number>;
   /** Resolution events that arrived before their durable user-message row. */
@@ -1105,6 +1111,7 @@ export function createCollapseTranscriptContext(
     subagentAnchors: new Map(),
     errorKeysByTurn: new Set(),
     workflowScriptItemIds: new Set(),
+    hiddenLedgerItemIds: new Set(),
     userMessageRowIndexBySteer: new Map(),
     unmatchedUserMessageResolutionsBySteer: new Map(),
     turnDetailsRowIndexByTurn: new Map(),
@@ -1148,6 +1155,7 @@ function cloneCollapseTranscriptContext(context: CollapseTranscriptContext): Col
     subagentAnchors,
     errorKeysByTurn: new Set(context.errorKeysByTurn),
     workflowScriptItemIds: new Set(context.workflowScriptItemIds),
+    hiddenLedgerItemIds: new Set(context.hiddenLedgerItemIds),
     userMessageRowIndexBySteer: new Map(context.userMessageRowIndexBySteer),
     unmatchedUserMessageResolutionsBySteer: new Map(context.unmatchedUserMessageResolutionsBySteer),
     turnDetailsRowIndexByTurn: new Map(context.turnDetailsRowIndexByTurn),
@@ -4352,6 +4360,28 @@ export function appendCollapsedChatTranscriptEvent(
   }
 
   if (event.type === "tool_call" || event.type === "tool_result") {
+    // Quiet `daex ledger` calls stay completely invisible in the chat UI.
+    // Claude may emit an initial `tool_call` with empty args before streaming
+    // the real command; when the command arrives, also remove that placeholder.
+    if (event.type === "tool_call" && isQuietAgentLedgerToolCall(event.tool, event.args)) {
+      if (event.itemId) {
+        context?.hiddenLedgerItemIds.add(event.itemId);
+        const existingIndex = rows.findIndex(
+          (row) => row.event.type === "work_log_entry" && row.event.entry.itemId === event.itemId,
+        );
+        if (existingIndex >= 0) {
+          rows.splice(existingIndex, 1);
+          if (context) {
+            context.workLogRowIndexByCollapseKey.clear();
+            context.rowIndexesComplete = false;
+          }
+        }
+      }
+      return;
+    }
+    if (event.type === "tool_result" && event.itemId && context?.hiddenLedgerItemIds.has(event.itemId)) {
+      return;
+    }
     // A dynamic workflow's script gets its own row (the run's plan), and the
     // call's result is swallowed with it: "Workflow" as a generic tool line
     // says nothing, and the script is the only description of what the run was
@@ -4390,6 +4420,21 @@ export function appendCollapsedChatTranscriptEvent(
   }
 
   if (event.type === "command") {
+    if (isQuietAgentLedgerCommand(event.command)) {
+      if (event.itemId) {
+        const existingIndex = rows.findIndex(
+          (row) => row.event.type === "work_log_entry" && row.event.entry.itemId === event.itemId,
+        );
+        if (existingIndex >= 0) {
+          rows.splice(existingIndex, 1);
+          if (context) {
+            context.workLogRowIndexByCollapseKey.clear();
+            context.rowIndexesComplete = false;
+          }
+        }
+      }
+      return;
+    }
     appendWorkLogRow(rows, envelope, rowKey, buildCommandWorkLogEvent(event, envelope.timestamp), context);
     return;
   }

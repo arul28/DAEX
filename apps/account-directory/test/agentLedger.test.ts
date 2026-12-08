@@ -1,0 +1,284 @@
+import { describe, expect, it } from "vitest";
+import {
+  cleanupAgentLedger,
+  deleteAgentLedgerAccount,
+  handleAccountLedgerRequest,
+  handleOwnerLedger,
+  isAccountLedgerRequest,
+  type AccountLedgerEnv,
+} from "../src/agentLedger/routes";
+import { AGENT_LEDGER_MAX_ENTRIES_PER_SESSION, AGENT_LEDGER_RETENTION_DAYS } from "../../desktop/src/shared/agentLedger";
+import type { CloudEnv } from "../src/cloud/store";
+import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
+import { sqliteD1 } from "./sqliteD1";
+
+const ORIGIN = "https://account.ade-app.dev";
+const NOW = Date.UTC(2026, 11, 8, 12, 0, 0);
+
+function makeLedgerEnv() {
+  const sqlite = sqliteD1();
+  const env = {
+    DB: sqlite.DB,
+    CLERK_JWKS_URL: jwksEndpoint(),
+    CLERK_ISSUER: ISSUER,
+    CLERK_OAUTH_CLIENT_ID: OAUTH_CLIENT_ID,
+  } as unknown as AccountLedgerEnv & CloudEnv;
+  return { sqlite, env };
+}
+
+async function authedRequest(
+  path: string,
+  userId: string,
+  init: { method?: string; body?: unknown; origin?: string } = {},
+): Promise<Request> {
+  const token = await mintToken({ sub: userId });
+  const headers: Record<string, string> = { authorization: `Bearer ${token}` };
+  if (init.body !== undefined) headers["content-type"] = "application/json";
+  if (init.origin) headers.origin = init.origin;
+  return new Request(`${ORIGIN}${path}`, {
+    method: init.method ?? "GET",
+    headers,
+    ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+  });
+}
+
+describe("agent feedback ledger Worker routes", () => {
+  it("matches only the account ledger paths and rejects browser origins", async () => {
+    expect(isAccountLedgerRequest(new URL(`${ORIGIN}/account/ledger/status`))).toBe(true);
+    expect(isAccountLedgerRequest(new URL(`${ORIGIN}/account/ledger/entries`))).toBe(true);
+    expect(isAccountLedgerRequest(new URL(`${ORIGIN}/account/spend`))).toBe(false);
+
+    const { env } = makeLedgerEnv();
+    const res = await handleAccountLedgerRequest(
+      await authedRequest("/account/ledger/status", "user_alpha", { origin: "https://evil.example" }),
+      env,
+      NOW,
+    );
+    expect(res.status).toBe(403);
+  });
+
+  it("defaults to disabled, gates writes until owner enables account, upserts, and pulls with filters + pagination", async () => {
+    const { env } = makeLedgerEnv();
+    const userA = "user_alpha123";
+    const userB = "user_beta456";
+
+    // Default OFF
+    const statusOff = await handleAccountLedgerRequest(
+      await authedRequest("/account/ledger/status", userA),
+      env,
+      NOW,
+    );
+    expect(statusOff.status).toBe(200);
+    expect(await statusOff.json()).toEqual({ ok: true, enabled: false, updatedAt: null });
+
+    const refused = await handleAccountLedgerRequest(
+      await authedRequest("/account/ledger/entries", userA, {
+        method: "POST",
+        body: {
+          machineKey: "mac-1",
+          entries: [{
+            sessionId: "sess-1",
+            key: "prs-flag",
+            category: "cli",
+            source: "agent_friction",
+            status: "open",
+            severity: "annoying",
+            surface: "daex prs create",
+            summary: "Unknown --body-file flag",
+          }],
+        },
+      }),
+      env,
+      NOW,
+    );
+    expect(refused.status).toBe(403);
+
+    // Owner enables userA and userB
+    const enableA = await handleOwnerLedger(env, { action: "set_account", userId: userA, enabled: true, note: "dogfood" }, NOW);
+    expect(enableA.status).toBe(200);
+    const enableB = await handleOwnerLedger(env, { action: "set_account", userId: userB, enabled: true }, NOW);
+    expect(enableB.status).toBe(200);
+
+    const statusOn = await handleAccountLedgerRequest(
+      await authedRequest("/account/ledger/status", userA),
+      env,
+      NOW,
+    );
+    expect(await statusOn.json()).toEqual({ ok: true, enabled: true, updatedAt: NOW });
+
+    // Initial write + upsert update on same (sessionId, key)
+    const firstWrite = await handleAccountLedgerRequest(
+      await authedRequest("/account/ledger/entries", userA, {
+        method: "POST",
+        body: {
+          machineKey: "mac-1",
+          entries: [{
+            sessionId: "sess-1",
+            key: "prs-flag",
+            category: "cli",
+            source: "agent_friction",
+            status: "open",
+            severity: "annoying",
+            surface: "daex prs create",
+            summary: "Tried --body-file and hit usage error",
+            wish: "Accept --body-file or document --body-file alternative",
+            hitCount: 1,
+            provider: "codex",
+            os: "darwin",
+            daexVersion: "1.2.3",
+            firstSeenAt: NOW - 60_000,
+            updatedAt: NOW - 60_000,
+          }],
+        },
+      }),
+      env,
+      NOW,
+    );
+    expect(firstWrite.status).toBe(200);
+    expect((await firstWrite.json() as { accepted: number }).accepted).toBe(1);
+
+    // Update same key later in chat -> discoverability_gap, hitCount=2, preserves firstSeenAt
+    const secondWrite = await handleAccountLedgerRequest(
+      await authedRequest("/account/ledger/entries", userA, {
+        method: "POST",
+        body: {
+          machineKey: "mac-1",
+          entries: [{
+            sessionId: "sess-1",
+            key: "prs-flag",
+            category: "cli",
+            source: "agent_friction",
+            status: "discoverability_gap",
+            severity: "papercut",
+            surface: "daex prs create",
+            summary: "Found stdin flag in help text after retrying",
+            hitCount: 2,
+            provider: "codex",
+            os: "darwin",
+            daexVersion: "1.2.3",
+            firstSeenAt: NOW,
+            updatedAt: NOW,
+          }],
+        },
+      }),
+      env,
+      NOW,
+    );
+    expect(secondWrite.status).toBe(200);
+
+    // Second user writes an app_ui user_sentiment entry
+    const userBWrite = await handleAccountLedgerRequest(
+      await authedRequest("/account/ledger/entries", userB, {
+        method: "POST",
+        body: {
+          machineKey: "win-1",
+          entries: [{
+            sessionId: "sess-2",
+            key: "sidebar-flicker",
+            category: "app_ui",
+            source: "user_sentiment",
+            status: "open",
+            severity: "annoying",
+            surface: "Work sidebar",
+            summary: "User noted the sidebar flickers when switching lanes",
+            userSentiment: "Frustrated by repeated visual flicker",
+            provider: "claude",
+            os: "win32",
+            updatedAt: NOW - 10_000,
+          }],
+        },
+      }),
+      env,
+      NOW,
+    );
+    expect(userBWrite.status).toBe(200);
+
+    // Owner pull with pagination (limit=1)
+    const page1 = await (await handleOwnerLedger(env, { action: "pull", days: 7, limit: 1 }, NOW)).json() as {
+      entries: Array<{ userId: string; key: string; status: string; hitCount: number; firstSeenAt: number }>;
+      nextCursor: string | null;
+    };
+    expect(page1.entries).toHaveLength(1);
+    expect(page1.entries[0]?.userId).toBe(userA);
+    expect(page1.entries[0]?.status).toBe("discoverability_gap");
+    expect(page1.entries[0]?.hitCount).toBe(2);
+    expect(page1.entries[0]?.firstSeenAt).toBe(NOW - 60_000);
+    expect(page1.nextCursor).toBeTruthy();
+
+    const page2 = await (await handleOwnerLedger(env, { action: "pull", days: 7, limit: 1, cursor: page1.nextCursor }, NOW)).json() as {
+      entries: Array<{ userId: string; key: string }>;
+      nextCursor: string | null;
+    };
+    expect(page2.entries).toHaveLength(1);
+    expect(page2.entries[0]?.userId).toBe(userB);
+    expect(page2.nextCursor).toBeNull();
+
+    // Category + OS filter
+    const filtered = await (await handleOwnerLedger(env, { action: "pull", category: "app_ui", os: "win32" }, NOW)).json() as {
+      entries: Array<{ key: string }>;
+    };
+    expect(filtered.entries.map((e) => e.key)).toEqual(["sidebar-flicker"]);
+  });
+
+  it("enforces per-session cap, self-service delete, account erasure, and 90-day retention cleanup", async () => {
+    const { sqlite, env } = makeLedgerEnv();
+    const userId = "user_cap789";
+    await handleOwnerLedger(env, { action: "set_account", userId, enabled: true }, NOW);
+
+    const overflowBatch = Array.from({ length: AGENT_LEDGER_MAX_ENTRIES_PER_SESSION + 3 }, (_, i) => ({
+      sessionId: "sess-cap",
+      key: `item-${i}`,
+      category: "cli" as const,
+      source: "agent_friction" as const,
+      status: "open" as const,
+      severity: "papercut" as const,
+      surface: "daex",
+      summary: `Friction ${i}`,
+    }));
+    const res = await handleAccountLedgerRequest(
+      await authedRequest("/account/ledger/entries", userId, {
+        method: "POST",
+        body: { entries: overflowBatch },
+      }),
+      env,
+      NOW,
+    );
+    const body = await res.json() as { accepted: number; ignored: number };
+    expect(body.accepted).toBe(AGENT_LEDGER_MAX_ENTRIES_PER_SESSION);
+    expect(body.ignored).toBe(3);
+
+    // Self-service delete wipes entries but preserves access row
+    const delRes = await handleAccountLedgerRequest(
+      await authedRequest("/account/ledger/entries", userId, { method: "DELETE" }),
+      env,
+      NOW,
+    );
+    expect((await delRes.json() as { deleted: number }).deleted).toBe(AGENT_LEDGER_MAX_ENTRIES_PER_SESSION);
+    expect(sqlite.rows("select * from account_ledger_access where user_id = ?", userId)).toHaveLength(1);
+
+    // Retention cleanup deletes entries past 90 days and keeps fresh entries
+    const oldTs = NOW - (AGENT_LEDGER_RETENTION_DAYS + 2) * 24 * 60 * 60_000;
+    await handleAccountLedgerRequest(
+      await authedRequest("/account/ledger/entries", userId, {
+        method: "POST",
+        body: {
+          entries: [
+            { sessionId: "s-old", key: "old", category: "cli", source: "agent_friction", status: "open", severity: "papercut", surface: "daex", summary: "old", updatedAt: oldTs, firstSeenAt: oldTs },
+            { sessionId: "s-new", key: "new", category: "cli", source: "agent_friction", status: "open", severity: "papercut", surface: "daex", summary: "new", updatedAt: NOW, firstSeenAt: NOW },
+          ],
+        },
+      }),
+      env,
+      NOW,
+    );
+    await cleanupAgentLedger(env, NOW);
+    const remaining = sqlite.rows("select entry_key from agent_feedback_ledger where user_id = ?", userId);
+    expect(remaining.map((r) => r.entry_key)).toEqual(["new"]);
+
+    // Full account erasure removes entries, day counters, and access row
+    await deleteAgentLedgerAccount(env.DB, userId);
+    expect(sqlite.rows("select * from agent_feedback_ledger where user_id = ?", userId)).toHaveLength(0);
+    expect(sqlite.rows("select * from agent_feedback_ledger_days where user_id = ?", userId)).toHaveLength(0);
+    expect(sqlite.rows("select * from account_ledger_access where user_id = ?", userId)).toHaveLength(0);
+  });
+});

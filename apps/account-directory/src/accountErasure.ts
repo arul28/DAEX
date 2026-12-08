@@ -1,5 +1,6 @@
 import { closeLaneSharesForAccount } from "./laneShares/routes";
 import { deleteAccountProjects } from "./accountProjects/store";
+import { deleteAgentLedgerAccount } from "./agentLedger/routes";
 import { deleteGithubAppAccount, type GithubAppEnv } from "./githubApp/grants";
 import { deleteComposioAccount } from "./composio/store";
 import { deleteCloudAccount } from "./cloud/accountDeletion";
@@ -72,6 +73,8 @@ const ERASURE_STEPS: readonly ErasureStep[] = [
   { error: "welcome_email_delete_failed", event: "welcome_email.account_delete_failed", area: "signup", namesUser: false, run: (env, userId) => deleteWelcomeEmailRows(env.DB, userId) },
   // The project list, folder paths included.
   { error: "account_project_delete_failed", event: "account_project.account_delete_failed", area: "account_projects", namesUser: true, run: (env, userId) => deleteAccountProjects(env.DB, userId) },
+  // Opt-in Agent Friction & Feedback Ledger entries and access row.
+  { error: "agent_ledger_delete_failed", event: "agent_ledger.account_delete_failed", area: "agent_ledger", namesUser: true, run: (env, userId) => deleteAgentLedgerAccount(env.DB, userId) },
   // The GitHub App grant: its token is deleted at GitHub where the secrets allow (best effort), then the rows go.
   { error: "github_app_delete_failed", event: "github_app.account_delete_failed", area: "github_app", namesUser: true, run: (env, userId) => deleteGithubAppAccount(env as GithubAppEnv, userId) },
   // Composio connected accounts: revoke upstream at Composio (best effort) and purge D1 rows.

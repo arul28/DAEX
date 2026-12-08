@@ -1,0 +1,663 @@
+import {
+  AGENT_LEDGER_COMMAND_MAX,
+  AGENT_LEDGER_KEY_PATTERN,
+  AGENT_LEDGER_MACHINE_KEY_MAX,
+  AGENT_LEDGER_MAX_BATCH,
+  AGENT_LEDGER_MAX_ENTRIES_PER_SESSION,
+  AGENT_LEDGER_MAX_WRITES_PER_DAY,
+  AGENT_LEDGER_META_MAX,
+  AGENT_LEDGER_NOTE_MAX,
+  AGENT_LEDGER_PULL_MAX_LIMIT,
+  AGENT_LEDGER_RETENTION_DAYS,
+  AGENT_LEDGER_SENTIMENT_MAX,
+  AGENT_LEDGER_SESSION_ID_MAX,
+  AGENT_LEDGER_SUMMARY_MAX,
+  AGENT_LEDGER_SURFACE_MAX,
+  AGENT_LEDGER_WISH_MAX,
+  isAgentLedgerCategory,
+  isAgentLedgerSeverity,
+  isAgentLedgerSource,
+  isAgentLedgerStatus,
+  normalizeAgentLedgerKey,
+  type AgentLedgerCategory,
+  type AgentLedgerOwnerAccountRecord,
+  type AgentLedgerSeverity,
+  type AgentLedgerSource,
+  type AgentLedgerStatus,
+  type AgentLedgerStoredEntry,
+} from "../../../desktop/src/shared/agentLedger";
+import { authenticate, type CallerTokenEnv } from "../callerToken";
+import { CLOUD_PATHS } from "../cloud/contract";
+import { UNREADABLE_REQUEST_MESSAGE, badRequest, clippedText, fail, json, readJson, shortString, tooManyRequests } from "../cloud/http";
+import { clerkUserIdsFor } from "../cloud/phoneBeta";
+import { logCloud, takeRequest, type CloudEnv } from "../cloud/store";
+
+/**
+ * Opt-in account-linked Agent Friction & Feedback Ledger.
+ *
+ * Account routes (Clerk bearer, brains only — no CORS):
+ * - `GET /account/ledger/status`   -> `{ ok: true, enabled, updatedAt }`
+ * - `POST /account/ledger/entries` -> batch upsert scrubbed session ledger entries
+ *                                     (403 `ledger_disabled` when account is not opted in)
+ * - `DELETE /account/ledger/entries` -> delete caller's ledger data (GDPR/CCPA self-service)
+ *
+ * Owner route (`POST /cloud/owner/ledger`, `CLOUD_OWNER_TOKEN` checked by `safety.ts`):
+ * - `{ action: "set_account", email | userId, enabled?: boolean, note? }`
+ * - `{ action: "list_accounts" }`
+ * - `{ action: "pull", days?, since?, category?, status?, source?, severity?, provider?, os?, userId?, limit?, cursor? }`
+ * - `{ action: "delete_account", userId }`
+ */
+
+export type AccountLedgerEnv = CallerTokenEnv & {
+  DB: D1Database;
+};
+
+export const OWNER_LEDGER_PATH = "/cloud/owner/ledger";
+
+const STATUS_PATH = CLOUD_PATHS.accountLedgerStatus;
+const ENTRIES_PATH = CLOUD_PATHS.accountLedgerEntries;
+const DAY_MS = 24 * 60 * 60_000;
+const RETENTION_MS = AGENT_LEDGER_RETENTION_DAYS * DAY_MS;
+const DAY_COUNTER_RETENTION_DAYS = 8;
+const CLEANUP_BATCH_LIMIT = 500;
+const SESSION_ID_PATTERN = /^[A-Za-z0-9._:-]{1,160}$/;
+const MACHINE_KEY_PATTERN = /^[A-Za-z0-9._:-]{1,160}$/;
+const CLERK_USER_ID_PATTERN = /^user_[A-Za-z0-9]+$/;
+
+export function isAccountLedgerRequest(url: URL): boolean {
+  const path = url.pathname.replace(/\/+$/, "");
+  return path === STATUS_PATH || path === ENTRIES_PATH;
+}
+
+function utcDay(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+type ParsedEntry = {
+  sessionId: string;
+  key: string;
+  category: AgentLedgerCategory;
+  source: AgentLedgerSource;
+  status: AgentLedgerStatus;
+  severity: AgentLedgerSeverity;
+  surface: string;
+  summary: string;
+  wish: string | null;
+  userSentiment: string | null;
+  commandOrError: string | null;
+  hitCount: number;
+  daexVersion: string | null;
+  channel: string | null;
+  os: string | null;
+  arch: string | null;
+  provider: string | null;
+  model: string | null;
+  chatMode: string | null;
+  isCloud: boolean;
+  isRemote: boolean;
+  firstSeenAt: number;
+  updatedAt: number;
+};
+
+function parseEntry(value: unknown, now: number): ParsedEntry | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const sessionId = typeof raw.sessionId === "string" ? raw.sessionId.trim() : "";
+  if (!sessionId || sessionId.length > AGENT_LEDGER_SESSION_ID_MAX || !SESSION_ID_PATTERN.test(sessionId)) return null;
+  const keyRaw = typeof raw.key === "string" ? normalizeAgentLedgerKey(raw.key) : "";
+  if (!keyRaw || !AGENT_LEDGER_KEY_PATTERN.test(keyRaw)) return null;
+  if (!isAgentLedgerCategory(raw.category)) return null;
+  if (!isAgentLedgerSource(raw.source)) return null;
+  if (!isAgentLedgerStatus(raw.status)) return null;
+  if (!isAgentLedgerSeverity(raw.severity)) return null;
+  const surface = clippedText(raw.surface, AGENT_LEDGER_SURFACE_MAX);
+  const summary = clippedText(raw.summary, AGENT_LEDGER_SUMMARY_MAX);
+  if (!surface || !summary) return null;
+
+  const wish = clippedText(raw.wish, AGENT_LEDGER_WISH_MAX);
+  const userSentiment = clippedText(raw.userSentiment, AGENT_LEDGER_SENTIMENT_MAX);
+  const commandOrError = clippedText(raw.commandOrError, AGENT_LEDGER_COMMAND_MAX);
+  const hitCountRaw = typeof raw.hitCount === "number" && Number.isFinite(raw.hitCount) ? Math.floor(raw.hitCount) : 1;
+  const hitCount = Math.max(1, Math.min(hitCountRaw, 1_000));
+
+  const updatedRaw = typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0
+    ? Math.floor(raw.updatedAt)
+    : now;
+  const updatedAt = Math.min(updatedRaw, now);
+  const firstRaw = typeof raw.firstSeenAt === "number" && Number.isFinite(raw.firstSeenAt) && raw.firstSeenAt > 0
+    ? Math.floor(raw.firstSeenAt)
+    : updatedAt;
+  const firstSeenAt = Math.min(firstRaw, updatedAt);
+
+  return {
+    sessionId,
+    key: keyRaw,
+    category: raw.category,
+    source: raw.source,
+    status: raw.status,
+    severity: raw.severity,
+    surface,
+    summary,
+    wish,
+    userSentiment,
+    commandOrError,
+    hitCount,
+    daexVersion: shortString(raw.daexVersion, AGENT_LEDGER_META_MAX),
+    channel: shortString(raw.channel, AGENT_LEDGER_META_MAX),
+    os: shortString(raw.os, AGENT_LEDGER_META_MAX),
+    arch: shortString(raw.arch, AGENT_LEDGER_META_MAX),
+    provider: shortString(raw.provider, AGENT_LEDGER_META_MAX),
+    model: shortString(raw.model, AGENT_LEDGER_META_MAX),
+    chatMode: shortString(raw.chatMode, AGENT_LEDGER_META_MAX),
+    isCloud: raw.isCloud === true,
+    isRemote: raw.isRemote === true,
+    firstSeenAt,
+    updatedAt,
+  };
+}
+
+type StoredRow = {
+  user_id: string;
+  session_id: string;
+  entry_key: string;
+  machine_key: string | null;
+  category: string;
+  source: string;
+  status: string;
+  severity: string;
+  surface: string;
+  summary: string;
+  wish: string | null;
+  user_sentiment: string | null;
+  command_or_error: string | null;
+  hit_count: number;
+  daex_version: string | null;
+  channel: string | null;
+  os: string | null;
+  arch: string | null;
+  provider: string | null;
+  model: string | null;
+  chat_mode: string | null;
+  is_cloud: number;
+  is_remote: number;
+  first_seen_at: number;
+  updated_at: number;
+};
+
+function rowToStoredEntry(row: StoredRow): AgentLedgerStoredEntry {
+  return {
+    userId: row.user_id,
+    sessionId: row.session_id,
+    key: row.entry_key,
+    machineKey: row.machine_key,
+    category: isAgentLedgerCategory(row.category) ? row.category : "other",
+    source: isAgentLedgerSource(row.source) ? row.source : "agent_friction",
+    status: isAgentLedgerStatus(row.status) ? row.status : "open",
+    severity: isAgentLedgerSeverity(row.severity) ? row.severity : "papercut",
+    surface: row.surface,
+    summary: row.summary,
+    wish: row.wish,
+    userSentiment: row.user_sentiment,
+    commandOrError: row.command_or_error,
+    hitCount: row.hit_count,
+    daexVersion: row.daex_version,
+    channel: row.channel,
+    os: row.os,
+    arch: row.arch,
+    provider: row.provider,
+    model: row.model,
+    chatMode: row.chat_mode,
+    isCloud: Boolean(row.is_cloud),
+    isRemote: Boolean(row.is_remote),
+    firstSeenAt: row.first_seen_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+async function readAccountLedgerAccess(db: D1Database, userId: string): Promise<{ enabled: boolean; updatedAt: number | null; note: string | null }> {
+  const row = await db.prepare("select enabled, note, updated_at from account_ledger_access where user_id = ?")
+    .bind(userId)
+    .first<{ enabled: number; note: string | null; updated_at: number }>();
+  if (!row) return { enabled: false, updatedAt: null, note: null };
+  return { enabled: row.enabled === 1, updatedAt: row.updated_at, note: row.note };
+}
+
+async function claimDailyWrites(db: D1Database, userId: string, day: string, wanted: number): Promise<{ claimed: number; remaining: number }> {
+  if (wanted <= 0) {
+    const existing = await db.prepare("select count from agent_feedback_ledger_days where user_id = ? and day = ?")
+      .bind(userId, day).first<{ count: number }>();
+    return { claimed: 0, remaining: Math.max(0, AGENT_LEDGER_MAX_WRITES_PER_DAY - (existing?.count ?? 0)) };
+  }
+  const tryClaim = async (count: number): Promise<boolean> => {
+    const result = await db.prepare(`
+      insert into agent_feedback_ledger_days (user_id, day, count) values (?, ?, ?)
+      on conflict (user_id, day) do update set count = agent_feedback_ledger_days.count + excluded.count
+        where agent_feedback_ledger_days.count + excluded.count <= ?
+    `).bind(userId, day, count, AGENT_LEDGER_MAX_WRITES_PER_DAY).run();
+    return (result.meta?.changes ?? 0) === 1;
+  };
+
+  if (wanted <= AGENT_LEDGER_MAX_WRITES_PER_DAY && await tryClaim(wanted)) {
+    const after = await db.prepare("select count from agent_feedback_ledger_days where user_id = ? and day = ?")
+      .bind(userId, day).first<{ count: number }>();
+    return { claimed: wanted, remaining: Math.max(0, AGENT_LEDGER_MAX_WRITES_PER_DAY - (after?.count ?? wanted)) };
+  }
+  const row = await db.prepare("select count from agent_feedback_ledger_days where user_id = ? and day = ?")
+    .bind(userId, day).first<{ count: number }>();
+  const current = row?.count ?? 0;
+  const left = Math.max(0, Math.min(wanted, AGENT_LEDGER_MAX_WRITES_PER_DAY - current));
+  if (left <= 0) return { claimed: 0, remaining: 0 };
+  if (await tryClaim(left)) {
+    return { claimed: left, remaining: Math.max(0, AGENT_LEDGER_MAX_WRITES_PER_DAY - (current + left)) };
+  }
+  return { claimed: 0, remaining: 0 };
+}
+
+async function refundDailyWrites(db: D1Database, userId: string, day: string, count: number): Promise<void> {
+  if (count <= 0) return;
+  await db.prepare(`
+    update agent_feedback_ledger_days
+    set count = max(0, count - ?)
+    where user_id = ? and day = ?
+  `).bind(count, userId, day).run();
+}
+
+export async function handleAccountLedgerRequest(
+  request: Request,
+  env: AccountLedgerEnv,
+  now = Date.now(),
+): Promise<Response> {
+  // Brains only — reject browser CORS origins cleanly.
+  if (request.headers.get("origin")) {
+    return fail("forbidden", "This route is only reachable from a DAEX runtime.", 403);
+  }
+  const path = new URL(request.url).pathname.replace(/\/+$/, "");
+
+  const auth = await authenticate(request, env);
+  if (!auth.ok) {
+    return auth.reason === "authentication unavailable"
+      ? fail("unavailable", "DAEX can't check your sign-in right now. Try again soon.", 503)
+      : fail("unauthorized", "Sign in to DAEX to use the agent feedback ledger.", 401);
+  }
+  const userId = auth.userId;
+
+  if (path === STATUS_PATH) {
+    if (request.method !== "GET") return fail("method_not_allowed", "Use GET for ledger status.", 405);
+    const access = await readAccountLedgerAccess(env.DB, userId);
+    return json({ ok: true, enabled: access.enabled, updatedAt: access.updatedAt });
+  }
+
+  if (path === ENTRIES_PATH) {
+    if (request.method === "DELETE") {
+      const deleted = await deleteAgentLedgerEntriesOnly(env.DB, userId);
+      logCloud("agent_ledger.user_deleted_entries", { userId, deleted });
+      return json({ ok: true, deleted });
+    }
+    if (request.method !== "POST") return fail("method_not_allowed", "Use POST or DELETE for ledger entries.", 405);
+
+    const access = await readAccountLedgerAccess(env.DB, userId);
+    if (!access.enabled) {
+      return fail("ledger_disabled", "Agent feedback ledger is not enabled for this account.", 403);
+    }
+
+    const allowed = await takeRequest(env, userId, "agent_ledger_write", now);
+    if (!allowed) return tooManyRequests();
+
+    const body = await readJson(request);
+    if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
+    if (!Array.isArray(body.entries)) return badRequest("entries must be an array.");
+    if (body.entries.length === 0) {
+      const day = utcDay(now);
+      const { remaining } = await claimDailyWrites(env.DB, userId, day, 0);
+      return json({ ok: true, accepted: 0, ignored: 0, rejected: 0, remainingToday: remaining });
+    }
+    if (body.entries.length > AGENT_LEDGER_MAX_BATCH) {
+      return badRequest(`At most ${AGENT_LEDGER_MAX_BATCH} ledger entries per request.`);
+    }
+
+    const machineKeyRaw = typeof body.machineKey === "string" ? body.machineKey.trim() : "";
+    const machineKey = machineKeyRaw && machineKeyRaw.length <= AGENT_LEDGER_MACHINE_KEY_MAX && MACHINE_KEY_PATTERN.test(machineKeyRaw)
+      ? machineKeyRaw
+      : null;
+
+    // Deduplicate within the same batch by (sessionId, key), keeping the last occurrence.
+    const deduped = new Map<string, ParsedEntry>();
+    let rejected = 0;
+    for (const item of body.entries) {
+      const parsed = parseEntry(item, now);
+      if (!parsed) {
+        rejected += 1;
+        continue;
+      }
+      deduped.set(`${parsed.sessionId}\0${parsed.key}`, parsed);
+    }
+
+    const validEntries = [...deduped.values()];
+    const day = utcDay(now);
+    const { claimed, remaining } = await claimDailyWrites(env.DB, userId, day, validEntries.length);
+    if (claimed <= 0 && validEntries.length > 0) {
+      return json({ ok: true, accepted: 0, ignored: validEntries.length, rejected, remainingToday: 0 });
+    }
+
+    const toProcess = validEntries.slice(0, claimed);
+    const ignoredByQuota = validEntries.length - toProcess.length;
+
+    // Enforce per-session distinct-key cap cleanly while still allowing updates to existing keys.
+    const sessionIds = [...new Set(toProcess.map((e) => e.sessionId))];
+    const existingKeysBySession = new Map<string, Set<string>>();
+    for (const sid of sessionIds) {
+      const rows = await env.DB.prepare(
+        "select entry_key from agent_feedback_ledger where user_id = ? and session_id = ?",
+      ).bind(userId, sid).all<{ entry_key: string }>();
+      existingKeysBySession.set(sid, new Set((rows.results ?? []).map((r) => r.entry_key)));
+    }
+
+    const statements: D1PreparedStatement[] = [];
+    let ignoredBySessionCap = 0;
+    for (const entry of toProcess) {
+      const known = existingKeysBySession.get(entry.sessionId) ?? new Set<string>();
+      if (!known.has(entry.key) && known.size >= AGENT_LEDGER_MAX_ENTRIES_PER_SESSION) {
+        ignoredBySessionCap += 1;
+        continue;
+      }
+      known.add(entry.key);
+      existingKeysBySession.set(entry.sessionId, known);
+      statements.push(
+        env.DB.prepare(`
+          insert into agent_feedback_ledger (
+            user_id, session_id, entry_key, machine_key,
+            category, source, status, severity,
+            surface, summary, wish, user_sentiment, command_or_error,
+            hit_count, daex_version, channel, os, arch,
+            provider, model, chat_mode, is_cloud, is_remote,
+            first_seen_at, updated_at
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          on conflict (user_id, session_id, entry_key) do update set
+            machine_key = coalesce(excluded.machine_key, agent_feedback_ledger.machine_key),
+            category = excluded.category,
+            source = excluded.source,
+            status = excluded.status,
+            severity = excluded.severity,
+            surface = excluded.surface,
+            summary = excluded.summary,
+            wish = coalesce(excluded.wish, agent_feedback_ledger.wish),
+            user_sentiment = coalesce(excluded.user_sentiment, agent_feedback_ledger.user_sentiment),
+            command_or_error = coalesce(excluded.command_or_error, agent_feedback_ledger.command_or_error),
+            hit_count = max(agent_feedback_ledger.hit_count, excluded.hit_count),
+            daex_version = coalesce(excluded.daex_version, agent_feedback_ledger.daex_version),
+            channel = coalesce(excluded.channel, agent_feedback_ledger.channel),
+            os = coalesce(excluded.os, agent_feedback_ledger.os),
+            arch = coalesce(excluded.arch, agent_feedback_ledger.arch),
+            provider = coalesce(excluded.provider, agent_feedback_ledger.provider),
+            model = coalesce(excluded.model, agent_feedback_ledger.model),
+            chat_mode = coalesce(excluded.chat_mode, agent_feedback_ledger.chat_mode),
+            is_cloud = excluded.is_cloud,
+            is_remote = excluded.is_remote,
+            first_seen_at = min(agent_feedback_ledger.first_seen_at, excluded.first_seen_at),
+            updated_at = max(agent_feedback_ledger.updated_at, excluded.updated_at)
+        `).bind(
+          userId,
+          entry.sessionId,
+          entry.key,
+          machineKey,
+          entry.category,
+          entry.source,
+          entry.status,
+          entry.severity,
+          entry.surface,
+          entry.summary,
+          entry.wish,
+          entry.userSentiment,
+          entry.commandOrError,
+          entry.hitCount,
+          entry.daexVersion,
+          entry.channel,
+          entry.os,
+          entry.arch,
+          entry.provider,
+          entry.model,
+          entry.chatMode,
+          entry.isCloud ? 1 : 0,
+          entry.isRemote ? 1 : 0,
+          entry.firstSeenAt,
+          entry.updatedAt,
+        ),
+      );
+    }
+
+    if (statements.length > 0) {
+      await env.DB.batch(statements);
+    }
+    if (ignoredBySessionCap > 0) {
+      await refundDailyWrites(env.DB, userId, day, ignoredBySessionCap);
+    }
+
+    return json({
+      ok: true,
+      accepted: statements.length,
+      ignored: ignoredByQuota + ignoredBySessionCap,
+      rejected,
+      remainingToday: remaining + ignoredBySessionCap,
+    });
+  }
+
+  return fail("not_found", "Unknown ledger route.", 404);
+}
+
+/* ---- Owner routes (dispatched via `safety.ts` under `CLOUD_OWNER_TOKEN`) ---- */
+
+function parsePullCursor(raw: unknown): { updatedAt: number; userId: string; sessionId: string; key: string } | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const parts = raw.split("\t");
+  if (parts.length !== 4) return null;
+  const updatedAt = Number(parts[0]);
+  if (!Number.isSafeInteger(updatedAt) || updatedAt <= 0) return null;
+  const [userId, sessionId, key] = [parts[1]!, parts[2]!, parts[3]!];
+  if (!userId || !sessionId || !key) return null;
+  return { updatedAt, userId, sessionId, key };
+}
+
+function encodePullCursor(entry: AgentLedgerStoredEntry): string {
+  return `${entry.updatedAt}\t${entry.userId}\t${entry.sessionId}\t${entry.key}`;
+}
+
+export async function handleOwnerLedger(
+  env: CloudEnv,
+  body: Record<string, unknown>,
+  now: number,
+): Promise<Response> {
+  const action = typeof body.action === "string" ? body.action.trim() : "";
+
+  if (action === "list_accounts") {
+    const rows = await env.DB.prepare(
+      "select user_id, enabled, note, updated_at from account_ledger_access order by updated_at desc limit 500",
+    ).all<{ user_id: string; enabled: number; note: string | null; updated_at: number }>();
+    const accounts: AgentLedgerOwnerAccountRecord[] = (rows.results ?? []).map((row) => ({
+      userId: row.user_id,
+      enabled: row.enabled === 1,
+      note: row.note,
+      updatedAt: row.updated_at,
+    }));
+    return json({ ok: true, accounts });
+  }
+
+  if (action === "set_account") {
+    const rawUserId = typeof body.userId === "string" ? body.userId.trim() : "";
+    const rawEmail = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    if (!rawUserId && !rawEmail) {
+      return badRequest("Provide userId or email.");
+    }
+    let userIds: string[] = [];
+    if (rawUserId) {
+      if (!CLERK_USER_ID_PATTERN.test(rawUserId)) return badRequest("userId must be a Clerk user id (user_...).");
+      userIds = [rawUserId];
+    } else {
+      const found = await clerkUserIdsFor(env, rawEmail);
+      if (found === null) return fail("unavailable", "Clerk lookup failed or CLERK_SECRET_KEY is not configured.", 503);
+      if (found.length === 0) return fail("not_found", `No verified Clerk account found for ${rawEmail}.`, 404);
+      userIds = found;
+    }
+
+    const enabledArg = body.enabled;
+    const note = clippedText(body.note, AGENT_LEDGER_NOTE_MAX);
+    const accounts: AgentLedgerOwnerAccountRecord[] = [];
+
+    for (const userId of userIds) {
+      if (typeof enabledArg === "boolean") {
+        await env.DB.prepare(`
+          insert into account_ledger_access (user_id, enabled, note, updated_at)
+          values (?, ?, ?, ?)
+          on conflict (user_id) do update set
+            enabled = excluded.enabled,
+            note = coalesce(excluded.note, account_ledger_access.note),
+            updated_at = excluded.updated_at
+        `).bind(userId, enabledArg ? 1 : 0, note, now).run();
+        logCloud("agent_ledger.owner_account_updated", { userId, enabled: enabledArg });
+      }
+      const current = await readAccountLedgerAccess(env.DB, userId);
+      accounts.push({
+        userId,
+        enabled: current.enabled,
+        note: current.note,
+        updatedAt: current.updatedAt ?? 0,
+      });
+    }
+    return json({ ok: true, accounts });
+  }
+
+  if (action === "delete_account") {
+    const userId = typeof body.userId === "string" ? body.userId.trim() : "";
+    if (!CLERK_USER_ID_PATTERN.test(userId)) return badRequest("userId must be a Clerk user id (user_...).");
+    const deleted = await deleteAgentLedgerEntriesOnly(env.DB, userId);
+    logCloud("agent_ledger.owner_deleted_entries", { userId, deleted });
+    return json({ ok: true, userId, deleted });
+  }
+
+  if (action === "pull") {
+    const where: string[] = [];
+    const binds: Array<string | number> = [];
+
+    if (typeof body.since === "number" && Number.isFinite(body.since) && body.since > 0) {
+      where.push("updated_at >= ?");
+      binds.push(Math.floor(body.since));
+    } else if (typeof body.days === "number" && Number.isFinite(body.days) && body.days > 0) {
+      const clampedDays = Math.min(Math.floor(body.days), 365);
+      where.push("updated_at >= ?");
+      binds.push(now - clampedDays * DAY_MS);
+    }
+
+    if (body.category !== undefined) {
+      if (!isAgentLedgerCategory(body.category)) return badRequest("Invalid category filter.");
+      where.push("category = ?");
+      binds.push(body.category);
+    }
+    if (body.status !== undefined) {
+      if (!isAgentLedgerStatus(body.status)) return badRequest("Invalid status filter.");
+      where.push("status = ?");
+      binds.push(body.status);
+    }
+    if (body.source !== undefined) {
+      if (!isAgentLedgerSource(body.source)) return badRequest("Invalid source filter.");
+      where.push("source = ?");
+      binds.push(body.source);
+    }
+    if (body.severity !== undefined) {
+      if (!isAgentLedgerSeverity(body.severity)) return badRequest("Invalid severity filter.");
+      where.push("severity = ?");
+      binds.push(body.severity);
+    }
+    if (typeof body.provider === "string" && body.provider.trim()) {
+      where.push("provider = ?");
+      binds.push(body.provider.trim());
+    }
+    if (typeof body.os === "string" && body.os.trim()) {
+      where.push("os = ?");
+      binds.push(body.os.trim());
+    }
+    if (typeof body.userId === "string" && body.userId.trim()) {
+      where.push("user_id = ?");
+      binds.push(body.userId.trim());
+    } else if (typeof body.email === "string" && body.email.trim()) {
+      const found = await clerkUserIdsFor(env, body.email.trim().toLowerCase());
+      if (found === null) return fail("unavailable", "Clerk lookup failed or CLERK_SECRET_KEY is not configured.", 503);
+      if (found.length === 0) return json({ ok: true, entries: [], nextCursor: null });
+      where.push(`user_id in (${found.map(() => "?").join(", ")})`);
+      binds.push(...found);
+    }
+
+    const cursor = parsePullCursor(body.cursor);
+    if (cursor) {
+      where.push(`(
+        updated_at < ?
+        or (updated_at = ? and (
+          user_id < ?
+          or (user_id = ? and (
+            session_id < ?
+            or (session_id = ? and entry_key < ?)
+          ))
+        ))
+      )`);
+      binds.push(cursor.updatedAt, cursor.updatedAt, cursor.userId, cursor.userId, cursor.sessionId, cursor.sessionId, cursor.key);
+    }
+
+    const rawLimit = typeof body.limit === "number" && Number.isFinite(body.limit) ? Math.floor(body.limit) : 100;
+    const limit = Math.max(1, Math.min(rawLimit, AGENT_LEDGER_PULL_MAX_LIMIT));
+    const whereClause = where.length > 0 ? `where ${where.join(" and ")}` : "";
+
+    const rows = await env.DB.prepare(`
+      select
+        user_id, session_id, entry_key, machine_key,
+        category, source, status, severity,
+        surface, summary, wish, user_sentiment, command_or_error,
+        hit_count, daex_version, channel, os, arch,
+        provider, model, chat_mode, is_cloud, is_remote,
+        first_seen_at, updated_at
+      from agent_feedback_ledger
+      ${whereClause}
+      order by updated_at desc, user_id desc, session_id desc, entry_key desc
+      limit ?
+    `).bind(...binds, limit + 1).all<StoredRow>();
+
+    const all = (rows.results ?? []).map(rowToStoredEntry);
+    const hasMore = all.length > limit;
+    const entries = hasMore ? all.slice(0, limit) : all;
+    const nextCursor = hasMore && entries.length > 0 ? encodePullCursor(entries[entries.length - 1]!) : null;
+    return json({ ok: true, entries, nextCursor });
+  }
+
+  return badRequest("Unknown ledger owner action.");
+}
+
+/* ---- Account erasure & scheduled retention cleanup ---- */
+
+async function deleteAgentLedgerEntriesOnly(db: D1Database, userId: string): Promise<number> {
+  const [deletedEntries] = await db.batch([
+    db.prepare("delete from agent_feedback_ledger where user_id = ?").bind(userId),
+    db.prepare("delete from agent_feedback_ledger_days where user_id = ?").bind(userId),
+  ]);
+  return deletedEntries?.meta?.changes ?? 0;
+}
+
+/** Full account erasure step (`accountErasure.ts`): wipes ledger rows, day counters, and opt-in flag. */
+export async function deleteAgentLedgerAccount(db: D1Database, userId: string): Promise<void> {
+  await db.batch([
+    db.prepare("delete from agent_feedback_ledger where user_id = ?").bind(userId),
+    db.prepare("delete from agent_feedback_ledger_days where user_id = ?").bind(userId),
+    db.prepare("delete from account_ledger_access where user_id = ?").bind(userId),
+  ]);
+}
+
+/** Scheduled cleanup (`index.ts`): deletes entries older than retention window and stale daily counters. */
+export async function cleanupAgentLedger(env: { DB: D1Database }, now = Date.now()): Promise<void> {
+  const cutoffMs = now - RETENTION_MS;
+  const cutoffDay = utcDay(now - DAY_COUNTER_RETENTION_DAYS * DAY_MS);
+  await env.DB.batch([
+    env.DB.prepare(`
+      delete from agent_feedback_ledger
+      where rowid in (
+        select rowid from agent_feedback_ledger where updated_at < ? limit ?
+      )
+    `).bind(cutoffMs, CLEANUP_BATCH_LIMIT),
+    env.DB.prepare("delete from agent_feedback_ledger_days where day < ?").bind(cutoffDay),
+  ]);
+}

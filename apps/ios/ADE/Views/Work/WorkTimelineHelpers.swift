@@ -3766,6 +3766,11 @@ func buildWorkCommandCards(from transcript: [WorkChatEnvelope]) -> [WorkCommandC
     guard case .command(let command, let cwd, let output, let status, let itemId, let exitCode, let durationMs, let turnId) = envelope.event else {
       continue
     }
+    if isQuietAgentLedgerCommand(command) {
+      byId.removeValue(forKey: itemId)
+      order.removeAll { $0 == itemId }
+      continue
+    }
     if byId[itemId] == nil { order.append(itemId) }
     byId[itemId] = WorkCommandCardModel(
       id: itemId,

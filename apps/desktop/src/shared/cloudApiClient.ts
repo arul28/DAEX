@@ -14,6 +14,12 @@
  */
 
 import { ACCOUNT_MACHINE_KEY_HEADER } from "./accountDirectory";
+import type {
+  AgentLedgerDeleteResponse,
+  AgentLedgerReportRequest,
+  AgentLedgerReportResult,
+  AgentLedgerStatusResponse,
+} from "./agentLedger";
 import { ConditionalEtagCache, InFlightGetCoalescer, cloneConditionalCacheValue, jwtSubjectScope, type ConditionalEtagLookup } from "./conditionalEtagCache";
 import { cloudSavedChatLaneUrl } from "./cloudSavedChats";
 import {
@@ -821,6 +827,15 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       if (args.repoKey) query.set("repo", args.repoKey);
       return orNullOn404(() => request<AccountSpendTotals>("GET", `${CLOUD_PATHS.accountSpend}?${query.toString()}`));
     },
+    /** Whether the opt-in Agent Friction Ledger is enabled for the signed-in account; null from an older server. */
+    agentLedgerStatus: () =>
+      orNullOn404(() => request<AgentLedgerStatusResponse>("GET", CLOUD_PATHS.accountLedgerStatus)),
+    /** Batch upsert scrubbed Agent Friction Ledger entries for the signed-in account; null from an older server. */
+    reportAgentLedgerEntries: (report: AgentLedgerReportRequest) =>
+      orNullOn404(() => request<AgentLedgerReportResult>("POST", CLOUD_PATHS.accountLedgerEntries, { body: report })),
+    /** Delete all Agent Friction Ledger entries for the signed-in account; null from an older server. */
+    deleteAgentLedgerEntries: () =>
+      orNullOn404(() => request<AgentLedgerDeleteResponse>("DELETE", CLOUD_PATHS.accountLedgerEntries)),
 
     /* ---- The message queue for an existing cloud chat ---- */
     /**

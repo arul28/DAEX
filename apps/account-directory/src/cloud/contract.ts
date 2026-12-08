@@ -274,6 +274,14 @@ export const CLOUD_PATHS = {
    */
   accountSpend: "/account/spend",
   /**
+   * Opt-in Agent Friction & Feedback Ledger (`agentLedger/`):
+   * - `GET /account/ledger/status`: whether this account has the ledger enabled.
+   * - `POST /account/ledger/entries`: batch upsert scrubbed session ledger entries.
+   * - `DELETE /account/ledger/entries`: delete all ledger entries for the caller's account.
+   */
+  accountLedgerStatus: "/account/ledger/status",
+  accountLedgerEntries: "/account/ledger/entries",
+  /**
    * The ADE Cloud iPhone (`phones.ts`): `GET` its `CloudPhoneState`; `POST`
    * `{ device?, attach?, providers?, needs? }` starts the account's phone or
    * answers its live one (`CloudPhoneStart`, a fresh token each time; with
