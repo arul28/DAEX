@@ -18,7 +18,7 @@ import {
 } from "./agentChatService.testHarness";
 import { createHash } from "node:crypto";
 import { describe, expect, it, test, vi } from "vitest";
-import { trackTurnInFlight } from "../../../shared/turnInFlight";
+import { trackTurnInFlight } from "./sessionTurnLimits";
 
 function codexTurnStartText(payload: Record<string, unknown> | undefined): string {
   const params = payload?.params as { input?: Array<{ text?: unknown }> } | undefined;

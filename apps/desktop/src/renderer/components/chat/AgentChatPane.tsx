@@ -6553,12 +6553,9 @@ export function AgentChatPane({
   const detachedSponsoredTailBySessionRef = useRef<Record<string, AgentChatEventEnvelope[]>>({});
   const [detachedSponsoredTailVersion, setDetachedSponsoredTailVersion] = useState(0);
   /**
-   * Reactive mirror of `detachedHistorySessionsRef`, read only by the stall
-   * banner. A detached view's resident window is a historical slice, and live
-   * events buffer in `detachedLiveEventsBySessionRef` instead — so the window's
-   * newest progress timestamp stops moving and the banner would report silence
-   * over work that is still running. The ref stays the hot-path source; this
-   * state exists so the suppression re-renders when detachment changes.
+   * Reactive mirror of `detachedHistorySessionsRef`, so the sponsored slot and
+   * newer-history paging re-render when a chat detaches from the live tail.
+   * The ref stays the hot-path source.
    */
   const [detachedHistorySessionIds, setDetachedHistorySessionIds] = useState<ReadonlySet<string>>(
     () => new Set(),

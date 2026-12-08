@@ -1947,11 +1947,9 @@ steered (amber, with actions), Sent after turn, Steer failed, Couldn't send.
   state is not progress and is not shown again. An answer counts as shown only
   when its text arrived live, so lost text is restored. An async question has
   no text; its live card counts as shown, so a dismissed card stays dismissed.
-  A card nobody clicked becomes a receipt (here and in an orchestration
-  parent) once the agent answers again or its turn ends, so its Restart can
-  never end a working turn. A deadline the machine slept through (its timer
-  fired over 60 s late) starts the wait again instead of posting a card. It
-  is the chat's only quiet warning.
+  An unclicked card becomes a receipt when the agent answers again or the
+  turn ends; a deadline the machine slept through restarts the wait. It is
+  the chat's only quiet warning.
 
 ### When the host machine sleeps
 

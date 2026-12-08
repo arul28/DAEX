@@ -223,7 +223,7 @@ describe("createAgentChatService", () => {
         expect(events.some((event) => event.event.type === "turn_recovery" || event.event.type === "codex_turn_recovery")).toBe(false);
 
         // The agent answers again: the card nobody clicked becomes a receipt,
-        // so its Restart cannot end a turn that is working.
+        // so it stops offering Restart on a working turn.
         mockState.emitCodexPayload({ method: "item/agentMessage/delta", params: { turnId: "turn-1", itemId: "late-1", delta: "Back." } });
         await waitForFakeTimers(() => {
           expect(events.map((event) => event.event)).toContainEqual(expect.objectContaining({

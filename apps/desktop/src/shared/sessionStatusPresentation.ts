@@ -543,25 +543,10 @@ export function formatWorkingDuration(elapsedMs: number): string {
 export const TURN_STALL_AFTER_MS = 5 * 60 * 1000;
 
 /**
- * How long a live turn has been silent, or null when it is not past the bar.
- *
- * The caller supplies a session whose turn is LIVE — this reads the timestamps
- * and answers the silence question, nothing more. `currentTurnStartedAt` keeps
- * a turn that has produced nothing at all yet from inheriting the previous
- * turn's quiet stretch, because a turn's silence cannot start before the turn
- * did.
+ * When the turn's silence started: the later of its last output and its start
+ * (a turn's silence cannot start before the turn did, so a turn that has
+ * produced nothing yet does not inherit the previous turn's quiet stretch).
  */
-function turnStallSilenceMs(
-  session: { lastActivityAt?: string | null; currentTurnStartedAt?: string | null },
-  nowMs: number,
-): number | null {
-  const anchorMs = turnSilenceAnchorMs(session);
-  if (anchorMs == null) return null;
-  const silentForMs = nowMs - anchorMs;
-  return silentForMs >= TURN_STALL_AFTER_MS ? silentForMs : null;
-}
-
-/** When the turn's silence started: the later of its last output and its start. */
 export function turnSilenceAnchorMs(
   session: { lastActivityAt?: string | null; currentTurnStartedAt?: string | null },
 ): number | null {
@@ -590,7 +575,11 @@ export type TurnStallInput = {
  * is live (its canonical phase is running); this answers only the stall.
  */
 export function sessionTurnStallMs(session: TurnStallInput, nowMs: number = Date.now()): number | null {
-  return turnCanStall(session) ? turnStallSilenceMs(session, nowMs) : null;
+  if (!turnCanStall(session)) return null;
+  const anchorMs = turnSilenceAnchorMs(session);
+  if (anchorMs == null) return null;
+  const silentForMs = nowMs - anchorMs;
+  return silentForMs >= TURN_STALL_AFTER_MS ? silentForMs : null;
 }
 
 /**

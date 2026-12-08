@@ -12,7 +12,7 @@ import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type { Logger } from "../logging/logger";
 import { nowIso } from "../shared/utils";
-import { createChatQuietWatchdog, formatQuietMinutes, type ChatQuietWatchdog, type QuietInfo } from "./chatQuietWatchdog";
+import { createChatQuietWatchdog, formatQuietMinutes, type ChatQuietWatchdog, type QuietInfo, type QuietResolution } from "./chatQuietWatchdog";
 
 /**
  * What ADE does when a chat's turn goes quiet, for every provider: the
@@ -183,10 +183,10 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
   /**
    * The silence behind a card nobody acted on is over. A later silence in the
    * same turn gets a card of its own, and this one becomes a receipt (here and
-   * in an orchestration parent), so its Restart cannot end a turn that is
-   * working again.
+   * in an orchestration parent) that no longer offers Restart on a working
+   * turn.
    */
-  const resolveCard = (sessionId: string, turnId: string, how: "activity" | "ended"): void => {
+  const resolveCard = (sessionId: string, turnId: string, how: QuietResolution): void => {
     if (!dropCard(sessionId, turnId)) return;
     const managed = deps.getManaged(sessionId);
     if (!managed || managed.deleted) return;
@@ -401,7 +401,7 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     deps.persistChatState(managed);
   };
 
-  /** A user-started restart's progress, plus the legacy Codex event older Codex clients draw. */
+  /** A card action's progress or receipt, plus the legacy Codex event older Codex clients draw. */
   const emitTurnRecovery = (
     managed: TManaged,
     args: {
