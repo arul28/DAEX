@@ -557,15 +557,17 @@ export async function drainPages<T>(
 /**
  * {@link logCloud} for a failure that's ADE's to fix: the line stays local, the event name reaches Sentry.
  * `area` tags the Sentry issue (`cloud`, `cloud-referrals`, `cloud-free-plan`) so alert rules can pick one.
+ * `detail`: text that says why (Resend's refusal), with no account id and no address. It goes in the line and
+ * in the Sentry event's extra data, since the Worker keeps only a sample of its log lines.
  */
-export function reportCloudFailure(event: string, meta: Record<string, unknown> = {}, area = "cloud"): void {
+export function reportCloudFailure(event: string, meta: Record<string, unknown> = {}, area = "cloud", detail?: Record<string, unknown>): void {
   // Cloudflare's own short failure (D1 overloaded, a storage reset): the next
   // tick or request runs it again. A burst fails every sweep of a tick at
   // once, which was one Sentry issue per sweep; now all of them share one
   // issue per kind, so a short burst is one event and an outage that lasts
   // still shows (once an hour per isolate).
   const transient = typeof meta.message === "string" ? cloudflareTransientKindOfText(meta.message) : null;
-  logCloud(event, transient ? { ...meta, transient } : meta);
+  logCloud(event, { ...meta, ...detail, ...(transient ? { transient } : {}) });
   const throttleKey = transient ? `cloudflare-transient:${transient}` : event;
   const now = Date.now();
   if (now - (lastFailureReport.get(throttleKey) ?? 0) < FAILURE_REPORT_INTERVAL_MS) return;
@@ -580,7 +582,7 @@ export function reportCloudFailure(event: string, meta: Record<string, unknown> 
   }
   // The event name, plus the closed codes that say which failure it was:
   // `meta` also carries account and instance ids and free text, which stay in the log.
-  Sentry.captureMessage(event, { level: "warning", fingerprint: [event], tags: { area, ...failureCodeTags(meta) } });
+  Sentry.captureMessage(event, { level: "warning", fingerprint: [event], tags: { area, ...failureCodeTags(meta) }, ...(detail ? { extra: detail } : {}) });
 }
 
 /**

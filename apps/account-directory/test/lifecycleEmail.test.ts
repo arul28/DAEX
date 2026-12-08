@@ -69,7 +69,7 @@ describe("lifecycle email guards", () => {
         if (clerk[account]?.status) return new Response("{}", { status: clerk[account]!.status });
         return Response.json({
           primary_email_address_id: "e1",
-          email_addresses: [{ id: "e1", email_address: `${account}@example.com` }],
+          email_addresses: [{ id: "e1", email_address: `${account}@example.test` }],
           private_metadata: clerk[account]?.internal ? { ade_internal: true } : {},
         });
       }

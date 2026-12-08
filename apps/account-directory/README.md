@@ -639,7 +639,15 @@ account bearer. The plan rules, hours, disk and cleanups are in
 address from Clerk (`CLERK_SECRET_KEY`); owner alerts go to
 `CLOUD_ALERT_EMAIL`. A skipped email logs `cloud.email_skipped` (warn) with
 `no_resend_key`, `no_clerk_key`, `no_recipient` or `no_alert_address`. No
-email log line has the subject or a lane name.
+email log line has the subject or a lane name. No email of this Worker goes to
+an address at `example.com`, `example.net` or `example.org` (`isExampleAddress`):
+those are test and smoke accounts, and Resend refuses them with a 422
+(`cloud.email_skipped`, reason `example_address`, at info). When Resend refuses
+a send, the line (`cloud.email_refused`, `lane_share.email_refused`,
+`welcome_email.refused`, `lifecycle_email.refused`,
+`cloud.new_device_email_refused`) carries Resend's error name and message
+(`resendError`, `resendMessage`, `readResendRefusal`), with every address in the
+message replaced by `<address>`; the Sentry warnings carry them as extra data.
 
 **The day-2 getting-started email** (`src/welcomeEmail.ts`, migration
 `0053_welcome_emails.sql`). Clerk's `user.created` webhook writes one
@@ -654,8 +662,10 @@ shown done) when it has either. A row ends once, as `sent`,
 for the next run, up to three tries; another Resend 4xx fails at once, and
 Resend's 409 (the same idempotency key after a lost answer) counts as sent.
 Each retry and each `failed` is a Sentry warning (`welcome_email.retrying`,
-`welcome_email.failed`, closed code only). The skips are `opted_out`,
-`no_account` (Clerk's 404), `internal` (flagged since sign-up), `no_address`, or
+`welcome_email.failed`: the closed code as a tag, Resend's refusal as extra
+data). The skips are `opted_out`,
+`no_account` (Clerk's 404), `internal` (flagged since sign-up), `no_address`
+(none, or an `example.com` one), or
 `stale` (more than two days past due, so a late webhook never says
 "yesterday" a week later). A claim keeps overlapping ticks from both sending,
 and Resend's `Idempotency-Key` is the row's. A sent email is one
@@ -1421,7 +1431,9 @@ notice itself through Resend, and sends none for a DAEX Cloud computer's own
 sign-in: a cloud computer's join notes the address it came from
 (`cloud_quiet_sign_ins`, migration 0072), and a sign-in from that address for
 that account in the next 15 minutes (an IPv6 address by its /64) stays quiet,
-once per join. Every other new-device sign-in gets DAEX's notice: the device,
+once per join. An account whose address is at `example.com` (a smoke or test
+account) gets none (`cloud.new_device_email`, outcome `example_address`).
+Every other new-device sign-in gets DAEX's notice: the device,
 location, address, the time in UTC, and the steps to take in DAEX. A failed
 send answers 5xx, so Clerk delivers it again, under Clerk's email id as the
 Resend idempotency key. While Clerk still delivers the template, DAEX sends
