@@ -1309,9 +1309,15 @@ func formattedSessionDuration(startedAt: String, endedAt: String?) -> String {
   return "\(seconds)s"
 }
 
+private let workRelativeDateFormatterLock = NSLock()
+private let workRelativeDateFormatter = RelativeDateTimeFormatter()
+
 func relativeTimestamp(_ value: String) -> String {
   guard let date = workParsedDate(value) else { return value }
-  return RelativeDateTimeFormatter().localizedString(for: date, relativeTo: Date())
+  let now = Date()
+  workRelativeDateFormatterLock.lock()
+  defer { workRelativeDateFormatterLock.unlock() }
+  return workRelativeDateFormatter.localizedString(for: date, relativeTo: now)
 }
 
 /// Ultra-compact relative-time label for sidebar rows: "now", "12m", "3h", "2d". Mirrors

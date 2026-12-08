@@ -5425,7 +5425,33 @@ export type OpenKvDbOptions = {
    * tools), neither happens.
    */
   appVersion?: string | null;
+  /** Internal: set by `ensureProjectLocalDatabase` so it does not wait on itself. */
+  isWarmup?: boolean;
 };
+
+const inFlightDbWarmups = new Map<string, Promise<void>>();
+
+/**
+ * Tracks an in-flight local database warm-up so a subsequent `openKvDb` on the
+ * same path joins it instead of racing schema initialization.
+ */
+export function trackDbWarmup(dbPath: string, run: () => Promise<void>): Promise<void> {
+  const key = path.resolve(dbPath);
+  const existing = inFlightDbWarmups.get(key);
+  if (existing) return existing;
+  let promise: Promise<void> | undefined;
+  promise = (async () => {
+    try {
+      await run();
+    } finally {
+      if (inFlightDbWarmups.get(key) === promise) {
+        inFlightDbWarmups.delete(key);
+      }
+    }
+  })();
+  inFlightDbWarmups.set(key, promise);
+  return promise;
+}
 
 function sqliteFootprintBytes(dbPath: string): number {
   let total = 0;
@@ -5458,6 +5484,12 @@ export async function openKvDb(
   logger: Logger,
   options: OpenKvDbOptions = {},
 ): Promise<AdeDb> {
+  if (!options.isWarmup) {
+    const pendingWarmup = inFlightDbWarmups.get(path.resolve(dbPath));
+    if (pendingWarmup) {
+      await pendingWarmup.catch(() => undefined);
+    }
+  }
   for (let attempt = 1; ; attempt += 1) {
     try {
       const db = await openKvDbOnce(dbPath, logger, options);

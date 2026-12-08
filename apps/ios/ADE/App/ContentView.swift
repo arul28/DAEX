@@ -220,12 +220,16 @@ struct ContentView: View {
     // mounted: if the hub stays alive under the project tabs it continues
     // rebuilding roster cards while the user scrolls Work chat detail.
     if !hasMobileAccess {
+      let warmingCredentials = syncService.launchCredentialWarmupPending
+      let credentialState: PairedHostCredentialState = warmingCredentials
+        ? .notPaired
+        : syncService.pairedHostCredentialState
       MobileAccessGateView(
         accountConfigured: accountService.isConfigured,
-        accountLoading: accountService.phase == .loading,
+        accountLoading: accountService.phase == .loading || warmingCredentials,
         accountSignedIn: accountService.isSignedIn,
-        hasPairedHost: syncService.hasPairedHost,
-        credentialUnreadable: syncService.pairedHostCredentialState == .credentialUnreadable,
+        hasPairedHost: credentialState.isUsable,
+        credentialUnreadable: credentialState == .credentialUnreadable,
         onContinue: {
           mobileLaunchAccess.grantAccess()
           if syncService.hasPairedHost, syncService.connectionState.isHostUnreachable {

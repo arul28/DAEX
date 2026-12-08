@@ -244,14 +244,41 @@ export function createProjectScaffoldService({
 }) {
   let cachedRepos: { tokenHash: string; expiresAt: number; repos: MyGitHubRepoSummary[] } | null = null;
 
+  const LOCAL_DB_WARM_TIMEOUT_MS = 15_000;
+
+  const throwGitInitTimeout = (stalled: boolean | undefined): never => {
+    throw markExpected(
+      new GitTimeoutError(
+        "Creating the Git repository timed out. Check disk availability or Git setup and try again.",
+        stalled === true,
+      ),
+      "environment",
+    );
+  };
+
   const warmLocalDatabase = async (rootPath: string, eventName: string): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const warmPromise = ensureProjectLocalDatabase(rootPath, logger);
+    // Prevent an unhandled rejection if the timeout wins and warm-up rejects later.
+    warmPromise.catch(() => undefined);
     try {
-      await ensureProjectLocalDatabase(rootPath, logger);
+      await Promise.race([
+        warmPromise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`Local database warm-up timed out after ${LOCAL_DB_WARM_TIMEOUT_MS}ms.`)),
+            LOCAL_DB_WARM_TIMEOUT_MS,
+          );
+          timer.unref?.();
+        }),
+      ]);
     } catch (dbErr) {
       logger.warn(eventName, {
         rootPath,
         error: dbErr instanceof Error ? dbErr.message : String(dbErr),
       });
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   };
 
@@ -276,8 +303,10 @@ export function createProjectScaffoldService({
 
     try {
       const initRes = await runGit(["init", "--initial-branch=main"], { cwd: rootPath, timeoutMs: 15_000 });
+      if (initRes.timedOut) throwGitInitTimeout(initRes.stalled);
       if (initRes.exitCode !== 0) {
         const fallbackInit = await runGit(["init"], { cwd: rootPath, timeoutMs: 15_000 });
+        if (fallbackInit.timedOut) throwGitInitTimeout(fallbackInit.stalled);
         if (fallbackInit.exitCode !== 0) {
           const raw = fallbackInit.stderr.trim();
           throw gitCommandError(raw, `git init failed: ${redactGitOutput(raw) || `exit ${fallbackInit.exitCode}`}`);

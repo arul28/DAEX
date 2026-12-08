@@ -659,7 +659,7 @@ export class ProjectScopeRegistry {
       const priorDisposal = prior ? (prior.upgrade ?? prior.done) : undefined;
       if (priorDisposal) await priorDisposal.catch(() => undefined);
       if (options.touch ?? true) {
-        this.projectRegistry.touch(projectId);
+        this.projectRegistry.touch(projectId, { recordDatabase: "background" });
       }
       const syncRuntime = this.buildSyncRuntimeOptions(
         projectId,
@@ -694,12 +694,7 @@ export class ProjectScopeRegistry {
         openClock,
       });
       openClock.enter("identity");
-      try {
-        this.projectRegistry.recordDatabaseIdentity(projectId);
-      } catch (error) {
-        await runtime.dispose("close");
-        throw error;
-      }
+      this.projectRegistry.scheduleRecordDatabaseIdentity(projectId);
       return new ProjectScope({
         registryProjectId: projectId,
         record,

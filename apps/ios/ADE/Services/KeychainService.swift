@@ -58,6 +58,12 @@ final class KeychainService {
       : OSAllocatedUnfairLock(initialState: Cache())
   }
 
+  /// Monotonic counter bumped on every Keychain write/delete/clear for this
+  /// backend so callers caching derived state invalidate automatically.
+  var cacheGeneration: Int {
+    cache.withLock { $0.generation }
+  }
+
   private func invalidate(_ cacheKey: String?) {
     cache.withLock { state in
       state.generation &+= 1
@@ -195,14 +201,15 @@ final class KeychainService {
   }
 
   /// The pairing secret of one computer. A legacy item moves to the new name
-  /// only when the new one is not there: a failed read never writes.
-  func readToken(hostKey: String?) -> StoredRead {
+  /// only when `migrate` is true and the new one is not there: a failed read
+  /// never writes.
+  func readToken(hostKey: String?, migrate: Bool = true) -> StoredRead {
     let newAccount = tokenAccount(for: hostKey)
     let current = readString(account: newAccount)
     guard case .absent = current else { return current }
     guard let legacyAccount = legacyTokenAccount(for: hostKey) else { return .absent }
     let legacy = readString(account: legacyAccount)
-    if case .value(let migrated) = legacy {
+    if migrate, case .value(let migrated) = legacy {
       saveString(migrated, account: newAccount)
       clearString(account: legacyAccount)
     }
@@ -221,11 +228,11 @@ final class KeychainService {
     fallbackToLastPaired: Bool
   ) -> StoredRead {
     if let key {
-      let current = readToken(hostKey: key)
+      let current = readToken(hostKey: key, migrate: migrate)
       guard case .absent = current else { return current }
     }
     for legacyKey in legacyKeys {
-      switch readToken(hostKey: legacyKey) {
+      switch readToken(hostKey: legacyKey, migrate: migrate) {
       case .value(let token):
         if migrate, let key {
           saveToken(token, hostKey: key)

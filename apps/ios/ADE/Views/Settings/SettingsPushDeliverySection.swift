@@ -310,12 +310,19 @@ struct SettingsPushDeliverySection: View {
 
     // MARK: - Formatting helpers
 
+    private static let relativeDateFormatterLock = NSLock()
+    private static let relativeDateFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .short
+        return formatter
+    }()
+
     private static func relativeDescription(_ date: Date) -> String {
         let age = abs(Date().timeIntervalSince(date))
         guard age >= 5 else { return "just now" }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .short
-        return formatter.localizedString(for: date, relativeTo: Date())
+        relativeDateFormatterLock.lock()
+        defer { relativeDateFormatterLock.unlock() }
+        return relativeDateFormatter.localizedString(for: date, relativeTo: Date())
     }
 
     private static func shortTimezone(_ identifier: String) -> String {

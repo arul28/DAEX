@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { openKvDb } from "../state/kvDb";
+import { openKvDb, trackDbWarmup } from "../state/kvDb";
 import type { Logger } from "../logging/logger";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 
@@ -42,7 +42,9 @@ export async function ensureProjectLocalDatabase(
   logger: Logger,
 ): Promise<void> {
   const { dbPath } = resolveAdeLayout(projectRoot);
-  const db = await openKvDb(dbPath, logger);
-  db.close();
-  markFirstOpenStability(projectRoot);
+  await trackDbWarmup(dbPath, async () => {
+    const db = await openKvDb(dbPath, logger, { isWarmup: true });
+    db.close();
+    markFirstOpenStability(projectRoot);
+  });
 }
