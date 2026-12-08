@@ -573,4 +573,144 @@ describe("renamed repository canonicalization on desktop cloud launch", () => {
       fs.rmSync(recordsDir, { recursive: true, force: true });
     }
   });
+
+  it("adopts a server-canonicalized renamed origin so hand-off binds even before the local project list syncs the rename", async () => {
+    const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-home-empty-"));
+    const recordsDir = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-lane-launch-adopt-"));
+    const prevAdeHome = process.env.ADE_HOME;
+    try {
+      // Empty ADE_HOME: desktop has no local knowledge that acme/widgets was renamed to acme/gadgets.
+      process.env.ADE_HOME = adeHome;
+      const launchId = "55555555-6666-4777-8888-999999999999";
+      const laneId = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+      const instanceId = "inst-adopt-1";
+      const machineKey = "mk-adopt-1";
+      const serverLaunch = {
+        launchId,
+        state: "running",
+        kind: "lane",
+        sizeId: "small",
+        projectOrigin: "github.com/acme/gadgets",
+        laneId,
+        laneName: "Renamed Launch",
+        instanceId,
+        request: { project: { origin: "github.com/acme/gadgets" } },
+        approval: null,
+        sessionId: null,
+        error: null,
+        endNote: null,
+        createdAt: 1,
+        updatedAt: 2,
+        expiresAt: 0,
+        stages: [
+          { id: "computer", status: "done" },
+          { id: "join", status: "done" },
+          { id: "clone", status: "done", detail: "acme/gadgets" },
+        ],
+      };
+      const fetch = vi.fn(async (url: string) => {
+        if (url.includes("/cloud/status")) {
+          return new Response(JSON.stringify({ plan: { id: "max" }, catalog: { sizes: [{ id: "small", tier: "small", type: "default", cpu: 2, memoryGb: 4, label: "Small", diskMaxGb: 12, multiplierMilli: 0 }] } }), { status: 200 });
+        }
+        if (url.includes("/cloud/launches")) {
+          return new Response(JSON.stringify(serverLaunch), { status: 201 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      });
+
+      let handedOff!: () => void;
+      const done = new Promise<void>((resolve) => { handedOff = resolve; });
+      const brainSnapshot = {
+        ...HANDED_OFF_RECORD.snapshot,
+        launchId,
+        laneId,
+        phase: "completed",
+      };
+      const service = createCloudLaneLaunchService({
+        recordsDir,
+        logger: quiet,
+        emit: (event: { type: string; launch?: { cloud?: { handedOff?: boolean } } }) => {
+          if (event.type === "launch-updated" && event.launch?.cloud?.handedOff) handedOff();
+        },
+        creator: {
+          client: async () => ({
+            getAccount: async () => ({ plan: { id: "max" }, catalog: { sizes: [{ id: "small", tier: "small", type: "default", cpu: 2, memoryGb: 4, label: "Small", diskMaxGb: 12, multiplierMilli: 0 }] } }),
+            getInstance: async () => ({ id: instanceId, name: "Renamed Launch", status: "running", metadata: { ade_machine_key: machineKey, ade_launch_id: launchId } }),
+            listInstances: async () => [{ id: instanceId, name: "Renamed Launch", status: "running", metadata: { ade_machine_key: machineKey, ade_launch_id: launchId } }],
+            exec: async () => ({ stdout: `${machineKey}\n`, stderr: "", exitCode: 0 }),
+            updateMetadata: async () => undefined,
+            deleteInstance: async () => undefined,
+          }),
+          listAccountMachines: async () => ({
+            machines: [{
+              machineKey,
+              name: "Renamed Launch",
+              online: true,
+              reachableEndpoints: [{ kind: "relay", url: `https://ade-tunnel-relay.arulsharma1028.workers.dev/connect/${machineKey}` }],
+            }],
+          }),
+          renameMachine: async () => undefined,
+          sleep: async () => undefined,
+          directoryBaseUrl: () => "https://account.test",
+          getAccountToken: async () => "token",
+          fetch,
+        },
+        removeAccountMachine: async () => undefined,
+        forgetMachineConnections: () => undefined,
+        pairMachine: async (mk: string) => ({ targetId: mk }),
+        connect: async () => true,
+        listProjects: async () => [{
+          projectId: "proj-gadgets",
+          rootPath: "/home/node/Projects/gadgets",
+          displayName: "gadgets",
+          gitOriginUrl: "https://github.com/acme/gadgets.git",
+          exists: true,
+        }],
+        resolveBinding: async (targetId: string, projectId: string, rootPath: string) => ({
+          kind: "remote",
+          key: `remote:${targetId}:${projectId}`,
+          targetId,
+          runtimeName: "Renamed Launch",
+          transport: "paired",
+          hostname: "relay.test",
+          projectId,
+          rootPath,
+          displayName: "gadgets",
+          gitOriginUrl: "https://github.com/acme/gadgets.git",
+        }),
+        callChatAction: async () => brainSnapshot,
+        subscribeChatLaunchEvents: async () => () => undefined,
+        sleep: async () => undefined,
+        resumeDelayMs: 0,
+      } as unknown as CloudLaneLaunchDeps);
+      services.push(service);
+
+      await service.start({
+        originUrl: "https://github.com/acme/widgets.git",
+        args: {
+          launchId,
+          laneId,
+          kind: "lane",
+          mode: "background",
+          prompt: "",
+          cloud: { sizeId: "small" },
+        },
+      } as never);
+
+      await done;
+
+      const snapshot = await service.get({ launchId });
+      expect(snapshot?.cloud?.handedOff).toBe(true);
+      expect(snapshot?.cloud?.projectOrigin).toBe("github.com/acme/gadgets");
+      expect(snapshot?.cloud?.binding?.projectId).toBe("proj-gadgets");
+      // Both the opening window's pre-rename origin and the canonical origin still find this launch.
+      expect(service.list({ originUrl: "https://github.com/acme/widgets.git" }).map((item) => item.launchId)).toEqual([launchId]);
+      expect(service.list({ originUrl: "https://github.com/acme/gadgets.git" }).map((item) => item.launchId)).toEqual([launchId]);
+    } finally {
+      if (prevAdeHome === undefined) delete process.env.ADE_HOME;
+      else process.env.ADE_HOME = prevAdeHome;
+      fs.rmSync(adeHome, { recursive: true, force: true });
+      fs.rmSync(recordsDir, { recursive: true, force: true });
+    }
+  });
 });

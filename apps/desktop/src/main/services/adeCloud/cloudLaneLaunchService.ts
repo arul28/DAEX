@@ -1042,7 +1042,9 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
   const list = (filter: { originUrl?: string | null } = {}): ChatLaunchSnapshot[] => {
     const identity = filter.originUrl ? normalizeGitRemoteIdentity(filter.originUrl) : null;
     return [...records.values()]
-      .filter((record) => !identity || sameRepositoryHere(record.project.identity, identity))
+      .filter((record) => !identity
+        || sameRepositoryHere(record.project.identity, identity)
+        || (record.originalProjectIdentity ? sameRepositoryHere(record.originalProjectIdentity, identity) : false))
       .map(served)
       .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
   };

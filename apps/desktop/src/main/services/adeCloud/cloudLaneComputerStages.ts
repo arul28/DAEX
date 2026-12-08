@@ -39,6 +39,7 @@ import {
   SERVER_LAUNCH_SLOW_POLL_MS,
   SERVER_LAUNCH_BIND_WAIT_MS,
   clip,
+  githubClone,
   isFinished,
   type CloudLaneLaunchDeps,
   type Logger,
@@ -170,6 +171,23 @@ export function createCloudLaneComputerStages(
     record.tier = null;
     await resolveTier(record);
     persist(record);
+  };
+
+  /**
+   * When the server canonicalizes a renamed repository's old origin to its
+   * current address, adopt that origin on the local record before pairing and
+   * binding so `bindToComputer` matches the computer's cloned checkout even if
+   * this computer's local project list hasn't synced the rename yet.
+   */
+  const adoptServerOrigin = (record: CloudLaneLaunchRecord, server: CloudLaunchRecord): void => {
+    const returned = server.projectOrigin ?? server.request?.project?.origin ?? null;
+    if (!returned) return;
+    const adopted = githubClone(returned);
+    if (!adopted || adopted.identity === record.project.identity) return;
+    record.originalProjectIdentity ??= record.project.identity;
+    record.project = adopted;
+    record.snapshot.cloud.projectOrigin = adopted.identity;
+    publish(record);
   };
 
   /**
@@ -514,6 +532,7 @@ export function createCloudLaneComputerStages(
     publish(record);
     await resolveTier(record);
     let server = await startOnServer(record, signal);
+    adoptServerOrigin(record, server);
     await adoptServerSize(record, server);
     /** When the clone was done: the time to find the launch there counts from it, not from the join (a clone can take minutes). */
     let clonedAt: number | null = null;
@@ -607,6 +626,7 @@ export function createCloudLaneComputerStages(
           return server;
         });
         if (server.updatedAt !== before) lastProgress = Date.now();
+        adoptServerOrigin(record, server);
         await adoptServerSize(record, server);
       }
     } finally {
