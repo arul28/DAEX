@@ -20,7 +20,7 @@ import { readClerkUser } from "./email";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { isCloudBlocked } from "./blocks";
 import { checkDeviceRateLimit } from "../deviceAuthorization";
-import { loadAccount, logCloud, reportCloudFailure, type AccountRow, type CloudEnv } from "./store";
+import { GRANT_LANDED_SQL, loadAccount, logCloud, reportCloudFailure, resolveAccountCreatedAt, type AccountRow, type CloudEnv } from "./store";
 
 /**
  * The referral program (README, "Referrals and the free plan"), the only way
@@ -81,34 +81,14 @@ export async function ensureInviteCode(env: CloudEnv, userId: string, now: numbe
   throw new Error("invite_code_unavailable");
 }
 
-/** After Clerk couldn't say, the account read doesn't ask again for this long (per isolate). */
-const CLERK_RETRY_MS = 10 * 60_000;
-const clerkRetryAt = new Map<string, number>();
+const REFERRAL_CREATED_AT_SCOPE = {
+  failureEvent: "cloud.referral.clerk_read_failed",
+  fingerprint: "cloud-referrals",
+  fallbackEvent: "cloud.referral.created_at_fallback",
+} as const;
 
-/**
- * When the ADE account was created, read from Clerk once and kept on the
- * account row. Without Clerk (development, or Clerk down) it falls back to the
- * ADE Cloud account's own creation, which is never earlier, and keeps nothing;
- * Clerk is asked again at most every `CLERK_RETRY_MS`. A Clerk user with no
- * creation time keeps that fallback, so it is never asked again.
- */
 async function accountCreatedAt(env: CloudEnv, account: AccountRow, now: number): Promise<number> {
-  if (account.account_created_at != null) return account.account_created_at;
-  if ((clerkRetryAt.get(account.user_id) ?? 0) > now) return account.created_at;
-  const facts = await readClerkUser(env, account.user_id).catch((error: unknown) => {
-    reportCloudFailure("cloud.referral.clerk_read_failed", { message: error instanceof Error ? error.name : "unknown" }, "cloud-referrals");
-    return null;
-  });
-  if (!facts) {
-    logCloud("cloud.referral.created_at_fallback", { userId: account.user_id });
-    if (clerkRetryAt.size > 10_000) clerkRetryAt.clear();
-    clerkRetryAt.set(account.user_id, now + CLERK_RETRY_MS);
-    return account.created_at;
-  }
-  const createdAt = facts.createdAt ?? account.created_at;
-  await env.DB.prepare("update cloud_accounts set account_created_at = ? where user_id = ?").bind(createdAt, account.user_id).run();
-  account.account_created_at = createdAt;
-  return createdAt;
+  return resolveAccountCreatedAt(env, account, now, REFERRAL_CREATED_AT_SCOPE);
 }
 
 /* ---- The summary ---- */
@@ -249,17 +229,6 @@ async function reportManyFriendsOnOneComputer(env: CloudEnv, friendId: string): 
 /* ---- Reward ---- */
 
 export type ReferralRewardOutcome = "none" | "rewarded" | "refused";
-
-/**
- * The account a grant just landed on: its balance recomputed, and its
- * out-of-hours warning and 30-day delete clock reset. Takes `now` twice, then
- * the `where`.
- */
-const GRANT_LANDED_SQL = `
-  update cloud_accounts set
-    earned_granted_milli = (select coalesce(sum(milli), 0) from cloud_earned_hours g where g.user_id = cloud_accounts.user_id),
-    hours_restored_at = case when warned_zero_at is not null then ? else hours_restored_at end,
-    warned_zero_at = null, updated_at = ?`;
 
 /**
  * Pays a friend's pending referral, or refuses it for a shared computer.

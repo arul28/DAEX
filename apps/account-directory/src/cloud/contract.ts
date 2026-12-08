@@ -1274,7 +1274,8 @@ export const CLOUD_SURVEY_REWARD_MIN_FEEDBACK_CHARS = 25;
 /** Minimum time (ms) the survey card must have been on screen before submitting for a reward. */
 export const CLOUD_SURVEY_REWARD_MIN_SHOWN_MS = 3_000;
 
-export type CloudSurveyRewardKey = "pmf" | "returning" | "early";
+export const CLOUD_SURVEY_REWARD_KEYS = ["pmf", "returning", "early"] as const;
+export type CloudSurveyRewardKey = (typeof CLOUD_SURVEY_REWARD_KEYS)[number];
 
 export type CloudSurveyRewardRequest = {
   surveyId: string;
@@ -1284,18 +1285,22 @@ export type CloudSurveyRewardRequest = {
   shownForMs?: number;
 };
 
-export type CloudSurveyRewardStatus = "granted" | "already_claimed" | "needs_detail" | "ineligible";
+export const CLOUD_SURVEY_REWARD_STATUSES = ["granted", "already_claimed", "needs_detail", "ineligible"] as const;
+export type CloudSurveyRewardStatus = (typeof CLOUD_SURVEY_REWARD_STATUSES)[number];
 
-export type CloudSurveyRewardReason =
-  | "already_claimed"
-  | "needs_detail"
-  | "too_fast"
-  | "computer_required"
-  | "account_too_new"
-  | "no_activity"
-  | "computer_already_claimed"
-  | "cooldown"
-  | "cap_reached";
+export const CLOUD_SURVEY_REWARD_REASONS = [
+  "already_claimed",
+  "needs_detail",
+  "invalid_survey",
+  "too_fast",
+  "computer_required",
+  "account_too_new",
+  "no_activity",
+  "computer_already_claimed",
+  "cooldown",
+  "cap_reached",
+] as const;
+export type CloudSurveyRewardReason = (typeof CLOUD_SURVEY_REWARD_REASONS)[number];
 
 export type CloudSurveyRewardResult = {
   status: CloudSurveyRewardStatus;

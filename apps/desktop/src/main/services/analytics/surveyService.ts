@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import type { CloudSurveyRewardRequest } from "../../../../../account-directory/src/cloud/contract";
 import type { Logger } from "../logging/logger";
 import { safeJsonParse, writeTextAtomic } from "../shared/utils";
 import { localDayKey, localDayStart } from "../usage/localDay";
@@ -77,6 +78,14 @@ export type SurveyLocalHistory = {
   lastShownAtMs: number | null;
 };
 
+const PENDING_REWARD_TTL_MS = 7 * 24 * 60 * 60_000;
+
+type PendingSurveyReward = {
+  distinctId: string;
+  createdAtMs: number;
+  input: ClaimSurveyRewardInput;
+};
+
 type SurveyState = {
   version: 1;
   firstSeenAtMs: number;
@@ -87,6 +96,8 @@ type SurveyState = {
   lastShownAtMs: number | null;
   /** The ADE surveys from the last fetch, slimmed to the fields ADE reads; re-parsed on every read. */
   cache: { fetchedAtMs: number; surveys: unknown[] } | null;
+  /** Account-scoped pending reward claim saved when the initial claim failed transiently, retried on next check. */
+  pendingReward: PendingSurveyReward | null;
 };
 
 function finiteMs(value: unknown): number | null {
@@ -356,6 +367,36 @@ export function validateSurveyAnswers(
   return out;
 }
 
+function normalizePendingReward(value: unknown, nowMs: number): PendingSurveyReward | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Partial<PendingSurveyReward>;
+  const distinctId = typeof raw.distinctId === "string" ? raw.distinctId.trim() : "";
+  const createdAtMs = finiteMs(raw.createdAtMs);
+  if (!distinctId || createdAtMs == null || nowMs - createdAtMs > PENDING_REWARD_TTL_MS) return null;
+  const input = raw.input && typeof raw.input === "object" ? raw.input as Partial<ClaimSurveyRewardInput> : null;
+  if (!input || typeof input.surveyId !== "string" || !SURVEY_ID.test(input.surveyId)) return null;
+  if (typeof input.surveyKey !== "string" || !(ADE_SURVEY_KEYS as readonly string[]).includes(input.surveyKey)) return null;
+  const answeredCount = typeof input.answeredCount === "number" && Number.isInteger(input.answeredCount) && input.answeredCount > 0
+    ? input.answeredCount
+    : 0;
+  if (!answeredCount) return null;
+  const openResponses = Array.isArray(input.openResponses)
+    ? input.openResponses.filter((entry): entry is string => typeof entry === "string").slice(0, 10)
+    : [];
+  const shownForMs = finiteMs(input.shownForMs) ?? undefined;
+  return {
+    distinctId,
+    createdAtMs,
+    input: {
+      surveyId: input.surveyId,
+      surveyKey: input.surveyKey as AdeSurveyKey,
+      answeredCount,
+      openResponses,
+      ...(shownForMs !== undefined ? { shownForMs } : {}),
+    },
+  };
+}
+
 function normalizeSurveyState(value: unknown, nowMs: number, firstSeenFallbackMs: () => number): SurveyState {
   const raw = value && typeof value === "object" ? value as Partial<SurveyState> : {};
   const shown: Record<string, number> = {};
@@ -385,6 +426,7 @@ function normalizeSurveyState(value: unknown, nowMs: number, firstSeenFallbackMs
           surveys: slimSurveysForCache({ surveys: raw.cache.surveys }),
         }
       : null,
+    pendingReward: normalizePendingReward(raw.pendingReward, nowMs),
   };
 }
 
@@ -400,13 +442,7 @@ export function defaultSurveyStateFile(productAnalyticsStateFile: string): strin
   return path.join(path.dirname(productAnalyticsStateFile), "product-analytics-surveys.json");
 }
 
-export type ClaimSurveyRewardInput = {
-  surveyId: string;
-  surveyKey: AdeSurveyKey;
-  answeredCount: number;
-  openResponses: string[];
-  shownForMs?: number;
-};
+export type ClaimSurveyRewardInput = CloudSurveyRewardRequest;
 
 export function createSurveyService(args: {
   stateFilePath: string;
@@ -610,7 +646,31 @@ export function createSurveyService(args: {
     return refresh;
   };
 
+  const retryPendingReward = async (): Promise<void> => {
+    if (!args.claimReward) return;
+    const state = read();
+    const pending = state.pendingReward;
+    if (!pending) return;
+    const distinctId = args.analytics.getDistinctId();
+    if (!distinctId || pending.distinctId !== distinctId) return;
+    try {
+      const outcome = await args.claimReward(pending.input);
+      if (outcome && outcome.status !== "unavailable") {
+        update((current) => {
+          if (current.pendingReward?.input.surveyId === pending.input.surveyId) {
+            current.pendingReward = null;
+          }
+        });
+      }
+    } catch (error) {
+      args.logger.warn("product_surveys.reward_retry_failed", {
+        errorKind: error instanceof Error ? error.name : "unknown",
+      });
+    }
+  };
+
   const getEligibleSurvey = async (): Promise<ProductSurvey | null> => {
+    if (analyticsOn()) await retryPendingReward();
     if (offeredThisLaunch || !analyticsOn()) return null;
     if (!launchNoted) noteLaunch();
     let state = read();
@@ -709,20 +769,34 @@ export function createSurveyService(args: {
         }
       }
     }
+    const rewardInput: ClaimSurveyRewardInput = {
+      surveyId: survey.id,
+      surveyKey: survey.key,
+      answeredCount: Object.keys(responses).length,
+      openResponses,
+      shownForMs: input.shownForMs,
+    };
+    const queuePendingReward = (): void => {
+      const distinctId = args.analytics.getDistinctId();
+      if (!distinctId) return;
+      update((current) => {
+        current.pendingReward = { distinctId, createdAtMs: now(), input: rewardInput };
+      });
+    };
     let reward: ProductSurveyRewardOutcome | undefined;
     try {
-      const claimed = await args.claimReward({
-        surveyId: survey.id,
-        surveyKey: survey.key,
-        answeredCount: Object.keys(responses).length,
-        openResponses,
-        shownForMs: input.shownForMs,
-      });
-      if (claimed) reward = claimed;
+      const claimed = await args.claimReward(rewardInput);
+      if (claimed && claimed.status !== "unavailable") {
+        reward = claimed;
+      } else {
+        queuePendingReward();
+        reward = claimed ?? { status: "unavailable", hours: 0 };
+      }
     } catch (error) {
       args.logger.warn("product_surveys.reward_failed", {
         errorKind: error instanceof Error ? error.name : "unknown",
       });
+      queuePendingReward();
       reward = { status: "unavailable", hours: 0 };
     }
     return { accepted: true, ...(reward ? { reward } : {}) };

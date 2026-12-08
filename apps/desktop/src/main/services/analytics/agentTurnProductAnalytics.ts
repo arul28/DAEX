@@ -502,7 +502,8 @@ export function openCodeProviderSource(provider: string, model: string | null | 
   const id = model?.trim();
   if (!id) return null;
 
-  const rest = id.startsWith("opencode/") ? id.slice("opencode/".length) : id;
+  const hasRegistryPrefix = id.startsWith("opencode/") && id.indexOf("/", "opencode/".length) > "opencode/".length;
+  const rest = hasRegistryPrefix ? id.slice("opencode/".length) : id;
   const slash = rest.indexOf("/");
   const openCodeProviderId = slash > 0 && slash < rest.length - 1 ? rest.slice(0, slash) : null;
   const openCodeModelId = openCodeProviderId ? rest.slice(slash + 1) : null;

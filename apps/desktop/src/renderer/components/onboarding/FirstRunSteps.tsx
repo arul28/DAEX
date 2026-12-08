@@ -18,9 +18,10 @@ const FirstRunWelcome = lazy(() => import("./FirstRunFlow").then((module) => ({ 
  * again" or a reload during setup).
  *
  * Welcome → Connect your agents → Bring your projects in. Skip leaves the
- * setup cards and marks the welcome dismissed; finishing marks it completed
- * and hands the projects setup added to `onFinish`. Either way the guided
- * tour still waits for the first project, with its own Skip.
+ * setup cards, marks the welcome dismissed, and skips the guided tour in one
+ * click; Escape dismisses the setup cards while keeping the guided tour ready;
+ * finishing marks setup completed and hands the projects setup added to
+ * `onFinish` with the guided tour ready for the first project.
  *
  * ADE Web shows only the welcome card (`welcomeOnly`), once per account, to
  * an account made since the web had onboarding (`WEB_WELCOME_SINCE`) that
@@ -50,7 +51,7 @@ export type FirstRunPhase = "checking" | FirstRunStepId | "done";
 
 export type FirstRunSteps = {
   phase: FirstRunPhase;
-  /** Only the welcome card (ADE Web): its skip link skips the tour, as there is no setup to skip. */
+  /** Only the welcome card (ADE Web): no local setup steps follow it. */
   welcomeOnly: boolean;
   /** Start over at the welcome card (the help menu's replay). */
   restart: () => void;

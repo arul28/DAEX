@@ -169,6 +169,58 @@ describe("copilot chat runtime", () => {
       decision: "decline",
     } as never);
     await expect(planWrite).resolves.toMatchObject({ copilotPersonAnswer: true, answer: { kind: "reject" } });
+
+    // `fallback: "ask"` is never bypassed by `full-auto` mode, `requestSandboxBypass`,
+    // symlink targets escaping `sandboxRoot`, or `toolName` shadowing `kind`.
+    const sandboxDir = fs.realpathSync(fs.mkdtempSync(path.join(tmpHomeRoot, "copilot-sandbox-")));
+    const insideFile = path.join(sandboxDir, "src", "a.ts");
+    const escapeLink = path.join(sandboxDir, "escape-link");
+    const outsideTarget = path.join(tmpHomeRoot, "copilot-outside.txt");
+    fs.writeFileSync(outsideTarget, "secret");
+    fs.symlinkSync(outsideTarget, escapeLink);
+    const strictChat = await openCopilotChat("full-auto", {
+      permissionPolicy: {
+        deniedTools: ["shell"],
+        sandboxRoot: sandboxDir,
+        fallback: "ask",
+      },
+    });
+    // `toolName: "bash"` cannot shadow `deniedTools: ["shell"]`.
+    await expect(strictChat.ask({ kind: "shell", toolName: "bash", fullCommandText: "ls" })).resolves.toMatchObject({
+      kind: "reject",
+    });
+    // Relative file with canonical `resolvedPath` inside `sandboxRoot` is auto-allowed.
+    await expect(strictChat.ask({ kind: "write", fileName: "src/a.ts", resolvedPath: insideFile })).resolves.toEqual({
+      kind: "approve-once",
+      approvedInteractively: false,
+    });
+    // Real symlink inside `sandboxRoot` pointing outside must prompt instead of auto-approving.
+    const symlinkEscape = strictChat.ask({ kind: "write", fileName: escapeLink });
+    await waitFor(() => strictChat.cards().length === 1);
+    const symlinkCard = strictChat.cards()[0]!.event as { itemId: string };
+    await strictChat.harness.service.respondToInput({
+      sessionId: strictChat.session.id,
+      itemId: symlinkCard.itemId,
+      decision: "decline",
+    } as never);
+    await expect(symlinkEscape).resolves.toMatchObject({ copilotPersonAnswer: true, answer: { kind: "reject" } });
+    // Explicit `requestSandboxBypass: true` must prompt even when `resolvedPath` is inside `sandboxRoot`.
+    const bypassAsk = strictChat.ask({
+      kind: "write",
+      fileName: "src/a.ts",
+      resolvedPath: insideFile,
+      requestSandboxBypass: true,
+    });
+    await waitFor(() => strictChat.cards().length === 2);
+    const bypassCard = strictChat.cards()[1]!.event as { itemId: string };
+    await strictChat.harness.service.respondToInput({
+      sessionId: strictChat.session.id,
+      itemId: bypassCard.itemId,
+      decision: "decline",
+    } as never);
+    await expect(bypassAsk).resolves.toMatchObject({ copilotPersonAnswer: true, answer: { kind: "reject" } });
+    // Capability report for Copilot reports `best-effort` rather than `unsupported`.
+    expect(strictChat.session.permissionCapability?.level).toBe("best-effort");
   });
 
   // Who answered decides whether Copilot records the decision as the

@@ -2,20 +2,30 @@ import { captureCloudAction, type CloudWaitUntil } from "./analytics";
 import {
   CLOUD_PATHS,
   CLOUD_SURVEY_REWARD_COOLDOWN_DAYS,
+  CLOUD_SURVEY_REWARD_KEYS,
   CLOUD_SURVEY_REWARD_LIFETIME_LIMIT,
   CLOUD_SURVEY_REWARD_MILLI,
   CLOUD_SURVEY_REWARD_MIN_ACCOUNT_AGE_DAYS,
   CLOUD_SURVEY_REWARD_MIN_FEEDBACK_CHARS,
   CLOUD_SURVEY_REWARD_MIN_SHOWN_MS,
   CLOUD_SURVEY_REWARD_REASON,
-  type CloudSurveyRewardKey,
   type CloudSurveyRewardReason,
   type CloudSurveyRewardResult,
+  type CloudSurveyRewardStatus,
 } from "./contract";
-import { readClerkUser } from "./email";
 import { readComputerSignal, serverComputerHash } from "./freePlan";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson, tooManyRequests } from "./http";
-import { loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type AccountRow, type CloudEnv } from "./store";
+import {
+  GRANT_LANDED_SQL,
+  isProduction,
+  loadAccount,
+  logCloud,
+  planIdOf,
+  reportCloudFailure,
+  resolveAccountCreatedAt,
+  takeRequest,
+  type CloudEnv,
+} from "./store";
 
 /**
  * In-app survey rewards (`POST /cloud/surveys/reward`): grants 5 earned
@@ -28,42 +38,106 @@ import { loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type 
  *   requests without a machine id cannot farm rewards.
  * - Requires genuine open-text feedback (`isGenuineSurveyFeedback`) and a
  *   minimum dwell time on the survey card (`CLOUD_SURVEY_REWARD_MIN_SHOWN_MS`).
- * - Account must be at least 3 days old (from Clerk creation time), have real
- *   product activity (a registered machine, seen computer, or saved cloud chat),
- *   and not be refused on a shared free-plan computer.
+ * - Account must be active (not deleted), at least 3 days old (from Clerk
+ *   creation time), have real product activity (a registered machine, seen
+ *   computer, or saved cloud chat), and not share a computer already claimed
+ *   by another account on the free plan.
  * - One reward per `(survey_id, computer_hash)` and per `(user_id, survey_id)`,
  *   at most one reward every 60 days per account and per computer, and a
  *   lifetime cap of 3 rewards per account and per computer.
- * - Race-safe: the D1 batch enforces all caps and unique keys inside one
- *   transaction and recomputes `earned_granted_milli` from `cloud_earned_hours`.
+ * - Race-safe: the D1 batch enforces all caps, deletion guard, and unique keys
+ *   inside one transaction and recomputes `earned_granted_milli` only when the
+ *   grant row actually landed in this request.
  */
 
 const DAY_MS = 24 * 60 * 60_000;
 const MIN_ACCOUNT_AGE_MS = CLOUD_SURVEY_REWARD_MIN_ACCOUNT_AGE_DAYS * DAY_MS;
 const COOLDOWN_MS = CLOUD_SURVEY_REWARD_COOLDOWN_DAYS * DAY_MS;
 const SURVEY_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
-const SURVEY_KEYS: ReadonlySet<string> = new Set<CloudSurveyRewardKey>(["pmf", "returning", "early"]);
+const SURVEY_KEYS: ReadonlySet<string> = new Set(CLOUD_SURVEY_REWARD_KEYS);
 const MAX_OPEN_RESPONSES = 10;
 const MAX_OPEN_RESPONSE_CHARS = 2_000;
 const MIN_DISTINCT_WORDS = 4;
 const MIN_UNIQUE_CHARS = 8;
+const MIN_UNIQUE_CJK_CHARS = 10;
 const MAX_SINGLE_CHAR_SHARE = 0.4;
 const MIN_DISTINCT_WORD_RATIO = 0.5;
+const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+const SURVEY_NAME_KEY_RE = /^\s*\[ade:([a-z]+)\]/i;
+const SURVEY_LIST_CACHE_MS = 5 * 60_000;
+const SURVEY_LIST_TIMEOUT_MS = 3_000;
 
-const CLERK_RETRY_MS = 10 * 60_000;
-const clerkRetryAt = new Map<string, number>();
+let activeSurveyCache: { key: string; fetchedAt: number; surveys: Map<string, string> } | null = null;
+
+/**
+ * Verifies `(surveyId, surveyKey)` against PostHog's public active surveys list
+ * when `POSTHOG_PROJECT_TOKEN` is configured, so fabricated survey IDs cannot
+ * claim Cloud hours. Cached for 5 minutes per isolate; fails closed if PostHog
+ * is unreachable while configured.
+ */
+async function verifyActivePostHogSurvey(
+  env: CloudEnv,
+  surveyId: string,
+  surveyKey: string,
+  now: number,
+): Promise<"valid" | "invalid" | "unavailable"> {
+  const token = env.POSTHOG_PROJECT_TOKEN?.trim();
+  if (!token) return "valid";
+  const host = (env.POSTHOG_HOST?.trim() || "https://us.i.posthog.com").replace(/\/+$/, "");
+  const cacheKey = `${host}|${token}`;
+  if (activeSurveyCache && activeSurveyCache.key === cacheKey && now - activeSurveyCache.fetchedAt < SURVEY_LIST_CACHE_MS) {
+    return activeSurveyCache.surveys.get(surveyId) === surveyKey ? "valid" : "invalid";
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SURVEY_LIST_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${host}/api/surveys/?token=${encodeURIComponent(token)}`, {
+      method: "GET",
+      headers: { accept: "application/json" },
+      signal: controller.signal,
+    });
+    if (!response.ok) return "unavailable";
+    const payload = await response.json() as { surveys?: unknown };
+    const rawList = Array.isArray(payload?.surveys) ? payload.surveys : [];
+    const surveys = new Map<string, string>();
+    for (const item of rawList) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      if (rec.archived === true) continue;
+      const id = typeof rec.id === "string" ? rec.id.trim() : "";
+      const name = typeof rec.name === "string" ? rec.name : "";
+      const startDate = typeof rec.start_date === "string" ? Date.parse(rec.start_date) : Number.NaN;
+      const endDate = typeof rec.end_date === "string" ? Date.parse(rec.end_date) : Number.NaN;
+      if (!id || !Number.isFinite(startDate) || startDate > now) continue;
+      if (Number.isFinite(endDate) && endDate <= now) continue;
+      const match = SURVEY_NAME_KEY_RE.exec(name);
+      const key = match?.[1]?.toLowerCase() ?? "";
+      if (key && SURVEY_KEYS.has(key)) surveys.set(id, key);
+    }
+    activeSurveyCache = { key: cacheKey, fetchedAt: now, surveys };
+    return surveys.get(surveyId) === surveyKey ? "valid" : "invalid";
+  } catch (error) {
+    reportCloudFailure("cloud.survey_reward.posthog_verify_failed", {
+      message: error instanceof Error ? error.name : "unknown",
+    }, "cloud-survey-rewards");
+    return "unavailable";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const SURVEY_CREATED_AT_SCOPE = {
+  failureEvent: "cloud.survey_reward.clerk_read_failed",
+  fingerprint: "cloud-survey-rewards",
+  fallbackEvent: "cloud.survey_reward.created_at_fallback",
+} as const;
 
 type Ctx = { now: number; waitUntil: CloudWaitUntil };
-
-const GRANT_LANDED_SQL = `
-  update cloud_accounts set
-    earned_granted_milli = (select coalesce(sum(milli), 0) from cloud_earned_hours g where g.user_id = cloud_accounts.user_id),
-    hours_restored_at = case when warned_zero_at is not null then ? else hours_restored_at end,
-    warned_zero_at = null, updated_at = ?`;
 
 /**
  * Whether at least one open-text answer looks like genuine human feedback
  * rather than empty, gibberish, repeated characters, or repeated filler words.
+ * Supports both space-delimited scripts and CJK scripts without spaces.
  */
 export function isGenuineSurveyFeedback(responses: readonly string[]): boolean {
   for (const raw of responses) {
@@ -71,48 +145,41 @@ export function isGenuineSurveyFeedback(responses: readonly string[]): boolean {
     const normalized = raw.trim().replace(/\s+/g, " ");
     if (normalized.length < CLOUD_SURVEY_REWARD_MIN_FEEDBACK_CHARS) continue;
 
-    // Extract alphabetic/Unicode letter words of at least 2 letters.
-    const words = normalized
-      .toLowerCase()
-      .match(/\p{L}{2,}/gu) ?? [];
+    const chars = [...normalized.toLowerCase().replace(/\s/g, "")];
+    if (chars.length < MIN_UNIQUE_CHARS) continue;
+    const charCounts = new Map<string, number>();
+    let maxCharCount = 0;
+    for (const ch of chars) {
+      const next = (charCounts.get(ch) ?? 0) + 1;
+      charCounts.set(ch, next);
+      if (next > maxCharCount) maxCharCount = next;
+    }
+    if (charCounts.size < MIN_UNIQUE_CHARS) continue;
+    if (maxCharCount / chars.length > MAX_SINGLE_CHAR_SHARE) continue;
+
+    // Non-space-delimited CJK scripts: require diverse CJK characters directly.
+    const cjkChars = normalized.match(CJK_CHAR_RE) ?? [];
+    if (cjkChars.length >= MIN_UNIQUE_CJK_CHARS && new Set(cjkChars).size >= MIN_UNIQUE_CJK_CHARS) {
+      return true;
+    }
+
+    // Space-delimited scripts: require diverse letter words and no repeated filler spam.
+    const words = normalized.toLowerCase().match(/\p{L}{2,}/gu) ?? [];
     if (words.length < MIN_DISTINCT_WORDS) continue;
     const distinctWords = new Set(words);
     if (distinctWords.size < MIN_DISTINCT_WORDS) continue;
     if (distinctWords.size / words.length < MIN_DISTINCT_WORD_RATIO) continue;
-
-    // Reject single-character or tiny-alphabet keyboard mashing.
-    const letters = normalized.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
-    if (letters.length < CLOUD_SURVEY_REWARD_MIN_FEEDBACK_CHARS - 5) continue;
-    const counts = new Map<string, number>();
-    for (const ch of letters) counts.set(ch, (counts.get(ch) ?? 0) + 1);
-    if (counts.size < MIN_UNIQUE_CHARS) continue;
-    const maxChar = Math.max(...counts.values());
-    if (maxChar / letters.length > MAX_SINGLE_CHAR_SHARE) continue;
 
     return true;
   }
   return false;
 }
 
-async function accountCreatedAt(env: CloudEnv, account: AccountRow, now: number): Promise<number> {
-  if (account.account_created_at != null) return account.account_created_at;
-  if ((clerkRetryAt.get(account.user_id) ?? 0) > now) return account.created_at;
-  const facts = await readClerkUser(env, account.user_id).catch((error: unknown) => {
-    reportCloudFailure("cloud.survey_reward.clerk_read_failed", { message: error instanceof Error ? error.name : "unknown" }, "cloud-survey-rewards");
-    return null;
-  });
-  if (!facts) {
-    if (clerkRetryAt.size > 10_000) clerkRetryAt.clear();
-    clerkRetryAt.set(account.user_id, now + CLERK_RETRY_MS);
-    return account.created_at;
-  }
-  const createdAt = facts.createdAt ?? account.created_at;
-  await env.DB.prepare("update cloud_accounts set account_created_at = ? where user_id = ?").bind(createdAt, account.user_id).run();
-  account.account_created_at = createdAt;
-  return createdAt;
-}
-
-function outcome(status: CloudSurveyRewardResult["status"], reason?: CloudSurveyRewardReason, milli = 0): Response {
+function outcome(
+  status: CloudSurveyRewardStatus,
+  reason?: CloudSurveyRewardReason,
+  milli = 0,
+): Response {
   const result: CloudSurveyRewardResult = {
     status,
     milli,
@@ -126,6 +193,7 @@ type EligibilityRow = {
   has_machine: number;
   has_computer: number;
   has_chat: number;
+  free_claimed_by_other: number;
   same_survey_user: number;
   same_survey_computer: number;
   user_count: number;
@@ -156,33 +224,46 @@ async function claimSurveyReward(request: Request, env: CloudEnv, userId: string
     .filter((entry): entry is string => typeof entry === "string")
     .map((entry) => entry.slice(0, MAX_OPEN_RESPONSE_CHARS));
 
-  if (shownForMs != null && shownForMs < CLOUD_SURVEY_REWARD_MIN_SHOWN_MS) {
-    logCloud("cloud.survey_reward.refused", { userId, surveyKey, reason: "too_fast" });
-    return outcome("ineligible", "too_fast");
-  }
+  const refuse = (reason: CloudSurveyRewardReason, status: CloudSurveyRewardStatus = "ineligible"): Response => {
+    logCloud("cloud.survey_reward.refused", { userId, surveyKey, reason });
+    return outcome(status, reason);
+  };
 
+  if (shownForMs == null || shownForMs < CLOUD_SURVEY_REWARD_MIN_SHOWN_MS) {
+    return refuse("too_fast");
+  }
   if (!isGenuineSurveyFeedback(openResponses)) {
-    logCloud("cloud.survey_reward.refused", { userId, surveyKey, reason: "needs_detail" });
-    return outcome("needs_detail", "needs_detail");
+    return refuse("needs_detail", "needs_detail");
+  }
+  const surveyCheck = await verifyActivePostHogSurvey(env, surveyId, surveyKey, ctx.now);
+  if (surveyCheck === "invalid") {
+    return refuse("invalid_survey");
+  }
+  if (surveyCheck === "unavailable") {
+    return fail("service_unavailable", "Survey rewards are temporarily unavailable.", 503);
   }
 
   const computerSignal = readComputerSignal(request);
   if (!computerSignal || computerSignal.kind !== "id") {
-    logCloud("cloud.survey_reward.refused", { userId, surveyKey, reason: "computer_required" });
-    return outcome("ineligible", "computer_required");
+    return refuse("computer_required");
+  }
+  if (isProduction(env) && !env.CLOUD_CHAT_MASTER_KEY?.trim()) {
+    reportCloudFailure("cloud.survey_reward.computer_key_missing", {}, "cloud-survey-rewards");
+    return fail("service_unavailable", "Survey rewards are temporarily unavailable.", 503);
   }
   const computerHash = await serverComputerHash(env, computerSignal.clientHash);
   const account = await loadAccount(env, userId, ctx.now);
 
+  if (account.deleted_at != null) {
+    return refuse("no_activity");
+  }
   if (account.free_refused_at != null) {
-    logCloud("cloud.survey_reward.refused", { userId, surveyKey, reason: "computer_already_claimed" });
-    return outcome("ineligible", "computer_already_claimed");
+    return refuse("computer_already_claimed");
   }
 
-  const createdAt = await accountCreatedAt(env, account, ctx.now);
+  const createdAt = await resolveAccountCreatedAt(env, account, ctx.now, SURVEY_CREATED_AT_SCOPE);
   if (ctx.now - createdAt < MIN_ACCOUNT_AGE_MS) {
-    logCloud("cloud.survey_reward.refused", { userId, surveyKey, reason: "account_too_new" });
-    return outcome("ineligible", "account_too_new");
+    return refuse("account_too_new");
   }
 
   const eligibility = await env.DB.prepare(`
@@ -190,6 +271,7 @@ async function claimSurveyReward(request: Request, env: CloudEnv, userId: string
       exists (select 1 from machines where user_id = ?1) as has_machine,
       exists (select 1 from cloud_account_computers where user_id = ?1) as has_computer,
       exists (select 1 from cloud_chat_copies where user_id = ?1) as has_chat,
+      exists (select 1 from cloud_free_plan_claims where computer_hash = ?3 and user_id != ?1) as free_claimed_by_other,
       exists (select 1 from cloud_earned_hours where user_id = ?1 and reason = '${CLOUD_SURVEY_REWARD_REASON}' and reference = ?2) as same_survey_user,
       exists (select 1 from cloud_survey_rewards where survey_id = ?2 and computer_hash = ?3) as same_survey_computer,
       (select count(*) from cloud_survey_rewards where user_id = ?1) as user_count,
@@ -198,10 +280,12 @@ async function claimSurveyReward(request: Request, env: CloudEnv, userId: string
       (select max(created_at) from cloud_survey_rewards where computer_hash = ?3) as computer_last_at
   `).bind(userId, surveyId, computerHash).first<EligibilityRow>();
 
+  if (eligibility?.free_claimed_by_other) {
+    return refuse("computer_already_claimed");
+  }
   const hasActivity = Boolean(eligibility?.has_machine || eligibility?.has_computer || eligibility?.has_chat);
   if (!hasActivity) {
-    logCloud("cloud.survey_reward.refused", { userId, surveyKey, reason: "no_activity" });
-    return outcome("ineligible", "no_activity");
+    return refuse("no_activity");
   }
   if (eligibility?.same_survey_user || eligibility?.same_survey_computer) {
     return outcome("already_claimed", "already_claimed");
@@ -209,24 +293,25 @@ async function claimSurveyReward(request: Request, env: CloudEnv, userId: string
   const userCount = Number(eligibility?.user_count ?? 0);
   const computerCount = Number(eligibility?.computer_count ?? 0);
   if (userCount >= CLOUD_SURVEY_REWARD_LIFETIME_LIMIT || computerCount >= CLOUD_SURVEY_REWARD_LIFETIME_LIMIT) {
-    logCloud("cloud.survey_reward.refused", { userId, surveyKey, reason: "cap_reached" });
-    return outcome("ineligible", "cap_reached");
+    return refuse("cap_reached");
   }
   const cooldownCutoff = ctx.now - COOLDOWN_MS;
   const userLast = eligibility?.user_last_at != null ? Number(eligibility.user_last_at) : null;
   const computerLast = eligibility?.computer_last_at != null ? Number(eligibility.computer_last_at) : null;
   if ((userLast != null && userLast > cooldownCutoff) || (computerLast != null && computerLast > cooldownCutoff)) {
-    logCloud("cloud.survey_reward.refused", { userId, surveyKey, reason: "cooldown" });
-    return outcome("ineligible", "cooldown");
+    return refuse("cooldown");
   }
 
-  // Race-safe atomic grant: re-checks unique keys, cooldown and lifetime caps
-  // inside the transaction so concurrent requests can never grant twice.
+  // Race-safe atomic grant: re-checks deletion, shared-computer free-plan claim,
+  // unique keys, cooldown and lifetime caps inside one D1 transaction, and only
+  // updates cloud_accounts when this exact request's earned-hours row landed.
   const batch = await env.DB.batch([
     env.DB.prepare(`
       insert into cloud_survey_rewards (survey_id, computer_hash, user_id, created_at)
       select ?1, ?2, ?3, ?4
-      where not exists (select 1 from cloud_earned_hours where user_id = ?3 and reason = '${CLOUD_SURVEY_REWARD_REASON}' and reference = ?1)
+      where not exists (select 1 from cloud_accounts where user_id = ?3 and deleted_at is not null)
+        and not exists (select 1 from cloud_free_plan_claims where computer_hash = ?2 and user_id != ?3)
+        and not exists (select 1 from cloud_earned_hours where user_id = ?3 and reason = '${CLOUD_SURVEY_REWARD_REASON}' and reference = ?1)
         and (select count(*) from cloud_survey_rewards where user_id = ?3) < ?5
         and (select count(*) from cloud_survey_rewards where computer_hash = ?2) < ?5
         and not exists (select 1 from cloud_survey_rewards where user_id = ?3 and created_at > ?6)
@@ -242,7 +327,8 @@ async function claimSurveyReward(request: Request, env: CloudEnv, userId: string
     env.DB.prepare(`
       ${GRANT_LANDED_SQL}
       where user_id = ?3
-        and exists (select 1 from cloud_earned_hours where user_id = ?3 and reason = '${CLOUD_SURVEY_REWARD_REASON}' and reference = ?4)
+        and deleted_at is null
+        and exists (select 1 from cloud_earned_hours where user_id = ?3 and reason = '${CLOUD_SURVEY_REWARD_REASON}' and reference = ?4 and created_at = ?1)
     `).bind(ctx.now, ctx.now, userId, surveyId),
   ]);
 

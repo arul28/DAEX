@@ -293,7 +293,17 @@ export const PERMISSION_POLICY_SUPPORT = {
     mechanism: "none — MSP selects one of Muse's preconfigured approval modes; it takes no rule set",
     residual: null,
   },
-} as const satisfies Record<ShippedProvider, PermissionPolicySupport>;
+  copilot: {
+    level: "best-effort",
+    mechanism:
+      "Copilot SDK onPermissionRequest gate evaluates deniedTools, allowedTools, "
+      + "autoApproveMcpServers, and sandboxRoot file containment on every permission request.",
+    residual:
+      "Requests marked managedApprovalRequired, sandbox bypass escalations, and mutating requests "
+      + "in plan mode still require explicit approval, and built-in actions Copilot executes without "
+      + "calling onPermissionRequest do not reach the policy gate.",
+  },
+} as const satisfies Record<ShippedProvider | "copilot", PermissionPolicySupport>;
 
 /**
  * The only way to read a table. `hasOwnProperty` rather than a bare index:
@@ -302,12 +312,12 @@ export const PERMISSION_POLICY_SUPPORT = {
  * function the callers below would read `.level` off.
  */
 function tableRow<T>(
-  table: Readonly<Record<ShippedProvider, T>>,
+  table: Readonly<Record<string, T>>,
   provider: AgentChatProvider | string,
 ): T | null {
   if (typeof provider !== "string") return null;
   if (!Object.prototype.hasOwnProperty.call(table, provider)) return null;
-  return table[provider as ShippedProvider];
+  return table[provider] ?? null;
 }
 
 export function instructionsSupport(
@@ -541,18 +551,6 @@ export function resolvePermissionCapability(
     };
   }
   if (provider === "claude") return resolveClaudePermissionCapability(policy, context);
-  if (provider === "copilot") {
-    return {
-      level: "best-effort",
-      mechanism:
-        "Copilot SDK onPermissionRequest gate evaluates deniedTools, allowedTools, "
-        + "autoApproveMcpServers, and sandboxRoot file containment on every permission request.",
-      residual:
-        "Requests marked managedApprovalRequired and mutating requests in plan mode still require "
-        + "explicit approval, and built-in actions Copilot executes without calling onPermissionRequest "
-        + "do not reach the policy gate.",
-    };
-  }
   return {
     level: support.level,
     mechanism: support.mechanism,

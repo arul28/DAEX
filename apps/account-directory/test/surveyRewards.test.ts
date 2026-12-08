@@ -26,7 +26,7 @@ function makeEnv(db: ReturnType<typeof sqliteD1>): CloudEnv {
     CLERK_ISSUER: ISSUER,
     CLERK_OAUTH_CLIENT_ID: OAUTH_CLIENT_ID,
     CLERK_SECRET_KEY: "sk_test_survey",
-    CLOUD_COMPUTER_HASH_SECRET: "hmac-secret-survey-test",
+    CLOUD_CHAT_MASTER_KEY: "hmac-secret-survey-test",
     PUSH_RELAY_URL: RELAY,
     DIRECTORY_AUTH_SECRET: "relay-secret-test",
     ACTIVITY_RELAY: { fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }) },
@@ -66,7 +66,7 @@ async function claimReward(
     surveyKey?: "pmf" | "returning" | "early";
     answeredCount?: number;
     openResponses?: readonly string[];
-    shownForMs?: number;
+    shownForMs?: number | null;
     now?: number;
   } = {},
 ) {
@@ -88,7 +88,7 @@ async function claimReward(
           surveyKey: args.surveyKey ?? "pmf",
           answeredCount: args.answeredCount ?? 2,
           openResponses: args.openResponses ?? [GOOD_FEEDBACK],
-          shownForMs: args.shownForMs ?? 12_000,
+          ...(args.shownForMs === null ? {} : { shownForMs: args.shownForMs ?? 12_000 }),
         }),
       }),
       env,
@@ -127,6 +127,7 @@ describe("POST /cloud/surveys/reward", () => {
     ["repeated character gibberish", { openResponses: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] }, "needs_detail", "needs_detail"],
     ["repeated word spam", { openResponses: ["great great great great great great great great"] }, "needs_detail", "needs_detail"],
     ["automated fast submit", { shownForMs: 500 }, "ineligible", "too_fast"],
+    ["omitted dwell time", { shownForMs: null }, "ineligible", "too_fast"],
     ["missing physical computer header", { computer: null }, "ineligible", "computer_required"],
   ] as const)("rejects %s without crediting hours", async (_label, overrides, expectedStatus, expectedReason) => {
     const db = sqliteD1();
@@ -201,5 +202,33 @@ describe("POST /cloud/surveys/reward", () => {
     await deleteCloudAccount(env, "user_alpha");
     expect((await claimReward(env, { userId: "user_alt", surveyId: "s-5", computer: COMPUTER_A, now: t4 + 2_000 })).body)
       .toEqual({ status: "ineligible", milli: 0, hours: 0, reason: "cap_reached" });
+  });
+
+  it("verifies active PostHog surveys when POSTHOG_PROJECT_TOKEN is configured and rejects fabricated IDs", async () => {
+    const db = sqliteD1();
+    const env = { ...makeEnv(db), POSTHOG_PROJECT_TOKEN: "phc_live_survey_check", POSTHOG_HOST: "https://posthog.test" };
+    seedActiveMachine(db, "user_alpha", "mach_ph");
+    const realFetch = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.startsWith(`${CLERK}/users/`)) {
+        return new Response(JSON.stringify({ id: "user_alpha", created_at: NOW - 10 * DAY_MS }), { status: 200 });
+      }
+      if (url === "https://posthog.test/api/surveys/?token=phc_live_survey_check") {
+        return new Response(JSON.stringify({
+          surveys: [
+            { id: "real-pmf-survey", name: "[ade:pmf] How would you feel without DAEX?", start_date: new Date(NOW - DAY_MS).toISOString(), end_date: null, archived: false },
+          ],
+        }), { status: 200 });
+      }
+      return realFetch(input, init);
+    });
+
+    const forged = await claimReward(env, { userId: "user_alpha", surveyId: "invented-id", surveyKey: "pmf" });
+    expect(forged.body).toEqual({ status: "ineligible", milli: 0, hours: 0, reason: "invalid_survey" });
+    expect(db.rows("select * from cloud_earned_hours")).toHaveLength(0);
+
+    const real = await claimReward(env, { userId: "user_alpha", surveyId: "real-pmf-survey", surveyKey: "pmf" });
+    expect(real.body).toEqual({ status: "granted", milli: CLOUD_SURVEY_REWARD_MILLI, hours: 5 });
   });
 });

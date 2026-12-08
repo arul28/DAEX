@@ -161,19 +161,37 @@ export function copilotShellRequestReadsOnly(request: Record<string, unknown>, p
   return request.shellType === "powershell" && shellCommandIsReadOnly(request.fullCommandText, "powershell");
 }
 
+function isAbsoluteAnyPlatform(candidate: string): boolean {
+  return candidate.startsWith("/") || candidate.startsWith("\\\\") || /^[A-Za-z]:[\\/]/.test(candidate);
+}
+
 function copilotRequestPaths(request: Record<string, unknown>, prompt: Record<string, unknown> | null): string[] {
   const paths: string[] = [];
   const push = (value: unknown): void => {
     const candidate = text(value);
     if (candidate && !paths.includes(candidate)) paths.push(candidate);
   };
-  push(request.fileName);
-  push(request.path);
-  push(prompt?.fileName);
-  push(prompt?.path);
+  const resolved = text(request.resolvedPath) ?? text(prompt?.resolvedPath);
+  if (resolved) push(resolved);
+  // Keep absolute fileName/path alongside resolvedPath so a symlink inside
+  // sandboxRoot pointing outside fails containment; drop a relative fileName
+  // when resolvedPath already gives its canonical location (no cwd is passed).
+  for (const raw of [request.fileName, request.path, prompt?.fileName, prompt?.path]) {
+    const candidate = text(raw);
+    if (!candidate) continue;
+    if (!resolved || isAbsoluteAnyPlatform(candidate)) push(candidate);
+  }
   for (const list of [request.paths, prompt?.paths]) {
     if (!Array.isArray(list)) continue;
     for (const entry of list) push(entry);
+  }
+  for (const edits of [request.fileEdits, prompt?.fileEdits]) {
+    if (!Array.isArray(edits)) continue;
+    for (const entry of edits) {
+      const edit = record(entry);
+      push(record(edit?.before)?.path);
+      push(record(edit?.after)?.path);
+    }
   }
   return paths;
 }
@@ -186,9 +204,15 @@ function copilotRequestPaths(request: Record<string, unknown>, prompt: Record<st
  * Mirrors Claude's `canUseTool` rules:
  * - Never passes `cwd` to `sandboxRoot`, so a shell command inside the lane
  *   worktree is not silently allowed unless explicitly named in `allowedTools`.
+ * - Includes `resolvedPath` and `fileEdits` targets so symlink and rename
+ *   escapes cannot bypass `sandboxRoot`, and never auto-approves an explicit
+ *   `requestSandboxBypass` escalation.
  * - For MCP requests without a tool name, delegates to
  *   `evaluateMcpToolApprovalPolicy` so partial denies stay on the refusing side
  *   and single-tool rules never over-allow the whole server.
+ * - For non-MCP requests carrying a `toolName` distinct from `kind`, evaluates
+ *   both names with deny-takes-precedence so `deniedTools: ["shell"]` cannot
+ *   be shadowed by a tool name like `"bash"`.
  * - In `plan` mode, never turns a mutating request into `"allow"` (only reads
  *   and DAEX-verified read-only shell commands may auto-approve).
  */
@@ -196,45 +220,62 @@ export function evaluateCopilotPermissionPolicy(
   policy: AgentChatPermissionPolicy,
   request: Record<string, unknown>,
   prompt: Record<string, unknown> | null,
-  options: { planMode?: boolean; platform?: PermissionPolicyPlatform } = {},
+  options: {
+    planMode?: boolean;
+    platform?: PermissionPolicyPlatform;
+    /** Real-filesystem path resolver (symlink-aware). Returns canonical path inside `sandboxRoot` or null on escape. */
+    resolvePath?: (sandboxRoot: string, candidate: string) => string | null;
+  } = {},
 ): PermissionPolicyDecision {
   const kind = text(request.kind) ?? text(prompt?.kind) ?? "tool";
-  const paths = copilotRequestPaths(request, prompt);
-  let decision: PermissionPolicyDecision;
+  const rawToolName = text(request.toolName) ?? text(prompt?.toolName) ?? null;
+  const rawPaths = copilotRequestPaths(request, prompt);
+  let effectivePolicy = policy;
+  let paths = rawPaths;
+  if (policy.sandboxRoot && options.resolvePath && rawPaths.length > 0) {
+    const resolved: string[] = [];
+    let escaped = false;
+    for (const candidate of rawPaths) {
+      const real = options.resolvePath(policy.sandboxRoot, candidate);
+      if (!real) {
+        escaped = true;
+        break;
+      }
+      resolved.push(real);
+    }
+    if (escaped) {
+      // Symlink or unresolvable target escapes sandboxRoot: drop sandboxRoot
+      // containment so only explicit allowedTools/deniedTools/fallback decide.
+      effectivePolicy = { ...policy, sandboxRoot: undefined };
+      paths = [];
+    } else {
+      paths = resolved;
+    }
+  }
+  const evalOne = (toolName: string): PermissionPolicyDecision => evaluatePermissionPolicy(effectivePolicy, {
+    toolName,
+    provider: "copilot",
+    paths,
+    ...(options.platform ? { platform: options.platform } : {}),
+  });
 
+  let decision: PermissionPolicyDecision;
   if (kind === "mcp") {
     const serverName = text(request.serverName) ?? text(prompt?.serverName);
-    const toolName = text(request.toolName) ?? text(prompt?.toolName) ?? null;
-    if (serverName) {
-      decision = toolName
-        ? evaluatePermissionPolicy(policy, {
-            toolName: `mcp:${serverName}:${toolName}`,
-            provider: "copilot",
-            paths,
-            ...(options.platform ? { platform: options.platform } : {}),
-          })
-        : evaluateMcpToolApprovalPolicy(policy, serverName, null);
-    } else {
-      decision = evaluatePermissionPolicy(policy, {
-        toolName: toolName ?? "mcp",
-        provider: "copilot",
-        paths,
-        ...(options.platform ? { platform: options.platform } : {}),
-      });
-    }
+    decision = serverName
+      ? (rawToolName ? evalOne(`mcp:${serverName}:${rawToolName}`) : evaluateMcpToolApprovalPolicy(effectivePolicy, serverName, null))
+      : evalOne(rawToolName ?? "mcp");
   } else {
-    const toolName = (kind === "custom-tool" ? text(request.toolName) ?? text(prompt?.toolName) : null)
-      ?? text(request.toolName)
-      ?? text(prompt?.toolName)
-      ?? kind;
-    decision = evaluatePermissionPolicy(policy, {
-      toolName,
-      provider: "copilot",
-      paths,
-      ...(options.platform ? { platform: options.platform } : {}),
-    });
+    const candidates = rawToolName && rawToolName.toLowerCase() !== kind.toLowerCase()
+      ? [rawToolName, kind]
+      : [rawToolName ?? kind];
+    const verdicts = candidates.map(evalOne);
+    decision = verdicts.includes("deny") ? "deny" : verdicts.includes("allow") ? "allow" : "ask";
   }
 
+  if (decision === "allow" && (request.requestSandboxBypass === true || prompt?.requestSandboxBypass === true)) {
+    return "ask";
+  }
   if (decision === "allow" && options.planMode) {
     const readOnly = kind === "read" || copilotShellRequestReadsOnly(request, true);
     if (!readOnly) return "ask";
