@@ -3206,13 +3206,15 @@ func workChatEventMergeKey(_ event: WorkChatEvent) -> String {
     return ["codex_state", turnId ?? "", title, message].joined(separator: "|")
   case .turnDiagnostics(_, _, let turnId):
     return ["turn_diagnostics", turnId ?? ""].joined(separator: "|")
-  case .codexTurnStalled(let message, _, let turnId, let sourceSessionId, let context):
+  case .codexTurnStalled(let message, let recoveryOptions, let turnId, let sourceSessionId, let context):
     return [
       "codex_turn_stalled",
       context.providerNeutral ? "provider_neutral" : "legacy",
       sourceSessionId ?? "",
       turnId ?? "",
       message,
+      // A Resume offer, its withdrawal and a later offer again are three events.
+      context.resumableReason.map { "\($0):\(recoveryOptions.isEmpty ? "withdrawn" : "offered"):\(context.detectedAt ?? "")" } ?? "",
     ].joined(separator: "|")
   case .codexTurnRecovery(_, let receipt, let turnId):
     return [

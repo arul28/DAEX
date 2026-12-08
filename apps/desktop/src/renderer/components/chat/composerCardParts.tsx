@@ -315,6 +315,8 @@ export function CardStatus({ text, testId }: { text: string | null; testId?: str
  * The card's frame for an agent's ask (agentCard): who asks (the provider's
  * logo and name, then the MCP server or subagent), the headline, the close
  * button, then the body. A server in DAEX's MCP catalogue wears its brand.
+ * A card in the transcript (turn health) has no close button and may bring
+ * its own tile and accent.
  */
 export function AgentCardFrame({
   askerFamily,
@@ -323,10 +325,12 @@ export function AgentCardFrame({
   headline,
   brand,
   tile,
+  accent,
   onDecline,
   responding,
   onKeyDown,
   testId,
+  className,
   children,
 }: {
   askerFamily: string;
@@ -335,24 +339,29 @@ export function AgentCardFrame({
   via?: readonly string[];
   headline: string;
   brand?: { accent: string; inkDark: boolean; banner: CSSProperties; mark: (size: number) => ReactNode } | null;
-  /** The tile's glyph when no catalogue brand applies (an MCP plug by default). */
+  /** The banner's tile when the card has no brand (default: a plug). */
   tile?: ReactNode;
-  onDecline: () => void;
+  /** The accent when the card has no brand. */
+  accent?: string;
+  /** Absent: no close button (the card is not the composer's). */
+  onDecline?: () => void;
   responding: boolean;
-  onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
+  onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
   testId: string;
+  className?: string;
   children: ReactNode;
 }) {
+  const cardAccent = brand?.accent ?? accent ?? "#8b7cf6";
   return (
     <div
       role="group"
       aria-label={headline}
       data-testid={testId}
       data-ink={brand?.inkDark ? "dark" : undefined}
-      className="ade-icc ade-mcpc ade-acf"
+      className={className ? `ade-icc ade-mcpc ade-acf ${className}` : "ade-icc ade-mcpc ade-acf"}
       style={{
-        ["--ig-accent" as string]: brand?.accent ?? "#8b7cf6",
-        ["--color-accent" as string]: brand?.accent ?? "#8b7cf6",
+        ["--ig-accent" as string]: cardAccent,
+        ["--color-accent" as string]: cardAccent,
       }}
       onKeyDown={onKeyDown}
       tabIndex={-1}
@@ -373,19 +382,21 @@ export function AgentCardFrame({
           </span>
           <span className="ade-icc-title ade-acf-headline">{headline}</span>
         </span>
-        <span className="ade-icc-banner-tools">
-          <button
-            type="button"
-            className="ade-icc-close"
-            disabled={responding}
-            title="Not now (Esc)"
-            aria-label="Not now"
-            data-testid={`${testId}-close`}
-            onClick={onDecline}
-          >
-            <X size={13} weight="bold" />
-          </button>
-        </span>
+        {onDecline ? (
+          <span className="ade-icc-banner-tools">
+            <button
+              type="button"
+              className="ade-icc-close"
+              disabled={responding}
+              title="Not now (Esc)"
+              aria-label="Not now"
+              data-testid={`${testId}-close`}
+              onClick={onDecline}
+            >
+              <X size={13} weight="bold" />
+            </button>
+          </span>
+        ) : null}
       </div>
       <div className="ade-icc-body">{children}</div>
     </div>

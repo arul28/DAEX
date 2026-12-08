@@ -610,6 +610,30 @@ export type NewSinceDividerRenderEvent = {
 };
 
 export type TurnDiagnosticsEvent = Extract<AgentChatEvent, { type: "turn_diagnostics" }>;
+export type TurnHealthCardSource = Extract<AgentChatEvent, { type: "turn_health" | "turn_resumable" }>;
+export type TurnHealthRecoveryEvent = Extract<AgentChatEvent, { type: "turn_recovery" }>;
+
+/**
+ * ONE turn-health card (agentCard body `turn_health`): the quiet card
+ * (`turn_health`: Restart / Keep waiting, Codex's nudge and retry, or "Still
+ * waiting on you") or the Resume offer for an interrupted turn
+ * (`turn_resumable`). The progress of the action taken on it
+ * (`turn_recovery`) joins the same row, so the card shows "Restarting…" and
+ * then becomes its own receipt. `supportedActions` on `health` are the only
+ * source of its buttons.
+ *
+ * Row keys: `turn-health:<turnId>:<detectedAt>` (a later silence in the same
+ * turn, after the card was answered, gets a row of its own) and
+ * `turn-resumable:<turnId>`. A chat has at most one Resume offer: a newer one
+ * replaces it, and a withdrawn one goes unless an action already left a
+ * receipt on it.
+ */
+export type TurnHealthCardRenderEvent = {
+  type: "turn_health_card";
+  turnId: string;
+  health: TurnHealthCardSource;
+  recovery: TurnHealthRecoveryEvent | null;
+};
 export type TurnRecoveryReceiptEvent = Extract<AgentChatEvent, { type: "turn_recovery" | "codex_turn_recovery" }>;
 
 /**
@@ -689,6 +713,7 @@ export type ChatTranscriptRenderEvent =
   | ScheduledWakeDividerRenderEvent
   | SpawnWakeDividerRenderEvent
   | TurnDetailsRenderEvent
+  | TurnHealthCardRenderEvent
   | TaskListRenderEvent;
 
 export type ChatTranscriptRenderEnvelope = {
@@ -921,7 +946,7 @@ type CollapseTranscriptContext = {
    * the window has none yet.
    */
   turnDetailsWindowRowIndex: number | null;
-  /** Actionable stalled-turn card keyed by turn id. */
+  /** Turn-health card rows: `health:<turnId>` for a quiet card, `resumable` for the chat's one Resume offer. */
   stalledRowIndexByTurn: Map<string, number>;
   /**
    * `ade_card` rows keyed by `cardId`. A repeat emit mutates the stored row IN
@@ -2785,6 +2810,35 @@ function mergeAdeCardEvent(
   return merged;
 }
 
+/**
+ * A turn-health card row: the context's index first, then a reverse scan, so
+ * a collapse without a context finds the same row.
+ */
+function findTurnHealthCardIndex(
+  rows: readonly ChatTranscriptRenderEnvelope[],
+  context: CollapseTranscriptContext | undefined,
+  lookup: string,
+  match: (card: TurnHealthCardRenderEvent) => boolean,
+): number | null {
+  const stored = context?.stalledRowIndexByTurn.get(lookup);
+  const storedEvent = stored != null ? rows[stored]?.event : undefined;
+  if (stored != null && storedEvent?.type === "turn_health_card" && match(storedEvent)) return stored;
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const event = rows[index]!.event;
+    if (event.type === "turn_health_card" && match(event)) return index;
+  }
+  return null;
+}
+
+function removeTurnHealthCardRow(
+  rows: ChatTranscriptRenderEnvelope[],
+  context: CollapseTranscriptContext | undefined,
+  index: number,
+): void {
+  if (context) removeCollapsedTranscriptRow(rows, context, index);
+  else rows.splice(index, 1);
+}
+
 function removeCollapsedTranscriptRow(
   rows: ChatTranscriptRenderEnvelope[],
   context: CollapseTranscriptContext,
@@ -3694,8 +3748,10 @@ export function appendCollapsedChatTranscriptEvent(
     // rows after it, so the indexes are read again after each one.
     if (context) {
       const reminderIndex = (): number | undefined => [...context.stalledRowIndexByTurn.values()].find((index) => {
-        const stalled = rows[index]?.event;
-        return stalled?.type === "codex_turn_stalled" && stalled.pendingItemId === event.itemId;
+        const card = rows[index]?.event;
+        return card?.type === "turn_health_card"
+          && card.health.type === "turn_health"
+          && card.health.pendingItemId === event.itemId;
       });
       for (let index = reminderIndex(); index !== undefined; index = reminderIndex()) {
         removeCollapsedTranscriptRow(rows, context, index);
@@ -3735,11 +3791,18 @@ export function appendCollapsedChatTranscriptEvent(
 
   if (event.type === "turn_recovery" || event.type === "codex_turn_recovery") {
     const turnKey = event.turnId.trim();
-    if (event.state === "recovered" && context) {
-      const stalledIndex = context.stalledRowIndexByTurn.get(turnKey);
-      if (stalledIndex != null && rows[stalledIndex]?.event.type === "codex_turn_stalled") {
-        removeCollapsedTranscriptRow(rows, context, stalledIndex);
+    // The card the action was taken on shows its progress and becomes its
+    // receipt; the Codex alias of a neutral receipt adds nothing to it.
+    const cardIndex = event.type === "turn_recovery"
+      ? findTurnHealthCardIndex(rows, context, event.action === "resume_turn" ? "resumable" : `health:${turnKey}`, (card) =>
+          card.turnId === turnKey && (event.action === "resume_turn") === (card.health.type === "turn_resumable"))
+      : findTurnHealthCardIndex(rows, context, `health:${turnKey}`, (card) => card.turnId === turnKey && card.health.type === "turn_health");
+    if (cardIndex != null) {
+      const card = rows[cardIndex]!;
+      if (event.type === "turn_recovery" && card.event.type === "turn_health_card") {
+        rows[cardIndex] = { ...card, timestamp: envelope.timestamp, event: { ...card.event, recovery: event } };
       }
+      return;
     }
     upsertTurnDetailsRow(rows, envelope, rowKey, context, turnKey || null, (details) => (
       // Provider-neutral receipts are canonical when a legacy alias arrives too.
@@ -3750,70 +3813,74 @@ export function appendCollapsedChatTranscriptEvent(
     return;
   }
 
-  if (event.type === "codex_turn_stalled") {
+  // The legacy twin of a quiet card (`turn_health`, which every host since
+  // July 2026 sends beside it) is for older iPhones only.
+  if (event.type === "codex_turn_stalled") return;
+
+  if (event.type === "turn_health") {
     const turnKey = event.turnId.trim();
-    const detailsIndex = context?.turnDetailsRowIndexByTurn.get(turnKey);
-    const detailsEvent = detailsIndex != null ? rows[detailsIndex]?.event : null;
-    if (detailsEvent?.type === "turn_details" && detailsEvent.recovery?.state === "recovered") {
+    const lookup = `health:${turnKey}`;
+    // A card not yet acted on (or whose action failed) takes the newer
+    // reading in place; one already settled stays as its receipt, and the
+    // new silence gets a card of its own.
+    const openIndex = findTurnHealthCardIndex(rows, context, lookup, (card) =>
+      card.turnId === turnKey && card.health.type === "turn_health" && card.recovery?.state !== "recovered");
+    if (openIndex != null) {
+      const card = rows[openIndex]!;
+      if (card.event.type === "turn_health_card") {
+        rows[openIndex] = {
+          ...card,
+          timestamp: envelope.timestamp,
+          event: { ...card.event, health: event, recovery: card.event.recovery?.state === "failed" ? null : card.event.recovery },
+        };
+      }
       return;
     }
-    const existingIndex = context?.stalledRowIndexByTurn.get(turnKey);
-    if (existingIndex != null && rows[existingIndex]?.event.type === "codex_turn_stalled") {
-      rows[existingIndex] = {
-        ...rows[existingIndex]!,
-        timestamp: envelope.timestamp,
-        event,
-      };
-      return;
-    }
-    const rowIndex = rows.length;
+    context?.stalledRowIndexByTurn.set(lookup, rows.length);
     rows.push({
-      key: `codex-turn-stalled:${turnKey}`,
+      key: `turn-health:${turnKey}:${event.detectedAt}`,
       timestamp: envelope.timestamp,
-      event,
+      event: { type: "turn_health_card", turnId: turnKey, health: event, recovery: null },
     });
-    context?.stalledRowIndexByTurn.set(turnKey, rowIndex);
     return;
   }
 
-  if (event.type === "turn_health") {
-    const recoveryOptions = event.supportedActions.flatMap((action) => {
-      switch (action) {
-        case "wait":
-          return ["wait" as const];
-        case "nudge":
-          return ["steer" as const];
-        case "retry_same_runtime":
-          return ["interrupt_retry_same_thread" as const];
-        case "restart_resume":
-          return ["restart_resume_thread" as const];
-        // The quiet card has no Resume; an interrupted turn's card is its own.
-        case "resume_turn":
-          return [];
+  if (event.type === "turn_resumable") {
+    const turnKey = event.turnId.trim();
+    const offered = event.supportedActions.length > 0;
+    const existingIndex = findTurnHealthCardIndex(rows, context, "resumable", (card) => card.health.type === "turn_resumable");
+    const existing = existingIndex != null ? rows[existingIndex] : undefined;
+    const existingCard = existing?.event.type === "turn_health_card" ? existing.event : null;
+    if (existingIndex != null && existing && existingCard?.turnId === turnKey) {
+      if (!offered && !existingCard.recovery) {
+        removeTurnHealthCardRow(rows, context, existingIndex);
+        return;
       }
+      // Withdrawn after an action: the row stays as that action's receipt.
+      rows[existingIndex] = {
+        ...existing,
+        timestamp: envelope.timestamp,
+        event: {
+          ...existingCard,
+          health: event,
+          // Offered again after a failed resume: the card is live again and
+          // still says why the last try failed.
+          recovery: offered && existingCard.recovery?.state === "recovered" ? null : existingCard.recovery,
+        },
+      };
+      return;
+    }
+    if (!offered) return;
+    // A newer offer replaces the older one; a receipt an action left stays.
+    if (existingIndex != null && existingCard && !existingCard.recovery) {
+      removeTurnHealthCardRow(rows, context, existingIndex);
+    }
+    context?.stalledRowIndexByTurn.set("resumable", rows.length);
+    rows.push({
+      key: `turn-resumable:${turnKey}`,
+      timestamp: envelope.timestamp,
+      event: { type: "turn_health_card", turnId: turnKey, health: event, recovery: null },
     });
-    const legacyStall: Extract<AgentChatEvent, { type: "codex_turn_stalled" }> = {
-      type: "codex_turn_stalled",
-      turnId: event.turnId,
-      reason: event.reason === "runtime_state_unknown"
-        ? "app_server_state_unknown"
-        : event.reason,
-      message: event.message,
-      recoveryOptions,
-      detectedAt: event.detectedAt,
-      turnStartedAt: event.turnStartedAt,
-      lastProgressAt: event.lastProgressAt,
-      automaticRecoveryAttempted: event.automaticRecoveryAttempted,
-      sourceSessionId: event.sourceSessionId,
-      provider: event.provider,
-      ...(event.pendingItemId ? { pendingItemId: event.pendingItemId } : {}),
-    };
-    appendCollapsedChatTranscriptEvent(
-      rows,
-      { ...envelope, event: legacyStall },
-      rowKey,
-      context,
-    );
     return;
   }
 

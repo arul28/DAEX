@@ -5844,6 +5844,15 @@ enum AgentChatEvent: Decodable, Equatable {
     automaticRecoveryAttempted: Bool,
     sourceSessionId: String?
   )
+  /// An interrupted turn the host can resume (`turn_resumable`, ADE-350);
+  /// empty `supportedActions` withdraws the offer.
+  case turnResumable(
+    provider: String,
+    turnId: String,
+    reason: String,
+    supportedActions: [String],
+    at: String
+  )
   case codexTurnRecovery(
     turnId: String,
     action: String,
@@ -6726,6 +6735,14 @@ extension AgentChatEvent {
         automaticRecoveryAttempted: try container.decodeIfPresent(Bool.self, forKey: .automaticRecoveryAttempted) ?? false,
         sourceSessionId: try container.decodeIfPresent(String.self, forKey: .sourceSessionId)
       )
+    case "turn_resumable":
+      self = .turnResumable(
+        provider: try container.decodeIfPresent(String.self, forKey: .provider) ?? "cursor",
+        turnId: try container.decode(String.self, forKey: .turnId),
+        reason: try container.decodeIfPresent(String.self, forKey: .reason) ?? "stopped",
+        supportedActions: try container.decodeIfPresent([String].self, forKey: .supportedActions) ?? [],
+        at: try container.decodeIfPresent(String.self, forKey: .at) ?? ""
+      )
     case "codex_turn_recovery":
       self = .codexTurnRecovery(
         turnId: try container.decode(String.self, forKey: .turnId),
@@ -6976,6 +6993,7 @@ extension AgentChatEvent {
     case .codexSleep: return "codex_sleep"
     case .codexTurnStalled: return "codex_turn_stalled"
     case .turnHealth: return "turn_health"
+    case .turnResumable: return "turn_resumable"
     case .codexTurnRecovery: return "codex_turn_recovery"
     case .turnRecovery: return "turn_recovery"
     case .codexThreadDeleted: return "codex_thread_deleted"

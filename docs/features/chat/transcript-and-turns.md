@@ -148,7 +148,8 @@ Read `AgentChatEvent` in `shared/types/chat.ts` for fields. Notes per type:
 | `context_compact` | Compaction lifecycle per `compactionId`: `started` once, `completed` (tokens, summary) or `failed` (`failReason`). Open compactions close as failed when their turn ends. |
 | `web_search`, `sources` | Search/fetch lifecycle; data-only citations. |
 | `codex_image_generation` / `codex_image_view` | Generated / viewed images for every provider (legacy prefix). |
-| `codex_*` runtime events | Safety buffering, moderation, `codex_turn_stalled` recovery, `codex_thread_deleted`. `codex_sleep` is legacy. |
+| `codex_*` runtime events | Safety buffering, moderation, `codex_thread_deleted`. `codex_turn_stalled` is the legacy twin of a Codex quiet card, for older iPhones; desktop draws `turn_health`. `codex_sleep` is legacy. |
+| `turn_health` / `turn_resumable` / `turn_recovery` | One turn-health card row per quiet card or Resume offer, with the action's progress on it ([agent-cards.md](agent-cards.md#turn-health)). |
 | `auto_approval_review`, `prompt_suggestion`, `step_boundary`, `tool_use_summary` | Auto-approval text; suggested prompts; OpenCode step markers; Claude tool lifecycle. |
 | `completion_report`, `delegation_state` | No current producer; only in old transcripts. |
 

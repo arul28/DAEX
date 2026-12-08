@@ -46,3 +46,27 @@ export function cursorFailureOffersResume(failure: {
   if (category === "auth" || category === "agent_cli_auth") return false;
   return !isUsageLimitChatError(failure);
 }
+
+/** The `turn_resumable` offer clients were told: the turn and why it stopped. */
+export type CursorResumableOffer = Pick<CursorResumableTurn, "turnId" | "reason">;
+
+/** What clients should be offered now: the record's turn, once no turn runs. */
+export function cursorResumableOfferFor(
+  record: CursorResumableTurn | undefined,
+  turnRunning: boolean,
+): CursorResumableOffer | null {
+  return record && !turnRunning ? { turnId: record.turnId, reason: record.reason } : null;
+}
+
+export function sameCursorResumableOffer(a: CursorResumableOffer | null, b: CursorResumableOffer | null): boolean {
+  return a?.turnId === b?.turnId && a?.reason === b?.reason;
+}
+
+/** The persisted offer, or undefined when it is missing or malformed. */
+export function readCursorResumableOffer(value: unknown): CursorResumableOffer | undefined {
+  const record = value && typeof value === "object" ? value as Record<string, unknown> : null;
+  const turnId = typeof record?.turnId === "string" ? record.turnId.trim() : "";
+  const reason = record?.reason;
+  if (!turnId || (reason !== "stopped" && reason !== "failed" && reason !== "worker_exit")) return undefined;
+  return { turnId, reason };
+}

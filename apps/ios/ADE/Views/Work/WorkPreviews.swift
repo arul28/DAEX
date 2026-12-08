@@ -1701,6 +1701,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// The agent card's buttons in light and dark for the palest (Codex) and
   /// darkest (Cursor) provider accents beside Claude's.
   case agentCardsContrast = "agent-cards-contrast"
+  /// Turn-health cards: quiet (Cursor, Codex), restarting, failed, "Still
+  /// waiting on you", and Cursor's Resume.
+  case turnHealth = "turn-health"
   /// The real Work tab list seeded with lanes, subagents, CLI rows and PR
   /// badges. See `WorkListPreviewHost`.
   case workList = "work-list"
@@ -1993,6 +1996,8 @@ struct ADEPreviewScreenHost: View {
       WorkAgentCardPreviewGallery()
     case .agentCardsContrast:
       WorkAgentCardContrastGallery()
+    case .turnHealth:
+      WorkTurnHealthPreviewGallery()
     case .proofAnswer:
       // Hosted the way the transcript hosts a row, so anything a
       // `UIHostingConfiguration` cell cannot draw shows up here too.
@@ -4993,6 +4998,104 @@ private struct WorkAgentCardContrastGallery: View {
       }
     }
     .ignoresSafeArea(edges: .bottom)
+  }
+}
+#endif
+
+#if DEBUG
+/// `-adePreviewScreen turn-health`: the turn-health card's states over fixtures.
+private struct WorkTurnHealthPreviewGallery: View {
+  private static func quiet(
+    _ id: String,
+    provider: String,
+    reason: String = "no_progress",
+    options: [String],
+    body: String,
+    receipt: WorkCodexRecoveryReceipt? = nil
+  ) -> WorkEventCardModel {
+    WorkEventCardModel(
+      id: id,
+      kind: "codexRecovery",
+      title: "Recovery",
+      icon: "hourglass",
+      tint: .warning,
+      timestamp: "2026-12-07T12:10:00.000Z",
+      body: body,
+      bullets: [],
+      metadata: [],
+      recoveryOptions: options,
+      recoveryTurnId: "turn-\(id)",
+      recoverySessionId: "chat-1",
+      recoveryContext: WorkCodexStallContext(
+        reason: reason,
+        detectedAt: "2026-12-07T12:10:00.000Z",
+        turnStartedAt: "2026-12-07T12:00:00.000Z",
+        lastProgressAt: "2026-12-07T12:05:00.000Z",
+        automaticRecoveryAttempted: false,
+        provider: provider,
+        providerNeutral: true
+      ),
+      recoveryReceipt: receipt
+    )
+  }
+
+  private static func resume(_ id: String, reason: String, receipt: WorkCodexRecoveryReceipt? = nil) -> WorkEventCardModel {
+    WorkEventCardModel(
+      id: id,
+      kind: "codexRecovery",
+      title: "Recovery",
+      icon: "arrow.clockwise",
+      tint: .accent,
+      timestamp: "2026-12-07T12:10:00.000Z",
+      body: WorkAgentCardLabels.resumeDetail,
+      bullets: [],
+      metadata: [],
+      recoveryOptions: ["resume_turn"],
+      recoveryTurnId: "turn-\(id)",
+      recoverySessionId: "chat-1",
+      recoveryContext: WorkCodexStallContext(
+        reason: "resumable",
+        detectedAt: "2026-12-07T12:10:00.000Z",
+        turnStartedAt: nil,
+        lastProgressAt: nil,
+        automaticRecoveryAttempted: false,
+        provider: "cursor",
+        providerNeutral: true,
+        resumableReason: reason
+      ),
+      recoveryReceipt: receipt
+    )
+  }
+
+  private let cards: [WorkEventCardModel] = [
+    Self.resume("resume", reason: "stopped"),
+    Self.resume("resuming", reason: "worker_exit", receipt: WorkCodexRecoveryReceipt(
+      action: "resume_turn", state: "recovering", automatic: false, at: "2026-12-07T12:11:00.000Z", provider: "cursor", providerNeutral: true
+    )),
+    Self.quiet("cursor", provider: "cursor", options: ["wait", "restart_resume_thread"],
+          body: "Cursor hasn't answered in 5 minutes. Restart Cursor, or keep waiting."),
+    Self.quiet("codex", provider: "codex", reason: "no_output", options: ["wait", "restart_resume_thread", "steer", "interrupt_retry_same_thread"],
+          body: "Codex hasn't answered in 2 minutes. Restart Codex, or keep waiting."),
+    Self.quiet("failed", provider: "claude", options: ["wait", "restart_resume_thread"],
+          body: "Claude hasn't answered in 10 minutes. Restart Claude, or keep waiting.",
+          receipt: WorkCodexRecoveryReceipt(
+            action: "restart_resume", state: "failed", automatic: false, at: "2026-12-07T12:11:00.000Z",
+            provider: "claude", providerNeutral: true, message: "Claude couldn't start: the CLI exited."
+          )),
+    Self.quiet("waiting", provider: "codex", reason: "waiting_on_input", options: [],
+          body: "Still waiting on you. Codex is paused until you answer the open card."),
+  ]
+
+  var body: some View {
+    ScrollView {
+      VStack(spacing: 14) {
+        ForEach(cards, id: \.id) { card in
+          WorkTurnHealthCardView(card: card, sessionId: "chat-1", enabled: true) { _, _, _ in "" }
+        }
+      }
+      .padding(16)
+    }
+    .background(ADEColor.pageBackground.ignoresSafeArea())
   }
 }
 #endif

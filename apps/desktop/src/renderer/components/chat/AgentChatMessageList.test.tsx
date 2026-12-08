@@ -9,8 +9,8 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import type {
   AgentChatApprovalDecision,
   AgentChatEventEnvelope,
-  AgentChatRecoverCodexTurnArgs,
-  AgentChatRecoverCodexTurnResult,
+  AgentChatRecoverTurnArgs,
+  AgentChatRecoverTurnResult,
   ComputerUseArtifactView,
   OpenProjectBinding,
 } from "../../../shared/types";
@@ -90,7 +90,7 @@ function renderMessageList(
     onInsertDraft?: (text: string) => void;
     onRevealChatTerminal?: (terminal: { terminalId: string; ptyId: string; label: string }) => void;
     onApproval?: (itemId: string, decision: AgentChatApprovalDecision, responseText?: string | null, answers?: Record<string, string | string[]>) => void;
-    onQuietTurnRecovery?: (args: AgentChatRecoverCodexTurnArgs) => Promise<AgentChatRecoverCodexTurnResult>;
+    onQuietTurnRecovery?: (args: AgentChatRecoverTurnArgs) => Promise<AgentChatRecoverTurnResult>;
     onRunUnprocessedMessage?: (event: Extract<AgentChatEventEnvelope["event"], { type: "user_message" }>) => void | Promise<void>;
     onRestoreCancelledQueue?: (recoveryId: string) => Promise<boolean>;
     scrollToRowKeyRequest?: { key: string; requestId: number } | null;

@@ -673,6 +673,8 @@ func makeWorkChatEvent(from event: AgentChatEvent) -> WorkChatEvent {
         providerNeutral: true
       )
     )
+  case .turnResumable(let provider, let turnId, let reason, let supportedActions, let at):
+    return workTurnResumableEvent(provider: provider, turnId: turnId, reason: reason, supportedActions: supportedActions, at: at)
   case .codexTurnRecovery(let turnId, let action, let state, let message, let automatic, let at):
     return .codexTurnRecovery(
       message: message,
@@ -895,6 +897,34 @@ private func makeWorkAdeCardNavTarget(from target: AgentChatAdeCardNavTarget?) -
     // form: the card keeps its fallback text, just without a link.
     return nil
   }
+}
+
+/// A Resume offer (`turn_resumable`) as the turn-health card it draws. Its
+/// one action keeps its own name (`resume_turn`, which has no legacy twin);
+/// no actions is a withdrawal.
+func workTurnResumableEvent(
+  provider: String,
+  turnId: String,
+  reason: String,
+  supportedActions: [String],
+  at: String
+) -> WorkChatEvent {
+  .codexTurnStalled(
+    message: WorkAgentCardLabels.resumeDetail,
+    recoveryOptions: supportedActions.filter { $0 == "resume_turn" },
+    turnId: turnId,
+    sourceSessionId: nil,
+    context: WorkCodexStallContext(
+      reason: "resumable",
+      detectedAt: at,
+      turnStartedAt: nil,
+      lastProgressAt: nil,
+      automaticRecoveryAttempted: false,
+      provider: provider,
+      providerNeutral: true,
+      resumableReason: reason
+    )
+  )
 }
 
 func workLegacyRecoveryAction(_ action: String) -> String? {
