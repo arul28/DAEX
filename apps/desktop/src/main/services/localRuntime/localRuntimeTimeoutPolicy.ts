@@ -37,10 +37,17 @@ export const USAGE_REFRESH_HISTORY_REMOTE_TRANSPORT_TIMEOUT_MS =
   LEDGER_WORKER_TIMEOUT_MS + 15_000;
 
 /**
- * A cold simulator launch is boot (90s) + xcodebuild (600s) + install (180s)
- * + launch (60s) = 930s worst case; 17 min keeps headroom above that sum.
+ * One `xcodebuild` of the lane's app. A cold Release build of DAEX's own iOS
+ * app took over 10 minutes on a MacBook (2026-12-08), so the old 10-minute cap
+ * failed every such build as "Could not build".
  */
-export const IOS_SIMULATOR_LAUNCH_TIMEOUT_MS = 17 * 60_000;
+export const IOS_SIMULATOR_XCODEBUILD_TIMEOUT_MS = 20 * 60_000;
+
+/**
+ * A cold simulator launch is boot (90s) + xcodebuild (20 min) + install (180s)
+ * + launch (60s) = 25.5 min worst case; 28 min keeps headroom above that sum.
+ */
+export const IOS_SIMULATOR_LAUNCH_TIMEOUT_MS = 28 * 60_000;
 
 /**
  * Preview Lab drives Xcode's preview toolchain, which compiles the target
