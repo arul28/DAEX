@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
   brainRunEndpointKey,
+  brainRunEndpointKeys,
   brainUnplannedRestart,
   markBrainRunStoppedBy,
   markBrainRunStoppedCleanly,
@@ -149,5 +150,25 @@ describe("projects with a running turn after a crash", () => {
     // brain cannot crash every brain after it.
     expect(takeLiveTurnProjectsFromStoppedBrains({ runtimeDir, socketPath })).toEqual([rootC]);
     expect(fs.existsSync(path.join(dir, `${key}.${secondCrashed}.pending.json`))).toBe(false);
+  });
+
+  it.skipIf(process.platform === "win32")("claims live-turn records written under the legacy symlinked socket key during upgrade", () => {
+    const daexHome = path.join(runtimeDir, ".daex");
+    const adeLink = path.join(runtimeDir, ".ade");
+    fs.mkdirSync(path.join(daexHome, "sock"), { recursive: true });
+    fs.symlinkSync(".daex", adeLink);
+    const legacySocket = path.join(adeLink, "sock", "ade.sock");
+    const keys = brainRunEndpointKeys(legacySocket);
+    expect(keys.length).toBe(2);
+    const legacyKey = keys[1]!;
+    const dir = path.join(runtimeDir, "live-turns");
+    fs.mkdirSync(dir, { recursive: true });
+    const projectRoot = path.join(runtimeDir, "projects", "upgraded");
+    fs.writeFileSync(
+      path.join(dir, `${legacyKey}.${deadPid()}.stopped.json`),
+      JSON.stringify({ version: 1, pid: 1, projects: [projectRoot], stoppedAt: new Date().toISOString() }),
+    );
+
+    expect(takeLiveTurnProjectsFromStoppedBrains({ runtimeDir, socketPath: legacySocket })).toEqual([projectRoot]);
   });
 });

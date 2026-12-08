@@ -95,8 +95,20 @@ export function brainRunEndpointKey(socketPath: string): string {
   return createHash("sha256").update(canonicalizeSocketEndpoint(socketPath)).digest("hex").slice(0, 16);
 }
 
-function recordPath(runtimeDir: string, socketPath: string): string {
-  return path.join(runtimeDir, RECORD_DIR, `${brainRunEndpointKey(socketPath)}.json`);
+/**
+ * Canonical endpoint key plus the legacy raw `path.resolve` key when they
+ * differ (e.g. `~/.ade/sock/ade.sock` through symlink `~/.ade -> .daex`).
+ * Readers check all keys so upgrading from an older brain claims pending run,
+ * live-turn, for-good, and stop-intent files written under the pre-canonical key.
+ */
+export function brainRunEndpointKeys(socketPath: string): string[] {
+  const canonical = brainRunEndpointKey(socketPath);
+  const legacy = createHash("sha256").update(path.resolve(socketPath)).digest("hex").slice(0, 16);
+  return legacy === canonical ? [canonical] : [canonical, legacy];
+}
+
+function recordPathForKey(runtimeDir: string, key: string): string {
+  return path.join(runtimeDir, RECORD_DIR, `${key}.json`);
 }
 
 function isBrainRunRecord(value: unknown): value is BrainRunRecord {
@@ -168,12 +180,17 @@ export function recordBrainRunStart(args: {
   const state = holder();
   const nowMs = args.nowMs ?? Date.now();
   const startedAt = new Date(nowMs).toISOString();
-  const filePath = recordPath(args.runtimeDir, args.socketPath);
+  const keys = brainRunEndpointKeys(args.socketPath);
+  const filePath = recordPathForKey(args.runtimeDir, keys[0]!);
+  const legacyFilePath = keys[1] ? recordPathForKey(args.runtimeDir, keys[1]) : null;
   let restart: BrainUnplannedRestart | null = null;
   let cause: RestartCause | null = null;
   let causeRun: BrainRestartCauseRun | null = null;
   try {
-    const previous = readRecord(filePath);
+    const canonicalPrevious = readRecord(filePath);
+    const legacyPrevious = !canonicalPrevious && legacyFilePath ? readRecord(legacyFilePath) : null;
+    const previous = canonicalPrevious ?? legacyPrevious;
+    const previousFilePath = canonicalPrevious ? filePath : legacyFilePath ?? filePath;
     const bootMs = computerBootedAtMs(nowMs);
     // A record with this brain's own pid from before the boot is another run:
     // the OS gave the pid out again.
@@ -223,7 +240,7 @@ export function recordBrainRunStart(args: {
     if (args.writeOwnRecord === false) {
       // Taken: the next start must not report the same crash again.
       if (previous && !previous.stoppedAt && previous.pid !== process.pid && !pidRuns(previous.pid)) {
-        writeRecord(filePath, { ...previous, stoppedAt: startedAt, stoppedBy: "next_brain_started" });
+        writeRecord(previousFilePath, { ...previous, stoppedAt: startedAt, stoppedBy: "next_brain_started" });
       }
     } else {
       writeRecord(filePath, {
@@ -232,6 +249,9 @@ export function recordBrainRunStart(args: {
         build: args.build,
         ...(Number.isFinite(bootMs) ? { bootedAt: new Date(bootMs).toISOString() } : {}),
       });
+      if (legacyFilePath && legacyPrevious) {
+        try { fs.rmSync(legacyFilePath, { force: true }); } catch {}
+      }
       state.own = { filePath, pid: process.pid, startedAt };
     }
   } catch (error) {
