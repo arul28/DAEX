@@ -528,6 +528,14 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     }
   };
 
+  const laneSettledWaiters = new Map<string, Array<(laneCreated: boolean) => void>>();
+  const settleLaneWaiters = (launchId: string, laneCreated: boolean): void => {
+    const waiters = laneSettledWaiters.get(launchId);
+    if (!waiters?.length) return;
+    laneSettledWaiters.delete(launchId);
+    for (const resolve of waiters) resolve(laneCreated);
+  };
+
   /** Publish the record's current state. Every mutation funnels through here. */
   const publish = (record: LaunchRecord, options: { persist?: boolean } = {}): void => {
     // Disposed: the host is shutting down and the persisted record is what the
@@ -538,6 +546,8 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     snapshot.updatedAt = nowIso();
     if (options.persist !== false) store.persist(record);
     emit({ type: "launch-updated", launch: cloneSnapshot(snapshot) });
+    if (snapshot.laneCreated) settleLaneWaiters(snapshot.launchId, true);
+    else if (isChatLaunchTerminal(snapshot.phase)) settleLaneWaiters(snapshot.launchId, false);
     reportOutcome(record);
     if (isChatLaunchTerminal(snapshot.phase)) scheduleExpiry(record);
     void transcriptCard.sync(record);
@@ -1931,6 +1941,9 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     disposed = true;
     markDisposed();
     unsubscribeChatEvents();
+    for (const launchId of [...laneSettledWaiters.keys()]) {
+      settleLaneWaiters(launchId, false);
+    }
     for (const [launchId, runtime] of runtimes) {
       runtime.abort.abort();
       disposeRuntime(launchId);
@@ -1997,6 +2010,23 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     };
   };
 
+  /**
+   * Resolves `true` once `launchId`'s background pipeline creates its lane, or
+   * `false` if the launch ends/cancels/disposes without creating a lane.
+   */
+  const whenLaneSettled = (launchId: string): Promise<boolean> => {
+    const trimmed = launchId.trim();
+    const record = trimmed ? records.get(trimmed) : undefined;
+    if (!record) return Promise.resolve(false);
+    if (record.snapshot.laneCreated) return Promise.resolve(true);
+    if (isChatLaunchTerminal(record.snapshot.phase)) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      const existing = laneSettledWaiters.get(trimmed);
+      if (existing) existing.push(resolve);
+      else laneSettledWaiters.set(trimmed, [resolve]);
+    });
+  };
+
   return {
     start,
     get,
@@ -2006,6 +2036,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     startNow,
     queueMessage,
     completeClient,
+    whenLaneSettled,
     subscribe,
     dispose,
   };

@@ -43,6 +43,7 @@ import {
 } from "../../cto/ctoProofShare";
 import { CLOUD_TIER_IDS, type CloudTierId } from "../../../../shared/cloudTiers";
 import { defaultProviderInstanceId, isProviderInstanceProvider } from "../../../../shared/types/providerInstances";
+import { getMachineProviderInstanceStore } from "../../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import type { ArmChatWaitArgs, ChatWaiter } from "../../../../shared/chatWait";
 import { z } from "zod";
 import { getModelById, resolveModelDescriptor, resolveChatProviderForDescriptor } from "../../../../shared/modelRegistry";
@@ -1065,10 +1066,10 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
    */
   const guardedSpawn = async (
     request: CtoSpawnRequest,
-    spawn: () => Promise<Record<string, unknown>>,
+    spawn: (admission: { unattended: boolean }) => Promise<Record<string, unknown>>,
   ): Promise<Record<string, unknown> | CtoSpawnRefusal> => {
     const guard = deps.spawnGuard;
-    if (!guard) return await spawn();
+    if (!guard) return await spawn({ unattended: false });
     const facts = await spawnGuardFacts(request.tool === "spawnChat" && !request.remote);
     const reservation = guard.reserve
       ? guard.reserve({ ctoSessionId: deps.currentSessionId, request, facts })
@@ -1076,7 +1077,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
     const decision = reservation ?? guard.check({ ctoSessionId: deps.currentSessionId, request, facts });
     if (!decision.allowed) return ctoSpawnRefusal(decision);
     try {
-      const result = await spawn();
+      const result = await spawn({ unattended: decision.unattended });
       const lane = result.lane && typeof result.lane === "object" ? result.lane as { id?: unknown } : null;
       const laneId = typeof result.laneId === "string" ? result.laneId : typeof lane?.id === "string" ? lane.id : null;
       const sessionId = typeof result.sessionId === "string" ? result.sessionId : null;
@@ -1460,20 +1461,32 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         }
       }
       const isRemote = isCloud || Boolean(resolvedRemoteTarget);
+      let resolvedDefaultInstanceId: string | null = null;
+      let resolvedInstanceExists: boolean | null = null;
+      if (!isRemote && isProviderInstanceProvider(resolved.provider)) {
+        try {
+          const store = getMachineProviderInstanceStore();
+          resolvedDefaultInstanceId = store.resolve(resolved.provider, undefined).instance.id;
+          if (instanceId?.trim()) {
+            resolvedInstanceExists = !store.resolve(resolved.provider, instanceId.trim()).fellBack;
+          }
+        } catch {
+          resolvedDefaultInstanceId = defaultProviderInstanceId(resolved.provider);
+        }
+      }
       return await guardedSpawn({
         tool: "spawnChat",
         title: title?.trim() || null,
         modelId: selectedModelId,
         provider: resolved.provider,
         instanceId: instanceId ?? null,
-        defaultInstanceId: !isRemote && isProviderInstanceProvider(resolved.provider)
-          ? defaultProviderInstanceId(resolved.provider)
-          : null,
+        defaultInstanceId: resolvedDefaultInstanceId,
+        instanceExists: resolvedInstanceExists,
         targetLaneId: !isRemote ? (laneId?.trim() || null) : null,
         // A read-only helper in the CTO's own workspace: no new worktree.
         readOnlyHelper: !isRemote && isLocalReadOnlyHelper && (!laneId?.trim() || laneId.trim() === deps.defaultLaneId),
         remote: isRemote,
-      }, async () => {
+      }, async ({ unattended }) => {
         try {
           if (isCloud) {
             if (laneId?.trim()) throw new Error("machine \"cloud\" makes a new lane for the chat: leave out laneId.");
@@ -1537,6 +1550,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
                 droidPermissionMode,
                 ...(instanceId ? { instanceId } : {}),
                 ...(credentialId ? { credentialId } : {}),
+                unattended,
                 checkBackMinutes,
               });
             }

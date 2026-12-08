@@ -6411,17 +6411,22 @@ async function reserveAgentLaneCreate(
     throw new JsonRpcError(JsonRpcErrorCode.policyDenied, reserved.message);
   }
   const { reservation } = reserved;
-  let activeFeatureLanes: number | null = null;
+  let activeFeatureLanes: number;
   try {
     const lanes = await runtime.laneService.list({ includeArchived: false, includeStatus: false });
     activeFeatureLanes = lanes.filter((lane) => lane.laneType !== "primary").length;
   } catch (error) {
-    // Fail open on lane-count lookup so transient read failures don't break
-    // unrelated operations; the hourly burst ceiling still applies above.
+    // Fail closed for agent callers when project capacity cannot be read,
+    // releasing the reservation so agents can retry once lane inventory recovers.
+    reservation.release();
     runtime.logger.warn("rpc.agent_lane_guard.list_failed", {
       callerSessionId: creator.chatSessionId ?? null,
       error: error instanceof Error ? error.message : String(error),
     });
+    throw new JsonRpcError(
+      JsonRpcErrorCode.internalError,
+      "Could not verify active lane capacity before creating a lane; retry shortly.",
+    );
   }
   const capacity = reservation.checkProjectCapacity(activeFeatureLanes);
   if (!capacity.ok) {
@@ -8283,7 +8288,21 @@ async function runTool(args: {
       || (domain === "chat" && action === "startLaunch")
     ) {
       const creator = await callerLaneCreator(runtime, session);
-      laneCreateAdmission = await reserveAgentLaneCreate(runtime, creator);
+      const firstArg = dispatchArgsList ? dispatchArgsList[0] : hasScalarArg ? dispatchScalarArg : scopedObjectArgs;
+      const existingLaunchId = domain === "chat" && action === "startLaunch" && isRecord(firstArg) && typeof firstArg.launchId === "string"
+        ? firstArg.launchId.trim()
+        : "";
+      let isExistingLaunchReplay = false;
+      if (existingLaunchId && runtime.chatLaunchService?.get) {
+        try {
+          isExistingLaunchReplay = Boolean(runtime.chatLaunchService.get({ launchId: existingLaunchId }));
+        } catch {
+          isExistingLaunchReplay = false;
+        }
+      }
+      if (!isExistingLaunchReplay) {
+        laneCreateAdmission = await reserveAgentLaneCreate(runtime, creator);
+      }
       if (dispatchArgsList) {
         if (isRecord(dispatchArgsList[0])) {
           dispatchArgsList = [{ ...dispatchArgsList[0], createdBy: creator }, ...dispatchArgsList.slice(1)];
@@ -8357,7 +8376,31 @@ async function runTool(args: {
           );
         }
       }
-      laneCreateAdmission?.commit();
+      if (
+        laneCreateAdmission
+        && domain === "chat"
+        && action === "startLaunch"
+        && isRecord(result)
+        && typeof result.launchId === "string"
+        && result.laneCreated !== true
+        && runtime.chatLaunchService?.whenLaneSettled
+      ) {
+        // Hold the project-wide lane slot until the background launch pipeline
+        // either creates its lane (commit) or ends/cancels without one (release).
+        const pendingAdmission = laneCreateAdmission;
+        laneCreateAdmission = null;
+        void runtime.chatLaunchService.whenLaneSettled(result.launchId).then(
+          (laneCreated) => {
+            if (laneCreated) pendingAdmission.commit();
+            else pendingAdmission.release();
+          },
+          () => {
+            pendingAdmission.release();
+          },
+        );
+      } else {
+        laneCreateAdmission?.commit();
+      }
     } catch (error) {
       undoBrowserActivityOnFailure?.();
       settleToolUse?.(false);

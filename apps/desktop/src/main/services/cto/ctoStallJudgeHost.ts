@@ -351,7 +351,10 @@ export function createCtoStallJudgeHost(deps: CtoStallJudgeHostDeps): CtoStallJu
         || Boolean(summary.awaitingOwnWorkAt)
         || Boolean(summary.nextWakeAt)
         || Boolean(summary.activePrWatch)
-        || (summary.activeBackgroundTaskCount ?? 0) > 0,
+        || (summary.activeBackgroundTaskCount ?? 0) > 0
+        // Defer idle stall nudges while a report is queued behind the hourly cap
+        // without marking it delivered (`lastTurnReported`), so restart/failure recovery still works.
+        || (!turnActive && !basics.awaitingInput && Boolean(deps.isChildReportHeld?.(ctoSessionId, childSessionId))),
       // Only an idle child can be told by its report; a running or waiting one is not asked.
       lastTurnReported: !turnActive && !basics.awaitingInput
         && childReportDelivered(ctoSessionId, childSessionId, ctoChildMovedAt(basics)),
@@ -412,7 +415,6 @@ export function createCtoStallJudgeHost(deps: CtoStallJudgeHostDeps): CtoStallJu
    * kept as a marker, so it still counts after a restart or a ring trim.
    */
   const childReportDelivered = (ctoSessionId: string, childSessionId: string, movedAt: string): boolean => {
-    if (deps.isChildReportHeld?.(ctoSessionId, childSessionId)) return true;
     if (ctoChildReportRecorded(db, { ctoSessionId, childSessionId, movedAt })) return true;
     if (!deps.childReportDelivered(ctoSessionId, childSessionId, movedAt)) return false;
     recordCtoChildReportDelivered(db, { ctoSessionId, childSessionId, reportedAtMs: Date.parse(movedAt) });

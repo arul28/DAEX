@@ -151,8 +151,10 @@ export type CtoSpawnRequest = {
   provider?: string | null;
   /** The account the person or the CTO named, if any. */
   instanceId?: string | null;
-  /** The provider's default account on this machine when smart balance is off or `instanceId` is stale. */
+  /** The provider's configured default account on this machine when smart balance is off or `instanceId` is stale. */
   defaultInstanceId?: string | null;
+  /** Whether `instanceId` exists on this machine; prevents valid accounts with no quota reading from inheriting the default's block. */
+  instanceExists?: boolean | null;
   /** Resolved local destination lane (`spawnChat`), so a worker taking over an already-counted bare lane is neither double-counted nor rejected as a twin. */
   targetLaneId?: string | null;
   /** A read-only helper on the CTO's own lane: no new worktree. */
@@ -171,6 +173,20 @@ type PendingCtoSpawn = {
   remote: boolean;
   unattended: boolean;
 };
+
+type RecentlyCommittedCtoSpawn = {
+  atMs: number;
+  tool: "spawnChat" | "createLane";
+  title: string | null;
+  laneId: string | null;
+  sessionId: string | null;
+  targetLaneId: string | null;
+  readOnlyHelper: boolean;
+  remote: boolean;
+};
+
+/** Keep committed local spawns visible briefly so overlapping admission reads cannot miss them between snapshot and reserve. */
+const RECENT_COMMIT_OVERLAY_MS = 60_000;
 
 /** A CTO child as the guard counts it. */
 export type CtoLiveChild = {
@@ -242,9 +258,11 @@ export function evaluateCtoSpawn(args: {
   state: CtoSpawnState;
   nowMs: number;
   pending?: readonly PendingCtoSpawn[];
+  recentlyCommitted?: readonly RecentlyCommittedCtoSpawn[];
 }): CtoSpawnDecision {
   const { request, facts, state, nowMs } = args;
   const pending = args.pending ?? [];
+  const recentlyCommitted = (args.recentlyCommitted ?? []).filter((item) => nowMs - item.atMs <= RECENT_COMMIT_OVERLAY_MS);
   const lastHuman = state.lastHumanAtMs;
   const unattended = facts.personAskedThisTurn !== true
     && (lastHuman === null || nowMs - lastHuman > CTO_UNATTENDED_AFTER_MS);
@@ -259,6 +277,23 @@ export function evaluateCtoSpawn(args: {
   const liveIds = new Set(facts.liveChildren.map((child) => child.sessionId));
   const liveChildLanes = new Set(facts.liveChildren.map((child) => child.laneId).filter(Boolean));
   const liveLaneIds = facts.liveLanes ? new Set(facts.liveLanes.map((lane) => lane.id)) : null;
+  // Overlay local children committed after a concurrent caller's roster snapshot
+  // so commit-before-reserve races cannot slip past concurrent limits.
+  let recentCommittedWorkers = 0;
+  let recentCommittedHelpers = 0;
+  const recentCommittedTitles: Array<{ title: string | null; label: string }> = [];
+  for (const item of recentlyCommitted) {
+    if (item.remote || item.tool !== "spawnChat") continue;
+    if (item.sessionId && liveIds.has(item.sessionId)) continue;
+    if (item.laneId) liveChildLanes.add(item.laneId);
+    if (item.sessionId) liveIds.add(item.sessionId);
+    if (item.readOnlyHelper) recentCommittedHelpers += 1;
+    else recentCommittedWorkers += 1;
+    recentCommittedTitles.push({
+      title: item.title,
+      label: item.sessionId ? `chat ${item.sessionId}` : "a recently started chat",
+    });
+  }
   // Lanes the CTO made with createLane and has put no live chat in yet
   // (including lanes older than 24h via `ownedLaneIds`), plus spawns on other
   // machines and in-flight reserved spawns.
@@ -292,8 +327,8 @@ export function evaluateCtoSpawn(args: {
   );
   const bareLanes = Math.max(0, bareLaneIds.size - (requestTakesOverBareLane ? 1 : 0));
   const remoteLive = state.spawns.filter((spawn) => spawn.remote && nowMs - spawn.atMs <= REMOTE_SPAWN_LIVE_MS).length;
-  const helpers = facts.liveChildren.filter((child) => child.readOnlyHelper).length + pendingHelpers;
-  const workers = facts.liveChildren.length - (helpers - pendingHelpers) + bareLanes + remoteLive + pendingWorkers;
+  const helpers = facts.liveChildren.filter((child) => child.readOnlyHelper).length + recentCommittedHelpers + pendingHelpers;
+  const workers = facts.liveChildren.length - (helpers - pendingHelpers - recentCommittedHelpers) + recentCommittedWorkers + bareLanes + remoteLive + pendingWorkers;
   if (request.readOnlyHelper) {
     if (helpers >= MAX_CONCURRENT_CTO_HELPERS) {
       return refuse("helper_limit", `${helpers} read-only helpers you started are still live (limit ${MAX_CONCURRENT_CTO_HELPERS}). Read their results, then settle the finished ones (settleSession) before starting another.`);
@@ -317,13 +352,15 @@ export function evaluateCtoSpawn(args: {
       && !(targetLaneId && spawn.tool === "createLane" && spawn.laneId === targetLaneId)
       && ((spawn.sessionId && liveIds.has(spawn.sessionId)) || (spawn.tool === "createLane" && spawn.laneId && liveLaneIds?.has(spawn.laneId))));
     const twinPending = pending.find((item) => normalizeCtoSpawnTitle(item.title) === title);
+    const twinRecent = recentCommittedTitles.find((item) => normalizeCtoSpawnTitle(item.title) === title);
     const twin = twinChat
       ? `chat ${twinChat.sessionId}`
       : twinLane ? `lane ${twinLane.id}`
         : twinSpawn ? (twinSpawn.sessionId ? `chat ${twinSpawn.sessionId}` : `lane ${twinSpawn.laneId}`)
           : twinRemote ? `${twinRemote.sessionId ? `chat ${twinRemote.sessionId}` : "a launch"} on another machine`
             : twinPending ? `an in-flight ${twinPending.tool}`
-              : null;
+              : twinRecent ? twinRecent.label
+                : null;
     if (twin) {
       return refuse("duplicate", `You already started "${request.title?.trim()}" in the last ${CTO_DUPLICATE_SPAWN_WINDOW_MS / 3_600_000} hours (${twin}) and it is still live. Inspect it (getChatStatus, getChatTranscript) and steer it (sendChatMessage) instead of starting a copy.`);
     }
@@ -352,6 +389,7 @@ export function evaluateCtoSpawn(args: {
           provider: request.provider,
           instanceId: request.instanceId,
           defaultInstanceId: request.defaultInstanceId,
+          instanceExists: request.instanceExists,
           useBalanceNext: true,
           ...(request.defaultInstanceId ? {} : { pick: "emptiest" }),
         },
@@ -415,7 +453,14 @@ export function createCtoSpawnGuard(deps: {
   const now = deps.now ?? (() => Date.now());
   const { db, logger } = deps;
   const pendingByCto = new Map<string, PendingCtoSpawn[]>();
+  const recentlyCommittedByCto = new Map<string, RecentlyCommittedCtoSpawn[]>();
   let nextPendingId = 1;
+  const readRecentCommitted = (ctoSessionId: string, nowMs: number): RecentlyCommittedCtoSpawn[] => {
+    const fresh = (recentlyCommittedByCto.get(ctoSessionId) ?? []).filter((item) => nowMs - item.atMs <= RECENT_COMMIT_OVERLAY_MS);
+    if (fresh.length) recentlyCommittedByCto.set(ctoSessionId, fresh);
+    else recentlyCommittedByCto.delete(ctoSessionId);
+    return fresh;
+  };
 
   const loadState = (ctoSessionId: string, facts: CtoSpawnFacts, nowMs: number): CtoSpawnState => {
     let state: CtoSpawnState = { lastHumanAtMs: null, spawns: [], ownedLaneIds: [] };
@@ -478,6 +523,7 @@ export function createCtoSpawnGuard(deps: {
       state,
       nowMs,
       pending: pendingByCto.get(ctoSessionId) ?? [],
+      recentlyCommitted: readRecentCommitted(ctoSessionId, nowMs),
     });
     if (!decision.allowed) {
       logger?.info("cto.spawn_guard.blocked", {
@@ -518,10 +564,26 @@ export function createCtoSpawnGuard(deps: {
       unattended: decision.unattended,
       commit: ({ laneId, sessionId, remote }) => {
         if (settled) return;
+        const commitNowMs = now();
+        const committedRemote = remote ?? request.remote;
+        if (!committedRemote) {
+          const fresh = readRecentCommitted(ctoSessionId, commitNowMs);
+          fresh.push({
+            atMs: commitNowMs,
+            tool: request.tool,
+            title: request.title?.trim() || null,
+            laneId: laneId ?? null,
+            sessionId: sessionId ?? null,
+            targetLaneId: request.targetLaneId?.trim() || null,
+            readOnlyHelper: request.readOnlyHelper,
+            remote: false,
+          });
+          recentlyCommittedByCto.set(ctoSessionId, fresh.slice(-SPAWN_RECORDS_CAP));
+        }
         removePending();
         recordSpawn({
           ctoSessionId,
-          request: { ...request, remote: remote ?? request.remote },
+          request: { ...request, remote: committedRemote },
           unattended: decision.unattended,
           laneId: laneId ?? null,
           sessionId: sessionId ?? null,

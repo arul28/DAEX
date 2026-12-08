@@ -5247,6 +5247,8 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   personalProfile?: AgentChatPersonalProfile;
   automationId?: string | null;
   automationRunId?: string | null;
+  /** Set by a cross-machine unattended CTO spawn so the destination machine enforces its own weekly-quota brake. */
+  unattendedRemoteSpawn?: boolean;
   openInUi?: boolean;
   requestedCwd?: string;
   runtimeMode?: AgentChatRuntimeMode;

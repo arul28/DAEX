@@ -2963,6 +2963,15 @@ export function createGithubService({
     }),
 
     getStatus,
+    /** Cached authenticated GitHub login(s) (write + read), lowercase, for echo attribution without I/O. */
+    getCachedActorLogins: (): string[] => {
+      const logins = new Set<string>();
+      for (const candidate of [cachedStatus?.writeUserLogin, cachedStatus?.userLogin]) {
+        const trimmed = candidate?.trim().toLowerCase();
+        if (trimmed) logins.add(trimmed);
+      }
+      return [...logins];
+    },
     /** `GH_TOKEN` for a process about to start, from the account App, or null. */
     sessionGithubEnv: (env: NodeJS.ProcessEnv) => sessionGithubEnv.forSession(env),
     /** The same from cached values only (a synchronous environment build). */

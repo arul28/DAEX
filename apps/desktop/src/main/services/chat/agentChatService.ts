@@ -17321,17 +17321,37 @@ export function createAgentChatService(args: {
     if (!usage) return null;
     const live = managedSessions.get(sessionId)?.session;
     const persisted = live ? null : readPersistedStateReadOnly(sessionId);
+    const row = live ? null : sessionService.get(sessionId);
+    const meta = row?.resumeMetadata;
     const provider = live?.provider
       ?? persisted?.provider
-      ?? providerFromToolType(sessionService.get(sessionId)?.toolType);
+      ?? (typeof meta?.provider === "string" && meta.provider.trim() ? meta.provider.trim() : null)
+      ?? providerFromToolType(row?.toolType)
+      ?? providerFromTool(row?.toolType ?? null);
     if (!provider) return null;
-    const pinnedInstance = (live?.instanceId ?? persisted?.instanceId)?.trim() || "";
-    const instanceId = pinnedInstance
-      || (isProviderInstanceProvider(provider) ? defaultProviderInstanceId(provider) : "");
+    const pinnedInstance = (
+      live?.instanceId
+      ?? persisted?.instanceId
+      ?? meta?.instanceId
+      ?? meta?.launch?.instanceId
+    )?.trim() || "";
+    const defaultInstance = currentDefaultInstanceId(provider) ?? null;
+    let instanceExists: boolean | null = null;
+    if (pinnedInstance && isProviderInstanceProvider(provider)) {
+      try {
+        instanceExists = !getMachineProviderInstanceStore().resolve(provider, pinnedInstance).fellBack;
+      } catch {
+        instanceExists = true;
+      }
+    }
     try {
       return evaluateAccountWeeklyQuotaGuard(usage.getUsageSnapshot(), {
         provider,
-        ...(instanceId ? { instanceId } : { pick: "emptiest" }),
+        ...(pinnedInstance
+          ? { instanceId: pinnedInstance, defaultInstanceId: defaultInstance, instanceExists }
+          : defaultInstance
+            ? { instanceId: defaultInstance }
+            : { pick: "emptiest" }),
       });
     } catch (error) {
       logger.warn("agent_chat.weekly_quota_guard_check_failed", {
@@ -33922,6 +33942,27 @@ export function createAgentChatService(args: {
     forgetActiveProviderCron(runtime, inputId);
     forgetActiveProviderCron(runtime, aliasId);
     const kind = storedSchedule?.kind ?? runtime.scheduledWorkKindById.get(id) ?? "cron";
+    // When Claude executes `CronDelete` in response to an automatic quota or
+    // unattended-cap pause, preserve the paused ADE routine (clearing only the
+    // native provider schedule id) so it remains visible and resumable rather
+    // than being terminally deleted.
+    if (storedSchedule?.pausedFlag && storedSchedule.autoPauseReason) {
+      emitClaudeScheduledWorkUpdate(managed, runtime, {
+        type: "scheduled_work_update",
+        id,
+        kind,
+        status: "paused",
+        origin: kind === "wakeup" ? "schedule_wakeup" : "cron",
+        title: kind === "wakeup" ? "Wakeup paused" : "Cron paused",
+        sourceToolUseId: input.tool_use_id,
+        ...(turnId ? { turnId } : {}),
+      });
+      durableScheduleUiStatusById.set(id, "paused");
+      if (scheduledWorkScheduler) {
+        await scheduledWorkScheduler.markNativeProviderStopped(storedSchedule.id);
+      }
+      return;
+    }
     emitClaudeScheduledWorkUpdate(managed, runtime, {
       type: "scheduled_work_update",
       id,
@@ -60231,9 +60272,33 @@ export function createAgentChatService(args: {
     wakeText: string;
   };
   const MAX_HELD_CTO_CHILD_REPORTS = 50;
-  /** Child reports queued while a CTO is at its hourly wake cap, delivered together once the window clears or the person writes. */
+  const MAX_HELD_CTO_FLUSH_RETRIES = 5;
+  const CTO_HELD_CHILD_REPORTS_KV_KEY = "cto:held-child-reports:v1";
+  /** Child reports queued while a CTO is at its hourly wake cap, persisted across restarts and delivered together once the window clears or the person writes. */
   const ctoHeldChildReports = new Map<string, HeldCtoChildReport[]>();
   const ctoHeldChildReportTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const ctoHeldChildReportFlushing = new Set<string>();
+  const ctoHeldChildReportRetryCount = new Map<string, number>();
+  const saveHeldCtoChildReports = (): void => {
+    if (!db?.setJson) return;
+    try {
+      const payload: Record<string, HeldCtoChildReport[]> = {};
+      for (const [ctoId, items] of ctoHeldChildReports) {
+        if (items.length) payload[ctoId] = items.slice(-MAX_HELD_CTO_CHILD_REPORTS);
+      }
+      db.setJson(CTO_HELD_CHILD_REPORTS_KV_KEY, payload);
+    } catch (error) {
+      logger.warn("agent_chat.cto_held_child_reports_save_failed", {
+        error: getErrorMessage(error),
+      });
+    }
+  };
+  const scheduleHeldCtoChildReportFlush = (ctoSessionId: string, delayMs: number): void => {
+    clearHeldCtoChildReportTimer(ctoSessionId);
+    const timer = setTimeout(() => { void flushHeldCtoChildReports(ctoSessionId); }, Math.max(1_000, delayMs));
+    timer.unref?.();
+    ctoHeldChildReportTimers.set(ctoSessionId, timer);
+  };
   const ctoChildReportWakesInWindow = (ctoSessionId: string, nowMs = Date.now()): number[] => {
     const recent = (ctoChildReportWakeTimes.get(ctoSessionId) ?? [])
       .filter((at) => nowMs - at < CTO_CHILD_REPORT_WAKE_WINDOW_MS);
@@ -60261,34 +60326,36 @@ export function createAgentChatService(args: {
   };
   /** Flush all child reports held behind the hourly cap as one batched wake to the CTO. */
   const flushHeldCtoChildReports = async (ctoSessionId: string): Promise<void> => {
+    if (ctoHeldChildReportFlushing.has(ctoSessionId)) return;
     clearHeldCtoChildReportTimer(ctoSessionId);
-    const held = ctoHeldChildReports.get(ctoSessionId);
-    if (!held?.length) return;
+    const currentHeld = ctoHeldChildReports.get(ctoSessionId);
+    if (!currentHeld?.length) return;
     const parent = managedSessions.get(ctoSessionId);
-    if (!parent || parent.deleted || parent.closed) {
+    const parentRow = parent ? null : sessionService.get(ctoSessionId);
+    if ((parent && (parent.deleted || parent.closed)) || (!parent && (!parentRow || parentRow.archivedAt))) {
       ctoHeldChildReports.delete(ctoSessionId);
+      ctoHeldChildReportRetryCount.delete(ctoSessionId);
+      saveHeldCtoChildReports();
       return;
     }
     // If still capped (e.g. timer fired slightly early), reschedule cleanly.
     if (ctoChildReportWakeCapped(ctoSessionId)) {
       const oldest = ctoChildReportWakesInWindow(ctoSessionId)[0];
       const delayMs = oldest ? Math.max(1_000, oldest + CTO_CHILD_REPORT_WAKE_WINDOW_MS - Date.now() + 250) : 60_000;
-      const timer = setTimeout(() => { void flushHeldCtoChildReports(ctoSessionId); }, delayMs);
-      timer.unref?.();
-      ctoHeldChildReportTimers.set(ctoSessionId, timer);
+      scheduleHeldCtoChildReportFlush(ctoSessionId, delayMs);
       return;
     }
-    ctoHeldChildReports.delete(ctoSessionId);
-    ctoChildReportCapNoticed.delete(ctoSessionId);
-    const lead = held[0]!;
-    const batchedText = held.length === 1
+    const snapshot = [...currentHeld];
+    const lead = snapshot[0]!;
+    const batchedText = snapshot.length === 1
       ? lead.wakeText
       : [
-          `${held.length} child reports were held while hourly wakes were paused and are delivered together now:`,
-          ...held.map((item, idx) => `--- Held report ${idx + 1}/${held.length} ---\n${item.wakeText}`),
+          `${snapshot.length} child reports were held while hourly wakes were paused and are delivered together now:`,
+          ...snapshot.map((item, idx) => `--- Held report ${idx + 1}/${snapshot.length} ---\n${item.wakeText}`),
         ].join("\n\n");
+    ctoHeldChildReportFlushing.add(ctoSessionId);
+    const startsTurn = !isChatBusyForWake(ctoSessionId);
     try {
-      const startsTurn = !isChatBusyForWake(ctoSessionId);
       await messageSession({
         sessionId: ctoSessionId,
         kind: "wake",
@@ -60301,11 +60368,51 @@ export function createAgentChatService(args: {
           },
         },
       }, { trustedSpawnCompletion: true });
-      if (startsTurn) {
-        ctoChildReportWakeTimes.set(ctoSessionId, [...ctoChildReportWakesInWindow(ctoSessionId), Date.now()]);
+    } catch (error) {
+      ctoHeldChildReportFlushing.delete(ctoSessionId);
+      const attempts = (ctoHeldChildReportRetryCount.get(ctoSessionId) ?? 0) + 1;
+      logger.warn("agent_chat.cto_held_child_reports_flush_failed", {
+        sessionId: ctoSessionId,
+        count: snapshot.length,
+        attempt: attempts,
+        error: getErrorMessage(error),
+      });
+      if (attempts <= MAX_HELD_CTO_FLUSH_RETRIES) {
+        ctoHeldChildReportRetryCount.set(ctoSessionId, attempts);
+        scheduleHeldCtoChildReportFlush(ctoSessionId, Math.min(10 * 60_000, 30_000 * 2 ** (attempts - 1)));
+      } else {
+        // Bounded retries exhausted: release the hold so the stall judge can
+        // recover via a normal stall nudge instead of deferring indefinitely.
+        ctoHeldChildReports.delete(ctoSessionId);
+        ctoHeldChildReportRetryCount.delete(ctoSessionId);
+        saveHeldCtoChildReports();
       }
+      return;
+    }
+    // Wake was accepted: clear only the delivered snapshot items (preserving
+    // any new reports that arrived while `messageSession` was awaiting), then
+    // write delivery markers separately so a marker failure cannot re-send.
+    ctoHeldChildReportFlushing.delete(ctoSessionId);
+    ctoHeldChildReportRetryCount.delete(ctoSessionId);
+    ctoChildReportCapNoticed.delete(ctoSessionId);
+    const deliveredKeys = new Set(snapshot.map((item) => `${item.childSessionId}\0${item.childTurnId ?? ""}`));
+    const remaining = (ctoHeldChildReports.get(ctoSessionId) ?? [])
+      .filter((item) => !deliveredKeys.has(`${item.childSessionId}\0${item.childTurnId ?? ""}`));
+    if (remaining.length) {
+      ctoHeldChildReports.set(ctoSessionId, remaining);
+      const oldest = ctoChildReportWakesInWindow(ctoSessionId)[0];
+      const delayMs = oldest ? Math.max(1_000, oldest + CTO_CHILD_REPORT_WAKE_WINDOW_MS - Date.now() + 250) : CTO_CHILD_REPORT_WAKE_WINDOW_MS;
+      scheduleHeldCtoChildReportFlush(ctoSessionId, delayMs);
+    } else {
+      ctoHeldChildReports.delete(ctoSessionId);
+    }
+    saveHeldCtoChildReports();
+    if (startsTurn) {
+      ctoChildReportWakeTimes.set(ctoSessionId, [...ctoChildReportWakesInWindow(ctoSessionId), Date.now()]);
+    }
+    try {
       const kit = ctoKitFor(ctoKitKeyOfCtoSession(ctoSessionId));
-      for (const item of held) {
+      for (const item of snapshot) {
         kit?.host.noteChildReportDelivered({
           ctoSessionId,
           childSessionId: item.childSessionId,
@@ -60313,9 +60420,9 @@ export function createAgentChatService(args: {
         });
       }
     } catch (error) {
-      logger.warn("agent_chat.cto_held_child_reports_flush_failed", {
+      logger.warn("agent_chat.cto_held_child_reports_marker_failed", {
         sessionId: ctoSessionId,
-        count: held.length,
+        count: snapshot.length,
         error: getErrorMessage(error),
       });
     }
@@ -60325,14 +60432,34 @@ export function createAgentChatService(args: {
       .filter((entry) => entry.childSessionId !== item.childSessionId);
     existing.push(item);
     ctoHeldChildReports.set(ctoSessionId, existing.slice(-MAX_HELD_CTO_CHILD_REPORTS));
+    saveHeldCtoChildReports();
     if (!ctoHeldChildReportTimers.has(ctoSessionId)) {
       const oldest = ctoChildReportWakesInWindow(ctoSessionId)[0];
       const delayMs = oldest ? Math.max(1_000, oldest + CTO_CHILD_REPORT_WAKE_WINDOW_MS - Date.now() + 250) : CTO_CHILD_REPORT_WAKE_WINDOW_MS;
-      const timer = setTimeout(() => { void flushHeldCtoChildReports(ctoSessionId); }, delayMs);
-      timer.unref?.();
-      ctoHeldChildReportTimers.set(ctoSessionId, timer);
+      scheduleHeldCtoChildReportFlush(ctoSessionId, delayMs);
     }
   };
+  // Restore persisted held CTO child reports across restarts so reports promised
+  // in the cap notice are still delivered after a service restart.
+  if (db?.getJson) {
+    try {
+      const stored = db.getJson<Record<string, HeldCtoChildReport[]>>(CTO_HELD_CHILD_REPORTS_KV_KEY);
+      if (stored && typeof stored === "object" && !Array.isArray(stored)) {
+        for (const [ctoId, items] of Object.entries(stored)) {
+          if (!Array.isArray(items) || !items.length) continue;
+          const valid = items.filter((item): item is HeldCtoChildReport =>
+            Boolean(item && typeof item.childSessionId === "string" && typeof item.wakeText === "string" && typeof item.ctoReportLine === "string"));
+          if (!valid.length) continue;
+          ctoHeldChildReports.set(ctoId, valid.slice(-MAX_HELD_CTO_CHILD_REPORTS));
+          scheduleHeldCtoChildReportFlush(ctoId, 5_000);
+        }
+      }
+    } catch (error) {
+      logger.warn("agent_chat.cto_held_child_reports_load_failed", {
+        error: getErrorMessage(error),
+      });
+    }
+  }
   /** One line on the CTO chat when its child reports start waiting. */
   const noteCtoChildReportWakeCapped = (cto: ManagedChatSession): void => {
     const ctoSessionId = cto.session.id;
@@ -61656,6 +61783,8 @@ export function createAgentChatService(args: {
     refuseFreeModelUnderParent?: boolean;
     /** Set by `createSession`: caller session whose unattended weekly-quota brake is checked once provider & account resolve. */
     spawnQuotaCallerId?: string | null;
+    /** Set by `createSession`: enforces the destination machine's weekly-quota brake for an unattended remote CTO spawn. */
+    enforceUnattendedQuota?: boolean;
     /** Set by `createSession`: invoked only when a brand-new session commits (never on an idempotent replay). */
     onNewSessionCommitted?: () => void;
   };
@@ -61827,6 +61956,7 @@ export function createAgentChatService(args: {
     draftWarmSink,
     refuseFreeModelUnderParent,
     spawnQuotaCallerId,
+    enforceUnattendedQuota,
     onNewSessionCommitted,
   }: AgentChatCreateInternalArgs,
   /** Wall-clock ms at each step, for `agent_chat.create_timing`. */
@@ -62134,6 +62264,12 @@ export function createAgentChatService(args: {
         : pickNewSessionAccount(effectiveProvider, normalizedModel, "chat.account_balance_pick");
     if (spawnQuotaCallerId) {
       assertAgentSpawnQuota(spawnQuotaCallerId, {
+        provider: effectiveProvider,
+        modelId: resolvedModelId,
+        instanceId: selectedInstanceId,
+      });
+    } else if (enforceUnattendedQuota) {
+      assertUnattendedSpawnQuotaForTarget("remote-cto", {
         provider: effectiveProvider,
         modelId: resolvedModelId,
         instanceId: selectedInstanceId,
@@ -62826,44 +62962,50 @@ export function createAgentChatService(args: {
   let nextPendingAgentSpawnId = 1;
 
   /**
-   * Refuse an unattended agent spawn when the resolved launch provider/account
+   * Refuse an unattended spawn when the resolved launch provider/account
    * has crossed the weekly/monthly quota floor.
    */
-  const assertAgentSpawnQuota = (
-    callerSessionId: string,
-    target?: { provider?: string | null; modelId?: string | null; instanceId?: string | null },
+  const assertUnattendedSpawnQuotaForTarget = (
+    callerLabel: string,
+    target: { provider?: string | null; modelId?: string | null; instanceId?: string | null },
+    fallbackProvider?: string | null,
     nowMs = Date.now(),
   ): void => {
-    const caller = managedSessions.get(callerSessionId);
-    if (!caller || caller.turnPersonTyped === true) return;
     const usage = getAccountUsage();
     const targetDescriptor = target?.modelId?.trim() ? getModelById(target.modelId.trim()) : null;
     const targetProvider = target?.provider?.trim()
       || (targetDescriptor ? resolveProviderGroupForModel(targetDescriptor) : "")
-      || caller.session.provider;
+      || fallbackProvider
+      || "";
     const targetInstanceId = target?.instanceId?.trim() || "";
-    const defaultInstanceId = targetProvider && isProviderInstanceProvider(targetProvider)
-      ? defaultProviderInstanceId(targetProvider)
-      : null;
+    const defaultInstanceId = targetProvider ? (currentDefaultInstanceId(targetProvider) ?? null) : null;
+    let instanceExists: boolean | null = null;
+    if (targetInstanceId && targetProvider && isProviderInstanceProvider(targetProvider)) {
+      try {
+        instanceExists = !getMachineProviderInstanceStore().resolve(targetProvider, targetInstanceId).fellBack;
+      } catch {
+        instanceExists = true;
+      }
+    }
     if (!usage || !targetProvider) return;
     let quotaGuard: ReturnType<typeof evaluateAccountWeeklyQuotaGuard> = null;
     try {
       quotaGuard = evaluateAccountWeeklyQuotaGuard(usage.getUsageSnapshot(), {
         provider: targetProvider,
         ...(targetInstanceId
-          ? { instanceId: targetInstanceId, defaultInstanceId }
+          ? { instanceId: targetInstanceId, defaultInstanceId, instanceExists }
           : { useBalanceNext: true, defaultInstanceId, ...(defaultInstanceId ? {} : { pick: "emptiest" as const }) }),
       }, { nowMs });
     } catch (error) {
       logger.warn("agent_chat.agent_spawn_quota_check_failed", {
-        callerSessionId,
+        callerSessionId: callerLabel,
         provider: targetProvider,
         error: getErrorMessage(error),
       });
     }
     if (quotaGuard?.block) {
       logger.warn("agent_chat.agent_spawn_refused", {
-        callerSessionId,
+        callerSessionId: callerLabel,
         reason: "weekly_quota_low",
         provider: targetProvider,
         remainingPercent: quotaGuard.remainingPercent,
@@ -62876,6 +63018,16 @@ export function createAgentChatService(args: {
         "user",
       );
     }
+  };
+
+  const assertAgentSpawnQuota = (
+    callerSessionId: string,
+    target?: { provider?: string | null; modelId?: string | null; instanceId?: string | null },
+    nowMs = Date.now(),
+  ): void => {
+    const caller = managedSessions.get(callerSessionId);
+    if (!caller || caller.turnPersonTyped === true) return;
+    assertUnattendedSpawnQuotaForTarget(callerSessionId, target ?? {}, caller.session.provider, nowMs);
   };
 
   /**
@@ -63035,6 +63187,11 @@ export function createAgentChatService(args: {
     const warmDraft = Boolean(requestedId && draftWarmups.has(requestedId));
     const steps: Record<string, number> = {};
     let created: AgentChatSession;
+    const enforceUnattendedQuota = Boolean(
+      !publicArgs.recoveredFromSessionId?.trim()
+      && publicArgs.unattendedRemoteSpawn === true
+      && !isExistingReplay,
+    );
     try {
       created = await createSessionInternal({
         ...publicArgs,
@@ -63042,6 +63199,7 @@ export function createAgentChatService(args: {
         ...(agentLaunched ? { agentLaunched } : {}),
         refuseFreeModelUnderParent: true,
         ...(spawnCallerId ? { spawnQuotaCallerId: spawnCallerId } : {}),
+        ...(enforceUnattendedQuota ? { enforceUnattendedQuota: true } : {}),
         ...(spawnReservation ? { onNewSessionCommitted: () => spawnReservation.commit() } : {}),
       }, steps);
     } finally {
@@ -87682,7 +87840,7 @@ export function createAgentChatService(args: {
 
   const requestClaudeScheduledWorkCancellation = async (
     schedules: ChatScheduledWorkRecord[],
-    options: { awaitConfirmation: boolean },
+    options: { awaitConfirmation: boolean; preserveAutoPause?: boolean },
   ): Promise<{
     schedules: ChatScheduledWorkRecord[];
     providerCancellationRequested: boolean;
@@ -87696,9 +87854,12 @@ export function createAgentChatService(args: {
       };
     }
     const sessionId = schedules[0]!.sessionId;
+    const preserveAutoPause = options.preserveAutoPause === true;
     const originalPauseFlags = new Map(schedules.map((schedule) => [schedule.id, schedule.pausedFlag]));
-    await Promise.all(schedules.map(async (schedule) =>
-      await scheduledWorkScheduler!.setSchedulePaused(schedule.id, true) ?? schedule));
+    if (!preserveAutoPause) {
+      await Promise.all(schedules.map(async (schedule) =>
+        await scheduledWorkScheduler!.setSchedulePaused(schedule.id, true) ?? schedule));
+    }
     const managed = managedSessions.get(sessionId);
     const currentProviderSessionId = (
       managed?.runtime?.kind === "claude"
@@ -87730,6 +87891,11 @@ export function createAgentChatService(args: {
       scheduledWorkScheduler!.list(sessionId).find((candidate) => candidate.id === schedule.id) ?? schedule);
     const forgetStaleOwnerSchedules = async (): Promise<void> => {
       if (!staleOwnerSchedules.length) return;
+      if (preserveAutoPause) {
+        await Promise.all(staleOwnerSchedules.map(async (schedule) =>
+          await scheduledWorkScheduler!.markNativeProviderStopped(schedule.id) ?? schedule));
+        return;
+      }
       await Promise.all(staleOwnerSchedules.map(async (schedule) =>
         await scheduledWorkScheduler!.cancel(schedule.id) ?? schedule));
       logger.warn("agent_chat.claude_scheduled_work_forgotten_after_owner_change", {
@@ -87784,8 +87950,10 @@ export function createAgentChatService(args: {
           providerCancellationConfirmed: false,
         };
       }
-      await Promise.all(schedules.map((schedule) =>
-        scheduledWorkScheduler!.setSchedulePaused(schedule.id, originalPauseFlags.get(schedule.id) === true)));
+      if (!preserveAutoPause) {
+        await Promise.all(schedules.map((schedule) =>
+          scheduledWorkScheduler!.setSchedulePaused(schedule.id, originalPauseFlags.get(schedule.id) === true)));
+      }
       throw error;
     }
 
@@ -87796,7 +87964,7 @@ export function createAgentChatService(args: {
         providerCancellationRequested: true,
         providerCancellationConfirmed: confirmedOwnerSchedules.length > 0
           && currentRecords(confirmedOwnerSchedules)
-            .every((schedule) => schedule.status === "cancelled"),
+            .every((schedule) => preserveAutoPause ? !schedule.providerScheduleId : schedule.status === "cancelled"),
       };
     }
 
@@ -100383,7 +100551,18 @@ export function createAgentChatService(args: {
     },
     onNativeCronAutoPaused: async (schedule) => {
       try {
-        await requestClaudeScheduledWorkCancellation([schedule], { awaitConfirmation: false });
+        const result = await requestClaudeScheduledWorkCancellation([schedule], {
+          awaitConfirmation: false,
+          preserveAutoPause: true,
+        });
+        if (!result.providerCancellationConfirmed) {
+          logger.info("agent_chat.claude_native_cron_auto_pause_pending_confirmation", {
+            sessionId: schedule.sessionId,
+            scheduleId: schedule.id,
+            providerScheduleId: schedule.providerScheduleId ?? null,
+            providerCancellationRequested: result.providerCancellationRequested,
+          });
+        }
       } catch (error) {
         logger.warn("agent_chat.claude_native_cron_auto_pause_cancel_failed", {
           sessionId: schedule.sessionId,

@@ -233,6 +233,8 @@ import {
 import { linkAccountPriceOverrides, syncAccountPriceOverrides } from "../../desktop/src/main/services/usage/usagePriceOverrides";
 import { createBudgetCapService } from "../../desktop/src/main/services/usage/budgetCapService";
 import { createWeeklyQuotaReader } from "../../desktop/src/main/services/usage/usageAccountId";
+import { isProviderInstanceProvider } from "../../desktop/src/shared/types/providerInstances";
+import { getMachineProviderInstanceStore } from "./services/providerInstances/providerInstanceStore";
 import { installedSpendCapAccount } from "../../desktop/src/main/services/usage/spendCapAccount";
 import { getSharedTurnUsageLedger } from "../../desktop/src/main/services/usage/turnUsageLedger";
 import {
@@ -4523,7 +4525,25 @@ export async function createAdeRuntime(args: {
         testService,
         agentChatService: agentChatService ?? undefined,
         prService: headlessLinearServices.prService,
-        readWeeklyQuota: createWeeklyQuotaReader(() => usageTrackingServiceRef?.getUsageSnapshot()),
+        readWeeklyQuota: createWeeklyQuotaReader(() => usageTrackingServiceRef?.getUsageSnapshot(), {
+          resolveDefaultInstanceId: (provider) => {
+            if (!isProviderInstanceProvider(provider)) return null;
+            try {
+              return getMachineProviderInstanceStore().resolve(provider, undefined).instance.id;
+            } catch {
+              return null;
+            }
+          },
+          instanceExists: (provider, instanceId) => {
+            if (!isProviderInstanceProvider(provider)) return true;
+            try {
+              return !getMachineProviderInstanceStore().resolve(provider, instanceId).fellBack;
+            } catch {
+              return true;
+            }
+          },
+        }),
+        readOwnActorLogins: () => githubServiceRef?.getCachedActorLogins() ?? [],
         onEvent: (event) => pushEvent("runtime", { ...event, source: "automations" }),
         onRunOnChanged: () => captureAutomationRunOnChangedAnalytics({ analytics: productAnalyticsService, surface: "api" }),
         // Read when a rule is listed, after both secret services exist.
@@ -4836,7 +4856,6 @@ export async function createAdeRuntime(args: {
       return status.state !== "error" || Boolean(status.webhookId);
     });
     teardown.push(() => cursorCloudIngressService.stop());
-    cursorCloudIngressService.start();
     const cursorCloudFleetService = createCursorCloudFleetService({
       projectRoot,
       logger,
@@ -5287,8 +5306,10 @@ export async function createAdeRuntime(args: {
       },
     );
     usageTrackingServiceRef = usageTrackingService;
-    // Start automation ingress AFTER usageTrackingServiceRef is attached so the
-    // weekly-quota brake sees the cached snapshot from the very first delivery.
+    // Start automation ingress (GitHub + Cursor) AFTER usageTrackingServiceRef
+    // is attached so the weekly-quota brake sees the cached snapshot from the
+    // very first delivery.
+    cursorCloudIngressService.start();
     void automationIngressService.start().catch((error) => {
       logger.warn("automations.ingress_start_failed", {
         error: error instanceof Error ? error.message : String(error),

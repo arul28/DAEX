@@ -679,7 +679,7 @@ function TopSessionsCard({
     return [{ value: "all", label: "All" }, ...used];
   }, [providers]);
   const activeProvider = providerOptions.some((option) => option.value === provider) ? provider : "all";
-  const windowArgs = React.useMemo(() => turnUsageWindow(preset), [preset]);
+  const windowArgs = turnUsageWindow(preset);
   const { canRead, summary, loading, failed } = useTurnUsageSummary({
     ...windowArgs,
     groupBy: "session",

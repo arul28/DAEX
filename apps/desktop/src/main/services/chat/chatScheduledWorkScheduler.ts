@@ -338,6 +338,12 @@ export type ChatScheduledWorkScheduler = {
    * provider's inventory after its fire time) as `done`, not `cancelled`.
    */
   markFired(scheduleId: string): Promise<ChatScheduledWorkRecord | null>;
+  /**
+   * Clears provider-native schedule identifiers on an auto-paused routine once
+   * the provider confirms teardown (e.g. Claude `CronDelete`), preserving the
+   * paused ADE row so a person or reply can resume it later.
+   */
+  markNativeProviderStopped(scheduleId: string): Promise<ChatScheduledWorkRecord | null>;
   setSchedulePaused(scheduleId: string, paused: boolean): Promise<ChatScheduledWorkRecord | null>;
   /**
    * Deliver one row now, out of turn, through `fire`. A cron keeps its next
@@ -904,6 +910,39 @@ export function createChatScheduledWorkScheduler(
           detail: run.detail,
           ...(run.exitCode !== undefined ? { exitCode: run.exitCode } : {}),
         };
+      }
+      // Re-evaluate both quota and the rapid unattended cap right before
+      // committing the wake (synchronously after `runCheck` and delivery guards)
+      // so a quota rise during `runCheck` or two concurrent due routines at 11
+      // fires can neither slip past the cap nor spend the occurrence/check news.
+      let recheckHold: { reason: ChatScheduledWorkAutoPauseReason; summary: string } | null = null;
+      let recheckQuota: { pause: boolean; reason: string } | null = null;
+      try {
+        recheckQuota = options.shouldPauseForQuota?.(cloneSchedule(schedule)) ?? null;
+      } catch (error) {
+        options.onPersistError?.("shouldPauseForQuota.commit", error, schedule.sessionId);
+        recheckQuota = null;
+      }
+      if (recheckQuota?.pause) {
+        recheckHold = {
+          reason: "quota",
+          summary: recheckQuota.reason.trim() || "Paused to protect provider quota",
+        };
+      } else if (
+        countsTowardUnattendedCap(schedule)
+        && unattendedFireLedgerOverCap(nextUnattendedFireLedger(unattendedLedgers.get(schedule.sessionId), now()))
+      ) {
+        recheckHold = {
+          reason: "unattended_cap",
+          summary: UNATTENDED_CAP_OUTCOME_SUMMARY,
+        };
+      }
+      if (recheckHold) {
+        setCheckState(schedule, previousCheck);
+        options.releaseFire?.(cloneSchedule(schedule));
+        inFlight.delete(scheduleId);
+        await holdUnattendedFire(schedule, recheckHold.reason, recheckHold.summary);
+        return;
       }
       // No await since deliveryHeld() above, so no other wake took the chat meanwhile.
       delivery = { startedAt: now() };
@@ -1637,6 +1676,18 @@ export function createChatScheduledWorkScheduler(
         }
       })();
       return claimed;
+    },
+
+    async markNativeProviderStopped(scheduleId): Promise<ChatScheduledWorkRecord | null> {
+      await start();
+      const schedule = schedules.get(scheduleId);
+      if (!schedule || isTerminal(schedule)) return null;
+      if (!schedule.providerScheduleId && !schedule.providerSessionId) return cloneSchedule(schedule);
+      delete schedule.providerScheduleId;
+      delete schedule.providerSessionId;
+      await persist();
+      await emitTransition(schedule, schedule.status);
+      return cloneSchedule(schedule);
     },
 
     async noteHumanActivity(sessionId): Promise<void> {

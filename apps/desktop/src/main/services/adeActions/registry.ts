@@ -1242,17 +1242,22 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       const spawnCallerId = args?.runtimeActor?.kind === "agent"
         ? args.runtimeActor.chatSessionId?.trim() || null
         : null;
+      // Resolve the effective account once before admission so quota checks and
+      // the launched CLI always use the exact same account.
+      const resolvedInstanceId = args.instanceId?.trim()
+        || (spawnCallerId ? agentChatService.pickNewCliSessionAccount(args.provider, args.model ?? null)?.trim() || undefined : undefined);
+      const launchArgs = resolvedInstanceId ? { ...args, instanceId: resolvedInstanceId } : args;
       const reservation = spawnCallerId
         ? agentChatService.reserveAgentSpawn(spawnCallerId, {
             target: {
-              provider: args.provider,
-              modelId: args.model ?? null,
-              instanceId: args.instanceId ?? null,
+              provider: launchArgs.provider,
+              modelId: launchArgs.model ?? null,
+              instanceId: launchArgs.instanceId ?? null,
             },
           })
         : null;
       try {
-        const result = await launchAgentChatCli(args, {
+        const result = await launchAgentChatCli(launchArgs, {
           laneService: requireService(
             runtime.laneService,
             "Lane service not available.",

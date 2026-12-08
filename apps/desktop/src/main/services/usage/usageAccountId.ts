@@ -62,6 +62,8 @@ export function readAccountLongWindowQuota(
     instanceId?: string | null;
     /** Default account the launcher falls back to when smart balance is off or `instanceId` is stale. */
     defaultInstanceId?: string | null;
+    /** Whether `instanceId` exists in the local provider-instance store; prevents valid accounts with no quota reading from falling back to the default. */
+    instanceExists?: boolean | null;
     useBalanceNext?: boolean;
     pick?: "tightest" | "emptiest";
   },
@@ -82,7 +84,12 @@ export function readAccountLongWindowQuota(
   if (explicitInstance) {
     const explicitReading = readForInstance(explicitInstance);
     if (explicitReading) return explicitReading;
-    // A stale named login falls back to the provider's default at launch.
+    // A valid named account whose reading is unavailable, expired, or unlimited
+    // must not inherit the default account's quota block. Only fall back when
+    // the named login is confirmed absent/stale.
+    const accountStillExists = args.instanceExists === true
+      || (args.instanceExists !== false && Boolean(findUsageAccount(snapshot.accounts, args.provider, explicitInstance)));
+    if (accountStillExists) return null;
     if (defaultInstance && defaultInstance !== explicitInstance) {
       const fallbackReading = readForInstance(defaultInstance);
       if (fallbackReading) return fallbackReading;
@@ -136,6 +143,7 @@ export function evaluateAccountWeeklyQuotaGuard(
     provider: string;
     instanceId?: string | null;
     defaultInstanceId?: string | null;
+    instanceExists?: boolean | null;
     useBalanceNext?: boolean;
     pick?: "tightest" | "emptiest";
   },
@@ -158,11 +166,27 @@ export function evaluateAccountWeeklyQuotaGuard(
 /** Shared weekly-quota reader closure for desktop main and headless brain automations. */
 export function createWeeklyQuotaReader(
   getSnapshot: () => Pick<UsageSnapshot, "windows" | "accounts" | "balanceNext"> | null | undefined,
+  options?: {
+    resolveDefaultInstanceId?: (provider: string) => string | null | undefined;
+    instanceExists?: (provider: string, instanceId: string) => boolean;
+  },
 ): (args: { provider: string; instanceId?: string | null }) => { usedPercent: number; resetsAt?: string | null } | null {
   return ({ provider, instanceId }) => {
+    const defaultInstanceId = options?.resolveDefaultInstanceId?.(provider)?.trim() || null;
+    const trimmed = instanceId?.trim() || "";
     const reading = readAccountLongWindowQuota(getSnapshot(), {
       provider,
-      ...(instanceId?.trim() ? { instanceId: instanceId.trim() } : { useBalanceNext: true, pick: "emptiest" }),
+      ...(trimmed
+        ? {
+            instanceId: trimmed,
+            defaultInstanceId,
+            ...(options?.instanceExists ? { instanceExists: options.instanceExists(provider, trimmed) } : {}),
+          }
+        : {
+            useBalanceNext: true,
+            defaultInstanceId,
+            ...(defaultInstanceId ? {} : { pick: "emptiest" }),
+          }),
     });
     return reading ? { usedPercent: reading.usedPercent, resetsAt: reading.resetsAt } : null;
   };

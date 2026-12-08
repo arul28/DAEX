@@ -109,6 +109,8 @@ export function createAutomationRunawayGuard<TTrigger extends AutomationRunawayT
   recordHandoffOrigin: (ruleId: string, sessionId: string) => void;
   ruleCreatedSession: (ruleId: string, sessionId: string) => boolean;
   readWeeklyQuota?: AutomationWeeklyQuotaReader | null;
+  /** Authenticated login(s) the runtime posts under (e.g. GitHub write/read user), lowercase. */
+  readOwnActorLogins?: (() => readonly string[]) | null;
 }) {
   const { db, logger, projectId } = deps;
   const isEchoTriggerType = (type: AutomationTriggerType): boolean => {
@@ -122,6 +124,33 @@ export function createAutomationRunawayGuard<TTrigger extends AutomationRunawayT
     canonical.includes("comment") || canonical.includes("review");
   const normalizedAuthor = (value: string | null | undefined): string | null =>
     trimToNull(value)?.toLowerCase() ?? null;
+  const readOwnActors = (): Set<string> => {
+    const actors = new Set<string>();
+    try {
+      for (const raw of deps.readOwnActorLogins?.() ?? []) {
+        const normalized = normalizedAuthor(raw);
+        if (normalized) actors.add(normalized);
+      }
+    } catch {
+      // ignore actor lookup errors
+    }
+    return actors;
+  };
+  const readBranchOrigin = (branch: string): { ruleId: string; at: number | null } | null => {
+    const raw = readKvValue(branchOriginKey(branch));
+    if (!raw) return null;
+    if (raw.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(raw) as { ruleId?: unknown; at?: unknown };
+        if (typeof parsed.ruleId === "string" && parsed.ruleId.trim()) {
+          return { ruleId: parsed.ruleId.trim(), at: typeof parsed.at === "number" && Number.isFinite(parsed.at) ? parsed.at : null };
+        }
+      } catch {
+        // fall through to bare string check
+      }
+    }
+    return { ruleId: raw, at: null };
+  };
 
   const laneOriginKey = (laneId: string): string => `automations.lane-origin.v1:${projectId}:${laneId}`;
   const branchOriginKey = (branch: string): string => `automations.branch-origin.v1:${projectId}:${branch}`;
@@ -192,7 +221,7 @@ export function createAutomationRunawayGuard<TTrigger extends AutomationRunawayT
       const laneId = trimToNull(origin.laneId);
       if (laneId) writeKvValue(laneOriginKey(laneId), ruleId, { automationId: ruleId, laneId });
       const branch = normalizeBranchName(origin.branch);
-      if (branch) writeKvValue(branchOriginKey(branch), ruleId, { automationId: ruleId, branch });
+      if (branch) writeKvValue(branchOriginKey(branch), JSON.stringify({ ruleId, at: Date.now() }), { automationId: ruleId, branch });
     },
 
     openRunFootprint(rule: AutomationRule, trigger: TTrigger): RunFootprint | null {
@@ -222,28 +251,44 @@ export function createAutomationRunawayGuard<TTrigger extends AutomationRunawayT
       if (sessionId && deps.ruleCreatedSession(rule.id, sessionId)) return "own-chat";
       const laneId = trimToNull(trigger.laneId);
       if (laneId && readKvValue(laneOriginKey(laneId)) === rule.id) return "own-lane";
+      const incomingAuthor = normalizedAuthor(trigger.author);
+      const ownActors = readOwnActors();
+      const isOwnOrBotActor = (author: string | null): boolean =>
+        author != null && (author.endsWith("[bot]") || ownActors.has(author));
+      const footprints = liveFootprints(rule.id);
       const branch = normalizeBranchName(trigger.pr?.headBranch ?? trigger.branch);
-      if (branch && readKvValue(branchOriginKey(branch)) === rule.id) return "own-branch";
+      if (branch) {
+        const origin = readBranchOrigin(branch);
+        if (origin && origin.ruleId === rule.id) {
+          const freshOrigin = origin.at != null && Date.now() - origin.at < RUN_ECHO_GRACE_MS;
+          const attributedToRule = freshOrigin || footprints.length > 0 || isOwnOrBotActor(incomingAuthor);
+          // Only treat branch-origin events as self-caused when attributed to
+          // this rule (fresh creation window, active footprint, or own/bot actor).
+          // Later human updates to a PR on that branch are not suppressed forever.
+          if (attributedToRule && (incomingAuthor == null || ownActors.size === 0 || isOwnOrBotActor(incomingAuthor) || freshOrigin)) {
+            return "own-branch";
+          }
+        }
+      }
       if (!isEchoTriggerType(trigger.triggerType)) return null;
       const entity = triggerEntityKey(trigger);
       const canonicalType = deps.normalizeTriggerType(trigger.triggerType);
       const laneEvent = canonicalType === "git.commit" || canonicalType === "git.push";
       const commentLike = isCommentOrReviewTrigger(canonicalType);
-      const incomingAuthor = normalizedAuthor(trigger.author);
-      for (const footprint of liveFootprints(rule.id)) {
+      for (const footprint of footprints) {
         const sameTarget = (entity != null && footprint.entity === entity)
           || (laneEvent && laneId != null && footprint.laneId === laneId);
         if (!sameTarget) continue;
-        // For human comments/reviews on the same PR or issue, do not drop a
-        // different person's reply as an echo: require matching actor, a bot
-        // actor, or an unattributed actor. Rolling entity ceilings still bound
-        // back-and-forth exchanges.
+        // For human comments/reviews on the same PR or issue: when we know the
+        // runtime's own posting login(s), let a DIFFERENT human's reply through
+        // while still suppressing replies posted by the runtime's own login or
+        // a bot. When own logins are unknown, stay conservative for the 3 min
+        // echo window so agent replies under the owner's login cannot loop.
         if (
           commentLike
+          && ownActors.size > 0
           && incomingAuthor != null
-          && footprint.author != null
-          && incomingAuthor !== footprint.author
-          && !incomingAuthor.endsWith("[bot]")
+          && !isOwnOrBotActor(incomingAuthor)
         ) {
           continue;
         }

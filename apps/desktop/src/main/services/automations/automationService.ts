@@ -1657,6 +1657,7 @@ export function createAutomationService({
   secretAvailable,
   onRunOnChanged,
   readWeeklyQuota,
+  readOwnActorLogins,
   cronScheduler = lazyCronScheduler,
 }: {
   db: AdeDb;
@@ -1701,6 +1702,8 @@ export function createAutomationService({
    * not wired, means unknown, and an unknown window never blocks a run.
    */
   readWeeklyQuota?: AutomationWeeklyQuotaReader;
+  /** Authenticated login(s) this runtime posts under (e.g. GitHub user login), for echo attribution. */
+  readOwnActorLogins?: () => readonly string[];
 }) {
   type AutomationIngressStatusPatch = {
     webhookGateway?: Partial<AutomationIngressStatus["webhookGateway"]>;
@@ -3500,6 +3503,7 @@ export function createAutomationService({
     recordHandoffOrigin,
     ruleCreatedSession,
     readWeeklyQuota: readWeeklyQuota ?? null,
+    readOwnActorLogins: readOwnActorLogins ?? null,
   });
 
   /** When a ceiling or brake last left a row in run history, per rule and reason: once an hour is enough to be seen. */
@@ -4122,12 +4126,14 @@ export function createAutomationService({
         ?? rule.execution?.session?.reasoningEffort
         ?? rule.modelConfig?.thinkingLevel
         ?? null;
+      const legacyInstanceId = pickAutomationLaunchInstance(resolvedChat.provider, modelId);
       try {
         const session = await agentChatServiceRef.createSession({
           laneId,
           provider: resolvedChat.provider,
           model: resolvedChat.model,
           modelId,
+          ...(legacyInstanceId ? { instanceId: legacyInstanceId } : {}),
           sessionProfile: "workflow",
           reasoningEffort,
           permissionMode,
@@ -4207,6 +4213,14 @@ export function createAutomationService({
     return { status: "skipped", output: `Unknown action type '${action.type}'` };
   };
 
+  const pickAutomationLaunchInstance = (provider: string, modelId?: string | null): string | null => {
+    try {
+      return agentChatServiceRef?.pickNewCliSessionAccount?.(provider, modelId ?? null)?.trim() || null;
+    } catch {
+      return null;
+    }
+  };
+
   /** The weekly brake's refusal for a built-in rule's agent steps (`handoff`, `agent-session`), or null. */
   const legacyRuleQuotaRefusal = (
     rule: AutomationRule,
@@ -4215,19 +4229,24 @@ export function createAutomationService({
   ): string | null => {
     for (const action of actions) {
       let provider: string | null = null;
+      let targetModelId: string | null = null;
       try {
         if (action.type === "handoff") {
           const target = trimToNull(action.targetModelId);
           const descriptor = target ? getModelById(target) : undefined;
           provider = descriptor ? resolveProviderGroupForModel(descriptor) : null;
+          targetModelId = target;
         } else if (action.type === "agent-session") {
-          provider = resolveAutomationModelDescriptor(rule, action).providerGroup;
+          const resolved = resolveAutomationModelDescriptor(rule, action);
+          provider = resolved.providerGroup;
+          targetModelId = resolved.modelId;
         }
       } catch {
         // An unknown model fails in its own step with its own message.
         provider = null;
       }
-      const refusal = provider ? weeklyQuotaRefusal(provider, trigger) : null;
+      const instanceId = provider ? pickAutomationLaunchInstance(provider, targetModelId) : null;
+      const refusal = provider ? weeklyQuotaRefusal(provider, trigger, instanceId) : null;
       if (refusal) return refusal;
     }
     return null;
@@ -4705,6 +4724,7 @@ export function createAutomationService({
     trigger: TriggerContext;
     existingRunId?: string | null;
     budget: RunBudgetReservation;
+    launchInstanceId?: string | null;
   }): Promise<AutomationRun> => {
     let succeeded = false;
     let preFlightHeld = false;
@@ -4730,6 +4750,7 @@ export function createAutomationService({
     rule: AutomationRule;
     trigger: TriggerContext;
     existingRunId?: string | null;
+    launchInstanceId?: string | null;
   }): Promise<AutomationRun> => {
     const hooks = args.trigger.linearAgent ? linearAgentHooksRef : null;
     if (!hooks) return await runAgentSessionDispatchInner(args, null);
@@ -4797,6 +4818,7 @@ export function createAutomationService({
       rule: AutomationRule;
       trigger: TriggerContext;
       existingRunId?: string | null;
+      launchInstanceId?: string | null;
     },
     hooks: AutomationLinearAgentHooks | null,
     reportRunId?: (runId: string) => void,
@@ -4823,6 +4845,10 @@ export function createAutomationService({
     // (the chat already lives in one).
     const boundChatId = args.trigger.linearAgent ? null : args.rule.execution?.session?.chatSessionId?.trim() || null;
     const chatService = agentChatServiceRef;
+    // Resolve the launch account once so quota admission and createSession use the same login.
+    const resolvedLaunchInstanceId = boundChatId
+      ? null
+      : (args.launchInstanceId?.trim() || pickAutomationLaunchInstance(resolvedChat.provider, modelId));
     // The spend cap (account-wide, `budgetCapService.checkSpendCap`): a cap
     // set to block automations stops the run, and the run's history says why;
     // the next run checks again. Returns the refusal, or null.
@@ -4832,9 +4858,10 @@ export function createAutomationService({
     const spendCapRefusal = async (): Promise<{ message: string; kind: "quota" | "spend_cap" } | null> => {
       let capModel: { authTypes: readonly string[] } | undefined = modelDescriptor;
       let capProvider: string = resolvedChat?.provider ?? budgetProvider;
-      let capInstanceId: string | null = null;
+      let capInstanceId: string | null = resolvedLaunchInstanceId;
       if (boundChatId) {
         capModel = undefined;
+        capInstanceId = null;
         try {
           const chat = await chatService.getSessionSummary(boundChatId);
           const chatModel = chat?.modelId ?? chat?.model ?? "";
@@ -5066,6 +5093,7 @@ export function createAutomationService({
         provider: resolvedChat.provider,
         model: resolvedChat.model,
         modelId,
+        ...(resolvedLaunchInstanceId ? { instanceId: resolvedLaunchInstanceId } : {}),
         sessionProfile: "workflow",
         reasoningEffort,
         permissionMode,
@@ -5370,6 +5398,69 @@ export function createAutomationService({
       recordSuppressedRun(rule, trigger, ceiling.reason, ceiling.message);
       return null;
     }
+    const executionKind = resolveExecutionKind(rule);
+    // Evaluate pre-flight weekly quota BEFORE reserving a durable run budget so
+    // an account-homed rule (whose synced run counter is monotonic) never
+    // publishes a spent attempt when held on weekly quota.
+    let preResolvedLaunchInstanceId: string | null = null;
+    if (executionKind === "agent-session" && agentChatServiceRef) {
+      let preProvider: string | null = null;
+      let preLocal = false;
+      try {
+        const { modelId, modelDescriptor, budgetProvider } = resolveAutomationModelDescriptor(rule);
+        const resolvedChat = resolveChatProviderForDescriptor(modelDescriptor);
+        const boundChatId = trigger.linearAgent ? null : rule.execution?.session?.chatSessionId?.trim() || null;
+        if (boundChatId) {
+          const chat = await agentChatServiceRef.getSessionSummary(boundChatId);
+          const chatModel = chat?.modelId ?? chat?.model ?? "";
+          const boundDescriptor = chatModel ? getModelDescriptorForPermissionMode(chatModel) : undefined;
+          preLocal = Boolean(boundDescriptor?.authTypes.length && boundDescriptor.authTypes.every((type) => type === "local"));
+          preProvider = chat?.provider ?? resolvedChat?.provider ?? budgetProvider;
+          preResolvedLaunchInstanceId = chat?.instanceId?.trim() || null;
+        } else {
+          preLocal = Boolean(modelDescriptor?.authTypes.length && modelDescriptor.authTypes.every((type) => type === "local"));
+          preProvider = resolvedChat?.provider ?? budgetProvider;
+          preResolvedLaunchInstanceId = preProvider ? pickAutomationLaunchInstance(preProvider, modelId) : null;
+        }
+      } catch {
+        // Model or chat lookup failures surface through the normal dispatch path.
+        preProvider = null;
+      }
+      if (preProvider && !preLocal) {
+        const refusal = weeklyQuotaRefusal(preProvider, trigger, preResolvedLaunchInstanceId);
+        if (refusal) {
+          const heldRun = insertRun({
+            rule,
+            trigger,
+            actionsTotal: 1,
+            confidence: computeConfidence(rule),
+            summary: rule.prompt?.trim() || `${rule.name} agent session dispatched`,
+            ingressEventId: trigger.ingressEventId ?? null,
+          });
+          updateRun(heldRun.id, { ended_at: nowIso(), status: "failed", error_message: refusal });
+          emit({ type: "runs-updated", automationId: rule.id, runId: heldRun.id });
+          throw new Error(refusal);
+        }
+      }
+    } else if (executionKind === "built-in") {
+      const actions = rule.execution?.kind === "built-in"
+        ? rule.execution.builtIn?.actions ?? []
+        : rule.legacy?.actions ?? [];
+      const refusal = legacyRuleQuotaRefusal(rule, actions, trigger);
+      if (refusal) {
+        const heldRun = insertRun({
+          rule,
+          trigger,
+          actionsTotal: actions.length,
+          queueStatus: "pending-review",
+          confidence: computeConfidence(rule),
+          summary: summarizeLegacyActions(actions),
+        });
+        updateRun(heldRun.id, { ended_at: nowIso(), status: "failed", error_message: refusal });
+        emit({ type: "runs-updated", automationId: rule.id, runId: heldRun.id });
+        return toRun(loadRunRow(heldRun.id)!);
+      }
+    }
     const budget = reserveRunBudget(rule);
     if (!budget) {
       logger.info("automations.trigger.suppressed", {
@@ -5389,8 +5480,9 @@ export function createAutomationService({
     }
     const footprint = openRunFootprint(rule, trigger);
     try {
-      const executionKind = resolveExecutionKind(rule);
-      if (executionKind === "agent-session") return await dispatchAgentSessionRun({ rule, trigger, budget });
+      if (executionKind === "agent-session") {
+        return await dispatchAgentSessionRun({ rule, trigger, budget, launchInstanceId: preResolvedLaunchInstanceId });
+      }
       if (executionKind === "built-in") return await runLegacyRule(rule, trigger, budget);
       throw new Error(`Unsupported automation execution kind: ${executionKind}`);
     } finally {
