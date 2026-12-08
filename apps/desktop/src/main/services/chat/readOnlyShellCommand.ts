@@ -203,11 +203,26 @@ function withoutGrepExclusions(program: string, args: string[]): string[] {
       kept.push(...args.slice(i));
       break;
     }
-    if (longOptionMatches(word, "exclude-dir", 9)) {
-      if (!word.includes("=")) i += 1;
+    if (!word.startsWith("-") || word.length < 2) {
+      kept.push(word);
+      continue;
+    }
+    if (word.startsWith("--")) {
+      const valueName = GREP_VALUE_LONG.find((name) => longOptionMatches(word, name));
+      const takesNext = Boolean(valueName) && !word.includes("=");
+      if (valueName === "exclude-dir") {
+        if (takesNext) i += 1;
+        continue;
+      }
+      kept.push(word);
+      // Another option's value (`--regexp --exclude-dir`) is kept and judged.
+      if (takesNext && i + 1 < args.length) kept.push(args[++i]!);
       continue;
     }
     kept.push(word);
+    // A short cluster whose last letter takes a value (`-e`, `-ve`): the next word is that value, not an option.
+    const valueAt = [...word.slice(1)].findIndex((letter) => GREP_VALUE_SHORT.has(letter));
+    if (valueAt === word.length - 2 && i + 1 < args.length) kept.push(args[++i]!);
   }
   return kept;
 }
