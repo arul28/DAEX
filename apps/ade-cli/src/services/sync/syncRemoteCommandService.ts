@@ -7086,7 +7086,10 @@ function registerMacDesktopRemoteCommands({
       viewerAllowed: false,
       controllerAllowed: true,
       queueable: false,
-    }, async () => await macDesktopService.setupLinuxDesktop({ allowPrompt: true }));
+    }, async (payload) => await macDesktopService.setupLinuxDesktop({
+      // The web's Set up button asks to install; `false` only reports.
+      allowPrompt: payload.allowPrompt !== false,
+    }));
 
     register("macDesktop.stop", {
       viewerAllowed: false,

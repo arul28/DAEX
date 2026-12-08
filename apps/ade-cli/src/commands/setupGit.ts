@@ -11,6 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { installLinuxPackages } from "../../../desktop/src/main/services/linuxDesktop/linuxDesktopSetup";
 import { BRAND } from "../../../desktop/src/shared/brand";
+import { primeSudo } from "./setupSudo";
 import type { SetupStepResult } from "./setup";
 import type { SetupProgress } from "./setupRender";
 
@@ -98,10 +99,8 @@ function installGitWindows(): SetupStepResult {
 }
 
 async function installGitLinux(interactive: boolean, line: (text: string) => void): Promise<SetupStepResult> {
-  const root = typeof process.getuid === "function" && process.getuid() === 0;
-  // A sudo password prompt must start on its own line, not after the spinner.
-  if (interactive && !root) line(`  ${BRAND.NAME} installs git with sudo:`);
-  const result = await installLinuxPackages(["git"], { interactive });
+  primeSudo(interactive, line, `  ${BRAND.NAME} installs git with sudo, once:`);
+  const result = await installLinuxPackages(["git"]);
   if (result.ok) return { ok: true, detail: "installed" };
   return {
     ok: false,
@@ -119,7 +118,10 @@ export async function ensureGit(args: {
   const found = probeGit();
   if (found.present) return { ok: true, detail: "installed" };
   // Present but not runnable: an install would not fix it, so say why.
-  if (found.problem) return { ok: false, detail: found.problem, nextAction: `${BRAND.CLI} setup` };
+  if (found.problem) {
+    const where = process.platform === "win32" ? "where git" : "command -v git";
+    return { ok: false, detail: found.problem, nextAction: `Check the git that \`${where}\` finds: fix its permissions or reinstall git` };
+  }
   args.onProgress({ fraction: null, item: "git" });
   return process.platform === "win32" ? installGitWindows() : await installGitLinux(args.interactive, args.line);
 }

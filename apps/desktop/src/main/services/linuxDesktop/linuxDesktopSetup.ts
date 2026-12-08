@@ -255,20 +255,19 @@ const INSTALL_TIMEOUT_MS = 10 * 60_000;
 /**
  * Runs `argvs` in order (after `apt-get update` on apt), stopping at the first
  * failure. `DEBIAN_FRONTEND=noninteractive` keeps apt from asking questions.
- * With `interactive` the commands share this terminal, so a sudo prompt shows
- * there; otherwise their output is kept (the last 4000 characters) for the
- * answer.
+ * Never prompts (`sudo -n`): a caller with a terminal asks for the sudo
+ * password once beforehand (`sudo -v`). Output is kept (the last 4000
+ * characters) for the answer.
  */
 async function runInstalls(
   manager: PackageManager,
   argvs: ReadonlyArray<[string, ...string[]]>,
-  interactive: boolean,
 ): Promise<{ code: number; output: string }> {
   const env = { ...process.env, DEBIAN_FRONTEND: "noninteractive" };
   let output = "";
   const run = (cmd: readonly [string, ...string[]]): Promise<number> => new Promise((resolve) => {
     const [binary, ...rest] = cmd;
-    const child = spawn(binary, rest, { env, stdio: interactive ? "inherit" : ["ignore", "pipe", "pipe"], windowsHide: true });
+    const child = spawn(binary, rest, { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     const timer = setTimeout(() => child.kill("SIGTERM"), INSTALL_TIMEOUT_MS);
     const keep = (chunk: Buffer) => {
       output = (output + chunk.toString("utf8")).slice(-4000);
@@ -285,7 +284,7 @@ async function runInstalls(
       resolve(code ?? 1);
     });
   });
-  if (manager.id === "apt") await run(asThisUser(["apt-get", "update"], interactive));
+  if (manager.id === "apt") await run(asThisUser(["apt-get", "update"], false));
   let code = 0;
   for (const argv of argvs) {
     code = await run(argv);
@@ -309,13 +308,12 @@ export type LinuxPackageInstallResult = {
 /**
  * Installs system packages by name (`git`, or a lane screen requirement) with
  * this machine's package manager: as root directly, otherwise through sudo.
- * `interactive` means a person is at this terminal: sudo may prompt there.
- * Without one, it is `sudo -n`, so a password requirement fails instead of
- * waiting forever.
+ * Always `sudo -n`, so a password requirement fails instead of waiting: a
+ * caller with a terminal asks for the password once first (`primeSudo` in
+ * apps/ade-cli/src/commands/setupSudo.ts).
  */
 export async function installLinuxPackages(
   names: readonly LinuxPackageName[],
-  options: { interactive: boolean },
 ): Promise<LinuxPackageInstallResult> {
   const manager = packageManager();
   if (!manager) {
@@ -331,7 +329,7 @@ export async function installLinuxPackages(
   if (!isRoot() && !onPath("sudo")) {
     return { ok: false, command, needsUser: true, message: `Not root, and sudo is not on ${BRAND.NAME}'s PATH. Run as root, or in your shell: ${command}` };
   }
-  const { code, output } = await runInstalls(manager, [asThisUser(install, options.interactive)], options.interactive);
+  const { code, output } = await runInstalls(manager, [asThisUser(install, false)]);
   if (code === 0) return { ok: true, command, needsUser: false, message: `Installed ${names.join(", ")}.` };
   const needsPassword = SUDO_NEEDS_PASSWORD.test(output);
   return {
@@ -372,7 +370,7 @@ export async function installLinuxDesktopPackages(missing: readonly string[]): P
       message: `${BRAND.NAME} cannot run the install itself here (not root, and sudo is not on ${BRAND.NAME}'s own PATH). Run as root, or in your shell: ${plan.command}`,
     };
   }
-  const { code, output } = await runInstalls(manager, plan.argvs, false);
+  const { code, output } = await runInstalls(manager, plan.argvs);
   if (code === 0) {
     const names = [...plan.wanted, ...(plan.browser ? ["Chromium"] : [])];
     return {

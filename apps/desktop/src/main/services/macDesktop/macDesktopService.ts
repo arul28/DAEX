@@ -1110,21 +1110,30 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
    * status is built, because that is the string the status and the setup verb
    * hand to a person.
    *
-   * Status is a poll path, and the browser check walks PATH (and may read
-   * /etc/os-release for the command), so the facts are built once per helper
-   * report: every health refresh replaces the report object, and setup drops
-   * the memo. A helper that reports `browserMissing` itself is believed.
+   * Status is a poll path. A helper that reports `browserMissing` itself
+   * (current builds) is believed, so no file check runs. For an older helper
+   * the PATH walk runs at most once a minute; setup drops that answer.
    */
-  let linuxFactsMemo: { report: LinuxDesktopHostReport; facts: LinuxDesktopHostFacts } | null = null;
+  let browserCheck: { missing: boolean; checkedAt: number } | null = null;
+  const browserMissingNow = (report: LinuxDesktopHostReport): boolean => {
+    if (typeof report.browserMissing === "boolean") return report.browserMissing;
+    const nowMs = Date.now();
+    if (!browserCheck || nowMs - browserCheck.checkedAt > 60_000) {
+      browserCheck = { missing: linuxBrowserMissing(), checkedAt: nowMs };
+    }
+    return browserCheck.missing;
+  };
+  let loggedReport: LinuxDesktopHostReport | null = null;
   const linuxDesktopStatusFacts = (): LinuxDesktopHostFacts | null => {
     const report = driverLifecycle.linuxHostReport();
     if (!report) return null;
-    if (linuxFactsMemo?.report === report) return linuxFactsMemo.facts;
-    logLinuxHostReport(report);
-    const browserMissing = typeof report.browserMissing === "boolean" ? report.browserMissing : linuxBrowserMissing();
-    const facts = { ...report, installCommand: linuxDesktopInstallCommand(report.missing, browserMissing), browserMissing };
-    linuxFactsMemo = { report, facts };
-    return facts;
+    // Once per helper report: the log line looks up the package manager.
+    if (report !== loggedReport) {
+      loggedReport = report;
+      logLinuxHostReport(report);
+    }
+    const browserMissing = browserMissingNow(report);
+    return { ...report, installCommand: linuxDesktopInstallCommand(report.missing, browserMissing), browserMissing };
   };
 
   const supportsLaneDisplaySync = (): boolean => {
@@ -1721,9 +1730,9 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       // A screen with no browser cannot open a page, the first thing a person
       // or an agent asks of it; setup installs Chromium with the packages.
       // Read fresh (a person may have installed one since the last report),
-      // and the status's memo is dropped so it reads the same.
+      // and the status drops its cached answer for an older helper.
       const browserMissing = linuxBrowserMissing();
-      linuxFactsMemo = null;
+      browserCheck = null;
       if (!missing.length && !browserMissing) {
         return {
           installed: true,
@@ -2273,7 +2282,12 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       const chat = args.chatSessionId ? { chatSessionId: args.chatSessionId } : {};
       const status = await api.getStatus({ laneId, ...chat });
       if (!status.display) {
-        if (isWindowsSeat && status.windowsDesktop?.passwordSaved === false) return null;
+        // Windows: start only a private screen that can start now. With no
+        // saved password, or a host that cannot open one (not the console
+        // session, setup not done, locked, held), the caller gets the next
+        // step instead: ask the person for the main desktop with a card.
+        const windows = isWindowsSeat ? status.windowsDesktop ?? null : null;
+        if (windows && (windows.passwordSaved === false || windows.privateUnavailableReason != null)) return null;
         await api.start({ laneId, ...chat });
       }
       const opened = await api.open({ laneId, target, ...chat });

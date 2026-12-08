@@ -127,21 +127,27 @@ export function useConnectableAccountMachines({
   );
   useEffect(() => {
     if (selecting.length === 0) return undefined;
+    // Settle every entry that is done in one pass; only the person's current
+    // pick that is not listed yet keeps waiting.
+    const waiting: typeof selecting = [];
     for (const entry of selecting) {
       const row = rowIdForTarget(rows, entry.targetId);
+      if (!row && entry.attempt === pick) {
+        waiting.push(entry);
+        continue;
+      }
       // Not the person's pick any more: nothing to select.
-      if (!row && entry.attempt === pick) continue;
       settle(entry.key, entry.attempt, null);
       // A row the caller can't pick says why itself, so nothing is selected.
       if (row && entry.attempt === pick) {
         setPick(null);
         if (!row.unavailableReason?.trim()) onSelect(row.id);
       }
-      return undefined;
     }
-    const nextDeadline = Math.min(...selecting.map((entry) => entry.at + SELECT_WAIT_MS));
+    if (waiting.length === 0) return undefined;
+    const nextDeadline = Math.min(...waiting.map((entry) => entry.at + SELECT_WAIT_MS));
     const timer = window.setTimeout(() => {
-      for (const entry of selecting) {
+      for (const entry of waiting) {
         // Timers can fire a hair early: within a beat of the deadline counts as past it.
         if (entry.at + SELECT_WAIT_MS > Date.now() + 250) continue;
         settle(entry.key, entry.attempt, { status: "failed", attempt: entry.attempt, reason: "Connected, but it isn't ready here yet. Pick it again in a moment." });

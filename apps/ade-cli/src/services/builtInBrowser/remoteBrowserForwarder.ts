@@ -457,8 +457,10 @@ export function createRemoteBrowserForwarder(args: {
     let url: string;
     try {
       url = normalizeBrowserUrl(stringOrNull(record.url) ?? "");
-    } catch {
-      return notTaken;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      args.logger.warn("built_in_browser.open_on_own_screen_bad_url", { laneId, reason });
+      return { ...notTaken, screenError: reason };
     }
     try {
       const screen = await args.openOnOwnScreen({ url, laneId, chatSessionId });
