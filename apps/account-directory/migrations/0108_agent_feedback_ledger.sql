@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS account_ledger_access (
   user_id TEXT PRIMARY KEY,
   enabled INTEGER NOT NULL DEFAULT 0,
   note TEXT,
+  cleared_at INTEGER,
   updated_at INTEGER NOT NULL
 );
 

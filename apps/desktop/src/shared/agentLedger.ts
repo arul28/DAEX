@@ -129,6 +129,7 @@ export type AgentLedgerEntryPayload = {
 
 export type AgentLedgerReportRequest = {
   machineKey?: string | null;
+  expectedUserId?: string | null;
   entries: AgentLedgerEntryPayload[];
 };
 
@@ -136,6 +137,7 @@ export type AgentLedgerReportResult = {
   ok: true;
   accepted: number;
   ignored: number;
+  deferredByQuota?: number;
   rejected: number;
   remainingToday: number;
 };
@@ -357,14 +359,13 @@ function hasUnquotedShellChaining(cmd: string): boolean {
       }
       continue;
     }
-    if (ch === "\\") {
-      escaped = true;
-      continue;
-    }
     if (ch === "'" || ch === '"') {
       quote = ch;
       continue;
     }
+    // Outside quotes, never let `\` escape a statement separator (PowerShell
+    // does not treat `\` as an escape, and a standalone ledger call never needs
+    // unquoted escaped separators).
     if (ch === "`" || (ch === "$" && cmd.charAt(i + 1) === "(")) return true;
     if (ch === "\n" || ch === "\r" || ch === ";" || ch === "|") return true;
     if (ch === "&") {

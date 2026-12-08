@@ -909,7 +909,6 @@ private enum QuietAgentLedgerMatcher {
         }
         continue
       }
-      if ch == "\\" { escaped = true; continue }
       if ch == "'" || ch == "\"" { quote = ch; continue }
       if ch == "`" || (ch == "$" && i + 1 < chars.count && chars[i + 1] == "(") { return true }
       if ch == "\n" || ch == "\r" || ch == ";" || ch == "|" { return true }

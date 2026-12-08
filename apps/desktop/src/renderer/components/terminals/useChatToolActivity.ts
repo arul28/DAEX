@@ -4,6 +4,7 @@ import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import { summarizeComputerUseCommand, type ComputerUseDomain } from "../../../shared/computerUseActionSummary";
 import { computerUseActionText } from "../../../shared/computerUseActionPresentation";
 import { ADE_CLI_NAME_SOURCE } from "../../../shared/cliCommandNames";
+import { isQuietAgentLedgerCommand } from "../../../shared/agentLedger";
 import { subscribeWhenChatApiReady } from "../chat/chatEventSubscription";
 import { useReadRetryOnReconnect } from "../../state/projectMachines";
 import { ENV_NAME_PREFIX_SOURCE } from "../../../shared/envAliases";
@@ -107,8 +108,8 @@ function adeCommand(rest: string): RegExp {
 
 const ADE_SHELL_START = adeCommand(String.raw`shell\s+start\b`);
 const ADE_DEVICE_CHOICE = adeCommand(String.raw`devices\s+use\b`);
-/** The agent's own status reports, quiet ledger writes, and device choices: not tool use. */
-const ADE_NOT_TOOL_USE = adeCommand(String.raw`(?:chat\s+(?:activity|note|ask)|devices|ledger)\b`);
+/** The agent's own status reports and device choices: not tool use. */
+const ADE_NOT_TOOL_USE = adeCommand(String.raw`(?:chat\s+(?:activity|note|ask)|devices)\b`);
 const ADE_GIT = adeCommand(String.raw`git\s`);
 const ADE_PRS = adeCommand(String.raw`prs?\s`);
 const ADE_LINEAR = adeCommand(String.raw`linear\b`);
@@ -140,6 +141,7 @@ function classifyToolCommand(
   status: "running" | "completed" | "failed",
   output?: string | null,
 ): ClassifiedCommand {
+  if (isQuietAgentLedgerCommand(command)) return null;
   const text = unwrapShell(command);
   if (!text) return null;
   const summary = summarizeComputerUseCommand({ command: text, output: output ?? null, status });

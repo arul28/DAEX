@@ -4447,9 +4447,14 @@ export function createMultiProjectRpcRequestHandler(
     }
 
     // Opt-in Agent Friction & Feedback Ledger (`daex ledger ...`): machine-wide,
-    // works across every repo, personal chat, scout, and tracked CLI without
-    // registering the caller's folder as a project.
+    // local to this machine (never callable over a paired remote-agent link).
     if (method.startsWith("ledger.")) {
+      if (isRemoteBrainCallerClientName(callerClientName()) || options.peerDeviceId) {
+        throw new JsonRpcError(
+          JsonRpcErrorCode.invalidRequest,
+          "Agent feedback ledger is local to each machine and cannot be called remotely.",
+        );
+      }
       return await handleAgentLedgerRpc({
         method,
         params,

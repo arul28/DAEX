@@ -268,10 +268,13 @@ async function handleReportEntries(
 
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
+  if (typeof body.expectedUserId === "string" && body.expectedUserId.trim() && body.expectedUserId.trim() !== userId) {
+    return fail("account_mismatch", "Upload belongs to a different DAEX account.", 409);
+  }
   if (!Array.isArray(body.entries)) return badRequest("entries must be an array.");
   if (body.entries.length === 0) {
     const { remaining } = await claimDailyWrites(env.DB, userId, utcDay(now), 0);
-    return json({ ok: true, accepted: 0, ignored: 0, rejected: 0, remainingToday: remaining });
+    return json({ ok: true, accepted: 0, ignored: 0, deferredByQuota: 0, rejected: 0, remainingToday: remaining });
   }
   if (body.entries.length > AGENT_LEDGER_MAX_BATCH) {
     return badRequest(`At most ${AGENT_LEDGER_MAX_BATCH} ledger entries per request.`);
@@ -298,16 +301,16 @@ async function handleReportEntries(
   const day = utcDay(now);
   const { claimed, remaining } = await claimDailyWrites(env.DB, userId, day, validEntries.length);
   if (claimed <= 0 && validEntries.length > 0) {
-    return json({ ok: true, accepted: 0, ignored: validEntries.length, rejected, remainingToday: 0 });
+    return json({ ok: true, accepted: 0, ignored: 0, deferredByQuota: validEntries.length, rejected, remainingToday: 0 });
   }
 
   const toProcess = validEntries.slice(0, claimed);
-  const ignoredByQuota = validEntries.length - toProcess.length;
+  const deferredByQuota = validEntries.length - toProcess.length;
 
-  // Enforce per-session distinct-key cap atomically inside SQL (preventing
-  // concurrent uploads from exceeding AGENT_LEDGER_MAX_ENTRIES_PER_SESSION),
-  // and guard conflict updates by `excluded.updated_at >= agent_feedback_ledger.updated_at`
-  // so delayed out-of-order retries never overwrite a newer status/summary.
+  // Enforce opt-in access, post-clear watermark (`cleared_at`), and per-session
+  // distinct-key cap atomically inside SQL, and guard conflict updates by
+  // `excluded.updated_at >= agent_feedback_ledger.updated_at` so delayed
+  // out-of-order retries never overwrite newer state.
   const statements: D1PreparedStatement[] = toProcess.map((entry) =>
     env.DB.prepare(`
       insert into agent_feedback_ledger (
@@ -319,7 +322,11 @@ async function handleReportEntries(
         first_seen_at, updated_at
       )
       select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-      where (
+      where exists (
+        select 1 from account_ledger_access
+        where user_id = ? and enabled = 1 and coalesce(cleared_at, 0) < ?
+      )
+      and (
         exists (
           select 1 from agent_feedback_ledger
           where user_id = ? and session_id = ? and entry_key = ?
@@ -380,6 +387,8 @@ async function handleReportEntries(
       entry.firstSeenAt,
       entry.updatedAt,
       userId,
+      entry.updatedAt,
+      userId,
       entry.sessionId,
       entry.key,
       userId,
@@ -391,7 +400,14 @@ async function handleReportEntries(
   let accepted = 0;
   let ignoredBySqlGuard = 0;
   if (statements.length > 0) {
-    const outcomes = await env.DB.batch(statements);
+    let outcomes: D1Result[];
+    try {
+      outcomes = await env.DB.batch(statements);
+    } catch (error) {
+      // Refund the claimed quota if the D1 batch failed before committing.
+      await refundDailyWrites(env.DB, userId, day, claimed).catch(() => undefined);
+      throw error;
+    }
     for (const outcome of outcomes) {
       if ((outcome?.meta?.changes ?? 0) > 0) accepted += 1;
       else ignoredBySqlGuard += 1;
@@ -400,11 +416,19 @@ async function handleReportEntries(
   if (ignoredBySqlGuard > 0) {
     await refundDailyWrites(env.DB, userId, day, ignoredBySqlGuard);
   }
+  // If nothing wrote because access was revoked mid-request, return ledger_disabled.
+  if (accepted === 0 && toProcess.length > 0) {
+    const stillEnabled = await readAccountLedgerAccess(env.DB, userId);
+    if (!stillEnabled.enabled) {
+      return fail("ledger_disabled", "Agent feedback ledger is not enabled for this account.", 403);
+    }
+  }
 
   return json({
     ok: true,
     accepted,
-    ignored: ignoredByQuota + ignoredBySqlGuard,
+    ignored: ignoredBySqlGuard,
+    deferredByQuota,
     rejected,
     remainingToday: remaining + ignoredBySqlGuard,
   });
@@ -440,9 +464,13 @@ export async function handleAccountLedgerRequest(
 
   if (path === ENTRIES_PATH) {
     if (request.method === "DELETE") {
+      const expectedUserId = new URL(request.url).searchParams.get("expectedUserId")?.trim() || null;
+      if (expectedUserId && expectedUserId !== userId) {
+        return fail("account_mismatch", "Delete request belongs to a different DAEX account.", 409);
+      }
       const allowed = await takeRequest(env, userId, "agent_ledger_write", now);
       if (!allowed) return tooManyRequests();
-      const deleted = await deleteAgentLedgerEntriesOnly(env.DB, userId);
+      const deleted = await deleteAgentLedgerEntriesOnly(env.DB, userId, now);
       logCloud("agent_ledger.user_deleted_entries", { userId, deleted });
       return json({ ok: true, deleted });
     }
@@ -534,10 +562,10 @@ async function ownerSetAccount(env: CloudEnv, body: Record<string, unknown>, now
   return json({ ok: true, accounts });
 }
 
-async function ownerDeleteAccount(env: CloudEnv, body: Record<string, unknown>): Promise<Response> {
+async function ownerDeleteAccount(env: CloudEnv, body: Record<string, unknown>, now: number): Promise<Response> {
   const userId = typeof body.userId === "string" ? body.userId.trim() : "";
   if (!CLERK_USER_ID_PATTERN.test(userId)) return badRequest("userId must be a Clerk user id (user_...).");
-  const deleted = await deleteAgentLedgerEntriesOnly(env.DB, userId);
+  const deleted = await deleteAgentLedgerEntriesOnly(env.DB, userId, now);
   logCloud("agent_ledger.owner_deleted_entries", { userId, deleted });
   return json({ ok: true, userId, deleted });
 }
@@ -643,16 +671,28 @@ export async function handleOwnerLedger(
   const action = typeof body.action === "string" ? body.action.trim() : "";
   if (action === "list_accounts") return ownerListAccounts(env);
   if (action === "set_account") return ownerSetAccount(env, body, now);
-  if (action === "delete_account") return ownerDeleteAccount(env, body);
+  if (action === "delete_account") return ownerDeleteAccount(env, body, now);
   if (action === "pull") return ownerPullEntries(env, body, now);
   return badRequest("Unknown ledger owner action.");
 }
 
 /* ---- Account erasure & scheduled retention cleanup ---- */
 
-/** Deletes only the user's ledger entries (never resets daily write quota counters). */
-async function deleteAgentLedgerEntriesOnly(db: D1Database, userId: string): Promise<number> {
-  const deletedEntries = await db.prepare("delete from agent_feedback_ledger where user_id = ?").bind(userId).run();
+/**
+ * Deletes the user's ledger entries and records a `cleared_at` watermark so
+ * offline machines reconnecting later cannot re-insert pre-clear entries.
+ * Never resets daily write quota counters.
+ */
+async function deleteAgentLedgerEntriesOnly(db: D1Database, userId: string, now: number): Promise<number> {
+  const [deletedEntries] = await db.batch([
+    db.prepare("delete from agent_feedback_ledger where user_id = ?").bind(userId),
+    db.prepare(`
+      insert into account_ledger_access (user_id, enabled, cleared_at, updated_at)
+      values (?, 0, ?, ?)
+      on conflict (user_id) do update set
+        cleared_at = max(coalesce(account_ledger_access.cleared_at, 0), excluded.cleared_at)
+    `).bind(userId, now, now),
+  ]);
   return deletedEntries?.meta?.changes ?? 0;
 }
 

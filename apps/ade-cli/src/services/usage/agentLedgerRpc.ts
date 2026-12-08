@@ -58,7 +58,14 @@ export async function handleAgentLedgerRpc(deps: AgentLedgerRpcDeps): Promise<un
         "ledger.clear is operator-only: run `daex ledger clear` in your own terminal.",
       );
     }
-    return await ledger.clearMyData();
+    const cleared = await ledger.clearMyData();
+    if (!cleared.ok) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.internalError,
+        cleared.error ?? "Failed to clear all ledger entries.",
+      );
+    }
+    return cleared;
   }
 
   if (!deps.callerHasRoleAtLeast("agent")) {
@@ -153,9 +160,9 @@ export async function handleAgentLedgerRpc(deps: AgentLedgerRpcDeps): Promise<un
         const scope = booted ? await booted.catch(() => null) : null;
         const session = scope?.runtime.sessionService.get(resolvedSessionId) ?? null;
         if (session) {
-          provider = provider ?? (session.toolType ?? null);
-          model = model ?? (session.modelId ?? session.model ?? null);
-          chatMode = chatMode ?? (session.ptyId ? "cli" : "chat");
+          provider = session.toolType ?? provider;
+          model = session.modelId ?? session.model ?? model;
+          chatMode = session.ptyId ? "cli" : "chat";
           if (session.laneId) {
             try {
               const workspace = scope?.runtime.laneService.resolveWorkspaceById(session.laneId);

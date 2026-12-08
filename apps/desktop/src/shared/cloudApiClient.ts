@@ -834,8 +834,10 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     reportAgentLedgerEntries: (report: AgentLedgerReportRequest) =>
       orNullOn404(() => request<AgentLedgerReportResult>("POST", CLOUD_PATHS.accountLedgerEntries, { body: report })),
     /** Delete all Agent Friction Ledger entries for the signed-in account; null from an older server. */
-    deleteAgentLedgerEntries: () =>
-      orNullOn404(() => request<AgentLedgerDeleteResponse>("DELETE", CLOUD_PATHS.accountLedgerEntries)),
+    deleteAgentLedgerEntries: (expectedUserId?: string | null) => {
+      const suffix = expectedUserId ? `?expectedUserId=${encodeURIComponent(expectedUserId)}` : "";
+      return orNullOn404(() => request<AgentLedgerDeleteResponse>("DELETE", `${CLOUD_PATHS.accountLedgerEntries}${suffix}`));
+    },
 
     /* ---- The message queue for an existing cloud chat ---- */
     /**

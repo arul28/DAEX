@@ -272,9 +272,27 @@ describe("agent feedback ledger Worker routes", () => {
     expect(body.accepted).toBe(AGENT_LEDGER_MAX_ENTRIES_PER_SESSION);
     expect(body.ignored).toBe(3);
 
-    // Self-service delete wipes entries, preserves access row AND preserves daily write counter
+    // Account mismatch guard on POST and DELETE prevents cross-account writes/deletes
+    const mismatchPost = await handleAccountLedgerRequest(
+      await authedRequest("/account/ledger/entries", userId, {
+        method: "POST",
+        body: { expectedUserId: "user_other", entries: [] },
+      }),
+      env,
+      NOW,
+    );
+    expect(mismatchPost.status).toBe(409);
+    const mismatchDelete = await handleAccountLedgerRequest(
+      await authedRequest("/account/ledger/entries?expectedUserId=user_other", userId, { method: "DELETE" }),
+      env,
+      NOW,
+    );
+    expect(mismatchDelete.status).toBe(409);
+
+    // Self-service delete wipes entries, preserves access row + daily write counter,
+    // and records `cleared_at` so offline pre-clear retries cannot resurrect wiped entries.
     const delRes = await handleAccountLedgerRequest(
-      await authedRequest("/account/ledger/entries", userId, { method: "DELETE" }),
+      await authedRequest(`/account/ledger/entries?expectedUserId=${userId}`, userId, { method: "DELETE" }),
       env,
       NOW,
     );
@@ -282,10 +300,29 @@ describe("agent feedback ledger Worker routes", () => {
     expect(sqlite.rows("select * from account_ledger_access where user_id = ?", userId)).toHaveLength(1);
     expect(sqlite.rows("select count from agent_feedback_ledger_days where user_id = ?", userId)[0]?.count).toBe(AGENT_LEDGER_MAX_ENTRIES_PER_SESSION);
 
-    // Retention cleanup deletes entries past 90 days and keeps fresh entries
+    const resurrectRes = await handleAccountLedgerRequest(
+      await authedRequest("/account/ledger/entries", userId, {
+        method: "POST",
+        body: {
+          expectedUserId: userId,
+          entries: [
+            { sessionId: "s-pre", key: "stale-after-clear", category: "cli", source: "agent_friction", status: "open", severity: "papercut", surface: "daex", summary: "stale", updatedAt: NOW - 1_000, firstSeenAt: NOW - 1_000 },
+            { sessionId: "s-post", key: "fresh-after-clear", category: "cli", source: "agent_friction", status: "open", severity: "papercut", surface: "daex", summary: "fresh", updatedAt: NOW + 1_000, firstSeenAt: NOW + 1_000 },
+          ],
+        },
+      }),
+      env,
+      NOW + 1_000,
+    );
+    expect(await resurrectRes.json()).toMatchObject({ accepted: 1, ignored: 1, deferredByQuota: 0 });
+    expect(sqlite.rows("select entry_key from agent_feedback_ledger where user_id = ?", userId).map((r) => r.entry_key)).toEqual(["fresh-after-clear"]);
+
+    // Retention cleanup deletes entries past 90 days and keeps fresh entries (using a separate account without a recent cleared_at)
+    const retentionUser = "user_ret90";
+    await handleOwnerLedger(env, { action: "set_account", userId: retentionUser, enabled: true }, NOW);
     const oldTs = NOW - (AGENT_LEDGER_RETENTION_DAYS + 2) * 24 * 60 * 60_000;
     await handleAccountLedgerRequest(
-      await authedRequest("/account/ledger/entries", userId, {
+      await authedRequest("/account/ledger/entries", retentionUser, {
         method: "POST",
         body: {
           entries: [
@@ -298,7 +335,7 @@ describe("agent feedback ledger Worker routes", () => {
       NOW,
     );
     await cleanupAgentLedger(env, NOW);
-    const remaining = sqlite.rows("select entry_key from agent_feedback_ledger where user_id = ?", userId);
+    const remaining = sqlite.rows("select entry_key from agent_feedback_ledger where user_id = ?", retentionUser);
     expect(remaining.map((r) => r.entry_key)).toEqual(["new"]);
 
     // Full account erasure removes entries, day counters, and access row

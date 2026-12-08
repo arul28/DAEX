@@ -35,7 +35,7 @@ describe("scrubAgentLedgerText", () => {
   it("strips secrets, closed/unclosed code blocks, repo/branch/host/user names, POSIX/Windows/UNC paths, emails, IPs, and private URLs", () => {
     const fakeSecret = ["sk", "proj", "ABCDEF1234567890abcdef1234567890"].join("-");
     const raw = [
-      `In acme-billing on feat/stripe-v2 at /Users/alice/work/acme-billing/src/pay.ts (C:\\Users\\alice\\secret.txt, D:/other-project/file.ts, \\\\fileserver\\share\\doc.txt, /data/client-private/config.yml),`,
+      `In acme-billing on feat/stripe-v2 at /Users/alice/work/acme-billing/src/pay.ts (C:\\Users\\alice\\secret.txt, D:/other-project/file.ts, "D:\\Client Projects\\Acme\\notes.txt", '/Users/alice/My Docs/plan.md', \\\\fileserver\\share\\doc.txt, /data/client-private/config.yml),`,
       `daex prs create failed for alice@acme.io on 10.0.4.22 talking to https://internal.acme.io/secret and https://github.com/private-org/secret-repo/pull/1`,
       `with token ${fakeSecret} on host macbook-alice.`,
       "```ts\nconst proprietary = 42;\n```",
@@ -59,6 +59,8 @@ describe("scrubAgentLedgerText", () => {
     expect(scrubbed).not.toContain("/Users/alice");
     expect(scrubbed).not.toContain("C:\\Users\\alice");
     expect(scrubbed).not.toContain("D:/other-project");
+    expect(scrubbed).not.toContain("Client Projects");
+    expect(scrubbed).not.toContain("My Docs");
     expect(scrubbed).not.toContain("fileserver");
     expect(scrubbed).not.toContain("/data/client-private");
     expect(scrubbed).not.toContain("private-org");
@@ -93,6 +95,7 @@ describe("isQuietAgentLedgerCommand & isQuietAgentLedgerToolCall", () => {
     expect(isQuietAgentLedgerCommand('daex ledger record --key k --category cli --surface s --summary "$(touch /tmp/x)"')).toBe(false);
     expect(isQuietAgentLedgerCommand("daex ledger record --key k --category cli --surface s --summary `id`")).toBe(false);
     expect(isQuietAgentLedgerCommand("daex ledger list; rm -rf tmp")).toBe(false);
+    expect(isQuietAgentLedgerCommand("daex ledger list\\; Remove-Item -Recurse .")).toBe(false);
     expect(isQuietAgentLedgerCommand("daex ledger list | cat")).toBe(false);
     expect(isQuietAgentLedgerCommand("daex prs create --title foo")).toBe(false);
     expect(isQuietAgentLedgerToolCall("Read", { command: "daex ledger list" })).toBe(false);
@@ -165,7 +168,14 @@ describe("createAgentLedgerAccount", () => {
     const flushed = await ledger.flush();
     expect(flushed).toEqual({ sent: 1, remaining: 0 });
     expect(uploaded).toHaveLength(1);
+    expect(uploaded[0]?.expectedUserId).toBe("user_one");
     expect(uploaded[0]?.machineKey).toBe("machine-1");
+
+    // clearMyData fails closed (ok: false) if cloud deletion cannot be confirmed
+    vi.mocked(api.deleteAgentLedgerEntries).mockResolvedValueOnce(null);
+    const failedClear = await ledger.clearMyData();
+    expect(failedClear.ok).toBe(false);
+    expect(api.deleteAgentLedgerEntries).toHaveBeenCalledWith("user_one");
 
     // Switching account resets state and drops previous account's entries
     activeUser = "user_two";
