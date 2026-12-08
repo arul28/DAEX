@@ -1,4 +1,5 @@
 import { readBoundedBody, sha256Hex } from "../sinkUtils";
+import { scrubString } from "../sentryScrub";
 import { unsettledPhoneMilli } from "./credits";
 import { trustedHttpsOrigin } from "../trustedOrigin";
 import { captureCloudAction, captureCloudFreePlan, type CloudActionOrigin, type CloudWaitUntil } from "./analytics";
@@ -280,7 +281,12 @@ export async function createCheckoutUrl(
     return { url };
   } catch (error) {
     if (error instanceof StripeRequestError) {
-      reportCloudFailure("cloud.checkout_failed", { status: error.status, message: error.stripeMessage });
+      reportCloudFailure(
+        "cloud.checkout_failed",
+        { status: error.status, message: error.stripeMessage },
+        "cloud",
+        { status: error.status, stripeMessage: scrubString(error.stripeMessage).slice(0, 200) },
+      );
       throw unavailable();
     }
     throw error;
@@ -392,7 +398,8 @@ export async function createFreeUnlockUrl(env: CloudEnv, userId: string, back: B
       "setup_intent_data[metadata][ade_user_id]": userId,
       "setup_intent_data[metadata][ade_purpose]": FREE_UNLOCK_PURPOSE,
       // A card only: its fingerprint is what limits one free unlock per card. 3D Secure whenever the card supports it.
-      "payment_method_types[0]": "card",
+      // Stripe 2026-09-30.endive replaced `payment_method_types` with `allowed_payment_method_types`.
+      "allowed_payment_method_types[0]": "card",
       "payment_method_options[card][request_three_d_secure]": "any",
       success_url: back("card"),
       cancel_url: back("card_cancelled"),
@@ -403,7 +410,12 @@ export async function createFreeUnlockUrl(env: CloudEnv, userId: string, back: B
     return { url, unlocked: false };
   } catch (error) {
     if (error instanceof StripeRequestError) {
-      reportCloudFailure("cloud.free_unlock_checkout_failed", { status: error.status, message: error.stripeMessage });
+      reportCloudFailure(
+        "cloud.free_unlock_checkout_failed",
+        { status: error.status, message: error.stripeMessage },
+        "cloud",
+        { status: error.status, stripeMessage: scrubString(error.stripeMessage).slice(0, 200) },
+      );
       throw unavailable();
     }
     throw error;

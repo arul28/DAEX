@@ -215,6 +215,7 @@ import {
   nextBrainInstanceId,
   normalizeChatRuntimeOwner,
   resolveAdeHomeForOwnership,
+  sameAdeHome,
   type ChatRuntimeOwner,
   type ChatRuntimeOwnershipDecision,
 } from "./chatRuntimeOwnership";
@@ -26782,7 +26783,10 @@ export function createAgentChatService(args: {
     const instanceId = state?.instanceId?.trim();
     const ownerHome = state?.runtimeOwner?.adeHome;
     if (!instanceId || !ownerHome || !isProviderInstanceProvider(state.provider)) return false;
-    if (pathsEqual(ownerHome, brainAdeHome)) return false;
+    // A DAEX Cloud computer runs one brain (never a sibling local dev brain),
+    // and chats may carry an older `.ade` home or a moved machine's home.
+    if (isAdeCloudComputer()) return false;
+    if (sameAdeHome(ownerHome, brainAdeHome)) return false;
     try {
       return getMachineProviderInstanceStore().get(instanceId) === null;
     } catch (error) {

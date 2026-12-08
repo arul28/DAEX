@@ -2926,7 +2926,9 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
 
     const opened = await harness.send(OWNER, "POST", "/cloud/billing/free-unlock", {});
     expect(await opened.json()).toEqual({ url: "https://checkout.stripe.test/setup", unlocked: false });
-    expect(providerCalls(harness, /POST .*\/checkout\/sessions$/).at(-1)?.body).toMatchObject({ mode: "setup", "metadata[ade_purpose]": "free_unlock" });
+    const unlockCheckoutBody = providerCalls(harness, /POST .*\/checkout\/sessions$/).at(-1)?.body as Record<string, unknown> | undefined;
+    expect(unlockCheckoutBody).toMatchObject({ mode: "setup", "metadata[ade_purpose]": "free_unlock", "allowed_payment_method_types[0]": "card" });
+    expect(unlockCheckoutBody).not.toHaveProperty("payment_method_types[0]");
     expect(included()).toBe(0);
 
     const session = { id: "cs_1", object: "checkout.session", mode: "setup", status: "complete", setup_intent: "seti_1", client_reference_id: OWNER, metadata: { ade_user_id: OWNER, ade_purpose: "free_unlock" } };
@@ -15442,5 +15444,75 @@ describe("deleted DAEX Cloud computer saved data cleanup and overview filtering"
     });
     expect(sentLive.status).toBe(201);
     expect(nomacRequests.some((req) => req.method === "POST" && req.url.includes("/api/v1/mac/sessions/ses_live_mac/jobs"))).toBe(true);
+  });
+});
+
+describe("provider 524 origin timeout recovery", () => {
+  it("reconciles startInstance 524 against getInstance (succeeds when awake, returns retryable 503 try_again when still sleeping)", async () => {
+    seedAccount(harness, OWNER);
+    seedComputer(harness, { instance_id: INSTANCE, status: "sleeping" });
+    provide(harness, INSTANCE, "running");
+
+    // Provider already woke the instance despite Cloudflare returning 524.
+    harness.net.once.push({
+      match: new RegExp(`POST .*/instances/${INSTANCE}/start$`),
+      reply: harness.net.reply("error code: 524", 524),
+    });
+    const woke = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, {});
+    expect(woke.status).toBe(200);
+    expect(await woke.json()).toEqual({ status: "running" });
+
+    // Still sleeping after 524 -> surfaces retryable 503 try_again instead of hard 524.
+    provide(harness, INSTANCE, "sleeping");
+    harness.exec("update cloud_computers set status = 'sleeping', awake_since = null where instance_id = ?", INSTANCE);
+    harness.net.once.push({
+      match: new RegExp(`POST .*/instances/${INSTANCE}/start$`),
+      reply: harness.net.reply("error code: 524", 524),
+    });
+    const retrying = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, {});
+    expect(retrying.status).toBe(503);
+    expect(await retrying.json()).toMatchObject({ error: { code: "try_again" } });
+  });
+
+  it("turns createInstance 524 on /cloud/launches into 409 create_in_progress and lazily adopts on GET /cloud/launches/:id", async () => {
+    harness.env.CLOUD_LAUNCH_JOIN_KEY = "join-key-test";
+    seedAccount(harness, OWNER);
+    harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
+    const launchId = "12345678-1234-4123-8123-1234567890ab";
+
+    // Proxy times out at 524 before Agent 37 registers the instance in listInstances.
+    harness.net.once.push({
+      match: /POST .*\/instances$/,
+      reply: harness.net.reply("error code: 524", 524),
+    });
+    const started = await harness.send(OWNER, "POST", "/cloud/launches", {
+      launchId,
+      kind: "lane",
+      sizeId: "small",
+      project: { origin: "github.com/acme/widgets" },
+      lane: { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", name: "Fix timeout" },
+      madeBy: { kind: "person" },
+    });
+    expect(started.status).toBe(409);
+    expect(await started.json()).toMatchObject({ error: { code: "create_in_progress" } });
+    expect(harness.row("select state, instance_id from cloud_launches where launch_id = ?", launchId)).toEqual({
+      state: "making",
+      instance_id: null,
+    });
+
+    // Seconds later Agent 37 finishes provisioning the instance under ade_request_id = launchId.
+    provide(harness, "a37late123", "running", {
+      ade_request_id: launchId,
+      ade_launch_id: launchId,
+      ade_env: "production",
+    });
+    clock += 15_000;
+    const polled = await harness.send(OWNER, "GET", `/cloud/launches/${launchId}`);
+    expect(polled.status).toBe(200);
+    expect(await polled.json()).toMatchObject({
+      launchId,
+      state: "joining",
+      instanceId: "a37late123",
+    });
   });
 });

@@ -117,6 +117,34 @@ describe("decideChatRuntimeOwnership", () => {
       }),
     ).toEqual({ adoptable: true, verdict: "dead-owner" });
   });
+
+  it("treats .ade and .daex under the same parent as the same home across rename on POSIX and Windows", () => {
+    expect(
+      decideChatRuntimeOwnership({
+        owner: owner({ adeHome: "/home/node/.ade" }),
+        self: { ...SELF, adeHome: "/home/node/.daex" },
+        platform: "linux",
+        isProcessIdentityLive: () => false,
+      }),
+    ).toEqual({ adoptable: true, verdict: "dead-owner" });
+    expect(
+      decideChatRuntimeOwnership({
+        owner: owner({ adeHome: "C:\\Users\\Alice\\.ade" }),
+        self: { ...SELF, adeHome: "c:\\users\\alice\\.daex" },
+        platform: "win32",
+        isProcessIdentityLive: () => false,
+      }),
+    ).toEqual({ adoptable: true, verdict: "dead-owner" });
+    // Distinct parents or alpha vs stable remain foreign homes.
+    expect(
+      decideChatRuntimeOwnership({
+        owner: owner({ adeHome: "/home/node/.ade-alpha" }),
+        self: { ...SELF, adeHome: "/home/node/.daex" },
+        platform: "linux",
+        isProcessIdentityLive: () => false,
+      }),
+    ).toEqual({ adoptable: true, verdict: "foreign-home" });
+  });
 });
 
 describe("normalizeChatRuntimeOwner", () => {
@@ -147,8 +175,10 @@ describe("normalizeChatRuntimeOwner", () => {
 });
 
 describe("resolveAdeHomeForOwnership", () => {
-  it("prefers ADE_HOME and returns an absolute path", () => {
+  it("prefers DAEX_HOME then ADE_HOME and returns an absolute path", () => {
     // Absolute for this OS (`C:\tmp\ade-home` on Windows).
+    expect(resolveAdeHomeForOwnership({ DAEX_HOME: "/tmp/daex-home", ADE_HOME: "/tmp/ade-home" } as NodeJS.ProcessEnv))
+      .toBe(path.resolve("/tmp/daex-home"));
     expect(resolveAdeHomeForOwnership({ ADE_HOME: "/tmp/ade-home" } as NodeJS.ProcessEnv))
       .toBe(path.resolve("/tmp/ade-home"));
     expect(resolveAdeHomeForOwnership({} as NodeJS.ProcessEnv)).toMatch(/[\\/]\.(?:daex|ade)$/);

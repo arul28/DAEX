@@ -212,6 +212,8 @@ export type LaunchRouteDeps = {
   provider: CloudProvider | null;
   now: number;
   createComputer: (userId: string, provider: CloudProvider, extras: CreateComputerExtras) => Promise<CreateComputerOutcome>;
+  /** Best-effort adoption of a `making` launch whose create timed out at the upstream proxy. */
+  adoptMakingLaunch?: (launchId: string) => Promise<void>;
   /**
    * C4 on the server: refuses a start for a repository a new computer couldn't
    * clone (`serverGitCheck`). Left out, nothing is checked (an automation's run
@@ -2576,8 +2578,13 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
   if (!row) return notFound();
   if (action === undefined) {
     if (request.method === "GET") {
-      const record = recordOf(row, deps.now);
-      await withSignInFacts(env, [{ row, answer: record }], deps);
+      let current = row;
+      if (current.state === "making" && !current.instance_id && deps.now - current.updated_at >= 10_000 && deps.adoptMakingLaunch) {
+        await deps.adoptMakingLaunch(current.launch_id);
+        current = (await ownLaunch(env, userId, launchId)) ?? current;
+      }
+      const record = recordOf(current, deps.now);
+      await withSignInFacts(env, [{ row: current, answer: record }], deps);
       return json(await withMacFacts(env, record, userId));
     }
     if (request.method === "DELETE") return await followedBy(await handleCancel(env, row, deps, request), env, launchId, deps);

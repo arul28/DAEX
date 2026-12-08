@@ -26,8 +26,8 @@ export async function patchCloudMetadata(
   return next;
 }
 
-/** the provider answers these while a machine is mid-transition (still going to sleep, say). */
-const WAKE_TRANSIENT_CODES = new Set(["try_again", "wake_failed", "wake_timeout", "host_mesh_not_ready"]);
+/** the provider answers these while a machine is mid-transition (still going to sleep, say) or timed out behind a proxy while waking. */
+const WAKE_TRANSIENT_CODES = new Set(["try_again", "wake_failed", "wake_timeout", "host_mesh_not_ready", "http_524", "timeout"]);
 /** A machine put to sleep a moment ago can take a few seconds to finish going to sleep; kept under the 30 s an IPC call may wait. */
 const WAKE_RETRY_DEADLINE_MS = CLOUD_WAKE_RETRY_MS;
 const WAKE_RETRY_DELAY_MS = 500;
