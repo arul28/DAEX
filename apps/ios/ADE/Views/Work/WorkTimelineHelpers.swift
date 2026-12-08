@@ -3904,7 +3904,8 @@ func buildWorkEventCards(
   // `dropUnansweredQuietCard`). An action under way or done keeps it; one
   // whose latest receipt failed does not.
   var lastOpenCardIndexByTurn: [String: Int] = [:]
-  var openItemIdsByTurn: [String: [String]] = [:]
+  var openItemsByTurn: [String: [(itemId: String, index: Int)]] = [:]
+  var resolvedIndexByItemId: [String: Int] = [:]
   var latestRecoveryByTurn: [String: (index: Int, failed: Bool)] = [:]
   // The chat's one live Resume offer (`turn_resumable`): a newer offer
   // replaces it, a withdrawal ends it.
@@ -3931,8 +3932,10 @@ func buildWorkEventCards(
     case .approvalRequest(_, _, let itemId, let turnId), .structuredQuestion(_, _, let itemId, let turnId):
       if let turnId = normalizedWorkTurnId(turnId) {
         lastOpenCardIndexByTurn[turnId] = index
-        openItemIdsByTurn[turnId, default: []].append(itemId)
+        openItemsByTurn[turnId, default: []].append((itemId, index))
       }
+    case .pendingInputResolved(let itemId, _, _):
+      if resolvedIndexByItemId[itemId] == nil { resolvedIndexByItemId[itemId] = index }
     default:
       break
     }
@@ -4015,10 +4018,13 @@ func buildWorkEventCards(
          let openAt = lastOpenCardIndexByTurn[turnId], openAt > envelopeIndex {
         let latest = latestRecoveryByTurn[turnId]
         let unacted = latest.map { $0.index < envelopeIndex } ?? true
-        // A failed restart: before the open card came, or while it is still
-        // unanswered (its receipt stays as its own row).
-        let stillOpen = (openItemIdsByTurn[turnId] ?? []).contains { resolutionByItemId[$0] == nil }
-        let failedWhileWaiting = latest.map { $0.failed && ($0.index < openAt || stillOpen) } ?? false
+        // A failed restart: before the open card came, or while a question of
+        // the turn was open at that moment (its receipt stays as its own row).
+        let failedWhileWaiting = latest.map { failure in
+          failure.failed && (failure.index < openAt || (openItemsByTurn[turnId] ?? []).contains { item in
+            item.index < failure.index && (resolvedIndexByItemId[item.itemId].map { $0 > failure.index } ?? true)
+          })
+        } ?? false
         if unacted || failedWhileWaiting { continue }
       }
       if context.resumableReason != nil, turnId != liveResumableTurnId,
