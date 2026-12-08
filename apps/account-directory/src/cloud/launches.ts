@@ -1356,11 +1356,15 @@ export async function startServerLaunch(
         env.DB.prepare(`
           update cloud_launches
              set instance_id = ?,
-                 join_hash = case when instance_id = ? then join_hash else ? end,
-                 join_expires_at = case when instance_id = ? then coalesce(join_expires_at, ?) else ? end,
-                 join_used_at = case when instance_id = ? then join_used_at else null end,
-                 join_rejoins = case when instance_id = ? then join_rejoins else 0 end,
-                 join_user_code = case when instance_id = ? then join_user_code else null end,
+                 join_hash = case when instance_id = ? and join_used_at is not null then join_hash else ? end,
+                 join_expires_at = case
+                   when instance_id = ? and join_used_at is not null then coalesce(join_expires_at, ?)
+                   when instance_id = ? and join_expires_at is not null and join_expires_at > ? then join_expires_at
+                   else ?
+                 end,
+                 join_used_at = case when instance_id = ? and join_used_at is not null then join_used_at else null end,
+                 join_rejoins = case when instance_id = ? and join_used_at is not null then join_rejoins else 0 end,
+                 join_user_code = case when instance_id = ? and join_used_at is not null then join_user_code else null end,
                  snapshot_info_json = ?,
                  state = case when state = 'making' then 'joining' else state end,
                  updated_at = ?
@@ -1369,6 +1373,8 @@ export async function startServerLaunch(
           instance.id,
           instance.id,
           joinHash,
+          instance.id,
+          joinExpiresAt,
           instance.id,
           joinExpiresAt,
           joinExpiresAt,
@@ -1550,11 +1556,15 @@ export async function startMachineLaunch(env: CloudEnv, userId: string, input: M
       env.DB.prepare(`
         update cloud_launches
            set instance_id = ?,
-               join_hash = case when instance_id = ? then join_hash else ? end,
-               join_expires_at = case when instance_id = ? then coalesce(join_expires_at, ?) else ? end,
-               join_used_at = case when instance_id = ? then join_used_at else null end,
-               join_rejoins = case when instance_id = ? then join_rejoins else 0 end,
-               join_user_code = case when instance_id = ? then join_user_code else null end,
+               join_hash = case when instance_id = ? and join_used_at is not null then join_hash else ? end,
+               join_expires_at = case
+                 when instance_id = ? and join_used_at is not null then coalesce(join_expires_at, ?)
+                 when instance_id = ? and join_expires_at is not null and join_expires_at > ? then join_expires_at
+                 else ?
+               end,
+               join_used_at = case when instance_id = ? and join_used_at is not null then join_used_at else null end,
+               join_rejoins = case when instance_id = ? and join_used_at is not null then join_rejoins else 0 end,
+               join_user_code = case when instance_id = ? and join_used_at is not null then join_user_code else null end,
                state = case when state = 'making' then 'joining' else state end,
                updated_at = ?
          where launch_id = ?
@@ -1562,6 +1572,8 @@ export async function startMachineLaunch(env: CloudEnv, userId: string, input: M
         instance.id,
         instance.id,
         joinHash,
+        instance.id,
+        joinExpiresAt,
         instance.id,
         joinExpiresAt,
         joinExpiresAt,
@@ -1749,11 +1761,15 @@ async function handleBotStart(env: CloudEnv, userId: string, body: Record<string
       env.DB.prepare(`
         update cloud_launches
            set instance_id = ?,
-               join_hash = case when instance_id = ? then join_hash else ? end,
-               join_expires_at = case when instance_id = ? then coalesce(join_expires_at, ?) else ? end,
-               join_used_at = case when instance_id = ? then join_used_at else null end,
-               join_rejoins = case when instance_id = ? then join_rejoins else 0 end,
-               join_user_code = case when instance_id = ? then join_user_code else null end,
+               join_hash = case when instance_id = ? and join_used_at is not null then join_hash else ? end,
+               join_expires_at = case
+                 when instance_id = ? and join_used_at is not null then coalesce(join_expires_at, ?)
+                 when instance_id = ? and join_expires_at is not null and join_expires_at > ? then join_expires_at
+                 else ?
+               end,
+               join_used_at = case when instance_id = ? and join_used_at is not null then join_used_at else null end,
+               join_rejoins = case when instance_id = ? and join_used_at is not null then join_rejoins else 0 end,
+               join_user_code = case when instance_id = ? and join_used_at is not null then join_user_code else null end,
                state = case when state = 'making' then 'joining' else state end,
                updated_at = ?
          where launch_id = ?
@@ -1761,6 +1777,8 @@ async function handleBotStart(env: CloudEnv, userId: string, body: Record<string
         instance.id,
         instance.id,
         joinHash,
+        instance.id,
+        joinExpiresAt,
         instance.id,
         joinExpiresAt,
         joinExpiresAt,
