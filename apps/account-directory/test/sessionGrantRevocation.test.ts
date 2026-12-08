@@ -287,9 +287,9 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
     expect(db.rows("select * from revoked_machines")).toEqual([]);
   });
 
-  it("handles relay failure 502 retry, ignores unregistered caller-claimed machine keys, and spares machines with a newer active grant", async () => {
+  it("handles relay failure 502 retry, blocks first-time unregistered devices under their own account, and spares machines with a newer active grant", async () => {
     let relayOk = false;
-    const { db, env, relayDeletes } = makeEnv({ relayStatus: () => (relayOk ? 200 : 503) });
+    const { db, env } = makeEnv({ relayStatus: () => (relayOk ? 200 : 503) });
     const now = Date.now();
     const accessToken = await mintToken({ sub: "user_1", audience: OAUTH_CLIENT_ID });
     const idTokenOld = await mintToken({ sub: "user_1", audience: [OAUTH_CLIENT_ID], sid: "sess_old" });
@@ -318,9 +318,9 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
     );
     await completeDeviceSignIn(env, { machineKey: "machine-b", accessToken, refreshToken: "rt_b", idToken: idTokenOld, now: now + 20_000 });
 
-    // Unregistered machine key claimed in /device/code on sess_old must revoke at Clerk
-    // without creating a revoked_machines row or push-relay block.
-    await completeDeviceSignIn(env, { machineKey: "machine-unowned", accessToken, refreshToken: "rt_unowned", idToken: idTokenOld, now: now + 30_000 });
+    // First-time device that redeemed its token before registering in `machines` still
+    // gets marked signed out under its own account (cannot register after session ends).
+    await completeDeviceSignIn(env, { machineKey: "machine-first-time", accessToken, refreshToken: "rt_first", idToken: idTokenOld, now: now + 30_000 });
 
     // First webhook attempt sees relay 503 -> returns 502 while keeping grants queued for retry.
     const revokedAtClerk: string[] = [];
@@ -338,24 +338,26 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
       env,
     );
     expect(first.status).toBe(502);
-    // Grants are still preserved for retry, machine-b is marked signed out, machine-unowned is NOT.
-    expect(db.rows("select machine_key from revoked_machines")).toEqual([{ machine_key: "machine-b" }]);
+    expect(db.rows("select machine_key from revoked_machines order by machine_key")).toEqual([
+      { machine_key: "machine-b" },
+      { machine_key: "machine-first-time" },
+    ]);
 
-    // Relay recovers -> webhook retry succeeds, revokes all three old grants, spares machine-a, never blocks machine-unowned.
+    // Relay recovers -> webhook retry succeeds, revokes all three old grants, spares machine-a.
     relayOk = true;
     const second = await handleSignupAnalyticsRequest(
       signedWebhook({ type: "session.removed", data: { id: "sess_old", user_id: "user_1" } }),
       env,
     );
     expect(second.status).toBe(200);
-    expect(revokedAtClerk.sort()).toEqual(["rt_b", "rt_old", "rt_unowned"]);
+    expect(revokedAtClerk.sort()).toEqual(["rt_b", "rt_first", "rt_old"]);
     expect(db.rows("select machine_key, clerk_session_id from machine_grants")).toEqual([
       { machine_key: "machine-a", clerk_session_id: "sess_new" },
     ]);
-    expect(db.rows("select machine_key, reason, sign_out from revoked_machines")).toEqual([
+    expect(db.rows("select machine_key, reason, sign_out from revoked_machines order by machine_key")).toEqual([
       { machine_key: "machine-b", reason: "session_revoked", sign_out: 1 },
+      { machine_key: "machine-first-time", reason: "session_revoked", sign_out: 1 },
     ]);
-    expect(relayDeletes.every((url) => !url.includes("machine-unowned"))).toBe(true);
   });
 
   it("retries failed Clerk revocation on the minute cron and prunes old revoked_sessions", async () => {
