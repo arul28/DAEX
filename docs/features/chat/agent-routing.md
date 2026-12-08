@@ -309,7 +309,9 @@ bypassPermissions`; `auto` uses the SDK's automatic gate. Changes mid-session vi
   hears what Claude would ask about. Manual (`default`) asks for every tool not
   on `CLAUDE_NO_APPROVAL_TOOLS`, an exact-name allowlist built from the pinned
   CLI's tool list (reads, Claude's own task and to-do bookkeeping, `Skill`,
-  `ToolSearch`, and the plan and question tools, which keep their own cards);
+  `ToolSearch`, subagent spawns (`Agent` / `Task`, whose own calls are gated),
+  the `/loop` wake-up `ScheduleWakeup`, and the plan and question tools, which
+  keep their own cards; `CronCreate` and `CronDelete` still ask);
   each entry says why in the code. A tool Claude adds later asks until it is
   added there. Accept edits also runs the file-edit tools (`Write`, `Edit`,
   `MultiEdit`, `NotebookEdit`); everything else off the list asks, like the
@@ -319,9 +321,9 @@ bypassPermissions`; `auto` uses the SDK's automatic gate. Changes mid-session vi
   card per action). `auto` keeps the older rule (shells, writes, edits and
   agents ask), `plan` has its own fence, and `bypassPermissions` never asks.
 - **Built-ins the CLI runs unasked.** The CLI never calls `canUseTool` for
-  most built-ins (measured on CLI 2.1.332: `Agent`, `CronCreate`,
-  `ScheduleWakeup`, `PushNotification`, `RemoteTrigger`, `SendMessage`,
-  `EnterWorktree`), so a lane chat's PreToolUse hook answers "ask" for any
+  most built-ins (measured on CLI 2.1.332: `CronCreate`, `PushNotification`,
+  `RemoteTrigger`, `SendMessage`, `EnterWorktree`, and `Agent` and
+  `ScheduleWakeup`, which are on the list), so a lane chat's PreToolUse hook answers "ask" for any
   tool `claudeToolNeedsHostAsk` names: Manual or Accept edits, off the
   allowlist, and not a shell, file edit or MCP tool (the CLI already routes
   those through its own check). A hook's "ask" outranks the person's allow

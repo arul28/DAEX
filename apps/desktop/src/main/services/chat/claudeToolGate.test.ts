@@ -98,8 +98,8 @@ describe("claudeToolNeedsApproval", () => {
   // permission policy.
   // Built-ins outside the allowlist, plus a name no CLI has shipped yet.
   const UNLISTED_TOOLS = [
-    "CronCreate", "ScheduleWakeup", "PushNotification", "RemoteTrigger", "Monitor",
-    "Workflow", "SendMessage", "EnterWorktree", "Task", "Agent", "SomeFutureTool",
+    "CronCreate", "CronDelete", "PushNotification", "RemoteTrigger", "Monitor",
+    "Workflow", "SendMessage", "EnterWorktree", "SomeFutureTool",
   ];
 
   it("asks for a tool not on the allowlist in Manual and Accept edits", () => {
@@ -117,7 +117,7 @@ describe("claudeToolNeedsApproval", () => {
       }
     }
     // The CLI's own spellings, not just the normalized keys.
-    for (const tool of ["TodoWrite", "TaskCreate", "ListMcpResourcesTool", "ListAgents", "CronList", "ExitPlanMode"]) {
+    for (const tool of ["TodoWrite", "TaskCreate", "ListMcpResourcesTool", "ListAgents", "CronList", "ExitPlanMode", "Agent", "Task", "ScheduleWakeup"]) {
       expect(claudeToolNeedsApproval(tool, {}, "default"), tool).toBe(false);
     }
   });
@@ -149,7 +149,7 @@ describe("claudeToolNeedsApproval", () => {
   });
 
   it("asks for the mutating built-ins under Manual", () => {
-    for (const tool of ["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "Agent"]) {
+    for (const tool of ["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"]) {
       expect(claudeToolNeedsApproval(tool, {}, "default")).toBe(true);
     }
   });
@@ -200,7 +200,7 @@ describe("claudeToolNeedsHostAsk", () => {
   // The PreToolUse hook's question: the CLI runs most built-ins without ever
   // calling `canUseTool` (measured on CLI 2.1.332), so DAEX must say "ask".
   it("asks for an unlisted built-in in Manual and Accept edits only", () => {
-    for (const tool of ["CronCreate", "PushNotification", "Agent", "SomeFutureTool"]) {
+    for (const tool of ["CronCreate", "PushNotification", "SendMessage", "SomeFutureTool"]) {
       expect(claudeToolNeedsHostAsk(tool, "default"), tool).toBe(true);
       expect(claudeToolNeedsHostAsk(tool, "acceptEdits"), tool).toBe(true);
       for (const mode of ["bypassPermissions", "plan", "auto"]) {
@@ -212,7 +212,7 @@ describe("claudeToolNeedsHostAsk", () => {
   it("leaves allowlisted tools, shells, file edits and MCP tools to the CLI", () => {
     // The CLI routes the last three through its own check and the user's allow
     // rules; forcing an ask would card a read-only `ls`.
-    for (const tool of ["Read", "TodoWrite", "AskUserQuestion", "ExitPlanMode", "Bash", "PowerShell", "Write", "Edit", "mcp__db__drop_table"]) {
+    for (const tool of ["Read", "TodoWrite", "AskUserQuestion", "ExitPlanMode", "Agent", "ScheduleWakeup", "Bash", "PowerShell", "Write", "Edit", "mcp__db__drop_table"]) {
       expect(claudeToolNeedsHostAsk(tool, "default"), tool).toBe(false);
     }
   });

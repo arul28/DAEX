@@ -289,6 +289,15 @@ export const CLAUDE_NO_APPROVAL_TOOLS: ReadonlySet<string> = new Set([
   // Loads a skill's instructions into the chat; whatever it then runs is
   // gated as its own tool call.
   "skill",
+  // Starts a subagent (`Agent`, listed by the CLI as `Task`). Owner decision
+  // 2026-12-07: a spawn runs without a card, because every tool call the
+  // subagent then makes goes through this same gate.
+  "agent",
+  "task",
+  // Schedules this chat's own `/loop` wake-up: a prompt back into this chat,
+  // which DAEX mirrors into its scheduler (owner decision 2026-12-07).
+  // `CronCreate` and `CronDelete` still ask.
+  "schedulewakeup",
   // Hands code-review findings to the host to render in this chat.
   "reportfindings",
   // The final structured answer of a run that asked for one.
