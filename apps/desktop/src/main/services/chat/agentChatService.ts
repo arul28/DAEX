@@ -1134,6 +1134,7 @@ import {
 import { toolSessionAllowLabel } from "../../../shared/sessionAllowLabel";
 import {
   chooseProviderOption,
+  chosenDecision,
   claudeProviderOptions,
   copilotProviderOptions,
   cursorProviderOptions,
@@ -4646,6 +4647,8 @@ type PendingOpenCodeApproval = {
   request: PendingInputRequest;
   /** Set while the person's reply is on its way, so a second click cannot send another. */
   replying?: boolean;
+  /** The reply OpenCode reported while DAEX's own was on its way (answered elsewhere). */
+  repliedWith?: string;
 };
 
 /** An OpenCode question (`question` tool) waiting on ADE's question card. */
@@ -47236,8 +47239,11 @@ export function createAgentChatService(args: {
       emitOpenCodeChildBlocked(managed, runtime, pending.sessionId, null);
     }
     // DAEX's own reply is on its way: the answer path writes the receipt once
-    // OpenCode has taken it.
-    if (pending.replying) return;
+    // OpenCode has taken it (or closes the card with this reply if it refuses ours).
+    if (pending.replying) {
+      pending.repliedWith = replied.reply;
+      return;
+    }
     runtime.pendingApprovals.delete(itemId);
     emitPendingInputResolved(managed, {
       itemId,
@@ -56206,11 +56212,9 @@ export function createAgentChatService(args: {
       (pendingRequest.questions[0]?.options ?? []).map((option) => option.value),
     );
     const decide = pendingRequest.kind === "approval" && claudeOptions.length
-      ? (decision: AgentChatApprovalDecision, answers: Record<string, string | string[]> | undefined): AgentChatApprovalDecision => {
-        if (decision === "cancel") return decision;
-        const chosen = chooseProviderOption(claudeOptions, decision, pickedOptionCandidates({ answers }));
-        return chosen ? decisionForOptionKind(chosen.kind) : "decline";
-      }
+      ? (decision: AgentChatApprovalDecision, answers: Record<string, string | string[]> | undefined, responseText: string | null | undefined): AgentChatApprovalDecision =>
+        // An older iPhone sends a typed chip value ("deny") only as text.
+        chosenDecision(claudeOptions, decision, pickedOptionCandidates({ answers, responseText }))
       : undefined;
     runtime.pauseIdleWatchdog?.();
     runtime.parkedCards = (runtime.parkedCards ?? 0) + 1;
@@ -70237,7 +70241,8 @@ export function createAgentChatService(args: {
       }
       const droidOptions = droidProviderOptions(req.options.map((option) => option.value));
       if (isAutoAllowAskUserEnabled() && isAskUserToolName(req.toolName)) {
-        const allow = fullAccessAllowOption(droidOptions);
+        // Answering a question never raises Droid's autonomy (`proceed_auto_run`).
+        const allow = fullAccessAllowOption(droidOptions.filter((option) => option.id !== "proceed_auto_run"));
         if (allow) return { selectedOption: allow.id };
       }
       // Full access means no prompts (owner's rule). `--auto high` is Droid's
@@ -74859,11 +74864,7 @@ export function createAgentChatService(args: {
         const response = await requestChatInput({
           // The receipt records what the answer really chose (a "Deny" pick
           // sent with an accept is a decline).
-          decide: (decision, answers) => {
-            if (decision === "cancel") return decision;
-            const chosen = chooseProviderOption(copilotOptions, decision, pickedOptionCandidates({ answers }));
-            return chosen ? decisionForOptionKind(chosen.kind) : "decline";
-          },
+          decide: (decision, answers) => chosenDecision(copilotOptions, decision, pickedOptionCandidates({ answers })),
           chatSessionId: target.session.id,
           title,
           body: summary,
@@ -89677,6 +89678,18 @@ export function createAgentChatService(args: {
         await replyToOpenCodePendingApproval(openCodeRuntime.handle, pending, reply);
       } catch (error) {
         pending.replying = false;
+        if (pending.repliedWith) {
+          // OpenCode took another answer meanwhile (its own TUI, another
+          // client): that answer stands and the card closes on it.
+          openCodeRuntime.pendingApprovals.delete(itemId);
+          emitPendingInputResolved(managed, {
+            itemId,
+            decision: pending.repliedWith === "reject" ? "decline" : "accept",
+            questions: pending.request.questions,
+            turnId: pending.request.turnId ?? null,
+          });
+          return;
+        }
         logger.warn("agent_chat.opencode_approval_reply_failed", {
           sessionId,
           itemId,

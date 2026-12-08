@@ -642,7 +642,8 @@ describe("createAgentChatService", () => {
       });
       await waitForEvent(
         events,
-        (event) => event.event.type === "approval_request" && event.event.itemId === "cursor-hook-reject-pick",
+        (event): event is AgentChatEventEnvelope =>
+          event.event.type === "approval_request" && event.event.itemId === "cursor-hook-reject-pick",
       );
 
       await service.respondToInput({

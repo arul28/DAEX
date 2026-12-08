@@ -101,6 +101,21 @@ export function chooseProviderOption<T extends ProviderOption>(
 }
 
 /**
+ * The decision an answer really carries once its picks are read: what a
+ * receipt records and what a decision-only provider (Claude's canUseTool) is
+ * told. A cancel stays a cancel; nothing that fits is a decline.
+ */
+export function chosenDecision(
+  options: readonly ProviderOption[],
+  decision: AgentChatApprovalDecision,
+  picked?: readonly string[],
+): AgentChatApprovalDecision {
+  if (decision === "cancel") return decision;
+  const chosen = chooseProviderOption(options, decision, picked);
+  return chosen ? decisionForOptionKind(chosen.kind) : "decline";
+}
+
+/**
  * The option DAEX sends when it answers an approval itself at full access (or
  * for its own internal tools): a "once" allow, else an "always" allow. Never a
  * reject and never the first option blindly; null means show the card.
