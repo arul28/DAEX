@@ -10279,7 +10279,14 @@ export function registerIpc({
           turnId: request.turnId,
         });
       } catch (error) {
-        ctx.agentChatService.noteRefusedTurnRecovery(request);
+        // Counting the refused click must never replace the refusal itself.
+        try {
+          ctx.agentChatService.noteRefusedTurnRecovery?.(request);
+        } catch (analyticsError) {
+          ctx.logger.warn("agent_chat.turn_recovery_analytics_failed", {
+            error: analyticsError instanceof Error ? analyticsError.message : String(analyticsError),
+          });
+        }
         throw error;
       }
     }
