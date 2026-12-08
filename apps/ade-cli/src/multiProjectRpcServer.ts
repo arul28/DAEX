@@ -4245,10 +4245,25 @@ export function createMultiProjectRpcRequestHandler(
         : null;
       // One run per process: a phone's sync command joins this run too
       // (`machineUpdateInFlight.ts`).
-      return await joinOrStartMachineUpdate(async () => {
+      const updateOnly = params.updateOnly === true;
+      const result = await joinOrStartMachineUpdate(async () => {
         const { runMachineUpdateAndRestart } = await import("./services/runtime/machineUpdateAndRestart");
-        return await runMachineUpdateAndRestart(controls, targetVersion, requestedBy);
+        return await runMachineUpdateAndRestart(controls, targetVersion, requestedBy, { updateOnly });
       });
+      // `daex update` (only it sends `updateOnly`): how often people update a
+      // machine from its terminal, and how often that fails. The phone's and
+      // browser's count is in `setMachineUpdateRemoteCommands`.
+      if (updateOnly) {
+        const outcome = isRecord(result) && result.ok === true ? "completed" : "failed";
+        options.productAnalyticsService?.capture?.({
+          event: "ade_feature_used",
+          surface: "cli",
+          properties: { feature: "updates", action: "remote_machine_update", outcome },
+          dedupeKey: `cli_machine_update:${outcome}`,
+          minimumIntervalMs: 60 * 60_000,
+        });
+      }
+      return result;
     }
 
     // The desktop's pre-suspend beat, forwarded to the brain that publishes

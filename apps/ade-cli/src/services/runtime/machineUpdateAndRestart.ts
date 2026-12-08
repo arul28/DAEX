@@ -617,6 +617,12 @@ export async function runMachineUpdateAndRestart(
   requestedTargetVersion: string | null = null,
   /** Who asked (sanitized by the caller); logged and kept for the next start's message. */
   requestedBy: UpdateRequestedBy | null = null,
+  /**
+   * `updateOnly`: an update was asked for (`daex update`), not the "fix a
+   * stuck machine" restart. With nothing newer it answers "already current"
+   * and stops nothing, even with no version named.
+   */
+  options: { updateOnly?: boolean } = {},
 ): Promise<MachineUpdateAndRestartResult> {
   const ownVersion = deps.currentVersion?.trim() || null;
   if (await deps.trackSwitch?.isInstalling?.()) {
@@ -647,7 +653,13 @@ export async function runMachineUpdateAndRestart(
   const crossesTrack = requestedTargetVersion != null
     && updateTrackOfVersion(requestedTargetVersion) !== selectedTrack;
   const targetVersion = crossesTrack ? null : requestedTargetVersion;
-  const result = await routeMachineUpdateAndRestart(deps, ownVersion, targetVersion, crossesTrack, requestedBy);
+  const result = await routeMachineUpdateAndRestart(
+    deps,
+    ownVersion,
+    targetVersion,
+    crossesTrack || options.updateOnly === true,
+    requestedBy,
+  );
   if (!crossesTrack || !result.ok) return result;
   return { ...result, message: `Stays on ${updateTrackLabel(selectedTrack)}. ${result.message}` };
 }
@@ -656,7 +668,8 @@ async function routeMachineUpdateAndRestart(
   deps: MachineUpdateAndRestartDeps,
   ownVersion: string | null,
   targetVersion: string | null,
-  crossesTrack: boolean,
+  /** An update was asked for with no version that counts here (another track's pin, or `updateOnly`). */
+  updateRequested: boolean,
   requestedBy: UpdateRequestedBy | null,
 ): Promise<MachineUpdateAndRestartResult> {
   if (deps.requestDesktopAppUpdate) {
@@ -672,13 +685,16 @@ async function routeMachineUpdateAndRestart(
       // own: there is nothing to defer to, so the standalone runtime updates.
       // "already_current" means the app is already there and only the brain
       // lags -- a restart picks the app's runtime back up, an apply would not.
-      if (answer.outcome === "already_current") {
+      // An update asked for with no version (`updateOnly`, a cross-track pin):
+      // the app's versionless check says `no_update`, which means the same.
+      // A named version the app's feed lacks stays a failure, with no restart.
+      if (answer.outcome === "already_current" || (updateRequested && targetVersion == null && answer.outcome === "no_update")) {
         // The app is there. Restart only when this brain lags behind it; a
         // brain that already covers the target has nothing to pick up, and
         // restarting it would stop every agent on this machine.
-        // A cross-track request named no version here; the app's own version
-        // is then what "current" means.
-        const covered = targetVersion ?? (crossesTrack ? answer.currentVersion?.trim() || null : null);
+        // An update asked for with no version (a cross-track pin, or
+        // `updateOnly`): the app's own version is then what "current" means.
+        const covered = targetVersion ?? (updateRequested ? answer.currentVersion?.trim() || null : null);
         if (covered && ownVersion && machineVersionCovers(ownVersion, covered)) {
           return alreadyCurrentResult(
             ownVersion,
@@ -711,7 +727,7 @@ async function routeMachineUpdateAndRestart(
       if (answer.outcome !== "unsupported") return desktopAppResult(answer, targetVersion);
     }
   }
-  return await runStandaloneUpdateAndRestart(deps, targetVersion, { updateRequested: crossesTrack, requestedBy });
+  return await runStandaloneUpdateAndRestart(deps, targetVersion, { updateRequested, requestedBy });
 }
 
 /**

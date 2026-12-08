@@ -56259,7 +56259,9 @@ export function createAgentChatService(args: {
       {
         hooks: [
           async (input: HookInput) => {
-            if (input.hook_event_name === "Notification") {
+            // The hook carries the same "a prompt opened" notices as the
+            // `system` notification messages; the prompt already has its card.
+            if (input.hook_event_name === "Notification" && !isClaudePromptOpenedNotice(input.message ?? "")) {
               emitChatEvent(managed, {
                 type: "system_notice",
                 noticeKind: "info",

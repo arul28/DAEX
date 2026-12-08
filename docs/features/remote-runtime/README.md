@@ -431,7 +431,11 @@ and Windows Server are not.
 
 A headless machine is reachable as an SSH target, or published to the account
 with `daex connect` (`--headless` over SSH); no project is needed. It updates with
-`daex brain update --text` (staged under `$ADE_HOME/runtime/updates/`, verified,
+`daex update` on the machine: the same `machine.updateAndRestart` as the
+phone's button, with `updateOnly` so nothing newer restarts nothing. `daex
+update --machine` is refused, because the agent bridge cannot run a `cto`
+method on another machine. `daex brain update --text` is the
+fallback with no brain (staged under `$ADE_HOME/runtime/updates/`, verified,
 promoted, service restarted).
 
 ### What a standalone brain finds without an app
@@ -694,7 +698,8 @@ guests) update and restart a machine from anywhere. One run per process
 (`machineUpdateInFlight.ts`); never automatic.
 
 - The client sends `targetVersion`; a machine already on it restarts nothing. No
-  version means "fix a stuck machine" and restarts.
+  version means "fix a stuck machine" and restarts, unless the call sets
+  `updateOnly` (`daex update`): then nothing newer restarts nothing.
 - **Which updater.** The brain first asks this machine's desktop app
   (`app_update.install` via `desktopAppUpdateBridge.ts`; app side
   `apps/desktop/src/main/services/updates/remoteUpdateInstall.ts`). With no app,
