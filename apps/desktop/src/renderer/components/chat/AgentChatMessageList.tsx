@@ -270,7 +270,7 @@ import { buildDrawnRowKeyIndex, resolveDrawnRowKey } from "./chatDrawnRowIndex";
 import { AgentCliAuthCard, type AgentCliAuthCardInfo } from "./AgentCliAuthCard";
 import { ProviderSignInReceipt } from "./ProviderSignInCard";
 import { ChatContinuityRecoveryCard } from "./ChatContinuityRecoveryCard";
-import { TurnHealthCard, turnHealthTiming } from "./TurnHealthCard";
+import { TurnHealthCard } from "./TurnHealthCard";
 import { VoiceSessionCard } from "./VoiceSessionCard";
 import { TurnFailureLine } from "./TurnFailureLine";
 import { adeFreeModelsRefusalOf, adeFreeModelsRefusalPresentation } from "./adeFreeModelsRefusal";
@@ -4142,7 +4142,7 @@ function renderEvent(
         // `turnActive` is scoped to this row's turn. A card about another
         // chat's turn (a subagent's) cannot be judged by this chat's turn.
         turnEnded={!options?.turnActive && turnHealthCardIsOwnSession(event, options?.sessionId)}
-        timing={turnHealthTiming(event, formatTurnDuration)}
+        modelLabel={options?.turnModel?.label ?? null}
         onRecover={options?.onQuietTurnRecovery}
       />
     );
@@ -6437,7 +6437,7 @@ export function estimateTranscriptRowHeight(
       return 38;
     case "turn_health_card":
       // The card frame: banner, a line or two, the buttons. A receipt is one line.
-      return event.recovery?.state === "recovered" ? 34 : 128;
+      return event.recovery?.state === "recovered" ? 34 : 48;
     case "user_message": {
       const text = event.displayText ?? event.text ?? "";
       const charsPerLine = Math.max(16, Math.floor((width * 0.75) / 7.6));

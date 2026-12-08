@@ -151,6 +151,15 @@ export const AGENT_CARD_LABELS = {
   resumeFailedHeadline: (agent: string) => `${agent}'s turn failed`,
   resumeWorkerExitHeadline: (agent: string) => `${agent} quit mid-turn`,
   resumeDetail: "Resume picks the turn up from its last saved step.",
+  // The compact card's words: the model's name comes first, then these.
+  healthRestartShort: "Restart",
+  healthNoReplyShort: (minutes: number) => `No reply for ${minutes} min`,
+  healthQuietShort: (minutes: number) => `Quiet for ${minutes} min`,
+  healthNotRespondingShort: (minutes: number) => `Not responding for ${minutes} min`,
+  healthStuckWaitingShort: "Stuck waiting on a card that never came",
+  resumeStoppedShort: "Stopped mid-turn",
+  resumeFailedShort: "Turn failed",
+  resumeWorkerExitShort: "Quit mid-turn",
 } as const;
 
 function readRecord(value: unknown): Record<string, unknown> | null {
