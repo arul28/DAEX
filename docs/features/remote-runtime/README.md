@@ -712,8 +712,9 @@ guests) update and restart a machine from anywhere. One run per process
   "Still on Y" after 5 minutes (35 for a download).
 - **Where.** Settings › General update rows, **Update other machines** on the
   Account page, `MachinesBehindBanner`, and this computer's restart dialog; all
-  share `components/remoteTargets/machineUpdates.ts`. The web client cannot
-  update a machine.
+  share `components/remoteTargets/machineUpdates.ts`. The web client sends the
+  same sync command as the phone (`webclient/adapter/federated.ts`), and the
+  CLI runs `daex update` on its own machine only.
 - A brain update this app did not start writes
   `<ade home>/runtime/update-status.json`, which pauses the desktop's service
   repair so it cannot put an older runtime back.

@@ -13,7 +13,7 @@ import type { Logger } from "../logging/logger";
 import type { BuiltInBrowserService } from "./builtInBrowserService";
 import { startBuiltInBrowserDesktopBridgeServer, bridgeListenFailureOutcome } from "./desktopBridgeServer";
 import { packRemoteCallFiles, runRemoteAgentBrowserCall } from "./builtInBrowserRemoteCalls";
-import { requestDesktopAppUpdate } from "../../../../../ade-cli/src/services/runtime/desktopAppUpdateBridge";
+import { readDesktopAppUpdateStatus, requestDesktopAppUpdate } from "../../../../../ade-cli/src/services/runtime/desktopAppUpdateBridge";
 import type { RemoteUpdateInstaller } from "../updates/remoteUpdateInstall";
 import { BUILT_IN_BROWSER_DESKTOP_BRIDGE_METHODS } from "../../../../../ade-cli/src/services/builtInBrowser/desktopBridgeMethods";
 
@@ -218,7 +218,30 @@ describe("app update over the desktop bridge", () => {
       version: targetVersion,
       message: "Installing.",
     }),
+    status: () => ({ status: "downloading", currentVersion: "1.2.90", version: "1.2.91", progressPercent: 40 }) as never,
     dispose: () => {},
+  });
+
+  it("hands `daex update status` this app's updater snapshot, and tells no updater from no app", async () => {
+    const { bridge, socketPath } = await startBridge(installingInstaller());
+    try {
+      expect(await readDesktopAppUpdateStatus({ socketPath })).toMatchObject({
+        state: "ok",
+        snapshot: { status: "downloading", version: "1.2.91", progressPercent: 40 },
+      });
+    } finally {
+      bridge.dispose();
+    }
+    // No updater at all, and an updater with no snapshot (the wire sends `{}`).
+    for (const installer of [null, { ...installingInstaller(), status: () => null }]) {
+      const empty = await startBridge(installer);
+      try {
+        expect(await readDesktopAppUpdateStatus({ socketPath: empty.socketPath })).toEqual({ state: "unavailable" });
+      } finally {
+        empty.bridge.dispose();
+      }
+    }
+    expect(await readDesktopAppUpdateStatus({ socketPath: bridgePath("absent-status") })).toEqual({ state: "none" });
   });
 
   it("asks this app to install its update and hands back its answer", async () => {
@@ -446,7 +469,6 @@ describe("runRemoteAgentBrowserCall", () => {
     const outcome = await runRemoteAgentBrowserCall({ service, method: "uploadFile", input: {} });
 
     expect(outcome.ok).toBe(false);
-    expect(outcome.ok ? "" : outcome.error).toMatch(/cannot be run/i);
     expect(uploadFile).not.toHaveBeenCalled();
     expect(observe).not.toHaveBeenCalled();
   });

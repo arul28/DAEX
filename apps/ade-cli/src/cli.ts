@@ -1313,7 +1313,7 @@ export type FormatterId =
   | "router-shadow"
   | "models-catalog"
   | "models-sheet"
-  | "update-status"
+  | "machine-update-status"
   | "notify"
   | "remote-mcp"
   | "passwords"
@@ -5899,7 +5899,8 @@ ${CURSOR_CLOUD_HELP.cloud}`,
 
     $ daex update                                   Update this machine
     $ daex update --version v1.2.140                Install that release (on the machine's own track)
-    $ daex update status | check                    This machine's last update, or whether the release is there
+    $ daex update status                            This machine's version and last update, and the open app's updater
+    $ daex update check                             Whether this machine's release is there (changes nothing)
 
   To update another machine, run \`daex update\` on it, or press Update &
   restart for it in the ${BRAND.NAME} app or on the phone.
@@ -5908,36 +5909,14 @@ ${CURSOR_CLOUD_HELP.cloud}`,
   updates the runtime without the brain. Agents: update a machine only when the
   person asks, because the restart stops its running turns until they continue.
 
-  Desktop app updater (the app's own socket):
-
-  Agents read the app's update state and, only when the user asks, check,
-  install, or dismiss the post-install notice. quitAndInstall relaunches the
-  desktop app and only succeeds when status is "ready".
-
-    $ daex --socket update status --text            Read AutoUpdateSnapshot (status, version, progress, last failed install)
-    $ daex --socket update check --text             Trigger a background update check
-    $ daex --socket update install --text           Refresh latest, restore a vanished staged installer if needed, then quit and install when ready
-    $ daex --socket update dismiss --text           Clear the recently-installed banner
-    $ daex --socket update actions --text           List callable update actions
-
-  Snapshot status values: idle, checking, downloading, ready, installing, error.
-  "installing" appears between quitAndInstall and the desktop relaunch. That
-  window is deliberately long — the OS installer stages the new bundle in
-  process on macOS, so the app is only force-quit after a hard bound of several
-  minutes (about a minute on Windows/Linux, where staging is external). Do NOT
-  read a few slow minutes in "installing" as a hang, and do not kill the desktop
-  app to "unstick" it: that is exactly what makes an install fail to land.
-
-  If quitAndInstall fails before the native handoff, status returns to ready
-  with parked.reason and the pending-install record is cleared. If the staged
-  ZIP or NSIS installer is gone from the updater cache, install re-downloads it
-  before uninstalling the background service or handing off to the OS. If the
-  app quits but relaunches on the OLD version, the install did not land: the
-  next snapshot carries "lastInstallFailed": { targetVersion, attempt }, which
-  survives the restart.
-  Check that field before re-offering the same update — the first failure keeps
-  the downloaded archive so a retry is just another install, and only a second
-  failure discards the download and forces a fresh one.
+  On a machine with the ${BRAND.NAME} app open, \`daex update status\` also shows the
+  app's updater: idle, checking, downloading (with progress), ready,
+  installing or error. "installing" lasts several minutes on macOS (about a
+  minute on Windows and Linux) while the installer stages the new app. Do not
+  read it as a hang, and do not kill the app to "unstick" it: that is what
+  makes an install fail to land. "last install failed" means the app came back
+  on the old version; \`daex update\` retries it, and a second failure
+  downloads the update again.
 `,
 }));
 
@@ -26004,93 +25983,19 @@ function buildMachineUpdatePlan(args: string[]): CliPlan {
   };
 }
 
-function buildUpdatePlan(args: string[], options: Partial<Pick<GlobalOptions, "requireSocket">> = {}): CliPlan {
+function buildUpdatePlan(args: string[]): CliPlan {
   // The verb, with the value of `--version v1.2.140` not read as one.
   const typed = firstPositional(args.filter((arg, index) =>
     arg !== "--version" && arg !== "--to" && args[index - 1] !== "--version" && args[index - 1] !== "--to"));
   // `--machine` never reaches here: `update` is not machine-targetable
   // (`cliMachineTargeting.ts`); updating another machine stays with the person.
-  if (!options.requireSocket) {
-    // Without --socket, `daex update` is this machine's update.
-    if (typed == null || typed === "now" || typed === "install" || typed === "apply") {
-      return buildMachineUpdatePlan(args);
-    }
-    // This machine's update state, with or without a brain.
-    if (typed === "status" || typed === "check") return { kind: "brain", rest: ["update", ...args] };
+  if (typed == null || typed === "now" || typed === "install" || typed === "apply") {
+    return buildMachineUpdatePlan(args);
   }
-  const sub = typed ?? "status";
-  if (sub === "actions")
-    return {
-      kind: "execute",
-      label: "update actions",
-      steps: [listActionsStep("actions", "update")],
-    };
-  if (
-    sub === "status" ||
-    sub === "state" ||
-    sub === "snapshot" ||
-    sub === "show"
-  ) {
-    return {
-      kind: "execute",
-      label: "update status",
-      steps: [
-        actionStep(
-          "result",
-          "update",
-          "getSnapshot",
-          collectGenericObjectArgs(args),
-        ),
-      ],
-    };
-  }
-  if (sub === "check" || sub === "check-for-updates" || sub === "check-now") {
-    return {
-      kind: "execute",
-      label: "update check",
-      steps: [
-        actionStep(
-          "result",
-          "update",
-          "checkForUpdates",
-          collectGenericObjectArgs(args),
-        ),
-      ],
-    };
-  }
-  if (sub === "install" || sub === "quit-and-install" || sub === "apply") {
-    return {
-      kind: "execute",
-      label: "update install",
-      steps: [
-        actionStep(
-          "result",
-          "update",
-          "quitAndInstall",
-          collectGenericObjectArgs(args),
-        ),
-      ],
-    };
-  }
-  if (
-    sub === "dismiss" ||
-    sub === "dismiss-installed" ||
-    sub === "dismiss-installed-notice"
-  ) {
-    return {
-      kind: "execute",
-      label: "update dismiss",
-      steps: [
-        actionStep(
-          "result",
-          "update",
-          "dismissInstalledNotice",
-          collectGenericObjectArgs(args),
-        ),
-      ],
-    };
-  }
-  return refuseUnknownSubcommand("update", "update", sub);
+  // This machine's update state (and its open app's updater), with or without a brain.
+  if (typed === "status" || typed === "show") return { kind: "brain", rest: ["update", "status"] };
+  if (typed === "check") return { kind: "brain", rest: ["update", ...args] };
+  throw new CliUsageError(`Unknown update command '${typed}'. Supported: daex update, daex update status, daex update check.`);
 }
 
 /**
@@ -26590,7 +26495,7 @@ function versionOutput(): string {
   return `${BRAND.LEGACY_CLI} ${VERSION}\n`;
 }
 
-type CliPlanOptions = Pick<GlobalOptions, "socketPath" | "projectRoot"> & Partial<Pick<GlobalOptions, "json" | "machine" | "machineProject" | "machineWorkCopy" | "requireSocket">>;
+type CliPlanOptions = Pick<GlobalOptions, "socketPath" | "projectRoot"> & Partial<Pick<GlobalOptions, "json" | "machine" | "machineProject" | "machineWorkCopy">>;
 
 /**
  * The plan for `command`. When that fails with a usage error and a value flag
@@ -27124,7 +27029,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     primary === "auto-update" ||
     primary === "updates"
   )
-    return buildUpdatePlan(args, options);
+    return buildUpdatePlan(args);
   if (primary === "cursor") return buildCursorPlan(args);
   if (primary === "issue") return buildIssuePlan(args);
   if (primary === "jira") return buildJiraPlan(args);
@@ -40085,14 +39990,40 @@ function formatEpochTimestamp(value: unknown): string | null {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
   // Finite and positive still admits epochs past 8.64e15, where toISOString
   // throws RangeError. Every other field here degrades to a missing row rather
-  // than taking down `ade update status --text`; this one must too.
+  // than taking down `daex update status --text`; this one must too.
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return null;
   const iso = date.toISOString();
   return `${iso} (${relativeTime(iso)})`;
 }
 
-function formatUpdateStatus(value: unknown): string {
+/**
+ * `daex update status`: this machine's DAEX and its last runtime update, then
+ * the open app's updater (downloading, ready, an install that did not land).
+ */
+function formatMachineUpdateStatus(value: unknown): string {
+  const result = isRecord(value) ? value : {};
+  const runtime = isRecord(result.status) ? result.status : {};
+  const track = asString(result.track);
+  const version = asString(result.version);
+  const lastUpdate = asString(runtime.state) && runtime.state !== "idle"
+    ? `${asString(runtime.state)}${asString(runtime.version) ? ` ${asString(runtime.version)}` : ""}${
+      asString(runtime.updatedAt) ? ` · ${relativeTime(asString(runtime.updatedAt)!)}` : ""
+    }`
+    : "none";
+  const head = renderKeyValues(`${BRAND.NAME} on this machine`, [
+    ["version", version ? `${version}${track ? ` (${track === "beta" ? "Beta" : "Stable"})` : ""}` : null],
+    ["last runtime update", lastUpdate],
+    ["error", asString(runtime.error)],
+  ]);
+  const app = isRecord(result.desktopApp) ? result.desktopApp : null;
+  if (app) return `${head}\n${formatUpdateStatus(app, `${BRAND.NAME} app updater`)}`;
+  return result.desktopAppState === "unavailable"
+    ? `${head}\nThe ${BRAND.NAME} app is open, but its updater state is not available (an older app, or it did not answer).`
+    : `${head}\nNo ${BRAND.NAME} app is open on this machine.`;
+}
+
+function formatUpdateStatus(value: unknown, title = `${BRAND.NAME} update`): string {
   if (!isRecord(value)) return JSON.stringify(value, null, 2);
   const errorDetails = isRecord(value.errorDetails) ? value.errorDetails : null;
   const recentlyInstalled = isRecord(value.recentlyInstalled) ? value.recentlyInstalled : null;
@@ -40125,7 +40056,7 @@ function formatUpdateStatus(value: unknown): string {
     // short enough that the retry hint survives a long version string.
     ? `${asString(lastInstallFailed.targetVersion) ?? "unknown"} did not land`
       + `${failedAttempt != null ? ` · attempt ${failedAttempt}` : ""}`
-      + " · relaunched on old version — retry: daex update install"
+      + " · relaunched on old version — retry: daex update"
     : null;
 
   const parkedLine = parked
@@ -40154,7 +40085,7 @@ function formatUpdateStatus(value: unknown): string {
     ? `${asString(checkFailure.kind) ?? "unknown"}${checkFailureAt ? ` at ${checkFailureAt}` : ""}`
     : null;
 
-  return renderKeyValues(`${BRAND.NAME} update`, [
+  return renderKeyValues(title, [
     ["status", value.status],
     ["current version", value.currentVersion],
     ["latest known", value.latestKnownVersion],
@@ -44185,7 +44116,10 @@ function formatAccountMachines(value: unknown): string {
  * result, `ade runtime status` is that result.
  */
 function brainStatusFormatter(rest: string[]): FormatterId | undefined {
-  const sub = rest.find((arg) => arg !== "--" && !arg.startsWith("-")) ?? "status";
+  const words = rest.filter((arg) => arg !== "--" && !arg.startsWith("-"));
+  const sub = words[0] ?? "status";
+  // Any "status" word makes `brain update` the status read (`parseBrainUpdateArgs`).
+  if (sub === "update") return words.includes("status") ? "machine-update-status" : undefined;
   return sub === "status" || sub === "show" ? "brain-status" : undefined;
 }
 
@@ -45022,8 +44956,11 @@ function formatTextOutput(
       return formatModelsCatalog(value);
     case "models-sheet":
       return formatModelsSheet(value);
-    case "update-status":
-      return formatUpdateStatus(value);
+    case "machine-update-status":
+      // The argv only guesses (a flag value can read "status"); the result says which ran.
+      return isRecord(value) && value.action === "update-status"
+        ? formatMachineUpdateStatus(value)
+        : formatTextOutput(value, undefined);
     case "github-app-auth":
       return formatGithubAppUserAuth(value);
     case "remote-mcp":
@@ -45204,7 +45141,6 @@ function inferFormatter(
   if (label === "history commits") return "history-commits";
   if (label === "history show") return "history-show";
   if (label === "actions list") return "actions-list";
-  if (label === "update status") return "update-status";
   // All three verbs return the same `UsageSnapshot`; `usage stats` is the
   // spend half and has its own renderers.
   if (

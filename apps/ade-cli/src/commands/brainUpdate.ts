@@ -30,6 +30,7 @@ import {
 import { resolveSelectedUpdateTrack } from "../services/runtime/updateTrackStore";
 import { ensureDaexCommandBesideBinary, keepDaexLinkOnlyIfItAnswers } from "../services/runtime/daexCommand";
 import { applyWindowsDesktopUpdate } from "./windowsDesktopRescue";
+import { readDesktopAppUpdateStatus, type DesktopAppUpdateStatusRead } from "../services/runtime/desktopAppUpdateBridge";
 import { resolveMachineAdeLayout, resolveReachableMachineDesktopBridgeSocketPath } from "../services/projects/machineLayout";
 import { lastFailurePathForMachine } from "../../../desktop/src/main/services/runtime/lastFailureStore";
 import { clearBrainStopIntent, noteBrainStopIntent } from "../../../desktop/src/main/services/runtime/liveTurnProjects";
@@ -122,6 +123,8 @@ export type BrainUpdateDeps = {
   fetchBetaManifest?: () => Promise<unknown | null>;
   /** Reads the newest Stable release's `release-manifest.json` (null for a 404). Injected in tests. */
   fetchStableManifest?: () => Promise<unknown | null>;
+  /** What the open app says about its updater (`none` with no app). Injected in tests. */
+  readDesktopAppUpdateStatus?: () => Promise<DesktopAppUpdateStatusRead>;
   /**
    * Tells the local brain an install is about to stop it, or that one was
    * called off (`announceUpdateTransitionToLocalBrain`). Injected in tests.
@@ -1094,10 +1097,22 @@ export async function runBrainUpdateCommand(
   const env = deps.env ?? process.env;
   const options = parseBrainUpdateArgs(rest, env);
   if (options.action === "status") {
+    // The open app's updater too (downloading, ready, an install that did not
+    // land): on a machine with the app, that is where an update lives.
+    const platform = deps.platform ?? process.platform;
+    const app = await (deps.readDesktopAppUpdateStatus
+      ?? (() => readDesktopAppUpdateStatus({
+        // The dev launcher points its app at its own bridge (as the install path honors).
+        socketPath: env.ADE_DESKTOP_BRIDGE_SOCKET_PATH?.trim() || resolveReachableMachineDesktopBridgeSocketPath(env, platform),
+      })))();
     return {
       ok: true,
       action: "update-status",
+      version: deps.currentVersion ?? null,
+      track: resolveSelectedUpdateTrack(deps.currentVersion ?? null, env),
       status: readBrainUpdateStatus(env),
+      desktopAppState: app.state,
+      ...(app.state === "ok" ? { desktopApp: app.snapshot } : {}),
     };
   }
   if (options.action === "apply-staged") {

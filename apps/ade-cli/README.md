@@ -573,9 +573,7 @@ The device and app commands have their own docs; `ade help <command>` lists ever
 | `ade browser …`, `ade work-tools …` | [Chat](../../docs/features/chat/README.md), [Computer use](../../docs/features/computer-use/README.md) |
 
 ```bash
-ade --socket update status --text
-ade --socket update check --text
-ade --socket update install --text
+ade update status --text                           # this machine's version and last update, and the open app's updater
 ade sync security status --text                    # machine sync security posture (require-DPoP)
 ade sync security require-dpop on                  # reject paired hellos from devices without a Secure Enclave key
 ade sync web --text                                # print the browser web-client pairing link + code (app.ade-app.dev)
