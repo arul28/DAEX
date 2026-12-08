@@ -202,6 +202,9 @@ function withDeadline<T>(promise: Promise<T>, ms: number, fallback: T): Promise<
  */
 const SLEEP_JUMP_FACTOR = 4;
 
+/** An unattended private start refused because it would wait for a sign-in at the PC. Internal: never leaves this file. */
+const UNATTENDED_SIGN_IN_CODE = "WINDOWS_DESKTOP_UNATTENDED_SIGN_IN";
+
 export class MacDesktopError extends Error {
   readonly code: string;
 
@@ -1267,6 +1270,8 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
   const startInternal = async (
     args: MacDesktopStartArgs,
     restoreSize: { width: number; height: number } | null = null,
+    /** Nobody asked at the PC (a page open): a private start may not wait for a sign-in there. */
+    opts: { unattended?: boolean } = {},
   ): Promise<MacDesktopStatus> => {
     const laneId = args.laneId.trim();
     if (!laneId) throw new MacDesktopError("MAC_DESKTOP_NO_DISPLAY", "start needs a laneId.");
@@ -1322,6 +1327,11 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
     }
     if (isWindowsSeat) {
       seatMode = args.seatMode ?? "private";
+      // Read again here, inside the lane's lifecycle lock: a password
+      // forgotten since the caller looked would make the helper ask for one.
+      if (opts.unattended && seatMode === "private" && (!windows || windows.passwordSaved === false)) {
+        throw new MacDesktopError(UNATTENDED_SIGN_IN_CODE, "This lane's private screen needs a sign-in at the PC.");
+      }
       if (seatMode === "private") {
         // The derived reason is the one place the state becomes a refusal, so
         // the code and the message cannot disagree.
@@ -2293,9 +2303,24 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
           const windows = status.windowsDesktop ?? null;
           if (!windows || windows.passwordSaved === false || windows.privateUnavailableReason != null) return null;
         }
-        await api.start({ laneId, ...chat });
+        const tail = lifecycleTails.get(laneId);
+        try {
+          if (tail?.kind === "start") await tail.done;
+          else await runLifecycle(laneId, "start", () => startInternal({ laneId, ...chat }, null, { unattended: true }));
+        } catch (error) {
+          if (error instanceof MacDesktopError && error.code === UNATTENDED_SIGN_IN_CODE) return null;
+          throw error;
+        }
       }
       const opened = await api.open({ laneId, target, ...chat });
+      // Windows: the browser passed the page to one already running outside
+      // this lane's screen, so no window opens here. Said, not "opened".
+      if (opened.handedOff) {
+        throw new MacDesktopError(
+          "MAC_DESKTOP_OPEN_HANDED_OFF",
+          opened.message ?? "The page went to a browser already running outside this lane's screen; no window opened here.",
+        );
+      }
       return {
         laneId,
         appName: opened.appName ?? null,

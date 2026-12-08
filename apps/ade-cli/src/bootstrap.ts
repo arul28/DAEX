@@ -3099,7 +3099,7 @@ export async function createAdeRuntime(args: {
             // Null: a Windows private screen that would wait for a sign-in at
             // the PC. The main desktop is the person's to give, on a card.
             return opened ?? {
-              nextStep: `This lane's own screen on this PC needs someone to sign in to Windows there (no password is saved). `
+              nextStep: `This lane's own screen on this PC cannot start with nobody at the PC (no saved password, setup not finished, or the PC is locked or busy). `
                 + `Ask the user for the main desktop instead, with a card in this chat: ${BRAND.CLI} screen start --shared --reason "<what for>" --text, `
                 + `then ${BRAND.CLI} screen open ${url} --text (then ${BRAND.CLI} screen observe --text).`,
             };

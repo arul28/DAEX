@@ -10,7 +10,7 @@
  * dev boxes) or ADE already runs as root.
  */
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -150,6 +150,19 @@ export function linuxDesktopMissingRequirements(): LinuxDesktopRequirement[] {
     ffmpeg: onPath("ffmpeg") !== null,
   };
   return LINUX_DESKTOP_REQUIREMENTS.filter((req) => !present[req]);
+}
+
+/**
+ * Whether this machine's ffmpeg has an H.264 encoder (libx264 or
+ * libopenh264), the same probe the Linux helper makes before it streams.
+ * Null when ffmpeg is missing or does not answer.
+ */
+export function linuxFfmpegHasH264(): boolean | null {
+  const ffmpeg = onPath("ffmpeg");
+  if (!ffmpeg) return null;
+  const probe = spawnSync(ffmpeg, ["-hide_banner", "-encoders"], { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] });
+  if (probe.status !== 0 || typeof probe.stdout !== "string") return null;
+  return /\blib(x264|openh264)\b/.test(probe.stdout);
 }
 
 function isUbuntu(): boolean {
@@ -373,12 +386,23 @@ export async function installLinuxDesktopPackages(missing: readonly string[]): P
   const { code, output } = await runInstalls(manager, plan.argvs);
   if (code === 0) {
     const names = [...plan.wanted, ...(plan.browser ? ["Chromium"] : [])];
+    // The encoder is not a package this can install: the screen still
+    // cannot stream, so setup is not done, and the person is told why.
+    if (encoderProblem) {
+      return {
+        installed: false,
+        alreadyInstalled: false,
+        command: null,
+        needsUser: true,
+        message: `Installed ${names.join(", ")}. ${LINUX_DESKTOP_ENCODER_MESSAGE}`,
+      };
+    }
     return {
       installed: true,
       alreadyInstalled: false,
       command: plan.command,
       needsUser: false,
-      message: `Installed ${names.join(", ")}.${encoderProblem ? ` ${LINUX_DESKTOP_ENCODER_MESSAGE}` : ""}`,
+      message: `Installed ${names.join(", ")}.`,
     };
   }
   const needsPassword = SUDO_NEEDS_PASSWORD.test(output);

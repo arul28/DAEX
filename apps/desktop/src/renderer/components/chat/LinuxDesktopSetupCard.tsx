@@ -48,7 +48,8 @@ export function LinuxDesktopSetupCard({
   const [result, setResult] = useState<LinuxDesktopSetupResult | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
 
-  const command = result?.command ?? facts.installCommand;
+  // A setup reply's own command (or none) wins over the facts read before it ran.
+  const command = result ? result.command : facts.installCommand;
   const needsTerminal = !canSetup || result?.needsUser === true;
   const what = facts.browserMissing ? "a virtual display and a browser" : "a virtual display";
 
@@ -88,9 +89,12 @@ export function LinuxDesktopSetupCard({
         testId="linux-desktop-setup-command"
         tone="idle"
         title="Set up this screen"
-        detail={canSetup
-          ? `This computer's sudo needs a password, so ${BRAND.NAME} can't install ${what} by itself. Run this once on that computer:`
-          : `This computer needs ${what}. Run this once on that computer:`}
+        detail={result?.needsUser && !command
+          // No command to give (no package manager, an encoder ffmpeg lacks): the reason itself.
+          ? result.message
+          : canSetup
+            ? `${BRAND.NAME} can't install ${what} by itself on this computer. Run this once on that computer:`
+            : `This computer needs ${what}. Run this once on that computer:`}
         actions={(
           <button type="button" data-testid="linux-desktop-setup-check" className={MAC_DESKTOP_SECONDARY_BUTTON} onClick={onReady}>
             Check again

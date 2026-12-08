@@ -2203,6 +2203,12 @@ async function browserMockConnectMachine(machineKey: string): Promise<any> {
   if (machineKey === "mk_studio_mac") {
     return { ok: true, address: { kind: "remote", machineKey, targetId: "mock-remote", name: "Studio Mac" } };
   }
+  // `?mockConnectableMachine`: build-box answers like a machine that connects.
+  // The preview lists no connection for it after, so the picker then says it
+  // is not ready yet; `?mockRemoteConnect=hang` holds the "Connecting…" state.
+  if (machineKey === "mk_build_box" && browserMockFlag("mockConnectableMachine")) {
+    return { ok: true, address: { kind: "remote", machineKey, targetId: "mock-build-box", name: "build-box" } };
+  }
   return { ok: false, reason: "not_in_account", machineKey, message: "That machine is not on this account." };
 }
 

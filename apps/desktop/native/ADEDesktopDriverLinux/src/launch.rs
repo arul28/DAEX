@@ -18,16 +18,37 @@ pub struct LaunchPlan {
 
 /// The snap a program is a command of: `/snap/bin/chromium` (a link to
 /// `/usr/bin/snap`) is the `chromium` snap, `/snap/bin/chromium.chromedriver`
-/// too. Ubuntu ships its browsers only as snaps.
+/// too. Ubuntu ships its browsers only as snaps, and puts a shell wrapper at
+/// `/usr/bin/firefox` (and `/usr/bin/chromium-browser`) that runs the snap.
 pub fn snap_name(program: &Path) -> Option<String> {
     let file = program.file_name()?.to_str()?;
     let runs_snap = std::fs::canonicalize(program)
         .map(|real| real.file_name().map(|n| n == "snap").unwrap_or(false))
         .unwrap_or(false);
     if !(program.starts_with("/snap/bin") || (runs_snap && file != "snap")) {
-        return None;
+        return wrapped_snap(program);
     }
     file.split('.').next().filter(|name| !name.is_empty()).map(String::from)
+}
+
+/// A small `#!` script that runs `/snap/bin/<name>`: that snap.
+fn wrapped_snap(program: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut head = [0u8; 4096];
+    let read = std::fs::File::open(program).ok()?.read(&mut head).ok()?;
+    let text = std::str::from_utf8(&head[..read]).ok()?;
+    if !text.starts_with("#!") {
+        return None;
+    }
+    let after = &text[text.find("/snap/bin/")? + "/snap/bin/".len()..];
+    let command: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    if command.is_empty() || !Path::new("/snap/bin").join(&command).exists() {
+        return None;
+    }
+    command.split('.').next().filter(|name| !name.is_empty()).map(String::from)
 }
 
 /// Where a lane keeps an app's profiles. A snap's sandbox cannot reach hidden

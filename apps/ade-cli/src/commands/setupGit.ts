@@ -9,6 +9,7 @@
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { resolveExecutableFromKnownLocations } from "../../../desktop/src/main/services/ai/cliExecutableResolver";
 import { installLinuxPackages } from "../../../desktop/src/main/services/linuxDesktop/linuxDesktopSetup";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { primeSudo } from "./setupSudo";
@@ -117,6 +118,11 @@ export async function ensureGit(args: {
   if (process.platform === "darwin") return ensureGitMac(args.interactive);
   const found = probeGit();
   if (found.present) return { ok: true, detail: "installed" };
+  // Windows: Git installed after this terminal opened is not on its PATH yet.
+  if (process.platform === "win32" && !found.problem) {
+    const known = resolveExecutableFromKnownLocations("git");
+    if (known && probeGit(known.path).present) return { ok: true, detail: "installed (open a new terminal to use it)" };
+  }
   // Present but not runnable: an install would not fix it, so say why.
   if (found.problem) {
     const where = process.platform === "win32" ? "where git" : "command -v git";

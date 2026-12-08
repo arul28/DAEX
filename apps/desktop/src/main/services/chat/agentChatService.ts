@@ -31305,12 +31305,13 @@ export function createAgentChatService(args: {
     // The turn stopped on the chat provider's missing sign-in. Its end raises
     // "Needs you" instead of a red "Failed": nothing is broken, the person has
     // one thing to do, and the chat sends again once they do it.
-    if (
-      (normalizedEvent.type === "error"
-        && typeof normalizedEvent.errorInfo === "object"
-        && normalizedEvent.errorInfo?.agentCli?.category === "unauthenticated")
-    ) {
-      turnsBlockedOnSignIn.add(managed.session.id);
+    if (normalizedEvent.type === "error") {
+      // An ACP agent's failure (Qwen: "Authentication required…") is classified
+      // only when it is committed, after this; classify it the same way here.
+      const classified = decorateAgentCliError(managed, normalizedEvent);
+      if (typeof classified.errorInfo === "object" && classified.errorInfo?.agentCli?.category === "unauthenticated") {
+        turnsBlockedOnSignIn.add(managed.session.id);
+      }
     }
     if (
       (normalizedEvent.type === "status" && normalizedEvent.turnStatus === "started")

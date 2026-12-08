@@ -322,9 +322,18 @@ function noteMachinesRead(result: AdeAccountMachinesResult): void {
   }
 }
 
-/** Remember a list fetched elsewhere (the Account page) so the panel opens warm. */
-export function publishAccountMachines(result: AdeAccountMachinesResult): void {
-  if (result.state !== "ok") return;
+/** The account the machine list belongs to; read it before a fetch, pass it to `publishAccountMachines`. */
+export function accountMachinesGeneration(): number {
+  return machinesAccountGeneration;
+}
+
+/**
+ * Remember a list fetched elsewhere (the Account page) so the panel opens
+ * warm. `startedFor` is `accountMachinesGeneration()` from before the fetch:
+ * a list that finishes after another account signed in is not that account's.
+ */
+export function publishAccountMachines(result: AdeAccountMachinesResult, startedFor: number): void {
+  if (result.state !== "ok" || startedFor !== machinesAccountGeneration) return;
   cachedMachines = { value: result, fetchedAtMs: Date.now() };
   noteMachinesRead(result);
 }

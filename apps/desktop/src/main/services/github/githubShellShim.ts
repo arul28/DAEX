@@ -118,7 +118,7 @@ function shSingleQuote(value: string): string {
  * the real `gh` sees the caller's environment unchanged unless ADE adds the
  * token. `-q` comes first so a `~/.curlrc` cannot change curl's output.
  */
-export function renderGhShimSh(args: { nodeExecPath: string }): string {
+export function renderGhShimSh(args: { nodeExecPath: string | null }): string {
   return `#!/bin/sh
 # ADE: runs the real gh with the ADE account's current GitHub token.
 # Written by ADE (githubShellShim.ts); rewritten on the next session start.
@@ -168,7 +168,7 @@ fi
 [ -n "\${${GH_TOKEN_ENDPOINT_ENV}:-}" ] || ade_step_aside "$@"
 [ -n "$ade_real" ] || ade_step_aside "$@"
 if ! command -v curl >/dev/null 2>&1; then
-  ELECTRON_RUN_AS_NODE=1 exec ${shSingleQuote(args.nodeExecPath)} "$ade_dir/gh-shim.cjs" gh "$@"
+  ${args.nodeExecPath ? `ELECTRON_RUN_AS_NODE=1 exec ${shSingleQuote(args.nodeExecPath)} "$ade_dir/gh-shim.cjs" gh "$@"` : `ade_step_aside "$@"`}
 fi
 ade_owner=\${${GH_SHIM_OWNER_ENV}:-}
 case $ade_owner in *[!A-Za-z0-9-]*) ade_owner= ;; esac
@@ -196,7 +196,7 @@ exec "$ade_real" "$@"
  * with the request on stdin; it answers `get` for https://github.com only and
  * prints nothing otherwise, so git goes on to its other helpers or prompt.
  */
-export function renderGitCredentialShimSh(args: { nodeExecPath: string }): string {
+export function renderGitCredentialShimSh(args: { nodeExecPath: string | null }): string {
   return `#!/bin/sh
 # ADE: git credential helper with the ADE account's current GitHub token.
 # Written by ADE (githubShellShim.ts); rewritten on the next session start.
@@ -238,7 +238,7 @@ if [ -z "$ade_owner" ] && [ -n "$ade_path" ]; then
 fi
 case $ade_owner in *[!A-Za-z0-9-]*) ade_owner= ;; esac
 if ! command -v curl >/dev/null 2>&1; then
-  ELECTRON_RUN_AS_NODE=1 exec ${shSingleQuote(args.nodeExecPath)} "$ade_dir/gh-shim.cjs" git-credential-answer "$ade_owner"
+  ${args.nodeExecPath ? `ELECTRON_RUN_AS_NODE=1 exec ${shSingleQuote(args.nodeExecPath)} "$ade_dir/gh-shim.cjs" git-credential-answer "$ade_owner"` : "exit 0"}
 fi
 ade_tok=$(curl -q -sf --noproxy '*' --max-time ${SHIM_CLIENT_TIMEOUT_SEC} --unix-socket "$${GH_TOKEN_ENDPOINT_ENV}" "http://localhost/v1/token?owner=$ade_owner&use=${GH_TOKEN_USE_GIT}" </dev/null 2>/dev/null) || exit 0
 case $ade_tok in ''|*[!A-Za-z0-9_.-]*) exit 0 ;; esac
@@ -524,6 +524,8 @@ export function installGithubShellShim(args: {
   resourcesPath?: string | null;
   /** The CLI entry a brain runs, so a dev brain finds `apps/desktop/resources/native` (`resolveWindowsCliLauncherSource`). */
   cliEntry?: string | null;
+  /** macOS/Linux: `execPath` cannot run a script (a Node SEA), so the shims use curl only, with no Node fallback. */
+  noNodeFallback?: boolean;
 }): { install: GithubShellShimInstall | null; reason: string | null } {
   const platform = args.platform ?? process.platform;
   const hash = createHash("sha256").update(args.execPath).digest("hex").slice(0, 16);
@@ -533,9 +535,10 @@ export function installGithubShellShim(args: {
     writeIfChanged(path.join(dir, "gh-shim.cjs"), renderGhShimNode());
     if (platform !== "win32") {
       if (/[\r\n\0]/.test(args.execPath)) return { install: null, reason: "the runtime path holds a line break" };
-      writeIfChanged(path.join(dir, "gh"), renderGhShimSh({ nodeExecPath: args.execPath }), 0o755);
+      const nodeExecPath = args.noNodeFallback ? null : args.execPath;
+      writeIfChanged(path.join(dir, "gh"), renderGhShimSh({ nodeExecPath }), 0o755);
       const helper = path.join(dir, GIT_CREDENTIAL_HELPER_NAME);
-      writeIfChanged(helper, renderGitCredentialShimSh({ nodeExecPath: args.execPath }), 0o755);
+      writeIfChanged(helper, renderGitCredentialShimSh({ nodeExecPath }), 0o755);
       writeIfChanged(path.join(dir, GITHUB_SHIM_MARKER_FILE), "ADE GitHub shim folder\n");
       return { install: { dir, credentialHelper: `!${shSingleQuote(helper)}` }, reason: null };
     }
@@ -774,18 +777,21 @@ export function configureGithubShellShim(args: {
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
 }): string | null {
   if (shimState) return null;
-  // The shims run `gh-shim.cjs` with this runtime as Node. The standalone
+  // The shims can run `gh-shim.cjs` with this runtime as Node. The standalone
   // runtime (a CLI-only install: `install.sh`, `install.ps1`) is one Node SEA
   // executable, which does not run a script it is handed: it re-enters this
-  // CLI, which refuses the path as an unknown command, so `gh` and git's
-  // credential helper would break in every agent shell. Off there: agents
-  // keep the real gh with the token their session started with.
-  if (!args.execPath && isEmbeddedAdeRuntime()) {
+  // CLI, which refuses the path as an unknown command. macOS and Linux shims
+  // ask with curl and need Node only without curl, so there they install
+  // with no Node fallback (no curl: the real gh, git asks as usual). Windows
+  // shims always run the script: off there, and agents keep the real gh with
+  // the token their session started with.
+  const platform = args.platform ?? process.platform;
+  const standalone = !args.execPath && isEmbeddedAdeRuntime();
+  if (standalone && platform === "win32") {
     disabledReason = "the standalone runtime (one Node SEA executable) cannot run the shim script";
     args.logger?.warn("github.shell_shim_unavailable", { reason: disabledReason });
     return disabledReason;
   }
-  const platform = args.platform ?? process.platform;
   const env = args.env ?? process.env;
   const layout = resolveMachineAdeLayout(env, platform);
   const installed = installGithubShellShim({
@@ -795,6 +801,7 @@ export function configureGithubShellShim(args: {
     launcherSource: args.launcherSource,
     resourcesPath: args.resourcesPath,
     cliEntry: args.cliEntry,
+    noNodeFallback: standalone,
   });
   if (!installed.install) {
     disabledReason = installed.reason ?? "the shim could not be written";

@@ -298,6 +298,39 @@ export function AddProjectForm({
   }, [accountMachines, cloudIndex, connectStates, jobByMachine, snapshot, thisMachineKey, webMode]);
 
   const rowKey = useMemo(() => rowKeysOf(machines), [machines]);
+  // A row's key changes when a second saved connection of its machine comes
+  // or goes: its tick and folder move with it, by the row's own id.
+  const lastKeyByRow = useRef(new Map<string, string>());
+  useEffect(() => {
+    const moves: Array<[string, string]> = [];
+    for (const machine of machines) {
+      const key = rowKey(machine);
+      const previous = lastKeyByRow.current.get(machine.machineId);
+      if (previous && previous !== key) moves.push([previous, key]);
+      lastKeyByRow.current.set(machine.machineId, key);
+    }
+    if (!moves.length) return;
+    setTicked((current) => {
+      let next: Set<string> | null = null;
+      for (const [from, to] of moves) {
+        if (!current.has(from)) continue;
+        next ??= new Set(current);
+        next.delete(from);
+        next.add(to);
+      }
+      return next ?? current;
+    });
+    setParentByMachine((current) => {
+      let next: Record<string, string> | null = null;
+      for (const [from, to] of moves) {
+        if (current[from] === undefined || current[to] !== undefined) continue;
+        next ??= { ...current };
+        next[to] = current[from];
+        delete next[from];
+      }
+      return next ?? current;
+    });
+  }, [machines, rowKey]);
   const isTicked = (machine: CopyMachine) => ticked.has(rowKey(machine)) || ticked.has(machine.machineId);
   const folderOf = (machine: CopyMachine): string | undefined =>
     parentByMachine[rowKey(machine)] ?? parentByMachine[machine.machineId];
