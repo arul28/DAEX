@@ -289,6 +289,25 @@ function bucketHandoffJobsByTime(jobs: HandoffLaunchJob[]) {
  * A machine still being redialled (`reconnecting`) is not offline: its lanes
  * keep the fold they had when it dropped.
  */
+function resolveSessionMenuReadOnlyReason(args: {
+  disabledReason: string | null;
+  reconnectingMachineName: string | null;
+  foreignRow?: CrossMachineLaneRow;
+  cloudSavedCopy?: boolean;
+}): string | null {
+  if (args.disabledReason) return args.disabledReason;
+  const { foreignRow } = args;
+  if (!foreignRow) {
+    return args.reconnectingMachineName != null ? `Reconnecting to ${args.reconnectingMachineName}…` : null;
+  }
+  if (foreignRow.online && foreignRow.binding != null) return null;
+  if (foreignRow.computerGone) return "Computer deleted";
+  if (foreignRow.cloudResting) {
+    return args.cloudSavedCopy ? "Computer is asleep" : `${foreignRow.machineName} is asleep`;
+  }
+  return `${foreignRow.machineName} is unavailable`;
+}
+
 function foreignRowHasLiveWork(
   row: CrossMachineLaneRow,
   active: readonly TerminalSessionSummary[],
@@ -1244,6 +1263,14 @@ export const SessionListPane = React.memo(function SessionListPane({
     laneType?: LaneSummary["laneType"] | null,
     /** Why the board files this row under Waiting, foreign machines included. */
     waitingReason?: WorkBoardWaitingReason | null,
+    /**
+     * When set, live-machine mutations are unavailable (computer asleep,
+     * reconnecting, offline, or lane deleting) so the menu renders only safe
+     * local actions like Copy session ID, Copy deep link, Pin, and Open in web.
+     */
+    readOnlyReason?: string | null,
+    /** Owning foreign machine slot id when right-clicked from another machine's slice. */
+    machineId?: string | null,
   ) => void;
   sessionListOrganization: WorkSessionListOrganization;
   setSessionListOrganization: (v: WorkSessionListOrganization) => void;
@@ -3123,6 +3150,12 @@ export const SessionListPane = React.memo(function SessionListPane({
             worktreePath: sessionLane?.worktreePath,
             binding: foreignRow?.binding ?? projectBinding,
           });
+          const readOnlyReason = resolveSessionMenuReadOnlyReason({
+            disabledReason,
+            reconnectingMachineName,
+            foreignRow,
+            cloudSavedCopy: session.cloudSavedCopy,
+          });
           onContextMenu(
             session,
             e,
@@ -3133,6 +3166,8 @@ export const SessionListPane = React.memo(function SessionListPane({
             openIn ?? null,
             sessionLane?.laneType,
             boardUnion.waitingReasons.get(session.id) ?? null,
+            readOnlyReason,
+            foreignRow?.machineId ?? null,
           );
         }}
         compact={options?.compact}

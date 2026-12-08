@@ -12702,14 +12702,24 @@ export function AgentChatPane({
   // another window or the CLI started. The first connection needs none: the
   // read above covers it.
   const chatConnectionMark = useRemoteConnectionMark(chatRuntimePin?.kind === "remote" ? chatRuntimePin.targetId : null);
+  // Same cloud-computer record the header's cloud button reads, so the chat's
+  // wake line never says "Waking the computer…" while the header already says "Awake".
+  const chatCloudLaneId = selectedSession?.laneId ?? laneId ?? null;
+  const chatCloudComputer = useMemo(
+    () => (chatCloudLaneId ? chatCloudLaneComputers.find((entry) => entry.laneId === chatCloudLaneId) ?? null : null),
+    [chatCloudLaneComputers, chatCloudLaneId],
+  );
+  const chatCloudComputerAwake = chatCloudComputer?.state === "running";
   // While queued messages wait, the working line under the chat says for what.
   const cloudQueueWait = useMemo(() => (scopeComputerResting ? null : cloudQueueWaitLine(cloudQueuedBubbles.open, {
     laneChange: chatLaneChangeKind,
     wake: cloudQueue.wake?.state,
     waking: cloudQueue.waking,
+    computerAwake: chatCloudComputerAwake,
+    isMac: chatCloudComputer?.os === "mac",
     connected: Boolean(chatConnectionMark),
     agentLabel: providerDisplayLabel(selectedSession?.provider, "the agent"),
-  })), [chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.waking, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
+  })), [chatCloudComputer?.os, chatCloudComputerAwake, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.waking, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
   const lastChatConnectionMarkRef = useRef(chatConnectionMark);
   useEffect(() => {
     const previous = lastChatConnectionMarkRef.current;
@@ -14042,12 +14052,14 @@ export function AgentChatPane({
   // never wake it: its saved chats, lanes and PRs come from its Work slice.
   const searchMentions = useCallback(async (query: string): Promise<ChatMentionSuggestion[]> => {
     const pin = selectedSessionId ? chatRuntimePinRef.current : draftExecutionBindingRef.current;
+    const allCrossMachine = Object.values(rootAppStoreApi.getState().crossMachineLanesByMachineId);
     if (!pin) {
       // A chat with no project machine (a project-less chat, a scout's chat):
       // the window's own rows, the account's machines and scouts (no pin).
       const suggestions = await chatMentionMenu({
         query,
         away: null,
+        otherMachines: allCrossMachine,
         excludeSessionId: selectedSessionId,
         localMachineKey: null,
         machineRows: async () => [],
@@ -14058,9 +14070,14 @@ export function AgentChatPane({
     const away = selectedSessionId != null && chatComputerAwayRef.current
       ? chatMachineEntryRef.current ?? NO_WORK_SLICE
       : null;
+    const otherMachines = allCrossMachine.filter((entry) => (
+      entry !== chatMachineEntryRef.current
+      && entry.binding?.key !== pin.key
+    ));
     const suggestions = await chatMentionMenu({
       query,
       away,
+      otherMachines,
       restingSnapshot: selectedSessionId
         ? async () => (await restingMentionSnapshot(selectedSessionId))?.snapshot ?? null
         : undefined,
@@ -23217,6 +23234,7 @@ export function AgentChatPane({
   const signInMachineName = selectedSessionId ? chatMachineName : draftMachineDisplayName;
   const signInRunsHere = !isWebClientMode()
     && machineIdForBinding(activeComposerRuntimeBinding ?? projectBinding ?? null) === THIS_MACHINE_ID;
+  const composerCloudInstanceId = useAdeCloudInstanceIdForBinding(activeComposerRuntimeBinding);
   const handleProviderSignedIn = useCallback(() => {
     const need = providerSignInShown;
     if (!need) return;
@@ -23426,6 +23444,7 @@ export function AgentChatPane({
             provider={providerSignInShown.provider}
             machineName={signInMachineName}
             runsHere={signInRunsHere}
+            adeCloudPass={providerSignInShown.provider === "claude" && !signInRunsHere && !isWebClientMode() && Boolean(composerCloudInstanceId)}
             onSignIn={() => setSignInCardKey(providerSignInShown.key)}
             {...(offerFreeModel ? { onUseFreeModel: handleUseFreeModel } : {})}
           />
@@ -23456,6 +23475,7 @@ export function AgentChatPane({
     accountSwitchShown,
     adeCloudSignInNeed,
     changeSwitchBack,
+    composerCloudInstanceId,
     composerRuntimePin,
     continueSwitchInNewThread,
     handleProviderSignedIn,
@@ -26662,10 +26682,19 @@ export function AgentChatPane({
                         // queue holds for it (their bubbles sit just above).
                         wakingSinceMs={subagentView ? null : cloudWakingSince ? Date.parse(cloudWakingSince) : cloudQueueWait?.sinceMs ?? null}
                         // Connected again: the computer is awake (the header
-                        // says so too), and the send waits on the agent.
+                        // says so too), and the send waits on the agent. If the
+                        // computer already reports `running` before our tunnel
+                        // reconnects, say it's awake and connecting rather than
+                        // contradicting the header popover with "Waking…".
                         wakingLabel={!cloudWakingSince && cloudQueueWait
                           ? cloudQueueWait.label
-                          : chatConnectionMark ? `Starting ${providerDisplayLabel(selectedSession?.provider, "the agent")}…` : null}
+                          : chatConnectionMark
+                            ? `Starting ${providerDisplayLabel(selectedSession?.provider, "the agent")}…`
+                            : chatCloudComputerAwake
+                              ? "Computer is awake · connecting…"
+                              : chatCloudComputer?.os === "mac"
+                                ? "Starting the Mac…"
+                                : null}
                         usageLimitResumeActive={usageLimitResume != null}
                         usageLimitResumeTurnId={usageLimitLive ? usageLimitResume?.turnId ?? null : null}
                         usageLimitResumeResetAtMs={usageLimitPausedResetAtMs}

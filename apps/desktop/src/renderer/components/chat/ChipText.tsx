@@ -59,6 +59,8 @@ import { useChatMachineWake } from "./useChatMachineWake";
 import { useMachineFacts } from "./useMachineFacts";
 import { isComputerSettingsEntry, settingsEntryById, settingsEntryLabelPath, settingUnavailableReason } from "../settings/settingsManifest";
 import { settingIsProtected } from "../../../shared/settingsAgentAccess";
+import { laneDisplayName } from "../../../shared/laneDisplayName";
+import { useCrossMachineSessionById } from "../../state/crossMachineLanes";
 import "./chipStyles.css";
 
 type SettingChipFacts = {
@@ -235,11 +237,15 @@ function useChipFacts(chip: Chip, { lanes, sessions }: ChipScopeSources): ChipFa
   const lane = target?.kind === "lane"
     ? lanes?.find((candidate) => candidate.id.toLowerCase() === target.id) ?? null
     : null;
-  const session = target?.kind === "chat"
+  const localSession = target?.kind === "chat"
     ? sessions?.find((candidate) => candidate.id.toLowerCase() === target.id) ?? null
     : null;
+  // Cross-machine / DAEX Cloud fallback for chats (globally unique UUIDs):
+  // only searches the union when the chat is not on this machine.
+  const foreignSession = useCrossMachineSessionById(target?.kind === "chat" && !localSession ? target.id : null);
+  const session = localSession ?? foreignSession;
   return useMemo(() => {
-    if (lane) return { label: lane.name, color: lane.color?.trim() || null, live: null };
+    if (lane) return { label: laneDisplayName(lane), color: lane.color?.trim() || null, live: null };
     if (session) {
       const live = session.runtimeState === "waiting-input" || session.attentionRequestedAt
         ? "waiting" as const
@@ -307,7 +313,7 @@ export function TranscriptChip({ chip }: { chip: Chip }) {
   const setting = useMemo(() => settingChipFacts(chip, chatScope.machineName), [chip, chatScope.machineName]);
   const label = setting
     ? setting.parts.join(" › ")
-    : terminalLabel ?? mention.label ?? facts.label ?? chipDisplayLabel(preview?.title ? { ...chip, title: preview.title } : chip);
+    : terminalLabel ?? facts.label ?? mention.label ?? chipDisplayLabel(preview?.title ? { ...chip, title: preview.title } : chip);
   const actionContext: ChipActionContext = {
     scope: chatScope,
     lanes: scoped.lanes,

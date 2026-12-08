@@ -1,10 +1,25 @@
 import { READABLE_TOAST_DURATION_MS, showToast } from "../components/app/toast/toastStore";
 import { describeHostStall, describeHostStorageWait } from "../../shared/connectionDiagnosis";
 import type { RemoteRuntimeHostStall, RemoteRuntimeHostStorageWait } from "../../shared/types";
+import { machineLabelForMachine } from "../state/adeCloudLaneIndex";
 
 /** Older than this, a freeze no longer explains the reconnect just seen. */
 const ANNOUNCE_WINDOW_MS = 5 * 60_000;
 const announced = new Set<string>();
+
+function resolveHostToastMachineName(args: {
+  machineKey: string | null | undefined;
+  targetId?: string | null;
+  hostname?: string | null;
+  machineName: string | null | undefined;
+}): string {
+  return machineLabelForMachine({
+    machineKey: args.machineKey,
+    targetId: args.targetId ?? args.machineKey,
+    hostname: args.hostname,
+    name: args.machineName ?? "",
+  });
+}
 
 /**
  * "Studio froze for 12s. Its CPU is overloaded (load 21 on 8 cores)." once per
@@ -17,6 +32,8 @@ const announced = new Set<string>();
 export function announceHostStall(args: {
   stall: RemoteRuntimeHostStall | null | undefined;
   machineKey: string | null | undefined;
+  targetId?: string | null;
+  hostname?: string | null;
   machineName: string | null | undefined;
   now?: number;
 }): void {
@@ -31,7 +48,7 @@ export function announceHostStall(args: {
   if (announced.has(key)) return;
   announced.add(key);
   if (announced.size > 64) announced.delete(announced.values().next().value as string);
-  const summary = describeHostStall(stall, args.machineName);
+  const summary = describeHostStall(stall, resolveHostToastMachineName(args));
   showToast({
     id: `host-stall:${args.machineKey}`,
     tone: "warning",
@@ -51,6 +68,8 @@ const announcedWaits = new Set<string>();
 export function announceHostStorageWait(args: {
   wait: RemoteRuntimeHostStorageWait | null | undefined;
   machineKey: string | null | undefined;
+  targetId?: string | null;
+  hostname?: string | null;
   machineName: string | null | undefined;
 }): void {
   if (import.meta.env?.MODE === "demo") return;
@@ -61,7 +80,7 @@ export function announceHostStorageWait(args: {
   if (announcedWaits.has(key)) return;
   announcedWaits.add(key);
   if (announcedWaits.size > 64) announcedWaits.delete(announcedWaits.values().next().value as string);
-  const summary = describeHostStorageWait(wait, args.machineName);
+  const summary = describeHostStorageWait(wait, resolveHostToastMachineName(args));
   showToast({
     id: `host-storage-wait:${args.machineKey}`,
     tone: "warning",

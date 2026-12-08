@@ -698,13 +698,15 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       extras: {
         binding?: OpenProjectBinding | null;
         machineName?: string | null;
+        machineId?: string | null;
         laneActions?: SessionContextMenuLaneActions | null;
         openIn?: SessionContextMenuOpenIn | null;
         laneType?: LaneSummary["laneType"] | null;
         waitingReason?: WorkBoardWaitingReason | null;
+        readOnlyReason?: string | null;
       } = {},
     ) => {
-      const { machineName, laneActions, openIn, laneType, waitingReason } = extras;
+      const { machineName, machineId, laneActions, openIn, laneType, waitingReason, readOnlyReason } = extras;
       // The row's machine, the tab's own copy included: a row of that copy
       // carries no binding, and the menu's snooze, settle and rule reads go
       // straight to the pin it is given.
@@ -716,10 +718,12 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         y: point.y,
         ...(binding ? { binding } : {}),
         ...(machineName ? { machineName } : {}),
+        ...(machineId ? { machineId } : {}),
         ...(laneActions ? { laneActions } : {}),
         ...(openIn ? { openIn } : {}),
         ...(laneType ? { laneType } : {}),
         ...(waitingReason ? { waitingReason } : {}),
+        ...(readOnlyReason ? { readOnlyReason } : {}),
       });
     },
   );
@@ -736,10 +740,13 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       openIn?: SessionContextMenuOpenIn | null,
       laneType?: LaneSummary["laneType"] | null,
       waitingReason?: WorkBoardWaitingReason | null,
+      readOnlyReason?: string | null,
+      machineId?: string | null,
     ) => {
       // Right-clicking a row inside a multi-selection acts on the selection, the
-      // way Finder does; a row outside it keeps its own single-row menu.
-      if (selectedSessionIds.size > 1 && selectedSessionIds.has(session.id)) {
+      // way Finder does; a row outside it — or a read-only row whose computer
+      // cannot accept live bulk actions — opens its own single-row menu.
+      if (!readOnlyReason && selectedSessionIds.size > 1 && selectedSessionIds.has(session.id)) {
         setContextMenu(null);
         setBulkMenu({ x: e.clientX, y: e.clientY });
         return;
@@ -747,10 +754,12 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       openSessionContextMenuAt(session, { x: e.clientX, y: e.clientY }, {
         ...(binding ? { binding } : {}),
         ...(machineName ? { machineName } : {}),
+        ...(machineId ? { machineId } : {}),
         ...(laneActions ? { laneActions } : {}),
         ...(openIn ? { openIn } : {}),
         ...(laneType ? { laneType } : {}),
         ...(waitingReason ? { waitingReason } : {}),
+        ...(readOnlyReason ? { readOnlyReason } : {}),
       });
     },
   );
@@ -2626,13 +2635,20 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
           : null}
         onOpenChatHandoff={handleOpenChatHandoff}
         onCopySessionDeepLink={(session, runtimePin) => {
+          const menuMachineId = contextMenu?.machineId ?? null;
+          const menuReadOnly = Boolean(contextMenu?.readOnlyReason);
           void (async () => {
             // A focus-grid tile may not know a foreign chat's binding; the
             // chat's own machine still names the link and answers the remote.
             const pin = runtimePin ?? resolveSessionRuntimePin(session);
-            const ownership = await linkOwnershipFor(pin);
+            // Never fall back to this computer's ownership for a foreign/saved
+            // row whose binding is absent (asleep/offline): stamping the local
+            // machine key would route the link to the wrong computer.
+            const foreignWithoutPin = pin == null && (menuMachineId != null || session.cloudSavedCopy === true);
+            const ownership = foreignWithoutPin ? null : await linkOwnershipFor(pin);
             const lane = work.lanes.find((candidate) => candidate.id === session.laneId) ?? null;
-            const remote = session.laneId
+            const canQueryRemote = Boolean(session.laneId) && !menuReadOnly && !foreignWithoutPin;
+            const remote = canQueryRemote
               ? await withChatPin(pin ?? null, (chatPin) => window.ade.git.getOriginRemote({ laneId: session.laneId }, chatPin)).catch(() => null)
               : null;
             const repo = parseGithubRemoteUrl(remote?.remoteUrl ?? null);
@@ -2658,8 +2674,11 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
           })();
         }}
         onOpenSessionInWeb={(session, runtimePin) => {
+          const menuMachineId = contextMenu?.machineId ?? null;
           void (async () => {
-            const ownership = await linkOwnershipFor(runtimePin ?? resolveSessionRuntimePin(session));
+            const pin = runtimePin ?? resolveSessionRuntimePin(session);
+            const foreignWithoutPin = pin == null && (menuMachineId != null || session.cloudSavedCopy === true);
+            const ownership = foreignWithoutPin ? null : await linkOwnershipFor(pin);
             openExternalUrl(buildWebClientUrl({
               kind: "session",
               sessionId: session.id,

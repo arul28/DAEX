@@ -14325,7 +14325,7 @@ export function createAgentChatService(args: {
    */
   accountMachineMentions?: Pick<
     ChatMentionServiceDeps,
-    "listAccountMachines" | "getAccountActivity" | "getLocalMachineKey"
+    "listAccountMachines" | "getAccountActivity" | "listSavedCloudChats" | "getLocalMachineKey"
   > | null;
   /**
    * Content-free hook for the one product question a handoff replay raises: did
@@ -100334,6 +100334,7 @@ ${schedule.prompt}`
     listAccountMachines: accountMachineMentions?.listAccountMachines ?? null,
     listBots: readBotRegistry,
     getAccountActivity: accountMachineMentions?.getAccountActivity ?? null,
+    listSavedCloudChats: accountMachineMentions?.listSavedCloudChats ?? null,
     getLocalMachineKey: accountMachineMentions?.getLocalMachineKey ?? null,
     listMcpServers: () => {
       if (mcpMentionRowsCache && Date.now() - mcpMentionRowsCache.at < 1500) return mcpMentionRowsCache.rows;

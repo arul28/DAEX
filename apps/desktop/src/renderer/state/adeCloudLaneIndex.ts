@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 import type { CloudMachine } from "../../shared/adeCloud";
 import type { CloudLaneMachine } from "../../shared/cloudLaneLaunch";
 import { laneComputersOf, parseSavedLaneComputers, savedLaneComputers, type LaneComputer } from "../../shared/laneComputer";
@@ -228,14 +228,37 @@ export function useAdeCloudLaneComputers(): IndexState {
   return useSyncExternalStore(subscribeAdeCloudLaneComputers, readState, readState);
 }
 
+const NOOP_SUBSCRIBE = () => () => {};
+
+/**
+ * Subscribe to one lane's ADE Cloud computer ONLY while `active` is true.
+ * Used by sidebar rows while a wake is in flight so non-waking rows pay zero
+ * subscriptions, while a waking row flips from "Waking" to "Connecting" the
+ * instant the computer reports `running` (matching the header popover's "Awake").
+ * Returns the matched element reference directly so unrelated store updates do
+ * not trigger a re-render.
+ */
+export function useCloudLaneComputerWhen(
+  laneId: string | null | undefined,
+  active: boolean,
+): AdeCloudLaneComputer | null {
+  const subscribe = active && laneId ? subscribeAdeCloudLaneComputers : NOOP_SUBSCRIBE;
+  const getSnapshot = useCallback(
+    (): AdeCloudLaneComputer | null => (
+      active && laneId ? state.computers.find((entry) => entry.laneId === laneId) ?? null : null
+    ),
+    [active, laneId],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
 /**
  * The ADE Cloud computer of one lane, or null for a lane that isn't on ADE
  * Cloud (or no lane). The chat header's cloud button and the chat's wake line
  * read the same answer, so one shows exactly when the other stands down.
  */
 export function useCloudLaneComputer(laneId: string | null | undefined): AdeCloudLaneComputer | null {
-  const { computers } = useAdeCloudLaneComputers();
-  return laneId ? computers.find((entry) => entry.laneId === laneId) ?? null : null;
+  return useCloudLaneComputerWhen(laneId, true);
 }
 
 /** A chat's ADE Cloud lane, and its computer's ADE Cloud id once known. */

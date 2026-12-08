@@ -176,7 +176,7 @@ import { fixedFrameOf, fixedRect, fixedViewport } from "../../lib/webZoom";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { useProjectTabStripOverflow } from "./useProjectTabStripOverflow";
 import { AdeWordmark } from "../ui/AdeWordmark";
-import { isAdeCloudComputer, machineLabelForMachine, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
+import { isAdeCloudComputer, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { connectedPersonRemoteCount } from "../../state/laneMachineRouting";
 import { ADE_CLOUD_MACHINE_ID, isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import { BRAND } from "../../../shared/brand";
@@ -796,12 +796,17 @@ export function TopBar({
       // A machine that froze says so when it is reached again; once per freeze.
       for (const connection of snapshot.connections) {
         if (!connection.hostStorageWait && !connection.hostStall) continue;
-        const machineName = machineLabelForMachine({ hostname: connection.target.hostname, name: connection.target.name?.trim() || connection.target.hostname });
+        const machineIdentity = {
+          machineKey: connection.target.pairedMachine?.machineKey ?? connection.target.id,
+          targetId: connection.target.id,
+          hostname: connection.target.hostname,
+          machineName: connection.target.name?.trim() || connection.target.hostname,
+        };
         if (connection.hostStorageWait) {
-          announceHostStorageWait({ wait: connection.hostStorageWait, machineKey: connection.target.id, machineName });
+          announceHostStorageWait({ wait: connection.hostStorageWait, ...machineIdentity });
         }
         if (connection.hostStall) {
-          announceHostStall({ stall: connection.hostStall, machineKey: connection.target.id, machineName });
+          announceHostStall({ stall: connection.hostStall, ...machineIdentity });
         }
       }
     },

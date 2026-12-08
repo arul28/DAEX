@@ -20,6 +20,7 @@ import {
   uninstallSystemdService,
 } from "./installSystemd";
 import { renderDetachedSupervisorScript } from "./detachedSupervisor";
+import { isEntrypointSupervisedMachine } from "./entrypointSupervisor";
 
 const tempDirs: string[] = [];
 
@@ -404,5 +405,54 @@ describe("systemd service install", () => {
       ["--user", "enable", "--now", unitName],
       ["--user", "restart", unitName],
     ]);
+  });
+
+  it("detects a live cloud entrypoint supervisor only for its own ADE_HOME and ignores stray processes", () => {
+    const root = makeTempHome("ade-entrypoint-super-");
+    const homeDir = path.join(root, "home");
+    const supervisedHome = path.join(homeDir, ".daex");
+    const isolatedHome = path.join(root, "isolated-home");
+    const entrypointPath = path.join(root, "ade-entrypoint.sh");
+    const procRoot = path.join(root, "proc");
+    fs.mkdirSync(supervisedHome, { recursive: true });
+    fs.writeFileSync(entrypointPath, "#!/bin/sh\nexport ADE_BRAIN_SUPERVISOR=entrypoint\n", "utf8");
+    const writeProc = (pid: number, argv: string[], env: string[]) => {
+      const dir = path.join(procRoot, String(pid));
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "cmdline"), `${argv.join("\0")}\0`, "utf8");
+      fs.writeFileSync(path.join(dir, "environ"), `${env.join("\0")}\0`, "utf8");
+    };
+    // Stray tail and --root-setup processes must NOT count as a live supervisor loop.
+    writeProc(401, ["tail", "-f", "/usr/local/bin/ade-entrypoint.sh"], [`HOME=${homeDir}`]);
+    writeProc(402, ["/bin/sh", "/usr/local/bin/ade-entrypoint.sh", "--root-setup"], [`HOME=${homeDir}`]);
+    expect(isEntrypointSupervisedMachine({
+      env: {},
+      platform: "linux",
+      homeDir,
+      procRoot,
+      entrypointPath,
+      socketPath: path.join(supervisedHome, "sock", "ade.sock"),
+    })).toBe(false);
+
+    // Real supervisor loop sleeping between restarts protects its own ADE_HOME even without caller env.
+    writeProc(403, ["/bin/sh", "/usr/local/bin/ade-entrypoint.sh"], [`HOME=${homeDir}`, `ADE_HOME=${supervisedHome}`]);
+    expect(isEntrypointSupervisedMachine({
+      env: {},
+      platform: "linux",
+      homeDir,
+      procRoot,
+      entrypointPath,
+      socketPath: path.join(supervisedHome, "sock", "ade.sock"),
+    })).toBe(true);
+
+    // Isolated ADE_HOME still spawns normally even when caller inherits ADE_BRAIN_SUPERVISOR=entrypoint.
+    expect(isEntrypointSupervisedMachine({
+      env: { ADE_BRAIN_SUPERVISOR: "entrypoint", ADE_HOME: isolatedHome },
+      platform: "linux",
+      homeDir,
+      procRoot,
+      entrypointPath,
+      socketPath: path.join(isolatedHome, "sock", "ade.sock"),
+    })).toBe(false);
   });
 });
