@@ -4424,6 +4424,7 @@ func syncProviderNeutralRecoveryAction(_ legacyAction: String) -> String? {
   case "steer": return "nudge"
   case "interrupt_retry_same_thread": return "retry_same_runtime"
   case "restart_resume_thread": return "restart_resume"
+  case "resume_turn": return "resume_turn"
   default: return nil
   }
 }
@@ -18897,6 +18898,8 @@ final class SyncService: ObservableObject {
       "steer",
       "interrupt_retry_same_thread",
       "restart_resume_thread",
+      // Resume an interrupted turn (`turn_resumable`); `chat.recoverTurn` only.
+      "resume_turn",
     ])
     guard supportedActions.contains(action) else {
       throw NSError(
@@ -18943,6 +18946,14 @@ final class SyncService: ObservableObject {
         action: action,
         turnId: result.turnId,
         status: result.status
+      )
+    }
+    // A host with only the legacy Codex call has no Resume.
+    guard action != "resume_turn" else {
+      throw NSError(
+        domain: "ADE",
+        code: 17,
+        userInfo: [NSLocalizedDescriptionKey: "Resume is not available on this machine version. Update \(Brand.name) on the machine and reconnect."]
       )
     }
     return try await sendDecodableChatCommand(

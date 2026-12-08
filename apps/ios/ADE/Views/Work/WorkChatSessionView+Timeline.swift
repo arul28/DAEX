@@ -732,7 +732,7 @@ extension WorkChatSessionView {
         }
       )
     } else if card.kind == "codexRecovery" {
-      WorkCodexRecoveryCardView(
+      WorkTurnHealthCardView(
         card: card,
         sessionId: card.recoverySessionId ?? session.id,
         enabled: isLive,

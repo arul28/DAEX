@@ -46,7 +46,7 @@ type AgentCardBody =
   | { kind: "answer" }     // fields = request.questions (unchanged)
   | { kind: "link"; url: string; host: string; openable: boolean; retriesOnAccept: boolean }
   | { kind: "plan"; handoffSupported: boolean }
-  | { kind: "turn_health" }; // reserved
+  | { kind: "turn_health" }; // drawn from turn_health / turn_resumable events
 ```
 
 - **Why `providerMetadata`:** `readPendingInputRequest` drops unknown top-level
@@ -248,10 +248,52 @@ tools pane when the chat is on Work, otherwise in the system browser.
 
 ## Turn health
 
-One contract: the `turn_health` event with `supportedActions` from
-`wait | nudge | retry_same_runtime | restart_resume | resume_turn`. The legacy
-`codex_turn_stalled` is derived in one place. Cursor's Resume, Restart / Keep
-waiting and "Still waiting on you" use the same frame and receipt.
+One card body, `turn_health`, on the same frame as every other card
+(`TurnHealthCard.tsx`, the iPhone's `WorkTurnHealthCardView`). It draws three
+things:
+
+- **The quiet card** (`turn_health`): Restart / Keep waiting for every
+  provider, plus Codex's Send nudge and Retry same server. The quiet watch
+  (`chatQuietTurn.ts`) posts it.
+- **"Still waiting on you"** (`turn_health`, `reason: "waiting_on_input"`,
+  no actions): points at the open card; it goes when that card closes.
+- **Resume** (`turn_resumable`, ADE-350): a local Cursor turn that stopped,
+  failed or lost its worker after Cursor started its run. Not offered after an
+  auth or usage-limit failure.
+
+Rules:
+
+- **`supportedActions` is the only source of the buttons**, from
+  `wait | nudge | retry_same_runtime | restart_resume | resume_turn`.
+  `quietCardActions(provider)` decides the quiet card's list in one place.
+- **`turn_resumable { turnId, reason, supportedActions, at }`** is a new event
+  older clients ignore (a `turn_health` would draw a broken quiet card on
+  iPhones in the field). The chat service announces it on every save
+  (`announceResumableTurnIfChanged`): offered while the chat keeps a resumable
+  record and no turn runs, withdrawn (empty `supportedActions`) when a later
+  turn starts or the record goes. A newer offer replaces an older one; the
+  offer is persisted, so a reload neither repeats it nor misses one a crash
+  left unsaid.
+- **The action** is `chat.recoverTurn { sessionId, turnId, action }`. Every
+  provider emits `turn_recovery` `recovering` before doing any work, then
+  `recovered` or `failed`; Keep waiting emits `recovered` at once. The card
+  shows the in-progress label on the click (`runTurnRecoveryClick` in
+  `closingPendingInputs.ts`, which survives scrolling and remounts), follows
+  the `turn_recovery` events, shows a failure on the card, and becomes its
+  own receipt once the action went through. A resumed turn's `status:
+  started` carries `resumedFromTurnId`; the answer says `continued` or
+  `re_asked`.
+- **The legacy `codex_turn_stalled`** is built in one place on the host
+  (`legacyCodexStallFor`) and still sent beside a Codex quiet card for
+  iPhones that draw only it. Current clients ignore it.
+- **Codex's dead watch:** when Codex reports `waitingOnApproval` /
+  `waitingOnUserInput` but no card is open, the watch re-arms once; still no
+  card a threshold later, and the quiet card goes up (`reason:
+  "waiting_on_approval" | "waiting_on_input"`, with Restart).
+- **Scoped chats** (personal chats, scouts) act on the card through their
+  scope's `recoverTurn`; a lane-share guest's adapter refuses with its
+  reason, which the card shows.
+- The quiet card folds with its turn; a Resume card stays visible after it.
 
 ## Edge cases
 
@@ -313,3 +355,21 @@ waiting and "Still waiting on you" use the same frame and receipt.
 | `waking` | Waking `<machine>`… |
 | `endedOnRestart` | This request ended when DAEX restarted |
 | `stillWaitingOnYou` | Still waiting on you |
+| `healthRestart` | Restart `<agent>` |
+| `healthKeepWaiting` | Keep waiting |
+| `healthNudge` | Send nudge |
+| `healthNudging` | Nudging… |
+| `healthRetry` | Retry same server |
+| `healthRetrying` | Retrying… |
+| `healthResume` | Resume |
+| `healthResuming` | Resuming… |
+| `healthSlowHeadline` | `<agent>` is slow to answer |
+| `healthQuietHeadline` | `<agent>` has gone quiet |
+| `healthWaitingApprovalHeadline` | `<agent>` is waiting for approval |
+| `healthWaitingInputHeadline` | `<agent>` is waiting for your input |
+| `healthWaitingOnYouDetail` | Answer the open card to let the agent go on. |
+| `healthTurnEnded` | This turn ended. |
+| `resumeStoppedHeadline` | `<agent>` stopped mid-turn |
+| `resumeFailedHeadline` | `<agent>`'s turn failed |
+| `resumeWorkerExitHeadline` | `<agent>` quit mid-turn |
+| `resumeDetail` | Resume picks the turn up from its last saved step. |

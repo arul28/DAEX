@@ -1886,8 +1886,11 @@ crash: the SDK only needs the old process to be gone.
   resume starts cancels it without the fallback.
 - Progress is `turn_recovery` with `action: "resume_turn"`; the answer's
   `resume` is `continued` (with the new turn id) or `re_asked` (with the
-  refusal). No event yet tells clients a turn can be resumed; the card comes
-  with the shared card frame.
+  refusal).
+- Clients learn a turn can be resumed from `turn_resumable` (offered once the
+  turn is over; withdrawn with empty `supportedActions` when a later turn
+  starts or the record goes), and draw Resume on the shared turn-health card.
+  See [agent-cards.md](agent-cards.md#turn-health).
 
 ### Cursor thread recycling and the first-event watchdog
 
@@ -1931,7 +1934,9 @@ steered (amber, with actions), Sent after turn, Steer failed, Couldn't send.
 - **Turn health:** stalls use provider-neutral `turn_health` and
   `chat.recoverTurn` (`wait`, `nudge`, `retry_same_runtime`, `restart_resume`;
   `resume_turn` continues an interrupted Cursor turn, see above);
-  progress is recorded as `turn_recovery`.
+  progress is recorded as `turn_recovery`, `recovering` first for every
+  provider. One card draws all of it; see
+  [agent-cards.md](agent-cards.md#turn-health).
 - **The shared quiet watchdog** (`chatQuietWatchdog.ts`) covers every provider:
   2 min to first event, 10 min mid-turn (Cursor first event 90 s). Explainable
   silences (pending approval, open tool) are watched again; anything else posts

@@ -11927,7 +11927,7 @@ final class ADETests: XCTestCase {
     let cards = buildWorkEventCards(from: transcript)
     XCTAssertEqual(cards.count, 1)
     XCTAssertEqual(cards[0].kind, "codexRecoveryReceipt")
-    XCTAssertEqual(cards[0].title, "Claude connection recovered")
+    XCTAssertEqual(cards[0].title, "Restarted Claude")
     XCTAssertEqual(cards[0].body, "Provider-neutral recovery receipt")
     XCTAssertEqual(cards[0].recoveryReceipt?.action, "restart_resume")
     XCTAssertEqual(cards[0].recoveryReceipt?.provider, "claude")

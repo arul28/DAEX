@@ -1258,6 +1258,9 @@ struct WorkCodexStallContext: Hashable {
   var provider: String? = nil
   var recoveryCount: Int = 0
   var providerNeutral: Bool = false
+  /// Set on a Resume offer (`turn_resumable`): why the turn stopped
+  /// (`stopped`, `failed`, `worker_exit`). Nil on a quiet card.
+  var resumableReason: String? = nil
 }
 
 struct WorkUserMessageResolution: Equatable {
@@ -1275,6 +1278,8 @@ struct WorkCodexRecoveryReceipt: Hashable {
   var provider: String? = nil
   var recoveryCount: Int = 0
   var providerNeutral: Bool = false
+  /// The host's words for this step (why it failed), when a card shows it.
+  var message: String? = nil
 }
 
 struct WorkCommandCardModel: Identifiable, Hashable {
@@ -2357,7 +2362,9 @@ struct WorkEventCardModel: Identifiable, Hashable {
   let recoveryTurnId: String?
   let recoverySessionId: String?
   let recoveryContext: WorkCodexStallContext?
-  let recoveryReceipt: WorkCodexRecoveryReceipt?
+  /// On a turn-health card: the progress of the action taken on it
+  /// (`recovering`, `failed`), so the card shows it in place.
+  var recoveryReceipt: WorkCodexRecoveryReceipt?
   /// Aggregated, low-noise diagnostics disclosed from "Turn details" instead
   /// of rendering each routine moderation or optional integration event.
   let diagnosticModerationChecks: Int
