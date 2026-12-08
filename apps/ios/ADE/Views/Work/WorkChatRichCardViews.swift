@@ -2041,21 +2041,20 @@ struct WorkTurnHealthCardView: View {
         HStack(spacing: 10) {
           identity
           Spacer(minLength: 12)
-          buttons
+          buttons(fill: false)
         }
+        // Too narrow for one row: the buttons share the width under the text.
         VStack(alignment: .leading, spacing: 10) {
           identity
-          HStack(spacing: 8) {
-            Spacer(minLength: 0)
-            buttons
-          }
+          buttons(fill: true)
+            .padding(.leading, 28)
         }
       }
       if (moreOpen || moreActions.contains(busyAction ?? "")) && !moreActions.isEmpty {
         HStack(spacing: 8) {
-          Spacer(minLength: 0)
-          ForEach(moreActions, id: \.self) { actionButton($0) }
+          ForEach(moreActions, id: \.self) { actionButton($0, fill: true) }
         }
+        .padding(.leading, 28)
       }
       if let failureText {
         Text(failureText)
@@ -2105,7 +2104,7 @@ struct WorkTurnHealthCardView: View {
     }
   }
 
-  private var buttons: some View {
+  private func buttons(fill: Bool) -> some View {
     HStack(spacing: 8) {
       if !moreActions.isEmpty {
         Button {
@@ -2121,7 +2120,7 @@ struct WorkTurnHealthCardView: View {
         .disabled(!canRecover || busyAction != nil)
         .accessibilityLabel("More actions")
       }
-      ForEach(rowActions, id: \.self) { actionButton($0) }
+      ForEach(rowActions, id: \.self) { actionButton($0, fill: fill) }
     }
   }
 
@@ -2135,7 +2134,7 @@ struct WorkTurnHealthCardView: View {
     }
   }
 
-  private func actionButton(_ action: String) -> some View {
+  private func actionButton(_ action: String, fill: Bool = false) -> some View {
     let primary = action == "resume_turn" || action == "restart_resume_thread"
     let busy = busyAction == action
     let text = labels(for: action)
@@ -2152,7 +2151,7 @@ struct WorkTurnHealthCardView: View {
       }
       .foregroundStyle(primary ? primaryFill.label : ADEColor.textPrimary)
       .padding(.horizontal, 13)
-      .frame(minHeight: 34)
+      .frame(maxWidth: fill ? .infinity : nil, minHeight: 34)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
