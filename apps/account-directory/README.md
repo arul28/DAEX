@@ -639,10 +639,12 @@ account bearer. The plan rules, hours, disk and cleanups are in
 address from Clerk (`CLERK_SECRET_KEY`); owner alerts go to
 `CLOUD_ALERT_EMAIL`. A skipped email logs `cloud.email_skipped` (warn) with
 `no_resend_key`, `no_clerk_key`, `no_recipient` or `no_alert_address`. No
-email log line has the subject or a lane name. No email of this Worker goes to
-an address at `example.com`, `example.net` or `example.org` (`isExampleAddress`):
-those are test and smoke accounts, and Resend refuses them with a 422
-(`cloud.email_skipped`, reason `example_address`, at info). When Resend refuses
+email log line has the subject or a lane name. Cloud notices, the new-device
+email, the welcome email and lifecycle emails never go to an address at
+`example.com`, `example.net` or `example.org` (`isExampleAddress`): those are
+test and smoke accounts, and Resend refuses them with a 422
+(`cloud.email_skipped`, reason `example_address`, at info). A lane share invite
+still tries the address the giver typed, and fails on Resend's refusal. When Resend refuses
 a send, the line (`cloud.email_refused`, `lane_share.email_refused`,
 `welcome_email.refused`, `lifecycle_email.refused`,
 `cloud.new_device_email_refused`) carries Resend's error name and message
