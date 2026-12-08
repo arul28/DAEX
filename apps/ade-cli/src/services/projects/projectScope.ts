@@ -659,7 +659,7 @@ export class ProjectScopeRegistry {
       const priorDisposal = prior ? (prior.upgrade ?? prior.done) : undefined;
       if (priorDisposal) await priorDisposal.catch(() => undefined);
       if (options.touch ?? true) {
-        this.projectRegistry.touch(projectId);
+        await this.projectRegistry.touchAsync(projectId);
       }
       const syncRuntime = this.buildSyncRuntimeOptions(
         projectId,
@@ -695,7 +695,7 @@ export class ProjectScopeRegistry {
       });
       openClock.enter("identity");
       try {
-        this.projectRegistry.recordDatabaseIdentity(projectId);
+        await this.projectRegistry.recordDatabaseIdentityAsync(projectId);
       } catch (error) {
         await runtime.dispose("close");
         throw error;

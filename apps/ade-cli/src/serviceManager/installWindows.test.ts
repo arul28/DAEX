@@ -42,6 +42,7 @@ import {
   resolveWindowsStartTaskName,
   resolveWindowsTaskName,
   resolveWindowsTaskUser,
+  resolveWindowsUserSidAsync,
   uninstallWindowsService,
   windowsPowerShellCommand,
   windowsRegCommand,
@@ -348,6 +349,21 @@ describe("Windows background service helpers", () => {
     expect(resolveWindowsTaskUser({ USERDOMAIN: "WORKGROUP", USERNAME: "arul" })).toBe(desktop);
     expect(resolveWindowsTaskUser({ USERDOMAIN: "ADEBOX", USERNAME: "ADEBOX\\arul" })).toBe(desktop);
     if (process.platform !== "win32") expect(desktop).toBe("arul");
+  });
+
+  it("resolves the Windows user SID asynchronously with bounded timeout and rejects malformed output", async () => {
+    const valid = await resolveWindowsUserSidAsync(
+      async (_cmd, _args, opts) => {
+        expect(opts.windowsHide).toBe(true);
+        expect(opts.timeout).toBeGreaterThan(0);
+        return { status: 0, stdout: "S-1-5-21-3623811015-3361044348-30300820-1013\r\n" };
+      },
+      "win32",
+    );
+    expect(valid).toBe("S-1-5-21-3623811015-3361044348-30300820-1013");
+    expect(await resolveWindowsUserSidAsync(async () => ({ status: 0, stdout: "not-a-sid" }), "win32")).toBeNull();
+    expect(await resolveWindowsUserSidAsync(async () => ({ status: 1, stdout: "S-1-5-21-1" }), "win32")).toBeNull();
+    expect(await resolveWindowsUserSidAsync(async () => ({ status: 0, stdout: "S-1-5-21-1" }), "darwin")).toBeNull();
   });
 
   it.each([

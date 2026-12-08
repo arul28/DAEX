@@ -96,10 +96,7 @@ enum WebhookPresentation {
 
 
   static func relative(_ iso: String) -> String {
-    let formatter = ISO8601DateFormatter()
-    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    guard let date = formatter.date(from: iso) ?? ISO8601DateFormatter().date(from: iso) else { return iso }
-    return RelativeDateTimeFormatter().localizedString(for: date, relativeTo: Date())
+    relativeTimestamp(iso)
   }
 }
 

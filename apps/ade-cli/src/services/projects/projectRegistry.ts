@@ -393,6 +393,8 @@ export class ProjectRegistry {
   private readonly legacyRecentProjectRoots: Set<string>;
   /** `raw` is the file's text, normalized again without another read while `identity` holds. */
   private readCache: { identity: string; at: number; raw: string | null; file: ProjectRegistryFile } | null = null;
+  /** Memoized per-project database `(dev, ino)` so repeated touches avoid sync reads/writes (`ADE-BRAIN-B2`). */
+  private readonly databaseIdentityCache = new Map<ProjectId, ProjectDatabaseIdentity>();
   /** Projects whose folder `list()` must not read (refused as too slow to open). */
   private folderReadSkip: (projectId: ProjectId, rootPath: string) => boolean = () => false;
 
@@ -669,6 +671,23 @@ export class ProjectRegistry {
   }
 
   /**
+   * Async counterpart to {@link touch} for the brain event loop: records the
+   * database identity off the main loop so slow cloud volumes never stall the
+   * brain on `statSync`/`writeFileSync` (`ADE-BRAIN-B2`).
+   */
+  async touchAsync(projectId: ProjectId): Promise<ProjectRecord> {
+    const next = this.mutate("touch", { projectId }, (file) => {
+      const index = file.projects.findIndex((record) => record.projectId === projectId);
+      if (index < 0) throw new Error(`Unknown projectId: ${projectId}`);
+      const touched: ProjectRecord = { ...file.projects[index]!, lastOpenedAt: Date.now() };
+      file.projects[index] = touched;
+      return { file, result: touched };
+    });
+    await this.recordDatabaseIfPresentAsync(projectId, next.rootPath);
+    return withCanonicalOrigin(next);
+  }
+
+  /**
    * The identity (device and inode) of the database this machine opened for
    * the project; its presence means the project had data here. One file per
    * project beside the registry, not a field in projects.json: an older ADE
@@ -692,18 +711,62 @@ export class ProjectRegistry {
       return;
     }
     const identity: ProjectDatabaseIdentity = { dev: stat.dev.toString(), ino: stat.ino.toString() };
-    const known = this.readDatabaseIdentity(projectId);
-    if (known?.dev === identity.dev && known.ino === identity.ino) return;
+    const known = this.databaseIdentityCache.get(projectId) ?? this.readDatabaseIdentity(projectId);
+    if (known?.dev === identity.dev && known.ino === identity.ino) {
+      this.databaseIdentityCache.set(projectId, identity);
+      return;
+    }
     const identityPath = this.databaseIdentityPath(projectId);
     fs.mkdirSync(path.dirname(identityPath), { recursive: true });
     fs.writeFileSync(identityPath, JSON.stringify(identity));
+    this.databaseIdentityCache.set(projectId, identity);
+  }
+
+  /** Async counterpart to {@link recordDatabaseIfPresent} off the event loop (`ADE-BRAIN-B2`). */
+  private async recordDatabaseIfPresentAsync(projectId: ProjectId, rootPath: string): Promise<void> {
+    let stat: fs.BigIntStats;
+    try {
+      stat = await fs.promises.stat(path.join(resolveProjectAdeDir(rootPath), "ade.db"), { bigint: true });
+    } catch {
+      return;
+    }
+    const identity: ProjectDatabaseIdentity = { dev: stat.dev.toString(), ino: stat.ino.toString() };
+    const known = this.databaseIdentityCache.get(projectId) ?? await this.readDatabaseIdentityAsync(projectId);
+    if (known?.dev === identity.dev && known.ino === identity.ino) {
+      this.databaseIdentityCache.set(projectId, identity);
+      return;
+    }
+    const identityPath = this.databaseIdentityPath(projectId);
+    await fs.promises.mkdir(path.dirname(identityPath), { recursive: true });
+    await fs.promises.writeFile(identityPath, JSON.stringify(identity));
+    this.databaseIdentityCache.set(projectId, identity);
   }
 
   /** The device and inode of the database this machine last opened for the project. */
   readDatabaseIdentity(projectId: ProjectId): ProjectDatabaseIdentity | null {
     try {
       const parsed = JSON.parse(fs.readFileSync(this.databaseIdentityPath(projectId), "utf8")) as { dev?: unknown; ino?: unknown };
-      return typeof parsed.dev === "string" && typeof parsed.ino === "string" ? { dev: parsed.dev, ino: parsed.ino } : null;
+      if (typeof parsed.dev === "string" && typeof parsed.ino === "string") {
+        const identity = { dev: parsed.dev, ino: parsed.ino };
+        this.databaseIdentityCache.set(projectId, identity);
+        return identity;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async readDatabaseIdentityAsync(projectId: ProjectId): Promise<ProjectDatabaseIdentity | null> {
+    try {
+      const raw = await fs.promises.readFile(this.databaseIdentityPath(projectId), "utf8");
+      const parsed = JSON.parse(raw) as { dev?: unknown; ino?: unknown };
+      if (typeof parsed.dev === "string" && typeof parsed.ino === "string") {
+        const identity = { dev: parsed.dev, ino: parsed.ino };
+        this.databaseIdentityCache.set(projectId, identity);
+        return identity;
+      }
+      return null;
     } catch {
       return null;
     }
@@ -714,6 +777,7 @@ export class ProjectRegistry {
    * Only for an explicit "start fresh" or removing the project from ADE.
    */
   forgetDatabaseIdentity(projectId: ProjectId): void {
+    this.databaseIdentityCache.delete(projectId);
     fs.rmSync(this.databaseIdentityPath(projectId), { force: true });
   }
 
@@ -854,6 +918,12 @@ export class ProjectRegistry {
   recordDatabaseIdentity(projectId: ProjectId): void {
     const record = this.get(projectId);
     if (record) this.recordDatabaseIfPresent(projectId, record.rootPath);
+  }
+
+  /** Async counterpart to {@link recordDatabaseIdentity} off the brain event loop (`ADE-BRAIN-B2`). */
+  async recordDatabaseIdentityAsync(projectId: ProjectId): Promise<void> {
+    const record = this.get(projectId);
+    if (record) await this.recordDatabaseIfPresentAsync(projectId, record.rootPath);
   }
 
   /**

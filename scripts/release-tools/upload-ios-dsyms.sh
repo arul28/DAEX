@@ -24,10 +24,21 @@ POSTHOG_CLI_VERSION=0.19.0
 say() { echo "[ios-dsyms] $*" >&2; }
 # In GitHub Actions a warning also annotates the run.
 warn() { if [ "${GITHUB_ACTIONS:-}" = true ]; then echo "::warning::$*"; else say "WARNING: $*"; fi; }
-ade_secret() { command -v ade > /dev/null 2>&1 && ade secrets get "$1" --text 2> /dev/null || true; }
+ade_secret() {
+  if command -v daex > /dev/null 2>&1; then
+    daex secrets get "$1" --text 2> /dev/null || true
+  elif command -v ade > /dev/null 2>&1; then
+    ade secrets get "$1" --text 2> /dev/null || true
+  fi
+}
 
-if [ ! -d "$DSYMS" ]; then
-  warn "no dSYMs at $DSYMS; this build will not be symbolicated in Sentry or PostHog"
+if [ ! -d "$DSYMS" ] || ! find "$DSYMS" -maxdepth 2 -name '*.dSYM' -print -quit 2> /dev/null | grep -q .; then
+  warn "no .dSYM bundles at $DSYMS; this build will not be symbolicated in Sentry or PostHog"
+  exit 0
+fi
+
+if ! command -v npx > /dev/null 2>&1; then
+  warn "npx is not on PATH; skipping Sentry and PostHog dSYM upload (this build will not be symbolicated until uploaded)"
   exit 0
 fi
 

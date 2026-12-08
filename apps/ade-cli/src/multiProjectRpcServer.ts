@@ -5527,7 +5527,7 @@ export function createMultiProjectRpcRequestHandler(
           "projects.touch requires projectId.",
         );
       }
-      return publicProjectRecord(projectRegistry.touch(projectId));
+      return publicProjectRecord(await projectRegistry.touchAsync(projectId));
     }
 
     if (method === "projects.checkOpen") {

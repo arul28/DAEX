@@ -23,6 +23,7 @@ import {
   withCredentialFileLockAsync,
   withOptionalCredentialFileLock,
   writeFileAtomic,
+  writeFileAtomicAsync,
 } from "./credentialFileIo";
 import {
   clearQuarantineMarker,
@@ -983,21 +984,21 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
     const nextValue = value.trim();
     if (!nextValue.length) return this.delete(normalized);
     this.assertProjectFolderPresent();
-    await this.withLockAsync(() => {
+    await this.withLockAsync(async () => {
       const values = this.readAll({ forWrite: true });
       values[normalized] = nextValue;
-      this.writeAll(values);
+      await this.writeAllAsync(values);
     });
   }
 
   async delete(key: string): Promise<void> {
     const normalized = normalizeCredentialKey(key);
     if (this.storeFolderMissing()) return;
-    await this.withLockAsync(() => {
+    await this.withLockAsync(async () => {
       const values = this.readAll({ forWrite: true });
       if (!(normalized in values)) return;
       delete values[normalized];
-      this.writeAll(values);
+      await this.writeAllAsync(values);
     });
   }
 
@@ -1709,21 +1710,31 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
     }
   }
 
+  private async writeAllAsync(values: Record<string, string>): Promise<void> {
+    this.settledRead = null;
+    const machineKey = readOrCreateMachineKey(this.machineKeyPath);
+    try {
+      await writeFileAtomicAsync(
+        this.credentialsPath,
+        `${JSON.stringify(serializeStore(values, machineKey, "machine"), null, 2)}\n`,
+      );
+    } finally {
+      forgetCredentialFileTurnStat(this.credentialsPath);
+    }
+  }
+
   /**
    * Runs the rebind after the awaited read has returned.
    *
-   * `rebindToMachineKeyUnderLock` acquires the file lock with a synchronous
-   * spin, so calling it inline from the asynchronous path made the read block
-   * the event loop until the lock was free. Nobody is waiting on this work — the
-   * caller already has its plaintext values — so it goes off the awaited path
-   * and takes a short lock budget instead of the peer timeout.
+   * Runs off the awaited path with non-blocking lock/rename backoff so Windows
+   * lock or antivirus contention never stalls the brain event loop (`ADE-BRAIN-AB`).
    */
   private scheduleRebindToMachineKey(material: Buffer | null): void {
     if (this.pendingRebind) clearTimeout(this.pendingRebind);
     this.lastAsyncKeyMaterial = material;
     const timer = setTimeout(() => {
       this.pendingRebind = null;
-      this.rebindToMachineKeyUnderLock(material);
+      void this.rebindToMachineKeyUnderLockAsync(material);
     }, 0);
     timer.unref?.();
     this.pendingRebind = timer;
@@ -1775,8 +1786,32 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
     }
   }
 
+  private async rebindToMachineKeyUnderLockAsync(material: Buffer | null): Promise<void> {
+    try {
+      await this.withLockAsync(async () => {
+        const machineKey = readOrCreateMachineKey(this.machineKeyPath);
+        const { value: raw } = await readJsonObjectAsync(this.credentialsPath);
+        const attempt = decodeCredentialStore(
+          raw,
+          machineKey,
+          material,
+          this.peerMayHoldOsMaterial,
+        );
+        if (!attempt.ok || attempt.sealedBinding === "machine") return;
+        await this.writeAllAsync(attempt.values);
+      }, { timeoutMs: REBIND_LOCK_TIMEOUT_MS });
+    } catch {
+      // A peer holds the lock, or the rebind failed: the ciphertext still reads
+      // as it is, and the next read converges it.
+    }
+  }
+
   private withLock<T>(fn: () => T, options: { timeoutMs?: number } = {}): T {
     return withCredentialFileLock(this.lockPath, fn, options);
+  }
+
+  private withLockAsync<T>(fn: () => T | Promise<T>, options: { timeoutMs?: number } = {}): Promise<T> {
+    return withCredentialFileLockAsync(this.lockPath, fn, options);
   }
 
   private storeFolderMissing(): boolean {
@@ -1796,10 +1831,6 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
     ) as Error & { code?: string };
     error.code = "project_data_missing";
     throw error;
-  }
-
-  private withLockAsync<T>(fn: () => T | Promise<T>): Promise<T> {
-    return withCredentialFileLockAsync(this.lockPath, fn);
   }
 }
 
@@ -1872,20 +1903,20 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
     if (isFileBackedCredentialKey(normalized)) {
       throw fileBackedCredentialWriteError(normalized);
     }
-    await this.withLockAsync(() => {
+    await this.withLockAsync(async () => {
       const values = this.readAll({ safeLockHeld: true, forWrite: true });
       values[normalized] = nextValue;
-      this.writeAll(values);
+      await this.writeAllAsync(values);
     });
   }
 
   async delete(key: string): Promise<void> {
     const normalized = normalizeCredentialKey(key);
-    await this.withLockAsync(() => {
+    await this.withLockAsync(async () => {
       const values = this.readAll({ safeLockHeld: true, forWrite: true });
       if (!(normalized in values)) return;
       delete values[normalized];
-      this.writeAll(values);
+      await this.writeAllAsync(values);
     });
   }
 
@@ -2119,6 +2150,20 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
     );
     // The file now holds exactly `values`, readable with today's key. This
     // ends an "unreadable" state left by a store that was set aside.
+    this.recordRead(values, "available");
+  }
+
+  private async writeAllAsync(values: Record<string, string>): Promise<void> {
+    if (!this.safeStorage.isEncryptionAvailable()) {
+      throw new Error("Electron safeStorage is unavailable.");
+    }
+    await writeFileAtomicAsync(
+      this.credentialsPath,
+      Buffer.concat([
+        SAFE_STORAGE_FILE_MAGIC,
+        this.safeStorage.encryptString(JSON.stringify(values)),
+      ]),
+    );
     this.recordRead(values, "available");
   }
 

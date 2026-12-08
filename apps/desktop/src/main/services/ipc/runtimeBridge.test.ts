@@ -3786,6 +3786,15 @@ describe("registerIpc sync bridge", () => {
       expect(LOCAL_RUNTIME_SYNC_STATUS_OVERALL_TIMEOUT_MS).toBeLessThan(
         ipcInvokeTimeoutMs(channel),
       );
+      // Verify the five high-frequency channels that outlive the 30s default
+      // carry explicit headroom above their inner budgets.
+      expect(ipcInvokeTimeoutMs(IPC.cloudSavedChatsList)).toBeGreaterThan(30_000);
+      expect(ipcInvokeTimeoutMs(IPC.remoteRuntimeGetLocalPairingInfo)).toBeGreaterThan(30_000);
+      expect(ipcInvokeTimeoutMs(IPC.builtInBrowserSavedLogins)).toBeGreaterThan(30_000);
+      expect(ipcInvokeTimeoutMs(IPC.projectCreateLocal)).toBeGreaterThan(30_000);
+      expect(ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "getState" }, { machineId: "__local__" }])).toBeGreaterThan(30_000);
+      expect(ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "getState" }, { machineId: "m1", cloudInstanceId: "inst-1" }]))
+        .toBeGreaterThan(ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "getState" }, { machineId: "__local__" }]));
       if (project) {
         await expect(second).resolves.toBe(snapshot);
         expect(localRuntimeConnectionPool.syncStatusForRoot).toHaveBeenCalledTimes(1);

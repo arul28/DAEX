@@ -42,11 +42,30 @@ export function ensureMode600(filePath: string): void {
   }
 }
 
+async function ensureMode600Async(filePath: string): Promise<void> {
+  if (process.platform === "win32") return;
+  try {
+    await fs.promises.chmod(filePath, 0o600);
+  } catch {
+    // Best effort; some filesystems do not support chmod.
+  }
+}
+
 export function ensureDirMode700(dirPath: string): void {
   fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
   if (process.platform === "win32") return;
   try {
     fs.chmodSync(dirPath, 0o700);
+  } catch {
+    // Best effort; some filesystems do not support chmod.
+  }
+}
+
+async function ensureDirMode700Async(dirPath: string): Promise<void> {
+  await fs.promises.mkdir(dirPath, { recursive: true, mode: 0o700 });
+  if (process.platform === "win32") return;
+  try {
+    await fs.promises.chmod(dirPath, 0o700);
   } catch {
     // Best effort; some filesystems do not support chmod.
   }
@@ -81,6 +100,21 @@ function syncParentDirectory(dirPath: string): void {
   }
 }
 
+async function syncParentDirectoryAsync(dirPath: string): Promise<void> {
+  if (process.platform === "win32") return;
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    handle = await fs.promises.open(dirPath, "r");
+    await handle.sync();
+  } catch {
+    // Directory fsync is unavailable on some filesystems.
+  } finally {
+    if (handle !== null) {
+      await handle.close().catch(() => undefined);
+    }
+  }
+}
+
 export function writeFileAtomic(filePath: string, contents: string | Buffer): void {
   ensureDirMode700(path.dirname(filePath));
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
@@ -111,6 +145,47 @@ export function writeFileAtomic(filePath: string, contents: string | Buffer): vo
 }
 
 /**
+ * Async counterpart to {@link writeFileAtomic} so credential writes on the
+ * brain or desktop event loop never freeze during Windows antivirus/indexer
+ * rename contention (`ADE-BRAIN-AB`).
+ */
+export async function writeFileAtomicAsync(
+  filePath: string,
+  contents: string | Buffer,
+): Promise<void> {
+  await ensureDirMode700Async(path.dirname(filePath));
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const handle = await fs.promises.open(tmpPath, "w", 0o600);
+  try {
+    await handle.writeFile(contents);
+    try {
+      await handle.sync();
+    } catch {
+      // Some filesystems do not support fsync; the rename still stands.
+    }
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  try {
+    await handle.close();
+  } catch (error) {
+    await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  await ensureMode600Async(tmpPath);
+  try {
+    await renameRetryingOnWindowsAsync(tmpPath, filePath);
+  } catch (error) {
+    await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  await ensureMode600Async(filePath);
+  await syncParentDirectoryAsync(path.dirname(filePath));
+}
+
+/**
  * Waits between rename attempts on Windows, about 1.3 s in all. Antivirus
  * and the search indexer open a newly written file for a moment, and Windows
  * refuses a rename onto or from a file anyone has open (EPERM, EACCES, EBUSY).
@@ -127,6 +202,19 @@ function renameRetryingOnWindows(tmpPath: string, filePath: string): void {
     } catch (error) {
       if (!isLockContention(error) || isEexist(error) || attempt >= WINDOWS_RENAME_RETRY_WAITS_MS.length) throw error;
       sleepSync(WINDOWS_RENAME_RETRY_WAITS_MS[attempt]!);
+    }
+  }
+}
+
+async function renameRetryingOnWindowsAsync(tmpPath: string, filePath: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fs.promises.rename(tmpPath, filePath);
+      return;
+    } catch (error) {
+      if (!isLockContention(error) || isEexist(error) || attempt >= WINDOWS_RENAME_RETRY_WAITS_MS.length) throw error;
+      const waitMs = WINDOWS_RENAME_RETRY_WAITS_MS[attempt]!;
+      await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
     }
   }
 }
@@ -553,7 +641,7 @@ export async function withCredentialFileLockAsync<T>(
         await fs.promises.unlink(lockPath).catch(() => undefined);
         throw error;
       }
-      ensureMode600(lockPath);
+      await ensureMode600Async(lockPath);
     } catch (error: unknown) {
       if (!isLockContention(error)) throw error;
       removeStaleLock(lockPath);

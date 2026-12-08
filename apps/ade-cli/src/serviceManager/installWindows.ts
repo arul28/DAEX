@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { markBrainStoppedBy } from "../sentry/brainStartsFile";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -162,6 +162,90 @@ function resolvedServiceName(
 }
 
 let cachedWindowsUserSid: string | null | undefined;
+let inFlightWindowsUserSid: Promise<string | null> | null = null;
+
+const WINDOWS_SID_LOOKUP_TIMEOUT_MS = 5_000;
+const WINDOWS_SID_POWERSHELL_ARGS = [
+  "-NoProfile",
+  "-NonInteractive",
+  "-Command",
+  "[Console]::Out.Write([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)",
+] as const;
+
+function parseWindowsSidOutput(stdout: string | Buffer | null | undefined): string | null {
+  const value = typeof stdout === "string"
+    ? stdout.trim()
+    : Buffer.isBuffer(stdout)
+      ? stdout.toString("utf8").trim()
+      : "";
+  return /^S-\d-\d+(?:-\d+)*$/i.test(value) ? value : null;
+}
+
+export type WindowsSidExecAsync = (
+  command: string,
+  args: readonly string[],
+  options: { encoding: "utf8"; windowsHide: true; timeout: number },
+) => Promise<{ status: number | null; stdout: string }>;
+
+function defaultExecWindowsSidAsync(
+  command: string,
+  args: readonly string[],
+  options: { encoding: "utf8"; windowsHide: true; timeout: number },
+): Promise<{ status: number | null; stdout: string }> {
+  return new Promise((resolve) => {
+    execFile(command, [...args], options, (error, stdout) => {
+      if (error) {
+        const code = typeof (error as NodeJS.ErrnoException & { code?: unknown }).code === "number"
+          ? (error as unknown as { code: number }).code
+          : 1;
+        resolve({ status: code, stdout: typeof stdout === "string" ? stdout : "" });
+        return;
+      }
+      resolve({ status: 0, stdout: typeof stdout === "string" ? stdout : "" });
+    });
+  });
+}
+
+/**
+ * Resolves and memoizes the current user's Windows SID without blocking the
+ * event loop. Callers on the brain or desktop main loop should await this
+ * before synchronous helpers (`resolveWindowsTaskUser` / `resolveWindowsTaskName`)
+ * so those read the memoized SID instead of spawning PowerShell synchronously
+ * (ADE-BRAIN-9Q).
+ */
+export async function resolveWindowsUserSidAsync(
+  runAsync: WindowsSidExecAsync = defaultExecWindowsSidAsync,
+  platform: NodeJS.Platform = process.platform,
+): Promise<string | null> {
+  if (platform !== "win32") return null;
+  const useDefaultCache = runAsync === defaultExecWindowsSidAsync && platform === process.platform;
+  if (useDefaultCache && cachedWindowsUserSid !== undefined) return cachedWindowsUserSid;
+  if (useDefaultCache && inFlightWindowsUserSid) return await inFlightWindowsUserSid;
+
+  const lookup = (async (): Promise<string | null> => {
+    let sid: string | null = null;
+    try {
+      const result = await runAsync(
+        windowsPowerShellCommand(),
+        WINDOWS_SID_POWERSHELL_ARGS,
+        { encoding: "utf8", windowsHide: true, timeout: WINDOWS_SID_LOOKUP_TIMEOUT_MS },
+      );
+      if (result.status === 0) sid = parseWindowsSidOutput(result.stdout);
+    } catch {
+      sid = null;
+    }
+    if (useDefaultCache) cachedWindowsUserSid = sid;
+    return sid;
+  })();
+
+  if (!useDefaultCache) return await lookup;
+  inFlightWindowsUserSid = lookup;
+  try {
+    return await lookup;
+  } finally {
+    if (inFlightWindowsUserSid === lookup) inFlightWindowsUserSid = null;
+  }
+}
 
 /**
  * The current user's Windows SID, or `null` when it cannot be read.
@@ -178,35 +262,33 @@ let cachedWindowsUserSid: string | null | undefined;
  *
  * Memoized for the process: one account's SID cannot change, and install,
  * status and uninstall all call into this helper during a single CLI run.
+ * Async callers warm the cache via {@link resolveWindowsUserSidAsync} first so
+ * this never blocks the brain or desktop event loop.
  */
 export function resolveWindowsUserSid(run: ServiceManagerSpawnSync = spawnSync): string | null {
   if (process.platform !== "win32") return null;
-  if (cachedWindowsUserSid !== undefined) return cachedWindowsUserSid;
+  const useDefaultCache = run === spawnSync;
+  if (useDefaultCache && cachedWindowsUserSid !== undefined) return cachedWindowsUserSid;
   let sid: string | null = null;
   try {
     const result = run(
       windowsPowerShellCommand(),
-      [
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        "[Console]::Out.Write([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)",
-      ],
-      { encoding: "utf8", windowsHide: true },
+      [...WINDOWS_SID_POWERSHELL_ARGS],
+      { encoding: "utf8", windowsHide: true, timeout: WINDOWS_SID_LOOKUP_TIMEOUT_MS },
     );
-    const value = typeof result.stdout === "string"
-      ? result.stdout.trim()
-      : Buffer.isBuffer(result.stdout)
-        ? result.stdout.toString("utf8").trim()
-        : "";
-    if (result.status === 0 && /^S-\d-\d+(?:-\d+)*$/i.test(value)) sid = value;
+    if (result.status === 0) sid = parseWindowsSidOutput(result.stdout);
   } catch {
     // A host that will not hand over the trusted powershell, or a spawn that
     // failed outright, is a fallback case, not a failure of the install.
     sid = null;
   }
-  cachedWindowsUserSid = sid;
+  if (useDefaultCache) cachedWindowsUserSid = sid;
   return sid;
+}
+
+export async function resolveWindowsTaskUserAsync(env: NodeJS.ProcessEnv = process.env): Promise<string> {
+  await resolveWindowsUserSidAsync();
+  return resolveWindowsTaskUser(env);
 }
 
 export function resolveWindowsTaskUser(env: NodeJS.ProcessEnv = process.env): string {
@@ -1580,7 +1662,7 @@ async function installWindowsServiceImpl(
   const serviceName = resolvedServiceName(deps, serviceCommand);
   let userName: string;
   try {
-    userName = deps.userName ?? resolveWindowsTaskUser(env);
+    userName = deps.userName ?? await resolveWindowsTaskUserAsync(env);
   } catch (error) {
     return {
       ok: false,
@@ -2134,6 +2216,7 @@ async function decideWindowsUninstall(
 export async function checkWindowsServiceRemovable(
   deps: WindowsServiceManagerDeps = {},
 ): Promise<{ ok: true } | { ok: false; message: string }> {
+  if (!deps.userName) await resolveWindowsUserSidAsync();
   const targets = resolveWindowsUninstallTargets(deps);
   if (!targets.ok) return { ok: false, message: targets.message };
   const decision = await decideWindowsUninstall(targets);
@@ -2143,6 +2226,7 @@ export async function checkWindowsServiceRemovable(
 async function uninstallWindowsServiceImpl(
   deps: WindowsServiceManagerDeps = {},
 ): Promise<ServiceManagerResult> {
+  if (!deps.userName) await resolveWindowsUserSidAsync();
   const targets = resolveWindowsUninstallTargets(deps);
   if (!targets.ok) {
     return {
@@ -2286,6 +2370,24 @@ export function getWindowsServiceStatus(
       path: null,
     });
   }
+}
+
+export async function getWindowsServiceStatusAsync(
+  deps: Pick<
+    WindowsServiceManagerDeps,
+    | "command"
+    | "env"
+    | "launcherPath"
+    | "pidPath"
+    | "readinessProbe"
+    | "readPidRecord"
+    | "serviceName"
+    | "spawnSync"
+    | "userName"
+  > = {},
+): Promise<ServiceManagerStatusResult> {
+  if (!deps.userName) await resolveWindowsUserSidAsync();
+  return getWindowsServiceStatus(deps);
 }
 
 function getWindowsServiceStatusImpl(

@@ -420,10 +420,17 @@ function readProjectFromDisk(projectRoot: string, logger?: Pick<Logger, "warn"> 
   const now = Date.now();
   const cached = diskProjectCache.get(dbPath);
   if (cached && cached.signature === signature && now - cached.at < DISK_PROJECT_CACHE_MAX_AGE_MS) return cached.data;
-  diskProjectCache.delete(dbPath);
   const data = readProjectFromDiskUncached(dbPath, projectRoot, logger);
-  if (data) diskProjectCache.set(dbPath, { signature, at: now, data });
-  return data ?? emptyDiskProject();
+  if (data) {
+    diskProjectCache.set(dbPath, { signature, at: now, data });
+    return data;
+  }
+  // Transient read failure (e.g. SQLITE_BUSY under write load): keep serving
+  // the last good snapshot rather than dropping the project to empty rows and
+  // forcing another cache miss immediately.
+  if (cached) return cached.data;
+  diskProjectCache.delete(dbPath);
+  return emptyDiskProject();
 }
 
 /** How {@link readProjectRows} reads: a read-only file connection, or a booted scope's own database. */
@@ -440,6 +447,46 @@ type CachedLiveDbSchema = {
   terminalSessionSelectSql: string | null;
 };
 const liveDbSchemaCache = new WeakMap<RosterLiveDb, CachedLiveDbSchema>();
+
+/**
+ * Cached table presence + projection SQL per on-disk project DB path, keyed by
+ * SQLite's `PRAGMA schema_version` (which increments on every DDL change).
+ * Avoids repeating 3x `sqlite_master` scans + `pragma table_info` on every
+ * disk cache miss in the 1 Hz roster loop (ADE-BRAIN-A0 / ADE-BRAIN-9R).
+ */
+const DISK_DB_SCHEMA_CACHE_MAX_ENTRIES = 256;
+const diskDbSchemaCache = new Map<string, { schemaVersion: number; schema: CachedLiveDbSchema }>();
+
+/** Cap how long a read-only roster probe may block the brain loop on SQLITE_BUSY. */
+const ROSTER_DISK_READ_BUSY_TIMEOUT_MS = 250;
+
+function readDbSchema(source: Pick<ProjectRowSource, "all">): CachedLiveDbSchema {
+  const present = new Set(
+    source
+      .all<{ name?: string }>(
+        "select name from sqlite_master where type = 'table' and name in ('lanes', 'terminal_sessions', 'pull_requests')",
+      )
+      .map((row) => row.name),
+  );
+  const hasLanes = present.has("lanes");
+  const hasTerminalSessions = present.has("terminal_sessions");
+  const hasPullRequests = present.has("pull_requests");
+  const terminalSessionSelectSql = hasTerminalSessions
+    ? buildTerminalSessionSelectSql(
+        new Set(source.all<{ name?: string }>("pragma table_info(terminal_sessions)").map((row) => row.name)),
+      )
+    : null;
+  return { hasLanes, hasTerminalSessions, hasPullRequests, terminalSessionSelectSql };
+}
+
+function rememberDiskDbSchema(dbPath: string, schemaVersion: number, schema: CachedLiveDbSchema): void {
+  diskDbSchemaCache.delete(dbPath);
+  diskDbSchemaCache.set(dbPath, { schemaVersion, schema });
+  if (diskDbSchemaCache.size > DISK_DB_SCHEMA_CACHE_MAX_ENTRIES) {
+    const oldest = diskDbSchemaCache.keys().next().value;
+    if (oldest !== undefined) diskDbSchemaCache.delete(oldest);
+  }
+}
 
 function buildTerminalSessionSelectSql(sessionColumns: ReadonlySet<string | undefined>): string {
   const col = (name: string) => (sessionColumns.has(name) ? name : `null as ${name}`);
@@ -532,20 +579,8 @@ function readProjectFromLiveDb(db: RosterLiveDb, logger?: Pick<Logger, "warn"> |
     };
     let schema = liveDbSchemaCache.get(db);
     if (!schema) {
-      const present = new Set(
-        db.all("select name from sqlite_master where type = 'table' and name in ('lanes', 'terminal_sessions', 'pull_requests')")
-          .map((row) => (row as { name?: string }).name),
-      );
-      const hasLanes = present.has("lanes");
-      const hasTerminalSessions = present.has("terminal_sessions");
-      const hasPullRequests = present.has("pull_requests");
-      const terminalSessionSelectSql = hasTerminalSessions
-        ? buildTerminalSessionSelectSql(
-            new Set(source.all<{ name?: string }>("pragma table_info(terminal_sessions)").map((row) => row.name)),
-          )
-        : null;
-      schema = { hasLanes, hasTerminalSessions, hasPullRequests, terminalSessionSelectSql };
-      if (hasLanes && hasTerminalSessions && hasPullRequests) {
+      schema = readDbSchema(source);
+      if (schema.hasLanes && schema.hasTerminalSessions && schema.hasPullRequests) {
         liveDbSchemaCache.set(db, schema);
       }
     }
@@ -565,17 +600,28 @@ function readProjectFromDiskUncached(
   projectRoot: string,
   logger?: Pick<Logger, "warn"> | null,
 ): DiskProjectData | null {
-  const empty = emptyDiskProject();
   let db: DatabaseSyncType | null = null;
   try {
     db = openReadOnlyDatabase(dbPath);
-    db.exec("PRAGMA busy_timeout = 2000");
+    db.exec(`PRAGMA busy_timeout = ${ROSTER_DISK_READ_BUSY_TIMEOUT_MS}`);
     const activeDb = db;
-    return readProjectRows({
+    const source: ProjectRowSource = {
       hasTable: (table) => hasTable(activeDb, table),
       all: <T>(sql: string) => activeDb.prepare(sql).all() as T[],
-    });
+    };
+    const versionRow = activeDb.prepare("pragma schema_version").get() as { schema_version?: unknown } | undefined;
+    const schemaVersion = typeof versionRow?.schema_version === "number" ? versionRow.schema_version : null;
+    const cachedEntry = schemaVersion !== null ? diskDbSchemaCache.get(dbPath) : undefined;
+    let schema: CachedLiveDbSchema;
+    if (cachedEntry && cachedEntry.schemaVersion === schemaVersion) {
+      schema = cachedEntry.schema;
+    } else {
+      schema = readDbSchema(source);
+      if (schemaVersion !== null) rememberDiskDbSchema(dbPath, schemaVersion, schema);
+    }
+    return readProjectRows(source, schema);
   } catch (error) {
+    diskDbSchemaCache.delete(dbPath);
     logger?.warn?.("sync_host.roster_project_read_failed", {
       projectRoot,
       error: error instanceof Error ? error.message : String(error),
@@ -1370,12 +1416,17 @@ export async function buildRosterSnapshot(args: BuildRosterSnapshotArgs): Promis
   );
   // Prune cache entries for projects no longer in the roster (or expired)
   // without evicting entries that belong to the current roster scan.
-  if (diskProjectCache.size > records.length) {
+  if (diskProjectCache.size > records.length || diskDbSchemaCache.size > records.length) {
     const activeDbPaths = new Set(records.map((record) => resolveAdeLayout(record.rootPath).dbPath));
     const pruneNow = Date.now();
     for (const [dbPath, entry] of diskProjectCache) {
       if (!activeDbPaths.has(dbPath) || pruneNow - entry.at >= DISK_PROJECT_CACHE_MAX_AGE_MS) {
         diskProjectCache.delete(dbPath);
+      }
+    }
+    for (const dbPath of diskDbSchemaCache.keys()) {
+      if (!activeDbPaths.has(dbPath)) {
+        diskDbSchemaCache.delete(dbPath);
       }
     }
   }
