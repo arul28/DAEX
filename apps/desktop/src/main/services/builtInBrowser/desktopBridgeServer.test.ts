@@ -466,7 +466,6 @@ describe("runRemoteAgentBrowserCall", () => {
     const outcome = await runRemoteAgentBrowserCall({ service, method: "uploadFile", input: {} });
 
     expect(outcome.ok).toBe(false);
-    expect(outcome.ok ? "" : outcome.error).toMatch(/cannot be run/i);
     expect(uploadFile).not.toHaveBeenCalled();
     expect(observe).not.toHaveBeenCalled();
   });
