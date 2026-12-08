@@ -105,7 +105,7 @@ export type ResendRefusal = { resendError: string | null; resendMessage: string 
 export async function readResendRefusal(response: Response): Promise<ResendRefusal> {
   const body = await response.json().catch(() => null) as { name?: unknown; message?: unknown } | null;
   const clean = (value: unknown, max: number): string | null =>
-    typeof value === "string" && value.trim() ? value.trim().replace(/[^\s<>"'`@]+@[^\s<>"'`@]+/g, "<address>").slice(0, max) : null;
+    typeof value === "string" && value.trim() ? value.trim().slice(0, 1_000).replace(/[^\s<>"'`@]+@[^\s<>"'`@]+/g, "<address>").slice(0, max) : null;
   return { resendError: clean(body?.name, 48), resendMessage: clean(body?.message, 300) };
 }
 
