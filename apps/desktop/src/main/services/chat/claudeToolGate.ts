@@ -385,14 +385,15 @@ export function claudeToolNeedsHostAsk(
  * Whether one of the user's Claude `permissions.allow` rules covers every call
  * of this tool: the bare name, or `Name(*)`. A hook's "ask" outranks the
  * user's allow rules in the CLI, so DAEX checks them itself before asking. A
- * rule scoped to some inputs (`Agent(Explore)`) does not count: the card still
- * shows, which is the safe side.
+ * rule scoped to some inputs (`Agent(Explore)`), or with an empty specifier
+ * (`CronCreate()`), does not count: the card still shows, which is the safe
+ * side.
  */
 export function claudeAllowRulesCoverTool(rules: readonly unknown[], toolName: string): boolean {
   const wanted = normalizeToolNameForApproval(toolName);
   return rules.some((rule) => {
     if (typeof rule !== "string") return false;
-    const match = /^\s*([^()\s]+)\s*(?:\(\s*\*?\s*\))?\s*$/.exec(rule);
+    const match = /^\s*([^()\s]+)\s*(?:\(\s*\*\s*\))?\s*$/.exec(rule);
     return match !== null && normalizeToolNameForApproval(match[1]!) === wanted;
   });
 }

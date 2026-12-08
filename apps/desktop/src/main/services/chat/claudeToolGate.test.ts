@@ -223,6 +223,7 @@ describe("claude allow rules", () => {
     expect(claudeAllowRulesCoverTool(["PushNotification"], "PushNotification")).toBe(true);
     expect(claudeAllowRulesCoverTool(["CronCreate(*)"], "CronCreate")).toBe(true);
     expect(claudeAllowRulesCoverTool(["Agent(Explore)"], "Agent")).toBe(false);
+    expect(claudeAllowRulesCoverTool(["CronCreate()"], "CronCreate")).toBe(false);
     expect(claudeAllowRulesCoverTool(["Push", "PushNotificationX", 42], "PushNotification")).toBe(false);
   });
 

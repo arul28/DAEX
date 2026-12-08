@@ -56043,23 +56043,30 @@ export function createAgentChatService(args: {
           // the CLI runs most built-ins without consulting `canUseTool`. An
           // "ask" here routes them there, where the card is shown. The user's
           // own allow rules are checked first, because a hook's "ask" outranks
-          // them in the CLI (`claudeToolNeedsHostAsk`).
-          PreToolUse: [{ hooks: [async (input: HookInput) => {
+          // them in the CLI (`claudeToolNeedsHostAsk`). It fails closed: an
+          // error inside asks, and `block` refuses the call if the hook itself
+          // fails, so a crash never runs a tool without a card.
+          PreToolUse: [{ onFailure: "block" as const, hooks: [async (input: HookInput) => {
             if (input.hook_event_name !== "PreToolUse") return { continue: true };
-            const mode = typeof input.permission_mode === "string" && input.permission_mode
-              ? input.permission_mode
-              : managed.session.claudePermissionMode ?? "default";
-            if (!claudeToolNeedsHostAsk(input.tool_name, mode)) return { continue: true };
-            if (claudeAllowRulesCoverTool(await readClaudeAllowRules(claudeSettingsLocation()), input.tool_name)) {
-              return { continue: true };
-            }
-            return {
+            const ask = {
               hookSpecificOutput: {
                 hookEventName: "PreToolUse" as const,
                 permissionDecision: "ask" as const,
-                permissionDecisionReason: `${input.tool_name} is not on the list of tools that run without asking.`,
+                permissionDecisionReason: `${String(input.tool_name)} is not on the list of tools that run without asking.`,
               },
             };
+            try {
+              const mode = typeof input.permission_mode === "string" && input.permission_mode
+                ? input.permission_mode
+                : managed.session.claudePermissionMode ?? "default";
+              if (!claudeToolNeedsHostAsk(input.tool_name, mode)) return { continue: true };
+              if (claudeAllowRulesCoverTool(await readClaudeAllowRules(claudeSettingsLocation()), input.tool_name)) {
+                return { continue: true };
+              }
+              return ask;
+            } catch {
+              return ask;
+            }
           }] }],
         }),
     PostCompact: [{ hooks: [async (input: HookInput) => {
