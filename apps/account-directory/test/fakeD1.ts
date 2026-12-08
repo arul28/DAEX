@@ -43,6 +43,7 @@ export type StoredDeviceAuthorization = {
   oauth_state_hash: string | null;
   access_token: string | null;
   refresh_token: string | null;
+  clerk_session_id: string | null;
   token_type: string | null;
   expires_in: number | null;
   error_message: string | null;
@@ -518,10 +519,17 @@ export class FakeD1Database {
       } as T;
     }
     if (normalized.includes("from revoked_machines")) {
-      const [userId, machineKey] = values;
-      return (this.revocations.find((row) =>
+      const [userId, machineKey, staleFrom] = values;
+      const matched = this.revocations.find((row) =>
         row.user_id === userId && row.machine_key === machineKey
-      ) ?? null) as T | null;
+      ) ?? null;
+      if (normalized.includes("as stale")) {
+        const stale = staleFrom != null && this.revocations.some((row) =>
+          row.user_id === userId && row.revoked_at >= Number(staleFrom)
+        ) ? 1 : 0;
+        return { revoked_at: matched?.revoked_at ?? null, stale } as T;
+      }
+      return matched as T | null;
     }
     if (normalized.includes("count(*) as total") && normalized.includes("from machines")) {
       const [machineKey, userId] = values;
@@ -901,6 +909,7 @@ export class FakeD1Database {
         oauth_state_hash: null,
         access_token: null,
         refresh_token: null,
+        clerk_session_id: null,
         token_type: null,
         expires_in: null,
         error_message: null,
@@ -943,6 +952,7 @@ export class FakeD1Database {
           row.oauth_state_hash = null;
           row.access_token = null;
           row.refresh_token = null;
+          row.clerk_session_id = null;
           changes += 1;
         }
         return changes;
@@ -971,10 +981,13 @@ export class FakeD1Database {
         return 1;
       }
       if (normalized.includes("set status = 'approved'")) {
+        const hasSession = normalized.includes("clerk_session_id = ?");
+        const deviceCodeIdx = hasSession ? 6 : 5;
+        const expiresAtIdx = hasSession ? 7 : 6;
         const row = this.deviceRows.find((entry) =>
-          entry.device_code === values[5]
+          entry.device_code === values[deviceCodeIdx]
           && entry.status === "pending"
-          && entry.expires_at > Number(values[6])
+          && entry.expires_at > Number(values[expiresAtIdx])
         );
         if (!row) return 0;
         row.status = "approved";
@@ -983,6 +996,7 @@ export class FakeD1Database {
         row.token_type = String(values[2]);
         row.expires_in = Number(values[3]);
         row.approved_at = Number(values[4]);
+        row.clerk_session_id = hasSession ? (values[5] == null ? null : String(values[5])) : null;
         row.code_verifier = null;
         row.oauth_state_hash = null;
         return 1;
@@ -998,6 +1012,7 @@ export class FakeD1Database {
         row.consumed_at = Number(values[0]);
         row.access_token = null;
         row.refresh_token = null;
+        row.clerk_session_id = null;
         return 1;
       }
       if (normalized.includes("set status = 'error'")) {
@@ -1021,6 +1036,7 @@ export class FakeD1Database {
         row.oauth_state_hash = null;
         row.access_token = null;
         row.refresh_token = null;
+        row.clerk_session_id = null;
         return 1;
       }
       if (normalized.includes("set last_polled_at = ?, poll_interval_seconds = ?")) {

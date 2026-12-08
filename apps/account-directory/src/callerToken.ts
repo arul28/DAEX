@@ -177,6 +177,30 @@ export async function verifyCallerToken(token: string, env: CallerTokenEnv): Pro
   return payload.sub as string;
 }
 
+/**
+ * Verifies an OIDC `id_token` issued alongside an OAuth `access_token` during
+ * device sign-in and returns its Clerk session id (`sid`), or `null` when
+ * either token fails verification, their subjects disagree, or `sid` is absent.
+ */
+export async function verifyCallerIdTokenSessionId(
+  args: { idToken: string; accessToken: string },
+  env: CallerTokenEnv,
+): Promise<string | null> {
+  try {
+    const [accessPayload, idPayload] = await Promise.all([
+      verifyCallerTokenPayload(args.accessToken, env),
+      verifyCallerTokenPayload(args.idToken, env),
+    ]);
+    if (idPayload.sub !== accessPayload.sub) return null;
+    const sid = (idPayload as { sid?: unknown }).sid;
+    if (typeof sid !== "string") return null;
+    const trimmed = sid.trim();
+    return trimmed && trimmed.length <= 256 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
 function callerTokenFailureReason(error: unknown): CallerTokenFailureReason {
   if (error instanceof CallerTokenValidationError) return error.reason;
   if (error instanceof errors.JWTExpired) return "token expired";

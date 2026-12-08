@@ -63,16 +63,22 @@ export async function mintToken(args: {
   authTime?: number;
   /** Clerk's factor-verification-age claim: [firstFactorMinutes, secondFactorMinutes]. */
   fva?: unknown;
+  /** Clerk session id (`sess_...`), as carried in OIDC id_tokens. */
+  sid?: string;
+  /** Explicit `iat` claim (epoch seconds). */
+  iat?: number;
 } = {}): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
+  const issuedAt = args.iat ?? now;
   let token = new SignJWT({
     ...(args.azp === undefined ? {} : { azp: args.azp }),
     ...(args.authTime === undefined ? {} : { auth_time: args.authTime }),
     ...(args.fva === undefined ? {} : { fva: args.fva }),
+    ...(args.sid === undefined ? {} : { sid: args.sid }),
   })
     .setProtectedHeader({ alg: "RS256", kid: "test-key" })
     .setIssuer(args.issuer ?? ISSUER)
-    .setIssuedAt(now)
+    .setIssuedAt(issuedAt)
     .setExpirationTime(args.expired ? now - 60 : now + 600);
   if (args.sub !== null) token = token.setSubject(args.sub ?? "user_1");
   if (args.audience !== undefined) token = token.setAudience(args.audience);

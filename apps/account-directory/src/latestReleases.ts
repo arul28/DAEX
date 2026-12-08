@@ -3,6 +3,7 @@ import { createLatestByTrackReader } from "../../desktop/src/shared/latestByTrac
 import { authenticate, type CallerTokenEnv } from "./callerToken";
 import { fail, json } from "./cloud/http";
 import { LATEST_RELEASES_PATH, type LatestReleasesResponse } from "./latestReleasesContract";
+import { refuseSignedOutMachine } from "./machineGrants";
 import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "./trustedOrigin";
 
 /**
@@ -20,7 +21,7 @@ import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "./trustedO
  * the last value that track had.
  */
 
-export type LatestReleasesEnv = CallerTokenEnv & WebClientOriginEnv;
+export type LatestReleasesEnv = CallerTokenEnv & WebClientOriginEnv & { DB?: D1Database };
 
 const READ_INTERVAL_MS = 10 * 60_000;
 const FETCH_TIMEOUT_MS = 8_000;
@@ -74,6 +75,14 @@ export async function handleLatestReleasesRequest(request: Request, env: LatestR
 
   const caller = await authenticate(request, env);
   if (!caller.ok) return fail("unauthorized", "Sign in to DAEX to read releases.", 401);
+  const signedOut = env.DB ? await refuseSignedOutMachine(request, caller.userId, { DB: env.DB }) : null;
+  if (signedOut) {
+    if (!corsOrigin) return signedOut;
+    const headers = new Headers(signedOut.headers);
+    headers.set("access-control-allow-origin", corsOrigin);
+    headers.set("vary", "Origin");
+    return new Response(signedOut.body, { status: signedOut.status, headers });
+  }
 
   const latest: LatestReleasesResponse = await reader.refresh();
   const response = json(latest);

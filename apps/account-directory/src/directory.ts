@@ -3,7 +3,7 @@ import {
   type DeviceAuthorizationRequestOptions,
 } from "./deviceAuthorization";
 import { handleDeviceAppApprovalRequest, type DeviceAppApprovalOptions } from "./deviceAppApproval";
-import { authenticate, type CallerTokenEnv } from "./callerToken";
+import { authenticate, verifyCallerIdTokenSessionId, type CallerTokenEnv } from "./callerToken";
 import {
   callActivityRelay,
   signOutRelayMachine,
@@ -2214,11 +2214,12 @@ async function handleRequestCore(
       ...args,
       nowMs: (options.now ?? Date.now)(),
     })),
-    // The new grant is kept so a later Remove can end it (`machineGrants.ts`).
+    // The new grant is kept so a later Remove or session cleanup can end it (`machineGrants.ts`).
     escrowGrant: options.escrowGrant ?? ((args) => escrowDeviceGrant(env, {
       ...args,
       nowMs: (options.now ?? Date.now)(),
     })),
+    extractSessionId: options.extractSessionId ?? ((args) => verifyCallerIdTokenSessionId(args, env)),
   });
   if (deviceResponse) return deviceResponse;
 

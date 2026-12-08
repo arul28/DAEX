@@ -7,6 +7,7 @@
 // `deviceAuthorization.ts`; this route only starts one from an app.
 
 import type { CallerAuthenticationResult } from "./callerToken";
+import { refuseSignedOutMachine } from "./machineGrants";
 import {
   DEVICE_RATE_LIMIT_WINDOW_MS,
   admitApprovalAttempt,
@@ -106,6 +107,8 @@ export async function handleDeviceAppApprovalRequest(
       ? json({ error: "unavailable" }, { status: 503 })
       : json({ error: "unauthorized" }, { status: 401 });
   }
+  const signedOut = await refuseSignedOutMachine(request, caller.userId, env, { tokenIssuedAtMs: caller.tokenIssuedAtMs });
+  if (signedOut) return signedOut;
   const resolved = resolveDeviceRequestOptions(options);
   return request.method === "GET"
     ? readAppApproval(request, env, resolved)

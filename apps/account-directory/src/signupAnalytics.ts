@@ -31,10 +31,11 @@
  * while; a `user.deleted` still deletes the account's ADE Cloud data with no token.
  */
 
-import type { RelayAccountPurgeEnv } from "./activityRelay";
+import { signOutRelayMachine, type RelayAccountPurgeEnv } from "./activityRelay";
 import { alertSignupBurst, recordSignupIp, signupClientIp } from "./cloud/abuseSignals";
 import { eraseAccountData, recordAccountErasure } from "./accountErasure";
 import type { GithubAppEnv } from "./githubApp/grants";
+import { revokeSessionGrants, type MachineGrantEnv } from "./machineGrants";
 import { reportCloudFailure } from "./cloud/store";
 import { hasInternalFlag } from "./cloud/email";
 import { accountDistinctId, uuidFromSeed } from "./sinkUtils";
@@ -43,7 +44,7 @@ import { handleClerkEmailCreated } from "./newDeviceEmail";
 import { scheduleWelcomeEmail } from "./welcomeEmail";
 
 /** `RelayAccountPurgeEnv`: a `user.deleted` also removes the account's vault and settings on the push relay. */
-export type SignupAnalyticsEnv = RelayAccountPurgeEnv & Partial<Omit<GithubAppEnv, "DB">> & {
+export type SignupAnalyticsEnv = RelayAccountPurgeEnv & Partial<Omit<GithubAppEnv, "DB">> & Partial<Omit<MachineGrantEnv, "DB">> & {
   CLERK_WEBHOOK_SIGNING_SECRET?: string;
   POSTHOG_PROJECT_TOKEN?: string;
   POSTHOG_HOST?: string;
@@ -114,6 +115,8 @@ export function accountDeletedEventUuid(userId: string): Promise<string> {
 
 type ClerkUserData = {
   id?: unknown;
+  user_id?: unknown;
+  revoked_session_id?: unknown;
   created_at?: unknown;
   deleted?: unknown;
   external_accounts?: Array<{ provider?: unknown }>;
@@ -230,6 +233,47 @@ export async function handleSignupAnalyticsRequest(
   if (payload.type === "email.created") {
     const eventAt = typeof payload.timestamp === "number" && Number.isFinite(payload.timestamp) ? payload.timestamp : Date.now();
     return handleClerkEmailCreated(env, (payload.data ?? {}) as Parameters<typeof handleClerkEmailCreated>[1], eventAt);
+  }
+  if (payload.type === "session.revoked" || payload.type === "session.removed") {
+    const sessionUserId = typeof payload.data?.user_id === "string" ? payload.data.user_id.trim() : "";
+    const rawSessionId = typeof payload.data?.revoked_session_id === "string" && payload.data.revoked_session_id.trim()
+      ? payload.data.revoked_session_id.trim()
+      : typeof payload.data?.id === "string"
+        ? payload.data.id.trim()
+        : "";
+    if (!sessionUserId || sessionUserId.length > 512 || !rawSessionId || rawSessionId.length > 512) {
+      return json(400, { error: "bad_session" });
+    }
+    if (!env.DB) return json(200, { ignored: true });
+    try {
+      const result = await revokeSessionGrants({
+        DB: env.DB,
+        CLERK_JWKS_URL: env.CLERK_JWKS_URL ?? "",
+        CLERK_ISSUER: env.CLERK_ISSUER ?? "",
+        CLERK_OAUTH_CLIENT_ID: env.CLERK_OAUTH_CLIENT_ID ?? "",
+        MACHINE_GRANT_SEAL_KEY: env.MACHINE_GRANT_SEAL_KEY,
+        CLERK_SECRET_KEY: env.CLERK_SECRET_KEY,
+        CLERK_OAUTH_APPLICATION_ID: env.CLERK_OAUTH_APPLICATION_ID,
+      }, { userId: sessionUserId, sessionId: rawSessionId, nowMs: Date.now() });
+      for (const machineKey of result.signedOutMachineKeys) {
+        const relay = await signOutRelayMachine(env, sessionUserId, machineKey);
+        if (!relay.ok) {
+          reportCloudFailure("directory.session_revoke_relay_failed", { userId: sessionUserId, message: relay.reason }, "directory");
+        }
+      }
+      return json(200, {
+        sessionRevoked: true,
+        grantsRevoked: result.revoked,
+        grantsPending: result.pending,
+        machinesSignedOut: result.signedOutMachineKeys.length,
+      });
+    } catch (error) {
+      reportCloudFailure("directory.session_revoke_failed", {
+        userId: sessionUserId,
+        message: error instanceof Error ? error.message : "unknown",
+      }, "directory");
+      return json(502, { error: "session_revoke_failed" });
+    }
   }
   if (payload.type !== "user.created" && payload.type !== "user.deleted") return json(200, { ignored: true });
   const userId = typeof payload.data?.id === "string" ? payload.data.id.trim() : "";

@@ -200,12 +200,14 @@ export async function handleComposioRequest(request: Request, env: ComposioEnv):
   }
 
   let userId: string;
+  let tokenIssuedAtMs: number | null;
   try {
     const verified = await authenticate(request, env);
     if (!verified.ok) {
       return withCors(fail("unauthorized", "Sign in to DAEX first.", 401), corsOrigin);
     }
     userId = verified.userId;
+    tokenIssuedAtMs = verified.tokenIssuedAtMs;
   } catch (error) {
     if (isAuthenticationUnavailableError(error)) {
       return withCors(fail("auth_unavailable", "Account verification is unavailable right now.", 503), corsOrigin);
@@ -213,7 +215,7 @@ export async function handleComposioRequest(request: Request, env: ComposioEnv):
     return withCors(fail("unauthorized", "Sign in to DAEX first.", 401), corsOrigin);
   }
 
-  const signedOut = await refuseSignedOutMachine(request, userId, env);
+  const signedOut = await refuseSignedOutMachine(request, userId, env, { tokenIssuedAtMs });
   if (signedOut) return withCors(signedOut, corsOrigin);
 
   try {

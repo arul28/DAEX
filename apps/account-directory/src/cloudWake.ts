@@ -3,6 +3,7 @@ import { CLOUD_INSTANCE_ID, CLOUD_MAC_WAKE_LEAD_MS, CLOUD_WAKE_LEAD_MS } from ".
 import { RETRIED_WAKE_OUTCOMES, type EventWakeOutcome } from "./cloud/eventWakes";
 import { AWAKE_COMPUTER_CAP, isMacRow } from "./cloud/plans";
 import { AWAKE_CAP_COUNT_SQL, PENDING_TIMEOUT_MS, logCloud, reportCloudFailure } from "./cloud/store";
+import { refuseSignedOutMachine } from "./machineGrants";
 import { readBoundedJson } from "./sinkUtils";
 
 /**
@@ -62,6 +63,8 @@ export async function handleCloudWakeRequest(
   if (request.method !== "PUT" && request.method !== "DELETE") return json({ error: "method_not_allowed" }, 405);
   const caller = await authenticate(request, env);
   if (!caller.ok) return json({ error: "unauthorized" }, 401);
+  const signedOut = await refuseSignedOutMachine(request, caller.userId, env);
+  if (signedOut) return signedOut;
   // The route reads the body once so the ownership check and this handler
   // share it; a cloned request would tee the stream and can wait on cancel.
   const body = parsedBody !== undefined ? parsedBody : await readBoundedJson(request, 4096);

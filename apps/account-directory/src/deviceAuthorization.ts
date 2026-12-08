@@ -60,18 +60,29 @@ export type DeviceAuthorizationRequestOptions = {
   }) => Promise<string | null>;
   /**
    * Called at most once per device authorization, right after the one-time
-   * consume was won, for a sign-in started by a machine (a machine key was
-   * bound) whose token exchange returned a refresh token: the server keeps
-   * that grant so a later "Remove from account" can end it
-   * (`machineGrants.ts`). Injected for the same reason as `mintPairingGrant`.
-   * True once the grant is stored. A failure never fails the sign-in; the
-   * answer says `grant_stored: false` so the machine uploads the grant itself.
+   * consume was won, when a token exchange returned a refresh token for a
+   * machine or a verified Clerk session: the server keeps that grant so a
+   * later sign-out or session cleanup can end it (`machineGrants.ts`).
+   * Injected for the same reason as `mintPairingGrant`. True once the grant is
+   * stored. A failure never fails the sign-in; the answer says
+   * `grant_stored: false` so a machine uploads the grant itself.
    */
   escrowGrant?: (args: {
     accessToken: string;
     refreshToken: string;
-    machineKey: string;
+    machineKey: string | null;
+    clerkSessionId?: string | null;
   }) => Promise<boolean>;
+  /**
+   * Verifies the OIDC `id_token` returned alongside `access_token` at
+   * `/device/callback` and returns the Clerk session id (`sid`) that approved
+   * the sign-in, or `null`. Injected so JWKS verification stays out of this
+   * module.
+   */
+  extractSessionId?: (args: {
+    idToken: string;
+    accessToken: string;
+  }) => Promise<string | null>;
 };
 
 export type DeviceAuthorizationRow = {
@@ -91,6 +102,7 @@ export type DeviceAuthorizationRow = {
   oauth_state_hash: string | null;
   access_token: string | null;
   refresh_token: string | null;
+  clerk_session_id: string | null;
   token_type: string | null;
   expires_in: number | null;
   error_message: string | null;
@@ -299,7 +311,7 @@ export async function cleanupExpiredDeviceAuthorizations(
   const expired = await env.DB.prepare(`
     update device_authorizations
        set status = 'expired', code_verifier = null, oauth_state_hash = null,
-           access_token = null, refresh_token = null
+           access_token = null, refresh_token = null, clerk_session_id = null
      where expires_at <= ? and status in ('pending', 'approved')
   `).bind(now).run();
   const deletedAuthorizations = await env.DB.prepare(`
@@ -602,7 +614,8 @@ export async function claimForClerkSignIn(
 async function handleDeviceCallback(
   request: Request,
   env: DeviceAuthorizationEnv,
-  options: Required<Pick<DeviceAuthorizationRequestOptions, "fetchImpl" | "now">>,
+  options: Required<Pick<DeviceAuthorizationRequestOptions, "fetchImpl" | "now">>
+    & Pick<DeviceAuthorizationRequestOptions, "extractSessionId">,
 ): Promise<Response> {
   if (request.method !== "GET") return new Response("method not allowed", { status: 405 });
   const url = new URL(request.url);
@@ -620,7 +633,7 @@ async function handleDeviceCallback(
     await env.DB.prepare(`
       update device_authorizations
          set status = 'expired', code_verifier = null, oauth_state_hash = null,
-             access_token = null, refresh_token = null
+             access_token = null, refresh_token = null, clerk_session_id = null
        where device_code = ?
     `)
       .bind(row.device_code)
@@ -695,10 +708,16 @@ async function handleDeviceCallback(
     return approvalMessage("Sign-in failed", "Return to DAEX and try again.", 502);
   }
 
+  const idToken = nonEmptyString(tokenBody.id_token);
+  const clerkSessionId = idToken && options.extractSessionId
+    ? await options.extractSessionId({ idToken, accessToken }).catch(() => null)
+    : null;
+
   const approved = await env.DB.prepare(`
     update device_authorizations
        set status = 'approved', access_token = ?, refresh_token = ?, token_type = ?,
-           expires_in = ?, approved_at = ?, code_verifier = null, oauth_state_hash = null
+           expires_in = ?, approved_at = ?, clerk_session_id = ?,
+           code_verifier = null, oauth_state_hash = null
      where device_code = ? and status = 'pending' and expires_at > ?
   `).bind(
     accessToken,
@@ -706,6 +725,7 @@ async function handleDeviceCallback(
     nonEmptyString(tokenBody.token_type) ?? "Bearer",
     expiresIn,
     now,
+    clerkSessionId,
     row.device_code,
     now,
   ).run();
@@ -738,7 +758,7 @@ async function handleDeviceToken(
     await env.DB.prepare(`
       update device_authorizations
          set status = 'expired', code_verifier = null, oauth_state_hash = null,
-             access_token = null, refresh_token = null
+             access_token = null, refresh_token = null, clerk_session_id = null
        where device_code = ? and status in ('pending', 'approved')
     `).bind(deviceCode).run();
     return json({ error: "expired" }, { status: 400 });
@@ -783,7 +803,7 @@ async function handleDeviceToken(
 
   const consumed = await env.DB.prepare(`
     update device_authorizations
-       set status = 'consumed', consumed_at = ?, access_token = null, refresh_token = null
+       set status = 'consumed', consumed_at = ?, access_token = null, refresh_token = null, clerk_session_id = null
      where device_code = ? and device_secret_hash = ? and status = 'approved'
   `).bind(now, deviceCode, suppliedSecretHash).run();
   if (changes(consumed) < 1) return json({ error: "invalid_grant" }, { status: 401 });
@@ -801,18 +821,19 @@ async function handleDeviceToken(
     : null;
   // Kept on the same terms: only once the consume is won, so a racing second
   // redemption stores nothing, and never at the cost of the sign-in.
-  const grantStored = row.machine_key && approvedToken.refresh_token && options.escrowGrant
+  const grantStored = (row.machine_key || row.clerk_session_id) && approvedToken.refresh_token && options.escrowGrant
     ? await options.escrowGrant({
       accessToken: approvedToken.access_token,
       refreshToken: approvedToken.refresh_token,
       machineKey: row.machine_key,
+      ...(row.clerk_session_id ? { clerkSessionId: row.clerk_session_id } : {}),
     }).catch(() => false)
     : false;
   return json({
     ...approvedToken,
     ...(pairingGrant ? { pairing_grant: pairingGrant } : {}),
     // The machine uploads the grant itself (`PUT .../grant`) unless this is true.
-    grant_stored: grantStored === true,
+    grant_stored: Boolean(row.machine_key) && grantStored === true,
   });
 }
 
@@ -829,6 +850,7 @@ export function resolveDeviceRequestOptions(options: DeviceAuthorizationRequestO
     randomBytes: options.randomBytes ?? defaultRandomBytes,
     mintPairingGrant: options.mintPairingGrant,
     escrowGrant: options.escrowGrant,
+    extractSessionId: options.extractSessionId,
   };
 }
 

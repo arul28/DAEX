@@ -13,6 +13,7 @@ import {
 } from "../cloud/contract";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson, tooManyRequests } from "../cloud/http";
 import { logCloud, takeRequest } from "../cloud/store";
+import { refuseSignedOutMachine } from "../machineGrants";
 import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "../trustedOrigin";
 
 /**
@@ -355,13 +356,18 @@ export async function handleAccountSpendRequest(request: Request, env: AccountSp
   if (request.method === "POST" && requestOrigin) return fail("origin_not_allowed", "Only a computer reports its turns.", 403);
   if (request.method !== "GET" && request.method !== "POST") return fail("not_found", "That route was not found on your DAEX account.", 404);
   const caller = await authenticate(request, env);
-  const response = !caller.ok
-    ? caller.reason === "authentication unavailable"
+  let response: Response;
+  if (!caller.ok) {
+    response = caller.reason === "authentication unavailable"
       ? fail("unavailable", "DAEX can't check your sign-in right now. Try again soon.", 503)
-      : fail("unauthorized", "Sign in to DAEX to see what your agents spent.", 401)
-    : request.method === "GET"
-      ? await handleTotals(new URL(request.url), env, caller.userId, now)
-      : await handleReport(request, env, caller.userId, now);
+      : fail("unauthorized", "Sign in to DAEX to see what your agents spent.", 401);
+  } else {
+    const signedOut = await refuseSignedOutMachine(request, caller.userId, env);
+    response = signedOut
+      ?? (request.method === "GET"
+        ? await handleTotals(new URL(request.url), env, caller.userId, now)
+        : await handleReport(request, env, caller.userId, now));
+  }
   if (!corsOrigin) return response;
   const headers = new Headers(response.headers);
   headers.set("access-control-allow-origin", corsOrigin);
