@@ -2494,7 +2494,8 @@ Update
 
     $ daex update                                   Update this machine
     $ daex update --version v1.2.140                Install that release (on the machine's own track)
-    $ daex update status | check                    This machine's last update, or whether the release is there
+    $ daex update status                            This machine's version and last update, and the open app's updater
+    $ daex update check                             Whether this machine's release is there (changes nothing)
 
   To update another machine, run `daex update` on it, or press Update &
   restart for it in the DAEX app or on the phone.
@@ -2503,36 +2504,14 @@ Update
   updates the runtime without the brain. Agents: update a machine only when the
   person asks, because the restart stops its running turns until they continue.
 
-  Desktop app updater (the app's own socket):
-
-  Agents read the app's update state and, only when the user asks, check,
-  install, or dismiss the post-install notice. quitAndInstall relaunches the
-  desktop app and only succeeds when status is "ready".
-
-    $ daex --socket update status --text            Read AutoUpdateSnapshot (status, version, progress, last failed install)
-    $ daex --socket update check --text             Trigger a background update check
-    $ daex --socket update install --text           Refresh latest, restore a vanished staged installer if needed, then quit and install when ready
-    $ daex --socket update dismiss --text           Clear the recently-installed banner
-    $ daex --socket update actions --text           List callable update actions
-
-  Snapshot status values: idle, checking, downloading, ready, installing, error.
-  "installing" appears between quitAndInstall and the desktop relaunch. That
-  window is deliberately long — the OS installer stages the new bundle in
-  process on macOS, so the app is only force-quit after a hard bound of several
-  minutes (about a minute on Windows/Linux, where staging is external). Do NOT
-  read a few slow minutes in "installing" as a hang, and do not kill the desktop
-  app to "unstick" it: that is exactly what makes an install fail to land.
-
-  If quitAndInstall fails before the native handoff, status returns to ready
-  with parked.reason and the pending-install record is cleared. If the staged
-  ZIP or NSIS installer is gone from the updater cache, install re-downloads it
-  before uninstalling the background service or handing off to the OS. If the
-  app quits but relaunches on the OLD version, the install did not land: the
-  next snapshot carries "lastInstallFailed": { targetVersion, attempt }, which
-  survives the restart.
-  Check that field before re-offering the same update — the first failure keeps
-  the downloaded archive so a retry is just another install, and only a second
-  failure discards the download and forces a fresh one.
+  On a machine with the DAEX app open, `daex update status` also shows the
+  app's updater: idle, checking, downloading (with progress), ready,
+  installing or error. "installing" lasts several minutes on macOS (about a
+  minute on Windows and Linux) while the installer stages the new app. Do not
+  read it as a hang, and do not kill the app to "unstick" it: that is what
+  makes an install fail to land. "last install failed" means the app came back
+  on the old version; `daex update` retries it, and a second failure
+  downloads the update again.
 
 ## daex actions --help
 DAEX actions

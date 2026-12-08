@@ -38,6 +38,7 @@ import {
 import {
   DESKTOP_APP_UPDATE_BRIDGE_PREFIX,
   DESKTOP_APP_UPDATE_INSTALL_METHOD,
+  DESKTOP_APP_UPDATE_STATUS_METHOD,
   DESKTOP_APP_UPDATE_SWITCH_TRACK_METHOD,
 } from "../../../../../ade-cli/src/services/runtime/desktopAppUpdateBridge";
 import type { RemoteUpdateInstaller } from "../updates/remoteUpdateInstall";
@@ -188,6 +189,7 @@ export function startBuiltInBrowserDesktopBridgeServer(args: {
   demoEngine?: DemoEngine | null;
   /**
    * This app's updater, served to the runtime daemon as `app_update.install`
+   * (and `app_update.status` for `daex update status`)
    * so "Update & restart" pressed on another machine installs this app's
    * update instead of a standalone runtime this app would then replace.
    * Resolved per call: the updater is built after the bridge starts.
@@ -448,6 +450,10 @@ export function startBuiltInBrowserDesktopBridgeServer(args: {
         const track = normalizeUpdateTrack(rawParams.track);
         if (!track) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "app_update.switchTrack requires track 'stable' or 'beta'.");
         return await installer.switchTrack({ track, requestedBy });
+      }
+      // Read-only, for `daex update status` on this machine.
+      if (installer && method === DESKTOP_APP_UPDATE_STATUS_METHOD) {
+        return installer.status();
       }
       throw new JsonRpcError(
         JsonRpcErrorCode.methodNotFound,

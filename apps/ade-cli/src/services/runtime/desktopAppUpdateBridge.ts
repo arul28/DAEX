@@ -31,6 +31,53 @@ export const DESKTOP_APP_UPDATE_INSTALL_METHOD = `${DESKTOP_APP_UPDATE_BRIDGE_PR
  * of that track's build, answered like `install`.
  */
 export const DESKTOP_APP_UPDATE_SWITCH_TRACK_METHOD = `${DESKTOP_APP_UPDATE_BRIDGE_PREFIX}switchTrack`;
+/** The app's updater snapshot (`AutoUpdateSnapshot`), read for `daex update status`. */
+export const DESKTOP_APP_UPDATE_STATUS_METHOD = `${DESKTOP_APP_UPDATE_BRIDGE_PREFIX}status`;
+
+/** A status read is a local hop; a machine with no app open answers at once. */
+const STATUS_CONNECT_TIMEOUT_MS = 1_500;
+const STATUS_REQUEST_TIMEOUT_MS = 5_000;
+
+/**
+ * What this machine's open app says about its updater. `none`: no app answers
+ * (an expected outcome, not an error). `unavailable`: an app answers but gives
+ * no snapshot (an older app, or a build with no updater of its own).
+ */
+export type DesktopAppUpdateStatusRead =
+  | { state: "none" }
+  | { state: "unavailable" }
+  | { state: "ok"; snapshot: Record<string, unknown> };
+
+/** This machine's open app's updater state: downloading, ready, the last install that did not land. */
+export async function readDesktopAppUpdateStatus(args: { socketPath: string }): Promise<DesktopAppUpdateStatusRead> {
+  let client: JsonRpcClient | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    try {
+      client = await Promise.race([
+        JsonRpcClient.connect(args.socketPath),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("timeout")), STATUS_CONNECT_TIMEOUT_MS);
+        }),
+      ]);
+    } catch {
+      return { state: "none" };
+    }
+    const raw = await client.request(DESKTOP_APP_UPDATE_STATUS_METHOD, {}, { timeoutMs: STATUS_REQUEST_TIMEOUT_MS });
+    return raw && typeof raw === "object" && !Array.isArray(raw)
+      ? { state: "ok", snapshot: raw as Record<string, unknown> }
+      : { state: "unavailable" };
+  } catch {
+    return { state: "unavailable" };
+  } finally {
+    if (timer) clearTimeout(timer);
+    try {
+      client?.close();
+    } catch {
+      // ignore close failures
+    }
+  }
+}
 
 export type DesktopAppTrackSwitchRequest = {
   track: UpdateTrack;

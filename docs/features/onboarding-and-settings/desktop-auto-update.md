@@ -2,8 +2,10 @@
 
 Packaged builds check for and download updates on their own; installing is
 manual unless the person turns on automatic installs. One `quitAndInstall()`
-path serves the top-bar control, the restart banner, Settings, `daex update
-install`, remote "Update & restart", idle auto-apply and install-on-quit.
+path serves the top-bar control, the restart banner, Settings, `daex update`
+(through the brain's "Update & restart"), remote "Update & restart", idle
+auto-apply and install-on-quit. `daex update status` reads this app's
+`AutoUpdateSnapshot` over the desktop bridge (`app_update.status`).
 
 ## Source file map
 
