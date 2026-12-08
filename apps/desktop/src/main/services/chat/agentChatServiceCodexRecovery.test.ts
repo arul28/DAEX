@@ -259,6 +259,34 @@ describe("createAgentChatService", () => {
       }
     });
 
+    it("posts the quiet card when a frozen app-server leaves a command open and answers nothing", async () => {
+      vi.useFakeTimers();
+      try {
+        const events: AgentChatEventEnvelope[] = [];
+        const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+        const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5" });
+        await service.sendMessage({ sessionId: session.id, text: "Run the tests." }, { awaitDispatch: true });
+        mockState.emitCodexPayload({
+          method: "item/started",
+          params: { turnId: "turn-1", item: { id: "cmd-1", type: "commandExecution", command: "npm test", status: "inProgress" } },
+        });
+        await Promise.resolve();
+        // The app-server freezes mid-command: it never answers the stall
+        // probe, and never reports the command ending either.
+        mockState.delayedCodexMethods.add("thread/read");
+        mockState.delayedCodexMethods.add("thread/turns/list");
+
+        await vi.advanceTimersByTimeAsync(11 * 60_000);
+        await waitForFakeTimers(() => {
+          expect(events.some((event) => event.event.type === "turn_health" && event.event.turnId === "turn-1")).toBe(true);
+        });
+        const card = events.find((event) => event.event.type === "turn_health")?.event;
+        expect(card).toMatchObject({ reason: "runtime_state_unknown", supportedActions: expect.arrayContaining(["restart_resume", "wait"]) });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("waits on open work, then warns without killing a Codex turn after ten silent minutes", async () => {
       vi.useFakeTimers();
       try {

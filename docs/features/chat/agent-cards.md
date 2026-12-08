@@ -308,6 +308,11 @@ Rules:
 - **The legacy `codex_turn_stalled`** is built in one place on the host
   (`legacyCodexStallFor`) and still sent beside a Codex quiet card for
   iPhones that draw only it. Current clients ignore it.
+- **A frozen Codex app-server:** when the app-server does not answer the
+  stall probe (`thread/read`, `thread/turns/list`), DAEX's own record of open
+  work (a command it saw start) no longer holds the card off, since a frozen
+  app-server never reports that work ending. The card goes up with `reason:
+  "runtime_state_unknown"` ("Not responding for N min").
 - **Codex's dead watch:** when Codex reports `waitingOnApproval` /
   `waitingOnUserInput` but no card is open, the watch re-arms once; still no
   card a threshold later, and the quiet card goes up (`reason:

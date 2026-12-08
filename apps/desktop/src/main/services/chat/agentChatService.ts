@@ -53617,14 +53617,18 @@ export function createAgentChatService(args: {
       // for longer than the watchdog. When the app-server answered, its turn
       // items decide (they also cover work ADE never saw start, and an entry
       // ADE leaked cannot hold the watchdog off). ADE's own fold answers only
-      // when the probe failed. Keep watching, so a turn that stays silent
-      // after the work finishes is still caught.
+      // when the app-server answered without listing the turn. Keep watching,
+      // so a turn that stays silent after the work finishes is still caught.
       const openWorkItem = currentTurn
         ? codexTurnItems(currentTurn).find((item) =>
             CODEX_OPEN_WORK_ITEM_TYPES.has(stringOrNull(item.type) ?? "")
             && isCodexReconciledItemInProgress(item.status))
         : undefined;
-      const hasOpenWork = currentTurn ? openWorkItem != null : (managed.turnOpenWork?.size ?? 0) > 0;
+      // An app-server that does not answer the probe is itself the stall: a
+      // frozen one never reports its open work ending either, so DAEX's own
+      // record of open work cannot hold the card off (it did, and a frozen
+      // Codex said Working forever).
+      const hasOpenWork = currentTurn ? openWorkItem != null : !stateProbeFailed && (managed.turnOpenWork?.size ?? 0) > 0;
       if (stallReason === "no_progress" && hasOpenWork) {
         logger.info("agent_chat.codex_watchdog_suspended", {
           sessionId: managed.session.id,
