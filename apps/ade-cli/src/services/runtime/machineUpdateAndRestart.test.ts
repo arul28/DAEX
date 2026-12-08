@@ -275,6 +275,21 @@ describe("runMachineUpdateAndRestart with a desktop app open on the machine", ()
     expect(deps.requestRestart).toHaveBeenCalledTimes(restarted ? 1 : 0);
   });
 
+  it("keeps a named version the app's feed lacks a failure, and restarts nothing", async () => {
+    // `daex update --version 1.2.60` with the feed on 1.2.55: nothing installs,
+    // so stopping every running turn for a restart would buy nothing.
+    const deps = standaloneDeps();
+    const result = await runMachineUpdateAndRestart(
+      { ...deps, currentVersion: "1.2.50", requestDesktopAppUpdate: async () => appAnswer("no_update", null) },
+      "1.2.60",
+      null,
+      { updateOnly: true },
+    );
+    expect(result.ok).toBe(false);
+    expect(result.route).toBe("desktop_app");
+    expect(deps.requestRestart).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["no app is attached", async () => ({ attached: false as const, detail: "No ADE desktop app is attached." })],
     ["the app cannot update itself", async () => appAnswer("unsupported", null)],

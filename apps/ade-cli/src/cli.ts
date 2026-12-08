@@ -25994,7 +25994,7 @@ function buildMachineUpdatePlan(args: string[]): CliPlan {
         lines.push(failed.detail);
       }
       if (typeof result.pendingVersion === "string" && result.pendingVersion) {
-        lines.push(`Check it with \`daex --version\` once the brain is back (about a minute).`);
+        lines.push(`The brain is back in about a minute; \`daex brain status\` then shows its version.`);
       }
       if (typeof result.downloadUrl === "string" && result.downloadUrl) {
         lines.push(`Download: ${result.downloadUrl}`);

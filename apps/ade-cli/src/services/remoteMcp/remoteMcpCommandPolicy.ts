@@ -154,8 +154,7 @@ const READ_ONLY_COMMANDS: ReadonlyMap<string, ReadonlySet<string> | true> = new 
   ["skills", new Set(["list", "show"])],
   ["work-tools", new Set(["state", "actions"])],
   ["sync", new Set(["status"])],
-  // `check` is a dry run: it resolves the release, changes nothing.
-  ["update", new Set(["status", "check"])],
+  ["update", new Set(["status"])],
   ["tools", new Set(["status"])],
   ["secrets", new Set(["list"])],
   ["providers", new Set(["actions", "status"])],

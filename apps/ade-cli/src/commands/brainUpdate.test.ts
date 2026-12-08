@@ -124,6 +124,27 @@ describe("brain update command", () => {
     expect(String(result.binaryUrl)).toContain("/releases/download/v1.2.13/daex-darwin-arm64");
   });
 
+  // `daex update` on a current Stable machine must answer "already current"
+  // and restart nothing, so the check needs the real tag, never "latest".
+  it.each([
+    { label: "the Stable manifest names the release", manifest: async () => ({ version: "1.2.140" }), expected: "v1.2.140" },
+    { label: "a Beta build in the Stable manifest is not trusted", manifest: async () => ({ version: "1.2.141-beta.1" }), expected: "latest" },
+    { label: "no manifest (404)", manifest: async () => null, expected: "latest" },
+    { label: "the manifest cannot be read", manifest: async () => { throw new Error("offline"); }, expected: "latest" },
+  ])("a Stable check resolves the newest release when $label", async ({ manifest, expected }) => {
+    const root = tempRoot();
+    const result = await runBrainUpdateCommand(["update", "check"], {
+      env: { ADE_HOME: root },
+      platform: "darwin",
+      arch: "arm64",
+      currentVersion: "1.2.139",
+      applicationsDirs: [],
+      fetchStableManifest: manifest,
+    });
+    expect(result).toMatchObject({ ok: true, dryRun: true, track: "stable", requestedVersion: expected });
+    expect(String(result.binaryUrl)).toContain(expected === "latest" ? "/releases/latest/download/" : `/releases/download/${expected}/`);
+  });
+
   // Released brains ask for ade-<target>; a release before the DAEX names has
   // only that name, so the names come from the release's SHA256SUMS.
   it.each([

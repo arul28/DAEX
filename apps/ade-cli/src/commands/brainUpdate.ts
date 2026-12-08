@@ -21,6 +21,7 @@ import {
 import { resolveTrustedWindowsTool } from "../lib/trustedWindowsTools";
 import {
   BETA_FEED_MANIFEST_URL,
+  LATEST_STABLE_MANIFEST_URL,
   parseReleaseManifest,
   updateTrackLabel,
   updateTrackOfVersion,
@@ -119,6 +120,8 @@ export type BrainUpdateDeps = {
   applicationsDirs?: readonly string[];
   /** Reads the Beta feed's `beta.json` (null for a 404). Injected in tests. */
   fetchBetaManifest?: () => Promise<unknown | null>;
+  /** Reads the newest Stable release's `release-manifest.json` (null for a 404). Injected in tests. */
+  fetchStableManifest?: () => Promise<unknown | null>;
   /**
    * Tells the local brain an install is about to stop it, or that one was
    * called off (`announceUpdateTransitionToLocalBrain`). Injected in tests.
@@ -153,7 +156,19 @@ async function resolveRequestedBrainVersion(
       `This machine's switch to ${updateTrackLabel(track)} didn't finish. Finish it in ${BRAND.NAME} › Settings › General, or pass --version.`,
     );
   }
-  if (track !== "beta") return { version: options.version, track };
+  if (track !== "beta") {
+    // The real tag, so a check can say "already current" instead of offering
+    // "latest" as an update (`daex update` would then reinstall and restart).
+    // An unreadable manifest keeps "latest": the install still works.
+    try {
+      const raw = await (deps.fetchStableManifest ?? (() => fetchReleaseManifestJson(LATEST_STABLE_MANIFEST_URL)))();
+      const manifest = raw === null ? null : parseReleaseManifest(raw);
+      if (manifest?.track === "stable") return { version: manifest.tag, track };
+    } catch {
+      // Offline or GitHub down: the download below reports it.
+    }
+    return { version: options.version, track };
+  }
   let raw: unknown | null;
   try {
     raw = await (deps.fetchBetaManifest ?? (() => fetchReleaseManifestJson(BETA_FEED_MANIFEST_URL)))();
