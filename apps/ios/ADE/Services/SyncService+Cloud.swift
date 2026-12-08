@@ -2000,7 +2000,8 @@ extension SyncService {
         // computer took that card with it: the turn was stopped.
         let waiting = row.status == "waiting"
         let computerExists = row.computer?.isDeleted != true
-        let computerResting = !computerExists || (box != nil && box?.state != "running")
+        let instance = box ?? cloudServerInstances.first { $0.machineKey == row.machineKey }
+        let computerResting = !computerExists || (instance != nil && instance?.state != "running")
         // A subagent chat files under its parent chat, as on the computer.
         let parent = nonEmptyTrimmed(row.parentChatId)
         entry.chats.append(RemoteRosterChat(
