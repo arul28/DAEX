@@ -2,6 +2,7 @@ import { findRemoteWorkCopyForLane, isRemoteWorkLaneId, onRemoteWorkCopyReleased
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { externalChatContext } from "../chat/externalChats";
 import { markFeatureFound } from "../onboarding/featureFound";
+import { IOS_SIMULATOR_XCODEBUILD_TIMEOUT_MS } from "../localRuntime/localRuntimeTimeoutPolicy";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { execFile as execFileCallback, spawn, type ChildProcess } from "node:child_process";
@@ -722,6 +723,17 @@ function buildFailureSummary(output: string): string {
 }
 
 function formatXcodeBuildFailure(error: unknown, context: { projectPath: string; scheme: string; deviceName: string }): Error {
+  if (isTerminatedByTimeout(error)) {
+    // Stopped by the cap, not failed: the tail of its output is whatever step
+    // was running (often CodeSign), which reads like an error when it is not.
+    const minutes = Math.round(IOS_SIMULATOR_XCODEBUILD_TIMEOUT_MS / 60_000);
+    return new Error([
+      `The build of ${context.scheme} for ${context.deviceName} was stopped after ${minutes} minutes before it finished.`,
+      `Project: ${context.projectPath}`,
+      `Scheme: ${context.scheme}`,
+      "Next action: launch again; Xcode keeps what it already compiled, so the next build is shorter. On a busy or low-memory Mac, close other builds first.",
+    ].join("\n"));
+  }
   const output = commandFailureOutput(error);
   const summary = buildFailureSummary(output);
   const resultBundle = /Writing error result bundle to\s+([^\n]+\.xcresult)/i.exec(output)?.[1]?.trim() ?? null;
@@ -5053,7 +5065,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
             "-derivedDataPath",
             derivedDataPath,
             "build",
-          ], { cwd: projectRoot, timeoutMs: 10 * 60_000 });
+          ], { cwd: projectRoot, timeoutMs: IOS_SIMULATOR_XCODEBUILD_TIMEOUT_MS });
         } finally {
           releaseBuildPath();
         }
