@@ -1412,11 +1412,15 @@ fake GitHub.
 
 ## Sign-up analytics
 
-`POST /webhooks/clerk` takes Clerk's `user.created` and `user.deleted`
-webhooks (Svix-signed with the secret `CLERK_WEBHOOK_SIGNING_SECRET`) and
-sends one PostHog event each, `ade_signed_up` or `ade_account_deleted`, with
-the secret-free project token `POSTHOG_PROJECT_TOKEN`. The Clerk webhook must
-subscribe to both event types. The event uuid comes from the Clerk user id, so
+`POST /webhooks/clerk` takes Clerk's `user.created`, `user.deleted`,
+`email.created`, `session.revoked`, and `session.removed` webhooks (Svix-signed
+with the secret `CLERK_WEBHOOK_SIGNING_SECRET`). `user.created` and
+`user.deleted` send one PostHog event each, `ade_signed_up` or
+`ade_account_deleted`, with the secret-free project token
+`POSTHOG_PROJECT_TOKEN`. `session.revoked` and `session.removed` clean up
+device OAuth grants associated with that Clerk session. Subscribe the Clerk
+webhook endpoint to all five event types. The event uuid comes from the Clerk
+user id, so
 a retry, or the weekly backfill, never makes a second copy. An account whose
 Clerk private or public metadata holds `ade_internal: true` (tests, smoke
 users, the team) is sent with `is_internal: true`. Details and the weekly

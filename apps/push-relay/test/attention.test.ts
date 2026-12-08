@@ -8159,18 +8159,31 @@ describe("account deletion purge", () => {
     }
   });
 
-  it("inserts signed-out revocation rows on directory machine sign-out when ?upsert=1 is set, and stays update-only without it", async () => {
+  it("inserts signed-out revocation rows on directory machine sign-out only for owned machines when ?upsert=1 is set, and never blocks foreign machines", async () => {
     const database = new SqliteD1Database();
     try {
       const primaryKey = await attentionAccountId(PRIMARY, CLERK_USER);
       const secondaryKey = await attentionAccountId(SECONDARY, CLERK_USER);
+      const foreignKey = await attentionAccountId(PRIMARY, "user_other");
       const env = makeAttentionEnv(database, { DIRECTORY_AUTH_SECRET, ...issuers });
       const headers = { "x-ade-directory-auth": DIRECTORY_AUTH_SECRET };
+      const at = "2026-12-08T12:00:00.000Z";
+      // Seed machine-active owned by CLERK_USER (primary + secondary link) and machine-foreign owned by user_other.
+      await database.prepare("insert into machines (machine_key, secret, created_at, last_seen_at, account_user_id) values (?, 'secret', ?, ?, ?)").bind("machine-active", at, at, primaryKey).run();
+      await database.prepare("insert into attention_machine_links (machine_key, user_id, machine_name, last_seen_at, linked_at) values (?, ?, 'Mac', ?, ?)").bind("machine-active", secondaryKey, at, at).run();
+      await database.prepare("insert into machines (machine_key, secret, created_at, last_seen_at, account_user_id) values (?, 'secret', ?, ?, ?)").bind("machine-foreign", at, at, foreignKey).run();
 
       const updateOnlyReq = new Request(`https://push.example/directory/accounts/${CLERK_USER}/machines/machine-active`, { method: "DELETE", headers });
       expect((await handleDirectoryAccountPurge(updateOnlyReq, env, new URL(updateOnlyReq.url)))?.status).toBe(200);
       expect(count(database, "attention_revoked_machines", primaryKey)).toBe(0);
 
+      // Unowned/foreign machine key must never get an attention_revoked_machines row under CLERK_USER.
+      const foreignReq = new Request(`https://push.example/directory/accounts/${CLERK_USER}/machines/machine-foreign?upsert=1`, { method: "DELETE", headers });
+      expect((await handleDirectoryAccountPurge(foreignReq, env, new URL(foreignReq.url)))?.status).toBe(200);
+      expect(count(database, "attention_revoked_machines", primaryKey)).toBe(0);
+      expect(count(database, "attention_revoked_machines", secondaryKey)).toBe(0);
+
+      // Owned machine key gets upserted with sign_out = 1.
       const upsertReq = new Request(`https://push.example/directory/accounts/${CLERK_USER}/machines/machine-active?upsert=1`, { method: "DELETE", headers });
       expect((await handleDirectoryAccountPurge(upsertReq, env, new URL(upsertReq.url)))?.status).toBe(200);
       for (const key of [primaryKey, secondaryKey]) {

@@ -269,6 +269,9 @@ async function signOutMachineIfNoActiveGrant(
   machineKey: string,
   nowMs: number,
 ): Promise<boolean> {
+  // Only sign out a machine key this account actually registered (or hid/removed):
+  // `/device/code` accepts an unverified caller-supplied machine_key, so an
+  // unregistered key gets its OAuth grant revoked without creating a machine block.
   const upserted = await db.prepare(`
     insert into revoked_machines (user_id, machine_key, device_id, pubkey, revoked_at, reason, sign_out)
     select
@@ -276,7 +279,12 @@ async function signOutMachineIfNoActiveGrant(
       (select device_id from machines where user_id = ?1 and machine_key = ?2),
       (select pubkey from machines where user_id = ?1 and machine_key = ?2),
       ?3, 'session_revoked', 1
-     where not exists (
+     where (
+       exists (select 1 from machines where user_id = ?1 and machine_key = ?2)
+       or exists (select 1 from forgotten_machines where user_id = ?1 and machine_key = ?2)
+       or exists (select 1 from revoked_machines where user_id = ?1 and machine_key = ?2)
+     )
+       and not exists (
        select 1 from machine_grants
         where user_id = ?1 and machine_key = ?2 and revoke_requested_at is null
      )

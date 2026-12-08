@@ -4773,15 +4773,24 @@ async function handleDirectoryMachineSignOut(
   if (accountKeys.length === 0) return json({ ok: false, error: "account sign-in is not configured" }, { status: 503 });
   const now = new Date().toISOString();
   const upsert = new URL(request.url).searchParams.get("upsert") === "1";
+  const accountPlaceholders = accountKeys.map((_, index) => `?${index + 4}`).join(", ");
   await env.DB.batch(accountKeys.map((accountKey) =>
     upsert
       ? env.DB.prepare(`
           insert into attention_revoked_machines(user_id, machine_key, revoked_at, sign_out)
-          values (?, ?, ?, ${SIGNED_OUT})
+          select ?1, ?2, ?3, ${SIGNED_OUT}
+           where (
+             exists (select 1 from machines where machine_key = ?2 and account_user_id in (${accountPlaceholders}))
+             or exists (select 1 from attention_machine_links where machine_key = ?2 and user_id in (${accountPlaceholders}))
+             or exists (select 1 from attention_revoked_machines where machine_key = ?2 and user_id in (${accountPlaceholders}))
+           )
+             and not exists (
+               select 1 from machines where machine_key = ?2 and account_user_id is not null and account_user_id not in (${accountPlaceholders})
+             )
           on conflict(user_id, machine_key) do update set
             revoked_at = excluded.revoked_at,
             sign_out = max(attention_revoked_machines.sign_out, excluded.sign_out)
-        `).bind(accountKey, machineKey, now)
+        `).bind(accountKey, machineKey, now, ...accountKeys)
       : env.DB.prepare(`
           update attention_revoked_machines set revoked_at = ?, sign_out = ${SIGNED_OUT}
           where user_id = ? and machine_key = ?

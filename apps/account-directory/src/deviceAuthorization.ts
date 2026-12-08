@@ -836,7 +836,7 @@ async function handleDeviceToken(
 
   const consumed = await env.DB.prepare(`
     update device_authorizations
-       set status = 'consumed', consumed_at = ?, access_token = null, refresh_token = null
+       set status = 'consumed', consumed_at = ?, access_token = null, refresh_token = null, clerk_session_id = null
      where device_code = ? and device_secret_hash = ? and status = 'approved'
   `).bind(now, deviceCode, suppliedSecretHash).run();
   if (changes(consumed) < 1) return json({ error: "invalid_grant" }, { status: 401 });

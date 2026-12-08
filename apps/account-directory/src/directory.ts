@@ -1965,24 +1965,8 @@ async function handleGrantUpload(request: Request, env: Env, userId: string, mac
     return json({ error: "this computer was removed from the account", code: "machine_signed_out", revokedAt: state.signed_out_at }, { status: 403 });
   }
   if (!Number(state?.known)) return json({ error: "machine not found", code: "not_found" }, { status: 404 });
-  // Recover the Clerk session id from the machine's latest consumed device
-  // authorization when available (e.g., if initial escrow failed and the client
-  // fell back to uploading the grant itself).
-  const latestAuth = await env.DB.prepare(`
-    select clerk_session_id from device_authorizations
-     where machine_key = ? and status = 'consumed' and clerk_session_id is not null
-     order by consumed_at desc limit 1
-  `).bind(machineKey).first<{ clerk_session_id: string | null }>().catch(() => null);
   // The removal check above can race Remove: the insert also queues the grant for revocation if Remove landed meanwhile.
-  const outcome = await storeMachineGrant(env, {
-    userId,
-    machineKey,
-    refreshToken,
-    clerkSessionId: latestAuth?.clerk_session_id ?? null,
-    nowMs: Date.now(),
-    revokeOlder: false,
-    queueIfSignedOut: true,
-  });
+  const outcome = await storeMachineGrant(env, { userId, machineKey, refreshToken, nowMs: Date.now(), revokeOlder: false, queueIfSignedOut: true });
   if (outcome === "unavailable") return json({ error: "grant storage is not configured", code: "grant_escrow_unavailable" }, { status: 503 });
   if (outcome === "too_many") return json({ error: "too many grants on file for this computer", code: "too_many_grants" }, { status: 429 });
   return new Response(null, { status: 204 });
