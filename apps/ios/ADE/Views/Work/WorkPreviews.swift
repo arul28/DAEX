@@ -4998,6 +4998,9 @@ private struct WorkAgentCardContrastGallery: View {
       }
     }
     .ignoresSafeArea(edges: .bottom)
+  }
+}
+#endif
 
 #if DEBUG
 /// `-adePreviewScreen turn-health`: the turn-health card's states over fixtures.
