@@ -147,6 +147,16 @@ export type WindowsDesktopOperationFailureKind = WindowsDesktopOperationKind | "
  * saved. Every Windows code the driver can return during these steps has its
  * own sentence; anything else keeps the host's own words.
  */
+/**
+ * A wrong-password failure for a password the person just typed (the save
+ * dialog, or the sign-in a private start asks for with none saved): the
+ * helper says "Nothing was saved". Otherwise the saved password was wrong and
+ * the helper forgot it.
+ */
+export function windowsTypedPasswordRejected(raw: string | null | undefined): boolean {
+  return macDesktopErrorCode(raw) === "WINDOWS_DESKTOP_WRONG_PASSWORD" && /Nothing was saved/i.test(String(raw ?? ""));
+}
+
 export function windowsDesktopOperationFailureText(
   kind: WindowsDesktopOperationFailureKind,
   raw: string | null | undefined,
@@ -167,7 +177,7 @@ export function windowsDesktopOperationFailureText(
   let detail: string;
   switch (code) {
     case "WINDOWS_DESKTOP_WRONG_PASSWORD":
-      detail = savingPassword
+      detail = savingPassword || windowsTypedPasswordRejected(raw)
         ? "Windows didn't accept that password. Nothing was saved. Use your Windows account password, not your PIN."
         : options?.passwordSaved === false
           ? `Windows didn't accept the saved password, so ${BRAND.NAME} forgot it. Save your current Windows password again.`

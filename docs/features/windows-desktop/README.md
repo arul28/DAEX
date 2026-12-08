@@ -171,6 +171,12 @@ The pane's first card is the wizard; an agent asks with an ask card.
    renderer, RPC, logs or sync. A rejected saved password is forgotten. CLI:
    `daex screen setup --allow-prompt --save-password` /
    `--forget-password`; password text is never an argument.
+   With no saved password, a private start asks with the same DAEX dialog
+   (in front of every window, account filled in, "Remember" ticked), signs in
+   with it, and saves it only after Windows accepts it and only when Remember
+   stays ticked. Remote Desktop never prompts by itself. A typed password
+   Windows rejects is not saved (`WINDOWS_DESKTOP_WRONG_PASSWORD`, "Nothing
+   was saved").
 3. **Keep the PC unlocked.** A locked PC pauses the agent
    (`WINDOWS_DESKTOP_LOCKED`).
 

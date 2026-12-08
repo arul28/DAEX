@@ -7,20 +7,23 @@ import { mockParam } from "./browserMockAndroidUtil";
  * `&mockHostPlatform=darwin`). The picture is drawn here. Take over, Return to
  * agent, Record and Stop work. `=empty` has no app open, so Stop asks nothing.
  * `=windows-private` and `=windows-shared` are a Windows PC's two screens, with
- * `&mockHostPlatform=win32`.
+ * `&mockHostPlatform=win32`. `=windows-no-password` has no saved password and
+ * no screen yet; Start fails as when Windows rejects the password typed in
+ * DAEX's sign-in dialog.
  */
 export function createMockMacScreen(base: Record<string, unknown>): Record<string, unknown> | null {
   const mode = mockParam("mockMacScreen");
   if (mode === null) return null;
-  const seatMode = mode === "windows-private" ? "private" : mode === "windows-shared" ? "shared" : null;
+  const noPassword = mode === "windows-no-password";
+  const seatMode = mode === "windows-private" || noPassword ? "private" : mode === "windows-shared" ? "shared" : null;
   const windowsDesktop: WindowsDesktopStatus | null = seatMode && {
-    state: "ready", locked: false, childSessionsEnabled: true, remoteDesktopAllowed: true, passwordSaved: true,
+    state: "ready", locked: false, childSessionsEnabled: true, remoteDesktopAllowed: true, passwordSaved: !noPassword,
     consoleSessionId: 1, driverSessionId: 2, hostIsConsoleSession: true, childSessionId: seatMode === "private" ? 2 : null,
     edition: "Windows 11 Pro", heldByLaneId: null, heldByLaneName: null, seatMode, privateAvailable: true, privateUnavailableReason: null,
   };
   const listeners = new Set<(event: MacDesktopEventPayload) => void>();
   const now = () => new Date().toISOString();
-  let on = true;
+  let on = !noPassword;
   let lease: MacDesktopLeaseState | null = null;
   let recordingSince: string | null = null;
   const agentLease = (laneId: string): MacDesktopLeaseState => ({
@@ -60,7 +63,10 @@ export function createMockMacScreen(base: Record<string, unknown>): Record<strin
   };
   return {
     getStatus: async (args?: { laneId?: string | null }) => status(args?.laneId),
-    start: async ({ laneId }: { laneId: string }) => { on = true; changed(laneId); return status(laneId); },
+    start: async ({ laneId }: { laneId: string }) => {
+      if (noPassword) throw new Error("WINDOWS_DESKTOP_WRONG_PASSWORD: Windows rejected that password. Nothing was saved; try again.");
+      on = true; changed(laneId); return status(laneId);
+    },
     stop: async ({ laneId }: { laneId: string }) => {
       on = false;
       lease = null;
