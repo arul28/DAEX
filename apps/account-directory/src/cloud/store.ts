@@ -453,6 +453,8 @@ const REQUESTS_PER_MINUTE = {
   free_models_seen: 60,
   /** A bot's copy and the shared shelf (`GET /cloud/bots/...`): each is up to 51 vault reads at the push relay. */
   bot_reads: 60,
+  /** Opt-in agent feedback ledger batch uploads (`POST /account/ledger/entries`). */
+  agent_ledger_write: 30,
 } as const;
 
 /** Requests one account may make in an hour, per bucket (`takeRequest`). */

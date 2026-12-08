@@ -55,6 +55,7 @@ import { handleAccountProjectRequest, isAccountProjectRequest, type AccountProje
 import { handleAccountLanesRequest, isAccountLanesRequest } from "./accountLanes/routes";
 import { handleAccountModelFavoritesRequest, isAccountModelFavoritesRequest } from "./accountModelFavorites/routes";
 import { cleanupAccountSpend, handleAccountSpendRequest, isAccountSpendRequest } from "./spendCap/routes";
+import { cleanupAgentLedger, handleAccountLedgerRequest, isAccountLedgerRequest } from "./agentLedger/routes";
 import { handleGithubAppRequest, isGithubAppRequest, type GithubAppEnv } from "./githubApp/routes";
 import { handleComposioRequest, isComposioRequest, type ComposioEnv } from "./composio/routes";
 import { runComposioCronCleanup } from "./composio/store";
@@ -163,6 +164,9 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   // The spend cap's counted dollars (src/spendCap): account bearer; machines
   // report turns, the web client's exact origin may read the totals.
   if (isAccountSpendRequest(url)) return handleAccountSpendRequest(request, env);
+  // Opt-in Agent Friction & Feedback Ledger (src/agentLedger): account bearer,
+  // machines only (no CORS).
+  if (isAccountLedgerRequest(url)) return handleAccountLedgerRequest(request, env);
   // The account's GitHub App sign-in (src/githubApp): account bearer and the
   // same exact-origin CORS, except the callback and Setup URL pages that a
   // browser opens. 503 for every bearer route until its two secrets are set.
@@ -247,6 +251,8 @@ export default Sentry.withSentry(sentryOptions, {
         settle("jev_bonus_days", () => cleanupJevBonusDays(env)),
         // Spend cap: turn rows past 15 days (500 a tick) and day counts past a week.
         settle("account_spend", () => cleanupAccountSpend(env)),
+        // Agent feedback ledger: entries past 90 days (500 a tick) and day counts past a week.
+        settle("agent_ledger", () => cleanupAgentLedger(env)),
         // Deleted accounts: the deletion runs again at 15 min, 75 min, 3 h and
         // 24 h, for writes by a sign-in token still valid (`accountErasure.ts`).
         // One indexed read when none is due.

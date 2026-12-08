@@ -1,6 +1,7 @@
 import { accountRepoScopeKey as repoScopeKeyOf } from "../../desktop/src/shared/accountSettingsScope";
 import { pickLiveCheckout } from "../../desktop/src/shared/crossMachineHandoff";
 import { BRAND } from "../../desktop/src/shared/brand";
+import { handleAgentLedgerRpc } from "./services/usage/agentLedgerRpc";
 import { BotCallError, readBotsCallParams, type BotHostRouter } from "./services/bots/botHostRouter";
 import { BOTS_SUBSCRIBE_CHAT_EVENTS_METHOD, BOTS_UNSUBSCRIBE_CHAT_EVENTS_METHOD, subscribeBotChatEvents } from "./services/bots/botChatEventRpc";
 import { BOTS_SCOPE_PROJECT_ID, botsScopePersonScreenRefusal, botsScopeProjectCommandRefusal, isBotsScopeRoot } from "./services/bots/botsScopeRouting";
@@ -4446,6 +4447,26 @@ export function createMultiProjectRpcRequestHandler(
         default:
           throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `Unknown keep-awake action "${action}".`);
       }
+    }
+
+    // Opt-in Agent Friction & Feedback Ledger (`daex ledger ...`): machine-wide,
+    // local to this machine (never callable over a paired remote-agent link).
+    if (method.startsWith("ledger.")) {
+      if (isRemoteBrainCallerClientName(callerClientName()) || options.peerDeviceId) {
+        throw new JsonRpcError(
+          JsonRpcErrorCode.invalidRequest,
+          "Agent feedback ledger is local to each machine and cannot be called remotely.",
+        );
+      }
+      return await handleAgentLedgerRpc({
+        method,
+        params,
+        callerHasRoleAtLeast: (role) => callerHasRoleAtLeast(callerRole(), role),
+        callerIsAgentIdentity: () => callerIdentityIsAgent(callerIdentity()),
+        callerChatSessionId,
+        findProjectByRootPath: (rootPath) => projectRegistry.findByRootPath(rootPath),
+        getBootedScope: (projectId) => scopeRegistry.getIfBooted(projectId),
+      });
     }
 
     // `ade notify`: machine-wide, so it neither needs nor registers the

@@ -1,4 +1,5 @@
 import { withDaexEnvNames } from "./envAliases";
+import { ADE_AGENT_LEDGER_GUIDANCE, isAgentLedgerPromptEnabled } from "./agentLedger";
 import { STATUS_NOTE_GUIDELINE_WORDS } from "./sessionStatusNote";
 import {
   adeWithheldAgentSkills,
@@ -404,5 +405,6 @@ export function buildAdeBootstrapGuidance(
     `Providers: ${CHAT_PROVIDER_IDS.join(", ")} (\`daex providers status --text\`).`,
     `Stay in this chat and lane unless asked.${options.subagentRouteStated ? "" : " Another model works as your subagent (`daex new chat --mode chat --provider <p> --model <id>`)."} Subagents report back; to wait on a PR use \`daex prs watch\`, on a terminal \`daex terminal watch\`, else \`daex chat scheduled-work create\`. \`daex drafts\` sends a message as the user. DAEX settings: \`daex settings find <words>\`. Stop processes you start; \`daex help <command>\` shows usage.`,
     ADE_SESSION_STATUS_PROTOCOL_GUIDANCE,
+    ...(isAgentLedgerPromptEnabled() ? [ADE_AGENT_LEDGER_GUIDANCE] : []),
   ].join("\n");
 }

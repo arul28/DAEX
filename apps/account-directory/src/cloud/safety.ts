@@ -8,6 +8,7 @@ import { constantTimeEqual } from "../githubApp/seal";
 import { sha256Hex } from "../sinkUtils";
 import { fail, json, readJson } from "./http";
 import { OWNER_AB_PATH, OWNER_ACCOUNT_PATH, OWNER_AD_PRICE_PATH, OWNER_SETTINGS_PATH, handleOwnerAb, handleOwnerAccount, handleOwnerAdPrice, handleOwnerSettings } from "./ownerAccounts";
+import { OWNER_LEDGER_PATH, handleOwnerLedger } from "../agentLedger/routes";
 import { OWNER_PHONE_BETA_PATH, handleOwnerPhoneBeta } from "./phoneBeta";
 import { stopAccountPhones } from "./phones";
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
@@ -299,7 +300,7 @@ export async function unblockAccount(env: CloudEnv, provider: CloudProvider | nu
 /* ---- The owner routes ---- */
 
 export const isCloudOwnerRequest = (path: string): boolean =>
-  path === OWNER_BLOCK_PATH || path === OWNER_UNBLOCK_PATH || path === OWNER_PHONE_BETA_PATH || path === OWNER_ACCOUNT_PATH || path === OWNER_SETTINGS_PATH || path === OWNER_AB_PATH || path === OWNER_AD_PRICE_PATH || path === OWNER_MAC_TESTERS_PATH || path === OWNER_MAC_TEMPLATE_PATH;
+  path === OWNER_BLOCK_PATH || path === OWNER_UNBLOCK_PATH || path === OWNER_PHONE_BETA_PATH || path === OWNER_ACCOUNT_PATH || path === OWNER_SETTINGS_PATH || path === OWNER_AB_PATH || path === OWNER_AD_PRICE_PATH || path === OWNER_MAC_TESTERS_PATH || path === OWNER_MAC_TEMPLATE_PATH || path === OWNER_LEDGER_PATH;
 
 /** Compares the bearer with `CLOUD_OWNER_TOKEN` in constant time (both hashed first, so length leaks nothing). */
 async function ownerTokenMatches(env: Pick<CloudEnv, "CLOUD_OWNER_TOKEN">, request: Request): Promise<boolean | null> {
@@ -354,6 +355,8 @@ export async function handleCloudOwnerRequest(request: Request, env: CloudEnv, p
   if (path === OWNER_MAC_TESTERS_PATH) return handleOwnerMacTesters(env, body, deps.now, (userId) => stopAccountMacs(env, userId, deps.now));
   // The Mac's template drive and DAEX release per channel (`infra/ade-cloud-mac/`).
   if (path === OWNER_MAC_TEMPLATE_PATH) return handleOwnerMacTemplate(env as CloudEnv, body, deps.now);
+  // Opt-in Agent Friction & Feedback Ledger (`agentLedger/routes.ts`).
+  if (path === OWNER_LEDGER_PATH) return handleOwnerLedger(env, body, deps.now);
   const userId = textField(body.userId, 200);
   const githubUserId = typeof body.githubUserId === "number" && Number.isSafeInteger(body.githubUserId) && body.githubUserId > 0 ? body.githubUserId : null;
   const cardFingerprint = textField(body.cardFingerprint, 100);

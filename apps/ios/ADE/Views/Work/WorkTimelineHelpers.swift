@@ -3762,8 +3762,15 @@ func workLocalEchoDedupeKey(text: String, attachments: [AgentChatFileRef]?) -> S
 func buildWorkCommandCards(from transcript: [WorkChatEnvelope]) -> [WorkCommandCardModel] {
   var byId: [String: WorkCommandCardModel] = [:]
   var order: [String] = []
+  var hiddenLedgerItemIds: Set<String> = []
   for envelope in transcript {
     guard case .command(let command, let cwd, let output, let status, let itemId, let exitCode, let durationMs, let turnId) = envelope.event else {
+      continue
+    }
+    if hiddenLedgerItemIds.contains(itemId) || isQuietAgentLedgerCommand(command) {
+      hiddenLedgerItemIds.insert(itemId)
+      byId.removeValue(forKey: itemId)
+      order.removeAll { $0 == itemId }
       continue
     }
     if byId[itemId] == nil { order.append(itemId) }

@@ -51,6 +51,12 @@ import {
 } from "../../desktop/src/main/services/usage/sharedUsageTracking";
 import { consumeCliViaCmdMarker } from "../../desktop/src/main/services/cli/windowsCliLauncher";
 import { liveOnlyCallLabel } from "./lib/liveRuntimeActions";
+import {
+  LEDGER_HELP,
+  LEDGER_VALUE_CARRIER_FLAGS,
+  buildLedgerCliPlan,
+  formatLedgerCliOutput,
+} from "./cliLedger";
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
@@ -1130,6 +1136,11 @@ export type FormatterId =
   | "lane-drift"
   | "scheduled-work-create"
   | "chat-pending-inputs"
+  | "ledger-record"
+  | "ledger-list"
+  | "ledger-status"
+  | "ledger-flush"
+  | "ledger-clear"
   | "actions-describe"
   | "drafts-list"
   | "drafts-entry"
@@ -2131,6 +2142,7 @@ export const CLI_COMMAND_ALIASES: Record<string, string> = {
 
 // Built on the first read (`help/lazyRecord.ts`): the brain never prints these pages.
 export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
+  ledger: LEDGER_HELP,
   sync: SYNC_HELP,
   doctor: DOCTOR_HELP,
   status: STATUS_HELP,
@@ -26547,7 +26559,9 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
       ? BROWSER_VALUE_CARRIER_FLAGS
       : primaryHelpKey === "mac-desktop"
         ? MAC_DESKTOP_VALUE_CARRIER_FLAGS
-        : VALUE_CARRIER_FLAGS;
+        : primaryHelpKey === "ledger"
+          ? LEDGER_VALUE_CARRIER_FLAGS
+          : VALUE_CARRIER_FLAGS;
   if (hasHelpFlag(args, helpCarriers)) {
     const helpKey = helpKeyWithSubcommand(primaryHelpKey, args);
     if (primaryHelpKey === "apple") {
@@ -26726,6 +26740,16 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
       return buildMcpServersPlan(args);
     }
     return buildRemoteMcpPlan(args);
+  }
+  if (primary === "ledger") {
+    const plan = buildLedgerCliPlan(args, {
+      firstStandalonePositional,
+      readValue,
+      readFlag,
+      projectRoot: resolveRoots({ projectRoot: options.projectRoot, workspaceRoot: null } as GlobalOptions).projectRoot,
+      usageError: (message) => new CliUsageError(message),
+    });
+    return plan.kind === "help" ? buildHelpPlan(plan.text, "ledger", options) : plan;
   }
   if (primary === "notify") {
     const title = readValue(args, ["--title", "-t"]) ?? firstStandalonePositional(args) ?? "";
@@ -28790,6 +28814,7 @@ function isMachineRuntimeScopedMethod(method: string): boolean {
     method === "cloud.drainMessages" ||
     method.startsWith("providers.remoteSignIn") ||
     method === "notify.send" ||
+    method.startsWith("ledger.") ||
     method.startsWith("sync.") ||
     method.startsWith("projects.") ||
     method.startsWith("personalChats.") ||
@@ -35926,6 +35951,42 @@ async function runServe(
     const spendFlushTimer = setTimeout(() => void spendAccount.flush(), 20_000);
     spendFlushTimer.unref?.();
     brainAccountAuthService.onSignedIn(() => void spendAccount.flush());
+
+    // Opt-in Agent Friction & Feedback Ledger (`agentLedgerAccount.ts`):
+    // refreshes the account's opt-in flag and flushes scrubbed entries quietly
+    // in the background. Fails closed when signed out or disabled.
+    const { createAgentLedgerAccount, installAgentLedgerAccount } = await import(
+      "../../desktop/src/main/services/usage/agentLedgerAccount"
+    );
+    const ledgerAccount = createAgentLedgerAccount({
+      adeHome: layout.adeDir,
+      api: accountCloudApi,
+      accountUserId: () => brainAccountUserId(),
+      machineKey: thisMachineKey,
+      daexVersion: () => VERSION,
+      channel: () => resolveReleaseChannel({
+        env: process.env,
+        packaged: brainReportsAsRelease(process.env),
+        version: VERSION,
+      }),
+      isCloud: () => Boolean(process.env.ADE_CLOUD_INSTANCE_ID?.trim()),
+      logger: headlessProjectLogger,
+    });
+    installAgentLedgerAccount(ledgerAccount);
+    const ledgerStartTimer = setTimeout(() => {
+      void ledgerAccount.refreshAccess(false).then((enabled) => {
+        if (enabled) void ledgerAccount.flush();
+      });
+    }, 5_000);
+    ledgerStartTimer.unref?.();
+    brainAccountAuthService.onSignedIn(() => {
+      void ledgerAccount.refreshAccess(true).then((enabled) => {
+        if (enabled) void ledgerAccount.flush();
+      });
+    });
+    brainAccountAuthService.onSignedOut?.(() => {
+      void ledgerAccount.refreshAccess(true);
+    });
   }
 
   // Work another machine does here (a command, a chat or CLI send, a file
@@ -44806,6 +44867,12 @@ function formatTextOutput(
       if (!isRecord(result)) return "Notification sent.";
       return describeCustomNotificationResult(result).message;
     }
+    case "ledger-record":
+    case "ledger-list":
+    case "ledger-status":
+    case "ledger-flush":
+    case "ledger-clear":
+      return formatLedgerCliOutput(formatter, value);
     case "action-result":
     default:
       if (isRecord(value))

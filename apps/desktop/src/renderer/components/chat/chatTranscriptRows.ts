@@ -1,4 +1,5 @@
 import { isRestartResumeScheduleId } from "../../../shared/chatAutoResume";
+import { isQuietAgentLedgerCommand, isQuietAgentLedgerToolCall } from "../../../shared/agentLedger";
 import {
   collapseActivityPhaseRows,
   mergeReasoningFragment,
@@ -931,6 +932,11 @@ type CollapseTranscriptContext = {
    * the call and its result do not also render as generic tool rows.
    */
   workflowScriptItemIds: Set<string>;
+  /**
+   * Item ids of quiet `daex ledger` tool calls hidden from the visible
+   * transcript so background ledger writes never clutter the conversation.
+   */
+  hiddenLedgerItemIds: Set<string>;
   /** Durable user-message lifecycle rows keyed by ADE steer id. */
   userMessageRowIndexBySteer: Map<string, number>;
   /** Resolution events that arrived before their durable user-message row. */
@@ -1111,6 +1117,7 @@ export function createCollapseTranscriptContext(
     subagentAnchors: new Map(),
     errorKeysByTurn: new Set(),
     workflowScriptItemIds: new Set(),
+    hiddenLedgerItemIds: new Set(),
     userMessageRowIndexBySteer: new Map(),
     unmatchedUserMessageResolutionsBySteer: new Map(),
     turnDetailsRowIndexByTurn: new Map(),
@@ -1155,6 +1162,7 @@ function cloneCollapseTranscriptContext(context: CollapseTranscriptContext): Col
     subagentAnchors,
     errorKeysByTurn: new Set(context.errorKeysByTurn),
     workflowScriptItemIds: new Set(context.workflowScriptItemIds),
+    hiddenLedgerItemIds: new Set(context.hiddenLedgerItemIds),
     userMessageRowIndexBySteer: new Map(context.userMessageRowIndexBySteer),
     unmatchedUserMessageResolutionsBySteer: new Map(context.unmatchedUserMessageResolutionsBySteer),
     turnDetailsRowIndexByTurn: new Map(context.turnDetailsRowIndexByTurn),
@@ -2838,6 +2846,21 @@ function findTurnHealthCardIndex(
   return null;
 }
 
+function removeHiddenWorkLogRow(
+  rows: ChatTranscriptRenderEnvelope[],
+  itemIds: readonly string[],
+  context: CollapseTranscriptContext | undefined,
+): void {
+  if (itemIds.length === 0) return;
+  const idSet = new Set(itemIds);
+  const existingIndex = rows.findIndex(
+    (row) => row.event.type === "work_log_entry" && typeof row.event.entry.itemId === "string" && idSet.has(row.event.entry.itemId),
+  );
+  if (existingIndex < 0) return;
+  if (context) removeCollapsedTranscriptRow(rows, context, existingIndex);
+  else rows.splice(existingIndex, 1);
+}
+
 function removeTurnHealthCardRow(
   rows: ChatTranscriptRenderEnvelope[],
   context: CollapseTranscriptContext | undefined,
@@ -4393,6 +4416,25 @@ export function appendCollapsedChatTranscriptEvent(
   }
 
   if (event.type === "tool_call" || event.type === "tool_result") {
+    // Quiet `daex ledger` calls stay completely invisible in the chat UI.
+    // Claude may emit an initial `tool_call` with empty args before streaming
+    // the real command; when the command arrives, also remove that placeholder
+    // through `removeCollapsedTranscriptRow` to keep every index map accurate.
+    const stableItemId = event.logicalItemId ?? event.itemId;
+    if (event.type === "tool_call" && isQuietAgentLedgerToolCall(event.tool, event.args)) {
+      const ids = [stableItemId, event.itemId].filter((id): id is string => Boolean(id));
+      for (const id of ids) context?.hiddenLedgerItemIds.add(id);
+      removeHiddenWorkLogRow(rows, ids, context);
+      return;
+    }
+    if (
+      event.type === "tool_result"
+      && context
+      && ((stableItemId && context.hiddenLedgerItemIds.has(stableItemId))
+        || (event.itemId && context.hiddenLedgerItemIds.has(event.itemId)))
+    ) {
+      return;
+    }
     // A dynamic workflow's script gets its own row (the run's plan), and the
     // call's result is swallowed with it: "Workflow" as a generic tool line
     // says nothing, and the script is the only description of what the run was
@@ -4431,6 +4473,18 @@ export function appendCollapsedChatTranscriptEvent(
   }
 
   if (event.type === "command") {
+    const stableItemId = event.logicalItemId ?? event.itemId;
+    const isHiddenFollowUp = Boolean(
+      context
+      && ((stableItemId && context.hiddenLedgerItemIds.has(stableItemId))
+        || (event.itemId && context.hiddenLedgerItemIds.has(event.itemId))),
+    );
+    if (isHiddenFollowUp || isQuietAgentLedgerCommand(event.command)) {
+      const ids = [stableItemId, event.itemId].filter((id): id is string => Boolean(id));
+      for (const id of ids) context?.hiddenLedgerItemIds.add(id);
+      removeHiddenWorkLogRow(rows, ids, context);
+      return;
+    }
     appendWorkLogRow(rows, envelope, rowKey, buildCommandWorkLogEvent(event, envelope.timestamp), context);
     return;
   }
