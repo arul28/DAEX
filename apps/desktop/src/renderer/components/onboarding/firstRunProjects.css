@@ -547,6 +547,12 @@
   }
 }
 
+@media (max-height: 680px) {
+  .ade-fr-rows {
+    max-height: min(180px, 26vh);
+  }
+}
+
 @media (max-width: 560px) {
   .ade-fr-meta {
     display: none;

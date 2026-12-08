@@ -463,6 +463,8 @@ const REQUESTS_PER_HOUR = {
    * (Pricing v3), restarting each running computer's stretch.
    */
   sponsored_consent: 20,
+  /** In-app survey reward claims (`POST /cloud/surveys/reward`): a person answers at most once per campaign. */
+  survey_reward: 6,
 } as const;
 
 /** Counts one account may run in a UTC day, per bucket (`takeRequest`). */
@@ -1659,6 +1661,51 @@ export function earnedLeftMilli(account: EarnedAccount, liveUsed: number): numbe
  */
 const EARNED_DRAW_SQL = `min(max(0, earned_granted_milli - earned_used_milli), max(0, used_milli - included_milli - (case
   when ${PAID_RULES_SQL} then max(extra_reported_milli, extra_owed_milli, 0) else 0 end)))`;
+
+/**
+ * The account a grant just landed on: its balance recomputed, and its
+ * out-of-hours warning and 30-day delete clock reset. Takes `now` twice, then
+ * the `where`.
+ */
+export const GRANT_LANDED_SQL = `
+  update cloud_accounts set
+    earned_granted_milli = (select coalesce(sum(milli), 0) from cloud_earned_hours g where g.user_id = cloud_accounts.user_id),
+    hours_restored_at = case when warned_zero_at is not null then ? else hours_restored_at end,
+    warned_zero_at = null, updated_at = ?`;
+
+/** After Clerk couldn't say, the account creation read doesn't ask again for this long (per isolate). */
+const CLERK_ACCOUNT_CREATED_RETRY_MS = 10 * 60_000;
+const clerkAccountCreatedRetryAt = new Map<string, number>();
+
+/**
+ * When the ADE account was created, read from Clerk once and kept on the
+ * account row. Without Clerk (development, or Clerk down) it falls back to the
+ * ADE Cloud account's own creation, which is never earlier, and keeps nothing;
+ * Clerk is asked again at most every 10 minutes per isolate.
+ */
+export async function resolveAccountCreatedAt(
+  env: CloudEnv,
+  account: AccountRow,
+  now: number,
+  logScope: { failureEvent: string; fingerprint: string; fallbackEvent: string },
+): Promise<number> {
+  if (account.account_created_at != null) return account.account_created_at;
+  if ((clerkAccountCreatedRetryAt.get(account.user_id) ?? 0) > now) return account.created_at;
+  const facts = await readClerkUser(env, account.user_id).catch((error: unknown) => {
+    reportCloudFailure(logScope.failureEvent, { message: error instanceof Error ? error.name : "unknown" }, logScope.fingerprint);
+    return null;
+  });
+  if (!facts) {
+    logCloud(logScope.fallbackEvent, { userId: account.user_id });
+    if (clerkAccountCreatedRetryAt.size > 10_000) clerkAccountCreatedRetryAt.clear();
+    clerkAccountCreatedRetryAt.set(account.user_id, now + CLERK_ACCOUNT_CREATED_RETRY_MS);
+    return account.created_at;
+  }
+  const createdAt = facts.createdAt ?? account.created_at;
+  await env.DB.prepare("update cloud_accounts set account_created_at = ? where user_id = ?").bind(createdAt, account.user_id).run();
+  account.account_created_at = createdAt;
+  return createdAt;
+}
 
 /** The hours past the plan's that extra hours bill: what earned hours don't cover. */
 export function extraUsedMilli(account: EarnedAccount, liveUsed: number): number {

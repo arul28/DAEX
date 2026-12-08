@@ -150,6 +150,7 @@ import {
 } from "./services/analytics/productAnalyticsService";
 import { detectInstallSource } from "./services/analytics/installSource";
 import { createSurveyService, defaultSurveyStateFile } from "./services/analytics/surveyService";
+import { cloudAccessDepsFor, cloudServerFor, DESKTOP_CLOUD_TOKEN_WAIT_MS } from "./services/adeCloud/cloudAccess";
 import { registerSurveyIpc } from "./services/analytics/registerSurveyIpc";
 import { registerSessionReplayIpc, sessionReplayConnectSources } from "./services/analytics/registerSessionReplayIpc";
 import {
@@ -3142,10 +3143,23 @@ app.whenReady().then(async () => {
   // In-app surveys: this computer's own usage days, kept only while analytics
   // is on. A launch is counted a moment after startup, and a window focus
   // records the day once (no I/O for any later focus that day).
+  const surveyCloudCredentials = cloudAccessDepsFor({
+    account: () => getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir }),
+    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    logger: localRuntimeLogger,
+    onDirectoryUnavailable: (error) => localRuntimeLogger.warn("product_surveys.reward_directory_unavailable", { error: error instanceof Error ? error.name : "unknown" }),
+    tokenWaitMs: DESKTOP_CLOUD_TOKEN_WAIT_MS,
+  });
   const surveyService = createSurveyService({
     stateFilePath: defaultSurveyStateFile(productAnalyticsStateFile),
     analytics: productAnalyticsService,
     logger: localRuntimeLogger,
+    claimReward: async (input) => {
+      const server = cloudServerFor(surveyCloudCredentials);
+      if (!server?.claimSurveyReward) return null;
+      const result = await server.claimSurveyReward(input);
+      return { status: result.status, hours: result.hours, ...(result.reason ? { reason: result.reason } : {}) };
+    },
   });
   setTimeout(() => surveyService.noteLaunch(), 5_000).unref?.();
   app.on("browser-window-focus", () => surveyService.noteActive());

@@ -1955,7 +1955,7 @@ import type { CopilotSdkQueueRequest, CopilotSdkQueueResult, CopilotSdkTaskContr
 import { copilotPersonAnswer } from "./copilotSdkProtocol";
 import { copilotBreadcrumb, reportCopilotProblem } from "./copilotSentry";
 import { classifyCopilotError, createCopilotSdkEventMapperState, mapCopilotSdkEvent, mapCopilotSubagentEventsToTranscript, copilotGoalBlockedDetail, copilotSdkDoneUsage, copilotTurnOwnPaths, isCopilotFusionPassEvent, takeCopilotFusionTurnNotice, type CopilotSdkEventMapperState } from "./copilotSdkEventMapper";
-import { copilotParentDomainApproval, copilotSessionApproval, copilotSessionApprovalLabel, copilotShellRequestReadsOnly, copilotUserInputReply } from "./copilotSdkPermissions";
+import { copilotParentDomainApproval, copilotSessionApproval, copilotSessionApprovalLabel, copilotShellRequestReadsOnly, copilotUserInputReply, evaluateCopilotPermissionPolicy } from "./copilotSdkPermissions";
 import {
   copilotLoginKey,
   copilotModelCatalogGeneration,
@@ -61816,8 +61816,13 @@ export function createAgentChatService(args: {
         return {
           // A launch that names only the generic level (the composer's
           // pre-chat picker) keeps it rather than silently dropping to Ask.
+          // When a host permissionPolicy drives permissions and no mode was
+          // stated, default to "ask" so Copilot's SDK invokes onPermissionRequest
+          // instead of running in `allow-all` and bypassing the policy.
           copilotPermissionMode: requestedCopilotPermissionMode
-            ?? copilotPermissionModeFromLegacyPermissionMode(effectivePermissionMode ?? "full-auto"),
+            ?? (effectivePermissionMode
+              ? copilotPermissionModeFromLegacyPermissionMode(effectivePermissionMode)
+              : (policyDrivesPermissions ? "ask" : copilotPermissionModeFromLegacyPermissionMode("full-auto"))),
         };
       }
       if (effectiveProvider === "pi") {
@@ -74958,7 +74963,36 @@ export function createAgentChatService(args: {
           ? request.promptRequest as Record<string, unknown>
           : null;
         const managedApprovalRequired = request.managedApprovalRequired === true || prompt?.managedApprovalRequired === true;
-        if (!managedApprovalRequired && mode === "full-auto") {
+        const hostPermissionPolicy = target.session.permissionPolicy;
+        const policyDecision = hostPermissionPolicy
+          ? evaluateCopilotPermissionPolicy(hostPermissionPolicy, request, prompt, {
+              planMode: mode === "plan",
+              resolvePath: (root, candidate) => {
+                // Relative targets run from Copilot's lane worktree cwd, never from
+                // an arbitrary subfolder sandboxRoot.
+                if (!path.isAbsolute(candidate) && !target.laneWorktreePath) return null;
+                const absoluteTarget = path.isAbsolute(candidate)
+                  ? candidate
+                  : path.resolve(target.laneWorktreePath, candidate);
+                try {
+                  return resolvePathWithinRoot(root, absoluteTarget, { allowMissing: true });
+                } catch {
+                  return null;
+                }
+              },
+            })
+          : null;
+        if (policyDecision === "deny") {
+          return { kind: "reject", feedback: "Denied by the host permission policy." };
+        }
+        if (!managedApprovalRequired && policyDecision === "allow") {
+          return { kind: "approve-once", approvedInteractively: false };
+        }
+        // When a host permissionPolicy returned "ask" (unlisted tool or downgraded
+        // plan/sandbox-bypass request), never let coarse mode presets silently
+        // auto-approve it; only read-only shell exemptions below still apply.
+        const policyRequiresAsk = policyDecision === "ask";
+        if (!managedApprovalRequired && !policyRequiresAsk && mode === "full-auto") {
           return { kind: "approve-once", approvedInteractively: false };
         }
         // Plan asks before every shell command. One that only reads (`git log`,
@@ -74986,7 +75020,7 @@ export function createAgentChatService(args: {
         // "requireApproval", "excluded" and judge errors still ask.
         const assistedRaw = prompt?.assistedApproval ?? request.assistedApproval;
         const assisted = assistedRaw && typeof assistedRaw === "object" ? assistedRaw as Record<string, unknown> : null;
-        if (!managedApprovalRequired && mode === "assisted" && assisted?.recommendation === "approve") {
+        if (!managedApprovalRequired && !policyRequiresAsk && mode === "assisted" && assisted?.recommendation === "approve") {
           return { kind: "approve-once", approvedInteractively: false };
         }
         // The reviewer itself failed (runtime 1.0.117 sends `recommendation:
@@ -75004,7 +75038,7 @@ export function createAgentChatService(args: {
             message: `Copilot's Assisted reviewer couldn't check this request, so ${BRAND.NAME} is asking you instead. Requests it can't review will ask, as in Ask.`,
           });
         }
-        if (!managedApprovalRequired && mode === "auto-edit" && (kind === "read" || kind === "write")) {
+        if (!managedApprovalRequired && !policyRequiresAsk && mode === "auto-edit" && (kind === "read" || kind === "write")) {
           const requestedPath = typeof request.fileName === "string" ? request.fileName : typeof request.path === "string" ? request.path : "";
           if (requestedPath) {
             // Real paths, so a symlink in the lane that points outside it still asks.

@@ -1,11 +1,12 @@
 import { MODEL_REGISTRY } from "../../../shared/modelRegistry";
 import type { ProductAnalyticsAiGeneration } from "../../../shared/types/productAnalytics";
 import { PROVIDER_VALUES } from "./productAnalyticsPolicy";
-import { TURN_FAILURE_KINDS, TURN_TRIGGERS } from "./agentTurnProductAnalytics";
+import { AI_PROVIDER_SOURCES, TURN_FAILURE_KINDS, TURN_TRIGGERS } from "./agentTurnProductAnalytics";
 
 let catalogModelIds: ReadonlySet<string> | null = null;
 const TURN_FAILURE_KIND_SET: ReadonlySet<string> = new Set(TURN_FAILURE_KINDS);
 const TURN_TRIGGER_SET: ReadonlySet<string> = new Set(TURN_TRIGGERS);
+const AI_PROVIDER_SOURCE_SET: ReadonlySet<string> = new Set(AI_PROVIDER_SOURCES);
 
 /**
  * A model id leaves the machine only when it names a model in ADE's built-in
@@ -70,6 +71,10 @@ export function sanitizeAiGenerationProperties(
   // Who started the turn: a restart resume or a wake failing is not a person's failed message.
   if (typeof payload.trigger === "string" && TURN_TRIGGER_SET.has(payload.trigger)) {
     properties.trigger = payload.trigger;
+  }
+  // Upstream source for multi-source harnesses (OpenCode: daex_free, opencode_zen_free, opencode_go, opencode_zen, byo).
+  if (typeof payload.providerSource === "string" && AI_PROVIDER_SOURCE_SET.has(payload.providerSource)) {
+    properties.provider_source = payload.providerSource;
   }
   return properties;
 }

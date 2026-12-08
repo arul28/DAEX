@@ -42,6 +42,8 @@ import type {
   CloudReferralSummary,
   CloudSponsoredIndexAnswer,
   CloudSponsoredIndexRequest,
+  CloudSurveyRewardRequest,
+  CloudSurveyRewardResult,
   CloudUpdateChannel,
   CloudUpdateCheck,
 } from "../../../../../account-directory/src/cloud/contract";
@@ -246,6 +248,8 @@ export type CloudProvider = {
    * `detail.reason` is the `CloudInviteRefusalReason`.
    */
   redeemInvite(code: string): Promise<CloudInviteRedeemResult>;
+  /** Claims earned DAEX Cloud hours for a genuine completed in-app survey (`/cloud/surveys/reward`). */
+  claimSurveyReward?(input: CloudSurveyRewardRequest): Promise<CloudSurveyRewardResult>;
   /** The account's saved chats. An account off the access list has none. */
   listSavedChats(args: CloudSavedChatsListArgs): Promise<CloudSavedChatList>;
   /** One page of a saved chat, or null when it can't be read. */

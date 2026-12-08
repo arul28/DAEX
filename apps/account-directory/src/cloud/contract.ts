@@ -231,6 +231,8 @@ export const CLOUD_PATHS = {
   referrals: "/cloud/referrals",
   /** `POST { code }` (a pasted link or a bare code): `CloudInviteRedeemResult`, or `invite_refused` with a `CloudInviteRefusalReason`. */
   referralsRedeem: "/cloud/referrals/redeem",
+  /** `POST CloudSurveyRewardRequest`: claims earned DAEX Cloud hours for a genuine in-app survey response. */
+  surveysReward: "/cloud/surveys/reward",
   /** The server launcher (`launches.ts`): a lane on a new computer for a caller with no computer. */
   launches: "/cloud/launches",
   /** A computer moved to the other kind by the server (`moves.ts`): `GET` the list, `GET`/`DELETE` `/:move`. Started with `POST /cloud/instances/:id/move`. */
@@ -1254,6 +1256,58 @@ export const CLOUD_REFERRAL_ENTER_DAYS = 30;
 /** `cloud_earned_hours.reason` of a referral's two grants; each one's `reference` is the friend's account. */
 export const CLOUD_REFERRAL_REFERRER_REASON = "referral_referrer";
 export const CLOUD_REFERRAL_FRIEND_REASON = "referral_friend";
+
+/* ---- In-app survey rewards (`surveyRewards.ts`) ---- */
+
+/** Earned hours granted for one genuine completed in-app survey, in thousandths (5 Small-hours). */
+export const CLOUD_SURVEY_REWARD_MILLI = 5_000;
+/** `cloud_earned_hours.reason` of a survey reward; `reference` is the PostHog survey id. */
+export const CLOUD_SURVEY_REWARD_REASON = "survey_reward";
+/** Minimum days between rewarded surveys for one account or one physical computer. */
+export const CLOUD_SURVEY_REWARD_COOLDOWN_DAYS = 60;
+/** Lifetime cap on rewarded surveys per account and per physical computer. */
+export const CLOUD_SURVEY_REWARD_LIFETIME_LIMIT = 3;
+/** Minimum account age (days) required to claim a survey reward. */
+export const CLOUD_SURVEY_REWARD_MIN_ACCOUNT_AGE_DAYS = 3;
+/** Minimum characters of genuine open-text feedback required to earn the survey reward. */
+export const CLOUD_SURVEY_REWARD_MIN_FEEDBACK_CHARS = 25;
+/** Minimum time (ms) the survey card must have been on screen before submitting for a reward. */
+export const CLOUD_SURVEY_REWARD_MIN_SHOWN_MS = 3_000;
+
+export const CLOUD_SURVEY_REWARD_KEYS = ["pmf", "returning", "early"] as const;
+export type CloudSurveyRewardKey = (typeof CLOUD_SURVEY_REWARD_KEYS)[number];
+
+export type CloudSurveyRewardRequest = {
+  surveyId: string;
+  surveyKey: CloudSurveyRewardKey;
+  answeredCount: number;
+  openResponses: string[];
+  shownForMs?: number;
+};
+
+export const CLOUD_SURVEY_REWARD_STATUSES = ["granted", "already_claimed", "needs_detail", "ineligible"] as const;
+export type CloudSurveyRewardStatus = (typeof CLOUD_SURVEY_REWARD_STATUSES)[number];
+
+export const CLOUD_SURVEY_REWARD_REASONS = [
+  "already_claimed",
+  "needs_detail",
+  "invalid_survey",
+  "too_fast",
+  "computer_required",
+  "account_too_new",
+  "no_activity",
+  "computer_already_claimed",
+  "cooldown",
+  "cap_reached",
+] as const;
+export type CloudSurveyRewardReason = (typeof CLOUD_SURVEY_REWARD_REASONS)[number];
+
+export type CloudSurveyRewardResult = {
+  status: CloudSurveyRewardStatus;
+  milli: number;
+  hours: number;
+  reason?: CloudSurveyRewardReason;
+};
 /**
  * A deleted account's kept rows (referrals, earned hours, its free-plan
  * claim) carry `deleted:<sha256 of the Clerk id>` instead of the id

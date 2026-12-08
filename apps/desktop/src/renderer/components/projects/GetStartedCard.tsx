@@ -64,7 +64,7 @@ export function useGetStartedState({ priorWork }: { priorWork: boolean | null })
   const projectDone = projects.length > 0;
   const chatDone = priorWork === true || launches.entries.some((entry) => Boolean(entry.record?.sessionId)) || cloudLanes.computers.length > 0
     || savedChats.length > 0;
-  const allDone = githubDone && projectDone && chatDone;
+  const allDone = projectDone && chatDone;
   // Unknown is not "to do": the card waits for the reads before it shows.
   const known = github.loaded && list.state === "ready" && launches.known && priorWork != null;
   useEffect(() => {
@@ -137,7 +137,7 @@ export function GetStartedCard({
         ? undefined
         : github.phase.kind === "failed"
           ? githubSignInFailureDetail(github.phase)
-          : `${BRAND.NAME} reads your repositories and opens pull requests with it.`,
+          : `Optional for public repos — connect for private repos and pull requests.`,
       state: githubDone ? "done" : connecting ? "running" : github.phase.kind === "failed" ? "failed" : "todo",
       action: githubDone ? undefined : (
         <button
@@ -155,7 +155,7 @@ export function GetStartedCard({
     {
       id: "project",
       title: projectDone && firstProject ? `Added ${firstProject.owner}/${firstProject.name}` : "Add a project",
-      hint: projectDone ? undefined : `Pick a repository. It stays on GitHub; ${BRAND.NAME} works on a copy.`,
+      hint: projectDone ? undefined : `Paste any public GitHub URL, or pick from your repositories once connected.`,
       state: projectDone ? "done" : "todo",
       action: projectDone ? undefined : (
         <button type="button" className={githubDone ? "kit-btn kit-btn-primary" : "kit-btn"} data-size="sm" onClick={onAddProject}>

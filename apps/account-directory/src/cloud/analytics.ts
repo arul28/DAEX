@@ -14,7 +14,7 @@ import { logCloud, type CloudEnv } from "./store";
  * time bucket, so a retry or a repeat inside the bucket stays one event.
  */
 
-export type CloudAction = "create" | "move" | "copy" | "tier_change" | "grow" | "delete" | "plan_change" | "refused";
+export type CloudAction = "create" | "move" | "copy" | "tier_change" | "grow" | "delete" | "plan_change" | "refused" | "survey_reward";
 /** Who an action came from. `stripe_backstop`: a plan change the Stripe backstop applied for an event that never came. */
 export type CloudActionOrigin = "person" | "agent" | "system" | "stripe_backstop";
 /** The refusals worth counting, as the codes and reasons the routes answer with. */

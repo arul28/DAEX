@@ -139,6 +139,7 @@ export const PROPERTIES = Object.freeze({
   AI_IS_ERROR: "$ai_is_error",
   AI_TOTAL_COST_USD: "$ai_total_cost_usd",
   AI_LATENCY: "$ai_latency",
+  PROVIDER_SOURCE: "provider_source",
   // The install on one computer (`machineTelemetryId.ts`), sent by builds after
   // 1.2.129. The distinct id is the person once they sign in, so it counts
   // people, not machines.
@@ -1477,6 +1478,23 @@ export const dashboardSpec = Object.freeze({
             breakdown: PROPERTIES.AI_PROVIDER,
           }),
         ),
+        insight(
+          "opencode-turns-by-source",
+          "OpenCode turns and failures by source",
+          "OpenCode `$ai_generation` turns over the last 30 days split by upstream `provider_source` (`daex_free`, `opencode_zen_free`, `opencode_go`, `opencode_zen`, `byo`) and outcome, so free-model upstream outages don't blend with OpenCode Go or BYO keys.",
+          trends({
+            series: [
+              eventNode(EVENTS.AI_GENERATION, "Turns", {
+                properties: [eventProperty(PROPERTIES.AI_PROVIDER, "opencode")],
+              }),
+            ],
+            breakdowns: [PROPERTIES.PROVIDER_SOURCE, PROPERTIES.OUTCOME],
+            dateFrom: "-30d",
+            interval: "day",
+            display: "ActionsBarValue",
+            breakdownLimit: 20,
+          }),
+        ),
       ],
     },
     {
@@ -1644,6 +1662,20 @@ export const dashboardSpec = Object.freeze({
             interval: "month",
             display: "ActionsPie",
             breakdown: PROPERTIES.SURVEY_RESPONSE,
+          }),
+        ),
+        insight(
+          "survey-rewards-granted",
+          "Survey rewards granted (+5 Cloud hrs)",
+          "Accounts that earned the +5 free DAEX Cloud hours reward for submitting thoughtful in-app survey feedback (`ade_cloud_action` with `action = survey_reward`).",
+          trends({
+            series: [
+              eventNode(EVENTS.CLOUD_ACTION, "Rewards granted", {
+                properties: [eventProperty(PROPERTIES.ACTION, "survey_reward")],
+              }),
+            ],
+            dateFrom: "-90d",
+            interval: "week",
           }),
         ),
         insight(

@@ -54,7 +54,10 @@ export function MarketingAnalyticsBridge() {
         captureFeature: captureMarketingFeature,
       });
     };
-    const onError = () => captureWindowError();
+    const onError = (event: ErrorEvent) => {
+      if (typeof event.message === "string" && event.message.startsWith("ResizeObserver loop")) return;
+      captureWindowError();
+    };
     const onUnhandledRejection = () => captureUnhandledRejection();
 
     document.addEventListener("click", onClick, { capture: true });
