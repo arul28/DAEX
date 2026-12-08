@@ -3901,9 +3901,10 @@ func buildWorkEventCards(
   // An open card (a question or an approval) after a quiet card of its turn:
   // the agent is not stuck, so a quiet card nobody acted on goes and its
   // Restart cannot end a turn that only waits on the person (desktop
-  // `dropUnansweredQuietCard`). An action under way or done keeps it.
+  // `dropUnansweredQuietCard`). An action under way or done keeps it; one
+  // whose latest receipt failed does not.
   var lastOpenCardIndexByTurn: [String: Int] = [:]
-  var lastActedRecoveryIndexByTurn: [String: Int] = [:]
+  var latestRecoveryByTurn: [String: (index: Int, failed: Bool)] = [:]
   // The chat's one live Resume offer (`turn_resumable`): a newer offer
   // replaces it, a withdrawal ends it.
   var liveResumableTurnId: String? = nil
@@ -3922,9 +3923,8 @@ func buildWorkEventCards(
       lastRecoveredIndexByTurn[turnId] = index
     }
     if case .codexTurnRecovery(_, let receipt, let turnId) = envelope.event,
-       receipt.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "failed",
        let turnId = normalizedWorkTurnId(turnId) {
-      lastActedRecoveryIndexByTurn[turnId] = index
+      latestRecoveryByTurn[turnId] = (index, receipt.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "failed")
     }
     switch envelope.event {
     case .approvalRequest(_, _, _, let turnId), .structuredQuestion(_, _, _, let turnId):
@@ -4009,7 +4009,7 @@ func buildWorkEventCards(
       if let recoveredAt = lastRecoveredIndexByTurn[turnId], recoveredAt > envelopeIndex { continue }
       if context.resumableReason == nil,
          let openAt = lastOpenCardIndexByTurn[turnId], openAt > envelopeIndex,
-         (lastActedRecoveryIndexByTurn[turnId] ?? -1) < envelopeIndex { continue }
+         latestRecoveryByTurn[turnId].map({ $0.index < envelopeIndex || $0.failed }) ?? true { continue }
       if context.resumableReason != nil, turnId != liveResumableTurnId,
          resumeProgressByTurn[turnId] != "recovering", resumeProgressByTurn[turnId] != "failed" { continue }
     }
