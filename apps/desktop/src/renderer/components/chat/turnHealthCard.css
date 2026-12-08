@@ -1,0 +1,116 @@
+/*
+ * The turn-health card (`TurnHealthCard.tsx`): one quiet row in a box. Logo,
+ * model, what happened, buttons. As wide as its content, never stretched;
+ * themed from the chat's own foreground so it sits right in light and dark.
+ */
+.ade-thc {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: fit-content;
+  max-width: min(100%, var(--chat-content-width, 52rem));
+  min-width: 0;
+  padding: 7px 7px 7px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 11%, transparent);
+  background: color-mix(in srgb, var(--color-fg) 3%, transparent);
+  font-size: calc(var(--chat-font-size, 14px) * 13 / 14);
+  line-height: 1.3;
+}
+.ade-thc-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+}
+.ade-thc-logo {
+  flex: none;
+  display: inline-flex;
+  line-height: 0;
+}
+.ade-thc-text {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.ade-thc-model {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+  color: var(--color-fg);
+}
+.ade-thc-what {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: color-mix(in srgb, var(--color-fg) 62%, transparent);
+}
+.ade-thc-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  /* On a narrow column the buttons wrap under the text, right-aligned. */
+  margin-left: auto;
+  padding-left: 4px;
+}
+.ade-thc-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 15%, transparent);
+  background: transparent;
+  color: var(--color-fg);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 120ms ease, filter 120ms ease;
+}
+.ade-thc-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--color-fg) 7%, transparent); }
+.ade-thc-btn-primary {
+  border-color: color-mix(in srgb, var(--color-fg) 10%, transparent);
+  background: var(--thc-fill);
+  color: var(--thc-ink);
+}
+.ade-thc-btn-primary:hover:not(:disabled) { background: var(--thc-fill); filter: brightness(1.07); }
+.ade-thc-btn:disabled { cursor: default; opacity: 0.5; }
+.ade-thc-btn[aria-busy="true"] { opacity: 0.85; }
+.ade-thc-btn:focus-visible,
+.ade-thc-icon:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--color-fg) 45%, transparent);
+  outline-offset: 2px;
+}
+.ade-thc-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: color-mix(in srgb, var(--color-fg) 60%, transparent);
+  cursor: pointer;
+}
+.ade-thc-icon:hover:not(:disabled) { background: color-mix(in srgb, var(--color-fg) 7%, transparent); }
+.ade-thc-icon:disabled { opacity: 0.4; cursor: default; }
+.ade-thc-more {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.ade-thc-note {
+  padding-left: 26px;
+  font-size: 12px;
+  color: color-mix(in srgb, var(--color-fg) 55%, transparent);
+}

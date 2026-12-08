@@ -1928,6 +1928,17 @@ extension WorkAgentCardLabels {
   static func resumeFailedHeadline(_ agent: String) -> String { "\(agent)'s turn failed" }
   static func resumeWorkerExitHeadline(_ agent: String) -> String { "\(agent) quit mid-turn" }
   static let resumeDetail = "Resume picks the turn up from its last saved step."
+  static let healthRestartShort = "Restart"
+  static func healthNoReplyShort(_ minutes: Int) -> String { "No reply for \(minutes) min" }
+  static func healthQuietShort(_ minutes: Int) -> String { "Quiet for \(minutes) min" }
+  static func healthNotRespondingShort(_ minutes: Int) -> String { "Not responding for \(minutes) min" }
+  static let healthStuckWaitingShort = "Stuck waiting on a card that never came"
+  static let healthNoReplyNoTime = "No reply"
+  static let healthQuietNoTime = "Gone quiet"
+  static let healthNotRespondingNoTime = "Not responding"
+  static let resumeStoppedShort = "Stopped mid-turn"
+  static let resumeFailedShort = "Turn failed"
+  static let resumeWorkerExitShort = "Quit mid-turn"
 }
 
 /// The turn-health card on the agent card frame (desktop `TurnHealthCard`):
@@ -1941,18 +1952,20 @@ struct WorkTurnHealthCardView: View {
   let card: WorkEventCardModel
   let sessionId: String
   let enabled: Bool
+  /// The chat's model ("Claude Haiku 5.5"); the provider's name when unknown.
+  var modelLabel: String? = nil
   let onRecover: (@MainActor (String, String, String) async throws -> String)?
 
   @State private var pendingAction: String?
   @State private var errorMessage: String?
+  @State private var moreOpen = false
   @Environment(\.colorScheme) private var colorScheme
 
   private var isResume: Bool { card.recoveryContext?.resumableReason != nil }
-  /// The provider's own colour, as on desktop; filled buttons use the
-  /// readable version (Cursor's near-black and Codex's warm white would vanish).
-  private var accent: Color { ADEColor.providerChatAccent(for: provider) }
+  /// The provider's own colour on the main button, made readable (Cursor's
+  /// near-black and Codex's warm white would vanish on one of the themes).
   private var primaryFill: (fill: Color, label: Color) {
-    ADEColor.readableAccentFill(accent, dark: colorScheme == .dark)
+    ADEColor.readableAccentFill(ADEColor.providerChatAccent(for: provider), dark: colorScheme == .dark)
   }
 
   private var providerName: String {
@@ -1964,12 +1977,9 @@ struct WorkTurnHealthCardView: View {
     card.recoveryContext?.providerNeutral == true ? card.recoveryContext?.provider : "codex"
   }
 
-  /// The host's actions, in the card's order, plus the one under way (the
-  /// host withdraws a Resume offer the moment the resume takes the chat).
-  private var actions: [String] {
-    var offered = Set(card.recoveryOptions)
-    if let busyAction { offered.insert(busyAction) }
-    return ["resume_turn", "restart_resume_thread", "wait", "steer", "interrupt_retry_same_thread"].filter(offered.contains)
+  private var title: String {
+    let label = modelLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return label.isEmpty ? providerName : label
   }
 
   /// The tapped action, or the one the host says is under way.
@@ -1978,6 +1988,21 @@ struct WorkTurnHealthCardView: View {
     guard let receipt = card.recoveryReceipt, receipt.state == "recovering" else { return nil }
     return workLegacyRecoveryAction(receipt.action) ?? receipt.action
   }
+
+  /// Offered by the host, plus the one under way (the host withdraws a
+  /// Resume offer the moment the resume takes the chat).
+  private func offered(_ action: String) -> Bool {
+    if busyAction == action { return true }
+    // A quiet card whose turn ended (a failed restart may have stopped it):
+    // its actions no longer apply; a failure still says why.
+    if card.recoveryTurnEnded && busyAction == nil { return false }
+    return card.recoveryOptions.contains(action)
+  }
+
+  /// In the row, secondary first and the main button last.
+  private var rowActions: [String] { ["wait", "restart_resume_thread", "resume_turn"].filter(offered) }
+  /// Codex's nudge and same-server retry, behind More.
+  private var moreActions: [String] { ["steer", "interrupt_retry_same_thread"].filter(offered) }
 
   private var failureText: String? {
     if let errorMessage { return errorMessage }
@@ -1992,154 +2017,135 @@ struct WorkTurnHealthCardView: View {
       && !(card.recoveryTurnId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
   }
 
-  private var headline: String {
+  /// What happened, in a few words (desktop `turnHealthSummary`).
+  private var summary: String {
     if isResume {
       switch card.recoveryContext?.resumableReason {
-      case "failed": return WorkAgentCardLabels.resumeFailedHeadline(providerName)
-      case "worker_exit": return WorkAgentCardLabels.resumeWorkerExitHeadline(providerName)
-      default: return WorkAgentCardLabels.resumeStoppedHeadline(providerName)
+      case "failed": return WorkAgentCardLabels.resumeFailedShort
+      case "worker_exit": return WorkAgentCardLabels.resumeWorkerExitShort
+      default: return WorkAgentCardLabels.resumeStoppedShort
       }
     }
     switch card.recoveryContext?.reason {
-    case "waiting_on_approval": return WorkAgentCardLabels.healthWaitingApprovalHeadline(providerName)
-    case "waiting_on_input": return WorkAgentCardLabels.healthWaitingInputHeadline(providerName)
-    case "no_progress": return WorkAgentCardLabels.healthQuietHeadline(providerName)
-    default: return WorkAgentCardLabels.healthSlowHeadline(providerName)
+    case "waiting_on_approval", "waiting_on_input": return WorkAgentCardLabels.healthStuckWaitingShort
+    case "runtime_state_unknown", "app_server_state_unknown":
+      return silentMinutes.map(WorkAgentCardLabels.healthNotRespondingShort) ?? WorkAgentCardLabels.healthNotRespondingNoTime
+    case "no_progress":
+      return silentMinutes.map(WorkAgentCardLabels.healthQuietShort) ?? WorkAgentCardLabels.healthQuietNoTime
+    default:
+      return silentMinutes.map(WorkAgentCardLabels.healthNoReplyShort) ?? WorkAgentCardLabels.healthNoReplyNoTime
     }
   }
 
-  private var timingSummary: String? {
-    guard !isResume,
-          let context = card.recoveryContext,
-          let detectedAt = context.detectedAt.flatMap(workActivityTimestamp) else {
-      return nil
-    }
-    var parts: [String] = []
-    if let turnStartedAt = context.turnStartedAt.flatMap(workActivityTimestamp) {
-      let elapsed = max(0, Int(detectedAt.timeIntervalSince(turnStartedAt)))
-      parts.append("Elapsed \(WorkActivityIndicator.formatElapsedSeconds(elapsed))")
-    }
-    if let lastProgressAt = context.lastProgressAt.flatMap(workActivityTimestamp) {
-      let inactive = max(0, Int(detectedAt.timeIntervalSince(lastProgressAt)))
-      parts.append("inactive \(WorkActivityIndicator.formatElapsedSeconds(inactive))")
-    }
-    return parts.isEmpty ? nil : parts.joined(separator: " · ")
+  /// Nil when the event carries no timing (older Codex events): the summary then says no number.
+  private var silentMinutes: Int? {
+    guard let context = card.recoveryContext,
+          let detected = context.detectedAt.flatMap(workActivityTimestamp),
+          let last = context.lastProgressAt.flatMap(workActivityTimestamp) else { return nil }
+    return max(1, Int((detected.timeIntervalSince(last) / 60).rounded()))
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 9) {
-      header
-      if let body = card.body, !body.isEmpty {
-        Text(body)
-          .font(.footnote)
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
+    VStack(alignment: .leading, spacing: 8) {
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 10) {
+          identity
+          Spacer(minLength: 12)
+          buttons(fill: false)
+        }
+        // Too narrow for one row: the buttons share the width under the text.
+        VStack(alignment: .leading, spacing: 10) {
+          identity
+          buttons(fill: true)
+            .padding(.leading, 28)
+        }
       }
-      // Only on cards from older hosts, which restarted once on their own.
-      if card.recoveryContext?.automaticRecoveryAttempted == true {
-        Text("\(Brand.name) already tried one automatic restart. It will not restart again without you.")
-          .font(.caption)
-          .foregroundStyle(ADEColor.textMuted)
-          .fixedSize(horizontal: false, vertical: true)
+      if (moreOpen || moreActions.contains(busyAction ?? "")) && !moreActions.isEmpty {
+        HStack(spacing: 8) {
+          ForEach(moreActions, id: \.self) { actionButton($0, fill: true) }
+        }
+        .padding(.leading, 28)
       }
       if let failureText {
-        Label(failureText, systemImage: "xmark.circle.fill")
+        Text(failureText)
           .font(.caption)
           .foregroundStyle(ADEColor.danger)
           .fixedSize(horizontal: false, vertical: true)
-          .accessibilityAddTraits(.isStaticText)
+          .padding(.leading, 28)
       }
-      if !actions.isEmpty {
-        ViewThatFits(in: .horizontal) {
-          HStack(spacing: 8) { actionButtons(mainActions) }
-          VStack(alignment: .leading, spacing: 8) { actionButtons(mainActions) }
-        }
-        if !quietActions.isEmpty {
-          HStack(spacing: 4) { actionButtons(quietActions) }
-        }
-        if !canRecover {
-          Text(enabled ? "Update or reconnect the paired machine to use these actions." : "Reconnect to the paired machine to use these actions.")
-            .font(.caption2)
-            .foregroundStyle(ADEColor.textMuted)
-        }
-      }
-      if let timingSummary {
-        Text(timingSummary)
-          .font(.caption2.monospacedDigit())
+      if !rowActions.isEmpty || !moreActions.isEmpty, !canRecover {
+        Text(enabled ? "Update or reconnect the paired machine to use these actions." : "Reconnect to the paired machine to use these actions.")
+          .font(.caption2)
           .foregroundStyle(ADEColor.textMuted)
+          .padding(.leading, 28)
       }
     }
-    .padding(12)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(ADEColor.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    .padding(.vertical, 9)
+    .padding(.leading, 12)
+    .padding(.trailing, 9)
+    .background(ADEColor.cardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     .overlay(
-      RoundedRectangle(cornerRadius: 14, style: .continuous)
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
         .stroke(ADEColor.glassBorder, lineWidth: 1)
     )
     .accessibilityElement(children: .contain)
-    .accessibilityLabel(headline)
+    .accessibilityLabel("\(title): \(summary)")
   }
 
-  private var header: some View {
-    HStack(alignment: .top, spacing: 9) {
-      // The provider's real logo is the tile; the state is a small glyph by the headline.
+  private var identity: some View {
+    HStack(spacing: 10) {
       WorkProviderBareLogo(
         provider: provider,
         fallbackSymbol: providerIcon(provider ?? ""),
-        tint: accent,
-        size: 17
+        tint: ADEColor.providerChatAccent(for: provider),
+        size: 18
       )
-      .frame(width: 28, height: 28)
-      .background(ADEColor.textSecondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
       .accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: 2) {
-        Text(providerName)
-          .font(.caption2)
+      VStack(alignment: .leading, spacing: 1) {
+        Text(title)
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(1)
+        Text(summary)
+          .font(.footnote)
           .foregroundStyle(ADEColor.textSecondary)
-        HStack(alignment: .firstTextBaseline, spacing: 5) {
-          Image(systemName: isResume ? "arrow.clockwise" : "hourglass")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(ADEColor.textMuted)
-            .accessibilityHidden(true)
-          Text(headline)
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(2)
-        }
+          .lineLimit(1)
       }
-      Spacer(minLength: 0)
     }
   }
 
-  /// Nudge and retry: small text buttons on their own row.
-  private var quietActions: [String] {
-    actions.filter { $0 == "steer" || $0 == "interrupt_retry_same_thread" }
-  }
-
-  private var mainActions: [String] {
-    actions.filter { !quietActions.contains($0) }
-  }
-
-  @ViewBuilder
-  private func actionButtons(_ list: [String]) -> some View {
-    ForEach(list, id: \.self) { action in
-      actionButton(action)
+  private func buttons(fill: Bool) -> some View {
+    HStack(spacing: 8) {
+      if !moreActions.isEmpty {
+        Button {
+          moreOpen.toggle()
+        } label: {
+          Image(systemName: "ellipsis")
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(ADEColor.textSecondary)
+            .frame(width: 34, height: 34)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canRecover || busyAction != nil)
+        .accessibilityLabel("More actions")
+      }
+      ForEach(rowActions, id: \.self) { actionButton($0, fill: fill) }
     }
   }
 
   private func labels(for action: String) -> (label: String, busy: String) {
     switch action {
     case "resume_turn": return (WorkAgentCardLabels.healthResume, WorkAgentCardLabels.healthResuming)
-    case "restart_resume_thread": return (WorkAgentCardLabels.healthRestart(providerName), WorkAgentCardLabels.restarting)
+    case "restart_resume_thread": return (WorkAgentCardLabels.healthRestartShort, WorkAgentCardLabels.restarting)
     case "steer": return (WorkAgentCardLabels.healthNudge, WorkAgentCardLabels.healthNudging)
     case "interrupt_retry_same_thread": return (WorkAgentCardLabels.healthRetry, WorkAgentCardLabels.healthRetrying)
     default: return (WorkAgentCardLabels.healthKeepWaiting, WorkAgentCardLabels.healthKeepWaiting)
     }
   }
 
-  private func actionButton(_ action: String) -> some View {
+  private func actionButton(_ action: String, fill: Bool = false) -> some View {
     let primary = action == "resume_turn" || action == "restart_resume_thread"
-    let quiet = action == "steer" || action == "interrupt_retry_same_thread"
     let busy = busyAction == action
     let text = labels(for: action)
     return Button {
@@ -2153,20 +2159,21 @@ struct WorkTurnHealthCardView: View {
           .font(.footnote.weight(.semibold))
           .lineLimit(1)
       }
-      .foregroundStyle(primary ? primaryFill.label : quiet ? ADEColor.textSecondary : ADEColor.textPrimary)
-      .padding(.horizontal, 12)
-      .frame(minHeight: 44)
+      .foregroundStyle(primary ? primaryFill.label : ADEColor.textPrimary)
+      .padding(.horizontal, 13)
+      .frame(maxWidth: fill ? .infinity : nil, minHeight: 34)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .background(
-      primary ? primaryFill.fill.opacity(busy ? 0.6 : 1) : Color.clear,
-      in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+      primary ? primaryFill.fill : Color.clear,
+      in: RoundedRectangle(cornerRadius: 9, style: .continuous)
     )
     .overlay(
-      RoundedRectangle(cornerRadius: 10, style: .continuous)
-        .stroke(primary || quiet ? Color.clear : ADEColor.glassBorder, lineWidth: 1)
+      RoundedRectangle(cornerRadius: 9, style: .continuous)
+        .stroke(primary ? Color.clear : ADEColor.glassBorder, lineWidth: 1)
     )
+    .opacity(!canRecover || (busyAction != nil && !busy) ? 0.5 : 1)
     .disabled(!canRecover || busyAction != nil)
     .accessibilityLabel(text.label)
   }
@@ -2187,6 +2194,22 @@ struct WorkTurnHealthCardView: View {
       errorMessage = error.localizedDescription
     }
   }
+}
+
+/// The chat's model for a turn-health card, when the card is about this
+/// chat's provider; nil (the card shows the provider's name) otherwise, as for
+/// a subagent's card mirrored into its parent.
+func workTurnHealthModelLabel(card: WorkEventCardModel, chat: WorkChatSummaryRenderContext, sessionId: String) -> String? {
+  // A subagent's card mirrored into this chat names its own chat's session.
+  if let owner = card.recoverySessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+     !owner.isEmpty, owner != sessionId {
+    return nil
+  }
+  let context = card.recoveryContext
+  let cardProvider = (context?.providerNeutral == true ? context?.provider : "codex") ?? ""
+  guard !chat.model.isEmpty,
+        cardProvider.lowercased() == chat.provider.lowercased() else { return nil }
+  return workKnownModelDisplayName(chat.modelId ?? chat.model) ?? workKnownModelDisplayName(chat.model) ?? shortModelLabel(chat.model)
 }
 
 /// The quiet card's button labels. One card for every provider: Restart names

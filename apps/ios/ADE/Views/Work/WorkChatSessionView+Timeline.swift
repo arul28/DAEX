@@ -736,6 +736,9 @@ extension WorkChatSessionView {
         card: card,
         sessionId: card.recoverySessionId ?? session.id,
         enabled: isLive,
+        // The chat's own model, when the card is about this chat's provider
+        // (a subagent's mirrored card names its provider instead).
+        modelLabel: workTurnHealthModelLabel(card: card, chat: chatSummaryContext, sessionId: session.id),
         onRecover: onRecoverCodexTurn
       )
     } else if card.kind == "modelHandoff", card.metadata.count == 2 {

@@ -5069,6 +5069,8 @@ private struct WorkTurnHealthPreviewGallery: View {
     )
   }
 
+  private static let modelLabels = ["cursor": "Composer 2.5", "codex": "GPT-5.6 Sol", "claude": "Claude Haiku 5.5"]
+
   private let cards: [WorkEventCardModel] = [
     Self.resume("resume", reason: "stopped"),
     Self.resume("resuming", reason: "worker_exit", receipt: WorkCodexRecoveryReceipt(
@@ -5090,7 +5092,12 @@ private struct WorkTurnHealthPreviewGallery: View {
     ScrollView {
       VStack(spacing: 14) {
         ForEach(cards, id: \.id) { card in
-          WorkTurnHealthCardView(card: card, sessionId: "chat-1", enabled: true) { _, _, _ in "" }
+          WorkTurnHealthCardView(
+            card: card,
+            sessionId: "chat-1",
+            enabled: true,
+            modelLabel: Self.modelLabels[card.recoveryContext?.provider ?? ""]
+          ) { _, _, _ in "" }
         }
       }
       .padding(16)

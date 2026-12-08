@@ -2375,6 +2375,9 @@ struct WorkEventCardModel: Identifiable, Hashable {
   /// On a turn-health card: the progress of the action taken on it
   /// (`recovering`, `failed`), so the card shows it in place.
   var recoveryReceipt: WorkCodexRecoveryReceipt?
+  /// A quiet card whose own turn already ended in this transcript: its
+  /// actions no longer apply (desktop `turnEnded`).
+  var recoveryTurnEnded = false
   /// Aggregated, low-noise diagnostics disclosed from "Turn details" instead
   /// of rendering each routine moderation or optional integration event.
   let diagnosticModerationChecks: Int

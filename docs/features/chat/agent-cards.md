@@ -264,14 +264,17 @@ tools pane when the chat is on Work, otherwise in the system browser.
 
 ## Turn health
 
-One card body, `turn_health`, on the same frame as every other card
-(`TurnHealthCard.tsx`, the iPhone's `WorkTurnHealthCardView`), in its calm
-form (`ade-acf-calm`): flat, with no gradient, glow or entrance motion; the
-provider's own logo as the tile; the provider's own colour on the main button
-(`readableAccentOnAgentCard` / `ADEColor.readableAccentFill`, which fall back
-to the card's ink when a brand colour such as Cursor's near-black cannot be
-seen); and the card's state as a small glyph by the headline. It draws two
-things:
+One card body, `turn_health` (`TurnHealthCard.tsx`, the iPhone's
+`WorkTurnHealthCardView`): **one compact row in a box**, as wide as its
+content. The provider's logo, the model ("Claude Haiku 5.5"; the provider's
+name when the model is unknown or the card is a subagent's), what happened in
+a few words ("No reply for 2 min", "Stopped mid-turn"), and the buttons:
+Keep waiting, then the main one (Restart or Resume) in the provider's own
+colour (`readableAccentOnAgentCard` / `ADEColor.readableAccentFill`, which
+fall back to the card's ink when a brand colour such as Cursor's near-black
+cannot be seen). Codex's nudge and retry sit behind More. A failure shows on
+a small line under the row. On a narrow iPhone the buttons move under the
+text and share its width. It draws two things:
 
 - **The quiet card** (`turn_health`): Restart / Keep waiting for every
   provider, plus Codex's Send nudge and Retry same server. The quiet watch
@@ -305,6 +308,12 @@ Rules:
 - **The legacy `codex_turn_stalled`** is built in one place on the host
   (`legacyCodexStallFor`) and still sent beside a Codex quiet card for
   iPhones that draw only it. Current clients ignore it.
+- **A frozen Codex app-server:** when the app-server answers neither stall
+  probe (`thread/read` and `thread/turns/list` both time out; an error reply
+  counts as an answer), DAEX's own record of open
+  work (a command it saw start) no longer holds the card off, since a frozen
+  app-server never reports that work ending. The card goes up with `reason:
+  "runtime_state_unknown"` ("Not responding for N min").
 - **Codex's dead watch:** when Codex reports `waitingOnApproval` /
   `waitingOnUserInput` but no card is open, the watch re-arms once; still no
   card a threshold later, and the quiet card goes up (`reason:
@@ -374,6 +383,17 @@ Rules:
 | `waking` | Waking `<machine>`… |
 | `endedOnRestart` | This request ended when DAEX restarted |
 | `healthRestart` | Restart `<agent>` |
+| `healthRestartShort` | Restart |
+| `healthNoReplyShort` | No reply for `<n>` min |
+| `healthQuietShort` | Quiet for `<n>` min |
+| `healthNotRespondingShort` | Not responding for `<n>` min |
+| `healthStuckWaitingShort` | Stuck waiting on a card that never came |
+| `healthNoReplyNoTime` | No reply (iPhone, an older event with no timing) |
+| `healthQuietNoTime` | Gone quiet (iPhone, as above) |
+| `healthNotRespondingNoTime` | Not responding (iPhone, as above) |
+| `resumeStoppedShort` | Stopped mid-turn |
+| `resumeFailedShort` | Turn failed |
+| `resumeWorkerExitShort` | Quit mid-turn |
 | `healthKeepWaiting` | Keep waiting |
 | `healthNudge` | Send nudge |
 | `healthNudging` | Nudging… |
