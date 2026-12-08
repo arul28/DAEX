@@ -3753,6 +3753,24 @@ describe("ADE Cloud server launcher", () => {
     expect((await clerkEmail("ema_retry", {}, { ip_address: "198.51.100.10" })).status).toBe(502);
     expect((await clerkEmail("ema_retry", {}, { ip_address: "198.51.100.10" })).status).toBe(200);
     expect(sent().slice(-2).map((call) => call.idempotencyKey)).toEqual(["clerk-email/ema_retry", "clerk-email/ema_retry"]);
+
+    // A refusal logs Resend's reason (Sentry gets the same detail) with the person's address taken out.
+    const logged = vi.spyOn(console, "log");
+    harness.net.once.push({
+      match: /POST https:\/\/api\.resend\.com\/emails$/,
+      reply: harness.net.reply({ name: "validation_error", message: "Invalid `to` field: owner@example.test is not allowed." }, 422),
+    });
+    expect((await clerkEmail("ema_refused", {}, { ip_address: "198.51.100.11" })).status).toBe(502);
+    const refused = logged.mock.calls.map(([line]) => String(line)).filter((line) => line.includes("cloud.new_device_email_refused"));
+    expect(refused).toHaveLength(1);
+    expect(JSON.parse(refused[0]!)).toEqual(expect.objectContaining({ status: 422, resendError: "validation_error", resendMessage: "Invalid `to` field: <address> is not allowed." }));
+    expect(refused[0]).not.toContain("owner@example.test");
+
+    // A smoke account at example.com, which Resend refuses: nothing is sent, and Clerk is not asked to deliver it again.
+    const before = sent().length;
+    expect(await (await clerkEmail("ema_smoke", { to_email_address: "ci-smoke@example.com" }, { ip_address: "198.51.100.12" })).json())
+      .toEqual({ delivered: "none", reason: "example_address" });
+    expect(sent()).toHaveLength(before);
   });
 
   it("a Retry holds the failed launch while it deletes its computer: that computer's reports and a second start change nothing, the launch starts again with a new deadline", async () => {
