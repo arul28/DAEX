@@ -67,6 +67,25 @@ describe("createAgentChatService", () => {
       expect(JSON.stringify(steerRequest?.params)).toContain("briefly report your current progress");
     });
 
+    it("counts a click refused as busy and the failing action it raced, once each", async () => {
+      const recovered: Array<{ outcome: string }> = [];
+      const { service } = createService({ onTurnRecovered: (event: { outcome: string }) => recovered.push(event) });
+      const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.6-sol" });
+      await service.sendMessage({ sessionId: session.id, text: "Keep working." }, { awaitDispatch: true });
+      mockState.codexResponseOverrides.set("turn/steer", () => ({ error: { code: -32000, message: "steer refused" } }));
+
+      // Two devices nudge the same stalled turn at once: the second is refused
+      // as busy while the first is still running, and then the first fails.
+      const [first, second] = await Promise.allSettled([
+        service.recoverTurn({ sessionId: session.id, turnId: "turn-1", action: "nudge" }),
+        service.recoverTurn({ sessionId: session.id, turnId: "turn-1", action: "nudge" }),
+      ]);
+
+      expect(first.status).toBe("rejected");
+      expect(second.status).toBe("rejected");
+      expect(recovered.map((event) => event.outcome)).toEqual(["failed", "failed"]);
+    });
+
     it("finalizes the adopted Codex turn before retrying recovery", async () => {
       const { service } = createService();
       const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.6-sol" });

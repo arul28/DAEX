@@ -147,12 +147,12 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
   /** Card actions running, keyed `sessionId:turnId`, for every provider. */
   const recoveriesInFlight = new Set<string>();
   /**
-   * Clicks running through `recoverTurn`, keyed `sessionId:turnId`, and those
-   * among them whose analytics outcome their progress already reported. Both
-   * hold an entry only while that call runs.
+   * Clicks running through `recoverTurn`, per `sessionId:turnId`, oldest
+   * first. Each call owns its own entry (whether its progress already
+   * reported its analytics outcome) and removes only that entry, so a click
+   * refused as busy never touches the click that is running.
    */
-  const clicksInFlight = new Set<string>();
-  const outcomesRecorded = new Set<string>();
+  const clicksInFlight = new Map<string, Array<{ reported: boolean }>>();
 
   /** A person's click the host refused before it ran: one `failed` outcome. */
   const noteRefusedClick = (managed: TManaged, action: AgentChatTurnRecoveryAction): void => {
@@ -418,8 +418,10 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     };
     emitTo(managed);
     if (args.state !== "recovering" && action !== "resume_turn" && !args.automatic) {
-      const clickKey = `${managed.session.id}:${args.turnId.trim()}`;
-      if (clicksInFlight.has(clickKey)) outcomesRecorded.add(clickKey);
+      // The running click is the oldest one not yet reported: a refused click
+      // never emits progress.
+      const running = clicksInFlight.get(`${managed.session.id}:${args.turnId.trim()}`)?.find((click) => !click.reported);
+      if (running) running.reported = true;
       deps.onRecoveryOutcome?.(managed, { action, outcome: args.state === "recovered" ? "completed" : "failed" });
     }
     // A quiet card is mirrored into the orchestration parent (`postCard`), so
@@ -506,8 +508,8 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     // A click refused before any progress (the turn ended meanwhile, another
     // action runs) is still one click: counted as failed, once.
     const clickKey = `${managed.session.id}:${args.turnId.trim()}`;
-    outcomesRecorded.delete(clickKey);
-    clicksInFlight.add(clickKey);
+    const click = { reported: false };
+    clicksInFlight.set(clickKey, [...(clicksInFlight.get(clickKey) ?? []), click]);
     try {
       if (managed.session.provider === "codex") {
         const result = await deps.recoverCodexTurn({
@@ -519,11 +521,12 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       }
       return await recoverQuietTurn(managed, args);
     } catch (error) {
-      if (!outcomesRecorded.has(clickKey)) noteRefusedClick(managed, action);
+      if (!click.reported) noteRefusedClick(managed, action);
       throw error;
     } finally {
-      clicksInFlight.delete(clickKey);
-      outcomesRecorded.delete(clickKey);
+      const remaining = (clicksInFlight.get(clickKey) ?? []).filter((entry) => entry !== click);
+      if (remaining.length) clicksInFlight.set(clickKey, remaining);
+      else clicksInFlight.delete(clickKey);
     }
   };
 
@@ -546,7 +549,6 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       cardTurnIds.clear();
       recoveriesInFlight.clear();
       clicksInFlight.clear();
-      outcomesRecorded.clear();
     },
   };
 }
