@@ -974,6 +974,11 @@ type CollapseTranscriptContext = {
   /** Approval / question item ids that already received `pending_input_resolved`. */
   resolvedInputItemIds: Set<string>;
   /**
+   * Turns where a question or approval opened after the turn's quiet card: a
+   * restart on that card that fails then removes it (`dropUnansweredQuietCard`).
+   */
+  openCardTurnIds: Set<string>;
+  /**
    * What was live when each turn's `done` arrived, keyed by turn id. Taken once
    * (the first `done` for a turn wins) while events replay in order, so the
    * turn fold's keep-visible decision is sticky and a reload reproduces it.
@@ -1114,6 +1119,7 @@ export function createCollapseTranscriptContext(
     backgroundJobRowIndexByKey: new Map(),
     systemNoticeSignatures: new Set(),
     resolvedInputItemIds: new Set(),
+    openCardTurnIds: new Set(),
     turnEndSnapshots: new Map(),
     eventRowKeyOrdinals: new RowKeyOrdinals(),
     foreignTurnEndKeys: new Set(),
@@ -1157,6 +1163,7 @@ function cloneCollapseTranscriptContext(context: CollapseTranscriptContext): Col
     backgroundJobRowIndexByKey: new Map(context.backgroundJobRowIndexByKey),
     systemNoticeSignatures: new Set(context.systemNoticeSignatures),
     resolvedInputItemIds: new Set(context.resolvedInputItemIds),
+    openCardTurnIds: new Set(context.openCardTurnIds),
     turnEndSnapshots: new Map(context.turnEndSnapshots),
     eventRowKeyOrdinals: context.eventRowKeyOrdinals.fork(),
     foreignTurnEndKeys: new Set(context.foreignTurnEndKeys),
@@ -3563,7 +3570,11 @@ export function appendCollapsedChatTranscriptEvent(
   // those stopped being written): a bare "Accepted" card per tool call, with
   // the tool's own row already beside it (ADE-303).
   if (event.type === "approval_request" && readRecord(event.detail)?.autoApproved === true) return;
-  if (event.type === "approval_request" && event.turnId?.trim()) dropUnansweredQuietCard(rows, context, event.turnId.trim());
+  if ((event.type === "approval_request" || event.type === "structured_question") && event.turnId?.trim()) {
+    const turnKey = event.turnId.trim();
+    context?.openCardTurnIds.add(turnKey);
+    dropUnansweredQuietCard(rows, context, turnKey);
+  }
 
   if (event.type === "user_message") {
     const steerId = event.steerId?.trim();
@@ -3803,6 +3814,11 @@ export function appendCollapsedChatTranscriptEvent(
       const card = rows[cardIndex]!;
       if (event.type === "turn_recovery" && card.event.type === "turn_health_card") {
         rows[cardIndex] = { ...card, timestamp: envelope.timestamp, event: { ...card.event, recovery: event } };
+        // A restart that failed while a question waits in its turn: the card
+        // would offer Restart on a turn that only waits on the person.
+        if (event.state === "failed" && card.event.health.type === "turn_health" && context?.openCardTurnIds.has(turnKey)) {
+          dropUnansweredQuietCard(rows, context, turnKey);
+        }
       }
       return;
     }
@@ -3845,6 +3861,8 @@ export function appendCollapsedChatTranscriptEvent(
       }
       return;
     }
+    // A new silence after the open card was answered: its card stays.
+    context?.openCardTurnIds.delete(turnKey);
     context?.stalledRowIndexByTurn.set(lookup, rows.length);
     rows.push({
       key: `turn-health:${turnKey}:${event.detectedAt}`,
