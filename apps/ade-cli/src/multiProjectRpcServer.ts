@@ -20,7 +20,7 @@ import { isInsideTempFolder } from "../../desktop/src/main/services/shared/pathC
 import { checkHostReachability } from "./services/sync/hostReachabilityCheck";
 import { ACTION_NOT_CALLABLE_CODE, encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
 import { captureError } from "../../desktop/src/shared/sentry/capture";
-import { markExpected } from "../../desktop/src/shared/expectedError";
+import { expectedErrorKind, markExpected } from "../../desktop/src/shared/expectedError";
 import { createAdeRpcRequestHandler } from "./adeRpcServer";
 import { conditionalActionResult } from "./conditionalActionResult";
 import { CONDITIONAL_ACTION_IF_NONE_MATCH_PARAM, CONDITIONAL_ACTION_PARAM } from "../../desktop/src/shared/conditionalActionResult";
@@ -3553,7 +3553,10 @@ export function createMultiProjectRpcRequestHandler(
       : error.kind === "policy" || error.kind === "role"
         ? JsonRpcErrorCode.policyDenied
         : JsonRpcErrorCode.toolFailed;
-    return new JsonRpcError(code, error.message, { code: error.code });
+    const rpcError = new JsonRpcError(code, error.message, { code: error.code });
+    const expected = expectedErrorKind(error);
+    if (expected) markExpected(rpcError, expected);
+    return rpcError;
   };
 
   /**

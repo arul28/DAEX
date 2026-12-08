@@ -51,6 +51,11 @@ function assetResponse(response) {
 const POSTHOG_CAPTURE_ORIGIN = "https://us.i.posthog.com";
 const ANALYTICS_PATHS = new Set(["/_t/batch/"]);
 const ANALYTICS_MAX_BYTES = 64 * 1024;
+const ALLOWED_FETCH_MODES = new Set(["cors", "same-origin"]);
+const BOT_USER_AGENT_PATTERN =
+  /(?:(?:bot|crawler|spider|slurp|headless|scraper|fetcher)\b|HeadlessChrome|Playwright|Puppeteer|Selenium|PhantomJS|Perplexity-User|Claude-User|ChatGPT-User|OAI-SearchBot|GPTBot|Anthropic-AI|facebookexternalhit|TelegramBot|Slackbot|Discordbot|LinkedInBot|Applebot|bingbot|Googlebot|YandexBot|Baiduspider|DuckDuckBot|Embedly|Pinterestbot|redditbot|curl\/|wget\/|python-requests|python-urllib|Go-http-client|Java\/|okhttp|axios\/|node-fetch|undici|libwww-perl|Scrapy|Apache-HttpClient)/i;
+/** Legacy EdgeHTML (`Edge/12…18`) ended at Chrome/70; paired with Chrome/80+ it is a spoofed scraper UA. */
+const IMPOSSIBLE_EDGEHTML_CHROME_UA = /\bChrome\/(?:[89]\d|[1-9]\d{2,})\b.*\bEdge\/1\d\./i;
 
 function plain(status, text) {
   return new Response(`${text}\n`, {
@@ -63,9 +68,43 @@ function plain(status, text) {
   });
 }
 
+function isBotOrScraperRequest(request) {
+  const userAgent = (request.headers.get("User-Agent") ?? "").trim();
+  if (!userAgent) return true;
+  if (BOT_USER_AGENT_PATTERN.test(userAgent) || IMPOSSIBLE_EDGEHTML_CHROME_UA.test(userAgent)) {
+    return true;
+  }
+  const cf = request.cf;
+  if (cf && typeof cf === "object") {
+    const bot = cf.botManagement;
+    if (bot && typeof bot === "object") {
+      if (bot.verifiedBot === true) return true;
+      if (typeof bot.score === "number" && Number.isFinite(bot.score) && bot.score < 30) return true;
+    }
+    if (typeof cf.clientTrustScore === "number" && Number.isFinite(cf.clientTrustScore) && cf.clientTrustScore < 30) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSameOriginBrowserAnalyticsRequest(request, url) {
+  const origin = (request.headers.get("Origin") ?? "").trim();
+  if (!origin || origin !== url.origin) return false;
+  const fetchSite = (request.headers.get("Sec-Fetch-Site") ?? "").trim().toLowerCase();
+  if (fetchSite !== "same-origin") return false;
+  const fetchMode = (request.headers.get("Sec-Fetch-Mode") ?? "").trim().toLowerCase();
+  if (!ALLOWED_FETCH_MODES.has(fetchMode)) return false;
+  const contentType = (request.headers.get("Content-Type") ?? "").trim().toLowerCase();
+  if (!contentType.startsWith("application/json")) return false;
+  return true;
+}
+
 async function analyticsResponse(request, url) {
   if (!ANALYTICS_PATHS.has(url.pathname)) return plain(404, "Not found");
   if (request.method !== "POST") return plain(405, "Method not allowed");
+  if (!isSameOriginBrowserAnalyticsRequest(request, url)) return plain(403, "Forbidden");
+  if (isBotOrScraperRequest(request)) return plain(403, "Forbidden");
   const declared = Number(request.headers.get("Content-Length") ?? "");
   if (Number.isFinite(declared) && declared > ANALYTICS_MAX_BYTES) return plain(413, "Too large");
   const body = await request.arrayBuffer();

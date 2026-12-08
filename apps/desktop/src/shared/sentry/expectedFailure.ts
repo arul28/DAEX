@@ -238,6 +238,10 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   new RegExp(String.raw`^The lane folder is outside ${PRODUCT_NAME_PATTERN}'s managed worktree folder\.$`),
   /^Missing confirmation: /,
   /^sessionId is required\.$/,
+  // Added from Sentry traffic, 2026-12-08. Marked where thrown now; patterns
+  // cover desktop IPC / older brains across RPC.
+  new RegExp(String.raw`^Refusing to access ${PRODUCT_NAME_PATTERN} runtime paths$`),
+  /^This (?:scout|bot) has no chat yet\. Open it once to start one\.$/,
 ];
 
 /**

@@ -2219,11 +2219,13 @@ export function createPrService({
   const allPrRows = (sql: string, params: SqlValue[]): PullRequestRow[] =>
     db.all<PullRequestRow>(sql, params).map(withSyncedAtOverlay);
 
-  const getRowById = (prId: string): PullRequestRow | null =>
-    getPrRow(
+  const getRowById = (prId: string): PullRequestRow | null => {
+    if (typeof prId !== "string" || !prId.trim()) return null;
+    return getPrRow(
       `select ${PR_COLUMNS} from pull_requests where id = ? and project_id = ? limit 1`,
       [prId, projectId]
     );
+  };
 
   const getRowForRepoPr = (repoOwner: string, repoName: string, prNumber: number): PullRequestRow | null => {
     const exact = getPrRow(
@@ -2729,6 +2731,9 @@ export function createPrService({
   const resolvePrTarget = (
     prId: string,
   ): { repo: GitHubRepoRef; prNumber: number; row: PullRequestRow | null } => {
+    if (typeof prId !== "string" || !prId.trim()) {
+      throw new AdeExpectedError("invalid_argument: prId is required.", "user");
+    }
     const coords = parseSyntheticGithubPrId(prId);
     if (coords) {
       return {
@@ -9851,15 +9856,23 @@ export function createPrService({
   };
 
   const retargetBase = async (prId: string, baseBranch: string): Promise<void> => {
-    const row = getRow(prId);
-    if (!row) throw new Error(`PR not found: ${prId}`);
+    const normalizedPrId = typeof prId === "string" ? prId.trim() : "";
+    if (!normalizedPrId) {
+      throw new AdeExpectedError("invalid_argument: pr.retargetBase requires prId.", "user");
+    }
+    const normalizedBaseBranch = typeof baseBranch === "string" ? baseBranch.trim() : "";
+    if (!normalizedBaseBranch) {
+      throw new AdeExpectedError("invalid_argument: pr.retargetBase requires baseBranch.", "user");
+    }
+    const row = getRow(normalizedPrId);
+    if (!row) throw new Error(`PR not found: ${normalizedPrId}`);
     const repo: GitHubRepoRef = { owner: row.repo_owner, name: row.repo_name };
     await githubService.apiRequest({
       method: "PATCH",
       path: `/repos/${repo.owner}/${repo.name}/pulls/${Number(row.github_pr_number)}`,
-      body: { base: baseBranch }
+      body: { base: normalizedBaseBranch }
     });
-    await refreshOne(prId);
+    await refreshOne(row.id);
   };
 
   /**
@@ -12711,7 +12724,11 @@ export function createPrService({
      * `unavailableReason` so the UI can degrade to flat swimlanes honestly.
      */
     async getWorkflowGraph(args: GetPrWorkflowGraphArgs): Promise<PrWorkflowGraph> {
-      const target = resolvePrTarget(args.prId);
+      const prId = args && typeof args === "object" && typeof args.prId === "string" ? args.prId.trim() : "";
+      if (!prId) {
+        throw new AdeExpectedError("invalid_argument: pr.getWorkflowGraph requires prId.", "user");
+      }
+      const target = resolvePrTarget(prId);
       // The graph reads workflow YAML at the head SHA out of the object database
       // (`git show <sha>:<path>`), so any checkout holding that SHA works. Prefer
       // the lane worktree; fall back to the project root when no lane tracks this
@@ -12734,7 +12751,11 @@ export function createPrService({
      * reason, which is deliberately distinct from `"not-fetched"`.
      */
     async getCheckLog(args: GetPrCheckLogArgs): Promise<PrCheckLogExcerpt> {
-      return await getCheckLogForCoords(coordsFromTarget(resolvePrTarget(args.prId)), args);
+      const prId = args && typeof args === "object" && typeof args.prId === "string" ? args.prId.trim() : "";
+      if (!prId) {
+        throw new AdeExpectedError("invalid_argument: pr.getCheckLog requires prId.", "user");
+      }
+      return await getCheckLogForCoords(coordsFromTarget(resolvePrTarget(prId)), { ...args, prId });
     },
 
     async getActivity(prId: string): Promise<PrActivityEvent[]> {
@@ -13241,7 +13262,11 @@ export function createPrService({
     },
 
     async rerunChecks(args: RerunPrChecksArgs): Promise<void> {
-      const target = resolvePrTarget(args.prId);
+      const prId = args && typeof args === "object" && typeof args.prId === "string" ? args.prId.trim() : "";
+      if (!prId) {
+        throw new AdeExpectedError("invalid_argument: pr.rerunChecks requires prId.", "user");
+      }
+      const target = resolvePrTarget(prId);
       const repo = target.repo;
       const validIds = (ids: number[] | undefined, label: string): number[] => {
         if (!ids) return [];

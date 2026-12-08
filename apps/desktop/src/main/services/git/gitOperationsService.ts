@@ -877,11 +877,11 @@ export function createGitOperationsService({
     if (res.exitCode !== 0) throw new AdeExpectedError("That commit is not in this lane's history.", "user");
   }
 
-  function normalizeCommitShaArg(commitSha: string): string {
-    const normalized = commitSha.trim();
-    if (!normalized.length) throw new Error("Commit SHA is required");
+  function normalizeCommitShaArg(commitSha: unknown): string {
+    const normalized = typeof commitSha === "string" ? commitSha.trim() : "";
+    if (!normalized.length) throw new AdeExpectedError("Commit SHA is required", "user");
     if (normalized.includes("\0") || normalized.startsWith("-") || /\s/.test(normalized)) {
-      throw new Error("Invalid commit SHA");
+      throw new AdeExpectedError("Invalid commit SHA", "user");
     }
     return normalized;
   }
@@ -1159,7 +1159,10 @@ export function createGitOperationsService({
     },
 
     async getCommit(args: { laneId: string; commitSha: string }): Promise<GitCommitSummary | null> {
-      const laneId = args.laneId.trim();
+      const laneId = args && typeof args === "object" && typeof args.laneId === "string" ? args.laneId.trim() : "";
+      if (!laneId) {
+        throw new AdeExpectedError("git.getCommit requires laneId.", "user");
+      }
       const commitSha = normalizeCommitShaArg(args.commitSha);
       return readLaneCached(`commit:${laneId}:${commitSha}`, 2_000, async () => {
         const lane = laneService.getLaneBaseAndBranch(laneId);

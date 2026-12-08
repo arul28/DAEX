@@ -9,6 +9,7 @@ import { AdeWordmark } from "../ui/AdeWordmark";
 import { PRIVACY_URL, TERMS_URL } from "../../../shared/legalLinks";
 import { markPrivacyPolicyNoticeSeen } from "../../lib/privacyPolicyNotice";
 import { isWebClientMode } from "../../lib/webClientMode";
+import { noteWebClientHumanInteraction } from "../../webclient/preConnectAnalytics";
 import { BRAND } from "../../../shared/brand";
 
 // The notice system (popover, issue report), brain repair (confirm dialog,
@@ -132,7 +133,10 @@ export function GlassSignInCard({
             type="button"
             className="ade-glass-link"
             disabled={blocked}
-            onClick={() => void beginLogin()}
+            onClick={() => {
+              if (isWebClientMode()) noteWebClientHumanInteraction();
+              void beginLogin();
+            }}
           >
             Sign in anyway
           </button>
@@ -149,7 +153,10 @@ export function GlassSignInCard({
             type="button"
             className="ade-glass-primary"
             disabled={blocked}
-            onClick={() => void beginLogin()}
+            onClick={() => {
+              if (isWebClientMode()) noteWebClientHumanInteraction();
+              void beginLogin();
+            }}
           >
             {busy ? <CircleNotch size={16} weight="bold" className="animate-spin" /> : null}
             {signInLabel}

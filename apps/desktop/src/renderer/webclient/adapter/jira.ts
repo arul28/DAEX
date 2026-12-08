@@ -14,8 +14,22 @@ import type {
   JiraUser,
 } from "../../../shared/types/jira";
 import type { AdapterInfra, AdeNamespace } from "./types";
-import { assertWebRuntimePinRoutable, type RuntimePinArg } from "./runtimePinGuard";
+import {
+  assertWebMachinePinRoutable,
+  assertWebRuntimePinRoutable,
+  isWebRuntimePinUnroutableError,
+  type RuntimePinArg,
+} from "./runtimePinGuard";
 import { BRAND } from "../../../shared/brand";
+
+const DISCONNECTED_JIRA_STATUS: JiraConnectionStatus = {
+  connected: false,
+  siteUrl: null,
+  email: null,
+  account: null,
+  error: null,
+  checkedAt: null,
+};
 
 /** Jira calls use the selected host's machine credential through sync commands. */
 export function createJiraNamespace(infra: AdapterInfra): AdeNamespace<"jira"> {
@@ -24,29 +38,32 @@ export function createJiraNamespace(infra: AdapterInfra): AdeNamespace<"jira"> {
   // be resolved — so the two shapes stay disjoint at the wrapper too.
   const mutation = { idempotent: false } as const;
 
-  function call<T>(action: string, args: Record<string, unknown>, pin: RuntimePinArg, idempotent: boolean): Promise<T> {
+  async function call<T>(action: string, args: Record<string, unknown>, pin: RuntimePinArg, idempotent: boolean): Promise<T> {
     assertWebRuntimePinRoutable(`jira.${action}`, pin, infra);
     const fallback = () => {
       throw new Error(`Jira action '${action}' is unavailable on the connected ${BRAND.NAME} host.`);
     };
     return idempotent
-      ? commands.call<T>(`jira.${action}`, args, { fallback })
-      : commands.call<T>(`jira.${action}`, args, mutation);
+      ? await commands.call<T>(`jira.${action}`, args, { fallback })
+      : await commands.call<T>(`jira.${action}`, args, mutation);
   }
 
   return {
-    getConnectionStatus: (pin?: RuntimePinArg): Promise<JiraConnectionStatus> => {
-      assertWebRuntimePinRoutable("jira.getConnectionStatus", pin, infra);
-      return commands.call("jira.getConnectionStatus", {}, {
-        fallback: {
-          connected: false,
-          siteUrl: null,
-          email: null,
-          account: null,
-          error: null,
-          checkedAt: null,
-        },
+    getConnectionStatus: async (pin?: RuntimePinArg): Promise<JiraConnectionStatus> => {
+      try {
+        assertWebMachinePinRoutable("jira.getConnectionStatus", pin, infra.client);
+      } catch (error) {
+        // Background status reads during a machine switch may carry a stale
+        // remote pin. Return disconnected without hitting the wrong machine.
+        if (pin?.kind === "remote" && isWebRuntimePinUnroutableError(error)) {
+          return { ...DISCONNECTED_JIRA_STATUS };
+        }
+        throw error;
+      }
+      return await commands.call("jira.getConnectionStatus", {}, {
+        fallback: { ...DISCONNECTED_JIRA_STATUS },
         idempotent: true,
+        requireProject: false,
       });
     },
     connect: (args: JiraConnectArgs, pin?: RuntimePinArg) => call<JiraConnectionStatus>("connect", args as unknown as Record<string, unknown>, pin, false),

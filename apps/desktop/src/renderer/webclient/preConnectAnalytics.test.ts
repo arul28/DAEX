@@ -1,0 +1,221 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+// @ts-expect-error Cloudflare Pages worker is plain ESM JS without a .d.ts file.
+import workerModule from "./public/_worker.js";
+
+const worker = workerModule as {
+  fetch: (request: Request, env: { ASSETS: { fetch: (req: Request) => Promise<Response> } }) => Promise<Response>;
+};
+
+const VALID_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+// Allowlisted synthetic PostHog token fixture from .gitleaks.toml.
+const TEST_POSTHOG_TOKEN = "phc_abcdefgh12345678";
+
+function analyticsRequest(overrides: {
+  url?: string;
+  method?: string;
+  headers?: Record<string, string | null>;
+  body?: string;
+  cf?: Record<string, unknown>;
+} = {}): Request {
+  const url = overrides.url ?? "https://app.ade-app.dev/_t/batch/";
+  const defaultHeaders: Record<string, string> = {
+    Origin: "https://app.ade-app.dev",
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-Mode": "cors",
+    "Content-Type": "application/json",
+    "User-Agent": VALID_UA,
+  };
+  const headers = new Headers();
+  for (const [k, v] of Object.entries({ ...defaultHeaders, ...(overrides.headers ?? {}) })) {
+    if (v !== null) headers.set(k, v);
+  }
+  const req = new Request(url, {
+    method: overrides.method ?? "POST",
+    headers,
+    body: overrides.method === "GET" ? undefined : (overrides.body ?? JSON.stringify({ api_key: TEST_POSTHOG_TOKEN, batch: [] })),
+  });
+  if (overrides.cf) {
+    Object.defineProperty(req, "cf", { value: overrides.cf, configurable: true });
+  }
+  return req;
+}
+
+const dummyEnv = {
+  ASSETS: {
+    fetch: vi.fn(async () => new Response("ok", { status: 200 })),
+  },
+};
+
+function createMemoryStorage(): Storage {
+  const map = new Map<string, string>();
+  return {
+    get length() {
+      return map.size;
+    },
+    clear: () => map.clear(),
+    getItem: (key: string) => map.get(key) ?? null,
+    key: (index: number) => [...map.keys()][index] ?? null,
+    removeItem: (key: string) => {
+      map.delete(key);
+    },
+    setItem: (key: string, value: string) => {
+      map.set(key, String(value));
+    },
+  };
+}
+
+function installFakeBrowser(userAgent: string) {
+  const listeners = new Map<string, Set<(event: Event) => void>>();
+  const docListeners = new Map<string, Set<(event: Event) => void>>();
+  const localStorage = createMemoryStorage();
+  const fakeWindow = {
+    location: {
+      protocol: "https:",
+      hostname: "app.ade-app.dev",
+      origin: "https://app.ade-app.dev",
+      href: "https://app.ade-app.dev/",
+      search: "",
+    },
+    localStorage,
+    history: { state: null, replaceState: vi.fn() },
+    addEventListener: (type: string, fn: (event: Event) => void) => {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type)!.add(fn);
+    },
+    removeEventListener: (type: string, fn: (event: Event) => void) => {
+      listeners.get(type)?.delete(fn);
+    },
+  };
+  const fakeDocument = {
+    visibilityState: "visible",
+    addEventListener: (type: string, fn: (event: Event) => void) => {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type)!.add(fn);
+    },
+  };
+  vi.stubGlobal("window", fakeWindow);
+  vi.stubGlobal("document", fakeDocument);
+  vi.stubGlobal("navigator", { userAgent, webdriver: false, doNotTrack: null });
+  const dispatch = (type: string, init: Record<string, unknown>) => {
+    for (const fn of [...(listeners.get(type) ?? [])]) {
+      fn({ type, ...init } as unknown as Event);
+    }
+  };
+  return { localStorage, dispatch };
+}
+
+describe("webclient Cloudflare Pages _worker.js analytics guard", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("forwards a same-origin browser POST /_t/batch/ to PostHog", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ status: 1 }), { status: 200, headers: { "Content-Type": "application/json" } }),
+    );
+    const response = await worker.fetch(analyticsRequest(), dummyEnv);
+    expect(response.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe("https://us.i.posthog.com/batch/");
+  });
+
+  it.each([
+    ["missing Origin", { headers: { Origin: null } }],
+    ["cross-origin Origin", { headers: { Origin: "https://evil.example" } }],
+    ["missing Sec-Fetch-Site", { headers: { "Sec-Fetch-Site": null } }],
+    ["cross-site Sec-Fetch-Site", { headers: { "Sec-Fetch-Site": "cross-site" } }],
+    ["navigate Sec-Fetch-Mode", { headers: { "Sec-Fetch-Mode": "navigate" } }],
+    ["non-JSON Content-Type", { headers: { "Content-Type": "text/plain" } }],
+    ["empty User-Agent", { headers: { "User-Agent": "" } }],
+    ["spoofed Chrome/125 + Edge/12.246 bot", {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.6422.60 Safari/537.36 Edge/12.246",
+      },
+    }],
+    ["Perplexity-User crawler", { headers: { "User-Agent": "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; Perplexity-User/1.0)" } }],
+    ["Claude-User crawler", { headers: { "User-Agent": "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; Claude-User/1.0)" } }],
+    ["HeadlessChrome", { headers: { "User-Agent": "Mozilla/5.0 HeadlessChrome/130.0.0.0 Safari/537.36" } }],
+    ["curl client", { headers: { "User-Agent": "curl/8.7.1" } }],
+    ["Cloudflare verifiedBot", { cf: { botManagement: { verifiedBot: true, score: 99 } } }],
+    ["Cloudflare low bot score", { cf: { botManagement: { verifiedBot: false, score: 12 } } }],
+    ["Cloudflare low clientTrustScore", { cf: { clientTrustScore: 10 } }],
+  ])("rejects %s with 403 and never forwards upstream", async (_label, overrides) => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const response = await worker.fetch(analyticsRequest(overrides), dummyEnv);
+    expect(response.status).toBe(403);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("preConnectAnalytics human-interaction gate", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    vi.resetModules();
+  });
+
+  it("holds signed-out boot/gate events in memory until human interaction, then flushes on timer or pagehide", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("PROD", true as unknown as string);
+    vi.stubEnv("VITE_POSTHOG_PROJECT_TOKEN", TEST_POSTHOG_TOKEN);
+    const { localStorage, dispatch } = installFakeBrowser(VALID_UA);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 200 }));
+
+    const mod = await import("./preConnectAnalytics");
+    mod.captureWebClientOpened(null);
+    mod.captureWebPreConnectStep("gate_viewed", null);
+    await Promise.resolve();
+
+    // No interaction yet (and untrusted events or pagehide must not flush held events).
+    dispatch("pointermove", { isTrusted: false, pointerType: "mouse", screenX: 1, screenY: 1 });
+    dispatch("pagehide", { isTrusted: true });
+    vi.advanceTimersByTime(5_000);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(localStorage.length).toBe(0);
+
+    // Three trusted mouse moves verify a human and release held events.
+    dispatch("pointermove", { isTrusted: true, pointerType: "mouse", screenX: 10, screenY: 10 });
+    dispatch("pointermove", { isTrusted: true, pointerType: "mouse", screenX: 20, screenY: 20 });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    dispatch("pointermove", { isTrusted: true, pointerType: "mouse", screenX: 30, screenY: 30 });
+    vi.advanceTimersByTime(2_500);
+
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    const payload = JSON.parse(String((fetchSpy.mock.calls[0]?.[1] as RequestInit).body)) as {
+      batch: Array<{ event: string; properties: Record<string, unknown> }>;
+    };
+    expect(payload.batch.map((e) => e.event)).toEqual(["ade_app_opened", "ade_feature_used"]);
+    expect(payload.batch[0]?.properties.source).toBe("web_client_boot");
+    expect(payload.batch[1]?.properties.action).toBe("web_gate_viewed");
+  });
+
+  it("flushes held events synchronously on explicit sign-in click before pagehide and blocks spoofed bot UAs", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("PROD", true as unknown as string);
+    vi.stubEnv("VITE_POSTHOG_PROJECT_TOKEN", TEST_POSTHOG_TOKEN);
+
+    // Spoofed bot UA sends nothing even if interaction is triggered.
+    installFakeBrowser("Mozilla/5.0 Chrome/125.0.6422.60 Safari/537.36 Edge/12.246");
+    const botFetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 200 }));
+    const botMod = await import("./preConnectAnalytics");
+    botMod.captureWebClientOpened(null);
+    botMod.noteWebClientHumanInteraction();
+    vi.advanceTimersByTime(5_000);
+    expect(botFetch).not.toHaveBeenCalled();
+
+    // Real browser explicit sign-in click releases held events immediately before pagehide.
+    vi.resetModules();
+    botFetch.mockClear();
+    const { dispatch } = installFakeBrowser(VALID_UA);
+    const mod = await import("./preConnectAnalytics");
+    mod.captureWebClientOpened(null);
+    mod.captureWebPreConnectStep("gate_viewed", null);
+    await Promise.resolve();
+    mod.noteWebClientHumanInteraction();
+    dispatch("pagehide", { isTrusted: true });
+
+    expect(botFetch).toHaveBeenCalledOnce();
+  });
+});

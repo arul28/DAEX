@@ -53,7 +53,7 @@ export function createProjectState(client: AdeSyncClient): AdapterProjectState {
       // still name the prior project. Prefer the bound catalog entry so file
       // requests and project commands cannot be stamped with that stale id.
       if (project) {
-        if (boundProjectId) return boundProjectId;
+        if (boundProjectId !== null) return boundProjectId;
         const catalogProjectId = catalogProjects.find(
           (entry) => entry.rootPath === project?.rootPath,
         )?.id;

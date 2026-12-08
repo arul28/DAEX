@@ -39,9 +39,12 @@ const BRAND_FILL = "linear-gradient(90deg, var(--adec-500), var(--adec-rose))";
  */
 function hoursOf(state: CloudAccountState): { leftMilli: number; totalMilli: number; earnedMilli: number } {
   const earned = cloudEarnedHoursOf(state);
+  const includedMilli = typeof state.hours?.includedMilli === "number" && Number.isFinite(state.hours.includedMilli)
+    ? state.hours.includedMilli
+    : 0;
   return {
     leftMilli: cloudHoursLeftMilli(state),
-    totalMilli: Math.max(0, state.hours.includedMilli) + earned.leftMilli + earned.usedThisPeriodMilli,
+    totalMilli: Math.max(0, includedMilli) + earned.leftMilli + earned.usedThisPeriodMilli,
     earnedMilli: earned.leftMilli,
   };
 }
@@ -115,10 +118,10 @@ export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountSta
   };
   const metaParts = [
     `${computers.total}/${computers.limit} computers`,
-    `${state.computers.awake} awake`,
+    `${state.computers?.awake ?? 0} awake`,
     smallUsesHours ? `Small uses ${words.noun}` : "Small unlimited",
     ...(hours.earnedMilli > 0 ? [`+${words.short(hours.earnedMilli)} earned`] : []),
-    ...(state.extraHours.available ? [`${words.extra} ${state.extraHours.enabled ? "on" : "off"}`] : []),
+    ...(state.extraHours?.available ? [`${words.extra} ${state.extraHours.enabled ? "on" : "off"}`] : []),
   ];
   const level = usageLeftLevel(pct);
   return (
@@ -153,9 +156,11 @@ export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountSta
           {words.num(hours.leftMilli)}
           <span className="usage-cloud-hero-total">{` / ${words.num(hours.totalMilli)} ${words.noun} left`}</span>
         </span>
-        <span className={cn("text-muted-fg", USAGE_TEXT.micro)}>
-          {state.billing.cancelAtPeriodEnd ? "Ends" : "Resets"} {formatCloudDate(state.billing.periodEnd)}
-        </span>
+        {state.billing?.periodEnd ? (
+          <span className={cn("text-muted-fg", USAGE_TEXT.micro)}>
+            {state.billing.cancelAtPeriodEnd ? "Ends" : "Resets"} {formatCloudDate(state.billing.periodEnd)}
+          </span>
+        ) : null}
       </div>
       <div className="kit-meter usage-cloud-meter" data-level={level}>
         <span style={{ width: `${Math.max(0, Math.min(100, pct))}%`, background: level == null ? BRAND_FILL : undefined }} />

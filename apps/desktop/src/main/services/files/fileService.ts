@@ -524,7 +524,7 @@ function ensureSafePath(
   const normalizedRel = normalizeRelative(relPath);
   const joinedPath = path.normalize(path.join(rootPath, normalizedRel));
   if (isVolatileAdeRuntimePath(normalizedRel) || resolvesIntoVolatileAdePath(rootPath, joinedPath)) {
-    throw new Error(`Refusing to access ${BRAND.NAME} runtime paths`);
+    throw markExpected(new Error(`Refusing to access ${BRAND.NAME} runtime paths`), "user");
   }
   let absPath: string;
   try {

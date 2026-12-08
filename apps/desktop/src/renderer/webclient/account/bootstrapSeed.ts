@@ -23,6 +23,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+function hasValidAccountHours(account: Record<string, unknown>): boolean {
+  if (!isRecord(account.hours)) return false;
+  return typeof account.hours.leftMilli === "number"
+    && Number.isFinite(account.hours.leftMilli)
+    && typeof account.hours.includedMilli === "number"
+    && Number.isFinite(account.hours.includedMilli);
+}
+
 /**
  * Parse a `GET /cloud/bootstrap` payload (or a test stub's `/account/machines`
  * array shape) into `{ result, seed }` without pulling any runtime cloud
@@ -41,11 +49,12 @@ export function parseBootstrapPayload(body: unknown): {
       const instances = !instancesError && isRecord(body.instances) && Array.isArray(body.instances.data)
         ? body.instances.data.filter((item): item is CloudInstance => isRecord(item) && typeof item.id === "string")
         : null;
+      const validAccount = hasValidAccountHours(body.account) ? body.account as CloudAccountState : null;
       seed = {
         // Only seed `access: enabled` when not blocked; a blocked account still
         // queries `/cloud/access` so it receives the server's exact `reason`.
         access: blocked ? null : { enabled: true, reason: null },
-        account: body.account as CloudAccountState,
+        account: validAccount,
         instances,
         instancesError,
       };

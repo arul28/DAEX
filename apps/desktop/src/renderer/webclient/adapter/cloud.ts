@@ -1,4 +1,4 @@
-import { cloudCatalogOf, isCloudInstanceId, isGravityUrl } from "../../../shared/adeCloud";
+import { cloudCatalogOf, hasCloudAccountHours, isCloudInstanceId, isGravityUrl } from "../../../shared/adeCloud";
 import { cloudMachineOfInstance } from "../../../shared/cloudMachineOfInstance";
 import { cloudMachineRefusal, runCloudMachineLifecycleAction } from "../../../shared/cloudMachineActions";
 import { CloudApiError, cloudSponsoredRefusalOf, type CloudApiClient } from "../../../shared/cloudApiClient";
@@ -344,7 +344,7 @@ export function createWebCloudNamespace(
     const seeded = accountClient.consumeBootstrapCloudBundle?.() ?? null;
     let account: NonNullable<CloudMachinesResult["account"]>;
     let instances: CloudInstance[] | null;
-    if (seeded?.account) {
+    if (seeded?.account && hasCloudAccountHours(seeded.account)) {
       account = seeded.account;
       instances = await resolveInstances(api, seeded.instances, seeded.instancesError);
     } else {
@@ -370,7 +370,7 @@ export function createWebCloudNamespace(
           bootstrap = null;
         }
       }
-      if (bootstrap?.account) {
+      if (bootstrap?.account && hasCloudAccountHours(bootstrap.account)) {
         if (bootstrap.machines && bootstrapLease) {
           void accountClient.applyBootstrapMachines?.(
             bootstrap.machines,

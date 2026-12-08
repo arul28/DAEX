@@ -32,6 +32,7 @@ import { webClientVersion } from "../lib/webClientMode";
 const OPT_OUT_KEY = "ade:web-product-analytics-enabled";
 const ID_KEY = "ade:web-pre-connect-analytics-id";
 const BUDGET_KEY = "ade:web-pre-connect-analytics-budget";
+const HUMAN_KEY = "ade:web-pre-connect-analytics-human";
 const INTERNAL_KEY = "ade:web-analytics-internal";
 const SIGNUP_SOURCE_KEY = "ade:web-signup-source";
 const SIGNUP_SOURCE_PARAM = "daex_src";
@@ -42,6 +43,8 @@ const SIGNUP_ENTRY_TTL_MS = 7 * 24 * 60 * 60_000;
 const FIRST_PARTY_HOSTS = new Set(["app.ade-app.dev", "app.daex.dev"]);
 const DAILY_LIMIT = 20;
 const FLUSH_DELAY_MS = 2_000;
+const HUMAN_POINTER_MOVES = 3;
+const HUMAN_SIGNALS = ["pointermove", "pointerdown", "touchstart", "keydown", "wheel"] as const;
 
 export type WebPreConnectStep =
   | "gate_viewed"
@@ -77,10 +80,17 @@ function storage(): Storage | null {
   }
 }
 
+const AUTOMATED_UA_PATTERN =
+  /(?:(?:bot|crawler|spider|slurp|headless|scraper|fetcher)\b|HeadlessChrome|Playwright|Puppeteer|Selenium|PhantomJS|Perplexity-User|Claude-User|ChatGPT-User|OAI-SearchBot|GPTBot|Anthropic-AI|facebookexternalhit|TelegramBot|Slackbot|Discordbot|LinkedInBot|Applebot|bingbot|Googlebot|Embedly|Pinterestbot|redditbot)/i;
+/** Legacy EdgeHTML (`Edge/12…18`) ended at Chrome/70; paired with Chrome/80+ it is a known scraper spoof. */
+const IMPOSSIBLE_EDGEHTML_CHROME_UA = /\bChrome\/(?:[89]\d|[1-9]\d{2,})\b.*\bEdge\/1\d\./i;
+
 function isAutomatedBrowser(): boolean {
   if (typeof navigator === "undefined") return true;
   if (navigator.webdriver === true) return true;
-  return /(?:(?:bot|crawler|spider|slurp|headless)\b|HeadlessChrome)/i.test(navigator.userAgent);
+  const ua = navigator.userAgent ?? "";
+  if (!ua.trim()) return true;
+  return AUTOMATED_UA_PATTERN.test(ua) || IMPOSSIBLE_EDGEHTML_CHROME_UA.test(ua);
 }
 
 function captureUrl(): string | null {
@@ -201,9 +211,100 @@ function reserve(key: string, dedupeMs: number, nowMs: number): boolean {
   }
 }
 
+type PendingCapture = {
+  event: QueuedEvent["event"];
+  key: WebPreConnectStep | "app_opened";
+  properties: Record<string, string | boolean>;
+  userId: string | null;
+  nowMs: number;
+};
+
+let held: PendingCapture[] = [];
 let queue: QueuedEvent[] = [];
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let hideListenerInstalled = false;
+let humanVerified = false;
+let humanWatchInstalled = false;
+let pointerMoves = 0;
+let lastPointer = "";
+
+function readHumanFlag(): boolean {
+  try {
+    return storage()?.getItem(HUMAN_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function stopHumanWatch(): void {
+  if (typeof window === "undefined") return;
+  for (const type of HUMAN_SIGNALS) {
+    window.removeEventListener(type, onHumanSignal, { capture: true });
+  }
+}
+
+function markHuman(): void {
+  if (humanVerified) return;
+  humanVerified = true;
+  stopHumanWatch();
+  if (allowed()) {
+    try {
+      storage()?.setItem(HUMAN_KEY, "true");
+    } catch {
+      // Remembered for this page load only.
+    }
+  }
+  if (held.length === 0) return;
+  const pending = held;
+  held = [];
+  for (const entry of pending) {
+    void admit(entry).catch(() => undefined);
+  }
+}
+
+function onHumanSignal(event: Event): void {
+  if (!event.isTrusted) return;
+  if (event.type === "pointermove" || event.type === "pointerdown") {
+    const pointer = event as PointerEvent;
+    if (pointer.pointerType === "touch") return markHuman();
+    if (event.type === "pointerdown") {
+      // An automated click moves the pointer once, straight to its target, then
+      // presses: the moves have to come between presses, never add up across them.
+      pointerMoves = 0;
+      return;
+    }
+    const position = `${pointer.screenX},${pointer.screenY}`;
+    if (position === lastPointer) return;
+    lastPointer = position;
+    pointerMoves += 1;
+    if (pointerMoves >= HUMAN_POINTER_MOVES) markHuman();
+    return;
+  }
+  markHuman();
+}
+
+function watchForHuman(): void {
+  if (humanWatchInstalled || typeof window === "undefined") return;
+  humanWatchInstalled = true;
+  if (readHumanFlag()) {
+    humanVerified = true;
+    return;
+  }
+  for (const type of HUMAN_SIGNALS) {
+    window.addEventListener(type, onHumanSignal, { capture: true, passive: true });
+  }
+}
+
+/**
+ * Marks this page as human-verified after an explicit sign-in interaction
+ * (clicking a provider button, submitting email, or starting hosted OAuth) so
+ * held `web_client_boot` / `web_gate_viewed` events flush before navigation.
+ */
+export function noteWebClientHumanInteraction(): void {
+  if (typeof window === "undefined" || !allowed()) return;
+  watchForHuman();
+  markHuman();
+}
 
 function flush(): void {
   if (flushTimer) {
@@ -214,7 +315,7 @@ function flush(): void {
   const token = projectToken();
   const batch = queue;
   queue = [];
-  if (!url || !token || batch.length === 0 || !allowed()) return;
+  if (!url || !token || batch.length === 0 || !allowed() || !humanVerified) return;
   try {
     void fetch(url, {
       method: "POST",
@@ -242,24 +343,14 @@ function scheduleFlush(): void {
   flushTimer = setTimeout(flush, FLUSH_DELAY_MS);
 }
 
-async function enqueue(
-  event: QueuedEvent["event"],
-  key: WebPreConnectStep | "app_opened",
-  properties: Record<string, string | boolean>,
-  userId: string | null,
-): Promise<void> {
-  if (!captureUrl() || !projectToken() || !allowed()) return;
-  const nowMs = Date.now();
-  if (!reserve(key, STEP_DEDUPE_MS[key], nowMs)) return;
-  const distinctId = userId ? await hashAccount(userId) : anonymousId();
-  if (!distinctId) return;
+function pushQueuedEvent(entry: PendingCapture, distinctId: string): void {
   const version = webClientVersion();
   const releaseChannel = resolveReleaseChannel({ env: {}, packaged: import.meta.env.PROD, version });
   const userAgent = typeof navigator === "undefined" ? "" : navigator.userAgent.slice(0, 512);
   queue.push({
-    event,
+    event: entry.event,
     uuid: crypto.randomUUID(),
-    timestamp: new Date(nowMs).toISOString(),
+    timestamp: new Date(entry.nowMs).toISOString(),
     properties: {
       distinct_id: distinctId,
       surface: "web",
@@ -271,16 +362,50 @@ async function enqueue(
       release_channel: releaseChannel,
       environment: import.meta.env.PROD ? "production" : "development",
       is_internal: isInternalBrowser(releaseChannel),
-      signed_in: userId != null,
+      signed_in: entry.userId != null,
       ...(version ? { app_version: version } : {}),
       // PostHog reads the browser, OS and bots from it; never the page address.
       ...(userAgent ? { $raw_user_agent: userAgent } : {}),
       $geoip_disable: true,
-      ...(userId ? {} : { $process_person_profile: false }),
-      ...properties,
+      ...(entry.userId ? {} : { $process_person_profile: false }),
+      ...entry.properties,
     },
   });
   scheduleFlush();
+}
+
+async function admit(entry: PendingCapture): Promise<void> {
+  if (!captureUrl() || !projectToken() || !allowed()) return;
+  if (!reserve(entry.key, STEP_DEDUPE_MS[entry.key], entry.nowMs)) return;
+  if (!entry.userId) {
+    // Anonymous events enqueue synchronously so a sign-in click that navigates
+    // immediately still flushes them on `pagehide`.
+    const distinctId = anonymousId();
+    if (!distinctId) return;
+    pushQueuedEvent(entry, distinctId);
+    return;
+  }
+  const distinctId = await hashAccount(entry.userId);
+  if (!distinctId) return;
+  pushQueuedEvent(entry, distinctId);
+}
+
+async function enqueue(
+  event: QueuedEvent["event"],
+  key: WebPreConnectStep | "app_opened",
+  properties: Record<string, string | boolean>,
+  userId: string | null,
+): Promise<void> {
+  if (!captureUrl() || !projectToken() || !allowed()) return;
+  watchForHuman();
+  const entry: PendingCapture = { event, key, properties, userId, nowMs: Date.now() };
+  // A signed-in session already holds a valid account token and is not an anonymous bot.
+  if (userId != null) markHuman();
+  if (!humanVerified) {
+    if (held.length < DAILY_LIMIT) held.push(entry);
+    return;
+  }
+  await admit(entry);
 }
 
 /** One web client open, sent whether or not any computer answers (`source: web_client_boot`). */

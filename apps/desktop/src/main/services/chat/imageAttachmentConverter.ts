@@ -116,7 +116,7 @@ export async function convertImageBufferToJpeg(
     throw new ImageAttachmentConversionError("unavailable");
   }
   if (content.byteLength > MAX_CONVERSION_BYTES) {
-    throw new Error(legacyAttachmentCapMessage("Temporary attachments"));
+    throw new AdeExpectedError(legacyAttachmentCapMessage("Temporary attachments"), "user");
   }
 
   const tempDir = await fs.promises.mkdtemp(
@@ -197,7 +197,7 @@ export async function readImageFile(
 ): Promise<{ data: Buffer; mimeType: string }> {
   const stat = await fs.promises.stat(filePath);
   if (!stat.isFile()) throw new AdeExpectedError("Path is not a file.", "user");
-  if (stat.size > maxBytes) throw new Error(legacyAttachmentCapMessage("Image"));
+  if (stat.size > maxBytes) throw new AdeExpectedError(legacyAttachmentCapMessage("Image"), "user");
   const data = await fs.promises.readFile(filePath);
   const mimeType = sniffImageMimeType(data);
   if (!mimeType) throw new AdeExpectedError("Path is not an image.", "user");

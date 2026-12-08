@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createBotHostRouter, type BotHostRouterDeps } from "./botHostRouter";
+import { BotCallError, createBotHostRouter, type BotHostRouterDeps } from "./botHostRouter";
 import { projectCtoBotId } from "./botMigration";
 import type { BotHome, BotId } from "../../../../desktop/src/shared/types/bots";
 
@@ -354,5 +354,14 @@ describe("asks kept for a resting cloud home", () => {
     expect(respondToInput).toHaveBeenCalledTimes(1);
     expect(approveToolUse).toHaveBeenCalledTimes(1);
     expect(dismissPendingInput).toHaveBeenCalledTimes(1);
+  });
+
+  it("marks bots.call no_session refusals as expected", async () => {
+    const { expectedErrorKind } = await import("../../../../desktop/src/shared/expectedError");
+    const { isExpectedOutcome } = await import("../../../../desktop/src/shared/sentry/expectedFailure");
+    const err = new BotCallError("This scout has no chat yet. Open it once to start one.", "no_session");
+    expect(expectedErrorKind(err)).toBe("user");
+    expect(isExpectedOutcome(new Error("This scout has no chat yet. Open it once to start one."))).toBe(true);
+    expect(isExpectedOutcome(new Error("Refusing to access DAEX runtime paths"))).toBe(true);
   });
 });
