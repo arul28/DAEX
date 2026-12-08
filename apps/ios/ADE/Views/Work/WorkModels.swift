@@ -356,7 +356,6 @@ enum WorkAgentCardLabels {
   static let answeredElsewhere = "Answered elsewhere"
   static func waking(_ machine: String) -> String { "Waking \(machine)…" }
   static let endedOnRestart = "This request ended when \(Brand.name) restarted"
-  static let stillWaitingOnYou = "Still waiting on you"
 }
 
 struct WorkPendingQuestionOption: Hashable {

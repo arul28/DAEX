@@ -1393,11 +1393,24 @@ func workChatEnvelopeOrderedBefore(_ lhs: WorkChatEnvelope, _ rhs: WorkChatEnvel
   return (lhs.sequence ?? 0) < (rhs.sequence ?? 0)
 }
 
+/// An older brain's "Still waiting on you" (an open card, nothing to recover):
+/// the open card already waits and the chat says Needs you, so it is not drawn.
+func isWaitingOnYouReminder(_ event: AgentChatEvent) -> Bool {
+  switch event {
+  case .turnHealth(_, _, _, let reason, _, _, _, _, _, let supportedActions, _, _):
+    return reason == "waiting_on_input" && supportedActions.isEmpty
+  case .codexTurnStalled(_, _, let reason, _, let recoveryOptions, _, _, _, _, _):
+    return reason == "waiting_on_input" && (recoveryOptions ?? []).isEmpty
+  default:
+    return false
+  }
+}
+
 func makeWorkChatTranscript(from entries: [AgentChatEventEnvelope]) -> [WorkChatEnvelope] {
   let parentItemIds = workSubagentParentItemIds(from: entries)
   let childItemIds = workSubagentChildItemIds(from: entries, parentItemIds: parentItemIds)
   return entries.compactMap { entry in
-    guard !isSubagentTranscriptEnvelope(entry) else { return nil }
+    guard !isSubagentTranscriptEnvelope(entry), !isWaitingOnYouReminder(entry.event) else { return nil }
     guard !isSubagentChildWorkEvent(entry.event, parentItemIds: parentItemIds, childItemIds: childItemIds) else {
       return nil
     }
@@ -1511,7 +1524,7 @@ struct WorkSubagentTranscriptFilter {
     var admitted: [AgentChatEventEnvelope] = []
     admitted.reserveCapacity(entries.count)
     for entry in entries {
-      guard !isSubagentTranscriptEnvelope(entry) else { continue }
+      guard !isSubagentTranscriptEnvelope(entry), !isWaitingOnYouReminder(entry.event) else { continue }
       guard !isSubagentChildWorkEvent(entry.event, parentItemIds: parentItemIds, childItemIds: childItemIds) else {
         continue
       }

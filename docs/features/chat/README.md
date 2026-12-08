@@ -2354,7 +2354,7 @@ request in `runtime.approvals` for restart recovery and uses the same card and
 translation. A deny-by-fallback host policy declines with a receipt. Forms are
 never filled for the person (full-auto included); an automation run declines
 through `refuseCardNobodyCanAnswer`. Cards wait for the person with no
-cutoff; a quiet turn says "Still waiting on you" ([agent cards](agent-cards.md)).
+cutoff; a turn quiet on an open card raises Needs you ([agent cards](agent-cards.md)).
 Every card carries its descriptor in `providerMetadata.agentCard`. A form's enum is the server's own
 choice list, so a persistent option (`ALLOW_RESOURCE_ALWAYS`) is reachable and
 sent as picked; only Codex adds a session scope (`_meta.persist`).

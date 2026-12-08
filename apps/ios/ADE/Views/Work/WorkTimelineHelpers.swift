@@ -3898,6 +3898,15 @@ func buildWorkEventCards(
   // its receipt; a card the turn raised after that (Keep waiting, then quiet
   // again) is a new one and stays.
   var lastRecoveredIndexByTurn: [String: Int] = [:]
+  // An open card (a question or an approval) after a quiet card of its turn:
+  // the agent is not stuck, so a quiet card nobody acted on goes and its
+  // Restart cannot end a turn that only waits on the person (desktop
+  // `dropUnansweredQuietCard`). An action under way or done keeps it; one
+  // whose latest receipt failed does not.
+  var lastOpenCardIndexByTurn: [String: Int] = [:]
+  var openItemsByTurn: [String: [(itemId: String, index: Int)]] = [:]
+  var resolvedIndexByItemId: [String: Int] = [:]
+  var latestRecoveryByTurn: [String: (index: Int, failed: Bool)] = [:]
   // The chat's one live Resume offer (`turn_resumable`): a newer offer
   // replaces it, a withdrawal ends it.
   var liveResumableTurnId: String? = nil
@@ -3914,6 +3923,21 @@ func buildWorkEventCards(
        receipt.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "recovered",
        let turnId = normalizedWorkTurnId(turnId) {
       lastRecoveredIndexByTurn[turnId] = index
+    }
+    if case .codexTurnRecovery(_, let receipt, let turnId) = envelope.event,
+       let turnId = normalizedWorkTurnId(turnId) {
+      latestRecoveryByTurn[turnId] = (index, receipt.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "failed")
+    }
+    switch envelope.event {
+    case .approvalRequest(_, _, let itemId, let turnId), .structuredQuestion(_, _, let itemId, let turnId):
+      if let turnId = normalizedWorkTurnId(turnId) {
+        lastOpenCardIndexByTurn[turnId] = index
+        openItemsByTurn[turnId, default: []].append((itemId, index))
+      }
+    case .pendingInputResolved(let itemId, _, _):
+      if resolvedIndexByItemId[itemId] == nil { resolvedIndexByItemId[itemId] = index }
+    default:
+      break
     }
     if case .codexTurnStalled(_, let recoveryOptions, let turnId, _, let context) = envelope.event,
        context.resumableReason != nil,
@@ -3990,6 +4014,19 @@ func buildWorkEventCards(
     if case .codexTurnStalled(_, _, let turnId, _, let context) = envelope.event,
        let turnId = normalizedWorkTurnId(turnId) {
       if let recoveredAt = lastRecoveredIndexByTurn[turnId], recoveredAt > envelopeIndex { continue }
+      if context.resumableReason == nil,
+         let openAt = lastOpenCardIndexByTurn[turnId], openAt > envelopeIndex {
+        let latest = latestRecoveryByTurn[turnId]
+        let unacted = latest.map { $0.index < envelopeIndex } ?? true
+        // A failed restart: before the open card came, or while a question of
+        // the turn was open at that moment (its receipt stays as its own row).
+        let failedWhileWaiting = latest.map { failure in
+          failure.failed && (failure.index < openAt || (openItemsByTurn[turnId] ?? []).contains { item in
+            item.index < failure.index && (resolvedIndexByItemId[item.itemId].map { $0 > failure.index } ?? true)
+          })
+        } ?? false
+        if unacted || failedWhileWaiting { continue }
+      }
       if context.resumableReason != nil, turnId != liveResumableTurnId,
          resumeProgressByTurn[turnId] != "recovering", resumeProgressByTurn[turnId] != "failed" { continue }
     }

@@ -1924,7 +1924,6 @@ extension WorkAgentCardLabels {
   static func healthQuietHeadline(_ agent: String) -> String { "\(agent) has gone quiet" }
   static func healthWaitingApprovalHeadline(_ agent: String) -> String { "\(agent) is waiting for approval" }
   static func healthWaitingInputHeadline(_ agent: String) -> String { "\(agent) is waiting for your input" }
-  static let healthWaitingOnYouDetail = "Answer the open card to let the agent go on."
   static func resumeStoppedHeadline(_ agent: String) -> String { "\(agent) stopped mid-turn" }
   static func resumeFailedHeadline(_ agent: String) -> String { "\(agent)'s turn failed" }
   static func resumeWorkerExitHeadline(_ agent: String) -> String { "\(agent) quit mid-turn" }
@@ -1967,10 +1966,6 @@ struct WorkTurnHealthCardView: View {
     return ["resume_turn", "restart_resume_thread", "wait", "steer", "interrupt_retry_same_thread"].filter(offered.contains)
   }
 
-  private var waitingOnYou: Bool {
-    !isResume && card.recoveryContext?.reason == "waiting_on_input" && actions.isEmpty
-  }
-
   /// The tapped action, or the one the host says is under way.
   private var busyAction: String? {
     if let pendingAction { return pendingAction }
@@ -1999,7 +1994,6 @@ struct WorkTurnHealthCardView: View {
       default: return WorkAgentCardLabels.resumeStoppedHeadline(providerName)
       }
     }
-    if waitingOnYou { return WorkAgentCardLabels.stillWaitingOnYou }
     switch card.recoveryContext?.reason {
     case "waiting_on_approval": return WorkAgentCardLabels.healthWaitingApprovalHeadline(providerName)
     case "waiting_on_input": return WorkAgentCardLabels.healthWaitingInputHeadline(providerName)
@@ -2034,11 +2028,6 @@ struct WorkTurnHealthCardView: View {
           .font(.footnote)
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
-      }
-      if waitingOnYou, card.body?.isEmpty ?? true {
-        Text(WorkAgentCardLabels.healthWaitingOnYouDetail)
-          .font(.caption)
-          .foregroundStyle(ADEColor.textMuted)
       }
       // Only on cards from older hosts, which restarted once on their own.
       if card.recoveryContext?.automaticRecoveryAttempted == true {
@@ -2087,7 +2076,7 @@ struct WorkTurnHealthCardView: View {
 
   private var header: some View {
     HStack(alignment: .top, spacing: 9) {
-      Image(systemName: isResume ? "arrow.clockwise" : waitingOnYou ? "bell.badge" : "hourglass")
+      Image(systemName: isResume ? "arrow.clockwise" : "hourglass")
         .font(.system(size: 13, weight: .semibold))
         .foregroundStyle(.white)
         .frame(width: 28, height: 28)

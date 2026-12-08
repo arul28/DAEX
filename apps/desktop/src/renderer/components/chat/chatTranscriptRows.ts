@@ -974,6 +974,12 @@ type CollapseTranscriptContext = {
   /** Approval / question item ids that already received `pending_input_resolved`. */
   resolvedInputItemIds: Set<string>;
   /**
+   * Question / approval item ids still open, by turn: a restart on that
+   * turn's quiet card that fails while one is open removes the card
+   * (`dropUnansweredQuietCard`) and keeps the failure in the turn's details.
+   */
+  openInputItemsByTurn: Map<string, Set<string>>;
+  /**
    * What was live when each turn's `done` arrived, keyed by turn id. Taken once
    * (the first `done` for a turn wins) while events replay in order, so the
    * turn fold's keep-visible decision is sticky and a reload reproduces it.
@@ -1114,6 +1120,7 @@ export function createCollapseTranscriptContext(
     backgroundJobRowIndexByKey: new Map(),
     systemNoticeSignatures: new Set(),
     resolvedInputItemIds: new Set(),
+    openInputItemsByTurn: new Map(),
     turnEndSnapshots: new Map(),
     eventRowKeyOrdinals: new RowKeyOrdinals(),
     foreignTurnEndKeys: new Set(),
@@ -1157,6 +1164,7 @@ function cloneCollapseTranscriptContext(context: CollapseTranscriptContext): Col
     backgroundJobRowIndexByKey: new Map(context.backgroundJobRowIndexByKey),
     systemNoticeSignatures: new Set(context.systemNoticeSignatures),
     resolvedInputItemIds: new Set(context.resolvedInputItemIds),
+    openInputItemsByTurn: new Map([...context.openInputItemsByTurn].map(([turn, items]) => [turn, new Set(items)])),
     turnEndSnapshots: new Map(context.turnEndSnapshots),
     eventRowKeyOrdinals: context.eventRowKeyOrdinals.fork(),
     foreignTurnEndKeys: new Set(context.foreignTurnEndKeys),
@@ -2839,6 +2847,28 @@ function removeTurnHealthCardRow(
   else rows.splice(index, 1);
 }
 
+/**
+ * An open card (a question or an approval) means the agent is not stuck: a
+ * quiet card of the same turn that nobody acted on goes, so its Restart
+ * cannot end a turn that only waits on the person.
+ */
+function dropUnansweredQuietCard(
+  rows: ChatTranscriptRenderEnvelope[],
+  envelope: AgentChatEventEnvelope,
+  rowKey: string,
+  context: CollapseTranscriptContext | undefined,
+  turnId: string,
+): void {
+  const index = findTurnHealthCardIndex(rows, context, `health:${turnId}`, (card) =>
+    card.turnId === turnId && card.health.type === "turn_health" && (!card.recovery || card.recovery.state === "failed"));
+  if (index == null) return;
+  const removed = rows[index]?.event;
+  removeTurnHealthCardRow(rows, context, index);
+  // A failed restart keeps its explanation, in the turn's details.
+  const failure = removed?.type === "turn_health_card" ? removed.recovery : null;
+  if (failure) upsertTurnDetailsRow(rows, envelope, rowKey, context, turnId || null, (details) => ({ ...details, recovery: failure }));
+}
+
 function removeCollapsedTranscriptRow(
   rows: ChatTranscriptRenderEnvelope[],
   context: CollapseTranscriptContext,
@@ -3548,6 +3578,15 @@ export function appendCollapsedChatTranscriptEvent(
   // those stopped being written): a bare "Accepted" card per tool call, with
   // the tool's own row already beside it (ADE-303).
   if (event.type === "approval_request" && readRecord(event.detail)?.autoApproved === true) return;
+  if ((event.type === "approval_request" || event.type === "structured_question") && event.turnId?.trim()) {
+    const turnKey = event.turnId.trim();
+    if (context && event.itemId) {
+      const open = context.openInputItemsByTurn.get(turnKey) ?? new Set<string>();
+      open.add(event.itemId);
+      context.openInputItemsByTurn.set(turnKey, open);
+    }
+    dropUnansweredQuietCard(rows, envelope, rowKey, context, turnKey);
+  }
 
   if (event.type === "user_message") {
     const steerId = event.steerId?.trim();
@@ -3743,19 +3782,8 @@ export function appendCollapsedChatTranscriptEvent(
 
   if (event.type === "pending_input_resolved") {
     context?.resolvedInputItemIds.add(event.itemId);
-    // "Still waiting on you" is about one open card: it goes when that card
-    // closes, from every turn that reminded about it. Each removal shifts the
-    // rows after it, so the indexes are read again after each one.
-    if (context) {
-      const reminderIndex = (): number | undefined => [...context.stalledRowIndexByTurn.values()].find((index) => {
-        const card = rows[index]?.event;
-        return card?.type === "turn_health_card"
-          && card.health.type === "turn_health"
-          && card.health.pendingItemId === event.itemId;
-      });
-      for (let index = reminderIndex(); index !== undefined; index = reminderIndex()) {
-        removeCollapsedTranscriptRow(rows, context, index);
-      }
+    for (const [turn, open] of context?.openInputItemsByTurn ?? []) {
+      if (open.delete(event.itemId) && open.size === 0) context?.openInputItemsByTurn.delete(turn);
     }
     return;
   }
@@ -3801,6 +3829,12 @@ export function appendCollapsedChatTranscriptEvent(
       const card = rows[cardIndex]!;
       if (event.type === "turn_recovery" && card.event.type === "turn_health_card") {
         rows[cardIndex] = { ...card, timestamp: envelope.timestamp, event: { ...card.event, recovery: event } };
+        // A restart that failed while a question waits in its turn: the card
+        // would offer Restart on a turn that only waits on the person. It
+        // goes; the failure stays in the turn's details.
+        if (event.state === "failed" && card.event.health.type === "turn_health" && context?.openInputItemsByTurn.get(turnKey)?.size) {
+          dropUnansweredQuietCard(rows, envelope, rowKey, context, turnKey);
+        }
       }
       return;
     }
@@ -3818,6 +3852,13 @@ export function appendCollapsedChatTranscriptEvent(
   if (event.type === "codex_turn_stalled") return;
 
   if (event.type === "turn_health") {
+    // An older brain's "Still waiting on you" (an open card, nothing to
+    // recover): the open card already says it waits and the chat row says
+    // Needs you, so it is not drawn again.
+    if (event.reason === "waiting_on_input" && event.supportedActions.length === 0) {
+      dropUnansweredQuietCard(rows, envelope, rowKey, context, event.turnId.trim());
+      return;
+    }
     const turnKey = event.turnId.trim();
     const lookup = `health:${turnKey}`;
     // A card not yet acted on (or whose action failed) takes the newer

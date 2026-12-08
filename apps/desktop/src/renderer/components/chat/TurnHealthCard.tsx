@@ -1,5 +1,5 @@
 import { useCallback, useSyncExternalStore } from "react";
-import { ArrowClockwise, BellRinging, Hourglass } from "@phosphor-icons/react";
+import { ArrowClockwise, Hourglass } from "@phosphor-icons/react";
 import type {
   AgentChatRecoverTurnArgs,
   AgentChatRecoverTurnResult,
@@ -67,7 +67,6 @@ function headlineFor(card: TurnHealthCardRenderEvent, agent: string): string {
     if (health.reason === "failed") return AGENT_CARD_LABELS.resumeFailedHeadline(agent);
     return AGENT_CARD_LABELS.resumeWorkerExitHeadline(agent);
   }
-  if (health.reason === "waiting_on_input" && health.supportedActions.length === 0) return AGENT_CARD_LABELS.stillWaitingOnYou;
   if (health.reason === "waiting_on_approval") return AGENT_CARD_LABELS.healthWaitingApprovalHeadline(agent);
   if (health.reason === "waiting_on_input") return AGENT_CARD_LABELS.healthWaitingInputHeadline(agent);
   if (health.reason === "no_progress") return AGENT_CARD_LABELS.healthQuietHeadline(agent);
@@ -132,7 +131,6 @@ export function TurnHealthCard({
     ? click.action
     : recovery?.state === "recovering" ? recovery.action : null;
   const errorText = click?.errorMessage ?? (recovery?.state === "failed" ? recovery.message : null);
-  const waitingOnYou = health.type === "turn_health" && health.reason === "waiting_on_input" && health.supportedActions.length === 0;
   // The host withdraws a Resume offer the moment the resume takes the chat;
   // the action under way keeps its busy button until it settles.
   const actionsLive = (health.supportedActions.length > 0 || busyAction != null)
@@ -173,17 +171,15 @@ export function TurnHealthCard({
     }));
   const cantAct = !targetSessionId || !onRecover;
   const detail = health.type === "turn_health" ? health.message : AGENT_CARD_LABELS.resumeDetail;
-  const note = waitingOnYou
-    ? (detail.trim() ? null : AGENT_CARD_LABELS.healthWaitingOnYouDetail)
-    // A Restart stops the turn first: not "ended" while it runs.
-    : health.type === "turn_health" && turnEnded && health.supportedActions.length > 0 && busyAction == null && !recovery
+  // A Restart stops the turn first: not "ended" while it runs.
+  const note = health.type === "turn_health" && turnEnded && health.supportedActions.length > 0 && busyAction == null && !recovery
       ? AGENT_CARD_LABELS.healthTurnEnded
       : actionsLive && cantAct
         ? "This chat can't send recovery actions from here."
         : null;
   const tile = health.type === "turn_resumable"
     ? <ArrowClockwise size={17} weight="bold" />
-    : waitingOnYou ? <BellRinging size={17} weight="duotone" /> : <Hourglass size={17} weight="duotone" />;
+    : <Hourglass size={17} weight="duotone" />;
   const status = busyAction && recovery?.state === "recovering" ? recovery.message : null;
 
   return (
