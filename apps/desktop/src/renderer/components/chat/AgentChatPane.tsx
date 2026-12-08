@@ -20275,6 +20275,7 @@ export function AgentChatPane({
       hasExtras: attachments.length > 0 || contextAttachmentsSnapshot.length > 0 || visualContextPrefix.length > 0,
     });
     if (localCommand === "claude-usage" && selectedSessionId) {
+      clearPreWaitOptimistic();
       // Claude Code's usage report as a sheet; nothing reaches the transcript.
       setError(null);
       setDraft("");
@@ -20283,6 +20284,7 @@ export function AgentChatPane({
       return;
     }
     if (localCommand === "claude-context" && selectedSessionId) {
+      clearPreWaitOptimistic();
       setBusy(true);
       setError(null);
       setDraft("");
@@ -20306,6 +20308,7 @@ export function AgentChatPane({
       && !contextAttachmentsSnapshot.length
       && !visualContextPrefix.length
     ) {
+      clearPreWaitOptimistic();
       setBusy(true);
       setError(null);
       setDraft("");
@@ -20327,6 +20330,7 @@ export function AgentChatPane({
       return;
     }
     if (localCommand === "codex-memory-reset" && selectedSessionId) {
+      clearPreWaitOptimistic();
       const ok = await confirmDialog({
         title: "Reset Codex memory?",
         message: "Deletes every memory file under this Codex home, not just this chat.",
@@ -23483,11 +23487,12 @@ export function AgentChatPane({
     ) {
       return null;
     }
-    if (!chatComputerResting && !chatCloudComputer && !isCloudChatPin(chatRuntimePin)) return null;
+    if (!chatComputerResting && !chatCloudComputer && !chatCloudInstanceId && !isCloudChatPin(chatRuntimePin)) return null;
     if (!transcriptHasUnfinishedTurn(selectedEvents)) return null;
     return chatComputerResting ? "slept" : "stopped";
   }, [
     chatCloudComputer,
+    chatCloudInstanceId,
     chatComputerGone,
     chatComputerResting,
     chatRuntimePin,
