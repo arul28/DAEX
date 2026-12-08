@@ -2286,8 +2286,13 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
         // saved password, or a host that cannot open one (not the console
         // session, setup not done, locked, held), the caller gets the next
         // step instead: ask the person for the main desktop with a card.
-        const windows = isWindowsSeat ? status.windowsDesktop ?? null : null;
-        if (windows && (windows.passwordSaved === false || windows.privateUnavailableReason != null)) return null;
+        // Facts still unknown (the helper did not answer) count as "cannot
+        // start": a private start with no saved password asks for one on the
+        // person's screen.
+        if (isWindowsSeat) {
+          const windows = status.windowsDesktop ?? null;
+          if (!windows || windows.passwordSaved === false || windows.privateUnavailableReason != null) return null;
+        }
         await api.start({ laneId, ...chat });
       }
       const opened = await api.open({ laneId, target, ...chat });
