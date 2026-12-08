@@ -567,7 +567,9 @@ export function AskQuestionComposer({
   const via = [
     { role: "subagent", name: request.subagent?.name },
     { role: "server", name: answerCard?.asker?.serverName ?? (metadataServer || null) },
-  ].filter((entry): entry is { role: string; name: string } => Boolean(entry.name));
+  ].filter((entry): entry is { role: string; name: string } => Boolean(entry.name))
+    // An ACP agent's form names the agent as its server: one name, said once.
+    .filter((entry) => entry.name.toLowerCase() !== providerDisplayName(askerFamily).toLowerCase());
   const askerLabel = scoutName
     ? `${scoutName} ${request.blocking === false ? "has a question" : "asks"}`
     : answerCard?.headline ?? pendingInputHeaderLabel(askerFamily, request.kind, { blocking: request.blocking });

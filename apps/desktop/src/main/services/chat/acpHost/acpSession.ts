@@ -743,6 +743,32 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     ),
   );
 
+  // The agent's own ask-the-user request (`dialect.userQuestion`), on the
+  // answer card an elicitation form gets. A payload that asks nothing, or a
+  // card nobody can answer here, is a skip, so the agent goes on.
+  const userQuestion = dialect.userQuestion;
+  for (const method of userQuestion?.methods ?? []) {
+    unsubscribers.push(
+      connection.onRequest(
+        method,
+        async (params): Promise<unknown> => {
+          const request = userQuestion!.toElicitation(params);
+          const answer: AcpCreateElicitationResponse = !request || !callbacks.onElicitationRequested || elicitationAbort.signal.aborted
+            ? { action: "decline" }
+            : await callbacks.onElicitationRequested(request, elicitationAbort.signal);
+          return userQuestion!.fromElicitation(params, answer);
+        },
+        {
+          matches: (params) => {
+            if (!params || typeof params !== "object" || Array.isArray(params)) return false;
+            const requestSessionId = (params as { sessionId?: unknown }).sessionId;
+            return requestSessionId === undefined || (typeof requestSessionId === "string" && requestSessionId === sessionId);
+          },
+        },
+      ),
+    );
+  }
+
   for (const [method, read] of Object.entries(dialect.extensionNotifications)) {
     unsubscribers.push(
       connection.onNotification(method, (params) => {

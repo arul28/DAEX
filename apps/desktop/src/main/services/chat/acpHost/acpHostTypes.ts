@@ -24,6 +24,8 @@
 import type {
   AcpAvailableCommand,
   AcpContentBlock,
+  AcpCreateElicitationRequest,
+  AcpCreateElicitationResponse,
   AcpInitializeResponse,
   AcpMcpServer,
   AcpPromptResponse,
@@ -1029,6 +1031,15 @@ export type AcpDialectBase = {
    */
   readonly extensionNotifications: Readonly<Record<string, AcpExtensionNotificationReader>>;
 
+  /**
+   * The agent's own ask-the-user request (Grok's `_x.ai/ask_user_question`),
+   * answered on the same answer card as an `elicitation/create` form: the
+   * request becomes a form and the card's answer goes back in the agent's own
+   * shape. Absent for an agent with none, or one that asks with
+   * `elicitation/create`.
+   */
+  readonly userQuestion?: AcpUserQuestionExtension;
+
   /** Reads `usage_update` and the prompt result. Every dialect reads usage. */
   readonly usage: AcpPresentCapability<AcpUsageBehavior>;
 
@@ -1137,6 +1148,16 @@ export type AcpDialect = AcpDialectBase & AcpCloseContract & AcpLoadContract;
  * definition site. Without it a dialect file only fails to typecheck where it
  * is consumed, which hides the error from the file that caused it.
  */
+/** See `AcpDialect.userQuestion`. */
+export type AcpUserQuestionExtension = {
+  /** Every spelling of the request method the agent may send. */
+  readonly methods: readonly string[];
+  /** The request as an elicitation form; null when it asks nothing. */
+  readonly toElicitation: (params: unknown) => AcpCreateElicitationRequest | null;
+  /** The card's answer (or decline) as the agent's response. */
+  readonly fromElicitation: (params: unknown, response: AcpCreateElicitationResponse) => unknown;
+};
+
 export function defineAcpDialect<const T extends AcpDialect>(dialect: T): T {
   return dialect;
 }
