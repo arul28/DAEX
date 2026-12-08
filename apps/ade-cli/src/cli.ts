@@ -44957,7 +44957,10 @@ function formatTextOutput(
     case "models-sheet":
       return formatModelsSheet(value);
     case "machine-update-status":
-      return formatMachineUpdateStatus(value);
+      // The argv only guesses (a flag value can read "status"); the result says which ran.
+      return isRecord(value) && value.action === "update-status"
+        ? formatMachineUpdateStatus(value)
+        : formatTextOutput(value, undefined);
     case "github-app-auth":
       return formatGithubAppUserAuth(value);
     case "remote-mcp":
