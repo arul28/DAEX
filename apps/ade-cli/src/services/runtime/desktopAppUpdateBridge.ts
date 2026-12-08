@@ -51,31 +51,54 @@ export type DesktopAppUpdateStatusRead =
 /** This machine's open app's updater state: downloading, ready, the last install that did not land. */
 export async function readDesktopAppUpdateStatus(args: { socketPath: string }): Promise<DesktopAppUpdateStatusRead> {
   let client: JsonRpcClient | null = null;
-  let timer: ReturnType<typeof setTimeout> | null = null;
   try {
     try {
-      client = await Promise.race([
-        JsonRpcClient.connect(args.socketPath),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error("timeout")), STATUS_CONNECT_TIMEOUT_MS);
-        }),
-      ]);
-    } catch {
-      return { state: "none" };
+      client = await connectWithin(args.socketPath, STATUS_CONNECT_TIMEOUT_MS);
+    } catch (error) {
+      // No socket, or nobody on it: no app. A socket that does not accept in
+      // time has an app behind it that did not answer.
+      return { state: error instanceof BridgeConnectTimeout ? "unavailable" : "none" };
     }
     const raw = await client.request(DESKTOP_APP_UPDATE_STATUS_METHOD, {}, { timeoutMs: STATUS_REQUEST_TIMEOUT_MS });
-    return raw && typeof raw === "object" && !Array.isArray(raw)
-      ? { state: "ok", snapshot: raw as Record<string, unknown> }
+    // An app with no updater answers null, which the wire turns into `{}`.
+    const record = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
+    return record && typeof record.status === "string" && typeof record.currentVersion === "string"
+      ? { state: "ok", snapshot: record }
       : { state: "unavailable" };
   } catch {
     return { state: "unavailable" };
   } finally {
-    if (timer) clearTimeout(timer);
     try {
       client?.close();
     } catch {
       // ignore close failures
     }
+  }
+}
+
+class BridgeConnectTimeout extends Error {}
+
+/**
+ * Connects within `ms`. A connection that arrives after the time-out is
+ * closed, so it never holds the process open.
+ */
+async function connectWithin(socketPath: string, ms: number): Promise<JsonRpcClient> {
+  const pending = JsonRpcClient.connect(socketPath);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      pending,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new BridgeConnectTimeout(`Timed out reaching the ${BRAND.NAME} desktop app.`)), ms);
+      }),
+    ]);
+  } catch (error) {
+    if (error instanceof BridgeConnectTimeout) {
+      void pending.then((late) => late.close(), () => undefined);
+    }
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -219,25 +242,14 @@ async function requestDesktopApp(args: {
   requestTimeoutMs?: number;
 }): Promise<DesktopAppUpdateRouting> {
   let client: JsonRpcClient | null = null;
-  let timer: ReturnType<typeof setTimeout> | null = null;
   try {
     try {
-      client = await Promise.race([
-        JsonRpcClient.connect(args.socketPath),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error(`Timed out reaching the ${BRAND.NAME} desktop app.`)),
-            args.connectTimeoutMs ?? CONNECT_TIMEOUT_MS,
-          );
-        }),
-      ]);
+      client = await connectWithin(args.socketPath, args.connectTimeoutMs ?? CONNECT_TIMEOUT_MS);
     } catch (error) {
       return {
         attached: false,
         detail: `The ${BRAND.NAME} desktop app is not reachable: ${error instanceof Error ? error.message : String(error)}`,
       };
-    } finally {
-      if (timer) clearTimeout(timer);
     }
     let raw: unknown;
     try {

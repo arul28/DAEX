@@ -1101,7 +1101,10 @@ export async function runBrainUpdateCommand(
     // land): on a machine with the app, that is where an update lives.
     const platform = deps.platform ?? process.platform;
     const app = await (deps.readDesktopAppUpdateStatus
-      ?? (() => readDesktopAppUpdateStatus({ socketPath: resolveReachableMachineDesktopBridgeSocketPath(env, platform) })))();
+      ?? (() => readDesktopAppUpdateStatus({
+        // The dev launcher points its app at its own bridge (as the install path honors).
+        socketPath: env.ADE_DESKTOP_BRIDGE_SOCKET_PATH?.trim() || resolveReachableMachineDesktopBridgeSocketPath(env, platform),
+      })))();
     return {
       ok: true,
       action: "update-status",

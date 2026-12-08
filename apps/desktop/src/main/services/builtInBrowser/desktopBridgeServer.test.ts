@@ -232,11 +232,14 @@ describe("app update over the desktop bridge", () => {
     } finally {
       bridge.dispose();
     }
-    const empty = await startBridge(null);
-    try {
-      expect(await readDesktopAppUpdateStatus({ socketPath: empty.socketPath })).toEqual({ state: "unavailable" });
-    } finally {
-      empty.bridge.dispose();
+    // No updater at all, and an updater with no snapshot (the wire sends `{}`).
+    for (const installer of [null, { ...installingInstaller(), status: () => null }]) {
+      const empty = await startBridge(installer);
+      try {
+        expect(await readDesktopAppUpdateStatus({ socketPath: empty.socketPath })).toEqual({ state: "unavailable" });
+      } finally {
+        empty.bridge.dispose();
+      }
     }
     expect(await readDesktopAppUpdateStatus({ socketPath: bridgePath("absent-status") })).toEqual({ state: "none" });
   });

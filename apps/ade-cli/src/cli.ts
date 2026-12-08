@@ -40019,7 +40019,7 @@ function formatMachineUpdateStatus(value: unknown): string {
   const app = isRecord(result.desktopApp) ? result.desktopApp : null;
   if (app) return `${head}\n${formatUpdateStatus(app, `${BRAND.NAME} app updater`)}`;
   return result.desktopAppState === "unavailable"
-    ? `${head}\nThe ${BRAND.NAME} app on this machine does not report its updater (an older or development build).`
+    ? `${head}\nThe ${BRAND.NAME} app is open, but its updater state is not available (an older app, or it did not answer).`
     : `${head}\nNo ${BRAND.NAME} app is open on this machine.`;
 }
 
@@ -44118,7 +44118,8 @@ function formatAccountMachines(value: unknown): string {
 function brainStatusFormatter(rest: string[]): FormatterId | undefined {
   const words = rest.filter((arg) => arg !== "--" && !arg.startsWith("-"));
   const sub = words[0] ?? "status";
-  if (sub === "update") return words[1] === "status" ? "machine-update-status" : undefined;
+  // Any "status" word makes `brain update` the status read (`parseBrainUpdateArgs`).
+  if (sub === "update") return words.includes("status") ? "machine-update-status" : undefined;
   return sub === "status" || sub === "show" ? "brain-status" : undefined;
 }
 
