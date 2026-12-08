@@ -541,6 +541,18 @@ export function resolvePermissionCapability(
     };
   }
   if (provider === "claude") return resolveClaudePermissionCapability(policy, context);
+  if (provider === "copilot") {
+    return {
+      level: "best-effort",
+      mechanism:
+        "Copilot SDK onPermissionRequest gate evaluates deniedTools, allowedTools, "
+        + "autoApproveMcpServers, and sandboxRoot file containment on every permission request.",
+      residual:
+        "Requests marked managedApprovalRequired and mutating requests in plan mode still require "
+        + "explicit approval, and built-in actions Copilot executes without calling onPermissionRequest "
+        + "do not reach the policy gate.",
+    };
+  }
   return {
     level: support.level,
     mechanism: support.mechanism,

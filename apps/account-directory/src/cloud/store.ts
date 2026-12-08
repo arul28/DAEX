@@ -463,6 +463,8 @@ const REQUESTS_PER_HOUR = {
    * (Pricing v3), restarting each running computer's stretch.
    */
   sponsored_consent: 20,
+  /** In-app survey reward claims (`POST /cloud/surveys/reward`): a person answers at most once per campaign. */
+  survey_reward: 6,
 } as const;
 
 /** Counts one account may run in a UTC day, per bucket (`takeRequest`). */

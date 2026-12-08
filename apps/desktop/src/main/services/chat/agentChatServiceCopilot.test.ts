@@ -24,12 +24,15 @@ import { collapseChatTranscriptEvents } from "../../../renderer/components/chat/
 // through `bridge.onPermissionRequest`, and the answer goes straight back to
 // Copilot: an approval mapped the wrong way silently denies or silently runs.
 
-type CopilotLevel = "ask" | "assisted" | "auto-edit" | "full-auto";
+type CopilotLevel = "ask" | "assisted" | "auto-edit" | "full-auto" | "plan";
 
 /** The harness's fake pool, read before any test resets the mock. */
 const openCopilotPool = vi.mocked(acquireCopilotSdkConnection).getMockImplementation()!;
 
-async function openCopilotChat(level: CopilotLevel) {
+async function openCopilotChat(
+  level: CopilotLevel,
+  options: { permissionPolicy?: Record<string, unknown> } = {},
+) {
   const events: AgentChatEventEnvelope[] = [];
   const harness = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
   const session = await harness.service.createSession({
@@ -38,6 +41,7 @@ async function openCopilotChat(level: CopilotLevel) {
     model: "auto",
     modelId: "github-copilot/auto",
     copilotPermissionMode: level,
+    ...(options.permissionPolicy ? { surface: "personal", permissionPolicy: options.permissionPolicy } : {}),
   } as never);
   // A first turn opens the runtime, which wires the bridge Copilot calls.
   await harness.service.sendMessage({ sessionId: session.id, text: "hi" });
@@ -105,6 +109,66 @@ describe("copilot chat runtime", () => {
       envelope.event.type === "pending_input_resolved" && envelope.event.itemId === card.itemId);
     expect(receipts.map((envelope) => (envelope.event as { resolution: string }).resolution)).toEqual(["cancelled"]);
     await expect(chat.harness.service.getSessionSummary(chat.session.id)).resolves.not.toMatchObject({ awaitingInput: true });
+  });
+
+  it("enforces host permissionPolicy pre-approvals, MCP auto-approvals, denies, managed override, and plan-mode safety", async () => {
+    const allowedChat = await openCopilotChat("ask", {
+      permissionPolicy: {
+        allowedTools: ["shell"],
+        autoApproveMcpServers: ["linear"],
+        deniedTools: ["mcp:linear:delete_issue"],
+        fallback: "ask",
+      },
+    });
+    // Pre-approved shell and MCP server run without an approval card.
+    await expect(allowedChat.ask({ kind: "shell", fullCommandText: "npm test" })).resolves.toEqual({
+      kind: "approve-once",
+      approvedInteractively: false,
+    });
+    await expect(
+      allowedChat.ask({ kind: "mcp", serverName: "linear", toolName: "list_issues" }),
+    ).resolves.toEqual({
+      kind: "approve-once",
+      approvedInteractively: false,
+    });
+    // Explicit deny beats autoApproveMcpServers.
+    await expect(
+      allowedChat.ask({ kind: "mcp", serverName: "linear", toolName: "delete_issue" }),
+    ).resolves.toMatchObject({ kind: "reject" });
+    expect(allowedChat.cards()).toHaveLength(0);
+
+    // Managed approval is never bypassed by permissionPolicy.
+    const managedAnswer = allowedChat.ask({ kind: "shell", fullCommandText: "npm test", managedApprovalRequired: true });
+    await waitFor(() => allowedChat.cards().length === 1);
+    const managedCard = allowedChat.cards()[0]!.event as { itemId: string };
+    await allowedChat.harness.service.respondToInput({
+      sessionId: allowedChat.session.id,
+      itemId: managedCard.itemId,
+      decision: "decline",
+    } as never);
+    await expect(managedAnswer).resolves.toMatchObject({ copilotPersonAnswer: true, answer: { kind: "reject" } });
+
+    // Explicit deny beats full-auto.
+    const deniedFullAuto = await openCopilotChat("full-auto", {
+      permissionPolicy: { deniedTools: ["shell"], fallback: "ask" },
+    });
+    await expect(deniedFullAuto.ask({ kind: "shell", fullCommandText: "rm -rf build" })).resolves.toMatchObject({
+      kind: "reject",
+    });
+
+    // Plan mode never auto-approves mutating writes even when permissionPolicy allows them.
+    const planChat = await openCopilotChat("plan", {
+      permissionPolicy: { allowedTools: ["write"], fallback: "ask" },
+    });
+    const planWrite = planChat.ask({ kind: "write", fileName: "src/a.ts" });
+    await waitFor(() => planChat.cards().length === 1);
+    const planCard = planChat.cards()[0]!.event as { itemId: string };
+    await planChat.harness.service.respondToInput({
+      sessionId: planChat.session.id,
+      itemId: planCard.itemId,
+      decision: "decline",
+    } as never);
+    await expect(planWrite).resolves.toMatchObject({ copilotPersonAnswer: true, answer: { kind: "reject" } });
   });
 
   // Who answered decides whether Copilot records the decision as the

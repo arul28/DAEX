@@ -30,7 +30,7 @@ export function registerSurveyIpc(args: {
     async (event, input: unknown): Promise<ProductSurveyEventResult> => {
       if (!isTrustedAdeRendererSenderOrWarn(event, args.logger, IPC.analyticsSurveyEvent)) return { accepted: false };
       const parsed = parseSurveyEventInput(input);
-      return parsed ? args.surveyService.record(parsed) : { accepted: false };
+      return parsed ? await args.surveyService.record(parsed) : { accepted: false };
     },
   );
 }

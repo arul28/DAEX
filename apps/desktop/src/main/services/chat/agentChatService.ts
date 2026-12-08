@@ -1955,7 +1955,7 @@ import type { CopilotSdkQueueRequest, CopilotSdkQueueResult, CopilotSdkTaskContr
 import { copilotPersonAnswer } from "./copilotSdkProtocol";
 import { copilotBreadcrumb, reportCopilotProblem } from "./copilotSentry";
 import { classifyCopilotError, createCopilotSdkEventMapperState, mapCopilotSdkEvent, mapCopilotSubagentEventsToTranscript, copilotGoalBlockedDetail, copilotSdkDoneUsage, copilotTurnOwnPaths, isCopilotFusionPassEvent, takeCopilotFusionTurnNotice, type CopilotSdkEventMapperState } from "./copilotSdkEventMapper";
-import { copilotParentDomainApproval, copilotSessionApproval, copilotSessionApprovalLabel, copilotShellRequestReadsOnly, copilotUserInputReply } from "./copilotSdkPermissions";
+import { copilotParentDomainApproval, copilotSessionApproval, copilotSessionApprovalLabel, copilotShellRequestReadsOnly, copilotUserInputReply, evaluateCopilotPermissionPolicy } from "./copilotSdkPermissions";
 import {
   copilotLoginKey,
   copilotModelCatalogGeneration,
@@ -74944,6 +74944,16 @@ export function createAgentChatService(args: {
           ? request.promptRequest as Record<string, unknown>
           : null;
         const managedApprovalRequired = request.managedApprovalRequired === true || prompt?.managedApprovalRequired === true;
+        const hostPermissionPolicy = target.session.permissionPolicy;
+        const policyDecision = hostPermissionPolicy
+          ? evaluateCopilotPermissionPolicy(hostPermissionPolicy, request, prompt, { planMode: mode === "plan" })
+          : null;
+        if (policyDecision === "deny") {
+          return { kind: "reject", feedback: "Denied by the host permission policy." };
+        }
+        if (!managedApprovalRequired && policyDecision === "allow") {
+          return { kind: "approve-once", approvedInteractively: false };
+        }
         if (!managedApprovalRequired && mode === "full-auto") {
           return { kind: "approve-once", approvedInteractively: false };
         }

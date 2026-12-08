@@ -126,9 +126,10 @@ export function useFirstRunSteps({
     void window.ade.app.markWelcomeVideoSeen("dismissed").catch(() => undefined);
     onSkip?.();
   }, [onSkip]);
-  // Setup only: the tour still waits for the first project, with its own
-  // Skip. With no setup to skip (ADE Web), the link skips the tour.
-  const skip = useCallback(() => close(welcomeOnly), [close, welcomeOnly]);
+  // Clicking Skip skips both the setup cards and the guided tour so returning
+  // or impatient users get straight into the app in one click. Escape (`dismiss`)
+  // still keeps the tour available so one stray key doesn't turn it off everywhere.
+  const skip = useCallback(() => close(true), [close]);
   const dismiss = useCallback(() => close(false), [close]);
 
   const finish = useCallback((result: FirstRunResult) => {

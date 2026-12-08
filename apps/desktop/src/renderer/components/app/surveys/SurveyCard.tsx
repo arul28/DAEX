@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties }
 import { ChatCircleText } from "@phosphor-icons/react";
 import {
   SURVEY_RESPONSE_MAX_LENGTH,
+  SURVEY_REWARD_HOURS,
+  SURVEY_REWARD_MIN_FEEDBACK_CHARS,
   type ProductSurvey,
   type ProductSurveyAnswer,
   type ProductSurveyQuestion,
@@ -146,7 +148,15 @@ export default function SurveyCard({
       showToast({ tone: "warning", title: "Your answer wasn't sent", message: "Check your answers and try again." });
       return;
     }
-    showToast({ tone: "success", title: "Thanks for telling us", message: `Your answer goes straight to the people building ${BRAND.NAME}.` });
+    if (result.reward?.status === "granted" && result.reward.hours > 0) {
+      showToast({
+        tone: "success",
+        title: `Thanks! +${result.reward.hours} free ${BRAND.CLOUD_NAME} hours added`,
+        message: `Your answer goes straight to the people building ${BRAND.NAME}.`,
+      });
+    } else {
+      showToast({ tone: "success", title: "Thanks for telling us", message: `Your answer goes straight to the people building ${BRAND.NAME}.` });
+    }
     finish();
   }, [bridge, choices, finish, survey]);
 
@@ -166,7 +176,7 @@ export default function SurveyCard({
             className="kit-input"
             style={TEXTAREA}
             maxLength={SURVEY_RESPONSE_MAX_LENGTH}
-            placeholder="Type your answer"
+            placeholder={`Share a quick note (${SURVEY_REWARD_MIN_FEEDBACK_CHARS}+ chars for +${SURVEY_REWARD_HOURS} free ${BRAND.CLOUD_NAME} hours)`}
             aria-label={question.question}
             defaultValue={texts.current[question.id] ?? ""}
             onChange={(event) => {
@@ -286,7 +296,9 @@ export default function SurveyCard({
           id: BANNER_ID,
           tone: "accent",
           icon,
-          eyebrow: survey.questions.length > 1 ? `Quick question · ${step + 1} of ${survey.questions.length}` : "Quick question",
+          eyebrow: survey.questions.length > 1
+            ? `Quick question · ${step + 1} of ${survey.questions.length} · +${SURVEY_REWARD_HOURS} free Cloud hrs`
+            : `Quick question · +${SURVEY_REWARD_HOURS} free Cloud hrs`,
           title: question.question,
           detail: question.description ?? undefined,
           extra,

@@ -15,6 +15,7 @@ import { handleUploadPrProof } from "./prProof";
 import { readComputerSignal, settleFreePlanComputer } from "./freePlan";
 import { freePlanGithubOf, settleFreePlanGithub } from "./freePlanGithub";
 import { routeReferrals } from "./referrals";
+import { routeSurveyRewards } from "./surveyRewards";
 import { adsCountryHas, routeSponsored, type GravityEnv } from "./gravity";
 import { freeModelsAccountState, routeFreeModels } from "./freeModels";
 import { endSignInFreeAt, reportNamesWork } from "./signInWait";
@@ -3110,6 +3111,8 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   if (phone) return phone;
   const referrals = await routeReferrals(request, path, env, caller.userId, ctx);
   if (referrals) return referrals;
+  const surveyRewards = await routeSurveyRewards(request, path, env, caller.userId, ctx);
+  if (surveyRewards) return surveyRewards;
   const billing = await routeBilling(request, url, path, env, caller.userId, ctx);
   if (billing) return billing;
   // Sponsored cards and the Index (`gravity.ts`): rows and Gravity only, no provider.

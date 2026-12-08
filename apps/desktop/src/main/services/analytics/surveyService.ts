@@ -12,6 +12,7 @@ import {
   type ProductSurveyEventInput,
   type ProductSurveyEventResult,
   type ProductSurveyQuestion,
+  type ProductSurveyRewardOutcome,
 } from "../../../shared/types/productSurveys";
 import type { ProductAnalyticsService } from "./productAnalyticsService";
 import { resolveProductAnalyticsEndpoint } from "./productAnalyticsService";
@@ -399,6 +400,14 @@ export function defaultSurveyStateFile(productAnalyticsStateFile: string): strin
   return path.join(path.dirname(productAnalyticsStateFile), "product-analytics-surveys.json");
 }
 
+export type ClaimSurveyRewardInput = {
+  surveyId: string;
+  surveyKey: AdeSurveyKey;
+  answeredCount: number;
+  openResponses: string[];
+  shownForMs?: number;
+};
+
 export function createSurveyService(args: {
   stateFilePath: string;
   analytics: Pick<ProductAnalyticsService, "getStatus" | "captureInternal" | "getInstalledAtMs" | "getDistinctId">;
@@ -406,6 +415,8 @@ export function createSurveyService(args: {
   now?: () => number;
   fetchImpl?: typeof fetch;
   endpoint?: () => { token: string; host: string } | null;
+  /** Claims earned DAEX Cloud hours on the account server after a survey is accepted. */
+  claimReward?: (input: ClaimSurveyRewardInput) => Promise<ProductSurveyRewardOutcome | null>;
 }) {
   const now = args.now ?? Date.now;
   const endpoint = args.endpoint ?? (() => resolveProductAnalyticsEndpoint());
@@ -626,7 +637,7 @@ export function createSurveyService(args: {
     return survey;
   };
 
-  const record = (input: ProductSurveyEventInput): ProductSurveyEventResult => {
+  const record = async (input: ProductSurveyEventInput): Promise<ProductSurveyEventResult> => {
     if (!input || typeof input !== "object" || typeof input.surveyId !== "string") return { accepted: false };
     const survey = offered;
     if (!survey || survey.id !== input.surveyId || !analyticsOn()) return { accepted: false };
@@ -681,8 +692,40 @@ export function createSurveyService(args: {
       minimumIntervalMs: SURVEY_GLOBAL_COOLDOWN_MS,
     });
     // A refused answer leaves the survey open so the person can send it again.
-    if (accepted) sentThisLaunch.add(survey.id);
-    return { accepted };
+    if (!accepted) return { accepted: false };
+    sentThisLaunch.add(survey.id);
+    if (!args.claimReward) return { accepted: true };
+    const openResponses: string[] = [];
+    for (const question of survey.questions) {
+      const answer = responses[question.id];
+      if (answer == null) continue;
+      if (question.type === "open" && typeof answer === "string") {
+        openResponses.push(answer);
+      } else if (question.type === "single_choice" && question.hasOpenChoice && typeof answer === "string" && !question.choices.includes(answer)) {
+        openResponses.push(answer);
+      } else if (question.type === "multiple_choice" && question.hasOpenChoice && Array.isArray(answer)) {
+        for (const item of answer) {
+          if (!question.choices.includes(item)) openResponses.push(item);
+        }
+      }
+    }
+    let reward: ProductSurveyRewardOutcome | undefined;
+    try {
+      const claimed = await args.claimReward({
+        surveyId: survey.id,
+        surveyKey: survey.key,
+        answeredCount: Object.keys(responses).length,
+        openResponses,
+        shownForMs: input.shownForMs,
+      });
+      if (claimed) reward = claimed;
+    } catch (error) {
+      args.logger.warn("product_surveys.reward_failed", {
+        errorKind: error instanceof Error ? error.name : "unknown",
+      });
+      reward = { status: "unavailable", hours: 0 };
+    }
+    return { accepted: true, ...(reward ? { reward } : {}) };
   };
 
   return { noteLaunch, noteActive, getEligibleSurvey, record };

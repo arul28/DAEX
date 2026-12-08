@@ -132,6 +132,8 @@ export type ProductAnalyticsAiGeneration = {
   errorKind?: string | null;
   /** What started the turn, a closed `trigger` (`TURN_TRIGGERS`); anything else is dropped. */
   trigger?: string | null;
+  /** For multi-source harnesses (OpenCode), closed upstream bucket (`AI_PROVIDER_SOURCES`). */
+  providerSource?: string | null;
 };
 
 export type ProductAnalyticsCaptureResult = {

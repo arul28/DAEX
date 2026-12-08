@@ -528,7 +528,8 @@
         "feature",
         "outcome",
         "error_kind",
-        "trigger"
+        "trigger",
+        "provider_source"
       ]
     },
     {
@@ -854,7 +855,7 @@
       ],
       "owner": "apps/account-directory/src/cloud/analytics.ts",
       "source": "server",
-      "purpose": "A DAEX Cloud computer action the account server decided: create, move, copy, tier_change, grow, delete, plan_change, or a refusal (refusal and refused_action name which). One per account, action, computer and minute; a refusal one per account, refusal and hour.",
+      "purpose": "A DAEX Cloud computer action the account server decided: create, move, copy, tier_change, grow, delete, plan_change, survey_reward, or a refusal (refusal and refused_action name which). One per account, action, computer and minute; a refusal one per account, refusal and hour.",
       "properties": [
         "client",
         "action",

@@ -6,6 +6,12 @@
   padding: 4px;
 }
 
+@media (max-height: 680px) {
+  .ade-fr-rows {
+    max-height: min(180px, 26vh);
+  }
+}
+
 /* A row is two buttons: the project (tick to add) and, when it has recent
    chats, its import pill. The row carries the hover so both read as one. */
 .ade-fr-row {

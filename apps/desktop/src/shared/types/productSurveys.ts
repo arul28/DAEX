@@ -20,6 +20,11 @@ export type ProductSurveyEventName = (typeof PRODUCT_SURVEY_EVENTS)[number];
 /** Cap on one typed answer. Longer text is cut, never rejected. */
 export const SURVEY_RESPONSE_MAX_LENGTH = 2_000;
 
+/** Free DAEX Cloud hours awarded for a genuine completed in-app survey. */
+export const SURVEY_REWARD_HOURS = 5;
+/** Minimum characters of open feedback required to qualify for the cloud-hours reward. */
+export const SURVEY_REWARD_MIN_FEEDBACK_CHARS = 25;
+
 type QuestionBase = {
   id: string;
   question: string;
@@ -62,7 +67,16 @@ export type ProductSurveyEventInput =
   | { kind: "dismissed"; surveyId: string; partiallyCompleted?: boolean; shownForMs?: number }
   | { kind: "sent"; surveyId: string; answers: Record<string, ProductSurveyAnswer>; shownForMs?: number };
 
-export type ProductSurveyEventResult = { accepted: boolean };
+export type ProductSurveyRewardOutcome = {
+  status: "granted" | "already_claimed" | "needs_detail" | "ineligible" | "unavailable";
+  hours: number;
+  reason?: string;
+};
+
+export type ProductSurveyEventResult = {
+  accepted: boolean;
+  reward?: ProductSurveyRewardOutcome;
+};
 
 /** Desktop-only preload bridge. Absent on the hosted web client, which shows no surveys. */
 export type ProductSurveyBridge = {
