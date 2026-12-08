@@ -116,6 +116,9 @@ type AgentCardBody =
   questions use it; an answered question keeps its expandable answers and
   goes live (Sent, `<agent>` continuing) while the agent picks the answer
   up. DAEX's own cards keep their own receipts.
+- **Turn health** (`TurnHealthCard.tsx`, the iPhone's
+  `WorkTurnHealthCardView`): the same frame in the transcript, with no close
+  button; see [Turn health](#turn-health).
 - **iPhone** (`WorkAgentCardStrip`): any provider's approval or permission
   with an `approve` or `link` descriptor; Details opens the whole request.
   The strip draws the descriptor's `choices` and, with `denyNote`, "Add a
