@@ -1334,10 +1334,7 @@ struct WorkStructuredQuestionCard: View {
   /// Resolved asking provider: the parsed question source, else the session
   /// fallback. Drives the header verb, logo, and per-provider accent.
   private var resolvedProvider: String? {
-    if let source = question.source?.trimmingCharacters(in: .whitespacesAndNewlines), !source.isEmpty {
-      return source
-    }
-    return fallbackProvider
+    workCardAskerProvider(source: question.source, fallbackProvider: fallbackProvider)
   }
 
   private var providerAccent: Color { ADEColor.providerChatAccent(for: resolvedProvider) }

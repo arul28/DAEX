@@ -267,7 +267,7 @@ renderer or iOS.
 | DAEX level | Copilot behavior |
 |---|---|
 | Plan | Session mode `plan`, approvals manual. Leaving plan shows DAEX's plan-approval card; approving picks Copilot's recommended action (never Autopilot) and moves the chat to Ask. |
-| Ask (default) | Every request → approval card: Allow once / Allow for this session / Deny. |
+| Ask (default) | Every request → approval card: Allow once / Allow for this chat / Deny. |
 | Assisted | Copilot's safety model attaches a recommendation; DAEX auto-approves only `approve`, everything else goes to the card. Unavailable plan → Ask, with a notice. When the reviewer itself fails (`recommendation: "error"`; intermittent on runtime 1.0.117, the next session's reviewer answered), the request goes to the card and the chat says so once per session. |
 | Auto-edit | Reads and writes inside the lane worktree approved; everything else asks. |
 | Full-auto | Approved once each; `managedApprovalRequired` still asks. |
@@ -300,10 +300,11 @@ takes paths (`Get-Content paths.txt | Get-Item`).
 - **Allow for this session** appears only when Copilot can remember it
   (`canOfferSessionApproval` plus a `promptRequest` to scope the rule). The
   label names the scope, since `read`/`write`/`memory` rules cover the whole
-  kind.
+  kind, and says "for this chat" like every other card's chat-wide answer
+  ("Allow these commands for this chat").
 - A URL prompt can also offer the whole site when Copilot sends a
   `parentDomainPattern` (`copilotParentDomainApproval`): one more button, "Allow
-  *.example.com for this session", which approves the registrable domain and its
+  *.example.com for this chat", which approves the registrable domain and its
   subdomains for this session only. Copilot leaves it out for IP addresses,
   private names, public suffixes and sandbox bypass, and so does DAEX. From the
   CLI, `daex chat pending --text` lists the card's choices and `daex chat

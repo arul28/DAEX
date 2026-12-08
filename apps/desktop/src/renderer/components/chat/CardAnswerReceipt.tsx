@@ -11,6 +11,7 @@ import {
   peekClosingPendingInputs,
   subscribeClosingPendingInputs,
 } from "./closingPendingInputs";
+import "./agentCardFrame.css";
 
 type PendingInputResolution = Extract<AgentChatEvent, { type: "pending_input_resolved" }>["resolution"];
 
@@ -56,7 +57,7 @@ export function CardAnswerReceiptLabel({
   let content: ReactNode;
   if (phase === "failed" && !resolved) {
     content = (
-      <span className={cn(LABEL_CLASS, "text-red-300/75")}>
+      <span className={cn(LABEL_CLASS, "ade-receipt-bad text-red-300/90")}>
         <XCircle size={12} weight="bold" />
         {AGENT_CARD_LABELS.receiptFailed}
       </span>
@@ -72,7 +73,7 @@ export function CardAnswerReceiptLabel({
     );
   } else if (phase === "continuing" && !final) {
     content = (
-      <span className={cn(LABEL_CLASS, "text-emerald-300/75")}>
+      <span className={cn(LABEL_CLASS, "ade-receipt-ok text-emerald-300/90")}>
         <ChatStatusGlyph status="working" size={11} />
         {AGENT_CARD_LABELS.receiptContinuing(agentName)}
       </span>
@@ -83,7 +84,7 @@ export function CardAnswerReceiptLabel({
         className={cn(
           LABEL_CLASS,
           "font-medium",
-          resolution === "accepted" ? "text-emerald-300/70" : resolution === "declined" ? "text-red-300/70" : "text-fg/45",
+          resolution === "accepted" ? "ade-receipt-ok text-emerald-300/90" : resolution === "declined" ? "ade-receipt-bad text-red-300/90" : "text-fg/58",
         )}
       >
         {resolution === "accepted" ? (

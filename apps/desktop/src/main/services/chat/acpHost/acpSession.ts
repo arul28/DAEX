@@ -668,6 +668,13 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     if (events.length) callbacks.onEvents(events);
   };
 
+  /** This session's recent tool calls, so a session-less ask (`userQuestion`) finds its owner. */
+  const seenToolCallIds = new Set<string>();
+  const rememberToolCall = (toolCallId: string): void => {
+    seenToolCallIds.add(toolCallId);
+    if (seenToolCallIds.size > 256) seenToolCallIds.delete(seenToolCallIds.values().next().value as string);
+  };
+
   const permissionBridge: AcpPermissionBridge = createAcpPermissionBridge({
     callbacks: {
       onPermissionRequested: (pending) => {
@@ -692,6 +699,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         : notification.update;
       if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
         supervision.noteToolCall(update.kind);
+        if (update.sessionUpdate === "tool_call" && update.toolCallId) rememberToolCall(update.toolCallId);
       }
       const events = translator.translate(update);
       if (events.length) callbacks.onEvents(events);
@@ -742,6 +750,35 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
       },
     ),
   );
+
+  // The agent's own ask-the-user request (`dialect.userQuestion`), on the
+  // answer card an elicitation form gets. A payload that asks nothing, or a
+  // card nobody can answer here, is a skip, so the agent goes on.
+  const userQuestion = dialect.userQuestion;
+  for (const method of userQuestion?.methods ?? []) {
+    unsubscribers.push(
+      connection.onRequest(
+        method,
+        async (params): Promise<unknown> => {
+          const request = userQuestion!.toElicitation(params);
+          const answer: AcpCreateElicitationResponse = !request || !callbacks.onElicitationRequested || elicitationAbort.signal.aborted
+            ? { action: "decline" }
+            : await callbacks.onElicitationRequested(request, elicitationAbort.signal);
+          return userQuestion!.fromElicitation(params, answer);
+        },
+        {
+          matches: (params) => {
+            if (!params || typeof params !== "object" || Array.isArray(params)) return false;
+            const { sessionId: requestSessionId, toolCallId } = params as { sessionId?: unknown; toolCallId?: unknown };
+            if (typeof requestSessionId === "string") return requestSessionId === (sessionId || rejoiningSessionId);
+            // No session named (a pooled process carries several): the
+            // session whose tool call is asking is the one that answers.
+            return typeof toolCallId === "string" && seenToolCallIds.has(toolCallId);
+          },
+        },
+      ),
+    );
+  }
 
   for (const [method, read] of Object.entries(dialect.extensionNotifications)) {
     unsubscribers.push(

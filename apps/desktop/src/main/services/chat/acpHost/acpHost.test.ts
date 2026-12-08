@@ -1595,6 +1595,28 @@ describe("permission round trip", () => {
     ).resolves.toMatchObject({ outcome: { outcome: "cancelled" } });
   });
 
+  it("never offers a mode switch as an answer, and refuses one picked anyway (a quoted command is not one)", async () => {
+    const raised: AcpPendingPermission[] = [];
+    const bridge = createAcpPermissionBridge({
+      callbacks: { onPermissionRequested: (pending) => { raised.push(pending); }, onPermissionSettled: () => undefined },
+    });
+    // Devin 3000.15's options for a command, as it sent them.
+    const answer = bridge.handleRequest({
+      sessionId: "s",
+      toolCall: { toolCallId: "t" },
+      options: [
+        { optionId: "allow_once", name: "Allow" },
+        { optionId: "allow_session", name: "Yes, allow `mkdir bypass-mode` commands (this session)" },
+        { optionId: "switch_bypass", name: "Yes, switch to bypass mode" },
+        { optionId: "reject_once", name: "Reject" },
+      ],
+    });
+    expect(raised).toHaveLength(1);
+    expect(raised[0]!.options.map((option) => option.optionId)).toEqual(["allow_once", "allow_session", "reject_once"]);
+    raised[0]!.select("switch_bypass");
+    await expect(withDeadline("mode switch refused", answer)).resolves.toEqual({ outcome: { outcome: "cancelled" } });
+  });
+
   it("answers a malformed permission request instead of hanging", async () => {
     const bridge = createAcpPermissionBridge({
       callbacks: { onPermissionRequested: () => undefined, onPermissionSettled: () => undefined },

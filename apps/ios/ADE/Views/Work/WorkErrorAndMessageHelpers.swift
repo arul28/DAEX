@@ -2038,7 +2038,9 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
       model.choices = rawChoices.compactMap { entry -> WorkAgentCardChoice? in
         guard let choice = entry as? [String: Any],
               let label = optionalString(choice["label"]),
-              let value = choice["value"] as? String, !value.isEmpty
+              let value = choice["value"] as? String, !value.isEmpty,
+              // A mode switch an older host still offered is no answer (desktop `isModeSwitchOption`).
+              !workIsModeSwitchOption(value: value, label: label)
         else { return nil }
         let decision: AgentChatApprovalDecision
         switch optionalString(choice["decision"]) {
@@ -2060,6 +2062,24 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
     break
   }
   return model
+}
+
+/// An option that switches the agent's mode instead of answering this call
+/// (Devin's `switch_bypass`, "Yes, switch to bypass mode"). Mirrors desktop
+/// `isModeSwitchOption`: modes change in the picker, never from a card. A
+/// command the label quotes in backticks is the call, so it never counts.
+func workIsModeSwitchOption(value: String, label: String) -> Bool {
+  func words(_ text: String) -> [String] {
+    text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+  }
+  let idWords = words(value)
+  if idWords.first == "switch" || idWords.first == "change" || idWords.contains("bypass") || idWords.contains("yolo") {
+    return true
+  }
+  let unquoted = label.replacingOccurrences(of: "`[^`]*`", with: " ", options: .regularExpression)
+  let labelWords = words(unquoted)
+  guard labelWords.contains("mode") else { return false }
+  return labelWords.contains { ["switch", "change", "bypass", "yolo"].contains($0) }
 }
 
 /// The descriptor on an MCP card only (`providerMetadata.mcpElicitation`).

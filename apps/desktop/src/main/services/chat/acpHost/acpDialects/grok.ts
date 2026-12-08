@@ -106,6 +106,7 @@ import { GROK_CONFIG_OVERLAY_ENV, grokConfigOverlay, grokReasoningEffortFlags, r
 import { providerMakesImages } from "../../../ai/providerMachineSettings";
 import { readGrokAccount } from "./acpAccounts";
 import { normalizeGrokSessionUpdate } from "./grokSessionUpdates";
+import { elicitationToGrokAnswer, GROK_ASK_USER_QUESTION_METHODS, grokQuestionsToElicitation } from "./grokAskUserQuestion";
 import {
   GROK_MODELS_UPDATE_METHOD,
   GROK_SESSION_NOTIFICATION_METHOD,
@@ -466,6 +467,12 @@ export const grokDialect = defineAcpDialect({
   // The spinner hint rides the session-notification method, whose telemetry
   // reader maps it to nothing. It never reaches the permission bridge.
   extensionNotifications: GROK_EXTENSION_NOTIFICATIONS,
+  // Its `ask_user_question` tool, on the shared answer card.
+  userQuestion: {
+    methods: GROK_ASK_USER_QUESTION_METHODS,
+    toElicitation: grokQuestionsToElicitation,
+    fromElicitation: elicitationToGrokAnswer,
+  },
   localUsage: capabilityAbsent,
   readAccount: readGrokAccount,
   // Grok reports its own compactions (`auto_compact_*`), and it sends no

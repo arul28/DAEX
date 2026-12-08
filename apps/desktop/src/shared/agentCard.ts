@@ -20,9 +20,9 @@ import { BRAND } from "./brand";
 import { claudeApprovalOptionsOfferSession } from "./claudePermissionDialog";
 import { readNativeInputCard } from "./nativeInputCards";
 import { sessionAllowButtonLabel } from "./sessionAllowLabel";
-import { providerDisplayName } from "./pendingInputLabels";
+import { cardAskerFamily, providerDisplayName } from "./pendingInputLabels";
 import { redactCommandLine } from "./secretRedaction";
-import { chooseProviderOption, decisionForOptionKind, requestProviderOptions } from "./providerOptionChooser";
+import { chooseProviderOption, decisionForOptionKind, isModeSwitchOption, requestProviderOptions } from "./providerOptionChooser";
 import type { PendingInputOption, PendingInputQuestion, PendingInputRequest, PendingInputSource, PendingInputSubagent } from "./types/chat";
 
 export const AGENT_CARD_METADATA_KEY = "agentCard";
@@ -526,8 +526,9 @@ export function approveChoicesFor(
       chooseProviderOption(options, "decline"),
     ].flatMap((option) => (option ? [option.id] : [])),
   );
+  // A mode switch from an older host that still offered it is no answer.
   const choices = options
-    .filter((option) => !covered.has(option.id))
+    .filter((option) => !covered.has(option.id) && !isModeSwitchOption(option.id, option.label))
     .map((option) => ({ label: option.label, value: option.id, decision: decisionForOptionKind(option.kind) as AgentCardApproveChoice["decision"] }));
   return {
     choices,
@@ -558,11 +559,11 @@ function withApproveChoices(
  * native cards (`nativeInputCards.ts`), which keep their own frames, and for a
  * request that already has one.
  */
-export function deriveAgentCard(request: PendingInputRequest): AgentCardV1 | null {
+export function deriveAgentCard(request: PendingInputRequest, chatProvider?: string | null): AgentCardV1 | null {
   if (readAgentCard(request)) return null;
   if (readNativeInputCard(request)) return null;
   const meta = request.providerMetadata;
-  const asker = providerDisplayName(request.source);
+  const asker = providerDisplayName(cardAskerFamily(request.source, chatProvider));
   switch (request.kind) {
     case "plan_approval":
       return {
@@ -610,13 +611,20 @@ export function deriveAgentCard(request: PendingInputRequest): AgentCardV1 | nul
  * derived here, so an old host's card still gets the shared frame. Null for
  * DAEX's own native cards.
  */
-export function agentCardForRequest(request: PendingInputRequest | null | undefined): AgentCardV1 | null {
+export function agentCardForRequest(
+  request: PendingInputRequest | null | undefined,
+  chatProvider?: string | null,
+): AgentCardV1 | null {
   if (!request) return null;
-  const card = readAgentCard(request) ?? deriveAgentCard(request);
+  const card = readAgentCard(request) ?? deriveAgentCard(request, chatProvider);
   // An older host's approve descriptor names no choices: they are read from
   // the request here, so every choice it offers is still on the card.
   if (card?.body.kind === "approve" && card.body.choices === undefined && request.providerMetadata?.mcpElicitation !== true) {
     return { ...card, body: withApproveChoices(card.body, request) };
+  }
+  // A mode switch an older host already put on the card is never drawn.
+  if (card?.body.kind === "approve" && card.body.choices?.some((choice) => isModeSwitchOption(choice.value, choice.label))) {
+    return { ...card, body: { ...card.body, choices: card.body.choices.filter((choice) => !isModeSwitchOption(choice.value, choice.label)) } };
   }
   return card;
 }

@@ -216,3 +216,9 @@
 .ade-acf-calm :is(.ade-icc-primary, .ade-acf-secondary):focus-visible {
   outline-color: color-mix(in srgb, var(--acf-fill, var(--ig-accent)) 70%, white);
 }
+
+/* A receipt's done and declined words on a light page: the light theme's
+   emerald and red are tuned for fills, so the receipt's text takes a darker
+   ink to read at 4.5:1 (`CardAnswerReceipt`). Dark pages keep the utility. */
+:where([data-theme="light"]) .ade-receipt-ok { color: oklch(42% 0.11 165); }
+:where([data-theme="light"]) .ade-receipt-bad { color: oklch(47% 0.19 27); }

@@ -94,7 +94,7 @@ type AgentCardBody =
     masked, with every character a screen would not draw named
     (`ApprovalText`); both scroll. The provider's own `choices` are extra
     buttons (ACP's "Reject always", Copilot's whole-site "Allow
-    `*.example.com` for this session", Droid's and Muse's own), and
+    `*.example.com` for this chat", Droid's and Muse's own), and
     "Add a reason to Deny" opens a field when `denyNote` is set. An old
     host's descriptor without `choices` gets them read from the request
     (`agentCardForRequest`).
@@ -103,7 +103,10 @@ type AgentCardBody =
     one answered.
   - Questions (`AskQuestionComposer`) keep their editor and pages and wear
     the frame's header: the provider, the subagent and the MCP server, then
-    the headline. Their decline says **Not now**; Esc in a field only leaves
+    the headline. Every ACP agent's question arrives here: an
+    `elicitation/create` form (Devin, Antigravity), or Grok's own
+    `_x.ai/ask_user_question`, which the host turns into the same form
+    (`grokAskUserQuestion.ts`). A server named like the asker is not repeated. Their decline says **Not now**; Esc in a field only leaves
     the field.
   - The plan card (`ChatProposedPlanCard`) is the `plan` body: **Implement**,
     **Keep planning**, **Implement in a new chat** when offered, and Copy
@@ -166,6 +169,12 @@ then `chooseProviderOption(options, decision, picked)`:
   approve, and never an allow the provider did not offer.
 - `explicitOnly` options (Copilot's whole-site allow, Droid's spec choices,
   Muse's abort) are sent only when picked.
+- **A mode switch is never an answer** (owner decision, 2026-12-08). An
+  approval allows or denies the one call; modes change in the picker. Devin's
+  "Yes, switch to bypass mode" (`switch_bypass`) is dropped by the ACP bridge
+  before any card, chooser or full-access answer sees it, and the bridge
+  answers any id it did not offer with a cancel (`isModeSwitchOption`). The
+  desktop and iPhone clients drop one an older host still sends.
 
 The receipt and the chat-wide grant follow the option chosen, so a "Reject
 once" sent with an accept reads Declined and grants nothing.

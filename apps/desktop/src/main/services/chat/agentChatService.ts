@@ -34532,7 +34532,7 @@ export function createAgentChatService(args: {
     // (`providerMetadata.agentCard`). Builders that know more (MCP, plans)
     // attached theirs already; the rest get the derived one here, in place,
     // so the copy a waiter holds and a reload re-reads carry it too.
-    const derivedCard = deriveAgentCard(request);
+    const derivedCard = deriveAgentCard(request, managed.session.provider);
     if (derivedCard) attachAgentCard(request, derivedCard);
     const firstQuestion = request.questions[0] ?? null;
     const description = args?.description

@@ -9002,7 +9002,7 @@ function AgentChatComposerImpl({
   // the same one derived here for a host too old to send it.
   const pendingAgentCard = !pendingInput || pendingInput.kind === "plan_approval"
     ? null
-    : agentCardForRequest(pendingInput) ?? fallbackAgentCard(pendingInput);
+    : agentCardForRequest(pendingInput, sessionProvider) ?? fallbackAgentCard(pendingInput);
 
   // The composer renders on every keystroke (the draft is a prop). Everything
   // below reads no draft text, or only a fact about it, so each block keeps its
@@ -10500,8 +10500,9 @@ function AgentChatComposerImpl({
                     <PromptSuggestionHint text={offeredPromptSuggestion} />
                   ) : (
                     <div className={cn(
-                      "pointer-events-none absolute left-4 top-2.5 font-sans text-[length:calc(var(--chat-font-size)*13/14)] leading-[1.6] text-muted-fg/30",
-                      answer ? "left-0 top-1" : null,
+                      "pointer-events-none absolute font-sans text-[length:calc(var(--chat-font-size)*13/14)] leading-[1.6]",
+                      // Inside an answer card the hint is the field's only label, so it reads at 4.5:1.
+                      answer ? "left-0 top-1 text-fg/58" : "left-4 top-2.5 text-muted-fg/30",
                     )}>
                       {answer
                         ? answer.placeholder

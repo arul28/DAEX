@@ -3045,8 +3045,7 @@ struct WorkPlanReviewCard: View {
   /// Resolved asking provider: the parsed plan source, else the session
   /// fallback. Drives the header verb, logo, and per-provider accent.
   private var resolvedProvider: String? {
-    let trimmed = plan.source.trimmingCharacters(in: .whitespacesAndNewlines)
-    return trimmed.isEmpty ? fallbackProvider : trimmed
+    workCardAskerProvider(source: plan.source, fallbackProvider: fallbackProvider)
   }
 
   /// Per-provider accent (Claude amber, Codex warm white, Cursor/Droid violet,

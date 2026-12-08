@@ -119,26 +119,27 @@ export function copilotParentDomainApproval(promptRequest: unknown): SessionAppr
 /**
  * The option label for a session approval, naming what it covers: Copilot's
  * `read`, `write` and `memory` rules cover every request of that kind for the
- * rest of the session, not only the one on the card.
+ * rest of the session, not only the one on the card. A Copilot session is the
+ * chat, so the label says "for this chat", as every card's chat-wide answer does.
  */
 export function copilotSessionApprovalLabel(approval: SessionApproval): string {
   // A parent-domain pattern reads without its default `https://`.
-  if (approval.domain) return `Allow ${approval.domain.replace(/^https:\/\//, "")} for this session`;
+  if (approval.domain) return `Allow ${approval.domain.replace(/^https:\/\//, "")} for this chat`;
   const rule = approval.approval;
   switch (rule?.kind) {
     case "commands":
-      return "Allow these commands for this session";
+      return "Allow these commands for this chat";
     case "write":
-      return "Allow all file edits for this session";
+      return "Allow all file edits for this chat";
     case "read":
-      return "Allow all file reads for this session";
+      return "Allow all file reads for this chat";
     case "memory":
-      return "Allow memory updates for this session";
+      return "Allow memory updates for this chat";
     case "mcp":
     case "custom-tool":
-      return rule.toolName ? `Allow ${rule.toolName} for this session` : "Allow for this session";
+      return rule.toolName ? `Allow ${rule.toolName} for this chat` : "Allow for this chat";
     default:
-      return "Allow for this session";
+      return "Allow for this chat";
   }
 }
 
