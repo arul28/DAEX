@@ -40,6 +40,7 @@ export function parseTranscriptLineEnvelope(
     && sessionIdFilter.length > 0
     && SAFE_ASCII_SESSION_ID_RE.test(sessionIdFilter)
     && !trimmed.includes(sessionIdFilter)
+    && !trimmed.includes("\\u")
   ) {
     return null;
   }
@@ -80,10 +81,15 @@ export type ParseAgentChatTranscriptOptions = {
 export type ParseAgentChatTranscriptAsyncOptions = ParseAgentChatTranscriptOptions & {
   /** Yield to the event loop once a synchronous parse slice exceeds this budget. */
   yieldAfterMs?: number;
+  /** Optional abort signal checked before and between cooperative yields. */
+  signal?: AbortSignal;
 };
 
+const ASYNC_PARSE_YIELD_CHECK_LINES = 64;
+const ASYNC_PARSE_YIELD_CHECK_CHARS = 65_536;
+
 function isLineTrimWhitespace(code: number): boolean {
-  return code === 0x20 || code === 0x09 || code === 0x0d || code === 0x0a;
+  return code === 0x20 || code === 0x09 || code === 0x0d || code === 0x0a || code === 0xfeff;
 }
 
 function sliceTrimmedLine(raw: string, lineStart: number, lineEnd: number): string {
@@ -91,7 +97,12 @@ function sliceTrimmedLine(raw: string, lineStart: number, lineEnd: number): stri
   let end = lineEnd;
   while (start < end && isLineTrimWhitespace(raw.charCodeAt(start))) start += 1;
   while (end > start && isLineTrimWhitespace(raw.charCodeAt(end - 1))) end -= 1;
-  return start < end ? raw.slice(start, end) : "";
+  if (start >= end) return "";
+  const slice = raw.slice(start, end);
+  // Fall back to full Unicode `.trim()` only when a non-ASCII boundary char is present.
+  return (raw.charCodeAt(start) >= 0x80 || raw.charCodeAt(end - 1) >= 0x80)
+    ? slice.trim()
+    : slice;
 }
 
 function yieldEventLoopTurn(): Promise<void> {
@@ -99,6 +110,39 @@ function yieldEventLoopTurn(): Promise<void> {
     return new Promise((resolve) => setImmediate(resolve));
   }
   return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+type TranscriptParseCursor = {
+  lineStart: number;
+  rawByteOffset: number;
+};
+
+function parseNextTranscriptLine(
+  raw: string,
+  len: number,
+  cursor: TranscriptParseCursor,
+  events: AgentChatEventEnvelope[],
+  sessionIdFilter: string | undefined,
+  startOffset: number,
+  outStartOffsets: number[] | undefined,
+  byteLength: ((rawLine: string) => number) | undefined,
+): number {
+  const lineStart = cursor.lineStart;
+  const nl = raw.indexOf("\n", lineStart);
+  const lineEndWithNl = nl >= 0 ? nl + 1 : len;
+  const trimmed = sliceTrimmedLine(raw, lineStart, nl >= 0 ? nl : len);
+  if (trimmed.length > 0) {
+    const envelope = parseTranscriptLineEnvelope(trimmed, sessionIdFilter);
+    if (envelope) {
+      events.push(envelope);
+      if (outStartOffsets && byteLength) outStartOffsets.push(startOffset + cursor.rawByteOffset);
+    }
+  }
+  if (outStartOffsets && byteLength) {
+    cursor.rawByteOffset += byteLength(raw.slice(lineStart, lineEndWithNl));
+  }
+  cursor.lineStart = lineEndWithNl;
+  return lineEndWithNl - lineStart;
 }
 
 export function parseAgentChatTranscript(
@@ -109,24 +153,11 @@ export function parseAgentChatTranscript(
   const sessionIdFilter = options?.sessionIdFilter;
   const outStartOffsets = options?.outStartOffsets;
   const byteLength = options?.byteLength;
-  const trackOffsets = Boolean(outStartOffsets && byteLength);
   const startOffset = options?.startOffset ?? 0;
-  let lineStart = 0;
-  let rawByteOffset = 0;
+  const cursor: TranscriptParseCursor = { lineStart: 0, rawByteOffset: 0 };
   const len = raw.length;
-  while (lineStart < len) {
-    const nl = raw.indexOf("\n", lineStart);
-    const lineEndWithNl = nl >= 0 ? nl + 1 : len;
-    const trimmed = sliceTrimmedLine(raw, lineStart, nl >= 0 ? nl : len);
-    if (trimmed.length > 0) {
-      const envelope = parseTranscriptLineEnvelope(trimmed, sessionIdFilter);
-      if (envelope) {
-        events.push(envelope);
-        if (trackOffsets) outStartOffsets!.push(startOffset + rawByteOffset);
-      }
-    }
-    if (trackOffsets) rawByteOffset += byteLength!(raw.slice(lineStart, lineEndWithNl));
-    lineStart = lineEndWithNl;
+  while (cursor.lineStart < len) {
+    parseNextTranscriptLine(raw, len, cursor, events, sessionIdFilter, startOffset, outStartOffsets, byteLength);
   }
   return events;
 }
@@ -140,36 +171,41 @@ export async function parseAgentChatTranscriptAsync(
   raw: string,
   options?: ParseAgentChatTranscriptAsyncOptions,
 ): Promise<AgentChatEventEnvelope[]> {
+  const signal = options?.signal;
+  signal?.throwIfAborted();
   const yieldAfterMs = Math.max(1, options?.yieldAfterMs ?? 8);
   const events: AgentChatEventEnvelope[] = [];
   const sessionIdFilter = options?.sessionIdFilter;
   const outStartOffsets = options?.outStartOffsets;
   const byteLength = options?.byteLength;
-  const trackOffsets = Boolean(outStartOffsets && byteLength);
   const startOffset = options?.startOffset ?? 0;
-  let lineStart = 0;
-  let rawByteOffset = 0;
+  const cursor: TranscriptParseCursor = { lineStart: 0, rawByteOffset: 0 };
   let linesSinceCheck = 0;
+  let charsSinceCheck = 0;
   let sliceStartedAt = Date.now();
   const len = raw.length;
-  while (lineStart < len) {
-    const nl = raw.indexOf("\n", lineStart);
-    const lineEndWithNl = nl >= 0 ? nl + 1 : len;
-    const trimmed = sliceTrimmedLine(raw, lineStart, nl >= 0 ? nl : len);
-    if (trimmed.length > 0) {
-      const envelope = parseTranscriptLineEnvelope(trimmed, sessionIdFilter);
-      if (envelope) {
-        events.push(envelope);
-        if (trackOffsets) outStartOffsets!.push(startOffset + rawByteOffset);
-      }
-    }
-    if (trackOffsets) rawByteOffset += byteLength!(raw.slice(lineStart, lineEndWithNl));
-    lineStart = lineEndWithNl;
+  while (cursor.lineStart < len) {
+    charsSinceCheck += parseNextTranscriptLine(
+      raw,
+      len,
+      cursor,
+      events,
+      sessionIdFilter,
+      startOffset,
+      outStartOffsets,
+      byteLength,
+    );
     linesSinceCheck += 1;
-    if (lineStart < len && linesSinceCheck >= 64) {
+    if (
+      cursor.lineStart < len
+      && (linesSinceCheck >= ASYNC_PARSE_YIELD_CHECK_LINES || charsSinceCheck >= ASYNC_PARSE_YIELD_CHECK_CHARS)
+    ) {
       linesSinceCheck = 0;
+      charsSinceCheck = 0;
+      signal?.throwIfAborted();
       if (Date.now() - sliceStartedAt >= yieldAfterMs) {
         await yieldEventLoopTurn();
+        signal?.throwIfAborted();
         sliceStartedAt = Date.now();
       }
     }

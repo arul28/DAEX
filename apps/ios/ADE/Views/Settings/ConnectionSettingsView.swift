@@ -787,12 +787,19 @@ private final class SettingsConnectionPresentationModel: ObservableObject {
     return value
   }
 
+  private static let relativeSyncFormatterLock = NSLock()
+  private static let relativeSyncFormatter: RelativeDateTimeFormatter = {
+    let formatter = RelativeDateTimeFormatter()
+    formatter.unitsStyle = .short
+    return formatter
+  }()
+
   private static func relativeSyncDescription(_ date: Date) -> String {
     let age = abs(Date().timeIntervalSince(date))
     guard age >= 5 else { return "just now" }
-    let formatter = RelativeDateTimeFormatter()
-    formatter.unitsStyle = .short
-    return formatter.localizedString(for: date, relativeTo: Date())
+    relativeSyncFormatterLock.lock()
+    defer { relativeSyncFormatterLock.unlock() }
+    return relativeSyncFormatter.localizedString(for: date, relativeTo: Date())
   }
 
   private static func shortIdentity(_ raw: String) -> String {

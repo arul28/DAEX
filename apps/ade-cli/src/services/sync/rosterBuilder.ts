@@ -404,6 +404,23 @@ const diskProjectCache = new Map<string, { signature: string; at: number; data: 
  */
 const DISK_PROJECT_CACHE_MAX_AGE_MS = 30_000;
 
+function isTransientSqliteBusyError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = (error as { code?: unknown; errcode?: unknown }).code;
+  const errstr = (error as { errstr?: unknown }).errstr;
+  const message = error instanceof Error ? error.message : String(error);
+  return code === "SQLITE_BUSY"
+    || code === "SQLITE_LOCKED"
+    || errstr === "database is locked"
+    || errstr === "database table is locked"
+    || /SQLITE_BUSY|SQLITE_LOCKED|database is locked|database table is locked/i.test(message);
+}
+
+type DiskProjectReadResult =
+  | { kind: "ok"; data: DiskProjectData }
+  | { kind: "busy" }
+  | { kind: "error" };
+
 /**
  * Read a project's lanes + chat sessions straight off disk (read-only). Never
  * throws: a missing, locked, or schema-shifted DB yields empty lanes/chats so
@@ -414,53 +431,57 @@ function readProjectFromDisk(projectRoot: string, logger?: Pick<Logger, "warn"> 
   const dbIdentity = fileIdentity(dbPath);
   if (dbIdentity === null) {
     diskProjectCache.delete(dbPath);
+    diskDbSchemaCache.delete(dbPath);
     return emptyDiskProject();
   }
+  const dbInode = dbIdentity.split(":")[0] ?? "";
   const signature = `${dbIdentity}|${fileIdentity(`${dbPath}-wal`) ?? "-"}`;
   const now = Date.now();
   const cached = diskProjectCache.get(dbPath);
   if (cached && cached.signature === signature && now - cached.at < DISK_PROJECT_CACHE_MAX_AGE_MS) return cached.data;
-  const data = readProjectFromDiskUncached(dbPath, projectRoot, logger);
-  if (data) {
-    diskProjectCache.set(dbPath, { signature, at: now, data });
-    return data;
+  const readResult = readProjectFromDiskUncached(dbPath, dbInode, projectRoot, logger);
+  if (readResult.kind === "ok") {
+    diskProjectCache.set(dbPath, { signature, at: now, data: readResult.data });
+    return readResult.data;
   }
-  // Transient read failure (e.g. SQLITE_BUSY under write load): keep serving
-  // the last good snapshot rather than dropping the project to empty rows and
-  // forcing another cache miss immediately.
-  if (cached) return cached.data;
+  // Only preserve a non-expired cached snapshot on transient SQLITE_BUSY /
+  // SQLITE_LOCKED contention; corrupt or unreadable DBs must evict stale rows.
+  if (readResult.kind === "busy" && cached && now - cached.at < DISK_PROJECT_CACHE_MAX_AGE_MS) {
+    return cached.data;
+  }
   diskProjectCache.delete(dbPath);
+  if (readResult.kind === "error") diskDbSchemaCache.delete(dbPath);
   return emptyDiskProject();
 }
 
 /** How {@link readProjectRows} reads: a read-only file connection, or a booted scope's own database. */
 type ProjectRowSource = {
-  hasTable(table: string): boolean;
   all<T>(sql: string): T[];
 };
 
-/** Cached table presence + projection SQL per live `RosterLiveDb` handle. */
-type CachedLiveDbSchema = {
+/** Cached table presence + projection SQL per project database schema. */
+type CachedDbSchema = {
   hasLanes: boolean;
   hasTerminalSessions: boolean;
   hasPullRequests: boolean;
   terminalSessionSelectSql: string | null;
 };
-const liveDbSchemaCache = new WeakMap<RosterLiveDb, CachedLiveDbSchema>();
+const liveDbSchemaCache = new WeakMap<RosterLiveDb, CachedDbSchema>();
 
 /**
  * Cached table presence + projection SQL per on-disk project DB path, keyed by
- * SQLite's `PRAGMA schema_version` (which increments on every DDL change).
- * Avoids repeating 3x `sqlite_master` scans + `pragma table_info` on every
- * disk cache miss in the 1 Hz roster loop (ADE-BRAIN-A0 / ADE-BRAIN-9R).
+ * the file's inode and SQLite's `PRAGMA schema_version` (which increments on
+ * every DDL change). Avoids repeating 3x `sqlite_master` scans + `pragma
+ * table_info` on every disk cache miss in the 1 Hz roster loop
+ * (ADE-BRAIN-A0 / ADE-BRAIN-9R).
  */
 const DISK_DB_SCHEMA_CACHE_MAX_ENTRIES = 256;
-const diskDbSchemaCache = new Map<string, { schemaVersion: number; schema: CachedLiveDbSchema }>();
+const diskDbSchemaCache = new Map<string, { inode: string; schemaVersion: number; schema: CachedDbSchema }>();
 
 /** Cap how long a read-only roster probe may block the brain loop on SQLITE_BUSY. */
 const ROSTER_DISK_READ_BUSY_TIMEOUT_MS = 250;
 
-function readDbSchema(source: Pick<ProjectRowSource, "all">): CachedLiveDbSchema {
+function readDbSchema(source: ProjectRowSource): CachedDbSchema {
   const present = new Set(
     source
       .all<{ name?: string }>(
@@ -479,9 +500,14 @@ function readDbSchema(source: Pick<ProjectRowSource, "all">): CachedLiveDbSchema
   return { hasLanes, hasTerminalSessions, hasPullRequests, terminalSessionSelectSql };
 }
 
-function rememberDiskDbSchema(dbPath: string, schemaVersion: number, schema: CachedLiveDbSchema): void {
+function rememberDiskDbSchema(
+  dbPath: string,
+  inode: string,
+  schemaVersion: number,
+  schema: CachedDbSchema,
+): void {
   diskDbSchemaCache.delete(dbPath);
-  diskDbSchemaCache.set(dbPath, { schemaVersion, schema });
+  diskDbSchemaCache.set(dbPath, { inode, schemaVersion, schema });
   if (diskDbSchemaCache.size > DISK_DB_SCHEMA_CACHE_MAX_ENTRIES) {
     const oldest = diskDbSchemaCache.keys().next().value;
     if (oldest !== undefined) diskDbSchemaCache.delete(oldest);
@@ -502,9 +528,8 @@ function buildTerminalSessionSelectSql(sessionColumns: ReadonlySet<string | unde
 }
 
 /** The roster's rows of one project database; throws what the source throws. */
-function readProjectRows(source: ProjectRowSource, cachedSchema?: CachedLiveDbSchema): DiskProjectData {
-  const hasLanes = cachedSchema ? cachedSchema.hasLanes : source.hasTable("lanes");
-  if (!hasLanes) return emptyDiskProject();
+function readProjectRows(source: ProjectRowSource, schema: CachedDbSchema): DiskProjectData {
+  if (!schema.hasLanes) return emptyDiskProject();
 
   const lanes = source
     .all<LaneRow>(
@@ -517,21 +542,12 @@ function readProjectRows(source: ProjectRowSource, cachedSchema?: CachedLiveDbSc
       `,
     );
 
-  const hasTerminalSessions = cachedSchema ? cachedSchema.hasTerminalSessions : source.hasTable("terminal_sessions");
-  const chats = hasTerminalSessions
-    ? (() => {
-        const selectSql = cachedSchema?.terminalSessionSelectSql ?? buildTerminalSessionSelectSql(
-          // One PRAGMA for every column probe below: probing each column on its own
-          // re-ran table_info once per column for every project database.
-          new Set(source.all<{ name?: string }>("pragma table_info(terminal_sessions)").map((row) => row.name)),
-        );
-        return source.all<TerminalSessionRow>(selectSql);
-      })()
+  const chats = schema.hasTerminalSessions && schema.terminalSessionSelectSql
+    ? source.all<TerminalSessionRow>(schema.terminalSessionSelectSql)
     : [];
 
   const prWaitingReasonByLaneId = new Map<string, "ci" | "review">();
-  const hasPullRequests = cachedSchema ? cachedSchema.hasPullRequests : source.hasTable("pull_requests");
-  if (hasPullRequests) {
+  if (schema.hasPullRequests) {
     const prsByLaneId = new Map<string, Array<{
       state: string;
       checksStatus: string | null;
@@ -574,7 +590,6 @@ function readProjectRows(source: ProjectRowSource, cachedSchema?: CachedLiveDbSc
 function readProjectFromLiveDb(db: RosterLiveDb, logger?: Pick<Logger, "warn"> | null): DiskProjectData | null {
   try {
     const source: ProjectRowSource = {
-      hasTable: (table) => db.all("select 1 as present from sqlite_master where type = 'table' and name = ? limit 1", [table]).length > 0,
       all: <T>(sql: string) => db.all(sql) as T[],
     };
     let schema = liveDbSchemaCache.get(db);
@@ -594,39 +609,39 @@ function readProjectFromLiveDb(db: RosterLiveDb, logger?: Pick<Logger, "warn"> |
   }
 }
 
-/** Null when the read failed (locked, unreadable) so the caller retries next time. */
+/** Reads project rows off disk; distinguishes transient lock contention from permanent errors. */
 function readProjectFromDiskUncached(
   dbPath: string,
+  dbInode: string,
   projectRoot: string,
   logger?: Pick<Logger, "warn"> | null,
-): DiskProjectData | null {
+): DiskProjectReadResult {
   let db: DatabaseSyncType | null = null;
   try {
     db = openReadOnlyDatabase(dbPath);
     db.exec(`PRAGMA busy_timeout = ${ROSTER_DISK_READ_BUSY_TIMEOUT_MS}`);
     const activeDb = db;
     const source: ProjectRowSource = {
-      hasTable: (table) => hasTable(activeDb, table),
       all: <T>(sql: string) => activeDb.prepare(sql).all() as T[],
     };
     const versionRow = activeDb.prepare("pragma schema_version").get() as { schema_version?: unknown } | undefined;
     const schemaVersion = typeof versionRow?.schema_version === "number" ? versionRow.schema_version : null;
     const cachedEntry = schemaVersion !== null ? diskDbSchemaCache.get(dbPath) : undefined;
-    let schema: CachedLiveDbSchema;
-    if (cachedEntry && cachedEntry.schemaVersion === schemaVersion) {
+    let schema: CachedDbSchema;
+    if (cachedEntry && cachedEntry.inode === dbInode && cachedEntry.schemaVersion === schemaVersion) {
       schema = cachedEntry.schema;
     } else {
       schema = readDbSchema(source);
-      if (schemaVersion !== null) rememberDiskDbSchema(dbPath, schemaVersion, schema);
+      if (schemaVersion !== null) rememberDiskDbSchema(dbPath, dbInode, schemaVersion, schema);
     }
-    return readProjectRows(source, schema);
+    return { kind: "ok", data: readProjectRows(source, schema) };
   } catch (error) {
     diskDbSchemaCache.delete(dbPath);
     logger?.warn?.("sync_host.roster_project_read_failed", {
       projectRoot,
       error: error instanceof Error ? error.message : String(error),
     });
-    return null;
+    return { kind: isTransientSqliteBusyError(error) ? "busy" : "error" };
   } finally {
     db?.close();
   }

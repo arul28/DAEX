@@ -6,7 +6,6 @@ import { getSystemdServiceStatus, installSystemdService, readSystemdServiceHome,
 import { readDetachedSupervisedBrainPid } from "./detachedSupervisor";
 import {
   getWindowsServiceStatus,
-  getWindowsServiceStatusAsync,
   installWindowsService,
   checkWindowsServiceRemovable,
   readWindowsServiceHome,
@@ -191,7 +190,6 @@ export async function checkRuntimeServiceRemovable(): Promise<{ ok: true } | { o
  */
 export async function getRuntimeServiceStatusAsync(): Promise<ServiceManagerStatusResult> {
   if (process.platform === "darwin") return await getLaunchdServiceStatusAsync();
-  if (process.platform === "win32") return await getWindowsServiceStatusAsync();
   return getRuntimeServiceStatus();
 }
 

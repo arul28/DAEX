@@ -109,7 +109,7 @@ export async function readTranscriptTailSnapshot(
     const raw = out.subarray(sliceStart).toString("utf8");
     const tailStartOffset = start + sliceStart;
     return {
-      events: await parseAgentChatTranscriptAsync(raw),
+      events: await parseAgentChatTranscriptAsync(raw, { signal }),
       transcriptSize: size,
       truncated: tailStartOffset > 0,
       tailStartOffset,

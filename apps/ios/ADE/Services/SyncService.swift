@@ -4578,11 +4578,19 @@ final class SyncService: ObservableObject {
   /// Whether this phone currently holds a Tailscale-assigned address on a
   /// tunnel interface. Drives the "iPhone isn't on Tailscale" connection hint.
   @Published private(set) var phoneHasTailnetInterface = false
-  /// Cached result of `pairedHostCredentialState` so SwiftUI body evaluations
-  /// on the sign-in / pairing gate never trigger synchronous Keychain IPC on
-  /// the main thread (`ADE-IOS-27`). Cleared whenever `activeHostProfile`,
-  /// saved tokens, or Keychain availability changes.
-  private var cachedPairedHostCredentialState: PairedHostCredentialState?
+  /// True while the post-init background Keychain warm-up is still running on a
+  /// returning launch so `ContentView` never invokes synchronous Keychain IPC
+  /// on the main thread during initial render (`ADE-IOS-27` / `ADE-IOS-3D`).
+  @Published private(set) var launchCredentialWarmupPending = false
+  /// Cached result of `pairedHostCredentialState` keyed by `(profile,
+  /// keychain.cacheGeneration)` so SwiftUI body evaluations never repeat
+  /// synchronous Keychain IPC and any Keychain write/delete/clear invalidates
+  /// the cache automatically (`ADE-IOS-27`).
+  private var cachedPairedHostCredentialState: (
+    profile: HostConnectionProfile?,
+    keychainGeneration: Int,
+    state: PairedHostCredentialState
+  )?
 
   @Published private(set) var activeHostProfile: HostConnectionProfile? {
     didSet {
@@ -7982,8 +7990,11 @@ final class SyncService: ObservableObject {
       .trimmingCharacters(in: .whitespacesAndNewlines)
     let reconcileDeviceIdOffMain: Bool
     if let savedDeviceId, !savedDeviceId.isEmpty {
+      // Keep provisional until the background Keychain read confirms the
+      // authoritative device id so an early auth error never invalidates a
+      // saved pairing and a changed Keychain id triggers a clean reconnect.
       deviceId = savedDeviceId
-      deviceIdIsProvisional = false
+      deviceIdIsProvisional = true
       reconcileDeviceIdOffMain = true
     } else {
       reconcileDeviceIdOffMain = false
@@ -8026,68 +8037,10 @@ final class SyncService: ObservableObject {
     activeProjectRootPath = normalizedProjectRoot(UserDefaults.standard.string(forKey: activeProjectRootPathKey))
     activeProjectHostIdentity = UserDefaults.standard.string(forKey: activeProjectHostIdentityKey)
     // Skip synchronous Keychain token migration inside `init()` (`ADE-IOS-3D`);
-    // the background warm-up task below reconciles both device id and pairing
-    // credential state off the main thread.
+    // after `finishInterruptedSignOutIfNeeded()` completes at the end of init,
+    // a strictly read-only background task reconciles device id and warms the
+    // pairing credential state off the main thread.
     activeHostProfile = loadProfile(migrateToken: false)
-    let launchProfile = activeHostProfile
-    let launchProfileKey = launchProfile.flatMap { profileStorageKey($0) }
-    let launchLegacyKeys = launchProfile.map { legacyProfileStorageKeys($0) } ?? []
-    let launchKeychain = keychain
-    let legacyKey = legacyDeviceIdKey
-    if reconcileDeviceIdOffMain || launchProfile != nil {
-      Task.detached(priority: .utility) { [weak self] in
-        var reconciledDeviceId: String?
-        if reconcileDeviceIdOffMain {
-          let stored = launchKeychain.readDeviceId()
-          let currentSaved = UserDefaults.standard.string(forKey: legacyKey)
-          let choice = syncResolveDeviceId(
-            keychain: stored,
-            saved: currentSaved,
-            makeFresh: { currentSaved ?? UUID().uuidString.lowercased() }
-          )
-          if choice.writeSaved { UserDefaults.standard.set(choice.id, forKey: legacyKey) }
-          if choice.writeKeychain { launchKeychain.saveDeviceId(choice.id) }
-          if choice.id != currentSaved { reconciledDeviceId = choice.id }
-        }
-        var warmedState: PairedHostCredentialState?
-        var warmedSecretReadFailed = false
-        if let profile = launchProfile {
-          if let key = launchProfileKey,
-             case .absent = launchKeychain.readPairedSecret(
-               key: key,
-               legacyKeys: launchLegacyKeys,
-               migrate: true,
-               fallbackToLastPaired: false
-             ),
-             case .value(let lastPaired) = launchKeychain.readToken(hostKey: nil) {
-            launchKeychain.saveToken(lastPaired, hostKey: key)
-          }
-          let read = launchKeychain.readPairedSecret(
-            key: launchProfileKey,
-            legacyKeys: launchLegacyKeys,
-            migrate: true,
-            fallbackToLastPaired: true
-          )
-          let secret: String?
-          switch read {
-          case .value(let token): secret = token
-          case .absent: secret = nil
-          case .failed:
-            warmedSecretReadFailed = true
-            secret = nil
-          }
-          warmedState = syncPairedHostCredentialState(profile: profile) { _ in secret }
-        }
-        await MainActor.run { [weak self] in
-          guard let self else { return }
-          if let reconciledDeviceId { self.deviceId = reconciledDeviceId }
-          if warmedSecretReadFailed { self.pairingSecretReadFailed = true }
-          if let warmedState, self.activeHostProfile == launchProfile, self.cachedPairedHostCredentialState == nil {
-            self.cachedPairedHostCredentialState = warmedState
-          }
-        }
-      }
-    }
     setHostName(activeHostProfile?.hostName)
     database.setActiveProjectId(activeProjectId)
     loadProjectVisibilityKeys()
@@ -8228,16 +8181,126 @@ final class SyncService: ObservableObject {
     // A sign-out an app kill stopped finishes before anything connects or
     // shows the account's data (`AccountSignOutProgress`).
     AccountService.shared.finishInterruptedSignOutIfNeeded()
+    scheduleLaunchKeychainWarmup(reconcileDeviceIdOffMain: reconcileDeviceIdOffMain)
     // A restored user pause means the focused computer lists no work; the
     // `connectionState` observer does not run for its first value.
     updateFocusedMachineListing()
     refreshActiveSessionsAndSnapshot()
   }
 
+  /// Warms device id and pairing credential state off the main thread after
+  /// `finishInterruptedSignOutIfNeeded()` completes. Background work is
+  /// strictly read-only (`migrate: false`); any Keychain writes happen on
+  /// `MainActor` only after verifying `pairingSignOutGeneration` is unchanged
+  /// so sign-out can never be raced or undone.
+  private func scheduleLaunchKeychainWarmup(reconcileDeviceIdOffMain: Bool) {
+    let launchProfile = activeHostProfile ?? loadProfile(migrateToken: false)
+    guard reconcileDeviceIdOffMain || launchProfile != nil else { return }
+    let signOutGenerationAtStart = pairingSignOutGeneration
+    let launchProfileKey = launchProfile.flatMap { profileStorageKey($0) }
+    let launchLegacyKeys = launchProfile.map { legacyProfileStorageKeys($0) } ?? []
+    let launchKeychain = keychain
+    if launchProfile != nil {
+      launchCredentialWarmupPending = true
+    }
+    Task.detached(priority: .utility) { [weak self] in
+      let storedDeviceId: KeychainService.StoredRead? = reconcileDeviceIdOffMain
+        ? launchKeychain.readDeviceId()
+        : nil
+
+      var warmedSecret: String?
+      var warmedSecretReadFailed = false
+      var needsLegacyMigration = false
+      if launchProfile != nil {
+        let primaryRead = launchKeychain.readPairedSecret(
+          key: launchProfileKey,
+          legacyKeys: launchLegacyKeys,
+          migrate: false,
+          fallbackToLastPaired: false
+        )
+        switch primaryRead {
+        case .value(let token):
+          warmedSecret = token
+        case .failed:
+          warmedSecretReadFailed = true
+        case .absent:
+          if launchProfileKey != nil {
+            switch launchKeychain.readToken(hostKey: nil, migrate: false) {
+            case .value(let lastPaired):
+              warmedSecret = lastPaired
+              needsLegacyMigration = true
+            case .failed:
+              warmedSecretReadFailed = true
+            case .absent:
+              break
+            }
+          }
+        }
+      }
+
+      await MainActor.run { [weak self] in
+        guard let self else { return }
+        self.launchCredentialWarmupPending = false
+
+        if let storedDeviceId {
+          let previousDeviceId = self.deviceId
+          let saved = UserDefaults.standard.string(forKey: self.legacyDeviceIdKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+          let choice = syncResolveDeviceId(
+            keychain: storedDeviceId,
+            saved: saved,
+            makeFresh: { previousDeviceId }
+          )
+          self.deviceId = choice.id
+          self.deviceIdIsProvisional = choice.provisional
+          if choice.writeSaved { UserDefaults.standard.set(choice.id, forKey: self.legacyDeviceIdKey) }
+          if choice.writeKeychain { self.keychain.saveDeviceId(choice.id) }
+          if case .failed(let status) = storedDeviceId {
+            syncServiceDeviceIdLog.error("device_id.keychain_read_failed status=\(status, privacy: .public) provisional=\(choice.provisional, privacy: .public)")
+            let context = ["area": "device_id", "step": "keychain_read", "provisional": String(choice.provisional)]
+            if status == errSecInteractionNotAllowed {
+              CrashReporting.breadcrumb("device_id", message: "keychain locked at launch", data: context)
+            } else {
+              CrashReporting.capture(NSError(domain: NSOSStatusErrorDomain, code: Int(status)), context: context)
+            }
+          }
+          if !choice.provisional,
+             choice.id != previousDeviceId,
+             self.helloSentWithProvisionalDeviceId || self.connectionState == .connected || self.connectionState == .connecting {
+            Task { await self.reconnectIfPossible() }
+          }
+        }
+
+        guard let profile = launchProfile,
+              self.pairingSignOutGeneration == signOutGenerationAtStart,
+              (self.activeHostProfile ?? self.loadProfile(migrateToken: false)) == profile else {
+          return
+        }
+        if needsLegacyMigration {
+          self.migrateTokenIfNeeded(for: profile)
+        }
+        if warmedSecretReadFailed {
+          self.pairingSecretReadFailed = true
+        }
+        let warmedState = syncPairedHostCredentialState(profile: profile) { _ in warmedSecret }
+        self.cachedPairedHostCredentialState = (
+          profile: profile,
+          keychainGeneration: self.keychain.cacheGeneration,
+          state: warmedState
+        )
+        self.objectWillChange.send()
+      }
+    }
+  }
+
   /// After a keychain read failed: take the stored device id, and connect
   /// again with the pairing secret that could not be read.
   private func recheckKeychainAfterFailedRead() {
+    let wasUnreadable = cachedPairedHostCredentialState?.state == .credentialUnreadable
     cachedPairedHostCredentialState = nil
+    if wasUnreadable {
+      objectWillChange.send()
+    }
     recheckProvisionalDeviceId()
     guard pairingSecretReadFailed, !deviceIdIsProvisional else { return }
     pairingSecretReadFailed = false
@@ -11386,8 +11449,9 @@ final class SyncService: ObservableObject {
   }
 
   func handleForegroundTransition() async {
-    if cachedPairedHostCredentialState == .credentialUnreadable {
+    if cachedPairedHostCredentialState?.state == .credentialUnreadable {
       cachedPairedHostCredentialState = nil
+      objectWillChange.send()
     }
     refreshPhoneTailnetInterfaceState()
     let resumeAction = syncForegroundResumeAction(
@@ -28290,14 +28354,21 @@ final class SyncService: ObservableObject {
   /// still be read. A pairing whose credential is gone is not the same thing as
   /// no pairing, and the difference is what the user is told.
   var pairedHostCredentialState: PairedHostCredentialState {
-    if let cached = cachedPairedHostCredentialState {
-      return cached
-    }
     let profile = activeHostProfile ?? loadProfile(migrateToken: false)
+    let currentGen = keychain.cacheGeneration
+    if let cached = cachedPairedHostCredentialState,
+       cached.profile == profile,
+       cached.keychainGeneration == currentGen {
+      return cached.state
+    }
     let state = syncPairedHostCredentialState(profile: profile) { profile in
       tokenForProfile(profile)
     }
-    cachedPairedHostCredentialState = state
+    cachedPairedHostCredentialState = (
+      profile: profile,
+      keychainGeneration: currentGen,
+      state: state
+    )
     return state
   }
 

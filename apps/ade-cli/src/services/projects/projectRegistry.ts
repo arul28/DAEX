@@ -658,15 +658,27 @@ export class ProjectRegistry {
     return removed;
   }
 
-  touch(projectId: ProjectId): ProjectRecord {
-    const next = this.mutate("touch", { projectId }, (file) => {
+  private touchRecord(projectId: ProjectId): ProjectRecord {
+    return this.mutate("touch", { projectId }, (file) => {
       const index = file.projects.findIndex((record) => record.projectId === projectId);
       if (index < 0) throw new Error(`Unknown projectId: ${projectId}`);
       const touched: ProjectRecord = { ...file.projects[index]!, lastOpenedAt: Date.now() };
       file.projects[index] = touched;
       return { file, result: touched };
     });
-    this.recordDatabaseIfPresent(projectId, next.rootPath);
+  }
+
+  touch(
+    projectId: ProjectId,
+    options: { recordDatabase?: "sync" | "background" | "skip" } = {},
+  ): ProjectRecord {
+    const next = this.touchRecord(projectId);
+    const mode = options.recordDatabase ?? "sync";
+    if (mode === "sync") {
+      this.recordDatabaseIfPresent(projectId, next.rootPath);
+    } else if (mode === "background") {
+      this.scheduleRecordDatabaseIfPresent(projectId, next.rootPath);
+    }
     return withCanonicalOrigin(next);
   }
 
@@ -676,15 +688,22 @@ export class ProjectRegistry {
    * brain on `statSync`/`writeFileSync` (`ADE-BRAIN-B2`).
    */
   async touchAsync(projectId: ProjectId): Promise<ProjectRecord> {
-    const next = this.mutate("touch", { projectId }, (file) => {
-      const index = file.projects.findIndex((record) => record.projectId === projectId);
-      if (index < 0) throw new Error(`Unknown projectId: ${projectId}`);
-      const touched: ProjectRecord = { ...file.projects[index]!, lastOpenedAt: Date.now() };
-      file.projects[index] = touched;
-      return { file, result: touched };
-    });
+    const next = this.touchRecord(projectId);
     await this.recordDatabaseIfPresentAsync(projectId, next.rootPath);
     return withCanonicalOrigin(next);
+  }
+
+  /**
+   * Fire-and-forget async recording of the database identity off the event loop
+   * (`ADE-BRAIN-B2`), for hot paths that must not block on cloud volume I/O.
+   */
+  scheduleRecordDatabaseIdentity(projectId: ProjectId): void {
+    const record = this.get(projectId);
+    if (record) this.scheduleRecordDatabaseIfPresent(projectId, record.rootPath);
+  }
+
+  private scheduleRecordDatabaseIfPresent(projectId: ProjectId, rootPath: string): void {
+    void this.recordDatabaseIfPresentAsync(projectId, rootPath).catch(() => undefined);
   }
 
   /**
@@ -696,6 +715,16 @@ export class ProjectRegistry {
    */
   private databaseIdentityPath(projectId: ProjectId): string {
     return path.join(this.layout.adeDir, "project-data", `${projectId}.json`);
+  }
+
+  private parseAndCacheDatabaseIdentity(projectId: ProjectId, raw: string): ProjectDatabaseIdentity | null {
+    const parsed = JSON.parse(raw) as { dev?: unknown; ino?: unknown };
+    if (typeof parsed.dev === "string" && typeof parsed.ino === "string") {
+      const identity = { dev: parsed.dev, ino: parsed.ino };
+      this.databaseIdentityCache.set(projectId, identity);
+      return identity;
+    }
+    return null;
   }
 
   /**
@@ -711,12 +740,16 @@ export class ProjectRegistry {
       return;
     }
     const identity: ProjectDatabaseIdentity = { dev: stat.dev.toString(), ino: stat.ino.toString() };
-    const known = this.databaseIdentityCache.get(projectId) ?? this.readDatabaseIdentity(projectId);
+    const identityPath = this.databaseIdentityPath(projectId);
+    const cached = this.databaseIdentityCache.get(projectId);
+    if (cached?.dev === identity.dev && cached.ino === identity.ino && fs.existsSync(identityPath)) {
+      return;
+    }
+    const known = this.readDatabaseIdentity(projectId);
     if (known?.dev === identity.dev && known.ino === identity.ino) {
       this.databaseIdentityCache.set(projectId, identity);
       return;
     }
-    const identityPath = this.databaseIdentityPath(projectId);
     fs.mkdirSync(path.dirname(identityPath), { recursive: true });
     fs.writeFileSync(identityPath, JSON.stringify(identity));
     this.databaseIdentityCache.set(projectId, identity);
@@ -731,12 +764,22 @@ export class ProjectRegistry {
       return;
     }
     const identity: ProjectDatabaseIdentity = { dev: stat.dev.toString(), ino: stat.ino.toString() };
-    const known = this.databaseIdentityCache.get(projectId) ?? await this.readDatabaseIdentityAsync(projectId);
+    const identityPath = this.databaseIdentityPath(projectId);
+    const cached = this.databaseIdentityCache.get(projectId);
+    if (cached?.dev === identity.dev && cached.ino === identity.ino) {
+      try {
+        await fs.promises.access(identityPath);
+        return;
+      } catch {
+        // Another instance/process removed the identity file (`forgetLocalProjectDatabaseIdentity`).
+        this.databaseIdentityCache.delete(projectId);
+      }
+    }
+    const known = await this.readDatabaseIdentityAsync(projectId);
     if (known?.dev === identity.dev && known.ino === identity.ino) {
       this.databaseIdentityCache.set(projectId, identity);
       return;
     }
-    const identityPath = this.databaseIdentityPath(projectId);
     await fs.promises.mkdir(path.dirname(identityPath), { recursive: true });
     await fs.promises.writeFile(identityPath, JSON.stringify(identity));
     this.databaseIdentityCache.set(projectId, identity);
@@ -745,13 +788,10 @@ export class ProjectRegistry {
   /** The device and inode of the database this machine last opened for the project. */
   readDatabaseIdentity(projectId: ProjectId): ProjectDatabaseIdentity | null {
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.databaseIdentityPath(projectId), "utf8")) as { dev?: unknown; ino?: unknown };
-      if (typeof parsed.dev === "string" && typeof parsed.ino === "string") {
-        const identity = { dev: parsed.dev, ino: parsed.ino };
-        this.databaseIdentityCache.set(projectId, identity);
-        return identity;
-      }
-      return null;
+      return this.parseAndCacheDatabaseIdentity(
+        projectId,
+        fs.readFileSync(this.databaseIdentityPath(projectId), "utf8"),
+      );
     } catch {
       return null;
     }
@@ -759,14 +799,10 @@ export class ProjectRegistry {
 
   private async readDatabaseIdentityAsync(projectId: ProjectId): Promise<ProjectDatabaseIdentity | null> {
     try {
-      const raw = await fs.promises.readFile(this.databaseIdentityPath(projectId), "utf8");
-      const parsed = JSON.parse(raw) as { dev?: unknown; ino?: unknown };
-      if (typeof parsed.dev === "string" && typeof parsed.ino === "string") {
-        const identity = { dev: parsed.dev, ino: parsed.ino };
-        this.databaseIdentityCache.set(projectId, identity);
-        return identity;
-      }
-      return null;
+      return this.parseAndCacheDatabaseIdentity(
+        projectId,
+        await fs.promises.readFile(this.databaseIdentityPath(projectId), "utf8"),
+      );
     } catch {
       return null;
     }

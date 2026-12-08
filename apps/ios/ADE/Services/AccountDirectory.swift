@@ -510,10 +510,15 @@ struct AccountMachineWipe: Codable, Equatable, Identifiable, Hashable {
   var id: String { machineKey }
   var displayName: String { name?.isEmpty == false ? name! : "Unnamed computer" }
 
+  private static let relativeDateFormatterLock = NSLock()
+  private static let relativeDateFormatter = RelativeDateTimeFormatter()
+
   var statusLine: String {
     func ago(_ ms: Double) -> String {
       let date = Date(timeIntervalSince1970: ms / 1000)
-      return RelativeDateTimeFormatter().localizedString(for: date, relativeTo: Date())
+      Self.relativeDateFormatterLock.lock()
+      defer { Self.relativeDateFormatterLock.unlock() }
+      return Self.relativeDateFormatter.localizedString(for: date, relativeTo: Date())
     }
     if state == "wiped", let confirmedAt {
       let left = (gaps ?? []).compactMap { Self.gapLabels[$0] }

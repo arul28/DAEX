@@ -161,10 +161,11 @@ function resolvedServiceName(
   });
 }
 
-let cachedWindowsUserSid: string | null | undefined;
+let cachedWindowsUserSid: string | undefined;
 let inFlightWindowsUserSid: Promise<string | null> | null = null;
 
-const WINDOWS_SID_LOOKUP_TIMEOUT_MS = 5_000;
+const WINDOWS_SID_LOOKUP_ASYNC_TIMEOUT_MS = 15_000;
+const WINDOWS_SID_LOOKUP_SYNC_TIMEOUT_MS = 5_000;
 const WINDOWS_SID_POWERSHELL_ARGS = [
   "-NoProfile",
   "-NonInteractive",
@@ -228,13 +229,16 @@ export async function resolveWindowsUserSidAsync(
       const result = await runAsync(
         windowsPowerShellCommand(),
         WINDOWS_SID_POWERSHELL_ARGS,
-        { encoding: "utf8", windowsHide: true, timeout: WINDOWS_SID_LOOKUP_TIMEOUT_MS },
+        { encoding: "utf8", windowsHide: true, timeout: WINDOWS_SID_LOOKUP_ASYNC_TIMEOUT_MS },
       );
       if (result.status === 0) sid = parseWindowsSidOutput(result.stdout);
     } catch {
       sid = null;
     }
-    if (useDefaultCache) cachedWindowsUserSid = sid;
+    // Only permanently memoize a resolved SID; transient cold-boot/Defender
+    // timeouts must remain retryable instead of pinning a null fallback for the
+    // lifetime of the process.
+    if (useDefaultCache && sid !== null) cachedWindowsUserSid = sid;
     return sid;
   })();
 
@@ -274,7 +278,7 @@ export function resolveWindowsUserSid(run: ServiceManagerSpawnSync = spawnSync):
     const result = run(
       windowsPowerShellCommand(),
       [...WINDOWS_SID_POWERSHELL_ARGS],
-      { encoding: "utf8", windowsHide: true, timeout: WINDOWS_SID_LOOKUP_TIMEOUT_MS },
+      { encoding: "utf8", windowsHide: true, timeout: WINDOWS_SID_LOOKUP_SYNC_TIMEOUT_MS },
     );
     if (result.status === 0) sid = parseWindowsSidOutput(result.stdout);
   } catch {
@@ -282,7 +286,7 @@ export function resolveWindowsUserSid(run: ServiceManagerSpawnSync = spawnSync):
     // failed outright, is a fallback case, not a failure of the install.
     sid = null;
   }
-  if (useDefaultCache) cachedWindowsUserSid = sid;
+  if (useDefaultCache && sid !== null) cachedWindowsUserSid = sid;
   return sid;
 }
 
@@ -2370,24 +2374,6 @@ export function getWindowsServiceStatus(
       path: null,
     });
   }
-}
-
-export async function getWindowsServiceStatusAsync(
-  deps: Pick<
-    WindowsServiceManagerDeps,
-    | "command"
-    | "env"
-    | "launcherPath"
-    | "pidPath"
-    | "readinessProbe"
-    | "readPidRecord"
-    | "serviceName"
-    | "spawnSync"
-    | "userName"
-  > = {},
-): Promise<ServiceManagerStatusResult> {
-  if (!deps.userName) await resolveWindowsUserSidAsync();
-  return getWindowsServiceStatus(deps);
 }
 
 function getWindowsServiceStatusImpl(

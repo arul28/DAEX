@@ -203,8 +203,10 @@ private struct QRScannerView: UIViewRepresentable {
     /// Created and configured off the main thread so `mediaserverd` XPC never
     /// blocks the UI when opening the QR scanner (`ADE-IOS-3F`).
     private var session: AVCaptureSession?
+    private weak var previewLayer: AVCaptureVideoPreviewLayer?
     private let sessionQueue = DispatchQueue(label: "ade.pairing.qr.session", qos: .userInitiated)
     private var isStopped = false
+    private var mainStopped = false
     private var lastTorchOn: Bool?
 
     init(onCode: @escaping (String) -> Void) {
@@ -214,6 +216,8 @@ private struct QRScannerView: UIViewRepresentable {
     func configure(previewView: PreviewView) {
       previewView.previewLayer.videoGravity = .resizeAspectFill
       let previewLayer = previewView.previewLayer
+      self.previewLayer = previewLayer
+      self.mainStopped = false
 
       sessionQueue.async { [weak self] in
         guard let self, !self.isStopped else { return }
@@ -242,7 +246,7 @@ private struct QRScannerView: UIViewRepresentable {
         // running back on `sessionQueue`.
         let videoPort = input.ports.first(where: { $0.mediaType == .video })
         DispatchQueue.main.async { [weak self, weak previewLayer] in
-          guard let self, let previewLayer else { return }
+          guard let self, !self.mainStopped, let previewLayer else { return }
           previewLayer.setSessionWithNoConnection(captureSession)
           self.sessionQueue.async { [weak self, weak previewLayer] in
             guard let self, !self.isStopped, let previewLayer else { return }
@@ -275,8 +279,13 @@ private struct QRScannerView: UIViewRepresentable {
     }
 
     func stop() {
-      sessionQueue.async { [weak self] in
-        guard let self else { return }
+      mainStopped = true
+      previewLayer?.session = nil
+      previewLayer = nil
+      // Capture `self` strongly so `stopRunning()` always executes on
+      // `sessionQueue` even after SwiftUI releases the Coordinator during
+      // `dismantleUIView`.
+      sessionQueue.async {
         self.isStopped = true
         if let session = self.session, session.isRunning {
           session.stopRunning()
