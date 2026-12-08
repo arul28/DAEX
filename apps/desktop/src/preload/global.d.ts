@@ -2660,6 +2660,14 @@ declare global {
           args: import("../shared/types").GetAdeUsageCostBreakdownArgs,
           pin?: OpenProjectBinding | null,
         ) => Promise<import("../shared/types").AdeUsageCostBreakdown | null>;
+        /**
+         * The per-turn ledger summarized (by chat with `groupBy: "session"`),
+         * with each computer's share of the tokens. Null without a runtime.
+         */
+        getTurnUsageSummary?: (
+          args?: import("../shared/types").GetTurnUsageSummaryArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<import("../shared/types").AdeTurnUsageLedgerSummary | null>;
         getModelDetail?: (
           args: import("../shared/types").GetAdeUsageModelDetailArgs,
           pin?: OpenProjectBinding | null,

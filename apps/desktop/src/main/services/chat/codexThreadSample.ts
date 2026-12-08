@@ -24,6 +24,10 @@
 // A sample runs on the chat's own model with its whole context, which costs
 // far more than ADE's cheap helper model (measured ~16x on a short chat). So
 // every caller asks the helper first and samples only when the helper failed.
+// Even then, a sample never runs against a thread whose context is unknown or
+// larger than `CODEX_SAMPLE_MAX_CONTEXT_TOKENS`: every purpose here is a
+// low-priority utility (a suggestion, a title), and a 450k-token chat on the
+// main model is not worth one. The caller gets `unsupported` and shows nothing.
 // ---------------------------------------------------------------------------
 
 import type { Logger } from "../logging/logger";
@@ -44,8 +48,22 @@ export function codexSampleMaxPromptBytes(version: CodexAppServerVersion | null)
 
 export type CodexSamplePurpose = "prompt_suggestion" | "session_title" | "session_metadata";
 
+/**
+ * The largest thread context a utility sample may fork, in tokens. The fork
+ * re-reads the whole thread on the chat's own (expensive) model, so above
+ * this the helper's failure means no answer, not a main-model call.
+ */
+export const CODEX_SAMPLE_MAX_CONTEXT_TOKENS = 32_000;
+
+export type CodexSampleUsage = {
+  inputTokens: number | null;
+  cachedInputTokens: number | null;
+  outputTokens: number | null;
+};
+
 export type CodexSampleOutcome =
-  | { kind: "answered"; text: string | null }
+  /** `usage`: what the sample billed, when the app-server reported it. */
+  | { kind: "answered"; text: string | null; usage?: CodexSampleUsage }
   /** A sample cannot run for this chat (older Codex, another provider, a Fast chat). */
   | { kind: "unsupported"; reason: string }
   /** The chat moved on (a new turn, a different latest turn): drop the answer. */
@@ -68,6 +86,12 @@ type CodexSampleTarget = {
   maxPromptBytes: number;
   /** False once the chat's runtime was replaced: a cancel then goes nowhere. */
   isCurrent: () => boolean;
+  /**
+   * The thread's context size in tokens as last reported (the last turn's
+   * context sample), or null when unknown. Unknown refuses the sample: the
+   * fork would bill the whole thread on the main model, blind.
+   */
+  contextTokens?: number | null;
 };
 
 /**
@@ -137,7 +161,7 @@ function codexSampleRateLimitCooldownMs(reason: string): number | null {
 /** Reads a `thread/sample` response; token counts arrive as JSON numbers. */
 function readCodexSampleResponse(response: unknown): {
   text: string | null;
-  usage: { inputTokens: number | null; cachedInputTokens: number | null; outputTokens: number | null };
+  usage: CodexSampleUsage;
 } {
   const record = response && typeof response === "object" ? response as Record<string, unknown> : {};
   const count = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
@@ -178,6 +202,12 @@ export function createCodexThreadSampler(deps: {
   const { logger } = deps;
   const queueBySession = new Map<string, Promise<CodexSampleOutcome>>();
   const cooldownUntilByAccount = new Map<string, number>();
+  /**
+   * Input tokens the last sample of each chat billed (cached included). A
+   * sample's input IS the thread's context, so this catches a thread that
+   * grew past the ceiling even when the caller's own reading is stale.
+   */
+  const lastSampleInputBySession = new Map<string, number>();
 
   const noteRateLimit = (accountKey: string, reason: string): boolean => {
     const cooldownMs = codexSampleRateLimitCooldownMs(reason);
@@ -196,6 +226,22 @@ export function createCodexThreadSampler(deps: {
     }
     const target = args.prepare();
     if (!("threadId" in target)) return target;
+    const reported = typeof target.contextTokens === "number" && Number.isFinite(target.contextTokens)
+      ? target.contextTokens
+      : null;
+    const contextTokens = Math.max(reported ?? -1, lastSampleInputBySession.get(args.sessionId) ?? -1);
+    if (reported == null || contextTokens > CODEX_SAMPLE_MAX_CONTEXT_TOKENS) {
+      const reason = reported == null
+        ? "thread context size unknown; not forking it on the main model"
+        : `thread context ${contextTokens} tokens exceeds the ${CODEX_SAMPLE_MAX_CONTEXT_TOKENS}-token sample ceiling`;
+      logger.info("agent_chat.codex_thread_sample_refused", {
+        sessionId: args.sessionId,
+        purpose: args.purpose,
+        contextTokens: reported == null ? null : contextTokens,
+        ceiling: CODEX_SAMPLE_MAX_CONTEXT_TOKENS,
+      });
+      return { kind: "unsupported", reason };
+    }
     let requestId: number | null = null;
     const startedAt = Date.now();
     try {
@@ -210,15 +256,19 @@ export function createCodexThreadSampler(deps: {
         onRequestId: (id) => { requestId = id; },
       });
       const { text, usage } = readCodexSampleResponse(response);
+      // Codex counts cached input inside `inputTokens`; either way the larger is the thread.
+      const billedInput = Math.max(usage.inputTokens ?? 0, usage.cachedInputTokens ?? 0);
+      if (billedInput > 0) lastSampleInputBySession.set(args.sessionId, billedInput);
       logger.info("agent_chat.codex_thread_sample", {
         sessionId: args.sessionId,
         purpose: args.purpose,
         durationMs: Date.now() - startedAt,
         answered: Boolean(text?.trim()),
         effort: target.effort,
+        contextTokens: reported,
         ...usage,
       });
-      return { kind: "answered", text };
+      return { kind: "answered", text, usage };
     } catch (error) {
       const timedOut = deps.isTimeoutError(error);
       // ADE stopped waiting; tell Codex so the hidden fork is reclaimed now

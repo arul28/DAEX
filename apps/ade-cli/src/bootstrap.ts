@@ -232,6 +232,8 @@ import {
 } from "../../desktop/src/main/services/usage/usageTrackingService";
 import { linkAccountPriceOverrides, syncAccountPriceOverrides } from "../../desktop/src/main/services/usage/usagePriceOverrides";
 import { createBudgetCapService } from "../../desktop/src/main/services/usage/budgetCapService";
+import { usageAccountId } from "../../desktop/src/main/services/usage/usageAccountId";
+import { readProviderLongWindowQuota } from "../../desktop/src/shared/chatAutoResume";
 import { installedSpendCapAccount } from "../../desktop/src/main/services/usage/spendCapAccount";
 import { getSharedTurnUsageLedger } from "../../desktop/src/main/services/usage/turnUsageLedger";
 import {
@@ -4522,6 +4524,16 @@ export async function createAdeRuntime(args: {
         testService,
         agentChatService: agentChatService ?? undefined,
         prService: headlessLinearServices.prService,
+        readWeeklyQuota: ({ provider, instanceId }) => {
+          const snapshot = usageTrackingServiceRef?.getUsageSnapshot();
+          if (!snapshot) return null;
+          const trimmedInstance = instanceId?.trim() || "";
+          const reading = readProviderLongWindowQuota(snapshot, {
+            provider,
+            ...(trimmedInstance ? { accountId: usageAccountId({ provider, instanceId: trimmedInstance }) } : {}),
+          });
+          return reading ? { usedPercent: reading.usedPercent, resetsAt: reading.resetsAt } : null;
+        },
         onEvent: (event) => pushEvent("runtime", { ...event, source: "automations" }),
         onRunOnChanged: () => captureAutomationRunOnChangedAnalytics({ analytics: productAnalyticsService, surface: "api" }),
         // Read when a rule is listed, after both secret services exist.

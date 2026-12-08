@@ -45,7 +45,7 @@ import {
   resolveTaskReasoningEffort,
   runCommand,
   type ProviderTaskRunnerArgs,
-  type ProviderTaskRunnerResult,
+  type ProviderTaskRunnerResult as ProviderTaskRunnerBaseResult,
   type SpawnResult,
 } from "./providerTaskCommon";
 import {
@@ -60,7 +60,90 @@ import {
 } from "./pinnedCliTaskRunners";
 import { BRAND } from "../../../shared/brand";
 
-export type { ProviderTaskRunnerArgs, ProviderTaskRunnerResult } from "./providerTaskCommon";
+export type { ProviderTaskRunnerArgs } from "./providerTaskCommon";
+
+/** A task's result, plus the cache reads a CLI reported alongside its input. */
+export type ProviderTaskRunnerResult = ProviderTaskRunnerBaseResult & {
+  cacheReadTokens?: number | null;
+};
+
+type TaskTokenUsage = {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheReadTokens: number | null;
+};
+
+function tokenCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null;
+}
+
+/**
+ * Claude print mode's JSON result carries `usage` (`input_tokens` is already
+ * uncached; `cache_read_input_tokens` is separate).
+ */
+function extractClaudeUsage(stdout: string): TaskTokenUsage | null {
+  const trimmed = stdout.trim();
+  if (!trimmed.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    const usage = parsed.usage && typeof parsed.usage === "object" ? parsed.usage as Record<string, unknown> : null;
+    if (!usage) return null;
+    return {
+      inputTokens: tokenCount(usage.input_tokens),
+      outputTokens: tokenCount(usage.output_tokens),
+      cacheReadTokens: tokenCount(usage.cache_read_input_tokens),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `codex exec --json` JSONL: the last `turn.completed` event's `usage`, whose
+ * `input_tokens` INCLUDES `cached_input_tokens`. Reported uncached, like
+ * every other runner, with the cache reads alongside.
+ */
+export function extractCodexExecUsage(jsonl: string): TaskTokenUsage | null {
+  let usage: TaskTokenUsage | null = null;
+  for (const line of jsonl.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    try {
+      const event = JSON.parse(trimmed) as Record<string, unknown>;
+      if (event.type !== "turn.completed") continue;
+      const raw = event.usage && typeof event.usage === "object" ? event.usage as Record<string, unknown> : null;
+      if (!raw) continue;
+      const input = tokenCount(raw.input_tokens);
+      const cached = tokenCount(raw.cached_input_tokens);
+      usage = {
+        inputTokens: input == null ? null : Math.max(0, input - (cached ?? 0)),
+        outputTokens: tokenCount(raw.output_tokens),
+        cacheReadTokens: cached,
+      };
+    } catch {
+      continue;
+    }
+  }
+  return usage;
+}
+
+/** The last agent message in `codex exec --json` output, for a run that wrote no last-message file. */
+function extractCodexExecFinalMessage(jsonl: string): string | null {
+  let text: string | null = null;
+  for (const line of jsonl.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    try {
+      const event = JSON.parse(trimmed) as Record<string, unknown>;
+      if (event.type !== "item.completed") continue;
+      const item = event.item && typeof event.item === "object" ? event.item as Record<string, unknown> : null;
+      if (item?.type === "agent_message" && typeof item.text === "string") text = item.text;
+    } catch {
+      continue;
+    }
+  }
+  return text;
+}
 
 
 function isSchemaRecord(value: unknown): value is Record<string, unknown> {
@@ -212,7 +295,9 @@ async function runClaudeTask(args: ProviderTaskRunnerArgs): Promise<ProviderTask
     "--model",
     resolveClaudeCliModel(args.descriptor.providerModelId),
     "--output-format",
-    args.jsonSchema ? "json" : "text",
+    // Always JSON: the result's `usage` is the only place the CLI reports
+    // what the call spent, and `extractClaudeText` reads its `result`.
+    "json",
     "--permission-mode",
     // With no tools there is nothing to permit; plan mode would only swap models.
     backgroundUtility ? "default" : buildClaudePermissionMode(args.permissionMode),
@@ -272,10 +357,12 @@ async function runClaudeTask(args: ProviderTaskRunnerArgs): Promise<ProviderTask
     throw new Error(describeCliFailure("Claude", result));
   }
   const text = extractClaudeText(result.stdout);
+  const usage = extractClaudeUsage(result.stdout);
   return {
     text,
     structuredOutput: args.jsonSchema ? parseStructuredOutput(text) : null,
     sessionId,
+    ...(usage ?? {}),
   };
 }
 
@@ -307,6 +394,9 @@ async function runCodexTask(args: ProviderTaskRunnerArgs): Promise<ProviderTaskR
     // its prompt; in the lane, Codex would also send the lane's AGENTS.md.
     args.backgroundUtility ? backgroundUtilityDir() : args.cwd,
     "--skip-git-repo-check",
+    // JSONL events on stdout, so `turn.completed`'s usage can be recorded.
+    // The answer itself still comes from `--output-last-message`.
+    "--json",
     "--output-last-message",
     outPath,
   ];
@@ -372,14 +462,18 @@ async function runCodexTask(args: ProviderTaskRunnerArgs): Promise<ProviderTaskR
       }
       result = await run(resolveCodexExecutable().path);
     }
-    const output = fs.existsSync(outPath) ? fs.readFileSync(outPath, "utf8").trim() : result.stdout.trim();
+    const output = fs.existsSync(outPath)
+      ? fs.readFileSync(outPath, "utf8").trim()
+      : (extractCodexExecFinalMessage(result.stdout) ?? result.stdout).trim();
     if (result.exitCode !== 0) {
       throw new Error(describeCliFailure("Codex", result));
     }
+    const usage = extractCodexExecUsage(result.stdout);
     return {
       text: output,
       structuredOutput: args.jsonSchema ? parseStructuredOutput(output) : null,
       sessionId: null,
+      ...(usage ?? {}),
       ...(args.imagePaths?.length ? { imagesSent: true } : {}),
     };
   } finally {

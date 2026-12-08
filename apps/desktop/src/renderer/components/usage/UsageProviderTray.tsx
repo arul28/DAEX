@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { ArrowClockwise, GearSix } from "@phosphor-icons/react";
 import type {
+  AdeTurnUsageLedgerSummary,
+  AdeTurnUsageSummaryRow,
   AiProviderConnectionStatus,
   UsageProvider,
   UsageProviderStatus,
@@ -8,12 +10,13 @@ import type {
   UsageWindow,
 } from "../../../shared/types";
 import { usageProviderAccountUrl } from "../../../shared/types";
+import { BRAND } from "../../../shared/brand";
 import type { ThemeId } from "../../state/appStore";
 import { cn } from "../ui/cn";
 import { Banner } from "../ui/notice";
 import { providerColor } from "./providerColors";
 import { ProviderMark, UsageAccountRow } from "./UsageAccountRow";
-import { USAGE_TEXT } from "./usageDesign";
+import { USAGE_NUMERIC_CLASS, USAGE_TEXT } from "./usageDesign";
 import {
   type AccountLimitRow,
   type UsageAccountView,
@@ -23,6 +26,9 @@ import { humanizeProvider } from "./usageProviderNames";
 import { openProviderSettings, providerSourceLine } from "./UsageProviderTile";
 import type { UsageRefreshOutcome } from "./useUsageSnapshot";
 import { formatUpdatedAge } from "./usageWindowFormat";
+import { formatTokens } from "../../lib/format";
+import { focusWorkSession, openChatInWork } from "../../lib/workSessionRequests";
+import { navigateToAppTarget } from "../../lib/openExternal";
 
 const STALE_READING_MS = 10 * 60_000;
 
@@ -226,6 +232,169 @@ function renderEmptyTrayFooter(
   return <div className="usage-footnote px-1.5">Waiting for the first reading</div>;
 }
 
+// ---------------------------------------------------------------------------
+// Where the usage went (shared with Settings → Usage)
+// ---------------------------------------------------------------------------
+
+/** Turns past the long-context tier, as a share of a chat's turns, that earn the `2× ctx` mark. */
+const LONG_CONTEXT_MARK_SHARE = 0.25;
+/** A computer's share of the tokens worth naming beside this one. */
+const MACHINE_SPLIT_MIN_SHARE = 0.05;
+
+export function turnUsageRowTotalTokens(row: Pick<AdeTurnUsageSummaryRow, "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens">): number {
+  return row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheWriteTokens;
+}
+
+export function formatUsageShare(share: number | null | undefined): string {
+  const value = Number.isFinite(share) ? Math.max(0, Math.min(1, share!)) : 0;
+  if (value > 0 && value < 0.01) return "<1%";
+  return `${Math.round(value * 100)}%`;
+}
+
+/** A chat's name in a usage list: its title, else what kind of chat it was. */
+export function turnUsageSessionLabel(row: AdeTurnUsageSummaryRow): string {
+  if (row.sessionTitle) return row.sessionTitle;
+  const shortId = (row.sessionId ?? "").slice(0, 8);
+  const kind = row.identityKey === "cto"
+    ? "CTO chat"
+    : row.isSubagent
+      ? "Subagent"
+      : row.surface === "automation"
+        ? "Automation run"
+        : row.inProject
+          ? "Untitled chat"
+          : "Chat in another project";
+  return shortId ? `${kind} · ${shortId}` : kind;
+}
+
+export type TurnUsageSessionMark = { key: string; label: string; title: string; tone?: "warn" };
+
+/** The role and long-context marks a usage row shows beside a chat's name. */
+export function turnUsageSessionMarks(row: AdeTurnUsageSummaryRow): TurnUsageSessionMark[] {
+  const marks: TurnUsageSessionMark[] = [];
+  if (row.identityKey === "cto") marks.push({ key: "cto", label: "CTO", title: "A scout's own chat" });
+  if (row.isSubagent) marks.push({ key: "subagent", label: "Subagent", title: "Started by another chat" });
+  if (row.surface === "automation") marks.push({ key: "automation", label: "Automation", title: "Run by an automation" });
+  const longTurns = row.longContextTurns ?? 0;
+  if (row.turns > 0 && longTurns / row.turns > LONG_CONTEXT_MARK_SHARE) {
+    marks.push({
+      key: "long-context",
+      label: "2× ctx",
+      tone: "warn",
+      title: `${longTurns} of ${row.turns} turns ran past the long-context tier, where input costs about twice as much`,
+    });
+  }
+  return marks;
+}
+
+/**
+ * One line naming the computers behind a provider's tokens, or null when this
+ * computer did nearly all of it (nothing to explain).
+ */
+export function turnUsageMachineSplitLine(machines: AdeTurnUsageLedgerSummary["machines"]): string | null {
+  const listed = (machines ?? []).filter((machine) => machine.shareOfTokens >= MACHINE_SPLIT_MIN_SHARE);
+  if (!listed.some((machine) => !machine.isLocal)) return null;
+  const name = (machine: (typeof listed)[number]) => (machine.isLocal ? `${machine.machineName} (this one)` : machine.machineName);
+  const [top, ...rest] = listed;
+  const head = top!.shareOfTokens >= 0.5
+    ? `Mostly on ${name(top!)} (${formatUsageShare(top!.shareOfTokens)})`
+    : `${name(top!)} ${formatUsageShare(top!.shareOfTokens)}`;
+  return [head, ...rest.slice(0, 2).map((machine) => `${name(machine)} ${formatUsageShare(machine.shareOfTokens)}`)].join(" · ");
+}
+
+/** Opens a chat of the current project in Work. */
+export function openTurnUsageSession(row: AdeTurnUsageSummaryRow): void {
+  if (!row.sessionId || !row.inProject) return;
+  if (row.laneId) {
+    openChatInWork({ chatSessionId: row.sessionId, laneId: row.laneId }, null);
+    return;
+  }
+  focusWorkSession(row.sessionId, null, null);
+  navigateToAppTarget({ kind: "work" });
+}
+
+const TRAY_TOP_SESSIONS = 4;
+
+/**
+ * The tray's "Top usage · 7d": which computers and which chats used this
+ * provider. Read once when the tray opens, never on a collapsed popover.
+ */
+function ProviderUsageAttribution({ provider, onNavigate }: { provider: UsageProvider; onNavigate?: () => void }) {
+  const canRead = typeof window.ade?.usage?.getTurnUsageSummary === "function";
+  const [summary, setSummary] = useState<AdeTurnUsageLedgerSummary | null>(null);
+  useEffect(() => {
+    if (!canRead) return;
+    let cancelled = false;
+    window.ade.usage.getTurnUsageSummary!({ provider, days: 7, groupBy: "session", limit: TRAY_TOP_SESSIONS + 1 })
+      .then((result) => {
+        if (!cancelled) setSummary(result);
+      })
+      .catch(() => {
+        if (!cancelled) setSummary(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [canRead, provider]);
+
+  if (!summary?.available) return null;
+  const machineLine = turnUsageMachineSplitLine(summary.machines);
+  const rows = summary.rows.filter((row) => row.turns > 0).slice(0, TRAY_TOP_SESSIONS);
+  if (!machineLine && rows.length === 0) return null;
+  return (
+    <div className="mx-1.5 mt-1 flex min-w-0 flex-col gap-px border-t border-[color:var(--kit-rule)] pt-1.5" data-usage-attribution={provider}>
+      <div className="flex min-w-0 items-baseline gap-2 px-1.5">
+        <span className={cn(USAGE_TEXT.micro, "font-medium text-fg")}>Top usage · 7d</span>
+        {machineLine ? (
+          <span className="min-w-0 truncate text-[10.5px] text-[color:var(--kit-text-3)]" title={machineLine}>{machineLine}</span>
+        ) : null}
+      </div>
+      {rows.length === 0 ? (
+        <div className="usage-footnote px-1.5">No {BRAND.NAME} chats on this computer used {humanizeProvider(provider)} in the last 7 days.</div>
+      ) : rows.map((row) => {
+        const label = turnUsageSessionLabel(row);
+        const openable = Boolean(row.inProject && row.sessionId);
+        const content = (
+          <>
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className="min-w-0 truncate text-[11.5px] text-fg">{label}</span>
+              {turnUsageSessionMarks(row).map((mark) => (
+                <span key={mark.key} className="kit-tag flex-none" data-tone={mark.tone} title={mark.title}>{mark.label}</span>
+              ))}
+            </span>
+            <span className={cn(USAGE_NUMERIC_CLASS, "flex-none text-right text-[10.5px] text-[color:var(--kit-text-3)]")}>
+              {row.turns} {row.turns === 1 ? "turn" : "turns"}
+            </span>
+            <span className={cn(USAGE_NUMERIC_CLASS, "flex-none text-right text-[11px] text-[color:var(--kit-text-2)]")}>
+              {formatTokens(turnUsageRowTotalTokens(row))}
+            </span>
+            <span className={cn(USAGE_NUMERIC_CLASS, "w-8 flex-none text-right text-[11px] text-fg")}>
+              {formatUsageShare(row.shareOfTokens)}
+            </span>
+          </>
+        );
+        const rowClass = "grid min-w-0 grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-2 rounded-md px-1.5 py-[3px] text-left";
+        return openable ? (
+          <button
+            key={row.sessionId ?? label}
+            type="button"
+            className={cn(rowClass, "transition-colors duration-100 hover:bg-[color:var(--kit-hover)]")}
+            title={`Open ${label}`}
+            onClick={() => {
+              onNavigate?.();
+              openTurnUsageSession(row);
+            }}
+          >
+            {content}
+          </button>
+        ) : (
+          <div key={row.sessionId ?? label} className={rowClass}>{content}</div>
+        );
+      })}
+    </div>
+  );
+}
+
 export function ProviderDetailTray({
   id,
   provider,
@@ -354,6 +523,7 @@ export function ProviderDetailTray({
         {rows.length === 0
           ? renderEmptyTrayFooter(dim, Boolean(statusNotice), dismissed, status, handleOpenSettings)
           : null}
+        {dim ? null : <ProviderUsageAttribution provider={provider} onNavigate={onNavigate} />}
       </div>
     </div>
   );

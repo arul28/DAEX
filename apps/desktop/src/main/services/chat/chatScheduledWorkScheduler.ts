@@ -41,6 +41,64 @@ function asAdeArmedChatScheduledWorkSource(
     : null;
 }
 
+export type ChatScheduledWorkAutoPauseReason = "quota" | "unattended_cap";
+
+/**
+ * Runs in a row with nobody answering, per chat. Durable, so a brain restart
+ * does not hand a forgotten loop a fresh budget. Only a person (a reply, Run
+ * now, un-pausing a row) clears it.
+ */
+export type ChatScheduledWorkUnattendedLedger = {
+  /** Unattended scheduled fires in the current streak. */
+  fires: number;
+  /** Of those, how many came back to back, each within `RAPID_UNATTENDED_FIRE_GAP_MS`. */
+  rapidFires: number;
+  lastFiredAt: number | null;
+  /** Usage-limit auto-resumes armed since the person last spoke (the coordinator's counter). */
+  autoResumes: number;
+};
+
+/**
+ * A streak of unattended fires pauses the next one past these caps. A gap of
+ * `UNATTENDED_STREAK_RESET_GAP_MS` between fires starts a new streak, so a
+ * daily routine never trips it; a forgotten 5-minute loop trips it in an hour.
+ */
+export const MAX_UNATTENDED_SCHEDULED_FIRES = 24;
+export const MAX_RAPID_UNATTENDED_SCHEDULED_FIRES = 12;
+export const RAPID_UNATTENDED_FIRE_GAP_MS = 15 * 60_000;
+export const UNATTENDED_STREAK_RESET_GAP_MS = 6 * 60 * 60_000;
+export const UNATTENDED_CAP_OUTCOME_SUMMARY =
+  "Paused after consecutive unattended runs; resume or reply to continue";
+
+const EMPTY_UNATTENDED_LEDGER: ChatScheduledWorkUnattendedLedger = {
+  fires: 0,
+  rapidFires: 0,
+  lastFiredAt: null,
+  autoResumes: 0,
+};
+
+/** The ledger after one more unattended fire at `at`. */
+export function nextUnattendedFireLedger(
+  previous: ChatScheduledWorkUnattendedLedger | undefined,
+  at: number,
+): ChatScheduledWorkUnattendedLedger {
+  const base = previous ?? EMPTY_UNATTENDED_LEDGER;
+  const gap = base.lastFiredAt == null ? Number.POSITIVE_INFINITY : at - base.lastFiredAt;
+  if (gap >= UNATTENDED_STREAK_RESET_GAP_MS) return { ...base, fires: 1, rapidFires: 1, lastFiredAt: at };
+  return {
+    ...base,
+    fires: base.fires + 1,
+    rapidFires: gap < RAPID_UNATTENDED_FIRE_GAP_MS ? base.rapidFires + 1 : 1,
+    lastFiredAt: at,
+  };
+}
+
+/** Whether that ledger is past a cap, so the fire it describes must not happen. */
+export function unattendedFireLedgerOverCap(ledger: ChatScheduledWorkUnattendedLedger): boolean {
+  return ledger.fires > MAX_UNATTENDED_SCHEDULED_FIRES
+    || ledger.rapidFires > MAX_RAPID_UNATTENDED_SCHEDULED_FIRES;
+}
+
 export type ChatScheduledWorkStatus =
   | "scheduled"
   | "paused"
@@ -83,6 +141,13 @@ export type ChatScheduledWorkRecord = {
    * resuming at a cap, so a chat that crashes ADE cannot loop (T3 #18461).
    */
   restartResumeStreak?: number;
+  /**
+   * Why the scheduler paused this row on its own, rather than a person: the
+   * quota hook said a fire would spend quota the user needs, or the chat hit
+   * the cap on runs with nobody answering. A person replying to the chat
+   * (`noteHumanActivity`) lifts these pauses; a person's own pause never is.
+   */
+  autoPauseReason?: ChatScheduledWorkAutoPauseReason;
   /**
    * A shell command run in the project folder before each fire of a cron.
    * The fire goes ahead only when its output differs from the last run's, or
@@ -174,6 +239,8 @@ export type ChatScheduledWorkState = {
   version: 1;
   schedules: ChatScheduledWorkRecord[];
   pausedSessionIds: string[];
+  /** Per-chat unattended-run ledger; omitted when empty. */
+  unattended?: Record<string, ChatScheduledWorkUnattendedLedger>;
 };
 
 export type ChatScheduledWorkUpsert = Omit<
@@ -203,6 +270,14 @@ export type ChatScheduledWorkSchedulerOptions = {
    * it the same way and is what Run now answers instead of "busy".
    */
   shouldDefer?(schedule: ChatScheduledWorkRecord): boolean | { reason: string };
+  /**
+   * Asked right before an unattended (timer or native) fire, never for Run
+   * now. `pause: true` holds the fire instead of spending quota: a one-shot is
+   * paused until a person replies or resumes it, a cron skips this occurrence.
+   * Either way the row carries `reason` as its outcome summary. A throw counts
+   * as no answer.
+   */
+  shouldPauseForQuota?(schedule: ChatScheduledWorkRecord): { pause: boolean; reason: string } | null;
   /**
    * Claims one occurrence (`id` + `fireAt`) across processes. Every brain that
    * opens the project loads the same rows and arms its own timer, and
@@ -287,6 +362,16 @@ export type ChatScheduledWorkScheduler = {
     skip?: (schedule: ChatScheduledWorkRecord) => boolean,
   ): number | null;
   claimNativeFire(sessionId: string, turnId: string, scheduleId?: string): ChatScheduledWorkRecord | null;
+  /**
+   * A person wrote in this chat. Clears its unattended-run ledger (scheduled
+   * fires and auto-resumes alike) and lifts the pauses the scheduler applied
+   * on its own (`autoPauseReason`). ADE-armed rows keep their own lifecycle.
+   */
+  noteHumanActivity(sessionId: string): Promise<void>;
+  /** Auto-resumes armed since the person last spoke, or null before the durable state loaded. */
+  unattendedAutoResumes(sessionId: string): number | null;
+  /** Stores the coordinator's count. Ignored before the durable state loaded. */
+  setUnattendedAutoResumes(sessionId: string, count: number): void;
   recordTurnStarted(scheduleId: string, turnId: string): Promise<void>;
   recordTurnFinished(turnId: string, outcomeSummary?: string): Promise<void>;
 };
@@ -383,6 +468,9 @@ function normalizeSchedule(value: unknown): ChatScheduledWorkRecord | null {
       && record.restartResumeStreak >= 0
       ? { restartResumeStreak: record.restartResumeStreak }
       : {}),
+    ...(record.autoPauseReason === "quota" || record.autoPauseReason === "unattended_cap"
+      ? { autoPauseReason: record.autoPauseReason }
+      : {}),
     ...(typeof record.check === "string" && record.check.trim() ? { check: record.check } : {}),
     ...(typeof record.checkHash === "string" && record.checkHash ? { checkHash: record.checkHash } : {}),
     ...(record.checkFailing === true ? { checkFailing: true } : {}),
@@ -401,10 +489,26 @@ function normalizeState(value: unknown): ChatScheduledWorkState {
   const pausedSessionIds = Array.isArray(record?.pausedSessionIds)
     ? record.pausedSessionIds.filter((item): item is string => typeof item === "string" && item.length > 0)
     : [];
+  const unattended: Record<string, ChatScheduledWorkUnattendedLedger> = {};
+  const rawUnattended = asRecord(record?.unattended);
+  const count = (value: unknown): number =>
+    typeof value === "number" && Number.isInteger(value) && value > 0 ? value : 0;
+  for (const [sessionId, raw] of Object.entries(rawUnattended ?? {})) {
+    const entry = asRecord(raw);
+    if (!sessionId || !entry) continue;
+    const ledger: ChatScheduledWorkUnattendedLedger = {
+      fires: count(entry.fires),
+      rapidFires: count(entry.rapidFires),
+      lastFiredAt: readTimestamp(entry.lastFiredAt) ?? null,
+      autoResumes: count(entry.autoResumes),
+    };
+    if (ledger.fires > 0 || ledger.autoResumes > 0) unattended[sessionId] = ledger;
+  }
   return {
     version: 1,
     schedules,
     pausedSessionIds: [...new Set(pausedSessionIds)],
+    ...(Object.keys(unattended).length > 0 ? { unattended } : {}),
   };
 }
 
@@ -427,6 +531,7 @@ export function createChatScheduledWorkScheduler(
   const timers = options.timers ?? defaultTimers;
   const schedules = new Map<string, ChatScheduledWorkRecord>();
   const pausedSessionIds = new Set<string>();
+  const unattendedLedgers = new Map<string, ChatScheduledWorkUnattendedLedger>();
   const timerHandles = new Map<string, unknown>();
   // A chat taking a scheduled wake, by when it started. Once the send returns,
   // shouldDefer sees the accepted turn, so the hold ends with the delivery; one
@@ -453,6 +558,13 @@ export function createChatScheduledWorkScheduler(
       .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id))
       .map(cloneSchedule),
     pausedSessionIds: [...pausedSessionIds].sort(),
+    ...(unattendedLedgers.size > 0
+      ? {
+        unattended: Object.fromEntries([...unattendedLedgers.entries()]
+          .sort(([left], [right]) => left.localeCompare(right))
+          .map(([sessionId, ledger]) => [sessionId, { ...ledger }])),
+      }
+      : {}),
   });
 
   const persist = async (): Promise<void> => {
@@ -556,6 +668,87 @@ export function createChatScheduledWorkScheduler(
     arm(current);
   };
 
+  /** ADE's own rows (auto-resume, update resume) have their own caps. */
+  const countsTowardUnattendedCap = (schedule: ChatScheduledWorkRecord): boolean => schedule.source == null;
+
+  const setLedger = (sessionId: string, ledger: ChatScheduledWorkUnattendedLedger | undefined): void => {
+    if (!ledger || (ledger.fires <= 0 && ledger.autoResumes <= 0)) unattendedLedgers.delete(sessionId);
+    else unattendedLedgers.set(sessionId, ledger);
+  };
+
+  /** Records one unattended fire; returns the ledger it replaced, for an undo. */
+  const recordUnattendedFire = (
+    schedule: ChatScheduledWorkRecord,
+    at: number,
+  ): { counted: boolean; previous: ChatScheduledWorkUnattendedLedger | undefined } => {
+    const previous = unattendedLedgers.get(schedule.sessionId);
+    if (!countsTowardUnattendedCap(schedule)) return { counted: false, previous };
+    setLedger(schedule.sessionId, nextUnattendedFireLedger(previous, at));
+    return { counted: true, previous };
+  };
+
+  const undoUnattendedFire = (
+    schedule: ChatScheduledWorkRecord,
+    recorded: { counted: boolean; previous: ChatScheduledWorkUnattendedLedger | undefined } | null,
+  ): void => {
+    if (!recorded?.counted) return;
+    const current = unattendedLedgers.get(schedule.sessionId);
+    // A person may have cleared the ledger meanwhile; that outranks the undo.
+    if (!current) return;
+    setLedger(schedule.sessionId, recorded.previous ? { ...recorded.previous, autoResumes: current.autoResumes } : {
+      ...EMPTY_UNATTENDED_LEDGER,
+      autoResumes: current.autoResumes,
+    });
+  };
+
+  /**
+   * Holds a fire the scheduler decided on its own. A one-shot pauses until a
+   * person answers; a cron skips this occurrence and keeps its cadence for a
+   * quota hold, but pauses at the unattended cap.
+   */
+  const holdUnattendedFire = async (
+    schedule: ChatScheduledWorkRecord,
+    reason: ChatScheduledWorkAutoPauseReason,
+    outcomeSummary: string,
+  ): Promise<void> => {
+    clearTimer(schedule.id);
+    schedule.outcomeSummary = outcomeSummary;
+    if (reason === "quota" && schedule.kind === "cron") {
+      schedule.fireAt = nextCronOccurrence(schedule, now());
+      await persist();
+      await emitTransition(schedule, schedule.status);
+      if (schedules.get(schedule.id) === schedule) arm(schedule);
+      return;
+    }
+    schedule.pausedFlag = true;
+    schedule.autoPauseReason = reason;
+    schedule.status = "paused";
+    await persist();
+    await emitTransition(schedule, "paused");
+  };
+
+  /** True when the fire was held (and the row already settled for it). */
+  const holdForQuotaOrCap = async (schedule: ChatScheduledWorkRecord): Promise<boolean> => {
+    let quota: { pause: boolean; reason: string } | null = null;
+    try {
+      quota = options.shouldPauseForQuota?.(cloneSchedule(schedule)) ?? null;
+    } catch {
+      quota = null;
+    }
+    if (quota?.pause) {
+      await holdUnattendedFire(schedule, "quota", quota.reason.trim() || "Paused to protect provider quota");
+      return true;
+    }
+    if (
+      countsTowardUnattendedCap(schedule)
+      && unattendedFireLedgerOverCap(nextUnattendedFireLedger(unattendedLedgers.get(schedule.sessionId), now()))
+    ) {
+      await holdUnattendedFire(schedule, "unattended_cap", UNATTENDED_CAP_OUTCOME_SUMMARY);
+      return true;
+    }
+    return false;
+  };
+
   const processDue = async (scheduleId: string, overdueWhenArmed: boolean): Promise<void> => {
     if (disposed || inFlight.has(scheduleId)) return;
     const schedule = schedules.get(scheduleId);
@@ -599,6 +792,11 @@ export function createChatScheduledWorkScheduler(
       armBusyDeferRetry(schedule);
       return;
     }
+
+    // Quota and the unattended cap are asked before the check: holding the
+    // fire costs nothing, and it must never fall into the 20 s busy retry.
+    if (await holdForQuotaOrCap(schedule)) return;
+    if (disposed || schedules.get(scheduleId) !== schedule || schedule.status !== "scheduled") return;
 
     // The check runs before the claim: a brain that dies mid-check (up to a
     // minute) then leaves no claim behind for the others to wait on. Brains
@@ -703,6 +901,7 @@ export function createChatScheduledWorkScheduler(
       schedule.status = "fired";
       schedule.lastFiredAt = currentTime;
       schedule.lateFlag = late;
+      const unattendedRecord = recordUnattendedFire(schedule, currentTime);
       // A replacement copied this attempt's fields; when nothing reached the
       // chat, the check's news and the last-fired time go back on it too.
       const undoUndeliveredOn = (replacement: ChatScheduledWorkRecord): void => {
@@ -724,6 +923,7 @@ export function createChatScheduledWorkScheduler(
         else schedule.lastFiredAt = previousLastFiredAt;
         schedule.lateFlag = previousLateFlag;
         setCheckState(schedule, previousCheck);
+        undoUnattendedFire(schedule, unattendedRecord);
         inFlight.delete(scheduleId);
         options.releaseFire?.(cloneSchedule(schedule));
         armBusyDeferRetry(schedule);
@@ -739,6 +939,7 @@ export function createChatScheduledWorkScheduler(
       const afterPersist = schedules.get(scheduleId);
       if (afterPersist !== schedule) {
         // Replaced: nothing went out, so the occurrence goes back and the new row runs on its own terms.
+        undoUnattendedFire(schedule, unattendedRecord);
         inFlight.delete(scheduleId);
         options.releaseFire?.(cloneSchedule(schedule));
         if (afterPersist) {
@@ -748,6 +949,7 @@ export function createChatScheduledWorkScheduler(
         return;
       }
       if (afterPersist.status !== "fired") {
+        undoUnattendedFire(schedule, unattendedRecord);
         inFlight.delete(scheduleId);
         return;
       }
@@ -775,6 +977,7 @@ export function createChatScheduledWorkScheduler(
       // claim. A delivered one-shot settles below as usual, so it never sends twice.
       if (current !== schedule && (retry || current.kind === "cron")) {
         if (retry) {
+          undoUnattendedFire(schedule, unattendedRecord);
           options.releaseFire?.(cloneSchedule(schedule));
           if (current.status === "fired") undoUndeliveredOn(current);
         }
@@ -782,6 +985,7 @@ export function createChatScheduledWorkScheduler(
         return;
       }
       if (retry) {
+        undoUnattendedFire(schedule, unattendedRecord);
         options.releaseFire?.(cloneSchedule(current));
         current.status = isEffectivelyPaused(current) ? "paused" : "scheduled";
         if (previousLastFiredAt == null) delete current.lastFiredAt;
@@ -1029,6 +1233,15 @@ export function createChatScheduledWorkScheduler(
         schedules.set(schedule.id, schedule);
       }
       for (const sessionId of state.pausedSessionIds) pausedSessionIds.add(sessionId);
+      unattendedLedgers.clear();
+      for (const [sessionId, ledger] of Object.entries(state.unattended ?? {})) {
+        // A ledger for a chat that is over is pure retention.
+        if (options.sessionState(sessionId) !== "active") {
+          migrated = true;
+          continue;
+        }
+        unattendedLedgers.set(sessionId, ledger);
+      }
       migrated = pruneTerminalHistory() || migrated;
       started = true;
       for (const schedule of schedules.values()) await reconcileSchedule(schedule);
@@ -1073,6 +1286,8 @@ export function createChatScheduledWorkScheduler(
         pausedFlag: input.pausedFlag ?? existing?.pausedFlag ?? false,
         lateFlag: input.lateFlag ?? existing?.lateFlag ?? false,
       };
+      // Re-registered unpaused: the scheduler's own pause no longer describes it.
+      if (!schedule.pausedFlag) delete schedule.autoPauseReason;
       if (schedule.kind === "cron" && schedule.fireAt == null && schedule.cron) {
         schedule.fireAt = nextChatScheduledCronFireAt(schedule.cron, now(), schedule.timeZone) ?? undefined;
       }
@@ -1140,6 +1355,13 @@ export function createChatScheduledWorkScheduler(
       if (!schedule || isTerminal(schedule)) return schedule ? cloneSchedule(schedule) : null;
       const previousStatus = schedule.status;
       schedule.pausedFlag = paused;
+      // A person decided: their pause is not one a reply lifts, and their
+      // resume starts the chat's unattended streak over.
+      delete schedule.autoPauseReason;
+      if (!paused) {
+        const ledger = unattendedLedgers.get(schedule.sessionId);
+        if (ledger) setLedger(schedule.sessionId, { ...EMPTY_UNATTENDED_LEDGER, autoResumes: ledger.autoResumes });
+      }
       if (schedule.status === "scheduled" || schedule.status === "paused") {
         schedule.status = isEffectivelyPaused(schedule) ? "paused" : "scheduled";
       }
@@ -1191,6 +1413,9 @@ export function createChatScheduledWorkScheduler(
       };
       schedule.status = "fired";
       schedule.lastFiredAt = now();
+      // A person pressed Run now: the chat's unattended streak starts over.
+      const ledgerBeforeRun = unattendedLedgers.get(schedule.sessionId);
+      if (ledgerBeforeRun) setLedger(schedule.sessionId, { ...EMPTY_UNATTENDED_LEDGER, autoResumes: ledgerBeforeRun.autoResumes });
       // Outside the delivery's try: a failed save delivered nothing, so the row
       // goes back exactly as it was and the claim is released.
       try {
@@ -1333,6 +1558,11 @@ export function createChatScheduledWorkScheduler(
       schedule.lastFiredAt = currentTime;
       schedule.lateFlag = currentTime - (schedule.fireAt ?? currentTime) > TIMER_LATE_TOLERANCE_MS;
       schedule.activeTurnId = turnId;
+      // The provider already started this turn, so it counts; a cron past the
+      // cap stops here instead of taking its next occurrence.
+      recordUnattendedFire(schedule, currentTime);
+      const capReached = countsTowardUnattendedCap(schedule)
+        && unattendedFireLedgerOverCap(nextUnattendedFireLedger(unattendedLedgers.get(sessionId), currentTime));
       const claimed = cloneSchedule(schedule);
       void (async () => {
         try {
@@ -1343,6 +1573,11 @@ export function createChatScheduledWorkScheduler(
             // may already own activeTurnId, and its outcome summary must land.
             if (schedule.activeTurnId === turnId) delete schedule.activeTurnId;
             schedule.fireAt = nextCronOccurrence(schedule, currentTime);
+            if (capReached) {
+              schedule.pausedFlag = true;
+              schedule.autoPauseReason = "unattended_cap";
+              schedule.outcomeSummary = UNATTENDED_CAP_OUTCOME_SUMMARY;
+            }
             schedule.status = isEffectivelyPaused(schedule) ? "paused" : "scheduled";
             await persist();
             await emitTransition(schedule, schedule.status);
@@ -1354,6 +1589,47 @@ export function createChatScheduledWorkScheduler(
         }
       })().catch(() => undefined);
       return claimed;
+    },
+
+    async noteHumanActivity(sessionId): Promise<void> {
+      await start();
+      const hadLedger = unattendedLedgers.delete(sessionId);
+      const lifted: ChatScheduledWorkRecord[] = [];
+      for (const schedule of schedules.values()) {
+        if (schedule.sessionId !== sessionId || !schedule.autoPauseReason || isTerminal(schedule)) continue;
+        if (!countsTowardUnattendedCap(schedule)) continue;
+        delete schedule.autoPauseReason;
+        schedule.pausedFlag = false;
+        // A held cron picks up at its next occurrence, not with a catch-up
+        // fire stacked on the person's own turn.
+        if (schedule.kind === "cron" && (schedule.fireAt == null || schedule.fireAt <= now())) {
+          schedule.fireAt = nextCronOccurrence(schedule, now());
+        }
+        if (schedule.status === "scheduled" || schedule.status === "paused") {
+          schedule.status = isEffectivelyPaused(schedule) ? "paused" : "scheduled";
+        }
+        lifted.push(schedule);
+      }
+      if (!hadLedger && lifted.length === 0) return;
+      await persist();
+      for (const schedule of lifted) {
+        await emitTransition(schedule, schedule.status);
+        arm(schedule);
+      }
+    },
+
+    unattendedAutoResumes(sessionId): number | null {
+      if (!started) return null;
+      return unattendedLedgers.get(sessionId)?.autoResumes ?? 0;
+    },
+
+    setUnattendedAutoResumes(sessionId, count): void {
+      if (!started || disposed) return;
+      const next = Number.isInteger(count) && count > 0 ? count : 0;
+      const current = unattendedLedgers.get(sessionId);
+      if ((current?.autoResumes ?? 0) === next) return;
+      setLedger(sessionId, { ...(current ?? EMPTY_UNATTENDED_LEDGER), autoResumes: next });
+      void persist().catch(() => undefined);
     },
 
     async recordTurnStarted(scheduleId, turnId): Promise<void> {

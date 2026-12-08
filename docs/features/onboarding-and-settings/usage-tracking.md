@@ -416,7 +416,12 @@ does.
   percent a window moved, over 14 days. API-key, local and `routedAway` turns do
   not count. Other clients on the login also move the percent, so it is a lower
   bound.
-- Read with `daex usage turns --days 14 --text` (`usage.getTurnUsageSummary`).
+- Read with `daex usage turns --days 14 --text` (`usage.getTurnUsageSummary`),
+  or per-session burn attribution with
+  `daex usage turns --group-by session --provider codex --days 7 --limit 10 --text`
+  (accepts `--provider`, `--account`, and `--limit`; the same top-usage
+  attribution renders inside the top-bar Usage provider tray and Settings ›
+  Usage).
 
 ## Spend cap
 

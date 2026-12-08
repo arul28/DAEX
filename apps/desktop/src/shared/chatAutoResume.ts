@@ -222,6 +222,140 @@ export const AUTO_RESUME_PAUSED_NOTICE_MESSAGE = "Paused after 2 tries";
 export const AUTO_RESUME_PAUSED_NOTICE_DETAIL =
   "The limit did not lift at the published reset. Turn auto-resume back on to try at the next reset.";
 
+/**
+ * Unattended auto-resumes allowed since the person last wrote in the chat. A
+ * resumed turn that finishes cleanly does NOT start the count over: a long
+ * chat would otherwise drain one five-hour window after another all night.
+ * Only a person (a message, Resume, Turn on) clears it.
+ */
+export const AUTO_RESUME_MAX_UNATTENDED_RESUMES = 2;
+export const AUTO_RESUME_UNATTENDED_PAUSED_NOTICE_MESSAGE = "Auto-resume paused";
+export const AUTO_RESUME_UNATTENDED_PAUSED_NOTICE_DETAIL =
+  `${BRAND.NAME} already resumed this chat ${AUTO_RESUME_MAX_UNATTENDED_RESUMES} times without you. Click Resume to continue.`;
+
+/**
+ * Unattended auto-resume stops when a long (weekly/monthly) window has this
+ * much or less left: the five-hour reset would hand the chat room the user
+ * still needs for the rest of the week.
+ */
+export const WEEKLY_QUOTA_AUTO_RESUME_FLOOR_PERCENT = 15;
+
+/** A reset further out than this is not a five-hour window. */
+export const AUTO_RESUME_LONG_WINDOW_RESET_MS = 6 * 60 * 60_000;
+
+export type WeeklyQuotaAutoResumeGuard = {
+  block: boolean;
+  /** Percent left in the tightest long window, when one was read. */
+  remainingPercent?: number | null;
+  /** "weekly" / "monthly" — the window that decided it. */
+  windowLabel?: string | null;
+  reason?: string;
+};
+
+type WeeklyQuotaWindowLike = {
+  provider: string;
+  windowType: string;
+  accountId?: string | null;
+  percentUsed: number;
+  resetsAt?: string | null;
+  unlimited?: boolean;
+};
+
+const LONG_USAGE_WINDOW_TYPES = new Set(["weekly", "monthly", "weekly_oauth_apps", "weekly_cowork"]);
+
+function longWindowLabel(windowType: string): string {
+  return windowType === "monthly" ? "monthly" : "weekly";
+}
+
+/**
+ * The weekly-quota brake for unattended work, any provider. Reads the tightest
+ * weekly/monthly window of the account (`accountKey.accountId`; a window with
+ * no account id is the provider's only account) and blocks at or below
+ * `floorPercent` left. A window whose reset already passed is stale and
+ * ignored. No reading is no answer (`null`), never a block.
+ */
+/**
+ * Tightest active weekly or monthly quota window for a provider/account, as
+ * `{ usedPercent, resetsAt }`, or null when no active bounded long window is
+ * known. Shared by auto-resume, scheduled-work, and automation quota brakes.
+ */
+export function readProviderLongWindowQuota(
+  snapshot: { windows: ReadonlyArray<WeeklyQuotaWindowLike> } | null | undefined,
+  accountKey: { provider: string; accountId?: string | null },
+  options: { nowMs?: number } = {},
+): { usedPercent: number; resetsAt: string | null; windowType: string } | null {
+  if (!snapshot) return null;
+  const nowMs = options.nowMs ?? Date.now();
+  let tightest: WeeklyQuotaWindowLike | null = null;
+  for (const window of snapshot.windows) {
+    if (window.provider !== accountKey.provider || !LONG_USAGE_WINDOW_TYPES.has(window.windowType)) continue;
+    if (window.unlimited || !Number.isFinite(window.percentUsed)) continue;
+    if (accountKey.accountId && window.accountId && window.accountId !== accountKey.accountId) continue;
+    const resetMs = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
+    if (Number.isFinite(resetMs) && resetMs <= nowMs) continue;
+    if (!tightest || window.percentUsed > tightest.percentUsed) tightest = window;
+  }
+  if (!tightest) return null;
+  return {
+    usedPercent: tightest.percentUsed,
+    resetsAt: tightest.resetsAt ?? null,
+    windowType: tightest.windowType,
+  };
+}
+
+export function evaluateWeeklyQuotaAutoResumeGuard(
+  snapshot: { windows: ReadonlyArray<WeeklyQuotaWindowLike> } | null | undefined,
+  accountKey: { provider: string; accountId?: string | null },
+  options: { nowMs?: number; floorPercent?: number } = {},
+): WeeklyQuotaAutoResumeGuard | null {
+  const tightest = readProviderLongWindowQuota(snapshot, accountKey, options);
+  if (!tightest) return null;
+  const floor = options.floorPercent ?? WEEKLY_QUOTA_AUTO_RESUME_FLOOR_PERCENT;
+  const remainingPercent = Math.max(0, Math.min(100, Math.round(100 - tightest.usedPercent)));
+  const windowLabel = longWindowLabel(tightest.windowType);
+  const block = remainingPercent <= floor;
+  return {
+    block,
+    remainingPercent,
+    windowLabel,
+    ...(block ? { reason: `${windowLabel} quota at ${remainingPercent}% left` } : {}),
+  };
+}
+
+/**
+ * Whether the limit that stopped the turn is itself a long window: its reset
+ * is more than `AUTO_RESUME_LONG_WINDOW_RESET_MS` away, or the provider text
+ * names a weekly/monthly limit. Resuming into it unattended is never right.
+ */
+export function usageLimitIsLongWindow(args: {
+  resetAtMs: number | null | undefined;
+  nowMs: number;
+  text?: string | null;
+  /** Structured limit kind when the provider reported one (`session` vs `weekly`). */
+  limitKind?: "session" | "weekly" | "billing" | null;
+}): boolean {
+  if (args.limitKind === "weekly") return true;
+  if (args.limitKind === "session") return false;
+  const text = args.text ?? "";
+  if (/\b(weekly|monthly)\b/i.test(text)) return true;
+  // Clock-only five-hour messages ("5-hour limit · resets 3pm") can roll
+  // forward up to 24h on clock skew; trust the explicit five-hour label over a
+  // rolled clock (the live weekly-quota floor still guards the weekly cap).
+  if (/\b5[- ]?h(?:our)?\b/i.test(text)) return false;
+  return typeof args.resetAtMs === "number"
+    && Number.isFinite(args.resetAtMs)
+    && args.resetAtMs - args.nowMs > AUTO_RESUME_LONG_WINDOW_RESET_MS;
+}
+
+export const AUTO_RESUME_QUOTA_PAUSED_NOTICE_MESSAGE = "Auto-resume paused to protect quota";
+
+/** The one "paused for quota" sentence, from what the guard read. */
+export function autoResumeQuotaPausedNoticeDetail(guard: WeeklyQuotaAutoResumeGuard | null): string {
+  const label = guard?.windowLabel?.trim() || "weekly";
+  const left = typeof guard?.remainingPercent === "number" ? ` (${guard.remainingPercent}% left)` : "";
+  return `Auto-resume paused to protect remaining ${label} quota${left}. Click Resume to continue manually.`;
+}
+
 export { resolveUsageLimitResumeState } from "./usageLimitResumeState";
 
 /**

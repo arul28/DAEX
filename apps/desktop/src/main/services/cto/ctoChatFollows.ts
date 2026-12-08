@@ -32,10 +32,19 @@ import { suffixedKv } from "./ctoStallJudgeHost";
  *   its cards (the stall judge). For such a chat a follow leaves out turn
  *   ends, questions and their answers; its notices, proof, usage limits,
  *   deletion and PR changes still come.
- * - Calm: events wait 5 s and go to the CTO as one wake with a short list.
- *   While the CTO is mid-turn or waits on the person they keep waiting, and
- *   go after its turn ends or its card is answered (the hub's events for the
- *   CTO's own thread), like the stall judge holds a nudge while the CTO is busy.
+ * - Calm: events wait and go to the CTO as one wake with a short list. The
+ *   wait grows with how often follows woke this CTO in the last hour (15 s,
+ *   then 1, 5 and 10 minutes), wakes are spaced at least that far apart, and
+ *   at most `CTO_FOLLOW_WAKES_PER_HOUR` go per hour: past that, events wait
+ *   for the hour to clear. Every wake is a full CTO turn, so a busy project
+ *   must not turn into a turn every few seconds. While the CTO is mid-turn or
+ *   waits on the person they keep waiting, and go after its turn ends or its
+ *   card is answered (the hub's events for the CTO's own thread), like the
+ *   stall judge holds a nudge while the CTO is busy. A weekly-quota hold
+ *   (`shouldSuppressForQuota`) keeps them waiting too.
+ * - A project-wide follow leaves out the CTO's own children: their reports
+ *   and the stall judge already tell it about them. Follow the child's chat
+ *   itself to hear more.
  * - Quiet turns (no reply on purpose, or a scheduled or DAEX-started turn with
  *   no reply) are left out unless the follow asks for them.
  * - Stored in the project's kv (`cto:follows:v1`, at most 50; a new follow
@@ -46,8 +55,22 @@ import { suffixedKv } from "./ctoStallJudgeHost";
 
 const FOLLOWS_STATE_KEY = "cto:follows:v1";
 export const CTO_FOLLOWS_CAP = 50;
-/** Events wait this long, so a burst from one chat is one wake. */
-const BATCH_WAIT_MS = 5_000;
+/** Most follow wakes one CTO gets in a rolling hour. */
+export const CTO_FOLLOW_WAKES_PER_HOUR = 12;
+const HOUR_MS = 60 * 60_000;
+/**
+ * How long events wait (and the least time between two wakes), by how many
+ * follow wakes this CTO had in the last hour: a burst from one chat is one
+ * wake, and a busy project wakes the CTO less and less often.
+ */
+export function ctoFollowBatchWaitMs(wakesInLastHour: number): number {
+  if (wakesInLastHour < 3) return 15_000;
+  if (wakesInLastHour < 6) return 60_000;
+  if (wakesInLastHour < 9) return 5 * 60_000;
+  return 10 * 60_000;
+}
+/** While the weekly-quota hold is on, check again this often. */
+const QUOTA_RECHECK_MS = 10 * 60_000;
 /** After the CTO's own turn ends, a held batch goes this soon. */
 const AFTER_CTO_TURN_MS = 2_000;
 /** Events held per CTO while it is busy; older ones beyond this are counted, not kept. */
@@ -124,6 +147,11 @@ export type CtoChatFollowsDeps = {
   /** Another live brain runs this CTO: that brain tells it. */
   ownedByAnotherBrain: (sessionId: string) => boolean;
   wakeCto: (ctoSessionId: string, text: string) => Promise<void>;
+  /**
+   * True while this CTO's provider is too close to its weekly limit for
+   * unattended wakes: follow events wait (bounded) instead of waking it.
+   */
+  shouldSuppressForQuota?: (ctoSessionId: string) => boolean;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -197,9 +225,37 @@ export function createCtoChatFollows(deps: CtoChatFollowsDeps): CtoChatFollows {
 
   const hubProjectId = deps.hubProjectId;
   /** `unsure`: queued events whose lane a lane follow needs is known only after the identity read. */
-  type Queue = { entries: McpHubEntry[]; unsure: Set<McpHubEntry>; dropped: number; timer: unknown; flushing: boolean };
+  type Queue = {
+    entries: McpHubEntry[];
+    unsure: Set<McpHubEntry>;
+    dropped: number;
+    timer: unknown;
+    flushing: boolean;
+    /** Why the batch is being held past its wait, so the hold is logged once. */
+    held?: "quota" | "capped" | null;
+  };
   const queues = new Map<string, Queue>();
+  /** When follows woke each CTO, newest last, kept for an hour. */
+  const wakeTimes = new Map<string, number[]>();
   let disposed = false;
+
+  const recentWakes = (ctoSessionId: string): number[] => {
+    const at = now();
+    const recent = (wakeTimes.get(ctoSessionId) ?? []).filter((time) => at - time < HOUR_MS);
+    if (recent.length) wakeTimes.set(ctoSessionId, recent);
+    else wakeTimes.delete(ctoSessionId);
+    return recent;
+  };
+  const batchWait = (ctoSessionId: string): number => ctoFollowBatchWaitMs(recentWakes(ctoSessionId).length);
+
+  /** Hold the batch and look again in `ms`; logged when the hold begins. */
+  const hold = (ctoSessionId: string, queue: Queue, reason: "quota" | "capped", ms: number): void => {
+    if (queue.held !== reason) {
+      queue.held = reason;
+      deps.logger.info("cto.follows.held", { ctoSessionId, reason, events: queue.entries.length, retryInMs: ms });
+    }
+    arm(ctoSessionId, ms);
+  };
 
   const arm = (ctoSessionId: string, ms: number): void => {
     const queue = queues.get(ctoSessionId);
@@ -220,8 +276,12 @@ export function createCtoChatFollows(deps: CtoChatFollowsDeps): CtoChatFollows {
     if (follow.sessionId) return entry.sessionId === follow.sessionId;
     const laneId = entry.sessionId ? identity?.laneId ?? null : (typeof entry.data.laneId === "string" ? entry.data.laneId : null);
     if (follow.laneId && laneId !== follow.laneId) return false;
-    // A lane or the project: chats another chat started report to that chat, except this CTO's own.
-    return !parentId || parentId === follow.ctoSessionId;
+    // A lane: chats another chat started report to that chat, except this CTO's own.
+    if (follow.laneId) return !parentId || parentId === follow.ctoSessionId;
+    // The project: only chats nobody started. Another chat's children report
+    // to it, and this CTO's own report to it already (child reports, the stall
+    // judge), so a project-wide follow would wake it twice for every child.
+    return !parentId;
   };
 
   const lineFor = async (entry: McpHubEntry, identity: McpChatIdentity | null, includeQuiet: boolean): Promise<string | null> => {
@@ -259,6 +319,23 @@ export function createCtoChatFollows(deps: CtoChatFollowsDeps): CtoChatFollows {
       arm(ctoSessionId, QUIET_SETTLE_MS - (now() - youngest));
       return;
     }
+    if (deps.shouldSuppressForQuota?.(ctoSessionId)) {
+      hold(ctoSessionId, queue, "quota", QUOTA_RECHECK_MS);
+      return;
+    }
+    const wakes = recentWakes(ctoSessionId);
+    if (wakes.length >= CTO_FOLLOW_WAKES_PER_HOUR) {
+      // The oldest wake of the hour leaves the window first.
+      hold(ctoSessionId, queue, "capped", Math.max(1_000, wakes[0]! + HOUR_MS - now()));
+      return;
+    }
+    const lastWake = wakes[wakes.length - 1];
+    const spacing = ctoFollowBatchWaitMs(wakes.length);
+    if (lastWake != null && now() - lastWake < spacing) {
+      arm(ctoSessionId, spacing - (now() - lastWake));
+      return;
+    }
+    queue.held = null;
     const entries = queue.entries;
     const dropped = queue.dropped;
     queue.entries = [];
@@ -297,14 +374,20 @@ export function createCtoChatFollows(deps: CtoChatFollowsDeps): CtoChatFollows {
         "Pass on only what matters to the person; otherwise end with noReply.",
       ].join("\n");
       try {
+        // Counted before the wake lands: a wake that throws midway still cost a turn.
+        wakeTimes.set(ctoSessionId, [...recentWakes(ctoSessionId), now()]);
         await deps.wakeCto(ctoSessionId, text);
-        deps.logger.info("cto.follows.woke", { ctoSessionId, events: lines.length });
+        deps.logger.info("cto.follows.woke", {
+          ctoSessionId,
+          events: lines.length,
+          wakesInLastHour: recentWakes(ctoSessionId).length,
+        });
       } catch (error) {
         deps.logger.warn("cto.follows.wake_failed", { ctoSessionId, error: getErrorMessage(error) });
       }
     } finally {
       queue.flushing = false;
-      if (queue.entries.length) arm(ctoSessionId, BATCH_WAIT_MS);
+      if (queue.entries.length) arm(ctoSessionId, batchWait(ctoSessionId));
       else if (queue.timer == null) queues.delete(ctoSessionId);
     }
   };
@@ -353,7 +436,7 @@ export function createCtoChatFollows(deps: CtoChatFollowsDeps): CtoChatFollows {
         if (gone) queue.unsure.delete(gone);
         queue.dropped += 1;
       }
-      if (queue.timer == null && !queue.flushing) arm(ctoSessionId, BATCH_WAIT_MS);
+      if (queue.timer == null && !queue.flushing) arm(ctoSessionId, batchWait(ctoSessionId));
     }
   });
 
@@ -395,6 +478,7 @@ export function createCtoChatFollows(deps: CtoChatFollowsDeps): CtoChatFollows {
       unsubscribe();
       for (const queue of queues.values()) if (queue.timer != null) clearTimer(queue.timer);
       queues.clear();
+      wakeTimes.clear();
     },
   };
 }

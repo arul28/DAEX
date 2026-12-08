@@ -2,6 +2,7 @@ import { CTO_NEED_LINE_MAX, type CtoNeed } from "../../../shared/types/cto";
 import type { PrChecksStatus, PrReviewStatus, PrState } from "../../../shared/types/prs";
 import type { Logger } from "../logging/logger";
 import { getErrorMessage } from "../shared/utils";
+import { appendCtoActivity } from "./ctoSpawnGuard";
 
 /**
  * The CTO's stall judge: it notices a chat the CTO started that has stopped
@@ -26,6 +27,13 @@ import { getErrorMessage } from "../shared/utils";
  * stall; a new push or a new state is a new one. Keys survive a restart.
  * Nudges to one CTO are at least `NUDGE_GAP_MS` apart; stalls due inside the
  * gap ride the next nudge together.
+ *
+ * Nobody may be watching: each nudge the CTO gets with no message from the
+ * person in between doubles the gap, and after
+ * `MAX_CONSECUTIVE_UNATTENDED_NUDGES` the judge stops waking that CTO until the
+ * person writes to it (`noteHumanActivity`). The count survives a restart.
+ * Every nudge, and the pause, goes in the CTO's activity log
+ * (`ctoSpawnGuard.ts`).
  */
 
 /** A child blocked on a card (question or permission) this long is stuck. */
@@ -38,6 +46,12 @@ export const CTO_STALL_HUNG_MS = 20 * 60_000;
 export const CTO_STALL_MAX_AGE_MS = 24 * 60 * 60_000;
 /** The least time between two nudges to the same CTO. */
 export const CTO_STALL_NUDGE_GAP_MS = 5 * 60_000;
+/** Nudges in a row with no message from the person before the judge stops waking the CTO. */
+export const MAX_CONSECUTIVE_UNATTENDED_NUDGES = 5;
+/** The gap after `count` nudges in a row with no message from the person: 5, 10, 20, 40, 80 min. */
+export function ctoStallNudgeGapMs(count: number): number {
+  return CTO_STALL_NUDGE_GAP_MS * 2 ** Math.min(Math.max(0, count), 4);
+}
 /** The most stalls one nudge names; the rest ride the next one. */
 const NUDGE_MAX_STALLS = 5;
 /** The slow backstop read, for state that changes with no event (a PR's checks). */
@@ -53,6 +67,8 @@ const NUDGED_KEYS_STATE_KEY = "cto:stall-nudges:v1";
 const NEEDS_STATE_KEY = "cto:needs:v1";
 /** When each CTO was last nudged, so the gap holds across a restart. */
 const LAST_NUDGE_STATE_KEY = "cto:stall-last-nudge:v1";
+/** Nudges in a row per CTO with no message from the person, and when the judge paused. */
+const UNATTENDED_STATE_KEY = "cto:stall-unattended:v1";
 const NUDGED_KEYS_CAP = 400;
 const NEEDS_CAP = 50;
 const LAST_WORDS_MAX = 280;
@@ -394,6 +410,14 @@ export type CtoStallJudge = {
   }) => { set: boolean; line: string | null };
   /** The live needs of one CTO, oldest first. Reads only the children that have one. */
   listNeeds: (ctoSessionId: string) => Promise<CtoNeed[]>;
+  /**
+   * The person wrote to this CTO: the unattended nudge count starts again and
+   * a paused judge wakes it again. Never call it for a nudge, a child's
+   * report or a scheduled wake.
+   */
+  noteHumanActivity: (ctoSessionId: string) => void;
+  /** Nudges in a row this CTO got with no message from the person, and whether the judge paused. */
+  unattendedNudges: (ctoSessionId: string) => { count: number; paused: boolean };
 };
 
 export function createCtoStallJudge(deps: CtoStallJudgeDeps): CtoStallJudge {
@@ -478,6 +502,29 @@ export function createCtoStallJudge(deps: CtoStallJudgeDeps): CtoStallJudge {
       deps.logger?.warn("cto.stall_judge.save_failed", { error: getErrorMessage(error) });
     }
   };
+
+  type Unattended = { count: number; pausedAtMs?: number };
+  const unattended = new Map<string, Unattended>();
+  const storedUnattended = deps.db?.getJson(UNATTENDED_STATE_KEY);
+  if (storedUnattended && typeof storedUnattended === "object" && !Array.isArray(storedUnattended)) {
+    for (const [ctoSessionId, value] of Object.entries(storedUnattended as Record<string, unknown>)) {
+      const entry = value as Partial<Unattended> | null;
+      if (entry && typeof entry.count === "number" && Number.isFinite(entry.count)) {
+        unattended.set(ctoSessionId, {
+          count: entry.count,
+          ...(typeof entry.pausedAtMs === "number" ? { pausedAtMs: entry.pausedAtMs } : {}),
+        });
+      }
+    }
+  }
+  const saveUnattended = () => {
+    try {
+      deps.db?.setJson(UNATTENDED_STATE_KEY, Object.fromEntries(unattended));
+    } catch (error) {
+      deps.logger?.warn("cto.stall_judge.save_failed", { error: getErrorMessage(error) });
+    }
+  };
+
   let timer: unknown = null;
   let dueAt = 0;
   let running = false;
@@ -563,9 +610,28 @@ export function createCtoStallJudge(deps: CtoStallJudgeDeps): CtoStallJudge {
     // the gap is measured from the send, not from the start of the pass.
     if (disposed || !due.length) return nextCheckMs;
     const sendMs = now();
+    const run = unattended.get(ctoSessionId) ?? { count: 0 };
+    if (run.count >= MAX_CONSECUTIVE_UNATTENDED_NUDGES) {
+      // Nobody has answered the last nudges: stop waking the CTO until the
+      // person writes to it. The stalls stay untold, so it hears them then.
+      if (run.pausedAtMs === undefined) {
+        unattended.set(ctoSessionId, { ...run, pausedAtMs: sendMs });
+        saveUnattended();
+        deps.logger?.warn("cto.stall_judge.paused", { ctoSessionId, unattendedNudges: run.count, waiting: due.length });
+        appendCtoActivity(deps.db, null, {
+          atMs: sendMs,
+          ctoSessionId,
+          kind: "stall_nudges_paused",
+          detail: `Paused stall nudges after ${run.count} unattended wakes; ${due.length} stalled chat${due.length === 1 ? "" : "s"} wait for the person.`,
+          children: due.map((item) => ({ sessionId: item.childSessionId, kind: item.kind })),
+        }, deps.logger);
+      }
+      return null;
+    }
     if (deps.ctoBusy(ctoSessionId)) return sendMs + 30_000;
     const last = lastNudgeAt.get(ctoSessionId) ?? 0;
-    if (sendMs - last < CTO_STALL_NUDGE_GAP_MS) return last + CTO_STALL_NUDGE_GAP_MS;
+    const gapMs = ctoStallNudgeGapMs(run.count);
+    if (sendMs - last < gapMs) return last + gapMs;
 
     due.sort((left, right) => left.sinceMs - right.sinceMs);
     const told = due.slice(0, NUDGE_MAX_STALLS);
@@ -578,10 +644,21 @@ export function createCtoStallJudge(deps: CtoStallJudgeDeps): CtoStallJudge {
     noteNudged(ctoSessionId, sendMs);
     try {
       await deps.wakeCto(ctoSessionId, formatCtoStallNudge(told, sendMs));
+      const count = (unattended.get(ctoSessionId)?.count ?? 0) + 1;
+      unattended.set(ctoSessionId, { count });
+      saveUnattended();
       deps.logger?.info("cto.stall_judge.nudged", {
         ctoSessionId,
+        unattendedNudges: count,
         stalls: told.map((item) => ({ childSessionId: item.childSessionId, kind: item.kind })),
       });
+      appendCtoActivity(deps.db, null, {
+        atMs: sendMs,
+        ctoSessionId,
+        kind: "stall_nudge",
+        detail: `Stall nudge ${count} of ${MAX_CONSECUTIVE_UNATTENDED_NUDGES} without the person: ${told.map((item) => `"${item.title}" ${item.what}`).join("; ")}`,
+        children: told.map((item) => ({ sessionId: item.childSessionId, kind: item.kind })),
+      }, deps.logger);
     } catch (error) {
       for (const item of told) nudged.delete(item.stateKey);
       saveNudged();
@@ -589,9 +666,9 @@ export function createCtoStallJudge(deps: CtoStallJudgeDeps): CtoStallJudge {
         ctoSessionId,
         error: getErrorMessage(error),
       });
-      return sendMs + CTO_STALL_NUDGE_GAP_MS;
+      return sendMs + gapMs;
     }
-    return due.length > told.length ? sendMs + CTO_STALL_NUDGE_GAP_MS : nextCheckMs;
+    return due.length > told.length ? sendMs + ctoStallNudgeGapMs(run.count + 1) : nextCheckMs;
   };
 
   const checkNow = async (): Promise<void> => {
@@ -663,6 +740,18 @@ export function createCtoStallJudge(deps: CtoStallJudgeDeps): CtoStallJudge {
       schedule(OBSERVE_DEBOUNCE_MS);
     },
     checkNow,
+    noteHumanActivity: (ctoSessionId) => {
+      const run = unattended.get(ctoSessionId);
+      if (!run) return;
+      unattended.delete(ctoSessionId);
+      saveUnattended();
+      // A paused judge may have stalls waiting: look again soon.
+      if (run.pausedAtMs !== undefined) schedule(OBSERVE_DEBOUNCE_MS);
+    },
+    unattendedNudges: (ctoSessionId) => {
+      const run = unattended.get(ctoSessionId);
+      return { count: run?.count ?? 0, paused: run?.pausedAtMs !== undefined };
+    },
     setNeed: ({ ctoSessionId, childSessionId, line, pendingKey, childTitle, laneId, machineId, machineName }) => {
       const text = line == null ? "" : normalizeCtoNeedLine(line);
       const had = needs.some((need) => need.childSessionId === childSessionId);

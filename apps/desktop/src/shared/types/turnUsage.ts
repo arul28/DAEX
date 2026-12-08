@@ -31,6 +31,11 @@ export type AdeTurnUsageRecord = {
   surface: string | null;
   /** Set on a chat that another chat spawned (a delegated worker). */
   parentSessionId: string | null;
+  /**
+   * `"cto"` on a scout's own never-ending chat (`AgentChatSession.identityKey`).
+   * Written only when set, so a row without it is an ordinary chat or predates it.
+   */
+  identityKey?: string | null;
   provider: string;
   status: "completed" | "interrupted" | "failed";
   /** The model the session asked for (its model id, else its model token). */
@@ -133,6 +138,32 @@ export type AdeTurnUsageSummaryRow = {
   maxContextTokens: number | null;
   /** Turns where the served model differs from the requested model. */
   servedModelMismatches: number;
+  // The fields below are set only on `groupBy: "session"` rows.
+  sessionId?: string | null;
+  laneId?: string | null;
+  /** The chat's title from the calling project's database, else null (another project's chat, or a deleted one). */
+  sessionTitle?: string | null;
+  /** True when the chat belongs to the calling project, so the caller can open it. */
+  inProject?: boolean;
+  /** The chat's surface as the ledger recorded it: `"work"`, `"automation"`, or `"personal"`. */
+  surface?: string | null;
+  /** `"cto"` on a scout's own chat. */
+  identityKey?: string | null;
+  /** True when another chat spawned this one (a delegated worker). */
+  isSubagent?: boolean;
+  orchestrationParentSessionId?: string | null;
+  /**
+   * Turns whose context crossed the model's long-context price tier (272k for
+   * OpenAI models, 200k for Claude and Gemini), where input costs about twice
+   * as much. Zero for a model with no known tier.
+   */
+  longContextTurns?: number;
+  /** This row's part of the filtered set's tokens (input side + output), 0 to 1. */
+  shareOfTokens?: number;
+  /** This row's part of the filtered set's API-equivalent dollars, 0 to 1. */
+  shareOfUsd?: number;
+  /** ISO time of the row's newest turn. */
+  lastAt?: string | null;
 };
 
 /**
@@ -162,7 +193,7 @@ export type AdeQuotaBurnRate = {
 };
 
 /** How `usage.getTurnUsageSummary` groups ledger rows. The CLI, the service, and the action contract read this list. */
-export const ADE_TURN_USAGE_GROUP_BY = ["provider", "provider_model", "provider_account_model"] as const;
+export const ADE_TURN_USAGE_GROUP_BY = ["provider", "provider_model", "provider_account_model", "session"] as const;
 
 export type AdeTurnUsageGroupBy = (typeof ADE_TURN_USAGE_GROUP_BY)[number];
 
@@ -175,6 +206,8 @@ export const ADE_TURN_USAGE_MAX_DAYS = 90;
 export const ADE_TURN_USAGE_DEFAULT_DAYS = 7;
 /** The most newest rows one summary returns in `recent`. */
 export const ADE_TURN_USAGE_MAX_RECENT = 200;
+/** The most grouped rows one summary returns when the caller sets `limit`. */
+export const ADE_TURN_USAGE_MAX_LIMIT = 200;
 
 export function isAdeTurnUsageGroupBy(value: unknown): value is AdeTurnUsageGroupBy {
   return typeof value === "string" && (ADE_TURN_USAGE_GROUP_BY as readonly string[]).includes(value);
@@ -190,6 +223,29 @@ export type GetTurnUsageSummaryArgs = {
    * A project scope returns only its own project's rows; the totals stay machine-wide.
    */
   recent?: number;
+  /** Only this provider's turns (`"codex"`, `"claude"`, ...). Burn rates are filtered the same way. */
+  provider?: string;
+  /** Only this account's turns (`AdeTurnUsageRecord.accountKey`, the snapshot's `UsageAccount.id`). */
+  accountId?: string;
+  /**
+   * Exact window start in epoch ms (for example a weekly window's reset minus
+   * seven days). Overrides `days`; clamped to `ADE_TURN_USAGE_MAX_DAYS` back.
+   */
+  sinceMs?: number;
+  /** At most this many grouped rows, largest first (max `ADE_TURN_USAGE_MAX_LIMIT`). Shares stay computed over every row. */
+  limit?: number;
+};
+
+/** One computer's part of a provider's tokens over the summary's window, from the account's synced rollups. */
+export type AdeTurnUsageMachineShare = {
+  machineKey: string;
+  machineName: string;
+  isLocal: boolean;
+  totalTokens: number;
+  /** API-equivalent dollars the machine's transcripts add up to. */
+  apiEquivalentUsd: number;
+  /** 0 to 1 of the listed machines' tokens. */
+  shareOfTokens: number;
 };
 
 /** `usage.getTurnUsageSummary`: the router's view of what this machine's turns cost. */
@@ -203,4 +259,12 @@ export type AdeTurnUsageLedgerSummary = {
   rows: AdeTurnUsageSummaryRow[];
   burnRates: AdeQuotaBurnRate[];
   recent?: AdeTurnUsageRecord[];
+  /**
+   * Every computer on the account and its part of the tokens (of `provider`
+   * when the caller filters by one), largest first. From transcript rollups,
+   * so it covers turns outside DAEX too. Absent when the host cannot read them.
+   */
+  machines?: AdeTurnUsageMachineShare[];
+  /** Rows the `limit` left out. */
+  omittedRows?: number;
 };

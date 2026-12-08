@@ -1718,3 +1718,103 @@ describe("a cron's check", () => {
     scheduler.dispose();
   });
 });
+
+/**
+ * Unattended scheduled work can burn a week's quota overnight. These pin the
+ * two brakes at the durable seam: a forgotten rapid loop stops at the cap (and
+ * stays stopped across a restart) until a person answers, and the quota hook
+ * holds a fire instead of spending it, while Run now always goes through.
+ */
+describe("unattended scheduled-work brakes", () => {
+  const fiveMinuteCron = (): ChatScheduledWorkRecord => wakeup({
+    id: "cron-loop",
+    kind: "cron",
+    cron: "*/5 * * * *",
+    fireAt: START + 5 * 60_000,
+    durable: true,
+  });
+
+  it("pauses a forgotten 5-minute loop at the cap, keeps it paused after a restart, and a reply lifts it", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(START);
+    let state: ChatScheduledWorkState | null = storedState([fiveMinuteCron()]);
+    const fire = createFireMock();
+    const options = {
+      loadState: () => cloneState(state),
+      saveState: (next: ChatScheduledWorkState) => { state = structuredClone(next); },
+      isGlobalPaused: () => false,
+      sessionState: () => "active" as const,
+      fire,
+    };
+    const scheduler = createChatScheduledWorkScheduler(options);
+    await scheduler.start();
+    await vi.advanceTimersByTimeAsync(3 * 60 * 60_000);
+
+    expect(fire).toHaveBeenCalledTimes(12);
+    expect(requireState(state).schedules[0]).toEqual(expect.objectContaining({
+      status: "paused",
+      pausedFlag: true,
+      autoPauseReason: "unattended_cap",
+      outcomeSummary: "Paused after consecutive unattended runs; resume or reply to continue",
+    }));
+    // Run now is a person: it always goes through, and starts the streak over.
+    await expect(scheduler.runNow("cron-loop")).resolves.toEqual({ fired: true });
+    expect(fire).toHaveBeenCalledTimes(13);
+    scheduler.dispose();
+
+    // A restart neither un-pauses the row nor hands the chat a fresh budget.
+    const restarted = createChatScheduledWorkScheduler(options);
+    await restarted.start();
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(fire).toHaveBeenCalledTimes(13);
+
+    await restarted.noteHumanActivity("session-1");
+    expect(restarted.list()[0]).toEqual(expect.objectContaining({ status: "scheduled", pausedFlag: false }));
+    expect(restarted.list()[0]?.autoPauseReason).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(fire).toHaveBeenCalledTimes(14);
+    restarted.dispose();
+  });
+
+  it("holds unattended fires the quota hook refuses, without a busy retry, but never Run now", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(START);
+    let state: ChatScheduledWorkState | null = storedState([
+      wakeup({ id: "wake-quota" }),
+      fiveMinuteCron(),
+    ]);
+    const fire = createFireMock();
+    const shouldPauseForQuota = vi.fn(() => ({ pause: true, reason: "Weekly quota at 9% left" }));
+    const scheduler = createChatScheduledWorkScheduler({
+      loadState: () => cloneState(state),
+      saveState: (next) => { state = structuredClone(next); },
+      isGlobalPaused: () => false,
+      sessionState: () => "active",
+      shouldPauseForQuota,
+      fire,
+    });
+    await scheduler.start();
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+
+    expect(fire).not.toHaveBeenCalled();
+    const byId = new Map(requireState(state).schedules.map((row) => [row.id, row]));
+    // The one-shot waits for a person; the cron skips the occurrence and keeps its cadence.
+    expect(byId.get("wake-quota")).toEqual(expect.objectContaining({
+      status: "paused",
+      autoPauseReason: "quota",
+      outcomeSummary: "Weekly quota at 9% left",
+    }));
+    expect(byId.get("cron-loop")).toEqual(expect.objectContaining({
+      status: "scheduled",
+      fireAt: START + 10 * 60_000,
+      outcomeSummary: "Weekly quota at 9% left",
+    }));
+    // Asked once per due occurrence, not in a tight retry loop.
+    expect(shouldPauseForQuota).toHaveBeenCalledTimes(2);
+
+    await expect(scheduler.runNow("wake-quota")).resolves.toEqual({ fired: true });
+    expect(fire).toHaveBeenCalledTimes(1);
+    expect(fire.mock.calls[0]?.[1]).toEqual({ late: false, manual: true });
+    scheduler.dispose();
+  });
+});

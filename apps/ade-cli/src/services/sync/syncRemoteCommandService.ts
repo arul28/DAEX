@@ -313,6 +313,7 @@ import type {
   WriteTextAtomicArgs,
 } from "../../../../desktop/src/shared/types";
 import { isAdeUsageCostBreakdownBy, isAdeUsageRangePreset, isAdeUsageScope, normalizeCtoArchiveQuery, normalizeCtoRecallArgs, type AdeUsageCostBreakdownBy } from "../../../../desktop/src/shared/types";
+import { isAdeTurnUsageGroupBy } from "../../../../desktop/src/shared/types/turnUsage";
 import type { UsageResetCreditKind } from "../../../../desktop/src/shared/types";
 import { SHELL_BLOCK_RUN_ENV } from "../../../../desktop/src/shared/types/sync";
 import { requirePrGithubCoords } from "../../../../desktop/src/shared/types/prs";
@@ -9579,6 +9580,28 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
     if (!args.usageTrackingService) throw new Error("Usage stats are not available in this runtime.");
     const provider = asTrimmedString(payload.provider);
     return args.usageTrackingService.getModelCatalog(provider ? { provider } : {});
+  });
+  register("usage.getTurnUsageSummary", { viewerAllowed: true }, async (payload) => {
+    if (!args.usageTrackingService) throw new Error("Usage stats are not available in this runtime.");
+    const groupBy = asTrimmedString(payload.groupBy);
+    if (groupBy && !isAdeTurnUsageGroupBy(groupBy)) {
+      throw new Error("usage.getTurnUsageSummary groupBy must be provider, provider_model, provider_account_model, or session.");
+    }
+    const days = typeof payload.days === "number" && Number.isFinite(payload.days) ? payload.days : undefined;
+    const recent = typeof payload.recent === "number" && Number.isFinite(payload.recent) ? payload.recent : undefined;
+    const sinceMs = typeof payload.sinceMs === "number" && Number.isFinite(payload.sinceMs) ? payload.sinceMs : undefined;
+    const limit = typeof payload.limit === "number" && Number.isFinite(payload.limit) ? payload.limit : undefined;
+    const provider = asTrimmedString(payload.provider);
+    const accountId = asTrimmedString(payload.accountId);
+    return await args.usageTrackingService.getTurnUsageSummary({
+      ...(days != null ? { days } : {}),
+      ...(groupBy && isAdeTurnUsageGroupBy(groupBy) ? { groupBy } : {}),
+      ...(recent != null ? { recent } : {}),
+      ...(provider ? { provider } : {}),
+      ...(accountId ? { accountId } : {}),
+      ...(sinceMs != null ? { sinceMs } : {}),
+      ...(limit != null ? { limit } : {}),
+    });
   });
   register("usage.getModelDetail", { viewerAllowed: true }, async (payload) => {
     if (!args.usageTrackingService) throw new Error("Usage stats are not available in this runtime.");

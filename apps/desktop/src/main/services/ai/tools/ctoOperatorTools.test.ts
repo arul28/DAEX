@@ -1,6 +1,7 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { createCtoOperatorTools, type CtoOperatorToolDeps } from "./ctoOperatorTools";
 import { AGENT_CHAT_PERMISSION_MODE_VALUES } from "../../../../shared/types/chat";
+import { createCtoSpawnGuard, MAX_CONCURRENT_CTO_SPAWNS } from "../../cto/ctoSpawnGuard";
 
 // Mock async execFile on node:child_process (and keep off-thread spawn disabled
 // in this unit suite so Windows and POSIX exercise the same deterministic path).
@@ -285,6 +286,44 @@ describe("createCtoOperatorTools", () => {
       expect(deps.createChat).toHaveBeenCalledWith(
         expect.not.objectContaining({ permissionMode: expect.anything() }),
       );
+    });
+
+    it("refuses spawnChat and createLane through the spawn guard without creating anything, and counts real spawns", async () => {
+      const store = new Map<string, unknown>();
+      const db = { getJson: (key: string) => store.get(key) ?? null, setJson: (key: string, value: unknown) => { store.set(key, value); } };
+      const spawnGuard = createCtoSpawnGuard({ db });
+      const nowIso = new Date().toISOString();
+      const liveChildren = Array.from({ length: MAX_CONCURRENT_CTO_SPAWNS }, (_, i) => ({
+        sessionId: `child-${i}`,
+        laneId: `lane-c${i}`,
+        provider: "codex",
+        title: `Story ${i}`,
+        status: "active",
+        startedAt: nowIso,
+        endedAt: null,
+        lastActivityAt: nowIso,
+        orchestrationParentSessionId: "cto-current",
+      }));
+      const deps = buildDeps({
+        spawnGuard,
+        listChats: vi.fn().mockResolvedValue(liveChildren),
+        laneService: { list: vi.fn().mockResolvedValue([]), create: vi.fn() } as any,
+      });
+      const tools = createCtoOperatorTools(deps);
+
+      const refused = await (tools.spawnChat as any).execute({ title: "Story 99", modelId: "openai/gpt-5.6-sol" });
+      expect(refused).toMatchObject({ success: false, blockedByGuard: true, guardReason: "concurrent_limit" });
+      expect(deps.createChat).not.toHaveBeenCalled();
+      const refusedLane = await (tools.createLane as any).execute({ name: "Story 99" });
+      expect(refusedLane).toMatchObject({ success: false, blockedByGuard: true });
+      expect(deps.laneService.create).not.toHaveBeenCalled();
+
+      // With room, the spawn runs and lands in the guard's activity log.
+      (deps.listChats as any).mockResolvedValue([]);
+      const spawned = await (tools.spawnChat as any).execute({ title: "Story 99", modelId: "openai/gpt-5.6-sol" });
+      expect(spawned.success).toBe(true);
+      expect(spawnGuard.activityLog({ ctoSessionId: "cto-current" }).map((entry) => entry.kind))
+        .toEqual(["spawn_blocked", "spawn_blocked", "spawn_allowed"]);
     });
 
     it("lets only a read-only helper run on the main checkout", async () => {

@@ -6382,6 +6382,58 @@ async function callerLaneCreator(runtime: AdeRuntime, session: SessionState): Pr
 }
 
 /**
+ * Ceiling on worktrees/lanes an agent may create via the CLI/action surface
+ * (`daex lanes create` / `lane.create`). Closes the bypass where a CTO or
+ * worker shell skips `ctoSpawnGuard` and fans out dozens of worktrees.
+ * Never applies to the person (`person`) or an unbound human terminal (`cli`).
+ */
+const MAX_AGENT_LANES_PER_HOUR = 12;
+const MAX_AGENT_ACTIVE_FEATURE_LANES = 25;
+const AGENT_LANE_BURST_WINDOW_MS = 60 * 60 * 1000;
+const agentLaneCreateTimesByCaller = new Map<string, number[]>();
+
+async function assertAgentLaneCreateAllowed(
+  runtime: AdeRuntime,
+  creator: LaneCreator,
+): Promise<void> {
+  if (creator.kind !== "agent") return;
+  const nowMs = Date.now();
+  const callerKey = `${runtime.projectRoot}\0${creator.chatSessionId ?? "agent"}`;
+  const recent = (agentLaneCreateTimesByCaller.get(callerKey) ?? []).filter(
+    (at) => nowMs - at < AGENT_LANE_BURST_WINDOW_MS,
+  );
+  if (recent.length >= MAX_AGENT_LANES_PER_HOUR) {
+    throw new JsonRpcError(
+      JsonRpcErrorCode.policyDenied,
+      `Refused to create another lane: this agent already created ${recent.length} lanes in the last hour (limit ${MAX_AGENT_LANES_PER_HOUR}). `
+      + "Reuse an existing lane or ask the person before creating more worktrees.",
+    );
+  }
+  try {
+    const lanes = await runtime.laneService.list({ includeArchived: false, includeStatus: false });
+    const featureLanes = lanes.filter((lane) => lane.laneType !== "primary").length;
+    if (featureLanes >= MAX_AGENT_ACTIVE_FEATURE_LANES) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.policyDenied,
+        `Refused to create another lane: this project already has ${featureLanes} active non-archived feature lanes (agent limit ${MAX_AGENT_ACTIVE_FEATURE_LANES}). `
+        + "Archive finished lanes or ask the person before creating more worktrees.",
+      );
+    }
+  } catch (error) {
+    if (error instanceof JsonRpcError) throw error;
+    // Fail open if listing lanes failed; do not break unrelated operations.
+  }
+  recent.push(nowMs);
+  agentLaneCreateTimesByCaller.delete(callerKey);
+  agentLaneCreateTimesByCaller.set(callerKey, recent);
+  while (agentLaneCreateTimesByCaller.size > 256) {
+    const oldest = agentLaneCreateTimesByCaller.keys().next().value;
+    if (oldest === undefined) break;
+    agentLaneCreateTimesByCaller.delete(oldest);
+  }
+}
+
+/**
  * The permission ceiling for a CLI child an agent starts: the agent's own chat
  * level and, for a parented child, its parent's. Null for the user's clients
  * and the CTO, who may start a child at any level.
@@ -8226,10 +8278,14 @@ async function runTool(args: {
       ((domain === "lane" && (action === "create" || action === "importBranch")) || (domain === "chat" && action === "startLaunch"))
       && !hasScalarArg
     ) {
+      const creator = await callerLaneCreator(runtime, session);
+      if (domain === "lane" && action === "create") {
+        await assertAgentLaneCreateAllowed(runtime, creator);
+      }
       if (!argsList) {
-        scopedObjectArgs = { ...scopedObjectArgs, createdBy: await callerLaneCreator(runtime, session) };
+        scopedObjectArgs = { ...scopedObjectArgs, createdBy: creator };
       } else if (isRecord(argsList[0])) {
-        dispatchArgsList = [{ ...argsList[0], createdBy: await callerLaneCreator(runtime, session) }, ...argsList.slice(1)];
+        dispatchArgsList = [{ ...argsList[0], createdBy: creator }, ...argsList.slice(1)];
       }
     }
     // Last, on the very object dispatched (positional args were refused above).

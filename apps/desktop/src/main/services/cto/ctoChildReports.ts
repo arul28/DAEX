@@ -64,7 +64,9 @@ function indexRing(ring: readonly AgentChatEventEnvelope[]): ChildReportIndex {
  * with status `completed`, written no earlier than `movedAt` (an older one is
  * about an earlier state), and the ring also holds the wake that carried it,
  * or the notice is a quiet orphan line. False whenever that cannot be shown
- * (no ring, no turn id, a ring trimmed past the report, a brain restart).
+ * (no ring, no turn id, a ring trimmed past the report, a brain restart);
+ * the stall judge host then reads the kv markers below
+ * (`ctoChildReportRecorded`).
  */
 export function ctoChildReportDelivered(args: {
   ring: readonly AgentChatEventEnvelope[] | null | undefined;
@@ -83,5 +85,82 @@ export function ctoChildReportDelivered(args: {
       && report.notice.status === "completed"
       && report.atMs >= Date.parse(args.movedAt)
       && (report.notice.ctoQuiet === "orphan" || index.wakes.has(wakeKey(args.childSessionId, turnId))),
+  );
+}
+
+/**
+ * Delivered reports, kept in the kv store (`cto:delivered-reports:v1` with the
+ * scout's `kvSuffix`), so a brain restart or a ring trimmed past the report
+ * does not make every idle child read as never reported (and nudged).
+ * Child id -> the CTO it reported to, the turn, and the time the report
+ * covers up to. Newest last; the oldest drop past `DELIVERED_REPORTS_CAP`.
+ */
+const DELIVERED_REPORTS_KEY = "cto:delivered-reports:v1";
+export const DELIVERED_REPORTS_CAP = 500;
+
+type DeliveredReport = { ctoSessionId: string; turnId: string | null; reportedAtMs: number };
+type ReportKv = { getJson: (key: string) => unknown; setJson: (key: string, value: unknown) => void };
+
+function readDelivered(db: ReportKv, kvSuffix: string | null | undefined): Record<string, DeliveredReport> {
+  const raw = db.getJson(`${DELIVERED_REPORTS_KEY}${kvSuffix ?? ""}`);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, DeliveredReport> = {};
+  for (const [child, value] of Object.entries(raw as Record<string, unknown>)) {
+    const entry = value as Partial<DeliveredReport> | null;
+    if (entry && typeof entry.ctoSessionId === "string" && typeof entry.reportedAtMs === "number") {
+      out[child] = { ctoSessionId: entry.ctoSessionId, turnId: typeof entry.turnId === "string" ? entry.turnId : null, reportedAtMs: entry.reportedAtMs };
+    }
+  }
+  return out;
+}
+
+/**
+ * A child's report reached the CTO (the `cto_child_report` wake was sent, or
+ * the ring showed it). `reportedAtMs` is the time the report covers up to: a
+ * child that moves after it has news again. Never throws.
+ */
+export function recordCtoChildReportDelivered(
+  db: ReportKv | null | undefined,
+  kvSuffix: string | null | undefined,
+  args: { ctoSessionId: string; childSessionId: string; childTurnId?: string | null; reportedAtMs: number },
+): void {
+  const child = args.childSessionId.trim();
+  if (!db || !child || !Number.isFinite(args.reportedAtMs)) return;
+  try {
+    const all = readDelivered(db, kvSuffix);
+    delete all[child];
+    all[child] = { ctoSessionId: args.ctoSessionId, turnId: args.childTurnId?.trim() || null, reportedAtMs: args.reportedAtMs };
+    const entries = Object.entries(all);
+    db.setJson(`${DELIVERED_REPORTS_KEY}${kvSuffix ?? ""}`, Object.fromEntries(entries.slice(-DELIVERED_REPORTS_CAP)));
+  } catch {
+    // A marker that is not saved only means the ring is asked next time.
+  }
+}
+
+/**
+ * True when the kv store holds a delivered report from this child to this
+ * CTO that covers its last move (`movedAt`), for the same turn when both turn
+ * ids are known.
+ */
+export function ctoChildReportRecorded(
+  db: ReportKv | null | undefined,
+  kvSuffix: string | null | undefined,
+  args: { ctoSessionId: string; childSessionId: string; childTurnId?: string | null; movedAt: string },
+): boolean {
+  if (!db) return false;
+  let marker: DeliveredReport | undefined;
+  try {
+    marker = readDelivered(db, kvSuffix)[args.childSessionId];
+  } catch {
+    return false;
+  }
+  const movedMs = Date.parse(args.movedAt);
+  const turnId = args.childTurnId?.trim();
+  return Boolean(
+    marker
+      && marker.ctoSessionId === args.ctoSessionId
+      && Number.isFinite(movedMs)
+      && marker.reportedAtMs >= movedMs
+      && (!turnId || !marker.turnId || marker.turnId === turnId),
   );
 }

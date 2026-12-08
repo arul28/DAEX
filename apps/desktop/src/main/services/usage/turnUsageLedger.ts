@@ -19,6 +19,7 @@ import type {
 import {
   ADE_TURN_USAGE_DEFAULT_DAYS,
   ADE_TURN_USAGE_MAX_DAYS,
+  ADE_TURN_USAGE_MAX_LIMIT,
   ADE_TURN_USAGE_MAX_RECENT,
   DEFAULT_ADE_TURN_USAGE_GROUP_BY,
   isAdeTurnUsageGroupBy,
@@ -97,6 +98,8 @@ export type TurnUsageSessionFacts = Pick<AgentChatSession, "id" | "laneId" | "pr
   reasoningEffort?: string | null;
   surface?: string | null;
   orchestrationParentSessionId?: string | null;
+  /** `"cto"` on a scout's own chat. */
+  identityKey?: string | null;
 };
 
 const LEDGER_DIR_NAME = "usage";
@@ -449,6 +452,7 @@ export function buildTurnUsageRecord(input: {
     laneId: toOptionalString(session.laneId),
     surface: toOptionalString(session.surface),
     parentSessionId: toOptionalString(session.orchestrationParentSessionId),
+    ...(toOptionalString(session.identityKey) ? { identityKey: toOptionalString(session.identityKey) } : {}),
     provider,
     status: event.status,
     requestedModel,
@@ -842,16 +846,47 @@ function median(values: number[]): number | null {
   return sorted.length % 2 ? sorted[mid]! : Math.round((sorted[mid - 1]! + sorted[mid]!) / 2);
 }
 
+/**
+ * The context size past which a model bills input at its long-context tier
+ * (about twice the price): 272k on OpenAI models, 200k on Claude and Gemini.
+ * Null for a model with no known tier.
+ */
+export function longContextTierTokens(provider: string, model: string | null): number | null {
+  const id = (model ?? "").toLowerCase();
+  if (/claude|opus|sonnet|haiku|fable|gemini/.test(id)) return 200_000;
+  if (/gpt|codex|\bo\d/.test(id)) return 272_000;
+  if (provider === "codex") return 272_000;
+  if (provider === "claude" || provider === "gemini") return 200_000;
+  return null;
+}
+
+function isLongContextTurn(row: AdeTurnUsageRecord): boolean {
+  if (row.contextTokens == null || row.contextTokens <= 0) return false;
+  const tier = longContextTierTokens(row.provider, row.servedModel ?? row.requestedModel);
+  return tier != null && row.contextTokens > tier;
+}
+
+/** Every token a row moved: the whole input side plus output. */
+export function turnUsageRowTokens(row: Pick<AdeTurnUsageSummaryRow, "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens">): number {
+  return row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheWriteTokens;
+}
+
 export function summarizeTurnUsage(
   records: AdeTurnUsageRecord[],
   groupBy: AdeTurnUsageGroupBy = DEFAULT_ADE_TURN_USAGE_GROUP_BY,
 ): AdeTurnUsageSummaryRow[] {
-  type Acc = AdeTurnUsageSummaryRow & { contexts: number[]; plan: Map<AgentChatPlanUsage["unit"], number> };
+  type Acc = AdeTurnUsageSummaryRow & {
+    contexts: number[];
+    plan: Map<AgentChatPlanUsage["unit"], number>;
+    lastAtMs: number;
+    models: Map<string, number>;
+  };
+  const bySession = groupBy === "session";
   const groups = new Map<string, Acc>();
   for (const row of records) {
     const model = groupBy === "provider" ? null : (row.servedModel ?? row.requestedModel ?? null);
-    const accountKey = groupBy === "provider_account_model" ? row.accountKey : null;
-    const key = `${row.provider}|${accountKey ?? ""}|${model ?? ""}`;
+    const accountKey = groupBy === "provider_account_model" || bySession ? row.accountKey : null;
+    const key = bySession ? row.sessionId : `${row.provider}|${accountKey ?? ""}|${model ?? ""}`;
     let acc = groups.get(key);
     if (!acc) {
       acc = {
@@ -872,10 +907,44 @@ export function summarizeTurnUsage(
         medianContextTokens: null,
         maxContextTokens: null,
         servedModelMismatches: 0,
+        ...(bySession
+          ? {
+              sessionId: row.sessionId,
+              laneId: row.laneId ?? null,
+              sessionTitle: null,
+              surface: row.surface ?? null,
+              identityKey: row.identityKey ?? null,
+              isSubagent: Boolean(row.parentSessionId),
+              orchestrationParentSessionId: row.parentSessionId ?? null,
+              longContextTurns: 0,
+              lastAt: null,
+            }
+          : {}),
         contexts: [],
         plan: new Map(),
+        lastAtMs: Number.NEGATIVE_INFINITY,
+        models: new Map(),
       };
       groups.set(key, acc);
+    }
+    if (bySession) {
+      // A session's newest turn names its account, lane, and role.
+      const atMs = Date.parse(row.at);
+      if (!(atMs < acc.lastAtMs)) {
+        acc.lastAtMs = atMs;
+        acc.lastAt = row.at;
+        acc.accountKey = row.accountKey;
+        acc.provider = row.provider;
+        if (row.laneId) acc.laneId = row.laneId;
+        if (row.surface) acc.surface = row.surface;
+      }
+      if (row.identityKey) acc.identityKey = row.identityKey;
+      if (row.parentSessionId) {
+        acc.isSubagent = true;
+        acc.orchestrationParentSessionId = row.parentSessionId;
+      }
+      if (model) acc.models.set(model, (acc.models.get(model) ?? 0) + 1);
+      if (isLongContextTurn(row)) acc.longContextTurns = (acc.longContextTurns ?? 0) + 1;
     }
     acc.turns += 1;
     acc.inputTokens += row.inputTokens ?? 0;
@@ -892,10 +961,15 @@ export function summarizeTurnUsage(
     if (row.contextTokens != null && row.contextTokens > 0) acc.contexts.push(row.contextTokens);
     if (isServedModelMismatch(row.requestedModel, row.servedModel)) acc.servedModelMismatches += 1;
   }
-  return [...groups.values()].map(({ contexts, plan, ...row }) => {
+  return [...groups.values()].map(({ contexts, plan, lastAtMs: _lastAtMs, models, ...row }) => {
     const inputSide = row.inputTokens + row.cacheReadTokens + row.cacheWriteTokens;
+    // A session that switched models names the one most of its turns used.
+    const model = bySession
+      ? [...models.entries()].reduce<[string, number] | null>((best, entry) => (!best || entry[1] > best[1] ? entry : best), null)?.[0] ?? null
+      : row.model;
     return {
       ...row,
+      model,
       apiEquivalentUsd: round6(row.apiEquivalentUsd),
       providerCostUsd: round6(row.providerCostUsd),
       cacheHitRatio: inputSide > 0 ? Math.round((row.cacheReadTokens / inputSide) * 10_000) / 10_000 : null,
@@ -903,12 +977,53 @@ export function summarizeTurnUsage(
       medianContextTokens: median(contexts),
       maxContextTokens: contexts.length ? Math.max(...contexts) : null,
     };
-  }).sort((a, b) => b.apiEquivalentUsd - a.apiEquivalentUsd || b.turns - a.turns);
+  }).sort((a, b) => b.apiEquivalentUsd - a.apiEquivalentUsd
+    || turnUsageRowTokens(b) - turnUsageRowTokens(a)
+    || b.turns - a.turns);
+}
+
+/** Sets each row's share of the set's tokens and API-equivalent dollars. */
+function withShares(rows: AdeTurnUsageSummaryRow[]): AdeTurnUsageSummaryRow[] {
+  const totalTokens = rows.reduce((sum, row) => sum + turnUsageRowTokens(row), 0);
+  const totalUsd = rows.reduce((sum, row) => sum + row.apiEquivalentUsd, 0);
+  const share = (part: number, total: number) => (total > 0 ? Math.round((part / total) * 10_000) / 10_000 : 0);
+  return rows.map((row) => ({
+    ...row,
+    shareOfTokens: share(turnUsageRowTokens(row), totalTokens),
+    shareOfUsd: share(row.apiEquivalentUsd, totalUsd),
+  }));
 }
 
 function clampWhole(value: unknown, min: number, max: number, fallback: number): number {
   const n = Math.floor(Number(value));
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+}
+
+/** Where a summary's window starts: `sinceMs` when the caller set one, else `days` back from now. */
+export function turnUsageSummarySinceMs(args: Pick<GetTurnUsageSummaryArgs, "days" | "sinceMs">, nowMs: number): number {
+  const oldestMs = nowMs - ADE_TURN_USAGE_MAX_DAYS * DAY_MS;
+  const exact = Number(args.sinceMs);
+  if (args.sinceMs != null && Number.isFinite(exact)) return Math.min(nowMs, Math.max(oldestMs, Math.floor(exact)));
+  const days = clampWhole(args.days || ADE_TURN_USAGE_DEFAULT_DAYS, 1, ADE_TURN_USAGE_MAX_DAYS, ADE_TURN_USAGE_DEFAULT_DAYS);
+  return nowMs - days * DAY_MS;
+}
+
+function withSessionInfo(
+  row: AdeTurnUsageSummaryRow,
+  sessionInfo: ((sessionId: string) => { title: string | null; laneId: string | null } | null) | undefined,
+): AdeTurnUsageSummaryRow {
+  let info: { title: string | null; laneId: string | null } | null = null;
+  try {
+    info = row.sessionId && sessionInfo ? sessionInfo(row.sessionId) : null;
+  } catch {
+    info = null;
+  }
+  return {
+    ...row,
+    sessionTitle: info?.title?.trim() || null,
+    laneId: row.laneId ?? info?.laneId ?? null,
+    inProject: Boolean(info),
+  };
 }
 
 function projectRootKey(root: string | null | undefined): string | null {
@@ -927,20 +1042,31 @@ export async function buildTurnUsageLedgerSummary(
   ledger: Pick<TurnUsageLedger, "store"> | null,
   args: GetTurnUsageSummaryArgs,
   nowMs: number,
-  options: { projectRoot?: string | null } = {},
+  options: {
+    projectRoot?: string | null;
+    /** The calling project's facts for a session, or null when the session is not one of its chats. */
+    sessionInfo?: (sessionId: string) => { title: string | null; laneId: string | null } | null;
+  } = {},
 ): Promise<AdeTurnUsageLedgerSummary> {
-  const days = clampWhole(args.days || ADE_TURN_USAGE_DEFAULT_DAYS, 1, ADE_TURN_USAGE_MAX_DAYS, ADE_TURN_USAGE_DEFAULT_DAYS);
-  const sinceMs = nowMs - days * DAY_MS;
+  const sinceMs = turnUsageSummarySinceMs(args, nowMs);
   const groupBy = isAdeTurnUsageGroupBy(args.groupBy) ? args.groupBy : DEFAULT_ADE_TURN_USAGE_GROUP_BY;
   const base = { since: new Date(sinceMs).toISOString(), until: new Date(nowMs).toISOString(), groupBy };
   if (!ledger) return { ...base, available: false, turns: 0, rows: [], burnRates: [] };
   const burnSinceMs = nowMs - DEFAULT_BURN_LOOKBACK_MS;
   // One read covers both spans; each span is a filter over the rows in hand.
   const readSinceMs = Math.min(sinceMs, burnSinceMs);
-  const [rowsRead, samples] = await Promise.all([
+  const provider = toOptionalString(args.provider);
+  const accountId = toOptionalString(args.accountId);
+  const [allRowsRead, allSamples] = await Promise.all([
     ledger.store.readTurns({ sinceMs: readSinceMs }),
     ledger.store.readQuotaSamples({ sinceMs: burnSinceMs }),
   ]);
+  const rowsRead = provider || accountId
+    ? allRowsRead.filter((row) => (!provider || row.provider === provider) && (!accountId || row.accountKey === accountId))
+    : allRowsRead;
+  const samples = provider || accountId
+    ? allSamples.filter((sample) => (!provider || sample.provider === provider) && (!accountId || sample.accountId === accountId))
+    : allSamples;
   const turnsSince = (startMs: number): AdeTurnUsageRecord[] => (startMs <= readSinceMs
     ? rowsRead
     : rowsRead.filter((row) => Date.parse(row.at) >= startMs));
@@ -955,11 +1081,16 @@ export async function buildTurnUsageLedgerSummary(
     const pool = scopeKeys ? turns.filter((row) => scopeKeys.has(projectRootKey(row.projectRoot))) : turns;
     return pool.slice(-recentCount);
   };
+  const grouped = withShares(summarizeTurnUsage(turns, groupBy));
+  const limit = args.limit == null ? 0 : clampWhole(args.limit, 1, ADE_TURN_USAGE_MAX_LIMIT, ADE_TURN_USAGE_MAX_LIMIT);
+  const kept = limit > 0 ? grouped.slice(0, limit) : grouped;
+  const rows = groupBy === "session" ? kept.map((row) => withSessionInfo(row, options.sessionInfo)) : kept;
   return {
     ...base,
     available: true,
     turns: turns.length,
-    rows: summarizeTurnUsage(turns, groupBy),
+    rows,
+    ...(kept.length < grouped.length ? { omittedRows: grouped.length - kept.length } : {}),
     burnRates: estimateQuotaBurnRates({
       samples,
       turns: burnTurns,

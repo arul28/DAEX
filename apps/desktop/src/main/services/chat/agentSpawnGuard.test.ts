@@ -1,0 +1,64 @@
+import { describe, expect, it } from "vitest";
+import {
+  AGENT_SPAWN_WINDOW_MS,
+  MAX_AGENT_SPAWNS_PER_HOUR,
+  MAX_LIVE_CHILDREN_PER_PARENT,
+  MAX_LIVE_CHILDREN_PER_ROOT,
+  checkAgentSpawn,
+  type AgentSpawnNode,
+} from "./agentSpawnGuard";
+
+// The guard is what stops agents from starting chats without end on any
+// provider: these pin its limits through its one entry point.
+describe("checkAgentSpawn", () => {
+  const nowMs = Date.parse("2026-12-08T12:00:00.000Z");
+  const check = (callerSessionId: string, nodes: AgentSpawnNode[], callerSpawnTimes: number[] = []) => {
+    const parents = new Map(nodes.map((node) => [node.id, node.parentId]));
+    return checkAgentSpawn({ callerSessionId, parentOf: (id) => parents.get(id) ?? null, nodes, callerSpawnTimes, nowMs });
+  };
+
+  it("lets the person's chat and its child spawn, and refuses a grandchild (depth 3)", () => {
+    const chain: AgentSpawnNode[] = [
+      { id: "child", parentId: "person", live: true },
+      { id: "grandchild", parentId: "child", live: true },
+    ];
+    expect(check("person", chain)).toMatchObject({ ok: true, depth: 1 });
+    expect(check("child", chain)).toMatchObject({ ok: true, depth: 2 });
+    expect(check("grandchild", chain)).toMatchObject({ ok: false, reason: "depth" });
+  });
+
+  it("survives a loop in the parent links", () => {
+    const loop: AgentSpawnNode[] = [
+      { id: "a", parentId: "b", live: true },
+      { id: "b", parentId: "a", live: true },
+    ];
+    expect(check("a", loop)).toMatchObject({ ok: true, depth: 2 });
+  });
+
+  it("refuses past the live children of one chat, and counts only live ones", () => {
+    const live = Array.from({ length: MAX_LIVE_CHILDREN_PER_PARENT }, (_, index) => ({ id: `c${index}`, parentId: "person", live: true }));
+    expect(check("person", live)).toMatchObject({ ok: false, reason: "live_children" });
+    const settled = live.map((node, index) => (index === 0 ? { ...node, live: false } : node));
+    expect(check("person", settled)).toMatchObject({ ok: true });
+  });
+
+  it("refuses past the live chats under one person's chat, across children", () => {
+    const children: AgentSpawnNode[] = [
+      { id: "lead-a", parentId: "person", live: false },
+      { id: "lead-b", parentId: "person", live: false },
+    ];
+    const workers = Array.from({ length: MAX_LIVE_CHILDREN_PER_ROOT }, (_, index) => ({
+      id: `w${index}`,
+      parentId: index % 2 ? "lead-a" : "lead-b",
+      live: true,
+    }));
+    expect(check("lead-a", [...children, ...workers])).toMatchObject({ ok: false, reason: "live_tree" });
+  });
+
+  it("refuses a burst of starts in the rolling hour, and forgets starts older than it", () => {
+    const burst = Array.from({ length: MAX_AGENT_SPAWNS_PER_HOUR }, (_, index) => nowMs - index * 60_000);
+    expect(check("person", [], burst)).toMatchObject({ ok: false, reason: "burst" });
+    const old = burst.map((at) => at - AGENT_SPAWN_WINDOW_MS);
+    expect(check("person", [], old)).toMatchObject({ ok: true });
+  });
+});

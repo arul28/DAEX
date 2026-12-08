@@ -86,6 +86,7 @@ import type { createTestService } from "../tests/testService";
 import type { createAgentChatService } from "../chat/agentChatService";
 import type { createBudgetCapService } from "../usage/budgetCapService";
 import type { BudgetCapProvider } from "../../../shared/types/usage";
+import { spendCapProviderLabel } from "../../../shared/spendCap";
 import { buildClaudeReadOnlyWorkerAllowedTools } from "../ai/tools/workerSandboxDefaults";
 import { isRecord, matchesGlob, normalizeSet, nowIso, resolvePathWithinRoot, safeJsonParse } from "../shared/utils";
 import { terminateProcessTree } from "../shared/processExecution";
@@ -1006,7 +1007,15 @@ export function triggerMatches(
   // GitHub names bot accounts `<name>[bot]`; a rule that says `dependabot`
   // means the same account, so the suffix and a leading `@` are ignored.
   const normalizeAuthor = (login: string) => login.trim().toLowerCase().replace(/^@/, "").replace(/\[bot\]$/, "");
-  const triggerAuthor = normalizeAuthor(trigger.issue?.author ?? trigger.pr?.author ?? trigger.author ?? "");
+  // A comment or review is by whoever wrote it, not by the PR's or issue's
+  // author: the event's own `author` comes first, so an author filter can
+  // keep a rule from answering its own comments.
+  const actorEvent = canonicalType === "github.pr_commented"
+    || canonicalType === "github.issue_commented"
+    || canonicalType === "github.pr_review_submitted";
+  const triggerAuthor = normalizeAuthor(
+    (actorEvent ? trigger.author : undefined) ?? trigger.issue?.author ?? trigger.pr?.author ?? trigger.author ?? "",
+  );
   const expectedAuthors = [
     ...(ruleTrigger.authors ?? []),
     ...(ruleTrigger.author ? [ruleTrigger.author] : []),
@@ -1242,6 +1251,67 @@ function normalizeAutomationLaneMode(mode: unknown): AutomationExecution["laneMo
  * failing.
  */
 export const ONE_SHOT_DEFAULT_MAX_RUNS = 3;
+
+/**
+ * Runaway ceilings for runs an event started (not a person's Run now, not a
+ * schedule, not an attended Linear agent session). Nobody watches these runs,
+ * so a rule that hears its own output (an agent's push, comment or lane)
+ * would otherwise spend a whole plan overnight.
+ *
+ * - Per hour, every event-triggered rule: the cloud home's `maxRunsPerHour`
+ *   when the rule sets one, else this default (the cloud default too).
+ * - Per rolling day, and per PR / issue / lane / chat per rolling day: only a
+ *   rule with no `maxRuns` and not one-shot. A person's own `maxRuns` is their
+ *   bound and is kept as written.
+ */
+export const EVENT_RULE_DEFAULT_RUNS_PER_HOUR = 6;
+export const EVENT_RULE_DEFAULT_RUNS_PER_DAY = 20;
+export const EVENT_RULE_DEFAULT_RUNS_PER_ENTITY_PER_DAY = 5;
+/** Triggers one rule may hold waiting behind its running run; more are dropped. */
+export const RULE_MAX_QUEUED_RUNS = 3;
+/** After a run ends, events on the PR, issue, lane or chat it worked on still count as its own this long. */
+export const RUN_ECHO_GRACE_MS = 3 * 60_000;
+/** Weekly window use (percent) at which DAEX stops starting unattended automation runs on that provider. */
+export const AUTOMATION_WEEKLY_QUOTA_STOP_PERCENT = 85;
+
+/** A branch name as a lane and a PR both name it (`refs/heads/` and `origin/` dropped). */
+export function normalizeBranchName(value: string | null | undefined): string | null {
+  const trimmed = (value ?? "").trim().replace(/^refs\/heads\//, "").replace(/^origin\//, "");
+  return trimmed || null;
+}
+
+/**
+ * The thing an event is about, so runs on it can be counted and its echoes
+ * recognised: a PR, an issue, a Linear issue, a chat, a lane, or a branch.
+ * Null when the event names none of them (a schedule, most webhooks).
+ */
+export function triggerEntityKey(trigger: TriggerContext): string | null {
+  const repo = (trigger.pr?.repo ?? trigger.issue?.repo ?? trigger.repo ?? "").trim().toLowerCase();
+  if (trigger.pr && Number.isFinite(trigger.pr.number)) return `pr:${repo}#${trigger.pr.number}`;
+  if (trigger.issue && Number.isFinite(trigger.issue.number)) return `issue:${repo}#${trigger.issue.number}`;
+  const linearIssue = trigger.linear?.issue?.id?.trim();
+  if (linearIssue) return `linear:${linearIssue}`;
+  const sessionId = (trigger.session?.sessionId ?? trigger.sessionId ?? "").trim();
+  if (sessionId) return `session:${sessionId}`;
+  const laneId = (trigger.laneId ?? "").trim();
+  if (laneId) return `lane:${laneId}`;
+  const branch = normalizeBranchName(trigger.branch);
+  return branch ? `branch:${repo}:${branch}` : null;
+}
+
+/** Events a run can cause on what it works on (its lane, its PR or issue). */
+function isEchoTriggerType(type: AutomationTriggerType): boolean {
+  const canonical = normalizeTriggerType(type);
+  return canonical.startsWith("github.") || canonical.startsWith("linear.") || canonical === "git.commit" || canonical === "git.push";
+}
+
+/** Triggers no runaway guard applies to: a person asked, a clock fired, or someone is talking to the agent. */
+function isAttendedOrScheduledTrigger(trigger: TriggerContext): boolean {
+  return trigger.triggerType === "manual"
+    || trigger.triggerType === "schedule"
+    || Boolean(trigger.linearAgent)
+    || Boolean(trigger.test);
+}
 
 /** A positive whole number, or undefined for "unlimited". */
 export function normalizeMaxRuns(value: unknown): number | undefined {
@@ -1605,6 +1675,12 @@ export function dispatchLaneAutomation(
   }
 }
 
+/** A provider's weekly window as the automation brake reads it; see `readWeeklyQuota`. */
+export type AutomationWeeklyQuotaReader = (args: {
+  provider: string;
+  instanceId?: string | null;
+}) => { usedPercent: number | null; resetsAt?: string | null } | null;
+
 export function createAutomationService({
   db,
   logger,
@@ -1624,6 +1700,7 @@ export function createAutomationService({
   onEvent,
   secretAvailable,
   onRunOnChanged,
+  readWeeklyQuota,
   cronScheduler = lazyCronScheduler,
 }: {
   db: AdeDb;
@@ -1662,6 +1739,12 @@ export function createAutomationService({
   secretAvailable?: (ref: { projectSecret?: string; secretRef?: string }) => boolean;
   /** A person moved a rule to another computer; the host records the decision. */
   onRunOnChanged?: () => void;
+  /**
+   * How much of a provider's weekly window is used (0-100), for the
+   * unattended-run brake (`AUTOMATION_WEEKLY_QUOTA_STOP_PERCENT`). Null, or
+   * not wired, means unknown, and an unknown window never blocks a run.
+   */
+  readWeeklyQuota?: AutomationWeeklyQuotaReader;
 }) {
   type AutomationIngressStatusPatch = {
     webhookGateway?: Partial<AutomationIngressStatus["webhookGateway"]>;
@@ -1670,6 +1753,7 @@ export function createAutomationService({
   };
   let agentChatServiceRef = agentChatService;
   let budgetCapServiceRef = budgetCapService;
+  let readWeeklyQuotaRef: AutomationWeeklyQuotaReader | null = readWeeklyQuota ?? null;
   let adeActionRegistryRef: AutomationAdeActionRegistry | null = adeActionRegistry ?? null;
   let linearIngressAvailableRef = linearIngressAvailable ?? (() => false);
   let linearAgentHooksRef: AutomationLinearAgentHooks | null = null;
@@ -1746,6 +1830,8 @@ export function createAutomationService({
   };
 
   const runQueuesByAutomationId = new Map<string, Promise<AutomationRun | null>>();
+  /** Runs of a rule going or waiting in its queue (`runRule`), for the busy skip and the queue cap. */
+  const runDepthByAutomationId = new Map<string, number>();
   const scheduleTasks = new Map<string, CronTask>();
   /** Stops every cron task and forgets it. */
   const stopScheduleTasks = (): void => {
@@ -3410,7 +3496,8 @@ export function createAutomationService({
    * session id never matches the chat the handoff created.
    */
   const listensToAnySession = (rule: AutomationRule): boolean =>
-    rule.triggers.some((trigger) => trigger.type.startsWith("session.") && !trimToNull(trigger.sessionId));
+    rule.triggers.some((trigger) => (trigger.type.startsWith("session.") || trigger.type === "session-end")
+      && !trimToNull(trigger.sessionId));
 
   const recordHandoffOrigin = (ruleId: string, sessionId: string): void => {
     try {
@@ -3436,6 +3523,251 @@ export function createAutomationService({
     } catch {
       return false;
     }
+  };
+
+  // ── Runaway guards ──
+  //
+  // A rule that hears what its own run caused feeds on itself: the agent's
+  // commit, push or PR comment, the chat it ran in, the lane it made. These
+  // guards stop that with nothing for the person to configure:
+  //
+  // 1. Origins (kv, so a restart keeps them): a rule never hears the chats it
+  //    created, nor the lanes and branches a run created for itself.
+  // 2. Echoes (memory): while a run goes, and `RUN_ECHO_GRACE_MS` after it,
+  //    events on the same PR, issue, lane or chat are its own.
+  // 3. Ceilings (kv): rolling caps on event-started runs
+  //    (`EVENT_RULE_DEFAULT_RUNS_PER_*`).
+  //
+  // None of them touch a person's Run now, a schedule (which has its own busy
+  // skip), a test run, or an attended Linear agent session.
+
+  const laneOriginKey = (laneId: string): string => `automations.lane-origin.v1:${projectId}:${laneId}`;
+  const branchOriginKey = (branch: string): string => `automations.branch-origin.v1:${projectId}:${branch}`;
+
+  const readKvValue = (key: string): string | null => {
+    try {
+      return db.get<{ value: string }>(`select value from kv where key = ? limit 1`, [key])?.value ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  const writeKvValue = (key: string, value: string, context: Record<string, unknown>): void => {
+    try {
+      db.run(
+        `insert into kv(key, value) values (?, ?) on conflict(key) do update set value = excluded.value`,
+        [key, value],
+      );
+    } catch (error) {
+      // The ceilings still bound the rule; losing a marker only means a loop
+      // spends runs instead of being cut off at the first link.
+      logger.warn("automations.runaway_guard.record_failed", {
+        ...context,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  /** What a run of `ruleId` created, so the rule never hears it again. */
+  const recordRunOrigin = (
+    ruleId: string,
+    origin: { sessionId?: string | null; laneId?: string | null; branch?: string | null },
+  ): void => {
+    const sessionId = trimToNull(origin.sessionId);
+    if (sessionId) recordHandoffOrigin(ruleId, sessionId);
+    const laneId = trimToNull(origin.laneId);
+    if (laneId) writeKvValue(laneOriginKey(laneId), ruleId, { automationId: ruleId, laneId });
+    const branch = normalizeBranchName(origin.branch);
+    if (branch) writeKvValue(branchOriginKey(branch), ruleId, { automationId: ruleId, branch });
+  };
+
+  type RunFootprint = {
+    entity: string | null;
+    laneId: string | null;
+    sessionId: string | null;
+    endedAt: number | null;
+  };
+  const runFootprints = new Map<string, RunFootprint[]>();
+  /** The footprint of the run a trigger copy started (`runRuleNow` makes one copy per run). */
+  const footprintByTrigger = new WeakMap<TriggerContext, RunFootprint>();
+
+  const liveFootprints = (ruleId: string): RunFootprint[] => {
+    const nowMs = Date.now();
+    const live = (runFootprints.get(ruleId) ?? [])
+      .filter((footprint) => footprint.endedAt == null || nowMs - footprint.endedAt < RUN_ECHO_GRACE_MS);
+    if (live.length) runFootprints.set(ruleId, live);
+    else runFootprints.delete(ruleId);
+    return live;
+  };
+
+  const openRunFootprint = (rule: AutomationRule, trigger: TriggerContext): RunFootprint | null => {
+    if (isAttendedOrScheduledTrigger(trigger)) return null;
+    const footprint: RunFootprint = {
+      entity: triggerEntityKey(trigger),
+      laneId: trimToNull(trigger.laneId),
+      sessionId: trimToNull(trigger.session?.sessionId) ?? trimToNull(trigger.sessionId),
+      endedAt: null,
+    };
+    runFootprints.set(rule.id, [...liveFootprints(rule.id), footprint]);
+    footprintByTrigger.set(trigger, footprint);
+    return footprint;
+  };
+
+  /** The lane or chat a run is working in, once it knows them: events there are its own too. */
+  const noteRunFootprint = (trigger: TriggerContext, patch: { laneId?: string | null; sessionId?: string | null }): void => {
+    const footprint = footprintByTrigger.get(trigger);
+    if (!footprint) return;
+    if (trimToNull(patch.laneId)) footprint.laneId = trimToNull(patch.laneId);
+    if (trimToNull(patch.sessionId)) footprint.sessionId = trimToNull(patch.sessionId);
+  };
+
+  /** Why this trigger is the rule's own doing and must not start it, or null. */
+  const selfCausedReason = (rule: AutomationRule, trigger: TriggerContext): string | null => {
+    if (isAttendedOrScheduledTrigger(trigger)) return null;
+    const sessionId = trimToNull(trigger.session?.sessionId) ?? trimToNull(trigger.sessionId);
+    if (sessionId && ruleCreatedSession(rule.id, sessionId)) return "own-chat";
+    const laneId = trimToNull(trigger.laneId);
+    if (laneId && readKvValue(laneOriginKey(laneId)) === rule.id) return "own-lane";
+    const branch = normalizeBranchName(trigger.pr?.headBranch ?? trigger.branch);
+    if (branch && readKvValue(branchOriginKey(branch)) === rule.id) return "own-branch";
+    // Echoes are what a run does to the world it works on: commits and
+    // pushes in its lane, comments, reviews and pushes on its PR, edits to its
+    // issue. A chat's own events (`session.*`) are not: the chat a run made is
+    // an origin above, and the same chat ending again later is a new event.
+    if (!isEchoTriggerType(trigger.triggerType)) return null;
+    const entity = triggerEntityKey(trigger);
+    const canonicalType = normalizeTriggerType(trigger.triggerType);
+    const laneEvent = canonicalType === "git.commit" || canonicalType === "git.push";
+    for (const footprint of liveFootprints(rule.id)) {
+      const same = (entity != null && footprint.entity === entity)
+        || (laneEvent && laneId != null && footprint.laneId === laneId);
+      if (same) return footprint.endedAt == null ? "echo-of-running-run" : "echo-of-recent-run";
+    }
+    return null;
+  };
+
+  const HOUR_MS = 60 * 60_000;
+  const DAY_MS = 24 * HOUR_MS;
+  type EventRunMark = { at: number; entity: string | null };
+  const eventRunsKey = (ruleId: string): string => `automations.event-runs.v1:${projectId}:${ruleId}`;
+
+  const readEventRuns = (ruleId: string, nowMs: number): EventRunMark[] => {
+    const raw = readKvValue(eventRunsKey(ruleId));
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter((mark): mark is EventRunMark =>
+        Boolean(mark) && typeof mark.at === "number" && nowMs - mark.at < DAY_MS && nowMs >= mark.at);
+    } catch {
+      return [];
+    }
+  };
+
+  /**
+   * Claim one event-started run against the rule's ceilings, or say why not.
+   * Called inside the rule's queue (`runRuleNow`), so two triggers can never
+   * both pass the same last slot.
+   */
+  const claimEventRunSlot = (
+    rule: AutomationRule,
+    trigger: TriggerContext,
+  ): { reason: string; message: string } | null => {
+    if (isAttendedOrScheduledTrigger(trigger)) return null;
+    const nowMs = Date.now();
+    const marks = readEventRuns(rule.id, nowMs);
+    const entity = triggerEntityKey(trigger);
+    const perHour = normalizeMaxRuns(automationCloudTarget(rule.execution)?.maxRunsPerHour) ?? EVENT_RULE_DEFAULT_RUNS_PER_HOUR;
+    const lastHour = marks.filter((mark) => nowMs - mark.at < HOUR_MS).length;
+    if (lastHour >= perHour) {
+      return {
+        reason: "hourly-ceiling",
+        message: `'${rule.name}' already started ${lastHour} runs in the last hour (at most ${perHour}). ${BRAND.NAME} skipped this trigger so a loop cannot use up your plan.`,
+      };
+    }
+    if (rule.oneShot !== true && normalizeMaxRuns(rule.maxRuns) === undefined) {
+      if (marks.length >= EVENT_RULE_DEFAULT_RUNS_PER_DAY) {
+        return {
+          reason: "daily-ceiling",
+          message: `'${rule.name}' already started ${marks.length} runs in the last 24 hours (at most ${EVENT_RULE_DEFAULT_RUNS_PER_DAY} without a retry limit). ${BRAND.NAME} skipped this trigger; set a retry limit on the rule to choose your own bound.`,
+        };
+      }
+      const onEntity = entity ? marks.filter((mark) => mark.entity === entity).length : 0;
+      if (entity && onEntity >= EVENT_RULE_DEFAULT_RUNS_PER_ENTITY_PER_DAY) {
+        return {
+          reason: "entity-ceiling",
+          message: `'${rule.name}' already ran ${onEntity} times on the same ${entity.split(":")[0]} in the last 24 hours (at most ${EVENT_RULE_DEFAULT_RUNS_PER_ENTITY_PER_DAY}). ${BRAND.NAME} skipped this trigger so a run cannot keep retriggering itself.`,
+        };
+      }
+    }
+    writeKvValue(eventRunsKey(rule.id), JSON.stringify([...marks, { at: nowMs, entity }]), { automationId: rule.id });
+    return null;
+  };
+
+  /** When a ceiling or brake last left a row in run history, per rule and reason: once an hour is enough to be seen. */
+  const suppressedRunNoticeAt = new Map<string, number>();
+
+  /**
+   * A skipped run the person should see in the rule's history, not only in a
+   * log: one cancelled row per rule and reason per hour, so a loop that keeps
+   * hitting the ceiling does not flood the history itself.
+   */
+  const recordSuppressedRun = (rule: AutomationRule, trigger: TriggerContext, reason: string, message: string): void => {
+    logger.warn("automations.trigger.suppressed", {
+      automationId: rule.id,
+      triggerType: trigger.triggerType,
+      reason,
+      message,
+    });
+    const noticeKey = `${rule.id}:${reason}`;
+    const nowMs = Date.now();
+    if (nowMs - (suppressedRunNoticeAt.get(noticeKey) ?? 0) < HOUR_MS) return;
+    suppressedRunNoticeAt.set(noticeKey, nowMs);
+    try {
+      const run = insertRun({
+        rule,
+        trigger,
+        status: "cancelled",
+        summary: message,
+        ingressEventId: trigger.ingressEventId ?? null,
+      });
+      updateRun(run.id, { ended_at: nowIso(), status: "cancelled", error_message: message });
+      emit({ type: "runs-updated", automationId: rule.id, runId: run.id });
+    } catch (error) {
+      logger.warn("automations.trigger.suppressed_record_failed", {
+        automationId: rule.id,
+        reason,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  /**
+   * The unattended-run brake: a provider whose weekly window is nearly gone
+   * gets no new automation runs until it resets. Null when the run may go,
+   * or when the window is unknown (no reader wired, no reading yet).
+   */
+  const weeklyQuotaRefusal = (provider: string | null | undefined, trigger: TriggerContext): string | null => {
+    if (!readWeeklyQuotaRef || !provider || trigger.triggerType === "manual" || trigger.test) return null;
+    let reading: ReturnType<AutomationWeeklyQuotaReader> = null;
+    try {
+      reading = readWeeklyQuotaRef({ provider });
+    } catch (error) {
+      logger.warn("automations.weekly_quota_read_failed", {
+        provider,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+    const used = reading?.usedPercent;
+    if (typeof used !== "number" || !Number.isFinite(used) || used < AUTOMATION_WEEKLY_QUOTA_STOP_PERCENT) return null;
+    const resetAtMs = reading?.resetsAt ? Date.parse(reading.resetsAt) : Number.NaN;
+    const resetText = Number.isFinite(resetAtMs) ? ` It runs again after the weekly reset (${new Date(resetAtMs).toISOString()}).` : " It runs again after the weekly reset.";
+    logger.warn("automations.weekly_quota_brake", { provider, usedPercent: used, triggerType: trigger.triggerType });
+    const label = spendCapProviderLabel(provider);
+    return used >= 100
+      ? `${label}'s weekly limit is used up, so ${BRAND.NAME} did not start this unattended automation run.${resetText}`
+      : `${label}'s weekly limit is ${Math.round(used)}% used. ${BRAND.NAME} stops unattended automation runs at ${AUTOMATION_WEEKLY_QUOTA_STOP_PERCENT}% so they cannot use up the rest of your week.${resetText}`;
   };
 
   /**
@@ -3944,6 +4276,7 @@ export function createAutomationService({
         if (listensToAnySession(rule)) {
           recordHandoffOrigin(rule.id, newSessionId);
         }
+        noteRunFootprint(trigger, { sessionId: newSessionId });
         return {
           status: "succeeded",
           handoffSessionId: newSessionId,
@@ -4037,6 +4370,8 @@ export function createAutomationService({
           automationRunId: runId,
         });
         updateRun(runId, { chat_session_id: session.id });
+        recordRunOrigin(rule.id, { sessionId: session.id });
+        noteRunFootprint(trigger, { sessionId: session.id, laneId });
         // Later steps can open this chat (`{{run.chatSessionId}}`).
         trigger.run = { ...trigger.run, id: trigger.run?.id ?? runId, chatSessionId: session.id, laneId };
         const result = await agentChatServiceRef.runSessionTurn({
@@ -4101,6 +4436,32 @@ export function createAutomationService({
     return { status: "skipped", output: `Unknown action type '${action.type}'` };
   };
 
+  /** The weekly brake's refusal for a built-in rule's agent steps (`handoff`, `agent-session`), or null. */
+  const legacyRuleQuotaRefusal = (
+    rule: AutomationRule,
+    actions: AutomationAction[],
+    trigger: TriggerContext,
+  ): string | null => {
+    for (const action of actions) {
+      let provider: string | null = null;
+      try {
+        if (action.type === "handoff") {
+          const target = trimToNull(action.targetModelId);
+          const descriptor = target ? getModelById(target) : undefined;
+          provider = descriptor ? resolveProviderGroupForModel(descriptor) : null;
+        } else if (action.type === "agent-session") {
+          provider = resolveAutomationModelDescriptor(rule, action).providerGroup;
+        }
+      } catch {
+        // An unknown model fails in its own step with its own message.
+        provider = null;
+      }
+      const refusal = provider ? weeklyQuotaRefusal(provider, trigger) : null;
+      if (refusal) return refusal;
+    }
+    return null;
+  };
+
   const runLegacyRule = async (
     rule: AutomationRule,
     trigger: TriggerContext,
@@ -4129,9 +4490,17 @@ export function createAutomationService({
     let heldForMovedChat = false;
     let completedActionBeforeOrAfterHold = false;
     try {
+      // The weekly brake, before any step makes a lane or a chat: every step
+      // that starts an agent asks for its own model's provider.
+      const quotaRefusal = legacyRuleQuotaRefusal(rule, actions, trigger);
+      if (quotaRefusal) {
+        runStatus = "failed";
+        runError = quotaRefusal;
+        aborting = true;
+      }
       // On ADE Cloud the run's lane comes first, alone on its own computer;
       // the steps after it (ADE actions) run here. No lane, no steps.
-      if (automationCloudTarget(rule.execution) && resolveExecutionKind(rule) === "built-in") {
+      if (!aborting && automationCloudTarget(rule.execution) && resolveExecutionKind(rule) === "built-in") {
         try {
           const started = await startRunOnAdeCloud({ rule, trigger, runId: run.id, chat: null });
           trigger.laneName = started.laneName;
@@ -4475,9 +4844,15 @@ export function createAutomationService({
 
       const setupActionId = runId ? insertAction(runId, -1, "lane-setup") : null;
       try {
-        const { laneId, laneName } = rule.execution?.laneMode === "pr-branch"
+        const prBranch = rule.execution?.laneMode === "pr-branch";
+        const { laneId, laneName } = prBranch
           ? await resolvePrBranchLaneForRun(rule, trigger)
           : await createLaneForRun(rule, trigger);
+        // A lane made for this run is the rule's own: its commits, pushes and
+        // the PR from its branch never start the rule again. A PR branch's
+        // lane is the PR author's, so only the run's echo window covers it.
+        if (!prBranch) recordRunOrigin(rule.id, { laneId, branch: resolveLaneBranch(laneId) });
+        noteRunFootprint(trigger, { laneId });
         if (setupActionId) {
           finishAction({
             id: setupActionId,
@@ -4677,6 +5052,8 @@ export function createAutomationService({
         }
       }
       if (capModel?.authTypes.length && capModel.authTypes.every((type) => type === "local")) return null;
+      const quotaRefusal = weeklyQuotaRefusal(capProvider, args.trigger);
+      if (quotaRefusal) return quotaRefusal;
       const decision = await budgetCapServiceRef?.checkSpendCap({
         surface: "automation",
         provider: capProvider,
@@ -4709,6 +5086,8 @@ export function createAutomationService({
       emit({ type: "runs-updated", automationId: args.rule.id, runId: run.id });
       throw error;
     }
+    if (laneId) noteRunFootprint(args.trigger, { laneId });
+    if (boundChatId) noteRunFootprint(args.trigger, { sessionId: boundChatId });
     if (!laneId && !boundChatId && !cloudTarget) {
       const message = "No lane is available for this automation run.";
       updateRun(run.id, { ended_at: nowIso(), status: "failed", error_message: message });
@@ -4897,6 +5276,9 @@ export function createAutomationService({
         automationRunId: run.id,
       });
       sessionId = session.id;
+      // The rule never hears this chat again (its turn end, its settle).
+      recordRunOrigin(args.rule.id, { sessionId: session.id });
+      noteRunFootprint(args.trigger, { sessionId: session.id });
       await hooks?.onSessionCreated?.({ rule: args.rule, trigger: args.trigger, runId: run.id, sessionId: session.id, laneId: laneId! });
       updateRun(run.id, {
         chat_session_id: session.id,
@@ -5178,6 +5560,11 @@ export function createAutomationService({
     if (options.dryRun) {
       return await simulateDryRun(rule, trigger);
     }
+    const ceiling = claimEventRunSlot(rule, trigger);
+    if (ceiling) {
+      recordSuppressedRun(rule, trigger, ceiling.reason, ceiling.message);
+      return null;
+    }
     const budget = reserveRunBudget(rule);
     if (!budget) {
       logger.info("automations.trigger.suppressed", {
@@ -5195,6 +5582,7 @@ export function createAutomationService({
       }
       return null;
     }
+    const footprint = openRunFootprint(rule, trigger);
     try {
       const executionKind = resolveExecutionKind(rule);
       if (executionKind === "agent-session") return await dispatchAgentSessionRun({ rule, trigger, budget });
@@ -5203,6 +5591,7 @@ export function createAutomationService({
     } finally {
       // A no-op once either path settled; a refund when nothing ran at all.
       budget.release();
+      if (footprint) footprint.endedAt = Date.now();
     }
   };
 
@@ -5216,9 +5605,52 @@ export function createAutomationService({
        * False means another dispatch already took the event, so this one stops.
        */
       claimStart?: () => boolean;
+      /**
+       * A runaway guard turned the trigger away before it took a place in the
+       * queue (busy schedule, full queue, the rule's own echo). `claimStart`
+       * never ran, so an ingress event says so itself or a restart replays it.
+       */
+      onSuppressed?: (reason: string) => void;
     } = {},
   ): Promise<AutomationRun | null> => {
-    const { claimStart, ...runOptions } = options;
+    const { claimStart, onSuppressed, ...runOptions } = options;
+    if (!runOptions.dryRun && trigger.triggerType !== "manual") {
+      const pending = runDepthByAutomationId.get(rule.id) ?? 0;
+      // A schedule fire while the last one is still going (or waiting) is
+      // skipped, not queued: a run slower than its cron would otherwise build
+      // a backlog that keeps an agent busy around the clock.
+      if (trigger.triggerType === "schedule" && pending > 0) {
+        logger.info("automations.schedule.skipped_busy", {
+          automationId: rule.id,
+          triggerIndex: trigger.scheduleTriggerIndex ?? null,
+          cron: trigger.scheduleCronExpression ?? null,
+          pending,
+        });
+        onSuppressed?.("busy");
+        return null;
+      }
+      if (pending > RULE_MAX_QUEUED_RUNS) {
+        recordSuppressedRun(
+          rule,
+          trigger,
+          "queue-full",
+          `'${rule.name}' already has a run going and ${pending - 1} more waiting. ${BRAND.NAME} dropped this trigger instead of queueing it.`,
+        );
+        onSuppressed?.("queue-full");
+        return null;
+      }
+      const selfCaused = selfCausedReason(rule, trigger);
+      if (selfCaused) {
+        logger.info("automations.trigger.suppressed", {
+          automationId: rule.id,
+          triggerType: trigger.triggerType,
+          reason: selfCaused,
+        });
+        onSuppressed?.(selfCaused);
+        return null;
+      }
+    }
+    runDepthByAutomationId.set(rule.id, (runDepthByAutomationId.get(rule.id) ?? 0) + 1);
     const previous = runQueuesByAutomationId.get(rule.id) ?? Promise.resolve();
     const queued = previous
       .catch(() => undefined)
@@ -5284,6 +5716,9 @@ export function createAutomationService({
     try {
       return await queued;
     } finally {
+      const depth = (runDepthByAutomationId.get(rule.id) ?? 1) - 1;
+      if (depth > 0) runDepthByAutomationId.set(rule.id, depth);
+      else runDepthByAutomationId.delete(rule.id);
       if (runQueuesByAutomationId.get(rule.id) === queued) {
         runQueuesByAutomationId.delete(rule.id);
       }
@@ -5923,12 +6358,24 @@ export function createAutomationService({
     });
 
     let firstError: string | null = null;
+    const suppressed: string[] = [];
     for (const rule of matched) {
       try {
-        await runRule(rule, trigger, { claimStart: () => claimIngressRunStart(eventId, runClaim) });
+        await runRule(rule, trigger, {
+          claimStart: () => claimIngressRunStart(eventId, runClaim),
+          onSuppressed: (reason) => suppressed.push(`${rule.name}: ${reason}`),
+        });
       } catch (error) {
         firstError = firstError ?? (error instanceof Error ? error.message : String(error));
       }
+    }
+    // Every matching rule turned it away before starting: the event is
+    // finished (ignored), so a restart does not replay it as never started.
+    if (!firstError && suppressed.length === matched.length) {
+      updateIngressEvent(eventId, {
+        status: "ignored",
+        summary: `Skipped by ${BRAND.NAME}'s runaway guard (${suppressed.join("; ")}).`,
+      });
     }
     if (firstError) {
       updateIngressEvent(eventId, {
@@ -5987,12 +6434,16 @@ export function createAutomationService({
    * lanes with `daex`). More than `LANE_CREATED_BURST_LIMIT` lanes in a minute
    * that a rule would hear pauses the trigger, and it stays paused until no
    * lane has come for `LANE_CREATED_QUIET_MS`, so a loop stops instead of
-   * running at the limit.
+   * running at the limit. A slower loop (just under the minute's limit) trips
+   * the hourly limit instead, with the same pause.
    */
   const LANE_CREATED_BURST_LIMIT = 12;
   const LANE_CREATED_BURST_WINDOW_MS = 60_000;
+  const LANE_CREATED_HOURLY_LIMIT = 30;
+  const LANE_CREATED_HOURLY_WINDOW_MS = 60 * 60_000;
   const LANE_CREATED_QUIET_MS = 10 * 60_000;
   let laneCreatedDispatches: number[] = [];
+  let laneCreatedHourDispatches: number[] = [];
   let laneCreatedPausedUntil = 0;
 
   return {
@@ -6000,8 +6451,10 @@ export function createAutomationService({
 
     bindRuntime(args: {
       budgetCapService?: ReturnType<typeof createBudgetCapService>;
+      readWeeklyQuota?: AutomationWeeklyQuotaReader | null;
     }) {
       budgetCapServiceRef = args.budgetCapService ?? budgetCapServiceRef;
+      if (args.readWeeklyQuota !== undefined) readWeeklyQuotaRef = args.readWeeklyQuota;
     },
 
     bindAdeActionRegistry(registry: AutomationAdeActionRegistry | null) {
@@ -6646,13 +7099,21 @@ export function createAutomationService({
         return;
       }
       laneCreatedDispatches = laneCreatedDispatches.filter((at) => now - at < LANE_CREATED_BURST_WINDOW_MS);
-      if (laneCreatedDispatches.length >= LANE_CREATED_BURST_LIMIT) {
+      laneCreatedHourDispatches = laneCreatedHourDispatches.filter((at) => now - at < LANE_CREATED_HOURLY_WINDOW_MS);
+      const overMinute = laneCreatedDispatches.length >= LANE_CREATED_BURST_LIMIT;
+      if (overMinute || laneCreatedHourDispatches.length >= LANE_CREATED_HOURLY_LIMIT) {
         laneCreatedPausedUntil = now + LANE_CREATED_QUIET_MS;
         laneCreatedDispatches = [];
-        logger.error("automations.lane_created.paused", { laneId: args.laneId, limit: LANE_CREATED_BURST_LIMIT });
+        laneCreatedHourDispatches = [];
+        logger.error("automations.lane_created.paused", {
+          laneId: args.laneId,
+          window: overMinute ? "minute" : "hour",
+          limit: overMinute ? LANE_CREATED_BURST_LIMIT : LANE_CREATED_HOURLY_LIMIT,
+        });
         return;
       }
       laneCreatedDispatches.push(now);
+      laneCreatedHourDispatches.push(now);
       const keywords = dedupeStrings([args.folder]);
       void dispatchTrigger({
         triggerType: "lane.created",

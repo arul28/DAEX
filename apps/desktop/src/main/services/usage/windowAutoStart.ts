@@ -31,6 +31,8 @@ import {
   codexStandardSpeedFlags,
 } from "../../../shared/backgroundUtilityModel";
 import { usageAccountId } from "./usageAccountId";
+import { codexDisableConfiguredMcpArgs } from "../mcp/codexMcpOff";
+import { WEEKLY_QUOTA_AUTO_RESUME_FLOOR_PERCENT } from "../../../shared/chatAutoResume";
 
 const AUTOSTART_DELAY_MS = 5_000;
 const AUTOSTART_TIMEOUT_MS = 60_000;
@@ -47,6 +49,57 @@ const RESET_DRIFT_SLACK_MS = 2 * 60_000;
  * poll into another CLI launch.
  */
 const EARLY_START_COOLDOWN_MS = 15 * 60_000;
+/**
+ * No new five-hour window for an account whose weekly (or monthly) window has
+ * this much or less left: opening one would only invite more spend from a
+ * week that is almost gone. Same floor as unattended auto-resume.
+ */
+const AUTOSTART_LONG_WINDOW_FLOOR_PERCENT = WEEKLY_QUOTA_AUTO_RESUME_FLOOR_PERCENT;
+/** Enough of stdout to hold the CLI's final usage line; the reply is one word. */
+const MAX_CAPTURED_STDOUT_CHARS = 256_000;
+
+/** Tokens one window-opening request spent, as the CLI reported them. */
+export type WindowAutoStartUsage = {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheReadTokens: number | null;
+};
+
+const LONG_WINDOW_TYPES = new Set(["weekly", "monthly", "weekly_oauth_apps", "weekly_cowork"]);
+
+function tokenCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null;
+}
+
+/**
+ * Token usage from a window-opening request's stdout: Codex `exec --json`
+ * prints JSONL whose `turn.completed` event carries `usage`
+ * (`input_tokens`, `cached_input_tokens`, `output_tokens`); Claude
+ * `-p --output-format json` prints one result object with `usage`
+ * (`input_tokens`, `cache_read_input_tokens`, `output_tokens`).
+ */
+export function parseWindowAutoStartUsage(stdout: string): WindowAutoStartUsage | null {
+  let found: WindowAutoStartUsage | null = null;
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const usage = parsed.usage && typeof parsed.usage === "object" ? parsed.usage as Record<string, unknown> : null;
+    if (!usage) continue;
+    if (parsed.type !== "turn.completed" && parsed.type !== "result") continue;
+    found = {
+      inputTokens: tokenCount(usage.input_tokens),
+      outputTokens: tokenCount(usage.output_tokens),
+      cacheReadTokens: tokenCount(usage.cached_input_tokens) ?? tokenCount(usage.cache_read_input_tokens),
+    };
+  }
+  return found;
+}
 
 export type AutoStartTimerState = {
   provider: ProviderInstanceProvider;
@@ -64,6 +117,17 @@ export type WindowAutoStartDependencies = {
   resolveClaudeExecutable?: typeof resolveClaudeCodeExecutable;
   resolveCodexExecutable?: typeof resolveCodexExecutable;
   requestQuotaRefresh?: () => Promise<unknown> | unknown;
+  /**
+   * The tokens each window-opening request spent, so the background ping is
+   * accounted like any other call instead of vanishing from usage.
+   */
+  recordUsage?: (entry: {
+    provider: AutoStartProvider;
+    instanceId: string;
+    model: string;
+    ok: boolean;
+    durationMs: number;
+  } & WindowAutoStartUsage) => void;
 };
 
 type AutoStartTimer = AutoStartTimerState & {
@@ -86,7 +150,7 @@ type AutoStartTimer = AutoStartTimerState & {
 type WindowOpener = {
   model: string;
   resolveExecutable: (env: NodeJS.ProcessEnv) => { path: string };
-  args: (model: string) => string[];
+  args: (model: string, env: NodeJS.ProcessEnv, cwd: string) => string[];
 };
 
 /** Every window of this account in the snapshot. */
@@ -103,6 +167,26 @@ function accountWindows(
     (window) => window.provider === provider
       && (window.accountId === accountId || (account?.id && window.accountId === account.id)),
   );
+}
+
+/**
+ * Percent left in the account's tightest weekly/monthly window, or null when
+ * the snapshot holds none (a plan without one, or no reading yet).
+ */
+function longWindowRemainingPercent(
+  snapshot: UsageSnapshot,
+  provider: AutoStartProvider,
+  instanceId: string,
+  nowMs: number,
+): number | null {
+  let maxUsed: number | null = null;
+  for (const window of accountWindows(snapshot, provider, instanceId)) {
+    if (!LONG_WINDOW_TYPES.has(window.windowType) || window.unlimited || !Number.isFinite(window.percentUsed)) continue;
+    const resetMs = Date.parse(window.resetsAt);
+    if (Number.isFinite(resetMs) && resetMs <= nowMs) continue;
+    maxUsed = maxUsed == null ? window.percentUsed : Math.max(maxUsed, window.percentUsed);
+  }
+  return maxUsed == null ? null : Math.max(0, 100 - maxUsed);
 }
 
 /** The account's window that auto-start watches (`AUTOSTART_WINDOW_TYPE`). */
@@ -155,19 +239,24 @@ export function createWindowAutoStartScheduler({
   resolveClaudeExecutable = resolveClaudeCodeExecutable,
   resolveCodexExecutable: resolveCodexExecutableFn = resolveCodexExecutable,
   requestQuotaRefresh,
+  recordUsage,
 }: WindowAutoStartDependencies) {
   const openers: Record<AutoStartProvider, WindowOpener> = {
     claude: {
       model: BACKGROUND_UTILITY_CLAUDE_CLI_MODEL,
       resolveExecutable: (env) => resolveClaudeExecutable({ env }),
+      // JSON so the result's `usage` can be recorded (`parseWindowAutoStartUsage`).
       args: (model) => ["-p", "Reply with OK.", "--model", model, "--effort", BACKGROUND_UTILITY_CLAUDE_REASONING_EFFORT,
-        "--output-format", "text", ...claudeBackgroundUtilityFlags(), "--no-session-persistence"],
+        "--output-format", "json", ...claudeBackgroundUtilityFlags(), "--no-session-persistence"],
     },
     codex: {
       model: BACKGROUND_UTILITY_CODEX_CLI_MODEL,
       resolveExecutable: (env) => resolveCodexExecutableFn({ env }),
-      args: (model) => ["exec", "-m", model, "-c", `model_reasoning_effort=${BACKGROUND_UTILITY_CODEX_REASONING_EFFORT}`,
-        ...codexStandardSpeedFlags(), "--ephemeral", "--skip-git-repo-check", "Reply with OK."],
+      // MCP off: a one-word ping must not boot the user's configured servers.
+      // `--json` prints the JSONL events whose `turn.completed` carries usage.
+      args: (model, env, cwd) => ["exec", "-m", model, "-c", `model_reasoning_effort=${BACKGROUND_UTILITY_CODEX_REASONING_EFFORT}`,
+        ...codexStandardSpeedFlags(), ...codexDisableConfiguredMcpArgs(env, cwd),
+        "--ephemeral", "--skip-git-repo-check", "--json", "Reply with OK."],
     },
   };
   const timers = new Map<string, AutoStartTimer>();
@@ -242,7 +331,10 @@ export function createWindowAutoStartScheduler({
     });
   };
 
-  const runRequest = async (state: AutoStartTimer, opener: WindowOpener): Promise<boolean> => {
+  const runRequest = async (
+    state: AutoStartTimer,
+    opener: WindowOpener,
+  ): Promise<{ ok: boolean; usage: WindowAutoStartUsage | null }> => {
     const accountEnv = {
       ...process.env,
       ...providerInstanceEnvPatch({
@@ -255,20 +347,22 @@ export function createWindowAutoStartScheduler({
     const env = state.provider === "claude" ? withClaudePassEnv({ ...accountEnv, ...claudeBackgroundUtilityEnv() }) : accountEnv;
     try {
       const resolved = opener.resolveExecutable(env);
-      const invocation = resolveCliSpawnInvocation(resolved.path, opener.args(opener.model), env);
+      const cwd = os.tmpdir();
+      const invocation = resolveCliSpawnInvocation(resolved.path, opener.args(opener.model, env, cwd), env);
       const options: SpawnOptions = {
         env,
-        cwd: os.tmpdir(),
-        stdio: "ignore",
+        cwd,
+        stdio: ["ignore", "pipe", "ignore"],
         windowsHide: true,
         ...(invocation.windowsVerbatimArguments !== undefined
           ? { windowsVerbatimArguments: invocation.windowsVerbatimArguments }
           : {}),
       };
       const child = spawnProcess(invocation.command, invocation.args, options);
-      return await waitForChild(child);
+      const { ok, stdout } = await waitForChild(child);
+      return { ok, usage: parseWindowAutoStartUsage(stdout) };
     } catch {
-      return false;
+      return { ok: false, usage: null };
     }
   };
 
@@ -301,6 +395,21 @@ export function createWindowAutoStartScheduler({
       arm(state.provider, instance, currentWindow!);
       return;
     }
+    // A week that is almost spent gets no new five-hour window: the request
+    // itself costs tokens, and the open window only invites more spend.
+    const longWindowLeft = latestSnapshot
+      ? longWindowRemainingPercent(latestSnapshot, state.provider, state.instanceId, now)
+      : null;
+    if (longWindowLeft != null && longWindowLeft <= AUTOSTART_LONG_WINDOW_FLOOR_PERCENT) {
+      logger.info("usage.window_autostart_skipped", {
+        provider: state.provider,
+        instanceId: state.instanceId,
+        reason: "long_window_quota_low",
+        remainingPercent: Math.round(longWindowLeft),
+        early: state.early,
+      });
+      return;
+    }
     if (state.early) lastEarlyStartAtMs.set(key, now);
 
     const opener = openers[state.provider];
@@ -308,8 +417,9 @@ export function createWindowAutoStartScheduler({
     const runState = instance.configHome === state.configHome
       ? state
       : { ...state, configHome: instance.configHome };
-    const ok = await runRequest(runState, opener);
+    const { ok, usage } = await runRequest(runState, opener);
     const durationMs = Math.max(0, nowMs() - startedAt);
+    const tokens: WindowAutoStartUsage = usage ?? { inputTokens: null, outputTokens: null, cacheReadTokens: null };
     logger.info("usage.window_autostart", {
       provider: state.provider,
       instanceId: state.instanceId,
@@ -317,7 +427,24 @@ export function createWindowAutoStartScheduler({
       ok,
       early: state.early,
       durationMs,
+      ...tokens,
     });
+    try {
+      recordUsage?.({
+        provider: state.provider,
+        instanceId: state.instanceId,
+        model: opener.model,
+        ok,
+        durationMs,
+        ...tokens,
+      });
+    } catch (error) {
+      logger.warn("usage.window_autostart_record_failed", {
+        provider: state.provider,
+        instanceId: state.instanceId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
     try {
       await requestQuotaRefresh?.();
     } catch (error) {
@@ -429,9 +556,15 @@ export function createWindowAutoStartScheduler({
   return { onSnapshot, onWindowReset, getAutoStartState, dispose };
 }
 
-function waitForChild(child: ChildProcess): Promise<boolean> {
+function waitForChild(child: ChildProcess): Promise<{ ok: boolean; stdout: string }> {
   return new Promise((resolve) => {
     let settled = false;
+    let stdout = "";
+    child.stdout?.setEncoding?.("utf8");
+    child.stdout?.on("data", (chunk: string | Buffer) => {
+      if (stdout.length >= MAX_CAPTURED_STDOUT_CHARS) return;
+      stdout += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    });
     const timeout = setTimeout(() => {
       terminateProcessTree(child);
       finish(false);
@@ -441,7 +574,7 @@ function waitForChild(child: ChildProcess): Promise<boolean> {
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
-      resolve(ok);
+      resolve({ ok, stdout });
     };
     child.once("error", () => finish(false));
     child.once("close", (code) => finish(code === 0));

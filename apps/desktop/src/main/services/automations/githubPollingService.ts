@@ -300,7 +300,18 @@ export function createGithubPollingService(args: GithubPollingServiceArgs) {
     repo: RepoRef,
     triggerType: AutomationTriggerType,
     eventKey: string,
-    ctx: { issue?: AutomationTriggerIssueContext; pr?: AutomationTriggerPrContext; summary: string; rawPayload?: Record<string, unknown> },
+    ctx: {
+      issue?: AutomationTriggerIssueContext;
+      pr?: AutomationTriggerPrContext;
+      summary: string;
+      rawPayload?: Record<string, unknown>;
+      /**
+       * Who did it, when that is not the issue's or PR's author: a comment's
+       * or review's writer. Rules filter on it, and the runaway guard needs
+       * the comment's real author to tell a run's own comment from a person's.
+       */
+      actor?: string | null;
+    },
   ) => {
     try {
       await automationService.dispatchIngressTrigger({
@@ -309,7 +320,7 @@ export function createGithubPollingService(args: GithubPollingServiceArgs) {
         triggerType,
         eventName: triggerType,
         summary: ctx.summary,
-        author: ctx.issue?.author ?? ctx.pr?.author ?? null,
+        author: ctx.actor?.trim() || (ctx.issue?.author ?? ctx.pr?.author ?? null),
         labels: ctx.issue?.labels ?? ctx.pr?.labels ?? [],
         branch: ctx.pr?.headBranch ?? null,
         targetBranch: ctx.pr?.baseBranch ?? null,
@@ -568,7 +579,8 @@ export function createGithubPollingService(args: GithubPollingServiceArgs) {
             issue: isPr ? undefined : { ...(ctx as AutomationTriggerIssueContext), body: comment.body },
             pr: isPr ? { ...(ctx as AutomationTriggerPrContext), body: comment.body } : undefined,
             summary: `${isPr ? "PR" : "Issue"} #${issueNumber} commented by ${comment.user?.login ?? "unknown"}`,
-            rawPayload: { commentId: comment.id, body: comment.body },
+            rawPayload: { commentId: comment.id, body: comment.body, author: comment.user?.login ?? null },
+            actor: comment.user?.login ?? null,
           },
         );
       }
@@ -599,7 +611,8 @@ export function createGithubPollingService(args: GithubPollingServiceArgs) {
         await dispatch(repo, "github.pr_review_submitted", `${repoSlug(repo)}#${prNumber}:review:${review.id}`, {
           pr: { ...ctx, body: review.body ?? undefined },
           summary: `PR #${prNumber} review submitted by ${review.user?.login ?? "unknown"}`,
-          rawPayload: { reviewId: review.id, state: review.state ?? null, body: review.body ?? null },
+          rawPayload: { reviewId: review.id, state: review.state ?? null, body: review.body ?? null, author: review.user?.login ?? null },
+          actor: review.user?.login ?? null,
         });
       }
       const current = reviewCursors.get(key);

@@ -1238,8 +1238,18 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
     },
     launchCli: async (
       args: AgentChatLaunchCliArgs,
-    ): Promise<AgentChatLaunchCliResult> =>
-      launchAgentChatCli(args, {
+    ): Promise<AgentChatLaunchCliResult> => {
+      const spawnCallerId = args?.runtimeActor?.kind === "agent"
+        ? args.runtimeActor.chatSessionId?.trim() || null
+        : null;
+      if (spawnCallerId) {
+        agentChatService.checkAgentCliSpawnAllowed?.(spawnCallerId, {
+          provider: args.provider,
+          modelId: args.model ?? null,
+          instanceId: args.instanceId ?? null,
+        });
+      }
+      const result = await launchAgentChatCli(args, {
         laneService: requireService(
           runtime.laneService,
           "Lane service not available.",
@@ -1249,7 +1259,10 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
           "Terminal service not available.",
         ),
         pickAccount: (provider, modelId) => agentChatService.pickNewCliSessionAccount(provider, modelId),
-      }),
+      });
+      if (spawnCallerId) agentChatService.noteAgentCliSpawn?.(spawnCallerId);
+      return result;
+    },
     // Object form `{ laneId?, ...options }`, or the desktop's positional
     // `argsList [laneId?, options?]`.
     listSessions: (args?: unknown, positionalOptions?: unknown) => {
