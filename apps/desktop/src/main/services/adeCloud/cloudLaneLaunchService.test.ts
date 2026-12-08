@@ -467,3 +467,110 @@ describe("a cloud chat launch's model", () => {
     expect(await savedModel(create)).toEqual(expected);
   });
 });
+
+describe("renamed repository canonicalization on desktop cloud launch", () => {
+  it("canonicalizes an old renamed GitHub origin to the live project's current address for preflight and launch state", async () => {
+    const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-home-rename-"));
+    const recordsDir = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-lane-launch-rename-"));
+    const prevAdeHome = process.env.ADE_HOME;
+    try {
+      fs.writeFileSync(path.join(adeHome, "account-projects.json"), JSON.stringify({
+        version: 1,
+        userId: "user_test",
+        cursor: 1,
+        projects: {
+          ap_daex: {
+            id: "ap_daex",
+            host: "github.com",
+            repoId: 1154710805,
+            repoKey: "repo:github.com/arul28/daex",
+            owner: "arul28",
+            name: "DAEX",
+            defaultBranch: "main",
+            addedAt: 1,
+            removedAt: null,
+            mergedInto: null,
+            aliases: ["repo:github.com/arul28/ade", "repo:github.com/arul28/daex"],
+            copies: [],
+          },
+          ap_idless: {
+            id: "ap_idless",
+            host: "github.com",
+            repoId: null,
+            repoKey: "repo:github.com/acme/sprockets",
+            owner: "acme",
+            name: "sprockets",
+            defaultBranch: "main",
+            addedAt: 1,
+            removedAt: null,
+            mergedInto: null,
+            aliases: ["repo:github.com/acme/cogs", "repo:github.com/acme/sprockets"],
+            copies: [],
+          },
+        },
+        firstFill: null,
+        fills: {},
+        published: null,
+        publishFailures: null,
+        mainCheckouts: [],
+        repoLookups: {},
+      }), "utf8");
+      process.env.ADE_HOME = adeHome;
+
+      const preflightOrigins: string[] = [];
+      const service = createCloudLaneLaunchService({
+        recordsDir,
+        logger: quiet,
+        emit: () => undefined,
+        creator: { client: async () => null, directoryBaseUrl: () => null, getAccountToken: async () => null },
+        removeAccountMachine: async () => undefined,
+        gitPreflight: async (originUrl: string) => {
+          preflightOrigins.push(originUrl);
+          return { ok: true, via: "github_app" };
+        },
+        resumeDelayMs: 60 * 60_000,
+      } as unknown as CloudLaneLaunchDeps);
+      services.push(service);
+
+      const renamedLaunchId = "33333333-4444-4555-8666-777777777777";
+      const renamedSnapshot = await service.start({
+        originUrl: "https://github.com/arul28/ADE.git",
+        args: {
+          launchId: renamedLaunchId,
+          kind: "lane",
+          mode: "background",
+          prompt: "",
+          cloud: { sizeId: "small" },
+        },
+      } as never);
+      expect(renamedSnapshot.cloud?.projectOrigin).toBe("github.com/arul28/daex");
+      const savedRenamed = JSON.parse(fs.readFileSync(path.join(recordsDir, `${renamedLaunchId}.json`), "utf8"));
+      expect(savedRenamed.project).toEqual({
+        identity: "github.com/arul28/daex",
+        cloneUrl: "https://github.com/arul28/daex.git",
+        repoName: "daex",
+      });
+      expect(preflightOrigins[0]).toBe("https://github.com/arul28/daex.git");
+
+      // An alias without a verified GitHub repoId stays exact.
+      const idlessLaunchId = "44444444-5555-4666-8777-888888888888";
+      const idlessSnapshot = await service.start({
+        originUrl: "https://github.com/acme/cogs.git",
+        args: {
+          launchId: idlessLaunchId,
+          kind: "lane",
+          mode: "background",
+          prompt: "",
+          cloud: { sizeId: "small" },
+        },
+      } as never);
+      expect(idlessSnapshot.cloud?.projectOrigin).toBe("github.com/acme/cogs");
+      expect(preflightOrigins[1]).toBe("https://github.com/acme/cogs.git");
+    } finally {
+      if (prevAdeHome === undefined) delete process.env.ADE_HOME;
+      else process.env.ADE_HOME = prevAdeHome;
+      fs.rmSync(adeHome, { recursive: true, force: true });
+      fs.rmSync(recordsDir, { recursive: true, force: true });
+    }
+  });
+});

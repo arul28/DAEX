@@ -14882,6 +14882,65 @@ describe("a repository renamed on GitHub", () => {
     freeTheComputers();
     expect(await cloned("cli-1", "m2")).toBe("github.com/acme/cogs");
   });
+
+  it("direct cloud launches canonicalize a renamed repository's old origin (including with accountProjectId) and leave id-less aliases untouched", async () => {
+    // Free seeded computers so each launch has room on the plan.
+    harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted' where deleted_at is null", NOW);
+    const startLaunch = async (launchId: string, project: Record<string, unknown>) => {
+      const response = await harness.send(OWNER, "POST", "/cloud/launches", {
+        launchId,
+        kind: "lane",
+        sizeId: "small",
+        project,
+        lane: { id: launchId, name: "Renamed Repo Launch" },
+      });
+      expect([response.status, response.status === 201 ? null : await response.clone().text()]).toEqual([201, null]);
+      const row = harness.row("select project_origin, request_json from cloud_launches where launch_id = ?", launchId);
+      const parsed = JSON.parse(String(row.request_json)) as { project: { origin: string } };
+      return { projectOrigin: row.project_origin, requestOrigin: parsed.project.origin };
+    };
+
+    // 1. Direct origin launch with old renamed name resolves to current canonical address.
+    const fromOldOrigin = await startLaunch("11111111-1111-4111-8111-111111111111", { origin: "https://github.com/acme/widgets.git" });
+    expect(fromOldOrigin).toEqual({ projectOrigin: "github.com/acme/gadgets", requestOrigin: "github.com/acme/gadgets" });
+
+    // 2. Launching with both accountProjectId and an old renamed origin accepts the alias and canonicalizes.
+    harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted' where deleted_at is null", NOW);
+    const fromProjectAndAlias = await startLaunch("22222222-2222-4222-8222-222222222222", {
+      accountProjectId: "ap_gadgets",
+      origin: "https://github.com/acme/widgets.git",
+    });
+    expect(fromProjectAndAlias).toEqual({ projectOrigin: "github.com/acme/gadgets", requestOrigin: "github.com/acme/gadgets" });
+
+    // 3. Launching with accountProjectId and an unrelated repo origin is still rejected.
+    const mismatched = await harness.send(OWNER, "POST", "/cloud/launches", {
+      launchId: "33333333-3333-4333-8333-333333333333",
+      kind: "lane",
+      sizeId: "small",
+      project: { accountProjectId: "ap_gadgets", origin: "https://github.com/acme/widgets-tools.git" },
+      lane: { id: "33333333-3333-4333-8333-333333333333", name: "Wrong Repo" },
+    });
+    expect(mismatched.status).toBe(400);
+
+    // 4. An alias joined only by address (no GitHub repo_id) stays exact.
+    harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted' where deleted_at is null", NOW);
+    const fromIdlessAlias = await startLaunch("44444444-4444-4444-8444-444444444444", { origin: "https://github.com/acme/cogs.git" });
+    expect(fromIdlessAlias).toEqual({ projectOrigin: "github.com/acme/cogs", requestOrigin: "github.com/acme/cogs" });
+
+    // 5. Bot launches also canonicalize a renamed repository's old origin.
+    harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted' where deleted_at is null", NOW);
+    harness.insert("cloud_settings", { key: CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, value: "1.2.140", updated_at: NOW });
+    const botLaunchId = "55555555-5555-4555-8555-555555555555";
+    const botRes = await harness.send(OWNER, "POST", "/cloud/launches", {
+      launchId: botLaunchId,
+      kind: "bot",
+      sizeId: "small",
+      bot: { botId: `bot_${"b".repeat(26)}`, name: "Scout", projectOrigin: "https://github.com/acme/widgets.git" },
+    });
+    expect([botRes.status, botRes.status === 201 ? null : await botRes.clone().text()]).toEqual([201, null]);
+    const botRow = harness.row("select request_json from cloud_launches where launch_id = ?", botLaunchId);
+    expect((JSON.parse(String(botRow.request_json)) as { projectOrigin: string | null }).projectOrigin).toBe("github.com/acme/gadgets");
+  });
 });
 
 describe("deleted DAEX Cloud computer saved data cleanup and overview filtering", () => {
