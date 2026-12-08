@@ -179,23 +179,33 @@ export async function verifyCallerToken(token: string, env: CallerTokenEnv): Pro
 
 /**
  * Verifies an OIDC `id_token` issued alongside an OAuth `access_token` during
- * device sign-in and returns its Clerk session id (`sid`), or `null` when
- * either token fails verification, their subjects disagree, or `sid` is absent.
+ * device sign-in and returns its Clerk user id and session id (`sid`), or
+ * `null` when either token fails verification, their subjects disagree, `aud`
+ * does not include `CLERK_OAUTH_CLIENT_ID`, or `sid` is absent.
  */
 export async function verifyCallerIdTokenSessionId(
   args: { idToken: string; accessToken: string },
   env: CallerTokenEnv,
-): Promise<string | null> {
+): Promise<{ userId: string; sessionId: string } | null> {
   try {
+    const oauthClientId = typeof env.CLERK_OAUTH_CLIENT_ID === "string"
+      ? env.CLERK_OAUTH_CLIENT_ID.trim()
+      : "";
+    if (!oauthClientId) return null;
     const [accessPayload, idPayload] = await Promise.all([
       verifyCallerTokenPayload(args.accessToken, env),
       verifyCallerTokenPayload(args.idToken, env),
     ]);
     if (idPayload.sub !== accessPayload.sub) return null;
+    if (!audienceIncludes(idPayload.aud, oauthClientId)) return null;
+    if (Array.isArray(idPayload.aud) && idPayload.aud.length > 1 && idPayload.azp !== oauthClientId) {
+      return null;
+    }
     const sid = (idPayload as { sid?: unknown }).sid;
     if (typeof sid !== "string") return null;
     const trimmed = sid.trim();
-    return trimmed && trimmed.length <= 256 ? trimmed : null;
+    if (!trimmed || trimmed.length > 256) return null;
+    return { userId: accessPayload.sub as string, sessionId: trimmed };
   } catch {
     return null;
   }

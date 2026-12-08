@@ -981,13 +981,10 @@ export class FakeD1Database {
         return 1;
       }
       if (normalized.includes("set status = 'approved'")) {
-        const hasSession = normalized.includes("clerk_session_id = ?");
-        const deviceCodeIdx = hasSession ? 6 : 5;
-        const expiresAtIdx = hasSession ? 7 : 6;
         const row = this.deviceRows.find((entry) =>
-          entry.device_code === values[deviceCodeIdx]
+          entry.device_code === values[6]
           && entry.status === "pending"
-          && entry.expires_at > Number(values[expiresAtIdx])
+          && entry.expires_at > Number(values[7])
         );
         if (!row) return 0;
         row.status = "approved";
@@ -996,7 +993,7 @@ export class FakeD1Database {
         row.token_type = String(values[2]);
         row.expires_in = Number(values[3]);
         row.approved_at = Number(values[4]);
-        row.clerk_session_id = hasSession ? (values[5] == null ? null : String(values[5])) : null;
+        row.clerk_session_id = values[5] == null ? null : String(values[5]);
         row.code_verifier = null;
         row.oauth_state_hash = null;
         return 1;
@@ -1012,7 +1009,7 @@ export class FakeD1Database {
         row.consumed_at = Number(values[0]);
         row.access_token = null;
         row.refresh_token = null;
-        row.clerk_session_id = null;
+        if (normalized.includes("clerk_session_id = null")) row.clerk_session_id = null;
         return 1;
       }
       if (normalized.includes("set status = 'error'")) {
@@ -1036,7 +1033,7 @@ export class FakeD1Database {
         row.oauth_state_hash = null;
         row.access_token = null;
         row.refresh_token = null;
-        row.clerk_session_id = null;
+        if (normalized.includes("clerk_session_id = null")) row.clerk_session_id = null;
         return 1;
       }
       if (normalized.includes("set last_polled_at = ?, poll_interval_seconds = ?")) {

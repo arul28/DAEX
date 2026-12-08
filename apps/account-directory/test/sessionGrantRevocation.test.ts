@@ -7,7 +7,12 @@ import { handleRequest, type Env } from "../src/directory";
 import { handleJevBonusRequest } from "../src/jevBonus";
 import { handleLaneShareRequest } from "../src/laneShares/routes";
 import { handleLatestReleasesRequest } from "../src/latestReleases";
-import { MACHINE_KEY_HEADER, runMachineGrantRevokes } from "../src/machineGrants";
+import {
+  ACCOUNT_TOKEN_STALE_CODE,
+  MACHINE_KEY_HEADER,
+  MACHINE_SIGNED_OUT_CODE,
+  runMachineGrantRevokes,
+} from "../src/machineGrants";
 import { handleMusicDeveloperTokenRequest } from "../src/musicDeveloperToken";
 import { handleSignupAnalyticsRequest, type SignupAnalyticsEnv } from "../src/signupAnalytics";
 import { handleAccountSpendRequest } from "../src/spendCap/routes";
@@ -47,8 +52,10 @@ async function completeDeviceSignIn(
     idToken?: string;
     now: number;
     redeem?: boolean;
+    expectCallbackStatus?: number;
+    escrowGrant?: () => Promise<boolean>;
   },
-): Promise<{ deviceCode: string; tokenResponse: Response | null }> {
+): Promise<{ deviceCode: string; callbackResponse: Response; tokenResponse: Response | null }> {
   const created = await handleRequest(
     new Request("https://directory.test/device/code", {
       method: "POST",
@@ -87,15 +94,15 @@ async function completeDeviceSignIn(
     expires_in: 3600,
   }), { status: 200, headers: { "content-type": "application/json" } })) as typeof fetch;
 
-  const callback = await handleRequest(
+  const callbackResponse = await handleRequest(
     new Request(`https://directory.test/device/callback?code=code-1&state=${encodeURIComponent(state)}`),
     env,
     { now: () => args.now, fetchImpl: tokenExchange },
   );
-  expect(callback.status).toBe(200);
+  expect(callbackResponse.status).toBe(args.expectCallbackStatus ?? 200);
 
-  if (args.redeem === false) {
-    return { deviceCode: device.device_code, tokenResponse: null };
+  if (args.redeem === false || callbackResponse.status !== 200) {
+    return { deviceCode: device.device_code, callbackResponse, tokenResponse: null };
   }
 
   const tokenResponse = await handleRequest(
@@ -105,10 +112,16 @@ async function completeDeviceSignIn(
       body: JSON.stringify({ device_code: device.device_code, device_secret: DEVICE_SECRET }),
     }),
     env,
-    { now: () => args.now + 6_000 },
+    { now: () => args.now + 6_000, ...(args.escrowGrant ? { escrowGrant: args.escrowGrant } : {}) },
   );
   expect(tokenResponse.status).toBe(200);
-  return { deviceCode: device.device_code, tokenResponse };
+  return { deviceCode: device.device_code, callbackResponse, tokenResponse };
+}
+
+async function expectErrorCode(response: Response, status: number, code: string): Promise<void> {
+  expect(response.status).toBe(status);
+  const body = await response.json() as { code?: unknown };
+  expect(body.code).toBe(code);
 }
 
 describe("session-linked grant cleanup and signed-out route enforcement", () => {
@@ -117,7 +130,7 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
     vi.restoreAllMocks();
   });
 
-  function makeEnv() {
+  function makeEnv(options: { relayStatus?: () => number } = {}) {
     const db = sqliteD1();
     const relayDeletes: string[] = [];
     const env: Env & SignupAnalyticsEnv = {
@@ -134,18 +147,28 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
       ACTIVITY_RELAY: {
         fetch: (async (input: RequestInfo | URL) => {
           relayDeletes.push(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
-          return new Response("{}", { status: 200 });
+          return new Response("{}", { status: options.relayStatus ? options.relayStatus() : 200 });
         }) as typeof fetch,
       },
     };
     return { db, env, relayDeletes };
   }
 
-  it("links verified id_token sid on device sign-in and revokes grant + signs out machine on session.revoked", async () => {
+  it("links verified id_token sid on device sign-in, revokes grant, removes machine row, and upserts push-relay sign-out on session.revoked", async () => {
     const { db, env, relayDeletes } = makeEnv();
     const now = Date.now();
     const accessToken = await mintToken({ sub: "user_1", audience: OAUTH_CLIENT_ID });
     const idToken = await mintToken({ sub: "user_1", audience: [OAUTH_CLIENT_ID], sid: "sess_abc123" });
+
+    db.exec(
+      "insert into machines (user_id, machine_key, name, device_id, last_seen_at, created_at) values (?, ?, ?, ?, ?, ?)",
+      "user_1",
+      "machine-1",
+      "MacBook",
+      "dev-1",
+      now,
+      now,
+    );
 
     await completeDeviceSignIn(env, {
       machineKey: "machine-1",
@@ -155,17 +178,15 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
       now,
     });
 
-    const grantsBefore = db.rows("select user_id, machine_key, clerk_session_id from machine_grants");
-    expect(grantsBefore).toEqual([{ user_id: "user_1", machine_key: "machine-1", clerk_session_id: "sess_abc123" }]);
-    const authRows = db.rows("select status, clerk_session_id from device_authorizations");
-    expect(authRows).toEqual([{ status: "consumed", clerk_session_id: null }]);
+    expect(db.rows("select user_id, machine_key, clerk_session_id from machine_grants")).toEqual([
+      { user_id: "user_1", machine_key: "machine-1", clerk_session_id: "sess_abc123" },
+    ]);
 
     const revokedAtClerk: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       if (url.includes("/oauth_applications/oa_test_app/revoke_token")) {
-        const body = JSON.parse(String(init?.body)) as { token: string };
-        revokedAtClerk.push(body.token);
+        revokedAtClerk.push((JSON.parse(String(init?.body)) as { token: string }).token);
         return new Response(null, { status: 204 });
       }
       throw new Error(`unexpected fetch ${url}`);
@@ -184,46 +205,69 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
     });
     expect(revokedAtClerk).toEqual(["rt_machine_1"]);
     expect(db.rows("select * from machine_grants")).toEqual([]);
-    expect(db.rows("select user_id, machine_key, reason, sign_out from revoked_machines")).toEqual([
-      { user_id: "user_1", machine_key: "machine-1", reason: "session_revoked", sign_out: 1 },
+    expect(db.rows("select * from machines where machine_key = ?", "machine-1")).toEqual([]);
+    expect(db.rows("select user_id, machine_key, device_id, reason, sign_out from revoked_machines")).toEqual([
+      { user_id: "user_1", machine_key: "machine-1", device_id: "dev-1", reason: "session_revoked", sign_out: 1 },
     ]);
-    expect(relayDeletes).toEqual(["https://relay.test/directory/accounts/user_1/machines/machine-1"]);
+    expect(relayDeletes).toEqual(["https://relay.test/directory/accounts/user_1/machines/machine-1?upsert=1"]);
   });
 
-  it("ignores id_token sid when subject disagrees with access_token subject", async () => {
+  it("ignores id_token sid when subject disagrees or aud lacks CLERK_OAUTH_CLIENT_ID", async () => {
     const { db, env } = makeEnv();
     const now = Date.now();
     const accessToken = await mintToken({ sub: "user_1", audience: OAUTH_CLIENT_ID });
-    const mismatchedIdToken = await mintToken({ sub: "user_other", audience: [OAUTH_CLIENT_ID], sid: "sess_other" });
+    const mismatchedSubIdToken = await mintToken({ sub: "user_other", audience: [OAUTH_CLIENT_ID], sid: "sess_other" });
+    const missingAudIdToken = await mintToken({ sub: "user_1", sid: "sess_no_aud" });
 
-    await completeDeviceSignIn(env, {
-      machineKey: "machine-2",
-      accessToken,
-      refreshToken: "rt_machine_2",
-      idToken: mismatchedIdToken,
-      now,
-    });
+    await completeDeviceSignIn(env, { machineKey: "machine-2", accessToken, refreshToken: "rt_2", idToken: mismatchedSubIdToken, now });
+    await completeDeviceSignIn(env, { machineKey: "machine-3", accessToken, refreshToken: "rt_3", idToken: missingAudIdToken, now: now + 10_000 });
 
-    expect(db.rows("select machine_key, clerk_session_id from machine_grants")).toEqual([
+    expect(db.rows("select machine_key, clerk_session_id from machine_grants order by machine_key")).toEqual([
       { machine_key: "machine-2", clerk_session_id: null },
+      { machine_key: "machine-3", clerk_session_id: null },
     ]);
   });
 
-  it("handles session.removed with data.id, revokes non-machine grants and unconsumed approvals, and spares machines with a newer active grant", async () => {
+  it("blocks early session revocation before callback and catches session-only logins past 10 grants", async () => {
     const { db, env } = makeEnv();
     const now = Date.now();
     const accessToken = await mintToken({ sub: "user_1", audience: OAUTH_CLIENT_ID });
-    const idTokenOld = await mintToken({ sub: "user_1", audience: [OAUTH_CLIENT_ID], sid: "sess_old" });
-    const idTokenNew = await mintToken({ sub: "user_1", audience: [OAUTH_CLIENT_ID], sid: "sess_new" });
 
-    // Machine-A signs in on sess_old, then re-signs in on sess_new.
-    await completeDeviceSignIn(env, { machineKey: "machine-a", accessToken, refreshToken: "rt_old", idToken: idTokenOld, now });
-    await completeDeviceSignIn(env, { machineKey: "machine-a", accessToken, refreshToken: "rt_new", idToken: idTokenNew, now: now + 10_000 });
-    // Non-machine login on sess_old.
-    await completeDeviceSignIn(env, { machineKey: null, accessToken, refreshToken: "rt_cli", idToken: idTokenOld, now: now + 20_000 });
-    // Approved but not yet redeemed device code on sess_old.
-    await completeDeviceSignIn(env, { machineKey: "machine-unconsumed", accessToken, refreshToken: "rt_pending", idToken: idTokenOld, now: now + 30_000, redeem: false });
+    // Early webhook arrives BEFORE callback completes for sess_early.
+    const earlyWebhook = await handleSignupAnalyticsRequest(
+      signedWebhook({ type: "session.revoked", data: { user_id: "user_1", revoked_session_id: "sess_early" } }),
+      env,
+    );
+    expect(earlyWebhook.status).toBe(200);
+    expect(db.rows("select user_id, clerk_session_id from revoked_sessions")).toEqual([
+      { user_id: "user_1", clerk_session_id: "sess_early" },
+    ]);
 
+    const earlyIdToken = await mintToken({ sub: "user_1", audience: [OAUTH_CLIENT_ID], sid: "sess_early" });
+    await completeDeviceSignIn(env, {
+      machineKey: "machine-early",
+      accessToken,
+      refreshToken: "rt_early",
+      idToken: earlyIdToken,
+      now: now + 5_000,
+      expectCallbackStatus: 400,
+    });
+    // Refresh token was queued for Clerk revocation even though callback refused approval.
+    expect(db.rows("select machine_key, clerk_session_id, revoke_requested_at is not null as queued from machine_grants")).toEqual([
+      { machine_key: "machine-early", clerk_session_id: "sess_early", queued: 1 },
+    ]);
+
+    // 12 non-machine logins on sess_cli bypass MAX_GRANTS_PER_MACHINE (10) and all revoke together.
+    const cliIdToken = await mintToken({ sub: "user_1", audience: [OAUTH_CLIENT_ID], sid: "sess_cli" });
+    for (let i = 0; i < 12; i += 1) {
+      await completeDeviceSignIn(env, {
+        machineKey: null,
+        accessToken,
+        refreshToken: `rt_cli_${i}`,
+        idToken: cliIdToken,
+        now: now + 65_000 + i * 65_000,
+      });
+    }
     const revokedAtClerk: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -234,27 +278,90 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
       throw new Error(`unexpected fetch ${url}`);
     }));
 
-    const res = await handleSignupAnalyticsRequest(
+    const cliRes = await handleSignupAnalyticsRequest(
+      signedWebhook({ type: "session.removed", data: { id: "sess_cli", user_id: "user_1" } }),
+      env,
+    );
+    expect(cliRes.status).toBe(200);
+    expect(revokedAtClerk).toHaveLength(12);
+    expect(db.rows("select * from revoked_machines")).toEqual([]);
+  });
+
+  it("handles fallback grant upload session recovery, relay failure 502 retry, and sparing machines with a newer active grant", async () => {
+    let relayOk = false;
+    const { db, env } = makeEnv({ relayStatus: () => (relayOk ? 200 : 503) });
+    const now = Date.now();
+    const accessToken = await mintToken({ sub: "user_1", audience: OAUTH_CLIENT_ID });
+    const idTokenOld = await mintToken({ sub: "user_1", audience: [OAUTH_CLIENT_ID], sid: "sess_old" });
+    const idTokenNew = await mintToken({ sub: "user_1", audience: [OAUTH_CLIENT_ID], sid: "sess_new" });
+
+    // Machine-A signs in on sess_old, then re-signs in on sess_new.
+    await completeDeviceSignIn(env, { machineKey: "machine-a", accessToken, refreshToken: "rt_old", idToken: idTokenOld, now });
+    await completeDeviceSignIn(env, { machineKey: "machine-a", accessToken, refreshToken: "rt_new", idToken: idTokenNew, now: now + 10_000 });
+
+    // Machine-B's initial escrow fails, so it uploads its own grant via PUT /account/machines/machine-b/grant.
+    db.exec(
+      "insert into machines (user_id, machine_key, name, last_seen_at, created_at) values (?, ?, ?, ?, ?)",
+      "user_1",
+      "machine-b",
+      "Studio",
+      now,
+      now,
+    );
+    await completeDeviceSignIn(env, {
+      machineKey: "machine-b",
+      accessToken,
+      refreshToken: "rt_fallback",
+      idToken: idTokenOld,
+      now: now + 20_000,
+      escrowGrant: async () => false,
+    });
+    const uploadRes = await handleRequest(
+      new Request("https://directory.test/account/machines/machine-b/grant", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ refreshToken: "rt_fallback" }),
+      }),
+      env,
+    );
+    expect(uploadRes.status).toBe(204);
+
+    // First webhook attempt sees relay 503 -> returns 502 while keeping grants queued for retry.
+    const revokedAtClerk: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/oauth_applications/oa_test_app/revoke_token")) {
+        revokedAtClerk.push((JSON.parse(String(init?.body)) as { token: string }).token);
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    }));
+
+    const first = await handleSignupAnalyticsRequest(
       signedWebhook({ type: "session.removed", data: { id: "sess_old", user_id: "user_1" } }),
       env,
     );
-    expect(res.status).toBe(200);
-    expect(revokedAtClerk.sort()).toEqual(["rt_cli", "rt_old", "rt_pending"]);
+    expect(first.status).toBe(502);
+    // Grants are still preserved for retry, and machine-b is already marked signed out.
+    expect(db.rows("select machine_key from revoked_machines")).toEqual([{ machine_key: "machine-b" }]);
 
-    // machine-a keeps its newer sess_new grant and is NOT marked signed out;
-    // machine-unconsumed has no active grant left and IS marked signed out;
-    // non-machine login (machine_key = "") never writes to revoked_machines.
+    // Relay recovers -> webhook retry succeeds, revokes both rt_old and rt_fallback, and spares machine-a.
+    relayOk = true;
+    const second = await handleSignupAnalyticsRequest(
+      signedWebhook({ type: "session.removed", data: { id: "sess_old", user_id: "user_1" } }),
+      env,
+    );
+    expect(second.status).toBe(200);
+    expect(revokedAtClerk.sort()).toEqual(["rt_fallback", "rt_old"]);
     expect(db.rows("select machine_key, clerk_session_id from machine_grants")).toEqual([
       { machine_key: "machine-a", clerk_session_id: "sess_new" },
     ]);
     expect(db.rows("select machine_key, reason, sign_out from revoked_machines")).toEqual([
-      { machine_key: "machine-unconsumed", reason: "session_revoked", sign_out: 1 },
+      { machine_key: "machine-b", reason: "session_revoked", sign_out: 1 },
     ]);
-    const expiredUnconsumed = db.rows("select status, refresh_token, clerk_session_id from device_authorizations where machine_key = ?", "machine-unconsumed");
-    expect(expiredUnconsumed).toEqual([{ status: "expired", refresh_token: null, clerk_session_id: null }]);
   });
 
-  it("retries failed Clerk revocation on the minute cron", async () => {
+  it("retries failed Clerk revocation on the minute cron and prunes old revoked_sessions", async () => {
     const { db, env } = makeEnv();
     const now = Date.now();
     const accessToken = await mintToken({ sub: "user_1", audience: OAUTH_CLIENT_ID });
@@ -273,14 +380,16 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
     expect(db.rows("select revoke_attempts, revoke_next_at from machine_grants")).toHaveLength(1);
 
     clerkOk = true;
-    await runMachineGrantRevokes(env, Date.now() + 5 * 60_000);
+    await runMachineGrantRevokes(env, Date.now() + 8 * 24 * 60 * 60_000);
     expect(db.rows("select * from machine_grants")).toEqual([]);
+    expect(db.rows("select * from revoked_sessions")).toEqual([]);
   });
 
-  it("refuses signed-out machines and pre-removal tokens across all guarded account routes", async () => {
+  it("refuses signed-out machines and pre-removal tokens with exact codes across all guarded account routes", async () => {
     const { db, env } = makeEnv();
     const nowSec = Math.floor(Date.now() / 1000);
     const staleToken = await mintToken({ sub: "user_1", audience: OAUTH_CLIENT_ID, iat: nowSec - 120 });
+    const freshToken = await mintToken({ sub: "user_1", audience: OAUTH_CLIENT_ID, iat: nowSec });
     db.exec(
       "insert into revoked_machines (user_id, machine_key, revoked_at, reason, sign_out) values (?, ?, ?, ?, 1)",
       "user_1",
@@ -289,40 +398,44 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
       "removed",
     );
 
-    const withMachineKey = (method: string, path: string, body?: unknown) => new Request(`https://directory.test${path}`, {
-      method,
-      headers: {
-        authorization: `Bearer ${staleToken}`,
-        [MACHINE_KEY_HEADER]: "machine-removed",
-        ...(body !== undefined ? { "content-type": "application/json" } : {}),
-      },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    });
-
-    const withoutMachineKey = (method: string, path: string, body?: unknown) => new Request(`https://directory.test${path}`, {
-      method,
-      headers: {
-        authorization: `Bearer ${staleToken}`,
-        ...(body !== undefined ? { "content-type": "application/json" } : {}),
-      },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    });
+    const buildReq = (token: string, method: string, path: string, machineKey: string | null, body?: unknown) =>
+      new Request(`https://directory.test${path}`, {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          ...(machineKey ? { [MACHINE_KEY_HEADER]: machineKey } : {}),
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
 
     // Named removed machine key -> 403 machine_signed_out on every route.
-    expect((await handleAccountSelfDeleteRequest(withMachineKey("POST", "/account/delete", { confirm: "delete" }), env)).status).toBe(403);
-    expect((await handleRequest(withMachineKey("GET", "/device/approve?user_code=ABCD-EFGH"), env)).status).toBe(403);
-    expect((await handleComposioRequest(withMachineKey("GET", "/composio/connections"), env as Parameters<typeof handleComposioRequest>[1])).status).toBe(403);
-    expect((await handleMusicDeveloperTokenRequest(withMachineKey("GET", "/music/developer-token"), env)).status).toBe(403);
-    expect((await handleCloudWakeRequest(withMachineKey("DELETE", "/cloud/wake", { instanceId: "inst_1" }), env)).status).toBe(403);
-    expect((await handleJevBonusRequest(withMachineKey("POST", "/jev/systemone", { questions: [] }), env)).status).toBe(403);
-    expect((await handleLaneShareRequest(withMachineKey("GET", "/lane-shares/given"), env)).status).toBe(403);
-    expect((await handleLatestReleasesRequest(withMachineKey("GET", "/releases/latest"), env)).status).toBe(403);
-    expect((await handleAccountSpendRequest(withMachineKey("GET", "/account/spend"), env)).status).toBe(403);
+    await expectErrorCode(await handleAccountSelfDeleteRequest(buildReq(staleToken, "POST", "/account/delete", "machine-removed", { confirm: "delete" }), env), 403, MACHINE_SIGNED_OUT_CODE);
+    await expectErrorCode(await handleRequest(buildReq(staleToken, "GET", "/device/approve?user_code=ABCD-EFGH", "machine-removed"), env), 403, MACHINE_SIGNED_OUT_CODE);
+    await expectErrorCode(await handleComposioRequest(buildReq(staleToken, "GET", "/composio/connections", "machine-removed"), env), 403, MACHINE_SIGNED_OUT_CODE);
+    await expectErrorCode(await handleMusicDeveloperTokenRequest(buildReq(staleToken, "GET", "/music/developer-token", "machine-removed"), env), 403, MACHINE_SIGNED_OUT_CODE);
+    await expectErrorCode(await handleCloudWakeRequest(buildReq(staleToken, "DELETE", "/cloud/wake", "machine-removed", { instanceId: "inst_1" }), env), 403, MACHINE_SIGNED_OUT_CODE);
+    await expectErrorCode(await handleJevBonusRequest(buildReq(staleToken, "POST", "/jev/systemone", "machine-removed", { questions: [] }), env), 403, MACHINE_SIGNED_OUT_CODE);
+    await expectErrorCode(await handleLaneShareRequest(buildReq(staleToken, "GET", "/lane-shares/given", "machine-removed"), env), 403, MACHINE_SIGNED_OUT_CODE);
+    await expectErrorCode(await handleLatestReleasesRequest(buildReq(staleToken, "GET", "/releases/latest", "machine-removed"), env), 403, MACHINE_SIGNED_OUT_CODE);
+    await expectErrorCode(await handleAccountSpendRequest(buildReq(staleToken, "GET", "/account/spend", "machine-removed"), env), 403, MACHINE_SIGNED_OUT_CODE);
 
     // Header stripped on high-privilege / credential routes -> 401 account_token_stale.
-    expect((await handleAccountSelfDeleteRequest(withoutMachineKey("POST", "/account/delete", { confirm: "delete" }), env)).status).toBe(401);
-    expect((await handleRequest(withoutMachineKey("GET", "/device/approve?user_code=ABCD-EFGH"), env)).status).toBe(401);
-    expect((await handleComposioRequest(withoutMachineKey("GET", "/composio/connections"), env as Parameters<typeof handleComposioRequest>[1])).status).toBe(401);
-    expect((await handleMusicDeveloperTokenRequest(withoutMachineKey("GET", "/music/developer-token"), env)).status).toBe(401);
+    await expectErrorCode(await handleAccountSelfDeleteRequest(buildReq(staleToken, "POST", "/account/delete", null, { confirm: "delete" }), env), 401, ACCOUNT_TOKEN_STALE_CODE);
+    await expectErrorCode(await handleRequest(buildReq(staleToken, "GET", "/device/approve?user_code=ABCD-EFGH", null), env), 401, ACCOUNT_TOKEN_STALE_CODE);
+    await expectErrorCode(await handleComposioRequest(buildReq(staleToken, "GET", "/composio/connections", null), env), 401, ACCOUNT_TOKEN_STALE_CODE);
+    await expectErrorCode(await handleMusicDeveloperTokenRequest(buildReq(staleToken, "GET", "/music/developer-token", null), env), 401, ACCOUNT_TOKEN_STALE_CODE);
+
+    // Positive control: a token renewed AFTER the removal passes without X-ADE-Machine-Key (reaches route logic, not 401).
+    const renewedApproval = await handleRequest(buildReq(freshToken, "GET", "/device/approve?user_code=ABCD-EFGH", null), env);
+    expect(renewedApproval.status).toBe(404);
+
+    // Auth misconfiguration on Composio returns 503 auth_unavailable, not 401.
+    const misconfigured = await handleComposioRequest(
+      buildReq(freshToken, "GET", "/composio/connections", null),
+      { ...env, CLERK_JWKS_URL: "" },
+    );
+    expect(misconfigured.status).toBe(503);
+    expect(await misconfigured.json()).toMatchObject({ error: { code: "auth_unavailable" } });
   });
 });

@@ -8158,4 +8158,32 @@ describe("account deletion purge", () => {
       database.close();
     }
   });
+
+  it("inserts signed-out revocation rows on directory machine sign-out when ?upsert=1 is set, and stays update-only without it", async () => {
+    const database = new SqliteD1Database();
+    try {
+      const primaryKey = await attentionAccountId(PRIMARY, CLERK_USER);
+      const secondaryKey = await attentionAccountId(SECONDARY, CLERK_USER);
+      const env = makeAttentionEnv(database, { DIRECTORY_AUTH_SECRET, ...issuers });
+      const headers = { "x-ade-directory-auth": DIRECTORY_AUTH_SECRET };
+
+      const updateOnlyReq = new Request(`https://push.example/directory/accounts/${CLERK_USER}/machines/machine-active`, { method: "DELETE", headers });
+      expect((await handleDirectoryAccountPurge(updateOnlyReq, env, new URL(updateOnlyReq.url)))?.status).toBe(200);
+      expect(count(database, "attention_revoked_machines", primaryKey)).toBe(0);
+
+      const upsertReq = new Request(`https://push.example/directory/accounts/${CLERK_USER}/machines/machine-active?upsert=1`, { method: "DELETE", headers });
+      expect((await handleDirectoryAccountPurge(upsertReq, env, new URL(upsertReq.url)))?.status).toBe(200);
+      for (const key of [primaryKey, secondaryKey]) {
+        const revoked = row<{ sign_out: number }>(
+          database,
+          "select sign_out from attention_revoked_machines where user_id = ? and machine_key = ?",
+          key,
+          "machine-active",
+        );
+        expect(revoked?.sign_out).toBe(1);
+      }
+    } finally {
+      database.close();
+    }
+  });
 });

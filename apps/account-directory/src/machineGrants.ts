@@ -48,8 +48,12 @@ const MAX_REVOKE_ATTEMPTS = 12;
 /** Grants the minute cron revokes per tick. */
 const CRON_BATCH = 20;
 
-export type MachineGrantEnv = CallerTokenEnv & {
+/** Revoked-session tombstones expire after 7 days (well beyond any in-flight device sign-in). */
+const REVOKED_SESSION_RETENTION_MS = 7 * DAY_MS;
+
+export type MachineGrantRevokeEnv = {
   DB: D1Database;
+  CLERK_OAUTH_CLIENT_ID?: string;
   /** 32 random bytes, base64. Unset or malformed: nothing is kept and the grant upload answers 503. */
   MACHINE_GRANT_SEAL_KEY?: string;
   /** Clerk Backend API key, for `revoke_token`. */
@@ -57,6 +61,8 @@ export type MachineGrantEnv = CallerTokenEnv & {
   /** The Clerk OAuth application's id (`oa_…`) that DAEX computers sign in with. */
   CLERK_OAUTH_APPLICATION_ID?: string;
 };
+
+export type MachineGrantEnv = CallerTokenEnv & MachineGrantRevokeEnv;
 
 type GrantRow = {
   user_id: string;
@@ -172,7 +178,7 @@ export async function refuseSignedOutMachine(
  * grants leave as they are revoked); an upload is not.
  */
 export async function storeMachineGrant(
-  env: MachineGrantEnv,
+  env: MachineGrantRevokeEnv,
   args: {
     userId: string;
     machineKey: string;
@@ -180,7 +186,9 @@ export async function storeMachineGrant(
     clerkSessionId?: string | null;
     nowMs: number;
     revokeOlder: boolean;
+    bypassCap?: boolean;
     queueIfSignedOut?: boolean;
+    queueImmediately?: boolean;
   },
 ): Promise<"stored" | "unavailable" | "too_many"> {
   const key = await tokenKey(env.MACHINE_GRANT_SEAL_KEY);
@@ -188,31 +196,47 @@ export async function storeMachineGrant(
   const grantId = await sha256Hex(args.refreshToken);
   const sealed = await seal(key, args.refreshToken, grantAad(args.userId, args.machineKey, grantId));
   const clerkSessionId = args.clerkSessionId?.trim() || null;
+  const bypassCap = args.bypassCap === true || args.revokeOlder;
   const result = await env.DB.prepare(`
     insert into machine_grants (user_id, machine_key, grant_id, sealed_refresh_token, oauth_client_id, created_at, revoke_requested_at, revoke_next_at, clerk_session_id)
-    -- An upload that lands after Remove (?9 = 1) goes straight into the revoke
-    -- queue, in this same statement, so Remove can never miss it.
+    -- An upload that lands after Remove (?9 = 1), an explicit queue (?11 = 1),
+    -- or a grant for a session already recorded in revoked_sessions goes
+    -- straight into the revoke queue in this same statement.
     select ?1, ?2, ?3, ?4, ?5, ?6,
-      case when ?9 = 1 and exists (select 1 from revoked_machines where user_id = ?1 and machine_key = ?2 and sign_out = 1) then ?6 end,
-      case when ?9 = 1 and exists (select 1 from revoked_machines where user_id = ?1 and machine_key = ?2 and sign_out = 1) then ?6 end,
+      case
+        when ?11 = 1
+          or (?9 = 1 and exists (select 1 from revoked_machines where user_id = ?1 and machine_key = ?2 and sign_out = 1))
+          or (?10 is not null and exists (select 1 from revoked_sessions where user_id = ?1 and clerk_session_id = ?10))
+        then ?6
+      end,
+      case
+        when ?11 = 1
+          or (?9 = 1 and exists (select 1 from revoked_machines where user_id = ?1 and machine_key = ?2 and sign_out = 1))
+          or (?10 is not null and exists (select 1 from revoked_sessions where user_id = ?1 and clerk_session_id = ?10))
+        then ?6
+      end,
       ?10
      where exists (select 1 from machine_grants where user_id = ?1 and machine_key = ?2 and grant_id = ?3)
         or ?8 = 1
         or (select count(*) from machine_grants where user_id = ?1 and machine_key = ?2) < ?7
     on conflict (user_id, machine_key, grant_id) do update
-      set clerk_session_id = coalesce(machine_grants.clerk_session_id, excluded.clerk_session_id)
-      where machine_grants.clerk_session_id is null and excluded.clerk_session_id is not null
+      set clerk_session_id = coalesce(machine_grants.clerk_session_id, excluded.clerk_session_id),
+          revoke_requested_at = coalesce(machine_grants.revoke_requested_at, excluded.revoke_requested_at),
+          revoke_next_at = coalesce(machine_grants.revoke_next_at, excluded.revoke_next_at)
+      where (machine_grants.clerk_session_id is null and excluded.clerk_session_id is not null)
+         or (machine_grants.revoke_requested_at is null and excluded.revoke_requested_at is not null)
   `).bind(
     args.userId,
     args.machineKey,
     grantId,
     sealed,
-    env.CLERK_OAUTH_CLIENT_ID,
+    env.CLERK_OAUTH_CLIENT_ID ?? "",
     args.nowMs,
     MAX_GRANTS_PER_MACHINE,
-    args.revokeOlder ? 1 : 0,
+    bypassCap ? 1 : 0,
     args.queueIfSignedOut ? 1 : 0,
     clerkSessionId,
+    args.queueImmediately ? 1 : 0,
   ).run();
   if ((result.meta?.changes ?? 0) === 0) {
     const kept = await env.DB.prepare("select 1 as n from machine_grants where user_id = ? and machine_key = ? and grant_id = ?")
@@ -231,6 +255,52 @@ export async function storeMachineGrant(
     `).bind(args.nowMs, args.userId, args.machineKey, grantId).run();
   }
   return "stored";
+}
+
+/**
+ * Atomically marks `machineKey` signed out in `revoked_machines` (and removes
+ * it from `machines` and `forgotten_machines`) ONLY when it has no active
+ * unrevoked grant remaining in `machine_grants`. Returns true when the machine
+ * was marked signed out.
+ */
+async function signOutMachineIfNoActiveGrant(
+  db: D1Database,
+  userId: string,
+  machineKey: string,
+  nowMs: number,
+): Promise<boolean> {
+  const upserted = await db.prepare(`
+    insert into revoked_machines (user_id, machine_key, device_id, pubkey, revoked_at, reason, sign_out)
+    select
+      ?1, ?2,
+      (select device_id from machines where user_id = ?1 and machine_key = ?2),
+      (select pubkey from machines where user_id = ?1 and machine_key = ?2),
+      ?3, 'session_revoked', 1
+     where not exists (
+       select 1 from machine_grants
+        where user_id = ?1 and machine_key = ?2 and revoke_requested_at is null
+     )
+    on conflict (user_id, machine_key) do update set
+      device_id = coalesce(excluded.device_id, revoked_machines.device_id),
+      pubkey = coalesce(excluded.pubkey, revoked_machines.pubkey),
+      revoked_at = excluded.revoked_at,
+      reason = excluded.reason,
+      sign_out = 1
+  `).bind(userId, machineKey, nowMs).run();
+  if ((upserted.meta?.changes ?? 0) < 1) return false;
+  await db.batch([
+    db.prepare(`
+      delete from machines
+       where user_id = ?1 and machine_key = ?2
+         and exists (select 1 from revoked_machines where user_id = ?1 and machine_key = ?2 and sign_out = 1)
+    `).bind(userId, machineKey),
+    db.prepare(`
+      delete from forgotten_machines
+       where user_id = ?1 and machine_key = ?2
+         and exists (select 1 from revoked_machines where user_id = ?1 and machine_key = ?2 and sign_out = 1)
+    `).bind(userId, machineKey),
+  ]);
+  return true;
 }
 
 /**
@@ -258,15 +328,48 @@ export async function escrowDeviceGrant(
     clerkSessionId,
     nowMs: args.nowMs,
     revokeOlder: Boolean(machineKey),
+    bypassCap: true,
   });
   if (outcome !== "stored") {
     logCloud("directory.grant_not_kept", { outcome, machineKeyPrefix: machineKey ? machineKey.slice(0, 8) : "session" });
+    return false;
   }
-  return outcome === "stored";
+  if (machineKey && clerkSessionId) {
+    const revoked = await env.DB.prepare(
+      "select 1 as hit from revoked_sessions where user_id = ? and clerk_session_id = ?",
+    ).bind(userId, clerkSessionId).first<{ hit: number }>();
+    if (revoked) {
+      await signOutMachineIfNoActiveGrant(env.DB, userId, machineKey, args.nowMs);
+    }
+  }
+  return true;
+}
+
+/**
+ * Revokes or queues a refresh token returned at `/device/callback` when its
+ * Clerk session was already recorded in `revoked_sessions`.
+ */
+export async function revokeEarlySessionGrant(
+  env: MachineGrantRevokeEnv,
+  args: { userId: string; sessionId: string; machineKey: string | null; refreshToken: string; nowMs: number },
+): Promise<void> {
+  const stored = await storeMachineGrant(env, {
+    userId: args.userId,
+    machineKey: args.machineKey?.trim() ?? "",
+    refreshToken: args.refreshToken,
+    clerkSessionId: args.sessionId,
+    nowMs: args.nowMs,
+    revokeOlder: false,
+    bypassCap: true,
+    queueImmediately: true,
+  });
+  if (stored !== "stored") {
+    await revokeAtClerk(env, args.refreshToken);
+  }
 }
 
 /** Hand one refresh token to Clerk's revoke endpoint. True once Clerk says the grant is gone. */
-async function revokeAtClerk(env: MachineGrantEnv, refreshToken: string): Promise<{ ok: true } | { ok: false; status: number }> {
+async function revokeAtClerk(env: MachineGrantRevokeEnv, refreshToken: string): Promise<{ ok: true } | { ok: false; status: number }> {
   const secretKey = env.CLERK_SECRET_KEY?.trim();
   const applicationId = env.CLERK_OAUTH_APPLICATION_ID?.trim();
   if (!secretKey || !applicationId) return { ok: false, status: 0 };
@@ -295,7 +398,7 @@ async function revokeAtClerk(env: MachineGrantEnv, refreshToken: string): Promis
  * Revoke one claimed grant. A grant Clerk confirmed is deleted; a failure
  * waits its backoff, and after the last attempt stops (reported once).
  */
-async function revokeClaimedGrant(env: MachineGrantEnv, row: GrantRow, nowMs: number): Promise<boolean> {
+async function revokeClaimedGrant(env: MachineGrantRevokeEnv, row: GrantRow, nowMs: number): Promise<boolean> {
   const key = await tokenKey(env.MACHINE_GRANT_SEAL_KEY);
   let outcome: { ok: true } | { ok: false; status: number };
   if (!key) {
@@ -324,7 +427,7 @@ async function revokeClaimedGrant(env: MachineGrantEnv, row: GrantRow, nowMs: nu
     .bind(attempts, nextAt, ...binds).run();
   reportCloudFailure(giveUp ? "directory.grant_revoke_abandoned" : "directory.grant_revoke_failed", {
     userId: row.user_id,
-    machineKeyPrefix: row.machine_key.slice(0, 8),
+    machineKeyPrefix: row.machine_key ? row.machine_key.slice(0, 8) : "session",
     code: outcome.status === -1 ? "unreadable" : outcome.status === 0 ? "unreachable_or_unconfigured" : `http_${outcome.status}`,
     attempts,
   }, "directory");
@@ -335,12 +438,21 @@ async function revokeClaimedGrant(env: MachineGrantEnv, row: GrantRow, nowMs: nu
  * Take one grant for a revoke call: true when this caller holds it. One
  * statement, so the cron and a request never both send the same token.
  */
-async function claimGrant(env: MachineGrantEnv, row: GrantRow, nowMs: number): Promise<boolean> {
+async function claimGrant(env: MachineGrantRevokeEnv, row: GrantRow, nowMs: number): Promise<boolean> {
   const claimed = await env.DB.prepare(`
     update machine_grants set revoke_next_at = ?
      where user_id = ? and machine_key = ? and grant_id = ? and revoke_next_at is not null and revoke_next_at <= ?
   `).bind(nowMs + REVOKE_LEASE_MS, row.user_id, row.machine_key, row.grant_id, nowMs).run();
   return (claimed.meta?.changes ?? 0) === 1;
+}
+
+async function claimAndRevokeGrants(env: MachineGrantRevokeEnv, rows: GrantRow[], nowMs: number): Promise<number> {
+  let revoked = 0;
+  for (const row of rows) {
+    if (!(await claimGrant(env, row, nowMs))) continue;
+    if (await revokeClaimedGrant(env, row, nowMs)) revoked += 1;
+  }
+  return revoked;
 }
 
 /**
@@ -349,7 +461,7 @@ async function claimGrant(env: MachineGrantEnv, row: GrantRow, nowMs: number): P
  * dropped. Returns what happened, for the removal's answer.
  */
 export async function revokeMachineGrants(
-  env: MachineGrantEnv,
+  env: MachineGrantRevokeEnv,
   args: { userId: string; machineKey: string; nowMs: number },
 ): Promise<GrantRevocationSummary> {
   await env.DB.prepare(`
@@ -362,57 +474,77 @@ export async function revokeMachineGrants(
     select user_id, machine_key, grant_id, sealed_refresh_token, revoke_attempts
       from machine_grants where user_id = ? and machine_key = ?
   `).bind(args.userId, args.machineKey).all<GrantRow>()).results ?? [];
-  let revoked = 0;
-  for (const row of rows) {
-    if (!(await claimGrant(env, row, args.nowMs))) continue;
-    if (await revokeClaimedGrant(env, row, args.nowMs)) revoked += 1;
-  }
+  const revoked = await claimAndRevokeGrants(env, rows, args.nowMs);
   return { revoked, pending: rows.length - revoked, unknown: rows.length === 0 };
 }
 
 /**
  * End every OAuth grant linked to a Clerk session (`session.revoked` /
  * `session.removed`), plus any still-unconsumed device authorization approved
- * by that session. Each machine whose only active grant belonged to this
- * session is also marked signed out in `revoked_machines` so its existing
- * short-lived access token stops working immediately.
+ * by that session. Records a tombstone in `revoked_sessions`, marks affected
+ * machines signed out atomically before deleting grants, syncs push-relay via
+ * `onMachinesSignedOut` when provided, and revokes every grant at Clerk.
  */
 export async function revokeSessionGrants(
-  env: MachineGrantEnv,
-  args: { userId: string; sessionId: string; nowMs: number },
-): Promise<GrantRevocationSummary & { signedOutMachineKeys: string[] }> {
+  env: MachineGrantRevokeEnv,
+  args: {
+    userId: string;
+    sessionId: string;
+    nowMs: number;
+    onMachinesSignedOut?: (machineKeys: string[]) => Promise<boolean>;
+  },
+): Promise<GrantRevocationSummary & { signedOutMachineKeys: string[]; needsRetry: boolean }> {
+  await env.DB.prepare(`
+    insert into revoked_sessions (user_id, clerk_session_id, revoked_at)
+    values (?, ?, ?)
+    on conflict (user_id, clerk_session_id) do update set revoked_at = excluded.revoked_at
+  `).bind(args.userId, args.sessionId, args.nowMs).run();
+
   let directRevoked = 0;
   let directPending = 0;
+  let needsRetry = false;
   const affectedMachineKeys = new Set<string>();
 
   // Catch any approved device sign-in that has not been redeemed by `/device/token` yet.
+  // Escrow or revoke BEFORE clearing `refresh_token` so a failure remains retryable.
   const pendingAuthorizations = (await env.DB.prepare(`
     select device_code, machine_key, refresh_token
       from device_authorizations
      where clerk_session_id = ? and status = 'approved'
   `).bind(args.sessionId).all<{ device_code: string; machine_key: string | null; refresh_token: string | null }>()).results ?? [];
   for (const auth of pendingAuthorizations) {
-    const expired = await env.DB.prepare(`
-      update device_authorizations
-         set status = 'expired', code_verifier = null, oauth_state_hash = null,
-             access_token = null, refresh_token = null, clerk_session_id = null
-       where device_code = ? and status = 'approved'
-    `).bind(auth.device_code).run();
-    if ((expired.meta?.changes ?? 0) < 1 || !auth.refresh_token) continue;
     const machineKey = auth.machine_key?.trim() ?? "";
-    if (machineKey) affectedMachineKeys.add(machineKey);
-    const stored = await storeMachineGrant(env, {
-      userId: args.userId,
-      machineKey,
-      refreshToken: auth.refresh_token,
-      clerkSessionId: args.sessionId,
-      nowMs: args.nowMs,
-      revokeOlder: false,
-    });
-    if (stored !== "stored") {
-      const direct = await revokeAtClerk(env, auth.refresh_token);
-      if (direct.ok) directRevoked += 1;
-      else directPending += 1;
+    let safeToExpire = true;
+    if (auth.refresh_token) {
+      if (machineKey) affectedMachineKeys.add(machineKey);
+      const stored = await storeMachineGrant(env, {
+        userId: args.userId,
+        machineKey,
+        refreshToken: auth.refresh_token,
+        clerkSessionId: args.sessionId,
+        nowMs: args.nowMs,
+        revokeOlder: false,
+        bypassCap: true,
+        queueImmediately: true,
+      });
+      if (stored !== "stored") {
+        const direct = await revokeAtClerk(env, auth.refresh_token);
+        if (direct.ok) {
+          directRevoked += 1;
+        } else {
+          directPending += 1;
+          needsRetry = true;
+          safeToExpire = false;
+        }
+      }
+    }
+    if (safeToExpire) {
+      await env.DB.prepare(`
+        update device_authorizations
+           set status = 'expired', code_verifier = null, oauth_state_hash = null,
+               access_token = null, refresh_token = null, clerk_session_id = null
+         where device_code = ? and status = 'approved'
+      `).bind(auth.device_code).run();
     }
   }
 
@@ -429,38 +561,32 @@ export async function revokeSessionGrants(
      where user_id = ? and clerk_session_id = ?
   `).bind(args.userId, args.sessionId).all<GrantRow>()).results ?? [];
 
-  let revoked = directRevoked;
   for (const row of rows) {
     if (row.machine_key) affectedMachineKeys.add(row.machine_key);
-    if (!(await claimGrant(env, row, args.nowMs))) continue;
-    if (await revokeClaimedGrant(env, row, args.nowMs)) revoked += 1;
   }
 
+  // Mark affected machines signed out BEFORE deleting grant rows, so a failure
+  // here or in relay sync stays idempotent and retryable on webhook redelivery.
   const signedOutMachineKeys: string[] = [];
   for (const machineKey of affectedMachineKeys) {
-    const stillActive = await env.DB.prepare(`
-      select 1 as n from machine_grants
-       where user_id = ? and machine_key = ? and revoke_requested_at is null
-       limit 1
-    `).bind(args.userId, machineKey).first<{ n: number }>();
-    if (stillActive) continue;
-    await env.DB.prepare(`
-      insert into revoked_machines (user_id, machine_key, device_id, pubkey, revoked_at, reason, sign_out)
-      values (
-        ?1, ?2,
-        (select device_id from machines where user_id = ?1 and machine_key = ?2),
-        (select pubkey from machines where user_id = ?1 and machine_key = ?2),
-        ?3, 'session_revoked', 1
-      )
-      on conflict (user_id, machine_key) do update set
-        device_id = coalesce(excluded.device_id, revoked_machines.device_id),
-        pubkey = coalesce(excluded.pubkey, revoked_machines.pubkey),
-        revoked_at = excluded.revoked_at,
-        reason = excluded.reason,
-        sign_out = 1
-    `).bind(args.userId, machineKey, Date.now()).run();
-    signedOutMachineKeys.push(machineKey);
+    if (await signOutMachineIfNoActiveGrant(env.DB, args.userId, machineKey, args.nowMs)) {
+      signedOutMachineKeys.push(machineKey);
+    }
   }
+
+  if (signedOutMachineKeys.length > 0 && args.onMachinesSignedOut) {
+    const relayOk = await args.onMachinesSignedOut(signedOutMachineKeys);
+    if (!relayOk) {
+      needsRetry = true;
+    }
+  }
+
+  // When a retry is needed (e.g. relay sync failed), keep the grant rows queued
+  // in `machine_grants` rather than deleting them in this turn so Clerk's retry
+  // still sees the affected machine keys while the minute cron also revokes.
+  const revoked = needsRetry
+    ? directRevoked
+    : directRevoked + await claimAndRevokeGrants(env, rows, args.nowMs);
 
   const total = rows.length + directRevoked + directPending;
   return {
@@ -468,15 +594,16 @@ export async function revokeSessionGrants(
     pending: total - revoked,
     unknown: total === 0,
     signedOutMachineKeys,
+    needsRetry,
   };
 }
 
 /**
  * The minute cron: grants whose revoke is due (a failed call's retry, a
- * re-sign-in's leftover grant, a deleted DAEX Cloud computer's). One indexed
- * read when none is due.
+ * re-sign-in's leftover grant, a deleted DAEX Cloud computer's), plus pruning
+ * old `revoked_sessions` tombstones.
  */
-export async function runMachineGrantRevokes(env: MachineGrantEnv, nowMs: number): Promise<void> {
+export async function runMachineGrantRevokes(env: MachineGrantRevokeEnv, nowMs: number): Promise<void> {
   const rows = (await env.DB.prepare(`
     select user_id, machine_key, grant_id, sealed_refresh_token, revoke_attempts
       from machine_grants
@@ -484,8 +611,8 @@ export async function runMachineGrantRevokes(env: MachineGrantEnv, nowMs: number
      order by revoke_next_at
      limit ?
   `).bind(nowMs, CRON_BATCH).all<GrantRow>()).results ?? [];
-  for (const row of rows) {
-    if (!(await claimGrant(env, row, nowMs))) continue;
-    await revokeClaimedGrant(env, row, nowMs);
-  }
+  await claimAndRevokeGrants(env, rows, nowMs);
+  await env.DB.prepare("delete from revoked_sessions where revoked_at < ?")
+    .bind(nowMs - REVOKED_SESSION_RETENTION_MS)
+    .run();
 }

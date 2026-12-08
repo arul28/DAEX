@@ -4772,11 +4772,20 @@ async function handleDirectoryMachineSignOut(
   const accountKeys = await relayAccountKeysForClerkUser(env, clerkUserId);
   if (accountKeys.length === 0) return json({ ok: false, error: "account sign-in is not configured" }, { status: 503 });
   const now = new Date().toISOString();
+  const upsert = new URL(request.url).searchParams.get("upsert") === "1";
   await env.DB.batch(accountKeys.map((accountKey) =>
-    env.DB.prepare(`
-      update attention_revoked_machines set revoked_at = ?, sign_out = ${SIGNED_OUT}
-      where user_id = ? and machine_key = ?
-    `).bind(now, accountKey, machineKey)));
+    upsert
+      ? env.DB.prepare(`
+          insert into attention_revoked_machines(user_id, machine_key, revoked_at, sign_out)
+          values (?, ?, ?, ${SIGNED_OUT})
+          on conflict(user_id, machine_key) do update set
+            revoked_at = excluded.revoked_at,
+            sign_out = max(attention_revoked_machines.sign_out, excluded.sign_out)
+        `).bind(accountKey, machineKey, now)
+      : env.DB.prepare(`
+          update attention_revoked_machines set revoked_at = ?, sign_out = ${SIGNED_OUT}
+          where user_id = ? and machine_key = ?
+        `).bind(now, accountKey, machineKey)));
   return json({ ok: true, machineKey });
 }
 

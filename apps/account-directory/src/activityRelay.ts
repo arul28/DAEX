@@ -186,8 +186,10 @@ export async function signOutRelayMachine(
   env: RelayAccountPurgeEnv,
   userId: string,
   machineKey: string,
+  options?: { upsert?: boolean },
 ): Promise<ActivityRelayOutcome> {
-  return await sendDirectoryDelete(env, `/directory/accounts/${encodeURIComponent(userId)}/machines/${encodeURIComponent(machineKey)}`);
+  const query = options?.upsert ? "?upsert=1" : "";
+  return await sendDirectoryDelete(env, `/directory/accounts/${encodeURIComponent(userId)}/machines/${encodeURIComponent(machineKey)}${query}`);
 }
 
 /** The slice of the env an account purge needs. The binding may be missing; the purge then fails closed. */

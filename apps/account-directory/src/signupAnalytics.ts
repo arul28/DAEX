@@ -15,8 +15,10 @@
  * delivery and `scripts/analytics/reconcile-signups.mjs`, which backfills
  * sign-ups the webhook missed, all produce the same uuid for one account and
  * PostHog keeps one copy. `email.created` goes to `newDeviceEmail.ts` (Clerk's
- * "new device" email, which ADE sends itself). Every other Clerk event type is
- * acknowledged and ignored.
+ * "new device" email, which ADE sends itself). `session.revoked` and
+ * `session.removed` end device OAuth grants linked to that Clerk session
+ * (`machineGrants.ts`). Every other Clerk event type is acknowledged and
+ * ignored.
  *
  * Test and internal accounts carry `ade_internal: true` in their Clerk
  * private or public metadata; the sign-up then carries `is_internal: true`
@@ -35,7 +37,7 @@ import { signOutRelayMachine, type RelayAccountPurgeEnv } from "./activityRelay"
 import { alertSignupBurst, recordSignupIp, signupClientIp } from "./cloud/abuseSignals";
 import { eraseAccountData, recordAccountErasure } from "./accountErasure";
 import type { GithubAppEnv } from "./githubApp/grants";
-import { revokeSessionGrants, type MachineGrantEnv } from "./machineGrants";
+import { revokeSessionGrants, type MachineGrantRevokeEnv } from "./machineGrants";
 import { reportCloudFailure } from "./cloud/store";
 import { hasInternalFlag } from "./cloud/email";
 import { accountDistinctId, uuidFromSeed } from "./sinkUtils";
@@ -44,7 +46,7 @@ import { handleClerkEmailCreated } from "./newDeviceEmail";
 import { scheduleWelcomeEmail } from "./welcomeEmail";
 
 /** `RelayAccountPurgeEnv`: a `user.deleted` also removes the account's vault and settings on the push relay. */
-export type SignupAnalyticsEnv = RelayAccountPurgeEnv & Partial<Omit<GithubAppEnv, "DB">> & Partial<Omit<MachineGrantEnv, "DB">> & {
+export type SignupAnalyticsEnv = RelayAccountPurgeEnv & Partial<Omit<GithubAppEnv, "DB">> & Partial<Omit<MachineGrantRevokeEnv, "DB">> & {
   CLERK_WEBHOOK_SIGNING_SECRET?: string;
   POSTHOG_PROJECT_TOKEN?: string;
   POSTHOG_HOST?: string;
@@ -246,20 +248,33 @@ export async function handleSignupAnalyticsRequest(
     }
     if (!env.DB) return json(200, { ignored: true });
     try {
+      const relayConfigured = Boolean(env.ACTIVITY_RELAY && env.DIRECTORY_AUTH_SECRET?.trim() && env.PUSH_RELAY_URL?.trim());
       const result = await revokeSessionGrants({
         DB: env.DB,
-        CLERK_JWKS_URL: env.CLERK_JWKS_URL ?? "",
-        CLERK_ISSUER: env.CLERK_ISSUER ?? "",
-        CLERK_OAUTH_CLIENT_ID: env.CLERK_OAUTH_CLIENT_ID ?? "",
+        CLERK_OAUTH_CLIENT_ID: env.CLERK_OAUTH_CLIENT_ID,
         MACHINE_GRANT_SEAL_KEY: env.MACHINE_GRANT_SEAL_KEY,
         CLERK_SECRET_KEY: env.CLERK_SECRET_KEY,
         CLERK_OAUTH_APPLICATION_ID: env.CLERK_OAUTH_APPLICATION_ID,
-      }, { userId: sessionUserId, sessionId: rawSessionId, nowMs: Date.now() });
-      for (const machineKey of result.signedOutMachineKeys) {
-        const relay = await signOutRelayMachine(env, sessionUserId, machineKey);
-        if (!relay.ok) {
-          reportCloudFailure("directory.session_revoke_relay_failed", { userId: sessionUserId, message: relay.reason }, "directory");
-        }
+      }, {
+        userId: sessionUserId,
+        sessionId: rawSessionId,
+        nowMs: Date.now(),
+        onMachinesSignedOut: relayConfigured
+          ? async (machineKeys) => {
+            let allOk = true;
+            for (const machineKey of machineKeys) {
+              const relay = await signOutRelayMachine(env, sessionUserId, machineKey, { upsert: true });
+              if (!relay.ok) {
+                allOk = false;
+                reportCloudFailure("directory.session_revoke_relay_failed", { userId: sessionUserId, message: relay.reason }, "directory");
+              }
+            }
+            return allOk;
+          }
+          : undefined,
+      });
+      if (result.needsRetry) {
+        return json(502, { error: "session_revoke_retry_required" });
       }
       return json(200, {
         sessionRevoked: true,

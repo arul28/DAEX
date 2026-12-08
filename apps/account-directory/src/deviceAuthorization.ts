@@ -75,14 +75,25 @@ export type DeviceAuthorizationRequestOptions = {
   }) => Promise<boolean>;
   /**
    * Verifies the OIDC `id_token` returned alongside `access_token` at
-   * `/device/callback` and returns the Clerk session id (`sid`) that approved
-   * the sign-in, or `null`. Injected so JWKS verification stays out of this
-   * module.
+   * `/device/callback` and returns the verified `{ userId, sessionId }` that
+   * approved the sign-in, or `null`. Injected so JWKS verification stays out
+   * of this module.
    */
   extractSessionId?: (args: {
     idToken: string;
     accessToken: string;
-  }) => Promise<string | null>;
+  }) => Promise<{ userId: string; sessionId: string } | null>;
+  /**
+   * Called at `/device/callback` when a verified session id is already in
+   * `revoked_sessions`: revokes/queues the newly minted refresh token so an
+   * early session revocation cannot be bypassed.
+   */
+  revokeEarlySessionGrant?: (args: {
+    userId: string;
+    sessionId: string;
+    machineKey: string | null;
+    refreshToken: string;
+  }) => Promise<void>;
 };
 
 export type DeviceAuthorizationRow = {
@@ -541,7 +552,7 @@ async function handleDeviceApproval(
     await env.DB.prepare(`
       update device_authorizations
          set status = 'expired', code_verifier = null, oauth_state_hash = null,
-             access_token = null, refresh_token = null
+             access_token = null, refresh_token = null, clerk_session_id = null
        where device_code = ? and status in ('pending', 'approved')
     `)
       .bind(row.device_code)
@@ -615,7 +626,7 @@ async function handleDeviceCallback(
   request: Request,
   env: DeviceAuthorizationEnv,
   options: Required<Pick<DeviceAuthorizationRequestOptions, "fetchImpl" | "now">>
-    & Pick<DeviceAuthorizationRequestOptions, "extractSessionId">,
+    & Pick<DeviceAuthorizationRequestOptions, "extractSessionId" | "revokeEarlySessionGrant">,
 ): Promise<Response> {
   if (request.method !== "GET") return new Response("method not allowed", { status: 405 });
   const url = new URL(request.url);
@@ -709,9 +720,31 @@ async function handleDeviceCallback(
   }
 
   const idToken = nonEmptyString(tokenBody.id_token);
-  const clerkSessionId = idToken && options.extractSessionId
+  const refreshToken = nonEmptyString(tokenBody.refresh_token);
+  const verifiedSession = idToken && options.extractSessionId
     ? await options.extractSessionId({ idToken, accessToken }).catch(() => null)
     : null;
+  const clerkSessionId = verifiedSession?.sessionId ?? null;
+
+  if (verifiedSession) {
+    const alreadyRevoked = await env.DB.prepare(
+      "select 1 as hit from revoked_sessions where user_id = ? and clerk_session_id = ?",
+    ).bind(verifiedSession.userId, verifiedSession.sessionId).first<{ hit: number }>().catch(() => null);
+    if (alreadyRevoked) {
+      if (refreshToken && options.revokeEarlySessionGrant) {
+        await options.revokeEarlySessionGrant({
+          userId: verifiedSession.userId,
+          sessionId: verifiedSession.sessionId,
+          machineKey: row.machine_key,
+          refreshToken,
+        }).catch(() => {});
+      }
+      await env.DB.prepare("update device_authorizations set status = 'error', error_message = ? where device_code = ? and status = 'pending'")
+        .bind("This sign-in session was ended before approval completed.", row.device_code)
+        .run();
+      return approvalMessage("Sign-in cancelled", "That sign-in session ended. Return to DAEX and try again.", 400);
+    }
+  }
 
   const approved = await env.DB.prepare(`
     update device_authorizations
@@ -721,7 +754,7 @@ async function handleDeviceCallback(
      where device_code = ? and status = 'pending' and expires_at > ?
   `).bind(
     accessToken,
-    nonEmptyString(tokenBody.refresh_token),
+    refreshToken,
     nonEmptyString(tokenBody.token_type) ?? "Bearer",
     expiresIn,
     now,
@@ -803,7 +836,7 @@ async function handleDeviceToken(
 
   const consumed = await env.DB.prepare(`
     update device_authorizations
-       set status = 'consumed', consumed_at = ?, access_token = null, refresh_token = null, clerk_session_id = null
+       set status = 'consumed', consumed_at = ?, access_token = null, refresh_token = null
      where device_code = ? and device_secret_hash = ? and status = 'approved'
   `).bind(now, deviceCode, suppliedSecretHash).run();
   if (changes(consumed) < 1) return json({ error: "invalid_grant" }, { status: 401 });
@@ -851,6 +884,7 @@ export function resolveDeviceRequestOptions(options: DeviceAuthorizationRequestO
     mintPairingGrant: options.mintPairingGrant,
     escrowGrant: options.escrowGrant,
     extractSessionId: options.extractSessionId,
+    revokeEarlySessionGrant: options.revokeEarlySessionGrant,
   };
 }
 

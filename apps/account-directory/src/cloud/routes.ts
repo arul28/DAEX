@@ -3064,9 +3064,9 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
         const { blocked } = await wakeBlocker(env, computer, Date.now());
         if (blocked) return blocked.response;
       }
-      return handleCloudWakeRequest(request, env, Date.now(), body);
+      return handleCloudWakeRequest(request, env, Date.now(), body, caller.userId);
     }
-    return handleCloudWakeRequest(request, env);
+    return handleCloudWakeRequest(request, env, Date.now(), undefined, caller.userId);
   }
 
   const provider = providerFor(env, waitUntil);

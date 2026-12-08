@@ -1,6 +1,6 @@
 -- Link device sign-in OAuth grants to the Clerk session that approved them so
 -- session cleanup can revoke the matching grant and mark the device signed out.
--- Additive only: apply before the Worker that reads these columns.
+-- Additive only: apply before the Worker that reads these columns and table.
 alter table device_authorizations add column clerk_session_id text;
 alter table machine_grants add column clerk_session_id text;
 
@@ -11,3 +11,15 @@ create index if not exists idx_machine_grants_user_session
 create index if not exists idx_device_authorizations_session
   on device_authorizations (clerk_session_id)
   where clerk_session_id is not null;
+
+-- Short-lived tombstones for revoked Clerk sessions so a concurrent device
+-- sign-in callback or redemption cannot slip past session cleanup.
+create table if not exists revoked_sessions (
+  user_id text not null,
+  clerk_session_id text not null,
+  revoked_at integer not null,
+  primary key (user_id, clerk_session_id)
+);
+
+create index if not exists idx_revoked_sessions_revoked_at
+  on revoked_sessions (revoked_at);

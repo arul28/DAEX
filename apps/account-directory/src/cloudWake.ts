@@ -59,12 +59,17 @@ export async function handleCloudWakeRequest(
   env: CloudWakeEnv,
   now = Date.now(),
   parsedBody?: Record<string, unknown> | null,
+  authenticatedUserId?: string,
 ): Promise<Response> {
   if (request.method !== "PUT" && request.method !== "DELETE") return json({ error: "method_not_allowed" }, 405);
-  const caller = await authenticate(request, env);
-  if (!caller.ok) return json({ error: "unauthorized" }, 401);
-  const signedOut = await refuseSignedOutMachine(request, caller.userId, env);
-  if (signedOut) return signedOut;
+  let userId = authenticatedUserId;
+  if (!userId) {
+    const caller = await authenticate(request, env);
+    if (!caller.ok) return json({ error: "unauthorized" }, 401);
+    const signedOut = await refuseSignedOutMachine(request, caller.userId, env);
+    if (signedOut) return signedOut;
+    userId = caller.userId;
+  }
   // The route reads the body once so the ownership check and this handler
   // share it; a cloned request would tee the stream and can wait on cancel.
   const body = parsedBody !== undefined ? parsedBody : await readBoundedJson(request, 4096);
@@ -72,7 +77,7 @@ export async function handleCloudWakeRequest(
   if (!CLOUD_INSTANCE_ID.test(instanceId)) return json({ error: "bad_request" }, 400);
 
   if (request.method === "DELETE") {
-    await env.DB.prepare("delete from cloud_wakes where user_id = ? and instance_id = ?").bind(caller.userId, instanceId).run();
+    await env.DB.prepare("delete from cloud_wakes where user_id = ? and instance_id = ?").bind(userId, instanceId).run();
     return json({ ok: true }, 200);
   }
 
@@ -83,17 +88,17 @@ export async function handleCloudWakeRequest(
   }
   // A Mac wakes with no address and a Linux computer only with its own: never the other way round.
   const owned = await env.DB.prepare("select provider from cloud_computers where user_id = ? and instance_id = ? and deleted_at is null")
-    .bind(caller.userId, instanceId).first<{ provider: string | null }>();
+    .bind(userId, instanceId).first<{ provider: string | null }>();
   const mac = isMacRow(owned);
   if (mac ? url !== MAC_WAKE_URL : !WAKE_URL.test(url)) return json({ error: "bad_request" }, 400);
   const count = await env.DB.prepare("select count(*) as n from cloud_wakes where user_id = ? and instance_id != ?")
-    .bind(caller.userId, instanceId).first<{ n: number }>();
+    .bind(userId, instanceId).first<{ n: number }>();
   if ((count?.n ?? 0) >= MAX_PER_ACCOUNT) return json({ error: "too_many" }, 429);
   await env.DB.prepare(`
     insert into cloud_wakes (user_id, instance_id, wake_url, wake_at, updated_at)
     values (?, ?, ?, ?, ?)
     on conflict (user_id, instance_id) do update set wake_url = excluded.wake_url, wake_at = excluded.wake_at, updated_at = excluded.updated_at
-  `).bind(caller.userId, instanceId, url, at, now).run();
+  `).bind(userId, instanceId, url, at, now).run();
   return json({ ok: true, wakeAt: at - (mac ? CLOUD_MAC_WAKE_LEAD_MS : CLOUD_WAKE_LEAD_MS) }, 200);
 }
 
