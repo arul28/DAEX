@@ -146,6 +146,8 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
   const cardTurnIds = new Map<string, Set<string>>();
   /** Card actions running, keyed `sessionId:turnId`, for every provider. */
   const recoveriesInFlight = new Set<string>();
+  /** Clicks whose analytics outcome was already reported, keyed `sessionId:turnId`, while `recoverTurn` runs. */
+  const outcomesRecorded = new Set<string>();
 
   const watchdog: ChatQuietWatchdog = createChatQuietWatchdog({
     onQuiet: (info) => handleQuiet(info),
@@ -405,6 +407,7 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     };
     emitTo(managed);
     if (args.state !== "recovering" && action !== "resume_turn" && !args.automatic) {
+      outcomesRecorded.add(`${managed.session.id}:${args.turnId}`);
       deps.onRecoveryOutcome?.(managed, { action, outcome: args.state === "recovered" ? "completed" : "failed" });
     }
     // A quiet card is mirrored into the orchestration parent (`postCard`), so
@@ -487,15 +490,27 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       }
       return await deps.resumeTurn(managed, args);
     }
-    if (managed.session.provider === "codex") {
-      const result = await deps.recoverCodexTurn({
-        sessionId: args.sessionId,
-        turnId: args.turnId,
-        action: CODEX_RECOVERY_ACTION_BY_TURN_ACTION[args.action],
-      });
-      return { action: args.action, turnId: result.turnId, status: result.status };
+    const action = args.action;
+    // A click refused before any progress (the turn ended meanwhile, another
+    // action runs) is still one click: counted as failed, once.
+    const clickKey = `${managed.session.id}:${args.turnId.trim()}`;
+    outcomesRecorded.delete(clickKey);
+    try {
+      if (managed.session.provider === "codex") {
+        const result = await deps.recoverCodexTurn({
+          sessionId: args.sessionId,
+          turnId: args.turnId,
+          action: CODEX_RECOVERY_ACTION_BY_TURN_ACTION[action],
+        });
+        return { action, turnId: result.turnId, status: result.status };
+      }
+      return await recoverQuietTurn(managed, args);
+    } catch (error) {
+      if (!outcomesRecorded.has(clickKey)) deps.onRecoveryOutcome?.(managed, { action, outcome: "failed" });
+      throw error;
+    } finally {
+      outcomesRecorded.delete(clickKey);
     }
-    return await recoverQuietTurn(managed, args);
   };
 
   return {

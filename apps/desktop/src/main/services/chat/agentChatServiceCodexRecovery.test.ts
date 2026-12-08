@@ -125,6 +125,10 @@ describe("createAgentChatService", () => {
       expect(progress[0]?.interruptsSent).toBe(0);
       // One content-free analytics outcome per click, with the provider only.
       expect(recovered).toEqual([{ provider: "codex", action: "restart_resume", outcome: "completed" }]);
+      // A click the host refuses before any progress (the turn is over) still counts, as failed.
+      await expect(service.recoverTurn({ sessionId: session.id, turnId: "turn-1", action: "restart_resume" })).rejects.toThrow();
+      expect(recovered.at(-1)).toEqual({ provider: "codex", action: "restart_resume", outcome: "failed" });
+      expect(recovered).toHaveLength(2);
       expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/interrupt")).toBe(true);
       expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/resume"
         && (payload.params as any)?.threadId === "thread-1")).toBe(true);

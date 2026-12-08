@@ -197,6 +197,11 @@
   box-shadow: none;
 }
 .ade-acf-calm .ade-icc-primary:hover:not(:disabled) { filter: brightness(1.06); }
+/* Disabled (this chat cannot act here): faded, as on every other card. */
+.ade-acf-calm .ade-icc-primary:disabled:not([aria-busy="true"]) {
+  background: rgba(255, 255, 255, 0.07);
+  color: color-mix(in srgb, var(--color-fg) 32%, transparent);
+}
 .ade-acf-calm .ade-icc-primary:disabled[aria-busy="true"] {
   background: color-mix(in srgb, var(--acf-fill, var(--ig-accent)) 55%, #17181d);
   color: color-mix(in srgb, var(--acf-ink, #fff) 80%, transparent);
