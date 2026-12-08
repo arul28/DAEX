@@ -2319,7 +2319,10 @@ import {
   claudeToolInputPaths,
   claudeShellDialect,
   claudeToolNeedsApproval,
+  claudeAllowRulesCoverTool,
+  claudeToolNeedsHostAsk,
   normalizeToolNameForApproval,
+  readClaudeAllowRules,
 } from "./claudeToolGate";
 import {
   codexApprovalAutoAccepts,
@@ -55993,6 +55996,7 @@ export function createAgentChatService(args: {
   const buildAdeClaudeHooks = (
     managed: ManagedChatSession,
     runtime: ClaudeRuntime,
+    claudeSettingsLocation: () => { configDir?: string | null; cwd: string; settingSources: readonly string[] },
   ): NonNullable<ClaudeSDKOptions["hooks"]> => ({
     // A side chat refuses edits, subagents and MCP tools even when the user's
     // allow rules would run them without asking (`canUseTool` never sees
@@ -56034,7 +56038,37 @@ export function createAgentChatService(args: {
             return { continue: true };
           }] }],
         }
-      : {}),
+      : {
+          // Manual and Accept edits ask before any tool off the allowlist, but
+          // the CLI runs most built-ins without consulting `canUseTool`. An
+          // "ask" here routes them there, where the card is shown. The user's
+          // own allow rules are checked first, because a hook's "ask" outranks
+          // them in the CLI (`claudeToolNeedsHostAsk`). It fails closed: an
+          // error inside asks, and `block` refuses the call if the hook itself
+          // fails, so a crash never runs a tool without a card.
+          PreToolUse: [{ onFailure: "block" as const, hooks: [async (input: HookInput) => {
+            if (input.hook_event_name !== "PreToolUse") return { continue: true };
+            const ask = {
+              hookSpecificOutput: {
+                hookEventName: "PreToolUse" as const,
+                permissionDecision: "ask" as const,
+                permissionDecisionReason: `${String(input.tool_name)} is not on the list of tools that run without asking.`,
+              },
+            };
+            try {
+              const mode = typeof input.permission_mode === "string" && input.permission_mode
+                ? input.permission_mode
+                : managed.session.claudePermissionMode ?? "default";
+              if (!claudeToolNeedsHostAsk(input.tool_name, mode)) return { continue: true };
+              if (claudeAllowRulesCoverTool(await readClaudeAllowRules(claudeSettingsLocation()), input.tool_name)) {
+                return { continue: true };
+              }
+              return ask;
+            } catch {
+              return ask;
+            }
+          }] }],
+        }),
     PostCompact: [{ hooks: [async (input: HookInput) => {
       if (input.hook_event_name === "PostCompact") runtime.compactionSummary = input.compact_summary;
       return { continue: true };
@@ -57079,7 +57113,11 @@ export function createAgentChatService(args: {
         opts.supportedDialogKinds = [...CLAUDE_SUPPORTED_DIALOG_KINDS];
       }
       opts.onElicitation = buildClaudeElicitationHandler(managed, runtime);
-      opts.hooks = buildAdeClaudeHooks(managed, runtime);
+      opts.hooks = buildAdeClaudeHooks(managed, runtime, () => ({
+        configDir: (opts.env as Record<string, string | undefined> | undefined)?.CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR,
+        cwd: opts.cwd ?? managed.laneWorktreePath,
+        settingSources: opts.settingSources ?? [],
+      }));
 
       // Tool search is left to the pinned CLI's default, for every session,
       // CTO included: on against Anthropic's API (tool schemas are deferred and
