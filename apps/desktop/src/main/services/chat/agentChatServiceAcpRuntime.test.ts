@@ -937,6 +937,46 @@ describe("acp chat runtime", () => {
     expect(configCallsOf(harness.agent).some((params) => params.configId === "mode")).toBe(false);
   });
 
+  it("shows the card at full access when a request offers no allow, never answering with a reject", async () => {
+    // The full-access gate sends only an allow. A request whose only options
+    // refuse (Grok has shipped unlabelled ones) reaches the person instead of
+    // being answered with whatever option came first.
+    const harness = await openAcpHarness({
+      provider: "grok",
+      model: "grok-4.6",
+      modelId: "xai/grok-4-6",
+      sessionOverrides: { permissionMode: "full-auto" },
+    });
+    let permissionAnswer: any = null;
+    harness.agent.on("session/prompt", async (params) => {
+      const sessionId = (params as { sessionId: string }).sessionId;
+      permissionAnswer = await harness.agent.callClient("session/request_permission", {
+        sessionId,
+        toolCall: { toolCallId: "tool-1", title: "Delete build/", kind: "delete" },
+        options: [
+          { optionId: "reject-once", name: "Reject" },
+          { optionId: "never-allow", name: "Never allow" },
+        ],
+      });
+      return { result: { stopReason: "end_turn" } };
+    });
+
+    void harness.service.sendMessage({ sessionId: harness.session.id, text: "clean up" });
+    await vi.waitFor(() => {
+      expect(eventsOfType(harness, "approval_request")).toHaveLength(1);
+    });
+    expect(permissionAnswer).toBeNull();
+
+    await harness.service.respondToInput({
+      sessionId: harness.session.id,
+      itemId: eventsOfType(harness, "approval_request")[0]!.itemId,
+      decision: "decline",
+    });
+    await vi.waitFor(() => {
+      expect(permissionAnswer).toEqual({ outcome: { outcome: "selected", optionId: "reject-once" } });
+    });
+  });
+
   it("reads Kimi's usage when it reports it, and never shows a no-usage notice", async () => {
     // Kimi 0.39.1 pushes one `usage_update` after each settled turn, after the
     // prompt result, and the result may carry the ACP `usage` block. Both are

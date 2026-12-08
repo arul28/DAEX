@@ -2021,6 +2021,28 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
     model.subjectLabel = optionalString(subject?["label"])
     model.subjectVerbatim = optionalString(subject?["verbatim"])
     model.allowForChatLabel = optionalString((body["allowForChat"] as? [String: Any])?["label"])
+    if let rawChoices = body["choices"] as? [Any] {
+      model.choices = rawChoices.compactMap { entry -> WorkAgentCardChoice? in
+        guard let choice = entry as? [String: Any],
+              let label = optionalString(choice["label"]),
+              let value = choice["value"] as? String, !value.isEmpty
+        else { return nil }
+        let decision: AgentChatApprovalDecision
+        switch optionalString(choice["decision"]) {
+        case "accept": decision = .accept
+        case "accept_for_session": decision = .acceptForSession
+        case "decline": decision = .decline
+        default: return nil
+        }
+        return WorkAgentCardChoice(label: label, value: value, decision: decision)
+      }
+      model.choiceQuestionId = optionalString(body["choiceQuestionId"])
+    }
+    model.denyNote = workBoolValue(body["denyNote"]) == true
+    if workBoolValue(body["allow"]) == false {
+      model.allow = false
+      model.allowForChatLabel = nil
+    }
   case .answer, .plan:
     break
   }
@@ -2200,10 +2222,16 @@ func pendingWorkQuestionFromApproval(
   if let request = detailObject["request"] as? [String: Any] {
     let kind = optionalString(request["kind"])?.lowercased() ?? ""
     let rawQuestions = request["questions"] as? [[String: Any]] ?? []
-    // An approval that offers its own choices (ACP's reject always, Copilot's
-    // whole-site allow, Claude's feedback for a Deny) stays a question, so every
-    // choice can still be picked; the agent card strip sends only a decision.
-    // The choice-less approvals and permissions below draw on that strip.
+    // An approval whose descriptor lists its choices (a host that sends
+    // `choices`, even none) draws on the agent card strip, which sends the
+    // picked choice and a Deny's typed reason: Claude's approvals, ACP's
+    // reject always, Copilot's whole-site allow. From an older host, an
+    // approval that offers its own choices stays a question, so every choice
+    // can still be picked.
+    if kind == "approval" || kind == "permissions",
+       let card = workReadApproveAgentCard(detail: detail), card.kind == .approve, card.choices != nil {
+      return nil
+    }
     // An `approval` request whose questions offer nothing to pick is a verdict,
     // not a question: Pi's bash/edit/write gate ships exactly one freeform entry
     // and expects accept / accept-for-session / decline back. Rendering it as a

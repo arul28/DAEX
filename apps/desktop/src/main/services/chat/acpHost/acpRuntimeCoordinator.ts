@@ -42,6 +42,11 @@ export type AcpRuntimeState<TSteer = unknown> = {
   session: AcpSession;
   /** Permission posture latched into this provider runtime. */
   permissionMode: AgentChatAcpPermissionMode;
+  /**
+   * DAEX's mode value the session was opened with, before the dialect's own
+   * spelling (Devin's own mode, `bypass`; every other agent's ACP ladder value).
+   */
+  openedModeValue?: string;
   /** Identity of the spawn this session was opened on. A change forces a restart. */
   invocationKey: string;
   /**
@@ -620,6 +625,7 @@ export async function createAcpRuntime<TSteer>(
     dialect: args.dialect,
     session,
     permissionMode: args.permissionMode,
+    openedModeValue: args.nativeModeValue,
     invocationKey: args.invocationKey,
     invocationKeyWithoutEffortFlag: acpInvocationKeyWithout(args.spawnPlan, args.dialect.reasoningEffortOption?.spawnFlag),
     activeTurnId: null,

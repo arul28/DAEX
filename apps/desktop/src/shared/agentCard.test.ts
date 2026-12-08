@@ -53,4 +53,39 @@ describe("agentCard wire compatibility", () => {
     }));
     expect(link?.body).toMatchObject({ kind: "link", openable: false });
   });
+
+  // An Allow that fits none of the provider's options would go out as a
+  // cancel (Droid's spec review); the card offers only the provider's choices.
+  it("draws no Allow when no option the provider offers fits one", () => {
+    const card = agentCardForRequest(overTheWire({
+      requestId: "droid-spec",
+      itemId: "droid-spec",
+      source: "droid",
+      kind: "permissions",
+      title: "Droid permission required",
+      description: "Approve the spec",
+      questions: [],
+      allowsFreeform: false,
+      blocking: true,
+      canProceedWithoutAnswer: false,
+      options: [
+        { label: "Proceed, edit", value: "proceed_edit" },
+        { label: "New session (high)", value: "proceed_new_session_high" },
+        { label: "Cancel", value: "cancel" },
+      ],
+      providerMetadata: { droidSdk: true, toolName: "ExitSpecMode" },
+    }));
+    expect(card?.body).toMatchObject({
+      kind: "approve",
+      allow: false,
+      allowForChat: null,
+      choices: [
+        { value: "proceed_edit", decision: "accept" },
+        { value: "proceed_new_session_high", decision: "accept" },
+      ],
+    });
+    // Over the wire too, so every client hides it.
+    expect(readAgentCard(overTheWire({ ...{ requestId: "x", source: "droid", kind: "permissions", questions: [], providerMetadata: { agentCard: card } } }))?.body)
+      .toMatchObject({ kind: "approve", allow: false });
+  });
 });

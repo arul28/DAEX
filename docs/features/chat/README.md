@@ -17,7 +17,10 @@ Detail docs: [agent routing](agent-routing.md) (providers, models, permissions),
 [ACP providers](acp-providers-spec.md) and [Antigravity](antigravity-provider.md).
 The card a provider raises when the agent needs the person (approve, answer,
 link, plan) follows [agent cards](agent-cards.md), the shared contract and
-label table for desktop and iPhone.
+label table for desktop and iPhone. Which provider option an answer sends, and
+what full access answers on its own, is one shared chooser
+(`shared/providerOptionChooser.ts`, see
+[agent cards](agent-cards.md#which-option-an-answer-sends-sharedprovideroptionchooserts)).
 
 ## Source file map
 
@@ -64,6 +67,7 @@ files are listed in the provider docs; renderer chat files in
 | `main/services/chat/chatTranscriptEntries.ts`, `chatTranscriptHistoryPager.ts`, `chatTextBatching.ts`, `shared/chatEventCompaction.ts`, `shared/markdownUnclosedCode.ts` | Transcript text, paging, batching, compaction, mid-code-span boundary detection ([transcript doc](transcript-and-turns.md)). |
 | `main/services/chat/runtimeEvents.ts`, `contextCompactionEmitter.ts`, `turnDiffSummary.ts`, `turnFileDiff.ts` | Canonical events, compaction events, turn diffs. |
 | `main/services/chat/pendingInputRecovery.ts`, `shared/pendingInputRequest.ts`, `sessionApprovalGrants.ts`, `mcpElicitation.ts`, `codexMcpToolApproval.ts` | Pending input after restart, untyped reader, session grants, the shared MCP elicitation card, Codex's MCP tool approval. |
+| `shared/providerOptionChooser.ts` | The one decision → provider option chooser (every provider's options as four kinds) and the full-access allow pick. |
 | `main/services/chat/turnEndQuestionCheck.ts`, `turnEndAsk.ts`, `awaitingOwnWorkTracker.ts`, `statusLineStaleCheck.ts`, `settleNudgeSweep.ts` | Jev checks on chats. |
 | `main/services/jev/*`, `shared/jevSettings.ts` | Jev decisions. |
 | `main/services/chat/nextPromptSuggestion.ts` | Next-prompt suggestions. |

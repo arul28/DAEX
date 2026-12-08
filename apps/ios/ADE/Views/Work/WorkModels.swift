@@ -298,6 +298,24 @@ struct WorkAgentCardModel: Hashable {
   var allowForChatLabel: String? = nil
   /// `approve`: the subject's short form (the masked command, the file, the tool).
   var subjectLabel: String? = nil
+  /// `approve`: the provider's other choices (ACP's reject always, Copilot's
+  /// whole-site allow, Muse's and Droid's own). Nil from an older host, whose
+  /// approvals with choices stay on the question card.
+  var choices: [WorkAgentCardChoice]? = nil
+  /// `approve`: where a choice's value goes back (`answers[choiceQuestionId]`).
+  var choiceQuestionId: String? = nil
+  /// `approve`: Deny can carry a typed reason (sent as `responseText`).
+  var denyNote: Bool = false
+  /// `false` when no provider option fits a plain Allow (Droid's spec
+  /// choices): the strip draws only the choices and Deny.
+  var allow: Bool = true
+}
+
+/// One of an approval's own choices (`AgentCardApproveChoice` in agentCard.ts).
+struct WorkAgentCardChoice: Hashable {
+  let label: String
+  let value: String
+  let decision: AgentChatApprovalDecision
 }
 
 /// `AGENT_CARD_LABELS` in `apps/desktop/src/shared/agentCard.ts`.
@@ -312,6 +330,8 @@ enum WorkAgentCardLabels {
   static func linkHeadline(_ asker: String) -> String { "\(asker) wants you to sign in" }
   static let notNow = "Not now"
   static let deny = "Deny"
+  static let denyWithNote = "Add a reason to Deny"
+  static let denyNotePlaceholder = "Why not? The agent reads this."
   static let allow = "Allow"
   static let allowCommandForChat = "Allow this command for this chat"
   static func allowToolForChat(_ tool: String) -> String { "Allow \(tool) for this chat" }

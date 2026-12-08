@@ -1227,6 +1227,21 @@ extension WorkChatSessionView {
     }
   }
 
+  /// An agent card's answer that carries a picked choice or a Deny's typed
+  /// reason (`chat.respondToInput`, the same wire as a question's answers).
+  /// Nil when this screen cannot send one; the strip then offers only the
+  /// plain decisions.
+  private func agentCardAnswerHandler(
+    _ itemId: String
+  ) -> (@MainActor (AgentChatApprovalDecision, [String: AgentChatInputAnswerValue]?, String?) async -> Void)? {
+    guard let respond = onAnswerAgentCard else { return nil }
+    return { decision, answers, note in
+      await dispatchPendingInputAnswer(itemId: itemId) {
+        await respond(itemId, decision, answers, note)
+      }
+    }
+  }
+
   /// Same as above for the consolidated pending-input strip, where the answer
   /// goes through the optimistic dispatch path.
   private func pendingQuestionDismissHandler(
@@ -1281,6 +1296,7 @@ extension WorkChatSessionView {
           requestDetail: model.detail,
           busy: actionInFlight || !pendingInputAnswerable,
           fallbackProvider: chatSummaryContext.provider,
+          onAnswer: agentCardAnswerHandler(model.id),
           onDecision: { decision in
             await dispatchPendingInputAnswer(itemId: model.id) {
               await onApproveRequest(model.id, decision, nil)
@@ -1310,6 +1326,7 @@ extension WorkChatSessionView {
           subagentName: timelineSnapshot.pendingInputQueue.subagentByItemId[model.id]?.name,
           busy: actionInFlight || !pendingInputAnswerable,
           fallbackProvider: chatSummaryContext.provider,
+          onAnswer: agentCardAnswerHandler(model.id),
           onDecision: { decision in
             await dispatchPendingInputAnswer(itemId: model.id) {
               await onRespondToPermission(model.id, decision)

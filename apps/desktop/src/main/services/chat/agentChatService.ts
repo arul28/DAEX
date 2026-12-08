@@ -1129,10 +1129,23 @@ import {
 import { cachedHostLookupDiagnosis, diagnoseHostLookup, isHostLookupFailureText } from "../net/hostLookupDiagnosis";
 import {
   buildClaudeToolApprovalOptions,
-  claudeApprovalDecisionFromOptionAnswers,
   claudeToolApprovalFlags,
 } from "../../../shared/claudePermissionDialog";
 import { toolSessionAllowLabel } from "../../../shared/sessionAllowLabel";
+import {
+  chooseProviderOption,
+  chosenDecision,
+  claudeProviderOptions,
+  copilotProviderOptions,
+  cursorProviderOptions,
+  decisionForOptionKind,
+  droidProviderOptions,
+  fullAccessAllowOption,
+  isAllowOptionKind,
+  OPENCODE_APPROVAL_OPTIONS,
+  pickedOptionCandidates,
+  type ProviderOption,
+} from "../../../shared/providerOptionChooser";
 import {
   collectClaudeTerminalSlashCommandNames,
   filterClaudeGuiSlashCommands,
@@ -4632,6 +4645,10 @@ type PendingOpenCodeApproval = {
   /** Session that owns the ask: the chat's own, or a child (subagent) session. */
   sessionId: string;
   request: PendingInputRequest;
+  /** Set while the person's reply is on its way, so a second click cannot send another. */
+  replying?: boolean;
+  /** The reply OpenCode reported while DAEX's own was on its way (answered elsewhere). */
+  repliedWith?: string;
 };
 
 /** An OpenCode question (`question` tool) waiting on ADE's question card. */
@@ -4760,6 +4777,15 @@ type OpenCodeRuntime = {
   slashCatalogGeneration: number;
   stopListening: () => void;
 };
+
+/** See `localPendingInputs[].deliver`. */
+type LocalPendingInputDeliver = (response: {
+  decision: AgentChatApprovalDecision;
+  answers?: Record<string, string | string[]>;
+  /** The answers after the card's own cleanup (`normalizePendingInputAnswers`). */
+  normalizedAnswers: Record<string, string[]>;
+  responseText?: string | null;
+}) => Promise<void>;
 
 type CursorPermissionWaiter =
   {
@@ -7184,7 +7210,15 @@ type ManagedChatSession = {
      * the key with the provider); the card stays open while it runs.
      */
     beforeAccept?: (answers: Record<string, string[]>) => void | Promise<void>;
-    /** Set while an async `beforeAccept` runs, so a second answer cannot run it twice. */
+    /**
+     * Hands the person's answer (an accept or a decline) to the provider
+     * before the card closes. Throwing keeps the card open and fails the
+     * respond call with the reason, so a provider that did not take the answer
+     * never leaves a closed card over an agent that is still parked. A cancel
+     * (Stop, teardown) skips it and goes straight to `resolve`.
+     */
+    deliver?: LocalPendingInputDeliver;
+    /** Set while an async `beforeAccept` or `deliver` runs, so a second answer cannot run it twice. */
     accepting?: boolean;
     /**
      * Reads the decision the answer really carries, when a client can answer
@@ -13732,6 +13766,17 @@ export type RequestChatInputArgs = {
   signal?: AbortSignal;
   /** Do the answer's work before the card resolves; throw to keep it open. */
   beforeAccept?: (answers: Record<string, string[]>) => void | Promise<void>;
+  /**
+   * Hand the person's answer to the provider before the card closes; throw to
+   * keep the card open with the error (the agent is still waiting on it).
+   */
+  deliver?: LocalPendingInputDeliver;
+  /** The decision an answer really carries when it also picked an option. */
+  decide?: (
+    decision: AgentChatApprovalDecision,
+    answers: Record<string, string | string[]> | undefined,
+    responseText: string | null | undefined,
+  ) => AgentChatApprovalDecision;
   /** The provider-native subagent that asks, when it is not the main agent. */
   subagent?: PendingInputSubagent;
   questions?: Array<{
@@ -43250,24 +43295,55 @@ export function createAgentChatService(args: {
     devinChatModeFromFields(session);
 
   /**
-   * True when ADE should answer a permission card itself rather than show it.
+   * Whether this chat runs at full access for DAEX's own auto-answer: an ACP
+   * agent at `yolo` (Devin at its own `bypass`), or Droid at `--auto high`
+   * outside plan mode. Full access means no prompts (owner's rule), so a
+   * request that still reaches DAEX is answered without a card: Antigravity's
+   * ACP opens in `default` and asks, Grok and Devin have no `mode` option, a
+   * Qwen `yolo` or Kimi `auto` can still ask, and Droid still asks for commands
+   * on its denylist.
    *
-   * Full access means no prompts (owner's rule), so at the top of the ladder
-   * ADE allows every tool permission request that still reaches it, in every
-   * dialect: Antigravity's ACP opens in `default` and asks, Grok and Devin have
-   * no `mode` option, and a Qwen `yolo` or Kimi `auto` that still asks is answered the
-   * same way. Only `session/request_permission` reaches here; folder trust and
-   * sign-in are separate requests ADE never answers for the person. Devin reads
-   * its own mode (`bypass`), which it switches live. No card is written for
-   * such an answer; the tool's own row is the record.
+   * For an ACP agent both the chat's mode now and the mode its runtime opened
+   * with must say so, for Devin and every other agent alike: lowering access
+   * takes effect on the next request, and raising it waits for the runtime
+   * that opens in that mode. Each provider's native full-access flag (OpenCode's
+   * `"*": allow`, Pi's empty `approvalTools`, Claude's bypass, Copilot's
+   * full-auto) is the provider's own setting and is not read here.
    */
-  const acpAutoApprovesPermissions = (
+  const chatRunsAtFullAccess = (
     managed: ManagedChatSession,
-    mode: AgentChatAcpPermissionMode,
+    context: { acpRuntime?: AcpRuntime | null },
   ): boolean => {
-    if (managed.session.provider === "devin") return resolveDevinChatPermissionMode(managed.session) === "bypass";
-    return mode === "yolo";
+    const session = managed.session;
+    if (isAcpChatProvider(session.provider)) {
+      const runtime = context.acpRuntime;
+      if (!runtime) return false;
+      if (session.provider === "devin") {
+        return resolveDevinChatPermissionMode(session) === "bypass" && runtime.openedModeValue === "bypass";
+      }
+      return resolveAcpPermissionMode(session) === "yolo" && runtime.permissionMode === "yolo";
+    }
+    if (session.provider === "droid") {
+      return resolveSessionDroidPermissionModeOrNull(session) === "auto-high" && session.interactionMode !== "plan";
+    }
+    return false;
   };
+
+  /**
+   * The one full-access gate: the allow option DAEX sends for a tool approval
+   * it answers itself, or null to show the card. It only ever picks an allow
+   * (a "once" allow first), never a reject and never the first option blindly;
+   * a request with no allow option reaches the person.
+   */
+  const fullAccessAutoAllow = <T extends ProviderOption>(
+    managed: ManagedChatSession,
+    options: readonly T[],
+    context: { acpRuntime?: AcpRuntime | null } = {},
+  ): T | null => (chatRunsAtFullAccess(managed, context) ? fullAccessAllowOption(options) : null);
+
+  /** An ACP request's options in the chooser's terms (`providerOptionChooser.ts`). */
+  const acpProviderOptions = (pending: AcpPendingPermission): ProviderOption[] =>
+    pending.options.map((option) => ({ id: option.optionId, kind: option.kind }));
 
   /** ADE's abstract value; the dialect maps it to the native wire value. */
   const acpNativeModeValue = (mode: AgentChatAcpPermissionMode): string => mode;
@@ -43546,9 +43622,8 @@ export function createAgentChatService(args: {
     // is refused here, whatever the agent's own mode lets through. Commands
     // still reach the user, as they do in a Claude side chat.
     if (managed.session.sideChatParentSessionId && ACP_SIDE_CHAT_REFUSED_KINDS.has(String(pending.toolCall.kind ?? ""))) {
-      const reject = pending.options.find((option) => option.kind === "reject_once")
-        ?? pending.options.find((option) => option.kind === "reject_always");
-      if (reject) pending.select(reject.optionId);
+      const reject = chooseProviderOption(acpProviderOptions(pending), "decline");
+      if (reject) pending.select(reject.id);
       else pending.cancel();
       return;
     }
@@ -43563,9 +43638,9 @@ export function createAgentChatService(args: {
       && acpToolCallCommandIsReadOnly(pending.toolCall.rawInput)
       && !permissionPolicyDeniesByFallback(managed.session)
     ) {
-      const allowOnce = pending.options.find((option) => option.kind === "allow_once");
+      const allowOnce = acpProviderOptions(pending).find((option) => option.kind === "allow_once");
       if (allowOnce) {
-        pending.select(allowOnce.optionId);
+        pending.select(allowOnce.id);
         return;
       }
     }
@@ -43587,19 +43662,18 @@ export function createAgentChatService(args: {
       && !(pending.toolCall.locations?.length)
       && !permissionPolicyDeniesByFallback(managed.session)
       && ctoToolPattern.test(candidateToolName);
-    if (acpAutoApprovesPermissions(managed, runtime.permissionMode) || isOwnCtoMcpTool) {
-      // Full access (whatever the dialect could be told server-side) or DAEX's
-      // own `daex-cto` operator tools. Answer the agent immediately and write
-      // no card: a card per call filled an Antigravity turn with dozens of bare
-      // "Accepted" rows (ADE-303). Transcripts saved before this hide those
-      // cards (`autoApproved` in chatTranscriptRows.ts).
-      const allow = pending.options.find((option) => option.kind === "allow_once")
-        ?? pending.options.find((option) => option.kind === "allow_always")
-        ?? pending.options[0];
-      if (allow) {
-        pending.select(allow.optionId);
-        return;
-      }
+    // Full access (whatever the dialect could be told server-side) or DAEX's
+    // own `daex-cto` operator tools. Answer the agent immediately and write no
+    // card: a card per call filled an Antigravity turn with dozens of bare
+    // "Accepted" rows (ADE-303). Transcripts saved before this hide those
+    // cards (`autoApproved` in chatTranscriptRows.ts). Only an allow is ever
+    // sent; a request that offers none still shows its card.
+    const autoAllow = isOwnCtoMcpTool
+      ? fullAccessAllowOption(acpProviderOptions(pending))
+      : fullAccessAutoAllow(managed, acpProviderOptions(pending), { acpRuntime: runtime });
+    if (autoAllow) {
+      pending.select(autoAllow.id);
+      return;
     }
 
     runtime.openPermissionIds.add(cardItemId);
@@ -43612,35 +43686,15 @@ export function createAgentChatService(args: {
         if (answered) return;
         answered = true;
         runtime.openPermissionIds.delete(cardItemId);
-        const decision = response.decision ?? "decline";
-        if (decision === "cancel") {
-          pending.cancel();
-          return;
-        }
-        const pickedAnswer = response.answers?.decision;
-        const chosen = typeof response.responseText === "string" && response.responseText.trim().length
-          ? response.responseText.trim()
-          : (Array.isArray(pickedAnswer) ? pickedAnswer[0] : pickedAnswer) ?? null;
-        const allowing = decision === "accept" || decision === "accept_for_session";
-        // A decline never selects an allow option, whatever was picked with it
-        // (`--deny --option 1`). An accept with a reject pick (a "Reject" chip
-        // answers with accept) stays a reject: a contradiction fails closed.
-        const matched = chosen
-          ? pending.options.find((option) => option.optionId === chosen
-            && (allowing || option.kind === "reject_once" || option.kind === "reject_always"))
-          : null;
-        const fallback = allowing
-          ? (decision === "accept_for_session"
-              ? pending.options.find((option) => option.kind === "allow_always")
-                ?? pending.options.find((option) => option.kind === "allow_once")
-              : pending.options.find((option) => option.kind === "allow_once")
-                ?? pending.options.find((option) => option.kind === "allow_always"))
-          : pending.options.find((option) => option.kind === "reject_once")
-            ?? pending.options.find((option) => option.kind === "reject_always");
-        const option = matched ?? fallback;
-        // A decline with no reject option offered is a cancel, not a silent
-        // approve. Never fail open here.
-        if (option) pending.select(option.optionId);
+        // The shared chooser: a decline never selects an allow (`--deny
+        // --option 1`), an accept with a reject pick stays a reject, and a
+        // decline with no reject offered is a cancel, never a silent approve.
+        const option = chooseProviderOption(
+          acpProviderOptions(pending),
+          response.decision ?? "decline",
+          pickedOptionCandidates(response),
+        );
+        if (option) pending.select(option.id);
         else pending.cancel();
       },
     });
@@ -45089,6 +45143,12 @@ export function createAgentChatService(args: {
     card: PendingInputRequest,
     onResponse: (response: MuseCardResponse) => void,
     presentation: { kind?: "command" | "file_change" | "tool_call"; description: string; detail: Record<string, unknown> },
+    /**
+     * Sends the person's answer and resolves once Muse took it. A rejection
+     * keeps the card open with the reason (`localPendingInputs[].deliver`);
+     * `onResponse` still handles a cancel (Stop, teardown).
+     */
+    deliver?: (response: MuseCardResponse & { decision: AgentChatApprovalDecision }) => Promise<void>,
   ): void => {
     openCards.set(key, cardId);
     let answered = false;
@@ -45101,6 +45161,19 @@ export function createAgentChatService(args: {
         if (managed.runtime !== runtime || !runtime.host.alive) return;
         onResponse(response);
       },
+      ...(deliver
+        ? {
+            deliver: async (response) => {
+              if (answered) return;
+              if (managed.runtime !== runtime || !runtime.host.alive) {
+                throw new Error("Muse is no longer running this chat, so it can't take this answer. Send it again once the chat reconnects.");
+              }
+              await deliver(response);
+              answered = true;
+              openCards.delete(key);
+            },
+          }
+        : {}),
     });
     emitPendingInputRequest(managed, card, presentation);
   };
@@ -45163,71 +45236,100 @@ export function createAgentChatService(args: {
       : undefined;
     if (subagent) card.subagent = subagent;
     presentMuseCard(managed, runtime, runtime.openApprovalCards, request.approvalId, cardId, card, (response) => {
-      const interrupt = () => {
-        void runtime.host.command("turn/interrupt", { sessionId: runtime.museSessionId, turnId: request.turnId })
-          .catch(() => undefined);
-      };
-      // A subagent's card answers only that subagent's request: dismissing it
-      // declines it (Muse's own deny choice), and never stops the parent turn.
-      // With no deny choice on offer, only that subagent's task is stopped, so
-      // Muse is not left parked on an approval nobody can answer.
-      const declineSubagentApproval = (): void => {
-        const deny = museChoiceForAnswer(request.availableChoices, { decision: "decline" });
-        if (deny) {
-          void runtime.host.command("approval/decide", {
-            sessionId: runtime.museSessionId,
-            approvalId: request.approvalId,
-            requirementId: request.currentRequirementId,
-            choiceId: deny.choiceId,
-          }).catch((error) => {
-            logger.warn("agent_chat.muse_approval_decide_failed", {
-              sessionId: managed.session.id,
-              error: describeMuseError(error),
-            });
-          });
-          return;
-        }
-        if (!origin?.subagentId) return interrupt();
-        void runtime.host.command("subagent/stop", {
-          sessionId: runtime.museSessionId,
-          subagentId: origin.subagentId,
-          reason: "Its approval was dismissed in DAEX",
-        }).catch((error) => {
-          // Muse would stay parked on an approval ADE no longer shows: stop the
-          // turn instead, the same way out a card with no fitting choice takes.
-          logger.warn("agent_chat.muse_subagent_stop_failed", { sessionId: managed.session.id, error: describeMuseError(error) });
-          interrupt();
-        });
-      };
       // Dismissed without a decision, or no offered choice fits: stop the turn
       // (a subagent's card: just that subagent) rather than leave Muse parked
       // on an approval nobody can answer.
-      if (response.decision === "cancel") return origin ? declineSubagentApproval() : interrupt();
-      const choice = museChoiceForAnswer(request.availableChoices, response);
-      if (!choice) return origin ? declineSubagentApproval() : interrupt();
-      const feedback = choice.acceptsFeedback && typeof response.responseText === "string"
-        && response.responseText.trim() && response.responseText.trim() !== choice.choiceId
-        ? response.responseText.trim()
-        : null;
-      void runtime.host.command("approval/decide", {
-        sessionId: runtime.museSessionId,
-        approvalId: request.approvalId,
-        requirementId: request.currentRequirementId,
-        choiceId: choice.choiceId,
-        ...(feedback ? { feedback } : {}),
-      }).catch((error) => {
-        // A stale stage or an approval decided elsewhere: Muse's own answer
-        // stands, and the view stream says which.
-        logger.warn("agent_chat.muse_approval_decide_failed", {
-          sessionId: managed.session.id,
-          error: describeMuseError(error),
-        });
-      });
+      // A Stop or teardown is best effort; the person's own answer awaits it.
+      if (response.decision === "cancel") {
+        void (origin ? declineSubagentApproval() : interrupt()).catch(() => undefined);
+        return;
+      }
+      void sendChoice(response).catch(() => undefined);
     }, {
       kind: request.subject?.kind === "shell" ? "command" : request.subject?.kind === "fileAccess" ? "file_change" : "tool_call",
       description: card.description ?? card.title ?? "Tool call",
       detail: { muse: true, approvalId: request.approvalId, toolName: request.toolName },
-    });
+    }, (response) => sendChoice(response));
+
+    /**
+     * The person's answer as Muse's own choice (the shared chooser). No choice
+     * that fits stops the turn (a subagent's card: just that subagent), never
+     * an allow. A rejected decide throws, so the card stays open with why:
+     * a stale stage or an approval decided elsewhere closes on Muse's own
+     * event instead.
+     */
+    async function sendChoice(response: MuseCardResponse): Promise<void> {
+      const choice = museChoiceForAnswer(request.availableChoices, response);
+      if (!choice) {
+        // The card closes only once Muse stopped waiting on it.
+        try {
+          await (origin ? declineSubagentApproval() : interrupt());
+        } catch (error) {
+          throw new Error(`Muse didn't take this answer: ${describeMuseError(error)}`);
+        }
+        return;
+      }
+      const feedback = choice.acceptsFeedback && typeof response.responseText === "string"
+        && response.responseText.trim() && response.responseText.trim() !== choice.choiceId
+        ? response.responseText.trim()
+        : null;
+      try {
+        await runtime.host.command("approval/decide", {
+          sessionId: runtime.museSessionId,
+          approvalId: request.approvalId,
+          requirementId: request.currentRequirementId,
+          choiceId: choice.choiceId,
+          ...(feedback ? { feedback } : {}),
+        });
+      } catch (error) {
+        logger.warn("agent_chat.muse_approval_decide_failed", {
+          sessionId: managed.session.id,
+          error: describeMuseError(error),
+        });
+        throw new Error(`Muse didn't take this answer: ${describeMuseError(error)}`);
+      }
+    }
+    async function interrupt(): Promise<void> {
+      await runtime.host.command("turn/interrupt", { sessionId: runtime.museSessionId, turnId: request.turnId });
+    }
+    // A subagent's card answers only that subagent's request: dismissing it
+    // declines it (Muse's own deny choice), and never stops the parent turn.
+    // With no deny choice on offer, only that subagent's task is stopped, so
+    // Muse is not left parked on an approval nobody can answer.
+    // Rejects only when every way out failed, so Muse is still parked on it.
+    async function declineSubagentApproval(): Promise<void> {
+      const deny = museChoiceForAnswer(request.availableChoices, { decision: "decline" });
+      if (deny) {
+        try {
+          await runtime.host.command("approval/decide", {
+            sessionId: runtime.museSessionId,
+            approvalId: request.approvalId,
+            requirementId: request.currentRequirementId,
+            choiceId: deny.choiceId,
+          });
+        } catch (error) {
+          logger.warn("agent_chat.muse_approval_decide_failed", {
+            sessionId: managed.session.id,
+            error: describeMuseError(error),
+          });
+          throw error;
+        }
+        return;
+      }
+      if (!origin?.subagentId) return interrupt();
+      try {
+        await runtime.host.command("subagent/stop", {
+          sessionId: runtime.museSessionId,
+          subagentId: origin.subagentId,
+          reason: "Its approval was dismissed in DAEX",
+        });
+      } catch (error) {
+        // Muse would stay parked on an approval ADE no longer shows: stop the
+        // turn instead, the same way out a card with no fitting choice takes.
+        logger.warn("agent_chat.muse_subagent_stop_failed", { sessionId: managed.session.id, error: describeMuseError(error) });
+        await interrupt();
+      }
+    }
   };
 
   const presentMuseQuestion = (
@@ -45238,29 +45340,38 @@ export function createAgentChatService(args: {
     if (runtime.settledQuestionIds.has(request.userInputId) || runtime.openQuestionCards.has(request.userInputId)) return;
     const cardId = `muse-question:${request.userInputId}`;
     const card = buildMuseQuestionCard(request, cardId);
-    presentMuseCard(managed, runtime, runtime.openQuestionCards, request.userInputId, cardId, card, (response) => {
+    // The answer (or a Not now) goes to Muse; a rejected send throws so the
+    // card stays open with why instead of closing over a parked agent.
+    const sendAnswer = async (response: MuseCardResponse): Promise<void> => {
       const accepted = response.decision === "accept" || response.decision === "accept_for_session";
-      const send = accepted
-        ? runtime.host.command("userInput/answer", {
+      try {
+        if (accepted) {
+          await runtime.host.command("userInput/answer", {
             sessionId: runtime.museSessionId,
             userInputId: request.userInputId,
             answers: museAnswersFor(request, response.answers, response.responseText),
-          })
-        : runtime.host.command("userInput/cancel", {
+          });
+        } else {
+          await runtime.host.command("userInput/cancel", {
             sessionId: runtime.museSessionId,
             userInputId: request.userInputId,
           });
-      void send.catch((error) => {
+        }
+      } catch (error) {
         logger.warn("agent_chat.muse_user_input_answer_failed", {
           sessionId: managed.session.id,
           error: describeMuseError(error),
         });
-      });
+        throw new Error(`Muse didn't take this answer: ${describeMuseError(error)}`);
+      }
+    };
+    presentMuseCard(managed, runtime, runtime.openQuestionCards, request.userInputId, cardId, card, (response) => {
+      void sendAnswer(response).catch(() => undefined);
     }, {
       kind: "tool_call",
       description: card.description ?? card.title ?? "Question",
       detail: { muse: true, userInputId: request.userInputId },
-    });
+    }, sendAnswer);
   };
 
   const settleMuseQuestionCard = (
@@ -47137,6 +47248,15 @@ export function createAgentChatService(args: {
     const entry = [...runtime.pendingApprovals].find(([, candidate]) => candidate.requestId === replied.requestID);
     if (!entry) return;
     const [itemId, pending] = entry;
+    if (pending.sessionId !== runtime.handle.sessionId) {
+      emitOpenCodeChildBlocked(managed, runtime, pending.sessionId, null);
+    }
+    // DAEX's own reply is on its way: the answer path writes the receipt once
+    // OpenCode has taken it (or closes the card with this reply if it refuses ours).
+    if (pending.replying) {
+      pending.repliedWith = replied.reply;
+      return;
+    }
     runtime.pendingApprovals.delete(itemId);
     emitPendingInputResolved(managed, {
       itemId,
@@ -47144,9 +47264,6 @@ export function createAgentChatService(args: {
       questions: pending.request.questions,
       turnId: pending.request.turnId ?? null,
     });
-    if (pending.sessionId !== runtime.handle.sessionId) {
-      emitOpenCodeChildBlocked(managed, runtime, pending.sessionId, null);
-    }
   };
 
   /**
@@ -47167,8 +47284,53 @@ export function createAgentChatService(args: {
     const cancelForm = async (): Promise<void> => {
       await runtime.handle.client.session.form.cancel({ sessionID: form.sessionID, formID: form.id });
     };
+    // The person's answer (or Not now) goes to OpenCode before the card
+    // closes: a reply OpenCode does not take keeps the card open with why,
+    // never a closed card over a question OpenCode still waits on.
+    let delivered = false;
+    const deliver: LocalPendingInputDeliver = async (answer) => {
+      if (managed.runtime !== runtime || !runtime.pendingForms.has(form.id)) {
+        throw new Error("OpenCode is no longer waiting on this question.");
+      }
+      // Until OpenCode has the reply, the form is still listed as open; a
+      // reconcile in that window must not show it again.
+      runtime.answeringForms.add(form.id);
+      try {
+        if (answer.decision === "decline" || answer.decision === "cancel") {
+          await cancelForm();
+        } else {
+          // One answer per field key; a free-text reply stands in for a field with none.
+          const freeform = answer.responseText?.trim();
+          await runtime.handle.client.session.form.reply({
+            sessionID: form.sessionID,
+            formID: form.id,
+            answer: openCodeFormAnswer(form.fields, (key) => {
+              const picked = ownQuestionValue(answer.normalizedAnswers, key) ?? [];
+              return picked.length ? picked : freeform ? [freeform] : [];
+            }),
+          });
+        }
+      } catch (error) {
+        // Answered elsewhere while ours was on its way (`onOpenCodeFormSettled`
+        // left the card to this path): that answer stands; the card closes.
+        if (!runtime.pendingForms.has(form.id)) {
+          cancelOpenCodeFormCards(managed, form.id);
+          return;
+        }
+        logger.warn("agent_chat.opencode_question_reply_failed", {
+          sessionId: managed.session.id,
+          formId: form.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        throw new Error(`OpenCode didn't take this answer: ${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        runtime.answeringForms.delete(form.id);
+      }
+      delivered = true;
+      runtime.pendingForms.delete(form.id);
+    };
     void (async () => {
-      const response = await requestChatInput({
+      await requestChatInput({
         chatSessionId: managed.session.id,
         title: child ? `${child.description} asks` : questions.length === 1 ? "Question from OpenCode" : "Questions from OpenCode",
         body: firstQuestion?.question ?? waitingOnYouDescription(questions.length),
@@ -47178,27 +47340,16 @@ export function createAgentChatService(args: {
         eventDescription: "OpenCode question",
         eventDetail: { openCodeForm: form },
         questions: questions.map(({ options, ...question }) => ({ ...question, ...(options ? { options } : {}) })),
+        deliver,
       });
+      if (delivered) return;
+      // Closed without the person's answer (a Stop, a timeout): the form is
+      // cancelled so OpenCode stops waiting on it.
       if (managed.runtime !== runtime || !runtime.pendingForms.has(form.id)) return;
       runtime.pendingForms.delete(form.id);
-      // Until OpenCode has the reply, the form is still listed as open; a
-      // reconcile in that window must not show it again.
       runtime.answeringForms.add(form.id);
       try {
-        if (response.decision === "decline" || response.decision === "cancel") {
-          await cancelForm();
-          return;
-        }
-        // One answer per field key; a free-text reply stands in for a field with none.
-        const freeform = response.responseText?.trim();
-        await runtime.handle.client.session.form.reply({
-          sessionID: form.sessionID,
-          formID: form.id,
-          answer: openCodeFormAnswer(form.fields, (key) => {
-            const picked = ownQuestionValue(response.answers, key) ?? [];
-            return picked.length ? picked : freeform ? [freeform] : [];
-          }),
-        });
+        await cancelForm();
       } finally {
         runtime.answeringForms.delete(form.id);
       }
@@ -47215,19 +47366,26 @@ export function createAgentChatService(args: {
     });
   };
 
+  /** Closes the card (or cards) showing one OpenCode form, as cancelled. */
+  const cancelOpenCodeFormCards = (managed: ManagedChatSession, formId: string): void => {
+    for (const [itemId, pending] of [...managed.localPendingInputs]) {
+      if (asRecord(pending.request.providerMetadata)?.formId !== formId) continue;
+      cancelLocalPendingInput(managed, itemId);
+    }
+  };
+
   const onOpenCodeFormSettled = (
     managed: ManagedChatSession,
     runtime: OpenCodeRuntime,
     formId: string,
     sessionId: string,
   ): void => {
-    if (runtime.pendingForms.delete(formId)) {
-      // Answered or cancelled elsewhere (the OpenCode app on the same server):
-      // only this form's card is stale now.
-      for (const [itemId, pending] of [...managed.localPendingInputs]) {
-        if (asRecord(pending.request.providerMetadata)?.formId !== formId) continue;
-        cancelLocalPendingInput(managed, itemId);
-      }
+    // Answered or cancelled elsewhere (the OpenCode app on the same server):
+    // only this form's card is stale now. While DAEX's own reply is on its
+    // way (often this very event), that reply's path closes the card with
+    // the person's answer.
+    if (runtime.pendingForms.delete(formId) && !runtime.answeringForms.has(formId)) {
+      cancelOpenCodeFormCards(managed, formId);
     }
     if (sessionId !== runtime.handle.sessionId) emitOpenCodeChildBlocked(managed, runtime, sessionId, null);
   };
@@ -56069,20 +56227,20 @@ export function createAgentChatService(args: {
       noteCardRefusedUnattended(managed, pendingRequest);
       return { abandoned: false, unattended: true, response: { decision: "decline" } };
     }
-    // A question-card client (iOS) renders a tool approval's options as chips
-    // and answers with `accept` plus the chosen value in `answers` — or, for a
-    // typed note, only in `responseText`. The approval's decision is what
-    // canUseTool reads, so without this a chip labeled "Deny" would allow the
-    // tool. Only a tool approval's options are this vocabulary (the plan card
-    // speaks approve/reject), so the request kind guards the mapping.
-    const decide = pendingRequest.kind === "approval"
+    // A client can answer a tool approval with a decision plus one of its
+    // options in `answers` (iOS's chips, the agent card's choices) — and a
+    // typed note only in `responseText`. The approval's decision is what
+    // canUseTool reads, so the shared chooser settles it: a "Deny" pick denies
+    // whatever decision came with it, and a decline never becomes an allow.
+    // Only a tool approval's options are this vocabulary (the plan card speaks
+    // approve/reject), so the request kind guards the mapping.
+    const claudeOptions = claudeProviderOptions(
+      (pendingRequest.questions[0]?.options ?? []).map((option) => option.value),
+    );
+    const decide = pendingRequest.kind === "approval" && claudeOptions.length
       ? (decision: AgentChatApprovalDecision, answers: Record<string, string | string[]> | undefined, responseText: string | null | undefined): AgentChatApprovalDecision =>
-        decision === "accept"
-          ? claudeApprovalDecisionFromOptionAnswers(
-            pendingRequest.questions,
-            normalizePendingInputAnswers(pendingRequest, answers, responseText),
-          ) ?? decision
-          : decision
+        // An older iPhone sends a typed chip value ("deny") only as text.
+        chosenDecision(claudeOptions, decision, pickedOptionCandidates({ answers, responseText }))
       : undefined;
     runtime.pauseIdleWatchdog?.();
     runtime.parkedCards = (runtime.parkedCards ?? 0) + 1;
@@ -68919,13 +69077,32 @@ export function createAgentChatService(args: {
   const cursorSdkModeForPolicy = (policy: CursorSdkPermissionPolicy): CursorSdkAgentMode =>
     policy.chatMode === "agent" ? "agent" : "plan";
 
+  /**
+   * A Cursor permission answer as the hook's verdict, through the shared
+   * chooser: an option picked on the card is honoured ("Reject once" sent
+   * with an accept denies), and the decision the card really reached is
+   * returned for the receipt and the chat-wide grant. A typed note rides a
+   * deny as its reason.
+   */
   const mapChatDecisionToCursorSdkHook = (
     decision: AgentChatApprovalDecision | undefined,
-  ): CursorSdkHookDecision => {
-    if (decision === "accept" || decision === "accept_for_session") {
-      return allowCursorHook();
+    request: Pick<PendingInputRequest, "options">,
+    answer: { answers?: Record<string, string | string[]>; responseText?: string | null } = {},
+  ): { hook: CursorSdkHookDecision; decision: AgentChatApprovalDecision } => {
+    const chosen = chooseProviderOption(
+      cursorProviderOptions((request.options ?? []).map((option) => option.value)),
+      decision,
+      pickedOptionCandidates(answer),
+    );
+    if (chosen && isAllowOptionKind(chosen.kind)) {
+      return { hook: allowCursorHook(), decision: decisionForOptionKind(chosen.kind) };
     }
-    return denyCursorHook("DAEX denied this Cursor tool call.");
+    const note = typeof answer.responseText === "string" ? answer.responseText.trim() : "";
+    const ownNote = note && !(request.options ?? []).some((option) => option.value === note) ? note : "";
+    return {
+      hook: denyCursorHook(ownNote ? `The user denied this Cursor tool call: ${ownNote}` : "DAEX denied this Cursor tool call."),
+      decision: decision === "cancel" ? "cancel" : "decline",
+    };
   };
 
   const cursorSdkAdeControlDirective = (): string =>
@@ -69843,22 +70020,15 @@ export function createAgentChatService(args: {
     request: DroidSdkPermissionRequest,
     answers?: Record<string, string | string[]>,
   ): DroidSdkPermissionDecision => {
-    // A decline is a cancel whatever option was sent beside it.
-    if (answers && (decision === "accept" || decision === "accept_for_session")) {
-      const explicit = Object.values(answers).flat()[0];
-      if (typeof explicit === "string" && request.options.some((option) => option.value === explicit)) {
-        return { selectedOption: explicit };
-      }
-    }
-    const options = request.options.map((option) => option.value);
-    const pick = (...candidates: string[]) => candidates.find((candidate) => options.includes(candidate));
-    if (decision === "accept_for_session") {
-      return { selectedOption: pick("proceed_always", "proceed_auto_run", "proceed_once") ?? "proceed_always" };
-    }
-    if (decision === "accept") {
-      return { selectedOption: pick("proceed_once", "proceed_always", "proceed_auto_run") ?? "proceed_once" };
-    }
-    return { selectedOption: "cancel" };
+    // The shared chooser: a decline is a cancel whatever option was sent
+    // beside it, and an allow Droid did not offer is never sent (that answer
+    // cancels instead).
+    const chosen = chooseProviderOption(
+      droidProviderOptions(request.options.map((option) => option.value)),
+      decision,
+      pickedOptionCandidates({ answers }),
+    );
+    return { selectedOption: chosen?.id ?? "cancel" };
   };
 
   const buildDroidSdkPendingInputRequest = (
@@ -70095,23 +70265,21 @@ export function createAgentChatService(args: {
       if (!managed.runtime || managed.runtime !== runtime) {
         return { selectedOption: "cancel", comment: "Droid tool approval is no longer active." };
       }
+      const droidOptions = droidProviderOptions(req.options.map((option) => option.value));
       if (isAutoAllowAskUserEnabled() && isAskUserToolName(req.toolName)) {
-        const allow = req.options.find((option) => option.value === "proceed_once" || option.value === "proceed_always");
-        if (allow) return { selectedOption: allow.value };
+        // Answering a question never raises Droid's autonomy (`proceed_auto_run`).
+        const allow = fullAccessAllowOption(droidOptions.filter((option) => option.id !== "proceed_auto_run"));
+        if (allow) return { selectedOption: allow.id };
       }
       // Full access means no prompts (owner's rule). `--auto high` is Droid's
       // top autonomy, yet Droid still asks for commands on its denylist and the
-      // ones it rates riskiest; at Full access ADE allows each one, once. A
-      // plan or mission review is not a tool approval and still reaches the
-      // person (AGI runs read-only at the top level, so it is not Full access).
-      if (
-        resolveSessionDroidPermissionModeOrNull(managed.session) === "auto-high"
-        && managed.session.interactionMode !== "plan"
-        && !isDroidPlanReviewRequest(req)
-      ) {
-        const allow = req.options.find((option) => option.value === "proceed_once")
-          ?? req.options.find((option) => option.value === "proceed_auto_run" || option.value === "proceed_always");
-        if (allow) return { selectedOption: allow.value };
+      // ones it rates riskiest; at Full access ADE allows each one, once when
+      // Droid offers that. A plan or mission review is not a tool approval and
+      // still reaches the person (AGI runs read-only at the top level, so it is
+      // not Full access).
+      if (!isDroidPlanReviewRequest(req)) {
+        const allow = fullAccessAutoAllow(managed, droidOptions);
+        if (allow) return { selectedOption: allow.id };
       }
       const itemId = req.id || randomUUID();
       const request = buildDroidSdkPendingInputRequest(itemId, req, runtime.activeTurnId ?? null);
@@ -74713,7 +74881,16 @@ export function createAgentChatService(args: {
         const permissionQuestion = kind === "exit_plan_mode"
           ? "Approve this plan and let Copilot continue?"
           : copilotPermissionQuestion(kind, request, commandText);
+        const copilotOptions = copilotProviderOptions([
+          "approve-once",
+          ...(sessionApproval ? ["approve-for-session"] : []),
+          ...(parentDomainApproval ? ["approve-parent-domain"] : []),
+          "reject",
+        ]);
         const response = await requestChatInput({
+          // The receipt records what the answer really chose (a "Deny" pick
+          // sent with an accept is a decline).
+          decide: (decision, answers, responseText) => chosenDecision(copilotOptions, decision, pickedOptionCandidates({ answers, responseText })),
           chatSessionId: target.session.id,
           title,
           body: summary,
@@ -74735,18 +74912,25 @@ export function createAgentChatService(args: {
             ],
           }],
         });
-        const choice = response.answers["copilot-permission"]?.[0];
-        // The approval card answers with a decision (ACCEPT / ACCEPT ALL) and no
-        // option; the question form answers with an option. Both must approve.
-        if (choice === "reject" || response.decision === "decline" || response.decision === "cancel") {
+        // The approval card answers with a decision (Allow / Allow for this
+        // chat) and maybe a picked option (the whole-site allow); the question
+        // form answers with an option. The shared chooser reads both: a
+        // "Deny" pick denies whatever decision came with it, and the whole-site
+        // allow is sent only when it was picked.
+        const chosen = chooseProviderOption(
+          copilotOptions,
+          response.decision as AgentChatApprovalDecision,
+          // Read in the receipt's order (typed text first), so both agree.
+          pickedOptionCandidates({ answers: response.answers, responseText: response.responseText }),
+        );
+        if (!chosen || !isAllowOptionKind(chosen.kind)) {
           return answeredOnCard(response, { kind: "reject", feedback: response.responseText || "Denied in DAEX." });
         }
-        if (choice === "approve-parent-domain" && parentDomainApproval) return answeredOnCard(response, parentDomainApproval);
-        if (response.decision === "accept_for_session" || choice === "approve-for-session") {
+        if (chosen.id === "approve-parent-domain" && parentDomainApproval) return answeredOnCard(response, parentDomainApproval);
+        if (chosen.id === "approve-for-session") {
           return answeredOnCard(response, sessionApproval ?? { kind: "approve-once", approvedInteractively: true });
         }
-        if (response.decision === "accept") return answeredOnCard(response, { kind: "approve-once", approvedInteractively: true });
-        return answeredOnCard(response, { kind: "reject", feedback: response.responseText || "Denied in DAEX." });
+        return answeredOnCard(response, { kind: "approve-once", approvedInteractively: true });
       };
       acquired.pooled.bridge.onUserInputRequest = async (chatId, _waiterId, rawRequest) => {
         const target = managedSessions.get(chatId);
@@ -89299,8 +89483,37 @@ export function createAgentChatService(args: {
           throw new Error("This request is no longer open.");
         }
       }
-      managed.localPendingInputs.delete(itemId);
       const effectiveDecision = localPending.decide?.(resolvedDecision, answers, responseText) ?? resolvedDecision;
+      if (localPending.deliver && effectiveDecision !== "cancel") {
+        // The provider takes the answer first; the card closes only once it
+        // has. A failure keeps the card open and fails this call, so the
+        // person sees why and can answer again (the shared `failed` state).
+        localPending.accepting = true;
+        try {
+          await localPending.deliver({
+            decision: effectiveDecision,
+            answers,
+            normalizedAnswers: normalizePendingInputAnswers(localPending.request, answers, responseText),
+            responseText,
+          });
+        } catch (error) {
+          localPending.accepting = false;
+          // Settled meanwhile (the provider decided it elsewhere, or a Stop):
+          // that close wrote the receipt, so there is nothing to reopen.
+          if (managed.localPendingInputs.get(itemId) !== localPending) return;
+          logger.warn("agent_chat.pending_input_delivery_failed", {
+            sessionId,
+            itemId,
+            source: localPending.request.source,
+            decision: effectiveDecision,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          throw error instanceof Error ? error : new Error(String(error));
+        }
+        localPending.accepting = false;
+        if (managed.localPendingInputs.get(itemId) !== localPending) return;
+      }
+      managed.localPendingInputs.delete(itemId);
       emitPendingInputResolved(managed, {
         itemId,
         decision: effectiveDecision,
@@ -89481,17 +89694,41 @@ export function createAgentChatService(args: {
         await settleUnclaimedPendingInput(managed, itemId, resolvedDecision, { answers, responseText });
         return;
       }
-      managed.runtime.pendingApprovals.delete(itemId);
-      const reply = resolvedDecision === "accept_for_session"
-        ? "always"
-        : resolvedDecision === "accept"
-          ? "once"
-          : "reject";
-      await replyToOpenCodePendingApproval(managed.runtime.handle, pending, reply);
+      if (pending.replying) throw new Error("This answer is already being sent.");
+      const reply = chooseProviderOption(OPENCODE_APPROVAL_OPTIONS, resolvedDecision, pickedOptionCandidates({ answers }))?.id ?? "reject";
+      // The ask stays open until OpenCode takes the reply: a reply that fails
+      // keeps the card (the click shows the error and can be sent again),
+      // rather than closing it over an agent that is still parked.
+      const openCodeRuntime = managed.runtime;
+      pending.replying = true;
+      try {
+        await replyToOpenCodePendingApproval(openCodeRuntime.handle, pending, reply);
+      } catch (error) {
+        pending.replying = false;
+        if (pending.repliedWith) {
+          // OpenCode took another answer meanwhile (its own TUI, another
+          // client): that answer stands and the card closes on it.
+          openCodeRuntime.pendingApprovals.delete(itemId);
+          emitPendingInputResolved(managed, {
+            itemId,
+            decision: pending.repliedWith === "reject" ? "decline" : "accept",
+            questions: pending.request.questions,
+            turnId: pending.request.turnId ?? null,
+          });
+          return;
+        }
+        logger.warn("agent_chat.opencode_approval_reply_failed", {
+          sessionId,
+          itemId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        throw new Error(`OpenCode didn't take this answer: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      openCodeRuntime.pendingApprovals.delete(itemId);
       if (reply === "always") rememberSessionApprovalGrant(managed, pending.request);
       emitPendingInputResolved(managed, {
         itemId,
-        decision: resolvedDecision,
+        decision: reply === "always" ? "accept_for_session" : reply === "once" ? "accept" : resolvedDecision === "cancel" ? "cancel" : "decline",
         turnId: pending.request?.turnId ?? null,
         answers,
         responseText,
@@ -89518,13 +89755,14 @@ export function createAgentChatService(args: {
         return;
       }
       cursorRuntime.permissionWaiters.delete(itemId);
-      if (resolvedDecision === "accept_for_session" && pending.sessionGrantKey) {
+      const verdict = mapChatDecisionToCursorSdkHook(resolvedDecision, pending.pendingInputRequest, { answers, responseText });
+      if (verdict.decision === "accept_for_session" && pending.sessionGrantKey) {
         cursorRuntime.sdkApprovedTools.add(pending.sessionGrantKey);
       }
-      pending.resolve(mapChatDecisionToCursorSdkHook(resolvedDecision));
+      pending.resolve(verdict.hook);
       emitPendingInputResolved(managed, {
         itemId,
-        decision: resolvedDecision,
+        decision: verdict.decision,
         turnId: cursorRuntime.activeTurnId ?? null,
         questions: [],
       });
@@ -89543,14 +89781,15 @@ export function createAgentChatService(args: {
         return;
       }
       managed.runtime.permissionWaiters.delete(itemId);
-      pending.resolve(mapChatDecisionToDroidPermission(
-        resolvedDecision,
-        pending.request,
-        answers,
-      ));
+      const droidAnswer = mapChatDecisionToDroidPermission(resolvedDecision, pending.request, answers);
+      pending.resolve(droidAnswer);
+      // The receipt says what Droid was sent: an Allow that fit no offered
+      // option went out as `cancel`.
+      const sent = droidProviderOptions(pending.request.options.map((option) => option.value))
+        .find((option) => option.id === droidAnswer.selectedOption);
       emitPendingInputResolved(managed, {
         itemId,
-        decision: resolvedDecision,
+        decision: resolvedDecision === "cancel" ? "cancel" : sent ? decisionForOptionKind(sent.kind) : "decline",
         turnId: managed.runtime.activeTurnId ?? null,
         questions: [],
       });
@@ -98419,9 +98658,7 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     request: PendingInputRequest,
     ui: { kind: "command" | "file_change" | "tool_call"; description: string; detail?: Record<string, unknown> },
-    args: Pick<RequestChatInputArgs, "timeoutMs" | "signal" | "beforeAccept"> & {
-      decide?: NonNullable<ManagedChatSession["localPendingInputs"] extends Map<string, infer E> ? E : never>["decide"];
-    } = {},
+    args: Pick<RequestChatInputArgs, "timeoutMs" | "signal" | "beforeAccept" | "deliver" | "decide"> = {},
   ): Promise<{
     decision: string;
     answers: Record<string, string[]>;
@@ -98450,6 +98687,7 @@ export function createAgentChatService(args: {
         request,
         resolve,
         ...(args.beforeAccept ? { beforeAccept: args.beforeAccept } : {}),
+        ...(args.deliver ? { deliver: args.deliver } : {}),
         ...(args.decide ? { decide: args.decide } : {}),
       });
       emitPendingInputRequest(managed, request, ui);

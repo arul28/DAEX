@@ -2986,6 +2986,7 @@ struct WorkSessionDestinationView: View {
       onDeclineQuestion: declineQuestion,
       onDismissQuestion: dismissPendingQuestion,
       onRespondToPermission: respondToPermission,
+      onAnswerAgentCard: answerAgentCard,
       onRetryLoad: load,
       onOpenFile: openFileReference,
       onOpenPr: openPullRequestReference,
