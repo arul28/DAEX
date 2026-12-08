@@ -320,9 +320,9 @@ async function signOutMachineIfNoActiveGrant(
     `).bind(userId, machineKey),
     db.prepare(`
       delete from machine_pairing_grants
-       where user_id = ?1 and machine_key = ?2
+       where user_id = ?1 and machine_key = ?2 and created_at <= ?3
          and exists (select 1 from revoked_machines where user_id = ?1 and machine_key = ?2 and sign_out = 1)
-    `).bind(userId, machineKey),
+    `).bind(userId, machineKey, nowMs),
     db.prepare(`
       insert into pending_relay_sign_outs (user_id, machine_key, revoked_at)
       select ?1, ?2, ?3
@@ -775,7 +775,15 @@ export async function runMachineGrantRevokes(
     }
   }
 
-  await env.DB.prepare("delete from revoked_sessions where revoked_at < ?")
+  await env.DB.prepare(`
+    delete from revoked_sessions
+     where revoked_at < ?
+       and not exists (
+         select 1 from device_authorizations d
+          where d.clerk_session_id = revoked_sessions.clerk_session_id
+            and d.refresh_token is not null
+       )
+  `)
     .bind(nowMs - REVOKED_SESSION_RETENTION_MS)
     .run();
 }
