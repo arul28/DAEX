@@ -2460,11 +2460,18 @@ describe("createAgentChatService", () => {
         .filter((event): event is Extract<AgentChatEventEnvelope["event"], { type: "status" }> =>
           event.type === "status" && event.turnStatus === turnStatus);
       const userMessages = () => events.filter((envelope) => envelope.event.type === "user_message").length;
+      // What clients were told about Resume (`turn_resumable`): offered, or withdrawn (no actions).
+      const offers = () => events
+        .map((envelope) => envelope.event)
+        .filter((event): event is Extract<AgentChatEventEnvelope["event"], { type: "turn_resumable" }> => event.type === "turn_resumable")
+        .map((event) => ({ turnId: event.turnId, reason: event.reason, offered: event.supportedActions.includes("resume_turn") }));
 
       await service.sendMessage({ sessionId: session.id, text: "Write the eight step files." }, { awaitDispatch: true });
       await vi.waitFor(() => expect(statuses("interrupted")).toHaveLength(1));
       await vi.waitFor(() => expect(service.hasActiveWorkloads()).toBe(false));
       const stoppedTurnId = statuses("interrupted")[0]!.turnId!;
+      // The stopped turn is offered once its turn is over, never while it runs.
+      expect(offers()).toEqual([{ turnId: stoppedTurnId, reason: "stopped", offered: true }]);
 
       // DAEX restarts: the turn stays resumable from what was persisted, and
       // the chat that rested through the shutdown reopens for the resume.
@@ -2477,10 +2484,17 @@ describe("createAgentChatService", () => {
       expect(resumed.resume?.mode).toBe("continued");
       const resumedTurnId = resumed.resume?.mode === "continued" ? resumed.resume.turnId : "";
       expect(statuses("started").find((event) => event.turnId === resumedTurnId)?.resumedFromTurnId).toBe(stoppedTurnId);
+      // The restart did not repeat the offer; the resume withdrew it.
+      expect(offers()).toEqual([
+        { turnId: stoppedTurnId, reason: "stopped", offered: true },
+        { turnId: stoppedTurnId, reason: "stopped", offered: false },
+      ]);
       // The interrupted turn's transcript stays as it was: nothing is re-sent as the user.
       expect(userMessages()).toBe(userMessagesBeforeResume);
       await vi.waitFor(() => expect(statuses("interrupted")).toHaveLength(2));
       await vi.waitFor(() => expect(service.hasActiveWorkloads()).toBe(false));
+      // The resumed turn, stopped in turn, is the one offered now.
+      expect(offers().at(-1)).toEqual({ turnId: resumedTurnId, reason: "stopped", offered: true });
 
       // The resumed turn superseded the first one.
       await expect(service.recoverTurn({ sessionId: session.id, turnId: stoppedTurnId, action: "resume_turn" }))
@@ -2507,6 +2521,9 @@ describe("createAgentChatService", () => {
       const limitedTurnId = statuses("failed").at(-1)!.turnId!;
       await expect(service.recoverTurn({ sessionId: session.id, turnId: limitedTurnId, action: "resume_turn" }))
         .rejects.toThrow("can no longer be resumed");
+      // Nothing is left on offer, and the usage-limited turn never was.
+      expect(offers().at(-1)?.offered).toBe(false);
+      expect(offers().some((offer) => offer.turnId === limitedTurnId && offer.offered)).toBe(false);
     });
 
     it("does not report a send a Stop cancelled before it reached Cursor as dispatched", async () => {

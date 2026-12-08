@@ -76,6 +76,7 @@ const TRANSCRIPT_CONTENT_EVENT_TYPES: ReadonlySet<string> = new Set<AgentChatEve
   "turn_diagnostics",
   "turn_health",
   "turn_recovery",
+  "turn_resumable",
   "web_search",
 ]);
 

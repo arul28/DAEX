@@ -25164,7 +25164,11 @@ export function createAgentChatService(args: {
    */
   const announceResumableTurnIfChanged = (managed: ManagedChatSession): void => {
     const record = managed.cursorResumableTurn;
-    const running = managed.session.status === "active" || runtimeMidTurn(managed);
+    // A turn still runs while the chat is active, or while Cursor's run for the
+    // recorded turn has not settled (its record is only a crash guard then).
+    const runtime = managed.runtime;
+    const running = managed.session.status === "active"
+      || (runtime?.kind === "cursor" && record != null && runtime.resumableRunTurnId === record.turnId);
     const offer = cursorResumableOfferFor(record, running);
     const previous = managed.cursorResumableOffered ?? null;
     if (sameCursorResumableOffer(offer, previous)) return;
