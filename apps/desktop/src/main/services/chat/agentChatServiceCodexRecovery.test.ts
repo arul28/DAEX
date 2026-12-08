@@ -271,8 +271,15 @@ describe("createAgentChatService", () => {
           params: { turnId: "turn-1", item: { id: "cmd-1", type: "commandExecution", command: "npm test", status: "inProgress" } },
         });
         await Promise.resolve();
-        // The app-server freezes mid-command: it never answers the stall
-        // probe, and never reports the command ending either.
+        // An app-server that answers, even with an error (an older Codex
+        // refusing `thread/turns/list`), is alive: the running command holds
+        // the card off.
+        mockState.codexResponseOverrides.set("thread/turns/list", () => ({ error: { code: -32601, message: "method not found" } }));
+        await vi.advanceTimersByTimeAsync(11 * 60_000);
+        expect(events.some((event) => event.event.type === "turn_health")).toBe(false);
+
+        // Then it freezes mid-command: it answers neither probe, and never
+        // reports the command ending either.
         mockState.delayedCodexMethods.add("thread/read");
         mockState.delayedCodexMethods.add("thread/turns/list");
 

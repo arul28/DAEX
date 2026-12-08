@@ -7646,6 +7646,10 @@ const WORKING_ACTIVITY_DETAIL = "Preparing response";
 const DEFAULT_RUN_SESSION_TURN_TIMEOUT_MS = 300_000;
 const DEFAULT_COLLABORATION_MODES_LIST_TIMEOUT_MS = 1_500;
 const CODEX_REQUEST_TIMEOUT_MS = 30_000;
+/** The `code` on a Codex request the app-server never answered (no reply, not an error reply). */
+const CODEX_REQUEST_TIMEOUT_CODE = "codex_request_timeout";
+const isCodexRequestTimeout = (error: unknown): boolean =>
+  Boolean(error && typeof error === "object" && (error as { code?: unknown }).code === CODEX_REQUEST_TIMEOUT_CODE);
 /** A `thread/sample` for a name. Codex itself stops at 30 s; ADE gives up sooner so naming does not hang. */
 const CODEX_SAMPLE_NAMING_TIMEOUT_MS = 20_000;
 /**
@@ -53532,6 +53536,8 @@ export function createAgentChatService(args: {
       const threadId = managed.session.threadId?.trim();
       let activeFlags: string[] = [];
       let stateProbeFailed = false;
+      /** Probes the app-server never answered at all (timed out, no error reply). */
+      let unansweredProbes = 0;
       if (threadId) {
         try {
           const threadRead = await runtime.request("thread/read", {
@@ -53541,6 +53547,7 @@ export function createAgentChatService(args: {
           activeFlags = activeFlagsFromThreadReadResponse(threadRead);
         } catch (error) {
           stateProbeFailed = true;
+          if (isCodexRequestTimeout(error)) unansweredProbes += 1;
           logger.warn("agent_chat.codex_stall_thread_read_failed", {
             sessionId: managed.session.id,
             threadId,
@@ -53557,6 +53564,7 @@ export function createAgentChatService(args: {
             limit: 5,
           }, { timeoutMs: CODEX_STALL_RECONCILE_TIMEOUT_MS }).catch((error) => {
             stateProbeFailed = true;
+            if (isCodexRequestTimeout(error)) unansweredProbes += 1;
             logger.warn("agent_chat.codex_stall_turns_list_failed", {
               sessionId: managed.session.id,
               threadId,
@@ -53624,11 +53632,13 @@ export function createAgentChatService(args: {
             CODEX_OPEN_WORK_ITEM_TYPES.has(stringOrNull(item.type) ?? "")
             && isCodexReconciledItemInProgress(item.status))
         : undefined;
-      // An app-server that does not answer the probe is itself the stall: a
-      // frozen one never reports its open work ending either, so DAEX's own
-      // record of open work cannot hold the card off (it did, and a frozen
-      // Codex said Working forever).
-      const hasOpenWork = currentTurn ? openWorkItem != null : !stateProbeFailed && (managed.turnOpenWork?.size ?? 0) > 0;
+      // An app-server that answers neither probe (both time out; an error
+      // reply, such as an older Codex refusing `thread/turns/list`, is an
+      // answer) is itself the stall: a frozen one never reports its open work
+      // ending either, so DAEX's own record of open work cannot hold the card
+      // off (it did, and a frozen Codex said Working forever).
+      const appServerSilent = unansweredProbes >= 2;
+      const hasOpenWork = currentTurn ? openWorkItem != null : !appServerSilent && (managed.turnOpenWork?.size ?? 0) > 0;
       if (stallReason === "no_progress" && hasOpenWork) {
         logger.info("agent_chat.codex_watchdog_suspended", {
           sessionId: managed.session.id,
@@ -55418,7 +55428,7 @@ export function createAgentChatService(args: {
                 method,
                 timeoutMs,
               });
-              reject(new Error(`Codex request '${method}' timed out after ${timeoutMs}ms.`));
+              reject(Object.assign(new Error(`Codex request '${method}' timed out after ${timeoutMs}ms.`), { code: CODEX_REQUEST_TIMEOUT_CODE }));
             }, timeoutMs);
             timer.unref?.();
           }
