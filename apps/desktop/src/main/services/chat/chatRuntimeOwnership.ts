@@ -1,7 +1,7 @@
 import { markExpected } from "../../../shared/expectedError";
 import os from "node:os";
 import path from "node:path";
-import { pathsEqual } from "../shared/pathCompare";
+import { pathComparisonKey, pathsEqual } from "../shared/pathCompare";
 import { BRAND } from "../../../shared/brand";
 import {
   ADE_ALPHA_HOME_NAME,
@@ -126,8 +126,8 @@ export function sameAdeHome(
   const leftParent = pathOps.dirname(left);
   const rightParent = pathOps.dirname(right);
   if (!pathsEqual(leftParent, homeDir, platform) || !pathsEqual(rightParent, homeDir, platform)) return false;
-  const leftBase = pathOps.basename(left).toLowerCase();
-  const rightBase = pathOps.basename(right).toLowerCase();
+  const leftBase = pathComparisonKey(pathOps.basename(left), platform);
+  const rightBase = pathComparisonKey(pathOps.basename(right), platform);
   return HOME_RENAME_PAIRS.some(
     ([current, legacy]) =>
       (leftBase === current && rightBase === legacy) || (leftBase === legacy && rightBase === current),

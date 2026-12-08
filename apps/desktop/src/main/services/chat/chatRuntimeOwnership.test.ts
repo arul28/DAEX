@@ -156,6 +156,16 @@ describe("decideChatRuntimeOwnership", () => {
         isProcessIdentityLive: () => false,
       }),
     ).toEqual({ adoptable: true, verdict: "foreign-home" });
+    // Linux stays case-sensitive: /home/node/.DAEX is not the default .daex home.
+    expect(
+      decideChatRuntimeOwnership({
+        owner: owner({ adeHome: "/home/node/.ade" }),
+        self: { ...SELF, adeHome: "/home/node/.DAEX" },
+        platform: "linux",
+        homeDir: "/home/node",
+        isProcessIdentityLive: () => false,
+      }),
+    ).toEqual({ adoptable: true, verdict: "foreign-home" });
   });
 });
 
