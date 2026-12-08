@@ -974,10 +974,11 @@ type CollapseTranscriptContext = {
   /** Approval / question item ids that already received `pending_input_resolved`. */
   resolvedInputItemIds: Set<string>;
   /**
-   * Turns where a question or approval opened after the turn's quiet card: a
-   * restart on that card that fails then removes it (`dropUnansweredQuietCard`).
+   * Question / approval item ids still open, by turn: a restart on that
+   * turn's quiet card that fails while one is open removes the card
+   * (`dropUnansweredQuietCard`) and keeps the failure in the turn's details.
    */
-  openCardTurnIds: Set<string>;
+  openInputItemsByTurn: Map<string, Set<string>>;
   /**
    * What was live when each turn's `done` arrived, keyed by turn id. Taken once
    * (the first `done` for a turn wins) while events replay in order, so the
@@ -1119,7 +1120,7 @@ export function createCollapseTranscriptContext(
     backgroundJobRowIndexByKey: new Map(),
     systemNoticeSignatures: new Set(),
     resolvedInputItemIds: new Set(),
-    openCardTurnIds: new Set(),
+    openInputItemsByTurn: new Map(),
     turnEndSnapshots: new Map(),
     eventRowKeyOrdinals: new RowKeyOrdinals(),
     foreignTurnEndKeys: new Set(),
@@ -1163,7 +1164,7 @@ function cloneCollapseTranscriptContext(context: CollapseTranscriptContext): Col
     backgroundJobRowIndexByKey: new Map(context.backgroundJobRowIndexByKey),
     systemNoticeSignatures: new Set(context.systemNoticeSignatures),
     resolvedInputItemIds: new Set(context.resolvedInputItemIds),
-    openCardTurnIds: new Set(context.openCardTurnIds),
+    openInputItemsByTurn: new Map([...context.openInputItemsByTurn].map(([turn, items]) => [turn, new Set(items)])),
     turnEndSnapshots: new Map(context.turnEndSnapshots),
     eventRowKeyOrdinals: context.eventRowKeyOrdinals.fork(),
     foreignTurnEndKeys: new Set(context.foreignTurnEndKeys),
@@ -2853,12 +2854,19 @@ function removeTurnHealthCardRow(
  */
 function dropUnansweredQuietCard(
   rows: ChatTranscriptRenderEnvelope[],
+  envelope: AgentChatEventEnvelope,
+  rowKey: string,
   context: CollapseTranscriptContext | undefined,
   turnId: string,
 ): void {
   const index = findTurnHealthCardIndex(rows, context, `health:${turnId}`, (card) =>
     card.turnId === turnId && card.health.type === "turn_health" && (!card.recovery || card.recovery.state === "failed"));
-  if (index != null) removeTurnHealthCardRow(rows, context, index);
+  if (index == null) return;
+  const removed = rows[index]?.event;
+  removeTurnHealthCardRow(rows, context, index);
+  // A failed restart keeps its explanation, in the turn's details.
+  const failure = removed?.type === "turn_health_card" ? removed.recovery : null;
+  if (failure) upsertTurnDetailsRow(rows, envelope, rowKey, context, turnId || null, (details) => ({ ...details, recovery: failure }));
 }
 
 function removeCollapsedTranscriptRow(
@@ -3572,8 +3580,12 @@ export function appendCollapsedChatTranscriptEvent(
   if (event.type === "approval_request" && readRecord(event.detail)?.autoApproved === true) return;
   if ((event.type === "approval_request" || event.type === "structured_question") && event.turnId?.trim()) {
     const turnKey = event.turnId.trim();
-    context?.openCardTurnIds.add(turnKey);
-    dropUnansweredQuietCard(rows, context, turnKey);
+    if (context && event.itemId) {
+      const open = context.openInputItemsByTurn.get(turnKey) ?? new Set<string>();
+      open.add(event.itemId);
+      context.openInputItemsByTurn.set(turnKey, open);
+    }
+    dropUnansweredQuietCard(rows, envelope, rowKey, context, turnKey);
   }
 
   if (event.type === "user_message") {
@@ -3770,6 +3782,9 @@ export function appendCollapsedChatTranscriptEvent(
 
   if (event.type === "pending_input_resolved") {
     context?.resolvedInputItemIds.add(event.itemId);
+    for (const [turn, open] of context?.openInputItemsByTurn ?? []) {
+      if (open.delete(event.itemId) && open.size === 0) context?.openInputItemsByTurn.delete(turn);
+    }
     return;
   }
 
@@ -3815,9 +3830,10 @@ export function appendCollapsedChatTranscriptEvent(
       if (event.type === "turn_recovery" && card.event.type === "turn_health_card") {
         rows[cardIndex] = { ...card, timestamp: envelope.timestamp, event: { ...card.event, recovery: event } };
         // A restart that failed while a question waits in its turn: the card
-        // would offer Restart on a turn that only waits on the person.
-        if (event.state === "failed" && card.event.health.type === "turn_health" && context?.openCardTurnIds.has(turnKey)) {
-          dropUnansweredQuietCard(rows, context, turnKey);
+        // would offer Restart on a turn that only waits on the person. It
+        // goes; the failure stays in the turn's details.
+        if (event.state === "failed" && card.event.health.type === "turn_health" && context?.openInputItemsByTurn.get(turnKey)?.size) {
+          dropUnansweredQuietCard(rows, envelope, rowKey, context, turnKey);
         }
       }
       return;
@@ -3840,7 +3856,7 @@ export function appendCollapsedChatTranscriptEvent(
     // recover): the open card already says it waits and the chat row says
     // Needs you, so it is not drawn again.
     if (event.reason === "waiting_on_input" && event.supportedActions.length === 0) {
-      dropUnansweredQuietCard(rows, context, event.turnId.trim());
+      dropUnansweredQuietCard(rows, envelope, rowKey, context, event.turnId.trim());
       return;
     }
     const turnKey = event.turnId.trim();
@@ -3861,8 +3877,6 @@ export function appendCollapsedChatTranscriptEvent(
       }
       return;
     }
-    // A new silence after the open card was answered: its card stays.
-    context?.openCardTurnIds.delete(turnKey);
     context?.stalledRowIndexByTurn.set(lookup, rows.length);
     rows.push({
       key: `turn-health:${turnKey}:${event.detectedAt}`,

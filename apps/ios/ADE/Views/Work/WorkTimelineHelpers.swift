@@ -3904,6 +3904,7 @@ func buildWorkEventCards(
   // `dropUnansweredQuietCard`). An action under way or done keeps it; one
   // whose latest receipt failed does not.
   var lastOpenCardIndexByTurn: [String: Int] = [:]
+  var openItemIdsByTurn: [String: [String]] = [:]
   var latestRecoveryByTurn: [String: (index: Int, failed: Bool)] = [:]
   // The chat's one live Resume offer (`turn_resumable`): a newer offer
   // replaces it, a withdrawal ends it.
@@ -3927,8 +3928,11 @@ func buildWorkEventCards(
       latestRecoveryByTurn[turnId] = (index, receipt.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "failed")
     }
     switch envelope.event {
-    case .approvalRequest(_, _, _, let turnId), .structuredQuestion(_, _, _, let turnId):
-      if let turnId = normalizedWorkTurnId(turnId) { lastOpenCardIndexByTurn[turnId] = index }
+    case .approvalRequest(_, _, let itemId, let turnId), .structuredQuestion(_, _, let itemId, let turnId):
+      if let turnId = normalizedWorkTurnId(turnId) {
+        lastOpenCardIndexByTurn[turnId] = index
+        openItemIdsByTurn[turnId, default: []].append(itemId)
+      }
     default:
       break
     }
@@ -4008,8 +4012,15 @@ func buildWorkEventCards(
        let turnId = normalizedWorkTurnId(turnId) {
       if let recoveredAt = lastRecoveredIndexByTurn[turnId], recoveredAt > envelopeIndex { continue }
       if context.resumableReason == nil,
-         let openAt = lastOpenCardIndexByTurn[turnId], openAt > envelopeIndex,
-         latestRecoveryByTurn[turnId].map({ $0.index < envelopeIndex || $0.failed }) ?? true { continue }
+         let openAt = lastOpenCardIndexByTurn[turnId], openAt > envelopeIndex {
+        let latest = latestRecoveryByTurn[turnId]
+        let unacted = latest.map { $0.index < envelopeIndex } ?? true
+        // A failed restart: before the open card came, or while it is still
+        // unanswered (its receipt stays as its own row).
+        let stillOpen = (openItemIdsByTurn[turnId] ?? []).contains { resolutionByItemId[$0] == nil }
+        let failedWhileWaiting = latest.map { $0.failed && ($0.index < openAt || stillOpen) } ?? false
+        if unacted || failedWhileWaiting { continue }
+      }
       if context.resumableReason != nil, turnId != liveResumableTurnId,
          resumeProgressByTurn[turnId] != "recovering", resumeProgressByTurn[turnId] != "failed" { continue }
     }
