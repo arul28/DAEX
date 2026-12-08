@@ -172,14 +172,15 @@ export function TurnHealthCard({
       testId: `turn-health-action-${action}`,
     }));
   const cantAct = !targetSessionId || !onRecover;
+  const detail = health.type === "turn_health" ? health.message : AGENT_CARD_LABELS.resumeDetail;
   const note = waitingOnYou
-    ? AGENT_CARD_LABELS.healthWaitingOnYouDetail
-    : health.type === "turn_health" && turnEnded && health.supportedActions.length > 0
+    ? (detail.trim() ? null : AGENT_CARD_LABELS.healthWaitingOnYouDetail)
+    // A Restart stops the turn first: not "ended" while it runs.
+    : health.type === "turn_health" && turnEnded && health.supportedActions.length > 0 && busyAction == null && !recovery
       ? AGENT_CARD_LABELS.healthTurnEnded
       : actionsLive && cantAct
         ? "This chat can't send recovery actions from here."
         : null;
-  const detail = health.type === "turn_health" ? health.message : AGENT_CARD_LABELS.resumeDetail;
   const tile = health.type === "turn_resumable"
     ? <ArrowClockwise size={17} weight="bold" />
     : waitingOnYou ? <BellRinging size={17} weight="duotone" /> : <Hourglass size={17} weight="duotone" />;

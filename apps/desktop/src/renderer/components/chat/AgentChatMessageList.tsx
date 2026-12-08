@@ -5342,9 +5342,12 @@ function TurnSourcesChip({
 export function formatTurnDuration(durationMs: number): string {
   if (durationMs < 1000) return "<1s";
   const seconds = durationMs / 1000;
-  if (seconds < 60) return `${seconds.toFixed(seconds < 10 ? 1 : 0)}s`;
-  const minutes = Math.floor(seconds / 60);
-  const remSeconds = Math.round(seconds - minutes * 60);
+  if (seconds < 10) return `${seconds.toFixed(1)}s`;
+  // Rounded to the second first, so 9m 59.6s reads 10m, never 9m 60s.
+  const wholeSeconds = Math.round(seconds);
+  if (wholeSeconds < 60) return `${wholeSeconds}s`;
+  const minutes = Math.floor(wholeSeconds / 60);
+  const remSeconds = wholeSeconds - minutes * 60;
   return remSeconds ? `${minutes}m ${remSeconds}s` : `${minutes}m`;
 }
 
