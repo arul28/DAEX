@@ -256,13 +256,16 @@ describe("runMachineUpdateAndRestart with a desktop app open on the machine", ()
 
   it.each([
     // `daex update` with the app already current: nothing to install, so the
-    // brain on the app's version keeps running. The plain button still restarts.
-    ["an update (`daex update`)", false, true],
-    ["the plain restart button", true, false],
-  ])("with no version named and the app current, %s restarts: %s", async (_label, restarted, updateOnly) => {
+    // brain on the app's version keeps running. The plain button still
+    // restarts. A versionless app check answers `no_update`, which is the same.
+    ["an update (`daex update`)", "already_current", "1.2.50", false, true],
+    ["an update the app answers no_update", "no_update", "1.2.50", false, true],
+    ["an update with the brain behind the app", "no_update", "1.2.40", true, true],
+    ["the plain restart button", "already_current", "1.2.50", true, false],
+  ])("with no version named and the app current, %s (restarts: %s)", async (_label, outcome, brainVersion, restarted, updateOnly) => {
     const deps = standaloneDeps();
     const result = await runMachineUpdateAndRestart(
-      { ...deps, currentVersion: "1.2.50", requestDesktopAppUpdate: async () => appAnswer("already_current", null) },
+      { ...deps, currentVersion: brainVersion, requestDesktopAppUpdate: async () => appAnswer(outcome, null) },
       null,
       null,
       { updateOnly },

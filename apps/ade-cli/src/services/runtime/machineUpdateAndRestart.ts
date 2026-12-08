@@ -685,7 +685,9 @@ async function routeMachineUpdateAndRestart(
       // own: there is nothing to defer to, so the standalone runtime updates.
       // "already_current" means the app is already there and only the brain
       // lags -- a restart picks the app's runtime back up, an apply would not.
-      if (answer.outcome === "already_current") {
+      // An update asked for with no version (`updateOnly`, a cross-track pin):
+      // the app's versionless check says `no_update`, which means the same.
+      if (answer.outcome === "already_current" || (updateRequested && answer.outcome === "no_update")) {
         // The app is there. Restart only when this brain lags behind it; a
         // brain that already covers the target has nothing to pick up, and
         // restarting it would stop every agent on this machine.
