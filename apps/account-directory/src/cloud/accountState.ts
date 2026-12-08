@@ -188,11 +188,12 @@ export async function buildAccountState(
   // proofs, and keep Small as free as today), and never shows an ad on a paid plan. The catalog's numbers are real.
   const sponsored = pricing && !knowsV3 && shownPlan !== "free" ? undefined : sponsoredRead;
   // Wave 3: reads that depend on `pricing`/`sponsored` (`cardRulesAccountState` and Small's rate).
-  // Routed cards only with the ad price, read by an app that knows it, and
-  // sponsored cards on (`handleRoutedAd` refuses them otherwise): only then are their chats read.
+  // Timed cards only under Pricing v3, read by an app that knows it (`handleAd` refuses them otherwise), where the
+  // account gets sponsored cards or DAEX Free Models. Routed/sidebar cards also need sponsored cards on.
+  const timedAllowed = Boolean(pricing && knowsV3 && (sponsored || freeModels));
   const routedAllowed = Boolean(pricing && knowsV3 && sponsored?.ads);
-  const [cardRules, baseCatalog, macIdleMinutes] = await Promise.all([
-    cardRulesAccountState(env, userId, { timed: true, routed: routedAllowed }, settings).catch((error: unknown) => {
+  const [sponsoredCards, baseCatalog, macIdleMinutes] = await Promise.all([
+    cardRulesAccountState(env, userId, { timed: timedAllowed, routed: routedAllowed }, settings).catch((error: unknown) => {
       reportCloudFailure("cloud.sponsored.card_rules_failed", { message: error instanceof Error ? error.message : "unknown" });
       return undefined;
     }),
@@ -201,12 +202,6 @@ export async function buildAccountState(
       : smallUsesNoHours(env, account).then((freeSmall) => cloudCatalog(offers, shownPlan, { smallUsesHours: !freeSmall })),
     macShown ? macIdleStopMinutes(env, settings) : Promise.resolve(null),
   ]);
-  // Timed cards only under Pricing v3, read by an app that knows it (`handleAd` refuses them otherwise), where the
-  // account gets sponsored cards or DAEX Free Models.
-  const timedAllowed = Boolean(pricing && knowsV3 && (sponsored || freeModels));
-  const sponsoredCards = !cardRules ? undefined
-    : timedAllowed ? cardRules
-    : cardRules.routed ? { activeMinutes: cardRules.activeMinutes, routed: cardRules.routed } : undefined;
   // D1 only: assembled synchronously from Wave 1's preloaded phone access + period rows.
   const phone = phoneAccessRead && (phoneAccessRead.access !== "on" || periodPhoneRows !== null)
     ? phoneAccountStateFrom(

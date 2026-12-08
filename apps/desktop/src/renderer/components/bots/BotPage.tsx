@@ -241,13 +241,20 @@ function BotPageBody({
     agentChat,
     modelCatalogScopeKey: `bot:${botId}`,
     machineName: home.label,
+    cloudMachine: home.machineKey || home.target?.machineId || home.target?.cloudInstanceId || (bot.home?.kind === "cloud" && bot.home.instanceId)
+      ? {
+          machineKey: home.machineKey,
+          targetId: home.target?.machineId || null,
+          hostname: home.target?.cloudInstanceId ?? (bot.home?.kind === "cloud" ? bot.home.instanceId : null),
+        }
+      : null,
     resting: home.resting,
     scoutName: bot.name,
     // A resting cloud home is not asked: that would wake it, and its saved pictures show.
     proof: home.live && home.target ? createBotProofReader(botId, home.target) : null,
   // Keyed on the home's key (its target and liveness), not the object.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [agentChat, bot.name, botId, home.key, home.label, home.resting]);
+  }), [agentChat, bot.name, botId, home.key, home.label, home.machineKey, home.resting]);
   // A resting cloud home's chat: its pane shows what the account's queue holds for it.
   useEffect(() => {
     if (home.resting && home.machineKey && statusSessionId) rememberAdeCloudChatAddress(statusSessionId, home.machineKey);

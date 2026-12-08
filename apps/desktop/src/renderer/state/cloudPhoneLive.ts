@@ -27,6 +27,9 @@ export type CloudPhoneLive = {
 };
 
 let live: CloudPhoneLive = { status: null, readAt: 0, inputAt: null };
+/** Recently held Cloud iPhone per chat (2 h) so a reply finishing just after the phone ends still gets its ad ("Side chat v2"). */
+const RECENT_PHONE_AD_MS = 2 * 60 * 60_000;
+const recentPhoneByChat = new Map<string, { phoneId: string; seenAt: number }>();
 const listeners = new Set<() => void>();
 
 function emit(next: CloudPhoneLive) {
@@ -48,7 +51,10 @@ const EMPTY: CloudPhoneLive = { status: null, readAt: 0, inputAt: null };
  * window read of it, on screen too, and a read that started before the change
  * never refills it (`publishCloudPhoneStatus`'s stamp).
  */
-registerAccountOwnedCache("cloud iPhone: the account's live phone", () => emit(EMPTY));
+registerAccountOwnedCache("cloud iPhone: the account's live phone", () => {
+  recentPhoneByChat.clear();
+  emit(EMPTY);
+});
 
 /**
  * A read of `cloud_phone.getStatus`, from any surface. A new phone forgets the
@@ -66,6 +72,14 @@ export function publishCloudPhoneStatus(status: CloudPhoneStatusView, readAt = D
     : status.lastActivityAt ?? null;
   // The same for the chat that holds it (Pricing v3): another brain's read (null) or an older brain's (missing) keeps it.
   const chatSessionId = (samePhone ? status.chatSessionId || live.status?.chatSessionId : status.chatSessionId) ?? null;
+  if (chatSessionId && status.phone?.id) {
+    recentPhoneByChat.delete(chatSessionId);
+    recentPhoneByChat.set(chatSessionId, { phoneId: status.phone.id, seenAt: readAt });
+    if (recentPhoneByChat.size > 30) {
+      const oldest = recentPhoneByChat.keys().next();
+      if (!oldest.done) recentPhoneByChat.delete(oldest.value);
+    }
+  }
   emit({ status: { ...status, lastActivityAt, chatSessionId }, readAt, inputAt: samePhone ? live.inputAt : null });
 }
 
@@ -90,6 +104,24 @@ export function cloudPhoneHeldBy(sessionId: string | null): string | null {
   const phone = live.status?.phone;
   if (!sessionId || !phone?.id || phone.state === "ended") return null;
   return live.status?.chatSessionId === sessionId ? phone.id : null;
+}
+
+/**
+ * The Cloud iPhone id for sponsored ads in `sessionId`: live phone if held now,
+ * or a phone this chat recently held (within 2 h) so a turn whose phone closed
+ * right before the reply finished ("Side chat v2") still shows its reply card.
+ */
+export function cloudPhoneForAd(sessionId: string | null, now = Date.now()): string | null {
+  const held = cloudPhoneHeldBy(sessionId);
+  if (held) return held;
+  if (!sessionId) return null;
+  const recent = recentPhoneByChat.get(sessionId);
+  return recent && now - recent.seenAt <= RECENT_PHONE_AD_MS ? recent.phoneId : null;
+}
+
+export function useCloudPhoneForAd(sessionId: string | null, priced: boolean): string | null {
+  const phoneForAd = () => (priced ? cloudPhoneForAd(sessionId) : null);
+  return useSyncExternalStore(subscribe, phoneForAd, phoneForAd);
 }
 
 /** The person touched the live phone in this window. Throttled: input arrives per pointer move. */

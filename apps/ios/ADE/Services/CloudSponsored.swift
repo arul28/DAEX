@@ -372,25 +372,101 @@ struct CloudSponsoredAd: Decodable, Equatable {
   }
 }
 
+/// Timed, routed, and sidebar card rules from `GET /cloud/account` (`CloudSponsoredCardRules`).
+struct CloudSponsoredCardRules: Decodable, Equatable {
+  struct Timed: Decodable, Equatable {
+    let everyMinutes: Int
+  }
+
+  struct Routed: Decodable, Equatable {
+    let gapMinutes: Int
+    let parentChats: [String]
+  }
+
+  let timed: Timed?
+  let routed: Routed?
+  let activeMinutes: Int
+
+  init(timed: Timed? = nil, routed: Routed? = nil, activeMinutes: Int = 5) {
+    self.timed = timed
+    self.routed = routed
+    self.activeMinutes = activeMinutes
+  }
+
+  private enum CodingKeys: String, CodingKey { case timed, routed, activeMinutes }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    timed = c.lenient(Timed.self, forKey: .timed)
+    routed = c.lenient(Routed.self, forKey: .routed)
+    activeMinutes = max(1, c.lenient(Int.self, forKey: .activeMinutes) ?? 5)
+  }
+}
+
+/// Which cloud lane a routed card backs (`CloudSponsoredRouted`).
+struct CloudSponsoredRouted: Decodable, Equatable {
+  let instanceId: String
+  let laneName: String?
+  let chatId: String
+
+  private enum CodingKeys: String, CodingKey { case instanceId, laneName, chatId }
+
+  init(instanceId: String, laneName: String?, chatId: String) {
+    self.instanceId = instanceId
+    self.laneName = laneName
+    self.chatId = chatId
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    instanceId = try c.decode(String.self, forKey: .instanceId)
+    laneName = c.lenient(String.self, forKey: .laneName)
+    chatId = c.lenient(String.self, forKey: .chatId) ?? ""
+  }
+}
+
 /// `POST /cloud/sponsored/ad`'s answer: a card, or why none (still a 200).
 struct CloudSponsoredAdAnswer: Decodable, Equatable {
   let ad: CloudSponsoredAd?
-  /// `off`, `plan`, `country`, `consent`, `not_cloud`, `limit`, `no_fill`, `unavailable`.
+  /// `off`, `plan`, `country`, `consent`, `not_cloud`, `limit`, `no_fill`, `unavailable`, `notice`, `no_turn`, `too_soon`, `needs_text`, `unverified`.
   let reason: String?
+  /// Server-minted key for `phase: "timed"` or `phase: "routed"` cards.
+  let key: String?
+  /// How long to wait before asking again (ms).
+  let retryInMs: Double?
+  /// Routed lane metadata when `phase: "routed"` answered a card or `needs_text`.
+  let routed: CloudSponsoredRouted?
+  /// Whether a `phase: "routed"` or `phase: "timed"` proof counted on the server.
+  let proved: Bool?
 
   static let unavailable = CloudSponsoredAdAnswer(ad: nil, reason: "unavailable")
 
-  init(ad: CloudSponsoredAd?, reason: String?) {
+  init(
+    ad: CloudSponsoredAd?,
+    reason: String?,
+    key: String? = nil,
+    retryInMs: Double? = nil,
+    routed: CloudSponsoredRouted? = nil,
+    proved: Bool? = nil
+  ) {
     self.ad = ad
     self.reason = reason
+    self.key = key
+    self.retryInMs = retryInMs
+    self.routed = routed
+    self.proved = proved
   }
 
-  private enum CodingKeys: String, CodingKey { case ad, reason }
+  private enum CodingKeys: String, CodingKey { case ad, reason, key, retryInMs, routed, proved }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     ad = c.lenient(CloudSponsoredAd.self, forKey: .ad)
     reason = c.lenient(String.self, forKey: .reason)
+    key = c.lenient(String.self, forKey: .key)
+    retryInMs = c.lenient(Double.self, forKey: .retryInMs)
+    routed = c.lenient(CloudSponsoredRouted.self, forKey: .routed)
+    proved = c.lenient(Bool.self, forKey: .proved)
   }
 
   /// The card to show: only one whose click link is Gravity's own.
@@ -506,6 +582,8 @@ extension CloudServerClient {
     let phoneId: String?
     let chatId: String
     let turnId: String
+    let phase: String?
+    let stopped: Bool?
     let messages: [CloudSponsoredMessage]
     let device: CloudSponsoredDevice
     /// The format the card is drawn in (the fallback when the account's place isn't on screen).
@@ -514,7 +592,7 @@ extension CloudServerClient {
     /// Gravity's renderer the card is drawn with: the answer carries Gravity's own ad.
     let renderer: String
 
-    private enum CodingKeys: String, CodingKey { case instanceId, phoneId, chatId, turnId, messages, device, format, surface, renderer }
+    private enum CodingKeys: String, CodingKey { case instanceId, phoneId, chatId, turnId, phase, stopped, messages, device, format, surface, renderer }
 
     /// `instanceId` is sent as an explicit null, not left out.
     func encode(to encoder: Encoder) throws {
@@ -523,6 +601,8 @@ extension CloudServerClient {
       try c.encodeIfPresent(phoneId, forKey: .phoneId)
       try c.encode(chatId, forKey: .chatId)
       try c.encode(turnId, forKey: .turnId)
+      try c.encodeIfPresent(phase, forKey: .phase)
+      try c.encodeIfPresent(stopped, forKey: .stopped)
       try c.encode(messages, forKey: .messages)
       try c.encode(device, forKey: .device)
       try c.encode(format, forKey: .format)
@@ -551,14 +631,48 @@ extension CloudServerClient {
     _ = try await send("POST", "cloud/sponsored/hide", body: try JSONEncoder().encode(HideBody(chatId: chatId, turnId: turnId)))
   }
 
+  /// `POST /cloud/sponsored/ad`: one card for a turn (at send, prefetch, reply end, timed, or routed).
+  func sponsoredAd(
+    instanceId: String?,
+    phoneId: String? = nil,
+    chatId: String,
+    turnId: String,
+    phase: String? = nil,
+    stopped: Bool = false,
+    messages: [CloudSponsoredMessage],
+    device: CloudSponsoredDevice,
+    format: CloudSponsoredFormat
+  ) async throws -> CloudSponsoredAdAnswer {
+    let body = try JSONEncoder().encode(AdBody(
+      instanceId: instanceId,
+      phoneId: phoneId,
+      chatId: chatId,
+      turnId: turnId,
+      phase: phase,
+      stopped: stopped ? true : nil,
+      messages: messages,
+      device: device,
+      format: format.rawValue,
+      surface: cloudSponsoredSurface,
+      renderer: cloudSponsoredRenderer
+    ))
+    return try decode(CloudSponsoredAdAnswer.self, from: try await send("POST", "cloud/sponsored/ad", body: body))
+  }
+
   /// `POST /cloud/sponsored/ad`: one card for a finished reply, in the
   /// format it will be drawn in. Asking again for the same turn answers the same card.
   func sponsoredAd(instanceId: String?, phoneId: String? = nil, chatId: String, turn: CloudSponsoredTurn, device: CloudSponsoredDevice, format: CloudSponsoredFormat) async throws -> CloudSponsoredAdAnswer {
-    let body = try JSONEncoder().encode(AdBody(
-      instanceId: instanceId, phoneId: phoneId, chatId: chatId, turnId: turn.turnId, messages: turn.messages, device: device,
-      format: format.rawValue, surface: cloudSponsoredSurface, renderer: cloudSponsoredRenderer
-    ))
-    return try decode(CloudSponsoredAdAnswer.self, from: try await send("POST", "cloud/sponsored/ad", body: body))
+    try await sponsoredAd(
+      instanceId: instanceId,
+      phoneId: phoneId,
+      chatId: chatId,
+      turnId: turn.turnId,
+      phase: nil,
+      stopped: turn.stopped,
+      messages: turn.messages,
+      device: device,
+      format: format
+    )
   }
 
   /// `POST /cloud/sponsored/sent`: a person sent a message in a chat that uses
@@ -693,139 +807,6 @@ struct CloudSponsoredSaveFailure: Error {
   let message: String
 }
 
-// MARK: - The turn a card goes under (`sponsoredTurn.ts`)
-
-/// A card is asked for only under a reply this recent: an old chat opened later gets none.
-let cloudSponsoredTurnFreshSeconds: TimeInterval = 24 * 60 * 60
-
-/// The chat's last turn when it finished well and nothing came after it.
-struct CloudSponsoredTurn: Equatable {
-  let turnId: String
-  let finishedAt: Date?
-  /// The person's request and the agent's reply, the only text an ad request sends.
-  let messages: [CloudSponsoredMessage]
-
-  func isFresh(now: Date = Date()) -> Bool {
-    guard let finishedAt else { return false }
-    return now.timeIntervalSince(finishedAt) < cloudSponsoredTurnFreshSeconds
-  }
-}
-
-/// The variant of the card an agent's `cloud.recommend` posts (`SPONSORED_PICK_CARD_VARIANT`).
-let cloudSponsoredPickVariant = "sponsored_pick"
-
-/// The chat's last turn when it finished well (`done`, `completed`) and
-/// nothing came after it: its id, when it ended, and its request and reply.
-/// Nil while a turn runs, after a failed or stopped turn, when the person
-/// already wrote again, or when the reply carries a Sponsored pick (one
-/// Gravity card is enough). Mirrors `lastFinishedTurn`.
-/// `pausedRecovery` (a DAEX Free Models chat): a turn the account server
-/// refused because no ad showed for a long time (`free_models_no_cards`)
-/// still gets its ad, under the person's request alone. That ad request is
-/// what lets the models run again (the desktop's `lastFinishedTurn` does the same).
-/// `historyBefore`: `events` is the newest window of a longer chat (a sleeping
-/// computer's saved copy reads its newest part first; a long turn's tool output
-/// fills the phone's window). A turn whose request lies before that window
-/// still gets its card, under the agent's reply alone: the phone never reads
-/// older history only to ask for an ad.
-func cloudSponsoredLastFinishedTurn(_ events: [WorkChatEnvelope], pausedRecovery: Bool = false, historyBefore: Bool = false) -> CloudSponsoredTurn? {
-  var doneIndex: Int?
-  var doneTurnId = ""
-  var refusedForAds = false
-  scan: for index in events.indices.reversed() {
-    switch events[index].event {
-    case .userMessage:
-      return nil
-    case .done(let status, _, _, let turnId, _, _, _):
-      if status != "completed" {
-        guard pausedRecovery, cloudSponsoredTurnRefusedForAds(events, doneIndex: index, turnId: turnId) else { return nil }
-        refusedForAds = true
-      }
-      doneIndex = index
-      doneTurnId = turnId
-      break scan
-    default:
-      continue
-    }
-  }
-  guard let doneIndex, !doneTurnId.isEmpty else { return nil }
-  var reply: [String] = []
-  var request = ""
-  var reachedRequest = false
-  var index = doneIndex - 1
-  back: while index >= 0 {
-    switch events[index].event {
-    case .userMessage(let text, _, _, _, _, _):
-      request = text
-      reachedRequest = true
-      break back
-    case .assistantText(let text, let turnId, _):
-      let own = turnId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      if own.isEmpty || own == doneTurnId { reply.append(text) }
-    case .adeCard(let card):
-      if card.variant == cloudSponsoredPickVariant { return nil }
-    default:
-      break
-    }
-    index -= 1
-  }
-  let answer = cloudSponsoredTail(reply.reversed().joined())
-  let asked = cloudSponsoredTail(request)
-  let finishedAt = workActivityTimestamp(events[doneIndex].timestamp)
-  // The request is older than the window this phone holds: the reply alone.
-  if !reachedRequest, historyBefore, !answer.isEmpty {
-    return CloudSponsoredTurn(turnId: doneTurnId, finishedAt: finishedAt, messages: [CloudSponsoredMessage(role: "assistant", content: answer)])
-  }
-  guard !asked.isEmpty, !answer.isEmpty || refusedForAds else { return nil }
-  return CloudSponsoredTurn(
-    turnId: doneTurnId,
-    finishedAt: finishedAt,
-    messages: answer.isEmpty
-      ? [CloudSponsoredMessage(role: "user", content: asked)]
-      : [CloudSponsoredMessage(role: "user", content: asked), CloudSponsoredMessage(role: "assistant", content: answer)]
-  )
-}
-
-/// The turn ending at `doneIndex` failed with the account server's no-ads refusal (`free_models_no_cards`).
-private func cloudSponsoredTurnRefusedForAds(_ events: [WorkChatEnvelope], doneIndex: Int, turnId: String) -> Bool {
-  var index = doneIndex - 1
-  while index >= 0 {
-    switch events[index].event {
-    case .userMessage:
-      return false
-    case .error(let message, let detail, _, let errorTurnId, _, _):
-      let own = errorTurnId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      if own.isEmpty || turnId.isEmpty || own == turnId {
-        let text = [message, detail ?? ""].joined(separator: " ")
-        if text.contains("free_models_no_cards") || text.range(of: "Free Models are paid for by the", options: .caseInsensitive) != nil {
-          return true
-        }
-      }
-    default:
-      break
-    }
-    index -= 1
-  }
-  return false
-}
-
-/// The end of a message within the server's limit, counted as it counts
-/// (UTF-16 units, like the desktop's string length), never splitting a character.
-private func cloudSponsoredTail(_ text: String) -> String {
-  let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-  guard trimmed.utf16.count > cloudSponsoredMessageMaxChars else { return trimmed }
-  var units = 0
-  var start = trimmed.endIndex
-  while start > trimmed.startIndex {
-    let previous = trimmed.index(before: start)
-    let width = trimmed[previous...].prefix(1).utf16.count
-    if units + width > cloudSponsoredMessageMaxChars { break }
-    units += width
-    start = previous
-  }
-  return String(trimmed[start...])
-}
-
 // MARK: - This app run's sponsored state
 
 /// What this app run knows about sponsored cards: one ask per chat turn, the
@@ -868,10 +849,25 @@ final class CloudSponsoredStore: ObservableObject {
   }
 
   private static let answerLimit = 50
+  private static let recentPhoneTTL: TimeInterval = 2 * 60 * 60
   private static let seenEvery: TimeInterval = 4 * 60
+  private static let notCloudRetryDelays: [Duration] = [.seconds(2), .seconds(6), .seconds(12)]
   private var answers: [String: Task<CloudSponsoredAdAnswer, Never>] = [:]
   private var answerOrder: [String] = []
-  private var retriedNotCloud: Set<String> = []
+  private var notCloudRetryCounts: [String: Int] = [:]
+  /// Turns whose `phase: "send"` request already ran (or is in flight).
+  private var sentAsks: Set<String> = []
+  @Published private(set) var sendInFlight: Set<String> = []
+  private var sendTasks: [String: Task<Void, Never>] = [:]
+  /// Background `phase: "prefetch"` tasks deduplicated per turnKey (warms D1 only; never paints before `markTurnShown`).
+  private var prefetchInFlight: Set<String> = []
+  private var prefetchedTurns: Set<String> = []
+  /// Recent live Cloud iPhone held per chat (2h TTL) so "Side chat v2" keeps its reply card if the phone ended just before reply completion.
+  private var recentPhoneByChat: [String: (phoneId: String, at: Date)] = [:]
+  /// Yielding holder (e.g., routed card): yields immediately when any primary chat card claims the window's one spot.
+  private var holderYields = false
+  /// Last user activity timestamp (for `activeMinutes` guard on timed/routed cards).
+  private var lastActiveAt = Date()
   private var viewedAds: Set<String> = []
   private var lastSeenAt: [String: Date] = [:]
   /// The tracking answer each computer's viewer row last got: a changed
@@ -910,6 +906,155 @@ final class CloudSponsoredStore: ObservableObject {
 
   private func setAppActive(_ active: Bool) {
     if appActive != active { appActive = active }
+    if active {
+      lastActiveAt = Date()
+      attachActivityMonitors()
+    }
+  }
+
+  /// Notes user activity (chat open, touch/scroll, message send, foregrounding) for `activeMinutes` checks.
+  func noteUserActive() {
+    lastActiveAt = Date()
+    attachActivityMonitors()
+  }
+
+  /// Attaches a passive touch recognizer to each active window so scrolling and tapping refresh `lastActiveAt`
+  /// without ever intercepting or delaying any gesture.
+  private func attachActivityMonitors() {
+    for scene in UIApplication.shared.connectedScenes {
+      guard let windowScene = scene as? UIWindowScene else { continue }
+      for window in windowScene.windows {
+        let alreadyAttached = window.gestureRecognizers?.contains { $0 is CloudSponsoredActivityRecognizer } == true
+        guard !alreadyAttached else { continue }
+        let recognizer = CloudSponsoredActivityRecognizer { [weak self] in
+          self?.lastActiveAt = Date()
+        }
+        window.addGestureRecognizer(recognizer)
+      }
+    }
+  }
+
+  func personActiveWithin(seconds: TimeInterval) -> Bool {
+    appActive && Date().timeIntervalSince(lastActiveAt) <= seconds
+  }
+
+  func noteRecentPhone(chatId: String, phoneId: String) {
+    recentPhoneByChat[chatId] = (phoneId, Date())
+  }
+
+  func recentPhoneId(chatId: String) -> String? {
+    guard let entry = recentPhoneByChat[chatId] else { return nil }
+    if Date().timeIntervalSince(entry.at) > Self.recentPhoneTTL {
+      recentPhoneByChat[chatId] = nil
+      return nil
+    }
+    return entry.phoneId
+  }
+
+  /// True once the visible reply-end confirmation ask has already been sent for `turnKey` this run.
+  func hasConfirmedTurn(_ turnKey: String) -> Bool {
+    answers[turnKey] != nil
+  }
+
+  /// The confirmed (`markTurnShown`) card for `turnKey` in `format`, or nil until this device claims it.
+  func displayAd(for turnKey: String, format: CloudSponsoredFormat) -> CloudSponsoredAd? {
+    guard let confirmed = ads[turnKey], shows(turnKey: turnKey, in: format) else { return nil }
+    return confirmed
+  }
+
+  /// Awaits any in-flight `phase: "send"` task for `turnKey` so `phase: "timed"` never races `ask:<turn>`.
+  func waitForSend(turnKey: String) async {
+    await sendTasks[turnKey]?.value
+  }
+
+  /// Fires `phase: "send"` once per turn as soon as a turn starts, warming D1 in parallel with the model.
+  /// Never paints before the visible reply-end ask wins `markTurnShown`.
+  func sendTurnAdIfNeeded(
+    instanceId: String?,
+    sessionId: String,
+    turnId: String,
+    messages: [CloudSponsoredMessage],
+    format: CloudSponsoredFormat,
+    pausedRecovery: Bool = false
+  ) {
+    let key = Self.turnKey(chatId: sessionId, turnId: turnId)
+    guard !messages.isEmpty, sentAsks.insert(key).inserted else { return }
+    // Keep warm-up format separate from `askedFormats` so a stopped `.inline` turn with no reply row can fall back to `.belowReply`.
+    let resolvedFormat = askedFormats[key] ?? format
+    sendInFlight.insert(key)
+    let resets = resetCount
+    let task = Task { @MainActor in
+      defer {
+        if resets == resetCount {
+          sendInFlight.remove(key)
+          sendTasks[key] = nil
+        }
+      }
+      guard let client = await SyncMenuSafePublisher.shared.service.cloudServerClient(), resets == resetCount else { return }
+      let phoneId = await cloudPhoneIdForAd(sessionId: sessionId)
+      guard resets == resetCount else { return }
+      do {
+        _ = try await client.sponsoredAd(
+          instanceId: instanceId,
+          phoneId: phoneId,
+          chatId: sessionId,
+          turnId: turnId,
+          phase: "send",
+          messages: messages,
+          device: .current,
+          format: resolvedFormat
+        )
+      } catch {
+        cloudSponsoredLog.notice("sponsored send ask failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+        return
+      }
+      guard resets == resetCount else { return }
+      if pausedRecovery, AccountCloudStore.shared.account?.freeModels?.throttle != nil {
+        SyncMenuSafePublisher.shared.service.refreshCloudServerIfStale(force: true)
+      }
+    }
+    sendTasks[key] = task
+  }
+
+  /// Quiet background turn-end pre-fetch (`phase: "prefetch"`): warms D1 without painting, writing proofs, or marking `shown_by`.
+  func prefetchTurnAdIfNeeded(
+    instanceId: String?,
+    sessionId: String,
+    turn: CloudSponsoredTurn,
+    format: CloudSponsoredFormat
+  ) {
+    let key = Self.turnKey(chatId: sessionId, turnId: turn.turnId)
+    let resolvedFormat = askedFormats[key] ?? format
+    guard !turn.messages.isEmpty, ads[key] == nil, !prefetchedTurns.contains(key),
+          !hiddenTurns.contains(key), prefetchInFlight.insert(key).inserted else { return }
+    let resets = resetCount
+    Task { @MainActor in
+      defer {
+        if resets == resetCount {
+          prefetchInFlight.remove(key)
+        }
+      }
+      guard let client = await SyncMenuSafePublisher.shared.service.cloudServerClient(), resets == resetCount else { return }
+      let phoneId = await cloudPhoneIdForAd(sessionId: sessionId)
+      guard resets == resetCount else { return }
+      do {
+        _ = try await client.sponsoredAd(
+          instanceId: instanceId,
+          phoneId: phoneId,
+          chatId: sessionId,
+          turnId: turn.turnId,
+          phase: "prefetch",
+          stopped: turn.stopped,
+          messages: turn.messages,
+          device: .current,
+          format: resolvedFormat
+        )
+        guard resets == resetCount else { return }
+        prefetchedTurns.insert(key)
+      } catch {
+        cloudSponsoredLog.notice("sponsored prefetch failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+      }
+    }
   }
 
   static func turnKey(chatId: String, turnId: String) -> String { "\(chatId):\(turnId)" }
@@ -933,19 +1078,23 @@ final class CloudSponsoredStore: ObservableObject {
     let answer = await task.value
     // Another account signed in while this ask ran: its card is not theirs.
     guard resets == resetCount else { return .unavailable }
-    if let ad = answer.shownAd, ads[turnKey] != ad { ads[turnKey] = ad }
+    if let ad = answer.shownAd {
+      if ads[turnKey] != ad { ads[turnKey] = ad }
+    } else if let reason = answer.reason, reason != "unavailable" && reason != "not_cloud" {
+      ads[turnKey] = nil
+    }
     // A failed ask (Gravity down, offline) is not the turn's answer: the
     // server freed the turn, so the next look asks again.
     if answer.reason == "unavailable", answers[turnKey] == task { forgetAnswer(turnKey: turnKey) }
     return answer
   }
 
-  /// A chat's first reply can be asked about before its computer saved the
-  /// chat's copy (`not_cloud`): one more ask a little later, never more.
-  /// True the first time for a turn; the answer is then forgotten.
-  func takeNotCloudRetry(turnKey: String) -> Bool {
-    guard retriedNotCloud.insert(turnKey).inserted else { return false }
-    return true
+  /// Progressive retry delays for a brand-new cloud chat whose copy is still uploading (`not_cloud`).
+  func nextNotCloudRetryDelay(turnKey: String) -> Duration? {
+    let count = notCloudRetryCounts[turnKey] ?? 0
+    guard count < Self.notCloudRetryDelays.count else { return nil }
+    notCloudRetryCounts[turnKey] = count + 1
+    return Self.notCloudRetryDelays[count]
   }
 
   /// The format a turn's first ask uses; a later ask for that turn keeps it.
@@ -1014,17 +1163,24 @@ final class CloudSponsoredStore: ObservableObject {
     if folded { foldedPicks.insert(cardId) } else { foldedPicks.remove(cardId) }
   }
 
-  /// Takes the one place for `slotId`; false while another chat holds it.
+  /// Takes the one place for `slotId`; yields immediately if a primary card replaces a yielding holder (routed card).
   @discardableResult
-  func hold(_ slotId: String) -> Bool {
-    if holder == slotId { return true }
-    guard holder == nil else { return false }
+  func hold(_ slotId: String, yields: Bool = false) -> Bool {
+    if holder == slotId {
+      holderYields = yields
+      return true
+    }
+    if holder != nil, !(holderYields && !yields) { return false }
     holder = slotId
+    holderYields = yields
     return true
   }
 
   func release(_ slotId: String) {
-    if holder == slotId { holder = nil }
+    if holder == slotId {
+      holder = nil
+      holderYields = false
+    }
   }
 
   /// The place id of a chat's card drawn away from its slot (the dock above
@@ -1034,10 +1190,12 @@ final class CloudSponsoredStore: ObservableObject {
     format == .belowReply ? sessionId : "\(sessionId)#\(format.rawValue)"
   }
 
-  /// The one place is free for this chat: nobody holds it, or one of the chat's own cards does.
-  func placeFree(forChat sessionId: String) -> Bool {
+  /// The one place is free for this chat: nobody holds it, one of the chat's own cards does,
+  /// or (for non-yielding callers) the current holder yields.
+  func placeFree(forChat sessionId: String, yields: Bool = false) -> Bool {
     guard let holder else { return true }
-    return holder == sessionId || holder.hasPrefix("\(sessionId)#")
+    if holder == sessionId || holder.hasPrefix("\(sessionId)#") { return true }
+    return !yields && holderYields
   }
 
   /// Gravity's view link and its `ev=measured` link, once per card per run,
@@ -1199,7 +1357,14 @@ final class CloudSponsoredStore: ObservableObject {
     for task in answers.values { task.cancel() }
     answers = [:]
     answerOrder = []
-    retriedNotCloud = []
+    notCloudRetryCounts = [:]
+    for task in sendTasks.values { task.cancel() }
+    sentAsks = []
+    sendInFlight = []
+    sendTasks = [:]
+    prefetchInFlight = []
+    prefetchedTurns = []
+    recentPhoneByChat = [:]
     ads = [:]
     askedFormats = [:]
     hiddenTurns = []
@@ -1208,6 +1373,7 @@ final class CloudSponsoredStore: ObservableObject {
     adsNoticeAnswered = false
     adsNoticeTurn = nil
     holder = nil
+    holderYields = false
     lastSeenAt = [:]
     lastSeenTracking = [:]
     seenInFlight = [:]
@@ -1232,5 +1398,41 @@ private final class CloudSponsoredNoRedirects: NSObject, URLSessionTaskDelegate,
     completionHandler: @escaping @Sendable (URLRequest?) -> Void
   ) {
     completionHandler(nil)
+  }
+}
+
+/// Passive window-level touch observer so scrolling and tapping refresh `CloudSponsoredStore.lastActiveAt`
+/// for `activeMinutes` checks without ever blocking or delaying UIKit/SwiftUI gestures.
+private final class CloudSponsoredActivityRecognizer: UIGestureRecognizer, UIGestureRecognizerDelegate {
+  private let onTouch: @MainActor () -> Void
+
+  init(onTouch: @escaping @MainActor () -> Void) {
+    self.onTouch = onTouch
+    super.init(target: nil, action: nil)
+    cancelsTouchesInView = false
+    delaysTouchesBegan = false
+    delaysTouchesEnded = false
+    delegate = self
+  }
+
+  override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+    MainActor.assumeIsolated { onTouch() }
+    state = .failed
+  }
+
+  override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+    MainActor.assumeIsolated { onTouch() }
+    state = .failed
+  }
+
+  func gestureRecognizer(
+    _ gestureRecognizer: UIGestureRecognizer,
+    shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+  ) -> Bool {
+    true
+  }
+
+  func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+    true
   }
 }

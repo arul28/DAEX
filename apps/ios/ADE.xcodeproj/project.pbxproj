@@ -39,7 +39,10 @@
 		CB3C0000000000000000000A /* CloudComputerChoice.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB3C00000000000000000009 /* CloudComputerChoice.swift */; };
 		C1AE00000000000000B00002 /* AccountCloudStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00002 /* AccountCloudStore.swift */; };
 		C15C00000000000000B00001 /* CloudSponsored.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15C00000000000000A00001 /* CloudSponsored.swift */; };
+		C15C00000000000000B00004 /* CloudSponsoredTurn.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15C00000000000000A00004 /* CloudSponsoredTurn.swift */; };
 		C15C00000000000000B00002 /* WorkSponsoredCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15C00000000000000A00002 /* WorkSponsoredCards.swift */; };
+		C15C00000000000000B00005 /* WorkSponsoredDockSlot.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15C00000000000000A00005 /* WorkSponsoredDockSlot.swift */; };
+		C15C00000000000000B00006 /* WorkSponsoredWhySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15C00000000000000A00006 /* WorkSponsoredWhySheet.swift */; };
 		C15C00000000000000B00003 /* WorkSponsoredPickCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15C00000000000000A00003 /* WorkSponsoredPickCard.swift */; };
 		C15C00000000000000B00099 /* WorkCloudTierRequestCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15C00000000000000A00099 /* WorkCloudTierRequestCard.swift */; };
 		C1AE00000000000000B00001 /* CloudServerClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00001 /* CloudServerClient.swift */; };
@@ -688,7 +691,10 @@
 		CB3C00000000000000000009 /* CloudComputerChoice.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudComputerChoice.swift; path = ADE/Views/Work/CloudComputerChoice.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A00002 /* AccountCloudStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AccountCloudStore.swift; path = ADE/Services/AccountCloudStore.swift; sourceTree = "<group>"; };
 		C15C00000000000000A00001 /* CloudSponsored.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudSponsored.swift; path = ADE/Services/CloudSponsored.swift; sourceTree = "<group>"; };
+		C15C00000000000000A00004 /* CloudSponsoredTurn.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudSponsoredTurn.swift; path = ADE/Services/CloudSponsoredTurn.swift; sourceTree = "<group>"; };
 		C15C00000000000000A00002 /* WorkSponsoredCards.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkSponsoredCards.swift; path = ADE/Views/Work/WorkSponsoredCards.swift; sourceTree = "<group>"; };
+		C15C00000000000000A00005 /* WorkSponsoredDockSlot.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkSponsoredDockSlot.swift; path = ADE/Views/Work/WorkSponsoredDockSlot.swift; sourceTree = "<group>"; };
+		C15C00000000000000A00006 /* WorkSponsoredWhySheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkSponsoredWhySheet.swift; path = ADE/Views/Work/WorkSponsoredWhySheet.swift; sourceTree = "<group>"; };
 		C15C00000000000000A00003 /* WorkSponsoredPickCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkSponsoredPickCard.swift; path = ADE/Views/Work/WorkSponsoredPickCard.swift; sourceTree = "<group>"; };
 		C15C00000000000000A00099 /* WorkCloudTierRequestCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkCloudTierRequestCard.swift; path = ADE/Views/Work/WorkCloudTierRequestCard.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A00001 /* CloudServerClient.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudServerClient.swift; path = ADE/Services/CloudServerClient.swift; sourceTree = "<group>"; };
@@ -1701,6 +1707,8 @@
 				CB3C00000000000000000003 /* CloudLaneStatusModel.swift */,
 				CB3C00000000000000000001 /* CloudSignInSteps.swift */,
 				C15C00000000000000A00002 /* WorkSponsoredCards.swift */,
+				C15C00000000000000A00005 /* WorkSponsoredDockSlot.swift */,
+				C15C00000000000000A00006 /* WorkSponsoredWhySheet.swift */,
 				C15C00000000000000A00003 /* WorkSponsoredPickCard.swift */,
 				C15C00000000000000A00099 /* WorkCloudTierRequestCard.swift */,
 				C1AE00000000000000A00031 /* WorkCloudLaunchViews.swift */,
@@ -1930,6 +1938,7 @@
 				C1AE00000000000000A00005 /* CloudAtRestReads.swift */,
 				C1AE00000000000000A00002 /* AccountCloudStore.swift */,
 				C15C00000000000000A00001 /* CloudSponsored.swift */,
+				C15C00000000000000A00004 /* CloudSponsoredTurn.swift */,
 				C1AE00000000000000A00001 /* CloudServerClient.swift */,
 				C1AE00000000000000A0000A /* CloudPushWorkTally.swift */,
 				C10D000000000000000A0006 /* ProviderLoginsPhoneStatus.swift */,
@@ -2616,6 +2625,7 @@
 				C1AE00000000000000B00005 /* CloudAtRestReads.swift in Sources */,
 				C1AE00000000000000B00002 /* AccountCloudStore.swift in Sources */,
 				C15C00000000000000B00001 /* CloudSponsored.swift in Sources */,
+				C15C00000000000000B00004 /* CloudSponsoredTurn.swift in Sources */,
 				C1AE00000000000000B00001 /* CloudServerClient.swift in Sources */,
 				C1AE00000000000000B0000A /* CloudPushWorkTally.swift in Sources */,
 				A37A0000000000000000B002 /* CloudPaneSheet.swift in Sources */,
@@ -2863,6 +2873,8 @@
 				CB3C00000000000000000004 /* CloudLaneStatusModel.swift in Sources */,
 				CB3C00000000000000000002 /* CloudSignInSteps.swift in Sources */,
 				C15C00000000000000B00002 /* WorkSponsoredCards.swift in Sources */,
+				C15C00000000000000B00005 /* WorkSponsoredDockSlot.swift in Sources */,
+				C15C00000000000000B00006 /* WorkSponsoredWhySheet.swift in Sources */,
 				C15C00000000000000B00003 /* WorkSponsoredPickCard.swift in Sources */,
 				C15C00000000000000B00099 /* WorkCloudTierRequestCard.swift in Sources */,
 				C1AE00000000000000B00031 /* WorkCloudLaunchViews.swift in Sources */,

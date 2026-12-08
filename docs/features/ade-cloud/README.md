@@ -81,7 +81,7 @@ Server (`apps/account-directory/src/cloud/`): `routes.ts`, `bootstrap.ts`, `stor
 `planCleanup.ts`, `updates.ts`, `computerStatus.ts`, `automations.ts`,
 `eventWakes.ts`, `limits.ts`, `integrations.ts`, `ctoCopy.ts`, `referrals.ts`,
 `freePlan.ts`, `safety.ts`, `blocks.ts`, `costReport.ts`, `gravity.ts`,
-`adPrice.ts`, `adProof.ts`, `gravityAd.ts` and the `sponsored*.ts` files.
+`gravityCards.ts`, `adPrice.ts`, `adProof.ts`, `gravityAd.ts` and the `sponsored*.ts` files.
 
 Shared: `apps/desktop/src/shared/adeCloud.ts`, `adeCloud/` (binding, chat queue,
 account calls), `cloudApiClient.ts` (typed fetch client), `cloudTiers.ts`,
@@ -91,9 +91,13 @@ account calls), `cloudApiClient.ts` (typed fetch client), `cloudTiers.ts`,
 UI: `renderer/components/settings/cloudDashboard/*`,
 `renderer/components/cloudLane/*` (`CloudLaneHeaderButton.tsx`,
 `CloudLaneComputerPanel.tsx`, `cloudLaneStatus.ts`, `CloudLaneSavedWork.tsx`),
+`renderer/components/chat/sponsored/*` (`SponsoredReplySlot.tsx`,
+`SponsoredRoutedSlot.tsx`, `SponsoredSidebarCard.tsx`, `SponsoredCards.tsx`,
+`SponsoredWhyModal.tsx`, `sponsoredPrefetch.ts`, `sponsoredView.ts`),
 `renderer/components/remoteTargets/cloudBrand.tsx`,
 `renderer/state/adeCloudLaneIndex.ts` (`isAdeCloudComputer`),
-`renderer/state/laneMachineRouting.ts` (`personMachineCount`, `connectedPersonRemoteCount`); iOS `Views/Cloud/`.
+`renderer/state/laneMachineRouting.ts` (`personMachineCount`, `connectedPersonRemoteCount`);
+iOS `Services/CloudSponsored*.swift`, `Views/Cloud/`, `Views/Work/WorkSponsored*.swift`.
 
 Image: `infra/ade-cloud/` (see its README).
 
@@ -665,58 +669,61 @@ is owed, sends Gravity that chat's last message and reply.
 - Formats (`gravity_format`: `below_reply`, `above_prompt`, `inline`, or `split`
   for an A/B test); placements `ade-<surface>-<format>`; at most one card per
   turn, claimed on the server before asking Gravity.
-- **When it is asked** (`gravity.ts` `handleAd`): desktop and web ask when the
+- **When it is asked** (`gravity.ts` `handleAd`): desktop, web, and iPhone ask when the
   turn's message appears (`phase: "send"`, under the turn's id as its first
   message carries it; a message sent during the turn shares it), in parallel
   with the model, while the window and the chat's pane are visible, wherever
   the chat is scrolled and whatever card holds the window's one place. The
-  server asks Gravity then and keeps the answer; the client draws nothing of
-  it, so a card it got draws only through the reply's end's ask, while that
-  place is on screen and free, and sends its view link only once seen. At
-  the reply's end the client asks once more under the same id, as older
-  apps do, with the turn's text: every rule is checked again, that ask
-  counts the ad price proof and delivers the notice,
-  and it reads the kept answer. An ask with no text is answered no card and
-  is no proof and no notice. When the send's request got no card (it had
-  only the message), the reply's end asks Gravity once more, for its own
-  placement, with the request and the reply, under one claim so several
-  screens make one request, and never a third. The reply's end takes that
-  claim itself when it lost the first claim to the send's ask, or found a
-  first claim gone stale. After the send's answered no card, that second
-  request is no new card event (no Free Models meter reset); one that takes
-  over a stale first claim stands in for the turn's card request (its one
-  event, a reset in a Free Models chat). Neither is a new proof, and both
-  have their own daily count
-  (`ad_retry` 60, `fm_ad_retry` 200 in Free Models chats: half the first
-  requests', so the first requests' limits are as before and both together
-  stay under one and a half times them); with that count used up, or
-  Gravity down, the send's no card is the turn's. A card once kept is never
-  replaced, and shows once, on whichever surface's reply's-end ask reaches it
-  first (`markTurnShown`, one statement on the row's `shown_by`): the
-  desktop sent, the person reads the reply on the iPhone, and the iPhone shows
-  the desktop's card (in the same format only, without Gravity's design, which
-  was drawn for the desktop's renderer; its tracked links count for the
-  desktop's placement). The desktop then gets no card for that reply, and the
-  other way round. No request, proof or meter reset comes of it: the reading
-  ask was already a card request that read the kept answer. A row kept before
-  `shown_by` (null), and a timed or routed card, show on their own placement
-  only. A request still out when the
-  reply's end asks is waited for, once per ask and from its start: every ask
-  is answered within 8 s (the apps wait 10 s), and makes a request of its own
-  only with 6.5 s still left (4 s for Gravity's answer, 1.5 s for the icon, a
-  second for the writes). Still out, it answers `unavailable`, which the apps
-  ask again on at the next look. A request whose claim was taken over (it
-  outlived the 15 s after which a claim counts as dead) never saves its late
-  answer and returns the turn's. Only the reply's end's answer draws. A turn
-  whose first message carries no id (Codex's first message of a turn, before
-  the app server names it) is asked for only at its end. A failed or stopped
-  turn asks nothing at its end: its send's request, if one went, is never
-  shown and proves nothing (a Free Models `no_cards` refusal still asks, and
-  reads the kept answer). The iPhone app and older desktop builds ask only at
-  the reply's end, as before, with three differences: two screens asking at
-  once now wait for the one request's answer, a request still out answers
-  `unavailable` instead of no card, and a claim left by a request that died
-  may be taken once more.
+  server asks Gravity then and keeps the answer in D1 (`cloud_sponsored_turns`).
+  Quiet background pre-fetch (`phase: "prefetch"`, including `turnId: "latest"`
+  for unread cloud chats noticed before opening) warms finished or unread cloud
+  turns in D1 (and preloads Gravity's renderer on desktop/web) without painting
+  anything on screen, writing any ad-price proof, resetting any Free Models
+  meter, delivering a notice, or marking `shown_by` — and binds each
+  pre-fetched row to the exact targets (`instanceId`, `phoneId`, Free Models
+  flag) it was verified against. When the user opens the chat on screen, the
+  visible reply-end ask hits the already-warmed D1 card (atomically promoting
+  `prefetch:latest` onto the real `turnId`, even over an earlier send's
+  `no_fill_send` row), wins the single-surface `markTurnShown` claim, and
+  writes the single billing proof — returning in one edge RTT with zero Gravity
+  call, caching the confirmed ad locally so re-opens paint at 0 ms, and
+  guaranteeing two devices never paint or double-count impressions for the same
+  reply.
+  Favicon inlining (`inlineFavicon`) is capped at 400 ms and LRU-cached per
+  isolate. At the reply's end the client asks once more under the same id, as
+  older apps do, with the turn's text: every rule is checked again, that ask
+  counts the ad price proof and delivers the notice, and it reads the kept
+  answer. Stopped or failed cloud turns that ran at least 2 minutes (enforced by
+  the server's own clock via `ask:<turn>` / `cloud_sponsored_turns.created_at`)
+  also receive a reply card (`stopped: true`). Standalone peer-spawned chats
+  (`spawn_kind = 'peer'`) and bare DAEX Cloud computers (projectless/personal
+  and Scout cloud boxes) are eligible, while subagents reporting to a parent
+  stay blocked. Brand-new cloud chats whose copy hasn't uploaded yet fall back
+  to recent person-started `cloud_launches` rows (24 h, non-CLI) plus progressive client
+  retries (`2 s, 6 s, 12 s`), and chats whose Cloud iPhone ended shortly before
+  the reply finished stay eligible for up to 2 hours via `cloud_phone_chats`.
+  An ask with no text is answered no card and is no proof and no notice. When
+  the send's request got no card (it had only the message), the reply's end (or
+  background turn-end prefetch) asks Gravity once more, for its own placement,
+  with the request and the reply, under one claim so several screens make one
+  request, and never a third. The reply's end takes that claim itself when it
+  lost the first claim to the send's ask, or found a first claim gone stale.
+  After the send's answered no card, that second request is no new card event
+  (no Free Models meter reset); one that takes over a stale first claim stands
+  in for the turn's card request (its one event, a reset in a Free Models chat).
+  Neither is a new proof, and both have their own daily count (`ad_retry` 60,
+  `fm_ad_retry` 200 in Free Models chats); with that count used up, or Gravity
+  down, the send's no card is the turn's. A card once kept is never replaced,
+  and shows once, on whichever surface's reply's-end ask reaches it first
+  (`markTurnShown`, one statement on the row's `shown_by`). A request still out
+  when the reply's end asks is waited for, once per ask and from its start:
+  every ask is answered within 8 s (the apps wait 10 s), and makes a request of
+  its own only with 6.5 s still left. Still out, it answers `unavailable`,
+  which the apps ask again on at the next look. A request whose claim was taken
+  over (past 15 s) never saves its late answer and returns the turn's. Every
+  sponsored card on desktop, web, and iPhone carries a `?` ("Why am I seeing
+  this?") button opening a scenario-tailored explanation modal with a direct
+  Settings link.
 - **Timed and routed cards** (`sponsoredCards.ts`, each behind its own setting:
   `gravity_timed_cards`, `gravity_routed_cards`, `off`/`testers`/`all`, default
   `off`, both held under the deploy switch `GRAVITY_CARDS`, where unset is
@@ -836,8 +843,22 @@ is owed, sends Gravity that chat's last message and reply.
     fills and hides count as `card_fill` and `card_hide` in the owner's report,
     never in a reply's columns. A launch made by a chat's agent has no first
     message of a person behind it: it gets no first-message proof, and on Free
-    at 0 credits it is refused with a sentence that says so. The iPhone app
-    asks for neither yet.
+    at 0 credits it is refused with a sentence that says so. Desktop, web, and
+    iPhone all support timed and routed cards.
+  - Sidebar (`phase: "sidebar"`, desktop and web, gated by `gravity_routed_cards`
+    and `sponsoredCards.sidebar`): a compact card anchored at the bottom-left
+    above the sidebar footer (`SponsoredSidebarCard`). Strictly yields to any
+    main-pane card (1 card per window max). Covers two priorities while the user
+    is active in the window: (1) awake background cloud computers or a live
+    Cloud iPhone with expiring ad coverage (writes 1 non-backing window proof
+    under `sidebar:<ms>`, excluded from `NOT_ROUTED` so it backs no messages and
+    clears no openings), or (2) recent (24 h by `last_activity_at`) unsettled
+    (`settled_at is null`) unread finished cloud chats
+    (writes zero billing proofs, never marks those chats' own reply cards as
+    shown so opening them later still hits warm D1, and shows at most one
+    unread reminder per finished turn update). Both routed and sidebar paths
+    refuse with `notice` while the starts-on notice is still due, so the legal
+    notice is never stamped without being visibly rendered to the user.
 - Gravity's own renderer is used when the client names one (`web1`, `psp1`); DAEX
   keeps placement, hide and link rules.
 - **Index pick** (`daex cloud recommend --need "…"`): an agent on a DAEX Cloud

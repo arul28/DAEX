@@ -5,12 +5,16 @@ import { adeFreeModelsRefusalOf } from "../adeFreeModelsRefusal";
 
 /** A card is asked for only under a reply this recent: an old chat opened later gets none. */
 export const SPONSORED_TURN_FRESH_MS = 24 * 60 * 60_000;
+/** Minimum turn duration before a stopped or failed turn asks for a card (the server enforces this independently). */
+export const SPONSORED_STOPPED_MIN_MS = 2 * 60_000;
 
 export type SponsoredTurn = {
   turnId: string;
   finishedAt: number;
   /** The person's request and the agent's reply, the only text an ad request sends. */
   messages: CloudSponsoredMessage[];
+  /** True when the turn ended stopped or failed after running at least `SPONSORED_STOPPED_MIN_MS`. */
+  stopped?: boolean;
 };
 
 /**
@@ -177,17 +181,23 @@ export function lastUserMessage(events: readonly AgentChatEventEnvelope[], now =
  */
 export function lastFinishedTurn(
   events: readonly AgentChatEventEnvelope[],
-  options?: { pausedRecovery?: boolean },
+  options?: { pausedRecovery?: boolean; allowStoppedLongTurn?: boolean },
 ): SponsoredTurn | null {
   let doneIndex = -1;
   let refusedForCards = false;
+  let stoppedLongTurn = false;
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index]!.event;
     if (event.type === "user_message") return null;
     if (event.type === "done") {
       if (event.status !== "completed") {
-        if (!options?.pausedRecovery || !turnRefusedForCards(events, index, event.turnId)) return null;
-        refusedForCards = true;
+        if (options?.pausedRecovery && turnRefusedForCards(events, index, event.turnId)) {
+          refusedForCards = true;
+        } else if (options?.allowStoppedLongTurn) {
+          stoppedLongTurn = true;
+        } else {
+          return null;
+        }
       }
       doneIndex = index;
       break;
@@ -197,28 +207,42 @@ export function lastFinishedTurn(
   const done = events[doneIndex]!;
   const turnId = done.event.type === "done" ? done.event.turnId : "";
   if (!turnId) return null;
+  const finishedAt = Date.parse(done.timestamp);
   const reply: string[] = [];
   let request = "";
+  let startedAt = Number.POSITIVE_INFINITY;
   for (let index = doneIndex - 1; index >= 0; index -= 1) {
-    const event = events[index]!.event;
+    const envelope = events[index]!;
+    const event = envelope.event;
+    if (event.type === "done") break;
     if (event.type === "user_message") {
+      if (!reachesModel(event)) continue;
       request = event.displayText ?? event.text;
+      const at = Date.parse(envelope.timestamp);
+      if (Number.isFinite(at)) startedAt = Math.min(startedAt, at);
       break;
+    }
+    if (event.type === "status" && event.turnStatus === "started" && (!event.turnId || event.turnId === turnId)) {
+      const at = Date.parse(envelope.timestamp);
+      if (Number.isFinite(at)) startedAt = Math.min(startedAt, at);
     }
     if (event.type === "text" && (!event.turnId || event.turnId === turnId)) reply.push(event.text);
     // The agent showed a Sponsored pick in this reply: one Gravity card is enough.
     if (event.type === "ade_card" && event.variant === SPONSORED_PICK_CARD_VARIANT) return null;
   }
+  if (stoppedLongTurn && (!Number.isFinite(finishedAt) || !Number.isFinite(startedAt) || finishedAt - startedAt < SPONSORED_STOPPED_MIN_MS)) {
+    return null;
+  }
   const answer = tail(reply.reverse().join(""));
   const asked = tail(request);
-  if (!asked || (!answer && !refusedForCards)) return null;
-  const finishedAt = Date.parse(done.timestamp);
+  if (!asked || (!answer && !refusedForCards && !stoppedLongTurn)) return null;
   return {
     turnId,
     finishedAt: Number.isFinite(finishedAt) ? finishedAt : 0,
     messages: answer
       ? [{ role: "user", content: asked }, { role: "assistant", content: answer }]
       : [{ role: "user", content: asked }],
+    ...(stoppedLongTurn ? { stopped: true } : {}),
   };
 }
 

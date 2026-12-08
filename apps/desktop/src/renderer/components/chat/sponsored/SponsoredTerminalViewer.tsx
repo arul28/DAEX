@@ -1,5 +1,5 @@
 import type { OpenProjectBinding } from "../../../../shared/types";
-import { useAdeCloudLaneForBinding } from "../../../state/adeCloudLaneIndex";
+import { useAdeCloudInstanceIdForBinding } from "../../../state/adeCloudLaneIndex";
 import { useCloudAccount } from "../../../state/cloudAccountStore";
 import { useSponsoredViewer } from "./useSponsoredViewer";
 
@@ -9,7 +9,7 @@ import { useSponsoredViewer } from "./useSponsoredViewer";
  * "Sponsored" in its own reply. Shows nothing; a terminal never shows a card.
  */
 export function SponsoredTerminalViewer({ pin, visible }: { pin: OpenProjectBinding | null; visible: boolean }) {
-  const instanceId = useAdeCloudLaneForBinding(visible ? pin : null)?.instanceId ?? null;
+  const instanceId = useAdeCloudInstanceIdForBinding(visible ? pin : null);
   const sponsored = useCloudAccount(Boolean(instanceId))?.sponsored;
   useSponsoredViewer(instanceId, Boolean(sponsored?.ads && sponsored.consent !== "declined"));
   return null;

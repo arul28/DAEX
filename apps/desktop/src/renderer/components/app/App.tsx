@@ -33,6 +33,7 @@ import type {
   InboundDeeplinkTarget,
 } from "./InboundDeeplinkModal";
 import { DialogHost } from "../ui/dialog/confirm";
+import { SponsoredWhyModalHost } from "../chat/sponsored/SponsoredWhyModal";
 import { CrossRepoPrBanner } from "./CrossRepoPrBanner";
 const ProjectRecoveryScreen = React.lazy(() => import("./ProjectRecoveryScreen").then((module) => ({ default: module.ProjectRecoveryScreen })));
 const ProjectHostRecoveryScreen = React.lazy(() => import("./ProjectHostRecoveryScreen").then((module) => ({ default: module.ProjectHostRecoveryScreen })));
@@ -767,7 +768,7 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
   return (
     <ProjectSidebarSlotProvider>
       <div className="relative flex h-full min-h-0 w-full">
-        <ProjectSidebar route={route} heldRoute={overlayOpen ? heldRoute : null} />
+        <ProjectSidebar active={active} route={route} heldRoute={overlayOpen ? heldRoute : null} />
         {/* App banners draw in the slot at the top of this column (see
             `appBannerAnchor.ts`), so they start to the right of the sidebar. */}
         <div className="ade-project-main relative flex h-full min-h-0 min-w-0 flex-1 flex-col">
@@ -2457,6 +2458,7 @@ export function App() {
           </Routes>
           {/* The one host for confirmDialog / promptDialog (ui/dialog). */}
           <DialogHost />
+          <SponsoredWhyModalHost />
           {/* "What's new" pages: once per computer, inside a project, after onboarding. Suppressed in the public marketing demo. */}
           {import.meta.env.MODE !== "demo" ? <AnnouncementsHostLoader /> : null}
           {/* Immediately available modal & event-listener hosts (Spotlight, Quit, Tips, Shares, Delete events). */}

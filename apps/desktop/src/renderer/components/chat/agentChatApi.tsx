@@ -1,5 +1,6 @@
 import React, { createContext, useContext } from "react";
 import type { ComputerUseArtifactView } from "../../../shared/types";
+import type { AdeCloudMachineRef } from "../../state/adeCloudLaneIndex";
 
 /**
  * The chat API one chat pane talks to.
@@ -75,6 +76,8 @@ export type ChatPaneScope = {
    * otherwise the window's machine.
    */
   machineName?: string | null;
+  /** Identifying ref of the scope's machine so bare cloud computers (Scouts, projectless cloud chats) resolve their cloud instance id. */
+  cloudMachine?: AdeCloudMachineRef | null;
   /** A scout's name: its cards say who asks. */
   scoutName?: string;
   /**

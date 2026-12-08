@@ -610,11 +610,21 @@ func cloudMacIdlePriceText(_ phase: CloudMacPhase?) -> String? {
       return nil
     }
   }
+  if let held {
+    CloudSponsoredStore.shared.noteRecentPhone(chatId: sessionId, phoneId: held)
+  }
   if let held, held != named, cloudPhonePriceReads.insert(held).inserted,
      let client = await sync.cloudServerClient(), let owner = AccountService.shared.currentPairingAuthorization {
     await store.refresh(client: client, owner: owner)
   }
   return held
+}
+
+/// Live held phone id, or a recently-held phone (within 2h) for this chat so
+/// a Cloud iPhone that finished right before the reply ended still gets its reply card.
+@MainActor func cloudPhoneIdForAd(sessionId: String) async -> String? {
+  if let live = await cloudHeldPhoneId(sessionId: sessionId) { return live }
+  return CloudSponsoredStore.shared.recentPhoneId(chatId: sessionId)
 }
 
 /// The live phones whose missing price already read the account once.

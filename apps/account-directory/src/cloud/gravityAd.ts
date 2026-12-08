@@ -150,16 +150,34 @@ function withRowSpacers(node: unknown, draws: (node: Record<string, unknown>) =>
 }
 
 const FAVICON_MAX_BYTES = 24_000;
-export const FAVICON_TIMEOUT_MS = 1_500;
+/** Tight timeout so a slow advertiser icon host never stalls a card draw. */
+export const FAVICON_TIMEOUT_MS = 400;
 const FAVICON_TYPES = /^image\/(png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon)$/;
+const FAVICON_CACHE_MAX = 200;
+const FAVICON_CACHE_TTL_MS = 60 * 60_000;
+const faviconCache = new Map<string, { value: string | null; at: number }>();
 
 /**
  * The ad's icon as a `data:` image, for Gravity's web renderer: the desktop
  * app's page loads images only from hosts it lists (`rendererCsp.ts`), and an
- * advertiser's icon can be on any host. Null when it can't be read quickly
- * or isn't a small raster image; the design then draws without it.
+ * advertiser's icon can be on any host. Cached in-isolate for an hour so repeat
+ * advertisers cost 0 ms, and tightly capped (`FAVICON_TIMEOUT_MS`) so a slow
+ * host never delays a card. Null when it can't be read quickly or isn't a small
+ * raster image; the design then draws without it.
  */
 export async function inlineFavicon(url: string): Promise<string | null> {
+  const now = Date.now();
+  const cached = faviconCache.get(url);
+  if (cached && now - cached.at < FAVICON_CACHE_TTL_MS) return cached.value;
+  const remember = (value: string | null): string | null => {
+    faviconCache.delete(url);
+    faviconCache.set(url, { value, at: now });
+    if (faviconCache.size > FAVICON_CACHE_MAX) {
+      const oldest = faviconCache.keys().next();
+      if (!oldest.done) faviconCache.delete(oldest.value);
+    }
+    return value;
+  };
   try {
     const response = await fetch(url, {
       redirect: "follow",
@@ -167,10 +185,10 @@ export async function inlineFavicon(url: string): Promise<string | null> {
       cf: { cacheTtl: 86_400, cacheEverything: true },
     } as RequestInit);
     const type = (response.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
-    if (!response.ok || !FAVICON_TYPES.test(type) || !response.body) return null;
+    if (!response.ok || !FAVICON_TYPES.test(type) || !response.body) return remember(null);
     if (Number(response.headers.get("content-length") ?? 0) > FAVICON_MAX_BYTES) {
       await response.body.cancel();
-      return null;
+      return remember(null);
     }
     // Read only up to the cap: the advertiser's host decides how much it sends.
     const reader = response.body.getReader();
@@ -182,11 +200,11 @@ export async function inlineFavicon(url: string): Promise<string | null> {
       size += value.byteLength;
       if (size > FAVICON_MAX_BYTES) {
         await reader.cancel();
-        return null;
+        return remember(null);
       }
       chunks.push(value);
     }
-    if (!size) return null;
+    if (!size) return remember(null);
     const bytes = new Uint8Array(size);
     let offset = 0;
     for (const chunk of chunks) {
@@ -195,7 +213,7 @@ export async function inlineFavicon(url: string): Promise<string | null> {
     }
     let binary = "";
     for (const byte of bytes) binary += String.fromCharCode(byte);
-    return `data:${type};base64,${btoa(binary)}`;
+    return remember(`data:${type};base64,${btoa(binary)}`);
   } catch {
     return null;
   }

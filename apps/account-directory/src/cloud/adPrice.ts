@@ -5,6 +5,9 @@ import { meterResetStatement } from "./freeModelsMeter";
 import {
   CLOUD_FULL_PRICE_WORK,
   CLOUD_PUBLIC_PRICING_PATH,
+  ROUTED_KEY_PREFIX,
+  SIDEBAR_KEY_PREFIX,
+  TIMED_KEY_PREFIX,
   type CloudPublicPricing,
   type CloudAdProofAnswer,
   type CloudAdsState,
@@ -830,12 +833,18 @@ export async function proofDayFull(env: GravityEnv, userId: string, now: number)
 
 type TargetColumn = "instance_id" | "phone_id";
 
+/** Re-exported from `contract.ts` (zero-dependency leaf) to avoid circular init. */
+export { TIMED_KEY_PREFIX, ROUTED_KEY_PREFIX, SIDEBAR_KEY_PREFIX };
+
+const NOT_SIDEBAR = `substr(turn_id, 1, ${SIDEBAR_KEY_PREFIX.length}) <> '${SIDEBAR_KEY_PREFIX}'`;
+
 /**
- * A routed card's proof (`sponsoredCards.ts`, its key `routed:<ms>`, matched case-exactly): one window for its
- * lane's computer and nothing more. Nobody looked at that lane, so it is no card request there: it backs no
- * message and clears no opening.
+ * A routed or sidebar background card's proof (`sponsoredCards.ts`, keys
+ * `routed:<ms>` and `sidebar:<ms>`, matched case-exactly): one window for its
+ * background computer or phone and nothing more. Nobody looked at that lane,
+ * so it is no card request there: it backs no message and clears no opening.
  */
-const NOT_ROUTED = "substr(turn_id, 1, 7) <> 'routed:'";
+const NOT_ROUTED = `(substr(turn_id, 1, ${ROUTED_KEY_PREFIX.length}) <> '${ROUTED_KEY_PREFIX}' and ${NOT_SIDEBAR})`;
 
 /** The newest card request (kind `reply`: a reply's proof, a timed card's, or a send's mark; never a routed card's) on computer `id`, or on any of the account's phone sessions; 0 with none. */
 const lastCardSql = (userId: string, column: TargetColumn, id: string | null): Sql => (column === "instance_id"
@@ -848,9 +857,9 @@ function backedSql(userId: string, column: TargetColumn, id: string, now: number
   return { sql: `${last.sql} >= ?`, binds: [...last.binds, now - CARD_BACKS_MS] };
 }
 
-/** Rule 2: a proof that covers, counted on this target in the last `MESSAGE_COVER_MS`. */
+/** Rule 2: a proof that covers, counted on this target in the last `MESSAGE_COVER_MS`. Sidebar proofs open only their own window and never cover later messages. */
 const coveredSql = (userId: string, column: TargetColumn, id: string, now: number): Sql => ({
-  sql: `exists (select 1 from cloud_ad_proofs where user_id = ? and ${column} = ? and at >= ? and ${COVERS_ROW})`,
+  sql: `exists (select 1 from cloud_ad_proofs where user_id = ? and ${column} = ? and at >= ? and ${COVERS_ROW} and ${NOT_SIDEBAR})`,
   binds: [userId, id, now - MESSAGE_COVER_MS],
 });
 
@@ -1651,6 +1660,28 @@ export async function adTimesOf(env: GravityEnv, account: AccountRow, computers:
     const target = withStoredFirstProof(targets.get(computer.instance_id) ?? null, computer);
     const awake = computer.awake_since != null && isMeteredStatus(computer.status) ? computer.awake_since : null;
     return { computer, decision: decidePrice(target, ctx, awake, now, { smallLook }), until: adWindow(target, ctx, smallLook).until, twoPrices: rates.fullMilli !== rates.adMilli };
+  });
+}
+
+/**
+ * Sidebar background cards (`sponsoredCards.ts`): for each of these live v3
+ * Cloud iPhones of the account, when its ad time ends (null: it has none) and
+ * whether it has two prices at all. Reads only; moves nothing.
+ */
+export async function phoneAdTimesOf(
+  env: GravityEnv,
+  account: AccountRow,
+  phones: ReadonlyArray<{ phone_id: string; rate_milli: number | null }>,
+  now: number,
+): Promise<Array<{ phoneId: string; until: number | null; twoPrices: boolean }>> {
+  if (phones.length === 0) return [];
+  const { ctx } = await adContextFor(env, account);
+  if (!ctx.v3) return [];
+  const targets = await targetsOf(env, phones.map((phone) => phoneTarget(phone.phone_id)));
+  return phones.map((phone) => {
+    const rates = phoneRatesMilli(phone.rate_milli, ctx.discountPct);
+    const target = targets.get(phoneTarget(phone.phone_id)) ?? null;
+    return { phoneId: phone.phone_id, until: adWindow(target, ctx, false).until, twoPrices: rates.fullMilli !== rates.adMilli };
   });
 }
 
