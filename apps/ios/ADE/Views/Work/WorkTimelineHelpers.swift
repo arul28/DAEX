@@ -3901,7 +3901,15 @@ func buildWorkEventCards(
   // The chat's one live Resume offer (`turn_resumable`): a newer offer
   // replaces it, a withdrawal ends it.
   var liveResumableTurnId: String? = nil
+  // A resume under way or failed keeps its card (busy, or with the reason)
+  // after the host withdrew the offer, as desktop does.
+  var resumeProgressByTurn: [String: String] = [:]
   for (index, envelope) in transcript.enumerated() {
+    if case .codexTurnRecovery(_, let receipt, let turnId) = envelope.event,
+       receipt.action == "resume_turn",
+       let turnId = normalizedWorkTurnId(turnId) {
+      resumeProgressByTurn[turnId] = receipt.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
     if case .codexTurnRecovery(_, let receipt, let turnId) = envelope.event,
        receipt.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "recovered",
        let turnId = normalizedWorkTurnId(turnId) {
@@ -3982,7 +3990,8 @@ func buildWorkEventCards(
     if case .codexTurnStalled(_, _, let turnId, _, let context) = envelope.event,
        let turnId = normalizedWorkTurnId(turnId) {
       if let recoveredAt = lastRecoveredIndexByTurn[turnId], recoveredAt > envelopeIndex { continue }
-      if context.resumableReason != nil, turnId != liveResumableTurnId { continue }
+      if context.resumableReason != nil, turnId != liveResumableTurnId,
+         resumeProgressByTurn[turnId] != "recovering", resumeProgressByTurn[turnId] != "failed" { continue }
     }
     guard var card = eventCard(
       for: envelope,

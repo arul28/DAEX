@@ -609,6 +609,7 @@ export async function runTurnRecoveryClick<T>(
       turnId: live.turnId,
       action: live.action,
       ok: errorMessage == null,
+      ...(errorMessage ? { error: errorMessage } : {}),
       clickToShownMs: live.shownAtMs == null ? null : Math.round(live.shownAtMs - live.clickedAtMs),
       clickToHostAnsweredMs: Math.round(settledAtMs - live.clickedAtMs),
     });

@@ -1959,9 +1959,11 @@ struct WorkTurnHealthCardView: View {
     card.recoveryContext?.providerNeutral == true ? card.recoveryContext?.provider : "codex"
   }
 
-  /// The host's actions, in the card's order.
+  /// The host's actions, in the card's order, plus the one under way (the
+  /// host withdraws a Resume offer the moment the resume takes the chat).
   private var actions: [String] {
-    let offered = Set(card.recoveryOptions)
+    var offered = Set(card.recoveryOptions)
+    if let busyAction { offered.insert(busyAction) }
     return ["resume_turn", "restart_resume_thread", "wait", "steer", "interrupt_retry_same_thread"].filter(offered.contains)
   }
 
