@@ -2489,6 +2489,14 @@ describe("createAgentChatService", () => {
         { turnId: stoppedTurnId, reason: "stopped", offered: true },
         { turnId: stoppedTurnId, reason: "stopped", offered: false },
       ]);
+      // Clients keep the card busy only because "recovering" lands before the
+      // withdrawal; a withdrawal first would take the card away mid-click.
+      const recoveringAt = events.findIndex((envelope) => envelope.event.type === "turn_recovery"
+        && envelope.event.action === "resume_turn" && envelope.event.state === "recovering");
+      const withdrawnAt = events.findIndex((envelope) => envelope.event.type === "turn_resumable"
+        && envelope.event.supportedActions.length === 0);
+      expect(recoveringAt).toBeGreaterThanOrEqual(0);
+      expect(recoveringAt).toBeLessThan(withdrawnAt);
       // The interrupted turn's transcript stays as it was: nothing is re-sent as the user.
       expect(userMessages()).toBe(userMessagesBeforeResume);
       await vi.waitFor(() => expect(statuses("interrupted")).toHaveLength(2));

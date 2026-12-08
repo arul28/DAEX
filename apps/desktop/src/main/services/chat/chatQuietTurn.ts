@@ -392,27 +392,47 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
   ): void => {
     const at = nowIso();
     const action = args.action ?? "restart_resume";
-    deps.emitChatEvent(managed, {
-      type: "turn_recovery",
-      provider: managed.session.provider,
-      turnId: args.turnId,
-      action,
-      state: args.state,
-      message: args.message,
-      automatic: args.automatic,
-      at,
-      recoveryCount: 1,
-    });
-    if (managed.session.provider !== "codex" || action !== "restart_resume") return;
-    deps.emitChatEvent(managed, {
-      type: "codex_turn_recovery",
-      turnId: args.turnId,
-      action: "restart_resume_thread",
-      state: args.state,
-      message: args.message,
-      automatic: args.automatic,
-      at,
-    });
+    const emitTo = (target: TManaged): void => {
+      deps.emitChatEvent(target, {
+        type: "turn_recovery",
+        provider: managed.session.provider,
+        turnId: args.turnId,
+        action,
+        state: args.state,
+        message: args.message,
+        automatic: args.automatic,
+        at,
+        recoveryCount: 1,
+      });
+      if (managed.session.provider !== "codex" || action !== "restart_resume") return;
+      deps.emitChatEvent(target, {
+        type: "codex_turn_recovery",
+        turnId: args.turnId,
+        action: "restart_resume_thread",
+        state: args.state,
+        message: args.message,
+        automatic: args.automatic,
+        at,
+      });
+    };
+    emitTo(managed);
+    // A quiet card is mirrored into the orchestration parent (`postCard`), so
+    // its progress is too: the parent's copy shows "Restarting…" and becomes
+    // its receipt like the child's. A Resume card lives only in the child.
+    const parentSessionId = managed.session.orchestrationParentSessionId;
+    if (action === "resume_turn" || !parentSessionId || parentSessionId === managed.session.id) return;
+    try {
+      const parent = deps.resolveParent(parentSessionId);
+      if (!parent) return;
+      emitTo(parent);
+      deps.persistChatState(parent);
+    } catch (error) {
+      logger.warn("agent_chat.turn_recovery_parent_notice_failed", {
+        sessionId: managed.session.id,
+        parentSessionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   };
 
   /**
