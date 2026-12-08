@@ -86,7 +86,7 @@ HRESULT nativePromptPolicy(IOleObject* control, bool allow) {
   if (SUCCEEDED(hr)) hr = provider->GetClassInfo(classInfo.GetAddressOf());
   if (SUCCEEDED(hr)) hr = classInfo->GetContainingTypeLib(library.GetAddressOf(), &index);
   if (SUCCEEDED(hr)) hr = library->GetTypeInfoOfGuid(iid, info.GetAddressOf());
-  LPOLESTR name = const_cast<LPOLESTR>(L"AllowPromptingForCredentials"); DISPID id;
+  LPOLESTR name = const_cast<LPOLESTR>(L"AllowPromptingForCredentials"); DISPID id = DISPID_UNKNOWN;
   if (SUCCEEDED(hr)) hr = info->GetIDsOfNames(&name, 1, &id);
   if (SUCCEEDED(hr)) {
     VARIANT value; VariantInit(&value); value.vt = VT_BOOL; value.boolVal = allow ? VARIANT_TRUE : VARIANT_FALSE;
