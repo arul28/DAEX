@@ -65,6 +65,12 @@ describe("createAgentChatService", () => {
       expect(service.listPendingInputs({ sessionId: session.id }).requests.map((request) => request.itemId)).toEqual([itemId]);
       expect(events.filter((entry) => entry.event.type === "pending_input_resolved")).toEqual([]);
 
+      // OpenCode announces the reply before its own call returns: that event
+      // must not cancel the card the reply is about to close as answered.
+      client.session.form.reply.mockImplementationOnce(async () => {
+        publish({ type: "form.replied", data: { id: "form-1", sessionID: openCodeSessionId } });
+        return {};
+      });
       await service.respondToInput({ sessionId: session.id, itemId, decision: "accept", answers: { scope: "ui" } });
       expect(client.session.form.reply).toHaveBeenCalledTimes(2);
       expect(client.session.form.reply).toHaveBeenLastCalledWith(expect.objectContaining({ formID: "form-1", answer: { scope: "ui" } }));

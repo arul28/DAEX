@@ -47298,6 +47298,12 @@ export function createAgentChatService(args: {
           });
         }
       } catch (error) {
+        // Answered elsewhere while ours was on its way (`onOpenCodeFormSettled`
+        // left the card to this path): that answer stands; the card closes.
+        if (!runtime.pendingForms.has(form.id)) {
+          cancelOpenCodeFormCards(managed, form.id);
+          return;
+        }
         logger.warn("agent_chat.opencode_question_reply_failed", {
           sessionId: managed.session.id,
           formId: form.id,
@@ -47347,19 +47353,26 @@ export function createAgentChatService(args: {
     });
   };
 
+  /** Closes the card (or cards) showing one OpenCode form, as cancelled. */
+  const cancelOpenCodeFormCards = (managed: ManagedChatSession, formId: string): void => {
+    for (const [itemId, pending] of [...managed.localPendingInputs]) {
+      if (asRecord(pending.request.providerMetadata)?.formId !== formId) continue;
+      cancelLocalPendingInput(managed, itemId);
+    }
+  };
+
   const onOpenCodeFormSettled = (
     managed: ManagedChatSession,
     runtime: OpenCodeRuntime,
     formId: string,
     sessionId: string,
   ): void => {
-    if (runtime.pendingForms.delete(formId)) {
-      // Answered or cancelled elsewhere (the OpenCode app on the same server):
-      // only this form's card is stale now.
-      for (const [itemId, pending] of [...managed.localPendingInputs]) {
-        if (asRecord(pending.request.providerMetadata)?.formId !== formId) continue;
-        cancelLocalPendingInput(managed, itemId);
-      }
+    // Answered or cancelled elsewhere (the OpenCode app on the same server):
+    // only this form's card is stale now. While DAEX's own reply is on its
+    // way (often this very event), that reply's path closes the card with
+    // the person's answer.
+    if (runtime.pendingForms.delete(formId) && !runtime.answeringForms.has(formId)) {
+      cancelOpenCodeFormCards(managed, formId);
     }
     if (sessionId !== runtime.handle.sessionId) emitOpenCodeChildBlocked(managed, runtime, sessionId, null);
   };
