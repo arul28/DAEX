@@ -5537,9 +5537,6 @@ export function createUsageTrackingService({
     listInstances: (provider) => providerInstanceStore.list(provider),
     getProviderSettings: (provider) => providerInstanceStore.getProviderSettings(provider),
     requestQuotaRefresh: () => forceRefresh({ allowInteractiveAuth: false }),
-    recordUsage: (entry) => {
-      logger.info("usage.window_autostart_tokens", entry);
-    },
   });
 
   /**
@@ -5926,7 +5923,7 @@ export function createUsageTrackingService({
         return row ? { title: row.title ?? null, laneId: row.lane_id ?? null } : null;
       },
     });
-    if (!summary.available) return summary;
+    if (!summary.available || args.accountId?.trim()) return summary;
     try {
       const machines = turnUsageMachineShares(turnUsageSummarySinceMs(args, nowMs), args.provider ?? null, nowMs);
       return machines.length > 0 ? { ...summary, machines } : summary;

@@ -30,9 +30,10 @@ import {
   claudeBackgroundUtilityFlags,
   codexStandardSpeedFlags,
 } from "../../../shared/backgroundUtilityModel";
-import { usageAccountId } from "./usageAccountId";
+import { readAccountLongWindowQuota, usageAccountId } from "./usageAccountId";
 import { codexDisableConfiguredMcpArgs } from "../mcp/codexMcpOff";
-import { WEEKLY_QUOTA_AUTO_RESUME_FLOOR_PERCENT } from "../../../shared/chatAutoResume";
+import { WEEKLY_QUOTA_STOP_PERCENT_USED } from "../../../shared/chatAutoResume";
+import { extractClaudeCliUsage, extractCodexExecUsage, type CliTokenUsage } from "../ai/cliUsage";
 
 const AUTOSTART_DELAY_MS = 5_000;
 const AUTOSTART_TIMEOUT_MS = 60_000;
@@ -49,57 +50,11 @@ const RESET_DRIFT_SLACK_MS = 2 * 60_000;
  * poll into another CLI launch.
  */
 const EARLY_START_COOLDOWN_MS = 15 * 60_000;
-/**
- * No new five-hour window for an account whose weekly (or monthly) window has
- * this much or less left: opening one would only invite more spend from a
- * week that is almost gone. Same floor as unattended auto-resume.
- */
-const AUTOSTART_LONG_WINDOW_FLOOR_PERCENT = WEEKLY_QUOTA_AUTO_RESUME_FLOOR_PERCENT;
 /** Enough of stdout to hold the CLI's final usage line; the reply is one word. */
 const MAX_CAPTURED_STDOUT_CHARS = 256_000;
 
-/** Tokens one window-opening request spent, as the CLI reported them. */
-export type WindowAutoStartUsage = {
-  inputTokens: number | null;
-  outputTokens: number | null;
-  cacheReadTokens: number | null;
-};
-
-const LONG_WINDOW_TYPES = new Set(["weekly", "monthly", "weekly_oauth_apps", "weekly_cowork"]);
-
-function tokenCount(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null;
-}
-
-/**
- * Token usage from a window-opening request's stdout: Codex `exec --json`
- * prints JSONL whose `turn.completed` event carries `usage`
- * (`input_tokens`, `cached_input_tokens`, `output_tokens`); Claude
- * `-p --output-format json` prints one result object with `usage`
- * (`input_tokens`, `cache_read_input_tokens`, `output_tokens`).
- */
-export function parseWindowAutoStartUsage(stdout: string): WindowAutoStartUsage | null {
-  let found: WindowAutoStartUsage | null = null;
-  for (const line of stdout.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) continue;
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-    const usage = parsed.usage && typeof parsed.usage === "object" ? parsed.usage as Record<string, unknown> : null;
-    if (!usage) continue;
-    if (parsed.type !== "turn.completed" && parsed.type !== "result") continue;
-    found = {
-      inputTokens: tokenCount(usage.input_tokens),
-      outputTokens: tokenCount(usage.output_tokens),
-      cacheReadTokens: tokenCount(usage.cached_input_tokens) ?? tokenCount(usage.cache_read_input_tokens),
-    };
-  }
-  return found;
-}
+/** Tokens one window-opening request spent, logged on `usage.window_autostart`. */
+export type WindowAutoStartUsage = CliTokenUsage;
 
 export type AutoStartTimerState = {
   provider: ProviderInstanceProvider;
@@ -117,17 +72,6 @@ export type WindowAutoStartDependencies = {
   resolveClaudeExecutable?: typeof resolveClaudeCodeExecutable;
   resolveCodexExecutable?: typeof resolveCodexExecutable;
   requestQuotaRefresh?: () => Promise<unknown> | unknown;
-  /**
-   * The tokens each window-opening request spent, so the background ping is
-   * accounted like any other call instead of vanishing from usage.
-   */
-  recordUsage?: (entry: {
-    provider: AutoStartProvider;
-    instanceId: string;
-    model: string;
-    ok: boolean;
-    durationMs: number;
-  } & WindowAutoStartUsage) => void;
 };
 
 type AutoStartTimer = AutoStartTimerState & {
@@ -167,26 +111,6 @@ function accountWindows(
     (window) => window.provider === provider
       && (window.accountId === accountId || (account?.id && window.accountId === account.id)),
   );
-}
-
-/**
- * Percent left in the account's tightest weekly/monthly window, or null when
- * the snapshot holds none (a plan without one, or no reading yet).
- */
-function longWindowRemainingPercent(
-  snapshot: UsageSnapshot,
-  provider: AutoStartProvider,
-  instanceId: string,
-  nowMs: number,
-): number | null {
-  let maxUsed: number | null = null;
-  for (const window of accountWindows(snapshot, provider, instanceId)) {
-    if (!LONG_WINDOW_TYPES.has(window.windowType) || window.unlimited || !Number.isFinite(window.percentUsed)) continue;
-    const resetMs = Date.parse(window.resetsAt);
-    if (Number.isFinite(resetMs) && resetMs <= nowMs) continue;
-    maxUsed = maxUsed == null ? window.percentUsed : Math.max(maxUsed, window.percentUsed);
-  }
-  return maxUsed == null ? null : Math.max(0, 100 - maxUsed);
 }
 
 /** The account's window that auto-start watches (`AUTOSTART_WINDOW_TYPE`). */
@@ -239,13 +163,12 @@ export function createWindowAutoStartScheduler({
   resolveClaudeExecutable = resolveClaudeCodeExecutable,
   resolveCodexExecutable: resolveCodexExecutableFn = resolveCodexExecutable,
   requestQuotaRefresh,
-  recordUsage,
 }: WindowAutoStartDependencies) {
   const openers: Record<AutoStartProvider, WindowOpener> = {
     claude: {
       model: BACKGROUND_UTILITY_CLAUDE_CLI_MODEL,
       resolveExecutable: (env) => resolveClaudeExecutable({ env }),
-      // JSON so the result's `usage` can be recorded (`parseWindowAutoStartUsage`).
+      // JSON so the result's `usage` can be logged on `usage.window_autostart`.
       args: (model) => ["-p", "Reply with OK.", "--model", model, "--effort", BACKGROUND_UTILITY_CLAUDE_REASONING_EFFORT,
         "--output-format", "json", ...claudeBackgroundUtilityFlags(), "--no-session-persistence"],
     },
@@ -360,7 +283,8 @@ export function createWindowAutoStartScheduler({
       };
       const child = spawnProcess(invocation.command, invocation.args, options);
       const { ok, stdout } = await waitForChild(child);
-      return { ok, usage: parseWindowAutoStartUsage(stdout) };
+      const usage = state.provider === "codex" ? extractCodexExecUsage(stdout) : extractClaudeCliUsage(stdout);
+      return { ok, usage };
     } catch {
       return { ok: false, usage: null };
     }
@@ -397,15 +321,19 @@ export function createWindowAutoStartScheduler({
     }
     // A week that is almost spent gets no new five-hour window: the request
     // itself costs tokens, and the open window only invites more spend.
-    const longWindowLeft = latestSnapshot
-      ? longWindowRemainingPercent(latestSnapshot, state.provider, state.instanceId, now)
+    const longWindow = latestSnapshot
+      ? readAccountLongWindowQuota(
+          latestSnapshot,
+          { provider: state.provider, instanceId: state.instanceId },
+          { nowMs: now },
+        )
       : null;
-    if (longWindowLeft != null && longWindowLeft <= AUTOSTART_LONG_WINDOW_FLOOR_PERCENT) {
+    if (longWindow && longWindow.usedPercent >= WEEKLY_QUOTA_STOP_PERCENT_USED) {
       logger.info("usage.window_autostart_skipped", {
         provider: state.provider,
         instanceId: state.instanceId,
         reason: "long_window_quota_low",
-        remainingPercent: Math.round(longWindowLeft),
+        remainingPercent: Math.max(0, Math.round(100 - longWindow.usedPercent)),
         early: state.early,
       });
       return;
@@ -429,22 +357,6 @@ export function createWindowAutoStartScheduler({
       durationMs,
       ...tokens,
     });
-    try {
-      recordUsage?.({
-        provider: state.provider,
-        instanceId: state.instanceId,
-        model: opener.model,
-        ok,
-        durationMs,
-        ...tokens,
-      });
-    } catch (error) {
-      logger.warn("usage.window_autostart_record_failed", {
-        provider: state.provider,
-        instanceId: state.instanceId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
     try {
       await requestQuotaRefresh?.();
     } catch (error) {

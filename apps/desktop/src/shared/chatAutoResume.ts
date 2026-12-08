@@ -261,23 +261,24 @@ type WeeklyQuotaWindowLike = {
   unlimited?: boolean;
 };
 
-const LONG_USAGE_WINDOW_TYPES = new Set(["weekly", "monthly", "weekly_oauth_apps", "weekly_cowork"]);
+export const LONG_USAGE_WINDOW_TYPES: ReadonlySet<string> = new Set([
+  "weekly",
+  "monthly",
+  "weekly_oauth_apps",
+  "weekly_cowork",
+]);
+
+/** Single weekly/monthly usage ceiling (%) where unattended work pauses across DAEX. */
+export const WEEKLY_QUOTA_STOP_PERCENT_USED = 100 - WEEKLY_QUOTA_AUTO_RESUME_FLOOR_PERCENT;
 
 function longWindowLabel(windowType: string): string {
   return windowType === "monthly" ? "monthly" : "weekly";
 }
 
 /**
- * The weekly-quota brake for unattended work, any provider. Reads the tightest
- * weekly/monthly window of the account (`accountKey.accountId`; a window with
- * no account id is the provider's only account) and blocks at or below
- * `floorPercent` left. A window whose reset already passed is stale and
- * ignored. No reading is no answer (`null`), never a block.
- */
-/**
  * Tightest active weekly or monthly quota window for a provider/account, as
- * `{ usedPercent, resetsAt }`, or null when no active bounded long window is
- * known. Shared by auto-resume, scheduled-work, and automation quota brakes.
+ * `{ usedPercent, resetsAt, windowType }`, or null when no active bounded long
+ * window is known. Skips windows whose reset time has already passed.
  */
 export function readProviderLongWindowQuota(
   snapshot: { windows: ReadonlyArray<WeeklyQuotaWindowLike> } | null | undefined,
@@ -303,6 +304,13 @@ export function readProviderLongWindowQuota(
   };
 }
 
+/**
+ * The weekly-quota brake for unattended work, any provider. Reads the tightest
+ * weekly/monthly window of the account (`accountKey.accountId`; a window with
+ * no account id is the provider's only account) and blocks at or below
+ * `floorPercent` left. A window whose reset already passed is stale and
+ * ignored. No reading is no answer (`null`), never a block.
+ */
 export function evaluateWeeklyQuotaAutoResumeGuard(
   snapshot: { windows: ReadonlyArray<WeeklyQuotaWindowLike> } | null | undefined,
   accountKey: { provider: string; accountId?: string | null },

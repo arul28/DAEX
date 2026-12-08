@@ -37,14 +37,10 @@ function createHarness(
       if (row) row.status = "cancelled";
       return row ?? null;
     },
-    ...(options.ledger
-      ? {
-        unattendedAutoResumes: (sessionId: string) => options.ledger!.get(sessionId) ?? 0,
-        setUnattendedAutoResumes: (sessionId: string, count: number) => {
-          options.ledger!.set(sessionId, count);
-        },
-      }
-      : {}),
+    unattendedAutoResumes: (sessionId: string) => options.ledger?.get(sessionId) ?? null,
+    setUnattendedAutoResumes: (sessionId: string, count: number) => {
+      options.ledger?.set(sessionId, count);
+    },
   };
   const resumeStates: Array<AgentChatUsageLimitResume | null> = [];
   // The service stores whatever it is told and hands it back on read; the

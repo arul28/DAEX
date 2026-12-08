@@ -1,12 +1,14 @@
+import { WEEKLY_QUOTA_STOP_PERCENT_USED } from "../../../shared/chatAutoResume";
 import type { AgentChatSessionSummary } from "../../../shared/types/chat";
-import type { UsageSnapshot, UsageWindow } from "../../../shared/types/usage";
+import type { UsageSnapshot } from "../../../shared/types/usage";
 import type { Logger } from "../logging/logger";
 import { getErrorMessage } from "../shared/utils";
-import { findUsageAccount } from "../usage/usageAccountId";
+import { readAccountLongWindowQuota } from "../usage/usageAccountId";
+import type { KvDb as BotKvDb } from "./ctoStallJudge";
 
 /**
  * The CTO's spawn guard: the circuit breaker in front of `spawnChat` and
- * `createLane`, and the CTO's activity log.
+ * `createLane`.
  *
  * A CTO that runs unattended (child reports, stall nudges, schedules) can
  * otherwise start chat after chat, each in its own worktree, until the week's
@@ -29,8 +31,8 @@ import { findUsageAccount } from "../usage/usageAccountId";
  * "Unattended" means the turn does not answer a message the person typed and
  * the person's last message is older than `CTO_UNATTENDED_AFTER_MS`.
  *
- * State lives in the kv store (`cto:spawn-guard:v1`, `cto:activity-log:v1`,
- * each with the scout's `kvSuffix`), so a brain restart does not reset it.
+ * State lives in the scout's already-suffixed kv store (`cto:spawn-guard:v1`),
+ * so a brain restart does not reset it.
  */
 
 export const MAX_CONCURRENT_CTO_SPAWNS = 6;
@@ -39,8 +41,7 @@ export const MAX_AUTONOMOUS_SPAWNS_SINCE_HUMAN = 6;
 export const MAX_AUTONOMOUS_SPAWNS_24H = 15;
 export const CTO_DUPLICATE_SPAWN_WINDOW_MS = 6 * 60 * 60_000;
 export const CTO_UNATTENDED_AFTER_MS = 10 * 60_000;
-export const CTO_QUOTA_LOW_PERCENT_USED = 85;
-export const CTO_ACTIVITY_LOG_CAP = 200;
+export const CTO_QUOTA_LOW_PERCENT_USED = WEEKLY_QUOTA_STOP_PERCENT_USED;
 /** A child chat that has not moved in this long no longer counts as live work. */
 export const CTO_ACTIVE_CHILD_WINDOW_MS = 24 * 60 * 60_000;
 /** A spawn on another machine can't be read here: it counts as live this long. */
@@ -49,13 +50,6 @@ const DAY_MS = 24 * 60 * 60_000;
 const SPAWN_RECORDS_CAP = 100;
 
 const SPAWN_STATE_KEY = "cto:spawn-guard:v1";
-const ACTIVITY_LOG_KEY = "cto:activity-log:v1";
-
-export type CtoKvDb = { getJson: (key: string) => unknown; setJson: (key: string, value: unknown) => void };
-
-const kvKey = (key: string, kvSuffix: string | null | undefined): string => `${key}${kvSuffix ?? ""}`;
-
-// ── Activity log ─────────────────────────────────────────────────────────────
 
 export type CtoSpawnGuardReason =
   | "concurrent_limit"
@@ -64,71 +58,6 @@ export type CtoSpawnGuardReason =
   | "autonomous_burst_limit"
   | "autonomous_daily_limit"
   | "quota_low";
-
-export type CtoActivityKind =
-  | "spawn_allowed"
-  | "spawn_blocked"
-  | "stall_nudge"
-  | "stall_nudges_paused";
-
-/** One line of "why was the CTO active, and what did it start or run into". */
-export type CtoActivityEntry = {
-  at: string;
-  atMs: number;
-  ctoSessionId: string;
-  kind: CtoActivityKind;
-  tool?: "spawnChat" | "createLane";
-  reason?: CtoSpawnGuardReason;
-  /** One sentence: what happened. */
-  detail?: string;
-  title?: string | null;
-  modelId?: string | null;
-  laneId?: string | null;
-  sessionId?: string | null;
-  /** The spawn ran with nobody watching. */
-  unattended?: boolean;
-  /** Stall nudges: the children named and what each is stuck on. */
-  children?: Array<{ sessionId: string; kind: string }>;
-};
-
-function readLog(db: CtoKvDb, kvSuffix: string | null | undefined): CtoActivityEntry[] {
-  const raw = db.getJson(kvKey(ACTIVITY_LOG_KEY, kvSuffix));
-  if (!Array.isArray(raw)) return [];
-  return raw.filter((item): item is CtoActivityEntry =>
-    Boolean(item) && typeof item === "object"
-    && typeof (item as CtoActivityEntry).ctoSessionId === "string"
-    && typeof (item as CtoActivityEntry).atMs === "number"
-    && typeof (item as CtoActivityEntry).kind === "string");
-}
-
-/** Adds one entry to the CTO's activity log, keeping the newest `CTO_ACTIVITY_LOG_CAP`. Never throws. */
-export function appendCtoActivity(
-  db: CtoKvDb | null | undefined,
-  kvSuffix: string | null | undefined,
-  entry: Omit<CtoActivityEntry, "at"> & { at?: string },
-  logger?: Pick<Logger, "warn"> | null,
-): void {
-  if (!db) return;
-  try {
-    const log = readLog(db, kvSuffix);
-    log.push({ ...entry, at: entry.at ?? new Date(entry.atMs).toISOString() });
-    db.setJson(kvKey(ACTIVITY_LOG_KEY, kvSuffix), log.slice(-CTO_ACTIVITY_LOG_CAP));
-  } catch (error) {
-    logger?.warn("cto.activity_log.save_failed", { error: getErrorMessage(error) });
-  }
-}
-
-/** The CTO's activity log, oldest first; one CTO's when `ctoSessionId` is given. */
-export function getCtoActivityLog(
-  db: CtoKvDb | null | undefined,
-  kvSuffix: string | null | undefined,
-  options: { ctoSessionId?: string | null; limit?: number } = {},
-): CtoActivityEntry[] {
-  if (!db) return [];
-  const cto = options.ctoSessionId?.trim();
-  const log = readLog(db, kvSuffix).filter((entry) => !cto || entry.ctoSessionId === cto);
-  return options.limit && options.limit > 0 ? log.slice(-options.limit) : log;
-}
 
 // ── Spawn state ──────────────────────────────────────────────────────────────
 
@@ -143,10 +72,21 @@ type SpawnRecord = {
   remote: boolean;
 };
 
-type CtoSpawnState = { lastHumanAtMs: number | null; spawns: SpawnRecord[] };
+type CtoSpawnState = {
+  lastHumanAtMs: number | null;
+  spawns: SpawnRecord[];
+  /**
+   * Local lane IDs this CTO created with `createLane`, kept separately from
+   * the 24-hour `spawns` history so unarchived lanes remain counted after 24h
+   * until they are archived or deleted.
+   */
+  ownedLaneIds?: string[];
+};
 
-function readAllState(db: CtoKvDb, kvSuffix: string | null | undefined): Record<string, CtoSpawnState> {
-  const raw = db.getJson(kvKey(SPAWN_STATE_KEY, kvSuffix));
+const OWNED_LANES_CAP = 200;
+
+function readAllState(db: BotKvDb): Record<string, CtoSpawnState> {
+  const raw = db.getJson(SPAWN_STATE_KEY);
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const out: Record<string, CtoSpawnState> = {};
   for (const [cto, value] of Object.entries(raw as Record<string, unknown>)) {
@@ -157,22 +97,26 @@ function readAllState(db: CtoKvDb, kvSuffix: string | null | undefined): Record<
       spawns: Array.isArray(state.spawns)
         ? state.spawns.filter((spawn): spawn is SpawnRecord => Boolean(spawn) && typeof spawn.atMs === "number")
         : [],
+      ownedLaneIds: Array.isArray(state.ownedLaneIds)
+        ? state.ownedLaneIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+        : [],
     };
   }
   return out;
 }
 
-function readState(db: CtoKvDb, kvSuffix: string | null | undefined, ctoSessionId: string): CtoSpawnState {
-  return readAllState(db, kvSuffix)[ctoSessionId] ?? { lastHumanAtMs: null, spawns: [] };
+function readState(db: BotKvDb, ctoSessionId: string): CtoSpawnState {
+  return readAllState(db)[ctoSessionId] ?? { lastHumanAtMs: null, spawns: [], ownedLaneIds: [] };
 }
 
-function writeState(db: CtoKvDb, kvSuffix: string | null | undefined, ctoSessionId: string, state: CtoSpawnState, nowMs: number): void {
-  const all = readAllState(db, kvSuffix);
+function writeState(db: BotKvDb, ctoSessionId: string, state: CtoSpawnState, nowMs: number): void {
+  const all = readAllState(db);
   all[ctoSessionId] = {
     lastHumanAtMs: state.lastHumanAtMs,
     spawns: state.spawns.filter((spawn) => nowMs - spawn.atMs <= DAY_MS).slice(-SPAWN_RECORDS_CAP),
+    ownedLaneIds: [...new Set(state.ownedLaneIds ?? [])].slice(-OWNED_LANES_CAP),
   };
-  db.setJson(kvKey(SPAWN_STATE_KEY, kvSuffix), all);
+  db.setJson(SPAWN_STATE_KEY, all);
 }
 
 /**
@@ -181,8 +125,7 @@ function writeState(db: CtoKvDb, kvSuffix: string | null | undefined, ctoSession
  * stall nudge, a child's report, a follow or a scheduled wake. Never throws.
  */
 export function noteHumanMessageToCto(
-  db: CtoKvDb | null | undefined,
-  kvSuffix: string | null | undefined,
+  db: BotKvDb | null | undefined,
   sessionId: string,
   atMs: number,
   logger?: Pick<Logger, "warn"> | null,
@@ -190,9 +133,9 @@ export function noteHumanMessageToCto(
   const cto = sessionId.trim();
   if (!db || !cto || !Number.isFinite(atMs)) return;
   try {
-    const state = readState(db, kvSuffix, cto);
+    const state = readState(db, cto);
     if (state.lastHumanAtMs !== null && state.lastHumanAtMs >= atMs) return;
-    writeState(db, kvSuffix, cto, { ...state, lastHumanAtMs: atMs }, atMs);
+    writeState(db, cto, { ...state, lastHumanAtMs: atMs }, atMs);
   } catch (error) {
     logger?.warn("cto.spawn_guard.save_failed", { error: getErrorMessage(error) });
   }
@@ -208,10 +151,25 @@ export type CtoSpawnRequest = {
   provider?: string | null;
   /** The account the person or the CTO named, if any. */
   instanceId?: string | null;
+  /** The provider's default account on this machine when smart balance is off or `instanceId` is stale. */
+  defaultInstanceId?: string | null;
+  /** Resolved local destination lane (`spawnChat`), so a worker taking over an already-counted bare lane is neither double-counted nor rejected as a twin. */
+  targetLaneId?: string | null;
   /** A read-only helper on the CTO's own lane: no new worktree. */
   readOnlyHelper: boolean;
   /** Runs on another machine or DAEX Cloud. */
   remote: boolean;
+};
+
+type PendingCtoSpawn = {
+  id: number;
+  atMs: number;
+  tool: "spawnChat" | "createLane";
+  title: string | null;
+  targetLaneId: string | null;
+  readOnlyHelper: boolean;
+  remote: boolean;
+  unattended: boolean;
 };
 
 /** A CTO child as the guard counts it. */
@@ -273,53 +231,6 @@ export function ctoLiveChildren(args: {
   return out;
 }
 
-const USAGE_PROVIDERS = new Set(["claude", "codex", "cursor", "copilot", "grok", "opencode", "kimi", "muse", "antigravity"]);
-
-/**
- * The fullest long window (weekly, else monthly) of the account the chat would
- * run on: the named account, else smart balance's next pick, else the
- * provider's emptiest account (the best case). Null when nothing is known.
- */
-export function ctoSpawnQuotaWindow(
-  usage: UsageSnapshot | null | undefined,
-  provider: string | null | undefined,
-  instanceId: string | null | undefined,
-): UsageWindow | null {
-  if (!usage?.windows?.length || !provider || !USAGE_PROVIDERS.has(provider)) return null;
-  const long = usage.windows.filter((window) =>
-    window.provider === provider
-    && (window.windowType === "weekly" || window.windowType === "monthly")
-    && !window.unlimited
-    && Number.isFinite(window.percentUsed));
-  if (!long.length) return null;
-  const pickedInstance = instanceId?.trim()
-    || usage.balanceNext?.find((next) => next.provider === provider)?.instanceId
-    || null;
-  const fullest = (windows: UsageWindow[]): UsageWindow | null =>
-    windows.reduce<UsageWindow | null>((best, window) => (!best || window.percentUsed > best.percentUsed ? window : best), null);
-  if (pickedInstance) {
-    const accountId = findUsageAccount(usage.accounts, provider, pickedInstance)?.id ?? `${provider}:${pickedInstance}`;
-    const mine = long.filter((window) => window.accountId === accountId);
-    if (mine.length) return fullest(mine);
-    // Hosts that predate account attribution: the one account there is.
-    const unattributed = long.filter((window) => !window.accountId);
-    if (unattributed.length) return fullest(unattributed);
-    return null;
-  }
-  // No account named: the account with the most room still left.
-  const byAccount = new Map<string, UsageWindow[]>();
-  for (const window of long) {
-    const key = window.accountId ?? "";
-    byAccount.set(key, [...(byAccount.get(key) ?? []), window]);
-  }
-  let best: UsageWindow | null = null;
-  for (const windows of byAccount.values()) {
-    const worst = fullest(windows);
-    if (worst && (!best || worst.percentUsed < best.percentUsed)) best = worst;
-  }
-  return best;
-}
-
 const DO_NOT_WORK_AROUND =
   "Do not retry, and do not work around it with createLane, spawnChat on another machine, a terminal, or `daex new chat`. "
   + "Stop here and tell the person what is waiting for their go-ahead (setNeed or your reply).";
@@ -330,8 +241,10 @@ export function evaluateCtoSpawn(args: {
   facts: CtoSpawnFacts;
   state: CtoSpawnState;
   nowMs: number;
+  pending?: readonly PendingCtoSpawn[];
 }): CtoSpawnDecision {
   const { request, facts, state, nowMs } = args;
+  const pending = args.pending ?? [];
   const lastHuman = state.lastHumanAtMs;
   const unattended = facts.personAskedThisTurn !== true
     && (lastHuman === null || nowMs - lastHuman > CTO_UNATTENDED_AFTER_MS);
@@ -346,15 +259,41 @@ export function evaluateCtoSpawn(args: {
   const liveIds = new Set(facts.liveChildren.map((child) => child.sessionId));
   const liveChildLanes = new Set(facts.liveChildren.map((child) => child.laneId).filter(Boolean));
   const liveLaneIds = facts.liveLanes ? new Set(facts.liveLanes.map((lane) => lane.id)) : null;
-  // Lanes the CTO made with createLane and has put no live chat in yet, and
-  // spawns on other machines (unreadable here, so live for a while).
-  const bareLanes = state.spawns.filter((spawn) =>
-    spawn.tool === "createLane" && !spawn.remote && spawn.laneId
-    && (liveLaneIds ? liveLaneIds.has(spawn.laneId) : nowMs - spawn.atMs <= REMOTE_SPAWN_LIVE_MS)
-    && !liveChildLanes.has(spawn.laneId)).length;
+  // Lanes the CTO made with createLane and has put no live chat in yet
+  // (including lanes older than 24h via `ownedLaneIds`), plus spawns on other
+  // machines and in-flight reserved spawns.
+  const bareLaneIds = new Set<string>();
+  for (const laneId of state.ownedLaneIds ?? []) {
+    if (!laneId || liveChildLanes.has(laneId)) continue;
+    if (!liveLaneIds || liveLaneIds.has(laneId)) bareLaneIds.add(laneId);
+  }
+  for (const spawn of state.spawns) {
+    if (spawn.tool !== "createLane" || spawn.remote || !spawn.laneId) continue;
+    if (liveChildLanes.has(spawn.laneId)) continue;
+    if (liveLaneIds ? liveLaneIds.has(spawn.laneId) : nowMs - spawn.atMs <= REMOTE_SPAWN_LIVE_MS) {
+      bareLaneIds.add(spawn.laneId);
+    }
+  }
+  const targetLaneId = request.tool === "spawnChat" && !request.remote ? request.targetLaneId?.trim() || null : null;
+  const pendingHelpers = pending.filter((item) => item.readOnlyHelper).length;
+  // A pending spawnChat targeting a bare lane replaces that lane's slot instead of adding a new one.
+  const pendingTakeoverLanes = new Set<string>();
+  let pendingWorkers = 0;
+  for (const item of pending) {
+    if (item.readOnlyHelper) continue;
+    if (item.tool === "spawnChat" && !item.remote && item.targetLaneId && bareLaneIds.has(item.targetLaneId) && !pendingTakeoverLanes.has(item.targetLaneId)) {
+      pendingTakeoverLanes.add(item.targetLaneId);
+      continue;
+    }
+    pendingWorkers += 1;
+  }
+  const requestTakesOverBareLane = Boolean(
+    targetLaneId && bareLaneIds.has(targetLaneId) && !pendingTakeoverLanes.has(targetLaneId),
+  );
+  const bareLanes = Math.max(0, bareLaneIds.size - (requestTakesOverBareLane ? 1 : 0));
   const remoteLive = state.spawns.filter((spawn) => spawn.remote && nowMs - spawn.atMs <= REMOTE_SPAWN_LIVE_MS).length;
-  const helpers = facts.liveChildren.filter((child) => child.readOnlyHelper).length;
-  const workers = facts.liveChildren.length - helpers + bareLanes + remoteLive;
+  const helpers = facts.liveChildren.filter((child) => child.readOnlyHelper).length + pendingHelpers;
+  const workers = facts.liveChildren.length - (helpers - pendingHelpers) + bareLanes + remoteLive + pendingWorkers;
   if (request.readOnlyHelper) {
     if (helpers >= MAX_CONCURRENT_CTO_HELPERS) {
       return refuse("helper_limit", `${helpers} read-only helpers you started are still live (limit ${MAX_CONCURRENT_CTO_HELPERS}). Read their results, then settle the finished ones (settleSession) before starting another.`);
@@ -374,13 +313,17 @@ export function evaluateCtoSpawn(args: {
     const twinRemote = state.spawns.find((spawn) => spawn.remote && recent(spawn.atMs) && normalizeCtoSpawnTitle(spawn.title) === title);
     const twinSpawn = state.spawns.find((spawn) => !spawn.remote && recent(spawn.atMs)
       && normalizeCtoSpawnTitle(spawn.title) === title
+      // Putting a worker into the bare lane that `createLane` just made is not a duplicate.
+      && !(targetLaneId && spawn.tool === "createLane" && spawn.laneId === targetLaneId)
       && ((spawn.sessionId && liveIds.has(spawn.sessionId)) || (spawn.tool === "createLane" && spawn.laneId && liveLaneIds?.has(spawn.laneId))));
+    const twinPending = pending.find((item) => normalizeCtoSpawnTitle(item.title) === title);
     const twin = twinChat
       ? `chat ${twinChat.sessionId}`
       : twinLane ? `lane ${twinLane.id}`
         : twinSpawn ? (twinSpawn.sessionId ? `chat ${twinSpawn.sessionId}` : `lane ${twinSpawn.laneId}`)
           : twinRemote ? `${twinRemote.sessionId ? `chat ${twinRemote.sessionId}` : "a launch"} on another machine`
-            : null;
+            : twinPending ? `an in-flight ${twinPending.tool}`
+              : null;
     if (twin) {
       return refuse("duplicate", `You already started "${request.title?.trim()}" in the last ${CTO_DUPLICATE_SPAWN_WINDOW_MS / 3_600_000} hours (${twin}) and it is still live. Inspect it (getChatStatus, getChatTranscript) and steer it (sendChatMessage) instead of starting a copy.`);
     }
@@ -388,23 +331,38 @@ export function evaluateCtoSpawn(args: {
 
   if (unattended) {
     // 3. Since the person's last message.
-    const sinceHuman = state.spawns.filter((spawn) => lastHuman === null || spawn.atMs > lastHuman).length;
+    const sinceHuman = state.spawns.filter((spawn) => lastHuman === null || spawn.atMs > lastHuman).length
+      + pending.filter((item) => lastHuman === null || item.atMs > lastHuman).length;
     if (sinceHuman >= MAX_AUTONOMOUS_SPAWNS_SINCE_HUMAN) {
       return refuse("autonomous_burst_limit", `You started ${sinceHuman} chats or lanes since the person last wrote to you (limit ${MAX_AUTONOMOUS_SPAWNS_SINCE_HUMAN} without them).`);
     }
     // 4. The rolling day.
-    const today = state.spawns.filter((spawn) => spawn.unattended && nowMs - spawn.atMs <= DAY_MS).length;
+    const today = state.spawns.filter((spawn) => spawn.unattended && nowMs - spawn.atMs <= DAY_MS).length
+      + pending.filter((item) => item.unattended && nowMs - item.atMs <= DAY_MS).length;
     if (today >= MAX_AUTONOMOUS_SPAWNS_24H) {
       return refuse("autonomous_daily_limit", `You started ${today} chats or lanes on your own in the last 24 hours (limit ${MAX_AUTONOMOUS_SPAWNS_24H}).`);
     }
-    // 5. Quota headroom.
-    if (request.tool === "spawnChat") {
-      const window = ctoSpawnQuotaWindow(facts.usage, request.provider, request.instanceId);
-      if (window && window.percentUsed >= CTO_QUOTA_LOW_PERCENT_USED) {
-        const used = Math.round(window.percentUsed);
+    // 5. Quota headroom (canonical active long-window reader). Only evaluated
+    //    against this machine's usage snapshot for local spawns: a remote
+    //    machine or cloud launch uses its own account and enforces its own brake.
+    if (request.tool === "spawnChat" && !request.remote && request.provider) {
+      const window = readAccountLongWindowQuota(
+        facts.usage,
+        {
+          provider: request.provider,
+          instanceId: request.instanceId,
+          defaultInstanceId: request.defaultInstanceId,
+          useBalanceNext: true,
+          ...(request.defaultInstanceId ? {} : { pick: "emptiest" }),
+        },
+        { nowMs },
+      );
+      if (window && window.usedPercent >= CTO_QUOTA_LOW_PERCENT_USED) {
+        const used = Math.round(window.usedPercent);
         const period = window.windowType === "monthly" ? "monthly" : "weekly";
         const level = used >= 100 ? `is used up (${used}%)` : `is ${used}% used (${Math.max(0, 100 - used)}% left)`;
-        return refuse("quota_low", `The ${request.provider} account this chat would run on ${level} on its ${period} quota, resetting ${window.resetsAt}. Starting unattended work now would drain what is left of the person's ${period} usage.`);
+        const resetClause = window.resetsAt ? `, resetting ${window.resetsAt}` : "";
+        return refuse("quota_low", `The ${request.provider} account this chat would run on ${level} on its ${period} quota${resetClause}. Starting unattended work now would drain what is left of the person's ${period} usage.`);
       }
     }
   }
@@ -424,9 +382,20 @@ export function ctoSpawnRefusal(decision: Extract<CtoSpawnDecision, { allowed: f
   return { success: false, blockedByGuard: true, guardReason: decision.reason, error: decision.message };
 }
 
+export type CtoSpawnReservation =
+  | {
+      allowed: true;
+      unattended: boolean;
+      commit: (outcome: { laneId?: string | null; sessionId?: string | null; remote?: boolean }) => void;
+      release: () => void;
+    }
+  | Extract<CtoSpawnDecision, { allowed: false }>;
+
 export type CtoSpawnGuard = {
   /** Decides one spawn and logs a refusal. A read that fails lets the spawn through. */
   check: (args: { ctoSessionId: string; request: CtoSpawnRequest; facts: CtoSpawnFacts }) => CtoSpawnDecision;
+  /** Atomically checks and reserves in-flight capacity across overlapping tool calls. */
+  reserve?: (args: { ctoSessionId: string; request: CtoSpawnRequest; facts: CtoSpawnFacts }) => CtoSpawnReservation;
   /** A spawn the guard allowed happened: counted and logged. */
   recordSpawn: (args: {
     ctoSessionId: string;
@@ -436,74 +405,136 @@ export type CtoSpawnGuard = {
     sessionId?: string | null;
   }) => void;
   noteHumanMessage: (ctoSessionId: string, atMs?: number) => void;
-  activityLog: (options?: { ctoSessionId?: string | null; limit?: number }) => CtoActivityEntry[];
 };
 
 export function createCtoSpawnGuard(deps: {
-  db: CtoKvDb | null;
-  kvSuffix?: string | null;
+  db: BotKvDb | null;
   logger?: Pick<Logger, "warn" | "info"> | null;
   now?: () => number;
 }): CtoSpawnGuard {
   const now = deps.now ?? (() => Date.now());
-  const { db, kvSuffix, logger } = deps;
-  return {
-    check: ({ ctoSessionId, request, facts }) => {
-      const nowMs = now();
-      let state: CtoSpawnState = { lastHumanAtMs: null, spawns: [] };
-      try {
-        if (db) state = readState(db, kvSuffix, ctoSessionId);
-      } catch (error) {
-        logger?.warn("cto.spawn_guard.read_failed", { error: getErrorMessage(error) });
+  const { db, logger } = deps;
+  const pendingByCto = new Map<string, PendingCtoSpawn[]>();
+  let nextPendingId = 1;
+
+  const loadState = (ctoSessionId: string, facts: CtoSpawnFacts, nowMs: number): CtoSpawnState => {
+    let state: CtoSpawnState = { lastHumanAtMs: null, spawns: [], ownedLaneIds: [] };
+    try {
+      if (db) {
+        state = readState(db, ctoSessionId);
+        // Prune archived/deleted lanes from `ownedLaneIds` once liveLanes confirms they're gone.
+        if (facts.liveLanes && state.ownedLaneIds?.length) {
+          const liveSet = new Set(facts.liveLanes.map((lane) => lane.id));
+          const kept = state.ownedLaneIds.filter((id) => liveSet.has(id));
+          if (kept.length !== state.ownedLaneIds.length) {
+            state = { ...state, ownedLaneIds: kept };
+            writeState(db, ctoSessionId, state, nowMs);
+          }
+        }
       }
-      const decision = evaluateCtoSpawn({ request, facts, state, nowMs });
-      if (!decision.allowed) {
-        logger?.info("cto.spawn_guard.blocked", { ctoSessionId, tool: request.tool, reason: decision.reason });
-        appendCtoActivity(db, kvSuffix, {
-          atMs: nowMs,
-          ctoSessionId,
-          kind: "spawn_blocked",
-          tool: request.tool,
-          reason: decision.reason,
-          detail: decision.message,
-          title: request.title,
-          modelId: request.modelId ?? null,
-          unattended: decision.unattended,
-        }, logger);
-      }
-      return decision;
-    },
-    recordSpawn: ({ ctoSessionId, request, unattended, laneId, sessionId }) => {
-      const nowMs = now();
-      if (!db) return;
-      try {
-        const state = readState(db, kvSuffix, ctoSessionId);
-        state.spawns.push({
-          atMs: nowMs,
-          tool: request.tool,
-          unattended,
-          title: request.title?.trim() || null,
-          laneId: laneId ?? null,
-          sessionId: sessionId ?? null,
-          remote: request.remote,
-        });
-        writeState(db, kvSuffix, ctoSessionId, state, nowMs);
-      } catch (error) {
-        logger?.warn("cto.spawn_guard.save_failed", { error: getErrorMessage(error) });
-      }
-      appendCtoActivity(db, kvSuffix, {
+    } catch (error) {
+      logger?.warn("cto.spawn_guard.read_failed", { error: getErrorMessage(error) });
+    }
+    return state;
+  };
+
+  const recordSpawn: CtoSpawnGuard["recordSpawn"] = ({ ctoSessionId, request, unattended, laneId, sessionId }) => {
+    const nowMs = now();
+    if (!db) return;
+    try {
+      const state = readState(db, ctoSessionId);
+      state.spawns.push({
         atMs: nowMs,
-        ctoSessionId,
-        kind: "spawn_allowed",
         tool: request.tool,
+        unattended,
         title: request.title?.trim() || null,
-        modelId: request.modelId ?? null,
         laneId: laneId ?? null,
         sessionId: sessionId ?? null,
+        remote: request.remote,
+      });
+      if (request.tool === "createLane" && !request.remote && laneId) {
+        state.ownedLaneIds = [...(state.ownedLaneIds ?? []), laneId];
+      }
+      writeState(db, ctoSessionId, state, nowMs);
+      logger?.info("cto.spawn_guard.allowed", {
+        ctoSessionId,
+        tool: request.tool,
         unattended,
-      }, logger);
-    },
-    noteHumanMessage: (ctoSessionId, atMs) => noteHumanMessageToCto(db, kvSuffix, ctoSessionId, atMs ?? now(), logger),
-    activityLog: (options) => getCtoActivityLog(db, kvSuffix, options),
+        laneId: laneId ?? null,
+        sessionId: sessionId ?? null,
+        modelId: request.modelId ?? null,
+      });
+    } catch (error) {
+      logger?.warn("cto.spawn_guard.save_failed", { error: getErrorMessage(error) });
+    }
+  };
+
+  const check: CtoSpawnGuard["check"] = ({ ctoSessionId, request, facts }) => {
+    const nowMs = now();
+    const state = loadState(ctoSessionId, facts, nowMs);
+    const decision = evaluateCtoSpawn({
+      request,
+      facts,
+      state,
+      nowMs,
+      pending: pendingByCto.get(ctoSessionId) ?? [],
+    });
+    if (!decision.allowed) {
+      logger?.info("cto.spawn_guard.blocked", {
+        ctoSessionId,
+        tool: request.tool,
+        reason: decision.reason,
+        unattended: decision.unattended,
+        modelId: request.modelId ?? null,
+      });
+    }
+    return decision;
+  };
+
+  const reserve: NonNullable<CtoSpawnGuard["reserve"]> = ({ ctoSessionId, request, facts }) => {
+    const decision = check({ ctoSessionId, request, facts });
+    if (!decision.allowed) return decision;
+    const entry: PendingCtoSpawn = {
+      id: nextPendingId++,
+      atMs: now(),
+      tool: request.tool,
+      title: request.title?.trim() || null,
+      targetLaneId: request.targetLaneId?.trim() || null,
+      readOnlyHelper: request.readOnlyHelper,
+      remote: request.remote,
+      unattended: decision.unattended,
+    };
+    pendingByCto.set(ctoSessionId, [...(pendingByCto.get(ctoSessionId) ?? []), entry]);
+    let settled = false;
+    const removePending = () => {
+      if (settled) return;
+      settled = true;
+      const list = (pendingByCto.get(ctoSessionId) ?? []).filter((item) => item.id !== entry.id);
+      if (list.length) pendingByCto.set(ctoSessionId, list);
+      else pendingByCto.delete(ctoSessionId);
+    };
+    return {
+      allowed: true,
+      unattended: decision.unattended,
+      commit: ({ laneId, sessionId, remote }) => {
+        if (settled) return;
+        removePending();
+        recordSpawn({
+          ctoSessionId,
+          request: { ...request, remote: remote ?? request.remote },
+          unattended: decision.unattended,
+          laneId: laneId ?? null,
+          sessionId: sessionId ?? null,
+        });
+      },
+      release: removePending,
+    };
+  };
+
+  return {
+    check,
+    reserve,
+    recordSpawn,
+    noteHumanMessage: (ctoSessionId, atMs) => noteHumanMessageToCto(db, ctoSessionId, atMs ?? now(), logger),
   };
 }

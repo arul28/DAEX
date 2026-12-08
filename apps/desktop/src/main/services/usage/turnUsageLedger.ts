@@ -34,6 +34,9 @@ import { reasoningBilledSeparately, uncachedInputTokens } from "./tokenSplit";
 import { modelSupportsFastMode, resolveModelDescriptor } from "../../../shared/modelRegistry";
 import type { UsageSpeed } from "../../../shared/types/usage";
 import { usageAccountId } from "./usageAccountId";
+import { OPENAI_LONG_CONTEXT_PRICING_TOKENS } from "../../../shared/compactionSettings";
+import { turnUsageRowTokens } from "../../../shared/turnUsagePresentation";
+export { turnUsageRowTokens } from "../../../shared/turnUsagePresentation";
 import { applyUsageModelAlias, customTokenPrice } from "./usagePriceOverrides";
 import {
   codexServiceTierSpeed,
@@ -847,16 +850,18 @@ function median(values: number[]): number | null {
 }
 
 /**
- * The context size past which a model bills input at its long-context tier
- * (about twice the price): 272k on OpenAI models, 200k on Claude and Gemini.
- * Null for a model with no known tier.
+ * The context size past which a model bills input at its long-context tier,
+ * read from `usagePricing` (the authoritative rate card). Falls back to
+ * OpenAI's 272k tier only when an unrecognized OpenAI/Codex model has no
+ * explicit tier row yet. Models with flat pricing return null.
  */
 export function longContextTierTokens(provider: string, model: string | null): number | null {
+  if (model) {
+    const tier = resolveTokenPrice(model).tiers?.[0]?.aboveContextTokens;
+    if (typeof tier === "number" && Number.isFinite(tier) && tier > 0) return tier;
+  }
   const id = (model ?? "").toLowerCase();
-  if (/claude|opus|sonnet|haiku|fable|gemini/.test(id)) return 200_000;
-  if (/gpt|codex|\bo\d/.test(id)) return 272_000;
-  if (provider === "codex") return 272_000;
-  if (provider === "claude" || provider === "gemini") return 200_000;
+  if (provider === "codex" || /gpt|codex|\bo\d/.test(id)) return OPENAI_LONG_CONTEXT_PRICING_TOKENS;
   return null;
 }
 
@@ -864,11 +869,6 @@ function isLongContextTurn(row: AdeTurnUsageRecord): boolean {
   if (row.contextTokens == null || row.contextTokens <= 0) return false;
   const tier = longContextTierTokens(row.provider, row.servedModel ?? row.requestedModel);
   return tier != null && row.contextTokens > tier;
-}
-
-/** Every token a row moved: the whole input side plus output. */
-export function turnUsageRowTokens(row: Pick<AdeTurnUsageSummaryRow, "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens">): number {
-  return row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheWriteTokens;
 }
 
 export function summarizeTurnUsage(

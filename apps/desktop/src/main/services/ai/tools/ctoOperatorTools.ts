@@ -42,6 +42,7 @@ import {
   type CtoProofBroker,
 } from "../../cto/ctoProofShare";
 import { CLOUD_TIER_IDS, type CloudTierId } from "../../../../shared/cloudTiers";
+import { defaultProviderInstanceId, isProviderInstanceProvider } from "../../../../shared/types/providerInstances";
 import type { ArmChatWaitArgs, ChatWaiter } from "../../../../shared/chatWait";
 import { z } from "zod";
 import { getModelById, resolveModelDescriptor, resolveChatProviderForDescriptor } from "../../../../shared/modelRegistry";
@@ -384,7 +385,7 @@ export interface CtoOperatorToolDeps {
   } | null;
   usageService?: {
     getAdeUsageStats: (args?: any) => Promise<any> | any;
-    getUsageSnapshot: () => Promise<any> | any;
+    getUsageSnapshot: () => Promise<UsageSnapshot | null> | UsageSnapshot | null;
   } | null;
   budgetService?: {
     /** The spend caps in force, what each has spent, and what a chat send gets now. */
@@ -453,7 +454,10 @@ export interface CtoOperatorToolDeps {
  * lease and the CLI bridge in `adeRpcServer.ts`, which reads it from the chat
  * service's `ctoScoutToolDeps(sessionId)`).
  */
-export type CtoScoutToolDeps = Pick<CtoOperatorToolDeps, "hasRuntimeProject" | "runtimeProjectOrigin" | "scoutProject" | "bots">;
+export type CtoScoutToolDeps = Pick<
+  CtoOperatorToolDeps,
+  "hasRuntimeProject" | "runtimeProjectOrigin" | "scoutProject" | "bots" | "spawnGuard" | "personAskedThisTurn"
+>;
 
 /** What the scout tools need from the host (the chat service and the scouts registry). */
 export type CtoBotToolDeps = {
@@ -1033,9 +1037,9 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
     };
     const [chats, lanes, usage] = await Promise.all([
       read("chats", () => deps.listChats(undefined, { includeIdentity: false, includeArchived: false }), [] as AgentChatSessionSummary[]),
-      read("lanes", async () => await deps.laneService.list({ includeArchived: false, includeStatus: false }) as Array<{ id: string; name: string; laneType?: string; createdAt: string }> | null, null),
+      read("lanes", async () => await deps.laneService.list({ includeArchived: false, includeStatus: false }), null),
       withUsage && deps.usageService
-        ? read("usage", async () => await deps.usageService!.getUsageSnapshot() as UsageSnapshot | null, null)
+        ? read("usage", async () => await deps.usageService!.getUsageSnapshot(), null)
         : Promise.resolve(null),
     ]);
     const primaryLaneIds = new Set<string>([deps.defaultLaneId, ...(lanes ?? []).filter((lane) => lane.laneType === "primary").map((lane) => lane.id)]);
@@ -1055,8 +1059,9 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
   };
 
   /**
-   * Runs one spawn through the guard: a refusal comes back as the tool's
-   * result; an allowed spawn that succeeds is counted and logged.
+   * Runs one spawn through the guard: atomically reserves capacity across
+   * overlapping tool calls, counts any created chat or lane even if kickoff
+   * later fails, and releases the reservation if nothing was created.
    */
   const guardedSpawn = async (
     request: CtoSpawnRequest,
@@ -1064,24 +1069,36 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
   ): Promise<Record<string, unknown> | CtoSpawnRefusal> => {
     const guard = deps.spawnGuard;
     if (!guard) return await spawn();
-    const decision = guard.check({
-      ctoSessionId: deps.currentSessionId,
-      request,
-      facts: await spawnGuardFacts(request.tool === "spawnChat"),
-    });
+    const facts = await spawnGuardFacts(request.tool === "spawnChat" && !request.remote);
+    const reservation = guard.reserve
+      ? guard.reserve({ ctoSessionId: deps.currentSessionId, request, facts })
+      : null;
+    const decision = reservation ?? guard.check({ ctoSessionId: deps.currentSessionId, request, facts });
     if (!decision.allowed) return ctoSpawnRefusal(decision);
-    const result = await spawn();
-    if (result.success === true) {
+    try {
+      const result = await spawn();
       const lane = result.lane && typeof result.lane === "object" ? result.lane as { id?: unknown } : null;
-      guard.recordSpawn({
-        ctoSessionId: deps.currentSessionId,
-        request: { ...request, remote: request.remote || result.adeCloud === true || typeof result.machineId === "string" },
-        unattended: decision.unattended,
-        laneId: typeof result.laneId === "string" ? result.laneId : typeof lane?.id === "string" ? lane.id : null,
-        sessionId: typeof result.sessionId === "string" ? result.sessionId : null,
-      });
+      const laneId = typeof result.laneId === "string" ? result.laneId : typeof lane?.id === "string" ? lane.id : null;
+      const sessionId = typeof result.sessionId === "string" ? result.sessionId : null;
+      const createdResource = result.success === true || Boolean(sessionId) || Boolean(laneId);
+      if (createdResource) {
+        const remote = request.remote || result.adeCloud === true || typeof result.machineId === "string";
+        if (reservation?.allowed) {
+          reservation.commit({ laneId, sessionId, remote });
+        } else {
+          guard.recordSpawn({
+            ctoSessionId: deps.currentSessionId,
+            request: { ...request, remote },
+            unattended: decision.unattended,
+            laneId,
+            sessionId,
+          });
+        }
+      }
+      return result;
+    } finally {
+      if (reservation?.allowed) reservation.release();
     }
-    return result;
   };
 
   /**
@@ -1228,54 +1245,64 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       size: cloudSizeArgSchema,
     }),
     budgetMs: ({ machine }) => (isCloudLaneMachine(machine) ? CLOUD_LANE_START_BUDGET_MS : machine ? CREATE_REMOTE_LANE_BUDGET_MS : DEFAULT_ADE_TOOL_BUDGET_MS),
-    execute: async ({ name, description, start: rawStart, machine, project, size }) => guardedSpawn({
-      tool: "createLane",
-      title: name,
-      readOnlyHelper: false,
-      remote: isCloudLaneMachine(machine),
-    }, async () => {
-      try {
-        const start = rawStart ? normalizeLaneStart(rawStart) : null;
-        if (rawStart && !start) throw new Error("start.from \"branch\" needs start.branch.");
-        if (isCloudLaneMachine(machine)) {
-          if (start && start.on !== "remote") throw new Error("A lane on DAEX Cloud starts from the pushed branch: use start.on \"remote\".");
-          if (description !== undefined) throw new Error("A lane on DAEX Cloud takes no description yet. Leave it out.");
-          return await startCloudLane({
-            kind: "lane",
-            prompt: "",
-            laneName: name,
-            title: name,
-            laneConfig: { mode: "new", ...(start ? { start } : {}) },
-          }, size, project);
+    execute: async ({ name, description, start: rawStart, machine, project, size }) => {
+      const isCloud = isCloudLaneMachine(machine);
+      let resolvedRemoteTarget: Awaited<ReturnType<typeof remoteMachine>> = null;
+      if (!isCloud) {
+        try {
+          resolvedRemoteTarget = await remoteMachine(machine, project);
+        } catch (error) {
+          return { success: false, error: getErrorMessage(error) };
         }
-        if (size) throw new Error("size is for machine \"cloud\" only.");
-        const target = await remoteMachine(machine, project);
-        if (target) {
-          const lane = await runRemote(target, {
-            domain: "lane",
-            action: "create",
-            args: {
-              name,
-              ...(description !== undefined ? { description } : {}),
-              ...(start ? { start } : {}),
-            },
-            timeoutMs: REMOTE_LANE_CREATE_TIMEOUT_MS,
-          });
-          return { success: true, ...onMachine(target), lane };
-        }
-        const lane = await deps.laneService.create({ name, description, ...(start ? { start } : {}) });
-        return {
-          success: true,
-          lane,
-          ...buildNavigationPayload(buildNavigationSuggestion({
-            surface: "lanes",
-            laneId: lane.id,
-          })),
-        };
-      } catch (error) {
-        return { success: false, error: getErrorMessage(error) };
       }
-    }),
+      return await guardedSpawn({
+        tool: "createLane",
+        title: name,
+        readOnlyHelper: false,
+        remote: isCloud || Boolean(resolvedRemoteTarget),
+      }, async () => {
+        try {
+          const start = rawStart ? normalizeLaneStart(rawStart) : null;
+          if (rawStart && !start) throw new Error("start.from \"branch\" needs start.branch.");
+          if (isCloud) {
+            if (start && start.on !== "remote") throw new Error("A lane on DAEX Cloud starts from the pushed branch: use start.on \"remote\".");
+            if (description !== undefined) throw new Error("A lane on DAEX Cloud takes no description yet. Leave it out.");
+            return await startCloudLane({
+              kind: "lane",
+              prompt: "",
+              laneName: name,
+              title: name,
+              laneConfig: { mode: "new", ...(start ? { start } : {}) },
+            }, size, project);
+          }
+          if (size) throw new Error("size is for machine \"cloud\" only.");
+          if (resolvedRemoteTarget) {
+            const lane = await runRemote(resolvedRemoteTarget, {
+              domain: "lane",
+              action: "create",
+              args: {
+                name,
+                ...(description !== undefined ? { description } : {}),
+                ...(start ? { start } : {}),
+              },
+              timeoutMs: REMOTE_LANE_CREATE_TIMEOUT_MS,
+            });
+            return { success: true, ...onMachine(resolvedRemoteTarget), lane };
+          }
+          const lane = await deps.laneService.create({ name, description, ...(start ? { start } : {}) });
+          return {
+            success: true,
+            lane,
+            ...buildNavigationPayload(buildNavigationSuggestion({
+              surface: "lanes",
+              laneId: lane.id,
+            })),
+          };
+        } catch (error) {
+          return { success: false, error: getErrorMessage(error) };
+        }
+      });
+    },
   }));
 
   defineLazyTool(tools, "listChats", () => core({
@@ -1422,19 +1449,33 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       const descriptor = resolveModelDescriptor(rawModelId);
       const selectedModelId = descriptor?.id ?? rawModelId;
       const resolved = deriveChatProvider({ modelId: selectedModelId });
+      const isLocalReadOnlyHelper = permissionMode === "plan" && !machine?.trim() && !project?.trim();
+      const isCloud = isCloudLaneMachine(machine);
+      let resolvedRemoteTarget: Awaited<ReturnType<typeof remoteMachine>> = null;
+      if (!isCloud && !(isProjectlessScout() && isLocalReadOnlyHelper)) {
+        try {
+          resolvedRemoteTarget = await remoteMachine(machine, project);
+        } catch (error) {
+          return { success: false, error: getErrorMessage(error) };
+        }
+      }
+      const isRemote = isCloud || Boolean(resolvedRemoteTarget);
       return await guardedSpawn({
         tool: "spawnChat",
         title: title?.trim() || null,
         modelId: selectedModelId,
         provider: resolved.provider,
         instanceId: instanceId ?? null,
+        defaultInstanceId: !isRemote && isProviderInstanceProvider(resolved.provider)
+          ? defaultProviderInstanceId(resolved.provider)
+          : null,
+        targetLaneId: !isRemote ? (laneId?.trim() || null) : null,
         // A read-only helper in the CTO's own workspace: no new worktree.
-        readOnlyHelper: permissionMode === "plan" && !machine?.trim() && !project?.trim()
-          && (!laneId?.trim() || laneId.trim() === deps.defaultLaneId),
-        remote: isCloudLaneMachine(machine),
+        readOnlyHelper: !isRemote && isLocalReadOnlyHelper && (!laneId?.trim() || laneId.trim() === deps.defaultLaneId),
+        remote: isRemote,
       }, async () => {
         try {
-          if (isCloudLaneMachine(machine)) {
+          if (isCloud) {
             if (laneId?.trim()) throw new Error("machine \"cloud\" makes a new lane for the chat: leave out laneId.");
             if (instanceId || credentialId) throw new Error("instanceId and credentialId name this machine's accounts. Leave them out for machine \"cloud\".");
             const prompt = initialPrompt?.trim();
@@ -1473,7 +1514,6 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
           // scouts in the bots scope still route to their attached project so the
           // helper can read that repository (and `spawnRemoteChat` reuses its
           // primary lane rather than creating a new worktree).
-          const isLocalReadOnlyHelper = permissionMode === "plan" && !machine?.trim() && !project?.trim();
           let executionLaneId: string;
           if (isProjectlessScout() && isLocalReadOnlyHelper) {
             if (laneId?.trim() && laneId.trim() !== deps.defaultLaneId) {
@@ -1484,9 +1524,8 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
             }
             executionLaneId = deps.defaultLaneId;
           } else {
-            const target = await remoteMachine(machine, project);
-            if (target) {
-              return await crossMachine.spawnRemoteChat(target, {
+            if (resolvedRemoteTarget) {
+              return await crossMachine.spawnRemoteChat(resolvedRemoteTarget, {
                 laneId,
                 title,
                 initialPrompt,

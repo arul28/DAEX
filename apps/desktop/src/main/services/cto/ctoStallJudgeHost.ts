@@ -16,7 +16,7 @@ import {
 } from "./ctoStallJudge";
 import { createCtoRemoteChildren, type CtoRemoteChild, type CtoRemoteChildNote } from "./ctoRemoteChildren";
 import { ctoChildReportRecorded, recordCtoChildReportDelivered } from "./ctoChildReports";
-import { createCtoSpawnGuard, type CtoActivityEntry, type CtoSpawnGuard } from "./ctoSpawnGuard";
+import { createCtoSpawnGuard, type CtoSpawnGuard } from "./ctoSpawnGuard";
 
 /**
  * The chat service's side of the CTO stall judge: it reads the CTO's children
@@ -142,6 +142,8 @@ export type CtoStallJudgeHostDeps = {
    * still reads the report as delivered.
    */
   childReportDelivered: (ctoSessionId: string, childSessionId: string, movedAt: string) => boolean;
+  /** True when a child's report is held in memory waiting for the CTO's hourly wake cap to clear. */
+  isChildReportHeld?: (ctoSessionId: string, childSessionId: string) => boolean;
   defaultTitle: (provider: AgentChatProvider) => string;
   wakeCto: (ctoSessionId: string, text: string) => Promise<void>;
   /**
@@ -186,8 +188,6 @@ export type CtoStallJudgeHost = {
   noteHumanMessage: (ctoSessionId: string, atMs?: number) => void;
   /** A child's report woke the CTO: kept, so a restart does not read it as untold. */
   noteChildReportDelivered: (args: { ctoSessionId: string; childSessionId: string; childTurnId?: string | null; reportedAtMs?: number }) => void;
-  /** Why the CTO was active: spawns allowed and refused, stall nudges, pauses. Oldest first. */
-  activityLog: (options?: { ctoSessionId?: string | null; limit?: number }) => CtoActivityEntry[];
 };
 
 /** A chat silent this long that is not loaded is history; its summary is not read. */
@@ -405,16 +405,17 @@ export function createCtoStallJudgeHost(deps: CtoStallJudgeHostDeps): CtoStallJu
   };
 
   const remoteChildren = createCtoRemoteChildren({ db, logger: deps.logger });
-  const spawnGuard = createCtoSpawnGuard({ db: deps.db, kvSuffix: deps.kvSuffix, logger: deps.logger });
+  const spawnGuard = createCtoSpawnGuard({ db, logger: deps.logger });
 
   /**
    * The kv markers first, then the ring (memory). A report the ring shows is
    * kept as a marker, so it still counts after a restart or a ring trim.
    */
   const childReportDelivered = (ctoSessionId: string, childSessionId: string, movedAt: string): boolean => {
-    if (ctoChildReportRecorded(deps.db, deps.kvSuffix, { ctoSessionId, childSessionId, movedAt })) return true;
+    if (deps.isChildReportHeld?.(ctoSessionId, childSessionId)) return true;
+    if (ctoChildReportRecorded(db, { ctoSessionId, childSessionId, movedAt })) return true;
     if (!deps.childReportDelivered(ctoSessionId, childSessionId, movedAt)) return false;
-    recordCtoChildReportDelivered(deps.db, deps.kvSuffix, { ctoSessionId, childSessionId, reportedAtMs: Date.parse(movedAt) });
+    recordCtoChildReportDelivered(db, { ctoSessionId, childSessionId, reportedAtMs: Date.parse(movedAt) });
     return true;
   };
 
@@ -465,8 +466,7 @@ export function createCtoStallJudgeHost(deps: CtoStallJudgeHostDeps): CtoStallJu
       spawnGuard.noteHumanMessage(ctoSessionId, atMs);
     },
     noteChildReportDelivered: ({ ctoSessionId, childSessionId, childTurnId, reportedAtMs }) =>
-      recordCtoChildReportDelivered(deps.db, deps.kvSuffix, { ctoSessionId, childSessionId, childTurnId, reportedAtMs: reportedAtMs ?? Date.now() }),
-    activityLog: (options) => spawnGuard.activityLog(options),
+      recordCtoChildReportDelivered(db, { ctoSessionId, childSessionId, childTurnId, reportedAtMs: reportedAtMs ?? Date.now() }),
     findRemoteChild: (ctoSessionId, childSessionId) => remoteChildren.find(ctoSessionId, childSessionId),
     setCtoNeed: async (args) => {
       const childSessionId = args.childSessionId.trim();

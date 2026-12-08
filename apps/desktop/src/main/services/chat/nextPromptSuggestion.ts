@@ -133,8 +133,8 @@ export type PromptSuggestionTurnFacts = {
   sessionId: string;
   turnId: string | null | undefined;
   completed: boolean;
-  /** A subagent's next message comes from the agent that spawned it. */
-  isSubagentWithParent: boolean;
+  /** Skip suggestions for subagents, CTO, automations, workflows, or non-human wakes. */
+  suppress: boolean;
   /** Read per turn, and only when a suggestion could follow, so flipping the setting applies to the next turn. */
   isEnabled: () => boolean;
   /** Background work still running: the agent is not done, so neither is the turn. */
@@ -276,7 +276,7 @@ export function createNextPromptSuggestion(deps: NextPromptSuggestionDeps): Next
       pendingTurnBySession.delete(sessionId);
       const turnId = facts.turnId?.trim();
       if (facts.nativeSuggestions || !facts.completed || !turnId) return;
-      if (facts.isSubagentWithParent || facts.backgroundWorkCount > 0) return;
+      if (facts.suppress || facts.backgroundWorkCount > 0) return;
       if (deps.hasPendingInput(sessionId) || !facts.isEnabled()) return;
       const last = facts.entries[facts.entries.length - 1];
       if (!last || last.role !== "assistant" || (last.turnId && last.turnId !== turnId)) return;

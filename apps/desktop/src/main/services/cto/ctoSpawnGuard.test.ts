@@ -1,16 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { UsageSnapshot } from "../../../shared/types/usage";
+import { suffixedKv } from "./ctoStallJudgeHost";
 import { ctoChildReportRecorded, recordCtoChildReportDelivered } from "./ctoChildReports";
 import {
-  CTO_ACTIVITY_LOG_CAP,
   MAX_AUTONOMOUS_SPAWNS_24H,
   MAX_AUTONOMOUS_SPAWNS_SINCE_HUMAN,
   MAX_CONCURRENT_CTO_HELPERS,
   MAX_CONCURRENT_CTO_SPAWNS,
-  appendCtoActivity,
   createCtoSpawnGuard,
   ctoSpawnRefusal,
-  getCtoActivityLog,
   noteHumanMessageToCto,
   type CtoLiveChild,
   type CtoSpawnFacts,
@@ -119,7 +117,7 @@ describe("CTO spawn guard", () => {
       if (decision.allowed) guard.recordSpawn({ ctoSessionId: CTO, request: work(`Story ${index}`), unattended: decision.unattended, sessionId: `s-${index}` });
       return decision;
     };
-    noteHumanMessageToCto(db, "", CTO, nowMs);
+    noteHumanMessageToCto(db, CTO, nowMs);
     nowMs += HOUR; // well past the attended window
     const first = createCtoSpawnGuard({ db, now: () => nowMs });
     for (let i = 0; i < MAX_AUTONOMOUS_SPAWNS_SINCE_HUMAN; i += 1) {
@@ -132,7 +130,7 @@ describe("CTO spawn guard", () => {
     expect(blocked.allowed ? null : blocked.reason).toBe("autonomous_burst_limit");
 
     // Another scout's suffixed store is untouched.
-    const otherScout = createCtoSpawnGuard({ db, kvSuffix: ":bot-2", now: () => nowMs });
+    const otherScout = createCtoSpawnGuard({ db: suffixedKv(db, ":bot-2"), now: () => nowMs });
     expect(spawnOnce(otherScout, 100).allowed).toBe(true);
 
     // The person writes: the count starts again.
@@ -178,39 +176,25 @@ describe("CTO spawn guard", () => {
     // Another provider's quota is not this chat's.
     expect(guard.check({ ctoSessionId: CTO, request: work("Story", { provider: "claude" }), facts: facts({ usage }) }).allowed).toBe(true);
   });
-
-  it("logs every spawn allowed and refused, bounded", () => {
-    const db = memoryKv();
-    const guard = createCtoSpawnGuard({ db, now: () => T0 });
-    guard.recordSpawn({ ctoSessionId: CTO, request: work("Story 1"), unattended: true, laneId: "lane-1", sessionId: "s-1" });
-    guard.check({ ctoSessionId: CTO, request: work("Story 1"), facts: facts({ liveChildren: [child(1, { title: "Story 1" })] }) });
-    const log = guard.activityLog({ ctoSessionId: CTO });
-    expect(log.map((entry) => [entry.kind, entry.reason ?? null])).toEqual([["spawn_allowed", null], ["spawn_blocked", "duplicate"]]);
-    expect(log[0]).toMatchObject({ title: "Story 1", laneId: "lane-1", sessionId: "s-1", modelId: "openai/gpt-6.2-sol", unattended: true });
-
-    for (let i = 0; i < CTO_ACTIVITY_LOG_CAP + 20; i += 1) appendCtoActivity(db, "", { atMs: T0 + i, ctoSessionId: CTO, kind: "stall_nudge" });
-    const bounded = getCtoActivityLog(db, "");
-    expect(bounded).toHaveLength(CTO_ACTIVITY_LOG_CAP);
-    expect(bounded.at(-1)?.atMs).toBe(T0 + CTO_ACTIVITY_LOG_CAP + 19);
-  });
 });
 
 describe("CTO child report markers", () => {
   it("keep a delivered report across a restart until the child moves again", () => {
     const db = memoryKv();
+    const botDb = suffixedKv(db, ":bot");
     const movedAt = new Date(T0).toISOString();
-    recordCtoChildReportDelivered(db, ":bot", { ctoSessionId: CTO, childSessionId: "child-1", childTurnId: "turn-1", reportedAtMs: T0 + 1_000 });
-    expect(ctoChildReportRecorded(db, ":bot", { ctoSessionId: CTO, childSessionId: "child-1", movedAt })).toBe(true);
+    recordCtoChildReportDelivered(botDb, { ctoSessionId: CTO, childSessionId: "child-1", childTurnId: "turn-1", reportedAtMs: T0 + 1_000 });
+    expect(ctoChildReportRecorded(botDb, { ctoSessionId: CTO, childSessionId: "child-1", movedAt })).toBe(true);
     // Another CTO, another scout's store, a newer move or another turn: not reported.
-    expect(ctoChildReportRecorded(db, ":bot", { ctoSessionId: "cto-2", childSessionId: "child-1", movedAt })).toBe(false);
-    expect(ctoChildReportRecorded(db, "", { ctoSessionId: CTO, childSessionId: "child-1", movedAt })).toBe(false);
-    expect(ctoChildReportRecorded(db, ":bot", { ctoSessionId: CTO, childSessionId: "child-1", movedAt: new Date(T0 + 2_000).toISOString() })).toBe(false);
-    expect(ctoChildReportRecorded(db, ":bot", { ctoSessionId: CTO, childSessionId: "child-1", childTurnId: "turn-2", movedAt })).toBe(false);
+    expect(ctoChildReportRecorded(botDb, { ctoSessionId: "cto-2", childSessionId: "child-1", movedAt })).toBe(false);
+    expect(ctoChildReportRecorded(db, { ctoSessionId: CTO, childSessionId: "child-1", movedAt })).toBe(false);
+    expect(ctoChildReportRecorded(botDb, { ctoSessionId: CTO, childSessionId: "child-1", movedAt: new Date(T0 + 2_000).toISOString() })).toBe(false);
+    expect(ctoChildReportRecorded(botDb, { ctoSessionId: CTO, childSessionId: "child-1", childTurnId: "turn-2", movedAt })).toBe(false);
   });
 });
 
 describe("CTO stall judge unattended circuit breaker", () => {
-  it("stops waking the CTO after the unattended cap, logs the pause, and resumes when the person writes", async () => {
+  it("stops waking the CTO after the unattended cap, survives restart, and resumes when the person writes", async () => {
     const db = memoryKv();
     db.setJson("cto:stall-nudges:v1", []); // not a first run: no baseline pass
     let nowMs = T0;
@@ -261,15 +245,15 @@ describe("CTO stall judge unattended circuit breaker", () => {
     judge = makeJudge(); // a brain restart keeps the count
     await pass();
     expect(wakes).toHaveLength(MAX_CONSECUTIVE_UNATTENDED_NUDGES);
-    expect(judge.unattendedNudges(CTO)).toEqual({ count: MAX_CONSECUTIVE_UNATTENDED_NUDGES, paused: false });
 
     await pass();
     await pass();
     expect(wakes).toHaveLength(MAX_CONSECUTIVE_UNATTENDED_NUDGES);
-    expect(judge.unattendedNudges(CTO).paused).toBe(true);
-    const log = getCtoActivityLog(db, "");
-    expect(log.filter((entry) => entry.kind === "stall_nudge")).toHaveLength(MAX_CONSECUTIVE_UNATTENDED_NUDGES);
-    expect(log.filter((entry) => entry.kind === "stall_nudges_paused")).toHaveLength(1);
+
+    // Persisted pause survives a restart too.
+    judge = makeJudge();
+    await pass();
+    expect(wakes).toHaveLength(MAX_CONSECUTIVE_UNATTENDED_NUDGES);
 
     judge.noteHumanActivity(CTO);
     await pass();

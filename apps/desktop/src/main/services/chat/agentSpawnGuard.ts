@@ -77,6 +77,143 @@ export function recentSpawnTimes(times: readonly number[] | undefined, nowMs: nu
   return (times ?? []).filter((at) => nowMs - at < AGENT_SPAWN_WINDOW_MS);
 }
 
+/** Rolling per-parent spawn timestamp tracker cleared when the person writes. */
+export type AgentSpawnBurstTracker = {
+  recent: (callerSessionId: string, nowMs?: number) => number[];
+  note: (callerSessionId: string, nowMs?: number) => void;
+  clear: (callerSessionId: string) => void;
+};
+
+export function createAgentSpawnBurstTracker(): AgentSpawnBurstTracker {
+  const byParent = new Map<string, number[]>();
+  return {
+    recent: (callerSessionId, nowMs = Date.now()) => {
+      const kept = recentSpawnTimes(byParent.get(callerSessionId), nowMs);
+      if (kept.length) byParent.set(callerSessionId, kept);
+      else byParent.delete(callerSessionId);
+      return kept;
+    },
+    note: (callerSessionId, nowMs = Date.now()) => {
+      const kept = recentSpawnTimes(byParent.get(callerSessionId), nowMs);
+      kept.push(nowMs);
+      byParent.delete(callerSessionId);
+      byParent.set(callerSessionId, kept);
+      while (byParent.size > 256) {
+        const oldest = byParent.keys().next().value;
+        if (oldest === undefined) break;
+        byParent.delete(oldest);
+      }
+    },
+    clear: (callerSessionId) => {
+      byParent.delete(callerSessionId);
+    },
+  };
+}
+
+/**
+ * Ceiling on worktrees/lanes an agent may create via the CLI/action surface
+ * (`lane.create`, `lane.importBranch`, `chat.startLaunch`). Never applies to
+ * human callers.
+ */
+export const MAX_AGENT_LANES_PER_HOUR = 12;
+export const MAX_AGENT_ACTIVE_FEATURE_LANES = 25;
+export const AGENT_LANE_BURST_WINDOW_MS = 60 * 60_000;
+
+export type AgentLaneCreateCheck =
+  | { ok: true }
+  | { ok: false; reason: "lane_burst" | "active_feature_lanes"; message: string };
+
+export type AgentLaneCreateReservation = {
+  /** Check project-wide feature-lane capacity including concurrent pending creates. */
+  checkProjectCapacity: (activeFeatureLanes: number | null) => AgentLaneCreateCheck;
+  /** Commit the hourly timestamp and clear in-flight pending counts. Idempotent. */
+  commit: (nowMs?: number) => void;
+  /** Release in-flight pending counts without recording a created lane. Idempotent. */
+  release: () => void;
+};
+
+export type AgentLaneCreateGuard = {
+  /** Atomically check the per-caller hourly burst and reserve a pending slot before awaiting `laneService.list`. */
+  reserve: (args: {
+    projectKey: string;
+    callerKey: string;
+    nowMs?: number;
+  }) => { ok: true; reservation: AgentLaneCreateReservation } | Extract<AgentLaneCreateCheck, { ok: false }>;
+};
+
+export function createAgentLaneCreateGuard(): AgentLaneCreateGuard {
+  const timesByCaller = new Map<string, number[]>();
+  const pendingByCaller = new Map<string, number>();
+  const pendingByProject = new Map<string, number>();
+  const recentFor = (callerKey: string, nowMs: number): number[] =>
+    (timesByCaller.get(callerKey) ?? []).filter((at) => nowMs - at < AGENT_LANE_BURST_WINDOW_MS);
+  const bump = (map: Map<string, number>, key: string, delta: number): void => {
+    const next = (map.get(key) ?? 0) + delta;
+    if (next > 0) map.set(key, next);
+    else map.delete(key);
+  };
+  return {
+    reserve: ({ projectKey, callerKey, nowMs = Date.now() }) => {
+      const recent = recentFor(callerKey, nowMs);
+      const inflightForCaller = pendingByCaller.get(callerKey) ?? 0;
+      if (recent.length + inflightForCaller >= MAX_AGENT_LANES_PER_HOUR) {
+        return {
+          ok: false,
+          reason: "lane_burst",
+          message: `Refused to create another lane: this agent already created ${recent.length + inflightForCaller} lanes in the last hour (limit ${MAX_AGENT_LANES_PER_HOUR}). `
+            + "Reuse an existing lane or ask the person before creating more worktrees.",
+        };
+      }
+      bump(pendingByCaller, callerKey, 1);
+      bump(pendingByProject, projectKey, 1);
+      let settled = false;
+      const clearPending = () => {
+        if (settled) return;
+        settled = true;
+        bump(pendingByCaller, callerKey, -1);
+        bump(pendingByProject, projectKey, -1);
+      };
+      return {
+        ok: true,
+        reservation: {
+          checkProjectCapacity: (activeFeatureLanes) => {
+            if (activeFeatureLanes == null) return { ok: true };
+            // Subtract 1 for this caller's own pending reservation so 24 active
+            // + 1 self is allowed while a concurrent 2nd caller sees 24 + 1 = 25.
+            const otherPending = Math.max(0, (pendingByProject.get(projectKey) ?? 1) - 1);
+            const effectiveActive = activeFeatureLanes + otherPending;
+            if (effectiveActive >= MAX_AGENT_ACTIVE_FEATURE_LANES) {
+              return {
+                ok: false,
+                reason: "active_feature_lanes",
+                message: `Refused to create another lane: this project already has ${effectiveActive} active non-archived feature lanes (agent limit ${MAX_AGENT_ACTIVE_FEATURE_LANES}). `
+                  + "Archive finished lanes or ask the person before creating more worktrees.",
+              };
+            }
+            return { ok: true };
+          },
+          commit: (commitNowMs = Date.now()) => {
+            if (settled) return;
+            clearPending();
+            const kept = recentFor(callerKey, commitNowMs);
+            kept.push(commitNowMs);
+            timesByCaller.delete(callerKey);
+            timesByCaller.set(callerKey, kept);
+            while (timesByCaller.size > 256) {
+              const oldest = timesByCaller.keys().next().value;
+              if (oldest === undefined) break;
+              timesByCaller.delete(oldest);
+            }
+          },
+          release: () => {
+            clearPending();
+          },
+        },
+      };
+    },
+  };
+}
+
 /**
  * Whether the chat `callerSessionId` may start one more chat. `parentOf`
  * answers for any chat, loaded or not; `nodes` are the loaded chats, whose

@@ -2,7 +2,6 @@ import { CTO_NEED_LINE_MAX, type CtoNeed } from "../../../shared/types/cto";
 import type { PrChecksStatus, PrReviewStatus, PrState } from "../../../shared/types/prs";
 import type { Logger } from "../logging/logger";
 import { getErrorMessage } from "../shared/utils";
-import { appendCtoActivity } from "./ctoSpawnGuard";
 
 /**
  * The CTO's stall judge: it notices a chat the CTO started that has stopped
@@ -416,8 +415,6 @@ export type CtoStallJudge = {
    * report or a scheduled wake.
    */
   noteHumanActivity: (ctoSessionId: string) => void;
-  /** Nudges in a row this CTO got with no message from the person, and whether the judge paused. */
-  unattendedNudges: (ctoSessionId: string) => { count: number; paused: boolean };
 };
 
 export function createCtoStallJudge(deps: CtoStallJudgeDeps): CtoStallJudge {
@@ -618,13 +615,6 @@ export function createCtoStallJudge(deps: CtoStallJudgeDeps): CtoStallJudge {
         unattended.set(ctoSessionId, { ...run, pausedAtMs: sendMs });
         saveUnattended();
         deps.logger?.warn("cto.stall_judge.paused", { ctoSessionId, unattendedNudges: run.count, waiting: due.length });
-        appendCtoActivity(deps.db, null, {
-          atMs: sendMs,
-          ctoSessionId,
-          kind: "stall_nudges_paused",
-          detail: `Paused stall nudges after ${run.count} unattended wakes; ${due.length} stalled chat${due.length === 1 ? "" : "s"} wait for the person.`,
-          children: due.map((item) => ({ sessionId: item.childSessionId, kind: item.kind })),
-        }, deps.logger);
       }
       return null;
     }
@@ -652,13 +642,6 @@ export function createCtoStallJudge(deps: CtoStallJudgeDeps): CtoStallJudge {
         unattendedNudges: count,
         stalls: told.map((item) => ({ childSessionId: item.childSessionId, kind: item.kind })),
       });
-      appendCtoActivity(deps.db, null, {
-        atMs: sendMs,
-        ctoSessionId,
-        kind: "stall_nudge",
-        detail: `Stall nudge ${count} of ${MAX_CONSECUTIVE_UNATTENDED_NUDGES} without the person: ${told.map((item) => `"${item.title}" ${item.what}`).join("; ")}`,
-        children: told.map((item) => ({ sessionId: item.childSessionId, kind: item.kind })),
-      }, deps.logger);
     } catch (error) {
       for (const item of told) nudged.delete(item.stateKey);
       saveNudged();
@@ -747,10 +730,6 @@ export function createCtoStallJudge(deps: CtoStallJudgeDeps): CtoStallJudge {
       saveUnattended();
       // A paused judge may have stalls waiting: look again soon.
       if (run.pausedAtMs !== undefined) schedule(OBSERVE_DEBOUNCE_MS);
-    },
-    unattendedNudges: (ctoSessionId) => {
-      const run = unattended.get(ctoSessionId);
-      return { count: run?.count ?? 0, paused: run?.pausedAtMs !== undefined };
     },
     setNeed: ({ ctoSessionId, childSessionId, line, pendingKey, childTitle, laneId, machineId, machineName }) => {
       const text = line == null ? "" : normalizeCtoNeedLine(line);

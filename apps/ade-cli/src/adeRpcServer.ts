@@ -6,6 +6,10 @@ import {
   type PermissionLevel,
 } from "../../desktop/src/shared/permissionLadder";
 import { MUTATION_ADE_TOOLS, READ_ONLY_ADE_TOOLS } from "./adeToolAccess";
+import {
+  createAgentLaneCreateGuard,
+  type AgentLaneCreateReservation,
+} from "../../desktop/src/main/services/chat/agentSpawnGuard";
 import { BUILT_IN_BROWSER_MESSAGES_METHODS } from "../../desktop/src/shared/types/builtInBrowserRemote";
 import { CHAT_HAS_NO_PROOF_YET } from "../../desktop/src/shared/proofProvenance";
 import { resolveCurrentCliEntry } from "./lib/cliDelegation";
@@ -6193,7 +6197,7 @@ async function runCtoOperatorBridgeTool(
   const { createCtoOperatorTools } = await import("../../desktop/src/main/services/ai/tools/ctoOperatorTools");
   const tools = createCtoOperatorTools({
     ...(scoutDeps ?? {}),
-    currentSessionId: session.identity.callerId || "ade-cli-cto",
+    currentSessionId: ctoChatSessionId || "ade-cli-cto",
     logger: runtime.logger,
     defaultLaneId,
     sessionService: runtime.sessionService,
@@ -6204,6 +6208,7 @@ async function runCtoOperatorBridgeTool(
     fileService: runtime.fileService ?? null,
     issueTracker: runtime.linearIssueTracker ?? null,
     ctoMemoryService: runtime.ctoMemoryService ?? null,
+    usageService: runtime.usageTrackingService ?? null,
     readHistory: (historyArgs) => agentChatService.readCtoHistory(historyArgs),
     readProjectStatus: () => runtime.ctoStateService.readProjectStatus(),
     postInterimReply: ({ text, replyTo }) => agentChatService.postCtoInterimReply({ sessionId: ctoChatSessionId, text, ...(replyTo ? { replyTo } : {}) }),
@@ -6387,50 +6392,47 @@ async function callerLaneCreator(runtime: AdeRuntime, session: SessionState): Pr
  * worker shell skips `ctoSpawnGuard` and fans out dozens of worktrees.
  * Never applies to the person (`person`) or an unbound human terminal (`cli`).
  */
-const MAX_AGENT_LANES_PER_HOUR = 12;
-const MAX_AGENT_ACTIVE_FEATURE_LANES = 25;
-const AGENT_LANE_BURST_WINDOW_MS = 60 * 60 * 1000;
-const agentLaneCreateTimesByCaller = new Map<string, number[]>();
+const agentLaneCreateGuard = createAgentLaneCreateGuard();
 
-async function assertAgentLaneCreateAllowed(
+async function reserveAgentLaneCreate(
   runtime: AdeRuntime,
   creator: LaneCreator,
-): Promise<void> {
-  if (creator.kind !== "agent") return;
+): Promise<AgentLaneCreateReservation | null> {
+  if (creator.kind !== "agent") return null;
   const nowMs = Date.now();
-  const callerKey = `${runtime.projectRoot}\0${creator.chatSessionId ?? "agent"}`;
-  const recent = (agentLaneCreateTimesByCaller.get(callerKey) ?? []).filter(
-    (at) => nowMs - at < AGENT_LANE_BURST_WINDOW_MS,
-  );
-  if (recent.length >= MAX_AGENT_LANES_PER_HOUR) {
-    throw new JsonRpcError(
-      JsonRpcErrorCode.policyDenied,
-      `Refused to create another lane: this agent already created ${recent.length} lanes in the last hour (limit ${MAX_AGENT_LANES_PER_HOUR}). `
-      + "Reuse an existing lane or ask the person before creating more worktrees.",
-    );
+  const projectKey = runtime.projectRoot;
+  const callerKey = `${projectKey}\0${creator.chatSessionId ?? "agent"}`;
+  const reserved = agentLaneCreateGuard.reserve({ projectKey, callerKey, nowMs });
+  if (!reserved.ok) {
+    runtime.logger.warn("rpc.agent_lane_guard.refused", {
+      callerSessionId: creator.chatSessionId ?? null,
+      reason: reserved.reason,
+    });
+    throw new JsonRpcError(JsonRpcErrorCode.policyDenied, reserved.message);
   }
+  const { reservation } = reserved;
+  let activeFeatureLanes: number | null = null;
   try {
     const lanes = await runtime.laneService.list({ includeArchived: false, includeStatus: false });
-    const featureLanes = lanes.filter((lane) => lane.laneType !== "primary").length;
-    if (featureLanes >= MAX_AGENT_ACTIVE_FEATURE_LANES) {
-      throw new JsonRpcError(
-        JsonRpcErrorCode.policyDenied,
-        `Refused to create another lane: this project already has ${featureLanes} active non-archived feature lanes (agent limit ${MAX_AGENT_ACTIVE_FEATURE_LANES}). `
-        + "Archive finished lanes or ask the person before creating more worktrees.",
-      );
-    }
+    activeFeatureLanes = lanes.filter((lane) => lane.laneType !== "primary").length;
   } catch (error) {
-    if (error instanceof JsonRpcError) throw error;
-    // Fail open if listing lanes failed; do not break unrelated operations.
+    // Fail open on lane-count lookup so transient read failures don't break
+    // unrelated operations; the hourly burst ceiling still applies above.
+    runtime.logger.warn("rpc.agent_lane_guard.list_failed", {
+      callerSessionId: creator.chatSessionId ?? null,
+      error: error instanceof Error ? error.message : String(error),
+    });
   }
-  recent.push(nowMs);
-  agentLaneCreateTimesByCaller.delete(callerKey);
-  agentLaneCreateTimesByCaller.set(callerKey, recent);
-  while (agentLaneCreateTimesByCaller.size > 256) {
-    const oldest = agentLaneCreateTimesByCaller.keys().next().value;
-    if (oldest === undefined) break;
-    agentLaneCreateTimesByCaller.delete(oldest);
+  const capacity = reservation.checkProjectCapacity(activeFeatureLanes);
+  if (!capacity.ok) {
+    reservation.release();
+    runtime.logger.warn("rpc.agent_lane_guard.refused", {
+      callerSessionId: creator.chatSessionId ?? null,
+      reason: capacity.reason,
+    });
+    throw new JsonRpcError(JsonRpcErrorCode.policyDenied, capacity.message);
   }
+  return reservation;
 }
 
 /**
@@ -8271,21 +8273,27 @@ async function runTool(args: {
       scopedObjectArgs = session.connectionSignal ? { ...leaseArgs, connectionSignal: session.connectionSignal } : leaseArgs;
     }
     // Who makes a lane is the runtime's to say (`callerLaneCreator`); a value
-    // the caller sent is replaced, in the object args or in a positional
-    // call's first argument when that is an object.
+    // the caller sent is replaced across every argument envelope (object args,
+    // scalar `arg` object, or positional `argsList[0]`).
     let dispatchArgsList = argsList;
+    let dispatchScalarArg: unknown = toolArgs.arg;
+    let laneCreateAdmission: AgentLaneCreateReservation | null = null;
     if (
-      ((domain === "lane" && (action === "create" || action === "importBranch")) || (domain === "chat" && action === "startLaunch"))
-      && !hasScalarArg
+      (domain === "lane" && (action === "create" || action === "importBranch"))
+      || (domain === "chat" && action === "startLaunch")
     ) {
       const creator = await callerLaneCreator(runtime, session);
-      if (domain === "lane" && action === "create") {
-        await assertAgentLaneCreateAllowed(runtime, creator);
-      }
-      if (!argsList) {
+      laneCreateAdmission = await reserveAgentLaneCreate(runtime, creator);
+      if (dispatchArgsList) {
+        if (isRecord(dispatchArgsList[0])) {
+          dispatchArgsList = [{ ...dispatchArgsList[0], createdBy: creator }, ...dispatchArgsList.slice(1)];
+        }
+      } else if (hasScalarArg) {
+        if (isRecord(dispatchScalarArg)) {
+          dispatchScalarArg = { ...dispatchScalarArg, createdBy: creator };
+        }
+      } else {
         scopedObjectArgs = { ...scopedObjectArgs, createdBy: creator };
-      } else if (isRecord(argsList[0])) {
-        dispatchArgsList = [{ ...argsList[0], createdBy: creator }, ...argsList.slice(1)];
       }
     }
     // Last, on the very object dispatched (positional args were refused above).
@@ -8331,6 +8339,7 @@ async function runTool(args: {
     try {
       if (prepareBeforeCall) await prepareBeforeCall();
     } catch (error) {
+      laneCreateAdmission?.release();
       settleToolUse?.(false);
       throw error;
     }
@@ -8340,7 +8349,7 @@ async function runTool(args: {
         if (dispatchArgsList) {
           result = await (callable as (...params: unknown[]) => Promise<unknown>).apply(service, dispatchArgsList);
         } else if (hasScalarArg) {
-          result = await (callable as (arg: unknown) => Promise<unknown>).call(service, toolArgs.arg);
+          result = await (callable as (arg: unknown) => Promise<unknown>).call(service, dispatchScalarArg);
         } else {
           result = await (callable as (args?: Record<string, unknown>) => Promise<unknown>).call(
             service,
@@ -8348,6 +8357,7 @@ async function runTool(args: {
           );
         }
       }
+      laneCreateAdmission?.commit();
     } catch (error) {
       undoBrowserActivityOnFailure?.();
       settleToolUse?.(false);
@@ -8355,6 +8365,7 @@ async function runTool(args: {
       if (domain === "built_in_browser" && action === "stopRecording") noteBrowserRecording(session, false);
       throw error;
     } finally {
+      laneCreateAdmission?.release();
       afterScopedCall?.();
       // A lease taken or let go, or the cloud iPhone's holder moved: the rows
       // whose marks that changes are pushed (`sessionToolUseRecord.ts`).
@@ -8609,9 +8620,6 @@ async function runTool(args: {
     const ptyService = runtime.ptyService;
     const preassignedSessionId = provider === "claude" ? randomUUID() : undefined;
     const laneWorktreePath = resolveLaneWorktreePath(runtime, laneId);
-    const codexComputerUse = provider === "codex"
-      ? await resolveCodexComputerUseMcpConfig()
-      : null;
 
     // A named account wins; otherwise a new CLI session starts where a new
     // chat would. A preset or a stored key brings its own sign-in.
@@ -8619,107 +8627,137 @@ async function runTool(args: {
       ? runtime.agentChatService?.pickNewCliSessionAccount(provider, model ?? null) ?? null
       : null;
     const launchInstance = resolveProviderInstanceForLaunch(provider, instanceId || pickedInstanceId);
-    await prepareHarnessLaunch({ provider, presetId, credentialId });
-    const trackedPreset = resolveTrackedCliPreset(provider, { presetId, credentialId });
-    const userMcp = await resolveTrackedCliUserMcp({
-      provider,
-      cwd: laneWorktreePath,
-      instance: launchInstance,
-      presetEnv: trackedPreset?.preset?.env ?? null,
-    });
-    const launchPreset = trackedPreset?.preset;
-    if (trackedPreset?.gateReason) {
-      runtime.logger?.info?.("start_cli_session.preset_gated", {
-        provider,
-        reason: trackedPreset.gateReason,
-      });
-    }
-    // Exported to the CLI process and named in its guidance, so it knows to
-    // report back to the chat that started it.
-    const spawnLineage: AgentSpawnLineage | null = isCliProvider(provider) && orchestrationParentSessionId
-      ? { parentChatSessionId: orchestrationParentSessionId, spawnKind }
+    // Reserve agent spawn capacity synchronously before any async launch setup.
+    const cliSpawnCallerId = isCliProvider(provider) && callerActor?.kind === "agent"
+      ? callerActor.chatSessionId?.trim() || null
       : null;
-    const launchFields: Partial<TrackedCliLaunchCommand> = (() => {
-      if (provider === "shell") {
-        return resolveCleanShellLaunchFields({
-          platform: process.platform,
-          shell: process.env.SHELL,
-          comSpec: process.env.ComSpec,
+    let cliSpawnReservation: { commit: () => void; release: () => void } | null = null;
+    if (cliSpawnCallerId && typeof runtime.agentChatService?.reserveAgentSpawn === "function") {
+      try {
+        cliSpawnReservation = runtime.agentChatService.reserveAgentSpawn(cliSpawnCallerId, {
+          target: {
+            provider,
+            modelId: model ?? null,
+            instanceId: launchInstance?.id ?? null,
+          },
+        });
+      } catch (error) {
+        throw new JsonRpcError(
+          JsonRpcErrorCode.policyDenied,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
+    let created: Awaited<ReturnType<typeof ptyService.create>>;
+    let launchFields: Partial<TrackedCliLaunchCommand>;
+    try {
+      const codexComputerUse = provider === "codex"
+        ? await resolveCodexComputerUseMcpConfig()
+        : null;
+      await prepareHarnessLaunch({ provider, presetId, credentialId });
+      const trackedPreset = resolveTrackedCliPreset(provider, { presetId, credentialId });
+      const userMcp = await resolveTrackedCliUserMcp({
+        provider,
+        cwd: laneWorktreePath,
+        instance: launchInstance,
+        presetEnv: trackedPreset?.preset?.env ?? null,
+      });
+      const launchPreset = trackedPreset?.preset;
+      if (trackedPreset?.gateReason) {
+        runtime.logger?.info?.("start_cli_session.preset_gated", {
+          provider,
+          reason: trackedPreset.gateReason,
         });
       }
-      if (!isCliProvider(provider)) return {};
-      return buildTrackedCliLaunchCommand({
-        provider,
-        permissionMode,
-        sessionActivityReportingEnabled: runtime.sessionActivityReportingEnabled,
-        ...(spawnLineage ? { spawnLineage } : {}),
-        ...(droidPermissionMode ? { droidPermissionMode } : {}),
-        ...(musePermissionMode ? { musePermissionMode } : {}),
-        ...(devinPermissionMode ? { devinPermissionMode } : {}),
-        sessionId: preassignedSessionId,
-        model,
-        reasoningEffort,
-        fastMode,
-        initialPrompt: initialInput,
-        laneWorktreePath,
-        ...(provider === "codex" ? { codexComputerUse } : {}),
-        userMcp,
-        // Resolved here rather than forwarded as an id: this process owns the
-        // lane, so it is the one that can turn the id into a config home. The
-        // shared resolver also owns the fallback — an id that no longer names
-        // an account launches under the provider's default instead of failing.
-        ...(launchInstance ? { instance: launchInstance } : {}),
-        // Same rule for the preset: resolved in the process that owns the lane,
-        // because only it can read this machine's key store. The CLI gate is
-        // locked inside the resolver's caller — a gated harness gets no preset
-        // and launches natively rather than half-configured.
-        ...(launchPreset
-          ? {
-            preset: launchPreset,
-            ...(trackedPreset?.model ? { model: trackedPreset.model } : {}),
-          }
-          : {}),
-        machineGuidance: cloudMacCliGuidance(),
-      });
-    })();
-    const toolType = LAUNCH_PROFILE_TOOL_TYPE[provider];
-    const resumeMetadata: TerminalResumeMetadata | null = isCliProvider(provider)
-      ? {
+      // Exported to the CLI process and named in its guidance, so it knows to
+      // report back to the chat that started it.
+      const spawnLineage: AgentSpawnLineage | null = isCliProvider(provider) && orchestrationParentSessionId
+        ? { parentChatSessionId: orchestrationParentSessionId, spawnKind }
+        : null;
+      launchFields = (() => {
+        if (provider === "shell") {
+          return resolveCleanShellLaunchFields({
+            platform: process.platform,
+            shell: process.env.SHELL,
+            comSpec: process.env.ComSpec,
+          });
+        }
+        if (!isCliProvider(provider)) return {};
+        return buildTrackedCliLaunchCommand({
           provider,
-          targetKind: provider === "codex" ? "thread" : "session",
-          targetId: provider === "claude" ? preassignedSessionId ?? null : null,
-          launch: {
-            ...(parseTrackedCliLaunchConfig(launchFields.startupCommand ?? "", toolType) ?? {}),
+          permissionMode,
+          sessionActivityReportingEnabled: runtime.sessionActivityReportingEnabled,
+          ...(spawnLineage ? { spawnLineage } : {}),
+          ...(droidPermissionMode ? { droidPermissionMode } : {}),
+          ...(musePermissionMode ? { musePermissionMode } : {}),
+          ...(devinPermissionMode ? { devinPermissionMode } : {}),
+          sessionId: preassignedSessionId,
+          model,
+          reasoningEffort,
+          fastMode,
+          initialPrompt: initialInput,
+          laneWorktreePath,
+          ...(provider === "codex" ? { codexComputerUse } : {}),
+          userMcp,
+          // Resolved here rather than forwarded as an id: this process owns the
+          // lane, so it is the one that can turn the id into a config home. The
+          // shared resolver also owns the fallback — an id that no longer names
+          // an account launches under the provider's default instead of failing.
+          ...(launchInstance ? { instance: launchInstance } : {}),
+          // Same rule for the preset: resolved in the process that owns the lane,
+          // because only it can read this machine's key store. The CLI gate is
+          // locked inside the resolver's caller — a gated harness gets no preset
+          // and launches natively rather than half-configured.
+          ...(launchPreset
+            ? {
+              preset: launchPreset,
+              ...(trackedPreset?.model ? { model: trackedPreset.model } : {}),
+            }
+            : {}),
+          machineGuidance: cloudMacCliGuidance(),
+        });
+      })();
+      const toolType = LAUNCH_PROFILE_TOOL_TYPE[provider];
+      const resumeMetadata: TerminalResumeMetadata | null = isCliProvider(provider)
+        ? {
+            provider,
+            targetKind: provider === "codex" ? "thread" : "session",
+            targetId: provider === "claude" ? preassignedSessionId ?? null : null,
+            launch: {
+              ...(parseTrackedCliLaunchConfig(launchFields.startupCommand ?? "", toolType) ?? {}),
+              ...(launchInstance ? { instanceId: launchInstance.id } : {}),
+              ...(presetId ? { presetId } : {}),
+              ...(trackedPreset && !presetId && credentialId ? { credentialId } : {}),
+            },
             ...(launchInstance ? { instanceId: launchInstance.id } : {}),
             ...(presetId ? { presetId } : {}),
             ...(trackedPreset && !presetId && credentialId ? { credentialId } : {}),
-          },
-          ...(launchInstance ? { instanceId: launchInstance.id } : {}),
-          ...(presetId ? { presetId } : {}),
-          ...(trackedPreset && !presetId && credentialId ? { credentialId } : {}),
-          ...(orchestrationParentSessionId ? { orchestrationParentSessionId } : {}),
-          ...(launchedBySessionId ? { launchedBySessionId } : {}),
-          ...(spawnKind ? { spawnKind } : {}),
-        }
-      : null;
-
-    const created = await ptyService.create({
-      ...(preassignedSessionId ? { sessionId: preassignedSessionId } : {}),
-      ...(preassignedSessionId ? { allowNewSessionId: true } : {}),
-      laneId,
-      cols,
-      rows,
-      title,
-      tracked: toolArgs.tracked !== false,
-      toolType,
-      ...(resumeMetadata ? { resumeMetadata } : {}),
-      ...(spawnLineage ? { spawnLineage } : {}),
-      ...(asOptionalTrimmedString(toolArgs.cwd) ? { cwd: asOptionalTrimmedString(toolArgs.cwd)! } : {}),
-      ...(requestedChatSessionId ? { chatSessionId: requestedChatSessionId } : {}),
-      ...launchFields,
-      // Names the session from the person's prompt, wherever the launch put it.
-      ...(isCliProvider(provider) && typeof initialInput === "string" && initialInput.trim() ? { firstPrompt: initialInput } : {}),
-    });
+            ...(orchestrationParentSessionId ? { orchestrationParentSessionId } : {}),
+            ...(launchedBySessionId ? { launchedBySessionId } : {}),
+            ...(spawnKind ? { spawnKind } : {}),
+          }
+        : null;
+      created = await ptyService.create({
+        ...(preassignedSessionId ? { sessionId: preassignedSessionId } : {}),
+        ...(preassignedSessionId ? { allowNewSessionId: true } : {}),
+        laneId,
+        cols,
+        rows,
+        title,
+        tracked: toolArgs.tracked !== false,
+        toolType,
+        ...(resumeMetadata ? { resumeMetadata } : {}),
+        ...(spawnLineage ? { spawnLineage } : {}),
+        ...(asOptionalTrimmedString(toolArgs.cwd) ? { cwd: asOptionalTrimmedString(toolArgs.cwd)! } : {}),
+        ...(requestedChatSessionId ? { chatSessionId: requestedChatSessionId } : {}),
+        ...launchFields,
+        // Names the session from the person's prompt, wherever the launch put it.
+        ...(isCliProvider(provider) && typeof initialInput === "string" && initialInput.trim() ? { firstPrompt: initialInput } : {}),
+      });
+      cliSpawnReservation?.commit();
+    } finally {
+      cliSpawnReservation?.release();
+    }
 
     // True only when the prompt rode the launch's command line. A prompt the
     // terminal types once the CLI's prompt shows has not landed yet when this
@@ -8923,15 +8961,23 @@ async function runTool(args: {
     }
 
     const branchVars = normalizeLaneBranchVarValues(toolArgs.branchVars);
-    const lane = await runtime.laneService.create({
-      name: nameArg,
-      ...(description ? { description } : {}),
-      ...(start ? { start } : {}),
-      ...(branchName ? { branchName } : {}),
-      ...(branchVars ? { branchVars } : {}),
-      ...(linearIssue ? { linearIssue } : {}),
-      createdBy: await callerLaneCreator(runtime, session),
-    });
+    const creator = await callerLaneCreator(runtime, session);
+    const laneAdmission = await reserveAgentLaneCreate(runtime, creator);
+    let lane: Awaited<ReturnType<typeof runtime.laneService.create>>;
+    try {
+      lane = await runtime.laneService.create({
+        name: nameArg,
+        ...(description ? { description } : {}),
+        ...(start ? { start } : {}),
+        ...(branchName ? { branchName } : {}),
+        ...(branchVars ? { branchVars } : {}),
+        ...(linearIssue ? { linearIssue } : {}),
+        createdBy: creator,
+      });
+      laneAdmission?.commit();
+    } finally {
+      laneAdmission?.release();
+    }
 
     const setup = await runNewLaneSetup(runtime, lane.id, toolArgs);
     return {
@@ -8943,13 +8989,21 @@ async function runTool(args: {
   if (name === "import_lane") {
     const branchRef = assertNonEmptyString(toolArgs.branchRef, "branchRef");
     assertNewLaneTemplateExists(runtime, toolArgs);
-    const imported = await runtime.laneService.importBranch({
-      branchRef,
-      ...(asOptionalTrimmedString(toolArgs.name) ? { name: asOptionalTrimmedString(toolArgs.name)! } : {}),
-      ...(asOptionalTrimmedString(toolArgs.description) ? { description: asOptionalTrimmedString(toolArgs.description)! } : {}),
-      ...(asOptionalTrimmedString(toolArgs.baseBranch) ? { baseBranch: asOptionalTrimmedString(toolArgs.baseBranch)! } : {}),
-      createdBy: await callerLaneCreator(runtime, session),
-    });
+    const creator = await callerLaneCreator(runtime, session);
+    const laneAdmission = await reserveAgentLaneCreate(runtime, creator);
+    let imported: Awaited<ReturnType<typeof runtime.laneService.importBranch>>;
+    try {
+      imported = await runtime.laneService.importBranch({
+        branchRef,
+        ...(asOptionalTrimmedString(toolArgs.name) ? { name: asOptionalTrimmedString(toolArgs.name)! } : {}),
+        ...(asOptionalTrimmedString(toolArgs.description) ? { description: asOptionalTrimmedString(toolArgs.description)! } : {}),
+        ...(asOptionalTrimmedString(toolArgs.baseBranch) ? { baseBranch: asOptionalTrimmedString(toolArgs.baseBranch)! } : {}),
+        createdBy: creator,
+      });
+      laneAdmission?.commit();
+    } finally {
+      laneAdmission?.release();
+    }
     const setup = await runNewLaneSetup(runtime, imported.id, toolArgs);
     return {
       lane: mapLaneSummary(imported as unknown as Record<string, unknown>),

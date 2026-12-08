@@ -457,6 +457,7 @@ import {
   ADE_TURN_USAGE_MAX_RECENT,
   isAdeTurnUsageGroupBy,
 } from "../../desktop/src/shared/types/turnUsage";
+import { formatTurnUsageShare, turnUsageRowTokens } from "../../desktop/src/shared/turnUsagePresentation";
 import { PERSONAL_CHAT_ACTIONS } from "../../desktop/src/shared/types/personalChats";
 import {
   isWorkToolId,
@@ -38602,12 +38603,6 @@ export function formatUsageCostBreakdown(value: unknown): string {
   ].join("\n");
 }
 
-function shareText(value: unknown): string {
-  const share = typeof value === "number" && Number.isFinite(value) ? value : 0;
-  if (share > 0 && share < 0.01) return "<1%";
-  return `${Math.round(share * 100)}%`;
-}
-
 /** The role a `usage turns --group-by session` row ran as. */
 function turnUsageRoleText(row: Record<string, unknown>): string {
   const roles: string[] = [];
@@ -38625,8 +38620,13 @@ export function formatUsageTurns(value: unknown): string {
   const rows = Array.isArray(summary.rows) ? summary.rows.filter(isRecord) : [];
   const groupBy = asString(summary.groupBy) ?? "provider_account_model";
   const since = asString(summary.since);
-  const tokensOf = (row: Record<string, unknown>) =>
-    (Number(row.inputTokens) || 0) + (Number(row.outputTokens) || 0) + (Number(row.cacheReadTokens) || 0) + (Number(row.cacheWriteTokens) || 0);
+  const tokensOf = (row: Record<string, unknown>) => turnUsageRowTokens({
+    inputTokens: Number(row.inputTokens) || 0,
+    outputTokens: Number(row.outputTokens) || 0,
+    cacheReadTokens: Number(row.cacheReadTokens) || 0,
+    cacheWriteTokens: Number(row.cacheWriteTokens) || 0,
+  });
+  const shareText = (share: unknown) => formatTurnUsageShare(typeof share === "number" ? share : undefined);
   const lines = [
     `${BRAND.NAME} turns since ${since ? since.slice(0, 16).replace("T", " ") : "?"} · ${String(summary.turns ?? 0)} turns · by ${groupBy.replace(/_/g, " ")}`,
   ];

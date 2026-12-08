@@ -95,14 +95,15 @@ export function ctoChildReportDelivered(args: {
  * Child id -> the CTO it reported to, the turn, and the time the report
  * covers up to. Newest last; the oldest drop past `DELIVERED_REPORTS_CAP`.
  */
+import type { KvDb as BotKvDb } from "./ctoStallJudge";
+
 const DELIVERED_REPORTS_KEY = "cto:delivered-reports:v1";
 export const DELIVERED_REPORTS_CAP = 500;
 
 type DeliveredReport = { ctoSessionId: string; turnId: string | null; reportedAtMs: number };
-type ReportKv = { getJson: (key: string) => unknown; setJson: (key: string, value: unknown) => void };
 
-function readDelivered(db: ReportKv, kvSuffix: string | null | undefined): Record<string, DeliveredReport> {
-  const raw = db.getJson(`${DELIVERED_REPORTS_KEY}${kvSuffix ?? ""}`);
+function readDelivered(db: BotKvDb): Record<string, DeliveredReport> {
+  const raw = db.getJson(DELIVERED_REPORTS_KEY);
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const out: Record<string, DeliveredReport> = {};
   for (const [child, value] of Object.entries(raw as Record<string, unknown>)) {
@@ -120,18 +121,17 @@ function readDelivered(db: ReportKv, kvSuffix: string | null | undefined): Recor
  * child that moves after it has news again. Never throws.
  */
 export function recordCtoChildReportDelivered(
-  db: ReportKv | null | undefined,
-  kvSuffix: string | null | undefined,
+  db: BotKvDb | null | undefined,
   args: { ctoSessionId: string; childSessionId: string; childTurnId?: string | null; reportedAtMs: number },
 ): void {
   const child = args.childSessionId.trim();
   if (!db || !child || !Number.isFinite(args.reportedAtMs)) return;
   try {
-    const all = readDelivered(db, kvSuffix);
+    const all = readDelivered(db);
     delete all[child];
     all[child] = { ctoSessionId: args.ctoSessionId, turnId: args.childTurnId?.trim() || null, reportedAtMs: args.reportedAtMs };
     const entries = Object.entries(all);
-    db.setJson(`${DELIVERED_REPORTS_KEY}${kvSuffix ?? ""}`, Object.fromEntries(entries.slice(-DELIVERED_REPORTS_CAP)));
+    db.setJson(DELIVERED_REPORTS_KEY, Object.fromEntries(entries.slice(-DELIVERED_REPORTS_CAP)));
   } catch {
     // A marker that is not saved only means the ring is asked next time.
   }
@@ -143,14 +143,13 @@ export function recordCtoChildReportDelivered(
  * ids are known.
  */
 export function ctoChildReportRecorded(
-  db: ReportKv | null | undefined,
-  kvSuffix: string | null | undefined,
+  db: BotKvDb | null | undefined,
   args: { ctoSessionId: string; childSessionId: string; childTurnId?: string | null; movedAt: string },
 ): boolean {
   if (!db) return false;
   let marker: DeliveredReport | undefined;
   try {
-    marker = readDelivered(db, kvSuffix)[args.childSessionId];
+    marker = readDelivered(db)[args.childSessionId];
   } catch {
     return false;
   }

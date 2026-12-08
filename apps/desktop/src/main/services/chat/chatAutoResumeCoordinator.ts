@@ -338,20 +338,15 @@ export function createChatAutoResumeCoordinator(
   } = deps;
   const stateBySession = new Map<string, AutoResumeSessionState>();
 
-  /**
-   * The scheduler's durable unattended ledger, read structurally: a wiring (or
-   * a test double) without it keeps the in-memory count only.
-   */
-  type UnattendedLedger = {
-    unattendedAutoResumes?: (sessionId: string) => number | null;
-    setUnattendedAutoResumes?: (sessionId: string, count: number) => void;
-  };
-  const ledger = (): UnattendedLedger | null => getScheduler() as UnattendedLedger | null;
   const readDurableCount = (sessionId: string): number | null => {
     try {
-      const count = ledger()?.unattendedAutoResumes?.(sessionId);
+      const count = getScheduler()?.unattendedAutoResumes(sessionId);
       return typeof count === "number" && Number.isFinite(count) ? count : null;
-    } catch {
+    } catch (error) {
+      logger.warn("agent_chat.auto_resume_ledger_read_failed", {
+        sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
       return null;
     }
   };
@@ -363,7 +358,7 @@ export function createChatAutoResumeCoordinator(
     void (async () => {
       try {
         await whenSchedulerReady();
-        ledger()?.setUnattendedAutoResumes?.(sessionId, stateBySession.get(sessionId)?.consecutiveArms ?? 0);
+        getScheduler()?.setUnattendedAutoResumes(sessionId, stateBySession.get(sessionId)?.consecutiveArms ?? 0);
       } catch (error) {
         logger.warn("agent_chat.auto_resume_ledger_write_failed", {
           sessionId,
@@ -1259,8 +1254,7 @@ export function createChatAutoResumeCoordinator(
    * that fails afterwards must not restore the streak this reset just cleared.
    */
   const resetStreak = (sessionId: string): void => {
-    const state = stateBySession.get(sessionId);
-    if (!state) return;
+    const state = ensureState(sessionId);
     state.cancelEpoch += 1;
     state.consecutiveArms = 0;
     state.hydrated = true;
@@ -1318,9 +1312,17 @@ export function createChatAutoResumeCoordinator(
       stateBySession.get(sessionId)?.armPromise ?? Promise.resolve(),
     streakState: (sessionId: string): { attempts: number; paused: boolean } => {
       const state = stateBySession.get(sessionId);
+      if (state) {
+        hydrate(state, sessionId);
+        return {
+          attempts: state.consecutiveArms,
+          paused: state.pauseNoticed === true,
+        };
+      }
+      const durable = readDurableCount(sessionId) ?? 0;
       return {
-        attempts: state?.consecutiveArms ?? 0,
-        paused: state?.pauseNoticed === true,
+        attempts: durable,
+        paused: durable >= AUTO_RESUME_MAX_CONSECUTIVE_ARMS,
       };
     },
     resetStreak,

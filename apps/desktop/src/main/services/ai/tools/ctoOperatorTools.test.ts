@@ -318,12 +318,23 @@ describe("createCtoOperatorTools", () => {
       expect(refusedLane).toMatchObject({ success: false, blockedByGuard: true });
       expect(deps.laneService.create).not.toHaveBeenCalled();
 
-      // With room, the spawn runs and lands in the guard's activity log.
+      // With room, the spawn runs and is recorded so a live twin is blocked.
       (deps.listChats as any).mockResolvedValue([]);
       const spawned = await (tools.spawnChat as any).execute({ title: "Story 99", modelId: "openai/gpt-5.6-sol" });
       expect(spawned.success).toBe(true);
-      expect(spawnGuard.activityLog({ ctoSessionId: "cto-current" }).map((entry) => entry.kind))
-        .toEqual(["spawn_blocked", "spawn_blocked", "spawn_allowed"]);
+      (deps.listChats as any).mockResolvedValue([{
+        sessionId: spawned.sessionId,
+        laneId: spawned.laneId,
+        provider: "codex",
+        title: "Story 99",
+        status: "active",
+        startedAt: nowIso,
+        endedAt: null,
+        lastActivityAt: nowIso,
+        orchestrationParentSessionId: "cto-current",
+      }]);
+      const duplicate = await (tools.spawnChat as any).execute({ title: "Story 99", modelId: "openai/gpt-5.6-sol" });
+      expect(duplicate).toMatchObject({ success: false, blockedByGuard: true, guardReason: "duplicate" });
     });
 
     it("lets only a read-only helper run on the main checkout", async () => {

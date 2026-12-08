@@ -32,20 +32,24 @@ Under `apps/desktop/src/main/services/usage/` unless noted.
   account scope across machines.
 - `turnUsageLedger.ts`, `turnUsageReconcilers.ts`, `cursorDashboardUsage.ts`,
   `cursorBilledUsageStore.ts`, `quotaBurnRate.ts`, `tokenSplit.ts`: the
-  per-turn ledger.
+  per-turn ledger; `main/services/ai/cliUsage.ts` parses uncached token counts
+  from Codex and Claude CLI runs.
 - `usageResearchReport.ts`, `usageResearchUploader.ts`: the daily research
   report; contract `shared/usageResearch.ts`.
 - `usageStatsStore.ts`: project-DB aggregates and `usage_events`. `localDay.ts`:
   day keys in the user's timezone.
 - `claudeResetCredits.ts`, `shared/usageResetCredit.ts`: banked resets.
 - `main/services/router/`: the model router (shadow).
-- `shared/types/usage.ts`, `shared/usageLiveQuota.ts`,
-  `shared/usageLimitsReport.ts`: contracts.
+- `shared/types/usage.ts`, `shared/types/turnUsage.ts`,
+  `shared/turnUsagePresentation.ts`, `shared/usageLiveQuota.ts`,
+  `shared/usageLimitsReport.ts`: contracts and shared turn-usage formatters.
 - Renderer: `renderer/components/usage/` (header popover, `UsageLimitsBand`,
-  `UsageAccountRow`, gauges, charts, `usageLimitModel.ts`, `usageDesign.ts`,
-  `providerColors.ts`), `settings/AdeUsageSection.tsx` (Settings › Usage).
-- iOS: `SettingsUsagePage.swift`, `WorkUsageLimitsModule.swift`,
-  `ADEUsageDesign.swift` (the counterpart of `usageDesign.ts`).
+  `UsageProviderTray`, `UsageAccountRow`, `turnUsageRows.ts`, gauges, charts,
+  `usageLimitModel.ts`, `usageDesign.ts`, `providerColors.ts`),
+  `settings/AdeUsageSection.tsx` (Settings › Usage, including Top sessions).
+- iOS: `SettingsUsagePage.swift` (including Top sessions when supported by the
+  host), `WorkUsageLimitsModule.swift`, `ADEUsageDesign.swift` (the counterpart
+  of `usageDesign.ts`).
 
 ## One poller per machine
 
@@ -420,8 +424,8 @@ does.
   or per-session burn attribution with
   `daex usage turns --group-by session --provider codex --days 7 --limit 10 --text`
   (accepts `--provider`, `--account`, and `--limit`; the same top-usage
-  attribution renders inside the top-bar Usage provider tray and Settings ›
-  Usage).
+  attribution renders inside the top-bar Usage provider tray, desktop/web
+  Settings › Usage, and iPhone Settings › Usage).
 
 ## Spend cap
 

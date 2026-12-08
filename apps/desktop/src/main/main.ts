@@ -470,8 +470,7 @@ import {
 import { bootedUsageScopeRoot } from "./services/usage/bootedUsageScope";
 import { createMuseQuotaStore } from "./services/usage/museLiveQuota";
 import { createBudgetCapService } from "./services/usage/budgetCapService";
-import { usageAccountId } from "./services/usage/usageAccountId";
-import { readProviderLongWindowQuota } from "../shared/chatAutoResume";
+import { createWeeklyQuotaReader } from "./services/usage/usageAccountId";
 import {
   markMachineStateMigrationComplete,
   readMachineRegistryRecentProjects,
@@ -6400,16 +6399,7 @@ app.whenReady().then(async () => {
         testService,
         agentChatService,
         prService,
-        readWeeklyQuota: ({ provider, instanceId }) => {
-          const snapshot = usageTrackingService?.getUsageSnapshot();
-          if (!snapshot) return null;
-          const trimmedInstance = instanceId?.trim() || "";
-          const reading = readProviderLongWindowQuota(snapshot, {
-            provider,
-            ...(trimmedInstance ? { accountId: usageAccountId({ provider, instanceId: trimmedInstance }) } : {}),
-          });
-          return reading ? { usedPercent: reading.usedPercent, resetsAt: reading.resetsAt } : null;
-        },
+        readWeeklyQuota: createWeeklyQuotaReader(() => usageTrackingService?.getUsageSnapshot()),
         onEvent: (event) =>
           emitProjectEvent(projectRoot, IPC.automationsEvent, event),
       });

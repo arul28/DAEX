@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   AGENT_SPAWN_WINDOW_MS,
+  MAX_AGENT_ACTIVE_FEATURE_LANES,
   MAX_AGENT_SPAWNS_PER_HOUR,
   MAX_LIVE_CHILDREN_PER_PARENT,
   MAX_LIVE_CHILDREN_PER_ROOT,
   checkAgentSpawn,
+  createAgentLaneCreateGuard,
   type AgentSpawnNode,
 } from "./agentSpawnGuard";
 
@@ -60,5 +62,31 @@ describe("checkAgentSpawn", () => {
     expect(check("person", [], burst)).toMatchObject({ ok: false, reason: "burst" });
     const old = burst.map((at) => at - AGENT_SPAWN_WINDOW_MS);
     expect(check("person", [], old)).toMatchObject({ ok: true });
+  });
+
+  it("counts in-flight project-wide lane creates so concurrent agents cannot overshoot the project ceiling", () => {
+    const guard = createAgentLaneCreateGuard();
+    const first = guard.reserve({ projectKey: "/repo", callerKey: "/repo\0chat-a", nowMs });
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    // With 24 active feature lanes and 1 pending (self), the first caller fits.
+    expect(first.reservation.checkProjectCapacity(MAX_AGENT_ACTIVE_FEATURE_LANES - 1)).toEqual({ ok: true });
+    // A second concurrent agent sees the first reservation and is refused at 24 active.
+    const second = guard.reserve({ projectKey: "/repo", callerKey: "/repo\0chat-b", nowMs });
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    expect(second.reservation.checkProjectCapacity(MAX_AGENT_ACTIVE_FEATURE_LANES - 1)).toMatchObject({
+      ok: false,
+      reason: "active_feature_lanes",
+    });
+    // Releasing both restores capacity cleanly.
+    second.reservation.release();
+    first.reservation.release();
+    const retry = guard.reserve({ projectKey: "/repo", callerKey: "/repo\0chat-b", nowMs });
+    expect(retry.ok).toBe(true);
+    if (retry.ok) {
+      expect(retry.reservation.checkProjectCapacity(MAX_AGENT_ACTIVE_FEATURE_LANES - 1)).toEqual({ ok: true });
+      retry.reservation.release();
+    }
   });
 });

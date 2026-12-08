@@ -1242,26 +1242,32 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       const spawnCallerId = args?.runtimeActor?.kind === "agent"
         ? args.runtimeActor.chatSessionId?.trim() || null
         : null;
-      if (spawnCallerId) {
-        agentChatService.checkAgentCliSpawnAllowed?.(spawnCallerId, {
-          provider: args.provider,
-          modelId: args.model ?? null,
-          instanceId: args.instanceId ?? null,
+      const reservation = spawnCallerId
+        ? agentChatService.reserveAgentSpawn(spawnCallerId, {
+            target: {
+              provider: args.provider,
+              modelId: args.model ?? null,
+              instanceId: args.instanceId ?? null,
+            },
+          })
+        : null;
+      try {
+        const result = await launchAgentChatCli(args, {
+          laneService: requireService(
+            runtime.laneService,
+            "Lane service not available.",
+          ),
+          ptyService: requireService(
+            runtime.ptyService,
+            "Terminal service not available.",
+          ),
+          pickAccount: (provider, modelId) => agentChatService.pickNewCliSessionAccount(provider, modelId),
         });
+        reservation?.commit();
+        return result;
+      } finally {
+        reservation?.release();
       }
-      const result = await launchAgentChatCli(args, {
-        laneService: requireService(
-          runtime.laneService,
-          "Lane service not available.",
-        ),
-        ptyService: requireService(
-          runtime.ptyService,
-          "Terminal service not available.",
-        ),
-        pickAccount: (provider, modelId) => agentChatService.pickNewCliSessionAccount(provider, modelId),
-      });
-      if (spawnCallerId) agentChatService.noteAgentCliSpawn?.(spawnCallerId);
-      return result;
     },
     // Object form `{ laneId?, ...options }`, or the desktop's positional
     // `argsList [laneId?, options?]`.

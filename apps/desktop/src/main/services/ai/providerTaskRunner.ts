@@ -45,7 +45,7 @@ import {
   resolveTaskReasoningEffort,
   runCommand,
   type ProviderTaskRunnerArgs,
-  type ProviderTaskRunnerResult as ProviderTaskRunnerBaseResult,
+  type ProviderTaskRunnerResult,
   type SpawnResult,
 } from "./providerTaskCommon";
 import {
@@ -59,73 +59,10 @@ import {
   runQwenTask,
 } from "./pinnedCliTaskRunners";
 import { BRAND } from "../../../shared/brand";
+import { extractClaudeCliUsage, extractCodexExecUsage } from "./cliUsage";
 
-export type { ProviderTaskRunnerArgs } from "./providerTaskCommon";
-
-/** A task's result, plus the cache reads a CLI reported alongside its input. */
-export type ProviderTaskRunnerResult = ProviderTaskRunnerBaseResult & {
-  cacheReadTokens?: number | null;
-};
-
-type TaskTokenUsage = {
-  inputTokens: number | null;
-  outputTokens: number | null;
-  cacheReadTokens: number | null;
-};
-
-function tokenCount(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null;
-}
-
-/**
- * Claude print mode's JSON result carries `usage` (`input_tokens` is already
- * uncached; `cache_read_input_tokens` is separate).
- */
-function extractClaudeUsage(stdout: string): TaskTokenUsage | null {
-  const trimmed = stdout.trim();
-  if (!trimmed.startsWith("{")) return null;
-  try {
-    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    const usage = parsed.usage && typeof parsed.usage === "object" ? parsed.usage as Record<string, unknown> : null;
-    if (!usage) return null;
-    return {
-      inputTokens: tokenCount(usage.input_tokens),
-      outputTokens: tokenCount(usage.output_tokens),
-      cacheReadTokens: tokenCount(usage.cache_read_input_tokens),
-    };
-  } catch {
-    return null;
-  }
-}
-
-/**
- * `codex exec --json` JSONL: the last `turn.completed` event's `usage`, whose
- * `input_tokens` INCLUDES `cached_input_tokens`. Reported uncached, like
- * every other runner, with the cache reads alongside.
- */
-export function extractCodexExecUsage(jsonl: string): TaskTokenUsage | null {
-  let usage: TaskTokenUsage | null = null;
-  for (const line of jsonl.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) continue;
-    try {
-      const event = JSON.parse(trimmed) as Record<string, unknown>;
-      if (event.type !== "turn.completed") continue;
-      const raw = event.usage && typeof event.usage === "object" ? event.usage as Record<string, unknown> : null;
-      if (!raw) continue;
-      const input = tokenCount(raw.input_tokens);
-      const cached = tokenCount(raw.cached_input_tokens);
-      usage = {
-        inputTokens: input == null ? null : Math.max(0, input - (cached ?? 0)),
-        outputTokens: tokenCount(raw.output_tokens),
-        cacheReadTokens: cached,
-      };
-    } catch {
-      continue;
-    }
-  }
-  return usage;
-}
+export type { ProviderTaskRunnerArgs, ProviderTaskRunnerResult } from "./providerTaskCommon";
+export { extractCodexExecUsage } from "./cliUsage";
 
 /** The last agent message in `codex exec --json` output, for a run that wrote no last-message file. */
 function extractCodexExecFinalMessage(jsonl: string): string | null {
@@ -357,12 +294,12 @@ async function runClaudeTask(args: ProviderTaskRunnerArgs): Promise<ProviderTask
     throw new Error(describeCliFailure("Claude", result));
   }
   const text = extractClaudeText(result.stdout);
-  const usage = extractClaudeUsage(result.stdout);
+  const usage = extractClaudeCliUsage(result.stdout);
   return {
     text,
     structuredOutput: args.jsonSchema ? parseStructuredOutput(text) : null,
     sessionId,
-    ...(usage ?? {}),
+    ...(usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } : {}),
   };
 }
 
@@ -473,7 +410,7 @@ async function runCodexTask(args: ProviderTaskRunnerArgs): Promise<ProviderTaskR
       text: output,
       structuredOutput: args.jsonSchema ? parseStructuredOutput(output) : null,
       sessionId: null,
-      ...(usage ?? {}),
+      ...(usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } : {}),
       ...(args.imagePaths?.length ? { imagesSent: true } : {}),
     };
   } finally {

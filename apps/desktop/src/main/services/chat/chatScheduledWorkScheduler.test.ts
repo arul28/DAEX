@@ -1817,4 +1817,42 @@ describe("unattended scheduled-work brakes", () => {
     expect(fire.mock.calls[0]?.[1]).toEqual({ late: false, manual: true });
     scheduler.dispose();
   });
+
+  it("auto-pauses a native Claude cron on quota low and requests native provider cancellation", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(START);
+    let state: ChatScheduledWorkState | null = storedState([
+      wakeup({
+        ...fiveMinuteCron(),
+        id: "native-1",
+        provider: "claude",
+        providerScheduleId: "native-1",
+        fireAt: START + 500,
+      }),
+    ]);
+    const onNativeCronAutoPaused = vi.fn();
+    const scheduler = createChatScheduledWorkScheduler({
+      loadState: () => cloneState(state),
+      saveState: (next) => { state = structuredClone(next); },
+      isGlobalPaused: () => false,
+      sessionState: () => "active",
+      shouldPauseForQuota: () => ({ pause: true, reason: "Weekly quota at 8% left" }),
+      onNativeCronAutoPaused,
+      fire: createFireMock(),
+    });
+    await scheduler.start();
+    const claimed = scheduler.claimNativeFire("session-1", "turn-1", "native-1");
+    expect(claimed?.id).toBe("native-1");
+    await vi.waitFor(() => expect(onNativeCronAutoPaused).toHaveBeenCalledTimes(1));
+    expect(requireState(state).schedules[0]).toEqual(expect.objectContaining({
+      status: "paused",
+      pausedFlag: true,
+      autoPauseReason: "quota",
+      outcomeSummary: "Weekly quota at 8% left",
+    }));
+    // If Claude's native cron fires again after auto-pause, claim rejects it and re-requests cancellation.
+    expect(scheduler.claimNativeFire("session-1", "turn-2", "native-1")).toBeNull();
+    await vi.waitFor(() => expect(onNativeCronAutoPaused).toHaveBeenCalledTimes(2));
+    scheduler.dispose();
+  });
 });

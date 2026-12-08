@@ -20,7 +20,6 @@ import type {
   AdeUsageRangePreset,
   AdeUsageScope,
   AdeUsageStats,
-  AdeTurnUsageLedgerSummary,
   GetTurnUsageSummaryArgs,
 } from "../../../shared/types";
 import { formatCompact, formatDayShort, formatSpend, formatTokens, relativeTimeCompact } from "../../lib/format";
@@ -54,12 +53,13 @@ import { BRAND } from "../../../shared/brand";
 import { UsageMonthCard } from "../usage/UsageMonthCard";
 import { useRecentStats } from "../projects/ProjectWelcomeHome";
 import {
-  formatUsageShare,
+  formatTurnUsageShare,
   openTurnUsageSession,
-  turnUsageRowTotalTokens,
+  turnUsageRowTokens,
   turnUsageSessionLabel,
   turnUsageSessionMarks,
-} from "../usage/UsageProviderTray";
+  useTurnUsageSummary,
+} from "../usage/turnUsageRows";
 
 const SCOPE_STORAGE_KEY = "ade.stats.scope.v1";
 const RANGE_STORAGE_KEY = "ade.stats.range.v1";
@@ -668,11 +668,7 @@ function TopSessionsCard({
   reloadKey: unknown;
 }) {
   const machineName = useUsageMachineName();
-  const canRead = typeof window.ade?.usage?.getTurnUsageSummary === "function";
   const [provider, setProvider] = React.useState<string>("all");
-  const [summary, setSummary] = React.useState<AdeTurnUsageLedgerSummary | null>(null);
-  const [loading, setLoading] = React.useState(false);
-  const [failed, setFailed] = React.useState(false);
 
   const providerOptions = React.useMemo(() => {
     const used = [...providers]
@@ -683,34 +679,13 @@ function TopSessionsCard({
     return [{ value: "all", label: "All" }, ...used];
   }, [providers]);
   const activeProvider = providerOptions.some((option) => option.value === provider) ? provider : "all";
-
-  React.useEffect(() => {
-    if (!canRead) return;
-    let cancelled = false;
-    setLoading(true);
-    setFailed(false);
-    void window.ade.usage.getTurnUsageSummary!({
-      ...turnUsageWindow(preset),
-      groupBy: "session",
-      limit: TOP_SESSIONS_LIMIT,
-      ...(activeProvider !== "all" ? { provider: activeProvider } : {}),
-    })
-      .then((result) => {
-        if (!cancelled) setSummary(result);
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setSummary(null);
-          setFailed(true);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeProvider, canRead, preset, reloadKey]);
+  const windowArgs = React.useMemo(() => turnUsageWindow(preset), [preset]);
+  const { canRead, summary, loading, failed } = useTurnUsageSummary({
+    ...windowArgs,
+    groupBy: "session",
+    limit: TOP_SESSIONS_LIMIT,
+    ...(activeProvider !== "all" ? { provider: activeProvider } : {}),
+  }, reloadKey);
 
   if (!canRead) return null;
   const rows = summary?.available ? summary.rows : [];
@@ -735,7 +710,7 @@ function TopSessionsCard({
         ) : null}
         {elsewhere ? (
           <p className="usage-footnote">
-            {`Most ${providerLabel} in this range ran on ${machineName(elsewhere.machineKey, elsewhere.machineName)} (${formatUsageShare(elsewhere.shareOfTokens)}). The chats below are this computer's.`}
+            {`Most ${providerLabel} in this range ran on ${machineName(elsewhere.machineKey, elsewhere.machineName)} (${formatTurnUsageShare(elsewhere.shareOfTokens)}). The chats below are this computer's.`}
           </p>
         ) : null}
         {loading && rows.length === 0 ? (
@@ -750,11 +725,11 @@ function TopSessionsCard({
           <table className="usage-table">
             <thead>
               <tr>
-                <th>Session</th>
-                <th style={{ textAlign: "right" }}>Turns</th>
-                <th style={{ textAlign: "right" }}>Tokens</th>
-                <th style={{ textAlign: "right" }}>Value</th>
-                <th style={{ textAlign: "right" }}>Share</th>
+                <th className="w-full">Session</th>
+                <th className="whitespace-nowrap" style={{ textAlign: "right" }}>Turns</th>
+                <th className="whitespace-nowrap" style={{ textAlign: "right" }}>Tokens</th>
+                <th className="whitespace-nowrap" style={{ textAlign: "right" }}>Value</th>
+                <th className="whitespace-nowrap" style={{ textAlign: "right" }}>Share</th>
               </tr>
             </thead>
             <tbody>
@@ -776,24 +751,28 @@ function TopSessionsCard({
                     role={openable ? "button" : undefined}
                     title={openable ? `Open ${label}` : undefined}
                   >
-                    <td className="max-w-0">
+                    <td className="w-full max-w-0">
                       <span className="flex min-w-0 items-center gap-2">
-                        <ProviderLogo family={row.provider} size={14} />
-                        <span className="min-w-0 shrink truncate text-[12px] text-fg" title={label}>{label}</span>
-                        {turnUsageSessionMarks(row).map((mark) => (
-                          <span key={mark.key} className="kit-tag flex-none" data-tone={mark.tone} title={mark.title}>{mark.label}</span>
-                        ))}
-                        {row.model ? (
-                          <span className="min-w-0 shrink-[4] truncate font-mono text-[11px] text-muted-fg" title={row.model}>{row.model}</span>
-                        ) : null}
+                        <span className="flex-none"><ProviderLogo family={row.provider} size={14} /></span>
+                        <span className="flex min-w-0 flex-1 flex-col">
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <span className="min-w-0 truncate text-[12px] text-fg" title={label}>{label}</span>
+                            {turnUsageSessionMarks(row).map((mark) => (
+                              <span key={mark.key} className="kit-tag flex-none" data-tone={mark.tone} title={mark.title}>{mark.label}</span>
+                            ))}
+                          </span>
+                          {row.model ? (
+                            <span className="truncate font-mono text-[10.5px] text-muted-fg" title={row.model}>{row.model}</span>
+                          ) : null}
+                        </span>
                       </span>
                     </td>
-                    <td className="usage-num text-muted-fg" title={longTurns > 0 ? `${longTurns} past the long-context tier` : undefined}>
+                    <td className="usage-num whitespace-nowrap text-muted-fg" title={longTurns > 0 ? `${longTurns} past the long-context tier` : undefined}>
                       {longTurns > 0 ? `${row.turns} · ${longTurns} long` : row.turns}
                     </td>
-                    <td className="usage-num text-fg">{formatTokens(turnUsageRowTotalTokens(row))}</td>
-                    <td className="usage-num text-muted-fg" title="At API list prices">{row.pricedTurns > 0 ? formatSpend(row.apiEquivalentUsd) : "—"}</td>
-                    <td className="usage-num text-fg">{formatUsageShare(row.shareOfTokens)}</td>
+                    <td className="usage-num whitespace-nowrap text-fg">{formatTokens(turnUsageRowTokens(row))}</td>
+                    <td className="usage-num whitespace-nowrap text-muted-fg" title="At API list prices">{row.pricedTurns > 0 ? formatSpend(row.apiEquivalentUsd) : "—"}</td>
+                    <td className="usage-num whitespace-nowrap text-fg">{formatTurnUsageShare(row.shareOfTokens)}</td>
                   </tr>
                 );
               })}
