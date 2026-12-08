@@ -493,9 +493,11 @@ changes where `localhost` points and which desktop answers.
   `openOnLaneScreen` in `macDesktopService.ts`, starting a private screen if
   needed) and answers `opened_on_lane_screen`. A scout, a personal chat and a
   caller with no chat (placed by its folder, which only `daex screen` sees)
-  keep the next step, `daex screen open <url>`. On Windows with no saved
-  password it starts nothing, because the private seat waits for a password
-  typed on that PC and nobody is there; the next step tells the agent to ask
+  keep the next step, `daex screen open <url>`. On Windows it starts only a
+  private screen that can start now: with no saved password, a host that
+  cannot open one, or host facts the helper did not report, it starts
+  nothing, because the private seat waits for a password typed on that PC
+  and nobody is there; the next step tells the agent to ask
   for the main desktop with the consent card (`daex screen start --shared
   --reason "…"`), since only the person's yes may start that seat.
 - **The browser where the user sits.** Agent `daex browser` commands run in the
