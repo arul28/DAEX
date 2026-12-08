@@ -484,10 +484,10 @@ export function WindowsDesktopStateCard({
               type="button"
               data-testid="windows-desktop-start"
               className={MAC_DESKTOP_SECONDARY_BUTTON}
-              title="Windows asks for your password each time"
+              title="Asks for your Windows password. Untick Remember to be asked each time."
               onClick={() => runStep("start_private")}
             >
-              Start without saving
+              Start
             </button>
             <button
               type="button"
