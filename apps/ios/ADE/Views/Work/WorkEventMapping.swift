@@ -908,7 +908,7 @@ func workTurnResumableEvent(
   reason: String,
   supportedActions: [String],
   at: String
-) -> WorkTranscriptEvent {
+) -> WorkChatEvent {
   .codexTurnStalled(
     message: WorkAgentCardLabels.resumeDetail,
     recoveryOptions: supportedActions.filter { $0 == "resume_turn" },

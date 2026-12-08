@@ -2035,7 +2035,7 @@ struct WorkTurnHealthCardView: View {
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
       }
-      if waitingOnYou {
+      if waitingOnYou, card.body?.isEmpty ?? true {
         Text(WorkAgentCardLabels.healthWaitingOnYouDetail)
           .font(.caption)
           .foregroundStyle(ADEColor.textMuted)
@@ -2056,8 +2056,11 @@ struct WorkTurnHealthCardView: View {
       }
       if !actions.isEmpty {
         ViewThatFits(in: .horizontal) {
-          HStack(spacing: 8) { actionButtons }
-          VStack(alignment: .leading, spacing: 8) { actionButtons }
+          HStack(spacing: 8) { actionButtons(mainActions) }
+          VStack(alignment: .leading, spacing: 8) { actionButtons(mainActions) }
+        }
+        if !quietActions.isEmpty {
+          HStack(spacing: 4) { actionButtons(quietActions) }
         }
         if !canRecover {
           Text(enabled ? "Update or reconnect the paired machine to use these actions." : "Reconnect to the paired machine to use these actions.")
@@ -2111,9 +2114,18 @@ struct WorkTurnHealthCardView: View {
     }
   }
 
+  /// Nudge and retry: small text buttons on their own row.
+  private var quietActions: [String] {
+    actions.filter { $0 == "steer" || $0 == "interrupt_retry_same_thread" }
+  }
+
+  private var mainActions: [String] {
+    actions.filter { !quietActions.contains($0) }
+  }
+
   @ViewBuilder
-  private var actionButtons: some View {
-    ForEach(actions, id: \.self) { action in
+  private func actionButtons(_ list: [String]) -> some View {
+    ForEach(list, id: \.self) { action in
       actionButton(action)
     }
   }
