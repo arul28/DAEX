@@ -181,7 +181,10 @@ fails the answer call with the reason ("Muse didn't take this answer: …"), so
 the client shows the card's error (desktop) or `reportCardAnswerError` (iPhone)
 and the person can answer again; nothing closes over an agent that is still
 parked. A decision the provider settled meanwhile closes the card on its own
-event.
+event. OpenCode announces a reply (`form.replied`, `permission.replied`) before
+its own call returns, so while DAEX's reply is on its way that event leaves
+the card to the reply: it closes as answered, or, when OpenCode refuses ours
+because someone answered elsewhere, on that other answer.
 
 ## Link flow (every provider that sends links)
 
