@@ -32195,7 +32195,12 @@ function removeDeadDevAccountStores(root: string): void {
       // EPERM: alive, but another user's.
       if ((error as NodeJS.ErrnoException).code === "EPERM") continue;
     }
-    fs.rmSync(path.join(root, name), { recursive: true, force: true });
+    try {
+      fs.rmSync(path.join(root, name), { recursive: true, force: true });
+    } catch (error) {
+      // A locked or unreadable copy must never stop the brain from starting.
+      console.warn(`[ade] could not remove a stale dev account store (${name}): ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 }
 
