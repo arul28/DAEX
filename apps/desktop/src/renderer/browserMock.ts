@@ -7643,6 +7643,18 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
                 online: false,
               },
               ...browserMockOfflineMacAccountMachines(),
+              // `?mockConnectableMachine`: a Linux box online on the account
+              // and not connected here, so "Run on" and Add project offer it.
+              ...(browserMockFlag("mockConnectableMachine") ? [{
+                machineKey: "mk_build_box",
+                deviceId: "dev_build_box",
+                name: "build-box",
+                platform: "linux",
+                deviceType: "desktop",
+                reachableEndpoints: [{ kind: "relay" as const, url: `${DEFAULT_ADE_TUNNEL_RELAY_URL.replace(/^https:/, "wss:")}/connect/mk_build_box` }],
+                lastSeenAt: Date.now() - 20_000,
+                online: true,
+              }] : []),
             ] as AdeAccountMachine[]).filter(
               (machine) => !mockMachineWipes.has(machine.machineKey) && !mockRemovedMachines.has(machine.machineKey),
             ),
