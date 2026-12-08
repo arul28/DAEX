@@ -72211,14 +72211,16 @@ export function createAgentChatService(args: {
         // this turn and gave the chat away.
         if (managed.runtime !== runtime) return { kind: "settled" };
       }
+      // The record settles after the turn's terminal events, so a Resume
+      // offer (`turn_resumable`, announced on the next save) lands after them.
       if (runtime.interrupted || resultStatus === "cancelled") {
-        settleResumableTurn("stopped");
         markSessionIdleWithFreshCache(managed);
         cancelQueuedSteers(managed, runtime, "interrupted");
         // A Stop that kept the queue runs it next (`keepQueueThroughStop`).
         if (takeQueueKeptByStop(runtime)) shouldDeliverQueuedSteer = true;
         emitChatEvent(managed, { type: "status", turnStatus: "interrupted", turnId });
         emitChatEvent(managed, { ...doneEvent, status: "interrupted" });
+        settleResumableTurn("stopped");
       } else if (resultStatus === "error" || doneEvent.status === "failed") {
         // The run's own error, beside the one its stream reported (onEvent),
         // classified the way a thrown failure is.
@@ -72226,7 +72228,6 @@ export function createAgentChatService(args: {
         if (resultError && !cursorFailureOffersResume(classifyCursorTurnFailure(managed, new Error(resultError)))) {
           runtime.failureWithoutResumeTurnId = turnId;
         }
-        settleResumableTurn("failed");
         markSessionIdleWithFreshCache(managed);
         // A failed compaction says nothing about the messages queued behind it,
         // so they still go, with the full chat.
@@ -72234,6 +72235,7 @@ export function createAgentChatService(args: {
         else cancelQueuedSteers(managed, runtime, "failed");
         emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
         emitChatEvent(managed, doneEvent);
+        settleResumableTurn("failed");
       } else {
         settleResumableTurn(null);
         markSessionIdleWithFreshCache(managed);
@@ -72273,11 +72275,9 @@ export function createAgentChatService(args: {
       if (ownsChat) {
         const classified = runtime.interrupted ? null : classifyCursorTurnFailure(managed, error);
         if (classified && !cursorFailureOffersResume(classified)) runtime.failureWithoutResumeTurnId = turnId;
-        settleResumableTurn(
-          runtime.interrupted
-            ? "stopped"
-            : isCursorSdkWorkerExitText(readErrorMessage(error)) ? "worker_exit" : "failed",
-        );
+        const resumableReason = runtime.interrupted
+          ? "stopped" as const
+          : isCursorSdkWorkerExitText(readErrorMessage(error)) ? "worker_exit" as const : "failed" as const;
         if (classified) holdQueueIfUsageLimitFailure(managed, classified);
         cancelQueuedSteers(managed, runtime, runtime.interrupted ? "interrupted" : "failed");
         // A Stop that kept the queue runs it next (`keepQueueThroughStop`).
@@ -72289,6 +72289,8 @@ export function createAgentChatService(args: {
         } else {
           emitCursorTurnFailed(managed, { turnId, turnModel, turnModelId }, classified);
         }
+        // After the terminal events: the Resume offer follows them.
+        settleResumableTurn(resumableReason);
         persistChatState(managed);
       }
       // The terminal set for this turn has now been emitted; the tag stops the

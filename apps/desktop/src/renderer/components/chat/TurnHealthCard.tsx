@@ -133,7 +133,10 @@ export function TurnHealthCard({
     : recovery?.state === "recovering" ? recovery.action : null;
   const errorText = click?.errorMessage ?? (recovery?.state === "failed" ? recovery.message : null);
   const waitingOnYou = health.type === "turn_health" && health.reason === "waiting_on_input" && health.supportedActions.length === 0;
-  const actionsLive = health.supportedActions.length > 0 && !(health.type === "turn_health" && turnEnded);
+  // The host withdraws a Resume offer the moment the resume takes the chat;
+  // the action under way keeps its busy button until it settles.
+  const actionsLive = (health.supportedActions.length > 0 || busyAction != null)
+    && !(health.type === "turn_health" && turnEnded && busyAction == null);
 
   const recover = useCallback((action: AgentChatTurnRecoveryAction) => {
     if (!targetSessionId || !onRecover) return;
@@ -160,7 +163,7 @@ export function TurnHealthCard({
   }
 
   const actions: CardAction[] = ACTION_ORDER
-    .filter((action) => health.supportedActions.includes(action))
+    .filter((action) => health.supportedActions.includes(action) || action === busyAction)
     .map((action) => ({
       id: action,
       ...actionLabels(action, agent),
