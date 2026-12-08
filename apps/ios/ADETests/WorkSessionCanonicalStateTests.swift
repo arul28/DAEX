@@ -1186,6 +1186,30 @@ final class WorkSessionCanonicalStateTests: XCTestCase {
     XCTAssertEqual(groups[0].label, "Pending sync")
     XCTAssertFalse(groups[0].isOrphaned)
 
+    // By-status grouping and the Duo Kanban board must never file a pending-sync row under Done.
+    let byStatusGroups = workSessionGroups(
+      organization: .byStatus,
+      sessions: [optimistic],
+      chatSummaries: [:],
+      archivedSessionIds: [],
+      orderedLanes: [],
+      now: now
+    )
+    XCTAssertEqual(byStatusGroups.count, 1)
+    XCTAssertEqual(byStatusGroups[0].id, workPendingSyncSectionId)
+    XCTAssertEqual(byStatusGroups[0].label, "Pending sync")
+
+    let board = duoWorkBoardColumns(
+      sessions: [optimistic],
+      chatSummaries: [:],
+      archivedSessionIds: [],
+      laneWaitingReasonByLaneId: [:],
+      busySubagentParentIds: [],
+      now: now
+    )
+    XCTAssertEqual(board.columns.first(where: { $0.filter == .waiting })?.sessions.map(\.id), [optimistic.id])
+    XCTAssertTrue(board.columns.first(where: { $0.filter == .done })?.sessions.isEmpty ?? true)
+
     // Orphan lane label sanitizer strips composite fleet prefixes while keeping real names.
     XCTAssertEqual(workSanitizedOrphanLaneLabel(nil, fallback: remoteLaneId), "lane-42")
     XCTAssertEqual(workSanitizedOrphanLaneLabel(remoteLaneId, fallback: remoteLaneId), "lane-42")

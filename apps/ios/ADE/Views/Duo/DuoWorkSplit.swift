@@ -344,6 +344,10 @@ func duoWorkBoardColumns(
   var buckets: [WorkSessionStatusFilter: [TerminalSessionSummary]] = [:]
   var reasons: [String: WorkBoardWaitingReason] = [:]
   for session in sessions where !archivedSessionIds.contains(session.id) {
+    if workIsPendingChatCreationSession(session) {
+      buckets[.waiting, default: []].append(session)
+      continue
+    }
     let phase = workCanonicalSessionState(
       session: session,
       summary: chatSummaries[session.id],

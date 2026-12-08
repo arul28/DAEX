@@ -33410,7 +33410,7 @@ extension SyncService {
   /// Automatically shifts focus to a live fleet machine holding the same
   /// repository/project when the focused machine drops offline past its
   /// reconnect window (or is disconnected) while the user is inside a project.
-  private func attemptOfflineFailoverIfNeeded(now: Date) {
+  func attemptOfflineFailoverIfNeeded(now: Date = Date()) {
     guard offlineFailoverTask == nil, let activeProject else { return }
     let target = syncOfflineFailoverTarget(
       inActiveProject: !shouldShowProjectHub,

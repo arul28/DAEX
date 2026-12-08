@@ -1039,6 +1039,7 @@ func workSessionGroupsByStatus(
   now: Date = Date()
 ) -> [WorkSessionGroup] {
   var needsYou: [TerminalSessionSummary] = []
+  var pendingSync: [TerminalSessionSummary] = []
   var working: [TerminalSessionSummary] = []
   var waiting: [TerminalSessionSummary] = []
   var done: [TerminalSessionSummary] = []
@@ -1046,6 +1047,10 @@ func workSessionGroupsByStatus(
   var archived: [TerminalSessionSummary] = []
 
   for session in sessions {
+    if workIsPendingChatCreationSession(session) {
+      pendingSync.append(session)
+      continue
+    }
     if archivedSessionIds.contains(session.id) {
       archived.append(session)
       continue
@@ -1117,6 +1122,9 @@ func workSessionGroupsByStatus(
   // the same trade `workSettledSectionId` documents.
   if !needsYou.isEmpty {
     groups.append(WorkSessionGroup(id: "status:awaiting", label: WorkSessionStatusFilter.needsYou.title, icon: .statusDot, tint: ADEColor.warning, sessions: needsYou))
+  }
+  if !pendingSync.isEmpty {
+    groups.append(WorkSessionGroup(id: workPendingSyncSectionId, label: "Pending sync", icon: .pendingSync, tint: ADEColor.textMuted, sessions: pendingSync))
   }
   if !pinned.isEmpty {
     groups.append(WorkSessionGroup(id: "status:pinned", label: "Pinned", icon: .statusDot, tint: ADEColor.accent, sessions: pinned))
