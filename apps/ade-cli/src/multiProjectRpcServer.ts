@@ -4247,7 +4247,9 @@ export function createMultiProjectRpcRequestHandler(
       // (`machineUpdateInFlight.ts`).
       return await joinOrStartMachineUpdate(async () => {
         const { runMachineUpdateAndRestart } = await import("./services/runtime/machineUpdateAndRestart");
-        return await runMachineUpdateAndRestart(controls, targetVersion, requestedBy);
+        return await runMachineUpdateAndRestart(controls, targetVersion, requestedBy, {
+          updateOnly: params.updateOnly === true,
+        });
       });
     }
 

@@ -482,7 +482,7 @@ import {
   parseBuiltInBrowserApprovalPending,
 } from "../../desktop/src/shared/types/builtInBrowser";
 import { parseLinearGraphQLInput } from "../../desktop/src/main/services/cto/linearGraphQLInput";
-import { longRunningLocalRuntimeActionTimeoutMs } from "../../desktop/src/main/services/localRuntime/localRuntimeTimeoutPolicy";
+import { longRunningLocalRuntimeActionTimeoutMs, REMOTE_MACHINE_UPDATE_TIMEOUT_MS } from "../../desktop/src/main/services/localRuntime/localRuntimeTimeoutPolicy";
 import { CARD_REQUEST_DEFAULT_TIMEOUT_MS } from "../../desktop/src/main/services/chat/chatCardRequest";
 import { CONNECT_PROVIDER_IDS, connectProviderSpec, isConnectProviderId } from "../../desktop/src/shared/integrationConnect";
 import { MCP_CATALOGUE } from "../../desktop/src/shared/mcpCatalogue";
@@ -1916,7 +1916,7 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
     $ daex settings find <words>                    Where a ${BRAND.NAME} setting or page is, as a link the chat shows as a chip
-    $ daex update status | check | install | dismiss Read auto-update state and drive install
+    $ daex update [--machine <name>]                Update ${BRAND.NAME} on this machine (or another one) and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
     $ daex actions list | describe | run | status | wait  Escape hatch for every ${BRAND.NAME} service action
     $ daex cursor cloud agents | runs | artifacts | repos | models | me
@@ -5888,13 +5888,28 @@ ${SCOUTS_HELP_BODY}`,
   cursor: `${ADE_BANNER}
 ${CURSOR_CLOUD_HELP.cloud}`,
   update: `${ADE_BANNER}
-  Auto-update
+  Update
 
-  Auto-update commands query and drive ${BRAND.NAME} desktop's auto-updater. The desktop
-  app owns the updater process; CLI parity exists so agents can read state and,
-  when explicitly requested by the user, trigger a check, install, or dismiss
-  the post-install notice. quitAndInstall relaunches the desktop app and only
-  succeeds when status is "ready".
+  Update ${BRAND.NAME} on this machine, or on another machine of your account.
+  It is the "Update & restart" the phone and the desktop offer: an open
+  ${BRAND.NAME} app installs its own update; a machine with no app (a server, a
+  CLI-only install) updates its runtime. The brain then restarts, and the
+  chats it was running continue after the restart. With nothing newer on the
+  machine's track (Stable or Beta), nothing installs and nothing restarts.
+
+    $ daex update                                   Update this machine
+    $ daex update --machine <name>                  Update another machine of your account
+    $ daex update --version v1.2.140                Install that release (on the machine's own track)
+
+  If the brain on this machine does not start, run \`daex brain update\`: it
+  updates the runtime without the brain. Agents: update a machine only when the
+  person asks, because the restart stops its running turns until they continue.
+
+  Desktop app updater (the app's own socket):
+
+  Agents read the app's update state and, only when the user asks, check,
+  install, or dismiss the post-install notice. quitAndInstall relaunches the
+  desktop app and only succeeds when status is "ready".
 
     $ daex --socket update status --text            Read AutoUpdateSnapshot (status, version, progress, last failed install)
     $ daex --socket update check --text             Trigger a background update check
@@ -25938,8 +25953,65 @@ function buildLinearPlan(args: string[]): CliPlan {
   );
 }
 
-function buildUpdatePlan(args: string[]): CliPlan {
-  const sub = firstPositional(args) ?? "status";
+/**
+ * `daex update`: update DAEX on this machine, or on `--machine <name>`. It is
+ * the "Update & restart" the phone and the desktop offer
+ * (`machine.updateAndRestart`): the open app installs its own update, a
+ * machine with no app updates its standalone runtime, and the brain restarts.
+ * `updateOnly` makes "nothing newer" a no-op instead of a restart.
+ */
+function buildMachineUpdatePlan(args: string[]): CliPlan {
+  const version = readValue(args, ["--version", "--to"])?.trim() || null;
+  return {
+    kind: "execute",
+    label: "machine update",
+    machineOnly: true,
+    machineAutoStart: true,
+    // `machine.updateAndRestart` is CTO-only: the person's own terminal asserts it, as `daex logout` does.
+    connectRole: "cto",
+    // A download and an install take minutes; the brain answers before it restarts.
+    minTimeoutMs: REMOTE_MACHINE_UPDATE_TIMEOUT_MS,
+    steps: [{
+      key: "result",
+      method: "machine.updateAndRestart",
+      params: {
+        updateOnly: true,
+        ...(version ? { targetVersion: version } : {}),
+      },
+    }],
+    shapeResult: (values) => values.result,
+    exitCodeFromResult: (result) => (isRecord(result) && result.ok === false ? 1 : 0),
+    formatText: (value) => {
+      const result = isRecord(value) ? value : {};
+      const message = typeof result.message === "string" ? result.message : "Update requested.";
+      const failed = Array.isArray(result.steps)
+        ? result.steps.find((step) => isRecord(step) && step.status === "failed")
+        : null;
+      const lines = [message];
+      if (isRecord(failed) && typeof failed.detail === "string" && !message.includes(failed.detail)) {
+        lines.push(failed.detail);
+      }
+      if (typeof result.pendingVersion === "string" && result.pendingVersion) {
+        lines.push(`Check it with \`daex --version\` once the brain is back (about a minute).`);
+      }
+      if (typeof result.downloadUrl === "string" && result.downloadUrl) {
+        lines.push(`Download: ${result.downloadUrl}`);
+      }
+      return lines.join("\n");
+    },
+  };
+}
+
+function buildUpdatePlan(args: string[], options: Partial<Pick<GlobalOptions, "requireSocket">> = {}): CliPlan {
+  // The verb, with the value of `--version v1.2.140` not read as one.
+  const typed = firstPositional(args.filter((arg, index) =>
+    arg !== "--version" && arg !== "--to" && args[index - 1] !== "--version" && args[index - 1] !== "--to"));
+  // Without --socket, `daex update` is this machine's update. The desktop
+  // app's updater (status, check, install, dismiss) answers only on its socket.
+  if (!options.requireSocket && (typed == null || typed === "now" || typed === "install" || typed === "apply")) {
+    return buildMachineUpdatePlan(args);
+  }
+  const sub = typed ?? "status";
   if (sub === "actions")
     return {
       kind: "execute",
@@ -26511,7 +26583,7 @@ function versionOutput(): string {
   return `${BRAND.LEGACY_CLI} ${VERSION}\n`;
 }
 
-type CliPlanOptions = Pick<GlobalOptions, "socketPath" | "projectRoot"> & Partial<Pick<GlobalOptions, "json" | "machine" | "machineProject" | "machineWorkCopy">>;
+type CliPlanOptions = Pick<GlobalOptions, "socketPath" | "projectRoot"> & Partial<Pick<GlobalOptions, "json" | "machine" | "machineProject" | "machineWorkCopy" | "requireSocket">>;
 
 /**
  * The plan for `command`. When that fails with a usage error and a value flag
@@ -27045,7 +27117,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     primary === "auto-update" ||
     primary === "updates"
   )
-    return buildUpdatePlan(args);
+    return buildUpdatePlan(args, options);
   if (primary === "cursor") return buildCursorPlan(args);
   if (primary === "issue") return buildIssuePlan(args);
   if (primary === "jira") return buildJiraPlan(args);
@@ -28802,6 +28874,7 @@ function isMachineRuntimeScopedMethod(method: string): boolean {
     method === "exit" ||
     method === "runtime/info" ||
     method === "machineInfo.get" ||
+    method === "machine.updateAndRestart" ||
     method.startsWith("account.") ||
     method === "remoteMcp.call" ||
     method === "keepAwake.call" ||
@@ -46684,7 +46757,9 @@ async function executePlan(
         projectRoot: roots.projectRoot,
         workspaceRoot: roots.workspaceRoot,
         socketPath,
-        nextAction: plan.machineOnly
+        nextAction: plan.label === "machine update"
+          ? `Run \`daex brain update\`: it updates ${BRAND.NAME} on this machine without the brain.`
+          : plan.machineOnly
           ? `Start the machine-owned ${BRAND.NAME} brain with \`daex brain start\`, then retry.`
           : options.requireSocket
             ? `Open the ${BRAND.NAME} app for this channel, or run the \`daex\` on PATH in a ${BRAND.NAME} terminal or agent shell. \`--socket <endpoint>\` picks another brain.`

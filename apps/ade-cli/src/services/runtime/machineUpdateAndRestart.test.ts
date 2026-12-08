@@ -106,13 +106,16 @@ describe("runMachineUpdateAndRestart", () => {
   });
 
   it.each([
-    // [label, requested pin, the target the check is asked for, reply prefix]
-    ["the version it already runs", "1.2.55", "1.2.55", ""],
+    // [label, requested pin, the target the check is asked for, reply prefix, updateOnly]
+    ["the version it already runs", "1.2.55", "1.2.55", "", false],
     // An older desktop offered its own Beta build to a Stable machine. "Update"
     // never crosses tracks, so it checks this machine's own track instead, and
     // with nothing newer there it stays put rather than restarting for nothing.
-    ["a pin from the other track", "1.2.56-beta.2", null, "Stays on Stable. "],
-  ])("does not restart a machine asked for %s when nothing newer is on its track", async (_label, pin, checked, prefix) => {
+    ["a pin from the other track", "1.2.56-beta.2", null, "Stays on Stable. ", false],
+    // `daex update` names no version. It asks for an update, not the "fix a
+    // stuck machine" restart, so it must not stop every agent for nothing.
+    ["an update with no version named", null, null, "", true],
+  ] as const)("does not restart a machine asked for %s when nothing newer is on its track", async (_label, pin, checked, prefix, updateOnly) => {
     const checkForUpdate = vi.fn(async () => upToDate);
     const applyUpdate = vi.fn();
     const requestRestart = vi.fn(() => ({ ok: true, detail: "Restarting the background service." }));
@@ -120,6 +123,8 @@ describe("runMachineUpdateAndRestart", () => {
     const result = await runMachineUpdateAndRestart(
       { currentVersion: "1.2.55", selectedTrack: () => "stable", checkForUpdate, applyUpdate, requestRestart },
       pin,
+      null,
+      { updateOnly },
     );
 
     expect(result.ok).toBe(true);
@@ -247,6 +252,24 @@ describe("runMachineUpdateAndRestart with a desktop app open on the machine", ()
     expect(result.ok).toBe(true);
     expect(result.route).toBe("desktop_app");
     if (!restarted) expect(result.pendingVersion).toBeNull();
+    expect(deps.applyUpdate).not.toHaveBeenCalled();
+    expect(deps.requestRestart).toHaveBeenCalledTimes(restarted ? 1 : 0);
+  });
+
+  it.each([
+    // `daex update` with the app already current: nothing to install, so the
+    // brain on the app's version keeps running. The plain button still restarts.
+    ["an update (`daex update`)", false, true],
+    ["the plain restart button", true, false],
+  ])("with no version named and the app current, %s restarts: %s", async (_label, restarted, updateOnly) => {
+    const deps = standaloneDeps();
+    const result = await runMachineUpdateAndRestart(
+      { ...deps, currentVersion: "1.2.50", requestDesktopAppUpdate: async () => appAnswer("already_current", null) },
+      null,
+      null,
+      { updateOnly },
+    );
+    expect(result.ok).toBe(true);
     expect(deps.applyUpdate).not.toHaveBeenCalled();
     expect(deps.requestRestart).toHaveBeenCalledTimes(restarted ? 1 : 0);
   });
