@@ -100,8 +100,8 @@ const CHECK_STATUS = /^gh\s+(?:pr\s+checks|run\s+(?:view|list)|pr\s+view\b.*(?:c
 const WATCH_SEGMENT = /^(?:gh\s+(?:pr\s+checks\b.*--watch|run\s+watch)|ADE\s+chat\s+wait|watch\s+-n)\b/;
 const DRIVE_APP = /^(?:ADE\s+(?:app-control|browser|mac-desktop|apple|ios-sim|proof)|agent-browser)\b/;
 const REVIEW_READ = /^gh\s+(?:pr\s+diff|api\s+\S*(?:comments|reviews))/;
-/** The agent reporting its own status (`ade chat activity|note|ask`). */
-const ADE_STATUS_COMMAND = /^ADE\s+chat\s+(?:activity|note|ask)\b/;
+/** The agent reporting its own status (`ade chat activity|note|ask`) or quiet ledger (`ade ledger`). */
+const ADE_STATUS_COMMAND = /^ADE\s+(?:chat\s+(?:activity|note|ask)|ledger)\b/;
 
 /** Prefixes that run the real command after them: `sudo -E`, `npx --yes`, `FOO=1`, `python -m`. */
 const COMMAND_PREFIX = new RegExp(

@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
 import { ADE_SESSION_STATUS_PROTOCOL_GUIDANCE } from "../../../shared/adeCliGuidance";
-import { ADE_AGENT_LEDGER_GUIDANCE, isAgentLedgerPromptEnabled } from "../../../shared/agentLedger";
+import { ADE_CURSOR_AGENT_LEDGER_GUIDANCE, isAgentLedgerPromptEnabled } from "../../../shared/agentLedger";
 import { buildNativeSubagentRoutingGuidance } from "../ai/tools/systemPrompt";
 
 const TOTAL_BUDGET_BYTES = 3 * 1024;
@@ -149,15 +149,6 @@ export const buildCursorSdkSystemPrompt = (
     truncated: false,
   });
 
-  if (isAgentLedgerPromptEnabled()) {
-    blocks.push(ADE_AGENT_LEDGER_GUIDANCE);
-    sections.push({
-      name: "agent-ledger",
-      bytes: ADE_AGENT_LEDGER_GUIDANCE.length,
-      truncated: false,
-    });
-  }
-
   const cli = (inputs.cliHelpDigest ?? "").trim();
   if (cli.length) {
     const cliClean = collapseBlankLines(cli);
@@ -195,6 +186,21 @@ export const buildCursorSdkSystemPrompt = (
       const rulesT = truncateFromEnd(cleaned, RULES_BUDGET);
       blocks.push(`## Project agent rules\n${rulesT.value}`);
       sections.push({ name: "rules", bytes: rulesT.value.length, truncated: rulesT.truncated });
+    }
+  }
+
+  // Opt-in background ledger hint: appended last and only when it fits inside
+  // the 3 KB total budget so it never evicts control protocol, subagent
+  // routing, or project rules.
+  if (isAgentLedgerPromptEnabled()) {
+    const usedBytes = blocks.join("\n\n").length;
+    if (usedBytes + 2 + ADE_CURSOR_AGENT_LEDGER_GUIDANCE.length <= TOTAL_BUDGET_BYTES) {
+      blocks.push(ADE_CURSOR_AGENT_LEDGER_GUIDANCE);
+      sections.push({
+        name: "agent-ledger",
+        bytes: ADE_CURSOR_AGENT_LEDGER_GUIDANCE.length,
+        truncated: false,
+      });
     }
   }
 

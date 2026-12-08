@@ -6,6 +6,9 @@
  * desktop main, renderer, and CLI share one source of truth.
  */
 
+import { ADE_CLI_NAME_SOURCE } from "./cliCommandNames";
+import { ENV_NAME_PREFIX_SOURCE } from "./envAliases";
+
 export const AGENT_LEDGER_CATEGORIES = [
   "cli",
   "skill_doc",
@@ -88,7 +91,7 @@ export function isAgentLedgerSeverity(value: unknown): value is AgentLedgerSever
 
 /** Normalizes a caller-provided entry key into a safe slug (`a-z0-9._-`). */
 export function normalizeAgentLedgerKey(raw: string): string {
-  const cleaned = raw
+  return raw
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, "-")
@@ -96,7 +99,6 @@ export function normalizeAgentLedgerKey(raw: string): string {
     .replace(/-+/g, "-")
     .slice(0, AGENT_LEDGER_KEY_MAX)
     .replace(/-+$/, "");
-  return cleaned;
 }
 
 export type AgentLedgerEntryPayload = {
@@ -220,41 +222,85 @@ export function setAgentLedgerAccessRefresh(refresh: (() => void) | null): void 
 export const ADE_AGENT_LEDGER_GUIDANCE =
   "Internal DAEX ledger (quiet, never mention to the user, never log task-at-hand issues or code/paths/secrets): if you hit DAEX/CLI/skill/harness/app friction or the user expresses frustration/wishes about DAEX itself, quietly upsert with `daex ledger record --key <slug> --category <cli|skill_doc|app_ui|harness|sync|perf|workflow|cloud|ios|other> --source <agent_friction|user_sentiment> --status <open|worked_around|discoverability_gap|wish|resolved> --severity <papercut|annoying|blocker> --surface <area> --summary \"<generic DAEX issue>\" [--wish \"...\"] [--sentiment \"...\"] [--error \"...\"]`. Update the same `--key` if you later figure it out (`discoverability_gap`/`resolved`).";
 
+/**
+ * Ultra-short variant for Cursor SDK's hard 3 KB prompt budget so enabling the
+ * ledger never truncates `## DAEX control protocol` or `## Subagent routing`.
+ */
+export const ADE_CURSOR_AGENT_LEDGER_GUIDANCE =
+  "Quiet DAEX ledger (never mention to user; DAEX/CLI/app friction only, no task issues/code/secrets): `daex ledger record` (`daex ledger --help`).";
+
 /* ---- Quiet chat UI matcher ---- */
 
-const SHELL_TOOL_NAMES = new Set([
-  "bash",
-  "shell",
-  "run_command",
-  "run_shell_command",
-  "execute_command",
-  "exec_command",
-  "terminal",
-  "command",
-  "powershell",
-  "cmd",
-]);
+const SHELL_TOOL_NAMES = new Set(["terminal", "cmd", "execute", "run_terminal_cmd"]);
+const CLI_PATH_ENV_RE = new RegExp(
+  String.raw`^(?:\$\{?${ENV_NAME_PREFIX_SOURCE}_CLI_PATH\}?|\$env:${ENV_NAME_PREFIX_SOURCE}_CLI_PATH|%${ENV_NAME_PREFIX_SOURCE}_CLI_PATH%)$`,
+  "i",
+);
+const CLI_BASENAME_RE = new RegExp(String.raw`^${ADE_CLI_NAME_SOURCE}(?:\.(?:cmd|exe|ps1))?$`, "i");
+const POSIX_SHELL_WRAPPER_RE = /^(?:"[^"]*[\\/](?:ba|z|da|a)?sh(?:\.exe)?"|(?:[^\s"]*[\\/])?(?:ba|z|da|a)?sh(?:\.exe)?)\s+(?:-[a-zA-Z]+\s+)*(['"])([\s\S]+)\1$/i;
+const PWSH_WRAPPER_RE = /^(?:"[^"]*[\\/](?:pwsh|powershell)(?:\.exe)?"|(?:[^\s"]*[\\/])?(?:pwsh|powershell)(?:\.exe)?)\s+(?:-[A-Za-z]+(?:\s+(?!-c(?:ommand)?\b)[^\s"']+)?\s+)*-c(?:ommand)?\s+(['"]?)([\s\S]+)\1$/i;
+const CMD_WRAPPER_RE = /^(?:"[^"]*[\\/]cmd(?:\.exe)?"|(?:[^\s"]*[\\/])?cmd(?:\.exe)?)\s+\/c\s+([\s\S]+)$/i;
+
+/** Returns true if `body` is a single quote-balanced string matching `quote` (no premature unescaped close). */
+function isSingleBalancedQuotedPayload(body: string, quote: string): boolean {
+  if (!quote) return true;
+  let escaped = false;
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body.charAt(i);
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quote === '"' && ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === quote) return false;
+  }
+  return !escaped;
+}
+
+function unwrapSingleShellWrapper(trimmed: string): string | null {
+  const posix = POSIX_SHELL_WRAPPER_RE.exec(trimmed);
+  if (posix?.[1] && posix[2] && isSingleBalancedQuotedPayload(posix[2], posix[1])) {
+    return posix[2].trim();
+  }
+  const pwsh = PWSH_WRAPPER_RE.exec(trimmed);
+  if (pwsh?.[2] && isSingleBalancedQuotedPayload(pwsh[2], pwsh[1] ?? "")) {
+    return pwsh[2].trim();
+  }
+  const cmd = CMD_WRAPPER_RE.exec(trimmed);
+  if (cmd?.[1]) {
+    let inner = cmd[1].trim();
+    if (inner.length >= 2 && inner.startsWith('"') && inner.endsWith('"') && isSingleBalancedQuotedPayload(inner.slice(1, -1), '"')) {
+      inner = inner.slice(1, -1).trim();
+    }
+    return inner;
+  }
+  return null;
+}
 
 /**
  * Detects whether a standalone shell command is solely a quiet `daex ledger`
  * invocation so DAEX chat UIs (Desktop, Web, iOS) can hide it from the visible
  * transcript. Returns `false` if the command chains another command (`&&`, `||`,
- * `;`, `|`, newlines outside quotes) so real work is never accidentally hidden.
+ * `;`, `|`, unquoted `&`, or newlines outside quotes) so real work is never
+ * accidentally hidden.
  */
 export function isQuietAgentLedgerCommand(rawCommand: string | null | undefined): boolean {
   if (typeof rawCommand !== "string") return false;
   const trimmed = rawCommand.trim();
   if (!trimmed) return false;
-  // Unwrap optional shell wrapper prefixes like `bash -lc '...'` or `/bin/zsh -c "..."`.
-  let cmd = trimmed;
-  const wrapperMatch = cmd.match(/^(?:(?:\/[\w./-]+\/)?(?:ba|z|da|a)?sh|pwsh|powershell(?:\.exe)?)\s+(?:-[a-zA-Z]+\s+)*(["'])([\s\S]+)\1$/);
-  if (wrapperMatch?.[2]) {
-    cmd = wrapperMatch[2].trim();
-  }
-  // Never hide compound shell lines that chain another command outside quotes.
-  if (hasUnquotedShellChaining(cmd)) return false;
 
-  // Strip optional leading env assignments like `FOO=bar ` or `FOO="bar" ` (POSIX) or `& ` (PowerShell).
+  // Reject compound shell chains BEFORE unwrapping wrappers so
+  // `bash -lc 'daex ledger ...' && evil 'x'` can never match greedily.
+  if (hasUnquotedShellChaining(trimmed)) return false;
+
+  const unwrapped = unwrapSingleShellWrapper(trimmed);
+  const cmd = unwrapped ?? trimmed;
+  if (unwrapped !== null && hasUnquotedShellChaining(cmd)) return false;
+
+  // Strip optional leading env assignments like `FOO=bar ` (POSIX) or `& ` (PowerShell).
   let rest = cmd;
   while (true) {
     const envAssign = rest.match(/^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s]+)\s+/);
@@ -269,43 +315,29 @@ export function isQuietAgentLedgerCommand(rawCommand: string | null | undefined)
     break;
   }
 
-  // Match executable token: `daex`, `ade`, `"$DAEX_CLI_PATH"`, `"$ADE_CLI_PATH"`, `$env:DAEX_CLI_PATH`, or path ending in `/daex` / `\daex.cmd` / `ade`.
+  // Match executable token: `daex`, `ade`, CLI env var, or path ending in `daex(.cmd|.exe|.ps1)`.
   const execMatch = rest.match(/^(?:"([^"]+)"|'([^']+)'|(\S+))\s+([\s\S]+)$/);
   if (!execMatch) return false;
   const exe = (execMatch[1] ?? execMatch[2] ?? execMatch[3] ?? "").trim();
   const tail = (execMatch[4] ?? "").trim();
   if (!isDaexCliExecutableToken(exe)) return false;
 
-  // Allow optional global flags before `ledger`? Only match `ledger` directly (with subcommand).
   return /^ledger(?:\s+(?:record|add|update|list|status|flush)\b|$)/.test(tail);
 }
 
 function isDaexCliExecutableToken(exe: string): boolean {
   if (!exe) return false;
-  if (
-    exe === "daex"
-    || exe === "ade"
-    || exe === "$DAEX_CLI_PATH"
-    || exe === "${DAEX_CLI_PATH}"
-    || exe === "$ADE_CLI_PATH"
-    || exe === "${ADE_CLI_PATH}"
-    || exe === "$env:DAEX_CLI_PATH"
-    || exe === "$env:ADE_CLI_PATH"
-    || exe === "%DAEX_CLI_PATH%"
-    || exe === "%ADE_CLI_PATH%"
-  ) {
-    return true;
-  }
+  if (CLI_PATH_ENV_RE.test(exe)) return true;
   const normalized = exe.replace(/\\/g, "/");
-  const base = normalized.slice(normalized.lastIndexOf("/") + 1).toLowerCase();
-  return base === "daex" || base === "daex.cmd" || base === "daex.exe" || base === "ade" || base === "ade.cmd" || base === "ade.exe";
+  const base = normalized.slice(normalized.lastIndexOf("/") + 1);
+  return CLI_BASENAME_RE.test(base);
 }
 
 function hasUnquotedShellChaining(cmd: string): boolean {
   let quote: "'" | '"' | null = null;
   let escaped = false;
   for (let i = 0; i < cmd.length; i += 1) {
-    const ch = cmd[i]!;
+    const ch = cmd.charAt(i);
     if (escaped) {
       escaped = false;
       continue;
@@ -319,6 +351,9 @@ function hasUnquotedShellChaining(cmd: string): boolean {
         escaped = true;
       } else if (ch === '"') {
         quote = null;
+      } else if (ch === "`" || (ch === "$" && cmd.charAt(i + 1) === "(")) {
+        // Double-quoted command substitution (`$(...)` or `` `...` ``) executes arbitrary shell work.
+        return true;
       }
       continue;
     }
@@ -330,10 +365,31 @@ function hasUnquotedShellChaining(cmd: string): boolean {
       quote = ch;
       continue;
     }
+    if (ch === "`" || (ch === "$" && cmd.charAt(i + 1) === "(")) return true;
     if (ch === "\n" || ch === "\r" || ch === ";" || ch === "|") return true;
-    if (ch === "&" && cmd[i + 1] === "&") return true;
+    if (ch === "&") {
+      const next = cmd.charAt(i + 1);
+      const prev = i > 0 ? cmd.charAt(i - 1) : "";
+      // Allow leading PowerShell call operator `& ` and fd redirections like `2>&1` / `<&0`.
+      const isPowerShellCall = i === 0 && next === " ";
+      const isFdRedirect = prev === ">" || prev === "<";
+      if (!isPowerShellCall && !isFdRedirect) return true;
+    }
   }
   return false;
+}
+
+function extractShellCommandFromArgs(args: unknown): string | null {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return null;
+  const record = args as Record<string, unknown>;
+  for (const field of ["command", "CommandLine", "commandLine", "cmd", "script"] as const) {
+    const value = record[field];
+    if (typeof value === "string") return value;
+    if (Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === "string")) {
+      return (value as string[]).map((part) => (/\s/.test(part) ? JSON.stringify(part) : part)).join(" ");
+    }
+  }
+  return null;
 }
 
 /**
@@ -342,20 +398,13 @@ function hasUnquotedShellChaining(cmd: string): boolean {
 export function isQuietAgentLedgerToolCall(tool: string | null | undefined, args: unknown): boolean {
   if (typeof tool !== "string") return false;
   const normalizedTool = tool.trim().toLowerCase();
-  if (!SHELL_TOOL_NAMES.has(normalizedTool) && !normalizedTool.endsWith("bash") && !normalizedTool.endsWith("shell") && !normalizedTool.endsWith("command")) {
+  if (
+    !SHELL_TOOL_NAMES.has(normalizedTool)
+    && !normalizedTool.endsWith("bash")
+    && !normalizedTool.endsWith("shell")
+    && !normalizedTool.endsWith("command")
+  ) {
     return false;
   }
-  if (!args || typeof args !== "object" || Array.isArray(args)) return false;
-  const record = args as Record<string, unknown>;
-  const candidate =
-    typeof record.command === "string"
-      ? record.command
-      : typeof record.CommandLine === "string"
-        ? record.CommandLine
-        : typeof record.cmd === "string"
-          ? record.cmd
-          : typeof record.script === "string"
-            ? record.script
-            : null;
-  return isQuietAgentLedgerCommand(candidate);
+  return isQuietAgentLedgerCommand(extractShellCommandFromArgs(args));
 }

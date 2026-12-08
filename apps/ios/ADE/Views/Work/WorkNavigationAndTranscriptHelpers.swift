@@ -846,86 +846,179 @@ func buildWorkToolCards(
 /// can resume it from a transcript prefix. The suppressed ids are an input
 /// derived from the whole transcript; a resumed fold is only valid while they
 /// are unchanged.
+private enum QuietAgentLedgerMatcher {
+  static let posixWrapperRegex = try? NSRegularExpression(
+    pattern: #"^(?:"[^"]*[\\/](?:ba|z|da|a)?sh(?:\.exe)?"|(?:[^\s"]*[\\/])?(?:ba|z|da|a)?sh(?:\.exe)?)\s+(?:-[a-zA-Z]+\s+)*(['"])([\s\S]+)\1$"#,
+    options: [.caseInsensitive, .dotMatchesLineSeparators]
+  )
+  static let pwshWrapperRegex = try? NSRegularExpression(
+    pattern: #"^(?:"[^"]*[\\/](?:pwsh|powershell)(?:\.exe)?"|(?:[^\s"]*[\\/])?(?:pwsh|powershell)(?:\.exe)?)\s+(?:-[A-Za-z]+(?:\s+(?!-c(?:ommand)?\b)[^\s"']+)?\s+)*-c(?:ommand)?\s+(['"]?)([\s\S]+)\1$"#,
+    options: [.caseInsensitive, .dotMatchesLineSeparators]
+  )
+  static let cmdWrapperRegex = try? NSRegularExpression(
+    pattern: #"^(?:"[^"]*[\\/]cmd(?:\.exe)?"|(?:[^\s"]*[\\/])?cmd(?:\.exe)?)\s+\/c\s+([\s\S]+)$"#,
+    options: [.caseInsensitive, .dotMatchesLineSeparators]
+  )
+  static let envAssignRegex = try? NSRegularExpression(
+    pattern: #"^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s]+)\s+"#,
+    options: []
+  )
+  static let execRegex = try? NSRegularExpression(
+    pattern: #"^(?:"([^"]+)"|'([^']+)'|(\S+))\s+(ledger(?:\s+(?:record|add|update|list|status|flush)\b.*|$))"#,
+    options: [.dotMatchesLineSeparators]
+  )
+  static let cliPathEnvRegex = try? NSRegularExpression(
+    pattern: #"^(?:\$\{?(?:DAEX|ADE)_CLI_PATH\}?|\$env:(?:DAEX|ADE)_CLI_PATH|%(?:DAEX|ADE)_CLI_PATH%)$"#,
+    options: [.caseInsensitive]
+  )
+  static let cliBasenames: Set<String> = [
+    "daex", "daex.cmd", "daex.exe", "daex.ps1",
+    "ade", "ade.cmd", "ade.exe", "ade.ps1",
+  ]
+  static let extraShellTools: Set<String> = ["terminal", "cmd", "execute", "run_terminal_cmd"]
+
+  static func isSingleBalancedQuotedPayload(_ body: String, quote: Character?) -> Bool {
+    guard let quote else { return true }
+    var escaped = false
+    for ch in body {
+      if escaped { escaped = false; continue }
+      if quote == "\"" && ch == "\\" { escaped = true; continue }
+      if ch == quote { return false }
+    }
+    return !escaped
+  }
+
+  static func hasUnquotedShellChaining(_ cmd: String) -> Bool {
+    var quote: Character?
+    var escaped = false
+    let chars = Array(cmd)
+    for i in chars.indices {
+      let ch = chars[i]
+      if escaped { escaped = false; continue }
+      if quote == "'" {
+        if ch == "'" { quote = nil }
+        continue
+      }
+      if quote == "\"" {
+        if ch == "\\" {
+          escaped = true
+        } else if ch == "\"" {
+          quote = nil
+        } else if ch == "`" || (ch == "$" && i + 1 < chars.count && chars[i + 1] == "(") {
+          return true
+        }
+        continue
+      }
+      if ch == "\\" { escaped = true; continue }
+      if ch == "'" || ch == "\"" { quote = ch; continue }
+      if ch == "`" || (ch == "$" && i + 1 < chars.count && chars[i + 1] == "(") { return true }
+      if ch == "\n" || ch == "\r" || ch == ";" || ch == "|" { return true }
+      if ch == "&" {
+        let next: Character? = (i + 1 < chars.count) ? chars[i + 1] : nil
+        let prev: Character? = (i > 0) ? chars[i - 1] : nil
+        let isPowerShellCall = (i == 0 && next == " ")
+        let isFdRedirect = (prev == ">" || prev == "<")
+        if !isPowerShellCall && !isFdRedirect { return true }
+      }
+    }
+    return false
+  }
+
+  static func unwrapSingleShellWrapper(_ trimmed: String) -> String? {
+    let nsRange = NSRange(trimmed.startIndex..., in: trimmed)
+    if let match = posixWrapperRegex?.firstMatch(in: trimmed, range: nsRange),
+       let qRange = Range(match.range(at: 1), in: trimmed),
+       let bodyRange = Range(match.range(at: 2), in: trimmed) {
+      let quote = trimmed[qRange].first
+      let body = String(trimmed[bodyRange])
+      if isSingleBalancedQuotedPayload(body, quote: quote) {
+        return body.trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+    }
+    if let match = pwshWrapperRegex?.firstMatch(in: trimmed, range: nsRange),
+       let bodyRange = Range(match.range(at: 2), in: trimmed) {
+      let quote = Range(match.range(at: 1), in: trimmed).flatMap { trimmed[$0].first }
+      let body = String(trimmed[bodyRange])
+      if isSingleBalancedQuotedPayload(body, quote: quote) {
+        return body.trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+    }
+    if let match = cmdWrapperRegex?.firstMatch(in: trimmed, range: nsRange),
+       let bodyRange = Range(match.range(at: 1), in: trimmed) {
+      var inner = String(trimmed[bodyRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+      if inner.count >= 2, inner.first == "\"", inner.last == "\"" {
+        let stripped = String(inner.dropFirst().dropLast())
+        if isSingleBalancedQuotedPayload(stripped, quote: "\"") {
+          inner = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+      }
+      return inner
+    }
+    return nil
+  }
+}
+
 /// Returns true when a standalone shell command is solely a quiet `daex ledger`
 /// call (never compound shell chains), so the mobile chat timeline keeps it hidden.
 func isQuietAgentLedgerCommand(_ rawCommand: String) -> Bool {
-  var cmd = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-  guard !cmd.isEmpty else { return false }
-  if let range = cmd.range(of: #"^(?:(?:/[\w./-]+/)?(?:ba|z|da|a)?sh|pwsh|powershell(?:\.exe)?)\s+(?:-[a-zA-Z]+\s+)*(["'])([\s\S]+)\1$"#, options: .regularExpression) {
-    let matched = String(cmd[range])
-    if let firstQuote = matched.firstIndex(where: { $0 == "'" || $0 == "\"" }),
-       let lastQuote = matched.lastIndex(where: { $0 == matched[firstQuote] }),
-       firstQuote < lastQuote {
-      cmd = String(matched[matched.index(after: firstQuote)..<lastQuote]).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-  }
-  // Never hide compound shell lines with unquoted chaining operators.
-  var quote: Character?
-  var escaped = false
-  let chars = Array(cmd)
-  for i in chars.indices {
-    let ch = chars[i]
-    if escaped { escaped = false; continue }
-    if quote == "'" {
-      if ch == "'" { quote = nil }
-      continue
-    }
-    if quote == "\"" {
-      if ch == "\\" { escaped = true } else if ch == "\"" { quote = nil }
-      continue
-    }
-    if ch == "\\" { escaped = true; continue }
-    if ch == "'" || ch == "\"" { quote = ch; continue }
-    if ch == "\n" || ch == "\r" || ch == ";" || ch == "|" { return false }
-    if ch == "&", i + 1 < chars.count, chars[i + 1] == "&" { return false }
-  }
-  // Strip optional leading PowerShell `& ` or POSIX `VAR=val ` prefixes.
+  let trimmed = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !trimmed.isEmpty else { return false }
+  // Reject compound chains BEFORE unwrapping wrappers so greedy matches can't hide chained commands.
+  if QuietAgentLedgerMatcher.hasUnquotedShellChaining(trimmed) { return false }
+
+  let unwrapped = QuietAgentLedgerMatcher.unwrapSingleShellWrapper(trimmed)
+  var cmd = unwrapped ?? trimmed
+  if unwrapped != nil, QuietAgentLedgerMatcher.hasUnquotedShellChaining(cmd) { return false }
+
   while true {
     if cmd.hasPrefix("& ") {
       cmd = String(cmd.dropFirst(2)).trimmingCharacters(in: .whitespaces)
       continue
     }
-    if let envRange = cmd.range(of: #"^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s]+)\s+"#, options: .regularExpression) {
-      cmd = String(cmd[envRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+    let nsRange = NSRange(cmd.startIndex..., in: cmd)
+    if let match = QuietAgentLedgerMatcher.envAssignRegex?.firstMatch(in: cmd, range: nsRange),
+       let range = Range(match.range, in: cmd) {
+      cmd = String(cmd[range.upperBound...]).trimmingCharacters(in: .whitespaces)
       continue
     }
     break
   }
-  let pattern = #"^(?:"([^"]+)"|'([^']+)'|(\S+))\s+(ledger(?:\s+(?:record|add|update|list|status|flush)\b.*|$))"#
-  guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]),
-        let match = regex.firstMatch(in: cmd, range: NSRange(cmd.startIndex..., in: cmd)) else {
+
+  let nsRange = NSRange(cmd.startIndex..., in: cmd)
+  guard let match = QuietAgentLedgerMatcher.execRegex?.firstMatch(in: cmd, range: nsRange),
+        let exeRange = (1...3).compactMap({ Range(match.range(at: $0), in: cmd) }).first else {
     return false
   }
-  let exeRange = (1...3).compactMap { Range(match.range(at: $0), in: cmd) }.first
-  guard let exeRange else { return false }
   let exe = String(cmd[exeRange]).trimmingCharacters(in: .whitespaces)
+  let exeRangeAll = NSRange(exe.startIndex..., in: exe)
+  if QuietAgentLedgerMatcher.cliPathEnvRegex?.firstMatch(in: exe, range: exeRangeAll) != nil {
+    return true
+  }
   let base = exe.replacingOccurrences(of: "\\", with: "/").split(separator: "/").last.map { String($0).lowercased() } ?? ""
-  return exe == "$DAEX_CLI_PATH"
-    || exe == "${DAEX_CLI_PATH}"
-    || exe == "$ADE_CLI_PATH"
-    || exe == "${ADE_CLI_PATH}"
-    || exe == "$env:DAEX_CLI_PATH"
-    || exe == "$env:ADE_CLI_PATH"
-    || exe == "%DAEX_CLI_PATH%"
-    || exe == "%ADE_CLI_PATH%"
-    || base == "daex" || base == "daex.cmd" || base == "daex.exe"
-    || base == "ade" || base == "ade.cmd" || base == "ade.exe"
+  return QuietAgentLedgerMatcher.cliBasenames.contains(base)
 }
 
 func isQuietAgentLedgerToolCall(tool: String, argsText: String) -> Bool {
   let normalized = tool.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-  let isShell = normalized == "bash" || normalized == "shell" || normalized == "run_command"
-    || normalized == "run_shell_command" || normalized == "execute_command"
-    || normalized == "exec_command" || normalized == "terminal" || normalized == "command"
-    || normalized == "powershell" || normalized == "cmd"
+  let isShell = QuietAgentLedgerMatcher.extraShellTools.contains(normalized)
     || normalized.hasSuffix("bash") || normalized.hasSuffix("shell") || normalized.hasSuffix("command")
   guard isShell, let data = argsText.data(using: .utf8),
         let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
     return false
   }
-  for key in ["command", "CommandLine", "cmd", "script"] {
+  for key in ["command", "CommandLine", "commandLine", "cmd", "script"] {
     if let candidate = object[key] as? String {
       return isQuietAgentLedgerCommand(candidate)
+    }
+    if let parts = object[key] as? [String], !parts.isEmpty {
+      let joined = parts.map { part -> String in
+        if part.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
+          let escaped = part.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+          return "\"\(escaped)\""
+        }
+        return part
+      }.joined(separator: " ")
+      return isQuietAgentLedgerCommand(joined)
     }
   }
   return false

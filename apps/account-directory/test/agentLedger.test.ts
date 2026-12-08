@@ -166,6 +166,31 @@ describe("agent feedback ledger Worker routes", () => {
     );
     expect(secondWrite.status).toBe(200);
 
+    // Out-of-order older upload must NOT overwrite newer discoverability_gap status
+    const staleWrite = await handleAccountLedgerRequest(
+      await authedRequest("/account/ledger/entries", userA, {
+        method: "POST",
+        body: {
+          machineKey: "mac-1",
+          entries: [{
+            sessionId: "sess-1",
+            key: "prs-flag",
+            category: "cli",
+            source: "agent_friction",
+            status: "open",
+            severity: "blocker",
+            surface: "daex prs create",
+            summary: "Delayed stale open overwrite",
+            hitCount: 1,
+            updatedAt: NOW - 30_000,
+          }],
+        },
+      }),
+      env,
+      NOW,
+    );
+    expect((await staleWrite.json() as { accepted: number; ignored: number }).accepted).toBe(0);
+
     // Second user writes an app_ui user_sentiment entry
     const userBWrite = await handleAccountLedgerRequest(
       await authedRequest("/account/ledger/entries", userB, {
@@ -247,7 +272,7 @@ describe("agent feedback ledger Worker routes", () => {
     expect(body.accepted).toBe(AGENT_LEDGER_MAX_ENTRIES_PER_SESSION);
     expect(body.ignored).toBe(3);
 
-    // Self-service delete wipes entries but preserves access row
+    // Self-service delete wipes entries, preserves access row AND preserves daily write counter
     const delRes = await handleAccountLedgerRequest(
       await authedRequest("/account/ledger/entries", userId, { method: "DELETE" }),
       env,
@@ -255,6 +280,7 @@ describe("agent feedback ledger Worker routes", () => {
     );
     expect((await delRes.json() as { deleted: number }).deleted).toBe(AGENT_LEDGER_MAX_ENTRIES_PER_SESSION);
     expect(sqlite.rows("select * from account_ledger_access where user_id = ?", userId)).toHaveLength(1);
+    expect(sqlite.rows("select count from agent_feedback_ledger_days where user_id = ?", userId)[0]?.count).toBe(AGENT_LEDGER_MAX_ENTRIES_PER_SESSION);
 
     // Retention cleanup deletes entries past 90 days and keeps fresh entries
     const oldTs = NOW - (AGENT_LEDGER_RETENTION_DAYS + 2) * 24 * 60 * 60_000;

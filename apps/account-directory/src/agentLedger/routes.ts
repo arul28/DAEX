@@ -19,27 +19,35 @@ import {
   isAgentLedgerSource,
   isAgentLedgerStatus,
   normalizeAgentLedgerKey,
-  type AgentLedgerCategory,
   type AgentLedgerOwnerAccountRecord,
-  type AgentLedgerSeverity,
-  type AgentLedgerSource,
-  type AgentLedgerStatus,
   type AgentLedgerStoredEntry,
 } from "../../../desktop/src/shared/agentLedger";
 import { authenticate, type CallerTokenEnv } from "../callerToken";
 import { CLOUD_PATHS } from "../cloud/contract";
-import { UNREADABLE_REQUEST_MESSAGE, badRequest, clippedText, fail, json, readJson, shortString, tooManyRequests } from "../cloud/http";
+import {
+  ROW_ID,
+  UNREADABLE_REQUEST_MESSAGE,
+  badRequest,
+  clippedText,
+  fail,
+  json,
+  readJson,
+  shortString,
+  tooManyRequests,
+} from "../cloud/http";
 import { clerkUserIdsFor } from "../cloud/phoneBeta";
 import { logCloud, takeRequest, type CloudEnv } from "../cloud/store";
+import { refuseSignedOutMachine } from "../machineGrants";
 
 /**
  * Opt-in account-linked Agent Friction & Feedback Ledger.
  *
  * Account routes (Clerk bearer, brains only — no CORS):
- * - `GET /account/ledger/status`   -> `{ ok: true, enabled, updatedAt }`
- * - `POST /account/ledger/entries` -> batch upsert scrubbed session ledger entries
- *                                     (403 `ledger_disabled` when account is not opted in)
- * - `DELETE /account/ledger/entries` -> delete caller's ledger data (GDPR/CCPA self-service)
+ * - `GET /account/ledger/status`    -> `{ ok: true, enabled, updatedAt }`
+ * - `POST /account/ledger/entries`  -> batch upsert scrubbed session ledger entries
+ *                                      (403 `ledger_disabled` when account is not opted in)
+ * - `DELETE /account/ledger/entries` -> delete caller's ledger entries (GDPR/CCPA self-service;
+ *                                       preserves daily quota counters)
  *
  * Owner route (`POST /cloud/owner/ledger`, `CLOUD_OWNER_TOKEN` checked by `safety.ts`):
  * - `{ action: "set_account", email | userId, enabled?: boolean, note? }`
@@ -60,8 +68,6 @@ const DAY_MS = 24 * 60 * 60_000;
 const RETENTION_MS = AGENT_LEDGER_RETENTION_DAYS * DAY_MS;
 const DAY_COUNTER_RETENTION_DAYS = 8;
 const CLEANUP_BATCH_LIMIT = 500;
-const SESSION_ID_PATTERN = /^[A-Za-z0-9._:-]{1,160}$/;
-const MACHINE_KEY_PATTERN = /^[A-Za-z0-9._:-]{1,160}$/;
 const CLERK_USER_ID_PATTERN = /^user_[A-Za-z0-9]+$/;
 
 export function isAccountLedgerRequest(url: URL): boolean {
@@ -73,37 +79,13 @@ function utcDay(ms: number): string {
   return new Date(ms).toISOString().slice(0, 10);
 }
 
-type ParsedEntry = {
-  sessionId: string;
-  key: string;
-  category: AgentLedgerCategory;
-  source: AgentLedgerSource;
-  status: AgentLedgerStatus;
-  severity: AgentLedgerSeverity;
-  surface: string;
-  summary: string;
-  wish: string | null;
-  userSentiment: string | null;
-  commandOrError: string | null;
-  hitCount: number;
-  daexVersion: string | null;
-  channel: string | null;
-  os: string | null;
-  arch: string | null;
-  provider: string | null;
-  model: string | null;
-  chatMode: string | null;
-  isCloud: boolean;
-  isRemote: boolean;
-  firstSeenAt: number;
-  updatedAt: number;
-};
+type ParsedEntry = Omit<AgentLedgerStoredEntry, "userId" | "machineKey">;
 
 function parseEntry(value: unknown, now: number): ParsedEntry | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const raw = value as Record<string, unknown>;
   const sessionId = typeof raw.sessionId === "string" ? raw.sessionId.trim() : "";
-  if (!sessionId || sessionId.length > AGENT_LEDGER_SESSION_ID_MAX || !SESSION_ID_PATTERN.test(sessionId)) return null;
+  if (!sessionId || sessionId.length > AGENT_LEDGER_SESSION_ID_MAX || !ROW_ID.test(sessionId)) return null;
   const keyRaw = typeof raw.key === "string" ? normalizeAgentLedgerKey(raw.key) : "";
   if (!keyRaw || !AGENT_LEDGER_KEY_PATTERN.test(keyRaw)) return null;
   if (!isAgentLedgerCategory(raw.category)) return null;
@@ -214,7 +196,10 @@ function rowToStoredEntry(row: StoredRow): AgentLedgerStoredEntry {
   };
 }
 
-async function readAccountLedgerAccess(db: D1Database, userId: string): Promise<{ enabled: boolean; updatedAt: number | null; note: string | null }> {
+async function readAccountLedgerAccess(
+  db: D1Database,
+  userId: string,
+): Promise<{ enabled: boolean; updatedAt: number | null; note: string | null }> {
   const row = await db.prepare("select enabled, note, updated_at from account_ledger_access where user_id = ?")
     .bind(userId)
     .first<{ enabled: number; note: string | null; updated_at: number }>();
@@ -222,7 +207,12 @@ async function readAccountLedgerAccess(db: D1Database, userId: string): Promise<
   return { enabled: row.enabled === 1, updatedAt: row.updated_at, note: row.note };
 }
 
-async function claimDailyWrites(db: D1Database, userId: string, day: string, wanted: number): Promise<{ claimed: number; remaining: number }> {
+async function claimDailyWrites(
+  db: D1Database,
+  userId: string,
+  day: string,
+  wanted: number,
+): Promise<{ claimed: number; remaining: number }> {
   if (wanted <= 0) {
     const existing = await db.prepare("select count from agent_feedback_ledger_days where user_id = ? and day = ?")
       .bind(userId, day).first<{ count: number }>();
@@ -262,6 +252,164 @@ async function refundDailyWrites(db: D1Database, userId: string, day: string, co
   `).bind(count, userId, day).run();
 }
 
+async function handleReportEntries(
+  request: Request,
+  env: AccountLedgerEnv,
+  userId: string,
+  now: number,
+): Promise<Response> {
+  const access = await readAccountLedgerAccess(env.DB, userId);
+  if (!access.enabled) {
+    return fail("ledger_disabled", "Agent feedback ledger is not enabled for this account.", 403);
+  }
+
+  const allowed = await takeRequest(env, userId, "agent_ledger_write", now);
+  if (!allowed) return tooManyRequests();
+
+  const body = await readJson(request);
+  if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
+  if (!Array.isArray(body.entries)) return badRequest("entries must be an array.");
+  if (body.entries.length === 0) {
+    const { remaining } = await claimDailyWrites(env.DB, userId, utcDay(now), 0);
+    return json({ ok: true, accepted: 0, ignored: 0, rejected: 0, remainingToday: remaining });
+  }
+  if (body.entries.length > AGENT_LEDGER_MAX_BATCH) {
+    return badRequest(`At most ${AGENT_LEDGER_MAX_BATCH} ledger entries per request.`);
+  }
+
+  const machineKeyRaw = typeof body.machineKey === "string" ? body.machineKey.trim() : "";
+  const machineKey = machineKeyRaw && machineKeyRaw.length <= AGENT_LEDGER_MACHINE_KEY_MAX && ROW_ID.test(machineKeyRaw)
+    ? machineKeyRaw
+    : null;
+
+  // Deduplicate within the same batch by (sessionId, key), keeping the latest occurrence.
+  const deduped = new Map<string, ParsedEntry>();
+  let rejected = 0;
+  for (const item of body.entries) {
+    const parsed = parseEntry(item, now);
+    if (!parsed) {
+      rejected += 1;
+      continue;
+    }
+    deduped.set(`${parsed.sessionId}\0${parsed.key}`, parsed);
+  }
+
+  const validEntries = [...deduped.values()];
+  const day = utcDay(now);
+  const { claimed, remaining } = await claimDailyWrites(env.DB, userId, day, validEntries.length);
+  if (claimed <= 0 && validEntries.length > 0) {
+    return json({ ok: true, accepted: 0, ignored: validEntries.length, rejected, remainingToday: 0 });
+  }
+
+  const toProcess = validEntries.slice(0, claimed);
+  const ignoredByQuota = validEntries.length - toProcess.length;
+
+  // Enforce per-session distinct-key cap atomically inside SQL (preventing
+  // concurrent uploads from exceeding AGENT_LEDGER_MAX_ENTRIES_PER_SESSION),
+  // and guard conflict updates by `excluded.updated_at >= agent_feedback_ledger.updated_at`
+  // so delayed out-of-order retries never overwrite a newer status/summary.
+  const statements: D1PreparedStatement[] = toProcess.map((entry) =>
+    env.DB.prepare(`
+      insert into agent_feedback_ledger (
+        user_id, session_id, entry_key, machine_key,
+        category, source, status, severity,
+        surface, summary, wish, user_sentiment, command_or_error,
+        hit_count, daex_version, channel, os, arch,
+        provider, model, chat_mode, is_cloud, is_remote,
+        first_seen_at, updated_at
+      )
+      select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      where (
+        exists (
+          select 1 from agent_feedback_ledger
+          where user_id = ? and session_id = ? and entry_key = ?
+        )
+        or (
+          select count(*) from agent_feedback_ledger
+          where user_id = ? and session_id = ?
+        ) < ?
+      )
+      on conflict (user_id, session_id, entry_key) do update set
+        machine_key = coalesce(excluded.machine_key, agent_feedback_ledger.machine_key),
+        category = excluded.category,
+        source = excluded.source,
+        status = excluded.status,
+        severity = excluded.severity,
+        surface = excluded.surface,
+        summary = excluded.summary,
+        wish = coalesce(excluded.wish, agent_feedback_ledger.wish),
+        user_sentiment = coalesce(excluded.user_sentiment, agent_feedback_ledger.user_sentiment),
+        command_or_error = coalesce(excluded.command_or_error, agent_feedback_ledger.command_or_error),
+        hit_count = max(agent_feedback_ledger.hit_count, excluded.hit_count),
+        daex_version = coalesce(excluded.daex_version, agent_feedback_ledger.daex_version),
+        channel = coalesce(excluded.channel, agent_feedback_ledger.channel),
+        os = coalesce(excluded.os, agent_feedback_ledger.os),
+        arch = coalesce(excluded.arch, agent_feedback_ledger.arch),
+        provider = coalesce(excluded.provider, agent_feedback_ledger.provider),
+        model = coalesce(excluded.model, agent_feedback_ledger.model),
+        chat_mode = coalesce(excluded.chat_mode, agent_feedback_ledger.chat_mode),
+        is_cloud = excluded.is_cloud,
+        is_remote = excluded.is_remote,
+        first_seen_at = min(agent_feedback_ledger.first_seen_at, excluded.first_seen_at),
+        updated_at = max(agent_feedback_ledger.updated_at, excluded.updated_at)
+      where excluded.updated_at >= agent_feedback_ledger.updated_at
+    `).bind(
+      userId,
+      entry.sessionId,
+      entry.key,
+      machineKey,
+      entry.category,
+      entry.source,
+      entry.status,
+      entry.severity,
+      entry.surface,
+      entry.summary,
+      entry.wish,
+      entry.userSentiment,
+      entry.commandOrError,
+      entry.hitCount,
+      entry.daexVersion,
+      entry.channel,
+      entry.os,
+      entry.arch,
+      entry.provider,
+      entry.model,
+      entry.chatMode,
+      entry.isCloud ? 1 : 0,
+      entry.isRemote ? 1 : 0,
+      entry.firstSeenAt,
+      entry.updatedAt,
+      userId,
+      entry.sessionId,
+      entry.key,
+      userId,
+      entry.sessionId,
+      AGENT_LEDGER_MAX_ENTRIES_PER_SESSION,
+    ),
+  );
+
+  let accepted = 0;
+  let ignoredBySqlGuard = 0;
+  if (statements.length > 0) {
+    const outcomes = await env.DB.batch(statements);
+    for (const outcome of outcomes) {
+      if ((outcome?.meta?.changes ?? 0) > 0) accepted += 1;
+      else ignoredBySqlGuard += 1;
+    }
+  }
+  if (ignoredBySqlGuard > 0) {
+    await refundDailyWrites(env.DB, userId, day, ignoredBySqlGuard);
+  }
+
+  return json({
+    ok: true,
+    accepted,
+    ignored: ignoredByQuota + ignoredBySqlGuard,
+    rejected,
+    remainingToday: remaining + ignoredBySqlGuard,
+  });
+}
+
 export async function handleAccountLedgerRequest(
   request: Request,
   env: AccountLedgerEnv,
@@ -281,6 +429,9 @@ export async function handleAccountLedgerRequest(
   }
   const userId = auth.userId;
 
+  const signedOut = await refuseSignedOutMachine(request, userId, env);
+  if (signedOut) return signedOut;
+
   if (path === STATUS_PATH) {
     if (request.method !== "GET") return fail("method_not_allowed", "Use GET for ledger status.", 405);
     const access = await readAccountLedgerAccess(env.DB, userId);
@@ -289,156 +440,14 @@ export async function handleAccountLedgerRequest(
 
   if (path === ENTRIES_PATH) {
     if (request.method === "DELETE") {
+      const allowed = await takeRequest(env, userId, "agent_ledger_write", now);
+      if (!allowed) return tooManyRequests();
       const deleted = await deleteAgentLedgerEntriesOnly(env.DB, userId);
       logCloud("agent_ledger.user_deleted_entries", { userId, deleted });
       return json({ ok: true, deleted });
     }
     if (request.method !== "POST") return fail("method_not_allowed", "Use POST or DELETE for ledger entries.", 405);
-
-    const access = await readAccountLedgerAccess(env.DB, userId);
-    if (!access.enabled) {
-      return fail("ledger_disabled", "Agent feedback ledger is not enabled for this account.", 403);
-    }
-
-    const allowed = await takeRequest(env, userId, "agent_ledger_write", now);
-    if (!allowed) return tooManyRequests();
-
-    const body = await readJson(request);
-    if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
-    if (!Array.isArray(body.entries)) return badRequest("entries must be an array.");
-    if (body.entries.length === 0) {
-      const day = utcDay(now);
-      const { remaining } = await claimDailyWrites(env.DB, userId, day, 0);
-      return json({ ok: true, accepted: 0, ignored: 0, rejected: 0, remainingToday: remaining });
-    }
-    if (body.entries.length > AGENT_LEDGER_MAX_BATCH) {
-      return badRequest(`At most ${AGENT_LEDGER_MAX_BATCH} ledger entries per request.`);
-    }
-
-    const machineKeyRaw = typeof body.machineKey === "string" ? body.machineKey.trim() : "";
-    const machineKey = machineKeyRaw && machineKeyRaw.length <= AGENT_LEDGER_MACHINE_KEY_MAX && MACHINE_KEY_PATTERN.test(machineKeyRaw)
-      ? machineKeyRaw
-      : null;
-
-    // Deduplicate within the same batch by (sessionId, key), keeping the last occurrence.
-    const deduped = new Map<string, ParsedEntry>();
-    let rejected = 0;
-    for (const item of body.entries) {
-      const parsed = parseEntry(item, now);
-      if (!parsed) {
-        rejected += 1;
-        continue;
-      }
-      deduped.set(`${parsed.sessionId}\0${parsed.key}`, parsed);
-    }
-
-    const validEntries = [...deduped.values()];
-    const day = utcDay(now);
-    const { claimed, remaining } = await claimDailyWrites(env.DB, userId, day, validEntries.length);
-    if (claimed <= 0 && validEntries.length > 0) {
-      return json({ ok: true, accepted: 0, ignored: validEntries.length, rejected, remainingToday: 0 });
-    }
-
-    const toProcess = validEntries.slice(0, claimed);
-    const ignoredByQuota = validEntries.length - toProcess.length;
-
-    // Enforce per-session distinct-key cap cleanly while still allowing updates to existing keys.
-    const sessionIds = [...new Set(toProcess.map((e) => e.sessionId))];
-    const existingKeysBySession = new Map<string, Set<string>>();
-    for (const sid of sessionIds) {
-      const rows = await env.DB.prepare(
-        "select entry_key from agent_feedback_ledger where user_id = ? and session_id = ?",
-      ).bind(userId, sid).all<{ entry_key: string }>();
-      existingKeysBySession.set(sid, new Set((rows.results ?? []).map((r) => r.entry_key)));
-    }
-
-    const statements: D1PreparedStatement[] = [];
-    let ignoredBySessionCap = 0;
-    for (const entry of toProcess) {
-      const known = existingKeysBySession.get(entry.sessionId) ?? new Set<string>();
-      if (!known.has(entry.key) && known.size >= AGENT_LEDGER_MAX_ENTRIES_PER_SESSION) {
-        ignoredBySessionCap += 1;
-        continue;
-      }
-      known.add(entry.key);
-      existingKeysBySession.set(entry.sessionId, known);
-      statements.push(
-        env.DB.prepare(`
-          insert into agent_feedback_ledger (
-            user_id, session_id, entry_key, machine_key,
-            category, source, status, severity,
-            surface, summary, wish, user_sentiment, command_or_error,
-            hit_count, daex_version, channel, os, arch,
-            provider, model, chat_mode, is_cloud, is_remote,
-            first_seen_at, updated_at
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          on conflict (user_id, session_id, entry_key) do update set
-            machine_key = coalesce(excluded.machine_key, agent_feedback_ledger.machine_key),
-            category = excluded.category,
-            source = excluded.source,
-            status = excluded.status,
-            severity = excluded.severity,
-            surface = excluded.surface,
-            summary = excluded.summary,
-            wish = coalesce(excluded.wish, agent_feedback_ledger.wish),
-            user_sentiment = coalesce(excluded.user_sentiment, agent_feedback_ledger.user_sentiment),
-            command_or_error = coalesce(excluded.command_or_error, agent_feedback_ledger.command_or_error),
-            hit_count = max(agent_feedback_ledger.hit_count, excluded.hit_count),
-            daex_version = coalesce(excluded.daex_version, agent_feedback_ledger.daex_version),
-            channel = coalesce(excluded.channel, agent_feedback_ledger.channel),
-            os = coalesce(excluded.os, agent_feedback_ledger.os),
-            arch = coalesce(excluded.arch, agent_feedback_ledger.arch),
-            provider = coalesce(excluded.provider, agent_feedback_ledger.provider),
-            model = coalesce(excluded.model, agent_feedback_ledger.model),
-            chat_mode = coalesce(excluded.chat_mode, agent_feedback_ledger.chat_mode),
-            is_cloud = excluded.is_cloud,
-            is_remote = excluded.is_remote,
-            first_seen_at = min(agent_feedback_ledger.first_seen_at, excluded.first_seen_at),
-            updated_at = max(agent_feedback_ledger.updated_at, excluded.updated_at)
-        `).bind(
-          userId,
-          entry.sessionId,
-          entry.key,
-          machineKey,
-          entry.category,
-          entry.source,
-          entry.status,
-          entry.severity,
-          entry.surface,
-          entry.summary,
-          entry.wish,
-          entry.userSentiment,
-          entry.commandOrError,
-          entry.hitCount,
-          entry.daexVersion,
-          entry.channel,
-          entry.os,
-          entry.arch,
-          entry.provider,
-          entry.model,
-          entry.chatMode,
-          entry.isCloud ? 1 : 0,
-          entry.isRemote ? 1 : 0,
-          entry.firstSeenAt,
-          entry.updatedAt,
-        ),
-      );
-    }
-
-    if (statements.length > 0) {
-      await env.DB.batch(statements);
-    }
-    if (ignoredBySessionCap > 0) {
-      await refundDailyWrites(env.DB, userId, day, ignoredBySessionCap);
-    }
-
-    return json({
-      ok: true,
-      accepted: statements.length,
-      ignored: ignoredByQuota + ignoredBySessionCap,
-      rejected,
-      remainingToday: remaining + ignoredBySessionCap,
-    });
+    return handleReportEntries(request, env, userId, now);
   }
 
   return fail("not_found", "Unknown ledger route.", 404);
@@ -446,19 +455,184 @@ export async function handleAccountLedgerRequest(
 
 /* ---- Owner routes (dispatched via `safety.ts` under `CLOUD_OWNER_TOKEN`) ---- */
 
-function parsePullCursor(raw: unknown): { updatedAt: number; userId: string; sessionId: string; key: string } | null {
-  if (typeof raw !== "string" || !raw.trim()) return null;
+function parsePullCursor(raw: unknown): { updatedAt: number; userId: string; sessionId: string; key: string } | null | "invalid" {
+  if (raw === undefined || raw === null || raw === "") return null;
+  if (typeof raw !== "string") return "invalid";
   const parts = raw.split("\t");
-  if (parts.length !== 4) return null;
+  if (parts.length !== 4) return "invalid";
   const updatedAt = Number(parts[0]);
-  if (!Number.isSafeInteger(updatedAt) || updatedAt <= 0) return null;
+  if (!Number.isSafeInteger(updatedAt) || updatedAt <= 0) return "invalid";
   const [userId, sessionId, key] = [parts[1]!, parts[2]!, parts[3]!];
-  if (!userId || !sessionId || !key) return null;
+  if (!userId || !sessionId || !key) return "invalid";
   return { updatedAt, userId, sessionId, key };
 }
 
 function encodePullCursor(entry: AgentLedgerStoredEntry): string {
   return `${entry.updatedAt}\t${entry.userId}\t${entry.sessionId}\t${entry.key}`;
+}
+
+async function ownerListAccounts(env: CloudEnv): Promise<Response> {
+  const rows = await env.DB.prepare(
+    "select user_id, enabled, note, updated_at from account_ledger_access order by updated_at desc limit 500",
+  ).all<{ user_id: string; enabled: number; note: string | null; updated_at: number }>();
+  const accounts: AgentLedgerOwnerAccountRecord[] = (rows.results ?? []).map((row) => ({
+    userId: row.user_id,
+    enabled: row.enabled === 1,
+    note: row.note,
+    updatedAt: row.updated_at,
+  }));
+  return json({ ok: true, accounts });
+}
+
+async function ownerSetAccount(env: CloudEnv, body: Record<string, unknown>, now: number): Promise<Response> {
+  const rawUserId = typeof body.userId === "string" ? body.userId.trim() : "";
+  const rawEmail = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  if (!rawUserId && !rawEmail) return badRequest("Provide userId or email.");
+  if (body.enabled !== undefined && typeof body.enabled !== "boolean") {
+    return badRequest("enabled must be a boolean when provided.");
+  }
+
+  let userIds: string[] = [];
+  if (rawUserId) {
+    if (!CLERK_USER_ID_PATTERN.test(rawUserId)) return badRequest("userId must be a Clerk user id (user_...).");
+    userIds = [rawUserId];
+  } else {
+    const found = await clerkUserIdsFor(env, rawEmail);
+    if (found === null) return fail("unavailable", "Clerk lookup failed or CLERK_SECRET_KEY is not configured.", 503);
+    if (found.length === 0) return fail("not_found", `No verified Clerk account found for ${rawEmail}.`, 404);
+    userIds = found;
+  }
+
+  const enabledArg = body.enabled as boolean | undefined;
+  const note = clippedText(body.note, AGENT_LEDGER_NOTE_MAX);
+  const accounts: AgentLedgerOwnerAccountRecord[] = [];
+
+  for (const userId of userIds) {
+    if (enabledArg !== undefined) {
+      await env.DB.prepare(`
+        insert into account_ledger_access (user_id, enabled, note, updated_at)
+        values (?, ?, ?, ?)
+        on conflict (user_id) do update set
+          enabled = excluded.enabled,
+          note = coalesce(excluded.note, account_ledger_access.note),
+          updated_at = excluded.updated_at
+      `).bind(userId, enabledArg ? 1 : 0, note, now).run();
+      logCloud("agent_ledger.owner_account_updated", { userId, enabled: enabledArg });
+    } else if (note !== null) {
+      await env.DB.prepare(
+        "update account_ledger_access set note = ?, updated_at = ? where user_id = ?",
+      ).bind(note, now, userId).run();
+    }
+    const current = await readAccountLedgerAccess(env.DB, userId);
+    accounts.push({
+      userId,
+      enabled: current.enabled,
+      note: current.note,
+      updatedAt: current.updatedAt ?? 0,
+    });
+  }
+  return json({ ok: true, accounts });
+}
+
+async function ownerDeleteAccount(env: CloudEnv, body: Record<string, unknown>): Promise<Response> {
+  const userId = typeof body.userId === "string" ? body.userId.trim() : "";
+  if (!CLERK_USER_ID_PATTERN.test(userId)) return badRequest("userId must be a Clerk user id (user_...).");
+  const deleted = await deleteAgentLedgerEntriesOnly(env.DB, userId);
+  logCloud("agent_ledger.owner_deleted_entries", { userId, deleted });
+  return json({ ok: true, userId, deleted });
+}
+
+async function ownerPullEntries(env: CloudEnv, body: Record<string, unknown>, now: number): Promise<Response> {
+  const where: string[] = [];
+  const binds: Array<string | number> = [];
+
+  if (typeof body.since === "number" && Number.isFinite(body.since) && body.since > 0) {
+    where.push("updated_at >= ?");
+    binds.push(Math.floor(body.since));
+  } else if (typeof body.days === "number" && Number.isFinite(body.days) && body.days > 0) {
+    const clampedDays = Math.min(Math.floor(body.days), 365);
+    where.push("updated_at >= ?");
+    binds.push(now - clampedDays * DAY_MS);
+  }
+
+  if (body.category !== undefined) {
+    if (!isAgentLedgerCategory(body.category)) return badRequest("Invalid category filter.");
+    where.push("category = ?");
+    binds.push(body.category);
+  }
+  if (body.status !== undefined) {
+    if (!isAgentLedgerStatus(body.status)) return badRequest("Invalid status filter.");
+    where.push("status = ?");
+    binds.push(body.status);
+  }
+  if (body.source !== undefined) {
+    if (!isAgentLedgerSource(body.source)) return badRequest("Invalid source filter.");
+    where.push("source = ?");
+    binds.push(body.source);
+  }
+  if (body.severity !== undefined) {
+    if (!isAgentLedgerSeverity(body.severity)) return badRequest("Invalid severity filter.");
+    where.push("severity = ?");
+    binds.push(body.severity);
+  }
+  if (typeof body.provider === "string" && body.provider.trim()) {
+    where.push("provider = ?");
+    binds.push(body.provider.trim());
+  }
+  if (typeof body.os === "string" && body.os.trim()) {
+    where.push("os = ?");
+    binds.push(body.os.trim());
+  }
+  if (typeof body.userId === "string" && body.userId.trim()) {
+    where.push("user_id = ?");
+    binds.push(body.userId.trim());
+  } else if (typeof body.email === "string" && body.email.trim()) {
+    const found = await clerkUserIdsFor(env, body.email.trim().toLowerCase());
+    if (found === null) return fail("unavailable", "Clerk lookup failed or CLERK_SECRET_KEY is not configured.", 503);
+    if (found.length === 0) return json({ ok: true, entries: [], nextCursor: null });
+    where.push(`user_id in (${found.map(() => "?").join(", ")})`);
+    binds.push(...found);
+  }
+
+  const cursor = parsePullCursor(body.cursor);
+  if (cursor === "invalid") return badRequest("Invalid cursor.");
+  if (cursor) {
+    where.push(`(
+      updated_at < ?
+      or (updated_at = ? and (
+        user_id < ?
+        or (user_id = ? and (
+          session_id < ?
+          or (session_id = ? and entry_key < ?)
+        ))
+      ))
+    )`);
+    binds.push(cursor.updatedAt, cursor.updatedAt, cursor.userId, cursor.userId, cursor.sessionId, cursor.sessionId, cursor.key);
+  }
+
+  const rawLimit = typeof body.limit === "number" && Number.isFinite(body.limit) ? Math.floor(body.limit) : 100;
+  const limit = Math.max(1, Math.min(rawLimit, AGENT_LEDGER_PULL_MAX_LIMIT));
+  const whereClause = where.length > 0 ? `where ${where.join(" and ")}` : "";
+
+  const rows = await env.DB.prepare(`
+    select
+      user_id, session_id, entry_key, machine_key,
+      category, source, status, severity,
+      surface, summary, wish, user_sentiment, command_or_error,
+      hit_count, daex_version, channel, os, arch,
+      provider, model, chat_mode, is_cloud, is_remote,
+      first_seen_at, updated_at
+    from agent_feedback_ledger
+    ${whereClause}
+    order by updated_at desc, user_id desc, session_id desc, entry_key desc
+    limit ?
+  `).bind(...binds, limit + 1).all<StoredRow>();
+
+  const all = (rows.results ?? []).map(rowToStoredEntry);
+  const hasMore = all.length > limit;
+  const entries = hasMore ? all.slice(0, limit) : all;
+  const nextCursor = hasMore && entries.length > 0 ? encodePullCursor(entries[entries.length - 1]!) : null;
+  return json({ ok: true, entries, nextCursor });
 }
 
 export async function handleOwnerLedger(
@@ -467,174 +641,18 @@ export async function handleOwnerLedger(
   now: number,
 ): Promise<Response> {
   const action = typeof body.action === "string" ? body.action.trim() : "";
-
-  if (action === "list_accounts") {
-    const rows = await env.DB.prepare(
-      "select user_id, enabled, note, updated_at from account_ledger_access order by updated_at desc limit 500",
-    ).all<{ user_id: string; enabled: number; note: string | null; updated_at: number }>();
-    const accounts: AgentLedgerOwnerAccountRecord[] = (rows.results ?? []).map((row) => ({
-      userId: row.user_id,
-      enabled: row.enabled === 1,
-      note: row.note,
-      updatedAt: row.updated_at,
-    }));
-    return json({ ok: true, accounts });
-  }
-
-  if (action === "set_account") {
-    const rawUserId = typeof body.userId === "string" ? body.userId.trim() : "";
-    const rawEmail = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
-    if (!rawUserId && !rawEmail) {
-      return badRequest("Provide userId or email.");
-    }
-    let userIds: string[] = [];
-    if (rawUserId) {
-      if (!CLERK_USER_ID_PATTERN.test(rawUserId)) return badRequest("userId must be a Clerk user id (user_...).");
-      userIds = [rawUserId];
-    } else {
-      const found = await clerkUserIdsFor(env, rawEmail);
-      if (found === null) return fail("unavailable", "Clerk lookup failed or CLERK_SECRET_KEY is not configured.", 503);
-      if (found.length === 0) return fail("not_found", `No verified Clerk account found for ${rawEmail}.`, 404);
-      userIds = found;
-    }
-
-    const enabledArg = body.enabled;
-    const note = clippedText(body.note, AGENT_LEDGER_NOTE_MAX);
-    const accounts: AgentLedgerOwnerAccountRecord[] = [];
-
-    for (const userId of userIds) {
-      if (typeof enabledArg === "boolean") {
-        await env.DB.prepare(`
-          insert into account_ledger_access (user_id, enabled, note, updated_at)
-          values (?, ?, ?, ?)
-          on conflict (user_id) do update set
-            enabled = excluded.enabled,
-            note = coalesce(excluded.note, account_ledger_access.note),
-            updated_at = excluded.updated_at
-        `).bind(userId, enabledArg ? 1 : 0, note, now).run();
-        logCloud("agent_ledger.owner_account_updated", { userId, enabled: enabledArg });
-      }
-      const current = await readAccountLedgerAccess(env.DB, userId);
-      accounts.push({
-        userId,
-        enabled: current.enabled,
-        note: current.note,
-        updatedAt: current.updatedAt ?? 0,
-      });
-    }
-    return json({ ok: true, accounts });
-  }
-
-  if (action === "delete_account") {
-    const userId = typeof body.userId === "string" ? body.userId.trim() : "";
-    if (!CLERK_USER_ID_PATTERN.test(userId)) return badRequest("userId must be a Clerk user id (user_...).");
-    const deleted = await deleteAgentLedgerEntriesOnly(env.DB, userId);
-    logCloud("agent_ledger.owner_deleted_entries", { userId, deleted });
-    return json({ ok: true, userId, deleted });
-  }
-
-  if (action === "pull") {
-    const where: string[] = [];
-    const binds: Array<string | number> = [];
-
-    if (typeof body.since === "number" && Number.isFinite(body.since) && body.since > 0) {
-      where.push("updated_at >= ?");
-      binds.push(Math.floor(body.since));
-    } else if (typeof body.days === "number" && Number.isFinite(body.days) && body.days > 0) {
-      const clampedDays = Math.min(Math.floor(body.days), 365);
-      where.push("updated_at >= ?");
-      binds.push(now - clampedDays * DAY_MS);
-    }
-
-    if (body.category !== undefined) {
-      if (!isAgentLedgerCategory(body.category)) return badRequest("Invalid category filter.");
-      where.push("category = ?");
-      binds.push(body.category);
-    }
-    if (body.status !== undefined) {
-      if (!isAgentLedgerStatus(body.status)) return badRequest("Invalid status filter.");
-      where.push("status = ?");
-      binds.push(body.status);
-    }
-    if (body.source !== undefined) {
-      if (!isAgentLedgerSource(body.source)) return badRequest("Invalid source filter.");
-      where.push("source = ?");
-      binds.push(body.source);
-    }
-    if (body.severity !== undefined) {
-      if (!isAgentLedgerSeverity(body.severity)) return badRequest("Invalid severity filter.");
-      where.push("severity = ?");
-      binds.push(body.severity);
-    }
-    if (typeof body.provider === "string" && body.provider.trim()) {
-      where.push("provider = ?");
-      binds.push(body.provider.trim());
-    }
-    if (typeof body.os === "string" && body.os.trim()) {
-      where.push("os = ?");
-      binds.push(body.os.trim());
-    }
-    if (typeof body.userId === "string" && body.userId.trim()) {
-      where.push("user_id = ?");
-      binds.push(body.userId.trim());
-    } else if (typeof body.email === "string" && body.email.trim()) {
-      const found = await clerkUserIdsFor(env, body.email.trim().toLowerCase());
-      if (found === null) return fail("unavailable", "Clerk lookup failed or CLERK_SECRET_KEY is not configured.", 503);
-      if (found.length === 0) return json({ ok: true, entries: [], nextCursor: null });
-      where.push(`user_id in (${found.map(() => "?").join(", ")})`);
-      binds.push(...found);
-    }
-
-    const cursor = parsePullCursor(body.cursor);
-    if (cursor) {
-      where.push(`(
-        updated_at < ?
-        or (updated_at = ? and (
-          user_id < ?
-          or (user_id = ? and (
-            session_id < ?
-            or (session_id = ? and entry_key < ?)
-          ))
-        ))
-      )`);
-      binds.push(cursor.updatedAt, cursor.updatedAt, cursor.userId, cursor.userId, cursor.sessionId, cursor.sessionId, cursor.key);
-    }
-
-    const rawLimit = typeof body.limit === "number" && Number.isFinite(body.limit) ? Math.floor(body.limit) : 100;
-    const limit = Math.max(1, Math.min(rawLimit, AGENT_LEDGER_PULL_MAX_LIMIT));
-    const whereClause = where.length > 0 ? `where ${where.join(" and ")}` : "";
-
-    const rows = await env.DB.prepare(`
-      select
-        user_id, session_id, entry_key, machine_key,
-        category, source, status, severity,
-        surface, summary, wish, user_sentiment, command_or_error,
-        hit_count, daex_version, channel, os, arch,
-        provider, model, chat_mode, is_cloud, is_remote,
-        first_seen_at, updated_at
-      from agent_feedback_ledger
-      ${whereClause}
-      order by updated_at desc, user_id desc, session_id desc, entry_key desc
-      limit ?
-    `).bind(...binds, limit + 1).all<StoredRow>();
-
-    const all = (rows.results ?? []).map(rowToStoredEntry);
-    const hasMore = all.length > limit;
-    const entries = hasMore ? all.slice(0, limit) : all;
-    const nextCursor = hasMore && entries.length > 0 ? encodePullCursor(entries[entries.length - 1]!) : null;
-    return json({ ok: true, entries, nextCursor });
-  }
-
+  if (action === "list_accounts") return ownerListAccounts(env);
+  if (action === "set_account") return ownerSetAccount(env, body, now);
+  if (action === "delete_account") return ownerDeleteAccount(env, body);
+  if (action === "pull") return ownerPullEntries(env, body, now);
   return badRequest("Unknown ledger owner action.");
 }
 
 /* ---- Account erasure & scheduled retention cleanup ---- */
 
+/** Deletes only the user's ledger entries (never resets daily write quota counters). */
 async function deleteAgentLedgerEntriesOnly(db: D1Database, userId: string): Promise<number> {
-  const [deletedEntries] = await db.batch([
-    db.prepare("delete from agent_feedback_ledger where user_id = ?").bind(userId),
-    db.prepare("delete from agent_feedback_ledger_days where user_id = ?").bind(userId),
-  ]);
+  const deletedEntries = await db.prepare("delete from agent_feedback_ledger where user_id = ?").bind(userId).run();
   return deletedEntries?.meta?.changes ?? 0;
 }
 

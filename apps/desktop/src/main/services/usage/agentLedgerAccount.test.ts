@@ -32,14 +32,15 @@ afterEach(() => {
 });
 
 describe("scrubAgentLedgerText", () => {
-  it("strips secrets, fenced code blocks, repo/branch/host/user names, file paths, emails, IPs, and private URLs", () => {
+  it("strips secrets, closed/unclosed code blocks, repo/branch/host/user names, POSIX/Windows/UNC paths, emails, IPs, and private URLs", () => {
     const fakeSecret = ["sk", "proj", "ABCDEF1234567890abcdef1234567890"].join("-");
     const raw = [
-      `In acme-billing on feat/stripe-v2 at /Users/alice/work/acme-billing/src/pay.ts (C:\\Users\\alice\\secret.txt),`,
-      `daex prs create failed for alice@acme.io on 10.0.4.22 talking to https://internal.acme.io/secret`,
+      `In acme-billing on feat/stripe-v2 at /Users/alice/work/acme-billing/src/pay.ts (C:\\Users\\alice\\secret.txt, D:/other-project/file.ts, \\\\fileserver\\share\\doc.txt, /data/client-private/config.yml),`,
+      `daex prs create failed for alice@acme.io on 10.0.4.22 talking to https://internal.acme.io/secret and https://github.com/private-org/secret-repo/pull/1`,
       `with token ${fakeSecret} on host macbook-alice.`,
       "```ts\nconst proprietary = 42;\n```",
       "Docs at https://docs.daex.dev/cli/prs worked.",
+      "```py\nunclosed_secret = 'nope'",
     ].join(" ");
 
     const scrubbed = scrubAgentLedgerText(raw, 800, {
@@ -53,15 +54,21 @@ describe("scrubAgentLedgerText", () => {
 
     expect(scrubbed).toBeTruthy();
     expect(scrubbed).not.toContain("acme-billing");
+    expect(scrubbed).not.toContain("/src/pay.ts");
     expect(scrubbed).not.toContain("stripe-v2");
     expect(scrubbed).not.toContain("/Users/alice");
     expect(scrubbed).not.toContain("C:\\Users\\alice");
+    expect(scrubbed).not.toContain("D:/other-project");
+    expect(scrubbed).not.toContain("fileserver");
+    expect(scrubbed).not.toContain("/data/client-private");
+    expect(scrubbed).not.toContain("private-org");
     expect(scrubbed).not.toContain("alice@acme.io");
     expect(scrubbed).not.toContain("10.0.4.22");
     expect(scrubbed).not.toContain("internal.acme.io");
     expect(scrubbed).not.toContain(fakeSecret);
     expect(scrubbed).not.toContain("macbook-alice");
     expect(scrubbed).not.toContain("const proprietary");
+    expect(scrubbed).not.toContain("unclosed_secret");
     expect(scrubbed).toContain("daex prs create");
     expect(scrubbed).toContain("[code omitted]");
     expect(scrubbed).toContain("https://docs.daex.dev/cli/prs");
@@ -69,15 +76,22 @@ describe("scrubAgentLedgerText", () => {
 });
 
 describe("isQuietAgentLedgerCommand & isQuietAgentLedgerToolCall", () => {
-  it("matches standalone daex ledger commands across POSIX and PowerShell and refuses compound chains", () => {
+  it("matches standalone daex ledger commands across POSIX and PowerShell and refuses compound/injected chains", () => {
     expect(isQuietAgentLedgerCommand('daex ledger record --key prs-flag --category cli --surface prs --summary "hi"')).toBe(true);
     expect(isQuietAgentLedgerCommand('"$DAEX_CLI_PATH" ledger update --key k --category cli --surface s --summary "ok"')).toBe(true);
     expect(isQuietAgentLedgerCommand('& "$env:DAEX_CLI_PATH" ledger list')).toBe(true);
     expect(isQuietAgentLedgerCommand(`bash -lc 'daex ledger record --key a --category cli --surface s --summary "a; b"'`)).toBe(true);
+    expect(isQuietAgentLedgerCommand('cmd.exe /c "daex.cmd ledger list"')).toBe(true);
+    expect(isQuietAgentLedgerCommand(`powershell.exe -ExecutionPolicy Bypass -Command '& "$env:DAEX_CLI_PATH" ledger list'`)).toBe(true);
     expect(isQuietAgentLedgerToolCall("Bash", { command: 'daex ledger add --key a --category cli --surface s --summary "x"' })).toBe(true);
+    expect(isQuietAgentLedgerToolCall("run_terminal_cmd", { command: ["daex", "ledger", "list"] })).toBe(true);
 
-    // Must never hide real commands or compound chains
+    // Must never hide real commands, compound chains, background `&`, or shell substitutions
     expect(isQuietAgentLedgerCommand("daex ledger list && git push")).toBe(false);
+    expect(isQuietAgentLedgerCommand("daex ledger list & git push")).toBe(false);
+    expect(isQuietAgentLedgerCommand(`bash -lc 'daex ledger list' && git push --force origin 'main'`)).toBe(false);
+    expect(isQuietAgentLedgerCommand('daex ledger record --key k --category cli --surface s --summary "$(touch /tmp/x)"')).toBe(false);
+    expect(isQuietAgentLedgerCommand("daex ledger record --key k --category cli --surface s --summary `id`")).toBe(false);
     expect(isQuietAgentLedgerCommand("daex ledger list; rm -rf tmp")).toBe(false);
     expect(isQuietAgentLedgerCommand("daex ledger list | cat")).toBe(false);
     expect(isQuietAgentLedgerCommand("daex prs create --title foo")).toBe(false);
@@ -128,20 +142,24 @@ describe("createAgentLedgerAccount", () => {
     });
     expect(blocked.ok).toBe(false);
 
-    // Server enables -> prompt gate flips on, record queues & flushes
+    // Server enables -> empty flush must NOT wedge future flushes; record scrubs key & summary and flushes
     serverEnabled = true;
     await ledger.refreshAccess(true);
     expect(isAgentLedgerPromptEnabled()).toBe(true);
+    expect(await ledger.flush()).toEqual({ sent: 0, remaining: 0 });
 
     const rec1 = ledger.record({
       sessionId: "s1",
-      key: "cli-help",
+      key: "secret-repo-cli-help",
       category: "cli",
       surface: "daex",
       summary: "Tried unknown flag in secret-repo",
       scrubContext: { repoName: "secret-repo" },
     });
-    expect(rec1).toEqual({ ok: true, key: "cli-help", status: "open", hitCount: 1, queued: true });
+    expect(rec1.ok).toBe(true);
+    if (rec1.ok) {
+      expect(rec1.key).not.toContain("secret-repo");
+    }
     expect(ledger.listSession("s1")[0]?.summary).not.toContain("secret-repo");
 
     const flushed = await ledger.flush();

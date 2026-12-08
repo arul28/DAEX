@@ -107,8 +107,8 @@ function adeCommand(rest: string): RegExp {
 
 const ADE_SHELL_START = adeCommand(String.raw`shell\s+start\b`);
 const ADE_DEVICE_CHOICE = adeCommand(String.raw`devices\s+use\b`);
-/** The agent's own status reports and device choices: not tool use. */
-const ADE_NOT_TOOL_USE = adeCommand(String.raw`(?:chat\s+(?:activity|note|ask)|devices)\b`);
+/** The agent's own status reports, quiet ledger writes, and device choices: not tool use. */
+const ADE_NOT_TOOL_USE = adeCommand(String.raw`(?:chat\s+(?:activity|note|ask)|devices|ledger)\b`);
 const ADE_GIT = adeCommand(String.raw`git\s`);
 const ADE_PRS = adeCommand(String.raw`prs?\s`);
 const ADE_LINEAR = adeCommand(String.raw`linear\b`);

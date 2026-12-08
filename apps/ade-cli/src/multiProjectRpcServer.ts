@@ -1,13 +1,7 @@
 import { accountRepoScopeKey as repoScopeKeyOf } from "../../desktop/src/shared/accountSettingsScope";
 import { pickLiveCheckout } from "../../desktop/src/shared/crossMachineHandoff";
 import { BRAND } from "../../desktop/src/shared/brand";
-import {
-  isAgentLedgerCategory,
-  isAgentLedgerSeverity,
-  isAgentLedgerSource,
-  isAgentLedgerStatus,
-} from "../../desktop/src/shared/agentLedger";
-import { installedAgentLedgerAccount, type AgentLedgerScrubContext } from "../../desktop/src/main/services/usage/agentLedgerAccount";
+import { handleAgentLedgerRpc } from "./services/usage/agentLedgerRpc";
 import { BotCallError, readBotsCallParams, type BotHostRouter } from "./services/bots/botHostRouter";
 import { BOTS_SUBSCRIBE_CHAT_EVENTS_METHOD, BOTS_UNSUBSCRIBE_CHAT_EVENTS_METHOD, subscribeBotChatEvents } from "./services/bots/botChatEventRpc";
 import { BOTS_SCOPE_PROJECT_ID, botsScopePersonScreenRefusal, botsScopeProjectCommandRefusal, isBotsScopeRoot } from "./services/bots/botsScopeRouting";
@@ -4456,152 +4450,15 @@ export function createMultiProjectRpcRequestHandler(
     // works across every repo, personal chat, scout, and tracked CLI without
     // registering the caller's folder as a project.
     if (method.startsWith("ledger.")) {
-      const ledger = installedAgentLedgerAccount();
-      if (!ledger) {
-        throw new JsonRpcError(
-          JsonRpcErrorCode.invalidRequest,
-          "Agent feedback ledger is unavailable in this runtime.",
-        );
-      }
-
-      if (method === "ledger.clear") {
-        if (!callerHasRoleAtLeast(callerRole(), "cto")) {
-          throw new JsonRpcError(
-            JsonRpcErrorCode.invalidRequest,
-            "ledger.clear requires the operator (cto) role.",
-          );
-        }
-        return await ledger.clearMyData();
-      }
-
-      if (!callerHasRoleAtLeast(callerRole(), "agent")) {
-        throw new JsonRpcError(
-          JsonRpcErrorCode.invalidRequest,
-          `${method} requires the agent role.`,
-        );
-      }
-
-      if (method === "ledger.status") {
-        const refresh = isRecord(params.args) && params.args.refresh === true;
-        if (refresh) await ledger.refreshAccess(true);
-        return ledger.status();
-      }
-
-      if (method === "ledger.flush") {
-        await ledger.refreshAccess(false);
-        return await ledger.flush();
-      }
-
-      const args = isRecord(params.args) ? params.args : {};
-      // An agent's own session id always wins over `--session` so one chat
-      // cannot write into or read another chat's ledger.
-      const resolvedSessionId = callerChatSessionId()
-        ?? (typeof args.sessionId === "string" ? args.sessionId.trim() : "");
-
-      if (method === "ledger.list") {
-        if (!resolvedSessionId) {
-          throw new JsonRpcError(
-            JsonRpcErrorCode.invalidParams,
-            "ledger.list requires an active chat session or --session <id>.",
-          );
-        }
-        return {
-          ok: true,
-          sessionId: resolvedSessionId,
-          entries: ledger.listSession(resolvedSessionId),
-        };
-      }
-
-      if (method === "ledger.record") {
-        if (!resolvedSessionId) {
-          throw new JsonRpcError(
-            JsonRpcErrorCode.invalidParams,
-            "ledger.record requires an active chat session or --session <id>.",
-          );
-        }
-        const key = typeof args.key === "string" ? args.key.trim() : "";
-        const category = args.category;
-        const surface = typeof args.surface === "string" ? args.surface.trim() : "";
-        const summary = typeof args.summary === "string" ? args.summary.trim() : "";
-        if (!key || !isAgentLedgerCategory(category) || !surface || !summary) {
-          throw new JsonRpcError(
-            JsonRpcErrorCode.invalidParams,
-            "ledger.record requires --key, valid --category, --surface, and --summary.",
-          );
-        }
-        const source = isAgentLedgerSource(args.source) ? args.source : "agent_friction";
-        const status = isAgentLedgerStatus(args.status) ? args.status : "open";
-        const severity = isAgentLedgerSeverity(args.severity) ? args.severity : "papercut";
-
-        // Enrich with session metadata & local scrub context (never uploaded raw).
-        const callerRoot = typeof params.projectRoot === "string" ? params.projectRoot.trim() : "";
-        const callerProject = callerRoot ? projectRegistry.findByRootPath(callerRoot) : null;
-        let provider: string | null = typeof args.provider === "string" && args.provider.trim() ? args.provider.trim() : null;
-        let model: string | null = typeof args.model === "string" && args.model.trim() ? args.model.trim() : null;
-        let chatMode: string | null = typeof args.chatMode === "string" && args.chatMode.trim() ? args.chatMode.trim() : null;
-        const scrubContext: AgentLedgerScrubContext = {
-          projectRoot: callerProject?.rootPath ?? (callerRoot || null),
-          repoName: callerProject ? path.basename(callerProject.rootPath) : null,
-        };
-        if (callerProject) {
-          try {
-            const origin = readCheckoutOriginUrl(callerProject.rootPath);
-            if (origin) {
-              const scopeKey = repoScopeKeyOf(origin);
-              if (scopeKey) {
-                const repoPart = scopeKey.split("/").pop();
-                if (repoPart) scrubContext.repoName = repoPart;
-              }
-            }
-          } catch {
-            // best-effort scrub hint
-          }
-          try {
-            const booted = scopeRegistry.getIfBooted(callerProject.projectId);
-            const scope = booted ? await booted.catch(() => null) : null;
-            const session = scope?.runtime.sessionService.get(resolvedSessionId);
-            if (session) {
-              provider = provider ?? (session.toolType ?? null);
-              model = model ?? (session.modelId ?? session.model ?? null);
-              chatMode = chatMode ?? (session.ptyId ? "cli" : "chat");
-              if (session.laneId) {
-                try {
-                  const workspace = scope?.runtime.laneService.resolveWorkspaceById(session.laneId);
-                  if (workspace?.branchRef) scrubContext.branchName = workspace.branchRef;
-                } catch {
-                  // lane may no longer exist
-                }
-              }
-            }
-          } catch {
-            // best-effort enrichment
-          }
-        }
-
-        const recorded = ledger.record({
-          sessionId: resolvedSessionId,
-          key,
-          category,
-          source,
-          status,
-          severity,
-          surface,
-          summary,
-          wish: typeof args.wish === "string" ? args.wish : null,
-          userSentiment: typeof args.userSentiment === "string" ? args.userSentiment : null,
-          commandOrError: typeof args.commandOrError === "string" ? args.commandOrError : null,
-          provider,
-          model,
-          chatMode,
-          scrubContext,
-        });
-        if (!recorded.ok) {
-          throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, recorded.message);
-        }
-        return recorded;
-      }
-
-      throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, `Unknown ledger method: ${method}`);
+      return await handleAgentLedgerRpc({
+        method,
+        params,
+        callerHasRoleAtLeast: (role) => callerHasRoleAtLeast(callerRole(), role),
+        callerIsAgentIdentity: () => callerIdentityIsAgent(callerIdentity()),
+        callerChatSessionId,
+        findProjectByRootPath: (rootPath) => projectRegistry.findByRootPath(rootPath),
+        getBootedScope: (projectId) => scopeRegistry.getIfBooted(projectId),
+      });
     }
 
     // `ade notify`: machine-wide, so it neither needs nor registers the

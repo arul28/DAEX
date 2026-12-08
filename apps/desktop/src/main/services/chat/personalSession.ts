@@ -1,6 +1,7 @@
 import path from "node:path";
 
 import { adeBundledAgentSkills, adeOtherSystemGuidance } from "../../../shared/adeCliGuidance";
+import { ADE_AGENT_LEDGER_GUIDANCE, isAgentLedgerPromptEnabled } from "../../../shared/agentLedger";
 import { adeWithheldAgentSkills, isAgentSkillNamed } from "../../../shared/agentSkillRoots";
 import { formatAdeAgentSkillRootsForPrompt } from "../../../shared/agentSkillRoots";
 import type { AgentChatPersonalProfile, AgentChatSession } from "../../../shared/types/chat";
@@ -187,6 +188,7 @@ export function buildPersonalAssistantSystemPrompt(args: {
     adeOtherSystemGuidance(),
     "Visuals: when there is an obvious thing to show and a picture beats prose (status across many items, a comparison, a trend), or when asked, add one ```scene block; its buttons can offer choices. Run `daex scene guide` first; check with `daex scene preview`.",
     "CLI ground truth: `daex help <command>` and `daex actions list --text`; prefer typed commands with `--text`. Read only requested `daex secrets`, never print them, and clean up processes you start.",
+    ...(isAgentLedgerPromptEnabled() ? [ADE_AGENT_LEDGER_GUIDANCE] : []),
     ...(args.activityGuidance?.trim()
       ? [
         "",

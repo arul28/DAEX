@@ -42,6 +42,7 @@ const BLOCKED_COMMANDS: ReadonlyMap<string, string> = new Map([
   ["rpc", "The raw RPC stream is not available remotely."],
   ["desktop", "Opening the desktop app is done on the machine itself."],
   ["account", "Account tokens outlive DAEX MCP, so they are created on the machine itself."],
+  ["ledger", "The internal DAEX feedback ledger is managed on this machine and is not available remotely."],
 ]);
 
 /**
