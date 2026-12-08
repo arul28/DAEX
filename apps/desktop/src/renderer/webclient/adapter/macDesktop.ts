@@ -124,9 +124,10 @@ export type MacDesktopWebApi = {
   /**
    * A Linux lane screen's one-time setup (its packages and a browser), through
    * the controller-only `macDesktop.setup`. The desktop's member of the same
-   * name also runs a Windows host's wizard; the web client sets up Linux only.
+   * name also runs a Windows host's wizard; the web client sets up Linux only,
+   * so it takes no Windows password fields.
    */
-  setupWindows: (args: DesktopSetupArgs, pin?: RuntimePinArg) => Promise<DesktopSetupResult>;
+  setupWindows: (args: Pick<DesktopSetupArgs, "allowPrompt">, pin?: RuntimePinArg) => Promise<DesktopSetupResult>;
   /** The host advertises `macDesktop.setup`; an older one has no web setup. */
   supportsSetup: (pin?: RuntimePinArg) => boolean;
   /**
@@ -298,10 +299,10 @@ export function createMacDesktopNamespace(infra: AdapterInfra): MacDesktopWebApi
         mutation,
       ),
     supportsStopSeat: () => commands.hasAction(botScope() ? BOT_SCREEN_STOP : "macDesktop.stopSeat"),
-    setupWindows: (_args, pin) => {
+    setupWindows: (args, pin) => {
       routable("macDesktop.setup", pin);
       if (botScope()) return refuse("macDesktop.setup");
-      return commands.call<DesktopSetupResult>("macDesktop.setup", {}, mutation);
+      return commands.call<DesktopSetupResult>("macDesktop.setup", { allowPrompt: args.allowPrompt }, mutation);
     },
     supportsSetup: () => !botScope() && commands.hasAction("macDesktop.setup"),
     // A scout's screen: the home serves `bots.screenSubscribe`. Its records are the

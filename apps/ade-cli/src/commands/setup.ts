@@ -155,12 +155,6 @@ export type SetupDeps = {
   installDesktop?: typeof installDesktopArtifact;
   launchDesktop?: typeof launchDesktopApp;
   /**
-   * Linux only: installs what a lane screen needs (Xvfb, a window manager, the
-   * accessibility bus, ffmpeg and a browser), so the web app, the phone and
-   * agents can open apps on this machine with no further setup. Optional and
-   * never fatal: a machine where it cannot run gets the command to run later.
-   */
-  /**
    * Installs git when the machine has none: a project is a git clone, and a
    * fresh Windows or server image often ships without it. Optional and never
    * fatal; a machine where it cannot run gets the command to run later.
@@ -168,7 +162,15 @@ export type SetupDeps = {
   ensureGit?: (args: {
     interactive: boolean;
     onProgress: (progress: SetupProgress) => void;
+    /** Prints a whole line (a sudo password prompt must start on its own). */
+    line: (text: string) => void;
   }) => Promise<SetupStepResult>;
+  /**
+   * Linux only: installs what a lane screen needs (Xvfb, a window manager, the
+   * accessibility bus, ffmpeg and a browser), so the web app, the phone and
+   * agents can open apps on this machine with no further setup. Optional and
+   * never fatal: a machine where it cannot run gets the command to run later.
+   */
   setupLaneScreen?: (args: {
     interactive: boolean;
     onProgress: (progress: SetupProgress) => void;
@@ -407,47 +409,43 @@ export async function runSetupCommand(
   }
   reporter.completeStep(accountStep);
 
-  // --- step: git ------------------------------------------------------------
-  if (gitStep && deps.ensureGit) {
-    gitStep.state = "active";
-    reporter.beginStep(gitStep);
+  // --- optional installs ------------------------------------------------------
+  // Each is non-fatal to the rest of setup. One that does not finish is
+  // `failed`, like the tools step, so its command to run later is printed.
+  const runOptionalStep = async (
+    step: SetupStep,
+    run: (onProgress: (progress: SetupProgress) => void) => Promise<SetupStepResult>,
+    fallbackNextAction: string,
+  ): Promise<void> => {
+    step.state = "active";
+    reporter.beginStep(step);
     try {
-      const result = await deps.ensureGit({
-        interactive,
-        onProgress: (progress) => reporter.updateStep(gitStep, progress),
-      });
-      gitStep.state = result.ok ? "ok" : "skipped";
-      gitStep.detail = result.detail;
-      gitStep.nextAction = result.ok ? undefined : result.nextAction;
+      applyStepResult(step, await run((progress) => reporter.updateStep(step, progress)), fallbackNextAction);
     } catch (error) {
-      gitStep.state = "skipped";
-      gitStep.detail = describeError(error);
+      step.state = "failed";
+      step.detail = describeError(error);
+      step.nextAction = fallbackNextAction;
     }
-    reporter.completeStep(gitStep);
+    reporter.completeStep(step);
+  };
+
+  // --- step: git ------------------------------------------------------------
+  const ensureGit = deps.ensureGit;
+  if (gitStep && ensureGit) {
+    await runOptionalStep(gitStep, (onProgress) => ensureGit({ interactive, onProgress, line: (text) => reporter.line(text) }), `${BRAND.CLI} setup`);
   }
 
   // --- step: lane screen (Linux) ----------------------------------------------
   // A headless Linux box is driven from another computer's browser or desktop
   // app, and its lane screen is where apps and pages open. Installing it here
   // means the first "Open app" works instead of asking for a terminal.
-  if (screenStep && deps.setupLaneScreen) {
-    screenStep.state = "active";
-    reporter.beginStep(screenStep);
-    try {
-      const result = await deps.setupLaneScreen({
-        interactive,
-        onProgress: (progress) => reporter.updateStep(screenStep, progress),
-        line: (text) => reporter.line(text),
-      });
-      screenStep.state = result.ok ? "ok" : "skipped";
-      screenStep.detail = result.detail;
-      screenStep.nextAction = result.ok ? undefined : (result.nextAction ?? `${BRAND.CLI} screen setup --allow-prompt`);
-    } catch (error) {
-      screenStep.state = "skipped";
-      screenStep.detail = describeError(error);
-      screenStep.nextAction = `${BRAND.CLI} screen setup --allow-prompt`;
-    }
-    reporter.completeStep(screenStep);
+  const setupLaneScreen = deps.setupLaneScreen;
+  if (screenStep && setupLaneScreen) {
+    await runOptionalStep(
+      screenStep,
+      (onProgress) => setupLaneScreen({ interactive, onProgress, line: (text) => reporter.line(text) }),
+      `${BRAND.CLI} screen setup --allow-prompt`,
+    );
   }
 
   // --- step: desktop app -----------------------------------------------------

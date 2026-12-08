@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Copy, Monitor } from "@phosphor-icons/react";
+import { Monitor } from "@phosphor-icons/react";
 
 import { BRAND } from "../../../shared/brand";
 import {
@@ -9,22 +9,19 @@ import {
   type LinuxDesktopSetupResult,
 } from "../../../shared/types/macDesktop";
 import type { OpenProjectBinding } from "../../../shared/types";
+import { CopyableCommand } from "../settings/providers/providerUi";
 import { WORK_TOOL_PRIMARY_BUTTON } from "../terminals/workToolChrome";
 import { MAC_DESKTOP_SECONDARY_BUTTON, MacDesktopStateCard } from "./MacDesktopStateCard";
 
-/** The packages a Linux screen still needs that an install can add. */
+/** A Linux screen still needs something an install can add: packages, or a browser. */
 export function linuxScreenSetupNeeded(facts: LinuxDesktopHostFacts | null | undefined): boolean {
-  return Boolean(facts?.missing.some((name) => name !== LINUX_DESKTOP_ENCODER_REQUIREMENT));
+  if (!facts) return false;
+  return facts.browserMissing === true || facts.missing.some((name) => name !== LINUX_DESKTOP_ENCODER_REQUIREMENT);
 }
 
-type MacDesktopSetupApi = {
-  setupWindows: (args: { allowPrompt: boolean }, pin?: OpenProjectBinding | null) => Promise<DesktopSetupResult>;
-  /** Web only: the host serves `macDesktop.setup`. The desktop always can. */
-  supportsSetup?: (pin?: OpenProjectBinding | null) => boolean;
-};
-
+/** Both arms carry `needsUser`; only the Linux one says whether it `installed`. */
 function isLinuxResult(result: DesktopSetupResult | null | undefined): result is LinuxDesktopSetupResult {
-  return Boolean(result && typeof result === "object" && "needsUser" in result);
+  return Boolean(result && typeof result === "object" && "installed" in result);
 }
 
 /**
@@ -45,12 +42,11 @@ export function LinuxDesktopSetupCard({
   /** Read the status again and start the screen. */
   onReady: () => void;
 }) {
-  const api = window.ade.macDesktop as unknown as MacDesktopSetupApi;
-  const canSetup = typeof api.supportsSetup === "function" ? api.supportsSetup(runtimePin) : true;
+  const api = window.ade.macDesktop;
+  const canSetup = api.supportsSetup ? api.supportsSetup(runtimePin) : true;
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<LinuxDesktopSetupResult | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
 
   const command = result?.command ?? facts.installCommand;
   const needsTerminal = !canSetup || result?.needsUser === true;
@@ -75,16 +71,6 @@ export function LinuxDesktopSetupCard({
     }
   };
 
-  const copyCommand = async () => {
-    if (!command) return;
-    try {
-      await navigator.clipboard.writeText(command);
-      setCopied(true);
-    } catch {
-      setCopied(false);
-    }
-  };
-
   if (busy) {
     return (
       <MacDesktopStateCard
@@ -106,24 +92,12 @@ export function LinuxDesktopSetupCard({
           ? `This computer's sudo needs a password, so ${BRAND.NAME} can't install ${what} by itself. Run this once on that computer:`
           : `This computer needs ${what}. Run this once on that computer:`}
         actions={(
-          <>
-            {command ? (
-              <button type="button" data-testid="linux-desktop-setup-copy" className={WORK_TOOL_PRIMARY_BUTTON} onClick={() => void copyCommand()}>
-                <Copy size={14} />
-                {copied ? "Copied" : "Copy command"}
-              </button>
-            ) : null}
-            <button type="button" data-testid="linux-desktop-setup-check" className={MAC_DESKTOP_SECONDARY_BUTTON} onClick={onReady}>
-              Check again
-            </button>
-          </>
+          <button type="button" data-testid="linux-desktop-setup-check" className={MAC_DESKTOP_SECONDARY_BUTTON} onClick={onReady}>
+            Check again
+          </button>
         )}
       >
-        {command ? (
-          <code className="block w-full select-all break-all rounded-[8px] bg-fg/[0.06] px-3 py-2 text-left font-mono text-[11px] leading-5 text-fg/85">
-            {command}
-          </code>
-        ) : null}
+        {command ? <CopyableCommand command={command} /> : null}
       </MacDesktopStateCard>
     );
   }

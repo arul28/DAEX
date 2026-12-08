@@ -7079,19 +7079,14 @@ function registerMacDesktopRemoteCommands({
     // A Linux lane screen's one-time setup from the web client: the system
     // packages and a browser, the same install as `daex screen setup
     // --allow-prompt`. A controller's (it changes the machine), never a
-    // watch-only viewer's. Linux only: a Windows host's setup needs the
-    // person at that machine for UAC, so it stays in the desktop app.
+    // watch-only viewer's. Linux only (the service refuses any other host): a
+    // Windows host's setup needs the person at that machine for UAC, so it
+    // stays in the desktop app.
     register("macDesktop.setup", {
       viewerAllowed: false,
       controllerAllowed: true,
       queueable: false,
-    }, async () => {
-      const status = await macDesktopService.getStatus({ laneId: null, startDriver: false });
-      if (status.platform !== "linux") {
-        throw new Error("Only a Linux lane screen can be set up from here.");
-      }
-      return await macDesktopService.setupDesktop({ allowPrompt: true });
-    });
+    }, async () => await macDesktopService.setupLinuxDesktop({ allowPrompt: true }));
 
     register("macDesktop.stop", {
       viewerAllowed: false,

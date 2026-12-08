@@ -94,6 +94,8 @@ import {
   type WindowsDesktopTakeoverArgs,
   MAC_DESKTOP_ANSWER_CODES,
   type LinuxDesktopHostFacts,
+  type LinuxDesktopHostReport,
+  type LaneScreenOpenResult,
   type LinuxDesktopSetupResult,
 } from "../../../shared/types/macDesktop";
 import type {
@@ -101,6 +103,7 @@ import type {
   ComputerUseArtifactIngestionResult,
 } from "../../../shared/types/computerUseArtifacts";
 import { resolveAdeSigningState, resolveMacDesktopDriverBinary } from "../native/nativeHelperPaths";
+import { normalizeBrowserUrl } from "../builtInBrowser/builtInBrowserNavigation";
 import {
   MAC_DESKTOP_DRIVER_RETIRED_REASON,
   MacDesktopDriverError,
@@ -397,6 +400,20 @@ export type MacDesktopRuntimeService = MacDesktopServiceApi & {
    * over CDP): the screen is in use, so the idle sweep keeps it.
    */
   noteLaneScreenUse?(laneId: string): void;
+  /**
+   * An agent's `browser open` that no DAEX Desktop took: the page on the
+   * lane's own screen instead, starting a private screen when the lane has
+   * none. Only the browser forwarder calls it, after the RPC scope pinned
+   * `laneId` and `chatSessionId` to the calling chat, so it is the same
+   * `start` + `open` the chat could run itself (`daex screen open <url>`).
+   *
+   * It never starts the main desktop (Windows' shared seat): only the
+   * person's answer on the consent card may. A Windows private screen with no
+   * saved password waits for someone to sign in at the PC, and nobody is
+   * there when no desktop took the page, so it starts nothing and answers
+   * null; the caller says how to ask for the main desktop instead.
+   */
+  openOnLaneScreen(args: { laneId: string; url: string; chatSessionId: string | null }): Promise<LaneScreenOpenResult | null>;
   readonly resolutionSettingKey: string;
   setResolution(preset: MacDesktopResolutionPreset): void;
   getResolution(): MacDesktopResolutionPreset;
@@ -1092,13 +1109,22 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
    * depend on package management); the command is derived here, where the
    * status is built, because that is the string the status and the setup verb
    * hand to a person.
+   *
+   * Status is a poll path, and the browser check walks PATH (and may read
+   * /etc/os-release for the command), so the facts are built once per helper
+   * report: every health refresh replaces the report object, and setup drops
+   * the memo. A helper that reports `browserMissing` itself is believed.
    */
+  let linuxFactsMemo: { report: LinuxDesktopHostReport; facts: LinuxDesktopHostFacts } | null = null;
   const linuxDesktopStatusFacts = (): LinuxDesktopHostFacts | null => {
     const report = driverLifecycle.linuxHostReport();
     if (!report) return null;
+    if (linuxFactsMemo?.report === report) return linuxFactsMemo.facts;
     logLinuxHostReport(report);
-    const browserMissing = linuxBrowserMissing();
-    return { ...report, installCommand: linuxDesktopInstallCommand(report.missing, { browser: true }), browserMissing };
+    const browserMissing = typeof report.browserMissing === "boolean" ? report.browserMissing : linuxBrowserMissing();
+    const facts = { ...report, installCommand: linuxDesktopInstallCommand(report.missing, browserMissing), browserMissing };
+    linuxFactsMemo = { report, facts };
+    return facts;
   };
 
   const supportsLaneDisplaySync = (): boolean => {
@@ -1694,7 +1720,10 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       const encoderProblem = missing.includes(LINUX_DESKTOP_ENCODER_REQUIREMENT);
       // A screen with no browser cannot open a page, the first thing a person
       // or an agent asks of it; setup installs Chromium with the packages.
+      // Read fresh (a person may have installed one since the last report),
+      // and the status's memo is dropped so it reads the same.
       const browserMissing = linuxBrowserMissing();
+      linuxFactsMemo = null;
       if (!missing.length && !browserMissing) {
         return {
           installed: true,
@@ -1717,7 +1746,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
             message: LINUX_DESKTOP_ENCODER_MESSAGE,
           };
         }
-        const command = linuxDesktopInstallCommand(installable, { browser: true });
+        const command = linuxDesktopInstallCommand(installable, browserMissing);
         const names = [...installable, ...(browserMissing ? ["a browser"] : [])];
         return {
           installed: false,
@@ -1727,7 +1756,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
           message: `Missing: ${names.join(", ")}. Run ${BRAND.CLI} screen setup --allow-prompt to install, or on this machine: ${command}${encoderProblem ? ` ${LINUX_DESKTOP_ENCODER_MESSAGE}` : ""}`,
         };
       }
-      const result = await installLinuxDesktopPackages(missing, { browser: true });
+      const result = await installLinuxDesktopPackages(missing);
       // The helper re-checks what is on the machine on every ping.
       await driverLifecycle.refreshDriverHealth();
       reportLinuxSetupOutcome(missing, result, driverLifecycle.linuxHostReport()?.missing ?? null);
@@ -2235,6 +2264,24 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
         );
       }
       return launchEnv;
+    },
+    /** See {@link MacDesktopRuntimeService.openOnLaneScreen}. */
+    async openOnLaneScreen(args: { laneId: string; url: string; chatSessionId: string | null }): Promise<LaneScreenOpenResult | null> {
+      assertSupported();
+      const laneId = args.laneId.trim();
+      const target = normalizeBrowserUrl(args.url);
+      const chat = args.chatSessionId ? { chatSessionId: args.chatSessionId } : {};
+      const status = await api.getStatus({ laneId, ...chat });
+      if (!status.display) {
+        if (isWindowsSeat && status.windowsDesktop?.passwordSaved === false) return null;
+        await api.start({ laneId, ...chat });
+      }
+      const opened = await api.open({ laneId, target, ...chat });
+      return {
+        laneId,
+        appName: opened.appName ?? null,
+        windows: (opened.windows ?? []).map((window) => ({ id: window.id, title: window.title ?? null })),
+      };
     },
     noteLaneScreenUse(laneId: string): void {
       const trimmed = laneId?.trim();

@@ -12,7 +12,7 @@ use crate::atspi::{A11y, Element};
 use crate::fail;
 use crate::launch;
 use crate::media::{self, MediaCtx, MediaState, Recorder, StreamServer};
-use crate::procs::{self, first_existing, which, Spawned};
+use crate::procs::{self, which, Spawned};
 use crate::protocol::{code, internal, iso_now, log, now_ms, DResult, DriverError, Output, Req};
 use crate::wallpaper;
 use crate::xconn::{WinInfo, XConn};
@@ -218,31 +218,39 @@ pub fn dbus_path() -> Option<PathBuf> {
     which("dbus-daemon")
 }
 
+/// Where distributions keep the at-spi2-core helpers, in the order looked in.
+const ATSPI_DIRS: [&str; 8] = [
+    "/usr/libexec",
+    "/usr/lib/at-spi2-core",
+    "/usr/lib/at-spi2",
+    "/usr/lib/x86_64-linux-gnu/at-spi2-core",
+    "/usr/lib/aarch64-linux-gnu/at-spi2-core",
+    "/usr/lib64/at-spi2-core",
+    "/usr/libexec/at-spi2",
+    // Arch keeps its helpers directly under /usr/lib.
+    "/usr/lib",
+];
+
+fn atspi_helper(name: &str) -> Option<PathBuf> {
+    ATSPI_DIRS.iter().map(|dir| Path::new(dir).join(name)).find(|path| procs::is_executable(path))
+}
+
 pub fn atspi_launcher() -> Option<PathBuf> {
-    first_existing(&[
-        "/usr/libexec/at-spi-bus-launcher",
-        "/usr/lib/at-spi2-core/at-spi-bus-launcher",
-        "/usr/lib/at-spi2/at-spi-bus-launcher",
-        "/usr/lib/x86_64-linux-gnu/at-spi2-core/at-spi-bus-launcher",
-        "/usr/lib/aarch64-linux-gnu/at-spi2-core/at-spi-bus-launcher",
-        "/usr/lib64/at-spi2-core/at-spi-bus-launcher",
-        "/usr/libexec/at-spi2/at-spi-bus-launcher",
-        // Arch keeps its helpers directly under /usr/lib.
-        "/usr/lib/at-spi-bus-launcher",
-    ])
+    atspi_helper("at-spi-bus-launcher")
 }
 
 pub fn atspi_registryd() -> Option<PathBuf> {
-    first_existing(&[
-        "/usr/libexec/at-spi2-registryd",
-        "/usr/lib/at-spi2-core/at-spi2-registryd",
-        "/usr/lib/at-spi2/at-spi2-registryd",
-        "/usr/lib/x86_64-linux-gnu/at-spi2-core/at-spi2-registryd",
-        "/usr/lib/aarch64-linux-gnu/at-spi2-core/at-spi2-registryd",
-        "/usr/lib64/at-spi2-core/at-spi2-registryd",
-        "/usr/libexec/at-spi2/at-spi2-registryd",
-        "/usr/lib/at-spi2-registryd",
-    ])
+    atspi_helper("at-spi2-registryd")
+}
+
+/// A helper the lane starts (its session bus, the accessibility bus launcher
+/// and registry) runs on the lane's display and the lane's session bus, never
+/// on the user's own Wayland session.
+fn lane_session_env(cmd: &mut Command, display: &str, xauth: &Path, session_addr: &str) {
+    cmd.env("DISPLAY", display)
+        .env("XAUTHORITY", xauth)
+        .env_remove("WAYLAND_DISPLAY")
+        .env("DBUS_SESSION_BUS_ADDRESS", session_addr);
 }
 
 /// Starts the accessibility bus launcher on the lane's session bus and waits
@@ -250,11 +258,8 @@ pub fn atspi_registryd() -> Option<PathBuf> {
 fn spawn_a11y_bus(infra: &mut Vec<Spawned>, session_addr: &str, display: &str, xauth: &Path, dir: &Path) -> DResult<String> {
     let launcher = atspi_launcher().ok_or_else(|| DriverError::new(code::DISPLAY_UNAVAILABLE, "at-spi2-core is not installed"))?;
     let mut cmd = Command::new(launcher);
-    cmd.arg("--launch-immediately")
-        .env("DISPLAY", display)
-        .env("XAUTHORITY", xauth)
-        .env_remove("WAYLAND_DISPLAY")
-        .env("DBUS_SESSION_BUS_ADDRESS", session_addr);
+    cmd.arg("--launch-immediately");
+    lane_session_env(&mut cmd, display, xauth, session_addr);
     let spawned = procs::spawn(cmd, libc::SIGKILL, Some(&dir.join("a11y.log")))
         .map_err(|e| DriverError::new(code::DISPLAY_UNAVAILABLE, format!("at-spi-bus-launcher did not start: {e}")))?;
     infra.push(spawned);
@@ -273,11 +278,8 @@ fn spawn_a11y_bus(infra: &mut Vec<Spawned>, session_addr: &str, display: &str, x
 fn spawn_a11y_registry(infra: &mut Vec<Spawned>, session_addr: &str, a11y_addr: &str, display: &str, xauth: &Path, dir: &Path) {
     let Some(registryd) = atspi_registryd() else { return };
     let mut cmd = Command::new(registryd);
-    cmd.env("DISPLAY", display)
-        .env("XAUTHORITY", xauth)
-        .env_remove("WAYLAND_DISPLAY")
-        .env("DBUS_SESSION_BUS_ADDRESS", session_addr)
-        .env("AT_SPI_BUS_ADDRESS", a11y_addr);
+    lane_session_env(&mut cmd, display, xauth, session_addr);
+    cmd.env("AT_SPI_BUS_ADDRESS", a11y_addr);
     match procs::spawn(cmd, libc::SIGKILL, Some(&dir.join("a11y-registry.log"))) {
         Ok(spawned) => infra.push(spawned),
         Err(e) => log(&format!("at-spi2-registryd did not start: {e}")),
@@ -364,12 +366,8 @@ impl Lane {
                 let sock = runtime_dir.join("bus");
                 let addr = format!("unix:path={}", sock.display());
                 let mut cmd = Command::new(dbus);
-                cmd.args(["--session", "--nofork", "--nopidfile"])
-                    .arg(format!("--address={addr}"))
-                    .env("DISPLAY", &display)
-                    .env("XAUTHORITY", &xauth)
-                    .env_remove("WAYLAND_DISPLAY")
-                    .env("DBUS_SESSION_BUS_ADDRESS", &addr);
+                cmd.args(["--session", "--nofork", "--nopidfile"]).arg(format!("--address={addr}"));
+                lane_session_env(&mut cmd, &display, &xauth, &addr);
                 match procs::spawn(cmd, libc::SIGKILL, Some(&dir.join("dbus.log"))) {
                     Ok(s) => {
                         infra.push(s);

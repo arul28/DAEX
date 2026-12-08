@@ -4518,6 +4518,8 @@ const CLAUDE_LOGIN_NOT_SDK_COMMAND = `${BRAND.NAME} Claude chat is hosted throug
 // Terse one-liner shown when a turn fast-fails on a logout — paired with the
 // fuller CLAUDE_RUNTIME_AUTH_ERROR card body emitted by the catch path.
 const CLAUDE_AUTH_STOPPED_NOTICE = "Claude needs a sign-in on this computer. Sign in to continue.";
+/** The "Needs you" line a turn stopped on a missing sign-in raises (and the next turn clears). */
+const SIGN_IN_NEEDED_ATTENTION = "Sign in to continue: this computer isn't signed in to the chat's model provider.";
 const CLAUDE_KEYCHAIN_UNREADABLE_ERROR =
   "Claude couldn't read its sign-in because this Mac's keychain isn't answering or is locked. You're still signed in — unlock your login keychain and try again.";
 const CLAUDE_KEYCHAIN_RETRY_NOTICE = "Claude's sign-in was busy — retrying once";
@@ -14464,15 +14466,15 @@ export function createAgentChatService(args: {
       }
     });
 
+  /** Sessions whose current turn stopped on the provider's missing sign-in. */
+  const turnsBlockedOnSignIn = new Set<string>();
+  /** Sessions whose needs-you marker a missing sign-in raised (cleared by the next turn). */
+  const signInAttentionRaised = new Set<string>();
   /**
    * Which withheld-header server set each chat was last warned about, so the
    * notice is written once per restart rather than once per provider launch.
    * Cleared when the host replaces the servers.
    */
-  /** Sessions whose current turn stopped on the provider's missing sign-in. */
-  const turnsBlockedOnSignIn = new Set<string>();
-  /** Sessions whose needs-you marker a missing sign-in raised (cleared by the next turn). */
-  const signInAttentionRaised = new Set<string>();
   const callerMcpMissingHeadersNoticeBySession = new Map<string, string>();
   /** The last Antigravity workspace-MCP notice each chat showed, so a respawn does not repeat it. */
   const antigravityWorkspaceMcpNoticeBySession = new Map<string, string>();
@@ -31293,7 +31295,10 @@ export function createAgentChatService(args: {
       }
       // A new turn is the sign-in working (or the person moving on).
       turnsBlockedOnSignIn.delete(managed.session.id);
-      if (signInAttentionRaised.delete(managed.session.id)) {
+      // The set is this brain's memory; a marker raised before a restart is
+      // recognised by its message instead.
+      const raisedHere = signInAttentionRaised.delete(managed.session.id);
+      if (raisedHere || sessionService.get(managed.session.id)?.attentionMessage === SIGN_IN_NEEDED_ATTENTION) {
         sessionService.clearAttentionRequest(managed.session.id, "provider_structured");
       }
     }
@@ -31304,9 +31309,6 @@ export function createAgentChatService(args: {
       (normalizedEvent.type === "error"
         && typeof normalizedEvent.errorInfo === "object"
         && normalizedEvent.errorInfo?.agentCli?.category === "unauthenticated")
-      || (normalizedEvent.type === "system_notice"
-        && normalizedEvent.noticeKind === "auth"
-        && normalizedEvent.message === CLAUDE_AUTH_STOPPED_NOTICE)
     ) {
       turnsBlockedOnSignIn.add(managed.session.id);
     }
@@ -31429,7 +31431,7 @@ export function createAgentChatService(args: {
           signInAttentionRaised.add(managed.session.id);
           writeTurnVerdict(() => sessionService.requestAttention(
             managed.session.id,
-            "Sign in to continue: this computer isn't signed in to the chat's model provider.",
+            SIGN_IN_NEEDED_ATTENTION,
             "provider_structured",
           ));
         }
@@ -38811,6 +38813,7 @@ export function createAgentChatService(args: {
     if (msg.type === "auth_status") {
       const authRecord = record;
       if (compactString(authRecord.error)) {
+        turnsBlockedOnSignIn.add(managed.session.id);
         emitChatEvent(managed, {
           type: "system_notice",
           noticeKind: "auth",
@@ -42372,6 +42375,7 @@ export function createAgentChatService(args: {
             claudeAuthEndSignal ?? (claudeAuthStopRequested ? null : getErrorMessage(effectiveError)),
           );
           if (claudeAuthStopRequested) {
+            turnsBlockedOnSignIn.add(managed.session.id);
             emitChatEvent(managed, {
               type: "system_notice",
               noticeKind: "auth",
@@ -91397,6 +91401,8 @@ export function createAgentChatService(args: {
     mcpApps.deleteSession(trimmedSessionId);
     generatedMedia.deleteSession(trimmedSessionId);
     mcpRegistryNoticeBySession.delete(trimmedSessionId);
+    turnsBlockedOnSignIn.delete(trimmedSessionId);
+    signInAttentionRaised.delete(trimmedSessionId);
 
     // A chat's attached shells are tools of that chat, so they leave with it:
     // each is stopped (when this runtime owns its PTY) and its row is ARCHIVED —

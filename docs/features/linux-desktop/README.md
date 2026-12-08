@@ -134,10 +134,12 @@ machine has no browser (`linuxBrowserMissing`; Ubuntu gets the snap, every other
 distribution its `chromium` package), and status reports `browserMissing`.
 
 `daex setup` (the end of `install.sh`) runs this install as its **Lane screen**
-step on Linux, so a new machine's first "Open app" works. With a terminal it
-asks for the sudo password once (`sudo -v`) when sudo needs one; with no
-terminal only root or passwordless sudo installs, and the step leaves the
-command under "What's left".
+step on Linux (`commands/setupLaneScreen.ts`), so a new machine's first "Open
+app" works. With a terminal it asks for the sudo password once (`sudo -v`)
+when sudo needs one; with no terminal only root or passwordless sudo installs.
+A step that does not finish is marked failed, without stopping the rest of
+setup, and leaves its command under "What's left". Its **Git** step uses the
+same package-manager table (`installLinuxPackages`).
 
 | Manager | Packages |
 |---|---|

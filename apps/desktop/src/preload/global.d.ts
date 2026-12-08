@@ -4122,6 +4122,11 @@ declare global {
           args: WindowsDesktopSetupArgs,
           pin?: OpenProjectBinding | null,
         ) => Promise<DesktopSetupResult>;
+        /**
+         * ADE Web only: whether the host serves `macDesktop.setup`. The
+         * desktop leaves it out, because it can always run the setup.
+         */
+        supportsSetup?: (pin?: OpenProjectBinding | null) => boolean;
         takeoverWindows: (
           args: WindowsDesktopTakeoverArgs,
           pin?: OpenProjectBinding | null,

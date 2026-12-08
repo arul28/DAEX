@@ -3091,36 +3091,17 @@ export async function createAdeRuntime(args: {
             : null),
           // A machine driven from the web or the phone has no desktop to take
           // an agent's page; its lane screen does. A scout's screen is the
-          // scout's own to start, so it keeps the next step instead.
-          openOnOwnScreen: scoutSeats ? null : async ({ url, laneId: askedLaneId, chatSessionId }) => {
-            const screens = macDesktopService;
-            if (!screens?.supportsLaneDisplaySync()) return null;
-            const laneId = askedLaneId
-              ?? (await laneServiceRef?.list({ includeArchived: false, includeStatus: false }).catch(() => []))
-                ?.find((lane) => lane.laneType === "primary")?.id
-              ?? null;
-            if (!laneId) return null;
-            const chat = chatSessionId ? { chatSessionId } : {};
-            const status = await screens.getStatus({ laneId });
-            if (!status.display) {
-              // Windows: the private screen signs in to a second Windows
-              // session, and with no saved password that waits for someone
-              // to type it on that PC. A machine that reaches this fallback
-              // has no DAEX app open, so nobody is there to type it: use the
-              // main desktop instead, as the person's own Use main desktop does.
-              const windows = status.windowsDesktop ?? null;
-              const shared = windows != null && windows.passwordSaved === false;
-              await screens.start({
-                laneId,
-                ...chat,
-                ...(shared ? { seatMode: "shared" as const, sharedDesktopConsent: true } : {}),
-              });
-            }
-            const opened = await screens.open({ laneId, target: url, ...chat });
-            return {
-              laneId,
-              appName: opened.appName ?? null,
-              windows: (opened.windows ?? []).map((window) => ({ id: window.id, title: window.title ?? null })),
+          // scout's own to start, so it keeps the next step instead. The
+          // forwarder calls this only for a chat with its own lane.
+          openOnOwnScreen: scoutSeats ? null : async ({ url, laneId, chatSessionId }) => {
+            if (!macDesktopService?.supportsLaneDisplaySync()) return null;
+            const opened = await macDesktopService.openOnLaneScreen({ laneId, url, chatSessionId });
+            // Null: a Windows private screen that would wait for a sign-in at
+            // the PC. The main desktop is the person's to give, on a card.
+            return opened ?? {
+              nextStep: `This lane's own screen on this PC needs someone to sign in to Windows there (no password is saved). `
+                + `Ask the user for the main desktop instead, with a card in this chat: ${BRAND.CLI} screen start --shared --reason "<what for>" --text, `
+                + `then ${BRAND.CLI} screen open ${url} --text (then ${BRAND.CLI} screen observe --text).`,
             };
           },
           machineName: resolveBrowserMachineName,

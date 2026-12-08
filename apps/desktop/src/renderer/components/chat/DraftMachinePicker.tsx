@@ -1,6 +1,6 @@
 import { CaretDown, Check, CircleNotch, CloudArrowUp, DesktopTower, Scales } from "@phosphor-icons/react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { useCallback, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { DevinLogo } from "../shared/ProviderLogos";
 import { CloudMark } from "../remoteTargets/cloudBrand";
@@ -167,6 +167,7 @@ export function DraftMachinePicker({
   onPointerClose,
   showSettingsFooter = true,
   connectAccountMachines = false,
+  onConnectingChange,
 }: {
   machines: readonly DraftMachineOption[];
   selectedMachineId: string | null;
@@ -214,6 +215,12 @@ export function DraftMachinePicker({
    * Picking one connects it, then picks it as if it had been listed.
    */
   connectAccountMachines?: boolean;
+  /**
+   * The account computer the person picked while it connects (its name), else
+   * null. The trigger says "Connecting to …" meanwhile; the caller holds Send
+   * so nothing launches on the machine picked before.
+   */
+  onConnectingChange?: (machineName: string | null) => void;
 }) {
   const [open, setOpen] = useState(false);
   // The last input in the open menu was the pointer: closing then keeps focus where it is.
@@ -235,6 +242,11 @@ export function DraftMachinePicker({
     onSelect: pickConnected,
   });
   const connectRows = connectable.rows;
+  const connectingName = connectable.connectingName;
+  useEffect(() => {
+    onConnectingChange?.(connectingName);
+  }, [connectingName, onConnectingChange]);
+  useEffect(() => () => onConnectingChange?.(null), [onConnectingChange]);
   const selected = machines.find((machine) => machine.id === selectedMachineId) ?? null;
   const displayed = selected ?? machines[0];
   const selectionUnavailable = selectedMachineId != null && selected == null;
@@ -274,6 +286,7 @@ export function DraftMachinePicker({
   } else {
     triggerAriaLabel = `${triggerLabel}, current machine unavailable; fallback ${displayed.name}`;
   }
+  if (connectingName) triggerAriaLabel = `${triggerLabel}, connecting to ${connectingName}`;
   const openMenu = () => {
     onOpen?.();
     if (connectAccountMachines) connectable.refresh();
@@ -354,8 +367,17 @@ export function DraftMachinePicker({
               disabled && "cursor-not-allowed opacity-45",
             )}
           >
-            {machineIcon(displayed)}
-            <span className="min-w-0 truncate">{displayed.name}</span>
+            {connectingName ? (
+              <>
+                <CircleNotch size={12} className="shrink-0 animate-spin" aria-hidden />
+                <span className="min-w-0 truncate">Connecting to {connectingName}…</span>
+              </>
+            ) : (
+              <>
+                {machineIcon(displayed)}
+                <span className="min-w-0 truncate">{displayed.name}</span>
+              </>
+            )}
             <CaretDown
               size={9}
               weight="bold"

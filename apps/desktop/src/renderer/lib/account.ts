@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type {
   AdeAccountMachine,
   AdeAccountMachinesResult,
@@ -7,6 +7,7 @@ import type {
   AdeAccountStatus,
 } from "../../shared/types";
 import { BRAND } from "../../shared/brand";
+import { useOptionalWebWorkspace } from "../webclient/workspace/WebWorkspaceContext";
 
 // ---------------------------------------------------------------------------
 // Machine-owned ADE account (Clerk identity) — renderer helpers.
@@ -371,6 +372,58 @@ export async function fetchAccountMachines(
       if (generation === machinesAccountGeneration) machinesInFlight = null;
     });
   return machinesInFlight;
+}
+
+function accountMachinesGenerationNow(): number {
+  return machinesAccountGeneration;
+}
+
+/**
+ * The account's machines, from the shared cached list (`fetchAccountMachines`,
+ * the one the Connections panel reads); ADE Web's account list until that
+ * read answers. Read when `enabled` turns on, then followed. A read that
+ * answers after the signed-in account changed is dropped: it lists the other
+ * account's machines.
+ */
+export function useAccountMachines(enabled: boolean): {
+  machines: readonly AdeAccountMachine[];
+  refresh: () => void;
+} {
+  const workspaceAccount = useOptionalWebWorkspace()?.account ?? null;
+  const workspaceMachines = workspaceAccount?.state === "signed_in" ? workspaceAccount.machines : null;
+  // Moves with the signed-in account (`emit`), and re-renders this hook then.
+  const generation = useSyncExternalStore(subscribeAccountUserId, accountMachinesGenerationNow, accountMachinesGenerationNow);
+  const [read, setRead] = useState<{ generation: number; machines: readonly AdeAccountMachine[] } | null>(() => {
+    const cached = enabled ? cachedAccountMachinesNow() : null;
+    return cached ? { generation: machinesAccountGeneration, machines: cached } : null;
+  });
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const refresh = useCallback(() => {
+    const startedFor = machinesAccountGeneration;
+    void fetchAccountMachines().then((result) => {
+      if (!mountedRef.current || startedFor !== machinesAccountGeneration) return;
+      if (result.state === "ok") setRead({ generation: startedFor, machines: result.machines });
+      else if (result.state === "signed_out") setRead({ generation: startedFor, machines: [] });
+    });
+  }, []);
+  useEffect(() => {
+    if (!enabled) return undefined;
+    const unsubscribe = onAccountMachinesRead((machines) => {
+      if (mountedRef.current) setRead({ generation: machinesAccountGeneration, machines });
+    });
+    refresh();
+    return unsubscribe;
+    // `generation`: another account signed in, so its list is read again.
+  }, [enabled, generation, refresh]);
+  if (!enabled) return { machines: [], refresh };
+  const held = read && read.generation === generation ? read.machines : null;
+  return { machines: held ?? workspaceMachines ?? [], refresh };
 }
 
 /** Push a freshly-known status to every subscriber (after sign-in / sign-out). */

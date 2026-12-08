@@ -6,9 +6,12 @@ import type {
   AdeAccountMachine,
   RecentProjectSummary,
   RemoteRuntimeConnectionSnapshot,
+  RemoteRuntimeProjectRecord,
 } from "../../../shared/types";
 import { accountMachinePresence } from "../../../shared/machinePresence";
-import { accountMachineForTarget } from "../remoteTargets/remoteMachineModel";
+import { accountMachineForTarget, unconnectedAwakeAccountMachines } from "../remoteTargets/remoteMachineModel";
+import { accountMachineDisplayName } from "../../../shared/accountDirectory";
+import type { AdeCloudIndexState } from "../../state/adeCloudLaneIndex";
 import { cachedGitRemoteIdentity } from "../lanes/laneMachines";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { BRAND } from "../../../shared/brand";
@@ -56,8 +59,8 @@ export type CopyMachineAccountSource = {
   machines: readonly AdeAccountMachine[];
   /** This computer's account key: never listed as another machine. */
   thisMachineKey: string | null;
-  /** A machine that never lists as one of the person's own (an ADE Cloud computer). */
-  skip?: (machine: AdeAccountMachine) => boolean;
+  /** The ADE Cloud computers, which never list as the person's own. */
+  cloudIndex: Pick<AdeCloudIndexState, "computers" | "cloudComputers">;
 };
 
 function accountMachineAwake(machine: AdeAccountMachine | null | undefined): boolean {
@@ -204,14 +207,15 @@ export function copyMachines(
         : {}),
     });
   }
-  const thisMachineKey = account?.thisMachineKey?.trim().toLowerCase() || null;
-  for (const machine of accountMachines) {
-    if (claimed.has(machine) || !accountMachineAwake(machine)) continue;
-    if (thisMachineKey && machine.machineKey.trim().toLowerCase() === thisMachineKey) continue;
-    if (account?.skip?.(machine)) continue;
+  const unconnected = account
+    ? unconnectedAwakeAccountMachines(accountMachines, snapshot, { thisMachineKey: account.thisMachineKey, cloudIndex: account.cloudIndex })
+    : [];
+  for (const machine of unconnected) {
+    // A saved connection that is not up is already its own row.
+    if (claimed.has(machine)) continue;
     machines.push({
       machineId: `account:${machine.machineKey}`,
-      name: machine.customName?.trim() || machine.name?.trim() || machine.machineKey,
+      name: accountMachineDisplayName(machine) ?? machine.machineKey,
       targetId: null,
       isLocal: false,
       online: false,
@@ -249,18 +253,28 @@ export function existingCopiesForRepo(
     });
   }
   for (const connection of sources.snapshot?.connections ?? []) {
-    const project = pickLiveCheckout((connection.projects ?? []).filter(
-      (entry) => entry.exists !== false && sameRepositoryNow(repoKeyForUrl(entry.gitOriginUrl), repoKey),
-    ));
-    if (!project) continue;
-    copies.set(connection.target.id, {
-      machineId: connection.target.id,
-      rootPath: project.rootPath,
-      displayName: project.displayName,
-      projectId: project.projectId,
-    });
+    const copy = existingCopyInProjects(repoKey, connection.target.id, connection.projects ?? []);
+    if (copy) copies.set(connection.target.id, copy);
   }
   return copies;
+}
+
+/** The copy of `repoKey` among one machine's projects (`targetId`), or null. */
+export function existingCopyInProjects(
+  repoKey: string,
+  targetId: string,
+  projects: readonly RemoteRuntimeProjectRecord[],
+): ExistingCopy | null {
+  const project = pickLiveCheckout(projects.filter(
+    (entry) => entry.exists !== false && sameRepositoryNow(repoKeyForUrl(entry.gitOriginUrl), repoKey),
+  ));
+  if (!project) return null;
+  return {
+    machineId: targetId,
+    rootPath: project.rootPath,
+    displayName: project.displayName,
+    projectId: project.projectId,
+  };
 }
 
 /**
@@ -406,6 +420,8 @@ export function describeCopyFailure(error: unknown, online: boolean): CopyFailur
     || text.includes("git: command not found")
     || text.includes("git: not found")
     || text.includes("git is not installed")
+    // DAEX's own words when it finds no git to run (`gitCommandError`).
+    || text.includes("git executable not found")
   ) {
     return failure("git_missing", `Git isn't installed there. Run ${BRAND.CLI} setup on that computer`);
   }

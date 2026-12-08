@@ -328,7 +328,9 @@ async function copyLinuxDesktopDriver(bundleRoot, target) {
  *   screen (nativeHelperPaths.resolveWindowsDesktopDriverBinary).
  * - `ade-cli-launcher.exe` (build-cli-launcher-win.mjs): the native launcher
  *   behind `gh` and git's credential helper in agent shells
- *   (windowsCliLauncher.resolveWindowsCliLauncherSource).
+ *   (windowsCliLauncher.resolveWindowsCliLauncherSource). A brain running as
+ *   the SEA `ade.exe` itself keeps that shim off (it cannot run the shim's
+ *   script); a Node or Electron brain beside this runtime uses it.
  * A Windows brain with no DAEX app installed finds them in
  * <ADE_RUNTIME_ROOT>/native; before this copy such a machine had neither.
  * The release sets ADE_REQUIRE_WINDOWS_DESKTOP_DRIVER=1.
@@ -338,7 +340,7 @@ const WINDOWS_RUNTIME_NATIVE_HELPERS = {
   "ade-cli-launcher.exe": "node apps/desktop/scripts/build-cli-launcher-win.mjs",
 };
 
-async function copyWindowsDesktopDriver(bundleRoot, target) {
+async function copyWindowsNativeHelpers(bundleRoot, target) {
   if (target !== "win32-x64") return [];
   const copied = [];
   for (const [name, buildCommand] of Object.entries(WINDOWS_RUNTIME_NATIVE_HELPERS)) {
@@ -544,7 +546,7 @@ async function main() {
   await copyAgentSkills(bundleRoot);
   await copyCrsqliteExtension(bundleRoot, args.target);
   await copyLinuxDesktopDriver(bundleRoot, args.target);
-  await copyWindowsDesktopDriver(bundleRoot, args.target);
+  await copyWindowsNativeHelpers(bundleRoot, args.target);
   await copyDarwinNativeHelpers(bundleRoot, args.target);
   await copyCloudMacDriveScripts(bundleRoot, args.target);
   await copyAndroidScrcpyServer(bundleRoot);

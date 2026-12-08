@@ -22428,6 +22428,10 @@ export function AgentChatPane({
     ? `Loading lanes for ${draftMachineDisplayName ?? "the selected machine"}\u2026`
     : null;
   draftLaneCatalogLoadingMessageRef.current = draftLaneCatalogLoadingMessage;
+  // An account computer picked in Run on that is still connecting: Send waits
+  // for it, so nothing launches on the machine picked before.
+  const [draftMachineConnectingName, setDraftMachineConnectingName] = useState<string | null>(null);
+  const draftMachineConnectingMessage = draftMachineConnectingName ? `Connecting to ${draftMachineConnectingName}\u2026` : null;
   draftBoundLaneCatalogLoadedRef.current = draftBoundLaneCatalogLoaded;
   draftExecutionMachineIdRef.current = selectedDraftMachineId;
   draftBoundMachineIdRef.current = boundLaneMachineId;
@@ -25440,7 +25444,7 @@ export function AgentChatPane({
             onRemoveBuiltInBrowserContext={removeBuiltInBrowserContext}
             onOpenAiSettings={openProviderSignIn}
             aboveComposerSlot={composerAboveSlot}
-            sendBlockedReason={sendBlockedReason ?? continuityRecoverySendBlockReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? null}
+            sendBlockedReason={sendBlockedReason ?? continuityRecoverySendBlockReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null}
             onSendBlocked={handleSendBlocked}
             sendBlockExempt={sendRunsWithoutSignIn}
             onOpenLinearSettings={openLinearSettings}
@@ -26659,6 +26663,7 @@ export function AgentChatPane({
                                 side="bottom"
                                 menuLabel="Run on"
                                 connectAccountMachines
+                                onConnectingChange={setDraftMachineConnectingName}
                                 showWhenSingle
                               />
                               <LaneCombobox

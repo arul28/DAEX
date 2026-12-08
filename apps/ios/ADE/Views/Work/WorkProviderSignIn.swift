@@ -72,7 +72,7 @@ func workProviderSignInKind(_ provider: String) -> WorkProviderSignInKind {
 }
 
 /// The signed-out lines a later turn got past (an answer or a completed turn
-/// after them), so the transcript reads "signed in again" there. Empty unless
+/// after them), so the transcript reads "signed in" there. Empty unless
 /// the chat was ever signed out.
 func workSignInRecoveredIds(_ transcript: [WorkChatEnvelope]) -> Set<String> {
   guard transcript.contains(where: { $0.signedOutAgent != nil }) else { return [] }
@@ -521,7 +521,8 @@ struct WorkProviderSignInCard: View {
       HStack(spacing: 10) {
         WorkProviderLogo(provider: provider, tint: tint, size: 30)
         VStack(alignment: .leading, spacing: 2) {
-          Text(reason == .failedTurn ? "Sign in to \(label) again" : "Sign in to \(label)")
+          // Not "again": a computer that was never signed in stops a turn the same way.
+          Text("Sign in to \(label)")
             .font(.subheadline.weight(.semibold))
             .foregroundStyle(ADEColor.textPrimary)
           Text("on \(machineName)")
@@ -544,8 +545,8 @@ struct WorkProviderSignInCard: View {
       Text(reason == .noLogin
         ? "\(label) isn't signed in on \(machineName) yet."
         : controller.kind == .settings
-          ? "\(label) is signed out on \(machineName). Sign it in from Settings › Providers on that computer, then send again."
-          : "\(label) is signed out on \(machineName). Your message sends again as soon as you're back in.")
+          ? "\(label) isn't signed in on \(machineName). Sign it in from Settings › Providers on that computer, then send."
+          : "\(label) isn't signed in on \(machineName). Your message sends as soon as you sign in.")
         .font(.footnote)
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)

@@ -8,6 +8,7 @@ import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/pro
 import { getPathEnvKey } from "../ai/cliExecutableResolver";
 import { installWindowsCliLauncher, resolveWindowsCliLauncherSource } from "../cli/windowsCliLauncher";
 import { defaultCliShimsRoot } from "../shared/cliShimsRoot";
+import { isEmbeddedAdeRuntime } from "../shared/processExecution";
 
 /**
  * `gh` and `git` in agent shells, chats and CLI sessions with the ADE
@@ -773,6 +774,17 @@ export function configureGithubShellShim(args: {
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
 }): string | null {
   if (shimState) return null;
+  // The shims run `gh-shim.cjs` with this runtime as Node. The standalone
+  // runtime (a CLI-only install: `install.sh`, `install.ps1`) is one Node SEA
+  // executable, which does not run a script it is handed: it re-enters this
+  // CLI, which refuses the path as an unknown command, so `gh` and git's
+  // credential helper would break in every agent shell. Off there: agents
+  // keep the real gh with the token their session started with.
+  if (!args.execPath && isEmbeddedAdeRuntime()) {
+    disabledReason = "the standalone runtime (one Node SEA executable) cannot run the shim script";
+    args.logger?.warn("github.shell_shim_unavailable", { reason: disabledReason });
+    return disabledReason;
+  }
   const platform = args.platform ?? process.platform;
   const env = args.env ?? process.env;
   const layout = resolveMachineAdeLayout(env, platform);

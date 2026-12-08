@@ -5270,8 +5270,10 @@ export function scopeMacDesktopAdeActionArgs(
  *   primary lane does not bind: its worktree is the project root, where a
  *   person runs `ade` to reach any lane.
  * - Otherwise the requested lane (if any) is used.
- * - With no lane and `missingLaneMessage` set, the call is refused with that
- *   domain's wording; `null` means the action works without a lane.
+ * - With no lane, in the primary lane's worktree, an action that needs a lane
+ *   (`missingLaneMessage` set) gets the primary lane.
+ * - With no lane otherwise and `missingLaneMessage` set, the call is refused
+ *   with that domain's wording; `null` means the action works without a lane.
  */
 async function resolveUnboundCallerLane(
   runtime: AdeRuntime,
@@ -5304,9 +5306,12 @@ async function resolveUnboundCallerLane(
     );
   }
   // In the project root (the primary lane's worktree) with no --lane, the
-  // primary lane is the default: `daex screen start` there means this
-  // checkout's screen. It does not bind, so --lane still reaches any lane.
-  const primaryDefault = standing?.primary ? standing.laneId : null;
+  // primary lane is the default for an action that needs a lane: `daex screen
+  // start` there means this checkout's screen. It does not bind, so --lane
+  // still reaches any lane. A lane-free action (`missingLaneMessage: null`,
+  // e.g. a device list or cleanup) stays lane-free: it gets no lane it did not
+  // ask for.
+  const primaryDefault = standing?.primary && options.missingLaneMessage !== null ? standing.laneId : null;
   const laneId = standingLaneId ?? requestedLaneId ?? primaryDefault;
   if (!laneId && options.missingLaneMessage !== null) {
     throw new JsonRpcError(JsonRpcErrorCode.invalidParams, options.missingLaneMessage);

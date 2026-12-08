@@ -307,6 +307,7 @@ import { resolveOpenCodeBinaryPath } from "../../desktop/src/main/services/openc
 import type { SyncHostStartupLoopDeps } from "./services/sync/syncHostStartupLoop";
 import type { ProjectSecretStorage } from "../../desktop/src/shared/types/projectSecrets";
 import type { SyncHostReadinessSnapshot } from "../../desktop/src/shared/types/syncHostRecovery";
+import type { LaneScreenOpenResult } from "../../desktop/src/shared/types/macDesktop";
 import type { SyncHostSingletonConflict } from "./services/sync/syncHostSingleton";
 import { legacyPermissionModeFromDevinPermissionMode } from "../../desktop/src/shared/modelPermissions";
 import {
@@ -31310,73 +31311,8 @@ async function runSetupCli(
         return { ok: true, detail: names.join(", ") };
       },
       getAccountStatus: () => readSetupAccountStatus(options),
-      ensureGit: async ({ interactive, onProgress }) => {
-        const { spawnSync } = await import("node:child_process");
-        const has = (cmd: string, args: string[]) => spawnSync(cmd, args, { stdio: "ignore", windowsHide: true }).status === 0;
-        if (has("git", ["--version"])) return { ok: true, detail: "installed" };
-        onProgress({ fraction: null, item: "git" });
-        if (process.platform === "win32") {
-          // winget is on every current Windows 10 and 11. Git for Windows
-          // installs per machine; winget asks for elevation itself.
-          // `--source winget`: a fresh Windows also lists the Store source, whose
-          // agreement prompt stops a silent install.
-          const winget = ["install", "--id", "Git.Git", "-e", "--source", "winget", "--silent", "--accept-package-agreements", "--accept-source-agreements"];
-          if (!has("winget", ["--version"])) {
-            return { ok: false, detail: "not installed (no winget here)", nextAction: "Install Git for Windows: https://git-scm.com/download/win" };
-          }
-          const result = spawnSync("winget", winget, { stdio: "ignore", windowsHide: true });
-          return result.status === 0
-            ? { ok: true, detail: "installed (open a new terminal to use it)" }
-            : { ok: false, detail: "install did not finish", nextAction: `winget ${winget.join(" ")}` };
-        }
-        if (process.platform === "darwin") {
-          // Apple's git comes with the Command Line Tools, which only a
-          // person can accept in macOS's own dialog.
-          if (interactive) spawnSync("xcode-select", ["--install"], { stdio: "ignore" });
-          return { ok: false, detail: "needs Apple's Command Line Tools", nextAction: "xcode-select --install" };
-        }
-        const managers: Array<[string, string[]]> = [
-          ["apt-get", ["install", "-y", "git"]],
-          ["dnf", ["install", "-y", "git"]],
-          ["pacman", ["-S", "--noconfirm", "--needed", "git"]],
-          ["zypper", ["--non-interactive", "install", "git"]],
-          ["apk", ["add", "git"]],
-        ];
-        const manager = managers.find(([bin]) => has("sh", ["-c", `command -v ${bin}`]));
-        if (!manager) return { ok: false, detail: "not installed", nextAction: "Install git with your package manager" };
-        const root = typeof process.getuid === "function" && process.getuid() === 0;
-        const argv = root ? [manager[0], ...manager[1]] : ["sudo", interactive ? "" : "-n", manager[0], ...manager[1]].filter(Boolean);
-        const env = { ...process.env, DEBIAN_FRONTEND: "noninteractive" };
-        if (manager[0] === "apt-get") spawnSync(argv[0]!, [...argv.slice(1, argv.indexOf("apt-get") + 1), "update"], { stdio: "ignore", env });
-        const result = spawnSync(argv[0]!, argv.slice(1), { stdio: interactive ? "inherit" : "ignore", env });
-        return result.status === 0
-          ? { ok: true, detail: "installed" }
-          : { ok: false, detail: "install did not finish", nextAction: `sudo ${manager[0]} ${manager[1].join(" ")}` };
-      },
-      setupLaneScreen: async ({ interactive, onProgress, line }) => {
-        const setup = await import("../../desktop/src/main/services/linuxDesktop/linuxDesktopSetup");
-        const missing = setup.linuxDesktopMissingRequirements();
-        const browserMissing = setup.linuxBrowserMissing();
-        if (!missing.length && !browserMissing) return { ok: true, detail: "ready" };
-        // A terminal can answer one sudo password prompt; the install itself
-        // then runs with `sudo -n` on the cached credential. With no terminal
-        // (CI, automation) only passwordless sudo or root can install.
-        if (interactive && typeof process.getuid === "function" && process.getuid() !== 0) {
-          const { spawnSync } = await import("node:child_process");
-          if (spawnSync("sudo", ["-n", "true"], { stdio: "ignore" }).status !== 0) {
-            line(`  ${BRAND.NAME} installs the lane screen (a virtual display and a browser) with sudo, once:`);
-            spawnSync("sudo", ["-v"], { stdio: "inherit" });
-          }
-        }
-        onProgress({ fraction: null, item: [...missing, ...(browserMissing ? ["chromium"] : [])].join(", ") });
-        const result = await setup.installLinuxDesktopPackages(missing, { browser: true });
-        if (result.installed) return { ok: true, detail: result.alreadyInstalled ? "ready" : "installed" };
-        return {
-          ok: false,
-          detail: result.needsUser ? "needs sudo to install" : "install failed",
-          nextAction: result.command ?? `${BRAND.CLI} screen setup --allow-prompt`,
-        };
-      },
+      ensureGit: async (args) => (await import("./commands/setupGit")).ensureGit(args),
+      setupLaneScreen: async (args) => (await import("./commands/setupLaneScreen")).setupLaneScreen(args),
       // The installer has just registered the brain service. A brain that is
       // registered and alive but not answering yet is *starting*, not broken,
       // so this waits for its endpoint instead of letting the account step run
@@ -31692,7 +31628,7 @@ async function runBrainCommand(
     // These wait for the service manager (up to a minute or two on Windows)
     // and print only when done; one line on a terminal says it is working.
     if (process.stderr.isTTY) {
-      const doing = sub === "start" ? "Starting" : sub === "stop" ? "Stopping" : "Restarting";
+      const doing = ({ start: "Starting", stop: "Stopping", restart: "Restarting" } as const)[sub];
       process.stderr.write(`${doing} ${BRAND.NAME}'s background service… this can take a minute.\n`);
     }
   }
@@ -42535,10 +42471,11 @@ function formatBrowserStatus(value: unknown): string {
   // (a virtual display on this machine, which the person watches from the web
   // app, the phone or the desktop app). Page work continues with `screen`.
   if (status.status === "opened_on_lane_screen") {
-    const windows = Array.isArray(status.windows) ? status.windows.filter(isRecord) : [];
+    const opened = status as Partial<LaneScreenOpenResult>;
+    const windows = Array.isArray(opened.windows) ? opened.windows.filter(isRecord) : [];
     return renderKeyValues(`${BRAND.NAME} browser`, [
       ["url", status.url],
-      ["opened", `on this lane's own screen (${asString(status.appName) ?? "browser"}); no ${BRAND.NAME} Desktop took the page`],
+      ["opened", `on this lane's own screen (${asString(opened.appName) ?? "browser"}); no ${BRAND.NAME} Desktop took the page`],
       ["windows", windows.map((window) => asString(window.title) ?? `#${String(window.id)}`).join(", ") || null],
       ["next", `${BRAND.CLI} screen observe --text, then ${BRAND.CLI} screen click / type / press on what it lists`],
     ], ["next"]);

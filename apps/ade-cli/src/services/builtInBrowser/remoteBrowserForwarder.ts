@@ -38,6 +38,8 @@ import {
   type BuiltInBrowserLocalFileMethod,
 } from "./desktopBridgeMethods";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import type { LaneScreenOpenResult } from "../../../../desktop/src/shared/types/macDesktop";
+import { normalizeBrowserUrl } from "../../../../desktop/src/main/services/builtInBrowser/builtInBrowserNavigation";
 
 /**
  * The browser an agent's `ade browser` command runs in.
@@ -224,12 +226,15 @@ export function createRemoteBrowserForwarder(args: {
   /** What to do here when no desktop takes an open (the machine's own screen). */
   noDesktopNextStep?: ((url: string) => string | null) | null;
   /**
-   * When no desktop takes an agent's open, open the page on the lane's own
-   * screen instead (starting it), so a machine driven from the web or the
-   * phone still gets a browser. Null when this machine has no lane screen;
-   * the answer names the screen's windows.
+   * When no desktop takes a chat's open, open the page on the chat's lane's
+   * own screen instead (starting it), so a machine driven from the web or the
+   * phone still gets a browser. Called only for a chat with a lane (the RPC
+   * scope pinned both to the caller). Answers null when this machine has no
+   * lane screen, or `nextStep` when the screen cannot start unattended and
+   * the agent should do something else (the answer keeps the original next
+   * step otherwise).
    */
-  openOnOwnScreen?: ((args: { url: string; laneId: string | null; chatSessionId: string | null }) => Promise<Record<string, unknown> | null>) | null;
+  openOnOwnScreen?: ((args: { url: string; laneId: string; chatSessionId: string }) => Promise<LaneScreenOpenResult | { nextStep: string } | null>) | null;
 }): RemoteBrowserForwarder {
   const thisMachineName = (): string => stringOrNull(args.machineName?.()) ?? hostMachineName();
   const pending = new Map<string, PendingRequest>();
@@ -433,21 +438,32 @@ export function createRemoteBrowserForwarder(args: {
   /**
    * No desktop took the page: put it on the lane's own screen. A failure there
    * keeps the original answer (with its next step) and says why.
+   *
+   * Only for a chat acting on its own lane, the one `daex screen open` would
+   * use: the RPC scope pinned `laneId` and `chatSessionId` to the caller. A
+   * personal chat has no lane screen, and a caller with no chat (a terminal,
+   * or an agent shell without a chat) is placed by the directory it stands
+   * in, which only `daex screen` sees; both keep the next step, which names
+   * that command. The tab host is not remembered: no browser holds the page,
+   * and the next `daex browser` command should still look for a desktop.
    */
   async function openOnOwnScreenInstead(
     notTaken: BuiltInBrowserForwardedToDesktop,
     record: Record<string, unknown>,
-    chatSessionId: string | null,
   ): Promise<unknown> {
     const laneId = stringOrNull(record.laneId);
-    const url = stringOrNull(record.url);
-    // No lane is a person's terminal in the project folder: the host uses
-    // the main lane, as `daex screen` does there.
-    if (!args.openOnOwnScreen || !url) return notTaken;
+    const chatSessionId = stringOrNull(record.chatSessionId);
+    if (!args.openOnOwnScreen || !laneId || !chatSessionId || record.tabCollection === "personal") return notTaken;
+    let url: string;
+    try {
+      url = normalizeBrowserUrl(stringOrNull(record.url) ?? "");
+    } catch {
+      return notTaken;
+    }
     try {
       const screen = await args.openOnOwnScreen({ url, laneId, chatSessionId });
       if (!screen) return notTaken;
-      rememberHost(chatSessionId, "here");
+      if ("nextStep" in screen) return { ...notTaken, nextStep: screen.nextStep };
       return { ...screen, status: "opened_on_lane_screen", url, requestId: notTaken.requestId };
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
@@ -753,7 +769,7 @@ export function createRemoteBrowserForwarder(args: {
         );
       }
       const notTaken = forwarded ?? await forwardToUser(requestInput, remoteTargetId);
-      return notTaken.acknowledged ? notTaken : await openOnOwnScreenInstead(notTaken, record, ctx.chatSessionId);
+      return notTaken.acknowledged ? notTaken : await openOnOwnScreenInstead(notTaken, record);
     }
     if (showToUser && !forwarded && !isolated && !here && (remoteTargetId || !ctx.userKnown)) {
       // Also put it on the other screen: the one the user is talking from,

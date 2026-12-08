@@ -10,6 +10,8 @@
  *   3. Root agent instruction hygiene: CLAUDE.md must import `@AGENTS.md`
  *      rather than duplicating AGENTS.md sections, and root instruction files
  *      must stay within their byte budget.
+ *   4. The Linux lane screen's browser list is the same in its Rust helper
+ *      (`BROWSERS`) and in the desktop's own check (`LINUX_BROWSER_BINARIES`).
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -138,11 +140,47 @@ export function checkRootInstructions(root = DEFAULT_ROOT, { enforceBudget = tru
   return errors;
 }
 
+const LINUX_BROWSERS_RUST = "apps/desktop/native/ADEDesktopDriverLinux/src/launch.rs";
+const LINUX_BROWSERS_TS = "apps/desktop/src/main/services/linuxDesktop/linuxDesktopSetup.ts";
+
+/** The quoted names in the first `[...]` after `marker` in `text`, or null when it is not there. */
+function quotedListAfter(text, marker) {
+  const at = text.indexOf(marker);
+  if (at < 0) return null;
+  const open = text.indexOf("[", at + marker.length);
+  const close = open < 0 ? -1 : text.indexOf("]", open);
+  if (open < 0 || close < 0) return null;
+  return [...text.slice(open + 1, close).matchAll(/"([^"]+)"/g)].map((match) => match[1]);
+}
+
+/**
+ * The helper decides which browser a lane screen opens (`BROWSERS`), and the
+ * desktop decides whether setup installs one (`LINUX_BROWSER_BINARIES`). Two
+ * lists that drift apart install a browser the helper never opens, or skip
+ * one it needs.
+ */
+export function checkLinuxBrowserLists(root = DEFAULT_ROOT) {
+  const rustPath = path.join(root, LINUX_BROWSERS_RUST);
+  const tsPath = path.join(root, LINUX_BROWSERS_TS);
+  if (!fs.existsSync(rustPath) || !fs.existsSync(tsPath)) return [];
+  // `[&str; N] = [`: the marker skips the type's own brackets.
+  const rust = quotedListAfter(fs.readFileSync(rustPath, "utf8"), "const BROWSERS: [&str;");
+  const ts = quotedListAfter(fs.readFileSync(tsPath, "utf8"), "const LINUX_BROWSER_BINARIES =");
+  if (!rust || rust.length === 0) return [`${LINUX_BROWSERS_RUST}: could not read the BROWSERS list.`];
+  if (!ts || ts.length === 0) return [`${LINUX_BROWSERS_TS}: could not read the LINUX_BROWSER_BINARIES list.`];
+  if (rust.join("\n") === ts.join("\n")) return [];
+  return [
+    `${LINUX_BROWSERS_TS}: LINUX_BROWSER_BINARIES (${ts.join(", ")}) must list the same browsers, in the same order, ` +
+      `as BROWSERS in ${LINUX_BROWSERS_RUST} (${rust.join(", ")}).`,
+  ];
+}
+
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
   return [
     ...checkNoSubAppSelfInstall(root),
     ...checkWorkArtifacts(root, options.trackedFiles ?? null),
     ...checkRootInstructions(root, options),
+    ...checkLinuxBrowserLists(root),
   ];
 }
 
