@@ -1156,7 +1156,7 @@ describe("AgentChatPane durable recovery actions", () => {
 
     renderPane(session);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Restart Codex" }));
+    fireEvent.click(await screen.findByTestId("turn-health-action-restart_resume"));
     await waitFor(() => {
       expect(recoverTurn).toHaveBeenCalledWith({
         sessionId: session.sessionId,
@@ -1199,7 +1199,7 @@ describe("AgentChatPane durable recovery actions", () => {
 
     renderPane(session);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Restart Codex" }));
+    fireEvent.click(await screen.findByTestId("turn-health-action-restart_resume"));
     await waitFor(() => {
       expect(recoverTurn).toHaveBeenCalledOnce();
       expect(recoverCodexTurn).not.toHaveBeenCalled();

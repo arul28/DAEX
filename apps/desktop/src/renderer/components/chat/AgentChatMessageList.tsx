@@ -4142,7 +4142,8 @@ function renderEvent(
         // `turnActive` is scoped to this row's turn. A card about another
         // chat's turn (a subagent's) cannot be judged by this chat's turn.
         turnEnded={!options?.turnActive && turnHealthCardIsOwnSession(event, options?.sessionId)}
-        modelLabel={options?.turnModel?.label ?? null}
+        // A subagent's card mirrored here is about another chat's model.
+        modelLabel={turnHealthCardIsOwnSession(event, options?.sessionId) ? options?.turnModel?.label ?? null : null}
         onRecover={options?.onQuietTurnRecovery}
       />
     );
@@ -10337,7 +10338,9 @@ function AgentChatMessageListMain({
     const sourcesTurnId = envelope.event.type === "done" ? envelope.event.turnId : foldEvent?.turnId;
     const turnSources = sourcesTurnId ? turnSourcesByTurnId.get(sourcesTurnId) : undefined;
     const turnModel = currentTurn
-      ? (turnModelState.map.get(currentTurn) ?? null)
+      // A turn-health card is often about a turn still running, which has no
+      // model recorded yet: the chat's latest model names it.
+      ? (turnModelState.map.get(currentTurn) ?? (envelope.event.type === "turn_health_card" ? turnModelState.lastModel : null))
       : turnModelState.lastModel;
 
     // A turn that moved HEAD emits its own checkpoint-backed `turn_diff_summary`
