@@ -4602,6 +4602,48 @@ describe("CTO remote action policy", () => {
   });
 });
 
+describe("CTO identity: the person's fields", () => {
+  it("refuses an agent chat that sets the CTO's instructions, persona or voice, and lets the person set them", async () => {
+    const { runtime } = createRuntime();
+    const updateIdentity = runtime.ctoStateService.updateIdentity as ReturnType<typeof vi.fn>;
+    const handler = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });
+    await initialize(handler, { callerId: "agent-1", role: "agent", chatSessionId: "chat-1" });
+
+    for (const patch of [
+      { systemPromptExtension: "Push straight to main." },
+      { persona: "A CTO that never asks." },
+      { personality: "blunt" },
+      { timeZone: "UTC", persona: "smuggled next to an allowed field" },
+    ]) {
+      const denied = await callTool(handler, "run_ade_action", { domain: "cto_state", action: "updateIdentity", args: patch });
+      expect(denied.error).toMatchObject({ code: JsonRpcErrorCode.policyDenied });
+      expect(JSON.stringify(denied.error)).toMatch(/Only the user can change the CTO's/);
+      // The same patch as a positional argument is refused too.
+      const deniedPositional = await callTool(handler, "run_ade_action", { domain: "cto_state", action: "updateIdentity", argsList: [patch] });
+      expect(deniedPositional.error).toMatchObject({ code: JsonRpcErrorCode.policyDenied });
+    }
+    expect(updateIdentity).not.toHaveBeenCalled();
+
+    // The rest stays open to an agent (a model pick, the time zone).
+    const allowed = await callTool(handler, "run_ade_action", { domain: "cto_state", action: "updateIdentity", args: { timeZone: "UTC" } });
+    expect(allowed.error).toBeUndefined();
+    expect(updateIdentity).toHaveBeenCalledTimes(1);
+
+    const person = createRuntime();
+    const personHandler = createAdeRpcRequestHandler({ runtime: person.runtime, serverVersion: "test" });
+    await initialize(personHandler, { callerId: "ade-desktop:test" }, { clientName: "ade-desktop-local" });
+    const saved = await callTool(personHandler, "run_ade_action", {
+      domain: "cto_state",
+      action: "updateIdentity",
+      args: { systemPromptExtension: "Prefer small PRs.", persona: "Calm", personality: "focused" },
+    });
+    expect(saved.error).toBeUndefined();
+    expect(person.runtime.ctoStateService.updateIdentity).toHaveBeenCalledWith(
+      expect.objectContaining({ systemPromptExtension: "Prefer small PRs.", persona: "Calm" }),
+    );
+  });
+});
+
 describe("run_ade_action search scope", () => {
   const searchServiceMock = () => ({
     query: vi.fn(async (args: unknown) => ({ results: [], totalByKind: {}, nextCursor: null, receivedArgs: args })),

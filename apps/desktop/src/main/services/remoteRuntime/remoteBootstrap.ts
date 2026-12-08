@@ -53,6 +53,7 @@ import {
   type RemoteSidecarDeps,
 } from "./remoteSidecarCache";
 import { BRAND } from "../../../shared/brand";
+import { dataFolderNames } from "../../../shared/adeDirNames";
 import { stripCliNamePrefix } from "../../../shared/cliCommandNames";
 
 export function normalizeRemoteArch(raw: string): {
@@ -280,7 +281,24 @@ type WindowsRemotePlatform = {
   displayVersion: string;
   buildNumber: number;
   userProfile: string;
+  /**
+   * What each machine-home name in the profile is: a real folder, a link
+   * (the `.ade` junction the folder rename leaves behind), a file, or missing,
+   * and whether it holds a machine's state. Null when the probe did not say.
+   */
+  homeKinds: WindowsHomes | null;
 };
+
+const WINDOWS_HOME_NAMES = [".daex", ".ade", ".daex-alpha", ".ade-alpha"] as const;
+type WindowsHomeName = (typeof WINDOWS_HOME_NAMES)[number];
+const WINDOWS_HOME_KINDS = ["dir", "link", "file", "missing"] as const;
+type WindowsHomeKind = (typeof WINDOWS_HOME_KINDS)[number];
+type WindowsHome = { kind: WindowsHomeKind; holdsState: boolean };
+type WindowsHomes = Partial<Record<WindowsHomeName, WindowsHome>>;
+
+function isWindowsHomeKind(value: unknown): value is WindowsHomeKind {
+  return (WINDOWS_HOME_KINDS as readonly unknown[]).includes(value);
+}
 
 type DetectedRemotePlatform = ReturnType<typeof normalizeRemoteArch> | WindowsRemotePlatform;
 
@@ -288,13 +306,23 @@ const WINDOWS_REMOTE_DETECTION_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
 $cv = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 $service = Get-Service -Name 'sshd' -ErrorAction SilentlyContinue
+$userProfile = [Environment]::GetFolderPath('UserProfile')
+$homeKinds = [ordered]@{}
+foreach ($name in @('.daex', '.ade', '.daex-alpha', '.ade-alpha')) {
+  $homePath = Join-Path $userProfile $name
+  $item = Get-Item -LiteralPath $homePath -Force -ErrorAction SilentlyContinue
+  $kind = if (-not $item) { 'missing' } elseif ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { 'link' } elseif ($item.PSIsContainer) { 'dir' } else { 'file' }
+  $holdsState = ($kind -eq 'dir') -and ((Test-Path -LiteralPath (Join-Path $homePath 'projects.json')) -or (Test-Path -LiteralPath (Join-Path $homePath 'secrets')))
+  $homeKinds[$name] = [ordered]@{ kind = $kind; holdsState = [bool]$holdsState }
+}
 [ordered]@{
   platform = 'win32'
   arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
   productName = [string]$cv.ProductName
   displayVersion = [string]$cv.DisplayVersion
   buildNumber = [int]$cv.CurrentBuildNumber
-  userProfile = [Environment]::GetFolderPath('UserProfile')
+  userProfile = $userProfile
+  homeKinds = $homeKinds
   sshdStatus = if ($service) { [string]$service.Status } else { 'Missing' }
 } | ConvertTo-Json -Compress
 `;
@@ -356,7 +384,44 @@ export function parseWindowsRemoteDetection(raw: string): WindowsRemotePlatform 
     displayVersion,
     buildNumber,
     userProfile: path.win32.normalize(userProfile),
+    homeKinds: parseWindowsHomeKinds(value.homeKinds),
   };
+}
+
+function parseWindowsHomeKinds(raw: unknown): WindowsHomes | null {
+  if (!isRecord(raw)) return null;
+  const homes: WindowsHomes = {};
+  for (const name of WINDOWS_HOME_NAMES) {
+    const entry = raw[name];
+    if (isRecord(entry) && isWindowsHomeKind(entry.kind)) homes[name] = { kind: entry.kind, holdsState: entry.holdsState === true };
+  }
+  return homes;
+}
+
+/**
+ * The machine home on a Windows host, by the rule of `chooseAdeDirName`
+ * (`shared/adeDirNames.ts`) with one difference: a link is never chosen when
+ * a real folder can be. After the folder rename `.ade` is a junction to
+ * `.daex`, and Windows refuses to create folders through a junction over SSH
+ * ("untrusted mount point"), so the bootstrap must name the real folder.
+ * - `.daex` is used when it is a real folder, unless only a real `.ade` holds
+ *   the machine's state (a `.daex` some build made empty).
+ * - `.ade` is used when it is the only real folder.
+ * - Otherwise `.daex`: a new host, or a link that leads nowhere.
+ * With no probe result, the old name stays (a host the probe could not read).
+ */
+function chooseWindowsRemoteHomeName(channel: RemoteRuntimeChannel, homes: WindowsHomes | null): string {
+  const names = dataFolderNames("home", channel);
+  const current = names.current as WindowsHomeName;
+  const legacy = names.legacy as WindowsHomeName;
+  if (!homes) return legacy;
+  const currentHome = homes[current];
+  const legacyHome = homes[legacy];
+  const legacyIsRealFolder = legacyHome?.kind === "dir";
+  if (currentHome?.kind === "dir") {
+    return legacyIsRealFolder && !currentHome.holdsState && legacyHome.holdsState ? legacy : current;
+  }
+  return legacyIsRealFolder ? legacy : current;
 }
 
 async function detectRemotePlatform(client: Client): Promise<DetectedRemotePlatform> {
@@ -2101,12 +2166,14 @@ type WindowsRemoteRuntimeLayout = {
 export function resolveWindowsRemoteRuntimeLayout(
   userProfile: string,
   env: NodeJS.ProcessEnv = process.env,
+  homeKinds: WindowsHomes | null = null,
 ): WindowsRemoteRuntimeLayout {
   if (!path.win32.isAbsolute(userProfile)) {
     throw new Error("Windows OpenSSH did not report an absolute user profile path.");
   }
   const channelLayout = resolveRemoteRuntimeLayout(env);
-  const adeHome = path.win32.join(path.win32.normalize(userProfile), channelLayout.homeDirName);
+  const homeName = chooseWindowsRemoteHomeName(channelLayout.channel, homeKinds);
+  const adeHome = path.win32.join(path.win32.normalize(userProfile), homeName);
   const binDir = path.win32.join(adeHome, "bin");
   const runtimeDir = path.win32.join(adeHome, "runtime");
   const nativeDir = path.win32.join(runtimeDir, "win32-x64");
@@ -2341,7 +2408,7 @@ async function bootstrapWindowsRemoteRuntime(args: {
   platform: WindowsRemotePlatform;
 }): Promise<{ client: RuntimeRpcClient; result: RemoteRuntimeConnectResult; ssh: Client }> {
   const { request, ssh, connectedRoute, platform } = args;
-  const preferredLayout = resolveWindowsRemoteRuntimeLayout(platform.userProfile);
+  const preferredLayout = resolveWindowsRemoteRuntimeLayout(platform.userProfile, process.env, platform.homeKinds);
   let layout = preferredLayout;
   let identity = await readWindowsRuntimeIdentity(ssh, layout);
   const bundledBinary = bundledRuntimePath(request.resourcesPath, platform.label);

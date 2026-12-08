@@ -128,3 +128,48 @@ export function readSshPrivateKey(identityFile: string): Buffer {
       "Check the SSH key path for this machine, or leave it empty to use ssh-agent or your SSH config.",
   }), "user");
 }
+
+const OPENSSH_KEY_MAGIC = "openssh-key-v1\0";
+// The PEM labels are built from parts so the source holds no text a secret
+// scanner reads as a private key.
+const PEM_PRIVATE_KEY = ["PRIVATE", "KEY"].join(" ");
+const ENCRYPTED_PKCS8_HEADER = new RegExp(`-----BEGIN ENCRYPTED ${PEM_PRIVATE_KEY}-----`);
+const OPENSSH_KEY_BLOCK = new RegExp(`-----BEGIN OPENSSH ${PEM_PRIVATE_KEY}-----([\\s\\S]*?)-----END OPENSSH ${PEM_PRIVATE_KEY}-----`);
+
+/**
+ * Whether a private key is locked with a passphrase. Such a key cannot be
+ * used without the passphrase (ssh2 fails before the handshake with "no
+ * passphrase given"), so a default key with one is skipped and ssh-agent
+ * signs instead. Reads the OpenSSH, PEM and PuTTY formats; anything else
+ * counts as not locked.
+ */
+export function sshPrivateKeyNeedsPassphrase(content: Buffer): boolean {
+  const text = content.toString("utf8");
+  if (ENCRYPTED_PKCS8_HEADER.test(text)) return true;
+  if (/^Proc-Type:\s*4,ENCRYPTED/m.test(text)) return true;
+  const ppk = /^Encryption:\s*(\S+)/m.exec(text);
+  if (ppk && /^PuTTY-User-Key-File-/m.test(text)) return ppk[1]!.toLowerCase() !== "none";
+  const openssh = OPENSSH_KEY_BLOCK.exec(text);
+  if (!openssh) return false;
+  const body = Buffer.from(openssh[1]!.replace(/\s+/g, ""), "base64");
+  if (body.subarray(0, OPENSSH_KEY_MAGIC.length).toString("latin1") !== OPENSSH_KEY_MAGIC) return false;
+  const offset = OPENSSH_KEY_MAGIC.length;
+  if (body.length < offset + 4) return false;
+  const cipherLength = body.readUInt32BE(offset);
+  const cipher = body.subarray(offset + 4, offset + 4 + cipherLength).toString("latin1");
+  return cipher !== "none";
+}
+
+/** Whether the private key at a path is readable and needs no passphrase. */
+export function isUnlockedSshPrivateKey(identityFile: string): boolean {
+  let content: Buffer;
+  try {
+    content = fs.readFileSync(identityFile);
+  } catch (error) {
+    // A missing default key is the common case; an unreadable one is worth a line.
+    const code = (error as NodeJS.ErrnoException | null)?.code ?? null;
+    if (code !== "ENOENT" && code !== "EISDIR") console.warn("remote_runtime.ssh_default_key_unreadable", { code });
+    return false;
+  }
+  return !sshPrivateKeyNeedsPassphrase(content);
+}

@@ -3811,7 +3811,23 @@ export class LocalRuntimeConnectionPool {
       this.emitRuntimeStatusChange();
       return { client, child, socketPath };
     } catch (error) {
+      // Read before the stop below: only a fallback that ended by itself can
+      // have lost the socket. One still running may own it, and joining it
+      // would join the child this stop is ending.
+      const childEnded = hasChildExited(child);
       disposeOwnedRuntimeChild(child, socketPath, { unlinkSocket: true });
+      // The service brain started late and took the socket while the fallback
+      // booted (ADE-DESKTOP-45: the fallback exits "socket is already in use").
+      // That brain is the one wanted: join it instead of failing the start.
+      // (The socket is removed above only if nothing listens on it.)
+      const serviceThatTookSocket = childEnded ? await this.tryConnect(socketPath).catch(() => null) : null;
+      if (serviceThatTookSocket) {
+        this.logger.info("local_runtime.app_fallback_lost_socket_to_service", {
+          reason,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return serviceThatTookSocket;
+      }
       throw error;
     }
   }

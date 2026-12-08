@@ -110,6 +110,34 @@ describe("Windows remote runtime bootstrap contracts", () => {
     expect(windowsSftpPath(layout.binary)).toBe("/C:/Users/Ada Dev/.ade-alpha/bin/ade.exe");
   });
 
+  it("uses the moved .daex home, never the .ade junction, and the old .ade only when it is the real folder", () => {
+    const profile = "C:\\Users\\Ada Dev";
+    const home = (kind: string, holdsState = false) => ({ kind, holdsState });
+    const homeOf = (homes: Record<string, unknown>, env: Record<string, string> = {}) => {
+      const platform = parseWindowsRemoteDetection(detection({ homeKinds: homes }));
+      return resolveWindowsRemoteRuntimeLayout(profile, env as NodeJS.ProcessEnv, platform.homeKinds).adeHome;
+    };
+    // After the rename: `.daex` is the folder and `.ade` a junction to it.
+    // Creating folders through the junction fails ("untrusted mount point").
+    const moved = parseWindowsRemoteDetection(detection({ homeKinds: { ".daex": home("dir", true), ".ade": home("link"), ".daex-alpha": home("missing"), ".ade-alpha": home("missing") } }));
+    const movedLayout = resolveWindowsRemoteRuntimeLayout(profile, {} as NodeJS.ProcessEnv, moved.homeKinds);
+    expect(movedLayout.adeHome).toBe("C:\\Users\\Ada Dev\\.daex");
+    expect(movedLayout.binary).toBe("C:\\Users\\Ada Dev\\.daex\\bin\\ade.exe");
+    const script = Buffer.from(windowsRuntimeRpcCommand({ layout: movedLayout, nativeDepsReady: false, ptyHostWorkerReady: false }).split(" ").at(-1) ?? "", "base64").toString("utf16le");
+    expect(script).toContain("$env:ADE_HOME = 'C:\\Users\\Ada Dev\\.daex'");
+
+    // A host not moved yet keeps its real `.ade` folder, also beside an empty `.daex`.
+    expect(homeOf({ ".daex": home("missing"), ".ade": home("dir", true) })).toBe("C:\\Users\\Ada Dev\\.ade");
+    expect(homeOf({ ".daex": home("dir"), ".ade": home("dir", true) })).toBe("C:\\Users\\Ada Dev\\.ade");
+    expect(homeOf({ ".daex": home("link"), ".ade": home("dir", true) })).toBe("C:\\Users\\Ada Dev\\.ade");
+    // A new host, or a junction with nothing behind it, gets `.daex`.
+    expect(homeOf({ ".daex": home("missing"), ".ade": home("missing") })).toBe("C:\\Users\\Ada Dev\\.daex");
+    expect(homeOf({ ".daex": home("missing"), ".ade": home("link") })).toBe("C:\\Users\\Ada Dev\\.daex");
+    // Alpha follows the same rule with its own names.
+    expect(homeOf({ ".daex-alpha": home("dir", true), ".ade-alpha": home("link") }, { ADE_PACKAGE_CHANNEL: "alpha" }))
+      .toBe("C:\\Users\\Ada Dev\\.daex-alpha");
+  });
+
   it("encodes PowerShell so profile spaces and metacharacters never appear in the SSH command", () => {
     const profile = "C:\\Users\\Ada Dev & Ops's [lab]";
     const layout = resolveWindowsRemoteRuntimeLayout(profile, {} as NodeJS.ProcessEnv);

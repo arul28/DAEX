@@ -1,5 +1,9 @@
 import type { MachineRuntimeIdentity } from "../localRuntime/localRuntimeConnectionPool";
 import type { UpdateTransactionStepOutcome } from "./updateTransaction";
+import { sleep } from "../shared/utils";
+
+/** How long a service the reinstall left starting may take to answer. */
+const STARTING_SERVICE_GRACE_MS = 30_000;
 
 /**
  * A runtime process that answered with the wrong identity and is STILL alive.
@@ -42,6 +46,11 @@ export function verifyRuntimeIdentity(args: {
   const { identity } = args;
   if (!identity) {
     return { matches: false, reason: "unreachable", detail: "The background service did not answer." };
+  }
+  if (!identity.ok && identity.version == null && identity.pid == null) {
+    // The probe got no answer at all: nothing is serving, which is not a brain
+    // on the wrong code.
+    return { matches: false, reason: "unreachable", detail: identity.detail || "The background service did not answer." };
   }
   if (!identity.ok) {
     return {
@@ -111,6 +120,21 @@ export type VerifiedRuntimeRestartDeps = {
    * lets the window expire.
    */
   onAttemptStart?: () => void;
+  /**
+   * The reinstall left the service starting. A brain that is booting does not
+   * answer yet; without a wait the first check reads it as wrong and the
+   * restart kills it mid-boot. So checks repeat for up to
+   * `STARTING_SERVICE_GRACE_MS` while nothing answers, and stop as soon as
+   * the brain matches.
+   */
+  serviceStarting?: boolean;
+  /**
+   * Restart at least once even when the runtime already matches: the service
+   * reinstall failed, and only a real restart reinstalls it.
+   */
+  requireRestart?: boolean;
+  /** Waits between checks while the service starts. Default 1 s; tests shorten it. */
+  startingPollMs?: number;
   log?: (event: string, meta: Record<string, unknown>) => void;
 };
 
@@ -159,7 +183,15 @@ export async function runVerifiedRuntimeRestart(
     (await checkRuntimeIdentity(deps)).verdict;
 
   let verdict = await check();
-  if (verdict.matches) {
+  if (!deps.requireRestart && deps.serviceStarting && !verdict.matches && verdict.reason === "unreachable") {
+    const deadline = Date.now() + STARTING_SERVICE_GRACE_MS;
+    while (!verdict.matches && verdict.reason === "unreachable" && Date.now() < deadline) {
+      await sleep(deps.startingPollMs ?? 1_000);
+      verdict = await check();
+    }
+    log("autoUpdate.restart_waited_for_starting_service", { matched: verdict.matches, reason: verdict.matches ? null : verdict.reason });
+  }
+  if (verdict.matches && !deps.requireRestart) {
     log("autoUpdate.restart_not_needed", { detail: verdict.detail });
     return { ok: true, detail: `${verdict.detail} Restart not needed.` };
   }
@@ -168,7 +200,7 @@ export async function runVerifiedRuntimeRestart(
     log("autoUpdate.restart_required", {
       attempt,
       maxRestarts,
-      reason: verdict.reason,
+      reason: verdict.matches ? "service_reinstall_failed" : verdict.reason,
       detail: verdict.detail,
     });
     deps.onAttemptStart?.();
@@ -190,7 +222,7 @@ export async function runVerifiedRuntimeRestart(
   }
 
   log("autoUpdate.restart_verification_failed", {
-    reason: verdict.reason,
+    reason: verdict.matches ? "restart_failed" : verdict.reason,
     detail: verdict.detail,
     restarts: maxRestarts,
   });

@@ -737,6 +737,49 @@ describe("buildSshConfig", () => {
     }
   });
 
+  // `ADE-DESKTOP-8K`: a default key with a passphrase made ssh2 fail before the
+  // handshake ("no passphrase given"), so a new machine could not even be scanned.
+  it("scans the host key and connects past a default key that has a passphrase", async () => {
+    const { Server, utils } = await import("ssh2");
+    const hostKey = utils.generateKeyPairSync("ed25519");
+    const locked = utils.generateKeyPairSync("ed25519", { passphrase: "secret", cipher: "aes256-ctr", rounds: 2 });
+    const unlocked = utils.generateKeyPairSync("rsa", { bits: 2048 });
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ssh-home-"));
+    const sshDir = path.join(homeDir, ".ssh");
+    fs.mkdirSync(sshDir, { recursive: true });
+    fs.writeFileSync(path.join(sshDir, "id_ed25519"), locked.private, "utf8");
+
+    // Only a locked default key: none is sent, so ssh-agent signs.
+    const agentOnly = buildSshConfig(target, { env: { SSH_AUTH_SOCK: "/tmp/agent.sock" }, homeDir, sshConfigPath: null });
+    expect(agentOnly.privateKey).toBeUndefined();
+    expect(agentOnly.agent).toBe("/tmp/agent.sock");
+    // The next default key that needs no passphrase is used.
+    fs.writeFileSync(path.join(sshDir, "id_rsa"), unlocked.private, "utf8");
+    expect(buildSshConfig(target, { env: {}, homeDir, sshConfigPath: null }).privateKey?.toString()).toBe(unlocked.private);
+    // A locked key the person chose, with no agent: an answer, not an ssh2 crash.
+    const chosen = { ...target, sshKeyPath: path.join(sshDir, "id_ed25519") };
+    expect(() => buildSshConfig(chosen, { env: {}, homeDir, sshConfigPath: null })).toThrow(/has a passphrase.*ssh-agent/);
+
+    const server = new Server({ hostKeys: [hostKey.private] }, (client) => {
+      client.on("authentication", (ctx) => ctx.reject());
+      client.on("error", () => {});
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as net.AddressInfo).port;
+    try {
+      const scan = await scanSshHostKeyForTarget({ ...chosen, hostname: "127.0.0.1", port }, {
+        env: {},
+        homeDir,
+        knownHostsPath: null,
+        sshConfigPath: null,
+      });
+      expect(scan.key.length).toBeGreaterThan(0);
+      expect(scan.keyType).toBe("ssh-ed25519");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it("rejects unknown SSH host keys by default", () => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ssh-home-"));
     const config = buildSshConfig(target, {

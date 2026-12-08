@@ -4321,6 +4321,63 @@ setInterval(() => {}, 1000);
     }
   });
 
+  // ADE-DESKTOP-45: the service brain starts late and takes the socket while
+  // the fallback boots, so the fallback exits "socket is already in use". The
+  // desktop joins that service brain instead of failing to start.
+  it("joins the service brain that took the socket while the fallback started", async () => {
+    const adeHome = makeTempDir("ade-local-runtime-fallback-race-");
+    const originalAdeHome = process.env.ADE_HOME;
+    const originalSocketPath = process.env.ADE_RUNTIME_SOCKET_PATH;
+    process.env.ADE_HOME = adeHome;
+    delete process.env.ADE_RUNTIME_SOCKET_PATH;
+    try {
+      const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const pool = new LocalRuntimeConnectionPool("1.2.3", logger as never, {
+        preferServiceRepair: true,
+        queryServiceStatusAsync: async () => ({
+          ok: true,
+          serviceName: "com.ade.runtime",
+          action: "status" as const,
+          installed: true,
+          running: false,
+          path: "/test/com.ade.runtime",
+          message: "loaded but not running",
+        }),
+      });
+      const child = { pid: 4243, exitCode: 1, signalCode: null, once: vi.fn(), kill: vi.fn() } as unknown as ChildProcess;
+      const serviceConnection = { client: { close: vi.fn() }, child: null, socketPath: "service" };
+      const internals = pool as unknown as {
+        createConnection: () => Promise<unknown>;
+        tryConnect: (socketPath: string) => Promise<unknown>;
+        tryRepairServiceConnection: (socketPath: string, reason: "missing") => Promise<unknown>;
+        spawnRuntime: (socketPath: string, options: { disableSync?: boolean }) => ChildProcess;
+        connectSpawnedRuntime: (socketPath: string, child: ChildProcess) => Promise<unknown>;
+        serviceInstallStatus: Record<string, unknown>;
+      };
+      // Nothing answers until the fallback has started; then the service brain does.
+      let serviceUp = false;
+      vi.spyOn(internals, "tryConnect").mockImplementation(async () => (serviceUp ? serviceConnection : null));
+      vi.spyOn(internals, "tryRepairServiceConnection").mockImplementation(async () => {
+        internals.serviceInstallStatus = { ...internals.serviceInstallStatus, attempted: true, message: "refused", state: "failed", failureStep: "launchd_register" };
+        return null;
+      });
+      vi.spyOn(internals, "spawnRuntime").mockReturnValue(child);
+      vi.spyOn(internals, "connectSpawnedRuntime").mockImplementation(async () => {
+        serviceUp = true;
+        throw new Error("Spawned DAEX runtime PID 4243 exited before becoming ready (exit code 1). Last output: DAEX brain socket is already in use.");
+      });
+
+      await expect(internals.createConnection()).resolves.toBe(serviceConnection);
+      expect(pool.getStatus()).toMatchObject({ appFallback: null });
+    } finally {
+      if (originalAdeHome === undefined) delete process.env.ADE_HOME;
+      else process.env.ADE_HOME = originalAdeHome;
+      if (originalSocketPath === undefined) delete process.env.ADE_RUNTIME_SOCKET_PATH;
+      else process.env.ADE_RUNTIME_SOCKET_PATH = originalSocketPath;
+      removeTempDir(adeHome);
+    }
+  });
+
   it("brings the fallback back after a failed Fix it, and hands it to the next install", async () => {
     // Real boundaries throughout: the running fallback is a real child, the
     // installer is a real `serve --install-service` child that fails the way a

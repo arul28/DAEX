@@ -563,7 +563,7 @@ import { checkTrackSwitch } from "./services/updates/trackSwitchGuard";
 import { createKeepAwakeService } from "./services/power/keepAwakeService";
 import { getPowerStateService } from "./services/power/powerStateService";
 import { createMachinePowerBrainBridge } from "./services/power/machinePowerBrainBridge";
-import { runUpdateTransaction } from "./services/updates/updateTransaction";
+import { runUpdateTransaction, scrubbedTransactionSteps } from "./services/updates/updateTransaction";
 import { createInstallOnQuitController, type InstallOnQuitDecision } from "./services/updates/installOnQuit";
 import { recordInstalledDesktopApp } from "./services/native/nativeHelperPaths";
 import { isSecureStorageAvailable, isSecureStorageCheckPending, onSecureStorageAnswered, startSecureStorageCheck } from "./services/shared/secureStorage";
@@ -4773,10 +4773,12 @@ app.whenReady().then(async () => {
           markMachineStateMigrationComplete({ layout: machineAdeLayout });
         }
         // "skipped" is a legitimate no-op (a protocol-compatible newer brain is
-        // already running); only a real failure is a failed step.
+        // already running); only a real failure is a failed step. The
+        // installer's own step leads the detail, so a report says where it failed.
+        const message = status.message?.trim() ?? "";
         return {
           ok: status.state !== "failed",
-          detail: status.message?.trim() ?? "",
+          detail: status.state === "failed" && status.failureStep ? `[${status.failureStep}] ${message}` : message,
         };
       },
       // The app and the brain move together on an update, so restarting is the
@@ -4786,8 +4788,9 @@ app.whenReady().then(async () => {
       // "something answered": the pre-update brain can survive the service
       // reinstall, let a replacement bind the socket, and keep the machine-wide
       // sync lease — which is exactly what a green "restart not needed" hid.
-      restartService: () => runVerifiedRuntimeRestart({
+      restartService: ({ serviceReinstallFailed }) => runVerifiedRuntimeRestart({
         expectedVersion: expectedRuntimeVersion,
+        requireRestart: serviceReinstallFailed,
         probeIdentity: () => localRuntimePool.probeMachineRuntimeIdentity(),
         restartService: () => machineRecoveryService.restartBrain(),
         readStaleRuntime: () => localRuntimePool.getStaleMismatchedRuntime(),
@@ -4797,6 +4800,9 @@ app.whenReady().then(async () => {
         // that is still progressing, and a brain that never answers still
         // lets the window expire.
         onAttemptStart: () => localRuntimePool.beginUpdateWindow("post_update_transaction"),
+        // A service the reinstall left starting gets time to answer before the
+        // first check, so a brain still booting is not restarted mid-boot.
+        serviceStarting: localRuntimePool.getStatus().serviceInstall.starting === true,
         log: (event, meta) => updateLogger.info(event, meta),
       }),
       checkHealth: async () => {
@@ -4817,7 +4823,7 @@ app.whenReady().then(async () => {
         if (result.ok) {
           updateLogger.info("autoUpdate.transaction_completed", {
             version: result.version,
-            steps: result.steps,
+            steps: scrubbedTransactionSteps(result.steps),
           });
           return;
         }
@@ -4831,7 +4837,9 @@ app.whenReady().then(async () => {
           // levels of `extra`, so inside `steps` it arrived as "[Object]".
           // Scrubbed of paths, emails and secrets, and cut short.
           failedReason: failed?.detail ? scrubFreeTextThenCut(failed.detail, 300) : null,
-          steps: result.steps,
+          // Step details carry paths under the home folder (the socket, the
+          // launcher) and installer output: scrubbed like the reason.
+          steps: scrubbedTransactionSteps(result.steps),
         });
         // The new brain did not come up: when it also recorded a crash during
         // this launch, the "ADE could not start" window offers going back.
@@ -5881,6 +5889,7 @@ app.whenReady().then(async () => {
       projectId,
       adeDir: adePaths.adeDir,
       ctoMemoryService,
+      onIdentityFileDrift: ({ changedFields }) => logger.warn("cto.identity_file_drift_ignored", { changedFields }),
       // Resolved on every refresh, not captured here: the chat service does not
       // exist yet at this point in boot, and the live block must not be pinned
       // to whatever was null when the CTO service was constructed.
@@ -10760,11 +10769,15 @@ app.whenReady().then(async () => {
   };
 
   const closeWindowWithoutPrompt = (win: BrowserWindow): void => {
-    closeWindowWithoutQuitPrompt.add(win.id);
+    // The window can be gone already (closed while the close warning was
+    // open, or by another path): reading `win.id` then throws in the main process.
+    if (win.isDestroyed()) return;
+    const windowId = win.id;
+    closeWindowWithoutQuitPrompt.add(windowId);
     win.close();
-    if (!win.isDestroyed()) {
-      closeWindowWithoutQuitPrompt.delete(win.id);
-    }
+    // A close that did not happen (a handler kept the window) must not leave
+    // the next close of this window unprompted.
+    if (!win.isDestroyed()) closeWindowWithoutQuitPrompt.delete(windowId);
   };
 
   const handleMainWindowCloseRequested = (

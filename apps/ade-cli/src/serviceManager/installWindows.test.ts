@@ -50,6 +50,7 @@ import {
   buildWindowsRuntimeQueryArgs,
   renderWindowsServiceLauncher,
   resolveWindowsBrainOutputLogPath,
+  writeWindowsLauncherScript,
 } from "./installWindows";
 import {
   BRAIN_HEARTBEAT_INTERVAL_MS,
@@ -1865,6 +1866,26 @@ describe("Windows background service helpers", () => {
       env: { ADE_HOME: "C:\\Users\\arul\\.ade-alpha" },
       serviceName,
     })).toMatch(/^C:\\Users\\arul\\\.ade-alpha\\runtime\\brain-service-[a-f0-9]{12}\.ps1$/i);
+  });
+});
+
+// `ADE-DESKTOP-GA`: a repair rewrote the launcher in place and failed with
+// EPERM when the old copy was read-only or held open by a reader.
+describe("Windows brain launcher write", () => {
+  it("replaces a read-only launcher, and a reader holding the old copy, without EPERM", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-launcher-"));
+    const launcherPath = path.join(dir, "runtime", "brain-service-abc.ps1");
+    writeWindowsLauncherScript(launcherPath, "old launcher\n");
+    fs.chmodSync(launcherPath, 0o400);
+    const reader = fs.openSync(launcherPath, "r");
+    try {
+      writeWindowsLauncherScript(launcherPath, "new launcher\n");
+    } finally {
+      fs.closeSync(reader);
+    }
+    expect(fs.readFileSync(launcherPath, "utf8")).toBe("new launcher\n");
+    // No temp file is left beside it.
+    expect(fs.readdirSync(path.dirname(launcherPath))).toEqual(["brain-service-abc.ps1"]);
   });
 });
 

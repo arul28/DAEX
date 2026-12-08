@@ -3526,6 +3526,36 @@ describe("update transaction on the snapshot", () => {
     service.dispose();
   });
 
+  // ADE-DESKTOP-5M: a Windows reinstall that failed for a moment ended the
+  // update, though the restart step reinstalls the service itself.
+  it("goes on to the restart after a failed service reinstall, and passes when the restart brings the new build up", async () => {
+    const restartService = vi.fn(async () => ({ ok: true, detail: "Restarted and verified." }));
+    const recovered = await runUpdateTransaction({
+      installedVersion: "1.2.4",
+      expectedVersion: "1.2.4",
+      reinstallService: async () => ({ ok: false, detail: "Unable to write the Windows brain launcher: EPERM" }),
+      restartService,
+      checkHealth: async () => ({ ok: true, version: "1.2.4", detail: "" }),
+    });
+    expect(restartService).toHaveBeenCalledTimes(1);
+    expect(restartService).toHaveBeenCalledWith({ serviceReinstallFailed: true });
+    expect(recovered.ok).toBe(true);
+    expect(recovered.steps.map((entry) => entry.status)).toEqual(["ok", "ok", "ok", "ok"]);
+    expect(recovered.steps[1]!.detail).toMatch(/^Recovered by the restart.*EPERM/);
+
+    // When the restart does not bring it up either, the reinstall stays the cause.
+    const failed = await runUpdateTransaction({
+      installedVersion: "1.2.4",
+      expectedVersion: "1.2.4",
+      reinstallService: async () => ({ ok: false, detail: "install timed out" }),
+      restartService: async () => ({ ok: false, detail: "endpoint never rebound" }),
+      checkHealth: async () => ({ ok: true, version: "1.2.4", detail: "" }),
+    });
+    expect(failed.ok).toBe(false);
+    expect(failed.failureMessage).toBe(UPDATE_TRANSACTION_FAILURE_COPY.service);
+    expect(failed.steps.map((entry) => `${entry.id}:${entry.status}`)).toEqual(["swap:ok", "service:failed", "restart:failed", "health:skipped"]);
+  });
+
   it("keeps the transaction result when a later download is cancelled", () => {
     const logger = makeLogger();
     const globalStatePath = makeStatePath();

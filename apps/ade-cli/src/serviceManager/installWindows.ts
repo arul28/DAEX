@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ExclusiveFileLockTimeoutError, withExclusiveFileLock } from "../lib/exclusiveFileLock";
+import { writeTextAtomic } from "../../../desktop/src/main/services/shared/utils";
 import {
   resolveTrustedWindowsTool,
   TrustedWindowsToolError,
@@ -267,6 +268,30 @@ export function resolveWindowsServiceLauncherPath(args: {
     "runtime",
     `brain-service-${shortHash(serviceName.trim().toLowerCase())}.ps1`,
   );
+}
+
+/**
+ * Writes the brain launcher (`brain-service-<hash>.ps1`) so a locked or
+ * read-only old copy does not fail a repair with EPERM (`ADE-DESKTOP-GA`).
+ * The bytes go to a temp file beside it and a rename replaces the old copy:
+ * a reader (powershell.exe, an antivirus scan) that holds the old file open
+ * for reading does not block that, and the shared writer retries the short
+ * locks Windows reports as EPERM, EBUSY or EACCES. A read-only old copy is
+ * made writable once and the write tried again.
+ */
+export function writeWindowsLauncherScript(launcherPath: string, text: string): void {
+  try {
+    writeTextAtomic(launcherPath, text, { mode: 0o600 });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code !== "EPERM" && code !== "EACCES") throw error;
+    try {
+      fs.chmodSync(launcherPath, 0o600);
+    } catch {
+      throw error;
+    }
+    writeTextAtomic(launcherPath, text, { mode: 0o600 });
+  }
 }
 
 export function resolveWindowsServicePidPath(args: {
@@ -1832,11 +1857,7 @@ async function installWindowsServiceImpl(
   // launcher: one rewritten early would make the next install find it
   // unchanged and keep the old brain.
   try {
-    fs.mkdirSync(path.dirname(launcherPath), { recursive: true });
-    fs.writeFileSync(launcherPath, renderedLauncher, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
+    if (!launcherUnchanged) writeWindowsLauncherScript(launcherPath, renderedLauncher);
   } catch (error) {
     return failure(error instanceof Error
       ? `Unable to write the Windows brain launcher: ${error.message}`

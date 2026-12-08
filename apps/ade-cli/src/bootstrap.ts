@@ -2558,6 +2558,10 @@ export async function createAdeRuntime(args: {
       adeDir: paths.adeDir,
       ctoMemoryService,
       capabilities: { crossMachine: true },
+      // The database copy stays in use; say so, so a file edit is not a silent no-op.
+      onIdentityFileDrift: ({ changedFields }) => {
+        logger.warn("cto.identity_file_drift_ignored", { changedFields });
+      },
       // Resolved on every refresh, not captured here: the chat and automation
       // services are constructed further down, so the live block must read
       // them through a thunk rather than pin whatever was null at this point.
