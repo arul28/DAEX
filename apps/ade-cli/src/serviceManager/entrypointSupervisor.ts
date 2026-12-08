@@ -23,6 +23,7 @@ import {
 } from "./serviceHandover";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { resolveDefaultAdeHome } from "../../../desktop/src/shared/adeDirNames";
+import { canonicalizeUnixSocketPath } from "../services/projects/machineLayout";
 
 /**
  * A brain whose supervisor is the machine's own entrypoint: ADE's cloud
@@ -141,12 +142,7 @@ function hasSupervisorMark(procRoot: string, pid: number): boolean {
 }
 
 function normalizePathForCompare(target: string): string {
-  const resolved = path.resolve(target);
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    return resolved;
-  }
+  return canonicalizeUnixSocketPath(target);
 }
 
 function isSameAdeHomePath(a: string, b: string): boolean {

@@ -80,6 +80,30 @@ export function transcriptLatestTurnIsTerminal(events: readonly AgentChatEventEn
 }
 
 /**
+ * Whether the transcript ends inside a turn that never wrote a terminal event
+ * (`done` or terminal `status`) — e.g. its cloud computer slept or its brain
+ * restarted mid-reply.
+ */
+export function transcriptHasUnfinishedTurn(events: readonly AgentChatEventEnvelope[]): boolean {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]!.event;
+    if (chatEventEndsTurn(event)) return false;
+    if (
+      (event.type === "status" && event.turnStatus === "started")
+      || event.type === "user_message"
+      || event.type === "text"
+      || event.type === "reasoning"
+      || event.type === "command"
+      || event.type === "tool_result"
+      || event.type === "file_change"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * The brain says the chat is idle, in a summary at least as new as the
  * transcript's last event: the transcript's open turn ended with no end event
  * (its brain restarted, or its ADE Cloud computer slept mid-turn). The Work

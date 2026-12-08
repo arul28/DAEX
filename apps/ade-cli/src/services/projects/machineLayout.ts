@@ -435,18 +435,47 @@ function windowsPipeKey(value: string): string {
   return value.trim().replace(/\//g, "\\").toLowerCase();
 }
 
+function isWindowsNamedPipeSpelling(value: string): boolean {
+  return /^[\\/]{2}[.?][\\/]pipe[\\/]/i.test(value.trim());
+}
+
+/**
+ * Canonicalizes a POSIX path through any symlinks in its existing ancestor
+ * directories (such as `~/.ade -> .daex` after the DAEX home migration), even
+ * before the leaf socket file exists. On Windows, returns `path.resolve`.
+ */
+export function canonicalizeUnixSocketPath(socketPath: string): string {
+  const resolved = path.resolve(socketPath);
+  if (process.platform === "win32") return resolved;
+  const realpath = fs.realpathSync.native ?? fs.realpathSync;
+  const trailing: string[] = [];
+  let current = resolved;
+  for (;;) {
+    try {
+      const canonical = realpath(current);
+      return trailing.length > 0 ? path.join(canonical, ...trailing.reverse()) : canonical;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      trailing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
 /**
  * Whether `socketPath` is one of `names` (a `resolveMachineEndpointNames`
- * list). A socket path is compared as a file path, by the platform's case
- * rules; a named pipe has no file to resolve and is compared by name.
+ * list). A socket path is compared as a canonicalized file path (resolving
+ * ancestor symlinks like `~/.ade -> .daex`), by the platform's case rules; a
+ * named pipe has no file to resolve and is compared by name.
  */
 export function isMachineEndpointName(socketPath: string, names: readonly string[]): boolean {
-  if (!/^[\\/]{2}[.?][\\/]pipe[\\/]/i.test(socketPath.trim())) {
-    const resolved = path.resolve(socketPath);
-    return names.some((name) => pathsEqual(path.resolve(name), resolved));
+  if (!isWindowsNamedPipeSpelling(socketPath)) {
+    const resolved = canonicalizeUnixSocketPath(socketPath);
+    return names.some((name) => !isWindowsNamedPipeSpelling(name) && pathsEqual(canonicalizeUnixSocketPath(name), resolved));
   }
   const key = windowsPipeKey(socketPath);
-  return names.some((name) => windowsPipeKey(name) === key);
+  return names.some((name) => isWindowsNamedPipeSpelling(name) && windowsPipeKey(name) === key);
 }
 
 /**

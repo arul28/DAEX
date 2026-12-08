@@ -37,6 +37,15 @@ export const BRAIN_LOOP_PROJECT_OPEN_STALL_REPORT_MS = 5_000;
  */
 export const BRAIN_LOOP_MACHINE_WAIT_CEILING_MS = 5 * 60_000;
 
+/**
+ * Post-wake thaw grace after a detected suspend/resume gap: cloud VMs fault
+ * checkpointed pages back in on resume, which can briefly stall the first
+ * heartbeat past the normal threshold. Waiting out that window (until the
+ * first post-wake heartbeat arrives or the grace expires) prevents SIGKILLing
+ * a healthy brain right after wake.
+ */
+export const BRAIN_LOOP_POST_WAKE_GRACE_MS = 90_000;
+
 /** The limits brainLoopFreezeCause judges a freeze by. */
 export const BRAIN_LOOP_FREEZE_LIMITS = {
   /**
@@ -149,6 +158,7 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
     const BRAIN_LOOP_PROJECT_OPEN_STALL_REPORT_MS = ${BRAIN_LOOP_PROJECT_OPEN_STALL_REPORT_MS};
     const evaluateBrainLoopWatchdog = ${evaluateBrainLoopWatchdog.toString()};
     const BRAIN_LOOP_MACHINE_WAIT_CEILING_MS = ${BRAIN_LOOP_MACHINE_WAIT_CEILING_MS};
+    const BRAIN_LOOP_POST_WAKE_GRACE_MS = ${BRAIN_LOOP_POST_WAKE_GRACE_MS};
     const BRAIN_LOOP_FREEZE_LIMITS = ${JSON.stringify(BRAIN_LOOP_FREEZE_LIMITS)};
     const brainLoopFreezeCause = ${brainLoopFreezeCause.toString()};
     // Process-wide counters at the last heartbeat: what the freeze since then
@@ -163,6 +173,9 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
       };
     };
     let usageAtHeartbeat = usageNow();
+    // Bounded thaw grace after a detected suspend/resume gap; cleared on the
+    // first fresh post-wake heartbeat.
+    let postWakeGraceUntilMonotonicMs = null;
     // The freeze the watchdog is waiting out instead of killing, if any.
     let machineWait = null;
     // While it waits, it keeps the machine heartbeat fresh so the outside
@@ -375,6 +388,7 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
       if (!message || message.type !== "heartbeat") return;
       lastHeartbeatWallMs = Date.now();
       lastHeartbeatMonotonicMs = monotonicMs();
+      postWakeGraceUntilMonotonicMs = null;
       projectOpenStallReported = false;
       if (machineWait) {
         // The machine let go: the wait was right, so no wedge is left to report.
@@ -450,6 +464,11 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
         // breadcrumb, which a resume must not leave for the next start.
         lastHeartbeatWallMs = nowWallMs;
         lastHeartbeatMonotonicMs = nowMonotonicMs;
+        // Reset resource baseline at resume so pre-sleep CPU/faults do not
+        // contaminate post-wake freeze classification, and arm a bounded thaw
+        // grace window while checkpointed pages fault back in.
+        usageAtHeartbeat = usageNow();
+        postWakeGraceUntilMonotonicMs = nowMonotonicMs + BRAIN_LOOP_POST_WAKE_GRACE_MS;
         // A suspended process resumes with a stale heartbeat. Forgive that gap so
         // the resume is not read as a block; the pause report above labels it.
         return;
@@ -525,13 +544,16 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
         const majorFaults = faultsMeaningful ? Math.max(0, usage.major - usageAtHeartbeat.major) : null;
         const minorFaults = faultsMeaningful ? Math.max(0, usage.minor - usageAtHeartbeat.minor) : null;
         const cpuMs = Math.max(0, usage.cpuMs - usageAtHeartbeat.cpuMs);
-        const cause = brainLoopFreezeCause({
-          majorFaults,
-          minorFaults,
-          cpuMs,
-          windowMs: evaluation.blockedMs,
-          syncFsCallBlockedMs: blockedFsCall ? blockedFsCall.blockedMs : null,
-        }, BRAIN_LOOP_FREEZE_LIMITS);
+        const inPostWakeGrace = postWakeGraceUntilMonotonicMs !== null && nowMonotonicMs < postWakeGraceUntilMonotonicMs;
+        const cause = inPostWakeGrace
+          ? "memory"
+          : brainLoopFreezeCause({
+              majorFaults,
+              minorFaults,
+              cpuMs,
+              windowMs: evaluation.blockedMs,
+              syncFsCallBlockedMs: blockedFsCall ? blockedFsCall.blockedMs : null,
+            }, BRAIN_LOOP_FREEZE_LIMITS);
         if (cause !== "self" && evaluation.blockedMs < BRAIN_LOOP_MACHINE_WAIT_CEILING_MS) {
           if (!machineWait) {
             machineWait = { cause, heartbeatWallMs: lastHeartbeatWallMs, evidenceAtMs: null };

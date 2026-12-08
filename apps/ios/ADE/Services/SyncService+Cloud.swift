@@ -2019,7 +2019,7 @@ extension SyncService {
           // that died on an error reads Failed.
           attentionRequestedAt: waiting && computerExists ? activity : nil,
           lastTurnFailedAt: row.status == "failed" ? activity : nil,
-          stoppedForRest: row.status == "interrupted" || (waiting && !computerExists) ? true : nil,
+          stoppedForRest: row.status == "interrupted" || row.status == "active" || row.status == "running" || (waiting && !computerExists) ? true : nil,
           savedSettings: row.settings
         ))
       }

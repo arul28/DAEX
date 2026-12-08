@@ -30347,13 +30347,10 @@ async function useSkewedBrainOrNull(args: {
 }
 
 function isMachineDefaultRuntimeSocket(socketPath: string): boolean {
-  const defaultSocketPath = normalizeRuntimeSocketPath(resolveMachineAdeLayout().socketPath);
   const candidate = normalizeRuntimeSocketPath(socketPath);
-  if (isAdeRuntimeNamedPipePath(candidate) || isAdeRuntimeNamedPipePath(defaultSocketPath)) {
-    // Any name the machine brain answers on, older Windows names included.
-    return isMachineEndpointName(candidate, resolveMachineEndpointNames().runtime);
-  }
-  return candidate === defaultSocketPath;
+  // Matches both older Windows pipe spellings and symlinked POSIX homes
+  // (e.g. `~/.ade/sock/ade.sock` when `~/.ade -> .daex`).
+  return isMachineEndpointName(candidate, resolveMachineEndpointNames().runtime);
 }
 
 function prepareMachineRuntimeDaemonCommand(serviceCommand: AdeServiceCommand): {

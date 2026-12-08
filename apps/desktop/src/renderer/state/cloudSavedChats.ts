@@ -210,9 +210,14 @@ export function savedChatComputerGone(pin: OpenProjectBinding | null | undefined
 /** The synthetic row for a chat on a computer not currently connected. */
 export function savedChatSession(row: CloudSavedChatRow, computerGone = false): TerminalSessionSummary {
   const activity = row.lastActivityAt ?? new Date(row.updatedAt).toISOString();
-  // A deleted computer took its card with it: that turn was stopped.
+  // A deleted computer took its card with it: that turn was stopped. A saved
+  // row still marked active/running on a resting or deleted computer means the
+  // computer slept or stopped mid-turn before it could upload a terminal status.
   const waiting = row.status === SAVED_CHAT_WAITING_STATUS;
-  const stopped = row.status === SAVED_CHAT_STOPPED_STATUS || (waiting && computerGone);
+  const stopped = row.status === SAVED_CHAT_STOPPED_STATUS
+    || row.status === "active"
+    || row.status === "running"
+    || (waiting && computerGone);
   return {
     id: row.chatId,
     laneId: row.laneId ?? "unknown",

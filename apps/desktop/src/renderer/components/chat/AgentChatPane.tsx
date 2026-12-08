@@ -15,7 +15,7 @@ import { useServeRemoteBrowserCalls } from "../../lib/remoteBrowserCallHost";
 import { MUSE_LOGIN_COMMAND, PROVIDER_DISPLAY_NAME } from "../../../shared/providers";
 import { captureError } from "../../../shared/sentry/capture";
 import { unwrapCtoMidTaskText } from "../../../shared/chatOutputContext";
-import { Suspense, lazy, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
+import { Suspense, lazy, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ComponentProps, type CSSProperties } from "react";
 import { compactFirstOffer } from "../../../shared/compactFirst";
 import { isSteerNoLongerQueuedError } from "../../../shared/steerOrder";
 import { latestCompactionKeyOf, useCompactFirst } from "./useCompactFirst";
@@ -219,6 +219,7 @@ import {
   type ParallelComposerControlSlot,
 } from "./AgentChatComposer";
 import {
+  countCommentsForNextSend,
   countThreadCommentsReadyToSend,
   currentThreadComments,
   guestCommentsForNextSend,
@@ -466,6 +467,7 @@ import {
   parentUserMessageAt,
   resolveTurnActive,
   rowSaysTurnEnded,
+  transcriptHasUnfinishedTurn,
 } from "./chatTurnState";
 import { clearChatSendStart, noteChatSendAccepted, noteChatSendStarting } from "./chatSendStarts";
 import {
@@ -20116,6 +20118,14 @@ export function AgentChatPane({
       ));
     };
     let waitedForThreadCommentSaves = false;
+    let shownPreWaitOptimistic = false;
+    const clearPreWaitOptimistic = () => {
+      if (!shownPreWaitOptimistic || !threadCommentsSessionAtSend) return;
+      shownPreWaitOptimistic = false;
+      if (optimisticOutgoingMessageRef.current?.sessionId === threadCommentsSessionAtSend) {
+        setOptimisticOutgoingMessageSynced(null);
+      }
+    };
     if (
       threadCommentsSessionAtSend
       && !isWorkCliLaunchDraft
@@ -20124,7 +20134,45 @@ export function AgentChatPane({
     ) {
       waitedForThreadCommentSaves = true;
       setChatSending(threadCommentsSessionAtSend, true);
+      // Paint the outgoing bubble immediately before awaiting comment saves
+      // (which can wait on waking a sleeping cloud computer) so comment-only
+      // sends give instant visual confirmation instead of looking dropped.
+      if (!turnActiveBySession[threadCommentsSessionAtSend] && !(sessionProvider === "codex" && isCodexGoalSlashInput(text))) {
+        const pendingCommentCount = countCommentsForNextSend(currentThreadComments(threadCommentsSessionAtSend));
+        const preWaitDisplayText = composedWithVisualContext.displayText
+          ?? (attachments.length
+            ? (hasPastedTextPromptAttachment(attachments) ? text : DEFAULT_PARALLEL_ATTACHMENT_REQUEST)
+            : contextAttachmentsSnapshot.length
+              ? ISSUE_CONTEXT_ONLY_DISPLAY_TEXT
+              : text.length
+                ? text
+                : pendingCommentCount > 0
+                  ? threadReviewCountLabel(pendingCommentCount)
+                  : "");
+        if (preWaitDisplayText.length > 0 || attachments.length > 0 || contextAttachmentsSnapshot.length > 0) {
+          const preWaitEnvelope: { sessionId: string; envelope: AgentChatEventEnvelope } = {
+            sessionId: threadCommentsSessionAtSend,
+            envelope: {
+              sessionId: threadCommentsSessionAtSend,
+              timestamp: new Date().toISOString(),
+              event: {
+                type: "user_message",
+                text: preWaitDisplayText,
+                ...(attachments.length ? { attachments } : {}),
+                ...(contextAttachmentsSnapshot.length ? { contextAttachments: contextAttachmentsSnapshot } : {}),
+                deliveryState: "queued",
+              },
+            },
+          };
+          sendingByChatRef.current.set(threadCommentsSessionAtSend, preWaitEnvelope);
+          if (renderSelectedSessionIdRef.current === threadCommentsSessionAtSend) {
+            setOptimisticOutgoingMessageSynced(preWaitEnvelope);
+          }
+          shownPreWaitOptimistic = true;
+        }
+      }
       const commentWakeMark = isCloudSendTarget ? markCloudWakeForSend(threadCommentsSessionAtSend, chatPinAtSend) : null;
+      let preWaitCompleted = false;
       try {
         await waitForThreadCommentSaves(
           threadCommentsSessionAtSend,
@@ -20132,14 +20180,17 @@ export function AgentChatPane({
             ? wokenMachineConnectWaitMs(isCloudMacSendTarget) + CLOUD_THREAD_COMMENT_SAVE_SEND_MARGIN_MS
             : THREAD_COMMENT_SAVE_SEND_WAIT_MS,
         );
+        preWaitCompleted = true;
       } finally {
         commentWakeMark?.settle();
         setChatSending(threadCommentsSessionAtSend, false);
+        if (!preWaitCompleted) clearPreWaitOptimistic();
       }
       if (
         renderSelectedSessionIdRef.current === selectedSessionId
         && (stripPendingAttachmentTokens(liveDraftRef.current) !== draft || composerAttachmentsOrContextChanged())
       ) {
+        clearPreWaitOptimistic();
         setError({ message: "Your message changed while a comment was saving, so nothing was sent. Send it again.", kind: "status", sessionId: selectedSessionId });
         return;
       }
@@ -20160,6 +20211,7 @@ export function AgentChatPane({
       || attachments.some((attachment) => attachment.type === "file"),
     );
     if (!hasSendablePayload || (!laneId && !isBoundScopePane)) {
+      clearPreWaitOptimistic();
       if (!hasSendablePayload && waitedForThreadCommentSaves && selectedSessionId) {
         if (renderSelectedSessionIdRef.current === selectedSessionId) {
           setError({
@@ -20183,12 +20235,14 @@ export function AgentChatPane({
       try {
         for (const update of settingsUpdates) await update;
       } catch {
+        clearPreWaitOptimistic();
         return;
       } finally {
         setChatSending(selectedSessionId, false);
       }
       // Something attached during the wait is not in this send, and the clear below would drop it.
       if (renderSelectedSessionIdRef.current === selectedSessionId && composerAttachmentsOrContextChanged()) {
+        clearPreWaitOptimistic();
         setError({ message: "Your message changed while a setting was saving, so nothing was sent. Send it again.", kind: "status", sessionId: selectedSessionId });
         return;
       }
@@ -20287,11 +20341,17 @@ export function AgentChatPane({
       setBusy(true);
       setError(null);
       try {
-        if ((await Promise.all(closingAnswers)).includes(false)) return;
+        if ((await Promise.all(closingAnswers)).includes(false)) {
+          clearPreWaitOptimistic();
+          return;
+        }
         for (const entry of pendingToDecline) {
           // Each answer goes to the open chat's machine: stop once that is another chat.
           if (renderSelectedSessionIdRef.current !== selectedSessionId) break;
-          if (!(await handleApproval(entry.itemId, "decline"))) return;
+          if (!(await handleApproval(entry.itemId, "decline"))) {
+            clearPreWaitOptimistic();
+            return;
+          }
         }
       } finally {
         submitInFlightRef.current = false;
@@ -20300,6 +20360,7 @@ export function AgentChatPane({
       // The user may have switched chats, edited the text, or changed the
       // attachments while the declines were in flight: send nothing then.
       if (renderSelectedSessionIdRef.current !== selectedSessionId) {
+        clearPreWaitOptimistic();
         noteUnsentElsewhere();
         return;
       }
@@ -20311,6 +20372,7 @@ export function AgentChatPane({
         || box.appControlContextItems !== appControlContextItems
         || box.builtInBrowserContextItems !== builtInBrowserContextItems
       ))) {
+        clearPreWaitOptimistic();
         setError({ message: "Your message changed while your answer to the card was sending, so the message wasn't sent. Send it again.", kind: "status" });
         return;
       }
@@ -20426,6 +20488,9 @@ export function AgentChatPane({
           },
         },
       });
+      shownPreWaitOptimistic = false;
+    } else {
+      clearPreWaitOptimistic();
     }
 
     // Set once the message is handed to the chat, so a transport timeout can
@@ -23504,6 +23569,52 @@ export function AgentChatPane({
   const cloudTierRequestCards = useCloudTierRequestCards(
     selectedSessionId && renderedSessionId === selectedSessionId ? selectedEvents : EMPTY_CHAT_EVENTS,
   );
+  // A cloud chat whose transcript ended mid-turn without a terminal event
+  // (e.g. its cloud computer went to sleep or restarted mid-reply): surface a
+  // calm notice above the composer so a cut-short reply never reads as finished.
+  const cloudTurnCutShort = useMemo(() => {
+    if (
+      !selectedSessionId
+      || renderedSessionId !== selectedSessionId
+      || subagentView
+      || turnActive
+      || sendStarting
+      || launchStartingFirstTurn
+      || cloudWakingSince
+      || cloudQueueWait
+      || selectedSessionAwaitingInput
+      || chatComputerGone
+      || selectedChatCold
+      || cloudConversationPending
+      || sendingChatIds.has(selectedSessionId)
+      || optimisticOutgoingMessage?.sessionId === selectedSessionId
+      || selectedEvents.length === 0
+    ) {
+      return null;
+    }
+    if (!chatComputerResting && !chatCloudComputer && !isCloudChatPin(chatRuntimePin)) return null;
+    if (!transcriptHasUnfinishedTurn(selectedEvents)) return null;
+    return chatComputerResting ? "slept" : "stopped";
+  }, [
+    chatCloudComputer,
+    chatComputerGone,
+    chatComputerResting,
+    chatRuntimePin,
+    cloudConversationPending,
+    cloudQueueWait,
+    cloudWakingSince,
+    launchStartingFirstTurn,
+    optimisticOutgoingMessage?.sessionId,
+    renderedSessionId,
+    selectedChatCold,
+    selectedEvents,
+    selectedSessionAwaitingInput,
+    selectedSessionId,
+    sendStarting,
+    sendingChatIds,
+    subagentView,
+    turnActive,
+  ]);
   const composerAboveSlot = useMemo(() => {
     const cloudTray = adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} onAction={openAdeCloudSettings} /> : null;
     // The chat's ADE Cloud lane job (`chatLaneJob`, from the chat's own binding and lane), the one its Send reads too.
@@ -23513,7 +23624,33 @@ export function AgentChatPane({
       : null;
     // An ADE Free Models chat (or a draft on one) that the account locked, slowed or paused: one calm line (it renders nothing otherwise).
     const freeModelsNote = freeModelChat || isAdeFreeModelId(modelId) ? <AdeFreeModelsComposerNote active={isTileVisible} /> : null;
-    if (!cloudTray && !laneStatus && !tierRequests && !aboveComposer && !freeModelsNote) return providerSignInSlot;
+    const cutShortNote = cloudTurnCutShort ? (
+      <div
+        className="ade-psi-strip"
+        role="status"
+        data-testid="cloud-turn-cut-short-note"
+        style={{ "--psi-accent": "#f59e0b" } as CSSProperties}
+      >
+        <span className="ade-psi-logo" aria-hidden>
+          <Warning size={13} weight="fill" style={{ color: "var(--color-amber-400, #fbbf24)" }} />
+        </span>
+        <span className="ade-psi-text ade-psi-long">
+          <span className="ade-psi-lead">
+            {cloudTurnCutShort === "slept"
+              ? "This computer went to sleep before the last reply finished. Send a message to continue."
+              : "The last reply stopped before finishing. Send a message to continue."}
+          </span>
+        </span>
+        <span className="ade-psi-text ade-psi-short">
+          <span className="ade-psi-lead">
+            {cloudTurnCutShort === "slept"
+              ? "Computer slept mid-reply. Send a message to continue."
+              : "Last reply stopped early. Send a message to continue."}
+          </span>
+        </span>
+      </div>
+    ) : null;
+    if (!cloudTray && !laneStatus && !tierRequests && !aboveComposer && !freeModelsNote && !cutShortNote) return providerSignInSlot;
     return (
       <>
         {providerSignInSlot}
@@ -23521,10 +23658,11 @@ export function AgentChatPane({
         {cloudTray}
         {laneStatus}
         {freeModelsNote}
+        {cutShortNote}
         {aboveComposer}
       </>
     );
-  }, [aboveComposer, adeCloudNotice, chatLaneJob, cloudTierRequestCards, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, providerSignInSlot, selectedSessionId]);
+  }, [aboveComposer, adeCloudNotice, chatLaneJob, cloudTierRequestCards, cloudTurnCutShort, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, providerSignInSlot, selectedSessionId]);
   // Layout effect, not effect: this publishes the machine the model memos above
   // read from, so running it after paint would show one frame of the previous
   // machine's model list when the composer switches machines. Setting the same
