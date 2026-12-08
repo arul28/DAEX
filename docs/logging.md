@@ -139,7 +139,10 @@ output, file contents and diffs, terminal output, clipboard, secrets.
   of the new-device sign-in email the account server sends itself
   (`cloud.new_device_email_*`, `apps/account-directory/src/newDeviceEmail.ts`;
   it never sends the address or the device), and feature-specific warnings
-  with a stable `fingerprint`.
+  with a stable `fingerprint`. A refused Resend send (new-device, welcome and
+  lifecycle emails) carries Resend's error name and message as extra data
+  (`readResendRefusal`, `apps/account-directory/src/cloud/email.ts`), with every
+  address in the message replaced by `<address>`.
 
 **What is a Sentry Log, not an issue.** Things the user is shown or can fix:
 
