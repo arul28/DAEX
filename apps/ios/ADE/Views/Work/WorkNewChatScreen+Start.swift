@@ -166,7 +166,8 @@ extension WorkNewChatScreen {
         rawText: rawText,
         opener: opener,
         cli: sessionMode == .cli,
-        namingSurface: .workNewChat
+        namingSurface: .workNewChat,
+        routerOn: daexRouterToggle.active
       )
     } catch {
       ADEHaptics.error()
@@ -203,7 +204,8 @@ extension WorkNewChatScreen {
       hostCanStartLaunch: phoneLaunchSource.machineMayOwnStart(
         remoteRepo == nil && wakeLane == nil && syncService.canStartChatLaunch && request.issues.isEmpty
       ),
-      instanceId: request.accountId
+      instanceId: request.accountId,
+      router: request.routerCreate
     ) {
       let calls = WorkChatStartCalls(sync: syncService, request: request)
       let snapshot = syncService.beginChatLaunch(launch) {
@@ -328,7 +330,8 @@ extension WorkNewChatScreen {
       machineName: target.remoteRepo?.machineName,
       projectId: activeProjectId,
       projectRootPath: activeProjectRootPath,
-      originClientId: syncService.pairingDeviceId
+      originClientId: syncService.pairingDeviceId,
+      routerOn: request.routerOn
     )
     let machine = phoneLaunchSource.makeMachine(
       plan,

@@ -18,7 +18,14 @@ Two words, kept apart:
   in any other harness.
 
 **Every launch passes `--model <id>`.** DAEX never picks a model for an agent;
-a launch without one is refused with the command that lists the ids.
+a launch without one is refused with the command that lists the ids. Add
+`--router` to a launch (`daex chat create --router --model <id> --prompt "…"`)
+and that model runs the chat while DAEX Router adds backup plans, runs
+read-only subagents (reviews, research) on a cheaper model in the same app
+(Claude chats), and picks cheap helpers (see `daex help router`). The one launch without `--model`: inside a
+router chat, `daex chat create --router --prompt "<brief>"` starts a helper
+whose app, model and effort Router picks. A model the person or a skill names
+still wins, so pass `--model` then.
 
 ## See what this machine can run
 

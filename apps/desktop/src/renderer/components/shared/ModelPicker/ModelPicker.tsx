@@ -10,13 +10,14 @@ import {
   type ModelDescriptor,
   type ProviderFamily,
 } from "../../../../shared/modelRegistry";
-import { ModelRowLogo } from "../ProviderLogos";
+import { DaexRoundMark, ModelRowLogo } from "../ProviderLogos";
+import { BRAND } from "../../../../shared/brand";
 import { HarnessLogo } from "../HarnessLogo";
 import type { HarnessPresetLogo } from "../../../../shared/harnessPresets";
 import { cn } from "../../ui/cn";
 import { usePortalContainer } from "../../ui/portalContainer";
 import { Z_LAYERS } from "../../ui/zLayers";
-import { ModelPickerContent, type ModelPickerSelection } from "./ModelPickerContent";
+import { ModelPickerContent, type ModelPickerRouterControl, type ModelPickerSelection } from "./ModelPickerContent";
 import type { AuthStatus } from "./ModelPickerRail";
 import {
   createUnknownModelPlaceholder,
@@ -221,6 +222,11 @@ export type ModelPickerProps = {
    */
   offersAdeFreeModels?: boolean;
   /**
+   * DAEX Router for a new chat (`ModelPickerRouterControl`): a switch at the
+   * foot of the picker, and a small DAEX mark on the trigger while it is on.
+   */
+  router?: ModelPickerRouterControl | null;
+  /**
    * The chat reports to its parent (`chatReportsToParent`), so it never runs
    * an ADE Free Model: their rows stay listed but look unavailable with the
    * reason, and a pick only says why (no unlock or consent sheet).
@@ -280,6 +286,7 @@ export const ModelPicker = memo(function ModelPicker({
   hidePermissionRail = false,
   onOpenHarnessSettings,
   offersAdeFreeModels = false,
+  router = null,
   adeFreeModelsBlockedInChat = false,
   openCodeAssumed = false,
   className,
@@ -714,6 +721,7 @@ export const ModelPicker = memo(function ModelPicker({
             fastTier={fastTier ?? null}
             {...(typeof fastModeSupported === "boolean" ? { fastModeSupported } : {})}
             {...(serviceTierMode ? { serviceTier: serviceTierForDisplay, serviceTierSupported } : {})}
+            routerOn={Boolean(router?.on && !router.unavailable)}
             className={triggerClassName}
           />
         </Popover.Trigger>
@@ -789,6 +797,7 @@ export const ModelPicker = memo(function ModelPicker({
                 {...(adeFreeModelIds.length > 0 ? { adeFreeModelIds } : {})}
                 {...(adeFreeLock ? { adeFreeLock } : {})}
                 {...(openCodeAssumed ? { openCodeAssumed } : {})}
+                {...(router ? { router } : {})}
               />
             ) : null}
           </Popover.Content>
@@ -921,13 +930,15 @@ type TriggerProps = {
   fastModeSupported?: boolean;
   serviceTier?: CursorCloudServiceTier | null;
   serviceTierSupported?: boolean;
+  /** DAEX Router is on for the new chat: a small DAEX mark after the label. */
+  routerOn?: boolean;
   className?: string;
 };
 
 const ModelPickerTrigger = memo(
   forwardRef<HTMLButtonElement, TriggerProps & React.ButtonHTMLAttributes<HTMLButtonElement>>(
     function ModelPickerTrigger(
-      { model, value, emptyLabel, activePreset, compact, disabled, open, fastMode, fastTier, fastModeSupported, serviceTier, serviceTierSupported, className, ...rest },
+      { model, value, emptyLabel, activePreset, compact, disabled, open, fastMode, fastTier, fastModeSupported, serviceTier, serviceTierSupported, routerOn, className, ...rest },
       ref,
     ) {
       const label = composeModelPickerTriggerLabel({
@@ -953,7 +964,7 @@ const ModelPickerTrigger = memo(
           data-model-picker-trigger="true"
           data-state={open ? "open" : "closed"}
           disabled={disabled}
-          aria-label={`Select model (current: ${label})`}
+          aria-label={`Select model (current: ${label}${routerOn ? `, ${BRAND.NAME} Router on` : ""})`}
           // The model the preset runs, where the label had no room for it.
           {...(activePreset ? { title: `${activePreset.name} — ${model?.displayName ?? value}` } : {})}
           aria-haspopup="dialog"
@@ -1000,6 +1011,11 @@ const ModelPickerTrigger = memo(
             />
           ) : null}
           <span className={cn("min-w-0 truncate font-medium leading-none", compact && "ade-chat-composer-model-label")}>{label}</span>
+          {routerOn ? (
+            <span className="inline-flex shrink-0" data-model-picker-router-mark="true" aria-hidden>
+              <DaexRoundMark size={compact ? 10 : 12} />
+            </span>
+          ) : null}
           <CaretDown
             size={compact ? 9 : 10}
             weight="bold"

@@ -8,8 +8,9 @@ import { isSupported, none, providerRow, type ProviderId, type Support } from ".
  * Gates, read by a surface through the helper beside the table:
  * `PROVIDER_CONFIG_FILE_PERMISSIONS` (`offersConfigFilePermissionMode`),
  * `PROVIDER_AUTO_PERMISSION` (`chatRunsAutoPermission`),
- * `PROVIDER_SHELL_PASSWORD_PROMPTS` (`relaysShellPasswordPrompts`) and
- * `PROVIDER_MEDIA[…].generated` (`detectsGeneratedMediaInToolResults`).
+ * `PROVIDER_SHELL_PASSWORD_PROMPTS` (`relaysShellPasswordPrompts`),
+ * `PROVIDER_MEDIA[…].generated` (`detectsGeneratedMediaInToolResults`) and
+ * `PROVIDER_DAEX_ROUTER` (`daexRouterSupport`).
  *
  * Records, which document the decision for each provider and have no code
  * reader: `PROVIDER_USAGE_LIMIT_RESUME`, `PROVIDER_RATE_LIMIT_RECOVERY`,
@@ -365,3 +366,50 @@ export function detectsGeneratedMediaInToolResults(provider: string | null | und
   const level = providerRow(PROVIDER_MEDIA, provider)?.generated.level;
   return level === "daex" || level === "partial";
 }
+
+// ── DAEX Router ──────────────────────────────────────────────────────
+//
+// Which apps DAEX Router (`shared/daexRouter.ts`) may pick, per surface. The
+// picker entry is not per provider; this table is what the Router settings
+// list (a routed app gets a switch, a "none" row is shown greyed with its
+// reason) and what the CLI picker says instead of offering Router. Keep the
+// chat rows in step with `DAEX_ROUTER_ROUTABLE_PROVIDERS`.
+
+/** A provider's own CLI in a terminal chooses its own model; nothing hands it a plan. */
+const ROUTER_CLI_NONE = none("A provider's own CLI in a terminal picks its own model, so Router cannot plan it. Router runs in chats.");
+const ROUTER_ROUTED = {
+  level: "daex",
+  via: "The lane's machine plans the run and starts the chat in this app's own client, on its own sign-in",
+} as const;
+const ROUTER_NOT_YET = none("Not routed yet: Router has no scores or plan reads for this app.");
+
+export type ProviderDaexRouterSupport = { chat: Support; cli: Support };
+
+export const PROVIDER_DAEX_ROUTER: Readonly<Record<ProviderId, ProviderDaexRouterSupport>> = {
+  claude: { chat: ROUTER_ROUTED, cli: ROUTER_CLI_NONE },
+  codex: { chat: ROUTER_ROUTED, cli: ROUTER_CLI_NONE },
+  cursor: { chat: ROUTER_ROUTED, cli: ROUTER_CLI_NONE },
+  droid: { chat: ROUTER_NOT_YET, cli: ROUTER_CLI_NONE },
+  opencode: { chat: ROUTER_ROUTED, cli: ROUTER_CLI_NONE },
+  pi: { chat: ROUTER_NOT_YET, cli: ROUTER_CLI_NONE },
+  muse: { chat: ROUTER_NOT_YET, cli: ROUTER_CLI_NONE },
+  qwen: { chat: ROUTER_NOT_YET, cli: ROUTER_CLI_NONE },
+  kimi: { chat: ROUTER_NOT_YET, cli: ROUTER_CLI_NONE },
+  grok: { chat: ROUTER_NOT_YET, cli: ROUTER_CLI_NONE },
+  copilot: {
+    chat: none("Not routed yet: Copilot runs its own Auto routing (Copilot Fusion), so DAEX does not route over it."),
+    cli: ROUTER_CLI_NONE,
+  },
+  devin: { chat: ROUTER_NOT_YET, cli: ROUTER_CLI_NONE },
+  // The chat sets its model and `thought_level` effort over ACP in Google's own
+  // `agy` client, on the person's own Google sign-in; billed to the Antigravity plan.
+  antigravity: { chat: ROUTER_ROUTED, cli: ROUTER_CLI_NONE },
+};
+
+/** One provider's Router row on one surface, or null for an unknown provider. */
+export function daexRouterSupport(provider: string | null | undefined, surface: "chat" | "cli"): Support | null {
+  return providerRow(PROVIDER_DAEX_ROUTER, provider)?.[surface] ?? null;
+}
+
+/** Why Router is not offered when the launch is a provider's CLI (the same for every provider). */
+export const DAEX_ROUTER_CLI_UNSUPPORTED_REASON = ROUTER_CLI_NONE.reason;

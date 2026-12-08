@@ -750,7 +750,24 @@ describe("createAgentChatService", () => {
       expect(done?.servedModel).toBeUndefined();
     });
 
-    it("reports Claude's served model, 1h cache writes, and API-key account on done", async () => {
+    it.each([
+      // The requested model answered little and no helper ran: a fallback carried the turn.
+      { name: "a fallback", subagentFrames: [], servedModel: "claude-haiku-4-5", contextWindow: 200_000 },
+      // A Haiku helper wrote more output than the chat's own model. The turn is
+      // still the chat's: priced at its rates and kept to its context window.
+      {
+        name: "a subagent",
+        subagentFrames: [
+          {
+            type: "assistant",
+            parent_tool_use_id: "toolu_helper",
+            message: { role: "assistant", model: "claude-haiku-4-5", content: [{ type: "text", text: "helper work" }] },
+          },
+        ],
+        servedModel: undefined,
+        contextWindow: 1_000_000,
+      },
+    ])("reports Claude's served model after $name, 1h cache writes, and API-key account on done", async ({ subagentFrames, servedModel, contextWindow }) => {
       const events = await runClaudeStreamFixture({
         sdkSessionId: "sdk-served-model",
         messages: [
@@ -762,6 +779,7 @@ describe("createAgentChatService", () => {
             apiKeySource: "ANTHROPIC_API_KEY",
             slash_commands: [],
           },
+          ...subagentFrames,
           {
             type: "result",
             subtype: "success",
@@ -773,9 +791,8 @@ describe("createAgentChatService", () => {
               cache_creation: { ephemeral_5m_input_tokens: 200, ephemeral_1h_input_tokens: 300 },
             },
             modelUsage: {
-              // The requested model answered little; a fallback carried the turn.
-              "claude-sonnet-5": { inputTokens: 5, outputTokens: 20 },
-              "claude-haiku-4-5": { inputTokens: 5, outputTokens: 900 },
+              "claude-sonnet-5": { inputTokens: 5, outputTokens: 20, contextWindow: 1_000_000 },
+              "claude-haiku-4-5": { inputTokens: 5, outputTokens: 900, contextWindow: 200_000 },
             },
           },
         ],
@@ -784,7 +801,8 @@ describe("createAgentChatService", () => {
         .map((entry) => entry.event)
         .find((event): event is Extract<AgentChatEventEnvelope["event"], { type: "done" }> => event.type === "done");
       expect(done?.usage?.cacheWrite1hTokens).toBe(300);
-      expect(done?.servedModel).toBe("claude-haiku-4-5");
+      expect(done?.servedModel).toBe(servedModel);
+      expect(done?.usage?.contextWindow).toBe(contextWindow);
       expect(done?.account).toMatchObject({ provider: "claude", kind: "api_key" });
       // An API-key turn is not billed to the login, so its email and plan stay off.
       expect(done?.account?.email).toBeUndefined();

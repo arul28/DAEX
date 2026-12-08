@@ -16,6 +16,7 @@ export type AcpToolKind =
   | "other";
 
 import type { CodexAccessProgram, CodexDaybreakAvailability } from "../codexDaybreak";
+import type { DaexRouterCreateRequest, DaexRouterSessionInfo, DaexRouterTaskKind, DaexRouterTier } from "../daexRouter";
 import type { HarnessPreset } from "../harnessPresets";
 import type { CodexVoicePreferences } from "../codexVoice";
 import type { ModelManifest } from "../modelManifest";
@@ -3706,6 +3707,14 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
    * catalog offers it for the signed-in account (`shared/codexDaybreak.ts`).
    */
   codexDaybreak?: boolean;
+  /**
+   * DAEX Router: the chat was started from the "DAEX Router" picker entry (or
+   * `daex chat create --router`) and runs as the plan's coordinator. Holds the
+   * tier and the plan the lane's machine made (`shared/daexRouter.ts`).
+   */
+  router?: DaexRouterSessionInfo;
+  /** DAEX Router: a helper a Router chat started; its tier and the task kind Router picked its model for. */
+  routerHelper?: { tier: DaexRouterTier; taskKind: DaexRouterTaskKind };
   executionMode?: AgentChatExecutionMode | null;
   permissionMode?: AgentChatPermissionMode;
   interactionMode?: AgentChatInteractionMode | null;
@@ -3998,6 +4007,8 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   codexServiceTier?: string | null;
   /** Codex only: Daybreak is on for this chat (`AgentChatSession.codexDaybreak`). */
   codexDaybreak?: boolean;
+  /** DAEX Router's tier and plan for this chat (`AgentChatSession.router`). */
+  router?: DaexRouterSessionInfo;
   /** Collaboration mode accepted with the active Codex app-server turn/start. */
   codexEffectiveCollaborationMode?: AgentChatCodexCollaborationMode;
   /** True when a live Codex runtime confirms there is no accepted turn mode. */
@@ -5078,6 +5089,15 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   cursorCloudServiceTier?: CursorCloudServiceTier | null;
   /** Codex Daybreak; see `AgentChatSession.codexDaybreak`. */
   codexDaybreak?: boolean;
+  /**
+   * DAEX Router: plan this chat on the lane's machine before it starts. The
+   * plan's coordinator replaces `provider`, `model`, `modelId` and
+   * `reasoningEffort` (send placeholders), unless the caller named a model
+   * some other way. From a chat that is itself a router chat (its parent), the
+   * create makes a helper instead: one fence pick for `task` at the parent's
+   * tier. The created chat carries `AgentChatSession.router`.
+   */
+  router?: DaexRouterCreateRequest;
   /**
    * Start a Devin Cloud chat driven over the ACP relay. The chat's turns run on
    * a Devin VM; `provider` must be `devin`.

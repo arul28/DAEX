@@ -250,12 +250,17 @@ export function logModelRegistryRefresh(args: {
   models: number;
   agents: number;
   media: number;
+  usage: number;
+  bugHunt: number;
   artificialAnalysisError?: string;
   modelsDevError?: string;
   mediaError?: string;
+  t3UsageError?: string;
+  bugHuntError?: string;
   durationMs: number;
 }): void {
-  const failed = !args.stored || args.artificialAnalysisError || args.modelsDevError || args.mediaError;
+  const failed = !args.stored || args.artificialAnalysisError || args.modelsDevError || args.mediaError
+    || args.t3UsageError || args.bugHuntError;
   (failed ? console.error : console.log)(JSON.stringify({
     ts: new Date().toISOString(),
     svc: SERVICE,
@@ -266,9 +271,13 @@ export function logModelRegistryRefresh(args: {
     models: args.models,
     agents: args.agents,
     media: args.media,
+    usage: args.usage,
+    bugHunt: args.bugHunt,
     ...(args.artificialAnalysisError ? { artificialAnalysisError: args.artificialAnalysisError } : {}),
     ...(args.modelsDevError ? { modelsDevError: args.modelsDevError } : {}),
     ...(args.mediaError ? { mediaError: args.mediaError } : {}),
+    ...(args.t3UsageError ? { t3UsageError: args.t3UsageError } : {}),
+    ...(args.bugHuntError ? { bugHuntError: args.bugHuntError } : {}),
     durationMs: Math.max(0, Math.round(args.durationMs)),
   }));
 }

@@ -42,6 +42,9 @@ struct WorkChatStartRequest {
   /// The CLI's launch profile (`workCliProviderForStart`); nil for a chat.
   var cliProvider: String?
   var namingSurface: WorkAutoLaneNamingSurface
+  /// DAEX Router is on for this chat (`WorkDaexRouter.swift`): the picked
+  /// model runs it, and the lane's machine adds helpers and backup plans.
+  var routerOn = false
 }
 
 /// The machine and project every call of a start goes to, captured at Send.
@@ -274,6 +277,8 @@ struct WorkPhoneLaunchPlan {
   var projectId: String?
   var projectRootPath: String?
   var originClientId: String?
+  /// DAEX Router plans the helpers at the create (`WorkChatStartRequest.routerOn`).
+  var routerOn = false
 
   /// A chat links the picked issues after its create; a CLI carries them in its own call.
   var linksIssues: Bool { kind == .chat && !issues.isEmpty }
@@ -515,11 +520,26 @@ final class WorkPhoneLaunchRun {
           snapshot.sessionCreated = true
         }
       } else {
+        // A Router create plans the helpers first, which can take a while:
+        // the agent step says so while it runs.
+        // The machine the step already names (another one, or a woken cloud lane's).
+        let machineDetail = plan.machineName ?? (plan.wakeName == nil ? nil : remoteRepo?.machineName)
+        if plan.routerOn {
+          setAgentDetail([machineDetail, "\(workDaexRouterName) is picking helpers…"].compactMap { $0 }.joined(separator: " · "))
+        }
         let summary = try await machine.createChat(self)
         chat = summary
         store?.update(launchId: launchId) { snapshot in
           snapshot.sessionId = summary.sessionId
           snapshot.sessionCreated = true
+        }
+        if plan.routerOn {
+          // A machine that made no plan runs the chat with no helpers, and
+          // the step says so with a warning.
+          let routed = summary.routerInfo != nil
+          let note = routed ? "Router picked the helpers" : "\(workDaexRouterName) didn't run on this computer; started without helpers"
+          setAgentDetail([machineDetail, note].compactMap { $0 }.joined(separator: " · "))
+          return !routed
         }
       }
     case .issues:
@@ -734,6 +754,14 @@ final class WorkPhoneLaunchRun {
         "launch": launchId,
         "error": CrashReporting.redactedErrorDescription(error),
       ])
+    }
+  }
+
+  private func setAgentDetail(_ detail: String) {
+    store?.update(launchId: launchId) { snapshot in
+      guard let index = snapshot.stages.firstIndex(where: { $0.id == .agent }) else { return }
+      snapshot.stages[index].detail = detail
+      snapshot.updatedAt = workPhoneLaunchNow()
     }
   }
 

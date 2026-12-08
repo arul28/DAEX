@@ -28,6 +28,7 @@ import { estimateQuotaBurnRates } from "../usage/quotaBurnRate";
 import { buildUserModelCatalog, emptyUserModelCatalog, type UserModelCatalog } from "./modelCatalog";
 import { buildModelSheet, type ModelSheet } from "./modelSheet";
 import type { ModelRegistryStatus, ModelRegistryStore } from "./modelRegistryStore";
+import type { ModelRegistrySnapshot } from "../../../shared/routerRegistry";
 import {
   buildModelRoutes,
   findReferenceRoute,
@@ -39,6 +40,9 @@ import {
   classifyRouterTaskDetailed,
   pickRoute,
   accountStatesFromBurnRates,
+  withSpendSinceReading,
+  liveUsageOnLaunchAccounts,
+  type RouterLiveUsage,
   planStatesFromAccountStates,
   ROUTER_TRUST_MIN_TURNS,
   trustKey,
@@ -48,6 +52,7 @@ import {
   type RouterTaskKind,
   type RouterTaskKindSource,
 } from "./routerCore";
+import { routerTurnCosts, type RouterTurnCosts } from "./routerPlanner";
 import {
   replayThreads,
   summarizeSubagents,
@@ -70,7 +75,7 @@ const MAX_PROMPTS = 200;
 /** Argument names a subagent-spawning tool carries its brief in, by provider. */
 const BRIEF_ARGS = ["prompt", "message", "instructions", "task"] as const;
 /** The catalog harnesses the router covers today. */
-const ROUTED_PROVIDERS: AgentChatProvider[] = ["claude", "codex", "opencode", "cursor"];
+const ROUTED_PROVIDERS: AgentChatProvider[] = ["claude", "codex", "opencode", "cursor", "antigravity"];
 
 export type RouterSessionFacts = {
   provider: string;
@@ -205,6 +210,17 @@ export type RouterPreviewArgs = {
   kind?: RouterTaskKind;
 };
 
+export type RouterPlanInputs = {
+  routes: ModelRoute[];
+  plans: Map<string, PlanState>;
+  /** Real turn costs by app, model and effort over 30 days: what a step really uses of a plan. */
+  turnCosts: RouterTurnCosts;
+  /** Each plan account's own state by account id (its measured burn rate): the receipt's plan shares. */
+  accounts: Map<string, PlanState>;
+  registry: ModelRegistryStatus;
+  snapshot: Pick<ModelRegistrySnapshot, "generatedAt" | "sources"> | null;
+};
+
 export type RouterRoutesArgs = { provider?: string; limit?: number };
 export type ModelCatalogArgs = { provider?: string };
 
@@ -220,6 +236,12 @@ export type ModelRouterService = {
   shadowSummary(args?: { days?: number }): Promise<RouterShadowSummary>;
   efficiency(args?: { days?: number }): Promise<RouterEfficiencyReport>;
   refreshRegistry(options?: { force?: boolean }): Promise<ModelRegistryStatus>;
+  /**
+   * What DAEX Router plans from (`routerPlanner.ts`): every rated route this
+   * machine can run, the live plan states, and the registry it rated them on.
+   * The same TTL caches as the shadow decisions.
+   */
+  planInputs(): Promise<RouterPlanInputs>;
   /** Stops the stale-subagent timer. */
   dispose(): void;
 };
@@ -254,6 +276,12 @@ export function createModelRouterService(args: {
   getAvailableModels: (provider: AgentChatProvider) => Promise<AgentChatModelInfo[]>;
   readTurns: (sinceMs: number) => Promise<AdeTurnUsageRecord[]>;
   readQuotaSamples: (sinceMs: number) => Promise<AdeQuotaSample[]>;
+  /**
+   * The usage service's current logins and readings, when it has polled. The
+   * ledger alone keeps a removed login for 30 days and cannot tell its stale
+   * reading from a quiet one.
+   */
+  readLiveUsage?: () => RouterLiveUsage | null;
   logger?: Pick<Logger, "warn" | "info"> | null;
   nowMs?: () => number;
   enabled?: boolean;
@@ -262,7 +290,7 @@ export function createModelRouterService(args: {
   const enabled = args.enabled ?? process.env.ADE_MODEL_ROUTER_SHADOW !== "0";
   let catalog: { atMs: number; generatedAt: string | null; models: CatalogModel[]; routes: ModelRoute[] } | null = null;
   let catalogLoad: Promise<void> | null = null;
-  let plans: { atMs: number; states: Map<string, PlanState>; accounts: Map<string, PlanState>; trusted: Set<string> } | null = null;
+  let plans: { atMs: number; states: Map<string, PlanState>; accounts: Map<string, PlanState>; trusted: Set<string>; turnCosts: RouterTurnCosts } | null = null;
   /** Subagents that started and have not been logged yet, by `sessionId:taskId`. */
   const pending = new Map<string, PendingSubagent>();
   /** Subagent-tool briefs by `sessionId:toolUseId`; a subagent's start names its tool use. */
@@ -323,13 +351,21 @@ export function createModelRouterService(args: {
     return catalog?.routes ?? [];
   };
 
-  const loadPlans = async (): Promise<{ states: Map<string, PlanState>; accounts: Map<string, PlanState>; trusted: Set<string> }> => {
+  const loadPlans = async (): Promise<{ states: Map<string, PlanState>; accounts: Map<string, PlanState>; trusted: Set<string>; turnCosts: RouterTurnCosts }> => {
     if (plans && now() - plans.atMs < PLANS_TTL_MS) return plans;
     const nowMs = now();
     const sinceMs = nowMs - 30 * 86_400_000;
     const [turns, samples] = await Promise.all([args.readTurns(sinceMs), args.readQuotaSamples(sinceMs)]);
     const rates = estimateQuotaBurnRates({ samples, turns, nowMs, lookbackMs: 30 * 86_400_000 });
-    const accounts = accountStatesFromBurnRates(rates, nowMs);
+    let live: RouterLiveUsage | null = null;
+    try {
+      const readings = args.readLiveUsage?.() ?? null;
+      // Spend lands on each login first; then only the login a new chat runs on counts.
+      live = readings && liveUsageOnLaunchAccounts(withSpendSinceReading(readings, turns, rates));
+    } catch {
+      // No live reading: the ledger's rows stand alone.
+    }
+    const accounts = accountStatesFromBurnRates(rates, nowMs, live);
     const states = planStatesFromAccountStates(accounts);
     const counts = new Map<string, number>();
     for (const turn of turns) {
@@ -340,7 +376,7 @@ export function createModelRouterService(args: {
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
     const trusted = new Set([...counts].filter(([, count]) => count >= ROUTER_TRUST_MIN_TURNS).map(([key]) => key));
-    plans = { atMs: nowMs, states, accounts, trusted };
+    plans = { atMs: nowMs, states, accounts, trusted, turnCosts: routerTurnCosts(turns) };
     return plans;
   };
 
@@ -780,6 +816,19 @@ export function createModelRouterService(args: {
 
     refreshRegistry(options) {
       return args.registry.refresh(options);
+    },
+
+    async planInputs() {
+      const [routes, planInfo] = await Promise.all([loadCatalog(), loadPlans()]);
+      const snapshot = args.registry.getSnapshot();
+      return {
+        routes,
+        plans: planInfo.states,
+        turnCosts: planInfo.turnCosts,
+        accounts: planInfo.accounts,
+        registry: args.registry.status(),
+        snapshot: snapshot ? { generatedAt: snapshot.generatedAt, sources: snapshot.sources } : null,
+      };
     },
 
     dispose() {

@@ -206,6 +206,69 @@ export type ModelRegistryAgentRow = {
   tokensPerTask: number | null;
 };
 
+/**
+ * Real use of one model in one app, from T3 Code's public release-build
+ * telemetry (slopalytics.com `/data/t3-usage.json`), summed over the file's
+ * last 30 days. T3 Code runs the same apps DAEX does, so this is how people
+ * actually choose, and how often each choice goes wrong.
+ */
+export type ModelRegistryUsageRow = {
+  /** The app, as a DAEX provider id: `claude`, `codex`, `opencode`, `cursor`, `antigravity`, `grok`, `pi`, `copilot`, `devin`. */
+  harness: string;
+  /** T3's display name for the model (`Opus 5.5`, `GPT-6.2 Sol`). */
+  model: string;
+  /** The release it maps to (`claude-opus-5-5`); null when no release matches. */
+  releaseSlug: string | null;
+  /**
+   * Finished turns (completed, failed or interrupted) over the window, in
+   * T3's unit: each day is scaled to 100,000 turns across all apps. Compare
+   * rows with it, never read it as a raw count.
+   */
+  turns: number;
+  /** This row's share of all turns in its app, 0 to 1. */
+  shareOfHarness: number;
+  /** This row's share of all turns in every app, 0 to 1. */
+  shareOfAll: number;
+  /** Share of turns the person interrupted, 0 to 1. */
+  interruptRate: number | null;
+  /** Share of turns that failed, 0 to 1. */
+  failRate: number | null;
+  /** Subagents started per subagent-reporting turn (slopalytics' own measure); null when unreported. */
+  subagentShare: number | null;
+  /** Median seconds per turn; null when untimed. */
+  secondsPerTurn: number | null;
+  /** The days the window covers, inclusive. */
+  from: string;
+  to: string;
+};
+
+/**
+ * One Bug Hunt Bench arm (github.com/phuryn/bug-hunt-bench, MIT): a model at
+ * one effort in one app, fixing 105 planted bugs in two real repositories.
+ * Medians over the arm's live runs.
+ */
+export type ModelRegistryBugHuntRow = {
+  /** The app, as a DAEX provider id; null for a path DAEX does not run (`Claude Code / OpenRouter`). */
+  harness: string | null;
+  /** The bench's own harness name (`Codex CLI`, `Antigravity CLI`). */
+  harnessName: string;
+  /** The bench's display name (`GPT-6.2 Astra`). */
+  model: string;
+  /** The release it maps to; null when none matches. */
+  releaseSlug: string | null;
+  /** The bench's effort (`high`, `max`, `default`). */
+  effort: string | null;
+  runs: number;
+  /** Median strict fixes out of 105. */
+  fixed: number;
+  /** Median wall-clock minutes for both repositories. */
+  wallMinutes: number | null;
+  /** Median cost in USD, list prices (`cost_kind` list or bill). */
+  costUsd: number | null;
+  /** Newest run date of the arm. */
+  latestRunDate: string | null;
+};
+
 export type ModelRegistrySourceStatus = {
   /** When the Worker last read this source successfully. */
   fetchedAt: string | null;
@@ -223,11 +286,19 @@ export type ModelRegistrySnapshot = {
     modelsDev: ModelRegistrySourceStatus;
     /** The speech leaderboards; absent before 2026-10-20. */
     media?: ModelRegistrySourceStatus;
+    /** T3 Code usage (slopalytics); absent before ADE-159. */
+    t3Usage?: ModelRegistrySourceStatus;
+    /** Bug Hunt Bench runs; absent before ADE-159. */
+    bugHunt?: ModelRegistrySourceStatus;
   };
   models: ModelRegistryModel[];
   agents: ModelRegistryAgentRow[];
   /** Speech leaderboard rows; absent before 2026-10-20. */
   media?: ModelRegistryMediaRow[];
+  /** Real use per app and model (T3 Code); absent before ADE-159. */
+  usage?: ModelRegistryUsageRow[];
+  /** Bug Hunt Bench arms; absent before ADE-159. */
+  bugHunt?: ModelRegistryBugHuntRow[];
   /**
    * Per-token prices by channel, then by the channel's own model id. Channels:
    * `anthropic`, `openai`, `opencode` (OpenCode Zen), `opencode-go`,

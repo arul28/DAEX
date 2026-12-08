@@ -6,6 +6,8 @@ import { compactSponsoredTailEvents } from "./sponsored/sponsoredTurn";
 import { SponsoredDockOutlet, SponsoredOutletsContext, useNewSponsoredOutlets } from "./sponsored/sponsoredOutlets";
 import { noteFreeModelChatSend, useFreeModelViewer } from "./sponsored/useSponsoredViewer";
 import { ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE, chatReportsToParent, isAdeFreeModelId } from "../../../shared/adeFreeModels";
+import { isDaexRouterProvider, isRouterExcludedFreeModelId, isRouterVendorGatewayModel, type DaexRouterSessionInfo } from "../../../shared/daexRouter";
+import { DaexRouterChip } from "./DaexRouterChip";
 import { cloudChatFreeDefaultModelId, isFreeModelId } from "../../../shared/freeModels";
 import { msToNextBeat } from "../../lib/workBeat";
 import { sentenceCase } from "../../lib/format";
@@ -3326,6 +3328,26 @@ function pickFallbackChatModelId(selectableModelIds: readonly string[]): string 
   return selectableModelIds[0]!;
 }
 
+/** This computer's last Router switch choice for a new chat (a launch preference, like the last model). */
+const DAEX_ROUTER_TOGGLE_KEY = "daex.router.on";
+
+function readDaexRouterToggle(): boolean {
+  try {
+    return window.localStorage.getItem(DAEX_ROUTER_TOGGLE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeDaexRouterToggle(on: boolean): void {
+  try {
+    if (on) window.localStorage.setItem(DAEX_ROUTER_TOGGLE_KEY, "1");
+    else window.localStorage.removeItem(DAEX_ROUTER_TOGGLE_KEY);
+  } catch {
+    // A blocked store only loses the remembered choice.
+  }
+}
+
 /**
  * The Custom pick that went with the last-used model. A draft restores the
  * model id on remount; without its preset/route id the model's own family
@@ -5492,6 +5514,15 @@ export function AgentChatPane({
      one (Claude and Codex only). Null = the machine's default, which is also
      where Smart balance picks. */
   const [draftAccountId, setDraftAccountId] = useState<string | null>(null);
+  /* DAEX Router on a new chat: the person's model runs the chat, and Router
+     picks the helper models and the backup plans. Remembered on this computer. */
+  const [daexRouterOn, setDaexRouterOnState] = useState<boolean>(readDaexRouterToggle);
+  const setDaexRouterOn = useCallback((next: boolean) => {
+    setDaexRouterOnState(next);
+    writeDaexRouterToggle(next);
+  }, []);
+  /** Whether a launch from this draft runs with Router (set each render, read at the create). */
+  const daexRouterLaunchRef = useRef(false);
   /* A running chat's model pick, held until Send applies it. It names the
      preset the pick came from, or none for a plain model. The trigger reads it
      so a pick shows at once instead of the chat's old preset, and Send reads
@@ -15032,8 +15063,9 @@ export function AgentChatPane({
     // A Custom pick names its harness; the model id's own family must not
     // re-route the chat to another provider (GPT served by OpenCode Go, run in
     // Claude Code, is a Claude Code chat).
+    const launchBrain = draftLaunchBrainRef.current;
     const launchTarget = resolveHarnessLaunchTarget(
-      draftLaunchBrainRef.current.presetId,
+      launchBrain.presetId,
       harnessPresets,
       modelCatalogScopeKey,
     );
@@ -15041,6 +15073,17 @@ export function AgentChatPane({
     const model = launchTarget
       ? launchTarget.launchModelId
       : provider === "opencode" ? launchModelId : runtimeFacingModelId(desc, launchModelId);
+    // DAEX Router (the model picker's Router switch): the person's model runs the
+    // chat as picked, and the lane's machine adds the helper models and the
+    // backup plans (`router.mainModelId`). Not with a saved preset or key,
+    // which name their own route, and only on an app Router can run.
+    const routerOn = daexRouterLaunchRef.current
+      && !parallelChatMode
+      && !launchBrain.presetId
+      && !launchBrain.credentialId
+      && isDaexRouterProvider(provider)
+      && !isRouterExcludedFreeModelId(launchModelId)
+      && !isRouterVendorGatewayModel(provider, launchModelId);
     const sessionProfile = resolveChatSessionProfile();
     const nativeControlPayload = {
       ...summarizeNativeControls(provider, launchControls),
@@ -15058,10 +15101,10 @@ export function AgentChatPane({
       // The saved preset (or the stored key) the picker named. Sent as an id:
       // the runtime that owns the lane is the one that can read this
       // machine's preset list and key store, so nothing resolved travels.
-      ...draftLaunchBrainRef.current,
+      ...launchBrain,
       // The account the composer's ⋯ menu named. A saved preset or stored key
       // carries its own sign-in, so those win.
-      ...(draftAccountId && !draftLaunchBrainRef.current.presetId && !draftLaunchBrainRef.current.credentialId
+      ...(draftAccountId && !launchBrain.presetId && !launchBrain.credentialId
         && !parallelChatMode
         ? { instanceId: draftAccountId }
         : {}),
@@ -15069,6 +15112,9 @@ export function AgentChatPane({
       // A draft ADE configured (the tour's first chat) leaves the machine's
       // remembered model alone; a model the person picks clears this.
       ...(draftKeepsMachineDefaultsRef.current ? { rememberLaunchDefaults: false } : {}),
+      ...(routerOn
+        ? { router: { tier: "medium" as const, task: launchState?.text?.trim() || null, mainModelId: launchModelId } }
+        : {}),
     };
     return {
       createArgs,
@@ -15114,6 +15160,11 @@ export function AgentChatPane({
   }, [buildChatCreateArgs, constrainedModelSelectionError]);
 
   /**
+   * Router plans from the creates this pane made (`AgentChatSession.router`),
+   * so the chip shows at once, before a list read carries it on the summary.
+   */
+  const [createdRouterInfo, setCreatedRouterInfo] = useState<Record<string, DaexRouterSessionInfo>>({});
+  /**
    * The window's half of a create the brain answered: the list cache, the
    * remembered launch settings, and the ids the chat's live events need.
    */
@@ -15130,6 +15181,17 @@ export function AgentChatPane({
       throw new Error(`The chat was not created: this ${BRAND.NAME} runtime returned a session with no id.`);
     }
     invalidateAgentChatSessionListCache({ laneId: targetLaneId });
+    const routerInfo = created.router;
+    if (routerInfo) setCreatedRouterInfo((current) => ({ ...current, [created.id]: routerInfo }));
+    else if (built.createArgs.router) {
+      // An older brain ignores `router` and starts a plain chat on the picked model.
+      showToast({
+        id: `daex-router-not-here:${created.id}`,
+        tone: "warning",
+        title: `${BRAND.NAME} Router isn't on this computer yet`,
+        message: `The chat started on ${created.model || created.modelId || "its default model"}. Update ${BRAND.NAME} on that computer to use Router.`,
+      });
+    }
     // ADE's pick stays its own until a person picks a model. Read from the
     // create args: a pick made while the create ran is not this chat's.
     if (built.createArgs.rememberLaunchDefaults !== false) {
@@ -22507,11 +22569,24 @@ export function AgentChatPane({
   });
   const renderedFallbackChain = renderedSession?.fallbackChain ?? null;
   const renderedFallbackChainState = renderedSession?.fallbackChainState ?? null;
+  // The Router plan of the open chat: its summary's, else the create's.
+  const renderedRouterInfo: DaexRouterSessionInfo | null = renderedSessionId && selectedSession?.sessionId === renderedSessionId
+    ? selectedSession.router ?? createdRouterInfo[renderedSessionId] ?? null
+    : renderedSessionId ? createdRouterInfo[renderedSessionId] ?? null : null;
   const fallbackChainMark = useMemo(() => (
     fallbackChainAvailable && renderedFallbackChain?.steps.length ? (
       <FallbackChainMark chain={renderedFallbackChain} state={renderedFallbackChainState} onOpen={openFallbackEditor} />
     ) : null
   ), [fallbackChainAvailable, openFallbackEditor, renderedFallbackChain, renderedFallbackChainState]);
+  // Beside the composer's model: the Router chip (a Router chat), then the chain mark.
+  const composerModelAccessory = useMemo(() => (
+    renderedRouterInfo && renderedSessionId ? (
+      <>
+        <DaexRouterChip sessionId={renderedSessionId} info={renderedRouterInfo} />
+        {fallbackChainMark}
+      </>
+    ) : fallbackChainMark
+  ), [fallbackChainMark, renderedRouterInfo, renderedSessionId]);
   /** The chat and chain (`sessionId` + the chain's `updatedAt`) whose person already said Continue to losing that chain on a model change. */
   const fallbackChainPickConfirmedRef = useRef<string | null>(null);
   /** The latest pick handlers, so a pick re-run after that answer reads this render's state. */
@@ -24309,6 +24384,34 @@ export function AgentChatPane({
     && !parallelChatMode
     && !cursorCloudSessionActive
     && !isPersistentIdentitySurface;
+  // DAEX Router (`shared/daexRouter.ts`): a fresh lane chat draft only. The
+  // create carries `router` and the lane's machine plans it, so not for a
+  // chat that already runs, a subagent, a parallel set, the CTO, a personal
+  // chat (no lane), Cursor Cloud, a draft bound for a new ADE Cloud computer,
+  // or a picker narrowed to a cloud catalog. A CLI draft still shows the
+  // switch, which says CLIs cannot be routed.
+  const offersDaexRouter = !selectedSessionId
+    && !subagentView
+    && !parallelChatMode
+    && !isPersistentIdentitySurface
+    && !chatScope
+    && !cursorCloudSessionActive
+    && !adeCloudMode
+    && !composerConstrainModelSelection;
+  // Why the Router switch can't run for this draft, or null when it can.
+  const daexRouterUnavailable = !offersDaexRouter
+    ? null
+    : workDraftKind === "cli"
+      ? "A CLI session picks its own models, so Router can't route it. Start a chat to use Router."
+      : draftHarnessPresetId || draftCredentialId
+        ? "Router can't run with a saved preset or a stored key: they name their own route."
+        : !isDaexRouterProvider(sessionProvider)
+          ? "Router runs with Claude, Codex, Cursor, OpenCode and Antigravity chats."
+          : isRouterExcludedFreeModelId(modelId) || isRouterVendorGatewayModel(sessionProvider, modelId)
+            ? "Router doesn't run free models, or a maker's model through OpenCode's own sign-in. Pick another model to use Router."
+            : null;
+  daexRouterLaunchRef.current = offersDaexRouter && daexRouterOn && daexRouterUnavailable == null;
+  // The switch lives in the model picker; the trigger wears a small mark while it is on.
   // A new chat on ADE Cloud runs OpenCode on its new computer, not on the
   // tab's machine: the picker never says OpenCode is needed there.
   const composerOpenCodeAssumed = adeCloudMode && !selectedSessionId;
@@ -24619,7 +24722,10 @@ export function AgentChatPane({
             onJumpToThreadComment={requestThreadCommentFocus}
             surfaceMode={surfaceMode}
             fixedModelLabel={selectedSession?.devinCloud ? devinCloudVersionLabel(selectedSession.devinCloud.version) : null}
-            modelAccessory={composerSessionId && composerSessionId === renderedSessionId ? fallbackChainMark : null}
+            modelAccessory={composerSessionId && composerSessionId === renderedSessionId ? composerModelAccessory : null}
+            daexRouterOn={daexRouterOn}
+            daexRouterUnavailable={daexRouterUnavailable}
+            {...(offersDaexRouter ? { onDaexRouterChange: setDaexRouterOn } : {})}
             // The CTO identity surface is steer-only: the composer reads this
             // to drop "queue" from the active-turn send options.
             surfaceProfile={surfaceProfile}

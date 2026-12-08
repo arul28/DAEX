@@ -16,6 +16,7 @@ import { isRoutePresetId } from "../../desktop/src/shared/harnessRoutes";
 import type { HarnessPreset } from "../../desktop/src/shared/harnessPresets";
 import { JsonRpcError, JsonRpcErrorCode } from "./jsonrpc";
 import { BRAND } from "../../desktop/src/shared/brand";
+import { normalizeDaexRouterCreateRequest } from "../../desktop/src/shared/daexRouter";
 
 type Fields = Record<string, unknown>;
 /** A model name and the provider the request runs it on, when it says. */
@@ -295,6 +296,9 @@ export function assertLaunchModels(domain: string, action: string, input: unknow
   if (added) refuseMissingModel(null, added.message);
   const launch = rule.launch?.(fields);
   if (!launch) return;
+  // DAEX Router picks the model on the lane's machine (`router` on a chat
+  // create): the one launch that names a budget instead of a model.
+  if (!launch.models.some(named) && normalizeDaexRouterCreateRequest(fields.router)) return;
   if (launchModelMissing(launch.provider, ...launch.models)) refuseMissingModel(launch.provider, launch.message);
   const presetId = typeof launch.presetId === "string" ? launch.presetId.trim() : "";
   const runs = launch.runs ?? launch.models.find(named);

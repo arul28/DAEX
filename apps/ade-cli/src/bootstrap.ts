@@ -350,6 +350,8 @@ import {
 } from "../../desktop/src/shared/types/builtInBrowser";
 import { WORK_TOOLS_STATE_CHANGED_EVENT } from "../../desktop/src/shared/types/workTools";
 import { isTerminalSessionDone, sessionRestedAt } from "../../desktop/src/shared/types/sessions";
+import { PROVIDER_INSTANCE_PROVIDERS } from "../../desktop/src/shared/types/providerInstances";
+import { getMachineProviderInstanceStore } from "./services/providerInstances/providerInstanceStore";
 import { getSessionWithChatProjection } from "../../desktop/src/main/services/sessions/chatSessionProjection";
 import {
   brainLogPath,
@@ -3497,6 +3499,34 @@ export async function createAdeRuntime(args: {
         getAvailableModels,
         readTurns: (sinceMs) => turnUsageLedger.store.readTurns({ sinceMs }),
         readQuotaSamples: (sinceMs) => turnUsageLedger.store.readQuotaSamples({ sinceMs }),
+        readLiveUsage: () => {
+          const snapshot = usageTrackingServiceRef?.getUsageSnapshot();
+          if (!snapshot?.windows?.length) return null;
+          // A new chat runs on the default login unless smart balance picks
+          // the one with room (`RouterLiveUsage.launchAccounts`).
+          const launchAccounts: Record<string, string> = {};
+          try {
+            const store = getMachineProviderInstanceStore();
+            for (const provider of PROVIDER_INSTANCE_PROVIDERS) {
+              if (store.getProviderSettings(provider).smartBalance) continue;
+              launchAccounts[provider] = `${provider}:${store.resolve(provider, undefined).instance.id}`;
+            }
+          } catch (error) {
+            logger.warn("router.launch_account_read_failed", { error: error instanceof Error ? error.message : String(error) });
+          }
+          return {
+            accounts: (snapshot.accounts ?? []).map((account) => ({ id: account.id, provider: account.provider, plan: account.plan ?? null })),
+            windows: snapshot.windows.map((window) => ({
+              provider: window.provider,
+              accountId: window.accountId ?? null,
+              windowType: window.windowType,
+              percentUsed: window.percentUsed,
+              resetsAt: window.resetsAt,
+              readAt: window.readAt,
+            })),
+            launchAccounts,
+          };
+        },
         logger,
       }),
     });

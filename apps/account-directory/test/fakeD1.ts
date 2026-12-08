@@ -130,6 +130,11 @@ export class FakeD1Database {
   modelRegistrySnapshots: StoredModelRegistrySnapshot[] = [];
   /** The single `model_registry_refresh_claim` row, or null before the first claim. */
   modelRegistryClaim: { claimed_at: number; expires_at: number; failures: number } | null = null;
+  /**
+   * `t3_usage_daily`, keyed `${day}|${harness}|${model}` (the primary key), the
+   * row as the array the upsert's JSON parameter carries, then `updated_at`.
+   */
+  t3UsageDaily = new Map<string, unknown[]>();
   /** `usage_research_daily`, keyed `${install_id}|${day}` — the table's primary key. */
   usageResearchRows = new Map<string, StoredUsageResearchRow>();
   /** `usage_research_days`: the fleet write budget, one row per UTC day of receipt. */
@@ -439,6 +444,23 @@ export class FakeD1Database {
       const before = this.modelRegistrySnapshots.length;
       this.modelRegistrySnapshots = this.modelRegistrySnapshots.slice(Math.max(0, before - keep));
       return before - this.modelRegistrySnapshots.length;
+    }
+    if (normalized.includes("insert into t3_usage_daily")) {
+      // The upsert reads its rows from one JSON parameter (`json_each(?)`).
+      if (!/on\s+conflict\s*\(day,\s*harness,\s*model\)\s*do\s+update/.test(normalized)) return 0;
+      const [updatedAt, rows] = values;
+      const parsed = JSON.parse(String(rows)) as unknown[][];
+      for (const row of parsed) this.t3UsageDaily.set(`${row[0]}|${row[1]}|${row[2]}`, [...row, Number(updatedAt)]);
+      return parsed.length;
+    }
+    if (normalized.includes("delete from t3_usage_daily")) {
+      let changes = 0;
+      for (const key of [...this.t3UsageDaily.keys()]) {
+        if (key.split("|")[0]! >= String(values[0])) continue;
+        this.t3UsageDaily.delete(key);
+        changes += 1;
+      }
+      return changes;
     }
     if (normalized.includes("insert into model_registry_refresh_claim")) {
       const [claimedAt, expiresAt, nowMs] = values;

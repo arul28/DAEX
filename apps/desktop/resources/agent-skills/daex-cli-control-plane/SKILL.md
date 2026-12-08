@@ -146,6 +146,17 @@ and wakes you if you are idle. Two opt-outs, used only when the user asks:
   to you when it finishes.
 - `--no-parent`: a separate top-level chat that does not report back.
 
+In a DAEX Router chat (your instructions say DAEX Router runs it and give a
+helper table), start helpers with `daex chat create --router --prompt "<brief>"`:
+DAEX picks the helper's app, model and effort from the person's signed-in
+apps. Give a helper the long work that needs little
+thinking (repo setup, installs, long test runs, logs, wide searches, the same
+edit in many files) and keep the hard parts. In a Router chat this wins over
+a general "do it yourself" rule: a cheap helper saves more usage. `daex router pick --prompt "<brief>" --text` shows the
+pick first, and `daex router receipt --text` what the chat and its helpers
+cost so far. When the person or a skill names a model, pass `--provider` and
+`--model` instead: a named model always wins.
+
 A DAEX Free Model (`opencode/ade-free/<alias>`) runs only in a chat of its own:
 a chat you start under yourself on one is refused at creation (with or
 without `--no-report`), and so is your message to such a chat linked to you.

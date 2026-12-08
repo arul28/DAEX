@@ -312,7 +312,7 @@ import { pendingInputHeaderLabel, providerDisplayLabel } from "../../../shared/p
 import { useAppStore, useRootAppStore, rootAppStoreApi } from "../../state/appStore";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { harnessBodyLabel, harnessEffortTiers, type HarnessPresetBody } from "../../../shared/harnessPresets";
-import type { ModelPickerSelection } from "../shared/ModelPicker/ModelPickerContent";
+import type { ModelPickerRouterControl, ModelPickerSelection } from "../shared/ModelPicker/ModelPickerContent";
 import { useVoiceModelInstalled } from "../../hooks/useVoiceModelInstalled";
 import {
   ComposerDrafts,
@@ -2767,6 +2767,9 @@ function AgentChatComposerImpl({
   onHandoffToDevinCloud,
   fixedModelLabel = null,
   modelAccessory = null,
+  daexRouterOn = false,
+  daexRouterUnavailable = null,
+  onDaexRouterChange,
   showAppControlToggle = false,
   appControlOpen = false,
   onToggleAppControl,
@@ -3215,6 +3218,13 @@ function AgentChatComposerImpl({
    * fallback chain). The pane hands a stable element.
    */
   modelAccessory?: React.ReactNode;
+  /**
+   * DAEX Router for a new chat: a switch inside the model picker
+   * (`ModelPickerRouterControl`). Offered only when `onDaexRouterChange` is set.
+   */
+  daexRouterOn?: boolean;
+  daexRouterUnavailable?: string | null;
+  onDaexRouterChange?: (next: boolean) => void;
   showAppControlToggle?: boolean;
   appControlOpen?: boolean;
   onToggleAppControl?: () => void;
@@ -3223,6 +3233,9 @@ function AgentChatComposerImpl({
   const agentChatApi = useAgentChatApi();
   const agentChatApiRef = useRef(agentChatApi);
   agentChatApiRef.current = agentChatApi;
+  const modelPickerRouter = useMemo<ModelPickerRouterControl | null>(() => (
+    onDaexRouterChange ? { on: daexRouterOn, unavailable: daexRouterUnavailable, onChange: onDaexRouterChange } : null
+  ), [daexRouterOn, daexRouterUnavailable, onDaexRouterChange]);
   // A chat with no project runs in ask mode or with full permission; planning
   // modes are a project-work affordance and are not offered there.
   const chatPaneScope = useChatPaneScope();
@@ -9269,6 +9282,7 @@ function AgentChatComposerImpl({
             catalogScopeKey={modelCatalogScopeKey}
             allowCliOnlyModels={allowCliOnlyModels}
             offersAdeFreeModels={offersAdeFreeModels}
+            router={modelPickerRouter}
             adeFreeModelsBlockedInChat={adeFreeModelsBlockedInChat}
             openCodeAssumed={openCodeAssumed}
             listsHarnessPresets={listsHarnessPresets}
@@ -9337,7 +9351,7 @@ function AgentChatComposerImpl({
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHint.chip, modelId, modelPickerOpenRequestKey, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, openCodeAssumed, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, ultrathinkControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, modelAccessory, modelPickerRouter, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHint.chip, modelId, modelPickerOpenRequestKey, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, openCodeAssumed, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, ultrathinkControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial

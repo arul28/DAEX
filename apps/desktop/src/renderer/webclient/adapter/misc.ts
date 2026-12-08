@@ -1,4 +1,5 @@
 import { markExpected } from "../../../shared/expectedError";
+import { normalizeDaexRouterSettings } from "../../../shared/daexRouter";
 import { WEB_PASSWORDS_SENTENCE } from "../../../shared/adeCloud/accountCalls";
 import type { CtoAccountCopyStatus, CtoAdoptAccountCopyArgs, CtoAdoptAccountCopyResult } from "../../../shared/ctoAccountCopy";
 import {
@@ -105,6 +106,7 @@ export type MiscNamespaces = {
   androidEmulator: AdeNamespace<"androidEmulator">;
   builtInBrowser: AdeNamespace<"builtInBrowser">;
   usage: Partial<Window["ade"]["usage"]>;
+  router: NonNullable<Window["ade"]["router"]>;
   providerInstances: AdeNamespace<"providerInstances">;
   automations: AdeNamespace<"automations">;
 };
@@ -1172,6 +1174,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
       // caller that needs it feature-detects instead of getting a fake.
     } as unknown as AdeNamespace<"builtInBrowser">,
     usage: createUsageStubs(call, infra),
+    router: createRouterNamespace(call),
     providerInstances: createProviderAccountsNamespace(call),
     automations: createAutomationStubs(call, infra) as AdeNamespace<"automations">,
   };
@@ -1640,6 +1643,30 @@ function createNativeUnavailableNamespace(): Record<string, unknown> {
 // provider ledger), and when a tab that has sat hidden comes back.
 const USAGE_REFRESHING_RETRY_MS = [5_000, 15_000, 45_000, 120_000] as const;
 const USAGE_STALE_ON_RETURN_MS = 10 * 60_000;
+
+/**
+ * DAEX Router through the connected machine (`chat.planRouter` …). A pin for
+ * another machine is refused by `PRELOAD_PASS_PINNED_MEMBERS`; the settings
+ * are the account's row, which that machine's account store holds.
+ */
+function createRouterNamespace(call: MiscCall): NonNullable<Window["ade"]["router"]> {
+  return {
+    plan: (args) => call("chat.planRouter", args, null, false),
+    pickHelper: (args) => call("chat.pickRouterHelper", args, null, false),
+    getReceipt: (args) => call("chat.getRouterReceipt", args, null),
+    getSettings: async () => normalizeDaexRouterSettings(await call<unknown>("chat.getRouterSettings", {}, () => {
+      throw new Error("This computer cannot read Router settings yet.");
+    })),
+    setSettings: async (settings) => {
+      try {
+        await call<unknown>("chat.setRouterSettings", { settings }, null, false);
+        return { ok: true };
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+    },
+  };
+}
 
 function createUsageStubs(call: MiscCall, infra: AdapterInfra): Partial<Window["ade"]["usage"]> {
   const listeners = new Set<(snapshot: UsageSnapshot) => void>();

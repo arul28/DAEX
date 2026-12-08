@@ -524,13 +524,22 @@ func workPreviewChatSessionView(
   ctoLive: CtoLiveModel? = nil,
   modelUpgradeCandidates: [String]? = nil,
   chatGoal: ChatGoal? = nil,
-  codexGoal: AgentChatCodexGoal? = nil
+  codexGoal: AgentChatCodexGoal? = nil,
+  router: AgentChatRouterInfo? = nil
 ) -> WorkChatSessionView {
   var summary = WorkPreviewData.chatSummary
   if let provider {
     summary.provider = provider
     summary.model = provider
     summary.modelId = nil
+  }
+  if let router, let coordinator = router.plan?.coordinator {
+    // A chat DAEX Router started: it runs on the planned model.
+    summary.router = router
+    summary.provider = coordinator.provider
+    summary.model = coordinator.modelId
+    summary.modelId = coordinator.modelId
+    summary.reasoningEffort = coordinator.reasoningEffort
   }
   summary.chatGoal = chatGoal
   summary.codexGoal = codexGoal
@@ -1705,6 +1714,17 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// with no pairing.
   case newChatDeepSeek = "new-chat-deepseek"
   case newChatDevin = "new-chat-devin"
+  /// New Chat on a machine that can plan DAEX Router (`chat.planRouter`),
+  /// with Router off, on (the pill's small DAEX mark), and in CLI mode. The
+  /// model pill opens the picker, whose foot holds the Router switch.
+  /// Nothing is sent.
+  case newChatRouter = "new-chat-router"
+  case newChatRouterOn = "new-chat-router-on"
+  case newChatRouterCli = "new-chat-router-cli"
+  /// A chat DAEX Router started, with the "Router" chip beside its model,
+  /// and the plan sheet that chip opens (`router-plan`).
+  case chatRouter = "chat-router"
+  case routerPlan = "router-plan"
   /// The New Chat page remembered on Fable 5.1 on a machine that lists 5.2:
   /// it opens on 5.2 with the "newer version" notice (ADE-300).
   case newChatModelUpgrade = "new-chat-model-upgrade"
@@ -1751,6 +1771,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// The Hub's glass composer over a scrolling list; `-adePreviewFocusComposer`
   /// opens it. See `HubComposerPreviewHost` in `WorkNewChatScreen.swift`.
   case hubComposer = "hub-composer"
+  /// The Hub composer on a machine whose brain plans DAEX Router chats.
+  case hubComposerRouter = "hub-composer-router"
   /// The real new personal chat page (its machine pill and model button in
   /// the shared prompt box), with no machine behind it.
   case personalNewChat = "personal-new-chat"
@@ -2194,6 +2216,18 @@ struct ADEPreviewScreenHost: View {
       WorkNewChatPreviewHost(usesGatewayModelFixture: true)
     case .newChatDevin:
       WorkNewChatPreviewHost(devinFixture: true)
+    case .newChatRouter:
+      WorkNewChatPreviewHost(routerFixture: .off)
+    case .newChatRouterOn:
+      WorkNewChatPreviewHost(routerFixture: .on)
+    case .newChatRouterCli:
+      WorkNewChatPreviewHost(routerFixture: .cli)
+    case .chatRouter:
+      NavigationStack {
+        workPreviewChatSessionView(router: workDaexRouterSampleInfo)
+      }
+    case .routerPlan:
+      WorkDaexRouterPlanSheet(sessionId: "preview", info: workDaexRouterSampleInfo, readsReceipt: false)
     case .newChatModelUpgrade:
       WorkNewChatPreviewHost(modelUpgradeFixture: true)
     case .newChatCloud:
@@ -2232,6 +2266,8 @@ struct ADEPreviewScreenHost: View {
       WorkFreeModelsSignInPreviewHost()
     case .hubComposer:
       HubComposerPreviewHost()
+    case .hubComposerRouter:
+      HubComposerPreviewHost(routerFixture: true)
     case .personalNewChat:
       NavigationStack { PersonalChatNewScreen() }
     case .draftSchedule:
@@ -4422,8 +4458,28 @@ struct WorkNewChatPreviewHost: View {
   /// layout fixes are about, provable with no pairing.
   let usesGatewayModelFixture: Bool
 
-  init(usesGatewayModelFixture: Bool = false, freeModelsFixture: Bool = false, modelUpgradeFixture: Bool = false, cloudAccountFixture: Bool = false, devinFixture: Bool = false) {
+  enum RouterFixture { case off, on, cli }
+
+  init(usesGatewayModelFixture: Bool = false, freeModelsFixture: Bool = false, modelUpgradeFixture: Bool = false, cloudAccountFixture: Bool = false, devinFixture: Bool = false, routerFixture: RouterFixture? = nil) {
     self.usesGatewayModelFixture = usesGatewayModelFixture
+    if let routerFixture {
+      // `new-chat-router*`: the machine lists `chat.planRouter`, over a
+      // Claude catalog, with the Router switch off, on, or in CLI mode.
+      SyncMenuSafePublisher.shared.service.seedRemoteCommandActionsForPreview([workDaexRouterPlanAction, workDaexRouterReceiptAction])
+      UserDefaults.standard.set(routerFixture != .off, forKey: workDaexRouterToggleStorageKey)
+      WorkNewSessionModePreferences.save(routerFixture == .cli ? .cli : .chat, projectId: "preview-project")
+      WorkComposerPreferences.save(
+        provider: "claude",
+        modelId: "anthropic/claude-fable-5-2",
+        runtimeMode: "default",
+        reasoningEffort: "high",
+        codexFastMode: false
+      )
+      if let catalog = WorkNewChatPreviewFixtures.fableCatalog() {
+        SyncMenuSafePublisher.shared.service.seedPreviewChatModelCatalog(catalog)
+        WorkModelMentionDirectory.shared.record(catalog: catalog)
+      }
+    }
     if devinFixture {
       // `new-chat-devin`: a machine that lists a Devin model, picked, so the
       // access picker shows Devin's chat and CLI modes.
@@ -4688,6 +4744,14 @@ enum WorkNewChatPreviewFixtures {
 /// The Hub composer floating over a list, for `-adePreviewScreen hub-composer`.
 struct HubComposerPreviewHost: View {
   @State private var expanded = ProcessInfo.processInfo.arguments.contains("-adePreviewFocusComposer")
+
+  init(routerFixture: Bool = false) {
+    if routerFixture {
+      // `hub-composer-router`: the machine lists `chat.planRouter`, so the
+      // drawer's model picker offers the Router switch.
+      SyncMenuSafePublisher.shared.service.seedRemoteCommandActionsForPreview([workDaexRouterPlanAction, workDaexRouterReceiptAction])
+    }
+  }
 
   var body: some View {
     NavigationStack {

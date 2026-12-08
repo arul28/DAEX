@@ -77,7 +77,9 @@ extension HubInlineComposer {
         rawText: rawText,
         opener: opener,
         cli: sessionMode == .cli,
-        namingSurface: .hubComposer
+        namingSurface: .hubComposer,
+        // A cloud lane's computer is DAEX Cloud: Router stays off there.
+        routerOn: cloudLane == nil && daexRouterToggle.active
       )
     } catch {
       ADEHaptics.error()
@@ -112,7 +114,8 @@ extension HubInlineComposer {
       isChatSession: sessionMode == .chat,
       cursorCloudMode: false,
       // Issue links need a call after the create; the machine's start has none.
-      hostCanStartLaunch: cloudLane == nil && syncService.canStartChatLaunch && issues.isEmpty
+      hostCanStartLaunch: cloudLane == nil && syncService.canStartChatLaunch && issues.isEmpty,
+      router: request.routerCreate
     ) {
       let calls = WorkChatStartCalls(sync: syncService, request: request)
       let snapshot = syncService.beginChatLaunch(launch) {
@@ -162,7 +165,8 @@ extension HubInlineComposer {
       machineName: target.remoteRepo?.machineName,
       projectId: listedProjectId,
       projectRootPath: listedRootPath,
-      originClientId: syncService.pairingDeviceId
+      originClientId: syncService.pairingDeviceId,
+      routerOn: request.routerOn
     )
     let syncService = syncService
     let machine = WorkPhoneLaunchMachine.live(

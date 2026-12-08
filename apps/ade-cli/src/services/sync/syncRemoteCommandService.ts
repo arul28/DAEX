@@ -76,6 +76,12 @@ import {
   FAST_MODE_SETTING_SCOPE,
   isFastModeEnabledSetting,
 } from "../../../../desktop/src/shared/fastModePolicy";
+import {
+  DAEX_ROUTER_SETTING_KEY,
+  DAEX_ROUTER_SETTING_SCOPE,
+  normalizeDaexRouterSettings,
+  normalizeDaexRouterTier,
+} from "../../../../desktop/src/shared/daexRouter";
 import { sessionStatusBucket } from "../../../../desktop/src/shared/sessionCanonicalState";
 import {
   CTO_HOME_SETTING_KEY,
@@ -5417,6 +5423,38 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     // Drop Fast from live chats now, not only at their next turn.
     if (!enabled) args.agentChatService?.applyFastModePolicy();
     return { ok: true, enabled };
+  });
+  // DAEX Router (`shared/daexRouter.ts`), for the web client and the phone.
+  // A plan, a helper pick and a receipt run here, on the machine that owns
+  // the lane or chat. The settings are the account's row; this brain's
+  // account store reads and writes it.
+  register("chat.planRouter", { viewerAllowed: true }, async (payload) =>
+    requireService(args.agentChatService, "Chats are not available on this machine.").planRouter({
+      tier: normalizeDaexRouterTier(payload.tier) ?? (() => { throw new Error("chat.planRouter needs tier: low, medium or high."); })(),
+      task: asTrimmedString(payload.task),
+      laneId: asTrimmedString(payload.laneId),
+    }),
+  );
+  register("chat.pickRouterHelper", { viewerAllowed: true }, async (payload) =>
+    requireService(args.agentChatService, "Chats are not available on this machine.").pickRouterHelper({
+      parentSessionId: asTrimmedString(payload.parentSessionId),
+      tier: normalizeDaexRouterTier(payload.tier),
+      task: requireString(payload.task, "chat.pickRouterHelper requires task."),
+    }),
+  );
+  register("chat.getRouterReceipt", { viewerAllowed: true }, async (payload) =>
+    requireService(args.agentChatService, "Chats are not available on this machine.").getRouterReceipt({
+      sessionId: requireString(payload.sessionId, "chat.getRouterReceipt requires sessionId."),
+    }),
+  );
+  register("chat.getRouterSettings", { viewerAllowed: true }, async () =>
+    normalizeDaexRouterSettings(args.accountSettingsStore?.get(DAEX_ROUTER_SETTING_SCOPE, DAEX_ROUTER_SETTING_KEY)),
+  );
+  register("chat.setRouterSettings", { viewerAllowed: true, queueable: false }, async (payload) => {
+    const store = requireService(args.accountSettingsStore, "Account settings are not available on this machine.");
+    const next = normalizeDaexRouterSettings((payload as { settings?: unknown }).settings ?? payload);
+    store.set(DAEX_ROUTER_SETTING_SCOPE, DAEX_ROUTER_SETTING_KEY, next);
+    return { ok: true, settings: next };
   });
   // Claude's Full access where ADE runs as root (the brain's
   // `claudeRootFullAccess.ts`). The answer covers every chat on this machine,

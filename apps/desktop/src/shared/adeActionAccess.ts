@@ -206,10 +206,12 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "readTranscript", "readTranscriptPage", "readToolOutput", "suggestLaneNameFromPrompt",
       "generateAutoLaneIdentity", "resolveBranchVars", "listDeletedChats", "getDeletedChatDetail", "getDeviceSources",
       "getRootFullAccess", "getFallbackChain",
+      // DAEX Router: a plan or a helper pick creates nothing; a receipt reads the turn ledger.
+      "planRouter", "pickRouterHelper", "getRouterReceipt", "getRouterSettings",
     ],
     write: [
       "archiveSession", "cancelDispatchedSteer", "cancelSteer", "createSession", "deleteSession",
-      "reopenDeletedChat", "removeDeletedChats", "setRootFullAccess",
+      "reopenDeletedChat", "removeDeletedChats", "setRootFullAccess", "setRouterSettings",
       "dispatchSteer", "editSteer", "ensureCtoSession", "moveSteer", "setCodexGoal",
       "setCodexGoalStatus", "clearCodexGoal", "setGoal", "editGoal", "pauseGoal", "resumeGoal", "clearGoal",
       "startCodexRealtime", "stopCodexRealtime",

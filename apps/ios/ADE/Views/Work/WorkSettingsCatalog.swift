@@ -197,6 +197,7 @@ enum WorkSettingsCatalog {
     "android.recordings-warn": Setting(path: "App › Android devices › Recordings storage warning", locked: false),
     "agents.providers": Setting(path: "App › Providers › AI connections", locked: true),
     "agents.accounts": Setting(path: "App › Providers › AI accounts", locked: true),
+    "agents.daex-router": Setting(path: "App › Providers › DAEX Router", locked: true),
     "agents.provider.claude": Setting(path: "App › Providers › Claude Code", locked: true),
     "agents.provider.codex": Setting(path: "App › Providers › Codex CLI", locked: true),
     "agents.provider.cursor": Setting(path: "App › Providers › Cursor", locked: true),

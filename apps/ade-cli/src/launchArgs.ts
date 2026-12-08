@@ -451,7 +451,10 @@ export function collectLaunchArgs(
   }
   const normalized = normalizeLaunchArgs(merged, options);
   // Checked on the merged bag, so `--arg model=…` counts and a blank one does not.
-  if (launchModelMissing(normalized.provider, normalized.model, normalized.modelId)) {
+  // A DAEX Router launch (`chat create --router`) names no model on purpose:
+  // the lane's machine picks it, and the created chat reports which.
+  const routed = normalized.router != null && typeof normalized.router === "object" && !Array.isArray(normalized.router);
+  if (!routed && launchModelMissing(normalized.provider, normalized.model, normalized.modelId)) {
     throw new CliUsageError(launchModelRequiredMessage(typeof normalized.provider === "string" ? normalized.provider : null));
   }
   return normalized;

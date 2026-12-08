@@ -329,6 +329,7 @@ export function createAdeWebAdapter(
       };
     })(),
     usage: misc.usage,
+    router: misc.router,
     providerInstances: misc.providerInstances,
     // The account's sign-ins (Settings › Providers, the ADE Cloud page), through the connected machine.
     providerLogins: createWebProviderLoginsNamespace(infra),

@@ -1324,6 +1324,7 @@ import {
   normalizeFastTier,
   resolveModelAlias,
   resolveOpenCodeFastEffortSelection,
+  resolveModelDescriptor,
   resolveModelDescriptorForProvider,
   findProviderModelByRecordedName,
   resolveProviderGroupForModel,
@@ -1459,6 +1460,7 @@ import {
 } from "../../../shared/claudeSessionQuota";
 import {
   emptyFallbackChainState,
+  FALLBACK_CHAIN_MAX_STEPS,
   FALLBACK_CHAIN_REMOVED_MESSAGE,
   isEmptyFallbackChainState,
   parseFallbackChain,
@@ -1992,6 +1994,43 @@ import {
 import { recordCursorBilledUsage } from "../usage/cursorBilledUsageStore";
 import type { TurnUsageLedger } from "../usage/turnUsageLedger";
 import type { ModelRouterService } from "../router/modelRouterService";
+import type { PlanState } from "../router/routerCore";
+import {
+  buildDaexRouterGruntReminder,
+  buildDaexRouterInstructions,
+  daexRouterGruntKind,
+  daexRouterAgentModel,
+  daexRouterNativeSubagentRoute,
+  buildRouterReceipt,
+  classifyDaexRouterTask,
+  estimateDaexRouterTaskSize,
+  fenceRoutes,
+  findPickedModelRoute,
+  namedRoutePlan,
+  pickHelperRoute,
+  registryFreshness,
+} from "../router/routerPlanner";
+import {
+  DAEX_ROUTER_SETTING_KEY,
+  DAEX_ROUTER_SETTING_SCOPE,
+  daexRouterTierLabel,
+  normalizeDaexRouterCreateRequest,
+  normalizeDaexRouterSessionInfo,
+  isRouterExcludedFreeModelId,
+  normalizeDaexRouterSettings,
+  normalizeDaexRouterTier,
+  DAEX_ROUTER_TASK_KINDS,
+  type DaexRouterHelperPick,
+  type DaexRouterHelperPickArgs,
+  type DaexRouterPlan,
+  type DaexRouterPlanArgs,
+  type DaexRouterReceipt,
+  type DaexRouterRoute,
+  type DaexRouterSessionInfo,
+  type DaexRouterSettings,
+  type DaexRouterTaskKind,
+  type DaexRouterTier,
+} from "../../../shared/daexRouter";
 import { scheduleTurnUsageFollowUps } from "../usage/turnUsageReconcilers";
 import { noteSpendCapAmendment, noteSpendCapTurn } from "../usage/spendCapAccount";
 import { createChatSpendCapGate, type ChatSpendCapCheck } from "./chatSpendCapGate";
@@ -2945,6 +2984,31 @@ function normalizeBotLastReply(value: unknown): BotLastReply | null {
   return { seq: Math.floor(record.seq), at: record.at };
 }
 
+/** A stored `PersistedChatState.routerHelper`, or null. */
+function normalizePersistedRouterHelper(value: unknown): { tier: DaexRouterTier; taskKind: DaexRouterTaskKind } | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as { tier?: unknown; taskKind?: unknown };
+  const tier = normalizeDaexRouterTier(record.tier);
+  const taskKind = typeof record.taskKind === "string" && (DAEX_ROUTER_TASK_KINDS as readonly string[]).includes(record.taskKind)
+    ? record.taskKind as DaexRouterTaskKind
+    : null;
+  return tier && taskKind ? { tier, taskKind } : null;
+}
+
+/**
+ * DAEX Router: the native permission fields that belong to one provider. A
+ * router create carries the composer's payload for its placeholder provider;
+ * when the plan picks another app these are dropped and the chat reads its
+ * mode from the unified `permissionMode`, which is kept.
+ */
+const ROUTER_PROVIDER_SPECIFIC_CREATE_FIELDS = [
+  "claudePermissionMode", "claudeOutputStyle", "codexApprovalPolicy", "codexSandbox", "codexConfigSource", "codexDaybreak",
+  "opencodePermissionMode", "cursorModeId", "cursorConfigValues", "cursorCloudServiceTier", "droidPermissionMode",
+  "copilotPermissionMode", "copilotContextTier", "copilotAutoTier", "musePermissionMode", "devinPermissionMode",
+  "acpPermissionMode", "acpConfigSnapshot", "piProfileId", "piProviderId", "piModelId", "piSessionId", "piSessionFile",
+  "museSessionId", "devinCloud", "instanceId", "fastMode", "fastTier", "codexFastMode",
+] as const;
+
 function normalizeBotAskInFlight(value: unknown): { requestId: string; startedAtMs: number } | null {
   if (!value || typeof value !== "object") return null;
   const record = value as { requestId?: unknown; startedAtMs?: unknown };
@@ -2993,6 +3057,10 @@ type PersistedChatState = {
   fastTier?: "ultrafast";
   /** Codex: Daybreak is on for this chat (`shared/codexDaybreak.ts`). */
   codexDaybreak?: boolean;
+  /** DAEX Router: this chat is a router coordinator (`AgentChatSession.router`). */
+  router?: DaexRouterSessionInfo;
+  /** DAEX Router: this chat is a helper a router chat started, with the kind its brief was sorted into (receipts). */
+  routerHelper?: { tier: DaexRouterTier; taskKind: DaexRouterTaskKind };
   cursorCloudServiceTier?: CursorCloudServiceTier | null;
   /** Retained until Cursor accepts a cloud create/follow-up, including across restarts. */
   cursorCloudPendingRequest?: PersistedCursorCloudPendingRequest | null;
@@ -10576,6 +10644,7 @@ function extractClaudeModelUsageExtras(value: unknown): {
   costBasis?: ClaudeModelUsageCostBasis;
   servedModelCandidate?: string;
   contextWindow?: number;
+  modelUsageModels?: Array<{ model: string; contextWindow: number | null }>;
 } {
   if (!value || typeof value !== "object") return {};
   const rows = Object.values(value as Record<string, unknown>)
@@ -10597,7 +10666,33 @@ function extractClaudeModelUsageExtras(value: unknown): {
     ...(costBases.size === 1 ? { costBasis: [...costBases][0] } : {}),
     ...(leading ? { servedModelCandidate: leading.model } : {}),
     ...(leading?.contextWindow ? { contextWindow: leading.contextWindow } : {}),
+    modelUsageModels: Object.entries(value as Record<string, unknown>).flatMap(([key, row]) => {
+      const model = normalizeReportedModelName(key);
+      const window = numberOrNull(asRecord(row)?.contextWindow ?? asRecord(row)?.context_window);
+      return model ? [{ model, contextWindow: window }] : [];
+    }),
   };
+}
+
+/**
+ * ModelUsage lists every model the turn ran, the chat's subagents included.
+ * When the turn ran a subagent and the chat's own model is in the list, that
+ * model served the turn and its context window is the chat's: a Haiku helper
+ * that wrote more output does not make the turn a Haiku turn (its tokens
+ * priced at Haiku rates, its smaller window shrinking the chat's). With no
+ * subagent, or with the chat's model absent, the leading model stands (a
+ * fallback that carried the turn).
+ */
+function claudeOwnModelUsage(
+  session: Pick<AgentChatSession, "model" | "modelId">,
+  metadata: Pick<ClaudeResultMetadata, "servedModelCandidate" | "contextWindow" | "modelUsageModels">,
+  ranSubagent: boolean,
+): { servedModelCandidate?: string; contextWindow?: number } {
+  const own = ranSubagent
+    ? (metadata.modelUsageModels ?? []).find((entry) => claudeServedModelForSession(session, entry.model) === null)
+    : undefined;
+  if (!own) return { servedModelCandidate: metadata.servedModelCandidate, contextWindow: metadata.contextWindow };
+  return { servedModelCandidate: undefined, contextWindow: own.contextWindow ?? metadata.contextWindow };
 }
 
 /**
@@ -10640,6 +10735,8 @@ type ClaudeResultMetadata = {
   cacheWrite1hTokens?: number;
   /** ModelUsage context window of the model that carried the turn. */
   contextWindow?: number;
+  /** Every model ModelUsage names, with its window (`claudeOwnModelUsage`). */
+  modelUsageModels?: Array<{ model: string; contextWindow: number | null }>;
 };
 
 function extractClaudeResultMetadata(result: Record<string, unknown>): ClaudeResultMetadata {
@@ -12517,7 +12614,7 @@ function buildSpawnSelfReportGuidance(
 }
 
 function buildAdeSessionLineageGuidance(
-  session?: Pick<AgentChatSession, "id" | "orchestrationParentSessionId" | "spawnKind">,
+  session?: Pick<AgentChatSession, "id" | "orchestrationParentSessionId" | "spawnKind" | "router">,
   opts?: SpawnSelfReportGuidanceOpts,
   options: {
     /** Keep the session id out of this session-specific provider prompt cache. */
@@ -12530,7 +12627,45 @@ function buildAdeSessionLineageGuidance(
     ? `This DAEX chat session's id is in \`${sessionEnvironmentReference}\`; pass it as \`--session\` to its status commands.`
     : `This DAEX chat session is \`${session.id}\`. Pass \`--session ${session.id}\` to its status commands.`;
   const spawnGuidance = buildSpawnSelfReportGuidance(session, opts);
-  return [sessionBinding, spawnGuidance].filter(Boolean).join("\n");
+  return [sessionBinding, spawnGuidance, daexRouterDirective(session)].filter(Boolean).join("\n");
+}
+
+/**
+ * DAEX Router's instructions for a router coordinator (`routerPlanner.ts`),
+ * built from the stored plan. They ride the session guidance every provider's
+ * prompt carries, not the host `instructions`: those apply only to personal
+ * chats (`hostSessionConfigApplies`), and a router chat is usually a Work chat.
+ */
+/** The Claude CLI model a Router chat's own subagents default to, or null. */
+function daexRouterClaudeSubagentModel(session: Pick<AgentChatSession, "router">): string | null {
+  const plan = session.router?.plan;
+  if (!plan || plan.coordinator.provider !== "claude") return null;
+  const route = daexRouterNativeSubagentRoute(plan);
+  if (!route) return null;
+  return resolveClaudeCliModel(getModelById(route.modelId)?.providerModelId ?? route.modelId);
+}
+
+/** A Router chat's Codex subagent defaults (`agents` in config.toml), or null. */
+function daexRouterCodexSubagentConfig(session: Pick<AgentChatSession, "router">): Record<string, string> | null {
+  const plan = session.router?.plan;
+  if (!plan || plan.coordinator.provider !== "codex") return null;
+  const route = daexRouterNativeSubagentRoute(plan);
+  if (!route) return null;
+  const model = getModelById(route.modelId)?.providerModelId ?? route.modelId;
+  return {
+    default_subagent_model: model,
+    ...(route.reasoningEffort ? { default_subagent_reasoning_effort: route.reasoningEffort } : {}),
+  };
+}
+
+function daexRouterDirective(session?: Pick<AgentChatSession, "router"> | null): string | null {
+  const plan = session?.router?.plan;
+  if (!plan) return null;
+  try {
+    return buildDaexRouterInstructions(plan);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -12551,7 +12686,7 @@ function buildAdeSessionLineageGuidance(
  */
 function buildAdeGuidanceForLane(
   laneWorktreePath: string,
-  session?: Pick<AgentChatSession, "id" | "orchestrationParentSessionId" | "spawnKind">,
+  session?: Pick<AgentChatSession, "id" | "orchestrationParentSessionId" | "spawnKind" | "router">,
   opts?: SpawnSelfReportGuidanceOpts,
 ): string {
   const base = buildAdeCliAgentGuidance(adePromptAgentSkillRoots({ cwd: laneWorktreePath }));
@@ -12569,6 +12704,7 @@ function buildCodexDeveloperInstructions(args: {
     | "surface"
     | "personalProfile"
     | "instructions"
+    | "router"
   >;
   collaborationMode: AgentChatCodexCollaborationMode;
   spawnGuidance?: SpawnSelfReportGuidanceOpts;
@@ -12577,11 +12713,11 @@ function buildCodexDeveloperInstructions(args: {
   linearDirective?: string | null;
 }): string {
   if (args.session.surface === "personal") {
-    return resolvePersonalPromptFor(
+    return [resolvePersonalPromptFor(
       args.session,
       args.laneWorktreePath,
       args.collaborationMode === "default" ? args.sessionActivityGuidance : null,
-    );
+    ), daexRouterDirective(args.session)].filter(Boolean).join("\n\n");
   }
   const promptMode = args.collaborationMode === "plan" || args.session.interactionMode === "plan"
     ? "planning"
@@ -12598,7 +12734,7 @@ function buildCodexDeveloperInstructions(args: {
       : null,
   });
   const spawnGuidance = buildSpawnSelfReportGuidance(args.session, args.spawnGuidance);
-  return [base, args.linearDirective, spawnGuidance].filter(Boolean).join("\n\n");
+  return [base, args.linearDirective, spawnGuidance, daexRouterDirective(args.session)].filter(Boolean).join("\n\n");
 }
 
 function buildOpenCodeSystemPrompt(args: {
@@ -13939,7 +14075,8 @@ export function createAgentChatService(args: {
    * and logs the route it would have picked; it never changes a turn. Absent
    * in tests and in hosts that do not keep one.
    */
-  modelRouter?: Pick<ModelRouterService, "observe"> | null;
+  /** The shadow router; `planInputs` also feeds DAEX Router's planner (`routerPlanner.ts`). */
+  modelRouter?: (Pick<ModelRouterService, "observe"> & Partial<Pick<ModelRouterService, "planInputs">>) | null;
   /**
    * Content-free hook fired when this client's Claude hooks were ignored
    * because another client already configured the joined session.
@@ -14464,9 +14601,13 @@ export function createAgentChatService(args: {
     });
     const compact = compactionSettingsFor(managed);
     const window = resolveSessionModelDescriptor(managed.session)?.contextWindow;
+    // A Router chat's own subagents default to the plan's cheap grunt-work
+    // model; a preset that pins its own subagents keeps them.
+    const routerSubagents = resolveSessionLaunchPlan(managed)?.subagent ? null : daexRouterCodexSubagentConfig(managed.session);
     return {
       config: {
         ...args.config,
+        ...(routerSubagents ? { agents: routerSubagents } : {}),
         ...codexThreadIdentityConfig(managed).config,
         ...(compact.atTokens ? { model_auto_compact_token_limit: Math.min(compact.atTokens, window || compact.atTokens) } : {}),
       },
@@ -16077,6 +16218,8 @@ export function createAgentChatService(args: {
 
   /** Per chat id (`""` for none), the helpers whose free-model decision was logged. */
   const freeModelHelperDecisionsLogged = new Map<string, Set<string>>();
+  /** DAEX Router helpers made by this service, until their state file carries `routerHelper`. */
+  const routerHelperBySession = new Map<string, { tier: DaexRouterTier; taskKind: DaexRouterTaskKind }>();
   /**
    * The models a chat's helper may run on (title, status line, summary,
    * suggestion, handoff, lane name): `buildSessionIntelligenceModelCandidates`,
@@ -24617,6 +24760,10 @@ export function createAgentChatService(args: {
       ...(managed.session.fastMode === true ? { fastMode: true } : {}),
       ...(managed.session.fastMode === true && managed.session.fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
       ...(managed.session.provider === "codex" && managed.session.codexDaybreak === true ? { codexDaybreak: true } : {}),
+      ...(managed.session.router ? { router: managed.session.router } : {}),
+      ...((routerHelperBySession.get(managed.session.id) ?? prevPersisted?.routerHelper)
+        ? { routerHelper: routerHelperBySession.get(managed.session.id) ?? prevPersisted!.routerHelper! }
+        : {}),
       ...(managed.session.cursorCloudServiceTier !== undefined
         ? { cursorCloudServiceTier: managed.session.cursorCloudServiceTier }
         : prevPersisted?.cursorCloudServiceTier !== undefined
@@ -25107,6 +25254,8 @@ export function createAgentChatService(args: {
       const autoContinueAtUsageLimit = record.autoContinueAtUsageLimit === false ? false : undefined;
       const fallbackChain = parseFallbackChain(record.fallbackChain);
       const fallbackChainState = parseFallbackChainState(record.fallbackChainState);
+      const routerInfo = normalizeDaexRouterSessionInfo(record.router);
+      const routerHelper = normalizePersistedRouterHelper(record.routerHelper);
       const usageLimitParkedUntil = typeof record.usageLimitParkedUntil === "string"
         && record.usageLimitParkedUntil.trim().length
         ? record.usageLimitParkedUntil.trim()
@@ -25406,6 +25555,8 @@ export function createAgentChatService(args: {
         ...(autoContinueAtUsageLimit === false ? { autoContinueAtUsageLimit: false } : {}),
         ...(fallbackChain ? { fallbackChain } : {}),
         ...(fallbackChainState && !isEmptyFallbackChainState(fallbackChainState) ? { fallbackChainState } : {}),
+        ...(routerInfo ? { router: routerInfo } : {}),
+        ...(routerHelper ? { routerHelper } : {}),
         ...(usageLimitParkedUntil ? { usageLimitParkedUntil } : {}),
         ...(usageLimitResume ? { usageLimitResume } : {}),
         ...(claudeRetainedMedia ? { claudeRetainedMedia } : {}),
@@ -34644,6 +34795,15 @@ export function createAgentChatService(args: {
       );
       settleCodexPendingInputs(managed, runtime, { planApprovals: "preserve-cards" });
       runtime.codexAgentIndexByTurn.clear();
+      // Its subagents end with it. Left "running", the stale-run sweep would
+      // later close them as a restart's loss and wake the chat, which may run
+      // on another provider by then (a fallback or a model switch).
+      if (!reasonAllowsPreservation) {
+        for (const state of [...runtime.codexSubagentThreads.values()]) {
+          if (state.status !== "running") continue;
+          settleCodexSubagentTurn(managed, runtime, state, "stopped", "Stopped when its Codex session closed", state.activeTurnId);
+        }
+      }
       if (shouldMarkInterrupted && options?.deadCodexRuntime) {
         markAcceptedCodexSteersUnprocessed(managed, runtime, interruptedTurnId);
         // An older turn the dead process never finished still ends here: its
@@ -35202,6 +35362,8 @@ export function createAgentChatService(args: {
         fastMode: persisted?.fastMode === true,
         ...(persisted?.fastMode === true && persisted.fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
         ...(persisted?.provider === "codex" && persisted.codexDaybreak === true ? { codexDaybreak: true } : {}),
+        ...(persisted?.router ? { router: persisted.router } : {}),
+        ...(persisted?.routerHelper ? { routerHelper: persisted.routerHelper } : {}),
         ...(persisted?.cursorCloudServiceTier !== undefined
           ? { cursorCloudServiceTier: persisted.cursorCloudServiceTier }
           : {}),
@@ -36765,6 +36927,8 @@ export function createAgentChatService(args: {
     modelProvider?: string;
     servedModelCandidate?: string;
     contextWindow?: number;
+    /** The open idle turn forwarded a subagent's frames (`claudeOwnModelUsage`). */
+    ranSubagent?: boolean;
     /** Main-thread model requests of the open idle turn (count, closing context). */
     requestTally: ClaudeTurnRequestTally;
     apiErrorStatus?: number;
@@ -36807,6 +36971,7 @@ export function createAgentChatService(args: {
     state.modelProvider = undefined;
     state.servedModelCandidate = undefined;
     state.contextWindow = undefined;
+    state.ranSubagent = false;
     state.requestTally = createClaudeTurnRequestTally();
     state.apiErrorStatus = undefined;
     state.fastModeDisabledReason = undefined;
@@ -37764,7 +37929,10 @@ export function createAgentChatService(args: {
     // Native background-subagent assistant/tool frames are forwarded over the
     // parent Query for observation. They belong to the subagent transcript,
     // which ADE reads through getSubagentTranscript, not the main chat.
-    if (isClaudeForwardedSubagentMessage(msg)) return;
+    if (isClaudeForwardedSubagentMessage(msg)) {
+      state.ranSubagent = true;
+      return;
+    }
 
     if (msg.type === "system" && record.subtype === "init") {
       runtime.apiKeySource = stringOrNull(record.apiKeySource) ?? runtime.apiKeySource ?? null;
@@ -38330,8 +38498,9 @@ export function createAgentChatService(args: {
       state.requestSentWallMs = metadata.requestSentWallMs;
       if (metadata.queuedTurnCount != null) state.queuedTurnCount = metadata.queuedTurnCount;
       if (metadata.costBasis) state.costBasis = metadata.costBasis;
-      state.servedModelCandidate = metadata.servedModelCandidate;
-      state.contextWindow = metadata.contextWindow;
+      const ownUsage = claudeOwnModelUsage(managed.session, metadata, state.ranSubagent === true);
+      state.servedModelCandidate = ownUsage.servedModelCandidate;
+      state.contextWindow = ownUsage.contextWindow;
       if (metadata.thinkingTokens != null) {
         state.usage = { ...state.usage, thinkingTokens: metadata.thinkingTokens };
       }
@@ -38820,6 +38989,8 @@ export function createAgentChatService(args: {
     let costUsd: number | null = null;
     let resultServedModelCandidate: string | undefined;
     let resultContextWindow: number | undefined;
+    /** This turn forwarded a subagent's frames (`claudeOwnModelUsage`). */
+    let turnRanSubagent = false;
     const claudeRequestTally = createClaudeTurnRequestTally();
     let resultTerminalStatus: ClaudeTerminalStatus = "completed";
     let quotaTrippedThisTurn = false;
@@ -39350,6 +39521,7 @@ export function createAgentChatService(args: {
         }
 
         if (isClaudeForwardedSubagentMessage(msg)) {
+          turnRanSubagent = true;
           continue;
         }
 
@@ -39818,7 +39990,7 @@ export function createAgentChatService(args: {
             ? deniedMsg.tool_name.trim()
             : "tool";
           if (toolUseId) emittedPermissionDeniedToolUseIds.add(toolUseId);
-          if (!toolUseId || !runtime.resolvedToolUseIds.has(toolUseId)) {
+          if (!toolUseId || (!runtime.resolvedToolUseIds.has(toolUseId) && !routerReminderToolUseIds.delete(toolUseId))) {
             const reason = typeof deniedMsg.decision_reason === "string" && deniedMsg.decision_reason.trim().length
               ? deniedMsg.decision_reason.trim()
               : typeof deniedMsg.message === "string" && deniedMsg.message.trim().length
@@ -40923,9 +41095,10 @@ export function createAgentChatService(args: {
           resultRequestSentWallMs = metadata.requestSentWallMs;
           if (metadata.queuedTurnCount != null) resultQueuedTurnCount = metadata.queuedTurnCount;
           if (metadata.costBasis) resultCostBasis = metadata.costBasis;
-          resultServedModelCandidate = metadata.servedModelCandidate;
-          resultContextWindow = metadata.contextWindow;
-          if (metadata.contextWindow) runtime.contextGuardrail.maxTokens = metadata.contextWindow;
+          const ownUsage = claudeOwnModelUsage(managed.session, metadata, turnRanSubagent);
+          resultServedModelCandidate = ownUsage.servedModelCandidate;
+          resultContextWindow = ownUsage.contextWindow;
+          if (ownUsage.contextWindow) runtime.contextGuardrail.maxTokens = ownUsage.contextWindow;
           if (resultMsg.usage) {
             usage = {
               inputTokens: resultMsg.usage.input_tokens ?? null,
@@ -41009,6 +41182,7 @@ export function createAgentChatService(args: {
               return !toolUseId || (
                 !runtime.resolvedToolUseIds.has(toolUseId)
                 && !emittedPermissionDeniedToolUseIds.has(toolUseId)
+                && !routerReminderToolUseIds.delete(toolUseId)
               );
             });
             if (surfacedDenials.length > 0) {
@@ -54183,6 +54357,11 @@ export function createAgentChatService(args: {
     };
   };
 
+  /** The grunt-work kinds each Router chat was already reminded of (`buildAdeClaudeHooks`). */
+  const routerGruntReminded = new Map<string, Set<string>>();
+  /** Tool calls held back by that reminder: no "denied" notice, it is not a refusal. */
+  const routerReminderToolUseIds = new Set<string>();
+
   const buildAdeClaudeHooks = (
     managed: ManagedChatSession,
     runtime: ClaudeRuntime,
@@ -54227,7 +54406,57 @@ export function createAgentChatService(args: {
             return { continue: true };
           }] }],
         }
-      : {}),
+      : managed.session.router?.plan
+        ? {
+            // A Router coordinator that starts grunt work itself (a clone, an
+            // install, a full test run) is held back once per kind, with a
+            // reminder that a helper does it for a fraction of the plan
+            // room. The same command again runs. Never a subagent's call
+            // (`agent_id`): that is the helper doing the work.
+            // A read-only subagent (a review, research) that would run on a
+            // dearer model than the plan's review helper runs on the helper.
+            PreToolUse: [{ hooks: [async (input: HookInput) => {
+              if (input.hook_event_name !== "PreToolUse" || input.agent_id) return { continue: true };
+              if (input.tool_name === "Agent" || input.tool_name === "Task") {
+                const plan = managed.session.router?.plan;
+                const call = (input.tool_input ?? {}) as Record<string, unknown>;
+                const model = plan
+                  ? daexRouterAgentModel(plan, call, daexRouterClaudeSubagentModel(managed.session) ?? plan.coordinator.modelId)
+                  : null;
+                if (!model) return { continue: true };
+                logger.info("agent_chat.router_read_only_subagent", { sessionId: managed.session.id, from: call.model ?? null, to: model });
+                return {
+                  hookSpecificOutput: {
+                    hookEventName: "PreToolUse" as const,
+                    permissionDecision: "allow" as const,
+                    updatedInput: { ...call, model },
+                    additionalContext: `DAEX Router runs this read-only subagent on ${model}.`,
+                  },
+                };
+              }
+              if (input.tool_name !== "Bash") return { continue: true };
+              const plan = managed.session.router?.plan;
+              const command = (input.tool_input as { command?: unknown } | undefined)?.command;
+              const kind = plan && typeof command === "string" ? daexRouterGruntKind(command) : null;
+              if (!plan || !kind) return { continue: true };
+              const reminded = routerGruntReminded.get(managed.session.id) ?? new Set<string>();
+              if (reminded.has(kind)) return { continue: true };
+              const reason = buildDaexRouterGruntReminder(plan, kind);
+              if (!reason) return { continue: true };
+              reminded.add(kind);
+              routerGruntReminded.set(managed.session.id, reminded);
+              routerReminderToolUseIds.add(input.tool_use_id);
+              logger.info("agent_chat.router_grunt_reminder", { sessionId: managed.session.id, kind });
+              return {
+                hookSpecificOutput: {
+                  hookEventName: "PreToolUse" as const,
+                  permissionDecision: "deny" as const,
+                  permissionDecisionReason: reason,
+                },
+              };
+            }] }],
+          }
+        : {}),
     PostCompact: [{ hooks: [async (input: HookInput) => {
       if (input.hook_event_name === "PostCompact") runtime.compactionSummary = input.compact_summary;
       return { continue: true };
@@ -55011,6 +55240,13 @@ export function createAgentChatService(args: {
     // bills another endpoint, so it gets none.
     if (!claudePresetPlan) {
       Object.assign(claudeEnv, claudeAccountPromptCacheEnv(managed.session.instanceId, claudeEnv));
+    }
+    // A Router chat's own subagents default to the plan's cheap grunt-work
+    // model, so a native subagent costs what a Router helper would. With no
+    // `_FORCE`, a model the agent names for one subagent still wins.
+    const routerSubagentModel = daexRouterClaudeSubagentModel(managed.session);
+    if (routerSubagentModel && !(claudeEnv as Record<string, string | undefined>).CLAUDE_CODE_SUBAGENT_MODEL) {
+      Object.assign(claudeEnv, { CLAUDE_CODE_SUBAGENT_MODEL: routerSubagentModel });
     }
     // Auto mode's safety check runs on Anthropic's server, which another
     // vendor's endpoint usually cannot reach. Since 2.1.319 Claude then asks or
@@ -59200,6 +59436,10 @@ export function createAgentChatService(args: {
      * source chat's lineage and are not refused here.
      */
     refuseFreeModelUnderParent?: boolean;
+    /** Set only by the public `createSession`: the router plan this chat coordinates. */
+    routerSession?: DaexRouterSessionInfo;
+    /** Set only by the public `createSession`: this chat is a router chat's helper. */
+    routerHelper?: { tier: DaexRouterTier; taskKind: DaexRouterTaskKind };
   };
 
   /**
@@ -59351,6 +59591,8 @@ export function createAgentChatService(args: {
     agentLaunched: requestedAgentLaunched,
     draftWarmSink,
     refuseFreeModelUnderParent,
+    routerSession,
+    routerHelper: requestedRouterHelper,
   }: AgentChatCreateInternalArgs,
   /** Wall-clock ms at each step, for `agent_chat.create_timing`. */
   steps?: Record<string, number>,
@@ -59427,6 +59669,7 @@ export function createAgentChatService(args: {
     const startedAt = nowIso();
     const transcriptPath = path.join(transcriptsDir, `${sessionId}.chat.jsonl`);
     const metadataPath = metadataPathFor(sessionId);
+    if (requestedRouterHelper && !draftWarmSink) routerHelperBySession.set(sessionId, requestedRouterHelper);
 
     fs.mkdirSync(path.dirname(transcriptPath), { recursive: true });
 
@@ -60077,6 +60320,8 @@ export function createAgentChatService(args: {
             ? { fastTier: "ultrafast" as const }
             : {}),
           ...(effectiveProvider === "codex" && requestedCodexDaybreak === true ? { codexDaybreak: true } : {}),
+          ...(routerSession ? { router: routerSession } : {}),
+          ...(requestedRouterHelper ? { routerHelper: requestedRouterHelper } : {}),
           ...(initialCursorCloudServiceTier !== undefined
             ? { cursorCloudServiceTier: initialCursorCloudServiceTier }
             : {}),
@@ -60329,15 +60574,280 @@ export function createAgentChatService(args: {
     return managed.session;
   };
 
+
+  // ── DAEX Router (`shared/daexRouter.ts`, `router/routerPlanner.ts`) ──
+  //
+  // Planned on this machine, the one that owns the lane: its sign-ins, its
+  // plan windows and its model catalog decide. Settings are the account's
+  // (one row, read from the account settings cache like Fast mode).
+
+  const readDaexRouterSettings = (): DaexRouterSettings => {
+    const home = args.machineAdeHome?.trim();
+    if (!home) return normalizeDaexRouterSettings(undefined);
+    const rows = readAccountSettingsCacheRows(home);
+    return normalizeDaexRouterSettings(rows ? accountSettingsCacheValue(rows, DAEX_ROUTER_SETTING_SCOPE, DAEX_ROUTER_SETTING_KEY) : undefined);
+  };
+
+  /** The routable apps signed in here. An unverified sign-in counts; its chat says so if it is not. */
+  const daexRouterSignedInApps = async (routes: ReadonlyArray<{ harness: string }>): Promise<Set<string>> => {
+    const apps = new Set<string>();
+    try {
+      for (const entry of await detectAuth()) {
+        // Antigravity is the person's own `agy` Google sign-in, run in Google's own client.
+        if (entry.type === "cli-subscription" && (entry.cli === "claude" || entry.cli === "codex" || entry.cli === "cursor" || entry.cli === "antigravity")
+          && (entry.authenticated || !entry.verified)) apps.add(entry.cli);
+        if (entry.type === "api-key" && entry.provider === "anthropic") apps.add("claude");
+        if (entry.type === "api-key" && entry.provider === "openai") apps.add("codex");
+      }
+    } catch (error) {
+      logger.warn("agent_chat.router_auth_read_failed", { error: getErrorMessage(error) });
+    }
+    if (getCursorSdkApiKey()) apps.add("cursor");
+    // OpenCode lists models only for providers it has a key or login for.
+    if (routes.some((route) => route.harness === "opencode")) apps.add("opencode");
+    for (const app of [...apps]) if (providerIsDisabled(app)) apps.delete(app);
+    return apps;
+  };
+
+  const daexRouterInputs = async () => {
+    const planInputs = modelRouter?.planInputs;
+    if (!planInputs) throw new Error(`${BRAND.NAME} Router is not available on this computer.`);
+    const inputs = await planInputs();
+    const settings = readDaexRouterSettings();
+    const signedIn = await daexRouterSignedInApps(inputs.routes);
+    return { ...inputs, settings, signedIn };
+  };
+
+  /**
+   * What running Router chats are still expected to use, by plan. The usage
+   * readings trail by minutes, so without it several chats started together
+   * all take the plan that looks empty. A chat that moved to a fallback counts
+   * on the plan it runs on now. `exceptId` leaves out a helper's own parent,
+   * whose task the helper's fence already reserves.
+   */
+  const daexRouterInFlightUsd = (exceptId?: string | null): Map<string, number> => {
+    const out = new Map<string, number>();
+    for (const { session } of managedSessions.values()) {
+      const plan = session.status === "active" && session.id !== exceptId ? session.router?.plan : null;
+      if (!plan) continue;
+      const route = [plan.coordinator, ...(plan.fallbacks ?? [])].find((item) => item.provider === session.provider);
+      if (!route?.planStep || route.jobCostUsd == null) continue;
+      out.set(route.planStep.plan, (out.get(route.planStep.plan) ?? 0) + route.jobCostUsd);
+    }
+    return out;
+  };
+
+  /** A chat's router info: the live session, else its saved state. */
+  const daexRouterInfoOf = (sessionId: string | null | undefined): DaexRouterSessionInfo | null => {
+    const id = sessionId?.trim();
+    if (!id) return null;
+    const live = managedSessions.get(id)?.session;
+    if (live) return live.router ?? null;
+    return readPersistedState(id)?.router ?? null;
+  };
+
+  const planDaexRouter = async (planArgs: DaexRouterPlanArgs): Promise<DaexRouterPlan> => {
+    const tier = normalizeDaexRouterTier(planArgs?.tier);
+    if (!tier) throw new Error(`${BRAND.NAME} Router needs a tier: low, medium or high.`);
+    const task = typeof planArgs.task === "string" && planArgs.task.trim() ? planArgs.task.trim() : null;
+    const startedAtMs = Date.now();
+    const inputs = await daexRouterInputs();
+    const shortlist = fenceRoutes({ routes: inputs.routes, tier, settings: inputs.settings, signedIn: inputs.signedIn, plans: inputs.plans, turnCosts: inputs.turnCosts, taskSize: estimateDaexRouterTaskSize(task).size, inFlightUsd: daexRouterInFlightUsd() });
+    const freshness = registryFreshness(inputs.snapshot, Date.now());
+    const context = { registryAsOf: freshness.asOf, registryFresh: freshness.fresh, createdAt: nowIso(), notes: freshness.notes };
+    // The person picks the main model: it runs the main chat as picked, and
+    // Router picks the helpers and the backup plans.
+    const mainModelId = planArgs.mainModelId?.trim();
+    if (!mainModelId) throw new Error(`${BRAND.NAME} Router needs the main model: pick one, and Router picks the helpers.`);
+    // `--model opus` names an alias; the route needs the model's id and app.
+    const mainDescriptor = resolveModelDescriptor(mainModelId);
+    const picked = findPickedModelRoute(
+      {
+        provider: planArgs.mainProvider ?? (mainDescriptor ? resolveProviderGroupForModel(mainDescriptor) : ""),
+        modelId: mainDescriptor?.id ?? mainModelId,
+        reasoningEffort: planArgs.mainReasoningEffort,
+      },
+      inputs.routes,
+      inputs.signedIn,
+    );
+    if (!picked) {
+      throw new Error(`${BRAND.NAME} Router can't run ${getModelById(mainModelId)?.displayName ?? mainModelId} here, so it can't pick helpers for it. Pick a model in Claude, Codex, Cursor, OpenCode or Antigravity, or start the chat without Router.`);
+    }
+    const plan = namedRoutePlan(shortlist, picked, context, { withFallbacks: true });
+    logger.info("agent_chat.router_planned", { tier, modelId: picked.modelId, effort: picked.effort, durationMs: Date.now() - startedAtMs });
+    return plan;
+  };
+
+  const pickDaexRouterHelper = async (pickArgs: DaexRouterHelperPickArgs): Promise<DaexRouterHelperPick> => {
+    const task = typeof pickArgs?.task === "string" ? pickArgs.task.trim() : "";
+    const parent = daexRouterInfoOf(pickArgs.parentSessionId);
+    const tier = parent?.tier ?? normalizeDaexRouterTier(pickArgs.tier) ?? "medium";
+    const inputs = await daexRouterInputs();
+    const shortlist = fenceRoutes({ routes: inputs.routes, tier, settings: inputs.settings, signedIn: inputs.signedIn, plans: inputs.plans, turnCosts: inputs.turnCosts, inFlightUsd: daexRouterInFlightUsd(pickArgs.parentSessionId?.trim()) });
+    const parentCoordinator = parent?.plan?.coordinator ?? null;
+    const parentRoute = parentCoordinator
+      ? inputs.routes.find((route) => route.harness === parentCoordinator.provider
+        && route.modelId === parentCoordinator.modelId
+        && (route.effort ?? null) === (parentCoordinator.reasoningEffort ?? null)) ?? null
+      : null;
+    const pick = pickHelperRoute({ task, tier, shortlist, parentPlan: parent?.plan ?? null, parentRoute });
+    if (!pick) {
+      // A Router chat's own model already is the cheapest fit for this work.
+      throw new Error(parent
+        ? `${BRAND.NAME} Router has no helper that is cheaper than your model for this work, so do it yourself.`
+        : `${BRAND.NAME} Router found no model it may use at the ${daexRouterTierLabel(tier)} tier on this computer.`);
+    }
+    return pick;
+  };
+
+  const getDaexRouterReceipt = async (receiptArgs: { sessionId: string }): Promise<DaexRouterReceipt | null> => {
+    const sessionId = typeof receiptArgs?.sessionId === "string" ? receiptArgs.sessionId.trim() : "";
+    const info = daexRouterInfoOf(sessionId);
+    if (!info) return null;
+    const createdAt = managedSessions.get(sessionId)?.session.createdAt ?? sessionService.get(sessionId)?.startedAt ?? null;
+    const createdMs = createdAt ? Date.parse(createdAt) : Number.NaN;
+    const sinceMs = Number.isFinite(createdMs) ? createdMs - 60_000 : Date.now() - 30 * 86_400_000;
+    const turns = turnUsageLedger ? await turnUsageLedger.store.readTurns({ sinceMs }) : [];
+    const sessions = new Map<string, { title: string | null; taskKind: DaexRouterTaskKind | null }>();
+    // The chat and every chat under it: a helper's own helpers count too.
+    const tree = new Set([sessionId]);
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const turn of turns) {
+        if (turn.parentSessionId && tree.has(turn.parentSessionId) && !tree.has(turn.sessionId)) {
+          tree.add(turn.sessionId);
+          grew = true;
+        }
+      }
+    }
+    for (const turn of turns) {
+      if (sessions.has(turn.sessionId) || !tree.has(turn.sessionId)) continue;
+      const helper = routerHelperBySession.get(turn.sessionId) ?? readPersistedState(turn.sessionId)?.routerHelper ?? null;
+      sessions.set(turn.sessionId, { title: sessionService.get(turn.sessionId)?.title ?? null, taskKind: helper?.taskKind ?? null });
+    }
+    // Plan shares come from each account's measured burn rate (the router's
+    // cached account states); without them the receipt shows API dollars only.
+    let accounts: ReadonlyMap<string, PlanState> = new Map();
+    try {
+      accounts = (await modelRouter?.planInputs?.())?.accounts ?? accounts;
+    } catch (error) {
+      logger.info("agent_chat.router_receipt_rates_unavailable", { sessionId, error: getErrorMessage(error) });
+    }
+    return buildRouterReceipt({
+      sessionId,
+      tier: info.tier,
+      turns,
+      sessions,
+      accounts,
+      generatedAt: nowIso(),
+    });
+  };
+
+  /**
+   * A create that carries `router`: plan it here, then create the chat on the
+   * plan's coordinator. From a router chat (the parent), make a helper with
+   * one fence pick instead. A caller that named a setup (a Custom provider or
+   * a stored key) keeps it: the named model wins.
+   */
+  const resolveDaexRouterCreate = async (
+    createArgs: AgentChatCreateArgs,
+    launcherSessionId: string | null,
+  ): Promise<AgentChatCreateArgs & Pick<AgentChatCreateInternalArgs, "routerSession" | "routerHelper">> => {
+    const { router: rawRouter, ...rest } = createArgs;
+    const request = normalizeDaexRouterCreateRequest(rawRouter);
+    if (!request) return rest;
+    if (rest.presetId?.trim() || rest.credentialId?.trim()) {
+      logger.info("agent_chat.router_skipped_named_setup", { presetId: rest.presetId ?? null, credentialId: rest.credentialId ? "set" : null });
+      return rest;
+    }
+    const parentId = rest.orchestrationParentSessionId?.trim() || launcherSessionId;
+    const parentInfo = daexRouterInfoOf(parentId);
+    // A Router helper that starts a chat with --router makes another helper at
+    // its own tier: it never gets a coordinator plan of its own, so no chat
+    // under a Low Router chat can climb to Medium or High.
+    const parentHelper = parentInfo || !parentId
+      ? null
+      : routerHelperBySession.get(parentId) ?? readPersistedState(parentId)?.routerHelper ?? null;
+    const applyRoute = (route: { provider: AgentChatProvider; modelId: string; reasoningEffort: string | null }) => {
+      const next: Record<string, unknown> = { ...rest };
+      if (route.provider !== rest.provider) for (const field of ROUTER_PROVIDER_SPECIFIC_CREATE_FIELDS) delete next[field];
+      return {
+        ...(next as AgentChatCreateArgs),
+        provider: route.provider,
+        model: route.modelId,
+        modelId: route.modelId,
+        reasoningEffort: route.reasoningEffort,
+        // The routed model is the plan's, not the person's next default.
+        rememberLaunchDefaults: false,
+      };
+    };
+    if (request.mainModelId) {
+      // An agent that names a helper's model gets that model as named: a
+      // helper never gets a coordinator plan of its own.
+      if ((parentInfo || parentHelper) && parentId) return rest;
+      // `--model opus` names an alias; the plan needs the model's id. The
+      // chat runs in the model's own app, as the create decides below.
+      const mainDescriptor = resolveModelDescriptor(request.mainModelId);
+      const plan = await planDaexRouter({
+        tier: request.tier,
+        task: request.task ?? null,
+        laneId: rest.laneId,
+        mainModelId: mainDescriptor?.id ?? request.mainModelId,
+        mainProvider: mainDescriptor ? resolveProviderGroupForModel(mainDescriptor) : rest.provider,
+        mainReasoningEffort: rest.reasoningEffort ?? null,
+      });
+      // The person's pick runs as sent: its app, model, effort and options.
+      return { ...rest, routerSession: { tier: request.tier, plan } };
+    }
+    if ((parentInfo || parentHelper) && parentId) {
+      const pick = await pickDaexRouterHelper(parentInfo
+        ? { parentSessionId: parentId, task: request.task ?? "" }
+        : { tier: parentHelper!.tier, task: request.task ?? "" });
+      logger.info("agent_chat.router_helper_picked", { parentSessionId: parentId, tier: pick.tier, taskKind: pick.taskKind, modelId: pick.route.modelId, nested: !parentInfo });
+      return { ...applyRoute(pick.route), routerHelper: { tier: pick.tier, taskKind: pick.taskKind } };
+    }
+    // The person picks the main model; Router picks the helpers and backups.
+    // A create that names no main model runs the model it was sent with.
+    const sentModelId = rest.modelId?.trim() || rest.model?.trim();
+    if (!sentModelId) {
+      throw new Error(`${BRAND.NAME} Router needs the main model: pick one, and Router picks the helpers.`);
+    }
+    return resolveDaexRouterCreate({ ...createArgs, router: { ...request, mainModelId: sentModelId } }, launcherSessionId);
+  };
+
+  /**
+   * A Router chat moves to the plan's backup coordinators when its own plan
+   * reaches its limit, and returns once that limit resets. A step this
+   * machine cannot run is left out; a chat whose provider has no chain keeps
+   * none. Never fails the create.
+   */
+  const applyDaexRouterFallbackChain = (sessionId: string, fallbacks: readonly DaexRouterRoute[]): void => {
+    const steps = fallbacks
+      .filter((route) => getModelById(route.modelId) != null)
+      .slice(0, FALLBACK_CHAIN_MAX_STEPS)
+      .map((route) => ({ modelId: route.modelId, reasoningEffort: route.reasoningEffort }));
+    if (!steps.length) return;
+    try {
+      chatFallbackChains.set({ sessionId, chain: { steps, end: "wait", returnWhenReset: true } });
+      logger.info("agent_chat.router_fallback_chain_set", { sessionId, steps: steps.map((step) => step.modelId) });
+    } catch (error) {
+      logger.info("agent_chat.router_fallback_chain_skipped", { sessionId, error: getErrorMessage(error) });
+    }
+  };
+
   const createSession = async (args: AgentChatCreateArgs): Promise<AgentChatSession> => {
     // A caller-sent `launchedBySessionId` is dropped here: lineage comes only
     // from the RPC-stamped runtime actor, never from the payload.
+    // `routerSession` and `routerHelper` are this service's own: only a
+    // router plan made here sets them, never a caller.
     const {
       launchedBySessionId: _callerSentLaunchedBy,
       agentLaunched: _callerSentAgentLaunched,
+      routerSession: _callerSentRouterSession,
+      routerHelper: _callerSentRouterHelper,
       noParent: requestedNoParent,
       ...publicArgs
-    } = args as AgentChatCreateArgs & { launchedBySessionId?: unknown; agentLaunched?: unknown };
+    } = args as AgentChatCreateArgs & { launchedBySessionId?: unknown; agentLaunched?: unknown; routerSession?: unknown; routerHelper?: unknown };
     const actor = publicArgs.runtimeActor;
     // A snapshot is written into the account's preset list, which is the
     // user's to change: an agent's create runs on the list as it stands.
@@ -60358,12 +60868,21 @@ export function createAgentChatService(args: {
     // of every new chat, so a named id alone no longer means a warm draft.
     const warmDraft = Boolean(requestedId && draftWarmups.has(requestedId));
     const steps: Record<string, number> = {};
+    // DAEX Router: plan on this machine and create on the plan's route.
+    // `--no-parent` asks for a chat of its own, so it is never a helper of the
+    // router chat that ran it: it plans at its own tier.
+    const routerLauncherId = noParent ? null : launchedBySessionId ?? (actor?.kind === "agent" ? actor.chatSessionId?.trim() || null : null);
+    const routedArgs = publicArgs.router
+      ? await resolveDaexRouterCreate(publicArgs, routerLauncherId)
+      : publicArgs;
     const created = await createSessionInternal({
-      ...publicArgs,
+      ...routedArgs,
       launchedBySessionId,
       ...(agentLaunched ? { agentLaunched } : {}),
       refuseFreeModelUnderParent: true,
     }, steps);
+    const routerFallbacks = (routedArgs as Pick<AgentChatCreateInternalArgs, "routerSession">).routerSession?.plan.fallbacks ?? [];
+    if (routerFallbacks.length) applyDaexRouterFallbackChain(created.id, routerFallbacks);
     // Send timing for a new chat (Enter to first word): when the create came
     // in and how long it took, next to `agent_chat.send_timing`. Each step is
     // ms after `receivedAtMs`.
@@ -81394,6 +81913,8 @@ export function createAgentChatService(args: {
       ...((liveSession ? liveSession.provider === "codex" && liveSession.codexDaybreak : persisted?.provider === "codex" && persisted.codexDaybreak) === true
         ? { codexDaybreak: true }
         : {}),
+      // DAEX Router's tier and plan: the chip and the receipt on every client.
+      ...((liveSession?.router ?? persisted?.router) ? { router: (liveSession?.router ?? persisted?.router)! } : {}),
       ...(codexServiceTier !== undefined ? { codexServiceTier } : {}),
       ...(codexEffectiveCollaborationMode ? { codexEffectiveCollaborationMode } : {}),
       ...(liveCodexRuntime && codexEffectiveCollaborationMode === null
@@ -91441,6 +91962,8 @@ export function createAgentChatService(args: {
       || args.identityKey
       || args.automationId?.trim()
       || (args.surface && args.surface !== "work")
+      // DAEX Router picks the app at create; a warm placeholder would be the wrong one.
+      || args.router
     ) {
       return { warming: false, reason: "unsupported_launch" };
     }
@@ -97685,6 +98208,10 @@ ${schedule.prompt}`
     postQuietNotice,
     getAvailableModels,
     getModelCatalog,
+    // DAEX Router (`router/routerPlanner.ts`): plan, one helper pick, and a chat's receipt.
+    planRouter: planDaexRouter,
+    pickRouterHelper: pickDaexRouterHelper,
+    getRouterReceipt: getDaexRouterReceipt,
     getSlashCommands,
     listClaudePlugins,
     listCodexPlugins,

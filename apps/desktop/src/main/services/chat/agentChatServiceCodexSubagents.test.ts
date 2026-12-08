@@ -16,6 +16,41 @@ import { describe, expect, it, test, vi } from "vitest";
 
 describe("createAgentChatService", () => {
   describe("Codex subagents and usage", () => {
+    it("closes running subagents when the chat moves to another provider", async () => {
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({
+        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+      });
+      const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      await service.sendMessage({ sessionId: session.id, text: "Run a parallel code search." }, { awaitDispatch: true });
+      await waitForEvent(events, (event): event is AgentChatEventEnvelope =>
+        event.event.type === "status" && event.event.turnId === "turn-1");
+      mockState.emitCodexPayload({
+        jsonrpc: "2.0",
+        method: "item/started",
+        params: {
+          turnId: "turn-1",
+          item: { id: "collab-1", type: "collabToolCall", tool: "spawn_agent", newThreadId: "agent-thread-1", prompt: "Inspect the renderer" },
+        },
+      });
+      await waitForEvent(events, (event): event is AgentChatEventEnvelope => event.event.type === "subagent_started");
+      // The subagent outlives the parent's turn, as after a usage limit.
+      mockState.emitCodexPayload({
+        jsonrpc: "2.0",
+        method: "turn/completed",
+        params: { threadId: "thread-1", turn: { id: "turn-1", status: "failed", error: { message: "limit" } } },
+      });
+      await waitForEvent(events, (event): event is AgentChatEventEnvelope =>
+        event.event.type === "done" && event.event.turnId === "turn-1");
+
+      await service.updateSession({ sessionId: session.id, modelId: "anthropic/claude-haiku-5-5" });
+
+      await waitForEvent(events, (event): event is AgentChatEventEnvelope =>
+        event.event.type === "subagent_result"
+        && event.event.taskId === "agent-thread-1"
+        && event.event.status === "stopped");
+    });
+
     it("interrupts active Codex subagents and ignores updates after child abort", async () => {
       const events: AgentChatEventEnvelope[] = [];
       const { service } = createService({

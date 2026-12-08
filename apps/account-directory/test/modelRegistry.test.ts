@@ -5,25 +5,38 @@ import {
   AA_LEADERBOARD_URL,
   AA_MEDIA_URLS,
   AA_MODELS_URL,
+  BUG_HUNT_URL,
+  bugHuntHarness,
   handleModelRegistryRequest,
   MIN_AA_MODELS,
   MODEL_REGISTRY_KEEP_SNAPSHOTS,
   MODELS_DEV_URL,
+  mergeArtificialAnalysisModels,
   parseArtificialAnalysisAgents,
+  parseArtificialAnalysisLeaderboard,
   parseArtificialAnalysisModels,
+  parseArtificialAnalysisVariantIndex,
+  parseBugHuntRuns,
   parseModelsDevPrices,
+  parseT3Usage,
   refreshModelRegistry,
+  releaseNameIndex,
+  releaseSlugFor,
   runModelRegistryCron,
+  summarizeT3Usage,
+  T3_USAGE_URL,
   type ModelRegistryEnv,
 } from "../src/modelRegistry";
-import type { ModelRegistrySnapshot } from "../src/modelRegistryContract";
+import type { ModelRegistryModel, ModelRegistrySnapshot } from "../src/modelRegistryContract";
 import { FakeD1Database } from "./fakeD1";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
 
 /**
- * The fixtures are trimmed from real captures (2026-09-29): eight model
- * records and eight Coding Agent Index rows, kept in the page's own
- * `self.__next_f.push` chunk format. The model page also carries a
+ * The fixtures are trimmed from real captures, kept in the page's own
+ * `self.__next_f.push` chunk format: eight model records and eight Coding
+ * Agent Index rows (2026-09-29, the records in the 2026-12 record shape), and
+ * the leaderboard's release index and rows (2026-12-03: eight releases, nine
+ * rows, the rows split across two chunks). The model page also carries a
  * reference-stubbed repeat of one record, an outer row that contains a record,
  * a record split across two chunks, and non-ASCII text, because the real
  * payload has each of those.
@@ -39,9 +52,9 @@ const MEDIA_PAGES = {
   "speech-to-speech": fixture("aa-speech-to-speech-page.html"),
 };
 /** Rows the leaderboard fixture lists that no synthetic record page carries. */
-const LEADERBOARD_ONLY = 7;
-/** Leaderboard, records, agents, three speech leaderboards, models.dev. */
-const REFRESH_FETCHES = 7;
+const LEADERBOARD_ONLY = 9;
+/** Leaderboard, records, agents, three speech leaderboards, models.dev, T3 usage, Bug Hunt Bench. */
+const REFRESH_FETCHES = 9;
 
 const NOW = Date.UTC(2026, 8, 29, 12, 0, 0);
 const HOUR_MS = 3_600_000;
@@ -97,8 +110,10 @@ describe("Artificial Analysis parsing", () => {
       secondsPerIndexTask: expect.any(Number),
       outputTokensPerSecond: expect.any(Number),
       timeToFirstTokenSeconds: expect.any(Number),
-      price: { input: expect.any(Number), output: expect.any(Number), cacheRead: expect.any(Number), cacheWrite: expect.any(Number) },
+      // Records no longer carry the cache-write price; the merge takes it from the row.
+      price: { input: expect.any(Number), output: expect.any(Number), cacheRead: expect.any(Number), cacheWrite: null },
       profile: "record",
+      timeToFirstAnswerTokenSeconds: expect.any(Number),
     });
     const opus = bySlug.get("claude-opus-5-5")!;
     expect({
@@ -114,7 +129,7 @@ describe("Artificial Analysis parsing", () => {
       secondsPerIndexTask: 806.5411912319673,
       outputTokensPerSecond: 92.5191493491242,
       timeToFirstTokenSeconds: 692.632423122,
-      price: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+      price: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: null },
     });
   });
 
@@ -163,6 +178,121 @@ describe("Artificial Analysis parsing", () => {
   });
 });
 
+describe("Artificial Analysis leaderboard", () => {
+  const known = (slug: string, name: string, releaseSlug: string) => ({ slug, name, releaseSlug });
+  // What earlier snapshots and the record page already named. Each slug must
+  // stay put: the desktop router keys its routes on them.
+  const KNOWN = [
+    known("claude-fable-5-2", "Claude Fable 5.2 (Max, Default Fallback)", "claude-fable-5-2"),
+    // A slug AA's pattern would not give: kept as it is.
+    known("claude-opus-5-5-hi", "Claude Opus 5.5 (High, Default Fallback)", "claude-opus-5-5"),
+    known("gemini-4-neon", "Gemini 4 Neon (Xhigh)", "gemini-4-neon"),
+    // Renamed since: no effort word then, `(Max)` now.
+    known("glm-5-3-flash", "GLM-5.3-Flash", "glm-5-3-flash"),
+    // Renamed since: `(Max)` then, `(Max, Default Fallback)` now.
+    known("gpt-6-luna-top", "GPT-6 Luna (Max, old label)", "gpt-6-luna"),
+    // No longer listed, and still carried: its slug is never given to another variant.
+    known("claude-opus-5-5-low", "Claude Opus 5.4 (Low)", "claude-opus-5-4"),
+  ];
+  const index = parseArtificialAnalysisVariantIndex(LEADERBOARD_PAGE, KNOWN)!;
+
+  it.each([
+    ["Claude Fable 5.2 (Max, Default Fallback)", "claude-fable-5-2"],
+    ["Claude Opus 5.5 (High, Default Fallback)", "claude-opus-5-5-hi"],
+    ["GLM-5.3-Flash (Max)", "glm-5-3-flash"],
+    ["GPT-6 Luna (Max)", "gpt-6-luna-top"],
+    // New names: the release slug goes to the highest effort when free, the
+    // rest get the effort word.
+    ["Claude Fable 5.2 (Xhigh, Default Fallback)", "claude-fable-5-2-xhigh"],
+    ["Claude Opus 5.5 (Max, Default Fallback)", "claude-opus-5-5"],
+    ["Gemini 4 Neon (High)", "gemini-4-neon-high"],
+    ["GPT-6 Luna (Non-reasoning)", "gpt-6-luna-non-reasoning"],
+    ["Claude Sonnet 5 (Max)", "claude-sonnet-5"],
+    ["Claude Sonnet 5 (Low)", "claude-sonnet-5-low"],
+    ["Claude Opus 5.5 (Low, Default Fallback)", "claude-opus-5-5-low-default-fallback"],
+    // A row no release lists joins its own row's release.
+    ["Amazon Ergo", "amazon-ergo"],
+  ])("names %s %s", (name, slug) => {
+    expect(index.variants.get(name)?.slug).toBe(slug);
+  });
+
+  it("gives every listed variant its own slug", () => {
+    const slugs = [...index.variants.values()].map((variant) => variant.slug);
+    expect(index.variants.size).toBe(30);
+    expect(new Set(slugs).size).toBe(slugs.length);
+  });
+
+  it("maps a row's fields", () => {
+    const previous = { slug: "claude-fable-5-2-high", effort: "high", sizeClass: "large", evals: { harveyLab: 0.01, opennessIndex: 40 } };
+    const rows = parseArtificialAnalysisLeaderboard(LEADERBOARD_PAGE, index, [previous as unknown as ModelRegistryModel]);
+    expect(rows).toHaveLength(LEADERBOARD_ONLY);
+    expect(rows.find((row) => row.name === "Claude Fable 5.2 (High, Default Fallback)")).toEqual({
+      slug: "claude-fable-5-2-high",
+      releaseSlug: "claude-fable-5-2",
+      name: "Claude Fable 5.2 (High, Default Fallback)",
+      shortName: "Claude Fable 5.2 (high)",
+      creator: "Anthropic",
+      releaseDate: "2026-11-09",
+      deprecated: false,
+      effort: "high",
+      reasoning: true,
+      openWeights: false,
+      contextWindow: 1000000,
+      intelligenceIndex: 61.8723835945334,
+      intelligenceIndexEstimated: false,
+      terminalBench40: 0.595959595959596,
+      sciCode: 0.594907407407407,
+      longContextReasoning: 0.833333333333333,
+      humanitysLastExam: 0.661723818350324,
+      gpqa: null,
+      ifBench: null,
+      costPerIndexTaskUsd: 9.078414777860381,
+      secondsPerIndexTask: 893.605472964769,
+      outputTokensPerSecond: 109.49015796568,
+      timeToFirstTokenSeconds: 24.3703741332402,
+      price: { input: 8, output: 40, cacheRead: 0.2, cacheWrite: 10 },
+      profile: "leaderboard",
+      evals: {
+        // Not on the row: kept from the earlier copy.
+        opennessIndex: 40,
+        terminalBenchScience: 0.7,
+        critPt: 0.328571428571429,
+        harveyLab: 0.047222222222222214,
+        frontierCode: 0.559141,
+        automationBench: 0.7135975994544773,
+        gdpPdf: 0.218,
+        gdpvalElo: 1718.56,
+        briefcaseElo: 1676.29,
+        omniscienceAccuracy: 0.7723333333333333,
+        omniscienceIndex: 64.03333333333333,
+        omniscienceHallucinationRate: 1 - 0.42020497803806733,
+      },
+      sizeClass: "large",
+      timeToFirstAnswerTokenSeconds: 24.3703741332402,
+    });
+  });
+
+  it("fills a record from its row, and carries a previous variant only while its name or release is listed", () => {
+    const rows = parseArtificialAnalysisLeaderboard(LEADERBOARD_PAGE, index, []);
+    const row = rows.find((model) => model.slug === "claude-fable-5-2")!;
+    const record: ModelRegistryModel = { ...row, profile: "record", price: { ...row.price, cacheWrite: null }, outputTokensPerSecond: 99, evals: { mlcr: 0.4 } };
+    const carried = (slug: string, releaseSlug: string) => ({ ...row, slug, name: `${slug} (old)`, releaseSlug, deprecated: false });
+    const merged = new Map(mergeArtificialAnalysisModels([record], rows, index, [
+      carried("claude-3-opus", "claude-3-opus"),
+      carried("gone-model", "gone-release"),
+    ]).map((model) => [model.slug, model]));
+    expect(merged.get("claude-fable-5-2")).toMatchObject({
+      profile: "record",
+      outputTokensPerSecond: 99,
+      price: { ...row.price, cacheWrite: 10 },
+      evals: { ...row.evals, mlcr: 0.4 },
+    });
+    expect(merged.get("claude-3-opus")).toMatchObject({ profile: "carried", deprecated: true });
+    expect(merged.has("gone-model")).toBe(false);
+    expect(merged.size).toBe(LEADERBOARD_ONLY + 1);
+  });
+});
+
 describe("models.dev prices", () => {
   it("copies the listed channels' costs, with context tiers, and skips the rest", () => {
     const prices = parseModelsDevPrices(JSON.parse(MODELS_DEV));
@@ -178,9 +308,108 @@ describe("models.dev prices", () => {
   });
 });
 
+describe("T3 Code usage and Bug Hunt Bench", () => {
+  const release = (name: string, releaseSlug: string) => ({ name, releaseSlug, shortName: null }) as unknown as ModelRegistryModel;
+  const MODELS = [
+    release("Claude Opus 5.5 (High, Default Fallback)", "claude-opus-5-5"),
+    release("Claude 4.5 Haiku (Reasoning)", "claude-4-5-haiku"),
+    release("GPT-6 Sol (High)", "gpt-6-sol"),
+    release("GPT-6 Sol (Daybreak Blue, max)", "gpt-6-sol-daybreak-blue"),
+    release("GPT-6 Luna (High)", "gpt-6-luna"),
+    release("Amazon Ergo", "amazon-ergo"),
+    release("DeepSeek V4 Flash 0731 (Max)", "deepseek-v4-flash"),
+    release("Gemma 4 31B (Reasoning)", "gemma-4-31b"),
+    release("Qwen3.8-Flash-Next", "qwen3-8-flash-next"),
+    release("Claude Sonnet 5.5 (High)", "claude-sonnet-5-5"),
+  ];
+
+  it.each([
+    ["Opus 5.5", "claude-opus-5-5"],
+    ["Haiku 4.5", "claude-4-5-haiku"],
+    // Two releases' names reduce to it; the one whose slug spells it wins.
+    ["GPT-6 Sol", "gpt-6-sol"],
+    ["Ergo 1.0", "amazon-ergo"],
+    ["DeepSeek V4-Flash", "deepseek-v4-flash"],
+    ["Gemma 4 31B 4-bit", "gemma-4-31b"],
+    ["Qwen3.8-Flash", null],
+    ["Grok 4.7", null],
+  ])("maps the display name %s to release %s", (name, releaseSlug) => {
+    expect(releaseSlugFor(name, releaseNameIndex(MODELS))).toBe(releaseSlug);
+  });
+
+  it.each([
+    ["Claude Code", "claude"],
+    ["Codex CLI", "codex"],
+    ["Antigravity CLI", "antigravity"],
+    ["Grok Build CLI (ACP)", "grok"],
+    ["OpenCode / DeepSeek API", "opencode"],
+    ["Pi / DeepSeek API", "pi"],
+    ["Muse Code / Meta API", "muse"],
+    ["Muse Code / OpenRouter", null],
+    ["Claude Code / OpenRouter", null],
+    ["DeepSeek Harness / DeepSeek API", null],
+  ])("maps the bench harness %s to %s", (name, harness) => {
+    expect(bugHuntHarness(name)).toBe(harness);
+  });
+
+  const t3Row = (day: string, harness: string, model: string, terminal: number, extra: Record<string, number> = {}) => ({
+    day, harness, model, terminal, completed: terminal, failed: 0, interrupted: 0,
+    subagentTurns: 0, subagents: 0, timedTurns: terminal, durationMs: terminal * 100_000, ...extra,
+  });
+
+  it("sums each app and model over the days, with shares of every real turn", () => {
+    const days = parseT3Usage({
+      schemaVersion: 4,
+      metrics: [
+        t3Row("2026-11-01", "claudeAgent", "Opus 5.5", 600, { completed: 570, failed: 12, interrupted: 18, subagentTurns: 600, subagents: 60, timedTurns: 570, durationMs: 570 * 200_000 }),
+        t3Row("2026-11-02", "claudeAgent", "Opus 5.5", 200, { completed: 190, failed: 4, interrupted: 6, subagentTurns: 200, subagents: 20, timedTurns: 190, durationMs: 190 * 200_000 }),
+        // Counted in the shares, never rows of their own.
+        t3Row("2026-11-01", "claudeAgent", "Unreported model", 200),
+        t3Row("2026-11-01", "codex", "Other models", 100),
+        t3Row("2026-11-01", "other", "Opus 5.5", 500),
+        // Under the row minimum.
+        t3Row("2026-11-02", "devin", "Opus 5.5", 50),
+        t3Row("2026-11-01", "codex", "GPT-6 Luna", 300),
+        t3Row("2026-11-02", "githubCopilot", "Sonnet 5.5", 250),
+      ],
+    });
+    const window = { from: "2026-11-01", to: "2026-11-02" };
+    expect(summarizeT3Usage(days, MODELS)).toEqual([
+      { harness: "claude", model: "Opus 5.5", releaseSlug: "claude-opus-5-5", turns: 800, shareOfHarness: 0.8, shareOfAll: 0.3636, interruptRate: 0.03, failRate: 0.02, subagentShare: 0.1, secondsPerTurn: 200, ...window },
+      { harness: "codex", model: "GPT-6 Luna", releaseSlug: "gpt-6-luna", turns: 300, shareOfHarness: 0.75, shareOfAll: 0.1364, interruptRate: 0, failRate: 0, subagentShare: null, secondsPerTurn: 100, ...window },
+      { harness: "copilot", model: "Sonnet 5.5", releaseSlug: "claude-sonnet-5-5", turns: 250, shareOfHarness: 1, shareOfAll: 0.1136, interruptRate: 0, failRate: 0, subagentShare: null, secondsPerTurn: 100, ...window },
+    ]);
+  });
+
+  it("takes each arm's medians over its live runs only, and its cost from list prices and bills", () => {
+    const csv = [
+      "row_status,model,harness,effort,date,fixed_of_105,wall_min,cost_usd,cost_kind,note",
+      "live,GPT-6 Luna,Codex CLI,high,2026-11-01,50,40,10,list,",
+      'live,GPT-6 Luna,Codex CLI,high,2026-11-03,60,,30,floor,"slow, ""retried""\nonce"',
+      "live,GPT-6 Luna,Codex CLI,high,2026-11-02,58,44,20,bill,",
+      "superseded,GPT-6 Luna,Codex CLI,high,2026-10-01,10,5,1,list,",
+      "harness_comparison,GPT-6 Luna,Codex CLI,high,2026-10-02,10,5,1,list,",
+      "live,Opus 5.5,Claude Code / OpenRouter,,2026-11-05,40,90,,unknown,",
+    ].join("\r\n");
+    expect(parseBugHuntRuns(csv, MODELS)).toEqual([
+      { harness: "codex", harnessName: "Codex CLI", model: "GPT-6 Luna", releaseSlug: "gpt-6-luna", effort: "high", runs: 3, fixed: 58, wallMinutes: 42, costUsd: 15, latestRunDate: "2026-11-03" },
+      { harness: null, harnessName: "Claude Code / OpenRouter", model: "Opus 5.5", releaseSlug: "claude-opus-5-5", effort: null, runs: 1, fixed: 40, wallMinutes: 90, costUsd: null, latestRunDate: "2026-11-05" },
+    ]);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Refresh and route
 // ---------------------------------------------------------------------------
+
+const T3_USAGE = JSON.stringify({
+  schemaVersion: 4,
+  metrics: [
+    { day: "2026-09-27", harness: "claudeAgent", model: "Opus 5.5", terminal: 900, completed: 880, failed: 10, interrupted: 10, subagentTurns: 900, subagents: 90, timedTurns: 880, durationMs: 88_000_000 },
+    { day: "2026-09-27", harness: "claudeAgent", model: "Unreported model", terminal: 100, completed: 100, failed: 0, interrupted: 0, subagentTurns: 0, subagents: 0, timedTurns: 0, durationMs: 0 },
+  ],
+});
+const BUG_HUNT = "row_status,model,harness,effort,date,fixed_of_105,wall_min,cost_usd,cost_kind\nlive,Opus 5.5,Claude Code,max,2026-09-20,55,60,40,list\n";
 
 /** A model page with `count` records, in the page's chunk format. */
 function syntheticModelsPage(count: number, tag = "a"): string {
@@ -190,7 +419,6 @@ function syntheticModelsPage(count: number, tag = "a"): string {
     slug: `model-${tag}-${String(index).padStart(3, "0")}`,
     name: `Model ${tag} ${index}`,
     shortName: `Model ${tag} ${index}`,
-    intelligenceIndexIsEstimated: false,
     intelligenceIndex: template.intelligenceIndex,
   }));
   return `<script>self.__next_f.push([1,${JSON.stringify(`3:${JSON.stringify(records)}\n`)}])</script>`;
@@ -198,7 +426,7 @@ function syntheticModelsPage(count: number, tag = "a"): string {
 
 type Source = string | number | Error;
 
-function sources(overrides: Partial<Record<"models" | "leaderboard" | "agents" | "modelsDev", Source>> = {}) {
+function sources(overrides: Partial<Record<"models" | "leaderboard" | "agents" | "modelsDev" | "t3Usage" | "bugHunt", Source>> = {}) {
   const table: Record<string, Source> = {
     [AA_MODELS_URL]: overrides.models ?? syntheticModelsPage(MIN_AA_MODELS),
     [AA_CODING_AGENTS_URL]: overrides.agents ?? AGENTS_PAGE,
@@ -207,6 +435,8 @@ function sources(overrides: Partial<Record<"models" | "leaderboard" | "agents" |
     [AA_MEDIA_URLS["text-to-speech"]]: MEDIA_PAGES["text-to-speech"],
     [AA_MEDIA_URLS["speech-to-text"]]: MEDIA_PAGES["speech-to-text"],
     [AA_MEDIA_URLS["speech-to-speech"]]: MEDIA_PAGES["speech-to-speech"],
+    [T3_USAGE_URL]: overrides.t3Usage ?? T3_USAGE,
+    [BUG_HUNT_URL]: overrides.bugHunt ?? BUG_HUNT,
   };
   const calls: string[] = [];
   const fetchImpl = (async (input: RequestInfo | URL) => {
@@ -235,17 +465,44 @@ function newest(env: { DB: FakeD1Database }): ModelRegistrySnapshot {
 }
 
 describe("refreshModelRegistry", () => {
-  it("stores a snapshot from both sources", async () => {
+  it("stores a snapshot from every source, and keeps T3's days past its 30-day window", async () => {
     const env = makeEnv();
+    env.DB.t3UsageDaily.set("2025-08-01|codex|GPT-6 Luna", []);
+    env.DB.t3UsageDaily.set("2025-09-01|codex|GPT-6 Luna", []);
     const result = await refreshModelRegistry(env, { now: () => NOW, fetchImpl: sources().fetchImpl });
-    expect(result).toMatchObject({ stored: true, models: MIN_AA_MODELS + LEADERBOARD_ONLY, agents: 8 });
+    expect(result).toMatchObject({ stored: true, models: MIN_AA_MODELS + LEADERBOARD_ONLY, agents: 8, usage: 1, bugHunt: 1 });
     const snapshot = newest(env);
-    expect(snapshot.sources).toEqual({
-      artificialAnalysis: { fetchedAt: new Date(NOW).toISOString(), ok: true },
-      modelsDev: { fetchedAt: new Date(NOW).toISOString(), ok: true },
-      media: { fetchedAt: new Date(NOW).toISOString(), ok: true },
-    });
+    const fresh = { fetchedAt: new Date(NOW).toISOString(), ok: true };
+    expect(snapshot.sources).toEqual({ artificialAnalysis: fresh, modelsDev: fresh, media: fresh, t3Usage: fresh, bugHunt: fresh });
     expect(Object.keys(snapshot.prices).sort()).toEqual(["anthropic", "openai"]);
+    expect(snapshot.usage).toMatchObject([{ harness: "claude", releaseSlug: "claude-opus-5-5", turns: 900, shareOfHarness: 0.9 }]);
+    expect(snapshot.bugHunt).toMatchObject([{ harness: "claude", releaseSlug: "claude-opus-5-5", fixed: 55 }]);
+    // Both days of the file, the unreported turns too; a day over 400 days old is gone.
+    expect([...env.DB.t3UsageDaily.keys()].sort()).toEqual([
+      "2025-09-01|codex|GPT-6 Luna",
+      "2026-09-27|claudeAgent|Opus 5.5",
+      "2026-09-27|claudeAgent|Unreported model",
+    ]);
+  });
+
+  it.each([
+    ["T3 answers an error", { t3Usage: 500 }, "t3Usage", "http_500"],
+    ["T3 changes its schema", { t3Usage: JSON.stringify({ schemaVersion: 5, metrics: [] }) }, "t3Usage", "schema_5"],
+    ["the bench drops a column", { bugHunt: "model,harness\nOpus 5.5,Claude Code\n" }, "bugHunt", "columns_missing:row_status,effort,date,fixed_of_105,wall_min,cost_usd,cost_kind"],
+    ["the bench has no live run", { bugHunt: BUG_HUNT.replace("live", "superseded") }, "bugHunt", "rows_none"],
+  ] as const)("keeps the previous rows when %s, and still stores fresh Artificial Analysis data", async (_case, failure, source, error) => {
+    const env = makeEnv();
+    await refreshModelRegistry(env, { now: () => NOW, fetchImpl: sources().fetchImpl });
+    const before = newest(env);
+
+    const later = NOW + 25 * HOUR_MS;
+    const result = await refreshModelRegistry(env, { now: () => later, fetchImpl: sources(failure).fetchImpl });
+    expect(result.stored).toBe(true);
+    const after = newest(env);
+    const rows = source === "t3Usage" ? "usage" : "bugHunt";
+    expect(after[rows]).toEqual(before[rows]);
+    expect(after.sources[source]).toEqual({ fetchedAt: before.sources[source]!.fetchedAt, ok: false, error });
+    expect(after.sources.artificialAnalysis).toEqual({ fetchedAt: new Date(later).toISOString(), ok: true });
   });
 
   // Fresh data needs MIN_AA_MODELS between the leaderboard and the record page,

@@ -548,6 +548,11 @@ struct WorkChatSummaryRenderContext: Equatable {
   /// screen it drives (`workRemoteWorkDevices`): their pills sit beside the
   /// lane's own tools.
   var remoteDevices: [WorkRemoteWorkDevice] = []
+  /// The chat's id, and DAEX Router's plan when Router started it: the
+  /// composer's "Router" chip opens the plan and reads the receipt
+  /// from the chat's own machine. Nil for every other chat.
+  var sessionId: String? = nil
+  var router: AgentChatRouterInfo? = nil
 
   init(_ summary: AgentChatSessionSummary?, parentTitle: String? = nil) {
     guard let summary else {
@@ -603,6 +608,8 @@ struct WorkChatSummaryRenderContext: Equatable {
     self.compactFirstSupported = summary.compactionIdleMode != nil
     self.manualCompactAvailable = summary.manualCompactAvailable == true
     self.isAvailable = true
+    self.sessionId = summary.sessionId
+    self.router = summary.routerInfo
     self.provider = summary.provider
     self.model = summary.model
     self.modelId = summary.modelId

@@ -17,6 +17,7 @@ import { AppleDevicesSection } from "./AppleDevicesSection";
 import { AndroidDevicesSection } from "./AndroidDevicesSection";
 import { ModernPage, SettingsColumn, SettingsSectionRail, type SettingsTone } from "./primitives";
 import { ChatSection } from "./ChatSection";
+import { WebDaexRouterSection } from "./DaexRouterSection";
 import { KeyboardPage } from "./keyboard/KeyboardPage";
 import { BudgetCapSettings } from "./BudgetCapEditor";
 import { AdeCliSection } from "./AdeCliSection";
@@ -209,9 +210,14 @@ function AgentsTabContent() {
 
   if (isWebClientMode()) {
     return (
-      <WebSettingsSection entryIds={["agents.accounts"]}>
-        <WebAiAccountsPage />
-      </WebSettingsSection>
+      <ModernPage>
+        <WebSettingsSection entryIds={["agents.accounts"]}>
+          <WebAiAccountsPage />
+        </WebSettingsSection>
+        <WebSettingsSection entryIds={["agents.daex-router"]}>
+          <WebDaexRouterSection />
+        </WebSettingsSection>
+      </ModernPage>
     );
   }
 
@@ -404,9 +410,9 @@ function IntegrationsTabContent({
 }
 
 /**
- * The web client's whole Providers tab: the connected machine's Claude and
- * Codex logins. Every other provider control signs in or reads files on that
- * machine, which a browser cannot do, so the tab shows only these two panels.
+ * The web client's logins on the Providers tab: the connected machine's Claude
+ * and Codex. Every other provider control signs in or reads files on that
+ * machine, which a browser cannot do, so these two panels are all it shows of them.
  */
 function WebAiAccountsPage() {
   return (

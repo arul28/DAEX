@@ -17472,6 +17472,9 @@ final class SyncService: ObservableObject {
     pendingDisplayName: String? = nil,
     presetId: String? = nil,
     instanceId: String? = nil,
+    /// DAEX Router: `model` runs the chat as sent and the lane's machine adds
+    /// the helper models and backup plans. Nil for any other chat.
+    router: WorkDaexRouterCreate? = nil,
     /// A start's own id for this create, kept across its Retry: the host's
     /// ledger answers a repeat by the first create's result. Nil makes one.
     commandId requestedCommandId: String? = nil
@@ -17504,7 +17507,8 @@ final class SyncService: ObservableObject {
       computerUse: computerUse,
       requestedCwd: requestedCwd,
       presetId: presetId,
-      instanceId: instanceId
+      instanceId: instanceId,
+      router: router
     )
     // Offline: queue the create with a stable command id and record a snapshot
     // so the Work list shows a "Pending sync" row until the queued command
@@ -17676,7 +17680,8 @@ final class SyncService: ObservableObject {
     computerUse: RemoteJSONValue?,
     requestedCwd: String?,
     presetId: String?,
-    instanceId: String? = nil
+    instanceId: String? = nil,
+    router: WorkDaexRouterCreate? = nil
   ) -> ([String: Any], String) {
     let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
     var args: [String: Any] = [
@@ -17694,6 +17699,11 @@ final class SyncService: ObservableObject {
     // crosses. Claude and Codex are the only providers with more than one.
     if let instanceId, !instanceId.isEmpty {
       args["instanceId"] = instanceId
+    }
+    // `AgentChatCreateArgs.router` (`shared/daexRouter.ts`). An older brain
+    // ignores it and starts the chat with no helpers.
+    if let router {
+      args["router"] = router.wire
     }
     if let reasoningEffort, !reasoningEffort.isEmpty {
       args["reasoningEffort"] = reasoningEffort

@@ -339,8 +339,19 @@ names each field and its units.
   name match.
 - `prices`: models.dev per-token prices for each channel in
   `MODEL_REGISTRY_PRICE_CHANNELS`, with context tiers.
-- `sources`: per source (`artificialAnalysis`, `modelsDev`, `media`), the
-  last read and whether it worked.
+- `usage`: real use per app and model from T3 Code's public telemetry
+  (`https://slopalytics.com/data/t3-usage.json`), summed over its 30 days.
+  T3 scales each day to 100,000 turns, so `turns` is in those units. Shares
+  count every turn (unreported models, the tail and T3's `other` apps too);
+  rows need 200 turns. `Unreported model`, `Other models`, `Mixed models` and
+  the `other` app are never rows.
+- `bugHunt`: Bug Hunt Bench arms (model × app × effort; MIT,
+  `results/runs.csv`), medians over `live` runs; cost only from `list` or
+  `bill`. A routed path (`Claude Code / OpenRouter`) has `harness: null`.
+  `releaseSlug` on both comes from a name match against the snapshot's own
+  releases (vendor word optional), never a guess.
+- `sources`: per source (`artificialAnalysis`, `modelsDev`, `media`,
+  `t3Usage`, `bugHunt`), the last read and whether it worked.
 
 **Rules:**
 
@@ -350,7 +361,8 @@ names each field and its units.
 - **Sources.** Artificial Analysis has no API. A refresh reads
   `/leaderboards/models`, one model page, `/agents/coding-agents` and the three
   speech leaderboards (six fetches), with the user agent
-  `ADE model registry (+https://ade-app.dev)`. A leaderboard row's effort
+  `ADE model registry (+https://ade-app.dev)`. T3 usage and the bench CSV
+  are two more fetches. A leaderboard row's effort
   comes from the previous snapshot's slug, else the name, else none. Prices
   come from `https://models.dev/api.json`. Anything that shows the data
   carries `MODEL_REGISTRY_AA_ATTRIBUTION`.
@@ -364,13 +376,18 @@ names each field and its units.
 - **Failure isolation.** A source that fails (HTTP error, fewer than 100
   variants, no agent rows, bad JSON, no channel) keeps its previous data with
   `ok: false` and the reason. The model page, the agents page and each speech
-  leaderboard fail apart. Nothing is stored when both Artificial Analysis and
-  models.dev fail. Each refresh logs `model_registry_refresh` with counts; a
+  leaderboard fail apart, and so do T3 usage and the bench, which never
+  decide whether a snapshot is stored. Nothing is stored when both
+  Artificial Analysis and models.dev fail. Each refresh logs `model_registry_refresh` with counts; a
   parser break shows as `artificialAnalysisError` or `mediaError`. A partial
   refresh counts as the day's refresh.
 - **Size.** A snapshot is under 1 MB; the Worker refuses one over 1.9 MB
   (D1's row cap is 2 MB). Seven are kept. `limits.cpu_ms` stays unset.
-- **Migration** `0013_model_registry.sql`. Until the first refresh (at most a
+- **History.** T3 serves only 30 days, so each refresh upserts the file's
+  days into `t3_usage_daily` (day × T3 harness × model, counts in T3's
+  units) and deletes days older than 400 in the same batch. A failed write
+  marks `t3Usage` `ok: false` (`history: ...`) but keeps the fresh rows.
+- **Migration** `0013_model_registry.sql`; `0101_t3_usage_daily.sql`. Until the first refresh (at most a
   minute after a deploy with `MODEL_REGISTRY_REFRESH` on), the route answers
   `503`. To look at the store:
 

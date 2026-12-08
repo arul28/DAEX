@@ -1496,6 +1496,20 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     group: "Connections",
   },
   {
+    id: "agents.daex-router",
+    label: `${BRAND.NAME} Router`,
+    keywords: ["router", "route", "auto", "model", "helper", "coordinator", "blocked", "cheaper", "spend", "cost", "account"],
+    tab: "agents",
+    anchor: "daex-router",
+    // One row in the account store (`router.settings`), so every computer and
+    // the phone read the same apps and blocked models.
+    scope: "account",
+    // The hosted web client reads and writes the row through the connected
+    // machine (`chat.getRouterSettings` / `chat.setRouterSettings`).
+    web: "account",
+    group: `${BRAND.NAME} Router`,
+  },
+  {
     id: "agents.scheduled-work",
     label: "Pause all scheduled work",
     keywords: ["background work", "jobs", "cron", "wakeup", "loop", "schedule", "pause"],

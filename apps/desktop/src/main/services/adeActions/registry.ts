@@ -1,5 +1,6 @@
 import { normalizeCompactionSettings } from "../../../shared/compactionSettings";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
+import { DAEX_ROUTER_SETTING_KEY, DAEX_ROUTER_SETTING_SCOPE, normalizeDaexRouterSettings } from "../../../shared/daexRouter";
 import { CLOUD_DEFAULT_TIER_SETTING_KEY } from "../../../shared/cloudTiers";
 import { getProviderMachineSettingsSnapshot, updateProviderMachineSettings } from "../ai/providerMachineSettings";
 import type { ProviderMachineSettingsUpdate } from "../../../shared/providerMachineSettings";
@@ -1186,6 +1187,17 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
     resolveSmartLinkImage: (args?: unknown) => {
       const url = asActionRecord(args).url;
       return resolveSmartLinkImage({ url: typeof url === "string" ? url : "" });
+    },
+    // DAEX Router's settings: one account row (scope `all`), the same on
+    // every machine. Normalized both ways so a bad write cannot widen it.
+    getRouterSettings: () =>
+      normalizeDaexRouterSettings(runtime.accountSettingsStore?.get(DAEX_ROUTER_SETTING_SCOPE, DAEX_ROUTER_SETTING_KEY)),
+    setRouterSettings: (args?: unknown) => {
+      const store = requireService(runtime.accountSettingsStore, "Account settings are not available on this computer.");
+      const record = asActionRecord(args);
+      const next = normalizeDaexRouterSettings(record.settings ?? record);
+      store.set(DAEX_ROUTER_SETTING_SCOPE, DAEX_ROUTER_SETTING_KEY, next);
+      return { ok: true, settings: next };
     },
     ensureCtoSession: async (args?: { modelId?: string | null; reasoningEffort?: string | null; botId?: string | null }) => {
       // DAEX Scouts: only this project's own CTO scout lives here.

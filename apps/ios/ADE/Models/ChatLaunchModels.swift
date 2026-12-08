@@ -609,6 +609,9 @@ struct ChatLaunchChatConfig: Equatable {
   /// The provider account the host should launch on (Claude/Codex). The id is
   /// resolved against the host's own account store, like `chat.create`.
   var instanceId: String? = nil
+  /// DAEX Router on: the picked model runs the chat, and the host plans the
+  /// helpers and backup plans (`chat.create`'s `router`).
+  var router: WorkDaexRouterCreate? = nil
 }
 
 /// Everything a client needs to start a chat launch. `ChatLaunchArgs` on the
@@ -667,7 +670,8 @@ extension ChatLaunchRequest {
     isChatSession: Bool,
     cursorCloudMode: Bool,
     hostCanStartLaunch: Bool,
-    instanceId: String? = nil
+    instanceId: String? = nil,
+    router: WorkDaexRouterCreate? = nil
   ) {
     guard chatLaunchComposerShouldUseLaunch(
       isAutoCreateLane: isAutoCreateLane,
@@ -706,7 +710,8 @@ extension ChatLaunchRequest {
         copilotAutoTier: wire.copilotAutoTier,
         devinPermissionMode: wire.devinPermissionMode,
         cursorModeId: wire.cursorModeId,
-        instanceId: instanceId
+        instanceId: instanceId,
+        router: router
       ),
       projectId: projectId,
       projectRootPath: projectRootPath,

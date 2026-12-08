@@ -1,4 +1,15 @@
 import type { SlowLinkPreference } from "../shared/slowLinkMode";
+import {
+  DAEX_ROUTER_SETTING_KEY,
+  DAEX_ROUTER_SETTING_SCOPE,
+  normalizeDaexRouterSettings,
+  type DaexRouterHelperPick,
+  type DaexRouterHelperPickArgs,
+  type DaexRouterPlan,
+  type DaexRouterPlanArgs,
+  type DaexRouterReceipt,
+  type DaexRouterSettings,
+} from "../shared/daexRouter";
 import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, ProviderMachineSettingsUpdateResult } from "../shared/providerMachineSettings";
 import type { ClientUpdateGateState } from "../shared/clientUpdateGate";
 import type { CtoAccountCopyStatus, CtoAdoptAccountCopyArgs, CtoAdoptAccountCopyResult } from "../shared/ctoAccountCopy";
@@ -8542,6 +8553,36 @@ const adeBridge = {
       },
       screenshot: async (): Promise<import("../shared/quickPrompt").QuickPromptScreenshot> =>
         ipcRenderer.invoke(IPC.quickPromptPopupScreenshot),
+    },
+  },
+  // DAEX Router. A plan, a helper pick and a receipt run on the machine the
+  // pin names (the lane's or the chat's): its sign-ins, plan room and turn
+  // ledger decide. No local IPC, as with `usage.getModelCatalog`: without a
+  // runtime there is no catalog to plan from.
+  router: {
+    plan: async (args: DaexRouterPlanArgs, pin?: OpenProjectBinding | null): Promise<DaexRouterPlan | null> =>
+      callPinnedOrBoundRuntimeActionOr<DaexRouterPlan | null>(pin, "chat", "planRouter", { args }, async () => null),
+    pickHelper: async (args: DaexRouterHelperPickArgs, pin?: OpenProjectBinding | null): Promise<DaexRouterHelperPick | null> =>
+      callPinnedOrBoundRuntimeActionOr<DaexRouterHelperPick | null>(pin, "chat", "pickRouterHelper", { args }, async () => null),
+    getReceipt: async (args: { sessionId: string }, pin?: OpenProjectBinding | null): Promise<DaexRouterReceipt | null> =>
+      callPinnedOrBoundRuntimeActionOr<DaexRouterReceipt | null>(pin, "chat", "getRouterReceipt", { args }, async () => null),
+    // Account-wide: the account settings store, the same row on every
+    // machine, so no pin. The brain's planner reads the same cache file.
+    getSettings: async (): Promise<DaexRouterSettings> => {
+      const result = await ipcRenderer.invoke(IPC.accountSettingsGet, {
+        scope: DAEX_ROUTER_SETTING_SCOPE,
+        key: DAEX_ROUTER_SETTING_KEY,
+      }) as AccountSettingsResult<unknown> | null;
+      if (!result || result.ok !== true) throw new Error(result?.message ?? "Account settings are not available.");
+      return normalizeDaexRouterSettings(result.value);
+    },
+    setSettings: async (settings: DaexRouterSettings): Promise<{ ok: boolean; error?: string }> => {
+      const result = await ipcRenderer.invoke(IPC.accountSettingsSet, {
+        scope: DAEX_ROUTER_SETTING_SCOPE,
+        key: DAEX_ROUTER_SETTING_KEY,
+        value: normalizeDaexRouterSettings(settings),
+      }) as AccountSettingsResult<null> | null;
+      return result?.ok === true ? { ok: true } : { ok: false, error: result?.message ?? "Account settings are not available." };
     },
   },
   usage: {

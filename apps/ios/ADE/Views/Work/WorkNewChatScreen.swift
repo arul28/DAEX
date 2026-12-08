@@ -714,6 +714,10 @@ struct WorkNewChatScreen: View {
   /// re-derived from the curated iOS catalog — which can miss a freshly
   /// advertised fast model and wrongly hide the toggle.
   @State var selectedModelOption: WorkModelOption?
+  /// The Router switch's on/off (`WorkDaexRouter.swift`), kept on this phone
+  /// across new chats and shared with the Hub composer. The model picker's
+  /// Router row writes it.
+  @AppStorage(workDaexRouterToggleStorageKey) var daexRouterOn = false
   /// The connected machine's saved Custom harnesses
   /// (`account.getMachineInventory`). Empty against a host that does not
   /// advertise the action, which hides the picker's Custom section.
@@ -919,6 +923,29 @@ struct WorkNewChatScreen: View {
 
   /// Whether the chat starts on ADE Cloud (through the account server).
   var isCloudSelected: Bool { selectedMachineKey == ADECloudMachine.id }
+
+  /// Whether the chosen machine's brain can plan a Router chat
+  /// (`chat.planRouter`). An older machine would start it with no helpers.
+  var offersDaexRouter: Bool {
+    guard let selectedMachineKey else { return syncService.supportsRemoteAction(workDaexRouterPlanAction) }
+    return machineFleet.connection(for: selectedMachineKey)?.supportsAction(workDaexRouterPlanAction) == true
+  }
+
+  /// The Router switch: a chat (not a CLI) on a machine of the person's own
+  /// that can plan, on an app Router runs, with no saved preset.
+  var daexRouterToggle: WorkDaexRouterToggleState {
+    WorkDaexRouterToggleState(
+      on: daexRouterOn,
+      unavailable: workDaexRouterUnavailableReason(
+        cli: sessionMode == .cli,
+        cloud: isCloudSelected,
+        savedPreset: selectedPreset != nil,
+        provider: provider,
+        modelId: modelId,
+        machineCanPlan: offersDaexRouter
+      )
+    )
+  }
 
   /// What DAEX Cloud's pick means for this start (`NewChatCloudPick`).
   var cloudPick: NewChatCloudPick {
@@ -1369,6 +1396,7 @@ struct WorkNewChatScreen: View {
         cloudCatalog: isCloudSelected ? (cloudLaunches.catalog ?? .pending) : nil,
         // Free models are read and downloaded on the chosen machine only.
         freeModelsMachine: selectedMachineHost.map { WorkFreeModelsMachine.host($0) } ?? .unreachable,
+        daexRouter: daexRouterToggle,
         onSelect: { option, pickedReasoning, runtimeProvider, pickedFastMode in
           modelPickedByPerson = true
           // An older version picked by hand turns its newer-version pair down.
@@ -2331,6 +2359,7 @@ struct WorkNewChatScreen: View {
       modelName: selectedPreset?.name ?? prettyNewChatModelName(modelId),
       modelBrandKey: modelBrandKey,
       preset: selectedPreset,
+      routerOn: daexRouterToggle.active,
       busy: busy,
       // Send stays off while ADE Cloud can't take this start (the web's rule).
       canStart: !busy && !shellLaunchBusy && (isAutoCreateLane || !selectedLaneId.isEmpty) && !modelId.isEmpty && cloudPick.sendRefusal == nil,
@@ -2453,6 +2482,8 @@ private struct WorkNewChatComposerBar: View {
   /// A selected Custom harness, whose own mark and accent replace the provider
   /// mark while the composer runs on it.
   let preset: SyncMachineInventoryPreset?
+  /// DAEX Router is on for this draft: the model pill wears the DAEX mark.
+  let routerOn: Bool
   let busy: Bool
   let canStart: Bool
   let attachmentsAvailable: Bool
@@ -2568,7 +2599,8 @@ private struct WorkNewChatComposerBar: View {
           fastModeEnabled: codexFastMode,
           fastModeAllowed: fastModeAllowed,
           onOpenModelPicker: onOpenModelPicker,
-          onSelectMode: { runtimeMode = $0 }
+          onSelectMode: { runtimeMode = $0 },
+          routerOn: routerOn
         )
         .layoutPriority(-1)
       }

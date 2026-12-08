@@ -455,6 +455,180 @@ it off).
 - Known limits: burn rates count DAEX turns only, so cross-plan picks are not
   yet trustworthy.
 
+## DAEX Router
+
+The person picks the main model as always; a **DAEX Router** switch at the
+foot of the model picker (`ModelPickerRouterControl`, a new lane chat only;
+remembered on the computer; the model pill wears a small DAEX mark while it is
+on) and `daex chat create --router --model <m>` turn Router on. The picked model
+runs the chat with its effort and options, and the lane's machine adds helper
+models for each kind of work and backup plans (`router.mainModelId`,
+`findPickedModelRoute`, `namedRoutePlan` with fallbacks). Router no longer
+picks the main model: a create with no main model runs the model it was sent
+with, and the CLI asks for `--model`. The tier is internal: the helpers'
+budget (default Medium). The button is off with a reason for a CLI session, a
+saved preset or key, an app Router does not run, a free model and a maker's
+model through OpenCode's own sign-in (the switch is dimmed with the reason;
+`isRouterExcludedFreeModelId`, `isRouterVendorGatewayModel` in the shared
+contract). With no effort named, the plan prices the model's default effort,
+else medium, else high. Contract:
+`apps/desktop/src/shared/daexRouter.ts`; planner:
+`main/services/router/routerPlanner.ts`; glue in `agentChatService`
+(`planRouter`, `pickRouterHelper`, `getRouterReceipt`). The phone has the same switch
+in its model picker sheet.
+
+**What the owner's own usage showed (2026-12-07, 30 days of Claude Code
+transcripts):** the clone/install/full-test work the grunt reminder holds was
+$6 of $9,300 in main-chat spend, because a set-up repo runs one test file at a
+time. The levers that matter are backup plans (11 plan-limit stops; weekly
+limits blocked a login for 8 to 110 hours) and the model of read-only
+subagents ($3,700 of Opus subagents, most named by the agent). On three past
+Opus PR reviews, Sonnet at the same commit found the same top findings for
+about 40% of the cost. So in a Claude Router chat the `PreToolUse` hook also
+rewrites an Agent call whose brief says it edits nothing ("read-only", "findings
+only", "do not edit any files") from a dearer model to the plan's review helper
+(`daexRouterAgentModel`, `daexRouterReadOnlySubagentRoute`): the agent starts
+that subagent either way, so there is no hand-off cost. A subagent that edits,
+a `fork` and a typed subagent with no model named keep their model. Codex has
+no hook that can rewrite a spawn, so it keeps its default subagent model only;
+the other apps have no native subagent model DAEX can set.
+
+- **Fence (program):** routes of the routable apps (Claude, Codex, Cursor,
+  OpenCode, Antigravity) that are signed in on that machine and allowed in the
+  account's Router settings; never a free or DAEX Free model, a blocked model
+  (a Claude alias such as `opus` blocks every version), an unscored route, an
+  older version a newer model of its line replaces, an ultra/ultrafast
+  variant, or a maker's model through OpenCode's own sign-in to that maker
+  (`anthropic/`, `openai/`, `google/` and the like: OpenCode often holds the
+  person's subscription login there, which Anthropic and Google forbid in
+  another app; `isRouterVendorGatewayRoute`). A route is *expensive* when its
+  model's output list price is at least $10 per million tokens (the channel's
+  price, else the model's first-party price, else another channel's; or,
+  unpriced, its dearest index task is at least $2); the tier caps the effort
+  of expensive routes (never max, at any tier; an app that names no effort and
+  is priced like the model's max counts as max) and the index-task cost of one
+  step (`DAEX_ROUTER_TIER_BUDGETS`). When nothing the apps allow fits under
+  that cost cap (Antigravity alone at Low), the cheapest routes (up to 1.5×
+  the cheapest step) stand in, with a note, so a tier never leaves the person
+  with no chat.
+  Coordinator ranking now picks only the backup plans (the person picks the
+  main model). A backup must reach the tier's share of the best score; plan routes
+  rank first, metered spend only when no plan route fits, and inside a band of
+  the leader's score the smaller share of plan room wins (Low: any score in the
+  pool; High: within 0.01). Its plan must hold the whole task in every live
+  window, the 5-hour one included, after what running Router chats are still
+  expected to use (`ROUTER_JOB`: $3, $13 or $33 of real chat by the brief's
+  size, scaled by the model's price, or its steps if dearer). A plan that
+  cannot is only a later fallback; if none can, the chat starts where the most
+  fits. While a plan that also keeps 25% free can run the chat with a model
+  within 85% of the best that fits (or inside the tier's band), only such
+  roomy plans rank first; tighter plans that fit follow. Room never buys a
+  much weaker model. Helpers are fenced against the model the person picked
+  (`helpersFor`): review and large
+  edits keep the kind's band under its score and stay in the main model's own
+  app (the one the person picked; a benchmark lead never sends them to another
+  app, and with none there the main model does them), reading needs 55% of it, test
+  runs and setup 40% (commands and a report: a small model at a medium effort,
+  not xhigh at about 13 times the cost) and small edits 80%, and no helper costs more a step than it. A small
+  brief takes the cheapest well-used route over Low's floor at any tier, and a
+  brief's size moves the helper's effort (a brief mostly not in English reads
+  as medium).
+- **Old readings:** a window's reading can be hours old, so what DAEX chats used
+  on that account since it was taken is added (`withSpendSinceReading`).
+- **Plan room:** each plan account's windows come from the quota ledger,
+  held to the usage service's live readings (`readLiveUsage`): a login it no
+  longer lists drops out, and each window takes its current percent. A plan
+  with several logins (Claude, Codex) counts its best login only while smart
+  balance is on, since only then does a new chat go to the login with room;
+  with it off, only the default login's readings count
+  (`RouterLiveUsage.launchAccounts`, `liveUsageOnLaunchAccounts`, applied
+  after `withSpendSinceReading` so each login's spend lands on that login;
+  a default login with no reading yet stays listed, never stood in for by
+  another login's ledger rows). A step's
+  plan share is priced on the budget window (weekly, monthly); the 5-hour
+  window only limits how many steps fit now. A step's dollars are the mean of
+  this machine's completed turns on that app, model and effort over 30 days
+  (15 turns at least, `routerTurnCosts`); a route with fewer takes its index
+  task cost times the median real-turn-to-index ratio of the routes that have
+  them (the index task alone ran 1× to 30× a real turn). A measured burn rate counts once
+  it rests on 5 points of movement, held within 3× of the estimate (the
+  ledger misses use outside DAEX); otherwise the estimate prices it, from the
+  plan tier the login reports (ChatGPT Plus, Claude Pro/Max/Ultra, Cursor
+  Pro+/Ultra; `routerPlanValue`). A 5-hour percent is an eighth of a weekly
+  one in the estimate; a rate held at the clamp shows as estimated. A reading
+  that is not a number is dropped, one outside 0–100 is held to it. A window
+  about 95% used leaves its plan out with a note.
+- **Create:** the chat keeps the picked provider, model, effort and options;
+  the plan is stored as `session.router` (persisted, in the
+  summary, so web and phone see it). The Router instructions ride the
+  session's DAEX guidance, so they survive a restart and reach Work chats.
+  They give each route's cost (the plan share of one step and the room left,
+  else dollars a step), tell the coordinator to keep the hard parts and hand
+  long, token-heavy, low-thinking work (repo setup, installs, long test runs,
+  logs, wide searches, the same edit in many files) to a helper, and say that
+  in a Router chat this wins over a general "do it yourself" rule. They name
+  the backup plans. A model the person or a skill names still wins.
+- **Native subagents** (`daexRouterNativeSubagentRoute`): when the plan's
+  cheap grunt-work helper (below) is in the coordinator's own app, the chat's
+  own subagent tool defaults to that model: Claude through
+  `CLAUDE_CODE_SUBAGENT_MODEL` (no `_FORCE`, so a model the agent names for
+  one subagent still wins), Codex through the thread's `agents` config
+  (`default_subagent_model`, `default_subagent_reasoning_effort`). A preset
+  that pins its own subagents keeps them. Otherwise the instructions tell the
+  coordinator not to use its own subagent tool. Cursor, OpenCode and
+  Antigravity coordinators get that line: DAEX does not set their subagent
+  model.
+- **A helper must save something** (`daexRouterCheapGruntHelper`): a helper on
+  the main model itself is left out (that kind of work stays with the main
+  model), no helper costs more a step than the main model (none that cheap:
+  the main model does that work), and when no test-run or reading helper is
+  another model at least twice as cheap a step (the person picked Haiku), the
+  instructions say to do the work yourself and the reminder below never fires.
+  The reminder, the price line and the native-subagent default all name that
+  one helper.
+- **Grunt-work reminder** (`daexRouterGruntKind`,
+  `buildDaexRouterGruntReminder`): when a Claude Router coordinator's own
+  shell starts a clone, a package install or a full test run, a PreToolUse
+  hook holds the command back once per kind. Only what the shell runs counts:
+  each step of a `&&`/`;`/`|` chain by its own words, past env settings and
+  `npx`/`pnpm exec`; quoted text and heredocs are data (a helper's brief in
+  `daex chat create --prompt "…"`, an echo, a commit message), and so are
+  `--help`, a run aimed at named files, folders or tests, and other scripts
+  (`yarn build`). Bare `yarn` installs; `npm t` and `pnpm --filter x test` are
+  test runs. The hold comes
+  with the test-run helper's price against the coordinator's and how to start
+  one (setup, installs and test runs are all commands and a report). The
+  same command again runs. A subagent's call (`agent_id`) is never held.
+  Claude only: Codex, Cursor, OpenCode and Antigravity have no pre-command
+  hook DAEX can use in a chat, so they get the instructions alone.
+  From a router chat, `chat create --router` makes a helper at the parent's
+  tier in the parent's lane, fenced against the parent's coordinator (fence
+  only; `session.routerHelper` names its tier and task kind), under the same
+  limits as the plan: never the parent's own model, review and edits only in
+  its app, no step dearer than one of its own, also after a brief's size moves
+  the effort; none left means the agent is told to do the work itself. A brief
+  that asks for setup, an install or a test run (two of those) and no edit is
+  a test run at a low effort, whatever else it says ("work only inside …"); a
+  test-run brief that also asks for an edit ("then fix the slowest test") is
+  an edit. From a helper it
+  makes another helper at the helper's tier, whatever tier it asks for, so
+  nothing under a Low chat climbs to High. Router drafts are never prewarmed. A brain that
+  predates Router ignores `router`; the desktop, phone and CLI then warn that
+  the chat started on its default model.
+- **Fallback chain:** a top-level Router chat gets a fallback chain of the
+  best coordinator on each other plan (up to three, plan routes only), ending
+  in a wait and returning once the first plan resets, so a plan that runs out
+  hands the chat on. None when the person named the model in the message; a
+  subagent chat has no chain (its parent decides).
+- **Receipt:** the turn ledger's API-equivalent cost and plan share for the
+  chat and every chat under it (helpers' helpers too), one row per chat and
+  model, so a chat that moved to a backup plan shows each plan's share. A row
+  with any plan turn stays a plan row.
+- **Settings** (`router.settings`, account-wide scope): allowed apps
+  and blocked models, through `chat.getRouterSettings` / `chat.setRouterSettings`
+  (a user setting: CTO-only for agents) and `daex router settings`.
+- `daex router plan --model <m> | pick | receipt | settings`; `window.ade.router`.
+
 ## Daily usage research report
 
 Each machine sends one compact report per finished local day to the account

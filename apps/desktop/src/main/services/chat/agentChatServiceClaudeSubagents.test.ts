@@ -620,7 +620,7 @@ describe("createAgentChatService", () => {
       expect((await createService().service.getSessionSummary(child.id))?.launchedBySessionId).toBe(expected);
     });
 
-    it("records no launcher for the CTO, a person, or a launcher field the caller sent", async () => {
+    it("records no launcher (or Router plan) for the CTO, a person, or a field the caller sent", async () => {
       const { service } = createService();
       const launcher = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
       const sessions = [
@@ -636,12 +636,20 @@ describe("createAgentChatService", () => {
           provider: "codex",
           model: "gpt-5.4",
           launchedBySessionId: launcher.id,
+          // A Router plan is the service's own: a caller cannot hand one in
+          // (it would become the chat's guidance and fallback chain).
+          routerSession: { tier: "high", plan: {} },
+          routerHelper: { tier: "high", taskKind: "heavy_edit" },
         } as any),
       ];
 
       for (const session of sessions) {
         expect(session.launchedBySessionId).toBeUndefined();
-        expect((await service.getSessionSummary(session.id))?.launchedBySessionId).toBeUndefined();
+        expect(session.router).toBeUndefined();
+        expect(session.routerHelper).toBeUndefined();
+        const summary = await service.getSessionSummary(session.id);
+        expect(summary?.launchedBySessionId).toBeUndefined();
+        expect(summary?.router).toBeUndefined();
       }
     });
 

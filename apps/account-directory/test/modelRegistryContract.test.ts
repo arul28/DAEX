@@ -36,7 +36,7 @@ describe("model registry contract (desktop client vs Worker)", () => {
       id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
       slug: `model-${index}`,
       name: `Model ${index}`,
-      intelligenceIndexIsEstimated: false,
+      intelligenceIndex: 50,
     }));
     const pages: Record<string, string> = {
       [AA_MODELS_URL]: `<script>self.__next_f.push([1,${JSON.stringify(`3:${JSON.stringify(records)}\n`)}])</script>`,

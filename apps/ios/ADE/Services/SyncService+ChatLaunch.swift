@@ -144,7 +144,8 @@ extension SyncService {
       computerUse: nil,
       requestedCwd: nil,
       presetId: request.chat.presetId,
-      instanceId: request.chat.instanceId
+      instanceId: request.chat.instanceId,
+      router: request.chat.router
     )
     chatLaunchStore.updateLocal(launchId: request.launchId) { state in
       state.request = ChatLaunchLocalRequest(

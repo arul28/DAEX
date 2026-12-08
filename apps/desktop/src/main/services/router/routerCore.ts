@@ -19,7 +19,7 @@
  *
  * Pure: no I/O, no clock reads; `nowMs` comes in.
  */
-import type { AdeQuotaBurnRate } from "../../../shared/types/turnUsage";
+import type { AdeQuotaBurnRate, AdeTurnUsageRecord } from "../../../shared/types/turnUsage";
 import type { ModelRoute, RouteBilling } from "./routeCatalog";
 import { registryFamilyForModelId } from "./routeCatalog";
 
@@ -53,24 +53,129 @@ export const ROUTER_TRUST_MIN_TURNS = 30;
  * one, so the router moved DeepSeek work on OpenCode Go onto Claude.
  */
 /** The plans the router prices. */
-const ROUTER_PLANS = ["claude", "codex", "cursor", "opencode-go"] as const;
+const ROUTER_PLANS = ["claude", "codex", "cursor", "opencode-go", "antigravity"] as const;
 
 export const ROUTER_PLAN_MONTHLY_USD: Record<string, number> = {
   claude: 200,
   codex: 200,
   cursor: 20,
   "opencode-go": 10,
+  antigravity: 20,
 };
+
+/**
+ * ESTIMATES, used only when the quota ledger has no burn rate for a plan yet:
+ * how many dollars of API-priced use one dollar of each plan buys (the plan's
+ * common tier, `ROUTER_PLAN_MONTHLY_USD`). Claude Max is about 46× on Opus 5.5
+ * and ChatGPT Pro about 10×, from public reports of what a month of each plan
+ * covers; Cursor, OpenCode Go and Google's Antigravity plan are rougher. A
+ * measured burn rate always replaces these.
+ */
+export const ROUTER_PLAN_VALUE_MULTIPLIER_ESTIMATE: Record<string, number> = {
+  claude: 46,
+  codex: 10,
+  cursor: 1.5,
+  "opencode-go": 6,
+  antigravity: 8,
+};
+
+/**
+ * Estimated API dollars one percent of a plan window holds, from the table
+ * above: (monthly price × multiplier) spread over the window's share of a
+ * month. Null for a plan or window the tables do not know.
+ */
+export function estimatedPlanUsdPerPercent(plan: string, windowType: string | null, planName?: string | null): number | null {
+  const value = routerPlanValue(plan, planName);
+  if (windowType === "five_hour") {
+    const weekly = estimatedPlanUsdPerPercent(plan, "weekly", planName);
+    return weekly == null ? null : weekly / FIVE_HOUR_WINDOWS_PER_WEEK;
+  }
+  const windowMs = WINDOW_MS[windowType ?? "weekly"];
+  if (!value || !windowMs) return null;
+  return (value.monthlyUsd * value.multiplier) / (100 * (MONTH_MS / windowMs));
+}
+
+/**
+ * Full 5-hour windows a weekly limit holds, for the estimate. The 5-hour limit
+ * is a burst cap under the weekly one, so spreading a month over every 5-hour
+ * slot in it (about 34 a week) priced a 5-hour percent at a quarter of its
+ * worth; a weekly limit runs out after about eight full 5-hour windows.
+ */
+const FIVE_HOUR_WINDOWS_PER_WEEK = 8;
+
+type PlanTierValue = { monthlyUsd: number; multiplier: number };
+
+/**
+ * Tiers below or beside each plan's common tier, matched on the plan name its
+ * login reports (`UsageAccount.plan`: "ChatGPT Plus", "Claude Pro",
+ * "unified_ultra"). A tier holds a share of the common tier's usage at its
+ * own price: Claude Pro is a twentieth of Max 20x and Max 5x a quarter;
+ * ChatGPT Plus is about a sixth of Pro's Codex use; Cursor Ultra holds about
+ * twice its price in API use. A name no row matches reads as the common tier.
+ */
+const ROUTER_PLAN_TIERS: Record<string, Array<{ match: RegExp; value: PlanTierValue }>> = {
+  claude: [
+    { match: /\b5x\b/i, value: { monthlyUsd: 100, multiplier: (200 * 46) / 4 / 100 } },
+    { match: /\bpro\b/i, value: { monthlyUsd: 20, multiplier: (200 * 46) / 20 / 20 } },
+  ],
+  codex: [
+    { match: /\bplus\b/i, value: { monthlyUsd: 20, multiplier: (200 * 10) / 6 / 20 } },
+  ],
+  cursor: [
+    { match: /ultra/i, value: { monthlyUsd: 200, multiplier: 2 } },
+    { match: /pro[ _-]?(plus|\+)/i, value: { monthlyUsd: 60, multiplier: 1.5 } },
+  ],
+};
+
+/** The monthly price and value multiplier of one plan at the tier its login names. */
+export function routerPlanValue(plan: string, planName?: string | null): PlanTierValue | null {
+  const name = planName?.trim();
+  if (name) {
+    const tier = ROUTER_PLAN_TIERS[plan]?.find((row) => row.match.test(name));
+    if (tier) return tier.value;
+  }
+  const monthlyUsd = ROUTER_PLAN_MONTHLY_USD[plan];
+  const multiplier = ROUTER_PLAN_VALUE_MULTIPLIER_ESTIMATE[plan];
+  return monthlyUsd != null && multiplier != null ? { monthlyUsd, multiplier } : null;
+}
+
 /** The value of a percent when the plan or its window is unknown: a $200 plan's weekly percent. */
 const FALLBACK_PERCENT_USD = 200 / (100 * (30 / 7));
 
 /** Dollars one percent of the plan's burn-rate window is worth. */
-export function planPercentUsd(state: Pick<PlanState, "plan" | "rateWindow">): number {
-  const monthly = ROUTER_PLAN_MONTHLY_USD[state.plan];
+export function planPercentUsd(state: Pick<PlanState, "plan" | "rateWindow" | "planName">): number {
+  const monthly = routerPlanValue(state.plan, state.planName)?.monthlyUsd;
   const windowMs = state.rateWindow ? WINDOW_MS[state.rateWindow] : undefined;
   if (monthly == null || !windowMs) return FALLBACK_PERCENT_USD;
   const windowsPerMonth = MONTH_MS / windowMs;
   return monthly / (100 * windowsPerMonth);
+}
+
+/**
+ * A measured rate stays within this factor of the plan's estimate. The ledger
+ * sees DAEX turns only, so use of the same login in a terminal or on another
+ * machine moves the percent with no turn behind it and the measured rate falls
+ * far below the truth (24 DAEX turns once priced a ChatGPT Plus percent at
+ * three cents, a hundredth of what it holds).
+ */
+export const MEASURED_RATE_MAX_RATIO = 3;
+
+/**
+ * The burn rate the router prices with: a measured rate only when it rests on
+ * enough movement (`medium` or better), held near the estimate; else null, so
+ * callers fall back to the estimate and say so.
+ */
+export function trustedPlanRate(
+  plan: string,
+  windowType: string,
+  measured: number | null,
+  confidence: AdeQuotaBurnRate["confidence"],
+  planName?: string | null,
+): number | null {
+  if (measured == null || measured <= 0 || (confidence !== "medium" && confidence !== "high")) return null;
+  const estimate = estimatedPlanUsdPerPercent(plan, windowType, planName);
+  if (estimate == null) return measured;
+  return Math.min(estimate * MEASURED_RATE_MAX_RATIO, Math.max(estimate / MEASURED_RATE_MAX_RATIO, measured));
 }
 /** A window at or above this share used blocks its plan. */
 const WINDOW_BLOCK_SHARE = 0.95;
@@ -212,14 +317,102 @@ export type PlanState = {
   /** Window used faster than time passing (above 1) or slower (below 1). */
   pressure: number;
   blockedReason: string | null;
-  windows: Array<{ windowType: string; percentUsed: number | null; resetsAt: string | null }>;
+  /**
+   * Each window's reading. `usdPerPercent` is that window's own measured burn
+   * rate (null when unmeasured). `live` is false when the reading no longer
+   * limits a step: the window has reset, or it is a 5-hour window that resets
+   * within 20 minutes (only a wait). Rows built before these fields read as
+   * live with no rate.
+   */
+  windows: Array<{ windowType: string; percentUsed: number | null; resetsAt: string | null; usdPerPercent?: number | null; live?: boolean }>;
   /** The login's email, stamped by the usage service from its snapshot when it knows it. */
   accountEmail?: string | null;
+  /** The tier the login reports ("ChatGPT Plus", "Claude Ultra"), when the live usage names it. */
+  planName?: string | null;
 };
+
+/**
+ * What the usage service reads right now: the logins signed in on this
+ * machine and each window's latest reading. The quota ledger keeps a login for
+ * 30 days after it is removed and writes a reading only when it changes, so
+ * its rows alone cannot tell a quiet login from a gone one.
+ */
+export type RouterLiveUsage = {
+  accounts: ReadonlyArray<{ id: string; provider: string; plan?: string | null }>;
+  windows: ReadonlyArray<{ provider: string; accountId?: string | null; windowType: string; percentUsed: number; resetsAt: string; readAt?: string }>;
+  /**
+   * The one login (usage account id) a new chat runs on, by provider, for a
+   * provider with several logins and smart balance off
+   * (`liveUsageOnLaunchAccounts`). Absent: every login counts.
+   */
+  launchAccounts?: Readonly<Record<string, string>>;
+};
+
+/**
+ * The live readings of the accounts a new chat can run on. A provider with
+ * several logins starts a chat on its default login unless smart balance
+ * picks the one with room; `live.launchAccounts` names that one login for
+ * each provider with balance off, and the other logins drop out, so their
+ * room never makes the plan look free. Run it after `withSpendSinceReading`,
+ * which needs every login to put each turn on its own one. The launch login
+ * stays listed even with no reading yet, so the ledger's rows of another
+ * login never stand in for it.
+ */
+export function liveUsageOnLaunchAccounts(live: RouterLiveUsage): RouterLiveUsage {
+  const launch = live.launchAccounts ?? {};
+  if (!Object.keys(launch).length) return live;
+  const runsHere = (provider: string, accountId: string | null | undefined) => {
+    const only = launch[provider];
+    return !only || !accountId || accountId === only;
+  };
+  const accounts = live.accounts.filter((account) => runsHere(account.provider, account.id));
+  for (const [provider, id] of Object.entries(launch)) {
+    if (!accounts.some((account) => account.id === id)) accounts.push({ id, provider, plan: null });
+  }
+  return {
+    accounts,
+    windows: live.windows.filter((window) => runsHere(window.provider, window.accountId)),
+  };
+}
+
+/**
+ * The live readings with what DAEX chats used since each one was taken. Some
+ * readings are hours old (Antigravity's often), and an old "0% used" made a
+ * half-used plan look empty. A turn that ran
+ * across the reading counts for its part after it.
+ */
+export function withSpendSinceReading(live: RouterLiveUsage, turns: readonly AdeTurnUsageRecord[], rates: readonly AdeQuotaBurnRate[]): RouterLiveUsage {
+  const planNames = new Map(live.accounts.map((account) => [account.id, account.plan?.trim() || null]));
+  return {
+    ...live,
+    windows: live.windows.map((window) => {
+      const readAt = window.readAt ? Date.parse(window.readAt) : Number.NaN;
+      const plan = ROUTER_PLANS.find((item) => quotaProviderForPlan(item) === window.provider);
+      if (!plan || !Number.isFinite(readAt)) return window;
+      const accountId = window.accountId ?? `${window.provider}:local`;
+      const oneAccount = live.accounts.filter((account) => account.provider === window.provider).length <= 1;
+      let usd = 0;
+      for (const turn of turns) {
+        const end = Date.parse(turn.at);
+        if (turn.provider !== window.provider || !(end > readAt) || !turn.apiEquivalentUsd) continue;
+        if (turn.accountKey !== accountId && !oneAccount) continue;
+        if (turn.account?.routedAway || turn.account?.kind === "api_key" || turn.account?.kind === "local") continue;
+        const start = end - (turn.durationMs ?? 0);
+        usd += turn.apiEquivalentUsd * (start < readAt ? (end - readAt) / (end - start) : 1);
+      }
+      if (usd <= 0) return window;
+      const planName = planNames.get(accountId) ?? null;
+      const rate = rates.find((row) => row.provider === window.provider && row.accountId === accountId && row.windowType === window.windowType);
+      const usdPerPercent = (rate ? trustedPlanRate(plan, window.windowType, rate.usdPerPercent, rate.confidence, planName) : null)
+        ?? estimatedPlanUsdPerPercent(plan, window.windowType, planName);
+      return usdPerPercent ? { ...window, percentUsed: Math.min(100, window.percentUsed + usd / usdPerPercent) } : window;
+    }),
+  };
+}
 
 /** Whether any of the account's windows has a reading that has not reset yet. */
 function hasLiveReading(state: PlanState): boolean {
-  return state.windows.some((window) => window.percentUsed != null);
+  return state.windows.some((window) => window.percentUsed != null && window.live !== false);
 }
 
 /** Quota providers are named after the harness; OpenCode's windows are the Go plan's. */
@@ -227,7 +420,10 @@ export function quotaProviderForPlan(plan: string): string {
   return plan === "opencode-go" ? "opencode" : plan;
 }
 
-function accountState(plan: string, accountId: string, windows: readonly AdeQuotaBurnRate[], nowMs: number): PlanState {
+/** Window names for a person-facing "no room" reason. */
+const BLOCK_WINDOW_LABEL: Record<string, string> = { five_hour: "5-hour", weekly: "weekly", monthly: "monthly" };
+
+function accountState(plan: string, accountId: string, windows: readonly AdeQuotaBurnRate[], nowMs: number, planName: string | null): PlanState {
   let pressure = 1;
   let blockedReason: string | null = null;
   let usdPerPercent: number | null = null;
@@ -238,16 +434,17 @@ function accountState(plan: string, accountId: string, windows: readonly AdeQuot
     const duration = WINDOW_MS[window.windowType];
     const used = window.latestPercentUsed != null ? window.latestPercentUsed / 100 : null;
     const resetsInMs = window.latestResetsAt ? Date.parse(window.latestResetsAt) - nowMs : null;
-    if (duration && window.usdPerPercent != null && window.confidence !== "none" && duration > longest) {
+    const trusted = trustedPlanRate(plan, window.windowType, window.usdPerPercent, window.confidence, planName);
+    if (duration && trusted != null && duration > longest) {
       longest = duration;
-      usdPerPercent = window.usdPerPercent;
+      usdPerPercent = trusted;
       rateWindow = window.windowType;
       burnConfidence = window.confidence;
     }
     if (used == null || !duration || resetsInMs == null || resetsInMs <= 0) continue;
     // A short window that resets soon is only a wait, not a price.
     if (used >= WINDOW_BLOCK_SHARE && !(window.windowType === "five_hour" && resetsInMs < 20 * 60_000)) {
-      blockedReason = `${plan} ${window.windowType} window is ${Math.round(used * 100)}% used`;
+      blockedReason = `its ${BLOCK_WINDOW_LABEL[window.windowType] ?? window.windowType} limit is ${Math.round(used * 100)}% used`;
     }
     if (window.windowType === "five_hour") continue;
     const elapsed = Math.max(0.05, 1 - resetsInMs / duration);
@@ -261,32 +458,87 @@ function accountState(plan: string, accountId: string, windows: readonly AdeQuot
     burnConfidence,
     pressure,
     blockedReason,
-    windows: windows.map((window) => ({
-      windowType: window.windowType,
-      percentUsed: window.latestPercentUsed,
-      resetsAt: window.latestResetsAt,
-    })),
+    planName,
+    windows: windows.map((window) => {
+      const resetsInMs = window.latestResetsAt ? Date.parse(window.latestResetsAt) - nowMs : null;
+      const reset = resetsInMs != null && Number.isFinite(resetsInMs) && resetsInMs <= 0;
+      const waitOnly = window.windowType === "five_hour" && resetsInMs != null && resetsInMs < 20 * 60_000;
+      return {
+        windowType: window.windowType,
+        percentUsed: window.latestPercentUsed,
+        resetsAt: window.latestResetsAt,
+        usdPerPercent: trustedPlanRate(plan, window.windowType, window.usdPerPercent, window.confidence, planName),
+        live: window.latestPercentUsed != null && !reset && !waitOnly,
+      };
+    }),
+  };
+}
+
+/** A ledger row for a live window the ledger has no rate for yet. */
+function unmeasuredRate(provider: string, accountId: string, windowType: string): AdeQuotaBurnRate {
+  return {
+    provider, accountId, windowType,
+    usdPerPercent: null, turnsPerPercent: null,
+    observedPercent: 0, observedUsd: 0, observedTurns: 0,
+    latestPercentUsed: null, latestResetsAt: null, headroomUsd: null,
+    confidence: "none",
   };
 }
 
 /**
- * Each plan account's own state, by account id. An account with no burn rate
- * yet borrows one from another account of the same plan.
+ * The ledger's rows for one provider, held to what the usage service reads
+ * now: a login it no longer lists is dropped, and each window takes the live
+ * reading. A provider the live usage says nothing about keeps its ledger rows.
  */
-export function accountStatesFromBurnRates(rates: readonly AdeQuotaBurnRate[], nowMs: number): Map<string, PlanState> {
+function withLiveReadings(provider: string, rates: AdeQuotaBurnRate[], live: RouterLiveUsage | null | undefined, nowMs: number): AdeQuotaBurnRate[] {
+  if (!live) return rates;
+  const liveWindows = live.windows.filter((window) => window.provider === provider);
+  const liveIds = new Set([
+    ...live.accounts.filter((account) => account.provider === provider).map((account) => account.id),
+    ...liveWindows.map((window) => window.accountId ?? `${provider}:local`),
+  ]);
+  if (!liveIds.size) return rates;
+  const kept = rates.filter((rate) => liveIds.has(rate.accountId)).map((rate) => ({ ...rate }));
+  for (const window of liveWindows) {
+    const accountId = window.accountId ?? `${provider}:local`;
+    let row = kept.find((rate) => rate.accountId === accountId && rate.windowType === window.windowType);
+    if (!row) {
+      row = unmeasuredRate(provider, accountId, window.windowType);
+      kept.push(row);
+    }
+    const fresh = Number.isFinite(window.percentUsed) && Date.parse(window.resetsAt) > nowMs;
+    row.latestPercentUsed = fresh ? window.percentUsed : null;
+    row.latestResetsAt = fresh ? window.resetsAt : null;
+  }
+  for (const accountId of liveIds) {
+    if (!kept.some((rate) => rate.accountId === accountId)) kept.push(unmeasuredRate(provider, accountId, "weekly"));
+  }
+  return kept;
+}
+
+/**
+ * Each plan account's own state, by account id. An account with no burn rate
+ * yet borrows one from another account of the same plan at the same tier.
+ * With `live`, only the logins the usage service lists now count, at their
+ * current readings and reported tiers.
+ */
+export function accountStatesFromBurnRates(rates: readonly AdeQuotaBurnRate[], nowMs: number, live?: RouterLiveUsage | null): Map<string, PlanState> {
   const states = new Map<string, PlanState>();
+  const planNames = new Map((live?.accounts ?? []).map((account) => [account.id, account.plan?.trim() || null]));
   for (const plan of ROUTER_PLANS) {
+    const provider = quotaProviderForPlan(plan);
     const byAccount = new Map<string, AdeQuotaBurnRate[]>();
-    for (const rate of rates) {
-      if (rate.provider !== quotaProviderForPlan(plan)) continue;
+    for (const rate of withLiveReadings(provider, rates.filter((row) => row.provider === provider), live, nowMs)) {
       const list = byAccount.get(rate.accountId) ?? [];
       list.push(rate);
       byAccount.set(rate.accountId, list);
     }
-    const accounts = [...byAccount].map(([accountId, windows]) => [accountId, accountState(plan, accountId, windows, nowMs)] as const);
-    const shared = accounts.find(([, state]) => state.usdPerPercent != null)?.[1];
+    const accounts = [...byAccount].map(([accountId, windows]) => [accountId, accountState(plan, accountId, windows, nowMs, planNames.get(accountId) ?? null)] as const);
     for (const [accountId, state] of accounts) {
-      if (state.usdPerPercent == null && shared) {
+      const shared = state.usdPerPercent == null
+        ? accounts.find(([, other]) => other.usdPerPercent != null && (other.planName ?? null) === (state.planName ?? null))?.[1]
+        : null;
+      if (shared) {
         state.usdPerPercent = shared.usdPerPercent;
         state.rateWindow = shared.rateWindow;
         state.burnConfidence = shared.burnConfidence;
@@ -320,8 +572,8 @@ export function planStatesFromAccountStates(accounts: ReadonlyMap<string, PlanSt
 }
 
 /** The live state of each plan, from the quota ledger's burn rates. */
-export function planStatesFromBurnRates(rates: readonly AdeQuotaBurnRate[], nowMs: number): Map<string, PlanState> {
-  return planStatesFromAccountStates(accountStatesFromBurnRates(rates, nowMs));
+export function planStatesFromBurnRates(rates: readonly AdeQuotaBurnRate[], nowMs: number, live?: RouterLiveUsage | null): Map<string, PlanState> {
+  return planStatesFromAccountStates(accountStatesFromBurnRates(rates, nowMs, live));
 }
 
 export type RouteCost = {

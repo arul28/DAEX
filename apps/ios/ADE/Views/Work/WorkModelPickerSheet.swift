@@ -81,6 +81,10 @@ struct WorkModelPickerSheet: View {
   /// runs an ADE Free Model: their rows stay listed, greyed with the lock and
   /// the reason, and a tap only says why.
   let adeFreeModelsBlockedInChat: Bool
+  /// DAEX Router's switch at the sheet's foot (`WorkDaexRouterSwitchRow`),
+  /// only for a new chat that offers Router. Nil hides it, as for a running
+  /// chat, a subagent or a CTO pick.
+  let daexRouter: WorkDaexRouterToggleState?
 
   init(
     currentModelId: String,
@@ -106,8 +110,10 @@ struct WorkModelPickerSheet: View {
     freeModelsMachine: WorkFreeModelsMachine = .automatic,
     catalogMachine: WorkFreeModelsMachine = .automatic,
     adeFreeModelsBlockedInChat: Bool = false,
+    daexRouter: WorkDaexRouterToggleState? = nil,
     onSelect: @escaping (WorkModelOption, String?, String, Bool) -> Void
   ) {
+    self.daexRouter = daexRouter
     self.cloudCatalog = cloudCatalog
     self.freeModelsMachine = freeModelsMachine
     self.catalogMachine = catalogMachine
@@ -504,6 +510,10 @@ struct WorkModelPickerSheet: View {
           }
           Divider().overlay(ADEKit.rule)
           currentModelBar
+        }
+        if let daexRouter {
+          Divider().overlay(ADEKit.rule)
+          WorkDaexRouterSwitchRow(unavailable: daexRouter.unavailable)
         }
       }
       .adeScreenBackground()

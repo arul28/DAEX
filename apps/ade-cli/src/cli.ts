@@ -164,6 +164,20 @@ import {
 } from "./commands/triage";
 import { redactDiagnosticText } from "./services/diagnostics/diagnosticReport";
 import { BRAND } from "../../desktop/src/shared/brand";
+import {
+  DAEX_ROUTER_ROUTABLE_PROVIDERS,
+  DAEX_ROUTER_TASK_KINDS,
+  formatDaexRouterPercent,
+  isDaexRouterProvider,
+  normalizeDaexRouterSettings,
+  normalizeDaexRouterTier,
+  type DaexRouterHelperPick,
+  type DaexRouterPlan,
+  type DaexRouterReceipt,
+  type DaexRouterRoute,
+  type DaexRouterSettings,
+  type DaexRouterTier,
+} from "../../desktop/src/shared/daexRouter";
 import { CLOUD_LAUNCH_IN_USE_CANCEL_NOTE } from "../../desktop/src/shared/chatLaunch";
 export { readInstalledDesktopVersion };
 import {
@@ -1283,6 +1297,7 @@ export type FormatterId =
   | "usage-cost-breakdown"
   | "usage-model-detail"
   | "usage-prices"
+  | "daex-router"
   | "router-efficiency"
   | "router-shadow"
   | "models-catalog"
@@ -1377,6 +1392,8 @@ export type CliPlan =
         laneId: string | null;
         permissionMode: string | null;
         nativePermissionFlag: boolean;
+        /** The create asked DAEX Router to pick the model. */
+        router?: boolean;
       };
       historyOperationId?: string;
       historyStatusFilter?: string;
@@ -1861,7 +1878,8 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
                                                     Show a surface of this chat to the user
     $ daex usage limits --text                      What's left of each subscription, per account
     $ daex usage snapshot | stats | refresh | budget Read provider quota, token/cost stats, and budget guardrails
-    $ daex router routes | pick | shadow | efficiency | refresh  Model router: rated routes, dry-run picks, shadow and efficiency reports
+    $ daex router plan | pick | receipt | settings  ${BRAND.NAME} Router: plan a chat, pick a helper, its receipt, account settings
+    $ daex router routes | shadow | efficiency | refresh  Model router: rated routes, shadow and efficiency reports
     $ daex models catalog | sheet                   Every model you can run: full registry profiles, or organized by task kind
     $ daex harness routes | providers | env | test  Any model in any harness (--via), and your Custom providers
     $ daex storage snapshot | compress              Inspect ${BRAND.NAME} disk usage and compress old history
@@ -2807,6 +2825,7 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     $ daex new chat --mode chat --lane <lane> --provider codex --model openai/gpt-5.6-sol --reasoning-effort xhigh --permissions full-auto --no-fast --prompt "Fix the tests"
     $ daex new chat --mode cli --lane <lane> --provider codex --model openai/gpt-5.6-sol --reasoning-effort xhigh --permissions full-auto --no-fast --prompt "Fix the tests"
     $ daex new chat --mode chat --lane auto --lane-name fix-login --provider codex --model openai/gpt-5.6-sol --prompt "Fix login"
+    $ daex new chat --mode chat --lane <lane> --router --model opus --prompt "Fix login"    Your model; ${BRAND.NAME} Router picks helpers and backups
     $ daex new chat --mode chat --lane <lane> --provider codex --model openai/gpt-5.6-sol --prompt-file brief.md
     $ daex new chat --mode chat --lane <lane> --provider codex --model openai/gpt-5.6-sol --prompt-file - <<'EOF'
 
@@ -3268,6 +3287,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     only level "enforced" means the caller's servers are the whole
                                                     surface. A server the provider cannot carry fails the create.
     $ daex chat create --lane <lane> --provider claude --model anthropic/claude-opus-5 --prompt "fix the tests"
+    $ daex chat create --lane <lane> --router --provider claude --model anthropic/claude-opus-5 --prompt "fix the tests"
+                                                    Your model; ${BRAND.NAME} Router picks helpers and backups
+                                                    (in a router chat: --router alone starts a helper)
     $ daex chat create --from-linear-issue ENG-431 --provider <p> --model <id> --parent <session> --type subagent
                                                     Start a child chat with an attached issue + kickoff (alias: --linear-issue-json)
     $ daex chat launch "fix the flaky test" --provider codex --model openai/gpt-5.6-sol --wait
@@ -3568,13 +3590,23 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat create --lane <lane> --provider claude --model anthropic/claude-opus-5 --effort max --prompt "fix"
     $ daex chat create --lane <lane> --provider cursor --model cursor/<model> --standard --print-config --json
     $ daex chat create --from-linear-issue ENG-431 --provider codex --model openai/gpt-5.6-sol --prompt "Work this issue"
+    $ daex chat create --lane <lane> --router --model opus --prompt "fix the flaky sync test"
+                                                    Opus runs it; ${BRAND.NAME} Router picks helpers and backups
 
   Flags:
     --personal              Use machine-owned chats instead of a project/lane chat.
     --lane <lane>           Lane/worktree for the chat.
     --provider <name>       claude | codex | cursor | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity.
-    --model <id>            Required. The model id (daex chat models --provider <p> --text;
+    --model <id>            Required unless --router. The model id (daex chat models --provider <p> --text;
                             daex harness routes --text for any model in any harness).
+    --router [low|medium|high]
+                            ${BRAND.NAME} Router: the --model you pick runs the main
+                            chat, and Router picks cheap helper models for each kind
+                            of work and backup plans for when yours runs out. The
+                            optional word is the helpers' budget (default medium).
+                            From a router chat, --router alone starts a helper Router
+                            picks; with --model, a helper on that model. --provider
+                            alone, a Custom provider or a key skips Router.
     --reasoning-effort <v>  Reasoning tier when supported by the model.
     --effort <v>            Alias for --reasoning-effort.
                             Common tiers: minimal, low, medium, high, xhigh, ultra, ultracode.
@@ -5104,6 +5136,26 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex router shadow --days 7 --text            What it would have changed for recent subagents
     $ daex router efficiency --days 7 --text        What it would have saved across every chat thread and subagent
     $ daex router refresh --text                    Fetch the newest registry (signed-in accounts)
+
+  ${BRAND.NAME} Router (the Router button next to the model, and chat create --router
+  --model <m>) plans a chat on the lane's machine: the model you picked runs it,
+  with helper models per kind of job and backup plans. It ranks helpers by Bug
+  Hunt Bench fixes, the Coding Agent Index and real use in each app (T3 Code),
+  and costs each step as a share of the plan it runs on. It only uses apps you
+  are signed in to, never a free model.
+
+    $ daex router plan --model opus --prompt "fix the flaky sync test" --text
+                                                    The helpers and backups a new router chat would get (dry run)
+    $ daex router plan --model opus --tier low --lane <lane> --prompt "rename a prop" --json
+    $ daex router pick --prompt "write the tests for sync retry" --text
+                                                    The helper route chat create --router would use
+                                                    (inside a router chat: its tier; else --tier)
+    $ daex router receipt --session <id> --text     What a router chat and its helpers ran: turns, tokens,
+                                                    cost at API prices, and the share of each plan used
+    $ daex router settings --text                   The account's Router apps and blocked models
+    $ daex router settings --apps claude,codex      Only plan with these apps (--apps all to reset)
+    $ daex router settings --block gpt-6.2-sol --unblock claude-haiku-4-5
+    $ daex router settings --reset                  Back to every signed-in app, nothing blocked
 
   Env: ADE_MODEL_ROUTER_SHADOW=0 stops the shadow log; ADE_MODEL_REGISTRY_FILE=<path>
   reads a local registry snapshot instead of the account directory.
@@ -9651,7 +9703,12 @@ function applyMergedProviderTitle(input: JsonObject): void {
 }
 
 function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan {
+  // Read first: `--router` may take an optional tier word.
+  const routerFlag = readRouterFlag(args);
   const mode = readNewChatMode(args, defaultMode);
+  if (routerFlag.present && mode !== "chat") {
+    throw new CliUsageError(`${BRAND.NAME} Router runs chats, not CLI sessions. Use --mode chat with --router.`);
+  }
   const prompt = readNewChatPrompt(args);
   const lane = resolveNewChatLaneArgs(args, prompt);
   const providerRaw = readValue(args, ["--provider"]);
@@ -9674,6 +9731,10 @@ function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan 
   const { instanceId, presetId, credentialId } = selected;
   // An unnamed provider (no --provider, no Custom provider) is Codex.
   const provider = (mode === "chat" ? requireChatProvider(selected.provider) : requireLaunchProfile(selected.provider, launchOpts)) ?? "codex";
+  // DAEX Router, as in `chat create --router`: the --model runs the main chat,
+  // and Router picks the helpers and backups.
+  const routerRoute = readRouterRoute(routerFlag, { modelArg, provider: selected.provider, presetId, credentialId }, prompt ?? null);
+  const routerRequest = routerRoute.request;
   const copilotFlags = readCopilotLaunchFlags(args, provider);
   if (mode !== "chat" && Object.keys(copilotFlags).length > 0) {
     throw new CliUsageError("--copilot-permission-mode, --copilot-context-tier and --copilot-auto-tier apply to chat mode only.");
@@ -9713,7 +9774,7 @@ function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan 
   if (noParent && provider !== "shell") lineageArgs.noParent = true;
   const launchArgs = mode === "chat"
     ? collectLaunchArgs(args, {
-        provider,
+        provider: routerRequest && !routerRoute.mainModel ? null : provider,
         model: modelArg,
         modelId: modelArg,
         reasoningEffort,
@@ -9732,6 +9793,7 @@ function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan 
         ...(credentialId ? { credentialId } : {}),
         ...(fastMode !== undefined ? { fastMode, codexFastMode: fastMode } : {}),
         ...(readFastTierFlag(args) ? { fastTier: "ultrafast" } : {}),
+        ...(routerRequest ? { router: routerRequest } : {}),
       }, { ...launchOptions, allowChatProviders: true })
     : collectLaunchArgs(args, {
         provider,
@@ -13836,6 +13898,8 @@ function buildChatPlan(args: string[]): CliPlan {
   }
   if (sub === "create") {
     refuseRemovedFlags(args, REMOVED_LAUNCH_FLAGS);
+    // Read first: `--router` may take an optional tier word.
+    const routerFlag = readRouterFlag(args);
     const modelArg = readValue(args, ["--model"]);
     const reasoningEffort = readValue(args, ["--reasoning-effort", "--effort"]);
     const fastMode = readFastModeFlag(args);
@@ -13896,11 +13960,19 @@ function buildChatPlan(args: string[]): CliPlan {
     const selected = readLaunchIdentitySelectors(args, { provider: readValue(args, ["--provider"]), model: modelArg });
     const { instanceId, presetId, credentialId } = selected;
     const provider = requireChatProvider(selected.provider);
+    // DAEX Router: the --model runs the main chat, and the lane's machine
+    // picks the helpers and backups (from a router chat, --router alone starts
+    // a helper). A provider alone, a Custom provider or a key skips it.
+    const routerRoute = readRouterRoute(routerFlag, { modelArg, provider: selected.provider, presetId, credentialId }, explicitKickoff);
+    const routerRequest = routerRoute.request;
     const { base: lineageArgs, launchOptions } = spawnLineageLaunchArgs(lineage, launchOpts);
     // The runtime then records no launcher either: nothing links the new chat
     // to the one that ran this.
     if (noParent) lineageArgs.noParent = true;
-    const explicitLane = readLaneId(args);
+    // A Router helper (`--router` from inside a chat) works in the calling
+    // chat's lane unless it names another: the Router instructions tell the
+    // coordinator to run `daex chat create --router --prompt …` as it is.
+    const explicitLane = readLaneId(args) ?? (routerRequest && process.env.ADE_CHAT_SESSION_ID?.trim() ? envLaneIdForLaneCommand() : null);
     // Only `--machine cloud` takes these: the same id again follows that
     // launch, and the new lane (and its computer) gets the name.
     const cloudLaunchIdFlag = readValue(args, ["--launch-id"]);
@@ -13932,6 +14004,7 @@ function buildChatPlan(args: string[]): CliPlan {
       ...(fastMode !== undefined ? { fastMode, codexFastMode: fastMode } : {}),
       ...(readFastTierFlag(args) ? { fastTier: "ultrafast" } : {}),
       ...(createRuntimeMode ? { runtimeMode: createRuntimeMode } : {}),
+      ...(routerRequest ? { router: routerRequest } : {}),
     }, { ...launchOptions, allowChatProviders: true });
     applyRemoteMcpDefaultPermission(actionArgs);
     const createStep = actionStep("result", "chat", "createSession", actionArgs);
@@ -13987,6 +14060,8 @@ function buildChatPlan(args: string[]): CliPlan {
       laneId: explicitLane,
       permissionMode: asString(actionArgs.permissionMode),
       nativePermissionFlag: actionArgs.droidPermissionMode != null || actionArgs.copilotPermissionMode != null,
+      // An agent's helper on a model it named starts with no Router plan.
+      router: routerRequest != null && !(routerRoute.mainModel && asString(process.env.ADE_CHAT_SESSION_ID)),
     };
     const kickoffText =
       explicitKickoff ??
@@ -22090,8 +22165,158 @@ function buildOperationsPlan(args: string[]): CliPlan {
 
 const ROUTER_TASK_KINDS = ["read_only", "review", "test_run", "light_edit", "heavy_edit", "lead", "unknown"] as const;
 
+const ROUTER_SKIPPED_NOTE = `note: --provider, a Custom provider or a key names the setup, so ${BRAND.NAME} Router is skipped. Add --model to keep a model of your own and let Router pick the helpers.\n`;
+
+/**
+ * What `--router` asks for, beside the model flags. `--model` keeps that main
+ * model (Router picks the helpers and the backups); a provider with no model,
+ * a Custom provider or a key skips Router.
+ */
+function readRouterRoute(
+  routerFlag: { present: boolean; tier: DaexRouterTier | null },
+  named: { modelArg: string | null | undefined; provider: string | null | undefined; presetId: string | null | undefined; credentialId: string | null | undefined },
+  task: string | null,
+): { request: JsonObject | null; mainModel: string | null } {
+  if (!routerFlag.present) return { request: null, mainModel: null };
+  const mainModel = named.modelArg?.trim() || null;
+  if (named.presetId || named.credentialId || (named.provider && !mainModel)) {
+    process.stderr.write(ROUTER_SKIPPED_NOTE);
+    return { request: null, mainModel: null };
+  }
+  const request = daexRouterCreateRequestFor(routerFlag.tier, task, mainModel);
+  return { request: mainModel ? { ...request, mainModelId: mainModel } : request, mainModel };
+}
+
+/**
+ * `--router [low|medium|high]` on `chat create` and `new chat`: present, with the tier when a
+ * tier word follows. Consumed from `args` so later flag reads skip it.
+ */
+function readRouterFlag(args: string[]): { present: boolean; tier: DaexRouterTier | null } {
+  const index = args.findIndex((token) => token === "--router" || token.startsWith("--router="));
+  if (index < 0) return { present: false, tier: null };
+  const token = args[index]!;
+  if (token.startsWith("--router=")) {
+    const raw = token.slice("--router=".length);
+    const tier = normalizeDaexRouterTier(raw);
+    if (!tier) throw new CliUsageError(`--router takes low, medium or high, not '${raw}'.`);
+    args.splice(index, 1);
+    return { present: true, tier };
+  }
+  const next = args[index + 1];
+  const tier = next != null ? normalizeDaexRouterTier(next) : null;
+  args.splice(index, tier ? 2 : 1);
+  return { present: true, tier };
+}
+
+/**
+ * The create request for `chat create --router`. From a chat (an agent's
+ * shell) the brain makes a helper when that chat is a router chat, using its
+ * tier. Outside a chat the person picks the main model (`--model`), and the
+ * tier (default medium) is the helpers' budget.
+ */
+function daexRouterCreateRequestFor(tier: DaexRouterTier | null, task: string | null, mainModel: string | null): JsonObject {
+  const inChat = Boolean(asString(process.env.ADE_CHAT_SESSION_ID));
+  if (!mainModel && !inChat) {
+    throw new CliUsageError(`--router needs the main model: add --model <id>. You pick the main model, and ${BRAND.NAME} Router picks the helpers.`);
+  }
+  return { tier: tier ?? "medium", ...(task?.trim() ? { task: task.trim() } : {}) };
+}
+
+/** `daex router settings` flags merged onto the account's current settings. */
+function mergeRouterSettingsFlags(
+  current: unknown,
+  change: { apps: string[] | null | undefined; block: string[]; unblock: string[]; reset: boolean },
+): DaexRouterSettings {
+  const base = change.reset ? normalizeDaexRouterSettings(null) : normalizeDaexRouterSettings(current);
+  const blocked = new Set(base.blockedModels);
+  for (const id of change.block) blocked.add(id);
+  for (const id of change.unblock) blocked.delete(id);
+  return normalizeDaexRouterSettings({
+    apps: change.apps === undefined ? base.apps : change.apps,
+    blockedModels: [...blocked],
+  });
+}
+
+/** A repeatable, comma-separated id list (`--block a,b --block c`). */
+function readRouterIdList(args: string[], names: readonly string[]): string[] {
+  return readRepeatedValues(args, names).flatMap((value) => value.split(",").map((part) => part.trim()).filter(Boolean));
+}
+
+function buildDaexRouterCommandPlan(sub: string, args: string[]): CliPlan | null {
+  if (sub === "plan") {
+    const tierRaw = readValue(args, ["--tier"]);
+    const tier = tierRaw == null ? "medium" : normalizeDaexRouterTier(tierRaw);
+    if (!tier) throw new CliUsageError(`--tier takes low, medium or high, not '${tierRaw}'.`);
+    const mainModelId = readValue(args, ["--model"])?.trim();
+    if (!mainModelId) throw new CliUsageError('router plan needs the main model, e.g. daex router plan --model opus --prompt "fix the flaky sync test"');
+    const effort = readValue(args, ["--effort", "--reasoning-effort"])?.trim();
+    const laneId = readLaneId(args);
+    const task = readChatTextFile(args, ["--prompt-file"], ["--prompt"]) ?? readValue(args, ["--prompt"]) ?? firstPositional(args);
+    return {
+      kind: "execute",
+      label: "router plan",
+      formatter: "daex-router",
+      steps: [actionStep("result", "chat", "planRouter", {
+        tier,
+        mainModelId,
+        ...(effort ? { mainReasoningEffort: effort } : {}),
+        ...(task ? { task } : {}),
+        ...(laneId ? { laneId } : {}),
+      })],
+    };
+  }
+  if (sub === "receipt") {
+    const explicitSession = asString(readValue(args, ["--session", "--session-id"]));
+    const sessionId = explicitSession ?? firstPositional(args) ?? asString(process.env.ADE_CHAT_SESSION_ID);
+    if (!sessionId) throw new CliUsageError("router receipt needs --session <id> (it defaults to your own chat inside a chat).");
+    return {
+      kind: "execute",
+      label: "router receipt",
+      formatter: "daex-router",
+      steps: [actionStep("result", "chat", "getRouterReceipt", { sessionId })],
+    };
+  }
+  if (sub === "settings") {
+    const appsRaw = readValue(args, ["--apps"]);
+    const apps = appsRaw == null ? undefined : appsRaw.trim().toLowerCase() === "all" ? null : appsRaw.split(",").map((part) => part.trim().toLowerCase()).filter(Boolean);
+    const unknownApp = apps?.find((app) => !isDaexRouterProvider(app));
+    if (unknownApp) throw new CliUsageError(`--apps takes ${DAEX_ROUTER_ROUTABLE_PROVIDERS.join(", ")} (or all), not '${unknownApp}'.`);
+    const block = readRouterIdList(args, ["--block"]);
+    const unblock = readRouterIdList(args, ["--unblock"]);
+    const reset = readFlag(args, ["--reset"]);
+    if (apps === undefined && !block.length && !unblock.length && !reset) {
+      return { kind: "execute", label: "router settings", formatter: "daex-router", steps: [actionStep("result", "chat", "getRouterSettings", {})] };
+    }
+    return {
+      kind: "execute",
+      label: "router settings",
+      formatter: "daex-router",
+      steps: [
+        actionStep("current", "chat", "getRouterSettings", {}),
+        {
+          key: "result",
+          method: "ade/actions/call",
+          unwrapToolResult: true,
+          params: (values) => ({
+            name: "run_ade_action",
+            arguments: {
+              domain: "chat",
+              action: "setRouterSettings",
+              args: { settings: mergeRouterSettingsFlags(unwrapActionEnvelope(values.current), { apps, block, unblock, reset }) as unknown as JsonObject },
+            },
+          }),
+        },
+      ],
+    };
+  }
+  return null;
+}
+
 function buildRouterPlan(args: string[]): CliPlan {
   const sub = firstPositional(args) ?? "routes";
+  // DAEX Router: plan, receipt and settings. `pick` below takes both shapes.
+  const daexRouterPlan = buildDaexRouterCommandPlan(sub, args);
+  if (daexRouterPlan) return daexRouterPlan;
   if (sub === "routes" || sub === "list") {
     const provider = readValue(args, ["--provider"]);
     const limit = readValue(args, ["--limit"]);
@@ -22102,6 +22327,25 @@ function buildRouterPlan(args: string[]): CliPlan {
       steps: [actionStep("result", "usage", "getModelRoutes", {
         ...(provider ? { provider } : {}),
         ...(limit != null ? { limit: Number(limit) } : {}),
+      })],
+    };
+  }
+  if ((sub === "pick" || sub === "preview") && findFlagName(args, ["--provider", "--model"]) === null) {
+    // DAEX Router's helper pick: the route `chat create --router` would use.
+    const tierRaw = readValue(args, ["--tier"]);
+    const tier = tierRaw == null ? null : normalizeDaexRouterTier(tierRaw);
+    if (tierRaw != null && !tier) throw new CliUsageError("router pick --tier takes low, medium or high.");
+    const parentSessionId = asString(readValue(args, ["--session", "--parent"])) ?? asString(process.env.ADE_CHAT_SESSION_ID);
+    const brief = (readChatTextFile(args, ["--prompt-file"], ["--prompt"]) ?? readValue(args, ["--prompt"]) ?? firstPositional(args))?.trim();
+    if (!brief) throw new CliUsageError('router pick needs --prompt "<brief>" (or --provider and --model for the shadow router\'s dry run).');
+    return {
+      kind: "execute",
+      label: "router pick",
+      formatter: "daex-router",
+      steps: [actionStep("result", "chat", "pickRouterHelper", {
+        task: brief,
+        ...(tier ? { tier } : {}),
+        ...(parentSessionId ? { parentSessionId } : {}),
       })],
     };
   }
@@ -22158,7 +22402,7 @@ function buildRouterPlan(args: string[]): CliPlan {
       steps: [actionStep("result", "usage", "refreshModelRegistry", { force: true })],
     };
   }
-  throw new CliUsageError(`Unknown router command '${sub}'. Use routes, pick, shadow, efficiency, or refresh.`);
+  throw new CliUsageError(`Unknown router command '${sub}'. Use plan, pick, receipt, settings, routes, shadow, efficiency, or refresh.`);
 }
 
 function buildModelsPlan(args: string[]): CliPlan {
@@ -38444,6 +38688,67 @@ function formatModelsSheet(value: unknown): string {
   ].join("\n");
 }
 
+/** `daex router plan | pick | receipt | settings`: each answer has its own shape. */
+function formatDaexRouter(value: unknown): string {
+  if (!isRecord(value)) return "No Router answer for this chat.";
+  const routeName = (route: DaexRouterRoute): string =>
+    `${route.modelLabel}${route.reasoningEffort ? ` ${route.reasoningEffort}` : ""} (${route.provider})`;
+  if (isRecord(value.coordinator)) {
+    const plan = value as unknown as DaexRouterPlan;
+    // A kind with no helper is the main model's own work.
+    const helpers = DAEX_ROUTER_TASK_KINDS.map((kind) => {
+      const route = plan.helpers[kind];
+      return route ? [kind, routeName(route), route.why] : [kind, "the main model", "No helper saves anything here."];
+    });
+    return [
+      renderKeyValues(`${BRAND.NAME} Router plan`, [
+        ["main model", routeName(plan.coordinator)],
+        ["why", plan.coordinator.why],
+        ["if its plan runs out", (plan.fallbacks ?? []).map(routeName).join(", ")],
+      ], ["why", "if its plan runs out"]),
+      "",
+      renderTable(["helper for", "model", "why"], helpers, "No helpers.", { fullColumns: ["model", "why"] }),
+      ...(plan.notes.length ? ["", ...plan.notes.map((note) => `Note: ${note}`)] : []),
+    ].join("\n");
+  }
+  if (Array.isArray(value.rows)) {
+    const receipt = value as unknown as DaexRouterReceipt;
+    const usd = (amount: number | null): string => (amount == null ? "unknown" : `$${amount.toFixed(2)}`);
+    const share = (entry: { plan: string; windowType: string; percent: number }): string =>
+      `${formatDaexRouterPercent(entry.percent)} of ${entry.plan} ${entry.windowType.replace("_", "-")}`;
+    return [
+      renderTable(
+        ["role", "model", "turns", "at API prices", "plan share", "chat"],
+        receipt.rows.map((row) => [
+          row.taskKind ?? row.role,
+          [row.modelId ?? row.provider, row.reasoningEffort].filter(Boolean).join(" "),
+          row.turns,
+          usd(row.costUsd),
+          row.planShare ? share(row.planShare) : "",
+          row.sessionId,
+        ]),
+        "No turns yet.",
+        { fullColumns: ["model", "plan share", "chat"] },
+      ),
+      "",
+      `Total ${usd(receipt.totalCostUsd)} at API prices${receipt.planTotals?.length ? `; ${receipt.planTotals.map(share).join(", ")}` : ""}`,
+    ].join("\n");
+  }
+  if (isRecord(value.route)) {
+    const pick = value as unknown as DaexRouterHelperPick;
+    return renderKeyValues(`${BRAND.NAME} Router helper (${pick.tier})`, [
+      ["model", routeName(pick.route)],
+      ["task", [pick.taskKind, pick.size].filter(Boolean).join(", ")],
+      ["why", pick.route.why],
+    ], ["why"]);
+  }
+  const settings = normalizeDaexRouterSettings(value);
+  return renderKeyValues(`${BRAND.NAME} Router settings (whole account)`, [
+    ["apps", settings.apps ? settings.apps.join(", ") || "none" : "every signed-in app"],
+    ["blocked models", settings.blockedModels.join(", ") || "none"],
+  ], ["blocked models"]);
+}
+
 function formatRouterShadow(value: unknown): string {
   const summary = isRecord(value) ? value : {};
   const num = (input: unknown): number => (typeof input === "number" && Number.isFinite(input) ? input : 0);
@@ -44092,6 +44397,8 @@ function formatTextOutput(
       return formatUsageModelDetail(value);
     case "usage-prices":
       return formatUsagePrices(value);
+    case "daex-router":
+      return formatDaexRouter(value);
     case "router-efficiency":
       return formatRouterEfficiency(value);
     case "router-shadow":
@@ -45599,6 +45906,11 @@ function chatCreateNotices(plan: CliPlan & { kind: "execute" }, values: JsonObje
   const notices: string[] = [];
   const lowered = permissionLoweredNotice(check.permissionMode ?? null, check.nativePermissionFlag, session);
   if (lowered) notices.push(lowered);
+  // An older brain ignores `router` and starts the chat on its default model.
+  if (check.router && !isRecord(session.router) && !isRecord(session.routerHelper)) {
+    const model = asString(session.modelId) ?? asString(session.model) ?? "its default model";
+    notices.push(`warning: ${BRAND.NAME} Router isn't on that computer yet, so the chat started on ${model}. Update ${BRAND.NAME} there to use Router.`);
+  }
   const laneChats = check.laneId ? unwrapActionEnvelope(values.laneChats) : null;
   if (Array.isArray(laneChats)) {
     const newId = asString(session.id) ?? asString(session.sessionId);

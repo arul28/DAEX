@@ -63,6 +63,8 @@ const CLOUD_SIGN_IN_WRITES = [
 
 const USER_SETTING_WRITES = {
   account_settings: { actions: ["set", "remove"], entryId: null },
+  // Which apps DAEX Router may use and which models it must not pick.
+  chat: { actions: ["setRouterSettings"], entryId: null },
   provider_instances: {
     actions: [
       "create", "remove", "signOut", "rename", "setDefault", "setAccent", "dismissReplaced",
@@ -318,6 +320,7 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
       "startCodexRealtime",
       "stopCodexRealtime",
       "getCodexRealtimeState",
+      ...USER_SETTING_WRITES.chat.actions,
     ],
   },
   // ── Domain-coverage decisions (deliberately NOT added here) ──
@@ -1075,6 +1078,13 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "archiveSession",
     "getRootFullAccess",
     "setRootFullAccess",
+    // DAEX Router (`shared/daexRouter.ts`): plans run on the lane's machine;
+    // the settings are the account's (`setRouterSettings` is the person's).
+    "planRouter",
+    "pickRouterHelper",
+    "getRouterReceipt",
+    "getRouterSettings",
+    "setRouterSettings",
     "cancelDispatchedSteer",
     "cancelSteer",
     // `ade chat ask --clear`: the agent takes back the hand it raised. Fenced

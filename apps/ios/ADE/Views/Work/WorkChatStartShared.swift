@@ -28,9 +28,16 @@ extension WorkChatStartRequest {
     rawText: String,
     opener: String,
     cli: Bool,
-    namingSurface: WorkAutoLaneNamingSurface
+    namingSurface: WorkAutoLaneNamingSurface,
+    routerOn: Bool = false
   ) throws -> WorkChatStartRequest {
     let cliProvider: String? = try cli ? workCliProviderForStart(modelId: modelId, provider: provider) : nil
+    // DAEX Router (the model picker's Router switch): the picked model runs the
+    // chat with its effort, Fast and account as sent, and the lane's machine
+    // adds the helpers and backup plans. Never a CLI or a saved preset (it
+    // names its own route), and only on an app Router runs.
+    let router = routerOn && !cli && presetId == nil && workDaexRouterRunsProvider(provider)
+      && !workDaexRouterSkipsModel(provider: provider, modelId: modelId)
     return WorkChatStartRequest(
       provider: provider,
       modelId: modelId,
@@ -56,8 +63,16 @@ extension WorkChatStartRequest {
       rawText: rawText,
       opener: opener,
       cliProvider: cliProvider,
-      namingSurface: namingSurface
+      namingSurface: namingSurface,
+      routerOn: router
     )
+  }
+
+  /// The create's `router` when Router is on: the medium tier the desktop
+  /// sends, the first message, and the picked model as the main model.
+  var routerCreate: WorkDaexRouterCreate? {
+    guard routerOn else { return nil }
+    return WorkDaexRouterCreate(tier: workDaexRouterLaunchTier.rawValue, task: rawText, mainModelId: modelId)
   }
 }
 
@@ -138,6 +153,7 @@ struct WorkChatStartCalls {
       pendingDisplayName: request.opener,
       presetId: request.presetId,
       instanceId: request.accountId,
+      router: request.routerCreate,
       commandId: commandId
     )
     noteChat(summary.sessionId, target: target)

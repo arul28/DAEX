@@ -116,6 +116,9 @@ struct HubInlineComposer: View {
   /// from the live host-advertised model rather than re-derived from the
   /// curated iOS catalog (which can miss a freshly advertised fast model).
   @State var selectedModelOption: WorkModelOption?
+  /// The Router switch's on/off (`WorkDaexRouter.swift`), the same phone
+  /// preference Work's new chat reads. The model picker's Router row writes it.
+  @AppStorage(workDaexRouterToggleStorageKey) var daexRouterOn = false
 
   // Destination (Project ▸ Lane). `selectedLaneId` is a real lane id or the
   // auto-create sentinel; both are resolved against the TARGET project on send.
@@ -296,6 +299,28 @@ struct HubInlineComposer: View {
     return workComposerSupportsFastMode(modelId: modelId, provider: provider)
   }
 
+  /// Whether the picked machine's brain can plan a Router chat.
+  var offersDaexRouter: Bool {
+    guard let pickedMachineKey else { return syncService.supportsRemoteAction(workDaexRouterPlanAction) }
+    return machineFleet.connection(for: pickedMachineKey)?.supportsAction(workDaexRouterPlanAction) == true
+  }
+
+  /// The Router switch (Work's new chat rules): a chat on a machine of the
+  /// person's own that can plan, on an app Router runs.
+  var daexRouterToggle: WorkDaexRouterToggleState {
+    WorkDaexRouterToggleState(
+      on: daexRouterOn,
+      unavailable: workDaexRouterUnavailableReason(
+        cli: sessionMode == .cli,
+        cloud: pickedAccountCloud,
+        savedPreset: false,
+        provider: provider,
+        modelId: modelId,
+        machineCanPlan: offersDaexRouter
+      )
+    )
+  }
+
   var canStart: Bool {
     !busy
       && !pickedProjectId.isEmpty
@@ -350,6 +375,7 @@ struct HubInlineComposer: View {
         },
         // ADE Cloud lists its own models, never the connected machine's.
         cloudCatalog: pickedAccountCloud ? (cloudLaunches.catalog ?? .pending) : nil,
+        daexRouter: daexRouterToggle,
         onSelect: { option, pickedReasoning, runtimeProvider, pickedFastMode in
           // The person's pick: saved, and DAEX Cloud's free default leaves it alone.
           modelPickedByPerson = true
@@ -1155,7 +1181,8 @@ struct HubInlineComposer: View {
           modeLabel: workRuntimeModeLabel(provider: provider, mode: runtimeMode, surface: sessionMode.runtimeModeSurface),
           fastModeEnabled: codexFastMode,
           onOpenModelPicker: { modelPickerPresented = true },
-          onSelectMode: { runtimeMode = $0 }
+          onSelectMode: { runtimeMode = $0 },
+          routerOn: daexRouterToggle.active
         )
         .layoutPriority(-1)
 

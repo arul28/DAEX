@@ -21,7 +21,9 @@ import {
   classifyRouterTask,
   pickRoute,
   planStatesFromBurnRates,
+  withSpendSinceReading,
   routeCost,
+  type RouterLiveUsage,
 } from "./routerCore";
 import {
   attachSharedModelRouter,
@@ -381,6 +383,27 @@ describe("router core", () => {
       NOW,
     ).get("claude")!;
     expect(free.accountId).toBe("claude:stale");
+
+  });
+
+  it("adds what DAEX chats used since a plan's reading was taken", () => {
+    const at = (minutes: number) => new Date(NOW + minutes * 60_000).toISOString();
+    const turn = (end: number, minutes: number, usd: number, kind = "subscription") => ({
+      provider: "antigravity", accountKey: "antigravity:local", account: { provider: "antigravity", kind },
+      at: at(end), durationMs: minutes * 60_000, apiEquivalentUsd: usd,
+    }) as unknown as AdeTurnUsageRecord;
+    const rate = { ...claudePlan(0), provider: "antigravity", accountId: "antigravity:local", windowType: "weekly", usdPerPercent: 1, confidence: "high" as const };
+    const read = (turns: AdeTurnUsageRecord[]) => withSpendSinceReading({
+      accounts: [{ id: "antigravity:local", provider: "antigravity" }],
+      windows: [{ provider: "antigravity", accountId: "antigravity:local", windowType: "weekly", percentUsed: 10, resetsAt: at(9_000), readAt: at(-360) }],
+    }, turns, [rate]).windows[0]!.percentUsed;
+    expect(read([turn(-400, 5, 50)])).toBe(10);
+    expect(read([turn(-100, 10, 50, "api_key")])).toBe(10);
+    const whole = read([turn(-100, 10, 4)]) - 10;
+    expect(whole).toBeGreaterThan(0);
+    // Half of this turn ran before the reading, which already holds that half.
+    expect(read([turn(-355, 10, 4)]) - 10).toBeCloseTo(whole / 2, 6);
+    expect(read([turn(-100, 10, 50_000)])).toBe(100);
   });
 
   it("allows a dearer route once the reference's own plan is blocked", () => {
@@ -412,6 +435,7 @@ function makeService(args: {
   enabled?: boolean;
   turns?: AdeTurnUsageRecord[];
   quotaSamples?: AdeQuotaSample[];
+  liveUsage?: RouterLiveUsage | null;
 }): ModelRouterService {
   const status: ModelRegistryStatus = {
     source: "worker",
@@ -433,6 +457,7 @@ function makeService(args: {
     getAvailableModels: async (provider) => catalog.filter((entry) => entry.provider === provider).map((entry) => entry.info),
     readTurns: async () => args.turns ?? [],
     readQuotaSamples: async () => args.quotaSamples ?? [],
+    readLiveUsage: () => args.liveUsage ?? null,
     nowMs: () => NOW,
     enabled: args.enabled,
   });
@@ -596,6 +621,52 @@ describe("shadow router service", () => {
     expect(pick.reference?.route.modelId).toBe(OPUS);
   });
 
+  it("plans on the logins signed in now, at their live readings and tiers", async () => {
+    const reading = (accountId: string, percentUsed: number): AdeQuotaSample => ({
+      v: 1, at: iso(NOW - 3 * 86_400_000), provider: "claude", accountId, windowType: "weekly", percentUsed, resetsAt: WEEK_RESET,
+    });
+    // The ledger still holds a removed login, last read three days ago at 5%:
+    // with nothing else to go on it looks like the roomiest Claude account.
+    const quotaSamples = [reading("claude:gone", 5), reading("claude:main", 60)];
+    const ledgerOnly = await makeService({ dir: makeDir(), snapshot: baseSnapshot(), quotaSamples })
+      .preview({ description: "fix it", provider: "claude", model: OPUS });
+    expect(ledgerOnly.plans.claude?.accountId).toBe("claude:gone");
+
+    const live = await makeService({
+      dir: makeDir(),
+      snapshot: baseSnapshot(),
+      quotaSamples,
+      liveUsage: {
+        accounts: [{ id: "claude:main", provider: "claude", plan: "Claude Pro" }],
+        windows: [{ provider: "claude", accountId: "claude:main", windowType: "weekly", percentUsed: 76, resetsAt: WEEK_RESET }],
+      },
+    }).preview({ description: "fix it", provider: "claude", model: OPUS });
+    expect(live.plans.claude).toMatchObject({ accountId: "claude:main", planName: "Claude Pro" });
+    expect(live.plans.claude?.windows).toEqual([expect.objectContaining({ windowType: "weekly", percentUsed: 76, live: true })]);
+
+    // Smart balance off: a new chat runs on the default login, so only its
+    // room counts, and spend on the other login never lands on it.
+    const readAt = iso(NOW - 60 * MINUTE);
+    const twoLogins = (launchAccounts: Record<string, string>, mainReading = true) => makeService({
+      dir: makeDir(),
+      snapshot: baseSnapshot(),
+      turns: [ledgerTurn({ sessionId: "other", startMs: NOW - 30 * MINUTE, usd: 400, accountKey: "claude:other" })],
+      liveUsage: {
+        accounts: [...(mainReading ? [{ id: "claude:main", provider: "claude", plan: "Claude Pro" }] : []), { id: "claude:other", provider: "claude", plan: "Claude Pro" }],
+        windows: [
+          ...(mainReading ? [{ provider: "claude", accountId: "claude:main", windowType: "weekly", percentUsed: 10, resetsAt: WEEK_RESET, readAt }] : []),
+          { provider: "claude", accountId: "claude:other", windowType: "weekly", percentUsed: 5, resetsAt: WEEK_RESET, readAt },
+        ],
+        launchAccounts,
+      },
+    }).preview({ description: "fix it", provider: "claude", model: OPUS });
+    const pinned = await twoLogins({ claude: "claude:main" });
+    expect(pinned.plans.claude).toMatchObject({ accountId: "claude:main", blockedReason: null });
+    expect(pinned.plans.claude?.windows).toEqual([expect.objectContaining({ windowType: "weekly", percentUsed: 10 })]);
+    // The default login missing from the readings is never stood in for by the other.
+    expect((await twoLogins({ claude: "claude:main" }, false)).plans.claude?.accountId).toBe("claude:main");
+  });
+
   it("never throws from observe for an unmatched or malformed event", () => {
     const dir = makeDir();
     const service = makeService({ dir, snapshot: baseSnapshot() });
@@ -720,8 +791,11 @@ describe("router efficiency", () => {
     expect(threads.actualUsd).toBe(22.5);
     expect(threads.sameHarnessUsd).toBe(8.5);
     // One row per plan account: the turns' unnamed `claude:local` login is the account the window was read on.
+    // $21 moved the week 20 points, a twentieth of Claude Max's estimate: the
+    // ledger missed use outside DAEX, so the rate is held at a third of the
+    // estimate ($200 × 46 over 30/7 weeks, ÷ 3) and the percents shrink to match.
     const claudePlanRow = threads.byBilling.find((row) => row.billing === "claude plan · claude:local");
-    expect(claudePlanRow).toMatchObject({ actualUsd: 21, sameHarnessUsd: 7, actualPercent: 20, sameHarnessPercent: 6.67 });
+    expect(claudePlanRow).toMatchObject({ actualUsd: 21, sameHarnessUsd: 7, actualPercent: 2.93, sameHarnessPercent: 0.98 });
     // The Go model stays on the Go plan, not the metered gateway of the same family.
     expect(threads.byBilling.find((row) => row.billing === "opencode-go plan")?.actualUsd).toBe(0.5);
     expect(threads.byBilling.some((row) => row.billing.startsWith("metered"))).toBe(false);

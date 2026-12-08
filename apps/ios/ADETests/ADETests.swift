@@ -15342,6 +15342,100 @@ final class ADETests: XCTestCase {
     ))
   }
 
+  /// DAEX Router's plan rides the chat summary. A plan the phone can read
+  /// shows the chip; anything else (an older brain, a newer or broken shape)
+  /// leaves the chat decoding with no Router info, never failing the summary.
+  func testAgentChatSessionSummaryDecodesRouterPlanLeniently() throws {
+    let plan = #"{"tier":"low","plan":{"tier":"low","coordinator":{"provider":"codex","modelId":"gpt-6.2-sol","modelLabel":"GPT-6.2 Sol","reasoningEffort":"medium","why":"Cheap and strong.","stepCostUsd":0.4,"billing":"plan"},"helpers":{"read_only":{"provider":"opencode","modelId":"opencode/deepseek-v4.1-flash","modelLabel":"DeepSeek V4.1 Flash","reasoningEffort":null,"why":"","stepCostUsd":null,"billing":"api"},"review":null,"future_kind":{"provider":"claude","modelId":"claude-sonnet-5","modelLabel":"Claude Sonnet 5"}},"pickedBy":"ai","pickerModelId":"x","shortlistSize":4,"notes":["Cursor had no plan room."],"registryAsOf":null,"registryFresh":false,"createdAt":"2026-12-03T00:00:00.000Z","extra":{"a":1}}}"#
+    let cases: [(name: String, router: String?, tier: WorkDaexRouterTier?)] = [
+      ("plan", plan, .low),
+      ("absent", nil, nil),
+      ("null", "null", nil),
+      ("a string", #""medium""#, nil),
+      ("unknown tier", #"{"tier":"ultra","plan":{"coordinator":{"provider":"codex","modelId":"m"},"helpers":{}}}"#, nil),
+      ("no coordinator", #"{"tier":"high","plan":{"helpers":{}}}"#, nil),
+      ("app Router does not run", #"{"tier":"high","plan":{"coordinator":{"provider":"devin","modelId":"m"},"helpers":{}}}"#, nil),
+      ("plan is a list", #"{"tier":"high","plan":[1,2]}"#, nil),
+    ]
+    for item in cases {
+      let routerField = item.router.map { #","router":\#($0)"# } ?? ""
+      let data = Data(#"{"sessionId":"chat-1","laneId":"lane-1","provider":"codex","model":"gpt-6.2-sol","status":"idle","startedAt":"2026-12-03T00:00:00.000Z","lastActivityAt":"2026-12-03T00:00:03.000Z"\#(routerField)}"#.utf8)
+      let summary = try JSONDecoder().decode(AgentChatSessionSummary.self, from: data)
+      XCTAssertEqual(summary.routerInfo?.tier, item.tier, item.name)
+    }
+    let summary = try JSONDecoder().decode(
+      AgentChatSessionSummary.self,
+      from: Data(#"{"sessionId":"chat-1","laneId":"lane-1","provider":"codex","model":"gpt-6.2-sol","status":"idle","startedAt":"2026-12-03T00:00:00.000Z","lastActivityAt":"2026-12-03T00:00:03.000Z","router":\#(plan)}"#.utf8)
+    )
+    let info = try XCTUnwrap(summary.routerInfo?.plan)
+    XCTAssertEqual(info.coordinator?.modelId, "gpt-6.2-sol")
+    XCTAssertEqual(info.helpers["read_only"]?.modelLabel, "DeepSeek V4.1 Flash")
+    XCTAssertNil(info.helpers["review"])
+    XCTAssertEqual(info.pickedBy, "ai")
+    XCTAssertEqual(info.notes, ["Cursor had no plan room."])
+    XCTAssertFalse(info.registryFresh)
+  }
+
+  /// The phone's Router create, as the brain reads it
+  /// (`normalizeDaexRouterCreateRequest`): the picked model, effort, Fast and
+  /// account go as picked, and `router` names that model as `mainModelId`, so
+  /// the brain adds helpers instead of replacing the model. A CLI, a saved
+  /// preset or an app Router does not run sends no `router`.
+  @MainActor
+  func testRouterChatCreateSendsThePickedModelAsMain() throws {
+    let service = SyncService(database: makeDatabase(baseURL: makeTemporaryDirectory()))
+    defer { service.disconnect(clearCredentials: false) }
+    let cases: [(name: String, provider: String, modelId: String, cli: Bool, presetId: String?, routed: Bool)] = [
+      ("claude chat", "claude", "anthropic/claude-fable-5-2", false, nil, true),
+      ("codex chat", "codex", "openai/gpt-6.2-sol", false, nil, true),
+      ("cli", "claude", "anthropic/claude-fable-5-2", true, nil, false),
+      ("saved preset", "claude", "anthropic/claude-fable-5-2", false, "preset-1", false),
+      ("app Router does not run", "droid", "droid/glm-5", false, nil, false),
+    ]
+    for item in cases {
+      let request = try WorkChatStartRequest.composer(
+        provider: item.provider,
+        modelId: item.modelId,
+        reasoningEffort: "high",
+        codexFastMode: true,
+        fastModeSupported: true,
+        runtimeMode: "default",
+        copilotContextTier: nil,
+        copilotAutoTier: nil,
+        modelOption: nil,
+        presetId: item.presetId,
+        accountId: "account-2",
+        issues: [],
+        rawText: "Fix the flaky test",
+        opener: "Fix the flaky test",
+        cli: item.cli,
+        namingSurface: .workNewChat,
+        routerOn: true
+      )
+      let (args, _) = service.chatSessionCreateArgs(
+        laneId: "lane-1", provider: request.provider, model: request.modelId,
+        reasoningEffort: request.reasoning, codexFastMode: request.codexFastMode, sessionProfile: nil,
+        piProfileId: nil, piProviderId: nil, piModelId: nil, permissionMode: nil, interactionMode: nil,
+        claudePermissionMode: nil, codexApprovalPolicy: nil, codexSandbox: nil, codexConfigSource: nil,
+        opencodePermissionMode: nil, droidPermissionMode: nil, cursorModeId: nil, cursorConfigValues: nil,
+        computerUse: nil, requestedCwd: nil, presetId: request.presetId, instanceId: request.accountId,
+        router: request.routerCreate
+      )
+      XCTAssertEqual(args["modelId"] as? String, item.modelId, item.name)
+      XCTAssertEqual(args["reasoningEffort"] as? String, "high", item.name)
+      XCTAssertEqual(args["codexFastMode"] as? Bool, true, item.name)
+      XCTAssertEqual(args["instanceId"] as? String, "account-2", item.name)
+      let router = args["router"] as? [String: Any]
+      if item.routed {
+        XCTAssertEqual(router?["tier"] as? String, "medium", item.name)
+        XCTAssertEqual(router?["mainModelId"] as? String, item.modelId, item.name)
+        XCTAssertEqual(router?["task"] as? String, "Fix the flaky test", item.name)
+      } else {
+        XCTAssertNil(router, item.name)
+      }
+    }
+  }
+
   func testAgentChatContextUsageCategoryDecodesKindNotName() throws {
     let data = Data(#"""
     {"name":"Free","tokens":1200,"percentage":12,"kind":"used"}

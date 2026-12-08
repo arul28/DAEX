@@ -1358,7 +1358,7 @@ ${githubReaderPin.key}`;
   return (
     <div
       className={cn(
-        "text-fg overflow-hidden flex flex-col bg-bg",
+        "text-fg overflow-clip flex flex-col bg-bg",
         // Hosted web and the Vite mock zoom <body> and inverse-size it.
         // `h-screen` is 100vh in unzoomed viewport pixels, so CSS zoom would
         // paint the shell larger than the window and clip the launch shelf

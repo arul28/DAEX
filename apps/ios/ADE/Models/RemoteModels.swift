@@ -1960,6 +1960,10 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   var remoteWork: [AgentChatRemoteWorkUse]? = nil
   /// Batch move awaiting the person's decision in this caller chat. Older brains omit it.
   var crossMachineBatchApproval: AgentChatCrossMachineBatchMoveApproval? = nil
+  /// DAEX Router's tier and plan, on a chat Router started (`WorkDaexRouter.swift`).
+  /// Older brains and every other chat omit it. Decoding never fails the
+  /// summary; read it through `routerInfo`.
+  var router: AgentChatRouterInfo? = nil
 
   static func == (lhs: AgentChatSessionSummary, rhs: AgentChatSessionSummary) -> Bool {
     // One guard, not a chain of `&&`: each `&&` takes its right side as an
@@ -2062,7 +2066,8 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
       lhs.sideChatSessionId == rhs.sideChatSessionId,
       lhs.crossMachineHandoff == rhs.crossMachineHandoff,
       lhs.remoteWork == rhs.remoteWork,
-      lhs.crossMachineBatchApproval == rhs.crossMachineBatchApproval
+      lhs.crossMachineBatchApproval == rhs.crossMachineBatchApproval,
+      lhs.router == rhs.router
     else { return false }
     return true
   }

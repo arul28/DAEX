@@ -21,6 +21,7 @@ import type {
 import { chatLaunchKindOf, normalizeChatLaunchPriorStages } from "../../../shared/chatLaunch";
 import { normalizeChatContextAttachments } from "../../../shared/chatContextAttachments";
 import { normalizeCopilotAutoTier } from "../../../shared/copilotAutoTier";
+import { normalizeDaexRouterCreateRequest } from "../../../shared/daexRouter";
 import { normalizeHarnessPreset } from "../../../shared/harnessPresets";
 import { normalizeLaneCreator } from "../../../shared/laneCreator";
 import { parseLaneGitHubIssueValue } from "../../../shared/laneGitHubIssue";
@@ -195,6 +196,11 @@ export function parseAgentChatCreateFields(value: Record<string, unknown>): Omit
   // The launching machine's copy of that preset, for a list not synced here yet.
   const presetSnapshot = parsed.presetId ? normalizeHarnessPreset(value.presetSnapshot) : null;
   if (presetSnapshot && presetSnapshot.id === parsed.presetId) parsed.presetSnapshot = presetSnapshot;
+  // DAEX Router: the lane's machine plans the helpers and backup plans for
+  // the picked `mainModelId` (`agentChatService.createSession`). The phone
+  // and the web client send it through here.
+  const router = normalizeDaexRouterCreateRequest(value.router);
+  if (router) parsed.router = router;
 
   return parsed;
 }

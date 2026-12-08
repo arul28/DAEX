@@ -406,6 +406,9 @@ struct WorkComposerControlsRow: View {
   /// False when the access mode is not known yet (a chat on another machine
   /// before its summary arrives): no dot beats a wrong one.
   var showsAccessControl: Bool = true
+  /// DAEX Router is on and can run for this new chat (`WorkDaexRouter.swift`):
+  /// the pill wears a small DAEX mark after the model's name.
+  var routerOn: Bool = false
 
   /// The model pill's small marks (effort, Fast, the chevron) grow with its
   /// name, up to the composer's cap.
@@ -517,6 +520,9 @@ struct WorkComposerControlsRow: View {
           .lineLimit(large ? 3 : 1)
           .truncationMode(.tail)
           .fixedSize(horizontal: false, vertical: large)
+        if routerOn {
+          WorkDaexRouterMark(size: markSize + 3)
+        }
         if let reasoningLabel {
           Text("·")
             .font(.caption2)
@@ -549,7 +555,7 @@ struct WorkComposerControlsRow: View {
     }
     .buttonStyle(.plain)
     .disabled(onOpenModelPicker == nil)
-    .accessibilityLabel("Model: \(modelDisplayName)\(reasoning.isEmpty ? "" : ", reasoning \(reasoning)"). Tap to switch.")
+    .accessibilityLabel("Model: \(modelDisplayName)\(reasoning.isEmpty ? "" : ", reasoning \(reasoning)")\(routerOn ? ", \(workDaexRouterName) on" : ""). Tap to switch.")
   }
 }
 
@@ -787,6 +793,10 @@ struct WorkComposerChipStrip: View {
           onSelectMode: onSelectRuntimeMode,
           showsAccessControl: chatSummary.accessModeKnown
         )
+        // A chat DAEX Router started: the plan behind the model.
+        if let router = chatSummary.router, let sessionId = chatSummary.sessionId {
+          WorkDaexRouterChip(sessionId: sessionId, info: router)
+        }
       }
     }
     .padding(.horizontal, 2)

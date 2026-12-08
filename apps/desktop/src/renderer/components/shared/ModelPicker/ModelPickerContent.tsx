@@ -11,7 +11,7 @@ import {
 import { useHarnessPresets } from "../../settings/harnesses/useHarnessPresets";
 import { harnessPresetMatchesQuery } from "../../../../shared/harnessPresets";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowClockwise, MagnifyingGlass } from "@phosphor-icons/react";
+import { ArrowClockwise, GearSix, MagnifyingGlass } from "@phosphor-icons/react";
 import {
   MODEL_REGISTRY,
   getModelById,
@@ -29,12 +29,14 @@ import {
   type ProviderGroupKey,
 } from "../../../../shared/modelCatalog";
 import { cn } from "../../ui/cn";
-import { MenuSettingsFooter } from "../../ui/MenuSettingsFooter";
+import { MenuSettingsFooter, settingsLinkTarget } from "../../ui/MenuSettingsFooter";
+import { navigateToAppTarget } from "../../../lib/openExternal";
 import { POPOVER_SURFACE_CLASS } from "../../ui/paneMenuTokens";
 import { cursorProviderAvailable } from "../../../lib/platform";
 import { ModelListRow } from "./ModelListRow";
 import { isPiRoutedModel, providerLabel, subProviderKey, subProviderLabel } from "./modelFacts";
-import { ModelRowLogo, ProviderLogo } from "../ProviderLogos";
+import { DaexRoundMark, ModelRowLogo, ProviderLogo } from "../ProviderLogos";
+import { BRAND } from "../../../../shared/brand";
 import {
   ModelPickerRail,
   railSelectionCatalogFamily,
@@ -171,6 +173,17 @@ export type ModelPickerSelection = {
   copilotContextTier?: "default" | "long_context";
 };
 
+/**
+ * DAEX Router for a new chat: the picked model runs it, and Router adds cheap
+ * helpers for long, simple work and backup plans. `unavailable` says why it
+ * can't run for this draft (a CLI, a saved preset, an app Router does not run).
+ */
+export type ModelPickerRouterControl = {
+  on: boolean;
+  unavailable: string | null;
+  onChange: (next: boolean) => void;
+};
+
 export type ModelPickerContentProps = {
   /** The selected model; empty when the caller has none. Only this row is checked. */
   value: string;
@@ -292,6 +305,8 @@ export type ModelPickerContentProps = {
    * models.
    */
   openCodeAssumed?: boolean;
+  /** The DAEX Router switch at the foot of the picker (a new chat only). */
+  router?: ModelPickerRouterControl;
 };
 
 /** How the ADE Free Models rows are held in the list (`ModelPickerContentProps.adeFreeLock`). */
@@ -336,6 +351,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   copilotContextTier = "default",
   onCopilotContextTierChange,
   runtimePin = null,
+  router,
   adeFreeModelIds = NO_ADE_FREE_MODELS,
   adeFreeLock = null,
   openCodeAssumed = false,
@@ -1562,13 +1578,16 @@ export const ModelPickerContent = memo(function ModelPickerContent({
               </>
             )}
           </div>
-          <div className="shrink-0 px-1.5 pb-1.5">
+          <div className="relative shrink-0 px-1.5 pb-1.5">
             <MenuSettingsFooter
               entryId="agents.providers"
               label="Providers & accounts…"
               pin={runtimePin}
               onBeforeNavigate={onRequestClose}
+              {...(router ? { className: "pr-36" } : {})}
             />
+            {/* The Router switch shares the footer's sliver, at its right end. */}
+            {router ? <RouterFooterSwitch router={router} pin={runtimePin} onBeforeNavigate={onRequestClose} /> : null}
           </div>
           </div>
         </div>
@@ -1615,4 +1634,72 @@ function cssEscape(value: string): string {
     return CSS.escape(value);
   }
   return value.replace(/[^a-zA-Z0-9_-]/g, (ch) => `\\${ch}`);
+}
+
+/**
+ * The picker's DAEX Router switch, at the right end of the footer row: the
+ * DAEX mark and "Router" (the hover line says what it does, or why it can't
+ * run), a small switch, and a cog for Router's settings (allowed apps,
+ * blocked models).
+ */
+function RouterFooterSwitch({
+  router,
+  pin,
+  onBeforeNavigate,
+}: {
+  router: ModelPickerRouterControl;
+  pin: OpenProjectBinding | null;
+  onBeforeNavigate: () => void;
+}) {
+  const active = router.on && !router.unavailable;
+  const settings = settingsLinkTarget("agents.daex-router", { pin });
+  return (
+    <div className="absolute bottom-1.5 right-2.5 flex h-[30px] items-center gap-1" data-model-picker-router="true">
+      <button
+        type="button"
+        role="switch"
+        aria-checked={active}
+        aria-disabled={router.unavailable ? true : undefined}
+        aria-label={router.unavailable ? `${BRAND.NAME} Router unavailable: ${router.unavailable}` : `${BRAND.NAME} Router`}
+        data-model-picker-router-toggle="true"
+        title={router.unavailable ?? "Your model runs the chat. Router moves the chat to another plan when yours runs out, runs reviews and research on a cheaper model in the same app, and gives long, simple work to a cheaper helper."}
+        onClick={() => { if (!router.unavailable) router.onChange(!router.on); }}
+        className={cn(
+          "inline-flex h-6 items-center gap-1.5 rounded-md px-1.5 text-[11px] transition-colors",
+          router.unavailable ? "cursor-not-allowed text-muted-fg/40" : active ? "text-fg/85 hover:bg-fg/[0.06]" : "text-muted-fg/65 hover:bg-fg/[0.06] hover:text-fg",
+        )}
+      >
+        <span className={cn("inline-flex shrink-0", active ? "" : "opacity-60 grayscale")}>
+          <DaexRoundMark size={12} />
+        </span>
+        <span>Router</span>
+        <span
+          aria-hidden
+          className={cn("relative inline-block h-3 w-5 shrink-0 rounded-full transition-colors", active ? "bg-violet-400/70" : "bg-fg/[0.12]")}
+        >
+          <span
+            className={cn(
+              "absolute top-[1px] inline-block h-2.5 w-2.5 rounded-full bg-fg shadow-sm transition-all duration-150",
+              active ? "left-[9px]" : "left-[1px]",
+            )}
+          />
+        </span>
+      </button>
+      {settings ? (
+        <button
+          type="button"
+          aria-label={`${BRAND.NAME} Router settings`}
+          title={`${BRAND.NAME} Router settings: allowed apps and blocked models`}
+          data-model-picker-router-settings="true"
+          onClick={() => {
+            onBeforeNavigate();
+            navigateToAppTarget(settings.target);
+          }}
+          className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-fg/55 transition-colors hover:bg-fg/[0.06] hover:text-fg"
+        >
+          <GearSix size={12} aria-hidden />
+        </button>
+      ) : null}
+    </div>
+  );
 }

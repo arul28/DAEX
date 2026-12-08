@@ -55,6 +55,8 @@ import type { CursorSignInOutcome } from "./providers/ProviderSignInSheet";
 import { CliSignInSheet, agentCliSignInSupported } from "./providers/CliSignInSheet";
 import { TerminalSignInSheet } from "./providers/TerminalSignInSheet";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
+import { familiesFromStatus } from "../shared/ModelPicker/useProviderAuthStatus";
+import { DaexRouterSection } from "./DaexRouterSection";
 import { useProvidersPlace, useSettingsMachineScope } from "./SettingsMachineScope";
 import { useSettingsProjectPin, withProjectSettingsBound } from "./ProjectCopyScope";
 import { PROJECT_AI_CONFIG_ACTION, isMachineScopePin, machineScopeActionAllowed } from "../../../shared/machineScope";
@@ -1181,6 +1183,8 @@ function MachineProvidersSection({
           {cloudOn && (place === "everywhere" || place === "only") ? <AdeCloudEntry /> : null}
         </section>
       )}
+
+      {selectedDescriptor ? null : <DaexRouterSection signedIn={status ? familiesFromStatus(status) : null} />}
 
       {selectedDescriptor ? null : <CustomProvidersSection status={status} storedProviders={storedProviders} />}
 

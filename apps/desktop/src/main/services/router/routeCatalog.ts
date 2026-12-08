@@ -3,8 +3,8 @@
  * registry.
  *
  * A route is harness × model × effort. The harness is the ADE chat provider
- * (`claude`, `codex`, `opencode`, `cursor`); the channel is who bills it (a
- * plan, a metered gateway, or free). Each route gets:
+ * (`claude`, `codex`, `opencode`, `cursor`, `antigravity`); the channel is who
+ * bills it (a plan, a metered gateway, or free). Each route gets:
  * - a quality estimate: the Artificial Analysis Coding Agent Index score when
  *   AA measured this harness running this variant, otherwise a line fitted
  *   from the rows AA did measure (agent score against the model's Intelligence
@@ -12,21 +12,29 @@
  *   moved the score by at most ±0.02, so model and effort decide quality.
  * - a cost and time shape: what one AA Intelligence Index task cost and took
  *   on that variant. It is a relative size, the same task on every route.
+ * - real use (`usage`): the model's share of the app's turns on T3 Code over
+ *   30 days, with its interrupt and fail rates, when the snapshot has them.
+ * - a Bug Hunt Bench arm (`bugHunt`): fixes out of 105 for this app, model and
+ *   effort; the nearest effort when that one was not run; the same model in
+ *   another app (a routed path DAEX cannot run as-is) when this app has none.
+ *   The planner (`routerPlanner.ts`) weighs these per role.
  *
  * Pure: no I/O. The caller passes the model list and the registry snapshot.
  */
 import type { AgentChatModelInfo } from "../../../shared/types/chat";
 import type {
   ModelRegistryAgentRow,
+  ModelRegistryBugHuntRow,
   ModelRegistryModel,
   ModelRegistryPrice,
   ModelRegistrySnapshot,
+  ModelRegistryUsageRow,
 } from "../../../shared/routerRegistry";
 
-export type RouteHarness = "claude" | "codex" | "opencode" | "cursor";
+export type RouteHarness = "claude" | "codex" | "opencode" | "cursor" | "antigravity";
 
 export type RouteBilling =
-  | { kind: "plan"; plan: "claude" | "codex" | "cursor" | "opencode-go" }
+  | { kind: "plan"; plan: "claude" | "codex" | "cursor" | "opencode-go" | "antigravity" }
   | { kind: "metered"; channel: string }
   | { kind: "free" };
 
@@ -36,6 +44,38 @@ export type RouteQuality = {
   source: "aa_agent_row" | "aa_index_fit" | "none";
   /** True when the effort level had no AA variant and the score was scaled. */
   effortScaled: boolean;
+};
+
+/**
+ * Real use of the route's model in the route's app (T3 Code, 30 days).
+ * `share` is 0 when the app's named rows cover it and this model is not among
+ * them; read it with `appCoverage`: in an app where most turns name no model
+ * (OpenCode, Cursor, Antigravity), a missing row says nothing.
+ */
+export type RouteUsage = {
+  /** This model's share of the app's turns, 0 to 1. */
+  share: number;
+  interruptRate: number | null;
+  failRate: number | null;
+  /** 1 for the app's most-used model; null when the model has no row. */
+  rank: number | null;
+  /** The share of the app's turns that name a known model, 0 to 1. */
+  appCoverage: number;
+};
+
+/** A Bug Hunt Bench arm for the route (medians, fixes out of 105). */
+export type RouteBugHunt = {
+  fixed: number;
+  /** The arm's effort; null for an arm run at the app's default. */
+  effort: string | null;
+  /** False when the arm ran another effort (the nearest one was used). */
+  exactEffort: boolean;
+  /** False when the arm ran this model in another app or a routed path. */
+  sameApp: boolean;
+  wallMinutes: number | null;
+  costUsd: number | null;
+  /** 1 when this model's best arm is the app's best (same-app arms only). */
+  rankInApp: number | null;
 };
 
 export type ModelRoute = {
@@ -57,14 +97,25 @@ export type ModelRoute = {
   outputTokensPerSecond: number | null;
   /** The channel's own per-token price, when models.dev lists it. */
   price: ModelRegistryPrice | null;
+  /**
+   * The model's first-party list output price (USD per million tokens) that
+   * Artificial Analysis records, for routes whose channel lists none (a plan
+   * app such as Codex or Claude). Only the "expensive model" test reads it.
+   */
+  listOutputUsd?: number | null;
+  /** Real use in this app; null when the snapshot has no usage rows for the app (or none at all). */
+  usage?: RouteUsage | null;
+  /** The Bug Hunt Bench arm that best matches the route; null when none. */
+  bugHunt?: RouteBugHunt | null;
 };
 
 /** Harness names as Artificial Analysis writes them in the Coding Agent Index. */
 const AA_HARNESS_NAME: Record<RouteHarness, string | null> = {
   claude: "Claude Code",
   codex: "Codex",
-  opencode: "Opencode",
+  opencode: "OpenCode",
   cursor: null,
+  antigravity: "Antigravity",
 };
 
 /** ADE model names that AA files under another family slug. */
@@ -120,7 +171,7 @@ export function registryFamilyForModelId(modelId: string): string {
 }
 
 export function routeHarnessOf(provider: string): RouteHarness | null {
-  return provider === "claude" || provider === "codex" || provider === "opencode" || provider === "cursor"
+  return provider === "claude" || provider === "codex" || provider === "opencode" || provider === "cursor" || provider === "antigravity"
     ? provider
     : null;
 }
@@ -131,7 +182,9 @@ export function routeBillingFor(harness: RouteHarness, modelId: string): RouteBi
   // suffix `registryFamilyForModelId` strips. A `free` segment in the middle of
   // a name must not override plan/metered billing.
   if (/(^|[-/])free$/.test(modelId)) return { kind: "free" };
-  if (harness === "claude" || harness === "codex" || harness === "cursor") return { kind: "plan", plan: harness };
+  // Antigravity runs every model (Gemini and the Claude ones it offers) on the
+  // Google account's own Antigravity plan, in Google's own client.
+  if (harness === "claude" || harness === "codex" || harness === "cursor" || harness === "antigravity") return { kind: "plan", plan: harness };
   const gateway = modelId.split("/")[1] ?? "";
   if (gateway === "opencode-go") return { kind: "plan", plan: "opencode-go" };
   if (gateway === "opencode") return { kind: "metered", channel: "opencode-zen" };
@@ -148,6 +201,8 @@ function priceFor(snapshot: ModelRegistrySnapshot, harness: RouteHarness, modelI
   else if (harness === "opencode") {
     const gateway = segments[1] ?? "";
     channel = gateway === "opencode" ? "opencode" : gateway;
+  } else if (harness === "antigravity") {
+    channel = name.startsWith("claude") ? "anthropic" : name.startsWith("gemini") ? "google" : null;
   }
   if (!channel) return null;
   const table = snapshot.prices[channel];
@@ -224,9 +279,98 @@ function measuredAgentRow(
   harness: RouteHarness,
   slug: string,
 ): ModelRegistryAgentRow | null {
-  const name = AA_HARNESS_NAME[harness];
+  const name = AA_HARNESS_NAME[harness]?.toLowerCase();
   if (!name) return null;
-  return agents.find((row) => !row.pair && row.modelSlug === slug && row.agent.startsWith(name) && row.score != null) ?? null;
+  // AA's casing drifts (`Opencode`, then `OpenCode`), so match without case.
+  return agents.find((row) => !row.pair && row.modelSlug === slug && row.agent.toLowerCase().startsWith(name) && row.score != null) ?? null;
+}
+
+const EFFORT_LADDER = ["low", "medium", "high", "xhigh", "max"] as const;
+
+/** A bench or route effort on the ladder; a default or unknown level reads as high. */
+function effortStep(effort: string | null): number {
+  const value = aaEffortFor(effort);
+  const index = value ? (EFFORT_LADDER as readonly string[]).indexOf(value) : -1;
+  return index >= 0 ? index : 2;
+}
+
+/** A bench effort that means "whatever the app runs by default". */
+function benchEffort(effort: string | null): string | null {
+  return !effort || effort === "default" || effort === "enabled" ? null : effort;
+}
+
+type UsageIndex = Map<string, { rows: Map<string, ModelRegistryUsageRow & { rank: number }>; coverage: number }>;
+
+function indexUsage(rows: readonly ModelRegistryUsageRow[] | undefined): UsageIndex {
+  const out: UsageIndex = new Map();
+  if (!rows?.length) return out;
+  const byApp = new Map<string, ModelRegistryUsageRow[]>();
+  for (const row of rows) {
+    if (!row.harness) continue;
+    const list = byApp.get(row.harness) ?? [];
+    list.push(row);
+    byApp.set(row.harness, list);
+  }
+  for (const [app, list] of byApp) {
+    const named = list.filter((row) => row.releaseSlug).sort((a, b) => b.shareOfHarness - a.shareOfHarness);
+    const byRelease = new Map<string, ModelRegistryUsageRow & { rank: number }>();
+    named.forEach((row, index) => {
+      if (!byRelease.has(row.releaseSlug!)) byRelease.set(row.releaseSlug!, { ...row, rank: index + 1 });
+    });
+    out.set(app, { rows: byRelease, coverage: Math.min(1, named.reduce((sum, row) => sum + row.shareOfHarness, 0)) });
+  }
+  return out;
+}
+
+function usageFor(index: UsageIndex, harness: RouteHarness, family: string): RouteUsage | null {
+  const app = index.get(harness);
+  if (!app) return null;
+  const row = app.rows.get(family);
+  return row
+    ? { share: row.shareOfHarness, interruptRate: row.interruptRate, failRate: row.failRate, rank: row.rank, appCoverage: app.coverage }
+    : { share: 0, interruptRate: null, failRate: null, rank: null, appCoverage: app.coverage };
+}
+
+/**
+ * The Bug Hunt arm for a route: this app's arms of the model first, at the
+ * route's effort or the nearest one run (a tie goes to the lower effort); with
+ * none in this app, the same model's nearest-effort arm elsewhere (the best of
+ * them), marked `sameApp: false` so the planner discounts it.
+ */
+export function bugHuntFor(
+  rows: readonly ModelRegistryBugHuntRow[] | undefined,
+  harness: RouteHarness,
+  family: string,
+  effort: string | null,
+): RouteBugHunt | null {
+  if (!rows?.length) return null;
+  const own = rows.filter((row) => row.releaseSlug === family);
+  if (!own.length) return null;
+  const sameApp = own.filter((row) => row.harness === harness);
+  const pool = sameApp.length ? sameApp : own;
+  const wanted = effortStep(effort);
+  const distance = (row: ModelRegistryBugHuntRow) => Math.abs(effortStep(benchEffort(row.effort)) - wanted);
+  const nearest = Math.min(...pool.map(distance));
+  const best = pool
+    .filter((row) => distance(row) === nearest)
+    .sort((a, b) => effortStep(benchEffort(a.effort)) - effortStep(benchEffort(b.effort)) || b.fixed - a.fixed)[0]!;
+  const top = new Map<string, number>();
+  if (sameApp.length) {
+    for (const row of rows) {
+      if (row.harness !== harness || !row.releaseSlug) continue;
+      top.set(row.releaseSlug, Math.max(top.get(row.releaseSlug) ?? 0, row.fixed));
+    }
+  }
+  const mine = top.get(family);
+  return {
+    fixed: best.fixed,
+    effort: benchEffort(best.effort),
+    exactEffort: nearest === 0,
+    sameApp: sameApp.length > 0,
+    wallMinutes: best.wallMinutes,
+    costUsd: best.costUsd,
+    rankInApp: mine != null ? 1 + [...top.values()].filter((value) => value > mine).length : null,
+  };
 }
 
 /**
@@ -275,6 +419,7 @@ export type CatalogModel = { provider: string; info: AgentChatModelInfo };
 export function buildModelRoutes(models: readonly CatalogModel[], snapshot: ModelRegistrySnapshot): ModelRoute[] {
   const families = indexFamilies(snapshot);
   const fit = fitAgentScore(snapshot);
+  const usage = indexUsage(snapshot.usage);
   const routes: ModelRoute[] = [];
   for (const { provider, info } of models) {
     const harness = routeHarnessOf(provider);
@@ -283,7 +428,9 @@ export function buildModelRoutes(models: readonly CatalogModel[], snapshot: Mode
     const efforts: Array<string | null> = info.reasoningEfforts?.length
       ? info.reasoningEfforts.map((entry) => entry.effort)
       : [null];
-    const family = families.get(registryFamilyForModelId(modelId));
+    const familySlug = registryFamilyForModelId(modelId);
+    const family = families.get(familySlug);
+    const routeUsage = usageFor(usage, harness, family?.[0]?.releaseSlug ?? familySlug);
     for (const effort of efforts) {
       const variant = variantFor(family, effort);
       const measured = variant && !variant.scaled ? measuredAgentRow(snapshot.agents, harness, variant.model.slug) : null;
@@ -308,6 +455,9 @@ export function buildModelRoutes(models: readonly CatalogModel[], snapshot: Mode
         secondsPerIndexTask: variant?.model.secondsPerIndexTask ?? null,
         outputTokensPerSecond: variant?.model.outputTokensPerSecond ?? null,
         price: priceFor(snapshot, harness, modelId),
+        listOutputUsd: variant?.model.price?.output ?? family?.find((model) => model.price?.output != null)?.price.output ?? null,
+        usage: routeUsage,
+        bugHunt: bugHuntFor(snapshot.bugHunt, harness, family?.[0]?.releaseSlug ?? familySlug, effort),
       });
     }
   }

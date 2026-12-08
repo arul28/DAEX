@@ -282,6 +282,11 @@ export const PRELOAD_PASS_PINNED_MEMBERS: Record<string, Record<string, number>>
     get: 1,
     set: 2,
   },
+  router: {
+    getReceipt: 1,
+    pickHelper: 1,
+    plan: 1,
+  },
   usage: {
     checkBudget: 1,
     getCostBreakdown: 1,

@@ -2608,6 +2608,30 @@ declare global {
           screenshot: () => Promise<import("../shared/quickPrompt").QuickPromptScreenshot>;
         };
       };
+      /**
+       * DAEX Router (`shared/daexRouter.ts`). `plan`, `pickHelper` and
+       * `getReceipt` run on the machine `pin` names (the lane's or chat's
+       * machine: its sign-ins, plan room and turn ledger decide); without a
+       * pin the tab's own binding answers. Settings are the account's: no pin.
+       * Every member is optional: an older preload or web host may lack it.
+       */
+      router?: {
+        plan?: (
+          args: import("../shared/daexRouter").DaexRouterPlanArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<import("../shared/daexRouter").DaexRouterPlan | null>;
+        pickHelper?: (
+          args: import("../shared/daexRouter").DaexRouterHelperPickArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<import("../shared/daexRouter").DaexRouterHelperPick | null>;
+        getReceipt?: (
+          args: { sessionId: string },
+          pin?: OpenProjectBinding | null,
+        ) => Promise<import("../shared/daexRouter").DaexRouterReceipt | null>;
+        /** Account-wide; no pin. The brain reads/writes the account settings store (works on the web client too). */
+        getSettings?: () => Promise<import("../shared/daexRouter").DaexRouterSettings>;
+        setSettings?: (settings: import("../shared/daexRouter").DaexRouterSettings) => Promise<{ ok: boolean; error?: string }>;
+      };
       usage: {
         /** `pin` reads that machine's usage; without it the tab's own binding answers. */
         getAdeStats: (args?: GetAdeUsageStatsArgs, pin?: OpenProjectBinding | null) => Promise<AdeUsageStats | null>;

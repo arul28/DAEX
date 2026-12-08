@@ -104,6 +104,8 @@ const OWNER_ONLY: Record<Exclude<SettingOwnerOnlyReason, "preference">, readonly
     "agents.budget",
     "stats.usage",
     "chat.fast-mode",
+    // Which apps Router may spend on.
+    "agents.daex-router",
     "chat.jev-zen-credit",
   ],
   "agent-reach": [
