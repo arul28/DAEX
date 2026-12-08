@@ -181,7 +181,7 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
    */
   const postWaitingOnYou = (
     managed: TManaged,
-    args: { turnId: string; pendingItemId: string; turnStartedAt: number; lastProgressAt: number; silentMs: number },
+    args: { turnId: string; pendingItemId: string; silentMs: number },
   ): void => {
     const sessionId = managed.session.id;
     if (!markPosted(sessionId, waitingKey(args.turnId, args.pendingItemId))) return;
@@ -299,13 +299,11 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       return;
     }
     if (pendingItemId) {
-      // Not a stall: say so, once, and keep watching. The card waits for the
-      // person with no cutoff.
+      // Not a stall: raise Needs you once and keep watching. The card waits
+      // for the person with no cutoff.
       postWaitingOnYou(managed, {
         turnId: info.turnId,
         pendingItemId,
-        turnStartedAt: info.startedAt,
-        lastProgressAt: info.lastActivityAt,
         silentMs: info.silentMs,
       });
       watchdog.keepWaiting(info.sessionId, info.turnId);
