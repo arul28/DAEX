@@ -34320,13 +34320,12 @@ export function createAgentChatService(args: {
     if (method === "item/commandExecution/outputDelta" || method === "item/fileChange/outputDelta") {
       return typeof params.delta === "string" && params.delta.length > 0;
     }
+    // A turn ending is not the agent answering again: its terminal events end
+    // the watch, so a quiet card becomes an "ended" receipt.
     return method === "item/started"
       || method === "item/completed"
       || method === "codex/event/item_started"
       || method === "codex/event/item_completed"
-      || method === "turn/completed"
-      || method === "turn/aborted"
-      || method === "codex/event/turn_aborted"
       || method === "turn/plan/updated"
       || method === "item/plan/delta"
       || method === "codex/event/web_search_begin"

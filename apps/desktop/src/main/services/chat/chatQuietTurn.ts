@@ -163,6 +163,8 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
   const watchdog: ChatQuietWatchdog = createChatQuietWatchdog({
     onQuiet: (info) => handleQuiet(info),
     onQuietResolved: (sessionId, turnId, how) => resolveCard(sessionId, turnId, how),
+    onSleptThrough: (sessionId, turnId, lateMs) =>
+      logger.info("agent_chat.quiet_watch_slept_through", { sessionId, turnId, lateMs }),
   });
 
   /** The key a card's "Still waiting on you" is posted under, apart from its turn's quiet card; once per card. */
@@ -190,6 +192,7 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     if (!dropCard(sessionId, turnId)) return;
     const managed = deps.getManaged(sessionId);
     if (!managed || managed.deleted) return;
+    logger.info("agent_chat.turn_quiet_resolved", { sessionId, turnId, how });
     const name = providerDisplayLabel(managed.session.provider, "The agent");
     emitTurnRecovery(managed, {
       turnId,

@@ -152,6 +152,8 @@ export function createChatQuietWatchdog(options: {
    * something again (`activity`), or the turn ended (`ended`).
    */
   onQuietResolved?: (sessionId: string, turnId: string, how: QuietResolution) => void;
+  /** A deadline the machine slept through: the wait started again instead of `onQuiet`. */
+  onSleptThrough?: (sessionId: string, turnId: string, lateMs: number) => void;
   thresholdsFor?: (provider: string) => QuietThresholds;
   now?: () => number;
   /** Re-arming on activity is throttled to this (ms). */
@@ -201,8 +203,10 @@ export function createChatQuietWatchdog(options: {
     // The machine slept through the deadline, so the silence was the
     // machine's, not the agent's: watch again from the wake.
     if (at - watch.dueAt > SUSPENDED_LATENESS_MS) {
+      const lateMs = at - watch.dueAt;
       watch.lastActivityAt = at;
       schedule(sessionId);
+      options.onSleptThrough?.(sessionId, watch.turnId, lateMs);
       return;
     }
     watch.quiet = true;
