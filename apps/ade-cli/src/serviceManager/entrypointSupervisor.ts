@@ -189,6 +189,72 @@ function servePidsOnSocket(table: ProcessTable, socketPath: string, exclude: Rea
   return pids;
 }
 
+/** Live supervisor loop processes (`ade-entrypoint.sh` on Linux, `drive/.daex/supervise.sh` on Cloud Mac). */
+function findEntrypointSupervisorPids(
+  table: ProcessTable,
+  platform: NodeJS.Platform,
+  exclude: ReadonlySet<number>,
+): number[] {
+  const marker = platform === "darwin" ? MAC_SUPERVISOR : TEMPLATE_ENTRYPOINT;
+  const pids: number[] = [];
+  for (const { pid, line } of table.list()) {
+    if (exclude.has(pid)) continue;
+    if (line && line.includes(marker)) pids.push(pid);
+  }
+  return pids;
+}
+
+function entrypointScriptHasSupervisorMark(entrypointPath: string): boolean {
+  try {
+    return fs.readFileSync(entrypointPath, "utf8").includes(`${ENTRYPOINT_SUPERVISOR_ENV}=entrypoint`);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether this machine's brain is supervised by a cloud entrypoint loop
+ * (`ade-entrypoint.sh` on Linux or `~/drive/.daex/supervise.sh` on Cloud Mac).
+ *
+ * Checked before `ade` CLI auto-spawns a detached `ade serve`: when the
+ * supervised brain crashes or restarts and enters its backoff sleep, a CLI
+ * command run outside the entrypoint (for example via provider exec without
+ * `ADE_CLOUD_INSTANCE_ID`) must NEVER spawn a rogue detached brain that steals
+ * `ade.sock`, puts the entrypoint into a 60s CPU-burning crash loop, and runs
+ * without cloud env vars.
+ */
+export function isEntrypointSupervisedMachine(options: {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  procRoot?: string;
+} = {}): boolean {
+  const env = options.env ?? process.env;
+  if (env[ENTRYPOINT_SUPERVISOR_ENV]?.trim() === "entrypoint") return true;
+  const platform = options.platform ?? process.platform;
+  if (platform === "linux") {
+    const entrypoint = `/usr/local/bin/${TEMPLATE_ENTRYPOINT}`;
+    if (!fs.existsSync(entrypoint)) return false;
+    const table = procTable(options.procRoot ?? "/proc");
+    return findEntrypointSupervisorPids(table, platform, new Set([process.pid])).length > 0;
+  }
+  if (platform === "darwin") {
+    const homeDir = options.homeDir ?? os.homedir();
+    const supervisor = path.join(homeDir, MAC_SUPERVISOR);
+    if (!fs.existsSync(supervisor)) return false;
+    try {
+      const pidText = fs.readFileSync(path.join(homeDir, ".daex-boot", "supervise.pid"), "utf8").trim();
+      const pid = Number.parseInt(pidText, 10);
+      if (Number.isInteger(pid) && pid > 0 && isPidAlive(pid)) return true;
+    } catch {
+      // Fall through to non-running check; env.sh exports ADE_BRAIN_SUPERVISOR=entrypoint
+      // for every command on a live Cloud Mac.
+    }
+    return false;
+  }
+  return false;
+}
+
 function result(ok: boolean, scriptPath: string | null, message: string, extra: Partial<ServiceManagerResult> = {}): ServiceManagerResult {
   return { ok, serviceName: ADE_RUNTIME_SERVICE_NAME, action: "install", path: scriptPath, message, ...extra };
 }
@@ -208,17 +274,21 @@ export async function restartEntrypointSupervisedBrain(deps: EntrypointSuperviso
   const socketPath = path.join(adeHome, "sock", "ade.sock");
   const self = new Set([process.pid]);
   const running = servePidsOnSocket(table, socketPath, self);
-  // The brain's helpers inherit the mark; a command run another way (the provider
-  // exec) reads it from the brain the loop started.
-  const marked = env[ENTRYPOINT_SUPERVISOR_ENV]?.trim() === "entrypoint"
-    || running.some((pid) => table.hasMark(pid));
   const loop = mac ? MAC_SUPERVISOR : TEMPLATE_ENTRYPOINT;
-  const underTemplateLoop = running.some((pid) => {
+  const entrypoint = mac ? path.join(homeDir, MAC_SUPERVISOR) : `/usr/local/bin/${TEMPLATE_ENTRYPOINT}`;
+  const supervisorPids = findEntrypointSupervisorPids(table, platform, self);
+  // The brain's helpers inherit the mark; a command run another way (the provider
+  // exec) reads it from the brain the loop started — or, while the loop is in
+  // its backoff sleep between restarts (`running` is empty), from the live
+  // supervisor script itself.
+  const marked = env[ENTRYPOINT_SUPERVISOR_ENV]?.trim() === "entrypoint"
+    || running.some((pid) => table.hasMark(pid))
+    || (supervisorPids.length > 0 && entrypointScriptHasSupervisorMark(entrypoint));
+  const underTemplateLoop = supervisorPids.length > 0 || running.some((pid) => {
     const parent = table.parentPid(pid);
     return parent != null && (table.commandLine(parent) ?? "").includes(loop);
   });
   if (!marked && !underTemplateLoop) return null;
-  const entrypoint = mac ? path.join(homeDir, MAC_SUPERVISOR) : `/usr/local/bin/${TEMPLATE_ENTRYPOINT}`;
   const processPlatform = mac ? "darwin" : "linux";
   if (!marked) {
     // An older template's loop starts the image's `ade` every time, so a

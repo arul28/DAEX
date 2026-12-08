@@ -28,6 +28,7 @@ import { chatToolProvider, isChatToolType } from "../../../shared/sessionSpawnNe
 import type { ChatMentionSuggestion } from "../../../shared/types/chatMentions";
 import { fetchAccountMachines } from "../../lib/account";
 import type { CrossMachineMachineLanes } from "../../state/appStore";
+import { machineLabelForMachine } from "../../state/adeCloudLaneIndex";
 import { laneDisplayName, sessionLaneDisplayName } from "../../../shared/laneDisplayName";
 import { BRAND } from "../../../shared/brand";
 import { botsSnapshot, ensureBotsLoaded } from "../../state/botsStore";
@@ -122,16 +123,71 @@ function restingMachineMentionRows(
 }
 
 /**
- * The menu from the chat machine's own rows and the window's rows. A kind the
- * machine answered keeps its rows; the window's rows fill a kind it left
- * empty (all of them while the computer rests). Ranked as the brain ranks.
+ * Chats and lanes from other machines (including DAEX Cloud — awake, asleep,
+ * or saved-copy) in the active project's cross-machine union. Tagged with
+ * their machine name so a person can `@`-mention a cloud or remote chat from
+ * any local chat without hunting for its session id.
  */
-function mergeMentionRows(machineRows: ChatMentionSuggestion[], windowRows: ChatMentionSuggestion[][], rawQuery: string): ChatMentionSuggestion[] {
+function crossMachineMentionRows(
+  entries: readonly CrossMachineMachineLanes[],
+  excludeSessionId: string | null,
+): ChatMentionSuggestion[][] {
+  const chats: ChatMentionSuggestion[] = [];
+  const lanes: ChatMentionSuggestion[] = [];
+  for (const entry of entries) {
+    const machineLabel = machineLabelForMachine({
+      machineKey: entry.targetId ?? entry.machineId,
+      targetId: entry.targetId ?? entry.machineId,
+      hostname: entry.binding?.kind === "remote" ? entry.binding.hostname : null,
+      name: entry.machineName,
+    });
+    const laneNames = new Map(entry.lanes.map((lane) => [lane.id, laneDisplayName(lane)]));
+    for (const session of entry.sessions) {
+      if (!isChatToolType(session.toolType) || session.archivedAt || session.id === excludeSessionId) continue;
+      chats.push({
+        kind: "chat",
+        id: session.id,
+        title: chatMentionTitle(session),
+        subtitle: [
+          laneNames.get(session.laneId) ?? sessionLaneDisplayName(session),
+          machineLabel,
+          chatToolProvider(session.toolType),
+          session.status,
+        ].filter(Boolean).join(" · "),
+        lastActivityAt: mentionEpoch(session.lastActivityAt) ?? mentionEpoch(session.startedAt),
+      });
+    }
+    for (const lane of entry.lanes) {
+      if (lane.archivedAt) continue;
+      const base = laneMentionSuggestion(lane);
+      lanes.push({
+        ...base,
+        subtitle: [base.subtitle, machineLabel].filter(Boolean).join(" · "),
+      });
+    }
+  }
+  return [chats, lanes];
+}
+
+/**
+ * The menu from the chat machine's own rows, fallback window rows, and
+ * additive cross-machine rows. Fallback rows fill kinds the machine left empty
+ * (all of them while the computer rests); additive rows (chats and lanes on
+ * DAEX Cloud or other machines) always merge alongside local rows, deduplicated
+ * by id with the chat's own machine winning. Ranked as the brain ranks.
+ */
+function mergeMentionRows(
+  machineRows: ChatMentionSuggestion[],
+  windowRows: ChatMentionSuggestion[][],
+  rawQuery: string,
+  additiveRows: ChatMentionSuggestion[][] = [],
+): ChatMentionSuggestion[] {
   const answered = new Set(machineRows.map((row) => row.kind));
   const fill = windowRows.flat().filter((row) => !answered.has(row.kind));
-  if (fill.length === 0) return machineRows;
+  const extra = additiveRows.flat();
+  if (fill.length === 0 && extra.length === 0) return machineRows;
   const byKind = new Map<string, ChatMentionSuggestion[]>();
-  for (const row of [...machineRows, ...fill]) {
+  for (const row of [...machineRows, ...fill, ...extra]) {
     const list = byKind.get(row.kind) ?? [];
     if (!list.some((other) => other.id === row.id)) list.push(row);
     byKind.set(row.kind, list);
@@ -149,6 +205,8 @@ export async function chatMentionMenu(args: {
   query: string;
   machineRows: () => Promise<ChatMentionSuggestion[]>;
   away: Pick<CrossMachineMachineLanes, "sessions" | "lanes" | "prs"> | null;
+  /** Other machines' (including DAEX Cloud) project slices to merge into chats & lanes. */
+  otherMachines?: readonly CrossMachineMachineLanes[];
   excludeSessionId: string | null;
   /** The chat's own machine, labeled "this machine". */
   localMachineKey: string | null;
@@ -165,14 +223,19 @@ export async function chatMentionMenu(args: {
   const accountRead = kind == null || kind === "machine" ? accountMachineMentionRows(args.localMachineKey) : null;
   const saved = args.away && args.restingSnapshot ? await args.restingSnapshot().catch(() => null) : null;
   const bots = kind == null || kind === "bot" ? botMentionRows(args.excludeSessionId) : [];
+  const additive = (kind == null || kind === "chat" || kind === "lane") && args.otherMachines?.length
+    ? crossMachineMentionRows(args.otherMachines, args.excludeSessionId)
+    : [];
   if (saved) {
     const rows = cloudMentionSnapshotRows(saved, { query, excludeSessionId: args.excludeSessionId, machines: accountRead ? await accountRead : [] });
-    return bots.length ? mergeMentionRows(rows, [bots], query) : rows;
+    return bots.length || additive.some((list) => list.length > 0)
+      ? mergeMentionRows(rows, [bots], query, additive)
+      : rows;
   }
   const fromMachine = args.away ? [] : await args.machineRows();
   const accountMachines = accountRead && !fromMachine.some((row) => row.kind === "machine") ? await accountRead : [];
   const windowRows = args.away
     ? [...restingMachineMentionRows(args.away, args.excludeSessionId), accountMachines, bots]
     : [accountMachines, bots];
-  return mergeMentionRows(fromMachine, windowRows, query);
+  return mergeMentionRows(fromMachine, windowRows, query, additive);
 }

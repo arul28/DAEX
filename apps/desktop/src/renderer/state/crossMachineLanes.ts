@@ -951,6 +951,46 @@ export function useSessionsForPin(
   return entrySessions ?? cachedSessions ?? EMPTY_SESSIONS;
 }
 
+/** Look up a lane by id across all cross-machine / DAEX Cloud project slices. */
+export function findCrossMachineLaneById(
+  laneId: string,
+  byMachineId: Record<string, CrossMachineMachineLanes> = rootAppStoreApi.getState().crossMachineLanesByMachineId,
+): LaneSummary | null {
+  const target = laneId.toLowerCase();
+  for (const entry of Object.values(byMachineId)) {
+    const match = entry.lanes.find((candidate) => candidate.id.toLowerCase() === target);
+    if (match) return match;
+  }
+  return null;
+}
+
+/** Look up a session by id across all cross-machine / DAEX Cloud project slices. */
+export function findCrossMachineSessionById(
+  sessionId: string,
+  byMachineId: Record<string, CrossMachineMachineLanes> = rootAppStoreApi.getState().crossMachineLanesByMachineId,
+): TerminalSessionSummary | null {
+  const target = sessionId.toLowerCase();
+  for (const entry of Object.values(byMachineId)) {
+    const match = entry.sessions.find((candidate) => candidate.id.toLowerCase() === target);
+    if (match) return match;
+  }
+  return null;
+}
+
+/** Subscribe to a single cross-machine / cloud lane by id (null when disabled or absent). */
+export function useCrossMachineLaneById(laneId: string | null): LaneSummary | null {
+  return useRootAppStore((state) => (
+    laneId ? findCrossMachineLaneById(laneId, state.crossMachineLanesByMachineId) : null
+  ));
+}
+
+/** Subscribe to a single cross-machine / cloud session by id (null when disabled or absent). */
+export function useCrossMachineSessionById(sessionId: string | null): TerminalSessionSummary | null {
+  return useRootAppStore((state) => (
+    sessionId ? findCrossMachineSessionById(sessionId, state.crossMachineLanesByMachineId) : null
+  ));
+}
+
 /**
  * Immediately projects a foreign launch into its owning machine slice. The
  * periodic union refresh replaces this optimistic summary by stable session id.

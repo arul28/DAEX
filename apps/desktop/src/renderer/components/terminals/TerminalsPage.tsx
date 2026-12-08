@@ -702,9 +702,10 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         openIn?: SessionContextMenuOpenIn | null;
         laneType?: LaneSummary["laneType"] | null;
         waitingReason?: WorkBoardWaitingReason | null;
+        readOnlyReason?: string | null;
       } = {},
     ) => {
-      const { machineName, laneActions, openIn, laneType, waitingReason } = extras;
+      const { machineName, laneActions, openIn, laneType, waitingReason, readOnlyReason } = extras;
       // The row's machine, the tab's own copy included: a row of that copy
       // carries no binding, and the menu's snooze, settle and rule reads go
       // straight to the pin it is given.
@@ -720,6 +721,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         ...(openIn ? { openIn } : {}),
         ...(laneType ? { laneType } : {}),
         ...(waitingReason ? { waitingReason } : {}),
+        ...(readOnlyReason ? { readOnlyReason } : {}),
       });
     },
   );
@@ -736,6 +738,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       openIn?: SessionContextMenuOpenIn | null,
       laneType?: LaneSummary["laneType"] | null,
       waitingReason?: WorkBoardWaitingReason | null,
+      readOnlyReason?: string | null,
     ) => {
       // Right-clicking a row inside a multi-selection acts on the selection, the
       // way Finder does; a row outside it keeps its own single-row menu.
@@ -751,6 +754,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         ...(openIn ? { openIn } : {}),
         ...(laneType ? { laneType } : {}),
         ...(waitingReason ? { waitingReason } : {}),
+        ...(readOnlyReason ? { readOnlyReason } : {}),
       });
     },
   );
@@ -2632,7 +2636,8 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             const pin = runtimePin ?? resolveSessionRuntimePin(session);
             const ownership = await linkOwnershipFor(pin);
             const lane = work.lanes.find((candidate) => candidate.id === session.laneId) ?? null;
-            const remote = session.laneId
+            const canQueryRemote = Boolean(session.laneId) && (pin != null || session.cloudSavedCopy !== true);
+            const remote = canQueryRemote
               ? await withChatPin(pin ?? null, (chatPin) => window.ade.git.getOriginRemote({ laneId: session.laneId }, chatPin)).catch(() => null)
               : null;
             const repo = parseGithubRemoteUrl(remote?.remoteUrl ?? null);

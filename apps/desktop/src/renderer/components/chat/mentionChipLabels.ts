@@ -31,10 +31,18 @@ import type { BotId } from "../../../shared/types/bots";
 const rememberedLabels = new Map<string, string>();
 const MAX_REMEMBERED = 500;
 
-/** Keep PR and machine labels from @-menu results for later transcript chips. */
+/** Keep mention labels from @-menu results for later transcript chips. */
 export function rememberMentionSuggestionLabels(suggestions: readonly ChatMentionSuggestion[]): void {
   for (const suggestion of suggestions) {
-    if (suggestion.kind !== "pr" && suggestion.kind !== "machine" && suggestion.kind !== "mcp" && suggestion.kind !== "person" && suggestion.kind !== "bot") continue;
+    if (
+      suggestion.kind !== "pr"
+      && suggestion.kind !== "machine"
+      && suggestion.kind !== "mcp"
+      && suggestion.kind !== "person"
+      && suggestion.kind !== "bot"
+      && suggestion.kind !== "chat"
+      && suggestion.kind !== "lane"
+    ) continue;
     const token = formatChatMentionToken(suggestion.kind, suggestion.id);
     rememberedLabels.delete(token);
     rememberedLabels.set(token, suggestion.title);
@@ -150,10 +158,21 @@ export function useMentionChipResolution(
   const botName = source.origin === "mention" && source.mentionKind === "bot"
     ? botsSnapshot().byId.get(source.id as BotId)?.name ?? rememberedLabels.get(chip.token) ?? null
     : null;
+  // Cross-machine / cloud `@chat:` and `@lane:` chips fall back to the title
+  // remembered from the @-menu when the entity does not live on this machine.
+  const rememberedEntity = source.origin === "mention" && (source.mentionKind === "chat" || source.mentionKind === "lane")
+    ? rememberedLabels.get(chip.token) ?? null
+    : null;
 
   const isMention = mention !== null;
   return useMemo(
-    () => (botName ? { label: botName, prTarget: null } : isMention ? { label: resolved.label ?? remembered, prTarget: resolved.prTarget } : NONE),
-    [botName, isMention, resolved, remembered],
+    () => (botName
+      ? { label: botName, prTarget: null }
+      : isMention
+        ? { label: resolved.label ?? remembered, prTarget: resolved.prTarget }
+        : rememberedEntity
+          ? { label: rememberedEntity, prTarget: null }
+          : NONE),
+    [botName, isMention, resolved, remembered, rememberedEntity],
   );
 }

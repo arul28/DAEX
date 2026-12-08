@@ -796,7 +796,12 @@ export function TopBar({
       // A machine that froze says so when it is reached again; once per freeze.
       for (const connection of snapshot.connections) {
         if (!connection.hostStorageWait && !connection.hostStall) continue;
-        const machineName = machineLabelForMachine({ hostname: connection.target.hostname, name: connection.target.name?.trim() || connection.target.hostname });
+        const machineName = machineLabelForMachine({
+          machineKey: connection.target.id,
+          targetId: connection.target.id,
+          hostname: connection.target.hostname,
+          name: connection.target.name?.trim() || connection.target.hostname,
+        });
         if (connection.hostStorageWait) {
           announceHostStorageWait({ wait: connection.hostStorageWait, machineKey: connection.target.id, machineName });
         }

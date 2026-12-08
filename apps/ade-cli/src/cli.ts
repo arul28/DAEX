@@ -30642,6 +30642,18 @@ async function spawnMachineRuntimeDaemon(
 ): Promise<boolean> {
   if (socketPath.startsWith("tcp://")) return false;
 
+  // On a DAEX Cloud computer (Linux `ade-entrypoint.sh` or Cloud Mac
+  // `supervise.sh`), the entrypoint loop supervises the machine brain with its
+  // cloud env (`ADE_CLOUD_INSTANCE_ID`, `--role cto`, sleep/wake checkpoint
+  // ancestry). Never spawn a detached rival beside it: a command run during a
+  // brief restart backoff would steal `ade.sock` without `ADE_CLOUD_INSTANCE_ID`,
+  // wipe Claude passes as a "personal computer", and trap the real entrypoint in
+  // a 60s CPU-burning crash loop. Return true so the caller waits for the loop.
+  if (isMachineDefaultRuntimeSocket(socketPath)) {
+    const { isEntrypointSupervisedMachine } = await import("./serviceManager/entrypointSupervisor");
+    if (isEntrypointSupervisedMachine()) return true;
+  }
+
   // Every failing `ade` command lands here, and the child is detached and
   // unref'd — so without this check a burst of failures leaves a burst of
   // immortal brains, all of them fighting over the same relay slot. If we
@@ -32276,8 +32288,40 @@ async function runServe(
   // brain is not known until the service command has been resolved.
   let brainMemoryRestartGuard: BrainMemoryRestartGuard | null = null;
   // Read here: the `try` below declares its own `resolveMachineAdeLayout`.
-  const copiedHomeGuardAdeDir = resolveMachineAdeLayout().adeDir;
+  const earlyMachineLayout = resolveMachineAdeLayout();
+  const copiedHomeGuardAdeDir = earlyMachineLayout.adeDir;
   try {
+  // Fail fast before any heavy startup work (project opens, DB locks, provider
+  // login / Claude pass sync, watchdog, `ps` probes) when another live brain
+  // already owns this RPC socket. Without this early check, a rival brain
+  // supervised by a restart loop burned 10+ seconds of CPU opening projects
+  // and mutating shared state before discovering the socket was busy at bind.
+  if (isAdeRuntimeNamedPipePath(serveSocketPath) || fs.existsSync(serveSocketPath)) {
+    await assertBrainSocketUnowned(serveSocketPath);
+    for (const alias of serveSocketAliases) await assertBrainSocketUnowned(alias);
+    const earlyUnknownNameBrain = serveSocketAliases.length > 0
+      ? findMachineBrainOnOtherPipeName(earlyMachineLayout)
+      : null;
+    if (earlyUnknownNameBrain) await assertBrainSocketUnowned(earlyUnknownNameBrain.endpoint);
+  }
+  // Defense-in-depth on Linux DAEX Cloud computers: if a brain was started
+  // without inheriting `ADE_CLOUD_INSTANCE_ID` from `ade-entrypoint.sh`, recover
+  // it from the VM's `AGENT37_INSTANCE_ID` before any cloud-scoped service
+  // (copied-home guard, cloud sign-ins, Claude pass sync) runs.
+  if (
+    !embedded
+    && process.platform === "linux"
+    && !process.env.ADE_CLOUD_INSTANCE_ID?.trim()
+    && fs.existsSync("/usr/local/bin/ade-entrypoint.sh")
+  ) {
+    const agent37Id = process.env.AGENT37_INSTANCE_ID?.trim() ?? "";
+    if (/^[a-z0-9]{10}$/.test(agent37Id)) {
+      process.env.ADE_CLOUD_INSTANCE_ID = agent37Id;
+      if (!process.env.ADE_HOST_INSTANCE_ID?.trim()) {
+        process.env.ADE_HOST_INSTANCE_ID = `cloud:${os.hostname()}`;
+      }
+    }
+  }
   // Before anything reads this machine's identity: a home copied onto another
   // box (a cloud fork) must come up as a new machine, not as this one. Inside
   // the startup `try`, so a blocked or failed reset is recorded as a brain

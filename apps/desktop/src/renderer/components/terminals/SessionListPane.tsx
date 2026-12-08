@@ -1244,6 +1244,12 @@ export const SessionListPane = React.memo(function SessionListPane({
     laneType?: LaneSummary["laneType"] | null,
     /** Why the board files this row under Waiting, foreign machines included. */
     waitingReason?: WorkBoardWaitingReason | null,
+    /**
+     * When set, live-machine mutations are unavailable (computer asleep,
+     * reconnecting, offline, or lane deleting) so the menu renders only safe
+     * local actions like Copy session ID, Copy deep link, Pin, and Open in web.
+     */
+    readOnlyReason?: string | null,
   ) => void;
   sessionListOrganization: WorkSessionListOrganization;
   setSessionListOrganization: (v: WorkSessionListOrganization) => void;
@@ -3123,6 +3129,13 @@ export const SessionListPane = React.memo(function SessionListPane({
             worktreePath: sessionLane?.worktreePath,
             binding: foreignRow?.binding ?? projectBinding,
           });
+          const readOnlyReason = disabledReason
+            ?? (!foreignRow && reconnectingMachineName != null ? `Reconnecting to ${reconnectingMachineName}…` : null)
+            ?? (foreignRow && !foreignRow.binding
+              ? (foreignRow.cloudResting
+                ? (session.cloudSavedCopy ? "Computer is asleep" : `${foreignRow.machineName} is asleep`)
+                : `${foreignRow.machineName} is unavailable`)
+              : null);
           onContextMenu(
             session,
             e,
@@ -3133,6 +3146,7 @@ export const SessionListPane = React.memo(function SessionListPane({
             openIn ?? null,
             sessionLane?.laneType,
             boardUnion.waitingReasons.get(session.id) ?? null,
+            readOnlyReason,
           );
         }}
         compact={options?.compact}

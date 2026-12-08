@@ -1,5 +1,5 @@
 import React from "react";
-import { adeCloudLaneForBinding } from "../../state/adeCloudLaneIndex";
+import { adeCloudLaneForBinding, useCloudLaneComputerWhen } from "../../state/adeCloudLaneIndex";
 import { laneDisplayName, sessionLaneDisplayName } from "../../../shared/laneDisplayName";
 import { stripDefaultLaneBranchPrefix } from "../../../shared/laneBranchName";
 import { sessionToolUseOf } from "../../../shared/chatRemoteWork";
@@ -118,6 +118,7 @@ import {
   SESSION_TONE_TEXT_CLASS,
   formatFutureDuration,
   sessionElapsedAnchor,
+  CONNECTING_STATUS_PRESENTATION,
   STARTING_STATUS_PRESENTATION,
   WAKING_STATUS_PRESENTATION,
   sessionTurnLive,
@@ -840,9 +841,18 @@ function SessionCardInner({
   // stall bar or its wake turns overdue.
   const statusClockSessions = React.useMemo(() => [session], [session]);
   const statusClockMs = useTurnStallClock(statusClockSessions);
-  // A Mac starts; it never sleeps. Read once while waking (no subscription per row).
+  // Subscribe to the cloud computer's live power state ONLY while this row is
+  // waking: non-waking rows pay zero subscriptions, and a waking row flips to
+  // "Connecting" the instant the computer reports `running` (matching "Awake"
+  // in the header popover so the two surfaces never contradict each other).
+  const wakingCloudComputer = useCloudLaneComputerWhen(session.laneId, Boolean(wakingSince));
+  const wakingCloudOs = wakingCloudComputer?.os ?? (wakingSince ? adeCloudLaneForBinding(runtimePin)?.os : undefined);
   const presentation = wakingSince
-    ? adeCloudLaneForBinding(runtimePin)?.os === "mac" ? STARTING_STATUS_PRESENTATION : WAKING_STATUS_PRESENTATION
+    ? wakingCloudComputer?.state === "running"
+      ? CONNECTING_STATUS_PRESENTATION
+      : wakingCloudOs === "mac"
+        ? STARTING_STATUS_PRESENTATION
+        : WAKING_STATUS_PRESENTATION
     : sessionStatusDisplay(sessionAttentionInput, {
     snoozed,
     woke: !snoozed && Boolean(wokeMarker),
@@ -1935,16 +1945,14 @@ function SessionCardInner({
          enter/leave carry no click, drag or context-menu semantics, so the
          row's own interactions are untouched. */
       {...hoverCard.triggerProps}
-      onContextMenu={
-        disabledReason || readOnly
-          ? undefined
-          : (event) => {
-            // The context menu is the other thing that opens next to this row;
-            // two floating panels over the same spot is one too many.
-            hoverCard.close();
-            onContextMenu(event);
-          }
-      }
+      onContextMenu={(event) => {
+        // The context menu is the other thing that opens next to this row;
+        // two floating panels over the same spot is one too many. Even when
+        // the row's machine is reconnecting, asleep or unavailable, right-click
+        // still opens the read-only menu (Copy session ID, deep link, Pin).
+        hoverCard.close();
+        onContextMenu(event);
+      }}
       draggable={!disabledReason}
       onDragStart={(event) => {
         // Source for the Cursor-style work grid: drop onto a session / the work

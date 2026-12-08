@@ -166,6 +166,12 @@ export type SessionContextMenuState = {
   laneType?: LaneType | null;
   /** Why the board files this row under Waiting, when the opening surface knows it. */
   waitingReason?: WorkBoardWaitingReason | null;
+  /**
+   * Present when the row's machine cannot take live mutations right now
+   * (asleep, reconnecting, unavailable, or deleting its lane). The menu still
+   * opens with safe local actions (Copy session ID, Copy deep link, Pin, Open in web).
+   */
+  readOnlyReason?: string | null;
   /** Present only for a singleton lane's card (see the type above). */
   laneActions?: SessionContextMenuLaneActions | null;
   x: number;
@@ -387,6 +393,7 @@ function SessionContextMenuPanel({
     laneActions = null,
     openIn = null,
     laneType = null,
+    readOnlyReason = null,
     x,
     y,
   } = menu;
@@ -426,8 +433,9 @@ function SessionContextMenuPanel({
   useEffect(() => {
     // Bail before the await when there is no automations surface at all, so a
     // window without it never schedules a state write it cannot answer.
-    // A chat still being set up has no rules yet, and its menu has no Auto handoff row.
-    if (!isChat || launchPending || !automationRulesReadable()) {
+    // A chat still being set up or on a read-only/unavailable machine has no
+    // live rules read yet, and its menu shows only safe local actions.
+    if (!isChat || launchPending || Boolean(readOnlyReason) || !automationRulesReadable()) {
       setScopedHandoffRules(null);
       return undefined;
     }
@@ -441,7 +449,7 @@ function SessionContextMenuPanel({
       setScopedHandoffRules(rules);
     });
     return () => { cancelled = true; };
-  }, [binding, isChat, launchPending, session.id]);
+  }, [binding, isChat, launchPending, readOnlyReason, session.id]);
   const canonicalPhase = sessionCanonicalUiState(session).phase;
   const isActivelyRunning = sessionIsMidFlight(session);
   // Snooze is a visibility overlay, so it is read from the shared snooze
@@ -802,6 +810,53 @@ function SessionContextMenuPanel({
           <MenuRowIcon icon={Hash} />
           Copy session ID
         </button>
+      </ContextMenuSurface>
+    );
+  }
+
+  if (readOnlyReason) {
+    return (
+      <ContextMenuSurface
+        menuRef={menuRef}
+        left={menuPosition.left}
+        top={menuPosition.top}
+        positioned={Boolean(clampedPosition)}
+        onClose={onClose}
+        className="min-w-[180px]"
+      >
+        <MenuSectionLabel>{readOnlyReason}</MenuSectionLabel>
+        {pinAndGridItems}
+        {onOpenSessionInWeb ? (
+          <button
+            type="button"
+            className={MENU_ITEM_CLASS}
+            onClick={() => { onOpenSessionInWeb(session, binding); onClose(); }}
+          >
+            <MenuRowIcon icon={Globe} />
+            Open in web
+          </button>
+        ) : null}
+        <MenuSeparator />
+        <button
+          type="button"
+          data-testid="session-menu-copy-id"
+          className={MENU_ITEM_CLASS}
+          onClick={() => { onCopySessionId(session.id); onClose(); }}
+        >
+          <MenuRowIcon icon={Hash} />
+          Copy session ID
+        </button>
+        {onCopySessionDeepLink ? (
+          <button
+            type="button"
+            data-testid="session-menu-copy-deep-link"
+            className={MENU_ITEM_CLASS}
+            onClick={() => { onCopySessionDeepLink(session, binding); onClose(); }}
+          >
+            <MenuRowIcon icon={Link} />
+            Copy session deep link
+          </button>
+        ) : null}
       </ContextMenuSurface>
     );
   }

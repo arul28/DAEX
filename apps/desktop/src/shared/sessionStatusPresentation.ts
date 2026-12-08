@@ -700,6 +700,9 @@ export const WAKING_STATUS_PRESENTATION: SessionStatusPresentation = {
 /** The same mark for a DAEX Cloud Mac, which starts (it never sleeps). */
 export const STARTING_STATUS_PRESENTATION: SessionStatusPresentation = { ...WAKING_STATUS_PRESENTATION, label: "Starting" };
 
+/** The computer is already awake (`running`), and the chat is connecting to DAEX on it. */
+export const CONNECTING_STATUS_PRESENTATION: SessionStatusPresentation = { ...WAKING_STATUS_PRESENTATION, label: "Connecting" };
+
 /**
  * The chat's own machine reports a turn running: a live row (not a saved
  * copy) with a turn started and not idle since. A waking mark gives way to it.

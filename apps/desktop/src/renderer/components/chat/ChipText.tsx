@@ -59,6 +59,7 @@ import { useChatMachineWake } from "./useChatMachineWake";
 import { useMachineFacts } from "./useMachineFacts";
 import { isComputerSettingsEntry, settingsEntryById, settingsEntryLabelPath, settingUnavailableReason } from "../settings/settingsManifest";
 import { settingIsProtected } from "../../../shared/settingsAgentAccess";
+import { useCrossMachineLaneById, useCrossMachineSessionById } from "../../state/crossMachineLanes";
 import "./chipStyles.css";
 
 type SettingChipFacts = {
@@ -232,12 +233,18 @@ const NO_FACTS: ChipFacts = { label: null, color: null, live: null };
  */
 function useChipFacts(chip: Chip, { lanes, sessions }: ChipScopeSources): ChipFacts {
   const target = chipEntityTarget(chip);
-  const lane = target?.kind === "lane"
+  const localLane = target?.kind === "lane"
     ? lanes?.find((candidate) => candidate.id.toLowerCase() === target.id) ?? null
     : null;
-  const session = target?.kind === "chat"
+  const localSession = target?.kind === "chat"
     ? sessions?.find((candidate) => candidate.id.toLowerCase() === target.id) ?? null
     : null;
+  // Cross-machine / DAEX Cloud fallback: only searches the union when the
+  // entity is not on the chat's own machine.
+  const foreignLane = useCrossMachineLaneById(target?.kind === "lane" && !localLane ? target.id : null);
+  const foreignSession = useCrossMachineSessionById(target?.kind === "chat" && !localSession ? target.id : null);
+  const lane = localLane ?? foreignLane;
+  const session = localSession ?? foreignSession;
   return useMemo(() => {
     if (lane) return { label: lane.name, color: lane.color?.trim() || null, live: null };
     if (session) {

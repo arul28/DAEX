@@ -32,6 +32,7 @@ import { hostStallFromHello, hostStorageWaitFromHealth } from "../../../shared/c
 import { hostUpdatingChangeKey, hostUpdatingFromHealth } from "../../../shared/machineUpdating";
 import type { RemoteRuntimeHostUpdating } from "../../../shared/types/remoteRuntime";
 import { announceHostStall, announceHostStorageWait } from "../../lib/hostStallToast";
+import { machineLabelForMachine } from "../../state/adeCloudLaneIndex";
 import type { AdeAccountMachine } from "../../../shared/types/account";
 import type { ChatLaunchEvent } from "../../../shared/types/chatLaunch";
 import { isBotId, type BotEvent } from "../../../shared/types/bots";
@@ -438,18 +439,23 @@ export class AdeSyncClient {
       // A brain that answers a hello is back: only an install it still reports stays.
       this.setHostUpdating(hostUpdatingFromHealth(payload.hostHealth, Date.now()));
       applyProjectHostHello(payload.projectHost ?? null, this);
+      const stallMachineName = machineLabelForMachine({
+        machineKey: payload.brain?.deviceId,
+        targetId: payload.brain?.deviceId,
+        name: payload.brain?.deviceName ?? "",
+      });
       // The host froze just before this reconnect: say so, or the drop reads
       // as this browser's network.
       announceHostStall({
         stall: hostStallFromHello(payload, Date.now()),
         machineKey: payload.brain?.deviceId,
-        machineName: payload.brain?.deviceName,
+        machineName: stallMachineName,
       });
       // A project folder there is waiting on a permission prompt: say where.
       announceHostStorageWait({
         wait: hostStorageWaitFromHealth(payload.hostHealth, Date.now()),
         machineKey: payload.brain?.deviceId,
-        machineName: payload.brain?.deviceName,
+        machineName: stallMachineName,
       });
       this.beginRestoration(payload);
     });

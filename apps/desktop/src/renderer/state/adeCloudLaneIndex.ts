@@ -228,6 +228,8 @@ export function useAdeCloudLaneComputers(): IndexState {
   return useSyncExternalStore(subscribeAdeCloudLaneComputers, readState, readState);
 }
 
+const NOOP_SUBSCRIBE = () => () => {};
+
 /**
  * The ADE Cloud computer of one lane, or null for a lane that isn't on ADE
  * Cloud (or no lane). The chat header's cloud button and the chat's wake line
@@ -236,6 +238,25 @@ export function useAdeCloudLaneComputers(): IndexState {
 export function useCloudLaneComputer(laneId: string | null | undefined): AdeCloudLaneComputer | null {
   const { computers } = useAdeCloudLaneComputers();
   return laneId ? computers.find((entry) => entry.laneId === laneId) ?? null : null;
+}
+
+/**
+ * Subscribe to one lane's ADE Cloud computer ONLY while `active` is true.
+ * Used by sidebar rows while a wake is in flight so non-waking rows pay zero
+ * subscriptions, while a waking row flips from "Waking" to "Connecting" the
+ * instant the computer reports `running` (matching the header popover's "Awake").
+ */
+export function useCloudLaneComputerWhen(
+  laneId: string | null | undefined,
+  active: boolean,
+): AdeCloudLaneComputer | null {
+  const index = useSyncExternalStore(
+    active && laneId ? subscribeAdeCloudLaneComputers : NOOP_SUBSCRIBE,
+    readState,
+    readState,
+  );
+  if (!active || !laneId) return null;
+  return index.computers.find((entry) => entry.laneId === laneId) ?? null;
 }
 
 /** A chat's ADE Cloud lane, and its computer's ADE Cloud id once known. */
