@@ -172,6 +172,9 @@ describe("chooseProviderOption", () => {
     expect(pick(acpOptions, "decline", ["never"])).toBe("never");
     const droid = droidProviderOptions(["proceed_edit", "proceed_new_session_high", "cancel"]);
     expect(pick(droid, "accept", ["proceed_edit"])).toBe("proceed_edit");
+    // The narrower allow the person named stands: "once" sent with the
+    // chat-wide button allows once (and so grants nothing).
+    expect(pick(acpOptions, "accept_for_session", ["allow"])).toBe("allow");
     // A value no option has is not a pick: a typed note beside Allow.
     expect(pick(acpOptions, "accept", ["looks fine"])).toBe("allow");
   });

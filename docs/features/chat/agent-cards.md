@@ -157,7 +157,9 @@ then `chooseProviderOption(options, decision, picked)`:
 
 - An explicit pick of an offered option wins, but a decline never selects an
   allow, and a reject pick beside an accept refuses (a contradiction fails
-  closed).
+  closed). An allow pick wins over the decision it came with too: a "once"
+  pick sent with `accept_for_session` allows once and grants nothing (owner
+  decision: the narrower thing the person named stands).
 - Otherwise `accept_for_session` prefers an "always" allow, `accept` a "once"
   allow, `decline` a "once" reject.
 - Nothing fits: null, and the caller cancels or denies. Never a silent
@@ -171,7 +173,9 @@ once" sent with an accept reads Declined and grants nothing.
 **Full access** is one gate (`fullAccessAutoAllow` → `chatRunsAtFullAccess` +
 `fullAccessAllowOption`): DAEX answers a tool approval itself only with an
 allow option (a "once" allow first), never a reject or the first option
-blindly; a request with no allow option shows its card. For an ACP agent the
+blindly; a request with no allow option shows its card. When the provider
+offers only an "always" allow (Droid without `proceed_once`), full access
+sends that one (owner decision: full access means no prompts). For an ACP agent the
 chat's mode now and the mode its runtime opened with must both be full access
 (Devin's own `bypass` included), so lowering access takes effect on the next
 request. Each provider's native full-access setting (OpenCode's `"*": allow`,
