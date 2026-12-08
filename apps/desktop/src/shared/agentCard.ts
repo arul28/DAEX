@@ -477,7 +477,7 @@ export function buildToolApprovalAgentCard(input: ToolApprovalAgentCardInput): A
 }
 
 /** Providers that hand a Deny's typed reason to the agent. */
-function takesDenyNote(request: Pick<PendingInputRequest, "source" | "questions" | "allowsFreeform">): boolean {
+function takesDenyNote(request: Pick<PendingInputRequest, "source" | "questions" | "allowsFreeform" | "providerMetadata">): boolean {
   switch (request.source) {
     case "claude":
       return request.questions[0]?.allowsFreeform === true;
@@ -485,7 +485,7 @@ function takesDenyNote(request: Pick<PendingInputRequest, "source" | "questions"
     case "cursor":
       return true;
     case "muse":
-      return request.allowsFreeform === true;
+      return request.providerMetadata?.denyTakesFeedback === true;
     default:
       return false;
   }

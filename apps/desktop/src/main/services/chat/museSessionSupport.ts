@@ -263,6 +263,9 @@ export function buildMuseApprovalCard(request: ApprovalRequestParams, cardId: st
     })),
     providerMetadata: {
       muse: true,
+      // Whether the choice Deny sends takes the person's reason: only then
+      // does the card offer one (another choice taking feedback is not enough).
+      denyTakesFeedback: museChoiceForAnswer(request.availableChoices, { decision: "decline" })?.acceptsFeedback === true,
       // Each choice's kind, so every client can draw Muse's own choices and
       // send one back by id (`requestProviderOptions`).
       optionKinds: museProviderOptions(request.availableChoices).map((option) => ({

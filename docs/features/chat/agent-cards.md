@@ -71,7 +71,7 @@ type AgentCardBody =
     provider's other options (`choices`, read through the shared chooser, so
     an option Allow, Allow for this chat or Deny already sends is never
     repeated) and whether Deny takes a typed reason (`denyNote`: Claude,
-    Copilot, Cursor, and Muse when a choice accepts feedback). When no option
+    Copilot, Cursor, and Muse when the choice Deny sends accepts feedback). When no option
     the provider offers fits a plain Allow (Droid's spec choices, an ACP
     request offering only refusals), the body says `allow: false` and drops
     `allowForChat`: desktop and the iPhone strip draw only the choices and

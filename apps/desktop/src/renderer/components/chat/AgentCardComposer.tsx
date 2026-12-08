@@ -37,6 +37,7 @@ export function AgentCardComposer({
   runtimePin,
   responding,
   error,
+  restoredNote,
   onAnswer,
 }: {
   request: PendingInputRequest;
@@ -45,6 +46,8 @@ export function AgentCardComposer({
   runtimePin?: OpenProjectBinding | null;
   responding: boolean;
   error: string | null;
+  /** A Deny's reason from an answer that failed, so the retry keeps it. */
+  restoredNote?: string | null;
   /**
    * `answers` carries a provider option the card picked (ACP's reject always,
    * Copilot's whole-site allow); `note` is a Deny's typed reason.
@@ -69,6 +72,12 @@ export function AgentCardComposer({
   useEffect(() => {
     if (error) setClicked(null);
   }, [error]);
+  // A Deny that did not reach the agent comes back with its reason.
+  useEffect(() => {
+    if (!restoredNote?.trim()) return;
+    setNote(restoredNote);
+    setNoteOpen(true);
+  }, [restoredNote, itemId]);
 
   const busyId = opening ? "open" : clicked;
   const answer = useCallback((id: string, decision: AgentChatApprovalDecision, answers?: Record<string, string[]>, typedNote?: string | null) => {

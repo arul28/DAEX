@@ -45239,7 +45239,11 @@ export function createAgentChatService(args: {
       // Dismissed without a decision, or no offered choice fits: stop the turn
       // (a subagent's card: just that subagent) rather than leave Muse parked
       // on an approval nobody can answer.
-      if (response.decision === "cancel") return origin ? declineSubagentApproval() : interrupt();
+      // A Stop or teardown is best effort; the person's own answer awaits it.
+      if (response.decision === "cancel") {
+        void (origin ? declineSubagentApproval() : interrupt()).catch(() => undefined);
+        return;
+      }
       void sendChoice(response).catch(() => undefined);
     }, {
       kind: request.subject?.kind === "shell" ? "command" : request.subject?.kind === "fileAccess" ? "file_change" : "tool_call",
@@ -45257,8 +45261,12 @@ export function createAgentChatService(args: {
     async function sendChoice(response: MuseCardResponse): Promise<void> {
       const choice = museChoiceForAnswer(request.availableChoices, response);
       if (!choice) {
-        if (origin) declineSubagentApproval();
-        else interrupt();
+        // The card closes only once Muse stopped waiting on it.
+        try {
+          await (origin ? declineSubagentApproval() : interrupt());
+        } catch (error) {
+          throw new Error(`Muse didn't take this answer: ${describeMuseError(error)}`);
+        }
         return;
       }
       const feedback = choice.acceptsFeedback && typeof response.responseText === "string"
@@ -45281,41 +45289,46 @@ export function createAgentChatService(args: {
         throw new Error(`Muse didn't take this answer: ${describeMuseError(error)}`);
       }
     }
-    function interrupt(): void {
-      void runtime.host.command("turn/interrupt", { sessionId: runtime.museSessionId, turnId: request.turnId })
-        .catch(() => undefined);
+    async function interrupt(): Promise<void> {
+      await runtime.host.command("turn/interrupt", { sessionId: runtime.museSessionId, turnId: request.turnId });
     }
     // A subagent's card answers only that subagent's request: dismissing it
     // declines it (Muse's own deny choice), and never stops the parent turn.
     // With no deny choice on offer, only that subagent's task is stopped, so
     // Muse is not left parked on an approval nobody can answer.
-    function declineSubagentApproval(): void {
+    // Rejects only when every way out failed, so Muse is still parked on it.
+    async function declineSubagentApproval(): Promise<void> {
       const deny = museChoiceForAnswer(request.availableChoices, { decision: "decline" });
       if (deny) {
-        void runtime.host.command("approval/decide", {
-          sessionId: runtime.museSessionId,
-          approvalId: request.approvalId,
-          requirementId: request.currentRequirementId,
-          choiceId: deny.choiceId,
-        }).catch((error) => {
+        try {
+          await runtime.host.command("approval/decide", {
+            sessionId: runtime.museSessionId,
+            approvalId: request.approvalId,
+            requirementId: request.currentRequirementId,
+            choiceId: deny.choiceId,
+          });
+        } catch (error) {
           logger.warn("agent_chat.muse_approval_decide_failed", {
             sessionId: managed.session.id,
             error: describeMuseError(error),
           });
-        });
+          throw error;
+        }
         return;
       }
       if (!origin?.subagentId) return interrupt();
-      void runtime.host.command("subagent/stop", {
-        sessionId: runtime.museSessionId,
-        subagentId: origin.subagentId,
-        reason: "Its approval was dismissed in DAEX",
-      }).catch((error) => {
+      try {
+        await runtime.host.command("subagent/stop", {
+          sessionId: runtime.museSessionId,
+          subagentId: origin.subagentId,
+          reason: "Its approval was dismissed in DAEX",
+        });
+      } catch (error) {
         // Muse would stay parked on an approval ADE no longer shows: stop the
         // turn instead, the same way out a card with no fitting choice takes.
         logger.warn("agent_chat.muse_subagent_stop_failed", { sessionId: managed.session.id, error: describeMuseError(error) });
-        interrupt();
-      });
+        await interrupt();
+      }
     }
   };
 
@@ -74877,7 +74890,7 @@ export function createAgentChatService(args: {
         const response = await requestChatInput({
           // The receipt records what the answer really chose (a "Deny" pick
           // sent with an accept is a decline).
-          decide: (decision, answers) => chosenDecision(copilotOptions, decision, pickedOptionCandidates({ answers })),
+          decide: (decision, answers, responseText) => chosenDecision(copilotOptions, decision, pickedOptionCandidates({ answers, responseText })),
           chatSessionId: target.session.id,
           title,
           body: summary,
@@ -74907,7 +74920,8 @@ export function createAgentChatService(args: {
         const chosen = chooseProviderOption(
           copilotOptions,
           response.decision as AgentChatApprovalDecision,
-          pickedOptionCandidates({ answers: response.answers }),
+          // Read in the receipt's order (typed text first), so both agree.
+          pickedOptionCandidates({ answers: response.answers, responseText: response.responseText }),
         );
         if (!chosen || !isAllowOptionKind(chosen.kind)) {
           return answeredOnCard(response, { kind: "reject", feedback: response.responseText || "Denied in DAEX." });

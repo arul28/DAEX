@@ -669,6 +669,12 @@ struct WorkPlanFullScreenView: View {
 /// the buttons name what the answer does. A tap shows at once: the tapped
 /// button spins and says "Sending…", the others disable. The desktop twin is
 /// `AgentCardComposer.tsx`.
+/// A Deny's typed reason per card, kept outside `WorkAgentCardStrip`.
+@MainActor
+enum WorkAgentCardNoteDrafts {
+  static var notes: [String: String] = [:]
+}
+
 struct WorkAgentCardStrip: View {
   /// The card's item id: a new card starts fresh.
   let itemId: String
@@ -753,12 +759,23 @@ struct WorkAgentCardStrip: View {
     )
     .accessibilityElement(children: .contain)
     .accessibilityLabel(card.headline)
-    .onChange(of: itemId) { _, _ in
+    .onChange(of: itemId) { _, newId in
       opened = false
       tapped = nil
       status = nil
-      noteOpen = false
-      note = ""
+      note = WorkAgentCardNoteDrafts.notes[newId] ?? ""
+      noteOpen = !note.isEmpty
+    }
+    // The strip is hidden while its answer is sent and shown again if that
+    // fails: the typed reason lives outside it, so the retry keeps it.
+    .onAppear {
+      if let saved = WorkAgentCardNoteDrafts.notes[itemId], !saved.isEmpty {
+        note = saved
+        noteOpen = true
+      }
+    }
+    .onChange(of: note) { _, value in
+      WorkAgentCardNoteDrafts.notes[itemId] = value.isEmpty ? nil : value
     }
   }
 
