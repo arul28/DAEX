@@ -236,12 +236,12 @@ tools pane when the chat is on Work, otherwise in the system browser.
 - **Copilot has its own source**, `"copilot"`, on every card it raises.
 - **Cards wait for the person; there is no cutoff.** Claude's 5-minute MCP
   cutoff is gone.
-- **"Still waiting on you":** a quiet turn that waits on an open card no longer
-  stays silent. After the normal quiet threshold the quiet watch posts a
-  `turn_health` with `reason: "waiting_on_input"`, `supportedActions: []` (no
-  Restart: the agent is not stuck) and `pendingItemId` pointing at the card,
-  and raises the chat's Needs-you attention once (cleared when the chat owes no
-  answer).
+- **A turn quiet on an open card:** after the normal quiet threshold the
+  quiet watch raises the chat's Needs-you attention once (cleared when the
+  chat owes no answer). It posts no card: the open card already says it
+  waits. Older brains posted a "Still waiting on you" `turn_health`
+  (`reason: "waiting_on_input"`, no actions); desktop, web and the iPhone
+  skip it.
 - Automation runs that nobody can answer still decline
   (`refuseCardNobodyCanAnswer`).
 - **Restored cards are honest.** An answer to a card whose waiter a restart cut
@@ -252,14 +252,12 @@ tools pane when the chat is on Work, otherwise in the system browser.
 ## Turn health
 
 One card body, `turn_health`, on the same frame as every other card
-(`TurnHealthCard.tsx`, the iPhone's `WorkTurnHealthCardView`). It draws three
+(`TurnHealthCard.tsx`, the iPhone's `WorkTurnHealthCardView`). It draws two
 things:
 
 - **The quiet card** (`turn_health`): Restart / Keep waiting for every
   provider, plus Codex's Send nudge and Retry same server. The quiet watch
   (`chatQuietTurn.ts`) posts it.
-- **"Still waiting on you"** (`turn_health`, `reason: "waiting_on_input"`,
-  no actions): points at the open card; it goes when that card closes.
 - **Resume** (`turn_resumable`, ADE-350): a local Cursor turn that stopped,
   failed or lost its worker after Cursor started its run. Not offered after an
   auth or usage-limit failure.
@@ -357,7 +355,6 @@ Rules:
 | `answeredElsewhere` | Answered elsewhere |
 | `waking` | Waking `<machine>`… |
 | `endedOnRestart` | This request ended when DAEX restarted |
-| `stillWaitingOnYou` | Still waiting on you |
 | `healthRestart` | Restart `<agent>` |
 | `healthKeepWaiting` | Keep waiting |
 | `healthNudge` | Send nudge |
@@ -370,7 +367,6 @@ Rules:
 | `healthQuietHeadline` | `<agent>` has gone quiet |
 | `healthWaitingApprovalHeadline` | `<agent>` is waiting for approval |
 | `healthWaitingInputHeadline` | `<agent>` is waiting for your input |
-| `healthWaitingOnYouDetail` | Answer the open card to let the agent go on. |
 | `healthTurnEnded` | This turn ended. |
 | `resumeStoppedHeadline` | `<agent>` stopped mid-turn |
 | `resumeFailedHeadline` | `<agent>`'s turn failed |

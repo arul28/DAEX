@@ -3743,20 +3743,6 @@ export function appendCollapsedChatTranscriptEvent(
 
   if (event.type === "pending_input_resolved") {
     context?.resolvedInputItemIds.add(event.itemId);
-    // "Still waiting on you" is about one open card: it goes when that card
-    // closes, from every turn that reminded about it. Each removal shifts the
-    // rows after it, so the indexes are read again after each one.
-    if (context) {
-      const reminderIndex = (): number | undefined => [...context.stalledRowIndexByTurn.values()].find((index) => {
-        const card = rows[index]?.event;
-        return card?.type === "turn_health_card"
-          && card.health.type === "turn_health"
-          && card.health.pendingItemId === event.itemId;
-      });
-      for (let index = reminderIndex(); index !== undefined; index = reminderIndex()) {
-        removeCollapsedTranscriptRow(rows, context, index);
-      }
-    }
     return;
   }
 
@@ -3818,6 +3804,10 @@ export function appendCollapsedChatTranscriptEvent(
   if (event.type === "codex_turn_stalled") return;
 
   if (event.type === "turn_health") {
+    // An older brain's "Still waiting on you" (an open card, nothing to
+    // recover): the open card already says it waits and the chat row says
+    // Needs you, so it is not drawn again.
+    if (event.reason === "waiting_on_input" && event.supportedActions.length === 0) return;
     const turnKey = event.turnId.trim();
     const lookup = `health:${turnKey}`;
     // A card not yet acted on (or whose action failed) takes the newer

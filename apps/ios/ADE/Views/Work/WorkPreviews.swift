@@ -5082,8 +5082,6 @@ private struct WorkTurnHealthPreviewGallery: View {
             action: "restart_resume", state: "failed", automatic: false, at: "2026-12-07T12:11:00.000Z",
             provider: "claude", providerNeutral: true, message: "Claude couldn't start: the CLI exited."
           )),
-    Self.quiet("waiting", provider: "codex", reason: "waiting_on_input", options: [],
-          body: "Still waiting on you. Codex is paused until you answer the open card."),
   ]
 
   var body: some View {

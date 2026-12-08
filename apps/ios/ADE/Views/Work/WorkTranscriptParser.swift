@@ -970,6 +970,10 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
           turnId: turnId
         )
       case "codex_turn_stalled":
+        // An older brain's "Still waiting on you" (an open card, nothing to
+        // recover): the open card already waits, and the chat says Needs you.
+        if optionalString(eventDict["reason"]) == "waiting_on_input",
+           (eventDict["recoveryOptions"] as? [String] ?? []).isEmpty { return nil }
         event = .codexTurnStalled(
           message: stringValue(eventDict["message"]),
           recoveryOptions: eventDict["recoveryOptions"] as? [String] ?? [],
@@ -985,6 +989,8 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
         )
       case "turn_health":
         let supportedActions = eventDict["supportedActions"] as? [String] ?? []
+        // "Still waiting on you" from an older brain: see `codex_turn_stalled`.
+        if optionalString(eventDict["reason"]) == "waiting_on_input", supportedActions.isEmpty { return nil }
         event = .codexTurnStalled(
           message: stringValue(eventDict["message"]),
           recoveryOptions: supportedActions.compactMap(workLegacyRecoveryAction),

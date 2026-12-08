@@ -174,10 +174,10 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
 
   /**
    * The turn is quiet because the agent waits on the person (an open card).
-   * The agent is not stuck, so this offers no Restart: it says "Still waiting
-   * on you", points at the open card, and raises the chat's Needs-you
-   * attention once. Posted once per silence; an answer that brings the agent
-   * back clears it, so a later real silence still gets the quiet card.
+   * The agent is not stuck, and the open card already says it waits, so no
+   * card goes in the transcript: this raises the chat's Needs-you attention
+   * once. Once per silence; an answer that brings the agent back clears it,
+   * so a later real silence still gets the quiet card.
    */
   const postWaitingOnYou = (
     managed: TManaged,
@@ -194,28 +194,10 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       turnId: args.turnId,
       silentMs: args.silentMs,
     });
-    deps.emitChatEvent(managed, {
-      type: "turn_health",
-      provider,
-      turnId: args.turnId,
-      state: "stalled",
-      reason: "waiting_on_input",
-      message,
-      turnStartedAt: new Date(args.turnStartedAt).toISOString(),
-      lastProgressAt: new Date(args.lastProgressAt).toISOString(),
-      detectedAt: nowIso(),
-      recoveryCount: 0,
-      // Nothing to recover: the agent is waiting on the person, not stuck.
-      supportedActions: [],
-      automaticRecoveryAttempted: false,
-      sourceSessionId: sessionId,
-      pendingItemId: args.pendingItemId,
-    });
-    deps.persistChatState(managed);
     try {
       deps.raiseWaitingAttention?.(managed, message);
     } catch (error) {
-      // The reminder is posted; a failed Needs-you flag must not stop the watch.
+      // A failed Needs-you flag must not stop the watch.
       logger.warn("agent_chat.turn_waiting_attention_failed", {
         sessionId,
         error: error instanceof Error ? error.message : String(error),
