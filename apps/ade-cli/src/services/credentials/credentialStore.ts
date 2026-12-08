@@ -1034,6 +1034,12 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
         if (!rawResult.exists) {
           continue;
         }
+        // Only take the optimistic path for a valid encrypted envelope; empty
+        // `{}` or non-object JSON on disk must go through `readAll({ forWrite: true })`
+        // so the existing quarantine/recovery path preserves the original bytes.
+        if (!rawResult.value || !isStoredCredentialEnvelope(rawResult.value)) {
+          break;
+        }
         const decoded = decodeCredentialStore(
           rawResult.value,
           machineKey,
@@ -1861,7 +1867,7 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
       const baseStat = await readCredentialFileStatSnapshotAsync(this.credentialsPath);
       if (baseStat === undefined || baseStat === null) return;
       const { value: raw, exists } = await readJsonObjectAsync(this.credentialsPath);
-      if (!exists) return;
+      if (!exists || !raw || !isStoredCredentialEnvelope(raw)) return;
       const baseStatAfter = await readCredentialFileStatSnapshotAsync(this.credentialsPath);
       if (baseStatAfter === undefined || !isSameCredentialFileStat(baseStat, baseStatAfter)) return;
       const attempt = decodeCredentialStore(
