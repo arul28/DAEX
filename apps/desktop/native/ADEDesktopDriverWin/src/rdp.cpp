@@ -360,8 +360,8 @@ RdpSession::~RdpSession() {
   delete impl_;
 }
 
-bool RdpSession::begin(HWND host, int width, int height, std::string* error, const WindowsCredential* credential) {
-  logLine("rdp: begin credential=" + std::string(credential ? "supplied" : "interactive"));
+bool RdpSession::begin(HWND host, int width, int height, std::string* error, const WindowsCredential& credential) {
+  logLine("rdp: begin credential=supplied");
   end();
   HRESULT hr = CoCreateInstance(kRdpClsid, nullptr, CLSCTX_INPROC_SERVER, IID_IOleObject,
                                 reinterpret_cast<void**>(&impl_->ole));
@@ -440,9 +440,8 @@ bool RdpSession::begin(HWND host, int width, int height, std::string* error, con
   if (SUCCEEDED(hr) && adv.vt == VT_DISPATCH && adv.pdispVal) {
     hr = dispPut(adv.pdispVal, L"EnableCredSspSupport", vBool(true));
     logLine(hrString("rdp: EnableCredSspSupport=true", hr));
-    // A dropped loopback link should come back on its own.
-    // A credential test must fail once rather than reconnect indefinitely.
-    dispPut(adv.pdispVal, L"EnableAutoReconnect", vBool(credential == nullptr));
+    // A sign-in with a password must fail once rather than reconnect indefinitely.
+    dispPut(adv.pdispVal, L"EnableAutoReconnect", vBool(false));
   } else if (SUCCEEDED(hr)) hr = E_NOINTERFACE;
   VariantClear(&adv);
   if (FAILED(hr)) {
@@ -450,37 +449,34 @@ bool RdpSession::begin(HWND host, int width, int height, std::string* error, con
     end(); return false;
   }
 
-  hr = nativePromptPolicy(impl_->ole, credential == nullptr);
-  logLine(hrString(credential ? "rdp: AllowPromptingForCredentials=false" : "rdp: AllowPromptingForCredentials=true", hr));
+  hr = nativePromptPolicy(impl_->ole, false);
+  logLine(hrString("rdp: AllowPromptingForCredentials=false", hr));
   if (FAILED(hr)) {
     if (error) *error = "Windows could not configure the sign-in prompt.";
     end(); return false;
   }
-  if (credential) {
-    // The fully qualified name goes in UserName, never split across UserName
-    // and Domain: that is the form a saved-password sign-in accepts.
-    logLine("rdp: account present=" + std::to_string(!credential->username.empty()) + " kind=" + credentialAccountKind(credential->username));
-    VARIANT user = vBstr(credential->username.c_str());
-    hr = dispPut(impl_->disp, L"UserName", user);
-    VariantClear(&user);
-    logLine(hrString("rdp: account configured", hr));
-    IMsTscNonScriptable* native = nullptr;
-    if (SUCCEEDED(hr)) hr = impl_->ole->QueryInterface(__uuidof(IMsTscNonScriptable), reinterpret_cast<void**>(&native));
-    if (SUCCEEDED(hr) && native) {
-      BSTR password = SysAllocStringLen(credential->password.data(), static_cast<UINT>(wcslen(credential->password.data())));
-      if (!password) hr = E_OUTOFMEMORY;
-      else {
-        hr = native->put_ClearTextPassword(password);
-        logLine(hrString("rdp: native password supplied (value omitted)", hr));
-        SecureZeroMemory(password, SysStringByteLen(password)); SysFreeString(password);
-      }
-      native->Release();
+  // The fully qualified name goes in UserName, never split across UserName
+  // and Domain: that is the form a saved-password sign-in accepts.
+  logLine("rdp: account present=" + std::to_string(!credential.username.empty()) + " kind=" + credentialAccountKind(credential.username));
+  VARIANT user = vBstr(credential.username.c_str());
+  hr = dispPut(impl_->disp, L"UserName", user);
+  VariantClear(&user);
+  logLine(hrString("rdp: account configured", hr));
+  IMsTscNonScriptable* native = nullptr;
+  if (SUCCEEDED(hr)) hr = impl_->ole->QueryInterface(__uuidof(IMsTscNonScriptable), reinterpret_cast<void**>(&native));
+  if (SUCCEEDED(hr) && native) {
+    BSTR password = SysAllocStringLen(credential.password.data(), static_cast<UINT>(wcslen(credential.password.data())));
+    if (!password) hr = E_OUTOFMEMORY;
+    else {
+      hr = native->put_ClearTextPassword(password);
+      logLine(hrString("rdp: native password supplied (value omitted)", hr));
+      SecureZeroMemory(password, SysStringByteLen(password)); SysFreeString(password);
     }
-    if (FAILED(hr)) { if (error) *error = "Windows could not supply the saved credential to Remote Desktop."; end(); return false; }
+    native->Release();
   }
+  if (FAILED(hr)) { if (error) *error = "Windows could not supply the saved credential to Remote Desktop."; end(); return false; }
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    suppliedCredential_ = credential != nullptr;
     state_ = State::Connecting;
     reason_ = 0; extendedReason_ = 0; passwordRejected_ = false; disconnectedEvent_ = false;
   }
@@ -607,17 +603,17 @@ bool RdpSession::passwordRejected() {
 void RdpSession::onLogonError(int error) {
   // -2 is LOGON_WARNING, "the logon process is continuing": it precedes
   // OnLoginComplete on every successful sign-in and is never a failure. Only
-  // the explicit codes below fail a supplied credential.
+  // the explicit codes below fail the sign-in.
   logLine("rdp: OnLogonError=" + std::to_string(error) + (error == -2 ? " (logon continuing; benign)" : ""));
   std::lock_guard<std::mutex> lock(mutex_);
   // 1 means password renewal, not a wrong password; STATUS_LOGON_FAILURE is
   // also ambiguous. Keep the actual disconnect reason separate from this flag.
-  if (suppliedCredential_ && (error == 0 || error == static_cast<int>(0xC000006A))) {
+  if (error == 0 || error == static_cast<int>(0xC000006A)) {
     passwordRejected_ = true;
     state_ = State::Failed;
     logLine("rdp: state Failed, explicit password rejection");
     changed_.notify_all();
-  } else if (suppliedCredential_ && (error == 1 || error == static_cast<int>(0xC000006D) || error == static_cast<int>(0xC0000224))) {
+  } else if (error == 1 || error == static_cast<int>(0xC000006D) || error == static_cast<int>(0xC0000224)) {
     state_ = State::Failed;
     logLine("rdp: state Failed, account sign-in or password renewal required");
     changed_.notify_all();

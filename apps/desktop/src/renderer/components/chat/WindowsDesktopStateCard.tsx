@@ -5,6 +5,7 @@ import { Key, Lock, WindowsLogo, Warning } from "@phosphor-icons/react";
 import {
   macDesktopErrorCode,
   windowsDesktopOperationFailureText,
+  windowsTypedPasswordRejected,
   type WindowsDesktopOperationFailureKind,
 } from "./macDesktopErrorText";
 import { confirmDialog } from "../ui/dialog";
@@ -270,9 +271,11 @@ export function WindowsDesktopStateCard({
       setDismissTick((tick) => tick + 1);
       onChanged();
     };
-    // A saved password Windows rejected has been forgotten: the fix is a new one.
+    // A saved password Windows rejected has been forgotten: the fix is a new
+    // one. A typed one was never saved: trying again asks for it again.
     const needsNewPassword = failure.kind !== "save_password" && !windows.passwordSaved
-      && macDesktopErrorCode(failure.raw) === "WINDOWS_DESKTOP_WRONG_PASSWORD";
+      && macDesktopErrorCode(failure.raw) === "WINDOWS_DESKTOP_WRONG_PASSWORD"
+      && !windowsTypedPasswordRejected(failure.raw);
     const retry = (): void => {
       if (failure.hostKey) dismissedHostOutcomes.add(failure.hostKey);
       if (needsNewPassword) saveAndStart();

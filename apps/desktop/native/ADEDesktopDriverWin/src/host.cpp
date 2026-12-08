@@ -50,6 +50,8 @@ constexpr int64_t kUserSignInMs = 90'000;
 constexpr int64_t kSignInSettleMs = 30'000;
 // A private start keeps this much of its budget for the pipes and the engine.
 constexpr int64_t kStartAfterSignInReserveMs = 15'000;
+// A private start's password dialog leaves this much for the sign-in after it.
+constexpr int64_t kSignInAfterPromptMs = 20'000;
 // How long the private session's engine has to connect its pipes.
 constexpr int64_t kPipeConnectMs = 30'000;
 
@@ -543,10 +545,11 @@ class Host {
       const std::function<void(bool connected)>& afterBegin, int64_t deadlineCap, int64_t settleMs,
       const std::function<void()>& afterSettle) {
     const std::string name(tag);
+    if (!credential) fail(code::kInvalidArgument, "A private Windows screen signs in only with a password.");
     auto begun = std::make_shared<BeginOutcome>();
     if (!uiWithin([this, begun, credential, width, height, prepareWindow] {
           prepareWindow();
-          begun->connected = rdp_.begin(window_, width, height, &begun->error, credential.get());
+          begun->connected = rdp_.begin(window_, width, height, &begun->error, *credential);
           if (begun->connected) signInStarted_ = true;
         }, kUiBeginBudgetMs, (name + ": rdp begin").c_str()))
       fail(code::kDriverUnavailable, "Windows Remote Desktop did not respond. ADE is restarting its native host; try again in a few seconds.");
@@ -664,7 +667,8 @@ class Host {
             true};
         setSignInWaiting(true);
         setPhase("prompt_open");
-        credential = promptCredential(stopping_, std::min<int64_t>(createDeadline - kStartAfterSignInReserveMs, nowMs() + kUserSignInMs),
+        credential = promptCredential(stopping_,
+            std::min<int64_t>(createDeadline - kStartAfterSignInReserveMs - kSignInAfterPromptMs, nowMs() + kUserSignInMs),
             &kStartPrompt, &remember);
         setSignInWaiting(false);
       }
