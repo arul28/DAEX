@@ -733,9 +733,10 @@ describe("customWebhookService", () => {
     )?.ingress_event_id).toBe("ing-resumed"));
   });
 
-  it("receive(): a run the automation ignored is logged as filtered and its redelivery runs", async () => {
+  it("receive(): a run the automation ignored is logged as filtered, and its redelivery runs inside the cooldown", async () => {
     const dispatch = vi.fn(async () => ({ id: "ing-ignored", status: "ignored" }) as never);
-    const { service } = setupService({ rules: [makeRule({ hookId: HOOK_ID })], dispatch });
+    // A run that never started must not hold the cooldown against the retry.
+    const { service } = setupService({ rules: [makeRule({ hookId: HOOK_ID, cooldownMinutes: 10 })], dispatch });
     seedHook(HOOK_ID, HOOK_TOKEN, null);
     const request = {
       hookId: HOOK_ID,

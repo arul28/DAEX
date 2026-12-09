@@ -662,6 +662,9 @@ describe("ctoMemoryService tidy: only ever smaller, undo puts back every byte", 
       "- Run the iOS tests on the iPhone 17 simulator — older ones lack the runtime.",
       "- Run iOS tests on the iPhone 17 simulator — older ones lack the iOS 26 runtime.",
       "- Never push to main — main is protected.",
+      // Close in wording, different in meaning: a number decides, so both stay.
+      "- Use Node 20 for production builds.",
+      "- Use Node 22 for production builds.",
     ].join("\n") + "\n");
     expect(service.remember({ note: note("fresh") })).toMatchObject({ ok: true, saved: true });
     // Written by hand, so the near-duplicate check of `remember` does not stop it.
@@ -687,6 +690,8 @@ describe("ctoMemoryService tidy: only ever smaller, undo puts back every byte", 
     expect(Buffer.byteLength(service.readNotes("project"))).toBeLessThan(Buffer.byteLength(before.notes));
     expect(service.readNotes("project")).not.toContain("stale1");
     expect(service.readRules()).toContain("Never push to main");
+    expect(service.readRules()).toContain("Use Node 20 for production builds.");
+    expect(service.readRules()).toContain("Use Node 22 for production builds.");
     // What left is searchable, not deleted.
     expect(service.searchArchive({ query: "stale1w3" }).entries.map((entry) => entry.text)).toContain(note("stale1"));
     expect(outcome.payload.tidy).toEqual(outcome.summary);
@@ -737,6 +742,17 @@ describe("ctoMemoryService tidy: only ever smaller, undo puts back every byte", 
     if (!shrunk.tidied) return;
     expect(shrunk.summary.model).toBe("small");
     expect(Buffer.byteLength(service.readRules())).toBeLessThan(Buffer.byteLength(rules));
+
+    // A rule saved while the model ran is never overwritten by its stale answer.
+    const saved = "- Tag every release from main — the changelog reads tags.";
+    await service.tidy({
+      trigger: "person",
+      merge: async () => {
+        service.writeNotes("rules", `${service.readRules()}${saved}\n`);
+        return { model: "small", answer: { rules: ["Use pnpm for installs — pnpm lockfile.", "Prefer small PRs — faster reviews."], notes: [] } };
+      },
+    });
+    expect(service.readRules()).toContain(saved);
   });
 
   it("is due only after turns the person typed and only when memory is crowded", () => {
