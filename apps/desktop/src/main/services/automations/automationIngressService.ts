@@ -3,6 +3,7 @@ import http from "node:http";
 import { URL } from "node:url";
 import { WebSocket, type ClientOptions, type RawData } from "ws";
 import type { AutomationIngressEventRecord, AutomationIngressSource, AutomationIngressStatus, AutomationRule, AutomationTriggerType, GitHubRepoRef } from "../../../shared/types";
+import { triggerDeliveryKeyForType } from "../../../shared/types/automations";
 import type { Logger } from "../logging/logger";
 import { createRepeatedFailureGate } from "../logging/repeatedFailure";
 import type { AdeDb } from "../state/kvDb";
@@ -152,21 +153,14 @@ const GITHUB_RELAY_PAGE_LIMIT = 100;
  * Each relay event's ingest is synchronous SQLite work, and awaiting it only
  * runs microtasks, so a 100-event page held the brain's event loop for the
  * whole page (0.5-0.9 s idle, past 4 s while a lane setup's `npm ci` shares
- * the CPU). Yielding after each event lets socket reads such as `lane.list`
- * answer between events.
+ * the CPU). Yielding through the timers phase (`setTimeout`, not `setImmediate`)
+ * between events — and with a brief breather between pages — lets socket reads,
+ * watchdog heartbeats, keep-awake ticks, and network timeouts run cleanly.
  */
-// Yield through the timers phase (not `setImmediate`) so watchdog heartbeats,
-// keep-awake ticks, and network timeouts always get a turn during multi-page
-// relay drains.
-const yieldToEventLoop = (): Promise<void> =>
-  new Promise((resolve) => {
-    const timer = setTimeout(resolve, 0);
-    timer.unref?.();
-  });
 const GITHUB_RELAY_PAGE_YIELD_MS = 10;
-const yieldBetweenRelayPages = (): Promise<void> =>
+const yieldToEventLoop = (delayMs = 0): Promise<void> =>
   new Promise((resolve) => {
-    const timer = setTimeout(resolve, GITHUB_RELAY_PAGE_YIELD_MS);
+    const timer = setTimeout(resolve, delayMs);
     timer.unref?.();
   });
 export const GITHUB_RELAY_MIN_POLL_INTERVAL_MS = 30_000;
@@ -1409,41 +1403,38 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         if (!response.ok) throw await relayResponseFailure(response);
         return response;
       };
-      // A project's first drain (a new ADE Cloud computer, a new install) has
-      // no cursor, and the relay would hand it every event it still keeps:
-      // about 1,500 for a busy repo. Those are history from before this
-      // machine had the project. Its PR poller reads every PR from GitHub on
-      // its first tick anyway, and their automation rules ran (or not) on the
-      // machines that had the project then. So start at the newest event
-      // (newest first, one row: `nextCursor` is its sequence) and repair
-      // stacks as a cursor expiry does. A failed read fails the drain like a
-      // page does, and the next drain tries again. The cursor is saved, and
-      // the check marked done, once the repair finished: a repair that fails,
-      // or a drain superseded while it runs, leaves no cursor, so the next
-      // drain skips and repairs again. A repair that fails on three drains
-      // (GitHub refuses the stacks read, or rate-limits it) saves the cursor
-      // anyway, with a warning, so this machine still ingests new events.
       const hasEnabledGithubAutomationRules = (): boolean =>
         args.listRules().some((rule) =>
           rule.enabled
-          && rule.triggers.some((trigger) =>
-            trigger.type === "github-webhook"
-            || trigger.type.startsWith("github.")
-            || trigger.type.startsWith("git.pr_"),
-          ),
+          && rule.triggers.some((trigger) => {
+            const key = triggerDeliveryKeyForType(trigger.type);
+            return key === "github" || key === "githubWebhook";
+          }),
         );
-      const skipRelayHistory = async (
-        target: GitHubRepoRef,
-        reason: "initial" | "stale_backlog" = "initial",
-        fromCursor?: string | null,
-        firstEventAt?: string | null,
-      ): Promise<string | null> => {
+      const fetchRelayHeadCursor = async (): Promise<string | null> => {
         const headUrl = new URL(eventsUrl);
         headUrl.searchParams.delete("order");
         headUrl.searchParams.set("limit", "1");
         const headResponse = await relayFetch(headUrl);
         const head = await run.wait(headResponse.json()) as { nextCursor?: unknown };
-        const headCursor = typeof head.nextCursor === "string" && head.nextCursor ? head.nextCursor : null;
+        return typeof head.nextCursor === "string" && head.nextCursor ? head.nextCursor : null;
+      };
+      // Skip relay history to a known head cursor after repairing stacks.
+      // Used both on a project's first drain (no saved cursor — the ~1,500
+      // retained events predate this machine) and when a waking computer faces
+      // a stale multi-page backlog with no enabled GitHub automation rules
+      // after `readPullsChangedSince` has synced current PR state (capturing
+      // `headCursor` *before* that read so fresh deliveries arriving mid-sync
+      // are drained right after). A repair that fails on three drains saves
+      // the cursor anyway with a warning so this machine still ingests new
+      // events.
+      const commitSkippedRelayHistory = async (
+        target: GitHubRepoRef,
+        headCursor: string | null,
+        reason: "initial" | "stale_backlog",
+        fromCursor?: string | null,
+        firstEventAt?: string | null,
+      ): Promise<string | null> => {
         if (headCursor) {
           try {
             await run.wait(Promise.resolve(args.prService?.reconcileGithubStacks(target)));
@@ -1483,7 +1474,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
       };
       let startCursor = initialCursor;
       if (!startCursor && !relayHistorySkipChecked && repo && !useLegacyProjectRoute) {
-        startCursor = await skipRelayHistory(repo, "initial");
+        startCursor = await commitSkippedRelayHistory(repo, await fetchRelayHeadCursor(), "initial");
       }
 
       let pageCursor = startCursor;
@@ -1512,11 +1503,33 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         const firstEventAt = typeof events[0]?.createdAt === "string" ? events[0].createdAt : null;
         if (!readBeforeReplay && repo && firstEventAt && !isPrNews(firstEventAt)) {
           readBeforeReplay = true;
-          let readBeforeReplaySucceeded = false;
+          const canSkipStaleBacklog =
+            !useLegacyProjectRoute
+            && payload.hasMore === true
+            && Boolean(args.prService?.readPullsChangedSince)
+            && !hasEnabledGithubAutomationRules();
+          // Capture the relay head cursor *before* reading current PRs from
+          // GitHub so any delivery that arrives while `readPullsChangedSince`
+          // runs has a cursor after `preReadHeadCursor` and is drained next.
+          let preReadHeadCursor: string | null = null;
+          if (canSkipStaleBacklog) {
+            try {
+              preReadHeadCursor = await fetchRelayHeadCursor();
+            } catch (error) {
+              if (error instanceof GithubRelayPollSupersededError) throw error;
+              args.logger.warn("automations.github_relay_replay_read_failed", {
+                repo: `${repo.owner}/${repo.name}`,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            }
+          }
+          let readResult: { completed: boolean; linkedPrIds: string[] } | null = null;
           try {
             if (args.prService?.readPullsChangedSince) {
-              await run.wait(Promise.resolve(args.prService.readPullsChangedSince(repo, Date.parse(firstEventAt))));
-              readBeforeReplaySucceeded = true;
+              const result = await run.wait(Promise.resolve(args.prService.readPullsChangedSince(repo, Date.parse(firstEventAt))));
+              if (result && typeof result === "object" && "completed" in result) {
+                readResult = result;
+              }
             }
           } catch (error) {
             if (error instanceof GithubRelayPollSupersededError) throw error;
@@ -1525,21 +1538,19 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
               error: error instanceof Error ? error.message : String(error),
             });
           }
-          // When a sleeping computer wakes up to a multi-page backlog of old
-          // events and has no enabled GitHub automation rules to fire on them,
-          // `readPullsChangedSince` above already synced current PR state from
-          // GitHub; jump straight to head instead of writing thousands of stale
-          // webhook deliveries into SQLite at boot.
-          if (
-            readBeforeReplaySucceeded
-            && !useLegacyProjectRoute
-            && payload.hasMore === true
-            && !hasEnabledGithubAutomationRules()
-          ) {
-            const jumpedCursor = await skipRelayHistory(repo, "stale_backlog", pageCursor, firstEventAt);
+          if (canSkipStaleBacklog && readResult?.completed === true && preReadHeadCursor && preReadHeadCursor !== pageCursor) {
+            const jumpedCursor = await commitSkippedRelayHistory(repo, preReadHeadCursor, "stale_backlog", pageCursor, firstEventAt);
             if (jumpedCursor) {
+              for (const prId of readResult.linkedPrIds) {
+                if (!committedIngestedPrIds.has(prId)) committedIngestedPrIds.set(prId, true);
+              }
+              flushCommittedPrReconciliation();
+              pageCursor = jumpedCursor;
               lastSeenCursor = jumpedCursor;
-              break;
+              // Drain any fresh events that arrived after `preReadHeadCursor`
+              // while `readPullsChangedSince` was running.
+              await run.wait(yieldToEventLoop(GITHUB_RELAY_PAGE_YIELD_MS));
+              continue;
             }
           }
         }
@@ -1676,7 +1687,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           throw new Error("GitHub relay pagination did not advance its cursor.");
         }
         pageCursor = pageLastCursor;
-        await run.wait(yieldBetweenRelayPages());
+        await run.wait(yieldToEventLoop(GITHUB_RELAY_PAGE_YIELD_MS));
       }
       run.assertCurrent();
       flushCommittedPrReconciliation();

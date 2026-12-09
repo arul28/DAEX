@@ -412,9 +412,10 @@ export type CloudKeepAwakeOptions = {
   /**
    * Tells the server this brain started, which settles a waiting update.
    * `sleepWhenIdle`: the machine woke only for that update, so it sleeps at
-   * its first idle check instead of after three minutes. \`idleMinutes\`: this
+   * its first idle check instead of after three minutes. `idleMinutes`: this
    * computer's own idle wait (a DAEX Cloud Mac's, 5 by default), in place of
-   * the three minutes. Rejects to be tried again at the next check.
+   * the three minutes. Rejects to retry on a dedicated exponential backoff
+   * timer starting at 5 s (capped at 30 min).
    */
   reportBooted?: () => Promise<{ sleepWhenIdle: boolean; idleMinutes?: number }>;
   /**
@@ -726,12 +727,17 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
 
   /** Once per brain start, beside the checks: a slow server must not hold a busy machine's ping back. */
   const reportBoot = (fromRetryTimer = false): void => {
-    const jitterMs = fromRetryTimer ? 50 : 0;
-    if (bootReported || bootReporting || !options.reportBooted || now() + jitterMs < bootReportRetryAt) return;
+    if (bootReported || bootReporting || !options.reportBooted) return;
+    if (fromRetryTimer) {
+      bootReportRetryAt = 0;
+    } else if (now() < bootReportRetryAt) {
+      return;
+    }
     clearBootReportRetryTimer();
     bootReporting = true;
     void options.reportBooted().then(
       ({ sleepWhenIdle, idleMinutes }) => {
+        if (disposed) return;
         bootReported = true;
         clearBootReportRetryTimer();
         // A whole number of minutes from 1 to 60; anything else keeps three minutes.

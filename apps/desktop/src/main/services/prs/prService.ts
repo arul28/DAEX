@@ -4697,22 +4697,73 @@ export function createPrService({
    * Read what GitHub says now about every PR that changed since `sinceMs`,
    * before events from that time are replayed, so each one is judged against
    * the PR's real state. One request per 100 PRs.
+   *
+   * Returns `completed: false` when GitHub background requests are paused or
+   * the 5-page budget ran out with more updated PRs left, so callers know not
+   * to skip a relay backlog on an incomplete snapshot. Also applies fresh
+   * projections to linked `pull_requests` rows and returns linked PR ids
+   * (including open/draft tracked PRs in this repo) for targeted refresh.
    */
-  const readPullsChangedSince = async (repo: GitHubRepoRef, sinceMs: number): Promise<void> => {
-    if ((await githubService.getBackgroundRequestPauseUntilMs?.() ?? 0) > Date.now()) return;
+  const readPullsChangedSince = async (
+    repo: GitHubRepoRef,
+    sinceMs: number,
+  ): Promise<{ completed: boolean; linkedPrIds: string[] }> => {
+    if ((await githubService.getBackgroundRequestPauseUntilMs?.() ?? 0) > Date.now()) {
+      return { completed: false, linkedPrIds: [] };
+    }
+    let budgetExhausted = false;
     const rawPulls = await fetchAllPages<any>({
       path: `/repos/${repo.owner}/${repo.name}/pulls`,
       query: { state: "all", sort: "updated", direction: "desc" },
       maxPages: 5,
       stopWhenUpdatedBeforeMs: sinceMs,
+      onBudgetExhausted: () => {
+        budgetExhausted = true;
+      },
     });
+    const canonicalRepo = canonicalRepoFor(repo);
+    const linkedPrIds = new Set<string>();
+    const freshRawPulls: any[] = [];
+    for (const rawPull of rawPulls) {
+      const projection = projectionFromRawPull(rawPull, "snapshot", null, canonicalRepo);
+      if (!projection) {
+        freshRawPulls.push(rawPull);
+        continue;
+      }
+      const newer = savedStateNewerThanEvent(projection);
+      if (listRowNeeds(projection, newer)) {
+        freshRawPulls.push(rawPull);
+      }
+      if (!newer?.state) {
+        for (const prId of applyProjectionToLinkedPrRows(projection)) {
+          linkedPrIds.add(prId);
+        }
+      }
+    }
     // A refresh can save a newer state while the pages load.
-    upsertGithubPrProjectionsFromRawPulls(repo, rawPulls.filter((rawPull) => {
-      const projection = projectionFromRawPull(rawPull, "snapshot", null, repo);
-      return !projection || listRowNeeds(projection, savedStateNewerThanEvent(projection));
-    }));
+    upsertGithubPrProjectionsFromRawPulls(canonicalRepo, freshRawPulls);
+    // Include open/draft tracked PRs so checks/reviews (which do not bump PR
+    // `updated_at`) still reconcile immediately when a stale backlog is skipped.
+    for (const variant of repoVariantsFor(canonicalRepo)) {
+      const openRows = db.all<{ id: string }>(
+        `
+          select id
+            from pull_requests
+           where project_id = ?
+             and lower(repo_owner) = lower(?)
+             and lower(repo_name) = lower(?)
+             and state in ('open', 'draft')
+        `,
+        [projectId, variant.owner, variant.name],
+      );
+      for (const row of openRows) linkedPrIds.add(row.id);
+    }
     invalidateGithubSnapshotCache();
     scheduleCoalescedPrsUpdated();
+    return {
+      completed: !budgetExhausted,
+      linkedPrIds: [...linkedPrIds],
+    };
   };
 
   const applyProjectionToLinkedPrRows = (projection: GitHubPrProjectionRow): string[] => {

@@ -1354,7 +1354,6 @@ describe("cloud timed wakes and holds on a Mac and Linux", () => {
   it("retries a failed startup boot report in 5 s instead of waiting two 60 s ticks", async () => {
     vi.useFakeTimers();
     try {
-      const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-boot-retry-"));
       let attempts = 0;
       const keepAwake = createCloudKeepAwake({
         env: { ADE_CLOUD_INSTANCE_ID: LINUX },
