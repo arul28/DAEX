@@ -1146,7 +1146,7 @@ import { readLocalAccountMachineKey } from "../../../../../ade-cli/src/services/
 import { readMachinesForgottenAt, recordMachinesForgotten } from "../remoteRuntime/machinesForgottenMarker";
 import { setCloudApiMachineIdentity } from "../../../shared/cloudApiClient";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
-import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
+import { getMachineProviderInstanceStore, type ProviderConnectionSignals } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import type { PushRelayClient } from "../../../../../ade-cli/src/services/push/pushRelayClient";
 import type { DevToolsCheckResult } from "../../../shared/types/devTools";
 import type { createAutomationService } from "../automations/automationService";
@@ -1746,7 +1746,7 @@ function redactedCliAuthFromStatuses(
  */
 const GLOBAL_AI_STATUS_BUDGET_MS = 20_000;
 
-async function buildGlobalAiStatus(args?: { force?: boolean; onPhase?: (phase: string) => void }): Promise<AiSettingsStatus> {
+async function buildGlobalAiStatus(args?: { force?: boolean; onPhase?: (phase: string) => void; logger?: Logger }): Promise<AiSettingsStatus> {
   args?.onPhase?.("cli_auth");
   // Saved logins only, forced or not: a status read starts no CLI.
   const cliStatuses = await detectCliAuthStatuses({
@@ -1756,7 +1756,14 @@ async function buildGlobalAiStatus(args?: { force?: boolean; onPhase?: (phase: s
   args?.onPhase?.("provider_connections");
   // No live sign-in probe here, but ADE's own Copilot runtime still counts as
   // installed; the disk check answers for the sign-in.
+  let accountSignals: ProviderConnectionSignals | null = null;
+  try {
+    accountSignals = getMachineProviderInstanceStore().connectionSignals();
+  } catch (error) {
+    args?.logger?.warn("ai.global_status_account_signals_failed", { error: error instanceof Error ? error.message : String(error) });
+  }
   const providerConnections = await buildProviderConnections(cliStatuses, {
+    ...(accountSignals ?? {}),
     copilot: { runtime: resolveCopilotSdkRuntime({ env: process.env }), auth: null },
   });
   const hasConfirmedSubscriptionProvider =
@@ -6204,7 +6211,7 @@ export function registerIpc({
       const startedAt = Date.now();
       try {
         // Forced or not, the read starts no probe, so both keep the budget.
-        const read = buildGlobalAiStatus({ force, onPhase: (next) => { phase = next; } });
+        const read = buildGlobalAiStatus({ force, onPhase: (next) => { phase = next; }, logger: ctx.logger });
         // A failed read is logged as a failure here; null below means only slow.
         const status = await withTimeout(read.catch((error: unknown) => {
           ctx.logger.warn("ai.get_status.global_fallback_failed", { error: getErrorMessage(error) });

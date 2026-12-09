@@ -80,6 +80,13 @@ struct ProviderAccount: Codable, Equatable, Identifiable {
   var plan: String? { nonEmpty(account?.plan) }
   /// The config home names a login, working or not.
   var hasLogin: Bool { signedIn || loginBroken == true }
+  /// The machine's own login, signed in to an email: "Remove login" can take
+  /// it out of DAEX there without signing it out (desktop `AccountCard`).
+  var canRemoveLogin: Bool { isMachineLogin && email != nil && hasLogin }
+  /// The host refuses sign-out on the default account.
+  var canSignOut: Bool { !isDefault && hasLogin }
+  /// The host refuses Remove on the default and on the machine's own login.
+  var canRemove: Bool { !isDefault && !isMachineLogin }
   /// The machine's own login (the one the terminal's CLI uses). The host
   /// refuses to remove it. Desktop `isBaseProviderInstance`.
   var isMachineLogin: Bool { id == provider }
@@ -123,6 +130,9 @@ extension ProviderAccount.Compaction {
 struct ProviderAccountSettings: Codable, Equatable {
   var smartBalance: Bool
   var autoStartWindows: Bool
+  /// The machine's own login is one the person removed from DAEX
+  /// there ("Remove login"); the page offers "Use again". Read only.
+  var ownLoginRemoved: Bool? = nil
 }
 
 /// One account setting the phone changes. Nil restores the default.
@@ -358,6 +368,20 @@ struct ProviderAccountsClient {
     _ = try await call("providerAccounts.remove", ["id": id], as: Removed.self)
   }
 
+  /// "Remove login": the machine stops listing and using its own login of
+  /// `email`; the login itself stays signed in there.
+  func removeOwnLogin(_ provider: ProviderAccountProvider, email: String) async throws {
+    struct Removed: Decodable { var defaultId: String }
+    _ = try await call("providerAccounts.removeOwnLogin", ["provider": provider.rawValue, "email": email], as: Removed.self)
+  }
+
+  /// "Use again": undoes every "Remove login" of the provider on the machine.
+  func restoreOwnLogin(_ provider: ProviderAccountProvider) async throws {
+    _ = try await accounts("restoreOwnLogin", ["provider": provider.rawValue])
+  }
+
+  func supports(_ action: String) -> Bool { host.supportsProviderAccountsAction(action) }
+
   func setDefault(id: String) async throws -> ProviderAccount {
     try await account("setDefault", ["id": id])
   }
@@ -451,6 +475,20 @@ final class ProviderAccountsStore: ObservableObject {
     await run(accountId: id) { try await $0.remove(id: id) } != nil
   }
 
+  /// The machine knows "Remove login" (an older DAEX does not).
+  var canRemoveOwnLogin: Bool { client?.supports("providerAccounts.removeOwnLogin") ?? false }
+
+  @discardableResult
+  func removeOwnLogin(_ account: ProviderAccount) async -> Bool {
+    guard let email = account.email else { return false }
+    return await run(accountId: account.id, rereadSettings: true) { try await $0.removeOwnLogin(self.provider, email: email) } != nil
+  }
+
+  @discardableResult
+  func restoreOwnLogin() async -> Bool {
+    await run(accountId: nil, rereadSettings: true) { try await $0.restoreOwnLogin(self.provider) } != nil
+  }
+
   @discardableResult
   func makeDefault(id: String) async -> Bool {
     await run(accountId: id) { _ = try await $0.setDefault(id: id) } != nil
@@ -532,13 +570,23 @@ final class ProviderAccountsStore: ObservableObject {
   /// Runs one change, then re-reads the list. Nil when the change failed; the
   /// error is on `errorMessage`.
   @discardableResult
-  private func run<T>(accountId: String?, _ change: (ProviderAccountsClient) async throws -> T) async -> T? {
+  /// Runs one change, then reads the list again (and the settings, when the
+  /// change moves them: "Use again" shows from `ownLoginRemoved`).
+  private func run<T>(accountId: String?, rereadSettings: Bool = false, _ change: (ProviderAccountsClient) async throws -> T) async -> T? {
     guard let client else { return nil }
     busyAccountId = accountId
     defer { busyAccountId = nil }
     do {
       let result = try await change(client)
-      accounts = sortedAccounts(try await client.list(provider))
+      if rereadSettings {
+        async let list = client.list(provider)
+        async let readSettings = client.settings(provider)
+        let (nextAccounts, nextSettings) = try await (list, readSettings)
+        accounts = sortedAccounts(nextAccounts)
+        settings = nextSettings
+      } else {
+        accounts = sortedAccounts(try await client.list(provider))
+      }
       errorMessage = nil
       return result
     } catch {

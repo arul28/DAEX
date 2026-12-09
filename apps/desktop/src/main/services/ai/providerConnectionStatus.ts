@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { isOwnLoginRemovedHere } from "../providerLogins/removedOwnLogins";
 import type { AiProviderConnectionStatus, AiProviderConnections, AiProviderSignInState } from "../../../shared/types";
 import { droidSavedLoginVerdict, type CliAuthStatus } from "./authDetector";
 import { checkKimiWindowsPrerequisites, type CopilotSdkRuntimeResolution } from "./acpExecutables";
@@ -458,14 +457,11 @@ export async function buildProviderConnections(
     // account across a config that exists but could not be read, and already
     // clears it on a real sign-out, so Settings > Providers and the Limits
     // cards cannot name different accounts for one provider.
-    const read: ProviderAccountIdentity | undefined =
-      args.provider === "claude" || args.provider === "codex"
+    // A login the person removed from DAEX here ("Remove login") is never named.
+    const account: ProviderAccountIdentity | undefined =
+      (args.provider === "claude" || args.provider === "codex") && !removedDefault?.has(args.provider)
         ? accountIdentities.identities[args.provider]
         : undefined;
-    // A login the person removed from DAEX here ("Remove login"): DAEX never names it.
-    const account = read && (args.provider === "claude" || args.provider === "codex") && isOwnLoginRemovedHere(args.provider, read)
-      ? undefined
-      : read;
     if (account?.email) status.accountEmail = account.email;
     if (account?.plan) status.accountPlan = account.plan;
     applyRuntimeHealth(status, args.health);

@@ -137,6 +137,11 @@ export function providerInstanceHasAccount(instance: Pick<ProviderInstance, "sig
   return instance.signedIn || instance.loginBroken === true;
 }
 
+/** Two account emails name the same login: compared trimmed and case-blind; a missing one matches nothing. */
+export function sameProviderEmail(a: string | null | undefined, b: string | null | undefined): boolean {
+  return Boolean(a?.trim() && b?.trim() && a.trim().toLowerCase() === b.trim().toLowerCase());
+}
+
 /** Shown where an account's name goes before it has signed in. */
 export const PROVIDER_ACCOUNT_NOT_SIGNED_IN = "Not signed in";
 
@@ -207,7 +212,7 @@ export type ProviderInstanceSettings = {
   autoStartWindows: boolean;
   /**
    * Read-only, set by the host: this computer's own login holds a login the
-   * person removed from DAEX here, so its Accounts list offers "Use it again".
+   * person removed from DAEX here, so its Accounts list offers "Use again".
    */
   ownLoginRemoved?: boolean;
 };
@@ -311,7 +316,7 @@ export type ProviderInstanceRemoveOwnLoginResult = {
   defaultId: string;
 };
 
-/** "Use it again": undo every "Remove login" of this provider on this computer. */
+/** "Use again": undo every "Remove login" of this provider on this computer. */
 export type ProviderInstanceRestoreOwnLoginArgs = {
   provider: ProviderInstanceProvider;
 };
@@ -338,7 +343,7 @@ export type ProviderInstanceSetSettingsArgs = {
  * settings: they need an `instanceId`, a missing key leaves the stored value
  * alone, and null clears it.
  */
-export type ProviderInstanceSettingsPatch = Omit<Partial<ProviderInstanceSettings>, "compaction"> & {
+export type ProviderInstanceSettingsPatch = Omit<Partial<ProviderInstanceSettings>, "compaction" | "ownLoginRemoved"> & {
   compaction?: ProviderCompactionSettings | null;
   subagentPromptCacheTtl?: "1h" | null;
   mainPromptCacheTtl?: ClaudePromptCacheTtl | null;

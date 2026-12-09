@@ -12,7 +12,7 @@
  * why on its row: offline, or added in DAEX there (its card's own Remove).
  */
 import type { OpenProjectBinding } from "../../../../../shared/types";
-import { isBaseProviderInstance, providerInstanceHasAccount, type ProviderInstance, type ProviderInstanceProvider } from "../../../../../shared/types/providerInstances";
+import { isBaseProviderInstance, providerInstanceHasAccount, sameProviderEmail, type ProviderInstance, type ProviderInstanceProvider } from "../../../../../shared/types/providerInstances";
 import { BRAND } from "../../../../../shared/brand";
 import { isUnsupportedAdeActionError } from "../../../../../shared/codedError";
 import { ipcErrorMessage } from "../../../../lib/format";
@@ -33,14 +33,12 @@ export type RemoveLoginTarget = {
   alone: boolean;
 };
 
-const sameEmail = (a: string | null | undefined, b: string) => Boolean(a && a.trim().toLowerCase() === b.trim().toLowerCase());
-
 function readOn(instances: readonly ProviderInstance[], provider: ProviderInstanceProvider, email: string): Pick<RemoveLoginTarget, "blocked" | "alone"> {
   const mine = instances.filter((instance) => instance.provider === provider);
-  const holder = mine.find((instance) => sameEmail(instance.account?.email, email));
+  const holder = mine.find((instance) => sameProviderEmail(instance.account?.email, email));
   if (!holder) return { blocked: "Not signed in there now", alone: false };
   if (!isBaseProviderInstance(holder)) return { blocked: `Added in ${BRAND.NAME}. Use Remove on its card.`, alone: false };
-  const others = mine.some((instance) => instance.id !== holder.id && providerInstanceHasAccount(instance) && !sameEmail(instance.account?.email, email));
+  const others = mine.some((instance) => instance.id !== holder.id && providerInstanceHasAccount(instance) && !sameProviderEmail(instance.account?.email, email));
   return { blocked: null, alone: !others };
 }
 
@@ -78,6 +76,14 @@ export function pageRemoveLoginTarget(args: {
   return { computer, pin: args.pin, ...readOn(args.instances, args.provider, args.email) };
 }
 
+/** The confirm's one line. `where` is "on <computer>", or null for the several-computers picker. */
+function removeLoginMessage(provider: ProviderInstanceProvider, where: string | null, alone: boolean): string {
+  const stays = where ? `Stays signed in ${where}.` : "Stays signed in.";
+  if (provider === "codex") return `${stays} Its copies elsewhere are removed.`;
+  if (!where) return `${stays} Pick where ${BRAND.NAME} stops using it.`;
+  return alone ? `${stays} Chats will ask you to sign in.` : `${stays} ${BRAND.NAME} stops using it.`;
+}
+
 /** Asks, then removes `email` on the computers the person confirms; `onDone` runs after any computer changed. */
 export async function removeOwnLoginFlow(args: {
   provider: ProviderInstanceProvider;
@@ -97,9 +103,7 @@ export async function removeOwnLoginFlow(args: {
     }
     const ok = await confirmDialog({
       title: `Remove ${email}?`,
-      message: target.alone
-        ? `Stays signed in on ${there}. Chats will ask you to sign in.`
-        : `Stays signed in on ${there}. ${BRAND.NAME} stops using it.`,
+      message: removeLoginMessage(provider, `on ${there}`, target.alone),
       confirmLabel: "REMOVE",
       destructive: true,
       size: "md",
@@ -109,7 +113,7 @@ export async function removeOwnLoginFlow(args: {
   } else {
     const result = await checkboxConfirmDialog({
       title: `Remove ${email}?`,
-      message: `Stays signed in. Pick where ${BRAND.NAME} stops using it.`,
+      message: removeLoginMessage(provider, null, false),
       confirmLabel: "REMOVE",
       destructive: true,
       size: "md",

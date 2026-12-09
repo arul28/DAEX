@@ -13,7 +13,8 @@ import { pathsEqual } from "../../../../desktop/src/main/services/shared/pathCom
 import { isAdeProviderHomePath } from "../../../../desktop/src/shared/parentAgentEnv";
 import { isClaudePassAccountId, isClaudePassKey } from "../../../../desktop/src/shared/types/providerLogins";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { ownLoginCode, ownLoginIdentity, setOwnLoginRemovedCheck } from "../../../../desktop/src/main/services/providerLogins/removedOwnLogins";
+import { OWN_LOGIN_CODE_PATTERN, ownLoginCode, ownLoginIdentity } from "../../../../desktop/src/main/services/providerLogins/removedOwnLogins";
+import { harnessAccountProviderLabel } from "../../../../desktop/src/shared/harnessPresets";
 import { resolveMachineAdeDir } from "../projects/machineLayout";
 import {
   ensurePrivateDirectory,
@@ -38,7 +39,6 @@ import {
   isProviderInstanceProvider,
   normalizeProviderInstanceAccent,
   providerAccountName,
-  providerInstanceHasAccount,
   type ProviderInstance,
   type ProviderInstanceLoginCommand,
   type ProviderInstanceProvider,
@@ -46,6 +46,7 @@ import {
   type ProviderInstanceReplacedAccount,
   type ProviderInstanceSettings,
   type ProviderInstanceSettingsPatch,
+  sameProviderEmail as sameEmail,
 } from "../../../../desktop/src/shared/types/providerInstances";
 
 /**
@@ -104,6 +105,18 @@ type StoredInstance = {
    * kept while this is set.
    */
   ownLoginRemoved?: true;
+  /**
+   * An empty account "Remove login" added because no other account was here,
+   * so chats ask for a sign-in. "Use again" drops it while it is still empty.
+   */
+  ownLoginStandIn?: true;
+};
+
+/** `connectionSignals()`: the accounts' part of the provider status line. */
+export type ProviderConnectionSignals = {
+  signedInAccountProviders: ReadonlySet<string>;
+  brokenDefaultProviders: ReadonlySet<string>;
+  removedDefaultProviders: ReadonlySet<string>;
 };
 
 /** What the registry keeps of one Claude pass: never its token. */
@@ -160,7 +173,7 @@ type RegistryFile = {
    */
   removedOwnLogins: Partial<Record<ProviderInstanceProvider, RemovedOwnLogin[]>>;
   /**
-   * Codes "Use it again" took out of `removedOwnLogins`, until the sign-in
+   * Codes "Use again" took out of `removedOwnLogins`, until the sign-in
    * sync takes them out of the account's list too (`restoredOwnLoginCodes`).
    */
   restoredOwnLogins: Partial<Record<ProviderInstanceProvider, RemovedOwnLogin[]>>;
@@ -168,12 +181,11 @@ type RegistryFile = {
 
 type RemovedOwnLogin = { code: string; removedAt: string };
 
-/** Bounded: a shared computer has a handful of other people's logins at most. */
+/**
+ * Bounded: a shared computer has a handful of other people's logins at most.
+ * This computer's list; the account-wide list (`removedOwnLogins.ts`) keeps more.
+ */
 const MAX_REMOVED_OWN_LOGINS = 20;
-
-function providerName(provider: ProviderInstanceProvider): string {
-  return provider === "claude" ? "Claude" : "Codex";
-}
 
 function decodeRemovedOwnLogins(value: unknown): RegistryFile["removedOwnLogins"] {
   const out: RegistryFile["removedOwnLogins"] = {};
@@ -183,7 +195,7 @@ function decodeRemovedOwnLogins(value: unknown): RegistryFile["removedOwnLogins"
     const decoded = entries.flatMap((entry): RemovedOwnLogin[] => {
       if (!isRecord(entry)) return [];
       const code = trimmedString(entry.code);
-      if (!code || !/^[0-9a-f]{32}$/.test(code)) return [];
+      if (!code || !OWN_LOGIN_CODE_PATTERN.test(code)) return [];
       return [{ code, removedAt: trimmedString(entry.removedAt) ?? DEFAULT_INSTANCE_CREATED_AT }];
     });
     if (decoded.length) out[provider] = decoded.slice(-MAX_REMOVED_OWN_LOGINS);
@@ -370,12 +382,10 @@ function decodeStoredInstance(value: unknown): StoredInstance | null {
     ...(claudeLoginEndsAt ? { claudeLoginEndsAt } : {}),
     ...(cloudPass ? { cloudPass } : {}),
     ...(id === provider && value.ownLoginRemoved === true ? { ownLoginRemoved: true as const } : {}),
+    ...(id !== provider && value.ownLoginStandIn === true ? { ownLoginStandIn: true as const } : {}),
   };
 }
 
-function sameEmail(a: string | undefined, b: string | undefined): boolean {
-  return Boolean(a && b && a.trim().toLowerCase() === b.trim().toLowerCase());
-}
 
 /**
  * Which of several accounts signed in to one login owns it; the rest are
@@ -548,6 +558,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
   }
 
   function writeFile(file: RegistryFile): void {
+    keepOwnLoginStandIns(file);
     fs.mkdirSync(options.adeDir, { recursive: true });
     writeFileAtomic(registryPath, `${JSON.stringify(file, null, 2)}\n`, { mode: 0o600 });
     // This store's own write may keep the inode (the copy-over fallback in
@@ -578,7 +589,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     // account is gone, so the base identity is the answer, which is the same
     // rule a session with a stale `instanceId` follows.
     const id = exists ? pointer! : defaultProviderInstanceId(provider);
-    return id === provider && ownLoginRemovedIn(provider, file) ? standInDefaultId(provider, file) : id;
+    return id === provider && ownLoginRemovedIn(provider, file) ? pickStandIn(provider, file)?.id ?? id : id;
   }
 
   /** The base account holds a login the person removed from DAEX here. */
@@ -590,14 +601,37 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
    * The account new chats use while the machine's own login is removed: the
    * first other account whose login works, else the first other one with a
    * login (its sign-in card then asks for that account, never the removed
-   * login), else the first other account, else the base account, when it is
-   * the only one there is.
+   * login), else the first other account. Never one signed in to a removed
+   * login in its own home.
    */
-  function standInDefaultId(provider: ProviderInstanceProvider, file: RegistryFile): string {
-    const others = file.instances.filter((instance) => instance.provider === provider && instance.id !== provider);
+  function pickStandIn(provider: ProviderInstanceProvider, file: RegistryFile): StoredInstance | undefined {
+    const others = file.instances.filter((instance) => instance.provider === provider && instance.id !== provider
+      && !isRemovedOwnLogin(file, provider, instance.account));
     const known = others.filter((instance) => Boolean(instance.cloudPass || instance.account?.email || instance.account?.plan));
-    const working = known.find((instance) => !loginBrokenOf(instance));
-    return (working ?? known[0] ?? others[0])?.id ?? defaultProviderInstanceId(provider);
+    return known.find((instance) => !loginBrokenOf(instance)) ?? known[0] ?? others[0];
+  }
+
+  /**
+   * Every write keeps one rule: while the machine's own login is removed, the
+   * default names another account, so no chat falls back onto the removed
+   * login (a default cleared by a pass leaving, the base hidden again by a
+   * refresh). With no other account, an empty one is added for the person.
+   */
+  function keepOwnLoginStandIns(file: RegistryFile): void {
+    for (const provider of PROVIDER_INSTANCE_PROVIDERS) {
+      if (!ownLoginRemovedIn(provider, file)) continue;
+      const pointer = file.defaults[provider];
+      const pointed = pointer && pointer !== provider
+        ? file.instances.find((instance) => instance.id === pointer && instance.provider === provider)
+        : undefined;
+      if (pointed && !isRemovedOwnLogin(file, provider, pointed.account)) continue;
+      let standIn = pickStandIn(provider, file);
+      if (!standIn) {
+        standIn = { ...newAccountRecord(provider, null, file), ownLoginStandIn: true };
+        file.instances = [...file.instances, standIn];
+      }
+      file.defaults[provider] = standIn.id;
+    }
   }
 
   /**
@@ -856,6 +890,12 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     return pinned || provider;
   }
 
+  const OWN_LOGIN_REMOVED_MESSAGE =
+    `You removed this computer's own login from ${BRAND.NAME}. Use again in Settings › Providers first.`;
+
+  const CLAUDE_PASS_ACCOUNT_MANAGED_MESSAGE =
+    "This account uses your Claude pass. Stop using the pass in Settings › Providers, or add a new account to sign in directly.";
+
   /**
    * The exact command that signs THIS account in.
    *
@@ -865,14 +905,10 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
    * or the user's own shell. `env` is a patch — the caller keeps its own
    * environment and never has `HOME` rewritten under it.
    */
-  const OWN_LOGIN_REMOVED_MESSAGE =
-    `You removed this computer's own login from ${BRAND.NAME}. Use it again in Settings › Providers first.`;
-
-  const CLAUDE_PASS_ACCOUNT_MANAGED_MESSAGE =
-    "This account uses your Claude pass. Stop using the pass in Settings › Providers, or add a new account to sign in directly.";
-
   function loginCommandFor(instance: ProviderInstance): ProviderInstanceLoginCommand {
     if (cloudPassOf(instance.id)) throw new Error(CLAUDE_PASS_ACCOUNT_MANAGED_MESSAGE);
+    // Someone else's login sits there: a sign-in would replace it, a sign-out end it.
+    if (instance.ownLoginRemoved) throw new Error(OWN_LOGIN_REMOVED_MESSAGE);
     return {
       command: resolveBinary(instance.provider),
       args: instance.provider === "claude" ? ["auth", "login"] : ["login"],
@@ -1023,6 +1059,10 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     const trimmed = record.id;
     if (signingOut.has(trimmed)) throw new Error("This account is being signed out. Try again in a moment.");
     if (record.ownLoginRemoved) throw new Error(OWN_LOGIN_REMOVED_MESSAGE);
+    // Another home signed in to that same removed login: `keepOwnLoginStandIns` would undo this silently.
+    if (ownLoginRemovedIn(record.provider, file) && isRemovedOwnLogin(file, record.provider, record.account)) {
+      throw new Error(OWN_LOGIN_REMOVED_MESSAGE);
+    }
     if (isDefaultProviderInstanceId(trimmed)) delete file.defaults[record.provider];
     else file.defaults[record.provider] = trimmed;
     writeFile(file);
@@ -1090,13 +1130,17 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     });
   }
 
-  function getProviderSettings(provider: ProviderInstanceProvider): ProviderInstanceSettings {
-    const file = readFile();
+  /** A provider's settings as every reader sees them: defaults, saved values, and the read-only removal flag. */
+  function settingsOf(provider: ProviderInstanceProvider, file: RegistryFile): ProviderInstanceSettings {
     return {
       ...DEFAULT_PROVIDER_INSTANCE_SETTINGS,
       ...(file.settings[provider] ?? {}),
       ...(ownLoginRemovedIn(provider, file) ? { ownLoginRemoved: true } : {}),
     };
+  }
+
+  function getProviderSettings(provider: ProviderInstanceProvider): ProviderInstanceSettings {
+    return settingsOf(provider, readFile());
   }
 
   function setProviderSettings(
@@ -1160,7 +1204,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     file.settings[resolved] = next;
     writeFile(file);
     emit({ reason: "setSettings", provider: resolved });
-    return accountCompaction ? { ...next, ...accountCompaction } : next;
+    return { ...settingsOf(resolved, file), ...(accountCompaction ?? {}) };
   }
 
   /**
@@ -1209,17 +1253,21 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
    * calling this on a cadence does not rewrite the file every cycle.
    */
   async function refreshAccounts(provider?: ProviderInstanceProvider): Promise<ProviderInstance[]> {
-    const file = readFile();
     // A pass account's config home has no login to read; its account comes from the pass.
-    const records = allRecords(file).filter((record) => (!provider || record.provider === provider) && !record.cloudPass);
+    const records = allRecords(readFile()).filter((record) => (!provider || record.provider === provider) && !record.cloudPass);
     const reads = await Promise.all(records.map(async (record) => ({
-      record,
+      id: record.id,
       read: await readAccountFor(record),
     })));
+    // Applied to the file as it is now: a removal or a new account written
+    // while the logins were read must not be overwritten by the older copy.
+    const file = readFile();
+    const current = allRecords(file);
 
     let changed = false;
-    for (const { record, read } of reads) {
-      if (!read.readable) continue;
+    for (const { id, read } of reads) {
+      const record = current.find((entry) => entry.id === id);
+      if (!record || record.cloudPass || !read.readable) continue;
       const account = read.account;
       const next = {
         ...(account.email ? { email: account.email } : {}),
@@ -1233,12 +1281,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       if (isDefaultProviderInstanceId(record.id) && isRemovedOwnLogin(file, record.provider, next)) {
         if (record.ownLoginRemoved && !record.account && !record.replacedAccount && !record.claudeLoginEndsAt) continue;
         changed = true;
-        const hidden: StoredInstance = { ...record, ownLoginRemoved: true };
-        delete hidden.account;
-        delete hidden.replacedAccount;
-        delete hidden.claudeLoginEndsAt;
-        if (index >= 0) file.instances[index] = hidden;
-        else file.instances = [...file.instances, hidden];
+        hideOwnLogin(file, record);
         continue;
       }
       const wasRemoved = record.ownLoginRemoved === true;
@@ -1282,7 +1325,28 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       .map((record) => toPublic(record, after));
   }
 
-  function isRemovedOwnLogin(file: RegistryFile, provider: ProviderInstanceProvider, account: { email?: string; id?: string } | undefined): boolean {
+  /** Deletes a folder only when it is empty (or gone already); true when it is no longer there. */
+  function removeEmptyHome(dir: string): boolean {
+    try {
+      fs.rmdirSync(dir);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException)?.code === "ENOENT";
+    }
+  }
+
+  /** The base account as hidden: the flag set, and nothing of its login kept. */
+  function hideOwnLogin(file: RegistryFile, base: StoredInstance): void {
+    const hidden: StoredInstance = { ...base, ownLoginRemoved: true };
+    delete hidden.account;
+    delete hidden.replacedAccount;
+    delete hidden.claudeLoginEndsAt;
+    const index = file.instances.findIndex((entry) => entry.id === base.id);
+    if (index >= 0) file.instances[index] = hidden;
+    else file.instances = [...file.instances, hidden];
+  }
+
+  function isRemovedOwnLogin(file: RegistryFile, provider: ProviderInstanceProvider, account: { email?: string | null; id?: string | null } | undefined): boolean {
     const identity = ownLoginIdentity(account);
     if (!identity) return false;
     const code = ownLoginCode(provider, identity);
@@ -1307,11 +1371,11 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     const seen = typeof args.email === "string" ? args.email.trim() : "";
     if (!seen) throw new Error("Say which login to remove (its email).");
     const read = await readAccountFor(baseInstanceRecord(provider, readFile()));
-    if (!read.readable) throw new Error(`${BRAND.NAME} couldn't read this computer's ${providerName(provider)} login. Try again in a moment.`);
+    if (!read.readable) throw new Error(`${BRAND.NAME} couldn't read this computer's ${harnessAccountProviderLabel(provider)} login. Try again in a moment.`);
     const identity = ownLoginIdentity(read.account);
-    if (!identity) throw new Error(`This computer's own ${providerName(provider)} login is signed out already.`);
-    if (identity.toLowerCase() !== seen.toLowerCase()) {
-      throw new Error(`This computer's ${providerName(provider)} login changed to another account. Refresh the list, then try again.`);
+    if (!identity) throw new Error(`This computer's own ${harnessAccountProviderLabel(provider)} login is signed out already.`);
+    if (!sameEmail(identity, seen)) {
+      throw new Error(`This computer's ${harnessAccountProviderLabel(provider)} login changed to another account. Refresh the list, then try again.`);
     }
     const file = readFile();
     const code = ownLoginCode(provider, identity);
@@ -1320,14 +1384,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     const restored = (file.restoredOwnLogins[provider] ?? []).filter((entry) => entry.code !== code);
     if (restored.length) file.restoredOwnLogins[provider] = restored;
     else delete file.restoredOwnLogins[provider];
-    const base = baseInstanceRecord(provider, file);
-    const hidden: StoredInstance = { ...base, ownLoginRemoved: true };
-    delete hidden.account;
-    delete hidden.replacedAccount;
-    delete hidden.claudeLoginEndsAt;
-    const index = file.instances.findIndex((entry) => entry.id === provider);
-    if (index >= 0) file.instances[index] = hidden;
-    else file.instances = [...file.instances, hidden];
+    hideOwnLogin(file, baseInstanceRecord(provider, file));
     // No other account keeps a note that names it either.
     file.instances = file.instances.map((record) => {
       if (record.provider !== provider || !record.replacedAccount || !sameEmail(record.replacedAccount.email, identity)) return record;
@@ -1335,24 +1392,20 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       delete next.replacedAccount;
       return next;
     });
-    // New chats go to an account of the person's from now on, written so it
-    // stays put; never one holding the removed login in another home.
-    const others = listedRecords(file).filter((record) => record.provider === provider && !sameEmail(record.account?.email, identity));
-    const known = others.filter((record) => providerInstanceHasAccount(toPublic(record, file)));
-    let standIn = known.find((record) => !loginBrokenOf(record)) ?? known[0] ?? others.find((record) => !record.account?.email);
-    if (!standIn) {
-      standIn = newAccountRecord(provider, null, file);
-      file.instances = [...file.instances, standIn];
-    }
-    const defaultId = standIn.id;
-    file.defaults[provider] = defaultId;
+    // New chats move to a stand-in, written by `keepOwnLoginStandIns` so it stays put.
+    if (file.defaults[provider] === provider) delete file.defaults[provider];
     brokenLogins.delete(provider);
     writeFile(file);
     emit({ reason: "removeOwnLogin", provider, instanceId: provider });
-    return { defaultId };
+    return { defaultId: defaultIdFor(provider, file) };
   }
 
-  /** "Use it again": every login of this provider removed here is listed again at the next read. */
+  /**
+   * "Use again": every login of this provider removed here is listed again at
+   * the next read. The empty account the removal added goes while still
+   * empty, so new chats go back to this computer's own login; a real account
+   * of the person's stays the default.
+   */
   async function restoreOwnLogin(args: { provider: unknown }): Promise<ProviderInstance[]> {
     const provider = requireProvider(args.provider);
     const file = readFile();
@@ -1368,6 +1421,14 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       delete next.ownLoginRemoved;
       return next;
     });
+    // Only a stand-in whose folder is still empty goes: one signed in to, even
+    // before a refresh read its email, keeps its credentials there and stays.
+    const emptyStandIns = file.instances.filter((record) => record.provider === provider && record.ownLoginStandIn
+      && !record.account && !record.cloudPass && removeEmptyHome(record.configHome));
+    if (emptyStandIns.length) {
+      file.instances = file.instances.filter((record) => !emptyStandIns.includes(record));
+      if (emptyStandIns.some((record) => record.id === file.defaults[provider])) delete file.defaults[provider];
+    }
     writeFile(file);
     emit({ reason: "restoreOwnLogin", provider, instanceId: provider });
     return await refreshAccounts(provider);
@@ -1589,8 +1650,8 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     return {
       instances: listedRecords(file).map((record) => toPublic(record, file)),
       settings: {
-        claude: { ...DEFAULT_PROVIDER_INSTANCE_SETTINGS, ...(file.settings.claude ?? {}) },
-        codex: { ...DEFAULT_PROVIDER_INSTANCE_SETTINGS, ...(file.settings.codex ?? {}) },
+        claude: settingsOf("claude", file),
+        codex: settingsOf("codex", file),
       },
     };
   }
@@ -1627,8 +1688,26 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
      * never put in the DAEX account.
      */
     isOwnLoginRemoved: (provider: ProviderInstanceProvider, account: { email?: string | null; id?: string | null } | null | undefined): boolean =>
-      isRemovedOwnLogin(readFile(), provider, account ? { email: account.email ?? undefined, id: account.id ?? undefined } : undefined),
-    /** Codes "Use it again" lifted here that the account's list may still hold. */
+      isRemovedOwnLogin(readFile(), provider, account ?? undefined),
+    /** This computer's own login of the provider is one the person removed here. */
+    ownLoginRemovedHere: (provider: ProviderInstanceProvider): boolean => ownLoginRemovedIn(provider, readFile()),
+    /**
+     * What the provider status line needs from the accounts, in one read:
+     * providers with a signed-in account, providers whose own login is known
+     * broken, and providers whose own login the person removed here.
+     */
+    connectionSignals(): ProviderConnectionSignals {
+      const file = readFile();
+      const all = listedRecords(file).map((record) => toPublic(record, file));
+      return {
+        signedInAccountProviders: new Set(all.filter((entry) => entry.signedIn).map((entry) => entry.provider)),
+        brokenDefaultProviders: new Set(all.filter((entry) => entry.id === entry.provider && entry.loginBroken === true).map((entry) => entry.provider)),
+        removedDefaultProviders: new Set(PROVIDER_INSTANCE_PROVIDERS.filter((provider) => ownLoginRemovedIn(provider, file))),
+      };
+    },
+    /** The codes of the logins removed here, for the account-wide list. */
+    removedHereCodes: (provider: ProviderInstanceProvider): string[] => (readFile().removedOwnLogins[provider] ?? []).map((entry) => entry.code),
+    /** Codes "Use again" lifted here that the account's list may still hold. */
     restoredOwnLoginCodes: (provider: ProviderInstanceProvider): string[] => (readFile().restoredOwnLogins[provider] ?? []).map((entry) => entry.code),
     /** The account's list no longer holds these: forget them. */
     forgetRestoredOwnLoginCodes(provider: ProviderInstanceProvider, codes: readonly string[]): void {
@@ -1778,17 +1857,14 @@ export function getMachineProviderInstanceStore(
   return getSharedProviderInstanceStore(resolveMachineAdeDir(env), { env });
 }
 
-// Readers outside this module (the provider's status line) ask through
-// `removedOwnLogins.ts`, which may not import this store.
-setOwnLoginRemovedCheck((provider, account) => getMachineProviderInstanceStore().isOwnLoginRemoved(provider, account));
-
 /**
  * The provider account a launch should run under, or null when this launch has
  * nothing to point at.
  *
  * Null covers three cases that must all behave identically — no id was asked
- * for, the provider has no config-home identity (everything but Claude and
- * Codex), or the store is unreadable. In all three the CLI inherits whatever
+ * for (unless the machine's own login was removed here), the provider has no
+ * config-home identity (everything but Claude and Codex), or the store is
+ * unreadable. In all three the CLI inherits whatever
  * config home the environment already names, which is what ADE did before
  * accounts existed.
  *
@@ -1807,8 +1883,12 @@ export function resolveProviderInstanceForLaunch(
   instanceId: string | null | undefined,
 ): { id: string; provider: ProviderInstanceProvider; configHome: string } | null {
   const requested = typeof instanceId === "string" ? instanceId.trim() : "";
-  if (!requested || !isProviderInstanceProvider(provider)) return null;
-  const { instance } = getMachineProviderInstanceStore().resolve(provider, requested);
+  if (!isProviderInstanceProvider(provider)) return null;
+  const store = getMachineProviderInstanceStore();
+  // The machine's own login is one the person removed here ("Remove login"):
+  // a launch that names no account runs on their default, never on it.
+  if (!requested && !store.ownLoginRemovedHere(provider)) return null;
+  const { instance } = store.resolve(provider, requested || undefined);
   if (!instance.configHome?.trim()) return null;
   return { id: instance.id, provider: instance.provider, configHome: instance.configHome };
 }

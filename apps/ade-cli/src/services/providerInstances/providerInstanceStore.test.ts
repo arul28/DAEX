@@ -729,7 +729,7 @@ describe("providerInstanceStore", () => {
     expect(store.resolve("claude", undefined).instance.id).toBe(mine.id);
     expect(store.removedAccount("claude", "claude")?.label).toBe("this computer's own login");
     store.setLoginBroken(mine.id, false);
-    expect(() => store.setDefault("claude")).toThrow(/Use it again/);
+    expect(() => store.setDefault("claude")).toThrow(/Use again/);
     expect(store.getProviderSettings("claude").ownLoginRemoved).toBe(true);
     expect(store.isOwnLoginRemoved("claude", { email: "coworker@example.com" })).toBe(true);
     expect(store.isOwnLoginRemoved("codex", { email: "coworker@example.com" })).toBe(false);
@@ -745,7 +745,7 @@ describe("providerInstanceStore", () => {
     expect(store.list("claude").find((instance) => instance.id === "claude")?.account?.email).toBe("other@example.com");
     expect(store.getProviderSettings("claude").ownLoginRemoved).toBeUndefined();
 
-    // The removed one coming back stays out; "Use it again" brings it back.
+    // The removed one coming back stays out; "Use again" brings it back.
     baseLogin = { email: "coworker@example.com" };
     await store.refreshAccounts("claude");
     expect(store.list("claude").some((instance) => instance.id === "claude")).toBe(false);

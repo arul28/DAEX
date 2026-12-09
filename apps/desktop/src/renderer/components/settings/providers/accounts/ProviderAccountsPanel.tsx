@@ -36,6 +36,7 @@ import {
   countProviderLogins,
   isBaseProviderInstance,
   providerAccountName,
+  providerInstanceHasAccount,
   type ProviderInstance,
   type ProviderInstanceProvider,
 } from "../../../../../shared/types/providerInstances";
@@ -268,7 +269,9 @@ export function ProviderAccountsPanel({
         });
         return;
       }
-      const signedIn = instance.signedIn || instance.loginBroken === true;
+      // "Remove login" has its own flow (`removeLoginOf`); nothing else removes an account.
+      if (action !== "remove") return;
+      const signedIn = providerInstanceHasAccount(instance);
       void confirmDialog({
         title: "Remove account",
         message: signedIn
@@ -682,11 +685,7 @@ export function ProviderAccountsPanel({
             <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "2px 4px", fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim, whiteSpace: "nowrap" }}>
               <EyeSlash size={12} aria-hidden />
               <span>A removed login is hidden</span>
-              <button
-                type="button"
-                onClick={restoreOwnLogin}
-                style={{ padding: 0, border: "none", background: "transparent", font: "inherit", color: COLORS.textMuted, textDecoration: "underline", textUnderlineOffset: 2, cursor: "pointer" }}
-              >
+              <button type="button" className="kit-btn kit-btn-ghost" data-size="xs" onClick={restoreOwnLogin}>
                 Use again
               </button>
             </div>

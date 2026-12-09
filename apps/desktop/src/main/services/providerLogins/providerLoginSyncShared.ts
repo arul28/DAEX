@@ -443,7 +443,9 @@ export type ProviderLoginSyncDeps = {
   ownLogins?: {
     /** This computer's own login of the provider is one the person removed from DAEX here. */
     isRemoved(provider: ProviderLoginProvider, account: ParsedLogin["account"]): boolean;
-    /** Codes "Use it again" lifted here, for capture to take out of the account's list. */
+    /** Codes of the logins removed here, for capture to put on the account's list. */
+    removedCodes(provider: ProviderLoginProvider): readonly string[];
+    /** Codes "Use again" lifted here, for capture to take out of the account's list. */
     restoredCodes(provider: ProviderLoginProvider): readonly string[];
     forgetRestored(provider: ProviderLoginProvider, codes: readonly string[]): void;
   };

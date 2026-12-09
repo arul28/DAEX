@@ -64,7 +64,7 @@ import {
   getMachineProviderInstanceStore,
   providerInstanceEnvPatch,
 } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
-import { PROVIDER_INSTANCE_PROVIDERS, type ProviderInstanceProvider } from "../../../shared/types/providerInstances";
+import type { ProviderInstanceProvider } from "../../../shared/types/providerInstances";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { CURSOR_CLOUD_ARTIFACT_MAX_BYTES } from "../../../shared/cursorCloudArtifactLimits";
 import { providerLoginGeneration } from "./providerLoginChanged";
@@ -2557,24 +2557,16 @@ export function createAiIntegrationService(args: {
           // Agent SDK runtime here can trigger Claude's OAuth/API-key bootstrap
           // in the browser, even though the user only asked to refresh status.
           // Real Claude chat sessions report runtime health when they start.
-          const { signedInAccountProviders, brokenDefaultProviders, removedDefaultProviders } = timeSyncPhase("read_signed_in_accounts", () => {
+          const accountSignals = timeSyncPhase("read_signed_in_accounts", () => {
             try {
-              const store = getMachineProviderInstanceStore();
-              const all = store.list();
-              return {
-                signedInAccountProviders: new Set(all.filter((entry) => entry.signedIn).map((entry) => entry.provider as string)),
-                brokenDefaultProviders: new Set(all.filter((entry) => entry.id === entry.provider && entry.loginBroken === true).map((entry) => entry.provider as string)),
-                // "Remove login": the machine's own login is someone else's.
-                removedDefaultProviders: new Set(PROVIDER_INSTANCE_PROVIDERS.filter((provider) => store.getProviderSettings(provider).ownLoginRemoved === true) as string[]),
-              };
-            } catch {
-              return { signedInAccountProviders: null, brokenDefaultProviders: null, removedDefaultProviders: null };
+              return getMachineProviderInstanceStore().connectionSignals();
+            } catch (error) {
+              logger.warn("ai.provider_account_signals_failed", { error: error instanceof Error ? error.message : String(error) });
+              return null;
             }
           });
           const providerConnections = await timePhase("build_provider_connections", () => buildProviderConnections(cliStatuses, {
-            signedInAccountProviders,
-            brokenDefaultProviders,
-            removedDefaultProviders,
+            ...(accountSignals ?? {}),
             projectRoot,
             piInstallation,
             piInventory: piProfileInventory,

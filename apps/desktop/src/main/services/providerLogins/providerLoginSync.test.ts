@@ -9,6 +9,7 @@ import { createAccountVaultStore, type AccountVaultRelay } from "../../../../../
 import { whereAllowsMachine, type WhereScope } from "../../../shared/whereScope";
 import { holdProviderLoginGate, onProviderLoginPass, providerLoginGate, registerProviderLoginGate, registerProviderLoginRuntime } from "./providerLoginHooks";
 import { originId } from "./providerLoginPayload";
+import { ownLoginCode } from "./removedOwnLogins";
 import { createProviderLoginSync } from "./providerLoginSync";
 
 /**
@@ -521,6 +522,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
       ...(opts.removedHere ? {
         ownLogins: {
           isRemoved: (provider: string, login: { email?: string | null } | null) => provider === "codex" && opts.removedHere!.has(login?.email ?? ""),
+          removedCodes: (provider: string) => (provider === "codex" ? [...opts.removedHere!].map((email) => ownLoginCode("codex", email)) : []),
           restoredCodes: () => [],
           forgetRestored: () => {},
         },

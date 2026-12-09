@@ -299,9 +299,24 @@ export function createApplyPass(s: SyncShared) {
     return s.appliedCache;
   }
 
-  /** What the sync down wrote at a place is a login the person removed from DAEX (`removedOwnLogins.ts`). */
+  /** The account's list of logins the person removed from DAEX (`removedOwnLogins.ts`). */
+  function removedOwnCodes(provider: ProviderLoginProvider): ReadonlySet<string> {
+    return removedOwnLoginCodes(deps.settings()?.get(ACCOUNT_SCOPE_ALL, REMOVED_OWN_LOGINS_SETTING), provider);
+  }
+
+  /** A saved sign-in of a removed login: never written down, whether or not its origin took it out yet. */
+  function removedOwnRow(vault: ProviderLoginVault, row: VaultRow): boolean {
+    const provider = parseProviderLoginKey(row.key)?.provider;
+    if (!provider) return false;
+    const codes = removedOwnCodes(provider);
+    if (!codes.size) return false;
+    const code = ownLoginCodeOf(provider, metaFor(vault, row)?.account);
+    return code != null && codes.has(code);
+  }
+
+  /** What the sync down wrote at a place is a login the person removed from DAEX. */
   function removedOwnCopy(provider: ProviderLoginProvider, have: AppliedEntry): boolean {
-    const codes = removedOwnLoginCodes(deps.settings()?.get(ACCOUNT_SCOPE_ALL, REMOVED_OWN_LOGINS_SETTING), provider);
+    const codes = removedOwnCodes(provider);
     if (!codes.size) return false;
     return readBackLogins(provider, have.pi?.slot ?? null, ctx).some((login) => {
       const code = ownLoginCodeOf(provider, login.account);
@@ -358,7 +373,7 @@ export function createApplyPass(s: SyncShared) {
     const rows = vault.list(ACCOUNT_SCOPE_ALL);
     const turnedOff = capture.offHere ?? {};
     const picks = cloudPlacePicks(rows, policy.down ? settingHere(vault, rows, setting, origin12, state, capture) : setting, {
-      usable: (row) => row.readable && !row.withheld,
+      usable: (row) => row.readable && !row.withheld && !removedOwnRow(vault, row),
       meta: (row) => metaFor(vault, row),
       savedKeyToken: (id) => savedKeyToken(id, vault),
     });

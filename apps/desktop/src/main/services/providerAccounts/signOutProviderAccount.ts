@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { BRAND } from "../../../shared/brand";
 import { resolveClaudeCodeExecutable } from "../ai/claudeCodeExecutable";
 import { resolveCodexExecutable } from "../ai/codexExecutable";
 import { requirePinnedProviderExecutable } from "../ai/pinnedProviderTools";
@@ -83,6 +84,8 @@ function forgetCachedLogin(instance: ProviderInstance | null): void {
 export async function signOutProviderAccount(idOrEmail: string, usage: UsageRefresher): Promise<ProviderInstance | null> {
   const store = getMachineProviderInstanceStore();
   const instance = store.get(idOrEmail);
+  // Someone else's login, removed from DAEX here: signing it out would end their session.
+  if (instance?.ownLoginRemoved) throw new Error(`That login was removed from ${BRAND.NAME} here. Use again in Settings › Providers first.`);
   // An account may be named by its email; everything below keys on its id.
   const id = instance?.id ?? idOrEmail;
   await runLogout(id, instance?.provider);

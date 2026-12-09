@@ -164,7 +164,9 @@ export function AccountCard({
   const localPass = pass?.local ?? null;
   // The computer's own login, signed in to someone's email: it can be taken out of DAEX here without signing it out.
   const removesLogin = isBaseProviderInstance(instance) && !pass && Boolean(instance.account?.email?.trim())
-    && (instance.signedIn || instance.loginBroken === true);
+    && providerInstanceHasAccount(instance);
+  const signsOut = !instance.isDefault && !pass && providerInstanceHasAccount(instance);
+  const removes = !instance.isDefault && !pass && !isBaseProviderInstance(instance);
   const menuRuleStyle: React.CSSProperties = { height: 1, margin: "4px 0", background: COLORS.borderMuted };
   const topMenuAction = localPass
     ? menuButton("signInHere", `Sign in ${localPass.place}`, localPass.onSignInHere)
@@ -176,17 +178,12 @@ export function AccountCard({
       <div style={menuRuleStyle} />
       {menuButton("stopPassHere", `Stop using pass ${localPass.place}`, localPass.onStopHere, true)}
     </>
-  ) : !instance.isDefault && !pass ? (
+  ) : signsOut || removes || removesLogin ? (
     <>
       <div style={menuRuleStyle} />
-      {instance.signedIn || instance.loginBroken ? item("signOut", "Sign out", true) : null}
-      {isBaseProviderInstance(instance) ? null : item("remove", "Remove", true)}
+      {signsOut ? item("signOut", "Sign out", true) : null}
+      {removes ? item("remove", "Remove", true) : null}
       {removesLogin ? item("removeLogin", "Remove login…", true) : null}
-    </>
-  ) : removesLogin ? (
-    <>
-      <div style={menuRuleStyle} />
-      {item("removeLogin", "Remove login…", true)}
     </>
   ) : null;
 

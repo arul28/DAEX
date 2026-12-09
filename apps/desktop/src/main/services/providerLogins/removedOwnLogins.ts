@@ -18,7 +18,10 @@ import { isRecord } from "../shared/utils";
 
 export const REMOVED_OWN_LOGINS_SETTING = "providerLogins.removedOwn";
 
-/** Bounded: a person removes a handful of other people's logins at most. */
+/**
+ * Bounded: a person removes a handful of other people's logins at most. Each
+ * computer keeps its own shorter list (`providerInstanceStore.ts`).
+ */
 const MAX_CODES_PER_PROVIDER = 50;
 
 /** What a login is told apart by: its email, else its account id. Null when it names nobody. */
@@ -31,45 +34,33 @@ export function ownLoginCode(provider: string, identity: string): string {
   return createHash("sha256").update(`daex-removed-own-login\u0000${provider}\u0000${identity.trim().toLowerCase()}`).digest("hex").slice(0, 32);
 }
 
-type RemovedHereCheck = (provider: "claude" | "codex", account: { email?: string | null; id?: string | null }) => boolean;
-let removedHereCheck: RemovedHereCheck | null = null;
-
-/** The account registry answers `isOwnLoginRemovedHere` (set when `providerInstanceStore.ts` loads). */
-export function setOwnLoginRemovedCheck(check: RemovedHereCheck): void {
-  removedHereCheck = check;
-}
-
-/**
- * True when this computer's own login of the provider is one the person
- * removed from DAEX here, for readers outside the registry (the provider's
- * status line). No registry, or one that can't be read: false.
- */
-export function isOwnLoginRemovedHere(provider: "claude" | "codex", account: { email?: string | null; id?: string | null }): boolean {
-  try {
-    return removedHereCheck?.(provider, account) ?? false;
-  } catch {
-    return false;
-  }
-}
-
 export function ownLoginCodeOf(provider: string, account: { email?: string | null; id?: string | null } | null | undefined): string | null {
   const identity = ownLoginIdentity(account);
   return identity ? ownLoginCode(provider, identity) : null;
 }
 
-const CODE_PATTERN = /^[0-9a-f]{32}$/;
+/** What a code looks like: 32 lowercase hex characters. */
+export const OWN_LOGIN_CODE_PATTERN = /^[0-9a-f]{32}$/;
 
 /** The account setting's codes for one provider. */
 export function removedOwnLoginCodes(raw: unknown, provider: string): ReadonlySet<string> {
   const list = isRecord(raw) && isRecord(raw.codes) && Array.isArray(raw.codes[provider]) ? raw.codes[provider] as unknown[] : [];
-  return new Set(list.filter((code): code is string => typeof code === "string" && CODE_PATTERN.test(code)));
+  return new Set(list.filter((code): code is string => typeof code === "string" && OWN_LOGIN_CODE_PATTERN.test(code)));
 }
 
-/** The account setting with `code` added for `provider`; null when it is there already. */
-export function withRemovedOwnLoginCode(raw: unknown, provider: string, code: string): Record<string, unknown> | null {
-  if (!CODE_PATTERN.test(code) || removedOwnLoginCodes(raw, provider).has(code)) return null;
+/**
+ * The account setting with `add` on and `drop` off `provider`'s list; null
+ * when that changes nothing.
+ */
+export function withOwnLoginCodes(raw: unknown, provider: string, add: Iterable<string>, drop: Iterable<string>): Record<string, unknown> | null {
+  const listed = removedOwnLoginCodes(raw, provider);
+  const dropped = new Set(drop);
+  const next = [...listed].filter((code) => !dropped.has(code));
+  for (const code of add) {
+    if (OWN_LOGIN_CODE_PATTERN.test(code) && !dropped.has(code) && !next.includes(code)) next.push(code);
+  }
+  if (next.length === listed.size && next.every((code) => listed.has(code))) return null;
   const codes = isRecord(raw) && isRecord(raw.codes) ? { ...raw.codes } : {};
-  const kept = [...removedOwnLoginCodes(raw, provider)];
-  codes[provider] = [...kept, code].slice(-MAX_CODES_PER_PROVIDER);
+  codes[provider] = next.slice(-MAX_CODES_PER_PROVIDER);
   return { v: 1, codes };
 }

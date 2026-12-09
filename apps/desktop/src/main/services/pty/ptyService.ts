@@ -9120,11 +9120,22 @@ export function createPtyService({
       if (removedAccountSettles.get(session.id) === settling) removedAccountSettles.delete(session.id);
     }
   };
+  const ownLoginRemovedHere = (provider: "claude" | "codex"): boolean => {
+    try {
+      return getMachineProviderInstanceStore().ownLoginRemovedHere(provider);
+    } catch (error) {
+      logger.warn("pty.own_login_removed_read_failed", { provider, error: error instanceof Error ? error.message : String(error) });
+      return false;
+    }
+  };
   const settleRemovedAccountOnce = async (session: TerminalSessionSummary): Promise<TerminalSessionSummary> => {
     const metadata = session.resumeMetadata;
     const provider = metadata?.provider;
     if (!metadata || (provider !== "claude" && provider !== "codex")) return session;
-    const requested = trackedCliResumeInstanceId(metadata);
+    // An older session that names no account ran on the machine's own login;
+    // when the person removed that login here, it moves like a removed account.
+    const requested = trackedCliResumeInstanceId(metadata)
+      ?? (ownLoginRemovedHere(provider) ? provider : null);
     if (!requested) return session;
     // A saved key, custom provider or route runs in its own home, not the account's.
     if (
