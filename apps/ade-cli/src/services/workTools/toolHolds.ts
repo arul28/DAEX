@@ -268,10 +268,11 @@ export function createToolHolds(deps: {
     },
 
     /** The person is done. Null when nothing was held (a second press, another device got there first). */
-    handBack(input: { chatSessionId?: unknown; kind?: unknown; note?: unknown }): ToolHoldEnded | null {
+    handBack(input: { chatSessionId?: unknown; kind?: unknown; note?: unknown; released?: unknown }): ToolHoldEnded | null {
       const chatSessionId = requireChat(input.chatSessionId, "Hand back");
       const kind = requireKind(input.kind, "Hand back");
-      return end(keyOf(chatSessionId, kind), "hand-back", cleanNote(input.note));
+      // `released`: the window that took it closed the tool or left the chat, nobody pressed Done.
+      return end(keyOf(chatSessionId, kind), input.released === true ? "released" : "hand-back", cleanNote(input.note));
     },
 
     /** The tool or the chat went away, or the agent withdrew its own hand-off. */
@@ -613,7 +614,9 @@ function createRoutedToolHoldEffects(args: {
     const said = ended.note ? ` They said: “${ended.note}”.` : "";
     const text = ended.endedBy === "timeout"
       ? `Nobody handed the ${noun} back in time; it is yours again. Look at it before you act.`
-      : `The person handed the ${noun} back.${said} Look at it before you act: it may have changed.`;
+      : ended.endedBy === "released"
+        ? `The person closed the ${noun}; it is yours again. Look at it before you act: it may have changed.`
+        : `The person handed the ${noun} back.${said} Look at it before you act: it may have changed.`;
     void tellRunningTurn(svc, sessionId, text).then((joined) => {
       if (joined) return;
       // Idle, or a provider that only takes notes between turns: the note
@@ -686,4 +689,13 @@ export function joinMachineToolHolds(
       }
     },
   };
+}
+
+/**
+ * The hold an agent's call to another machine (`--machine`) runs into. The
+ * call leaves through this brain, whose one table holds every chat's holds:
+ * a tool the person holds is refused there as it is here.
+ */
+export function machineToolHoldBlocking(input: { domain: string; action: string; chatSessionId: string; laneId: string | null }): ToolHold | null {
+  return machineHolds.holds?.blocking(input) ?? null;
 }

@@ -228,7 +228,7 @@ export function ChatToolHoldStrip({
   children: ReactNode;
 }) {
   const kind = holdKindForWorkTool(tool);
-  const holds = useChatToolHolds(chatSessionId);
+  const holds = useChatToolHolds(chatSessionId, laneId);
   const hold = kind ? holds.get(kind) ?? null : null;
   const color = workToolDefinition(tool)?.color ?? "#8b8bf5";
   if (!kind || !chatSessionId) return <>{children}</>;
@@ -245,14 +245,15 @@ export function ChatToolHoldStrip({
         agentActivity={agentActivity ?? `It can use the ${noun}. Take over to use it yourself.`}
         agentIdle={!agentActivity}
         onTakeOver={() => {
-          void takeOverChatTool({ chatSessionId, kind, laneId, pin })
+          void takeOverChatTool({ chatSessionId: hold?.chatSessionId ?? chatSessionId, kind, laneId, pin })
             .then((taken) => {
               if (!taken) showToast({ tone: "warning", title: "Couldn't take over", message: "The computer that runs this chat isn't connected.", report: false });
             })
             .catch(fail("Couldn't take over"));
         }}
         onHandBack={(note) => {
-          void handBackChatTool({ chatSessionId, kind, note, pin }).catch(fail("Couldn't hand it back"));
+          // A lane-mate's hold on the lane's screen or device is that chat's to end.
+          void handBackChatTool({ chatSessionId: hold?.chatSessionId ?? chatSessionId, kind, note, pin }).catch(fail("Couldn't hand it back"));
         }}
         testIdPrefix={testIdPrefix}
       />

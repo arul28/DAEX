@@ -28,6 +28,7 @@ import { botWhereIdOf, useBotWhereOptions } from "./botWhereOptions";
 import { useBotHomeProjectPin, useBotScreenPin } from "./useBotHomeProjectPin";
 import { useAdeCloudAccountRead } from "../../lib/adeCloudAccountRead";
 import { isWebClientMode } from "../../lib/webClientMode";
+import { isWindowsPlatform } from "../../lib/platform";
 import { BotScreenWebView } from "./BotScreenWebView";
 import { BotReadFailed } from "./BotReadFailed";
 import { BotAvatar } from "./avatar/BotAvatar";
@@ -178,7 +179,18 @@ export function BotComputerPanel({ bot, home, turnsFinished }: { bot: BotSummary
     }
     if (error) return <BotReadFailed what="what it has open" message={error} onRetry={() => setAttempt((value) => value + 1)} testId="bot-computer-read-failed" />;
     if (uses.length === 0 && !screen) {
-      return <CtoEmptyLine icon={<Monitor size={14} />}>{target && !view ? "Loading…" : "Nothing open"}</CtoEmptyLine>;
+      const empty = <CtoEmptyLine icon={<Monitor size={14} />}>{target && !view ? "Loading…" : "Nothing open"}</CtoEmptyLine>;
+      // A tool the person holds with nothing of it open here still hands back from here.
+      const heldKind = holds.keys().next().value ?? null;
+      if (!heldKind) return empty;
+      const heldTool: WorkSidebarTab = heldKind === "screen"
+        ? (isWindowsPlatform() ? "windows-desktop" : "mac-desktop")
+        : heldKind;
+      return (
+        <ChatToolHoldStrip chatSessionId={chatSessionId} tool={heldTool} pin={homePin} laneId={view?.laneId ?? null} testIdPrefix="bot-held">
+          {empty}
+        </ChatToolHoldStrip>
+      );
     }
     return (
       <>

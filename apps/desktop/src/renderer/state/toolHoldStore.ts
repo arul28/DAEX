@@ -1,4 +1,4 @@
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import type { OpenProjectBinding } from "../../shared/types";
 import type { AdeCardToolHold } from "../../shared/adeCard";
 import type { ToolHold, ToolHoldChangedEvent, ToolHoldKind } from "../../shared/types/toolHolds";
@@ -103,14 +103,30 @@ function subscribe(listener: () => void): () => void {
 }
 
 const EMPTY: ReadonlyMap<ToolHoldKind, ToolHold> = new Map();
+const EMPTY_SNAPSHOT: Snapshot = new Map();
 
-/** The holds on one chat's tools, by tool. */
-export function useChatToolHolds(chatSessionId: string | null): ReadonlyMap<ToolHoldKind, ToolHold> {
-  return useSyncExternalStore(
-    subscribe,
-    () => (chatSessionId ? holdsByChat.get(chatSessionId) ?? EMPTY : EMPTY),
-    () => EMPTY,
-  );
+/**
+ * The holds on one chat's tools, by tool. With its lane, a lane-mate's hold on
+ * a screen or device of the lane counts too: the brain stops this chat's agent
+ * on it as well (`holdsBlocking`). The browser is each chat's own.
+ */
+export function useChatToolHolds(chatSessionId: string | null, laneId: string | null = null): ReadonlyMap<ToolHoldKind, ToolHold> {
+  const snapshot = useSyncExternalStore(subscribe, () => holdsByChat, () => EMPTY_SNAPSHOT);
+  return useMemo(() => {
+    if (!chatSessionId) return EMPTY;
+    const own = snapshot.get(chatSessionId) ?? EMPTY;
+    if (!laneId) return own;
+    let merged: Map<ToolHoldKind, ToolHold> | null = null;
+    for (const [chatId, holds] of snapshot) {
+      if (chatId === chatSessionId) continue;
+      for (const [kind, hold] of holds) {
+        if (kind === "browser" || hold.laneId !== laneId || own.has(kind) || merged?.has(kind)) continue;
+        merged ??= new Map(own);
+        merged.set(kind, hold);
+      }
+    }
+    return merged ?? own;
+  }, [chatSessionId, laneId, snapshot]);
 }
 
 /**
@@ -122,6 +138,8 @@ export function useToolHoldFeed(
   chatSessionId: string | null,
   pin: OpenProjectBinding | null,
   enabled = true,
+  /** The chat's lane: a lane-mate's hold on the lane's screen or devices is read too. */
+  laneId: string | null = null,
 ): void {
   const pinRef = useRef(pin);
   pinRef.current = pin;
@@ -133,9 +151,12 @@ export function useToolHoldFeed(
     const api = window.ade?.workTools;
     if (!api?.listHolds) return undefined;
     let cancelled = false;
-    void api.listHolds({ chatSessionId }, pin)
+    void api.listHolds({ chatSessionId, ...(laneId ? { laneId } : {}) }, pin)
       .then((result) => {
-        if (!cancelled) replaceChatToolHolds(chatSessionId, result?.holds ?? []);
+        if (cancelled) return;
+        const holds = result?.holds ?? [];
+        replaceChatToolHolds(chatSessionId, holds);
+        for (const hold of holds) if (hold.chatSessionId !== chatSessionId) noteToolHold(hold);
       })
       .catch(() => {});
     const stop = api.onHoldChanged?.((event) => {
@@ -145,7 +166,7 @@ export function useToolHoldFeed(
       cancelled = true;
       stop?.();
     };
-  }, [chatSessionId, enabled, pinKey]);
+  }, [chatSessionId, enabled, laneId, pinKey]);
 }
 
 /** Test seam. */

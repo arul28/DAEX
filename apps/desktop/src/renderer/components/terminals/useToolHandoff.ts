@@ -74,12 +74,13 @@ export function useToolHandoff(args: {
   const canTellRef = useRef(canTellAgent);
   canTellRef.current = canTellAgent;
 
-  useToolHoldFeed(sessionId, pin, active);
-  const holds = useChatToolHolds(sessionId);
+  useToolHoldFeed(sessionId, pin, active, laneId);
+  const holds = useChatToolHolds(sessionId, laneId);
   const holdsRef = useRef(holds);
   holdsRef.current = holds;
   /** Holds this window took: only those are handed back when their tab, the pane or the chat goes. */
-  const takenHereRef = useRef(new Map<ToolHoldKind, { sessionId: string; holdId: string | null; pin: OpenProjectBinding | null }>());
+  /** `sessionId` owns the hold; `from` is the chat this window showed (a lane-mate's hold differs). */
+  const takenHereRef = useRef(new Map<ToolHoldKind, { sessionId: string; from: string; holdId: string | null; pin: OpenProjectBinding | null }>());
 
   const noteToAgent = useCallback(async (
     chatId: string,
@@ -167,12 +168,14 @@ export function useToolHandoff(args: {
     touchTimerRef.current = null;
   }, []);
 
-  const handBackKind = useCallback((kind: ToolHoldKind, note?: string | null) => {
+  /** `released`: nobody pressed Done, the tool or chat went away from this window. */
+  const handBackKind = useCallback((kind: ToolHoldKind, note?: string | null, released = false) => {
     const taken = takenHereRef.current.get(kind);
     takenHereRef.current.delete(kind);
-    const chatId = taken?.sessionId ?? sessionId;
+    // A lane-mate's hold on the lane's screen or device is handed back as that chat's.
+    const chatId = taken?.sessionId ?? holdsRef.current.get(kind)?.chatSessionId ?? sessionId;
     if (!chatId) return;
-    void handBackChatTool({ chatSessionId: chatId, kind, note: note ?? null, pin: taken?.pin ?? pinRef.current })
+    void handBackChatTool({ chatSessionId: chatId, kind, note: note ?? null, pin: taken?.pin ?? pinRef.current, released })
       .catch((error: unknown) => {
         showToast({ tone: "error", title: "Couldn't hand it back", message: deviceSourceErrorText(error), report: false });
       });
@@ -185,14 +188,16 @@ export function useToolHandoff(args: {
     endTouchHold();
     // One hold at a time from this window: the tool held before is handed back
     // first, so the agent is never left waiting on a tool nobody watches.
+    // A lane-mate's ask for the lane's screen or device is taken as that chat's.
+    const chatId = holdsRef.current.get(kind)?.chatSessionId ?? sessionId;
     for (const [heldKind, taken] of takenHereRef.current) {
-      if (heldKind !== kind || taken.sessionId !== sessionId) handBackKind(heldKind);
+      if (heldKind !== kind || taken.sessionId !== chatId) handBackKind(heldKind, null, true);
     }
-    takenHereRef.current.set(kind, { sessionId, holdId: null, pin: pinRef.current });
-    void takeOverChatTool({ chatSessionId: sessionId, kind, laneId, pin: pinRef.current })
+    takenHereRef.current.set(kind, { sessionId: chatId, from: sessionId, holdId: null, pin: pinRef.current });
+    void takeOverChatTool({ chatSessionId: chatId, kind, laneId, pin: pinRef.current })
       .then((hold) => {
         const taken = takenHereRef.current.get(kind);
-        if (hold && taken && taken.sessionId === sessionId) taken.holdId = hold.holdId;
+        if (hold && taken && taken.sessionId === chatId) taken.holdId = hold.holdId;
         if (!hold) {
           takenHereRef.current.delete(kind);
           showToast({ tone: "warning", title: "Couldn't take over", message: "The computer that runs this chat isn't connected.", report: false });
@@ -220,7 +225,7 @@ export function useToolHandoff(args: {
     endTouchHold();
     touchTimerRef.current = window.setTimeout(() => {
       touchTimerRef.current = null;
-      if (kind) handBackKind(kind);
+      if (kind) handBackKind(kind, null, true);
     }, TOUCH_HOLD_MS);
   }, [endTouchHold, handBackKind, takeOver]);
 
@@ -242,17 +247,17 @@ export function useToolHandoff(args: {
   ), [effectiveTool, openTools]);
   useEffect(() => {
     for (const [kind, taken] of [...takenHereRef.current]) {
-      if (!active || taken.sessionId !== sessionId || !openKinds.has(kind)) handBackKind(kind);
+      if (!active || taken.from !== sessionId || !openKinds.has(kind)) handBackKind(kind, null, true);
     }
   }, [active, handBackKind, openKinds, sessionId]);
   // The brain ended it (the phone handed back, it timed out): nothing left to hand back from here.
   useEffect(() => {
     for (const [kind, taken] of [...takenHereRef.current]) {
-      if (taken.holdId && taken.sessionId === sessionId && holds.get(kind)?.holdId !== taken.holdId) takenHereRef.current.delete(kind);
+      if (taken.holdId && taken.from === sessionId && holds.get(kind)?.holdId !== taken.holdId) takenHereRef.current.delete(kind);
     }
   }, [holds, sessionId]);
   useEffect(() => () => {
-    for (const kind of [...takenHereRef.current.keys()]) handBackKind(kind);
+    for (const kind of [...takenHereRef.current.keys()]) handBackKind(kind, null, true);
   }, [handBackKind]);
 
   const heldTool = useMemo<WorkSidebarTab | null>(() => {

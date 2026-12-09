@@ -59,10 +59,17 @@ export async function handBackChatTool(args: {
   kind: ToolHoldKind;
   note?: string | null;
   pin: OpenProjectBinding | null;
+  /** Nobody pressed Done: the tool or the chat went away from this window. */
+  released?: boolean;
 }): Promise<ToolHoldEnded | null> {
   const api = window.ade?.workTools;
   if (!api?.handBack) return null;
-  const result = await api.handBack({ chatSessionId: args.chatSessionId, kind: args.kind, note: args.note ?? null }, args.pin);
+  const result = await api.handBack({
+    chatSessionId: args.chatSessionId,
+    kind: args.kind,
+    note: args.note ?? null,
+    ...(args.released ? { released: true } : {}),
+  }, args.pin);
   noteToolHoldEnded(args.chatSessionId, args.kind, result?.ended?.hold.holdId ?? null);
   return result?.ended ?? null;
 }

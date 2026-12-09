@@ -116,6 +116,8 @@ export type ToolHoldHandBackArgs = {
   chatSessionId: string;
   kind: ToolHoldKind;
   note?: string | null;
+  /** The window that took it closed the tool or left the chat: ends as `released`, not a hand-back. */
+  released?: boolean;
 };
 
 export type ToolHoldHandoffArgs = {

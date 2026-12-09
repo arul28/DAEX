@@ -136,118 +136,165 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
   };
 
   const elapsedSince = effective.phase === "held" ? effective.takenAt ?? effective.startedAt : effective.startedAt;
-  const subtitle = card.subtitle?.trim() || null;
   const endedNote = effective.note ?? null;
+  const ended = card.state === "terminal" || effective.phase === "ended";
+  const Noun = noun.charAt(0).toUpperCase() + noun.slice(1);
 
+  // Ended: a receipt in the transcript, one line — what came back, how long the person had it, their note.
+  if (ended) {
+    const timedOut = effective.endedBy === "timeout";
+    const heldFor = typeof card.durationMs === "number" ? holdElapsedText(new Date(0).toISOString(), card.durationMs) : null;
+    const what = timedOut
+      ? `${Noun} went back to the agent: nobody handed it back`
+      : effective.endedBy === "released"
+        ? `${Noun} is the agent's again`
+        : `${Noun} handed back to the agent`;
+    return (
+      <div
+        className={cn("flex min-w-0 items-center gap-2 py-0.5 font-sans text-fg/55", CHAT_CARD_WIDTH_CLASS, CHAT_CARD_BODY_TEXT)}
+        data-testid="tool-handoff-card"
+        data-hold-phase="ended"
+        title={card.subtitle ?? undefined}
+      >
+        <span className={cn("inline-flex shrink-0", timedOut ? "text-amber-300/80" : "text-emerald-300/80")} aria-hidden="true">
+          {timedOut ? <Icon size={14} weight="duotone" /> : <CheckCircle size={14} weight="fill" />}
+        </span>
+        <span className="shrink-0 text-fg/70">{what}</span>
+        {heldFor ? <span className="shrink-0 font-mono text-[11px] tabular-nums text-fg/38" title="How long the person had it">{heldFor}</span> : null}
+        {endedNote ? (
+          <span className="min-w-0 truncate italic text-fg/62" title={endedNote}>“{endedNote}”</span>
+        ) : null}
+      </div>
+    );
+  }
+
+  // Waiting: the agent's ask is the headline, Take over sits beside it.
+  if (effective.phase === "waiting") {
+    const ask = effective.reason?.trim() || card.title;
+    return (
+      <div
+        className={cn("rounded-[12px] border py-2.5 pl-3 pr-2.5", CHAT_CARD_WIDTH_CLASS, FRAME_CLASS.waiting)}
+        data-testid="tool-handoff-card"
+        data-hold-phase="waiting"
+        role="status"
+      >
+        <div className="flex min-w-0 items-center gap-3">
+          <span className={cn("grid h-9 w-9 shrink-0 place-items-center rounded-[10px] border", TONE_CLASS.waiting)} aria-hidden="true">
+            <Icon size={18} weight="duotone" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className={cn("flex min-w-0 items-center gap-1.5 font-sans text-amber-200/90", CHAT_CARD_MICRO_TEXT)}>
+              <span aria-hidden="true" className="relative inline-flex h-1.5 w-1.5 shrink-0">
+                <span className="absolute inline-flex h-full w-full rounded-full bg-current opacity-60 motion-safe:animate-ping" />
+                <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-current" />
+              </span>
+              <span className="truncate">The agent paused and needs you on the {noun}</span>
+              <span className="ml-1 shrink-0 font-mono tabular-nums text-fg/45" title="How long the agent has waited">
+                {holdElapsedText(elapsedSince, nowMs)}
+              </span>
+            </div>
+            <div className="mt-0.5 font-sans text-[length:calc(var(--chat-font-size)*14/14)] font-semibold leading-snug text-fg" title={ask}>
+              {ask}
+            </div>
+          </div>
+          {canAct ? (
+            <button
+              type="button"
+              onClick={takeOver}
+              disabled={busy != null}
+              title={`Opens the live ${noun}. The agent stays paused until you hand it back.`}
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[9px] bg-amber-300 px-3.5 font-sans text-[13px] font-semibold text-black shadow-sm transition-[filter] duration-[120ms] hover:brightness-110 disabled:opacity-60"
+              data-testid="tool-handoff-take-over"
+            >
+              <HandGrabbing size={15} weight="fill" aria-hidden="true" />
+              Take over
+            </button>
+          ) : (
+            <span className={cn("flex shrink-0 items-center gap-1.5 text-fg/45", CHAT_CARD_MICRO_TEXT)}>
+              <HandWaving size={12} weight="fill" aria-hidden="true" />
+              Open this chat to take over
+            </span>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const subtitle = card.subtitle?.trim() || null;
   return (
     <div
       className={cn("rounded-[12px] border px-3.5 py-3", CHAT_CARD_WIDTH_CLASS, FRAME_CLASS[status.tone])}
       data-testid="tool-handoff-card"
-      data-hold-phase={card.state === "terminal" ? "ended" : effective.phase}
-      role={live ? "status" : undefined}
+      data-hold-phase={effective.phase}
+      role="status"
     >
       <div className="flex min-w-0 items-start gap-3">
-        <span
-          className={cn(
-            "mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-[9px] border",
-            status.tone === "held" ? TONE_CLASS.held : status.tone === "waiting" ? TONE_CLASS.waiting : "border-fg/[0.08] bg-fg/[0.04] text-fg/55",
-          )}
-          aria-hidden="true"
-        >
-          {status.tone === "done" ? <CheckCircle size={17} weight="fill" /> : <Icon size={17} weight="duotone" />}
+        <span className={cn("mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-[9px] border", TONE_CLASS.held)} aria-hidden="true">
+          <Icon size={17} weight="duotone" />
         </span>
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <span className={cn("inline-flex items-center gap-1.5 rounded-full border px-2 py-px font-sans font-semibold", CHAT_CARD_MICRO_TEXT, TONE_CLASS[status.tone])}>
-              {live ? (
-                <span aria-hidden="true" className="relative inline-flex h-1.5 w-1.5">
-                  <span className="absolute inline-flex h-full w-full rounded-full bg-current opacity-60 motion-safe:animate-ping" />
-                  <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-current" />
-                </span>
-              ) : null}
+            <span className={cn("inline-flex items-center gap-1.5 rounded-full border px-2 py-px font-sans font-semibold", CHAT_CARD_MICRO_TEXT, TONE_CLASS.held)}>
+              <span aria-hidden="true" className="relative inline-flex h-1.5 w-1.5">
+                <span className="absolute inline-flex h-full w-full rounded-full bg-current opacity-60 motion-safe:animate-ping" />
+                <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-current" />
+              </span>
               {status.label}
             </span>
-            <span className={cn("font-sans uppercase tracking-[0.06em] text-fg/40", CHAT_CARD_MICRO_TEXT)}>{noun}</span>
-            {live ? (
-              <span className={cn("ml-auto font-mono tabular-nums text-fg/50", CHAT_CARD_MICRO_TEXT)} title={effective.phase === "held" ? "How long you've had it" : "How long the agent has waited"}>
-                {holdElapsedText(elapsedSince, nowMs)}
-              </span>
-            ) : null}
+            <span className={cn("font-sans text-fg/45", CHAT_CARD_MICRO_TEXT)}>{Noun}</span>
+            <span className={cn("ml-auto font-mono tabular-nums text-fg/50", CHAT_CARD_MICRO_TEXT)} title="How long you've had it">
+              {holdElapsedText(elapsedSince, nowMs)}
+            </span>
           </div>
           <div className="mt-1.5 font-sans text-[length:calc(var(--chat-font-size)*12.5/14)] font-semibold leading-snug text-fg/90">
             {card.title}
           </div>
           {subtitle ? <div className={cn("mt-0.5 leading-snug text-fg/55", CHAT_CARD_BODY_TEXT)}>{subtitle}</div> : null}
-          {endedNote ? (
-            <div className={cn("mt-2 rounded-[8px] border border-fg/[0.07] bg-fg/[0.03] px-2.5 py-1.5 italic text-fg/70", CHAT_CARD_BODY_TEXT)}>
-              “{endedNote}”
+          {canAct ? (
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={open}
+                className="inline-flex h-8 items-center gap-1.5 rounded-[8px] border border-fg/[0.10] bg-fg/[0.04] px-2.5 font-sans text-[12px] font-semibold text-fg/75 transition-colors hover:text-fg"
+                data-testid="tool-handoff-open"
+              >
+                <ArrowSquareOut size={13} weight="bold" aria-hidden="true" />
+                Open {noun}
+              </button>
+              {!isBrowserSignIn ? (
+                <input
+                  value={note}
+                  onChange={(event) => setNote(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                      event.preventDefault();
+                      handBack();
+                    }
+                  }}
+                  maxLength={500}
+                  placeholder="Note for the agent (optional)"
+                  aria-label="Note for the agent"
+                  className="h-8 min-w-[10rem] flex-1 rounded-[8px] border border-fg/[0.10] bg-bg/50 px-2.5 font-sans text-[12px] text-fg placeholder:text-fg/38 focus:border-[color:var(--chat-accent)] focus:outline-none"
+                  data-testid="tool-handoff-note"
+                />
+              ) : null}
+              <button
+                type="button"
+                onClick={handBack}
+                disabled={busy != null}
+                className="inline-flex h-8 items-center gap-1.5 rounded-[8px] bg-[color:var(--chat-accent)] px-3 font-sans text-[12.5px] font-semibold text-white shadow-sm transition-[filter] duration-[120ms] hover:brightness-110 disabled:opacity-60"
+                data-testid="tool-handoff-hand-back"
+              >
+                <HandPalm size={14} weight="fill" aria-hidden="true" />
+                Done — hand back
+              </button>
             </div>
-          ) : null}
-
-          {live && canAct ? (
-            effective.phase === "waiting" ? (
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={takeOver}
-                  disabled={busy != null}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-[8px] bg-amber-300 px-3 font-sans text-[12.5px] font-semibold text-black shadow-sm transition-[filter] duration-[120ms] hover:brightness-110 disabled:opacity-60"
-                  data-testid="tool-handoff-take-over"
-                >
-                  <HandGrabbing size={14} weight="fill" aria-hidden="true" />
-                  Take over
-                </button>
-                <span className={cn("text-fg/45", CHAT_CARD_MICRO_TEXT)}>
-                  Opens the live {noun}. The agent stays paused until you hand it back.
-                </span>
-              </div>
-            ) : (
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={open}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-[8px] border border-fg/[0.10] bg-fg/[0.04] px-2.5 font-sans text-[12px] font-semibold text-fg/75 transition-colors hover:text-fg"
-                  data-testid="tool-handoff-open"
-                >
-                  <ArrowSquareOut size={13} weight="bold" aria-hidden="true" />
-                  Open {noun}
-                </button>
-                {!isBrowserSignIn ? (
-                  <input
-                    value={note}
-                    onChange={(event) => setNote(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-                        event.preventDefault();
-                        handBack();
-                      }
-                    }}
-                    maxLength={500}
-                    placeholder="Note for the agent (optional)"
-                    aria-label="Note for the agent"
-                    className="h-8 min-w-[10rem] flex-1 rounded-[8px] border border-fg/[0.10] bg-bg/50 px-2.5 font-sans text-[12px] text-fg placeholder:text-fg/38 focus:border-[color:var(--chat-accent)] focus:outline-none"
-                    data-testid="tool-handoff-note"
-                  />
-                ) : null}
-                <button
-                  type="button"
-                  onClick={handBack}
-                  disabled={busy != null}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-[8px] bg-[color:var(--chat-accent)] px-3 font-sans text-[12.5px] font-semibold text-white shadow-sm transition-[filter] duration-[120ms] hover:brightness-110 disabled:opacity-60"
-                  data-testid="tool-handoff-hand-back"
-                >
-                  <HandPalm size={14} weight="fill" aria-hidden="true" />
-                  Done — hand back
-                </button>
-              </div>
-            )
-          ) : null}
-          {live && !canAct ? (
+          ) : (
             <div className={cn("mt-2 flex items-center gap-1.5 text-fg/45", CHAT_CARD_MICRO_TEXT)}>
               <HandWaving size={12} weight="fill" aria-hidden="true" />
-              Open this chat to take over.
+              Open this chat to hand it back.
             </div>
-          ) : null}
+          )}
         </div>
       </div>
     </div>

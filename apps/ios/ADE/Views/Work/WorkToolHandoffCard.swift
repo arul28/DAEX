@@ -141,109 +141,169 @@ struct WorkToolHandoffCard: View {
   }
 
   private func tint(_ phase: String) -> Color {
-    switch phase {
-    case "waiting": return amber
-    case "held": return ADEColor.accent
-    default: return ADEColor.textMuted
-    }
-  }
-
-  private func badge(_ phase: String, _ facts: WorkToolHoldFacts) -> String {
-    switch phase {
-    case "waiting": return "Waiting for you"
-    case "held": return "You have control"
-    default:
-      switch facts.endedBy {
-      case "timeout": return "Timed out"
-      case "released": return "Released"
-      default: return "Handed back"
-      }
-    }
+    phase == "waiting" ? amber : ADEColor.accent
   }
 
   @ViewBuilder
   private func content(_ facts: WorkToolHoldFacts) -> some View {
-    let phase = phase(facts)
-    let tone = tint(phase)
+    switch phase(facts) {
+    case "ended": receipt(facts)
+    case "waiting": waiting(facts)
+    default: held(facts)
+    }
+  }
+
+  /// Ended: one line in the transcript — what came back, how long the person had it, their note.
+  private func receipt(_ facts: WorkToolHoldFacts) -> some View {
+    let noun = facts.noun.prefix(1).uppercased() + facts.noun.dropFirst()
+    let timedOut = facts.endedBy == "timeout"
+    let what = timedOut
+      ? "\(noun) went back to the agent: nobody handed it back"
+      : facts.endedBy == "released" ? "\(noun) is the agent's again" : "\(noun) handed back to the agent"
+    return HStack(alignment: .firstTextBaseline, spacing: 6) {
+      Image(systemName: timedOut ? facts.symbol : "checkmark.circle.fill")
+        .font(.system(size: 12, weight: .semibold))
+        .foregroundStyle(timedOut ? amber.opacity(0.85) : ADEColor.success.opacity(0.85))
+      Text(what)
+        .font(.system(size: 12.5))
+        .foregroundStyle(ADEColor.textSecondary)
+        .layoutPriority(1)
+      if let ms = card.durationMs {
+        Text(elapsedText(seconds: ms / 1000))
+          .font(.system(size: 11, design: .monospaced).monospacedDigit())
+          .foregroundStyle(ADEColor.textMuted)
+      }
+      if let note = facts.note {
+        Text("“\(note)”")
+          .font(.system(size: 12).italic())
+          .foregroundStyle(ADEColor.textSecondary)
+          .lineLimit(1)
+          .truncationMode(.tail)
+      }
+    }
+    .accessibilityElement(children: .combine)
+  }
+
+  /// Waiting: the agent's ask is the headline, Take over sits beside it.
+  private func waiting(_ facts: WorkToolHoldFacts) -> some View {
     let working = runs.runs[facts.holdId] == .working
-    VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 6) {
+    let canPress = canAct && !facts.isBrowserSignIn && !sessionId.isEmpty
+    return VStack(alignment: .leading, spacing: 6) {
+      HStack(alignment: .center, spacing: 10) {
         Image(systemName: facts.symbol)
-          .font(.system(size: 11, weight: .semibold))
-          .foregroundStyle(tone)
-        Text(card.title)
-          .font(.system(size: 13, weight: .semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(2)
+          .font(.system(size: 15, weight: .semibold))
+          .foregroundStyle(amber)
+          .frame(width: 32, height: 32)
+          .background(amber.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        VStack(alignment: .leading, spacing: 2) {
+          HStack(spacing: 5) {
+            Circle().fill(amber).frame(width: 5, height: 5)
+            Text("Needs you on the \(facts.noun)")
+              .font(.system(size: 11, weight: .medium))
+              .foregroundStyle(amber)
+              .lineLimit(1)
+            if let since = facts.startedAt, let start = workActivityTimestamp(since) {
+              TimelineView(.periodic(from: .now, by: 1)) { context in
+                Text(elapsedText(from: start, to: context.date))
+                  .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                  .foregroundStyle(ADEColor.textMuted)
+              }
+            }
+          }
+          Text(facts.reason ?? card.title)
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
         Spacer(minLength: 0)
-        Text(badge(phase, facts))
+        if canPress {
+          Button {
+            Task { await runs.takeOver(facts, sessionId: sessionId) }
+          } label: {
+            Label(working ? "Taking…" : "Take over", systemImage: "hand.raised.fill")
+              .font(.system(size: 13, weight: .semibold))
+              .foregroundStyle(.black)
+              .padding(.horizontal, 11)
+              .padding(.vertical, 8)
+              .background(amber, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+          }
+          .buttonStyle(.plain)
+          .disabled(working)
+          .accessibilityHint("Opens the live \(facts.noun). The agent stays paused until you hand it back.")
+        }
+      }
+      failure(facts)
+    }
+    .padding(.vertical, 9)
+    .padding(.horizontal, 10)
+    .background(amber.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(amber.opacity(0.35), lineWidth: 1))
+    .accessibilityElement(children: .contain)
+  }
+
+  /// Held: the person has it; their note and Done — hand back.
+  private func held(_ facts: WorkToolHoldFacts) -> some View {
+    let tone = tint("held")
+    let working = runs.runs[facts.holdId] == .working
+    return VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 6) {
+        Text("You have control")
           .font(.system(size: 10.5, weight: .semibold))
           .foregroundStyle(tone)
           .padding(.horizontal, 7)
           .padding(.vertical, 3)
           .background(tone.opacity(0.14), in: Capsule(style: .continuous))
-      }
-      if phase != "ended", let since = facts.takenAt ?? facts.startedAt, let start = workActivityTimestamp(since) {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-          Text("\(phase == "held" ? "Yours for" : "Waiting") \(elapsedText(from: start, to: context.date))")
-            .font(.system(size: 11.5).monospacedDigit())
-            .foregroundStyle(ADEColor.textMuted)
+        Text(facts.noun.prefix(1).uppercased() + facts.noun.dropFirst())
+          .font(.system(size: 11))
+          .foregroundStyle(ADEColor.textMuted)
+        Spacer(minLength: 0)
+        if let since = facts.takenAt ?? facts.startedAt, let start = workActivityTimestamp(since) {
+          TimelineView(.periodic(from: .now, by: 1)) { context in
+            Text(elapsedText(from: start, to: context.date))
+              .font(.system(size: 11, design: .monospaced).monospacedDigit())
+              .foregroundStyle(ADEColor.textMuted)
+          }
         }
       }
-      if let reason = facts.reason, phase == "waiting" {
-        Text(reason)
-          .font(.system(size: 12.5))
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      if phase == "held" {
-        Text(facts.isBrowserSignIn
-          ? "Sign in on the computer's \(Brand.name) browser, then hand it back there."
-          : "The agent can't touch the \(facts.noun) until you hand it back. Use it on the computer, then hand back here.")
-          .font(.system(size: 12))
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      if phase == "ended", let note = facts.note {
-        Text("“\(note)”")
-          .font(.system(size: 12).italic())
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      if case .failed(let text)? = runs.runs[facts.holdId] {
-        Text(text)
-          .font(.system(size: 12))
-          .foregroundStyle(ADEColor.warning)
-          .fixedSize(horizontal: false, vertical: true)
-      }
+      Text(card.title)
+        .font(.system(size: 13.5, weight: .semibold))
+        .foregroundStyle(ADEColor.textPrimary)
+        .fixedSize(horizontal: false, vertical: true)
+      Text(facts.isBrowserSignIn
+        ? "Sign in on the computer's \(Brand.name) browser, then hand it back there."
+        : "The agent can't touch the \(facts.noun) until you hand it back. Use it on the computer, then hand back here.")
+        .font(.system(size: 12))
+        .foregroundStyle(ADEColor.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+      failure(facts)
       if canAct && !facts.isBrowserSignIn && !sessionId.isEmpty {
-        if phase == "waiting" {
-          pill(working ? "Taking over…" : "Take over", systemImage: "hand.raised.fill", tone: amber) {
-            Task { await runs.takeOver(facts, sessionId: sessionId) }
+        VStack(alignment: .leading, spacing: 6) {
+          TextField("Note for the agent (optional)", text: $note)
+            .font(.system(size: 12.5))
+            .textFieldStyle(.roundedBorder)
+            .submitLabel(.done)
+            .onSubmit { Task { await runs.handBack(facts, sessionId: sessionId, note: note) } }
+          pill(working ? "Handing back…" : "Done — hand back", systemImage: "hand.palm.facing.fill", tone: tone) {
+            Task { await runs.handBack(facts, sessionId: sessionId, note: note) }
           }
           .disabled(working)
-        } else if phase == "held" {
-          VStack(alignment: .leading, spacing: 6) {
-            TextField("Note for the agent (optional)", text: $note)
-              .font(.system(size: 12.5))
-              .textFieldStyle(.roundedBorder)
-              .submitLabel(.done)
-              .onSubmit { Task { await runs.handBack(facts, sessionId: sessionId, note: note) } }
-            pill(working ? "Handing back…" : "Done — hand back", systemImage: "hand.palm.facing.fill", tone: ADEColor.accent) {
-              Task { await runs.handBack(facts, sessionId: sessionId, note: note) }
-            }
-            .disabled(working)
-          }
         }
       }
     }
     .padding(10)
-    .background(tone.opacity(phase == "ended" ? 0.04 : 0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-    .overlay(
-      RoundedRectangle(cornerRadius: 10, style: .continuous)
-        .stroke(tone.opacity(phase == "held" ? 0.55 : 0.22), lineWidth: phase == "held" ? 1.5 : 1)
-    )
+    .background(tone.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(tone.opacity(0.55), lineWidth: 1.5))
     .accessibilityElement(children: .contain)
+  }
+
+  @ViewBuilder
+  private func failure(_ facts: WorkToolHoldFacts) -> some View {
+    if case .failed(let text)? = runs.runs[facts.holdId] {
+      Text(text)
+        .font(.system(size: 12))
+        .foregroundStyle(ADEColor.warning)
+        .fixedSize(horizontal: false, vertical: true)
+    }
   }
 
   private func pill(_ title: String, systemImage: String, tone: Color, action: @escaping () -> Void) -> some View {
@@ -260,7 +320,11 @@ struct WorkToolHandoffCard: View {
   }
 
   private func elapsedText(from start: Date, to now: Date) -> String {
-    let total = max(0, Int(now.timeIntervalSince(start)))
+    elapsedText(seconds: Int(now.timeIntervalSince(start)))
+  }
+
+  private func elapsedText(seconds: Int) -> String {
+    let total = max(0, seconds)
     let hours = total / 3600
     let minutes = (total % 3600) / 60
     let seconds = total % 60
