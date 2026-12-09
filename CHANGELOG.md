@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.142] - 2026-12-09
+
+Workstream Groups and a redesigned board, an arrangeable project page, take over and hand back for screens and devices, steadier DAEX Cloud chats and cloud iPhones, and a new look for What's New.
+
+### Desktop and web
+
+- Workstream Groups, redesigned Kanban and CLI; arrangeable project page on the new chat screen; take over and hand back for screens, devices and the browser; What's New 1.2.142 pages and restyle (#3143, #3142, #3150, #3151).
+- Providers and MCP: Remove login hides another person's login; secret-free MCP stdio bridge, vault scoping and one MCP screen (#3137, #3133).
+- DAEX Cloud: saved copies, wake, builds and idle billing; update on wake; webhook wake storm; migrated Linux brains awake; socket takeover, right-click and @-mentions; free unlock checkout (#3146, #3131, #3141, #3125, #3121, #3127, #3126).
+- Usage and chats: no unattended quota burn, top session usage, no weekly quota brake, compact turn health card, Copilot compaction fix, project tab close notice, Scout Settings rebuild (#3128, #3138, #3115, #3129, #3130, #3140, #3136).
+- Updates and CLI: `daex update` for this or another computer, updater status, after-update steps once, awake-time quit deadline (#3120, #3124, #3135, #3139).
+- Windows browser saves across drives, SSH setup errors and junction lookups; clouds no longer cut flat in wide windows (#3132, #3144, #3154).
+
+### iOS
+
+- Offline computer failover, pending sync recovery, smoother Duo, Settings parity, cloud iPhone fixes, and Scout, MCP and turn health card parity (#3145, #3146, #3136, #3133, #3115, #3123).
+
 ## [1.2.141] - 2026-12-08
 
 GitHub Copilot tool pre-approvals, unified agent card frame, faster brain and iOS responsiveness, stronger CTO and plan-mode security, and fixes for Windows SSH, web crashes, and onboarding.
@@ -3048,7 +3065,8 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.141...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.142...HEAD
+[1.2.142]: https://github.com/arul28/DAEX/compare/v1.2.141...v1.2.142
 [1.2.141]: https://github.com/arul28/DAEX/compare/v1.2.140...v1.2.141
 [1.2.140]: https://github.com/arul28/DAEX/compare/v1.2.139...v1.2.140
 [1.2.139]: https://github.com/arul28/DAEX/compare/v1.2.138...v1.2.139
