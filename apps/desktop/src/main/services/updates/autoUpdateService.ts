@@ -146,10 +146,10 @@ function mapIdleBlockerToDeferOutcome(
   if (blockedBy === "unsaved_editors") return "defer_unsaved_editors";
   if (blockedBy === "voice_dictation") return "defer_voice_dictation";
   if (blockedBy === "active_recordings") return "defer_recording";
-  if (blockedBy === "recent_remote_interaction" || reason === "recent_interaction") {
+  if (blockedBy === "recent_remote_interaction" || reason === "recent_remote_interaction") {
     return "defer_remote_interaction";
   }
-  if (blockedBy === "imminent_scheduled_work" || reason === "upcoming_schedule") {
+  if (blockedBy === "imminent_scheduled_work" || reason === "scheduled_work_imminent") {
     return "defer_scheduled_work";
   }
   if (blockedBy === "runtime_activity") return "defer_runtime_busy";
