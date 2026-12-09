@@ -102,36 +102,41 @@ struct CtoSettingsHome: View {
   var navigate: ((CtoSettingsRoute) -> Void)? = nil
 
   var body: some View {
-    List {
-      Section {
-        HStack(spacing: 14) {
-          CtoAvatarView(look: live.look, state: live.avatarState, size: 52, motion: .lazy)
-          VStack(alignment: .leading, spacing: 2) {
-            Text(live.name)
-              .font(.system(.headline, design: .rounded))
-              .foregroundStyle(ADEColor.textPrimary)
-              .lineLimit(1)
-            Text(modelLine)
-              .font(.footnote)
-              .foregroundStyle(ADEColor.textMuted)
-              .lineLimit(1)
-          }
+    ADESettingsPage(title: "Settings") {
+      HStack(spacing: 14) {
+        CtoAvatarView(look: live.look, state: live.avatarState, size: 52, motion: .lazy)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(live.name)
+            .font(.system(.title3, design: .rounded).weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+            .lineLimit(1)
+          Text(modelLine)
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+            .lineLimit(1)
         }
-        .padding(.vertical, 4)
+        Spacer(minLength: 0)
       }
-      Section {
-        row(.look, title: "Look", symbol: "paintpalette", value: CtoResolvedLook(live.look).shape.label)
-        row(.brain, title: "Brain", symbol: "cpu", value: shortModel)
-        row(.memory, title: "Memory", symbol: "bookmark", value: notesValue)
-        row(.routines, title: "Routines", symbol: "arrow.triangle.2.circlepath", value: routinesValue)
-        row(.instructions, title: "Instructions", symbol: "text.alignleft", value: nil)
+      .padding(14)
+      .adeKitCard(padding: nil)
+
+      VStack(alignment: .leading, spacing: 4) {
+        ADESettingsSidebarGroupLabel(text: "Identity")
+        ADESettingsRows {
+          row(.look, title: "Look", symbol: "paintpalette", tint: .pink, value: CtoResolvedLook(live.look).shape.label)
+          row(.instructions, title: "Instructions", symbol: "text.alignleft", tint: .violet, value: nil)
+        }
+      }
+
+      VStack(alignment: .leading, spacing: 4) {
+        ADESettingsSidebarGroupLabel(text: "Intelligence")
+        ADESettingsRows {
+          row(.brain, title: "Brain", symbol: "cpu", tint: .blue, value: shortModel)
+          row(.memory, title: "Memory", symbol: "bookmark", tint: .amber, value: notesValue)
+          row(.routines, title: "Routines", symbol: "arrow.triangle.2.circlepath", tint: .green, value: routinesValue)
+        }
       }
     }
-    .listStyle(.insetGrouped)
-    .scrollContentBackground(.hidden)
-    .background(ADEColor.pageBackground.ignoresSafeArea())
-    .navigationTitle("Settings")
-    .navigationBarTitleDisplayMode(.inline)
   }
 
   private var currentModelId: String {
@@ -159,34 +164,15 @@ struct CtoSettingsHome: View {
   }
 
   @ViewBuilder
-  private func row(_ route: CtoSettingsRoute, title: String, symbol: String, value: String?) -> some View {
-    let label = HStack(spacing: 12) {
-      Image(systemName: symbol)
-        .font(.system(size: 15, weight: .medium))
-        .foregroundStyle(live.look.ctoAccent)
-        .frame(width: 24)
-      Text(title)
-        .foregroundStyle(ADEColor.textPrimary)
-        .lineLimit(1)
-      Spacer(minLength: 8)
-      if let value {
-        Text(value)
-          .foregroundStyle(ADEColor.textMuted)
-          .lineLimit(1)
-      }
-    }
+  private func row(_ route: CtoSettingsRoute, title: String, symbol: String, tint: ADESettingsTint, value: String?) -> some View {
+    let content = ADESettingsSidebarRow(title: title, symbol: symbol, tint: tint, value: value, showsChevron: true)
     if let navigate {
-      Button { navigate(route) } label: {
-        HStack {
-          label
-          Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(ADEColor.textMuted)
-        }
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .accessibilityIdentifier("Cto.Settings.\(title)")
+      Button { navigate(route) } label: { content }
+        .buttonStyle(ADEKitRowButtonStyle())
+        .accessibilityIdentifier("Cto.Settings.\(title)")
     } else {
-      NavigationLink(value: route) { label }
+      NavigationLink(value: route) { content }
+        .buttonStyle(ADEKitRowButtonStyle())
         .accessibilityIdentifier("Cto.Settings.\(title)")
     }
   }

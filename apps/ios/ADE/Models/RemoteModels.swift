@@ -2640,6 +2640,8 @@ struct CtoIdentity: Codable, Hashable, Identifiable {
   /// The person's IANA time zone. Routines run on it, so they keep their hour
   /// when the CTO lives on a computer in another zone. Older hosts omit it.
   var timeZone: String? = nil
+  /// Whether the scout/CTO may reach the account's other signed-in machines.
+  var crossMachineEnabled: Bool? = nil
   var updatedAt: String?
 
   /// Flat accessor used by UI code.
@@ -2664,6 +2666,7 @@ struct CtoIdentityPatch: Codable, Hashable {
   var avatar: CtoAvatarLook?
   var personality: String?
   var timeZone: String? = nil
+  var crossMachineEnabled: Bool? = nil
 }
 
 /// Mirrors desktop `CtoSessionLogEntry`.
@@ -3215,6 +3218,20 @@ struct CtoLearnedChangeLossy: Decodable {
 struct CtoRefreshContextResult: Codable, Hashable {
   var refreshed: Bool
   var reason: String?
+}
+
+/// One section of `cto.previewSystemPrompt` / `bots.call` `previewSystemPrompt`.
+struct CtoSystemPromptPreviewSection: Decodable, Hashable, Identifiable {
+  var id: String
+  var title: String
+  var content: String
+}
+
+/// Returned by `previewSystemPrompt`: the assembled system prompt and its parts.
+struct CtoSystemPromptPreview: Decodable, Hashable {
+  var prompt: String
+  var tokenEstimate: Int?
+  var sections: [CtoSystemPromptPreviewSection]?
 }
 
 /// What `chat.runScheduledWorkNow` answered. Not fired (the chat is busy, the

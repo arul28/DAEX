@@ -14,6 +14,9 @@ type ProjectSidebarSlotContextValue = {
   /** Slots that passed `active`. A held list yields while this is non-zero. */
   activeClaimCount: number;
   claimSidebar: () => () => void;
+  /** Overlay slots (e.g. Scout Settings inside Work) that replace every non-overlay slot while active. */
+  overlayClaimCount: number;
+  claimOverlay: () => () => void;
 };
 
 const ProjectSidebarSlotContext = createContext<ProjectSidebarSlotContextValue | null>(null);
@@ -21,15 +24,22 @@ const ProjectSidebarSlotContext = createContext<ProjectSidebarSlotContextValue |
 export function ProjectSidebarSlotProvider({ children }: { children: React.ReactNode }) {
   const [slotElement, setSlotElement] = useState<HTMLElement | null>(null);
   const [activeClaimCount, setActiveClaimCount] = useState(0);
+  const [overlayClaimCount, setOverlayClaimCount] = useState(0);
   const claimSidebar = useMemo(() => {
     return () => {
       setActiveClaimCount((count) => count + 1);
       return () => setActiveClaimCount((count) => count - 1);
     };
   }, []);
+  const claimOverlay = useMemo(() => {
+    return () => {
+      setOverlayClaimCount((count) => count + 1);
+      return () => setOverlayClaimCount((count) => count - 1);
+    };
+  }, []);
   const value = useMemo(
-    () => ({ slotElement, setSlotElement, activeClaimCount, claimSidebar }),
-    [slotElement, activeClaimCount, claimSidebar],
+    () => ({ slotElement, setSlotElement, activeClaimCount, claimSidebar, overlayClaimCount, claimOverlay }),
+    [slotElement, activeClaimCount, claimSidebar, overlayClaimCount, claimOverlay],
   );
   return <ProjectSidebarSlotContext.Provider value={value}>{children}</ProjectSidebarSlotContext.Provider>;
 }
@@ -42,6 +52,11 @@ export function useProjectSidebarSlotTarget(): (element: HTMLElement | null) => 
 /** True when a project sidebar exists above this component. */
 export function useHasProjectSidebar(): boolean {
   return useContext(ProjectSidebarSlotContext) != null;
+}
+
+/** True while an overlay slot (such as Scout Settings) currently owns the project sidebar. */
+export function useProjectSidebarOverlayActive(): boolean {
+  return (useContext(ProjectSidebarSlotContext)?.overlayClaimCount ?? 0) > 0;
 }
 
 function noopSetSlot(): void {}
@@ -99,18 +114,33 @@ export function ProjectSidebarHold({
  * Outside a project sidebar (tests, the Work tools pane) nothing renders, so a
  * page must keep its own fallback column when `useHasProjectSidebar()` is false.
  */
-export function ProjectSidebarSlot({ active, children }: { active: boolean; children: React.ReactNode }) {
+export function ProjectSidebarSlot({
+  active,
+  overlay = false,
+  children,
+}: {
+  active: boolean;
+  /** When true, hides every non-overlay slot (e.g. Work sessions list) while active. */
+  overlay?: boolean;
+  children: React.ReactNode;
+}) {
   const slotContext = useContext(ProjectSidebarSlotContext);
   const slotElement = slotContext?.slotElement ?? null;
   const claimSidebar = slotContext?.claimSidebar;
+  const claimOverlay = slotContext?.claimOverlay;
   const held = useContext(ProjectSidebarHoldContext);
   const claimed = (slotContext?.activeClaimCount ?? 0) > 0;
-  const shown = active || (held && !claimed);
+  const overlayClaimed = (slotContext?.overlayClaimCount ?? 0) > 0;
+  const shown = overlay ? active : !overlayClaimed && (active || (held && !claimed));
 
   useLayoutEffect(() => {
     if (!active || !claimSidebar) return;
     return claimSidebar();
   }, [active, claimSidebar]);
+  useLayoutEffect(() => {
+    if (!active || !overlay || !claimOverlay) return;
+    return claimOverlay();
+  }, [active, overlay, claimOverlay]);
   const [container, setContainer] = useState<HTMLDivElement | null>(null);
 
   useLayoutEffect(() => {

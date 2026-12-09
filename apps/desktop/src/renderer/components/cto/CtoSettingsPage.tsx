@@ -47,7 +47,9 @@ import {
   ArrowLeft,
   ArrowsClockwise,
   Brain,
+  Check,
   Notebook,
+  Palette,
   Scroll,
 } from "@phosphor-icons/react";
 import {
@@ -79,14 +81,21 @@ import {
   ModernRows,
   ModernSection,
   SavedFlash,
+  SettingsRowIcon,
   SettingsSegmented,
   SettingsToggle,
   useSavedFlash,
+  type SettingsTone,
 } from "../settings/primitives";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
 import { ReasoningEffortPicker } from "../shared/ModelPicker/ReasoningEffortPicker";
 import { CtoAccountPicker } from "./CtoAccountPicker";
 import { ProjectSidebarSlot, useHasProjectSidebar } from "../app/projectSidebar/ProjectSidebarSlot";
+import {
+  PersonalSidebarSlot,
+  useClosePersonalSidebarMobileDrawer,
+  useHasPersonalSidebar,
+} from "../personalChats/PersonalSidebarSlot";
 import { useFastModeEnabled } from "../../lib/fastModePolicy";
 import { ipcErrorMessage } from "../../lib/format";
 import { cn } from "../ui/cn";
@@ -103,22 +112,28 @@ import {
 } from "./useCtoModelOptions";
 import { CtoContextWindowRow, CtoFusionProfileRow } from "./CtoCopilotRows";
 import { BRAND } from "../../../shared/brand";
-import type { BotLook, BotSummary } from "../../../shared/types/bots";
+import { BOT_ANIMALS, BOT_SKINS, type BotLook, type BotSkinId, type BotSummary } from "../../../shared/types/bots";
 import { botLookToLegacyAvatar } from "../../../shared/botRegistry";
 import { BotAvatar } from "../bots/avatar/BotAvatar";
-import { botAnimalLabel, BotLookEditor } from "../bots/avatar/BotLookPicker";
+import { botAnimalLabel } from "../bots/avatar/BotLookPicker";
 import { writeBotLook } from "../bots/avatar/botLookRegistry";
 import { botAnimalTrait, botLookTintVar } from "../bots/botTheme";
 import { ctoLookAccent, type CtoDrawnLook } from "./ctoLook";
 import { useCtoHomeBridge } from "./ctoHomeBridge";
+import "../settings/settingsSidebar.css";
+import "../bots/avatar/botLookPicker.css";
+import "./scoutSettings.css";
 
 export type CtoSettingsSection = "look" | "brain" | "memory" | "routines" | "instructions";
 
-/** A section a scout's settings add after the CTO's own (Project, Notifications, Delete). */
+/** A section a scout's settings add after the core sections (Computer, Project, Notifications, Delete). */
 export type CtoSettingsExtraSection = {
   id: string;
   label: string;
+  description?: string;
   icon: React.ReactNode;
+  tone?: SettingsTone;
+  group?: "workspace" | "danger";
   render: () => React.ReactNode;
   /** Drawn in the danger colour (Delete). */
   danger?: boolean;
@@ -349,6 +364,165 @@ function useQueuedBotLookSave(bot: BotSummary | null | undefined, queueIdentity:
   return { save, state };
 }
 
+function skinLabel(index: number): string {
+  return index === 0 ? "Natural" : `Skin ${index + 1}`;
+}
+
+function ScoutLookCard({
+  look,
+  onChange,
+  name,
+  onNameChange,
+  namePlaceholder,
+}: {
+  look: BotLook;
+  onChange: (next: BotLook) => void;
+  name: string;
+  onNameChange: (next: string) => void;
+  namePlaceholder: string;
+}) {
+  const skin: BotSkinId = look.skin ?? "natural";
+  const lookKey = `${look.animal}:${skin}`;
+  const firstKeyRef = useRef(lookKey);
+  const [playKey, setPlayKey] = useState<string | null>(null);
+  useEffect(() => {
+    if (lookKey !== firstKeyRef.current || playKey) setPlayKey(lookKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the look only
+  }, [lookKey]);
+
+  const animalIndex = Math.max(0, BOT_ANIMALS.indexOf(look.animal));
+  const skinIndex = Math.max(0, BOT_SKINS.findIndex((entry) => entry.id === skin));
+  const animalRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const skinRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const handleAnimalKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const moves: Record<string, number> = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -6, ArrowDown: 6 };
+    let next: number | null = null;
+    if (event.key in moves) {
+      const target = animalIndex + moves[event.key]!;
+      next = Math.abs(moves[event.key]!) === 1
+        ? (target + BOT_ANIMALS.length) % BOT_ANIMALS.length
+        : target >= 0 && target < BOT_ANIMALS.length ? target : animalIndex;
+    } else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = BOT_ANIMALS.length - 1;
+    if (next == null) return;
+    event.preventDefault();
+    if (next !== animalIndex) onChange({ ...look, animal: BOT_ANIMALS[next]! });
+    animalRefs.current[next]?.focus();
+  };
+
+  const handleSkinKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const moves: Record<string, number> = { ArrowLeft: -1, ArrowRight: 1 };
+    let next: number | null = null;
+    if (event.key in moves) next = (skinIndex + moves[event.key]! + BOT_SKINS.length) % BOT_SKINS.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = BOT_SKINS.length - 1;
+    if (next == null) return;
+    event.preventDefault();
+    if (next !== skinIndex) onChange({ ...look, skin: BOT_SKINS[next]!.id });
+    skinRefs.current[next]?.focus();
+  };
+
+  return (
+    <ModernRows>
+      <div className="ade-scout-look-hero">
+        <BotAvatar
+          look={{ ...look, skin }}
+          size={108}
+          state={playKey ? "signature" : "still"}
+          playKey={playKey ?? undefined}
+          hoverPlays
+          playbackGroup="bot-look"
+          title={`${name.trim() || namePlaceholder}, ${botAnimalLabel(look.animal)}`}
+        />
+        <input
+          id="cto-name"
+          className="ade-look-name"
+          value={name}
+          maxLength={40}
+          placeholder={namePlaceholder}
+          aria-label="Name"
+          spellCheck={false}
+          autoComplete="off"
+          onChange={(event) => onNameChange(event.target.value)}
+        />
+        <div className="ade-look-kind">
+          <span>{botAnimalLabel(look.animal)}</span>
+          <span className="ade-look-kind-sep" aria-hidden>·</span>
+          <span>{botAnimalTrait(look.animal)}</span>
+        </div>
+      </div>
+
+      <ModernRow title="Animal" hint="Choose its character">
+        <div
+          role="radiogroup"
+          aria-label="Animal"
+          className="ade-scout-look-animals"
+          onKeyDown={handleAnimalKeyDown}
+        >
+          {BOT_ANIMALS.map((animal, index) => {
+            const selected = animal === look.animal;
+            const label = botAnimalLabel(animal);
+            return (
+              <button
+                key={animal}
+                ref={(el) => { animalRefs.current[index] = el; }}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                aria-label={label}
+                title={label}
+                tabIndex={selected ? 0 : -1}
+                className="ade-scout-look-animal"
+                data-selected={selected ? "true" : undefined}
+                onClick={() => onChange({ ...look, animal })}
+              >
+                <BotAvatar look={{ ...look, animal, skin: "natural" }} size={38} hoverPlays />
+                <span className="ade-scout-look-animal-label">{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </ModernRow>
+
+      <ModernRow
+        title="Colour"
+        hint="Coat and accent tint"
+        control={(
+          <div
+            role="radiogroup"
+            aria-label="Colour"
+            className="ade-scout-look-skins"
+            onKeyDown={handleSkinKeyDown}
+          >
+            {BOT_SKINS.map((entry, index) => {
+              const selected = entry.id === skin;
+              const label = skinLabel(index);
+              return (
+                <button
+                  key={entry.id}
+                  ref={(el) => { skinRefs.current[index] = el; }}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  aria-label={label}
+                  title={label}
+                  tabIndex={selected ? 0 : -1}
+                  className="ade-scout-look-skin"
+                  data-selected={selected ? "true" : undefined}
+                  onClick={() => onChange({ ...look, skin: entry.id })}
+                >
+                  <BotAvatar look={{ ...look, skin: entry.id }} size={28} />
+                </button>
+              );
+            })}
+          </div>
+        )}
+      />
+    </ModernRows>
+  );
+}
+
 function LookPane({
   identity,
   bot,
@@ -372,7 +546,7 @@ function LookPane({
   }, [botLookKey]);
   const [look, setLook] = useState<CtoAvatarLook>(() => resolveCtoAvatarLook(identity?.avatar));
   const [name, setName] = useState(storedName);
-  const [personality, setPersonality] = useState<CtoPersonality>(identity?.personality ?? "focused");
+  const [personality, setPersonality] = useState<CtoPersonality>(bot?.personality ?? identity?.personality ?? "focused");
   const isSwatch = CTO_AVATAR_SWATCHES.some((swatch) => swatch.color === look.color);
   const [hexDraft, setHexDraft] = useState(isSwatch ? "" : look.color);
   const [preview, setPreview] = useState<{ state: CtoAvatarState; key: number }>({ state: "idle", key: 0 });
@@ -380,14 +554,15 @@ function LookPane({
   // Follow the stored identity (another device, the CTO itself) unless a
   // change made here has not landed yet.
   const avatarKey = JSON.stringify(identity?.avatar ?? null);
+  const resolvedPersonality = bot?.personality ?? identity?.personality ?? "focused";
   useEffect(() => {
     if (isPending()) return;
     const next = resolveCtoAvatarLook(identity?.avatar);
     setLook(next);
-    setPersonality(identity?.personality ?? "focused");
+    setPersonality(resolvedPersonality);
     setName((current) => (document.activeElement?.id === "cto-name" ? current : storedName));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the identity's values
-  }, [avatarKey, identity?.personality, storedName]);
+  }, [avatarKey, resolvedPersonality, storedName]);
 
   // The two once-only states hand back to idle after they play.
   useEffect(() => {
@@ -403,17 +578,19 @@ function LookPane({
   };
 
   const displayName = name.trim() || (nameOverride != null ? BRAND.BOT_NOUN : "CTO");
+  const activeSaveState = botLook && botSave.state.kind !== "idle" ? botSave.state : saveState;
 
   return (
     <ModernPage>
       <ModernSection
         group={CTO_SETTINGS_GROUP}
         anchor="cto.look"
-        title="Look"
-        actions={<SavedFlash state={botLook && botSave.state.kind !== "idle" ? botSave.state : saveState} />}
+        title="Appearance"
+        hint={botLook ? "Name, animal face and tint" : "Name, shape, colour and eyes"}
+        actions={<SavedFlash state={activeSaveState} />}
       >
         {botLook ? (
-          <BotLookEditor
+          <ScoutLookCard
             look={botLook}
             onChange={(next) => {
               setBotLook(next);
@@ -426,22 +603,20 @@ function LookPane({
               if (trimmed) queue({ name: trimmed });
             }}
             namePlaceholder={nameOverride != null ? BRAND.BOT_NOUN : "CTO"}
-            nameMaxLength={40}
-            nameInputId="cto-name"
           />
         ) : (
-        <>
+        <ModernRows>
         <div
-          className="flex flex-col items-center gap-4 rounded-[var(--radius-lg)] border border-[var(--kit-panel-edge)] px-4 pb-4 pt-8"
+          className="flex flex-col items-center gap-4 px-4 pb-5 pt-7"
           style={{
-            background: `radial-gradient(ellipse 60% 70% at 50% 62%, color-mix(in srgb, ${look.color} 13%, transparent), transparent 70%), var(--kit-panel-bg)`,
+            background: `radial-gradient(ellipse 60% 70% at 50% 62%, color-mix(in srgb, ${look.color} 13%, transparent), transparent 70%)`,
           }}
         >
           <CtoAvatar
             key={preview.key}
             look={look}
             state={preview.state}
-            size={132}
+            size={120}
             motion="live"
             title={`${displayName}, ${preview.state}`}
           />
@@ -460,7 +635,6 @@ function LookPane({
           </div>
         </div>
 
-        <ModernRows>
           <ModernRow
             title="Name"
             control={
@@ -554,7 +728,6 @@ function LookPane({
             }
           />
         </ModernRows>
-        </>
         )}
       </ModernSection>
 
@@ -564,7 +737,7 @@ function LookPane({
         title="Personality"
         hint={`How ${displayName} talks`}
       >
-        <div className="ade-modern-choices" role="radiogroup" aria-label="Personality">
+        <div className="ade-ap-grid3" role="radiogroup" aria-label="Personality">
           {CTO_PERSONALITIES.map((value) => {
             const copy = PERSONALITY_COPY[value];
             const selected = personality === value;
@@ -582,7 +755,10 @@ function LookPane({
                 }}
               >
                 <span className="ade-modern-choice-body">
-                  <span className="ade-modern-choice-title">{copy.title}</span>
+                  <span className="ade-scout-personality-head">
+                    <span className="ade-modern-choice-title">{copy.title}</span>
+                    {selected ? <Check size={14} weight="bold" className="ade-ap-check" /> : null}
+                  </span>
                   <span className="ade-modern-choice-hint">“{copy.example}”</span>
                 </span>
               </button>
@@ -981,96 +1157,199 @@ function InstructionsPane({
 
 /* ── Page ── */
 
+type SettingsNavEntry = {
+  id: string;
+  label: string;
+  description: string;
+  icon: React.ReactNode;
+  tone: SettingsTone;
+  group: "identity" | "intelligence" | "workspace" | "danger";
+  danger?: boolean;
+};
+
+const NAV_GROUPS: ReadonlyArray<{ id: SettingsNavEntry["group"]; label: string | null }> = [
+  { id: "identity", label: "Identity" },
+  { id: "intelligence", label: "Intelligence" },
+  { id: "workspace", label: "Workspace" },
+  { id: "danger", label: null },
+];
+
+function moveSettingsNavFocus(event: React.KeyboardEvent<HTMLElement>): void {
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+  const stops = [...event.currentTarget.querySelectorAll<HTMLElement>("[data-settings-nav-row]")];
+  const index = stops.indexOf(document.activeElement as HTMLElement);
+  const next = stops[index + (event.key === "ArrowDown" ? 1 : -1)];
+  if (index < 0 || !next) return;
+  event.preventDefault();
+  next.focus();
+}
+
 export function CtoSettingsPage(props: CtoSettingsPageProps) {
   const { active = true, pin, identity, sessionId, initialSection = "look", onBack, onIdentityChange, extraSections, paneOverride, onSectionChange } = props;
   const [section, setSectionState] = useState<string>(initialSection);
+  const closePersonalMobileDrawer = useClosePersonalSidebarMobileDrawer();
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const setSection = useCallback((next: string) => {
     setSectionState(next);
     onSectionChange?.(next);
-  }, [onSectionChange]);
+    closePersonalMobileDrawer?.();
+  }, [closePersonalMobileDrawer, onSectionChange]);
   const hasProjectSidebar = useHasProjectSidebar();
+  const hasPersonalSidebar = useHasPersonalSidebar();
   const legacyLook = useMemo(() => resolveCtoAvatarLook(identity?.avatar), [identity?.avatar]);
   const look: CtoDrawnLook = props.bot?.look ?? legacyLook;
   const accent = props.bot ? botLookTintVar(props.bot.look) : ctoLookAccent(look);
   const name = props.name?.trim() || identity?.name?.trim() || "CTO";
 
   useEffect(() => { setSectionState(initialSection); }, [initialSection]);
+  useEffect(() => { scrollRef.current?.scrollTo({ top: 0 }); }, [section]);
 
-  const entries: ReadonlyArray<{ id: string; label: string; icon: React.ReactNode; danger?: boolean }> = [
-    { id: "look", label: "Look", icon: <CtoAvatar look={look} state="idle" size={16} motion="static" /> },
-    { id: "brain", label: "Brain", icon: <Brain size={15} /> },
-    { id: "memory", label: "Memory", icon: <Notebook size={15} /> },
-    { id: "routines", label: "Routines", icon: <ArrowsClockwise size={15} /> },
-    { id: "instructions", label: "Instructions", icon: <Scroll size={15} /> },
-    ...(extraSections ?? []).map((extra) => ({ id: extra.id, label: extra.label, icon: extra.icon, danger: extra.danger })),
+  const entries: ReadonlyArray<SettingsNavEntry> = [
+    {
+      id: "look",
+      label: "Look",
+      description: "Name, face, colour and how it talks.",
+      icon: <Palette size={14} weight="bold" />,
+      tone: "pink",
+      group: "identity",
+    },
+    {
+      id: "instructions",
+      label: "Instructions",
+      description: "Standing guidance read on every turn.",
+      icon: <Scroll size={14} weight="bold" />,
+      tone: "violet",
+      group: "identity",
+    },
+    {
+      id: "brain",
+      label: "Brain",
+      description: "Model, reasoning, backups and context.",
+      icon: <Brain size={14} weight="bold" />,
+      tone: "blue",
+      group: "intelligence",
+    },
+    {
+      id: "memory",
+      label: "Memory",
+      description: "Rules, skills, notes, open work and archive.",
+      icon: <Notebook size={14} weight="bold" />,
+      tone: "amber",
+      group: "intelligence",
+    },
+    {
+      id: "routines",
+      label: "Routines",
+      description: "Scheduled check-ins and recurring work.",
+      icon: <ArrowsClockwise size={14} weight="bold" />,
+      tone: "green",
+      group: "intelligence",
+    },
+    ...(extraSections ?? []).map((extra): SettingsNavEntry => ({
+      id: extra.id,
+      label: extra.label,
+      description: extra.description ?? "",
+      icon: extra.icon,
+      tone: extra.tone ?? (extra.danger ? "red" : "slate"),
+      group: extra.group ?? (extra.danger ? "danger" : "workspace"),
+      danger: extra.danger,
+    })),
   ];
 
+  const activeEntry = entries.find((entry) => entry.id === section) ?? entries[0]!;
+
   const rail = (
-    <nav aria-label={`${name} settings`} className="ade-bot-settings-nav flex min-h-0 flex-1 flex-col overflow-y-auto">
-      <button
-        type="button"
-        onClick={onBack}
-        className="ade-bot-settings-back mx-2 mt-2 flex items-center gap-2 rounded-lg px-2.5 py-2 text-[12px] font-medium text-[var(--kit-text-2)] outline-none transition-colors hover:bg-[var(--kit-hover)] hover:text-fg focus-visible:ring-1 focus-visible:ring-[var(--cto-accent-line)]"
-      >
-        <ArrowLeft size={13} weight="bold" />
-        Back to chat
-      </button>
-      {props.bot ? (
-        <div className="ade-bot-settings-card" data-testid="bot-settings-identity-card">
-          <div className="ade-bot-settings-card-av">
-            <span className="ade-bot-settings-card-halo" aria-hidden />
-            <BotAvatar look={props.bot.look} size={42} hoverPlays title={`${name}, ${botAnimalLabel(props.bot.look.animal)}`} />
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-[13px] font-semibold text-fg">{name}</div>
-            <div className="truncate text-[11px] text-[var(--kit-text-3)]">
-              {botAnimalLabel(props.bot.look.animal)} · {botAnimalTrait(props.bot.look.animal)}
-            </div>
-            {props.botHomeBadge ? (
-              <span className="ade-bot-settings-home-pill" data-tone={props.botHomeBadge.tone}>
-                {props.botHomeBadge.label}
-              </span>
-            ) : null}
-          </div>
+    <div
+      className="ade-settings-nav"
+      onKeyDown={moveSettingsNavFocus}
+      style={{
+        ["--cto-accent" as string]: accent,
+        ["--scout-tint" as string]: accent,
+        ["--cto-accent-line" as string]: `color-mix(in srgb, ${accent} 40%, transparent)`,
+      }}
+    >
+      <div className="ade-settings-nav-top">
+        <button
+          type="button"
+          onClick={() => {
+            closePersonalMobileDrawer?.();
+            onBack();
+          }}
+          className="ade-settings-nav-back"
+          title="Back to chat"
+        >
+          <ArrowLeft size={14} />
+          Back to chat
+        </button>
+      </div>
+
+      <div className="ade-scout-settings-idcard" data-testid="bot-settings-identity-card">
+        <div className="ade-scout-settings-idcard-av">
+          {props.bot ? (
+            <BotAvatar look={props.bot.look} size={38} hoverPlays title={`${name}, ${botAnimalLabel(props.bot.look.animal)}`} />
+          ) : (
+            <CtoAvatar look={look} state="idle" size={38} motion="static" />
+          )}
         </div>
-      ) : (
-        <div className="kit-rule mx-3 my-2" />
-      )}
-      <div className="ade-bot-settings-items flex flex-col gap-0.5 px-2 pb-3">
-        {entries.map((entry) => {
-          const selected = entry.id === section;
+        <div className="ade-scout-settings-idcard-meta">
+          <div className="ade-scout-settings-idcard-name">{name}</div>
+          <div className="ade-scout-settings-idcard-sub">
+            {props.bot
+              ? `${botAnimalLabel(props.bot.look.animal)} · ${botAnimalTrait(props.bot.look.animal)}`
+              : "Project CTO"}
+          </div>
+          {props.botHomeBadge ? (
+            <span className="ade-scout-settings-idcard-badge" data-tone={props.botHomeBadge.tone}>
+              {props.botHomeBadge.label}
+            </span>
+          ) : null}
+        </div>
+      </div>
+
+      <nav aria-label={`${name} settings`} className="ade-settings-nav-list">
+        {NAV_GROUPS.map((group) => {
+          const groupEntries = entries.filter((entry) => entry.group === group.id);
+          if (groupEntries.length === 0) return null;
           return (
-            <button
-              key={entry.id}
-              type="button"
-              aria-current={selected ? "page" : undefined}
-              onClick={() => setSection(entry.id)}
-              className={cn(
-                "ade-bot-settings-item flex items-center gap-2.5 rounded-lg px-2.5 py-[7px] text-left text-[12.5px] outline-none transition-colors focus-visible:ring-1 focus-visible:ring-[var(--cto-accent-line)]",
-                selected ? "is-selected font-semibold text-fg" : "font-medium text-[var(--kit-text-2)] hover:bg-[var(--kit-hover)] hover:text-fg",
-              )}
-              style={entry.danger ? { color: "var(--kit-crit)" } : undefined}
+            <div
+              key={group.id}
+              className={cn("ade-settings-nav-group", group.id === "danger" && "ade-scout-settings-nav-danger-group")}
+              role="group"
+              aria-label={group.label ?? "Danger zone"}
             >
-              <span
-                className="flex h-4 w-4 shrink-0 items-center justify-center"
-                style={{ color: entry.danger ? "var(--kit-crit)" : selected ? accent : "var(--kit-text-3)" }}
-              >
-                {entry.icon}
-              </span>
-              {entry.label}
-            </button>
+              {group.label ? <h2>{group.label}</h2> : null}
+              {groupEntries.map((entry) => {
+                const selected = entry.id === activeEntry.id;
+                return (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    data-settings-nav-row=""
+                    aria-current={selected ? "page" : undefined}
+                    onClick={() => setSection(entry.id)}
+                    className={cn(
+                      "ade-settings-nav-row",
+                      entry.danger && "ade-scout-settings-nav-row--danger",
+                    )}
+                  >
+                    <SettingsRowIcon icon={entry.icon} tone={entry.tone} />
+                    <span>{entry.label}</span>
+                  </button>
+                );
+              })}
+            </div>
           );
         })}
-      </div>
-    </nav>
+      </nav>
+    </div>
   );
 
   const pane = (() => {
-    const extra = extraSections?.find((entry) => entry.id === section);
+    const extra = extraSections?.find((entry) => entry.id === activeEntry.id);
     if (extra) return <ModernPage>{extra.render()}</ModernPage>;
-    const override = paneOverride?.(section as CtoSettingsSection);
+    const override = paneOverride?.(activeEntry.id as CtoSettingsSection);
     if (override !== undefined) return <ModernPage>{override}</ModernPage>;
-    switch (section) {
+    switch (activeEntry.id) {
       case "look":
         return <LookPane identity={identity} bot={props.bot} nameOverride={props.name} onIdentityChange={onIdentityChange} />;
       case "brain":
@@ -1083,7 +1362,7 @@ export function CtoSettingsPage(props: CtoSettingsPageProps) {
             <ModernSection
               group={CTO_SETTINGS_GROUP}
               anchor="cto.routines"
-              title="Routines"
+              title="Scheduled routines"
               hint="Ask in chat to add one"
             >
               <CtoRoutineRows sessionId={sessionId} pin={pin} variant="settings" />
@@ -1099,7 +1378,7 @@ export function CtoSettingsPage(props: CtoSettingsPageProps) {
 
   return (
     <div
-      className={cn("ade-bot-settings-shell flex min-h-0 flex-1", props.bot && "ade-bot-settings-shell--scout")}
+      className="ade-scout-settings-shell"
       data-testid="cto-settings-page"
       style={{
         ["--cto-accent" as string]: accent,
@@ -1108,12 +1387,20 @@ export function CtoSettingsPage(props: CtoSettingsPageProps) {
       }}
     >
       {hasProjectSidebar ? (
-        <ProjectSidebarSlot active={active}>{rail}</ProjectSidebarSlot>
+        <ProjectSidebarSlot active={active} overlay>{rail}</ProjectSidebarSlot>
+      ) : hasPersonalSidebar ? (
+        <PersonalSidebarSlot active={active}>{rail}</PersonalSidebarSlot>
       ) : (
-        <div className="ade-bot-settings-rail flex w-[224px] shrink-0 flex-col border-r border-[var(--kit-rule)]">{rail}</div>
+        <div className="ade-scout-settings-fallback-rail">{rail}</div>
       )}
-      <div className="min-w-0 flex-1 overflow-auto">
-        <div className="ade-bot-settings-body px-8 py-7" style={{ maxWidth: 780 }}>
+      <div ref={scrollRef} className="ade-scout-settings-scroll">
+        <div className="ade-scout-settings-column">
+          <header className="ade-scout-settings-header" data-ph-unmask="">
+            <div className="ade-scout-settings-header-row">
+              <h1>{activeEntry.label}</h1>
+            </div>
+            {activeEntry.description ? <p>{activeEntry.description}</p> : null}
+          </header>
           {pane}
         </div>
       </div>

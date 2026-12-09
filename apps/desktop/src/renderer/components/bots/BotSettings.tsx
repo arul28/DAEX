@@ -3,7 +3,8 @@ import { useNavigate } from "react-router-dom";
 import { ArrowsLeftRight, Bell, Cloud, Desktop, FolderSimple, Trash } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { isSameProject } from "../../../shared/botRegistry";
-import type { AgentChatSessionSummary, CtoIdentity, CtoSnapshot } from "../../../shared/types";
+import type { AgentChatSessionSummary, CtoIdentity, CtoSnapshot, OpenProjectBinding } from "../../../shared/types";
+import type { AgentChatFallbackChainView } from "../../../shared/chatFallbackChain";
 import type { BotSummary } from "../../../shared/types/bots";
 import { setMainScout, useProjectMainScout, writeBotPart } from "../../state/botsStore";
 import { ipcErrorMessage } from "../../lib/format";
@@ -39,10 +40,73 @@ import { botLookTintVar } from "./botTheme";
  *   an own computer that is off says where they are.
  */
 
+export type BotHomeBadge = { label: string; tone: "live" | "cloud" | "warn" };
+
+export function botHomeBadgeFor(home: BotHomeView): BotHomeBadge {
+  return home.offline
+    ? { label: `${home.label} · Offline`, tone: "warn" }
+    : home.kind === "cloud"
+      ? { label: home.resting ? `${BRAND.CLOUD_NAME} · Resting` : BRAND.CLOUD_NAME, tone: "cloud" }
+      : home.kind === "none"
+        ? { label: "No computer yet", tone: "warn" }
+        : { label: home.label, tone: "live" };
+}
+
+export function useBotWorkspaceExtraSections(
+  bot: BotSummary | null,
+  home: BotHomeView,
+  onDeleted: () => void,
+  onMoveOverride?: (() => void) | null,
+): CtoSettingsExtraSection[] {
+  return useMemo<CtoSettingsExtraSection[]>(() => {
+    if (!bot) return [];
+    return [
+      {
+        id: "computer",
+        label: "Computer",
+        description: `Where ${bot.name} runs its chat, tools and routines.`,
+        icon: home.kind === "cloud" ? <Cloud size={14} weight="bold" /> : <Desktop size={14} weight="bold" />,
+        tone: "teal",
+        group: "workspace",
+        render: () => <ComputerSection bot={bot} home={home} onMoveOverride={onMoveOverride} />,
+      },
+      {
+        id: "project",
+        label: "Project",
+        description: `Default repository and main ${BRAND.BOT_NOUN} placement.`,
+        icon: <FolderSimple size={14} weight="bold" />,
+        tone: "blue",
+        group: "workspace",
+        render: () => <ProjectSection bot={bot} />,
+      },
+      {
+        id: "notifications",
+        label: "Notifications",
+        description: "Sound, push alerts and unread badges.",
+        icon: <Bell size={14} weight="bold" />,
+        tone: "red",
+        group: "workspace",
+        render: () => <NotificationsSection bot={bot} />,
+      },
+      {
+        id: "delete",
+        label: "Delete",
+        description: `Permanently remove ${bot.name}.`,
+        icon: <Trash size={14} weight="bold" />,
+        tone: "red",
+        group: "danger",
+        danger: true,
+        render: () => <DeleteSection bot={bot} onDeleted={onDeleted} />,
+      },
+    ];
+  }, [bot, home, onDeleted, onMoveOverride]);
+}
+
 export function BotSettings({
   bot,
   home,
   bridge,
+  projectPin = null,
   sessionId,
   liveSummary,
   section,
@@ -51,6 +115,8 @@ export function BotSettings({
   bot: BotSummary;
   home: BotHomeView;
   bridge: CtoHomeBridge | null;
+  /** The project runtime pin for a live project CTO scout (enables fallback chain editing). */
+  projectPin?: OpenProjectBinding | null;
   sessionId: string | null;
   liveSummary: AgentChatSessionSummary | null;
   section: string | null;
@@ -58,6 +124,7 @@ export function BotSettings({
 }) {
   const navigate = useNavigate();
   const [identity, setIdentity] = useState<CtoIdentity | null>(null);
+  const [fallbackView, setFallbackView] = useState<AgentChatFallbackChainView | null>(null);
   const [switchingModel, setSwitchingModel] = useState(false);
   // The home's sign-ins decide what it can run on, not this computer's.
   const { availableModelIds, loadingModels, providerAuthStatus, catalogScopeKey } = useBotModelOptions(bot.id, home);
@@ -81,6 +148,19 @@ export function BotSettings({
     // Keyed on the home's key.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bot.id, home.key]);
+
+  // Read fallback chain when this scout is a live project CTO reached by a project pin.
+  const fallbackPinKey = projectPin?.key ?? null;
+  useEffect(() => {
+    setFallbackView(null);
+    if (!projectPin || !sessionId || !window.ade?.agentChat?.getFallbackChain) return undefined;
+    let cancelled = false;
+    void window.ade.agentChat.getFallbackChain({ sessionId }, projectPin)
+      .then((view) => { if (!cancelled) setFallbackView(view); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on pin key
+  }, [fallbackPinKey, sessionId]);
 
   // A section that changes what lives on a resting cloud home: the person
   // wakes it ("Wake to change"; any call to its computer wakes it). Opening a
@@ -175,38 +255,16 @@ export function BotSettings({
     return <p className="ade-modern-muted">Loading…</p>;
   }, [availableModelIds, bot, bridge, catalogScopeKey, currentEffort, currentModelId, home.label, home.offline, home.resting, home.target, loadingModels, onModelChange, switchingModel, wake, wakeError, waking]);
 
-  const extraSections = useMemo<CtoSettingsExtraSection[]>(() => [
-    {
-      id: "computer",
-      label: "Computer",
-      icon: home.kind === "cloud" ? <Cloud size={15} /> : <Desktop size={15} />,
-      render: () => <ComputerSection bot={bot} home={home} />,
-    },
-    { id: "project", label: "Project", icon: <FolderSimple size={15} />, render: () => <ProjectSection bot={bot} /> },
-    { id: "notifications", label: "Notifications", icon: <Bell size={15} />, render: () => <NotificationsSection bot={bot} /> },
-    {
-      id: "delete",
-      label: "Delete",
-      icon: <Trash size={15} />,
-      danger: true,
-      render: () => <DeleteSection bot={bot} onDeleted={() => navigate("/bots")} />,
-    },
-  ], [bot, home, navigate]);
-
-  const homeBadge = home.offline
-    ? { label: `${home.label} · Offline`, tone: "warn" as const }
-    : home.kind === "cloud"
-      ? { label: home.resting ? `${BRAND.CLOUD_NAME} · Resting` : BRAND.CLOUD_NAME, tone: "cloud" as const }
-      : home.kind === "none"
-        ? { label: "No computer yet", tone: "warn" as const }
-        : { label: home.label, tone: "live" as const };
+  const onDeleted = useCallback(() => navigate("/bots"), [navigate]);
+  const extraSections = useBotWorkspaceExtraSections(bot, home, onDeleted);
+  const homeBadge = botHomeBadgeFor(home);
 
   return (
     <CtoSettingsPage
       bot={bot}
       botHomeBadge={homeBadge}
       name={bot.name}
-      pin={null}
+      pin={projectPin}
       identity={identity}
       sessionId={sessionId}
       currentModelId={currentModelId}
@@ -217,9 +275,12 @@ export function BotSettings({
       loadingModels={loadingModels}
       switchingModel={switchingModel}
       onModelChange={onModelChange}
+      fallbackChain={fallbackView?.fallbackChain ?? liveSummary?.fallbackChain ?? null}
+      fallbackChainState={fallbackView?.fallbackChainState ?? liveSummary?.fallbackChainState ?? null}
+      onFallbackChainSaved={(view) => setFallbackView(view)}
       onOpenProviderSettings={openProviderSettings}
       onIdentityChange={onIdentityChange}
-      hideFallbackChain
+      hideFallbackChain={!projectPin}
       initialSection={section ?? "look"}
       onSectionChange={(next) => navigate(botPath(bot.id, next), { replace: true })}
       extraSections={extraSections}
@@ -332,7 +393,15 @@ function RestingPane({
   );
 }
 
-function ComputerSection({ bot, home }: { bot: BotSummary; home: BotHomeView }) {
+function ComputerSection({
+  bot,
+  home,
+  onMoveOverride,
+}: {
+  bot: BotSummary;
+  home: BotHomeView;
+  onMoveOverride?: (() => void) | null;
+}) {
   const [moving, setMoving] = useState(false);
   const tint = botLookTintVar(bot.look);
   const statusLine = home.kind === "none"
@@ -349,11 +418,11 @@ function ComputerSection({ bot, home }: { bot: BotSummary; home: BotHomeView }) 
     <ModernSection
       group={CTO_SETTINGS_GROUP}
       anchor="bot.computer"
-      title="Computer"
+      title="Home computer"
       hint={`Where ${bot.name} runs its chat, tools and routines`}
     >
-      <div className="ade-bot-computer-card" style={{ "--scout-tint": tint } as React.CSSProperties}>
-        <div className="ade-bot-computer-card-icon" aria-hidden>
+      <div className="ade-scout-computer-card" style={{ "--scout-tint": tint } as React.CSSProperties}>
+        <div className="ade-scout-computer-card-icon" aria-hidden>
           {home.kind === "cloud" ? <Cloud size={18} weight="duotone" /> : <Desktop size={18} weight="duotone" />}
         </div>
         <div className="min-w-0 flex-1">
@@ -361,7 +430,7 @@ function ComputerSection({ bot, home }: { bot: BotSummary; home: BotHomeView }) 
             <span className="truncate text-[13.5px] font-semibold text-fg">
               {home.kind === "none" ? "No computer yet" : home.label}
             </span>
-            <span className="ade-bot-pill">
+            <span className="ade-scout-settings-pill">
               {home.offline ? "Offline" : home.kind === "cloud" ? (home.resting ? "Resting" : "Live") : home.kind === "none" ? "Unassigned" : "Connected"}
             </span>
           </div>
@@ -371,7 +440,10 @@ function ComputerSection({ bot, home }: { bot: BotSummary; home: BotHomeView }) 
           type="button"
           className="kit-btn"
           data-size="sm"
-          onClick={() => setMoving(true)}
+          onClick={() => {
+            if (onMoveOverride) onMoveOverride();
+            else setMoving(true);
+          }}
           data-testid="bot-settings-move-button"
         >
           <ArrowsLeftRight size={13} weight="bold" />

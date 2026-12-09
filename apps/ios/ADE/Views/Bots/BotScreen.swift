@@ -233,13 +233,33 @@ final class BotPageModel: ObservableObject {
     }) { savedToolUse = $0 }
   }
 
-  func loadRoutines(_ bot: BotSummary, sync: SyncService) async {
+  func loadRoutines(_ bot: BotSummary, sync: SyncService, includeTerminal: Bool = true) async {
     guard sync.botHomeView(bot).live else { return }
-    await read("routines", { try await sync.botsCall(bot, method: "chat.listScheduledWork", as: [AgentChatScheduledWorkItem].self) }) { routines = $0 }
+    await read("routines", {
+      try await sync.botsCall(bot, method: "chat.listScheduledWork", args: ["includeTerminal": includeTerminal], as: [AgentChatScheduledWorkItem].self)
+    }) { routines = $0 }
   }
 
   func setRoutinePaused(_ item: AgentChatScheduledWorkItem, paused: Bool, bot: BotSummary, sync: SyncService) async throws {
     _ = try await sync.botsCall(bot, method: "chat.setScheduledWorkItemPaused", args: ["scheduleId": item.id, "paused": paused])
+    savedTick += 1
+    await loadRoutines(bot, sync: sync)
+  }
+
+  func resumeAllRoutines(bot: BotSummary, sync: SyncService) async throws {
+    _ = try await sync.botsCall(bot, method: "chat.setScheduledWorkPaused", args: ["paused": false])
+    savedTick += 1
+    await loadRoutines(bot, sync: sync)
+  }
+
+  func runRoutineNow(_ item: AgentChatScheduledWorkItem, bot: BotSummary, sync: SyncService) async throws -> AgentChatRunScheduledWorkNowResult {
+    let result = try await sync.botsCall(bot, method: "chat.runScheduledWorkNow", args: ["scheduleId": item.id], as: AgentChatRunScheduledWorkNowResult.self)
+    await loadRoutines(bot, sync: sync)
+    return result
+  }
+
+  func cancelRoutine(_ item: AgentChatScheduledWorkItem, bot: BotSummary, sync: SyncService) async throws {
+    _ = try await sync.botsCall(bot, method: "chat.cancelScheduledWork", args: ["scheduleId": item.id])
     savedTick += 1
     await loadRoutines(bot, sync: sync)
   }
@@ -257,6 +277,54 @@ final class BotPageModel: ObservableObject {
     if let baseHash { args["baseHash"] = baseHash }
     memory = try await sync.botsCall(bot, method: "updateNotes", args: args, as: CtoMemory.self)
     savedTick += 1
+  }
+
+  func updateOpenWork(op: String, id: String? = nil, text: String? = nil, bot: BotSummary, sync: SyncService) async throws {
+    var args: [String: Any] = ["op": op]
+    if let id { args["id"] = id }
+    if let text { args["text"] = text }
+    memory = try await sync.botsCall(bot, method: "updateOpenWork", args: args, as: CtoMemory.self)
+    savedTick += 1
+  }
+
+  func readSkill(_ name: String, bot: BotSummary, sync: SyncService) async throws -> CtoSkillFile {
+    try await sync.botsCall(bot, method: "getSkill", args: ["name": name], as: CtoSkillFile.self)
+  }
+
+  func writeSkill(_ name: String, text: String, baseHash: String?, bot: BotSummary, sync: SyncService) async throws -> CtoSkillWrite {
+    var args: [String: Any] = ["name": name, "text": text]
+    if let baseHash { args["baseHash"] = baseHash }
+    let write = try await sync.botsCall(bot, method: "writeSkill", args: args, as: CtoSkillWrite.self)
+    memory = write.memory
+    savedTick += 1
+    return write
+  }
+
+  func deleteSkill(_ name: String, bot: BotSummary, sync: SyncService) async throws {
+    memory = try await sync.botsCall(bot, method: "deleteSkill", args: ["name": name], as: CtoMemory.self)
+    savedTick += 1
+  }
+
+  func searchArchive(query: String, kinds: [String], before: Int? = nil, bot: BotSummary, sync: SyncService) async throws -> CtoArchivePage {
+    var args: [String: Any] = ["limit": 20]
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmed.isEmpty { args["query"] = trimmed }
+    if !kinds.isEmpty { args["kinds"] = kinds }
+    if let before { args["before"] = before }
+    return try await sync.botsCall(bot, method: "searchMemoryArchive", args: args, as: CtoArchivePage.self)
+  }
+
+  func recallArchived(_ entry: CtoArchiveEntry, bot: BotSummary, sync: SyncService) async throws {
+    memory = try await sync.botsCall(bot, method: "recallArchivedNote", args: ["id": entry.id], as: CtoMemory.self)
+    savedTick += 1
+  }
+
+  func refreshContext(bot: BotSummary, sync: SyncService) async throws -> CtoRefreshContextResult {
+    try await sync.botsCall(bot, method: "refreshContext", as: CtoRefreshContextResult.self)
+  }
+
+  func previewSystemPrompt(bot: BotSummary, sync: SyncService) async throws -> CtoSystemPromptPreview {
+    try await sync.botsCall(bot, method: "previewSystemPrompt", as: CtoSystemPromptPreview.self)
   }
 
   func noteSaved() { savedTick += 1 }
