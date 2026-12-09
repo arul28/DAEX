@@ -6,7 +6,13 @@
  *   context for Gravity. It loads only while website analytics is on, never
  *   for a browser that sends Global Privacy Control (the Pixel itself also
  *   stays quiet then), and through this site's own `/gr/` path (vercel.json
- *   forwards it to Gravity), as Gravity's docs recommend.
+ *   forwards it to Gravity), as Gravity's docs recommend. It also never loads
+ *   for a visitor in a country where an ad pixel needs a yes first (the EU and
+ *   EEA, the UK, Switzerland, or a country the site can't tell): the site asks
+ *   `/api/region` once per browser session, and this site has no consent
+ *   prompt, so there it stays off. Everywhere else the Pixel runs on every page
+ *   (except link pages), which is what lets Gravity build "visited daex.dev"
+ *   audiences for retargeting.
  * - The click: when a visitor lands from a Gravity ad, the landing URL carries
  *   Gravity's click parameters (`grclid`, …). This module keeps them in this
  *   browser (`daex.gravity.attribution.v1`, the latest click wins, for 30
@@ -14,7 +20,8 @@
  *   into the web app carries them (`?daex_gr=`), and so does the desktop/CLI
  *   sign-in hop (`/continue` in index.html, which reads the same key), so the
  *   account server can tell Gravity which sign-up its ad brought. Turning
- *   analytics off on /privacy deletes the kept click.
+ *   analytics off on /privacy deletes the kept click. The click is kept under
+ *   the same rules as the Pixel.
  *
  * The wire format and every check are in `gravityAttribution.ts`, shared with
  * the web app and the account server.
@@ -57,10 +64,64 @@ declare global {
   }
 }
 
-/** Ad measurement runs only with website analytics on and no Global Privacy Control signal. */
+/** `ok`: this visitor's country needs no yes for an ad pixel; `consent`: it does, or the site can't tell. */
+type GravityRegion = "ok" | "consent";
+const REGION_SESSION_NAME = "daex.gravity.region.v1";
+const REGION_URL = "/api/region";
+let region: GravityRegion | null = null;
+let regionLookup: Promise<GravityRegion> | null = null;
+
+/** Local development has no `/api/region` and no real visitors. */
+function isLocalDevelopment(): boolean {
+  return window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
+}
+
+/**
+ * Finds out once per browser session whether this visitor's country needs a
+ * yes before an ad pixel runs (`api/region.ts`). Any failure counts as yes
+ * needed, so the Pixel stays off.
+ */
+export function resolveGravityRegion(): Promise<GravityRegion> {
+  if (region) return Promise.resolve(region);
+  if (regionLookup) return regionLookup;
+  regionLookup = (async (): Promise<GravityRegion> => {
+    if (isLocalDevelopment()) return "ok";
+    try {
+      const saved = window.sessionStorage.getItem(REGION_SESSION_NAME);
+      if (saved === "ok" || saved === "consent") return saved;
+    } catch {
+      // Asked again below.
+    }
+    let answer: GravityRegion = "consent";
+    try {
+      const response = await fetch(REGION_URL, { credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(5_000) });
+      const body = response.ok ? ((await response.json()) as { adConsentRequired?: unknown }) : null;
+      if (body?.adConsentRequired === false) answer = "ok";
+    } catch {
+      answer = "consent";
+    }
+    try {
+      window.sessionStorage.setItem(REGION_SESSION_NAME, answer);
+    } catch {
+      // Asked again next page load.
+    }
+    return answer;
+  })().then((answer) => {
+    region = answer;
+    return answer;
+  });
+  return regionLookup;
+}
+
+/**
+ * Ad measurement runs only with website analytics on, no Global Privacy
+ * Control signal, and a country that needs no yes first (known once
+ * `resolveGravityRegion` has answered; until then, off).
+ */
 export function gravityMeasurementAllowed(): boolean {
   if (typeof window === "undefined") return false;
   if (navigator.globalPrivacyControl === true) return false;
+  if (region !== "ok") return false;
   return isMarketingAnalyticsEnabled();
 }
 
@@ -100,16 +161,19 @@ export function forgetGravityAttribution(): void {
  * Keeps the click on this page's address, when it carries one. A newer click
  * replaces an older one; the same click seen again keeps its first time.
  */
-export function captureGravityClickFromUrl(nowMs = Date.now()): void {
+export function captureGravityClickFromUrl(
+  landing: { search: string; pathname: string } = window.location,
+  nowMs = Date.now(),
+): void {
   if (!gravityMeasurementAllowed()) return;
-  const click = gravityClickFromSearch(window.location.search);
+  const click = gravityClickFromSearch(landing.search);
   if (!click) return;
   const existing = readStored(nowMs);
   if (existing?.click.grclid && existing.click.grclid === click.grclid) return;
   const attribution = sanitizeGravityAttribution({
     click,
     capturedAt: nowMs,
-    landingUrl: `${window.location.origin}${window.location.pathname}`,
+    landingUrl: `${window.location.origin}${landing.pathname}`,
   }, nowMs);
   if (attribution) writeStored(attribution);
 }

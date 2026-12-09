@@ -88,8 +88,10 @@ product analytics and never goes to PostHog. The pieces:
   app. Desktop and CLI sign-ins open `daex.dev/continue?to=<sign-in URL>`
   first (`withSiteAttributionHop`, handled in `apps/web/index.html`), which adds
   the kept click and forwards only to DAEX Web's `/sign-in`. Nothing runs with
-  website analytics off or Global Privacy Control on, and the pixel never loads
-  on link pages (`/open`, `/pair`, `/invite`, `/device`).
+  website analytics off, Global Privacy Control on, or for a visitor in the
+  EU/EEA, UK or Switzerland (`apps/web/api/region.ts`, asked once per browser
+  session; unknown counts as consent-required), and the pixel never loads on
+  link pages (`/open`, `/pair`, `/invite`, `/device`).
 - **The web app** (`webclient/preConnectAnalytics.ts`): keeps `?daex_gr=` (or
   Gravity's raw parameters, for an ad that lands there) under its own consent
   plus GPC and sends it as `unsafe_metadata.daex_gr` with the Clerk sign-up.

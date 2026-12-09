@@ -27,6 +27,7 @@ import {
   forgetGravityAttribution,
   loadGravityPixel,
   refreshGravityAttributionSoon,
+  resolveGravityRegion,
 } from "../lib/gravityPixel";
 
 /** Session replay starts once the page is idle, so the SDK never competes with first paint. */
@@ -45,10 +46,17 @@ export function MarketingAnalyticsBridge() {
 
   useEffect(() => {
     installMarketingAnalyticsPreferenceApi();
-    // Gravity ad measurement (`gravityPixel.ts`): the click on the landing URL first, then the Pixel.
-    captureGravityClickFromUrl();
-    loadGravityPixel();
-    const cancelGravityRefresh = refreshGravityAttributionSoon();
+    // Gravity ad measurement (`gravityPixel.ts`), once the visitor's region is known: the click on the
+    // landing URL first (read now, before any navigation changes it), then the Pixel.
+    const landing = { search: window.location.search, pathname: window.location.pathname };
+    let gravityStopped = false;
+    let cancelGravityRefresh = () => {};
+    void resolveGravityRegion().then(() => {
+      if (gravityStopped) return;
+      captureGravityClickFromUrl(landing);
+      loadGravityPixel();
+      cancelGravityRefresh = refreshGravityAttributionSoon();
+    });
     const cancelReplayStart = whenIdle(syncMarketingReplay);
     const offPreference = onMarketingAnalyticsPreferenceChange((enabled) => {
       syncMarketingReplay();
@@ -79,6 +87,7 @@ export function MarketingAnalyticsBridge() {
     window.addEventListener("error", onError);
     window.addEventListener("unhandledrejection", onUnhandledRejection);
     return () => {
+      gravityStopped = true;
       cancelGravityRefresh();
       cancelReplayStart();
       offPreference();
