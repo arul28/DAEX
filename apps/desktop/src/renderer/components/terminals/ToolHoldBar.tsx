@@ -6,7 +6,7 @@ import type { OpenProjectBinding } from "../../../shared/types";
 import type { WorkSidebarTab } from "../../state/appStore";
 import { useChatToolHolds } from "../../state/toolHoldStore";
 import { handBackChatTool, holdKindForWorkTool, takeOverChatTool } from "../../lib/toolHoldActions";
-import { HandBackNote, heldFrameStyle, holdElapsedText, holdTint } from "./toolHoldUi";
+import { HandBackNote, heldFrameStyle, holdElapsedText, holdTint, type HandBackHandler } from "./toolHoldUi";
 import { workToolDefinition } from "./workTools";
 import { useTicker } from "../../lib/ticker";
 import { cn } from "../ui/cn";
@@ -40,7 +40,7 @@ export function ToolHoldBar({
   /** The agent is not using the tool now: a still dot, not the live one. */
   agentIdle?: boolean;
   onTakeOver: (() => void) | null;
-  onHandBack: (note: string | null) => void;
+  onHandBack: HandBackHandler;
   testIdPrefix?: string;
 }) {
   const phase = hold?.phase ?? null;
@@ -206,7 +206,7 @@ export function ChatToolHoldStrip({
         }}
         onHandBack={(note) => {
           takenHere.current = null;
-          void handBackChatTool({ chatSessionId: holdChat, kind, note, pin });
+          return handBackChatTool({ chatSessionId: holdChat, kind, note, pin });
         }}
         testIdPrefix={testIdPrefix}
       />

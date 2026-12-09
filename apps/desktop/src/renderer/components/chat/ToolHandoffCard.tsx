@@ -140,20 +140,22 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
   };
 
   const handBack = (note: string | null) => {
-    if (!chatSessionId) return;
+    if (!chatSessionId) return Promise.resolve(false);
     setBusy(true);
     const done = isBrowserSignIn
-      ? handBackBrowserSignIn(effective.tabId ?? null).catch((error: unknown) => {
+      ? handBackBrowserSignIn(effective.tabId ?? null).then(() => true, (error: unknown) => {
         showToast({ tone: "error", title: "Couldn't hand it back", message: ipcErrorMessage(error), report: false });
+        return false;
       })
       : handBackChatTool({ chatSessionId, kind: effective.kind, note, pin });
-    void done.finally(() => setBusy(false));
+    return done.finally(() => setBusy(false));
   };
 
   const elapsedSince = effective.phase === "held" ? effective.takenAt ?? effective.startedAt : effective.startedAt;
   const endedNote = effective.note ?? null;
   const ended = card.state === "terminal" || effective.phase === "ended";
-  const Noun = noun.charAt(0).toUpperCase() + noun.slice(1);
+  // "iOS Simulator" keeps its lowercase i at the start of a line.
+  const Noun = noun.startsWith("iOS") ? noun : noun.charAt(0).toUpperCase() + noun.slice(1);
 
   // Ended: a receipt in the transcript, one line — what came back, how long the person had it, their note.
   if (ended) {

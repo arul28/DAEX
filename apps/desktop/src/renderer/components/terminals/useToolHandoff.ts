@@ -176,8 +176,8 @@ export function useToolHandoff(args: {
     takenHereRef.current.delete(kind);
     // A lane-mate's hold on the lane's screen or device is handed back as that chat's.
     const chatId = taken?.sessionId ?? holdsRef.current.get(kind)?.chatSessionId ?? sessionId;
-    if (!chatId) return;
-    void handBackChatTool({
+    if (!chatId) return undefined;
+    return handBackChatTool({
       chatSessionId: chatId,
       kind,
       note: note ?? null,
@@ -242,7 +242,7 @@ export function useToolHandoff(args: {
     const kind = onScreen && holdsRef.current.get(onScreen)
       ? onScreen
       : [...holdsRef.current.keys()][0] ?? [...takenHereRef.current.keys()][0] ?? null;
-    if (kind) handBackKind(kind, note);
+    return kind ? handBackKind(kind, note) : undefined;
   }, [effectiveTool, endTouchHold, handBackKind]);
 
   // Closing the tool's tab, the pane, or moving to another chat hands back

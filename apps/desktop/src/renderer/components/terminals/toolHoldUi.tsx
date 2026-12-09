@@ -44,6 +44,9 @@ export function useToolHoldPin(fallback: OpenProjectBinding | null): OpenProject
   return useContext(ToolHoldPinContext) ?? fallback;
 }
 
+/** A hand-back press: a promise of whether the brain took it keeps the note on a failure. */
+export type HandBackHandler = (note: string | null) => void | Promise<boolean>;
+
 /**
  * The optional one-line note and Done — hand back. Enter in the note hands
  * back too. `withNote` false (a browser sign-in, which carries no note) shows
@@ -58,7 +61,7 @@ export function HandBackNote({
   title,
   testIdPrefix,
 }: {
-  onHandBack: (note: string | null) => void;
+  onHandBack: HandBackHandler;
   disabled?: boolean;
   withNote?: boolean;
   /** `bar`: the tool's own row. `card`: the chat's hand-off card. */
@@ -72,8 +75,12 @@ export function HandBackNote({
   const handBack = () => {
     if (disabled) return;
     const text = note.trim();
-    setNote("");
-    onHandBack(text || null);
+    const result = onHandBack(text || null);
+    if (!result) {
+      setNote("");
+      return;
+    }
+    void result.then((ok) => { if (ok) setNote(""); });
   };
   const height = size === "bar" ? "h-7 rounded-[7px]" : "h-8 rounded-[8px]";
   return (

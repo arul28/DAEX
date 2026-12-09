@@ -18,6 +18,7 @@ import { useCloudAccount } from "../../state/cloudAccountStore";
 import type { ToolHold } from "../../../shared/types/toolHolds";
 import { holdKindForWorkTool } from "../../lib/toolHoldActions";
 import { ToolHoldBar } from "./ToolHoldBar";
+import type { HandBackHandler } from "./toolHoldUi";
 
 /** The tool as a note to the agent names it. */
 export function toolNoun(tile: Pick<CatalogCardView, "kind" | "label">): string {
@@ -76,7 +77,7 @@ export function WorkToolPanelBar({
   onChooseMachine: (kind: DeviceKind, machine: ToolMachine) => void;
   onAskMachine: (kind: DeviceKind, machine: ToolMachine) => void;
   onTakeOver: (() => void) | null;
-  onHandBack: (note: string | null) => void;
+  onHandBack: HandBackHandler;
 }) {
   const noun = toolNoun(tile);
   // A hands-on tool offers Take over while it is open, idle or not: the
