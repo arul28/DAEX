@@ -46,133 +46,139 @@ struct ConnectionSettingsView: View {
     // The Duo's inner display gets Apple Settings' two columns: this list on
     // the left, the page a row opens on the right. It opens on the first row,
     // Machines. Everywhere else it is one pushed stack.
-    if duo.isWide && !pairingOnly {
-      DuoSettingsSplit(onClose: { dismiss() }, landingTitle: SettingsRoute.machines.title, openPage: openPage) {
-        settingsChrome(settingsList)
-      } landing: {
-        machinesPage
-      } page: { title in
-        page(SettingsRoute.allCases.first { $0.title == title } ?? .general)
-      }
-    } else {
-      NavigationStack(path: Binding(
-        get: { pairingOnly ? [] : (openPage.wrappedValue.map { [$0] } ?? []) },
-        set: { openPage.wrappedValue = $0.first }
-      )) {
-        settingsChrome(
-          Group {
-            if pairingOnly {
-              ScrollView {
-                pairingOnlyGroup
-                  .padding(.horizontal, 16)
-                  .padding(.top, 8)
-                  .padding(.bottom, 36)
-              }
-              .background(ADEColor.pageBackground.ignoresSafeArea())
-            } else {
-              settingsList
-                .environment(\.settingsRootPush, SettingsRootPushAction { openPage.wrappedValue = $0 })
-            }
-          }
-        )
-        .navigationDestination(for: String.self) { title in
+    Group {
+      if duo.isWide && !pairingOnly {
+        DuoSettingsSplit(onClose: { dismiss() }, landingTitle: SettingsRoute.machines.title, openPage: openPage) {
+          settingsRootBar(settingsList)
+        } landing: {
+          machinesPage
+        } page: { title in
           page(SettingsRoute.allCases.first { $0.title == title } ?? .general)
-            .environment(\.settingsRootPush, nil)
+        }
+      } else {
+        NavigationStack(path: Binding(
+          get: { pairingOnly ? [] : (openPage.wrappedValue.map { [$0] } ?? []) },
+          set: { openPage.wrappedValue = $0.first }
+        )) {
+          settingsRootBar(
+            Group {
+              if pairingOnly {
+                ScrollView {
+                  pairingOnlyGroup
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, 36)
+                }
+                .background(ADEColor.pageBackground.ignoresSafeArea())
+              } else {
+                settingsList
+                  .environment(\.settingsRootPush, SettingsRootPushAction { openPage.wrappedValue = $0 })
+              }
+            }
+          )
+          .navigationDestination(for: String.self) { title in
+            page(SettingsRoute.allCases.first { $0.title == title } ?? .general)
+              .environment(\.settingsRootPush, nil)
+          }
+        }
+        .environment(\.settingsClose, { dismiss() })
+        // On the Duo's outer display the bar stays across the top, as the
+        // Hub's does, instead of a rail that costs the list its width.
+        .hubHeaderStaysOnTop()
+      }
+    }
+    // Keep lifecycle binding, sheets, toasts, and alerts outside the stack root:
+    // when Settings opens deep-linked to a subpage (e.g. Machines from the Hub
+    // menu), NavigationStack pushes the destination immediately and the root
+    // list's `onAppear` does not run until the user pops back.
+    .sheet(item: $presentedSheet) { route in
+      presentedPairingSheet(route)
+    }
+    .sheet(item: $pinPreset) { preset in
+      SettingsPinSheet(
+        preset: preset,
+        syncService: syncService,
+        onNeedsPinSetup: { route in
+          pinPreset = nil
+          pinSetupRoute = route
+        }
+      )
+      .presentationDetents([.large])
+    }
+    .sheet(item: $pinSetupRoute) { route in
+      SettingsPinSetupSheet(
+        route: route,
+        onTryAgain: { preset in
+          pinSetupRoute = nil
+          pinPreset = preset
+        }
+      )
+      .presentationDetents([.large])
+    }
+    .preferredColorScheme(colorSchemeChoice.preferredColorScheme)
+    .overlay(alignment: .top) {
+      if let label = syncService.accountConnectSuccessLabel {
+        AccountConnectStatusToast(label: label)
+          .padding(.horizontal, 20)
+          .padding(.top, 12)
+          .transition(.move(edge: .top).combined(with: .opacity))
+      }
+    }
+    .animation(.spring(response: 0.35, dampingFraction: 0.86), value: syncService.accountConnectSuccessLabel)
+    .adeToast($machineController.toast)
+    .sheet(isPresented: $signInPresented) {
+      AccountSignInView(onConnect: connectToAccountMachine)
+    }
+    .confirmationDialog(
+      machineController.limitPrompt.map { "Connect \($0.target.name)?" } ?? "",
+      isPresented: Binding(
+        get: { machineController.limitPrompt != nil },
+        set: { if !$0 { machineController.limitPrompt = nil } }
+      ),
+      titleVisibility: .visible,
+      presenting: machineController.limitPrompt
+    ) { prompt in
+      ForEach(prompt.candidates, id: \.key) { candidate in
+        Button("Disconnect \(candidate.name)") {
+          machineController.resolveLimit(disconnecting: candidate.key, then: prompt.target)
         }
       }
-      .environment(\.settingsClose, { dismiss() })
-      // On the Duo's outer display the bar stays across the top, as the
-      // Hub's does, instead of a rail that costs the list its width.
-      .hubHeaderStaysOnTop()
+      Button("Cancel", role: .cancel) {}
+    } message: { _ in
+      Text("The phone keeps \(MachineFleet.liveMachineLimit) computers live at a time. Pick one to disconnect.")
+    }
+    // Ask again whether the account has ADE Cloud each time Settings opens
+    // or the connection comes back: the phone may now be on a machine of
+    // another account. Until the answer, the ADE Cloud row stays hidden
+    // (`SyncService` clears `cloudAvailable` whenever the phone leaves a machine).
+    .task(id: syncService.connectionState == .connected) {
+      guard syncService.connectionState == .connected else { return }
+      await syncService.refreshCloudAvailability()
+    }
+    .onAppear {
+      machineController.bind(syncService: syncService, fleet: machineFleet)
+      MachineUpdateStore.shared.bind(syncService: syncService, fleet: machineFleet)
+      presentationModel.bind(to: syncService)
+      if let request = syncService.requestedPairingQrNavigation {
+        syncService.requestedPairingQrNavigation = nil
+        handleScannedPairingCode(request.raw)
+      }
+    }
+    .onChange(of: syncService.requestedPairingQrNavigation?.id) { _, _ in
+      guard let request = syncService.requestedPairingQrNavigation else { return }
+      syncService.requestedPairingQrNavigation = nil
+      handleScannedPairingCode(request.raw)
     }
   }
 
-  /// The title, close button, sheets and observers the settings root carries,
-  /// whichever column layout hosts it. Close shows where the stack sets
-  /// `settingsClose`: not on the Duo's list column, whose page column has it.
-  private func settingsChrome<Content: View>(_ content: Content) -> some View {
+  /// The title and close button the settings root carries, whichever column
+  /// layout hosts it. Close shows where the stack sets `settingsClose`: not on
+  /// the Duo's list column, whose page column has it.
+  private func settingsRootBar<Content: View>(_ content: Content) -> some View {
     content
       .adeNavigationGlass()
       .navigationTitle(pairingOnly ? "Connect a computer" : "Settings")
       .settingsPageClose()
-      .sheet(item: $presentedSheet) { route in
-        presentedPairingSheet(route)
-      }
-      .sheet(item: $pinPreset) { preset in
-        SettingsPinSheet(
-          preset: preset,
-          syncService: syncService,
-          onNeedsPinSetup: { route in
-            pinPreset = nil
-            pinSetupRoute = route
-          }
-        )
-        .presentationDetents([.large])
-      }
-      .sheet(item: $pinSetupRoute) { route in
-        SettingsPinSetupSheet(
-          route: route,
-          onTryAgain: { preset in
-            pinSetupRoute = nil
-            pinPreset = preset
-          }
-        )
-        .presentationDetents([.large])
-      }
-      .preferredColorScheme(colorSchemeChoice.preferredColorScheme)
-      .overlay(alignment: .top) {
-        if let label = syncService.accountConnectSuccessLabel {
-          AccountConnectStatusToast(label: label)
-            .padding(.horizontal, 20)
-            .padding(.top, 12)
-            .transition(.move(edge: .top).combined(with: .opacity))
-        }
-      }
-      .animation(.spring(response: 0.35, dampingFraction: 0.86), value: syncService.accountConnectSuccessLabel)
-      .adeToast($machineController.toast)
-      .sheet(isPresented: $signInPresented) {
-        AccountSignInView(onConnect: connectToAccountMachine)
-      }
-      .confirmationDialog(
-        machineController.limitPrompt.map { "Connect \($0.target.name)?" } ?? "",
-        isPresented: Binding(
-          get: { machineController.limitPrompt != nil },
-          set: { if !$0 { machineController.limitPrompt = nil } }
-        ),
-        titleVisibility: .visible,
-        presenting: machineController.limitPrompt
-      ) { prompt in
-        ForEach(prompt.candidates, id: \.key) { candidate in
-          Button("Disconnect \(candidate.name)") {
-            machineController.resolveLimit(disconnecting: candidate.key, then: prompt.target)
-          }
-        }
-        Button("Cancel", role: .cancel) {}
-      } message: { _ in
-        Text("The phone keeps \(MachineFleet.liveMachineLimit) computers live at a time. Pick one to disconnect.")
-      }
-      // Ask again whether the account has ADE Cloud each time Settings opens
-      // or the connection comes back: the phone may now be on a machine of
-      // another account. Until the answer, the ADE Cloud row stays hidden
-      // (`SyncService` clears `cloudAvailable` whenever the phone leaves a machine).
-      .task(id: syncService.connectionState == .connected) {
-        guard syncService.connectionState == .connected else { return }
-        await syncService.refreshCloudAvailability()
-      }
-      .onAppear {
-        machineController.bind(syncService: syncService, fleet: machineFleet)
-        MachineUpdateStore.shared.bind(syncService: syncService, fleet: machineFleet)
-        presentationModel.bind(to: syncService)
-        if let request = syncService.requestedPairingQrNavigation {
-          syncService.requestedPairingQrNavigation = nil
-          handleScannedPairingCode(request.raw)
-        }
-      }
-      .onChange(of: syncService.requestedPairingQrNavigation?.id) { _, _ in
-        guard let request = syncService.requestedPairingQrNavigation else { return }
-        syncService.requestedPairingQrNavigation = nil
-        handleScannedPairingCode(request.raw)
-      }
   }
 
   /// Pairing-only entry point (from the no-account gate): connection status +

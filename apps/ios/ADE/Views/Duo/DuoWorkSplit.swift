@@ -346,6 +346,7 @@ func duoWorkBoardColumns(
   for session in sessions where !archivedSessionIds.contains(session.id) {
     if workIsPendingChatCreationSession(session) {
       buckets[.waiting, default: []].append(session)
+      reasons[session.id] = .pendingSync
       continue
     }
     let phase = workCanonicalSessionState(
@@ -514,7 +515,7 @@ struct DuoWorkBoard<Card: View>: View {
   private func boardCard(_ session: TerminalSessionSummary, reason: WorkBoardWaitingReason?) -> some View {
     VStack(alignment: .leading, spacing: 2) {
       if let reason {
-        Label(reason.chipText, systemImage: "clock")
+        Label(reason.chipText, systemImage: reason.symbolName)
           .font(.caption2.weight(.semibold))
           .foregroundStyle(ADEColor.textSecondary)
           .padding(.top, 8)

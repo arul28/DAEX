@@ -1208,6 +1208,7 @@ final class WorkSessionCanonicalStateTests: XCTestCase {
       now: now
     )
     XCTAssertEqual(board.columns.first(where: { $0.filter == .waiting })?.sessions.map(\.id), [optimistic.id])
+    XCTAssertEqual(board.waitingReasons[optimistic.id], .pendingSync)
     XCTAssertTrue(board.columns.first(where: { $0.filter == .done })?.sessions.isEmpty ?? true)
 
     // Orphan lane label sanitizer strips composite fleet prefixes while keeping real names.

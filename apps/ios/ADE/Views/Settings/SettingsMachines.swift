@@ -808,6 +808,9 @@ struct SettingsMachineSections: View {
       }
       SettingsCloudMachineRow()
     }
+    .onAppear {
+      controller.bind(syncService: syncService, fleet: fleet)
+    }
     .task { await account.loadMachines() }
     .task {
       await MachineUpdateStore.shared.refreshLatestBuilds()
@@ -1142,6 +1145,9 @@ struct SettingsMachinePage: View {
       } else {
         ADEEmptyStateView(symbol: "desktopcomputer", title: "Machine gone", message: "This machine is no longer on your list.")
       }
+    }
+    .onAppear {
+      controller.bind(syncService: syncService, fleet: fleet)
     }
     .navigationTitle("")
     .navigationBarTitleDisplayMode(.inline)
