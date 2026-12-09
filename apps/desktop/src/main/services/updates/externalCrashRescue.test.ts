@@ -348,6 +348,17 @@ describe("createExternalCrashRescue", () => {
     expect(badBundle).toMatchObject({ ok: false, rolledBack: false, reason: "bundle_id_mismatch" });
     expect(serviceStopped).toBe(false);
 
+    // Path-traversal appBundleName in manifest -> refused cleanly before extraction.
+    const savedManifestRaw = fs.readFileSync(rescue.manifestPath, "utf8");
+    const tamperedManifest = JSON.parse(savedManifestRaw) as {
+      fallbackPayload: { signaturePin: { appBundleName?: string } };
+    };
+    tamperedManifest.fallbackPayload.signaturePin.appBundleName = "../../Evil.app";
+    fs.writeFileSync(rescue.manifestPath, JSON.stringify(tamperedManifest));
+    const traversalRefused = await rescue.verifyFallbackPayload({ expectedVersion: "1.2.149" });
+    expect(traversalRefused).toMatchObject({ ok: false, reason: "no_cached_payload" });
+    fs.writeFileSync(rescue.manifestPath, savedManifestRaw);
+
     // Valid Team ID + bundle ID + SHA-512 -> performs atomic swap and relaunches restored bundle!
     bundleIdReturned = "com.ade.desktop";
     const swapped = await rescue.executeRollback({
@@ -381,6 +392,7 @@ describe("createExternalCrashRescue", () => {
     const osBootTime = 100_000;
     const evidence: CrashEvidence[] = [];
     const launchedInstallers: Array<{ path: string; args: string[] }> = [];
+    let launchAttempts = 0;
 
     const rescue = createExternalCrashRescue({
       platform: "win32",
@@ -396,6 +408,11 @@ describe("createExternalCrashRescue", () => {
         stderr: "",
       }),
       launchWindowsInstaller: async ({ installerPath, installerArgs }) => {
+        launchAttempts += 1;
+        // Simulate transient Windows Defender EBUSY lock on first spawn attempt.
+        if (launchAttempts === 1) {
+          return { ok: false, code: "EBUSY", detail: "antivirus scan in progress" };
+        }
         launchedInstallers.push({ path: installerPath, args: installerArgs });
         return { ok: true };
       },
@@ -441,6 +458,7 @@ describe("createExternalCrashRescue", () => {
       reason: "windows_installer_launched",
       restoredVersion: "1.2.149",
     });
+    expect(launchAttempts).toBe(2);
     expect(launchedInstallers).toHaveLength(1);
     expect(launchedInstallers[0]!.args).toEqual(["--updated", "/S", "--force-run"]);
     expect(assertRescueDirOutsideInstallDir(launchedInstallers[0]!.path, installDir, "win32").ok).toBe(true);

@@ -7,23 +7,22 @@ import path from "node:path";
 /**
  * Pre-window crash referee for desktop auto-updates.
  *
- * Designed to be 100% app-agnostic and SDK-extractable (zero Electron or
- * product-specific imports): all filesystem, OS boot time, crash-evidence
- * scanning, policy quarantine, and rollback execution are injected behind small
- * typed adapters, with Node/OS default adapters exported alongside the core.
+ * App-agnostic and SDK-extractable (Node built-ins only, zero Electron or
+ * product-specific imports): filesystem, OS boot time, crash-evidence scanning,
+ * policy quarantine, and rollback execution are injected behind typed adapters,
+ * with Node/OS default adapters exported alongside the core.
  *
- * False-positive prevention contract:
- * An unhealed launch marker (`healthy: false`) counts as a crash strike ONLY IF
- * ALL three conditions hold:
+ * False-positive prevention contract: an unhealed launch marker (`healthy: false`)
+ * counts as a crash strike ONLY when ALL three conditions hold:
  *   1. `marker.startedAtMs >= currentOsBootTimeMs` (otherwise the host rebooted
  *      mid-launch — discarded without counting).
- *   2. Concrete OS/Crashpad crash evidence exists newer than `marker.startedAtMs`
- *      (a non-empty Crashpad `.dmp` or matching macOS `.ips`/`.crash` report)
- *      that has not already been consumed by a prior strike. Clean quits and
- *      Force Quits produce no crash evidence, so they NEVER count.
+ *   2. Concrete crash evidence exists newer than `marker.startedAtMs` (non-empty
+ *      Crashpad `.dmp` or matching main-process macOS `.ips`/`.crash` report)
+ *      not yet consumed by a prior strike. Clean quits and Force Quits produce
+ *      no crash evidence and are never counted.
  *   3. Strikes accrue consecutively for the exact same version. A healthy boot
- *      or version change resets the strike counter. Only reaching the threshold
- *      (default: 2 consecutive evidenced crashes) triggers quarantine + rollback.
+ *      or version change resets strikes. Reaching the threshold (default: 2)
+ *      quarantines the version and invokes the rollback runner.
  */
 
 export const CRASH_REFEREE_SCHEMA_VERSION = 1 as const;
@@ -33,8 +32,8 @@ export const CRASH_REFEREE_STATE_FILE = "crash-referee-state.json";
 export const UPDATE_POLICY_FILE = "update-policy.json";
 
 const MAX_CONSUMED_EVIDENCE_IDS = 32;
-const WINDOWS_TRANSIENT_RENAME_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
-const WINDOWS_RENAME_RETRY_WAITS_MS = [0, 0, 1, 2, 4, 8, 16];
+const WINDOWS_TRANSIENT_LOCK_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const WINDOWS_LOCK_RETRY_WAITS_MS = [0, 0, 1, 2, 4, 8, 16] as const;
 const MACOS_CRASH_IPS_BUG_TYPES = new Set(["309", "109"]);
 const SYSCTL_BOOTTIME_TIMEOUT_MS = 3_000;
 
@@ -60,7 +59,7 @@ export type LaunchMarker = {
 export type CrashEvidenceKind = "crashpad_minidump" | "macos_crash_report";
 
 export type CrashEvidence = {
-  /** Stable identifier used to ensure one crash artifact is never counted twice. */
+  /** Stable identifier ensuring one crash artifact is never counted twice. */
   id: string;
   kind: CrashEvidenceKind;
   path: string;
@@ -102,9 +101,8 @@ export type CrashRefereeState = {
 };
 
 /**
- * Policy file shape compatible with `~/.ade/update-policy.json` (`skippedVersions`).
- * Unknown top-level keys are preserved on read-modify-write so sibling policy
- * owners never lose fields.
+ * Policy document compatible with `~/.ade/update-policy.json` (`skippedVersions`).
+ * Unknown top-level keys are preserved on read-modify-write.
  */
 export type UpdatePolicyDocument = {
   skippedVersions?: string[];
@@ -162,21 +160,14 @@ export type CrashRefereeDeps = {
   stateDir: string;
   /** Optional path to `update-policy.json` (used when no custom `quarantineWriter` is provided). */
   updatePolicyPath?: string | null;
-  /** Crash strike threshold before quarantine + rollback (default: 2). */
+  /** Consecutive evidenced crashes required before quarantine + rollback (default: 2). */
   strikeThreshold?: number;
-  /** Injectable filesystem adapter (defaults to durable atomic Node fs). */
   fs?: CrashRefereeFileSystem;
-  /** Injectable wall-clock timestamp in ms (defaults to `Date.now`). */
   nowMs?: () => number;
-  /** Injectable host OS boot timestamp in ms (defaults to `resolveOsBootTimeMs`). */
   getOsBootTimeMs?: () => number;
-  /** Injectable crash report scanner (Crashpad `.dmp` + macOS `.ips`/`.crash`). */
   crashEvidenceScanner: CrashEvidenceScanner;
-  /** Optional rollback executor invoked when consecutive evidenced crashes reach threshold. */
   rollbackRunner?: CrashRollbackRunner | null;
-  /** Optional custom quarantine writer; defaults to updating `updatePolicyPath` (`skippedVersions`). */
   quarantineWriter?: VersionQuarantineWriter | null;
-  /** Optional version equality comparator (defaults to normalized semver comparison). */
   versionsEqual?: (left: string, right: string) => boolean;
   logger?: CrashRefereeLogger | null;
 };
@@ -220,17 +211,11 @@ export type CrashReferee = {
   readonly stateDir: string;
   readonly markerPath: string;
   readonly statePath: string;
-  /** Evaluate any unhealed launch marker without writing a new boot marker (for external watchdogs/rescue). */
   evaluatePreviousBoot: (options?: { currentVersion?: string | null }) => Promise<CrashEvaluationResult>;
-  /** Full in-app startup entry point: evaluates previous boot, runs quarantine + rollback if needed, else writes new launch marker. */
   beginBoot: (input: BeginBootInput) => Promise<BeginBootDecision>;
-  /** Mark the current boot healthy once the first window renders cleanly, resetting consecutive crash strikes. */
   markBootHealthy: (options?: { version?: string; pid?: number }) => LaunchMarker | null;
-  /** Read current persisted marker, if present and valid. */
   readLaunchMarker: () => LaunchMarker | null;
-  /** Read current persisted referee state. */
   readState: () => CrashRefereeState;
-  /** Whether a version is recorded as quarantined in referee state. */
   isVersionQuarantined: (version: string) => boolean;
 };
 
@@ -263,14 +248,35 @@ export function defaultVersionsEqual(left: string, right: string): boolean {
     if ((a.core[i] ?? 0) !== (b.core[i] ?? 0)) return false;
   }
   if (a.prerelease.length !== b.prerelease.length) return false;
-  for (let i = 0; i < a.prerelease.length; i += 1) {
-    if (a.prerelease[i] !== b.prerelease[i]) return false;
-  }
-  return true;
+  return a.prerelease.every((part, i) => part === b.prerelease[i]);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
+    : [];
+}
+
+function errorCodeOf(error: unknown): string {
+  if (!error || typeof error !== "object") return "";
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" ? code.toUpperCase() : "";
+}
+
+function errorMessageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error ?? "unknown");
 }
 
 function parseLaunchMarker(raw: string): LaunchMarker | null {
@@ -280,30 +286,25 @@ function parseLaunchMarker(raw: string): LaunchMarker | null {
   } catch {
     return null;
   }
-  if (!isPlainObject(parsed)) return null;
-  if (parsed.schema !== CRASH_REFEREE_SCHEMA_VERSION) return null;
-  if (typeof parsed.version !== "string" || !parsed.version.trim()) return null;
+  if (!isPlainObject(parsed) || parsed.schema !== CRASH_REFEREE_SCHEMA_VERSION) return null;
+  const version = nonEmptyString(parsed.version);
+  const startedAtMs = finiteNumber(parsed.startedAtMs);
+  const osBootTimeMs = finiteNumber(parsed.osBootTimeMs);
+  if (!version || startedAtMs === null || osBootTimeMs === null) return null;
   if (parsed.previousVersion !== null && parsed.previousVersion !== undefined && typeof parsed.previousVersion !== "string") {
     return null;
   }
-  if (typeof parsed.startedAtMs !== "number" || !Number.isFinite(parsed.startedAtMs)) return null;
-  if (typeof parsed.osBootTimeMs !== "number" || !Number.isFinite(parsed.osBootTimeMs)) return null;
   if (typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0) return null;
   if (typeof parsed.healthy !== "boolean") return null;
-  const healthyAtMs = typeof parsed.healthyAtMs === "number" && Number.isFinite(parsed.healthyAtMs)
-    ? parsed.healthyAtMs
-    : null;
   return {
     schema: CRASH_REFEREE_SCHEMA_VERSION,
-    version: parsed.version.trim(),
-    previousVersion: typeof parsed.previousVersion === "string" && parsed.previousVersion.trim()
-      ? parsed.previousVersion.trim()
-      : null,
-    startedAtMs: parsed.startedAtMs,
-    osBootTimeMs: parsed.osBootTimeMs,
+    version,
+    previousVersion: nonEmptyString(parsed.previousVersion),
+    startedAtMs,
+    osBootTimeMs,
     pid: parsed.pid,
     healthy: parsed.healthy,
-    healthyAtMs,
+    healthyAtMs: finiteNumber(parsed.healthyAtMs),
   };
 }
 
@@ -328,70 +329,55 @@ function parseRefereeState(raw: string): CrashRefereeState | null {
 
   let strikes: CrashStrikeRecord | null = null;
   if (isPlainObject(parsed.strikes)) {
-    const s = parsed.strikes;
+    const version = nonEmptyString(parsed.strikes.version);
+    const lastCrashAtMs = finiteNumber(parsed.strikes.lastCrashAtMs);
     if (
-      typeof s.version === "string"
-      && s.version.trim()
-      && typeof s.count === "number"
-      && Number.isInteger(s.count)
-      && s.count >= 0
-      && typeof s.lastCrashAtMs === "number"
-      && Number.isFinite(s.lastCrashAtMs)
+      version
+      && lastCrashAtMs !== null
+      && typeof parsed.strikes.count === "number"
+      && Number.isInteger(parsed.strikes.count)
+      && parsed.strikes.count >= 0
     ) {
-      strikes = {
-        version: s.version.trim(),
-        count: s.count,
-        lastCrashAtMs: s.lastCrashAtMs,
-        evidenceIds: Array.isArray(s.evidenceIds)
-          ? s.evidenceIds.filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
-          : [],
-      };
+      strikes = { version, count: parsed.strikes.count, lastCrashAtMs, evidenceIds: stringList(parsed.strikes.evidenceIds) };
     }
   }
-
-  const consumedEvidenceIds = Array.isArray(parsed.consumedEvidenceIds)
-    ? parsed.consumedEvidenceIds.filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
-    : [];
 
   const quarantinedVersions: QuarantinedVersionRecord[] = [];
   if (Array.isArray(parsed.quarantinedVersions)) {
     for (const item of parsed.quarantinedVersions) {
       if (!isPlainObject(item)) continue;
-      if (typeof item.version !== "string" || !item.version.trim()) continue;
-      if (typeof item.quarantinedAtMs !== "number" || !Number.isFinite(item.quarantinedAtMs)) continue;
-      if (typeof item.strikeCount !== "number" || !Number.isInteger(item.strikeCount)) continue;
+      const version = nonEmptyString(item.version);
+      const quarantinedAtMs = finiteNumber(item.quarantinedAtMs);
+      if (!version || quarantinedAtMs === null || typeof item.strikeCount !== "number" || !Number.isInteger(item.strikeCount)) {
+        continue;
+      }
       quarantinedVersions.push({
-        version: item.version.trim(),
-        quarantinedAtMs: item.quarantinedAtMs,
+        version,
+        quarantinedAtMs,
         strikeCount: item.strikeCount,
-        fallbackVersion: typeof item.fallbackVersion === "string" && item.fallbackVersion.trim()
-          ? item.fallbackVersion.trim()
-          : null,
+        fallbackVersion: nonEmptyString(item.fallbackVersion),
         reason: typeof item.reason === "string" ? item.reason : "consecutive_pre_window_crashes",
-        evidenceIds: Array.isArray(item.evidenceIds)
-          ? item.evidenceIds.filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
-          : [],
+        evidenceIds: stringList(item.evidenceIds),
       });
     }
   }
 
   let lastRollback: RollbackAuditRecord | null = null;
   if (isPlainObject(parsed.lastRollback)) {
-    const r = parsed.lastRollback;
+    const attemptedAtMs = finiteNumber(parsed.lastRollback.attemptedAtMs);
     if (
-      typeof r.attemptedAtMs === "number"
-      && Number.isFinite(r.attemptedAtMs)
-      && typeof r.brokenVersion === "string"
-      && typeof r.ok === "boolean"
-      && typeof r.reason === "string"
+      attemptedAtMs !== null
+      && typeof parsed.lastRollback.brokenVersion === "string"
+      && typeof parsed.lastRollback.ok === "boolean"
+      && typeof parsed.lastRollback.reason === "string"
     ) {
       lastRollback = {
-        attemptedAtMs: r.attemptedAtMs,
-        brokenVersion: r.brokenVersion,
-        fallbackVersion: typeof r.fallbackVersion === "string" ? r.fallbackVersion : null,
-        ok: r.ok,
-        reason: r.reason,
-        ...(typeof r.detail === "string" ? { detail: r.detail } : {}),
+        attemptedAtMs,
+        brokenVersion: parsed.lastRollback.brokenVersion,
+        fallbackVersion: typeof parsed.lastRollback.fallbackVersion === "string" ? parsed.lastRollback.fallbackVersion : null,
+        ok: parsed.lastRollback.ok,
+        reason: parsed.lastRollback.reason,
+        ...(typeof parsed.lastRollback.detail === "string" ? { detail: parsed.lastRollback.detail } : {}),
       };
     }
   }
@@ -399,25 +385,33 @@ function parseRefereeState(raw: string): CrashRefereeState | null {
   return {
     schema: CRASH_REFEREE_SCHEMA_VERSION,
     strikes,
-    consumedEvidenceIds: consumedEvidenceIds.slice(-MAX_CONSUMED_EVIDENCE_IDS),
+    consumedEvidenceIds: stringList(parsed.consumedEvidenceIds).slice(-MAX_CONSUMED_EVIDENCE_IDS),
     quarantinedVersions,
     lastRollback,
   };
 }
 
-function errorCodeOf(error: unknown): string {
-  if (!error || typeof error !== "object") return "";
-  const code = (error as { code?: unknown }).code;
-  return typeof code === "string" ? code.toUpperCase() : "";
+function retryWindowsSyncLock(operation: () => void): void {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      operation();
+      return;
+    } catch (error) {
+      const waitMs = WINDOWS_LOCK_RETRY_WAITS_MS[attempt];
+      if (process.platform !== "win32" || !WINDOWS_TRANSIENT_LOCK_CODES.has(errorCodeOf(error)) || waitMs === undefined) {
+        throw error;
+      }
+      if (waitMs > 0) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
+      }
+    }
+  }
 }
 
 function writeTextAtomicDurableSync(filePath: string, content: string): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
-  const tempPath = path.join(
-    dir,
-    `.${path.basename(filePath)}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`,
-  );
+  const tempPath = path.join(dir, `.${path.basename(filePath)}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`);
   let fd: number | null = null;
   try {
     fd = fs.openSync(tempPath, "wx", 0o600);
@@ -425,30 +419,11 @@ function writeTextAtomicDurableSync(filePath: string, content: string): void {
     try {
       fs.fsyncSync(fd);
     } catch {
-      // Some filesystems do not support fsync; atomic rename still protects against torn JSON.
+      // Some filesystems do not support fsync; atomic rename still prevents torn JSON.
     }
     fs.closeSync(fd);
     fd = null;
-
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        fs.renameSync(tempPath, filePath);
-        break;
-      } catch (error) {
-        const code = errorCodeOf(error);
-        if (
-          process.platform !== "win32"
-          || !WINDOWS_TRANSIENT_RENAME_CODES.has(code)
-          || attempt >= WINDOWS_RENAME_RETRY_WAITS_MS.length
-        ) {
-          throw error;
-        }
-        const waitMs = WINDOWS_RENAME_RETRY_WAITS_MS[attempt]!;
-        if (waitMs > 0) {
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
-        }
-      }
-    }
+    retryWindowsSyncLock(() => fs.renameSync(tempPath, filePath));
 
     if (process.platform !== "win32") {
       let dirFd: number | null = null;
@@ -485,7 +460,7 @@ function writeTextAtomicDurableSync(filePath: string, content: string): void {
 }
 
 /** Default Node.js filesystem adapter with fsync + Windows transient lock retry. */
-export function createNodeCrashRefereeFileSystem(): CrashRefereeFileSystem {
+export function createNodeCrashRefereeFileSystem(logger?: CrashRefereeLogger | null): CrashRefereeFileSystem {
   return {
     readText(filePath: string): string | null {
       try {
@@ -498,18 +473,15 @@ export function createNodeCrashRefereeFileSystem(): CrashRefereeFileSystem {
     writeTextAtomic: writeTextAtomicDurableSync,
     removeFile(filePath: string): void {
       try {
-        fs.rmSync(filePath, { force: true });
-      } catch {
-        // Best-effort cleanup.
+        retryWindowsSyncLock(() => fs.rmSync(filePath, { force: true }));
+      } catch (error) {
+        logger?.warn("crashReferee.file_remove_failed", { filePath, error: errorMessageOf(error) });
       }
     },
   };
 }
 
-/**
- * Parse macOS `sysctl -n kern.boottime` output (`{ sec = 1700000000, usec = 123456 } ...`)
- * into a Unix epoch timestamp in milliseconds, or null if unparseable.
- */
+/** Parse macOS `sysctl -n kern.boottime` output into epoch milliseconds, or null if unparseable. */
 export function parseMacOsKernBootTimeMs(sysctlOutput: string): number | null {
   const match = /sec\s*=\s*(\d+)(?:,\s*usec\s*=\s*(\d+))?/i.exec(sysctlOutput);
   if (!match) return null;
@@ -558,8 +530,8 @@ export function resolveOsBootTimeMs(options: {
 
 /**
  * Check whether a macOS DiagnosticReports filename belongs to one of the
- * expected main-process app names (exact prefix boundary before `-`, `_`, or `.`,
- * excluding Electron helper processes like `ADE Helper (Renderer)`).
+ * expected main-process app names (prefix boundary `-`, `_`, or `.`, excluding
+ * Electron helper processes like `ADE Helper (Renderer)`).
  */
 export function matchesMacOsCrashReportName(
   fileName: string,
@@ -573,19 +545,12 @@ export function matchesMacOsCrashReportName(
     const prefix = name.toLowerCase();
     if (!lower.startsWith(prefix)) continue;
     const boundary = lower.charAt(prefix.length);
-    if (boundary === "-" || boundary === "_" || boundary === ".") {
-      return name;
-    }
+    if (boundary === "-" || boundary === "_" || boundary === ".") return name;
   }
   return null;
 }
 
-/**
- * Inspect the optional JSON header on line 1 of a macOS `.ips` report so
- * non-crash diagnostics (excessive wakeups, memory resource, spin reports)
- * are never miscounted as crashes. Returns `true` when the file is a crash
- * report or has no JSON header (legacy / synthetic `.ips`).
- */
+/** Filter out non-crash macOS `.ips` diagnostics (wakeups, spins, memory resource reports). */
 function isMacOsIpsCrashReport(filePath: string): boolean {
   if (!filePath.toLowerCase().endsWith(".ips")) return true;
   let fd: number | null = null;
@@ -594,12 +559,10 @@ function isMacOsIpsCrashReport(filePath: string): boolean {
     const buffer = Buffer.alloc(4096);
     const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, 0);
     if (bytesRead <= 0) return false;
-    const text = buffer.subarray(0, bytesRead).toString("utf8");
-    const firstLine = text.split(/\r?\n/, 1)[0]?.trim() ?? "";
+    const firstLine = buffer.subarray(0, bytesRead).toString("utf8").split(/\r?\n/, 1)[0]?.trim() ?? "";
     if (!firstLine.startsWith("{")) return true;
     const header = JSON.parse(firstLine) as { bug_type?: unknown };
-    if (header.bug_type === undefined || header.bug_type === null) return true;
-    return MACOS_CRASH_IPS_BUG_TYPES.has(String(header.bug_type).trim());
+    return header.bug_type == null || MACOS_CRASH_IPS_BUG_TYPES.has(String(header.bug_type).trim());
   } catch {
     return true;
   } finally {
@@ -614,23 +577,17 @@ function isMacOsIpsCrashReport(filePath: string): boolean {
 }
 
 export type NodeCrashEvidenceScannerOptions = {
-  /** Crashpad root directories (`completed/`, `pending/`, `reports/`, and the root itself are scanned for `.dmp`). */
+  /** Crashpad root dirs (`completed/`, `pending/`, `reports/`, and the root are scanned for `.dmp`). */
   crashpadDirs?: readonly string[];
-  /** macOS DiagnosticReports directories (defaults to `~/Library/Logs/DiagnosticReports` and `/Library/Logs/DiagnosticReports` on darwin). */
   macOsDiagnosticReportDirs?: readonly string[];
-  /** App main-process names matched against macOS `.ips` / `.crash` filenames (e.g. `["ADE", "DAEX"]`). */
+  /** Main-process names matched against macOS `.ips` / `.crash` filenames (e.g. `["ADE", "DAEX"]`). */
   appProcessNames?: readonly string[];
   platform?: NodeJS.Platform;
   homeDir?: string;
+  logger?: CrashRefereeLogger | null;
 };
 
-/**
- * Default OS crash-evidence scanner.
- *
- * Scans Crashpad minidumps (`.dmp` in `completed/`, `pending/`, `reports/`) on
- * all platforms, plus macOS DiagnosticReports (`.ips` / `.crash`) matching
- * `appProcessNames` on darwin.
- */
+/** Default OS crash-evidence scanner (Crashpad `.dmp` + macOS DiagnosticReports `.ips`/`.crash`). */
 export function createNodeCrashEvidenceScanner(
   options: NodeCrashEvidenceScannerOptions,
 ): CrashEvidenceScanner {
@@ -639,76 +596,64 @@ export function createNodeCrashEvidenceScanner(
   const appProcessNames = options.appProcessNames ?? [];
   const macDirs = options.macOsDiagnosticReportDirs ?? (
     platform === "darwin"
-      ? [
-        path.join(homeDir, "Library", "Logs", "DiagnosticReports"),
-        "/Library/Logs/DiagnosticReports",
-      ]
+      ? [path.join(homeDir, "Library", "Logs", "DiagnosticReports"), "/Library/Logs/DiagnosticReports"]
       : []
   );
+
+  const readDirOrEmpty = (dir: string): fs.Dirent[] => {
+    try {
+      return fs.readdirSync(dir, { withFileTypes: true });
+    } catch (error) {
+      if (errorCodeOf(error) !== "ENOENT") {
+        options.logger?.debug?.("crashReferee.evidence_dir_unreadable", { dir, error: errorMessageOf(error) });
+      }
+      return [];
+    }
+  };
 
   return {
     scanSince(sinceMs: number): CrashEvidence[] {
       const results: CrashEvidence[] = [];
       const seenPaths = new Set<string>();
 
-      const scanCrashpadDir = (dir: string) => {
-        let entries: fs.Dirent[];
+      const inspectFile = (fullPath: string): fs.Stats | null => {
+        if (seenPaths.has(fullPath)) return null;
+        seenPaths.add(fullPath);
         try {
-          entries = fs.readdirSync(dir, { withFileTypes: true });
+          const stat = fs.statSync(fullPath);
+          return stat.isFile() && stat.size > 0 && stat.mtimeMs >= sinceMs ? stat : null;
         } catch {
-          return;
-        }
-        for (const entry of entries) {
-          if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".dmp")) continue;
-          const fullPath = path.join(dir, entry.name);
-          if (seenPaths.has(fullPath)) continue;
-          seenPaths.add(fullPath);
-          let stat: fs.Stats;
-          try {
-            stat = fs.statSync(fullPath);
-          } catch {
-            continue;
-          }
-          if (!stat.isFile() || stat.size <= 0 || stat.mtimeMs < sinceMs) continue;
-          results.push({
-            id: `crashpad:${entry.name}:${stat.size}:${Math.trunc(stat.mtimeMs)}`,
-            kind: "crashpad_minidump",
-            path: fullPath,
-            timestampMs: stat.mtimeMs,
-          });
+          return null;
         }
       };
 
       for (const root of options.crashpadDirs ?? []) {
         if (!root) continue;
         for (const sub of [root, path.join(root, "completed"), path.join(root, "pending"), path.join(root, "reports")]) {
-          scanCrashpadDir(sub);
+          for (const entry of readDirOrEmpty(sub)) {
+            if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".dmp")) continue;
+            const fullPath = path.join(sub, entry.name);
+            const stat = inspectFile(fullPath);
+            if (!stat) continue;
+            results.push({
+              id: `crashpad:${entry.name}:${stat.size}:${Math.trunc(stat.mtimeMs)}`,
+              kind: "crashpad_minidump",
+              path: fullPath,
+              timestampMs: stat.mtimeMs,
+            });
+          }
         }
       }
 
       if (platform === "darwin" && appProcessNames.length > 0) {
         for (const dir of macDirs) {
-          let entries: fs.Dirent[];
-          try {
-            entries = fs.readdirSync(dir, { withFileTypes: true });
-          } catch {
-            continue;
-          }
-          for (const entry of entries) {
+          for (const entry of readDirOrEmpty(dir)) {
             if (!entry.isFile()) continue;
             const matchedProcess = matchesMacOsCrashReportName(entry.name, appProcessNames);
             if (!matchedProcess) continue;
             const fullPath = path.join(dir, entry.name);
-            if (seenPaths.has(fullPath)) continue;
-            seenPaths.add(fullPath);
-            let stat: fs.Stats;
-            try {
-              stat = fs.statSync(fullPath);
-            } catch {
-              continue;
-            }
-            if (!stat.isFile() || stat.size <= 0 || stat.mtimeMs < sinceMs) continue;
-            if (!isMacOsIpsCrashReport(fullPath)) continue;
+            const stat = inspectFile(fullPath);
+            if (!stat || !isMacOsIpsCrashReport(fullPath)) continue;
             results.push({
               id: `macos:${entry.name}:${stat.size}:${Math.trunc(stat.mtimeMs)}`,
               kind: "macos_crash_report",
@@ -726,18 +671,14 @@ export function createNodeCrashEvidenceScanner(
   };
 }
 
-/**
- * Create a quarantine writer that records quarantined versions into an
- * `update-policy.json` file (`skippedVersions` array + `quarantinedVersions`
- * metadata), preserving all unrelated keys in the file.
- */
+/** Quarantine writer updating `update-policy.json` (`skippedVersions` + metadata) while preserving other keys. */
 export function createUpdatePolicyQuarantineWriter(options: {
   policyPath: string;
   fs?: CrashRefereeFileSystem;
   versionsEqual?: (left: string, right: string) => boolean;
   logger?: CrashRefereeLogger | null;
 }): VersionQuarantineWriter {
-  const fileSystem = options.fs ?? createNodeCrashRefereeFileSystem();
+  const fileSystem = options.fs ?? createNodeCrashRefereeFileSystem(options.logger);
   const versionsEqual = options.versionsEqual ?? defaultVersionsEqual;
 
   return {
@@ -765,12 +706,7 @@ export function createUpdatePolicyQuarantineWriter(options: {
       }
 
       const quarantinedMap = isPlainObject(existing.quarantinedVersions)
-        ? { ...(existing.quarantinedVersions as Record<string, {
-          quarantinedAt: string;
-          reason: string;
-          strikeCount: number;
-          fallbackVersion: string | null;
-        }>) }
+        ? { ...(existing.quarantinedVersions as NonNullable<UpdatePolicyDocument["quarantinedVersions"]>) }
         : {};
       quarantinedMap[input.version] = {
         quarantinedAt: new Date(input.quarantinedAtMs).toISOString(),
@@ -779,24 +715,15 @@ export function createUpdatePolicyQuarantineWriter(options: {
         fallbackVersion: input.fallbackVersion,
       };
 
-      const next: UpdatePolicyDocument = {
-        ...existing,
-        skippedVersions: skipped,
-        quarantinedVersions: quarantinedMap,
-      };
+      const next: UpdatePolicyDocument = { ...existing, skippedVersions: skipped, quarantinedVersions: quarantinedMap };
       fileSystem.writeTextAtomic(options.policyPath, `${JSON.stringify(next, null, 2)}\n`);
     },
   };
 }
 
-/**
- * Create a pre-window crash referee instance.
- *
- * Pure with respect to all injected dependencies: deterministic in tests with
- * zero timers, sleeps, or Electron globals.
- */
+/** Create a pure, dependency-injected pre-window crash referee instance. */
 export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
-  const fileSystem = deps.fs ?? createNodeCrashRefereeFileSystem();
+  const fileSystem = deps.fs ?? createNodeCrashRefereeFileSystem(deps.logger);
   const nowMs = deps.nowMs ?? Date.now;
   const getOsBootTimeMs = deps.getOsBootTimeMs ?? (() => resolveOsBootTimeMs({ nowMs }));
   const versionsEqual = deps.versionsEqual ?? defaultVersionsEqual;
@@ -815,10 +742,8 @@ export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
 
   const readLaunchMarkerRaw = (): { exists: boolean; marker: LaunchMarker | null } => {
     const raw = fileSystem.readText(markerPath);
-    if (raw === null) return { exists: false, marker: null };
-    return { exists: true, marker: parseLaunchMarker(raw) };
+    return raw === null ? { exists: false, marker: null } : { exists: true, marker: parseLaunchMarker(raw) };
   };
-
   const readLaunchMarker = (): LaunchMarker | null => readLaunchMarkerRaw().marker;
 
   const readState = (): CrashRefereeState => {
@@ -844,70 +769,70 @@ export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
     fileSystem.writeTextAtomic(markerPath, `${JSON.stringify(marker, null, 2)}\n`);
   };
 
+  const makeMarker = (version: string, previousVersion: string | null, pid: number): LaunchMarker => {
+    const bootTime = getOsBootTimeMs();
+    return {
+      schema: CRASH_REFEREE_SCHEMA_VERSION,
+      version,
+      previousVersion,
+      startedAtMs: nowMs(),
+      osBootTimeMs: Number.isFinite(bootTime) ? bootTime : 0,
+      pid,
+      healthy: false,
+      healthyAtMs: null,
+    };
+  };
+
+  const evalResult = (
+    outcome: CrashEvaluationOutcome,
+    previousMarker: LaunchMarker | null,
+    evaluatedVersion: string | null,
+    strikes: number,
+    extra: Partial<Pick<CrashEvaluationResult, "evidence" | "quarantined" | "shouldRollback">> = {},
+  ): CrashEvaluationResult => ({
+    outcome,
+    previousMarker,
+    evaluatedVersion,
+    strikes,
+    threshold,
+    evidence: extra.evidence ?? [],
+    quarantined: extra.quarantined ?? false,
+    shouldRollback: extra.shouldRollback ?? false,
+  });
+
+  const strikesForVersion = (state: CrashRefereeState, version: string): number =>
+    state.strikes && versionsEqual(state.strikes.version, version) ? state.strikes.count : 0;
+
   const evaluatePreviousBoot = async (
     options: { currentVersion?: string | null } = {},
   ): Promise<CrashEvaluationResult> => {
-    const currentVersion = options.currentVersion?.trim() || null;
+    const currentVersion = nonEmptyString(options.currentVersion);
     const state = readState();
     const { exists, marker: previousMarker } = readLaunchMarkerRaw();
 
-    const resetStrikesIfVersionChanged = (): boolean => {
+    const resetStrikesIfVersionChanged = () => {
       if (currentVersion && state.strikes && !versionsEqual(state.strikes.version, currentVersion)) {
         state.strikes = null;
         writeState(state);
-        return true;
       }
-      return false;
     };
 
     if (!exists) {
       resetStrikesIfVersionChanged();
-      return {
-        outcome: "no_marker",
-        previousMarker: null,
-        evaluatedVersion: currentVersion,
-        strikes: state.strikes?.count ?? 0,
-        threshold,
-        evidence: [],
-        quarantined: false,
-        shouldRollback: false,
-      };
+      return evalResult("no_marker", null, currentVersion, state.strikes?.count ?? 0);
     }
-
     if (!previousMarker) {
       deps.logger?.warn("crashReferee.marker_corrupt", { markerPath });
       resetStrikesIfVersionChanged();
-      return {
-        outcome: "corrupt_marker",
-        previousMarker: null,
-        evaluatedVersion: currentVersion,
-        strikes: state.strikes?.count ?? 0,
-        threshold,
-        evidence: [],
-        quarantined: false,
-        shouldRollback: false,
-      };
+      return evalResult("corrupt_marker", null, currentVersion, state.strikes?.count ?? 0);
     }
-
-    // Previous boot finished cleanly: clear any leftover strikes for that version.
     if (previousMarker.healthy) {
       if (state.strikes !== null) {
         state.strikes = null;
         writeState(state);
       }
-      return {
-        outcome: "previous_boot_healthy",
-        previousMarker,
-        evaluatedVersion: previousMarker.version,
-        strikes: 0,
-        threshold,
-        evidence: [],
-        quarantined: false,
-        shouldRollback: false,
-      };
+      return evalResult("previous_boot_healthy", previousMarker, previousMarker.version, 0);
     }
-
-    // If a different version is now booting, reset consecutive strikes cleanly.
     if (currentVersion && !versionsEqual(previousMarker.version, currentVersion)) {
       if (state.strikes !== null) {
         state.strikes = null;
@@ -917,110 +842,60 @@ export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
         previousVersion: previousMarker.version,
         currentVersion,
       });
-      return {
-        outcome: "version_changed",
-        previousMarker,
-        evaluatedVersion: currentVersion,
-        strikes: 0,
-        threshold,
-        evidence: [],
-        quarantined: false,
-        shouldRollback: false,
-      };
+      return evalResult("version_changed", previousMarker, currentVersion, 0);
     }
 
-    // Condition 1: OS boot time check — discard unhealed marker across a host reboot.
+    // Condition 1: Discard unhealed marker across a host reboot.
     const currentOsBootTimeMs = getOsBootTimeMs();
+    const existingCount = strikesForVersion(state, previousMarker.version);
     if (!Number.isFinite(currentOsBootTimeMs)) {
-      deps.logger?.warn("crashReferee.os_boot_time_unavailable", {
-        markerVersion: previousMarker.version,
-      });
-      return {
-        outcome: "boot_time_unavailable",
-        previousMarker,
-        evaluatedVersion: previousMarker.version,
-        strikes: state.strikes && versionsEqual(state.strikes.version, previousMarker.version)
-          ? state.strikes.count
-          : 0,
-        threshold,
-        evidence: [],
-        quarantined: false,
-        shouldRollback: false,
-      };
+      deps.logger?.warn("crashReferee.os_boot_time_unavailable", { markerVersion: previousMarker.version });
+      return evalResult("boot_time_unavailable", previousMarker, previousMarker.version, existingCount);
     }
-
     if (previousMarker.startedAtMs < currentOsBootTimeMs) {
       deps.logger?.info("crashReferee.discarded_os_reboot", {
         version: previousMarker.version,
         startedAtMs: previousMarker.startedAtMs,
         currentOsBootTimeMs,
       });
-      return {
-        outcome: "os_rebooted",
-        previousMarker,
-        evaluatedVersion: previousMarker.version,
-        strikes: state.strikes && versionsEqual(state.strikes.version, previousMarker.version)
-          ? state.strikes.count
-          : 0,
-        threshold,
-        evidence: [],
-        quarantined: false,
-        shouldRollback: false,
-      };
+      return evalResult("os_rebooted", previousMarker, previousMarker.version, existingCount);
     }
 
-    // Condition 2: Require concrete crash evidence newer than `startedAtMs` that
-    // has not already been counted on an earlier boot.
-    const consumed = new Set(state.consumedEvidenceIds);
-    const scanned = await deps.crashEvidenceScanner.scanSince(previousMarker.startedAtMs);
-    const freshEvidence = scanned.filter(
-      (item) =>
-        Number.isFinite(item.timestampMs)
-        && item.timestampMs >= previousMarker.startedAtMs
-        && !consumed.has(item.id),
-    );
+    // Condition 2: Require concrete, unconsumed crash evidence newer than `startedAtMs`.
+    let scanned: readonly CrashEvidence[];
+    try {
+      scanned = await deps.crashEvidenceScanner.scanSince(previousMarker.startedAtMs);
+    } catch (error) {
+      deps.logger?.warn("crashReferee.evidence_scan_failed", {
+        version: previousMarker.version,
+        error: errorMessageOf(error),
+      });
+      return evalResult("no_crash_evidence", previousMarker, previousMarker.version, existingCount);
+    }
 
+    const consumed = new Set(state.consumedEvidenceIds);
+    const freshEvidence = scanned.filter(
+      (item) => Number.isFinite(item.timestampMs) && item.timestampMs >= previousMarker.startedAtMs && !consumed.has(item.id),
+    );
     if (freshEvidence.length === 0) {
       deps.logger?.info("crashReferee.discarded_no_evidence", {
         version: previousMarker.version,
         startedAtMs: previousMarker.startedAtMs,
       });
-      return {
-        outcome: "no_crash_evidence",
-        previousMarker,
-        evaluatedVersion: previousMarker.version,
-        strikes: state.strikes && versionsEqual(state.strikes.version, previousMarker.version)
-          ? state.strikes.count
-          : 0,
-        threshold,
-        evidence: [],
-        quarantined: false,
-        shouldRollback: false,
-      };
+      return evalResult("no_crash_evidence", previousMarker, previousMarker.version, existingCount);
     }
 
     // Condition 3: Consecutive strikes for this exact version.
-    const sameVersionPrior = state.strikes && versionsEqual(state.strikes.version, previousMarker.version)
-      ? state.strikes
-      : null;
+    const sameVersionPrior = state.strikes && versionsEqual(state.strikes.version, previousMarker.version) ? state.strikes : null;
     const nextCount = (sameVersionPrior?.count ?? 0) + 1;
-    const latestCrashAtMs = freshEvidence.reduce(
-      (max, entry) => (entry.timestampMs > max ? entry.timestampMs : max),
-      previousMarker.startedAtMs,
-    );
+    const latestCrashAtMs = freshEvidence.reduce((max, entry) => Math.max(max, entry.timestampMs), previousMarker.startedAtMs);
     const newIds = freshEvidence.map((entry) => entry.id);
     const mergedEvidenceIds = [...(sameVersionPrior?.evidenceIds ?? []), ...newIds];
 
-    state.strikes = {
-      version: previousMarker.version,
-      count: nextCount,
-      lastCrashAtMs: latestCrashAtMs,
-      evidenceIds: mergedEvidenceIds,
-    };
+    state.strikes = { version: previousMarker.version, count: nextCount, lastCrashAtMs: latestCrashAtMs, evidenceIds: mergedEvidenceIds };
     state.consumedEvidenceIds = [...state.consumedEvidenceIds, ...newIds].slice(-MAX_CONSUMED_EVIDENCE_IDS);
 
-    const reachedThreshold = nextCount >= threshold;
-    if (reachedThreshold) {
+    if (nextCount >= threshold) {
       const quarantinedAtMs = nowMs();
       const reason = `pre_window_crash_threshold_reached:${nextCount}`;
       const record: QuarantinedVersionRecord = {
@@ -1031,14 +906,9 @@ export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
         reason,
         evidenceIds: mergedEvidenceIds,
       };
-      const existingIdx = state.quarantinedVersions.findIndex((entry) =>
-        versionsEqual(entry.version, previousMarker.version),
-      );
-      if (existingIdx >= 0) {
-        state.quarantinedVersions[existingIdx] = record;
-      } else {
-        state.quarantinedVersions.push(record);
-      }
+      const existingIdx = state.quarantinedVersions.findIndex((entry) => versionsEqual(entry.version, previousMarker.version));
+      if (existingIdx >= 0) state.quarantinedVersions[existingIdx] = record;
+      else state.quarantinedVersions.push(record);
       writeState(state);
 
       if (quarantineWriter) {
@@ -1053,7 +923,7 @@ export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
         } catch (error) {
           deps.logger?.warn("crashReferee.quarantine_policy_write_failed", {
             version: previousMarker.version,
-            error: error instanceof Error ? error.message : String(error),
+            error: errorMessageOf(error),
           });
         }
       }
@@ -1065,17 +935,11 @@ export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
         threshold,
         evidenceCount: freshEvidence.length,
       });
-
-      return {
-        outcome: "threshold_reached",
-        previousMarker,
-        evaluatedVersion: previousMarker.version,
-        strikes: nextCount,
-        threshold,
+      return evalResult("threshold_reached", previousMarker, previousMarker.version, nextCount, {
         evidence: freshEvidence,
         quarantined: true,
         shouldRollback: true,
-      };
+      });
     }
 
     writeState(state);
@@ -1085,17 +949,7 @@ export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
       threshold,
       evidenceCount: freshEvidence.length,
     });
-
-    return {
-      outcome: "crash_strike_recorded",
-      previousMarker,
-      evaluatedVersion: previousMarker.version,
-      strikes: nextCount,
-      threshold,
-      evidence: freshEvidence,
-      quarantined: false,
-      shouldRollback: false,
-    };
+    return evalResult("crash_strike_recorded", previousMarker, previousMarker.version, nextCount, { evidence: freshEvidence });
   };
 
   const beginBoot = async (input: BeginBootInput): Promise<BeginBootDecision> => {
@@ -1103,15 +957,10 @@ export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
     const evaluation = await evaluatePreviousBoot({ currentVersion: version });
 
     if (evaluation.shouldRollback) {
-      const fallbackVersion = evaluation.previousMarker?.previousVersion ?? input.previousVersion?.trim() ?? null;
+      const fallbackVersion = evaluation.previousMarker?.previousVersion ?? nonEmptyString(input.previousVersion);
       let rollbackResult: CrashRollbackResult;
       if (!deps.rollbackRunner) {
-        rollbackResult = {
-          ok: false,
-          rolledBack: false,
-          reason: "no_rollback_runner",
-          detail: "No rollback runner was configured.",
-        };
+        rollbackResult = { ok: false, rolledBack: false, reason: "no_rollback_runner", detail: "No rollback runner was configured." };
       } else {
         try {
           rollbackResult = await deps.rollbackRunner.executeRollback({
@@ -1121,12 +970,7 @@ export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
             evidence: evaluation.evidence,
           });
         } catch (error) {
-          rollbackResult = {
-            ok: false,
-            rolledBack: false,
-            reason: "rollback_runner_threw",
-            detail: error instanceof Error ? error.message : String(error),
-          };
+          rollbackResult = { ok: false, rolledBack: false, reason: "rollback_runner_threw", detail: errorMessageOf(error) };
         }
       }
 
@@ -1140,7 +984,6 @@ export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
         ...(rollbackResult.detail ? { detail: rollbackResult.detail } : {}),
       };
       if (rollbackResult.ok && rollbackResult.rolledBack) {
-        // Clear strikes and marker so the restored fallback version starts clean.
         state.strikes = null;
         writeState(state);
         fileSystem.removeFile?.(markerPath);
@@ -1149,12 +992,7 @@ export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
           fallbackVersion,
           restoredVersion: rollbackResult.restoredVersion ?? fallbackVersion,
         });
-        return {
-          action: "rolled_back",
-          evaluation,
-          marker: null,
-          rollbackResult,
-        };
+        return { action: "rolled_back", evaluation, marker: null, rollbackResult };
       }
 
       writeState(state);
@@ -1164,52 +1002,18 @@ export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
         reason: rollbackResult.reason,
         detail: rollbackResult.detail,
       });
-
-      // Rollback could not proceed (e.g. corrupted/missing fallback payload).
-      // Write a marker for the continuing attempt so the launch stays observable.
-      const bootTime = getOsBootTimeMs();
-      const marker: LaunchMarker = {
-        schema: CRASH_REFEREE_SCHEMA_VERSION,
-        version,
-        previousVersion: fallbackVersion,
-        startedAtMs: nowMs(),
-        osBootTimeMs: Number.isFinite(bootTime) ? bootTime : 0,
-        pid: input.pid,
-        healthy: false,
-        healthyAtMs: null,
-      };
+      const marker = makeMarker(version, fallbackVersion, input.pid);
       writeMarker(marker);
-      return {
-        action: "rollback_failed",
-        evaluation,
-        marker,
-        rollbackResult,
-      };
+      return { action: "rollback_failed", evaluation, marker, rollbackResult };
     }
 
     const inheritedPrevious =
       evaluation.previousMarker && versionsEqual(evaluation.previousMarker.version, version)
         ? evaluation.previousMarker.previousVersion
         : null;
-    const previousVersion = input.previousVersion?.trim() || inheritedPrevious;
-    const bootTime = getOsBootTimeMs();
-    const marker: LaunchMarker = {
-      schema: CRASH_REFEREE_SCHEMA_VERSION,
-      version,
-      previousVersion,
-      startedAtMs: nowMs(),
-      osBootTimeMs: Number.isFinite(bootTime) ? bootTime : 0,
-      pid: input.pid,
-      healthy: false,
-      healthyAtMs: null,
-    };
+    const marker = makeMarker(version, nonEmptyString(input.previousVersion) ?? inheritedPrevious, input.pid);
     writeMarker(marker);
-    return {
-      action: "continue",
-      evaluation,
-      marker,
-      rollbackResult: null,
-    };
+    return { action: "continue", evaluation, marker, rollbackResult: null };
   };
 
   const markBootHealthy = (options: { version?: string; pid?: number } = {}): LaunchMarker | null => {
@@ -1218,11 +1022,7 @@ export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
     if (options.version && !versionsEqual(existing.version, options.version)) return existing;
     if (options.pid !== undefined && existing.pid !== options.pid) return existing;
 
-    const updated: LaunchMarker = {
-      ...existing,
-      healthy: true,
-      healthyAtMs: nowMs(),
-    };
+    const updated: LaunchMarker = { ...existing, healthy: true, healthyAtMs: nowMs() };
     writeMarker(updated);
 
     const state = readState();

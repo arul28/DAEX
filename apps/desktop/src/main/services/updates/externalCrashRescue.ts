@@ -16,22 +16,15 @@ import {
 } from "./crashReferee";
 
 /**
- * External crash rescue cache, probation manager, verifier, and rollback runner.
+ * External crash rescue cache, probation manager, fail-closed verifier, and rollback runner.
  *
  * Lives STRICTLY OUTSIDE the app bundle / install directory:
  * - macOS / Linux: `~/.ade/rescue/` (or `<ADE_HOME>/rescue/`)
  * - Windows:       `%LOCALAPPDATA%\ADE\rescue\` (never `%TEMP%`, never install dir)
  *
- * Why external:
- * - On macOS, writing over a signed `ADE.app` from a binary inside `ADE.app`
- *   triggers code-signature invalidation and kills the process mid-swap.
- * - On Windows, executing a rescue helper or holding payloads inside the
- *   install directory creates file locks that cause NSIS to fail or abort.
- *
  * Every fallback payload is integrity-verified (SHA-512) and cryptographically
- * signature-verified (macOS `codesign` + Team ID + bundle ID; Windows
- * Authenticode `Valid` + pinned publisher subject) fail-closed before any
- * rollback mutation is permitted.
+ * signature-verified (macOS `codesign` + Team ID + bundle ID + version; Windows
+ * Authenticode `Valid` + pinned publisher subject) fail-closed before rollback.
  */
 
 export const EXTERNAL_RESCUE_SCHEMA_VERSION = 1 as const;
@@ -55,10 +48,7 @@ const RESCUE_WINDOWS_TOOL_REL: Record<RescueWindowsTool, string> = {
   powershell: path.win32.join("WindowsPowerShell", "v1.0", "powershell.exe"),
 };
 
-/**
- * Resolve `cmd.exe` / `powershell.exe` through the kernel's `SystemRoot` alias
- * rather than PATH / `SystemRoot` env vars, matching `trustedWindowsTools.ts`.
- */
+/** Resolve `cmd.exe` / `powershell.exe` through the kernel's `SystemRoot` alias (never PATH). */
 function resolveTrustedSystem32Tool(tool: RescueWindowsTool, platform: NodeJS.Platform): string {
   const relPath = RESCUE_WINDOWS_TOOL_REL[tool];
   const kernelPath = path.win32.join(TRUSTED_WINDOWS_SYSTEM32_KERNEL_ROOT, relPath);
@@ -85,17 +75,8 @@ function resolveTrustedSystem32Tool(tool: RescueWindowsTool, platform: NodeJS.Pl
 }
 
 export type RescueSignaturePin =
-  | {
-    kind: "macos_codesign";
-    teamId: string;
-    bundleId: string;
-    /** Bundle filename inside the expanded ZIP (default: `ADE.app`). */
-    appBundleName?: string;
-  }
-  | {
-    kind: "windows_authenticode";
-    publisherSubject: string;
-  };
+  | { kind: "macos_codesign"; teamId: string; bundleId: string; appBundleName?: string }
+  | { kind: "windows_authenticode"; publisherSubject: string };
 
 export type CachedRescuePayload = {
   schema: typeof EXTERNAL_RESCUE_SCHEMA_VERSION;
@@ -105,7 +86,6 @@ export type CachedRescuePayload = {
   /** Basename inside `<rescueDir>/payloads/`; never a relative or absolute path. */
   fileName: string;
   sizeBytes: number;
-  /** Base64-encoded SHA-512 digest matching electron-updater manifests. */
   sha512Base64: string;
   signaturePin: RescueSignaturePin;
   cachedAtMs: number;
@@ -128,11 +108,7 @@ export type ExternalRescueManifest = {
   updatedAtMs: number;
 };
 
-export type RescueCommandResult = {
-  status: number | null;
-  stdout: string;
-  stderr: string;
-};
+export type RescueCommandResult = { status: number | null; stdout: string; stderr: string };
 
 export type RescueCommandRunner = (
   command: string,
@@ -164,11 +140,7 @@ export type VerifyFallbackPayloadResult =
     expandedAppPath?: string;
     cleanupStaging?: () => Promise<void>;
   }
-  | {
-    ok: false;
-    reason: RescueVerificationFailureReason;
-    detail: string;
-  };
+  | { ok: false; reason: RescueVerificationFailureReason; detail: string };
 
 export type StageFallbackPayloadInput = {
   version: string;
@@ -176,25 +148,15 @@ export type StageFallbackPayloadInput = {
   expectedSha512Base64: string;
   signaturePin: RescueSignaturePin;
   arch?: string;
-  /** Optional newly installed version immediately entering probation. */
   candidateVersion?: string | null;
   soakDurationMs?: number;
 };
 
 export type StageFallbackPayloadResult =
-  | {
-    ok: true;
-    payload: CachedRescuePayload;
-    probation: ProbationState | null;
-  }
+  | { ok: true; payload: CachedRescuePayload; probation: ProbationState | null }
   | {
     ok: false;
-    reason:
-      | "rescue_inside_install_dir"
-      | "source_missing"
-      | "insufficient_space"
-      | "checksum_mismatch"
-      | "stage_failed";
+    reason: "rescue_inside_install_dir" | "source_missing" | "insufficient_space" | "checksum_mismatch" | "stage_failed";
     detail: string;
     availableBytes?: number;
     requiredBytes?: number;
@@ -208,9 +170,7 @@ export type RescueGcResult = {
 };
 
 export type ExternalCrashRescueDeps = {
-  /** Directory strictly outside `installDir` (see `resolveExternalRescueDir`). */
   rescueDir: string;
-  /** Installed app bundle (`.../ADE.app` on macOS) or install directory on Windows. */
   installDir: string;
   platform?: NodeJS.Platform;
   arch?: string;
@@ -228,7 +188,7 @@ export type ExternalCrashRescueDeps = {
     installerPath: string;
     installerArgs: string[];
     env: NodeJS.ProcessEnv;
-  }) => Promise<{ ok: boolean; detail?: string }>;
+  }) => Promise<{ ok: boolean; detail?: string; code?: string }>;
   relaunchMacApp?: (appPath: string) => Promise<{ ok: boolean; detail?: string }>;
   versionsEqual?: (left: string, right: string) => boolean;
   logger?: CrashRefereeLogger | null;
@@ -241,19 +201,18 @@ export type ExternalCrashRescue = {
   readonly payloadsDir: string;
   readManifest: () => ExternalRescueManifest;
   stageFallbackPayload: (input: StageFallbackPayloadInput) => Promise<StageFallbackPayloadResult>;
-  beginProbation: (input: {
-    candidateVersion: string;
-    fallbackVersion: string;
-    soakDurationMs?: number;
-  }) => Promise<ProbationState>;
+  beginProbation: (input: { candidateVersion: string; fallbackVersion: string; soakDurationMs?: number }) => Promise<ProbationState>;
   recordHealthyLaunch: (input: { version: string }) => Promise<ProbationState | null>;
   isInProbation: (atMs?: number) => boolean;
   gcExpiredPayloads: (options?: { force?: boolean }) => Promise<RescueGcResult>;
-  verifyFallbackPayload: (options?: {
-    expectedVersion?: string | null;
-    keepExpandedForSwap?: boolean;
-  }) => Promise<VerifyFallbackPayloadResult>;
+  verifyFallbackPayload: (options?: { expectedVersion?: string | null; keepExpandedForSwap?: boolean }) => Promise<VerifyFallbackPayloadResult>;
   executeRollback: (request: CrashRollbackRequest) => Promise<CrashRollbackResult>;
+};
+
+type FileLockRetryOptions = {
+  backoffMs?: readonly number[];
+  sleep?: (ms: number) => Promise<void>;
+  onRetry?: (attempt: number, code: string, waitMs: number) => void;
 };
 
 function errorCodeOf(error: unknown): string {
@@ -295,10 +254,7 @@ export function isPathInsideDir(
   return rel === "" || (!rel.startsWith("..") && !impl.isAbsolute(rel));
 }
 
-/**
- * Enforce that `rescueDir` lives strictly outside `installDir` (and does not
- * contain `installDir`). Protects macOS code signatures and Windows NSIS locks.
- */
+/** Enforce that `rescueDir` lives strictly outside `installDir` (and does not contain `installDir`). */
 export function assertRescueDirOutsideInstallDir(
   rescueDir: string,
   installDir: string,
@@ -316,11 +272,7 @@ export function assertRescueDirOutsideInstallDir(
   return { ok: true };
 }
 
-/**
- * Resolve the external rescue directory strictly outside the app bundle / install folder:
- * - Windows: `%LOCALAPPDATA%\ADE\rescue` (or `rescue-alpha`)
- * - macOS / Linux: `<adeHome>/rescue` (`~/.ade/rescue` / `~/.daex/rescue`)
- */
+/** Resolve the external rescue directory strictly outside the app bundle / install folder. */
 export function resolveExternalRescueDir(options: {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
@@ -334,33 +286,20 @@ export function resolveExternalRescueDir(options: {
   if (platform === "win32") {
     const localAppData = env.LOCALAPPDATA?.trim()
       || path.win32.join(options.homeDir ?? os.homedir(), "AppData", "Local");
-    const folderName = channel === "alpha" ? "rescue-alpha" : "rescue";
-    return path.win32.join(localAppData, "ADE", folderName);
+    return path.win32.join(localAppData, "ADE", channel === "alpha" ? "rescue-alpha" : "rescue");
   }
-  if (options.adeHome?.trim()) {
-    return path.posix.join(options.adeHome.trim(), "rescue");
-  }
-  if (env.ADE_HOME?.trim()) {
-    return path.posix.join(env.ADE_HOME.trim(), "rescue");
-  }
+  if (options.adeHome?.trim()) return path.posix.join(options.adeHome.trim(), "rescue");
+  if (env.ADE_HOME?.trim()) return path.posix.join(env.ADE_HOME.trim(), "rescue");
   if (options.homeDir?.trim()) {
-    const homeFolder = channel === "alpha" ? ".ade-alpha" : ".ade";
-    return path.posix.join(options.homeDir.trim(), homeFolder, "rescue");
+    return path.posix.join(options.homeDir.trim(), channel === "alpha" ? ".ade-alpha" : ".ade", "rescue");
   }
   return path.join(resolveDefaultAdeHome(channel === "alpha" ? "alpha" : null), "rescue");
 }
 
-/**
- * Retry a filesystem or installer launch operation when Windows Defender / AV
- * holds a transient `EBUSY`, `EPERM`, or `EACCES` lock.
- */
+/** Retry a filesystem or installer launch operation on transient Windows AV `EBUSY`/`EPERM`/`EACCES` locks. */
 export async function retryOnFileLock<T>(
   operation: () => Promise<T> | T,
-  options: {
-    backoffMs?: readonly number[];
-    sleep?: (ms: number) => Promise<void>;
-    onRetry?: (attempt: number, code: string, waitMs: number) => void;
-  } = {},
+  options: FileLockRetryOptions = {},
 ): Promise<T> {
   const backoff = options.backoffMs ?? DEFAULT_FILE_LOCK_BACKOFF_MS;
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -369,14 +308,10 @@ export async function retryOnFileLock<T>(
       return await operation();
     } catch (error) {
       const code = errorCodeOf(error);
-      if (!TRANSIENT_FILE_LOCK_CODES.has(code) || attempt >= backoff.length) {
-        throw error;
-      }
-      const waitMs = backoff[attempt]!;
+      const waitMs = backoff[attempt];
+      if (!TRANSIENT_FILE_LOCK_CODES.has(code) || waitMs === undefined) throw error;
       options.onRetry?.(attempt + 1, code, waitMs);
-      if (waitMs > 0) {
-        await sleep(waitMs);
-      }
+      if (waitMs > 0) await sleep(waitMs);
     }
   }
 }
@@ -395,8 +330,7 @@ export async function computeFileSha512Base64(filePath: string): Promise<string>
 function sha512MatchesConstantTime(actualBase64: string, expectedBase64: string): boolean {
   const a = Buffer.from(actualBase64.trim(), "utf8");
   const b = Buffer.from(expectedBase64.trim(), "utf8");
-  if (a.length === 0 || a.length !== b.length) return false;
-  return timingSafeEqual(a, b);
+  return a.length > 0 && a.length === b.length && timingSafeEqual(a, b);
 }
 
 function sanitizePayloadFileName(version: string, sourcePath: string): string {
@@ -416,37 +350,33 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
 function parseSignaturePin(value: unknown): RescueSignaturePin | null {
   if (!isPlainObject(value)) return null;
   if (value.kind === "macos_codesign") {
-    if (typeof value.teamId !== "string" || !value.teamId.trim()) return null;
-    if (typeof value.bundleId !== "string" || !value.bundleId.trim()) return null;
-    return {
-      kind: "macos_codesign",
-      teamId: value.teamId.trim(),
-      bundleId: value.bundleId.trim(),
-      ...(typeof value.appBundleName === "string" && value.appBundleName.trim()
-        ? { appBundleName: value.appBundleName.trim() }
-        : {}),
-    };
+    const teamId = nonEmptyString(value.teamId);
+    const bundleId = nonEmptyString(value.bundleId);
+    if (!teamId || !bundleId) return null;
+    const appBundleName = nonEmptyString(value.appBundleName);
+    if (appBundleName && !isSafePayloadBasename(appBundleName)) return null;
+    return { kind: "macos_codesign", teamId, bundleId, ...(appBundleName ? { appBundleName } : {}) };
   }
   if (value.kind === "windows_authenticode") {
-    if (typeof value.publisherSubject !== "string" || !value.publisherSubject.trim()) return null;
-    return {
-      kind: "windows_authenticode",
-      publisherSubject: value.publisherSubject.trim(),
-    };
+    const publisherSubject = nonEmptyString(value.publisherSubject);
+    return publisherSubject ? { kind: "windows_authenticode", publisherSubject } : null;
   }
   return null;
 }
 
 function emptyManifest(nowMs: number): ExternalRescueManifest {
-  return {
-    schema: EXTERNAL_RESCUE_SCHEMA_VERSION,
-    fallbackPayload: null,
-    probation: null,
-    updatedAtMs: nowMs,
-  };
+  return { schema: EXTERNAL_RESCUE_SCHEMA_VERSION, fallbackPayload: null, probation: null, updatedAtMs: nowMs };
 }
 
 function parseManifest(raw: string, fallbackNowMs: number): ExternalRescueManifest | null {
@@ -461,28 +391,28 @@ function parseManifest(raw: string, fallbackNowMs: number): ExternalRescueManife
   let fallbackPayload: CachedRescuePayload | null = null;
   if (isPlainObject(parsed.fallbackPayload)) {
     const p = parsed.fallbackPayload;
+    const version = nonEmptyString(p.version);
+    const sha512Base64 = nonEmptyString(p.sha512Base64);
+    const sizeBytes = finiteNumber(p.sizeBytes);
+    const cachedAtMs = finiteNumber(p.cachedAtMs);
     const pin = parseSignaturePin(p.signaturePin);
     if (
       p.schema === EXTERNAL_RESCUE_SCHEMA_VERSION
-      && typeof p.version === "string" && p.version.trim()
-      && typeof p.platform === "string"
-      && typeof p.arch === "string"
+      && version && sha512Base64 && pin
+      && typeof p.platform === "string" && typeof p.arch === "string"
       && typeof p.fileName === "string" && isSafePayloadBasename(p.fileName)
-      && typeof p.sizeBytes === "number" && Number.isFinite(p.sizeBytes) && p.sizeBytes > 0
-      && typeof p.sha512Base64 === "string" && p.sha512Base64.trim()
-      && typeof p.cachedAtMs === "number" && Number.isFinite(p.cachedAtMs)
-      && pin !== null
+      && sizeBytes !== null && sizeBytes > 0 && cachedAtMs !== null
     ) {
       fallbackPayload = {
         schema: EXTERNAL_RESCUE_SCHEMA_VERSION,
-        version: p.version.trim(),
+        version,
         platform: p.platform as NodeJS.Platform,
         arch: p.arch,
         fileName: p.fileName,
-        sizeBytes: p.sizeBytes,
-        sha512Base64: p.sha512Base64.trim(),
+        sizeBytes,
+        sha512Base64,
         signaturePin: pin,
-        cachedAtMs: p.cachedAtMs,
+        cachedAtMs,
       };
     }
   }
@@ -490,23 +420,19 @@ function parseManifest(raw: string, fallbackNowMs: number): ExternalRescueManife
   let probation: ProbationState | null = null;
   if (isPlainObject(parsed.probation)) {
     const pr = parsed.probation;
-    if (
-      typeof pr.candidateVersion === "string" && pr.candidateVersion.trim()
-      && typeof pr.fallbackVersion === "string" && pr.fallbackVersion.trim()
-      && typeof pr.startedAtMs === "number" && Number.isFinite(pr.startedAtMs)
-      && typeof pr.soakDurationMs === "number" && Number.isFinite(pr.soakDurationMs) && pr.soakDurationMs >= 0
-      && typeof pr.passed === "boolean"
-    ) {
+    const candidateVersion = nonEmptyString(pr.candidateVersion);
+    const fallbackVersion = nonEmptyString(pr.fallbackVersion);
+    const startedAtMs = finiteNumber(pr.startedAtMs);
+    const soakDurationMs = finiteNumber(pr.soakDurationMs);
+    if (candidateVersion && fallbackVersion && startedAtMs !== null && soakDurationMs !== null && soakDurationMs >= 0 && typeof pr.passed === "boolean") {
       probation = {
-        candidateVersion: pr.candidateVersion.trim(),
-        fallbackVersion: pr.fallbackVersion.trim(),
-        startedAtMs: pr.startedAtMs,
-        soakDurationMs: pr.soakDurationMs,
-        firstHealthyLaunchAtMs: typeof pr.firstHealthyLaunchAtMs === "number" && Number.isFinite(pr.firstHealthyLaunchAtMs)
-          ? pr.firstHealthyLaunchAtMs
-          : null,
+        candidateVersion,
+        fallbackVersion,
+        startedAtMs,
+        soakDurationMs,
+        firstHealthyLaunchAtMs: finiteNumber(pr.firstHealthyLaunchAtMs),
         passed: pr.passed,
-        passedAtMs: typeof pr.passedAtMs === "number" && Number.isFinite(pr.passedAtMs) ? pr.passedAtMs : null,
+        passedAtMs: finiteNumber(pr.passedAtMs),
       };
     }
   }
@@ -515,9 +441,7 @@ function parseManifest(raw: string, fallbackNowMs: number): ExternalRescueManife
     schema: EXTERNAL_RESCUE_SCHEMA_VERSION,
     fallbackPayload,
     probation,
-    updatedAtMs: typeof parsed.updatedAtMs === "number" && Number.isFinite(parsed.updatedAtMs)
-      ? parsed.updatedAtMs
-      : fallbackNowMs,
+    updatedAtMs: finiteNumber(parsed.updatedAtMs) ?? fallbackNowMs,
   };
 }
 
@@ -538,7 +462,7 @@ const defaultCommandRunner: RescueCommandRunner = (command, args, options = {}) 
 async function writeFileAtomicWithRetry(
   filePath: string,
   content: string,
-  retryOpts: { backoffMs: readonly number[]; sleep: (ms: number) => Promise<void> },
+  retryOpts: FileLockRetryOptions,
 ): Promise<void> {
   const dir = path.dirname(filePath);
   await fsp.mkdir(dir, { recursive: true });
@@ -558,72 +482,56 @@ async function writeFileAtomicWithRetry(
   }
 }
 
+function spawnDetached(
+  command: string,
+  args: string[],
+  options: { env?: NodeJS.ProcessEnv; windowsVerbatimArguments?: boolean },
+): Promise<{ ok: boolean; detail?: string; code?: string }> {
+  const child = spawn(command, args, {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+    ...(options.env ? { env: options.env } : {}),
+    ...(options.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+  });
+  return new Promise((resolve) => {
+    let settled = false;
+    child.once("error", (error) => {
+      if (settled) return;
+      settled = true;
+      const code = errorCodeOf(error);
+      resolve({ ok: false, detail: errorMessageOf(error), ...(code ? { code } : {}) });
+    });
+    child.once("spawn", () => {
+      if (settled) return;
+      settled = true;
+      child.unref();
+      resolve({ ok: true });
+    });
+  });
+}
+
 function defaultLaunchWindowsInstaller(
   resolveTool: (tool: RescueWindowsTool) => string,
 ): NonNullable<ExternalCrashRescueDeps["launchWindowsInstaller"]> {
   return async ({ installerPath, installerArgs, env }) => {
-    // Launch detached through System32 cmd `start` so NSIS runs in its own job
-    // outside Electron's kill-on-close job object and survives app exit.
-    const argString = installerArgs.join(" ");
-    const commandLine = `/d /v:on /s /c "start "" "!ADE_RESCUE_INSTALLER!" ${argString}"`;
-    const child = spawn(resolveTool("cmd"), [commandLine], {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: true,
+    const commandLine = `/d /v:on /s /c "start "" "!ADE_RESCUE_INSTALLER!" ${installerArgs.join(" ")}"`;
+    return await spawnDetached(resolveTool("cmd"), [commandLine], {
       windowsVerbatimArguments: true,
-      env: {
-        ...env,
-        ADE_RESCUE_INSTALLER: installerPath,
-      },
-    });
-    return await new Promise<{ ok: boolean; detail?: string }>((resolve) => {
-      let settled = false;
-      child.once("error", (error) => {
-        if (settled) return;
-        settled = true;
-        resolve({ ok: false, detail: errorMessageOf(error) });
-      });
-      child.once("spawn", () => {
-        if (settled) return;
-        settled = true;
-        child.unref();
-        resolve({ ok: true });
-      });
+      env: { ...env, ADE_RESCUE_INSTALLER: installerPath },
     });
   };
 }
 
-function defaultRelaunchMacApp(): NonNullable<ExternalCrashRescueDeps["relaunchMacApp"]> {
-  return async (appPath) => {
-    const child = spawn("/usr/bin/open", ["-n", appPath], {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: true,
-    });
-    return await new Promise<{ ok: boolean; detail?: string }>((resolve) => {
-      let settled = false;
-      child.once("error", (error) => {
-        if (settled) return;
-        settled = true;
-        resolve({ ok: false, detail: errorMessageOf(error) });
-      });
-      child.once("spawn", () => {
-        if (settled) return;
-        settled = true;
-        child.unref();
-        resolve({ ok: true });
-      });
-    });
-  };
+function verifyFail(reason: RescueVerificationFailureReason, detail: string): VerifyFallbackPayloadResult {
+  return { ok: false, reason, detail };
 }
 
-/**
- * Create an external crash-rescue manager.
- *
- * Manages the out-of-bundle last-known-good payload cache, probation/soak GC
- * protection, fail-closed SHA-512 + platform signature verification, and
- * rollback execution.
- */
+function rollbackFail(reason: string, detail: string): CrashRollbackResult {
+  return { ok: false, rolledBack: false, reason, detail };
+}
+
+/** Create an external crash-rescue manager. */
 export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): ExternalCrashRescue {
   const platform = deps.platform ?? process.platform;
   const arch = deps.arch ?? process.arch;
@@ -637,86 +545,64 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
   const macBundleInfoReader = deps.readMacBundleInfo ?? readMacAppBundleInfo;
   const resolveWinTool = deps.resolveWindowsTool ?? ((tool) => resolveTrustedSystem32Tool(tool, platform));
   const launchWinInstaller = deps.launchWindowsInstaller ?? defaultLaunchWindowsInstaller(resolveWinTool);
-  const relaunchMac = deps.relaunchMacApp ?? defaultRelaunchMacApp();
+  const relaunchMac = deps.relaunchMacApp ?? ((appPath) => spawnDetached("/usr/bin/open", ["-n", appPath], {}));
   const versionsEqual = deps.versionsEqual ?? defaultVersionsEqual;
-  const retryOpts = { backoffMs, sleep };
+  const retryOpts: FileLockRetryOptions = { backoffMs, sleep };
 
-  const rescueDir = deps.rescueDir;
-  const installDir = deps.installDir;
+  const { rescueDir, installDir } = deps;
   const manifestPath = path.join(rescueDir, RESCUE_MANIFEST_FILE);
   const payloadsDir = path.join(rescueDir, RESCUE_PAYLOADS_DIR);
   const stagingDir = path.join(rescueDir, RESCUE_STAGING_DIR);
 
   const readManifest = (): ExternalRescueManifest => {
     try {
-      const raw = fs.readFileSync(manifestPath, "utf8");
-      const parsed = parseManifest(raw, nowMs());
+      const parsed = parseManifest(fs.readFileSync(manifestPath, "utf8"), nowMs());
       if (parsed) return parsed;
       deps.logger?.warn("externalCrashRescue.manifest_corrupt", { manifestPath });
     } catch (error) {
       if (errorCodeOf(error) !== "ENOENT") {
-        deps.logger?.warn("externalCrashRescue.manifest_read_failed", {
-          manifestPath,
-          error: errorMessageOf(error),
-        });
+        deps.logger?.warn("externalCrashRescue.manifest_read_failed", { manifestPath, error: errorMessageOf(error) });
       }
     }
     return emptyManifest(nowMs());
   };
 
   const writeManifest = async (manifest: ExternalRescueManifest): Promise<void> => {
-    const next: ExternalRescueManifest = {
-      ...manifest,
-      updatedAtMs: nowMs(),
-    };
-    await writeFileAtomicWithRetry(manifestPath, `${JSON.stringify(next, null, 2)}\n`, retryOpts);
+    await writeFileAtomicWithRetry(
+      manifestPath,
+      `${JSON.stringify({ ...manifest, updatedAtMs: nowMs() }, null, 2)}\n`,
+      retryOpts,
+    );
   };
 
-  const isProbationPassed = (probation: ProbationState, atMs: number): boolean => {
-    if (probation.passed) return true;
-    if (probation.firstHealthyLaunchAtMs === null) return false;
-    return atMs - probation.firstHealthyLaunchAtMs >= probation.soakDurationMs;
-  };
+  const isProbationPassed = (probation: ProbationState, atMs: number): boolean =>
+    probation.passed || (probation.firstHealthyLaunchAtMs !== null && atMs - probation.firstHealthyLaunchAtMs >= probation.soakDurationMs);
 
   const isInProbation = (atMs: number = nowMs()): boolean => {
     const { probation } = readManifest();
-    if (!probation) return false;
-    return !isProbationPassed(probation, atMs);
+    return probation !== null && !isProbationPassed(probation, atMs);
   };
 
-  const stageFallbackPayload = async (
-    input: StageFallbackPayloadInput,
-  ): Promise<StageFallbackPayloadResult> => {
+  const stageFallbackPayload = async (input: StageFallbackPayloadInput): Promise<StageFallbackPayloadResult> => {
     const boundary = assertRescueDirOutsideInstallDir(rescueDir, installDir, platform);
-    if (!boundary.ok) {
-      return { ok: false, reason: "rescue_inside_install_dir", detail: boundary.detail };
-    }
+    if (!boundary.ok) return { ok: false, reason: "rescue_inside_install_dir", detail: boundary.detail };
 
     let sourceStat: fs.Stats;
     try {
       sourceStat = await fsp.stat(input.sourcePath);
     } catch (error) {
-      return {
-        ok: false,
-        reason: "source_missing",
-        detail: `Fallback source payload not readable: ${errorMessageOf(error)}`,
-      };
+      return { ok: false, reason: "source_missing", detail: `Fallback source payload not readable: ${errorMessageOf(error)}` };
     }
     if (!sourceStat.isFile() || sourceStat.size <= 0) {
-      return {
-        ok: false,
-        reason: "source_missing",
-        detail: "Fallback source payload is missing or empty.",
-      };
+      return { ok: false, reason: "source_missing", detail: "Fallback source payload is missing or empty." };
     }
 
-    // Disk space preflight before copying payload into rescue cache.
     const existingManifest = readManifest();
     let reclaimableBytes = 0;
     if (existingManifest.fallbackPayload) {
       try {
-        const oldStat = await fsp.stat(path.join(payloadsDir, existingManifest.fallbackPayload.fileName));
-        if (oldStat.isFile()) reclaimableBytes = oldStat.size;
+        const oldStat = await fsp.lstat(path.join(payloadsDir, existingManifest.fallbackPayload.fileName));
+        if (oldStat.isFile() && !oldStat.isSymbolicLink()) reclaimableBytes = oldStat.size;
       } catch {
         reclaimableBytes = 0;
       }
@@ -739,12 +625,9 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
         };
       }
     } catch (error) {
-      deps.logger?.warn("externalCrashRescue.disk_space_check_failed", {
-        error: errorMessageOf(error),
-      });
+      deps.logger?.warn("externalCrashRescue.disk_space_check_failed", { error: errorMessageOf(error) });
     }
 
-    // Verify source integrity before caching so corrupted data never enters rescue storage.
     const actualSha512 = await computeFileSha512Base64(input.sourcePath);
     if (!sha512MatchesConstantTime(actualSha512, input.expectedSha512Base64)) {
       return {
@@ -782,7 +665,6 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
       signaturePin: input.signaturePin,
       cachedAtMs,
     };
-
     const probation: ProbationState | null = input.candidateVersion?.trim()
       ? {
         candidateVersion: input.candidateVersion.trim(),
@@ -795,17 +677,16 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
       }
       : existingManifest.probation;
 
-    await writeManifest({
-      schema: EXTERNAL_RESCUE_SCHEMA_VERSION,
-      fallbackPayload: payload,
-      probation,
-      updatedAtMs: cachedAtMs,
-    });
+    await writeManifest({ schema: EXTERNAL_RESCUE_SCHEMA_VERSION, fallbackPayload: payload, probation, updatedAtMs: cachedAtMs });
 
-    // Clean up any older superseded payload file now that the new manifest is durable.
     if (existingManifest.fallbackPayload && existingManifest.fallbackPayload.fileName !== fileName) {
       const oldPath = path.join(payloadsDir, existingManifest.fallbackPayload.fileName);
-      await retryOnFileLock(() => fsp.rm(oldPath, { force: true }), retryOpts).catch(() => undefined);
+      await retryOnFileLock(() => fsp.rm(oldPath, { force: true }), retryOpts).catch((error) => {
+        deps.logger?.warn("externalCrashRescue.old_payload_cleanup_failed", {
+          fileName: existingManifest.fallbackPayload?.fileName,
+          error: errorMessageOf(error),
+        });
+      });
     }
 
     deps.logger?.info("externalCrashRescue.fallback_staged", {
@@ -813,7 +694,6 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
       candidateVersion: probation?.candidateVersion ?? null,
       sizeBytes: payload.sizeBytes,
     });
-
     return { ok: true, payload, probation };
   };
 
@@ -839,13 +719,11 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
 
   const recordHealthyLaunch = async (input: { version: string }): Promise<ProbationState | null> => {
     const manifest = readManifest();
-    const probation = manifest.probation;
-    if (!probation || !versionsEqual(probation.candidateVersion, input.version)) {
-      return probation;
-    }
+    const { probation } = manifest;
+    if (!probation || !versionsEqual(probation.candidateVersion, input.version)) return probation;
     const now = nowMs();
     const firstHealthyLaunchAtMs = probation.firstHealthyLaunchAtMs ?? now;
-    const passed = probation.passed || (now - firstHealthyLaunchAtMs >= probation.soakDurationMs);
+    const passed = probation.passed || now - firstHealthyLaunchAtMs >= probation.soakDurationMs;
     const updated: ProbationState = {
       ...probation,
       firstHealthyLaunchAtMs,
@@ -856,97 +734,189 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
     return updated;
   };
 
+  const deleteOrphanPayloads = async (keepFileName: string | null): Promise<string[]> => {
+    const deleted: string[] = [];
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsp.readdir(payloadsDir, { withFileTypes: true });
+    } catch {
+      return deleted;
+    }
+    for (const entry of entries) {
+      if (!entry.isFile() || entry.name.startsWith(".") || (keepFileName && entry.name === keepFileName)) continue;
+      const target = path.join(payloadsDir, entry.name);
+      try {
+        await retryOnFileLock(() => fsp.rm(target, { force: true }), retryOpts);
+        deleted.push(entry.name);
+      } catch (error) {
+        deps.logger?.warn("externalCrashRescue.gc_orphan_delete_failed", {
+          fileName: entry.name,
+          error: errorMessageOf(error),
+        });
+      }
+    }
+    return deleted;
+  };
+
   const gcExpiredPayloads = async (options: { force?: boolean } = {}): Promise<RescueGcResult> => {
     const manifest = readManifest();
     const now = nowMs();
     const activeFileName = manifest.fallbackPayload?.fileName ?? null;
-    const deleted: string[] = [];
-
-    const deleteOrphans = async (keepFileName: string | null) => {
-      let entries: fs.Dirent[];
-      try {
-        entries = await fsp.readdir(payloadsDir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const entry of entries) {
-        if (!entry.isFile()) continue;
-        if (keepFileName && entry.name === keepFileName) continue;
-        if (entry.name.startsWith(".")) continue;
-        const target = path.join(payloadsDir, entry.name);
-        try {
-          await retryOnFileLock(() => fsp.rm(target, { force: true }), retryOpts);
-          deleted.push(entry.name);
-        } catch {
-          // Windows AV lock may still hold an orphan; try again on next GC pass.
-        }
-      }
-    };
 
     if (!options.force) {
       if (manifest.probation && !isProbationPassed(manifest.probation, now)) {
-        await deleteOrphans(activeFileName);
-        return {
-          deleted,
-          preserved: activeFileName ? [activeFileName] : [],
-          inProbation: true,
-          reason: "in_probation",
-        };
+        const deleted = await deleteOrphanPayloads(activeFileName);
+        return { deleted, preserved: activeFileName ? [activeFileName] : [], inProbation: true, reason: "in_probation" };
       }
       if (!manifest.probation && activeFileName) {
-        // Fallback staged before candidate probation began — never delete prematurely!
-        await deleteOrphans(activeFileName);
-        return {
-          deleted,
-          preserved: [activeFileName],
-          inProbation: true,
-          reason: "awaiting_probation",
-        };
+        const deleted = await deleteOrphanPayloads(activeFileName);
+        return { deleted, preserved: [activeFileName], inProbation: true, reason: "awaiting_probation" };
       }
     }
 
     if (!activeFileName) {
-      await deleteOrphans(null);
-      return {
-        deleted,
-        preserved: [],
-        inProbation: false,
-        reason: deleted.length > 0 ? "cleaned" : "nothing_to_clean",
-      };
+      const deleted = await deleteOrphanPayloads(null);
+      return { deleted, preserved: [], inProbation: false, reason: deleted.length > 0 ? "cleaned" : "nothing_to_clean" };
     }
 
-    // Probation has passed (or force GC requested): safe to remove cached payload.
-    const activePath = path.join(payloadsDir, activeFileName);
-    await retryOnFileLock(() => fsp.rm(activePath, { force: true }), retryOpts);
-    deleted.push(activeFileName);
-    await deleteOrphans(null);
-
+    await retryOnFileLock(() => fsp.rm(path.join(payloadsDir, activeFileName), { force: true }), retryOpts);
+    const deleted = [activeFileName, ...(await deleteOrphanPayloads(null))];
     const updatedProbation: ProbationState | null = manifest.probation
-      ? {
-        ...manifest.probation,
-        passed: true,
-        passedAtMs: manifest.probation.passedAtMs ?? now,
-      }
+      ? { ...manifest.probation, passed: true, passedAtMs: manifest.probation.passedAtMs ?? now }
       : null;
-
-    await writeManifest({
-      schema: EXTERNAL_RESCUE_SCHEMA_VERSION,
-      fallbackPayload: null,
-      probation: updatedProbation,
-      updatedAtMs: now,
-    });
-
+    await writeManifest({ schema: EXTERNAL_RESCUE_SCHEMA_VERSION, fallbackPayload: null, probation: updatedProbation, updatedAtMs: now });
     deps.logger?.info("externalCrashRescue.payload_gc_completed", {
       deletedCount: deleted.length,
       candidateVersion: updatedProbation?.candidateVersion ?? null,
     });
+    return { deleted, preserved: [], inProbation: false, reason: "cleaned" };
+  };
 
-    return {
-      deleted,
-      preserved: [],
-      inProbation: false,
-      reason: "cleaned",
+  const verifyMacOsPayload = async (
+    payload: CachedRescuePayload,
+    payloadPath: string,
+    keepExpandedForSwap: boolean,
+  ): Promise<VerifyFallbackPayloadResult> => {
+    if (payload.signaturePin.kind !== "macos_codesign") {
+      return verifyFail("signature_invalid", "Cached fallback payload is missing a macOS codesign pin.");
+    }
+    const bundleName = payload.signaturePin.appBundleName ?? path.basename(installDir);
+    if (!isSafePayloadBasename(bundleName)) {
+      return verifyFail("invalid_payload_path", `Unsafe macOS app bundle name: "${bundleName}".`);
+    }
+    const expandDir = path.join(stagingDir, `verify-${process.pid}-${randomBytes(6).toString("hex")}`);
+    const stagedAppPath = path.join(expandDir, bundleName);
+    if (!isPathInsideDir(stagedAppPath, expandDir, platform)) {
+      return verifyFail("invalid_payload_path", `Expanded bundle path escapes staging directory: "${stagedAppPath}".`);
+    }
+    const cleanupStaging = async () => {
+      await retryOnFileLock(() => fsp.rm(expandDir, { recursive: true, force: true }), retryOpts).catch((error) => {
+        deps.logger?.warn("externalCrashRescue.staging_cleanup_failed", { error: errorMessageOf(error) });
+      });
     };
+
+    await fsp.mkdir(expandDir, { recursive: true });
+    const expand = await runCommand("/usr/bin/ditto", ["-x", "-k", payloadPath, expandDir], { timeout: EXTRACT_TIMEOUT_MS });
+    let stagedStat: fs.Stats | null = null;
+    try {
+      stagedStat = await fsp.lstat(stagedAppPath);
+    } catch {
+      stagedStat = null;
+    }
+    if (expand.status !== 0 || !stagedStat || stagedStat.isSymbolicLink() || !stagedStat.isDirectory()) {
+      await cleanupStaging();
+      return verifyFail(
+        "extract_failed",
+        `Could not expand macOS fallback archive: ${(expand.stderr || expand.stdout).trim() || `missing ${bundleName}`}.`,
+      );
+    }
+
+    const verify = await runCommand("/usr/bin/codesign", ["--verify", "--deep", "--strict", stagedAppPath], { timeout: CODESIGN_TIMEOUT_MS });
+    if (verify.status !== 0) {
+      await cleanupStaging();
+      return verifyFail(
+        "signature_invalid",
+        `Cached macOS fallback code signature failed verification: ${(verify.stderr || verify.stdout).trim() || `exit ${verify.status}`}.`,
+      );
+    }
+
+    const teamProbe = await runCommand("/usr/bin/codesign", ["-dv", "--verbose=2", stagedAppPath], { timeout: CODESIGN_TIMEOUT_MS });
+    const team = /^TeamIdentifier=(.+)$/m.exec(`${teamProbe.stderr}\n${teamProbe.stdout}`)?.[1]?.trim() ?? "";
+    if (teamProbe.status !== 0 || !team || team === "not set" || team !== payload.signaturePin.teamId) {
+      await cleanupStaging();
+      return verifyFail(
+        "team_id_mismatch",
+        `Cached macOS fallback Team ID "${team || "none"}" does not match pinned Team ID "${payload.signaturePin.teamId}".`,
+      );
+    }
+
+    const bundleInfo = macBundleInfoReader(stagedAppPath);
+    if (!bundleInfo?.id || bundleInfo.id !== payload.signaturePin.bundleId) {
+      await cleanupStaging();
+      return verifyFail(
+        "bundle_id_mismatch",
+        `Cached macOS fallback bundle ID "${bundleInfo?.id ?? "unknown"}" does not match pinned "${payload.signaturePin.bundleId}".`,
+      );
+    }
+    if (!bundleInfo.version || !versionsEqual(bundleInfo.version, payload.version)) {
+      await cleanupStaging();
+      return verifyFail(
+        "bundle_version_mismatch",
+        `Cached macOS fallback Info.plist version "${bundleInfo.version ?? "unknown"}" does not match recorded version "${payload.version}".`,
+      );
+    }
+
+    if (!keepExpandedForSwap) {
+      await cleanupStaging();
+      return { ok: true, payload, payloadPath };
+    }
+    return { ok: true, payload, payloadPath, expandedAppPath: stagedAppPath, cleanupStaging };
+  };
+
+  const verifyWindowsPayload = async (
+    payload: CachedRescuePayload,
+    payloadPath: string,
+  ): Promise<VerifyFallbackPayloadResult> => {
+    if (payload.signaturePin.kind !== "windows_authenticode") {
+      return verifyFail("signature_invalid", "Cached fallback payload is missing a Windows Authenticode publisher pin.");
+    }
+    let powershellExe: string;
+    try {
+      powershellExe = resolveWinTool("powershell");
+    } catch (error) {
+      return verifyFail("signature_invalid", `Unable to resolve trusted PowerShell for Authenticode verification: ${errorMessageOf(error)}`);
+    }
+    const probe = await runCommand(
+      powershellExe,
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        [
+          "$ErrorActionPreference = 'Stop'",
+          "$sig = Get-AuthenticodeSignature -LiteralPath $env:ADE_RESCUE_PAYLOAD",
+          "[Console]::Out.Write((@{ status = [string]$sig.Status; subject = [string]$sig.SignerCertificate.Subject } | ConvertTo-Json -Compress))",
+        ].join("; "),
+      ],
+      { env: { ...env, ADE_RESCUE_PAYLOAD: payloadPath }, timeout: AUTHENTICODE_TIMEOUT_MS },
+    );
+    let facts: { status?: unknown; subject?: unknown } = {};
+    try {
+      facts = JSON.parse(probe.stdout) as { status?: unknown; subject?: unknown };
+    } catch {
+      return verifyFail("signature_invalid", `Could not parse Authenticode signature probe: ${(probe.stderr || probe.stdout).trim() || `exit ${probe.status}`}.`);
+    }
+    const status = typeof facts.status === "string" ? facts.status.trim() : "";
+    if (probe.status !== 0 || status !== "Valid") {
+      return verifyFail("signature_invalid", `Cached Windows fallback Authenticode status is "${status || "unknown"}" (expected "Valid").`);
+    }
+    const subject = typeof facts.subject === "string" ? facts.subject.trim() : "";
+    if (!subject || subject !== payload.signaturePin.publisherSubject) {
+      return verifyFail("publisher_mismatch", `Cached Windows fallback publisher "${subject || "none"}" does not match pinned subject "${payload.signaturePin.publisherSubject}".`);
+    }
+    return { ok: true, payload, payloadPath };
   };
 
   const verifyFallbackPayload = async (options: {
@@ -954,210 +924,89 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
     keepExpandedForSwap?: boolean;
   } = {}): Promise<VerifyFallbackPayloadResult> => {
     const boundary = assertRescueDirOutsideInstallDir(rescueDir, installDir, platform);
-    if (!boundary.ok) {
-      return { ok: false, reason: "rescue_inside_install_dir", detail: boundary.detail };
-    }
+    if (!boundary.ok) return verifyFail("rescue_inside_install_dir", boundary.detail);
 
-    const manifest = readManifest();
-    const payload = manifest.fallbackPayload;
-    if (!payload) {
-      return { ok: false, reason: "no_cached_payload", detail: "No cached fallback installer payload exists in external rescue storage." };
-    }
-
+    const payload = readManifest().fallbackPayload;
+    if (!payload) return verifyFail("no_cached_payload", "No cached fallback installer payload exists in external rescue storage.");
     if (options.expectedVersion && !versionsEqual(payload.version, options.expectedVersion)) {
-      return {
-        ok: false,
-        reason: "version_mismatch",
-        detail: `Cached fallback version ${payload.version} does not match expected rollback target ${options.expectedVersion}.`,
-      };
+      return verifyFail("version_mismatch", `Cached fallback version ${payload.version} does not match expected rollback target ${options.expectedVersion}.`);
     }
-
     if (!isSafePayloadBasename(payload.fileName)) {
-      return { ok: false, reason: "invalid_payload_path", detail: `Unsafe fallback payload filename: "${payload.fileName}".` };
+      return verifyFail("invalid_payload_path", `Unsafe fallback payload filename: "${payload.fileName}".`);
     }
 
     const payloadPath = path.join(payloadsDir, payload.fileName);
     if (!isPathInsideDir(payloadPath, payloadsDir, platform)) {
-      return { ok: false, reason: "invalid_payload_path", detail: `Fallback payload path escapes rescue cache: "${payloadPath}".` };
+      return verifyFail("invalid_payload_path", `Fallback payload path escapes rescue cache: "${payloadPath}".`);
     }
 
     let stat: fs.Stats;
     try {
-      stat = await fsp.stat(payloadPath);
+      stat = await fsp.lstat(payloadPath);
     } catch {
-      return { ok: false, reason: "payload_missing", detail: `Cached fallback payload file is missing: ${payload.fileName}.` };
+      return verifyFail("payload_missing", `Cached fallback payload file is missing: ${payload.fileName}.`);
     }
-    if (!stat.isFile() || stat.size <= 0) {
-      return { ok: false, reason: "payload_missing", detail: `Cached fallback payload is not a non-empty file: ${payload.fileName}.` };
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size <= 0) {
+      return verifyFail("payload_missing", `Cached fallback payload is not a regular non-empty file: ${payload.fileName}.`);
     }
     if (stat.size !== payload.sizeBytes) {
-      return {
-        ok: false,
-        reason: "size_mismatch",
-        detail: `Cached fallback payload size (${stat.size}) does not match recorded size (${payload.sizeBytes}).`,
-      };
+      return verifyFail("size_mismatch", `Cached fallback payload size (${stat.size}) does not match recorded size (${payload.sizeBytes}).`);
     }
 
-    // 1. Cryptographic SHA-512 integrity verification (constant-time).
     const actualSha512 = await computeFileSha512Base64(payloadPath);
     if (!sha512MatchesConstantTime(actualSha512, payload.sha512Base64)) {
-      return {
-        ok: false,
-        reason: "checksum_mismatch",
-        detail: `Cached fallback payload ${payload.fileName} failed SHA-512 verification (corrupted or tampered).`,
-      };
+      return verifyFail("checksum_mismatch", `Cached fallback payload ${payload.fileName} failed SHA-512 verification (corrupted or tampered).`);
     }
 
-    // 2. Platform code-signature & publisher verification (fail-closed).
-    if (platform === "darwin") {
-      if (payload.signaturePin.kind !== "macos_codesign") {
-        return {
-          ok: false,
-          reason: "signature_invalid",
-          detail: "Cached fallback payload is missing a macOS codesign pin.",
-        };
-      }
-      const expandDir = path.join(stagingDir, `verify-${process.pid}-${randomBytes(6).toString("hex")}`);
-      const bundleName = payload.signaturePin.appBundleName ?? path.basename(installDir);
-      const stagedAppPath = path.join(expandDir, bundleName);
-      const cleanupStaging = async () => {
-        await retryOnFileLock(() => fsp.rm(expandDir, { recursive: true, force: true }), retryOpts).catch(() => undefined);
-      };
+    if (platform === "darwin") return await verifyMacOsPayload(payload, payloadPath, Boolean(options.keepExpandedForSwap));
+    if (platform === "win32") return await verifyWindowsPayload(payload, payloadPath);
+    return verifyFail("unsupported_platform", `Automated external rescue rollback is not supported on platform "${platform}".`);
+  };
 
-      await fsp.mkdir(expandDir, { recursive: true });
-      const expand = await runCommand("/usr/bin/ditto", ["-x", "-k", payloadPath, expandDir], {
-        timeout: EXTRACT_TIMEOUT_MS,
-      });
-      if (expand.status !== 0 || !fs.existsSync(stagedAppPath)) {
-        await cleanupStaging();
-        return {
-          ok: false,
-          reason: "extract_failed",
-          detail: `Could not expand macOS fallback archive: ${(expand.stderr || expand.stdout).trim() || `missing ${bundleName}`}.`,
-        };
-      }
+  const swapMacOsBundle = async (expandedAppPath: string): Promise<{ ok: true } | { ok: false; detail: string }> => {
+    const parentDir = path.dirname(installDir);
+    const bundleName = path.basename(installDir);
+    const siblingStagedPath = path.join(parentDir, `.${bundleName}.rollback-staged-${process.pid}`);
+    const backupPath = path.join(parentDir, `.${bundleName}.rollback-backup-${process.pid}`);
+    let movedBroken = false;
+    let movedFallback = false;
 
-      const verify = await runCommand("/usr/bin/codesign", ["--verify", "--deep", "--strict", stagedAppPath], {
-        timeout: CODESIGN_TIMEOUT_MS,
-      });
-      if (verify.status !== 0) {
-        await cleanupStaging();
-        return {
-          ok: false,
-          reason: "signature_invalid",
-          detail: `Cached macOS fallback code signature failed verification: ${(verify.stderr || verify.stdout).trim() || `exit ${verify.status}`}.`,
-        };
-      }
-
-      const teamProbe = await runCommand("/usr/bin/codesign", ["-dv", "--verbose=2", stagedAppPath], {
-        timeout: CODESIGN_TIMEOUT_MS,
-      });
-      const team = /^TeamIdentifier=(.+)$/m.exec(`${teamProbe.stderr}\n${teamProbe.stdout}`)?.[1]?.trim() ?? "";
-      if (teamProbe.status !== 0 || !team || team === "not set" || team !== payload.signaturePin.teamId) {
-        await cleanupStaging();
-        return {
-          ok: false,
-          reason: "team_id_mismatch",
-          detail: `Cached macOS fallback Team ID "${team || "none"}" does not match pinned Team ID "${payload.signaturePin.teamId}".`,
-        };
-      }
-
-      const bundleInfo = macBundleInfoReader(stagedAppPath);
-      if (!bundleInfo?.id || bundleInfo.id !== payload.signaturePin.bundleId) {
-        await cleanupStaging();
-        return {
-          ok: false,
-          reason: "bundle_id_mismatch",
-          detail: `Cached macOS fallback bundle ID "${bundleInfo?.id ?? "unknown"}" does not match pinned "${payload.signaturePin.bundleId}".`,
-        };
-      }
-      if (!bundleInfo.version || !versionsEqual(bundleInfo.version, payload.version)) {
-        await cleanupStaging();
-        return {
-          ok: false,
-          reason: "bundle_version_mismatch",
-          detail: `Cached macOS fallback Info.plist version "${bundleInfo.version ?? "unknown"}" does not match recorded version "${payload.version}".`,
-        };
-      }
-
-      if (!options.keepExpandedForSwap) {
-        await cleanupStaging();
-        return { ok: true, payload, payloadPath };
-      }
-      return { ok: true, payload, payloadPath, expandedAppPath: stagedAppPath, cleanupStaging };
-    }
-
-    if (platform === "win32") {
-      if (payload.signaturePin.kind !== "windows_authenticode") {
-        return {
-          ok: false,
-          reason: "signature_invalid",
-          detail: "Cached fallback payload is missing a Windows Authenticode publisher pin.",
-        };
-      }
-      let powershellExe: string;
+    try {
+      await fsp.rm(siblingStagedPath, { recursive: true, force: true }).catch(() => undefined);
       try {
-        powershellExe = resolveWinTool("powershell");
-      } catch (error) {
-        return {
-          ok: false,
-          reason: "signature_invalid",
-          detail: `Unable to resolve trusted PowerShell for Authenticode verification: ${errorMessageOf(error)}`,
-        };
+        await retryOnFileLock(() => fsp.rename(expandedAppPath, siblingStagedPath), retryOpts);
+      } catch (moveErr) {
+        if (errorCodeOf(moveErr) !== "EXDEV") throw moveErr;
+        await fsp.cp(expandedAppPath, siblingStagedPath, { recursive: true, verbatimSymlinks: true });
       }
-      const probe = await runCommand(
-        powershellExe,
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-ExecutionPolicy",
-          "Bypass",
-          "-Command",
-          [
-            "$ErrorActionPreference = 'Stop'",
-            "$sig = Get-AuthenticodeSignature -LiteralPath $env:ADE_RESCUE_PAYLOAD",
-            "[Console]::Out.Write((@{ status = [string]$sig.Status; subject = [string]$sig.SignerCertificate.Subject } | ConvertTo-Json -Compress))",
-          ].join("; "),
-        ],
-        {
-          env: { ...env, ADE_RESCUE_PAYLOAD: payloadPath },
-          timeout: AUTHENTICODE_TIMEOUT_MS,
-        },
-      );
-      let facts: { status?: unknown; subject?: unknown } = {};
-      try {
-        facts = JSON.parse(probe.stdout) as { status?: unknown; subject?: unknown };
-      } catch {
-        return {
-          ok: false,
-          reason: "signature_invalid",
-          detail: `Could not parse Authenticode signature probe: ${(probe.stderr || probe.stdout).trim() || `exit ${probe.status}`}.`,
-        };
+      await fsp.rm(backupPath, { recursive: true, force: true }).catch(() => undefined);
+      await retryOnFileLock(() => fsp.rename(installDir, backupPath), retryOpts);
+      movedBroken = true;
+      await retryOnFileLock(() => fsp.rename(siblingStagedPath, installDir), retryOpts);
+      movedFallback = true;
+    } catch (error) {
+      let restoreDetail = "";
+      if (movedBroken) {
+        if (movedFallback) await fsp.rm(installDir, { recursive: true, force: true }).catch(() => undefined);
+        try {
+          await retryOnFileLock(() => fsp.rename(backupPath, installDir), retryOpts);
+        } catch (restoreError) {
+          restoreDetail = ` Restoring previous bundle from ${backupPath} also failed: ${errorMessageOf(restoreError)}.`;
+          deps.logger?.error?.("externalCrashRescue.mac_restore_backup_failed", {
+            backupPath,
+            installDir,
+            error: errorMessageOf(restoreError),
+          });
+        }
       }
-      const status = typeof facts.status === "string" ? facts.status.trim() : "";
-      if (probe.status !== 0 || status !== "Valid") {
-        return {
-          ok: false,
-          reason: "signature_invalid",
-          detail: `Cached Windows fallback Authenticode status is "${status || "unknown"}" (expected "Valid").`,
-        };
-      }
-      const subject = typeof facts.subject === "string" ? facts.subject.trim() : "";
-      if (!subject || subject !== payload.signaturePin.publisherSubject) {
-        return {
-          ok: false,
-          reason: "publisher_mismatch",
-          detail: `Cached Windows fallback publisher "${subject || "none"}" does not match pinned subject "${payload.signaturePin.publisherSubject}".`,
-        };
-      }
-      return { ok: true, payload, payloadPath };
+      await fsp.rm(siblingStagedPath, { recursive: true, force: true }).catch(() => undefined);
+      return { ok: false, detail: `Atomic macOS rollback swap failed: ${errorMessageOf(error)}.${restoreDetail}` };
     }
 
-    return {
-      ok: false,
-      reason: "unsupported_platform",
-      detail: `Automated external rescue rollback is not supported on platform "${platform}".`,
-    };
+    await fsp.rm(backupPath, { recursive: true, force: true }).catch((error) => {
+      deps.logger?.warn("externalCrashRescue.mac_backup_cleanup_failed", { backupPath, error: errorMessageOf(error) });
+    });
+    return { ok: true };
   };
 
   const executeRollback = async (request: CrashRollbackRequest): Promise<CrashRollbackResult> => {
@@ -1172,12 +1021,7 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
         reason: verification.reason,
         detail: verification.detail,
       });
-      return {
-        ok: false,
-        rolledBack: false,
-        reason: verification.reason,
-        detail: verification.detail,
-      };
+      return rollbackFail(verification.reason, verification.detail);
     }
 
     const cleanup = verification.cleanupStaging ?? (async () => undefined);
@@ -1186,136 +1030,59 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
         const stopped = await deps.stopService();
         if (!stopped.ok) {
           await cleanup();
-          return {
-            ok: false,
-            rolledBack: false,
-            reason: "stop_service_failed",
-            detail: stopped.message ?? "Background service could not be stopped before rollback.",
-          };
+          return rollbackFail("stop_service_failed", stopped.message ?? "Background service could not be stopped before rollback.");
         }
       }
 
       if (platform === "darwin") {
-        const expandedAppPath = verification.expandedAppPath;
-        if (!expandedAppPath) {
+        if (!verification.expandedAppPath) {
           await cleanup();
-          return {
-            ok: false,
-            rolledBack: false,
-            reason: "extract_failed",
-            detail: "Verified macOS fallback bundle was not available for swap.",
-          };
+          return rollbackFail("extract_failed", "Verified macOS fallback bundle was not available for swap.");
         }
-
-        const parentDir = path.dirname(installDir);
-        const bundleName = path.basename(installDir);
-        const siblingStagedPath = path.join(parentDir, `.${bundleName}.rollback-staged-${process.pid}`);
-        const backupPath = path.join(parentDir, `.${bundleName}.rollback-backup-${process.pid}`);
-        let movedBroken = false;
-        let movedFallback = false;
-
-        try {
-          // Move (or cross-volume copy) the verified bundle beside installDir BEFORE
-          // touching installDir so both swap renames stay atomic on the same volume.
-          await fsp.rm(siblingStagedPath, { recursive: true, force: true }).catch(() => undefined);
-          try {
-            await retryOnFileLock(() => fsp.rename(expandedAppPath, siblingStagedPath), retryOpts);
-          } catch (moveErr) {
-            if (errorCodeOf(moveErr) !== "EXDEV") throw moveErr;
-            await fsp.cp(expandedAppPath, siblingStagedPath, { recursive: true, verbatimSymlinks: true });
-          }
-
-          await fsp.rm(backupPath, { recursive: true, force: true }).catch(() => undefined);
-          await retryOnFileLock(() => fsp.rename(installDir, backupPath), retryOpts);
-          movedBroken = true;
-          await retryOnFileLock(() => fsp.rename(siblingStagedPath, installDir), retryOpts);
-          movedFallback = true;
-        } catch (error) {
-          if (movedBroken) {
-            if (movedFallback) {
-              await fsp.rm(installDir, { recursive: true, force: true }).catch(() => undefined);
-            }
-            await retryOnFileLock(() => fsp.rename(backupPath, installDir), retryOpts).catch(() => undefined);
-          }
-          await fsp.rm(siblingStagedPath, { recursive: true, force: true }).catch(() => undefined);
-          await cleanup();
-          return {
-            ok: false,
-            rolledBack: false,
-            reason: "swap_failed",
-            detail: `Atomic macOS rollback swap failed: ${errorMessageOf(error)}`,
-          };
-        }
-
-        await fsp.rm(backupPath, { recursive: true, force: true }).catch(() => undefined);
+        const swapped = await swapMacOsBundle(verification.expandedAppPath);
         await cleanup();
+        if (!swapped.ok) return rollbackFail("swap_failed", swapped.detail);
 
         const relaunched = await relaunchMac(installDir);
         if (!relaunched.ok) {
-          deps.logger?.warn("externalCrashRescue.mac_relaunch_failed", {
-            installDir,
-            detail: relaunched.detail,
-          });
+          deps.logger?.warn("externalCrashRescue.mac_relaunch_failed", { installDir, detail: relaunched.detail });
         }
-
         deps.logger?.warn("externalCrashRescue.rollback_completed", {
           platform,
           brokenVersion: request.brokenVersion,
           restoredVersion: verification.payload.version,
         });
-        return {
-          ok: true,
-          rolledBack: true,
-          reason: "macos_bundle_swapped",
-          restoredVersion: verification.payload.version,
-        };
+        return { ok: true, rolledBack: true, reason: "macos_bundle_swapped", restoredVersion: verification.payload.version };
       }
 
       if (platform === "win32") {
-        const launch = await retryOnFileLock(
-          () => launchWinInstaller({
+        const launch = await retryOnFileLock(async () => {
+          const outcome = await launchWinInstaller({
             installerPath: verification.payloadPath,
             installerArgs: ["--updated", "/S", "--force-run"],
             env,
-          }),
-          retryOpts,
-        );
+          });
+          if (!outcome.ok && outcome.code && TRANSIENT_FILE_LOCK_CODES.has(outcome.code.toUpperCase())) {
+            throw Object.assign(new Error(outcome.detail ?? outcome.code), { code: outcome.code });
+          }
+          return outcome;
+        }, retryOpts);
         if (!launch.ok) {
-          return {
-            ok: false,
-            rolledBack: false,
-            reason: "windows_installer_launch_failed",
-            detail: launch.detail ?? "Failed to launch verified Windows fallback installer.",
-          };
+          return rollbackFail("windows_installer_launch_failed", launch.detail ?? "Failed to launch verified Windows fallback installer.");
         }
         deps.logger?.warn("externalCrashRescue.rollback_completed", {
           platform,
           brokenVersion: request.brokenVersion,
           restoredVersion: verification.payload.version,
         });
-        return {
-          ok: true,
-          rolledBack: true,
-          reason: "windows_installer_launched",
-          restoredVersion: verification.payload.version,
-        };
+        return { ok: true, rolledBack: true, reason: "windows_installer_launched", restoredVersion: verification.payload.version };
       }
 
       await cleanup();
-      return {
-        ok: false,
-        rolledBack: false,
-        reason: "unsupported_platform",
-        detail: `Unsupported platform "${platform}" for external rescue rollback.`,
-      };
+      return rollbackFail("unsupported_platform", `Unsupported platform "${platform}" for external rescue rollback.`);
     } catch (error) {
       await cleanup();
-      return {
-        ok: false,
-        rolledBack: false,
-        reason: "rollback_failed",
-        detail: errorMessageOf(error),
-      };
+      return rollbackFail("rollback_failed", errorMessageOf(error));
     }
   };
 
@@ -1336,10 +1103,6 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
 }
 
 /** Adapt an `ExternalCrashRescue` instance directly into `CrashRefereeDeps.rollbackRunner`. */
-export function createCrashRefereeRollbackRunner(
-  rescue: ExternalCrashRescue,
-): CrashRollbackRunner {
-  return {
-    executeRollback: (request) => rescue.executeRollback(request),
-  };
+export function createCrashRefereeRollbackRunner(rescue: ExternalCrashRescue): CrashRollbackRunner {
+  return { executeRollback: (request) => rescue.executeRollback(request) };
 }
