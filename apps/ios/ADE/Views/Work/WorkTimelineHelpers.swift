@@ -2561,6 +2561,11 @@ private func workTurnFoldRow(for entry: WorkTimelineEntry) -> WorkTurnFoldFacts 
     if card.kind == "notice" {
       return WorkTurnFoldFacts(role: workTurnFoldNoticeRole(card), turnId: turnId, trivial: false)
     }
+    if card.kind == "contextCompact", workContextCompactCardFailedLoudly(card.body) {
+      // Desktop keeps a failed compaction too: the chat's row keeps saying
+      // "Compaction failed" after the turn, so the thread shows it, with Retry.
+      return WorkTurnFoldFacts(role: .keep, turnId: turnId, trivial: false)
+    }
     let role: WorkTurnFoldRole = workTurnFoldHistoryEventKinds.contains(card.kind) ? .history : .keep
     return WorkTurnFoldFacts(role: role, turnId: turnId, trivial: trivial)
   case .backgroundJob(let job):
@@ -2577,6 +2582,18 @@ private func workTurnFoldRow(for entry: WorkTimelineEntry) -> WorkTurnFoldFacts 
        .pendingQuestion, .pendingPermission, .pendingPlanApproval, .pendingModelSelection:
     return WorkTurnFoldFacts(role: .keep, turnId: turnId, trivial: false)
   }
+}
+
+/// Desktop `isQuietCompactionEnd`: a Stop or "nothing to compact yet" is not a failure.
+private func workContextCompactCardFailedLoudly(_ body: String?) -> Bool {
+  guard let body else { return false }
+  let header = workCompactSummaryHeader(body).components(separatedBy: "\n")
+  func field(_ key: String) -> String? {
+    header.first(where: { $0.hasPrefix(key + ":") }).map { String($0.dropFirst(key.count + 1)) }
+  }
+  guard field("state") == "failed" else { return false }
+  let reason = field("failReason")
+  return reason != "interrupted" && reason != "nothing_to_compact"
 }
 
 /// Distinct subagents a row shows (desktop `subagentIdentity`).

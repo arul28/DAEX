@@ -31046,6 +31046,17 @@ export function createAgentChatService(args: {
    * both end here, so one wait serves all of them.
    */
   const compactionSettledWaiters = new Map<string, Set<() => void>>();
+  /**
+   * A Copilot compaction still open when its session goes away (teardown,
+   * worker exit) never sends its end. Close it quietly: nothing broke that
+   * the person must act on, and Copilot compacts again when it needs to.
+   */
+  const closeOpenCopilotCompactions = (managed: ManagedChatSession): void => {
+    for (const compact of [...(openNativeCompactions.get(managed.session.id)?.values() ?? [])]) {
+      if (compact.provider !== "copilot") continue;
+      emitChatEvent(managed, { ...compact, state: "failed", failReason: "interrupted", failDetail: "The Copilot session closed before the compaction finished." });
+    }
+  };
   const settleCompactionWaiters = (sessionId: string): void => {
     const waiters = compactionSettledWaiters.get(sessionId);
     if (!waiters) return;
@@ -31341,6 +31352,10 @@ export function createAgentChatService(args: {
         // ADE's own fallback /compact is issued at this very boundary and has
         // its own failure paths (refused, abandoned on teardown).
         if (compact.type === "context_compact" && compact.trigger === "ade_fallback") continue;
+        // Copilot compacts in the background and often finishes just after
+        // its turn ends, however the turn ended: its own end event settles it
+        // (closeOpenCopilotCompactions covers a session that goes away first).
+        if (compact.provider === "copilot") continue;
         openNativeCompactions.get(managed.session.id)?.delete(key);
         const compactError = managed.claudeCompactError;
         const detail = compactError
@@ -36078,6 +36093,7 @@ export function createAgentChatService(args: {
       // The idle event that would end a running turn is dropped once the runtime
       // is gone, so end it here as interrupted.
       rt.turnSettled?.(true);
+      closeOpenCopilotCompactions(managed);
     }
     if (managed.runtime?.kind === "pi") {
       const rt = managed.runtime;
@@ -54794,8 +54810,12 @@ export function createAgentChatService(args: {
     return compactionSettingsForSession(session, scope).idleMode ?? compactionIdleModeDefault(session.provider);
   };
   const compactionSettingsFor = (managed: ManagedChatSession) => compactionSettingsForSession(managed.session);
-  const compactionSignatureFor = (managed: ManagedChatSession) =>
-    compactionRuntimeSignature(managed.session.provider ?? "", compactionSettingsFor(managed));
+  const compactionSignatureFor = (managed: ManagedChatSession) => {
+    const base = compactionRuntimeSignature(managed.session.provider ?? "", compactionSettingsFor(managed));
+    // Copilot gets "Compact at" as a share of its window, set when its session
+    // opens: a context-window change moves that share, so it needs a reopen too.
+    return managed.session.provider === "copilot" ? `${base}|share=${copilotCompactionThreshold(managed) ?? ""}` : base;
+  };
   /** Claude's compaction point from the ADE setting, clamped like the SDK clamps it. */
   const claudeSettingCompactAt = (managed: ManagedChatSession) => claudeCompactWindow(compactionSettingsFor(managed).atTokens);
   const runtimeCompactionSettings = new WeakMap<object, string>();
@@ -74521,13 +74541,17 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * The "Compact at" setting as the share of the model's window where Copilot
-   * starts compacting in the background (its default is 80%). Unknown on
-   * Auto, whose window depends on the model Copilot picks.
+   * The "Compact at" setting as the share of the chat's window where Copilot
+   * starts compacting in the background (its default is 80%). The window is
+   * the long one when the chat runs long context. Unknown on Auto, whose
+   * window depends on the model Copilot picks.
    */
   const copilotCompactionThreshold = (managed: ManagedChatSession): number | undefined => {
     const atTokens = compactionSettingsFor(managed).atTokens;
-    const window = resolveSessionModelDescriptor(managed.session)?.contextWindow;
+    const descriptor = resolveSessionModelDescriptor(managed.session);
+    const window = managed.session.copilotContextTier === "long_context"
+      ? descriptor?.longContextWindow ?? descriptor?.contextWindow
+      : descriptor?.contextWindow;
     if (!atTokens || !window || window <= 0) return undefined;
     return Math.min(0.9, Math.max(0.1, atTokens / window));
   };
@@ -74572,6 +74596,8 @@ export function createAgentChatService(args: {
     runtime.eventMapperState.askedAuto = runtime.modelId === "auto";
     if (previous.requestedModel === runtime.modelId) runtime.eventMapperState.mismatchModels = previous.mismatchModels;
     runtime.eventMapperState.failedMcpServers = previous.failedMcpServers;
+    // A background compaction can outlive its turn; its end keeps that turn's id.
+    runtime.eventMapperState.compactionTurns = previous.compactionTurns;
     setSessionActive(managed);
     emitChatEvent(managed, { type: "status", turnStatus: "started", turnId });
     emitChatEvent(managed, { type: "activity", ...initialTurnActivity(managed.session), turnId });
@@ -74796,11 +74822,13 @@ export function createAgentChatService(args: {
         if (!current.activeTurnId) {
           // MCP servers start with the session, often before any turn: a
           // failed one is still worth a notice, outside any turn.
+          // A background compaction runs on after its turn ends: its end (or a
+          // compaction Copilot starts on its own) is the chat's too.
           const idleType = event && typeof event === "object" ? (event as Record<string, unknown>).type : null;
-          if (idleType !== "session.mcp_server_status_changed") return;
+          if (idleType !== "session.mcp_server_status_changed" && idleType !== "session.compaction_start" && idleType !== "session.compaction_complete") return;
           for (const mapped of mapCopilotSdkEvent(event, { turnId: "", state: current.eventMapperState })) {
-            const { turnId: _turnId, ...outsideTurn } = mapped as AgentChatEvent & { turnId?: string };
-            emitChatEvent(target, outsideTurn as AgentChatEvent);
+            const { turnId, ...outsideTurn } = mapped as AgentChatEvent & { turnId?: string };
+            emitChatEvent(target, (turnId ? mapped : outsideTurn) as AgentChatEvent);
           }
           return;
         }
@@ -74921,6 +74949,7 @@ export function createAgentChatService(args: {
         cancelCopilotShellAuthPrompts(target, current);
         current.interrupted = true;
         current.turnSettled?.(true);
+        closeOpenCopilotCompactions(target);
         logger.warn("agent_chat.copilot_sdk_worker_exited", { sessionId: chatId, error: error.message });
         reportCopilotProblem("worker_exited", {
           message: error.message,
@@ -75593,6 +75622,8 @@ export function createAgentChatService(args: {
     runtime.eventMapperState = createCopilotSdkEventMapperState();
     runtime.eventMapperState.requestedModel = runtime.modelId;
     runtime.eventMapperState.askedAuto = runtime.modelId === "auto";
+    // A background compaction can outlive its turn; its end keeps that turn's id.
+    runtime.eventMapperState.compactionTurns = previousMapperState.compactionTurns;
     // The served-model notice is once per model the chat picked, not once per turn.
     if (previousMapperState?.requestedModel === runtime.modelId) {
       runtime.eventMapperState.mismatchModels = previousMapperState.mismatchModels;

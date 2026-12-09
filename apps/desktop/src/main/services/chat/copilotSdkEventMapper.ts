@@ -1,10 +1,34 @@
-import type { AgentChatContextUsage, AgentChatEvent, AgentChatSubagentTranscriptMessage } from "../../../shared/types";
+import type { AgentChatContextUsage, AgentChatEvent, AgentChatSubagentTranscriptMessage, ContextCompactFailReason } from "../../../shared/types";
+import { isQuietCompactionEnd } from "../../../shared/contextCompaction";
 import { asRecord as record, finiteNumberOrNull as number, redactSecrets } from "../shared/utils";
 import { copilotModelUnavailableMessage, copilotUpdateRequiredMessage } from "./copilotSdkPool";
 import { appendLiveShellOutput, completedLiveShellOutput, LIVE_SHELL_OUTPUT_MAX_CHARS, liveShellOutputChunks, type LiveShellOutput } from "./liveShellOutput";
 
 function text(value: unknown): string | null {
   return typeof value === "string" && value.length ? value : null;
+}
+
+const COPILOT_COMPACTION_DEADLINE_REASONS = new Set([
+  "transport_timeout", "compaction_deadline", "compaction_no_output_deadline", "compaction_stall_deadline", "wait_timeout",
+]);
+
+/**
+ * Why a Copilot compaction ended with `success: false`. Copilot also reports
+ * outcomes that are not failures that way: `not_applicable` (nothing to
+ * compact yet) and `cancelled` (a Stop, a rewind, a suspended or reopened
+ * session, a manual `/compact` that replaced the background one).
+ */
+function copilotCompactionFailReason(data: Record<string, unknown>): ContextCompactFailReason {
+  const outcome = text(data.outcome);
+  if (outcome === "not_applicable" || data.outcomeReason === "nothing_to_compact") return "nothing_to_compact";
+  if (outcome === "cancelled") return "interrupted";
+  const reason = text(data.failureReason);
+  // Without an outcome, `outcomeReason` alone names an expected
+  // non-application (a cancellation); `failureReason` names a real failure.
+  if (outcome !== "failed" && !reason && text(data.outcomeReason)) return "interrupted";
+  if (reason === "quota_exhausted" || reason === "rate_limit") return "quota";
+  if (reason && COPILOT_COMPACTION_DEADLINE_REASONS.has(reason)) return "timed_out";
+  return "provider_error";
 }
 
 export type CopilotSdkEventMapperState = {
@@ -38,6 +62,12 @@ export type CopilotSdkEventMapperState = {
   premiumRequestCost: number;
   streamedMessages: Set<string>;
   compactionTokens: number | null;
+  /**
+   * The turn each open compaction started in, by Copilot's attempt id. A
+   * background compaction often ends after its turn, and its end must keep
+   * that turn's id.
+   */
+  compactionTurns: Map<string, string>;
   requestedModel: string | null;
   askedAuto: boolean;
   mismatchModels: Set<string>;
@@ -95,6 +125,7 @@ export function createCopilotSdkEventMapperState(): CopilotSdkEventMapperState {
     premiumRequestCost: 0,
     streamedMessages: new Set(),
     compactionTokens: null,
+    compactionTurns: new Map(),
     requestedModel: null,
     askedAuto: false,
     mismatchModels: new Set(),
@@ -798,18 +829,49 @@ function mapCopilotSdkEventRows(event: unknown, args: { turnId: string; state: C
       const usage: AgentChatContextUsage = { categories, totalTokens: current, maxTokens: limit, percentage: percent(current), ...(state.servedModel ? { model: state.servedModel } : {}) };
       return [{ type: "context_usage", usage, origin: "live", state: "measured", turnId }];
     }
-    case "session.compaction_start":
+    case "session.compaction_start": {
       state.compactionTokens = number(data.currentTokens);
-      return [{ type: "context_compact", trigger: data.trigger === "manual" ? "manual" : "auto", preTokens: state.compactionTokens ?? undefined, provider: "copilot", state: "started", turnId }];
+      const compactionId = text(data.compactionAttemptId);
+      if (compactionId && turnId) state.compactionTurns.set(compactionId, turnId);
+      return [{
+        type: "context_compact",
+        trigger: data.trigger === "manual" ? "manual" : "auto",
+        preTokens: state.compactionTokens ?? undefined,
+        provider: "copilot",
+        state: "started",
+        ...(compactionId ? { compactionId } : {}),
+        turnId,
+      }];
+    }
     case "session.compaction_complete": {
       const preTokens = number(data.preCompactionTokens) ?? state.compactionTokens;
       const removed = number(data.tokensRemoved);
       const postTokens = number(data.postCompactionTokens) ?? (preTokens != null && removed != null ? Math.max(0, preTokens - removed) : null);
       state.compactionTokens = null;
+      const compactionId = text(data.compactionAttemptId);
+      // Between turns `turnId` is empty: the end belongs to the turn it started in.
+      const compactionTurnId = (compactionId ? state.compactionTurns.get(compactionId) : undefined) ?? turnId;
+      if (compactionId) state.compactionTurns.delete(compactionId);
       const failed = data.success === false;
-      const compact: AgentChatEvent = { type: "context_compact", trigger: data.trigger === "manual" ? "manual" : "auto", preTokens: preTokens ?? undefined, postTokens: postTokens ?? undefined, provider: "copilot", state: failed ? "failed" : "completed", failReason: failed ? "provider_error" : undefined, turnId };
-      const reason = failed ? text(data.error) : null;
-      return reason ? [compact, { type: "system_notice", noticeKind: "warning", severity: "warning", message: `Copilot could not compact the conversation: ${reason}`, turnId }] : [compact];
+      const failReason = failed ? copilotCompactionFailReason(data) : undefined;
+      const detail = failed ? text(data.error) : null;
+      const compact: AgentChatEvent = {
+        type: "context_compact",
+        trigger: data.trigger === "manual" ? "manual" : "auto",
+        preTokens: preTokens ?? undefined,
+        postTokens: postTokens ?? undefined,
+        provider: "copilot",
+        state: failed ? "failed" : "completed",
+        failReason,
+        ...(detail ? { failDetail: detail } : {}),
+        ...(compactionId ? { compactionId } : {}),
+        turnId: compactionTurnId,
+      };
+      // Only a real failure earns the warning; "nothing to compact" or a
+      // cancelled background compaction is not one.
+      return detail && !isQuietCompactionEnd(failReason)
+        ? [compact, { type: "system_notice", noticeKind: "warning", severity: "warning", message: `Copilot could not compact the conversation: ${detail}`, turnId: compactionTurnId }]
+        : [compact];
     }
     case "session.mcp_server_status_changed": {
       // A server that fails to start shows once per chat, as the CLI's /env

@@ -141,7 +141,9 @@ renderer or iOS.
   one notice per served model ("Copilot used <served>, not <picked>…"), or the
   switch reason from `session.model_change.cause`. Never for Auto.
 - **Context tier** (`copilotContextTier`: `default` | `long_context`) is kept
-  only on rows listing `long_context`. The chip toggles it.
+  only on rows listing `long_context`. The chip toggles it. While a turn runs
+  the model picker is locked, so the same chip shows beside it; Copilot takes
+  the change at once and uses it from the next message.
 - **Auto profile: Copilot Fusion** (`copilotAutoTier`: `standard`, `high`,
   `max` or `intelligence`; `shared/copilotAutoTier.ts`) replaces the effort
   picker on Auto. Auto and Fusion are two engines in one picker slot: Auto
@@ -492,7 +494,14 @@ server in the user's Copilot config (fail closed if unlistable),
   allows then run (as a notice).
 - Compaction: Compact and `/compact` run Copilot's own; Settings › Compaction
   "Compact at" sets `backgroundCompactionThreshold` (10–90%, default 80%) for
-  the next session open (Auto keeps the default).
+  the next session open (Auto keeps the default). The share is of the window
+  the chat runs (the long one on `long_context`), so a context tier change
+  also reopens the session before the next turn.
+- A background compaction often ends after its turn: DAEX keeps it open past
+  `done`, takes `session.compaction_*` events between turns (matched by
+  `compactionAttemptId`), and closes it quietly only when the session goes
+  away. `success: false` with `outcome: "not_applicable"` or `"cancelled"` is
+  not a failure ("Nothing to compact yet", "Compaction cancelled").
 
 ## Usage and quota
 
