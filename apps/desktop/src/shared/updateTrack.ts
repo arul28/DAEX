@@ -158,5 +158,189 @@ export function parseReleaseManifest(value: unknown): ReleaseManifest | null {
   };
 }
 
+/**
+ * Whether a 404 on `release-manifest.json` for `version` may safely be treated
+ * as a pre-manifest Stable release at `LEGACY_DB_COMPAT_LEVEL` (1).
+ *
+ * Every Beta release since the Beta track launched publishes `release-manifest.json`;
+ * a 404 for a `-beta.` version means that prerelease was pruned or never published,
+ * so its compat level is unknown and its installer assets are unavailable.
+ */
+export function isLegacyPreManifestRelease(version: string | null | undefined): boolean {
+  return updateTrackOfVersion(version) === "stable";
+}
+
+/**
+ * One version denied by `~/.ade/update-policy.json` (shared across Desktop,
+ * Brain, and CLI). Versions are stored as bare semver strings without leading `v`.
+ */
+export type SkippedVersionEntry = {
+  version: string;
+  reason: string;
+  recordedAt: string;
+  toVersion?: string;
+};
+
+/** Optional recent-install record shared with Brain/CLI in `~/.ade/update-policy.json`. */
+export type UpdatePolicyRecentInstall = {
+  version: string;
+  fromVersion?: string | null;
+  installedAt?: string;
+  source?: string;
+  verified?: boolean;
+  verifiedAt?: string | null;
+};
+
+/**
+ * Machine-level update policy stored in `~/.ade/update-policy.json` (with
+ * `.lkg` backup), alongside `update-track.json` and kept in sync with
+ * `ade-state.json`'s `wentBackFrom` for backwards compatibility with older builds.
+ */
+export type UpdatePolicyRecord = {
+  schema: 1;
+  skippedVersions: SkippedVersionEntry[];
+  lastKnownGoodVersion?: string;
+  minCompatLevel?: number;
+  recentlyInstalledUpdate?: UpdatePolicyRecentInstall;
+  updatedAt?: string;
+};
+
+function bareSemverOrNull(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().replace(/^v/i, "");
+  return normalized || null;
+}
+
+function parseRecentInstall(value: unknown): UpdatePolicyRecentInstall | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const version = bareSemverOrNull(record.version);
+  if (!version) return undefined;
+  const fromVersion = record.fromVersion === null ? null : bareSemverOrNull(record.fromVersion) ?? undefined;
+  const installedAt = typeof record.installedAt === "string" && record.installedAt.trim()
+    ? record.installedAt.trim()
+    : undefined;
+  const source = typeof record.source === "string" && record.source.trim()
+    ? record.source.trim()
+    : undefined;
+  const verified = typeof record.verified === "boolean" ? record.verified : undefined;
+  const verifiedAt = record.verifiedAt === null
+    ? null
+    : typeof record.verifiedAt === "string" && record.verifiedAt.trim()
+      ? record.verifiedAt.trim()
+      : undefined;
+  return {
+    version,
+    ...(fromVersion !== undefined ? { fromVersion } : {}),
+    ...(installedAt !== undefined ? { installedAt } : {}),
+    ...(source !== undefined ? { source } : {}),
+    ...(verified !== undefined ? { verified } : {}),
+    ...(verifiedAt !== undefined ? { verifiedAt } : {}),
+  };
+}
+
+/**
+ * Parses an untrusted JSON value into a normalized `UpdatePolicyRecord`.
+ * Tolerates `v`-prefixed versions and plain string entries in `skippedVersions`.
+ */
+export function parseUpdatePolicy(value: unknown): UpdatePolicyRecord {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { schema: 1, skippedVersions: [] };
+  }
+  const record = value as Record<string, unknown>;
+  const rawSkipped = Array.isArray(record.skippedVersions) ? record.skippedVersions : [];
+  const skippedVersions: SkippedVersionEntry[] = [];
+  for (const item of rawSkipped) {
+    if (typeof item === "string") {
+      const version = bareSemverOrNull(item);
+      if (version && !skippedVersions.some((existing) => compareUpdateVersions(existing.version, version) === 0)) {
+        skippedVersions.push({ version, reason: "went_back", recordedAt: "" });
+      }
+      continue;
+    }
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const entry = item as Record<string, unknown>;
+    const version = bareSemverOrNull(entry.version);
+    if (!version) continue;
+    const reason = typeof entry.reason === "string" && entry.reason.trim() ? entry.reason.trim() : "went_back";
+    const recordedAt = typeof entry.recordedAt === "string" && entry.recordedAt.trim()
+      ? entry.recordedAt.trim()
+      : "";
+    const toVersion = bareSemverOrNull(entry.toVersion) ?? undefined;
+    if (!skippedVersions.some((existing) => compareUpdateVersions(existing.version, version) === 0)) {
+      skippedVersions.push({
+        version,
+        reason,
+        recordedAt,
+        ...(toVersion ? { toVersion } : {}),
+      });
+    }
+  }
+  const lastKnownGoodVersion = bareSemverOrNull(record.lastKnownGoodVersion) ?? undefined;
+  const minCompatLevel = finiteInteger(record.minCompatLevel) ?? undefined;
+  const recentlyInstalledUpdate = parseRecentInstall(record.recentlyInstalledUpdate);
+  const updatedAt = typeof record.updatedAt === "string" && record.updatedAt.trim()
+    ? record.updatedAt.trim()
+    : undefined;
+  return {
+    schema: 1,
+    skippedVersions,
+    ...(lastKnownGoodVersion ? { lastKnownGoodVersion } : {}),
+    ...(minCompatLevel != null && minCompatLevel >= 1 ? { minCompatLevel } : {}),
+    ...(recentlyInstalledUpdate ? { recentlyInstalledUpdate } : {}),
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
+/** Whether `version` is present in `policy.skippedVersions`. */
+export function isVersionSkippedInPolicy(
+  policy: Pick<UpdatePolicyRecord, "skippedVersions"> | null | undefined,
+  version: string | null | undefined,
+): boolean {
+  const candidate = version?.trim() || "";
+  if (!candidate || !policy?.skippedVersions?.length) return false;
+  return policy.skippedVersions.some((entry) => compareUpdateVersions(entry.version, candidate) === 0);
+}
+
+/** Returns a new policy with `entry.version` added or updated in `skippedVersions`. */
+export function upsertSkippedVersionInPolicy(
+  policy: UpdatePolicyRecord,
+  entry: SkippedVersionEntry,
+  options: {
+    lastKnownGoodVersion?: string | null;
+    minCompatLevel?: number | null;
+    updatedAt?: string;
+  } = {},
+): UpdatePolicyRecord {
+  const normalizedVersion = bareSemverOrNull(entry.version) ?? entry.version.trim();
+  const normalizedToVersion = bareSemverOrNull(entry.toVersion) ?? undefined;
+  const filtered = policy.skippedVersions.filter(
+    (existing) => compareUpdateVersions(existing.version, normalizedVersion) !== 0,
+  );
+  const nextEntry: SkippedVersionEntry = {
+    version: normalizedVersion,
+    reason: entry.reason.trim() || "went_back",
+    recordedAt: entry.recordedAt,
+    ...(normalizedToVersion ? { toVersion: normalizedToVersion } : {}),
+  };
+  const lastKnownGoodVersion = options.lastKnownGoodVersion !== undefined
+    ? (bareSemverOrNull(options.lastKnownGoodVersion) ?? undefined)
+    : policy.lastKnownGoodVersion;
+  const minCompatLevel = options.minCompatLevel !== undefined
+    ? (options.minCompatLevel != null && Number.isInteger(options.minCompatLevel) && options.minCompatLevel >= 1
+      ? options.minCompatLevel
+      : undefined)
+    : policy.minCompatLevel;
+  const updatedAt = options.updatedAt ?? entry.recordedAt;
+  return {
+    schema: 1,
+    skippedVersions: [...filtered, nextEntry],
+    ...(lastKnownGoodVersion ? { lastKnownGoodVersion } : {}),
+    ...(minCompatLevel != null ? { minCompatLevel } : {}),
+    ...(policy.recentlyInstalledUpdate ? { recentlyInstalledUpdate: policy.recentlyInstalledUpdate } : {}),
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
 export const LATEST_STABLE_MANIFEST_URL =
   `https://github.com/arul28/DAEX/releases/latest/download/${RELEASE_MANIFEST_ASSET}`;

@@ -497,25 +497,62 @@ describe.skipIf(!isCrsqliteAvailable())("kvDb sync foundation", () => {
     older.close();
   });
 
-  it("rejects CRDT changes for unknown future tables", async () => {
-    const db2 = await openKvDb(makeDbPath("ade-kvdb-sync-future-table-"), createLogger() as any);
-    const futureChange = {
-      table: "missing_future_table",
-      pk: "row-1",
-      cid: "name",
-      val: "future",
-      col_version: 1,
-      db_version: 1,
-      site_id: "a".repeat(32),
-      cl: 1,
-      seq: 1,
-    };
+  it("defers CRDT changes for unknown future tables without stalling sync and replays them once the table exists", async () => {
+    const newerPath = makeDbPath("ade-kvdb-sync-future-table-a-");
+    let newer = await openKvDb(newerPath, createLogger() as any);
+    newer.run("create table future_notes (id text primary key not null, title text not null default '')");
+    newer.close();
+    // Reopening promotes `future_notes` to a CRR automatically via ensureCrrTablesYielding.
+    newer = await openKvDb(newerPath, createLogger() as any);
 
-    const beforeVersion = db2.sync.getDbVersion();
-    expect(() => db2.sync.applyChanges([futureChange as any])).toThrow(/unknown_sync_table:missing_future_table/);
-    expect(db2.sync.getDbVersion()).toBe(beforeVersion);
+    const olderPath = makeDbPath("ade-kvdb-sync-future-table-b-");
+    let older = await openKvDb(olderPath, createLogger() as any);
 
-    db2.close();
+    newer.run(
+      `insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at)
+       values (?, ?, ?, ?, ?, ?)`,
+      ["project-1", "/repo/a", "Repo A", "main", "2026-03-15T00:00:00.000Z", "2026-03-15T00:00:00.000Z"],
+    );
+    newer.run("insert into future_notes(id, title) values (?, ?)", ["note-live", "Keep me"]);
+    newer.run("insert into future_notes(id, title) values (?, ?)", ["note-deleted", "Gone"]);
+    newer.run("delete from future_notes where id = ?", ["note-deleted"]);
+
+    const changes = newer.sync.exportChangesSince(0);
+    expect(changes.some((change) => change.table === "future_notes")).toBe(true);
+
+    // Older build lacks `future_notes`: known-table changes still apply and
+    // unknown-table changes are deferred (idempotently on re-delivery) instead
+    // of throwing `unknown_sync_table` and wedging sync.
+    older.sync.applyChanges(changes);
+    const deferredAfterFirst = older.get<{ count: number }>(
+      "select count(*) as count from sync_deferred_column_changes where table_name = 'future_notes'",
+    )?.count ?? 0;
+    expect(deferredAfterFirst).toBeGreaterThan(0);
+    older.sync.applyChanges(changes);
+    expect(
+      older.get<{ count: number }>(
+        "select count(*) as count from sync_deferred_column_changes where table_name = 'future_notes'",
+      )?.count,
+    ).toBe(deferredAfterFirst);
+    expect(older.get<{ name: string }>("select display_name as name from projects where id = 'project-1'")?.name).toBe("Repo A");
+
+    // Once the newer build creates `future_notes`, opening replays every
+    // deferred row (including the tombstone sentinel) and drains the queue.
+    older.run("create table future_notes (id text primary key not null, title text not null default '')");
+    older.close();
+    older = await openKvDb(olderPath, createLogger() as any);
+
+    expect(older.all<{ id: string; title: string }>("select id, title from future_notes order by id")).toEqual([
+      { id: "note-live", title: "Keep me" },
+    ]);
+    expect(
+      older.get<{ count: number }>(
+        "select count(*) as count from sync_deferred_column_changes where table_name = 'future_notes'",
+      )?.count,
+    ).toBe(0);
+
+    newer.close();
+    older.close();
   });
 
   it("ignores CRDT changes for the retired review tables", async () => {

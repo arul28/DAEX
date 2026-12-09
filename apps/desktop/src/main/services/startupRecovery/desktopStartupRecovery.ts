@@ -4,17 +4,22 @@ import { clipboard, shell } from "electron";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { fetchReleaseManifestJson } from "../../../../../ade-cli/src/lib/releaseAssets";
 import { RELEASE_MANIFEST_ASSET } from "../../../shared/updateTrack";
-import { DEFAULT_AUTO_UPDATE_PREFERENCES } from "../../../shared/types/core";
 import type { Logger } from "../logging/logger";
 import { readLastFailure } from "../runtime/lastFailureStore";
-import { readGlobalState, readGlobalStateForUpdate, writeGlobalState } from "../state/globalState";
+import { readGlobalState } from "../state/globalState";
 import { pathsEqual } from "../shared/pathCompare";
-import { dbCompatLevelOf, readDbCompatRecord } from "../state/dbCompatRecord";
+import { dbCompatLevelOf, isDatabaseOpenedOnVersion } from "../state/dbCompatRecord";
 import { classifySqliteOpenError } from "../state/kvDb";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
-import { listDatabaseCopies, listLocalDatabases, restoreDatabaseCopies } from "./databaseCopies";
+import {
+  listDatabaseCopies,
+  listLocalDatabases,
+  restoreDatabaseCopies,
+  undoDatabaseRestore,
+} from "./databaseCopies";
 import { createStartupRecovery, type StartupRecovery, type StartupRecoveryDeps } from "./startupRecovery";
 import { createStartupRecoveryWindow } from "./startupRecoveryWindow";
+import { recordMachineWentBack } from "./updatePolicyFile";
 
 /**
  * The desktop's startup recovery, with this computer's real files, window,
@@ -33,15 +38,16 @@ export function createDesktopStartupRecovery(args: {
   updates: StartupRecoveryDeps["updates"];
   releaseDatabases: StartupRecoveryDeps["releaseDatabases"];
   relaunch: StartupRecoveryDeps["relaunch"];
+  env?: NodeJS.ProcessEnv;
 }): StartupRecovery {
   const { logger, runningVersion, globalStatePath } = args;
-  const logsFolder = resolveMachineAdeLayout().runtimeDir;
+  const env = args.env ?? process.env;
+  const logsFolder = resolveMachineAdeLayout(env).runtimeDir;
   // A clean open, not one "Go back" set up (`firstOpenedAt` stays null until the open).
-  const fileOpenedOnRunningVersion = (dbPath: string): boolean => {
-    const record = readDbCompatRecord(dbPath);
-    return record != null && record !== "unreadable"
-      && record.lastOpenedVersion === runningVersion && record.firstOpenedAt != null;
-  };
+  // Also honors in-memory failed clean-open writes so a syncing DB never appears
+  // "never opened on this version".
+  const fileOpenedOnRunningVersion = (dbPath: string): boolean =>
+    isDatabaseOpenedOnVersion(dbPath, runningVersion);
   let recovery: StartupRecovery | null = null;
   const window = createStartupRecoveryWindow({
     logger,
@@ -66,14 +72,14 @@ export function createDesktopStartupRecovery(args: {
     classifyDatabaseError: (error, projectRoot) =>
       classifySqliteOpenError(error, { path: resolveAdeLayout(projectRoot).dbPath }),
     openedOnRunningVersion: (projectRoot) => fileOpenedOnRunningVersion(
-      projectRoot ? resolveAdeLayout(projectRoot).dbPath : path.join(resolveMachineAdeLayout().adeDir, "ade.db"),
+      projectRoot ? resolveAdeLayout(projectRoot).dbPath : path.join(resolveMachineAdeLayout(env).adeDir, "ade.db"),
     ),
     fileOpenedOnRunningVersion,
     findProjectDatabase: (projectRoot, databases) => {
       const dbPath = resolveAdeLayout(projectRoot).dbPath;
       return databases.find((database) => database.kind === "project" && pathsEqual(database.dbPath, dbPath)) ?? null;
     },
-    listDatabases: () => listLocalDatabases(),
+    listDatabases: () => listLocalDatabases(env),
     listCopies: listDatabaseCopies,
     fetchReleaseManifest: (version) => fetchReleaseManifestJson(
       `https://github.com/${args.releaseRepository}/releases/download/v${version}/${RELEASE_MANIFEST_ASSET}`,
@@ -82,31 +88,17 @@ export function createDesktopStartupRecovery(args: {
     updates: args.updates,
     releaseDatabases: args.releaseDatabases,
     restoreCopies: (plan, targetLevel) => restoreDatabaseCopies({ plan, runningVersion, targetLevel, logger }),
-    recordWentBack: ({ fromVersion, toVersion }) => {
-      // Read-modify-write that refuses a corrupt file rather than replacing it.
-      // Builds from before `wentBackFrom` (1.2.127, the stable at the time)
-      // read only this switch: with automatic install off they download and
-      // offer an update but never install it by themselves, so they cannot
-      // put the broken build back unasked. A build newer than `fromVersion`
-      // turns it back on (autoUpdateService).
-      const state = readGlobalStateForUpdate(globalStatePath);
-      // Absent means the default, which is off in 1.2.127 and since.
-      const automaticInstall = state.autoUpdatePreferences?.automaticInstall === true;
-      writeGlobalState(globalStatePath, {
-        ...state,
-        autoUpdatePreferences: {
-          automaticInstall: false,
-          onlyWhenIdle: state.autoUpdatePreferences?.onlyWhenIdle ?? DEFAULT_AUTO_UPDATE_PREFERENCES.onlyWhenIdle,
-        },
-        wentBackFrom: {
-          version: fromVersion,
-          toVersion,
-          at: new Date().toISOString(),
-          pausedAutomaticInstall: automaticInstall,
-        },
-      });
-      logger.info("startupRecovery.automatic_install_paused", { fromVersion, toVersion, wasOn: automaticInstall });
-    },
+    undoRestore: (restored) => undoDatabaseRestore({ restored, logger }),
+    recordWentBack: ({ fromVersion, toVersion, targetLevel }) =>
+      recordMachineWentBack({
+        globalStatePath,
+        fromVersion,
+        toVersion,
+        targetLevel,
+        logger,
+        env,
+        adeDir: resolveMachineAdeLayout(env).adeDir,
+      }),
     window,
     relaunch: args.relaunch,
     openLogsFolder: () => shell.openPath(logsFolder),

@@ -5,6 +5,7 @@ import {
   updateTrackOfVersion,
   type UpdateTrack,
 } from "../../../shared/updateTrack";
+import { compareUpdateVersions } from "../../../shared/updateVersions";
 import type { Logger } from "../logging/logger";
 
 /**
@@ -46,6 +47,11 @@ export function createTrackFeedPolicy(args: {
    * check never offers it again; a newer build is offered as usual.
    */
   skippedVersion?: string | null;
+  /**
+   * Optional machine-level deny-list reader (e.g. `~/.ade/update-policy.json`).
+   * Versions listed here are never offered by ordinary checks or track switches.
+   */
+  readSkippedVersions?: (() => readonly string[]) | undefined;
   logger: Logger;
 }) {
   const { updater, currentVersion, overrideFeedUrl, logger } = args;
@@ -76,6 +82,19 @@ export function createTrackFeedPolicy(args: {
   // is that build's own release, and only that build is accepted.
   let goingBack: { version: string; url: string } | null = null;
   const skippedVersion = args.skippedVersion?.trim() || null;
+
+  const isSkippedOffer = (version: string): boolean => {
+    if (skippedVersion && compareUpdateVersions(version, skippedVersion) === 0) return true;
+    if (!args.readSkippedVersions) return false;
+    try {
+      for (const denied of args.readSkippedVersions()) {
+        if (denied && compareUpdateVersions(version, denied) === 0) return true;
+      }
+    } catch (error) {
+      logger.warn("autoUpdate.policy_read_failed", { message: errorText(error) });
+    }
+    return false;
+  };
 
   /** The track whose builds this launch takes: a switch's target, else the choice. */
   const targetTrack = (): UpdateTrack => switching ?? selected;
@@ -128,12 +147,12 @@ export function createTrackFeedPolicy(args: {
 
     /** Whether a build the feed answered with may be offered in this launch. */
     acceptsOffer(version: string): boolean {
-      if (goingBack) return version === goingBack.version;
+      if (goingBack) return compareUpdateVersions(version, goingBack.version) === 0;
       if (overrideFeedUrl) return true;
-      if (skippedVersion && version === skippedVersion) return false;
+      if (isSkippedOffer(version)) return false;
       if (switching && updateTrackOfVersion(version) === switching) {
         // The switch target itself, or a newer build on that track.
-        return version !== currentVersion;
+        return compareUpdateVersions(version, currentVersion) !== 0;
       }
       return isOrdinaryUpdateOffer({ selectedTrack: selected, currentVersion, offeredVersion: version });
     },

@@ -2658,7 +2658,11 @@ function packedCrsqlPrimaryKey(value: SyncScalar): SyncScalar | null {
 }
 
 /**
- * Keep a change for a column this build lacks, for `replayDeferredColumnChanges`.
+ * Keep a change for a table or column this build lacks, for
+ * `replayDeferredColumnChanges`. Stored in `sync_deferred_column_changes`
+ * (which is already local-only excluded across all existing builds, so an
+ * older build never converts it into a CRR or syncs it back).
+ *
  * One row per cell per peer: a later write from the same peer replaces the
  * kept one (cr-sqlite's order, causal length then column version), so the
  * table cannot grow with every write while this device waits for an update.
@@ -2729,23 +2733,50 @@ function applyCrsqlChange(db: DatabaseSyncType, rawChange: CrsqlChangeRow): numb
 }
 
 /**
- * Apply the changes kept by `deferColumnChange` whose column now exists (this
- * build added it). Same insert as a live batch, so cr-sqlite's clocks decide:
- * a value written here since then wins over the older deferred one. A change
- * for a column still missing stays kept. Each row runs in its own savepoint: a
- * row that cannot be read or applied is dropped (logged), so one bad row never
- * blocks the rest. Never throws.
+ * Apply the changes kept by `deferColumnChange` whose table and column now
+ * exist (this build added them). Same insert as a live batch, so cr-sqlite's
+ * clocks decide: a value written here since then wins over the older deferred
+ * one. Row sentinels (`cid = "-1"`) replay as soon as the table exists as a
+ * CRR. Changes for a retired or local-only table are discarded, and changes
+ * for a table or column still missing stay kept. Each row runs in its own
+ * savepoint: a row that cannot be read or applied is dropped (logged), so one
+ * bad row never blocks the rest. Never throws.
  */
 function replayDeferredColumnChanges(db: DatabaseSyncType, logger: Logger): void {
   if (!rawHasTable(db, SYNC_DEFERRED_COLUMN_CHANGES_TABLE)) return;
   const rows = allRows<{ changeKey: string; tableName: string; cid: string; changeJson: string }>(
     db,
     `select change_key as changeKey, table_name as tableName, cid, change_json as changeJson
-     from ${SYNC_DEFERRED_COLUMN_CHANGES_TABLE}`,
+     from ${SYNC_DEFERRED_COLUMN_CHANGES_TABLE}
+     order by cl asc, case when cid = '-1' then 0 else 1 end, col_version asc`,
   );
   if (!rows.length) return;
+  const discardable: string[] = [];
+  const candidates: typeof rows = [];
+  for (const row of rows) {
+    if (isRetiredIncomingSyncTable(row.tableName) || LOCAL_ONLY_CRR_EXCLUDED_TABLES.has(row.tableName)) {
+      discardable.push(row.changeKey);
+    } else {
+      candidates.push(row);
+    }
+  }
+  if (discardable.length) {
+    try {
+      for (const changeKey of discardable) {
+        runStatement(db, `delete from ${SYNC_DEFERRED_COLUMN_CHANGES_TABLE} where change_key = ?`, [changeKey]);
+      }
+    } catch (error) {
+      logger.warn("sync.deferred_columns_replay_failed", { replayed: 0, err: String(error) });
+      return;
+    }
+  }
   const hasColumn = createTableColumnLookup(db);
-  const ready = rows.filter((row) => rawHasTable(db, row.tableName) && hasColumn(row.tableName, row.cid));
+  const ready = candidates.filter(
+    (row) =>
+      rawHasTable(db, row.tableName)
+      && rawHasTable(db, `${row.tableName}__crsql_clock`)
+      && (row.cid === "-1" || hasColumn(row.tableName, row.cid)),
+  );
   if (!ready.length) return;
   let replayed = 0;
   let dropped = 0;
@@ -5969,7 +6000,8 @@ async function openKvDbOnce(
 
   // Registered by the session layer once the settle chokepoint exists.
   let remoteSettleTupleHandler: ((changes: RemoteSettleTupleChange[]) => void) | null = null;
-  /** Columns a newer peer sent that this build lacks; each is logged once per process. */
+  /** Tables/columns a newer peer sent that this build lacks; each is logged once per process. */
+  const deferredUnknownSyncTables = new Set<string>();
   const deferredUnknownSyncColumns = new Set<string>();
   // The export helper: a second connection, with cr-sqlite loaded, in a worker
   // thread. Started on first use (after this open has settled the site id, which
@@ -6075,14 +6107,35 @@ async function openKvDbOnce(
       // settle notice and abort.
       const candidateSettleTuple: RemoteSettleTupleChange[] = [];
       const settleTupleBefore = new Map<string, string | null>();
-      // One `pragma table_info` per table per batch, not per change.
+      // One table existence check and `pragma table_info` per table per batch, not per change.
+      const tableExistsCache = new Map<string, boolean>();
+      const hasIncomingTable = (tableName: string): boolean => {
+        let present = tableExistsCache.get(tableName);
+        if (present === undefined) {
+          present = rawHasTable(db, tableName);
+          tableExistsCache.set(tableName, present);
+        }
+        return present;
+      };
       const hasIncomingColumn = createTableColumnLookup(db);
       runStatement(db, "BEGIN IMMEDIATE");
       try {
         for (const rawChange of changes) {
-          if (!rawHasTable(db, rawChange.table)) {
+          if (!hasIncomingTable(rawChange.table)) {
             if (isRetiredIncomingSyncTable(rawChange.table)) continue;
-            throw new Error(`unknown_sync_table:${rawChange.table}`);
+            if (LOCAL_ONLY_CRR_EXCLUDED_TABLES.has(rawChange.table)) continue;
+            // A table this build does not have yet (a newer peer added it, or
+            // this machine rolled back) is kept aside instead of throwing
+            // `unknown_sync_table` and halting all sync with that peer. Once a
+            // build that creates the table opens this DB,
+            // `replayDeferredColumnChanges` replays every deferred row and
+            // sentinel (`cid = "-1"`).
+            deferColumnChange(db, rawChange);
+            if (!deferredUnknownSyncTables.has(rawChange.table)) {
+              deferredUnknownSyncTables.add(rawChange.table);
+              logger.warn("sync.unknown_table_deferred", { table: rawChange.table });
+            }
+            continue;
           }
           // A local-only table still exists as a plain table here, so the check
           // above passes — but cr-sqlite has no schema record for it and

@@ -11,9 +11,16 @@ import type {
   StartupRecoveryPhase,
   StartupRecoveryWindowState,
 } from "../../../shared/types/startupRecovery";
-import { parseReleaseManifest } from "../../../shared/updateTrack";
+import {
+  isLegacyPreManifestRelease,
+  parseReleaseManifest,
+} from "../../../shared/updateTrack";
 import type { Logger } from "../logging/logger";
-import type { LocalDatabase } from "./databaseCopies";
+import {
+  SCOUTS_DATABASE_LABEL,
+  type DatabaseRestoreResult,
+  type LocalDatabase,
+} from "./databaseCopies";
 import { chooseGoBackPlan, type GoBackPlan } from "./goBackPlan";
 import { BRAND } from "../../../shared/brand";
 
@@ -129,13 +136,23 @@ export type StartupRecoveryDeps = {
   releaseDatabases: () => Promise<void>;
   /** Throws `DatabaseRestoreError` (a `RestoreFailure`) when it stops. */
   /** `targetLevel`: the target's `dbCompat`, recorded for every file put back. */
-  restoreCopies: (plan: GoBackPlan, targetLevel: number) => Array<{ dbPath: string; keptAs: string | null }>;
+  restoreCopies: (plan: GoBackPlan, targetLevel: number) => DatabaseRestoreResult[];
   /**
-   * Saves the version gone back from, so ordinary checks skip it, and turns
-   * automatic install off until a newer build lands (older builds read only
-   * that switch).
+   * Reverses `restoreCopies` when the native installer handoff fails right
+   * after `beforeInstall` swapped the older databases into place.
    */
-  recordWentBack: (args: { fromVersion: string; toVersion: string }) => void;
+  undoRestore?: (restored: readonly DatabaseRestoreResult[]) => boolean;
+  /**
+   * Saves the version gone back from, updates `update-track.json` and
+   * `update-policy.json`, and turns automatic install off until a newer build
+   * lands (older builds read only that switch). May return an undo callback to
+   * revert those state files if the installer handoff fails right afterwards.
+   */
+  recordWentBack: (args: {
+    fromVersion: string;
+    toVersion: string;
+    targetLevel?: number;
+  }) => void | (() => void);
   window: StartupRecoveryWindow;
   relaunch: () => Promise<boolean>;
   openLogsFolder: () => Promise<string>;
@@ -176,7 +193,11 @@ export function startupRecoveryLine(trigger: StartupRecoveryTrigger, runningVers
 
 /** What a restored database is, in the person's words. */
 function putsBackText(entry: GoBackPlan["restores"][number]): string {
-  if (entry.kind === "machine") return `${BRAND.NAME}'s own data on this computer`;
+  if (entry.kind === "machine") {
+    return entry.label === SCOUTS_DATABASE_LABEL
+      ? SCOUTS_DATABASE_LABEL
+      : `${BRAND.NAME}'s own data on this computer`;
+  }
   if (entry.kind === "personal") return "your chats that aren't in a project";
   return `the project “${entry.label}”`;
 }
@@ -199,6 +220,12 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
   let armedLevel = LEGACY_DB_COMPAT_LEVEL;
   let stopWatchingUpdates: (() => void) | null = null;
   let installRequested = false;
+  let sawInstallingSnapshot = false;
+  let pendingBeforeInstallRollback: {
+    target: GoBackPlan;
+    restored: DatabaseRestoreResult[];
+    undoWentBack: (() => void) | null;
+  } | null = null;
 
   const isFresh = (report: AdeLastFailureReport | null): report is AdeLastFailureReport => {
     if (!report) return false;
@@ -293,7 +320,62 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
     stopWatchingUpdates = null;
     armed = null;
     installRequested = false;
+    sawInstallingSnapshot = false;
     setPhase({ state: "failed", message, next });
+  };
+
+  /**
+   * Reverts `beforeInstall()` (restored databases, compat records, and
+   * `wentBack` state files) if the native installer handoff fails after
+   * `beforeInstall()` already swapped databases back. Idempotent.
+   */
+  const rollbackPendingBeforeInstall = (reason: string): boolean => {
+    const pending = pendingBeforeInstallRollback;
+    if (!pending) return true;
+    pendingBeforeInstallRollback = null;
+    let ok = true;
+    if (pending.undoWentBack) {
+      try {
+        pending.undoWentBack();
+      } catch (error) {
+        ok = false;
+        logger.error("startupRecovery.went_back_undo_failed", {
+          reason,
+          fromVersion: runningVersion,
+          toVersion: pending.target.targetVersion,
+          error: errorText(error),
+        });
+      }
+    }
+    if (deps.undoRestore) {
+      try {
+        if (!deps.undoRestore(pending.restored)) ok = false;
+      } catch (error) {
+        ok = false;
+        logger.error("startupRecovery.before_install_undo_failed", {
+          reason,
+          fromVersion: runningVersion,
+          toVersion: pending.target.targetVersion,
+          error: errorText(error),
+        });
+      }
+    }
+    if (ok) {
+      logger.info("startupRecovery.before_install_rolled_back", {
+        reason,
+        fromVersion: runningVersion,
+        toVersion: pending.target.targetVersion,
+        restored: pending.restored.length,
+      });
+    } else {
+      logger.error("startupRecovery.before_install_rollback_incomplete", {
+        reason,
+        fromVersion: runningVersion,
+        toVersion: pending.target.targetVersion,
+        restored: pending.restored.length,
+      });
+    }
+    return ok;
   };
 
   /**
@@ -316,11 +398,20 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
         next: `Check your internet connection. ${AGAIN}`,
       };
     }
-    // No manifest (a 404): a stable from before manifests, which is level 1.
-    // A manifest that names no level is not trusted with the data, as for a
-    // track switch (trackSwitchGuard.ts).
+    // No manifest (a 404): only a pre-manifest Stable release may be assumed to
+    // be level 1. Every Beta release carries a manifest, so a 404 for a `-beta.`
+    // version means it was pruned and is neither downloadable nor safe to guess.
     let targetLevel = LEGACY_DB_COMPAT_LEVEL;
-    if (raw !== null) {
+    if (raw === null) {
+      if (!isLegacyPreManifestRelease(target.targetVersion)) {
+        logger.warn("startupRecovery.go_back_release_missing", { version: target.targetVersion });
+        return {
+          ok: false,
+          message: `${BRAND.NAME} ${target.targetVersion} is no longer available to download, so it can't go back to that version.`,
+          next: `Press Try again, or install the latest ${BRAND.NAME} release. ${SUPPORT}`,
+        };
+      }
+    } else {
       const manifest = parseReleaseManifest(raw);
       if (!manifest || manifest.version !== target.targetVersion || manifest.dbCompat == null) {
         return { ok: false, message: `${BRAND.NAME} couldn't read the details of ${target.targetVersion}, so it didn't go back.`, next: SUPPORT };
@@ -341,20 +432,44 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
     return { ok: true, level: targetLevel };
   };
 
+  const failAfterHandoffAbort = (
+    version: string,
+    rolledBack: boolean,
+    meta: Record<string, unknown> = {},
+  ): void => {
+    if (!rolledBack) {
+      failGoBack(
+        `${BRAND.NAME} couldn't install ${version} and couldn't finish restoring your current data. Nothing was deleted: your data is in copies on this computer.`,
+        `Don't use ${BRAND.NAME} yet. ${SUPPORT}`,
+        { reason: "handoff_rollback_incomplete", ...meta },
+      );
+      return;
+    }
+    failGoBack(
+      `${BRAND.NAME} couldn't install ${version}.`,
+      `${AGAIN} If it fails twice, ${SUPPORT.charAt(0).toLowerCase()}${SUPPORT.slice(1)}`,
+      meta,
+    );
+  };
+
   const startInstall = (version: string): void => {
     if (installRequested) return;
     installRequested = true;
+    sawInstallingSnapshot = false;
     logger.info("startupRecovery.go_back_download_ready", { toVersion: version });
     setPhase({ state: "installing" });
     void deps.updates.quitAndInstall(false).then(
       (started) => {
+        if (started) return;
+        const rolledBack = rollbackPendingBeforeInstall("quit_and_install_returned_false");
         // A restore that stopped the install has already said what happened.
-        if (started || currentPhase().state === "failed") return;
-        failGoBack(`${BRAND.NAME} couldn't install ${version}.`, `${AGAIN} If it fails twice, ${SUPPORT.charAt(0).toLowerCase()}${SUPPORT.slice(1)}`);
+        if (currentPhase().state === "failed") return;
+        failAfterHandoffAbort(version, rolledBack);
       },
       (error) => {
+        const rolledBack = rollbackPendingBeforeInstall("quit_and_install_rejected");
         if (currentPhase().state === "failed") return;
-        failGoBack(`${BRAND.NAME} couldn't install ${version}.`, AGAIN, { error: errorText(error) });
+        failAfterHandoffAbort(version, rolledBack, { error: errorText(error) });
       },
     );
   };
@@ -364,6 +479,25 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
     stopWatchingUpdates = deps.updates.onStateChange((snapshot) => {
       if (!armed) return;
       const state = currentPhase().state;
+      if (state === "installing") {
+        if (snapshot.status === "installing") {
+          sawInstallingSnapshot = true;
+          return;
+        }
+        if (
+          pendingBeforeInstallRollback
+          && (snapshot.status === "error" || snapshot.parked != null || (sawInstallingSnapshot && snapshot.status === "ready"))
+        ) {
+          const reason = `snapshot_${snapshot.parked?.reason ?? snapshot.status}`;
+          const rolledBack = rollbackPendingBeforeInstall(reason);
+          failAfterHandoffAbort(version, rolledBack, {
+            status: snapshot.status,
+            parked: snapshot.parked?.reason ?? null,
+            error: snapshot.error ?? null,
+          });
+        }
+        return;
+      }
       if (snapshot.status === "downloading") {
         if (state !== "checking" && state !== "downloading") return;
         const percent = typeof snapshot.progressPercent === "number" ? Math.round(snapshot.progressPercent) : null;
@@ -577,12 +711,19 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
       try {
         await deps.releaseDatabases();
         const restored = deps.restoreCopies(target, armedLevel);
+        let undoWentBack: (() => void) | null = null;
         try {
-          deps.recordWentBack({ fromVersion: runningVersion, toVersion: target.targetVersion });
+          const maybeUndo = deps.recordWentBack({
+            fromVersion: runningVersion,
+            toVersion: target.targetVersion,
+            targetLevel: armedLevel,
+          });
+          if (typeof maybeUndo === "function") undoWentBack = maybeUndo;
         } catch (error) {
           // Only costs the skip: the older build may offer this one again.
           logger.warn("startupRecovery.went_back_record_failed", { error: errorText(error) });
         }
+        pendingBeforeInstallRollback = { target, restored, undoWentBack };
         // The beta gate reads this: a machine left this build because it
         // could not start (RELEASE_HEALTH_EVENTS in logBridge.ts).
         logger.info("startupRecovery.went_back", {
@@ -614,6 +755,14 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
         }
         throw error;
       }
+    },
+
+    /**
+     * Rolls forward / reverts `beforeInstall()` if the native installer handoff
+     * fails after databases and `wentBack` records were swapped. Idempotent.
+     */
+    rollbackBeforeInstall(reason = "install_rollback"): boolean {
+      return rollbackPendingBeforeInstall(reason);
     },
   };
 }
