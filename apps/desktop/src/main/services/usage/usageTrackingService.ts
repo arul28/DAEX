@@ -5835,39 +5835,6 @@ export function createUsageTrackingService({
     setBalancePickIssue(provider, null);
   }
 
-  /** Records a smart-balance assignment once a preflight-peeked launch is accepted. */
-  function commitBalancedAssignment(
-    provider: ProviderInstanceProvider,
-    instanceId: string,
-    modelId?: string | null,
-    pickResult?: AccountBalanceResult | null,
-  ): void {
-    try {
-      if (!providerInstanceStore.getProviderSettings(provider).smartBalance) return;
-      const effectivePick = pickResult !== undefined
-        ? pickResult
-        : balancedPick(provider, quotaForPicking(lastSnapshot), firstTurnFiveHourBurnForModel(modelId));
-      if (!effectivePick) return;
-      if (effectivePick.skip === "one_account") {
-        setBalancePickIssue(provider, null);
-        publishBalanceIndicators();
-        return;
-      }
-      const instances = providerInstanceStore.list(provider);
-      if (instances.length <= 1) {
-        setBalancePickIssue(provider, null);
-        publishBalanceIndicators();
-        return;
-      }
-      if (!instances.some((entry) => entry.id === instanceId)) return;
-      recordBalanceAssignment(instanceId, accountBalanceModelWeight(modelId));
-      applyBalancedPickDiagnostics(provider, effectivePick);
-      publishBalanceIndicators();
-    } catch {
-      // ignore balance recording errors
-    }
-  }
-
   /**
    * The load the picker uses for one provider, so the usage-limit rescue scores
    * the same measured burn and reservations as a new chat.
@@ -7546,7 +7513,6 @@ export function createUsageTrackingService({
       getUsageRollup,
       resolveBalancedInstance,
       peekBalancedInstance,
-      commitBalancedAssignment,
       getAccountBalanceLoad,
       getAutoStartState: autoStartScheduler.getAutoStartState,
       setAccountRollupFetcher,
@@ -7592,7 +7558,6 @@ export function createUsageTrackingService({
     getUsageRollup,
     resolveBalancedInstance,
     peekBalancedInstance,
-    commitBalancedAssignment,
     getAccountBalanceLoad,
     getAutoStartState: autoStartScheduler.getAutoStartState,
     setAccountRollupFetcher,

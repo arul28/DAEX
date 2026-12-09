@@ -46,19 +46,6 @@ export type AgentChatCliLaunchDeps = {
    * has no chat service; the CLI then runs on the machine's own login.
    */
   pickAccount?: (provider: string, modelId: string | null) => string | null | undefined;
-  /**
-   * Optional launch-boundary quota gate invoked after proxy preparation and
-   * provider login resolution settle the final account, right before the PTY
-   * is created, so unattended launches never run on an unchecked fallback login.
-   */
-  verifyResolvedLaunchQuota?: (resolved: {
-    provider: string;
-    modelId: string | null;
-    presetId: string | null;
-    credentialId: string | null;
-    instanceId: string | null;
-    presetActive: boolean;
-  }) => void;
 };
 
 function resolveLaneWorktreePath(
@@ -164,14 +151,6 @@ export async function launchAgentChatCli(
     // balance never double-counts this launch.
     instance = resolveProviderInstanceForLaunch(providerKey, requestedInstanceId);
   }
-  deps.verifyResolvedLaunchQuota?.({
-    provider: providerKey,
-    modelId: trackedPreset?.model || arg.model || null,
-    presetId: arg.presetId ?? null,
-    credentialId: arg.credentialId ?? null,
-    instanceId: instance?.id ?? null,
-    presetActive: Boolean(presetPlan),
-  });
   const presetTarget = arg.presetId
     ? readPresetLaunchTarget(arg.presetId, resolveMachineAdeDir())
     : null;

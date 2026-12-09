@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { UsageSnapshot } from "../../../shared/types/usage";
 import { suffixedKv } from "./ctoStallJudgeHost";
 import { ctoChildReportRecorded, recordCtoChildReportDelivered } from "./ctoChildReports";
 import {
+  CTO_DUPLICATE_SPAWN_WINDOW_MS,
   MAX_AUTONOMOUS_SPAWNS_24H,
   MAX_AUTONOMOUS_SPAWNS_SINCE_HUMAN,
   MAX_CONCURRENT_CTO_HELPERS,
@@ -17,10 +17,8 @@ import {
 import { MAX_CONSECUTIVE_UNATTENDED_NUDGES, createCtoStallJudge, type CtoChildFacts } from "./ctoStallJudge";
 
 /**
- * The CTO runaway guards: a CTO left alone must not fan out chats and lanes,
- * wake itself forever on stall nudges, or drain the person's weekly quota.
- * All state is in the kv store, so each case also holds across a brain
- * restart (a new guard or judge on the same store).
+ * The CTO runaway guards: emergency circuit breakers that stop genuinely
+ * unapproved spawn storms and stall-nudge loops across brain restarts.
  */
 
 function memoryKv() {
@@ -40,7 +38,6 @@ const work = (title: string, extra: Partial<CtoSpawnRequest> = {}): CtoSpawnRequ
   tool: "spawnChat",
   title,
   modelId: "openai/gpt-6.2-sol",
-  provider: "codex",
   readOnlyHelper: false,
   remote: false,
   ...extra,
@@ -59,7 +56,6 @@ const facts = (extra: Partial<CtoSpawnFacts> = {}): CtoSpawnFacts => ({
   liveChildren: [],
   liveLanes: [],
   personAskedThisTurn: false,
-  usage: null,
   ...extra,
 });
 
@@ -99,13 +95,13 @@ describe("CTO spawn guard", () => {
   });
 
   it("refuses a second live chat with the same title instead of spawning a duplicate", () => {
-    const guard = createCtoSpawnGuard({ db: memoryKv(), now: () => T0 + HOUR });
+    const guard = createCtoSpawnGuard({ db: memoryKv(), now: () => T0 + CTO_DUPLICATE_SPAWN_WINDOW_MS / 2 });
     const live = [child(1, { title: "Fix: login bug", startedAtMs: T0 })];
     const decision = guard.check({ ctoSessionId: CTO, request: work("fix login-bug"), facts: facts({ liveChildren: live, personAskedThisTurn: true }) });
     expect(decision.allowed ? null : decision.reason).toBe("duplicate");
     if (!decision.allowed) expect(decision.message).toContain("child-1");
     // An old one (outside the window) is not a duplicate.
-    const later = createCtoSpawnGuard({ db: memoryKv(), now: () => T0 + 7 * HOUR });
+    const later = createCtoSpawnGuard({ db: memoryKv(), now: () => T0 + CTO_DUPLICATE_SPAWN_WINDOW_MS + 60_000 });
     expect(later.check({ ctoSessionId: CTO, request: work("fix login-bug"), facts: facts({ liveChildren: live, personAskedThisTurn: true }) }).allowed).toBe(true);
   });
 
@@ -157,24 +153,6 @@ describe("CTO spawn guard", () => {
     expect(blocked.allowed ? null : blocked.reason).toBe("autonomous_daily_limit");
     // A turn the person asked for is not unattended.
     expect(guard.check({ ctoSessionId: CTO, request: work("Story x"), facts: facts({ personAskedThisTurn: true }) }).allowed).toBe(true);
-  });
-
-  it("refuses an unattended spawn on an account whose weekly quota is nearly used up", () => {
-    const usage = {
-      windows: [
-        { provider: "codex", windowType: "weekly", accountId: "codex:work", percentUsed: 91, resetsAt: "2026-12-10T00:00:00.000Z", resetsInMs: 0 },
-        { provider: "codex", windowType: "five_hour", accountId: "codex:work", percentUsed: 10, resetsAt: "2026-12-08T05:00:00.000Z", resetsInMs: 0 },
-      ],
-      accounts: [{ id: "codex:work", provider: "codex", instanceId: "work", machines: [] }],
-    } as unknown as UsageSnapshot;
-    const guard = createCtoSpawnGuard({ db: memoryKv(), now: () => T0 });
-    const blocked = guard.check({ ctoSessionId: CTO, request: work("Story", { instanceId: "work" }), facts: facts({ usage }) });
-    expect(blocked.allowed ? null : blocked.reason).toBe("quota_low");
-    if (!blocked.allowed) expect(blocked.message).toContain("9% left");
-    // The person asked for it this turn: their call.
-    expect(guard.check({ ctoSessionId: CTO, request: work("Story", { instanceId: "work" }), facts: facts({ usage, personAskedThisTurn: true }) }).allowed).toBe(true);
-    // Another provider's quota is not this chat's.
-    expect(guard.check({ ctoSessionId: CTO, request: work("Story", { provider: "claude" }), facts: facts({ usage }) }).allowed).toBe(true);
   });
 });
 

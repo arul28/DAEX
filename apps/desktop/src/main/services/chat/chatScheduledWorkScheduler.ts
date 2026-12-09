@@ -59,13 +59,14 @@ export type ChatScheduledWorkUnattendedLedger = {
 };
 
 /**
- * A streak of unattended fires pauses the next one past these caps. A gap of
- * `UNATTENDED_STREAK_RESET_GAP_MS` between fires starts a new streak, so a
- * daily routine never trips it; a forgotten 5-minute loop trips it in an hour.
+ * A streak of unattended fires pauses the next one past these emergency fuses.
+ * A gap of `UNATTENDED_STREAK_RESET_GAP_MS` between fires starts a new streak,
+ * so normal user schedules (hourly, daily, or 5-minute crons) run unobstructed
+ * while a truly forgotten rapid infinite loop eventually pauses.
  */
-export const MAX_UNATTENDED_SCHEDULED_FIRES = 24;
-export const MAX_RAPID_UNATTENDED_SCHEDULED_FIRES = 12;
-export const RAPID_UNATTENDED_FIRE_GAP_MS = 15 * 60_000;
+export const MAX_UNATTENDED_SCHEDULED_FIRES = 120;
+export const MAX_RAPID_UNATTENDED_SCHEDULED_FIRES = 60;
+export const RAPID_UNATTENDED_FIRE_GAP_MS = 5 * 60_000;
 export const UNATTENDED_STREAK_RESET_GAP_MS = 6 * 60 * 60_000;
 export const UNATTENDED_CAP_OUTCOME_SUMMARY =
   "Paused after consecutive unattended runs; resume or reply to continue";
@@ -270,14 +271,6 @@ export type ChatScheduledWorkSchedulerOptions = {
    * it the same way and is what Run now answers instead of "busy".
    */
   shouldDefer?(schedule: ChatScheduledWorkRecord): boolean | { reason: string };
-  /**
-   * Asked right before an unattended (timer or native) fire, never for Run
-   * now. `pause: true` holds the fire instead of spending quota: a one-shot is
-   * paused until a person replies or resumes it, a cron skips this occurrence.
-   * Either way the row carries `reason` as its outcome summary. A throw counts
-   * as no answer.
-   */
-  shouldPauseForQuota?(schedule: ChatScheduledWorkRecord): { pause: boolean; reason: string } | null;
   /**
    * Claims one occurrence (`id` + `fireAt`) across processes. Every brain that
    * opens the project loads the same rows and arms its own timer, and
@@ -772,17 +765,6 @@ export function createChatScheduledWorkScheduler(
 
   /** True when the fire was held (and the row already settled for it). */
   const holdForQuotaOrCap = async (schedule: ChatScheduledWorkRecord): Promise<boolean> => {
-    let quota: { pause: boolean; reason: string } | null = null;
-    try {
-      quota = options.shouldPauseForQuota?.(cloneSchedule(schedule)) ?? null;
-    } catch (error) {
-      options.onPersistError?.("shouldPauseForQuota", error, schedule.sessionId);
-      quota = null;
-    }
-    if (quota?.pause) {
-      await holdUnattendedFire(schedule, "quota", quota.reason.trim() || "Paused to protect provider quota");
-      return true;
-    }
     if (
       countsTowardUnattendedCap(schedule)
       && unattendedFireLedgerOverCap(nextUnattendedFireLedger(unattendedLedgers.get(schedule.sessionId), now()))
@@ -960,37 +942,17 @@ export function createChatScheduledWorkScheduler(
           return;
         }
       }
-      // Re-evaluate both quota and the rapid unattended cap right before
-      // committing the wake (synchronously after `runCheck` and delivery guards)
-      // so a quota rise during `runCheck` or two concurrent due routines at 11
-      // fires can neither slip past the cap nor spend the occurrence/check news.
-      let recheckHold: { reason: ChatScheduledWorkAutoPauseReason; summary: string } | null = null;
-      let recheckQuota: { pause: boolean; reason: string } | null = null;
-      try {
-        recheckQuota = options.shouldPauseForQuota?.(cloneSchedule(schedule)) ?? null;
-      } catch (error) {
-        options.onPersistError?.("shouldPauseForQuota.commit", error, schedule.sessionId);
-        recheckQuota = null;
-      }
-      if (recheckQuota?.pause) {
-        recheckHold = {
-          reason: "quota",
-          summary: recheckQuota.reason.trim() || "Paused to protect provider quota",
-        };
-      } else if (
+      // Re-evaluate the unattended runaway cap right before committing the wake
+      // (synchronously after `runCheck` and delivery guards) so concurrent due
+      // routines cannot slip past the cap.
+      if (
         countsTowardUnattendedCap(schedule)
         && unattendedFireLedgerOverCap(nextUnattendedFireLedger(unattendedLedgers.get(schedule.sessionId), now()))
       ) {
-        recheckHold = {
-          reason: "unattended_cap",
-          summary: UNATTENDED_CAP_OUTCOME_SUMMARY,
-        };
-      }
-      if (recheckHold) {
         setCheckState(schedule, previousCheck);
         options.releaseFire?.(cloneSchedule(schedule));
         inFlight.delete(scheduleId);
-        await holdUnattendedFire(schedule, recheckHold.reason, recheckHold.summary);
+        await holdUnattendedFire(schedule, "unattended_cap", UNATTENDED_CAP_OUTCOME_SUMMARY);
         return;
       }
       // No await since deliveryHeld() above, so no other wake took the chat meanwhile.
@@ -1676,16 +1638,9 @@ export function createChatScheduledWorkScheduler(
       schedule.lateFlag = currentTime - (schedule.fireAt ?? currentTime) > TIMER_LATE_TOLERANCE_MS;
       schedule.activeTurnId = turnId;
       // The provider already started this turn, so it counts; a cron past the
-      // cap or weekly-quota floor stops here and asks the provider to cancel
-      // its native schedule so it cannot keep firing behind a paused row.
+      // unattended runaway cap stops here and asks the provider to cancel its
+      // native schedule so it cannot keep firing behind a paused row.
       recordUnattendedFire(schedule, currentTime);
-      let quotaHold: { pause: boolean; reason: string } | null = null;
-      try {
-        quotaHold = options.shouldPauseForQuota?.(cloneSchedule(schedule)) ?? null;
-      } catch (error) {
-        options.onPersistError?.("shouldPauseForQuota.native", error, sessionId);
-        quotaHold = null;
-      }
       const capReached = countsTowardUnattendedCap(schedule)
         && unattendedFireLedgerOverCap(nextUnattendedFireLedger(unattendedLedgers.get(sessionId), currentTime));
       const claimed = cloneSchedule(schedule);
@@ -1699,12 +1654,7 @@ export function createChatScheduledWorkScheduler(
             // may already own activeTurnId, and its outcome summary must land.
             if (schedule.activeTurnId === turnId) delete schedule.activeTurnId;
             schedule.fireAt = nextCronOccurrence(schedule, currentTime);
-            if (quotaHold?.pause) {
-              schedule.pausedFlag = true;
-              schedule.autoPauseReason = "quota";
-              schedule.outcomeSummary = quotaHold.reason.trim() || "Paused to protect provider quota";
-              shouldCancelNative = true;
-            } else if (capReached) {
+            if (capReached) {
               schedule.pausedFlag = true;
               schedule.autoPauseReason = "unattended_cap";
               schedule.outcomeSummary = UNATTENDED_CAP_OUTCOME_SUMMARY;

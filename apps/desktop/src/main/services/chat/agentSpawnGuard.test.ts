@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   AGENT_SPAWN_WINDOW_MS,
   MAX_AGENT_ACTIVE_FEATURE_LANES,
+  MAX_AGENT_SPAWN_DEPTH,
   MAX_AGENT_SPAWNS_PER_HOUR,
   MAX_LIVE_CHILDREN_PER_PARENT,
   MAX_LIVE_CHILDREN_PER_ROOT,
@@ -19,14 +20,17 @@ describe("checkAgentSpawn", () => {
     return checkAgentSpawn({ callerSessionId, parentOf: (id) => parents.get(id) ?? null, nodes, callerSpawnTimes, nowMs });
   };
 
-  it("lets the person's chat and its child spawn, and refuses a grandchild (depth 3)", () => {
-    const chain: AgentSpawnNode[] = [
-      { id: "child", parentId: "person", live: true },
-      { id: "grandchild", parentId: "child", live: true },
-    ];
+  it("allows spawns up to MAX_AGENT_SPAWN_DEPTH - 1 and refuses deeper recursion", () => {
+    const chain: AgentSpawnNode[] = [];
+    let parentId = "person";
+    for (let depth = 1; depth <= MAX_AGENT_SPAWN_DEPTH - 1; depth += 1) {
+      const id = `d${depth}`;
+      chain.push({ id, parentId, live: true });
+      parentId = id;
+    }
     expect(check("person", chain)).toMatchObject({ ok: true, depth: 1 });
-    expect(check("child", chain)).toMatchObject({ ok: true, depth: 2 });
-    expect(check("grandchild", chain)).toMatchObject({ ok: false, reason: "depth" });
+    expect(check(`d${MAX_AGENT_SPAWN_DEPTH - 2}`, chain)).toMatchObject({ ok: true, depth: MAX_AGENT_SPAWN_DEPTH - 1 });
+    expect(check(`d${MAX_AGENT_SPAWN_DEPTH - 1}`, chain)).toMatchObject({ ok: false, reason: "depth" });
   });
 
   it("survives a loop in the parent links", () => {

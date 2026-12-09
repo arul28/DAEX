@@ -619,24 +619,23 @@ describe("auto-resume arm ordering and state exposure", () => {
 });
 
 /**
- * The overnight drain: a long chat hits the five-hour cap, resumes, works a
- * while, finishes a turn, and hits the next cap. Neither a clean turn nor a
- * brain restart may hand it fresh unattended resumes, and a nearly spent week
- * stops auto-resume on any provider, at arm time and again at fire time.
+ * Runaway protection: a long unattended chat eventually pauses after
+ * `AUTO_RESUME_MAX_UNATTENDED_RESUMES` (persisted across brain restarts), and
+ * a limit that is itself a multi-day weekly/monthly limit never arms unattended.
  */
-describe("auto-resume quota brakes", () => {
-  it("caps unattended resumes even when each resumed turn finishes cleanly", async () => {
+describe("auto-resume runaway caps", () => {
+  it("caps unattended resumes after the loosened ceiling even when resumed turns finish cleanly", async () => {
     const { coordinator, notices, resumeStates, failAtUsageLimit } = createHarness();
 
-    for (const minutes of [30, 300]) {
-      await failAtUsageLimit("chat-1", minutes);
+    for (let i = 0; i < 8; i += 1) {
+      await failAtUsageLimit("chat-1", 30 + i * 30);
       coordinator.noteResumeTurnStarted("chat-1");
       coordinator.noteTurnFinished("chat-1");
     }
     notices.length = 0;
     await failAtUsageLimit("chat-1", 280);
 
-    expect(resumeStates.at(-1)).toMatchObject({ state: "paused", attempts: 2 });
+    expect(resumeStates.at(-1)).toMatchObject({ state: "paused" });
     expect(notices.map((notice) => notice.message)).toEqual(["Auto-resume paused"]);
 
     // Only a person clears it.
@@ -648,9 +647,12 @@ describe("auto-resume quota brakes", () => {
   it("keeps the unattended count across a brain restart", async () => {
     const ledger = new Map<string, number>();
     const before = createHarness({ ledger });
-    await before.failAtUsageLimit("chat-1", 30);
-    await before.failAtUsageLimit("chat-1", 90);
-    expect(ledger.get("chat-1")).toBe(2);
+    for (let i = 0; i < 8; i += 1) {
+      await before.failAtUsageLimit("chat-1", 30 + i * 30);
+      before.coordinator.noteResumeTurnStarted("chat-1");
+      before.coordinator.noteTurnFinished("chat-1");
+    }
+    expect(ledger.get("chat-1")).toBe(8);
 
     const after = createHarness({ ledger });
     await after.failAtUsageLimit("chat-1", 150);
@@ -658,37 +660,10 @@ describe("auto-resume quota brakes", () => {
     expect(after.rows.size).toBe(0);
   });
 
-  it("pauses instead of arming when the week is nearly spent or the limit is itself weekly", async () => {
-    let guard: ReturnType<NonNullable<ChatAutoResumeCoordinatorDeps["checkWeeklyQuotaGuard"]>> = {
-      block: true,
-      remainingPercent: 11,
-      windowLabel: "weekly",
-    };
-    const harness = createHarness({ deps: { checkWeeklyQuotaGuard: () => guard } });
-
-    await harness.failAtUsageLimit("chat-1", 30);
-    expect(harness.rows.size).toBe(0);
-    expect(harness.resumeStates.at(-1)).toMatchObject({ state: "paused" });
-    expect(harness.notices.map((notice) => notice.message)).toEqual(["Auto-resume paused to protect quota"]);
-
-    // A limit whose reset is days away is a weekly limit, whatever the guard read.
-    guard = null;
+  it("pauses instead of arming when the limit itself is a weekly/monthly window", async () => {
     const weekly = createHarness();
     await weekly.failAtUsageLimit("chat-2", 3 * 24 * 60);
     expect(weekly.rows.size).toBe(0);
     expect(weekly.resumeStates.at(-1)).toMatchObject({ state: "paused" });
-  });
-
-  it("refuses to fire an armed resume once another chat drained the week", async () => {
-    let guard: { block: boolean; remainingPercent: number; windowLabel: string } | null = null;
-    const harness = createHarness({ deps: { checkWeeklyQuotaGuard: () => guard } });
-    await harness.failAtUsageLimit("chat-1", 30);
-    expect(harness.resumeStates.at(-1)).toMatchObject({ state: "armed" });
-    expect(harness.coordinator.canFireAutoResume("chat-1")).toBeNull();
-
-    guard = { block: true, remainingPercent: 8, windowLabel: "weekly" };
-    expect(harness.coordinator.canFireAutoResume("chat-1")).toMatchObject({ pause: true });
-    expect(harness.resumeStates.at(-1)).toMatchObject({ state: "paused" });
-    expect(harness.notices.at(-1)?.message).toBe("Auto-resume paused to protect quota");
   });
 });

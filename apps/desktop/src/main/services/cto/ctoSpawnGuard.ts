@@ -1,18 +1,15 @@
-import { WEEKLY_QUOTA_STOP_PERCENT_USED } from "../../../shared/chatAutoResume";
 import type { AgentChatSessionSummary } from "../../../shared/types/chat";
-import type { UsageSnapshot } from "../../../shared/types/usage";
 import type { Logger } from "../logging/logger";
 import { getErrorMessage } from "../shared/utils";
-import { readAccountLongWindowQuota } from "../usage/usageAccountId";
 import type { KvDb as BotKvDb } from "./ctoStallJudge";
 
 /**
- * The CTO's spawn guard: the circuit breaker in front of `spawnChat` and
+ * The CTO's spawn guard: emergency circuit breaker in front of `spawnChat` and
  * `createLane`.
  *
- * A CTO that runs unattended (child reports, stall nudges, schedules) can
- * otherwise start chat after chat, each in its own worktree, until the week's
- * quota is gone. Every spawn passes five checks, in order:
+ * Catches genuine unapproved runaway spawn loops while leaving plenty of
+ * headroom for active user-configured scouts. Every spawn passes four checks,
+ * in order:
  *
  * 1. Concurrency: at most `MAX_CONCURRENT_CTO_SPAWNS` live work chats or
  *    lanes the CTO started, and at most `MAX_CONCURRENT_CTO_HELPERS` live
@@ -24,9 +21,6 @@ import type { KvDb as BotKvDb } from "./ctoStallJudge";
  *    last message.
  * 4. Rolling day: at most `MAX_AUTONOMOUS_SPAWNS_24H` unattended spawns in
  *    24 hours; the person's messages do not reset it.
- * 5. Quota: an unattended spawn is refused when the account it would run on
- *    has `CTO_QUOTA_LOW_PERCENT_USED`% or more of its weekly (or monthly)
- *    quota used.
  *
  * "Unattended" means the turn does not answer a message the person typed and
  * the person's last message is older than `CTO_UNATTENDED_AFTER_MS`.
@@ -35,13 +29,12 @@ import type { KvDb as BotKvDb } from "./ctoStallJudge";
  * so a brain restart does not reset it.
  */
 
-export const MAX_CONCURRENT_CTO_SPAWNS = 6;
-export const MAX_CONCURRENT_CTO_HELPERS = 4;
-export const MAX_AUTONOMOUS_SPAWNS_SINCE_HUMAN = 6;
-export const MAX_AUTONOMOUS_SPAWNS_24H = 15;
-export const CTO_DUPLICATE_SPAWN_WINDOW_MS = 6 * 60 * 60_000;
+export const MAX_CONCURRENT_CTO_SPAWNS = 20;
+export const MAX_CONCURRENT_CTO_HELPERS = 12;
+export const MAX_AUTONOMOUS_SPAWNS_SINCE_HUMAN = 25;
+export const MAX_AUTONOMOUS_SPAWNS_24H = 80;
+export const CTO_DUPLICATE_SPAWN_WINDOW_MS = 10 * 60_000;
 export const CTO_UNATTENDED_AFTER_MS = 10 * 60_000;
-export const CTO_QUOTA_LOW_PERCENT_USED = WEEKLY_QUOTA_STOP_PERCENT_USED;
 /** A child chat that has not moved in this long no longer counts as live work. */
 export const CTO_ACTIVE_CHILD_WINDOW_MS = 24 * 60 * 60_000;
 /** A spawn on another machine can't be read here: it counts as live this long. */
@@ -56,8 +49,7 @@ export type CtoSpawnGuardReason =
   | "helper_limit"
   | "duplicate"
   | "autonomous_burst_limit"
-  | "autonomous_daily_limit"
-  | "quota_low";
+  | "autonomous_daily_limit";
 
 // ── Spawn state ──────────────────────────────────────────────────────────────
 
@@ -147,16 +139,6 @@ export type CtoSpawnRequest = {
   tool: "spawnChat" | "createLane";
   title: string | null;
   modelId?: string | null;
-  /** The chat's provider (`spawnChat`), for the quota check. */
-  provider?: string | null;
-  /** The account the person or the CTO named, if any. */
-  instanceId?: string | null;
-  /** The provider's configured default account on this machine when smart balance is off or `instanceId` is stale. */
-  defaultInstanceId?: string | null;
-  /** Whether `instanceId` exists on this machine; prevents valid accounts with no quota reading from inheriting the default's block. */
-  instanceExists?: boolean | null;
-  /** True when the launch uses a valid stored API credential rather than a native subscription login (still enforces concurrency, burst, and 24h caps). */
-  skipQuotaCheck?: boolean;
   /** Resolved local destination lane (`spawnChat`), so a worker taking over an already-counted bare lane is neither double-counted nor rejected as a twin. */
   targetLaneId?: string | null;
   /** A read-only helper on the CTO's own lane: no new worktree. */
@@ -206,7 +188,6 @@ export type CtoSpawnFacts = {
   liveLanes?: ReadonlyArray<{ id: string; name: string; createdAtMs: number }> | null;
   /** This turn answers a message the person typed. Null when not known. */
   personAskedThisTurn: boolean | null;
-  usage?: UsageSnapshot | null;
 };
 
 export type CtoSpawnDecision =
@@ -364,7 +345,7 @@ export function evaluateCtoSpawn(args: {
               : twinRecent ? twinRecent.label
                 : null;
     if (twin) {
-      return refuse("duplicate", `You already started "${request.title?.trim()}" in the last ${CTO_DUPLICATE_SPAWN_WINDOW_MS / 3_600_000} hours (${twin}) and it is still live. Inspect it (getChatStatus, getChatTranscript) and steer it (sendChatMessage) instead of starting a copy.`);
+      return refuse("duplicate", `You already started "${request.title?.trim()}" in the last ${Math.round(CTO_DUPLICATE_SPAWN_WINDOW_MS / 60_000)} minutes (${twin}) and it is still live. Inspect it (getChatStatus, getChatTranscript) and steer it (sendChatMessage) instead of starting a copy.`);
     }
   }
 
@@ -380,31 +361,6 @@ export function evaluateCtoSpawn(args: {
       + pending.filter((item) => item.unattended && nowMs - item.atMs <= DAY_MS).length;
     if (today >= MAX_AUTONOMOUS_SPAWNS_24H) {
       return refuse("autonomous_daily_limit", `You started ${today} chats or lanes on your own in the last 24 hours (limit ${MAX_AUTONOMOUS_SPAWNS_24H}).`);
-    }
-    // 5. Quota headroom (canonical active long-window reader). Only evaluated
-    //    against this machine's usage snapshot for native-account local spawns:
-    //    key-backed launches do not spend subscription quota, and a remote
-    //    machine or cloud launch enforces its own brake.
-    if (request.tool === "spawnChat" && !request.remote && !request.skipQuotaCheck && request.provider) {
-      const window = readAccountLongWindowQuota(
-        facts.usage,
-        {
-          provider: request.provider,
-          instanceId: request.instanceId,
-          defaultInstanceId: request.defaultInstanceId,
-          instanceExists: request.instanceExists,
-          useBalanceNext: true,
-          ...(request.defaultInstanceId ? {} : { pick: "emptiest" }),
-        },
-        { nowMs },
-      );
-      if (window && window.usedPercent >= CTO_QUOTA_LOW_PERCENT_USED) {
-        const used = Math.round(window.usedPercent);
-        const period = window.windowType === "monthly" ? "monthly" : "weekly";
-        const level = used >= 100 ? `is used up (${used}%)` : `is ${used}% used (${Math.max(0, 100 - used)}% left)`;
-        const resetClause = window.resetsAt ? `, resetting ${window.resetsAt}` : "";
-        return refuse("quota_low", `The ${request.provider} account this chat would run on ${level} on its ${period} quota${resetClause}. Starting unattended work now would drain what is left of the person's ${period} usage.`);
-      }
     }
   }
   return { allowed: true, unattended };

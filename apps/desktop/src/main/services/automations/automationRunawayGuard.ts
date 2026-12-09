@@ -1,35 +1,28 @@
 import { BRAND } from "../../../shared/brand";
-import { WEEKLY_QUOTA_STOP_PERCENT_USED } from "../../../shared/chatAutoResume";
 import type { AutomationRule, AutomationTriggerType } from "../../../shared/types";
 import type { Logger } from "../logging/logger";
 import type { AdeDb } from "../state/kvDb";
 
 /**
- * Default ceilings on event-triggered automation rules (never touch a person's
- * Run now, a schedule, a test run, or an attended Linear agent session):
+ * Default emergency ceilings on event-triggered automation rules (never touch
+ * a person's Run now, a schedule, a test run, or an attended Linear agent
+ * session):
  *
  * - Per rolling hour: every event-triggered rule (`maxRunsPerHour` when set on
  *   cloud target, else `EVENT_RULE_DEFAULT_RUNS_PER_HOUR`).
  * - Per rolling day, and per PR / issue / lane / chat per rolling day: only
  *   rules with no `maxRuns` and not one-shot. A user's own `maxRuns` is kept.
  */
-export const EVENT_RULE_DEFAULT_RUNS_PER_HOUR = 6;
-export const EVENT_RULE_DEFAULT_RUNS_PER_DAY = 20;
-export const EVENT_RULE_DEFAULT_RUNS_PER_ENTITY_PER_DAY = 5;
+export const EVENT_RULE_DEFAULT_RUNS_PER_HOUR = 40;
+export const EVENT_RULE_DEFAULT_RUNS_PER_DAY = 200;
+export const EVENT_RULE_DEFAULT_RUNS_PER_ENTITY_PER_DAY = 30;
 /** Triggers one rule may hold waiting behind its running run; more are dropped. */
-export const RULE_MAX_QUEUED_RUNS = 3;
+export const RULE_MAX_QUEUED_RUNS = 10;
 /** After a run ends, events on the PR, issue, lane or chat it worked on still count as its own this long. */
 export const RUN_ECHO_GRACE_MS = 3 * 60_000;
-/** Weekly window use (percent) at which DAEX stops starting unattended automation runs on that provider. */
-export const AUTOMATION_WEEKLY_QUOTA_STOP_PERCENT = WEEKLY_QUOTA_STOP_PERCENT_USED;
 
 const HOUR_MS = 60 * 60_000;
 const DAY_MS = 24 * HOUR_MS;
-
-export type AutomationWeeklyQuotaReader = (args: {
-  provider: string;
-  instanceId?: string | null;
-}) => { usedPercent: number | null; resetsAt?: string | null } | null;
 
 export type AutomationRunawayTrigger = {
   triggerType: AutomationTriggerType;
@@ -95,8 +88,8 @@ export function isAttendedOrScheduledTrigger(trigger: AutomationRunawayTrigger):
 }
 
 /**
- * Self-loop origins, active/recent run echo windows, default rolling event
- * ceilings, and the weekly-quota brake for `createAutomationService`.
+ * Self-loop origins, active/recent run echo windows, and default emergency
+ * rolling event ceilings for `createAutomationService`.
  */
 export function createAutomationRunawayGuard<TTrigger extends AutomationRunawayTrigger>(deps: {
   db: AdeDb;
@@ -105,10 +98,8 @@ export function createAutomationRunawayGuard<TTrigger extends AutomationRunawayT
   normalizeTriggerType: (type: AutomationTriggerType) => string;
   normalizeMaxRuns: (value: unknown) => number | undefined;
   ruleMaxRunsPerHour: (rule: AutomationRule) => number | undefined;
-  spendCapProviderLabel: (provider: string) => string;
   recordHandoffOrigin: (ruleId: string, sessionId: string) => void;
   ruleCreatedSession: (ruleId: string, sessionId: string) => boolean;
-  readWeeklyQuota?: AutomationWeeklyQuotaReader | null;
   /** Authenticated login(s) the runtime posts under (e.g. GitHub write/read user), lowercase. */
   readOwnActorLogins?: (() => readonly string[]) | null;
 }) {
@@ -337,35 +328,6 @@ export function createAutomationRunawayGuard<TTrigger extends AutomationRunawayT
       const marks = readEventRuns(rule.id, nowMs);
       const entity = triggerEntityKey(trigger);
       writeKvValue(eventRunsKey(rule.id), JSON.stringify([...marks, { at: nowMs, entity }]), { automationId: rule.id });
-    },
-
-    weeklyQuotaRefusal(
-      provider: string | null | undefined,
-      trigger: TTrigger,
-      instanceId?: string | null,
-    ): string | null {
-      if (!deps.readWeeklyQuota || !provider || trigger.triggerType === "manual" || trigger.test) return null;
-      let reading: ReturnType<AutomationWeeklyQuotaReader> = null;
-      try {
-        reading = deps.readWeeklyQuota({ provider, ...(instanceId?.trim() ? { instanceId: instanceId.trim() } : {}) });
-      } catch (error) {
-        logger.warn("automations.weekly_quota_read_failed", {
-          provider,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        return null;
-      }
-      const used = reading?.usedPercent;
-      if (typeof used !== "number" || !Number.isFinite(used) || used < AUTOMATION_WEEKLY_QUOTA_STOP_PERCENT) return null;
-      const resetAtMs = reading?.resetsAt ? Date.parse(reading.resetsAt) : Number.NaN;
-      const resetText = Number.isFinite(resetAtMs)
-        ? ` It runs again after the weekly reset (${new Date(resetAtMs).toISOString()}).`
-        : " It runs again after the weekly reset.";
-      logger.warn("automations.weekly_quota_brake", { provider, usedPercent: used, triggerType: trigger.triggerType });
-      const label = deps.spendCapProviderLabel(provider);
-      return used >= 100
-        ? `${label}'s weekly limit is used up, so ${BRAND.NAME} did not start this unattended automation run.${resetText}`
-        : `${label}'s weekly limit is ${Math.round(used)}% used. ${BRAND.NAME} stops unattended automation runs at ${AUTOMATION_WEEKLY_QUOTA_STOP_PERCENT}% so they cannot use up the rest of your week.${resetText}`;
     },
   };
 }
