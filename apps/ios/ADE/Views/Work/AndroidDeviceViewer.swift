@@ -518,6 +518,22 @@ struct AndroidDeviceViewer: View {
     LiveStageMenuPanel {
       LiveStageMenuHeader(title: deviceName, detail: ribbon, recording: model.status?.recording?.active == true)
 
+      LiveStageSourceSwitcherRow(
+        kind: .android,
+        sessionId: chatSessionId,
+        laneId: laneId,
+        currentLabel: model.machineName,
+        isAgentActive: model.status?.owner != nil,
+        onMenuDismiss: { menuOpen = false }
+      )
+
+      LiveStageHoldMenuRow(
+        holdKind: "android",
+        sessionId: chatSessionId,
+        laneId: laneId,
+        onActionDone: { menuOpen = false }
+      )
+
       if let crash = model.status?.appCrash, crash.id != nil {
         Text(crashLine(crash))
           .font(.caption)

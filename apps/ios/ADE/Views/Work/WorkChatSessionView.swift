@@ -1235,6 +1235,10 @@ struct WorkChatSessionView: View {
   var duoPaneOpen = false
   /// Hands the lane tool chips up to the destination's header menus.
   var toolsRelay: WorkChatToolsRelay? = nil
+  /// Narrow, non-observed reference to the chat's "Now Live" floating pill store.
+  /// Observed ONLY by the leaf `WorkNowLiveFloatingPill` so stream polls NEVER
+  /// invalidate `WorkChatSessionView.body` or the transcript.
+  var livePillStore: WorkNowLivePillStore? = nil
   /// Attach a Linear issue to this chat, from the composer's ⋯ (as on
   /// desktop). Nil when the host cannot.
   var onAttachIssue: (() -> Void)? = nil
@@ -1353,10 +1357,11 @@ struct WorkChatSessionView: View {
   /// impossible to get wrong; a Bool reset from an observer would be one more
   /// thing that can fall out of step and leave a fresh question hidden.
   @State var collapsedPendingInputId: String?
-  /// The lane's tool chips (simulator, browser, App Control) for the badge row.
-  /// Publishes only when the chips themselves change, so its 10 s poll does not
-  /// re-render the chat on every tick.
-  @StateObject private var laneTools = WorkLaneToolsModel()
+  /// Non-observed fallback pill store used only when a caller doesn't pass one
+  /// (e.g., standalone previews). Held via `@State` so updates never invalidate
+  /// `WorkChatSessionView.body`.
+  @State private var fallbackLivePillStore = WorkNowLivePillStore()
+  private var activeLivePillStore: WorkNowLivePillStore { livePillStore ?? fallbackLivePillStore }
   #if DEBUG
   /// Fixture seam: installs these chips instead of polling the sync socket.
   var previewLaneTools: WorkLaneToolsPreview? = nil
@@ -1956,11 +1961,9 @@ struct WorkChatSessionView: View {
     inputLockMessage == nil && prBadge != nil && onOpenPrDetails != nil
   }
 
-  /// Lane tool chips: the lane's running simulator, browser tabs and App
-  /// Control on the Mac. Lane chrome, so a personal chat (no lane) has none.
-  var showsComposerLaneToolChips: Bool {
-    inputLockMessage == nil && !isPersonalChat && !chatSummaryContext.isSideChat && !laneTools.chips.isEmpty
-  }
+  /// Visual stream pills now render via the isolated leaf `WorkNowLiveFloatingPill`
+  /// above the composer instead of the noisy multi-chip row, so this stays false.
+  var showsComposerLaneToolChips: Bool { false }
 
   /// The thread-comments chip: only while the chat has at least one comment
   /// and the host can edit and delete them.
@@ -2017,31 +2020,6 @@ struct WorkChatSessionView: View {
           WorkThreadCommentsChip(comments: threadComments) {
             ADEHaptics.light()
             threadCommentsSheetPresented = true
-          }
-        }
-        if showsComposerLaneToolChips {
-          ForEach(laneTools.chips) { chip in
-            WorkLaneToolChipView(chip: chip, isSelected: toolChipSelection(chip, selected)) {
-              ADEHaptics.light()
-              if chip.remote != nil {
-                laneTools.open(chip, macDesktopStream: true)
-              } else if let duoPane {
-                // Wide display: the tool opens beside the thread, seeded from
-                // the state this chip is already showing; tapped again, away.
-                if selected == chip.duoToolTab {
-                  duoPane.close()
-                } else {
-                  duoPane.open(
-                    chip: chip,
-                    tools: laneTools,
-                    macDesktopStream: syncServiceReference.service?.supportsMacDesktopStream(laneId: session.laneId) ?? false,
-                    origin: .bottomLeading
-                  )
-                }
-              } else {
-                laneTools.open(chip, macDesktopStream: syncServiceReference.service?.supportsMacDesktopStream(laneId: session.laneId) ?? false)
-              }
-            }
           }
         }
         if showsComposerChatInfoBadge, let chatInfoPill, let onOpenChatInfo {
@@ -3526,7 +3504,15 @@ struct WorkChatSessionView: View {
   /// stack, whose last rows are the pill row (with the jump-to-latest button
   /// at its trailing end) and the prompt box.
   private var bottomChrome: some View {
-    composerInset
+    VStack(alignment: .leading, spacing: 6) {
+      if inputLockMessage == nil && !isPersonalChat && !chatSummaryContext.isSideChat {
+        WorkNowLiveFloatingPill(store: activeLivePillStore) { item in
+          toolsRelay?.openStream(item)
+        }
+        .padding(.horizontal, 12)
+      }
+      composerInset
+    }
       .fixedSize(horizontal: false, vertical: true)
       .padding(.bottom, workChatComposerBottomGap)
       .padding(.leading, duoComposerLeadingInset)
@@ -4091,7 +4077,7 @@ struct WorkChatSessionView: View {
       sessionLifecycleHandlers(
         timelineScrollHandlers(chatColumn)
       )
-      .modifier(laneToolsPresenter)
+      .background(laneToolsPollerHost)
       .environment(\.workChatAttachIssue, onAttachIssue.map(WorkChatAttachIssueAction.init))
       .environment(\.workChatAttachGitHubIssue, onAttachGitHubIssue.map(WorkChatAttachIssueAction.init))
       // Someone watches this ADE Cloud chat + parallel `send` / background `prefetch` warming.
@@ -4119,22 +4105,32 @@ struct WorkChatSessionView: View {
     )
   }
 
-  /// The lane tool chips' poll and the two surfaces they open.
-  private var laneToolsPresenter: WorkLaneToolsPresenter {
-    var presenter = WorkLaneToolsPresenter(
-      model: laneTools,
+  /// Isolated background poller host: owns `WorkLaneToolsModel` and feeds
+  /// `WorkNowLivePillStore` so 10 s tool polls NEVER trigger a `WorkChatSessionView.body`
+  /// re-evaluation during chat scrolling.
+  private var laneToolsPollerHost: some View {
+    #if DEBUG
+    WorkLaneToolsIsolatedPoller(
       laneId: session.laneId,
       chatSessionId: session.id,
-      // A side chat's lane tools are its main chat's, already polled there.
       enabled: !isPersonalChat && !chatSummaryContext.isSideChat,
       remoteDevices: chatSummaryContext.remoteDevices,
       duoPane: duoPane,
-      relay: toolsRelay
+      relay: toolsRelay,
+      livePillStore: activeLivePillStore,
+      preview: previewLaneTools
     )
-    #if DEBUG
-    presenter.preview = previewLaneTools
+    #else
+    WorkLaneToolsIsolatedPoller(
+      laneId: session.laneId,
+      chatSessionId: session.id,
+      enabled: !isPersonalChat && !chatSummaryContext.isSideChat,
+      remoteDevices: chatSummaryContext.remoteDevices,
+      duoPane: duoPane,
+      relay: toolsRelay,
+      livePillStore: activeLivePillStore
+    )
     #endif
-    return presenter
   }
 }
 

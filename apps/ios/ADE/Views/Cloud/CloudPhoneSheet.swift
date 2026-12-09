@@ -533,6 +533,13 @@ final class CloudIphoneModel: ObservableObject {
     #endif
   }
 
+  /// Seeds an already-fetched status snapshot so `LiveStage` renders its first
+  /// frame immediately before the refresh loop catches up.
+  func seedInitial(_ next: CloudIphoneStatus) {
+    status = next
+    CloudIphoneLiveStore.shared.noteStatus(next)
+  }
+
   #if DEBUG
   private var previewSeeded = false
 
@@ -540,6 +547,7 @@ final class CloudIphoneModel: ObservableObject {
   func seedPreview(_ next: CloudIphoneStatus) {
     previewSeeded = true
     status = next
+    CloudIphoneLiveStore.shared.noteStatus(next)
   }
   #endif
 
@@ -608,6 +616,7 @@ final class CloudIphoneModel: ObservableObject {
       endedLine = cloudIphoneEndLine(next.phone) ?? "The phone stopped."
     }
     status = next
+    CloudIphoneLiveStore.shared.noteStatus(next)
     loadError = nil
     if !next.isReady || viaAccount {
       link = nil
@@ -808,6 +817,19 @@ final class CloudIphoneModel: ObservableObject {
     }
     // Either way the status is read again, so a phone that ended clears at once.
     await refreshStatus()
+  }
+
+  func keepAlive() async -> Bool {
+    guard supported else { return false }
+    do {
+      let ok = try await service.keepCloudIphoneOn(sessionId: sessionId)
+      await refreshStatus()
+      return ok
+    } catch {
+      actionError = Self.message(for: error)
+      ADEHaptics.error()
+      return false
+    }
   }
 
   /// Try again drops a failed page or link so the loop reads a fresh one.

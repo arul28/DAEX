@@ -14,14 +14,18 @@ import SwiftUI
 ///
 /// Declaration order is the order the tools appear in the Tools menu.
 enum DuoToolTab: String, CaseIterable, Identifiable, Hashable {
+  case git
+  case files
+  case proof
   case simulator
+  /// The account's DAEX Cloud iPhone (`ios@cloud`), on `LiveStage`.
+  case cloudIphone
   /// The lane's Android emulator.
   case android
   case macDesktop
-  case appControl
   case browser
+  case appControl
   case chatInfo
-  case proof
   case pr
   /// Opening a pull request for the chat's lane (desktop opens it where the
   /// PR shows).
@@ -31,13 +35,16 @@ enum DuoToolTab: String, CaseIterable, Identifiable, Hashable {
 
   var title: String {
     switch self {
-    case .simulator: return "Simulator"
+    case .git: return "Git"
+    case .files: return "Files"
+    case .proof: return "Proof"
+    case .simulator: return "iOS"
+    case .cloudIphone: return "\(Brand.cloudName) iPhone"
     case .android: return "Android"
     case .macDesktop: return "Desktop"
     case .appControl: return "App Control"
     case .browser: return "Browser"
     case .chatInfo: return "Chat Info"
-    case .proof: return "Proof"
     case .pr: return "Pull Request"
     case .createPr: return "New Pull Request"
     }
@@ -45,14 +52,17 @@ enum DuoToolTab: String, CaseIterable, Identifiable, Hashable {
 
   var symbolName: String {
     switch self {
-    case .simulator: return "iphone"
+    case .git: return "arrow.triangle.branch"
+    case .files: return "folder.fill"
+    case .proof: return "photo.on.rectangle.angled"
+    case .simulator: return "apple.logo"
+    case .cloudIphone: return "iphone.gen3"
     case .android: return "smartphone"
     case .macDesktop: return "desktopcomputer"
     case .appControl: return "macwindow"
     case .browser: return "globe"
     // Desktop's chat actions drawer toggle (Phosphor TreeStructure).
     case .chatInfo: return "flowchart"
-    case .proof: return "photo.on.rectangle.angled"
     case .pr: return "arrow.triangle.pull"
     case .createPr: return "plus"
     }
@@ -61,8 +71,8 @@ enum DuoToolTab: String, CaseIterable, Identifiable, Hashable {
   /// A lane tool, switched in the pane header, as opposed to a chat page.
   var isTool: Bool {
     switch self {
-    case .simulator, .android, .macDesktop, .appControl, .browser: return true
-    case .chatInfo, .proof, .pr, .createPr: return false
+    case .git, .files, .proof, .simulator, .cloudIphone, .android, .macDesktop, .appControl, .browser: return true
+    case .chatInfo, .pr, .createPr: return false
     }
   }
 
@@ -71,7 +81,7 @@ enum DuoToolTab: String, CaseIterable, Identifiable, Hashable {
   /// otherwise the pane shows their sheet, with its header.
   func isLiveStage(seed: DuoToolSeed) -> Bool {
     switch self {
-    case .simulator, .android: return true
+    case .simulator, .cloudIphone, .android: return true
     case .macDesktop: return seed.macDesktopStream
     case .appControl: return seed.appControlStream
     default: return false
@@ -104,6 +114,7 @@ struct DuoToolSeed: Equatable {
   var appControlStream = false
   var macDesktopStream = false
   var androidStatus: AndroidDeviceStatus?
+  var cloudIphoneStatus: CloudIphoneStatus?
 }
 
 /// What the Work tab's tools pane is showing, and whether it is up.
@@ -407,6 +418,9 @@ struct DuoPaneActionMenu<Items: View>: View {
 /// their own data instead of re-fetching anything at the pane level.
 struct DuoToolsPane<Content: View>: View {
   @ObservedObject var model: DuoWorkPaneModel
+  /// Optional live-pill store so the unified tab strip shows active dots.
+  var livePillStore: WorkNowLivePillStore? = nil
+  var proofCount: Int = 0
   @ViewBuilder var content: (DuoToolTab, DuoToolSeed) -> Content
   @State private var status: String?
   /// The surface draws its own controls over its whole height (the live
@@ -432,6 +446,16 @@ struct DuoToolsPane<Content: View>: View {
       Color.clear
         .frame(height: headerInBar || hidesHeader ? 0 : headerHeight
           + (status != nil && !besideChat ? statusHeight - 8 : 0))
+      if !hidesHeader, let tab, let unified = WorkUnifiedToolTab(duoToolTab: tab) {
+        DuoPaneUnifiedTabStrip(
+          selected: unified,
+          livePillStore: livePillStore,
+          proofCount: proofCount,
+          onSelect: { picked in
+            model.open(picked.duoToolTab)
+          }
+        )
+      }
       Group {
         if let tab {
           content(tab, model.seed)
@@ -520,6 +544,42 @@ struct DuoToolsPane<Content: View>: View {
       model.close()
     }
     .accessibilityIdentifier("Duo.Work.ToolsPane.Close")
+  }
+}
+
+/// Thin observer wrapper so `DuoToolsPane` shares the exact same horizontal
+/// `WorkToolsTabStrip` as the iPhone `WorkUnifiedToolsDrawer`.
+private struct DuoPaneUnifiedTabStrip: View {
+  let selected: WorkUnifiedToolTab
+  let livePillStore: WorkNowLivePillStore?
+  let proofCount: Int
+  let onSelect: (WorkUnifiedToolTab) -> Void
+
+  var body: some View {
+    if let livePillStore {
+      ObservedStrip(selected: selected, store: livePillStore, proofCount: proofCount, onSelect: onSelect)
+    } else {
+      WorkToolsTabStrip(
+        selectedTab: Binding(get: { selected }, set: { onSelect($0) }),
+        activeTabs: [],
+        proofCount: proofCount
+      )
+    }
+  }
+
+  private struct ObservedStrip: View {
+    let selected: WorkUnifiedToolTab
+    @ObservedObject var store: WorkNowLivePillStore
+    let proofCount: Int
+    let onSelect: (WorkUnifiedToolTab) -> Void
+
+    var body: some View {
+      WorkToolsTabStrip(
+        selectedTab: Binding(get: { selected }, set: { onSelect($0) }),
+        activeTabs: store.snapshot.activeToolTabs,
+        proofCount: proofCount
+      )
+    }
   }
 }
 

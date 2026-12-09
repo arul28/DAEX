@@ -459,6 +459,22 @@ struct MacDesktopViewer: View {
         recording: desktop?.recording?.running == true
       )
 
+      LiveStageSourceSwitcherRow(
+        kind: .screen,
+        sessionId: chatSessionId,
+        laneId: laneId,
+        currentLabel: syncService.laneMachineName(laneId: laneId),
+        isAgentActive: desktop?.lease?.holder == "agent",
+        onMenuDismiss: { menuOpen = false }
+      )
+
+      LiveStageHoldMenuRow(
+        holdKind: "screen",
+        sessionId: chatSessionId,
+        laneId: laneId,
+        onActionDone: { menuOpen = false }
+      )
+
       controlRows
 
       HStack(spacing: 6) {

@@ -149,6 +149,26 @@ struct AppleDeviceViewer: View {
           menuPanel
         }
         .frame(width: stageSize.width, height: stageSize.height)
+        if menuOpen && !showsSpeed {
+          VStack {
+            LiveStageTopSourcePill(
+              kind: .ios,
+              sessionId: chatSessionId,
+              laneId: laneId,
+              title: {
+                let device = model.status?.device?.name ?? "Simulator"
+                if let machine = model.machineName { return "\(device) · \(machine)" }
+                return device
+              }(),
+              isAgentActive: model.status?.owner != nil,
+              onBeforePick: { menuOpen = false }
+            )
+            .padding(.top, insets.top + 10)
+            Spacer(minLength: 0)
+          }
+          .frame(width: proxy.size.width, height: proxy.size.height)
+          .transition(.opacity)
+        }
       }
       .frame(width: proxy.size.width, height: proxy.size.height)
       .animation(.easeOut(duration: 0.18), value: hint)
@@ -463,6 +483,22 @@ struct AppleDeviceViewer: View {
         title: model.status?.device?.name ?? "Simulator",
         detail: ribbon,
         recording: model.status?.recording?.active == true
+      )
+
+      LiveStageSourceSwitcherRow(
+        kind: .ios,
+        sessionId: chatSessionId,
+        laneId: laneId,
+        currentLabel: model.machineName,
+        isAgentActive: model.status?.owner != nil,
+        onMenuDismiss: { menuOpen = false }
+      )
+
+      LiveStageHoldMenuRow(
+        holdKind: "ios",
+        sessionId: chatSessionId,
+        laneId: laneId,
+        onActionDone: { menuOpen = false }
       )
 
       if controlling {

@@ -1,0 +1,156 @@
+import XCTest
+@testable import ADE
+
+/// Wire and lifecycle contracts for unified iOS Work Tools, Source Switching,
+/// Cloud iPhone idle policy, and the isolated "Now Live" pill store:
+/// - `chat.getDeviceSources` wire decoding handles `{"kind":"cloud"}` and
+///   `{"kind":"machine", ...}`, drops invalid `"cloud"` entries for non-iOS
+///   tools, and encodes `chat.setDeviceSource` wire targets accurately.
+/// - `WorkToolHoldRecord` decoding preserves `held` / `waiting` phase,
+///   trimmed reason, and lane scope for `Take over` / `Return to agent`.
+/// - `cloudIphoneIdleSeconds` enforces per-provider timeout parity (NoMac 120s
+///   vs Revyl 300s) and honors explicit server `idleSeconds` overrides.
+/// - `WorkNowLivePillStore` swipe-dismiss tucks streams into the header dot,
+///   stays dismissed across heartbeat ticks of the same stream, and reappears
+///   only when a genuinely new stream starts or the user reveals it.
+final class WorkUnifiedToolsContractTests: XCTestCase {
+  func testDeviceSourcesWireDecodingAndTargetEncoding() throws {
+    let raw = #"{"sessionId":"chat-1","sources":{"ios":{"kind":"cloud","chosenAt":"2026-12-09T10:00:00Z"},"android":{"kind":"machine","machineKey":"mac-studio","machineName":"Mac Studio","chosenAt":"2026-12-09T10:01:00Z"},"screen":{"kind":"cloud"}}}"#
+    let decoded = try JSONDecoder().decode(WorkChatDeviceSourcesResult.self, from: Data(raw.utf8))
+
+    XCTAssertEqual(decoded.sessionId, "chat-1")
+    XCTAssertEqual(decoded.sources[.ios], .cloud(chosenAt: "2026-12-09T10:00:00Z"))
+    XCTAssertEqual(decoded.sources[.ios]?.isCloud, true)
+    XCTAssertEqual(decoded.sources[.ios]?.machineKey, WorkToolMachineOption.cloudIphoneKey)
+
+    if case .machine(let key, let name, let chosenAt)? = decoded.sources[.android] {
+      XCTAssertEqual(key, "mac-studio")
+      XCTAssertEqual(name, "Mac Studio")
+      XCTAssertEqual(chosenAt, "2026-12-09T10:01:00Z")
+    } else {
+      XCTFail("Expected machine choice for android")
+    }
+
+    // Only iOS runs on DAEX Cloud iPhone; invalid cloud entry for screen must be dropped.
+    XCTAssertNil(decoded.sources[.screen])
+
+    XCTAssertEqual(WorkDeviceSourceTarget.here.wireValue["kind"] as? String, "here")
+    XCTAssertEqual(WorkDeviceSourceTarget.cloud.wireValue["kind"] as? String, "cloud")
+    let machineWire = WorkDeviceSourceTarget.machine(machineKey: "mac-1", machineName: "Mac 1").wireValue
+    XCTAssertEqual(machineWire["kind"] as? String, "machine")
+    XCTAssertEqual(machineWire["machineKey"] as? String, "mac-1")
+    XCTAssertEqual(machineWire["machineName"] as? String, "Mac 1")
+  }
+
+  func testToolHoldRecordWireDecoding() throws {
+    let waitingRaw = #"{"holdId":"h-1","chatSessionId":"c-1","laneId":"lane-1","kind":"ios","origin":"agent","phase":"waiting","reason":"  Sign in to TestFlight  "}"#
+    let waiting = try JSONDecoder().decode(WorkToolHoldRecord.self, from: Data(waitingRaw.utf8))
+    XCTAssertEqual(waiting.id, "h-1")
+    XCTAssertTrue(waiting.isWaiting)
+    XCTAssertFalse(waiting.isHeld)
+    XCTAssertEqual(waiting.reason, "Sign in to TestFlight")
+
+    let heldRaw = #"{"holdId":"h-2","laneId":"lane-1","kind":"screen","origin":"person","phase":"held","reason":"   "}"#
+    let held = try JSONDecoder().decode(WorkToolHoldRecord.self, from: Data(heldRaw.utf8))
+    XCTAssertTrue(held.isHeld)
+    XCTAssertFalse(held.isWaiting)
+    XCTAssertNil(held.reason)
+  }
+
+  func testCloudIphoneIdleSecondsPerProvider() throws {
+    let nomacPhone = try JSONDecoder().decode(
+      CloudIphoneStatus.self,
+      from: Data(#"{"phone":{"id":"p1","state":"ready","idleSeconds":120}}"#.utf8)
+    )
+    XCTAssertEqual(cloudIphoneIdleSeconds(nomacPhone.phone), 120)
+    XCTAssertEqual(cloudIphoneIdleMinutes(nomacPhone.phone), 2)
+
+    let revylPhone = try JSONDecoder().decode(
+      CloudIphoneStatus.self,
+      from: Data(#"{"phone":{"id":"p2","state":"ready","idleSeconds":300}}"#.utf8)
+    )
+    XCTAssertEqual(cloudIphoneIdleSeconds(revylPhone.phone), 300)
+    XCTAssertEqual(cloudIphoneIdleMinutes(revylPhone.phone), 5)
+
+    // Older servers before per-provider idleSeconds fall back to NoMac's 120s (2 min).
+    let olderServerPhone = try JSONDecoder().decode(
+      CloudIphoneStatus.self,
+      from: Data(#"{"phone":{"id":"p3","state":"ready"}}"#.utf8)
+    )
+    XCTAssertEqual(cloudIphoneIdleSeconds(olderServerPhone.phone), 120)
+    XCTAssertEqual(cloudIphoneIdleMinutes(olderServerPhone.phone), 2)
+  }
+
+  func testDeviceKindPlatformEligibility() {
+    XCTAssertTrue(WorkDeviceKind.ios.runsOnPlatform("darwin"))
+    XCTAssertFalse(WorkDeviceKind.ios.runsOnPlatform("linux"))
+    XCTAssertTrue(WorkDeviceKind.ios.runsOnCloud)
+
+    XCTAssertTrue(WorkDeviceKind.android.runsOnPlatform("linux"))
+    XCTAssertTrue(WorkDeviceKind.android.runsOnPlatform("win32"))
+    XCTAssertFalse(WorkDeviceKind.android.runsOnCloud)
+
+    XCTAssertTrue(WorkDeviceKind.screen.runsOnPlatform("darwin"))
+    XCTAssertTrue(WorkDeviceKind.screen.runsOnPlatform("linux"))
+    XCTAssertFalse(WorkDeviceKind.screen.runsOnCloud)
+  }
+
+  @MainActor
+  func testNowLivePillStoreDismissStaysTuckedAcrossTicksAndReappearsOnNewStream() {
+    let store = WorkNowLivePillStore()
+    let sim = WorkNowLiveStreamItem(
+      id: "sim:lane-1",
+      kind: .simulator(laneId: "lane-1", remoteMachine: nil),
+      title: "iPhone 17 Pro",
+      statusText: "Live",
+      symbolName: "iphone",
+      isAgentActive: false,
+      chip: nil
+    )
+    let cloud = WorkNowLiveStreamItem(
+      id: "cloudIphone:cloud-1",
+      kind: .cloudIphone(phoneId: "cloud-1"),
+      title: "\(Brand.cloudName) iPhone",
+      statusText: "Live",
+      symbolName: "iphone.gen3",
+      isAgentActive: false,
+      chip: nil
+    )
+
+    store.update(WorkNowLivePillSnapshot(streams: [sim], activeToolTabs: [.ios]))
+    XCTAssertTrue(store.isPillVisible)
+    XCTAssertFalse(store.isTuckedInHeader)
+
+    // Swipe-dismiss tucks into header Tools dot.
+    store.dismissToHeader()
+    XCTAssertFalse(store.isPillVisible)
+    XCTAssertTrue(store.isTuckedInHeader)
+
+    // Heartbeat / status change on the same stream must NOT pop the pill back out.
+    let simActive = WorkNowLiveStreamItem(
+      id: "sim:lane-1",
+      kind: .simulator(laneId: "lane-1", remoteMachine: nil),
+      title: "iPhone 17 Pro",
+      statusText: "Agent tapping…",
+      symbolName: "iphone",
+      isAgentActive: true,
+      chip: nil
+    )
+    store.update(WorkNowLivePillSnapshot(streams: [simActive], activeToolTabs: [.ios]))
+    XCTAssertFalse(store.isPillVisible)
+    XCTAssertTrue(store.isTuckedInHeader)
+
+    // A genuinely new stream (Cloud iPhone) brings the pill back cleanly.
+    store.update(WorkNowLivePillSnapshot(streams: [cloud, simActive], activeToolTabs: [.ios]))
+    XCTAssertTrue(store.isPillVisible)
+    XCTAssertFalse(store.isTuckedInHeader)
+    XCTAssertEqual(store.snapshot.extraCount, 1)
+
+    // Stopping all visual streams clears dismiss state for the next run.
+    store.dismissToHeader()
+    store.update(.empty)
+    XCTAssertFalse(store.isDismissed)
+    XCTAssertFalse(store.isPillVisible)
+    XCTAssertFalse(store.isTuckedInHeader)
+  }
+}

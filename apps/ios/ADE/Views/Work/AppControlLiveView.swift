@@ -754,6 +754,14 @@ struct AppControlViewer: View {
         detail: (appControl.map { appControlIsLive($0) ? "Watching · Live" : "Watching · Off" } ?? "Watching")
           + " · on \(syncService.laneMachineName(laneId: laneId))"
       )
+
+      LiveStageSourceSwitcherRow(
+        kind: .app,
+        sessionId: chatSessionId,
+        laneId: laneId,
+        currentLabel: syncService.laneMachineName(laneId: laneId),
+        onMenuDismiss: { menuOpen = false }
+      )
       HStack(spacing: 6) {
         if offersInspect, let session {
           AppControlInspectTile(session: session) {

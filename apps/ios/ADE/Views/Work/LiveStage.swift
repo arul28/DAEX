@@ -230,11 +230,22 @@ enum LiveStagePreview {
   case macDesktop(MacDesktopViewerPreview)
   case appControl(AppControlViewerPreview)
   case android(AndroidDeviceViewerPreview)
+  case cloudIphone(CloudIphoneStatus)
 }
 #else
 /// Release builds have no fixtures, so no preview can be made.
 typealias LiveStagePreview = Never
 #endif
+
+/// Context passed into `LiveStage` so its floating Source Switcher can flip
+/// between local Mac simulators, remote Mac simulators, and DAEX Cloud iPhone
+/// in place — or ask an active agent via the chat's own send path.
+struct LiveStageSourceContext {
+  let chatLaneId: String
+  var remoteDevices: [WorkRemoteWorkDevice] = []
+  var onAskAgent: ((String) -> Void)? = nil
+  var onSwitchSource: ((WorkDeviceKind, WorkToolMachineOption) -> Void)? = nil
+}
 
 /// The stream on stage, if any, and where it goes.
 @MainActor
@@ -247,6 +258,8 @@ final class LiveStage: ObservableObject {
     case appControl
     /// The lane's Android emulator.
     case android
+    /// The account's DAEX Cloud iPhone (`ios@cloud`).
+    case cloudIphone
   }
 
   /// What a stream is opened with: its kind and the opener's last snapshot,
@@ -257,6 +270,8 @@ final class LiveStage: ObservableObject {
     case appControl(WorkToolsAppControlState?)
     /// Seeded with the lane's Android device status (`android.status`).
     case android(AndroidDeviceStatus?)
+    /// Seeded with the account's DAEX Cloud iPhone status (`cloudPhone.status`).
+    case cloudIphone(CloudIphoneStatus?)
 
     var kind: Kind {
       switch self {
@@ -264,6 +279,7 @@ final class LiveStage: ObservableObject {
       case .macDesktop: return .macDesktop
       case .appControl: return .appControl
       case .android: return .android
+      case .cloudIphone: return .cloudIphone
       }
     }
   }
@@ -278,6 +294,8 @@ final class LiveStage: ObservableObject {
     var fromPane: Bool
     /// The viewer's fixture stand-in; always nil in a release build.
     var preview: LiveStagePreview?
+    /// Source switching & ask-agent hook for the active chat.
+    var sourceContext: LiveStageSourceContext?
 
     var kind: Kind { seed.kind }
 
@@ -314,21 +332,85 @@ final class LiveStage: ObservableObject {
     chatSessionId: String?,
     fromPane: Bool,
     onClose: (() -> Void)?,
-    preview: LiveStagePreview? = nil
+    preview: LiveStagePreview? = nil,
+    sourceContext: LiveStageSourceContext? = nil
   ) {
     anchorGrace?.cancel()
     anchorGrace = nil
     closeOpener = onClose
     if var current = session, current.isSameStream(kind: seed.kind, laneId: laneId, chatSessionId: chatSessionId) {
+      var changed = false
       if current.fromPane != fromPane {
         current.fromPane = fromPane
-        session = current
+        changed = true
       }
+      if let sourceContext {
+        current.sourceContext = sourceContext
+        changed = true
+      }
+      if changed { session = current }
       return
     }
-    let next = Session(seed: seed, laneId: laneId, chatSessionId: chatSessionId, fromPane: fromPane, preview: preview)
+    let next = Session(
+      seed: seed,
+      laneId: laneId,
+      chatSessionId: chatSessionId,
+      fromPane: fromPane,
+      preview: preview,
+      sourceContext: sourceContext
+    )
     anchor = nil
     session = next
+  }
+
+  /// Switches the active `LiveStage` stream in place while keeping its pane
+  /// anchor, `fromPane` placement, and opener close closure intact — zero
+  /// flicker on iPad & foldable Duo when flipping sources (Local Simulator ↔
+  /// Remote Simulator ↔ DAEX Cloud iPhone).
+  func switchInPlace(
+    _ seed: Seed,
+    laneId: String,
+    chatSessionId: String?,
+    preview: LiveStagePreview? = nil
+  ) {
+    anchorGrace?.cancel()
+    anchorGrace = nil
+    let current = session
+    let next = Session(
+      seed: seed,
+      laneId: laneId,
+      chatSessionId: chatSessionId,
+      fromPane: current?.fromPane ?? false,
+      preview: preview,
+      sourceContext: current?.sourceContext
+    )
+    session = next
+  }
+
+  /// Switches the currently displayed device on `LiveStage` to `option` (local
+  /// Mac, remote Mac work copy, or DAEX Cloud iPhone).
+  func switchDeviceSource(
+    kind: WorkDeviceKind,
+    to option: WorkToolMachineOption,
+    defaultLaneId: String,
+    chatSessionId: String?
+  ) {
+    let targetLaneId = option.isChat ? defaultLaneId : (option.remoteLaneId ?? defaultLaneId)
+    switch kind {
+    case .ios:
+      if option.isCloudIphone {
+        switchInPlace(.cloudIphone(CloudIphoneLiveStore.shared.latestStatus), laneId: defaultLaneId, chatSessionId: chatSessionId)
+      } else {
+        switchInPlace(.simulator(nil), laneId: targetLaneId, chatSessionId: chatSessionId)
+      }
+    case .android:
+      switchInPlace(.android(nil), laneId: targetLaneId, chatSessionId: chatSessionId)
+    case .screen:
+      switchInPlace(.macDesktop(nil), laneId: targetLaneId, chatSessionId: chatSessionId)
+    case .app:
+      switchInPlace(.appControl(nil), laneId: targetLaneId, chatSessionId: chatSessionId)
+    }
+    session?.sourceContext?.onSwitchSource?(kind, option)
   }
 
   /// The person closed the stream: it leaves the stage and its opener (the
@@ -646,6 +728,8 @@ private struct LiveStageSessionView: View {
       appControl(state)
     case .android(let status):
       android(status)
+    case .cloudIphone(let status):
+      cloudIphone(status)
     }
   }
 
@@ -736,6 +820,32 @@ private struct LiveStageSessionView: View {
     )
     #endif
   }
+
+  @ViewBuilder
+  private func cloudIphone(_ status: CloudIphoneStatus?) -> some View {
+    if let sync = SyncService.shared {
+      #if DEBUG
+      CloudIphoneLiveViewer(
+        laneId: session.laneId,
+        sessionId: session.chatSessionId ?? "",
+        initialStatus: status,
+        presentation: presentation,
+        chromeInsets: chromeInsets,
+        syncService: sync,
+        previewStatus: { if case .cloudIphone(let preview)? = session.preview { return preview } else { return nil } }()
+      )
+      #else
+      CloudIphoneLiveViewer(
+        laneId: session.laneId,
+        sessionId: session.chatSessionId ?? "",
+        initialStatus: status,
+        presentation: presentation,
+        chromeInsets: chromeInsets,
+        syncService: sync
+      )
+      #endif
+    }
+  }
 }
 
 // MARK: - The pane's slot
@@ -751,6 +861,8 @@ struct LiveStagePaneSlot: View {
   let onClose: () -> Void
   /// The viewer's fixture stand-in; see `LiveStage.Session.preview`.
   var preview: LiveStagePreview?
+  /// Source switching & ask-agent callbacks for the chat.
+  var sourceContext: LiveStageSourceContext? = nil
 
   @ObservedObject private var stage = LiveStage.shared
   @State private var slot = UUID()
@@ -776,7 +888,10 @@ struct LiveStagePaneSlot: View {
       }
       .preference(key: DuoPaneHidesHeaderKey.self, value: true)
       .onAppear {
-        stage.open(seed, laneId: laneId, chatSessionId: chatSessionId, fromPane: true, onClose: onClose, preview: preview)
+        stage.open(seed, laneId: laneId, chatSessionId: chatSessionId, fromPane: true, onClose: onClose, preview: preview, sourceContext: sourceContext)
+        report()
+      }
+      .onChange(of: stage.session?.id) { _, _ in
         report()
       }
       .onDisappear {
