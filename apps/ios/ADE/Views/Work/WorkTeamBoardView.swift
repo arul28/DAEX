@@ -406,6 +406,9 @@ struct WorkTeamBoardView: View {
 private struct WorkTeamBoardFeed: View {
   let board: TeamBoardSnapshot
   let colors: TeamBoardColors
+  /// The list shows its end: a new post scrolls into view only then, so a
+  /// busy team never pulls someone away from an older post they are reading.
+  @State private var nearBottom = true
 
   var body: some View {
     ScrollViewReader { proxy in
@@ -431,9 +434,15 @@ private struct WorkTeamBoardFeed: View {
         }
       }
       .listStyle(.plain)
+      .onScrollGeometryChange(for: Bool.self) { geometry in
+        geometry.contentOffset.y + geometry.containerSize.height >= geometry.contentSize.height - 80
+      } action: { _, isNearBottom in
+        nearBottom = isNearBottom
+      }
       .onAppear { if let last = board.posts.last { proxy.scrollTo(last.id, anchor: .bottom) } }
       .onChange(of: board.posts.last?.id) { _, last in
-        if let last { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(last, anchor: .bottom) } }
+        guard let last, nearBottom else { return }
+        withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(last, anchor: .bottom) }
       }
     }
   }
@@ -595,7 +604,18 @@ private struct WorkTeamMemberTranscript: View {
     }
     .task {
       guard let id = member.transcriptId else { rows = []; return }
-      rows = (try? await syncService.fetchTeamMemberTranscript(sessionId: sessionId, agentId: id)) ?? []
+      // Read again while the sheet is open: a member keeps working, or wakes,
+      // after it opens. Often while it works, slowly otherwise; a retired
+      // member writes nothing more. A failed read keeps the rows shown.
+      while !Task.isCancelled {
+        if let fetched = try? await syncService.fetchTeamMemberTranscript(sessionId: sessionId, agentId: id) {
+          rows = fetched
+        } else if rows == nil {
+          rows = []
+        }
+        if member.state == "retired" { return }
+        try? await Task.sleep(for: .seconds(member.state == "working" ? 3 : 10))
+      }
     }
   }
 }
