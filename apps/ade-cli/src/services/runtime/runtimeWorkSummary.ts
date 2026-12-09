@@ -7,6 +7,7 @@ import { isChatToolType } from "../../../../desktop/src/shared/sessionSpawnNesti
 import type { AdeRuntime } from "../../bootstrap";
 import type { CloudBusyFacts } from "../power/cloudKeepAwake";
 import type { PrWatchRestSnapshot } from "../../../../desktop/src/main/services/prs/prWatchService";
+import { captureError } from "../../../../desktop/src/shared/sentry/capture";
 
 // What one ADE runtime is doing right now, read from memory: the activity a
 // keep-awake or idle check needs, and what a restart for an update would stop.
@@ -33,6 +34,11 @@ function countRunningLaneSetups(runtime: AdeRuntime, logEvent: string): number {
   } catch (error) {
     // Unknown is busy, as for every other busy fact: never treat a failing read as idle.
     runtime.logger?.warn(logEvent, { error: error instanceof Error ? error.message : String(error) });
+    captureError(error, {
+      level: "warning",
+      tags: { area: "runtime_work_summary", step: logEvent },
+      fingerprint: ["runtime_work_summary", logEvent],
+    });
     return 1;
   }
 }
@@ -43,6 +49,11 @@ function countWatchedTerminals(runtime: AdeRuntime, logEvent: string, fallbackOn
     return runtime.terminalWatchService?.listActiveWatchedTerminalIds?.().length ?? 0;
   } catch (error) {
     runtime.logger?.warn(logEvent, { error: error instanceof Error ? error.message : String(error) });
+    captureError(error, {
+      level: "warning",
+      tags: { area: "runtime_work_summary", step: logEvent },
+      fingerprint: ["runtime_work_summary", logEvent],
+    });
     return fallbackOnError;
   }
 }
@@ -54,6 +65,11 @@ function countActiveAppControlRecordings(runtime: AdeRuntime): number {
     // Unknown is busy: never kill a live App Control recording on a read error.
     runtime.logger?.warn("runtime.app_control_recording_read_failed", {
       error: error instanceof Error ? error.message : String(error),
+    });
+    captureError(error, {
+      level: "warning",
+      tags: { area: "runtime_work_summary", step: "runtime.app_control_recording_read_failed" },
+      fingerprint: ["runtime_work_summary", "runtime.app_control_recording_read_failed"],
     });
     return 1;
   }

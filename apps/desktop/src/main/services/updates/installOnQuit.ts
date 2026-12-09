@@ -1,4 +1,8 @@
 import type { LocalRuntimeStatus, UpdateImpact } from "../../../shared/types";
+import { captureError } from "../../../shared/sentry/capture";
+import type { ProductAnalyticsService } from "../analytics/productAnalyticsService";
+
+const INSTALL_ON_QUIT_DEFERRED_ANALYTICS_DEDUPE_MS = 4 * 60 * 60_000;
 
 /**
  * Whether quitting ADE may install the update that is waiting.
@@ -137,6 +141,7 @@ export function createInstallOnQuitController(deps: {
   collectImpact: (timeoutMs: number) => Promise<UpdateImpact | null>;
   hideWindows: () => void;
   dock: { hide(): void; show(): void } | null;
+  productAnalyticsService?: Pick<ProductAnalyticsService, "captureInternal">;
   nowMs?: () => number;
 }) {
   const nowMs = deps.nowMs ?? Date.now;
@@ -146,7 +151,19 @@ export function createInstallOnQuitController(deps: {
 
   const readDecision = async (version: string): Promise<InstallOnQuitDecision> => {
     const runtimeMode = deps.readRuntimeMode();
-    const impact = runtimeMode === "primary" ? await deps.collectImpact(3_000).catch(() => null) : null;
+    const impact = runtimeMode === "primary"
+      ? await deps.collectImpact(3_000).catch((error: unknown) => {
+          deps.logger.warn("autoUpdate.quit_install_impact_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+          captureError(error, {
+            level: "warning",
+            tags: { area: "auto_update", step: "install_on_quit_impact" },
+            fingerprint: ["auto_update", "install_on_quit_impact_failed"],
+          });
+          return null;
+        })
+      : null;
     return decideInstallOnQuit({ version, runtimeMode, impact });
   };
 
@@ -155,6 +172,23 @@ export function createInstallOnQuitController(deps: {
       version: decision.version,
       reason: decision.reason,
       stage,
+    });
+    const outcome = decision.reason === "unsaved_editors"
+      ? "defer_unsaved_editors"
+      : decision.reason === "agents_running"
+        ? "defer_agents_running"
+        : "defer_work_unknown";
+    deps.productAnalyticsService?.captureInternal({
+      event: "ade_feature_used",
+      surface: "desktop",
+      properties: {
+        feature: "updates",
+        action: "install_on_quit_deferred",
+        mode: "automatic",
+        outcome,
+      },
+      dedupeKey: `install_on_quit_deferred:${outcome}`,
+      minimumIntervalMs: INSTALL_ON_QUIT_DEFERRED_ANALYTICS_DEDUPE_MS,
     });
   };
 

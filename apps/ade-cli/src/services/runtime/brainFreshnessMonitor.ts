@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { captureError, captureProblem } from "../../../../desktop/src/shared/sentry/capture";
 import { computeRuntimeBuildHashAsync } from "./runtimeBuildIdentity";
 
 const DEFAULT_FRESHNESS_INTERVAL_MS = 300_000;
@@ -122,6 +123,11 @@ export function createBrainFreshnessMonitor(
             diskHash,
             error: error instanceof Error ? error.message : String(error),
           });
+          captureError(error, {
+            level: "warning",
+            tags: { area: "brain_freshness", step: "idle_check" },
+            fingerprint: ["brain_freshness", "idle_check_failed"],
+          });
         }
         return false;
       }
@@ -151,6 +157,11 @@ export function createBrainFreshnessMonitor(
       options.logger.warn("brain.freshness_rehash_unreadable", {
         runningHash,
         diskHash,
+      });
+      captureProblem("brain.freshness_rehash_unreadable", {
+        level: "warning",
+        tags: { area: "brain_freshness", step: "rehash" },
+        fingerprint: ["brain_freshness", "rehash_unreadable"],
       });
       lastStat = previousStat;
       restartRequested = false;
@@ -215,10 +226,20 @@ export function createBrainFreshnessMonitor(
     });
     try {
       await waitForIdleAndRestart(runningHash, diskHash, previousStat);
-    } catch {
+    } catch (error) {
       // The service handover can fail transiently. Keep the old stat baseline
       // so the unchanged replacement file is re-hashed on the next scheduled
       // probe instead of disabling freshness checks for this brain forever.
+      options.logger.warn("brain.freshness_restart_failed", {
+        runningHash,
+        diskHash,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      captureError(error, {
+        level: "warning",
+        tags: { area: "brain_freshness", step: "restart" },
+        fingerprint: ["brain_freshness", "restart_failed"],
+      });
       lastStat = previousStat;
       restartRequested = false;
       startTimer();

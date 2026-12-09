@@ -3039,6 +3039,7 @@ describe("createAutoUpdateService", () => {
     vi.useFakeTimers();
     let hasUnsavedEditors = true;
     const updater = new FakeAutoUpdater();
+    const productAnalyticsService = { captureInternal: vi.fn() };
     const service = createAutoUpdateService({
       logger: makeLogger(),
       currentVersion: "1.2.2",
@@ -3052,6 +3053,7 @@ describe("createAutoUpdateService", () => {
       autoApplyEnabled: true,
       activityCheckMs: 5_000,
       autoApplyCountdownMs: 10_000,
+      productAnalyticsService: productAnalyticsService as never,
       criticalAutoApplyBlockers: [
         {
           id: "unsaved_editors",
@@ -3066,6 +3068,19 @@ describe("createAutoUpdateService", () => {
     await vi.advanceTimersByTimeAsync(20_000);
     expect(service.getSnapshot().autoApplyPending).toBeNull();
     expect(updater.quitAndInstall).not.toHaveBeenCalled();
+    expect(productAnalyticsService.captureInternal).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "ade_feature_used",
+        surface: "desktop",
+        properties: {
+          feature: "updates",
+          action: "auto_apply_deferred",
+          mode: "automatic",
+          outcome: "defer_unsaved_editors",
+        },
+        dedupeKey: "auto_apply_deferred:defer_unsaved_editors",
+      }),
+    );
 
     hasUnsavedEditors = false;
     await vi.advanceTimersByTimeAsync(5_000);

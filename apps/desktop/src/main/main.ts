@@ -28,7 +28,7 @@ import {
 import { SENTRY_ENABLED_ARGV } from "../shared/sentry/config";
 import { BRAND } from "../shared/brand";
 import { coerceSavedWindowRepositoryTabs, type SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
-import { captureProblem, flushSentry } from "../shared/sentry/capture";
+import { captureError, captureProblem, flushSentry } from "../shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../shared/sentry/scrub";
 import { registerSentryDiagnosticAttachment, registerSentryDiagnosticContext } from "../shared/sentry/diagnostics";
 import { setSentryEventMirror, setSentryMachineIdResolver, setSentryUserResolver } from "../shared/sentry/eventFilter";
@@ -4257,6 +4257,11 @@ app.whenReady().then(async () => {
         phase: "prepare_quit_and_install",
         error: error instanceof Error ? error.message : String(error),
       });
+      captureError(error, {
+        level: "warning",
+        tags: { area: "auto_update", step: "storage_flush", phase: "prepare_quit_and_install" },
+        fingerprint: ["auto_update", "storage_flush_failed", "prepare_quit_and_install"],
+      });
     }
     // Windows are still open here. The quit that follows closes them, and each
     // closed handler would otherwise save an empty tab list over this snapshot.
@@ -4380,6 +4385,11 @@ app.whenReady().then(async () => {
         what,
         error: error instanceof Error ? error.message : String(error),
       });
+      captureError(error, {
+        level: "warning",
+        tags: { area: "auto_update", step: "user_activity_probe", what },
+        fingerprint: ["auto_update", "user_activity_probe_failed", what],
+      });
     },
   });
   const hasActiveAppControlRecording = (): boolean => {
@@ -4502,6 +4512,11 @@ app.whenReady().then(async () => {
           phase: "force_quit",
           error: error instanceof Error ? error.message : String(error),
         });
+        captureError(error, {
+          level: "warning",
+          tags: { area: "auto_update", step: "storage_flush", phase: "force_quit" },
+          fingerprint: ["auto_update", "storage_flush_failed", "force_quit"],
+        });
       }
       for (const win of BrowserWindow.getAllWindows()) {
         try {
@@ -4558,6 +4573,7 @@ app.whenReady().then(async () => {
   const installOnQuit = createInstallOnQuitController({
     logger: updateLogger,
     updates: autoUpdateService,
+    productAnalyticsService,
     readRuntimeMode: () => localRuntimePool.getStatus().runtimeMode,
     collectImpact: (timeoutMs) => updateImpactProbe.collect(timeoutMs),
     hideWindows: () => {

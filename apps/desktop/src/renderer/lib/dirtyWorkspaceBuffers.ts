@@ -3,11 +3,13 @@
  * The main process reads this via `window.__ADE_GET_DIRTY_FILE_TEXT__` during provider file reads.
  */
 import { isPathEqualOrDescendant, isWindowsAbsolutePath, normalizePath, normalizePathForComparison } from "./pathUtils";
+import { captureError } from "../../shared/sentry/capture";
 
 const dirtyByAbsPath = new Map<string, string>();
 const remoteDirtyCountByScope = new Map<string, number>();
 let lastReportedDirtyCount = 0;
 let flushScheduled = false;
+let reportErrorCaptured = false;
 
 function currentTotalDirtyCount(): number {
   let total = dirtyByAbsPath.size;
@@ -25,8 +27,15 @@ function flushDirtyBufferCountToMain(): void {
   lastReportedDirtyCount = count;
   try {
     report(count);
-  } catch {
-    // Best-effort sync to main; tests or early boot may lack the preload bridge.
+  } catch (error) {
+    if (!reportErrorCaptured) {
+      reportErrorCaptured = true;
+      captureError(error, {
+        level: "warning",
+        tags: { area: "auto_update", step: "dirty_buffer_sync" },
+        fingerprint: ["auto_update", "dirty_buffer_sync_failed"],
+      });
+    }
   }
 }
 

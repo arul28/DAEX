@@ -20,6 +20,7 @@ import {
   DICTATION_WAVEFORM_BARS,
   rootAppStoreApi,
 } from "../state/appStore";
+import { captureError } from "../../shared/sentry/capture";
 
 const TARGET_SAMPLE_RATE = 16_000;
 
@@ -93,6 +94,7 @@ class GlobalVoiceRecorder {
   private readonly errorListeners = new Set<ErrorListener>();
   private readonly insertedListeners = new Set<InsertedListener>();
   private lastReportedActive = false;
+  private reportErrorCaptured = false;
 
   private reportDictationActiveToMain(active: boolean): void {
     if (this.lastReportedActive === active) return;
@@ -102,8 +104,15 @@ class GlobalVoiceRecorder {
     this.lastReportedActive = active;
     try {
       report(active);
-    } catch {
-      // Best-effort sync to main; tests or web renderer may lack the preload bridge.
+    } catch (error) {
+      if (!this.reportErrorCaptured) {
+        this.reportErrorCaptured = true;
+        captureError(error, {
+          level: "warning",
+          tags: { area: "auto_update", step: "voice_dictation_sync" },
+          fingerprint: ["auto_update", "voice_dictation_sync_failed"],
+        });
+      }
     }
   }
 

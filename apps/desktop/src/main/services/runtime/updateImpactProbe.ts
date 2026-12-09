@@ -7,6 +7,7 @@ import type {
   UpdateInterruptedChat,
 } from "../../../shared/types";
 import { parseRuntimeUpdateImpact, UNKNOWN_UPDATE_IMPACT } from "../../../shared/updateImpact";
+import { captureError } from "../../../shared/sentry/capture";
 import type { Logger } from "../logging/logger";
 
 /** The phone probe's own budget; it never spends the running-work probe's. */
@@ -136,6 +137,11 @@ export function createUpdateImpactProbe(deps: UpdateImpactProbeDeps): UpdateImpa
       } catch (error) {
         deps.logger.warn("autoUpdate.unsaved_editors_read_failed", {
           error: error instanceof Error ? error.message : String(error),
+        });
+        captureError(error, {
+          level: "warning",
+          tags: { area: "auto_update", step: "unsaved_editors_probe" },
+          fingerprint: ["auto_update", "unsaved_editors_read_failed"],
         });
         unsavedEditors = 0;
       }
