@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { createFileService } from "./fileService";
+import { expectedErrorKind } from "../../../shared/expectedError";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
 import { gitGrepArgs } from "./fileSearchIndexService";
 
@@ -59,6 +60,41 @@ describe("fileService", () => {
       ).rejects.toThrow(permissionError);
     } finally {
       spy.mockRestore();
+      removeTestTree(rootPath);
+    }
+  });
+
+  it("falls back from native realpath UNKNOWN and marks unresolvable host links expected", async () => {
+    const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), "ade-file-service-unknown-"));
+    const rootReal = fs.realpathSync(rootPath);
+    const targetFile = path.join(rootReal, "hello.txt");
+    fs.writeFileSync(targetFile, "hi\n", "utf8");
+    const service = createFileService({ laneService: createLaneServiceStub(rootPath) });
+    const unknownError = Object.assign(new Error(`UNKNOWN: unknown error, realpath '${targetFile}'`), { code: "UNKNOWN" as const });
+    const origNative = fs.realpathSync.native.bind(fs);
+    const origRealpath = fs.realpathSync.bind(fs);
+    const nativeSpy = vi.spyOn(fs.realpathSync, "native").mockImplementation(((p: fs.PathLike) => {
+      if (String(p) === targetFile) throw unknownError;
+      return origNative(p);
+    }) as typeof fs.realpathSync.native);
+
+    try {
+      await expect(service.readFile({ workspaceId: "workspace-1", path: "hello.txt" })).resolves.toMatchObject({ content: "hi\n" });
+
+      vi.spyOn(fs, "realpathSync").mockImplementation(((p: fs.PathLike) => {
+        if (String(p) === targetFile) throw unknownError;
+        return origRealpath(p);
+      }) as typeof fs.realpathSync);
+      let caught: unknown = null;
+      try {
+        await service.readFile({ workspaceId: "workspace-1", path: "hello.txt" });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      expect(expectedErrorKind(caught)).toBe("environment");
+    } finally {
+      nativeSpy.mockRestore();
       removeTestTree(rootPath);
     }
   });

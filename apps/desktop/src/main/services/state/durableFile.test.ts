@@ -12,6 +12,7 @@ import {
   createStampedJsonCache,
   readJsonWithRecovery,
   writeFileAtomic,
+  writeFileAtomicAsync,
   writeJsonWithPrevious,
 } from "./durableFile";
 
@@ -74,6 +75,47 @@ describe("durableFile", () => {
         expect(tempLeftovers()).toEqual([]);
       },
     );
+
+    it("writeFileAtomicAsync recovers from EXDEV, stops on ENOSPC/EIO without copying, and preserves target on staged-copy failure", async () => {
+      // 1. Every rename fails with EXDEV -> falls back to direct copy.
+      fs.writeFileSync(filePath, "before");
+      const renameSpy = vi.spyOn(fs.promises, "rename").mockRejectedValue(renameError("EXDEV"));
+      await writeFileAtomicAsync(filePath, "after", { mode: 0o600 });
+      expect(fs.readFileSync(filePath, "utf8")).toBe("after");
+      expect(tempLeftovers()).toEqual([]);
+
+      // 2. ENOSPC and EIO from rename must NOT fall back to copy (leave existing target intact).
+      for (const fatalCode of ["ENOSPC", "EIO"] as const) {
+        fs.writeFileSync(filePath, "intact");
+        renameSpy.mockRejectedValue(renameError(fatalCode));
+        const copySpy = vi.spyOn(fs.promises, "copyFile");
+        await expect(writeFileAtomicAsync(filePath, "corrupt", { mode: 0o600 })).rejects.toMatchObject({ code: fatalCode });
+        expect(copySpy).not.toHaveBeenCalled();
+        expect(fs.readFileSync(filePath, "utf8")).toBe("intact");
+        expect(tempLeftovers()).toEqual([]);
+        copySpy.mockRestore();
+      }
+
+      // 3. Staged copy dies half-written -> original target stays intact, error preserves both causes.
+      fs.writeFileSync(filePath, "before-copy-fail");
+      renameSpy.mockRejectedValue(renameError("EXDEV"));
+      const copyFailSpy = vi.spyOn(fs.promises, "copyFile").mockImplementation((async (_src, dest) => {
+        fs.writeFileSync(String(dest), "half");
+        throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+      }) as typeof fs.promises.copyFile);
+      let thrown: NodeJS.ErrnoException | null = null;
+      try {
+        await writeFileAtomicAsync(filePath, "after-copy-fail", { mode: 0o600 });
+      } catch (error) {
+        thrown = error as NodeJS.ErrnoException;
+      } finally {
+        copyFailSpy.mockRestore();
+      }
+      expect(thrown?.code).toBe("EXDEV");
+      expect((thrown?.cause as NodeJS.ErrnoException | undefined)?.code).toBe("ENOSPC");
+      expect(fs.readFileSync(filePath, "utf8")).toBe("before-copy-fail");
+      expect(tempLeftovers()).toEqual([]);
+    });
 
     it("leaves the destination untouched when rename fails on a full disk", () => {
       // ENOSPC is NOT retried as a copy: the filesystem just proved it cannot

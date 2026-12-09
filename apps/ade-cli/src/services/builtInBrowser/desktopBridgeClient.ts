@@ -11,6 +11,7 @@ import {
 } from "./desktopBridgeMethods";
 import { desktopBridgeSocketMissing } from "./desktopBridgeConnection";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { markExpected } from "../../../../desktop/src/shared/expectedError";
 
 /**
  * Proxy `built_in_browser` service used by the runtime daemon.
@@ -71,6 +72,20 @@ export class DesktopBridgeUnavailableError extends Error {
 }
 
 /**
+ * Socket connect errno codes that mean no reachable desktop app is listening
+ * (missing Windows named pipe or vanished Unix socket, stale Unix socket,
+ * elevated-desktop pipe DACL refusal). Resource/bug failures like `EMFILE` or
+ * `ENOMEM` stay unmarked so Sentry still surfaces them.
+ */
+const EXPECTED_ABSENT_BRIDGE_CODES = new Set([
+  "ENOENT",
+  "ECONNREFUSED",
+  "ENOTSOCK",
+  "EACCES",
+  "EPERM",
+]);
+
+/**
  * An ADE Desktop from before the bridge dropped its secret refuses every call
  * with this. It only happens mid-update, while the background service is newer
  * than the app.
@@ -100,9 +115,12 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
   async function connect(): Promise<JsonRpcClient> {
     if (disposed) throw new Error("Desktop browser bridge client has been disposed.");
     if (desktopBridgeSocketMissing(socketPath)) {
-      throw new DesktopBridgeUnavailableError(
-        socketPath,
-        `No ${BRAND.NAME} Desktop browser is attached to this machine (bridge socket ${socketPath} is not listening). The built-in browser runs inside ${BRAND.NAME} Desktop, so browser actions need a desktop attached here. \`daex browser open <url>\` is the exception: it forwards the URL to a desktop that has this lane pinned, which reaches this machine's localhost ports over a tunnel.`,
+      throw markExpected(
+        new DesktopBridgeUnavailableError(
+          socketPath,
+          `No ${BRAND.NAME} Desktop browser is attached to this machine (bridge socket ${socketPath} is not listening). The built-in browser runs inside ${BRAND.NAME} Desktop, so browser actions need a desktop attached here. \`daex browser open <url>\` is the exception: it forwards the URL to a desktop that has this lane pinned, which reaches this machine's localhost ports over a tunnel.`,
+        ),
+        "environment",
       );
     }
     try {
@@ -112,14 +130,20 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
         `Timed out connecting to desktop browser bridge at ${socketDescription}.`,
       );
     } catch (error) {
-      // A stale socket file (desktop crashed) refuses the connection rather
-      // than being absent, so it is the same "no desktop here" condition.
-      throw new DesktopBridgeUnavailableError(
+      // A stale socket file (desktop crashed) or missing Windows named pipe
+      // refuses the connection rather than being detected ahead of time, so
+      // known absent-desktop errno codes are the same expected condition.
+      const unavailable = new DesktopBridgeUnavailableError(
         socketPath,
         `Could not reach a ${BRAND.NAME} Desktop browser on this machine (${socketDescription}): ${
           error instanceof Error ? error.message : String(error)
         }`,
       );
+      const code = (error as { code?: unknown } | null)?.code;
+      if (typeof code === "string" && EXPECTED_ABSENT_BRIDGE_CODES.has(code)) {
+        markExpected(unavailable, "environment");
+      }
+      throw unavailable;
     }
   }
 
