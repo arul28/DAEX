@@ -89417,6 +89417,10 @@ export function createAgentChatService(args: {
     } catch (error) {
       logger.warn("agent_chat.cto_tidy_session_failed", { sessionId, error: getErrorMessage(error) });
     }
+    // The Undo lives on a row in the chat: no chat to draw it in, no tidy.
+    if (!managed) {
+      return { tidied: false, note: `Start a chat with this ${BRAND.BOT_NOUN} first: a tidy's Undo lives on a row in its chat.` };
+    }
     return await tidyCtoMemoryFor(managed, { trigger: input.trigger ?? "person", consolidate: input.consolidate === true }, memory);
   };
 

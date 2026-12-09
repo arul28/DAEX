@@ -31,7 +31,7 @@ import {
   type RelayEnv,
 } from "./shared";
 import { customHookFacts, wakeCloudComputersForTopics } from "./cloudEventWakes";
-import { parseHookEmailAddress, parseInboundEmail } from "./inboundEmail";
+import { bytesToBinary, parseHookEmailAddress, parseInboundEmail } from "./inboundEmail";
 
 export const MAX_CUSTOM_HOOK_BODY_BYTES = 1024 * 1024;
 const MAX_CUSTOM_HOOK_REGISTRATION_BYTES = 8 * 1024;
@@ -438,6 +438,14 @@ export function handleInboundEmailDomain(request: Request, env: RelayEnv): Respo
   return json({ ok: true, domain: env.INBOUND_EMAIL_DOMAIN?.trim().toLowerCase() || null });
 }
 
+/** The hook already holds as many deliveries as it may; the mail is retried later. Expected, not a failure to report. */
+export class InboundMailboxFullError extends Error {
+  constructor() {
+    super("This address is holding as much mail as it can. Try again later.");
+    this.name = "InboundMailboxFullError";
+  }
+}
+
 /**
  * Mail to `<hookId>.<token>@<INBOUND_EMAIL_DOMAIN>` (Cloudflare Email Routing,
  * catch-all to this Worker). Held like a POST to the hook's URL, with a JSON
@@ -460,7 +468,7 @@ export async function handleCustomHookEmail(message: ForwardableEmailMessage, en
     message.setReject("Message too large (1 MB limit).");
     return;
   }
-  const raw = await new Response(message.raw).text();
+  const raw = bytesToBinary(new Uint8Array(await new Response(message.raw).arrayBuffer()));
   const email = parseInboundEmail(raw, { from: message.from, to: message.to });
   const body = JSON.stringify({
     from: email.from,
@@ -478,7 +486,9 @@ export async function handleCustomHookEmail(message: ForwardableEmailMessage, en
     ...(email.messageId ? { "webhook-id": email.messageId } : {}),
   };
   const held = await holdHookDelivery(env, hook, { method: "POST", query: "", headers, bytes: new TextEncoder().encode(body) }, ctx);
-  if (!held.ok) message.setReject("Mailbox full. Try again later.");
+  // A full inbox is temporary: throwing tells the sender to retry later (a
+  // reject would bounce the mail for good).
+  if (!held.ok) throw new InboundMailboxFullError();
 }
 
 /**

@@ -62,6 +62,12 @@ export type CtoHomeBridge = {
   setEventTriggerEnabled?(args: { ruleId: string; enabled: boolean }): Promise<unknown>;
   testEventTrigger?(args: { ruleId: string; hookId: string }): Promise<AutomationWebhookTestResult>;
   deleteEventTrigger?(args: { ruleId: string }): Promise<unknown>;
+  /**
+   * A delivery reached one of the home's webhooks, even one that started no
+   * turn (filtered, paused, cooldown); returns the unsubscribe. Absent where
+   * the home sends no such event: the rows then refresh when a turn ends.
+   */
+  onEventTriggerDelivery?(listener: (hookId: string) => void): () => void;
   /** The home chat's events; returns the unsubscribe. */
   onEvent(listener: (envelope: AgentChatEventEnvelope) => void): () => void;
 };
@@ -112,6 +118,9 @@ function projectCtoBridge(pin: OpenProjectBinding): CtoHomeBridge {
       testEventTrigger: ({ hookId }: { ruleId: string; hookId: string }) => window.ade.automations.webhooks.sendTest({ hookId }, pin),
       deleteEventTrigger: ({ ruleId }: { ruleId: string }) => window.ade.automations.deleteRule({ id: ruleId }, pin),
     }),
+    onEventTriggerDelivery: (listener) => window.ade.automations.onEvent((event) => {
+      if (event.type === "webhook-deliveries-updated" && event.hookId) listener(event.hookId);
+    }, pin),
     onEvent: (listener) => chat().onEvent(listener, pin),
   };
 }

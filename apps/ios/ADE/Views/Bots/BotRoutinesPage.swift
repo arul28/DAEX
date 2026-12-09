@@ -137,7 +137,7 @@ struct BotRoutinesPage: View {
         .labelsHidden()
         .disabled(!writable || busyId == trigger.id)
         .accessibilityLabel(trigger.enabled ? "Pause \(trigger.ruleName)" : "Resume \(trigger.ruleName)")
-        Menu {
+        ADEMenu {
           if trigger.ownedHere && trigger.preset != "email" {
             Button("Send test", systemImage: "paperplane") { Task { await testTrigger(trigger) } }
           }
@@ -168,8 +168,9 @@ struct BotRoutinesPage: View {
     } catch let failure {
       eventTriggers = []
       // An older home doesn't know the method: it has no event triggers to show.
+      let code = (failure as NSError).userInfo["ADEErrorCode"] as? String
       let text = failure.localizedDescription
-      if !text.localizedCaseInsensitiveContains("unknown") && !text.localizedCaseInsensitiveContains("not supported") {
+      if code != "unknown_method" && !text.contains("isn't a call a") {
         error = text
       }
     }

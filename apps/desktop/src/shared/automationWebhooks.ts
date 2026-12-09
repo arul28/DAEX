@@ -227,13 +227,13 @@ export function normalizeWebhookFilters(raw: unknown): AutomationWebhookFilter[]
   return out.slice(0, 20);
 }
 
-/** Config read/write: keep only what the runtime understands. */
 /** A burst cooldown in whole minutes, 1 to a day; none for anything else (0, blank, not a number). */
 export function normalizeWebhookCooldownMinutes(raw: unknown): number | undefined {
   const minutes = Number(raw);
   return Number.isFinite(minutes) && minutes > 0 ? Math.min(24 * 60, Math.max(1, Math.floor(minutes))) : undefined;
 }
 
+/** Config read/write: keep only what the runtime understands. */
 export function normalizeWebhookTriggerConfig(raw: unknown): AutomationWebhookTriggerConfig | undefined {
   if (!isRecord(raw)) return undefined;
   const hookId = trimmed(raw.hookId).toLowerCase();

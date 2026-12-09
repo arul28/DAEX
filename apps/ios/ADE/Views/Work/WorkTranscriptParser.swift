@@ -500,16 +500,18 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
           event = .unknown(type: type)
         }
       case "cto_learned":
-        // Changes this build can't read are dropped; a row with none draws nothing.
+        // Changes this build can't read are dropped; a row with none draws nothing,
+        // except a tidy, which may only have cleared finished open work.
         let changes = ((eventDict["changes"] as? [Any]) ?? []).compactMap { item in
           (item as? [String: Any]).flatMap(CtoLearnedChange.init(json:))
         }
-        if let learnId = nonEmptyTrimmed(optionalString(eventDict["learnId"])), !changes.isEmpty {
+        let tidy = (eventDict["tidy"] as? [String: Any]).flatMap(CtoTidySummary.init(json:))
+        if let learnId = nonEmptyTrimmed(optionalString(eventDict["learnId"])), !changes.isEmpty || tidy != nil {
           event = .ctoLearned(
             learnId: learnId,
             changes: changes,
             turnId: turnId,
-            tidy: (eventDict["tidy"] as? [String: Any]).flatMap(CtoTidySummary.init(json:))
+            tidy: tidy
           )
         } else {
           event = .unknown(type: type)

@@ -3,7 +3,7 @@ import { runBetaTimer, type BetaTimerEnv } from "./betaTimer";
 import { RepoEventsDurableObject as RepoEventsDurableObjectClass } from "./repoEventsDurableObject";
 import { cloudflareTransientKind, logCloudflareTransient, retryD1Reads, transientUnavailableResponse } from "./cloudflareTransient";
 import { handleRequest, type RelayEnv } from "./relay";
-import { handleCustomHookEmail, retryHookForwards } from "./customHooks";
+import { handleCustomHookEmail, InboundMailboxFullError, retryHookForwards } from "./customHooks";
 import { purgeDeletedAccounts } from "./accountPurge";
 import { scrubString } from "./sentryScrub";
 import { reportJobFailure, reportRequest, routeTemplate, type PostHogLogsEnv } from "./posthogLogs";
@@ -64,7 +64,8 @@ export default Sentry.withSentry(sentryOptions, {
       await handleCustomHookEmail(message, { ...env, DB: retryD1Reads(env.DB) }, ctx);
     } catch (error) {
       // A thrown handler bounces the mail as a temporary failure, so the sender retries.
-      reportJobFailure(env, ctx, WORKER_NAME, "inbound_email", error);
+      // A full inbox is expected under a burst, not a failure to report.
+      if (!(error instanceof InboundMailboxFullError)) reportJobFailure(env, ctx, WORKER_NAME, "inbound_email", error);
       throw error;
     }
   },

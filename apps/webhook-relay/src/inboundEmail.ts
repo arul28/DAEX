@@ -36,7 +36,27 @@ export function parseHookEmailAddress(address: string, domain: string): { hookId
   return { hookId, token };
 }
 
+/**
+ * The message is read as a byte string (one char per byte, `bytesToBinary`),
+ * so each part keeps its own bytes until it is decoded with its own charset:
+ * an ISO-8859-1 `8bit` body is not lost to a UTF-8 read of the whole message.
+ */
 type MimePart = { headers: Map<string, string>; body: string };
+
+/** Raw bytes as a string of char codes 0..255. */
+export function bytesToBinary(bytes: Uint8Array): string {
+  let out = "";
+  for (let index = 0; index < bytes.length; index += 0x8000) {
+    out += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+  }
+  return out;
+}
+
+function binaryToBytes(text: string): Uint8Array {
+  const out = new Uint8Array(text.length);
+  for (let index = 0; index < text.length; index += 1) out[index] = text.charCodeAt(index) & 0xff;
+  return out;
+}
 
 function splitHeaders(raw: string): MimePart {
   const normalized = raw.replace(/\r\n/g, "\n");
@@ -95,7 +115,7 @@ function quotedPrintableBytes(text: string, underscoreIsSpace = false): Uint8Arr
     } else if (underscoreIsSpace && char === "_") {
       out.push(0x20);
     } else {
-      for (const byte of new TextEncoder().encode(char)) out.push(byte);
+      out.push(char.charCodeAt(0) & 0xff);
     }
   }
   return new Uint8Array(out);
@@ -114,15 +134,45 @@ function decodePartBody(part: MimePart): string {
   const charset = headerParam(part.headers.get("content-type") ?? "", "charset");
   if (transfer === "base64") return decodeBytes(base64Bytes(part.body), charset);
   if (transfer === "quoted-printable") return decodeBytes(quotedPrintableBytes(part.body), charset);
-  return part.body;
+  return decodeBytes(binaryToBytes(part.body), charset);
 }
 
-function htmlToText(html: string): string {
-  return html
-    .replace(/<(script|style)[\s\S]*?<\/\1>/gi, "")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/(p|div|li|tr|h[1-6])>/gi, "\n")
-    .replace(/<[^>]+>/g, "")
+const BLOCK_END_TAGS = new Set(["p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"]);
+
+/**
+ * HTML to plain text in one pass: every search moves forward, so a message of
+ * a megabyte of `<` costs one scan, not one per character (no backtracking regex).
+ */
+export function htmlToText(html: string): string {
+  const lower = html.toLowerCase();
+  let out = "";
+  let at = 0;
+  while (at < html.length) {
+    const open = html.indexOf("<", at);
+    if (open < 0) {
+      out += html.slice(at);
+      break;
+    }
+    out += html.slice(at, open);
+    const close = html.indexOf(">", open + 1);
+    // No `>` after it: no tag follows anywhere, so the rest is text.
+    if (close < 0) {
+      out += html.slice(open);
+      break;
+    }
+    const name = /^\/?([a-z0-9]+)/.exec(lower.slice(open + 1, Math.min(close, open + 12)))?.[1] ?? "";
+    const closing = lower[open + 1] === "/";
+    at = close + 1;
+    if (!closing && (name === "script" || name === "style")) {
+      const end = lower.indexOf(`</${name}`, at);
+      if (end < 0) break;
+      const endClose = html.indexOf(">", end);
+      at = endClose < 0 ? html.length : endClose + 1;
+      continue;
+    }
+    if (name === "br" || (closing && BLOCK_END_TAGS.has(name))) out += "\n";
+  }
+  return out
     .replace(/&nbsp;/g, " ")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
@@ -134,6 +184,9 @@ function htmlToText(html: string): string {
 /** The readable text of a part: its text/plain, else its text/html without tags. Depth-limited. */
 function partText(part: MimePart, depth = 0): { plain: string | null; html: string | null } {
   const type = (part.headers.get("content-type") ?? "text/plain").toLowerCase();
+  // An attachment is never the body, even a multipart one (a forwarded message).
+  const disposition = (part.headers.get("content-disposition") ?? "").toLowerCase();
+  if (disposition.startsWith("attachment")) return { plain: null, html: null };
   if (type.startsWith("multipart/") && depth < 4) {
     const boundary = headerParam(part.headers.get("content-type") ?? "", "boundary");
     if (!boundary) return { plain: null, html: null };
@@ -149,19 +202,19 @@ function partText(part: MimePart, depth = 0): { plain: string | null; html: stri
     }
     return { plain, html };
   }
-  const disposition = (part.headers.get("content-disposition") ?? "").toLowerCase();
-  if (disposition.startsWith("attachment")) return { plain: null, html: null };
   if (type.startsWith("text/html")) return { plain: null, html: decodePartBody(part) };
-  if (type.startsWith("text/")) return { plain: decodePartBody(part), html: null };
+  // Only text/plain is the body: a text/calendar or text/x-vcard part is not.
+  if (type.startsWith("text/plain")) return { plain: decodePartBody(part), html: null };
   return { plain: null, html: null };
 }
 
-/** A raw RFC 5322 message → the fields an automation reads. Never throws. */
+/** A raw RFC 5322 message, as a byte string (`bytesToBinary`) → the fields an automation reads. Never throws. */
 export function parseInboundEmail(raw: string, envelope: { from: string; to: string }): ParsedInboundEmail {
   const message = splitHeaders(raw);
   const header = (name: string) => {
     const value = message.headers.get(name);
-    return value ? decodeEncodedWords(value).trim() : null;
+    // Raw 8-bit header bytes are UTF-8 (RFC 6532); encoded words carry their own charset.
+    return value ? decodeEncodedWords(decodeBytes(binaryToBytes(value), "utf-8")).trim() : null;
   };
   const found = partText(message);
   const body = (found.plain ?? (found.html != null ? htmlToText(found.html) : "")).replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();

@@ -3,7 +3,7 @@ import type { CtoMemoryHealth, CtoTidySummary, CtoTidyTrigger } from "../../../s
 import type { CtoLearnedChange } from "../../../shared/types/chat";
 import { writeTextAtomic } from "../shared/utils";
 import { diffLineItems, type CtoLearnedPayload, type CtoLearningService } from "./ctoLearningService";
-import type { CtoArchiveRecord, CtoMemoryArchive } from "./ctoMemoryArchive";
+import { ctoNoteKey, type CtoArchiveRecord, type CtoMemoryArchive } from "./ctoMemoryArchive";
 import {
   acceptTidyMerge,
   buildTidyMergePrompt,
@@ -33,7 +33,7 @@ type TidyState = { personTurns: number; lastTidyAt: string | null };
 const TIDY_DONE_WORK_AGE_MS = 3 * 24 * 60 * 60 * 1000;
 
 /** A write that needed the archive to keep a note, when the archive write failed. */
-const NOT_ARCHIVED_NOTE = "Couldn't save to the archive, so the notes did not change. Try again.";
+export const NOT_ARCHIVED_ERROR = "Couldn't save to the archive, so the notes did not change. Try again.";
 
 /**
  * The scout memory's tidy (`ctoMemoryTidy.ts` plans it): the activity gate's
@@ -141,20 +141,14 @@ export function createCtoMemoryTidier(deps: {
   /**
    * The optional merge pass over the deterministic result. Used only when it
    * passes `acceptTidyMerge` (smaller, invents nothing, keeps what the person
-   * undid) and memory did not change while the model ran; else a note says why.
+   * undid); else a note says why. `runTidy` checks memory did not change meanwhile.
    */
   const runMerge = async (
     merge: CtoTidyMergeRunner,
     planned: TidyAreaText,
-    before: TidyAreaText,
   ): Promise<{ next: TidyAreaText; mergedLines: number; model?: string; note?: string }> => {
     try {
       const { answer, model } = await merge(buildTidyMergePrompt(planned));
-      // The model can take a minute: a note or rule written meanwhile must not be overwritten.
-      const now = hotText();
-      if (TIDY_AREAS.some((area) => now[area] !== before[area])) {
-        return { next: planned, mergedLines: 0, note: "The merge pass was left out: memory changed while it ran. Try again." };
-      }
       const parsed = parseTidyMergeAnswer(answer);
       const verdict = parsed
         ? acceptTidyMerge(planned, parsed, { isProtected: removalUndone, isRefusedWrite: writeUndone })
@@ -182,8 +176,15 @@ export function createCtoMemoryTidier(deps: {
     const before = hotText();
     const plan = planNow(before, now);
     const merged = input.merge
-      ? await runMerge(input.merge, plan.next, before)
+      ? await runMerge(input.merge, plan.next)
       : { next: plan.next, mergedLines: 0 } as { next: TidyAreaText; mergedLines: number; model?: string; note?: string };
+    if (input.merge && TIDY_AREAS.some((area) => hotText()[area] !== before[area])) {
+      // The model can take a minute: a note or rule written meanwhile must not
+      // be overwritten by a plan made before it. Plan again on what is there now.
+      const again = await runTidy({ ...input, merge: null });
+      const left = "The merge pass was left out: memory changed while it ran.";
+      return { ...again, note: again.note ? `${left} ${again.note}` : left } as CtoTidyOutcome;
+    }
     const { next, model, note: mergeNote } = merged;
     // From here on nothing awaits, so the files read above are the files written over.
     const violation = subtractiveViolation(before, next);
@@ -207,7 +208,7 @@ export function createCtoMemoryTidier(deps: {
       const records = [...leavingNotes].map((text): CtoArchiveRecord => ({ kind: "note", scope: "project", text, reason: reasons.get(text) ?? "tidied" }));
       if (!archive?.available() || archive.addMany(records) == null) {
         resetTurns();
-        return { tidied: false, note: NOT_ARCHIVED_NOTE };
+        return { tidied: false, note: NOT_ARCHIVED_ERROR };
       }
     }
 
@@ -220,9 +221,7 @@ export function createCtoMemoryTidier(deps: {
       changes.push(...diffLineItems(area, before[area], next[area]).filter((change) => change.op !== "added"));
       beforeFiles[area] = before[area];
       afterFiles[area] = next[area];
-      learning.writeLineArea(area, next[area]);
     }
-    if (work) deps.openWork.replaceOpenWorkText(work.after);
 
     const summary: CtoTidySummary = {
       trigger: input.trigger,
@@ -235,14 +234,44 @@ export function createCtoMemoryTidier(deps: {
       clearedWork: work?.cleared ?? 0,
       ...(model ? { model } : {}),
     };
-    const payload = learning.recordTidy({
-      sessionId: input.sessionId ?? null,
-      before: beforeFiles,
-      after: afterFiles,
-      changes,
-      summary,
-      openWork: work ? { before: work.before, after: work.after } : null,
-    });
+    // Several files change: if one write (or the Undo record) fails, put back
+    // the ones already written, so no tidy lands without its Undo.
+    const written: TidyLineArea[] = [];
+    let payload: CtoLearnedPayload | null;
+    try {
+      for (const area of Object.keys(afterFiles) as TidyLineArea[]) {
+        learning.writeLineArea(area, next[area]);
+        written.push(area);
+      }
+      if (work) deps.openWork.replaceOpenWorkText(work.after);
+      payload = learning.recordTidy({
+        sessionId: input.sessionId ?? null,
+        before: beforeFiles,
+        after: afterFiles,
+        changes,
+        summary,
+        openWork: work ? { before: work.before, after: work.after } : null,
+      });
+    } catch (error) {
+      deps.warn("cto_memory.tidy_write_failed", error);
+      for (const area of written) {
+        try {
+          learning.writeLineArea(area, before[area]);
+        } catch (restoreError) {
+          deps.warn("cto_memory.tidy_restore_failed", restoreError);
+        }
+      }
+      if (work) {
+        try {
+          deps.openWork.replaceOpenWorkText(work.before);
+        } catch (restoreError) {
+          deps.warn("cto_memory.tidy_restore_failed", restoreError);
+        }
+      }
+      // The notes are back in the file: the archive must not list them as gone.
+      if (leavingNotes.size) archive?.markPinnedMatching(new Set(parseNoteLines(before.project_notes).map(ctoNoteKey)));
+      return { tidied: false, note: "Couldn't save the tidy, so memory is as it was. Try again." };
+    }
     resetTurns(new Date(now).toISOString());
     deps.onChanged?.();
     deps.info?.("cto_memory.tidied", {

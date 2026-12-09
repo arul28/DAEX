@@ -122,7 +122,7 @@ func ctoDescribeNext(_ iso: String?, now: Date) -> String? {
   return at.formatted(.dateTime.month(.abbreviated).day())
 }
 
-private func ctoDescribeAgo(_ iso: String?, now: Date) -> String? {
+func ctoDescribeAgo(_ iso: String?, now: Date) -> String? {
   guard let iso, let at = workParsedDate(iso) else { return nil }
   let minutes = Int((now.timeIntervalSince(at) / 60).rounded())
   if minutes < 1 { return "just now" }

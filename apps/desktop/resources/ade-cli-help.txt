@@ -1268,9 +1268,10 @@ Automations
     $ daex automations webhook create --service github --model <id> [--filter body.action=opened]
                  [--prompt "…"] [--in-this-chat | --chat <id>]
                  (--model is the chat each event starts; not needed with --in-this-chat / --chat)
-                 [--name "…"] [--no-signature] [--any-request] [--confirm <key>]
+                 [--name "…"] [--no-signature] [--any-request] [--cooldown <minutes>] [--confirm <key>]
                                                      One step: a private URL + the rule, then paste steps
-    $ daex automations webhook list [--text]         Every webhook automation, its URL and last delivery
+                                                     (--cooldown: after a run, skip the rest of a burst; 0 tokens each)
+    $ daex automations webhook list [--text]         Every webhook automation, its URL, runs vs skipped (0 tokens), last delivery
     $ daex automations webhook deliveries <wh-id> [--text]
                                                      What arrived and why it ran or was skipped
     $ daex automations webhook delivery <whd-id> [--text]

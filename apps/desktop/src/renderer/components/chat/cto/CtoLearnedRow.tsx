@@ -25,7 +25,6 @@ function singleLineSummary(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
-/** "3.8 KB" past a kilobyte, else bytes. */
 function changeTitle(change: CtoLearnedChange): string {
   const parts = [change.text];
   if (change.detail) parts.push(change.detail);

@@ -209,6 +209,8 @@ export function CtoEventTriggerRows({ sessionId, pin, variant }: CtoEventTrigger
   const bridgeRef = useRef(bridge);
   bridgeRef.current = bridge;
   const generationRef = useRef(0);
+  const hookIdsRef = useRef<ReadonlySet<string>>(new Set());
+  hookIdsRef.current = new Set(entries.map((entry) => entry.hookId));
 
   const load = useCallback(async () => {
     const target = bridgeRef.current;
@@ -238,17 +240,24 @@ export function CtoEventTriggerRows({ sessionId, pin, variant }: CtoEventTrigger
     const target = bridgeRef.current;
     if (!sessionId || !target) return undefined;
     let timer: number | null = null;
-    const unsubscribe = target.onEvent((envelope) => {
-      if (envelope.sessionId !== sessionId || envelope.event.type !== "done") return;
+    const reloadSoon = () => {
       if (timer != null) window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         timer = null;
         void load();
       }, RELOAD_DEBOUNCE_MS);
+    };
+    const unsubscribe = target.onEvent((envelope) => {
+      if (envelope.sessionId === sessionId && envelope.event.type === "done") reloadSoon();
+    });
+    // A skipped delivery starts no turn, so its count arrives this way.
+    const unsubscribeDeliveries = target.onEventTriggerDelivery?.((hookId) => {
+      if (hookIdsRef.current.has(hookId)) reloadSoon();
     });
     return () => {
       if (timer != null) window.clearTimeout(timer);
       unsubscribe();
+      unsubscribeDeliveries?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, bridge?.key, load]);

@@ -6543,10 +6543,12 @@ extension AgentChatEvent {
         turnId: try container.decodeIfPresent(String.self, forKey: .turnId)
       )
     case "cto_learned":
-      // Changes this build can't read are dropped; a row with none draws nothing.
+      // Changes this build can't read are dropped; a row with none draws nothing,
+      // except a tidy, which may only have cleared finished open work.
       let changes = ((try? container.decodeIfPresent([CtoLearnedChangeLossy].self, forKey: .changes)) ?? nil)?
         .compactMap(\.value) ?? []
-      guard let learnId = (try? decodeNonEmptyString(forKey: .learnId)) ?? nil, !changes.isEmpty else {
+      let tidy = (try? container.decodeIfPresent(CtoTidySummary.self, forKey: .tidy)) ?? nil
+      guard let learnId = (try? decodeNonEmptyString(forKey: .learnId)) ?? nil, !changes.isEmpty || tidy != nil else {
         self = .unknown(type: type)
         return
       }
@@ -6554,7 +6556,7 @@ extension AgentChatEvent {
         learnId: learnId,
         changes: changes,
         turnId: (try? container.decodeIfPresent(String.self, forKey: .turnId)) ?? nil,
-        tidy: (try? container.decodeIfPresent(CtoTidySummary.self, forKey: .tidy)) ?? nil
+        tidy: tidy
       )
     case "assistant_message_reaction":
       // A missing key or an unrecognised non-removal emoji is dropped: nothing draws.

@@ -859,7 +859,10 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
       if (Number.isFinite(sinceMs) && sinceMs < config.cooldownMinutes * 60_000) {
         const [count, unit] = sinceMs < 60_000 ? [Math.max(1, Math.round(sinceMs / 1000)), "second"] : [Math.round(sinceMs / 60_000), "minute"];
         const since = `${count} ${unit}${count === 1 ? "" : "s"}`;
-        record("cooldown", `Arrived ${since} after the last run, inside its ${config.cooldownMinutes}-minute cooldown. No agent started (0 tokens).`, { signature: signatureState });
+        // A held delivery can be older than the run (a relay backlog draining):
+        // within the window either way, it is part of the same burst.
+        const side = Date.parse(receivedAt) < Date.parse(lastRanAt!) ? "before" : "after";
+        record("cooldown", `Arrived ${since} ${side} the last run, inside its ${config.cooldownMinutes}-minute cooldown. No agent started (0 tokens).`, { signature: signatureState });
         return { status: 202, outcome: "cooldown", deliveryId };
       }
     }

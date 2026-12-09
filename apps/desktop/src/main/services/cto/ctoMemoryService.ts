@@ -4,14 +4,10 @@ import {
   CTO_PROJECT_NOTES_MAX_BYTES,
   CTO_RULES_MAX_BYTES,
   CTO_USER_NOTES_MAX_BYTES,
-  type CtoMemoryHealth,
   type CtoMemorySnapshot,
-  type CtoTidySummary,
-  type CtoTidyTrigger,
   type CtoNotesFile,
   type CtoNotesScope,
 } from "../../../shared/types/cto";
-import type { CtoLearnedChange } from "../../../shared/types/chat";
 import { createCtoOpenWork } from "./ctoOpenWork";
 
 export type { CtoLinkedWorkResolver, CtoOpenWorkResult } from "./ctoOpenWork";
@@ -19,8 +15,8 @@ import { AdeExpectedError } from "../../../shared/expectedError";
 import { clipText, nowIso, redactSecrets, writeTextAtomic } from "../shared/utils";
 import { resolveAdeHomeForOwnership } from "../chat/chatRuntimeOwnership";
 import type { CtoStoryRecord } from "./ctoStory";
-import { createCtoLearningService, diffLineItems, type CtoLearnedPayload } from "./ctoLearningService";
-import { createCtoMemoryTidier } from "./ctoMemoryTidier";
+import { createCtoLearningService } from "./ctoLearningService";
+import { createCtoMemoryTidier, NOT_ARCHIVED_ERROR } from "./ctoMemoryTidier";
 import {
   assertBaseHash,
   CTO_MEMORY_TAG_KEYS,
@@ -215,8 +211,6 @@ export type CtoForgetResult =
   | { ok: true; forgotten: string; scope: CtoNotesScope }
   | { ok: false; error: string; candidates?: string[] };
 
-/** A write that needed the archive to keep a note, when the archive write failed. */
-const NOT_ARCHIVED_ERROR = "Couldn't save to the archive, so the notes did not change. Try again.";
 
 export type { CtoTidyMergeRunner, CtoTidyOutcome } from "./ctoMemoryTidier";
 
