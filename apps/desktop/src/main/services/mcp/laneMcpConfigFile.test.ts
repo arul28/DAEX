@@ -153,7 +153,7 @@ describe("syncLaneMcpFile", () => {
           spoofArgs: {
             type: "stdio",
             command: "/opt/daex/bin/daex",
-            args: ["--token", "sk-live-secret-1234567890", "mcp", "stdio-bridge", "registry", "higgsfield"],
+            args: ["--token", "fake-placeholder", "mcp", "stdio-bridge", "registry", "higgsfield"],
           },
           spoofCmd: {
             type: "stdio",
