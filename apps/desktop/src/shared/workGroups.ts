@@ -219,22 +219,40 @@ export function serializeSessionWorkGroup(group: SessionWorkGroup | null | undef
   return JSON.stringify(normalized);
 }
 
+function fnv1aHashHex(input: string): string {
+  // Two independent 32-bit FNV-1a passes -> 12-char hex (48 bits) deterministic
+  // hash of the full normalized name, avoiding collisions on non-Latin text,
+  // punctuation differences, or long names sharing a prefix.
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= code ^ ((i + 1) & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return (h1 >>> 0).toString(16).padStart(8, "0") + ((h2 >>> 0) & 0xffff).toString(16).padStart(4, "0");
+}
+
 /**
- * Deterministic slug id for a Workstream Group name (`grp_<slug>`), so two
- * machines or agents naming the same workstream converge on the same id.
- * An explicit `randomSuffix` is still appended when callers need a distinct id.
+ * Deterministic id for a Workstream Group name (`grp_<slug>_<hash12>`), so two
+ * machines or agents naming the same workstream converge on the exact same id
+ * without colliding on non-Latin names, punctuation, or long shared prefixes.
+ * An explicit `randomSuffix` overrides the hash when callers need a distinct id.
  */
 export function createSessionWorkGroupId(name: string, randomSuffix?: string): string {
-  const slug = name
-    .toLowerCase()
+  const normalized = normalizeWorkGroupName(name)?.toLowerCase() ?? name.trim().toLowerCase();
+  const slug = normalized
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 48) || "group";
+    .slice(0, 36) || "group";
   if (randomSuffix) {
     const suffix = randomSuffix.replace(/[^a-z0-9]/gi, "").slice(0, 8);
     if (suffix) return `grp_${slug}_${suffix}`.slice(0, 64);
   }
-  return `grp_${slug}`.slice(0, 64);
+  const hash = fnv1aHashHex(normalized);
+  return `grp_${slug}_${hash}`.slice(0, 64);
 }
 
 export type WorkGroupMemberFocusInput = {

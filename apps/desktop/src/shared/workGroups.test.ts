@@ -47,7 +47,15 @@ function makeSession(overrides: Partial<CrossLaneSpawnSession> & { id: string })
 
 describe("workGroups cross-machine identity and Focus folding", () => {
   it("unifies cross-machine group ids and resolves cross-lane / remote:<device>:<chat> coordinators without altering same-lane visual nesting", () => {
-    expect(createSessionWorkGroupId("DAEX Cloud Machine Cards")).toBe("grp_daex-cloud-machine-cards");
+    const detId = createSessionWorkGroupId("DAEX Cloud Machine Cards");
+    expect(detId).toMatch(/^grp_daex-cloud-machine-cards_[0-9a-f]{12}$/);
+    expect(createSessionWorkGroupId("  daex   cloud machine cards ")).toBe(detId);
+    // Non-Latin names, punctuation variants, and long shared prefixes stay distinct.
+    expect(createSessionWorkGroupId("東京")).not.toBe(createSessionWorkGroupId("大阪"));
+    expect(createSessionWorkGroupId("v1.0")).not.toBe(createSessionWorkGroupId("v1/0"));
+    expect(
+      createSessionWorkGroupId("a".repeat(50) + "-alpha"),
+    ).not.toBe(createSessionWorkGroupId("a".repeat(50) + "-beta"));
     const winGroup = { id: "grp_daex-cloud-machine-cards_x2n537qu", name: "DAEX Cloud Machine Cards", icon: "cloud", color: "violet" };
     const macGroup = { id: "grp_daex_cloud_machine_cards", name: "DAEX Cloud Machine Cards", icon: "cloud", color: "violet" };
     expect(sameWorkGroup(winGroup, macGroup)).toBe(true);
