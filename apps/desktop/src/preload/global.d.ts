@@ -831,6 +831,8 @@ import type {
   LinkPrToLaneArgs,
   ListGitHubPrStacksArgs,
   PrActionRun,
+  BranchRunsResult,
+  GetBranchRunsArgs,
   PrActivityEvent,
   PrWorkflowGraph,
   GetPrWorkflowGraphArgs,
@@ -6029,6 +6031,11 @@ declare global {
           coords: PrGithubCoords,
           pin: OpenProjectBinding,
         ) => Promise<PrActionRun[]>;
+        /** The latest workflow runs on one branch of the project's repository; never throws. */
+        getBranchRuns: (
+          args: GetBranchRunsArgs | undefined,
+          pin: OpenProjectBinding | null,
+        ) => Promise<BranchRunsResult>;
         getActivityByGithub: (
           coords: PrGithubCoords,
           pin: OpenProjectBinding,

@@ -453,6 +453,7 @@ import type {
   PrCommit,
   PrComment,
   PrGithubCoords,
+  GetBranchRunsArgs,
   GetPrWorkflowGraphArgs,
   GetPrCheckLogArgs,
   PrReviewThread,
@@ -14993,6 +14994,9 @@ export function registerIpc({
   });
   handle(IPC.prsGetActionRunsByGithub, (_e, coords: PrGithubCoords) => {
     return ensurePrReadContext().prService.getActionRunsByGithub(coords);
+  });
+  handle(IPC.prsGetBranchRuns, (_e, args: GetBranchRunsArgs | undefined) => {
+    return ensurePrReadContext().prService.getBranchRuns(args);
   });
   handle(IPC.prsGetActivityByGithub, (_e, coords: PrGithubCoords) => {
     return ensurePrReadContext().prService.getActivityByGithub(coords);

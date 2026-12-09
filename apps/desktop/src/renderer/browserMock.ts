@@ -1382,7 +1382,7 @@ const USE_ADE_DB_SNAPSHOT = Boolean(ADE_DB_SNAPSHOT?.project);
  * `demo: true`. The preview then starts like a real, settled install: no
  * welcome video, no archive reminder, no attached App Control app.
  */
-const BROWSER_MOCK_DEMO = ADE_DB_SNAPSHOT?.demo === true;
+const BROWSER_MOCK_DEMO = ADE_DB_SNAPSHOT?.demo === true || import.meta.env.MODE === "demo";
 /**
  * The website's film capture (`?demoFilm=1`): the story starts on the New Chat
  * page, so the finished chat with the same prompt is left out, and prepared
@@ -1520,7 +1520,27 @@ const MOCK_PROJECT =
         createdAt:
           ADE_DB_SNAPSHOT.project.createdAt ?? BUILTIN_MOCK_PROJECT.createdAt,
       }
-    : BUILTIN_MOCK_PROJECT;
+    : {
+        ...BUILTIN_MOCK_PROJECT,
+        name: "DAEX Desktop",
+        displayName: "DAEX Desktop",
+      };
+
+const MOCK_STOREFRONT_PROJECT = {
+  id: "browser-mock-storefront",
+  name: "storefront",
+  displayName: "storefront",
+  rootPath: "/Users/ada/Projects/storefront",
+  gitRemoteUrl: "https://github.com/acme-labs/storefront",
+  gitDefaultBranch: "main",
+  createdAt: BUILTIN_MOCK_PROJECT.createdAt,
+};
+
+let activeMockProject = MOCK_PROJECT;
+function resolveMockProjectByPath(rootPath?: string | null) {
+  if (rootPath && rootPath.toLowerCase().includes("storefront")) return MOCK_STOREFRONT_PROJECT;
+  return MOCK_PROJECT;
+}
 
 // ── Timestamps ────────────────────────────────────────────────
 const now = new Date().toISOString();
@@ -8238,22 +8258,22 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         publishedAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString(),
         updateAvailable: false,
       }),
-      getProject: resolved(browserMockFreshComputer() ? null : MOCK_PROJECT),
-      getWindowSession: resolved(browserMockFreshComputer() ? {
+      getProject: async () => (browserMockFreshComputer() ? null : activeMockProject),
+      getWindowSession: async () => (browserMockFreshComputer() ? {
         windowId: 1,
         project: null,
         binding: null,
         openProjectTabs: [],
       } : {
         windowId: 1,
-        project: MOCK_PROJECT,
+        project: activeMockProject,
         binding: {
           kind: "local",
-          key: `local:${MOCK_PROJECT.rootPath}`,
-          rootPath: MOCK_PROJECT.rootPath,
-          displayName: MOCK_PROJECT.name,
+          key: `local:${activeMockProject.rootPath}`,
+          rootPath: activeMockProject.rootPath,
+          displayName: activeMockProject.name,
         },
-        openProjectTabs: [MOCK_PROJECT],
+        openProjectTabs: [MOCK_PROJECT, MOCK_STOREFRONT_PROJECT],
         ...(browserMockFlag("mockManyTabs")
           ? {
               openProjectTabRoots: [
@@ -8693,8 +8713,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           ? { rootPath: MOCK_PROJECT.rootPath, displayName: MOCK_PROJECT.displayName }
           : null,
       closeCurrent: resolved(undefined),
-      resolveIcon: resolvedArg({
-        dataUrl: null,
+      // The demo build shows the app's own logo for its project.
+      resolveIcon: async (rootPath?: string) => ({
+        dataUrl: import.meta.env.MODE === "demo" && rootPath === MOCK_PROJECT.rootPath ? "/logo.png" : null,
         sourcePath: null,
         mimeType: null,
       }),
@@ -8718,7 +8739,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         }
         return { saved: projectRecordScope(args.gitOriginUrl ?? null) ? "account" as const : "this-computer" as const, name };
       },
-      switchToPath: resolvedArg(MOCK_PROJECT),
+      switchToPath: async (rootPath?: string | { rootPath?: string }) => {
+        const target = typeof rootPath === "string" ? rootPath : rootPath?.rootPath;
+        activeMockProject = resolveMockProjectByPath(target);
+        return activeMockProject;
+      },
       forgetRecent: resolvedArg([]),
       retryOpen: resolvedArg(true),
       reorderRecent: resolvedArg([]),
@@ -9487,10 +9512,39 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       attachProof: resolvedArg(false),
     },
     computerUse: {
-      listArtifacts: resolvedArg([]),
+      // The demo build lists a few pictures it serves itself, so the project page's proof card has some.
+      listArtifacts: async () => (import.meta.env.MODE === "demo"
+        ? [
+            ["Dashboard, prompt on top", 1],
+            ["Edit mode", 2],
+            ["Page settings", 3],
+            ["Widget gallery", 4],
+            ["Narrow window", 5],
+            ["Settings, New chat page", 6],
+          ].map(([title, n], index) => ({
+            id: `demo-proof-${n}`,
+            kind: "screenshot",
+            backendStyle: "external_cli",
+            backendName: "daex",
+            sourceToolName: null,
+            originalType: null,
+            title,
+            description: null,
+            uri: `/mock-proof/${n}.png`,
+            storageKind: "file",
+            mimeType: "image/png",
+            metadata: {},
+            laneId: null,
+            createdAt: new Date(Date.now() - (index + 1) * 47 * 60_000).toISOString(),
+            links: [],
+            reviewState: "pending",
+            workflowState: "evidence_only",
+            reviewNote: null,
+          }))
+        : []),
       getOwnerSnapshot: resolvedArg({} as any),
       updateArtifactReview: resolvedArg({} as any),
-      readArtifactPreview: resolvedArg(null),
+      readArtifactPreview: async (args?: { uri?: string }) => (import.meta.env.MODE === "demo" && args?.uri?.startsWith("/mock-proof/") ? args.uri : null),
       mediaBaseUrl: resolved(null),
       // The drawer calls these directly; without them the standalone web
       // renderer throws a TypeError on the delete and recover controls.
@@ -13090,6 +13144,33 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       getFilesByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.files ?? [],
       getCommitsByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.commits ?? [],
       getActionRunsByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.actionRuns ?? [],
+      // The latest runs on main, for the project page's CI card: a made-up but steady history.
+      getBranchRuns: async (args?: { branch?: string | null; limit?: number }) => {
+        const branch = args?.branch?.trim() || "main";
+        const limit = Math.max(1, Math.min(100, args?.limit ?? 20));
+        const titles = ["Merge #188: automatic lane naming", "Fix flaky e2e on Windows", "Bump provider pins", "Polish Work header", "Merge #184: scout handoff images", "Speed up session list", "Release 1.2.141", "Merge #179: cloud chat cache"];
+        const pattern = "rssfsssssssfssssssss".split("");
+        const runs = Array.from({ length: limit }, (_, i) => {
+          const kind = pattern[i % pattern.length];
+          const at = Date.now() - (i * 3 + 1) * 46 * 60_000;
+          const name = i % 4 === 3 ? "Release checks" : "CI";
+          return {
+            id: 9000 - i,
+            name,
+            workflowPath: name === "CI" ? ".github/workflows/ci.yml" : ".github/workflows/release-checks.yml",
+            status: kind === "r" ? "in_progress" : "completed",
+            conclusion: kind === "r" ? null : kind === "f" ? "failure" : "success",
+            headSha: (0xabc1230 + i).toString(16),
+            commitTitle: titles[i % titles.length],
+            event: "push",
+            runNumber: 4200 - i,
+            htmlUrl: `https://github.com/acme-labs/daex-desktop/actions/runs/${9000 - i}`,
+            createdAt: new Date(at - 11 * 60_000).toISOString(),
+            updatedAt: new Date(at).toISOString(),
+          };
+        });
+        return { branch, runs, unavailableReason: null };
+      },
       getActivityByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.activity ?? [],
       getStatusByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.status ?? null,
       getChecksByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.checks ?? [],

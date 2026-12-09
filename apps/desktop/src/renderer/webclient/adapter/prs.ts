@@ -459,6 +459,7 @@ export function createPrsNamespace(infra: AdapterInfra): AdeNamespace<"prs"> {
     getFilesByGithub: batchedGithubRead("files", "prs.getFilesByGithub", (s) => s.snapshot.files, []),
     getCommitsByGithub: batchedGithubRead("commits", "prs.getCommitsByGithub", (s) => s.snapshot.commits, []),
     getActionRunsByGithub: batchedGithubRead("action_runs", "prs.getActionRunsByGithub", (s) => s.actionRuns, []),
+    getBranchRuns: (args: unknown) => read("prs.getBranchRuns", args ?? {}, { branch: "main", runs: [], unavailableReason: "Runs are unavailable here." }),
     getActivityByGithub: batchedGithubRead("activity", "prs.getActivityByGithub", (s) => s.activity, []),
     getStatusByGithub: batchedGithubRead(
       "status",

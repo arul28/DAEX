@@ -316,7 +316,7 @@ import { isAdeUsageCostBreakdownBy, isAdeUsageRangePreset, isAdeUsageScope, norm
 import { isAdeTurnUsageGroupBy } from "../../../../desktop/src/shared/types/turnUsage";
 import type { UsageResetCreditKind } from "../../../../desktop/src/shared/types";
 import { SHELL_BLOCK_RUN_ENV } from "../../../../desktop/src/shared/types/sync";
-import { requirePrGithubCoords } from "../../../../desktop/src/shared/types/prs";
+import { requirePrGithubCoords, type GetBranchRunsArgs } from "../../../../desktop/src/shared/types/prs";
 import { isLinearIssueOrdering, isLinearIssueViewType } from "../../../../desktop/src/shared/types";
 import {
   defaultLinearDisplayPreferences,
@@ -9102,6 +9102,10 @@ function registerPrAndDeeplinkRemoteCommands({ args, register }: RemoteCommandRe
   register("prs.getFilesByGithub", { viewerAllowed: true, observesAbort: true }, async (payload) => args.prService.getFilesByGithub(requirePrGithubCoords(payload, "prs.getFilesByGithub")));
   register("prs.getCommitsByGithub", { viewerAllowed: true, observesAbort: true }, async (payload) => args.prService.getCommitsByGithub(requirePrGithubCoords(payload, "prs.getCommitsByGithub")));
   register("prs.getActionRunsByGithub", { viewerAllowed: true, observesAbort: true }, async (payload) => args.prService.getActionRunsByGithub(requirePrGithubCoords(payload, "prs.getActionRunsByGithub")));
+  // The project page's CI card: the latest runs on a branch (main). Read-only.
+  register("prs.getBranchRuns", { viewerAllowed: true, observesAbort: true }, async (payload) => args.prService.getBranchRuns(
+    payload && typeof payload === "object" ? payload as GetBranchRunsArgs : undefined,
+  ));
   register("prs.getActivityByGithub", { viewerAllowed: true, observesAbort: true }, async (payload) => args.prService.getActivityByGithub(requirePrGithubCoords(payload, "prs.getActivityByGithub")));
   register("prs.getStatusByGithub", { viewerAllowed: true, observesAbort: true }, async (payload) => args.prService.getStatusByGithub(requirePrGithubCoords(payload, "prs.getStatusByGithub")));
   register("prs.getChecksByGithub", { viewerAllowed: true, observesAbort: true }, async (payload) => args.prService.getChecksByGithub(requirePrGithubCoords(payload, "prs.getChecksByGithub")));

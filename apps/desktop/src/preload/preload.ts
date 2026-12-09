@@ -771,6 +771,8 @@ import type {
   PrFile,
   PrCommit,
   PrActionRun,
+  BranchRunsResult,
+  GetBranchRunsArgs,
   PrActivityEvent,
   PrWorkflowGraph,
   GetPrWorkflowGraphArgs,
@@ -16354,6 +16356,10 @@ const adeBridge = {
     getActionRunsByGithub: async (coords: PrGithubCoords, pin?: OpenProjectBinding | null): Promise<PrActionRun[]> =>
       callPrReadRuntimeActionOr(pin, "getActionRunsByGithub", { arg: coords }, () =>
         ipcRenderer.invoke(IPC.prsGetActionRunsByGithub, coords),
+      ),
+    getBranchRuns: async (args: GetBranchRunsArgs | undefined, pin?: OpenProjectBinding | null): Promise<BranchRunsResult> =>
+      callPrReadRuntimeActionOr(pin, "getBranchRuns", { arg: args ?? {} }, () =>
+        ipcRenderer.invoke(IPC.prsGetBranchRuns, args ?? {}),
       ),
     getActivityByGithub: async (coords: PrGithubCoords, pin?: OpenProjectBinding | null): Promise<PrActivityEvent[]> =>
       callPrReadRuntimeActionOr(pin, "getActivityByGithub", { arg: coords }, () =>

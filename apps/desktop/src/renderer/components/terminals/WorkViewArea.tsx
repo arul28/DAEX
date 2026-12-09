@@ -10,6 +10,7 @@ import { previewRowsFromTranscript, transcriptUsesAlternateScreen } from "./term
 import {
   ArrowClockwise,
   ArrowUp,
+  SlidersHorizontal,
   SpinnerGap,
 } from "@phosphor-icons/react";
 import type {
@@ -32,6 +33,10 @@ import { WorkGridView, SingleSessionGridDropZone } from "./WorkGridView";
 import { fgTint } from "../lanes/laneDesignTokens";
 
 const EMPTY_GRID_SETS: WorkGridSet[] = [];
+/** The new-chat page's own right-click entry, above the background's. */
+const NEW_CHAT_PAGE_MENU: ContextMenuEntry[] = [
+  { kind: "item", key: "edit-page", label: "Edit page", icon: SlidersHorizontal, onSelect: () => useProjectDashboardStore.getState().setEditing(true) },
+];
 // xterm loads with the first terminal, not with the Work page (LazyTerminalView).
 import { scheduleTerminalViewPreload, TerminalView } from "./LazyTerminalView";
 import { ToolLogo } from "./ToolLogos";
@@ -51,6 +56,9 @@ import { ChatComposerShell } from "../chat/ChatComposerShell";
 import { CliLaunchChips } from "./CliLaunchChips";
 import { WorkStartSurface } from "./WorkStartSurface";
 import { StartModeSwitch } from "../work/StartModeSwitch";
+import { ProjectDashboardSurface } from "../projectDashboard/ProjectDashboardSurface";
+import type { ContextMenuEntry } from "../ui/ContextMenu";
+import { useProjectDashboardStore } from "../projectDashboard/projectDashboardLayout";
 import { switchStartModePage, useStartModeArrival } from "../work/startModeCarry";
 import { useRemoteConnectionMark } from "../../state/projectMachines";
 import { hasPendingComposerDock, onSendHandoffSettle, startedWithSendHandoff } from "../chat/launch/chatLaunchDock";
@@ -1316,7 +1324,7 @@ export function WorkViewArea({
   initialModelId = null,
   onInitialLinearIssueContextConsumed,
   suppressDraftLaunchNavigation = false,
-  onGoToLane: _onGoToLane,
+  onGoToLane,
   onInfoClick,
   onStopRunningSession,
   gridSets = EMPTY_GRID_SETS,
@@ -1394,7 +1402,7 @@ export function WorkViewArea({
   const { menu: laneContextMenuPortal } = useWorkLaneContextMenu();
   const theme = useAppStore((s) => s.theme);
   // Right-click on the new chat page's empty background.
-  const draftBackgroundMenu = useBackgroundContextMenu();
+  const draftBackgroundMenu = useBackgroundContextMenu(NEW_CHAT_PAGE_MENU);
   const sessionsById = useMemo(() => {
     const map = new Map<string, TerminalSessionSummary>();
     for (const session of sessions) map.set(session.id, session);
@@ -1557,12 +1565,16 @@ export function WorkViewArea({
         onCompositionStartCapture={claimDraftWhileChatLoads}
       >
         {draftBackgroundMenu.menu}
-        {/* The new chat pane is part of the window gradient, so the top bar above
-            flows into it with no seam. */}
-        <WorkToolPickerBackdrop theme={theme} playing={pageActive} field="window" />
-        <div className="relative z-10 flex shrink-0 items-center justify-center pb-8 pt-6">
-          {/* Flies up off screen when a sent chat opens (`chatLaunchDock`). */}
-          <div className="min-w-0 max-w-full" data-draft-depart="rise">
+        <ProjectDashboardSurface
+          pageActive={pageActive}
+          lanes={lanes}
+          draftBoxRef={draftBoxRef}
+          backdrop={
+            /* The new chat pane is part of the window gradient, so the top bar above
+               flows into it with no seam. */
+            <WorkToolPickerBackdrop theme={theme} playing={pageActive} field="window" />
+          }
+          startSwitch={
             <StartModeSwitch
               mode={draftKind}
               visible={pageActive}
@@ -1573,30 +1585,33 @@ export function WorkViewArea({
                 else switchStartModePage(projectKey, "scout", draftRootRef.current, draftBoxRef.current, () => navigate(route));
               }}
             />
-          </div>
-        </div>
-        <div className="relative z-10 min-h-0 flex-1" data-start-content="">
-          <WorkStartSurface
-            draftKind={draftKind}
-            draftLaneId={draftLaneId}
-            draftMachineId={draftMachineId}
-            draftContextTargetId={draftContextTargetId}
-            lanes={lanes}
-            onOpenChatSession={onOpenChatSession}
-            onLaunchPtySession={onLaunchPtySession}
-            onShowChatDraft={showChatDraft}
-            onImportedSession={onImportedSession}
-            onOpenExistingImportedSession={onOpenExistingImportedSession}
-            onDraftLaneChange={onDraftLaneChange}
-            onDraftMachineChange={onDraftMachineChange}
-            initialLinearIssueContext={initialLinearIssueContext}
-            initialLinearIssueContextSource={initialLinearIssueContextSource}
-            initialModelId={initialModelId}
-            onInitialLinearIssueContextConsumed={onInitialLinearIssueContextConsumed}
-            suppressDraftLaunchNavigation={suppressDraftLaunchNavigation}
-            composerHandleRef={draftBoxRef}
-          />
-        </div>
+          }
+          onSelectSessionId={onSelectItem}
+          onSelectLaneId={onGoToLane}
+          renderStartSurface={({ aboveComposer }) => (
+            <WorkStartSurface
+              draftKind={draftKind}
+              draftLaneId={draftLaneId}
+              draftMachineId={draftMachineId}
+              draftContextTargetId={draftContextTargetId}
+              lanes={lanes}
+              onOpenChatSession={onOpenChatSession}
+              onLaunchPtySession={onLaunchPtySession}
+              onShowChatDraft={showChatDraft}
+              onImportedSession={onImportedSession}
+              onOpenExistingImportedSession={onOpenExistingImportedSession}
+              onDraftLaneChange={onDraftLaneChange}
+              onDraftMachineChange={onDraftMachineChange}
+              initialLinearIssueContext={initialLinearIssueContext}
+              initialLinearIssueContextSource={initialLinearIssueContextSource}
+              initialModelId={initialModelId}
+              onInitialLinearIssueContextConsumed={onInitialLinearIssueContextConsumed}
+              suppressDraftLaunchNavigation={suppressDraftLaunchNavigation}
+              composerHandleRef={draftBoxRef}
+              aboveComposer={aboveComposer}
+            />
+          )}
+        />
       </div>
     );
 

@@ -1547,6 +1547,7 @@ export const IPC = {
   prsGetFilesByGithub: "ade.prs.getFilesByGithub",
   prsGetCommitsByGithub: "ade.prs.getCommitsByGithub",
   prsGetActionRunsByGithub: "ade.prs.getActionRunsByGithub",
+  prsGetBranchRuns: "ade.prs.getBranchRuns",
   prsGetActivityByGithub: "ade.prs.getActivityByGithub",
   prsGetStatusByGithub: "ade.prs.getStatusByGithub",
   prsGetChecksByGithub: "ade.prs.getChecksByGithub",

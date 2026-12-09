@@ -48,6 +48,8 @@ type WorkStartSurfaceProps = {
   /** The quick prompt pop-up hosts this draft: chats only, and a started chat goes to it (`QuickPromptDraftHost`). */
   popupHost?: QuickPromptDraftHost;
   composerHandleRef?: Ref<AgentChatPaneComposerHandle>;
+  /** Optional host slot rendered above the prompt box (the project page attaches a failing check to the draft here). */
+  aboveComposer?: React.ReactNode;
 };
 
 export function WorkStartSurface({
@@ -70,6 +72,7 @@ export function WorkStartSurface({
   suppressDraftLaunchNavigation = false,
   popupHost,
   composerHandleRef,
+  aboveComposer,
 }: WorkStartSurfaceProps) {
   const globallySelectedLaneId = useAppStore((s) => s.selectedLaneId);
   const projectBinding = useAppStore((s) => s.projectBinding);
@@ -214,7 +217,7 @@ export function WorkStartSurface({
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="flex h-full min-h-0 w-full flex-col">
       <div className="flex w-full min-h-0 flex-1 flex-col overflow-hidden">
         <AgentChatPane
           laneId={launchLaneId}
@@ -242,6 +245,7 @@ export function WorkStartSurface({
           onLaneChange={setLaneAndSync}
           initialDraftMachineId={draftMachineId}
           onDraftMachineChange={onDraftMachineChange}
+          aboveComposer={aboveComposer}
         />
       </div>
     </div>
