@@ -95,6 +95,13 @@ const DEFAULT_QUIT_HARD_DEADLINE_MS = 5 * 60_000;
 // "installing" for five minutes. Nothing stages in-process there, so a short
 // bound is correct — and still far more generous than the 10s that broke macOS.
 const DEFAULT_QUIT_HARD_DEADLINE_NO_STAGING_MS = 60_000;
+// The quit deadlines count awake time only. A plain timer also counts time the
+// computer sleeps (macOS timers run on a clock that keeps going in sleep), so a
+// lid closed during staging force-quit a healthy install the moment it woke and
+// killed Squirrel mid-staging. The deadline checks every few seconds and counts
+// at most one bounded step per check: the sleep between two checks adds no more.
+const QUIT_DEADLINE_CHECK_MS = 5_000;
+const QUIT_DEADLINE_MAX_STEP_MS = 3 * QUIT_DEADLINE_CHECK_MS;
 // Once staging is done the installer is already running and about to replace
 // the bundle, so a process that still has not exited is a real wedge and a
 // short bound is safe again.
@@ -578,6 +585,17 @@ function installLanded(currentVersion: string, targetVersion: string): boolean {
     && compareUpdateVersions(currentVersion, targetVersion) >= 0;
 }
 
+/** Where a failed install's quit stopped; the two times only when ADE force-quit it. */
+type FailedInstallHandoff = {
+  step: PendingInstallHandoffStep | null;
+  ageMs: number | null;
+  blockedMs: number | null;
+  awakeMs: number | null;
+};
+
+const finiteOrNull = (value: unknown): number | null =>
+  typeof value === "number" && Number.isFinite(value) ? value : null;
+
 function reconcilePersistedUpdateState(args: {
   state: GlobalState;
   currentVersion: string;
@@ -592,7 +610,7 @@ function reconcilePersistedUpdateState(args: {
   /** `requestedAt` only on the launch that found it: when that install was asked for. */
   failedInstall: { targetVersion: string; attempt: number; requestedAt?: string } | null;
   /** Where the failed install's quit stopped, and how long before this launch it began. */
-  failedInstallHandoff: { step: PendingInstallHandoffStep | null; ageMs: number | null } | null;
+  failedInstallHandoff: FailedInstallHandoff | null;
   /**
    * This launch is the one that found `failedInstall` (its pending install did
    * not land). False when the failure is only carried over from an earlier
@@ -611,7 +629,7 @@ function reconcilePersistedUpdateState(args: {
   let cacheCleanupReason: string | null = null;
   let failedInstall: { targetVersion: string; attempt: number; requestedAt?: string } | null = null;
   let failedInstallFoundNow = false;
-  let failedInstallHandoff: { step: PendingInstallHandoffStep | null; ageMs: number | null } | null = null;
+  let failedInstallHandoff: FailedInstallHandoff | null = null;
 
   if (
     nextState.recentlyInstalledUpdate
@@ -691,6 +709,8 @@ function reconcilePersistedUpdateState(args: {
         ageMs: Number.isFinite(requestedAtMs) && Number.isFinite(nowMsValue)
           ? Math.max(0, nowMsValue - requestedAtMs)
           : null,
+        blockedMs: finiteOrNull(pendingInstall.handoffBlockedMs),
+        awakeMs: finiteOrNull(pendingInstall.handoffAwakeMs),
       };
       // First failure: the archive passed its checksum before it ever went
       // "ready", so the quit lost a race rather than the bytes being bad.
@@ -902,6 +922,9 @@ export function createAutoUpdateService({
       // `native_staged` means the installer ran after the quit and failed.
       handoffStep: initialState.failedInstallHandoff?.step ?? "none",
       handoffAgeMs: initialState.failedInstallHandoff?.ageMs ?? null,
+      // Set when ADE force-quit the quit: blocked far above awake = it slept.
+      handoffBlockedMs: initialState.failedInstallHandoff?.blockedMs ?? null,
+      handoffAwakeMs: initialState.failedInstallHandoff?.awakeMs ?? null,
       platform,
     });
     productAnalyticsService?.captureInternal({
@@ -1033,6 +1056,8 @@ export function createAutoUpdateService({
   let escalationTimer: ReturnType<typeof setTimeout> | null = null;
   let stagingSlowWarnTimer: ReturnType<typeof setTimeout> | null = null;
   let quitArmedAtMs: number | null = null;
+  /** Awake time counted toward the escalation deadline now armed (see QUIT_DEADLINE_CHECK_MS). */
+  let quitAwakeMs = 0;
   let nativeStagingCompleted = false;
   let detachNativeStagingListener: (() => void) | null = null;
   let autoApplyScheduleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1103,14 +1128,21 @@ export function createAutoUpdateService({
   }
 
   /** Record how far the install's quit got in the pending record (see `PendingInstallUpdate.handoffStep`). */
-  function notePendingInstallHandoff(step: PendingInstallHandoffStep): void {
+  function notePendingInstallHandoff(
+    step: PendingInstallHandoffStep,
+    escalation?: { blockedMs: number; awakeMs: number },
+  ): void {
     try {
       const currentState = readGlobalState(globalStatePath);
       const pending = currentState.pendingInstallUpdate;
       if (!pending || pending.handoffStep === step) return;
       writeGlobalState(globalStatePath, {
         ...currentState,
-        pendingInstallUpdate: { ...pending, handoffStep: step },
+        pendingInstallUpdate: {
+          ...pending,
+          handoffStep: step,
+          ...(escalation ? { handoffBlockedMs: escalation.blockedMs, handoffAwakeMs: escalation.awakeMs } : {}),
+        },
       });
     } catch {
       // A note for the next launch's report; the install never waits on it.
@@ -1139,6 +1171,7 @@ export function createAutoUpdateService({
     detachNativeStagingListener?.();
     detachNativeStagingListener = null;
     quitArmedAtMs = null;
+    quitAwakeMs = 0;
     nativeStagingCompleted = false;
   }
 
@@ -2448,10 +2481,12 @@ export function createAutoUpdateService({
   function escalateQuit(reason: "hard_deadline" | "post_staging"): void {
     if (!installQuitArmed) return;
     const blockedMs = quitBlockedMs();
+    const awakeMs = quitAwakeMs;
     const blockedPhase = "app_quit";
     logger.error("autoUpdate.quit_escalated", {
       blockedPhase,
       blockedMs,
+      awakeMs,
       reason,
       nativeStagingCompleted,
     });
@@ -2464,7 +2499,9 @@ export function createAutoUpdateService({
         native_staging_completed: nativeStagingCompleted,
       },
     });
-    notePendingInstallHandoff(`quit_escalated_${reason}`);
+    // The next launch reports these: a blocked time far above the awake time
+    // means the computer slept through the quit.
+    notePendingInstallHandoff(`quit_escalated_${reason}`, { blockedMs, awakeMs });
     // forceQuit ends the process outright, and log writes are batched onto an
     // async stream — without this the record above dies with the process and
     // the escalation leaves no trace at all.
@@ -2479,11 +2516,24 @@ export function createAutoUpdateService({
   // force-quit, and there is only ever one armed at a time.
   function armEscalation(delayMs: number, reason: "hard_deadline" | "post_staging"): void {
     if (escalationTimer) clearTimeout(escalationTimer);
-    escalationTimer = setTimeout(() => {
+    quitAwakeMs = 0;
+    let lastCheckMs = nowMs();
+    const schedule = () => {
+      escalationTimer = setTimeout(check, Math.min(QUIT_DEADLINE_CHECK_MS, delayMs - quitAwakeMs));
+      escalationTimer.unref?.();
+    };
+    const check = () => {
+      const checkedAt = nowMs();
+      quitAwakeMs += Math.min(Math.max(0, checkedAt - lastCheckMs), QUIT_DEADLINE_MAX_STEP_MS);
+      lastCheckMs = checkedAt;
+      if (quitAwakeMs < delayMs) {
+        schedule();
+        return;
+      }
       escalationTimer = null;
       escalateQuit(reason);
-    }, delayMs);
-    escalationTimer.unref?.();
+    };
+    schedule();
   }
 
   // Squirrel finished expanding and verifying the new bundle and is handing off

@@ -4442,7 +4442,17 @@ app.whenReady().then(async () => {
     // so its account is read a little later, once it has closed itself.
     setTimeout(() => {
       const report = takeWindowsInstallProgressReport(normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL));
-      if (report) updateLogger.info("autoUpdate.install_progress_report", { lines: report });
+      if (!report) return;
+      // After an install that did not land, the report is the only account of
+      // why, and it exists only on that PC: send it to Sentry (warn), with
+      // home paths and secrets scrubbed.
+      if (autoUpdateService.getSnapshot().lastInstallFailed) {
+        updateLogger.warn("autoUpdate.install_progress_report", {
+          lines: report.map((line) => scrubFreeTextThenCut(line, 300)),
+        });
+      } else {
+        updateLogger.info("autoUpdate.install_progress_report", { lines: report });
+      }
     }, 30_000).unref();
   }
   remoteUpdateInstaller = createRemoteUpdateInstaller({

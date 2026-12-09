@@ -88,6 +88,13 @@ export type PendingInstallUpdate = {
    * Fixed values only, never a path.
    */
   handoffStep?: PendingInstallHandoffStep;
+  /**
+   * Set only when ADE force-quit the install (`quit_escalated_*`): the time
+   * from the quit to the force-quit, and the awake part of it. A blocked time
+   * far above the awake time means the computer slept through the quit.
+   */
+  handoffBlockedMs?: number;
+  handoffAwakeMs?: number;
 };
 
 // Consecutive installs of the same version that quit without landing. The

@@ -3088,6 +3088,7 @@ describe("createAutoUpdateService", () => {
     expect(logger.error).toHaveBeenCalledWith("autoUpdate.quit_escalated", {
       blockedPhase: "app_quit",
       blockedMs: 35_000,
+      awakeMs: 15_000,
       reason: "post_staging",
       nativeStagingCompleted: true,
     });
@@ -3141,7 +3142,11 @@ describe("createAutoUpdateService", () => {
     service.dispose();
   });
 
-  it("force-quits a handoff that never stages at all, at the hard deadline", async () => {
+  // The deadline counts awake time. A lid closed during staging used to
+  // force-quit a healthy install the moment the Mac woke (timers count sleep
+  // there), killing Squirrel mid-staging. A wake shows up as one check that
+  // finds the wall clock far ahead: it may add only a bounded step.
+  it("force-quits a handoff that never stages after five awake minutes, not after a sleep", async () => {
     vi.useFakeTimers();
     const globalStatePath = makeStatePath();
     const updaterCacheDir = makeUpdaterCacheDir();
@@ -3169,24 +3174,52 @@ describe("createAutoUpdateService", () => {
 
     await expect(service.quitAndInstall()).resolves.toBe(true);
 
-    await vi.advanceTimersByTimeAsync(300_000);
+    // Asleep for six minutes, then the first check runs on wake: 15 s counted.
+    vi.setSystemTime(Date.now() + 6 * 60_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(forceQuit).not.toHaveBeenCalled();
 
-    expect(forceQuit).toHaveBeenCalledWith({
-      blockedPhase: "app_quit",
-      blockedMs: 300_000,
-    });
+    // The rest of the five awake minutes.
+    await vi.advanceTimersByTimeAsync(284_000);
+    expect(forceQuit).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const blockedMs = 6 * 60_000 + 290_000;
+    expect(forceQuit).toHaveBeenCalledWith({ blockedPhase: "app_quit", blockedMs });
     expect(logger.error).toHaveBeenCalledWith("autoUpdate.quit_escalated", {
       blockedPhase: "app_quit",
-      blockedMs: 300_000,
+      blockedMs,
+      awakeMs: 300_000,
       reason: "hard_deadline",
       nativeStagingCompleted: false,
     });
     expect(service.getSnapshot().status).toBe("installing");
     expect(readState(globalStatePath)).toMatchObject({
-      pendingInstallUpdate: { targetVersion: "1.2.3" },
+      pendingInstallUpdate: {
+        targetVersion: "1.2.3",
+        handoffStep: "quit_escalated_hard_deadline",
+        handoffBlockedMs: blockedMs,
+        handoffAwakeMs: 300_000,
+      },
     });
-
     service.dispose();
+
+    // The next launch, still on the old build, reports both times.
+    const nextLogger = makeLogger();
+    const nextLaunch = createAutoUpdateService({
+      logger: nextLogger,
+      currentVersion: "1.2.2",
+      globalStatePath,
+      updaterCacheDir,
+      autoCheckEnabled: false,
+      updater: new FakeAutoUpdater(),
+    });
+    expect(nextLogger.error).toHaveBeenCalledWith("autoUpdate.install_did_not_land", expect.objectContaining({
+      handoffStep: "quit_escalated_hard_deadline",
+      handoffBlockedMs: blockedMs,
+      handoffAwakeMs: 300_000,
+    }));
+    nextLaunch.dispose();
   });
 
   it("treats a relaunch on a version newer than the pending target as installed", () => {
