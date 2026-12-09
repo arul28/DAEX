@@ -497,8 +497,6 @@ export const grokDialect = defineAcpDialect({
   normalizeSessionUpdate: normalizeGrokSessionUpdate,
 
   degradationNotes: [],
-  // Only on a send that carries an audio file: Grok takes no audio prompt.
-  audioAttachmentNote: "Grok does not accept audio attachments.",
   // Only grok-4.5 drops images (rule 11); 4.6 and newer see them, so the note
   // shows only on a chat that runs 4.5, from the first send on it.
   degradationNoteForModel: (modelToken) => (

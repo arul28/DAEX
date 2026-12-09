@@ -302,6 +302,13 @@ export type DroidSdkWorkerInit = {
 };
 
 /**
+ * A PDF the Droid worker reads by path and sends as a native `files` document.
+ * `pages` is what the main process counted against the chat's budget; the
+ * worker sends the file only when it still has that many.
+ */
+export type DroidSdkPdfDocument = { path: string; rootPath: string; pages: number };
+
+/**
  * Worker-IPC image reference. Prefer `path` — never put multi-megabyte
  * screenshot bytes on this object. The worker materializes `{ data, mimeType }`
  * for `@factory/droid-sdk` locally. `data` remains for tests and tiny inline
@@ -316,6 +323,11 @@ export type DroidSdkUserImage =
 export type DroidSdkSendPrompt = {
   promptText: string;
   images?: DroidSdkUserImage[];
+  /**
+   * PDFs the worker reads and sends as native `files` documents, by path like
+   * images. Only for a model that reads PDFs; the others get path hints.
+   */
+  documents?: DroidSdkPdfDocument[];
   settings: DroidSdkSessionSettings;
   /**
    * The host's turn id. The worker stamps it on the trailing `context_stats`

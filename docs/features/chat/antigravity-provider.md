@@ -67,8 +67,10 @@ capabilities were checked on 2026-12-09. Re-verify when the pin moves.
 - **Scouts / CTO:** Antigravity is eligible for scouts (`CTO_LIVE_REDIRECT_PROVIDERS`),
   using concurrent `session/prompt` mid-turn steering and native HTTP `daex-cto`
   (opted into `_meta.antigravity.eagerMcpServers`).
-- **PDF resources never reach the model**; binary attachments go by path
-  (`readsBinaryAttachments`), which agy's `read_file` can read.
+- **Media goes inline from 1.5.27.** That build advertises
+  `promptCapabilities.audio` and reads audio, video and PDF resource blobs
+  (`embeddedMediaKinds`). Before it a PDF resource never reached the model, so
+  older builds get a path hint, which agy's `read_file` can read.
 - **Failed turns look like answers** over ACP; the session log is the truth
   (below).
 - **The status check never reads the secret or prompts**, and the ACP auth probe
@@ -116,7 +118,7 @@ capabilities were checked on 2026-12-09. Re-verify when the pin moves.
   on its dialect); other ACP providers keep the stored session and fail the
   open. DAEX never passes `--app-data-dir`, so its own chats are never
   "another app's".
-- Images and embedded context; no audio.
+- Images and embedded context. Audio from 1.5.27 (`promptCapabilities.audio`).
 - `_meta.antigravity.systemPrompt.append` carries DAEX's lane guidance on every
   `session/new`, `resume` and `load` (`systemPromptMeta`).
 - Models are the `model` config option; `thought_level` (1.5.19: low, medium,

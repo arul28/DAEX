@@ -81,9 +81,10 @@ files are listed in the provider docs; renderer chat files in
 | `main/services/chat/cursorResumableTurn.ts` | The interrupted Cursor turn `resume_turn` can continue, and when a failure offers it. |
 | `main/services/chat/droidSdk*.ts`, `piSdk*.ts`, `piSession*.ts`, `copilotSdk*.ts`, `acpHost/`, `main/services/opencode/*` | Other provider adapters (see provider docs). |
 | `main/services/chat/museSdkHost.ts`, `museSdkEventMapper.ts` | Muse adapter. Chat renames reach Muse only when the host grants `sessionRename` (Windows hosts do not). The mapper tells narration from the answer by `messagePhase` and shows Muse's settled-only kinds (`systemNotice`, `earlierHistory`, `backgroundTerminalCompletion`) as quiet notices or as updates to the row they belong to. |
-| `main/services/chat/sdkWorkerProcess.ts`, `workerAttachmentImages.ts`, `main/services/shared/processOrphans.ts` | Forked SDK workers, worker image IPC, orphan sweeps. |
+| `main/services/chat/sdkWorkerProcess.ts`, `workerAttachmentImages.ts`, `workerAttachmentDocuments.ts`, `main/services/shared/processOrphans.ts` | Forked SDK workers, worker image and PDF IPC, orphan sweeps. |
 | `main/services/ai/pinnedProviderTools.ts`, `shared/pinnedToolSpawnEnv.ts`, `main/services/ai/providerFallForward.ts` | Pinned provider binaries and fall-forward. |
 | `main/services/chat/providerInlineImage.ts`, `attachmentInlineGuard.ts`, `clipboardImageEncoding.ts`, `claudeInlineDocument.ts`, `shared/chatAttachmentStagingFs.ts` | Attachment fitting and staging. |
+| `shared/attachmentMedia.ts`, `main/services/chat/attachmentMediaRouting.ts`, `renderer/components/chat/MediaAttachmentTile.tsx`, `mediaAttachmentThumbnails.ts`, `chatAttachmentTileParts.tsx` | Audio, video and PDF attachments: kind and type, inline-or-path routing per provider, composer tiles (see [Audio, video and PDF attachments](#audio-video-and-pdf-attachments)). |
 | `main/services/builtInBrowser/*`, `shared/types/builtInBrowser.ts`, `renderer/components/browser/*`, `renderer/components/chat/ChatBuiltInBrowserPanel.tsx` | The DAEX browser (Work tool and Browser top tab). |
 | `main/services/devServers/*`, `renderer/lib/laneDevServers.ts` | Dev-server discovery and stop. |
 | `renderer/components/work/WorkLiveCornerCard.tsx`, `renderer/components/terminals/useNativeToolSessions.ts` | Corner card and native tool feeds. |
@@ -1163,6 +1164,38 @@ the running thread's reported limit is authoritative. See
   row by id (`chatRowsHiddenAfterFailedRead`). A row stays listed unless its
   check finds an identity session or a side chat; a row whose check fails
   also stays.
+
+### Audio, video and PDF attachments
+
+The composer takes audio, video and PDF files for every provider; they show
+as tiles beside the image tiles (`MediaAttachmentTile`, thumbnails made in the
+renderer by `mediaAttachmentThumbnails.ts` for files up to 25 MB, 15 MB for a
+PDF, and a waveform only for recordings up to 5 minutes; the phone has its own
+tiles in `WorkChatMediaTile.swift`). The kind and
+MIME type come from `shared/attachmentMedia.ts`. A file goes inline only when
+the model takes that kind natively, its bytes match the kind, it is 10 MB or
+less, and the message holds no more than 20 MB of inline media as base64
+(`decideMediaInline`; OpenCode checks the same in `openCodeMediaFiles`). A
+Claude or Droid PDF must also fit the session's retained-media budget
+(`readRetainedPdf`, reset on compaction). Every other file goes as a path hint
+that names the type and the reason, so the agent opens it with its own tools.
+An inline audio block also carries its path. A media file is never dropped.
+
+| Provider | PDF | Audio | Video |
+|---|---|---|---|
+| Claude | `document` block | path | path |
+| ACP (Antigravity 1.5.27+) | resource blob | `audio` block | resource blob |
+| ACP (Qwen, any agent with `promptCapabilities.audio`) | path | `audio` block | path |
+| Droid on a Claude model | native `files` document | path | path |
+| Copilot | Copilot's own file attachment | path | path |
+| OpenCode | file part when the model lists `pdf` (or OpenCode never reported its inputs) | same, for `audio` | same, for `video` |
+| Muse | path | path | `media/upload` (MP4, MOV) |
+| Codex, Cursor, Pi, other ACP agents | path | path | path |
+
+ACP has a capability flag for audio only, so video and PDF go inline only for
+a dialect that lists them in `embeddedMediaKinds`. An agent that refuses a
+media prompt with -32602 gets the same prompt once more with path hints
+(`AcpPromptArgs.pathOnlyBlocks`); the turn had not started.
 
 ### Plan handoff
 

@@ -1050,11 +1050,12 @@ struct WorkChatInputAttachmentTray: View {
   @ViewBuilder
   private var expandedTray: some View {
     if !attachments.isEmpty {
-      // One row of 44pt thumbnails. The count header is gone: every
-      // attachment also has a numbered pill in the text, which says the same
-      // thing where the user is looking.
+      // One row of 44pt thumbnails, in the order attached. The count header
+      // is gone: every attachment also has a numbered pill in the text, which
+      // says the same thing where the user is looking. Lazy, so a media tile
+      // only decodes its picture once it scrolls into view.
       ScrollView(.horizontal, showsIndicators: false) {
-        HStack(spacing: 8) {
+        LazyHStack(spacing: 8) {
           ForEach(attachments) { attachment in
             WorkChatInputAttachmentThumb(attachment: attachment) {
               if canRetryUpload(attachment) {
@@ -1067,8 +1068,10 @@ struct WorkChatInputAttachmentTray: View {
             }
           }
         }
-        // Room for the remove badge, which sits over the thumbnail's corner.
+        // Room for the remove badge, which sits over the thumbnail's corner,
+        // and for the tile shadow, which the scroll view would cut flat.
         .padding(.top, 4)
+        .padding(.bottom, 4)
         .padding(.trailing, 4)
       }
       .padding(.horizontal, 2)
@@ -1175,6 +1178,25 @@ private struct WorkChatInputAttachmentThumb: View {
   private let side: CGFloat = 44
   private let radius: CGFloat = 10
 
+  @Environment(\.displayScale) private var displayScale
+  /// Audio, video and PDF tiles draw a picture made from the staged bytes.
+  /// Made when the tile appears, dropped when it goes away; never cached.
+  @State private var mediaThumbnail: WorkChatMediaThumbnail?
+
+  private var mediaKind: WorkChatMediaTileKind? {
+    workChatMediaTileKind(for: attachment)
+  }
+
+  /// A tile that is neither loading nor failed and is audio, video or PDF.
+  private var showsMediaTile: Bool {
+    mediaKind != nil && attachment.errorMessage == nil && !attachment.isLoading
+  }
+
+  /// New bytes under the same id (a finished load) mint a new cache token.
+  private var mediaTaskKey: String {
+    "\(attachment.cacheToken.uuidString):\(attachment.uploadData?.count ?? 0)"
+  }
+
   var body: some View {
     ZStack(alignment: .topTrailing) {
       Button(action: onOpen) {
@@ -1195,6 +1217,15 @@ private struct WorkChatInputAttachmentThumb: View {
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(ADEColor.warning)
             }
+          } else if showsMediaTile, let mediaKind {
+            WorkChatMediaTileFace(
+              kind: mediaKind,
+              filename: attachment.filename,
+              byteCount: attachment.uploadData?.count,
+              thumbnail: mediaThumbnail,
+              side: side
+            )
+            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
           } else if attachment.kind != .image, attachment.errorMessage == nil, !attachment.isLoading {
             documentFace
           } else {
@@ -1209,6 +1240,8 @@ private struct WorkChatInputAttachmentThumb: View {
       }
       .buttonStyle(.plain)
       .accessibilityLabel(accessibilityLabel)
+      .task(id: mediaTaskKey) { await loadMediaThumbnail() }
+      .onDisappear { mediaThumbnail = nil }
 
       Button(action: onRemove) {
         Image(systemName: "xmark")
@@ -1256,23 +1289,59 @@ private struct WorkChatInputAttachmentThumb: View {
         .font(.system(size: 15, weight: .semibold))
         .foregroundStyle(ADEColor.textSecondary)
     case .failed, .uploadFailed:
-      Image(systemName: "photo.badge.exclamationmark")
+      Image(systemName: attachment.kind == .image ? "photo.badge.exclamationmark" : "exclamationmark.triangle.fill")
         .font(.system(size: 15, weight: .semibold))
         .foregroundStyle(ADEColor.warning)
     }
   }
 
+  /// Only a staged copy on this phone is decoded. A tile restored from a host
+  /// ref has no local bytes and keeps the glyph-and-name face: a thumbnail is
+  /// not worth downloading the file for.
+  private func loadMediaThumbnail() async {
+    mediaThumbnail = nil
+    guard let kind = mediaKind,
+          let data = attachment.uploadData,
+          !data.isEmpty else { return }
+    let made = await WorkChatMediaThumbnailMaker.make(
+      kind: kind,
+      data: data,
+      filename: attachment.filename,
+      mimeType: attachment.mimeType,
+      // Twice the tile in pixels, so an aspect-filled poster or page still
+      // covers the square at full sharpness.
+      maxPixels: side * max(1, displayScale) * 2
+    )
+    guard !Task.isCancelled else { return }
+    mediaThumbnail = made
+  }
+
   private var accessibilityLabel: String {
+    if showsMediaTile, let mediaKind {
+      return workChatMediaTileAccessibilityLabel(
+        kind: mediaKind,
+        filename: attachment.filename,
+        thumbnail: mediaThumbnail,
+        byteCount: attachment.uploadData?.count
+      )
+    }
     switch attachment.state {
     case .loading:
-      return "Image loading"
+      return "\(spokenKind) loading"
     case .ready:
-      return "Open attached image"
+      return attachment.kind == .image ? "Open attached image" : "\(spokenKind), \(attachment.filename)"
     case .failed(let message):
-      return "Image failed. \(message)"
+      return "\(spokenKind) failed. \(message)"
     case .uploadFailed:
-      return "Image failed. \(workChatAttachmentUploadFailedMessage)"
+      return "\(spokenKind) failed. \(workChatAttachmentUploadFailedMessage)"
     }
+  }
+
+  /// The tray holds audio, video, PDFs and other files too, so a failed or
+  /// loading tile names its own kind rather than always "Image".
+  private var spokenKind: String {
+    if let mediaKind { return mediaKind.spokenName }
+    return attachment.kind == .image ? "Image" : "File"
   }
 }
 
