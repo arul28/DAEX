@@ -657,15 +657,20 @@ export async function runCloudAutoUpdates(
       && computer.idle_claimed_at == null
       && (computer.status === "sleeping" || computer.status === "stopped")
       && now - computer.update_started_at! < UPDATE_FREE_WINDOW_MS);
-    for (const computer of strandedWake.slice(0, budget)) {
+    for (const computer of strandedWake) {
+      if (budget <= 0) break;
       try {
         if (await isCloudBlocked(env, computer.user_id)) continue;
+        // Observed transitions (`update`, `seen_by_tick`) reflect a provider leaving
+        // the updated box asleep; any other stop/sleep is intentional (user, block,
+        // out_of_hours, idle_request) and must not be undone here.
         const stoppedAfter = await env.DB.prepare(`
           select 1 as one from cloud_power_log
-          where instance_id = ? and action in ('stop', 'sleep') and coalesce(reason, '') <> 'update' and created_at >= ?
+          where instance_id = ? and action in ('stop', 'sleep') and coalesce(reason, '') not in ('update', 'seen_by_tick') and created_at >= ?
           limit 1
         `).bind(computer.instance_id, computer.update_started_at!).first<{ one: number }>();
         if (stoppedAfter) continue;
+        budget -= 1;
         const status = await provider.startInstance(computer.instance_id, "wake");
         const applied = await applyUpdateBootStatements(env, computer, status, now);
         if (!applied) {

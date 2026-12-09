@@ -2721,6 +2721,8 @@ describe("ADE Cloud automatic updates", () => {
       update_started_at: NOW - 60_000,
     });
     provide(harness, INSTANCE, "sleeping");
+    // A prior tick observing the sleeping status logs `seen_by_tick`, which must not cancel the retry.
+    harness.insert("cloud_power_log", { instance_id: INSTANCE, user_id: OWNER, action: "sleep", reason: "seen_by_tick", created_at: NOW - 30_000 });
 
     await harness.tick();
     expect(providerCalls(harness, /POST .*\/start$/)).toHaveLength(1);
